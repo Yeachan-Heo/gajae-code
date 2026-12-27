@@ -4230,3 +4230,138 @@ process.stdout.write(JSON.stringify(decision));`,
 		}
 	});
 });
+
+describe("git apply mutation guard", () => {
+	const productPatch =
+		"diff --git a/src/product.ts b/src/product.ts\n--- a/src/product.ts\n+++ b/src/product.ts\n@@ -1 +1 @@\n-a\n+b\n";
+	const gjcPatch =
+		"diff --git a/.gjc/state/test.json b/.gjc/state/test.json\n--- a/.gjc/state/test.json\n+++ b/.gjc/state/test.json\n@@ -1 +1 @@\n-a\n+b\n";
+	const scopedGjcPatch =
+		"diff --git a/scope/.gjc/state/test.json b/scope/.gjc/state/test.json\n--- a/scope/.gjc/state/test.json\n+++ b/scope/.gjc/state/test.json\n@@ -1 +1 @@\n-a\n+b\n";
+	const scopedProductPatch =
+		"diff --git a/scope/src/product.ts b/scope/src/product.ts\n--- a/scope/src/product.ts\n+++ b/scope/src/product.ts\n@@ -1 +1 @@\n-a\n+b\n";
+
+	function decideBash(cwd: string, command: string) {
+		return getWorkflowMutationDecision({ cwd, sessionId: "session-a", tool: tool("bash"), args: { command } });
+	}
+
+	it("scans patch applications inside nested shell payloads", async () => {
+		const cwd = await makeTempRoot();
+		await Bun.write(path.join(cwd, "safe.patch"), productPatch);
+		await Bun.write(path.join(cwd, "gjc.patch"), gjcPatch);
+
+		for (const command of [
+			"git apply gjc.patch",
+			"sh -c 'git apply gjc.patch'",
+			"bash -c 'git apply gjc.patch'",
+			"sh -c 'patch -p1 < gjc.patch'",
+			'echo "$(git apply gjc.patch)"',
+			"find . -maxdepth 0 -exec sh -c 'git apply gjc.patch' \\;",
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+
+		for (const command of ["sh -c 'git apply safe.patch'", "sh -c 'patch -p1 < safe.patch'"]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+	});
+
+	it("applies the effective strip count to patch destinations", async () => {
+		const cwd = await makeTempRoot();
+		await Bun.write(path.join(cwd, "scoped.patch"), scopedGjcPatch);
+		await Bun.write(path.join(cwd, "safe-scoped.patch"), scopedProductPatch);
+
+		for (const command of ["git apply -p2 scoped.patch", "git apply -p 2 scoped.patch", "patch -p2 < scoped.patch"]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+		for (const command of [
+			"git apply scoped.patch",
+			"git apply -p1 scoped.patch",
+			"git apply -p0 scoped.patch",
+			"git apply -p2 safe-scoped.patch",
+			"patch -p1 < scoped.patch",
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+
+		const invalid = await decideBash(cwd, "git apply -pbad scoped.patch");
+		expect(invalid.blocked).toBe(true);
+		expect(invalid.reason).toBe("unknown-target");
+	});
+
+	it("exempts read-only git apply modes unless --apply is requested", async () => {
+		const cwd = await makeTempRoot();
+		await Bun.write(path.join(cwd, "gjc.patch"), gjcPatch);
+
+		for (const command of [
+			"git diff | git apply --stat",
+			"git diff | git apply --summary",
+			"git diff | git apply --check",
+			"git diff | git apply --numstat",
+			"git diff | git apply --stat --no-apply",
+			"git apply --stat gjc.patch",
+			"git apply --check --summary gjc.patch",
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		for (const command of [
+			"git diff | git apply --stat --apply",
+			"git diff | git apply --check --apply",
+			"git diff | git apply --stat --no-stat",
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+	});
+
+	it("fails closed when requested stdin cannot be resolved alongside named patches", async () => {
+		const cwd = await makeTempRoot();
+		await Bun.write(path.join(cwd, "safe.patch"), productPatch);
+		await Bun.write(path.join(cwd, "gjc.patch"), gjcPatch);
+
+		for (const command of [
+			"cat gjc.patch | git apply safe.patch -",
+			"cat safe.patch | git apply safe.patch -",
+			"git apply safe.patch -",
+			"git apply safe.patch - < missing.patch",
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+			expect({ command, reason: decision.reason }).toEqual({ command, reason: "unknown-target" });
+		}
+
+		for (const command of ["git apply safe.patch", "git apply safe.patch - < /dev/null"]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+	});
+
+	it("treats --build-fake-ancestor output as a write target", async () => {
+		const cwd = await makeTempRoot();
+		await Bun.write(path.join(cwd, "safe.patch"), productPatch);
+
+		for (const command of [
+			"git apply --build-fake-ancestor=.gjc/state/test.json safe.patch",
+			"git apply --build-fake-ancestor .gjc/state/test.json safe.patch",
+			"git apply --stat --build-fake-ancestor=.gjc/state/test.json safe.patch",
+			"git -C . apply --build-fake-ancestor .gjc/state/test.json safe.patch",
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+
+		for (const command of [
+			"git apply --build-fake-ancestor=fake.index safe.patch",
+			"git apply --stat --build-fake-ancestor=fake.index safe.patch",
+			"git apply --no-build-fake-ancestor safe.patch",
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+	});
+});

@@ -295,6 +295,12 @@ interface ExtractedTargets {
 	 * planning allowlist/neutral-temp target set.
 	 */
 	aliasSources?: string[];
+	/**
+	 * Recursively discovered shell payloads. Their write targets are extracted
+	 * synchronously, while patch-applier destinations are resolved
+	 * asynchronously by `collectPatchApplicationWrites` from this list.
+	 */
+	nestedCommands?: string[];
 }
 
 export interface WorkflowMutationDecision {
@@ -708,6 +714,11 @@ function addAliasSource(targets: ExtractedTargets, rawPath: string): void {
 	if (!targets.aliasSources.includes(rawPath)) targets.aliasSources.push(rawPath);
 }
 
+function addNestedCommand(targets: ExtractedTargets, command: string): void {
+	if (!targets.nestedCommands) targets.nestedCommands = [];
+	if (!targets.nestedCommands.includes(command)) targets.nestedCommands.push(command);
+}
+
 function mergeExtractedTargets(targets: ExtractedTargets, nested: ExtractedTargets): void {
 	for (const nestedPath of nested.paths) addPath(targets, nestedPath);
 	if (nested.unknown) targets.unknown = true;
@@ -715,6 +726,7 @@ function mergeExtractedTargets(targets: ExtractedTargets, nested: ExtractedTarge
 	if (nested.unresolved) targets.unresolved = true;
 	for (const recursivePath of nested.recursivePaths ?? []) addRecursivePath(targets, recursivePath);
 	for (const aliasSource of nested.aliasSources ?? []) addAliasSource(targets, aliasSource);
+	for (const nestedCommand of nested.nestedCommands ?? []) addNestedCommand(targets, nestedCommand);
 }
 
 function extractFindMutationTargets(
@@ -763,10 +775,8 @@ function extractFindMutationTargets(
 				nested.paths.length > 0 ||
 				(nested.recursivePaths?.length ?? 0) > 0 ||
 				(nested.aliasSources?.length ?? 0) > 0;
-			if (hasEffect) {
-				mergeExtractedTargets(targets, nested);
-				mutating = true;
-			}
+			mergeExtractedTargets(targets, nested);
+			if (hasEffect) mutating = true;
 		}
 		index = actionEnd;
 	}
@@ -3787,28 +3797,41 @@ const PATCH_COMMAND_OPTIONS_WITH_VALUE = new Set([
 	"--include",
 ]);
 
+type PatchStripCount = number | "all" | null;
+
+function stripPatchHeaderPath(rawPath: string, stripCount: PatchStripCount): string | null {
+	if (stripCount === null) return null;
+	if (stripCount === "all") {
+		const slash = rawPath.lastIndexOf("/");
+		return slash >= 0 ? rawPath.slice(slash + 1) || null : rawPath;
+	}
+	let stripped = rawPath;
+	for (let index = 0; index < stripCount; index++) {
+		const slash = stripped.indexOf("/");
+		if (slash < 0) return null;
+		stripped = stripped.slice(slash + 1);
+	}
+	return stripped || null;
+}
+
 function extractPatchHeaderPaths(
 	text: string,
 	directoryPrefix: string | undefined,
+	stripCount: PatchStripCount,
 ): { paths: string[]; recognized: boolean } {
 	const paths = new Set<string>();
 	let recognized = false;
 	let inHunk = false;
-	const add = (rawPath: string | undefined) => {
+	const add = (rawPath: string | undefined, strip: PatchStripCount = stripCount) => {
 		if (!rawPath) return;
 		const parsed = unquoteGitPatchPath(rawPath.split("\t")[0] ?? rawPath);
 		if (!parsed || parsed === "/dev/null") return;
 		recognized = true;
-		const variants = new Set<string>([parsed]);
-		if (parsed.startsWith("a/") || parsed.startsWith("b/")) variants.add(parsed.slice(2));
-		const slash = parsed.indexOf("/");
-		if (slash > 0) variants.add(parsed.slice(slash + 1));
-		for (const variant of [...variants]) {
-			if (directoryPrefix) variants.add(path.join(directoryPrefix, variant));
-			paths.add(variant);
-		}
-		for (const variant of variants) paths.add(variant);
+		const stripped = stripPatchHeaderPath(parsed, strip);
+		if (!stripped) return;
+		paths.add(directoryPrefix ? path.join(directoryPrefix, stripped) : stripped);
 	};
+	const renameStrip: PatchStripCount = typeof stripCount === "number" ? Math.max(0, stripCount - 1) : stripCount;
 	for (const rawLine of text.split(/\r?\n/)) {
 		const line = rawLine.trimEnd();
 		if (line.startsWith("diff --git ")) {
@@ -3832,7 +3855,7 @@ function extractPatchHeaderPaths(
 			continue;
 		}
 		const rename = /^(?:rename|copy) (?:from|to) (.+)$/.exec(line);
-		if (rename) add(rename[1]);
+		if (rename) add(rename[1], renameStrip);
 	}
 	return { paths: [...paths], recognized };
 }
@@ -3856,6 +3879,7 @@ async function collectPatchSourceTargets(
 	cwd: string,
 	targets: ExtractedTargets,
 	directoryPrefix: string | undefined,
+	stripCount: PatchStripCount,
 	files: string[],
 	readsStdin: boolean,
 	options?: { fileCwd?: string; targetCwd?: string },
@@ -3865,6 +3889,10 @@ async function collectPatchSourceTargets(
 	if (directoryPrefix && hasUnresolvedShellExpansion(directoryPrefix)) {
 		targets.unresolved = true;
 		targets.unknown = true;
+	}
+	if (stripCount === null) {
+		targets.unknown = true;
+		return;
 	}
 	const sources: string[] = [];
 	let sourceKnown = true;
@@ -3881,7 +3909,11 @@ async function collectPatchSourceTargets(
 		let foundFileSource = false;
 		for (const redirect of redirects) {
 			const operand = cleanShellWord(redirect[1] ?? "");
-			if (!operand || operand === "/dev/null") continue;
+			if (!operand) continue;
+			if (operand === "/dev/null") {
+				foundFileSource = true;
+				continue;
+			}
 			// Shell redirection operands resolve against the invoking shell cwd,
 			// even when the Git command itself runs under `-C`.
 			const text = await readPatchSourceFile(cwd, operand);
@@ -3893,9 +3925,9 @@ async function collectPatchSourceTargets(
 			foundFileSource = true;
 		}
 		if (sourceKnown && !foundFileSource) {
-			// Inline heredoc/here-string or piped literal patch content lives in the raw command.
+			// Inline heredoc/here-string patch content lives in the raw command.
 			if (command.includes("<<")) sources.push(command);
-			else if (sources.length === 0) sourceKnown = false;
+			else sourceKnown = false;
 		}
 	}
 	if (!sourceKnown || sources.length === 0) {
@@ -3903,7 +3935,7 @@ async function collectPatchSourceTargets(
 		return;
 	}
 	for (const source of sources) {
-		const { paths: patchPaths, recognized } = extractPatchHeaderPaths(source, directoryPrefix);
+		const { paths: patchPaths, recognized } = extractPatchHeaderPaths(source, directoryPrefix, stripCount);
 		if (!recognized) {
 			targets.unknown = true;
 			continue;
@@ -3923,6 +3955,33 @@ async function collectPatchSourceTargets(
 	}
 }
 
+function parsePatchStripCount(raw: string): number | null {
+	return /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : null;
+}
+
+function addPatchDestination(targets: ExtractedTargets, cwd: string, targetCwd: string, rawPath: string): void {
+	const trimmed = rawPath.trim();
+	if (!trimmed) {
+		targets.unknown = true;
+		return;
+	}
+	if (hasUnresolvedShellExpansion(trimmed)) {
+		targets.unresolved = true;
+		targets.unknown = true;
+		return;
+	}
+	if (targetCwd === cwd) {
+		addPath(targets, trimmed);
+		return;
+	}
+	const resolved = resolveRawPath(targetCwd, trimmed);
+	if (resolved.unknown || !resolved.absolutePath) {
+		targets.unknown = true;
+		return;
+	}
+	addPath(targets, resolved.absolutePath);
+}
+
 async function collectPatchApplicationWrites(
 	command: string,
 	dequoted: string,
@@ -3939,16 +3998,23 @@ async function collectPatchApplicationWrites(
 			.map(cleanShellWord)
 			.filter(Boolean);
 		let directoryPrefix: string | undefined;
+		let stripCount: PatchStripCount = "all";
 		let inputFile: string | undefined;
 		let outputRequested = false;
 		const patchFiles: string[] = [];
 		let expectsValue: string | undefined;
+		let skipNextWord = false;
 		for (let index = 0; index < words.length; index++) {
 			const word = words[index]!;
+			if (skipNextWord) {
+				skipNextWord = false;
+				continue;
+			}
 			if (expectsValue) {
 				if (expectsValue === "directory") directoryPrefix = word;
 				else if (expectsValue === "input") inputFile = word;
 				else if (expectsValue === "output") outputRequested = true;
+				else if (expectsValue === "strip") stripCount = parsePatchStripCount(word);
 				expectsValue = undefined;
 				continue;
 			}
@@ -3966,6 +4032,18 @@ async function collectPatchApplicationWrites(
 			}
 			if (word.startsWith("-d") && word.length > 2) {
 				directoryPrefix = word.slice(2);
+				continue;
+			}
+			if (word === "-p" || word === "--strip") {
+				expectsValue = "strip";
+				continue;
+			}
+			if (word.startsWith("--strip=")) {
+				stripCount = parsePatchStripCount(word.slice("--strip=".length));
+				continue;
+			}
+			if (word.startsWith("-p") && word.length > 2) {
+				stripCount = parsePatchStripCount(word.slice(2));
 				continue;
 			}
 			if (word === "--input" || word === "-i") {
@@ -3992,9 +4070,19 @@ async function collectPatchApplicationWrites(
 				expectsValue = "other";
 				continue;
 			}
-			if (word.startsWith("-") || word.startsWith("<") || word.startsWith(">")) continue;
+			if (/^\d*(?:<|>)+$/.test(word)) {
+				skipNextWord = true;
+				continue;
+			}
+			if (word === "-") {
+				patchFiles.push(word);
+				continue;
+			}
+			if (/^\d*(?:<|>)/.test(word)) continue;
+			if (word.startsWith("-")) continue;
 			patchFiles.push(word);
 		}
+		if (expectsValue !== undefined) targets.unknown = true;
 		if (outputRequested) targets.unknown = true;
 		const files = patchFiles.filter(file => file !== "-");
 		let readsStdin = patchFiles.length === 0 || patchFiles.includes("-");
@@ -4005,7 +4093,7 @@ async function collectPatchApplicationWrites(
 				readsStdin = false;
 			}
 		}
-		await collectPatchSourceTargets(command, masked, cwd, targets, directoryPrefix, files, readsStdin);
+		await collectPatchSourceTargets(command, masked, cwd, targets, directoryPrefix, stripCount, files, readsStdin);
 	}
 	for (const match of gitMatches) {
 		const words = shellWords(match[1] ?? "")
@@ -4058,15 +4146,28 @@ async function collectPatchApplicationWrites(
 			break;
 		}
 		if (subcommand === "apply") {
-			targets.explicitMutation = true;
-			if (worktreeOverrideUnknown) targets.unknown = true;
 			let directoryPrefix: string | undefined;
+			let stripCount: PatchStripCount = 1;
 			const patchFiles: string[] = [];
+			const writeTargets: string[] = [];
 			let expectsValue: string | undefined;
+			let skipNextWord = false;
+			let statMode = false;
+			let numstatMode = false;
+			let summaryMode = false;
+			let checkMode = false;
+			let applyMode = false;
+			let invalidOption = false;
 			for (; index < words.length; index++) {
 				const word = words[index]!;
+				if (skipNextWord) {
+					skipNextWord = false;
+					continue;
+				}
 				if (expectsValue) {
 					if (expectsValue === "--directory") directoryPrefix = word;
+					else if (expectsValue === "-p") stripCount = parsePatchStripCount(word);
+					else if (expectsValue === "--build-fake-ancestor") writeTargets.push(word);
 					expectsValue = undefined;
 					continue;
 				}
@@ -4082,19 +4183,110 @@ async function collectPatchApplicationWrites(
 					directoryPrefix = word.slice("--directory=".length);
 					continue;
 				}
+				if (word === "--build-fake-ancestor") {
+					expectsValue = "--build-fake-ancestor";
+					continue;
+				}
+				if (word.startsWith("--build-fake-ancestor=")) {
+					writeTargets.push(word.slice("--build-fake-ancestor=".length));
+					continue;
+				}
+				if (word === "--no-build-fake-ancestor") continue;
+				if (word === "--stat") {
+					statMode = true;
+					continue;
+				}
+				if (word === "--no-stat") {
+					statMode = false;
+					continue;
+				}
+				if (word === "--numstat") {
+					numstatMode = true;
+					continue;
+				}
+				if (word === "--no-numstat") {
+					numstatMode = false;
+					continue;
+				}
+				if (word === "--summary") {
+					summaryMode = true;
+					continue;
+				}
+				if (word === "--no-summary") {
+					summaryMode = false;
+					continue;
+				}
+				if (word === "--check") {
+					checkMode = true;
+					continue;
+				}
+				if (word === "--no-check") {
+					checkMode = false;
+					continue;
+				}
+				if (word === "--apply") {
+					applyMode = true;
+					continue;
+				}
+				if (word === "--no-apply") {
+					applyMode = false;
+					continue;
+				}
+				if (word === "-p") {
+					expectsValue = "-p";
+					continue;
+				}
+				if (/^-p\d+$/.test(word)) {
+					stripCount = Number.parseInt(word.slice(2), 10);
+					continue;
+				}
+				if (word.startsWith("-p") && word.length > 2) {
+					invalidOption = true;
+					continue;
+				}
 				if (PATCH_APPLIER_OPTIONS_WITH_VALUE.has(word)) {
 					expectsValue = word;
 					continue;
 				}
-				if (word.startsWith("-") || word.startsWith("<") || word.startsWith(">")) continue;
+				if (/^\d*(?:<|>)+$/.test(word)) {
+					skipNextWord = true;
+					continue;
+				}
+				if (word === "-") {
+					patchFiles.push(word);
+					continue;
+				}
+				if (/^\d*(?:<|>)/.test(word)) continue;
+				if (word.startsWith("-")) continue;
 				patchFiles.push(word);
 			}
+			if (expectsValue !== undefined) invalidOption = true;
+			const readOnly = statMode || numstatMode || summaryMode || checkMode;
+			const appliesPatch = !readOnly || applyMode;
+			if (appliesPatch) targets.explicitMutation = true;
+			if (invalidOption || (appliesPatch && worktreeOverrideUnknown)) targets.unknown = true;
+			for (const writeTarget of writeTargets) {
+				// --build-fake-ancestor still writes its output in read-only stat/check modes.
+				targets.explicitMutation = true;
+				addPatchDestination(targets, cwd, effectiveCwd, writeTarget);
+			}
+			if (!appliesPatch) continue;
 			const files = patchFiles.filter(file => file !== "-");
 			const readsStdin = patchFiles.length === 0 || patchFiles.includes("-");
-			await collectPatchSourceTargets(command, masked, cwd, targets, directoryPrefix, files, readsStdin, {
-				fileCwd: effectiveCwd,
-				targetCwd: effectiveCwd,
-			});
+			await collectPatchSourceTargets(
+				command,
+				masked,
+				cwd,
+				targets,
+				directoryPrefix,
+				stripCount,
+				files,
+				readsStdin,
+				{
+					fileCwd: effectiveCwd,
+					targetCwd: effectiveCwd,
+				},
+			);
 			continue;
 		}
 		if (subcommand === "stash") {
@@ -4257,6 +4449,7 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		targets.unknown = true;
 		return targets;
 	}
+	if (depth > 0) addNestedCommand(targets, command);
 	const heredoc = maskHeredocBodies(command);
 	const scanned = maskQuotedSpans(heredoc.masked);
 	perlStartupConfigured ||=
@@ -5441,6 +5634,20 @@ export async function getWorkflowMutationDecision(
 			const heredoc = maskHeredocBodies(command);
 			const scanned = maskQuotedSpans(heredoc.masked);
 			await collectPatchApplicationWrites(command, scanned.dequoted, scanned.masked, input.cwd, targets);
+			const seenNestedCommands = new Set<string>();
+			for (const nestedCommand of targets.nestedCommands ?? []) {
+				if (!nestedCommand.trim() || seenNestedCommands.has(nestedCommand)) continue;
+				seenNestedCommands.add(nestedCommand);
+				const nestedHeredoc = maskHeredocBodies(nestedCommand);
+				const nestedScanned = maskQuotedSpans(nestedHeredoc.masked);
+				await collectPatchApplicationWrites(
+					nestedCommand,
+					nestedScanned.dequoted,
+					nestedScanned.masked,
+					input.cwd,
+					targets,
+				);
+			}
 		}
 	}
 	if (
