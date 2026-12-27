@@ -180,7 +180,7 @@ export class RuntimeOwner {
 	#framePump: Promise<void> = Promise.resolve();
 	#framePumpFailure: unknown = null;
 	#inheritedFinalizing = false;
-	#pendingEnds?: Map<string, { cursor: number; eventId: string }>;
+	#pendingEnds?: Map<string, { cursor: number; mapped: AgentWireOwnerObservation }>;
 	#coalesced = new Map<string, true>();
 	#stopPromise: Promise<void> | null = null;
 	#preserveUnreadableLease = false;
@@ -322,24 +322,19 @@ export class RuntimeOwner {
 		const mapped = observeAgentWireFrame(frame);
 		if (!mapped) return;
 		if (mapped.semantic || (mapped.signal && !mapped.coalesceKey)) {
-			const eventId = randomUUID();
 			const payload = frame.payload;
 			const event = payload && typeof payload === "object" && "event" in payload ? payload.event : frame;
 			const commandId = event && typeof event === "object" && "commandId" in event ? event.commandId : undefined;
 			const pending = this.#pendingEnds;
 			if (mapped.kind === "rpc_agent_completed" && pending) {
 				if (typeof commandId !== "string") return;
-				pending.set(commandId, { cursor: this.#opts.transport.eventCursor(), eventId });
+				pending.set(commandId, { cursor: this.#opts.transport.eventCursor(), mapped });
+				// An offline observer treats rpc_agent_completed as terminal. Never
+				// publish that signal until the ACK identifies the owning command.
+				this.#enqueueFrame(() => this.#emit("info", "rpc_agent_end_pending", {}, true));
+				return;
 			}
-			this.#framePump = this.#framePump
-				.then(async () => {
-					if (this.#framePumpFailure !== null) return;
-					await this.#flushCoalesced();
-					await this.#emitMapped(mapped, eventId, commandId, !!pending);
-				})
-				.catch(error => {
-					if (this.#framePumpFailure === null) this.#framePumpFailure = error;
-				});
+			this.#enqueueFrame(() => this.#emitMapped(mapped, commandId));
 		} else if (mapped.coalesceKey) {
 			// Coalesce progress-noise by key; never enqueues a per-frame emit, so a message_update
 			// storm cannot starve semantic frames. Bound memory.
@@ -351,6 +346,18 @@ export class RuntimeOwner {
 		}
 	}
 
+	#enqueueFrame(write: () => Promise<void>): void {
+		this.#framePump = this.#framePump
+			.then(async () => {
+				if (this.#framePumpFailure !== null) return;
+				await this.#flushCoalesced();
+				await write();
+			})
+			.catch(error => {
+				if (this.#framePumpFailure === null) this.#framePumpFailure = error;
+			});
+	}
+
 	async #flushCoalesced(): Promise<void> {
 		if (this.#coalesced.size === 0) return;
 		const coalescedFrames = this.#coalesced.size;
@@ -358,41 +365,42 @@ export class RuntimeOwner {
 		await this.#emit("info", "rpc_activity", { coalescedFrames }, true);
 	}
 
-	// Do not stall frame persistence on an ACK: the complete turn may already
-	// be on disk. Only promote a terminal observed after the matching start.
 	async #acceptPrompt(transport: HarnessSessionTransport, prompt: string, timeout: number): Promise<AcceptanceResult> {
-		const ends = new Map<string, { cursor: number; eventId: string }>();
+		const ends = new Map<string, { cursor: number; mapped: AgentWireOwnerObservation }>();
 		this.#pendingEnds = ends;
-		let result: AcceptanceResult;
+		let result: AcceptanceResult | undefined;
 		try {
+			// A prior turn may have finished while operate_started was being recorded.
+			await this.#drainOperateFrames();
+			const { lifecycle } = await this.#loadState();
+			if (isTerminal(lifecycle) || lifecycle === "finalizing") throw new Error(`lifecycle-not-idle:${lifecycle}`);
 			result = await singleFlightAccept(transport, prompt, timeout);
+			return result;
 		} finally {
 			this.#pendingEnds = undefined;
+			// Enqueue before later frames. Even a failed preflight must deliver
+			// the preceding admitted turn's end through the normal persistence path.
+			this.#enqueueFrame(async () => {
+				const commandId = await this.#withLifecycleMutation(async () => {
+					const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
+					if (!state || isTerminal(state.lifecycle) || state.lifecycle === "finalizing") return;
+					const command = result?.accepted ? result.commandId : (state.promptCommandId ?? null);
+					if (state.promptCommandId !== command) {
+						state.promptCommandId = command;
+						await this.#framePersistence.writeSessionState(this.#opts.root, state);
+					}
+					return command;
+				});
+				const end = commandId && ends.get(commandId);
+				if (end && end.cursor > (result?.agentStartCursor ?? -1)) await this.#emitMapped(end.mapped, commandId);
+			});
+			await this.#drainOperateFrames();
 		}
-		// Enqueue the binding before a later frame can enter the lifecycle lock.
-		await this.#withLifecycleMutation(async () => {
-			const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
-			if (!state || isTerminal(state.lifecycle) || state.lifecycle === "finalizing") return;
-			const commandId = result.accepted ? result.commandId : (state.promptCommandId ?? null);
-			state.promptCommandId = commandId;
-			const end = commandId && ends.get(commandId);
-			if (end && end.cursor > (result.agentStartCursor ?? -1)) {
-				state.lifecycle = "finalizing";
-				state.completionEventId = end.eventId;
-				state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
-			}
-			await this.#framePersistence.writeSessionState(this.#opts.root, state);
-		});
-		return result;
 	}
 
-	async #emitMapped(
-		mapped: AgentWireOwnerObservation,
-		eventId: string,
-		commandId: unknown,
-		pending: boolean,
-	): Promise<void> {
-		if (mapped.kind === "rpc_agent_completed" && !pending) {
+	async #emitMapped(mapped: AgentWireOwnerObservation, commandId: unknown): Promise<void> {
+		const eventId = randomUUID();
+		if (mapped.kind === "rpc_agent_completed") {
 			const applicable = await this.#withLifecycleMutation(async () => {
 				const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
 				if (!state || isTerminal(state.lifecycle) || state.lifecycle === "finalizing") return true;
