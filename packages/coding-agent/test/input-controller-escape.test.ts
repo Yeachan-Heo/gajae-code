@@ -2928,6 +2928,7 @@ describe("InputController command palette", () => {
 			images: [original],
 			followUpQueuePolicy: "sequential",
 			inputRewritten: true,
+			originalInputText: "inspect [image 2]",
 			onPendingSubmissionChange: expect.any(Function),
 			onPreflightAccepted: expect.any(Function),
 		});

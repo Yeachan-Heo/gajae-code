@@ -727,6 +727,7 @@ export function formatSessionDumpText(options: FormatSessionDumpTextOptions): st
 				if (redactedText !== undefined) lines.push(redactedText);
 			}
 			if (msg.role === "user" && msg.videoReferences?.length) lines.push("[Video attached]");
+			if (msg.role === "user" && msg.audioAttachments?.length) lines.push("[Audio attached]");
 			lines.push("\n");
 		} else if (msg.role === "assistant") {
 			const assistantMsg = msg as AssistantMessage;
@@ -784,6 +785,9 @@ export function formatSessionDumpText(options: FormatSessionDumpTextOptions): st
 			}
 			const redactedText = takeRedactedTextRun(textRun);
 			if (redactedText !== undefined) lines.push("```", redactedText, "```");
+			if (msg.providerMetadata?.type === "audio_read" || msg.toolName === "audio_read") {
+				lines.push("[Audio output]");
+			}
 			lines.push("");
 		} else if (msg.role === "bashExecution") {
 			const bashMsg = msg as BashExecutionMessage;
@@ -845,6 +849,7 @@ export function formatSessionDumpText(options: FormatSessionDumpTextOptions): st
 					lines.push("[Image attached]");
 				}
 				if (file.video) lines.push("[Video attached]");
+				if (file.audio) lines.push("[Audio attached]");
 				lines.push("</file>\n");
 			}
 			lines.push("\n");

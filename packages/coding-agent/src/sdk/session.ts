@@ -4068,6 +4068,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			skipIgnoreFiles: options.skipIgnoreFiles,
 			goalToolAllowedOps: options.goalToolAllowedOps,
 			discoverableToolAllowedNames: options.discoverableToolAllowedNames,
+			canReadAudio: () => session?.canReadAudio() === true,
 			useCodexVideoFrames: () => modelSupportsCodexVideoFrames(session?.model),
 			getVideoMessages: () => {
 				if (
@@ -5110,15 +5111,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						!session.credentialStoreIdentity
 					)
 						throw new Error("Hosted children require persisted authentication and transferable tools.");
-					authStorage.assertPersistedCredentialContext(
-						session.model.provider,
+					const credentialRowId = modelRegistry.getTransferableCredentialRowId(
+						session.model,
 						session.credentialSessionId,
-						modelRegistry.getAuthStorageOwner(),
-					);
-					const credentialRowId = authStorage.getEffectivePersistedCredentialRowId(
-						session.model.provider,
-						session.credentialSessionId,
-						{ owner: modelRegistry.getAuthStorageOwner() },
 					);
 					if (credentialRowId === undefined)
 						throw new Error("Hosted children require a bound persisted credential row.");
@@ -5184,16 +5179,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// Only the SDK WebSocket host currently supports the private handshake.
 			// Check credentials before advertising, then again at Broker challenge.
 			try {
-				authStorage.assertPersistedCredentialContext(
-					model.provider,
-					credentialSessionId,
-					modelRegistry.getAuthStorageOwner(),
-				);
-				if (
-					authStorage.getEffectivePersistedCredentialRowId(model.provider, credentialSessionId, {
-						owner: modelRegistry.getAuthStorageOwner(),
-					}) === undefined
-				)
+				if (modelRegistry.getTransferableCredentialRowId(model, credentialSessionId) === undefined)
 					throw new Error("Hosted children require a bound persisted credential row.");
 			} catch {
 				parentCapabilityGrant.revoke();
@@ -6525,7 +6511,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// Filter out ImageContent from all messages, replacing with text placeholder
 			return converted.map(msg => {
 				if (msg.role === "user" || msg.role === "toolResult") {
-					if (msg.role === "user" && msg.videoReferences) msg = { ...msg, videoReferences: undefined };
+					if (msg.role === "user" && (msg.videoReferences || msg.audioAttachments))
+						msg = { ...msg, videoReferences: undefined, audioAttachments: undefined };
 					if (msg.role === "toolResult" && msg.providerMetadata) msg = { ...msg, providerMetadata: undefined };
 					const content = msg.content;
 					if (Array.isArray(content)) {
