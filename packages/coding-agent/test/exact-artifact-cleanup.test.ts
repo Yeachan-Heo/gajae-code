@@ -89,8 +89,8 @@ describe("exact managed artifact cleanup", () => {
 	}
 
 	for (const code of ["invalid_request", "atomic_unavailable"]) {
-		it.skipIf(process.platform !== "linux")(
-			`keeps ordinary link publication but refuses unprovable staged rollback on ${code}`,
+		it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+			`uses only the post-unlink generation for staged rollback on ${code}`,
 			async () => {
 				const { root } = makeArtifactFixture();
 				const manager = new ArtifactManager(path.join(root, "explicit"));
@@ -99,6 +99,7 @@ describe("exact managed artifact cleanup", () => {
 				await attempt.replaceNamed("two.md", "two");
 				const publish = native.renameNoReplacePathAsync;
 				const link = vi.spyOn(native, "linkNoReplacePathAsync");
+				const receipt = vi.spyOn(native, "publishLinkedFileNoReplaceAsync");
 				const targets: string[] = [];
 				const hook = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
 					targets.push(args[1]);
@@ -115,11 +116,13 @@ describe("exact managed artifact cleanup", () => {
 					};
 				});
 				try {
-					await expect(manager.commitAttemptStaging(attempt, "terminal")).rejects.toThrow(
-						"artifact_staging_requires_atomic_file_rename",
-					);
+					await manager.commitAttemptStaging(attempt, "terminal");
 					expect(targets).toHaveLength(2);
+					expect(receipt).toHaveBeenCalledTimes(1);
 					expect(link).not.toHaveBeenCalled();
+					expect(fs.existsSync(receipt.mock.calls[0][0])).toBe(false);
+					expect(fs.statSync(targets[1]).nlink).toBe(1);
+					await manager.rollbackLastAttemptCommit(attempt);
 					for (const target of targets) expect(fs.existsSync(target)).toBe(false);
 					const ordinary = path.join(manager.dir, "ordinary.md");
 					await publishManagedFileNoReplace(ordinary, Buffer.from("ordinary"));
@@ -129,6 +132,52 @@ describe("exact managed artifact cleanup", () => {
 				} finally {
 					hook.mockRestore();
 					link.mockRestore();
+					receipt.mockRestore();
+				}
+			},
+		);
+	}
+	for (const fault of ["lost", "stale", "missing"] as const) {
+		it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+			`preserves an unproven link publication: ${fault}`,
+			async () => {
+				const { root } = makeArtifactFixture();
+				const manager = new ArtifactManager(path.join(root, "explicit"));
+				const attempt = await manager.createAttemptStaging("terminal");
+				await attempt.replaceNamed("one.md", "one");
+				const target = path.join(manager.dir, "one.md");
+				const publish = native.publishLinkedFileNoReplaceAsync;
+				const rename = vi.spyOn(native, "renameNoReplacePathAsync").mockResolvedValueOnce({
+					ok: false,
+					code: "invalid_request",
+					reason: "invalid_request",
+					primitive: "renameatx_np_excl",
+					mutationState: "not_committed",
+					durabilityState: "not_attempted",
+					phase: "preflight",
+					diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+				});
+				const linked = vi
+					.spyOn(native, "publishLinkedFileNoReplaceAsync")
+					.mockImplementationOnce(async (...args) => {
+						const result = await publish(...args);
+						if (!result.ok) throw new Error(`unexpected link failure: ${result.code}`);
+						if (fault === "lost") throw new Error("lost link reply");
+						if (fault === "missing") return { ...result, identity: undefined };
+						fs.copyFileSync(target, `${target}.new`);
+						fs.renameSync(`${target}.new`, target);
+						return result;
+					});
+				try {
+					const result = manager.commitAttemptStaging(attempt, "terminal");
+					await expect(result).rejects.toThrow(
+						fault === "stale" ? "rollback" : `one.md: ${fault === "lost" ? "unknown" : "committed"}`,
+					);
+					expect(linked).toHaveBeenCalledTimes(1);
+					expect(await Bun.file(target).text()).toBe("one");
+				} finally {
+					rename.mockRestore();
+					linked.mockRestore();
 				}
 			},
 		);

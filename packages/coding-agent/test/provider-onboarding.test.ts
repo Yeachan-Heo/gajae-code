@@ -3101,6 +3101,150 @@ describe("provider onboarding precommit cancellation", () => {
 		}
 	});
 
+	it("tells broker-backed sessions to use a different provider id instead of local logout", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "broker-move";
+		const oldBase = "https://old.broker-move.example/v1";
+		const newBase = "https://new.broker-move.example/v1";
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({
+				providers: {
+					[providerId]: {
+						baseUrl: oldBase,
+						api: "openai-responses",
+						models: [{ id: "old-model" }],
+					},
+				},
+			}),
+		);
+		const brokerStore = {
+			snapshotBacked: true,
+			exportSnapshot: () => ({ generation: 1, generatedAt: Date.now(), credentials: [] }),
+			set: async () => undefined,
+			remove: async () => undefined,
+			disableCredentialById: () => false,
+			reload: async () => undefined,
+		};
+		const failure = await addApiCompatibleProvider({
+			compatibility: "openai",
+			providerId,
+			baseUrl: newBase,
+			apiKey: "sk-new-secret",
+			models: ["new-model"],
+			modelsPath,
+			force: true,
+			authStorage: brokerStore,
+		}).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		const message = failure instanceof Error ? failure.message : String(failure);
+		expect(message).toContain("across origins");
+		expect(message).toContain("Use a different provider id for the new address");
+		expect(message).not.toContain("gjc accounts logout");
+		expect(message).not.toContain("auth-broker logout");
+		expect(await Bun.file(modelsPath).text()).toContain(oldBase);
+	});
+
+	it("tailors cross-origin refusal guidance to a runtime key instead of suggesting logout", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "runtime-move";
+		const setup = { compatibility: "openai" as const, providerId, modelsPath, models: ["old-model"] };
+		await addApiCompatibleProvider({ ...setup, baseUrl: "https://old.runtime.example/v1", apiKeyEnv: "OLD_KEY" });
+		const authStorage = await AuthStorage.create(getAgentDbPath());
+		try {
+			authStorage.setRuntimeApiKey(providerId, "sk-runtime");
+			const failure = await addApiCompatibleProvider({
+				...setup,
+				baseUrl: "https://new.runtime.example/v1",
+				apiKey: "sk-new",
+				force: true,
+				authStorage,
+			}).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			const message = failure instanceof Error ? failure.message : String(failure);
+			expect(message).toContain("across origins");
+			expect(message).toContain("runtime API key override");
+			expect(message).not.toContain("gjc accounts logout");
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("pins legacy stored credentials to the old origin before a confirmed move", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "legacy-move";
+		const oldBase = "https://old.legacy.example/v1";
+		const newBase = "https://new.legacy.example/v1";
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({
+				providers: {
+					[providerId]: {
+						baseUrl: oldBase,
+						api: "openai-responses",
+						models: [{ id: "old-model" }],
+					},
+				},
+			}),
+		);
+		const authStorage = await AuthStorage.create(getAgentDbPath());
+		try {
+			// Simulate a legacy row saved before origin bindings existed.
+			await authStorage.set(providerId, { type: "api_key", key: "sk-legacy" });
+			// A crash/failed rename after the credential fence must leave the old key bound
+			// to the old endpoint, never usable at the new one.
+			const renameSpy = vi.spyOn(fsSync, "renameSync").mockImplementationOnce(() => {
+				throw new Error("simulated crash after binding");
+			});
+			try {
+				await expect(
+					addApiCompatibleProvider({
+						compatibility: "openai",
+						providerId,
+						baseUrl: newBase,
+						keepStoredKey: true,
+						models: ["new-model"],
+						modelsPath,
+						force: true,
+						authStorage,
+						refuseOverSignIn: true,
+						beforeCommit: async () => undefined,
+						commit: renameFn => renameFn(),
+					}),
+				).rejects.toThrow("simulated crash");
+			} finally {
+				renameSpy.mockRestore();
+			}
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: oldBase })).toBe("sk-legacy");
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: newBase })).toBeUndefined();
+			expect(
+				authStorage.exportSnapshot().credentials.find(row => row.provider === providerId)?.credential.origin,
+			).toBe("https://old.legacy.example");
+			// A successful move with no new key keeps the binding on the old endpoint only.
+			await addApiCompatibleProvider({
+				compatibility: "openai",
+				providerId,
+				baseUrl: newBase,
+				keepStoredKey: true,
+				models: ["new-model"],
+				modelsPath,
+				force: true,
+				authStorage,
+				refuseOverSignIn: true,
+				beforeCommit: async () => undefined,
+				commit: renameFn => renameFn(),
+			});
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: newBase })).toBeUndefined();
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: oldBase })).toBe("sk-legacy");
+		} finally {
+			authStorage.close();
+		}
+	});
+
 	it("rechecks credentials inside the write lock immediately before renaming a moved provider", async () => {
 		const modelsPath = await tempModelsPath();
 		const providerId = "late-key";

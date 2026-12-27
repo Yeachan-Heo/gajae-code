@@ -856,6 +856,9 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 	if (typeof bindings.__piNativesConfinedFsV1 !== "function") {
 		throw new Error(`Loaded ${candidate} but it lacks required confined filesystem capability.`);
 	}
+	if (typeof bindings.publishLinkedFileNoReplaceAsync !== "function") {
+		throw new Error(`Loaded ${candidate} but it lacks required link receipt capability \`publishLinkedFileNoReplaceAsync\`.`);
+	}
 }
 
 function buildHelpMessage(ctx) {

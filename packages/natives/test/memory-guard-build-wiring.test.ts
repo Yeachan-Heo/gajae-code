@@ -31,6 +31,7 @@ describe("memory-guard native build wiring", () => {
 				probeWindowsJobMemory: () => ({}),
 				readOwnerOnlyFile: () => ({}),
 				__piNativesConfinedFsV1: () => ({}),
+				publishLinkedFileNoReplaceAsync: () => ({}),
 			}),
 		).toEqual(["currentExecutablePath"]);
 		expect(() =>
@@ -45,7 +46,7 @@ describe("memory-guard native build wiring", () => {
 				probeWindowsJobMemory: () => ({}),
 				currentExecutablePath: () => ({}),
 			}),
-		).toEqual(["readOwnerOnlyFile", "__piNativesConfinedFsV1"]);
+		).toEqual(["readOwnerOnlyFile", "__piNativesConfinedFsV1", "publishLinkedFileNoReplaceAsync"]);
 	});
 
 	it("requires the confined filesystem sentinel in embedded native addons", () => {
@@ -56,6 +57,6 @@ describe("memory-guard native build wiring", () => {
 				currentExecutablePath: () => ({}),
 				readOwnerOnlyFile: () => ({}),
 			}),
-		).toEqual(["__piNativesConfinedFsV1"]);
+		).toEqual(["__piNativesConfinedFsV1", "publishLinkedFileNoReplaceAsync"]);
 	});
 });

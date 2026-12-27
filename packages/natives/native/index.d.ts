@@ -3111,6 +3111,12 @@ export interface PtyStartOptions {
 export declare function ptyTimeoutCount(): bigint
 
 /**
+ * Publish closed staging and return authority for the final single-link
+ * generation. The caller remains responsible for syncing the parent directory.
+ */
+export declare function publishLinkedFileNoReplaceAsync(sourcePath: string, destinationPath: string, expected: NativeExactFileIdentity): Promise<NativeNoReplaceResult>
+
+/**
  * Write a content-addressed resident-cache blob under `dir` with owner-only
  * `0600` permissions and `O_NOFOLLOW`, or verify an existing `EEXIST` blob in
  * place without copying bytes back into JavaScript.
