@@ -4084,24 +4084,28 @@ export class ManagedSessionDescendantStore {
 		this.fsyncTree();
 	}
 
-	/** Keep potentially stalled path renames off the resident event loop during attempt issuance. */
-	async moveTreeNoReplaceAsync(
+	/** Attempt issuance must not use the general tree mover's replaceable directory placeholder. */
+	async moveTreeAtomicNoReplaceAsync(
 		sourceRelativePath: string,
 		destinationRelativePath: string,
 		expected: NativeDirectoryTreeSnapshot,
 	): Promise<NativeDirectoryTreeSnapshot> {
-		if (this.#authority) return this.moveTreeNoReplace(sourceRelativePath, destinationRelativePath, expected);
 		this.#beforeMutation();
 		this.#assertBound();
-		const moved = await nativeSessionStorage().renameNoReplacePathAsync(
-			this.#resolve(sourceRelativePath),
-			this.#resolve(destinationRelativePath),
-		);
-		return this.#finishTreeMove(
-			destinationRelativePath,
-			expected,
-			classifyNativePublishOutcome(moved, "direct_rename"),
-		);
+		const source = this.#resolve(sourceRelativePath);
+		const destination = this.#resolve(destinationRelativePath);
+		const authority = this.#authority;
+		if (authority && typeof authority.renameManagedTreeAtomicNoReplace !== "function") {
+			throw new ManagedTreeMoveOutcomeError("artifact_staging_requires_atomic_directory_rename", true);
+		}
+		const moved = authority
+			? authority.renameManagedTreeAtomicNoReplace(this.#relative(source), this.#relative(destination), expected)
+			: await nativeSessionStorage().renameNoReplacePathAsync(source, destination);
+		const outcome = classifyNativePublishOutcome(moved, authority ? "retained_tree" : "direct_rename");
+		if (renameFlagsUnsupported(outcome) && outcome.code === outcome.reason) {
+			throw new ManagedTreeMoveOutcomeError("artifact_staging_requires_atomic_directory_rename", true);
+		}
+		return this.#finishTreeMove(destinationRelativePath, expected, outcome);
 	}
 
 	moveTreeNoReplace(

@@ -709,7 +709,7 @@ export class ArtifactManager {
 			)
 				throw new Error("unsafe_staged_artifact");
 			try {
-				issued = await this.#store.moveTreeNoReplaceAsync(temporary, stagingRelativePath, empty);
+				issued = await this.#store.moveTreeAtomicNoReplaceAsync(temporary, stagingRelativePath, empty);
 			} catch (error) {
 				if (error instanceof ManagedTreeMoveOutcomeError && error.stagingCleanupSafe) {
 					try {
