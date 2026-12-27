@@ -502,7 +502,8 @@
 										"type": "string",
 										"enum": [
 											"text",
-											"image"
+											"image",
+											"audio"
 										]
 									}
 								},
@@ -920,7 +921,8 @@
 										"type": "string",
 										"enum": [
 											"text",
-											"image"
+											"image",
+											"audio"
 										]
 									}
 								},
