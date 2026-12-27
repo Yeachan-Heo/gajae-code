@@ -17,6 +17,8 @@ import {
 	type AssistantMessage,
 	type Context,
 	isAnthropicThinkingSignatureInvalidError,
+	isLocalDispatchRefusalMessage,
+	localDispatchRefusalErrorFromMessage,
 	type Model,
 	type SimpleStreamOptions,
 	supportsAnthropicOnDemandCompaction,
@@ -150,6 +152,7 @@ export async function requestAnthropicNativeCompaction(
 		throw abortError;
 	}
 	if (response.stopReason !== "stop") {
+		if (isLocalDispatchRefusalMessage(response)) throw localDispatchRefusalErrorFromMessage(response);
 		if (response.stopReason === "error" && rejectedThinkingSignature(response.errorStatus, response.errorMessage)) {
 			throw new Error(`${REJECTED_THINKING_SIGNATURE_REASON}: ${response.errorMessage}`);
 		}

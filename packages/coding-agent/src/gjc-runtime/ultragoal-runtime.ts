@@ -499,6 +499,7 @@ function parseNudgeBudgetValue(value: unknown): number | null {
 export async function resolveUltragoalNudgeBudget(
 	cwd: string,
 	agentDir?: string,
+	skipProjectSettings = false,
 ): Promise<{ budget: number; source: string }> {
 	const resolution = await resolveWorkflowSetting(cwd, "gjc.ultragoal.nudgeBudget", {
 		defaultValue: DEFAULT_ULTRAGOAL_NUDGE_BUDGET,
@@ -512,6 +513,7 @@ export async function resolveUltragoalNudgeBudget(
 		// `createAgentSession({ agentDir })` resolves against that directory
 		// instead of the process-global default.
 		agentDir: agentDir ?? (isSettingsInitialized() ? Settings.instance.getAgentDir() : undefined),
+		skipProjectSettings,
 	});
 	return { budget: resolution.value, source: resolution.source };
 }
@@ -1683,6 +1685,7 @@ export async function getUltragoalStatus(
 	cwd: string,
 	sessionId?: string | null,
 	agentDir?: string,
+	skipProjectSettings = false,
 ): Promise<UltragoalStatusSummary> {
 	const resolvedSessionId =
 		sessionId?.trim() ||
@@ -1734,7 +1737,7 @@ export async function getUltragoalStatus(
 			});
 	let nudgeFields: Partial<UltragoalStatusSummary> = {};
 	if (nudgeTarget) {
-		const { budget } = await resolveUltragoalNudgeBudget(cwd, agentDir);
+		const { budget } = await resolveUltragoalNudgeBudget(cwd, agentDir, skipProjectSettings);
 		const ledger = await readUltragoalLedger(cwd, resolvedSessionId);
 		const nudgeCount = countUltragoalNudges(ledger, nudgeTarget.goalId);
 		nudgeFields = {
@@ -6065,6 +6068,7 @@ async function dispatchUltragoalCommand(
 	args: string[],
 	cwd: string,
 	agentDir?: string,
+	skipProjectSettings = false,
 ): Promise<UltragoalCommandResult> {
 	// Help must not require a resolvable session; render it before session resolution.
 	const help = renderUltragoalHelp(args);
@@ -6110,7 +6114,10 @@ async function dispatchResolvedUltragoalCommand(
 		const json = hasFlag(args, "--json");
 		switch (command) {
 			case "status":
-				return { status: 0, stdout: renderStatus(await getUltragoalStatus(cwd, sessionId, agentDir), json) };
+				return {
+					status: 0,
+					stdout: renderStatus(await getUltragoalStatus(cwd, sessionId, agentDir, skipProjectSettings), json),
+				};
 			case "create":
 			case "create-goals": {
 				const mode = flagValue(args, "--gjc-goal-mode") === "per-story" ? "per-story" : "aggregate";
@@ -6399,6 +6406,7 @@ export async function reconcileUltragoalState(
 	agentDir?: string,
 	explicitSessionId?: string,
 	confirmedStop = false,
+	skipProjectSettings = false,
 ): Promise<void> {
 	const sessionId = explicitSessionId ?? currentUltragoalSessionId(cwd);
 	const reconcile = async (goalsPath: string) => {
@@ -6406,7 +6414,7 @@ export async function reconcileUltragoalState(
 		// The receipt-bound clear owns retirement, including retry after a partial write.
 		// Status must neither erase its evidence nor project an archived plan over a later mode.
 		if (plan?.supersededPlanSha256) return;
-		const summary = await getUltragoalStatus(cwd, sessionId, agentDir);
+		const summary = await getUltragoalStatus(cwd, sessionId, agentDir, skipProjectSettings);
 		if (!confirmedStop && summary.status === "held") return;
 		const phase = confirmedStop ? "cancelled" : summary.status;
 		if (phase === "goal-planning") return;
@@ -6532,13 +6540,14 @@ export async function reconcileUltragoalState(
 export async function runNativeUltragoalCommand(
 	args: string[],
 	cwd = process.cwd(),
-	options: { agentDir?: string } = {},
+	options: { agentDir?: string; skipProjectSettings?: boolean } = {},
 ): Promise<UltragoalCommandResult> {
 	const command = commandName(args);
-	const result = await dispatchUltragoalCommand(args, cwd, options.agentDir);
+	const skipProjectSettings = options.skipProjectSettings === true;
+	const result = await dispatchUltragoalCommand(args, cwd, options.agentDir, skipProjectSettings);
 	const isHelp = isUltragoalHelpInvocation(args);
 	if (!isHelp && result.status === 0 && RECONCILE_COMMANDS.has(command)) {
-		await reconcileUltragoalState(cwd, options.agentDir);
+		await reconcileUltragoalState(cwd, options.agentDir, undefined, false, skipProjectSettings);
 	}
 	return result;
 }

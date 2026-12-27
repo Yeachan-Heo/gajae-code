@@ -99,11 +99,13 @@ async function executeGoalOperation(session: ToolSession, params: GoalToolInput)
 		const resumed = await runtime.resumeGoal();
 		return buildGoalToolResponse(resumed.goal);
 	}
+	const skipProjectSettings = session.settings?.skipsProjectSettings === true || session.filesystemRoot !== undefined;
 	if (params.op === "pause") {
 		try {
 			await assertUltragoalPauseAllowed(
 				session.cwd,
 				session.getSessionAgentDir?.() ?? session.settings?.getAgentDir?.(),
+				skipProjectSettings,
 			);
 		} catch (error) {
 			throw new ToolError(error instanceof Error ? error.message : String(error));
@@ -118,6 +120,7 @@ async function executeGoalOperation(session: ToolSession, params: GoalToolInput)
 				currentGoal: session.getGoalModeState?.()?.goal ?? null,
 				sessionId: session.getSessionId?.(),
 				agentDir: session.getSessionAgentDir?.() ?? session.settings?.getAgentDir?.(),
+				skipProjectSettings,
 			});
 		} catch (error) {
 			throw new ToolError(error instanceof Error ? error.message : String(error));
@@ -131,6 +134,7 @@ async function executeGoalOperation(session: ToolSession, params: GoalToolInput)
 			currentGoal: session.getGoalModeState?.()?.goal ?? null,
 			sessionId: session.getSessionId?.(),
 			agentDir: session.getSessionAgentDir?.() ?? session.settings?.getAgentDir?.(),
+			skipProjectSettings,
 		});
 	} catch (error) {
 		throw new ToolError(error instanceof Error ? error.message : String(error));
