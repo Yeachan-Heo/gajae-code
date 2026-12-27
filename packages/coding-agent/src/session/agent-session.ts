@@ -5882,6 +5882,10 @@ export class AgentSession {
 
 	#providerSessionState = new Map<string, ProviderSessionState>();
 	#temporaryProviderSessionScopes: TemporaryProviderSessionScopeRecord[] = [];
+	/** Active maintenance one-shot calls that may still be streaming over session provider state. */
+	#activeMaintenanceProviderCalls = 0;
+	/** Provider session states retired during active maintenance; closed once all maintenance settles. */
+	readonly #deferredProviderSessionCloses = new Map<ProviderSessionState, { providerKey: string; reason: string }>();
 
 	/**
 	 * Provider keys for which the Anthropic fast-mode auto-fallback fired this
@@ -16099,6 +16103,7 @@ export class AgentSession {
 			this.#detachPersistErrorObserver(this.sessionManager);
 		}
 		this.#closeAllProviderSessions("dispose");
+		this.#flushDeferredProviderSessionCloses();
 		const hindsightState = this.getHindsightSessionState();
 		await awaitDisposeStep("hindsight state", hindsightState?.dispose() ?? Promise.resolve());
 		this.setHindsightSessionState(undefined);
@@ -16237,6 +16242,16 @@ export class AgentSession {
 	}
 
 	#closeProviderState(state: ProviderSessionState, providerKey: string, reason: string): void {
+		if (this.#activeMaintenanceProviderCalls > 0) {
+			if (!this.#deferredProviderSessionCloses.has(state)) {
+				this.#deferredProviderSessionCloses.set(state, { providerKey, reason });
+			}
+			return;
+		}
+		this.#closeProviderStateNow(state, providerKey, reason);
+	}
+
+	#closeProviderStateNow(state: ProviderSessionState, providerKey: string, reason: string): void {
 		try {
 			state.close();
 		} catch (error) {
@@ -16247,6 +16262,15 @@ export class AgentSession {
 				reason,
 				error: safeErrorDescription(error),
 			});
+		}
+	}
+
+	#flushDeferredProviderSessionCloses(): void {
+		if (this.#deferredProviderSessionCloses.size === 0) return;
+		const deferred = [...this.#deferredProviderSessionCloses];
+		this.#deferredProviderSessionCloses.clear();
+		for (const [state, { providerKey, reason }] of deferred) {
+			this.#closeProviderStateNow(state, providerKey, reason);
 		}
 	}
 
@@ -32575,27 +32599,29 @@ export class AgentSession {
 				handoffCredentialSnapshot,
 				handoffSignal,
 			);
-			const handoffText = await generateHandoff(
-				this.#withoutEphemeralCustomMessages(this.agent.state.messages),
-				model,
-				apiKey,
-				{
-					...this.#maintenanceProviderTransport(),
-					...(handoffFreshness ? { onProviderDispatch: handoffFreshness } : {}),
-					authCredentialType: this.#modelRegistry.getSessionCredentialType(
-						model.provider,
-						this.credentialSessionId,
-					),
-					systemPrompt: this.#baseSystemPrompt,
-					tools: this.agent.state.tools,
-					customInstructions,
-					promptExtension: this.settings.get("compaction.handoffPromptExtension") || undefined,
-					convertToLlm: messages => this.#summaryConvertToLlm(messages),
-					initiatorOverride: "agent",
-					metadata: this.agent.metadataForProvider(model.provider),
-					telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
-				},
-				handoffSignal,
+			const handoffText = await this.#withMaintenanceProviderLease(() =>
+				generateHandoff(
+					this.#withoutEphemeralCustomMessages(this.agent.state.messages),
+					model,
+					apiKey,
+					{
+						...this.#maintenanceProviderTransport(),
+						...(handoffFreshness ? { onProviderDispatch: handoffFreshness } : {}),
+						authCredentialType: this.#modelRegistry.getSessionCredentialType(
+							model.provider,
+							this.credentialSessionId,
+						),
+						systemPrompt: this.#baseSystemPrompt,
+						tools: this.agent.state.tools,
+						customInstructions,
+						promptExtension: this.settings.get("compaction.handoffPromptExtension") || undefined,
+						convertToLlm: messages => this.#summaryConvertToLlm(messages),
+						initiatorOverride: "agent",
+						metadata: this.agent.metadataForProvider(model.provider),
+						telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
+					},
+					handoffSignal,
+				),
 			);
 
 			if (handoffSignal.aborted) {
@@ -32662,7 +32688,12 @@ export class AgentSession {
 				prepared = await this.sessionManager.prepareNewSession(
 					previousSessionFile ? { parentSession: previousSessionFile } : undefined,
 				);
-				if (model) this.sessionManager.appendPreparedModelChange(prepared, `${model.provider}/${model.id}`);
+				const successorModel = this.model ?? model;
+				if (successorModel)
+					this.sessionManager.appendPreparedModelChange(
+						prepared,
+						`${successorModel.provider}/${successorModel.id}`,
+					);
 				this.sessionManager.appendPreparedThinkingLevelChange(prepared, this.thinkingLevel);
 				this.sessionManager.appendPreparedServiceTierChange(prepared, this.serviceTier ?? null);
 				this.sessionManager.appendPreparedCustomMessageEntry(
@@ -34742,6 +34773,22 @@ export class AgentSession {
 	}
 
 	/**
+	 * Run a maintenance one-shot call while deferring provider-session closes:
+	 * a model switch during the call retires the old state from the session map
+	 * (new turns get a fresh state) but leaves the in-flight WebSocket alive until
+	 * the maintenance call settles.
+	 */
+	async #withMaintenanceProviderLease<T>(run: () => Promise<T>): Promise<T> {
+		this.#activeMaintenanceProviderCalls++;
+		try {
+			return await run();
+		} finally {
+			this.#activeMaintenanceProviderCalls--;
+			if (this.#activeMaintenanceProviderCalls === 0) this.#flushDeferredProviderSessionCloses();
+		}
+	}
+
+	/**
 	 * Transport-affinity fields forwarded into local maintenance one-shot LLM
 	 * calls (compaction, handoff, branch summary) so they reuse the live turn's
 	 * provider session state and configured WebSocket transport preference
@@ -35120,21 +35167,23 @@ export class AgentSession {
 			try {
 				const liveProviderContext =
 					options?.buildProviderContext ?? this.#compactionProviderContextForCandidate(candidate);
-				return await compact(preparation, candidate, apiKey, customInstructions, signal, {
-					...options,
-					...this.#maintenanceProviderTransport(),
-					...this.#nativeCompactionRequestOptions(candidate),
-					...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
-					isUserAuthored: options?.isUserAuthored ?? isUserAuthoredQueuedMessage,
-					metadata: this.agent.metadataForProvider(candidate.provider),
-					convertToLlm: messages => this.#summaryConvertToLlm(messages),
-					telemetry,
-					authCredentialType: this.#modelRegistry.getSessionCredentialType(
-						candidate.provider,
-						this.credentialSessionId,
-					),
-					...(onProviderDispatch ? { onProviderDispatch } : {}),
-				});
+				return await this.#withMaintenanceProviderLease(() =>
+					compact(preparation, candidate, apiKey, customInstructions, signal, {
+						...options,
+						...this.#maintenanceProviderTransport(),
+						...this.#nativeCompactionRequestOptions(candidate),
+						...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
+						isUserAuthored: options?.isUserAuthored ?? isUserAuthoredQueuedMessage,
+						metadata: this.agent.metadataForProvider(candidate.provider),
+						convertToLlm: messages => this.#summaryConvertToLlm(messages),
+						telemetry,
+						authCredentialType: this.#modelRegistry.getSessionCredentialType(
+							candidate.provider,
+							this.credentialSessionId,
+						),
+						...(onProviderDispatch ? { onProviderDispatch } : {}),
+					}),
+				);
 			} catch (error) {
 				if (isLocalDispatchRefusalError(error)) throw error;
 				if (error instanceof SummarizationRefusedError) {
@@ -35720,24 +35769,26 @@ export class AgentSession {
 							);
 							const onProviderDispatch = composeProviderDispatchCallbacks(freshness);
 							const liveProviderContext = this.#compactionProviderContextForCandidate(candidate);
-							compactResult = await compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
-								...this.#maintenanceProviderTransport(),
-								...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
-								isUserAuthored: isUserAuthoredQueuedMessage,
-								promptOverride: compactionPrep.hookPrompt,
-								extraContext: compactionPrep.hookContext,
-								remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
-								...this.#nativeCompactionRequestOptions(candidate),
-								metadata: this.agent.metadataForProvider(candidate.provider),
-								initiatorOverride: "agent",
-								convertToLlm: messages => this.#summaryConvertToLlm(messages),
-								telemetry,
-								authCredentialType: this.#modelRegistry.getSessionCredentialType(
-									candidate.provider,
-									this.credentialSessionId,
-								),
-								...(onProviderDispatch ? { onProviderDispatch } : {}),
-							});
+							compactResult = await this.#withMaintenanceProviderLease(() =>
+								compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
+									...this.#maintenanceProviderTransport(),
+									...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
+									isUserAuthored: isUserAuthoredQueuedMessage,
+									promptOverride: compactionPrep.hookPrompt,
+									extraContext: compactionPrep.hookContext,
+									remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
+									...this.#nativeCompactionRequestOptions(candidate),
+									metadata: this.agent.metadataForProvider(candidate.provider),
+									initiatorOverride: "agent",
+									convertToLlm: messages => this.#summaryConvertToLlm(messages),
+									telemetry,
+									authCredentialType: this.#modelRegistry.getSessionCredentialType(
+										candidate.provider,
+										this.credentialSessionId,
+									),
+									...(onProviderDispatch ? { onProviderDispatch } : {}),
+								}),
+							);
 							break;
 						} catch (error) {
 							if (autoCompactionSignal.aborted) {
@@ -42196,29 +42247,32 @@ export class AgentSession {
 					throw new Error(`No API key for ${model.provider}`);
 				}
 				const branchSummarySettings = this.settings.getGroup("branchSummary");
+				const branchSummarySignal = this.#branchSummaryAbortController.signal;
 				const branchFreshness = createProviderSendFreshness(
 					this.#modelRegistry,
 					model,
 					this.credentialSessionId,
 					branchCredentialSnapshot,
-					this.#branchSummaryAbortController.signal,
+					branchSummarySignal,
 				);
-				const result = await generateBranchSummary(entriesToSummarize, {
-					...this.#maintenanceProviderTransport(),
-					...(branchFreshness ? { onProviderDispatch: branchFreshness } : {}),
-					authCredentialType: this.#modelRegistry.getSessionCredentialType(
-						model.provider,
-						this.credentialSessionId,
-					),
-					model,
-					apiKey,
-					signal: this.#branchSummaryAbortController.signal,
-					customInstructions: options.customInstructions,
-					reserveTokens: branchSummarySettings.reserveTokens,
-					metadata: this.agent.metadataForProvider(model.provider),
-					convertToLlm: messages => this.#summaryConvertToLlm(messages),
-					telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
-				});
+				const result = await this.#withMaintenanceProviderLease(() =>
+					generateBranchSummary(entriesToSummarize, {
+						...this.#maintenanceProviderTransport(),
+						...(branchFreshness ? { onProviderDispatch: branchFreshness } : {}),
+						authCredentialType: this.#modelRegistry.getSessionCredentialType(
+							model.provider,
+							this.credentialSessionId,
+						),
+						model,
+						apiKey,
+						signal: branchSummarySignal,
+						customInstructions: options.customInstructions,
+						reserveTokens: branchSummarySettings.reserveTokens,
+						metadata: this.agent.metadataForProvider(model.provider),
+						convertToLlm: messages => this.#summaryConvertToLlm(messages),
+						telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
+					}),
+				);
 				this.#branchSummaryAbortController = undefined;
 				if (result.aborted) {
 					return { cancelled: true, aborted: true };
