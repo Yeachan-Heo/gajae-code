@@ -194,6 +194,23 @@ describe("GJC state gate relevance", () => {
 		expect(withTarget.output).toBe("relevant=true\n");
 	});
 
+	test("a docs push still checks state changes in a coalesced predecessor and its own reversions", async () => {
+		const dir = await fixture();
+		const state = path.join(dir, "packages/coding-agent/src/gjc-runtime/state-runtime.ts");
+		await Bun.write(state, "original\n");
+		const green = await commit(dir);
+		await Bun.write(state, "pending\n");
+		const pending = await commit(dir);
+		await Bun.write(path.join(dir, "docs/guide.md"), "documentation only\n");
+		await commit(dir);
+		const env = { GITHUB_EVENT_NAME: "push", GITHUB_EVENT_BEFORE: pending, CI_DEV_TARGET_BASE_SHA: pending };
+		expect((await emitRelevance(dir, pending, env)).output).toBe("relevant=false\n");
+		expect((await emitRelevance(dir, green, env)).output).toBe("relevant=true\n");
+		await Bun.write(state, "original\n");
+		await commit(dir);
+		expect((await emitRelevance(dir, green, env)).output).toBe("relevant=true\n");
+	});
+
 	test("diff preserves removed relevant paths and newline filenames", async () => {
 		const dir = await fixture();
 		const old = "packages/coding-agent/src/old.ts";
@@ -240,7 +257,7 @@ describe("GJC state gate workflow dependency contract", () => {
 			expect(jobs[name].if).toBe("${{ needs.gjc-state-gates-relevance.result == 'success' && needs.gjc-state-gates-relevance.outputs.relevant == 'true' }}");
 		}
 		for (const name of ["gjc-state-gates-relevance", "gjc-state-gates-matrix"]) {
-			expect(jobs[name].env?.CI_DEV_TARGET_BASE_SHA).toBe("${{ github.event.pull_request.base.sha }}");
+			expect(jobs[name].env?.CI_DEV_TARGET_BASE_SHA).toBe("${{ github.event.pull_request.base.sha || github.event.before }}");
 			expect(jobs[name].steps.find(step => step.uses?.startsWith("actions/checkout@"))?.with?.ref).toBe("${{ github.event.pull_request.head.sha || github.sha }}");
 		}
 		const aggregate = jobs["gjc-state-gates"];

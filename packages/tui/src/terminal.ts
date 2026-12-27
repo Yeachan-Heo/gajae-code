@@ -4,6 +4,7 @@ import type { reassertRawTty as reassertRawTtyFn } from "@gajae-code/natives";
 import { $env, $flag, $pickenv } from "@gajae-code/utils";
 import { setKittyProtocolActive } from "./keys";
 import { StdinBuffer } from "./stdin-buffer";
+import { detectTerminalId, isPaseoEmbedder, isUnderTerminalMultiplexer, isUnderTmux } from "./terminal-capabilities";
 import { flushTerminalOutput, terminalWriterIsDead, writeTerminalOutput } from "./terminal-writer";
 
 type NativeReassertRawTty = typeof reassertRawTtyFn;
@@ -166,6 +167,10 @@ export interface Terminal {
 	// True for the real process stdin/stdout terminal (not virtual test terminals).
 	readonly isProcessTerminal?: boolean;
 
+	// A missing profile does not mean cells were clipped. Only adapters
+	// that know their backend discards the right edge should specify clip.
+	readonly resizeReflow?: "all" | "except-cursor" | "clip";
+
 	// Get terminal dimensions
 	get columns(): number;
 	get rows(): number;
@@ -313,10 +318,23 @@ function unsubscribeFromStdinErrors(subscriber: (err: Error) => void): void {
 type Osc11QuerySource = "startup" | "poll" | "mode2031";
 type Osc11QueuedSource = Exclude<Osc11QuerySource, "startup">;
 
+function detectResizeReflow(): Terminal["resizeReflow"] {
+	// A multiplexer owns the pane's history and can reflow independently
+	// of the outer host. Never inherit its cursor-line exception.
+	if (isUnderTmux()) return "all";
+	if (isUnderTerminalMultiplexer()) return undefined;
+	if (isAppleTerminal() || $env.TERM_PROGRAM === "herdr") return "all";
+	const id = detectTerminalId();
+	if (isPaseoEmbedder() || id === "vscode") return "except-cursor";
+	if (id === "base" || id === "trueColor") return undefined;
+	return "all";
+}
+
 /**
  * Real terminal using process.stdin/stdout
  */
 export class ProcessTerminal implements Terminal {
+	readonly resizeReflow: Terminal["resizeReflow"] = detectResizeReflow();
 	#wasRaw = false;
 	#inputHandler?: (data: string) => void;
 	#resizeHandler?: () => void;
