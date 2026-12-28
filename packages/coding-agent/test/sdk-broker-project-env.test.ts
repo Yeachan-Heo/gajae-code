@@ -66,17 +66,18 @@ async function probe(input: {
 	}
 	Object.assign(env, { HOME: home, GJC_CODING_AGENT_DIR: agentDir }, input.shell);
 	const argv = [process.execPath, ...(input.noEnvFile ? ["--no-env-file"] : []), PROBE, sessionCwd, HOST];
-	argv.push(path.join(home, "seen.json"));
+	const output = path.join(home, "seen.json");
+	argv.push(output);
 	if (input.otherAgentDir) {
 		const otherAgentDir = path.join(home, "other-agent");
 		fs.mkdirSync(otherAgentDir);
 		fs.writeFileSync(path.join(otherAgentDir, ".env"), dotenv(input.otherAgent ?? {}));
 		argv.push(otherAgentDir);
 	}
-	const proc = Bun.spawn(argv, { cwd, env, stdout: "pipe", stderr: "pipe" });
-	const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+	const proc = Bun.spawn(argv, { cwd, env, stdout: "ignore", stderr: "pipe" });
+	const stderr = await new Response(proc.stderr).text();
 	if ((await proc.exited) !== 0) throw new Error(`probe failed: ${stderr}`);
-	return JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as Seen;
+	return Bun.file(output).json();
 }
 
 describe.skipIf(process.platform === "win32")("the SDK broker and the .env of the project it was started from", () => {
@@ -88,8 +89,9 @@ describe.skipIf(process.platform === "win32")("the SDK broker and the .env of th
 	};
 	for (const noEnvFile of [false, true]) {
 		it(`keeps the project's values out of the broker and of sessions elsewhere (${noEnvFile ? "--no-env-file" : "autoload"})`, async () => {
-			const seen = await probe({ project, other: { PROBE_OTHER: "other" }, shell: { PROBE_SHELL: "s" }, noEnvFile });
-			const shell = { PROBE_SHELL: "s" };
+			// The report repeats this value across environments, exceeding the CI stdout buffer.
+			const shell = { PROBE_SHELL: "s".repeat(64 * 1024) };
+			const seen = await probe({ project, other: { PROBE_OTHER: "other" }, shell, noEnvFile });
 			expect(probed(seen.launched)).toEqual(shell);
 			expect(probed(seen.spawned)).toEqual(shell);
 			expect(probed(seen.inherited)).toEqual(shell);
