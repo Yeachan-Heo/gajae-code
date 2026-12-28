@@ -1097,6 +1097,8 @@ describe("broker host session storage configuration reuse", () => {
 			expect(reused.ownerId).toBe(fresh.ownerId);
 			expect(reused.pid).toBe(fresh.pid);
 			expect(await isBrokerReusable(fresh, { specifier: vaultModule, rejected: false })).toBe(true);
+			// A caller whose own selection was rejected must not reuse a broker bound to a trusted provider.
+			expect(await isBrokerReusable(fresh, { rejected: true })).toBe(false);
 			expect(await isBrokerReusable(fresh, { specifier: `${vaultModule}.other`, rejected: false })).toBe(false);
 			expect(await isBrokerReusable(old, { rejected: true })).toBe(false);
 			// An unset caller has no store to read a host-stored transcript with, so it must not

@@ -765,8 +765,9 @@ function brokerMatchesHostStorageExpectation(
 	expected: BrokerHostSessionStorageExpectation | undefined,
 ): boolean {
 	if (!expected) return true;
-	if (expected.rejected)
-		return discovery.hostSessionStorageRejected === 1 || discovery.hostSessionStorageModule !== undefined;
+	// A rejected selection fails closed: only a broker launched with the same rejection matches. A broker
+	// bound to a trusted provider must never serve a caller whose own selection was refused.
+	if (expected.rejected) return discovery.hostSessionStorageRejected === 1;
 	if (expected.specifier === undefined)
 		return discovery.hostSessionStorageModule === undefined && discovery.hostSessionStorageRejected !== 1;
 	if (discovery.hostSessionStorageModule === undefined || discovery.hostSessionStorageRejected === 1) return false;
