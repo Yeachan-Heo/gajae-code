@@ -13153,6 +13153,17 @@ export class AgentSession {
 						await this.#withSessionAdmission(
 							"prompt",
 							async () => {
+								const cancellationAdmissible = (): boolean => {
+									if (scheduledSignal.aborted || this.#isDisposed) {
+										skip("aborted_signal");
+										return false;
+									}
+									if (scheduledGeneration !== undefined && this.#promptGeneration !== scheduledGeneration) {
+										skip("generation_changed");
+										return false;
+									}
+									return true;
+								};
 								const canContinue = async (): Promise<boolean> => {
 									if (humanStopGeneration !== this.#humanGoalStopGeneration) {
 										skip("generation_changed");
@@ -13162,14 +13173,7 @@ export class AgentSession {
 										skip("queue_drained");
 										return false;
 									}
-									if (scheduledSignal.aborted || this.#isDisposed) {
-										skip("aborted_signal");
-										return false;
-									}
-									if (scheduledGeneration !== undefined && this.#promptGeneration !== scheduledGeneration) {
-										skip("generation_changed");
-										return false;
-									}
+									if (!cancellationAdmissible()) return false;
 									if (this.#cancelAndSubmitInProgress && !options?.allowDuringCancelAndSubmit) {
 										skip("queue_drained");
 										return false;
@@ -13184,6 +13188,7 @@ export class AgentSession {
 										skip("queue_drained");
 										return false;
 									}
+									if (!cancellationAdmissible()) return false;
 									if (humanStopGeneration !== this.#humanGoalStopGeneration) {
 										skip("generation_changed");
 										return false;
@@ -13221,7 +13226,7 @@ export class AgentSession {
 										if (!(error instanceof ModelUnavailableError)) throw error;
 										startRefusal = error;
 									}
-									if (!canContinue()) return;
+									if (!(await canContinue())) return;
 									// The refused batch left the queue, whether refused or wholly parked or dropped
 									// by the consumption hook. Whatever is still queued (or deferred behind it)
 									// gets its own continuation, which revalidates the model again.
@@ -13256,6 +13261,7 @@ export class AgentSession {
 										skip("queue_drained");
 										return;
 									}
+									if (!cancellationAdmissible()) return;
 									// Refresh media before claiming the predecessor lease. Decoding can yield,
 									// so the final admission fence and queue snapshot must still follow it.
 									if (!startRefusal && this.agent.hasQueuedMessages()) {
@@ -13268,7 +13274,7 @@ export class AgentSession {
 												scheduledSignal,
 												message.videoReferences,
 											);
-											if (!canContinue()) return;
+											if (!(await canContinue())) return;
 											if (prepared) message.videoReferences = prepared;
 											else delete message.videoReferences;
 										}

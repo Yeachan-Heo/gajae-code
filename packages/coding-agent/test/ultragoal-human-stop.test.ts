@@ -906,7 +906,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(prompt).not.toHaveBeenCalled();
 	});
 
-	async function runOverflowRetryFinalPredicate(stopDuringPredicate: boolean): Promise<void> {
+	async function runOverflowRetryFinalPredicate(mode: "none" | "stop" | "abort"): Promise<void> {
 		const h = await harness("steer", false, true, { goal: "user" });
 		const cwd = h.root.path();
 		const sessionId = h.manager.getSessionId();
@@ -940,6 +940,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		const continueSpy = vi.spyOn(h.session.agent, "continue").mockResolvedValue();
 		const continueQueuedSpy = vi.spyOn(h.session.agent, "continueQueuedMessages").mockResolvedValue();
 		const promptSpy = vi.spyOn(h.session.agent, "prompt").mockResolvedValue();
+		let aborting: Promise<void> | undefined;
 		try {
 			try {
 				const user = { role: "user" as const, content: "Resume after overflow", timestamp: Date.now() };
@@ -958,18 +959,24 @@ describe("human-authoritative Ultragoal stop", () => {
 				h.session.agent.emitExternalEvent({ type: "agent_end", messages: [overflow] });
 				await entered.promise;
 				expect(barrierHit).toBe(true);
-				if (stopDuringPredicate) {
+				if (mode === "stop") {
 					expect(h.session.activePromptHandle).toBeUndefined();
 					const stopped = await h.stop();
 					expect(stopped).toMatchObject({ cancelled: true, execution: { turn: "no_active_turn" } });
 					expect(fsSync.existsSync(inlineMarker)).toBe(true);
 					expect(fsSync.existsSync(humanCancellationPath(cwd, sessionId))).toBe(false);
+				} else if (mode === "abort") {
+					expect(h.session.activePromptHandle).toBeUndefined();
+					aborting = h.session.abort();
+					expect(fsSync.existsSync(inlineMarker)).toBe(false);
+					expect(fsSync.existsSync(humanCancellationPath(cwd, sessionId))).toBe(false);
 				}
 			} finally {
 				release.resolve();
+				if (aborting) await aborting;
 				await h.session.waitForIdle();
 			}
-			if (stopDuringPredicate) {
+			if (mode !== "none") {
 				expect(continueSpy).not.toHaveBeenCalled();
 				expect(continueQueuedSpy).not.toHaveBeenCalled();
 				expect(promptSpy).not.toHaveBeenCalled();
@@ -989,11 +996,15 @@ describe("human-authoritative Ultragoal stop", () => {
 	}
 
 	test("force drop during the final awaited overflow-retry predicate prevents continuation", async () => {
-		await runOverflowRetryFinalPredicate(true);
+		await runOverflowRetryFinalPredicate("stop");
+	});
+
+	test("ordinary abort during the final awaited overflow-retry predicate prevents continuation", async () => {
+		await runOverflowRetryFinalPredicate("abort");
 	});
 
 	test("overflow-retry continuation runs when the final awaited predicate completes without a stop", async () => {
-		await runOverflowRetryFinalPredicate(false);
+		await runOverflowRetryFinalPredicate("none");
 	});
 
 	test("force drop before the first plan publication fences a late create", async () => {

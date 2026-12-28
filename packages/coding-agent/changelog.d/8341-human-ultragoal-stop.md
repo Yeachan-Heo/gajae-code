@@ -9,3 +9,4 @@
 - Authenticate every stop marker with one canonical workspace path so reopening the session through an equivalent symlink alias still honors the force-drop fence.
 - Reject cwd rescope while the previous workspace carries an authenticated stopped-history fence, and retire pending inline-stop markers only when a later committed publication generation proves they predate it.
 - Bind stopped-history resumption to the human-stop generation captured when a message is admitted, so a pre-stop message completing behind a contended canonical publication cannot clear a newer force-drop marker.
+- Recheck scheduled cancellation and prompt generation after awaited continuation predicates, so an ordinary abort during overflow-retry admission cannot start a new model request.
