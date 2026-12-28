@@ -1899,6 +1899,42 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(await Bun.file(managedFile).text()).toBe(managedBytes);
 	});
 
+	it.each(["source", "destination"])("protects a rediscovered committed migration %s after rename", async endpoint => {
+		const { legacyFile, managedFile, id, scope } = await createPairedManagedSession();
+		const original = endpoint === "source" ? legacyFile : managedFile;
+		const other = endpoint === "source" ? managedFile : legacyFile;
+		const originalIdentity = identityOf(original);
+		const otherIdentity = identityOf(other);
+		const renamed = path.join(path.dirname(original), "renamed.jsonl");
+		await fs.rename(original, renamed);
+		const listing = listManagedCandidates(scope);
+		if (listing.kind !== "complete") throw new Error(listing.message);
+		expect(listing.owned.map(item => item.path)).toContain(renamed);
+
+		for (const file of [renamed, other]) {
+			const approval = captureTranscriptDeleteIdentity(file);
+			await expect(deleteSessionTranscript(file, managedOptions(id, approval))).rejects.toBeInstanceOf(
+				SessionMigrationBusyError,
+			);
+		}
+		expectNoTombstones(scope);
+		expect(identityOf(renamed)).toEqual(originalIdentity);
+		expect(identityOf(other)).toEqual(otherIdentity);
+	});
+
+	it("allows verified deletion of an independent copy beside a committed migration", async () => {
+		const { legacyFile, managedFile, id } = await createPairedManagedSession();
+		const source = identityOf(legacyFile);
+		const destination = identityOf(managedFile);
+		const copy = path.join(path.dirname(managedFile), "independent.jsonl");
+		await fs.copyFile(managedFile, copy);
+		const result = await deleteSessionTranscript(copy, managedOptions(id, captureTranscriptDeleteIdentity(copy)));
+		expect(result).toEqual({ kind: "deleted", transcriptCommitted: true });
+		expect(await fs.exists(copy)).toBe(false);
+		expect(identityOf(legacyFile)).toEqual(source);
+		expect(identityOf(managedFile)).toEqual(destination);
+	});
+
 	it("keeps existing CLI paired deletion behavior", async () => {
 		const { legacyFile, managedFile } = await createPairedManagedSession();
 

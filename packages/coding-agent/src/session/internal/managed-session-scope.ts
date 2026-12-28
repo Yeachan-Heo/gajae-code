@@ -6534,8 +6534,8 @@ function pendingMigrationForDelete(scope: ManagedScope, candidate: ManagedCandid
 		header?: { id?: unknown; cwd?: unknown };
 		identity?: { dev?: unknown; ino?: unknown };
 	};
-	// A directory entry can change spelling while the interrupted migration
-	// still owns the exact same file. Do not follow paths from receipt data.
+	// A migration endpoint can be renamed even after commit. Compare the
+	// persisted file identity without following paths from receipt data.
 	const sameFile = (endpoint: Endpoint): boolean =>
 		verified &&
 		endpoint.identity?.dev === String(candidate.identity.dev) &&
@@ -6565,11 +6565,22 @@ function pendingMigrationForDelete(scope: ManagedScope, candidate: ManagedCandid
 			record.schemaVersion !== 2 ||
 			record.policy !== "copy-retain" ||
 			record.scope !== expectedScope ||
-			(record.state !== "prepared" && record.state !== "artifact_detached" && record.state !== "published") ||
 			typeof record.source?.path !== "string" ||
-			typeof record.destination?.path !== "string"
+			typeof record.destination?.path !== "string" ||
+			record.source.sessionId !== candidate.sessionId ||
+			record.destination.sessionId !== candidate.sessionId ||
+			record.source.header?.id !== candidate.sessionId ||
+			record.destination.header?.id !== candidate.sessionId ||
+			record.source.header?.cwd !== candidate.cwd ||
+			record.destination.header?.cwd !== candidate.cwd
 		)
 			continue;
+		if (record.state === "committed") {
+			// A reused pathname or identical bytes alone do not identify a committed endpoint.
+			if (sameFile(record.source) || sameFile(record.destination)) return true;
+			continue;
+		}
+		if (record.state !== "prepared" && record.state !== "artifact_detached" && record.state !== "published") continue;
 		const source = samePath(record.source.path, candidate.path) || sameFile(record.source);
 		// Before publication the destination has no recorded inode. A v2 copy
 		// with the same scope, session and source bytes may already exist.
@@ -6580,17 +6591,7 @@ function pendingMigrationForDelete(scope: ManagedScope, candidate: ManagedCandid
 			record.source.sha256 === candidate.identity.sha256;
 		const destination =
 			samePath(record.destination.path, candidate.path) || sameFile(record.destination) || possibleCopy;
-		if (source ? !verified : !destination) continue;
-		if (
-			record.source.sessionId !== candidate.sessionId ||
-			record.destination.sessionId !== candidate.sessionId ||
-			record.source.header?.id !== candidate.sessionId ||
-			record.destination.header?.id !== candidate.sessionId ||
-			record.source.header?.cwd !== candidate.cwd ||
-			record.destination.header?.cwd !== candidate.cwd
-		)
-			continue;
-		return true;
+		if (source ? verified : destination) return true;
 	}
 	return false;
 }
