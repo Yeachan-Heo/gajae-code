@@ -1108,6 +1108,16 @@ describe("owner frame -> observability", () => {
 		"validated then restarted",
 		"legacy validating",
 		"direct legacy validating",
+		"legacy validating then recover",
+		"direct legacy validating then recover",
+		"legacy validating then late ACK",
+		"direct legacy validating then late ACK",
+		"legacy validating retry checks",
+		"direct legacy validating retry checks",
+		"late ACK retry checks",
+		"direct late ACK retry checks",
+		"late ACK retry checks lost proof",
+		"direct late ACK retry checks lost proof",
 		"legacy validating without validated",
 		"direct legacy validating without validated",
 		"legacy validating no SDK success",
@@ -1214,13 +1224,15 @@ describe("owner frame -> observability", () => {
 			if (history === "error" || history === "aborted") await rpc("agent_end", { stopReason: history });
 			else if (history !== "missing") await rpc("agent_end", end);
 			// Legacy operate could record the protocol ACK after the original command had already ended.
-			if (lateAck && !history.endsWith("missing late ACK")) await accepted();
+			if (lateAck && !history.endsWith("missing late ACK") && !history.includes("then late ACK")) await accepted();
 			if (history === "duplicate late ACK") await accepted();
 			// Legacy validate persisted validating before emitting its event, without a command binding.
 			if (history.includes("legacy validating")) {
 				state.lifecycle = "validating";
 				await writeSessionState(root, state);
 				if (!history.endsWith("without validated")) await append("validated", { count: 1 });
+				if (history.endsWith("then recover")) await append("recover_classified", { classification: "continue" });
+				if (history.endsWith("then late ACK")) await accepted();
 			}
 			if (history === "operate_started") await append("operate_started", { goal: "later" });
 			if (history === "prompt_accepted") await accepted();
@@ -1239,9 +1251,11 @@ describe("owner frame -> observability", () => {
 				restarted.legacyCompletedCommandId = "original";
 			}
 			const send = spyOn(restarted, "sendPrompt");
+			let failChecks = history.includes("retry checks");
 			owner = finishingOwner(restarted, {
 				...passingChecks,
 				async prOrIssue() {
+					if (failChecks) return { prUrl: null, issueArtifact: null };
 					if (history.endsWith("disconnect during validation")) {
 						restarted.live = false;
 						restarted.legacyCompletedCommandId = undefined;
@@ -1273,6 +1287,18 @@ describe("owner frame -> observability", () => {
 				}
 			}
 			const direct = history.startsWith("direct ");
+			if (failChecks) {
+				const first = await callEndpoint(info.socketPath, {
+					verb: direct ? "finalize" : "operate",
+					input: direct ? {} : { goal: "finish", maxIterations: 1 },
+				});
+				expect(first.ok).toBe(false);
+				expect((await readSessionState(root, SID))?.blockers).toContain("missing-pr-or-issue");
+				expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
+				expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+				failChecks = false;
+				if (history.endsWith("lost proof")) restarted.legacyCompletedCommandId = undefined;
+			}
 			const differentGoal = history.endsWith("different goal");
 			const result = await callEndpoint(info.socketPath, {
 				verb: direct ? "finalize" : "operate",
@@ -1290,6 +1316,14 @@ describe("owner frame -> observability", () => {
 					"validated then restarted",
 					"legacy validating",
 					"direct legacy validating",
+					"legacy validating then recover",
+					"direct legacy validating then recover",
+					"legacy validating then late ACK",
+					"direct legacy validating then late ACK",
+					"legacy validating retry checks",
+					"direct legacy validating retry checks",
+					"late ACK retry checks",
+					"direct late ACK retry checks",
 					"late ACK",
 					"direct late ACK",
 					"recovered",

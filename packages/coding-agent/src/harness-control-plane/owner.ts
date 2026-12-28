@@ -268,12 +268,12 @@ function finalizingCompletion(
 		// Old validation could overwrite finalizing. Only a completed, accepted
 		// execution followed by a real validation record explains that transition.
 		if (completed && event.state.lifecycle !== "finalizing") {
-			if (event.state.lifecycle !== "validating" || !accepted) return "invalid";
+			if (event.state.lifecycle !== "validating") return "invalid";
 			if (kind === "validated") {
 				const count = evidence.count;
 				if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return "invalid";
 				displacedByValidation = true;
-			} else if (!displacedByValidation || kind !== "owner_started") return "invalid";
+			} else if (!displacedByValidation) return "invalid";
 		}
 		if (kind === "owner_started") {
 			if (writer && (!completed || !accepted)) return "invalid";
@@ -291,6 +291,9 @@ function finalizingCompletion(
 		if (!writer || writer.ownerId !== event.writer?.ownerId || writer.leaseEpoch !== event.writer.leaseEpoch)
 			return "invalid";
 		if (completed && kind !== "prompt_accepted") {
+			// A failed finalization check is not a new execution. It is safe to
+			// retry the checks, but never to submit again or reuse a success receipt.
+			if ((kind === "operate_finalized" || kind === "finalized") && evidence.completed === false) continue;
 			// Old operate_started always preceded a dispatch, even while finalizing.
 			if (
 				kind !== "operate_resumed" &&
@@ -1376,6 +1379,14 @@ export class RuntimeOwner {
 				? this.#opts.transport.legacyCompletedCommandId
 				: undefined;
 		const finalizeChecks = this.#finalizeChecksForOwner(baseChecks, signal, legacyCommandId);
+		// The legacy record has no command ID. Keep finalizing as its durable
+		// dispatch fence even when checks fail, alongside the actual blockers.
+		const persistOperate = (lifecycle: SessionState["lifecycle"], blockers?: string[]) =>
+			this.#persistValidationLifecycle(
+				signal,
+				legacyCommandId && lifecycle === "blocked" ? "finalizing" : lifecycle,
+				blockers,
+			);
 		const emitOperateEvent = async (
 			severity: Severity,
 			kind: string,
@@ -1393,7 +1404,7 @@ export class RuntimeOwner {
 					: lifecycle === "completed"
 						? []
 						: undefined;
-				const persisted = await this.#persistValidationLifecycle(signal, lifecycle, blockers);
+				const persisted = await persistOperate(lifecycle, blockers);
 				if (!persisted.persisted) return;
 			}
 			if (kind === "operate_started" && state.lifecycle === "finalizing" && state.promptCommandId === undefined)
@@ -1429,7 +1440,7 @@ export class RuntimeOwner {
 		}
 		// Persist the loop's lifecycle/blockers from a fresh state under the same lock
 		// as retire so an older operation snapshot cannot resurrect terminal state.
-		const persisted = await this.#persistValidationLifecycle(signal, result.lifecycle, result.blockers);
+		const persisted = await persistOperate(result.lifecycle, result.blockers);
 		return this.#response(persisted.state, { operate: result }, result.completed && persisted.persisted);
 	}
 
@@ -1513,8 +1524,8 @@ export class RuntimeOwner {
 		}
 		const persisted = await this.#persistValidationLifecycle(
 			signal,
-			fin.completed ? "completed" : "blocked",
-			fin.completed ? undefined : fin.blockers,
+			fin.completed ? "completed" : legacyCommandId ? "finalizing" : "blocked",
+			fin.completed ? (legacyCommandId ? [] : undefined) : fin.blockers,
 		);
 		if (!persisted.persisted) {
 			return this.#response(persisted.state, { canceled: signal.aborted, finalize: fin }, false);
