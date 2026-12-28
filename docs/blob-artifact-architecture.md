@@ -192,7 +192,7 @@ Read tool integration:
 
 ## Resume
 
-- `ArtifactManager` scans existing `{id}.*.log` files on first allocation and continues numbering.
+- The flat-file `ArtifactManager` resumes above surviving payloads and claims using the [artifact ID rules](#artifact-ids-session-local-monotonic-integer).
 - `AgentOutputManager` scans existing `.md` output IDs and continues numbering.
 - `SessionManager` rehydrates blob refs to base64 on load.
 

@@ -1953,6 +1953,13 @@ function artifactRetentionReasons(entries: Dirent[]): Map<Dirent, string> {
 	let payloadId = -1;
 	for (const entry of entries) {
 		const spelling = artifactFileId(entry.name);
+		const digits = spelling ?? /^\.artifact-id-(\d+)$/.exec(entry.name)?.[1];
+		if (digits === undefined) continue;
+		const id = Number(digits);
+		if (!Number.isSafeInteger(id)) {
+			keep.set(entry, "artifact_id_out_of_range");
+			continue;
+		}
 		if (spelling !== undefined) {
 			// Even a non-regular peer affects lookup, but cannot stand in for
 			// a regular file when determining the allocation floor.
@@ -1963,12 +1970,7 @@ function artifactRetentionReasons(entries: Dirent[]): Map<Dirent, string> {
 			} else firstPayload.set(spelling, entry);
 		}
 		if (!entry.isFile() || entry.isSymbolicLink()) continue;
-		const digits = spelling ?? /^\.artifact-id-(\d+)$/.exec(entry.name)?.[1];
-		if (digits === undefined) continue;
-		const id = Number(digits);
-		if (!Number.isSafeInteger(id)) {
-			keep.set(entry, "artifact_id_out_of_range");
-		} else if (spelling !== undefined) {
+		if (spelling !== undefined) {
 			payloadId = Math.max(payloadId, id);
 		} else if (id > claimId) {
 			claimId = id;

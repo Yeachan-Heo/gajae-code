@@ -1843,6 +1843,7 @@ describe("gjc gc --disk (session tool artifacts)", () => {
 				{
 					".artifact-id-9007199254740992": "",
 					"9007199254740992.bash.log": "big",
+					"9007199254740992.edit.log": "peer",
 				},
 				10,
 			);
@@ -1869,6 +1870,7 @@ describe("gjc gc --disk (session tool artifacts)", () => {
 				expect(reasons.get("leading-zero-claim/.artifact-id-007")).toBe("keep:artifact_id_high_water_mark");
 				expect(reasons.get("out-of-range/.artifact-id-9007199254740992")).toBe("keep:artifact_id_out_of_range");
 				expect(reasons.get("out-of-range/9007199254740992.bash.log")).toBe("keep:artifact_id_out_of_range");
+				expect(reasons.get("out-of-range/9007199254740992.edit.log")).toBe("keep:artifact_id_out_of_range");
 				expect(reasons.get("superseded/.artifact-id-30")).toBe("keep:artifact_id_high_water_mark");
 			}
 			const reclaimable = [
@@ -1895,6 +1897,7 @@ describe("gjc gc --disk (session tool artifacts)", () => {
 			expect((await fsp.readdir(outOfRange)).sort()).toEqual([
 				".artifact-id-9007199254740992",
 				"9007199254740992.bash.log",
+				"9007199254740992.edit.log",
 			]);
 			expect(await fsp.readdir(superseded)).toEqual([".artifact-id-30"]);
 			expect(await new ArtifactManager(mixed).save("new", "bash")).toBe("8");
@@ -1919,7 +1922,10 @@ describe("gjc gc --disk (session tool artifacts)", () => {
 				spy.mockImplementation((async (dir: PathLike, options?: { withFileTypes?: true }) => {
 					const entries = await realReaddir(dir, options);
 					if (options?.withFileTypes && path.resolve(String(dir)) === directory) {
-						return entries.concat(Array<string | Dirent>(200_001 - entries.length).fill(entries[0]));
+						// The session size pass also sees this listing. Fill with skipped
+						// symlinks, not 200,000 duplicate lstat calls on the same payload.
+						const skipped = { name: "skipped", isSymbolicLink: () => true } as Dirent;
+						return entries.concat(Array<Dirent>(200_001 - entries.length).fill(skipped));
 					}
 					return entries;
 				}) as unknown as typeof fsp.readdir);
