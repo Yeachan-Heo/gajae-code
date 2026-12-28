@@ -1307,6 +1307,9 @@ describe("Broker spawn flow driver", () => {
 				let dispatches = 0;
 				let calls = 0;
 				let deadlineAt = 0;
+				let registeredAt: number | undefined;
+				const wallNow = Date.now.bind(Date);
+				using clock = spyOn(Date, "now");
 				let brokerRef: Broker | undefined;
 				const broker = new Broker({
 					agentDir,
@@ -1338,9 +1341,9 @@ describe("Broker spawn flow driver", () => {
 								return await awaitSpawnHostRegistration(brokerRef.index, input);
 							}
 							deadlineAt = input.deadlineAt;
-							// The host registers 2.1 s before the deadline, then publishes readiness.
-							await Bun.sleep(Math.max(0, input.deadlineAt - 2_100 - Date.now()));
-							expect(Date.now()).toBeLessThan(input.deadlineAt - 1_500);
+							// Pin publication to the incident timeline. A delayed timer must not turn
+							// a timely registration into a late one on a busy runner.
+							clock.mockReturnValue(input.deadlineAt - 2_100);
 							const host = await new SessionIndex(agentDir).open();
 							await host.append({
 								type: "host_registered",
@@ -1356,8 +1359,10 @@ describe("Broker spawn flow driver", () => {
 								await writeSessionLifecycleReady(input.stateRoot, input.childId, input.effectMarker);
 								await writeSessionLifecycleStartupCommit(input.stateRoot, input.childId, input.effectMarker);
 							}
-							// The observer only comes back 3.7 s past the deadline.
-							await Bun.sleep(Math.max(0, input.deadlineAt - Date.now()) + 3_700);
+							registeredAt = Date.now();
+							// Resume a ticking clock just past the 3.7 s overrun for the real reader.
+							const offset = input.deadlineAt + 3_701 - wallNow();
+							clock.mockImplementation(() => wallNow() + offset);
 							if (path_ === "recheck") return { ok: false as const, reason: "inconclusive" as const };
 							return {
 								ok: true as const,
@@ -1392,6 +1397,7 @@ describe("Broker spawn flow driver", () => {
 						{ ...spawnInput(), cwd: agentDir },
 						`incident-${path_}-${readiness}`,
 					);
+					expect(registeredAt).toBe(deadlineAt - 2_100);
 					expect(Date.now()).toBeGreaterThan(deadlineAt + 3_700);
 					const claim = await latestClaim(agentDir);
 					// Without published readiness there is no post-deadline recheck.
