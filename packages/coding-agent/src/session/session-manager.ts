@@ -2087,6 +2087,16 @@ const MANAGED_PRE_MUTATION_REPLACEMENT_CODES = new Set([
 	"acl_unknown",
 ]);
 
+/** Read-back found a peer write after replacement. Preserve the existing diagnostic,
+ * but never classify this as a pre-write refusal or retry the stale replacement. */
+class PublishedIdentityConflict extends ManagedCommittedMutationError {
+	constructor(relativePath: string) {
+		const conflict = new ManagedAppendIdentityMismatchError(relativePath);
+		super("replace", conflict);
+		this.message = conflict.message;
+	}
+}
+
 /** A replacement failure whose native result proves no destination mutation was published. */
 function isPreMutationReplacementRefusal(error: unknown): boolean {
 	if (!(error instanceof ManagedReplaceError) || error.stage !== "replacement") return false;
@@ -19059,7 +19069,7 @@ export class SessionManager {
 					written.sha256 !== crypto.createHash("sha256").update(bytes).digest("hex")
 				)
 					// Replacement succeeded. Keep the stale fence but never invite a second append.
-					throw new ManagedCommittedMutationError("replace", new ManagedAppendIdentityMismatchError(relativePath));
+					throw new PublishedIdentityConflict(relativePath);
 				this.#managedPersistExpectedIdentity = written;
 				this.#publishCommitMarkerFromCurrentTranscriptSync();
 				return;
@@ -20284,7 +20294,8 @@ export class SessionManager {
 		if (
 			this.destination.kind === "managed" &&
 			!this.#persistWriter &&
-			this.#persistError instanceof ManagedAppendIdentityMismatchError
+			(this.#persistError instanceof ManagedAppendIdentityMismatchError ||
+				this.#persistError instanceof PublishedIdentityConflict)
 		) {
 			// A refused repair cannot resolve a previous partial write. Release the stale
 			// owner without retrying the rewrite or reporting a clean close.
@@ -22474,10 +22485,10 @@ export class SessionManager {
 			}
 			this._persist(residentEntry);
 		} catch (error) {
-			if (error instanceof ManagedCommittedMutationError) {
+			if (!priorPersistenceError && error instanceof ManagedCommittedMutationError) {
 				if (sidecarAppendCharge > 0) activeRuntime?.accountant.release(sidecarAppendCharge);
 				if (sidecarTailCharge > 0) activeRuntime?.tailCache.release(sidecarTailCharge);
-				this.#needsFullRewriteOnNextPersist = true;
+				this.#needsFullRewriteOnNextPersist = !(error instanceof PublishedIdentityConflict);
 				if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
 				throw new SessionAppendPersistenceError("current_append", residentEntry.id, this.#persistError ?? error);
 			}
