@@ -2226,7 +2226,11 @@ export class OutputSink {
 				this.#artifactFinalizationFailed = true;
 				return undefined;
 			}
-			if (outcome.status === "failed") throw outcome.error;
+			if (outcome.status === "failed") {
+				this.#recordTerminalArtifactDiagnostic("failed", "terminal publication rejected");
+				this.#artifactFinalizationFailed = true;
+				return undefined;
+			}
 			const published = outcome.value;
 			if (published.status === "unavailable") {
 				this.#recordTerminalArtifactDiagnostic("unavailable");
@@ -2315,6 +2319,14 @@ export class OutputSink {
 		this.#columnEllipsisAdded = false;
 		this.#columnDroppedBytes = 0;
 		this.#columnTruncatedLines = 0;
+	}
+
+	/** The minimizer already attempted to store the raw stream. Do not publish that queue a second time. */
+	failTerminalPublication(diagnostic: string): void {
+		if (!this.#artifactPublisher || this.#artifactPath || this.#artifactPublishAttempted) return;
+		this.#pendingArtifactContent = undefined;
+		this.#artifactFinalizationFailed = true;
+		this.#recordTerminalArtifactDiagnostic("failed", diagnostic.replace(/^(?:failed|unavailable):\s*/u, ""));
 	}
 
 	async dump(notice?: string): Promise<OutputSummary> {

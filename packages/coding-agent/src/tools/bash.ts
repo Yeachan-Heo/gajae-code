@@ -84,8 +84,10 @@ import { expandInternalUrls, type InternalUrlExpansionOptions } from "./bash-ski
 import { longSleepAdvisory } from "./bash-sleep-advisory";
 import { checkComposerBashPolicy } from "./composer-bash-policy";
 import {
+	bashArtifactSaveFailureNotice,
 	formatArtifactReference,
 	formatStyledTruncationWarning,
+	hasBashArtifactFailureNotice,
 	type OutputMeta,
 	resolveBashOutputSinkHeadBytes,
 	resolveBashOutputSinkTailBytes,
@@ -210,7 +212,7 @@ function artifactSaveResultNotice(
 	result: BashOriginalArtifactSaveResult,
 	hasAlternateCompleteArtifact = false,
 ): string | undefined {
-	if (result.status === "failed") return `Bash output artifact save failed: ${result.diagnostic}`;
+	if (result.status === "failed") return bashArtifactSaveFailureNotice(result.diagnostic);
 	if (result.status === "unavailable" && !hasAlternateCompleteArtifact) {
 		return "Bash output artifact unavailable: full original output could not be stored because artifact storage is unavailable.";
 	}
@@ -310,23 +312,8 @@ function artifactWriterFailureNotice(result: BashResult | BashInteractiveResult)
 	return `Bash output artifact writer failed: ${normalized}`;
 }
 
-function artifactFailureNoticeCandidates(result: BashResult | BashInteractiveResult): string[] {
-	const diagnostic = artifactFailureDiagnosticForResult(result);
-	if (!diagnostic) return [];
-	if (diagnostic.startsWith("unavailable:")) {
-		const normalized = diagnostic.slice("unavailable:".length).trim();
-		return [
-			`Bash output artifact unavailable: ${normalized}`,
-			`Bash output artifact save failed: ${normalized}`,
-			`Bash output artifact writer failed: ${normalized}`,
-		];
-	}
-	const normalized = diagnostic.startsWith("failed:") ? diagnostic.slice("failed:".length).trim() : diagnostic;
-	return [`Bash output artifact save failed: ${normalized}`, `Bash output artifact writer failed: ${normalized}`];
-}
-
 function hasArtifactFailureNotice(text: string, result: BashResult | BashInteractiveResult): boolean {
-	return artifactFailureNoticeCandidates(result).some(candidate => text.includes(candidate));
+	return hasBashArtifactFailureNotice(text, artifactFailureDiagnosticForResult(result));
 }
 
 function completeOutputArtifactAvailable(

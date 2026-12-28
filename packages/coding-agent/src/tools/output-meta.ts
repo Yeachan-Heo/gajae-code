@@ -1292,7 +1292,21 @@ function maskExcerptSecrets(text: string, secrets: readonly string[]): string {
 	return end === 0 ? text : masked + text.slice(end);
 }
 
-// A missing ID here means the save threw, not that persistence was unavailable.
+export function bashArtifactSaveFailureNotice(diagnostic: string): string {
+	return `Bash output artifact save failed: ${diagnostic.replace(/^(?:failed|unavailable):\s*/u, "")}`;
+}
+
+export function hasBashArtifactFailureNotice(text: string, diagnostic: string | undefined): boolean {
+	if (!diagnostic) return false;
+	const normalized = diagnostic.replace(/^(?:failed|unavailable):\s*/u, "");
+	return (
+		text.includes(bashArtifactSaveFailureNotice(diagnostic)) ||
+		text.includes(`Bash output artifact writer failed: ${normalized}`) ||
+		(diagnostic.startsWith("unavailable:") && text.includes(`Bash output artifact unavailable: ${normalized}`))
+	);
+}
+
+// Without an ID, preserve the storage failure and mask secrets before truncating.
 function inlineExcerpt(
 	result: AgentToolResult,
 	text: string,
@@ -1379,9 +1393,12 @@ function inlineExcerpt(
 
 	const nextOffsetProp =
 		isToolOwnedWindow && priorTruncation?.nextOffset !== undefined ? { nextOffset: priorTruncation.nextOffset } : {};
+	const priorArtifactFailureDiagnostic = priorTruncation?.artifactFailureDiagnostic;
+	// A second truncation can drop a notice that was originally in the body.
 	const artifactFailureNoticeOwnerProp =
-		priorTruncation?.artifactFailureNoticeOwner !== undefined
-			? { artifactFailureNoticeOwner: priorTruncation.artifactFailureNoticeOwner }
+		priorTruncation?.artifactFailureNoticeOwner === "body" &&
+		hasBashArtifactFailureNotice(truncated.content, priorArtifactFailureDiagnostic)
+			? { artifactFailureNoticeOwner: "body" as const }
 			: {};
 
 	const truncationMeta: TruncationMeta =
@@ -1416,7 +1433,6 @@ function inlineExcerpt(
 					...artifactFailureNoticeOwnerProp,
 				};
 
-	const priorArtifactFailureDiagnostic = priorTruncation?.artifactFailureDiagnostic;
 	const artifactFailureDiagnostic =
 		artifactId === undefined
 			? (priorArtifactFailureDiagnostic ?? "no artifact reference is available")

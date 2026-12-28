@@ -26,7 +26,12 @@ import {
 } from "../session/streaming-output";
 import { type ConfineNetworkMode, sandboxedShellCommand } from "../tools/confine-sandbox";
 import { confineSourceWorkerRefusal } from "../tools/confine-source-worker";
-import { formatArtifactReference, resolveOutputMaxColumns, resolveOutputSinkHeadBytes } from "../tools/output-meta";
+import {
+	bashArtifactSaveFailureNotice,
+	formatArtifactReference,
+	resolveOutputMaxColumns,
+	resolveOutputSinkHeadBytes,
+} from "../tools/output-meta";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { IsolatedShell } from "./isolated-shell";
 import { NON_INTERACTIVE_ENV } from "./non-interactive-env";
@@ -327,7 +332,7 @@ function minimizedSaveNotice(
 	result: BashArtifactSaveResult,
 	summary: { artifactId?: string; artifactTruncatedBytes?: number; artifactFailureDiagnostic?: string },
 ): string | undefined {
-	if (result.status === "failed") return `Bash output artifact save failed: ${result.diagnostic}`;
+	if (result.status === "failed") return bashArtifactSaveFailureNotice(result.diagnostic);
 	if (result.status === "unavailable" && !completeRawArtifactAvailable(summary)) {
 		return "Bash output artifact unavailable: full original output could not be stored because artifact storage is unavailable.";
 	}
@@ -909,6 +914,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			} else {
 				minimizedSaveResult = normalizeMinimizedSaveResult(undefined, minimized.originalText);
 			}
+			if (minimizedSaveResult.status === "failed") sink.failTerminalPublication(minimizedSaveResult.diagnostic);
 			if (minimizedSaveResult.status === "saved") {
 				const sep = minimized.text.endsWith("\n") ? "" : "\n";
 				sink.push(`${sep}${minimizedArtifactFooter(minimizedSaveResult)}\n`);
