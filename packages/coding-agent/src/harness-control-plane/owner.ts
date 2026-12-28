@@ -254,6 +254,7 @@ function finalizingCompletion(
 	let started = false;
 	let accepted = false;
 	let completed = false;
+	let displacedByValidation = false;
 	for (const [index, event] of events.entries()) {
 		const { kind, evidence } = event;
 		if (
@@ -261,12 +262,21 @@ function finalizingCompletion(
 			!event.eventId ||
 			event.state?.sessionId !== state.sessionId ||
 			!evidence ||
-			evidence.commandId !== undefined ||
-			(completed && event.state.lifecycle !== "finalizing")
+			evidence.commandId !== undefined
 		)
 			return "invalid";
+		// Old validation could overwrite finalizing. Only a completed, accepted
+		// execution followed by a real validation record explains that transition.
+		if (completed && event.state.lifecycle !== "finalizing") {
+			if (event.state.lifecycle !== "validating" || !accepted) return "invalid";
+			if (kind === "validated") {
+				const count = evidence.count;
+				if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return "invalid";
+				displacedByValidation = true;
+			} else if (!displacedByValidation || kind !== "owner_started") return "invalid";
+		}
 		if (kind === "owner_started") {
-			if (writer && !completed) return "invalid";
+			if (writer && (!completed || !accepted)) return "invalid";
 			writer = event.writer;
 			if (
 				!writer?.ownerId ||
@@ -280,7 +290,7 @@ function finalizingCompletion(
 		}
 		if (!writer || writer.ownerId !== event.writer?.ownerId || writer.leaseEpoch !== event.writer.leaseEpoch)
 			return "invalid";
-		if (completed) {
+		if (completed && kind !== "prompt_accepted") {
 			// Old operate_started always preceded a dispatch, even while finalizing.
 			if (
 				kind !== "operate_resumed" &&
@@ -299,6 +309,9 @@ function finalizingCompletion(
 				originalGoal = evidence.goal;
 				break;
 			case "prompt_accepted": {
+				// Legacy operate logged its ACK after waiting for agent_start. A fast
+				// terminal could already have been persisted by the same owner.
+				if (completed && !originalGoal) return "invalid";
 				if (accepted || evidence.reason !== "protocol-ack-single-flight") return "invalid";
 				// Only direct submit stored the start cursor; operate stored the goal instead.
 				const cursor = evidence.agentStartCursor;
@@ -317,7 +330,7 @@ function finalizingCompletion(
 				if (evidence.signal !== "prompt-accepted") return "invalid";
 				break;
 			case "rpc_agent_completed":
-				if (!started || !accepted || event.state.lifecycle !== "finalizing") return "invalid";
+				if (!started || event.state.lifecycle !== "finalizing") return "invalid";
 				if (evidence.signal !== "completed" || evidence.stopReason !== "completed") return "invalid";
 				completed = true;
 				break;
@@ -329,7 +342,7 @@ function finalizingCompletion(
 				if (evidence.signal === "completed" || evidence.signal === "prompt-accepted") return "invalid";
 		}
 	}
-	if (!completed) return "invalid";
+	if (!completed || !accepted || (state.lifecycle === "validating" && !displacedByValidation)) return "invalid";
 	return goal !== undefined && originalGoal && originalGoal !== goal ? "goal-mismatch" : "verified";
 }
 
@@ -512,6 +525,18 @@ export class RuntimeOwner {
 				previous.lifecycle = "finalizing";
 				await this.#framePersistence.writeSessionState(root, previous);
 			}
+		}
+		// Repair only an evidenced legacy validation overwrite, before the
+		// identity fence or our owner_started event can obscure the original tape.
+		if (
+			previous?.lifecycle === "validating" &&
+			previous.promptCommandId === undefined &&
+			previous.completionEventId === undefined &&
+			!previous.blockers.includes(FAILED_PROMPT) &&
+			finalizingCompletion(previous, existing, this.#opts.transport) === "verified"
+		) {
+			previous.lifecycle = "finalizing";
+			await this.#framePersistence.writeSessionState(root, previous);
 		}
 		const resumeCommand = this.#missingCompletion?.commandId ?? (previous ? pendingCommand(previous) : undefined);
 		const replay = this.#opts.transport.initialReplay;

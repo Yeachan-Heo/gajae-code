@@ -1106,6 +1106,21 @@ describe("owner frame -> observability", () => {
 		"verified",
 		"validated",
 		"validated then restarted",
+		"legacy validating",
+		"direct legacy validating",
+		"legacy validating without validated",
+		"direct legacy validating without validated",
+		"legacy validating no SDK success",
+		"legacy validating different goal",
+		"late ACK",
+		"direct late ACK",
+		"direct missing late ACK",
+		"no owner acceptance",
+		"duplicate late ACK",
+		"other writer late ACK",
+		"direct other writer late ACK",
+		"late ACK no SDK success",
+		"late ACK different goal",
 		"recovered",
 		"direct recovered",
 		"recovered no SDK success",
@@ -1119,7 +1134,6 @@ describe("owner frame -> observability", () => {
 		"disconnect during validation",
 		"new command during validation",
 		"turn before acceptance",
-		"no owner acceptance",
 		"submit with start cursor",
 		"submit without start cursor",
 		"different goal",
@@ -1138,7 +1152,7 @@ describe("owner frame -> observability", () => {
 		"rpc_agent_failed",
 		"rpc_agent_completed",
 	]) {
-		it(`resumes legacy finalizing only with unambiguous completion evidence (${history})`, async () => {
+		it(`resumes legacy completion only with unambiguous completion evidence (${history})`, async () => {
 			owner = finishingOwner(new FrameTransport());
 			await owner.start();
 			await owner.stop();
@@ -1155,6 +1169,10 @@ describe("owner frame -> observability", () => {
 				cursor++;
 				return storage.appendEvent(root, SID, {
 					...started,
+					writer:
+						kind === "prompt_accepted" && history.includes("other writer late ACK")
+							? { ...started.writer, ownerId: "other" }
+							: started.writer,
 					eventId: `legacy-${cursor}`,
 					cursor,
 					createdAt: state.updatedAt,
@@ -1182,7 +1200,8 @@ describe("owner frame -> observability", () => {
 			if (history === "turn before agent start") await rpc("turn_start");
 			await rpc("agent_start", { commandId: "original" });
 			if (history === "turn before acceptance") await rpc("turn_start");
-			if (history !== "no owner acceptance") await accepted();
+			const lateAck = history.includes("late ACK");
+			if (!lateAck && history !== "no owner acceptance") await accepted();
 			if (!history.startsWith("turn before")) await rpc("turn_start");
 			if (history === "multiple turns") await rpc("turn_start");
 			// The old owner persisted finalizing before appending the commandless agent_end.
@@ -1194,6 +1213,15 @@ describe("owner frame -> observability", () => {
 			const end = history === "maintenance" ? {} : { commandId: "original", outcome };
 			if (history === "error" || history === "aborted") await rpc("agent_end", { stopReason: history });
 			else if (history !== "missing") await rpc("agent_end", end);
+			// Legacy operate could record the protocol ACK after the original command had already ended.
+			if (lateAck && !history.endsWith("missing late ACK")) await accepted();
+			if (history === "duplicate late ACK") await accepted();
+			// Legacy validate persisted validating before emitting its event, without a command binding.
+			if (history.includes("legacy validating")) {
+				state.lifecycle = "validating";
+				await writeSessionState(root, state);
+				if (!history.endsWith("without validated")) await append("validated", { count: 1 });
+			}
 			if (history === "operate_started") await append("operate_started", { goal: "later" });
 			if (history === "prompt_accepted") await accepted();
 			if (history === "rpc_agent_started") await rpc("agent_start");
@@ -1245,9 +1273,10 @@ describe("owner frame -> observability", () => {
 				}
 			}
 			const direct = history.startsWith("direct ");
+			const differentGoal = history.endsWith("different goal");
 			const result = await callEndpoint(info.socketPath, {
 				verb: direct ? "finalize" : "operate",
-				input: direct ? {} : { goal: history === "different goal" ? "other" : "finish", maxIterations: 1 },
+				input: direct ? {} : { goal: differentGoal ? "other" : "finish", maxIterations: 1 },
 			});
 			expect(send).not.toHaveBeenCalled();
 			if (history.endsWith("during validation")) {
@@ -1259,6 +1288,10 @@ describe("owner frame -> observability", () => {
 					"verified",
 					"validated",
 					"validated then restarted",
+					"legacy validating",
+					"direct legacy validating",
+					"late ACK",
+					"direct late ACK",
 					"recovered",
 					"direct recovered",
 					"direct verified",
@@ -1274,9 +1307,14 @@ describe("owner frame -> observability", () => {
 				expect(kinds.includes("operate_resumed")).toBe(!direct);
 				expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
 			} else {
-				if (history === "different goal")
+				if (differentGoal) {
 					expect(result).toMatchObject({ ok: false, evidence: { reason: "prompt-goal-mismatch" } });
-				else expect(result).toMatchObject({ ok: false, error: "frame-persistence-failed" });
+				} else if (history.includes("legacy validating")) {
+					expect(result).toMatchObject({ ok: false, evidence: { reason: "prompt-identity-unknown" } });
+					expect((await readSessionState(root, SID))?.lifecycle).toBe("validating");
+				} else {
+					expect(result).toMatchObject({ ok: false, error: "frame-persistence-failed" });
+				}
 				expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
 			}
 		});
