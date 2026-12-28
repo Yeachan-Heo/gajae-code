@@ -5404,6 +5404,7 @@ export class AgentSession {
 	/** MCP tool names skipped because a non-MCP tool already holds them. */
 	#startupTurnBarrier: Promise<void> | undefined;
 	#startupTurnBarrierPending = false;
+	#startupCatalogAwaited = false;
 	#pendingPythonMessages: Array<{
 		message: PythonExecutionMessage;
 		onPersisted?: () => void;
@@ -6783,6 +6784,18 @@ export class AgentSession {
 				: this.#disposeAbortController.signal;
 			try {
 				await awaitPromptInvocationPreflight(this.#awaitStartupTurnBarrier(startupSignal), startupSignal);
+				// Codex's account-scoped catalog appears only after startup discovery. Let it publish
+				// before the first Codex turn; prompt admission then rebinds the model to the current row.
+				const model = this.model;
+				if (
+					!this.#startupCatalogAwaited &&
+					model?.provider === "openai-codex" &&
+					this.#modelRegistry.isCatalogModel?.(model)
+				) {
+					const discovery = this.#modelRegistry.pendingStartupDiscovery?.(this.credentialSessionId);
+					if (discovery) await awaitPromptInvocationPreflight(discovery, startupSignal);
+					this.#startupCatalogAwaited = true;
+				}
 			} catch (error) {
 				// An idle delivery is unrecoverable in exactly two cases: the session is being
 				// torn down, or startup readiness itself rejected (the barrier stays rejected
@@ -17903,6 +17916,14 @@ export class AgentSession {
 		return this.#allowsVideoRead(this.model) && this.agent.state.tools.some(tool => tool.name === "video_read");
 	}
 
+	/** Reading a workspace video requires an active, built-in video tool on its original transport. */
+	canReadVideo(): boolean {
+		const model = this.model;
+		if (this.#trustedPromptOnly || !model || !this.#canAttachVideo()) return false;
+		const baseUrl = this.#modelRegistry.getProviderBaseUrl?.(model.provider);
+		return !baseUrl || modelSupportsVideoAttachments({ ...model, baseUrl });
+	}
+
 	canReadAudio(): boolean {
 		const model = this.model;
 		return (
@@ -17963,7 +17984,13 @@ export class AgentSession {
 		this.#assertPromptAdmissionFence(fence);
 		// Older input_audio can be evicted at replay. Within this turn, mentions follow explicit
 		// attachments on the wire, so reserve their bytes first and restore prompt order below.
-		const budget = admissionBudget ?? getVideoMediaBudget(this.messages, "audio-admission");
+		const budget =
+			admissionBudget ??
+			getVideoMediaBudget(
+				this.messages,
+				"audio-admission",
+				modelSupportsCodexVideoFrames(this.model) ? "codex" : "native",
+			);
 		const mentioned: AudioAttachment[] = [];
 		const diagnostics: string[] = [];
 		if (mentionPaths.length > 0) {
@@ -23066,7 +23093,11 @@ export class AgentSession {
 					const explicitAudio = genuineUserPrompt ? options?.audioAttachments : undefined;
 					const audioBudget =
 						genuineUserPrompt && (explicitAudio?.length || fileMentions.length) && this.canReadAudio()
-							? getVideoMediaBudget(this.messages, "audio-admission")
+							? getVideoMediaBudget(
+									this.messages,
+									"audio-admission",
+									modelSupportsCodexVideoFrames(this.model) ? "codex" : "native",
+								)
 							: undefined;
 					if (fileMentions.length === 0 && this.sessionManager.isFilesystemConfined() && genuineUserPrompt) {
 						const confinedAudioMentions = allFileMentions.filter(mention => this.#isAudioMentionPath(mention));
