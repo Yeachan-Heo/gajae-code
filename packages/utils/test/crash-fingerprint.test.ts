@@ -5,6 +5,11 @@ import {
 	computeCrashFingerprintV1,
 	computeCrashFingerprintV2,
 	computeCrashFingerprintV3,
+	computeCrashFingerprintV4,
+	computeHandledErrorFingerprint,
+	computeHandledErrorFingerprintV2,
+	computeHandledErrorFingerprintV3,
+	computeHandledErrorFingerprintV4,
 	formatCrashRecordMarker,
 	NO_APP_FRAME,
 	normalizeCrashFrames,
@@ -38,6 +43,68 @@ describe("normalizeCrashMessage", () => {
 		expect(historical.fingerprint).toBe("20a425c9f49be2245e39b3aa95ea0ce5");
 		expect(current.version).toBe(CRASH_FINGERPRINT_VERSION);
 		expect(current.fingerprint).not.toBe(historical.fingerprint);
+	});
+
+	it("versions multiline credential normalization while retaining the frozen v3 fatal identity", () => {
+		const input = {
+			name: "Error",
+			message: 'password="first\nsecond"x\ntrace: safe',
+			stack: "Error: boom\n    at fn (/opt/gjc/packages/utils/src/x.ts:1:1)",
+		};
+		const historical = computeCrashFingerprintV3(input, OPTIONS);
+		expect(historical.fingerprint).toBe("954bdbd7ef84c55bd12c116c09093c34");
+		expect(historical.version).toBe(3);
+		// Displayed fields use current redaction even when verifying a v3 identity.
+		expect(historical.messageClass).toBe('password="«redacted» «redacted» «redacted»');
+		expect(historical.messageClass).not.toContain("trace: safe");
+		const current = computeCrashFingerprint(input, OPTIONS);
+		expect(current.version).toBe(CRASH_FINGERPRINT_VERSION);
+		expect(current.fingerprint).not.toBe(historical.fingerprint);
+	});
+
+	it("records v3 and current handled-error versions without splitting message-indifferent identity", () => {
+		const input = {
+			name: "Error",
+			message: 'password="first\nsecond"x\ntrace: safe',
+			stack: "Error: boom\n    at fn (/opt/gjc/packages/utils/src/x.ts:1:1)",
+		};
+		const historical = computeHandledErrorFingerprintV3(input, OPTIONS);
+		expect(historical.fingerprint).toBe("ba292f7d34cda131dc28f566f4262e53");
+		expect(historical.version).toBe(3);
+		expect(historical.messageClass).not.toContain("trace: safe");
+		const current = computeHandledErrorFingerprint(input, OPTIONS);
+		expect(current.fingerprint).toBe(historical.fingerprint);
+		expect(current.version).toBe(CRASH_FINGERPRINT_VERSION);
+	});
+
+	it("keeps unaffected fatal and handled identities across v2, v3, v4 and v5", () => {
+		const input = { name: "Error", message: "connection refused", stack: "" };
+		const fatal = [
+			computeCrashFingerprintV2(input, OPTIONS),
+			computeCrashFingerprintV3(input, OPTIONS),
+			computeCrashFingerprintV4(input, OPTIONS),
+			computeCrashFingerprint(input, OPTIONS),
+		];
+		expect(fatal.map(result => result.fingerprint)).toEqual([
+			"cb74bb9fb80e37acf5d1e81d52f1052f",
+			"cb74bb9fb80e37acf5d1e81d52f1052f",
+			"cb74bb9fb80e37acf5d1e81d52f1052f",
+			"cb74bb9fb80e37acf5d1e81d52f1052f",
+		]);
+		expect(fatal.map(result => result.version)).toEqual([2, 3, 4, CRASH_FINGERPRINT_VERSION]);
+		const handled = [
+			computeHandledErrorFingerprintV2(input, OPTIONS),
+			computeHandledErrorFingerprintV3(input, OPTIONS),
+			computeHandledErrorFingerprintV4(input, OPTIONS),
+			computeHandledErrorFingerprint(input, OPTIONS),
+		];
+		expect(handled.map(result => result.fingerprint)).toEqual([
+			"5b7085bc8b247a726f7a61d2a6d1bbcc",
+			"5b7085bc8b247a726f7a61d2a6d1bbcc",
+			"5b7085bc8b247a726f7a61d2a6d1bbcc",
+			"5b7085bc8b247a726f7a61d2a6d1bbcc",
+		]);
+		expect(handled.map(result => result.version)).toEqual([2, 3, 4, CRASH_FINGERPRINT_VERSION]);
 	});
 
 	it("collapses absolute paths, home prefixes and high-entropy ids", () => {
@@ -151,6 +218,13 @@ describe("computeCrashFingerprint", () => {
 			{ ...OPTIONS, alreadyMasked: true },
 		);
 		expect(folded.fingerprint).toBe("1ff9bf2ab48c25721e3b36af9bd89c0a");
+
+		const input = { name: "Error", message: "Basic «redacted-auth»", stack: "" };
+		const masked = { ...OPTIONS, alreadyMasked: true };
+		expect(computeCrashFingerprintV4(input, masked).fingerprint).toBe(folded.fingerprint);
+		expect(computeCrashFingerprintV4(input, { ...masked, preserveV3LiteralAuthMarkers: true }).fingerprint).toBe(
+			persisted.fingerprint,
+		);
 	});
 
 	const stackFor = (root: string, line: number) =>
@@ -213,6 +287,24 @@ describe("computeCrashFingerprint", () => {
 		);
 	});
 
+	it("pins historical v1 fingerprints for even-backslash quoted credentials", () => {
+		const backslash = "\\";
+		const evenBackslash = backslash.repeat(2);
+		const evenBacktickOpener = `${evenBackslash}\``;
+		const cases: Array<[string, string]> = [
+			[`password=${evenBacktickOpener}first\` note=keep`, "beca546df080b2839fe5b1fca860924a"],
+			[`password=${evenBackslash}"first" note=keep`, "1a7b9e330ef1197662ed784eed9f6125"],
+			[`password=${evenBackslash}'first' note=keep`, "e410c53f0ec76ac96d6ada4be2aa07db"],
+			[`password=${evenBacktickOpener}opaque-secret${backslash}`, "beca546df080b2839fe5b1fca860924a"],
+			[`userPassword=${evenBacktickOpener}opaque-secret${backslash}`, "844ad8a7186013429cd57d366594790b"],
+		];
+		for (const [message, expected] of cases) {
+			const historical = computeCrashFingerprintV1({ name: "Error", message, stack: "" }, OPTIONS);
+			expect(historical.version).toBe(1);
+			expect(historical.fingerprint).toBe(expected);
+		}
+	});
+
 	it("keeps the v1 fingerprint stable when a malformed preamble precedes a closed container", () => {
 		// 40 collapsed `<path>` prefixes stay under the 512-byte message cap, so the closed
 		// container below them is still fingerprinted. The hash is base 9bfbc54f90's value.
@@ -246,6 +338,17 @@ describe("crash record marker", () => {
 			version: 1,
 			recordId: "0123456789abcdef",
 		});
+	});
+
+	it("round-trips frozen v3, frozen v4 and current version markers", () => {
+		expect(CRASH_FINGERPRINT_VERSION).toBe(5);
+		for (const version of [3, 4, CRASH_FINGERPRINT_VERSION]) {
+			expect(parseCrashRecordMarker(formatCrashRecordMarker("b".repeat(32), version, "0123456789abcdef"))).toEqual({
+				fingerprint: "b".repeat(32),
+				version,
+				recordId: "0123456789abcdef",
+			});
+		}
 	});
 
 	it("refuses legacy records and malformed markers instead of guessing", () => {
