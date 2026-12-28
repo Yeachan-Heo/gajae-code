@@ -4826,18 +4826,29 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					await session.dispose();
 				}
 			} else if (mode === "pi/default") {
-				using refresh = vi.spyOn(modelRegistry, "refresh");
+				const settings = Settings.isolated({ modelRoles: { default: "other/removed" } });
+				const refresh = modelRegistry.refresh.bind(modelRegistry);
+				const recovered = vi.fn();
+				using _refresh = vi
+					.spyOn(modelRegistry, "refresh")
+					.mockImplementation((strategy, id, after, signal, options) => {
+						if (!options?.onRecovered) return refresh(strategy, id, after, signal, options);
+						settings.override("modelRoles", { default: "gateway/live" });
+						return refresh(strategy, id, after, signal, {
+							...options,
+							onRecovered: current => {
+								recovered();
+								options.onRecovered?.(current);
+							},
+						});
+					});
 				const { session } = await createAgentSession({
-					...commitSessionOptions(
-						commitSession(mode),
-						Settings.isolated({ modelRoles: { default: "gateway/live" } }),
-					),
+					...commitSessionOptions(commitSession(mode), settings),
 					modelRegistryStartupMutation: { owner: "cli-root", onAttempt: vi.fn() },
 				});
 				try {
-					expect(refresh.mock.calls.find(call => call[4]?.recoveryProviders)?.[4]?.recoveryProviders).toEqual(
-						new Set(["gateway"]),
-					);
+					expect(settings.getModelRole("default")).toBe("gateway/live");
+					expect(recovered).not.toHaveBeenCalled();
 					expect(session.model).toBeUndefined();
 				} finally {
 					await session.dispose();

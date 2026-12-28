@@ -100,7 +100,6 @@ import {
 	parseModelString,
 	refreshMissingQualifiedModelProviders,
 	resolveAllowedModels,
-	resolveConfiguredModelPatterns,
 	resolveModelChainWithAuth,
 	resolveModelRoleValue,
 	resolveStartupModelRefreshSelectors,
@@ -2879,7 +2878,9 @@ async function createRegisteredSession(
 		) {
 			await modelRegistry.refresh("online-if-uncached", credentialSessionId, undefined, undefined, {
 				recoveryProviders: new Set(
-					resolveConfiguredModelPatterns(defaultModelEntries, settings).map(entry => {
+					defaultModelEntries.map(entry => {
+						// The reload itself can change role bindings before selection.
+						if (entry.startsWith("pi/")) return "*";
 						// Globs and route suffixes can also match a raw ID under another provider.
 						// Only a plain, qualified literal proves a failed gateway is unrelated.
 						return /^([a-z0-9._-]+)\/[a-z0-9._-]+$/i.exec(entry)?.[1].toLowerCase() ?? "*";
