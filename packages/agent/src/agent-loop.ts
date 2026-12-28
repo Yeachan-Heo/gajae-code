@@ -1216,6 +1216,13 @@ function coerceToolResultProviderMetadata(raw: unknown): AgentToolResult["provid
 			return undefined;
 		return raw as AgentToolResult["providerMetadata"];
 	}
+	if (meta.type === "video_file") {
+		const output = meta.output;
+		if (!output || typeof output !== "object" || !("reference" in output)) return undefined;
+		const ref = output.reference;
+		if (!ref || typeof ref !== "object" || !("type" in ref) || ref.type !== "video") return undefined;
+		return raw as AgentToolResult["providerMetadata"];
+	}
 	if (meta.type !== "video_metadata" && meta.type !== "video_read") return undefined;
 	if (typeof meta.output !== "string" && (!meta.output || typeof meta.output !== "object")) return undefined;
 	return raw as AgentToolResult["providerMetadata"];

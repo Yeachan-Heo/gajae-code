@@ -91,6 +91,12 @@ export function getVideoMediaBudget(
 		if (includeRecordings && "providerMetadata" in message && message.providerMetadata?.type === "audio_read") {
 			budget.consume(message.providerMetadata.output.audio_url, true);
 		}
+		if ("providerMetadata" in message && message.providerMetadata?.type === "video_file") {
+			const { reference, frames } = message.providerMetadata.output;
+			const preview = reference.codexPreview;
+			const samples = typeof preview === "object" ? preview.frames : frames;
+			if (samples?.length) budget.consumeRead({ frames: samples });
+		}
 		if ("providerMetadata" in message && message.providerMetadata?.type === "video_read") {
 			const { output, codex } = message.providerMetadata;
 			if (typeof output !== "string") {

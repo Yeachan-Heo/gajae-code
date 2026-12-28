@@ -1,16 +1,26 @@
 import { modelSupportsCodexVideoFrames } from "../model-thinking";
-import type { Context, ImageContent, Message, Model, TextContent, VideoReadMediaWireOutput } from "../types";
+import type {
+	Context,
+	ImageContent,
+	Message,
+	Model,
+	TextContent,
+	VideoReadMediaWireOutput,
+	VideoReferenceContent,
+} from "../types";
 import { VideoMediaBudget } from "../video-limits";
+import { readVideoFileOutput } from "./openai-responses-video";
 
 /** Video images only exist in the final Codex request, never as portable image history. */
 export function hasCodexVideo(model: Model, context: Context): boolean {
-	return (
-		modelSupportsCodexVideoFrames(model) &&
-		context.tools?.some(tool => tool.name === "video_read") === true &&
-		context.messages.some(
-			message => message.role === "user" && message.videoReferences?.some(ref => ref.codexPreview !== undefined),
-		)
-	);
+	if (!modelSupportsCodexVideoFrames(model) || context.tools?.some(tool => tool.name === "video_read") !== true)
+		return false;
+	return context.messages.some(message => {
+		if (message.role === "user") {
+			return message.videoReferences?.some(ref => ref.codexPreview !== undefined) === true;
+		}
+		return readVideoFileOutput(message)?.reference.codexPreview !== undefined;
+	});
 }
 
 const JPEG = "data:image/jpeg;base64,";
@@ -40,6 +50,24 @@ export function projectCodexVideoFrames(messages: Message[]): Message[] {
 		remaining -= frames.length;
 		return frames.map(frame => ({ type: "image", mimeType: "image/jpeg", data: frame.image_url.slice(JPEG.length) }));
 	}
+	function previewParts(
+		videoId: string,
+		preview: NonNullable<VideoReferenceContent["codexPreview"]>,
+	): (TextContent | ImageContent)[] {
+		const label = `Video video_id=${videoId} (sampled visual preview; use video_read for audio or more frames)`;
+		if (typeof preview === "string") return [{ type: "text", text: `${label}: ${preview}` }];
+		const samples = images(preview.frames);
+		const parts: (TextContent | ImageContent)[] = [
+			{
+				type: "text",
+				text: `${label}, ${preview.durationSeconds}s, ${preview.width}x${preview.height}. ${samples.length ? "Sampled frames in time order:" : "Preview unavailable. Request a short interval with video_read."}`,
+			},
+		];
+		for (const [index, image] of samples.entries()) {
+			parts.push({ type: "text", text: `${preview.frames[index].timestamp_seconds.toFixed(3)}s` }, image);
+		}
+		return parts;
+	}
 	for (let i = projected.length - 1; i >= 0; i--) {
 		const msg = projected[i];
 		if (msg.role === "user" && msg.videoReferences?.length) {
@@ -47,19 +75,7 @@ export function projectCodexVideoFrames(messages: Message[]): Message[] {
 				typeof msg.content === "string" ? [{ type: "text", text: msg.content }] : [...msg.content];
 			for (const { videoId, codexPreview: preview } of msg.videoReferences) {
 				if (preview === undefined) continue;
-				const label = `Video video_id=${videoId} (sampled visual preview; use video_read for audio or more frames)`;
-				if (typeof preview === "string") {
-					content.push({ type: "text", text: `${label}: ${preview}` });
-					continue;
-				}
-				const samples = images(preview.frames);
-				content.push({
-					type: "text",
-					text: `${label}, ${preview.durationSeconds}s, ${preview.width}x${preview.height}. ${samples.length ? "Sampled frames in time order:" : "Preview unavailable. Request a short interval with video_read."}`,
-				});
-				for (const [index, image] of samples.entries()) {
-					content.push({ type: "text", text: `${preview.frames[index].timestamp_seconds.toFixed(3)}s` }, image);
-				}
+				content.push(...previewParts(videoId, preview));
 			}
 			projected[i] = { ...msg, content };
 		} else if (
@@ -85,6 +101,14 @@ export function projectCodexVideoFrames(messages: Message[]): Message[] {
 								{ type: "text", text: "Previous video frames unavailable. Request a shorter interval." },
 							]
 						: [...msg.content, ...samples],
+			};
+		} else if (msg.role === "toolResult") {
+			const reference = readVideoFileOutput(msg)?.reference;
+			if (reference?.codexPreview === undefined) continue;
+			projected[i] = {
+				...msg,
+				providerMetadata: undefined,
+				content: [...msg.content, ...previewParts(reference.videoId, reference.codexPreview)],
 			};
 		}
 	}
