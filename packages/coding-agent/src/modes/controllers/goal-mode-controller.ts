@@ -480,8 +480,26 @@ export class GoalModeController {
 		return current !== undefined && current.id !== restorationGoalId;
 	}
 
+	/** State fingerprint used to reject stale restoration after awaited cancellation checks. */
 	#goalOwnerId(session: AgentSession): string | undefined {
-		return session.getGoalModeState()?.goal?.id;
+		const state = session.getGoalModeState();
+		if (!state) return undefined;
+		const { goal } = state;
+		return JSON.stringify([
+			goal.id,
+			goal.objective,
+			goal.status,
+			goal.tokensUsed,
+			goal.timeUsedSeconds,
+			goal.createdAt,
+			goal.updatedAt,
+			goal.provenance?.source ?? null,
+			goal.provenance?.source === "ultragoal" ? goal.provenance.runId : null,
+			goal.provenance?.source === "ultragoal" ? goal.provenance.goalId : null,
+			state.enabled,
+			state.mode,
+			state.reason ?? null,
+		]);
 	}
 
 	async #restoreStillValid(session: AgentSession, sessionId: string, cwd: string, goalId: string): Promise<boolean> {

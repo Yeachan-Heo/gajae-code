@@ -852,4 +852,40 @@ describe("GoalModeController", () => {
 		expect(controller.enabled).toBe(true);
 		expect(gate.activeMode).toBe("goal");
 	});
+
+	test("a restore does not undo a same-goal pause during the initial cancellation check", async () => {
+		const goalA = restoreGoal("goal-a", "First");
+		const checkEntered = Promise.withResolvers<void>();
+		const checkRelease = Promise.withResolvers<boolean>();
+		let onThreadResumedCalls = 0;
+		const session = restoreSessionMock({
+			goal: goalA,
+			isGoalRunCancelled: async () => {
+				checkEntered.resolve();
+				return checkRelease.promise;
+			},
+			onThreadResumed: async () => {
+				onThreadResumedCalls++;
+				return { goal: goalA, enabled: true };
+			},
+		});
+		const { controller } = restoreHarness(
+			() => session,
+			() => "a",
+		);
+
+		const restoring = controller.restoreFromSession(restoreContext(goalA));
+		await checkEntered.promise;
+		await session.setGoalModeState({
+			enabled: false,
+			mode: "active",
+			goal: { ...goalA, status: "paused", updatedAt: 2 },
+		});
+		checkRelease.resolve(false);
+
+		expect(await restoring).toBe(false);
+		expect(onThreadResumedCalls).toBe(0);
+		expect(session.getGoalModeState()).toMatchObject({ enabled: false, goal: { id: "goal-a", status: "paused" } });
+		expect(controller.enabled).toBe(false);
+	});
 });
