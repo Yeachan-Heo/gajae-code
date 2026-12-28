@@ -39,6 +39,7 @@ export {
 	resolveSessionOwnership,
 	type SessionOwnershipDecision,
 } from "../session/internal/session-claim-set";
+export { findSessionOwnershipError, isTranscriptBusy } from "../session/passing-refusal";
 export {
 	checkSessionHandover,
 	handOverSession,
@@ -58,6 +59,7 @@ export {
 	type SessionOwnerHolder,
 	type SessionOwnerProbe,
 	type SessionOwnerSurface,
+	SessionOwnershipError,
 	type SessionOwnerUnknownReason,
 	sessionOwnerHolderPhrase,
 	/**
