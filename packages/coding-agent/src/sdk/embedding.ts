@@ -2,7 +2,7 @@ import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import { isRecord } from "@gajae-code/utils";
-import { hasStrictSessionSchema } from "../session/internal/bounded-transcript";
+import { inspectSessionSchema } from "../session/internal/bounded-transcript";
 import {
 	buildSessionContext,
 	type FileEntry,
@@ -15,6 +15,11 @@ import {
 import type { CreateAgentSessionResult } from "./session";
 import { parseStoredSessionEntriesStrict } from "./session-readonly/format";
 
+/** Read-only previews may traverse unknown entry kinds without displaying their contents. */
+export interface EmbeddedTranscriptReadOptions {
+	unknownEntries?: "topology";
+}
+
 /** Where a transcript stands on disk relative to one open session's copy of it. */
 export interface EmbeddedTranscriptTail {
 	/** Newest committed entry: where any surface that opens the transcript now lands. Null when empty. */
@@ -24,6 +29,8 @@ export interface EmbeddedTranscriptTail {
 	 * appends; after that it names this session's last known position in the file.
 	 */
 	held: string | null;
+	/** An unsupported entry was observed. Matching tail IDs do not imply the writer can resume. */
+	unknownEntries?: true;
 }
 
 /** File identity a full tail read was taken against. */
@@ -152,6 +159,7 @@ async function readBoundedTranscript(file: string): Promise<BoundedTranscriptRea
  */
 export async function readEmbeddedTranscriptTail(
 	session: Pick<CreateAgentSessionResult["session"], "sessionManager">,
+	options?: EmbeddedTranscriptReadOptions,
 ): Promise<EmbeddedTranscriptTail | undefined> {
 	const manager = session.sessionManager;
 	const file = manager.getSessionFile();
@@ -193,12 +201,15 @@ export async function readEmbeddedTranscriptTail(
 	const header = entries[0];
 	if (header?.type !== "session" || !isValidTranscriptId(header.id) || header.id !== sessionId) return undefined;
 	if (header.version === undefined || header.version < 2) return undefined;
-	if (!hasStrictSessionSchema(entries)) return undefined;
+	const schema = inspectSessionSchema(entries);
+	if (!schema || (schema === "unknown" && options?.unknownEntries !== "topology")) return undefined;
 	const sessionEntries = validatedSessionEntries(entries);
 	if (!sessionEntries) return undefined;
 	const entryIds = sessionEntries.map(entry => entry.id);
 	const held = manager.lastHeldEntryId(entryIds);
 	const tail: EmbeddedTranscriptTail = { committed: entryIds.at(-1) ?? null, held };
+	// Never serve a topology-only result to a subsequent strict reader.
+	if (schema === "unknown") return { ...tail, unknownEntries: true };
 	const after: TranscriptStamp = {
 		file,
 		sessionId,
@@ -222,6 +233,8 @@ export interface EmbeddedTranscriptHistory {
 	tail: string | null;
 	/** The entry the messages lead to. */
 	leafId: string | null;
+	/** The transcript contains unrecognized entry kinds whose payloads were not projected. */
+	unknownEntries?: true;
 	/** Present only when the selected conversation omitted a reserved restart seed, verified or not. */
 	restartSeedOmitted?: true;
 	/** That branch's conversation, excluding restart seeds not verified under the supplied policy. */
@@ -246,6 +259,7 @@ export async function readEmbeddedTranscriptHistory(
 	file: string,
 	leaf?: { entryId: string | null; whenTail?: string | null },
 	restartSeedPolicy?: RestartSeedProjectionPolicy,
+	options?: EmbeddedTranscriptReadOptions,
 ): Promise<EmbeddedTranscriptHistory | undefined> {
 	try {
 		const read = await readBoundedTranscript(file);
@@ -253,7 +267,7 @@ export async function readEmbeddedTranscriptHistory(
 		const entries = parseStoredSessionEntriesStrict<FileEntry>(
 			new TextDecoder("utf-8", { fatal: true }).decode(read.bytes),
 		);
-		return projectHistory(entries, leaf, restartSeedPolicy);
+		return projectHistory(entries, leaf, restartSeedPolicy, options);
 	} catch {
 		return undefined;
 	}
@@ -358,6 +372,7 @@ function projectHistory(
 	entries: FileEntry[],
 	leaf?: { entryId: string | null; whenTail?: string | null },
 	restartSeedPolicy?: RestartSeedProjectionPolicy,
+	options?: EmbeddedTranscriptReadOptions,
 ): EmbeddedTranscriptHistory | undefined {
 	const header = entries[0];
 	if (header?.type !== "session" || !isValidTranscriptId(header.id)) return undefined;
@@ -371,7 +386,8 @@ function projectHistory(
 	if (!sessionEntries) return undefined;
 	// Migration only shapes this in-memory copy; the file is never rewritten here.
 	migrateSessionEntries(entries);
-	if (!hasStrictSessionSchema(entries)) return undefined;
+	const schema = inspectSessionSchema(entries);
+	if (!schema || (schema === "unknown" && options?.unknownEntries !== "topology")) return undefined;
 	const tail = sessionEntries.at(-1)?.id ?? null;
 	const target = leaf?.entryId;
 	const parents = new Map(sessionEntries.map(entry => [entry.id, entry.parentId]));
@@ -396,6 +412,7 @@ function projectHistory(
 		tail,
 		leafId,
 		messages: context.messages,
+		...(schema === "unknown" ? { unknownEntries: true as const } : {}),
 		...(context.restartSeedOmitted ? { restartSeedOmitted: true as const } : {}),
 	};
 }
