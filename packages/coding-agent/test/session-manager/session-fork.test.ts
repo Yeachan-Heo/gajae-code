@@ -3,6 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as native from "@gajae-code/natives";
 import { TempDir } from "@gajae-code/utils";
+import { isEmbeddedWriteUncertain } from "../../src/sdk/embedding";
+import { ManagedSessionDescendantStore } from "../../src/session/internal/managed-session-storage";
 import {
 	SessionManager,
 	SessionManagerTestHooks,
@@ -254,6 +256,41 @@ describe("SessionManager fork transcript post-publication failures", () => {
 			injection.openSpy.mockRestore();
 			await session.close();
 		}
+	});
+
+	it("preserves a handed-off append across a failed fork and clears it on a successful fork", async () => {
+		using tempDir = TempDir.createSync("@gjc-fork-uncertain-");
+		const root = fs.realpathSync(tempDir.path());
+		const destination = SessionManager.managedDestination(root, root);
+		const { session, sourceFile } = await createSourceSession(root, destination);
+		const appendSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedIdentitySync")
+			.mockImplementationOnce(() => {
+				throw new Error("EIO: uncertain append");
+			});
+		try {
+			expect(() => session.appendMessage({ role: "user", content: "uncertain", timestamp: 2 })).toThrow(
+				"uncertain append",
+			);
+		} finally {
+			appendSpy.mockRestore();
+		}
+		expect(isEmbeddedWriteUncertain({ sessionManager: session })).toBe(true);
+
+		SessionManagerTestHooks.afterForkTranscriptPublished = () => {
+			throw new Error("fork_publish_failed");
+		};
+		try {
+			await expect(session.fork()).rejects.toThrow("fork_publish_failed");
+			expect(session.getSessionFile()).toBe(sourceFile);
+			expect(isEmbeddedWriteUncertain({ sessionManager: session })).toBe(true);
+		} finally {
+			SessionManagerTestHooks.afterForkTranscriptPublished = undefined;
+		}
+
+		await session.fork();
+		expect(isEmbeddedWriteUncertain({ sessionManager: session })).toBe(false);
+		await session.close();
 	});
 
 	it("refuses hash-only deletion when a delegating writer hides publication identity getters", async () => {

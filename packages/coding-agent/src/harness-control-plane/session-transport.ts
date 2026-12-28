@@ -50,6 +50,10 @@ export interface HarnessSessionTransport {
 	close(context?: HarnessSessionTransportCloseContext): Promise<void>;
 	/** Initial SDK history, when this transport supports replay. Idle does not settle a missing command. */
 	readonly initialReplay?: "complete" | "gap";
+	/** The sole correlated successful SDK run in an uninterrupted replay, invalidated by later activity. */
+	readonly legacyCompletedCommandId?: string;
+	/** Complete SDK generation replayed from sequence one despite an initial generation-zero reset. */
+	readonly legacyReplayGeneration?: number;
 	/** Deliver a missed terminal only for the persisted command, never replay start evidence. */
 	onEventFrame?(listener: (frame: Record<string, unknown>) => void, resumeCommandId?: string): () => void;
 	isLive?(): boolean;

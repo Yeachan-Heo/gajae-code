@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { ControlServer, callEndpoint } from "../../src/harness-control-plane/control-endpoint";
-import type { FinalizeChecks } from "../../src/harness-control-plane/finalize";
+import { type FinalizeChecks, ValidationObservationUncertainError } from "../../src/harness-control-plane/finalize";
 import { RuntimeOwner } from "../../src/harness-control-plane/owner";
 import { acquireLease, releaseLease } from "../../src/harness-control-plane/session-lease";
 import {
@@ -25,9 +25,13 @@ import {
 	type SessionHandle,
 	type SessionState,
 } from "../../src/harness-control-plane/types";
+import { observeAgentWireFrame } from "../../src/modes/shared/agent-wire/event-observation";
 
 /** In-process RPC that lets a test push event frames through the owner's onEventFrame path. */
 class FrameTransport implements HarnessSessionTransport {
+	initialReplay?: "complete" | "gap";
+	legacyCompletedCommandId?: string;
+	legacyReplayGeneration?: number;
 	cursor = 0;
 	live = true;
 	closeCalls = 0;
@@ -124,12 +128,12 @@ const passingChecks: FinalizeChecks = {
 	},
 };
 
-function finishingOwner(transport: FrameTransport): RuntimeOwner {
+function finishingOwner(transport: FrameTransport, checks = passingChecks): RuntimeOwner {
 	return new RuntimeOwner({
 		root,
 		sessionId: SID,
 		transport,
-		finalizeChecks: passingChecks,
+		finalizeChecks: checks,
 		validationCommands: [{ name: "test", command: "bun test" }],
 	});
 }
@@ -677,8 +681,50 @@ describe("owner frame -> observability", () => {
 		});
 	}
 
+	it.each([false, true])("resumes a validated completion without resending the goal (restart=%p)", async restart => {
+		const transport = new FrameTransport();
+		transport.waitForAgentStart = async () => ({ cursor: 1 });
+		const first = spyOn(transport, "sendPrompt");
+		owner = finishingOwner(transport);
+		let { socketPath } = await owner.start();
+		expect(await callEndpoint(socketPath, { verb: "submit", input: { prompt: "goal" } })).toMatchObject({ ok: true });
+		transport.emit({ type: "agent_end", commandId: "c" });
+		await waitForEventKind("rpc_agent_completed");
+		expect(await callEndpoint(socketPath, { verb: "validate", input: {} })).toMatchObject({ ok: true });
+		expect(await readReceiptIndex(root, SID, "validation")).toHaveLength(1);
+		const next = new FrameTransport();
+		const resent = spyOn(next, "sendPrompt");
+		if (restart) {
+			await owner.stop();
+			owner = finishingOwner(next);
+			({ socketPath } = await owner.start());
+		}
+		const result = await callEndpoint(socketPath, { verb: "operate", input: { goal: "goal", maxIterations: 0 } });
+		expect(first).toHaveBeenCalledTimes(1);
+		expect(resent).not.toHaveBeenCalled();
+		expect(result).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
+	});
+
+	it("does not certify a started command until its successful end", async () => {
+		const transport = new FrameTransport();
+		transport.waitForAgentStart = async () => ({ cursor: 1 });
+		owner = finishingOwner(transport);
+		const { socketPath } = await owner.start();
+		expect(await callEndpoint(socketPath, { verb: "submit", input: { prompt: "goal" } })).toMatchObject({ ok: true });
+		expect(await callEndpoint(socketPath, { verb: "finalize", input: {} })).toMatchObject({
+			ok: false,
+			state: { lifecycle: "observing" },
+			evidence: { reason: "prompt-terminal-pending" },
+		});
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+		transport.emit({ type: "agent_end", commandId: "c", outcome: { kind: "failed" } });
+		await waitForEventKind("rpc_agent_failed");
+		expect((await readSessionState(root, SID))?.blockers).toContain("prompt-terminal-failed");
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+	});
+
 	it("does not commit a completion receipt after a concurrent prompt failure", async () => {
-		await bindTurn("c");
 		const transport = new FrameTransport();
 		owner = new RuntimeOwner({
 			root,
@@ -688,6 +734,8 @@ describe("owner frame -> observability", () => {
 			finalizeChecks: {
 				...passingChecks,
 				async resolveCommit() {
+					// Admit the command after finalize preflight to exercise the receipt fence.
+					await bindTurn("c");
 					transport.emit({ type: "agent_end", commandId: "c", outcome: { kind: "failed" } });
 					await waitForEventKind("rpc_agent_failed");
 					return "abc123";
@@ -727,7 +775,6 @@ describe("owner frame -> observability", () => {
 	}
 
 	it("drains a queued prompt failure before writing receipts", async () => {
-		await bindTurn("c");
 		const transport = new FrameTransport();
 		const writing = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
@@ -748,6 +795,7 @@ describe("owner frame -> observability", () => {
 			finalizeChecks: {
 				...passingChecks,
 				async resolveCommit() {
+					await bindTurn("c");
 					transport.emit({ type: "tool_execution_start", toolName: "read", toolCallId: "held" });
 					transport.emit({ type: "agent_end", commandId: "c", outcome: { kind: "failed" } });
 					return "abc123";
@@ -1053,6 +1101,283 @@ describe("owner frame -> observability", () => {
 		expect(result).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
 	});
+
+	for (const history of [
+		"verified",
+		"validated",
+		"validated then restarted",
+		"legacy validating",
+		"direct legacy validating",
+		"legacy validating then recover",
+		"direct legacy validating then recover",
+		"legacy validating then late ACK",
+		"direct legacy validating then late ACK",
+		"legacy validating retry checks",
+		"direct legacy validating retry checks",
+		"late ACK retry checks",
+		"direct late ACK retry checks",
+		"late ACK retry checks uncertain lost proof",
+		"direct late ACK retry checks uncertain lost proof",
+		"legacy validating then late ACK before validated",
+		"direct legacy validating then late ACK before validated",
+		"legacy validating then late ACK before validated without validated",
+		"late ACK retry checks lost proof",
+		"direct late ACK retry checks lost proof",
+		"legacy validating without validated",
+		"direct legacy validating without validated",
+		"legacy validating no SDK success",
+		"legacy validating different goal",
+		"late ACK",
+		"direct late ACK",
+		"direct missing late ACK",
+		"no owner acceptance",
+		"duplicate late ACK",
+		"other writer late ACK",
+		"direct other writer late ACK",
+		"late ACK no SDK success",
+		"late ACK different goal",
+		"recovered",
+		"direct recovered",
+		"recovered no SDK success",
+		"direct verified",
+		"direct cancelled",
+		"direct no SDK success",
+		"direct disconnect during validation",
+		"multiple turns",
+		"newer host",
+		"turn before agent start",
+		"disconnect during validation",
+		"new command during validation",
+		"turn before acceptance",
+		"submit with start cursor",
+		"submit without start cursor",
+		"different goal",
+		"operate_started",
+		"rpc_turn_started",
+		"cancelled",
+		"maintenance",
+		"no SDK success",
+		"replay gap",
+		"missing",
+		"uncertain missing",
+		"direct uncertain missing",
+		"command-bound",
+		"error",
+		"aborted",
+		"rpc_agent_started",
+		"prompt_accepted",
+		"rpc_agent_failed",
+		"rpc_agent_completed",
+	]) {
+		it(`resumes legacy completion only with unambiguous completion evidence (${history})`, async () => {
+			owner = finishingOwner(new FrameTransport());
+			await owner.start();
+			await owner.stop();
+			const [started] = await readEvents(root, SID, 0);
+			if (started?.kind !== "owner_started") throw new Error("missing original owner event");
+			let cursor = started.cursor;
+			const state = seed(root);
+			delete state.promptCommandId;
+			const append = (
+				kind: string,
+				evidence: EventEnvelope["evidence"],
+				severity: EventEnvelope["severity"] = "info",
+			) => {
+				cursor++;
+				return storage.appendEvent(root, SID, {
+					...started,
+					writer:
+						kind === "prompt_accepted" && history.includes("other writer late ACK")
+							? { ...started.writer, ownerId: "other" }
+							: started.writer,
+					eventId: `legacy-${cursor}`,
+					cursor,
+					createdAt: state.updatedAt,
+					state: { ...started.state, lifecycle: state.lifecycle },
+					kind,
+					evidence,
+					severity,
+				});
+			};
+			const rpc = (type: string, fields: Record<string, unknown> = {}) => {
+				const event = { type, sessionId: SID, ...fields };
+				const mapped = observeAgentWireFrame({ type: "event", payload: { event_type: type, event } });
+				if (!mapped) throw new Error(`missing observation for ${type}`);
+				const evidence = { ...mapped.evidence, signal: mapped.signal };
+				if (type === "agent_end" && history === "command-bound") Object.assign(evidence, { commandId: "foreign" });
+				return append(mapped.kind, evidence, mapped.severity);
+			};
+			const accepted = () =>
+				append("prompt_accepted", {
+					reason: "protocol-ack-single-flight",
+					...(history === "submit with start cursor" ? { agentStartCursor: 1 } : {}),
+				});
+			const submitted = history.startsWith("submit ");
+			if (!submitted) await append("operate_started", { goal: "finish" });
+			if (history === "turn before agent start") await rpc("turn_start");
+			await rpc("agent_start", { commandId: "original" });
+			if (history === "turn before acceptance") await rpc("turn_start");
+			const lateAck = history.includes("late ACK");
+			if (!lateAck && history !== "no owner acceptance") await accepted();
+			if (!history.startsWith("turn before")) await rpc("turn_start");
+			if (history === "multiple turns") await rpc("turn_start");
+			// The old owner persisted finalizing before appending the commandless agent_end.
+			state.lifecycle = "finalizing";
+			await writeSessionState(root, state);
+			const outcome = history.endsWith("cancelled")
+				? { kind: "stopped", reason: "cancelled", provenance: "client_cancel" }
+				: { kind: "stopped", reason: "end_turn", provenance: "agent" };
+			const end = history === "maintenance" ? {} : { commandId: "original", outcome };
+			if (history === "error" || history === "aborted") await rpc("agent_end", { stopReason: history });
+			else if (!history.endsWith("missing")) await rpc("agent_end", end);
+			// Legacy operate could record the protocol ACK after the original command had already ended.
+			if (lateAck && !history.endsWith("missing late ACK") && !history.includes("then late ACK")) await accepted();
+			if (history === "duplicate late ACK") await accepted();
+			// Legacy validate persisted validating before emitting its event, without a command binding.
+			if (history.includes("legacy validating")) {
+				state.lifecycle = "validating";
+				await writeSessionState(root, state);
+				if (history.includes("before validated")) await accepted();
+				if (!history.endsWith("without validated")) await append("validated", { count: 1 });
+				if (history.endsWith("then recover")) await append("recover_classified", { classification: "continue" });
+				if (history.endsWith("then late ACK")) await accepted();
+			}
+			if (history === "operate_started") await append("operate_started", { goal: "later" });
+			if (history === "prompt_accepted") await accepted();
+			if (history === "rpc_agent_started") await rpc("agent_start");
+			if (history === "rpc_turn_started") await rpc("turn_start");
+			if (history === "rpc_agent_failed") await rpc("agent_failed");
+			if (history === "rpc_agent_completed") await rpc("agent_end", end);
+			// The legacy mapper drops the SDK outcome, even for cancellation and maintenance.
+			const restarted = new FrameTransport();
+			restarted.initialReplay = ["multiple turns", "newer host", "replay gap"].includes(history)
+				? "gap"
+				: "complete";
+			if (history === "multiple turns") restarted.legacyReplayGeneration = Date.parse(started.createdAt) - 1;
+			if (history === "newer host") restarted.legacyReplayGeneration = Date.parse(started.createdAt) + 1;
+			if (!["cancelled", "maintenance", "no SDK success"].some(reason => history.endsWith(reason))) {
+				restarted.legacyCompletedCommandId = "original";
+			}
+			const send = spyOn(restarted, "sendPrompt");
+			let failChecks = history.includes("retry checks");
+			let uncertain = false;
+			owner = finishingOwner(restarted, {
+				...passingChecks,
+				async runValidation(spec, signal) {
+					if (uncertain) throw new ValidationObservationUncertainError(spec.command, root);
+					return passingChecks.runValidation(spec, signal);
+				},
+				async prOrIssue() {
+					if (failChecks) return { prUrl: null, issueArtifact: null };
+					if (history.endsWith("disconnect during validation")) {
+						restarted.live = false;
+						restarted.legacyCompletedCommandId = undefined;
+					} else if (history === "new command during validation") {
+						restarted.emit({ type: "agent_start", commandId: "later" });
+						restarted.legacyCompletedCommandId = undefined;
+					}
+					return passingChecks.prOrIssue();
+				},
+			});
+			let info = await owner.start();
+			if (history.includes("recovered")) {
+				expect(await callEndpoint(info.socketPath, { verb: "recover", input: {} })).toMatchObject({
+					ok: true,
+					state: { lifecycle: "finalizing" },
+				});
+				expect((await readEvents(root, SID, 0)).at(-1)?.kind).toBe("recover_classified");
+			}
+			if (history.startsWith("validated")) {
+				expect(await callEndpoint(info.socketPath, { verb: "validate", input: {} })).toMatchObject({ ok: true });
+				if (history === "validated then restarted") {
+					await owner.stop();
+					const next = new FrameTransport();
+					next.initialReplay = "complete";
+					next.legacyCompletedCommandId = "original";
+					next.sendPrompt = restarted.sendPrompt;
+					owner = finishingOwner(next);
+					info = await owner.start();
+				}
+			}
+			const direct = history.startsWith("direct ");
+			if (failChecks) {
+				const first = await callEndpoint(info.socketPath, {
+					verb: direct ? "finalize" : "operate",
+					input: direct ? {} : { goal: "finish", maxIterations: 1 },
+				});
+				expect(first).toMatchObject({ ok: false });
+				expect((await readSessionState(root, SID))?.blockers).toContain("missing-pr-or-issue");
+				expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
+				expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+				failChecks = false;
+			}
+			if (history.includes("uncertain")) {
+				uncertain = true;
+				expect(await callEndpoint(info.socketPath, { verb: "validate", input: {} })).toMatchObject({
+					ok: false,
+					evidence: { uncertain: true },
+				});
+				uncertain = false;
+				expect((await readSessionState(root, SID))?.blockers).toContain("validation-unknown:test");
+				expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
+			}
+			if (history.endsWith("lost proof")) restarted.legacyCompletedCommandId = undefined;
+			const differentGoal = history.endsWith("different goal");
+			const result = await callEndpoint(info.socketPath, {
+				verb: direct ? "finalize" : "operate",
+				input: direct ? {} : { goal: differentGoal ? "other" : "finish", maxIterations: 1 },
+			});
+			expect(send).not.toHaveBeenCalled();
+			if (history.endsWith("during validation")) {
+				expect(restarted.legacyCompletedCommandId).toBeUndefined();
+				expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
+			}
+			if (
+				[
+					"verified",
+					"validated",
+					"validated then restarted",
+					"legacy validating",
+					"direct legacy validating",
+					"legacy validating then recover",
+					"direct legacy validating then recover",
+					"legacy validating then late ACK",
+					"direct legacy validating then late ACK",
+					"legacy validating then late ACK before validated",
+					"direct legacy validating then late ACK before validated",
+					"legacy validating retry checks",
+					"direct legacy validating retry checks",
+					"late ACK retry checks",
+					"direct late ACK retry checks",
+					"late ACK",
+					"direct late ACK",
+					"recovered",
+					"direct recovered",
+					"direct verified",
+					"multiple turns",
+					"turn before agent start",
+					"turn before acceptance",
+					"submit with start cursor",
+				].includes(history)
+			) {
+				expect(result).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
+				const kinds = (await readEvents(root, SID, 0)).map(event => event.kind);
+				expect(kinds.filter(kind => kind === "operate_started")).toHaveLength(submitted ? 0 : 1);
+				expect(kinds.includes("operate_resumed")).toBe(!direct);
+				expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
+			} else {
+				if (differentGoal) {
+					expect(result).toMatchObject({ ok: false, evidence: { reason: "prompt-goal-mismatch" } });
+				} else if (history.includes("legacy validating")) {
+					expect(result).toMatchObject({ ok: false, evidence: { reason: "prompt-identity-unknown" } });
+					expect((await readSessionState(root, SID))?.lifecycle).toBe("validating");
+				} else {
+					expect(result).toMatchObject({ ok: false, error: "frame-persistence-failed" });
+				}
+				expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+			}
+		});
+	}
 
 	it.each([
 		"absent",

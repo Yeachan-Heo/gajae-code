@@ -217,6 +217,160 @@ function hasCommandCompletion(state: SessionState, events: EventEnvelope[]): boo
 	);
 }
 
+// A manual review can start in finalizing without ever dispatching a turn.
+function isUndispatchedReview(state: SessionState, events: EventEnvelope[]): boolean {
+	return (
+		state.handle.mode === "review" &&
+		state.promptDigest === undefined &&
+		state.completionEventId === undefined &&
+		events.every(
+			event =>
+				event.state.sessionId === state.sessionId &&
+				(event.kind === "owner_started" ||
+					(event.kind === "validated" && event.evidence.reviewOnly === true && event.evidence.count === 0)),
+		)
+	);
+}
+
+function finalizingCompletion(
+	state: SessionState,
+	events: EventEnvelope[],
+	transport: HarnessSessionTransport,
+	goal?: string,
+): "verified" | "goal-mismatch" | "invalid" {
+	if (state.promptCommandId !== undefined || state.completionEventId !== undefined)
+		return hasCommandCompletion(state, events) ? "verified" : "invalid";
+	// Neither the legacy ACK nor its mapped terminal retained a command ID.
+	// Require a single owner submission AND a single successful SDK execution.
+	if (
+		state.promptDispatchPending !== undefined ||
+		state.promptStartPending !== undefined ||
+		state.promptDigest !== undefined ||
+		!transport.legacyCompletedCommandId
+	)
+		return "invalid";
+	if (transport.initialReplay !== "complete") {
+		// Production SDK generations are allocated at or above the host start
+		// time. A replacement host's complete ring cannot attest an older run.
+		const generation = transport.legacyReplayGeneration;
+		const first = events[0];
+		if (
+			transport.initialReplay !== "gap" ||
+			generation === undefined ||
+			!Number.isSafeInteger(generation) ||
+			generation <= 0 ||
+			!first ||
+			!(generation <= Date.parse(first.createdAt))
+		)
+			return "invalid";
+	}
+	let writer: EventEnvelope["writer"] | undefined;
+	let originalGoal: string | undefined;
+	let started = false;
+	let accepted = false;
+	let completed = false;
+	let displacedByValidation = false;
+	let validationPending = false;
+	for (const [index, event] of events.entries()) {
+		const { kind, evidence } = event;
+		if (
+			event.cursor !== index + 1 ||
+			!event.eventId ||
+			event.state?.sessionId !== state.sessionId ||
+			!evidence ||
+			evidence.commandId !== undefined
+		)
+			return "invalid";
+		// The old writer persisted validating before appending validated. Its
+		// operate ACK can race that append; require both by the end of the tape.
+		if (completed && event.state.lifecycle !== "finalizing") {
+			if (event.state.lifecycle !== "validating") return "invalid";
+			if (kind === "validated") {
+				const count = evidence.count;
+				if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return "invalid";
+				displacedByValidation = true;
+				validationPending = false;
+			} else if (!displacedByValidation) {
+				if (kind !== "prompt_accepted") return "invalid";
+				validationPending = true;
+			}
+		}
+		if (kind === "owner_started") {
+			if (writer && (!completed || !accepted || validationPending)) return "invalid";
+			writer = event.writer;
+			if (
+				!writer?.ownerId ||
+				writer.ownerId !== evidence.ownerId ||
+				!Number.isSafeInteger(writer.leaseEpoch) ||
+				writer.leaseEpoch < 1 ||
+				writer.leaseEpoch !== evidence.leaseEpoch
+			)
+				return "invalid";
+			continue;
+		}
+		if (!writer || writer.ownerId !== event.writer?.ownerId || writer.leaseEpoch !== event.writer.leaseEpoch)
+			return "invalid";
+		if (completed && kind !== "prompt_accepted") {
+			// A failed finalization check is not a new execution. It is safe to
+			// retry the checks, but never to submit again or reuse a success receipt.
+			if ((kind === "operate_finalized" || kind === "finalized") && evidence.completed === false) continue;
+			// Old operate_started always preceded a dispatch, even while finalizing.
+			if (
+				kind !== "operate_resumed" &&
+				kind !== "classified:continue" &&
+				kind !== "recover_classified" &&
+				kind !== "rpc_activity" &&
+				kind !== "validation_uncertain" &&
+				kind !== "validated"
+			)
+				return "invalid";
+			continue;
+		}
+		switch (kind) {
+			case "operate_started":
+				if (started || accepted || originalGoal || typeof evidence.goal !== "string" || !evidence.goal)
+					return "invalid";
+				originalGoal = evidence.goal;
+				break;
+			case "prompt_accepted": {
+				// Legacy operate logged its ACK after waiting for agent_start. A fast
+				// terminal could already have been persisted by the same owner.
+				if (completed && !originalGoal) return "invalid";
+				if (accepted || evidence.reason !== "protocol-ack-single-flight") return "invalid";
+				// Only direct submit stored the start cursor; operate stored the goal instead.
+				const cursor = evidence.agentStartCursor;
+				const direct = typeof cursor === "number" && Number.isSafeInteger(cursor) && cursor > 0;
+				if (originalGoal ? cursor !== undefined : !direct) return "invalid";
+				accepted = true;
+				break;
+			}
+			case "rpc_agent_started":
+				if (started || evidence.signal !== "SessionStart") return "invalid";
+				started = true;
+				break;
+			case "rpc_turn_started":
+				// A single SDK run can have many internal turns, not many owner ACKs.
+				// A turn may be broadcast while agent_start persistence is still pending.
+				if (evidence.signal !== "prompt-accepted") return "invalid";
+				break;
+			case "rpc_agent_completed":
+				if (!started || event.state.lifecycle !== "finalizing") return "invalid";
+				if (evidence.signal !== "completed" || evidence.stopReason !== "completed") return "invalid";
+				completed = true;
+				break;
+			case "prompt_not_accepted":
+			case "rpc_agent_failed":
+			case "rpc_agent_end_pending":
+				return "invalid";
+			default:
+				if (evidence.signal === "completed" || evidence.signal === "prompt-accepted") return "invalid";
+		}
+	}
+	if (!completed || !accepted || validationPending || (state.lifecycle === "validating" && !displacedByValidation))
+		return "invalid";
+	return goal !== undefined && originalGoal && originalGoal !== goal ? "goal-mismatch" : "verified";
+}
+
 export class RuntimeOwner {
 	readonly ownerId: string;
 	#opts: Required<
@@ -396,6 +550,18 @@ export class RuntimeOwner {
 				previous.lifecycle = "finalizing";
 				await this.#framePersistence.writeSessionState(root, previous);
 			}
+		}
+		// Repair only an evidenced legacy validation overwrite, before the
+		// identity fence or our owner_started event can obscure the original tape.
+		if (
+			previous?.lifecycle === "validating" &&
+			previous.promptCommandId === undefined &&
+			previous.completionEventId === undefined &&
+			!previous.blockers.includes(FAILED_PROMPT) &&
+			finalizingCompletion(previous, existing, this.#opts.transport) === "verified"
+		) {
+			previous.lifecycle = "finalizing";
+			await this.#framePersistence.writeSessionState(root, previous);
 		}
 		const resumeCommand = this.#missingCompletion?.commandId ?? (previous ? pendingCommand(previous) : undefined);
 		const replay = this.#opts.transport.initialReplay;
@@ -832,12 +998,22 @@ export class RuntimeOwner {
 				!hasCommandCompletion(state, await readEvents(this.#opts.root, this.#opts.sessionId, 0))
 			)
 				return { state, persisted: false };
+			// A validation result does not consume the completed turn. Keep it
+			// resumable by operate, including after an owner restart.
+			if (state.lifecycle === "finalizing" && lifecycle === "validating") return { state, persisted: true };
+			if (lifecycle === "completed" && state.promptCommandId && !state.completionEventId)
+				return { state, persisted: false };
 			if (state.lifecycle === "finalizing" && (lifecycle === "observing" || lifecycle === "submitted")) {
 				return { state, persisted: false };
 			}
-			// Validation can start either side of agent_end. Keep its consumption
-			// marker until the next ACK so replay cannot settle the same turn twice.
-			state.lifecycle = lifecycle;
+			// Legacy owners persisted finalizing before appending the terminal.
+			// A missing terminal cannot authorize another send after failed checks.
+			const keepDispatchFence =
+				lifecycle === "blocked" &&
+				state.lifecycle === "finalizing" &&
+				state.promptCommandId === undefined &&
+				!isUndispatchedReview(state, await readEvents(this.#opts.root, this.#opts.sessionId, 0));
+			if (!keepDispatchFence) state.lifecycle = lifecycle;
 			if (blockers) state.blockers = blockers;
 			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
 			await writeSessionState(this.#opts.root, state);
@@ -849,6 +1025,7 @@ export class RuntimeOwner {
 		signal: AbortSignal,
 		family: "validation" | "completion" | "review-failure" | "review-verdict",
 		receipt: ReceiptEnvelope<unknown>,
+		legacyCommandId?: string,
 	): Promise<ReceiptIndexEntry | null> {
 		// A queued terminal may itself need the lifecycle lock. Drain first.
 		await this.#drainOperateFrames();
@@ -867,17 +1044,34 @@ export class RuntimeOwner {
 			) {
 				return null;
 			}
+			// A start ACK only permits validation. Once a command is bound,
+			// terminal receipts need the exact successful end under this lock.
+			if (
+				family !== "validation" &&
+				state.promptCommandId &&
+				!hasCommandCompletion(state, await readEvents(this.#opts.root, this.#opts.sessionId, 0))
+			)
+				return null;
+			// A disconnect or a new live event can invalidate the replay during validation.
+			if (
+				family !== "validation" &&
+				legacyCommandId &&
+				(state.lifecycle !== "finalizing" ||
+					state.promptCommandId !== undefined ||
+					this.#opts.transport.legacyCompletedCommandId !== legacyCommandId)
+			)
+				throw new Error("frame-persistence-failed");
 			return writeReceiptImmutable(this.#opts.root, this.#opts.sessionId, family, receipt.receiptId, receipt);
 		});
 	}
 
-	#finalizeChecksForOwner(checks: FinalizeChecks, signal: AbortSignal): FinalizeChecks {
+	#finalizeChecksForOwner(checks: FinalizeChecks, signal: AbortSignal, legacyCommandId?: string): FinalizeChecks {
 		return {
 			runValidation: (spec, validationSignal) => checks.runValidation(spec, validationSignal ?? signal),
 			resolveCommit: () => checks.resolveCommit(),
 			commitOnBranch: (commit, branch) => checks.commitOnBranch(commit, branch),
 			prOrIssue: () => checks.prOrIssue(),
-			writeReceipt: (family, receipt) => this.#persistOwnedReceipt(signal, family, receipt),
+			writeReceipt: (family, receipt) => this.#persistOwnedReceipt(signal, family, receipt, legacyCommandId),
 		};
 	}
 
@@ -947,7 +1141,8 @@ export class RuntimeOwner {
 		}
 	}
 
-	async #observeGit(forOperate = false): Promise<Observation> {
+	async #observeGit(operateGoal?: string): Promise<Observation> {
+		const forOperate = operateGoal !== undefined;
 		const state = await this.#loadState();
 		const workspace = state.handle.workspace;
 		let streaming = false;
@@ -991,8 +1186,15 @@ export class RuntimeOwner {
 		// Sticky semantic signals come from the persisted owner event log -> survive polling gaps.
 		if (forOperate) await this.#drainOperateFrames();
 		const events = await readEvents(this.#opts.root, this.#opts.sessionId, 0);
-		if (forOperate && state.lifecycle === "finalizing" && !hasCommandCompletion(state, events))
-			throw new Error("frame-persistence-failed");
+		if (forOperate && state.lifecycle === "finalizing") {
+			if (finalizingCompletion(state, events, this.#opts.transport, operateGoal) !== "verified")
+				throw new Error("frame-persistence-failed");
+			if (
+				state.promptCommandId === undefined &&
+				(!rpcLive || !rpcState || streaming || rpcState.steeringQueueDepth || rpcState.followupQueueDepth)
+			)
+				throw new Error("frame-persistence-failed");
+		}
 		const recent = events.slice(-200);
 		// Sticky completion is useful to observers, but cannot authorize a new turn.
 		const observedSignals = this.#aggregateSignals(recent)
@@ -1181,11 +1383,13 @@ export class RuntimeOwner {
 		if (!goal) return this.#response(state, { error: "empty-goal" }, false);
 		if (state.blockers.includes(FAILED_PROMPT))
 			return this.#response(state, { reason: FAILED_PROMPT }, false, FAILED_PROMPT);
-		if (
-			state.lifecycle === "finalizing" &&
-			!hasCommandCompletion(state, await readEvents(this.#opts.root, this.#opts.sessionId, 0))
-		)
-			throw new Error("frame-persistence-failed");
+		if (state.lifecycle === "finalizing") {
+			const events = await readEvents(this.#opts.root, this.#opts.sessionId, 0);
+			const completion = finalizingCompletion(state, events, this.#opts.transport, goal);
+			if (completion === "invalid") throw new Error("frame-persistence-failed");
+			if (completion === "goal-mismatch")
+				return this.#response(state, { reason: "prompt-goal-mismatch" }, false, "prompt-goal-mismatch");
+		}
 		if (state.promptStartPending)
 			return this.#response(state, { reason: "prompt-start-pending" }, false, "prompt-start-pending");
 		if (
@@ -1197,7 +1401,11 @@ export class RuntimeOwner {
 		if (isTerminal(state.lifecycle))
 			return this.#response(state, { reason: `lifecycle-terminal:${state.lifecycle}` }, false);
 		const baseChecks = this.#finalizeChecks ?? defaultFinalizeChecks(state.handle.workspace);
-		const finalizeChecks = this.#finalizeChecksForOwner(baseChecks, signal);
+		const legacyCommandId =
+			state.lifecycle === "finalizing" && state.promptCommandId === undefined
+				? this.#opts.transport.legacyCompletedCommandId
+				: undefined;
+		const finalizeChecks = this.#finalizeChecksForOwner(baseChecks, signal, legacyCommandId);
 		const emitOperateEvent = async (
 			severity: Severity,
 			kind: string,
@@ -1218,6 +1426,8 @@ export class RuntimeOwner {
 				const persisted = await this.#persistValidationLifecycle(signal, lifecycle, blockers);
 				if (!persisted.persisted) return;
 			}
+			if (kind === "operate_started" && state.lifecycle === "finalizing" && state.promptCommandId === undefined)
+				return this.#emit(severity, "operate_resumed", {});
 			await this.#emit(severity, kind, evidence);
 		};
 		const result: OperateResult = await operate(goal, {
@@ -1235,7 +1445,7 @@ export class RuntimeOwner {
 			},
 			observe: async () => {
 				await this.#drainOperateFrames();
-				return this.#observeGit(true);
+				return this.#observeGit(goal);
 			},
 			finalizeChecks,
 			validationCommands: this.#validationCommands,
@@ -1258,14 +1468,34 @@ export class RuntimeOwner {
 	}
 
 	async #finalizeOwned(input: Record<string, unknown>, signal: AbortSignal): Promise<PrimitiveResponse> {
+		await this.#drainOperateFrames();
 		const state = await this.#loadState();
-		if (state.promptStartPending || state.blockers.includes(FAILED_PROMPT)) {
-			const reason = state.promptStartPending ? "prompt-start-pending" : FAILED_PROMPT;
-			return this.#response(state, { reason }, false, reason);
-		}
+		const reason = state.blockers.includes(FAILED_PROMPT) ? FAILED_PROMPT : pendingSubmitReason(state);
+		if (reason) return this.#response(state, { reason }, false, reason);
 		const workspace = state.handle.workspace;
-		const checks = this.#finalizeChecksForOwner(this.#finalizeChecks ?? defaultFinalizeChecks(workspace), signal);
 		const reviewOnly = state.handle.mode === "review";
+		let legacyCommandId: string | undefined;
+		if (state.lifecycle === "finalizing" && state.promptCommandId === undefined) {
+			const events = await readEvents(this.#opts.root, this.#opts.sessionId, 0);
+			if (!isUndispatchedReview(state, events)) {
+				const transport = this.#opts.transport;
+				const rpc = await transport.getState();
+				if (
+					transport.isLive?.() === false ||
+					rpc.isStreaming ||
+					rpc.steeringQueueDepth ||
+					rpc.followupQueueDepth ||
+					finalizingCompletion(state, events, transport) !== "verified"
+				)
+					throw new Error("frame-persistence-failed");
+				legacyCommandId = transport.legacyCompletedCommandId;
+			}
+		}
+		const checks = this.#finalizeChecksForOwner(
+			this.#finalizeChecks ?? defaultFinalizeChecks(workspace),
+			signal,
+			legacyCommandId,
+		);
 		const inputVerdict = reviewOnly ? (typeof input.verdict === "string" ? input.verdict : null) : undefined;
 		// Review-only finalize with no explicit verdict pulls the final assistant text from the live
 		// RPC owner so the verdict can be extracted deterministically instead of demanded from the operator.
@@ -1303,7 +1533,7 @@ export class RuntimeOwner {
 		const persisted = await this.#persistValidationLifecycle(
 			signal,
 			fin.completed ? "completed" : "blocked",
-			fin.completed ? undefined : fin.blockers,
+			fin.completed ? (legacyCommandId ? [] : undefined) : fin.blockers,
 		);
 		if (!persisted.persisted) {
 			return this.#response(persisted.state, { canceled: signal.aborted, finalize: fin }, false);
