@@ -7157,7 +7157,13 @@ export class TUI extends Container {
 				frontierSpacerLineCount = this.#latestRenderedFrontierSpacerLineCount;
 			}
 		}
-		let displacedBodyEnd = false;
+		// A second split can move the entire archive to a different row count.
+		// Compare the old mask and old body before remapping the frontier.
+		let bodyEndArchived =
+			!transcriptRebuildPending &&
+			!transcriptIdentityReplaced &&
+			this.#liveOverlapEnd > 0 &&
+			this.#liveOverlapEnd === this.#manualTranscriptLineCount;
 		if (!stitched) {
 			this.#layoutSpareRaw = null;
 			this.#layoutSpareRendered = null;
@@ -7307,7 +7313,7 @@ export class TUI extends Container {
 							return;
 						admitted++;
 					}
-					displacedBodyEnd = admitted === limit && this.#livePreviewStart === undefined;
+					bodyEndArchived = admitted === limit && this.#livePreviewStart === undefined;
 					this.#nativeScrollbackViewportTop = admitted;
 					if (wasLiveTailActive) this.#liveTailBaselineViewportTop = admitted;
 					this.#partialLaneRow =
@@ -8431,7 +8437,7 @@ export class TUI extends Container {
 				// Reflow can push even the last body row into native history.
 				// A transcript rewind, in contrast, must show the retained tail.
 				const end = leading + baselineTop;
-				const fullyArchived = end === nextTranscriptLineCount && (displacedBodyEnd || this.#liveOverlapEnd === end);
+				const fullyArchived = end === nextTranscriptLineCount && bodyEndArchived;
 				this.#liveOverlapEnd = baselineTop > finalTop && (end < nextTranscriptLineCount || fullyArchived) ? end : 0;
 			}
 			if (finalTop > baselineTop) {

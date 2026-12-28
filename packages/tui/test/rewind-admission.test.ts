@@ -432,7 +432,9 @@ describe("anchored conversation during normal CLI interaction", () => {
 			const term = new Host(12, border ? 5 : 3, { isProcessTerminal: true, reflowCursorLine: true });
 			const tui = new TUI(term, undefined, { widthSettleMs: 5 });
 			const chat = new Container();
-			const text = border ? ["A", "B", "C", "D", "E", "F"] : ["A", "B", shape === "short" ? "C" : "C123456789"];
+			const text = border
+				? ["A1234567", "B", "C", "D", "E", "F"]
+				: ["A", "B", shape === "short" ? "C" : "C123456789"];
 			chat.addChild({
 				render: width => text.flatMap(line => Bun.wrapAnsi(line, width, { hard: true }).split("\n")),
 				invalidate() {},
@@ -459,14 +461,23 @@ describe("anchored conversation during normal CLI interaction", () => {
 				await term.waitForRender();
 				await term.waitForRender();
 				const body = shape === "wrapped" ? ["A", "B", "C1234567", "89"] : text.slice();
-				const pinned = border ? ["--------", "edit", "========"] : ["1", "2", "3"];
+				let pinned = border ? ["--------", "edit", "========"] : ["1", "2", "3"];
 				// Wrapped borders push the entire old body into history. A bottom
 				// cursor instead pulls the final physical fragment into view.
 				expect(buffer()).toEqual(["shell", ...body, ...(border ? ["", "", ""] : []), ...pinned]);
+				if (border) {
+					// The first archived row now wraps too, moving the end of the mask.
+					term.resize(7, 6);
+					await term.waitForRender();
+					await term.waitForRender();
+					body.splice(0, 1, "A123456", "7");
+					pinned = ["-------", "edit", "======="];
+					expect(buffer()).toEqual(["shell", ...body, "", "", "", "", "", ...pinned]);
+				}
 				text.push("reply");
 				tui.setViewportOutputSource({ identity: "chat", revision: 2n });
 				await term.waitForRender();
-				expect(buffer()).toEqual(["shell", ...body, ...(border ? ["", ""] : []), "reply", ...pinned]);
+				expect(buffer()).toEqual(["shell", ...body, ...(border ? ["", "", "", ""] : []), "reply", ...pinned]);
 			} finally {
 				tui.stop();
 			}
