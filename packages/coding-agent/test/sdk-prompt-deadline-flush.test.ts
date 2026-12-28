@@ -604,6 +604,8 @@ describe("deadline autosave index rollback (#5623)", () => {
 			await run(root, ["commit", "-m", "link project directory"]);
 			const head = await run(root, ["rev-parse", "HEAD"]);
 			await Bun.write(path.join(root, "src/user.ts"), "edited\n");
+			const userDiff = await run(root, ["diff", "--", "src/user.ts"]);
+			expect(userDiff).toContain("+edited");
 			using warnings = spyOn(logger, "warn");
 			for (const otherEdit of [false, true]) {
 				if (otherEdit) await Bun.write(path.join(root, "unrelated.ts"), "other\n");
@@ -613,7 +615,7 @@ describe("deadline autosave index rollback (#5623)", () => {
 					warnings.mock.calls.some(([message]) => String(message).includes("SDK runtime link points inside")),
 				).toBe(true);
 				expect(await run(root, ["rev-parse", "HEAD"])).toBe(head);
-				expect(await Bun.file(path.join(root, "src/user.ts")).text()).toBe("edited\n");
+				expect(await run(root, ["diff", "--", "src/user.ts"])).toBe(userDiff);
 			}
 		},
 	);
