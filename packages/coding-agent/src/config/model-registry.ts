@@ -6554,7 +6554,9 @@ export class ModelRegistry {
 			const discovery = configuredDiscoveries.get(provider.provider);
 			const state = this.#discoveryManager.getState(provider.provider);
 			// Optional local runtime probes do not belong to the models.yml publication.
-			const configured = this.#configuredProviderIds.has(provider.provider);
+			const configured =
+				this.#configuredProviderIds.has(provider.provider) &&
+				!(provider.optional && this.#acceptedConfigValue?.providers?.[provider.provider]?.models?.length);
 			if (!discovery?.current) {
 				if (configured) discoveryComplete = false;
 				if (discovery?.invalidatesPublishedState) this.#discoveryManager.invalidate(provider.provider);
@@ -7315,7 +7317,7 @@ export class ModelRegistry {
 		// through discovery.type.
 		if (this.#configuredProviderIds.has("vllm")) configuredDiscoveryProviders.add("vllm");
 		if (this.#configuredProviderIds.has("sglang")) configuredDiscoveryProviders.add("sglang");
-		const managerOptions = await this.#collectBuiltInModelManagerOptions(
+		const { options: managerOptions, complete: credentialsComplete } = await this.#collectBuiltInModelManagerOptions(
 			configuredDiscoveryProviders,
 			providerFilter,
 			credentialSessionId,
@@ -7323,7 +7325,7 @@ export class ModelRegistry {
 			providerRefresh?.refreshOAuth,
 		);
 		if (managerOptions.length === 0) {
-			return { models: [], complete: true };
+			return { models: [], complete: credentialsComplete };
 		}
 		// Configured dynamic descriptors share discoveryComplete with configured discovery;
 		// optional probes and static-only descriptors do not gate publication.
@@ -7340,7 +7342,7 @@ export class ModelRegistry {
 			managerOptions.map(entry => this.#discoverWithModelManager(entry, strategy, providerRefresh)),
 		);
 		const models: Model<Api>[] = [];
-		let complete = true;
+		let complete = credentialsComplete;
 		for (let index = 0; index < discoveries.length; index++) {
 			const discovery = discoveries[index];
 			const current = managerOptions[index].isCurrentContext?.() ?? true;
@@ -7401,7 +7403,7 @@ export class ModelRegistry {
 		credentialSessionId?: string,
 		strategy?: ModelRefreshStrategy,
 		allowOAuthRefresh = true,
-	): Promise<ModelManagerDiscoveryOptions[]> {
+	): Promise<{ options: ModelManagerDiscoveryOptions[]; complete: boolean }> {
 		const specialProviderDescriptors = this.#specialProviderDescriptors(credentialSessionId);
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 		const standardProviderDescriptors = PROVIDER_DESCRIPTORS.filter(
@@ -7612,7 +7614,21 @@ export class ModelRegistry {
 				});
 			}
 		}
-		return options;
+		// A descriptor filtered out by credential admission did not establish an empty catalog.
+		const missingDiscovery = (descriptor: { providerId: string }) => {
+			const config = this.#acceptedConfigValue?.providers?.[descriptor.providerId];
+			return (
+				config &&
+				!config.models?.length &&
+				!options.some(entry => entry.options.providerId === descriptor.providerId)
+			);
+		};
+		return {
+			options,
+			complete:
+				!standardProviderDescriptors.some(missingDiscovery) &&
+				!enabledSpecialProviderDescriptors.some(missingDiscovery),
+		};
 	}
 
 	async #discoverWithModelManager(
@@ -7761,7 +7777,9 @@ export class ModelRegistry {
 								if (refreshOnCacheMiss) {
 									if (!isCurrentDiscovery()) return null;
 									// The manager calls this only after cache admission requires network discovery.
-									const [refreshed] = await this.#collectBuiltInModelManagerOptions(
+									const {
+										options: [refreshed],
+									} = await this.#collectBuiltInModelManagerOptions(
 										new Set(),
 										new Set([options.providerId]),
 										credentialSessionId,

@@ -4703,7 +4703,6 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			"injected",
 			"unqualified",
 			"empty provider",
-			"preferred",
 		])("pending recovery respects %s discovery scope", async mode => {
 			await seedProviders({ "fixture-commit": OLD });
 			using _hosts = recordHosts(() => ["fallback-model"]);
@@ -4723,7 +4722,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					? {}
 					: {
 							modelRegistryStartupMutation: { owner: "cli-root" as const, onAttempt: vi.fn() },
-							[mode === "preferred" ? "preferredCredentialSelector" : "credentialSelector"]: {
+							credentialSelector: {
 								provider: mode === "empty provider" ? "" : undefined,
 								selector: { kind: "id" as const, value: "1" },
 								raw: "id:1",
@@ -4736,6 +4735,78 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			if (!(result instanceof Error)) await result.session.dispose();
 			expect(refresh).not.toHaveBeenCalled();
 			expect(providerReloadPending(file)).toBe(true);
+		});
+
+		test("a resolved preferred OAuth account cannot authorize full recovery", async () => {
+			const provider = "fixture-commit";
+			await seedProviders({ [provider]: OLD });
+			await authStorage.set(provider, [
+				{
+					type: "oauth",
+					access: "fixture-access",
+					refresh: "fixture-refresh",
+					expires: Date.now() + 60_000,
+					email: "preferred@example.test",
+				},
+			]);
+			const row = authStorage.exportSnapshot().credentials.find(entry => entry.provider === provider)!;
+			const selector = { kind: "id" as const, value: String(row.id) };
+			expect(authStorage.resolveRuntimePreferredCredentialSelectorProvider(selector)).toBe(provider);
+			using _hosts = recordHosts(() => ["fallback-model"]);
+			const file = path.join(tempDir, "models.yml");
+			markProviderReloadPending(file).settled();
+			using refresh = vi.spyOn(modelRegistry, "refresh");
+			const { session } = await createAgentSession({
+				...commitSessionOptions(
+					commitSession(`${provider}/removed`),
+					Settings.isolated({ modelRoles: { default: `${provider}/fallback-model` } }),
+				),
+				modelRegistryStartupMutation: { owner: "cli-root", onAttempt: vi.fn() },
+				preferredCredentialSelector: { selector, raw: `id:${row.id}` },
+			});
+			try {
+				expect(session.model).toBeUndefined();
+			} finally {
+				await session.dispose();
+			}
+			expect(refresh).not.toHaveBeenCalled();
+			expect(providerReloadPending(file)).toBe(true);
+		});
+
+		test("missing built-in credentials cannot prove a dynamic model was withdrawn", async () => {
+			const file = path.join(tempDir, "models.yml");
+			await Bun.write(file, JSON.stringify({ providers: { openai: { baseUrl: `https://${NEW}/v1` } } }));
+			markProviderReloadPending(file).settled();
+			using _hosts = recordHosts();
+			await modelRegistry.refresh("online-if-uncached", commitScope);
+			expect(providerReloadPending(file)).toBe(true);
+		});
+
+		test("a static gateway without optional discovery does not block recovery", async () => {
+			const file = path.join(tempDir, "models.yml");
+			await Bun.write(
+				file,
+				JSON.stringify({
+					providers: {
+						gateway: {
+							baseUrl: `https://${NEW}/v1`,
+							api: "openai-responses",
+							auth: "none",
+							models: [{ id: "static", name: "Static" }],
+						},
+					},
+				}),
+			);
+			markProviderReloadPending(file).settled();
+			const hosts = new Set<string>();
+			using _failed = hookFetch(input => {
+				hosts.add(new URL(input instanceof Request ? input.url : String(input)).hostname);
+				return new Response(null, { status: 404 });
+			});
+			await modelRegistry.refresh("online-if-uncached", commitScope);
+			expect(hosts.has(NEW)).toBe(true);
+			expect(modelRegistry.find("gateway", "static", commitScope)?.id).toBe("static");
+			expect(providerReloadPending(file)).toBe(false);
 		});
 
 		test("failed discovery cannot retire an interrupted provider generation", async () => {
