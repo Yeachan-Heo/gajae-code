@@ -7305,6 +7305,7 @@ function hostStoreDeleteReceipt(input: {
 						identity: serializeCleanupIdentity(input.artifactsIdentity),
 						snapshot: input.artifactTree,
 						plannedPath: target.plannedArtifactsPath,
+						...(input.artifactsRemoved === true ? { completed: true as const } : {}),
 					},
 				}
 			: {}),
@@ -7370,11 +7371,24 @@ function replayHostStoreDeleteTarget(
 	const artifactTreeIdentity = cleanup.artifactTree
 		? cleanupIdentity(cleanup.artifactTree.identity, true, false)
 		: undefined;
-	if (
-		cleanup.artifactsRemoved === true &&
-		(artifactsIdentity || cleanup.artifactTree || cleanup.detachedArtifactsPath)
-	)
-		return fail("terminal_uncertain", "Host-store artifacts-removed receipt retains artifact authority.");
+	if (cleanup.artifactsRemoved === true) {
+		if (cleanup.detachedArtifactsPath)
+			return fail("terminal_uncertain", "Host-store artifacts-removed receipt retains artifact authority.");
+		if (cleanup.artifactsIdentity || cleanup.artifactTree) {
+			if (
+				!artifactsIdentity ||
+				!artifactTreeIdentity ||
+				!cleanup.artifactTree ||
+				cleanup.artifactTree.completed !== true ||
+				artifactsIdentity.dev !== artifactTreeIdentity.dev ||
+				artifactsIdentity.ino !== artifactTreeIdentity.ino
+			)
+				return fail(
+					"terminal_uncertain",
+					"Host-store artifacts-removed receipt has invalid completed artifact-tree authority.",
+				);
+		}
+	}
 	if (cleanup.artifactsRemoved === true && cleanup.artifactsAbsentAtAuthorization !== undefined)
 		return fail("terminal_uncertain", "Host-store artifacts-removed receipt retains absence authority.");
 	if (cleanup.artifactsAbsentAtAuthorization !== undefined && cleanup.artifactsAbsentAtAuthorization !== true)
@@ -7410,12 +7424,8 @@ function replayHostStoreDeleteTarget(
 			...(cleanup.artifactsRemoved !== true && cleanup.artifactsAbsentAtAuthorization === true
 				? { artifactsAbsentAtAuthorization: true as const }
 				: {}),
-			...(cleanup.artifactsRemoved !== true && artifactsIdentity
-				? { expectedArtifactsIdentity: artifactsIdentity }
-				: {}),
-			...(cleanup.artifactsRemoved !== true && cleanup.artifactTree
-				? { expectedArtifactsTree: cleanup.artifactTree.snapshot }
-				: {}),
+			...(artifactsIdentity ? { expectedArtifactsIdentity: artifactsIdentity } : {}),
+			...(cleanup.artifactTree ? { expectedArtifactsTree: cleanup.artifactTree.snapshot } : {}),
 			...(cleanup.detachedArtifactsPath ? { detachedArtifactsPath: cleanup.detachedArtifactsPath } : {}),
 			...(cleanup.retainedArtifactsSuccessorPath
 				? { retainedArtifactsSuccessorPath: cleanup.retainedArtifactsSuccessorPath }
@@ -7462,6 +7472,8 @@ function hostStoreDeleteReceiptFromResult(
 			metadataRoot,
 			phase: "transcript",
 			artifactsRemoved: true,
+			...(target.expectedArtifactsIdentity ? { artifactsIdentity: target.expectedArtifactsIdentity } : {}),
+			...(target.expectedArtifactsTree ? { artifactTree: target.expectedArtifactsTree } : {}),
 			detachedTranscriptPath: result.detachedTranscriptPath,
 			retainedTranscriptSuccessorPath: result.retainedSuccessorPath,
 			retainedTranscriptPlaceholderPath: result.retainedPlaceholderPath,
@@ -7674,7 +7686,22 @@ async function executeHostStoreDelete(
 	for (let attempt = 0; attempt < 4; attempt++) {
 		let result: VerifiedSessionDeleteResult;
 		try {
-			result = await validated.storage.deleteSessionVerified!(target);
+			let storageTarget = target;
+			if (
+				target.artifactsRemoved === true &&
+				target.plannedArtifactsPath &&
+				target.expectedArtifactsIdentity &&
+				validated.storage.verifyVerifiedDeleteArtifactsNamespaceScrubbedSync?.(
+					target.plannedArtifactsPath,
+					target.expectedArtifactsIdentity,
+				) === true
+			) {
+				// The host store retained only its deterministic scrubbed `.removing` namespace
+				// after the artifact phase. Bind that exact retained root to the storage retry so
+				// transcript cleanup verifies its receipt authority instead of refusing it.
+				storageTarget = { ...target, detachedArtifactsPath: `${target.plannedArtifactsPath}.removing` };
+			}
+			result = await validated.storage.deleteSessionVerified!(storageTarget);
 		} catch (error) {
 			if (error instanceof SessionDeleteVerificationError) {
 				// A provider may remove artifacts and transcript in one call without a durable
@@ -7718,6 +7745,8 @@ async function executeHostStoreDelete(
 						metadataRoot: validated.metadataRoot,
 						phase: "transcript",
 						artifactsRemoved: true,
+						...(target.expectedArtifactsIdentity ? { artifactsIdentity: target.expectedArtifactsIdentity } : {}),
+						...(target.expectedArtifactsTree ? { artifactTree: target.expectedArtifactsTree } : {}),
 						detachedTranscriptPath: target.detachedTranscriptPath,
 						retainedTranscriptSuccessorPath: target.retainedTranscriptSuccessorPath,
 						retainedTranscriptPlaceholderPath: target.retainedTranscriptPlaceholderPath,
@@ -7786,6 +7815,8 @@ async function executeHostStoreDelete(
 				metadataRoot: validated.metadataRoot,
 				phase: "transcript",
 				artifactsRemoved: true,
+				...(target.expectedArtifactsIdentity ? { artifactsIdentity: target.expectedArtifactsIdentity } : {}),
+				...(target.expectedArtifactsTree ? { artifactTree: target.expectedArtifactsTree } : {}),
 			});
 			await broker.ledger.transition(identity, "effect_started", {
 				intendedSessionId: id,
@@ -7800,8 +7831,6 @@ async function executeHostStoreDelete(
 				transcriptIdentity: result.transcriptIdentity,
 				artifactsRemoved: true,
 				artifactsAbsentAtAuthorization: undefined,
-				expectedArtifactsIdentity: undefined,
-				expectedArtifactsTree: undefined,
 				detachedArtifactsPath: undefined,
 				retainedArtifactsSuccessorPath: undefined,
 				retainedArtifactsPlaceholderPath: undefined,
