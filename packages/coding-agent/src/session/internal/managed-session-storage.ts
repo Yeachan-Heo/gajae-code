@@ -3342,6 +3342,9 @@ export class ManagedSessionDescendantStore {
 				? publicationIdentity(outcome, source, expectedDigest)
 				: { ...source, sha256: expectedDigest };
 		} catch (error) {
+			// Even a known refusal must not send a control candidate through
+			// removeManaged: its quarantine can fall back to linkat on this mount.
+			if (mode === "artifact-id-control") throw error;
 			// A committed or unknown native outcome is evidence, not authorization to
 			// probe or remove the destination. Only a validated pre-mutation result
 			// may clean this operation's still-named staging object.

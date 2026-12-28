@@ -321,6 +321,40 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 });
 
 describe.skipIf(process.platform !== "linux")("retained artifact ID control", () => {
+	it("preserves a single candidate without link-based quarantine when atomic publication is unsupported", async () => {
+		const store = openStore(undefined, false);
+		const proto = native.RecoveryFsRoot.prototype;
+		const ordinary = vi.spyOn(proto, "renameManagedFileNoReplace");
+		const remove = vi.spyOn(proto, "removeManaged");
+		const publish = vi.spyOn(proto, "renameManagedFileAtomicNoReplace").mockReturnValueOnce({
+			ok: false,
+			code: "atomic_unavailable",
+			mutationState: "not_committed",
+			durabilityState: "not_attempted",
+			reason: "atomic_unavailable",
+			primitive: "renameat2_noreplace",
+			phase: "rename",
+			diagnostic: { schemaVersion: 1, collectionState: "complete", osCode: 22 },
+		});
+		expect(() => initializeArtifactIdControl(store, 23n)).toThrow("atomic_unavailable");
+		expect(publish).toHaveBeenCalledTimes(1);
+		expect(ordinary).not.toHaveBeenCalled();
+		expect(remove).not.toHaveBeenCalled();
+		const [candidate, destination, , , , , , digest] = publish.mock.calls[0]!;
+		expect(destination).toBe("next-id");
+		expect(fs.readdirSync(store.dir)).toEqual([candidate]);
+		const file = path.join(store.dir, candidate);
+		expect(fs.statSync(file).nlink).toBe(1);
+		expect(
+			crypto
+				.createHash("sha256")
+				.update(await Bun.file(file).bytes())
+				.digest("hex"),
+		).toBe(digest);
+		expect(() => initializeArtifactIdControl(store, 0n)).toThrow("artifact_id_control_not_empty");
+		expect(() => reserveArtifactIds(store, 1)).toThrow("artifact_id_control_missing");
+	});
+
 	for (const boundary of ["unsupported-addon", "before", "after"]) {
 		it(`never exposes a second counter link at initial publication (${boundary})`, () => {
 			const store = openStore(undefined, false);
