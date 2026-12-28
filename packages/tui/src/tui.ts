@@ -6972,6 +6972,8 @@ export class TUI extends Container {
 		let unsettledLiveTailStart: number | null = null;
 		let preview: ViewportAnchorRender["preview"];
 		let previewEnd = 0;
+		let transcriptPreviewStart: number | undefined;
+		let transcriptPreviewBacked = true;
 		let alignTail = false;
 		let laneOffset = this.#liveLaneOffset - this.#liveLanePadding;
 		let lanePadding = 0;
@@ -7053,6 +7055,10 @@ export class TUI extends Container {
 			if (rendered.preview && (!hasStickySuffix || childIndex < pinnedChildIndex)) {
 				const offset = childStart + (reusedAnchor?.lines.length ?? 0);
 				if (!preview) laneOffset = offset + (rendered.lanePadding ?? 0);
+				if (child === this.#viewportAnchorComponent) {
+					transcriptPreviewStart = offset + rendered.preview.start;
+					transcriptPreviewBacked = rendered.preview.backed !== false;
+				}
 				previewEnd = offset + safeLines.length;
 				const previousPreview = preview;
 				const childPreviewRows =
@@ -8476,18 +8482,20 @@ export class TUI extends Container {
 				this.#liveTailBaselineViewportTop = committedFrontier;
 			}
 			const top = Math.max(0, newLines.length - height);
+			const livePreviewStart = preview?.start ?? transcriptPreviewStart;
+			const livePreviewBacked = preview ? preview.backed !== false : transcriptPreviewBacked;
 			if (
-				preview &&
+				livePreviewStart !== undefined &&
 				// If settled rows are still visible above an unsummarized preview,
 				// admit the preceding body before a resize can scroll that visible
 				// range into history out of order. Never admit the preview itself.
-				(preview.backed !== false || top < preview.start) &&
+				(livePreviewBacked || top < livePreviewStart) &&
 				!widthChanged &&
 				!heightChanged &&
 				!this.overlayStack.length &&
 				this.#manualViewportTop === undefined
 			) {
-				const end = Math.min(top, preview.start);
+				const end = Math.min(top, livePreviewStart);
 				if (
 					end > this.#liveTailBaselineViewportTop &&
 					!this.#commitSettledRowsToScrollback(newLines, width, height, this.#liveTailBaselineViewportTop, end)

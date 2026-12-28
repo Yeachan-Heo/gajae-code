@@ -2495,6 +2495,7 @@ export class Agent {
 				return this.#shouldPause?.() ?? false;
 			},
 			holdAwaitedJobs: signal => this.#holdAwaitedJobs?.(signal) ?? Promise.resolve(undefined),
+			onLateToolUpdate: event => this.emitExternalEvent(event),
 			maintainContext: this.#maintainContext
 				? async (context, lifecycle) => {
 						if (this.#activeRunId !== runId) return "not-needed";

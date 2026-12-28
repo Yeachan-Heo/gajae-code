@@ -191,3 +191,133 @@ describe("pending tool cards interleaved with later transcript content", () => {
 		}
 	}
 });
+
+describe("detached background task cards and live-tail admission", () => {
+	const taskProgress = (id: string, status: "pending" | "running" | "completed" | "failed") => ({
+		index: 0,
+		id,
+		agent: "executor",
+		agentSource: "bundled" as const,
+		status,
+		task: id,
+		description: id,
+		recentTools: [],
+		recentOutput: [],
+		toolCount: 0,
+		tokens: 0,
+		cost: 0,
+		durationMs: 0,
+	});
+	const taskResult = (progress: ReturnType<typeof taskProgress>[], state: "running" | "completed" | "failed") => ({
+		content: [{ type: "text" as const, text: "Started 1 background task job using executor." }],
+		details: {
+			projectAgentsDir: null,
+			results: [],
+			totalDurationMs: 0,
+			progress,
+			async: { state, jobId: `job-${progress[0]?.id ?? "task"}`, type: "task" as const },
+		},
+	});
+
+	it("keeps a detached background task card in place before later settled output", async () => {
+		const terminal = new VirtualTerminal(80, 24, { isProcessTerminal: true });
+		const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+		const chat = new Container();
+		const footer = fixed(["editor", "footer"]);
+		const card = new ToolExecutionComponent(
+			"task",
+			{ agent: "executor", tasks: [{ id: "Receipt", description: "Receipt", assignment: "Do work." }] },
+			{},
+			undefined,
+			tui,
+		);
+		card.updateResult(taskResult([taskProgress("Receipt", "running")], "running"), true);
+		chat.addChild(card);
+		tui.addChild(chat);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			chat.addChild(fixed(["USER-AFTER-CARD"]));
+			chat.addChild(fixed(["ASSISTANT-AFTER-CARD"]));
+			tui.requestRender();
+			await terminal.waitForRender();
+			expect(chat.children[0]).toBe(card);
+			const logical = plain(chat.render(80)).join("\n");
+			expect(logical.indexOf("Task: executor")).toBeGreaterThanOrEqual(0);
+			expect(logical.indexOf("USER-AFTER-CARD")).toBeGreaterThan(logical.indexOf("Task: executor"));
+			expect(logical.indexOf("ASSISTANT-AFTER-CARD")).toBeGreaterThan(logical.indexOf("USER-AFTER-CARD"));
+
+			card.updateResult(taskResult([taskProgress("Receipt", "completed")], "completed"), false);
+			tui.requestRender();
+			await terminal.waitForRender();
+			expect(chat.children[0]).toBe(card);
+			const combined = [
+				...plain(terminal.getScrollBuffer()).slice(0, -terminal.rows),
+				...plain(terminal.getViewport()),
+			].join("\n");
+			expect(combined.match(/Task: executor/g)).toHaveLength(1);
+			expect(combined).toContain("USER-AFTER-CARD");
+			expect(combined).toContain("ASSISTANT-AFTER-CARD");
+		} finally {
+			card.dispose();
+			tui.stop();
+		}
+	});
+
+	it("commits settled rows above a live preview when a status sibling follows the transcript", async () => {
+		const terminal = new VirtualTerminal(60, 12, { isProcessTerminal: true });
+		const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+		const chat = new Container();
+		const status = new Container();
+		const footer = fixed(["status-line", "editor"]);
+		status.addChild(fixed(["WORKING"]));
+		tui.addChild(chat);
+		tui.addChild(status);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(chat);
+		tui.setBottomPinnedComponent(footer);
+		let liveSettled = false;
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			chat.addChild(fixed(Array.from({ length: 8 }, (_, index) => `old-${index}`)));
+			tui.requestRender();
+			await terminal.waitForRender();
+
+			chat.addChild(fixed(["USER-MESSAGE-REACHABLE"]));
+			chat.addChild(fixed(["ASSISTANT-REPLY-REACHABLE"]));
+			chat.addChild({
+				render: () =>
+					liveSettled ? ["live-result"] : Array.from({ length: 20 }, (_, index) => `live-preview-${index}`),
+				invalidate() {},
+				isTranscriptSettled: () => liveSettled,
+				renderTranscriptStatus: () => ["live-compact"],
+			});
+			tui.requestRender();
+			await terminal.waitForRender();
+			await terminal.waitForRender();
+			const combined = (): string[] => [
+				...plain(terminal.getScrollBuffer()).slice(0, -terminal.rows),
+				...plain(terminal.getViewport()),
+			];
+			const rows = combined();
+			expect(rows.filter(line => line.includes("USER-MESSAGE-REACHABLE"))).toHaveLength(1);
+			expect(rows.filter(line => line.includes("ASSISTANT-REPLY-REACHABLE"))).toHaveLength(1);
+			expect(rows.filter(line => line.includes("old-"))).toHaveLength(8);
+
+			liveSettled = true;
+			tui.requestRender();
+			await terminal.waitForRender();
+			await terminal.waitForRender();
+			const settledRows = combined();
+			expect(settledRows.filter(line => line.includes("USER-MESSAGE-REACHABLE"))).toHaveLength(1);
+			expect(settledRows.filter(line => line.includes("ASSISTANT-REPLY-REACHABLE"))).toHaveLength(1);
+			expect(settledRows.filter(line => line.includes("old-"))).toHaveLength(8);
+			expect(settledRows.some(line => line.includes("live-result"))).toBe(true);
+		} finally {
+			tui.stop();
+		}
+	});
+});

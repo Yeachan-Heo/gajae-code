@@ -441,6 +441,12 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	/** Optional host-owned wait. Returned messages resume this run; undefined keeps the ordinary pause. */
 	holdAwaitedJobs?: (signal: AbortSignal) => Promise<AgentMessage[] | undefined>;
 	/**
+	 * Publish a tool progress update produced after its originating run stream ended.
+	 * Background jobs retain their tool callback past `agent_end`; without this sink
+	 * those final states never reach session listeners or the transcript UI.
+	 */
+	onLateToolUpdate?: (event: Extract<AgentEvent, { type: "tool_execution_update" }>) => void;
+	/**
 	 * Hook fired right before the loop would exit.
 	 *
 	 * Called when the agent has no more tool calls and no steering messages,

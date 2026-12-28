@@ -1385,6 +1385,11 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	isTranscriptSettled(): boolean {
+		// A background job's tool call has already returned, so its card keeps its
+		// transcript position even while progress updates keep it partial. Moving it
+		// below newer messages would hide that output behind the live tail.
+		const asyncState = (this.#result?.details as { async?: { state?: string } } | undefined)?.async?.state;
+		if (this.#isPartial && asyncState === "running") return true;
 		return !this.#isPartial && this.#result !== undefined;
 	}
 

@@ -7222,14 +7222,19 @@ async function executeToolCalls(
 		record.eventFields = eventFields;
 		bindDispatchedToolIdentity(startEvent, record.tool);
 		const onUpdate: NonNullable<Parameters<AgentTool["execute"]>[3]> = partialResult => {
-			stream.push({
+			const update: AgentEvent = {
 				type: "tool_execution_update",
 				toolCallId: eventFields.toolCallId,
 				toolName: eventFields.toolName,
 				args: effectiveArgs,
 				partialResult: coerceToolResult(partialResult).result,
 				scope,
-			});
+			};
+			if (stream.done) {
+				config.onLateToolUpdate?.(update as Extract<AgentEvent, { type: "tool_execution_update" }>);
+				return;
+			}
+			stream.push(update);
 		};
 		const invocationArguments = [
 			eventFields.toolCallId,
