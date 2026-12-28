@@ -890,12 +890,12 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(transport.sendCalls).toBe(0);
 
 		transport.emitLifecycle("agent_end", "sdk-command-admitted");
-		await waitFor(async () => (await readSessionState(root, SID))?.pendingDispatch === undefined);
+		await waitFor(async () => (await readEvents(root, SID, 0)).some(event => event.kind === "rpc_agent_completed"));
 		const settled = await readSessionState(root, SID);
+		expect(settled?.pendingDispatch).toBeUndefined();
 		expect(settled?.lifecycle).toBe("finalizing");
 		expect(settled?.promptCommandId).toBe("sdk-command-admitted");
 		expect(settled?.blockers).toEqual([]);
-		expect((await readEvents(root, SID, 0)).some(event => event.kind === "rpc_agent_completed")).toBe(true);
 	});
 
 	it("reconciles an acknowledged dispatch after transport reconnect", async () => {
@@ -916,8 +916,13 @@ describe("durable harness dispatch reconciliation", () => {
 			commandId: "sdk-command-1",
 		});
 		transport.triggerReconnect();
-		await waitFor(async () => (await readSessionState(root, SID))?.pendingDispatch === undefined);
+		await waitFor(async () =>
+			(await readEvents(root, SID, 0)).some(
+				event => event.kind === "dispatch_reconciled" && event.evidence.status === "terminal_ok",
+			),
+		);
 		const settled = await readSessionState(root, SID);
+		expect(settled?.pendingDispatch).toBeUndefined();
 		expect(settled?.lifecycle).toBe("finalizing");
 		expect(settled?.blockers).toEqual([]);
 		expect(transport.sendCalls).toBe(1);
@@ -1303,16 +1308,16 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(stillBlocked.evidence).toMatchObject({ reason: "dispatch-outcome-unknown" });
 
 		transport.emitLifecycle("agent_end", "legacy-dispatch-command");
-		await waitFor(async () => (await readSessionState(root, SID))?.lifecycle === "finalizing");
+		await waitFor(async () =>
+			(await readEvents(root, SID, 0)).some(
+				event => event.kind === "rpc_agent_completed" && event.evidence.commandId === "legacy-dispatch-command",
+			),
+		);
 		const settled = await readSessionState(root, SID);
 		expect(settled?.blockers).not.toContain("dispatch-outcome-unknown");
 		expect(settled?.promptCommandId).toBe("legacy-dispatch-command");
 		expect(typeof settled?.completionEventId).toBe("string");
-		expect(
-			(await readEvents(root, SID, 0)).some(
-				event => event.kind === "rpc_agent_completed" && event.evidence.commandId === "legacy-dispatch-command",
-			),
-		).toBe(true);
+		expect(settled?.lifecycle).toBe("finalizing");
 	});
 
 	it("keeps an ambiguous legacy v1 started state fenced despite a stale never-started marker", async () => {
