@@ -217,6 +217,7 @@ import {
 	resecureOwnerOnlyManagedTree,
 	resolveManagedGcScopeForRead,
 	resolveManagedScopeForWrite,
+	transcriptArtifactApproval,
 	type TranscriptDeleteIdentity,
 } from "./internal/managed-session-scope";
 import {
@@ -29712,29 +29713,39 @@ export class SessionManager {
 		if (!candidate) throw new Error("Session is not an authorized managed candidate.");
 		if (expectedSessionId !== undefined && candidate.sessionId !== expectedSessionId)
 			throw new SessionDeleteVerificationError("identity", "Transcript header id does not match authorization");
-		const bound =
-			expectedSessionId !== undefined || expectedIdentity ? bindManagedCandidateDigest(candidate) : undefined;
-		if (
-			expectedIdentity &&
-			(bound?.identity.nlink !== 1n ||
-				!samePublishedTranscriptIdentity(expectedIdentity, bound.identity) ||
-				bound.identity.sha256 !== expectedIdentity.sha256)
-		)
-			throw new SessionDeleteVerificationError("identity", "Fork transcript changed before cleanup");
-		const storage = new FileSessionStorage();
-		const derived = bound ? await storage.captureSessionDerivedArtifacts(sessionPath, bound.identity) : undefined;
-		storage.assertUnstagedArtifacts(derived?.artifacts?.tree);
-		const deleted = await deleteManagedSessionCandidate(resolved.scope, bound ?? candidate);
+		if (expectedSessionId !== undefined || expectedIdentity) {
+			const bound = bindManagedCandidateDigest(candidate, resolved.scope);
+			if (
+				!bound ||
+				bound.identity.nlink !== 1n ||
+				!expectedSessionId ||
+				(expectedIdentity &&
+					(!samePublishedTranscriptIdentity(expectedIdentity, bound.identity) ||
+						bound.identity.sha256 !== expectedIdentity.sha256))
+			)
+				throw new SessionDeleteVerificationError("identity", "Fork transcript changed before cleanup");
+			const storage = new FileSessionStorage();
+			const derived = await storage.captureSessionDerivedArtifacts(sessionPath, bound.identity);
+			const artifacts = derived.artifacts;
+			storage.assertUnstagedArtifacts(artifacts?.tree);
+			const outcome = await SessionManager.#deleteManagedTranscriptVerified(sessionPath, {
+				sessionId: expectedSessionId,
+				identity: {
+					...bound.identity,
+					artifacts: artifacts ? transcriptArtifactApproval(artifacts.identity, artifacts.tree) : null,
+				},
+			});
+			if (outcome.kind === "cleanup_pending") throw outcome.error;
+			if (outcome.kind === "deleted" && derived.spillFiles.length > 0) {
+				const cleanup = await storage.deleteSessionDerivedArtifacts(sessionPath, derived);
+				if (cleanup.kind !== "cleaned") throw cleanup.error;
+			}
+			return;
+		}
+		const deleted = await deleteManagedSessionCandidate(resolved.scope, candidate);
 		if (deleted.kind === "error" && deleted.code === "migration_busy") throw new SessionMigrationBusyError();
-		if (deleted.kind !== "deleted" && deleted.kind !== "already_deleted") {
-			if (expectedSessionId !== undefined && deleted.kind === "error" && deleted.code === "source_changed")
-				throw new SessionDeleteVerificationError("identity", "Transcript identity changed during deletion");
+		if (deleted.kind !== "deleted" && deleted.kind !== "already_deleted")
 			throw new Error(`Could not delete managed session: ${deleted.message}`);
-		}
-		if (derived && deleted.kind === "deleted" && derived.spillFiles.length > 0) {
-			const cleanup = await storage.deleteSessionDerivedArtifacts(sessionPath, derived);
-			if (cleanup.kind !== "cleaned") throw cleanup.error;
-		}
 	}
 
 	/** Capture exact source content for a strict fork without granting write ownership. */

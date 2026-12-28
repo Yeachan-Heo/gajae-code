@@ -5582,11 +5582,19 @@ function captureArtifactPolicy(target: { path: string }) {
 	if (!expectedArtifactsIdentity) return { approval: null, policy: { artifactsAbsentAtAuthorization: true as const } };
 	const expectedArtifactsTree = snapshotArtifactTree(target.path.slice(0, -6));
 	if (!deepSame(expectedArtifactsIdentity, artifactIdentityForCleanup(target))) throw new Error("source_changed");
-	const { dev, ino, size, mtimeNs } = expectedArtifactsIdentity;
-	const approval = createHash("sha256")
-		.update(JSON.stringify([dev.toString(), ino.toString(), size, mtimeNs.toString(), expectedArtifactsTree]))
-		.digest("hex");
+	const approval = transcriptArtifactApproval(expectedArtifactsIdentity, expectedArtifactsTree);
 	return { approval, policy: { expectedArtifactsIdentity, expectedArtifactsTree } };
+}
+
+/** Bind an already inspected tree without rereading the directory by name. */
+export function transcriptArtifactApproval(
+	identity: SessionStorageFileIdentity,
+	tree: NativeDirectoryTreeSnapshot,
+): string {
+	const { dev, ino, size, mtimeNs } = identity;
+	return createHash("sha256")
+		.update(JSON.stringify([dev.toString(), ino.toString(), size, mtimeNs.toString(), tree]))
+		.digest("hex");
 }
 
 /** Keep names and contents out of the caller's portable approval. */

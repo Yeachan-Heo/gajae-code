@@ -114,6 +114,30 @@ test.each([
 	expect(await Bun.file(artifact).text()).toBe("keep");
 });
 
+test.each([
+	false,
+	true,
+])("managed cleanup does not adopt a staged payload added after capture (existing=%s)", async existing => {
+	const { file, sessionId } = await transcript();
+	const tree = file.slice(0, -6);
+	if (existing) await Bun.write(path.join(tree, "original.txt"), "old");
+	const payload = path.join(tree, ".staging", "successor", "payload.txt");
+	const capture = FileSessionStorage.prototype.captureSessionDerivedArtifacts;
+	using _capture = vi
+		.spyOn(FileSessionStorage.prototype, "captureSessionDerivedArtifacts")
+		.mockImplementation(async function (this: FileSessionStorage, ...args: Parameters<typeof capture>) {
+			const approval = await capture.apply(this, args);
+			await Bun.write(payload, "new");
+			return approval;
+		});
+	const before = await Bun.file(file).text();
+	await expect(deleteEmbeddedSession(file, { expectedSessionId: sessionId, managed: true })).rejects.toMatchObject({
+		kind: "identity",
+	});
+	expect(await Bun.file(file).text()).toBe(before);
+	expect(await Bun.file(payload).text()).toBe("new");
+});
+
 test("managed deletion never unlinks a transcript reopened at the deleted path after the claim is released", async () => {
 	const { agentDir, cwd, file, sessionId } = await transcript();
 	const original = SessionManager.deleteManagedCandidate.bind(SessionManager);
