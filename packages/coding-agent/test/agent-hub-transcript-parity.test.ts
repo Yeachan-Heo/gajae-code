@@ -123,7 +123,7 @@ const parityMessages: AgentMessage[] = [
 	assistant("assistant-final", [{ type: "text", text: "Final answer line." }], "stop"),
 ];
 
-function writeSession(file: string, id: string, messages: readonly AgentMessage[]): void {
+async function writeSession(file: string, id: string, messages: readonly AgentMessage[]): Promise<void> {
 	const records = messages.map((message, index) =>
 		JSON.stringify({
 			type: "message",
@@ -133,7 +133,7 @@ function writeSession(file: string, id: string, messages: readonly AgentMessage[
 			message,
 		}),
 	);
-	fs.writeFileSync(
+	await Bun.write(
 		file,
 		`${JSON.stringify({ type: "session", version: 3, id, timestamp: new Date(1000).toISOString() })}\n${records.join("\n")}\n`,
 	);
@@ -193,11 +193,11 @@ function renderMain(messages: readonly AgentMessage[], width: number): string[] 
 }
 
 describe("Agent Hub main-transcript parity", () => {
-	test("renders the same session entries as the main transcript at wide and narrow widths", () => {
+	test("renders the same session entries as the main transcript at wide and narrow widths", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-parity-"));
 		try {
 			const file = path.join(dir, "session.jsonl");
-			writeSession(file, "parity-session", parityMessages);
+			await writeSession(file, "parity-session", parityMessages);
 			const overlay = observerForSession(file);
 			for (const width of [100, 48]) {
 				const main = renderMain(parityMessages, width);
@@ -259,11 +259,11 @@ describe("Agent Hub main-transcript parity", () => {
 		expect(readBlock?.rawText).toContain("beta result");
 	});
 
-	test("settles a pending yield call when the selected task becomes terminal without transcript changes", () => {
+	test("settles a pending yield call when the selected task becomes terminal without transcript changes", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-yield-transition-"));
 		try {
 			const file = path.join(dir, "session.jsonl");
-			writeSession(file, "yield-transition", [
+			await writeSession(file, "yield-transition", [
 				assistant("yield-pending", [
 					{
 						type: "toolCall",
@@ -316,7 +316,7 @@ describe("Agent Hub main-transcript parity", () => {
 		}
 	});
 
-	test("renders persisted compaction summaries without deferring them again", () => {
+	test("renders persisted compaction summaries without deferring them again", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-compaction-"));
 		try {
 			const messages = [
@@ -331,7 +331,7 @@ describe("Agent Hub main-transcript parity", () => {
 				{ role: "user", content: "after compaction", timestamp: 3 },
 			] as unknown as AgentMessage[];
 			const file = path.join(dir, "session.jsonl");
-			writeSession(file, "compaction-session", messages);
+			await writeSession(file, "compaction-session", messages);
 			const main = renderMain(messages, 100);
 			const plainMain = Bun.stripANSI(main.join("\n"));
 			expect(plainMain).toContain("before compaction");
@@ -347,7 +347,7 @@ describe("Agent Hub main-transcript parity", () => {
 		}
 	});
 
-	test("settles an unresolved yield call when the Task is finished", () => {
+	test("settles an unresolved yield call when the Task is finished", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-yield-"));
 		try {
 			const file = path.join(dir, "session.jsonl");
@@ -361,7 +361,7 @@ describe("Agent Hub main-transcript parity", () => {
 					},
 				]),
 			];
-			writeSession(file, "yield-session", messages);
+			await writeSession(file, "yield-session", messages);
 			const overlay = observerForSession(file, {
 				status: "completed",
 				progress: {
@@ -389,7 +389,7 @@ describe("Agent Hub main-transcript parity", () => {
 		}
 	});
 
-	test("shows received and sent IRC bodies from the subagent point of view", () => {
+	test("shows received and sent IRC bodies from the subagent point of view", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-irc-pov-"));
 		try {
 			const file = path.join(dir, "session.jsonl");
@@ -413,7 +413,7 @@ describe("Agent Hub main-transcript parity", () => {
 					timestamp: 2,
 				},
 			] as unknown as AgentMessage[];
-			writeSession(file, "irc-session", messages);
+			await writeSession(file, "irc-session", messages);
 			const overlay = observerForSession(file);
 			const text = Bun.stripANSI(overlay.renderEmbedded(100, 100).lines.join("\n"));
 			expect(text).toContain("[IRC] peer → you");

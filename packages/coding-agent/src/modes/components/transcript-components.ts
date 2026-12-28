@@ -234,6 +234,7 @@ export interface TranscriptBuildOptions {
 	populateHistory?: boolean;
 	entryIds?: readonly (string | undefined)[];
 	history?: boolean;
+	partialToolResultIds?: ReadonlySet<string>;
 }
 
 function pushBlock(
@@ -699,6 +700,7 @@ export function buildTranscriptComponents(
 			return;
 		}
 		if (message.role === "toolResult") {
+			const partialResult = options.partialToolResultIds?.has(message.toolCallId) === true;
 			const pendingReadComponent = pendingTools.get(message.toolCallId)?.component;
 			const isReadGroupResult =
 				message.toolName === "read" &&
@@ -737,7 +739,7 @@ export function buildTranscriptComponents(
 					pending = { component: readGroup, block: readGroupBlock };
 					pendingTools.set(message.toolCallId, pending);
 				}
-				component.updateResult(message, false, message.toolCallId);
+				component.updateResult(message, partialResult, message.toolCallId);
 				if (readGroupBlock) {
 					const copy = rawTextForMessage(message);
 					readGroupBlock.copyText = readGroupBlock.copyText ? `${readGroupBlock.copyText}\n${copy}` : copy;
@@ -751,7 +753,7 @@ export function buildTranscriptComponents(
 
 			const pending = pendingTools.get(message.toolCallId);
 			if (pending) {
-				pending.component.updateResult(message, false, message.toolCallId);
+				pending.component.updateResult(message, partialResult, message.toolCallId);
 				if (pending.block) pending.block.copyText = rawTextForMessage(message);
 				pendingTools.delete(message.toolCallId);
 			}

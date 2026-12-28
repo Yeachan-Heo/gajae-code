@@ -12,7 +12,7 @@ import {
 } from "../src/modes/components/session-observer-overlay";
 import { __transcriptViewerPerfCounters } from "../src/modes/components/transcript-viewer-overlay";
 import { type ObservableSession, SessionObserverRegistry } from "../src/modes/session-observer-registry";
-import { initTheme } from "../src/modes/theme/theme";
+import { initTheme, theme } from "../src/modes/theme/theme";
 import {
 	type AgentProgress,
 	type SubagentLifecyclePayload,
@@ -630,7 +630,7 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 					timestamp: Date.now(),
 				}),
 			];
-			fs.writeFileSync(file, source("observed", `${records.join("\n")}\n`));
+			await Bun.write(file, source("observed", `${records.join("\n")}\n`));
 
 			const repainted = Promise.withResolvers<"repainted">();
 			const timeout = Promise.withResolvers<"timeout">();
@@ -676,7 +676,7 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 		}
 	});
 
-	test("invalidates assistant layouts when PNG read images are appended incrementally", () => {
+	test("invalidates assistant layouts when PNG read images are appended incrementally", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "observer-png-append-"));
 		const originalImageProtocol = TERMINAL.imageProtocol;
 		try {
@@ -684,7 +684,7 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 			setTerminalImageProtocol(null);
 			const file = path.join(dir, "session.jsonl");
-			fs.writeFileSync(
+			await Bun.write(
 				file,
 				source(
 					"observed",
@@ -718,7 +718,7 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 				const before = overlay.renderEmbedded(100, 1_000).lines.join("\n");
 				expect(Bun.stripANSI(before)).toContain("Attached PNG");
 				expect(Bun.stripANSI(before)).not.toContain("[Image: image/png]");
-				fs.appendFileSync(
+				await fsAsync.appendFile(
 					file,
 					`${messageRecord("result-png", {
 						role: "toolResult",
@@ -800,6 +800,85 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 			const after = Bun.stripANSI(overlay.renderEmbedded(120, 1_000).lines.join("\n"));
 			expect(after).toContain("Inspect beta");
 			expect(after).not.toContain("Inspect alpha");
+		} finally {
+			overlay.dispose();
+		}
+	});
+
+	test("rebuilds assistant children when thinking visibility is toggled", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "observer-thinking-toggle-"));
+		try {
+			const file = path.join(dir, "session.jsonl");
+			await Bun.write(
+				file,
+				source(
+					"observed",
+					`${assistantRecord("assistant-thinking", [
+						{ type: "thinking", thinking: "Secret reasoning block" },
+						{ type: "text", text: "Answer paragraph" },
+					])}\n`,
+				),
+			);
+			const overlay = observer(file);
+			try {
+				const initial = Bun.stripANSI(overlay.renderEmbedded(100, 1_000).lines.join("\n"));
+				expect(initial).toContain("Secret reasoning block");
+				overlay.handleInput(" ");
+				overlay.handleInput(" ");
+				const collapsed = Bun.stripANSI(overlay.renderEmbedded(100, 1_000).lines.join("\n"));
+				expect(collapsed).toContain("Thinking...");
+				expect(collapsed).not.toContain("Secret reasoning block");
+				overlay.handleInput(" ");
+				const expanded = Bun.stripANSI(overlay.renderEmbedded(100, 1_000).lines.join("\n"));
+				expect(expanded).toContain("Secret reasoning block");
+			} finally {
+				overlay.dispose();
+			}
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("keeps live tool progress partial during observed tool execution", () => {
+		const liveTools: NonNullable<ObservableSession["liveTools"]> = new Map([
+			[
+				"custom-live",
+				{
+					call: {
+						type: "toolCall",
+						id: "custom-live",
+						name: "custom_live",
+						arguments: {},
+					} as never,
+					result: {
+						role: "toolResult",
+						toolCallId: "custom-live",
+						toolName: "custom_live",
+						content: [{ type: "text", text: "partial output" }],
+						isError: false,
+						timestamp: 0,
+					} as never,
+				},
+			],
+		]);
+		const session: ObservableSession = {
+			id: "live-partial",
+			kind: "subagent",
+			label: "Live Partial",
+			status: "active",
+			order: 1,
+			lastUpdate: 1,
+			liveTools,
+		};
+		const overlay = new SessionObserverOverlayComponent(registry(session), () => {}, ["ctrl+s"], {
+			render: { cwd: "/repo" },
+		});
+		overlay.focusSession(session.id);
+		try {
+			const text = overlay.renderEmbedded(120, 1_000).lines.join("\n");
+			expect(text).toContain(theme.status.pending);
+			expect(text).not.toContain(theme.status.success);
+			expect(Bun.stripANSI(text)).toContain("partial output");
 		} finally {
 			overlay.dispose();
 		}

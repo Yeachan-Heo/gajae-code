@@ -1259,6 +1259,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		for (const component of block.components) {
 			if (component instanceof AssistantMessageComponent) {
 				component.setHideThinkingBlock(!expanded);
+				component.invalidate();
 			} else if (typeof (component as { setExpanded?: unknown }).setExpanded === "function") {
 				(component as unknown as { setExpanded: (value: boolean) => void }).setExpanded(expanded);
 			}
@@ -1339,6 +1340,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}
 		const knownCalls = new Set<string>();
 		const knownResults = new Set<string>();
+		const partialToolResultIds = new Set<string>();
 		for (const message of messages) {
 			if (message.role === "assistant") {
 				for (const part of message.content) if (part.type === "toolCall") knownCalls.add(part.id);
@@ -1363,10 +1365,15 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				messages.push(tool.result);
 				entryIds.push(undefined);
 				knownResults.add(callId);
+				partialToolResultIds.add(callId);
 			}
 		}
 
-		const result = buildTranscriptComponents(messages, this.#transcriptHost(), { entryIds, history: true });
+		const result = buildTranscriptComponents(messages, this.#transcriptHost(), {
+			entryIds,
+			history: true,
+			partialToolResultIds: partialToolResultIds.size > 0 ? partialToolResultIds : undefined,
+		});
 		this.#clearRichEntries();
 		this.#richSource = sourceEntries;
 		this.#richLiveMessage = liveMessage;
