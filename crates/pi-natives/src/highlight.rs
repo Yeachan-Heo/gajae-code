@@ -28,7 +28,10 @@ env_uint! {
 	static MAX_HIGHLIGHT_BYTES: usize = "PI_NATIVE_MAX_HIGHLIGHT_BYTES" or 16 * 1024 * 1024 => [0, usize::MAX];
 }
 
-// Thread-local cache for scope -> color index lookups
+// Thread-local cache for scope -> color index lookups (bounded to prevent
+// unbounded growth across long multi-language sessions).
+const SCOPE_COLOR_CACHE_MAX_ENTRIES: usize = 4096;
+
 thread_local! {
 	static SCOPE_COLOR_CACHE: RefCell<HashMap<Scope, usize>> = RefCell::new(HashMap::with_capacity(256));
 }
@@ -385,7 +388,16 @@ fn scope_to_color_index(scope: &ScopeStack) -> usize {
 
 		// Walk from innermost to outermost scope
 		for s in scope.as_slice().iter().rev() {
-			let color_idx = *cache.entry(*s).or_insert_with(|| compute_scope_color(*s));
+			let color_idx = if let Some(&cached) = cache.get(s) {
+				cached
+			} else {
+				if cache.len() >= SCOPE_COLOR_CACHE_MAX_ENTRIES {
+					cache.clear();
+				}
+				let computed = compute_scope_color(*s);
+				cache.insert(*s, computed);
+				computed
+			};
 			if color_idx != usize::MAX {
 				return color_idx;
 			}

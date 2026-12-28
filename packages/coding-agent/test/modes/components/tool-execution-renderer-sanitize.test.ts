@@ -81,6 +81,30 @@ describe("painted tool cards", () => {
 		expect(raw).toContain("notes/plan.ts");
 	});
 
+	it("sanitizes generic keys and values before wrapping an interleaved call or parsed result", () => {
+		const chat = new Container();
+		const args = { [`key${OSC_TITLE}`]: `left${OSC_TITLE}right`, nested: { [`item${ERASE}`]: `a${OSC_TITLE}b` } };
+		const card = new ToolExecutionComponent("remote_tool", args, {}, undefined, uiStub, process.cwd());
+		chat.addChild(card);
+		chat.addChild(new Text("later message", 0, 0));
+		try {
+			for (const expanded of [false, true]) {
+				card.setExpanded(expanded);
+				const raw = chat.render(100).join("\n");
+				expect(raw).not.toContain("\x1b]");
+				expect(raw).not.toContain(ERASE);
+				expect(Bun.stripANSI(raw)).toContain("leftright");
+				if (expanded) expect(Bun.stripANSI(raw)).toContain('item: "ab"');
+			}
+			card.updateResult({ content: [{ type: "text", text: JSON.stringify(args) }] });
+			const result = chat.render(100).join("\n");
+			expect(result).not.toContain("\x1b]");
+			expect(Bun.stripANSI(result).split("leftright")).toHaveLength(3);
+		} finally {
+			chat.dispose();
+		}
+	});
+
 	it("strips a custom renderer card without using the text fallback", () => {
 		const tool = {
 			label: "Custom",
@@ -96,7 +120,7 @@ describe("painted tool cards", () => {
 		expect(raw).not.toContain("fallback-marker");
 	});
 
-	it("strips bidi controls from running and started transcript placeholders", () => {
+	it("keeps the sanitized call card when later output passes a pending tool", () => {
 		const tool = { label: "mcp\u202Etool\u2066" } as unknown as AgentTool;
 		const component = new ToolExecutionComponent("remote_tool", {}, {}, tool, uiStub, process.cwd());
 		const running = component.renderTranscriptStatus(120).join("\n");
@@ -104,11 +128,12 @@ describe("painted tool cards", () => {
 		expect(running).not.toContain("\u2066");
 		expect(Bun.stripANSI(running)).toContain("mcptool");
 
-		component.deferTranscriptResult(() => {});
+		component.moveToTranscriptTail();
 		const started = component.render(120).join("\n");
 		expect(started).not.toContain("\u202E");
 		expect(started).not.toContain("\u2066");
-		expect(Bun.stripANSI(started)).toContain("mcptool started");
+		expect(Bun.stripANSI(started)).toContain("mcptool");
+		expect(Bun.stripANSI(started)).not.toMatch(/mcptool (started|running)/i);
 	});
 
 	it("keeps the delete operation when one guarded path collides after control removal", () => {

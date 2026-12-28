@@ -398,8 +398,10 @@ export class SdkClient {
 	#reconnectFailedHandlers = new Set<SdkReconnectFailedHandler>();
 	#disconnectHandlers = new Set<() => void>();
 	#closePromise: Promise<void> | undefined;
-	#deferredEffects: Array<() => void> = [];
-	#deferredEffectScheduled = false;
+	#deferredSettlements: Array<() => void> = [];
+	#deferredFrameEvents: Array<{ correlated: boolean; settle?: () => void; observe?: () => void }> = [];
+	#settlementFlushScheduled = false;
+	#frameObserverFlushScheduled = false;
 
 	#closed = false;
 	connectionId?: string;
@@ -1220,6 +1222,7 @@ export class SdkClient {
 			typeof frame.id === "string" ? frame.id : typeof frame.requestId === "string" ? frame.requestId : undefined;
 		let sensitive = false;
 		let correlated = false;
+		let deferredResponseSettlement: (() => void) | undefined;
 		if (id) {
 			const pending = this.#pending.get(id);
 			if (pending?.incarnation === incarnation) {
@@ -1231,52 +1234,74 @@ export class SdkClient {
 					frame.ok === false || frame.status === "error" ? errorFrom(frame) : frame,
 					false,
 					true,
-					true,
-					sensitive ? undefined : () => this.#notifyFrameHandlers(frame),
+					run => {
+						deferredResponseSettlement = run;
+					},
 				);
-				return;
 			}
 		}
-		if (sensitive || (!correlated && (frame.type === "control_response" || frame.type === "query_response"))) return;
-		this.#dispatchFrame(frame);
+		if (correlated) {
+			const observe = sensitive ? undefined : () => this.#notifyFrameHandlers(frame);
+			this.#enqueueDeferredFrameEvent({
+				correlated: true,
+				settle: deferredResponseSettlement,
+				observe,
+			});
+			return;
+		}
+		if (sensitive || frame.type === "control_response" || frame.type === "query_response") return;
+		this.#enqueueDeferredFrameEvent({ correlated: false, observe: () => this.#notifyFrameHandlers(frame) });
 	}
 
 	/**
 	 * Bun's WebSocket receiver only resets its frame buffer after message listeners
 	 * and their microtasks unwind. Settling request promises inside a listener lets
 	 * continuations run re-entrantly against the half-reset receiver, corrupting
-	 * framing for the next frame (protocol close 1002). Yield to a macrotask first,
-	 * and keep later frame notifications behind pending settlements so message
-	 * order is preserved for consumers awaiting the response.
+	 * framing for the next frame (protocol close 1002). Yield to a macrotask first.
 	 */
 	#deferMessageSettlement(settle: () => void): void {
-		this.#queueDeferredEffect(settle);
+		this.#deferredSettlements.push(settle);
+		if (this.#settlementFlushScheduled) return;
+		this.#settlementFlushScheduled = true;
+		void Bun.sleep(0).then(() => {
+			this.#settlementFlushScheduled = false;
+			for (const run of this.#deferredSettlements.splice(0)) run();
+			this.#scheduleDeferredFrameEvents();
+		});
 	}
 
-	#dispatchFrame(frame: Frame): void {
-		if (this.#deferredEffectScheduled || this.#deferredEffects.length > 0) {
-			this.#queueDeferredEffect(() => this.#notifyFrameHandlers(frame));
+	#enqueueDeferredFrameEvent(event: { correlated: boolean; settle?: () => void; observe?: () => void }): void {
+		const deferred =
+			this.#settlementFlushScheduled ||
+			this.#deferredSettlements.length > 0 ||
+			this.#frameObserverFlushScheduled ||
+			this.#deferredFrameEvents.length > 0;
+		if (deferred || event.correlated) {
+			this.#deferredFrameEvents.push(event);
+			this.#scheduleDeferredFrameEvents();
 			return;
 		}
-		this.#notifyFrameHandlers(frame);
+		event.observe?.();
 	}
 
-	#queueDeferredEffect(effect: () => void): void {
-		this.#deferredEffects.push(effect);
-		if (this.#deferredEffectScheduled) return;
-		this.#deferredEffectScheduled = true;
-		this.#flushDeferredEffect();
-	}
-
-	#flushDeferredEffect(): void {
+	#scheduleDeferredFrameEvents(): void {
+		if (this.#frameObserverFlushScheduled || this.#deferredFrameEvents.length === 0) return;
+		this.#frameObserverFlushScheduled = true;
 		void Bun.sleep(0).then(() => {
-			const effect = this.#deferredEffects.shift();
-			effect?.();
-			if (this.#deferredEffects.length > 0) {
-				this.#flushDeferredEffect();
-				return;
+			this.#frameObserverFlushScheduled = false;
+			if (this.#settlementFlushScheduled) return;
+			// Process one FIFO slice: ordinary frames flush together, while each correlated
+			// response settles and notifies in its own macrotask so its promise continuations
+			// run after the response observer but before later frame observers.
+			while (this.#deferredFrameEvents.length > 0) {
+				const event = this.#deferredFrameEvents.shift()!;
+				event.settle?.();
+				event.observe?.();
+				if (event.correlated) {
+					this.#scheduleDeferredFrameEvents();
+					return;
+				}
 			}
-			this.#deferredEffectScheduled = false;
 		});
 	}
 
@@ -1345,12 +1370,11 @@ export class SdkClient {
 		const resolveHello = incarnation.resolveHello;
 		incarnation.resolveHello = undefined;
 		incarnation.rejectHello = undefined;
-		const settleHello = (): void => {
-			resolveHello?.();
-			if (reconnecting) this.#notifyReconnectHandlers();
-		};
-		if (deferSettlement) this.#deferMessageSettlement(settleHello);
-		else settleHello();
+		if (deferSettlement && resolveHello) this.#deferMessageSettlement(resolveHello);
+		else resolveHello?.();
+		// Replay consumers must hold live frames immediately, even when the hello
+		// promise settles on a later task to avoid re-entering Bun's receiver.
+		if (reconnecting) this.#notifyReconnectHandlers();
 	}
 
 	#settlePending(
@@ -1359,8 +1383,7 @@ export class SdkClient {
 		result: unknown,
 		transportFailure = false,
 		responseReceived = false,
-		deferSettlement = false,
-		afterDeferredSettlement?: () => void,
+		deferSettlement: boolean | ((run: () => void) => void) = false,
 	): void {
 		if (this.#pending.get(id) !== pending) return;
 		this.#pending.delete(id);
@@ -1368,12 +1391,9 @@ export class SdkClient {
 		clearTimeout(pending.timer);
 		if (responseReceived) pending.onResponse?.();
 		const settle = (run: () => void): void => {
-			if (deferSettlement) {
-				this.#deferMessageSettlement(() => {
-					run();
-					afterDeferredSettlement?.();
-				});
-			} else run();
+			if (typeof deferSettlement === "function") deferSettlement(run);
+			else if (deferSettlement) this.#deferMessageSettlement(run);
+			else run();
 		};
 		if (result instanceof Error) {
 			const errorResult =

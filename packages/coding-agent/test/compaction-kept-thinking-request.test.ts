@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent, ThinkingLevel } from "@gajae-code/agent-core";
@@ -257,7 +257,7 @@ describe("first request after a local compaction", () => {
 describe("first request after a compaction to another provider", () => {
 	const OPENAI_FIXTURE_MODEL = "fixture-model";
 
-	async function firstRequestBody(markKeptTurns: boolean): Promise<string> {
+	async function firstRequestBody(markKeptTurns: boolean, cwd: string): Promise<string> {
 		const bodies: string[] = [];
 		const server = Bun.serve({
 			hostname: "127.0.0.1",
@@ -281,7 +281,7 @@ describe("first request after a compaction to another provider", () => {
 		const auth = await AuthStorage.create(path.join(dir.path(), "testauth.db"));
 		auth.setRuntimeApiKey("fixture-openai", "fixture-key");
 		const registry = new ModelRegistry(auth);
-		const manager = SessionManager.inMemory();
+		const manager = SessionManager.inMemory(cwd);
 		const keptAssistant: AssistantMessage = {
 			role: "assistant",
 			content: [
@@ -350,11 +350,22 @@ describe("first request after a compaction to another provider", () => {
 	}
 
 	it("is byte for byte the same whether or not the kept turns are marked", async () => {
-		const marked = await firstRequestBody(true);
-		const unmarked = await firstRequestBody(false);
+		// Freeze the clock and scan an empty workspace so the request body does not
+		// pick up minute-level relative ages or local time between the two builds.
+		const workspace = TempDir.createSync("@kept-thinking-workspace-");
+		const cwd = path.join(workspace.path(), "empty");
+		fs.mkdirSync(cwd);
+		setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+		try {
+			const marked = await firstRequestBody(true, cwd);
+			const unmarked = await firstRequestBody(false, cwd);
 
-		expect(marked).toBe(unmarked);
-		expect(marked).toContain("kept reasoning");
-		expect(marked).toContain("kept answer");
+			expect(marked).toBe(unmarked);
+			expect(marked).toContain("kept reasoning");
+			expect(marked).toContain("kept answer");
+		} finally {
+			setSystemTime();
+			workspace.removeSync();
+		}
 	});
 });

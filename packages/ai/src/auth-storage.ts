@@ -1935,7 +1935,7 @@ export class AuthStorage {
 	/** Tracks the last successful API-key resolution, including non-persisted fallback evidence. */
 	#sessionApiKeyResolutions: Map<
 		string,
-		Map<string, { rowId: number | undefined; baseUrl?: string; modelId?: string }>
+		Map<string, { rowId: number | undefined; baseUrl?: string; modelId?: string; switchGeneration: number }>
 	> = new Map();
 	/** Explicit soft switches, independent of automatic routing and token rotation. */
 	#sessionCredentialSwitchGenerations = new Map<string, Map<string, number>>();
@@ -2912,7 +2912,11 @@ export class AuthStorage {
 
 	assertPersistedCredentialContext(provider: string, sessionId?: string, owner?: object): void {
 		provider = resolveOAuthStorageProvider(provider);
-		const lastResolution = sessionId ? this.#sessionApiKeyResolutions.get(provider)?.get(sessionId) : undefined;
+		const storedResolution = sessionId ? this.#sessionApiKeyResolutions.get(provider)?.get(sessionId) : undefined;
+		const lastResolution =
+			storedResolution?.switchGeneration === this.getSessionCredentialSwitchGeneration(provider, sessionId)
+				? storedResolution
+				: undefined;
 		if (
 			(lastResolution !== undefined && lastResolution.rowId === undefined) ||
 			(this.#persistedCredentialProvider !== undefined && this.#persistedCredentialProvider !== provider) ||
@@ -3023,7 +3027,10 @@ export class AuthStorage {
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		if (!sessionId) return undefined;
 		const resolved = this.#sessionApiKeyResolutions.get(storageProvider)?.get(sessionId);
-		if (resolved !== undefined) {
+		if (
+			resolved !== undefined &&
+			resolved.switchGeneration === this.getSessionCredentialSwitchGeneration(storageProvider, sessionId)
+		) {
 			if (options?.baseUrl !== undefined && resolved.baseUrl !== undefined && resolved.baseUrl !== options.baseUrl)
 				return undefined;
 			if (resolved.rowId === undefined) return undefined;
@@ -3320,6 +3327,7 @@ export class AuthStorage {
 			);
 		}
 		this.#recordSessionCredential(storageProvider, sessionId, "oauth", matched.index);
+		this.#sessionApiKeyResolutions.get(storageProvider)?.delete(sessionId);
 		const generations = this.#sessionCredentialSwitchGenerations.get(sessionId) ?? new Map<string, number>();
 		generations.set(storageProvider, this.getSessionCredentialSwitchGeneration(storageProvider, sessionId) + 1);
 		this.#sessionCredentialSwitchGenerations.set(sessionId, generations);
@@ -3942,12 +3950,15 @@ export class AuthStorage {
 		provider: string,
 		sessionId: string | undefined,
 		rowId: number | undefined,
-		options?: AuthApiKeyOptions,
+		options: AuthApiKeyOptions | undefined,
+		switchGeneration: number,
 	): void {
 		if (!sessionId) return;
+		if (this.getSessionCredentialSwitchGeneration(provider, sessionId) !== switchGeneration) return;
 		const sessions = this.#sessionApiKeyResolutions.get(provider) ?? new Map();
 		sessions.set(sessionId, {
 			rowId,
+			switchGeneration,
 			...(options?.baseUrl === undefined ? {} : { baseUrl: options.baseUrl }),
 			...(options?.modelId === undefined ? {} : { modelId: options.modelId }),
 		});
@@ -8911,8 +8922,9 @@ export class AuthStorage {
 				throw new Error("Hosted children require persisted auth without runtime selectors.");
 		}
 		const selectedCredential = this.#resolveSelectedStoredCredential(provider, options, sessionId);
+		const switchGeneration = this.getSessionCredentialSwitchGeneration(provider, sessionId);
 		const recordResolution = (rowId: number | undefined): void =>
-			this.#recordSessionApiKeyResolution(provider, sessionId, rowId, options);
+			this.#recordSessionApiKeyResolution(provider, sessionId, rowId, options, switchGeneration);
 		const recordResolved = (rowId: number): void => {
 			recordResolution(rowId);
 			onCredentialRowResolved?.(rowId);
