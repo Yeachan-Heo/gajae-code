@@ -2261,6 +2261,33 @@ describe("SDK preference controls", () => {
 		expect(await Bun.file(prepared.sessionFile).text()).toBe(changed);
 	});
 
+	it("rejects a same-tick same-size peer change after an ordinary memory append", async () => {
+		const storage = new MemorySessionStorage();
+		const f = await fixture(false);
+		const owner = SessionManager.create(f.cwd, path.join(f.root, "sessions"), storage);
+		try {
+			owner.appendMessage({ role: "user", content: "before selection", timestamp: 1 });
+			await owner.ensureOnDisk();
+			const file = owner.getSessionFile()!;
+			using _clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+			owner.appendMessage({ role: "user", content: "ordinary append", timestamp: 2 });
+			await owner.flush();
+			const after = storage.readTextSync(file);
+			expect(after).toContain("ordinary append");
+			const peer = after.replace("ordinary append", "external append");
+			storage.writeTextSync(file, peer);
+			await expect(
+				owner.stageDefaultModelSelection("fixture/nested/second", Effort.High, {
+					appendThinkingLevel: true,
+					preserveGlobalProfile: true,
+				}),
+			).rejects.toThrow("session_transcript_changed_before_repair");
+			expect(storage.readTextSync(file)).toBe(peer);
+		} finally {
+			await owner.close();
+		}
+	});
+
 	it("requires exact publication for preserved selections on non-cold custom storage", async () => {
 		const storage = new MemorySessionStorage();
 		const f = await fixture(false);
