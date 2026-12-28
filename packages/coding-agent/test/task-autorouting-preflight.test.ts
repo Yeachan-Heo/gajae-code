@@ -1,7 +1,6 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import type { Dirent } from "node:fs";
-import * as fs from "node:fs";
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { FallbackTriggerClass } from "@gajae-code/ai/utils/fallback-transport";
@@ -12,11 +11,15 @@ import { AsyncJobManager } from "../src/async";
 import { Settings } from "../src/config/settings";
 import * as sdkModule from "../src/sdk";
 import { ArtifactManager } from "../src/session/artifacts";
-import { ManagedTreeMoveOutcomeError, ManagedTreeRemovalError } from "../src/session/internal/managed-session-storage";
+import {
+	classifyManagedTreePayloadRetirement,
+	ManagedTreeMoveOutcomeError,
+} from "../src/session/internal/managed-session-storage";
 import { resolveResumableSession, SessionManager } from "../src/session/session-manager";
 import {
 	type AutoroutingPreflightFailure,
 	classifyAutoroutingPreflightFailure,
+	ManagedTaskPersistence,
 	runSubprocess,
 	runSubprocessOnce,
 } from "../src/task/executor";
@@ -367,10 +370,12 @@ async function runScriptedLedger(scripts: CandidateScript[], managed = false): P
 			if (!store) throw new Error("managed artifact store unavailable");
 			const realMove = store.moveFileNoReplace.bind(store);
 			// Native completes the rename and still fails to prove durability/identity.
-			const move = spyOn(store, "moveFileNoReplace").mockImplementation((source, destination, expected, options) => {
-				realMove(source, destination, expected, options);
-				throw new ManagedTreeMoveOutcomeError("managed_publish_fsync_failed", false);
-			});
+			const move = spyOn(store, "moveFileNoReplace").mockImplementation(
+				async (source, destination, expected, options) => {
+					await realMove(source, destination, expected, options);
+					throw new ManagedTreeMoveOutcomeError("managed_publish_fsync_failed", false);
+				},
+			);
 			try {
 				await expect(manager.commitStagedNestedManaged()).rejects.toThrow(/committed without proof/);
 			} finally {
@@ -413,10 +418,10 @@ async function runScriptedLedger(scripts: CandidateScript[], managed = false): P
 		}
 		if (durable.kind === "rename_failure") {
 			// Remapping can replace the transcript, so identify it at the move boundary.
-			const publish = native.renameNoReplacePath;
-			const hook = spyOn(native, "renameNoReplacePath").mockImplementation((...args) => {
+			const publish = native.renameNoReplacePathAsync;
+			const hook = spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
 				if (args[1] === ctx.finalPath) {
-					const file = fs.lstatSync(args[0], { bigint: true });
+					const file = await lstat(args[0], { bigint: true });
 					ctx.discardedTranscripts = new Set([`${file.dev}:${file.ino}`]);
 				}
 				return publish(...args);
@@ -562,6 +567,173 @@ describe("autorouting preflight contract", () => {
 		await expect(stat(finalPath)).rejects.toThrow();
 	});
 
+	for (const [cancelAt, shutdown] of [
+		["move", "none"],
+		["failed move", "none"],
+		["visibility", "none"],
+		["move", "drain"],
+		["move", "timeout"],
+	] as const) {
+		const suffix = shutdown === "none" ? "" : ` (shutdown ${shutdown})`;
+		it(`settles managed executor publication before cleanup on abort at ${cancelAt}${suffix}`, async () => {
+			const ctx = await createHarnessContext(true);
+			const store = ctx.parentArtifacts.getManagedStore();
+			if (!store) throw new Error("Missing managed store");
+			const id = "0-Fence";
+			const final = path.join(ctx.artifactRoot, `${id}.jsonl`);
+			const staged = path.join(ctx.stagingRoot, `${id}.jsonl`);
+			const controller = new AbortController();
+			const jobs = new AsyncJobManager({ maxRunningJobs: 2, onJobComplete: async () => {} });
+			const eventBus = new EventBus();
+			const lifecycle: string[] = [];
+			const receipt = Promise.withResolvers<void>();
+			const disposed = Promise.withResolvers<void>();
+			const releaseDisposal = Promise.withResolvers<void>();
+			let disposals = 0;
+			eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, payload => {
+				const { status } = payload as SubagentLifecyclePayload;
+				lifecycle.push(status);
+				if (status === "started" && cancelAt === "visibility") controller.abort();
+			});
+			const model = {
+				provider: "test",
+				id: "model",
+				name: "model",
+				api: "openai-completions",
+				baseUrl: "https://example.invalid",
+				contextWindow: 128_000,
+				maxTokens: 4096,
+				input: [],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				headers: {},
+				compat: {},
+			};
+			const bootstrap = spyOn(sdkModule, "createAgentSession").mockImplementation(
+				async options =>
+					({
+						session: {
+							sessionManager: options?.sessionManager,
+							agent: { state: { systemPrompt: ["test"] } },
+							model,
+							getActiveToolNames: () => [],
+							setConfiguredModelChain: () => {},
+							seedDefaultFallbackResolution: () => {},
+							subscribe: () => () => {},
+							abort: async () => {},
+							dispose: async () => {
+								disposals++;
+								disposed.resolve();
+								if (shutdown === "timeout") await releaseDisposal.promise;
+							},
+							prompt: async (_task: string, hooks: { onPreflightAcceptCommit(): Promise<void> }) => {
+								await hooks.onPreflightAcceptCommit();
+							},
+						},
+					}) as never,
+			);
+			const discard = spyOn(SessionManager.prototype, "discardStaged");
+			const move = store.moveFileNoReplace.bind(store);
+			let successor: Buffer<ArrayBuffer> | undefined;
+			const rollback = spyOn(SessionManager.prototype, "rollbackCommittedStaged");
+			const hook = spyOn(store, "moveFileNoReplace").mockImplementation(async (...args) => {
+				if (cancelAt === "failed move") {
+					controller.abort();
+					await receipt.promise;
+					throw new ManagedTreeMoveOutcomeError("managed_publish_failed", true);
+				}
+				const snapshot = await move(...args);
+				successor = await readFile(final);
+				await writeFile(staged, successor, { flag: "wx", mode: 0o600 });
+				if (cancelAt === "move") {
+					controller.abort();
+					await receipt.promise;
+				}
+				return snapshot;
+			});
+			try {
+				const result = await runSubprocessOnce({
+					cwd: ctx.cwd,
+					agent,
+					task: "fence race",
+					assignment: "fence race",
+					index: 0,
+					id,
+					modelOverride: ["test/model"],
+					settings: Settings.isolated(),
+					modelRegistry: { authStorage: {}, getAvailable: () => [model], getApiKey: async () => "key" } as never,
+					preflightDurable: true,
+					autoroutingAttemptId: id,
+					sessionFile: final,
+					managedPersistence: new ManagedTaskPersistence(ctx.parentArtifacts, id),
+					asyncJobManager: jobs,
+					eventBus,
+					signal: controller.signal,
+				});
+				expect(result.aborted, result.error).toBe(true);
+				expect(result.preflightFenceCrossed).toBe(cancelAt === "visibility");
+				if (cancelAt !== "visibility") {
+					expect(result.preflightCommitFailure).toBe(true);
+					expect(rollback).not.toHaveBeenCalled();
+					expect(discard).not.toHaveBeenCalled();
+					expect(disposals).toBe(0);
+					if (shutdown === "none") {
+						receipt.resolve();
+						await disposed.promise;
+					} else {
+						if (!successor) throw new Error("Missing moved transcript before shutdown");
+						expect(await readFile(final)).toEqual(successor);
+						expect(jobs.beginIdleRelease()).toBeUndefined();
+						const disposal = jobs.dispose({ timeoutMs: shutdown === "timeout" ? 10 : 2_000 });
+						if (shutdown === "timeout") expect(await disposal).toBe(false);
+						const completion = shutdown === "timeout" ? jobs.awaitRetainedDisposalCompletion() : disposal;
+						expect(await Promise.race([completion, Bun.sleep(0).then(() => "pending")])).toBe("pending");
+						expect(rollback).not.toHaveBeenCalled();
+						expect(disposals).toBe(0);
+						if (shutdown === "timeout") {
+							// Expire the executor's normal dispose wait while the physical disposal is blocked.
+							const timeout = AbortSignal.timeout.bind(AbortSignal);
+							const deadline = new AbortController();
+							const timer = spyOn(AbortSignal, "timeout").mockImplementation(ms =>
+								ms === 5000 ? deadline.signal : timeout(ms),
+							);
+							try {
+								receipt.resolve();
+								await disposed.promise;
+								deadline.abort();
+								expect(await Promise.race([completion, Bun.sleep(0).then(() => "pending")])).toBe("pending");
+							} finally {
+								timer.mockRestore();
+								releaseDisposal.resolve();
+							}
+						} else receipt.resolve();
+						expect(await completion).toBe(shutdown === "timeout" ? undefined : true);
+					}
+					expect(rollback).toHaveBeenCalledTimes(1);
+					expect(discard).toHaveBeenCalledTimes(1);
+				}
+				expect(disposals).toBe(1);
+				expect(jobs.getLiveHandle(id)).toBeUndefined();
+				expect(lifecycle).toEqual(cancelAt === "visibility" ? ["started", "aborted"] : []);
+				if (cancelAt === "failed move") {
+					await expect(stat(staged)).rejects.toMatchObject({ code: "ENOENT" });
+					await expect(stat(final)).rejects.toMatchObject({ code: "ENOENT" });
+					return;
+				}
+				if (!successor) throw new Error("Staging name was not reused");
+				expect(await readFile(staged)).toEqual(successor);
+				if (cancelAt === "move") await expect(stat(final)).rejects.toMatchObject({ code: "ENOENT" });
+				else expect(await readFile(final, "utf8")).toContain("fence race");
+			} finally {
+				receipt.resolve();
+				releaseDisposal.resolve();
+				rollback.mockRestore();
+				hook.mockRestore();
+				discard.mockRestore();
+				bootstrap.mockRestore();
+			}
+		});
+	}
+
 	for (const memory of [true, false]) {
 		it(`retires a late issuance after cancellation without blocking the caller (memory=${memory})`, async () => {
 			const root = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-cancel-open-"));
@@ -574,12 +746,12 @@ describe("autorouting preflight contract", () => {
 			const retiring = Promise.withResolvers<void>();
 			const finish = Promise.withResolvers<void>();
 			const rename = native.renameNoReplacePathAsync;
-			const hook = spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (from, to) => {
-				if (path.basename(to) === "cancel-issue") {
+			const hook = spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+				if (path.basename(args[1]) === "cancel-issue") {
 					controller.abort();
 					await release.promise;
 				}
-				return rename(from, to);
+				return rename(...args);
 			});
 			const discard = ArtifactManager.prototype.discardAttemptStaging;
 			const cleanup = spyOn(ArtifactManager.prototype, "discardAttemptStaging").mockImplementation(async function (
@@ -1072,9 +1244,18 @@ describe("autorouting preflight contract", () => {
 	});
 
 	it("T2 commit rename-failure and reservation-failure rollback preserve parent bytes, reservations, siblings, and staging", async () => {
-		const rename = await runScriptedLedger([
-			{ selector: "provider/rename-failure", probe: { kind: "pass" }, durable: { kind: "rename_failure" } },
-		]);
+		const remove = spyOn(ArtifactManager.prototype, "removeNamedBestEffort");
+		let rename: LedgerRun;
+		let retired: { dev: bigint; ino: bigint } | undefined;
+		try {
+			rename = await runScriptedLedger([
+				{ selector: "provider/rename-failure", probe: { kind: "pass" }, durable: { kind: "rename_failure" } },
+			]);
+			retired = remove.mock.calls.find(([filename]) => filename === "1.tool.log")?.[1];
+			expect(retired).toBeDefined();
+		} finally {
+			remove.mockRestore();
+		}
 		expect(rename.terminal).toBe("post_acceptance_failure");
 		expect(rename.finalText).toBe("pre-existing-final-bytes");
 		expect(rename.stagingTree).toBe("[]");
@@ -1083,6 +1264,16 @@ describe("autorouting preflight contract", () => {
 		const { before: prior, after } = rename.failedSnapshots[0];
 		// A failed transcript rename withdraws the payload but never reissues its reserved ID.
 		const entries: string[] = JSON.parse(prior.artifactTree);
+		const scrubbed = (await readdir(rename.artifactRoot)).filter(name =>
+			name.startsWith(`.gjc-remove-${process.pid}-`),
+		);
+		expect(scrubbed.length).toBeLessThanOrEqual(1);
+		for (const name of scrubbed) {
+			const file = await lstat(path.join(rename.artifactRoot, name), { bigint: true });
+			expect(file.isFile()).toBe(true);
+			expect(file).toMatchObject({ dev: retired!.dev, ino: retired!.ino, size: 0n, nlink: 1n });
+			entries.push(`${name}\0`);
+		}
 		expect(after).toEqual({ ...prior, artifactTree: JSON.stringify([...entries, ".artifact-id-1\0"].sort()) });
 		const root = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-reservation-failure-"));
 		const parent = new ArtifactManager(path.join(root, "parent"));
@@ -1154,33 +1345,20 @@ describe("autorouting preflight contract", () => {
 			try {
 				if (process.platform === "linux")
 					await expect(staged.discardAttemptStaging()).rejects.toThrow("cleanup_pending");
-				else {
-					const target = path.join(parent.dir, ".staging", "managed-reservation");
-					const before = await stat(target, { bigint: true });
-					const leaf = `${candidateId}.tool.log`;
-					const payload = await stat(path.join(target, leaf), { bigint: true });
-					try {
-						await staged.discardAttemptStaging();
-					} catch (error) {
-						if (!(error instanceof ManagedTreeRemovalError) || error.outcome?.route !== "exact") throw error;
-						expect(error.outcome.result).toMatchObject({
-							ok: false,
-							code: "cleanup_pending",
-							payloadDurable: true,
-							detachedPath: `${target}.removing`,
-						});
-						const detached = await stat(`${target}.removing`, { bigint: true });
-						expect([detached.dev, detached.ino]).toEqual([before.dev, before.ino]);
-						const scrubbed = await stat(path.join(`${target}.removing`, leaf), { bigint: true });
-						expect([scrubbed.dev, scrubbed.ino, scrubbed.size, scrubbed.nlink]).toEqual([
-							payload.dev,
-							payload.ino,
-							0n,
-							1n,
-						]);
-					}
-					await expect(stat(target)).rejects.toMatchObject({ code: "ENOENT" });
-				}
+				else if (process.platform === "darwin") {
+					const attempt = path.join(parent.dir, ".staging", "managed-reservation");
+					const name = `${candidateId}.tool.log`;
+					const initial = await lstat(path.join(attempt, name), { bigint: true });
+					const failure = await staged.discardAttemptStaging().catch((error: unknown) => error);
+					const retired = classifyManagedTreePayloadRetirement(failure);
+					if (!retired) throw failure ?? new Error("Missing native retirement evidence");
+					expect(retired.detachedPath).toBe(`${attempt}.removing`);
+					expect(retired.retainedPlaceholderPath).toBeUndefined();
+					await expect(lstat(attempt)).rejects.toMatchObject({ code: "ENOENT" });
+					const scrubbed = await lstat(path.join(retired.detachedPath, name), { bigint: true });
+					expect(scrubbed.isFile()).toBe(true);
+					expect(scrubbed).toMatchObject({ dev: initial.dev, ino: initial.ino, nlink: 1n, size: 0n });
+				} else await staged.discardAttemptStaging();
 			} finally {
 				removeSpy.mockRestore();
 			}
@@ -1392,10 +1570,12 @@ describe("managed staged publication certainty", () => {
 		const realMove = store.moveFileNoReplace.bind(store);
 		// Native can complete the rename and still fail to prove durability or terminal
 		// identity. stagingCleanupSafe=false is the signal that the mutation may have landed.
-		const move = spyOn(store, "moveFileNoReplace").mockImplementation((source, destination, expected, options) => {
-			realMove(source, destination, expected, options);
-			throw new ManagedTreeMoveOutcomeError("managed_publish_fsync_failed", false);
-		});
+		const move = spyOn(store, "moveFileNoReplace").mockImplementation(
+			async (source, destination, expected, options) => {
+				await realMove(source, destination, expected, options);
+				throw new ManagedTreeMoveOutcomeError("managed_publish_fsync_failed", false);
+			},
+		);
 
 		try {
 			await expect(manager.commitStagedNestedManaged()).rejects.toThrow(/committed without proof/);

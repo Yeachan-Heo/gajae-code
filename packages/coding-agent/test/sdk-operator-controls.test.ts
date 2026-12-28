@@ -446,7 +446,11 @@ describe("session-bound SDK operator controls", () => {
 		restores.push(() => execute.mockRestore());
 		const ref = { operationId: controls.execute({ text: "$ owned()" }).operation.operationId };
 		const unrelated = session.executePython("unrelated()", undefined, { excludeFromContext: true });
-		await bothSignals.promise;
+		const deadline = Date.now() + 1000;
+		const timesOut = Promise.withResolvers<void>();
+		const timer = setTimeout(() => timesOut.resolve(), Math.max(0, deadline - Date.now()));
+		await Promise.race([bothSignals.promise, timesOut.promise]);
+		clearTimeout(timer);
 		expect(signals).toHaveLength(2);
 		controls.cancel(ref);
 		expect(signals[0]?.aborted).toBe(true);
