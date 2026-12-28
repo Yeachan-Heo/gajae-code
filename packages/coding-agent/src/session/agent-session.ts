@@ -11529,6 +11529,9 @@ export class AgentSession {
 		// a later raw listener cannot revive a cancelled/replaced continuation.
 		const maintenanceGeneration =
 			event.type === "agent_end" && event.stopReason === "maintenance" ? this.#promptGeneration : undefined;
+		// The checkpoint's own scope was minted for a turn that never started, so nothing is bound to
+		// it. The scope this run was accepted with is what ties its continuation to the prompt.
+		const maintenanceRunScope = maintenanceGeneration !== undefined ? this.#acceptedAttemptScope : undefined;
 		// Same pre-yield capture for ordinary agent_end stops: the deep-interview
 		// continuation check reads durable stop-state asynchronously and must stay
 		// bound to the generation that produced this stop.
@@ -12195,6 +12198,7 @@ export class AgentSession {
 							resourceRunId: activePromptHandle,
 							maintenanceContinuation: true,
 							sdkOwnership: terminalSdkOwnership,
+							predecessorScope: maintenanceRunScope,
 							onSkip: () => this.#endUnresumedMaintenanceRun(logicalRunId),
 							onError: error => this.#endUnresumedMaintenanceRun(logicalRunId, error),
 						});
@@ -12828,6 +12832,8 @@ export class AgentSession {
 		deferredPredecessorAgentEnd?: AgentSessionEvent;
 		/** Internal causal SDK owner captured when this continuation was scheduled. */
 		sdkOwnership?: SdkContinuationOwnership;
+		/** Attempt this continues when neither SDK ownership nor a held `agent_end` identifies it. */
+		predecessorScope?: AttemptScope;
 		/**
 		 * The run this continues carries remote input, with or without an SDK token (a run with no
 		 * token has no `sdkOwnership` to carry it).
@@ -13055,7 +13061,9 @@ export class AgentSession {
 												const inheritedPredecessorScope =
 													options?.continueQueuedOnly || startsQueuedSuccessor
 														? undefined
-														: (inheritedSdkOwnership?.scope ?? predecessorScope);
+														: (inheritedSdkOwnership?.scope ??
+															predecessorScope ??
+															options?.predecessorScope);
 												// A maintenance continuation takes queued messages into the run in
 												// progress: a remote steer among them joins it without handing it its
 												// token, as at any other in-run consumption (`#inRunSdkToken`).
