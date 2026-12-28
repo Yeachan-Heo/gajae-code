@@ -189,6 +189,12 @@ describe("SDK harness transport response validation", () => {
 				frameListener = listener;
 				return () => {};
 			},
+			onReconnect:
+				(_listener: () => void): (() => void) =>
+				() => {},
+			onDisconnect:
+				(_listener: () => void): (() => void) =>
+				() => {},
 			onReconnectFailed: (_listener: () => void): void => {},
 			request: async (): Promise<unknown> => baseline.replay,
 			query: async (query: string): Promise<unknown> =>
