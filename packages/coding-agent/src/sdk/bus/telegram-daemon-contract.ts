@@ -339,6 +339,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * frames and lets an idle host re-attach without displacing a live attachment.
  * Generation 254 binds native file publication to the terminal generation.
  * Generation 255 verifies the staged transcript generation before native moves.
+ * Generation 256 reports model admission refusals separately from provider failures.
  */
 export const DAEMON_GENERATION = 256;
 

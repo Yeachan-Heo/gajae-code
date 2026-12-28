@@ -117,6 +117,27 @@ describe("provider send freshness fence", () => {
 		expect(error.message).toContain(`${provider}/${modelId}`);
 	});
 
+	test("a send cannot wait on the reload blocked by its own dispatch lease", async () => {
+		const { registry } = await setup();
+		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
+		const controller = new AbortController();
+		const freshness = createProviderSendFreshness(registry, model, undefined, undefined, controller.signal)!;
+		const release = registry.reserveModelDispatch();
+		if (!release) throw new Error("Expected an admitted dispatch");
+		const reload = registry.refresh("offline", undefined, Promise.resolve());
+		try {
+			expect(registry.hasPendingSavedModelCommit()).toBe(true);
+			const verdict = Promise.resolve(freshness(dispatch));
+			// A mistaken wait would observe cancellation rather than the local refusal.
+			controller.abort();
+			await expect(verdict).rejects.toBeInstanceOf(ModelUnavailableError);
+		} finally {
+			release();
+			await reload;
+		}
+		expect(registry.hasPendingSavedModelCommit()).toBe(false);
+	});
+
 	test("a dispatch lease holder does not wait for a commit queued after admission", async () => {
 		const { registry } = await setup();
 		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
