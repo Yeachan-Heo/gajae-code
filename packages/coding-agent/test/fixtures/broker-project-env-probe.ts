@@ -1,11 +1,10 @@
 /**
- * Runs in a directory with a project `.env`, like a gjc process there. Prints the environment it
+ * Runs in a directory with a project `.env`, like a gjc process there. Records the environment it
  * gives a broker it launches, and, after running a broker in this process (`gjc sdk broker run`),
  * what that broker gives a session in the directory named by the first argument. The stand-in
  * session host loads `@gajae-code/utils/env` as gjc does, and reports its environment before
  * and after.
  */
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getAgentDir } from "@gajae-code/utils/dirs";
 import "@gajae-code/utils/env";
@@ -49,9 +48,9 @@ try {
 } finally {
 	await broker.stop();
 }
-const session = await fs.readFile(output, "utf8").then(
-	raw => JSON.parse(raw),
-	() => ({ inherited: {}, loaded: {} }),
-);
-console.log(JSON.stringify({ launched, spawned, multiplexer, spawnError, sessionResponse, ...session }));
+// Finish writing the complete report before exiting; stdout can still have buffered bytes.
+const session = await Bun.file(output)
+	.json()
+	.catch(() => ({ inherited: {}, loaded: {} }));
+await Bun.write(output, JSON.stringify({ launched, spawned, multiplexer, spawnError, sessionResponse, ...session }));
 process.exit(0);
