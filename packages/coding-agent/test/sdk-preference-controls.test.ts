@@ -2261,6 +2261,87 @@ describe("SDK preference controls", () => {
 		expect(await Bun.file(prepared.sessionFile).text()).toBe(changed);
 	});
 
+	it("restores the plain transcript baseline with a captured state snapshot", async () => {
+		const storage = new MemorySessionStorage();
+		const f = await fixture(false);
+		const owner = SessionManager.create(f.cwd, path.join(f.root, "sessions"), storage);
+		try {
+			owner.appendMessage({ role: "user", content: "before snapshot", timestamp: 1 });
+			await owner.ensureOnDisk();
+			const source = owner.getSessionFile();
+			if (!source) throw new Error("Expected durable session file");
+			const snapshot = owner.captureState();
+			const successor = path.join(path.dirname(source), "successor.jsonl");
+			storage.writeTextSync(successor, storage.readTextSync(source));
+			await owner.setSessionFile(successor);
+			owner.restoreState(snapshot);
+			expect(owner.getSessionFile()).toBe(source);
+			const stage = () =>
+				owner.stageDefaultModelSelection("fixture/nested/second", Effort.High, {
+					appendTemporaryModelChange: false,
+					appendThinkingLevel: true,
+					configuredDefaultChain: ["fixture/nested/second"],
+					preserveGlobalProfile: true,
+				});
+			expect(owner.promoteDefaultModelSelection(await stage())).toEqual({ kind: "promoted" });
+		} finally {
+			await owner.close();
+		}
+	});
+
+	it("restores the plain transcript baseline with a cold rollback snapshot", async () => {
+		const f = await fixture(true);
+		await activateCold(f);
+		const owner = f.session.sessionManager;
+		const source = owner.getSessionFile();
+		if (!source) throw new Error("Expected durable session file");
+		const snapshot = await owner.captureRollbackState();
+		if (!snapshot.coldRestoreFile) throw new Error("Expected a cold rollback snapshot");
+		const successor = path.join(path.dirname(source), "cold-successor.jsonl");
+		await fs.copyFile(source, successor);
+		await owner.setSessionFile(successor);
+		await owner.restoreRollbackState(snapshot);
+		expect(owner.getSessionFile()).toBe(source);
+		const stage = () =>
+			owner.stageDefaultModelSelection("fixture/nested/second", Effort.High, {
+				appendTemporaryModelChange: false,
+				appendThinkingLevel: true,
+				configuredDefaultChain: ["fixture/nested/second"],
+				preserveGlobalProfile: true,
+			});
+		expect(owner.promoteDefaultModelSelection(await stage())).toEqual({ kind: "promoted" });
+	});
+
+	it("refuses a preserved selection after a peer edit between snapshot capture and restore", async () => {
+		const storage = new MemorySessionStorage();
+		const f = await fixture(false);
+		const owner = SessionManager.create(f.cwd, path.join(f.root, "sessions"), storage);
+		try {
+			owner.appendMessage({ role: "user", content: "before snapshot", timestamp: 1 });
+			await owner.ensureOnDisk();
+			const source = owner.getSessionFile();
+			if (!source) throw new Error("Expected durable session file");
+			const snapshot = owner.captureState();
+			const successor = path.join(path.dirname(source), "successor.jsonl");
+			storage.writeTextSync(successor, storage.readTextSync(source));
+			await owner.setSessionFile(successor);
+			const peer = '{"type":"custom","id":"peer","customType":"external"}\n';
+			storage.writeTextSync(source, storage.readTextSync(source) + peer);
+			owner.restoreState(snapshot);
+			await expect(
+				owner.stageDefaultModelSelection("fixture/nested/second", Effort.High, {
+					appendTemporaryModelChange: false,
+					appendThinkingLevel: true,
+					configuredDefaultChain: ["fixture/nested/second"],
+					preserveGlobalProfile: true,
+				}),
+			).rejects.toThrow("session_transcript_changed_before_repair");
+			expect(storage.readTextSync(source).endsWith(peer)).toBe(true);
+		} finally {
+			await owner.close();
+		}
+	});
+
 	it("rejects a same-tick same-size peer change after an ordinary memory append", async () => {
 		const storage = new MemorySessionStorage();
 		const f = await fixture(false);
