@@ -843,7 +843,13 @@ describe("SDK harness prompt acceptance", () => {
 					if (scenario === "validation blocked") {
 						await callEndpoint(socketPath, { verb: "finalize", input: {} });
 						const blocked = await readSessionState(root, sessionId);
-						expect(blocked?.lifecycle).toBe("blocked");
+						// Validation blocks completion, not the already acknowledged dispatch.
+						expect(blocked).toMatchObject({
+							lifecycle: "finalizing",
+							promptCommandId: commandId,
+							completionEventId: ends[0]?.eventId,
+						});
+						expect(blocked?.blockers.length).toBeGreaterThan(0);
 						await owner.stop();
 						owner = new RuntimeOwner({ root, sessionId, transport: await transport(client) });
 						await owner.start();
