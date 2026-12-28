@@ -183,6 +183,40 @@ export function parseStoredSessionEntries<T extends StoredSessionRecord = Stored
  */
 export const STRICT_SESSION_MAX_EMPTY_LINES = 64 * 1024;
 export const STRICT_SESSION_MAX_RECORDS = 256 * 1024;
+export const STRICT_SESSION_MAX_RECORD_SLOTS = 64 * 1024;
+export const STRICT_SESSION_MAX_DEPTH = 128;
+const STRICT_SESSION_MAX_TOTAL_SLOTS = 4 * 1024 * 1024;
+
+/**
+ * Charge each container for its first element or member (even when empty), then each comma
+ * for the next. This bounds nested values before JSON.parse, including duplicate keys. Keep
+ * a transcript budget too: parsed records are retained together until normalization.
+ * Only scan structure outside strings; JSON.parse remains responsible for syntax validation.
+ */
+function chargeRecordStructure(line: string, remaining: number): number {
+	let slots = 0;
+	let depth = 0;
+	let quoted = false;
+	for (let i = 0; i < line.length; i++) {
+		const char = line[i];
+		if (quoted) {
+			if (char === "\\") i++;
+			else if (char === '"') quoted = false;
+		} else if (char === '"') {
+			quoted = true;
+		} else if (char === "}" || char === "]") {
+			depth--;
+		} else if (char === "{" || char === "[" || char === ",") {
+			if (char !== "," && ++depth > STRICT_SESSION_MAX_DEPTH) {
+				throw new RangeError("Session record exceeds the maximum JSON depth.");
+			}
+			if (++slots > STRICT_SESSION_MAX_RECORD_SLOTS || slots > remaining) {
+				throw new RangeError("Session transcript exceeds the JSON structure budget.");
+			}
+		}
+	}
+	return remaining - slots;
+}
 
 /**
  * Parse a complete JSONL string line by line, refusing any non-empty line that is not valid JSON
@@ -194,6 +228,7 @@ export function parseStoredSessionEntriesStrict<T extends StoredSessionRecord = 
 	content: string,
 ): T[] {
 	const records: Array<T | StoredSessionPatchRecord> = [];
+	let remainingSlots = STRICT_SESSION_MAX_TOTAL_SLOTS;
 	let emptyLines = 0;
 	let lineStart = 0;
 	while (lineStart < content.length) {
@@ -209,7 +244,9 @@ export function parseStoredSessionEntriesStrict<T extends StoredSessionRecord = 
 			if (records.length >= STRICT_SESSION_MAX_RECORDS) {
 				throw new RangeError("Session transcript exceeds the maximum number of records.");
 			}
-			records.push(JSON.parse(content.slice(lineStart, end)) as T | StoredSessionPatchRecord);
+			const line = content.slice(lineStart, end);
+			remainingSlots = chargeRecordStructure(line, remainingSlots);
+			records.push(JSON.parse(line) as T | StoredSessionPatchRecord);
 		}
 		if (newline === -1) break;
 		lineStart = newline + 1;

@@ -3,7 +3,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { readEmbeddedTranscriptHistory } from "../src/sdk/embedding";
-import { STRICT_SESSION_MAX_EMPTY_LINES, STRICT_SESSION_MAX_RECORDS } from "../src/sdk/session-readonly/format";
+import {
+	parseStoredSessionEntriesStrict,
+	STRICT_SESSION_MAX_DEPTH,
+	STRICT_SESSION_MAX_EMPTY_LINES,
+	STRICT_SESSION_MAX_RECORD_SLOTS,
+	STRICT_SESSION_MAX_RECORDS,
+} from "../src/sdk/session-readonly/format";
 import { RESUME_TRANSCRIPT_MAX_BYTES, SessionManager } from "../src/session/session-manager";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -360,6 +366,44 @@ test("has nothing to show for excessive blank lines or record counts", async () 
 	expect(await readEmbeddedTranscriptHistory(records)).toBeDefined();
 	await Bun.write(records, atLimit + patch);
 	expect(await readEmbeddedTranscriptHistory(records)).toBeUndefined();
+});
+
+test("refuses excessive JSON structure before parsing a preview record", async () => {
+	const { directory } = await transcript();
+	const file = path.join(directory, "structure.jsonl");
+	const header = { type: "session", version: 5, id: "structure", timestamp: "0", cwd: directory };
+	const prefix = `${JSON.stringify(header).slice(0, -1)},"extra":`;
+	const nested = (depth: number) => `${"[".repeat(depth)}0${"]".repeat(depth)}`;
+	const width = STRICT_SESSION_MAX_RECORD_SLOTS - Object.keys(header).length - 1;
+	for (const value of [`[${"0,".repeat(width - 1)}0]`, nested(STRICT_SESSION_MAX_DEPTH - 1)]) {
+		await Bun.write(file, `${prefix}${value}}\n`);
+		expect(await readEmbeddedTranscriptHistory(file)).toBeDefined();
+	}
+	for (const value of [
+		`[${"0,".repeat(width)}0]`,
+		`{${'"k":0,'.repeat(width)}"k":0}`,
+		nested(STRICT_SESSION_MAX_DEPTH),
+	]) {
+		const record = `${prefix}${value}}`;
+		// A syntax error at the end must not reach JSON.parse ahead of the structural refusal.
+		expect(() => parseStoredSessionEntriesStrict(`${record}!`)).toThrow(RangeError);
+		await Bun.write(file, `${record}\n`);
+		expect(await readEmbeddedTranscriptHistory(file)).toBeUndefined();
+	}
+});
+
+test("counts only JSON structure outside escaped strings", async () => {
+	const { directory } = await transcript();
+	const file = path.join(directory, "literal.jsonl");
+	const header = { type: "session", version: 5, id: "literal", timestamp: "0", cwd: directory };
+	const text = `"${"[{".repeat(STRICT_SESSION_MAX_DEPTH)}${",".repeat(STRICT_SESSION_MAX_RECORD_SLOTS)}\\`;
+	const entry = { type: "message", id: "first", parentId: null, timestamp: "0", message: user(text) };
+	await Bun.write(file, `${JSON.stringify(header)}\n${JSON.stringify(entry)}\n`);
+	expect(texts((await readEmbeddedTranscriptHistory(file))!.messages)).toEqual([text]);
+	const wide = `[${"0,".repeat(STRICT_SESSION_MAX_RECORD_SLOTS)}0]`;
+	const later = `${JSON.stringify(entry).slice(0, -1)},"extra":${wide}}`;
+	await Bun.write(file, `${JSON.stringify(header)}\n${later}\n`);
+	expect(await readEmbeddedTranscriptHistory(file)).toBeUndefined();
 });
 
 test("preserves a valid external entry ID containing spaces", async () => {
