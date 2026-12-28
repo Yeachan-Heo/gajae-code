@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import * as compactionModule from "@gajae-code/agent-core/compaction";
-import { getBundledModel, type UsageLimit, type UsageProvider } from "@gajae-code/ai";
+import { type AssistantMessage, getBundledModel, type UsageLimit, type UsageProvider } from "@gajae-code/ai";
 import * as oauth from "@gajae-code/ai/utils/oauth";
 import type { OAuthCredentials } from "@gajae-code/ai/utils/oauth/types";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
@@ -132,7 +132,7 @@ describe("auto-compaction with credential backoff", () => {
 		}
 	});
 
-	function createSession(): AgentSession {
+	function createSession(options?: { modelRoleDefault?: string }): AgentSession {
 		const model = getBundledModel(PROVIDER, MODEL_ID);
 		if (!model) throw new Error("Expected bundled test model");
 		const settings = Settings.isolated({
@@ -140,6 +140,7 @@ describe("auto-compaction with credential backoff", () => {
 			"retry.maxRetries": 2,
 			"retry.baseDelayMs": 1,
 		});
+		if (options?.modelRoleDefault) settings.setModelRole("default", options.modelRoleDefault);
 		const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
 		const created = new AgentSession({
 			agent,
@@ -347,6 +348,34 @@ describe("auto-compaction with credential backoff", () => {
 		expect(detail.length).toBeLessThanOrEqual(300);
 	});
 
+	it("redacts an attempted credential echoed by a paused provider error", async () => {
+		await markSoleAccountBlocked(45 * 60 * 1000);
+		session = createSession();
+		const ends = collectCompactionEnds(session);
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error(`${USAGE_LIMIT} echoed access-account-1`));
+
+		await session.runIdleCompaction();
+
+		const message = ends[0]?.errorMessage ?? "";
+		expect(message).toContain("Provider error:");
+		expect(message).not.toContain("access-account-1");
+		expect(message).toContain("credential details withheld");
+	});
+
+	it("does not reopen a wide-blocked account for a later compaction model candidate", async () => {
+		await markAccountBlocked(undefined);
+		session = createSession({ modelRoleDefault: `${PROVIDER}/gpt-5.4` });
+		const ends = collectCompactionEnds(session);
+		const compactSpy = vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error(USAGE_LIMIT));
+
+		await session.runIdleCompaction();
+
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		const message = ends[0]?.errorMessage ?? "";
+		expect(message).toContain("Auto-compaction paused");
+		expect(message).toContain("2 compaction candidates failed");
+	});
+
 	it("shows the pinned account's reset time when a hard pin holds a later-expiring paused account", async () => {
 		await authStorage.set(PROVIDER, [oauthCredential("account-1"), oauthCredential("account-2")]);
 		const inventory = authStorage.listCredentialInventory(PROVIDER);
@@ -380,6 +409,69 @@ describe("auto-compaction with credential backoff", () => {
 		expect(message).not.toContain(formatLocalTime(otherUntil));
 	});
 
+	it("does not recommend /credential when a hard session credential pin is active", async () => {
+		await authStorage.set(PROVIDER, [oauthCredential("account-1"), oauthCredential("account-2")]);
+		session = createSession();
+		const pinnedRow = authStorage
+			.listCredentialInventory(PROVIDER)
+			.find(row => row.email === "account-1@example.com");
+		if (!pinnedRow) throw new Error("Expected account-1 credential");
+		authStorage.setSessionCredentialSelector(session.credentialSessionId, PROVIDER, {
+			kind: "id",
+			value: String(pinnedRow.id),
+		});
+		await authStorage.markUsageLimitReached(PROVIDER, undefined, {
+			rowId: pinnedRow.id,
+			retryAfterMs: 3 * 60 * 60 * 1000,
+			modelId: MODEL_ID,
+		});
+		const ends = collectCompactionEnds(session);
+		const compactSpy = stubCompactSuccess();
+
+		await session.runIdleCompaction();
+
+		expect(compactSpy).not.toHaveBeenCalled();
+		const message = ends[0]?.errorMessage ?? "";
+		expect(message).toContain("Auto-compaction paused");
+		expect(message).toContain("hard credential pin");
+		expect(message).toContain("/model");
+		expect(message).not.toContain("/credential");
+	});
+
+	it("derives unpinned pause guidance only from rows selectable for the candidate", async () => {
+		await authStorage.set(PROVIDER, [
+			{ ...oauthCredential("account-1"), origin: "https://other.example" },
+			oauthCredential("account-2"),
+		]);
+		const inventory = authStorage.listCredentialInventory(PROVIDER);
+		const otherRow = inventory.find(row => row.email === "account-1@example.com");
+		const selectableRow = inventory.find(row => row.email === "account-2@example.com");
+		if (!otherRow || !selectableRow) throw new Error("Expected two stored credentials");
+		const invalidated = await authStorage.invalidateCredentialMatching(PROVIDER, "access-account-1");
+		expect(invalidated).toBe(true);
+		await authStorage.markUsageLimitReached(PROVIDER, undefined, {
+			rowId: selectableRow.id,
+			retryAfterMs: 3 * 60 * 60 * 1000,
+			modelId: MODEL_ID,
+		});
+		const otherUntil = authStorage.getCredentialBackoff(PROVIDER, otherRow.id, MODEL_ID)?.untilMs;
+		const selectableUntil = authStorage.getCredentialBackoff(PROVIDER, selectableRow.id, MODEL_ID)?.untilMs;
+		if (otherUntil === undefined || selectableUntil === undefined) throw new Error("Expected recorded backoffs");
+		expect(otherUntil).toBeLessThan(selectableUntil);
+		session = createSession();
+		const ends = collectCompactionEnds(session);
+		const compactSpy = vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error(USAGE_LIMIT));
+
+		await session.runIdleCompaction();
+
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		const message = ends[0]?.errorMessage ?? "";
+		expect(message).toContain("Auto-compaction paused");
+		expect(message).toContain("reached its usage limit");
+		expect(message).toContain(`until ${formatLocalTime(selectableUntil)}`);
+		expect(message).not.toContain(formatLocalTime(otherUntil));
+	});
+
 	it("clears a stale usage-limit block after a successful provider response", async () => {
 		const rowId = await markSoleAccountBlocked();
 		session = createSession();
@@ -388,12 +480,48 @@ describe("auto-compaction with credential backoff", () => {
 		);
 		expect(apiKey).toBe("access-account-1");
 		expect(authStorage.isCredentialAvailable(PROVIDER, rowId, MODEL_ID)).toBe(false);
-		const accepted = assistantMsg("accepted");
+		const accepted: AssistantMessage = assistantMsg("accepted");
 		accepted.provider = PROVIDER;
 		accepted.model = MODEL_ID;
+		accepted.credentialId = rowId;
 		await session.agent.emitExternalEvent({ type: "message_end", message: accepted }, { awaitCanonical: true });
 
 		expect(authStorage.isCredentialAvailable(PROVIDER, rowId, MODEL_ID)).toBe(true);
+	});
+
+	it("clears only the completed request's credential row, not the session's latest resolved row", async () => {
+		await authStorage.set(PROVIDER, [oauthCredential("account-1"), oauthCredential("account-2")]);
+		const inventory = authStorage.listCredentialInventory(PROVIDER);
+		const rowA = inventory.find(row => row.email === "account-1@example.com");
+		const rowB = inventory.find(row => row.email === "account-2@example.com");
+		if (!rowA || !rowB) throw new Error("Expected two stored credentials");
+		session = createSession();
+		const resolvedB = await session.resolveRequestOAuthCredential(PROVIDER, () =>
+			authStorage.getApiKey(PROVIDER, session!.credentialSessionId, {
+				modelId: MODEL_ID,
+				credentialSelector: { kind: "id", value: String(rowB.id) },
+			}),
+		);
+		expect(resolvedB).toBe("access-account-2");
+		await authStorage.markUsageLimitReached(PROVIDER, undefined, {
+			rowId: rowA.id,
+			retryAfterMs: 60 * 60 * 1000,
+			modelId: MODEL_ID,
+		});
+		await authStorage.markUsageLimitReached(PROVIDER, undefined, {
+			rowId: rowB.id,
+			retryAfterMs: 60 * 60 * 1000,
+			modelId: MODEL_ID,
+		});
+		const accepted: AssistantMessage = assistantMsg("accepted");
+		accepted.provider = PROVIDER;
+		accepted.model = MODEL_ID;
+		accepted.credentialId = rowA.id;
+
+		await session.agent.emitExternalEvent({ type: "message_end", message: accepted }, { awaitCanonical: true });
+
+		expect(authStorage.isCredentialAvailable(PROVIDER, rowA.id, MODEL_ID)).toBe(true);
+		expect(authStorage.isCredentialAvailable(PROVIDER, rowB.id, MODEL_ID)).toBe(false);
 	});
 
 	it("keeps a model-scoped block when another model succeeds", async () => {

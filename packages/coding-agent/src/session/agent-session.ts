@@ -2005,9 +2005,10 @@ function terminalProviderFirstEventTimeoutIdentity(errorMessage: string): string
 }
 const MAX_COMPACTION_PROVIDER_ERROR_CHARS = 300;
 
-/** Flatten provider-controlled error text to one bounded display line. */
-function sanitizeCompactionProviderError(providerError: string): string {
-	const flattened = sanitizeDisplayLine(providerError).replace(/\s+/gu, " ").trim();
+/** Redact and flatten provider-controlled error text to one bounded display line. */
+function sanitizeCompactionProviderError(providerError: string, credentials: readonly string[] = []): string {
+	const sanitized = sanitizeCompactionCandidateFailureMessage(providerError, credentials);
+	const flattened = sanitizeDisplayLine(sanitized).replace(/\s+/gu, " ").trim();
 	if (flattened.length <= MAX_COMPACTION_PROVIDER_ERROR_CHARS) return flattened;
 	return `${flattened.slice(0, MAX_COMPACTION_PROVIDER_ERROR_CHARS - 3)}...`;
 }
@@ -11587,26 +11588,18 @@ export class AgentSession {
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			this.#lastAssistantMessage = event.message;
 			const resolvedOAuthCredential = this.#rejectedOAuthCredential;
+			const completedCredentialRowId =
+				event.message.stopReason !== "error" && event.message.stopReason !== "aborted"
+					? event.message.credentialId
+					: undefined;
 			if (resolvedOAuthCredential && isRejectedAccessTokenFailure(event.message.transportFailure)) {
 				this.#rejectedOAuthCredentialsByMessage.set(event.message, resolvedOAuthCredential);
-			} else if (
-				resolvedOAuthCredential &&
-				event.message.stopReason !== "error" &&
-				event.message.stopReason !== "aborted"
-			) {
+			} else if (completedCredentialRowId !== undefined) {
 				this.#modelRegistry.authStorage.recordRequestSuccess(
-					resolvedOAuthCredential.provider,
-					resolvedOAuthCredential.id,
+					event.message.provider,
+					completedCredentialRowId,
 					event.message.model,
 				);
-			} else if (event.message.stopReason !== "error" && event.message.stopReason !== "aborted") {
-				const rowId = this.#modelRegistry.authStorage.getEffectivePersistedCredentialRowId(
-					event.message.provider,
-					this.credentialSessionId,
-				);
-				if (rowId !== undefined) {
-					this.#modelRegistry.authStorage.recordRequestSuccess(event.message.provider, rowId, event.message.model);
-				}
 			}
 			this.#rejectedOAuthCredential = undefined;
 			this.#lastAssistantAdmissionByMessage.set(event.message, canonicalAdmission);
@@ -35181,6 +35174,7 @@ export class AgentSession {
 	async #resolveCompactionCandidateCredential(
 		candidate: Model,
 		signal?: AbortSignal,
+		confirmedWideBlockedRowIds?: Set<string>,
 	): Promise<
 		| {
 				apiKey: string;
@@ -35282,9 +35276,20 @@ export class AgentSession {
 									this.credentialSessionId,
 								),
 						);
-				if (!pinned && !hasOtherSelectableBlockedRow && status?.usageLimit && resolved.apiKey !== undefined) {
+				const wideBlocked = authStorage.hasWideUsageLimitBackoff(candidate.provider, resolved.credentialRowId);
+				const wideBlockedKey = `${candidate.provider}:${resolved.credentialRowId}`;
+				const confirmedWideBlocked = wideBlocked && confirmedWideBlockedRowIds?.has(wideBlockedKey) === true;
+				if (
+					!pinned &&
+					!hasOtherSelectableBlockedRow &&
+					!confirmedWideBlocked &&
+					status?.usageLimit &&
+					resolved.apiKey !== undefined
+				) {
 					// Normal requests already fall back to this sole blocked account; let
-					// compaction try it once instead of refusing locally.
+					// compaction try it once instead of refusing locally. A wide block that
+					// already failed in this candidate chain is not reopened for later models.
+					if (wideBlocked) confirmedWideBlockedRowIds?.add(wideBlockedKey);
 					blockedBackoff = status;
 				} else {
 					return {
@@ -35312,6 +35317,7 @@ export class AgentSession {
 		/** Keys the previous candidate was called with; withheld by value from the substitution notice. */
 		previousCredentials: readonly string[] = [],
 		signal?: AbortSignal,
+		confirmedWideBlockedRowIds?: Set<string>,
 	): Promise<
 		| {
 				apiKey: string;
@@ -35323,7 +35329,7 @@ export class AgentSession {
 		| { apiKey: undefined; authError: Error }
 	> {
 		const resolution = await resolveProviderSendCredential(this.#modelRegistry, candidate, () =>
-			this.#resolveCompactionCandidateCredential(candidate, signal),
+			this.#resolveCompactionCandidateCredential(candidate, signal, confirmedWideBlockedRowIds),
 		);
 		if (resolution.value.apiKey === undefined) return resolution.value;
 		signal?.throwIfAborted();
@@ -35386,7 +35392,12 @@ export class AgentSession {
 	 * only when that is really what was recorded), its expiry in local time, and
 	 * concrete next actions.
 	 */
-	#buildCompactionBackoffError(candidate: Model, rowId?: number, providerError?: string): Error {
+	#buildCompactionBackoffError(
+		candidate: Model,
+		rowId?: number,
+		providerError?: string,
+		credentials: readonly string[] = [],
+	): Error {
 		const authStorage = this.#modelRegistry.authStorage;
 		const statuses: Array<{ untilMs: number; usageLimit: boolean }> = [];
 		const seen = new Set<number>();
@@ -35403,9 +35414,11 @@ export class AgentSession {
 		if (pinnedRowId !== undefined) {
 			addRow(pinnedRowId);
 		} else {
-			if (rowId !== undefined) addRow(rowId);
+			const selectable = (id: number): boolean =>
+				this.#modelRegistry.isCredentialRowSelectableForModel(candidate, id, this.credentialSessionId);
+			if (rowId !== undefined && selectable(rowId)) addRow(rowId);
 			for (const row of authStorage.listCredentialInventory(candidate.provider)) {
-				if (!row.disabled) addRow(row.id);
+				if (!row.disabled && selectable(row.id)) addRow(row.id);
 			}
 		}
 		if (statuses.length === 0) {
@@ -35423,10 +35436,14 @@ export class AgentSession {
 					? "Wait for the reset,"
 					: "Wait until then,"
 				: "Wait until the account is available again,";
-		const providerDetail = providerError ? sanitizeCompactionProviderError(providerError) : "";
+		const providerDetail = providerError ? sanitizeCompactionProviderError(providerError, credentials) : "";
 		const detail = providerDetail ? ` Provider error: ${providerDetail}` : "";
+		const hardPinned = authStorage.hasEffectiveCredentialSelector(candidate.provider, this.credentialSessionId);
+		const recovery = hardPinned
+			? "change the hard credential pin or switch models with /model."
+			: "switch to another account with /credential, or switch models with /model.";
 		return new Error(
-			`Auto-compaction paused: the ${candidate.provider} account ${usageLimit ? "reached its usage limit and is" : "is"} temporarily paused${untilText}. ${waitText} switch to another account with /credential, or switch models with /model.${detail}`,
+			`Auto-compaction paused: the ${candidate.provider} account ${usageLimit ? "reached its usage limit and is" : "is"} temporarily paused${untilText}. ${waitText} ${recovery}${detail}`,
 		);
 	}
 	/**
@@ -35777,6 +35794,7 @@ export class AgentSession {
 		let previousCandidate: Model | undefined;
 		let previousFailure: unknown;
 		const attemptedCredentials: string[] = [];
+		const confirmedWideBlockedRowIds = new Set<string>();
 
 		for (const candidate of candidates) {
 			signal.throwIfAborted();
@@ -35786,6 +35804,7 @@ export class AgentSession {
 				previousFailure,
 				attemptedCredentials,
 				signal,
+				confirmedWideBlockedRowIds,
 			).catch((error: unknown) => {
 				// A lost hard pin rejects lookup rather than returning a missing key.
 				// Skip this candidate without trying another credential for it.
@@ -35859,7 +35878,7 @@ export class AgentSession {
 					previousFailure = this.#mergeCompactionCandidateFailure(
 						previousFailure,
 						candidate,
-						this.#buildCompactionBackoffError(candidate, resolved.credentialRowId, message),
+						this.#buildCompactionBackoffError(candidate, resolved.credentialRowId, message, attemptedCredentials),
 					);
 					signal.throwIfAborted();
 					continue;
@@ -36429,6 +36448,7 @@ export class AgentSession {
 				};
 				let previousCandidate: Model | undefined;
 				let previousFailure: unknown;
+				const confirmedWideBlockedRowIds = new Set<string>();
 
 				for (const candidate of candidates) {
 					const resolved = await this.#resolveCompactionCandidate(
@@ -36438,6 +36458,7 @@ export class AgentSession {
 						// Every previousFailure assignment in this loop records the same failure here.
 						candidateFailures.at(-1)?.credentials,
 						autoCompactionSignal,
+						confirmedWideBlockedRowIds,
 					);
 					if (resolved.apiKey === undefined) {
 						lastError = resolved.authError;
@@ -36538,7 +36559,10 @@ export class AgentSession {
 										usageLimitedRowIds,
 										autoCompactionSignal,
 									);
-									const authError = this.#buildCompactionBackoffError(candidate, credentialRowId, message);
+									const authError = this.#buildCompactionBackoffError(candidate, credentialRowId, message, [
+										...candidateFailures.flatMap(failure => failure.credentials ?? []),
+										...triedApiKeys,
+									]);
 									lastError = authError;
 									previousCandidate = candidate;
 									previousFailure = authError;

@@ -4052,6 +4052,19 @@ export class AuthStorage {
 		return { untilMs, usageLimit: live.every(block => block.cause === "usage_limit") };
 	}
 
+	/** Whether a stored row has a live usage-limit block that applies to every model. */
+	hasWideUsageLimitBackoff(provider: string, rowId: number): boolean {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const entries = this.#getStoredCredentials(storageProvider);
+		const index = entries.findIndex(entry => entry.id === rowId);
+		const entry = index === -1 ? undefined : entries[index];
+		if (!entry) return false;
+		return this.#getLiveCredentialBackoffEntries(
+			this.#getProviderTypeKey(storageProvider, entry.credential.type),
+			index,
+		).some(block => block.modelId === undefined && block.cause === "usage_limit");
+	}
+
 	/**
 	 * Clears usage-limit backoff that a successful provider request disproves. A
 	 * model-scoped block for another model survives success on this model.

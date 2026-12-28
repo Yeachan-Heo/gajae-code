@@ -926,8 +926,9 @@ describe("auto-compaction usage limit rotates the session credential", () => {
 		expect(compactSpy).not.toHaveBeenCalled();
 		expect(ends[0]?.errorMessage).toContain("Auto-compaction paused");
 		expect(ends[0]?.errorMessage).toContain("usage limit");
-		expect(ends[0]?.errorMessage).toContain("/credential");
+		expect(ends[0]?.errorMessage).toContain("hard credential pin");
 		expect(ends[0]?.errorMessage).toContain("/model");
+		expect(ends[0]?.errorMessage).not.toContain("/credential");
 		expect(ends[0]?.errorMessage).not.toContain("No available stored credential");
 	});
 });
