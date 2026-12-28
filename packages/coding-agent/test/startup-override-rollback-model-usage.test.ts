@@ -243,14 +243,14 @@ function failProfileAgentOverridesInstall(env: Env): { failures: () => number } 
 	const override = env.settings.override.bind(env.settings);
 	let armed = true;
 	let failures = 0;
-	spyOn(env.settings, "override").mockImplementation(((settingPath: string, value: unknown) => {
-		if (armed && settingPath === "task.agentModelOverrides") {
+	spyOn(env.settings, "override").mockImplementation((...args) => {
+		if (armed && args[0] === "task.agentModelOverrides") {
 			armed = false;
 			failures++;
 			throw new Error("injected agent override install failure");
 		}
-		(override as (p: string, v: unknown) => void)(settingPath, value);
-	}) as typeof env.settings.override);
+		return override(...args);
+	});
 	return { failures: () => failures };
 }
 
