@@ -426,7 +426,9 @@ export async function createSdkSessionTransport(
 				pendingTerminal = earlyEnds.has(commandId) ? undefined : { commandId, retryOnObservation: false };
 				if (pendingTerminal && sentEpoch !== reconnectEpoch) void recoverTerminal(pendingTerminal);
 				const start = earlyStarts.get(commandId);
-				lastLiveStart = start === undefined ? undefined : { cursor: start, commandId };
+				// Keep an agent_start observed before the SDK ACK for callers that do not
+				// correlate a commandId; correlated waits still ignore unmatched starts.
+				if (start !== undefined) lastLiveStart = { cursor: start, commandId };
 				return { commandId, ack: true };
 			} catch (error) {
 				if (

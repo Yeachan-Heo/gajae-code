@@ -14,6 +14,7 @@ import {
 	inspectConfigFilePermissionRepair,
 	type NativeExactFileIdentity,
 	readOwnerOnlyFile,
+	renameNoReplacePathAsync,
 	repairConfigFilePermissions,
 	snapshotDirectoryTree,
 	verifyOwnerOnlyPathSecurity,
@@ -346,6 +347,51 @@ describe.skipIf(process.platform === "win32")("POSIX native path identity", () =
 
 		expect(verifyOwnerOnlyPathSecurity(fifo, "file")).toEqual({ ok: false, code: "not_directory" });
 	});
+	it("reports the terminal rename generation and refuses a later ctime-only change before exchange", async () => {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "pi-terminal-rename-")));
+		temporaryDirectories.push(root);
+		const source = path.join(root, "source");
+		const target = path.join(root, "target");
+		await fs.writeFile(source, "published", { mode: 0o600 });
+		const result = await renameNoReplacePathAsync(source, target, true);
+		const before = await fs.lstat(target, { bigint: true });
+		expect(result).toMatchObject({
+			ok: true,
+			identity: {
+				dev: before.dev.toString(),
+				ino: before.ino.toString(),
+				size: before.size.toString(),
+				nlink: "1",
+				ctimeNs: before.ctimeNs.toString(),
+				mtimeNs: before.mtimeNs.toString(),
+			},
+		});
+		await Bun.sleep(10);
+		await fs.link(target, source);
+		await fs.unlink(source);
+		const after = await fs.lstat(target, { bigint: true });
+		expect(after.ino).toBe(before.ino);
+		expect(after.mtimeNs).toBe(before.mtimeNs);
+		expect(after.ctimeNs).not.toBe(before.ctimeNs);
+		const parent = await fs.stat(root, { bigint: true });
+		expect(
+			exactUnlink(target, {
+				dev: before.dev,
+				ino: before.ino,
+				size: before.size,
+				nlink: before.nlink,
+				mtimeNs: before.mtimeNs,
+				ctimeNs: before.ctimeNs,
+				sha256: sha256("published"),
+				parentDev: parent.dev,
+				parentIno: parent.ino,
+				quarantineName: ".retired",
+			}),
+		).toEqual({ ok: false, code: "identity_mismatch" });
+		expect(await fs.readFile(target, "utf8")).toBe("published");
+		expect(await fs.readdir(root)).toEqual(["target"]);
+	});
+
 	it("rejects an unauthorized exact-unlink identity without deleting a replacement", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-path-identity-posix-"));
 		temporaryDirectories.push(root);

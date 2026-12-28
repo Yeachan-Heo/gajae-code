@@ -560,7 +560,7 @@ export type SpawnPromptDispatch =
 	| { kind: "uncertain" };
 
 export type SpawnQ26Reconciliation = {
-	status: "accepted" | "in_flight" | "terminal_ok" | "failed" | "unknown";
+	status: "admitted" | "accepted" | "in_flight" | "terminal_ok" | "failed" | "unknown";
 	clientRef?: string;
 	commandId?: string;
 	turnId?: string;
@@ -1149,7 +1149,11 @@ function q26FromResponse(value: unknown): SpawnQ26Reconciliation {
 	const result = objectRecord(outer?.result) ?? outer;
 	const rawStatus = result?.status;
 	const status =
-		rawStatus === "accepted" || rawStatus === "in_flight" || rawStatus === "terminal_ok" || rawStatus === "failed"
+		rawStatus === "admitted" ||
+		rawStatus === "accepted" ||
+		rawStatus === "in_flight" ||
+		rawStatus === "terminal_ok" ||
+		rawStatus === "failed"
 			? rawStatus
 			: "unknown";
 	return {
@@ -2168,7 +2172,9 @@ export class Broker {
 	readonly index: SessionIndex;
 	readonly ledger: LifecycleLedger;
 	/** Internal transport/admission boundary; never exposed through Router attachments. */
-	readonly parentConnections = new ParentConnections();
+	readonly parentConnections = new ParentConnections({
+		onChildLeaseRevoked: (lifecycleIdentity, lease) => this.#handleParentChildLeaseRevoked(lifecycleIdentity, lease),
+	});
 	readonly #parentSeedAbortListeners = new Map<string, () => void>();
 	readonly #parentCloses = new Map<string, Promise<"closed" | "uncertain" | "retained">>();
 	/**
@@ -2637,6 +2643,82 @@ export class Broker {
 		}
 	}
 
+	#closeSpawnChildOnce(
+		lifecycleIdentity: string,
+		idleHostExited?: IndexedSession,
+	): Promise<"closed" | "uncertain" | "retained"> {
+		const existing = this.#parentCloses.get(lifecycleIdentity);
+		if (existing) return existing;
+		const closing = this.#closeSpawnAuthority(lifecycleIdentity, idleHostExited);
+		this.#parentCloses.set(lifecycleIdentity, closing);
+		const clear = () => {
+			if (this.#parentCloses.get(lifecycleIdentity) === closing) this.#parentCloses.delete(lifecycleIdentity);
+		};
+		void closing.then(clear, clear);
+		return closing;
+	}
+
+	#handleParentChildLeaseRevoked(lifecycleIdentity: string, lease: ParentConnectionLease): void {
+		this.#closingSpawnAuthorities.add(lifecycleIdentity);
+		const claim = this.#spawnAuthority?.claim(lifecycleIdentity);
+		const authority = this.#spawnAuthority?.authority(lifecycleIdentity);
+		if (claim) {
+			void this.#abortRevokedParentTurns(claim, authority, lease).catch(() => undefined);
+		}
+		const startClose = () => {
+			void this.#closeSpawnChildOnce(lifecycleIdentity).catch(() => undefined);
+		};
+		const inFlight = this.#spawnInFlight.get(lifecycleIdentity);
+		if (inFlight) void inFlight.completion.then(startClose, startClose);
+		else startClose();
+	}
+
+	async #abortRevokedParentTurns(
+		claim: SpawnClaimV2,
+		authority: SpawnAuthorityV1 | undefined,
+		lease: ParentConnectionLease,
+	): Promise<void> {
+		if (!authority) return;
+		const pin = spawnPinFromAuthority(authority);
+		if (!pin) return;
+		const aborts = new Map<string, { commandId: string; turnId: string }>();
+		if (claim.seed?.commandId && claim.seed.turnId) {
+			aborts.set(claim.seed.clientRef, { commandId: claim.seed.commandId, turnId: claim.seed.turnId });
+		}
+		const tasks: Array<Promise<unknown>> = [...aborts.values()].map(({ commandId, turnId }) =>
+			this.#abortParentSeed(lease, pin, commandId, turnId),
+		);
+		const reservations = this.#parentTurns.get(claim.lifecycleIdentity);
+		if (reservations) {
+			for (const clientRef of reservations.values()) {
+				if (aborts.has(clientRef)) continue;
+				tasks.push(
+					(async () => {
+						try {
+							const run = await this.#spawnPromptLayer.reconcile({
+								sessionId: pin.sessionId,
+								clientRef,
+								pinned: pin,
+							});
+							if (
+								run.clientRef === clientRef &&
+								run.commandId &&
+								run.turnId &&
+								run.status !== "terminal_ok" &&
+								run.status !== "failed" &&
+								run.status !== "unknown"
+							)
+								await this.#abortParentSeed(lease, pin, run.commandId, run.turnId);
+						} catch {
+							// Exact closure remains authoritative if reconciliation is unavailable.
+						}
+					})(),
+				);
+			}
+		}
+		await Promise.allSettled(tasks);
+	}
+
 	async #handleParentClose(
 		input: Record<string, unknown>,
 		connection?: BrokerConnectionIdentity,
@@ -2657,18 +2739,9 @@ export class Broker {
 		const authority = this.#spawnAuthority?.authority(claim.lifecycleIdentity);
 		if (!authority || !this.parentConnections.owns(authority))
 			return error("not_owned", "Child authority is unavailable.");
-		let closing = this.#parentCloses.get(claim.lifecycleIdentity);
-		if (!closing) {
-			closing = this.#closeSpawnAuthority(claim.lifecycleIdentity);
-			this.#parentCloses.set(claim.lifecycleIdentity, closing);
-		}
-		try {
-			const outcome = await closing;
-			return { ok: true, result: { status: outcome === "closed" ? "closed" : "uncertain" } };
-		} finally {
-			if (this.#parentCloses.get(claim.lifecycleIdentity) === closing)
-				this.#parentCloses.delete(claim.lifecycleIdentity);
-		}
+		const closing = this.#closeSpawnChildOnce(claim.lifecycleIdentity);
+		const outcome = await closing;
+		return { ok: true, result: { status: outcome === "closed" ? "closed" : "uncertain" } };
 	}
 
 	async #handleParentSeedAbort(
@@ -2839,6 +2912,12 @@ export class Broker {
 			admission.modelPreset ?? null,
 		);
 		const existing = authority.claim(lifecycleIdentity);
+		const availability = this.#spawnSubstrateProvider().availability?.();
+		// A new idempotency key must not write a durable claim when no substrate is available,
+		// but an existing durable claim still needs its terminal result or replay reconciled first.
+		// Only a claim that has not launched yet needs current substrate availability.
+		if (availability && !availability.ok && (existing === undefined || existing.state === "prepared"))
+			return error("substrate_unavailable", availability.message);
 		const resolveModels = async (): Promise<BrokerResponse | undefined> => {
 			admission.parent?.lease.assertCurrent(admission.parent.connection);
 			if (admission.modelPreset !== undefined) {
@@ -3633,7 +3712,16 @@ export class Broker {
 					argv: prep.argv,
 					inheritedEnv: prep.inheritedEnv,
 					env: admission.parent
-						? { ...prep.env, GJC_SPAWNED_BY_SESSION: admission.parent.lease.host.ownerSessionId }
+						? {
+								...prep.env,
+								GJC_SPAWNED_BY_SESSION: admission.parent.lease.host.ownerSessionId,
+								GJC_SPAWNED_BY_STATE_ROOT: admission.parent.lease.host.ownerStateRoot,
+								GJC_PARENT_SDK_ENDPOINT: path.join(
+									admission.parent.lease.host.ownerStateRoot,
+									"sdk",
+									`${admission.parent.lease.host.ownerSessionId}.json`,
+								),
+							}
 						: prep.env,
 				});
 				if (launched.ok) launchedProof = launched.proof;
@@ -4586,9 +4674,12 @@ export class Broker {
 				if (
 					claim.state === "uncertain" &&
 					claim.parentRootSessionId !== undefined &&
-					claim.authorityRef === undefined &&
-					claim.substrateProof === undefined
+					claim.authorityRef === undefined
 				) {
+					if (claim.substrateProof !== undefined) {
+						await this.#closeSpawnAuthority(claim.lifecycleIdentity);
+						continue;
+					}
 					await this.#recoverNoProofParentLaunch(claim);
 					continue;
 				}
@@ -5273,23 +5364,32 @@ export class Broker {
 		}
 	}
 
-	async #reapSpawnOrphans(): Promise<void> {
-		if (this.#spawnReapInFlight || this.#stopping) return;
+	async #reapSpawnOrphans(): Promise<boolean> {
+		if (this.#spawnReapInFlight || this.#stopping) return false;
 		this.#spawnReapInFlight = true;
 		try {
 			const store = this.#spawnAuthority;
-			if (!store) return;
+			if (!store) return true;
 			const grace = this.settings.masterOrphanGraceMs;
 			let rows: readonly IndexedSession[] | undefined;
 			for (const claim of store.claims()) {
+				// A live admission owns its claim; the driver alone advances or closes it.
+				if (this.#spawnInFlight.has(claim.lifecycleIdentity)) continue;
 				const authority = store.authority(claim.lifecycleIdentity);
 				if (
 					!authority &&
 					claim.parentRootSessionId !== undefined &&
 					claim.authorityRef === undefined &&
-					claim.substrateProof === undefined &&
 					(claim.state === "substrate_starting" || claim.state === "uncertain")
 				) {
+					if (claim.substrateProof !== undefined) {
+						try {
+							await this.#closeSpawnAuthority(claim.lifecycleIdentity);
+						} catch {
+							// One authority's reap failure never blocks the remaining scan.
+						}
+						continue;
+					}
 					await this.#recoverNoProofParentLaunch(claim);
 					continue;
 				}
@@ -5308,7 +5408,7 @@ export class Broker {
 					continue;
 				if (authority.closeState === "close_requested" || authority.closeState === "uncertain") {
 					try {
-						await this.#closeSpawnAuthority(claim.lifecycleIdentity);
+						await this.#closeSpawnChildOnce(claim.lifecycleIdentity);
 					} catch {
 						// One authority's reap failure never blocks the remaining scan.
 					}
@@ -5318,7 +5418,7 @@ export class Broker {
 					try {
 						await this.index.refresh();
 					} catch {
-						return;
+						return false;
 					}
 					rows = this.index.listSessionIdentities();
 				}
@@ -5369,14 +5469,21 @@ export class Broker {
 						const at = Math.max(now, authority.updatedAt + 1);
 						const { orphanRecoveredAt: _cleared, ...rest } = authority;
 						await store.persistAuthority(claim.lifecycleIdentity, { ...rest, orphanedAt: at, updatedAt: at });
+						// A parent-owned child loses its authorization with the lease. Close it
+						// immediately; the orphan grace must never delay fencing accepted work.
+						if (authority.ownerKind === "parent") await this.#closeSpawnChildOnce(claim.lifecycleIdentity);
 						continue;
 					}
-					if (authority.orphanedAt !== undefined && now - authority.orphanedAt >= grace)
-						await this.#closeSpawnAuthority(claim.lifecycleIdentity);
+					if (
+						authority.ownerKind === "parent" ||
+						(authority.orphanedAt !== undefined && now - authority.orphanedAt >= grace)
+					)
+						await this.#closeSpawnChildOnce(claim.lifecycleIdentity);
 				} catch {
 					// One authority's reap failure never blocks the remaining scan.
 				}
 			}
+			return true;
 		} finally {
 			this.#spawnReapInFlight = false;
 		}
@@ -5776,6 +5883,13 @@ export class Broker {
 			if (this.#managedEnrollmentFailed || this.#managedFailedRoots.size > 0)
 				throw new Error("Broker cannot establish complete managed enrollment membership.");
 			await this.#recoverSpawnClaims();
+			// A hard restart loses every process-local parent lease. Fence and begin
+			// exact closure of persisted parent-owned accepted authorities before
+			// publishing this successor as healthy; the periodic reaper is too late.
+			if (!(await this.#reapSpawnOrphans()))
+				throw new Error(
+					"SDK broker could not refresh the session index to fence orphaned spawn authorities before publication.",
+				);
 			await this.#reconcileManagedNativeLifetimes();
 			const reconciledRoots = new Set<string>();
 			for (const ref of this.#managedAttempts.values()) {
@@ -5811,6 +5925,7 @@ export class Broker {
 				filtersSessionEnv: 1,
 				...(this.settings.embeddedLaunchEnvVerified ? { filtersEmbeddedLaunchEnv: 1 as const } : {}),
 				exitReceipts: 1,
+				subsessions: 1,
 				host: "127.0.0.1",
 				port,
 				url: `ws://127.0.0.1:${port}`,

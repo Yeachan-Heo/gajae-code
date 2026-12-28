@@ -7409,8 +7409,7 @@ async function releaseIdleHost(
 		});
 	const check = (current: IndexedSession | undefined): BrokerResponse | undefined => {
 		if (
-			!current ||
-			!current.live ||
+			!current?.live ||
 			current.terminal ||
 			current.terminalUncertain ||
 			current.ephemeral ||
@@ -9000,6 +8999,13 @@ async function executeLifecycleResponse(
 						retainedArtifactNamespaceIsScrubbed(aliasPath),
 				),
 			);
+		const verifyArtifactQuarantineAliasesAreAbsent = (): void => {
+			if (!artifactQuarantineAliasesAreAbsent(false))
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Authorized artifact quarantine alias reappeared before transcript deletion",
+				);
+		};
 		const retainedArtifactReplayHasNoSideAuthority = [
 			cleanupTarget.retainedArtifactsSuccessorPath,
 			cleanupTarget.retainedArtifactsPlaceholderPath,
@@ -9201,6 +9207,8 @@ async function executeLifecycleResponse(
 				deleted = await validated.storage.deleteSessionVerified(
 					{ ...cleanupTarget, ...storageOwnerFields() },
 					validated.inspectProtocol,
+					verifyArtifactQuarantineAliasesAreAbsent,
+					retainedArtifactNamespaceIsScrubbed,
 				);
 			}
 		} catch (error) {
@@ -9375,6 +9383,8 @@ async function executeLifecycleResponse(
 						artifactsRemoved: true,
 					},
 					validated.inspectProtocol,
+					verifyArtifactQuarantineAliasesAreAbsent,
+					retainedArtifactNamespaceIsScrubbed,
 				);
 			} catch (error) {
 				if (error instanceof Error && error.message.startsWith("task_artifact_owner_"))

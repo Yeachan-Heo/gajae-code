@@ -32,7 +32,7 @@ function childFixture(sessionId: string) {
 		turnId: `${sessionId}-turn`,
 	});
 	const listeners = new Set<() => void>();
-	const prompts: { text: string; clientRef: string }[] = [];
+	const prompts: { text: string; clientRef: string; expectedTurn?: SubsessionTurn | null }[] = [];
 	const cancellations: SubsessionTurn[] = [];
 	let closes = 0;
 	let lookups = 0;
@@ -42,8 +42,8 @@ function childFixture(sessionId: string) {
 		cwd: "/workspace",
 		transcriptRef: `session:${sessionId}`,
 		initialTurn,
-		prompt: async (text, clientRef) => {
-			prompts.push({ text, clientRef });
+		prompt: async (text, clientRef, expectedTurn) => {
+			prompts.push({ text, clientRef, expectedTurn });
 			return { clientRef, commandId: `${clientRef}-command`, turnId: `${clientRef}-turn` };
 		},
 		steer: async () => "queued",
@@ -301,25 +301,156 @@ describe("hosted tool registration and control", () => {
 		}
 	});
 
+	test("allows a saturated child transcript cursor to advance by reusing its consumed slot", async () => {
+		const pin = {
+			sessionId: "saturated",
+			endpointGeneration: 1,
+			pid: 123,
+			processIncarnation: "incarnation",
+			cwd: "/workspace",
+			stateRoot: "/state",
+		};
+		const initialTurn = { clientRef: "seed", commandId: "command", turnId: "turn" };
+		const forbidden = async (): Promise<never> => {
+			throw new Error("Unexpected transport operation");
+		};
+		const parent = {
+			assertCurrent() {},
+			async spawn() {
+				return { ok: true, result: { sessionId: pin.sessionId, seed: initialTurn } };
+			},
+			reconcileSpawn: forbidden,
+			async childAuthority() {
+				return { ok: true, result: { pin } };
+			},
+			prepareTurn: forbidden,
+			abortTurn: forbidden,
+			abortSeed: forbidden,
+			async closeChild() {
+				return { ok: true, result: { status: "closed" } };
+			},
+		};
+		const router = new SessionRouter({ agentDir: "/unused-offline" });
+		const reconcile = spyOn(router, "reconcile").mockResolvedValue(undefined);
+		const attachment = spyOn(router, "pinnedAttachment").mockReturnValue({
+			sessionId: pin.sessionId,
+			connectionId: "connection",
+			generation: 1,
+			isCurrent: () => true,
+			send() {},
+		});
+		const request = spyOn(router, "request").mockImplementation(async () => ({
+			ok: true,
+			page: { items: [{ id: "a" }, { id: "b" }, { id: "c" }] },
+		}));
+		const service = new SubsessionService(new RouterSubsessionParentAuthority(parent, router, "/workspace"));
+		try {
+			const receipt = await service.spawn(seed);
+			const cursors: string[] = [];
+			for (let index = 0; index < 256; index++) {
+				const page = await service.read(receipt.handle, { limit: 1 });
+				expect(page.entries).toHaveLength(1);
+				if (!page.cursor) throw new Error("expected a continuation cursor");
+				cursors.push(page.cursor);
+			}
+			await expect(service.read(receipt.handle, { limit: 1 })).rejects.toMatchObject({ code: "capacity" });
+			const advanced = await service.read(receipt.handle, { cursor: cursors[0], limit: 1 });
+			expect(advanced.entries).toHaveLength(1);
+			expect(advanced.cursor).toBeDefined();
+			expect(advanced.cursor).not.toBe(cursors[0]);
+			await expect(service.read(receipt.handle, { cursor: cursors[0], limit: 1 })).rejects.toThrow(
+				"Unknown child transcript cursor",
+			);
+		} finally {
+			await service.dispose();
+			request.mockRestore();
+			attachment.mockRestore();
+			reconcile.mockRestore();
+		}
+	});
+
+	test("preserves a child transcript cursor when fetching its next remote page fails", async () => {
+		const pin = {
+			sessionId: "remote-failure",
+			endpointGeneration: 1,
+			pid: 123,
+			processIncarnation: "incarnation",
+			cwd: "/workspace",
+			stateRoot: "/state",
+		};
+		const initialTurn = { clientRef: "seed", commandId: "command", turnId: "turn" };
+		const forbidden = async (): Promise<never> => {
+			throw new Error("Unexpected transport operation");
+		};
+		const parent = {
+			assertCurrent() {},
+			async spawn() {
+				return { ok: true, result: { sessionId: pin.sessionId, seed: initialTurn } };
+			},
+			reconcileSpawn: forbidden,
+			async childAuthority() {
+				return { ok: true, result: { pin } };
+			},
+			prepareTurn: forbidden,
+			abortTurn: forbidden,
+			abortSeed: forbidden,
+			async closeChild() {
+				return { ok: true, result: { status: "closed" } };
+			},
+		};
+		let failRemote = true;
+		const router = new SessionRouter({ agentDir: "/unused-offline" });
+		const reconcile = spyOn(router, "reconcile").mockResolvedValue(undefined);
+		const attachment = spyOn(router, "pinnedAttachment").mockReturnValue({
+			sessionId: pin.sessionId,
+			connectionId: "connection",
+			generation: 1,
+			isCurrent: () => true,
+			send() {},
+		});
+		const request = spyOn(router, "request").mockImplementation(async (_, frame) => {
+			if (frame.cursor === "remote-tail") {
+				if (failRemote) throw new Error("offline");
+				return { ok: true, page: { items: [{ id: "tail" }] } };
+			}
+			return {
+				ok: true,
+				page: { items: [{ id: "a" }, { id: "b" }], continuationCursor: "remote-tail" },
+			};
+		});
+		const service = new SubsessionService(new RouterSubsessionParentAuthority(parent, router, "/workspace"));
+		try {
+			const receipt = await service.spawn(seed);
+			const first = await service.read(receipt.handle, { limit: 2 });
+			expect(first.entries).toHaveLength(2);
+			if (!first.cursor) throw new Error("expected a continuation cursor");
+			await expect(service.read(receipt.handle, { cursor: first.cursor, limit: 1 })).rejects.toThrow("offline");
+			failRemote = false;
+			const tail = await service.read(receipt.handle, { cursor: first.cursor, limit: 1 });
+			expect(tail.entries.map(entry => entry.id)).toEqual(["tail"]);
+			expect(tail.cursor).toBeUndefined();
+		} finally {
+			await service.dispose();
+			request.mockRestore();
+			attachment.mockRestore();
+			reconcile.mockRestore();
+		}
+	});
+
 	test.each([
 		"pin",
 		"mismatch",
 		"admission",
 		"reconcile",
 		"attachment",
-	] as const)("retains Broker-admitted children with unavailable %s for exact parent cancellation", async failure => {
+	] as const)("does not cache an open receipt when accepted-spawn attachment verification fails (%s)", async failure => {
 		const initialTurn = { clientRef: "seed", commandId: "command", turnId: "turn" };
-		const aborts: { sessionId: string; commandId: string; turnId: string }[] = [];
-		const closes: string[] = [];
 		let spawns = 0;
-		let current = true;
 		const forbidden = async (): Promise<never> => {
 			throw new Error("Unexpected transport operation");
 		};
 		const parent = {
-			assertCurrent() {
-				if (!current) throw new Error("Parent retired");
-			},
+			assertCurrent() {},
 			async spawn() {
 				spawns++;
 				return { ok: true, result: { sessionId: "admitted", seed: initialTurn } };
@@ -345,14 +476,8 @@ describe("hosted tool registration and control", () => {
 			},
 			prepareTurn: forbidden,
 			abortTurn: forbidden,
-			async abortSeed(input: { sessionId: string; commandId: string; turnId: string }) {
-				aborts.push(input);
-				return { ok: true, result: { status: "cancelled" } };
-			},
-			async closeChild(sessionId: string) {
-				closes.push(sessionId);
-				return { ok: true, result: { status: "closed" } };
-			},
+			abortSeed: forbidden,
+			closeChild: forbidden,
 		};
 		const router = new SessionRouter({ agentDir: "/unused-offline" });
 		const reconcile = spyOn(router, "reconcile").mockImplementation(async () => {
@@ -364,38 +489,16 @@ describe("hosted tool registration and control", () => {
 		});
 		const service = new SubsessionService(authority);
 		try {
-			const receipt = await service.spawn(seed);
-			expect(service.list().children).toEqual([receipt]);
-			expect(await service.spawn(seed)).toEqual(receipt);
-			expect(spawns).toBe(1);
-			await expect(service.prompt(receipt.handle, "continue", "next")).rejects.toThrow("no verified attachment");
-			await expect(service.steer(receipt.handle, receipt.initialTurn, "steer", "steer-key")).rejects.toThrow(
-				"no verified attachment",
-			);
-			await expect(service.result(receipt.handle, receipt.initialTurn)).rejects.toThrow("no verified attachment");
-			await expect(service.read(receipt.handle)).rejects.toThrow("no verified attachment");
-			const focus = service.focusRoster()[0]!;
-			expect(() => service.assertFocus(focus)).toThrow("no verified attachment");
-			expect(() => service.subscribeFocus(focus, () => {})).toThrow("no verified attachment");
-			await expect(
-				service.cancel(receipt.handle, {
-					scope: "turn",
-					turn: { ...receipt.initialTurn, turnId: "successor" },
-				}),
-			).rejects.toThrow("did not submit");
-			expect(aborts).toEqual([]);
-			expect(await service.cancel(receipt.handle, { scope: "turn", turn: receipt.initialTurn })).toBe("cancelled");
-			expect(aborts).toEqual([{ sessionId: "admitted", commandId: "command", turnId: "turn" }]);
-			current = false;
-			await expect(service.cancel(receipt.handle, { scope: "turn", turn: receipt.initialTurn })).rejects.toThrow(
-				"Parent retired",
-			);
-			expect(await service.cancel(receipt.handle, { scope: "session" })).toBe("uncertain");
-			expect(closes).toEqual([]);
-			current = true;
-			expect(await service.cancel(receipt.handle, { scope: "session" })).toBe("closed");
-			expect(closes).toEqual(["admitted"]);
-			expect(service.list().children[0].hostState).toBe("closed");
+			await expect(service.spawn(seed)).rejects.toMatchObject({
+				code: "uncertain",
+				message: expect.stringContaining("retry the same request to reconcile"),
+			});
+			expect(service.list().children).toEqual([]);
+			expect(service.focusRoster()).toEqual([]);
+			// The failed spawn is not cached as an open non-operational child; the same
+			// request key can reach the authority again to reconcile attachment.
+			await expect(service.spawn(seed)).rejects.toMatchObject({ code: "uncertain" });
+			expect(spawns).toBe(2);
 		} finally {
 			await service.dispose();
 			reconcile.mockRestore();
@@ -1053,6 +1156,23 @@ describe("SubsessionService ownership and observation", () => {
 		await service.dispose();
 	});
 
+	test("prompt forwards an idle fence and binds it to the request key", async () => {
+		const first = childFixture("one");
+		const second = childFixture("two");
+		let count = 0;
+		const service = new SubsessionService({
+			spawn: async () => (count++ === 0 ? first.child : second.child),
+		});
+		const a = await service.spawn(seed);
+		const b = await service.spawn({ ...seed, requestKey: "tool-call-2" });
+		await service.prompt(a.handle, "continue", "idle", null);
+		expect(first.prompts).toEqual([{ text: "continue", clientRef: expect.any(String), expectedTurn: null }]);
+		expect(() => service.prompt(a.handle, "continue", "forged", b.initialTurn)).toThrow("did not submit");
+		expect(() => service.prompt(a.handle, "continue", "idle", a.initialTurn)).toThrow("different prompt");
+		expect(first.prompts).toHaveLength(1);
+		await service.dispose();
+	});
+
 	test("concurrent seed and prompt replay do not submit twice; changed input conflicts", async () => {
 		const fixture = childFixture("one");
 		let launches = 0;
@@ -1271,6 +1391,72 @@ describe("SubsessionService ownership and observation", () => {
 		} finally {
 			releaseRequest.resolve();
 			closeGate.resolve();
+			await service.dispose();
+			request.mockRestore();
+			attachment.mockRestore();
+			reconcile.mockRestore();
+		}
+	});
+
+	test("child steer maps an uncertain host outcome distinctly and reuses the wire reference", async () => {
+		const pin = {
+			sessionId: "uncertain-steer",
+			endpointGeneration: 1,
+			pid: 123,
+			processIncarnation: "incarnation",
+			cwd: "/workspace",
+			stateRoot: "/state",
+		};
+		const initialTurn = { clientRef: "seed", commandId: "command", turnId: "turn" };
+		const forbidden = async (): Promise<never> => {
+			throw new Error("Unexpected transport operation");
+		};
+		const wireRefs: string[] = [];
+		let attempts = 0;
+		const parent = {
+			assertCurrent() {},
+			async spawn() {
+				return { ok: true, result: { sessionId: pin.sessionId, seed: initialTurn } };
+			},
+			reconcileSpawn: forbidden,
+			async childAuthority() {
+				return { ok: true, result: { pin } };
+			},
+			prepareTurn: forbidden,
+			abortTurn: forbidden,
+			abortSeed: forbidden,
+			async closeChild() {
+				return { ok: true, result: { status: "closed" } };
+			},
+		};
+		const router = new SessionRouter({ agentDir: "/unused-offline" });
+		const reconcile = spyOn(router, "reconcile").mockResolvedValue(undefined);
+		const attachment = spyOn(router, "pinnedAttachment").mockReturnValue({
+			sessionId: pin.sessionId,
+			connectionId: "connection",
+			generation: 1,
+			isCurrent: () => true,
+			send() {},
+		});
+		const request = spyOn(router, "request").mockImplementation(async (_sessionId, frame) => {
+			const input = frame.input;
+			const clientRef =
+				typeof input === "object" && input !== null && "clientRef" in input ? input.clientRef : undefined;
+			if (typeof clientRef === "string") wireRefs.push(clientRef);
+			attempts++;
+			if (attempts === 1) return { ok: true, result: { accepted: false, status: "uncertain" } };
+			return { ok: true, result: { accepted: true, status: "acknowledged" } };
+		});
+		const service = new SubsessionService(new RouterSubsessionParentAuthority(parent, router, "/workspace"));
+		try {
+			const receipt = await service.spawn(seed);
+			await expect(service.steer(receipt.handle, receipt.initialTurn, "adjust", "steer-key")).rejects.toMatchObject({
+				code: "uncertain",
+			});
+			expect(await service.steer(receipt.handle, receipt.initialTurn, "adjust", "steer-key")).toBe("acknowledged");
+			expect(wireRefs).toHaveLength(2);
+			expect(wireRefs[0]).toBe(wireRefs[1]);
+		} finally {
 			await service.dispose();
 			request.mockRestore();
 			attachment.mockRestore();

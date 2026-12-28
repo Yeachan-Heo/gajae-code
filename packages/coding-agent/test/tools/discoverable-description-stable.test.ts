@@ -266,7 +266,7 @@ describe("discoverable tool descriptions are stable across first load (#5992)", 
 			expect(observed?.before).toBe(observed?.after);
 			expect(observed?.before).toContain("Bundled role names: executor, architect, planner, critic.");
 			expect(observed?.before).toContain(
-				"A configured agent may override a bundled role name and takes precedence.",
+				"For same-name roles, priority is local project/user definitions, then bundled roles, then marketplace agents.",
 			);
 			expect(observed?.before).not.toContain("Autonomous implementation agent for bounded code changes");
 		} finally {
