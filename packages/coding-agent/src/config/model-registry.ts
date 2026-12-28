@@ -3035,6 +3035,8 @@ export class ModelRegistry {
 		{
 			fresh: boolean;
 			modelIds: ReadonlySet<string>;
+			/** Independent public metadata can be displayed without proving credential access. */
+			catalogIds?: ReadonlySet<string>;
 			/** Copilot subscription inventory, excluding static rows merged by the model manager. */
 			subscriptionIds?: ReadonlySet<string>;
 			credentialRowId?: number;
@@ -6243,6 +6245,7 @@ export class ModelRegistry {
 				| {
 						fresh: boolean;
 						modelIds: ReadonlySet<string>;
+						catalogIds?: ReadonlySet<string>;
 						authGeneration: string;
 						endpoint: string;
 				  }
@@ -6295,7 +6298,7 @@ export class ModelRegistry {
 					(evidence.endpoint === currentEndpoint ||
 						(state.canUseCredentialDerivedXiaomiEndpoint &&
 							evidence.endpoint === this.#normalizeDiscoveryEvidenceEndpoint(model.baseUrl ?? ""))) &&
-					evidence.modelIds.has(model.id)
+					(evidence.catalogIds ?? evidence.modelIds).has(model.id)
 				);
 			} catch {
 				return false;
@@ -7638,9 +7641,14 @@ export class ModelRegistry {
 					this.#descriptorDiscoveryEvidence.get(options.providerId)?.endpoint !== endpoint ||
 					this.#descriptorDiscoveryEvidence.get(options.providerId)?.projectId !== projectId)
 			) {
-				const modelIds = new Set(winnerIds ?? models.map(model => model.id));
-				if (winnerIds && evidence) {
-					const removed = new Set([...evidence.modelIds].filter(id => !modelIds.has(id)));
+				const catalogIds = new Set(models.map(model => model.id));
+				if (winnerIds) {
+					// The merged catalog may still contain older or constructor-loaded rows
+					// that were never in the most recent descriptor evidence.
+					const removed = new Set<string>();
+					for (const model of this.#models) {
+						if (model.provider === options.providerId && !catalogIds.has(model.id)) removed.add(model.id);
+					}
 					if (removed.size && this.#removeDescriptorDiscoveredModels(options.providerId, removed)) {
 						this.#rebuildProviderActivity();
 						this.#invalidateCanonicalIndex();
@@ -7648,7 +7656,8 @@ export class ModelRegistry {
 				}
 				this.#descriptorDiscoveryEvidence.set(options.providerId, {
 					fresh: result.fetched || winnerIds !== undefined,
-					modelIds,
+					modelIds: winnerIds ? new Set(winnerIds) : catalogIds,
+					...(winnerIds ? { catalogIds } : {}),
 					subscriptionIds,
 					credentialRowId,
 					authGeneration,

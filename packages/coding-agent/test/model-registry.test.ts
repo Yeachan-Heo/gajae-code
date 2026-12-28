@@ -13038,16 +13038,19 @@ describe("ModelRegistry", () => {
 			using _hook = hookFetch(async input => {
 				expect(String(input)).toBe("http://127.0.0.1:8000/v1/models");
 				const request = ++requests;
-				if (request === 2) await second.refreshProvider("vllm", "online");
+				if (request === 3) await second.refreshProvider("vllm", "online");
 				return Response.json({
-					data: request === 3 && empty ? [] : [{ id: ["old", "loser", "winner"][request - 1] }],
+					data: request === 4 && empty ? [] : [{ id: ["initial", "old", "loser", "winner"][request - 1] }],
 				});
 			});
+			await first.refreshProvider("vllm", "online");
+			expect(first.find("vllm", "initial")).toBeDefined();
 			await first.refreshProvider("vllm", "online");
 			const old = first.find("vllm", "old")!;
 			expect(await first.hasCurrentModelEvidence(old, undefined)).toBe(true);
 			await first.refreshProvider("vllm", "online");
-			expect(requests).toBe(3);
+			expect(requests).toBe(4);
+			expect(first.find("vllm", "initial")).toBeUndefined();
 			expect(first.find("vllm", "loser")).toBeUndefined();
 			const winner = first.find("vllm", "winner");
 			if (empty) expect(winner).toBeUndefined();
@@ -13058,6 +13061,72 @@ describe("ModelRegistry", () => {
 			expect(first.getDescriptorDiscoveryResult("vllm")).toEqual({ fetched: false, modelCount: 0 });
 			expect(await first.hasCurrentModelEvidence(old, undefined)).toBe(false);
 			expect(first.find("vllm", "old")).toBeUndefined();
+		});
+		test("applies a competing authoritative empty configured catalog", async () => {
+			const provider = "configured-race";
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: "https://discovery.example.com/v1",
+					api: "openai-completions",
+					auth: "none",
+					discovery: { type: "openai-models-list" },
+				},
+			});
+			const first = new ModelRegistry(authStorage, modelsJsonPath);
+			const second = new ModelRegistry(authStorage, modelsJsonPath);
+			let requests = 0;
+			using _hook = hookFetch(async () => {
+				const request = ++requests;
+				if (request === 2) await second.refreshProvider(provider, "online");
+				return Response.json({
+					data:
+						request === 3
+							? [{ id: "non-chat", supported_endpoint_types: ["embeddings"] }]
+							: [{ id: request === 1 ? "old" : "loser" }],
+				});
+			});
+			await first.refreshProvider(provider, "online");
+			const old = first.find(provider, "old")!;
+			expect(await first.hasCurrentModelEvidence(old, undefined)).toBe(true);
+			await first.refreshProvider(provider, "online");
+			expect(requests).toBe(3);
+			expect(second.getProviderDiscoveryState(provider)).toMatchObject({ status: "empty", stale: false });
+			expect(first.getProviderDiscoveryState(provider)).toMatchObject({ status: "empty", stale: false });
+			expect(first.find(provider, "old")).toBeUndefined();
+			expect(first.find(provider, "loser")).toBeUndefined();
+			expect(await first.hasCurrentModelEvidence(old, undefined)).toBe(false);
+		});
+		test("retains independent public rows without counting them as verified winner IDs", async () => {
+			authStorage.setRuntimeApiKey("anthropic", "same-account");
+			const first = new ModelRegistry(authStorage, modelsJsonPath);
+			const second = new ModelRegistry(authStorage, modelsJsonPath);
+			let requests = 0;
+			using _hook = hookFetch(async input => {
+				if (String(input) === "https://models.dev/api.json")
+					return Response.json({
+						anthropic: {
+							models: {
+								"fixture-public": {
+									name: "Public",
+									tool_call: true,
+									modalities: { input: ["text"] },
+									cost: { input: 1, output: 1 },
+									limit: { context: 128000, output: 8192 },
+								},
+							},
+						},
+					});
+				const request = ++requests;
+				if (request === 2) await second.refreshProvider("anthropic", "online");
+				return Response.json({ data: [{ id: `catalog-${request}` }] });
+			});
+			await first.refreshProvider("anthropic", "online");
+			expect(first.find("anthropic", "fixture-public")).toBeDefined();
+			await first.refreshProvider("anthropic", "online");
+			expect(requests).toBe(3);
+			const metadata = first.find("anthropic", "fixture-public");
+			expect(metadata).toBeDefined();
+			expect(await first.hasCurrentModelEvidence(metadata!, undefined)).toBe(false);
 		});
 		test("does not restore descriptor evidence after an in-flight discovery is invalidated", async () => {
 			authStorage.setRuntimeApiKey("vllm", "fresh-vllm-key");

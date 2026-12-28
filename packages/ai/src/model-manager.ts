@@ -129,7 +129,7 @@ export interface ModelResolutionResult<TApi extends Api = Api> {
 	 */
 	fallbackSnapshotRejected: boolean;
 	/** A newer publication supplied verified dynamic IDs, not a fresh probe by this caller. */
-	supersedingCatalog?: true;
+	supersedingCatalog?: { readonly updatedAt: number };
 }
 
 /**
@@ -491,7 +491,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						withheldModelIds,
 						fallbackSnapshotRejected: !accepted,
 						...(accepted?.fresh && accepted.authoritative && accepted.dynamicModelIds !== undefined
-							? { supersedingCatalog: true as const }
+							? { supersedingCatalog: { updatedAt: accepted.updatedAt } }
 							: {}),
 					};
 				}

@@ -284,6 +284,10 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 			(callbacks.getEvidenceGeneration !== undefined && callbacks.getEvidenceGeneration(provider) !== authGeneration)
 		)
 			return this.#stale(token);
+		// The request lost publication, but a verified winning catalog has the
+		// same authority as an online-if-uncached hit, not a new fetch.
+		const winner = "supersedingCatalog" in result ? result.supersedingCatalog : undefined;
+		const stale = result.stale && !winner;
 		const status: ProviderDiscoveryStatus = error
 			? result.models.length > 0
 				? "cached"
@@ -293,7 +297,7 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 					? "cached"
 					: "idle"
 				: result.models.length > 0
-					? result.stale
+					? stale
 						? "cached"
 						: "ok"
 					: result.fetched ||
@@ -313,10 +317,10 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 			provider: provider.provider,
 			status,
 			optional: provider.optional ?? false,
-			stale: !currentOfflineSnapshot && (result.stale || status === "cached"),
+			stale: !currentOfflineSnapshot && (stale || status === "cached"),
 			// Cache-served refreshes did not fetch now: report the row's actual
 			// fetch time instead of laundering it through Date.now().
-			fetchedAt: error || !result.fetched ? eligibleCache?.updatedAt : Date.now(),
+			fetchedAt: winner?.updatedAt ?? (error || !result.fetched ? eligibleCache?.updatedAt : Date.now()),
 			models: result.models.map(model => model.id),
 			error,
 		};
