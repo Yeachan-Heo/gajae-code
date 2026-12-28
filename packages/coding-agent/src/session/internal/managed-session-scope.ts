@@ -1616,6 +1616,7 @@ function preparedReceiptMatches(
 }
 
 type RetiredTarget = ManagedCandidate & {
+	readonly verifiedDeletion?: true;
 	readonly taskArtifactOwnerDeletionEvidence?: TaskArtifactOwnerDeletionEvidence;
 	readonly artifactsAbsentAtAuthorization?: true;
 	readonly expectedArtifactsIdentity?: SessionStorageFileIdentity;
@@ -4372,6 +4373,7 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 				})
 			: undefined;
 		targets.push({
+			...(verified ? { verifiedDeletion: true as const } : {}),
 			...(taskArtifactOwnerDeletionEvidence ? { taskArtifactOwnerDeletionEvidence } : {}),
 			...(artifactsAbsentAtAuthorization ? { artifactsAbsentAtAuthorization: true as const } : {}),
 			...(expectedArtifactsIdentity ? { expectedArtifactsIdentity } : {}),
@@ -5262,9 +5264,9 @@ function probePlannedCleanupDetach(target: RetiredTarget, pending: CleanupReceip
 		// An empty exchange placeholder alone proves nothing about the payload.
 		// For an SDK operation, reprove the original generation and all streams
 		// at its planned quarantine name before certifying an interrupted scrub.
-		const proof = spillRetryPointer(target.path, target.sessionId);
-		if (!proof || proof.operation !== stableOperationName(target)) throw new Error("durability_failed");
-		{
+		if (target.verifiedDeletion) {
+			const proof = spillRetryPointer(target.path, target.sessionId);
+			if (!proof || proof.operation !== stableOperationName(target)) throw new Error("durability_failed");
 			const quarantine = pending.plannedTranscriptPath;
 			if (!transcriptCandidates.includes(quarantine) || transcriptCandidates.includes(target.path))
 				throw new Error("durability_failed");
@@ -6788,7 +6790,7 @@ export async function resumeManagedSpillDeletion(file: string, sessionId: string
 	const target = targets?.[0];
 	if (
 		targets?.length !== 1 ||
-		!target ||
+		!target?.verifiedDeletion ||
 		target.sessionId !== sessionId ||
 		path.resolve(file) !== target.path ||
 		stableOperationName(target) !== pointer.operation
