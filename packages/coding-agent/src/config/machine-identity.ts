@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getAgentDir, getConfigRootDir } from "@gajae-code/utils";
+import { getAgentDir, getConfigRootDir, getTrustedHomeDir } from "@gajae-code/utils";
 
 export interface MachineIdentityDeps {
 	platform?: NodeJS.Platform;
@@ -135,26 +135,29 @@ function installationSecretPath(deps: MachineIdentityDeps): { directory: string;
 }
 
 const HOST_EVIDENCE_CONTINUITY_DIRECTORY = "host-evidence-keys";
+const HOST_EVIDENCE_CONTINUITY_HOME_DIRECTORY = ".gjc-host-evidence-keys";
 
 /**
  * Trusted host-profile continuity for installation keys that signed evidence
- * before a supported config-root change. This lives under the agent directory,
- * never in a workspace marker, so arbitrary project files cannot add trusted keys.
+ * before a supported config-root change. The agent directory copy serves an
+ * explicit agent-directory override; the home-level copy stays fixed when the
+ * default config root moves, so stop-verification keys never strand with it.
+ * Both live outside workspace markers so arbitrary project files cannot add
+ * trusted keys.
  */
-function hostEvidenceContinuityDirectory(deps: MachineIdentityDeps): string {
-	return path.join(deps.agentDir ?? getAgentDir(), HOST_EVIDENCE_CONTINUITY_DIRECTORY);
+function hostEvidenceContinuityDirectories(deps: MachineIdentityDeps): string[] {
+	const directories = [path.join(deps.agentDir ?? getAgentDir(), HOST_EVIDENCE_CONTINUITY_DIRECTORY)];
+	if (deps.agentDir === undefined && deps.configRootDir === undefined) {
+		try {
+			directories.push(path.join(getTrustedHomeDir(), HOST_EVIDENCE_CONTINUITY_HOME_DIRECTORY));
+		} catch {
+			// A missing trustworthy home leaves only the agent-directory continuity location.
+		}
+	}
+	return [...new Set(directories)];
 }
 
-function hostEvidenceContinuityPath(keyId: string, deps: MachineIdentityDeps): string {
-	return path.join(hostEvidenceContinuityDirectory(deps), `${keyId}.secret`);
-}
-
-async function readExistingHostEvidenceContinuitySecret(
-	keyId: string,
-	deps: MachineIdentityDeps,
-): Promise<string | undefined> {
-	if (!/^[0-9a-f]{32}$/.test(keyId)) return undefined;
-	const file = hostEvidenceContinuityPath(keyId, deps);
+async function readHostEvidenceContinuitySecretFile(file: string, keyId: string): Promise<string | undefined> {
 	try {
 		const before = await fs.lstat(file);
 		if (!before.isFile() || before.isSymbolicLink()) return undefined;
@@ -174,19 +177,33 @@ async function readExistingHostEvidenceContinuitySecret(
 	}
 }
 
-async function readHostEvidenceContinuitySecrets(deps: MachineIdentityDeps): Promise<string[]> {
-	let names: string[];
-	try {
-		names = await fs.readdir(hostEvidenceContinuityDirectory(deps));
-	} catch {
-		return [];
+async function readExistingHostEvidenceContinuitySecret(
+	keyId: string,
+	deps: MachineIdentityDeps,
+): Promise<string | undefined> {
+	if (!/^[0-9a-f]{32}$/.test(keyId)) return undefined;
+	for (const directory of hostEvidenceContinuityDirectories(deps)) {
+		const secret = await readHostEvidenceContinuitySecretFile(path.join(directory, `${keyId}.secret`), keyId);
+		if (secret !== undefined) return secret;
 	}
+	return undefined;
+}
+
+async function readHostEvidenceContinuitySecrets(deps: MachineIdentityDeps): Promise<string[]> {
 	const secrets = new Set<string>();
-	for (const name of names) {
-		const match = /^([0-9a-f]{32})\.secret$/.exec(name);
-		if (!match) continue;
-		const secret = await readExistingHostEvidenceContinuitySecret(match[1], deps);
-		if (secret) secrets.add(secret);
+	for (const directory of hostEvidenceContinuityDirectories(deps)) {
+		let names: string[];
+		try {
+			names = await fs.readdir(directory);
+		} catch {
+			continue;
+		}
+		for (const name of names) {
+			const match = /^([0-9a-f]{32})\.secret$/.exec(name);
+			if (!match) continue;
+			const secret = await readHostEvidenceContinuitySecretFile(path.join(directory, name), match[1]);
+			if (secret) secrets.add(secret);
+		}
 	}
 	return [...secrets];
 }
@@ -196,33 +213,34 @@ async function persistHostEvidenceContinuitySecret(
 	secret: string,
 	deps: MachineIdentityDeps,
 ): Promise<void> {
-	if ((await readExistingHostEvidenceContinuitySecret(keyId, deps)) === secret) return;
-	const directory = hostEvidenceContinuityDirectory(deps);
-	await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-	if ((deps.platform ?? process.platform) !== "win32") await fs.chmod(directory, 0o700);
-	const file = hostEvidenceContinuityPath(keyId, deps);
-	const temporary = path.join(directory, `.${keyId}.secret-${crypto.randomBytes(8).toString("hex")}`);
-	try {
-		const handle = await fs.open(temporary, "wx", 0o600);
+	for (const directory of hostEvidenceContinuityDirectories(deps)) {
+		const file = path.join(directory, `${keyId}.secret`);
+		if ((await readHostEvidenceContinuitySecretFile(file, keyId)) === secret) continue;
+		await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+		if ((deps.platform ?? process.platform) !== "win32") await fs.chmod(directory, 0o700);
+		const temporary = path.join(directory, `.${keyId}.secret-${crypto.randomBytes(8).toString("hex")}`);
 		try {
-			await Bun.write(Bun.file(handle.fd), `${secret}\n`);
-			await handle.chmod(0o600);
-			await handle.sync();
-		} finally {
-			await handle.close();
-		}
-		await fs.rename(temporary, file);
-		if ((deps.platform ?? process.platform) !== "win32") {
-			const directoryHandle = await fs.open(directory, "r");
+			const handle = await fs.open(temporary, "wx", 0o600);
 			try {
-				await directoryHandle.sync();
+				await Bun.write(Bun.file(handle.fd), `${secret}\n`);
+				await handle.chmod(0o600);
+				await handle.sync();
 			} finally {
-				await directoryHandle.close();
+				await handle.close();
 			}
+			await fs.rename(temporary, file);
+			if ((deps.platform ?? process.platform) !== "win32") {
+				const directoryHandle = await fs.open(directory, "r");
+				try {
+					await directoryHandle.sync();
+				} finally {
+					await directoryHandle.close();
+				}
+			}
+		} catch (error) {
+			await fs.rm(temporary, { force: true }).catch(() => undefined);
+			throw error;
 		}
-	} catch (error) {
-		await fs.rm(temporary, { force: true }).catch(() => undefined);
-		throw error;
 	}
 }
 

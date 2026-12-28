@@ -205,6 +205,56 @@ const SHELL_DOT_SOURCE_RE = /(?:^|[;&|\n])\s*(?:(?:if|then|do)\s+)?\.\s+(?:["'$`
  * module is never scanned, so planning fails closed on every spelling of them.
  */
 const NODE_PRELOAD_FLAG_RE = /^(?:-r|--require|--import|--loader|--experimental-loader|--preload)(?:=|$)|^-r./;
+const BUN_NON_SCRIPT_SUBCOMMANDS = new Set([
+	"add",
+	"audit",
+	"auth",
+	"build",
+	"completions",
+	"create",
+	"help",
+	"i",
+	"info",
+	"init",
+	"install",
+	"link",
+	"outdated",
+	"patch",
+	"pm",
+	"publish",
+	"repl",
+	"rm",
+	"test",
+	"unlink",
+	"update",
+	"upgrade",
+	"why",
+	"x",
+]);
+const DENO_NON_SCRIPT_SUBCOMMANDS = new Set([
+	"bench",
+	"bundle",
+	"cache",
+	"check",
+	"compile",
+	"coverage",
+	"doc",
+	"eval",
+	"fmt",
+	"info",
+	"init",
+	"install",
+	"jupyter",
+	"lint",
+	"outdated",
+	"publish",
+	"repl",
+	"serve",
+	"task",
+	"test",
+	"upgrade",
+	"vendor",
+]);
 /** Executable Python source evaluation, reflective namespace access, and dynamic imports make payloads opaque; compile() alone is inert. */
 const PYTHON_DYNAMIC_EXECUTION_IDENTIFIER_RE =
 	/^(?:exec|eval|execfile|__import__|exec_module|import_module|run_path|run_module|getattr|setattr|__getattr__|__getattribute__|__dict__|__builtins__|builtins|__globals__|__subclasses__|__class__|__bases__|__mro__|__loader__|__spec__|vars|globals|locals|importlib)\b/;
@@ -302,6 +352,8 @@ interface ExtractedTargets {
 	 * asynchronously by `collectPatchApplicationWrites` from this list.
 	 */
 	nestedCommands?: string[];
+	/** File-backed interpreter script operands; resolved asynchronously by the guard. */
+	fileBackedInterpreters?: string[];
 }
 
 export interface WorkflowMutationDecision {
@@ -720,6 +772,11 @@ function addNestedCommand(targets: ExtractedTargets, command: string): void {
 	if (!targets.nestedCommands.includes(command)) targets.nestedCommands.push(command);
 }
 
+function addFileBackedInterpreter(targets: ExtractedTargets, operand: string): void {
+	if (!targets.fileBackedInterpreters) targets.fileBackedInterpreters = [];
+	if (!targets.fileBackedInterpreters.includes(operand)) targets.fileBackedInterpreters.push(operand);
+}
+
 function mergeExtractedTargets(targets: ExtractedTargets, nested: ExtractedTargets): void {
 	for (const nestedPath of nested.paths) addPath(targets, nestedPath);
 	if (nested.unknown) targets.unknown = true;
@@ -728,6 +785,7 @@ function mergeExtractedTargets(targets: ExtractedTargets, nested: ExtractedTarge
 	for (const recursivePath of nested.recursivePaths ?? []) addRecursivePath(targets, recursivePath);
 	for (const aliasSource of nested.aliasSources ?? []) addAliasSource(targets, aliasSource);
 	for (const nestedCommand of nested.nestedCommands ?? []) addNestedCommand(targets, nestedCommand);
+	for (const operand of nested.fileBackedInterpreters ?? []) addFileBackedInterpreter(targets, operand);
 }
 
 function extractFindMutationTargets(
@@ -2533,6 +2591,8 @@ function collectInterpreterOneLinerWrites(
 		// value, including a literal `--` (Bun `--conditions --`), so a later `--` is not
 		// proof that option parsing ended.
 		let sawUnmodeledOption = false;
+		let sawCodeOption = false;
+		const positionals: string[] = [];
 		for (let index = 0; index < parts.length; index++) {
 			const part = parts[index] ?? "";
 			// The shell concatenates quoted spans, so `--im'port'=x` reaches Node as a preload
@@ -2563,8 +2623,10 @@ function collectInterpreterOneLinerWrites(
 					part === candidate || (candidate.length === 2 && part.startsWith(candidate) && part.length > 2),
 			);
 			if (option && part === option) {
+				sawCodeOption = true;
 				rawScript = words[++index];
 			} else if (option) {
+				sawCodeOption = true;
 				const rawWord = words[index] ?? "";
 				rawScript = rawWord.startsWith("-") ? rawWord.slice(option.length) : part.slice(option.length);
 			} else {
@@ -2578,6 +2640,7 @@ function collectInterpreterOneLinerWrites(
 					// `words[index]` for unquoted glob characters, not the dequoted `flagWord`, so that quoted
 					// globs like `--require="[a-z]"` are treated as literal strings, not glob patterns.
 					const originalWord = words[index] ?? part;
+					if (!flagWord.startsWith("-")) positionals.push(originalWord);
 					if (
 						flagWord.startsWith("-") ||
 						hasUnquotedGlobCharacters(originalWord) ||
@@ -2587,6 +2650,7 @@ function collectInterpreterOneLinerWrites(
 					}
 					continue;
 				}
+				sawCodeOption = true;
 				rawScript = words[index]?.slice(equalsFormOption.length + 1);
 			}
 			if (rawScript === undefined) continue;
@@ -2634,6 +2698,21 @@ function collectInterpreterOneLinerWrites(
 				return;
 			}
 		}
+		if (sawCodeOption || positionals.length === 0) continue;
+		const first = cleanShellWord(positionals[0] ?? "") ?? "";
+		if (binary === "bun") {
+			if (BUN_NON_SCRIPT_SUBCOMMANDS.has(first)) continue;
+			const operand = first === "run" || first === "exec" ? positionals[1] : positionals[0];
+			if (operand) addFileBackedInterpreter(targets, operand);
+			continue;
+		}
+		if (binary === "deno") {
+			if (DENO_NON_SCRIPT_SUBCOMMANDS.has(first)) continue;
+			const operand = first === "run" ? positionals[1] : positionals[0];
+			if (operand) addFileBackedInterpreter(targets, operand);
+			continue;
+		}
+		for (const operand of positionals) addFileBackedInterpreter(targets, operand);
 	}
 }
 
@@ -5376,6 +5455,29 @@ function allTargetsAllowlisted(cwd: string, targets: ExtractedTargets, sessionId
 	);
 }
 
+function hasActiveWorkflowMode(context: WorkflowGuardContext): boolean {
+	if (listActiveSkills(context.activeState).length > 0) return true;
+	for (const state of context.modeStates.values()) {
+		if (state?.active === true) return true;
+	}
+	return false;
+}
+
+async function hasOpaqueFileBackedInterpreter(cwd: string, operands: readonly string[]): Promise<boolean> {
+	for (const operand of operands) {
+		if (shellWordHasExpansion(operand) || hasUnquotedGlobCharacters(operand)) return true;
+		const cleaned = cleanShellWord(operand);
+		if (!cleaned || cleaned === "-") return true;
+		try {
+			if ((await fs.stat(path.resolve(cwd, cleaned))).isFile()) return true;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "ENOENT" && code !== "ENOTDIR") return true;
+		}
+	}
+	return false;
+}
+
 /** POSIX directories that are temp roots even when `TMPDIR` is unset or poisoned. */
 const POSIX_SYSTEM_TEMP_ROOTS = ["/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp"];
 
@@ -5674,6 +5776,15 @@ export async function getWorkflowMutationDecision(
 		input.guardContext ??
 		(await readWorkflowGuardContext(input.cwd, { sessionId: input.sessionId, threadId: input.threadId }));
 	const planning = await getActivePlanningSkill(input.cwd, input.sessionId, input.threadId, guardContext);
+	if (
+		input.tool.name === "bash" &&
+		targets.fileBackedInterpreters?.length &&
+		(planning !== null || hasActiveWorkflowMode(guardContext)) &&
+		(await hasOpaqueFileBackedInterpreter(input.cwd, targets.fileBackedInterpreters))
+	) {
+		targets.explicitMutation = true;
+		targets.unknown = true;
+	}
 	if (!planning) {
 		// Bash is a compound command list and python/eval run arbitrary code, but their
 		// recognized writes to runtime-owned `.gjc/**` paths still bypass the planning

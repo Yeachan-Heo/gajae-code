@@ -38922,6 +38922,7 @@ export class AgentSession {
 						this.#scheduleAgentContinue({
 							delayMs: 100,
 							generation,
+							humanStopGeneration,
 							shouldContinue: () => this.agent.hasQueuedMessages(),
 							rescheduleOnBusy: true,
 							continueQueuedOnly: true,
@@ -38942,6 +38943,7 @@ export class AgentSession {
 					this.#scheduleAgentContinue({
 						delayMs: 100,
 						generation,
+						humanStopGeneration,
 						suppressPredecessorAgentEnd: true,
 
 						shouldContinue: () => this.agent.hasQueuedMessages(),
@@ -39419,6 +39421,7 @@ export class AgentSession {
 				this.#scheduleAgentContinue({
 					delayMs: 100,
 					generation,
+					humanStopGeneration,
 					suppressPredecessorAgentEnd: true,
 					shouldContinue: () => this.agent.hasQueuedMessages(),
 					rescheduleOnBusy: true,

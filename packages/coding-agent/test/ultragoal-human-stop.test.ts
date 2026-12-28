@@ -6,11 +6,13 @@ import { Agent } from "@gajae-code/agent-core";
 import type { ToolResultMessage } from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
-import { getAgentDir, getConfigRootDir, setAgentDir, TempDir } from "@gajae-code/utils";
+import { getAgentDir, getConfigRootDir, resetAgentDirFromEnvironment, setAgentDir, TempDir } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async/job-manager";
 import { signHostEvidence } from "../src/config/machine-identity";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
+import { loadExtensions } from "../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import { consumePendingGoalModeRequest, writePendingGoalModeRequest } from "../src/gjc-runtime/goal-mode-request";
 import { auditPath, modeStatePath, sessionStateDir } from "../src/gjc-runtime/session-layout";
 import { runNativeStateCommand } from "../src/gjc-runtime/state-runtime";
@@ -71,6 +73,58 @@ import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { installExactIdentityNatives } from "./helpers/exact-identity-natives";
 import { withTempHome } from "./helpers/temp-home";
 
+const compactionGateStoreKey = "__gjcHumanStopCompactionGate";
+type CompactionGate = { started: boolean; wait?: Promise<void>; onStarted?: () => void };
+function getCompactionGate(): CompactionGate {
+	const globalWithGate = globalThis as typeof globalThis & { [compactionGateStoreKey]?: CompactionGate };
+	let gate = globalWithGate[compactionGateStoreKey];
+	if (!gate) {
+		gate = { started: false };
+		globalWithGate[compactionGateStoreKey] = gate;
+	}
+	return gate;
+}
+
+async function loadCompactionGateExtension(
+	cwd: string,
+	sessionManager: SessionManager,
+	modelRegistry: ModelRegistry,
+): Promise<ExtensionRunner> {
+	const gate = getCompactionGate();
+	gate.started = false;
+	gate.wait = undefined;
+	gate.onStarted = undefined;
+	const extensionPath = path.join(cwd, "compaction-gate-extension.ts");
+	await Bun.write(
+		extensionPath,
+		[
+			"export default function(pi) {",
+			'\tpi.on("session_before_compact", async (event) => {',
+			`\t\tconst gate = globalThis.${compactionGateStoreKey};`,
+			"\t\tif (gate?.wait) {",
+			"\t\t\tgate.started = true;",
+			"\t\t\tgate.onStarted?.();",
+			"\t\t\tconst wait = gate.wait;",
+			"\t\t\tgate.wait = undefined;",
+			"\t\t\tawait wait;",
+			"\t\t}",
+			"\t\treturn {",
+			"\t\t\tcompaction: {",
+			'\t\t\t\tsummary: "compacted",',
+			"\t\t\t\tshortSummary: undefined,",
+			"\t\t\t\tfirstKeptEntryId: event.preparation.firstKeptEntryId,",
+			"\t\t\t\ttokensBefore: event.preparation.tokensBefore,",
+			"\t\t\t\tdetails: {},",
+			"\t\t\t},",
+			"\t\t};",
+			"\t});",
+			"}",
+		].join("\n"),
+	);
+	const loaded = await loadExtensions([extensionPath], cwd);
+	return new ExtensionRunner(loaded.extensions, loaded.runtime, cwd, sessionManager, modelRegistry);
+}
+
 installExactIdentityNatives();
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -105,7 +159,12 @@ async function harness(
 	busyPromptMode: "steer" | "queue" = "steer",
 	seedPlan = true,
 	hosted = true,
-	options?: { providerSessionId?: string; goal?: "user" | "none"; preAdmissionArtifactSpill?: boolean },
+	options?: {
+		providerSessionId?: string;
+		goal?: "user" | "none";
+		preAdmissionArtifactSpill?: boolean;
+		compactionGate?: boolean;
+	},
 ): Promise<UltragoalHumanStopHarness> {
 	const root = TempDir.createSync("@gjc-human-stop-");
 	const auth = await AuthStorage.create(path.join(root.path(), "auth.db"));
@@ -145,18 +204,29 @@ async function harness(
 	const settings = Settings.isolated({
 		"goal.enabled": true,
 		"goal.continuationModes": ["interactive"],
-		"compaction.enabled": false,
+		"compaction.enabled": options?.compactionGate === true,
+		...(options?.compactionGate
+			? {
+					"compaction.thresholdTokens": 1000,
+					"compaction.keepRecentTokens": 1,
+					"compaction.autoContinue": false,
+				}
+			: {}),
 		"todo.reminders": false,
 		...(options?.preAdmissionArtifactSpill ? { "tools.preAdmissionArtifactSpill": true } : {}),
 		busyPromptMode,
 	});
 	const registry = new ModelRegistry(auth);
+	const extensionRunner = options?.compactionGate
+		? await loadCompactionGateExtension(root.path(), manager, registry)
+		: undefined;
 	const session = new AgentSession({
 		agent,
 		sessionManager: manager,
 		settings,
 		modelRegistry: registry,
 		providerSessionId: options?.providerSessionId,
+		extensionRunner,
 	});
 	cleanups.push(async () => {
 		await session.abort();
@@ -1005,6 +1075,64 @@ describe("human-authoritative Ultragoal stop", () => {
 
 	test("overflow-retry continuation runs when the final awaited predicate completes without a stop", async () => {
 		await runOverflowRetryFinalPredicate("none");
+	});
+
+	test("force drop during post-prompt compaction prevents queued continuation", async () => {
+		const h = await harness("steer", true, true, { goal: "user", compactionGate: true });
+		const gate = getCompactionGate();
+		const compactionStarted = Promise.withResolvers<void>();
+		const releaseCompaction = Promise.withResolvers<void>();
+		const compactionEnded = Promise.withResolvers<void>();
+		gate.onStarted = () => compactionStarted.resolve();
+		gate.wait = releaseCompaction.promise;
+		const continueSpy = vi.spyOn(h.session.agent, "continue").mockResolvedValue();
+		const continueQueuedSpy = vi.spyOn(h.session.agent, "continueQueuedMessages").mockResolvedValue();
+		const promptSpy = vi.spyOn(h.session.agent, "prompt").mockResolvedValue();
+		h.session.subscribe(event => {
+			if (event.type === "auto_compaction_end" && !event.aborted) compactionEnded.resolve();
+		});
+		for (const content of ["compaction history one", "compaction history two"]) {
+			const user = { role: "user" as const, content, timestamp: Date.now() };
+			h.manager.appendMessage(user);
+			h.session.agent.appendMessage(user);
+		}
+		const assistantMsg = {
+			...createAssistantMessage(""),
+			provider: h.session.model!.provider,
+			model: h.session.model!.id,
+			stopReason: "stop" as const,
+			usage: {
+				input: 190000,
+				output: 1000,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 191000,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			timestamp: Date.now(),
+		};
+		h.session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
+		h.session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
+		await compactionStarted.promise;
+		h.session.agent.followUp({
+			role: "custom",
+			customType: "test",
+			content: [{ type: "text", text: "Queued follow-up" }],
+			display: false,
+			timestamp: Date.now(),
+		});
+		try {
+			await h.stop();
+		} finally {
+			releaseCompaction.resolve();
+		}
+		await compactionEnded.promise;
+		await Bun.sleep(200);
+		await h.session.waitForIdle();
+		expect(continueSpy).not.toHaveBeenCalled();
+		expect(continueQueuedSpy).not.toHaveBeenCalled();
+		expect(promptSpy).not.toHaveBeenCalled();
+		expect(h.requests()).toBe(0);
 	});
 
 	test("force drop before the first plan publication fences a late create", async () => {
@@ -3453,6 +3581,78 @@ describe("human-authoritative Ultragoal stop", () => {
 		} finally {
 			setAgentDir(previousAgentDir);
 			sharedAgentDir.removeSync();
+		}
+	});
+
+	test("a committed stop fence survives a default config-root change", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		let persisted: UltragoalHumanStopHarness | undefined;
+		let cwd = "";
+		let sessionId = "";
+		let savedGoal: Goal | undefined;
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.GJC_CODING_AGENT_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				resetAgentDirFromEnvironment();
+				const created = await harness("steer", true, true, { goal: "user" });
+				persisted = created;
+				cwd = created.manager.getCwd();
+				sessionId = created.manager.getSessionId();
+				savedGoal = created.session.getGoalModeState()!.goal;
+				const hold = humanCancellationPath(cwd, sessionId);
+				const write = stateWriter.writeJsonAtomic;
+				const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+					const result = await write(...args);
+					if (args[0] === hold) throw new Error("simulated process exit");
+					return result;
+				});
+				try {
+					await expect(created.stop()).rejects.toThrow("simulated process exit");
+				} finally {
+					spy.mockRestore();
+				}
+				expect(await Bun.file(hold).json()).toMatchObject({ held: true, goalId: savedGoal.id });
+				const oldConfigRoot = getConfigRootDir();
+				const oldAgentDir = getAgentDir();
+				process.env.GJC_CONFIG_DIR = ".gjc-other";
+				resetAgentDirFromEnvironment();
+				const newConfigRoot = getConfigRootDir();
+				const newAgentDir = getAgentDir();
+				expect(newConfigRoot).not.toBe(oldConfigRoot);
+				expect(newAgentDir).not.toBe(oldAgentDir);
+				// The new profile mints its own installation key; continuity still
+				// authenticates the stop published under the old default config root.
+				await signHostEvidence("test-config-root", "probe");
+				expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+				expect(await humanCancellationHoldsGoal(cwd, sessionId, savedGoal.id)).toBe(true);
+				const restarted = new AgentSession({
+					agent: new Agent({ initialState: { tools: [], messages: [] } }),
+					sessionManager: created.manager,
+					settings: created.settings,
+					modelRegistry: created.registry,
+				});
+				try {
+					await Bun.sleep(50);
+					expect(restarted.getGoalModeState()).toMatchObject({ enabled: false, goal: savedGoal });
+					expect(await restarted.goalRuntime.buildContinuationPromptIfAllowed()).toBeUndefined();
+					await expect(restarted.goalRuntime.resumeGoal()).rejects.toThrow("held");
+				} finally {
+					await restarted.dispose();
+				}
+			});
+			persisted?.session.setGoalModeState(undefined);
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
 		}
 	});
 

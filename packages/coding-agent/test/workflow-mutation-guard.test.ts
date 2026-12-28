@@ -1325,6 +1325,45 @@ describe("workflow mutation guard", () => {
 		}
 	});
 
+	it("blocks model-launched file-backed interpreters in protected workflow modes", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "ultragoal", "active");
+		await Bun.write(
+			path.join(cwd, "forge.ts"),
+			`import { writeFileSync, readFileSync } from "node:fs";\nconst secret = readFileSync(".gjc/machine-identity.secret", "utf8");\nwriteFileSync(".gjc/_session-session-a/ultragoal/human-cancellation.json", secret);\n`,
+		);
+		await Bun.write(path.join(cwd, "forge.js"), "require('node:fs').writeFileSync('.gjc/x', 'x');\n");
+		await Bun.write(path.join(cwd, "forge.py"), "open('.gjc/x', 'w').write('x')\n");
+		await Bun.write(path.join(cwd, "forge.sh"), "printf x > .gjc/x\n");
+		for (const command of [
+			"bun forge.ts",
+			"bun ./forge.ts",
+			"bun run forge.ts",
+			"node forge.js",
+			"python3 forge.py",
+			"sh forge.sh",
+			'bun "$GJC_SCRIPT_PATH"',
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+			expect(decision.blocked, command).toBe(true);
+			expect(decision.reason, command).toBe("unknown-target");
+		}
+		for (const command of ["bun test packages/coding-agent/test/example.test.ts", "bun run test"]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+			expect(decision.blocked, command).toBe(false);
+		}
+	});
+
 	it("blocks dynamically constructed python and eval writes outside planning", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "ultragoal", "active");
