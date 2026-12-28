@@ -894,6 +894,33 @@ test("has no tail when a record type is not recognized by the strict resume sche
 	expect(await readEmbeddedTranscriptTail(tailForFile(file, sessionId))).toBeUndefined();
 });
 
+test("a display-only unknown entry at an already held ID never poisons the strict tail cache", async () => {
+	const { cwd, destination } = await store();
+	const manager = SessionManager.create(cwd, destination);
+	cleanups.push(() => manager.close());
+	const id = manager.appendMessage(user("held"));
+	await manager.ensureOnDisk();
+	await manager.flush();
+	const file = manager.getSessionFile()!;
+	const header = (await Bun.file(file).text()).split("\n")[0];
+	const opaque = { type: "future_entry", id, parentId: null, timestamp: "0" };
+	const bytes = `${header}\n${JSON.stringify(opaque)}\n`;
+	await Bun.write(file, bytes);
+	const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5000);
+	try {
+		const session = { sessionManager: manager };
+		expect(await readEmbeddedTranscriptTail(session, { unknownEntries: "topology" })).toEqual({
+			committed: id,
+			held: id,
+			unknownEntries: true,
+		});
+		expect(await readEmbeddedTranscriptTail(session)).toBeUndefined();
+		expect(await Bun.file(file).text()).toBe(bytes);
+	} finally {
+		clock.mockRestore();
+	}
+});
+
 test("has no tail for excessive blank lines or record counts", async () => {
 	const { directory } = await store();
 	const sessionId = "bounded-tail";

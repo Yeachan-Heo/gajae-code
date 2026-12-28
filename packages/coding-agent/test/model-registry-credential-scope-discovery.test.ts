@@ -137,6 +137,14 @@ describe("model discovery credential scopes", () => {
 		});
 		const registry = new ModelRegistry(storage, modelsPath);
 		try {
+			await registry.refreshProvider("revoked-pinned-discovery", "online-if-uncached", "revoked-discovery-session", {
+				refreshOAuth: false,
+			});
+			expect(refreshCalls).toBe(0);
+			expect(requests).toEqual([]);
+			expect(storage.hasSessionCredentialUnavailable("revoked-pinned-discovery", "revoked-discovery-session")).toBe(
+				false,
+			);
 			await registry.refreshProvider("revoked-pinned-discovery", "online", "revoked-discovery-session");
 			expect(refreshCalls).toBe(2);
 			expect(requests).not.toContain("Bearer alternate-token");
