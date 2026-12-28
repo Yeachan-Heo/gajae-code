@@ -337,8 +337,15 @@ export async function createEmbeddedAgentSession(
 			...sessionOptions,
 			...(controlOnly
 				? {
+						// Reuse the native no-discovery path: it also excludes plugin declarations,
+						// workspace scans, explicit extension paths and inherited MCP managers.
+						trustedPromptOnly: true,
+						systemPrompt: [],
+						skipIgnoreFiles: true,
+						workspaceTree: undefined,
 						extensions: [],
 						disableExtensionDiscovery: true,
+						disableBundledExtensions: true,
 						skills: [],
 						rules: [],
 						contextFiles: [],
@@ -446,6 +453,10 @@ export async function createEmbeddedAgentSession(
 				const generation = session.sessionLifecycle.generation;
 				const sessionId = session.sessionId;
 				const agent = session.agent;
+				// A copy may be published unchanged. Once branching starts, only a successful
+				// successor may consume its deferred profile, never a cancelled or failed attempt.
+				const deferredProfile = pendingProfile;
+				pendingProfile = false;
 				const result = await session.branch(entryId);
 				const lifecycle = session.sessionLifecycle;
 				// Native branch commits one prepared identity and one lifecycle transition;
@@ -463,7 +474,10 @@ export async function createEmbeddedAgentSession(
 				)
 					throw new SdkRevisionError("resource_gone");
 				// A failure (including post-commit failure) never reaches this renewal.
-				if (!result.cancelled) revisionIdentity = identity + 1;
+				if (!result.cancelled) {
+					revisionIdentity = identity + 1;
+					pendingProfile = deferredProfile;
+				}
 				return result;
 			},
 			revise(

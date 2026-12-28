@@ -8,6 +8,8 @@ import { getTerminalSessionsDir, resetAgentDirFromEnvironment, setAgentDir } fro
 import { YAML } from "bun";
 import { ModelRegistry } from "../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
+import * as lifecyclePlugins from "../src/extensibility/gjc-plugins/lifecycle";
+import * as pluginAdapters from "../src/extensibility/gjc-plugins/runtime-adapters";
 import { AgentRegistry } from "../src/registry/agent-registry";
 import {
 	type CreateAgentSessionOptions,
@@ -2186,6 +2188,32 @@ test("releaseResources joins an in-flight model refresh before releasing scoped 
 	}
 });
 
+test("native control startup skips project plugins and explicit extension modules", async () => {
+	const { cwd, agentDir, root } = await workspace();
+	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+	cleanups.push(async () => authStorage.close());
+	using declarations = vi.spyOn(pluginAdapters, "getGjcPluginToolDeclarations");
+	using fingerprint = vi.spyOn(lifecyclePlugins, "currentActivationFingerprint");
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		authStorage,
+		controlOnly: true,
+		storage: { persist: false },
+		loadGjcPlugins: true,
+		additionalExtensionPaths: [path.join(cwd, "missing-extension.ts")],
+	});
+	try {
+		expect(embedded.extensionsResult.errors).toEqual([]);
+		expect(embedded.extensionsResult.extensions).toEqual([]);
+		expect(declarations).not.toHaveBeenCalled();
+		expect(fingerprint).not.toHaveBeenCalled();
+	} finally {
+		await embedded.session.dispose();
+		await embedded.releaseResources();
+	}
+});
+
 test("control-only sessions isolate discovery and refuse session-bound operations", async () => {
 	const { root, agentDir, cwd } = await workspace();
 	const { manager: supplied, closeCalls } = stubManager({ cwd });
@@ -2378,6 +2406,39 @@ test("branch-pending sessions defer the default profile until the published bran
 		await expect(embedded.applyPublishedForkProfile!()).rejects.toMatchObject({ code: "resource_gone" });
 		await expect(embedded.branch("entry-2")).rejects.toMatchObject({ code: "resource_gone" });
 		await expect(embedded.revise(base)).rejects.toMatchObject({ code: "resource_gone" });
+	} finally {
+		await embedded.releaseResources();
+	}
+});
+
+test.each(["cancelled", "failed"])("a %s branch cannot consume the unpublished profile", async mode => {
+	const { agentDir, cwd } = await workspace();
+	await Bun.write(path.join(agentDir, "config.yml"), YAML.stringify({ modelProfile: { default: "fast" } }));
+	const { manager } = stubManager({ cwd });
+	const stub = stubResult({
+		manager,
+		profiles: new Map([["fast", {}]]),
+		branch: async () => {
+			if (mode === "failed") throw new Error("branch refused");
+			return { selectedText: "", cancelled: true };
+		},
+	});
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		storage: { manager },
+		branchPending: true,
+		slashCommands: [],
+		createSession: async options => {
+			stub.session.settings = options.settings;
+			return stub.result;
+		},
+	});
+	try {
+		if (mode === "failed") await expect(embedded.branch("entry")).rejects.toThrow("branch refused");
+		else expect((await embedded.branch("entry")).cancelled).toBe(true);
+		expect(await embedded.applyPublishedForkProfile!()).toBeUndefined();
+		expect(stub.calls.profiles).toEqual([]);
 	} finally {
 		await embedded.releaseResources();
 	}
