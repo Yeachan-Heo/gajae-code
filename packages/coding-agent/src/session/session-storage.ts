@@ -17,6 +17,7 @@ function nativeSessionStorage(): typeof import("@gajae-code/natives") {
 
 import { getTrustedHomeDir, isEnoent, pathIsWithin, toError } from "@gajae-code/utils";
 import {
+	canonicalDeviceId,
 	identity,
 	type ManagedFileSnapshot,
 	sameIdentity,
@@ -4646,7 +4647,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			if (
 				artifactStat.isSymbolicLink() ||
 				!artifactStat.isDirectory() ||
-				artifactStat.dev !== artifactsIdentity.dev ||
+				canonicalDeviceId(artifactStat.dev) !== artifactsIdentity.dev ||
 				artifactStat.ino !== artifactsIdentity.ino
 			) {
 				throw new SessionDeleteVerificationError("artifacts", "Artifact directory changed before deletion");
@@ -5057,7 +5058,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			throw new SessionDeleteVerificationError("artifacts", "Artifact path exists but is not a directory");
 		}
 		return {
-			dev: stat.dev,
+			dev: canonicalDeviceId(stat.dev),
 			ino: stat.ino,
 			nlink: stat.nlink,
 			size: Number(stat.size),

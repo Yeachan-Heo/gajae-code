@@ -5573,6 +5573,79 @@ describe("FileSessionStorage.deleteSessionVerified artifact-first", () => {
 		expect(fs.existsSync(transcriptPath)).toBe(true);
 	});
 
+	it.skipIf(process.platform === "win32")("accepts signed Windows devices on detached artifact roots", async () => {
+		const transcriptPath = await createTranscript("signed-detached-artifacts");
+		const artifactsDir = transcriptPath.slice(0, -6);
+		await fsp.mkdir(artifactsDir, { recursive: true });
+		const stat = fs.lstatSync(artifactsDir, { bigint: true });
+		const expectedTree = native.snapshotDirectoryTree(artifactsDir);
+		if (!expectedTree.ok || !expectedTree.snapshot) throw new Error("Expected artifact tree snapshot");
+		const detachedPath = path.join(tempDir, ".gjc-delete-signed-detached-artifacts");
+		await fsp.rename(artifactsDir, detachedPath);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		const rawLstat = fs.lstatSync.bind(fs);
+		try {
+			Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+			const lstat = vi.spyOn(fs, "lstatSync").mockImplementation(((
+				target: fs.PathLike,
+				options?: fs.StatSyncOptions,
+			) => {
+				const observed = rawLstat(target, options) as fs.BigIntStats | undefined;
+				if (
+					!observed ||
+					typeof observed.dev !== "bigint" ||
+					path.resolve(String(target)) !== path.resolve(detachedPath)
+				)
+					return observed;
+				return Object.assign(Object.create(Object.getPrototypeOf(observed)), observed, {
+					dev: -1n,
+				}) as fs.BigIntStats;
+			}) as typeof fs.lstatSync);
+			const canonicalSnapshot = {
+				...expectedTree.snapshot,
+				rootDev: canonicalDeviceId(-1n, "win32").toString(),
+				rootIno: String(stat.ino),
+			};
+			const snapshot = vi
+				.spyOn(native, "snapshotDirectoryTree")
+				.mockReturnValue({ ok: true, snapshot: canonicalSnapshot });
+			const remove = vi.spyOn(native, "exactRemoveDirectoryTree").mockReturnValue({
+				ok: false,
+				code: "io_error",
+				detachedPath,
+			});
+			try {
+				const result = await storage.deleteSessionVerified({
+					sessionsRoot: tempDir,
+					transcriptPath,
+					sessionId: "session-id",
+					cwd: tempDir,
+					transcriptIdentity: verifiedIdentity(transcriptPath),
+					expectedArtifactsIdentity: {
+						dev: canonicalDeviceId(-1n, "win32"),
+						ino: stat.ino,
+						size: Number(stat.size),
+						mtimeNs: stat.mtimeNs,
+						sha256: "",
+					},
+					expectedArtifactsTree: canonicalSnapshot,
+					detachedArtifactsPath: detachedPath,
+					plannedArtifactsPath: path.join(tempDir, ".gjc-delete-signed-planned-artifacts"),
+					plannedTranscriptPath: path.join(tempDir, ".gjc-delete-signed-planned-transcript"),
+				});
+				expect(result.kind).toBe("cleanup_pending");
+				if (result.kind === "cleanup_pending") expect(result.phase).toBe("artifacts");
+				expect(fs.existsSync(transcriptPath)).toBe(true);
+			} finally {
+				remove.mockRestore();
+				snapshot.mockRestore();
+				lstat.mockRestore();
+			}
+		} finally {
+			if (platform) Object.defineProperty(process, "platform", platform);
+		}
+	});
+
 	it("allows quarantined scrubbed retained artifacts and rejects foreign retained entries", async () => {
 		const transcriptPath = await createTranscript("normalized-retained-tree");
 		const artifactsDir = transcriptPath.slice(0, -6);
