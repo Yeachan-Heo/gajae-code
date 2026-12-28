@@ -1675,10 +1675,14 @@ export interface TrackedSendUserMessageOptions extends SendUserMessageOptions {
 
 type SendUserMessageDispatchOptions = SendUserMessageOptions & {
 	trackSubmission?: boolean;
-	expectedSdkRunToken?: string;
+	/** Exact active turn token, or null to require an idle admission. */
+	expectedSdkRunToken?: string | null;
 };
 
-type InternalPromptOptions = PromptOptions & { sdkRunToken?: string };
+type InternalPromptOptions = PromptOptions & {
+	sdkRunToken?: string;
+	expectedSdkRunToken?: string | null;
+};
 type PromptAdmissionFence = {
 	generation: number;
 	signal: AbortSignal;
@@ -6946,6 +6950,21 @@ export class AgentSession {
 			if (!this.#abandonedInFlightPrompts.has(token) && generation !== this.#abortEpoch) return false;
 		}
 		return true;
+	}
+	/**
+	 * Host admission fence for prompt submissions: an exact expected SDK turn must
+	 * still be active, while `null` requires the session to be idle so a competing
+	 * turn cannot silently absorb the prompt as queued steering.
+	 */
+	#assertExpectedPromptRunFence(expectedSdkRunToken: string | null | undefined): void {
+		if (expectedSdkRunToken === undefined) return;
+		if (expectedSdkRunToken === null) {
+			if (this.#isLiveTurnBusy() || this.hasPromptAdmission)
+				throw Object.assign(new AgentBusyError("Session is not idle."), { code: "busy" });
+			return;
+		}
+		if (this.#activeSdkRunToken !== expectedSdkRunToken)
+			throw Object.assign(new Error("The expected SDK run is not active."), { code: "turn_not_active" });
 	}
 	#discardClosedTurnSuccessors(): void {
 		// Check before advancing the epoch, while the aborted turn's fence is
@@ -21900,7 +21919,7 @@ export class AgentSession {
 
 	async #promptInternal(
 		text: string,
-		options: PromptOptions | undefined,
+		options: InternalPromptOptions | undefined,
 		releaseStartupPromptWaiter: () => void,
 		pending?: PendingSelectionSubmission,
 	): Promise<void> {
@@ -21958,6 +21977,7 @@ export class AgentSession {
 					};
 				}
 				this.#assertPromptAdmissionFence(promptAdmissionFence);
+				this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 				const promptAdmissionContended = options?.streamingBehavior !== undefined && this.hasPromptAdmission;
 				if (promptAdmissionContended)
 					promptAdmissionFence.predecessorCancellationGeneration = this.#promptPreflightCancellationGeneration;
@@ -22119,6 +22139,7 @@ export class AgentSession {
 				await awaitPromptInvocationPreflight(this.#selectionFenceTail, admissionSignal);
 			}
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
+			this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 			const queued = await this.#queueSteer(expandedText, options?.images, {
 				videoReferences,
 				audioAttachments,
@@ -22136,6 +22157,7 @@ export class AgentSession {
 		if (this.#pendingSelectionFences > 0) {
 			await awaitPromptInvocationPreflight(this.#selectionFenceTail, admissionSignal);
 		}
+		this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 
 		// If streaming, queue via steer() or followUp() based on option.
 		// Abort unwind is awaited above so a successor is not busy against leftover in-flight.
@@ -23583,7 +23605,7 @@ export class AgentSession {
 			 * SDK ownership over (`#ownRunOnlySdkTokenMessages`).
 			 */
 			sdkRunTokenForOwnRun?: boolean;
-			expectedSdkRunToken?: string;
+			expectedSdkRunToken?: string | null;
 			expectedPromptHandle?: string | null;
 			forceOneAtATime?: boolean;
 			allowDuringSessionTransition?: boolean;
@@ -23660,6 +23682,7 @@ export class AgentSession {
 		// prompt still in preflight, aborting) has no run to steer. Ordinary steers
 		// become a sequential follow-up owned by the next turn; SDK turn-bound
 		// steers fail closed rather than being delivered to a successor run.
+		if (options?.expectedSdkRunToken === null) this.#assertExpectedPromptRunFence(null);
 		if (options?.expectedSdkRunToken !== undefined && this.#activeSdkRunToken !== options.expectedSdkRunToken)
 			throw Object.assign(new Error("The expected SDK run is not active."), { code: "turn_not_active" });
 		const expectedPromptHandle = options?.expectedPromptHandle;
@@ -25049,6 +25072,7 @@ export class AgentSession {
 				: this.#promptPreflightAbortController.signal;
 			waitedForAbortUnwind = true;
 		}
+		this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 		// Classify and reserve follow-up order synchronously, before any await
 		// (selection fence or durable acceptance): a follow-up dispatch that is
 		// not yet durably enqueued must already count as ahead, or a later plain
@@ -25121,6 +25145,7 @@ export class AgentSession {
 				}
 			};
 			assertPreflightStillOpen();
+			this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 			if (deliverAs === "followUp") {
 				// Durable enqueue preserves reservation order: while an earlier
 				// follow-up dispatch is still between its reservation and its own
@@ -25137,6 +25162,7 @@ export class AgentSession {
 				assertPreflightStillOpen();
 				if (options?.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
 				assertPreflightStillOpen();
+				this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 				if (options?.trackSubmission === true) {
 					trackedQueuedInput = this.#createTrackedQueuedInput(deliverAs, options.queuePolicy ?? "respect-mode");
 					onTrackedQueued = (message: AgentMessage, cancelQueued: () => boolean) =>
@@ -25174,6 +25200,7 @@ export class AgentSession {
 			if (deliverAs === "steer") {
 				if (options?.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
 				assertPreflightStillOpen();
+				this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 				if (options?.trackSubmission === true) {
 					trackedQueuedInput = this.#createTrackedQueuedInput(deliverAs, options.queuePolicy ?? "respect-mode");
 					onTrackedQueued = (message: AgentMessage, cancelQueued: () => boolean) =>
@@ -25224,9 +25251,11 @@ export class AgentSession {
 			// the message in the steering queue with no turn to consume it.
 			// Abort unwind is awaited before classification so a successor is not
 			// parked in the dying turn's steer queue.
+			this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 			if (this.#isLiveTurnBusy() && !waitedForAbortUnwind) {
 				if (options?.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
 				assertPreflightStillOpen();
+				this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 				const queuedSteer = await this.#queueSteer(text, images, {
 					claimsGenuineUserIntent: true,
 					reservationSignal: options?.preflightSignal,
@@ -25234,6 +25263,7 @@ export class AgentSession {
 					onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
 					external: true,
 					sdkRunToken: internalOptions?.sdkRunToken,
+					expectedSdkRunToken: internalOptions?.expectedSdkRunToken,
 				});
 				let queuedSteerWithdrawn = false;
 				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedSteer, undefined, () => {
@@ -25271,6 +25301,7 @@ export class AgentSession {
 				holdAwaitedJobs: options?.holdAwaitedJobs,
 				images,
 				sdkRunToken: internalOptions?.sdkRunToken,
+				expectedSdkRunToken: internalOptions?.expectedSdkRunToken,
 				// This token was read from the caller's run capability: a remote client's message.
 				sdkRunRemote: internalOptions?.sdkRunToken !== undefined,
 				onRunAccepted:
