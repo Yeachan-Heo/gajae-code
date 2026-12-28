@@ -423,6 +423,34 @@ test("has nothing to show for a record type the strict resume schema does not re
 	expect(await readEmbeddedTranscriptHistory(file)).toBeUndefined();
 });
 
+test("topology previews follow an unknown parent without exposing its payload or accepting corrupt entries", async () => {
+	const { file, second } = await transcript();
+	const before = await Bun.file(file).text();
+	const opaque = { type: "future_entry", id: "future", parentId: second, timestamp: "0", message: user("hidden") };
+	const last = { type: "message", id: "last", parentId: "future", timestamp: "1", message: user("continued") };
+	const preview = () => readEmbeddedTranscriptHistory(file, undefined, undefined, { unknownEntries: "topology" });
+	const contents = `${before}${JSON.stringify(opaque)}\n${JSON.stringify(last)}\n`;
+	await Bun.write(file, contents);
+	const history = await preview();
+	expect(history).toMatchObject({ tail: "last", leafId: "last", unknownEntries: true });
+	expect(texts(history!.messages)).toEqual(["first", "second", "continued"]);
+	expect(await readEmbeddedTranscriptHistory(file)).toBeUndefined();
+	expect(await Bun.file(file).text()).toBe(contents);
+	for (const patch of [
+		{ type: " " },
+		{ type: "model_change" },
+		{ type: "message", message: null },
+		{ parentId: "missing" },
+		{ parentId: "last" },
+		{ parentId: 1 },
+		{ timestamp: null },
+		{ id: second },
+	]) {
+		await Bun.write(file, `${before}${JSON.stringify({ ...opaque, ...patch })}\n${JSON.stringify(last)}\n`);
+		expect(await preview()).toBeUndefined();
+	}
+});
+
 test("has nothing to show for excessive blank lines or record counts", async () => {
 	const { directory } = await transcript();
 	const header = { type: "session", version: 5, id: "bounded", timestamp: "0", cwd: directory };
