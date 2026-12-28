@@ -3,11 +3,15 @@ import { MANAGED_SESSION_READ_RANGE_MAX_BYTES, type ManagedFileIdentity } from "
 import type { SessionStorageStat } from "../../sdk/session-readonly/storage";
 import {
 	type ArtifactGroupIdentity,
+	type ArtifactGroupIntentSlot,
 	type ArtifactGroupItem,
 	encodeArtifactGroup,
+	encodeArtifactGroupIntent,
 	inspectArtifactReference,
+	inspectArtifactReferenceRecord,
 	MAX_ARTIFACT_GROUP_COMMIT_BYTES,
 	MAX_ARTIFACT_REFERENCE_BYTES,
+	validateArtifactGroupIdentity,
 	verifyArtifactMembership,
 } from "./artifact-group-record";
 import { type ArtifactNamespaceBinding, openArtifactNamespace } from "./artifact-namespace";
@@ -17,6 +21,32 @@ import { type ManagedDirectoryRoot, ManagedSessionDescendantStore } from "./mana
 export interface ArtifactGroupBody {
 	readonly tool: string;
 	readonly bytes: Uint8Array;
+}
+
+export type ArtifactGroupExpectedSlot = ArtifactGroupIntentSlot;
+
+/** Trusted resume expectation: one known transaction plus each slot's present manifest. */
+export interface ArtifactGroupExpectation {
+	readonly transaction: ArtifactGroupIdentity;
+	readonly slots: readonly (ArtifactGroupExpectedSlot | null)[];
+}
+
+/**
+ * "uncommitted" records only that no commit marker was observed under a verified namespace;
+ * it never authorizes deletion, repair, or retry.
+ */
+export type ArtifactGroupInspection =
+	| {
+			readonly status: "committed";
+			readonly transaction: ArtifactGroupIdentity;
+			readonly items: readonly ArtifactGroupItem[];
+	  }
+	| { readonly status: "uncommitted"; readonly transaction: ArtifactGroupIdentity }
+	| { readonly status: "unknown"; readonly transaction: ArtifactGroupIdentity };
+
+interface ArtifactGroupLeafRead {
+	readonly bytes: Buffer;
+	readonly fingerprint: string;
 }
 
 export class ArtifactGroupPublicationError extends Error {
@@ -47,12 +77,23 @@ function bucketPath(id: number): string {
 	return `shards/${hex.match(/../g)!.join("/")}`;
 }
 
-function readLeaf(store: ManagedSessionDescendantStore, name: string, limit: number, expected?: string): Buffer | null {
+function readLeafState(
+	store: ManagedSessionDescendantStore,
+	name: string,
+	limit: number,
+	expected?: string,
+): ArtifactGroupLeafRead | null {
 	const descriptor = store.captureArtifactDescriptor(name);
 	if (!descriptor) return null;
-	if (descriptor.size > limit || (expected && fingerprint(descriptor) !== expected))
+	const statFingerprint = fingerprint(descriptor);
+	if (descriptor.size > limit || (expected && statFingerprint !== expected))
 		throw new Error("artifact_group_identity_changed");
-	return Buffer.from(store.readRangeExpectedSync(name, 0, descriptor.size, descriptor).bytes);
+	const bytes = Buffer.from(store.readRangeExpectedSync(name, 0, descriptor.size, descriptor).bytes);
+	return { bytes, fingerprint: statFingerprint };
+}
+
+function readLeaf(store: ManagedSessionDescendantStore, name: string, limit: number, expected?: string): Buffer | null {
+	return readLeafState(store, name, limit, expected)?.bytes ?? null;
 }
 
 function readOnlyChild(
@@ -128,6 +169,125 @@ export function readCommittedArtifact(
 	}
 }
 
+interface ArtifactGroupPresentSlot {
+	readonly id: number;
+	readonly slot: ArtifactGroupExpectedSlot;
+}
+
+function inspectArtifactGroupStateVerified(
+	parent: ManagedSessionDescendantStore,
+	binding: ArtifactNamespaceBinding,
+	transaction: ArtifactGroupIdentity,
+	intent: Buffer,
+	present: readonly ArtifactGroupPresentSlot[],
+): ArtifactGroupInspection {
+	openArtifactNamespace(parent, binding).close();
+	const payload = readOnlyChild(parent, binding.payload);
+	const buckets = new Map<string, ManagedSessionDescendantStore | null>();
+	function bucket(id: number) {
+		const key = bucketPath(id);
+		if (!buckets.has(key)) {
+			const root = payload.inspectArtifactBucket(key);
+			buckets.set(key, root ? readOnlyChild(payload, root) : null);
+		}
+		return buckets.get(key) ?? null;
+	}
+	// Recheck observations in reverse order so that the visibility marker is last.
+	// Keep only fingerprints, never the body buffers, through the second pass.
+	const observed: { store: ManagedSessionDescendantStore; name: string; identity: string | null }[] = [];
+	function observe(id: number, suffix: string, limit: number, expected?: string) {
+		const store = bucket(id);
+		if (!store) return null;
+		const name = `${id}.${suffix}`;
+		const leaf = readLeafState(store, name, limit, expected);
+		observed.push({ store, name, identity: leaf?.fingerprint ?? null });
+		return leaf?.bytes ?? null;
+	}
+	try {
+		const commit = observe(transaction.start, "commit", MAX_ARTIFACT_GROUP_COMMIT_BYTES);
+		const journal = observe(transaction.start, "intent", intent.byteLength);
+		if (journal ? !journal.equals(intent) : commit) throw new Error("artifact_group_intent_mismatch");
+
+		const items: ArtifactGroupItem[] = [];
+		for (const { id, slot } of present) {
+			const reference = observe(id, "ref", MAX_ARTIFACT_REFERENCE_BYTES);
+			if (!reference && commit) throw new Error("artifact_group_reference_missing");
+			let expected: string | undefined;
+			if (reference) {
+				const { identity, item } = inspectArtifactReferenceRecord(reference, transaction.generation, id);
+				if (
+					identity.group !== transaction.group ||
+					identity.start !== transaction.start ||
+					identity.count !== transaction.count ||
+					item.tool !== slot.tool ||
+					item.size !== slot.size ||
+					item.digest !== slot.digest ||
+					item.untrusted !== (slot.tool.toLowerCase() === "ssh")
+				)
+					throw new Error("artifact_group_expected_item_mismatch");
+
+				items.push(item);
+				expected = item.identity;
+			}
+			const body = observe(id, "body", slot.size, expected);
+			if (!journal && (reference || body)) throw new Error("artifact_group_intent_missing");
+			if (body ? body.byteLength !== slot.size || hash(body) !== slot.digest : reference)
+				throw new Error("artifact_group_body_changed");
+		}
+		// Each reference was canonical and bound to this transaction. Regenerate
+		// the exact commit, including all reference digests and every gap.
+		if (commit && !commit.equals(encodeArtifactGroup(transaction, items).commit))
+			throw new Error("artifact_group_membership_mismatch");
+		for (const { store, name, identity } of observed.reverse()) {
+			const descriptor = store.captureArtifactDescriptor(name);
+			if ((descriptor ? fingerprint(descriptor) : null) !== identity) throw new Error("artifact_group_changed");
+		}
+		for (const [key, store] of buckets) {
+			if (store) checkBucket(payload, key, store);
+			else if (payload.inspectArtifactBucket(key)) throw new Error("artifact_bucket_changed");
+		}
+		openArtifactNamespace(parent, binding).close();
+		if (commit) return Object.freeze({ status: "committed", transaction, items: Object.freeze(items) });
+		return Object.freeze({ status: "uncommitted", transaction });
+	} finally {
+		for (const store of buckets.values()) store?.close();
+		payload.close();
+	}
+}
+
+/**
+ * Non-destructively inspect one known trusted transaction on offline resume. Only the
+ * selected transaction range is read: no bucket enumeration, recovery acquisition,
+ * deletion, repair, or retry. Confirmed committed requires exact canonical intent,
+ * commit membership, reference, size, fingerprint and body digest checks within the
+ * 64 MiB body cap. Observed uncommitted means only that no commit marker was observed
+ * under a verified namespace; it grants no deletion or retry authority. Any invalid,
+ * mismatched, inaccessible, or concurrently changed evidence returns "unknown".
+ */
+export function inspectArtifactGroupState(
+	parent: ManagedSessionDescendantStore,
+	binding: ArtifactNamespaceBinding,
+	expectation: ArtifactGroupExpectation,
+): ArtifactGroupInspection {
+	const transaction = validateArtifactGroupIdentity(expectation.transaction);
+	if (transaction.generation !== binding.generation) throw new Error("artifact_group_generation_mismatch");
+	const { bytes: intent, slots: rawSlots } = encodeArtifactGroupIntent(transaction, expectation.slots);
+	const present: ArtifactGroupPresentSlot[] = [];
+	let total = 0;
+	for (let offset = 0; offset < rawSlots.length; offset += 1) {
+		const slot = rawSlots[offset];
+		if (!slot) continue;
+		total += slot.size;
+		if (total > MANAGED_SESSION_READ_RANGE_MAX_BYTES) throw new RangeError("artifact_group_capacity_exceeded");
+		present.push({ id: transaction.start + offset, slot });
+	}
+	try {
+		return inspectArtifactGroupStateVerified(parent, binding, transaction, intent, present);
+	} catch {
+		return Object.freeze({ status: "unknown", transaction });
+	}
+}
+
 /** Publish one bounded, already validated attempt. No automatic retry or cleanup on any error. */
 export function publishArtifactGroup(
 	parent: ManagedSessionDescendantStore,
@@ -169,17 +329,11 @@ export function publishArtifactGroup(
 			}
 			try {
 				const anchor = shard(start);
-				const intent = Buffer.from(
-					JSON.stringify({
-						transaction,
-						bodies: bodies.map(({ offset, tool, digest, bytes }) => ({
-							offset,
-							tool,
-							digest,
-							size: bytes.length,
-						})),
-					}),
-				);
+				const manifest: (ArtifactGroupIntentSlot | null)[] = Array.from({ length: count }, () => null);
+				for (const body of bodies) {
+					manifest[body.offset] = { tool: body.tool, size: body.bytes.byteLength, digest: body.digest };
+				}
+				const { bytes: intent } = encodeArtifactGroupIntent(transaction, manifest);
 				const journal = anchor.publishImmutableArtifact(`${start}.intent`, intent);
 				const members = bodies.map(({ offset, tool, bytes, digest }) => {
 					const id = start + offset;
