@@ -176,6 +176,8 @@ const NATIVE_GENERATED_INSTALL_BEHAVIORAL_OWNER_TESTS = [
 	"packages/natives/test/native-generated-install.test.ts",
 ] as const;
 
+const SDK_OPERATION_INVENTORY_TEST = "packages/coding-agent/test/sdk-operation-inventory.test.ts";
+
 const BEHAVIORAL_OWNER_TESTS: Readonly<Record<string, readonly string[]>> = {
 	"packages/coding-agent/src/prompts/agent-fragments/browser-aside.md": [
 		"packages/coding-agent/test/sdk-browser-aside-backend.test.ts",
@@ -285,7 +287,15 @@ const BEHAVIORAL_OWNER_TESTS: Readonly<Record<string, readonly string[]>> = {
 	// default, so a change to the default must run it here rather than surfacing as
 	// stale prose after merge (#5637).
 	"packages/coding-agent/src/config/settings-schema.ts": ["scripts/sdk-deadline-docs-parity.test.ts"],
+	// The inventory generator scans these sources by path. Basename matching
+	// missed new AgentSession methods until the full dev push suite ran.
+	"packages/coding-agent/scripts/generate-sdk-operation-inventory.ts": [SDK_OPERATION_INVENTORY_TEST],
+	"packages/coding-agent/src/sdk/protocol/operation-inventory.generated.json": [SDK_OPERATION_INVENTORY_TEST],
+	"packages/coding-agent/src/sdk/protocol/operation-registry.ts": [SDK_OPERATION_INVENTORY_TEST],
+	"packages/coding-agent/src/slash-commands/builtin-registry.ts": [SDK_OPERATION_INVENTORY_TEST],
+	"packages/coding-agent/src/modes/acp/acp-agent.ts": [SDK_OPERATION_INVENTORY_TEST],
 	"packages/coding-agent/src/session/agent-session.ts": [
+		SDK_OPERATION_INVENTORY_TEST,
 		"packages/coding-agent/test/agent-session-concurrent.test.ts",
 		"packages/coding-agent/test/agent-session-before-agent-start-attribution.test.ts",
 		"packages/coding-agent/test/agent-session-promotion-identity.test.ts",
@@ -298,6 +308,7 @@ const BEHAVIORAL_OWNER_TESTS: Readonly<Record<string, readonly string[]>> = {
 	// contract is not basename-matched and needs explicit behavioral-owner coverage.
 	"packages/coding-agent/src/session/session-manager.ts": [
 		"packages/coding-agent/test/session/session-memory-integration.test.ts",
+		"packages/coding-agent/test/session-manager/lifecycle-contracts-regression.test.ts",
 		SESSION_OWNER_ATTACH_TEST,
 	],
 	// The managed-scope owner-only self-heal budget/latency contract is verified by
