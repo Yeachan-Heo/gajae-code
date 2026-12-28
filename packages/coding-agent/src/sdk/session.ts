@@ -36,7 +36,9 @@ import {
 	type SimpleStreamOptions,
 	streamSimple,
 	type ToolResultMessage,
+	type VideoReferenceContent,
 } from "@gajae-code/ai/core";
+import { CodexVideoReplayWindow } from "@gajae-code/ai/utils/codex-video";
 import { submittedVideoIds } from "@gajae-code/ai/utils/openai-responses-video";
 import { registerFinalizedModelClone } from "@gajae-code/ai/utils/trusted-model-clone";
 import type { Component } from "@gajae-code/tui";
@@ -179,7 +181,7 @@ import {
 import btwUserPrompt from "../prompts/system/btw-user.md" with { type: "text" };
 import masterModeTemplate from "../prompts/system/master-mode.md" with { type: "text" };
 import asyncResultTemplate from "../prompts/tools/async-result.md" with { type: "text" };
-import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import type { AgentRegistry } from "../registry/agent-registry";
 import { createLazyService } from "../runtime/lazy-service";
 import {
 	createOptionalRuntimeServices,
@@ -246,7 +248,12 @@ import {
 	type ProviderSendCredentialSnapshot,
 } from "../session/provider-send-freshness";
 import { assertConfinementSupported } from "../session/session-confinement";
-import { createReadonlySessionManager, SessionManager, sessionArtifactCapability } from "../session/session-manager";
+import {
+	createReadonlySessionManager,
+	hasEffectiveThinkingLevelChange,
+	SessionManager,
+	sessionArtifactCapability,
+} from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
 import {
@@ -300,7 +307,9 @@ import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { guardToolForUltragoalAsk } from "../tools/ultragoal-ask-guard";
 import { EventBus } from "../utils/event-bus";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
+import { attachedVideos } from "../utils/video";
 import type { WorkspaceTree } from "../workspace-tree";
+import { type AgentRegistration, beginAgentRegistration } from "./agent-registration";
 import { createParentCapabilityGrant, type ParentCapabilityGrant } from "./broker/parent-capability";
 import { spawnSubstrateAvailability } from "./broker/spawn-substrate";
 import {
@@ -613,6 +622,8 @@ export interface CreateAgentSessionOptions {
 	 * or enable general background refresh. Omit for shared registries that must not be mutated.
 	 */
 	refreshSavedModelProviders?: boolean;
+	/** @internal Embedded workspace selectors requiring a bound session pin before discovery. */
+	embeddedModelSelectors?: string[];
 	/** @internal Allows the first-party CLI root to mutate its own registry and observe an admission attempt. */
 	modelRegistryStartupMutation?: { owner: "cli-root"; onAttempt(): void };
 
@@ -1769,6 +1780,21 @@ function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: 
 }
 
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
+	const registration = beginAgentRegistration(options);
+	try {
+		return await createRegisteredSession(options, registration);
+	} finally {
+		registration.finishStartup();
+	}
+}
+
+async function createRegisteredSession(
+	options: CreateAgentSessionOptions,
+	registration: AgentRegistration,
+): Promise<CreateAgentSessionResult> {
+	// Capture the surface before the trustedPromptOnly clone: the WeakMap lookup is keyed by
+	// object identity and the shallow clone would otherwise lose the CLI tag.
+	const primaryControlSurface = primaryControlSurfaceFor(options);
 	const trustedPromptOnly = options.trustedPromptOnly === true;
 	const trustedSystemPrompt = trustedPromptOnly ? options.systemPrompt : undefined;
 	if (trustedPromptOnly) {
@@ -1807,7 +1833,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			"Inherited children require a pinned model and independently discovered persisted authentication.",
 		);
 	const automationTools = validateAutomationTools(options);
-	const primaryControlSurface = primaryControlSurfaceFor(options);
 	const allowPersistedChildren = options.allowPersistedChildren === true;
 	const masterModeContext = options.masterModeContext;
 	const lifecycleStartupCapability = (
@@ -1976,8 +2001,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		throw discoveredAuthStorage.error;
 	}
 	const authStorage = discoveredAuthStorage.value;
-	if (inheritedModel)
-		authStorage.requirePersistedCredentials(inheritedModel.provider, options.inheritedContext?.credentialRowId);
 	const startupCredentialDisabledEvents = startupCredentialDisabledEventsByAuthStorage.get(authStorage) ?? [];
 	startupCredentialDisabledEventsByAuthStorage.delete(authStorage);
 	const preserveCredentialDisabledEventsForRetry = (): void => {
@@ -2033,6 +2056,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	// probe credentials. Embedder handlers disable AuthStorage's no-listener
 	// buffer, so the SDK listener must already be present before any startup probe.
 	try {
+		if (inheritedModel)
+			authStorage.requirePersistedCredentials(inheritedModel.provider, options.inheritedContext?.credentialRowId);
 		unsubscribeCredentialDisabled = authStorage.onCredentialDisabled(event => {
 			if (credentialDisabledTarget) {
 				void credentialDisabledTarget.emitCredentialDisabled(event);
@@ -2041,15 +2066,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 		});
 	} catch (error) {
-		const settingsAfterSubscriptionFailure = await settingsOutcome;
-		if (!settingsAfterSubscriptionFailure.ok)
+		const settingsAfterCredentialFailure = await settingsOutcome;
+		if (!settingsAfterCredentialFailure.ok)
 			return await failInitialSetup(
 				new AggregateError(
-					[error, settingsAfterSubscriptionFailure.error],
-					"Credential listener registration and scoped settings initialization both failed.",
+					[error, settingsAfterCredentialFailure.error],
+					"Credential setup and scoped settings initialization both failed.",
 				),
 			);
-		return await failInitialSetup(error, settingsAfterSubscriptionFailure.value);
+		return await failInitialSetup(error, settingsAfterCredentialFailure.value);
 	}
 	const settingsResult = await settingsOutcome;
 	if (!settingsResult.ok) return await failInitialSetup(settingsResult.error);
@@ -2092,7 +2117,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	let parentCapabilityGrant: ParentCapabilityGrant | undefined;
 	let releaseExtensionResources: (() => Promise<void>) | undefined;
 	let processCwdClaimed = false;
-	let unregisterAgent: (() => void) | undefined;
 	let asyncJobManager: AsyncJobManager | undefined;
 	let asyncJobManagerOwned = false;
 	let asyncJobManagerAdmitted = false;
@@ -2124,8 +2148,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		cleanupOwnedMcpManagerOwner = owned;
 		return cleanup;
 	};
-	const agentRegistry = options.agentRegistry ?? AgentRegistry.global();
-	const resolvedAgentId = options.agentId ?? options.parentTaskPrefix ?? MAIN_AGENT_ID;
+	const { registry: agentRegistry, id: resolvedAgentId } = registration;
 	const resolvedAgentDisplayName = options.agentDisplayName ?? (isCanonicalSubSession ? "sub" : "main");
 	const resolvedAgentRosterLabel = resolveAgentRosterLabel(
 		options.agentRosterLabel,
@@ -2387,6 +2410,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			sessionFile,
 		);
 		const credentialSessionId = options.credentialSessionId ?? providerSessionId;
+		// AuthStorage trims lease keys but looks up credentials by the original ID.
+		// Check the final scope, which can also come from a reopened transcript.
+		if (!credentialSessionId || credentialSessionId.trim() !== credentialSessionId)
+			throw new Error("Credential scope must be non-empty and have no surrounding whitespace");
 		credentialScopeId = credentialSessionId;
 
 		const scopeAlreadyLeased = authStorage.hasCredentialScopeLease(credentialSessionId);
@@ -2528,7 +2555,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		);
 		const existingBranch = logger.time("getSessionBranch", () => sessionManager.getBranch());
 		const hasExistingSession = existingBranch.length > 0;
-		const hasThinkingEntry = existingBranch.some(entry => entry.type === "thinking_level_change");
+		const hasThinkingEntry = hasEffectiveThinkingLevelChange(existingBranch);
 		const hasServiceTierEntry = existingBranch.some(entry => entry.type === "service_tier_change");
 
 		// Apply inherited model profile ownership marker to subagent sessions when a parent provides one.
@@ -2661,16 +2688,68 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				}
 			}
 		}
-		if (options.credentialSelector?.provider) {
-			applyCredentialSelector(
-				credentialSessionId,
-				options.credentialSelector.provider,
-				options.credentialSelector.selector,
-			);
-		} else if (startupPinSelectsOAuth && startupPinTarget) {
-			// An unqualified OAuth pin takes the explicit model's provider. Install it
-			// before any startup discovery below so no other account answers first.
-			applyCredentialSelector(credentialSessionId, startupPinTarget.provider, startupPinTarget.selector);
+		// Replay may have overwritten the explicit selection, including an unqualified
+		// pin whose provider comes from a concrete model. Restore it before discovery.
+		const pinProvider =
+			options.credentialSelector?.provider ??
+			options.model?.provider ??
+			(startupPinSelectsOAuth ? startupPinTarget?.provider : undefined);
+		if (options.credentialSelector && pinProvider)
+			applyCredentialSelector(credentialSessionId, pinProvider, options.credentialSelector.selector);
+		let deferredModelProviders: Set<string> | undefined;
+		if (options.embeddedModelSelectors && (!options.credentialSelector || pinProvider)) {
+			// A targetless cache reload must not renew every configured OAuth account.
+			const target = pinProvider ?? startupModelReference?.provider ?? preferredCredentialProvider;
+			const defaultSelector = normalizeModelSelectorValue(settings.getModelRole("default"))[0];
+			const defaultProvider = defaultSelector && parseModelString(defaultSelector)?.provider;
+			const startupProvider = target ?? defaultProvider;
+			if (
+				startupProvider &&
+				(target || authStorage.resolveEffectiveCredentialSelector(startupProvider, credentialSessionId))
+			) {
+				await modelRegistry.refreshProvider(startupProvider, "offline", credentialSessionId);
+			} else
+				await modelRegistry.refresh("offline", credentialSessionId, undefined, undefined, { refreshOAuth: false });
+			// An explicit OAuth pattern is resolved by the pinned-account path below.
+			// A literal selector must pass stored-cache admission, not trigger a fetch.
+			let selectors = options.embeddedModelSelectors;
+			if (options.credentialSelector && (options.model || options.modelPattern)) {
+				selectors = selectors.filter(selector => {
+					const provider = parseModelString(selector)?.provider.toLowerCase();
+					if (!provider || provider !== target?.toLowerCase()) return true;
+					// A cached startup model says nothing about other roles on that account.
+					// Keep the provider eligible for scoped lookup when a role is actually used.
+					deferredModelProviders ??= new Set();
+					deferredModelProviders.add(provider);
+					return false;
+				});
+			} else if (!options.model && options.modelPattern && startupModelReference) {
+				selectors = [options.modelPattern, ...selectors];
+			}
+			try {
+				// Configured roles and fallbacks still need their catalogs, but must not rotate unrelated tokens.
+				await refreshMissingQualifiedModelProviders(
+					selectors,
+					{
+						getAvailable: id => modelRegistry.getAvailable(id),
+						getRefreshableProviders: () => modelRegistry.getRefreshableProviders(),
+						refreshProvider: (provider, strategy, id) => {
+							if (provider.toLowerCase() === startupProvider?.toLowerCase()) {
+								return modelRegistry.refreshProvider(provider, strategy, id);
+							}
+							if (authStorage.hasOAuth(provider) || authStorage.hasSessionCredentialAuto(provider, id)) {
+								deferredModelProviders ??= new Set();
+								deferredModelProviders.add(provider.toLowerCase());
+							}
+							return modelRegistry.refreshProvider(provider, strategy, id, { refreshOAuth: false });
+						},
+					},
+					credentialSessionId,
+				);
+			} catch {
+				// Resolution below remains authoritative; never retry through a different account.
+				logger.debug("Workspace model discovery failed");
+			}
 		}
 		if (!options.modelRegistry && !attemptedStartupCacheAdmission) {
 			// Match the CLI's awaited startup discovery: the background refresh below
@@ -2691,7 +2770,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (
 			startupPinSelectsOAuth &&
 			startupPinTarget &&
-			startupRegistryMutationAuthorized &&
+			(startupRegistryMutationAuthorized || options.embeddedModelSelectors !== undefined) &&
 			!modelRegistry.find(startupPinTarget.provider, startupPinTarget.modelId, credentialSessionId)
 		) {
 			// The CLI skips its unscoped startup discovery under --credential so another
@@ -3734,24 +3813,53 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		// Recover only pre-compaction attachments on this leaf. Do not materialize old
 		// tool results, collect sibling IDs, or move a newer video into an earlier turn.
-		const attachedVideos = (message: AgentMessage) => {
-			if (message.role === "user") return message.videoReferences ?? [];
-			if (message.role === "fileMention") return message.files.flatMap(file => (file.video ? [file.video] : []));
-			return [];
-		};
-		const compactedVideos = (restorePreviews = false) => {
+		const compactedEntries = () => {
 			const branch = session.sessionManager.getActivePathEntriesCanonical();
 			const end = branch.findLastIndex(entry => entry.type === "compaction");
-			if (end < 0) return [];
-			return branch.slice(0, end).flatMap(entry => {
-				if (entry.type !== "message") return [];
-				const refs = attachedVideos(entry.message);
-				if (!restorePreviews || !refs.some(ref => typeof ref.codexPreview === "object")) return refs;
-				// Canonical entries reference external blobs. Resolve just this attachment,
-				// never the full branch or historical tool-result images.
-				const restored = session.sessionManager.getEntry(entry.id);
-				return restored?.type === "message" ? attachedVideos(restored.message) : [];
-			});
+			return end < 0 ? [] : branch.slice(0, end);
+		};
+		const compactedVideos = () =>
+			compactedEntries().flatMap(entry => (entry.type === "message" ? attachedVideos(entry.message) : []));
+
+		// Restore only missing compacted videos, newest-first and within the same replay window
+		// as Codex preview projection. Retained IDs are skipped before any external blob load;
+		// older previews outside the window keep video_id text so video_read can still resolve them.
+		const CODEX_COMPACTED_PREVIEW_OMITTED =
+			"Preview omitted from the replay window. Request a short interval with video_read.";
+		const missingCompactedVideos = (retained: Set<string>, replay: CodexVideoReplayWindow | undefined) => {
+			const missing: VideoReferenceContent[] = [];
+			const entries = compactedEntries();
+			if (replay) entries.reverse();
+			for (const entry of entries) {
+				if (entry.type !== "message") continue;
+				let restoredRefs: VideoReferenceContent[] | undefined;
+				for (const ref of attachedVideos(entry.message)) {
+					const preview = ref.codexPreview;
+					if ((preview !== undefined) !== !!replay || retained.has(ref.videoId)) continue;
+					retained.add(ref.videoId);
+					if (typeof preview !== "object") {
+						missing.push(ref);
+						continue;
+					}
+					if (replay?.canLoad(preview?.frames?.length)) {
+						if (!restoredRefs) {
+							const entryWithMedia = session.sessionManager.getEntry(entry.id);
+							restoredRefs = entryWithMedia?.type === "message" ? attachedVideos(entryWithMedia.message) : [];
+						}
+						const restored = restoredRefs.find(candidate => candidate.videoId === ref.videoId);
+						if (
+							restored?.codexPreview &&
+							typeof restored.codexPreview === "object" &&
+							replay.consume(restored.codexPreview.frames)
+						) {
+							missing.push(restored);
+							continue;
+						}
+					}
+					missing.push({ ...ref, codexPreview: CODEX_COMPACTED_PREVIEW_OMITTED });
+				}
+			}
+			return missing;
 		};
 
 		const hostedChildModelsPath =
@@ -4167,6 +4275,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			goalToolAllowedOps: options.goalToolAllowedOps,
 			discoverableToolAllowedNames: options.discoverableToolAllowedNames,
 			canReadAudio: () => session?.canReadAudio() === true,
+			canReadVideo: () => session?.canReadVideo() === true,
 			useCodexVideoFrames: () => modelSupportsCodexVideoFrames(session?.model),
 			getVideoMessages: () => {
 				if (
@@ -5979,7 +6088,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		// Resolve deferred --model pattern now that extension models are registered.
 		if (!model && options.modelPattern && !startupCredentialModelRejected) {
-			const availableModels = modelRegistry.getAll(credentialSessionId);
+			// A bare pattern inherits its credential pin's provider. Role catalogs remain available to other lookups.
+			const pinnedProvider = !startupModelReference ? startupPinTarget?.provider.toLowerCase() : undefined;
+			const catalog = modelRegistry.getAll(credentialSessionId);
+			const availableModels = pinnedProvider
+				? catalog.filter(candidate => candidate.provider.toLowerCase() === pinnedProvider)
+				: catalog;
 			const matchPreferences = {
 				usageOrder: settings.getStorage()?.getModelUsageOrder(),
 			};
@@ -6705,8 +6819,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// so that subagents launched in the same parallel batch can see each other in
 		// their initial `# IRC Peers` block (rendered inside `rebuildSystemPrompt`).
 		// The session reference is attached after construction below.
-		const registration = agentRegistry.register({
-			id: resolvedAgentId,
+		registration.register({
 			displayName: resolvedAgentDisplayName,
 			rosterLabel: resolvedAgentRosterLabel,
 			kind: isCanonicalSubSession ? "sub" : "main",
@@ -6715,11 +6828,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			sessionFile: sessionManager.getSessionFile() ?? null,
 			status: "running",
 		});
-		// Another startup can claim the same ID before attachment or teardown.
-		const ownsRegistration = () => agentRegistry.get(resolvedAgentId) === registration;
-		unregisterAgent = () => {
-			if (ownsRegistration()) agentRegistry.unregister(resolvedAgentId);
-		};
 
 		const { systemPrompt } = await logger.time(
 			"buildSystemPrompt",
@@ -6794,14 +6902,29 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					);
 					if (next?.role === "user" && summaryIndex >= 0) {
 						const retained = submittedVideoIds(history.items);
-						const codex = modelSupportsCodexVideoFrames(session.model);
-						for (const message of converted) {
-							if (message.role === "user")
-								for (const ref of message.videoReferences ?? []) retained.add(ref.videoId);
+						const replay = modelSupportsCodexVideoFrames(session.model)
+							? new CodexVideoReplayWindow()
+							: undefined;
+						// Newer live results and retained attachments take priority over compacted previews.
+						for (let i = converted.length - 1; i >= 0; i--) {
+							const message = converted[i];
+							for (const ref of attachedVideos(message)) {
+								retained.add(ref.videoId);
+								if (ref.codexPreview && typeof ref.codexPreview === "object")
+									replay?.consume(ref.codexPreview.frames);
+							}
+							if (message.role === "toolResult" && !message.isError && message.toolName === "video_read") {
+								const meta = message.providerMetadata;
+								if (
+									meta?.type === "video_read" &&
+									meta.codex &&
+									typeof meta.output !== "string" &&
+									meta.output.frames
+								)
+									replay?.consume(meta.output.frames);
+							}
 						}
-						const missing = compactedVideos(codex).filter(
-							ref => (ref.codexPreview !== undefined) === codex && !retained.has(ref.videoId),
-						);
+						const missing = missingCompactedVideos(retained, replay);
 						if (missing.length) next.videoReferences = [...(next.videoReferences ?? []), ...missing];
 					}
 				}
@@ -7473,6 +7596,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			},
 			skillsSettings: settings.getGroup("skills"),
 			modelRegistry,
+			deferredModelProviders,
 			taskDepth,
 			taskPool,
 			workflowGatePublication: isCanonicalSubSession ? "local" : "endpoint",
@@ -7549,7 +7673,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const cleanup = (async () => {
 					const failures: unknown[] = [];
 					try {
-						unregisterAgent?.();
+						registration.unregister();
 						releaseCredentialDisabledSubscription();
 						releaseLocalProtocolOverride();
 					} catch (error) {
@@ -7687,7 +7811,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				}
 			}
 		}
-		if (retainedRecoveryBindingsAfterLateRestore) session.markStartupRecoveryBindingsRequired();
+		// Only a successful saved-chain restore owns the startup model. An explicit model,
+		// useCurrentDefault, or a rejected selector must not inherit the transcript marker.
+		const restoredPreservedDefault =
+			persistedDefaultChain?.preserveGlobalProfile === true &&
+			!interruptedMaterialization &&
+			restoredSavedSelector !== undefined;
+		if (retainedRecoveryBindingsAfterLateRestore || restoredPreservedDefault) {
+			session.markStartupRecoveryBindingsRequired();
+		}
 		if (recoveredSessionDefault)
 			session.installRecoveredDefaultFallbackChain(
 				recoveredSessionDefault.entries,
@@ -7864,12 +7996,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			build: buildMcpNotificationBatchMessage,
 		});
 
-		// Attach the live session to the pre-registered ref so peers can route IRC
-		// messages here. Refresh sessionFile in case it was unavailable at pre-register
-		// time. The terminal cleanup registered on construction unregisters on teardown.
-		if (ownsRegistration()) {
-			agentRegistry.attachSession(resolvedAgentId, session, sessionManager.getSessionFile() ?? null);
-		}
+		// Attach only after startup recovery, and only to the original registration.
+		registration.attach(session, sessionManager.getSessionFile() ?? null);
 
 		if (model?.api === "openai-codex-responses") {
 			const codexModel = model;
@@ -8537,8 +8665,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				});
 			}
 			await attemptCleanup(() => startupPythonCleanup);
-		} else {
-			if (unregisterAgent) await attemptCleanup(unregisterAgent);
+		}
+		// Startup can fail before terminal cleanup is installed, even after construction.
+		await attemptCleanup(() => registration.unregister());
+		if (!hasSession) {
 			// Admission happens before session construction. Any later startup failure
 			// must release this manager's endpoint mapping; a failed restoration cannot
 			// prevent disposal of the owned manager or other startup resources.

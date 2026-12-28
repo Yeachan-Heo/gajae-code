@@ -1428,6 +1428,8 @@ type UsageRequestDescriptor = {
 	provider: Provider;
 	credential: UsageCredential;
 	baseUrl?: string;
+	/** Exact stored row this request was built for, when any. */
+	credentialId?: number;
 };
 
 // Broker polls and gateway checks may have no model URL. Pin the adapter's destination before refresh or fetch.
@@ -1877,10 +1879,21 @@ type ConfigApiKeyOwnerFork = {
 /** Tier names that denote a model family rather than a plan or quota tier. */
 const MODEL_FAMILY_TIERS: ReadonlySet<string> = new Set(["opus", "sonnet", "haiku"]);
 
-/** A recorded usage-limit backoff; `modelId` scopes it to one model or model family. */
+/** Why a stored credential was temporarily paused. */
+export type CredentialBackoffCause = "usage_limit" | "credential_rejection" | "auth_failure" | "refresh_failure";
+
+/** A recorded temporary backoff; `modelId` scopes it to one model or model family. */
 interface CredentialBackoffEntry {
 	untilMs: number;
 	modelId?: string;
+	cause: CredentialBackoffCause;
+}
+
+/** Public view of one row's live backoff for a requested model. */
+export interface CredentialBackoffStatus {
+	untilMs: number;
+	/** True only when every live block that applies is a recorded usage limit. */
+	usageLimit: boolean;
 }
 
 export class AuthStorage {
@@ -3273,6 +3286,29 @@ export class AuthStorage {
 	}
 
 	/**
+	 * Whether an enabled stored row satisfies selection constraints for `provider`
+	 * at `baseUrl` (origin match and known API-key usability), ignoring temporary
+	 * backoff. Does not resolve OAuth tokens or execute command-backed keys.
+	 */
+	isCredentialRowSelectable(provider: string, rowId: number, options?: { baseUrl?: string }): boolean {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const entry = this.#getStoredCredentials(storageProvider).find(candidate => candidate.id === rowId);
+		if (!entry) return false;
+
+		const inventory = this.#store.listCredentialInventory?.(storageProvider);
+		if (inventory) {
+			const row = inventory.find(candidate => candidate.id === rowId);
+			if (!row || row.disabled) return false;
+		}
+
+		if (!this.credentialMatchesProviderOrigin(storageProvider, entry.credential, options?.baseUrl)) return false;
+		if (entry.credential.type === "api_key") {
+			return this.#storedApiKeyUsability(storageProvider, entry.credential.key) !== false;
+		}
+		return true;
+	}
+
+	/**
 	 * Force a running session's OAuth credential for a provider to a specific
 	 * stored row, independent of quota/rate-limit state. Used for a mid-session
 	 * `/credential <selector>` switch that has nothing to do with exhaustion —
@@ -3927,11 +3963,11 @@ export class AuthStorage {
 	 * model applies to the whole credential. `modelId` is the requested model;
 	 * omitting it conservatively treats every live block, scoped or not, as applicable.
 	 */
-	#getCredentialBlockedUntil(providerKey: string, credentialIndex: number, modelId?: string): number | undefined {
+	#getLiveCredentialBackoffEntries(providerKey: string, credentialIndex: number): CredentialBackoffEntry[] {
 		const backoffMap = this.#credentialBackoff.get(providerKey);
-		if (!backoffMap) return undefined;
+		if (!backoffMap) return [];
 		const entries = backoffMap.get(credentialIndex);
-		if (!entries || entries.length === 0) return undefined;
+		if (!entries || entries.length === 0) return [];
 		const now = Date.now();
 		const live = entries.filter(entry => entry.untilMs > now);
 		if (live.length !== entries.length) {
@@ -3939,22 +3975,111 @@ export class AuthStorage {
 			else backoffMap.delete(credentialIndex);
 			if (backoffMap.size === 0) this.#credentialBackoff.delete(providerKey);
 		}
-		let blockedUntil: number | undefined;
+		return live;
+	}
+
+	/**
+	 * A recorded scope may name a model or a model-family tier, so match a tier
+	 * against the model id the same way limit scoping does. Without a requested
+	 * model, callers that check availability stay conservative, while success
+	 * clearing treats a scoped entry as unrelated to the unknown model.
+	 */
+	#backoffEntryMatchesModel(
+		entryModel: string | undefined,
+		modelId: string | undefined,
+		conservativeWithoutModel: boolean,
+	): boolean {
+		if (entryModel === undefined) return true;
 		const wanted = modelId?.trim().toLowerCase();
-		// A recorded scope may name a model or a model-family tier, so match a tier
-		// against the requested model id the same way limit scoping does.
-		const entryApplies = (entryModel: string): boolean => {
-			if (wanted === undefined) return true;
-			const scope = entryModel.toLowerCase();
-			if (scope === wanted) return true;
-			if (MODEL_FAMILY_TIERS.has(scope) && wanted.includes(scope)) return true;
-			return false;
-		};
-		for (const entry of live) {
-			if (entry.modelId !== undefined && !entryApplies(entry.modelId)) continue;
+		if (wanted === undefined) return conservativeWithoutModel;
+		const scope = entryModel.toLowerCase();
+		if (scope === wanted) return true;
+		return MODEL_FAMILY_TIERS.has(scope) && wanted.includes(scope);
+	}
+
+	#getApplicableCredentialBackoffs(
+		providerKey: string,
+		credentialIndex: number,
+		modelId?: string,
+	): CredentialBackoffEntry[] {
+		return this.#getLiveCredentialBackoffEntries(providerKey, credentialIndex).filter(entry =>
+			this.#backoffEntryMatchesModel(entry.modelId, modelId, true),
+		);
+	}
+
+	#getCredentialBlockedUntil(providerKey: string, credentialIndex: number, modelId?: string): number | undefined {
+		let blockedUntil: number | undefined;
+		for (const entry of this.#getApplicableCredentialBackoffs(providerKey, credentialIndex, modelId)) {
 			if (blockedUntil === undefined || entry.untilMs > blockedUntil) blockedUntil = entry.untilMs;
 		}
 		return blockedUntil;
+	}
+
+	/** Clears matching recorded blocks for one credential row. */
+	#clearCredentialBackoffEntries(
+		providerKey: string,
+		credentialIndex: number,
+		predicate: (entry: CredentialBackoffEntry) => boolean,
+	): void {
+		const backoffMap = this.#credentialBackoff.get(providerKey);
+		if (!backoffMap) return;
+		const entries = backoffMap.get(credentialIndex);
+		if (!entries) return;
+		const remaining = entries.filter(entry => !predicate(entry));
+		if (remaining.length > 0) backoffMap.set(credentialIndex, remaining);
+		else backoffMap.delete(credentialIndex);
+		if (backoffMap.size === 0) this.#credentialBackoff.delete(providerKey);
+	}
+
+	/**
+	 * Returns the live backoff for one stored row for the requested model, if any.
+	 * `usageLimit` is true only when every applicable recorded cause is a usage limit.
+	 */
+	getCredentialBackoff(provider: string, rowId: number, modelId?: string): CredentialBackoffStatus | undefined {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const entries = this.#getStoredCredentials(storageProvider);
+		const index = entries.findIndex(entry => entry.id === rowId);
+		const entry = index === -1 ? undefined : entries[index];
+		if (!entry) return undefined;
+		const live = this.#getApplicableCredentialBackoffs(
+			this.#getProviderTypeKey(storageProvider, entry.credential.type),
+			index,
+			modelId,
+		);
+		if (live.length === 0) return undefined;
+		let untilMs = 0;
+		for (const block of live) if (block.untilMs > untilMs) untilMs = block.untilMs;
+		return { untilMs, usageLimit: live.every(block => block.cause === "usage_limit") };
+	}
+
+	/** Whether a stored row has a live usage-limit block that applies to every model. */
+	hasWideUsageLimitBackoff(provider: string, rowId: number): boolean {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const entries = this.#getStoredCredentials(storageProvider);
+		const index = entries.findIndex(entry => entry.id === rowId);
+		const entry = index === -1 ? undefined : entries[index];
+		if (!entry) return false;
+		return this.#getLiveCredentialBackoffEntries(
+			this.#getProviderTypeKey(storageProvider, entry.credential.type),
+			index,
+		).some(block => block.modelId === undefined && block.cause === "usage_limit");
+	}
+
+	/**
+	 * Clears usage-limit backoff that a successful provider request disproves. A
+	 * model-scoped block for another model survives success on this model.
+	 */
+	recordRequestSuccess(provider: string, rowId: number, modelId?: string): void {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const entries = this.#getStoredCredentials(storageProvider);
+		const index = entries.findIndex(entry => entry.id === rowId);
+		const entry = index === -1 ? undefined : entries[index];
+		if (!entry) return;
+		this.#clearCredentialBackoffEntries(
+			this.#getProviderTypeKey(storageProvider, entry.credential.type),
+			index,
+			backoff => backoff.cause === "usage_limit" && this.#backoffEntryMatchesModel(backoff.modelId, modelId, false),
+		);
 	}
 
 	/** Checks if a credential is temporarily blocked due to usage limits. */
@@ -3968,13 +4093,17 @@ export class AuthStorage {
 		credentialIndex: number,
 		blockedUntilMs: number,
 		modelId?: string,
+		cause: CredentialBackoffCause = "usage_limit",
 	): void {
 		const scoped = modelId?.trim() || undefined;
 		const backoffMap = this.#credentialBackoff.get(providerKey) ?? new Map<number, CredentialBackoffEntry[]>();
 		const entries = backoffMap.get(credentialIndex) ?? [];
-		const existing = entries.find(entry => entry.modelId === scoped);
-		if (existing) existing.untilMs = Math.max(existing.untilMs, blockedUntilMs);
-		else entries.push({ untilMs: blockedUntilMs, modelId: scoped });
+		// Keep scopes and causes independent so clearing a usage-limit block never
+		// drops a live auth-failure or refresh-failure block for the same scope.
+		const existing = entries.find(entry => entry.modelId === scoped && entry.cause === cause);
+		if (existing) {
+			if (blockedUntilMs > existing.untilMs) existing.untilMs = blockedUntilMs;
+		} else entries.push({ untilMs: blockedUntilMs, modelId: scoped, cause });
 		backoffMap.set(credentialIndex, entries);
 		this.#credentialBackoff.set(providerKey, backoffMap);
 	}
@@ -4253,6 +4382,7 @@ export class AuthStorage {
 					baseUrl: options?.baseUrl,
 					timeoutMs: this.#usageRequestTimeoutMs,
 					signal: options?.signal,
+					credentialId: candidate.selection.id,
 				});
 				candidate.usageChecked = true;
 			}),
@@ -6041,16 +6171,22 @@ export class AuthStorage {
 		return `reports:${Bun.hash(snapshot).toString(16)}`;
 	}
 
-	#buildUsageRequest(provider: Provider, credential: UsageCredential, baseUrl?: string): UsageRequestDescriptor {
-		return { provider, credential, baseUrl };
+	#buildUsageRequest(
+		provider: Provider,
+		credential: UsageCredential,
+		baseUrl?: string,
+		credentialId?: number,
+	): UsageRequestDescriptor {
+		return { provider, credential, baseUrl, ...(credentialId === undefined ? {} : { credentialId }) };
 	}
 
 	#buildUsageRequestForOauth(
 		provider: Provider,
 		credential: OAuthCredential,
 		baseUrl?: string,
+		credentialId?: number,
 	): UsageRequestDescriptor {
-		return this.#buildUsageRequest(provider, this.#buildUsageCredential(credential), baseUrl);
+		return this.#buildUsageRequest(provider, this.#buildUsageCredential(credential), baseUrl, credentialId);
 	}
 
 	#buildRefreshableOauthCredential(credential: UsageCredential): OAuthCredential | null {
@@ -6115,6 +6251,206 @@ export class AuthStorage {
 			);
 		});
 		return match?.id;
+	}
+
+	/**
+	 * Affirmative evidence that a limit currently has quota available. Missing
+	 * amounts with `unknown` status (disabled buckets, reset-only windows) are
+	 * not evidence of recovery.
+	 */
+	#usageLimitShowsAvailableQuota(limit: UsageLimit): boolean {
+		if (limit.disabled === true) return false;
+		if (this.#isUsageLimitExhausted(limit)) return false;
+		if (limit.status === "ok" || limit.status === "warning") return true;
+		const amount = limit.amount;
+		if (amount.usedFraction !== undefined && Number.isFinite(amount.usedFraction) && amount.usedFraction < 1)
+			return true;
+		if (
+			amount.remainingFraction !== undefined &&
+			Number.isFinite(amount.remainingFraction) &&
+			amount.remainingFraction > 0
+		)
+			return true;
+		if (
+			amount.used !== undefined &&
+			amount.limit !== undefined &&
+			Number.isFinite(amount.used) &&
+			Number.isFinite(amount.limit) &&
+			amount.limit > 0 &&
+			amount.used < amount.limit
+		)
+			return true;
+		if (amount.remaining !== undefined && Number.isFinite(amount.remaining) && amount.remaining > 0) return true;
+		if (amount.unit === "percent" && amount.used !== undefined && Number.isFinite(amount.used) && amount.used < 100)
+			return true;
+		return false;
+	}
+
+	/**
+	 * A fresh usage report that affirmatively shows quota supersedes a stale
+	 * recorded usage-limit block for the scopes the report covers. Reports with
+	 * only unknown or disabled limits leave recorded blocks intact.
+	 */
+	#clearUsageLimitBackoffForUsageReport(
+		provider: Provider,
+		credential: UsageCredential,
+		report: UsageReport,
+		credentialId?: number,
+	): void {
+		if (report.limits.length === 0) return;
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const id = credentialId ?? this.#findStoredCredentialIdForUsageCredential(storageProvider, credential);
+		if (id === undefined) return;
+		const entries = this.#getStoredCredentials(storageProvider);
+		const index = entries.findIndex(entry => entry.id === id);
+		const stored = index === -1 ? undefined : entries[index];
+		if (!stored) return;
+		const providerKey = this.#getProviderTypeKey(storageProvider, stored.credential.type);
+		const wideLimits = report.limits.filter(limit => !this.#isModelScopedLimit(limit));
+		const hasWideExhausted = wideLimits.some(limit => this.#isUsageLimitExhausted(limit));
+		const reportShowsWideQuota =
+			!hasWideExhausted && wideLimits.some(limit => this.#usageLimitShowsAvailableQuota(limit));
+		this.#clearCredentialBackoffEntries(providerKey, index, entry => {
+			if (entry.cause !== "usage_limit") return false;
+			if (entry.modelId === undefined) return reportShowsWideQuota;
+			const applicableLimits = report.limits.filter(limit =>
+				this.#limitAppliesToModel(limit, entry.modelId, report.limits),
+			);
+			return (
+				!applicableLimits.some(limit => this.#isUsageLimitExhausted(limit)) &&
+				applicableLimits.some(limit => this.#usageLimitShowsAvailableQuota(limit))
+			);
+		});
+	}
+
+	#isFreshUsageReportForBackoffClearing(report: UsageReport, nowMs = Date.now()): boolean {
+		return Number.isFinite(report.fetchedAt) && report.fetchedAt + USAGE_REPORT_TTL_MS > nowMs;
+	}
+
+	#clearUsageLimitBackoffForStoreUsageReport(
+		provider: Provider,
+		credential: OAuthCredential,
+		report: UsageReport,
+		credentialId?: number,
+	): void {
+		if (!this.#isFreshUsageReportForBackoffClearing(report)) return;
+		this.#clearUsageLimitBackoffForUsageReport(
+			provider,
+			this.#buildUsageCredential(credential),
+			report,
+			credentialId,
+		);
+	}
+
+	#usageReportOrganizationMatchesStoredCredential(
+		report: UsageReport,
+		credential: OAuthCredential,
+		claimedOrganizationIds: ReadonlySet<string>,
+	): boolean {
+		const credentialOrganization = credential.organizationId?.trim().toLowerCase();
+		const reportOrganization = this.#getUsageReportMetadataValue(report, "orgId")?.trim().toLowerCase();
+		if (credentialOrganization) return reportOrganization === credentialOrganization;
+		return reportOrganization === undefined || !claimedOrganizationIds.has(reportOrganization);
+	}
+
+	#usageReportMatchesStoredCredentialIdentity(report: UsageReport, credential: OAuthCredential): boolean {
+		const organizationId = credential.organizationId?.trim().toLowerCase();
+		if (organizationId) {
+			const reportOrganization = this.#getUsageReportMetadataValue(report, "orgId")?.trim().toLowerCase();
+			if (reportOrganization && reportOrganization === organizationId) return true;
+		}
+		const accountId = credential.accountId?.trim().toLowerCase();
+		if (accountId) {
+			const metaAccount = (
+				this.#getUsageReportMetadataValue(report, "accountId") ??
+				this.#getUsageReportMetadataValue(report, "account_id")
+			)?.toLowerCase();
+			if (metaAccount && metaAccount === accountId) return true;
+			if (report.limits.some(limit => limit.scope.accountId?.trim().toLowerCase() === accountId)) return true;
+		}
+		const email = credential.email?.trim().toLowerCase();
+		if (email) {
+			const metaEmail = this.#getUsageReportMetadataValue(report, "email")?.toLowerCase();
+			if (metaEmail && metaEmail === email) return true;
+		}
+		const projectId = credential.projectId?.trim().toLowerCase();
+		if (projectId) {
+			const metaProject = (
+				this.#getUsageReportMetadataValue(report, "projectId") ??
+				this.#getUsageReportMetadataValue(report, "project_id")
+			)?.toLowerCase();
+			if (metaProject && metaProject === projectId) return true;
+			if (report.limits.some(limit => limit.scope.projectId?.trim().toLowerCase() === projectId)) return true;
+		}
+		return false;
+	}
+
+	#usageReportCarriesStoredIdentity(report: UsageReport): boolean {
+		for (const key of ["accountId", "account_id", "email", "projectId", "project_id", "orgId", "org_id"]) {
+			if (this.#getUsageReportMetadataValue(report, key) !== undefined) return true;
+		}
+		return report.limits.some(limit => Boolean(limit.scope.accountId || limit.scope.projectId || limit.scope.orgId));
+	}
+
+	#clearUsageLimitBackoffsForStoreUsageReports(provider: Provider | undefined, reports: UsageReport[] | null): void {
+		if (!reports || reports.length === 0) return;
+		const nowMs = Date.now();
+		const requestedProvider = provider ? resolveOAuthStorageProvider(provider) : undefined;
+		const reportsByProvider = new Map<string, UsageReport[]>();
+		for (const report of reports) {
+			if (!this.#isFreshUsageReportForBackoffClearing(report, nowMs)) continue;
+			const storageProvider = resolveOAuthStorageProvider(report.provider);
+			if (requestedProvider && storageProvider !== requestedProvider) continue;
+			const existing = reportsByProvider.get(storageProvider);
+			if (existing) existing.push(report);
+			else reportsByProvider.set(storageProvider, [report]);
+		}
+		for (const [storageProvider, providerReports] of reportsByProvider) {
+			const oauthEntries = this.#getStoredCredentials(storageProvider).filter(
+				(entry): entry is StoredCredential & { credential: OAuthCredential } => entry.credential.type === "oauth",
+			);
+			if (oauthEntries.length === 0) continue;
+			const claimedOrganizationIds = new Set<string>();
+			for (const entry of oauthEntries) {
+				const organizationId = entry.credential.organizationId?.trim().toLowerCase();
+				if (organizationId) claimedOrganizationIds.add(organizationId);
+			}
+			const rowsByReport = new Map<UsageReport, number[]>();
+			for (const entry of oauthEntries) {
+				const organizationScoped = providerReports.filter(report =>
+					this.#usageReportOrganizationMatchesStoredCredential(report, entry.credential, claimedOrganizationIds),
+				);
+				if (organizationScoped.length === 0) continue;
+				let matches = organizationScoped.filter(report =>
+					this.#usageReportMatchesStoredCredentialIdentity(report, entry.credential),
+				);
+				if (
+					matches.length === 0 &&
+					oauthEntries.length === 1 &&
+					organizationScoped.length === 1 &&
+					!this.#usageReportCarriesStoredIdentity(organizationScoped[0]!)
+				) {
+					matches = [organizationScoped[0]!];
+				}
+				if (matches.length !== 1) continue;
+				const report = matches[0]!;
+				const rowIds = rowsByReport.get(report);
+				if (rowIds) rowIds.push(entry.id);
+				else rowsByReport.set(report, [entry.id]);
+			}
+			for (const [report, rowIds] of rowsByReport) {
+				if (rowIds.length !== 1) continue;
+				const rowId = rowIds[0]!;
+				const entry = oauthEntries.find(candidate => candidate.id === rowId);
+				if (!entry) continue;
+				this.#clearUsageLimitBackoffForUsageReport(
+					storageProvider,
+					this.#buildUsageCredential(entry.credential),
+					report,
+					rowId,
+				);
+			}
+		}
 	}
 
 	#persistRefreshedUsageCredential(
@@ -6225,7 +6561,9 @@ export class AuthStorage {
 			typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
 				? AbortSignal.timeout(timeoutMs)
 				: undefined;
-		let params: UsageRequestDescriptor & { signal?: AbortSignal } = { ...request, signal: timeoutSignal };
+		const requestCredentialId = request.credentialId;
+		const { credentialId: _credentialId, ...providerRequest } = request;
+		let params: UsageFetchParams & { signal?: AbortSignal } = { ...providerRequest, signal: timeoutSignal };
 
 		if (
 			request.credential.type === "oauth" &&
@@ -6235,10 +6573,9 @@ export class AuthStorage {
 			const refreshableCredential = this.#buildRefreshableOauthCredential(request.credential);
 			if (refreshableCredential) {
 				try {
-					const refreshableCredentialId = this.#findStoredCredentialIdForUsageCredential(
-						request.provider,
-						request.credential,
-					);
+					const refreshableCredentialId =
+						requestCredentialId ??
+						this.#findStoredCredentialIdForUsageCredential(request.provider, request.credential);
 					const refreshed = await this.#refreshOAuthCredential(
 						request.provider,
 						refreshableCredential,
@@ -6270,10 +6607,17 @@ export class AuthStorage {
 		if (providerImpl.supports && !providerImpl.supports(params)) return null;
 
 		try {
-			const { report } = await this.#fetchUsageWithAuthRecovery(providerImpl, params, {
-				fetch: this.#usageFetch,
-				logger: logDetails ? this.#usageLogger : undefined,
-			});
+			const { report, credential } = await this.#fetchUsageWithAuthRecovery(
+				providerImpl,
+				params,
+				{
+					fetch: this.#usageFetch,
+					logger: logDetails ? this.#usageLogger : undefined,
+				},
+				requestCredentialId,
+			);
+			if (report)
+				this.#clearUsageLimitBackoffForUsageReport(request.provider, credential, report, requestCredentialId);
 			return report;
 		} catch (error) {
 			if (logDetails) {
@@ -6497,8 +6841,8 @@ export class AuthStorage {
 				const credential = entry.credential;
 				const request =
 					credential.type === "api_key"
-						? this.#buildUsageRequest(provider, { type: "api_key", apiKey: credential.key }, baseUrl)
-						: this.#buildUsageRequestForOauth(provider, credential, baseUrl);
+						? this.#buildUsageRequest(provider, { type: "api_key", apiKey: credential.key }, baseUrl, entry.id)
+						: this.#buildUsageRequestForOauth(provider, credential, baseUrl, entry.id);
 				if (providerImpl.supports && !providerImpl.supports(request)) continue;
 				if (
 					!pinUsageDestination(
@@ -6761,7 +7105,7 @@ export class AuthStorage {
 	async #getUsageReport(
 		provider: Provider,
 		credential: OAuthCredential,
-		options?: { baseUrl?: string; timeoutMs?: number; signal?: AbortSignal },
+		options?: { baseUrl?: string; timeoutMs?: number; signal?: AbortSignal; credentialId?: number },
 	): Promise<UsageReport | null> {
 		if (!this.credentialMatchesProviderOrigin(provider, credential, options?.baseUrl)) return null;
 		// Store-level hook (e.g. `RemoteAuthCredentialStore`) is authoritative
@@ -6771,14 +7115,18 @@ export class AuthStorage {
 		// Cache-only mode must precede the store hook: a remote store's hook
 		// fetches the broker's /v1/usage, which can probe upstream providers.
 		if (this.#usageProbeMode === "cache-only")
-			return this.#peekFreshUsageReport(provider, credential, options?.baseUrl);
+			return this.#peekFreshUsageReport(provider, credential, options?.baseUrl, options?.credentialId);
 		const storeHook = this.#store.getUsageReport?.bind(this.#store);
 		if (storeHook) {
-			return storeHook(provider, credential, options?.signal);
+			const report = await storeHook(provider, credential, options?.signal);
+			if (report) {
+				this.#clearUsageLimitBackoffForStoreUsageReport(provider, credential, report, options?.credentialId);
+			}
+			return report;
 		}
 		return raceUsageWithSignal(
 			this.#fetchUsageCached(
-				this.#buildUsageRequestForOauth(provider, credential, options?.baseUrl),
+				this.#buildUsageRequestForOauth(provider, credential, options?.baseUrl, options?.credentialId),
 				options?.timeoutMs ?? this.#usageRequestTimeoutMs,
 			),
 			options?.signal,
@@ -6790,10 +7138,16 @@ export class AuthStorage {
 	 * keep reports in their presentation cache rather than the local usage map,
 	 * so consult that first; accept only fresh entries either way.
 	 */
-	#peekFreshUsageReport(provider: Provider, credential: OAuthCredential, baseUrl?: string): UsageReport | null {
+	#peekFreshUsageReport(
+		provider: Provider,
+		credential: OAuthCredential,
+		baseUrl?: string,
+		storedCredentialId?: number,
+	): UsageReport | null {
 		const now = Date.now();
-		const request = this.#buildUsageRequestForOauth(provider, credential, baseUrl);
-		const credentialId = this.#findStoredCredentialIdForUsageCredential(provider, request.credential);
+		const request = this.#buildUsageRequestForOauth(provider, credential, baseUrl, storedCredentialId);
+		const credentialId =
+			storedCredentialId ?? this.#findStoredCredentialIdForUsageCredential(provider, request.credential);
 		if (credentialId !== undefined) {
 			const storageProvider = resolveOAuthStorageProvider(provider);
 			const presentation = this.#store.peekCachedUsagePresentation?.(storageProvider, credentialId);
@@ -6824,7 +7178,9 @@ export class AuthStorage {
 			? (this.#fetchUsageReportsForProviderOverride ?? this.#store.fetchUsageReportsForProvider?.bind(this.#store))
 			: undefined;
 		if (scopedStoreFetch && options?.provider) {
-			return raceUsageWithSignal(scopedStoreFetch(options.provider), options.signal);
+			const reports = await raceUsageWithSignal(scopedStoreFetch(options.provider), options.signal);
+			this.#clearUsageLimitBackoffsForStoreUsageReports(options.provider, reports);
+			return reports;
 		}
 		if (options?.provider && (this.#fetchUsageReportsOverride || this.#store.fetchUsageReports)) {
 			throw new Error("Provider-scoped usage fetch is unavailable");
@@ -6847,7 +7203,9 @@ export class AuthStorage {
 				});
 				this.#usageReportsInFlight.set(OVERRIDE_KEY, shared);
 			}
-			return raceUsageWithSignal(shared, options?.signal);
+			const reports = await raceUsageWithSignal(shared, options?.signal);
+			this.#clearUsageLimitBackoffsForStoreUsageReports(undefined, reports);
+			return reports;
 		}
 		if (!this.#usageProviderResolver) return null;
 
@@ -7323,6 +7681,7 @@ export class AuthStorage {
 					base.reason = "usage probe returned no data for this credential";
 				} else {
 					base.ok = true;
+					this.#clearUsageLimitBackoffForUsageReport(row.provider as Provider, credential, report, row.id);
 					const accountId = this.#getUsageReportMetadataValue(report, "accountId");
 					const email = this.#getUsageReportMetadataValue(report, "email");
 					if (accountId) base.accountId = accountId;
@@ -7383,6 +7742,8 @@ export class AuthStorage {
 			rowId?: number;
 			/** Scope the block to one model; other models keep using the credential. */
 			modelId?: string;
+			/** Recorded cause; defaults to a usage limit. */
+			cause?: CredentialBackoffCause;
 		},
 	): Promise<UsageLimitMarkResult> {
 		provider = resolveOAuthStorageProvider(provider);
@@ -7409,7 +7770,10 @@ export class AuthStorage {
 		let scopedBlocks: Array<{ modelId: string; untilMs: number }> = [];
 		let reportHasWideLimit = false;
 		if (initial.credential.type === "oauth" && this.#rankingStrategyResolver?.(provider)) {
-			const report = await this.#getUsageReport(provider, initial.credential, options);
+			const report = await this.#getUsageReport(provider, initial.credential, {
+				...options,
+				credentialId: initial.id,
+			});
 			if (report) {
 				const targets = this.#exhaustedLimitBlockTargets(report, Date.now(), blockedUntil);
 				if (targets.wideUntil !== undefined) {
@@ -7456,12 +7820,14 @@ export class AuthStorage {
 		// limits are model-scoped must not; those scopes carry the backoff instead.
 		// Without report evidence the caller's retry-after applies to its model.
 		if (reportHasWideLimit) {
-			this.#markCredentialBlocked(providerKey, targetIndex, blockedUntil);
+			// The wide block came from the report's exhausted limit, not the caller's
+			// trigger, so a later fresh report showing quota may clear it.
+			this.#markCredentialBlocked(providerKey, targetIndex, blockedUntil, undefined, "usage_limit");
 		} else if (scopedBlocks.length === 0) {
-			this.#markCredentialBlocked(providerKey, targetIndex, blockedUntil, options?.modelId);
+			this.#markCredentialBlocked(providerKey, targetIndex, blockedUntil, options?.modelId, options?.cause);
 		}
 		for (const scoped of scopedBlocks) {
-			this.#markCredentialBlocked(providerKey, targetIndex, scoped.untilMs, scoped.modelId);
+			this.#markCredentialBlocked(providerKey, targetIndex, scoped.untilMs, scoped.modelId, "usage_limit");
 		}
 		return {
 			state: "marked",
@@ -7509,7 +7875,7 @@ export class AuthStorage {
 	async markUsageLimitReachedMatching(
 		provider: string,
 		apiKey: string,
-		options?: { retryAfterMs?: number; modelId?: string },
+		options?: { retryAfterMs?: number; modelId?: string; cause?: CredentialBackoffCause },
 	): Promise<boolean> {
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		const stored = this.#getStoredCredentials(storageProvider);
@@ -7521,6 +7887,7 @@ export class AuthStorage {
 					index,
 					Date.now() + (options?.retryAfterMs ?? AuthStorage.#defaultBackoffMs),
 					options?.modelId,
+					options?.cause,
 				);
 				return true;
 			}
@@ -7639,6 +8006,7 @@ export class AuthStorage {
 				const usage = await this.#getUsageReport(args.provider, selection.credential, {
 					baseUrl: args.options?.baseUrl,
 					timeoutMs: this.#usageRequestTimeoutMs,
+					credentialId: selection.id,
 				});
 				return { selection, usage, usageChecked: true, blockedUntil: undefined as number | undefined };
 			}),
@@ -8390,6 +8758,7 @@ export class AuthStorage {
 				usage = await this.#getUsageReport(provider, selection.credential, {
 					...options,
 					timeoutMs: this.#usageRequestTimeoutMs,
+					credentialId: selection.id,
 				});
 				usageChecked = true;
 			}
@@ -8490,6 +8859,7 @@ export class AuthStorage {
 					usage = await this.#getUsageReport(provider, updated, {
 						...options,
 						timeoutMs: this.#usageRequestTimeoutMs,
+						credentialId: selection.id,
 					});
 					usageChecked = true;
 				}
@@ -8642,7 +9012,13 @@ export class AuthStorage {
 					}
 					// Keep other sessions in this process off the revoked credential until a
 					// later disable succeeds.
-					this.#markCredentialBlocked(providerKey, selection.index, Date.now() + 5 * 60 * 1000);
+					this.#markCredentialBlocked(
+						providerKey,
+						selection.index,
+						Date.now() + 5 * 60 * 1000,
+						undefined,
+						"auth_failure",
+					);
 					throw error;
 				}
 				if (sessionSelector && sessionId) {
@@ -8709,7 +9085,13 @@ export class AuthStorage {
 									credentialId: attemptedCredentialId,
 									error: String(disableError),
 								});
-								this.#markCredentialBlocked(providerKey, selection.index, Date.now() + 5 * 60 * 1000);
+								this.#markCredentialBlocked(
+									providerKey,
+									selection.index,
+									Date.now() + 5 * 60 * 1000,
+									undefined,
+									"auth_failure",
+								);
 								throw error;
 							}
 						}
@@ -8730,7 +9112,13 @@ export class AuthStorage {
 				}
 			} else {
 				// Block temporarily for transient failures (5 minutes)
-				this.#markCredentialBlocked(providerKey, selection.index, Date.now() + 5 * 60 * 1000);
+				this.#markCredentialBlocked(
+					providerKey,
+					selection.index,
+					Date.now() + 5 * 60 * 1000,
+					undefined,
+					"refresh_failure",
+				);
 			}
 		}
 		if (this.#getCredentialSelector(provider, options, sessionId)) {
@@ -9285,6 +9673,8 @@ export class AuthStorage {
 			this.#getProviderTypeKey(storageProvider, matched.type),
 			matched.index,
 			Date.now() + AuthStorage.#defaultBackoffMs,
+			undefined,
+			"auth_failure",
 		);
 
 		const markSuspect = this.#store.markCredentialSuspect?.bind(this.#store);

@@ -1648,6 +1648,33 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("flatkey-ai")?.id).toBe("flatkey");
 	});
 
+	it("adds Voight with automatic discovery and no pinned model IDs", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({
+			preset: "voight",
+			modelsPath,
+			probeDiscovery: async () => {
+				throw new Error("preset adds must not probe live endpoints");
+			},
+		});
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as { providers?: Record<string, unknown> };
+
+		expect(result.providerId).toBe("voight");
+		expect(result.presetName).toBe("Voight");
+		expect(result.modelIds).toEqual([]);
+		expect(result.credentialSource).toBe("env");
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(parsed.providers?.voight).toEqual({
+			baseUrl: "https://gateway.voight.xyz/v1",
+			api: "openai-completions",
+			auth: "apiKey",
+			apiKeyEnv: "VOIGHT_API_KEY",
+			discovery: { type: "openai-models-list" },
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+		});
+		expect(findProviderPreset("voight-xyz")?.id).toBe("voight");
+	});
+
 	it("adds GMI Cloud with automatic discovery and no pinned model IDs", async () => {
 		const modelsPath = await tempModelsPath();
 		const result = await addApiCompatibleProvider({

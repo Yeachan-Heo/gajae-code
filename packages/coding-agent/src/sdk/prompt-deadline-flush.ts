@@ -89,23 +89,65 @@ function wipCommitMessage(branch: string | undefined): string {
 /** Porcelain v1 XY codes for a path with unresolved merge stages. */
 const UNMERGED_STATUS_CODES = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
 
-const AUTOSAVE_PATHS = [":(top)**", ":(top,exclude).gjc/agents/**", ":(top,exclude).gjc/skills/**"] as const;
+const LOCAL_DEFINITIONS = new Set([".gjc/agents/", ".gjc/skills/"]);
 
-function autosavePaths(worktreeRoot: string, agentDir: string | undefined): readonly string[] {
-	if (!agentDir) return AUTOSAVE_PATHS;
-	const sdkDir = path.resolve(agentDir, "sdk");
-	const relativeSdkDir = path.relative(path.resolve(worktreeRoot), sdkDir);
-	if (
-		!relativeSdkDir ||
-		relativeSdkDir === ".." ||
-		relativeSdkDir.startsWith(`..${path.sep}`) ||
-		path.isAbsolute(relativeSdkDir)
-	)
-		return AUTOSAVE_PATHS;
-	// Git pathspecs always use `/`. Literal mode avoids interpreting special
-	// characters in an agent directory's name as pathspec patterns.
-	const pathspec = relativeSdkDir.split(path.sep).join("/");
-	return [...AUTOSAVE_PATHS, `:(top,exclude,literal)${pathspec}`];
+function autosaveExclusions(worktreeRoot: string, cwd: string, agentDir: string | undefined): string[] {
+	// The bus publishes endpoints and reconciliation receipts under the session cwd,
+	// separately from the broker's agent directory. Their atomic renames can race
+	// Git between directory enumeration and staging, aborting the entire autosave.
+	const state = path.resolve(cwd, ".gjc", "state");
+	const runtimeDirs = [
+		path.join(state, "sdk"),
+		path.join(state, "chat", "sdk"),
+		path.join(state, ".sdk-reconciliation"),
+	];
+	if (agentDir) runtimeDirs.push(path.resolve(agentDir, "sdk"));
+	const paths = [...LOCAL_DEFINITIONS];
+	for (const dir of runtimeDirs) {
+		const relative = path.relative(worktreeRoot, dir);
+		if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
+		// A trailing slash leaves a same-named ordinary file eligible for staging.
+		paths.push(`${relative.split(path.sep).join("/")}/`);
+	}
+	return paths;
+}
+
+// Git rejects pathspecs below a link. An in-tree SDK alias is ambiguous:
+// following it could hide project edits, while ignoring it could commit live
+// state. Refuse the entire autosave with a warning rather than a partial WIP.
+async function stagingExclusions(root: string, excluded: readonly string[]): Promise<string[]> {
+	const realRoot = await fsp.realpath(root);
+	const paths = new Set<string>();
+	directory: for (const dir of excluded) {
+		let physical = realRoot;
+		for (const segment of dir.slice(0, -1).split("/")) {
+			physical = path.join(physical, segment);
+			let link = false;
+			try {
+				link = (await fsp.lstat(physical)).isSymbolicLink();
+				// Only SDK state follows links for exclusion. A linked definition
+				// tree (e.g. .agents/skills) is shared project work, not runtime data.
+				if (link && LOCAL_DEFINITIONS.has(dir)) continue directory;
+				if (link) physical = await fsp.realpath(physical);
+			} catch (error) {
+				if (!(error instanceof Error && "code" in error)) throw error;
+				// A dangling link has no traversable target. Git can still stage
+				// the link itself, but refuses a pathspec beneath it.
+				if (link && ["ENOENT", "ENOTDIR", "ELOOP"].includes(String(error.code))) continue directory;
+				if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+			}
+		}
+		const relative = path.relative(realRoot, physical);
+		if (!relative) throw new Error("Cannot isolate runtime state at the worktree root");
+		if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
+		if (`${relative.split(path.sep).join("/")}/` !== dir) {
+			throw new Error(
+				"SDK runtime link points inside the worktree; cannot separate session state from project edits",
+			);
+		}
+		paths.add(dir);
+	}
+	return [...paths];
 }
 
 type IndexSnapshot = Uint8Array | undefined;
@@ -278,7 +320,13 @@ export async function flushWorktreeOnPromptDeadline(
 			);
 			return undefined;
 		}
-		const paths = autosavePaths(worktreeRoot, agentDir);
+		// The session may have entered its directory through a link inside the worktree.
+		// Git only knows the physical path, so derive the runtime exclusions from that.
+		const [realRoot, realCwd] = await Promise.all([fsp.realpath(worktreeRoot), fsp.realpath(cwd)]);
+		const sessionDir = path.resolve(worktreeRoot, path.relative(realRoot, realCwd));
+		const excluded = autosaveExclusions(worktreeRoot, sessionDir, agentDir);
+		const staging = await stagingExclusions(worktreeRoot, excluded);
+		const paths = [":(top)**", ...staging.map(dir => `:(top,exclude,literal)${dir}`)];
 		const statusText = await git.status(worktreeRoot, { pathspecs: paths, porcelainV1: true, signal: bound });
 		const summary = git.status.parse(statusText);
 		if (summary.staged + summary.unstaged + summary.untracked === 0) return undefined;
@@ -301,6 +349,21 @@ export async function flushWorktreeOnPromptDeadline(
 		const headSha = await git.head.sha(worktreeRoot, bound);
 		const indexPath = path.join(repository.gitDir, "index");
 		const indexSnapshot = await snapshotIndex(indexPath);
+		// The filtered status cannot see staged changes or conflicts in excluded
+		// directories. Adopting the complete scratch tree would erase those entries.
+		// Check after the snapshot so later changes trip the existing byte fence.
+		if (
+			await git.diff.has(worktreeRoot, {
+				cached: true,
+				includeSubmoduleChanges: true,
+				includeIntentToAdd: true,
+				files: excluded.map(dir => `:(top,literal)${dir}`),
+				signal: bound,
+			})
+		) {
+			logger.warn("sdk: prompt deadline worktree autosave skipped; excluded paths have pending index changes.");
+			return undefined;
+		}
 		// The ref adoption targets. On a detached HEAD that is HEAD itself;
 		// otherwise the branch ref, so the swap cannot be confused by a checkout.
 		const refName = headState?.kind === "ref" ? headState.ref : "HEAD";

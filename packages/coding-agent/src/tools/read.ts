@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
-import type * as fs from "node:fs/promises";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
-import type { ImageContent, TextContent } from "@gajae-code/ai/core";
+import type { ImageContent, TextContent, VideoMetadataWireOutput, VideoReadMediaWireOutput } from "@gajae-code/ai/core";
+import { getVideoMediaBudget, VIDEO_LIMIT_DIAGNOSTIC } from "@gajae-code/ai/video-limits";
 import type { SummaryResult } from "@gajae-code/natives";
 import type { Component } from "@gajae-code/tui";
 import { Text } from "@gajae-code/tui";
@@ -41,9 +42,12 @@ import { fileHyperlink, renderCodeCell, renderMarkdownCell, renderStatusLine, tr
 import { CachedOutputBlock } from "../tui/output-block";
 import { audioMimeType, createAudioReference, isAudioOnlyWebm, prepareAudio } from "../utils/audio";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
+import { isCanonicalWindowsPathWithin } from "../utils/file-mentions";
 import { MAX_IMAGE_INPUT_BYTES } from "../utils/image-limits";
 import { ImageInputTooLargeError, loadImageInput } from "../utils/image-loading";
 import { convertBufferWithMarkit, convertFileWithMarkit } from "../utils/markit";
+import { createVideoReference, videoMimeType } from "../utils/video";
+import { probeVideoReadMetadata, readVideoSelection, type VideoSelection, withVideoPreview } from "../utils/video-read";
 import { buildDirectoryTree, type DirectoryTree } from "../workspace-tree";
 import { type ArchiveReader, openArchive, parseArchivePathCandidates } from "./archive-reader";
 import { confinedDirectoryTree, confinedGlob } from "./confine-walk";
@@ -1341,20 +1345,30 @@ function parseAudioClipRange(selector: string): AudioMediaRange | null {
 	return { startSeconds: start, endSeconds: end };
 }
 
-function audioPathMimeForRead(filePath: string): string | undefined {
-	const mime = audioMimeType(filePath);
-	if (mime !== undefined) return mime;
-	return path.extname(filePath).toLowerCase() === ".webm" ? "audio/webm" : undefined;
+function parseVideoSelection(sel: string): VideoSelection {
+	const frame = /^(?:f|frame)?(\d+)$/i.exec(sel.trim());
+	if (frame && Number.isSafeInteger(Number(frame[1]))) return { frame: Number(frame[1]) };
+	const seconds = parseAudioClipTimestamp(sel);
+	if (seconds !== null && Number.isFinite(seconds)) return { seconds };
+	const range = parseAudioClipRange(sel);
+	if (range) return range;
+	throw new ToolError(
+		"Invalid video selector. Use :0 for a frame, :5s or :0:05 for a time, or :0-10 for an interval.",
+	);
 }
 
-/** Split a trailing audio clip selector, including colon/unit timestamps that splitPathAndSel leaves literal. */
-function splitAudioReadTarget(rawPath: string): { path: string; sel?: string } | null {
-	if (audioPathMimeForRead(rawPath) !== undefined) return { path: rawPath };
-	for (let index = rawPath.lastIndexOf(":"); index > 0; index = rawPath.lastIndexOf(":", index - 1)) {
+/** Media selectors include zero and embedded colons. Never reinterpret a directory component as a selector. */
+function splitMediaReadTarget(rawPath: string): { path: string; sel?: string } | null {
+	if (videoMimeType(rawPath) || audioMimeType(rawPath)) return { path: rawPath };
+	const lastSeparator = Math.max(rawPath.lastIndexOf("/"), rawPath.lastIndexOf("\\"));
+	for (
+		let index = rawPath.lastIndexOf(":");
+		index > Math.max(0, lastSeparator);
+		index = rawPath.lastIndexOf(":", index - 1)
+	) {
 		const base = rawPath.slice(0, index);
-		if (audioPathMimeForRead(base) === undefined) continue;
 		const sel = rawPath.slice(index + 1);
-		if (parseAudioClipRange(sel) !== null) return { path: base, sel };
+		if (videoMimeType(base) || (audioMimeType(base) && parseAudioClipRange(sel))) return { path: base, sel };
 	}
 	return null;
 }
@@ -2688,6 +2702,72 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		};
 	}
 
+	async #readVideoFile(
+		absolutePath: string,
+		selector: string | undefined,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<ReadToolDetails>> {
+		const selection = selector === undefined ? undefined : parseVideoSelection(selector);
+		const cwd = this.session.cwd;
+		const codex = this.session.useCodexVideoFrames?.() === true;
+		const permitted = () =>
+			this.session.canReadVideo?.() === true &&
+			!this.session.settings.get("images.blockImages") &&
+			getActiveWorkspaceConfinement() === undefined &&
+			this.session.filesystemRoot === undefined &&
+			this.session.cwd === cwd &&
+			(this.session.useCodexVideoFrames?.() === true) === codex;
+		const unavailable = (reason: string) =>
+			toolResult<ReadToolDetails>({}).text(`(video not attached: ${reason})`).done();
+		if (!permitted()) return unavailable("Video input is unavailable for this request.");
+		const reference = await createVideoReference(absolutePath);
+		const root = await fs.realpath(cwd).catch(() => undefined);
+		if (
+			!reference ||
+			!root ||
+			!(process.platform === "win32"
+				? isCanonicalWindowsPathWithin(root, reference.sourcePath)
+				: reference.sourcePath.startsWith(root.endsWith(path.sep) ? root : root + path.sep))
+		) {
+			return unavailable("Use an exact video path inside this workspace.");
+		}
+		throwIfAborted(signal);
+		let metadata: VideoMetadataWireOutput;
+		let frames: NonNullable<VideoReadMediaWireOutput["frames"]> | undefined;
+		if (selection || codex) {
+			const budget = getVideoMediaBudget(
+				this.session.getVideoMessages?.() ?? [],
+				"video-read",
+				codex ? "codex" : "native",
+			);
+			const result = await readVideoSelection(reference, selection, {
+				signal,
+				remainingInlineBytes: budget.remainingInlineBytes,
+			});
+			throwIfAborted(signal);
+			if (typeof result === "string") return unavailable(result);
+			if (!budget.consumeRead(result)) return unavailable(VIDEO_LIMIT_DIAGNOSTIC);
+			({ metadata, frames } = result);
+		} else {
+			const result = await probeVideoReadMetadata(reference, signal);
+			throwIfAborted(signal);
+			if (typeof result === "string") return unavailable(result);
+			metadata = result;
+		}
+		if (!permitted()) return unavailable("Video input is unavailable for this request.");
+		const output =
+			codex && frames
+				? { reference: withVideoPreview(reference, metadata, frames) }
+				: { reference, ...(frames ? { frames } : {}) };
+		const details = { contentType: reference.mimeType };
+		const timestamps = frames?.map(frame => formatAudioClipSeconds(frame.timestamp_seconds)).join(", ");
+		const summary = `Video: video_id=${reference.videoId}, ${metadata.width}x${metadata.height}, ${formatAudioClipSeconds(metadata.duration_seconds)}, ${metadata.has_audio ? "has audio" : "no audio"}${timestamps ? `; sampled at ${timestamps}` : ""}.`;
+		return {
+			...toolResult<ReadToolDetails>(details).text(summary).done(),
+			providerMetadata: { type: "video_file", execution: "client", output },
+		};
+	}
+
 	async #readAudioFile(
 		absolutePath: string,
 		fileSize: number,
@@ -2891,11 +2971,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			return this.#readSqlite(sqlitePath, signal, params.truncation);
 		}
 
-		const audioTarget = splitAudioReadTarget(readPath);
-		const localTarget = audioTarget ?? splitPathAndSel(readPath);
+		const mediaTarget = splitMediaReadTarget(readPath);
+		const localTarget = mediaTarget ?? splitPathAndSel(readPath);
 		const localReadPath = localTarget.path;
-		// Audio starts at zero seconds, whereas text selectors are one-based.
-		const parsed = parseSel(audioTarget ? undefined : localTarget.sel);
+		const parsed = parseSel(mediaTarget ? undefined : localTarget.sel);
 
 		await assertLocalOnlyReadPathsResolved([localReadPath], this.session.cwd, !urlReadsDisabled);
 		let absolutePath = resolveReadPath(localReadPath, this.session.cwd);
@@ -2910,6 +2989,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			isDirectory = stat.isDirectory;
 		} catch (error) {
 			if (isNotFoundError(error)) {
+				// A suffix match or bridge is not authority to attach a different local video.
+				if (videoMimeType(localReadPath)) throw new ToolError("Video not found. Use an exact workspace path.");
 				const bridged = await this.#readMissingPathThroughBridge(
 					absolutePath,
 					parsed,
@@ -2993,7 +3074,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			throwIfAborted(signal);
 		}
 		// A confined WebM must not be reopened by a media probe; summarize it without sending media.
-		if (audioFileMime !== undefined || audioOnlyWebm || (isWebmPath && !canReopenForAudio)) {
+		if (
+			audioFileMime !== undefined ||
+			audioOnlyWebm ||
+			(isWebmPath && !canReopenForAudio && !this.session.canReadVideo?.())
+		) {
 			return this.#readAudioFile(
 				absolutePath,
 				fileSize,
@@ -3003,6 +3088,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				audioOnlyWebm,
 				signal,
 			);
+		}
+
+		if (videoMimeType(absolutePath)) {
+			return this.#readVideoFile(absolutePath, localTarget.sel, signal);
 		}
 
 		if (parsed.kind === "conflicts") {
@@ -3667,13 +3756,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		// Do not expose the session's writable manager to protocol handlers.
 		let managedArtifactReader: ResolveContext["managedArtifactReader"];
 		let snapshotRoot: string | null = null;
+		let assertPlainManager: (() => void) | undefined;
+		let validateDelivery: (() => void) | undefined;
 		if (scheme === "artifact" && this.session.getArtifactManager) {
 			const manager = this.session.getArtifactManager();
 			if (!manager) {
 				snapshotRoot = this.session.getSnapshotArtifactsDir?.() ?? null;
 				if (!snapshotRoot || this.session.getArtifactsDir?.() !== snapshotRoot)
 					throw new ToolError("Session artifact read is not authorized");
-			} else if (manager.getManagedStore()) {
+			} else if (manager.getManagedStore() || manager.getAttemptId() !== undefined) {
 				managedArtifactReader = {
 					root: manager.dir,
 					capture: manager.captureManagedRead.bind(manager),
@@ -3685,6 +3776,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							throw new ToolError("Session artifact read is not authorized");
 					},
 				};
+			} else {
+				assertPlainManager = () => {
+					if (
+						this.session.getArtifactManager?.() !== manager ||
+						this.session.isArtifactManagerAuthorized?.(manager) === false
+					)
+						throw new ToolError("Session artifact read is not authorized");
+				};
+				assertPlainManager();
 			}
 		}
 		const context: ResolveContext = {
@@ -3692,6 +3792,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			getArtifactsDir: () => snapshotRoot ?? this.session.getArtifactsDir?.() ?? null,
 			getAuthorizedArtifactsDirs: () => (snapshotRoot ? [] : (this.session.getAuthorizedArtifactsDirs?.() ?? [])),
 			...(managedArtifactReader && { managedArtifactReader }),
+			...(scheme === "artifact" && {
+				bindArtifactDelivery: (check: () => void) => {
+					validateDelivery = check;
+				},
+			}),
 			settings: this.session.settings,
 			signal,
 			mcpManager: this.session.getMcpManager?.(),
@@ -3709,7 +3814,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			if (!authorizedArtifactsDirsFromContext(context).includes(path.resolve(managedArtifactReader.root)))
 				throw new ToolError("Session artifact read is not authorized");
 			managedArtifactReader.assertAuthorized();
+		} else if (scheme === "artifact") {
+			assertPlainManager?.();
+			if (
+				!resource.sourcePath ||
+				!authorizedArtifactsDirsFromContext(context).includes(path.dirname(path.resolve(resource.sourcePath)))
+			)
+				throw new ToolError("Session artifact read is not authorized");
 		}
+		validateDelivery?.();
 		const details: ReadToolDetails = { resolvedPath: resource.sourcePath, contentType: resource.contentType };
 		// issue:// and pr:// are remote third-party text. SSH artifacts are marked
 		// by their protocol handler and wrapped after selection/truncation below.
