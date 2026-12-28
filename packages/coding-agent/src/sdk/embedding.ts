@@ -1,7 +1,8 @@
+import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
-import { pathIdentityKey } from "@gajae-code/utils";
+import { isRecord, pathIdentityKey } from "@gajae-code/utils";
 import { releaseSettingsScope } from "../capability";
 import { createRegistrySelectorIndex, ModelRegistry, registrySelectorResolvesToModel } from "../config/model-registry";
 import { normalizeModelSelectorValue } from "../config/model-selector-value";
@@ -10,15 +11,15 @@ import { loadSlashCommands } from "../extensibility/slash-commands";
 import { initializeLocalRoot } from "../internal-urls";
 import { type InitializeExtensionsOptions, initializeExtensions } from "../modes/runtime-init";
 import { AgentRegistry } from "../registry/agent-registry";
-import { ManagedCommittedMutationError } from "../session/internal/managed-session-storage";
+import { hasStrictSessionSchema } from "../session/internal/bounded-transcript";
 import { type PrimaryControlSurface, setPrimaryControlSurface } from "../session/primary-control-surface";
 import {
 	buildSessionContext,
 	type FileEntry,
 	type ForkPublication,
 	migrateSessionEntries,
-	parseSessionEntries,
 	RESUME_TRANSCRIPT_MAX_BYTES,
+	type RestartSeedProjectionPolicy,
 	type SessionEntry,
 	SessionManager,
 } from "../session/session-manager";
@@ -33,6 +34,7 @@ import {
 	type SdkRevisionResult,
 } from "./revision-controls";
 import { type CreateAgentSessionOptions, type CreateAgentSessionResult, createAgentSession } from "./session";
+import { parseStoredSessionEntriesStrict } from "./session-readonly/format";
 
 export interface EmbeddedAgentSessionOptions
 	extends Omit<CreateAgentSessionOptions, "sessionManager" | "settings" | "modelRegistry" | "agentRegistry"> {
@@ -462,6 +464,8 @@ function sameStamp(left: TranscriptStamp, right: TranscriptStamp): boolean {
  * A write in the same timestamp tick as a read can leave every stat field unchanged. A read
  * only vouches for later stamps once it began clearly after the file last changed: 10 ms on
  * filesystems with sub-millisecond timestamps, 2 s on coarse ones (whole-millisecond values).
+ * This compares the filesystem's timestamps with this process's wall clock, so a lagging
+ * filesystem clock makes the cache best-effort rather than a strict freshness guarantee.
  */
 function readAfterSettled(stamp: TranscriptStamp, readStartedNs: bigint): boolean {
 	const fine = stamp.ctimeNs % 1_000_000n !== 0n || stamp.mtimeNs % 1_000_000n !== 0n;
@@ -469,56 +473,144 @@ function readAfterSettled(stamp: TranscriptStamp, readStartedNs: bigint): boolea
 	return readStartedNs - changed > (fine ? 10_000_000n : 2_000_000_000n);
 }
 
+interface BoundedTranscriptRead {
+	bytes: Uint8Array;
+	dev: bigint;
+	ino: bigint;
+	size: number;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+}
+
+function isValidTranscriptId(value: unknown): value is string {
+	return typeof value === "string" && value.trim().length > 0;
+}
+
+function validatedSessionEntries(entries: FileEntry[]): SessionEntry[] | undefined {
+	const seenIds = new Set<string>();
+	const sessionEntries: SessionEntry[] = [];
+	for (let index = 1; index < entries.length; index++) {
+		const entry = entries[index];
+		if (entry.type === "session" || !isValidTranscriptId(entry.id) || seenIds.has(entry.id)) return undefined;
+		seenIds.add(entry.id);
+		sessionEntries.push(entry);
+	}
+	return sessionEntries;
+}
+
+/**
+ * Read a transcript from one nonblocking descriptor, bounded before allocation and during reads.
+ * A FIFO, device, oversized file, or file that changes while it is read yields undefined.
+ */
+async function readBoundedTranscript(file: string): Promise<BoundedTranscriptRead | undefined> {
+	let handle: fs.FileHandle | undefined;
+	try {
+		const flags = fsConstants.O_RDONLY | (process.platform === "win32" ? 0 : (fsConstants.O_NONBLOCK ?? 0));
+		handle = await fs.open(file, flags);
+		const before = await handle.stat({ bigint: true });
+		if (!before.isFile() || before.size > BigInt(RESUME_TRANSCRIPT_MAX_BYTES)) return undefined;
+		const size = Number(before.size);
+		const bytes = Buffer.allocUnsafe(size);
+		let offset = 0;
+		while (offset < size) {
+			const { bytesRead } = await handle.read(bytes, offset, size - offset, offset);
+			if (bytesRead === 0) return undefined;
+			offset += bytesRead;
+		}
+		const after = await handle.stat({ bigint: true });
+		if (
+			after.dev !== before.dev ||
+			after.ino !== before.ino ||
+			after.size !== before.size ||
+			after.mtimeNs !== before.mtimeNs ||
+			after.ctimeNs !== before.ctimeNs
+		)
+			return undefined;
+		return { bytes, dev: before.dev, ino: before.ino, size, mtimeNs: before.mtimeNs, ctimeNs: before.ctimeNs };
+	} catch {
+		return undefined;
+	} finally {
+		if (handle) await handle.close().catch(() => {});
+	}
+}
+
 /**
  * Read the committed transcript without touching the session's cursor, entries or writer state.
- * Undefined when nothing readable is published for this session: absent, unsupported, or a
+ * Undefined when nothing readable is published for this session: absent, unsupported, larger
+ * than the eager-read cap, a v1 transcript (whose persisted entries have no stable ids), or a
  * different transcript identity at its path.
  *
  * A repeat check stats the file first and reuses the previous answer while the file's device,
  * inode, size, modification and change times are all unchanged and that answer held the tail.
- * Any write changes at least one of them, so the session's own writes and another process's
- * appends or rewrites (including a same-size rewrite that restores the modification time) are
- * read in full again.
+ * This is a best-effort optimization: a write in the same filesystem timestamp tick as the
+ * read, or a filesystem clock that lags this process, can leave every stat field equal, so a
+ * repeat check may keep the previous tail until a later stat change. Normal appends and
+ * rewrites, including a same-size rewrite that restores the modification time, change the
+ * change time and are read again within the cap.
  */
 export async function readEmbeddedTranscriptTail(
 	session: Pick<CreateAgentSessionResult["session"], "sessionManager">,
 ): Promise<EmbeddedTranscriptTail | undefined> {
 	const manager = session.sessionManager;
 	const file = manager.getSessionFile();
-	const before = file ? await stampTranscript(file, manager.getSessionId()) : undefined;
+	const sessionId = manager.getSessionId();
+	const generation = manager.getSessionIdentityGeneration();
+	const current = () =>
+		session.sessionManager === manager &&
+		manager.getSessionIdentityGeneration() === generation &&
+		manager.getSessionId() === sessionId &&
+		manager.getSessionFile() === file;
+	const before = file ? await stampTranscript(file, sessionId) : undefined;
+	if (!current()) return undefined;
+	if (before && before.size > BigInt(RESUME_TRANSCRIPT_MAX_BYTES)) {
+		transcriptTails.delete(manager);
+		return undefined;
+	}
 	const cached = transcriptTails.get(manager);
 	if (
 		cached &&
 		before &&
 		sameStamp(cached.stamp, before) &&
 		cached.tail.committed === cached.tail.held &&
-		(cached.tail.held === null || manager.getEntry(cached.tail.held) !== undefined)
+		(cached.tail.held === null || manager.lastHeldEntryId([cached.tail.held]) !== null)
 	)
 		return { ...cached.tail };
 	transcriptTails.delete(manager);
+	if (!file) return undefined;
 	const readStartedNs = BigInt(Date.now()) * 1_000_000n;
-	const read = await manager.captureCommittedSnapshot();
-	if (read.kind !== "snapshot" || read.snapshot.sessionId !== manager.getSessionId()) return undefined;
-	const { entryIds } = read.snapshot;
-	let held: string | null = null;
-	for (let index = entryIds.length - 1; index >= 0 && held === null; index--)
-		if (manager.getEntry(entryIds[index]!)) held = entryIds[index]!;
+	const read = await readBoundedTranscript(file);
+	if (!read || !current()) return undefined;
+	let entries: FileEntry[];
+	try {
+		entries = parseStoredSessionEntriesStrict<FileEntry>(
+			new TextDecoder("utf-8", { fatal: true }).decode(read.bytes),
+		);
+	} catch {
+		return undefined;
+	}
+	const header = entries[0];
+	if (header?.type !== "session" || !isValidTranscriptId(header.id) || header.id !== sessionId) return undefined;
+	if (header.version === undefined || header.version < 2) return undefined;
+	if (!hasStrictSessionSchema(entries)) return undefined;
+	const sessionEntries = validatedSessionEntries(entries);
+	if (!sessionEntries) return undefined;
+	const entryIds = sessionEntries.map(entry => entry.id);
+	const held = manager.lastHeldEntryId(entryIds);
 	const tail: EmbeddedTranscriptTail = { committed: entryIds.at(-1) ?? null, held };
-	// Remember the read only when nothing changed the file while it ran.
-	const after =
-		before && read.snapshot.sessionFile === before.file
-			? await stampTranscript(before.file, before.sessionId)
-			: undefined;
-	if (
-		before &&
-		after &&
-		sameStamp(before, after) &&
-		after.size === BigInt(read.snapshot.size) &&
-		readAfterSettled(after, readStartedNs)
-	)
-		transcriptTails.set(manager, { stamp: after, tail: { ...tail } });
+	const after: TranscriptStamp = {
+		file,
+		sessionId,
+		dev: read.dev,
+		ino: read.ino,
+		size: BigInt(read.size),
+		mtimeNs: read.mtimeNs,
+		ctimeNs: read.ctimeNs,
+	};
+	if (readAfterSettled(after, readStartedNs)) transcriptTails.set(manager, { stamp: after, tail: { ...tail } });
 	return tail;
 }
+
+export type { RestartSeedProjectionPolicy } from "../session/session-manager";
 
 /** The conversation a transcript shows, read without opening a writer. */
 export interface EmbeddedTranscriptHistory {
@@ -528,7 +620,9 @@ export interface EmbeddedTranscriptHistory {
 	tail: string | null;
 	/** The entry the messages lead to. */
 	leafId: string | null;
-	/** That branch's conversation, as an opened session would show it. */
+	/** Present only when the selected conversation omitted a reserved restart seed, verified or not. */
+	restartSeedOmitted?: true;
+	/** That branch's conversation, excluding restart seeds not verified under the supplied policy. */
 	messages: AgentMessage[];
 }
 
@@ -539,42 +633,168 @@ export interface EmbeddedTranscriptHistory {
  * surface appended would land. Without a recorded `whenTail` the position is shown unless it is a
  * strict ancestor of the newest entry (`isEmbeddedAncestor`), which means something was appended
  * after it. An unknown target also falls back to the newest entry. Undefined when the file is
- * absent, larger than a resumable transcript, or not a readable transcript.
+ * absent, larger than a resumable transcript, a v1 transcript (its entry ids are not stable),
+ * malformed (such as a message entry without a message), or not a readable transcript.
+ * The size cap is enforced on one opened descriptor rather than on a separate path stat.
+ * Message bodies are returned as stored, without hydrating blob references. Fresh-audit restart
+ * seeds require an explicit trusted absolute agentDir and mask (undefined when disabled).
+ * Seeds failing receipt or masking checks are omitted.
  */
 export async function readEmbeddedTranscriptHistory(
 	file: string,
 	leaf?: { entryId: string | null; whenTail?: string | null },
+	restartSeedPolicy?: RestartSeedProjectionPolicy,
 ): Promise<EmbeddedTranscriptHistory | undefined> {
-	let entries: FileEntry[];
 	try {
-		const stat = await fs.stat(file);
-		if (!stat.isFile() || stat.size > RESUME_TRANSCRIPT_MAX_BYTES) return undefined;
-		entries = parseSessionEntries(new TextDecoder("utf-8", { fatal: true }).decode(await Bun.file(file).bytes()));
+		const read = await readBoundedTranscript(file);
+		if (!read) return undefined;
+		const entries = parseStoredSessionEntriesStrict<FileEntry>(
+			new TextDecoder("utf-8", { fatal: true }).decode(read.bytes),
+		);
+		return projectHistory(entries, leaf, restartSeedPolicy);
 	} catch {
 		return undefined;
 	}
+}
+
+function isTextBlock(block: Record<string, unknown>): boolean {
+	return block.type === "text" && typeof block.text === "string";
+}
+
+function isImageBlock(block: Record<string, unknown>): boolean {
+	return block.type === "image" && typeof block.data === "string" && typeof block.mimeType === "string";
+}
+
+function isUserBlocks(value: unknown): boolean {
+	return Array.isArray(value) && value.every(block => isRecord(block) && (isTextBlock(block) || isImageBlock(block)));
+}
+
+function isUserContent(value: unknown): boolean {
+	return typeof value === "string" || isUserBlocks(value);
+}
+
+function isAssistantBlock(value: unknown): boolean {
+	if (!isRecord(value)) return false;
+	switch (value.type) {
+		case "text":
+			return isTextBlock(value);
+		case "thinking":
+			return typeof value.thinking === "string";
+		case "redactedThinking":
+			return typeof value.data === "string";
+		case "toolCall":
+			return typeof value.id === "string" && typeof value.name === "string" && isRecord(value.arguments);
+		default:
+			return false;
+	}
+}
+
+function hasUsageBuckets(value: unknown): value is Record<string, unknown> {
+	return isRecord(value) && ["input", "output", "cacheRead", "cacheWrite"].every(key => Number.isFinite(value[key]));
+}
+
+function isValidTranscriptMessage(value: unknown): boolean {
+	if (!isRecord(value)) return false;
+	if (typeof value.role !== "string" || !Number.isFinite(value.timestamp)) return false;
+	switch (value.role) {
+		case "user":
+		case "developer":
+			return isUserContent(value.content);
+		case "assistant":
+			return (
+				typeof value.api === "string" &&
+				typeof value.provider === "string" &&
+				typeof value.model === "string" &&
+				typeof value.stopReason === "string" &&
+				["stop", "length", "toolUse", "error", "aborted"].includes(value.stopReason) &&
+				hasUsageBuckets(value.usage) &&
+				Number.isFinite(value.usage.totalTokens) &&
+				hasUsageBuckets(value.usage.cost) &&
+				Number.isFinite(value.usage.cost.total) &&
+				Array.isArray(value.content) &&
+				value.content.every(isAssistantBlock)
+			);
+		case "toolResult":
+			return (
+				typeof value.toolCallId === "string" &&
+				typeof value.toolName === "string" &&
+				typeof value.isError === "boolean" &&
+				isUserBlocks(value.content)
+			);
+		case "custom":
+		case "hookMessage":
+			return (
+				typeof value.customType === "string" && typeof value.display === "boolean" && isUserContent(value.content)
+			);
+		case "bashExecution":
+		case "pythonExecution":
+			return (
+				typeof (value.role === "bashExecution" ? value.command : value.code) === "string" &&
+				typeof value.output === "string" &&
+				(value.exitCode === undefined || typeof value.exitCode === "number") &&
+				typeof value.cancelled === "boolean" &&
+				typeof value.truncated === "boolean"
+			);
+		case "branchSummary":
+			return typeof value.summary === "string" && typeof value.fromId === "string";
+		case "compactionSummary":
+			return typeof value.summary === "string" && typeof value.tokensBefore === "number";
+		case "fileMention":
+			return (
+				Array.isArray(value.files) &&
+				value.files.every(
+					file => isRecord(file) && typeof file.path === "string" && typeof file.content === "string",
+				)
+			);
+		default:
+			// Apps may extend AgentMessage with custom roles through declaration merging.
+			return true;
+	}
+}
+
+function projectHistory(
+	entries: FileEntry[],
+	leaf?: { entryId: string | null; whenTail?: string | null },
+	restartSeedPolicy?: RestartSeedProjectionPolicy,
+): EmbeddedTranscriptHistory | undefined {
 	const header = entries[0];
-	if (header?.type !== "session" || typeof header.id !== "string") return undefined;
+	if (header?.type !== "session" || !isValidTranscriptId(header.id)) return undefined;
+	// v1 transcripts have no stable entry ids: migration would mint fresh ids on every read.
+	if (header.version === undefined || header.version < 2) return undefined;
+	for (const entry of entries) {
+		if (entry.type === "message" && !isValidTranscriptMessage(entry.message)) return undefined;
+		if (entry.type === "custom_message" && !isUserContent(entry.content)) return undefined;
+	}
+	const sessionEntries = validatedSessionEntries(entries);
+	if (!sessionEntries) return undefined;
 	// Migration only shapes this in-memory copy; the file is never rewritten here.
 	migrateSessionEntries(entries);
-	const sessionEntries = entries.filter(
-		(entry): entry is SessionEntry => entry.type !== "session" && typeof entry.id === "string",
-	);
+	if (!hasStrictSessionSchema(entries)) return undefined;
 	const tail = sessionEntries.at(-1)?.id ?? null;
 	const target = leaf?.entryId;
 	const parents = new Map(sessionEntries.map(entry => [entry.id, entry.parentId]));
 	const restore =
 		leaf !== undefined &&
-		(target === null || sessionEntries.some(entry => entry.id === target)) &&
+		(target === null || (target !== undefined && parents.has(target))) &&
 		(leaf.whenTail === undefined
 			? !isEmbeddedAncestor(entryId => parents.get(entryId), target ?? null, tail)
 			: leaf.whenTail === tail);
 	const leafId = restore ? (target ?? null) : tail;
+	// The shared projector tolerates truncated branches. A preview must reach a real
+	// root; with unique IDs, more hops than entries proves a cycle.
+	let current = leafId;
+	for (let remaining = parents.size; current !== null; remaining--) {
+		const parent = parents.get(current);
+		if (remaining === 0 || parent === undefined) return undefined;
+		current = parent;
+	}
+	const context = buildSessionContext(sessionEntries, leafId, undefined, header.id, undefined, restartSeedPolicy);
 	return {
 		sessionId: header.id,
 		tail,
 		leafId,
-		messages: buildSessionContext(sessionEntries, leafId, undefined, header.id).messages,
+		messages: context.messages,
+		...(context.restartSeedOmitted ? { restartSeedOmitted: true as const } : {}),
 	};
 }
 
@@ -607,18 +827,19 @@ export function isEmbeddedAncestor(
  * the transcript to continue.
  */
 export function isEmbeddedAppendRefused(session: Pick<CreateAgentSessionResult["session"], "sessionManager">): boolean {
-	return session.sessionManager.getAppendIdentityMismatch() !== undefined;
+	const { sessionManager } = session;
+	return sessionManager.getAppendIdentityMismatch() !== undefined && !sessionManager.hasUncertainTranscriptWrite();
 }
 
 /**
- * True once a write of this session found the transcript changed after it wrote
- * (`ManagedCommittedMutationError`): the write may or may not have landed, and the session writes
- * nothing more. Reopen the transcript to continue; never send the write again on its own.
+ * True once a write failed in a way that may still have taken effect. Reopen the transcript and
+ * reconcile before retrying. A preparation failure can disable later writes without ever
+ * reaching the store. Neither that nor an append identity refusal implies a possible write.
  */
 export function isEmbeddedWriteUncertain(
 	session: Pick<CreateAgentSessionResult["session"], "sessionManager">,
 ): boolean {
-	return session.sessionManager.getLatchedPersistenceFailure() instanceof ManagedCommittedMutationError;
+	return session.sessionManager.hasUncertainTranscriptWrite();
 }
 
 export type { ForkPublication };
