@@ -1,22 +1,31 @@
 import { describe, expect, it, vi } from "bun:test";
+
+import * as os from "node:os";
+import * as path from "node:path";
 import { getBundledModel } from "@gajae-code/ai/core";
 import type { ClipboardImage } from "@gajae-code/natives";
+import type { PasteTextContext } from "../src/modes/components/custom-editor";
 import { InputController } from "../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../src/modes/types";
 import type { LoadedPastedImageBatch } from "../src/utils/pasted-image-loading";
 import { formatPastedImageReference } from "../src/utils/pasted-image-path";
 
-function createController(options: { fileUrls?: string[]; text?: string }) {
+function pasteTextContext(signal = new AbortController().signal): PasteTextContext {
+	return { signal, commit: commit => commit(), waitForChoice: choose => choose() };
+}
+
+function createController(options: { fileUrls?: string[]; text?: string; cwd?: string }) {
 	const inserted: string[] = [];
 	const showStatus = vi.fn();
 	const showHookSelector = vi.fn(async (): Promise<string | undefined> => "Attach images");
 	const sessionState = { sessionId: "session-1" };
+	const cwd = options.cwd ?? "/workspace";
 	const ctx = {
 		isBashMode: false,
 		isPythonMode: false,
 		pendingImages: [] as InteractiveModeContext["pendingImages"],
 		sessionManager: {
-			getCwd: () => "/workspace",
+			getCwd: () => cwd,
 			getSessionId: () => sessionState.sessionId,
 		},
 		settings: { get: () => false },
@@ -57,7 +66,7 @@ function createController(options: { fileUrls?: string[]; text?: string }) {
 }
 
 describe("InputController Ctrl+V smart paste", () => {
-	it("requires confirmation for a pasted audio path, unlike a Finder selection", async () => {
+	it("requires confirmation for multiple pasted audio paths, unlike a Finder selection", async () => {
 		const model = getBundledModel("openai-codex", "gpt-6.3-astra");
 		const audio = "/workspace/voice.wav";
 		const finder = createController({ fileUrls: [audio] });
@@ -65,17 +74,18 @@ describe("InputController Ctrl+V smart paste", () => {
 		await finder.controller.handleImagePaste();
 		expect(finder.inserted).toEqual(["@voice.wav "]);
 		expect(finder.showHookSelector).not.toHaveBeenCalled();
-		const paste = createController({ text: audio });
+		const text = "/workspace/voice.wav /workspace/second.wav";
+		const paste = createController({ text });
 		Object.assign(paste.ctx, { session: { model, canReadAudio: () => true } });
 		paste.showHookSelector.mockResolvedValueOnce("Paste paths literally");
 		await paste.controller.handleImagePaste();
 		expect(paste.showHookSelector).toHaveBeenCalledTimes(1);
-		expect(paste.inserted).toEqual([audio]);
-		const blocked = createController({ text: audio });
+		expect(paste.inserted).toEqual([text]);
+		const blocked = createController({ text });
 		Object.assign(blocked.ctx, { session: { model, canReadAudio: () => false } });
 		await blocked.controller.handleImagePaste();
 		expect(blocked.showHookSelector).not.toHaveBeenCalled();
-		expect(blocked.inserted).toEqual([audio]);
+		expect(blocked.inserted).toEqual([text]);
 	});
 	it.skipIf(process.platform === "win32")(
 		"keeps Windows audio and video paths literal on POSIX instead of workspace mentions",
@@ -95,8 +105,8 @@ describe("InputController Ctrl+V smart paste", () => {
 		},
 	);
 
-	it("asks for media consent before turning pasted WebM into a mention", async () => {
-		const text = '"/workspace/voice note.WEBM"';
+	it("asks for media consent before turning pasted WebMs into mentions", async () => {
+		const text = '"/workspace/voice note.WEBM" /workspace/take.webm';
 		const paste = createController({ text });
 		Object.assign(paste.ctx, { session: { canReadAudio: () => true } });
 		paste.showHookSelector.mockResolvedValueOnce("Attach media");
@@ -106,8 +116,8 @@ describe("InputController Ctrl+V smart paste", () => {
 			["Attach media", "Paste paths literally"],
 			expect.anything(),
 		);
-		expect(paste.inserted).toEqual(['@"voice note.WEBM" ']);
-		expect(paste.showStatus).toHaveBeenCalledWith("Added media path: voice note.WEBM", expect.anything());
+		expect(paste.inserted).toEqual(['@"voice note.WEBM" @take.webm ']);
+		expect(paste.showStatus).toHaveBeenCalledWith("Added 2 media paths", expect.anything());
 		const declined = createController({ text });
 		Object.assign(declined.ctx, { session: { canReadAudio: () => true } });
 		declined.showHookSelector.mockResolvedValueOnce("Paste paths literally");
@@ -115,8 +125,8 @@ describe("InputController Ctrl+V smart paste", () => {
 		expect(declined.inserted).toEqual([text]);
 	});
 
-	it("keeps the literal WebM path when media confirmation fails", async () => {
-		const text = "/workspace/clip.webm";
+	it("keeps the literal WebM paths when media confirmation fails", async () => {
+		const text = "/workspace/clip.webm /workspace/take.webm";
 		const paste = createController({ text });
 		Object.assign(paste.ctx, { session: { canReadAudio: () => true } });
 		paste.showHookSelector.mockRejectedValueOnce(new Error("private details"));
@@ -136,19 +146,19 @@ describe("InputController Ctrl+V smart paste", () => {
 		expect(finder.showStatus).toHaveBeenCalledWith("Added media path: take.webm", expect.anything());
 	});
 
-	it("requires media consent before turning a pasted video into a mention", async () => {
-		const text = "/workspace/clip.mp4";
+	it("requires media consent before turning pasted videos into mentions", async () => {
+		const text = "/workspace/clip.mp4 /workspace/second.mp4";
 		const paste = createController({ text });
 		Object.assign(paste.ctx, { session: { canReadVideo: () => true } });
 		paste.showHookSelector.mockResolvedValueOnce("Attach media");
 		expect(await paste.controller.handleImagePaste()).toBe(true);
 		expect(paste.showHookSelector).toHaveBeenCalledWith(
-			expect.stringMatching(/Attach 1 pasted media file\?[\s\S]*audio[\s\S]*frames/),
+			expect.stringMatching(/Attach 2 pasted media files\?[\s\S]*audio[\s\S]*frames/),
 			["Attach media", "Paste paths literally"],
 			expect.anything(),
 		);
-		expect(paste.inserted).toEqual(["@clip.mp4 "]);
-		expect(paste.showStatus).toHaveBeenCalledWith("Added media path: clip.mp4", expect.anything());
+		expect(paste.inserted).toEqual(["@clip.mp4 @second.mp4 "]);
+		expect(paste.showStatus).toHaveBeenCalledWith("Added 2 media paths", expect.anything());
 
 		const declined = createController({ text });
 		Object.assign(declined.ctx, { session: { canReadVideo: () => true } });
@@ -159,7 +169,7 @@ describe("InputController Ctrl+V smart paste", () => {
 
 	it("keeps pasted video paths literal without video read permission", async () => {
 		for (const session of [{ canReadAudio: () => true }, { canReadVideo: () => false }, {}]) {
-			const text = "/workspace/clip.mp4";
+			const text = "/workspace/clip.mp4 /workspace/second.mp4";
 			const paste = createController({ text });
 			Object.assign(paste.ctx, { session });
 			expect(await paste.controller.handleImagePaste()).toBe(true);
@@ -170,7 +180,7 @@ describe("InputController Ctrl+V smart paste", () => {
 	});
 
 	it("keeps pasted audio literal without audio permission even when video is readable", async () => {
-		const text = "/workspace/voice.wav";
+		const text = "/workspace/voice.wav /workspace/second.wav";
 		const paste = createController({ text });
 		Object.assign(paste.ctx, { session: { canReadVideo: () => true } });
 		expect(await paste.controller.handleImagePaste()).toBe(true);
@@ -180,17 +190,18 @@ describe("InputController Ctrl+V smart paste", () => {
 
 	it("accepts WebM when either audio or video reads are available", async () => {
 		for (const session of [{ canReadAudio: () => true }, { canReadVideo: () => true }]) {
-			const paste = createController({ text: "/workspace/take.webm" });
+			const text = "/workspace/take.webm /workspace/second.webm";
+			const paste = createController({ text });
 			Object.assign(paste.ctx, { session });
 			paste.showHookSelector.mockResolvedValueOnce("Attach media");
 			expect(await paste.controller.handleImagePaste()).toBe(true);
-			expect(paste.inserted).toEqual(["@take.webm "]);
+			expect(paste.inserted).toEqual(["@take.webm @second.webm "]);
 		}
-		const blocked = createController({ text: "/workspace/take.webm" });
+		const blocked = createController({ text: "/workspace/take.webm /workspace/second.webm" });
 		Object.assign(blocked.ctx, { session: { canReadAudio: () => false, canReadVideo: () => false } });
 		expect(await blocked.controller.handleImagePaste()).toBe(true);
 		expect(blocked.showHookSelector).not.toHaveBeenCalled();
-		expect(blocked.inserted).toEqual(["/workspace/take.webm"]);
+		expect(blocked.inserted).toEqual(["/workspace/take.webm /workspace/second.webm"]);
 	});
 
 	it("uses Finder video URLs as media mentions only with video permission", async () => {
@@ -223,15 +234,19 @@ describe("InputController Ctrl+V smart paste", () => {
 	});
 
 	it("quotes workspace video paths with spaces after confirmation", async () => {
-		const paste = createController({ text: '"/workspace/clip name.mp4"' });
+		const text = '"/workspace/clip name.mp4" /workspace/second.mp4';
+		const paste = createController({ text });
 		Object.assign(paste.ctx, { session: { canReadVideo: () => true } });
 		paste.showHookSelector.mockResolvedValueOnce("Attach media");
 		expect(await paste.controller.handleImagePaste()).toBe(true);
-		expect(paste.inserted).toEqual(['@"clip name.mp4" ']);
+		expect(paste.inserted).toEqual(['@"clip name.mp4" @second.mp4 ']);
 	});
 
 	it("keeps video paths literal when mention formatting falls back", async () => {
-		for (const text of ["/outside/clip.mp4", "/workspace/voice@home.mp4"]) {
+		for (const text of [
+			"/outside/clip.mp4 /workspace/second.mp4",
+			"/workspace/voice@home.mp4 /workspace/second.mp4",
+		]) {
 			const paste = createController({ text });
 			Object.assign(paste.ctx, { session: { canReadVideo: () => true } });
 			expect(await paste.controller.handleImagePaste()).toBe(true);
@@ -336,7 +351,7 @@ describe("InputController Ctrl+V smart paste", () => {
 	});
 
 	it("does not commit pasted media after the session changes during confirmation", async () => {
-		const text = "/workspace/clip.mp4";
+		const text = "/workspace/clip.mp4 /workspace/second.mp4";
 		const paste = createController({ text });
 		Object.assign(paste.ctx, { session: { canReadVideo: () => true } });
 		paste.showHookSelector.mockImplementationOnce(async () => {
@@ -370,7 +385,7 @@ describe("InputController Ctrl+V smart paste", () => {
 	});
 
 	it("respects images.blockImages for pasted video", async () => {
-		const text = "/workspace/clip.mp4";
+		const text = "/workspace/clip.mp4 /workspace/second.mp4";
 		const paste = createController({ text });
 		Object.assign(paste.ctx, {
 			session: { canReadVideo: () => true },
@@ -379,6 +394,150 @@ describe("InputController Ctrl+V smart paste", () => {
 		expect(await paste.controller.handleImagePaste()).toBe(true);
 		expect(paste.showHookSelector).not.toHaveBeenCalled();
 		expect(paste.inserted).toEqual([text]);
+	});
+
+	it("leaves a single regular media path literal without confirmation", async () => {
+		const texts = [
+			"/workspace/voice.wav",
+			"/workspace/clip.mp4",
+			"/workspace/take.webm",
+			`'/workspace/.ovis/mixed-20261228-154938-a90a57fd.mp4' `,
+		];
+		for (const text of texts) {
+			const paste = createController({ text });
+			Object.assign(paste.ctx, { session: { canReadAudio: () => true, canReadVideo: () => true } });
+			expect(await paste.controller.handleImagePaste()).toBe(true);
+			expect(paste.showHookSelector).not.toHaveBeenCalled();
+			expect(paste.showStatus).not.toHaveBeenCalled();
+			expect(paste.inserted).toEqual([text]);
+
+			const terminal = createController({});
+			Object.assign(terminal.ctx, { session: { canReadAudio: () => true, canReadVideo: () => true } });
+			expect(await terminal.controller.handleTextPaste(text, pasteTextContext())).toBe(false);
+			expect(terminal.showHookSelector).not.toHaveBeenCalled();
+			expect(terminal.showStatus).not.toHaveBeenCalled();
+			expect(terminal.inserted).toEqual([]);
+		}
+	});
+
+	it("auto-mentions a single clipboard-temp media path in the workspace under os.tmpdir", async () => {
+		const cwd = path.join(os.tmpdir(), "workspace");
+		const cases = [
+			{ file: "clipboard-2026-12-29-123456-abcd.mp4", session: { canReadVideo: () => true }, kind: "media" },
+			{ file: "clipboard-2026-12-29-123456-abcd.wav", session: { canReadAudio: () => true }, kind: "audio" },
+			{ file: "clipboard-2026-12-29-123456-abcd.webm", session: { canReadVideo: () => true }, kind: "media" },
+		];
+		for (const { file, session, kind } of cases) {
+			const mediaPath = path.join(cwd, file);
+			const mention = `@${file} `;
+			const paste = createController({ text: mediaPath, cwd });
+			Object.assign(paste.ctx, { session });
+			expect(await paste.controller.handleImagePaste()).toBe(true);
+			expect(paste.showHookSelector).not.toHaveBeenCalled();
+			expect(paste.inserted).toEqual([mention]);
+			expect(paste.showStatus).toHaveBeenCalledWith(`Added ${kind} path: ${file}`, { dim: true });
+
+			const terminal = createController({ cwd });
+			Object.assign(terminal.ctx, { session });
+			expect(await terminal.controller.handleTextPaste(mediaPath, pasteTextContext())).toBe(true);
+			expect(terminal.showHookSelector).not.toHaveBeenCalled();
+			expect(terminal.inserted).toEqual([mention]);
+			expect(terminal.showStatus).toHaveBeenCalledWith(`Added ${kind} path: ${file}`, { dim: true });
+		}
+	});
+
+	it("auto-mentions a clipboard-temp media path in a workspace subdirectory", async () => {
+		const cwd = path.join(os.tmpdir(), "workspace");
+		const relative = path.join("nested", "clipboard-2026-12-29-123456-abcd.mp4");
+		const mediaPath = path.join(cwd, relative);
+		const mention = `@${relative.split(path.sep).join("/")} `;
+		const paste = createController({ text: mediaPath, cwd });
+		Object.assign(paste.ctx, { session: { canReadVideo: () => true } });
+		expect(await paste.controller.handleImagePaste()).toBe(true);
+		expect(paste.showHookSelector).not.toHaveBeenCalled();
+		expect(paste.inserted).toEqual([mention]);
+	});
+
+	it("keeps clipboard-temp-named media literal outside the workspace or os.tmpdir", async () => {
+		const cwd = path.join(os.tmpdir(), "workspace");
+		const cases = [
+			{ cwd, text: path.join(os.tmpdir(), "clipboard-2026-12-29-123456-abcd.mp4") },
+			{ cwd: "/workspace", text: "/workspace/clipboard-2026-12-29-123456-abcd.mp4" },
+			{ cwd, text: path.join(cwd, "plain.mp4") },
+		];
+		for (const { cwd: workspace, text } of cases) {
+			const paste = createController({ text, cwd: workspace });
+			Object.assign(paste.ctx, { session: { canReadVideo: () => true } });
+			expect(await paste.controller.handleImagePaste()).toBe(true);
+			expect(paste.showHookSelector).not.toHaveBeenCalled();
+			expect(paste.showStatus).not.toHaveBeenCalled();
+			expect(paste.inserted).toEqual([text]);
+
+			const terminal = createController({ cwd: workspace });
+			Object.assign(terminal.ctx, { session: { canReadVideo: () => true } });
+			expect(await terminal.controller.handleTextPaste(text, pasteTextContext())).toBe(false);
+			expect(terminal.showHookSelector).not.toHaveBeenCalled();
+			expect(terminal.showStatus).not.toHaveBeenCalled();
+			expect(terminal.inserted).toEqual([]);
+		}
+	});
+
+	it("keeps a clipboard-temp media path literal without permission or when images are blocked", async () => {
+		const cwd = path.join(os.tmpdir(), "workspace");
+		const mediaPath = path.join(cwd, "clipboard-2026-12-29-123456-abcd.mp4");
+		const cases = [
+			{ session: { canReadAudio: () => true }, settings: undefined },
+			{ session: { canReadVideo: () => false }, settings: undefined },
+			{ session: { canReadVideo: () => true }, settings: { get: (key: string) => key === "images.blockImages" } },
+		];
+		for (const { session, settings } of cases) {
+			const paste = createController({ text: mediaPath, cwd });
+			Object.assign(paste.ctx, { session });
+			if (settings) Object.assign(paste.ctx, { settings });
+			expect(await paste.controller.handleImagePaste()).toBe(true);
+			expect(paste.showHookSelector).not.toHaveBeenCalled();
+			expect(paste.showStatus).not.toHaveBeenCalled();
+			expect(paste.inserted).toEqual([mediaPath]);
+
+			const terminal = createController({ cwd });
+			Object.assign(terminal.ctx, { session });
+			if (settings) Object.assign(terminal.ctx, { settings });
+			expect(await terminal.controller.handleTextPaste(mediaPath, pasteTextContext())).toBe(false);
+			expect(terminal.showHookSelector).not.toHaveBeenCalled();
+			expect(terminal.showStatus).not.toHaveBeenCalled();
+			expect(terminal.inserted).toEqual([]);
+		}
+	});
+
+	it("still requires confirmation for multiple clipboard-temp media paths", async () => {
+		const cwd = path.join(os.tmpdir(), "workspace");
+		const first = path.join(cwd, "clipboard-2026-12-29-123456-abcd.mp4");
+		const second = path.join(cwd, "clipboard-2026-12-29-123456-abce.wav");
+		const text = `${first} ${second}`;
+		const paste = createController({ text, cwd });
+		Object.assign(paste.ctx, { session: { canReadAudio: () => true, canReadVideo: () => true } });
+		paste.showHookSelector.mockResolvedValueOnce("Attach media");
+		expect(await paste.controller.handleImagePaste()).toBe(true);
+		expect(paste.showHookSelector).toHaveBeenCalledWith(
+			expect.stringContaining("Attach 2 pasted media files?"),
+			["Attach media", "Paste paths literally"],
+			expect.anything(),
+		);
+		expect(paste.inserted).toEqual(["@clipboard-2026-12-29-123456-abcd.mp4 @clipboard-2026-12-29-123456-abce.wav "]);
+		expect(paste.showStatus).toHaveBeenCalledWith("Added 2 media paths", expect.anything());
+
+		const terminal = createController({ cwd });
+		Object.assign(terminal.ctx, { session: { canReadAudio: () => true, canReadVideo: () => true } });
+		terminal.showHookSelector.mockResolvedValueOnce("Attach media");
+		expect(await terminal.controller.handleTextPaste(text, pasteTextContext())).toBe(true);
+		expect(terminal.showHookSelector).toHaveBeenCalledWith(
+			expect.stringContaining("Attach 2 pasted media files?"),
+			["Attach media", "Paste paths literally"],
+			expect.anything(),
+		);
+		expect(terminal.inserted).toEqual([
+			"@clipboard-2026-12-29-123456-abcd.mp4 @clipboard-2026-12-29-123456-abce.wav ",
+		]);
 	});
 
 	it("inserts clipboard text when the clipboard holds no image", async () => {

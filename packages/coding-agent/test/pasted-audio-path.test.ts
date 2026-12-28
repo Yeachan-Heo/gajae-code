@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test";
+import * as os from "node:os";
+import * as path from "node:path";
 import {
 	audioFilePathsFromList,
 	formatPastedAudioMention,
@@ -14,7 +16,7 @@ describe("parsePastedAudioPaths", () => {
 		expect(parsePastedAudioPaths("/workspace/missing.wav\n", { cwd: CWD })).toEqual({
 			kind: "paths",
 			paths: ["/workspace/missing.wav"],
-			requiresConfirmation: true,
+			access: "literal",
 		});
 	});
 
@@ -23,7 +25,7 @@ describe("parsePastedAudioPaths", () => {
 			{
 				kind: "paths",
 				paths: ["/workspace/recordings/first take.wav", "/workspace/clip.mp3"],
-				requiresConfirmation: true,
+				access: "confirm",
 			},
 		);
 	});
@@ -34,8 +36,20 @@ describe("parsePastedAudioPaths", () => {
 			expect(parsePastedAudioPaths(filePath, { cwd: CWD })).toEqual({
 				kind: "paths",
 				paths: [filePath],
-				requiresConfirmation: true,
+				access: "literal",
 			});
+		}
+	});
+
+	it("only treats a single workspace clipboard temp file as automatic", () => {
+		const cwd = path.join(os.tmpdir(), "gjc-paste-test");
+		for (const ext of ["wav", "mp4", "webm"]) {
+			const name = `clipboard-2026-12-29-123456-abc-123.${ext}`;
+			const file = path.join(cwd, name);
+			expect(parsePastedAudioPaths(`"${file}"`, { cwd })?.access).toBe("clipboard-temp");
+			expect(parsePastedAudioPaths(`"${file}" "${file}"`, { cwd })?.access).toBe("confirm");
+			expect(parsePastedAudioPaths(`"${file}"`, { cwd: path.join(cwd, "elsewhere") })?.access).toBe("literal");
+			expect(parsePastedAudioPaths(`.ovis/mixed-20261228-154938-a90a57fd.${ext}`, { cwd })?.access).toBe("literal");
 		}
 	});
 

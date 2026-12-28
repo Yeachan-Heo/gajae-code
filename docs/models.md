@@ -1296,7 +1296,7 @@ gjc --model openai-codex/gpt-6.3-astra -p @voice.wav 'Transcribe the speaker and
 
 In WSL, use a workspace path such as `/mnt/c/project/voice.wav`. Pasted Windows drive and UNC paths stay literal.
 
-For a pasted `.webm` path, choose **Attach media** or paste the path literally. A Finder file selection counts as confirmation. GJC checks the tracks on submission: audio-only WebM is a recording, while WebM with a video track follows the video path and may send frames.
+In the TUI, pasting one ordinary recording or video path inserts the original text without opening a menu. Use `@voice.wav` to attach it explicitly. A recognized `clipboard-YYYY-MM-DD-HHMMSS-ID` file in the system temporary directory becomes an `@` mention automatically only if it is also inside the workspace and the model supports it. For multiple eligible paths, choose whether to attach them or paste the text. The selector waits for your choice; Esc pastes the original text. GJC checks the tracks on submission: audio-only WebM is a recording, while WebM with a video track follows the video path and may send frames.
 
 Unlike video previews, **standalone audio sends the recording to OpenAI** as `input_audio`. The `video_read` tool is not required. Explicit CLI file arguments can be outside the workspace. In prompts use exact paths inside the workspace. For a long recording, ask the `read` tool for a specific interval such as `meeting.flac:90-120` instead of attaching the whole file. Use local paths, not remote URLs. ACP supports text mentions, not native audio blocks.
 
@@ -1311,7 +1311,7 @@ gjc --model openai-codex/gpt-6.3-astra -p @recording.mp4 "What changes between 4
 gjc --model openai/gpt-6.3-astra -p @recording.mp4 "When does the demo start?"
 ```
 
-In the TUI, paste a workspace video path and choose **Attach media** to insert an `@` mention. Esc pastes the literal path instead. Selecting files in Finder and using the clipboard paste action counts as confirmation. Finder file selections are not read when the clipboard uses the SSH transport; paste the path as text instead. A Finder path is not pasted if its name contains an `@` mention of another file. GJC checks the tracks at submission, not when inserting the mention. Supported containers: MP4, MOV, MKV, WebM, M4V, AVI and WMV. Audio-only WebM follows the recording path.
+Pasting a single ordinary video path in the TUI inserts text, not an attachment. Use `@recording.mp4` for an explicit attachment. For multiple eligible video paths, choose **Attach media** or press Esc to paste the text. Selecting files in Finder and using the clipboard paste action counts as confirmation. Finder file selections are not read when the clipboard uses the SSH transport; paste the path as text instead. A Finder path is not pasted if its name contains an `@` mention of another file. GJC checks the tracks at submission, not when inserting the mention. Supported containers: MP4, MOV, MKV, WebM, M4V, AVI and WMV. Audio-only WebM follows the recording path.
 
 With both `read` and `video_read` enabled, Astra can also [read a workspace video](tools/read.md#local-videos) without a prior mention. For example, ask “Find the screen recording and tell me what happened at 5 seconds.” To explicitly attach a file outside the workspace, use a separate CLI file argument as shown above.
 
