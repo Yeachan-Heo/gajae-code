@@ -22851,7 +22851,7 @@ export class AgentSession {
 				this.#modelRegistry.getApiKey(this.model, this.credentialSessionId, { signal: preflightSignal }),
 			);
 			if (!apiKey) {
-				throw new Error(formatNoCredentialOnboardingError(this.model.provider));
+				throw Object.assign(new Error(formatNoCredentialOnboardingError(this.model.provider)), { admitted: false });
 			}
 
 			// Check if we need to compact before sending (catches aborted responses)
