@@ -626,9 +626,11 @@ describe("anchored conversation during normal CLI interaction", () => {
 		});
 	}
 
-	for (const [cursor, mask, size, clip] of [
+	for (const [cursor, mask, size, clip, shrinkFirst = false] of [
 		["editor", false, 28, false],
 		["retained border", false, 28, false],
+		["retained border", false, 28, false, true],
+		["retained border", false, 39, false, true],
 		["bottom", false, 14, false],
 		["psmux", false, 14, true],
 		["psmux", true, 64, true],
@@ -636,7 +638,7 @@ describe("anchored conversation during normal CLI interaction", () => {
 		["bottom", true, 64, false],
 		["editor", true, 28, true],
 	] as const) {
-		it(`keeps a 32×12 → 20×16 split intact (${cursor}, ${size} columns, mask=${mask}, clip=${clip})`, async () => {
+		it(`keeps a 32×12 → 20×16 split intact (${cursor}, ${size} columns, mask=${mask}, clip=${clip}, shrinkFirst=${shrinkFirst})`, async () => {
 			class Host extends VirtualTerminal {
 				override readonly resizeReflow: VirtualTerminal["resizeReflow"] =
 					cursor === "psmux" ? undefined : clip ? "clip" : "except-cursor";
@@ -700,6 +702,18 @@ describe("anchored conversation during normal CLI interaction", () => {
 					busy = false;
 					tui.requestRender();
 					await term.waitForRender();
+				}
+				if (shrinkFirst) {
+					for (const height of [11, 10, 12]) {
+						// Herdr retains the border on shrink even with no existing mask.
+						if (height < term.rows) {
+							term.write(`\x1b[${term.rows};1H`);
+							await term.flush();
+						}
+						term.resize(32, height);
+						await term.waitForRender();
+						check();
+					}
 				}
 				term.resize(20, 16);
 				await term.waitForRender();

@@ -7259,10 +7259,11 @@ export class TUI extends Container {
 					this.#hardwareCursorRow = oldBottom + within;
 				}
 			}
-			// On split restore Herdr keeps the border below the IME cursor.
-			// A nested multiplexer may instead drop it and keep only the cursor.
+			// On a height-only cut Herdr keeps the border below the IME cursor,
+			// even before the first mask. A narrower pane reflows separately.
 			const retainedBottom =
-				this.terminal.resizeAnchor === "bottom" && width > frontierPreviousWidth && overlap > 0
+				this.terminal.resizeAnchor === "bottom" &&
+				(width === frontierPreviousWidth || (width > frontierPreviousWidth && overlap > 0))
 					? oldBottom
 					: hardwareCursorRow;
 			const maskBoundary = this.#nativeScrollbackViewportTop;
