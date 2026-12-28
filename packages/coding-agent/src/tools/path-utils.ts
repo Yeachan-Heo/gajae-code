@@ -967,6 +967,7 @@ async function resolveSearchPathItems(
 	pathItems: string[],
 	cwd: string,
 	suffixGlob?: string,
+	captured?: ReadonlySet<string>,
 ): Promise<ResolvedMultiSearchPath | undefined> {
 	if (pathItems.length < 1) {
 		return undefined;
@@ -974,7 +975,7 @@ async function resolveSearchPathItems(
 
 	const parsedItems = await Promise.all(
 		pathItems.map(async item => {
-			const parsedPath = parseSearchPath(item);
+			const parsedPath: ParsedSearchPath = captured?.has(item) ? { basePath: item } : parseSearchPath(item);
 			const absoluteBasePath = resolveToCwd(parsedPath.basePath, cwd);
 			const stat = await statSearchBase(absoluteBasePath);
 			if (!stat) throw new ToolError(`Path not found: ${item}`);
@@ -1001,12 +1002,14 @@ async function resolveSearchPathItems(
 	});
 	const rootPath = path.parse(commonBasePath).root;
 	const isDegenerateRoot = commonBasePath === rootPath && parsedItems.length > 1;
-	const targets = isDegenerateRoot
-		? parsedItems.map(item => ({
-				basePath: item.absoluteBasePath,
-				glob: item.parsedPath.glob ? combineSearchGlobs(item.parsedPath.glob, suffixGlob) : suffixGlob,
-			}))
-		: undefined;
+	// A captured artifact must stay an exact input, never become a disk glob.
+	const targets =
+		isDegenerateRoot || (!allExactFiles && captured?.size)
+			? parsedItems.map(item => ({
+					basePath: item.absoluteBasePath,
+					glob: item.parsedPath.glob ? combineSearchGlobs(item.parsedPath.glob, suffixGlob) : suffixGlob,
+				}))
+			: undefined;
 
 	return {
 		basePath: commonBasePath,
@@ -1176,6 +1179,8 @@ export interface ToolScopeOptions {
 	getAuthorizedArtifactsDirs?: () => readonly string[];
 	/** Verb used in the "Cannot {action} internal URL without a backing file: …" message. */
 	internalUrlAction: string;
+	/** Bind an artifact to its generation before resolving the rest of a mixed search. */
+	captureArtifactPath?: (url: string) => Promise<string>;
 	/** Collect absolute paths flagged immutable by their internal-URL handler. */
 	trackImmutableSources?: boolean;
 	/** Honor `exactFilePaths` from {@link resolveExplicitSearchPaths} (search-only). */
@@ -1217,6 +1222,9 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 	const internalRouter = InternalUrlRouter.instance();
 	const resolvedPathInputs: string[] = [];
 	const immutableSourcePaths = new Set<string>();
+	const captured = new Set<string>();
+	const parseInput = (input: string): ParsedSearchPath =>
+		captured.has(input) ? { basePath: input } : parseSearchPath(input);
 	for (const rawPath of rawPaths) {
 		opts.signal?.throwIfAborted();
 		if (!internalRouter.canHandle(rawPath)) {
@@ -1225,6 +1233,15 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		}
 		if (hasGlobPathChars(rawPath)) {
 			throw new ToolError(`Glob patterns are not supported for internal URLs: ${rawPath}`);
+		}
+		if (opts.captureArtifactPath && /^artifact:\/\//i.test(rawPath)) {
+			const file = await opts.captureArtifactPath(rawPath);
+			opts.signal?.throwIfAborted();
+			// A spelling rewrite would lose the capture and route this target to disk grep.
+			if (resolveToCwd(file, cwd) !== file) throw new ToolError("Artifact search path changed");
+			captured.add(file);
+			resolvedPathInputs.push(file);
+			continue;
 		}
 		const resource = await internalRouter.resolve(rawPath, {
 			cwd,
@@ -1249,7 +1266,7 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 	let missingPaths: string[] = [];
 	let effectivePaths = resolvedPathInputs;
 	if (resolvedPathInputs.length > 1) {
-		const partition = await partitionExistingPaths(resolvedPathInputs, cwd, parseSearchPath);
+		const partition = await partitionExistingPaths(resolvedPathInputs, cwd, parseInput);
 		opts.signal?.throwIfAborted();
 		if (partition.valid.length === 0) {
 			throw new ToolError(`Path not found: ${partition.missing.join(", ")}`);
@@ -1264,12 +1281,12 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 	let multiTargets: ResolvedSearchTarget[] | undefined;
 	let exactFilePaths: string[] | undefined;
 	if (effectivePaths.length === 1) {
-		const parsedPath = parseSearchPath(effectivePaths[0] ?? ".");
+		const parsedPath = parseInput(effectivePaths[0] ?? ".");
 		searchPath = resolveToCwd(parsedPath.basePath, cwd);
 		globFilter = parsedPath.glob;
 		scopePath = formatPathRelativeToCwd(searchPath, cwd);
 	} else {
-		const multiSearchPath = await resolveExplicitSearchPaths(effectivePaths, cwd);
+		const multiSearchPath = await resolveSearchPathItems([...new Set(effectivePaths)], cwd, undefined, captured);
 		if (!multiSearchPath) {
 			throw new ToolError("`paths` must contain at least one path or glob");
 		}

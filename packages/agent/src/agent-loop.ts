@@ -1329,6 +1329,8 @@ export function agentLoopContinue(
 const isAgentEndEvent = (event: AgentEvent): boolean => event.type === "agent_end";
 const agentEndMessages = (event: AgentEvent): AgentMessage[] => (event.type === "agent_end" ? event.messages : []);
 
+type LateToolUpdateEvent = Extract<AgentEvent, { type: "tool_execution_update" }>;
+
 function createAgentStream(): EventStream<AgentEvent, AgentMessage[]> {
 	return new EventStream<AgentEvent, AgentMessage[]>(isAgentEndEvent, agentEndMessages);
 }
@@ -7222,14 +7224,19 @@ async function executeToolCalls(
 		record.eventFields = eventFields;
 		bindDispatchedToolIdentity(startEvent, record.tool);
 		const onUpdate: NonNullable<Parameters<AgentTool["execute"]>[3]> = partialResult => {
-			stream.push({
+			const update: LateToolUpdateEvent = {
 				type: "tool_execution_update",
 				toolCallId: eventFields.toolCallId,
 				toolName: eventFields.toolName,
 				args: effectiveArgs,
 				partialResult: coerceToolResult(partialResult).result,
 				scope,
-			});
+			};
+			if (stream.done) {
+				config.onLateToolUpdate?.(update);
+				return;
+			}
+			stream.push(update);
 		};
 		const invocationArguments = [
 			eventFields.toolCallId,
