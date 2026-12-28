@@ -682,6 +682,8 @@ export interface CreateAgentSessionOptions {
 	hookPaths?: string[];
 	/** Disable extension discovery (explicit paths still load). */
 	disableExtensionDiscovery?: boolean;
+	/** Skip SDK-bundled extension factories for a host that only manages settings and catalogs. */
+	disableBundledExtensions?: boolean;
 	/** Use only the supplied system prompt and literal turns, without discovered prompt context. Internal audit session mode. */
 	trustedPromptOnly?: boolean;
 	/**
@@ -5787,7 +5789,10 @@ async function createRegisteredSession(
 			}
 		}
 
-		if (!extensionsResult.extensions.some(extension => extension.path === BUNDLED_GROK_BUILD_EXTENSION_ID)) {
+		if (
+			!options.disableBundledExtensions &&
+			!extensionsResult.extensions.some(extension => extension.path === BUNDLED_GROK_BUILD_EXTENSION_ID)
+		) {
 			const bundledGrokExtension = await loadExtensionFromFactory(
 				getBundledGrokBuildExtensionFactory(),
 				cwd,
