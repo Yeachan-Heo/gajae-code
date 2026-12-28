@@ -496,9 +496,11 @@ function formatOutputInline(data: unknown, theme: Theme, maxWidth = 80): string 
 /**
  * Render the tool call arguments.
  */
-export function renderCall(args: TaskParams, _options: RenderResultOptions, theme: Theme): Component {
+export function renderCall(args: TaskParams, options: RenderResultOptions, theme: Theme): Component {
 	const lines: string[] = [];
-	lines.push(renderStatusLine({ icon: "pending", title: "Task", description: args.agent }, theme));
+	// The call header stays above the result, so it must settle with the card.
+	const icon = options.isPartial ? "pending" : options.isError ? "error" : "success";
+	lines.push(renderStatusLine({ icon, title: "Task", description: args.agent }, theme));
 
 	const contextTemplate = args.context ?? "";
 	const context = contextTemplate.trim();

@@ -853,6 +853,7 @@ export class ToolExecutionComponent extends Container {
 		spinnerFrame?: number;
 		expanded: boolean;
 		isPartial: boolean;
+		isError?: boolean;
 		renderContext?: Record<string, unknown>;
 	} = {
 		expanded: false,
@@ -1472,6 +1473,7 @@ export class ToolExecutionComponent extends Container {
 		// Sync shared mutable render state for component closures
 		this.#renderState.expanded = this.#expanded;
 		this.#renderState.isPartial = this.#isPartial;
+		this.#renderState.isError = this.#result?.isError;
 		this.#renderState.spinnerFrame = this.#spinnerFrame;
 
 		const callOnly = this.#callOnly;

@@ -328,10 +328,12 @@ describe("background Task cards in InteractiveMode", () => {
 		expect(mode.pendingTools.has("task-call-a")).toBe(true);
 		expect(plain(cardA.render(100)).join("\n")).toContain("✔ ReceiptE767");
 		expect(plain(cardA.render(100)).join("\n")).toContain("ConflictE767");
+		expect(plain(cardA.render(100)).join("\n")).toContain("⏳ Task: executor");
 
 		gates.get("ConflictE767")!.resolve();
 		await waitFor(() => !mode.pendingTools.has("task-call-a"), "card A settled");
 		expect(plain(cardA.render(100)).join("\n")).toContain("✔ ConflictE767");
+		expect(plain(cardA.render(100)).join("\n")).toContain("✔ Task: executor");
 		expect(
 			events.some(
 				event =>
@@ -365,6 +367,7 @@ describe("background Task cards in InteractiveMode", () => {
 		).toBe(true);
 		expect(plain(cardB.render(100)).join("\n")).toContain("FrozenReviewE767");
 		expect(plain(cardB.render(100)).join("\n")).toContain("BriefReviewE767");
+		expect(plain(cardB.render(100)).join("\n")).not.toContain("⏳");
 
 		const manager = session.getAsyncJobManager();
 		expect(manager).toBeDefined();
@@ -375,6 +378,7 @@ describe("background Task cards in InteractiveMode", () => {
 		expect(manager?.cancel(cancelJob!.id)).toBe(true);
 		await waitFor(() => !mode.pendingTools.has("task-call-c"), "card C cancelled");
 		expect(plain(cardC.render(100)).join("\n")).toContain("CancelMe");
+		expect(plain(cardC.render(100)).join("\n")).not.toContain("⏳");
 		expect(
 			events.some(
 				event =>
