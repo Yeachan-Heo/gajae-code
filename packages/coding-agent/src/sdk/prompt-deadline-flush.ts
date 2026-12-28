@@ -110,25 +110,29 @@ function autosaveExclusions(worktreeRoot: string, cwd: string, agentDir: string 
 	return paths;
 }
 
-// Git does not descend through symlinks and rejects even an exclusion beneath
-// one. Keep the full set for the index check, which is independent of the disk.
-async function stagingPaths(root: string, excluded: readonly string[]): Promise<string[]> {
-	const paths = [":(top)**"];
-	directory: for (const dir of excluded) {
-		let parent = root;
-		for (const segment of dir.split("/").slice(0, -2)) {
-			parent = path.join(parent, segment);
+// Git rejects pathspecs below a link, but will stage an in-tree target under
+// its physical name. Resolve existing prefixes even before a session creates
+// its first state file. Keep both names for the independent index guard.
+async function physicalExclusions(root: string, excluded: readonly string[]): Promise<string[]> {
+	const realRoot = await fsp.realpath(root);
+	const paths = new Set<string>();
+	for (const dir of excluded) {
+		let physical = realRoot;
+		for (const segment of dir.slice(0, -1).split("/")) {
+			physical = path.join(physical, segment);
 			try {
-				if ((await fsp.lstat(parent)).isSymbolicLink()) continue directory;
+				if ((await fsp.lstat(physical)).isSymbolicLink()) physical = await fsp.realpath(physical);
 			} catch (error) {
-				if (error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR"))
-					break;
-				throw error;
+				if (!(error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR")))
+					throw error;
 			}
 		}
-		paths.push(`:(top,exclude,literal)${dir}`);
+		const relative = path.relative(realRoot, physical);
+		if (!relative) throw new Error("Cannot isolate runtime state at the worktree root");
+		if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
+		paths.add(`${relative.split(path.sep).join("/")}/`);
 	}
-	return paths;
+	return [...paths];
 }
 
 type IndexSnapshot = Uint8Array | undefined;
@@ -302,7 +306,8 @@ export async function flushWorktreeOnPromptDeadline(
 			return undefined;
 		}
 		const excluded = autosaveExclusions(worktreeRoot, cwd, agentDir);
-		const paths = await stagingPaths(worktreeRoot, excluded);
+		const physical = await physicalExclusions(worktreeRoot, excluded);
+		const paths = [":(top)**", ...physical.map(dir => `:(top,exclude,literal)${dir}`)];
 		const statusText = await git.status(worktreeRoot, { pathspecs: paths, porcelainV1: true, signal: bound });
 		const summary = git.status.parse(statusText);
 		if (summary.staged + summary.unstaged + summary.untracked === 0) return undefined;
@@ -332,7 +337,7 @@ export async function flushWorktreeOnPromptDeadline(
 			await git.diff.has(worktreeRoot, {
 				cached: true,
 				includeSubmoduleChanges: true,
-				files: excluded.map(dir => `:(top,literal)${dir}`),
+				files: [...new Set([...excluded, ...physical])].map(dir => `:(top,literal)${dir}`),
 				signal: bound,
 			})
 		) {

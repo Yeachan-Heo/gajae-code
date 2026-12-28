@@ -536,6 +536,33 @@ describe("deadline autosave index rollback (#5623)", () => {
 		expect(await run(root, ["show", "HEAD:.gjc/state"])).toBe(outside);
 	});
 
+	test.skipIf(process.platform === "win32")("protects physical SDK state behind local runtime links", async () => {
+		const root = await initRepo("gjc-deadline-local-state-");
+		await fsp.mkdir(path.join(root, "local/state"), { recursive: true });
+		await fsp.symlink("local", path.join(root, ".gjc"));
+		await fsp.symlink("../../endpoints", path.join(root, "local/state/sdk"));
+		await Bun.write(path.join(root, "endpoints/session.json"), "endpoint\n");
+		await Bun.write(path.join(root, "local/state/.sdk-reconciliation/receipt.json"), "receipt\n");
+		await Bun.write(path.join(root, "local/state/notes.txt"), "notes\n");
+		await run(root, ["add", "endpoints/session.json"]);
+		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeUndefined();
+		expect(await run(root, ["show", ":endpoints/session.json"])).toBe("endpoint\n");
+		await run(root, ["restore", "--staged", "endpoints/session.json"]);
+		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeDefined();
+		expect(await run(root, ["show", "HEAD:local/state/notes.txt"])).toBe("notes\n");
+		expect(
+			await run(root, [
+				"ls-tree",
+				"-r",
+				"--name-only",
+				"HEAD",
+				"--",
+				"endpoints",
+				"local/state/.sdk-reconciliation",
+			]),
+		).toBe("");
+	});
+
 	test("protects staged gitlinks even when configured to ignore submodule changes", async () => {
 		const root = await initRepo("gjc-deadline-gitlink-");
 		const head = (await run(root, ["rev-parse", "HEAD"])).trim();
