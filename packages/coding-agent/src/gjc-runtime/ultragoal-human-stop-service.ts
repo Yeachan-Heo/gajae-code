@@ -1,3 +1,4 @@
+import * as fsSync from "node:fs";
 import { logger } from "@gajae-code/utils";
 import type { AgentSession } from "../session/agent-session";
 import { appendAuditEntry, withWorkflowStateLock, writeJsonAtomic } from "./state-writer";
@@ -56,13 +57,50 @@ export function humanGoalStopAbortHost(session: AgentSession): HumanGoalStopAbor
 	return humanGoalStopAbortHosts.get(session);
 }
 
+function stoppedHistoryFenceIdentity(path: string): string | undefined {
+	const stat = fsSync.lstatSync(path, { bigint: true, throwIfNoEntry: false });
+	return stat ? `${path}:${stat.ino}:${stat.ctimeNs}` : undefined;
+}
+
+async function writeStoppedHistoryFence(
+	cwd: string,
+	sessionId: string,
+	state: "stopped" | "resumed" = "stopped",
+): Promise<void> {
+	const path = stoppedHistoryFencePath(cwd, sessionId);
+	await withWorkflowStateLock(
+		path,
+		async () => {
+			await writeJsonAtomic(path, await createStoppedHistoryMarker(cwd, sessionId, state), {
+				cwd,
+				durable: true,
+				lockHeld: true,
+			});
+		},
+		{ cwd },
+	);
+}
+
 /** Record that fresh work persisted after a stop, so recovery can distinguish it from the stopped tail. */
 export async function clearStoppedHistoryFence(cwd: string, sessionId: string): Promise<void> {
-	if ((await readStoppedHistoryState(cwd, sessionId)) !== "stopped") return;
-	await writeJsonAtomic(
-		stoppedHistoryFencePath(cwd, sessionId),
-		await createStoppedHistoryMarker(cwd, sessionId, "resumed"),
-		{ cwd, durable: true },
+	const path = stoppedHistoryFencePath(cwd, sessionId);
+	// Bind resumption to the stopped marker that existed when this persisted
+	// message reached the fence. A stop committed while marker signing or file
+	// publication awaits must leave its newer stopped marker authoritative.
+	const observed = stoppedHistoryFenceIdentity(path);
+	if (observed === undefined) return;
+	await withWorkflowStateLock(
+		path,
+		async () => {
+			if (stoppedHistoryFenceIdentity(path) !== observed) return;
+			if ((await readStoppedHistoryState(cwd, sessionId)) !== "stopped") return;
+			await writeJsonAtomic(path, await createStoppedHistoryMarker(cwd, sessionId, "resumed"), {
+				cwd,
+				durable: true,
+				lockHeld: true,
+			});
+		},
+		{ cwd },
 	);
 }
 
@@ -130,11 +168,7 @@ export async function cancelUltragoalRun(
 				}
 				try {
 					if ((await readStoppedHistoryState(cwd, sessionId)) === "absent") {
-						await writeJsonAtomic(
-							stoppedHistoryFencePath(cwd, sessionId),
-							await createStoppedHistoryMarker(cwd, sessionId),
-							{ cwd, durable: true },
-						);
+						await writeStoppedHistoryFence(cwd, sessionId);
 					}
 				} catch (error) {
 					logger.warn("Failed to persist stopped-history fence", { error: String(error) });
@@ -190,11 +224,7 @@ export async function cancelUltragoalRun(
 			onCommit?.();
 			if (inlineGoalId) {
 				try {
-					await writeJsonAtomic(
-						stoppedHistoryFencePath(cwd, sessionId),
-						await createStoppedHistoryMarker(cwd, sessionId),
-						{ cwd, durable: true },
-					);
+					await writeStoppedHistoryFence(cwd, sessionId);
 				} catch (error) {
 					logger.warn("Failed to persist stopped-history fence", { error: String(error) });
 					cleanupFailures.push(error);
@@ -246,11 +276,7 @@ export async function cancelUltragoalRun(
 		}
 		try {
 			if (onCommit || (await readStoppedHistoryState(cwd, sessionId)) === "absent") {
-				await writeJsonAtomic(
-					stoppedHistoryFencePath(cwd, sessionId),
-					await createStoppedHistoryMarker(cwd, sessionId),
-					{ cwd, durable: true },
-				);
+				await writeStoppedHistoryFence(cwd, sessionId);
 			}
 		} catch (error) {
 			logger.warn("Failed to persist stopped-history fence", { error: String(error) });

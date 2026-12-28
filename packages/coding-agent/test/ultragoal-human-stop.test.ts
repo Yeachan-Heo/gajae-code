@@ -1264,6 +1264,47 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("a stop committed while resumption publication awaits leaves the newer stopped marker", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		await h.drop();
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+		const historyPath = stoppedHistoryFencePath(cwd, sessionId);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let held = false;
+		const write = stateWriter.writeJsonAtomic;
+		const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (!held && args[0] === historyPath && (args[1] as { state?: string })?.state === "resumed") {
+				held = true;
+				entered.resolve();
+				await release.promise;
+			}
+			return write(...args);
+		});
+		const prompt = h.session.prompt("Fresh follow-up after durable cancellation");
+		let secondStop: Promise<unknown> | undefined;
+		try {
+			await entered.promise;
+			secondStop = h.stop();
+			// A serialized stop waits on the resumption lock; an unserialized stop
+			// commits its stopped marker while the older publication is held.
+			await Promise.race([secondStop.then(() => {}), Bun.sleep(500)]);
+			release.resolve();
+			await secondStop;
+			await prompt.catch(() => {});
+			expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+			expect(await h.session.retry()).toBe(false);
+		} finally {
+			release.resolve();
+			await secondStop?.catch(() => {});
+			await h.session.abort();
+			await prompt.catch(() => {});
+			spy.mockRestore();
+		}
+	}, 15000);
+
 	test("durable force drop allows restart continuation of genuinely new persisted work", async () => {
 		const h = await harness();
 		const cwd = h.root.path();

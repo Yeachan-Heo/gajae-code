@@ -5,3 +5,4 @@
 - Remove the public model-reachable Ultragoal cancellation helper and require a live human-stop session authority to publish a durable cancellation.
 - Preserve newer same-goal resume or pause transitions when stale goal restoration cleanup finishes, instead of disabling or clearing the live controller state.
 - Fence queued follow-up and queued-delivery turn admission behind the same human-stop publication and owned-work settlement check as direct prompts, so an unsettled force-drop cannot start another turn beside surviving goal-owned work.
+- Serialize stopped-history resumption with stop publication and bind it to the stopped marker it observed, so an older message-publication handler cannot overwrite a newer force-drop marker with resumed.
