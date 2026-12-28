@@ -37,6 +37,7 @@ import {
 	OWNER_SCHEMA_VERSION,
 	ownerIdForSession,
 	ownerRelativePath,
+	rebindTaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerLocator,
 	type TaskArtifactOwnerRetirementOutcome,
@@ -792,6 +793,53 @@ describe("owner-aware disk session retirement", () => {
 			}
 		},
 	);
+
+	it("reads retirement journal after a Windows volume serial roundtrip restores the original serial", async () => {
+		const volumeGuid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		const resolveDirectoryIdentity = (pathname: string) => {
+			const stat = fs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true as const,
+				platform: "win32" as const,
+				canonicalPath: `${volumeGuid}\\${path.basename(pathname)}`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = resolveDirectoryIdentity;
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = resolveDirectoryIdentity;
+		const fixture = makeFixture();
+		const persisted = await publishPrepared(fixture);
+		const preparedRecord = journalRecords(fixture.scope.directoryPath).find(
+			entry => entry.record.state === "prepared",
+		);
+		if (!preparedRecord) throw new Error("prepared_journal_record_missing");
+		const evidence = persisted.receipt.taskArtifactOwnerDeletionEvidence;
+		expect(evidence.volumeGuid).toBe(volumeGuid);
+		const currentDev = BigInt(evidence.locator.directoryDev);
+		const nextDev = (currentDev + 1n) & 0xffffffffn;
+		const rebound = rebindTaskArtifactOwnerDeletionEvidence(evidence, currentDev, nextDev, "win32", volumeGuid);
+		const artifactsPath = preparedRecord.path.replace(/prepared\.json$/, "artifacts_removed.json");
+		const transcriptIdentity = preparedRecord.record.transcriptIdentity as Record<string, unknown>;
+		await Bun.write(
+			artifactsPath,
+			`${JSON.stringify({
+				...preparedRecord.record,
+				state: "artifacts_removed",
+				artifactsRemoved: true,
+				transcriptIdentity: { ...transcriptIdentity, dev: nextDev.toString() },
+				taskArtifactOwnerDeletionEvidence: rebound,
+			})}\n`,
+		);
+		const receipt = await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath);
+		expect(receipt?.state).toBe("artifacts_removed");
+		const payloadEntry = receipt?.taskArtifactOwnerDeletionEvidence.treeSnapshot.entries.find(
+			entry => entry.relativePath === "payload.bin",
+		);
+		expect(payloadEntry).toMatchObject({ dev: currentDev.toString(), quarantineDev: currentDev.toString() });
+	});
 
 	for (const phase of ["prepared", "artifacts_removed"] as const) {
 		it(`advances a legacy base-format ${phase} continuation on the same Windows volume`, async () => {

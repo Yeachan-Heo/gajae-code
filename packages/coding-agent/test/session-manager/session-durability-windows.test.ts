@@ -1448,6 +1448,133 @@ describe("managed session Windows durability", () => {
 		}
 	});
 
+	it("protects a renamed committed migration endpoint with a legacy Windows device", async () => {
+		const { cwd, sessionsRoot, scope } = await fixture();
+		const legacy = legacyDirectory(sessionsRoot, cwd);
+		const sourcePath = path.join(legacy, "legacy-renamed-guard.jsonl");
+		const destinationPath = path.join(scope.directoryPath, "legacy-renamed-guard.jsonl");
+		const renamedPath = path.join(scope.directoryPath, "legacy-renamed-guard-renamed.jsonl");
+		await fs.mkdir(legacy, { recursive: true });
+		await fs.mkdir(scope.directoryPath, { recursive: true });
+		const bytes = transcript("legacy-renamed-guard", cwd);
+		await Bun.write(sourcePath, bytes);
+		await Bun.write(destinationPath, bytes);
+		const volume = "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}";
+		const rawLstat = syncFs.lstatSync.bind(syncFs);
+		const rawFstat = syncFs.fstatSync.bind(syncFs);
+		const rawOpen = syncFs.openSync.bind(syncFs);
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionStorageTestHooks.forcePathBacked = true;
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = rawLstat(pathname, { bigint: true }) as syncFs.BigIntStats;
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: `${volume}\\sessions`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		expect(prepareManagedSessionScopeForWriteSync(scope).kind).toBe("resolved");
+		const normalizedDev = 4_294_967_295n;
+		const normalized = (stat: syncFs.BigIntStats) =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: normalizedDev }) as syncFs.BigIntStats;
+		const normalizedPaths = new Set(
+			[sourcePath, destinationPath, renamedPath].map(pathname => path.resolve(pathname)),
+		);
+		const descriptors = new Map<number, string>();
+		const open = vi.spyOn(syncFs, "openSync").mockImplementation(((
+			target: syncFs.PathLike,
+			flags: syncFs.OpenMode,
+			mode?: syncFs.Mode,
+		) => {
+			const fd = rawOpen(target, flags, mode);
+			descriptors.set(fd, path.resolve(String(target)));
+			return fd;
+		}) as typeof syncFs.openSync);
+		const lstat = vi.spyOn(syncFs, "lstatSync").mockImplementation(((
+			target: syncFs.PathLike,
+			options?: syncFs.StatSyncOptions,
+		) => {
+			const stat = rawLstat(target, options) as syncFs.BigIntStats;
+			return typeof stat.dev === "bigint" && normalizedPaths.has(path.resolve(String(target)))
+				? normalized(stat)
+				: stat;
+		}) as typeof syncFs.lstatSync);
+		const fstat = vi.spyOn(syncFs, "fstatSync").mockImplementation(((
+			fd: number,
+			options?: syncFs.StatSyncOptions,
+		) => {
+			const stat = rawFstat(fd, options) as syncFs.BigIntStats;
+			return typeof stat.dev === "bigint" && normalizedPaths.has(descriptors.get(fd) ?? "")
+				? normalized(stat)
+				: stat;
+		}) as typeof syncFs.fstatSync);
+		try {
+			const source = inspectCandidate(sourcePath, "legacy");
+			const destination = inspectCandidate(destinationPath, "v2");
+			if ("code" in source || "code" in destination) throw new Error("Expected inspected receipt candidates");
+			const legacyOperation = legacyStableOperationName(source);
+			if (!legacyOperation) throw new Error("Missing legacy operation name");
+			const receipt = receiptPathFor(scope, source, "committed", legacyOperation);
+			await fs.mkdir(path.dirname(receipt), { recursive: true });
+			normalizedPaths.add(path.resolve(receipt));
+			const legacyDev = "18446744073709551615";
+			await Bun.write(
+				receipt,
+				`${JSON.stringify({
+					schemaVersion: 2,
+					state: "committed",
+					policy: "copy-retain",
+					scope: scopeDigest(scope.platform, scope.canonicalCwd),
+					source: {
+						path: source.path,
+						sessionId: source.sessionId,
+						header: { id: source.sessionId, cwd: source.cwd },
+						identity: {
+							dev: legacyDev,
+							ino: source.identity.ino.toString(),
+							size: source.identity.size,
+							mtimeNs: source.identity.mtimeNs.toString(),
+						},
+						sha256: source.identity.sha256,
+					},
+					destination: {
+						path: destination.path,
+						sessionId: destination.sessionId,
+						header: { id: destination.sessionId, cwd: destination.cwd },
+						identity: {
+							dev: legacyDev,
+							ino: destination.identity.ino.toString(),
+							size: destination.identity.size,
+							mtimeNs: destination.identity.mtimeNs.toString(),
+						},
+						sha256: destination.identity.sha256,
+					},
+					artifactManifest: [],
+				})}\n`,
+			);
+			await fs.rename(destinationPath, renamedPath);
+			const current = inspectCandidate(renamedPath, "v2");
+			if ("code" in current) throw new Error("Expected inspected renamed candidate");
+			expect(current.identity.dev).toBe(normalizedDev);
+			const artifacts = captureTranscriptArtifactApproval(renamedPath);
+			await expect(
+				deleteManagedSessionCandidate(scope, current, {
+					path: current.path,
+					sessionId: current.sessionId,
+					identity: { ...current.identity, artifacts },
+				}),
+			).resolves.toMatchObject({ kind: "error", code: "migration_busy", message: "migration_busy" });
+			expect(syncFs.existsSync(renamedPath)).toBe(true);
+			expect(syncFs.existsSync(sourcePath)).toBe(true);
+		} finally {
+			open.mockRestore();
+			lstat.mockRestore();
+			fstat.mockRestore();
+		}
+	});
+
 	it("recovers a base-version detached receipt after a verified Windows serial change", async () => {
 		const interrupted = await interruptedArtifactMigration("base-serial-verified", "clean");
 		vi.restoreAllMocks();

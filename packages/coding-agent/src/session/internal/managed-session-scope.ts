@@ -610,7 +610,7 @@ function matchesVerifiedManagedDeleteRecord(recorded: RetiredTarget, prepared: R
 		recorded.artifactsAbsentAtAuthorization === prepared.artifactsAbsentAtAuthorization &&
 		deepSame(recorded.expectedArtifactsIdentity, prepared.expectedArtifactsIdentity) &&
 		deepSame(recorded.expectedArtifactsTree, prepared.expectedArtifactsTree) &&
-		deepSame(recorded.taskArtifactOwnerDeletionEvidence, prepared.taskArtifactOwnerDeletionEvidence)
+		sameDeletionEvidence(recorded.taskArtifactOwnerDeletionEvidence, prepared.taskArtifactOwnerDeletionEvidence)
 	);
 }
 
@@ -1907,7 +1907,7 @@ function managedGcOwnerCleanupAuthority(scope: ManagedScope, lock: ManagedStorag
 					receipt.transcriptPath !== exceptTranscriptPath &&
 					receipt.state === "owner_retired" &&
 					receipt.taskArtifactOwnerRetirementOutcome?.kind === "completed" &&
-					deepSame(receipt.taskArtifactOwnerDeletionEvidence, evidence),
+					sameDeletionEvidence(receipt.taskArtifactOwnerDeletionEvidence, evidence),
 			);
 			return match
 				? {
@@ -2844,6 +2844,13 @@ function targetFromPreparedRecord(value: unknown, transcriptPath: string): Manag
 function deepSame(left: unknown, right: unknown): boolean {
 	return util.isDeepStrictEqual(left, right);
 }
+function sameDeletionEvidence(
+	left: TaskArtifactOwnerDeletionEvidence | undefined,
+	right: TaskArtifactOwnerDeletionEvidence | undefined,
+): boolean {
+	if (left === undefined || right === undefined) return left === right;
+	return sameTaskArtifactOwnerDeletionEvidence(left, right);
+}
 function readManagedGcPreparedAuthority(
 	scope: ManagedScope,
 	transcriptPath: string,
@@ -2893,7 +2900,7 @@ function assertSameManagedGcImmutableAuthority(
 ): void {
 	if (
 		!sameManagedGcTarget(prepared, next) ||
-		!deepSame(prepared.taskArtifactOwnerDeletionEvidence, next.taskArtifactOwnerDeletionEvidence)
+		!sameDeletionEvidence(prepared.taskArtifactOwnerDeletionEvidence, next.taskArtifactOwnerDeletionEvidence)
 	)
 		throw new Error("task_artifact_owner_continuation_evidence_mismatch");
 }
@@ -4526,7 +4533,7 @@ export async function publishManagedGcSessionRetirementReceipt(
 		if (
 			persisted.state !== expectedState ||
 			(expectedState === "owner_pending" && persisted.ownerRetirementAttempt !== attempt) ||
-			!deepSame(persisted.taskArtifactOwnerDeletionEvidence, parsed.taskArtifactOwnerDeletionEvidence)
+			!sameDeletionEvidence(persisted.taskArtifactOwnerDeletionEvidence, parsed.taskArtifactOwnerDeletionEvidence)
 		)
 			throw new Error("durability_failed");
 		return persisted;
@@ -6478,7 +6485,10 @@ async function cleanupCompleted(scope: ManagedScope, tombstone: string, target: 
 		if (
 			target.taskArtifactOwnerDeletionEvidence &&
 			(ownerReceipt?.state !== "owner_retired" ||
-				!deepSame(ownerReceipt.taskArtifactOwnerDeletionEvidence, target.taskArtifactOwnerDeletionEvidence))
+				!sameDeletionEvidence(
+					ownerReceipt.taskArtifactOwnerDeletionEvidence,
+					target.taskArtifactOwnerDeletionEvidence,
+				))
 		)
 			return false;
 		const value: unknown = JSON.parse(
@@ -6503,7 +6513,10 @@ function cleanupCompletedRecordMatches(
 	if (
 		target.taskArtifactOwnerDeletionEvidence &&
 		(ownerReceipt?.state !== "owner_retired" ||
-			!deepSame(ownerReceipt.taskArtifactOwnerDeletionEvidence, target.taskArtifactOwnerDeletionEvidence))
+			!sameDeletionEvidence(
+				ownerReceipt.taskArtifactOwnerDeletionEvidence,
+				target.taskArtifactOwnerDeletionEvidence,
+			))
 	)
 		return false;
 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -6597,7 +6610,10 @@ async function publishCleanupCompleted(
 	if (
 		target.taskArtifactOwnerDeletionEvidence &&
 		(ownerReceipt?.state !== "owner_retired" ||
-			!deepSame(ownerReceipt.taskArtifactOwnerDeletionEvidence, target.taskArtifactOwnerDeletionEvidence))
+			!sameDeletionEvidence(
+				ownerReceipt.taskArtifactOwnerDeletionEvidence,
+				target.taskArtifactOwnerDeletionEvidence,
+			))
 	)
 		throw new Error("durability_failed");
 	const ownerOutcome = ownerReceipt?.taskArtifactOwnerRetirementOutcome;
@@ -7564,10 +7580,21 @@ function pendingMigrationForDelete(scope: ManagedScope, candidate: ManagedCandid
 	};
 	// A migration endpoint can be renamed even after commit. Compare the
 	// persisted file identity without following paths from receipt data.
-	const sameFile = (endpoint: Endpoint): boolean =>
-		verified &&
-		endpoint.identity?.dev === String(candidate.identity.dev) &&
-		endpoint.identity.ino === String(candidate.identity.ino);
+	const platform = managedScopePlatform(scope);
+	const candidateDev = canonicalPersistedDeviceId(candidate.identity.dev, platform);
+	const sameFile = (endpoint: Endpoint): boolean => {
+		if (
+			!verified ||
+			typeof endpoint.identity?.dev !== "string" ||
+			endpoint.identity.ino !== String(candidate.identity.ino)
+		)
+			return false;
+		try {
+			return canonicalPersistedDeviceId(BigInt(endpoint.identity.dev), platform) === candidateDev;
+		} catch {
+			return false;
+		}
+	};
 	const expectedScope = scopeDigest(scope.platform, scope.canonicalCwd);
 	for (const name of names) {
 		if (!name.endsWith(".json")) continue;
