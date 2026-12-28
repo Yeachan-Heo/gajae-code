@@ -6173,6 +6173,7 @@ async function streamAssistantResponse(
 	const apiKeyResolution = config.getApiKey ? await config.getApiKey(config.model.provider) : undefined;
 	const resolvedKey = typeof apiKeyResolution === "string" ? apiKeyResolution : apiKeyResolution?.apiKey;
 	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
+	const sourceMessages = config.resolveProviderRequestModel ? context.messages.slice() : undefined;
 	let messages = context.messages;
 	// Revoke before invoking any caller-controlled transform so it cannot retain
 	// a live authenticated object and restore its role for a later custom stream.
@@ -6195,7 +6196,7 @@ async function streamAssistantResponse(
 	// normalization, tool schemas, and append-only prefixes are prepared.
 	if (config.resolveProviderRequestModel) {
 		const preparedContext = messages === context.messages ? context : { ...context, messages };
-		config.model = config.resolveProviderRequestModel(config.model, preparedContext);
+		config.model = config.resolveProviderRequestModel(config.model, preparedContext, sourceMessages);
 	}
 
 	// Convert to LLM-compatible messages (AgentMessage[] → Message[]) and normalize at the LLM boundary.

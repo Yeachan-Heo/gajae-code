@@ -2579,6 +2579,76 @@ describe("AgentSession active model rebind after a provider configuration change
 				});
 			});
 
+			it("refuses a smaller refreshed contextWindow when transformed history changes the anchored prefix", async () => {
+				const a = endpoint();
+				const insertBeforeAnchor: ExtensionFactory = api => {
+					api.on("context", async event => {
+						const messages = [...event.messages];
+						const anchorIndex = messages.findLastIndex(message => message.role === "assistant");
+						if (anchorIndex >= 0) {
+							messages.splice(anchorIndex, 0, {
+								role: "user" as const,
+								content: "x".repeat(200_000),
+								timestamp: Date.now(),
+							});
+						}
+						return { messages };
+					});
+				};
+				const { session, registry, modelsPath } = await sdkSetup(a.url, { extensions: [insertBeforeAnchor] });
+				const currentModel = session.model;
+				if (!currentModel) throw new Error("Expected an active model");
+				session.agent.appendMessage({
+					role: "user",
+					content: "earlier",
+					timestamp: Date.now() - 20_000,
+				});
+				session.agent.appendMessage({
+					role: "assistant",
+					content: [{ type: "text", text: "short reply" }],
+					api: currentModel.api,
+					provider: currentModel.provider,
+					model: currentModel.id,
+					usage: {
+						input: 9_000,
+						output: 1_000,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 10_000,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: Date.now() - 10_000,
+				});
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, { contextWindow: 30_000 }));
+				await registry.refresh("offline");
+				release.resolve();
+
+				await prompting;
+				expect(a.hits.count).toBe(0);
+				expect(session.model?.contextWindow).toBe(32_768);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage: unavailableMessage,
+				});
+			});
+
 			it("fails closed when a prompt-preparation contextWindow shrink does not fit the transformed context", async () => {
 				const a = endpoint();
 				const started = Promise.withResolvers<void>();

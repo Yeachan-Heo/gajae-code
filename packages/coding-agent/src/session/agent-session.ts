@@ -8645,8 +8645,11 @@ export class AgentSession {
 				message => this.#requestScopedType(message) !== undefined,
 			);
 		});
-		this.agent.setProviderRequestModelResolver((model, context) =>
-			this.#resolveProviderRequestModel(model, context.messages, { validateTransformedContext: true }),
+		this.agent.setProviderRequestModelResolver((model, context, sourceMessages) =>
+			this.#resolveProviderRequestModel(model, context.messages, {
+				validateTransformedContext: true,
+				sourceMessages,
+			}),
 		);
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.#rebuildSystemPrompt = config.rebuildSystemPrompt;
@@ -30003,13 +30006,18 @@ export class AgentSession {
 	 * Increases always fit. A shrink (or a newly published window replacing an unknown one) must
 	 * still satisfy the same size and compaction rules the pre-prompt checks apply.
 	 */
-	#contextWindowRebindFits(captured: Model, replacement: Model, preparedMessages?: readonly AgentMessage[]): boolean {
+	#contextWindowRebindFits(
+		captured: Model,
+		replacement: Model,
+		preparedMessages?: readonly AgentMessage[],
+		sourceMessages?: readonly AgentMessage[],
+	): boolean {
 		const capturedWindow = captured.contextWindow ?? 0;
 		const replacementWindow = replacement.contextWindow ?? 0;
 		if (replacementWindow <= 0) return true;
 		if (capturedWindow > 0 && replacementWindow >= capturedWindow) return true;
 		if (preparedMessages === undefined) return false;
-		return this.#preparedContextFitsWindow(preparedMessages, replacementWindow);
+		return this.#preparedContextFitsWindow(preparedMessages, replacementWindow, sourceMessages);
 	}
 
 	/** Record a smaller-window replacement adopted before context transformation for final validation. */
@@ -30030,7 +30038,7 @@ export class AgentSession {
 	#resolveProviderRequestModel(
 		model: Model,
 		preparedMessages?: readonly AgentMessage[],
-		options?: { validateTransformedContext?: boolean },
+		options?: { validateTransformedContext?: boolean; sourceMessages?: readonly AgentMessage[] },
 	): Model {
 		const registry = this.#modelRegistry;
 		if (registry.isCatalogModel?.(model) !== true) return model;
@@ -30042,7 +30050,7 @@ export class AgentSession {
 				this.#pendingTransformedWindowValidation.delete(model);
 				if (
 					preparedMessages !== undefined &&
-					!this.#preparedContextFitsWindow(preparedMessages, model.contextWindow ?? 0)
+					!this.#preparedContextFitsWindow(preparedMessages, model.contextWindow ?? 0, options.sourceMessages)
 				) {
 					throw new ModelUnavailableError(model);
 				}
@@ -30057,7 +30065,7 @@ export class AgentSession {
 		if (!util.isDeepStrictEqual(model.input, binding.input)) return model;
 		// A smaller context window must still fit the prepared context; otherwise leave the captured
 		// row so dispatch refuses rather than sending unchecked against the refreshed window.
-		if (!this.#contextWindowRebindFits(model, binding, preparedMessages)) return model;
+		if (!this.#contextWindowRebindFits(model, binding, preparedMessages, options?.sourceMessages)) return model;
 		if (options?.validateTransformedContext) this.#pendingTransformedWindowValidation.delete(binding);
 		else this.#trackTransformedWindowValidation(model, binding);
 		// A model-scoped tool change needs prompt preparation and prefix resynchronization
@@ -45633,22 +45641,41 @@ export class AgentSession {
 	}
 
 	/** Estimate the exact prepared provider context against the compaction heuristic. */
-	#estimatePreparedContextTokens(messages: readonly AgentMessage[]): number {
+	#estimatePreparedContextTokens(messages: readonly AgentMessage[], sourceMessages?: readonly AgentMessage[]): number {
 		return this.#estimateContextTokensWith(
 			message => this.#estimateMessageCompactionDeltaTokens(message),
 			undefined,
 			undefined,
 			messages,
+			sourceMessages,
 		).tokens;
+	}
+
+	/** Whether a transformed message list keeps the measured-usage prefix unchanged. */
+	#anchorPrefixMatchesSource(
+		messages: readonly AgentMessage[],
+		anchorIndex: number,
+		sourceMessages: readonly AgentMessage[],
+	): boolean {
+		if (sourceMessages.length <= anchorIndex) return false;
+		for (let i = 0; i <= anchorIndex; i++) {
+			if (messages[i] === sourceMessages[i]) continue;
+			if (!util.isDeepStrictEqual(messages[i], sourceMessages[i])) return false;
+		}
+		return true;
 	}
 
 	/**
 	 * Whether an already prepared request still fits a replacement model's smaller context window
 	 * under the same size and compaction rules the pre-prompt checks apply.
 	 */
-	#preparedContextFitsWindow(messages: readonly AgentMessage[], contextWindow: number): boolean {
+	#preparedContextFitsWindow(
+		messages: readonly AgentMessage[],
+		contextWindow: number,
+		sourceMessages?: readonly AgentMessage[],
+	): boolean {
 		if (contextWindow <= 0) return true;
-		const contextTokens = this.#estimatePreparedContextTokens(messages);
+		const contextTokens = this.#estimatePreparedContextTokens(messages, sourceMessages);
 		if (contextTokens > contextWindow) return false;
 		const compactionSettings = this.settings.getGroup("compaction");
 		if (!compactionSettings.enabled || compactionSettings.strategy === "off") return true;
@@ -45663,6 +45690,7 @@ export class AgentSession {
 		boundaryTs?: number,
 		knownAnchor?: { index: number; usage: Usage } | undefined,
 		messageList?: readonly AgentMessage[],
+		sourceMessages?: readonly AgentMessage[],
 	): {
 		tokens: number;
 		anchored: boolean;
@@ -45673,6 +45701,9 @@ export class AgentSession {
 			const latestCompaction = getLatestCompactionEntry(this.sessionManager.getBranch());
 			boundaryTs = latestCompaction ? new Date(latestCompaction.timestamp).getTime() : 0;
 			anchor = this.#findAnchorableUsageIndex(messages, boundaryTs);
+		}
+		if (anchor && sourceMessages && !this.#anchorPrefixMatchesSource(messages, anchor.index, sourceMessages)) {
+			anchor = undefined;
 		}
 
 		if (!anchor) {
