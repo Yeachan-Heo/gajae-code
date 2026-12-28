@@ -2645,6 +2645,8 @@ type ProviderRefreshFence = (
 	sessionOnlyRecovery?: boolean;
 	/** Only the setup commit records which configured listings still need an online probe. */
 	incompleteListings?: Set<string>;
+	/** Setup completion requires an actual current response, even if settings now skip the probe. */
+	requiredSetupListing?: string;
 };
 /** A queued commit reload; `settled` never rejects, a failure is recorded instead. */
 type SavedModelCommit = {
@@ -4622,6 +4624,7 @@ export class ModelRegistry {
 						providerId,
 						generation: providerRefreshGeneration,
 						refreshOAuth,
+						requiredSetupListing: finishSetup ? providerId : undefined,
 					},
 					credentialSessionId,
 				);
@@ -6606,7 +6609,21 @@ export class ModelRegistry {
 		);
 		// A failed request can resolve normally with a stale or unavailable catalog.
 		// Such a result cannot establish that a saved model was withdrawn.
+		const required = providerRefresh?.requiredSetupListing;
 		let discoveryComplete = builtInDiscovery.complete;
+		if (required !== undefined) {
+			const result = configuredDiscoveries.get(required);
+			const state = this.#discoveryManager.getState(required);
+			if (
+				!result?.current ||
+				!result.fetched ||
+				!state ||
+				state.stale ||
+				state.error !== undefined ||
+				(state.status !== "ok" && state.status !== "empty")
+			)
+				discoveryComplete = false;
+		}
 		// A targeted configured probe cannot prove missing built-in credentials.
 		if (!builtInDiscovery.complete && providerRefresh) providerRefresh.incompleteListings = undefined;
 		const authoritativeConfiguredDiscoveryProviders = new Set<string>();

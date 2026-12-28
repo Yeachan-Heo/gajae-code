@@ -4749,8 +4749,11 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			"foreign scope",
 			"replaced",
 			"other incomplete",
+			"disabled",
 		])("targeted setup publication only completes the same pending generation (%s)", async mode => {
 			const provider = "fixture-commit";
+			const scoped = Settings.isolated();
+			modelRegistry.setScopedSettings(scoped);
 			await seedProviders(
 				mode === "other incomplete"
 					? { [provider]: OLD, "fixture-second": "another.example.test" }
@@ -4772,8 +4775,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				fs.renameSync(staged, modelsPath);
 				replacement.settled();
 			}
+			if (mode === "disabled") scoped.override("disabledProviders", [provider]);
 			await modelRegistry.refreshProvider(provider, "online", mode === "foreign scope" ? "foreign" : commitScope);
-			expect(modelRegistry.find(provider, "fallback-model")).toBeDefined();
+			if (mode === "disabled") expect(_hosts.seen).toEqual([]);
+			else expect(modelRegistry.find(provider, "fallback-model")).toBeDefined();
 			expect(providerReloadPending(modelsPath)).toBe(mode !== "complete");
 			if (mode !== "complete") return;
 			await modelRegistry.dispose();
