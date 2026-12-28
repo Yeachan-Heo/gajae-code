@@ -39,13 +39,15 @@ function codexResponse(step: number): Response {
 }
 
 describe("Codex startup discovery", () => {
-	for (const change of ["limits", "endpoint", "disabled"] as const) {
+	for (const change of ["limits", "endpoint", "disabled", "switch", "switch-endpoint", "switch-late"] as const) {
 		test(`first tool turn waits for the scoped catalog: ${change}`, async () => {
 			using tmp = TempDir.createSync("gjc-startup-codex-");
 			const cwd = tmp.path();
 			await Bun.write(path.join(cwd, "note.txt"), "startup catalog fixture\n");
 			const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 			authStorage.setRuntimeApiKey("openai-codex", "test-key");
+			const switching = change.startsWith("switch");
+			if (switching) authStorage.setRuntimeApiKey("openai", "test-key");
 			const settings = Settings.isolated({ "compaction.enabled": false, "providers.openaiWebsockets": "off" });
 			const registry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"), settings, {
 				agentDir: cwd,
@@ -56,6 +58,7 @@ describe("Codex startup discovery", () => {
 				const url = new URL(input instanceof Request ? input.url : String(input));
 				if (url.hostname === "registry.npmjs.org") return Response.json({ version: "0.153.4" });
 				if (!url.pathname.endsWith("/responses")) return new Response(null, { status: 404 });
+				if (switching && url.hostname === "api.openai.com") return codexResponse(0);
 				sent.push(String(init?.body));
 				return codexResponse(sent.length);
 			});
@@ -65,7 +68,7 @@ describe("Codex startup discovery", () => {
 				agentDir: cwd,
 				authStorage,
 				modelRegistry: registry,
-				model,
+				model: switching ? registry.find("openai", "gpt-6.3-astra")! : model,
 				settings,
 				sessionManager: SessionManager.inMemory(cwd),
 				toolNames: ["read"],
@@ -88,7 +91,8 @@ describe("Codex startup discovery", () => {
 					thinking: { ...model.thinking!, defaultLevel: undefined },
 				};
 				if (model.wireModelId === undefined) delete discovered.wireModelId;
-				if (change === "endpoint") discovered.baseUrl = "https://other.example.test";
+				if (change === "endpoint" || change === "switch-endpoint")
+					discovered.baseUrl = "https://other.example.test";
 				let row: Model | undefined = model;
 				using _refresh = vi.spyOn(registry, "refresh").mockImplementation(async () => {
 					await release.promise;
@@ -106,7 +110,18 @@ describe("Codex startup discovery", () => {
 				using _owned = vi
 					.spyOn(registry, "isCatalogModel")
 					.mockImplementation(candidate => candidate === discovered || owned(candidate));
-				registry.refreshInBackground("online-if-uncached", session.credentialSessionId);
+				if (change !== "switch-late")
+					registry.refreshInBackground("online-if-uncached", session.credentialSessionId);
+				if (switching) {
+					await session.prompt("Say hello.");
+					expect(session.messages.at(-1)).toMatchObject({
+						role: "assistant",
+						provider: "openai",
+						stopReason: "stop",
+					});
+					await session.setModel(model);
+					if (change === "switch-late") row = discovered;
+				}
 				expect(registry.pendingStartupDiscovery("another-session")).toBeUndefined();
 				const pending = registry.pendingStartupDiscovery.bind(registry);
 				using _joined = vi.spyOn(registry, "pendingStartupDiscovery").mockImplementation(scope => {
@@ -119,7 +134,7 @@ describe("Codex startup discovery", () => {
 				expect(sent).toHaveLength(0);
 				release.resolve();
 				await prompt;
-				if (change === "limits") {
+				if (change === "limits" || change === "switch") {
 					expect(session.model).toBe(discovered);
 					expect(sent).toHaveLength(2);
 					expect(sent[1]).toContain("startup catalog fixture");
