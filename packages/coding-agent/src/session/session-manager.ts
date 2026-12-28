@@ -211,6 +211,7 @@ import {
 	type ManagedBoundedAppendExpectation,
 	ManagedCommittedMutationError,
 	type ManagedDirectoryRoot,
+	ManagedReplaceError,
 	ManagedSessionDescendantStore,
 	type ManagedSessionSecurityPolicy,
 	ManagedTreeRemovalError,
@@ -2087,8 +2088,8 @@ const MANAGED_PRE_MUTATION_REPLACEMENT_CODES = new Set([
 ]);
 
 /** A replacement failure whose native result proves no destination mutation was published. */
-function isPreMutationReplacementRefusal(error: ManagedReplaceError): boolean {
-	if (error.stage !== "replacement") return false;
+function isPreMutationReplacementRefusal(error: unknown): boolean {
+	if (!(error instanceof ManagedReplaceError) || error.stage !== "replacement") return false;
 	if (
 		error.detachedPath !== undefined ||
 		error.retainedSuccessorPath !== undefined ||
@@ -2103,8 +2104,8 @@ function isPreMutationReplacementRefusal(error: ManagedReplaceError): boolean {
 
 /**
  * The managed store's cross-process identity fence refused this write before writing it: another
- * writer changed the transcript. The message is its only channel, and only a raw (unwrapped)
- * refusal counts: a {@link ManagedCommittedMutationError} means the write may have landed (on
+ * writer changed the transcript. Only an identity-specific code or raw refusal message
+ * counts: a {@link ManagedCommittedMutationError} means the write may have landed (on
  * macOS a `source_changed` can come from the check after publication), so it stays uncertain.
  * The managed append and rewrite convert a refusal to {@link ManagedAppendIdentityMismatchError},
  * the operator stop.
@@ -2112,11 +2113,8 @@ function isPreMutationReplacementRefusal(error: ManagedReplaceError): boolean {
 function isPreWriteIdentityRefusal(error: unknown): boolean {
 	if (error instanceof ManagedAppendIdentityMismatchError) return true;
 	if (error instanceof ManagedCommittedMutationError) return false;
-	if (error instanceof ManagedReplaceError) {
-		// A busy refusal is retryable and handled separately; it is still pre-mutation.
-		if (error.stage !== "replacement" || isTranscriptBusy(error)) return false;
-		return isPreMutationReplacementRefusal(error);
-	}
+	if (error instanceof ManagedReplaceError)
+		return error.code === "identity_mismatch" && isPreMutationReplacementRefusal(error);
 	return error instanceof Error && MANAGED_PRE_WRITE_REFUSAL_MESSAGES.has(error.message);
 }
 
@@ -2280,8 +2278,8 @@ export function reconcileUncertainAppend(input: AppendReconciliationInput): Appe
  * Map an append failure to a durability outcome.
  *
  * The persistence layer already distinguishes a pre-write rejection from a write that
- * may have landed, so classification is by error shape, not by "the call threw". Only a
- * foreign-writer identity rejection and a prior-failure phase are provably clean; a
+ * may have landed, so classification is by error shape, not by "the call threw". A
+ * proven pre-mutation refusal or a prior-failure phase leaves this entry uncommitted; a
  * retained near-limit entry or a committed-uncertain managed mutation stays resident in
  * the graph and must be reconciled instead of retried.
  */
@@ -2290,7 +2288,8 @@ function classifyAppendFailure(error: unknown): DurableAppendOutcome {
 	// Enforce's write gate refuses before writing, and the entry is rolled back.
 	if (isOwnershipWriteRefusal(error)) return { kind: "not_committed", error };
 	if (error instanceof SessionAppendPersistenceError) {
-		if (error.phase === "prior_failure") return { kind: "not_committed", error };
+		if (error.phase === "prior_failure" || isPreMutationReplacementRefusal(error.persistenceError))
+			return { kind: "not_committed", error };
 		return { kind: "unknown", id: error.entryId, error };
 	}
 	// A retained near-limit entry has no id on the error, but it is still resident, so its
@@ -19046,6 +19045,7 @@ export class SessionManager {
 						if (write) write.handedOff = false;
 						throw new ManagedAppendIdentityMismatchError(relativePath);
 					}
+					if (write && isPreMutationReplacementRefusal(err)) write.handedOff = false;
 					throw err;
 				}
 				const descriptor = store.descriptorExpected(relativePath);
@@ -22035,7 +22035,10 @@ export class SessionManager {
 			} catch (err) {
 				// Never reinterpret a post-write failure based on a later descriptor lookup.
 				const missing = expected && isEnoent(err);
-				if (!missing && !isPreWriteIdentityRefusal(err)) throw err;
+				if (!missing && !isPreWriteIdentityRefusal(err)) {
+					if (isPreMutationReplacementRefusal(err)) write.handedOff = false;
+					throw err;
+				}
 				write.handedOff = false;
 				if (!expected) throw new ManagedAppendIdentityMismatchError(relativePath);
 				let predecessorMissing = false;
@@ -22494,7 +22497,10 @@ export class SessionManager {
 			// can rebuild the resident store before it is refused). Any other failure is
 			// reported as a change. Caches built while the entry was resident go either way.
 			const refusedBeforeWrite =
-				isPreWriteIdentityRefusal(error) || isOwnershipWriteRefusal(error) || isRetryableTranscriptRefusal(error);
+				isPreWriteIdentityRefusal(error) ||
+				isPreMutationReplacementRefusal(error) ||
+				isOwnershipWriteRefusal(error) ||
+				isRetryableTranscriptRefusal(error);
 			const onlyThisAppendMoved =
 				this.#entryRevision === previousRevisions.entry + 1 &&
 				this.#leafRevision === previousRevisions.leaf + 1 &&

@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { isEmbeddedAppendRefused, isEmbeddedWriteUncertain } from "../src/sdk/embedding";
 import { MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../src/sdk/session-readonly/inspection";
-import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
+import { ManagedReplaceError, ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 import {
 	SessionAppendPersistenceError,
 	SessionManager,
@@ -594,6 +594,45 @@ describe("SessionManager managed append overflow recovery", () => {
 		await resumed.flush();
 		expect(await Bun.file(file).text()).toContain("resident only");
 		await resumed.close();
+	});
+
+	it("keeps Windows access denial during near-limit recovery uncommitted without blaming another writer", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		fs.mkdirSync(cwd);
+		const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, path.join(root, "agent")));
+		const session = { sessionManager: manager };
+		const first = manager.appendMessage({ role: "user", content: "original", timestamp: 1 });
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const file = manager.getSessionFile()!;
+		const before = await Bun.file(file).text();
+		const failure = new ManagedReplaceError(
+			{ ok: false, code: "access_denied", windowsErrorCode: "0xC0000022" },
+			"receipt",
+			"replacement",
+		);
+		const store = ManagedSessionDescendantStore.prototype;
+		const append = vi.spyOn(store, "appendExpectedSync").mockImplementationOnce(() => {
+			throw new Error("content_too_large");
+		});
+		const replace = vi.spyOn(store, "replaceExpectedIdentitySync").mockImplementationOnce(() => {
+			throw failure;
+		});
+		try {
+			const outcome = await manager.appendMessageDurably({ role: "user", content: "second", timestamp: 2 });
+			expect(outcome.kind).toBe("not_committed");
+			if (outcome.kind === "not_committed") expect(outcome.error).toBeInstanceOf(SessionAppendPersistenceError);
+			expect(manager.getLatchedPersistenceFailure()).toBe(failure);
+			expect(manager.getLeafId()).toBe(first);
+			expect(await Bun.file(file).text()).toBe(before);
+			expect(isEmbeddedWriteUncertain(session)).toBe(false);
+			expect(isEmbeddedAppendRefused(session)).toBe(false);
+		} finally {
+			append.mockRestore();
+			replace.mockRestore();
+			await expect(manager.close()).rejects.toBe(failure);
+		}
 	});
 
 	it.each([

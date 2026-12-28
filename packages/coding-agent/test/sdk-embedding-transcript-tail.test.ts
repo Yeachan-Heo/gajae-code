@@ -308,7 +308,11 @@ test("keeps publication uncertainty after a preparation failure while a disk-ful
 	await expect(sessionManager.close()).rejects.toBe(latched);
 });
 
-test("treats a pre-mutation acl_present replacement refusal as definite", async () => {
+test.each([
+	"acl_present",
+	"access_denied",
+	"identity_mismatch",
+] as const)("classifies pre-mutation replacement evidence for %s", async code => {
 	const { cwd, destination } = await store();
 	const sessionManager = SessionManager.create(cwd, destination);
 	const session = { sessionManager };
@@ -317,19 +321,28 @@ test("treats a pre-mutation acl_present replacement refusal as definite", async 
 	await sessionManager.flush();
 	const file = sessionManager.getSessionFile()!;
 	const before = await Bun.file(file).text();
+	const failure = new ManagedReplaceError(
+		{ ok: false, code, windowsErrorCode: code === "access_denied" ? "0xC0000022" : undefined },
+		"receipt",
+		"replacement",
+	);
 	const spy = vi
 		.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync")
 		.mockImplementationOnce(() => {
-			throw new ManagedReplaceError({ ok: false, code: "acl_present" }, "receipt", "replacement");
+			throw failure;
 		});
 	let latched: unknown;
 	try {
-		await expect(sessionManager.rewriteEntries()).rejects.toThrow("managed_append_identity_mismatch");
+		const mismatch = code === "identity_mismatch";
+		const rewrite = sessionManager.rewriteEntries();
+		if (mismatch) await expect(rewrite).rejects.toThrow("managed_append_identity_mismatch");
+		else await expect(rewrite).rejects.toBe(failure);
 		latched = sessionManager.getLatchedPersistenceFailure();
-		expect(latched).toBeInstanceOf(ManagedAppendIdentityMismatchError);
+		if (mismatch) expect(latched).toBeInstanceOf(ManagedAppendIdentityMismatchError);
+		else expect(latched).toBe(failure);
 		expect(await Bun.file(file).text()).toBe(before);
 		expect(isEmbeddedWriteUncertain(session)).toBe(false);
-		expect(isEmbeddedAppendRefused(session)).toBe(true);
+		expect(isEmbeddedAppendRefused(session)).toBe(mismatch);
 	} finally {
 		spy.mockRestore();
 		await expect(sessionManager.close()).rejects.toBe(latched);
