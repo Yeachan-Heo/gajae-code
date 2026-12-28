@@ -49,7 +49,7 @@ import { emitHostStatus } from "../utils/host-status";
 import { consumeInjectedOptimisticSignature } from "../utils/injected-user-submission";
 import { parseIrcMessage } from "../utils/irc-message";
 import { ringTerminalBell } from "../utils/terminal-bell";
-import { addChatChild, argsWithPartialJson } from "../utils/ui-helpers";
+import { addChatChild, argsWithPartialJson, rememberSettledTask } from "../utils/ui-helpers";
 
 type AgentSessionEventKind = AgentSessionEvent["type"];
 
@@ -946,11 +946,9 @@ export class EventController {
 		if (component) {
 			const asyncState = (event.partialResult.details as { async?: { state?: string } } | undefined)?.async?.state;
 			const isFinalAsyncState = asyncState === "completed" || asyncState === "failed";
-			component.updateResult(
-				{ ...event.partialResult, isError: asyncState === "failed" },
-				!isFinalAsyncState,
-				event.toolCallId,
-			);
+			const result = { ...event.partialResult, isError: asyncState === "failed" };
+			component.updateResult(result, !isFinalAsyncState, event.toolCallId);
+			if (isFinalAsyncState && event.toolName === "task") rememberSettledTask(this.ctx.ui, event.toolCallId, result);
 			this.#consumeToolVisibleChange(component);
 
 			if (isFinalAsyncState) {

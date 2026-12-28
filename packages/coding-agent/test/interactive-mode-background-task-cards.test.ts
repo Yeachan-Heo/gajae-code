@@ -434,6 +434,8 @@ describe("background Task cards in InteractiveMode", () => {
 			for (const snapshot of finalCards) expect(cards.filter(text => text === snapshot)).toHaveLength(1);
 			expect(mode.pendingTools.size).toBe(0);
 		};
+		mode.rebuildInitialMessages("reconcile-same-transcript", context);
+		expect(plain(mode.chatContainer.render(100)).join("\n")).not.toContain("Task: executor");
 		const hidden = mode.hideThinkingBlock;
 		mode.toggleThinkingBlockVisibility();
 		expect(mode.hideThinkingBlock).toBe(!hidden);

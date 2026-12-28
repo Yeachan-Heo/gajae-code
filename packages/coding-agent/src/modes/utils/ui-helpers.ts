@@ -23,7 +23,6 @@ import {
 	hubReceiptOptions,
 	providerToolDisplayResult,
 	ToolExecutionComponent,
-	type ToolExecutionHandle,
 } from "../../modes/components/tool-execution";
 import { UserMessageComponent } from "../../modes/components/user-message";
 import { restorePreflightDraft } from "../../modes/controllers/input-controller";
@@ -67,8 +66,10 @@ import {
 export type { TranscriptRebuildPolicy } from "../../modes/types";
 
 export function prepareTranscriptRebuild(ui: TUI, policy: TranscriptRebuildPolicy): void {
-	if (policy === "replace-identity") ui.resetViewportAnchorIntent();
-	else ui.prepareViewportAnchorForTranscriptRebuild();
+	if (policy === "replace-identity") {
+		settledTasks.delete(ui);
+		ui.resetViewportAnchorIntent();
+	} else ui.prepareViewportAnchorForTranscriptRebuild();
 }
 
 export const RESUME_PROGRESS_COMMIT_TIMEOUT_MS = 250;
@@ -277,7 +278,7 @@ function canMountResumeProgressLease(ctx: Pick<InteractiveModeContext, "ui" | "s
 }
 type TextBlock = { type: "text"; text: string };
 interface RenderInitialMessagesOptions {
-	previousTools?: ReadonlyMap<string, ToolExecutionHandle>;
+	preserveBackgroundTools?: boolean;
 	preserveExistingChat?: boolean;
 }
 
@@ -308,6 +309,30 @@ const CHAT_CHILD_CAP = 400;
 const CHAT_COLLAPSE_BATCH_SIZE = 300;
 
 const chatChildAddedAt = new WeakMap<Component, number>();
+
+// A redraw can bring back cards that live rendering collapsed. Retain results,
+// not disposed renderers, within the same transcript and display budget.
+interface SettledTask {
+	jobId: string;
+	result: Parameters<ToolExecutionComponent["updateResult"]>[0];
+}
+const settledTasks = new WeakMap<TUI, Map<string, SettledTask>>();
+
+export function rememberSettledTask(ui: TUI, callId: string, result: SettledTask["result"]): void {
+	const jobId = result.details?.async?.jobId;
+	if (typeof jobId !== "string" || !jobId) return;
+	let cards = settledTasks.get(ui);
+	if (!cards) {
+		cards = new Map();
+		settledTasks.set(ui, cards);
+	}
+	cards.delete(callId);
+	cards.set(callId, { jobId, result });
+	if (cards.size > CHAT_CHILD_CAP) {
+		const oldest = cards.keys().next();
+		if (!oldest.done) cards.delete(oldest.value);
+	}
+}
 
 export class CollapsedChatHistoryComponent implements Component {
 	readonly isCollapsedChatHistory = true;
@@ -841,17 +866,6 @@ export class UiHelpers {
 		return [];
 	}
 
-	/** Capture only for the synchronous redraw. Terminal cards have left pendingTools. */
-	previousTools(policy: TranscriptRebuildPolicy): ReadonlyMap<string, ToolExecutionHandle> | undefined {
-		if (policy !== "reconcile-same-transcript") return;
-		const previous = new Map<string, ToolExecutionHandle>();
-		for (const child of this.ctx.chatContainer.children) {
-			if (child instanceof ToolExecutionComponent && child.toolCallId) previous.set(child.toolCallId, child);
-		}
-		for (const [id, pending] of this.ctx.pendingTools) previous.set(id, pending);
-		return previous;
-	}
-
 	/**
 	 * Render session context to chat. Used for initial load and rebuild after compaction.
 	 * @param sessionContext Session context to render
@@ -860,12 +874,10 @@ export class UiHelpers {
 	 */
 	renderSessionContext(
 		sessionContext: SessionContext,
-		options: {
-			updateFooter?: boolean;
-			populateHistory?: boolean;
-			previousTools?: ReadonlyMap<string, ToolExecutionHandle>;
-		} = {},
+		options: { updateFooter?: boolean; populateHistory?: boolean; preserveBackgroundTools?: boolean } = {},
 	): void {
+		if (!options.preserveBackgroundTools) settledTasks.delete(this.ctx.ui);
+		const previous = options.preserveBackgroundTools ? new Map(this.ctx.pendingTools) : undefined;
 		const restored = new Set<string>();
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		this.ctx.pendingTools.clear();
@@ -1062,20 +1074,27 @@ export class UiHelpers {
 				// existing subscription when rebuilding the same transcript.
 				const component = this.ctx.pendingTools.get(message.toolCallId);
 				if (component) {
-					const prior = options.previousTools?.get(message.toolCallId);
+					const prior = previous?.get(message.toolCallId);
 					const job = (message.details as { async?: { state?: string; jobId?: string } } | undefined)?.async;
-					const snapshot =
+					if (
 						component instanceof ToolExecutionComponent &&
 						prior instanceof ToolExecutionComponent &&
 						job?.state === "running" &&
-						job.jobId
-							? component.restoreBackgroundProgress(prior, job.jobId)
-							: undefined;
-					if (snapshot === "pending") {
+						job.jobId &&
+						component.restoreBackgroundProgress(prior, job.jobId)
+					) {
 						// Keep it in pendingTools so trimChatChildren cannot dispose it.
 						restored.add(message.toolCallId);
 					} else {
-						if (!snapshot) component.updateResult(message, false, message.toolCallId);
+						const settled =
+							message.toolName === "task" && job?.state === "running" && job.jobId
+								? settledTasks.get(this.ctx.ui)?.get(message.toolCallId)
+								: undefined;
+						component.updateResult(
+							settled && settled.jobId === job?.jobId ? settled.result : message,
+							false,
+							message.toolCallId,
+						);
 						this.ctx.pendingTools.delete(message.toolCallId);
 					}
 				}
@@ -1139,7 +1158,7 @@ export class UiHelpers {
 		// Reuse a pre-built context when available (e.g. from navigateTree) to avoid a second O(N) walk.
 		const context = prebuiltContext ?? this.ctx.sessionManager.buildSessionContext();
 		this.ctx.renderSessionContext(context, {
-			...(options.previousTools && { previousTools: options.previousTools }),
+			...(options.preserveBackgroundTools && { preserveBackgroundTools: true }),
 			updateFooter: true,
 			populateHistory: true,
 		});

@@ -1697,11 +1697,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	rebuildChatFromMessages(policy: TranscriptRebuildPolicy): void {
 		if (!this.#initialTranscriptPainted) return;
 		prepareTranscriptRebuild(this.ui, policy);
-		const previousTools = this.#uiHelpers.previousTools(policy);
 		this.resetAssistantTextPresentation();
 		this.chatContainer.clear();
 		const context = this.session.buildDisplaySessionContext();
-		this.renderSessionContext(context, { previousTools });
+		this.#uiHelpers.renderSessionContext(context, {
+			preserveBackgroundTools: policy === "reconcile-same-transcript",
+		});
 	}
 
 	#sanitizeTodoText(text: string): string {
@@ -2394,11 +2395,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	renderSessionContext(
 		sessionContext: SessionContext,
-		options?: {
-			updateFooter?: boolean;
-			populateHistory?: boolean;
-			previousTools?: ReadonlyMap<string, ToolExecutionHandle>;
-		},
+		options?: { updateFooter?: boolean; populateHistory?: boolean; preserveBackgroundTools?: boolean },
 	): void {
 		this.#uiHelpers.renderSessionContext(sessionContext, options);
 	}
@@ -2412,7 +2409,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		prepareTranscriptRebuild(this.ui, policy);
 		this.#uiHelpers.renderInitialMessages(prebuiltContext, {
 			...options,
-			previousTools: this.#uiHelpers.previousTools(policy),
+			preserveBackgroundTools: policy === "reconcile-same-transcript",
 		});
 	}
 	renderInitialMessages(prebuiltContext?: SessionContext, options?: { preserveExistingChat?: boolean }): void {
