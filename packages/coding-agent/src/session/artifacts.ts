@@ -21,8 +21,13 @@ import {
 	snapshotDirectoryTree,
 } from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
-import { canonicalFileId, MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../sdk/session-readonly/inspection";
+import {
+	canonicalFileId,
+	MANAGED_ARTIFACT_MAX_FILE_BYTES,
+	type ManagedFileSnapshot,
+} from "../sdk/session-readonly/inspection";
 import type { SessionStorageStat } from "../sdk/session-readonly/storage";
+import type { EvictedToolOutputHandle } from "../tools/output-meta";
 import { findArtifactFilename, observedArtifactId } from "./artifact-filename";
 import {
 	ensureManagedDirectory,
@@ -32,7 +37,9 @@ import {
 	managedDirectoryRoot,
 	publishManagedFileNoReplace,
 	publishManagedFileNoReplaceSync,
+	removePublishedFileExpected,
 	replaceManagedFileSync,
+	UnreceiptedPublicationError,
 } from "./internal/managed-session-storage";
 import { classifyNativePublishOutcome, mayCleanCurrentStaging } from "./internal/native-publish-outcome";
 import { writeExplicitOwnerOnlyTextSync } from "./session-storage";
@@ -128,7 +135,7 @@ export interface ArtifactSaveOptions {
 }
 
 export type ArtifactPublishOutcome =
-	| { outcome: "saved"; handle: import("../tools/output-meta").EvictedToolOutputHandle }
+	| { outcome: "saved"; handle: EvictedToolOutputHandle; rollback: () => Promise<boolean> }
 	| { outcome: "incomplete"; bytes: number; maxBytes: number }
 	| { outcome: "unavailable"; diagnostic: string }
 	| { outcome: "failed"; diagnostic: string };
@@ -138,6 +145,11 @@ export interface ArtifactPublishOptions {
 	persist?: boolean;
 	maxBytes?: number;
 	toolType?: string;
+}
+
+interface AttemptPublication {
+	filename: string;
+	identity: ManagedFileSnapshot["identity"];
 }
 
 export interface ArtifactByteRange {
@@ -168,7 +180,7 @@ export class ArtifactManager {
 	#activeWrites = 0;
 	#issuedPathRoot?: ManagedDirectoryRoot;
 	readonly #publishingAttempts = new Map<string, ArtifactManager>();
-	readonly #reservations = new WeakMap<ArtifactManager, string[]>();
+	readonly #reservations = new WeakMap<ArtifactManager, AttemptPublication[]>();
 	#stagingParent: ArtifactManager | undefined;
 	#retirement?: Promise<void>;
 	readonly #stagingParentStore: ManagedSessionDescendantStore | undefined;
@@ -333,17 +345,21 @@ export class ArtifactManager {
 		}
 	}
 
-	async #publishBytes(bytes: Uint8Array, filename: string): Promise<void> {
-		if (this.#store) await this.#store.publishNoReplace(filename, bytes);
-		else if (this.#issuedPathRoot) {
-			this.#assertPathRoot();
-			await publishManagedFileNoReplace(
-				path.join(this.#dir, filename),
-				bytes,
-				() => this.#assertPathRoot(),
-				this.#issuedPathRoot,
-			);
-		} else await publishManagedFileNoReplace(path.join(this.#dir, filename), bytes);
+	async #publishBytes(
+		bytes: Uint8Array,
+		filename: string,
+		onPublished?: (identity: ManagedFileSnapshot["identity"]) => void,
+	): Promise<void> {
+		if (this.#store) return this.#store.publishNoReplace(filename, bytes, onPublished);
+		this.#assertPathRoot();
+		await publishManagedFileNoReplace(
+			path.join(this.#dir, filename),
+			bytes,
+			this.#issuedPathRoot ? () => this.#assertPathRoot() : undefined,
+			this.#issuedPathRoot,
+			undefined,
+			onPublished,
+		);
 	}
 
 	#replaceAttemptBytes(filename: string, bytes: Uint8Array): void {
@@ -467,16 +483,20 @@ export class ArtifactManager {
 	 * when the exact named artifact is absent or could not be removed; success does
 	 * not claim that unrelated native cleanup residue was reclaimed.
 	 */
-	async removeNamedBestEffort(filename: string): Promise<boolean> {
+	async removeNamedBestEffort(filename: string, expected?: ManagedFileSnapshot["identity"]): Promise<boolean> {
 		if (this.#retirement) return false;
 		if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) return false;
 		try {
 			using _write = this.#beginWrite();
 			const proof = this.#savedFiles.get(filename);
 			if (this.#store) {
-				const staged = this.#store.readExpected(filename);
+				const staged = expected
+					? { identity: expected, bytes: Buffer.alloc(0) }
+					: this.#store.readExpected(filename);
 				if (!staged) return false;
 				this.#store.removeExpected(filename, staged);
+			} else if (expected) {
+				removePublishedFileExpected(path.join(this.#dir, filename), expected);
 			} else {
 				await fs.unlink(path.join(this.#dir, filename));
 			}
@@ -884,7 +904,9 @@ export class ArtifactManager {
 			},
 		});
 		Object.freeze(frozenMap);
-		const publishedNames: string[] = [];
+		// Only metadata survives publication. Reopening a name at rollback would
+		// instead authorize the object that replaced our publication.
+		const published: AttemptPublication[] = [];
 		try {
 			for (const entry of manifest) {
 				if (entry.id === undefined) continue;
@@ -894,8 +916,16 @@ export class ArtifactManager {
 			}
 			if (hasArtifacts) await beforePublish?.(frozenMap);
 			for (const { source, name } of manifest) {
-				await this.#publishBytes(await staging.#readAttemptFile(source), name);
-				publishedNames.push(name);
+				const count = published.length;
+				await this.#publishBytes(await staging.#readAttemptFile(source), name, identity => {
+					published.push({ filename: name, identity });
+				});
+				if (published.length === count)
+					throw new UnreceiptedPublicationError(
+						name,
+						"committed",
+						new Error("managed_publish_identity_unavailable"),
+					);
 			}
 			try {
 				await staging.#retireAttempt(inventory);
@@ -903,22 +933,30 @@ export class ArtifactManager {
 				const cleanup = classifyAttemptStagingCleanupFailure(error);
 				if (cleanup.kind === "failure") throw cleanup.error;
 			}
-			this.#reservations.set(staging, publishedNames);
+			this.#reservations.set(staging, published);
 			return frozenMap;
 		} catch (error) {
 			// Cleanup is best-effort, but a durable removal failure must never be silent: it leaves a
 			// published artifact behind under an id we are about to retire. Surface it alongside the
 			// original publication error rather than dropping the boolean.
-			const unremoved: string[] = [];
-			for (const filename of publishedNames.reverse())
-				if (!(await this.removeNamedBestEffort(filename))) unremoved.push(filename);
+			const unremoved = await this.#rollbackPublications(published);
 			if (unremoved.length > 0)
 				throw new AggregateError(
 					[error, new Error(`Failed to roll back published artifacts: ${unremoved.join(", ")}`)],
-					"Attempt-staging publication failed and rollback left artifacts behind.",
+					error instanceof UnreceiptedPublicationError
+						? `${error.message}; rollback failed for: ${unremoved.join(", ")}`
+						: "Attempt-staging publication failed and rollback left artifacts behind.",
 				);
 			throw error;
 		}
+	}
+
+	async #rollbackPublications(published: AttemptPublication[]): Promise<string[]> {
+		const unremoved: string[] = [];
+		for (const { filename, identity } of published.reverse()) {
+			if (!(await this.removeNamedBestEffort(filename, identity))) unremoved.push(filename);
+		}
+		return unremoved;
 	}
 
 	async rollbackLastAttemptCommit(staging: ArtifactManager): Promise<void> {
@@ -926,10 +964,9 @@ export class ArtifactManager {
 		const reservation = this.#reservations.get(staging);
 		if (!attemptId || !reservation) return;
 		this.#reservations.delete(staging);
-		const unremoved: string[] = [];
+		let unremoved: string[];
 		try {
-			for (const filename of reservation.reverse())
-				if (!(await this.removeNamedBestEffort(filename))) unremoved.push(filename);
+			unremoved = await this.#rollbackPublications(reservation);
 		} finally {
 			// Rollback releases only the body cleanup list, never the numeric claims.
 			this.#publishingAttempts.delete(attemptId);
@@ -1155,13 +1192,16 @@ export class ArtifactManager {
 		const maxBytes = Math.max(0, options.maxBytes ?? DEFAULT_ARTIFACT_MAX_BYTES);
 		if (options.persist === false) return { outcome: "unavailable", diagnostic: "artifact persistence disabled" };
 		if (bytes.byteLength > maxBytes) return { outcome: "incomplete", bytes: bytes.byteLength, maxBytes };
-		let filename: string | undefined;
+		let published: AttemptPublication | undefined;
 		try {
 			using _write = this.#beginWrite();
 			const toolType = options.toolType ?? "evicted";
 			const id = String((await this.allocatePath(toolType)).id);
-			filename = this.#filename(id, toolType);
-			await this.#publish(bytes.toString("utf8"), filename);
+			const filename = this.#filename(id, toolType);
+			await this.#publishBytes(bytes, filename, identity => {
+				published = { filename, identity };
+			});
+			if (!published) throw new Error("managed_publish_identity_unavailable");
 			const written = this.#store
 				? this.#store.readExpected(filename)?.bytes
 				: await fs.readFile(path.join(this.#dir, filename));
@@ -1171,6 +1211,8 @@ export class ArtifactManager {
 			if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
 			return {
 				outcome: "saved",
+				// Keep authority out of the serializable handle and do not retain the output bytes.
+				rollback: this.removeNamedBestEffort.bind(this, filename, published.identity),
 				handle: {
 					v: 1,
 					artifactId: id,
@@ -1182,7 +1224,7 @@ export class ArtifactManager {
 				},
 			};
 		} catch (error) {
-			if (filename) await this.removeNamedBestEffort(filename);
+			if (published) await this.removeNamedBestEffort(published.filename, published.identity);
 			return { outcome: "failed", diagnostic: error instanceof Error ? error.message : String(error) };
 		}
 	}

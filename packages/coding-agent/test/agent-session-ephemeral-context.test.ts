@@ -57,6 +57,7 @@ function createHarness(
 	options: {
 		onConvert?: (messages: AgentMessage[]) => Promise<void>;
 		getApiKey?: () => Promise<string>;
+		registryOverrides?: Record<string, unknown>;
 		onPayload?: () => void;
 		onResponse?: () => void;
 		onSseEvent?: () => void;
@@ -98,6 +99,7 @@ function createHarness(
 			getApiKey: options.getApiKey ?? (async () => "test-key"),
 			getAvailable: () => [model],
 			withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
+			...options.registryOverrides,
 		} as never,
 		agentId: "0-Main",
 		agentRegistry: registry,
@@ -218,6 +220,237 @@ describe("AgentSession ephemeral context", () => {
 		]);
 		expect(session.messages).toEqual(before);
 		expect(snapshots).toEqual([]);
+	});
+
+	it("revalidates a credential changed during background message preparation", async () => {
+		let credential = "synthetic-old-key";
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { session, model } = createHarness({
+			getApiKey: async () => credential,
+			onConvert: async () => {
+				entered.resolve();
+				await release.promise;
+			},
+		});
+		const turn = session.runEphemeralTurn({ promptText: "credential race" });
+		await entered.promise;
+		credential = "synthetic-new-key";
+		release.resolve();
+		await turn;
+
+		expect(model.calls).toHaveLength(1);
+		expect(model.calls[0]?.options?.apiKey).toBe("synthetic-new-key");
+	});
+
+	it("refuses when the credential disappears during background message preparation", async () => {
+		let credential = "synthetic-old-key";
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { session, model } = createHarness({
+			getApiKey: async () => credential,
+			onConvert: async () => {
+				entered.resolve();
+				await release.promise;
+			},
+		});
+		const turn = session.runEphemeralTurn({ promptText: "credential removal" });
+		await entered.promise;
+		credential = "";
+		release.resolve();
+		await expect(turn).rejects.toThrow("No API key");
+		expect(model.calls).toHaveLength(0);
+	});
+
+	it("rebinds the model and credential together when configuration reloads during preparation", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let currentModel: MockModel | undefined;
+		let currentKey = "synthetic-old-key";
+		let generation = 0;
+		let dispatches = 0;
+		const { session, model: initialModel } = createHarness({
+			onConvert: async () => {
+				entered.resolve();
+				await release.promise;
+			},
+			registryOverrides: {
+				getApiKey: async () => currentKey,
+				isCatalogModel: () => true,
+				authStorage: {
+					getProviderConfigurationGeneration: () => generation,
+					releaseCredentialScope: () => {},
+				},
+				getAuthStorageOwner: () => undefined,
+				find: () => currentModel,
+				getCatalogGeneration: () => generation,
+				reserveModelDispatch: () => {
+					dispatches++;
+					return () => {};
+				},
+			},
+		});
+		const newModel = createMockModel({ handler: () => ({ content: ["new endpoint reply"] }) });
+		Object.defineProperty(initialModel, "baseUrl", {
+			value: "https://old.endpoint.example/v1",
+			configurable: true,
+			writable: true,
+		});
+		Object.defineProperty(newModel, "baseUrl", {
+			value: "https://new.endpoint.example/v1",
+			configurable: true,
+			writable: true,
+		});
+		currentModel = initialModel;
+
+		const turn = session.runEphemeralTurn({ promptText: "endpoint race" });
+		await entered.promise;
+		currentModel = newModel;
+		currentKey = "synthetic-new-key";
+		generation++;
+		release.resolve();
+		await turn;
+
+		expect(dispatches).toBe(1);
+		expect(initialModel.calls).toHaveLength(0);
+		expect(newModel.calls).toHaveLength(1);
+		expect(newModel.calls[0]?.options?.apiKey).toBe("synthetic-new-key");
+	});
+
+	it("refuses when provider configuration changes while resolving the pre-dispatch credential", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let currentModel: MockModel | undefined;
+		let generation = 0;
+		let lookups = 0;
+		const { session, model: initialModel } = createHarness({
+			registryOverrides: {
+				getApiKey: async () => {
+					lookups++;
+					if (lookups === 1) return "synthetic-old-key";
+					entered.resolve();
+					await release.promise;
+					return "synthetic-new-key";
+				},
+				isCatalogModel: () => true,
+				authStorage: {
+					getProviderConfigurationGeneration: () => generation,
+					releaseCredentialScope: () => {},
+				},
+				getAuthStorageOwner: () => undefined,
+				find: () => currentModel,
+				getCatalogGeneration: () => generation,
+				reserveModelDispatch: () => () => {},
+			},
+		});
+		const newModel = createMockModel({ handler: () => ({ content: ["new endpoint reply"] }) });
+		Object.defineProperty(initialModel, "baseUrl", {
+			value: "https://old.endpoint.example/v1",
+			configurable: true,
+			writable: true,
+		});
+		Object.defineProperty(newModel, "baseUrl", {
+			value: "https://new.endpoint.example/v1",
+			configurable: true,
+			writable: true,
+		});
+		currentModel = initialModel;
+
+		const turn = session.runEphemeralTurn({ promptText: "credential lookup endpoint race" });
+		await entered.promise;
+		currentModel = newModel;
+		generation++;
+		release.resolve();
+		await expect(turn).rejects.toThrow("Provider configuration changed while preparing this background request");
+		expect(initialModel.calls).toHaveLength(0);
+		expect(newModel.calls).toHaveLength(0);
+	});
+
+	it("preserves a caller-owned model that has no registry catalog row", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let generation = 0;
+		let dispatches = 0;
+		const { session, model } = createHarness({
+			onConvert: async () => {
+				entered.resolve();
+				await release.promise;
+			},
+			registryOverrides: {
+				getApiKey: async () => "caller-owned-key",
+				isCatalogModel: () => false,
+				find: () => undefined,
+				getCatalogGeneration: () => generation,
+				reserveModelDispatch: () => {
+					dispatches++;
+					return () => {};
+				},
+			},
+		});
+		const turn = session.runEphemeralTurn({ promptText: "caller-owned model" });
+		await entered.promise;
+		generation++;
+		release.resolve();
+		await expect(turn).resolves.toMatchObject({ replyText: "ephemeral reply" });
+		expect(dispatches).toBe(1);
+		expect(model.calls).toHaveLength(1);
+		expect(model.calls[0]?.options?.apiKey).toBe("caller-owned-key");
+	});
+
+	it("does not rebind a caller-owned model to a catalog row sharing its provider and id", async () => {
+		const catalogModel = createMockModel({ handler: () => ({ content: ["catalog reply"] }) });
+		const { session, model: callerModel } = createHarness({
+			registryOverrides: {
+				getApiKey: async () => "caller-owned-key",
+				isCatalogModel: (candidate: unknown) => candidate === catalogModel,
+				find: () => catalogModel,
+				getCatalogGeneration: () => 0,
+			},
+		});
+		callerModel.calls.length = 0;
+		const turn = await session.runEphemeralTurn({ promptText: "shared provider id" });
+		expect(turn.replyText).toBe("ephemeral reply");
+		expect(callerModel.calls).toHaveLength(1);
+		expect(callerModel.calls[0]?.options?.apiKey).toBe("caller-owned-key");
+		expect(catalogModel.calls).toHaveLength(0);
+	});
+
+	it("accepts resolver aliases whose re-resolved headers use a fresh object", async () => {
+		type AliasedModel = MockModel & { headers?: Record<string, string> };
+		const clones: AliasedModel[] = [];
+		const makeAlias = (): MockModel => {
+			const clone = createMockModel({ handler: () => ({ content: ["alias reply"] }) });
+			(clone as AliasedModel).headers = { "X-Base": "v" };
+			clones.push(clone as AliasedModel);
+			return clone;
+		};
+		const { session } = createHarness({
+			registryOverrides: {
+				getApiKey: async (model: { headers?: Record<string, string> }) => {
+					model.headers = { ...(model.headers ?? {}), Authorization: "Bearer alias-key" };
+					return "alias-key";
+				},
+				isCatalogModel: () => true,
+				authStorage: {
+					getProviderConfigurationGeneration: () => 0,
+					releaseCredentialScope: () => {},
+				},
+				getAuthStorageOwner: () => undefined,
+				find: () => makeAlias(),
+				getCatalogGeneration: () => 0,
+				getRequestHeaders: (model: { headers?: Record<string, string> }, apiKey: string | undefined) => ({
+					...(model.headers ?? {}),
+					...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+				}),
+				reserveModelDispatch: () => () => {},
+			},
+		});
+		const turn = await session.runEphemeralTurn({ promptText: "alias headers" });
+		expect(turn.replyText).toBe("alias reply");
+		expect(clones).toHaveLength(2);
+		expect(clones[0]?.calls).toHaveLength(1);
+		expect(clones[0]?.headers?.Authorization).toBe("Bearer alias-key");
+		expect(clones[1]?.calls).toHaveLength(0);
 	});
 
 	it("marks tool-result images on a background ephemeral request and leaves user images", async () => {

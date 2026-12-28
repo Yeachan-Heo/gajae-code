@@ -75,6 +75,135 @@ async function exercise(isProcessTerminal: boolean, rebuild: boolean, prefix: st
 	}
 }
 
+describe("first transcript paint", () => {
+	it.each([
+		"regular",
+		"anchored",
+		"shrink",
+		"repeated shrink",
+		"grow then shrink",
+	])("recovers messages around a failed first render (%s)", async mode => {
+		const anchored = mode !== "regular";
+		const term = new VirtualTerminal(40, 6, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		tui.setClearOnShrink(false);
+		const body = new Container();
+		const original = rows("message", 18);
+		const sibling = rows("sibling", 8);
+		const recovered = rows("recovered", 3);
+		let failing = true;
+		const render = () => {
+			if (failing) throw new Error("first paint failed");
+			return recovered;
+		};
+		const child = {
+			render,
+			renderWithViewportAnchorSource() {
+				const lines = render();
+				return { lines, anchors: lines.map(() => null) };
+			},
+			invalidate() {},
+		};
+		body.addChild({ render: () => original, invalidate() {} });
+		body.addChild(child);
+		if (anchored) body.setViewportAnchorSource(child, { id: "recovering" });
+		body.addChild({ render: () => sibling, invalidate() {} });
+		const pinned = { render: () => footer, invalidate() {} };
+		tui.addChild(body);
+		tui.addChild(pinned);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(pinned);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			term.write("shell\r\n");
+			await term.flush();
+			tui.start();
+			await term.waitForRender();
+			expect(term.getScrollBuffer().slice(0, -term.rows).join("")).not.toContain("render error");
+			expect(term.getViewport().map(line => line.trimEnd())).toEqual([...sibling.slice(-4), ...footer]);
+			if (mode.endsWith("shrink")) {
+				const heights = mode === "shrink" ? [4] : mode === "grow then shrink" ? [10, 4] : [5, 4];
+				for (const height of heights) {
+					term.resize(40, height);
+					await term.waitForRender();
+					expect(term.getViewport().map(line => line.trimEnd())).toEqual([
+						...sibling.slice(2 - height),
+						...footer,
+					]);
+				}
+			}
+			failing = false;
+			tui.requestRender();
+			await term.waitForRender();
+			expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual([
+				"shell",
+				...original,
+				...recovered,
+				...sibling,
+				...footer,
+			]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it.each([false, true])("keeps a failed live render out of history (full suffix: %s)", async full => {
+		const term = new VirtualTerminal(40, 6, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		tui.setClearOnShrink(false);
+		const original = rows("message", 18);
+		let failing = true;
+		const pinned = { render: () => (full && failing ? rows("footer", 6) : footer), invalidate() {} };
+		tui.addChild({ render: () => original, invalidate() {} });
+		tui.addChild({
+			render() {
+				if (failing) throw new Error("broken live renderer");
+				return ["done"];
+			},
+			isTranscriptSettled: () => !failing,
+			invalidate() {},
+		});
+		tui.addChild(pinned);
+		tui.setBottomPinnedComponent(pinned);
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(term.getScrollBuffer().slice(0, -term.rows).join("")).not.toContain("render error");
+			if (!full) expect(term.getViewport().join("")).toContain("render error");
+			failing = false;
+			tui.requestRender();
+			await term.waitForRender();
+			expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual([...original, "done", ...footer]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("limits the first unbacked preview even with clear-on-shrink enabled", async () => {
+		const term = new VirtualTerminal(40, 6, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		tui.setClearOnShrink(true);
+		const original = rows("message", 18);
+		const running = rows("running", 12);
+		const pinned = { render: () => footer, invalidate() {} };
+		tui.addChild({ render: () => original, invalidate() {} });
+		tui.addChild({ render: () => running, isTranscriptSettled: () => false, invalidate() {} });
+		tui.addChild(pinned);
+		tui.setBottomPinnedComponent(pinned);
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual([
+				...original,
+				...running.slice(-4),
+				...footer,
+			]);
+		} finally {
+			tui.stop();
+		}
+	});
+});
+
 describe("streaming across width changes", () => {
 	it("keeps the entire native history contiguous on each streaming frame", async () => {
 		const term = new VirtualTerminal(80, 12, { isProcessTerminal: true });

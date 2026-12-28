@@ -50,6 +50,7 @@ import type {
 } from "./utils/oauth/types";
 import { isLoopbackHostname } from "./utils/parse-bind";
 import { isSqliteError } from "./utils/sqlite-errors";
+import { parseStructuredApiKeyToken } from "./utils/structured-api-key";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Credential Types
@@ -67,12 +68,7 @@ export type ApiKeyCredential = {
  */
 export function extractStructuredApiKeyToken(apiKey: string): string | undefined {
 	if (!apiKey.startsWith("{")) return undefined;
-	try {
-		const parsed = JSON.parse(apiKey) as { token?: unknown };
-		return typeof parsed.token === "string" ? parsed.token : undefined;
-	} catch {
-		return undefined;
-	}
+	return parseStructuredApiKeyToken(apiKey);
 }
 
 export interface MCPOAuthBinding {
@@ -1347,6 +1343,12 @@ const OAUTH_REFRESH_SKEW_MS = 60_000;
  */
 const MAX_PENDING_DISABLED_EVENTS = 32;
 /**
+ * Cap on resolved stored API-key values (raw and unwrapped structured token) retained
+ * as redaction inputs. Resolution can run commands and change its answer, so the cache
+ * keeps only recent answers instead of every value ever returned.
+ */
+const MAX_RESOLVED_STORED_API_KEY_SECRETS = 64;
+/**
  * Cap on how many times an OAuth resolution may reload the credential store and
  * re-resolve after a failed refresh. Each retry exists to recover from a peer
  * process rotating (or replacing) the row under us, which is a bounded event:
@@ -1932,6 +1934,11 @@ export class AuthStorage {
 	#providerRoundRobinIndex: Map<string, number> = new Map();
 	/** Tracks the last used credential per provider for a session (used for rate-limit switching). */
 	#sessionLastCredential: Map<string, Map<string, { type: AuthCredential["type"]; index: number }>> = new Map();
+	/** Tracks the last successful API-key resolution, including non-persisted fallback evidence. */
+	#sessionApiKeyResolutions: Map<
+		string,
+		Map<string, { rowId: number | undefined; baseUrl?: string; modelId?: string; switchGeneration: number }>
+	> = new Map();
 	/** Explicit soft switches, independent of automatic routing and token rotation. */
 	#sessionCredentialSwitchGenerations = new Map<string, Map<string, number>>();
 	/** Maps provider:type -> credentialIndex -> blockedUntilMs for temporary backoff. */
@@ -1958,6 +1965,8 @@ export class AuthStorage {
 	#store: AuthCredentialStore;
 	#configValueResolver: (config: string, cacheScope?: string, provider?: string) => Promise<string | undefined>;
 	#resolvedStoredApiKeyValues: Map<string, Map<string, { fingerprint: string; usable: boolean }>> = new Map();
+	/** Recent values resolved from stored API-key references, bounded by MAX_RESOLVED_STORED_API_KEY_SECRETS. */
+	#resolvedStoredApiKeySecrets = new Map<string, { storageProvider: string; reference: string; secret: string }>();
 	#storedApiKeyResolutionInFlight: Map<string, Map<string, Promise<string | undefined>>> = new Map();
 	#refreshOAuthCredentialOverride?: AuthStorageOptions["refreshOAuthCredential"];
 	#fetchUsageReportsOverride?: AuthStorageOptions["fetchUsageReports"];
@@ -2102,6 +2111,7 @@ export class AuthStorage {
 		this.#sessionCredentialAutoMasks.clear();
 		this.#sessionCredentialUnavailable.clear();
 		this.#sessionLastCredential.clear();
+		this.#sessionApiKeyResolutions.clear();
 		this.#sessionCredentialSwitchGenerations.clear();
 		this.#store.close();
 	}
@@ -2781,6 +2791,10 @@ export class AuthStorage {
 			if (removed.has(previousEntries[sticky.index]?.id ?? -1))
 				this.#clearSessionCredential(storageProvider, sessionId);
 		}
+		for (const [sessionId, resolution] of this.#sessionApiKeyResolutions.get(storageProvider) ?? []) {
+			if (resolution.rowId !== undefined && removed.has(resolution.rowId))
+				this.#sessionApiKeyResolutions.get(storageProvider)?.delete(sessionId);
+		}
 		this.#resetProviderAssignments(storageProvider);
 		return result;
 	}
@@ -2902,7 +2916,13 @@ export class AuthStorage {
 
 	assertPersistedCredentialContext(provider: string, sessionId?: string, owner?: object): void {
 		provider = resolveOAuthStorageProvider(provider);
+		const storedResolution = sessionId ? this.#sessionApiKeyResolutions.get(provider)?.get(sessionId) : undefined;
+		const lastResolution =
+			storedResolution?.switchGeneration === this.getSessionCredentialSwitchGeneration(provider, sessionId)
+				? storedResolution
+				: undefined;
 		if (
+			(lastResolution !== undefined && lastResolution.rowId === undefined) ||
 			(this.#persistedCredentialProvider !== undefined && this.#persistedCredentialProvider !== provider) ||
 			this.hasRuntimeApiKey(provider) ||
 			this.hasEffectiveCredentialSelector(provider, sessionId) ||
@@ -3010,6 +3030,20 @@ export class AuthStorage {
 	): number | undefined {
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		if (!sessionId) return undefined;
+		const resolved = this.#sessionApiKeyResolutions.get(storageProvider)?.get(sessionId);
+		if (
+			resolved !== undefined &&
+			resolved.switchGeneration === this.getSessionCredentialSwitchGeneration(storageProvider, sessionId)
+		) {
+			if (options?.baseUrl !== undefined && resolved.baseUrl !== undefined && resolved.baseUrl !== options.baseUrl)
+				return undefined;
+			if (resolved.rowId === undefined) return undefined;
+			const row = this.#getStoredCredentials(storageProvider).find(entry => entry.id === resolved.rowId);
+			if (!row) return undefined;
+			if (options?.baseUrl !== undefined && !credentialMatchesOrigin(row.credential, options.baseUrl))
+				return undefined;
+			return row.id;
+		}
 		const sticky = this.#getSessionCredential(storageProvider, sessionId);
 		if (sticky) {
 			const row = this.#getStoredCredentials(storageProvider)[sticky.index];
@@ -3297,6 +3331,7 @@ export class AuthStorage {
 			);
 		}
 		this.#recordSessionCredential(storageProvider, sessionId, "oauth", matched.index);
+		this.#sessionApiKeyResolutions.get(storageProvider)?.delete(sessionId);
 		const generations = this.#sessionCredentialSwitchGenerations.get(sessionId) ?? new Map<string, number>();
 		generations.set(storageProvider, this.getSessionCredentialSwitchGeneration(storageProvider, sessionId) + 1);
 		this.#sessionCredentialSwitchGenerations.set(sessionId, generations);
@@ -3664,6 +3699,7 @@ export class AuthStorage {
 			this.#rememberRotatedAccessTokens(storageProvider, current, credentials);
 		} else {
 			this.#forgetRotatedAccessTokens(storageProvider);
+			this.#pruneResolvedStoredApiKeySecrets(storageProvider, credentials);
 			this.#resolvedStoredApiKeyValues.delete(provider);
 			this.#storedApiKeyResolutionInFlight.delete(provider);
 		}
@@ -3698,6 +3734,34 @@ export class AuthStorage {
 		const prefix = `${storageProvider}\u0000`;
 		for (const key of [...this.#rotatedOAuthAccessTokens.keys()]) {
 			if (key.startsWith(prefix)) this.#rotatedOAuthAccessTokens.delete(key);
+		}
+	}
+
+	#rememberResolvedStoredApiKeySecrets(storageProvider: string, reference: string, value: string): void {
+		if (!value || value === REMOTE_REFRESH_SENTINEL) return;
+		const values = [value];
+		const token = parseStructuredApiKeyToken(value);
+		if (token && token !== REMOTE_REFRESH_SENTINEL) values.push(token);
+		for (const secret of values) {
+			if (!secret || secret === REMOTE_REFRESH_SENTINEL) continue;
+			const cacheKey = `${storageProvider}\u0000${reference}\u0000${secret}`;
+			this.#resolvedStoredApiKeySecrets.delete(cacheKey);
+			this.#resolvedStoredApiKeySecrets.set(cacheKey, { storageProvider, reference, secret });
+		}
+		while (this.#resolvedStoredApiKeySecrets.size > MAX_RESOLVED_STORED_API_KEY_SECRETS) {
+			const oldest = this.#resolvedStoredApiKeySecrets.keys().next().value;
+			if (oldest === undefined) break;
+			this.#resolvedStoredApiKeySecrets.delete(oldest);
+		}
+	}
+
+	#pruneResolvedStoredApiKeySecrets(storageProvider: string, credentials: readonly StoredCredential[]): void {
+		// Usability must be recomputed after a store change. Redaction still needs
+		// the values already handed to callers for references that remain active.
+		for (const [cacheKey, entry] of this.#resolvedStoredApiKeySecrets) {
+			if (entry.storageProvider !== storageProvider) continue;
+			if (!credentials.some(({ credential }) => credential.type === "api_key" && credential.key === entry.reference))
+				this.#resolvedStoredApiKeySecrets.delete(cacheKey);
 		}
 	}
 
@@ -3913,6 +3977,25 @@ export class AuthStorage {
 		else entries.push({ untilMs: blockedUntilMs, modelId: scoped });
 		backoffMap.set(credentialIndex, entries);
 		this.#credentialBackoff.set(providerKey, backoffMap);
+	}
+
+	#recordSessionApiKeyResolution(
+		provider: string,
+		sessionId: string | undefined,
+		rowId: number | undefined,
+		options: AuthApiKeyOptions | undefined,
+		switchGeneration: number,
+	): void {
+		if (!sessionId) return;
+		if (this.getSessionCredentialSwitchGeneration(provider, sessionId) !== switchGeneration) return;
+		const sessions = this.#sessionApiKeyResolutions.get(provider) ?? new Map();
+		sessions.set(sessionId, {
+			rowId,
+			switchGeneration,
+			...(options?.baseUrl === undefined ? {} : { baseUrl: options.baseUrl }),
+			...(options?.modelId === undefined ? {} : { modelId: options.modelId }),
+		});
+		this.#sessionApiKeyResolutions.set(provider, sessions);
 	}
 
 	/** Records which credential was used for a session (for rate-limit switching). */
@@ -5424,6 +5507,49 @@ export class AuthStorage {
 			}
 		}
 		return result;
+	}
+
+	/**
+	 * In-memory redaction inputs from stored credentials (including unwrapped
+	 * structured API-key tokens and OAuth DPoP private keys), recently rotated
+	 * OAuth access tokens, stored API-key references already resolved by
+	 * `getApiKey()` (including their unwrapped structured tokens), runtime
+	 * overrides, and config/model keys. Keep the raw payload too because callers
+	 * can echo it unchanged. Synchronous and side-effect free: it never runs
+	 * commands, writes storage, or touches the network. Retained resolved values
+	 * are bounded.
+	 */
+	collectSecretValues(): string[] {
+		const secrets = new Set<string>();
+		const addApiKeyValue = (value: string | undefined): void => {
+			if (!value || value === REMOTE_REFRESH_SENTINEL) return;
+			secrets.add(value);
+			const token = parseStructuredApiKeyToken(value);
+			if (token && token !== REMOTE_REFRESH_SENTINEL) secrets.add(token);
+		};
+		for (const entries of this.#data.values()) {
+			for (const { credential } of entries) {
+				for (const secret of credentialSecrets(credential)) {
+					if (secret && secret !== REMOTE_REFRESH_SENTINEL) secrets.add(secret);
+				}
+			}
+		}
+		for (const tokens of this.#rotatedOAuthAccessTokens.values()) {
+			for (const token of tokens) addApiKeyValue(token);
+		}
+		for (const { secret } of this.#resolvedStoredApiKeySecrets.values()) {
+			if (secret && secret !== REMOTE_REFRESH_SENTINEL) secrets.add(secret);
+		}
+		for (const value of this.#runtimeOverrides.values()) addApiKeyValue(value);
+		for (const value of this.#configOverrides.values()) addApiKeyValue(value);
+		for (const registration of this.#unownedConfigOverrides.values()) addApiKeyValue(registration.apiKey);
+		for (const registrations of this.#configOverrideRegistrations.values()) {
+			for (const registration of registrations.values()) addApiKeyValue(registration.apiKey);
+		}
+		for (const fork of this.#configOwnerForks.values()) {
+			for (const registration of fork.registrations.values()) addApiKeyValue(registration.apiKey);
+		}
+		return [...secrets];
 	}
 
 	/**
@@ -8670,6 +8796,9 @@ export class AuthStorage {
 						? resolved
 						: undefined;
 				const published = publish(value);
+				if (published && value !== undefined && (key.startsWith("!") || value !== key)) {
+					this.#rememberResolvedStoredApiKeySecrets(storageProvider, key, value);
+				}
 				// A retired generation must not return a value it could no longer publish.
 				resolve(published ? value : undefined);
 			} catch (error) {
@@ -8872,10 +9001,20 @@ export class AuthStorage {
 				throw new Error("Hosted children require persisted auth without runtime selectors.");
 		}
 		const selectedCredential = this.#resolveSelectedStoredCredential(provider, options, sessionId);
+		const switchGeneration = this.getSessionCredentialSwitchGeneration(provider, sessionId);
+		const recordResolution = (rowId: number | undefined): void =>
+			this.#recordSessionApiKeyResolution(provider, sessionId, rowId, options, switchGeneration);
+		const recordResolved = (rowId: number): void => {
+			recordResolution(rowId);
+			onCredentialRowResolved?.(rowId);
+		};
 
 		// Runtime override takes highest priority after selector validation.
 		const runtimeKey = this.#runtimeOverrides.get(provider);
-		if (runtimeKey) return runtimeKey;
+		if (runtimeKey) {
+			recordResolution(undefined);
+			return runtimeKey;
+		}
 
 		// Config override: explicit apiKey pinned in models.yml beats the broker's
 		// OAuth credentials. The user redirected a provider at a custom baseUrl
@@ -8885,7 +9024,10 @@ export class AuthStorage {
 		const configOverride = this.#configOverrideRegistration(provider, options?.owner);
 		const configKey = configOverride?.apiKey;
 		if (configKey) {
-			if (!configOverride?.envSourced) return configKey;
+			if (!configOverride?.envSourced) {
+				recordResolution(undefined);
+				return configKey;
+			}
 			// The override is an `apiKeyEnv` indirection, not a pinned value. A
 			// stored api_key credential from `auth login` is actively managed
 			// (validated at login, rotated on 401), while the pointed-to env
@@ -8896,14 +9038,22 @@ export class AuthStorage {
 			// row here would retarget the pin to a different account. Only a runtime
 			// or literal config key (both returned above) outranks the marker.
 			this.#assertSessionCredentialAvailable(provider, sessionId, options);
+			let storedRowId: number | undefined;
 			const storedApiKey = await this.#resolveStoredApiKeyOverEnvConfig(
 				provider,
 				selectedCredential,
 				options?.baseUrl,
 				sessionId,
-				onCredentialRowResolved,
+				rowId => {
+					storedRowId = rowId;
+					onCredentialRowResolved?.(rowId);
+				},
 			);
-			if (storedApiKey) return storedApiKey;
+			if (storedApiKey) {
+				recordResolution(storedRowId);
+				return storedApiKey;
+			}
+			recordResolution(undefined);
 			return configKey;
 		}
 		this.#assertSessionCredentialAvailable(provider, sessionId, options);
@@ -8913,7 +9063,7 @@ export class AuthStorage {
 				return undefined;
 			this.#recordSessionCredential(provider, sessionId, "api_key", selectedCredential.index);
 			const apiKey = await this.#resolveStoredApiKey(provider, selectedCredential.credential, options?.baseUrl);
-			if (apiKey) onCredentialRowResolved?.(selectedCredential.id);
+			if (apiKey) recordResolved(selectedCredential.id);
 			return apiKey;
 		}
 
@@ -8923,7 +9073,7 @@ export class AuthStorage {
 			oauthAttempted = true;
 			if (oauthResolved) {
 				this.#captureOAuthResolution(provider, oauthResolved);
-				onCredentialRowResolved?.(oauthResolved.credentialRowId);
+				recordResolved(oauthResolved.credentialRowId);
 				return oauthResolved.apiKey;
 			}
 		}
@@ -8937,7 +9087,7 @@ export class AuthStorage {
 				const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, options?.baseUrl);
 				if (resolved) {
 					this.#recordSessionCredential(provider, sessionId, "api_key", apiKeySelection.index);
-					onCredentialRowResolved?.(apiKeySelection.id);
+					recordResolved(apiKeySelection.id);
 					return resolved;
 				}
 			}
@@ -8947,7 +9097,7 @@ export class AuthStorage {
 			const oauthResolved = await this.#resolveOAuthSelection(provider, sessionId, options);
 			if (oauthResolved) {
 				this.#captureOAuthResolution(provider, oauthResolved);
-				onCredentialRowResolved?.(oauthResolved.credentialRowId);
+				recordResolved(oauthResolved.credentialRowId);
 				return oauthResolved.apiKey;
 			}
 		}
@@ -8960,7 +9110,7 @@ export class AuthStorage {
 				const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, options?.baseUrl);
 				if (resolved) {
 					this.#recordSessionCredential(provider, sessionId, "api_key", apiKeySelection.index);
-					onCredentialRowResolved?.(apiKeySelection.id);
+					recordResolved(apiKeySelection.id);
 					return resolved;
 				}
 			}
@@ -8973,8 +9123,16 @@ export class AuthStorage {
 		if (sessionId) this.#sessionLastCredential.get(provider)?.delete(sessionId);
 		if (this.#persistedCredentialsRequired) return undefined;
 		const envKey = getEnvApiKey(provider);
-		if (envKey) return envKey;
-		return this.#resolveFallback(provider, options?.owner) ?? undefined;
+		if (envKey) {
+			recordResolution(undefined);
+			return envKey;
+		}
+		const fallback = this.#resolveFallback(provider, options?.owner);
+		if (fallback) {
+			recordResolution(undefined);
+			return fallback;
+		}
+		return undefined;
 	}
 
 	/** Fail closed when this scope's hard pin was marked unavailable and no explicit selector replaces it. */

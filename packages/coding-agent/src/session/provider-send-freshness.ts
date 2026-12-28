@@ -6,6 +6,14 @@ import { ModelUnavailableError } from "../setup/model-onboarding-guidance";
 
 export type ProviderSendFreshness = NonNullable<StreamOptions["onProviderDispatch"]>;
 
+export interface ProviderSendFreshnessOptions {
+	/**
+	 * The caller already holds a catalog dispatch lease admitted before any pending commit, so a
+	 * commit queued afterwards waits for this dispatch instead of blocking its provider handoff.
+	 */
+	heldDispatchLease?: boolean;
+}
+
 /** Mutable credential-generation capture shared with a request's auth retry path. */
 export interface ProviderSendCredentialSnapshot {
 	generation?: number;
@@ -86,6 +94,7 @@ export function createProviderSendFreshness(
 	credentialSessionId: string | undefined,
 	credentialSnapshot?: ProviderSendCredentialSnapshot,
 	signal?: AbortSignal,
+	options?: ProviderSendFreshnessOptions,
 ): ProviderSendFreshness | undefined {
 	if (registry.isCatalogModel?.(model) !== true) return undefined;
 	const credentialCapture = credentialSnapshot ?? {};
@@ -102,17 +111,23 @@ export function createProviderSendFreshness(
 					});
 		if (!row) return false;
 		if (row === model) return true;
-		return isDeepStrictEqual(
-			{ ...model, headers: registry.getRequestHeaders(model, undefined) },
-			{ ...row, headers: registry.getRequestHeaders(row, undefined) },
-		);
+		// Cached rows can omit optional fields that a rebuilt catalog writes
+		// as undefined (e.g. isOAuth, longContextPricing). Compare the union
+		// of top-level fields by value, keeping nested definitions strict.
+		const definition = (entry: Model<Api>) => {
+			const fields = { ...entry, headers: registry.getRequestHeaders(entry, undefined) };
+			return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
+		};
+		return isDeepStrictEqual(definition(model), definition(row));
 	};
 
 	const decide = (): Promise<void> | undefined => {
-		const pending = registry.pendingSavedModelCommit();
-		if (pending) return pending;
-		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) {
-			throw new ModelUnavailableError(model);
+		if (!options?.heldDispatchLease) {
+			const pending = registry.pendingSavedModelCommit();
+			if (pending) return pending;
+			if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) {
+				throw new ModelUnavailableError(model);
+			}
 		}
 		// The row lookup may synchronize environment-backed credentials and advance the
 		// configuration generation; check generation afterwards so a stale captured key

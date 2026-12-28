@@ -4,7 +4,9 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import { canonicalFileId } from "../../src/sdk/session-readonly/inspection";
 import { canonicalizeTrustedPath } from "../../src/sdk/session-readonly/scope";
+import { publishManagedFileNoReplace } from "../../src/session/internal/managed-session-storage";
 
 const testRoots: string[] = [];
 
@@ -13,6 +15,20 @@ afterEach(async () => {
 });
 
 describe.skipIf(process.platform !== "win32")("Windows trusted storage canonicalization", () => {
+	it("publishes a canonical staged transcript with a restrictive rename handle and terminal receipt", async () => {
+		const root = await fsp.mkdtemp(path.join(os.tmpdir(), "gjc-windows-strict-"));
+		testRoots.push(root);
+		const target = canonicalizeTrustedPath(path.join(root, "sessions", "session.jsonl"));
+		const bytes = Buffer.from('{"type":"session"}\n');
+		const receipts: bigint[] = [];
+		await publishManagedFileNoReplace(target, bytes, undefined, undefined, "default", receipt => {
+			receipts.push(receipt.ino);
+		});
+		expect(receipts).toEqual([canonicalFileId((await fsp.stat(target, { bigint: true })).ino)]);
+		expect(await Bun.file(target).text()).toBe(bytes.toString());
+		expect(await fsp.readdir(path.dirname(target))).toEqual(["session.jsonl"]);
+	});
+
 	it("keeps a missing resident-cache tail writable through Bun", async () => {
 		const root = await fsp.mkdtemp(path.join(os.tmpdir(), "gjc-windows-canonical-"));
 		testRoots.push(root);
