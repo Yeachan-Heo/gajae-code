@@ -288,6 +288,22 @@ describe("InputController Ctrl+V smart paste", () => {
 		);
 	});
 
+	it("discards Finder results when the paste owner changes before lookup completes", async () => {
+		for (const files of [["/workspace/clip.mp4"], ["/workspace/clip.mp4", "/workspace/image.png"]]) {
+			const paste = createController({});
+			Object.assign(paste.ctx, { session: { canReadVideo: () => true } });
+			const selection = Promise.withResolvers<string[]>();
+			paste.readMacFileUrls.mockReturnValueOnce(selection.promise);
+			const pending = paste.controller.handleImagePaste();
+			paste.sessionState.sessionId = "session-2";
+			selection.resolve(files);
+			expect(await pending).toBe(false);
+			expect(paste.loadPastedImageBatch).not.toHaveBeenCalled();
+			expect(paste.inserted).toEqual([]);
+			expect(paste.ctx.pendingImages).toHaveLength(0);
+		}
+	});
+
 	it("does not attach Finder media after the session changes during image loading", async () => {
 		const image = "/workspace/scene.png";
 		const paste = createController({ fileUrls: [image, "/workspace/clip.mp4"] });
@@ -313,8 +329,8 @@ describe("InputController Ctrl+V smart paste", () => {
 			paste.sessionState.sessionId = "session-2";
 			return "Attach media";
 		});
-		expect(await paste.controller.handleImagePaste()).toBe(true);
-		expect(paste.inserted).toEqual([text]);
+		expect(await paste.controller.handleImagePaste()).toBe(false);
+		expect(paste.inserted).toEqual([]);
 		expect(paste.showStatus).not.toHaveBeenCalled();
 	});
 

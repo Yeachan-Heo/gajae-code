@@ -3290,7 +3290,15 @@ export class InputController {
 	 */
 	async handleImagePaste(): Promise<boolean> {
 		try {
+			const editor = this.ctx.editor;
+			const cwd = this.ctx.sessionManager.getCwd();
+			const sessionId = this.ctx.sessionManager.getSessionId?.();
+			const current = () =>
+				this.ctx.editor === editor &&
+				this.ctx.sessionManager.getCwd() === cwd &&
+				this.ctx.sessionManager.getSessionId?.() === sessionId;
 			const fileUrls = await this.#clipboard.readMacFileUrls();
+			if (!current()) return false;
 			const filePaths = imageFilePathsFromList(fileUrls);
 			const mediaFilePaths = audioFilePathsFromList(fileUrls);
 			if (filePaths.length > 0)
@@ -3311,9 +3319,11 @@ export class InputController {
 				() => {},
 			);
 			const image = await this.#clipboard.readImage();
-			if (image) return await this.#attachClipboardImage(image);
+			if (!current()) return false;
+			if (image) return await this.#attachClipboardImage(image, current);
 
 			const text = await textPromise;
+			if (!current()) return false;
 			if (!text) {
 				this.ctx.showStatus("Clipboard is empty");
 				return false;
@@ -3322,7 +3332,8 @@ export class InputController {
 			if (parsedMedia && (await this.#attachPastedMediaPaths(parsedMedia.paths, this.#unguardedPasteContext()))) {
 				return true;
 			}
-			this.ctx.editor.insertText(text);
+			if (!current()) return false;
+			editor.insertText(text);
 			this.ctx.ui.requestRender();
 			return true;
 		} catch {
@@ -3336,7 +3347,7 @@ export class InputController {
 		return { signal: new AbortController().signal, commit: commit => commit() };
 	}
 
-	async #attachClipboardImage(image: ClipboardImage): Promise<boolean> {
+	async #attachClipboardImage(image: ClipboardImage, current: () => boolean): Promise<boolean> {
 		let imageData = await ensureSupportedImageInput({
 			type: "image",
 			data: image.data.toBase64(),
@@ -3359,6 +3370,7 @@ export class InputController {
 			}
 		}
 
+		if (!current()) return false;
 		this.ctx.pendingImages = [
 			...this.ctx.pendingImages,
 			{
