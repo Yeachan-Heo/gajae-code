@@ -25,9 +25,7 @@ compaction limit, and `n` names a new role. The footer displays `Cycle:` and
 `Compaction:`; image rows explain availability-only alternatives. Each edit
 commits atomically (with a `Saving…` notice and an error notice on failure), and
 Esc cancels the current picker or name entry without changing settings.
-`/modelpreset` uses the compact hook selector for saved
-names only, without the F2 catalog or preview, and is unavailable over ACP. Tab
-opens the browser from F2. At 90 cells the assignment browser pairs a windowed
+Tab opens the browser from F2. At 90 cells the assignment browser pairs a windowed
 provider rail with search, results and selected model details. The picker
 supports Ctrl+V image-input and Ctrl+R reasoning filters, Ctrl+P pinned
 comparison, and catalog cost/context plus session tok/s details. Below that

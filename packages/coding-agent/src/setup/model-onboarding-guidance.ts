@@ -59,6 +59,35 @@ export class NoModelSelectedError extends Error {
 	}
 }
 
+/**
+ * Fixed recovery wording for prompt outcomes and refusals with unsafe model identifiers.
+ */
+export const MODEL_UNAVAILABLE_RECOVERY_MESSAGE =
+	"Provider configuration changed. The model is no longer available with the current configuration. Choose the model again.";
+
+/**
+ * A session's active model is no longer available with its provider's current configuration.
+ * The SDK publishes this message as is. Omit both identifiers if either contains
+ * control or formatting characters, including terminal escapes and line separators.
+ */
+export class ModelUnavailableError extends Error {
+	readonly code = MODEL_UNAVAILABLE_CODE;
+	readonly errorKind = "local_dispatch_refusal" as const;
+
+	constructor(model: { provider: string; id: string }) {
+		const { provider, id } = model;
+		const unsafe = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+		super(
+			unsafe.test(provider) || unsafe.test(id)
+				? MODEL_UNAVAILABLE_RECOVERY_MESSAGE
+				: `Provider configuration changed. Model ${provider}/${id} is no longer available with the current configuration. Choose the model again.`,
+		);
+		this.name = "ModelUnavailableError";
+		markLocalDispatchRefusalError(this);
+		markLocalModelRefusal(this);
+	}
+}
+
 export function formatNoCredentialOnboardingError(providerId: string): string {
 	const lines = [
 		`No credentials found for ${providerId}.`,
@@ -77,27 +106,4 @@ export function formatNoCredentialOnboardingError(providerId: string): string {
 
 export function formatNoModelsAvailableFallback(): string {
 	return `No models available. ${formatModelOnboardingGuidance()}`;
-}
-
-/** Fixed recovery text for a locally evidenced model-unavailable refusal. */
-export const MODEL_UNAVAILABLE_RECOVERY_MESSAGE =
-	"Provider configuration changed. The model is no longer available with the current configuration. Choose the model again.";
-
-/**
- * Local refusal raised at the provider send boundary when a catalog-owned
- * model row was removed, disabled, or superseded before its request could be
- * sent. The identity is locally marked so provider text cannot spoof it.
- */
-export class ModelUnavailableError extends Error {
-	readonly code = MODEL_UNAVAILABLE_CODE;
-	readonly errorKind = "local_dispatch_refusal" as const;
-
-	constructor(model: { provider: string; id: string }) {
-		super(
-			`Provider configuration changed. Model ${model.provider}/${model.id} is no longer available with the current configuration. Choose the model again.`,
-		);
-		this.name = "ModelUnavailableError";
-		markLocalDispatchRefusalError(this);
-		markLocalModelRefusal(this);
-	}
 }

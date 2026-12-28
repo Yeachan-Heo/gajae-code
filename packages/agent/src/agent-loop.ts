@@ -8,6 +8,7 @@ import type {
 	AssistantMessage,
 	AssistantMessageEvent,
 	Context,
+	SimpleStreamOptions,
 	ToolChoice,
 	ToolResultMessage,
 	TSchema,
@@ -1214,6 +1215,13 @@ function coerceToolResultProviderMetadata(raw: unknown): AgentToolResult["provid
 		const output = meta.output;
 		if (!output || typeof output !== "object" || !("audio_url" in output) || typeof output.audio_url !== "string")
 			return undefined;
+		return raw as AgentToolResult["providerMetadata"];
+	}
+	if (meta.type === "video_file") {
+		const output = meta.output;
+		if (!output || typeof output !== "object" || !("reference" in output)) return undefined;
+		const ref = output.reference;
+		if (!ref || typeof ref !== "object" || !("type" in ref) || ref.type !== "video") return undefined;
 		return raw as AgentToolResult["providerMetadata"];
 	}
 	if (meta.type !== "video_metadata" && meta.type !== "video_read") return undefined;
@@ -6316,9 +6324,13 @@ async function streamAssistantResponse(
 		});
 	};
 
+	let fallbackAttempt: SimpleStreamOptions["fallbackAttempt"];
+	let dispatchRefused = false;
+	let releaseProviderRequest: (() => void) | undefined;
+	let providerLifecycle: Promise<void> | undefined;
+	let providerLifecycleSettled = false;
 	try {
-		return await runInActiveSpan(chatSpan, async () => {
-			const fallbackAttempt = config.fallbackManaged ? config.nextFallbackAttempt?.(config.model) : undefined;
+		const result = await runInActiveSpan(chatSpan, async () => {
 			const providerReservation =
 				config.resourceLedger && config.resourceRunId
 					? config.resourceLedger.reserveProducer(
@@ -6335,6 +6347,15 @@ async function streamAssistantResponse(
 				const aborted = emitAbortedAssistantMessage(null, false, context, config, stream, scope);
 				await finishChat(aborted);
 				return aborted;
+			}
+			// Admission can refuse before a token is charged; transport can still veto it afterwards.
+			try {
+				const release = config.beforeProviderRequest?.(config.model);
+				if (typeof release === "function") releaseProviderRequest = release;
+				fallbackAttempt = config.fallbackManaged ? config.nextFallbackAttempt?.(config.model) : undefined;
+			} catch (error) {
+				providerReservation?.ok && providerReservation.lease.closeDiscovery();
+				throw error;
 			}
 			// Fingerprint the exact provider-visible request only once it is really sent.
 			const promptPrefix = config.promptPrefixTracker?.observe(config.model, llmContext, {
@@ -6373,11 +6394,15 @@ async function streamAssistantResponse(
 			let responseForResult: { result(): Promise<AssistantMessage> } | undefined;
 			const getResponseResult = (): Promise<AssistantMessage> =>
 				(responseResultPromise ??= Promise.resolve().then(() => responseForResult!.result()));
-			const providerLifecycle = responsePromise.then(async response => {
+			providerLifecycle = responsePromise.then(async response => {
 				responseForResult = response;
 				await iteratorSettled;
 				await Promise.allSettled([getResponseResult()]);
 			});
+			const markSettled = () => {
+				providerLifecycleSettled = true;
+			};
+			void providerLifecycle.then(markSettled, markSettled);
 			const closeLateFactoryResponse = (): void => {
 				void responsePromise.then(
 					response => {
@@ -6432,7 +6457,13 @@ async function streamAssistantResponse(
 			let partialMessage: AssistantMessage | null = null;
 			let addedPartial = false;
 
-			const responseIterator = response[Symbol.asyncIterator]();
+			let responseIterator: AsyncIterator<AssistantMessageEvent>;
+			try {
+				responseIterator = response[Symbol.asyncIterator]();
+			} catch (error) {
+				settleIterator();
+				throw error;
+			}
 			let iteratorClosed = false;
 			const closeIterator = (): void => {
 				if (iteratorClosed) return;
@@ -6866,7 +6897,10 @@ async function streamAssistantResponse(
 			await finishChat(trailing);
 			return trailing;
 		});
+		dispatchRefused = result.stopReason === "error" && isLocalDispatchRefusalMessage(result);
+		return result;
 	} catch (err) {
+		dispatchRefused = isLocalDispatchRefusalError(err);
 		failChatSpan(telemetry, chatSpan, {
 			stepNumber: chatStepNumber,
 			errorObject: err,
@@ -6874,6 +6908,18 @@ async function streamAssistantResponse(
 			baseUrl: config.model.baseUrl,
 		});
 		throw err;
+	} finally {
+		const release = releaseProviderRequest;
+		releaseProviderRequest = undefined;
+		if (release) {
+			// An aborted attempt returns before its late factory/iterator cleanup settles.
+			// Keep the dispatch lease held until the attempt's provider lifecycle completes.
+			if (providerLifecycle && !providerLifecycleSettled) void providerLifecycle.then(release, release);
+			else release();
+		}
+		// Managed streams disable internal retries. Only undo this invocation's charge,
+		// never a previous attempt or a provider failure with a lookalike error code.
+		if (fallbackAttempt && dispatchRefused && !capturedHeaders) config.onManagedAttemptRefused?.();
 	}
 }
 
@@ -7255,7 +7301,9 @@ async function executeToolCalls(
 					record.argumentValidationFailed = true;
 					const normalizedName = stripToolNamespace(toolCall.name);
 					const nameDetail =
-						normalizedName === INTENT_FIELD || normalizedName.length === 0
+						normalizedName === INTENT_FIELD ||
+						normalizedName === LEGACY_INTENT_FIELD ||
+						normalizedName.length === 0
 							? `Tool name missing; \`${INTENT_FIELD}\` is a parameter, not a tool.`
 							: `Tool name missing; \`${toolCall.name}\` is not a valid tool name.`;
 					throw markDesignedError(

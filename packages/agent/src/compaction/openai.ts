@@ -383,7 +383,9 @@ function stripCompactionMessageAudio(message: Message): Message {
 	if (message.role === "user" && message.audioAttachments) return { ...message, audioAttachments: undefined };
 	if (
 		message.role === "toolResult" &&
-		(message.providerMetadata?.type === "audio_read" || message.providerMetadata?.codex)
+		(message.providerMetadata?.type === "audio_read" ||
+			message.providerMetadata?.type === "video_file" ||
+			message.providerMetadata?.codex)
 	)
 		return { ...message, providerMetadata: undefined };
 	return message;
@@ -565,7 +567,7 @@ export function buildOpenAiNativeHistory(
 
 			const hasImages = message.content.some(block => block.type === "image");
 			const providerMetadata = message.providerMetadata;
-			if (providerMetadata && providerMetadata.type !== "audio_read") {
+			if (providerMetadata?.type === "video_metadata" || providerMetadata?.type === "video_read") {
 				input.push(videoResultItem(providerMetadata, normalized.callId));
 			} else {
 				const textOutput = message.content

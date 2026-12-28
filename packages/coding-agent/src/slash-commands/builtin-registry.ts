@@ -51,12 +51,10 @@ import {
 	MODEL_ONBOARDING_API_PROVIDER_COMMAND,
 } from "../setup/model-onboarding-guidance";
 import {
-	addApiCompatibleProvider,
-	assertProviderConfigLoaded,
+	addLiveApiCompatibleProvider,
 	formatProviderPresetList,
 	formatProviderSetupResult,
 	parseProviderCompatibility,
-	reloadAndRefreshDiscoveryCatalog,
 } from "../setup/provider-onboarding";
 import { parseThinkingLevel } from "../thinking";
 import { getDisplayChangelogEntries } from "../utils/changelog";
@@ -311,7 +309,7 @@ function providerSetupUsage(): string {
 	return [
 		"Provider onboarding",
 		"Presets: /provider add --preset <id> [--force]",
-		"Preset IDs and aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, martllm, requesty, llmtr, worldrouter, teamorouter, atlara, aigrow, airub, straitly, impact-relay, hopscotch, morse, kunavo, bf16, xindu, droprouter, flatkey, gmicloud, and haryai.",
+		"Preset IDs and aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, martllm, requesty, llmtr, worldrouter, teamorouter, atlara, aigrow, airub, straitly, impact-relay, hopscotch, morse, kunavo, bf16, xindu, droprouter, flatkey, gmicloud, haryai, and voight.",
 		`API providers: ${MODEL_ONBOARDING_API_PROVIDER_COMMAND} [--force]`,
 		`Available presets:\n${formatProviderPresetList()}`,
 		"Credential status: /provider status",
@@ -1378,26 +1376,6 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
-		name: "modelpreset",
-		description: "Switch to a saved model preset for this session",
-		acp: false,
-		handleTui: async (_command, runtime) => {
-			const { ctx } = runtime;
-			ctx.editor.setText("");
-			const names = [...ctx.session.modelRegistry.getModelProfiles().values()]
-				.filter(profile => profile.source === "user")
-				.map(profile => profile.name)
-				.sort();
-			if (!names.length) {
-				ctx.showStatus("No model presets saved. Open /model and press F2 to create one.");
-				return;
-			}
-			const picked = await ctx.showHookSelector("Switch to model preset", names);
-			if (picked === undefined) return;
-			return switchSessionPreset(toSlashCommandRuntime(runtime), picked);
-		},
-	},
-	{
 		name: "effort",
 		description: "Show or set model reasoning effort",
 		acpDescription: "Show or set model reasoning effort",
@@ -2159,31 +2137,19 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 				);
 			}
 			try {
-				const result = await addApiCompatibleProvider({
-					compatibility: parsed.compat ? parseProviderCompatibility(parsed.compat) : undefined,
-					preset: parsed.preset,
-					providerId: parsed.provider,
-					baseUrl: parsed.baseUrl,
-					apiKeyEnv: parsed.apiKeyEnv,
-					models: parsed.models,
-					discover: parsed.discover,
-					force: parsed.force,
-				});
-				let recoveryHint: string | null = null;
-				if (result.discoveryEnabled && !result.preset) {
-					recoveryHint = await reloadAndRefreshDiscoveryCatalog(
-						runtime.session.modelRegistry,
-						result.providerId,
-						runtime.session.credentialSessionId,
-					);
-				} else {
-					await runtime.session.modelRegistry.refresh("offline", runtime.session.credentialSessionId);
-				}
-				assertProviderConfigLoaded(
+				const { result, recoveryHint } = await addLiveApiCompatibleProvider(
+					{
+						compatibility: parsed.compat ? parseProviderCompatibility(parsed.compat) : undefined,
+						preset: parsed.preset,
+						providerId: parsed.provider,
+						baseUrl: parsed.baseUrl,
+						apiKeyEnv: parsed.apiKeyEnv,
+						models: parsed.models,
+						discover: parsed.discover,
+						force: parsed.force,
+					},
 					runtime.session.modelRegistry,
-					result.providerId,
-					result.modelsPath,
-					result.credentialSource,
+					runtime.session.credentialSessionId,
 				);
 				await runtime.output(
 					recoveryHint
@@ -2225,32 +2191,20 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 					if (parsed.rejectedRawApiKey) {
 						throw new Error("Provider setup rejects raw --api-key values; use --api-key-env <ENV> instead.");
 					}
-					const result = await addApiCompatibleProvider({
-						compatibility: parsed.compat ? parseProviderCompatibility(parsed.compat) : undefined,
-						preset: parsed.preset,
-						providerId: parsed.provider,
-						baseUrl: parsed.baseUrl,
-						apiKeyEnv: parsed.apiKeyEnv,
-						models: parsed.models,
-						discover: parsed.discover,
-						force: parsed.force,
-						authStorage: runtime.ctx.session.modelRegistry.authStorage,
-					});
-					let recoveryHint: string | null = null;
-					if (result.discoveryEnabled && !result.preset) {
-						recoveryHint = await reloadAndRefreshDiscoveryCatalog(
-							runtime.ctx.session.modelRegistry,
-							result.providerId,
-							runtime.ctx.session.credentialSessionId,
-						);
-					} else {
-						await runtime.ctx.session.modelRegistry.refresh("offline", runtime.ctx.session.credentialSessionId);
-					}
-					assertProviderConfigLoaded(
+					const { result, recoveryHint } = await addLiveApiCompatibleProvider(
+						{
+							compatibility: parsed.compat ? parseProviderCompatibility(parsed.compat) : undefined,
+							preset: parsed.preset,
+							providerId: parsed.provider,
+							baseUrl: parsed.baseUrl,
+							apiKeyEnv: parsed.apiKeyEnv,
+							models: parsed.models,
+							discover: parsed.discover,
+							force: parsed.force,
+							authStorage: runtime.ctx.session.modelRegistry.authStorage,
+						},
 						runtime.ctx.session.modelRegistry,
-						result.providerId,
-						result.modelsPath,
-						result.credentialSource,
+						runtime.ctx.session.credentialSessionId,
 					);
 					runtime.ctx.showStatus(
 						recoveryHint

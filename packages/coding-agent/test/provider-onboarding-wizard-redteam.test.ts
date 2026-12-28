@@ -218,9 +218,9 @@ describe("provider onboarding wizard red-team", () => {
 			const refreshModes: (string | undefined)[] = [];
 			const events: string[] = [];
 			const originalRefresh = registry.refresh.bind(registry);
-			registry.refresh = async mode => {
+			registry.refresh = async (mode, ...rest) => {
 				refreshModes.push(mode);
-				await originalRefresh(mode);
+				await originalRefresh(mode, ...rest);
 				events.push(`refresh:${mode}`);
 			};
 			let configChanged = 0;
@@ -322,11 +322,11 @@ describe("provider onboarding wizard red-team", () => {
 				"",
 			].join("\n");
 			const originalRefresh = registry.refresh.bind(registry);
-			registry.refresh = async (mode, credentialSessionId) => {
-				// Simulate the written file becoming unloadable before the refresh
-				// reads it; the registry's own loader reports the error.
-				await Bun.write(modelsPath, broken);
-				await originalRefresh(mode, credentialSessionId);
+			registry.refresh = async (mode, credentialSessionId, written) => {
+				// The refresh is queued before rename. Corrupt the committed file, not
+				// the predecessor that the wizard is about to replace.
+				const corrupt = Promise.resolve(written).then(() => Bun.write(modelsPath, broken));
+				await Promise.all([corrupt, originalRefresh(mode, credentialSessionId, corrupt)]);
 			};
 
 			const ctx = createControllerContext(registry, () => undefined);
