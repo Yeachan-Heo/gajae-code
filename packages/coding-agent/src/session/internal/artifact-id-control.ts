@@ -71,7 +71,7 @@ function readCounter(
 	store: ManagedSessionDescendantStore,
 	generation?: string,
 ): { current: ManagedFileSnapshot; start: bigint } {
-	store.prepareArtifactCounterRead(RECORD_BYTES);
+	store.verifyRootSecurity();
 	const current = store.readExpectedBounded(LEAF, RECORD_BYTES);
 	if (!current) throw new Error("artifact_id_control_missing");
 	const file = path.join(store.dir, LEAF);
@@ -99,6 +99,7 @@ export function inspectArtifactIdControl(store: ManagedSessionDescendantStore, g
 export function reserveArtifactIds(store: ManagedSessionDescendantStore, count: number, generation?: string): number {
 	if (!Number.isSafeInteger(count) || count <= 0) throw new RangeError("invalid_artifact_id_count");
 	assertGeneration(generation);
+	store.prepareArtifactCounterRead(RECORD_BYTES);
 	const { current, start } = readCounter(store, generation);
 	const nextId = start + BigInt(count);
 	if (nextId > EXHAUSTED) throw new RangeError("artifact_id_exhausted");

@@ -127,27 +127,23 @@ export function openArtifactNamespace(
 		data.verifyRootSecurity();
 	}
 	check();
-	const counter = parent.retainExistingSubtree(`${DIRECTORY}/control`, binding.control);
-	try {
-		requireRetainedOwner(counter);
-		inspectArtifactIdControl(counter, generation);
-		check();
-		let closed = false;
-		return Object.freeze({
-			reserve(count: number): number {
-				if (closed) throw new Error("artifact_namespace_closed");
-				check();
-				const start = reserveArtifactIds(counter, count, generation);
-				check();
-				return start;
-			},
-			close(): void {
-				closed = true;
-				counter.close();
-			},
-		});
-	} catch (error) {
-		counter.close();
-		throw error;
-	}
+	const control = inspectDirectory(root, "control", binding.control);
+	inspectArtifactIdControl(control, generation);
+	check();
+	let counter: ManagedSessionDescendantStore | undefined;
+	let closed = false;
+	return Object.freeze({
+		reserve(count: number): number {
+			if (closed) throw new Error("artifact_namespace_closed");
+			check();
+			counter ??= parent.retainExistingSubtree(`${DIRECTORY}/control`, control.subtreeRootAuthority);
+			const start = reserveArtifactIds(counter, count, generation);
+			check();
+			return start;
+		},
+		close(): void {
+			closed = true;
+			counter?.close();
+		},
+	});
 }

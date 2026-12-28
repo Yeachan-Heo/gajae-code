@@ -119,8 +119,10 @@ describe.skipIf(process.platform !== "linux")("retained artifact namespace", () 
 		const foreign = await Bun.file(other).bytes();
 		fs.renameSync(target, `${target}.saved`);
 		fs.renameSync(other, target);
+		const retain = vi.spyOn(left, "retainExistingSubtree");
 		expect(() => active.reserve(1)).toThrow();
 		expect(() => openNamespace(left, binding)).toThrow();
+		expect(retain).not.toHaveBeenCalled();
 		expect(await Bun.file(target).bytes()).toEqual(foreign);
 		fs.renameSync(target, other);
 		fs.renameSync(`${target}.saved`, target);
@@ -178,7 +180,9 @@ describe.skipIf(process.platform !== "linux")("retained artifact namespace", () 
 			const binding = await createArtifactNamespace(parent);
 			const target = path.join(parent.dir, relative);
 			fs.rmSync(target, { recursive: true, force: true });
+			const retain = vi.spyOn(parent, "retainExistingSubtree");
 			expect(() => openArtifactNamespace(parent, binding)).toThrow();
+			expect(retain).not.toHaveBeenCalled();
 			expect(fs.existsSync(target)).toBe(false);
 		}
 		const parent = openStore();
@@ -192,7 +196,9 @@ describe.skipIf(process.platform !== "linux")("retained artifact namespace", () 
 		await Bun.write(counter, damaged);
 		parent.close();
 		const reopened = openStore(parent.dir);
+		const retain = vi.spyOn(reopened, "retainExistingSubtree");
 		expect(() => openArtifactNamespace(reopened, binding)).toThrow();
+		expect(retain).not.toHaveBeenCalled();
 		expect(Buffer.from(await Bun.file(counter).arrayBuffer())).toEqual(damaged);
 	});
 

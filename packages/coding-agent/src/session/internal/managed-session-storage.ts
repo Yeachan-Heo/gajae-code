@@ -1280,6 +1280,7 @@ const SCRUBBED_REMNANT_REAP_BATCH_SIZE = 256;
 export async function reapScrubbedProtocolRemnants(
 	directory: string,
 	minAgeMs: number = SCRUBBED_REMNANT_MIN_AGE_MS,
+	expectedParent?: ReaperParentIdentity,
 ): Promise<ScrubbedProtocolRemnantReapResult> {
 	let names: string[];
 	try {
@@ -1319,6 +1320,14 @@ export async function reapScrubbedProtocolRemnants(
 			if (!sha256) continue;
 			if (!parentIdentity) {
 				const parent = await fsp.lstat(path.dirname(pathname), { bigint: true });
+				// A scheduled pass belongs to the original store, not a replacement
+				// installed while enumeration or the candidate probes were pending.
+				if (
+					expectedParent &&
+					(canonicalFileId(parent.dev) !== expectedParent.dev ||
+						canonicalFileId(parent.ino) !== expectedParent.ino)
+				)
+					break;
 				if (!parent.isDirectory() || parent.isSymbolicLink()) {
 					failures += 1;
 					continue;
@@ -2798,7 +2807,7 @@ export class ManagedSessionDescendantStore {
 		if (this.#remnantReapInFlight || now - this.#lastRemnantReapAttempt < SCRUBBED_REMNANT_REAP_INTERVAL_MS) return;
 		this.#lastRemnantReapAttempt = now;
 		this.#remnantReapInFlight = true;
-		void reapScrubbedProtocolRemnants(this.#baseDir)
+		void reapScrubbedProtocolRemnants(this.#baseDir, SCRUBBED_REMNANT_MIN_AGE_MS, this.#subtreeRoot)
 			.catch((error: unknown) => {
 				logger.warn("Managed session remnant reaping failed", { error: String(error) });
 			})
