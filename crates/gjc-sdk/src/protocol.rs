@@ -1276,6 +1276,7 @@ pub mod capabilities {
 	/// Ephemeral side-turn request, cancellation, and terminal result frames.
 	pub const EPHEMERAL_TURN_V1: &str = "ephemeral_turn_v1";
 	/// Prompt dispatch correlation and terminal result reconciliation.
+	/// Advertised only with a live raw frame consumer.
 	pub const TURN_PROMPT_CORRELATION_V1: &str = "turn_prompt_correlation_v1";
 	/// Transport support for private parent enrollment verification, not
 	/// authority. Advertised only with a live raw frame consumer.

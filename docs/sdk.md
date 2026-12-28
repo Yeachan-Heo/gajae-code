@@ -732,7 +732,9 @@ The harness control plane requires the host capability `turn_prompt_correlation_
 
 Before sending, the owner publishes a crash-durable dispatch intent containing only the target session,
 `clientRef`, and prompt digest (never prompt text): the staged file is synced before its atomic rename, and on
-platforms with directory fsync the containing directory is synced before the prompt is sent. The host
+platforms with directory fsync the containing directory is synced before the prompt is sent; if that
+directory-entry barrier cannot be completed (for example, a mode 0300 directory that cannot be opened
+for fsync), dispatch fails closed before the host receives the prompt. The host
 `commandId` is written durably only after the ACK. Session state written before the durable-intent schema
 version (v1 and v2) without an intent is treated as ambiguous and fenced at startup rather than allowing a
 duplicate dispatch. If the owner terminates after host execution but before that write, or the host returns an
@@ -746,7 +748,8 @@ intent; failures after frame handoff and ambiguous outcomes remain fenced as unc
 schema-v1 `started` session is exempted from the ambiguous-dispatch fence only when recovery persisted
 a durable `ownerNeverStarted` proof (no lease, endpoint, owner-run evidence, dispatch intent, or prompt
 identity); other ambiguous v1 states remain fenced. Both the SDK-only Bun host and the native
-notifications host advertise `turn_prompt_correlation_v1`. Hosts without the capability are rejected
+notifications host advertise `turn_prompt_correlation_v1` (the native host advertises it only while a
+live raw-frame consumer is attached). Hosts without the capability are rejected
 before dispatch when capability evidence is available. Acknowledged dispatches are reconciled again after transport reconnect, while correlated
 `agent_failed` diagnostics retain the fence until the actual `agent_end` terminal boundary.
 

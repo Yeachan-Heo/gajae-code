@@ -17,6 +17,7 @@ import {
 	readEvents,
 	readReceiptIndex,
 	readSessionState,
+	sessionPaths,
 	writeSessionState,
 } from "../../src/harness-control-plane/storage";
 import {
@@ -358,6 +359,30 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(transport.hostExecutions).toBe(1);
 		expect((await readSessionState(root, SID))?.pendingDispatch?.phase).toBe("acknowledged");
 	});
+
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"fails closed before dispatch when the pre-send directory-entry barrier cannot be opened",
+		async () => {
+			const transport = new DurableHostTransport();
+			owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+			const info = await owner.start();
+			const dir = sessionPaths(root, SID).dir;
+			await fs.chmod(dir, 0o300);
+			try {
+				const failed = (await callEndpoint(info.socketPath, {
+					verb: "submit",
+					input: { prompt: "must not dispatch without a durable directory entry" },
+				})) as Record<string, unknown>;
+				expect(failed.ok).toBe(false);
+				expect(transport.sendCalls).toBe(0);
+				const state = await readSessionState(root, SID);
+				expect(state?.pendingDispatch).toBeUndefined();
+				expect(state?.lifecycle).toBe("started");
+			} finally {
+				await fs.chmod(dir, 0o700);
+			}
+		},
+	);
 
 	it("clears a dispatch intent for a synchronous pre-handoff SDK send failure", async () => {
 		const transport = new DurableHostTransport();

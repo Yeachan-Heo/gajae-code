@@ -2500,7 +2500,6 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 			capabilities::TOOL_ACTIVITY_V1.into(),
 			capabilities::AWAITING_INPUT_V1.into(),
 			capabilities::EPHEMERAL_TURN_V1.into(),
-			capabilities::TURN_PROMPT_CORRELATION_V1.into(),
 		],
 		connection_id:    Some(connection_id.clone()),
 	};
@@ -2513,6 +2512,7 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 		hello.capabilities.extend([
 			capabilities::PARENT_CAPABILITY_VERIFY_V1.to_owned(),
 			capabilities::INHERITED_CONTEXT_INSTALL_V1.to_owned(),
+			capabilities::TURN_PROMPT_CORRELATION_V1.to_owned(),
 		]);
 	}
 	if send_msg(&mut write, &ServerMessage::Hello(hello))
@@ -4548,6 +4548,7 @@ mod tests {
 			assert!(!hello.capabilities.iter().any(|cap| {
 				cap == capabilities::PARENT_CAPABILITY_VERIFY_V1
 					|| cap == capabilities::INHERITED_CONTEXT_INSTALL_V1
+					|| cap == capabilities::TURN_PROMPT_CORRELATION_V1
 			}));
 			for request in [
 				context_install_fixture(),
@@ -4562,6 +4563,32 @@ mod tests {
 				.unwrap();
 			assert!(matches!(next_server_msg(&mut ws).await, ServerMessage::Pong(_)));
 		}
+		handle.stop();
+	}
+
+	#[tokio::test]
+	async fn prompt_correlation_requires_live_frame_consumer() {
+		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
+		let mut ws = connect(&handle, "secret").await;
+		let hello = next_server_hello(&mut ws).await;
+		assert!(
+			!hello
+				.capabilities
+				.iter()
+				.any(|cap| cap == capabilities::TURN_PROMPT_CORRELATION_V1)
+		);
+		handle.stop();
+
+		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
+		let _frames = handle.take_frame_receiver().expect("frame receiver");
+		let mut ws = connect(&handle, "secret").await;
+		let hello = next_server_hello(&mut ws).await;
+		assert!(
+			hello
+				.capabilities
+				.iter()
+				.any(|cap| cap == capabilities::TURN_PROMPT_CORRELATION_V1)
+		);
 		handle.stop();
 	}
 
@@ -5568,7 +5595,6 @@ mod tests {
 			capabilities::TOOL_ACTIVITY_V1,
 			capabilities::AWAITING_INPUT_V1,
 			capabilities::EPHEMERAL_TURN_V1,
-			capabilities::TURN_PROMPT_CORRELATION_V1,
 		]);
 
 		match next_server_msg(&mut ws).await {

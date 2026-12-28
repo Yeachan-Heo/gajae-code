@@ -2222,7 +2222,9 @@ export class RuntimeOwner {
 						};
 						state.schemaVersion = SESSION_SCHEMA_VERSION;
 						state.updatedAt = now;
-						await this.#framePersistence.writeSessionState(this.#opts.root, state);
+						await this.#framePersistence.writeSessionState(this.#opts.root, state, {
+							requireDirectorySync: true,
+						});
 						this.#recoveryFence = "prompt-identity-unknown";
 					});
 					dispatchedClientRef = clientRef;
