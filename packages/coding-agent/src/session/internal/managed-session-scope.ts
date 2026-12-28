@@ -5263,7 +5263,8 @@ function probePlannedCleanupDetach(target: RetiredTarget, pending: CleanupReceip
 		// For an SDK operation, reprove the original generation and all streams
 		// at its planned quarantine name before certifying an interrupted scrub.
 		const proof = spillRetryPointer(target.path, target.sessionId);
-		if (proof && proof.operation === stableOperationName(target)) {
+		if (!proof || proof.operation !== stableOperationName(target)) throw new Error("durability_failed");
+		{
 			const quarantine = pending.plannedTranscriptPath;
 			if (!transcriptCandidates.includes(quarantine) || transcriptCandidates.includes(target.path))
 				throw new Error("durability_failed");
@@ -7855,8 +7856,10 @@ async function deleteManagedSessionCandidateInternal(
 			const spillCleanup = expected?.spillAuthorization
 				? bindManagedSpillJournal(expected.spillAuthorization, preparedTargets[0]!)
 				: undefined;
-			if (expected?.spillAuthorization) {
-				const file = expected.spillAuthorization.transcriptPath;
+			if (expected) {
+				const file = preparedTargets[0]!.path;
+				const parent = fs.lstatSync(path.dirname(file), { bigint: true });
+				if (!parent.isDirectory()) throw new Error("source_changed");
 				const generation = fs.lstatSync(file, { bigint: true });
 				if (
 					!generation.isFile() ||
@@ -7869,8 +7872,8 @@ async function deleteManagedSessionCandidateInternal(
 					cwd: scope.canonicalCwd,
 					operation,
 					birth: String(generation.birthtimeNs),
-					parentDev: String(expected.spillAuthorization.parentIdentity.dev),
-					parentIno: String(expected.spillAuthorization.parentIdentity.ino),
+					parentDev: String(parent.dev),
+					parentIno: String(parent.ino),
 				});
 			}
 			const publishedTargets: RetiredTarget[] = expected

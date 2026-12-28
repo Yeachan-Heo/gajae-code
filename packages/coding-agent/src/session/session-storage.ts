@@ -4304,8 +4304,18 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					}
 				}
 				for (const retainedPath of [priorEvidence.retainedSuccessorPath, priorEvidence.retainedUnknownPath]) {
-					if (retainedPath !== undefined && derivedPathPresent(retainedPath))
-						throw new SessionDeleteVerificationError("identity", "Native retained cleanup evidence remains");
+					if (retainedPath === undefined || !derivedPathPresent(retainedPath)) continue;
+					// A failed post-truncate sync can leave the planned generation
+					// unclassified. Reprove only that exact, already-empty object.
+					if (
+						retained &&
+						retainedPath !== priorEvidence.retainedSuccessorPath &&
+						priorEvidenceSpill?.plannedQuarantinePath === retainedPath
+					) {
+						reproveRetainedPayload(retainedPath, priorEvidenceSpill.identity, authorization.parentIdentity);
+						continue;
+					}
+					throw new SessionDeleteVerificationError("identity", "Native retained cleanup evidence remains");
 				}
 				if (
 					priorEvidence.detachedPath !== undefined &&
