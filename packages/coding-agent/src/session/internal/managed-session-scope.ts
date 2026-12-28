@@ -6723,9 +6723,9 @@ function spillRetryPointer(
 	}
 }
 
-export async function resumeManagedSpillDeletion(file: string, sessionId: string): Promise<void> {
+export async function resumeManagedSpillDeletion(file: string, sessionId: string): Promise<boolean> {
 	const pointer = spillRetryPointer(file, sessionId);
-	if (!pointer) return;
+	if (!pointer) return false;
 	const sessionsRoot = path.resolve(file, "../..");
 	const resolved = resolveManagedGcScopeForRead({
 		cwd: pointer.cwd,
@@ -6736,6 +6736,10 @@ export async function resumeManagedSpillDeletion(file: string, sessionId: string
 	const scope = resolved.scope;
 	const name = `${pointer.operation}.json`;
 	const tombstone = path.join(managedInternalDirectory(scope), MANAGED_TOMBSTONES_DIRECTORY, name);
+	// The pointer is installed before publishing retirement. No mutation was
+	// authorized if publication never happened and the transcript is still live.
+	if (!fs.lstatSync(tombstone, { throwIfNoEntry: false }) && fs.lstatSync(file, { throwIfNoEntry: false })?.isFile())
+		return false;
 	const targets = retiredTargets(scope, tombstone);
 	const target = targets?.[0];
 	if (
@@ -6746,10 +6750,14 @@ export async function resumeManagedSpillDeletion(file: string, sessionId: string
 		stableOperationName(target) !== pointer.operation
 	)
 		throw new Error("durability_failed");
-	if (await cleanupCompleted(scope, tombstone, target)) return;
-	await reconcileTombstones(scope, undefined, { name, target });
-	if (!(await cleanupCompleted(scope, tombstone, target)))
-		throw new SessionDeleteVerificationError("artifacts", "Managed spill cleanup is pending");
+	if (!(await cleanupCompleted(scope, tombstone, target))) {
+		await reconcileTombstones(scope, undefined, { name, target });
+		if (!(await cleanupCompleted(scope, tombstone, target)))
+			throw new SessionDeleteVerificationError("artifacts", "Managed spill cleanup is pending");
+	}
+	if (fs.lstatSync(file, { throwIfNoEntry: false }))
+		throw new SessionDeleteVerificationError("identity", "Managed transcript path is occupied after retirement");
+	return true;
 }
 
 /** Resume tombstoned cleanup under its original operation lease without restoring retired candidates. */

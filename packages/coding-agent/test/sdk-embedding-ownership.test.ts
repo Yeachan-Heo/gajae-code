@@ -81,7 +81,12 @@ const openManaged = (file: string, cwd: string, agentDir: string, storage?: File
 		cwd,
 	);
 
-function crashManagedDeletionAfterTranscriptUnlink(file: string, sessionId: string, afterSpills = false) {
+function crashManagedDeletionAfterTranscriptUnlink(
+	file: string,
+	sessionId: string,
+	afterSpills = false,
+	beforeTranscript = false,
+) {
 	const storageUrl = new URL("../src/session/session-storage.ts", import.meta.url).href;
 	const sdkUrl = new URL("../src/sdk/index.ts", import.meta.url).href;
 	const script = `
@@ -94,6 +99,7 @@ import { deleteEmbeddedSession } from ${JSON.stringify(sdkUrl)};
 	const method = ${JSON.stringify(afterSpills ? "deleteSessionDerivedArtifacts" : "deleteSessionVerified")};
 	const original = FileSessionStorage.prototype[method];
 	FileSessionStorage.prototype[method] = async function (...args) {
+		if(${JSON.stringify(beforeTranscript)}) process.exit(86);
 		const result = await original.apply(this, args);
 		if (result?.kind === ${JSON.stringify(afterSpills ? "cleaned" : "deleted")}) process.exit(86);
 		return result;
@@ -294,6 +300,20 @@ test("SDK retries a managed spill journal without needing a separate scope open"
 	await fs.writeFile(spill, "replacement");
 	await deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId });
 	expect(await fs.readFile(spill, "utf8")).toBe("replacement");
+}, 30000);
+
+test("SDK resumes the same managed tombstone before transcript removal", async () => {
+	const { file, sessionId } = await transcript();
+	const spill = `${file}.spill.capture-first`;
+	await fs.writeFile(spill, "first");
+	const child = crashManagedDeletionAfterTranscriptUnlink(file, sessionId, false, true);
+	expect(child.exitCode, child.stderr.toString()).toBe(86);
+	expect(await exists(file)).toBe(true);
+	await fs.writeFile(`${file}.spill.capture-new`, "keep");
+	await deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId });
+	expect(await exists(file)).toBe(false);
+	expect(await exists(spill)).toBe(false);
+	expect(await fs.readFile(`${file}.spill.capture-new`, "utf8")).toBe("keep");
 }, 30000);
 
 test("managed recovery proves both scrubbed spill generations before terminal publication", async () => {
@@ -618,6 +638,7 @@ test("explicit exact deletion rejects a replaced artifact root on the first call
 test.each([
 	"detached",
 	"partial-tree",
+	"missing-entry",
 	"before-receipt",
 ] as const)("explicit deletion resumes the sealed generation after %s", async phase => {
 	const { file, sessionId } = await transcript();
@@ -641,7 +662,7 @@ ManagedSessionDescendantStore.prototype.publishNoReplaceSync=function(name,bytes
 		const plan=JSON.parse(Buffer.from(bytes).toString());
 		const detached=path.join(path.dirname(plan.path),plan.transcript.quarantine);
 		fs.renameSync(plan.path,detached);
-		if(phase==="partial-tree") {
+		if(phase==="partial-tree" || phase==="missing-entry") {
 			fs.truncateSync(detached);
 			const root=plan.path.slice(0,-6);
 			fs.renameSync(root,root+".removing");
@@ -664,6 +685,16 @@ await deleteEmbeddedSession(${JSON.stringify(file)},{expectedSessionId:${JSON.st
 	expect(await exists(file)).toBe(false);
 	const added = `${file}.spill.capture-new`;
 	await fs.writeFile(added, "new");
+	if (phase === "missing-entry") {
+		const second = path.join(`${root}.removing`, "second");
+		await fs.rename(second, `${root}.moved`);
+		await expect(deleteEmbeddedSession(file, { expectedSessionId: sessionId })).rejects.toThrow(
+			"Explicit artifact tree changed",
+		);
+		expect(await fs.readFile(`${root}.moved`, "utf8")).toBe("two");
+		expect(await fs.readFile(spill, "utf8")).toBe("spill");
+		await fs.rename(`${root}.moved`, second);
+	}
 	await deleteEmbeddedSession(file, { expectedSessionId: sessionId });
 	expect(await exists(spill)).toBe(false);
 	expect(await fs.readFile(added, "utf8")).toBe("new");

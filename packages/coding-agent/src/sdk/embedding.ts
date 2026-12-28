@@ -495,8 +495,12 @@ export async function deleteEmbeddedSession(
 			throw new SessionDeleteVerificationError("identity", "Transcript is not a regular file");
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-		if (options.managed) return resumeManagedSpillDeletion(file, options.expectedSessionId);
+		if (options.managed) {
+			await resumeManagedSpillDeletion(file, options.expectedSessionId);
+			return;
+		}
 	}
 	if (!options.managed) return SessionManager.deleteExplicitCandidate(file, ownership, options.expectedSessionId);
+	if (await resumeManagedSpillDeletion(file, options.expectedSessionId)) return;
 	await SessionManager.deleteManagedCandidate(file, ownership, options.expectedSessionId);
 }

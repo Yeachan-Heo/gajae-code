@@ -4582,6 +4582,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					if (replay && !derivedPathPresent(root) && !root.endsWith(".removing")) removalRoot = `${root}.removing`;
 					const current = snapshotDirectoryTree(removalRoot);
 					if (
+						current.entries.length !== tree.entries.length ||
 						!artifactTreeReplayCompatible(current, tree) ||
 						(removalRoot === root && JSON.stringify(current) !== JSON.stringify(tree))
 					)
