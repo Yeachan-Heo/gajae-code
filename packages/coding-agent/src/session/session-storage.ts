@@ -1508,6 +1508,27 @@ function classifyDerivedFile(
 	throw new SessionDeleteVerificationError("identity", "Derived artifact identity_mismatch");
 }
 
+// The original inode and creation time bind a retained name to this plan.
+// Recheck the exact current zero-byte generation natively, including named
+// streams on Windows, and sync both handles before issuing completion.
+function reproveRetainedPayload(
+	pathname: string,
+	expected: SessionDerivedFileIdentity,
+	parent: { dev: bigint; ino: bigint },
+): void {
+	const observed = captureRegularFileIdentity(pathname);
+	if (!observed || expected.birthtimeNs === undefined || classifyDerivedFile(observed, expected, true) !== "scrubbed")
+		throw new SessionDeleteVerificationError("identity", "Unverified retained payload generation");
+	const result = retainedUnlink(pathname, {
+		...observed,
+		size: 0n,
+		parentDev: parent.dev,
+		parentIno: parent.ino,
+		quarantineName: path.basename(pathname),
+	});
+	if (!result.ok) throw exactUnlinkFailure(result);
+}
+
 function reproveDerivedScrubbedDurability(
 	pathname: string,
 	expected: SessionStorageFileIdentity,
@@ -4385,12 +4406,15 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 							"Derived artifact state conflicts with completion evidence",
 						);
 					if (state1 === "scrubbed" || state2 === "scrubbed") {
-						reproveDerivedScrubbedDurability(
-							state1 === "scrubbed" ? planned : recovery,
-							spill.identity,
-							directory,
-							authorization.parentIdentity,
-						);
+						const scrubbed = state1 === "scrubbed" ? planned : recovery;
+						if (retained) reproveRetainedPayload(scrubbed, spill.identity, authorization.parentIdentity);
+						else
+							reproveDerivedScrubbedDurability(
+								scrubbed,
+								spill.identity,
+								directory,
+								authorization.parentIdentity,
+							);
 						recordCompletedSpill(spill);
 					} else if (completedReceipt) {
 						// A successful deletion observed in an earlier invocation can leave
@@ -4610,8 +4634,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 							quarantineName: transcript.quarantine,
 						});
 						if (!result.ok) throw exactUnlinkFailure(result);
-					} else if (!live && state === "scrubbed")
-						reproveDerivedScrubbedDurability(detached, transcript.identity, path.dirname(sessionPath), parent);
+					} else if (!live && state === "scrubbed") reproveRetainedPayload(detached, transcript.identity, parent);
 					else throw new SessionDeleteVerificationError("identity", "Unverified transcript deletion evidence");
 				}
 				if (derivedPathPresent(sessionPath))

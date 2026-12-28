@@ -302,10 +302,13 @@ test("SDK retries a managed spill journal without needing a separate scope open"
 	expect(await fs.readFile(spill, "utf8")).toBe("replacement");
 }, 30000);
 
-test("SDK resumes the same managed tombstone before transcript removal", async () => {
+test.each([
+	false,
+	true,
+])("SDK resumes the same managed tombstone before transcript removal (spill=%s)", async hasSpill => {
 	const { file, sessionId } = await transcript();
 	const spill = `${file}.spill.capture-first`;
-	await fs.writeFile(spill, "first");
+	if (hasSpill) await fs.writeFile(spill, "first");
 	const child = crashManagedDeletionAfterTranscriptUnlink(file, sessionId, false, true);
 	expect(child.exitCode, child.stderr.toString()).toBe(86);
 	expect(await exists(file)).toBe(true);

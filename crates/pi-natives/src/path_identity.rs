@@ -7088,13 +7088,13 @@ pub(crate) mod platform {
 				Ok(after)
 			};
 			validate()?;
-			validate()?;
 			// Persist the quarantine rename before truncating so a crash cannot leave
 			// a zero-byte original without a durable detached name needed to resume.
 			// SAFETY: parent_fd is the live retained parent descriptor.
 			if unsafe { libc::fsync(parent_fd) } != 0 {
 				return Err("durability_failed");
 			}
+			validate()?;
 			// SAFETY: fd is the live, twice-revalidated, single-link payload
 			// descriptor.
 			if unsafe { libc::ftruncate(fd, 0) } != 0 {
@@ -7199,7 +7199,9 @@ pub(crate) mod platform {
 			Some(&detached_stat),
 		) {
 			Ok(()) => close_parent(NativeExactUnlinkResult::retained_durable_success(detached_path)),
-			Err(code) => close_parent(NativeExactUnlinkResult::detached_failure(code, detached_path)),
+			Err(code) => {
+				close_parent(NativeExactUnlinkResult::retained_unknown_failure(code, detached_path))
+			},
 		}
 	}
 
@@ -16419,7 +16421,10 @@ mod platform {
 		if !windows_named_object_is(parent, std::ffi::OsStr::new(quarantine_name), handle)? {
 			return Err("identity_mismatch");
 		}
-		// Revalidate the detached generation immediately before truncating.
+		// Persist the quarantine before the final generation check and truncation.
+		if unsafe { FlushFileBuffers(parent) } == 0 {
+			return Err(last_error_code());
+		}
 		windows_reject_handle_named_streams(handle)?;
 		if !windows_handle_has_payload_identity(handle, identity)? {
 			return Err("identity_mismatch");
@@ -16427,10 +16432,8 @@ mod platform {
 		if handle_change_time_ns(handle) != Some(expected_change_time) {
 			return Err("identity_mismatch");
 		}
-		// Persist the quarantine rename before truncating so a crash cannot leave
-		// a zero-byte original without a durable detached name needed to resume.
-		if unsafe { FlushFileBuffers(parent) } == 0 {
-			return Err(last_error_code());
+		if !windows_named_object_is(parent, std::ffi::OsStr::new(quarantine_name), handle)? {
+			return Err("identity_mismatch");
 		}
 		let mut end_of_file = FILE_END_OF_FILE_INFO { EndOfFile: 0 };
 		if unsafe {

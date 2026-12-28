@@ -29827,7 +29827,7 @@ export class SessionManager {
 						artifacts: artifacts ? transcriptArtifactApproval(artifacts.identity, artifacts.tree) : null,
 					},
 				},
-				derived.spillFiles.length > 0 ? derived : undefined,
+				derived,
 			);
 			if (outcome.kind === "cleanup_pending") throw outcome.error;
 			return;

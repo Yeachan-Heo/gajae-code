@@ -6744,7 +6744,7 @@ export async function resumeManagedSpillDeletion(file: string, sessionId: string
 	const target = targets?.[0];
 	if (
 		targets?.length !== 1 ||
-		!target?.spillCleanup ||
+		!target ||
 		target.sessionId !== sessionId ||
 		path.resolve(file) !== target.path ||
 		stableOperationName(target) !== pointer.operation
@@ -6753,7 +6753,7 @@ export async function resumeManagedSpillDeletion(file: string, sessionId: string
 	if (!(await cleanupCompleted(scope, tombstone, target))) {
 		await reconcileTombstones(scope, undefined, { name, target });
 		if (!(await cleanupCompleted(scope, tombstone, target)))
-			throw new SessionDeleteVerificationError("artifacts", "Managed spill cleanup is pending");
+			throw new SessionDeleteVerificationError("artifacts", "Managed session cleanup is pending");
 	}
 	if (fs.lstatSync(file, { throwIfNoEntry: false }))
 		throw new SessionDeleteVerificationError("identity", "Managed transcript path is occupied after retirement");
@@ -7812,8 +7812,8 @@ async function deleteManagedSessionCandidateInternal(
 			const spillCleanup = expected?.spillAuthorization
 				? bindManagedSpillJournal(expected.spillAuthorization, preparedTargets[0]!)
 				: undefined;
-			if (spillCleanup)
-				spillRetryPointer(spillCleanup.transcriptPath, spillCleanup.targetIdentity.sessionId, {
+			if (expected?.spillAuthorization)
+				spillRetryPointer(expected.spillAuthorization.transcriptPath, expected.sessionId, {
 					cwd: scope.canonicalCwd,
 					operation,
 				});
