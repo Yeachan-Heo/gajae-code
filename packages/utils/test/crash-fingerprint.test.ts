@@ -334,6 +334,15 @@ describe("computeCrashFingerprint", () => {
 		expect(historical.fingerprint).toBe("1e9a14d1c6380cf980ae7d8baf660eab");
 	});
 
+	it("keeps the frozen v1 fingerprint when a plain apostrophe precedes a multiline quoted element", () => {
+		const message = 'wrapper: [don\'t, "ordinary\n  secret: |\n    continuation"]\npublic: visible';
+		const historical = computeCrashFingerprintV1({ name: "Error", message, stack: "" }, OPTIONS);
+
+		expect(historical.version).toBe(1);
+		expect(historical.messageClass).toBe('wrapper: [don\'t, "ordinary secret: | continuation"] public: visible');
+		expect(historical.fingerprint).toBe("13373abd7aa72c8f07dc4e7e747bccd2");
+	});
+
 	it("keeps the v1 fingerprint stable when a malformed preamble precedes a closed container", () => {
 		// 40 collapsed `<path>` prefixes stay under the 512-byte message cap, so the closed
 		// container below them is still fingerprinted. The hash is base 9bfbc54f90's value.

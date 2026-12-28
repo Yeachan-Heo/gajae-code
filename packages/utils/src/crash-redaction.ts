@@ -672,7 +672,7 @@ function findYamlBlockScalarSpansWithRules(
 	// the container's close bounds the scalar, so the body scan cannot walk past it into unrelated
 	// text that merely looks indented. The blind scan still accepts an indented header there, but
 	// it must stop at the same container close or it would delete text no structure-aware mask owns.
-	const containers = findCredentialContainerSpansIn(text, rules, rules.isV1 ? "historical" : "current");
+	const containers = findCredentialContainerSpansIn(text, rules);
 	let quotedContainers: PrivateKeySpan[] | undefined;
 	let lineStart = 0;
 
@@ -685,7 +685,7 @@ function findYamlBlockScalarSpansWithRules(
 		}
 		if (structure !== "blind") {
 			// A "header" inside a quoted container value is data, not a block scalar.
-			quotedContainers ??= findQuotedContainerDataSpansIn(text, rules.isV1 ? "historical" : "current");
+			quotedContainers ??= findQuotedContainerDataSpansIn(text);
 			if (
 				positionInsideSpans(quotedContainers, lineStart) ||
 				positionInsideSpans(quotedContainers, lineStart + header.indentation)
@@ -791,7 +791,7 @@ function positionOnCommentLine(text: string, position: number): boolean {
  * inside one of these is ordinary string data, not document structure, so the block scan must not
  * start there and eat the rest of the enclosing document.
  */
-function findQuotedContainerDataSpansIn(text: string, mode: "current" | "historical" = "current"): PrivateKeySpan[] {
+function findQuotedContainerDataSpansIn(text: string): PrivateKeySpan[] {
 	const spans: PrivateKeySpan[] = [];
 	const lineScan = createLineEndScan();
 	const scanCache = createContainerScanCache();
@@ -811,7 +811,7 @@ function findQuotedContainerDataSpansIn(text: string, mode: "current" | "histori
 			containerStart,
 			text.length - containerStart,
 			lineScan,
-			mode,
+			"current",
 			-1,
 			false,
 			-1,
@@ -2792,21 +2792,17 @@ export function findCredentialContainerSpans(text: OriginalText): PrivateKeySpan
 	return findCredentialContainerSpansIn(text, getCurrentCredentialRedactionRules());
 }
 
-function findCredentialContainerSpansIn(
-	text: string,
-	rules: CredentialRedactionRules,
-	mode: "current" | "historical" = "current",
-): PrivateKeySpan[] {
+function findCredentialContainerSpansIn(text: string, rules: CredentialRedactionRules): PrivateKeySpan[] {
 	if (!rules.containerCandidatePattern.test(text) && !rules.camelContainerCandidatePattern.test(text)) return [];
 	const { assignment, camel } = containerAssignmentPatterns(rules);
 	const spans: PrivateKeySpan[] = [];
 	const state: ContainerScanState = { exhausted: false };
-	collectCredentialContainerSpans(text, assignment, true, state, spans, mode);
+	collectCredentialContainerSpans(text, assignment, true, state, spans);
 	// The camel pass scans the same original text instead of the generic pass's output. Its key
 	// pattern is expensive on a long run of one letter, so it only runs when a camel-shaped key is
 	// actually followed by an assignment; without one the container pattern cannot match.
 	if (!state.exhausted && rules.camelContainerCandidatePattern.test(text)) {
-		collectCredentialContainerSpans(text, camel, true, state, spans, mode);
+		collectCredentialContainerSpans(text, camel, true, state, spans);
 	}
 	if (state.exhausted) return [{ start: 0, end: text.length }];
 	spans.sort((left, right) => left.start - right.start || right.end - left.end);
@@ -2851,7 +2847,6 @@ function collectCredentialContainerSpans(
 	bounded: boolean,
 	state: ContainerScanState,
 	spans: PrivateKeySpan[],
-	mode: "current" | "historical" = bounded ? "current" : "historical",
 ): void {
 	const budget = createContainerScanBudget(text.length, bounded);
 	const lineScan = createLineEndScan();
@@ -2872,7 +2867,7 @@ function collectCredentialContainerSpans(
 			containerStart,
 			suffixLength,
 			lineScan,
-			mode,
+			bounded ? "current" : "historical",
 			-1,
 			false,
 			-1,
