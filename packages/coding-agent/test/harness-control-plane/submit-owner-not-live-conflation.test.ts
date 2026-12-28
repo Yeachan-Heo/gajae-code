@@ -9,6 +9,14 @@ const repoRoot = path.resolve(import.meta.dir, "..", "..", "..", "..");
 const cliEntry = path.join(repoRoot, "packages", "coding-agent", "src", "cli.ts");
 const DEAD_PID = 2_147_483_646;
 
+interface SubmitHarnessResponse {
+	evidence: {
+		handle: { sessionId: string };
+		reason: string;
+		ownerExit: { reason: string };
+	};
+}
+
 let root: string;
 let workspace: string;
 let cliEnv: HarnessCliEnv;
@@ -39,13 +47,13 @@ function runHarness(args: string[]) {
 	} catch {
 		// assertion surfaces raw output
 	}
-	return { code: proc.exitCode ?? 0, json: json as Record<string, any>, raw };
+	return { code: proc.exitCode ?? 0, json: json as SubmitHarnessResponse, raw };
 }
 
 function startSession(): string {
 	const started = runHarness(["start", "--input", JSON.stringify({ harness: "gajae-code", workspace })]);
 	expect(started.code).toBe(0);
-	return started.json.evidence.handle.sessionId as string;
+	return started.json.evidence.handle.sessionId;
 }
 
 async function writeLease(
