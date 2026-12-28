@@ -795,6 +795,7 @@ function findQuotedContainerDataSpansIn(text: string): PrivateKeySpan[] {
 	const spans: PrivateKeySpan[] = [];
 	const lineScan = createLineEndScan();
 	const closerCache = new Map<string, number[]>();
+	const lastClosingCache = new Map<string, number>();
 	ANY_CONTAINER_ASSIGNMENT.lastIndex = 0;
 	for (let match = ANY_CONTAINER_ASSIGNMENT.exec(text); match !== null; ) {
 		// A comment line is not YAML structure, so it cannot open a container that would
@@ -815,6 +816,7 @@ function findQuotedContainerDataSpansIn(text: string): PrivateKeySpan[] {
 			false,
 			-1,
 			closerCache,
+			lastClosingCache,
 		).value;
 		let quote: string | undefined;
 		let quoteStart = -1;
@@ -1622,6 +1624,7 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 	// span another credential header, so do not skip that header during discovery.
 	const lineScan = createLineEndScan();
 	const closerCache = new Map<string, number[]>();
+	const lastClosingCache = new Map<string, number>();
 	let remaining = 6 * text.length;
 	for (let header = 0; header < lines.length; header++) {
 		const line = lines[header].content;
@@ -1681,6 +1684,7 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 									elisions,
 									lastCloser,
 									closerCache,
+									lastClosingCache,
 								);
 								remaining = Math.max(0, remaining - result.scanned);
 								return result.value > start + result.scanned ? text.length + 1 : result.value;
@@ -2848,6 +2852,7 @@ function collectCredentialContainerSpans(
 	const budget = createContainerScanBudget(text.length, bounded);
 	const lineScan = createLineEndScan();
 	const closerCache = new Map<string, number[]>();
+	const lastClosingCache = new Map<string, number>();
 	let maskedUntil = 0;
 	for (let match = assignment.exec(text); match !== null; match = assignment.exec(text)) {
 		const containerStart = assignment.lastIndex;
@@ -2869,6 +2874,7 @@ function collectCredentialContainerSpans(
 			false,
 			-1,
 			closerCache,
+			lastClosingCache,
 		);
 		budget.remaining -= scan.scanned;
 		const containerEnd = scan.value;
@@ -2991,6 +2997,7 @@ function findCredentialContainerEnd(
 	elisions = false,
 	lastCloser = -1,
 	standaloneCloserCache?: Map<string, number[]>,
+	lastClosingCache?: Map<string, number>,
 ): BoundedScan<number> {
 	const limit = Math.min(text.length, start + lookahead);
 	// An unterminated container always consumes at least its opening character so the
@@ -3011,13 +3018,17 @@ function findCredentialContainerEnd(
 	let ambiguousDepth = 0;
 	const closing = [text[start] === "[" ? "]" : "}"];
 	let quote: "'" | '"' | "`" | undefined;
-	// A closing bracket seen while a single-quoted candidate was open. When that quote closes
-	// without the container closing afterwards, fall back to this bracket so diagnostics after
-	// the closed container are preserved.
-	let quoteFallbackEnd = -1;
-	let quoteClosedAfterFallback = false;
-	let quoteCanFallback = false;
 	const closerCache = standaloneCloserCache ?? new Map<string, number[]>();
+	const closingIndexCache = lastClosingCache ?? new Map<string, number>();
+	const lastClosingIndexFor = (closingChar: string): number => {
+		const key = `${closingChar}:${limit}`;
+		let found = closingIndexCache.get(key);
+		if (found === undefined) {
+			found = text.lastIndexOf(closingChar, limit - 1);
+			closingIndexCache.set(key, found);
+		}
+		return found;
+	};
 	const apostropheOpensAggressiveFoldedValue = (index: number, closingChar: string): boolean => {
 		const lineEnd = text.indexOf("\n", index);
 		const currentEnd = lineEnd < 0 || lineEnd > limit ? limit : lineEnd;
@@ -3126,15 +3137,11 @@ function findCredentialContainerEnd(
 			}
 		}
 		if (quote) {
-			if (ambiguousDepth === 0 && closing.length === 1 && character === closing[0] && quoteFallbackEnd < 0) {
-				quoteFallbackEnd = index + 1;
-			}
 			if (
 				character === quote &&
 				quoteEscapeDepth === 0 &&
 				!(ambiguousDepth > 0 && isWordApostrophe(text, index, index))
 			) {
-				if (quoteCanFallback && quoteFallbackEnd >= 0) quoteClosedAfterFallback = true;
 				quote = undefined;
 				ambiguousDepth = 0;
 			}
@@ -3166,15 +3173,12 @@ function findCredentialContainerEnd(
 						// A word-internal apostrophe is data unless its pairing closes before the container.
 						allowOpen = ambiguousApostropheOpensQuote(text, index, closeChar, limit, escapedQuoteDelimiter);
 					} else if (opensQuotedValue(text, index, start)) {
-						allowOpen = pairedSingleQuoteBeforeContainerClose(text, index, closeChar, limit);
+						allowOpen = pairedSingleQuoteBeforeContainerClose(text, index, limit, lastClosingIndexFor(closeChar));
 					}
 				}
 			}
 			if (allowOpen) {
 				quote = character;
-				quoteCanFallback = character === "'";
-				quoteFallbackEnd = -1;
-				quoteClosedAfterFallback = false;
 				ambiguousDepth =
 					character === "'" &&
 					((mode === "folded" && isWordApostrophe(text, index, index)) || isAfterPossessive(text, index, start))
@@ -3182,9 +3186,6 @@ function findCredentialContainerEnd(
 						: 0;
 			}
 		}
-	}
-	if (quoteCanFallback && quoteClosedAfterFallback && quoteFallbackEnd >= 0) {
-		return { value: quoteFallbackEnd, scanned: preScanned + (limit - start) };
 	}
 	return { value: unclosedEnd, scanned: preScanned + (limit - start) };
 }
@@ -3409,7 +3410,12 @@ function ambiguousApostropheOpensQuote(
  * Quotes retain their contents, including brackets, until the matching quote; the container
  * only closes if a closing bracket follows that quote.
  */
-function pairedSingleQuoteBeforeContainerClose(text: string, index: number, closing: string, limit: number): boolean {
+function pairedSingleQuoteBeforeContainerClose(
+	text: string,
+	index: number,
+	limit: number,
+	lastClosingIndex: number,
+): boolean {
 	let closingQuote = -1;
 	for (let cursor = index + 1; cursor < limit; cursor++) {
 		const character = text[cursor];
@@ -3422,16 +3428,7 @@ function pairedSingleQuoteBeforeContainerClose(text: string, index: number, clos
 			break;
 		}
 	}
-	if (closingQuote < 0) return false;
-	for (let cursor = closingQuote + 1; cursor < limit; cursor++) {
-		const character = text[cursor];
-		if (character === "\\") {
-			cursor++;
-			continue;
-		}
-		if (character === closing) return true;
-	}
-	return false;
+	return closingQuote >= 0 && lastClosingIndex > closingQuote;
 }
 
 /** Collect line starts that are a standalone closing bracket line. */
