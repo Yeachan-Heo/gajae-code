@@ -4,7 +4,14 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type PlanRequest, planTmuxOwnerIsolationSync } from "../../src/gjc-runtime/tmux-owner-isolation";
 import { resolveOwner } from "../../src/harness-control-plane/owner";
-import { readSessionState } from "../../src/harness-control-plane/storage";
+import { acquireLease } from "../../src/harness-control-plane/session-lease";
+import {
+	appendEvent,
+	readEvents,
+	readSessionState,
+	sessionPaths,
+	writeSessionState,
+} from "../../src/harness-control-plane/storage";
 import { trackTempDirs } from "../helpers/tracked-temp-dirs";
 import { createHarnessCliEnvWithFixtureBroker, type HarnessCliBrokerFixture } from "./cli-workspace-env";
 
@@ -33,8 +40,15 @@ let cliEnv: HarnessCliBrokerFixture;
 
 let sdkServer: ReturnType<typeof Bun.serve>;
 let disableSdkHost = false;
+let completeBeforeAck = false;
+let holdAck: (() => void) | undefined;
+let replayEvents: Record<string, unknown>[] = [];
+let controlRequests = 0;
+let completeTurn: (() => void) | undefined;
+let disconnectTurn: (() => void) | undefined;
 
 async function startSdkFixture(): Promise<void> {
+	let connection = 0;
 	sdkServer = Bun.serve<{ token: string }>({
 		port: 0,
 		fetch(req, server) {
@@ -43,7 +57,7 @@ async function startSdkFixture(): Promise<void> {
 		},
 		websocket: {
 			open(ws) {
-				ws.send(JSON.stringify({ type: "hello", connectionId: "fixture" }));
+				ws.send(JSON.stringify({ type: "hello", connectionId: `fixture-${++connection}` }));
 			},
 			message(ws, message) {
 				const frame = JSON.parse(String(message)) as Record<string, unknown>;
@@ -67,11 +81,27 @@ async function startSdkFixture(): Promise<void> {
 				}
 				if (frame.type === "event_replay") {
 					ws.send(
-						JSON.stringify({ type: "event_replay_result", id, ok: true, events: [], generation: 1, lastSeq: 0 }),
+						JSON.stringify({
+							type: "event_replay_result",
+							id,
+							ok: true,
+							events: replayEvents,
+							generation: 1,
+							lastSeq: replayEvents.length,
+						}),
 					);
 					return;
 				}
 				if (frame.type === "control_request") {
+					controlRequests++;
+					const emit = (type: string) =>
+						ws.send(JSON.stringify({ type: "event", payload: { type, commandId: "fixture-command" } }));
+					if (completeBeforeAck) {
+						emit("agent_start");
+						emit("tool_execution_start");
+						emit("agent_end");
+						if (holdAck) return holdAck();
+					}
 					ws.send(
 						JSON.stringify({
 							type: "control_response",
@@ -80,8 +110,12 @@ async function startSdkFixture(): Promise<void> {
 							result: { commandId: "fixture-command", accepted: true },
 						}),
 					);
-					for (const type of ["agent_start", "tool_execution_start", "agent_end"])
-						ws.send(JSON.stringify({ type: "event", payload: { type } }));
+					if (!completeBeforeAck) {
+						emit("agent_start");
+						emit("tool_execution_start");
+						completeTurn = () => emit("agent_end");
+						disconnectTurn = () => ws.terminate();
+					}
 				}
 			},
 		},
@@ -93,7 +127,10 @@ async function startSdkFixture(): Promise<void> {
 	);
 }
 
-async function createFakeTmuxBin(rootDir: string, options: { skipOwnerLaunch?: boolean } = {}): Promise<string> {
+async function createFakeTmuxBin(
+	rootDir: string,
+	options: { skipOwnerLaunch?: boolean; deferLaunchFailure?: boolean } = {},
+): Promise<string> {
 	const binDir = path.join(rootDir, ".test-bin");
 	const tmuxPath = path.join(binDir, "tmux");
 	const logPath = path.join(rootDir, "tmux.log");
@@ -105,6 +142,15 @@ async function createFakeTmuxBin(rootDir: string, options: { skipOwnerLaunch?: b
 		tmuxPath,
 		`#!/usr/bin/env bash
 	echo "$@" >> ${JSON.stringify(logPath)}
+	${
+		options.deferLaunchFailure
+			? `for ((i=0; i<300; i++)); do
+		[ -f ${JSON.stringify(path.join(rootDir, "release-start"))} ] && break
+		sleep 0.05
+	done
+	exit 1`
+			: ""
+	}
 	[ "${"$"}{1:-}" = "-u" ] || exit 9
 	shift
 	[ "${"$"}{1:-}" = "-L" ] || exit 9
@@ -232,6 +278,11 @@ beforeEach(async () => {
 	tmuxCommand = await createFakeTmuxBin(root);
 
 	disableSdkHost = false;
+	completeBeforeAck = false;
+	completeTurn = undefined;
+	disconnectTurn = undefined;
+	replayEvents = [];
+	controlRequests = 0;
 	await startSdkFixture();
 });
 
@@ -255,7 +306,11 @@ afterEach(async () => {
 // which left CI as the only place they ran and made a red `dev` undiagnosable (#5399).
 // One case below is genuinely Linux-bound and is gated individually.
 describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
-	it("spawns a tmux-resident owner; submit + finalize route to it cross-process; retire stops it", async () => {
+	it.each([
+		"observing",
+		"finalizing",
+	])("spawns a tmux-resident owner; submit + finalize route to it cross-process; retire stops it (%s)", async lifecycle => {
+		completeBeforeAck = lifecycle === "finalizing";
 		const started = await runHarness([
 			"start",
 			"--input",
@@ -287,7 +342,11 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		await writeFile(promptPath, "go", "utf8");
 		const sub = await runHarness(["submit", "--session", SID, "--prompt-file", promptPath]);
 		expect((sub.json?.evidence as Record<string, unknown>).accepted).toBe(true);
-		expect((sub.json?.state as Record<string, unknown>).lifecycle).toBe("observing");
+		expect((sub.json?.state as Record<string, unknown>).lifecycle).toBe(lifecycle);
+		if (lifecycle === "observing") {
+			expect(completeTurn).toBeDefined();
+			completeTurn?.();
+		}
 		await assertOnlyOwnerSocket();
 
 		// AC-9: the detached owner maps the real RPC frame stream -> observe surfaces tool-call -> completed.
@@ -413,6 +472,317 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		},
 		60_000,
 	);
+	async function expectUnknownPromptAfterRecovery(expectedRequests = 0) {
+		const recovered = await runHarness(["recover", "--session", SID]);
+		expect(recovered.json?.evidence).toMatchObject({ restoredOwner: true });
+		for (const verb of ["submit", "validate", "finalize", "recover"]) {
+			expect(recovered.json?.nextAllowedActions).toContainEqual({
+				verb,
+				available: false,
+				reason: "prompt-identity-unknown",
+			});
+		}
+		const attempt = await runHarness([
+			"operate",
+			"--session",
+			SID,
+			"--input",
+			JSON.stringify({ goal: "again", maxIterations: 0 }),
+		]);
+		expect(attempt.code).toBe(1);
+		expect(attempt.json?.evidence).toMatchObject({ reason: "prompt-identity-unknown" });
+		const submit = await runHarness(["submit", "--session", SID, "--input", JSON.stringify({ prompt: "again" })]);
+		expect(submit.json?.evidence).toMatchObject({
+			accepted: false,
+			submitted: false,
+			reason: "prompt-identity-unknown",
+		});
+		expect(controlRequests).toBe(expectedRequests);
+	}
+
+	for (const scenario of ["retained", "empty", "pending launcher"]) {
+		it(`does not repeat a control effect after owner death before ACK (${scenario})`, async () => {
+			gitInit(workspace);
+			const pending = scenario === "pending launcher";
+			if (pending) {
+				tmuxCommand = await createFakeTmuxBin(root, { deferLaunchFailure: true });
+				disableSdkHost = true;
+			}
+			const launch = runHarness([
+				"start",
+				"--input",
+				JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID, detach: pending }),
+			]);
+			disableSdkHost = false;
+			if (pending) {
+				const ready = async () =>
+					(await Bun.file(path.join(root, "tmux.log")).exists()) && !!(await readSessionState(root, SID));
+				for (let i = 0; i < 100 && !(await ready()); i++) await Bun.sleep(50);
+				if (!(await ready())) {
+					await Bun.write(path.join(root, "release-start"), "abort");
+					throw new Error(`Launcher did not enter tmux: ${JSON.stringify(await launch)}`);
+				}
+			} else expect((await launch).code).toBe(0);
+			const child = Bun.spawn(["bun", cliEntry, "harness", "__owner", "--session", SID], {
+				cwd: workspace,
+				env: { ...cliEnv.env, GJC_HARNESS_STATE_ROOT: root },
+				stdout: "pipe",
+				stderr: "inherit",
+			});
+			const executed = Promise.withResolvers<void>();
+			const timer = setTimeout(() => executed.reject(new Error("SDK control did not arrive")), 15_000);
+			let attempt: Promise<unknown> | undefined;
+			try {
+				const ready = child.stdout.getReader().read();
+				await Promise.race([ready, executed.promise]);
+				expect((await resolveOwner(root, SID)).lease?.pid).toBe(child.pid);
+				completeBeforeAck = true;
+				holdAck = executed.resolve;
+				attempt = runHarness(["submit", "--session", SID, "--input", JSON.stringify({ prompt: "again" })]);
+				await executed.promise;
+				expect((await readSessionState(root, SID))?.promptDispatchPending).toBe(true);
+			} finally {
+				clearTimeout(timer);
+				holdAck = undefined;
+				if (child.exitCode === null) child.kill("SIGKILL");
+				await child.exited;
+				await attempt;
+			}
+			if (pending) {
+				await Bun.write(path.join(root, "release-start"), "go");
+				const result = await launch;
+				expect(result.code).toBe(1);
+				expect((await readSessionState(root, SID))?.promptDispatchPending).toBe(true);
+				expect(result.json?.evidence).toMatchObject({ reason: "tmux-owner-isolation-failed" });
+				tmuxCommand = await createFakeTmuxBin(root);
+			}
+			if (scenario === "retained")
+				replayEvents = [
+					{ type: "event", payload: { type: "agent_end", sessionId: SID, commandId: "fixture-command" } },
+				];
+			await expectUnknownPromptAfterRecovery(1);
+			expect((await readEvents(root, SID, 0)).some(event => event.kind === "rpc_agent_completed")).toBe(false);
+		}, 60_000);
+	}
+
+	it.each([
+		"explicit idle after observe",
+		"legacy after observe",
+		"legacy direct",
+	])("recovers a dead started owner: %s", async scenario => {
+		gitInit(workspace);
+		const started = await runHarness([
+			"start",
+			"--input",
+			JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
+		]);
+		expect(started.code).toBe(0);
+		const state = await readSessionState(root, SID);
+		if (!state) throw new Error("Missing started session");
+		expect(state.promptCommandId).toBeNull();
+		const legacy = scenario !== "explicit idle after observe";
+		if (legacy) {
+			// Legacy owners could dispatch before recording acceptance.
+			delete state.promptCommandId;
+			await writeSessionState(root, state);
+		}
+		const { lease } = await acquireLease(root, SID, {
+			ownerId: "owner-dead",
+			pid: 2_147_483_646,
+			endpoint: { kind: "unix-socket", path: path.join(root, "dead.sock") },
+			eventsPath: sessionPaths(root, SID).events,
+			ttlMs: 30_000,
+		});
+		await appendEvent(root, SID, {
+			eventId: "owner-started",
+			cursor: 1,
+			createdAt: new Date().toISOString(),
+			severity: "info",
+			kind: "owner_started",
+			state: { sessionId: SID, lifecycle: "started", harness: "gajae-code", ownerLive: true, blockers: [] },
+			evidence: {},
+			nextAllowedActions: [],
+			writer: { ownerId: lease.ownerId, leaseEpoch: lease.leaseEpoch },
+		});
+		if (scenario !== "legacy direct") {
+			await runHarness(["observe", "--session", SID]);
+			const observed = await readSessionState(root, SID);
+			expect(observed?.lifecycle).toBe("blocked");
+			if (!legacy) expect(observed?.blockers).toContain("owner-died-before-first-prompt");
+		}
+		if (legacy) return expectUnknownPromptAfterRecovery();
+		const recovered = await runHarness(["recover", "--session", SID]);
+		expect(recovered.code).toBe(0);
+		expect(recovered.json?.state).toMatchObject({ lifecycle: "observing", blockers: [] });
+		completeBeforeAck = true;
+		const submit = await runHarness(["submit", "--session", SID, "--input", JSON.stringify({ prompt: "go" })]);
+		expect(submit.json?.evidence).toMatchObject({ accepted: true });
+		expect(controlRequests).toBe(1);
+	}, 60_000);
+
+	for (const history of ["accepted", "missing acceptance", "accepted over idle marker", "legacy startup blocker"]) {
+		it(`fences legacy observing after owner loss: ${history}`, async () => {
+			gitInit(workspace);
+			const started = await runHarness([
+				"start",
+				"--input",
+				JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
+			]);
+			expect(started.code).toBe(0);
+			const state = await readSessionState(root, SID);
+			if (!state) throw new Error("Missing started session");
+			const legacyBlock = history === "legacy startup blocker";
+			state.lifecycle = legacyBlock ? "blocked" : "observing";
+			if (legacyBlock) state.blockers = ["owner-died-before-first-prompt"];
+			if (history !== "accepted over idle marker") delete state.promptCommandId;
+			await writeSessionState(root, state);
+			const { lease } = await acquireLease(root, SID, {
+				ownerId: "owner-dead",
+				pid: 2_147_483_646,
+				endpoint: { kind: "unix-socket", path: path.join(root, "dead.sock") },
+				eventsPath: sessionPaths(root, SID).events,
+				ttlMs: 30_000,
+			});
+			await appendEvent(root, SID, {
+				eventId: "legacy",
+				cursor: 1,
+				createdAt: new Date().toISOString(),
+				severity: "info",
+				kind: legacyBlock || history === "missing acceptance" ? "owner_started" : "prompt_accepted",
+				state: { sessionId: SID, lifecycle: "observing", harness: "gajae-code", ownerLive: true, blockers: [] },
+				evidence: {},
+				nextAllowedActions: [],
+				writer: { ownerId: lease.ownerId, leaseEpoch: lease.leaseEpoch },
+			});
+			if (!legacyBlock) await runHarness(["observe", "--session", SID]);
+			await expectUnknownPromptAfterRecovery();
+		}, 60_000);
+	}
+
+	for (const outcome of ["failed", "completed", "unresolved"]) {
+		it(`recover preserves a replayed ${outcome} prompt when restoring a dead owner`, async () => {
+			gitInit(workspace);
+			const started = await runHarness([
+				"start",
+				"--input",
+				JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
+			]);
+			expect(started.code).toBe(0);
+			const state = await readSessionState(root, SID);
+			if (!state) throw new Error("Missing started session");
+			const commandId = "fixture-command";
+			await writeSessionState(root, {
+				...state,
+				...(outcome === "unresolved"
+					? { lifecycle: "observing" as const }
+					: { lifecycle: "submitted" as const, promptStartPending: true }),
+				promptCommandId: commandId,
+			});
+			await acquireLease(root, SID, {
+				ownerId: "owner-dead",
+				pid: 2_147_483_646,
+				endpoint: { kind: "unix-socket", path: path.join(root, "dead.sock") },
+				eventsPath: sessionPaths(root, SID).events,
+				ttlMs: 30_000,
+			});
+			const failed = outcome === "failed";
+			replayEvents =
+				outcome === "unresolved"
+					? []
+					: [
+							{
+								type: "event",
+								payload: {
+									type: "agent_end",
+									sessionId: SID,
+									commandId,
+									...(failed ? { outcome: { kind: "failed" } } : {}),
+								},
+							},
+						];
+
+			const recovered = await runHarness(["recover", "--session", SID]);
+			expect(recovered.code).toBe(0);
+			expect(recovered.json?.evidence).toMatchObject({ restoredOwner: true });
+			const owner = await resolveOwner(root, SID);
+			expect(owner.live).toBe(true);
+			const stored = await readSessionState(root, SID);
+			expect(stored?.handle.ownerHandle.endpoint).toBe(owner.socketPath);
+			expect(stored?.handle.processHandle).toMatchObject({
+				kind: "runtime-owner",
+				ownerId: owner.lease?.ownerId,
+				pid: owner.lease?.pid,
+			});
+			expect(stored?.promptCommandId).toBe(commandId);
+			expect(stored?.promptStartPending).toBeUndefined();
+			const ends = (await readEvents(root, SID, 0)).filter(
+				event => event.kind === "rpc_agent_completed" || event.kind === "rpc_agent_failed",
+			);
+			if (outcome === "unresolved") {
+				expect(ends).toHaveLength(0);
+				expect(recovered.json?.nextAllowedActions).toContainEqual({
+					verb: "submit",
+					available: false,
+					reason: "prompt-terminal-pending",
+				});
+				expect(
+					(
+						await runHarness([
+							"operate",
+							"--session",
+							SID,
+							"--input",
+							JSON.stringify({ goal: "finish", maxIterations: 0 }),
+						])
+					).code,
+				).toBe(1);
+				expect(controlRequests).toBe(0);
+				return;
+			}
+			expect(ends).toHaveLength(1);
+			expect(ends[0]).toMatchObject({ kind: `rpc_agent_${outcome}`, evidence: { commandId } });
+			if (failed) {
+				expect(stored?.lifecycle).toBe("blocked");
+				expect(stored?.blockers).toContain("prompt-terminal-failed");
+				expect(stored?.completionEventId).toBeUndefined();
+			} else {
+				expect(stored?.lifecycle).toBe("finalizing");
+				expect(ends[0]?.eventId).toBeTruthy();
+				expect(stored?.completionEventId).toBe(ends[0]?.eventId);
+			}
+			expect(controlRequests).toBe(0);
+		}, 60_000);
+	}
+	it("recovers a legacy manual start and settles its first submit across a real SDK reconnect", async () => {
+		gitInit(workspace);
+		const started = await runHarness([
+			"start",
+			"--input",
+			JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
+		]);
+		expect(started.code).toBe(0);
+		const legacy = await readSessionState(root, SID);
+		if (!legacy) throw new Error("Missing manual session");
+		delete legacy.promptCommandId;
+		await writeSessionState(root, legacy);
+		const recovered = await runHarness(["recover", "--session", SID]);
+		expect(recovered.json?.evidence).toMatchObject({ bootstrappedOwner: true });
+		expect((await readSessionState(root, SID))?.promptCommandId).toBeNull();
+		const submitted = await runHarness(["submit", "--session", SID, "--input", JSON.stringify({ prompt: "first" })]);
+		expect(submitted.json?.evidence).toMatchObject({ accepted: true });
+		const owner = await resolveOwner(root, SID);
+		if (!owner.live || !disconnectTurn) throw new Error("No live owner connection");
+		disconnectTurn();
+		replayEvents = [{ type: "event", payload: { type: "agent_end", commandId: "fixture-command" } }];
+		const ends = async () => (await readEvents(root, SID, 0)).filter(event => event.kind === "rpc_agent_completed");
+		const deadline = Date.now() + 10_000;
+		while ((await ends()).length === 0 && Date.now() < deadline) await Bun.sleep(25);
+		expect(await ends()).toMatchObject([{ evidence: { commandId: "fixture-command" } }]);
+		expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
+		expect((await resolveOwner(root, SID)).lease?.ownerId).toBe(owner.lease?.ownerId);
+		expect(controlRequests).toBe(1);
+	}, 60_000);
+
 	it("recover bootstraps an owner for a started session whose owner was never spawned (#421)", async () => {
 		gitInit(workspace);
 		// start WITHOUT --detach persists a `started` session with no owner lease/endpoint.
@@ -438,6 +808,30 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 
 		const ret = await runHarness(["retire", "--session", SID]);
 		expect((ret.json?.evidence as Record<string, unknown>).retired).toBe(true);
+	}, 60_000);
+	it("recover does not bootstrap an unlaunched session when a prior lease exists", async () => {
+		gitInit(workspace);
+		const started = await runHarness([
+			"start",
+			"--input",
+			JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
+		]);
+		expect(started.code).toBe(0);
+		expect((started.json?.state as Record<string, unknown>).lifecycle).toBe("started");
+		await acquireLease(root, SID, {
+			ownerId: "owner-dead",
+			pid: 2_147_483_646,
+			endpoint: { kind: "unix-socket", path: path.join(root, "dead.sock") },
+			eventsPath: sessionPaths(root, SID).events,
+			ttlMs: 30_000,
+		});
+
+		const recovered = await runHarness(["recover", "--session", SID]);
+		const evidence = (recovered.json?.evidence ?? {}) as Record<string, unknown>;
+		expect(evidence.bootstrappedOwner).toBeUndefined();
+		expect(evidence.restoredOwner).toBe(true);
+		expect((await resolveOwner(root, SID)).live).toBe(true);
+		expect((await readSessionState(root, SID))?.lifecycle).toBe("observing");
 	}, 60_000);
 	it("recover bootstraps a never-started owner even when the workspace is not a git repo (#421)", async () => {
 		// No gitInit: a bare workspace reports git delta `unknown`, so the vanish classifier

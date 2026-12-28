@@ -36,6 +36,12 @@ export interface OperateOptions {
 	workspace: string;
 	branch: string;
 	transport: HarnessSessionTransport;
+	/** Owner admission also binds terminal frames to the accepted command. */
+	acceptPrompt?: typeof singleFlightAccept;
+	/** Finish an already completed turn without submitting the goal a second time. */
+	finalizing?: boolean;
+	/** Drain frames after submission when there is no polling budget. */
+	isFinalizing?: () => Promise<boolean>;
 	/** Factory used to recreate an SDK transport on restart recovery. Defaults to reusing `transport`. */
 	transportFactory?: () => HarnessSessionTransport;
 	/** Bounded observation provider (scripted in tests; real = git + SDK session state). */
@@ -65,7 +71,7 @@ export interface OperateResult {
 export async function operate(goal: string, opts: OperateOptions): Promise<OperateResult> {
 	const budget: RetryBudget = { ...DEFAULT_RETRY_BUDGET, ...opts.retryBudget };
 	const acceptanceTimeoutMs = opts.acceptanceTimeoutMs ?? 30_000;
-	const maxIterations = opts.maxIterations ?? 10;
+	let maxIterations = opts.maxIterations ?? 10;
 	const subject: ReceiptSubject = { workspace: opts.workspace, branch: opts.branch, head: null, commit: null };
 	const classifications: RecoveryClassification[] = [];
 	const vanishReceiptIds: string[] = [];
@@ -118,16 +124,24 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 	};
 
 	const submit = async (): Promise<boolean> => {
-		const acc = await singleFlightAccept(transport, goal, acceptanceTimeoutMs);
+		const acc = await (opts.acceptPrompt ?? singleFlightAccept)(transport, goal, acceptanceTimeoutMs);
 		await emit(acc.accepted ? "info" : "warn", acc.accepted ? "prompt_accepted" : "prompt_not_accepted", {
 			reason: acc.reason,
 		});
+		// A missing start does not undo the SDK ACK. Yield to observation;
+		// the recovery loop must not re-inject an already owned command.
+		// Busy preflight and a negative ACK never transferred a command to the SDK.
+		// Persisting submitted for either would look like an unidentifiable legacy ACK.
+		lifecycle = acc.reason === "no-agent-start-within-timeout" ? "submitted" : "observing";
+		if (lifecycle === "submitted") maxIterations = 0;
 		return acc.accepted;
 	};
 
 	await emit("info", "operate_started", { goal });
-	let accepted = await submit();
-	lifecycle = accepted ? "observing" : "submitted";
+	let accepted = opts.finalizing || (await submit());
+	// A turn can finish before the ACK. Classify it once even without a polling budget.
+	if (maxIterations <= 0 && accepted && (opts.finalizing || (await opts.isFinalizing?.()))) maxIterations = 1;
+	if (opts.finalizing) lifecycle = "observing";
 	let iterations = 0;
 
 	while (iterations < maxIterations) {
@@ -138,11 +152,10 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 		await emit(decision.severity, `classified:${decision.classification}`, { reason: decision.reason });
 
 		if (decision.classification === "continue") {
-			if (obs.observedSignals.includes("completed") || obs.lifecycle === "finalizing") {
+			if (accepted && (obs.observedSignals.includes("completed") || obs.lifecycle === "finalizing")) {
 				lifecycle = "finalizing";
 				break;
 			}
-			lifecycle = accepted ? "observing" : "submitted";
 			continue;
 		}
 

@@ -321,6 +321,93 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 });
 
 describe.skipIf(process.platform !== "linux")("retained artifact ID control", () => {
+	it("preserves a single candidate without link-based quarantine when atomic publication is unsupported", async () => {
+		const store = openStore(undefined, false);
+		const proto = native.RecoveryFsRoot.prototype;
+		const ordinary = vi.spyOn(proto, "renameManagedFileNoReplace");
+		const remove = vi.spyOn(proto, "removeManaged");
+		const publish = vi.spyOn(proto, "renameManagedFileAtomicNoReplace").mockReturnValueOnce({
+			ok: false,
+			code: "atomic_unavailable",
+			mutationState: "not_committed",
+			durabilityState: "not_attempted",
+			reason: "atomic_unavailable",
+			primitive: "renameat2_noreplace",
+			phase: "rename",
+			diagnostic: { schemaVersion: 1, collectionState: "complete", osCode: 22 },
+		});
+		expect(() => initializeArtifactIdControl(store, 23n)).toThrow("atomic_unavailable");
+		expect(publish).toHaveBeenCalledTimes(1);
+		expect(ordinary).not.toHaveBeenCalled();
+		expect(remove).not.toHaveBeenCalled();
+		const [candidate, destination, , , , , , digest] = publish.mock.calls[0]!;
+		expect(destination).toBe("next-id");
+		expect(fs.readdirSync(store.dir)).toEqual([candidate]);
+		const file = path.join(store.dir, candidate);
+		expect(fs.statSync(file).nlink).toBe(1);
+		expect(
+			crypto
+				.createHash("sha256")
+				.update(await Bun.file(file).bytes())
+				.digest("hex"),
+		).toBe(digest);
+		expect(() => initializeArtifactIdControl(store, 0n)).toThrow("artifact_id_control_not_empty");
+		expect(() => reserveArtifactIds(store, 1)).toThrow("artifact_id_control_missing");
+	});
+
+	for (const boundary of ["unsupported-addon", "before", "after"]) {
+		it(`never exposes a second counter link at initial publication (${boundary})`, () => {
+			const store = openStore(undefined, false);
+			const child = Bun.spawnSync(
+				[
+					process.execPath,
+					"--no-env-file",
+					"-e",
+					`
+					import { RecoveryFsRoot } from "@gajae-code/natives";
+					import { ManagedSessionDescendantStore, managedDirectoryRoot } from "./managed-session-storage";
+					import { initializeArtifactIdControl } from "./artifact-id-control";
+					const root = process.env.CONTROL_ROOT;
+					const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), root);
+					const proto = RecoveryFsRoot.prototype;
+					const publish = proto.renameManagedFileAtomicNoReplace;
+					const boundary = process.env.CONTROL_BOUNDARY;
+					proto.renameManagedFileAtomicNoReplace = boundary === "unsupported-addon" ? undefined : function (...args) {
+						if (boundary === "before") process.kill(process.pid, "SIGKILL");
+						const result = publish.apply(this, args);
+						if (result.ok && result.primitive === "renameat2_noreplace") process.kill(process.pid, "SIGKILL");
+						throw new Error("expected successful atomic publication");
+					};
+					initializeArtifactIdControl(store, 23n);`,
+				],
+				{
+					cwd: path.join(import.meta.dir, "../src/session/internal"),
+					env: { ...process.env, CONTROL_ROOT: store.dir, CONTROL_BOUNDARY: boundary },
+					timeout: 8000,
+				},
+			);
+			if (boundary === "unsupported-addon") {
+				expect(child.stderr.toString()).toContain("artifact_id_control_atomic_publish_unavailable");
+				expect(fs.readdirSync(store.dir)).toEqual([]);
+				return;
+			}
+			if (child.signalCode !== "SIGKILL")
+				throw new Error(`unexpected child exit: ${child.exitCode} ${child.stderr}`);
+			const reopened = openStore(store.dir, false);
+			const names = fs.readdirSync(store.dir);
+			expect(names).toHaveLength(1);
+			expect(fs.statSync(path.join(store.dir, names[0]!)).nlink).toBe(1);
+			expect(() => initializeArtifactIdControl(reopened, 0n)).toThrow("artifact_id_control_not_empty");
+			if (boundary === "before") {
+				expect(names[0]).toStartWith(".gjc-publish-");
+				expect(() => reserveArtifactIds(reopened, 1)).toThrow("artifact_id_control_missing");
+			} else {
+				expect(names).toEqual(["next-id"]);
+				expect(reserveArtifactIds(reopened, 1)).toBe(23);
+			}
+		}, 15_000);
+	}
+
 	it("does not retry through ordinary replacement when atomic exchange is unavailable", () => {
 		const store = openStore(undefined, false);
 		initializeArtifactIdControl(store, 20n);
