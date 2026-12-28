@@ -454,7 +454,7 @@ async function appendOwnerOnly(filePath: string, text: string): Promise<void> {
  */
 async function syncDirectoryForDurability(directory: string): Promise<void> {
 	if (process.platform === "win32") return;
-	let handle: Awaited<ReturnType<typeof fs.open>>;
+	let handle: fs.FileHandle;
 	try {
 		handle = await fs.open(directory, fsSync.constants.O_RDONLY);
 	} catch (error) {

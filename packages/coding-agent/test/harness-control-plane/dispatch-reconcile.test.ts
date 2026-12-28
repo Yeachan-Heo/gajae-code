@@ -13,7 +13,12 @@ import type {
 	SendPromptOptions,
 	SessionStateSnapshot,
 } from "../../src/harness-control-plane/session-transport";
-import { readEvents, readSessionState, writeSessionState } from "../../src/harness-control-plane/storage";
+import {
+	readEvents,
+	readReceiptIndex,
+	readSessionState,
+	writeSessionState,
+} from "../../src/harness-control-plane/storage";
 import {
 	type DispatchIntent,
 	SESSION_SCHEMA_VERSION,
@@ -570,31 +575,12 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(events.map(event => event.kind)).toContain("rpc_agent_completed");
 	});
 
-	it("does not mark another request's dispatch unresolved when its own submit is busy-rejected", async () => {
+	it("does not mark another request's dispatch unresolved when an overlapping submit is rejected", async () => {
 		const transport = new DurableHostTransport();
-		const aStateStarted = Promise.withResolvers<void>();
-		const bStateStarted = Promise.withResolvers<void>();
-		const releaseBState = Promise.withResolvers<void>();
 		const aSendStarted = Promise.withResolvers<void>();
 		const releaseASend = Promise.withResolvers<void>();
-		let getStateCalls = 0;
-		transport.getState = async () => {
-			getStateCalls += 1;
-			if (getStateCalls === 1) {
-				aStateStarted.resolve();
-				await bStateStarted.promise;
-				return { isStreaming: false, steeringQueueDepth: 0, followupQueueDepth: 0 };
-			}
-			if (getStateCalls === 2) {
-				bStateStarted.resolve();
-				await releaseBState.promise;
-				return { isStreaming: false, steeringQueueDepth: 0, followupQueueDepth: 0 };
-			}
-			return { isStreaming: false, steeringQueueDepth: 0, followupQueueDepth: 0 };
-		};
 		transport.onSend = async () => {
 			aSendStarted.resolve();
-			releaseBState.resolve();
 			await releaseASend.promise;
 		};
 		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
@@ -604,19 +590,17 @@ describe("durable harness dispatch reconciliation", () => {
 			verb: "submit",
 			input: { prompt: "first" },
 		});
-		await aStateStarted.promise;
+		await aSendStarted.promise;
 		const second = callEndpoint(info.socketPath, {
 			verb: "submit",
 			input: { prompt: "second" },
 		});
-		await bStateStarted.promise;
-		await aSendStarted.promise;
 		const secondRes = (await second) as Record<string, unknown>;
 		expect(secondRes.ok).toBe(false);
 		expect(secondRes.evidence).toMatchObject({
 			accepted: false,
 			submitted: false,
-			reason: "pre-state-not-idle",
+			reason: "rpc-not-idle",
 		});
 		const mid = await readSessionState(root, SID);
 		expect(mid?.pendingDispatch?.phase).toBe("intent");
@@ -782,7 +766,7 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(transport.sendCalls).toBe(0);
 	});
 
-	it("records a reconciled terminal host outcome without fabricating completion", async () => {
+	it("records authoritative reconciled terminal completion evidence for finalization", async () => {
 		await writeSessionState(root, {
 			...seedState(root),
 			pendingDispatch: pendingIntent("client-ref-terminal"),
@@ -791,26 +775,50 @@ describe("durable harness dispatch reconciliation", () => {
 		transport.records.set("client-ref-terminal", {
 			status: "terminal_ok",
 			commandId: "sdk-command-terminal",
+			turnId: "turn-terminal",
 		});
-		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		owner = new RuntimeOwner({
+			root,
+			sessionId: SID,
+			transport,
+			acceptanceTimeoutMs: 200,
+			finalizeChecks: passingFinalizeChecks,
+			validationCommands: [{ name: "test", command: "true" }],
+		});
 		const info = await owner.start();
 
 		expect(transport.sendCalls).toBe(0);
 		const state = await readSessionState(root, SID);
 		expect(state?.pendingDispatch).toBeUndefined();
 		expect(state?.lifecycle).toBe("finalizing");
-		expect(state?.lifecycle).not.toBe("completed");
+		expect(state?.promptCommandId).toBe("sdk-command-terminal");
 		const events = await readEvents(root, SID, 0);
+		const completion = events.find(event => event.kind === "rpc_agent_completed");
+		expect(completion).toMatchObject({
+			evidence: {
+				commandId: "sdk-command-terminal",
+				turnId: "turn-terminal",
+				signal: "completed",
+				stopReason: "completed",
+				reconciled: true,
+			},
+		});
+		expect(state?.completionEventId).toBe(completion?.eventId);
 		expect(events.find(event => event.kind === "dispatch_reconciled")).toMatchObject({
 			evidence: { status: "terminal_ok", reconciledTerminal: true, commandId: "sdk-command-terminal" },
 		});
-		expect(events.map(event => event.kind)).not.toContain("rpc_agent_completed");
 		const submit = (await callEndpoint(info.socketPath, {
 			verb: "submit",
 			input: { prompt: "again" },
 		})) as Record<string, unknown>;
 		expect(submit.ok).toBe(false);
 		expect(transport.sendCalls).toBe(0);
+		const finalized = (await callEndpoint(info.socketPath, { verb: "finalize", input: {} })) as Record<
+			string,
+			unknown
+		>;
+		expect(finalized).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
 	});
 
 	it("fences a pre-durability v2 submit-ready state without an intent before dispatch", async () => {
@@ -1741,7 +1749,7 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(retry.ok).toBe(true);
 	});
 
-	it("refuses operate dispatch after terminal reconciliation sets lifecycle finalizing", async () => {
+	it("refuses a mismatched operate goal after terminal reconciliation sets lifecycle finalizing", async () => {
 		await writeSessionState(root, {
 			...seedState(root),
 			pendingDispatch: pendingIntent("client-ref-terminal-ok"),
@@ -1762,11 +1770,7 @@ describe("durable harness dispatch reconciliation", () => {
 			input: { goal: "must not dispatch", maxIterations: 1 },
 		})) as Record<string, unknown>;
 		expect(operated.ok).toBe(false);
-		expect(operated.evidence).toMatchObject({
-			accepted: false,
-			submitted: false,
-			reason: "lifecycle-not-idle:finalizing",
-		});
+		expect(operated.evidence).toMatchObject({ reason: "prompt-goal-mismatch" });
 		expect(transport.sendCalls).toBe(0);
 		const state = await readSessionState(root, SID);
 		expect(state?.lifecycle).toBe("finalizing");

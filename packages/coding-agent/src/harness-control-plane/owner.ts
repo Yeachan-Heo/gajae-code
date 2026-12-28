@@ -502,7 +502,6 @@ export class RuntimeOwner {
 	#lifecycleMutation: Promise<void> = Promise.resolve();
 	#activeRetirementSensitiveWork = new Set<Promise<void>>();
 	#promptOperationActive = 0;
-	#activePromptVerb: "submit" | "operate" | null = null;
 	#missingCompletion?: { commandId: string; eventId: string };
 	#recoveryFence?: "prompt-identity-unknown" | "prompt-replay-gap" | "prompt-terminal-pending";
 	#activeValidationWork = new Set<{
@@ -767,6 +766,33 @@ export class RuntimeOwner {
 		this.#admissionRetryTimer = null;
 	}
 
+	async #ensureReconciledCompletionEvent(commandId: string, turnId?: string): Promise<string> {
+		const existing = (await readEvents(this.#opts.root, this.#opts.sessionId, 0)).find(
+			event => event.kind === "rpc_agent_completed" && event.evidence.commandId === commandId,
+		);
+		if (existing) return existing.eventId;
+		const eventId = crypto.randomUUID();
+		await this.#emit(
+			"info",
+			"rpc_agent_completed",
+			{
+				commandId,
+				...(turnId === undefined ? {} : { turnId }),
+				signal: "completed",
+				stopReason: "completed",
+				reconciled: true,
+			},
+			true,
+			eventId,
+		);
+		const persisted = (await readEvents(this.#opts.root, this.#opts.sessionId, 0)).some(
+			event =>
+				event.eventId === eventId && event.kind === "rpc_agent_completed" && event.evidence.commandId === commandId,
+		);
+		if (!persisted) throw new Error("frame-persistence-failed");
+		return eventId;
+	}
+
 	async #persistPendingDispatch(
 		clientRef: string,
 		mutate: (state: SessionState, pending: DispatchIntent) => boolean | undefined,
@@ -979,11 +1005,13 @@ export class RuntimeOwner {
 		if (reconciled.status === "terminal_ok") {
 			this.#admissionReconcileActive = false;
 			this.#clearAdmissionRetryTimer();
+			const completionEventId = await this.#ensureReconciledCompletionEvent(reconciled.commandId, reconciled.turnId);
 			await this.#persistPendingDispatch(pending.clientRef, current => {
 				delete current.pendingDispatch;
 				delete current.promptDispatchPending;
 				delete current.promptStartPending;
 				current.promptCommandId = reconciled.commandId;
+				current.completionEventId = completionEventId;
 				if (current.promptDigest === undefined) current.promptDigest = pending.promptDigest;
 				current.schemaVersion = SESSION_SCHEMA_VERSION;
 				current.blockers = removeDispatchBlockers(current.blockers);
@@ -1573,11 +1601,8 @@ export class RuntimeOwner {
 		) {
 			return { ok: false, error: this.#retiring ? "owner_retiring" : "owner_stopping" };
 		}
-		if (
-			(req.verb === "submit" || req.verb === "operate") &&
-			this.#promptOperationActive > 0 &&
-			(req.verb !== "submit" || this.#activePromptVerb !== "submit")
-		) {
+		const promptOperation = req.verb === "submit" || req.verb === "operate";
+		if (promptOperation && this.#promptOperationActive > 0) {
 			return this.#response(
 				await this.#loadState(),
 				{ accepted: false, submitted: false, reason: "rpc-not-idle" },
@@ -1585,6 +1610,15 @@ export class RuntimeOwner {
 				"rpc-not-idle",
 			);
 		}
+		if (promptOperation) this.#promptOperationActive += 1;
+		try {
+			return await this.#handleRequest(req);
+		} finally {
+			if (promptOperation) this.#promptOperationActive -= 1;
+		}
+	}
+
+	async #handleRequest(req: EndpointHandlerRequest): Promise<unknown> {
 		if (
 			req.verb === "submit" ||
 			req.verb === "recover" ||
@@ -1609,21 +1643,9 @@ export class RuntimeOwner {
 			case "ping":
 				return { ok: true, ownerId: this.ownerId, leaseEpoch: this.#leaseEpoch };
 			case "submit":
-			case "operate": {
-				// The transport ACK is not the end of the operation: already received
-				// completion frames must settle before another prompt can enter.
-				// Concurrent direct submits still reach single-flight so a busy peer is
-				// reported from its own state snapshot rather than misattributed.
-				this.#promptOperationActive += 1;
-				if (this.#activePromptVerb === null) this.#activePromptVerb = req.verb;
-				try {
-					if (req.verb === "submit") return await this.#withRetirementSensitiveWork(() => this.#submit(req.input));
-					return await this.#withReceiptSpoolFromInput(req.input, () => this.#operate(req.input, req.signal));
-				} finally {
-					this.#promptOperationActive -= 1;
-					if (this.#promptOperationActive === 0) this.#activePromptVerb = null;
-				}
-			}
+				return await this.#withRetirementSensitiveWork(() => this.#submit(req.input));
+			case "operate":
+				return await this.#withReceiptSpoolFromInput(req.input, () => this.#operate(req.input, req.signal));
 			case "observe":
 				return this.#withRetirementSensitiveWork(() => this.#observe());
 			case "retire":

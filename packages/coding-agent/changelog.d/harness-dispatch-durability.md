@@ -5,3 +5,4 @@
 - Pre-acceptance host rejections including `busy` publish `admitted:false` on the control response and `turn.result`, so harness recovery clears only proven non-admitted intents.
 - Recovery persists a narrowly scoped `ownerNeverStarted` proof so a legacy schema-v1 session proven never started is not fenced; other ambiguous v1 states remain fenced.
 - The native notifications host advertises `turn_prompt_correlation_v1` in its v3 hello alongside the SDK-only Bun host.
+- Reconciled `terminal_ok` host outcomes retain correlated completion evidence so finalization and completion receipts succeed, and overlapping prompt submits are rejected before they can replace the active pending-terminal buffer.
