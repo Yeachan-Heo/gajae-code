@@ -9768,7 +9768,6 @@ export class SessionManager {
 		}
 		if (publication.kind === "explicit-adapter") {
 			if (!this.#storage.existsSync(publication.sessionFile)) return;
-			verifyForkTranscriptPublishedBounded(this.#storage, publication.sessionFile, publication.publishedSha256);
 			if (!publication.unlinkPublishedExactSync(publication.publishedSha256))
 				throw new Error("fork_transcript_changed");
 			return;

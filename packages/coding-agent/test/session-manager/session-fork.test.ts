@@ -126,11 +126,12 @@ class HidingPublicationIdentityStorage extends FileSessionStorage {
 	}
 }
 
-function createIdentityLessFileAdapter(options: { conditionalCleanup: boolean }): SessionStorage {
+function createIdentityLessFileAdapter(options: { conditionalCleanup: boolean; rangeRead?: boolean }): SessionStorage {
 	const fileStorage = new FileSessionStorage();
 	return new Proxy(fileStorage, {
 		getPrototypeOf: () => null,
 		get(target, property) {
+			if (property === "readRangeSync" && options.rangeRead === false) return undefined;
 			if (property === "openStagedWriter") {
 				return (filePath: string, writerOptions?: SessionStorageWriterOpenOptions): StagedStreamingWriter => {
 					const writer = target.openStagedWriter(filePath, writerOptions);
@@ -283,6 +284,34 @@ describe("SessionManager fork transcript post-publication failures", () => {
 		} finally {
 			injection.renameSpy.mockRestore();
 			injection.openSpy.mockRestore();
+			await session.close();
+		}
+	});
+
+	it("rolls back an identity-less non-file adapter publication without readRangeSync", async () => {
+		using tempDir = TempDir.createSync("@gjc-fork-nonfile-adapter-no-range-");
+		const root = fs.realpathSync(tempDir.path());
+		const created = await createSourceSession(root, root);
+		await created.session.close();
+		const sourceFile = created.sourceFile;
+		const adapter = createIdentityLessFileAdapter({ conditionalCleanup: true, rangeRead: false });
+		const session = await SessionManager.open(sourceFile, root, adapter);
+		const hookFailure = new Error("post_publish_hook_failed");
+		SessionManagerTestHooks.afterForkTranscriptPublished = () => {
+			throw hookFailure;
+		};
+		try {
+			let error: unknown;
+			try {
+				await session.fork();
+			} catch (caught) {
+				error = caught;
+			}
+			expect(error).toBe(hookFailure);
+			expect(transcriptJsonlNames(root)).toEqual([path.basename(sourceFile)]);
+			expect(session.getSessionFile()).toBe(sourceFile);
+		} finally {
+			SessionManagerTestHooks.afterForkTranscriptPublished = undefined;
 			await session.close();
 		}
 	});
