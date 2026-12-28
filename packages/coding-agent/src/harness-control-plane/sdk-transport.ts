@@ -233,24 +233,26 @@ export async function createSdkSessionTransport(
 	}
 	let cursor = 0;
 	let lastFrameAt: string | null = null;
-	let lastAgentStartCursor: number | null = null;
 	let live = true;
+	let latestAgentStartCursor: number | null = null;
 	const frames = new Set<(frame: Record<string, unknown>) => void>();
-	const isAgentStart = (frame: Record<string, unknown>): boolean => {
-		const payload = frame.payload;
-		if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
-		return (payload as Record<string, unknown>).event_type === "agent_start";
-	};
-	const deliver = (frame: Record<string, unknown>): void => {
+	const dispatchFrame = (frame: Record<string, unknown>): void => {
 		cursor += 1;
 		lastFrameAt = new Date().toISOString();
-		const normalized = sdkEventToAgentWire(frame);
-		if (isAgentStart(normalized)) lastAgentStartCursor = cursor;
-		for (const listener of frames) listener(normalized);
+		const payload = frame.payload;
+		if (
+			frame.type === "event" &&
+			payload &&
+			typeof payload === "object" &&
+			!Array.isArray(payload) &&
+			(payload as Record<string, unknown>).event_type === "agent_start"
+		)
+			latestAgentStartCursor = cursor;
+		for (const listener of frames) listener(frame);
 	};
 	client.onFrame(frame => {
 		if (frame.type === "hello" || frame.type === "server_hello") return;
-		deliver(frame);
+		dispatchFrame(sdkEventToAgentWire(frame));
 	});
 	client.onReconnectFailed(() => {
 		live = false;
@@ -263,7 +265,9 @@ export async function createSdkSessionTransport(
 			sinceGeneration: 0,
 			sinceSeq: 0,
 		});
-		for (const event of replayEvents(response)) deliver(event);
+		for (const event of replayEvents(response)) {
+			dispatchFrame(sdkEventToAgentWire(event));
+		}
 	};
 	try {
 		await replay();
@@ -299,17 +303,18 @@ export async function createSdkSessionTransport(
 		},
 		eventCursor: () => cursor,
 		async waitForAgentStart(afterCursor: number, timeout: number): Promise<{ cursor: number } | null> {
-			// A deferred SDK response settlement can let the following agent_start
-			// frames be delivered before this caller resumes; consult the cursor we
-			// recorded rather than only listening for future frames.
-			if (lastAgentStartCursor !== null && lastAgentStartCursor > afterCursor)
-				return { cursor: lastAgentStartCursor };
+			// Request settlement in SdkClient is deferred to a macrotask so Bun's WebSocket
+			// receiver buffer resets before continuations run. A fast server can therefore
+			// deliver agent_start before sendPrompt's caller subscribes here; report that
+			// already-observed completion instead of waiting for a frame that already passed.
+			if (latestAgentStartCursor !== null && latestAgentStartCursor > afterCursor)
+				return { cursor: latestAgentStartCursor };
 			return await new Promise(resolve => {
-				const listener = (frame: Record<string, unknown>): void => {
-					if (cursor > afterCursor && isAgentStart(frame)) {
+				const listener = (): void => {
+					if (latestAgentStartCursor !== null && latestAgentStartCursor > afterCursor) {
 						clearTimeout(timer);
 						frames.delete(listener);
-						resolve({ cursor });
+						resolve({ cursor: latestAgentStartCursor });
 					}
 				};
 				frames.add(listener);

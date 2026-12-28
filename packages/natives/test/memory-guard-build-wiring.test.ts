@@ -2,7 +2,35 @@ import { describe, expect, it } from "bun:test";
 import { assertRequiredSymbols, missingRequiredFunctions } from "../scripts/embed-guard";
 import { missingRequiredAddonExports } from "../scripts/embed-native";
 
+const publication = {
+	__piNativesPublishOutcomeV3: () => undefined,
+	publishLinkedFileNoReplace: () => undefined,
+	publishLinkedFileNoReplaceAsync: () => undefined,
+	RecoveryFsRoot: class {
+		renameManagedFileNoReplaceAsync() {
+			return Promise.resolve();
+		}
+	},
+};
+
 describe("memory-guard native build wiring", () => {
+	it("rejects same-version linked publishers missing V3 or an instance-level async move", () => {
+		const addon = {
+			...publication,
+			nativeBuildInfo: () => ({}),
+			probeWindowsJobMemory: () => ({}),
+			currentExecutablePath: () => ({}),
+			readOwnerOnlyFile: () => ({}),
+			__piNativesConfinedFsV1: () => ({}),
+		};
+		expect(missingRequiredAddonExports(addon)).toEqual([]);
+		expect(missingRequiredAddonExports({ ...addon, __piNativesPublishOutcomeV3: undefined })).toEqual([
+			"__piNativesPublishOutcomeV3",
+		]);
+		expect(missingRequiredAddonExports({ ...addon, RecoveryFsRoot: undefined })).toEqual([
+			"RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync",
+		]);
+	});
 	it("rejects generated bindings that omit the Windows memory probe", () => {
 		expect(() =>
 			assertRequiredSymbols("export function nativeBuildInfo(): unknown;", [
@@ -31,6 +59,7 @@ describe("memory-guard native build wiring", () => {
 				probeWindowsJobMemory: () => ({}),
 				readOwnerOnlyFile: () => ({}),
 				__piNativesConfinedFsV1: () => ({}),
+				...publication,
 			}),
 		).toEqual(["currentExecutablePath"]);
 		expect(() =>
@@ -45,7 +74,14 @@ describe("memory-guard native build wiring", () => {
 				probeWindowsJobMemory: () => ({}),
 				currentExecutablePath: () => ({}),
 			}),
-		).toEqual(["readOwnerOnlyFile", "__piNativesConfinedFsV1"]);
+		).toEqual([
+			"readOwnerOnlyFile",
+			"__piNativesConfinedFsV1",
+			"__piNativesPublishOutcomeV3",
+			"publishLinkedFileNoReplace",
+			"publishLinkedFileNoReplaceAsync",
+			"RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync",
+		]);
 	});
 
 	it("requires the confined filesystem sentinel in embedded native addons", () => {
@@ -55,6 +91,7 @@ describe("memory-guard native build wiring", () => {
 				probeWindowsJobMemory: () => ({}),
 				currentExecutablePath: () => ({}),
 				readOwnerOnlyFile: () => ({}),
+				...publication,
 			}),
 		).toEqual(["__piNativesConfinedFsV1"]);
 	});

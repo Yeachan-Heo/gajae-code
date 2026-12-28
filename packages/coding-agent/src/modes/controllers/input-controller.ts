@@ -1,5 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as timers from "node:timers/promises";
 import { type AgentMessage, ThinkingLevel } from "@gajae-code/agent-core";
 import type { ImageContent } from "@gajae-code/ai/core";
 import type { ClipboardImage } from "@gajae-code/natives";
@@ -3652,6 +3653,9 @@ export class InputController {
 	async #openEditorTerminalHandle(): Promise<fs.FileHandle | null> {
 		const terminalPath = this.#getEditorTerminalPath();
 		if (!terminalPath) {
+			// Windows inherits stdin. Let Bun finish delivering the Ctrl-G read
+			// before suspend() pauses it, or resume() can stop receiving input.
+			await timers.setImmediate();
 			return null;
 		}
 		try {

@@ -314,6 +314,103 @@ describe("YieldQueue", () => {
 		expect(removed).toBe(0);
 	});
 
+	test("reports an ordinary refused idle batch once after one immediate retry and never retries again", async () => {
+		let attempts = 0;
+		const reported: AgentMessage[][] = [];
+		const queue = new YieldQueue({
+			isStreaming: () => false,
+			injectStreaming: () => {
+				throw new Error("Unexpected streaming delivery");
+			},
+			injectIdle: async () => {
+				attempts++;
+				throw new Error("local admission refused");
+			},
+			retainRejectedIdleBatch: () => true,
+			onPermanentIdleFailure: async messages => {
+				reported.push([...messages]);
+			},
+			scheduleIdleFlush: () => {},
+		});
+		queue.register<Entry>("items", { build: entries => userMessage(entries.map(entry => entry.id).join(",")) });
+		queue.enqueue("items", { id: "ordinary" });
+
+		await queue.flush("idle");
+
+		expect(attempts).toBe(2);
+		expect(reported).toHaveLength(1);
+		expect(reported[0]?.map(messageText)).toEqual(["ordinary"]);
+		expect(queue.has()).toBe(false);
+
+		await queue.flush("idle");
+		expect(attempts).toBe(2);
+	});
+
+	test("does not resurrect a cleared queue when a refused idle batch is retried", async () => {
+		let attempts = 0;
+		const dropped: string[] = [];
+		const reported: AgentMessage[][] = [];
+		let queue!: YieldQueue;
+		queue = new YieldQueue({
+			isStreaming: () => false,
+			injectStreaming: () => {
+				throw new Error("Unexpected streaming delivery");
+			},
+			injectIdle: async () => {
+				attempts++;
+				if (attempts === 1) queue.clear();
+				throw new Error("local admission refused");
+			},
+			retainRejectedIdleBatch: () => true,
+			onPermanentIdleFailure: async messages => {
+				reported.push([...messages]);
+			},
+			onIdleEntriesDropped: (_kind, entries) => {
+				dropped.push(...(entries as Entry[]).map(entry => entry.id));
+			},
+			scheduleIdleFlush: () => {},
+		});
+		queue.register<Entry>("items", { build: entries => userMessage(entries.map(entry => entry.id).join(",")) });
+		queue.enqueue("items", { id: "cleared" });
+
+		await queue.flush("idle");
+
+		expect(attempts).toBe(1);
+		expect(dropped).toEqual(["cleared"]);
+		expect(reported).toEqual([]);
+		expect(queue.has()).toBe(false);
+	});
+
+	test("does not resend a refused batch once acceptance disables retention", async () => {
+		let attempts = 0;
+		let accepted = false;
+		const reported: AgentMessage[][] = [];
+		const queue = new YieldQueue({
+			isStreaming: () => false,
+			injectStreaming: () => {
+				throw new Error("Unexpected streaming delivery");
+			},
+			injectIdle: async () => {
+				attempts++;
+				accepted = true;
+				throw new Error("post-acceptance failure");
+			},
+			retainRejectedIdleBatch: () => !accepted,
+			onPermanentIdleFailure: async messages => {
+				reported.push([...messages]);
+			},
+			scheduleIdleFlush: () => {},
+		});
+		queue.register<Entry>("items", { build: entries => userMessage(entries.map(entry => entry.id).join(",")) });
+		queue.enqueue("items", { id: "accepted" });
+
+		await queue.flush("idle");
+
+		expect(attempts).toBe(1);
+		expect(reported).toEqual([]);
+		expect(queue.has()).toBe(false);
+	});
+
 	test("a skipped idle callback releases the debounce latch", () => {
 		const harness = createHarness(false);
 		harness.queue.register<Entry>("items", {

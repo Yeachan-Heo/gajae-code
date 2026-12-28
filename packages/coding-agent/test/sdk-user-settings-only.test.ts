@@ -990,10 +990,24 @@ for (const confined of [false, true]) {
 		authStorage.setRuntimeApiKey("anthropic", "anthropic-test-key");
 		const sessionManager = SessionManager.inMemory(f.cwd);
 		if (confined) sessionManager.confineToCwd();
-		// Capture the first publication: later registry refreshes can replace the SDK's initial proxy.
 		const modelRegistry = new ModelRegistry(authStorage);
 		cleanups.push(() => modelRegistry.dispose());
-		const publish = vi.spyOn(Agent.prototype, "setTools");
+		// Capture the SDK's guard before AgentSession replaces the agent's initial tool set.
+		const stateDescriptor = Object.getOwnPropertyDescriptor(Agent.prototype, "state");
+		if (!stateDescriptor?.get) throw new Error("Expected Agent.state getter");
+		const stateGetter = stateDescriptor.get as (this: Agent) => { tools: AgentTool[] };
+		let initialAsk: AgentTool | undefined;
+		Object.defineProperty(Agent.prototype, "state", {
+			...stateDescriptor,
+			get(this: Agent) {
+				const state = stateGetter.call(this);
+				initialAsk ??= state.tools.find(tool => tool.name === "ask");
+				return state;
+			},
+		});
+		cleanups.push(() => {
+			Object.defineProperty(Agent.prototype, "state", stateDescriptor);
+		});
 		const { session } = await createAgentSession({
 			cwd: f.cwd,
 			agentDir: f.agentDir,
@@ -1017,8 +1031,8 @@ for (const confined of [false, true]) {
 			notificationHostModeSupported: false,
 		});
 		cleanups.push(() => session.dispose());
-		const ask = publish.mock.calls[0]?.[0].find(tool => tool.name === "ask");
-		publish.mockRestore();
+		Object.defineProperty(Agent.prototype, "state", stateDescriptor);
+		const ask = initialAsk;
 		if (!ask) throw new Error("Expected ask in the initial SDK tool set");
 		const sessionId = sessionManager.getSessionId();
 		await createUltragoalPlan({ cwd: f.cwd, brief: "Implement the story", sessionId });

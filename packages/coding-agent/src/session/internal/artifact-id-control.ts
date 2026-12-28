@@ -27,23 +27,10 @@ function decode(bytes: Uint8Array): bigint {
 	return nextId;
 }
 
-function verifyStore(store: ManagedSessionDescendantStore): void {
-	store.verifyRootSecurity();
-	// Only the POSIX path-backed exact replacement locks the predecessor through exchange.
-	// Production Linux stores always retain authority and are unsupported here:
-	// their replacement may release the lock before a fallback rename. Linux
-	// exercises the POSIX path implementation only through the test seam.
-	const retained = store.retainAuthority();
-	retained?.close();
-	if (retained || (process.platform !== "darwin" && process.platform !== "linux")) {
-		throw new Error("artifact_id_control_atomic_replace_unavailable");
-	}
-}
-
 /** Offline provisioning only. The caller must prove freshness; an emptied old store is not fresh. */
 export function initializeArtifactIdControl(store: ManagedSessionDescendantStore, nextId: bigint): void {
 	if (typeof nextId !== "bigint" || nextId < 0n || nextId > EXHAUSTED) throw new RangeError("invalid_artifact_id");
-	verifyStore(store);
+	store.assertArtifactCounterSupported();
 	const directory = fs.opendirSync(store.dir);
 	try {
 		if (directory.readSync()) throw new Error("artifact_id_control_not_empty");
@@ -56,8 +43,7 @@ export function initializeArtifactIdControl(store: ManagedSessionDescendantStore
 /** Reserve [start, start + count) in an established, dedicated control store. Never repair or retry. */
 export function reserveArtifactIds(store: ManagedSessionDescendantStore, count: number): number {
 	if (!Number.isSafeInteger(count) || count <= 0) throw new RangeError("invalid_artifact_id_count");
-	verifyStore(store);
-	store.recoverArtifactCounterAlias(RECORD_BYTES);
+	store.prepareArtifactCounterRead(RECORD_BYTES);
 	const current = store.readExpectedBounded(LEAF, RECORD_BYTES);
 	if (!current) throw new Error("artifact_id_control_missing");
 	const file = path.join(store.dir, LEAF);

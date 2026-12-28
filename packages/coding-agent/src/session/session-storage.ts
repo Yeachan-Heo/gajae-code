@@ -16,7 +16,12 @@ function nativeSessionStorage(): typeof import("@gajae-code/natives") {
 }
 
 import { getTrustedHomeDir, isEnoent, pathIsWithin, toError } from "@gajae-code/utils";
-import { validateNativeSecurityResult } from "../sdk/session-readonly/inspection";
+import {
+	identity,
+	type ManagedFileSnapshot,
+	sameIdentity,
+	validateNativeSecurityResult,
+} from "../sdk/session-readonly/inspection";
 import {
 	FileSessionReader,
 	type SessionStorageRangeSnapshot,
@@ -48,6 +53,8 @@ import {
 } from "./internal/task-artifact-owner-transcript";
 import { parseFirstJsonlLine } from "./session-transcript-header";
 import {
+	EMPTY_PAYLOAD_SHA256,
+	normalizeRetainedTreeSnapshot,
 	parseTaskArtifactOwnerDeletionEvidence,
 	parseTaskArtifactOwnerRetirementOutcome,
 	type TaskArtifactOwnerDeletionEvidence,
@@ -376,6 +383,8 @@ export interface SessionStorageWriterOpenOptions {
 	securityContext?: SessionStorageSecurityContext;
 	/** Enable bounded synchronous buffering for disposable sidecar writes. */
 	bufferSize?: number;
+	/** Existing-only open; verify this publication under the lock before the first append. */
+	expectedFirstAppend?: ManagedFileSnapshot["identity"];
 	/** Internal lock provider for cross-process append serialization. */
 	appendLock?: (path: string) => SessionStorageExclusiveLock | undefined;
 }
@@ -652,6 +661,16 @@ export type VerifiedDeleteFailureKind =
 	| "cwd"
 	| "artifacts";
 
+function pathPresentNoFollow(pathname: string, kind: VerifiedDeleteFailureKind = "artifacts"): boolean {
+	try {
+		fs.lstatSync(pathname);
+		return true;
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw new SessionDeleteVerificationError(kind, "durability_failed", { cause: toError(error) });
+	}
+}
+
 /**
  * Thrown by {@link deleteSessionVerified} when canonical containment, transcript
  * non-symlink/identity, header id/cwd, parent identity, or artifact identity
@@ -696,6 +715,8 @@ export interface VerifiedSessionDeleteTarget {
 	expectedArtifactsTree?: NativeDirectoryTreeSnapshot;
 	/** Identity-bound quarantine path retained when recursive artifact cleanup failed. */
 	detachedArtifactsPath?: string;
+	/** Receipt-bound retained root was observed actually absent before transcript deletion. */
+	detachedArtifactsAbsentAtAuthorization?: true;
 	/** Identity-bound quarantine path retained when transcript unlink deferred cleanup. */
 	detachedTranscriptPath?: string;
 	/** Native-retained publisher successor observed during transcript cleanup. */
@@ -916,28 +937,27 @@ function snapshotDirectoryTree(pathname: string): NativeDirectoryTreeSnapshot {
 		);
 	return result.snapshot;
 }
+export function normalizeRetainedArtifactTree(
+	expected: NativeDirectoryTreeSnapshot,
+	retained: NativeDirectoryTreeSnapshot,
+): NativeDirectoryTreeSnapshot | undefined {
+	if (!retained.entries.some(entry => entry.relativePath === "" && entry.kind === "directory")) return undefined;
+	return normalizeRetainedTreeSnapshot(expected, retained);
+}
+
 function retainedTreeDoesNotExpandAuthority(
 	expected: NativeDirectoryTreeSnapshot,
 	retained: NativeDirectoryTreeSnapshot,
 ): boolean {
-	if (expected.rootDev !== retained.rootDev || expected.rootIno !== retained.rootIno) return false;
-	const expectedEntries = new Map(expected.entries.map(entry => [entry.relativePath, entry]));
-	if (retained.entries.length > expected.entries.length) return false;
-	return retained.entries.every(entry => {
-		if (entry.relativePath === "") return entry.kind === "directory";
-		const authorized = expectedEntries.get(entry.relativePath);
-		if (
-			authorized === undefined ||
-			authorized.kind !== entry.kind ||
-			authorized.dev !== entry.dev ||
-			authorized.ino !== entry.ino ||
-			authorized.nlink !== entry.nlink
-		)
-			return false;
-		if (entry.kind !== "file") return entry.size === authorized.size;
-		const scrubbed = entry.size === "0" && entry.sha256 === createHash("sha256").update("").digest("hex");
-		return scrubbed || (entry.size === authorized.size && entry.sha256 === authorized.sha256);
-	});
+	return normalizeRetainedArtifactTree(expected, retained) !== undefined;
+}
+
+function retainedTreeHasNoPayload(snapshot: NativeDirectoryTreeSnapshot): boolean {
+	return snapshot.entries.every(
+		entry =>
+			entry.kind === "directory" ||
+			(entry.kind === "file" && entry.size === "0" && entry.sha256 === EMPTY_PAYLOAD_SHA256),
+	);
 }
 
 function removeDirectoryTreeExact(
@@ -1389,8 +1409,8 @@ function isDiskFullStorageError(error: unknown): boolean {
 	return false;
 }
 
-/** Hash the file as a failed write left it, only if it is still the same descriptor state. */
-function hashFailedWriteFile(pathname: string, expected: SessionStorageStat): string | undefined {
+/** Hash the named file only while it matches the captured descriptor state. */
+function hashExpectedFile(pathname: string, expected: SessionStorageStat): string | undefined {
 	let fd: number | undefined;
 	try {
 		fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
@@ -1669,6 +1689,7 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	#closeAdapter: SessionStorageWriterCloseAdapter;
 	#securityContext: SessionStorageSecurityContext;
 	#appendLock: ((path: string) => SessionStorageExclusiveLock | undefined) | undefined;
+	#expectedAppend: ManagedFileSnapshot["identity"] | undefined;
 	#appendLockTarget: AppendLockTarget | undefined;
 	#appendLockHandle: SessionStorageExclusiveLock | undefined;
 	#descriptorLockHeld = false;
@@ -1692,13 +1713,16 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 		this.#closeAdapter = options?.closeAdapter ?? defaultCloseAdapter;
 		this.#securityContext = options?.securityContext;
 		this.#appendLock = options?.appendLock;
+		this.#expectedAppend = options?.expectedFirstAppend;
 		this.#bufferSize =
 			options?.bufferSize === undefined ? undefined : normalizeBufferedWriterCapacity(options.bufferSize);
 		this.#buffer = this.#bufferSize === undefined ? undefined : Buffer.allocUnsafe(this.#bufferSize);
 		const flags = options?.flags ?? "a";
+		if (this.#expectedAppend && (flags !== "a" || !this.#expectedAppend.sha256 || this.#expectedAppend.nlink !== 1n))
+			throw new Error("staged_session_write_refused");
 		const dir = path.dirname(fpath);
 		assertNoReparsePath(dir);
-		if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		if (!this.#expectedAppend && !fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 		assertNoReparsePath(dir);
 		assertNoReparsePath(fpath);
 		// Fallible lock-namespace setup runs before the target is opened or truncated,
@@ -1706,12 +1730,14 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 		this.#appendLockTarget = this.#appendLock ? prepareAppendLockTarget(fpath) : undefined;
 		// Never truncate before the descriptor and its terminal pathname have passed native security.
 		const openFlags =
-			(flags === "w"
-				? fs.constants.O_WRONLY | fs.constants.O_CREAT
-				: fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND) | (fs.constants.O_NOFOLLOW ?? 0);
+			fs.constants.O_WRONLY |
+			(this.#expectedAppend ? fs.constants.O_NONBLOCK : fs.constants.O_CREAT) |
+			(flags === "a" ? fs.constants.O_APPEND : 0) |
+			(fs.constants.O_NOFOLLOW ?? 0);
 		const fd = fs.openSync(fpath, openFlags, 0o600);
 		try {
-			secureOwnerOnlyFileDescriptor(fpath, fd, "apply", this.#securityContext);
+			// Even applying permissions would mutate a successor before proving ownership.
+			secureOwnerOnlyFileDescriptor(fpath, fd, this.#expectedAppend ? "verify" : "apply", this.#securityContext);
 			if (flags === "w") fs.ftruncateSync(fd, 0);
 		} catch (error) {
 			fs.closeSync(fd);
@@ -1757,6 +1783,15 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	#writeToKernel(bytes: Uint8Array): void {
 		const buffer = this.#asBuffer(bytes);
 		this.#withAppendLockSync(() => {
+			const expected = this.#expectedAppend;
+			if (expected) {
+				const current = fs.fstatSync(this.#fd, { bigint: true });
+				if (
+					!sameIdentity(identity(current), expected) ||
+					(expected.sha256 && hashExpectedFile(this.#path, statFromNode(current)) !== expected.sha256)
+				)
+					throw new Error("staged_session_identity_changed");
+			}
 			let offset = 0;
 			while (offset < buffer.byteLength) {
 				this.#writeCalls++;
@@ -1764,6 +1799,16 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 				if (written === 0) throw new Error("Short write");
 				offset += written;
 				this.#bytesWritten += written;
+			}
+			if (expected) {
+				// The issued digest protects the first write. Keep the exact descriptor
+				// generation under lock for later appends without rehashing the entire prefix.
+				const terminal = fs.fstatSync(this.#fd, { bigint: true });
+				const next = identity(terminal);
+				if (next.nlink !== 1n || next.size !== expected.size + buffer.byteLength)
+					throw new Error("staged_session_identity_changed");
+				this.#expectedAppend = next;
+				this.#lastWriteStat = statFromNode(terminal);
 			}
 		});
 	}
@@ -1839,7 +1884,9 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 				// Still under the lock: no serialized writer has appended since this operation, so
 				// this stat names only this process's own bytes and may become the known view.
 				try {
-					this.#lastWriteStat = statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
+					// A staged append already pinned its terminal generation. A second
+					// observation could adopt a non-cooperating writer's later change.
+					this.#lastWriteStat ??= statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
 				} catch {
 					this.#lastWriteStat = undefined;
 				}
@@ -1854,7 +1901,7 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 					this.#failedWriteStat = operationBaseStat;
 				}
 				if (this.#failedWriteStat && isDiskFullStorageError(error)) {
-					this.#failedWriteSha256 = hashFailedWriteFile(this.#path, this.#failedWriteStat);
+					this.#failedWriteSha256 = hashExpectedFile(this.#path, this.#failedWriteStat);
 				}
 				throw error;
 			}
@@ -3246,6 +3293,8 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 	async deleteSessionVerified(
 		target: VerifiedSessionDeleteTarget,
 		inspectProtocol?: ManagedGcProtocolScopeInspector,
+		verifyTranscriptDeletionAuthority?: () => void,
+		isScrubbedNamespace?: (alias: string) => boolean,
 	): Promise<VerifiedSessionDeleteResult> {
 		const {
 			sessionsRoot,
@@ -3258,6 +3307,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			artifactsAbsentAtAuthorization,
 			expectedArtifactsTree,
 			detachedArtifactsPath,
+			detachedArtifactsAbsentAtAuthorization,
 			retainedArtifactsSuccessorPath,
 			retainedArtifactsPlaceholderPath,
 			retainedArtifactsUnknownPath,
@@ -3329,7 +3379,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				"Detached transcript retry requires a fresh quarantine destination",
 			);
 		}
-		if (hasDetachedTranscript && fs.existsSync(transcriptPath)) {
+		if (hasDetachedTranscript && pathPresentNoFollow(transcriptPath, "identity")) {
 			throw new SessionDeleteVerificationError(
 				"identity",
 				"Original transcript pathname became occupied during detached cleanup replay",
@@ -3344,6 +3394,46 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		}
 		const retainedArtifactRoot = (input: string): string =>
 			input.endsWith(".removing") ? input : `${input}.removing`;
+		const assertRetainedArtifactsCompletionEvidence = (): void => {
+			// A completed artifact phase without a retained root carries the original
+			// identity/tree only as authorization history; there is no root left to bind.
+			if (detachedArtifactsPath === undefined) return;
+			if (!expectedArtifactsIdentity || !expectedArtifactsTree) {
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Retained artifact evidence is incomplete after durable artifact-phase completion",
+				);
+			}
+			const retainedIdentity = this.#optionalDirectoryIdentity(detachedArtifactsPath);
+			if (!retainedIdentity) {
+				// Only a fresh actual ENOENT at this final check can satisfy a path that was
+				// already observed absent. If it reappeared, validate it normally below.
+				if (detachedArtifactsAbsentAtAuthorization === true) return;
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Retained artifact root identity changed before transcript cleanup",
+				);
+			}
+			if (
+				retainedIdentity.dev !== expectedArtifactsIdentity.dev ||
+				retainedIdentity.ino !== expectedArtifactsIdentity.ino
+			)
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Retained artifact root identity changed before transcript cleanup",
+				);
+			const retainedTree = snapshotDirectoryTree(detachedArtifactsPath);
+			if (!retainedTreeDoesNotExpandAuthority(expectedArtifactsTree, retainedTree))
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Partial artifact cleanup expanded retained tree authority",
+				);
+			if (!retainedTreeHasNoPayload(retainedTree))
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Retained artifact tree still contains payload before transcript cleanup",
+				);
+		};
 
 		const parentIdentity = this.#directoryIdentity(path.dirname(transcriptPath));
 		if (
@@ -3403,7 +3493,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			exchangeRecoveryActive = !canonicalHoldsAuthorizedInode && exchangeRecoveryQuarantinePath !== undefined;
 		}
 		let initial: { snapshot: SessionStorageSnapshot } | undefined;
-		if (ownerTranscriptDeletedValue === true && fs.existsSync(transcriptPath))
+		if (ownerTranscriptDeletedValue === true && pathPresentNoFollow(transcriptPath))
 			throw new SessionDeleteVerificationError("artifacts", "task_artifact_owner_transcript_deleted_mismatch");
 		if (
 			!hasDetachedTranscript &&
@@ -3425,7 +3515,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			ownerTranscriptDeletedValue === true
 				? undefined
 				: (initial ??
-					(hasDetachedTranscript && fs.existsSync(cleanupTranscriptPath)
+					(hasDetachedTranscript && pathPresentNoFollow(cleanupTranscriptPath, "stat")
 						? this.#verifiedReadAndHeader(cleanupTranscriptPath, sessionId, cwd)
 						: undefined));
 		let ownerLocator: TaskArtifactOwnerLocator | undefined;
@@ -3754,29 +3844,12 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				"Artifact path reappeared after durable artifact-phase completion",
 			);
 		}
-		if (artifactsRemoved && detachedArtifactsPath && expectedArtifactsIdentity && expectedArtifactsTree) {
-			const retainedIdentity = this.#optionalDirectoryIdentity(detachedArtifactsPath);
-			if (
-				!retainedIdentity ||
-				retainedIdentity.dev !== expectedArtifactsIdentity.dev ||
-				retainedIdentity.ino !== expectedArtifactsIdentity.ino
-			)
-				throw new SessionDeleteVerificationError(
-					"artifacts",
-					"Retained artifact root identity changed before transcript cleanup",
-				);
-			const retainedTree = snapshotDirectoryTree(detachedArtifactsPath);
-			if (!retainedTreeDoesNotExpandAuthority(expectedArtifactsTree, retainedTree))
-				throw new SessionDeleteVerificationError(
-					"artifacts",
-					"Partial artifact cleanup expanded retained tree authority",
-				);
-		}
+		if (artifactsRemoved) assertRetainedArtifactsCompletionEvidence();
 		if (!artifactsIdentity && expectedArtifactsIdentity && !detachedArtifactsPath && !artifactsRemoved) {
 			// Absence at the original path alone is not completion: native recursive removal
 			// may retain the planned root or its deterministic `.removing` final-stage root.
 			const retainedCandidates = [plannedArtifactsPath, artifactRemovalRoot].filter(candidate =>
-				fs.existsSync(candidate),
+				pathPresentNoFollow(candidate),
 			);
 			if (retainedCandidates.length === 0) {
 				if (!expectedArtifactsTree)
@@ -3789,7 +3862,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			if (!expectedArtifactsTree)
 				throw new SessionDeleteVerificationError(
 					"artifacts",
-					"Authorized artifact removal root remains without a persisted tree snapshot",
+					"Authorized artifact removal root remains after restart",
 				);
 			for (const candidate of retainedCandidates) {
 				const retainedIdentity = this.#optionalDirectoryIdentity(candidate);
@@ -4030,6 +4103,31 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		}
 		const ownerError = await retireOwnerIfRequired();
 		if (ownerError && ownerEvidence) return ownerCleanupPending(ownerError, true);
+		if (this.#optionalDirectoryIdentity(artifactsDir))
+			throw new SessionDeleteVerificationError(
+				"artifacts",
+				"Artifact path reappeared after durable artifact-phase completion",
+			);
+		if (
+			pathPresentNoFollow(plannedArtifactsPath) ||
+			(pathPresentNoFollow(artifactRemovalRoot) &&
+				(isScrubbedNamespace
+					? !isScrubbedNamespace(artifactRemovalRoot)
+					: detachedArtifactsPath !== artifactRemovalRoot))
+		)
+			throw new SessionDeleteVerificationError(
+				"artifacts",
+				"Authorized artifact removal root remains after restart",
+			);
+		assertRetainedArtifactsCompletionEvidence();
+		if (verifyTranscriptDeletionAuthority) {
+			try {
+				verifyTranscriptDeletionAuthority();
+			} catch (error) {
+				if (error instanceof SessionDeleteVerificationError) throw error;
+				throw new SessionDeleteVerificationError("artifacts", "durability_failed", { cause: toError(error) });
+			}
+		}
 		if (ownerTranscriptDeleted) return { kind: "deleted", ...ownerResultFields() };
 		if (
 			exchangeRecoveryActive &&
