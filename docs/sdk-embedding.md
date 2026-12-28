@@ -369,6 +369,8 @@ Both previews require stable entry IDs: legacy version 1 and unversioned transcr
 
 `isEmbeddedAppendRefused(session)` reports a write refused because another writer changed the transcript before publication. `isEmbeddedWriteUncertain(session)` reports a write that may already have taken effect, including a latched write failure, a successful replacement followed by a conflicting read-back, or a disk-full append handed to storage. Disk-full uncertainty does not latch an error, so a later write can still retry, and it clears after a successful full rewrite repairs the transcript. Both predicates can be false even when further writes are blocked: relocation checks or serialization can fail before any transcript mutation. Do not automatically replay a write. Reopen and reconcile the transcript first. Neither predicate grants permission to write.
 
+Both readers reject unknown entry kinds by default. For a read-only display of a transcript from a newer writer, pass `{ unknownEntries: "topology" }` as the second argument to `readEmbeddedTranscriptTail` or the fourth to `readEmbeddedTranscriptHistory`. Unknown nodes retain their IDs and parent links but do not contribute messages. `unknownEntries: true` in the result signals an incomplete projection, even when the held and committed IDs match. This does not enable resume or writes. Malformed known entries remain subject to the same checks.
+
 ### In-memory
 
 ```ts
