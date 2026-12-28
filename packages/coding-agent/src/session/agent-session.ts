@@ -20628,18 +20628,19 @@ export class AgentSession {
 
 	async #abortLocalGoalTurn(
 		identity: GoalStopIdentity,
-		options: { turnHandle?: string; expectedEpoch?: number; lineageIdHash?: string } = {},
+		options: { turnHandle?: string; expectedEpoch?: number; lineageIdHash?: string; settleOnly?: boolean } = {},
 	) {
 		// A late fallback must stay bound to the original turn: when the caller
 		// captured a handle and a successor now owns the session, do not abort it.
-		const handle =
-			options.turnHandle === undefined
+		const handle = options.settleOnly
+			? undefined
+			: options.turnHandle === undefined
 				? this.activePromptHandle
 				: this.activePromptHandle === options.turnHandle
 					? options.turnHandle
 					: undefined;
 		if (!handle) {
-			if (options.turnHandle === undefined) this.cancelPendingPreflightForTerminalAbort();
+			if (options.turnHandle === undefined && !options.settleOnly) this.cancelPendingPreflightForTerminalAbort();
 			// The foreground run may have ended while a goal-owned Bash/task job
 			// stays backgrounded; enumerate and settle the run's owned work
 			// instead of returning uncertainty with the process still running.
@@ -20839,7 +20840,7 @@ export class AgentSession {
 		};
 		const abortLocally = async (
 			primary?: unknown,
-			options?: { turnHandle?: string; expectedEpoch?: number; lineageIdHash?: string },
+			options?: { turnHandle?: string; expectedEpoch?: number; lineageIdHash?: string; settleOnly?: boolean },
 		): Promise<unknown> => {
 			const local = await this.#abortLocalGoalTurn(identity, options);
 			if (abortStopped(local)) return local;
@@ -20938,9 +20939,23 @@ export class AgentSession {
 			// The fence already committed on an earlier attempt. If that attempt's
 			// abort did not settle the same live turn, retry the session-local
 			// terminal abort now; a retry after a stopped turn must not re-abort.
-			if (confirmation.turnHandle !== undefined && this.activePromptHandle === confirmation.turnHandle) {
+			const sameLiveTurn =
+				confirmation.turnHandle !== undefined && this.activePromptHandle === confirmation.turnHandle;
+			if (sameLiveTurn) {
 				dispatchAbort(() => abortLocally());
+				return;
 			}
+			// The captured foreground turn may have ended while its owned background
+			// work remained unsettled. Retry settlement of the captured-turn (and
+			// goal-owned) registrations without aborting a successor foreground turn.
+			dispatchAbort(() =>
+				abortLocally(undefined, {
+					turnHandle: confirmation.turnHandle,
+					expectedEpoch: stopTurnScope?.attemptEpoch,
+					lineageIdHash: stopTurnScope?.lineageIdHash,
+					settleOnly: true,
+				}),
+			);
 		};
 		const authoritativeIdentity = () => {
 			const goal = this.#goalModeState?.goal ?? this.#persistedRestorableGoal();

@@ -1780,6 +1780,105 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	}, 15000);
 
+	test("a durable cleanup retry re-settles captured turn jobs after the foreground ended", async () => {
+		const h = await harness("steer", false, false);
+		const sessionId = h.manager.getSessionId();
+		const goal = h.session.getGoalModeState()!.goal;
+		const jobManager = new AsyncJobManager({ onJobComplete: async () => {} });
+		const previousManager = AsyncJobManager.instance();
+		AsyncJobManager.setInstance(jobManager);
+		vi.spyOn(AsyncJobManager, "endpointIdOf").mockReturnValue(sessionId);
+		const originalStreamFn = h.session.agent.streamFn;
+		let endTurn: (() => void) | undefined;
+		h.session.agent.streamFn = async (model, context, options) => {
+			const stream = await originalStreamFn(model, context, options);
+			if (h.requests() === 1) {
+				endTurn = () => {
+					const failed = {
+						...createAssistantMessage("ordinary turn failed"),
+						stopReason: "error" as const,
+						errorMessage: "provider failed",
+					};
+					stream.push({ type: "error", reason: "error", error: failed });
+					stream.end();
+				};
+			}
+			return stream;
+		};
+		const jobDone = Promise.withResolvers<string>();
+		let toolCallId: string | undefined;
+		let registration: TurnRegistrationKey | undefined;
+		try {
+			const prompt = h.session.prompt("Run durable work with background job");
+			await h.started.promise;
+			for (let attempt = 0; attempt < 100 && !endTurn; attempt++) await Bun.sleep(1);
+			expect(endTurn).toBeDefined();
+			toolCallId = `durable-retry-background-${crypto.randomUUID()}`;
+			await h.session.agent.beforeToolCall?.(
+				{ toolCall: { id: toolCallId, name: "bash" } } as never,
+				new AbortController().signal,
+			);
+			const binding = resolveToolLineage(toolCallId, sessionId);
+			expect(binding).toBeDefined();
+			expect(binding!.goalId).toBe(goal.id);
+			const jobId = jobManager.register("bash", "stubborn background job", () => jobDone.promise, {});
+			const job = jobManager.getJob(jobId)!;
+			registration = {
+				endpointGeneration: binding!.endpointGeneration,
+				lineageIdHash: binding!.lineageIdHash,
+				promptAttemptEpoch: binding!.promptAttemptEpoch,
+				endpointId: sessionId,
+				jobId,
+				jobGeneration: job.generation,
+				...(binding!.goalId !== undefined ? { goalId: binding!.goalId } : {}),
+				...(binding!.goalSource !== undefined ? { goalSource: binding!.goalSource } : {}),
+				...(binding!.goalRunId !== undefined ? { goalRunId: binding!.goalRunId } : {}),
+			};
+			registerOwnedRegistration(registration, { isJobTerminal: () => false });
+
+			const approval = Promise.withResolvers<boolean>();
+			h.setConfirm(approval.promise);
+			const first = h.stop();
+			endTurn!();
+			await prompt.catch(() => {});
+			expect(h.session.isStreaming).toBe(false);
+			approval.resolve(true);
+			const firstResult = await first;
+			expect(firstResult).toMatchObject({
+				cancelled: true,
+				execution: { turn: "no_active_turn", ownedWork: "uncertain" },
+			});
+
+			jobDone.resolve("done");
+			await (jobManager.getJobPromise?.(jobId, job.generation) ?? Promise.resolve());
+			h.setConfirm(true);
+			const retry = await h.stop();
+			expect(retry).toMatchObject({
+				cancelled: true,
+				execution: { turn: "no_active_turn", ownedWork: "stopped" },
+			});
+			expect(lookupOwnedRegistration(jobId, job.generation, sessionId)).toBeUndefined();
+
+			const continuation = h.session.prompt("Continue after cleanup retry");
+			const outcome = await Promise.race([
+				continuation.then(
+					() => "resolved",
+					error => (error as { code?: string }).code ?? "rejected",
+				),
+				h.nextStarted.promise.then(() => "started"),
+				Bun.sleep(1000).then(() => "timeout"),
+			]);
+			expect(outcome).toBe("started");
+			await h.session.abort();
+			await continuation.catch(() => {});
+		} finally {
+			if (registration) unregisterOwnedRegistration(registration);
+			if (toolCallId) unbindToolLineage(toolCallId, sessionId);
+			await jobManager.dispose({ timeoutMs: 100 }).catch(() => {});
+			AsyncJobManager.setInstance(previousManager);
+		}
+	}, 15000);
+
 	test("a prompt cancelled during the goal hold check does not start afterward", async () => {
 		const h = await harness("steer", false, true, { goal: "none" });
 		const entered = Promise.withResolvers<void>();
