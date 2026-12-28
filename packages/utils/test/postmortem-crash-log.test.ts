@@ -2338,4 +2338,15 @@ describe("crash redaction apostrophe credential containers", () => {
 		expect(output).toContain("Error: unexpected ]");
 		expect(output).toContain("at main (app.ts:2:3)");
 	});
+
+	it("keeps nested container depth when disambiguating apostrophes", () => {
+		const input =
+			"password: [\n  O'Brien,\n  [users'],\n  remainingValue\n]\nError: usefulDiagnostic\n    at main (app.ts:2:3)";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("remainingValue");
+			expect(output).toContain("Error: usefulDiagnostic");
+			expect(output).toContain("at main (app.ts:2:3)");
+		}
+	});
 });

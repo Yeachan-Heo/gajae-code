@@ -718,6 +718,8 @@ function opensQuotedValue(text: string, index: number, start: number): boolean {
  * an apostrophe in a following diagnostic (`can't load x`) cannot extend the value.
  */
 function ambiguousApostropheOpensQuote(text: string, index: number, closing: string, limit: number): boolean {
+	const nestedClosers: string[] = [];
+	let outerClosedEarly = false;
 	let cursor = index + 1;
 	while (cursor < limit) {
 		const character = text[cursor];
@@ -730,9 +732,21 @@ function ambiguousApostropheOpensQuote(text: string, index: number, closing: str
 			continue;
 		}
 		if (character === "'") {
+			// A nested opener skipped by the quote would make this apostrophe's closing
+			// bracket end the outer container too early; keep the apostrophe as data.
+			if (!outerClosedEarly && nestedClosers.length > 0) return false;
 			let after = cursor + 1;
 			while (after < limit && (text[after] === " " || text[after] === "\t")) after++;
 			return text[after] === closing;
+		}
+		if (character === "[") nestedClosers.push("]");
+		else if (character === "{") nestedClosers.push("}");
+		else if (character === "]" || character === "}") {
+			if (nestedClosers.length > 0 && nestedClosers[nestedClosers.length - 1] === character) {
+				nestedClosers.pop();
+			} else if (nestedClosers.length === 0 && character === closing) {
+				outerClosedEarly = true;
+			}
 		}
 		cursor++;
 	}
