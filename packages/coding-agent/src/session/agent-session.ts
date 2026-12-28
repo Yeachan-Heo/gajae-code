@@ -45394,23 +45394,9 @@ export class AgentSession {
 		const compactionSettings = this.settings.getGroup("compaction");
 		if (!compactionSettings.enabled || compactionSettings.strategy === "off") return true;
 		const adaptiveCompactionSettings = this.#compactionSettingsWithAdaptiveState(compactionSettings);
-		if (!shouldCompact(contextTokens, contextWindow, adaptiveCompactionSettings, 0)) {
-			return true;
-		}
-		// Match the pre-prompt check: pruning tool output first may avert compaction.
-		const pruneEstimate = estimateToolOutputPruneSavings(this.sessionManager.getBranch(), DEFAULT_PRUNE_CONFIG, {
-			relaxedMinimum: 0,
-			artifactRefMaxChars: PRUNED_ARTIFACT_REF_MAX_CHARS,
-		});
-		return (
-			pruneEstimate.tokensSaved > 0 &&
-			!shouldCompact(
-				Math.max(0, contextTokens - pruneEstimate.tokensSaved),
-				contextWindow,
-				adaptiveCompactionSettings,
-				0,
-			)
-		);
+		// This boundary cannot perform pruning before dispatch, so only the actual prepared
+		// context counts; requiring maintenance (prune or compaction) refuses the rebind.
+		return !shouldCompact(contextTokens, contextWindow, adaptiveCompactionSettings, 0);
 	}
 
 	#estimateContextTokensWith(

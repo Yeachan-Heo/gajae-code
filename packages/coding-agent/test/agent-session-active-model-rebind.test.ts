@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Agent, type AgentTool, CompactionCancelledError } from "@gajae-code/agent-core";
+import { Agent, type AgentMessage, type AgentTool, CompactionCancelledError } from "@gajae-code/agent-core";
 import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions } from "@gajae-code/ai";
 import { Effort, IMAGE_ONLY_CHAT_MESSAGE, streamSimple } from "@gajae-code/ai";
 import { unregisterCustomApis } from "@gajae-code/ai/api-registry";
@@ -2608,6 +2608,66 @@ describe("AgentSession active model rebind after a provider configuration change
 				await prompting;
 				expect(a.hits.count).toBe(0);
 				expect(session.model?.contextWindow).toBe(32_768);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage: unavailableMessage,
+				});
+			});
+
+			it("does not credit hypothetical pruning when validating a smaller refreshed contextWindow", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url, {
+					modelsYaml: metadataModelsText(a.url, { contextWindow: 200_000 }),
+					settings: { "compaction.enabled": true },
+				});
+				const baseTimestamp = Date.now() - 100_000;
+				const seeded: AgentMessage[] = [
+					{ role: "user", content: "old request", timestamp: baseTimestamp },
+					{
+						role: "toolResult",
+						toolCallId: "old-bash",
+						toolName: "bash",
+						content: [{ type: "text", text: "x".repeat(170_000) }],
+						isError: false,
+						timestamp: baseTimestamp + 1,
+					},
+					{
+						role: "toolResult",
+						toolCallId: "new-bash",
+						toolName: "bash",
+						content: [{ type: "text", text: "x".repeat(300_000) }],
+						isError: false,
+						timestamp: baseTimestamp + 2,
+					},
+					{ role: "user", content: "recent request", timestamp: baseTimestamp + 3 },
+				];
+				for (const message of seeded) {
+					session.agent.emitExternalEvent({ type: "message_end", message });
+				}
+				await session.awaitSessionSettlement();
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, { contextWindow: 150_000 }));
+				await registry.refresh("offline");
+				release.resolve();
+
+				await prompting;
+				expect(a.hits.count).toBe(0);
+				expect(session.model?.contextWindow).toBe(200_000);
 				expect(session.agent.state.messages.at(-1)).toMatchObject({
 					role: "assistant",
 					stopReason: "error",
