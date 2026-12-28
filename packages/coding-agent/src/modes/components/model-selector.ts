@@ -72,7 +72,12 @@ import { type ModelSelectorValue, normalizeModelSelectorValue, selectorHead } fr
 import type { ModelProfileConfig } from "../../config/models-config-schema";
 import { getProviderAuthHealth } from "../../config/provider-auth-health";
 import { compareRankedProviders, type ProviderAuthState } from "../../config/provider-ranking";
-import type { RawSettings, Settings, SettingsAtomicPatch } from "../../config/settings";
+import {
+	publishRoleOverrideMap,
+	type RawSettings,
+	type Settings,
+	type SettingsAtomicPatch,
+} from "../../config/settings";
 import { type ThemeColor, theme } from "../../modes/theme/theme";
 import type { RoutingSettingsPreview } from "../../sdk/routing-settings";
 import { formatModelOnboardingInlineHint } from "../../setup/model-onboarding-guidance";
@@ -2205,11 +2210,11 @@ export class ModelSelectorComponent extends Container {
 	#syncRoleRuntimeOverride(role: ModelRoleTarget, value: ModelSelectorValue | undefined): void {
 		const overrides = this.#settings.getOverride(role.path);
 		if (!overrides || typeof overrides !== "object" || Array.isArray(overrides)) return;
-		if (role.path === "modelRoles" && !Object.hasOwn(overrides, role.name)) return;
+		if (value !== undefined && role.path === "modelRoles" && !Object.hasOwn(overrides, role.name)) return;
 		const next: Record<string, ModelSelectorValue> = { ...(overrides as Record<string, ModelSelectorValue>) };
 		if (value !== undefined) next[role.name] = value;
 		else delete next[role.name];
-		this.#settings.override(role.path, next);
+		publishRoleOverrideMap(this.#settings, role.path, next, [role.name]);
 	}
 
 	#commitRoleChain(

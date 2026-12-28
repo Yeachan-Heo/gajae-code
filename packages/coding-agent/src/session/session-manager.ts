@@ -67,6 +67,7 @@ import {
 	logger,
 	normalizePathForComparison,
 	parseJsonlLenient,
+	pathIdentityKey,
 	pathIsWithin,
 	postmortem,
 	resolveEquivalentPath,
@@ -119,8 +120,10 @@ import {
 	sessionVersionForScope,
 } from "../sdk/session-readonly/format";
 import {
+	canonicalFileId,
 	captureManagedFileNoFollow,
 	captureManagedFilePrefixNoFollow,
+	inspectManagedFileNoFollow,
 	MANAGED_ARTIFACT_MAX_FILE_BYTES,
 	type ManagedFileIdentity,
 	type ManagedFileSnapshot,
@@ -190,11 +193,24 @@ import {
 	decodeBoundedJsonLine,
 	hasStrictSessionSchema,
 	normalizeConfiguredModelChainEntry,
+	preservesGlobalProfile,
 } from "./internal/bounded-transcript";
+import {
+	assertNoManagedSessionDeletionInProgress,
+	hasLiveManagedTranscriptOwner,
+	ManagedSessionDeletionInProgressError,
+	type ManagedSessionLiveOwner,
+	managedSessionDeleteBarrierKey,
+	registerManagedSessionLiveOwner,
+	unregisterManagedSessionLiveOwner,
+	withManagedSessionDeleteBarrier,
+	withManagedSessionOpenBarrier,
+} from "./internal/managed-session-delete-barrier";
 import {
 	deleteManagedSessionCandidate,
 	isRecoverableOwnerOnlyModeDrift,
 	type ManagedCandidateWriteAuthority,
+	type ManagedDeleteCandidateResult,
 	type ManagedMigrationPolicy,
 	type ManagedOpenCandidateResult,
 	managedDirectoryAuthorityForScope,
@@ -203,7 +219,9 @@ import {
 	openManagedCandidateForWrite,
 	prepareManagedSessionScopeForWriteSync,
 	resecureOwnerOnlyManagedTree,
+	resolveManagedGcScopeForRead,
 	resolveManagedScopeForWrite,
+	type TranscriptDeleteIdentity,
 } from "./internal/managed-session-scope";
 import {
 	assertManagedDirectoryRoot,
@@ -395,8 +413,10 @@ import {
 	MemorySessionStorage,
 	markStagedPublicationFailure,
 	replaceSessionCommitMarkerCheckedSync,
+	SessionDeleteVerificationError,
 	SessionStorageExactReplacementCommittedError,
 } from "./session-storage";
+import { parseFirstJsonlLine } from "./session-transcript-header";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
 
 function isUnderProjectGjc(cwd: string, targetPath: string): boolean {
@@ -429,6 +449,144 @@ export interface SessionHeader extends MutableSessionHeaderFields {
  *   transcript and an existing transcript must already be confined.
  */
 export type SessionOpenConfinement = "none" | "resume" | "create";
+
+/** Bounded transcript fingerprint captured before an open awaits settings or admission. */
+export interface TranscriptHeaderIdentity {
+	readonly canonicalPath: string;
+	readonly sessionId: string;
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly nlink?: bigint;
+	readonly size: number;
+	readonly mtimeMs: number;
+	readonly mtimeNs: bigint;
+	readonly ctimeNs?: bigint;
+}
+
+/** Transcript state sampled before the open's asynchronous preflight, enforced again at hydration. */
+export interface TranscriptOpenPreflight {
+	readonly fileExists: boolean;
+	readonly confined: boolean;
+	readonly cwd: string | undefined;
+	readonly identity?: TranscriptHeaderIdentity;
+}
+
+interface ExpectedTranscriptOpen {
+	readonly projectCwd?: string;
+	readonly fileExists?: boolean;
+	readonly confined?: boolean;
+	readonly identity?: TranscriptHeaderIdentity;
+}
+
+interface TranscriptIdentityEvidence {
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly nlink?: bigint;
+	readonly size: number;
+	readonly mtimeMs?: number;
+	readonly mtimeNs: bigint;
+	readonly ctimeNs?: bigint;
+}
+
+const CONFINED_TRANSCRIPT_AS_UNCONFINED_ERROR = "Cannot open a confined transcript as an unconfined session.";
+
+function assertExpectedTranscriptPhysicalIdentity(
+	expected: TranscriptHeaderIdentity,
+	identity: TranscriptIdentityEvidence,
+): void {
+	if (
+		identity.dev !== expected.dev ||
+		identity.ino !== expected.ino ||
+		(expected.nlink !== undefined && identity.nlink !== undefined && expected.nlink !== identity.nlink) ||
+		identity.size !== expected.size ||
+		(expected.mtimeMs !== undefined && identity.mtimeMs !== undefined && expected.mtimeMs !== identity.mtimeMs) ||
+		identity.mtimeNs !== expected.mtimeNs ||
+		(expected.ctimeNs !== undefined && identity.ctimeNs !== undefined && expected.ctimeNs !== identity.ctimeNs)
+	)
+		throw new Error("Could not open session: unstable");
+}
+
+function assertExpectedTranscriptLogicalIdentity(
+	expected: ExpectedTranscriptOpen,
+	header: { readonly id?: string; readonly cwd?: string; readonly filesystemScope?: unknown },
+): void {
+	if (expected.fileExists === false) throw new Error("Could not open session: unstable");
+	if (expected.projectCwd !== undefined) {
+		if (
+			header.cwd === undefined ||
+			header.cwd.length === 0 ||
+			pathIdentityKey(header.cwd) !== pathIdentityKey(expected.projectCwd)
+		)
+			throw new Error("Session project does not match catalog");
+	}
+	if (expected.confined !== undefined && isConfinedScope(header) !== expected.confined) {
+		throw new Error(expected.confined ? UNCONFINED_TRANSCRIPT_ERROR : CONFINED_TRANSCRIPT_AS_UNCONFINED_ERROR);
+	}
+	if (expected.identity !== undefined && header.id !== expected.identity.sessionId)
+		throw new Error("Could not open session: unstable");
+}
+
+function assertExpectedTranscriptIdentity(
+	expected: ExpectedTranscriptOpen,
+	header: { readonly id?: string; readonly cwd?: string; readonly filesystemScope?: unknown },
+	identity?: TranscriptIdentityEvidence,
+): void {
+	assertExpectedTranscriptLogicalIdentity(expected, header);
+	if (expected.identity === undefined) return;
+	if (identity === undefined) throw new Error("Could not open session: unstable");
+	assertExpectedTranscriptPhysicalIdentity(expected.identity, identity);
+}
+
+/** Rebind only the physical file identity after a verified copy-retain migration; logical expectations stay intact. */
+function rebindExpectedTranscriptIdentity(
+	expected: ExpectedTranscriptOpen,
+	destination: TranscriptHeaderIdentity,
+): ExpectedTranscriptOpen {
+	if (expected.identity === undefined) return expected;
+	return {
+		...expected,
+		identity: {
+			canonicalPath: destination.canonicalPath,
+			sessionId: expected.identity.sessionId,
+			dev: destination.dev,
+			ino: destination.ino,
+			nlink: destination.nlink,
+			size: destination.size,
+			mtimeMs: destination.mtimeMs,
+			mtimeNs: destination.mtimeNs,
+			ctimeNs: destination.ctimeNs,
+		},
+	};
+}
+
+function assertExpectedTranscriptInspection(
+	expected: ExpectedTranscriptOpen,
+	inspection:
+		| {
+				ok: true;
+				inspection: {
+					cwd: string | undefined;
+					sessionId: string;
+					confined: boolean;
+					header: { readonly id?: string; readonly cwd?: string; readonly filesystemScope?: unknown };
+					identity: TranscriptHeaderIdentity;
+				};
+		  }
+		| { ok: false; error: { readonly reason: string } },
+): void {
+	if (inspection.ok) {
+		if (expected.fileExists === false) throw new Error("Could not open session: unstable");
+		assertExpectedTranscriptIdentity(expected, inspection.inspection.header, inspection.inspection.identity);
+		return;
+	}
+	if (inspection.error.reason === "missing") {
+		if (expected.fileExists === true || expected.identity !== undefined)
+			throw new Error("Could not open session: unstable");
+		return;
+	}
+	if (expected.fileExists !== undefined || expected.confined !== undefined || expected.identity !== undefined)
+		throw new Error("Could not open session: unstable");
+}
 
 export interface NewSessionOptions {
 	parentSession?: string;
@@ -1084,13 +1242,15 @@ export type ConfiguredModelChainEntry = SharedConfiguredModelChainEntry;
 
 export type ConfiguredModelChain = Pick<
 	ConfiguredModelChainEntry,
-	"role" | "entries" | "origin" | "identity" | "explicitHead" | "cleared"
+	"role" | "entries" | "origin" | "identity" | "preserveGlobalProfile" | "explicitHead" | "cleared"
 >;
 
 export interface DefaultModelSelectionEntriesOptions {
 	readonly appendThinkingLevel: boolean;
 	readonly appendTemporaryModelChange?: boolean;
 	readonly configuredDefaultChain?: readonly string[];
+	readonly configuredDefaultChainIdentity?: string;
+	readonly preserveGlobalProfile?: true;
 	readonly selectionRole?: string;
 }
 
@@ -1290,6 +1450,8 @@ export interface ColdEntryIndex {
 export interface SessionMemorySidecarRuntime {
 	/** Transcript v5 remains authoritative; sidecars are disposable/rebuildable. */
 	enabled: boolean;
+	/** A short managed append leaves the complete entry resident, outside the durable prefix. */
+	pendingRepair?: { entryId: string; predecessor: ManagedFileIdentity | undefined };
 	/** Set when duplicate record IDs were detected; session stays eager. */
 	sidecarIneligible: boolean;
 	base: BaseAnchor;
@@ -1515,7 +1677,15 @@ function providerStateEntryKey(entry: SessionEntry): string | undefined {
 	if (!isProviderStateEntry(entry)) return undefined;
 	if (entry.type === "custom" && entry.customType === MODEL_PROFILE_OWNERSHIP_ENTRY)
 		return `${entry.type}:${entry.customType}`;
-	return entry.type === "configured_model_chain" ? `${entry.type}:${entry.role}` : entry.type;
+	if (entry.type === "configured_model_chain") {
+		// A staged selection can carry its thinking change on the chain record. Keep
+		// that effort record under its own key so a later chain replacement without
+		// a thinking change cannot evict the latest effort from provider state.
+		return configuredModelChainSelectionThinkingLevel(entry) !== undefined
+			? `${entry.type}_thinking:${entry.role}`
+			: `${entry.type}:${entry.role}`;
+	}
+	return entry.type;
 }
 /** Map a session entry to its rolling-tail record kind. */
 function tailRecordKindForEntry(entry: SessionEntry): TailRecordKind {
@@ -2020,6 +2190,7 @@ function scanTranscriptLinesBounded(
 }
 
 export type DefaultModelSelectionStage = {
+	readonly persistenceBarrier: Promise<void> | undefined;
 	readonly publicationSettled: boolean;
 	readonly entryRevision: number;
 	readonly leafRevision: number;
@@ -2034,6 +2205,8 @@ export type DefaultModelSelectionStage = {
 	readonly sourceDescriptor: DescriptorSnapshot | undefined;
 	readonly sourceStat: SessionStorageStat | undefined;
 	readonly sourceSha256: string | undefined;
+	readonly explicitAppendExpectation?: ManagedFileSnapshot["identity"];
+	readonly preservedExact?: boolean;
 	readonly managedAppendExpectation: ManagedBoundedAppendExpectation | undefined;
 };
 /**
@@ -2308,8 +2481,8 @@ export function reconcileUncertainAppend(input: AppendReconciliationInput): Appe
  */
 function classifyAppendFailure(error: unknown): DurableAppendOutcome {
 	if (error instanceof ManagedAppendIdentityMismatchError) return { kind: "not_committed", error };
-	// Enforce's write gate refuses before writing, and the entry is rolled back.
-	if (isOwnershipWriteRefusal(error)) return { kind: "not_committed", error };
+	// Ownership and deletion gates refuse before writing, and the entry is rolled back.
+	if (isWriteGateRefusal(error)) return { kind: "not_committed", error };
 	if (error instanceof SessionAppendPersistenceError) {
 		if (error.phase === "prior_failure" || isPreMutationReplacementRefusal(error.persistenceError))
 			return { kind: "not_committed", error };
@@ -2807,8 +2980,25 @@ function isManagedAppendRepairUnavailable(error: unknown): boolean {
 	return false;
 }
 
-function isOwnershipWriteRefusal(error: unknown): error is SessionHeldError | SessionOwnershipError {
-	return error instanceof SessionHeldError || error instanceof SessionOwnershipError;
+// Only transcript write gates prove deletion refused publication. A deletion
+// error from downstream work must still latch like any other uncertain failure.
+class DeletionWriteRefusal extends ManagedSessionDeletionInProgressError {}
+
+function checkManagedWriteBarrier(sessionFile: string): void {
+	try {
+		assertNoManagedSessionDeletionInProgress(managedSessionDeleteBarrierKey(sessionFile));
+	} catch (error) {
+		if (error instanceof ManagedSessionDeletionInProgressError) throw new DeletionWriteRefusal();
+		throw error;
+	}
+}
+
+function isWriteGateRefusal(error: unknown): boolean {
+	return (
+		error instanceof SessionHeldError ||
+		error instanceof SessionOwnershipError ||
+		error instanceof DeletionWriteRefusal
+	);
 }
 
 type HeaderPatchField = keyof HeaderPatchRecord["patch"];
@@ -3537,6 +3727,29 @@ export function parseSessionEntries(content: string): FileEntry[] {
 	return parseStoredSessionEntries<FileEntry>(content);
 }
 
+/**
+ * A staged model selection commits its thinking change on the chain record itself
+ * so every JSONL prefix containing the chain replays both model and thinking.
+ */
+function configuredModelChainSelectionThinkingLevel(entry: ConfiguredModelChainEntry): string | null | undefined {
+	const value = entry.selectionThinkingLevel;
+	if (value === null) return null;
+	return typeof value === "string" ? value : undefined;
+}
+
+/**
+ * True when the branch has a thinking-level change that replay applies, either
+ * from a standalone thinking entry or from a staged selection's chain commit.
+ */
+export function hasEffectiveThinkingLevelChange(entries: readonly SessionEntry[]): boolean {
+	for (const entry of entries) {
+		if (entry.type === "thinking_level_change") return true;
+		if (entry.type === "configured_model_chain" && configuredModelChainSelectionThinkingLevel(entry) !== undefined)
+			return true;
+	}
+	return false;
+}
+
 export function getLatestCompactionEntry(entries: SessionEntry[]): CompactionEntry | null {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		if (entries[i].type === "compaction") {
@@ -3638,6 +3851,32 @@ export function buildSessionContext(
 	};
 	// Build the index from the exact rows checked against receipts, not a separate caller-supplied map.
 	return projectSessionContext(entries, leafId, undefined, sessionIdentityNamespace, resolveClearRoot, resolveSeeds);
+}
+
+/**
+ * Place sidecar provider state ahead of the retained hot suffix. Entries already
+ * present in the suffix keep their real position and identity; cloning them into
+ * the synthetic prefix would let the later copy overwrite the synthetic node in
+ * the id index and reconnect the walk into a cycle that hides earlier state.
+ */
+function buildDetachedProviderContextEntries(
+	resolvedProviderState: readonly SessionEntry[],
+	providerEntries: readonly SessionEntry[],
+): SessionEntry[] {
+	const projectedIds = new Set(providerEntries.map(entry => entry.id));
+	const providerStateEntries: SessionEntry[] = [];
+	let syntheticParentId: string | null = null;
+	for (const stateEntry of resolvedProviderState) {
+		if (projectedIds.has(stateEntry.id)) continue;
+		providerStateEntries.push({ ...stateEntry, parentId: syntheticParentId });
+		syntheticParentId = stateEntry.id;
+	}
+	const detachedEntries = [...providerStateEntries, ...providerEntries];
+	if (providerEntries[0] && syntheticParentId) {
+		// Re-parent only the projected entry, not its identity used for receipt validation.
+		detachedEntries[providerStateEntries.length] = { ...providerEntries[0], parentId: syntheticParentId };
+	}
+	return detachedEntries;
 }
 
 function projectSessionContext(
@@ -3763,6 +4002,8 @@ function projectSessionContext(
 				if (role === "default") hasExplicitDefaultModel = true;
 			}
 		} else if (entry.type === "configured_model_chain") {
+			const selectionThinkingLevel = configuredModelChainSelectionThinkingLevel(entry);
+			if (selectionThinkingLevel !== undefined) thinkingLevel = selectionThinkingLevel ?? "off";
 			const configuredChain = normalizeConfiguredModelChainEntry(entry);
 			if (configuredChain?.cleared) {
 				delete configuredModelChains[configuredChain.role];
@@ -4846,6 +5087,23 @@ export async function loadEntriesFromFile(
 	return entries;
 }
 
+interface PlainTranscriptBaseline {
+	readonly sessionFile: string;
+	readonly stat: SessionStorageStat;
+	readonly sha256?: string;
+}
+
+function clonePlainTranscriptBaseline(
+	baseline: PlainTranscriptBaseline | undefined,
+): PlainTranscriptBaseline | undefined {
+	if (!baseline) return undefined;
+	return {
+		sessionFile: baseline.sessionFile,
+		stat: { ...baseline.stat },
+		...(baseline.sha256 !== undefined ? { sha256: baseline.sha256 } : {}),
+	};
+}
+
 interface PlainTranscriptLoadIdentity {
 	readonly dev: bigint;
 	readonly ino: bigint;
@@ -5222,7 +5480,13 @@ function inspectTranscriptHeaderBounded(
 ):
 	| {
 			ok: true;
-			inspection: { cwd: string | undefined; sessionId: string; confined: boolean; header: Partial<SessionHeader> };
+			inspection: {
+				cwd: string | undefined;
+				sessionId: string;
+				confined: boolean;
+				header: Partial<SessionHeader>;
+				identity: TranscriptHeaderIdentity;
+			};
 	  }
 	| { ok: false; error: ResumeTailError } {
 	const stable = (left: SessionStorageStat, right: SessionStorageStat) =>
@@ -5258,6 +5522,17 @@ function inspectTranscriptHeaderBounded(
 				cwd: typeof header.cwd === "string" ? header.cwd : undefined,
 				sessionId: header.id,
 				confined: isConfinedScope(header),
+				identity: {
+					canonicalPath,
+					sessionId: header.id,
+					dev: range.stat.dev,
+					ino: range.stat.ino,
+					nlink: range.stat.nlink,
+					size: range.stat.size,
+					mtimeMs: range.stat.mtimeMs,
+					mtimeNs: range.stat.mtimeNs,
+					ctimeNs: range.stat.ctimeNs,
+				},
 			},
 		};
 	} catch {
@@ -8075,6 +8350,238 @@ export function isProjectSessionTranscriptPath(projectGjcDir: string, filePath: 
 	return parent === "agent-session" || segments.includes("sessions");
 }
 
+export type DeleteSessionTranscriptCleanupPhase =
+	| "artifacts"
+	| "transcript"
+	| "task_artifact_owner"
+	| "managed"
+	| "derived";
+
+export type DeleteSessionTranscriptResult =
+	| { readonly kind: "deleted"; readonly transcriptCommitted: true }
+	| { readonly kind: "absent"; readonly transcriptCommitted: false }
+	| {
+			readonly kind: "cleanup_pending";
+			readonly transcriptCommitted: boolean;
+			readonly phase: DeleteSessionTranscriptCleanupPhase;
+			readonly error: Error;
+			readonly managedDelete?: ManagedDeleteCandidateResult;
+	  };
+
+function validateTranscriptDeleteIdentity(identity: TranscriptDeleteIdentity): void {
+	if (
+		(identity.artifacts !== null &&
+			(typeof identity.artifacts !== "string" || !/^[0-9a-f]{64}$/.test(identity.artifacts))) ||
+		typeof identity.dev !== "bigint" ||
+		typeof identity.ino !== "bigint" ||
+		typeof identity.mtimeNs !== "bigint" ||
+		!Number.isSafeInteger(identity.size) ||
+		identity.size < 0 ||
+		typeof identity.sha256 !== "string" ||
+		!/^[0-9a-f]{64}$/.test(identity.sha256) ||
+		(identity.nlink !== undefined && (typeof identity.nlink !== "bigint" || identity.nlink !== 1n))
+	)
+		throw new SessionDeleteVerificationError("identity", "Expected transcript identity is invalid");
+}
+
+/** Resolve directory aliases but never follow a symlinked transcript leaf. */
+function canonicalTranscriptPathForDelete(sessionPath: string): string {
+	const resolved = path.resolve(sessionPath);
+	return path.join(canonicalizeThroughExistingAncestor(path.dirname(resolved)), path.basename(resolved));
+}
+
+/** Compare resolved transcript spellings, folding only where Windows aliases case. */
+function sameResolvedTranscriptPath(left: string, right: string): boolean {
+	const resolvedLeft = path.resolve(left);
+	const resolvedRight = path.resolve(right);
+	if (resolvedLeft === resolvedRight) return true;
+	return process.platform === "win32" && resolvedLeft.toLowerCase() === resolvedRight.toLowerCase();
+}
+
+/**
+ * Map the verified existing transcript leaf to its on-disk directory-entry spelling.
+ * A case-insensitive alias resolves through the filesystem lookup, but a managed listing
+ * keeps the `readdir` spelling; comparing the requested alias to that listing requires the
+ * actual entry name. Never follow a symlinked leaf or a multi-link file.
+ */
+function resolveVerifiedTranscriptLeafSpelling(transcriptPath: string): string {
+	const parent = path.dirname(transcriptPath);
+	const base = path.basename(transcriptPath);
+	let leaf: fs.BigIntStats;
+	try {
+		leaf = fs.lstatSync(transcriptPath, { bigint: true });
+	} catch {
+		return transcriptPath;
+	}
+	if (!leaf.isFile() || leaf.isSymbolicLink() || leaf.nlink !== 1n) return transcriptPath;
+	let names: string[];
+	try {
+		names = fs.readdirSync(parent);
+	} catch {
+		return transcriptPath;
+	}
+	if (names.includes(base)) return transcriptPath;
+	const folded = base.toLowerCase();
+	const caseMatches = names.filter(name => name.toLowerCase() === folded);
+	const matches = (candidate: string): boolean => {
+		try {
+			const stat = fs.lstatSync(candidate, { bigint: true });
+			return (
+				stat.isFile() &&
+				!stat.isSymbolicLink() &&
+				stat.dev === leaf.dev &&
+				stat.ino === leaf.ino &&
+				stat.size === leaf.size &&
+				stat.mtimeNs === leaf.mtimeNs
+			);
+		} catch {
+			return false;
+		}
+	};
+	for (const name of caseMatches) {
+		const candidate = path.join(parent, name);
+		if (matches(candidate)) return candidate;
+	}
+	for (const name of names) {
+		const candidate = path.join(parent, name);
+		if (matches(candidate)) return candidate;
+	}
+	return transcriptPath;
+}
+
+/**
+ * The default global sessions root is `HOME/.gjc/agent/sessions`; when cwd is HOME the project
+ * classifier sees its `sessions` segment. Exemption only skips the path-only rejection: scope
+ * resolution, listing, id, and identity checks still have to validate the candidate.
+ */
+function isConfiguredOrDefaultManagedSessionsRoot(
+	canonicalSessionPath: string,
+	canonicalProjectGjcDir: string,
+): boolean {
+	const roots = [
+		path.join(canonicalProjectGjcDir, "agent", "sessions"),
+		canonicalizeThroughExistingAncestor(path.resolve(getSessionsDir())),
+	];
+	return roots.some(root => pathIsWithin(root, canonicalSessionPath));
+}
+
+function projectSessionRootForTranscript(sessionPath: string, headerCwd: string): string | undefined {
+	const canonicalSessionPath = canonicalTranscriptPathForDelete(sessionPath);
+	const projectGjcDir = canonicalizeThroughExistingAncestor(
+		path.join(canonicalizeThroughExistingAncestor(path.resolve(headerCwd)), ".gjc"),
+	);
+	if (!isProjectSessionTranscriptPath(projectGjcDir, canonicalSessionPath)) return undefined;
+	if (isConfiguredOrDefaultManagedSessionsRoot(canonicalSessionPath, projectGjcDir)) return undefined;
+	return projectGjcDir;
+}
+
+function sameTranscriptIdentity(
+	observed: { dev: bigint; ino: bigint; size: number; mtimeNs: bigint; nlink?: bigint },
+	expected: SessionStorageFileIdentity,
+): boolean {
+	return (
+		observed.dev === expected.dev &&
+		observed.ino === expected.ino &&
+		observed.size === expected.size &&
+		observed.mtimeNs === expected.mtimeNs &&
+		(observed.nlink === undefined || observed.nlink === 1n) &&
+		(expected.nlink === undefined || observed.nlink === expected.nlink)
+	);
+}
+
+type VerifiedTranscriptInspection =
+	| { readonly absent: true }
+	| {
+			readonly absent: false;
+			readonly sessionId: string;
+			readonly headerCwd: string;
+			readonly identity: SessionStorageFileIdentity;
+	  };
+
+function inspectTranscriptForDelete(
+	transcriptPath: string,
+	expected: { readonly sessionId: string; readonly identity: SessionStorageFileIdentity },
+): VerifiedTranscriptInspection {
+	let stat: fs.BigIntStats;
+	try {
+		stat = fs.lstatSync(transcriptPath, { bigint: true });
+	} catch (error) {
+		if (isEnoent(error)) return { absent: true };
+		throw new SessionDeleteVerificationError("stat", "Transcript could not be inspected", { cause: toError(error) });
+	}
+	if (stat.isSymbolicLink() || !stat.isFile())
+		throw new SessionDeleteVerificationError("symlink", "Transcript path is not a regular file");
+	if (stat.nlink !== 1n)
+		throw new SessionDeleteVerificationError(
+			"identity",
+			"Single-link transcript authority is required for exact deletion",
+		);
+	let snapshot: ManagedFileSnapshot;
+	try {
+		snapshot = inspectManagedFileNoFollow(transcriptPath, BOUNDED_FIRST_OPEN_MAX_LINE_BYTES);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		if (code === "ELOOP" || code === "SYMLINK")
+			throw new SessionDeleteVerificationError("symlink", "Transcript path is a symlink", { cause: toError(error) });
+		if (isEnoent(error))
+			throw new SessionDeleteVerificationError("stat", "Transcript disappeared during verification", {
+				cause: toError(error),
+			});
+		throw new SessionDeleteVerificationError(
+			code === undefined ? "identity" : "stat",
+			code === undefined
+				? "Transcript identity changed during verification"
+				: "Transcript could not be opened or read",
+			{ cause: toError(error) },
+		);
+	}
+	const current = snapshot.identity;
+	if (
+		current.nlink !== 1n ||
+		!sameTranscriptIdentity(current, expected.identity) ||
+		current.sha256 !== expected.identity.sha256
+	)
+		throw new SessionDeleteVerificationError("identity", "Transcript identity does not match expected authorization");
+	const header = parseFirstJsonlLine(snapshot.bytes);
+	if (header?.type !== "session" || typeof header.id !== "string")
+		throw new SessionDeleteVerificationError("header", "Transcript header is not a valid session header");
+	if (header.id !== expected.sessionId)
+		throw new SessionDeleteVerificationError(
+			"identity",
+			"Transcript header id does not match expected authorization",
+		);
+	if (typeof header.cwd !== "string" || !path.isAbsolute(header.cwd))
+		throw new SessionDeleteVerificationError("cwd", "Transcript header is missing an absolute cwd");
+	return {
+		absent: false,
+		sessionId: header.id,
+		headerCwd: header.cwd,
+		identity: { ...expected.identity, nlink: current.nlink },
+	};
+}
+
+function mapVerifiedManagedDeleteOutcome(result: ManagedDeleteCandidateResult): DeleteSessionTranscriptResult {
+	if (result.kind === "deleted" || result.kind === "already_deleted")
+		return { kind: "deleted", transcriptCommitted: true };
+	if (result.kind === "cleanup_pending")
+		return {
+			kind: "cleanup_pending",
+			transcriptCommitted: result.transcriptUnlinked,
+			phase: result.phase,
+			error: new SessionDeleteVerificationError(
+				result.phase === "artifacts" ? "artifacts" : "identity",
+				`Managed session cleanup pending: ${result.message}`,
+			),
+			managedDelete: result,
+		};
+	if (result.code === "migration_busy") throw new SessionMigrationBusyError();
+	if (result.code === "source_changed")
+		throw new SessionDeleteVerificationError("identity", "Managed candidate changed before deletion");
+	if (result.code === "session_live")
+		throw new SessionDeleteVerificationError("identity", "A live session manager in this process holds this session");
+	throw new Error(`Could not delete managed session: ${result.message}`);
+}
+
 export function readAuthorizedProjectSessionTranscript(
 	projectGjcDir: string,
 	filePath: string,
@@ -8757,6 +9264,7 @@ interface SessionManagerStateSnapshot {
 	plainDiskFullRepairExpected:
 		| { readonly sessionFile: string; readonly stat: SessionStorageStat | undefined; readonly sha256?: string }
 		| undefined;
+	plainKnownTranscriptStat: PlainTranscriptBaseline | undefined;
 	fileEntries: readonly FileEntry[];
 	materializedFileEntries: readonly FileEntry[];
 	adoptedArtifactManager: ArtifactManager | null;
@@ -8780,6 +9288,8 @@ export class SessionTitlePersistenceStaleError extends Error {
 /** Test-only cache retention and transition seams; these are intentionally not user settings. */
 export const SessionManagerTestHooks: {
 	materializedCacheMaxBytesOverride?: number;
+	/** Exercise the Windows no-detach selection path on other native test hosts. */
+	forceColdSelectionAppend?: boolean;
 	beforeResidentTransitionIndexBuild?: () => void;
 	beforeEntryResidentPreparation?: () => void;
 	afterForkSnapshot?: () => void | Promise<void>;
@@ -8790,6 +9300,7 @@ export const SessionManagerTestHooks: {
 	beforePersistPatchFence?: (attempt: number) => void;
 	beforeTitlePatchPersistence?: () => Promise<void>;
 	beforeTitleRewriteFence?: () => Promise<void>;
+	beforeRewriteFence?: () => Promise<void>;
 	beforeLivePickerStarFence?: () => void;
 	beforeStrictMissingCheck?: (filePath: string, storage: SessionStorage) => void;
 	beforeManagedResumeAcceptance?: (filePath: string, storage: SessionStorage) => void;
@@ -9152,6 +9663,7 @@ export class SessionManager {
 	#readOnlyResume = false;
 	/** Launch root a confined resume must match; set only while opening a resumed transcript. */
 	#expectedConfinedRoot: string | undefined;
+	#expectedOpenTranscript: ExpectedTranscriptOpen | undefined;
 	/**
 	 * Set only by {@link SessionManager.openReadOnlySnapshot}. Refused with `read_only_snapshot`: every
 	 * method behind {@link #assertRecoveryHydrationWritable}, non-`"off"` session-memory modes, and the
@@ -9180,9 +9692,8 @@ export class SessionManager {
 	 * after its last read or successful own write. Repair from resident entries may only proceed
 	 * while the transcript is still this file (or this file plus this manager's own failed write).
 	 */
-	#plainKnownTranscriptStat:
-		| { readonly sessionFile: string; readonly stat: SessionStorageStat; readonly sha256?: string }
-		| undefined;
+	#plainKnownTranscriptStat: PlainTranscriptBaseline | undefined;
+	#preparedPlainBaselines = new WeakMap<PreparedNewSessionState, PlainTranscriptBaseline>();
 	/** A plain transcript full-disk failure still owes a validated repair rewrite. */
 	#plainDiskFullRepairPending = false;
 	/** Disk-full errors already warned for this operation; nested writer/catch paths reuse one error. */
@@ -9210,6 +9721,8 @@ export class SessionManager {
 	#persistWriter: NdjsonFileWriter | undefined;
 	#persistWriterPath: string | undefined;
 	#persistChain: Promise<void> = Promise.resolve();
+	/** A failed cold recovery may not hydrate or rewrite the changed transcript until explicit recovery. */
+	#coldRecoveryHydrationBlocked = false;
 	/** First latched persistence error, or an uncertainty-only record when no error latched. */
 	#persistFailure: { error: Error | undefined; handedOff: boolean } | undefined;
 	get #persistError(): Error | undefined {
@@ -9579,6 +10092,33 @@ export class SessionManager {
 			}
 		}
 		// Note: call _initSession() or _initSessionFile() after construction
+		if (persist) SessionManager.#registerLiveManager(this);
+	}
+
+	#liveManagerReleased = false;
+	#liveOwner: ManagedSessionLiveOwner | undefined;
+
+	static #registerLiveManager(manager: SessionManager): void {
+		const owner: ManagedSessionLiveOwner = {
+			isActive: () => !manager.#liveManagerReleased && !manager.#readOnlySnapshot && manager.persist,
+			owns: (sessionId, transcriptPath) =>
+				manager.#sessionId === sessionId ||
+				manager.#ownershipClaims.has(sessionId) ||
+				(manager.#sessionFile !== undefined && sameResolvedTranscriptPath(manager.#sessionFile, transcriptPath)),
+		};
+		manager.#liveOwner = owner;
+		registerManagedSessionLiveOwner(owner);
+	}
+
+	static #unregisterLiveManager(manager: SessionManager): void {
+		if (!manager.#liveOwner) return;
+		unregisterManagedSessionLiveOwner(manager.#liveOwner);
+		manager.#liveOwner = undefined;
+	}
+
+	/** Same-process write owners share the claim; a delete must refuse them rather than race their rewrite. */
+	static #hasLiveTranscriptOwner(sessionId: string, transcriptPath: string): boolean {
+		return hasLiveManagedTranscriptOwner(sessionId, transcriptPath);
 	}
 
 	#residentBlobStores(): ResidentBlobStores {
@@ -10092,6 +10632,7 @@ export class SessionManager {
 						: {}),
 				}
 			: undefined;
+		snapshot.plainKnownTranscriptStat = clonePlainTranscriptBaseline(snapshot.plainKnownTranscriptStat);
 		const explicitPersistIdentity =
 			this.destination.kind === "explicit" &&
 			this.#storage instanceof FileSessionStorage &&
@@ -10122,6 +10663,7 @@ export class SessionManager {
 				managedPersistExpectedIdentity: snapshot.managedPersistExpectedIdentity
 					? Object.freeze({ ...snapshot.managedPersistExpectedIdentity })
 					: undefined,
+				plainKnownTranscriptStat: clonePlainTranscriptBaseline(snapshot.plainKnownTranscriptStat),
 				explicitPersistIdentity: explicitPersistIdentity
 					? Object.freeze({ ...explicitPersistIdentity })
 					: undefined,
@@ -10197,6 +10739,7 @@ export class SessionManager {
 			snapshot.needsFullRewriteOnNextPersist !== issued.needsFullRewriteOnNextPersist ||
 			snapshot.plainDiskFullRepairPending !== issued.plainDiskFullRepairPending ||
 			!util.isDeepStrictEqual(snapshot.plainDiskFullRepairExpected, issued.plainDiskFullRepairExpected) ||
+			!util.isDeepStrictEqual(snapshot.plainKnownTranscriptStat, issued.plainKnownTranscriptStat) ||
 			!util.isDeepStrictEqual(snapshot.managedPersistExpectedIdentity, issued.managedPersistExpectedIdentity) ||
 			!util.isDeepStrictEqual(snapshot.fileEntries, issued.fileEntries) ||
 			!util.isDeepStrictEqual(snapshot.materializedFileEntries, issued.materializedFileEntries)
@@ -10250,6 +10793,7 @@ export class SessionManager {
 				migrationOnly: this.#needsFullRewriteOnNextPersist === "migration",
 				plainDiskFullRepairPending: this.#plainDiskFullRepairPending,
 				plainDiskFullRepairExpected: this.#diskFullRepairExpected,
+				plainKnownTranscriptStat: this.#plainKnownTranscriptStat,
 				managedPersistExpectedIdentity: this.#managedPersistExpectedIdentity,
 				fileEntries: [],
 				materializedFileEntries: [],
@@ -10300,6 +10844,7 @@ export class SessionManager {
 		candidate.#memoryGuardCheckpointBlobs = this.#memoryGuardCheckpointBlobs;
 		let installed = false;
 		const disposeCandidate = (): void => {
+			SessionManager.#unregisterLiveManager(candidate);
 			const residentStore = candidate.#residentTextBlobStore;
 			candidate.#residentTextBlobStore = new MemoryBlobStore();
 			candidate.#disposeResidentTextStore(residentStore);
@@ -10391,6 +10936,7 @@ export class SessionManager {
 							: {}),
 					}
 				: undefined;
+			this.#plainKnownTranscriptStat = clonePlainTranscriptBaseline(issued.plainKnownTranscriptStat);
 			this.#sessionMemoryMode = candidate.#sessionMemoryMode;
 			this.#sessionMemoryAutoDisabledReason = candidate.#sessionMemoryAutoDisabledReason;
 			this.#titleHistoryPolicyTrusted = issued.titleHistoryPolicyTrusted;
@@ -10436,8 +10982,11 @@ export class SessionManager {
 			if (!installed) managedTransition?.rollback();
 			throw error;
 		} finally {
-			managedTransition?.dispose();
-			disposeCandidate();
+			try {
+				managedTransition?.dispose();
+			} finally {
+				disposeCandidate();
+			}
 		}
 	}
 	captureState(): SessionManagerStateSnapshot {
@@ -10461,6 +11010,7 @@ export class SessionManager {
 			migrationOnly: this.#needsFullRewriteOnNextPersist === "migration",
 			plainDiskFullRepairPending: this.#plainDiskFullRepairPending,
 			plainDiskFullRepairExpected: this.#diskFullRepairExpected,
+			plainKnownTranscriptStat: this.#plainKnownTranscriptStat,
 			managedPersistExpectedIdentity: this.#managedPersistExpectedIdentity,
 			fileEntries: this.#fileEntries.map(entry => (entry.type === "session" ? { ...entry } : entry)),
 			// Rollback snapshots must own resident data before another session reset disposes
@@ -10542,6 +11092,7 @@ export class SessionManager {
 							: {}),
 					}
 				: undefined;
+			this.#plainKnownTranscriptStat = clonePlainTranscriptBaseline(issued.plainKnownTranscriptStat);
 			this.#managedPersistExpectedIdentity = restoredIdentity;
 			this.#artifactManager = null;
 			this.#artifactManagerSessionFile = null;
@@ -10797,6 +11348,7 @@ export class SessionManager {
 			const header = JSON.parse(Buffer.from(headerWindow.subarray(0, headerEnd)).toString("utf8")) as SessionHeader;
 			if (header.type !== "session" || !isCurrentSessionHeaderVersion(header)) return false;
 			if (expectedSessionId !== undefined && header.id !== expectedSessionId) return false;
+			this.#assertExpectedOpenTranscriptHeader(header, descriptor);
 			this.#adoptCommittedDictionary(commit.dictionary, header.id);
 			this.#adoptCommittedParentArtifact(commit.parentIndex);
 			const hotEntries: SessionEntry[] = [];
@@ -11012,6 +11564,7 @@ export class SessionManager {
 			const discovery = this.#scanBoundedTranscriptForFirstOpen(sessionFile, before, expectedSessionId);
 			recordFirstOpenPhase(telemetry, "semanticScan", semanticStarted);
 			if (!discovery) return false;
+			this.#assertExpectedOpenTranscriptHeader(discovery.header, before);
 			// The semantic pass's fixed duplicate table is no longer needed. Collect it
 			// before allocating publication buffers for ordinary-size transcripts; the
 			// one-GiB fork lane skips this pause to preserve its latency gate.
@@ -11765,6 +12318,7 @@ export class SessionManager {
 		let strictManagedFallbackMigrationApplied = false;
 		let inspectedDigest = strictResume?.inspection.identity.sha256;
 		const resolvedSessionFile = this.#storage instanceof FileSessionStorage ? path.resolve(sessionFile) : sessionFile;
+		this.#assertExpectedOpenTranscriptFile(resolvedSessionFile);
 		if (this.#expectedConfinedRoot !== undefined) {
 			const inspectedHeader = inspectTranscriptHeaderBounded(
 				resolvedSessionFile,
@@ -11809,6 +12363,7 @@ export class SessionManager {
 			if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(this.#sessionId);
 			if (!stagedRollbackCandidate) this.#writeTerminalBreadcrumb(resolvedSessionFile);
 			revalidateStrictResume();
+			this.#expectedOpenTranscript = undefined;
 			return;
 		}
 
@@ -11824,6 +12379,7 @@ export class SessionManager {
 			}
 			if (!stagedRollbackCandidate) this.#writeTerminalBreadcrumb(resolvedSessionFile);
 			revalidateStrictResume();
+			this.#expectedOpenTranscript = undefined;
 			return;
 		}
 		revalidateStrictResume();
@@ -11835,6 +12391,7 @@ export class SessionManager {
 		if (initializeMissing && transcriptMissing) {
 			if (stagedRollbackCandidate) throw new Error("Could not open session: unstable");
 			await this.#initializeFreshTranscriptAt(resolvedSessionFile);
+			this.#expectedOpenTranscript = undefined;
 			return;
 		}
 		if (strictResume?.reuseEntries !== false) {
@@ -11869,6 +12426,7 @@ export class SessionManager {
 		}
 		revalidateStrictResume();
 		const header = entries.find(entry => entry.type === "session") as SessionHeader | undefined;
+		if (header) this.#assertExpectedOpenTranscriptHeader(header, loadedIdentity ?? undefined);
 		if (this.#expectedConfinedRoot !== undefined && header) {
 			const refusal = confinedTranscriptRootRefusal(
 				{ confined: isConfinedScope(header), cwd: header.cwd },
@@ -11880,6 +12438,7 @@ export class SessionManager {
 		if (entries.length === 0) {
 			if (stagedRollbackCandidate) throw new Error("Could not open session: unstable");
 			await this.#initializeFreshTranscriptAt(resolvedSessionFile);
+			this.#expectedOpenTranscript = undefined;
 			return;
 		}
 		const sessionId = header?.id ?? createSessionId();
@@ -11929,6 +12488,7 @@ export class SessionManager {
 			this.#sessionMemoryMode = "shadow";
 			this.#sessionMemoryAutoDisabledReason = "sidecar_reload_failures";
 		}
+		this.#expectedOpenTranscript = undefined;
 	}
 
 	/**
@@ -11996,6 +12556,7 @@ export class SessionManager {
 		// Strict inspection creates these entries solely for this hydration path. Adopt that
 		// final, validated representation instead of cloning the complete transcript again.
 		const header = entries[0] as SessionHeader;
+		this.#assertExpectedOpenTranscriptHeader(header, identity);
 		if (this.#expectedConfinedRoot !== undefined) {
 			const refusal = confinedTranscriptRootRefusal(
 				{ confined: isConfinedScope(header), cwd: header.cwd },
@@ -12037,6 +12598,24 @@ export class SessionManager {
 			plainTranscriptStatFromIdentity(identity),
 			identity.sha256,
 		);
+		this.#expectedOpenTranscript = undefined;
+	}
+
+	#assertExpectedOpenTranscriptFile(sessionFile: string): void {
+		const expected = this.#expectedOpenTranscript;
+		if (!expected) return;
+		const inspection = inspectTranscriptHeaderBounded(
+			sessionFile,
+			this.#storage,
+			BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES,
+			{ growing: true },
+		);
+		assertExpectedTranscriptInspection(expected, inspection);
+	}
+
+	#assertExpectedOpenTranscriptHeader(header: SessionHeader, identity?: TranscriptIdentityEvidence): void {
+		if (this.#expectedOpenTranscript)
+			assertExpectedTranscriptIdentity(this.#expectedOpenTranscript, header, identity);
 	}
 
 	/** Initialize with a new session (used by factory methods). */
@@ -12373,6 +12952,13 @@ export class SessionManager {
 				this.#titleHistoryPolicyTrusted = false;
 				this.#needsFullRewriteOnNextPersist = migrationApplied ? "migration" : false;
 				this.#managedPersistExpectedIdentity = expectedIdentity;
+				this.#plainKnownTranscriptStat = undefined;
+				if (candidateIdentity)
+					this.#rememberPlainTranscriptStat(
+						resolvedSessionFile,
+						plainTranscriptStatFromIdentity(candidateIdentity),
+						candidateIdentity.sha256,
+					);
 				this.#artifactManager = null;
 				this.#artifactManagerSessionFile = null;
 				this.#artifactLifecycle = Symbol("session-artifact-adoption");
@@ -12632,13 +13218,18 @@ export class SessionManager {
 			stage.persistenceTempPath = tempPath;
 			stage.persistenceWriter = writer;
 			try {
-				for (const entry of entries) await writer.write(entry);
+				const hash = crypto.createHash("sha256");
+				for (const entry of entries) {
+					hash.update(`${JSON.stringify(entry)}\n`);
+					await writer.write(entry);
+				}
 				await writer.flush();
 				await writer.fsync();
 				await writer.close();
 				stage.persistenceWriter = undefined;
 				await this.#replaceSessionFile(tempPath, stage.sessionFile);
 				stage.persistenceTempPath = undefined;
+				this.#recordPreparedPlainBaseline(stage, stage.sessionFile, hash.digest("hex"));
 			} catch (error) {
 				const cleanupError = await this.#cleanupPreparedNewSessionPersistence(stage);
 				if (cleanupError)
@@ -12714,6 +13305,44 @@ export class SessionManager {
 		return generateId(ids);
 	}
 
+	#writePreparedPlainTranscript(stage: PreparedNewSessionState, sessionFile: string, content: string): void {
+		this.#storage.writeTextSync(sessionFile, content);
+		this.#recordPreparedPlainBaseline(stage, sessionFile, crypto.createHash("sha256").update(content).digest("hex"));
+	}
+
+	// Keep the publication receipt private and separate from the still-active predecessor.
+	// A later commit must never adopt a peer's intervening write as its own baseline.
+	#recordPreparedPlainBaseline(stage: PreparedNewSessionState, sessionFile: string, sha256: string): void {
+		const baseline = this.#plainPublicationBaseline(sessionFile, sha256);
+		if (baseline) this.#preparedPlainBaselines.set(stage, baseline);
+	}
+
+	#plainPublicationBaseline(
+		sessionFile: string,
+		sha256: string,
+		issued?: SessionStorageFileIdentity,
+	): PlainTranscriptBaseline | undefined {
+		if (this.destination.kind === "managed" || !this.#storage.readRangeSync) return undefined;
+		try {
+			const stat = this.#bindPublishedPlainTranscript(sessionFile, sha256);
+			if (issued && !samePublishedTranscriptIdentity(issued, stat)) return undefined;
+			return { sessionFile: path.resolve(sessionFile), stat, sha256 };
+		} catch {
+			// Do not trigger pathname-based cleanup of an already published, possibly
+			// changed successor. Without a baseline preserved selection fails closed.
+			return undefined;
+		}
+	}
+
+	#plainForkBaseline(publication: ForkTranscriptPublication | undefined): PlainTranscriptBaseline | undefined {
+		if (!publication || publication.kind === "managed") return undefined;
+		return this.#plainPublicationBaseline(
+			publication.sessionFile,
+			publication.publishedSha256,
+			publication.kind === "explicit-file" ? publication.publishedIdentity : undefined,
+		);
+	}
+
 	/** Prepare a forked successor without publishing it through public manager state. @internal */
 	async prepareFork(): Promise<PreparedNewSession | undefined> {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
@@ -12769,7 +13398,7 @@ export class SessionManager {
 					Buffer.from(content, "utf8"),
 				);
 			} else {
-				this.#storage.writeTextSync(sessionFile, content);
+				this.#writePreparedPlainTranscript(stage, sessionFile, content);
 			}
 		} catch (error) {
 			try {
@@ -12858,7 +13487,7 @@ export class SessionManager {
 						Buffer.from(content, "utf8"),
 					);
 				} else {
-					this.#storage.writeTextSync(sessionFile, content);
+					this.#writePreparedPlainTranscript(stage, sessionFile, content);
 				}
 			}
 			return stage;
@@ -12939,6 +13568,7 @@ export class SessionManager {
 		this.#titleSource = stage.titleSource;
 		this.#titleHistoryPolicyTrusted = stage.titleHistoryPolicyTrusted;
 		this.#sessionFile = stage.sessionFile;
+		this.#plainKnownTranscriptStat = this.#preparedPlainBaselines.get(stage);
 		this.#flushed = stage.flushed;
 		this.#needsFullRewriteOnNextPersist = false;
 		this.#diskFullRepairExpected = undefined;
@@ -13341,6 +13971,7 @@ export class SessionManager {
 		this.#ensuredOnDisk = true;
 		this.#commitResidentTextStoreTransition(transition);
 		this.#adoptManagedPersistIdentity(newSessionFile);
+		this.#plainKnownTranscriptStat = this.#plainForkBaseline(forkTranscriptRecorder.current());
 		this.#noteCommittedIdentityChange(oldSessionId, oldSessionFile);
 		return { oldSessionFile, newSessionFile };
 	}
@@ -14778,6 +15409,12 @@ export class SessionManager {
 		return this.#persistFailure?.handedOff === true;
 	}
 
+	/** @internal Test seam: seed a handoff-only uncertainty record without latched error. */
+	noteUncertainTranscriptWriteForTests(): void {
+		if (!this.persist || !this.#sessionFile) return;
+		this.#noteUncertainTranscriptWrite();
+	}
+
 	/** Ownership loss remains observable even when an agent event listener aborts the turn. */
 	getAppendIdentityMismatch(): ManagedAppendIdentityMismatchError | undefined {
 		return this.#persistError instanceof ManagedAppendIdentityMismatchError ? this.#persistError : undefined;
@@ -14914,9 +15551,8 @@ export class SessionManager {
 	}
 	#recordPersistError(err: unknown, handedOff = true): Error {
 		const normalized = toError(err);
-		// Enforce's write gate refused the write before it wrote anything: not a persistence failure,
-		// so nothing latches and the next write is judged on its own.
-		if (isOwnershipWriteRefusal(normalized)) return normalized;
+		// Neither ownership nor deletion gate refusals wrote anything. The next write checks again.
+		if (isWriteGateRefusal(normalized)) return normalized;
 		// Neither contention nor pending cleanup of an unpublished copy changed the transcript.
 		if (isRetryableTranscriptRefusal(normalized)) return normalized;
 		// A managed full-disk append that left no validated predecessor identity cannot be
@@ -15917,22 +16553,29 @@ export class SessionManager {
 		});
 	}
 
-	/** Capture the current transcript descriptor after a rewrite and publish the commit. */
+	/**
+	 * Capture the current transcript descriptor after a rewrite and publish the commit.
+	 * The marker is disposable sidecar state: a descriptor read or publish failure must
+	 * never turn an already-confirmed transcript write into a failed mutation.
+	 */
 	#publishCommitMarkerFromCurrentTranscriptSync(sessionIdOverride?: string): boolean {
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile) return false;
-		const descriptor =
-			this.destination.kind === "managed"
-				? this.#managedTranscriptStore(sessionFile).descriptorExpected(path.basename(sessionFile))
-				: (() => {
-						try {
-							return this.#storage.statSync(sessionFile);
-						} catch {
-							return null;
-						}
-					})();
+		let descriptor: SessionStorageStat | null;
+		try {
+			descriptor =
+				this.destination.kind === "managed"
+					? this.#managedTranscriptStore(sessionFile).descriptorExpected(path.basename(sessionFile))
+					: this.#storage.statSync(sessionFile);
+		} catch {
+			return false;
+		}
 		if (!descriptor) return false;
-		return this.#publishSessionCommitMarkerSync(descriptor, sessionIdOverride);
+		try {
+			return this.#publishSessionCommitMarkerSync(descriptor, sessionIdOverride);
+		} catch {
+			return false;
+		}
 	}
 	// =========================================================================
 	// Cold-sidecar runtime (P2/P3/P4 primitives integration)
@@ -15941,6 +16584,7 @@ export class SessionManager {
 	/** Create (or reset) the sidecar runtime for the current lifecycle. */
 	#resetSidecarRuntime(ineligible = false, preserveLegacySidecars = false): SessionMemorySidecarRuntime {
 		this.#sidecarBranchActivationDirty = false;
+		this.#coldRecoveryHydrationBlocked = false;
 		// A bounded snapshot never deletes beside the source.
 		if (
 			!preserveLegacySidecars &&
@@ -16147,16 +16791,10 @@ export class SessionManager {
 		let sidecarContext: SessionContext | undefined;
 		if (resolvedProviderState) {
 			const providerEntries = this.#getActivePathEntriesForProviderContext(undefined, true).map(cloneSessionEntry);
-			const providerStateEntries = resolvedProviderState.map(cloneSessionEntry);
-			let syntheticParentId: string | null = null;
-			for (const entry of providerStateEntries) {
-				entry.parentId = syntheticParentId;
-				syntheticParentId = entry.id;
-			}
-			const detachedEntries = [...providerStateEntries, ...providerEntries];
-			if (providerEntries[0] && syntheticParentId) {
-				detachedEntries[providerStateEntries.length] = { ...providerEntries[0], parentId: syntheticParentId };
-			}
+			const detachedEntries = buildDetachedProviderContextEntries(
+				resolvedProviderState.map(cloneSessionEntry),
+				providerEntries,
+			);
 			sidecarContext = projectSessionContext(
 				detachedEntries,
 				this.#leafId,
@@ -18386,6 +19024,7 @@ export class SessionManager {
 	}
 
 	#hydrateAuthoritativeTranscriptSync(runtime: SessionMemorySidecarRuntime): void {
+		this.#assertColdRecoveryHydrationAllowed();
 		const leafId = this.#leafId;
 		if (!this.#sessionFile) throw new Error("cold_transcript_unavailable");
 		const transcriptSize = this.#storage.statSync(this.#sessionFile).size;
@@ -18396,10 +19035,37 @@ export class SessionManager {
 				? (() => {
 						const snapshot = this.#managedTranscriptStore().readExpected(path.basename(this.#sessionFile!));
 						if (!snapshot) throw new Error("cold_transcript_unavailable");
+						if (runtime.pendingRepair) {
+							const expected = this.#managedPersistExpectedIdentity;
+							const { predecessor } = runtime.pendingRepair;
+							if (
+								!expected ||
+								!sameManagedTranscript(snapshot.identity, expected) ||
+								!predecessor?.sha256 ||
+								predecessor.size > snapshot.bytes.length ||
+								crypto
+									.createHash("sha256")
+									.update(snapshot.bytes.subarray(0, predecessor.size))
+									.digest("hex") !== predecessor.sha256
+							)
+								throw new ManagedAppendIdentityMismatchError(path.basename(this.#sessionFile!));
+							// Replay the attempted line from memory, even if all its bytes reached disk.
+							return snapshot.bytes.toString("utf8", 0, predecessor.size);
+						}
 						return Buffer.from(snapshot.bytes).toString("utf8");
 					})()
 				: this.#storage.readTextSync(this.#sessionFile);
 		const entries = parseSessionEntries(transcriptText);
+		if (runtime.pendingRepair) {
+			const { entryId } = runtime.pendingRepair;
+			const start = this.#fileEntries.findIndex(entry => entry.type !== "session" && entry.id === entryId);
+			if (start < 0) throw new Error("cold_repair_entry_unavailable");
+			const pending = materializeResidentEntriesForPersistenceSync(
+				this.#fileEntries.slice(start),
+				this.#residentBlobStores(),
+			);
+			for (const entry of pending) entries.push(entry);
+		}
 		const header = entries[0];
 		if (header?.type !== "session" || !isCurrentSessionHeaderVersion(header)) {
 			throw new Error("cold_transcript_header_invalid");
@@ -18434,12 +19100,13 @@ export class SessionManager {
 
 	/** Rehydrate the full hot view (for persistence/materialization paths). */
 	#ensureFullHotView(): void {
+		this.#assertColdRecoveryHydrationAllowed();
 		const runtime = this.#sidecarRuntime;
 		if (!runtime?.enabled) return;
 		const leafId = this.#leafId;
 		if (this.#sessionFile && this.#storage.statSync(this.#sessionFile).size > eagerHydrationMaxBytes())
 			throw new Error("cold_sidecar_rebuild_required_for_bounded_transcript");
-		if (!this.#validateColdBase(runtime.base) || !this.#coldTailMatchesDisk()) {
+		if (runtime.pendingRepair || !this.#validateColdBase(runtime.base) || !this.#coldTailMatchesDisk()) {
 			this.#hydrateAuthoritativeTranscriptSync(runtime);
 			return;
 		}
@@ -19142,7 +19809,11 @@ export class SessionManager {
 		}
 	}
 
-	#writeEntriesAtomicallySync(entries: FileEntry[], write?: TranscriptWriteAttempt): void {
+	#writeEntriesAtomicallySync(
+		entries: FileEntry[],
+		write?: TranscriptWriteAttempt,
+		purpose: "rewrite" | "model_selection" = "rewrite",
+	): void {
 		// A deferred publication only authorizes an append, never replacement or missing-file repair.
 		if (this.#stagedPublication?.committed && this.#stagedPublication.deferArtifactFinalize)
 			throw new Error("staged_session_write_refused");
@@ -19154,6 +19825,7 @@ export class SessionManager {
 		this.#ensureFullHotView();
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile) return;
+		if (this.destination.kind === "managed") checkManagedWriteBarrier(sessionFile);
 		this.#ownershipClaims.checkWrite("rewrite");
 		this.#withSessionPersistenceFenceSync(() => {
 			if (this.destination.kind === "managed") {
@@ -19207,19 +19879,37 @@ export class SessionManager {
 					if (write && isPreMutationReplacementRefusal(err)) write.handedOff = false;
 					throw err;
 				}
-				const descriptor = store.descriptorExpected(relativePath);
-				if (!descriptor) throw new Error("managed_replace_identity_unavailable");
-				// A staged rewrite must still name the native successor, even when a
-				// concurrent replacement installed identical bytes.
-				const written = this.#captureManagedPersistIdentity(sessionFile);
-				if (
-					(staged && (terminal?.nlink !== 1n || !sameSessionStorageStat(written, terminal))) ||
-					written.size !== bytes.byteLength ||
-					written.sha256 !== crypto.createHash("sha256").update(bytes).digest("hex")
-				)
-					// Replacement succeeded. Keep the stale fence but never invite a second append.
-					throw new PublishedIdentityConflict(relativePath);
+				let written: ManagedFileIdentity;
+				try {
+					const descriptor = store.descriptorExpected(relativePath);
+					if (!descriptor) throw new Error("managed_replace_identity_unavailable");
+					// A staged rewrite must still name the native successor, even when a
+					// concurrent replacement installed identical bytes.
+					written = this.#captureManagedPersistIdentity(sessionFile);
+					if (
+						(staged && (terminal?.nlink !== 1n || !sameSessionStorageStat(written, terminal))) ||
+						written.size !== bytes.byteLength ||
+						written.sha256 !== crypto.createHash("sha256").update(bytes).digest("hex")
+					) {
+						// Replacement succeeded. Keep the stale fence but never invite a second append.
+						if (purpose !== "model_selection") throw new PublishedIdentityConflict(relativePath);
+						throw new ManagedAppendIdentityMismatchError(relativePath);
+					}
+				} catch (error) {
+					// Only model promotion needs the committed marker for its recovery protocol.
+					// Ordinary rewrites preserve the manager's typed ownership-loss diagnostic.
+					if (purpose !== "model_selection" || error instanceof ManagedCommittedMutationError) throw error;
+					throw new ManagedCommittedMutationError("replace", error);
+				}
 				this.#managedPersistExpectedIdentity = written;
+				this.#managedRangeExpectedDescriptor = {
+					dev: written.dev,
+					ino: written.ino,
+					nlink: written.nlink,
+					size: written.size,
+					mtimeNs: written.mtimeNs,
+					ctimeNs: written.ctimeNs,
+				};
 				this.#publishCommitMarkerFromCurrentTranscriptSync();
 				return;
 			}
@@ -19524,6 +20214,7 @@ export class SessionManager {
 						prepareEntryForPersistence(entry, this.#blobStore),
 					),
 				);
+				if (SessionManagerTestHooks.beforeRewriteFence) await SessionManagerTestHooks.beforeRewriteFence();
 				if (options?.check) await SessionManagerTestHooks.beforeTitleRewriteFence?.();
 				written = this.#withSessionPersistenceFenceSync(() => {
 					options?.check?.();
@@ -19588,30 +20279,95 @@ export class SessionManager {
 		return this.persist;
 	}
 
+	#transcriptTextSha256(sessionFile: string): string {
+		return crypto.createHash("sha256").update(this.#storage.readTextSync(sessionFile), "utf8").digest("hex");
+	}
+
 	async stageDefaultModelSelection(
 		model: string,
 		thinkingLevel: string | undefined,
 		options?: DefaultModelSelectionEntriesOptions,
 	): Promise<DefaultModelSelectionStage> {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
+		// A rewrite can temporarily hydrate the cold view. Drain it before deciding
+		// how to stage: a published exact replacement that fails directory sync
+		// does not advance resident revisions, so its predecessor token could survive.
+		const persistenceBarrier = this.persist && this.destination.kind !== "managed" ? this.#persistChain : undefined;
+		if (persistenceBarrier) {
+			// Rewrites may rebuild resident revisions, but must not retarget the selection.
+			const identity = this.getSessionIdentityGeneration();
+			const branch = this.getBranchGeneration();
+			const leaf = this.#leafId;
+			await persistenceBarrier;
+			if (
+				identity !== this.getSessionIdentityGeneration() ||
+				branch !== this.getBranchGeneration() ||
+				leaf !== this.#leafId
+			)
+				throw new Error("Default model selection target changed before staging");
+			if (this.#persistError) throw this.#persistError;
+		}
+		this.#assertColdRecoveryHydrationAllowed();
 		const sessionFile = this.#sessionFile;
 		// Do not create a replacement temporary file for a stage that cannot be promoted.
 		const publicationSettled = this.#publicationSettled();
 		const persistsToExistingFile =
 			publicationSettled && this.persist && sessionFile !== undefined && this.#storage.existsSync(sessionFile);
+		const cold = this.#coldSidecarActive();
+		if (persistsToExistingFile && cold && this.#managedSelectionAppendNeedsRepair())
+			throw new Error("Managed model selection requires transcript repair");
 		const managedAppendExpectation =
-			persistsToExistingFile && this.#coldSidecarActive() && this.destination.kind === "managed"
+			persistsToExistingFile && cold && this.destination.kind === "managed"
 				? this.#managedTranscriptStore(sessionFile).captureBoundedAppendExpectation(path.basename(sessionFile))
 				: undefined;
+		const preservedExplicit =
+			options?.preserveGlobalProfile === true && this.destination.kind !== "managed" && this.persist;
+		// Plain rename can clobber a peer append. Use conditional replacement except on
+		// Windows, where replacement would temporarily detach the canonical name.
+		const requireAppend =
+			(process.platform === "win32" && !(this.#storage instanceof MemorySessionStorage)) ||
+			SessionManagerTestHooks.forceColdSelectionAppend === true;
+		const appendExplicit =
+			preservedExplicit &&
+			persistsToExistingFile &&
+			requireAppend &&
+			this.#storage instanceof FileSessionStorage &&
+			Object.getPrototypeOf(this.#storage) === FileSessionStorage.prototype &&
+			!Object.hasOwn(this.#storage, "openWriter") &&
+			typeof this.#storage.acquireExclusiveLockSync === "function";
+		const preservedExact = preservedExplicit && persistsToExistingFile && !appendExplicit;
+		if (preservedExplicit && this.#ensuredOnDisk && !persistsToExistingFile)
+			throw new Error("Preserved selection transcript is unavailable");
+		if (
+			preservedExplicit &&
+			persistsToExistingFile &&
+			(this.#needsFullRewriteOnNextPersist ||
+				(cold && this.#sidecarBranchActivationDirty) ||
+				!this.#storage.readRangeSync ||
+				(preservedExact &&
+					(requireAppend || !this.#storage.replaceExactSync || (cold && !this.#storage.openStagedWriter))))
+		)
+			throw new Error("Safe preserved model selection publication is unavailable");
 		const boundedExplicit =
 			this.destination.kind !== "managed" &&
 			typeof this.#storage.openStagedWriter === "function" &&
-			typeof this.#storage.readRangeSync === "function";
+			typeof this.#storage.readRangeSync === "function" &&
+			typeof this.#storage.replaceExactSync === "function";
 		const boundedCold =
 			persistsToExistingFile &&
 			this.#coldSidecarActive() &&
 			!this.#sidecarBranchActivationDirty &&
-			(boundedExplicit || managedAppendExpectation !== undefined);
+			(appendExplicit || boundedExplicit || managedAppendExpectation !== undefined);
+		// Without exact replacement the full stage is published by a plain rename. Hash the
+		// source before hydrating it, so promotion can refuse a transcript that changed since.
+		const renamedSourceSha256 =
+			persistsToExistingFile &&
+			this.#coldSidecarActive() &&
+			this.destination.kind !== "managed" &&
+			!appendExplicit &&
+			typeof this.#storage.replaceExactSync !== "function"
+				? this.#transcriptTextSha256(sessionFile)
+				: undefined;
 		if (!boundedCold) this.#ensureFullHotView();
 		const entryRevision = this.#entryRevision;
 		const leafRevision = this.#leafRevision;
@@ -19642,6 +20398,27 @@ export class SessionManager {
 			entries.push(temporaryEntry);
 			parentId = temporaryEntry.id;
 		}
+		if (options?.configuredDefaultChain) {
+			const chainEntry: ConfiguredModelChainEntry = {
+				type: "configured_model_chain",
+				id: generateId(entryIds),
+				parentId,
+				timestamp: new Date().toISOString(),
+				role: "default",
+				entries: [...options.configuredDefaultChain],
+				origin: "model_selection",
+				...(options.configuredDefaultChainIdentity ? { identity: options.configuredDefaultChainIdentity } : {}),
+				...(options.preserveGlobalProfile === true && options.configuredDefaultChain.length > 0
+					? { preserveGlobalProfile: true }
+					: {}),
+				explicitHead: true,
+				cleared: options.configuredDefaultChain.length === 0,
+				...(thinkingLevel !== undefined ? { selectionThinkingLevel: thinkingLevel } : {}),
+			};
+			entryIds.set(chainEntry.id, chainEntry);
+			entries.push(chainEntry);
+			parentId = chainEntry.id;
+		}
 		if (options?.appendThinkingLevel) {
 			const thinkingEntry: ThinkingLevelChangeEntry = {
 				type: "thinking_level_change",
@@ -19654,22 +20431,6 @@ export class SessionManager {
 			entryIds.set(thinkingEntry.id, thinkingEntry);
 			entries.push(thinkingEntry);
 			parentId = thinkingEntry.id;
-		}
-		if (options?.configuredDefaultChain) {
-			const chainEntry: ConfiguredModelChainEntry = {
-				type: "configured_model_chain",
-				id: generateId(entryIds),
-				parentId,
-				timestamp: new Date().toISOString(),
-				role: "default",
-				entries: [...options.configuredDefaultChain],
-				origin: "model_selection",
-				explicitHead: true,
-				cleared: options.configuredDefaultChain.length === 0,
-			};
-			entryIds.set(chainEntry.id, chainEntry);
-			entries.push(chainEntry);
-			parentId = chainEntry.id;
 		}
 		const modelEntry: ModelChangeEntry = {
 			type: "model_change",
@@ -19692,23 +20453,100 @@ export class SessionManager {
 			};
 			entries.push(roleEntry);
 		}
-		const sourceDescriptor = boundedCold ? (this.#managedDescriptorSnapshotOrNull() ?? undefined) : undefined;
+		const baseline = preservedExplicit && persistsToExistingFile ? this.#plainKnownTranscriptStat : undefined;
+		if (preservedExplicit && persistsToExistingFile) {
+			if (
+				!baseline ||
+				baseline.sessionFile !== path.resolve(sessionFile) ||
+				!sameDescriptor(baseline.stat, this.#storage.statSync(sessionFile)) ||
+				(boundedCold && this.#sidecarRuntime?.tail.transcriptSize !== baseline.stat.size)
+			)
+				throw new SessionTranscriptChangedError(sessionFile);
+		}
+		let sourceDescriptor: DescriptorSnapshot | undefined =
+			baseline?.stat ?? (boundedCold ? (this.#managedDescriptorSnapshotOrNull() ?? undefined) : undefined);
 		if (boundedCold && !sourceDescriptor) throw new Error("bounded_default_selection_source_unavailable");
 		if (boundedCold && (!this.#coldIndexDigestValid() || !this.#coldTailMatchesDisk()))
 			throw new Error("bounded_default_selection_sidecar_changed");
 		const appendEntries = entries.slice(this.#fileEntries.length) as SessionEntry[];
 		const sourceStat =
-			boundedCold && this.destination.kind !== "managed" ? this.#storage.statSync(sessionFile) : undefined;
+			(boundedCold || preservedExact) && !appendExplicit && this.destination.kind !== "managed"
+				? (baseline?.stat ?? this.#storage.statSync(sessionFile))
+				: undefined;
+		let explicitAppendExpectation: ManagedFileSnapshot["identity"] | undefined;
+		if (appendExplicit) {
+			if (
+				!baseline ||
+				!sessionFile ||
+				baseline.stat.nlink !== 1n ||
+				!baseline.stat.size ||
+				!this.#storage.readRangeSync
+			)
+				throw new Error("bounded_default_selection_source_unavailable");
+			// Stage the small selection batch separately: an interrupted marker write must
+			// fail before touching the live transcript. Never copy the cold prefix.
+			const batch = await this.#writeStagedDefaultModelSelection(appendEntries, sessionFile);
+			if (!batch) throw new SessionTranscriptChangedError(sessionFile);
+			try {
+				const expected = appendEntries
+					.map(entry => `${JSON.stringify(prepareEntryForPersistenceSync(entry, this.#blobStore))}\n`)
+					.join("");
+				const batchBytes = Buffer.byteLength(expected);
+				const staged = this.#storage.readRangeSync(batch, 0, batchBytes);
+				if (staged.stat.size !== batchBytes || !Buffer.from(staged.bytes).equals(Buffer.from(expected)))
+					throw new SessionTranscriptChangedError(batch);
+			} finally {
+				await this.#storage.unlink(batch);
+			}
+			const last = this.#storage.readRangeSync(sessionFile, baseline.stat.size - 1, 1);
+			if (!sameDescriptor(last.stat, baseline.stat) || last.bytes[0] !== 10)
+				throw new SessionTranscriptChangedError(sessionFile);
+			const sha256 = this.#hashPlainTranscriptForRepair(sessionFile, baseline.stat);
+			if (baseline.sha256 !== undefined && baseline.sha256 !== sha256)
+				throw new SessionTranscriptChangedError(sessionFile);
+			// Windows can finalize timestamps on close. Keep the resident identity,
+			// size and pre-close hash even when those timestamps advance.
+			const closingWriter = this.#persistWriter !== undefined;
+			this.#closePersistWriterInternalSync();
+			const closed = this.#storage.statSync(sessionFile);
+			if (!sameDescriptor(baseline.stat, closed)) {
+				if (
+					process.platform !== "win32" ||
+					!closingWriter ||
+					closed.dev !== baseline.stat.dev ||
+					closed.ino !== baseline.stat.ino ||
+					closed.nlink !== 1n ||
+					closed.size !== baseline.stat.size ||
+					this.#hashPlainTranscriptForRepair(sessionFile, closed) !== sha256
+				)
+					throw new SessionTranscriptChangedError(sessionFile);
+			}
+			sourceDescriptor = closed;
+			explicitAppendExpectation = {
+				...closed,
+				dev: canonicalFileId(sourceDescriptor.dev),
+				ino: canonicalFileId(sourceDescriptor.ino),
+				nlink: 1n,
+				sha256,
+			};
+		}
 		const boundedStage =
-			boundedCold && this.destination.kind !== "managed"
+			boundedCold && !appendExplicit && this.destination.kind !== "managed"
 				? await this.#writeBoundedDefaultModelSelection(appendEntries, sessionFile, sourceDescriptor!)
 				: undefined;
+		const sourceSha256 =
+			boundedStage?.sourceSha256 ??
+			(preservedExact ? this.#hashPlainTranscriptForRepair(sessionFile, sourceStat!) : renamedSourceSha256);
+		if (preservedExact && baseline?.sha256 !== undefined && baseline.sha256 !== sourceSha256) {
+			if (boundedStage) await this.#storage.unlink(boundedStage.tempPath);
+			throw new SessionTranscriptChangedError(sessionFile);
+		}
 		const tempPath =
-			persistsToExistingFile && this.destination.kind !== "managed"
+			persistsToExistingFile && !appendExplicit && this.destination.kind !== "managed"
 				? (boundedStage?.tempPath ?? (await this.#writeStagedDefaultModelSelection(entries, sessionFile)))
 				: undefined;
-		const sourceSha256 = boundedStage?.sourceSha256;
 		return {
+			persistenceBarrier,
 			entryRevision,
 			leafRevision,
 			headerExportRevision,
@@ -19723,12 +20561,27 @@ export class SessionManager {
 			sourceDescriptor,
 			sourceStat,
 			sourceSha256,
+			explicitAppendExpectation,
+			preservedExact,
 			managedAppendExpectation,
 		};
 	}
 
+	#managedSelectionAppendNeedsRepair(): boolean {
+		return (
+			this.destination.kind === "managed" &&
+			(Boolean(this.#needsFullRewriteOnNextPersist) || this.hasUncertainTranscriptWrite())
+		);
+	}
+
 	promoteDefaultModelSelection(stage: DefaultModelSelectionStage): DefaultModelSelectionPromotion {
+		this.#assertColdRecoveryHydrationAllowed();
 		if (
+			(stage.boundedCold && this.#managedSelectionAppendNeedsRepair()) ||
+			// A task queued during asynchronous staging may already be preparing old bytes.
+			((stage.boundedCold || stage.explicitAppendExpectation || stage.preservedExact) &&
+				stage.persistenceBarrier &&
+				stage.persistenceBarrier !== this.#persistChain) ||
 			!stage.publicationSettled ||
 			!this.#publicationSettled() ||
 			stage.entryRevision !== this.#entryRevision ||
@@ -19739,14 +20592,17 @@ export class SessionManager {
 		) {
 			return { kind: "not_promoted" };
 		}
-		if (stage.boundedCold) {
+		if (stage.boundedCold || stage.explicitAppendExpectation || stage.preservedExact) {
 			const currentDescriptor = this.#managedDescriptorSnapshotOrNull();
 			if (
 				!stage.sourceDescriptor ||
 				!currentDescriptor ||
 				!sameDescriptor(stage.sourceDescriptor, currentDescriptor) ||
-				!this.#coldIndexDigestValid() ||
-				!this.#coldTailMatchesDisk()
+				(stage.boundedCold &&
+					(!this.#coldIndexDigestValid() ||
+						!this.#coldTailMatchesDisk() ||
+						((stage.explicitAppendExpectation || stage.preservedExact) &&
+							this.#sidecarRuntime?.tail.transcriptSize !== currentDescriptor.size)))
 			)
 				return { kind: "not_promoted" };
 		}
@@ -19766,17 +20622,27 @@ export class SessionManager {
 		} catch (error) {
 			return { kind: "unknown", error: toError(error) };
 		}
+		let publishedStat: SessionStorageStat | undefined;
 		if (stage.persistsToExistingFile) {
 			if (!this.#sessionFile) {
 				transition.dispose();
 				return { kind: "unknown", error: new Error("Missing staged session replacement") };
 			}
+			try {
+				this.#assertColdRecoveryHydrationAllowed();
+			} catch (error) {
+				transition.dispose();
+				throw error;
+			}
 			if (this.destination.kind === "managed") {
+				let attemptedBytes: Buffer | undefined;
+				let write: TranscriptWriteAttempt | undefined;
 				try {
+					checkManagedWriteBarrier(this.#sessionFile);
 					this.#ownershipClaims.checkWrite("default model promotion");
 					if (stage.boundedCold) {
 						if (!stage.managedAppendExpectation) throw new Error("Managed bounded append expectation is missing");
-						const bytes = Buffer.concat(
+						attemptedBytes = Buffer.concat(
 							stage.appendEntries.map(entry =>
 								Buffer.from(
 									`${JSON.stringify(prepareEntryForPersistenceSync(entry, this.#blobStore))}\n`,
@@ -19784,21 +20650,150 @@ export class SessionManager {
 								),
 							),
 						);
-						this.#managedTranscriptStore(this.#sessionFile).appendExpectedSync(
+						const receipt = this.#managedTranscriptStore(this.#sessionFile).appendExpectedSync(
 							path.basename(this.#sessionFile),
-							bytes,
+							attemptedBytes,
 							stage.managedAppendExpectation,
 						);
+						// The receipt names the bytes just installed; keeping the pre-append identity
+						// would fence the next ordinary managed append out of its own transcript.
+						this.#managedPersistExpectedIdentity = receipt.identity;
+						this.#managedRangeExpectedDescriptor = {
+							dev: receipt.descriptor.dev,
+							ino: receipt.descriptor.ino,
+							nlink: receipt.descriptor.nlink,
+							size: receipt.descriptor.size,
+							mtimeNs: receipt.descriptor.mtimeNs,
+							ctimeNs: receipt.descriptor.ctimeNs,
+						};
+						this.#publishSessionCommitMarkerSync(receipt.descriptor);
 					} else {
 						const persistedEntries = materializeResidentEntriesForPersistenceSync(
 							[...stage.entries],
 							this.#residentBlobStores(),
 						).map(entry => prepareEntryForPersistenceSync(entry, this.#blobStore));
-						this.#writeEntriesAtomicallySync(persistedEntries);
+						write = { handedOff: false };
+						this.#writeEntriesAtomicallySync(persistedEntries, write, "model_selection");
 					}
 				} catch (error) {
 					transition.dispose();
+					if (error instanceof DeletionWriteRefusal) return { kind: "not_promoted", error };
+					if (write?.handedOff) this.#noteUncertainTranscriptWrite();
+					if (isManagedNearLimitFailure(error)) {
+						const entryBytes = (() => {
+							try {
+								return stage.appendEntries.reduce(
+									(total, entry) =>
+										total +
+										Buffer.byteLength(
+											`${JSON.stringify(prepareEntryForPersistenceSync(entry, this.#blobStore))}\n`,
+											"utf8",
+										),
+									0,
+								);
+							} catch {
+								return 0;
+							}
+						})();
+						const liveBytes =
+							error instanceof SessionNearLimitRewriteError
+								? error.transcriptBytes
+								: this.getTranscriptFileBytes();
+						return {
+							kind: "not_promoted",
+							error: new SessionNearLimitAppendError({
+								entryBytes,
+								liveBytes,
+								capBytes: MANAGED_ARTIFACT_MAX_FILE_BYTES,
+								entryRetained: false,
+							}),
+						};
+					}
+					if (error instanceof ManagedCommittedMutationError) {
+						const kind = this.#recoverUncertainManagedDefaultSelectionPromotion(error, stage, attemptedBytes);
+						return { kind, error };
+					}
 					return { kind: "unknown", error: toError(error) };
+				}
+			} else if (stage.explicitAppendExpectation) {
+				let attempted = false;
+				let writer: SessionStorageWriter | undefined;
+				let publishedSha256: string | undefined;
+				try {
+					this.#ownershipClaims.checkWrite("default model promotion");
+					const storage = this.#storage;
+					if (
+						!(storage instanceof FileSessionStorage) ||
+						Object.getPrototypeOf(storage) !== FileSessionStorage.prototype ||
+						Object.hasOwn(storage, "openWriter")
+					)
+						throw new Error("Safe preserved model selection append is unavailable");
+					const suffix = stage.appendEntries
+						.map(entry => `${JSON.stringify(prepareEntryForPersistenceSync(entry, this.#blobStore))}\n`)
+						.join("");
+					this.#closePersistWriterInternalSync();
+					writer = storage.openWriter(this.#sessionFile, {
+						flags: "a",
+						expectedFirstAppend: stage.explicitAppendExpectation,
+						appendLock: lockPath => storage.acquireExclusiveLockSync(lockPath),
+					});
+					const activeWriter = writer;
+					try {
+						if (!activeWriter.fsyncSync) throw new Error("Synchronous transcript fsync is unavailable");
+						try {
+							activeWriter.writeLineSync(suffix);
+							attempted = true;
+						} catch (writeError) {
+							// Only an unchanged transcript proves that a refused write added nothing.
+							attempted = true;
+							const left = storage.statSync(this.#sessionFile);
+							attempted = !sameSessionStorageStat(stage.explicitAppendExpectation, {
+								...left,
+								dev: canonicalFileId(left.dev),
+								ino: canonicalFileId(left.ino),
+							});
+							throw writeError;
+						}
+						// fsync takes the lock again; only the write's own receipt covers our suffix.
+						publishedStat = activeWriter.lastWriteStat?.();
+						activeWriter.fsyncSync();
+						if (!publishedStat || !sameDescriptor(publishedStat, storage.statSync(this.#sessionFile)))
+							throw new Error("bounded_default_selection_source_changed");
+						if (process.platform === "win32") {
+							try {
+								publishedSha256 = this.#hashPlainTranscriptForRepair(this.#sessionFile, publishedStat);
+							} catch {
+								// Keep the pre-close stat; a changed transcript is refused on the next check.
+							}
+						}
+					} finally {
+						activeWriter.closeSync();
+					}
+					if (process.platform === "win32" && publishedStat) {
+						try {
+							const closed = storage.statSync(this.#sessionFile);
+							// Windows can finalize timestamps on close. Keep the published identity,
+							// size and pre-close hash even when those timestamps advance.
+							if (
+								!sameDescriptor(publishedStat, closed) &&
+								closed.dev === publishedStat.dev &&
+								closed.ino === publishedStat.ino &&
+								closed.nlink === 1n &&
+								closed.size === publishedStat.size &&
+								publishedSha256 !== undefined &&
+								this.#hashPlainTranscriptForRepair(this.#sessionFile, closed) === publishedSha256
+							)
+								publishedStat = closed;
+						} catch {
+							// Keep the pre-close stat when the closed transcript cannot be verified.
+						}
+					}
+				} catch (error) {
+					transition.dispose();
+					if (!attempted) return { kind: "not_promoted", error: toError(error) };
+					// An uncertain append must never trigger an automatic full rewrite.
+					this.#blockUncertainSelection(this.#sessionFile);
+					return { kind: "unknown", error: new ManagedCommittedMutationError("append", error) };
 				}
 			} else {
 				if (!stage.tempPath) {
@@ -19807,12 +20802,23 @@ export class SessionManager {
 				}
 				try {
 					this.#ownershipClaims.checkWrite("default model promotion");
+					if (!stage.boundedCold && !stage.preservedExact && stage.sourceSha256 !== undefined) {
+						if (this.#transcriptTextSha256(this.#sessionFile) !== stage.sourceSha256) {
+							transition.dispose();
+							return { kind: "not_promoted" };
+						}
+						// Without replaceExactSync there is no atomic compare-and-replace across the
+						// digest check and rename, so a concurrent append could be overwritten.
+						transition.dispose();
+						return { kind: "unknown", error: new Error("Exact staged replacement is unavailable") };
+					}
 					this.#closePersistWriterInternalSync();
-					if (stage.boundedCold) {
+					if (stage.boundedCold || stage.preservedExact) {
 						if (!this.#storage.replaceExactSync || !stage.sourceStat || !stage.sourceSha256) {
 							transition.dispose();
 							return { kind: "unknown", error: new Error("Exact staged replacement is unavailable") };
 						}
+						const stagedStat = stage.preservedExact ? this.#storage.statSync(stage.tempPath) : undefined;
 						if (
 							!this.#storage.replaceExactSync(stage.tempPath, this.#sessionFile, {
 								stat: stage.sourceStat,
@@ -19821,6 +20827,20 @@ export class SessionManager {
 						) {
 							transition.dispose();
 							return { kind: "not_promoted" };
+						}
+						if (stagedStat) {
+							try {
+								const installed = this.#storage.statSync(this.#sessionFile);
+								if (
+									!sameSessionStorageContentStat(stagedStat, installed) ||
+									stagedStat.nlink !== installed.nlink
+								)
+									throw new SessionTranscriptChangedError(this.#sessionFile);
+								publishedStat = installed;
+							} catch (error) {
+								this.#blockUncertainSelection(this.#sessionFile);
+								throw new ManagedCommittedMutationError("replace", error);
+							}
 						}
 					} else {
 						const replacement = this.#replaceSessionFileSync(stage.tempPath, this.#sessionFile);
@@ -19834,6 +20854,7 @@ export class SessionManager {
 					if (this.#persistWriter?.getCloseState() === "close_failed_retryable") {
 						return { kind: "not_promoted", error: new Error("Session replacement could not be completed.") };
 					}
+					if (error instanceof SessionStorageExactReplacementCommittedError) this.#noteUncertainTranscriptWrite();
 					return { kind: "unknown", error: toError(error) };
 				}
 			}
@@ -19841,9 +20862,14 @@ export class SessionManager {
 		this.#needsFullRewriteOnNextPersist = false;
 		this.#diskFullRepairExpected = undefined;
 		this.#plainDiskFullRepairPending = false;
-		if (stage.persistsToExistingFile && !(this.destination.kind === "managed" && stage.boundedCold))
+		if (
+			stage.persistsToExistingFile &&
+			!stage.explicitAppendExpectation &&
+			!(this.destination.kind === "managed" && stage.boundedCold)
+		)
 			this.#clearRepairedTranscriptWriteUncertainty();
-		if (stage.persistsToExistingFile && this.#sessionFile) this.#rememberPlainTranscriptStat(this.#sessionFile);
+		if (stage.persistsToExistingFile && this.#sessionFile)
+			this.#rememberPlainTranscriptStat(this.#sessionFile, publishedStat);
 		this.#flushed = stage.persistsToExistingFile;
 		this.#ensuredOnDisk = stage.persistsToExistingFile;
 		if (stage.persistsToExistingFile && this.#readOnlyResume && this.#sessionFile) {
@@ -19904,15 +20930,255 @@ export class SessionManager {
 				this.#ensureFullHotView();
 				return { kind: "promoted" };
 			}
-			if (!this.#appendColdSidecarRecord(item.entry, item.line, undefined, ordinal)) {
+			if (!this.#appendColdSidecarRecord(item.entry, item.line, publishedStat, ordinal)) {
 				this.#ensureFullHotView();
 				return { kind: "promoted" };
 			}
 			runtime.hotSuffixBytes += item.line.byteLength;
 		}
-		this.#publishCommitMarkerFromCurrentTranscriptSync();
+		if (!publishedStat) this.#publishCommitMarkerFromCurrentTranscriptSync();
 		runtime.terminalTransition = this.#classifySidecarReopen();
 		return { kind: "promoted" };
+	}
+
+	#blockUncertainSelection(sessionFile: string): void {
+		this.#needsFullRewriteOnNextPersist = false;
+		this.#flushed = false;
+		this.#strictResumeMutationPending = false;
+		this.#coldRecoveryHydrationBlocked = true;
+		this.#recordPersistError(new SessionTranscriptRepairUnavailableError(sessionFile, "identity_unavailable"));
+	}
+
+	#recoverUncertainManagedDefaultSelectionPromotion(
+		error: ManagedCommittedMutationError,
+		stage: DefaultModelSelectionStage,
+		attemptedBytes?: Uint8Array,
+	): "not_promoted" | "unknown" {
+		const sessionFile = this.#sessionFile;
+		if (!sessionFile) return "unknown";
+		if (stage.boundedCold) {
+			const restored =
+				stage.managedAppendExpectation && attemptedBytes
+					? this.#restoreManagedTranscriptPrefixSync(
+							sessionFile,
+							stage.managedAppendExpectation,
+							attemptedBytes,
+							diskFullAppendIdentity(error),
+						)
+					: false;
+			if (restored) {
+				const runtime = this.#sidecarRuntime;
+				if (runtime?.enabled) {
+					this.#publishCommitMarkerFromCurrentTranscriptSync();
+					runtime.terminalTransition = this.#classifySidecarReopen();
+				}
+				return "not_promoted";
+			}
+			// Without proof that the suffix belongs to this attempt, the cold view cannot be
+			// rehydrated or rewritten: keep the session in an unrecoverable stop state so
+			// flush and later saves never adopt another writer's bytes as the prior view.
+			this.#blockUncertainSelection(sessionFile);
+			return "unknown";
+		}
+		let repairIdentity = diskFullAppendIdentity(error);
+		if (!repairIdentity) {
+			try {
+				const expectedEntries = materializeResidentEntriesForPersistenceSync(
+					[...stage.entries],
+					this.#residentBlobStores(),
+				).map(entry => prepareEntryForPersistenceSync(entry, this.#blobStore));
+				const expectedBytes = Buffer.from(
+					`${expectedEntries.map(entry => JSON.stringify(entry)).join("\n")}\n`,
+					"utf8",
+				);
+				const current = this.#captureManagedPersistIdentity(sessionFile);
+				const expectedSha256 = crypto.createHash("sha256").update(expectedBytes).digest("hex");
+				if (current.size === expectedBytes.byteLength && current.sha256 === expectedSha256) {
+					repairIdentity = current;
+				}
+			} catch {
+				// Without a proven identity the rewrite below stays armed and fails closed.
+			}
+		}
+		if (repairIdentity) this.#managedPersistExpectedIdentity = repairIdentity;
+		this.#needsFullRewriteOnNextPersist = true;
+		this.#flushed = false;
+		if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
+		if (!repairIdentity) return "unknown";
+		try {
+			this.#rewriteFileSync();
+		} catch {
+			// Keep the rewrite debt: the next flush retries from the old resident state,
+			// never from the refused staged selection.
+		}
+		return "unknown";
+	}
+
+	/**
+	 * Restore a managed cold transcript to its verified pre-selection prefix after an
+	 * uncertain append. The cold resident view cannot be rehydrated from the possibly
+	 * changed disk, so only bytes proven to belong to this attempt are removed: the
+	 * current file must have the exact pre-append prefix and its added suffix must be
+	 * an exact prefix of the bytes this promotion actually attempted to append.
+	 */
+	#restoreManagedTranscriptPrefixSync(
+		sessionFile: string,
+		expectation: ManagedBoundedAppendExpectation,
+		attemptedBytes: Uint8Array,
+		postWriteIdentity: ManagedFileIdentity | undefined,
+	): boolean {
+		const prefixSize = Number(expectation.size);
+		if (!Number.isSafeInteger(prefixSize) || prefixSize < 0) return false;
+		const relativePath = path.basename(sessionFile);
+		const store = this.#managedTranscriptStore(sessionFile);
+		const attempted = Buffer.from(attemptedBytes.buffer, attemptedBytes.byteOffset, attemptedBytes.byteLength);
+		let currentIdentity: ManagedFileIdentity;
+		try {
+			currentIdentity = this.#captureManagedPersistIdentity(sessionFile);
+		} catch {
+			return false;
+		}
+		if (!currentIdentity.sha256) return false;
+		if (
+			postWriteIdentity
+				? currentIdentity.dev !== postWriteIdentity.dev ||
+					currentIdentity.ino !== postWriteIdentity.ino ||
+					currentIdentity.nlink !== postWriteIdentity.nlink ||
+					currentIdentity.size !== postWriteIdentity.size ||
+					currentIdentity.mtimeNs !== postWriteIdentity.mtimeNs ||
+					currentIdentity.ctimeNs !== postWriteIdentity.ctimeNs ||
+					(postWriteIdentity.sha256 !== undefined && currentIdentity.sha256 !== postWriteIdentity.sha256)
+				: currentIdentity.dev.toString() !== expectation.dev ||
+					currentIdentity.ino.toString() !== expectation.ino ||
+					currentIdentity.nlink.toString() !== expectation.nlink
+		)
+			return false;
+		if (currentIdentity.size < prefixSize) return false;
+		const suffixSize = currentIdentity.size - prefixSize;
+		const suffixWithinAttempt = suffixSize <= attempted.byteLength;
+		const expectedDescriptor = {
+			dev: currentIdentity.dev,
+			ino: currentIdentity.ino,
+			nlink: currentIdentity.nlink,
+			size: currentIdentity.size,
+			mtimeNs: currentIdentity.mtimeNs,
+			ctimeNs: currentIdentity.ctimeNs,
+		};
+		let prefix: Buffer;
+		let suffixMatches = suffixWithinAttempt;
+		try {
+			prefix = Buffer.allocUnsafe(prefixSize);
+			const hash = crypto.createHash("sha256");
+			let offset = 0;
+			while (offset < prefixSize) {
+				const length = Math.min(64 * 1024, prefixSize - offset);
+				const chunk = store.readRangeExpectedSync(relativePath, offset, length, expectedDescriptor).bytes;
+				if (chunk.byteLength !== length) return false;
+				prefix.set(chunk, offset);
+				hash.update(chunk);
+				offset += length;
+			}
+			if (hash.digest("hex") !== expectation.sha256) return false;
+			if (suffixWithinAttempt) {
+				let suffixOffset = 0;
+				while (suffixOffset < suffixSize) {
+					const length = Math.min(64 * 1024, suffixSize - suffixOffset);
+					const chunk = store.readRangeExpectedSync(
+						relativePath,
+						prefixSize + suffixOffset,
+						length,
+						expectedDescriptor,
+					).bytes;
+					if (chunk.byteLength !== length) return false;
+					if (
+						!Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).equals(
+							attempted.subarray(suffixOffset, suffixOffset + length),
+						)
+					) {
+						suffixMatches = false;
+						break;
+					}
+					suffixOffset += length;
+				}
+			}
+		} catch {
+			return false;
+		}
+		let descriptor: SessionStorageStat | null;
+		try {
+			descriptor = store.descriptorExpected(relativePath);
+		} catch {
+			return false;
+		}
+		if (
+			!descriptor ||
+			descriptor.dev !== currentIdentity.dev ||
+			descriptor.ino !== currentIdentity.ino ||
+			descriptor.nlink !== currentIdentity.nlink ||
+			descriptor.size !== currentIdentity.size ||
+			descriptor.mtimeNs !== currentIdentity.mtimeNs ||
+			descriptor.ctimeNs !== currentIdentity.ctimeNs
+		)
+			return false;
+		// The verified prefix still backs the cold index even when the suffix cannot
+		// be proven ours: allow lazy reads of that prefix, but never full hydration.
+		this.#managedRangeExpectedDescriptor = {
+			dev: descriptor.dev,
+			ino: descriptor.ino,
+			nlink: descriptor.nlink,
+			size: descriptor.size,
+			mtimeNs: descriptor.mtimeNs,
+			ctimeNs: descriptor.ctimeNs,
+		};
+		if (!suffixMatches) return false;
+		if (currentIdentity.size === prefixSize && currentIdentity.sha256 === expectation.sha256) {
+			this.#managedPersistExpectedIdentity = currentIdentity;
+			this.#managedRangeExpectedDescriptor = {
+				dev: descriptor.dev,
+				ino: descriptor.ino,
+				nlink: descriptor.nlink,
+				size: descriptor.size,
+				mtimeNs: descriptor.mtimeNs,
+				ctimeNs: descriptor.ctimeNs,
+			};
+			return true;
+		}
+		try {
+			store.replaceExpectedIdentitySync(relativePath, prefix, currentIdentity);
+		} catch {
+			// A committed replacement may have installed the prefix before a
+			// post-publication verification or cleanup failure surfaced; confirm below.
+		}
+		let restored: ManagedFileIdentity;
+		let restoredDescriptor: SessionStorageStat | null;
+		try {
+			restored = this.#captureManagedPersistIdentity(sessionFile);
+			restoredDescriptor = store.descriptorExpected(relativePath);
+		} catch {
+			return false;
+		}
+		if (
+			!restoredDescriptor ||
+			restored.dev !== restoredDescriptor.dev ||
+			restored.ino !== restoredDescriptor.ino ||
+			restored.nlink !== restoredDescriptor.nlink ||
+			restored.size !== prefixSize ||
+			restored.sha256 !== expectation.sha256 ||
+			restoredDescriptor.size !== prefixSize ||
+			restored.mtimeNs !== restoredDescriptor.mtimeNs ||
+			restored.ctimeNs !== restoredDescriptor.ctimeNs
+		)
+			return false;
+		this.#managedPersistExpectedIdentity = restored;
+		this.#managedRangeExpectedDescriptor = {
+			dev: restoredDescriptor.dev,
+			ino: restoredDescriptor.ino,
+			nlink: restoredDescriptor.nlink,
+			size: restoredDescriptor.size,
+			mtimeNs: restoredDescriptor.mtimeNs,
+			ctimeNs: restoredDescriptor.ctimeNs,
+		};
+		return true;
 	}
 
 	async discardDefaultModelSelectionStage(stage: DefaultModelSelectionStage): Promise<void> {
@@ -20122,6 +21388,8 @@ export class SessionManager {
 	#releaseClosedSessionState(): void {
 		// The terminal step of every close (close, a terminal closeStrict, a rejected open), so the
 		// claims go with the state they protect.
+		this.#liveManagerReleased = true;
+		SessionManager.#unregisterLiveManager(this);
 		this.#ownershipClaims.recordTranscript();
 		this.#ownershipClaims.releaseAll();
 		this.#clearManagedTranscriptRelocationResolver();
@@ -20407,7 +21675,8 @@ export class SessionManager {
 			this.destination.kind === "managed" &&
 			!this.#persistWriter &&
 			(error instanceof PublishedIdentityConflict ||
-				(error instanceof ManagedAppendIdentityMismatchError && this.hasUncertainTranscriptWrite()))
+				((error instanceof ManagedAppendIdentityMismatchError || this.#coldRecoveryHydrationBlocked) &&
+					this.hasUncertainTranscriptWrite()))
 		) {
 			// A refused repair cannot resolve a previous partial write. A conflict after
 			// publication is itself uncertain, even on the first strict rewrite.
@@ -20484,15 +21753,20 @@ export class SessionManager {
 			this.destination.kind === "managed" &&
 			!this.#persistWriter &&
 			(this.#persistError instanceof ManagedAppendIdentityMismatchError ||
-				this.#persistError instanceof PublishedIdentityConflict)
+				this.#persistError instanceof PublishedIdentityConflict ||
+				this.#coldRecoveryHydrationBlocked)
 		) {
 			if (this.hasUncertainTranscriptWrite() || this.#persistError instanceof PublishedIdentityConflict)
-				return this.#strictRewriteFailure(this.#persistError);
+				return this.#strictRewriteFailure(
+					this.#persistError ??
+						new SessionTranscriptRepairUnavailableError(this.#sessionFile ?? "", "identity_unavailable"),
+				);
 			this.#needsFullRewriteOnNextPersist = false;
 			this.#diskFullRepairExpected = undefined;
 			this.#plainDiskFullRepairPending = false;
 			this.#strictResumeMutationPending = false;
 			this.#managedPersistExpectedIdentity = undefined;
+			this.#coldRecoveryHydrationBlocked = false;
 			this.#persistFailure = undefined;
 			this.#closeRetryOriginError = undefined;
 			this.#persistErrorReported = false;
@@ -22069,6 +23343,14 @@ export class SessionManager {
 		if (this.#recoveryHydrationContext) throw new Error("recovery_hydration_not_promoted");
 		if (this.#strictClosePending) throw new Error("Session manager is closing.");
 	}
+
+	#assertColdRecoveryHydrationAllowed(): void {
+		if (!this.#coldRecoveryHydrationBlocked) return;
+		throw (
+			this.#persistError ??
+			new SessionTranscriptRepairUnavailableError(this.#sessionFile ?? "", "identity_unavailable")
+		);
+	}
 	async setSessionName(
 		name: string,
 		source: "auto" | "user" = "auto",
@@ -22126,20 +23408,22 @@ export class SessionManager {
 					},
 				);
 			} catch (error) {
-				// A definite not-committed rejection is safe to roll back even though the
-				// persistence lane had started: the identity fence refused before writing, so
-				// the transcript never received this title. Leaving it applied would make the
-				// opener show a title the transcript does not carry.
-				const definitelyNotCommitted =
-					!persistenceStarted ||
-					error instanceof ManagedAppendIdentityMismatchError ||
-					isOwnershipWriteRefusal(error);
+				const patchRefused =
+					!persistenceStarted || error instanceof ManagedAppendIdentityMismatchError || isWriteGateRefusal(error);
 				if (
-					definitelyNotCommitted &&
+					patchRefused &&
 					this.#titleMutationRevision === revision &&
 					this.#committedIdentityGeneration === identityGeneration &&
 					this.#sessionId === sessionId
 				) {
+					// A queued rewrite may already have published this title. On a write gate
+					// refusal #appendHeaderPatch restored the last committed pair, not necessarily
+					// the values from before this mutation.
+					if (isWriteGateRefusal(error) && header && this.#fileEntries.includes(header)) {
+						this.#sessionName = header.title;
+						this.#titleSource = header.titleSource;
+						throw error;
+					}
 					this.#sessionName = previousName;
 					this.#titleSource = previousSource;
 					if (header && this.#fileEntries.includes(header)) {
@@ -22205,11 +23489,11 @@ export class SessionManager {
 				() => this.#markHeaderCommitted(header, patch, fields),
 			);
 		} catch (error) {
-			// An ownership refusal (nothing written), or any failure where the caller asks: put back what
+			// A write gate refusal (nothing written), or any failure where the caller asks: put back what
 			// the transcript holds, so no later full rewrite writes a header the transcript never received.
 			// Only fields no later patch has set since: a later patch's own write or failure settles those.
 			// A failure after the append landed finds this patch's value already committed.
-			if ((isOwnershipWriteRefusal(error) || options?.restoreOnFailure) && this.#fileEntries.includes(header)) {
+			if ((isWriteGateRefusal(error) || options?.restoreOnFailure) && this.#fileEntries.includes(header)) {
 				const owned = fields.filter(field => state.lastApplied.get(group(field)) === token);
 				this.#restoreHeaderFields(
 					header,
@@ -22226,6 +23510,7 @@ export class SessionManager {
 	): void {
 		this.#refreshManagedTranscriptRelocation();
 		if (!this.#sessionFile) throw new Error("Managed transcript path is unavailable");
+		checkManagedWriteBarrier(this.#sessionFile);
 		this.#ownershipClaims.checkWrite("managed append");
 		this.#withSessionPersistenceFenceSync(() => {
 			const sessionFile = this.#sessionFile!;
@@ -22620,6 +23905,19 @@ export class SessionManager {
 
 	#appendEntryWithinPersistenceFence(entry: SessionEntry): void {
 		this.#assertRecoveryHydrationWritable();
+		// Repair rebuilds the resident index, usage totals and sidecars. Finish it before
+		// reserving or inserting this entry so only the incremental path accounts for it.
+		if (this.#sidecarRuntime?.pendingRepair && this.#needsFullRewriteOnNextPersist) {
+			if (this.#strictClosePending) throw new Error("Session manager is closing.");
+			if (this.#persistError) throw new SessionAppendPersistenceError("prior_failure", entry.id, this.#persistError);
+			const write = { handedOff: false };
+			try {
+				this.#rewriteFileSync(write);
+			} catch (error) {
+				const failure = this.#recordPersistError(error, write.handedOff);
+				throw new SessionAppendPersistenceError("prior_failure", entry.id, failure);
+			}
+		}
 		const stageEviction =
 			entry.type === "compaction" &&
 			this.destination.kind === "managed" &&
@@ -22670,6 +23968,7 @@ export class SessionManager {
 			label: this.#labelRevision,
 		};
 		const priorPersistenceError = this.#persistError;
+		const predecessor = this.#managedPersistExpectedIdentity;
 		const previousHasResidentSentinel = this.#hasResidentSentinel;
 		this.#fileEntries.push(residentEntry);
 		this.#byId.set(residentEntry.id, residentEntry);
@@ -22693,6 +23992,8 @@ export class SessionManager {
 			this._persist(residentEntry);
 		} catch (error) {
 			if (!priorPersistenceError && error instanceof ManagedCommittedMutationError) {
+				if (activeRuntime?.enabled && this.destination.kind === "managed" && diskFullAppendIdentity(error))
+					activeRuntime.pendingRepair ??= { entryId: residentEntry.id, predecessor };
 				if (sidecarAppendCharge > 0) activeRuntime?.accountant.release(sidecarAppendCharge);
 				if (sidecarTailCharge > 0) activeRuntime?.tailCache.release(sidecarTailCharge);
 				this.#needsFullRewriteOnNextPersist = !(error instanceof PublishedIdentityConflict);
@@ -22726,7 +24027,7 @@ export class SessionManager {
 			const refusedBeforeWrite =
 				isPreWriteIdentityRefusal(error) ||
 				isPreMutationReplacementRefusal(error) ||
-				isOwnershipWriteRefusal(error) ||
+				isWriteGateRefusal(error) ||
 				isRetryableTranscriptRefusal(error);
 			const onlyThisAppendMoved =
 				this.#entryRevision === previousRevisions.entry + 1 &&
@@ -22750,9 +24051,8 @@ export class SessionManager {
 				this.#notifyPersistErrorObserver(error);
 				throw error;
 			}
-			// So is enforce's write gate: another process holds the session, or its claim failed
-			// (nothing was written).
-			if (isOwnershipWriteRefusal(error)) throw error;
+			// Preserve typed ownership and deletion refusals after rollback.
+			if (isWriteGateRefusal(error)) throw error;
 			// A retryable refusal wrote nothing either; the next write tries again.
 			if (isRetryableTranscriptRefusal(error)) throw error;
 			throw new SessionAppendPersistenceError(
@@ -22876,6 +24176,7 @@ export class SessionManager {
 			entries: [...chain.entries],
 			origin: chain.origin,
 			identity: chain.identity,
+			...(preservesGlobalProfile(chain) ? { preserveGlobalProfile: true } : {}),
 			explicitHead: chain.explicitHead,
 			cleared: chain.cleared,
 		};
@@ -24990,24 +26291,10 @@ export class SessionManager {
 		const providerEntries = this.#getActivePathEntriesForProviderContext();
 		let checkedRestartSeeds = false;
 		let projectableSeeds: ReadonlySet<string> | undefined;
-		let detachedEntries: SessionEntry[];
-		if (resolvedProviderState.length === 0) {
-			detachedEntries = providerEntries;
-		} else {
-			const providerStateEntries = new Array<SessionEntry>(resolvedProviderState.length);
-			let syntheticParentId: string | null = null;
-			for (let i = 0; i < resolvedProviderState.length; i++) {
-				const stateEntry = resolvedProviderState[i];
-				const clonedStateEntry: SessionEntry = { ...stateEntry, parentId: syntheticParentId };
-				providerStateEntries[i] = clonedStateEntry;
-				syntheticParentId = stateEntry.id;
-			}
-			detachedEntries = [...providerStateEntries, ...providerEntries];
-			if (providerEntries[0] && syntheticParentId) {
-				// Re-parent only the projected entry, not its identity used for receipt validation.
-				detachedEntries[providerStateEntries.length] = { ...providerEntries[0], parentId: syntheticParentId };
-			}
-		}
+		const detachedEntries =
+			resolvedProviderState.length === 0
+				? providerEntries
+				: buildDetachedProviderContextEntries(resolvedProviderState, providerEntries);
 		const builtContext = projectSessionContext(
 			detachedEntries,
 			this.#leafId,
@@ -25481,6 +26768,7 @@ export class SessionManager {
 				},
 				"retain-and-throw",
 			);
+			let plainBaseline: PlainTranscriptBaseline | undefined;
 			try {
 				// Sync: the fresh id is claimed in the background, which covers this write.
 				this.#ownershipClaims.claimInBackground(newSessionId);
@@ -25491,7 +26779,12 @@ export class SessionManager {
 						Buffer.from(`${lines.join("\n")}\n`, "utf8"),
 					);
 				} else {
-					this.#storage.writeTextSync(newSessionFile, `${lines.join("\n")}\n`);
+					const content = `${lines.join("\n")}\n`;
+					this.#storage.writeTextSync(newSessionFile, content);
+					plainBaseline = this.#plainPublicationBaseline(
+						newSessionFile,
+						crypto.createHash("sha256").update(content).digest("hex"),
+					);
 				}
 			} catch (error) {
 				transition.dispose();
@@ -25503,6 +26796,7 @@ export class SessionManager {
 			this.#flushed = true;
 			this.#commitResidentTextStoreTransition(transition);
 			this.#adoptManagedPersistIdentity(newSessionFile);
+			this.#plainKnownTranscriptStat = plainBaseline;
 			this.#noteCommittedIdentityChange(previousSessionId, previousSessionFile);
 			return newSessionFile;
 		}
@@ -25676,6 +26970,24 @@ export class SessionManager {
 	 * source) a candidate another process holds is not migrated: the caller reads it where it is.
 	 */
 	static async prepareManagedCandidateForWrite(
+		filePath: string,
+		migrationPolicy: SessionDirectoryMigrationPolicy,
+		destination: SessionDestination,
+		expectedIdentity?: ResumeSessionIdentity,
+		options?: { readonly ownership?: SessionOwnershipDecision; readonly readInPlaceWhenHeld?: boolean },
+	): Promise<string> {
+		return withManagedSessionOpenBarrier(managedSessionDeleteBarrierKey(filePath), () =>
+			SessionManager.#prepareManagedCandidateForWriteUnbarriered(
+				filePath,
+				migrationPolicy,
+				destination,
+				expectedIdentity,
+				options,
+			),
+		);
+	}
+
+	static async #prepareManagedCandidateForWriteUnbarriered(
 		filePath: string,
 		migrationPolicy: SessionDirectoryMigrationPolicy,
 		destination: SessionDestination,
@@ -26915,33 +28227,78 @@ export class SessionManager {
 		confinement: SessionOpenConfinement = "none",
 		missingCwd?: string,
 		expectedConfinedRoot?: string,
+		expectedProjectCwd?: string,
+		expectedTranscript?: TranscriptOpenPreflight,
+	): Promise<SessionManager> {
+		return withManagedSessionOpenBarrier(managedSessionDeleteBarrierKey(filePath), () =>
+			SessionManager.#openUnbarriered(
+				filePath,
+				destinationInput,
+				storage,
+				migrationPolicy,
+				sessionMemoryMode,
+				ownership,
+				confinement,
+				missingCwd,
+				expectedConfinedRoot,
+				expectedProjectCwd,
+				expectedTranscript,
+			),
+		);
+	}
+
+	static async #openUnbarriered(
+		filePath: string,
+		destinationInput: SessionDestinationInput | undefined,
+		storage: SessionStorage,
+		migrationPolicy: SessionDirectoryMigrationPolicy,
+		sessionMemoryMode: SessionMemoryMode,
+		ownership: SessionOwnershipDecision | undefined,
+		confinement: SessionOpenConfinement,
+		missingCwd: string | undefined,
+		expectedConfinedRoot: string | undefined,
+		expectedProjectCwd: string | undefined,
+		expectedTranscript: TranscriptOpenPreflight | undefined,
 	): Promise<SessionManager> {
 		const owner = resolveSessionOwnership(ownership);
-		// A confined open of an existing unconfined transcript is refused from its header
-		// line alone, before admission, migration, hydration, or a breadcrumb write can
-		// touch it.
-		if (confinement !== "none") {
-			assertConfinementSupported();
+		const expectedOpen: ExpectedTranscriptOpen | undefined =
+			expectedProjectCwd !== undefined || expectedTranscript !== undefined
+				? {
+						projectCwd: expectedProjectCwd,
+						fileExists: expectedTranscript?.fileExists,
+						confined: expectedTranscript?.confined,
+						identity: expectedTranscript?.identity,
+					}
+				: undefined;
+		// A confined open of an existing unconfined transcript, or a caller expecting a
+		// project opening a transcript recorded for another one, is refused from its
+		// header line alone, before admission, migration, hydration, or a breadcrumb
+		// write can touch it.
+		if (confinement !== "none" || expectedOpen !== undefined) {
+			if (confinement !== "none") assertConfinementSupported();
 			const header = inspectTranscriptHeaderBounded(filePath, storage, BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES, {
 				growing: true,
 			});
-			if (header.ok && !header.inspection.confined) throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
-			if (header.ok && header.inspection.cwd !== undefined) {
-				const environmentRefusal = confinedHostEnvironmentRefusal(header.inspection.cwd);
-				if (environmentRefusal) throw new Error(environmentRefusal);
+			if (confinement !== "none") {
+				if (header.ok && !header.inspection.confined) throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
+				if (header.ok && header.inspection.cwd !== undefined) {
+					const environmentRefusal = confinedHostEnvironmentRefusal(header.inspection.cwd);
+					if (environmentRefusal) throw new Error(environmentRefusal);
+				}
+				if (header.ok && expectedConfinedRoot !== undefined) {
+					const refusal = confinedTranscriptRootRefusal(
+						{ confined: header.inspection.confined, cwd: header.inspection.cwd },
+						expectedConfinedRoot,
+					);
+					if (refusal) throw new Error(refusal);
+				}
+				if (!header.ok) {
+					if (header.error.reason !== "missing")
+						throw new Error(`Cannot determine transcript confinement: ${header.error.reason}.`);
+					if (confinement === "resume") throw new Error(CONFINED_MISSING_TRANSCRIPT_ERROR);
+				}
 			}
-			if (header.ok && expectedConfinedRoot !== undefined) {
-				const refusal = confinedTranscriptRootRefusal(
-					{ confined: header.inspection.confined, cwd: header.inspection.cwd },
-					expectedConfinedRoot,
-				);
-				if (refusal) throw new Error(refusal);
-			}
-			if (!header.ok) {
-				if (header.error.reason !== "missing")
-					throw new Error(`Cannot determine transcript confinement: ${header.error.reason}.`);
-				if (confinement === "resume") throw new Error(CONFINED_MISSING_TRANSCRIPT_ERROR);
-			}
+			if (expectedOpen) assertExpectedTranscriptInspection(expectedOpen, header);
 		}
 		const admission = await SessionManager.#admitExistingTranscript(owner, filePath, storage);
 		let manager: SessionManager;
@@ -26956,6 +28313,7 @@ export class SessionManager {
 				confinement,
 				missingCwd,
 				expectedConfinedRoot,
+				expectedOpen,
 			);
 		} finally {
 			// The manager took its own share of the claim; this one only covered the open.
@@ -26967,6 +28325,12 @@ export class SessionManager {
 		if (confinement !== "none" && !manager.isFilesystemConfined()) {
 			await manager.close();
 			throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
+		}
+		if (expectedTranscript !== undefined && manager.isFilesystemConfined() !== expectedTranscript.confined) {
+			await manager.close();
+			throw new Error(
+				expectedTranscript.confined ? UNCONFINED_TRANSCRIPT_ERROR : CONFINED_TRANSCRIPT_AS_UNCONFINED_ERROR,
+			);
 		}
 		return manager;
 	}
@@ -27029,8 +28393,13 @@ export class SessionManager {
 	 * settles. Outside enforce `run` is called at once, with nothing awaited before it.
 	 */
 	withSwitchTargetAdmission<T>(sessionFile: string, run: () => Promise<T>, expectedSessionId?: string): Promise<T> {
-		const admission = this.switchTargetAdmission(sessionFile, expectedSessionId);
-		return admission ? SessionManager.#runAdmitted(admission, run) : run();
+		// Target admission reads the header and claims its id before the switch reads or adopts
+		// the transcript; hold the per-transcript open barrier across all of it so a verified
+		// deletion either waits for this switch or refuses it before any state changes.
+		return withManagedSessionOpenBarrier(managedSessionDeleteBarrierKey(sessionFile), () => {
+			const admission = this.switchTargetAdmission(sessionFile, expectedSessionId);
+			return admission ? SessionManager.#runAdmitted(admission, run) : run();
+		});
 	}
 
 	static async #runAdmitted<T>(admission: Promise<SessionOwnerClaim | undefined>, run: () => Promise<T>): Promise<T> {
@@ -27074,6 +28443,35 @@ export class SessionManager {
 		confinement: SessionOpenConfinement,
 		missingCwd?: string,
 		expectedConfinedRoot?: string,
+		expectedOpen?: ExpectedTranscriptOpen,
+	): Promise<SessionManager> {
+		return withManagedSessionOpenBarrier(managedSessionDeleteBarrierKey(filePath), () =>
+			SessionManager.#openAdmittedUnbarriered(
+				filePath,
+				destinationInput,
+				storage,
+				migrationPolicy,
+				sessionMemoryMode,
+				owner,
+				confinement,
+				missingCwd,
+				expectedConfinedRoot,
+				expectedOpen,
+			),
+		);
+	}
+
+	static async #openAdmittedUnbarriered(
+		filePath: string,
+		destinationInput: SessionDestinationInput | undefined,
+		storage: SessionStorage,
+		migrationPolicy: SessionDirectoryMigrationPolicy,
+		sessionMemoryMode: SessionMemoryMode,
+		owner: ResolvedSessionOwnership,
+		confinement: SessionOpenConfinement,
+		missingCwd?: string,
+		expectedConfinedRoot?: string,
+		expectedOpen?: ExpectedTranscriptOpen,
 	): Promise<SessionManager> {
 		const destination =
 			destinationInput === undefined
@@ -27096,6 +28494,7 @@ export class SessionManager {
 				confinement,
 				missingCwd,
 				expectedConfinedRoot,
+				expectedOpen,
 			);
 
 		const store = managedStoreFromContext(destination.securityContext, destination.directory);
@@ -27122,6 +28521,8 @@ export class SessionManager {
 					owner,
 					confinement,
 					missingCwd,
+					expectedConfinedRoot,
+					expectedOpen,
 				);
 			}
 			let sessionId: string;
@@ -27175,6 +28576,7 @@ export class SessionManager {
 					confinement,
 					missingCwd,
 					expectedConfinedRoot,
+					expectedOpen,
 				);
 				constructed = manager;
 				scope.assertOwned();
@@ -27207,6 +28609,7 @@ export class SessionManager {
 		confinement: SessionOpenConfinement,
 		missingCwd?: string,
 		expectedConfinedRoot?: string,
+		expectedOpen?: ExpectedTranscriptOpen,
 	): Promise<SessionManager> {
 		if (isStagedSessionPath(filePath)) throw new Error("Staged session paths are not resumable");
 		const missingScope = confinement === "create" ? "cwd" : undefined;
@@ -27253,12 +28656,14 @@ export class SessionManager {
 							missingScope,
 							missingCwd,
 							expectedConfinedRoot,
+							expectedOpen,
 						);
 					}
 					if (inspected.reason === "oversized") throw new SessionTranscriptOversizedError(inspected.size ?? 0);
 					throw new Error(`Could not open session: ${inspected.reason}`);
 				}
 				const header = inspected.entries[0] as SessionHeader;
+				if (expectedOpen) assertExpectedTranscriptIdentity(expectedOpen, header, inspected.identity);
 				const manager = new SessionManager(
 					header.cwd || getProjectDir(),
 					destination.directory,
@@ -27270,6 +28675,7 @@ export class SessionManager {
 					parseFilesystemScope(header.filesystemScope),
 					expectedConfinedRoot,
 				);
+				manager.#expectedOpenTranscript = expectedOpen;
 				manager.#sessionMemoryMode = sessionMemoryMode;
 				if (manager.#ownershipClaims.claiming) await manager.#ownershipClaims.claim(header.id);
 				try {
@@ -27288,8 +28694,18 @@ export class SessionManager {
 				manager.buildSessionContext();
 				return manager;
 			}
+			const strictHeader = strictSmallInspection?.entries[0] as SessionHeader | undefined;
 			const inspected = strictSmallInspection
-				? { ok: true as const, inspection: { cwd: (strictSmallInspection.entries[0] as SessionHeader).cwd } }
+				? {
+						ok: true as const,
+						inspection: {
+							cwd: strictHeader?.cwd,
+							sessionId: strictHeader?.id ?? strictSmallInspection.identity.sessionId,
+							confined: isConfinedScope(strictHeader),
+							header: strictHeader ?? {},
+							identity: strictSmallInspection.identity,
+						},
+					}
 				: inspectTranscriptHeaderBounded(filePath, storage, BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES);
 			if (!inspected.ok) {
 				if (inspected.error.reason === "missing") {
@@ -27303,12 +28719,14 @@ export class SessionManager {
 						missingScope,
 						missingCwd,
 						expectedConfinedRoot,
+						expectedOpen,
 					);
 				}
 				if (inspected.error.reason === "oversized")
 					throw new SessionTranscriptOversizedError(inspected.error.size ?? 0);
 				throw new Error(`Could not open session: ${inspected.error.reason}`);
 			}
+			if (expectedOpen) assertExpectedTranscriptInspection(expectedOpen, inspected);
 			const manager = new SessionManager(
 				inspected.inspection.cwd ?? getProjectDir(),
 				destination.directory,
@@ -27320,6 +28738,7 @@ export class SessionManager {
 				undefined,
 				expectedConfinedRoot,
 			);
+			manager.#expectedOpenTranscript = expectedOpen;
 			manager.#sessionMemoryMode = sessionMemoryMode;
 			try {
 				await manager.#initSessionFile(
@@ -27387,6 +28806,8 @@ export class SessionManager {
 				await SessionManagerTestHooks.beforeManagedMissingInit?.(filePath, managedInspectionStorage);
 				managedInspectionStore.assertBound();
 				// The header is published below, so it carries the confined scope and cwd from the start.
+				if (expectedOpen?.fileExists === true || expectedOpen?.confined === true)
+					throw new Error("Could not open session: unstable");
 				const manager = new SessionManager(
 					missingCwd ?? getProjectDir(),
 					destination.directory,
@@ -27398,6 +28819,7 @@ export class SessionManager {
 					missingScope,
 					expectedConfinedRoot,
 				);
+				manager.#expectedOpenTranscript = expectedOpen;
 				manager.#sessionMemoryMode = sessionMemoryMode;
 				let publishedTranscript: ManagedFileSnapshot | null | undefined;
 				try {
@@ -27429,6 +28851,7 @@ export class SessionManager {
 						throw new Error("Could not open session: unstable");
 					manager.#managedPersistExpectedIdentity = returnTranscript.identity;
 					writeTerminalBreadcrumb(manager.cwd, filePath);
+					manager.#expectedOpenTranscript = undefined;
 					return manager;
 				} catch (createError) {
 					if (publishedTranscript) {
@@ -27493,6 +28916,7 @@ export class SessionManager {
 				undefined,
 				expectedConfinedRoot,
 			);
+			manager.#expectedOpenTranscript = expectedOpen;
 			manager.#sessionMemoryMode = sessionMemoryMode;
 			try {
 				await manager.#initSessionFile(
@@ -27574,12 +28998,15 @@ export class SessionManager {
 					missingScope,
 					missingCwd,
 					expectedConfinedRoot,
+					expectedOpen,
 				);
 			}
 			if (inspected.reason === "oversized") throw new SessionTranscriptOversizedError(inspected.size ?? 0);
 			if (inspected.reason === "context_too_large") throw new SessionContextTooLargeError(inspected.size ?? 0);
 			throw new Error(`Could not open session: ${inspected.reason}`);
 		}
+		if (expectedOpen)
+			assertExpectedTranscriptIdentity(expectedOpen, inspected.entries[0] as SessionHeader, inspected.identity);
 		const opened = await SessionManager.openExistingStrict(
 			inspected.identity,
 			destination,
@@ -27588,6 +29015,7 @@ export class SessionManager {
 			sessionMemoryMode,
 			owner,
 			expectedConfinedRoot,
+			expectedOpen,
 		);
 		if (opened.kind === "error") {
 			throw SessionManager.#typedStrictOpenError(opened) ?? new Error(`Could not open session: ${opened.reason}`);
@@ -27612,6 +29040,7 @@ export class SessionManager {
 		filesystemScope?: FilesystemScope,
 		cwdOverride?: string,
 		expectedConfinedRoot?: string,
+		expectedOpen?: ExpectedTranscriptOpen,
 	): Promise<SessionManager> {
 		const directory = destination.directory;
 		const managerCwd = cwdOverride ?? getProjectDir();
@@ -27635,6 +29064,7 @@ export class SessionManager {
 			filesystemScope,
 			expectedConfinedRoot,
 		);
+		manager.#expectedOpenTranscript = expectedOpen;
 		manager.#sessionMemoryMode = sessionMemoryMode;
 		const created = createdHere ? await fs.promises.lstat(directory, { bigint: true }) : undefined;
 		try {
@@ -27673,6 +29103,28 @@ export class SessionManager {
 	}
 
 	static async openNestedManaged(
+		filePath: string,
+		destination: SessionDestination,
+		store: ManagedSessionDescendantStore,
+		storage: SessionStorage = new FileSessionStorage(),
+		cwdOverride?: string,
+		sessionMemoryMode: SessionMemoryMode = "shadow",
+		filesystemScope?: FilesystemScope,
+	): Promise<SessionManager> {
+		return withManagedSessionOpenBarrier(managedSessionDeleteBarrierKey(filePath), () =>
+			SessionManager.#openNestedManagedUnbarriered(
+				filePath,
+				destination,
+				store,
+				storage,
+				cwdOverride,
+				sessionMemoryMode,
+				filesystemScope,
+			),
+		);
+	}
+
+	static async #openNestedManagedUnbarriered(
 		filePath: string,
 		destination: SessionDestination,
 		store: ManagedSessionDescendantStore,
@@ -27954,6 +29406,134 @@ export class SessionManager {
 		);
 	}
 
+	/** Delete a managed transcript bound to an independently supplied id and exact file identity. */
+	static async deleteTranscriptVerified(
+		sessionPath: string,
+		expected: {
+			readonly sessionId: string;
+			readonly identity: TranscriptDeleteIdentity;
+			readonly managed: true;
+		},
+		ownership?: SessionOwnershipDecision,
+	): Promise<DeleteSessionTranscriptResult> {
+		if (expected.managed !== true)
+			throw new SessionDeleteVerificationError("containment", "Identity-bound deletion is managed-only");
+		const approval = { sessionId: expected.sessionId, identity: { ...expected.identity } };
+		if (typeof approval.sessionId !== "string" || approval.sessionId.length === 0)
+			throw new SessionDeleteVerificationError("identity", "Expected session id is required");
+		validateTranscriptDeleteIdentity(approval.identity);
+		const transcriptPath = canonicalTranscriptPathForDelete(sessionPath);
+		return withScopedSessionClaim(resolveSessionOwnership(ownership), approval.sessionId, "delete", () =>
+			SessionManager.#deleteManagedTranscriptVerified(transcriptPath, approval),
+		);
+	}
+
+	static async #deleteManagedTranscriptVerified(
+		transcriptPath: string,
+		expected: { readonly sessionId: string; readonly identity: TranscriptDeleteIdentity },
+	): Promise<DeleteSessionTranscriptResult> {
+		// A case-insensitive alias such as .JSONL resolves to the listed .jsonl entry.
+		// Verify the actual leaf spelling before deciding that this path is out of scope.
+		const verifiedTranscriptPath = resolveVerifiedTranscriptLeafSpelling(transcriptPath);
+		if (!/\.jsonl$/i.test(verifiedTranscriptPath))
+			throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
+		return withManagedSessionDeleteBarrier(managedSessionDeleteBarrierKey(verifiedTranscriptPath), () =>
+			SessionManager.#deleteManagedTranscriptVerifiedUnbarriered(verifiedTranscriptPath, expected),
+		);
+	}
+
+	static async #deleteManagedTranscriptVerifiedUnbarriered(
+		transcriptPath: string,
+		expected: { readonly sessionId: string; readonly identity: TranscriptDeleteIdentity },
+	): Promise<DeleteSessionTranscriptResult> {
+		const inspected = inspectTranscriptForDelete(transcriptPath, expected);
+		if (inspected.absent) return { kind: "absent", transcriptCommitted: false };
+		// The filesystem resolved a case alias to this file; match the managed listing by the
+		// actual directory-entry spelling so every downstream path comparison sees one spelling.
+		const verifiedTranscriptPath = resolveVerifiedTranscriptLeafSpelling(transcriptPath);
+		if (!verifiedTranscriptPath.endsWith(".jsonl"))
+			throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
+		const projectSessionRoot = projectSessionRootForTranscript(verifiedTranscriptPath, inspected.headerCwd);
+		const refuseUnverifiedProjectPath = (): never => {
+			throw new SessionDeleteVerificationError(
+				"containment",
+				"Project session deletion is not supported by identity-bound transcript delete",
+			);
+		};
+		const sessionsRoot = path.resolve(verifiedTranscriptPath, "../..");
+		const scopeInput = {
+			cwd: inspected.headerCwd,
+			agentDir: path.resolve(sessionsRoot, ".."),
+			sessionsRoot,
+		};
+		// A project-local path may proceed only through an already prepared managed scope,
+		// never through scope preparation on an unowned project directory.
+		const resolved = projectSessionRoot ? resolveManagedGcScopeForRead(scopeInput) : resolveManagedScope(scopeInput);
+		if (resolved.kind === "error") {
+			if (projectSessionRoot) return refuseUnverifiedProjectPath();
+			throw new SessionDeleteVerificationError(
+				"containment",
+				`Could not resolve managed session scope: ${resolved.message}`,
+			);
+		}
+		const listing = listManagedCandidates(resolved.scope);
+		if (listing.kind !== "complete") {
+			if (projectSessionRoot) return refuseUnverifiedProjectPath();
+			throw new SessionDeleteVerificationError("identity", "Managed session scan did not grant deletion authority");
+		}
+		const exactCandidate = listing.owned.find(
+			item => path.resolve(item.path) === path.resolve(verifiedTranscriptPath),
+		);
+		let candidate =
+			exactCandidate ??
+			(projectSessionRoot
+				? undefined
+				: listing.owned.find(
+						item =>
+							sameResolvedTranscriptPath(item.path, verifiedTranscriptPath) &&
+							item.sessionId === expected.sessionId &&
+							sameTranscriptIdentity(item.identity, expected.identity),
+					));
+		if (projectSessionRoot) {
+			if (!candidate) return refuseUnverifiedProjectPath();
+			const bound = bindManagedCandidateDigest(candidate, resolved.scope);
+			if (
+				!bound ||
+				bound.sessionId !== expected.sessionId ||
+				bound.identity.sha256 !== expected.identity.sha256 ||
+				!sameTranscriptIdentity(bound.identity, expected.identity) ||
+				path.resolve(bound.identity.canonicalPath) !== path.resolve(verifiedTranscriptPath)
+			)
+				return refuseUnverifiedProjectPath();
+			candidate = bound;
+		}
+		if (!candidate) throw new SessionDeleteVerificationError("identity", "Managed candidate changed before deletion");
+		if (candidate.sessionId !== expected.sessionId)
+			throw new SessionDeleteVerificationError(
+				"identity",
+				"Managed candidate session id does not match expected authorization",
+			);
+		if (
+			!sameTranscriptIdentity(candidate.identity, expected.identity) ||
+			!sameResolvedTranscriptPath(candidate.identity.canonicalPath, verifiedTranscriptPath)
+		)
+			throw new SessionDeleteVerificationError(
+				"identity",
+				"Managed candidate identity does not match expected authorization",
+			);
+		// Use the listed directory-entry spelling for the verified delete and live-owner check.
+		const targetPath = candidate.path;
+		const deleted = await deleteManagedSessionCandidate(resolved.scope, candidate, {
+			path: targetPath,
+			sessionId: expected.sessionId,
+			identity: expected.identity,
+			assertNoLiveOwner: () => {
+				if (SessionManager.#hasLiveTranscriptOwner(expected.sessionId, targetPath)) throw new Error("session_live");
+			},
+		});
+		return mapVerifiedManagedDeleteOutcome(deleted);
+	}
+
 	/**
 	 * Run a delete under a scoped claim of the id `sessionPath`'s header names. A transcript without
 	 * a readable header names no session a claim could cover; a live holder always has a valid one.
@@ -28038,6 +29618,30 @@ export class SessionManager {
 	): Promise<boolean> {
 		const [listed] = await readSessionMetadata([filePath], storage, undefined, { throwOnReadError: true });
 		return listed !== undefined && sessionMatchesConfinement(listed, true);
+	}
+
+	/**
+	 * Sample a transcript's header, background/confinement, and file identity before an open
+	 * awaits settings. The sampled fingerprint is enforced again against the exact inspected
+	 * entries before hydration or sanitization.
+	 */
+	static inspectTranscriptOpenPreflight(
+		filePath: string,
+		storage: SessionStorage = new FileSessionStorage(),
+	): TranscriptOpenPreflight {
+		const header = inspectTranscriptHeaderBounded(filePath, storage, BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES, {
+			growing: true,
+		});
+		if (!header.ok) {
+			if (header.error.reason === "missing") return { fileExists: false, confined: false, cwd: undefined };
+			throw new Error(`Cannot determine transcript confinement: ${header.error.reason}.`);
+		}
+		return {
+			fileExists: true,
+			confined: header.inspection.confined,
+			cwd: header.inspection.cwd,
+			identity: header.inspection.identity,
+		};
 	}
 
 	/**
@@ -28423,6 +30027,7 @@ export class SessionManager {
 			manager.#flushed = true;
 			manager.#ensuredOnDisk = true;
 			manager.#openCommittedDigest = publishedDigest;
+			manager.#plainKnownTranscriptStat = manager.#plainForkBaseline(recorder.current());
 			manager.#managedPersistExpectedIdentity = managedForkTranscript?.identity;
 			if (manager.#effectiveSessionMemoryMode() !== "off" && manager.#sessionFile) {
 				const runtime = manager.#sidecarRuntime;
@@ -28849,6 +30454,22 @@ export class SessionManager {
 		storage: SessionStorage = new FileSessionStorage(),
 		ownership?: SessionOwnershipDecision,
 	): Promise<RecoveryHydrationOpenResult> {
+		return withManagedSessionOpenBarrier(managedSessionDeleteBarrierKey(identity.canonicalPath), () =>
+			SessionManager.#openExistingForRecoveryHydrationStrictUnbarriered(
+				identity,
+				destinationInput,
+				storage,
+				ownership,
+			),
+		);
+	}
+
+	static async #openExistingForRecoveryHydrationStrictUnbarriered(
+		identity: ResumeSessionIdentity,
+		destinationInput?: SessionDestinationInput,
+		storage: SessionStorage = new FileSessionStorage(),
+		ownership?: SessionOwnershipDecision,
+	): Promise<RecoveryHydrationOpenResult> {
 		const owner = resolveSessionOwnership(ownership);
 		const destination =
 			destinationInput === undefined
@@ -28920,6 +30541,10 @@ export class SessionManager {
 		if (!promotionPath) throw new Error("Recovery transcript promotion path is unavailable.");
 		const promotedSource = inspectResumeSessionFile(context.identity.canonicalPath, this.#storage);
 		if ("kind" in promotedSource) throw new Error("Recovery transcript became unavailable before publication.");
+		const promotedPlainSha256 =
+			this.destination.kind === "managed"
+				? undefined
+				: crypto.createHash("sha256").update(promotedSource.content).digest("hex");
 		const transition = this.#prepareResidentTextStoreTransition(
 			{
 				target: { sessionId: this.#sessionId, sessionFile: promotionPath },
@@ -28960,6 +30585,8 @@ export class SessionManager {
 		this.#recoveryPromotionTranscriptPath = undefined;
 		this.#commitResidentTextStoreTransition(transition);
 		this.#adoptManagedPersistIdentity(promotionPath);
+		if (promotedPlainSha256 !== undefined)
+			this.#plainKnownTranscriptStat = this.#plainPublicationBaseline(promotionPath, promotedPlainSha256);
 		writeTerminalBreadcrumb(this.cwd, promotionPath);
 		this.#recoveryHydrationContext = undefined;
 	}
@@ -28977,6 +30604,7 @@ export class SessionManager {
 		sessionMemoryMode: SessionMemoryMode = "shadow",
 		ownership?: SessionOwnershipDecision,
 		expectedConfinedRoot?: string,
+		expectedOpen?: ExpectedTranscriptOpen,
 	): Promise<StrictSessionOpenResult> {
 		const owner = resolveSessionOwnership(ownership);
 		// `off` and exempt run the open exactly as before ownership, with no added await.
@@ -28990,6 +30618,7 @@ export class SessionManager {
 				owner,
 				{ claim: undefined, outcome: { status: "none" } },
 				expectedConfinedRoot,
+				expectedOpen,
 			);
 		return SessionManager.#openExistingStrictUnderClaim(
 			identity,
@@ -28999,6 +30628,7 @@ export class SessionManager {
 			sessionMemoryMode,
 			owner,
 			expectedConfinedRoot,
+			expectedOpen,
 		);
 	}
 
@@ -29010,6 +30640,7 @@ export class SessionManager {
 		sessionMemoryMode: SessionMemoryMode,
 		owner: ResolvedSessionOwnership,
 		expectedConfinedRoot?: string,
+		expectedOpen?: ExpectedTranscriptOpen,
 	): Promise<StrictSessionOpenResult> {
 		// Claimed before the migration and the sanitize persist; handed to the manager once it exists,
 		// and released on every path that ends before that. Enforce refuses here, before anything exists.
@@ -29030,6 +30661,7 @@ export class SessionManager {
 				owner,
 				pending,
 				expectedConfinedRoot,
+				expectedOpen,
 			);
 		} finally {
 			pending.claim?.release();
@@ -29045,11 +30677,40 @@ export class SessionManager {
 		owner: ResolvedSessionOwnership,
 		pending: { claim: SessionOwnerClaim | undefined; readonly outcome: SessionClaimOutcome },
 		expectedConfinedRoot?: string,
+		expectedOpen?: ExpectedTranscriptOpen,
+	): Promise<StrictSessionOpenResult> {
+		return withManagedSessionOpenBarrier(managedSessionDeleteBarrierKey(identity.canonicalPath), () =>
+			SessionManager.#openExistingStrictClaimedUnbarriered(
+				identity,
+				destinationInput,
+				storage,
+				migrationPolicy,
+				sessionMemoryMode,
+				owner,
+				pending,
+				expectedConfinedRoot,
+				expectedOpen,
+			),
+		);
+	}
+
+	static async #openExistingStrictClaimedUnbarriered(
+		identity: ResumeSessionIdentity,
+		destinationInput: SessionDestinationInput | undefined,
+		storage: SessionStorage,
+		migrationPolicy: SessionDirectoryMigrationPolicy,
+		sessionMemoryMode: SessionMemoryMode,
+		owner: ResolvedSessionOwnership,
+		pending: { claim: SessionOwnerClaim | undefined; readonly outcome: SessionClaimOutcome },
+		expectedConfinedRoot?: string,
+		expectedOpen?: ExpectedTranscriptOpen,
 	): Promise<StrictSessionOpenResult> {
 		const destination =
 			destinationInput === undefined
 				? explicitDestination(path.dirname(identity.canonicalPath))
 				: destinationFor(getProjectDir(), destinationInput, storage);
+		if (expectedOpen?.identity !== undefined)
+			assertExpectedTranscriptPhysicalIdentity(expectedOpen.identity, identity);
 		let sessionPath = identity.canonicalPath;
 		if (destination.kind === "managed" && storage instanceof FileSessionStorage) {
 			try {
@@ -29077,12 +30738,25 @@ export class SessionManager {
 		}
 		const inspected = inspectResumeSessionFile(sessionPath, storage);
 		if ("kind" in inspected) return inspected;
-		if (sessionPath === identity.canonicalPath && !sameResumeIdentity(identity, inspected.identity)) {
+		const migrated = sessionPath !== identity.canonicalPath;
+		if (!migrated && !sameResumeIdentity(identity, inspected.identity)) {
+			return { kind: "error", reason: "identity-mismatch" };
+		}
+		if (
+			migrated &&
+			(inspected.identity.sessionId !== identity.sessionId || inspected.identity.sha256 !== identity.sha256)
+		) {
 			return { kind: "error", reason: "identity-mismatch" };
 		}
 
 		const entries = inspected.entries;
 		const header = entries[0] as SessionHeader;
+		const effectiveExpectedOpen = expectedOpen
+			? migrated
+				? rebindExpectedTranscriptIdentity(expectedOpen, inspected.identity)
+				: expectedOpen
+			: undefined;
+		if (effectiveExpectedOpen) assertExpectedTranscriptIdentity(effectiveExpectedOpen, header, inspected.identity);
 		if (expectedConfinedRoot !== undefined) {
 			const refusal = confinedTranscriptRootRefusal(
 				{ confined: isConfinedScope(header), cwd: header.cwd },
@@ -29102,6 +30776,7 @@ export class SessionManager {
 			undefined,
 			expectedConfinedRoot,
 		);
+		manager.#expectedOpenTranscript = effectiveExpectedOpen;
 		manager.#ownershipClaims.noteOutcome(identity.sessionId, pending.outcome);
 		if (pending.claim) manager.#ownershipClaims.add(pending.claim);
 		pending.claim = undefined;

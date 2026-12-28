@@ -1239,7 +1239,13 @@ jobs:
           key: bun-1.4.0-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
       - name: Install system deps
         run: bash scripts/ci-install-system-deps.sh
-      - run: bun install --frozen-lockfile
+      # setup-node already includes the matching headers. Don't fetch them again
+      # from nodejs.org for every Linux node-pty build.
+      - name: Install with setup-node headers
+        run: &install-with-node-headers |
+          node_root="$(node -p 'require("node:path").resolve(process.execPath, "../..")')"
+          test -f "$node_root/include/node/node.h"
+          npm_package_config_node_gyp_nodedir="$node_root" bun install --frozen-lockfile
       - name: Download native addon(s)
         if: ${{ matrix.native }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
@@ -1356,7 +1362,8 @@ jobs:
           key: bun-1.4.0-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
       - name: Install system deps
         run: bash scripts/ci-install-system-deps.sh
-      - run: bun install --frozen-lockfile
+      - name: Install with setup-node headers
+        run: *install-with-node-headers
       - name: Run affected task shard
         env:
           AFFECTED_TASK_KEYS: ${{ matrix.keys }}
@@ -1671,7 +1678,8 @@ jobs:
           key: bun-1.4.0-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
           restore-keys: |
             bun-1.4.0-${{ runner.os }}-
-      - run: bun install --frozen-lockfile
+      - name: Install with setup-node headers
+        run: *install-with-node-headers
       - name: Download state-gate native addon(s)
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:

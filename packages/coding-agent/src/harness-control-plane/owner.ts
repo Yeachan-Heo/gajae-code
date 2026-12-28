@@ -12,7 +12,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import * as crypto from "node:crypto";
 import { existsSync } from "node:fs";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import type { AgentWireOwnerObservation } from "../modes/shared/agent-wire/event-contract";
@@ -156,6 +156,8 @@ const DEFAULT_ACCEPT_TIMEOUT_MS = 60_000;
 const DEFAULT_CLEANUP_RETRY_MS = 500;
 const MAX_RETAINED_CLEANUP_FAILURES = 32;
 const FAILED_PROMPT = "prompt-terminal-failed";
+// Operate stops with these when it needs an operator. Rerunning checks cannot resolve them.
+const OPERATOR_HOLDS = new Set(["human-check-required", "fallback-codex-exec-requested", "invalid-vanish-receipt"]);
 
 /** The untouched state written by start without --detach. Also require no prior lease or events. */
 export function isUnlaunchedSession(state: SessionState): boolean {
@@ -419,7 +421,7 @@ export class RuntimeOwner {
 	#framePersistence: Required<NonNullable<OwnerOptions["framePersistence"]>>;
 
 	constructor(opts: OwnerOptions) {
-		this.ownerId = opts.ownerId ?? `owner-${randomUUID()}`;
+		this.ownerId = opts.ownerId ?? `owner-${crypto.randomUUID()}`;
 		this.#socketPath = controlSocketPath(opts.root, opts.sessionId);
 		this.#opts = {
 			root: opts.root,
@@ -541,12 +543,23 @@ export class RuntimeOwner {
 			!isTerminal(previous.lifecycle) &&
 			!previous.blockers.includes(FAILED_PROMPT) &&
 			previous.completionEventId &&
-			!previous.promptDispatchPending &&
-			!existing.some(event => event.eventId === previous.completionEventId)
+			!previous.promptDispatchPending
 		) {
-			this.#missingCompletion = { commandId: previous.promptCommandId, eventId: previous.completionEventId };
-			// Older validation writes could displace finalizing before its event append.
-			if (previous.lifecycle !== "finalizing") {
+			const missing = !existing.some(event => event.eventId === previous.completionEventId);
+			// A manual hold cannot become permission to retry, and an occupied event
+			// ID from another command cannot be repaired by a terminal replay.
+			if (
+				previous.blockers.some(blocker => OPERATOR_HOLDS.has(blocker)) ||
+				(!missing && !hasCommandCompletion(previous, existing))
+			) {
+				this.#recoveryFence = "prompt-identity-unknown";
+			} else {
+				if (missing)
+					this.#missingCompletion = { commandId: previous.promptCommandId, eventId: previous.completionEventId };
+			}
+			// Older validation writes could displace finalizing before or after its event
+			// append. Restore the fence so a retry never sends a completed command again.
+			if (previous.lifecycle !== "finalizing" && !this.#recoveryFence) {
 				previous.lifecycle = "finalizing";
 				await this.#framePersistence.writeSessionState(root, previous);
 			}
@@ -704,7 +717,7 @@ export class RuntimeOwner {
 								if (!state || isTerminal(state.lifecycle)) return;
 								delete state.promptDispatchPending;
 								state.promptCommandId = commandId;
-								state.promptDigest = createHash("sha256").update(prompt).digest("hex");
+								state.promptDigest = crypto.createHash("sha256").update(prompt).digest("hex");
 								state.promptStartPending = true;
 								state.lifecycle = "submitted";
 								delete state.completionEventId;
@@ -753,7 +766,7 @@ export class RuntimeOwner {
 	}
 
 	async #emitMapped(mapped: AgentWireOwnerObservation, commandId: unknown, failed: boolean): Promise<void> {
-		let eventId: string = randomUUID();
+		let eventId: string = crypto.randomUUID();
 		if (mapped.kind === "rpc_agent_completed") {
 			const applicable = await this.#withLifecycleMutation(async () => {
 				const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
@@ -837,7 +850,7 @@ export class RuntimeOwner {
 		kind: string,
 		evidence: Record<string, unknown>,
 		framePersistence = false,
-		eventId: string = randomUUID(),
+		eventId: string = crypto.randomUUID(),
 	): Promise<void> {
 		const lease = await readLease(this.#opts.root, this.#opts.sessionId);
 		// Single-writer guard: only emit while we still hold a live lease.
@@ -1006,13 +1019,13 @@ export class RuntimeOwner {
 			if (state.lifecycle === "finalizing" && (lifecycle === "observing" || lifecycle === "submitted")) {
 				return { state, persisted: false };
 			}
-			// Legacy owners persisted finalizing before appending the terminal.
-			// A missing terminal cannot authorize another send after failed checks.
+			// Failed checks do not undo a dispatch. Keep both bound completions and
+			// incomplete legacy terminals fenced until finalization can be retried.
 			const keepDispatchFence =
 				lifecycle === "blocked" &&
 				state.lifecycle === "finalizing" &&
-				state.promptCommandId === undefined &&
-				!isUndispatchedReview(state, await readEvents(this.#opts.root, this.#opts.sessionId, 0));
+				(!!state.promptCommandId ||
+					!isUndispatchedReview(state, await readEvents(this.#opts.root, this.#opts.sessionId, 0)));
 			if (!keepDispatchFence) state.lifecycle = lifecycle;
 			if (blockers) state.blockers = blockers;
 			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
@@ -1285,7 +1298,7 @@ export class RuntimeOwner {
 					commitUnderTest: commit,
 				};
 				const receipt = buildReceipt<ValidationEvidence>({
-					receiptId: `val-${Date.now()}-${randomBytes(4).toString("hex")}`,
+					receiptId: `val-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
 					sessionId: this.#opts.sessionId,
 					family: "validation",
 					source: "owner",
@@ -1328,7 +1341,7 @@ export class RuntimeOwner {
 				forbiddenActions: dirty ? ["restart-clean", "delete", "reset"] : [],
 			};
 			const receipt = buildReceipt<VanishEvidence>({
-				receiptId: `vanish-${Date.now()}-${randomBytes(4).toString("hex")}`,
+				receiptId: `vanish-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
 				sessionId: this.#opts.sessionId,
 				family: "vanish",
 				source: "owner",
@@ -1395,7 +1408,7 @@ export class RuntimeOwner {
 		if (
 			state.lifecycle === "finalizing" &&
 			state.promptDigest &&
-			state.promptDigest !== createHash("sha256").update(goal).digest("hex")
+			state.promptDigest !== crypto.createHash("sha256").update(goal).digest("hex")
 		)
 			return this.#response(state, { reason: "prompt-goal-mismatch" }, false, "prompt-goal-mismatch");
 		if (isTerminal(state.lifecycle))
@@ -1475,7 +1488,7 @@ export class RuntimeOwner {
 		const workspace = state.handle.workspace;
 		const reviewOnly = state.handle.mode === "review";
 		let legacyCommandId: string | undefined;
-		if (state.lifecycle === "finalizing" && state.promptCommandId === undefined) {
+		if (state.lifecycle === "finalizing" && !state.promptCommandId) {
 			const events = await readEvents(this.#opts.root, this.#opts.sessionId, 0);
 			if (!isUndispatchedReview(state, events)) {
 				const transport = this.#opts.transport;
@@ -1533,7 +1546,7 @@ export class RuntimeOwner {
 		const persisted = await this.#persistValidationLifecycle(
 			signal,
 			fin.completed ? "completed" : "blocked",
-			fin.completed ? (legacyCommandId ? [] : undefined) : fin.blockers,
+			fin.completed ? (legacyCommandId || state.promptCommandId ? [] : undefined) : fin.blockers,
 		);
 		if (!persisted.persisted) {
 			return this.#response(persisted.state, { canceled: signal.aborted, finalize: fin }, false);
