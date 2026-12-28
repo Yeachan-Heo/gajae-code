@@ -15,6 +15,7 @@ import { initTheme } from "../src/modes/theme/theme";
 import type { CompactionQueuedMessage, ComposerSubmissionOptions, InteractiveModeContext } from "../src/modes/types";
 import type { QueuedMessageEditEntry } from "../src/session/agent-session";
 import { ManagedAppendIdentityMismatchError } from "../src/session/internal/managed-session-storage";
+import * as externalEditor from "../src/utils/external-editor";
 import type { LoadedPastedImageBatch, LoadPastedImageBatchOptions } from "../src/utils/pasted-image-loading";
 import { formatPastedImageReference } from "../src/utils/pasted-image-path";
 
@@ -375,6 +376,32 @@ beforeAll(() => {
 });
 
 describe("InputController keybinding setup", () => {
+	it("finishes Windows key delivery before handing inherited stdin to the editor", async () => {
+		const { ctx, editor } = await createContext();
+		const controller = new InputController(ctx);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		const events: string[] = [];
+		ctx.ui.suspend = () => {
+			events.push("suspend");
+		};
+		ctx.ui.start = () => {
+			events.push("resume");
+		};
+		const command = vi.spyOn(externalEditor, "getEditorCommand").mockReturnValue("test-editor");
+		const open = vi.spyOn(externalEditor, "openInEditor").mockResolvedValue("edited draft");
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			setImmediate(() => events.push("read finished"));
+			await controller.openExternalEditor();
+			expect(events).toEqual(["read finished", "suspend", "resume"]);
+			expect(editor.getText()).toBe("edited draft");
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+			open.mockRestore();
+			command.mockRestore();
+		}
+	});
+
 	it("reports model, streaming, and unfinished action availability", async () => {
 		const { InputController, ctx } = await createContext();
 		const session = ctx.session as unknown as {

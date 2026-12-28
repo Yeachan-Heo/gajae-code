@@ -102,10 +102,14 @@ export function createProviderSendFreshness(
 					});
 		if (!row) return false;
 		if (row === model) return true;
-		return isDeepStrictEqual(
-			{ ...model, headers: registry.getRequestHeaders(model, undefined) },
-			{ ...row, headers: registry.getRequestHeaders(row, undefined) },
-		);
+		// Cached rows can omit optional fields that a rebuilt catalog writes
+		// as undefined (e.g. isOAuth, longContextPricing). Compare the union
+		// of top-level fields by value, keeping nested definitions strict.
+		const definition = (entry: Model<Api>) => {
+			const fields = { ...entry, headers: registry.getRequestHeaders(entry, undefined) };
+			return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
+		};
+		return isDeepStrictEqual(definition(model), definition(row));
 	};
 
 	const decide = (): Promise<void> | undefined => {
