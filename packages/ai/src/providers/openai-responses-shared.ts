@@ -29,7 +29,6 @@ import {
 	type Api,
 	type AssistantMessage,
 	type ImageContent,
-	type Message,
 	type Model,
 	parseResolvedServiceTier,
 	resolveServiceTier,
@@ -401,12 +400,18 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 	return outputItems;
 }
 
-/** True when a native request would project selected JPEG frames from a read result. */
-export function hasReadVideoFileFrames(messages: readonly Message[]): boolean {
-	return messages.some(message => {
-		if (message.role !== "toolResult") return false;
-		const output = readVideoFileOutput(message);
-		return output !== undefined && output.reference.codexPreview === undefined && output.frames !== undefined;
+/** Inspect the serialized request: stale calls and over-budget frames may already be gone.
+ * Ordinary images precede references; only selected frames follow a reference in the same batch. */
+export function hasReadVideoFileFrames(input: readonly unknown[]): boolean {
+	return input.some(item => {
+		const { content } = item as { content?: unknown };
+		if (!Array.isArray(content)) return false;
+		let referenced = false;
+		for (const part of content) {
+			if (part?.type === "input_video_reference") referenced = true;
+			if (referenced && part?.type === "input_image") return true;
+		}
+		return false;
 	});
 }
 
@@ -453,6 +458,10 @@ export function appendResponsesToolResultMessages<TApi extends Api>(
 					{ type: "input_text", text: `Video from call_id=${callId}` } satisfies ResponseInputText,
 					...(videoInputParts([videoFile.reference]) as unknown as ResponseInputContent[]),
 				);
+				if (!supportsImages && videoFile.frames?.length) {
+					videoParts.push({ type: "input_text", text: NON_VISION_IMAGE_PLACEHOLDER });
+					continue;
+				}
 				for (const frame of videoFile.frames ?? []) {
 					videoParts.push(
 						{

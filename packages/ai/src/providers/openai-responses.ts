@@ -389,8 +389,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 			const premiumRequestsTotal = copilotPremiumRequests;
 			const providerSessionState = getOpenAIResponsesProviderSessionState(model, options?.providerSessionState);
 			let { params } = buildParams(model, context, options, providerSessionState, cacheRetention, baseUrl);
-			const nativeReadVideoFrames =
-				canSendVideo(model, context, baseUrl) && hasReadVideoFileFrames(context.messages);
+			const nativeReadVideoFrames = Array.isArray(params.input) && hasReadVideoFileFrames(params.input);
 			const replacementPayload = await options?.onPayload?.(
 				params,
 				undefined,

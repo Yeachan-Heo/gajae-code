@@ -439,6 +439,35 @@ describe("read video_file projection", () => {
 		}
 	});
 
+	test("dispatches a stale read as text when compaction removed its call", async () => {
+		const orphan = makeReadResult("call_1|fc_1", makeReference(), [
+			{ timestamp_seconds: 2, image_url: selectedFrame },
+		]);
+		let sent = "";
+		await streamOpenAIResponses(native, makeContext([orphan]), {
+			apiKey: "test-key",
+			requestMaxRetries: 0,
+			fetch: (async (_url: unknown, init?: RequestInit) => {
+				sent = String(init?.body);
+				return Response.json({ error: { message: "stop" } }, { status: 400 });
+			}) as typeof fetch,
+		}).result();
+		expect(sent).toContain("stale-tool-result");
+		expect(sent).not.toMatch(/input_video_reference|input_image|base64/);
+	});
+
+	test("keeps the native reference but omits selected JPEGs when vision is disabled", () => {
+		const result = makeReadResult("call_1|fc_1", makeReference(), [
+			{ timestamp_seconds: 2, image_url: selectedFrame },
+		]);
+		const context = makeContext([makeAssistant(native, ["call_1|fc_1"]), result]);
+		const { params } = buildParams({ ...native, input: ["text"] }, context, undefined, undefined, "none");
+		const sent = JSON.stringify(params.input);
+		expect(sent).toContain("input_video_reference");
+		expect(sent).toContain("image omitted");
+		expect(sent).not.toMatch(/input_image|base64/);
+	});
+
 	test("fails closed before dispatch when a native hook changes the model or tools for selected frames", async () => {
 		const result = makeReadResult("call_1|fc_1", makeReference(), [
 			{ timestamp_seconds: 2, image_url: selectedFrame },
