@@ -5,7 +5,12 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { ControlServer, callEndpoint } from "../../src/harness-control-plane/control-endpoint";
 import { defaultFinalizeChecks, ValidationObservationUncertainError } from "../../src/harness-control-plane/finalize";
-import { RuntimeOwner, resolveOwner, resolveOwnerLive } from "../../src/harness-control-plane/owner";
+import {
+	isUnlaunchedSession,
+	RuntimeOwner,
+	resolveOwner,
+	resolveOwnerLive,
+} from "../../src/harness-control-plane/owner";
 import { acquireLease, heartbeat, readLease, releaseLease } from "../../src/harness-control-plane/session-lease";
 import type {
 	HarnessSessionTransport,
@@ -136,6 +141,46 @@ beforeEach(async () => {
 afterEach(async () => {
 	await owner?.stop();
 	await rm(root, { recursive: true, force: true });
+});
+
+describe("isUnlaunchedSession", () => {
+	it("requires unchanged timestamps", () => {
+		const now = new Date().toISOString();
+		const state: SessionState = {
+			schemaVersion: SESSION_SCHEMA_VERSION,
+			sessionId: SID,
+			lifecycle: "started",
+			promptCommandId: null,
+			harness: "gajae-code",
+			handle: {
+				sessionId: SID,
+				harness: "gajae-code",
+				repo: null,
+				workspace: root,
+				branch: "feat/x",
+				base: null,
+				issueOrPr: null,
+				processHandle: { kind: "runtime-owner", ownerId: null, pid: null },
+				sdkHandle: { kind: "sdk-session-endpoint", sessionId: SID },
+				ownerHandle: { leasePath: path.join(root, "owner.lease"), endpoint: null, heartbeatAt: null },
+				routerHandle: {
+					kind: "default-in-owner",
+					policy: "default",
+					eventsPath: sessionPaths(root, SID).events,
+				},
+				viewportHandle: { kind: "event-monitor", tmuxSessionName: null, viewOnly: true },
+				startedAt: now,
+				updatedAt: now,
+			},
+			retries: {},
+			blockers: [],
+			createdAt: now,
+			updatedAt: now,
+		};
+
+		expect(isUnlaunchedSession(state)).toBe(true);
+		expect(isUnlaunchedSession({ ...state, updatedAt: new Date(Date.parse(now) + 1_000).toISOString() })).toBe(false);
+	});
 });
 
 describe("RuntimeOwner (in-process integration)", () => {

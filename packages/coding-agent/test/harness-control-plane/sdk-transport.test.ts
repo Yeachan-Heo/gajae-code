@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { callEndpoint } from "../../src/harness-control-plane/control-endpoint";
 import { RuntimeOwner } from "../../src/harness-control-plane/owner";
@@ -305,7 +305,10 @@ describe("SDK harness transport response validation", () => {
 			type: "event",
 			payload: { type: "agent_start", sessionId: "session", commandId: "client-ref" },
 		});
-		await expect(sdkTransport.waitForAgentStart(afterCursor, 20, "command-id")).resolves.toBeNull();
+		await expect(sdkTransport.waitForAgentStart(afterCursor, 20, "command-id")).resolves.toEqual({
+			cursor: afterCursor + 1,
+			commandIdMissing: true,
+		});
 
 		emitFrame({
 			type: "event",
@@ -322,7 +325,10 @@ describe("SDK harness transport response validation", () => {
 		const afterCursor = sdkTransport.eventCursor();
 		emitFrame({ type: "event", payload: { type: "agent_start", sessionId: "session" } });
 		emitFrame({ type: "event", payload: { type: "agent_end", sessionId: "session" } });
-		await expect(sdkTransport.waitForAgentStart(afterCursor, 20, "command-id")).resolves.toBeNull();
+		await expect(sdkTransport.waitForAgentStart(afterCursor, 20, "command-id")).resolves.toEqual({
+			cursor: afterCursor + 1,
+			commandIdMissing: true,
+		});
 	});
 
 	it("captures a correlated start that arrives before waitForAgentStart is called", async () => {
@@ -427,6 +433,12 @@ describe("SDK harness transport response validation", () => {
 				frameListener = listener;
 				return () => {};
 			},
+			onReconnect:
+				(_listener: () => void): (() => void) =>
+				() => {},
+			onDisconnect:
+				(_listener: () => void): (() => void) =>
+				() => {},
 			onReconnectFailed: (_listener: () => void): void => {},
 			hasHostCapability: (capability: string): boolean => capability === TURN_PROMPT_CORRELATION_CAPABILITY,
 			request: async (): Promise<unknown> => baseline.replay,
@@ -625,7 +637,7 @@ describe("SDK harness prompt acceptance", () => {
 		"exhausted reconnect",
 	]) {
 		it(`settles only the acknowledged command on successful SDK reconnect: ${scenario}`, async () => {
-			const root = await mkdtemp(path.join(tmpdir(), "h"));
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
 			const sessionId = "session";
 			const commandId = "command-id";
 			const retry = scenario === "restored ACK with rejected replay retried on observe";
@@ -773,7 +785,7 @@ describe("SDK harness prompt acceptance", () => {
 				try {
 					await owner?.stop();
 				} finally {
-					await rm(root, { recursive: true, force: true });
+					await fs.rm(root, { recursive: true, force: true });
 				}
 			}
 		});
@@ -781,7 +793,7 @@ describe("SDK harness prompt acceptance", () => {
 
 	for (const scenario of ["legacy submitted", "generation_reset", "sequence_gap", "empty replay"]) {
 		it(`fences an unresolved prior command on idle restore: ${scenario}`, async () => {
-			const root = await mkdtemp(path.join(tmpdir(), "h"));
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
 			const sessionId = "session";
 			const legacy = scenario === "legacy submitted";
 			const now = new Date().toISOString();
@@ -861,7 +873,7 @@ describe("SDK harness prompt acceptance", () => {
 				try {
 					await owner?.stop();
 				} finally {
-					await rm(root, { recursive: true, force: true });
+					await fs.rm(root, { recursive: true, force: true });
 				}
 			}
 		});
@@ -869,7 +881,7 @@ describe("SDK harness prompt acceptance", () => {
 
 	for (const scenario of ["matching", "displaced by validation", "empty", "foreign", "failed"]) {
 		it(`restores finalizing without its durable completion event: ${scenario} replay`, async () => {
-			const root = await mkdtemp(path.join(tmpdir(), "h"));
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
 			const sessionId = "session";
 			const commandId = "previous";
 			const completionEventId = "missing-end";
@@ -992,7 +1004,7 @@ describe("SDK harness prompt acceptance", () => {
 				try {
 					await owner?.stop();
 				} finally {
-					await rm(root, { recursive: true, force: true });
+					await fs.rm(root, { recursive: true, force: true });
 				}
 			}
 		});
@@ -1006,7 +1018,7 @@ describe("SDK harness prompt acceptance", () => {
 		"validation blocked",
 	]) {
 		it(`recovers a submitted ACK across owner attachment: ${scenario}`, async () => {
-			const root = await mkdtemp(path.join(tmpdir(), "h"));
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
 			const sessionId = "session";
 			const commandId = "command-id";
 			const failed = scenario === "replayed failure";
@@ -1103,7 +1115,7 @@ describe("SDK harness prompt acceptance", () => {
 				try {
 					await owner?.stop();
 				} finally {
-					await rm(root, { recursive: true, force: true });
+					await fs.rm(root, { recursive: true, force: true });
 				}
 			}
 		});
@@ -1216,14 +1228,36 @@ describe("SDK harness prompt acceptance", () => {
 		await expect(sdk.waitForAgentStart(0, 5, commandId)).resolves.toEqual({ cursor: 1 });
 
 		const waiting = sdk.waitForAgentStart(sdk.eventCursor(), 1000, commandId);
-		emit(event("agent_start"));
 		emit({ ...event("agent_start"), commandId: "other-command" });
 		emit(promptStart());
-		await expect(waiting).resolves.toEqual({ cursor: 5 });
+		await expect(waiting).resolves.toEqual({ cursor: 4 });
 
 		const unrelated = sdk.waitForAgentStart(sdk.eventCursor(), 5, commandId);
-		emit(event("agent_start"));
+		emit({ ...event("agent_start"), commandId: "other-command" });
 		await expect(unrelated).resolves.toBeNull();
+	});
+
+	it("returns a defined result when the host starts without a commandId", async () => {
+		responses = validResponses();
+		let emit!: (frame: Record<string, unknown>) => void;
+		const sdk = await transport({
+			...client,
+			onFrame: listener => {
+				emit = listener;
+			},
+			control: async (_operation: string, input: Record<string, unknown>) => {
+				setTimeout(() => emit(event("agent_start")), 0);
+				return withEchoedClientRef(responses.control, input);
+			},
+		});
+		const startedAt = Date.now();
+		await expect(singleFlightAccept(sdk, "hello", 10_000)).resolves.toMatchObject({
+			accepted: false,
+			reason: "agent-start-without-command-id",
+			commandId: "command-id",
+			agentStartCursor: null,
+		});
+		expect(Date.now() - startedAt).toBeLessThan(1_000);
 	});
 
 	it("ignores a live start explicitly attributed to another command", async () => {
@@ -1278,6 +1312,349 @@ describe("SDK harness prompt acceptance", () => {
 		const waiting = sdk.waitForAgentStart(sdk.eventCursor(), 1000);
 		emit(event("agent_start"));
 		await expect(waiting).resolves.toEqual({ cursor: 4 });
+	});
+});
+
+describe("SDK harness terminal replay recovery", () => {
+	const sessionId = "session";
+	const commandId = "command-id";
+	const tick = () => {
+		const pending = Promise.withResolvers<void>();
+		setImmediate(() => pending.resolve());
+		return pending.promise;
+	};
+	const terminalEnd = (id = commandId) => ({
+		type: "event",
+		payload: { type: "agent_end", sessionId, commandId: id },
+	});
+	const foreignEnd = () => terminalEnd("other");
+	const promptStart = () => ({
+		type: "event",
+		payload: { type: "agent_start", sessionId, commandId, turnId: "turn-id" },
+	});
+	const replayResponse = (events: Record<string, unknown>[], gap = false) => ({
+		type: "event_replay_result",
+		id: "r",
+		ok: true,
+		generation: 0,
+		lastSeq: events.length,
+		events,
+		...(gap ? { gap: { kind: "sequence_gap", fromSeq: 0, toSeq: 1, resyncQueries: [] } } : {}),
+	});
+	const completionEvents = async (root: string) =>
+		(await readEvents(root, sessionId, 0)).filter(
+			event => event.kind === "rpc_agent_completed" || event.kind === "rpc_agent_failed",
+		);
+	const seedSubmitted = async (root: string) => {
+		const now = new Date().toISOString();
+		await writeSessionState(root, {
+			schemaVersion: SESSION_SCHEMA_VERSION,
+			sessionId,
+			lifecycle: "submitted",
+			promptStartPending: true,
+			promptCommandId: commandId,
+			harness: "gajae-code",
+			handle: { sessionId, harness: "gajae-code", workspace: root, branch: "feat/test" } as SessionHandle,
+			retries: {},
+			blockers: [],
+			createdAt: now,
+			updatedAt: now,
+		});
+	};
+
+	for (const replayState of ["empty", "gap"] as const) {
+		it(`retries a successful reconnect replay without the terminal on a later observe: ${replayState}`, async () => {
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
+			let owner: RuntimeOwner | undefined;
+			try {
+				await seedSubmitted(root);
+				responses = validResponses();
+				let requests = 0;
+				let reconnect!: () => void;
+				const sdk = await transport({
+					...client,
+					onReconnect: listener => {
+						reconnect = listener;
+						return () => {};
+					},
+					request: async () => {
+						requests++;
+						return responses.replay;
+					},
+				});
+				owner = new RuntimeOwner({ root, sessionId, transport: sdk, acceptanceTimeoutMs: 100 });
+				const { socketPath } = await owner.start();
+				expect(requests).toBe(1);
+
+				responses.replay = replayResponse([], replayState === "gap");
+				reconnect();
+				await tick();
+				expect(requests).toBe(2);
+				expect(await completionEvents(root)).toHaveLength(0);
+				expect((await readSessionState(root, sessionId))?.promptStartPending).toBe(true);
+
+				responses.replay = replayResponse([promptStart(), foreignEnd(), terminalEnd(), terminalEnd()]);
+				expect(await callEndpoint(socketPath, { verb: "observe", input: {} })).toMatchObject({ ok: true });
+				await tick();
+				expect(requests).toBe(3);
+				expect(await callEndpoint(socketPath, { verb: "observe", input: {} })).toMatchObject({ ok: true });
+				const settled = await completionEvents(root);
+				expect(settled).toHaveLength(1);
+				expect(settled[0]).toMatchObject({ kind: "rpc_agent_completed", evidence: { commandId } });
+			} finally {
+				try {
+					await owner?.stop();
+				} finally {
+					await fs.rm(root, { recursive: true, force: true });
+				}
+			}
+		});
+	}
+
+	for (const replayState of ["empty", "gap"] as const) {
+		it(`retries an initial replay without the terminal on a later observe: ${replayState}`, async () => {
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
+			let owner: RuntimeOwner | undefined;
+			try {
+				await seedSubmitted(root);
+				responses = validResponses();
+				responses.replay = replayResponse([], replayState === "gap");
+				let requests = 0;
+				const sdk = await transport({
+					...client,
+					request: async () => {
+						requests++;
+						return responses.replay;
+					},
+				});
+				owner = new RuntimeOwner({ root, sessionId, transport: sdk, acceptanceTimeoutMs: 100 });
+				const { socketPath } = await owner.start();
+				expect(requests).toBe(1);
+				expect(await completionEvents(root)).toHaveLength(0);
+				expect((await readSessionState(root, sessionId))?.promptStartPending).toBe(true);
+
+				// The terminal lands in the retained event ring after attachment while
+				// its live broadcast is dropped, so only observation retry can recover it.
+				responses.replay = replayResponse([promptStart(), foreignEnd(), terminalEnd(), terminalEnd()]);
+				expect(await callEndpoint(socketPath, { verb: "observe", input: {} })).toMatchObject({ ok: true });
+				await tick();
+				expect(requests).toBe(2);
+				expect(await callEndpoint(socketPath, { verb: "observe", input: {} })).toMatchObject({ ok: true });
+				const settled = await completionEvents(root);
+				expect(settled).toHaveLength(1);
+				expect(settled[0]).toMatchObject({ kind: "rpc_agent_completed", evidence: { commandId } });
+			} finally {
+				try {
+					await owner?.stop();
+				} finally {
+					await fs.rm(root, { recursive: true, force: true });
+				}
+			}
+		});
+	}
+
+	it("re-arms terminal replay retry after repeated failures", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
+		let owner: RuntimeOwner | undefined;
+		try {
+			await seedSubmitted(root);
+			responses = validResponses();
+			let requests = 0;
+			let reconnect!: () => void;
+			const sdk = await transport({
+				...client,
+				onReconnect: listener => {
+					reconnect = listener;
+					return () => {};
+				},
+				request: async () => {
+					requests++;
+					if (requests >= 2 && requests <= 4) throw new Error("replay failed");
+					return responses.replay;
+				},
+			});
+			owner = new RuntimeOwner({ root, sessionId, transport: sdk, acceptanceTimeoutMs: 100 });
+			const { socketPath } = await owner.start();
+			const observe = async () => {
+				expect(await callEndpoint(socketPath, { verb: "observe", input: {} })).toMatchObject({ ok: true });
+				await tick();
+			};
+
+			reconnect();
+			await tick();
+			expect(requests).toBe(2);
+			expect(await completionEvents(root)).toHaveLength(0);
+
+			responses.replay = replayResponse([promptStart(), terminalEnd(), terminalEnd()]);
+			await observe();
+			expect(requests).toBe(3);
+			expect(await completionEvents(root)).toHaveLength(0);
+			await observe();
+			expect(requests).toBe(4);
+			expect(await completionEvents(root)).toHaveLength(0);
+			await observe();
+			expect(requests).toBe(5);
+			await observe();
+			const settled = await completionEvents(root);
+			expect(settled).toHaveLength(1);
+			expect(settled[0]).toMatchObject({ kind: "rpc_agent_completed", evidence: { commandId } });
+		} finally {
+			try {
+				await owner?.stop();
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		}
+	});
+
+	it("starts only one replay when two observations race", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
+		let owner: RuntimeOwner | undefined;
+		try {
+			await seedSubmitted(root);
+			responses = validResponses();
+			let requests = 0;
+			let reconnect!: () => void;
+			const replayStarted = Promise.withResolvers<void>();
+			const replayGate = Promise.withResolvers<void>();
+			const sdk = await transport({
+				...client,
+				onReconnect: listener => {
+					reconnect = listener;
+					return () => {};
+				},
+				request: async () => {
+					requests++;
+					if (requests === 2) throw new Error("reconnect replay rejected");
+					if (requests === 3) {
+						replayStarted.resolve();
+						await replayGate.promise;
+					}
+					return responses.replay;
+				},
+			});
+			owner = new RuntimeOwner({ root, sessionId, transport: sdk, acceptanceTimeoutMs: 100 });
+			const { socketPath } = await owner.start();
+
+			reconnect();
+			await tick();
+			expect(requests).toBe(2);
+			responses.replay = replayResponse([terminalEnd(), terminalEnd()]);
+
+			const first = callEndpoint(socketPath, { verb: "observe", input: {} });
+			const second = callEndpoint(socketPath, { verb: "observe", input: {} });
+			await replayStarted.promise;
+			await Promise.all([first, second]);
+			await tick();
+			expect(requests).toBe(3);
+
+			replayGate.resolve();
+			await tick();
+			expect(await callEndpoint(socketPath, { verb: "observe", input: {} })).toMatchObject({ ok: true });
+			const settled = await completionEvents(root);
+			expect(settled).toHaveLength(1);
+			expect(settled[0]).toMatchObject({ kind: "rpc_agent_completed", evidence: { commandId } });
+			expect(requests).toBe(3);
+		} finally {
+			try {
+				await owner?.stop();
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		}
+	});
+
+	it("drops a replayed terminal from an older reconnect epoch", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
+		let owner: RuntimeOwner | undefined;
+		try {
+			await seedSubmitted(root);
+			responses = validResponses();
+			let requests = 0;
+			let reconnect!: () => void;
+			const staleStarted = Promise.withResolvers<void>();
+			const staleGate = Promise.withResolvers<void>();
+			const sdk = await transport({
+				...client,
+				onReconnect: listener => {
+					reconnect = listener;
+					return () => {};
+				},
+				request: async () => {
+					requests++;
+					if (requests === 2) {
+						staleStarted.resolve();
+						await staleGate.promise;
+						return replayResponse([terminalEnd()]);
+					}
+					if (requests === 3) return replayResponse([foreignEnd(), terminalEnd(), terminalEnd()]);
+					return responses.replay;
+				},
+			});
+			owner = new RuntimeOwner({ root, sessionId, transport: sdk, acceptanceTimeoutMs: 100 });
+			const { socketPath } = await owner.start();
+
+			reconnect();
+			await staleStarted.promise;
+			expect(requests).toBe(2);
+			reconnect();
+			await tick();
+			expect(requests).toBe(3);
+			expect(await callEndpoint(socketPath, { verb: "observe", input: {} })).toMatchObject({ ok: true });
+			expect(await completionEvents(root)).toHaveLength(1);
+
+			staleGate.resolve();
+			await tick();
+			expect(await callEndpoint(socketPath, { verb: "observe", input: {} })).toMatchObject({ ok: true });
+			const settled = await completionEvents(root);
+			expect(settled).toHaveLength(1);
+			expect(settled[0]).toMatchObject({ kind: "rpc_agent_completed", evidence: { commandId } });
+			expect(requests).toBe(3);
+		} finally {
+			try {
+				await owner?.stop();
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		}
+	});
+
+	it("drops a replay that resolves after close", async () => {
+		responses = validResponses();
+		let requests = 0;
+		let reconnect!: () => void;
+		const replayStarted = Promise.withResolvers<void>();
+		const replayGate = Promise.withResolvers<void>();
+		const delivered: Record<string, unknown>[] = [];
+		const sdk = await transport({
+			...client,
+			onReconnect: listener => {
+				reconnect = listener;
+				return () => {};
+			},
+			request: async () => {
+				requests++;
+				if (requests === 2) {
+					replayStarted.resolve();
+					await replayGate.promise;
+					return replayResponse([terminalEnd()]);
+				}
+				return responses.replay;
+			},
+		});
+		const unsubscribe = sdk.onEventFrame?.(frame => delivered.push(frame), commandId);
+		expect(typeof unsubscribe).toBe("function");
+		reconnect();
+		await replayStarted.promise;
+		expect(requests).toBe(2);
+
+		await sdk.close();
+		replayGate.resolve();
+		await tick();
+		expect(delivered).toEqual([]);
+		await sdk.getState();
+		await tick();
+		expect(requests).toBe(2);
 	});
 });
 

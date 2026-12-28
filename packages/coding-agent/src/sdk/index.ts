@@ -121,5 +121,6 @@ export * from "./session-directory";
 export * from "./settings-catalog";
 export * from "./side-conversation";
 export * from "./subsession-service";
+export * from "./transcript-delete";
 export * from "./turn-result";
 export * from "./workflow-gates";

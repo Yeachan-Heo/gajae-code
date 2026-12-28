@@ -60,14 +60,24 @@ export class PromptNotAdmittedError extends Error {
 	}
 }
 
+/** Result of waiting for a live agent start. */
+export interface AgentStartResult {
+	cursor: number;
+	/** The host started a run without a commandId, so it cannot be bound to the acknowledged prompt. */
+	commandIdMissing?: true;
+}
+
 /** SDK-backed transport contract for a live harness session. */
 export interface HarnessSessionTransport {
 	getState(): Promise<SessionStateSnapshot>;
 	/** Throws PromptNotAdmittedError only with proof that the prompt did not run; any other error leaves it unknown. */
 	sendPrompt(prompt: string, options?: SendPromptOptions): Promise<PromptDispatchAck>;
 	eventCursor(): number;
-	/** Require a live start strictly after the cursor and, when supplied, an exact command ID match. */
-	waitForAgentStart(afterCursor: number, timeoutMs: number, commandId?: string): Promise<{ cursor: number } | null>;
+	/**
+	 * Require a live start strictly after the cursor and, when supplied, an exact command ID match.
+	 * A live start without a commandId resolves `{ commandIdMissing: true }` instead of waiting for timeout.
+	 */
+	waitForAgentStart(afterCursor: number, timeoutMs: number, commandId?: string): Promise<AgentStartResult | null>;
 	/** Host capability evidence; false rejects dispatch before sending. */
 	supportsPromptCorrelation?(): boolean;
 	/** Durable host lookup for a previously dispatched clientRef after owner loss. */
@@ -143,7 +153,12 @@ export async function singleFlightAccept(
 		// Frames arriving during that write cannot belong to this request.
 		if (hooks.beforeDispatch) await hooks.beforeDispatch({ clientRef, promptDigest });
 		const preSubmitCursor = transport.eventCursor();
-		const { commandId, turnId, clientRef: acknowledgedClientRef, ack } = await transport.sendPrompt(prompt, {
+		const {
+			commandId,
+			turnId,
+			clientRef: acknowledgedClientRef,
+			ack,
+		} = await transport.sendPrompt(prompt, {
 			clientRef,
 		});
 		if (ack === false) {
@@ -171,10 +186,10 @@ export async function singleFlightAccept(
 			await hooks.onAcknowledged({ clientRef, commandId, turnId, preSubmitCursor });
 		}
 		const started = await transport.waitForAgentStart(preSubmitCursor, timeoutMs, commandId);
-		if (!started) {
+		if (!started || started.commandIdMissing) {
 			return {
 				accepted: false,
-				reason: "no-agent-start-within-timeout",
+				reason: started ? "agent-start-without-command-id" : "no-agent-start-within-timeout",
 				commandId,
 				preSubmitCursor,
 				agentStartCursor: null,

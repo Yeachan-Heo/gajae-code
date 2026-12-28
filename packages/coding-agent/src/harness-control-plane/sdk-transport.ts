@@ -7,6 +7,7 @@ import { classifyEndpoint } from "../sdk/client/liveness";
 import { PROMPT_CLIENT_REF_MAX_LENGTH, TURN_PROMPT_CORRELATION_CAPABILITY } from "../sdk/prompt-status";
 import { isHarnessLoopbackEndpointUrl } from "./harness-endpoint-url";
 import {
+	type AgentStartResult,
 	type HarnessSessionTransport,
 	type PromptDispatchAck,
 	PromptNotAdmittedError,
@@ -412,6 +413,8 @@ export async function createSdkSessionTransport(
 	type PendingTerminal = { commandId: string; retryOnObservation: boolean };
 	let pendingTerminal: PendingTerminal | undefined;
 	let reconnectEpoch = 0;
+	let lastCommandlessStart: number | undefined;
+	let acknowledgedAtCursor = 0;
 	let lastFrameAt: string | null = null;
 	let live = true;
 	let closed = false;
@@ -463,6 +466,7 @@ export async function createSdkSessionTransport(
 			const commandId = info.commandId;
 			if (commandId === undefined || typeof commandId === "string") {
 				// Host-originated runs can start without owning the submitted prompt.
+				if (commandId === undefined) lastCommandlessStart = cursor;
 				if (earlyStarts && commandId !== undefined && !earlyStarts.has(commandId)) {
 					earlyStarts.set(commandId, cursor);
 				}
@@ -508,6 +512,9 @@ export async function createSdkSessionTransport(
 				deliver(event, sdkEventToAgentWire(event));
 				return;
 			}
+			// A successful replay without this command's terminal (empty or gap) proves
+			// nothing: re-arm so a later observation reads the replay again.
+			pending.retryOnObservation = true;
 		} catch (error) {
 			if (!live || pendingTerminal !== pending || epoch !== reconnectEpoch) return;
 			pending.retryOnObservation = true;
@@ -626,10 +633,13 @@ export async function createSdkSessionTransport(
 				);
 				const commandId = accepted.commandId;
 				awaitingCommand = commandId;
+				acknowledgedAtCursor = cursor;
 				pendingTerminal = earlyEnds.has(commandId) ? undefined : { commandId, retryOnObservation: false };
 				if (pendingTerminal && sentEpoch !== reconnectEpoch) void recoverTerminal(pendingTerminal);
 				const start = earlyStarts.get(commandId);
-				lastLiveStart = start === undefined ? undefined : { cursor: start, commandId };
+				// Keep an agent_start observed before the SDK ACK for callers that do not
+				// correlate a commandId; correlated waits still ignore unmatched starts.
+				if (start !== undefined) lastLiveStart = { cursor: start, commandId };
 				return {
 					commandId,
 					...(accepted.turnId === undefined ? {} : { turnId: accepted.turnId }),
@@ -657,12 +667,22 @@ export async function createSdkSessionTransport(
 			afterCursor: number,
 			timeout: number,
 			commandId?: string,
-		): Promise<{ cursor: number } | null> {
+		): Promise<AgentStartResult | null> {
 			if (commandId !== undefined && (typeof commandId !== "string" || commandId.length === 0)) return null;
-			const matchingStart = () => {
-				if (!lastLiveStart || lastLiveStart.cursor <= afterCursor) return null;
-				if (commandId !== undefined && lastLiveStart.commandId !== commandId) return null;
-				return { cursor: lastLiveStart.cursor };
+			const matchingStart = (): AgentStartResult | null => {
+				if (lastLiveStart && lastLiveStart.cursor > afterCursor) {
+					if (commandId === undefined || lastLiveStart.commandId === commandId)
+						return { cursor: lastLiveStart.cursor };
+				}
+				if (
+					commandId !== undefined &&
+					lastCommandlessStart !== undefined &&
+					lastCommandlessStart > afterCursor &&
+					lastCommandlessStart > acknowledgedAtCursor
+				) {
+					return { cursor: lastCommandlessStart, commandIdMissing: true };
+				}
+				return null;
 			};
 			const early = matchingStart();
 			awaitingCommand = undefined;
@@ -687,7 +707,7 @@ export async function createSdkSessionTransport(
 			if (missed) listener(sdkEventToAgentWire({ type: "event", payload: missed }));
 			frames.add(listener);
 			if (resumeCommandId && !missed) {
-				pendingTerminal = { commandId: resumeCommandId, retryOnObservation: false };
+				pendingTerminal = { commandId: resumeCommandId, retryOnObservation: true };
 				if (reconnectEpoch > 0) void recoverTerminal(pendingTerminal);
 			}
 			return () => frames.delete(listener);
