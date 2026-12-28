@@ -10,7 +10,7 @@ export function omitPrivateMediaData(key: string, value: unknown): unknown {
 		return { type: record.type, videoId: record.videoId, mimeType: record.mimeType };
 	}
 	if (
-		(record.type === "video_read" || record.type === "audio_read") &&
+		(record.type === "video_read" || record.type === "audio_read" || record.type === "video_file") &&
 		key === "providerMetadata" &&
 		"output" in record
 	) {

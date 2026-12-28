@@ -2264,6 +2264,59 @@ impl RecoveryFsRoot {
 		}
 	}
 
+	/// Issue a direct-child control file without ever creating a second link.
+	#[napi]
+	pub fn rename_managed_file_atomic_no_replace(
+		&self,
+		source_relative_path: String,
+		destination_relative_path: String,
+		expected_dev: String,
+		expected_ino: String,
+		expected_size: String,
+		expected_mtime_ns: String,
+		expected_ctime_ns: String,
+		expected_sha256: String,
+	) -> RecoveryFsPublishResult {
+		#[cfg(target_os = "linux")]
+		{
+			with_root_publish(&self.root, |root| {
+				publish_managed_file(
+					root,
+					&source_relative_path,
+					&destination_relative_path,
+					&expected_dev,
+					&expected_ino,
+					&expected_size,
+					&expected_mtime_ns,
+					&expected_ctime_ns,
+					&expected_sha256,
+					FileRenameMode::AtomicOnly,
+				)
+			})
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			let _ = (
+				source_relative_path,
+				destination_relative_path,
+				expected_dev,
+				expected_ino,
+				expected_size,
+				expected_mtime_ns,
+				expected_ctime_ns,
+				expected_sha256,
+			);
+			RecoveryFsPublishResult::failure(
+				"not_committed",
+				"not_attempted",
+				"atomic_unavailable",
+				"preflight",
+				"atomic_unavailable",
+				None,
+			)
+		}
+	}
+
 	/// Retain the descriptor before queueing so a later close cannot revoke
 	/// this move or block on its hashing, rename, and durability checks.
 	#[napi]
@@ -4475,6 +4528,50 @@ fn rename_managed_file_no_replace(
 	ctime_ns: &str,
 	sha256: &str,
 ) -> RecoveryFsPublishResult {
+	publish_managed_file(
+		root,
+		source,
+		destination,
+		dev,
+		ino,
+		size,
+		mtime_ns,
+		ctime_ns,
+		sha256,
+		FileRenameMode::AllowLink,
+	)
+}
+
+#[cfg(target_os = "linux")]
+enum FileRenameMode {
+	AllowLink,
+	AtomicOnly,
+}
+
+#[cfg(target_os = "linux")]
+fn publish_managed_file(
+	root: &File,
+	source: &str,
+	destination: &str,
+	dev: &str,
+	ino: &str,
+	size: &str,
+	mtime_ns: &str,
+	ctime_ns: &str,
+	sha256: &str,
+	mode: FileRenameMode,
+) -> RecoveryFsPublishResult {
+	if matches!(mode, FileRenameMode::AtomicOnly) {
+		for path in [source, destination] {
+			if path.contains('/') || !matches!(segments(path), Ok(parts) if parts.len() == 1) {
+				return publish_preflight_failure("invalid_request");
+			}
+		}
+		if let Err(code) = crate::path_identity::platform::verify_retained_owner_only_directory(root)
+		{
+			return publish_preflight_failure(code);
+		}
+	}
 	match rename_managed_file_no_replace_inner(
 		root,
 		source,
@@ -4485,6 +4582,7 @@ fn rename_managed_file_no_replace(
 		mtime_ns,
 		ctime_ns,
 		sha256,
+		mode,
 	) {
 		Ok(success) => finish_retained_publish(success),
 		Err(RetainedPublishError::SyncFailures(failures)) => {
@@ -4527,6 +4625,7 @@ fn rename_managed_file_no_replace_inner(
 	mtime_ns: &str,
 	ctime_ns: &str,
 	sha256: &str,
+	mode: FileRenameMode,
 ) -> Result<RetainedPublishSuccess, RetainedPublishError> {
 	let source_file = open_existing(root, source, false)?;
 	crate::path_identity::platform::verify_created_owner_only_file(&source_file)?;
@@ -4544,15 +4643,33 @@ fn rename_managed_file_no_replace_inner(
 	// The staged descriptor stays open across publication and is released only
 	// between the fallback's link and its staging unlink, so NFS removes the
 	// staging name instead of silly-renaming it. See `linkat_no_replace`.
-	let result = rename_file_no_replace(
-		&source_parent,
-		&source_name,
-		&destination_parent,
-		&destination_name,
-		Some(&source_identity),
-		move || drop(source_file),
-	);
-	let primitive = result.map_err(retained_file_publish_error)?;
+	let primitive = match mode {
+		FileRenameMode::AllowLink => rename_file_no_replace(
+			&source_parent,
+			&source_name,
+			&destination_parent,
+			&destination_name,
+			Some(&source_identity),
+			move || drop(source_file),
+		)
+		.map_err(retained_file_publish_error)?,
+		// A crash between linkat and retirement would leave a two-link counter.
+		FileRenameMode::AtomicOnly => {
+			if let Err(error) = renameat2_no_replace(
+				&source_parent,
+				&source_name,
+				&destination_parent,
+				&destination_name,
+			) {
+				let errno = error.raw_os_error();
+				if rename_flags_unsupported(errno) || errno == Some(libc::EOPNOTSUPP) {
+					return Err("atomic_unavailable".into());
+				}
+				return Err(retained_file_publish_error(FileNoReplaceError::PreMutation(error)));
+			}
+			NoReplacePrimitive::Renameat2
+		},
+	};
 	// The namespace mutation is authoritative immediately after renameat2 returns
 	// success. Every following failure is therefore committed-but-unproven.
 	let post_mutation_code = |code| RetainedPublishError::PostMutationCode { code, primitive };
@@ -4883,6 +5000,7 @@ thread_local! {
 	static BEFORE_MANAGED_REPLACE_EXCHANGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 	static CONTROL_REFRESH_ERRNO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 	static BEFORE_CONTROL_CANDIDATE_DISCARD: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+	static AFTER_CONTROL_RECOVERY_SYNC: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 /// Every time `lock_managed_transcript` found the lock held, the `(dev, ino)`
@@ -5457,6 +5575,10 @@ fn replace_managed_inner(
 	candidate_parent
 		.sync_all()
 		.map_err(|_| "rollback_unavailable")?;
+	#[cfg(test)]
+	if atomic && let Some(hook) = AFTER_CONTROL_RECOVERY_SYNC.with(|hook| hook.borrow_mut().take()) {
+		hook();
+	}
 	// These check the displaced predecessor's recovery file, not the live
 	// transcript: the rewrite has already landed, so a failure is not a refusal
 	// before the write.
@@ -5466,6 +5588,21 @@ fn replace_managed_inner(
 		|| !reaper_owner_file_stat(&terminal_completed)
 	{
 		return Err("identity_changed_after_write");
+	}
+	if atomic {
+		// Completing and syncing the recovery name can outlive the last check of
+		// the live counter. Prove both its contents and its name before returning
+		// a reservation. The exchange committed; never undo it on a mismatch.
+		verify_retained_owner_only_directory(&destination_parent)
+			.map_err(|_| "identity_changed_after_write")?;
+		if terminal_digest(&replacement)? != candidate_digest {
+			return Err("identity_changed_after_write");
+		}
+		let live = statat(&destination_parent, &destination_name)
+			.map_err(|_| "identity_changed_after_write")?;
+		if !stat_matches_regular_identity(&live, &replacement_identity) {
+			return Err("identity_changed_after_write");
+		}
 	}
 	// Publication is committed and the displaced object remains recoverable under
 	// a terminal name. The reaper retains it for the configured TTL, then removes
@@ -6348,12 +6485,16 @@ mod tests {
 	}
 
 	fn control_fixture() -> (TempDir, File, RecoveryFsIdentity) {
+		control_leaf_fixture("counter")
+	}
+
+	fn control_leaf_fixture(name: &str) -> (TempDir, File, RecoveryFsIdentity) {
 		let temporary = TempDir::new();
 		let root = temporary.root();
 		root
 			.set_permissions(fs::Permissions::from_mode(0o700))
 			.expect("owner-only root");
-		let identity = managed_file(&root, "counter", b"0001");
+		let identity = managed_file(&root, name, b"0001");
 		(temporary, root, identity)
 	}
 
@@ -6511,6 +6652,48 @@ mod tests {
 				.count(),
 			0
 		);
+	}
+
+	#[test]
+	fn atomic_control_rejects_same_width_rewrite_after_recovery_sync() {
+		let (temporary, root, identity) = control_fixture();
+		let counter = temporary.0.join("counter");
+		AFTER_CONTROL_RECOVERY_SYNC.with(|hook| {
+			*hook.borrow_mut() = Some(Box::new(move || {
+				assert_eq!(fs::read(&counter).expect("published"), b"0002");
+				fs::write(counter, b"0003").expect("edit counter");
+			}));
+		});
+		let result = swap_control(&root, &identity, "counter", b"0002");
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("edited"), b"0003");
+		assert_eq!(result.err(), Some("identity_changed_after_write"));
+	}
+
+	#[test]
+	fn atomic_control_rejects_identical_successor_after_recovery_sync() {
+		let (temporary, root, identity) = control_fixture();
+		let directory = temporary.0.clone();
+		write_reaper_file(&directory, "successor", b"0002", 0o600);
+		let successor = File::open(directory.join("successor")).expect("successor");
+		AFTER_CONTROL_RECOVERY_SYNC.with(|hook| {
+			*hook.borrow_mut() = Some(Box::new(move || {
+				fs::rename(directory.join("counter"), directory.join("published")).expect("move live");
+				fs::rename(directory.join("successor"), directory.join("counter"))
+					.expect("replace live");
+			}));
+		});
+		let result = swap_control(&root, &identity, "counter", b"0002");
+		let live = File::open(temporary.0.join("counter")).expect("live");
+		assert_eq!(
+			live.metadata().expect("live metadata").ino(),
+			successor.metadata().expect("successor metadata").ino()
+		);
+		assert_eq!(fs::read(temporary.0.join("published")).expect("published"), b"0002");
+		let mut recovery = fs::read_dir(temporary.0.join(".gjc-recovery")).expect("recovery");
+		let evidence = recovery.next().expect("predecessor").expect("entry");
+		assert_eq!(fs::read(evidence.path()).expect("predecessor"), b"0001");
+		assert!(recovery.next().is_none());
+		assert_eq!(result.err(), Some("identity_changed_after_write"));
 	}
 
 	#[test]
@@ -7539,6 +7722,76 @@ mod tests {
 		assert!(!rename_flags_unsupported(Some(libc::EXDEV)));
 		assert!(!rename_flags_unsupported(Some(libc::EACCES)));
 		assert!(!rename_flags_unsupported(None));
+	}
+
+	fn issue_counter(root: &File, identity: &RecoveryFsIdentity) -> RecoveryFsPublishResult {
+		publish_managed_file(
+			root,
+			"candidate",
+			"counter",
+			&identity.dev,
+			&identity.ino,
+			&identity.size,
+			&identity.mtime_ns,
+			&identity.ctime_ns,
+			&file_digest(b"0001"),
+			FileRenameMode::AtomicOnly,
+		)
+	}
+
+	#[test]
+	fn atomic_counter_issuance_never_links_or_reclassifies_ambiguous_errors() {
+		for (errno, code, state) in [
+			(libc::EINVAL, "atomic_unavailable", "not_committed"),
+			(libc::ENOSYS, "atomic_unavailable", "not_committed"),
+			(libc::EOPNOTSUPP, "atomic_unavailable", "not_committed"),
+			(libc::EIO, "io_error", "unknown"),
+			(libc::EINTR, "interrupted", "unknown"),
+		] {
+			let (temporary, root, identity) = control_leaf_fixture("candidate");
+			set_retained_publish_faults([RetainedPublishFault::Rename(errno)]);
+			let result = issue_counter(&root, &identity);
+			assert!(!result.ok);
+			assert_eq!(result.code.as_deref(), Some(code));
+			assert_eq!(result.mutation_state, state);
+			assert!(!temporary.0.join("counter").exists());
+			let candidate = fs::metadata(temporary.0.join("candidate")).expect("candidate");
+			assert_eq!(std::os::unix::fs::MetadataExt::nlink(&candidate), 1);
+		}
+	}
+
+	#[test]
+	fn atomic_counter_issuance_rejects_insecure_root() {
+		let (temporary, root, identity) = control_leaf_fixture("candidate");
+		root
+			.set_permissions(fs::Permissions::from_mode(0o755))
+			.expect("open permissions");
+		let result = issue_counter(&root, &identity);
+		assert!(!result.ok);
+		assert_eq!(result.mutation_state, "not_committed");
+		assert!(!temporary.0.join("counter").exists());
+		assert_eq!(fs::read(temporary.0.join("candidate")).expect("candidate"), b"0001");
+	}
+
+	#[test]
+	fn atomic_counter_issuance_preserves_existing_counter() {
+		let (temporary, root, identity) = control_leaf_fixture("candidate");
+		managed_file(&root, "counter", b"0002");
+		let result = issue_counter(&root, &identity);
+		assert_eq!(result.code.as_deref(), Some("already_exists"));
+		assert_eq!(result.mutation_state, "not_committed");
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("counter"), b"0002");
+		assert_eq!(fs::read(temporary.0.join("candidate")).expect("candidate"), b"0001");
+	}
+
+	#[test]
+	fn atomic_counter_issuance_moves_candidate_in_one_rename() {
+		let (temporary, root, identity) = control_leaf_fixture("candidate");
+		let result = issue_counter(&root, &identity);
+		assert!(result.ok, "{:?}", result.code);
+		assert_eq!(result.primitive, "renameat2_noreplace");
+		assert!(!temporary.0.join("candidate").exists());
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("counter"), b"0001");
 	}
 
 	#[test]

@@ -68,6 +68,7 @@ import {
 import type { AttemptRunHandle, AttemptScope, AttemptScopeAuthority } from "@gajae-code/agent-core/attempt-scope";
 import {
 	AUTO_HANDOFF_THRESHOLD_FOCUS,
+	type BranchSummaryResult,
 	CompactionCancelledError,
 	type CompactionPreparation,
 	type CompactionProviderContext,
@@ -208,8 +209,10 @@ import { createBtwStatusSanitizer, projectBtwVisibleText } from "./btw-projectio
 import {
 	composeProviderDispatchCallbacks,
 	createProviderSendFreshness,
+	currentCapturedModelRow,
 	type ProviderSendCredentialSnapshot,
 	resolveProviderSendCredential,
+	sameModelConfiguration,
 } from "./provider-send-freshness";
 import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHandle } from "./session-work-lease";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
@@ -278,6 +281,7 @@ import {
 	isRecord,
 	isUnexpectedSocketCloseMessage,
 	logger,
+	markLocalModelRefusal,
 	prompt,
 	resolveEquivalentPath,
 	Snowflake,
@@ -305,21 +309,32 @@ import {
 	type ConfigHotReloadPaths,
 	isTransientConfigReloadFailure,
 } from "../config/config-hot-reload";
+import { isAuthenticatedOrKeyless } from "../config/model-auth";
 import {
 	applyModelProfileRuntimeBindings,
 	applyPreparedModelProfileActivation,
 	finishPreparedModelProfileActivation,
 	getModelAssignmentPatches,
 	getModelProfileAssignmentMaterializationPatches,
+	isSessionCredentialPinBlocking,
 	type MaterializationRoleBaseline,
 	ModelProfileCredentialError,
 	materializeActiveModelProfileAssignment,
+	overrideOwnershipMatches,
 	type PreparedModelProfileActivation,
+	type ProfileInstalledOverrideOwnership,
+	type PublishedOverrideSnapshot,
 	prepareModelProfileActivation,
+	profileAgentRoute,
 	publishPreparedModelProfileActivation,
+	publishProfileAgentOverrides,
 	recordPublishedModelProfileActivationUsage,
 	resolveMissingSessionModelRecovery,
+	resolveModelProfileDefaultChain,
+	restoredOverrideMatchesPrevious,
 	rollbackPreparedModelProfileActivation,
+	rollbackProfilePublication,
+	snapshotOverridePublication,
 } from "../config/model-profile-activation";
 import {
 	ModelProfileRegistryError,
@@ -343,6 +358,7 @@ import {
 	ModelProfileApplyCommittedError,
 	type ModelProfileMaterializationChainSnapshot,
 	ModelProfileOwnershipConflictError,
+	modelProfileRoleWriteKey,
 	modelProfileRoleWriteRolesForPatches,
 	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
@@ -353,7 +369,7 @@ import {
 	readSettingsDurableWriteEpoch,
 	withModelProfileMaterializationReceiptDigest,
 } from "../config/model-profile-ownership";
-import { resolveProfileBindings } from "../config/model-profiles";
+import { type ModelProfileDefinition, resolveProfileBindings } from "../config/model-profiles";
 import {
 	GJC_MODEL_ASSIGNMENT_TARGETS,
 	type GjcModelAssignmentTargetId,
@@ -389,7 +405,7 @@ import type {
 	SettingsGlobalConfigCandidate,
 	SkillsSettings,
 } from "../config/settings";
-import { onAppendOnlyModeChanged } from "../config/settings";
+import { onAppendOnlyModeChanged, publishRoleOverrideMap } from "../config/settings";
 import { getDefault, SETTINGS_SCHEMA, type SettingPath } from "../config/settings-schema";
 import { resolveEagerTaskDelegation } from "../config/task-delegation";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
@@ -580,7 +596,11 @@ import type { InheritedContextGate } from "../sdk/inherited-context";
 import { buildSyntheticModelId, syntheticNamespaceCollision } from "../sdk/model-profile-model";
 import { sanitizePromptFailure } from "../sdk/prompt-failure";
 import { obfuscateMessages, type SecretObfuscator } from "../secrets/obfuscator";
-import { formatNoCredentialOnboardingError, NoModelSelectedError } from "../setup/model-onboarding-guidance";
+import {
+	formatNoCredentialOnboardingError,
+	ModelUnavailableError,
+	NoModelSelectedError,
+} from "../setup/model-onboarding-guidance";
 import {
 	type ActiveStateSignature,
 	activeStateSignaturesEqual,
@@ -683,7 +703,10 @@ import {
 	type FallbackChainRuntimeState,
 	sanitizeCompactionCandidateFailureMessage,
 } from "./fallback-chain-controller";
-import { markManagedAppendIdentityMismatchNoticed } from "./internal/managed-session-storage";
+import {
+	ManagedCommittedMutationError,
+	markManagedAppendIdentityMismatchNoticed,
+} from "./internal/managed-session-storage";
 import { PromptPreflightCancelledError, QueuedSubmissionUncertainError } from "./internal/prompt-ingress-refusal";
 
 export { ContextClearDeliveryError } from "./context-clear";
@@ -774,6 +797,7 @@ import {
 	getLatestCompactionEntry,
 	getSessionMessageEntryId,
 	getSessionMessageObservationId,
+	hasEffectiveThinkingLevelChange,
 	isFreshAuditRestartRecoveryWarningMessage,
 	SESSION_LIMIT_RECOVERY_ACTIONS,
 	SessionAppendPersistenceError,
@@ -784,6 +808,7 @@ import {
 	transferSessionMessageIdentity,
 } from "./session-manager";
 import { getEntriesForInternalRead, getSessionContextForInternalRead } from "./session-manager-internal";
+import { SessionStorageExactReplacementCommittedError } from "./session-storage";
 import {
 	bindToolLineage,
 	classifyOwnedEnvelope,
@@ -1137,6 +1162,7 @@ export interface ModelSelectionRollbackDurableState {
 					readonly origin: string;
 					readonly identity?: string;
 					readonly explicitHead?: boolean;
+					readonly preserveGlobalProfile?: true;
 			  }
 			| undefined;
 	};
@@ -1962,6 +1988,8 @@ const KIMI_CODE_FIRST_EVENT_TIMEOUT_MESSAGES = {
 } as const;
 
 const ALIBABA_TOKEN_PLAN_PROVIDER = "alibaba-token-plan";
+/** Descriptive identity only. Older ordinary selections can have the same opaque identity. */
+const SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY = "session-local-preserved-global-profile";
 const ALIBABA_TOKEN_PLAN_FIRST_EVENT_TIMEOUT_MESSAGES = {
 	"openai-responses": new Set([
 		PROVIDER_FIRST_EVENT_TIMEOUT_ERROR,
@@ -2230,18 +2258,17 @@ interface BtwPrefixScopeState {
 	instruction: string;
 }
 
-type BtwAttemptEnd =
-	| { kind: "done" }
-	| { kind: "failed"; message: string; localRefusal?: boolean; errorCode?: string }
-	| { kind: "incomplete" };
+type BtwAttemptEnd = { kind: "done" } | { kind: "failed"; error: AssistantMessage } | { kind: "incomplete" };
+
+function sessionDispatchError(message: AssistantMessage): Error {
+	const error = localDispatchRefusalErrorFromMessage(message);
+	// Only carry the session's own evidence across the message-to-error conversion.
+	if (isLocalModelRefusal(message)) markLocalModelRefusal(error);
+	return error;
+}
 
 function isModelUnavailableDispatchRefusal(error: unknown): boolean {
-	return (
-		isLocalDispatchRefusalError(error) &&
-		typeof error === "object" &&
-		error !== null &&
-		(error as { code?: unknown }).code === "model_unavailable"
-	);
+	return isLocalDispatchRefusalError(error) && isLocalModelRefusal(error);
 }
 
 /** Detached copy of a provider dispatch: fresh headers and a copied body, so a hook cannot alter the original frame. */
@@ -3596,17 +3623,61 @@ export interface AgentSessionProfileInstalledOverrideState {
 	agentModelOverrides: ReadonlyMap<string, ModelSelectorValue | undefined>;
 	installedModelRoles: ReadonlyMap<string, ModelSelectorValue>;
 	installedAgentModelOverrides: ReadonlyMap<string, ModelSelectorValue>;
+	installedModelRoleEntryRevisions?: ReadonlyMap<string, symbol | undefined>;
+	installedAgentModelOverrideEntryRevisions?: ReadonlyMap<string, symbol | undefined>;
+	failedModelRoleExclusions?: ReadonlyMap<string, ModelSelectorValue | undefined>;
+	failedAgentModelOverrideExclusions?: ReadonlyMap<string, ModelSelectorValue | undefined>;
 	manualModelRoles: ReadonlySet<string>;
 	manualAgentModelOverrides: ReadonlySet<string>;
 	configuredAgentModelOverrides: ReadonlySet<string>;
 	configuredDefaultChain?: readonly string[];
+	proxyPolicyKey?: string;
 	preProfileModel: Model | undefined;
 	projectSourcedActivation?: boolean;
+	modelRolesOverrideRevision?: symbol;
+	agentModelOverridesOverrideRevision?: symbol;
 	activationRoleWrites?: Readonly<Record<string, number>>;
 	activationDurableModelRoles?: Readonly<Record<string, ModelSelectorValue>>;
 	activationDurableAgentModelOverrides?: Readonly<Record<string, ModelSelectorValue>>;
 	activationDurableConfigFingerprint?: string;
 	activationDurableConfigWriteEpoch?: number;
+}
+
+interface PreservedGlobalDefaultRestore {
+	model?: Model;
+	explicitThinkingLevel?: ThinkingLevel;
+	entries: readonly string[];
+	identity?: string;
+	activeIndex: number;
+	skips: Array<{ selector: string; reason: string }>;
+	settingsDefault?: { entries: readonly string[]; generation: number | undefined };
+	settingsFallbackEntries?: readonly string[];
+	settingsFallbackActiveIndex?: number;
+	settingsFallbackSkips?: Array<{ selector: string; reason: string }>;
+}
+
+interface RestoredProfileRuntimeBindingPublication {
+	profileName: string;
+	modelRolesRevision: symbol;
+	agentModelOverridesRevision: symbol;
+	previousModelRolesOverrideRevision: symbol | undefined;
+	previousAgentModelOverridesOverrideRevision: symbol | undefined;
+	previousModelRolesOverride: Record<string, ModelSelectorValue> | undefined;
+	previousAgentModelOverridesOverride: Record<string, ModelSelectorValue> | undefined;
+	previousModelRoleEntryRevisions: ReadonlyMap<string, symbol>;
+	previousAgentModelOverrideEntryRevisions: ReadonlyMap<string, symbol>;
+	previousActiveModelProfile: string | undefined;
+	previousActivatedModelProfile: string | undefined;
+	previousProjectSourcedActivation: boolean;
+	previousProfileInstalledOverrideState: AgentSessionProfileInstalledOverrideState;
+	temporaryModelRoles: Readonly<Record<string, ModelSelectorValue>>;
+	temporaryAgentModelOverrides: Readonly<Record<string, ModelSelectorValue>>;
+	temporaryBaseModelRoles: Readonly<Record<string, ModelSelectorValue>>;
+	temporaryBaseAgentModelOverrides: Readonly<Record<string, ModelSelectorValue>>;
+	publishedModelRoles?: PublishedOverrideSnapshot;
+	publishedAgentModelOverrides?: PublishedOverrideSnapshot;
+	publishedModelRoleEntryRevisions?: ReadonlyMap<string, symbol>;
+	publishedAgentModelOverrideEntryRevisions?: ReadonlyMap<string, symbol>;
 }
 
 export interface PreparedProfileModelSelection {
@@ -3971,6 +4042,10 @@ export class AgentSession {
 	#activatedModelProfile: string | undefined;
 	#activatedModelProfileProjectSourced = false;
 	#unavailableModelProfile: string | undefined;
+	/** Session-only model pick kept the shared global profile and roles intact. */
+	#sessionLocalModelSelection = false;
+	/** A new-session model restore did not finish; keep the successor blocked until it does. */
+	#pendingSessionModelRestore = false;
 	#sessionAgentModelSelections: Record<string, string> = {};
 	#sessionAgentModelSelectionOwner:
 		| {
@@ -3989,6 +4064,12 @@ export class AgentSession {
 	#activeProfileInstalledAgentOverrides = new Map<string, ModelSelectorValue | undefined>();
 	#activeProfileInstalledRoleValues = new Map<string, ModelSelectorValue>();
 	#activeProfileInstalledAgentOverrideValues = new Map<string, ModelSelectorValue>();
+	#activeProfileInstalledRoleEntryRevisions = new Map<string, symbol | undefined>();
+	#activeProfileInstalledAgentOverrideEntryRevisions = new Map<string, symbol | undefined>();
+	#failedProfileModelRoleExclusions = new Map<string, ModelSelectorValue | undefined>();
+	#failedProfileAgentModelOverrideExclusions = new Map<string, ModelSelectorValue | undefined>();
+	#activeProfileModelRolesOverrideRevision: symbol | undefined;
+	#activeProfileAgentModelOverridesOverrideRevision: symbol | undefined;
 	#activeProfileActivationRoleWrites: Record<string, number> = {};
 	#activeProfileActivationDurableRoles:
 		| {
@@ -4001,6 +4082,13 @@ export class AgentSession {
 	#activeProfileManualModelRoles = new Set<string>();
 	#activeProfileManualAgentModelOverrides = new Set<string>();
 	#activeProfileConfiguredAgentModelOverrides = new Set<string>();
+	#activeProfileProxyPolicyKey: string | undefined;
+	#profileActivationPersistedRoleBaseline:
+		| {
+				modelRoles: Readonly<Record<string, ModelSelectorValue>>;
+				agentModelOverrides: Readonly<Record<string, ModelSelectorValue>>;
+		  }
+		| undefined;
 	#preProfileModel: Model | undefined;
 	/** Session whose one-shot automatic startup model bind authorization was consumed. */
 	#startupModelBindConsumedSessionId: string | undefined;
@@ -5134,6 +5222,8 @@ export class AgentSession {
 	#retryPromise: Promise<void> | undefined = undefined;
 	#retryResolve: (() => void) | undefined = undefined;
 	#defaultFallbackController: FallbackChainController | undefined;
+	/** Selectors that failed an actual managed request on a controller's current sticky selection. */
+	#preservedProfileRequestFailedSelectors = new WeakMap<FallbackChainController, Set<string>>();
 	#defaultFallbackMaterializationValidation:
 		| {
 				sessionManager: SessionManager;
@@ -5392,6 +5482,7 @@ export class AgentSession {
 	/** MCP tool names skipped because a non-MCP tool already holds them. */
 	#startupTurnBarrier: Promise<void> | undefined;
 	#startupTurnBarrierPending = false;
+	#startupCatalogAwaited = false;
 	#pendingPythonMessages: Array<{
 		message: PythonExecutionMessage;
 		onPersisted?: () => void;
@@ -5583,6 +5674,8 @@ export class AgentSession {
 
 	// Model registry for API key resolution
 	#modelRegistry: ModelRegistry;
+	// Per active model: the current row it was last compared with, and whether both configure the same request.
+	#catalogBindingVerdicts = new WeakMap<Model, { row: Model; same: boolean }>();
 
 	// Tool registry and prompt builder for extensions
 	#toolRegistry: Map<string, AgentTool>;
@@ -5894,6 +5987,10 @@ export class AgentSession {
 
 	#providerSessionState = new Map<string, ProviderSessionState>();
 	#temporaryProviderSessionScopes: TemporaryProviderSessionScopeRecord[] = [];
+	/** Active maintenance one-shot calls that may still be streaming over session provider state. */
+	#activeMaintenanceProviderCalls = 0;
+	/** Provider session states retired during active maintenance; closed once all maintenance settles. */
+	readonly #deferredProviderSessionCloses = new Map<ProviderSessionState, { providerKey: string; reason: string }>();
 
 	/**
 	 * Provider keys for which the Anthropic fast-mode auto-fallback fired this
@@ -5964,6 +6061,19 @@ export class AgentSession {
 		});
 	}
 
+	#sessionModelRestorePendingError(): AgentBusyError {
+		return Object.assign(
+			new AgentBusyError(
+				"Session model restore is incomplete; start a new session after profile ownership stabilizes.",
+			),
+			{ code: "busy" },
+		);
+	}
+
+	#assertSessionModelRestoreReady(): void {
+		if (this.#pendingSessionModelRestore) throw this.#sessionModelRestorePendingError();
+	}
+
 	/**
 	 * Refuse a new turn before any effect once this session's transcript is known to
 	 * refuse writes. The manager has latched a persistence failure that its next append
@@ -6004,7 +6114,8 @@ export class AgentSession {
 		if (appendRejection && appendRejection !== latchedAtEntry) throw appendRejection;
 	}
 
-	#assertSessionAdmissionOpen(): void {
+	#assertSessionAdmissionOpen(options?: { allowPendingModelRestore?: boolean }): void {
+		if (options?.allowPendingModelRestore !== true) this.#assertSessionModelRestoreReady();
 		if (
 			this.#sessionAdmissionClosing ||
 			this.#sessionAdmissionClosed ||
@@ -6018,13 +6129,13 @@ export class AgentSession {
 
 	/** Atomically refuse busy retirement or fence every prompt admission until disposal. */
 	prepareCloseIfIdle(): void {
-		this.#assertSessionAdmissionOpen();
+		this.#assertSessionAdmissionOpen({ allowPendingModelRestore: true });
 		this.#assertIdleForRetirement();
 		this.#sessionAdmissionClosing = true;
 	}
 
 	async [prepareIdleRelease](sessionId: string): Promise<{ released: true }> {
-		this.#assertSessionAdmissionOpen();
+		this.#assertSessionAdmissionOpen({ allowPendingModelRestore: true });
 		const transcript = this.sessionManager;
 		const file = transcript.getSessionFile();
 		if (!file || !transcript.isPersisted() || transcript.getSessionId() !== sessionId)
@@ -6768,6 +6879,18 @@ export class AgentSession {
 				: this.#disposeAbortController.signal;
 			try {
 				await awaitPromptInvocationPreflight(this.#awaitStartupTurnBarrier(startupSignal), startupSignal);
+				// Codex's account-scoped catalog appears only after startup discovery. Let it publish
+				// before the first Codex turn; prompt admission then rebinds the model to the current row.
+				const model = this.model;
+				if (
+					!this.#startupCatalogAwaited &&
+					model?.provider === "openai-codex" &&
+					this.#modelRegistry.isCatalogModel?.(model)
+				) {
+					const discovery = this.#modelRegistry.pendingStartupDiscovery?.(this.credentialSessionId);
+					if (discovery) await awaitPromptInvocationPreflight(discovery, startupSignal);
+					this.#startupCatalogAwaited = true;
+				}
 			} catch (error) {
 				// An idle delivery is unrecoverable in exactly two cases: the session is being
 				// torn down, or startup readiness itself rejected (the barrier stays rejected
@@ -6796,6 +6919,7 @@ export class AgentSession {
 			this.#sessionAdmissionClosed === "dispose" &&
 			options?.closedSelectionTransaction !== undefined &&
 			options.closedSelectionTransaction === this.#authorizedClosedSelectionTransaction;
+		this.#assertSessionModelRestoreReady();
 		if (
 			this.#uninitializedAuditRuntime() ||
 			(this.#sessionAdmissionClosed && !closedSelectionAuthorized()) ||
@@ -6837,6 +6961,7 @@ export class AgentSession {
 		}
 		try {
 			await options?.onAfterReadyForTests?.();
+			this.#assertSessionModelRestoreReady();
 			if (
 				entry.released ||
 				this.#uninitializedAuditRuntime() ||
@@ -6853,6 +6978,7 @@ export class AgentSession {
 			};
 			const admittedBody = () =>
 				this.#sessionAdmissionContext.run(entry, async () => {
+					this.#assertSessionModelRestoreReady();
 					if (kind === "prompt") {
 						await this.#recoverEagerDelegation();
 						if (
@@ -8003,17 +8129,11 @@ export class AgentSession {
 				if (shouldCapture && modelKey) this.#managedFallbackActiveCredentialRows.delete(modelKey);
 				if (override && model && storageProvider === override.storageProvider && modelKey === override.modelKey) {
 					this.#managedFallbackNextCredentialOverride = undefined;
-					const { apiKey, credentialRowId } = await this.#modelRegistry.getApiKeyWithCredentialRowId(
+					const fallbackApiKey = await this.#resolveManagedFallbackCredentialRow(
 						model,
-						this.credentialSessionId,
-						{ credentialSelector: { kind: "id", value: String(override.rowId) } },
+						override.credentialKind,
+						override.rowId,
 					);
-					if (isAuthenticated(apiKey)) {
-						if (shouldCapture && model) this.#captureManagedFallbackActiveCredential(model);
-						return credentialRowId === undefined ? apiKey : { apiKey, credentialId: credentialRowId };
-					}
-					// The preselected credential is no longer available; try to resolve another one of the same kind.
-					const fallbackApiKey = await this.#resolveManagedFallbackCredentialRow(model, override.credentialKind);
 					if (fallbackApiKey !== undefined) {
 						if (shouldCapture && model) this.#captureManagedFallbackActiveCredential(model);
 						return fallbackApiKey;
@@ -8349,8 +8469,25 @@ export class AgentSession {
 						);
 						throw failure.error;
 					}
-					if (fresh) this.#resumeFromOwnedCompletion();
-					await this.agent.prompt(messages.length === 1 ? first : messages, {
+					// An awaited batch already at the ownership gate is out of an abort's reach: the gate's
+					// outcome decides whether its turn still runs, so only disposal cancels it there.
+					const revalidationSignal = awaitedBatch ? gateSignal : (signal ?? this.#disposeAbortController.signal);
+					await this.#revalidateActiveModelBinding(revalidationSignal);
+					if (abandoned()) return;
+					if (fenced()) {
+						deferred = true;
+						return "defer";
+					}
+					// An abort while the model was revalidated cancels this delivery, not only a later await.
+					if (!awaitedBatch && (signal?.aborted || this.#yieldDropEpoch !== dropEpoch))
+						throw promptPreflightCancelledError();
+					// Revalidation can await a pending provider-setup commit; classify any
+					// notifications that went stale during that wait before starting the run.
+					const readyFresh = classify();
+					const ready = messages[0];
+					if (!ready) return;
+					if (fresh || readyFresh) this.#resumeFromOwnedCompletion();
+					await this.agent.prompt(messages.length === 1 ? ready : messages, {
 						...this.#managedFallbackPromptOptions(),
 						onRunAccepted: (handle: AttemptRunHandle) => {
 							this.#idleYieldAccepted = true;
@@ -12817,7 +12954,39 @@ export class AgentSession {
 									return;
 								}
 								try {
-									if (!options?.skipCompactionCheck) {
+									// A queue-consuming continuation that the active model refuses still takes
+									// its queued batch: the Agent dequeues it and reports it not-started, so each
+									// queued input is settled as refused instead of staying queued.
+									// A continuation of a logical run still open (a maintenance resume, a managed
+									// successor) ends that run with the refusal instead of leaving it open, unless
+									// an abort or a newer prompt landed meanwhile: the skip wins over the refusal.
+									let startRefusal: ModelUnavailableError | undefined;
+									try {
+										await this.#revalidateActiveModelBinding(scheduledSignal);
+									} catch (error) {
+										if (!(error instanceof ModelUnavailableError)) throw error;
+										startRefusal = error;
+									}
+									if (!canContinue()) return;
+									// The refused batch left the queue, whether refused or wholly parked or dropped
+									// by the consumption hook. Whatever is still queued (or deferred behind it)
+									// gets its own continuation, which revalidates the model again.
+									const handOffAfterRefusal = (refusal: ModelUnavailableError) => {
+										// Close only a matching owner still open after queue settlement. A no-op
+										// overflow may already have published its own terminal before this drain.
+										if (
+											!scheduledSignal.aborted &&
+											(scheduledGeneration === undefined || this.#promptGeneration === scheduledGeneration)
+										)
+											this.#terminalizeRefusedContinuation(options?.resourceRunId, refusal);
+										if (!this.#releaseDeferredSdkFollowUps() && this.agent.hasQueuedMessages())
+											this.#scheduleQueuedDelivery();
+									};
+									if (startRefusal && !options?.continueQueuedOnly) {
+										handOffAfterRefusal(startRefusal);
+										throw startRefusal;
+									}
+									if (!options?.skipCompactionCheck && !startRefusal) {
 										await this.#checkEstimatedContextBeforePrompt();
 										if (!canContinue()) return;
 									}
@@ -12832,6 +13001,23 @@ export class AgentSession {
 									if (options?.shouldContinue && !options.shouldContinue()) {
 										skip("queue_drained");
 										return;
+									}
+									// Refresh media before claiming the predecessor lease. Decoding can yield,
+									// so the final admission fence and queue snapshot must still follow it.
+									if (!startRefusal && this.agent.hasQueuedMessages()) {
+										const { steering, followUp } = this.agent.snapshotQueues();
+										for (const message of [...steering, ...followUp]) {
+											const refs = this.#queuedVideoSources.get(message);
+											if (!refs || message.role !== "user") continue;
+											const prepared = await this.#prepareVideoAttachments(
+												refs,
+												scheduledSignal,
+												message.videoReferences,
+											);
+											if (!canContinue()) return;
+											if (prepared) message.videoReferences = prepared;
+											else delete message.videoReferences;
+										}
 									}
 									// Final synchronous boundary before agent.continue* entry; no await
 									// intervenes between here and method entry. A same-turn continuation
@@ -12887,6 +13073,7 @@ export class AgentSession {
 												? { fallbackManaged: false }
 												: this.#managedFallbackPromptOptions()),
 											maintenanceContinuation: options?.maintenanceContinuation,
+											startRefusal,
 											// Reset only after continue() has claimed the queued turn. Skipped or stale
 											// continuations retain predecessor accounting, and resetAttemptBudget keeps
 											// the sticky fallback cursor unchanged.
@@ -12963,7 +13150,11 @@ export class AgentSession {
 										});
 										const acceptedRun = continuationRunAccepted;
 										releasePredecessor();
-										if (!acceptedRun) {
+										// Returning under an armed refusal means the consumption hook took the whole batch.
+										// A filtered queued batch also leaves no run accepted and no agent_end to hand off.
+										if (startRefusal !== undefined) {
+											handOffAfterRefusal(startRefusal);
+										} else if (!acceptedRun) {
 											if (options?.maintenanceContinuation) options.onSkip?.("queue_drained");
 											// The consumption hook filtered the whole queued batch, so no
 											// run started and no agent_end will fire. Hand off queued work
@@ -13016,6 +13207,8 @@ export class AgentSession {
 											this.#settleTrackedOwnRunPromotionFailures();
 											this.#restoreDeferredAgentEndAfterContinuationFailure(predecessorAgentEnd);
 										}
+										if (startRefusal !== undefined && error === startRefusal)
+											handOffAfterRefusal(startRefusal);
 										throw error;
 									}
 								} catch (error) {
@@ -13127,6 +13320,47 @@ export class AgentSession {
 
 	#continueAgentFromTail(options: AgentPromptOptions): Promise<void> {
 		return this.agent.continue(options, this.#isCleanupWarning);
+	}
+
+	/**
+	 * End the logical run a scheduled continuation was to resume once admission refused its model,
+	 * with the refusal as the run's failure. Only the idle run still open under `resourceRunId` is
+	 * ended (a maintenance checkpoint or a managed successor keeps it open). A continuation that
+	 * starts its own run has none open, and a held predecessor terminal is restored on failure.
+	 */
+	#terminalizeRefusedContinuation(resourceRunId: string | undefined, error: ModelUnavailableError): void {
+		const logicalRunId = this.agent.currentManagedLogicalRunId;
+		const model = this.model;
+		if (
+			logicalRunId === undefined ||
+			!model ||
+			this.agent.state.isStreaming ||
+			resourceRunId !== String(logicalRunId)
+		)
+			return;
+		const refusal: AssistantMessage = {
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage: error.message,
+			errorCode: error.code,
+			timestamp: Date.now(),
+		};
+		// The SDK host reports this terminal as the local refusal only by this identity: a provider
+		// or custom stream reporting the same `errorCode` stays a provider failure.
+		markLocalModelRefusal(refusal);
+		this.agent.requestRunTerminal(logicalRunId, { stopReason: "error", messages: [refusal] });
 	}
 
 	#stripOverflowFailedTurnForRetry(): void {
@@ -13380,6 +13614,10 @@ export class AgentSession {
 						this.#logCompactionContinuationSkipped("auto_continue_prompt", "aborted_signal");
 						return;
 					}
+					// Refused before its run started, so the logical run it was to continue (a managed
+					// overflow leaves it open) ends with the refusal, unless a newer prompt superseded it.
+					if (error instanceof ModelUnavailableError && this.#promptGeneration === scheduledGeneration)
+						this.#terminalizeRefusedContinuation(resourceRunId, error);
 					this.#logCompactionContinuationError("auto_continue_prompt", error);
 				} finally {
 					this.#releaseDeferredAgentEndContinuation(predecessorAgentEndHold);
@@ -16156,6 +16394,7 @@ export class AgentSession {
 			this.#detachPersistErrorObserver(this.sessionManager);
 		}
 		this.#closeAllProviderSessions("dispose");
+		this.#flushDeferredProviderSessionCloses();
 		const hindsightState = this.getHindsightSessionState();
 		await awaitDisposeStep("hindsight state", hindsightState?.dispose() ?? Promise.resolve());
 		this.setHindsightSessionState(undefined);
@@ -16294,6 +16533,16 @@ export class AgentSession {
 	}
 
 	#closeProviderState(state: ProviderSessionState, providerKey: string, reason: string): void {
+		if (this.#activeMaintenanceProviderCalls > 0) {
+			if (!this.#deferredProviderSessionCloses.has(state)) {
+				this.#deferredProviderSessionCloses.set(state, { providerKey, reason });
+			}
+			return;
+		}
+		this.#closeProviderStateNow(state, providerKey, reason);
+	}
+
+	#closeProviderStateNow(state: ProviderSessionState, providerKey: string, reason: string): void {
 		try {
 			state.close();
 		} catch (error) {
@@ -16304,6 +16553,15 @@ export class AgentSession {
 				reason,
 				error: safeErrorDescription(error),
 			});
+		}
+	}
+
+	#flushDeferredProviderSessionCloses(): void {
+		if (this.#deferredProviderSessionCloses.size === 0) return;
+		const deferred = [...this.#deferredProviderSessionCloses];
+		this.#deferredProviderSessionCloses.clear();
+		for (const [state, { providerKey, reason }] of deferred) {
+			this.#closeProviderStateNow(state, providerKey, reason);
 		}
 	}
 
@@ -17775,6 +18033,14 @@ export class AgentSession {
 		return this.#allowsVideoRead(this.model) && this.agent.state.tools.some(tool => tool.name === "video_read");
 	}
 
+	/** Reading a workspace video requires an active, built-in video tool on its original transport. */
+	canReadVideo(): boolean {
+		const model = this.model;
+		if (this.#trustedPromptOnly || !model || !this.#canAttachVideo()) return false;
+		const baseUrl = this.#modelRegistry.getProviderBaseUrl?.(model.provider);
+		return !baseUrl || modelSupportsVideoAttachments({ ...model, baseUrl });
+	}
+
 	canReadAudio(): boolean {
 		const model = this.model;
 		return (
@@ -17835,7 +18101,13 @@ export class AgentSession {
 		this.#assertPromptAdmissionFence(fence);
 		// Older input_audio can be evicted at replay. Within this turn, mentions follow explicit
 		// attachments on the wire, so reserve their bytes first and restore prompt order below.
-		const budget = admissionBudget ?? getVideoMediaBudget(this.messages, "audio-admission");
+		const budget =
+			admissionBudget ??
+			getVideoMediaBudget(
+				this.messages,
+				"audio-admission",
+				modelSupportsCodexVideoFrames(this.model) ? "codex" : "native",
+			);
 		const mentioned: AudioAttachment[] = [];
 		const diagnostics: string[] = [];
 		if (mentionPaths.length > 0) {
@@ -17936,9 +18208,12 @@ export class AgentSession {
 	async #prepareVideoAttachments(
 		refs: VideoReferenceContent[],
 		signal?: AbortSignal,
+		previous?: VideoReferenceContent[],
 	): Promise<VideoReferenceContent[] | undefined> {
 		if (!this.#canAttachVideo()) return undefined;
 		if (!modelSupportsCodexVideoFrames(this.model)) return refs;
+		// Only the Codex decoder produces a distinct array. Reuse its prepared frames.
+		if (previous && previous !== refs) return previous;
 		const fence = {
 			generation: this.#promptGeneration,
 			sessionId: this.sessionId,
@@ -17955,6 +18230,13 @@ export class AgentSession {
 		}
 		this.#assertPromptAdmissionFence(fence);
 		return this.#canAttachVideo() && modelSupportsCodexVideoFrames(this.model) ? prepared : undefined;
+	}
+
+	#videoToolChangesFor(model: Model | undefined): boolean {
+		return (
+			this.getActiveToolNames().includes("video_read") !==
+			(!this.#videoReadExplicitlyDisabled && this.#allowsVideoRead(model))
+		);
 	}
 
 	#toolNamesForModel(model: Model | undefined): string[] {
@@ -19851,6 +20133,11 @@ export class AgentSession {
 		let hindsightRecall: string | undefined;
 		let continuationSdkRunToken: string | undefined;
 		try {
+			await this.#awaitPromptPreflight(
+				generation,
+				preflightSignal,
+				this.#revalidateActiveModelBinding(preflightSignal),
+			);
 			// The share is already in history. Only check current size: replaying the
 			// previous assistant's maintenance can independently schedule a retry.
 			if (audit)
@@ -21056,8 +21343,15 @@ export class AgentSession {
 
 	/** Effective task-role selectors, detached from both Settings and this session. */
 	getAgentModelOverrides(): Record<string, ModelSelectorValue> {
-		return structuredClone({
+		const agentOverrides: Record<string, ModelSelectorValue> = {
 			...this.settings.get("task.agentModelOverrides"),
+		};
+		for (const [role, baseline] of this.#failedProfileAgentModelOverrideExclusions) {
+			if (baseline === undefined) delete agentOverrides[role];
+			else agentOverrides[role] = baseline;
+		}
+		return structuredClone({
+			...agentOverrides,
 			...this.#ownedSessionAgentModelSelections(),
 		});
 	}
@@ -22237,9 +22531,6 @@ export class AgentSession {
 				}
 
 				const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
-				const attached = videoReferences
-					? await this.#prepareVideoAttachments(videoReferences, admissionSignal)
-					: undefined;
 				const message = options?.synthetic
 					? {
 							role: "developer" as const,
@@ -22249,7 +22540,6 @@ export class AgentSession {
 						}
 					: {
 							role: "user" as const,
-							...(attached ? { videoReferences: attached } : {}),
 							content: userContent,
 							attribution: promptAttribution,
 							timestamp: Date.now(),
@@ -22267,6 +22557,7 @@ export class AgentSession {
 				try {
 					await this.#promptWithMessage(message, expandedText, {
 						...options,
+						videoReferences,
 						audioAttachments,
 						originalInputText,
 						prependMessages: eagerTodoPrelude ? [eagerTodoPrelude.message] : undefined,
@@ -22620,6 +22911,7 @@ export class AgentSession {
 			| "originalInputText"
 			| "toolChoice"
 			| "images"
+			| "videoReferences"
 			| "skipCompactionCheck"
 			| "onPreflightAccepted"
 			| "onPreflightAcceptCommit"
@@ -22714,7 +23006,14 @@ export class AgentSession {
 				message.role === "custom" &&
 				message.customType === SKILL_PROMPT_MESSAGE_TYPE &&
 				message.attribution === "user";
-			if (message.role === "user" || userSkillPrompt) {
+			const userTurn = message.role === "user" || userSkillPrompt;
+			// Before fallback resolution, credentials and compaction: none may use a superseded endpoint.
+			await this.#awaitPromptPreflight(
+				generation,
+				preflightSignal,
+				this.#revalidateActiveModelBinding(preflightSignal, { fallbackResolves: userTurn }),
+			);
+			if (userTurn) {
 				if (userSkillPrompt) this.#userTurnFallbackResetMessages.add(message);
 				await this.#resetDefaultFallbackForNewTurn();
 				await this.#ensureDefaultFallbackResolution();
@@ -22736,6 +23035,14 @@ export class AgentSession {
 			// Validate model
 			if (!this.model) {
 				throw new NoModelSelectedError();
+			}
+
+			// Only the admitted endpoint and resolved fallback determine whether to
+			// use native video references, prepare frames, or omit disabled media.
+			if (message.role === "user" && options?.videoReferences?.length) {
+				const attached = await this.#prepareVideoAttachments(options.videoReferences, preflightSignal);
+				this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
+				if (attached) message.videoReferences = attached;
 			}
 
 			// Validate API key
@@ -22910,7 +23217,11 @@ export class AgentSession {
 					const explicitAudio = genuineUserPrompt ? options?.audioAttachments : undefined;
 					const audioBudget =
 						genuineUserPrompt && (explicitAudio?.length || fileMentions.length) && this.canReadAudio()
-							? getVideoMediaBudget(this.messages, "audio-admission")
+							? getVideoMediaBudget(
+									this.messages,
+									"audio-admission",
+									modelSupportsCodexVideoFrames(this.model) ? "codex" : "native",
+								)
 							: undefined;
 					if (fileMentions.length === 0 && this.sessionManager.isFilesystemConfined() && genuineUserPrompt) {
 						const confinedAudioMentions = allFileMentions.filter(mention => this.#isAudioMentionPath(mention));
@@ -23565,6 +23876,9 @@ export class AgentSession {
 		}
 	}
 
+	// A continuation may rebind the endpoint after queue admission. Keep the original
+	// references by message identity, never as a second serializable attachment.
+	readonly #queuedVideoSources = new WeakMap<AgentMessage, VideoReferenceContent[]>();
 	#videoSteerTail?: Promise<void>;
 
 	async #queueSteer(
@@ -23659,6 +23973,7 @@ export class AgentSession {
 			attribution: "user" as const,
 			timestamp: Date.now(),
 		};
+		if (options?.videoReferences) this.#queuedVideoSources.set(message, options.videoReferences);
 		if (options?.sdkRunToken !== undefined && options.sdkRunTokenForOwnRun)
 			this.#ownRunOnlySdkTokenMessages.add(message);
 		// Enqueue-time admission: the Agent only accepts a steer into a live,
@@ -24003,6 +24318,7 @@ export class AgentSession {
 			if (options?.videoReferences && message.role === "user") {
 				// Reserve FIFO order before yielding to ffmpeg. Never publish a half-prepared message.
 				const refs = await this.#prepareVideoAttachments(options.videoReferences, reservationSignal);
+				this.#queuedVideoSources.set(message, options.videoReferences);
 				if (refs) message.videoReferences = refs;
 			}
 			if (!options?.audioPrepared && options?.claimsGenuineUserIntent && message.role === "user") {
@@ -27270,6 +27586,11 @@ export class AgentSession {
 			? () => this.#assertAuditRestartPredecessor(auditPredecessor)
 			: undefined;
 		const previousWorkflowGateSessionId = this.sessionId;
+		// Capture before the successor manager replaces the predecessor transcript.
+		const restoreSessionLocalModel =
+			this.#sessionLocalModelSelection ||
+			this.#pendingSessionModelRestore ||
+			this.#hasPreservedSessionLocalDefaultChain();
 		const adoptSuccessor = (
 			transcript: SessionManager,
 			prepared: PreparedNewSession,
@@ -27285,14 +27606,16 @@ export class AgentSession {
 				// Only this transition's prepared successor counts as its own adoption,
 				// including when the manager adopts and then throws during retirement.
 				if (
-					auditSource &&
 					this.sessionManager === transcript &&
 					transcript.getSessionId() === prepared.sessionId &&
 					transcript.getSessionFile() === prepared.sessionFile
 				) {
-					this.#adoptedAuditIdentity = captureFreshAuditTransitionIdentity(transcript);
-					this.#auditRuntimeNeedsInitialization = true;
-					this.#commitSessionTransition();
+					if (restoreSessionLocalModel) this.#pendingSessionModelRestore = true;
+					if (auditSource) {
+						this.#adoptedAuditIdentity = captureFreshAuditTransitionIdentity(transcript);
+						this.#auditRuntimeNeedsInitialization = true;
+						this.#commitSessionTransition();
+					}
 				}
 			}
 			if (!audit || !auditSource) {
@@ -27314,7 +27637,8 @@ export class AgentSession {
 			}
 			const assertCurrent = () => {
 				this.#assertAdoptedAuditOwner();
-				this.#assertSessionAdmissionOpen();
+				// Adoption owns the pending restore until this transition publishes its model and seed.
+				this.#assertSessionAdmissionOpen({ allowPendingModelRestore: true });
 				this.#assertRecoveryHydrationPromoted();
 			};
 			try {
@@ -27432,6 +27756,7 @@ export class AgentSession {
 				nextDiscoverySessionNonMCPToolNames,
 				previousSessionFile,
 				auditSuccessor,
+				restoreSessionLocalModel,
 			);
 			if (options?.drop && previousSessionFile) {
 				try {
@@ -27526,6 +27851,7 @@ export class AgentSession {
 				nextDiscoverySessionNonMCPToolNames,
 				previousSessionFile,
 				auditSuccessor,
+				restoreSessionLocalModel,
 			);
 			if (options?.drop && previousSessionFile) {
 				try {
@@ -27596,61 +27922,598 @@ export class AgentSession {
 		this.#syncAgentSessionId();
 	}
 
+	#profileSessionIdentityIsCurrent(prepared: PreparedModelProfileActivation): boolean {
+		const previous = prepared.previousSessionAgentModelOverrides;
+		const current = this.getSessionAgentModelOverrideState();
+		if (previous === undefined || current === undefined) return previous === current;
+		return (
+			previous.manager === current.manager &&
+			previous.identityGeneration === current.identityGeneration &&
+			previous.managerId === current.managerId &&
+			previous.file === current.file
+		);
+	}
+
+	#restorePreparedProfileCanonicalVariant(prepared: PreparedModelProfileActivation): void {
+		if (prepared.previousCanonicalVariant !== undefined) {
+			const restored =
+				prepared.modelRegistry.restoreSessionCanonicalVariant?.(
+					prepared.session.sessionId,
+					prepared.previousCanonicalVariant,
+				) === true;
+			if (!restored) prepared.modelRegistry.clearCanonicalVariant?.(prepared.session.sessionId);
+		} else {
+			prepared.modelRegistry.clearCanonicalVariant?.(prepared.session.sessionId);
+		}
+	}
+
+	#restorePreparedProfileCanonicalVariantAfterPreparation(prepared: PreparedModelProfileActivation): void {
+		if (
+			this.sessionId !== prepared.binding.sessionId ||
+			this.sessionLifecycle?.generation !== prepared.binding.generation ||
+			!this.#profileSessionIdentityIsCurrent(prepared)
+		)
+			return;
+		const currentUserSelection = this.getUserCanonicalVariantSelection();
+		const userSelectionChanged =
+			prepared.previousUserCanonicalVariantSelection !== undefined &&
+			currentUserSelection.revision !== prepared.previousUserCanonicalVariantSelection.revision;
+		const canonicalVariant = userSelectionChanged
+			? currentUserSelection.canonicalVariant
+			: prepared.previousCanonicalVariant;
+		if (canonicalVariant !== undefined) {
+			const restored =
+				prepared.modelRegistry.restoreSessionCanonicalVariant?.(this.sessionId, canonicalVariant) === true;
+			if (!restored) prepared.modelRegistry.clearCanonicalVariant?.(this.sessionId);
+		} else {
+			prepared.modelRegistry.clearCanonicalVariant?.(this.sessionId);
+		}
+	}
+
+	#releaseSessionModelProfileCache(): void {
+		this.setActiveModelProfile(undefined);
+		this.clearProfileInstalledOverrides();
+	}
+
+	#releaseRestoredProfileRuntimeBindings(publication: RestoredProfileRuntimeBindingPublication): void {
+		const {
+			profileName,
+			previousModelRolesOverrideRevision,
+			previousAgentModelOverridesOverrideRevision,
+			previousModelRolesOverride,
+			previousAgentModelOverridesOverride,
+			previousModelRoleEntryRevisions,
+			previousAgentModelOverrideEntryRevisions,
+			previousActiveModelProfile,
+			previousActivatedModelProfile,
+			previousProjectSourcedActivation,
+			previousProfileInstalledOverrideState,
+			publishedModelRoles,
+			publishedAgentModelOverrides,
+		} = publication;
+		// Roll back only while this publication still owns the omission replacement.
+		// A sibling whole-map write supersedes it and survives intact; a sibling partial write
+		// keeps the replacement and only its own keys, so per-key tokens decide restoration.
+		const release = (
+			path: "modelRoles" | "task.agentModelOverrides",
+			snapshot: PublishedOverrideSnapshot | undefined,
+			previous: Record<string, ModelSelectorValue> | undefined,
+			previousEntryRevisions: ReadonlyMap<string, symbol>,
+			previousRevision: symbol | undefined,
+		): void => {
+			if (!snapshot) return;
+			const current = this.settings.getOverride(path);
+			const currentEntryRevisions = this.settings.getOverrideEntryRevisions(path);
+			const restored = rollbackProfilePublication(
+				this.settings,
+				path,
+				snapshot,
+				previous,
+				previousEntryRevisions,
+				current,
+				currentEntryRevisions,
+			);
+			if (overrideOwnershipMatches(restored.override, restored.entryRevisions, current, currentEntryRevisions))
+				return;
+			const restoredOverride = restored.override;
+			const restoredRevision = restoredOverrideMatchesPrevious(restored, previous, previousEntryRevisions)
+				? (previousRevision ?? Symbol())
+				: Symbol();
+			if (restoredOverride === undefined) this.settings.clearOverride(path, { preserveReplacement: true });
+			else
+				this.settings.override(path, restoredOverride, restoredRevision, {
+					claimedKeys: Object.keys(restoredOverride),
+					...(restored.entryRevisions ? { entryRevisions: restored.entryRevisions } : {}),
+				});
+		};
+		release(
+			"modelRoles",
+			publishedModelRoles,
+			previousModelRolesOverride,
+			previousModelRoleEntryRevisions,
+			previousModelRolesOverrideRevision,
+		);
+		release(
+			"task.agentModelOverrides",
+			publishedAgentModelOverrides,
+			previousAgentModelOverridesOverride,
+			previousAgentModelOverrideEntryRevisions,
+			previousAgentModelOverridesOverrideRevision,
+		);
+		if (this.getActiveModelProfile() === profileName) {
+			this.setActiveModelProfile(
+				previousActiveModelProfile,
+				previousActivatedModelProfile === previousActiveModelProfile,
+				previousProjectSourcedActivation,
+			);
+		}
+		this.restoreProfileInstalledOverrideState(previousProfileInstalledOverrideState);
+		this.#recordCancelledProfileInstalledValues(publication);
+	}
+
+	#recordCancelledProfileInstalledValues(publication: RestoredProfileRuntimeBindingPublication): void {
+		const currentModelRoles = this.settings.getOverride("modelRoles") ?? {};
+		for (const [role, installed] of Object.entries(publication.temporaryModelRoles)) {
+			if (
+				!util.isDeepStrictEqual(
+					normalizeModelSelectorValue(currentModelRoles[role]),
+					normalizeModelSelectorValue(installed),
+				)
+			)
+				continue;
+			if (!this.#activeProfileInstalledRoles.has(role)) {
+				this.#activeProfileInstalledRoles.set(
+					role,
+					Object.hasOwn(publication.temporaryBaseModelRoles, role)
+						? publication.temporaryBaseModelRoles[role]
+						: this.#profileActivationPersistedRoleBaseline?.modelRoles[role],
+				);
+			}
+			this.#activeProfileInstalledRoleValues.set(role, installed);
+		}
+		const currentAgentOverrides = this.settings.getOverride("task.agentModelOverrides") ?? {};
+		for (const [role, installed] of Object.entries(publication.temporaryAgentModelOverrides)) {
+			if (
+				!util.isDeepStrictEqual(
+					normalizeModelSelectorValue(currentAgentOverrides[role]),
+					normalizeModelSelectorValue(installed),
+				)
+			)
+				continue;
+			if (!this.#activeProfileInstalledAgentOverrides.has(role)) {
+				// Retain the cancelled publication's provenance alongside its baseline.
+				// Never adopt the sibling's current token just because the values match.
+				this.#activeProfileInstalledAgentOverrideEntryRevisions.set(
+					role,
+					publication.publishedAgentModelOverrideEntryRevisions?.get(role),
+				);
+				this.#activeProfileInstalledAgentOverrides.set(
+					role,
+					Object.hasOwn(publication.temporaryBaseAgentModelOverrides, role)
+						? publication.temporaryBaseAgentModelOverrides[role]
+						: this.#profileActivationPersistedRoleBaseline?.agentModelOverrides[role],
+				);
+			}
+			this.#activeProfileInstalledAgentOverrideValues.set(role, installed);
+		}
+	}
+
+	async #applyRestoredProfileRuntimeBindings(
+		profileName: string,
+		isCurrent: () => boolean,
+	): Promise<
+		| { status: "cancelled" }
+		| { status: "superseded" }
+		| {
+				status: "applied";
+				publication: RestoredProfileRuntimeBindingPublication;
+				prepared: PreparedModelProfileActivation;
+		  }
+	> {
+		if (!isCurrent()) return { status: "cancelled" };
+		// Capture shared role ownership immediately before the asynchronous preparation.
+		// A sibling session may publish newer session-scoped role maps while it runs.
+		const previousModelRolesOverride = this.settings.getOverride("modelRoles");
+		const previousAgentModelOverridesOverride = this.settings.getOverride("task.agentModelOverrides");
+		const previousModelRolesOverrideRevision = this.settings.getOverrideRevision("modelRoles");
+		const previousAgentModelOverridesOverrideRevision = this.settings.getOverrideRevision("task.agentModelOverrides");
+		const previousModelRoleEntryRevisions = this.settings.getOverrideEntryRevisions("modelRoles");
+		const previousAgentModelOverrideEntryRevisions =
+			this.settings.getOverrideEntryRevisions("task.agentModelOverrides");
+		const prepared = await prepareModelProfileActivation({
+			session: this,
+			modelRegistry: this.#modelRegistry,
+			settings: this.settings,
+			profileName,
+			preserveManualOverrides: true,
+			preserveCanonicalVariant: true,
+			...(this.#isProjectSourcedModelProfileDefault(profileName) ? { projectSourcedDefault: true } : {}),
+		});
+		const previousActiveModelProfile = this.getActiveModelProfile();
+		const previousActivatedModelProfile = this.getActivatedModelProfile();
+		const previousProjectSourcedActivation = this.#activatedModelProfileProjectSourced;
+		const previousProfileInstalledOverrideState = this.getProfileInstalledOverrideState();
+		const modelRolesRevision = Symbol("restored-profile-model-roles");
+		const agentModelOverridesRevision = Symbol("restored-profile-agent-overrides");
+		const publication: RestoredProfileRuntimeBindingPublication = {
+			profileName: prepared.profileName,
+			modelRolesRevision,
+			agentModelOverridesRevision,
+			previousModelRolesOverrideRevision,
+			previousAgentModelOverridesOverrideRevision,
+			previousModelRolesOverride,
+			previousAgentModelOverridesOverride,
+			previousModelRoleEntryRevisions,
+			previousAgentModelOverrideEntryRevisions,
+			previousActiveModelProfile,
+			previousActivatedModelProfile,
+			previousProjectSourcedActivation,
+			previousProfileInstalledOverrideState,
+			temporaryModelRoles: prepared.modelRoles,
+			temporaryAgentModelOverrides: prepared.agentModelOverrides,
+			temporaryBaseModelRoles: prepared.baseModelRoles,
+			temporaryBaseAgentModelOverrides: prepared.baseAgentModelOverrides,
+		};
+		let published = false;
+		try {
+			if (!isCurrent()) return { status: "cancelled" };
+			if (!this.#profileSessionIdentityIsCurrent(prepared))
+				throw new Error("Session identity changed while preparing profile activation");
+			if (
+				this.settings.getOverrideRevision("modelRoles") !== previousModelRolesOverrideRevision ||
+				this.settings.getOverrideRevision("task.agentModelOverrides") !==
+					previousAgentModelOverridesOverrideRevision
+			)
+				return { status: "superseded" };
+			const modelRolesPublication = this.settings.override(
+				"modelRoles",
+				{ ...prepared.baseModelRoles, ...prepared.modelRoles },
+				modelRolesRevision,
+				{ claimedKeys: Object.keys(prepared.modelRoles), claimOmissions: true },
+			);
+			publication.publishedModelRoles = snapshotOverridePublication(modelRolesPublication);
+			publication.publishedModelRoleEntryRevisions = modelRolesPublication.entryRevisions;
+			published = true;
+			const activatedModelRolesOverrideRevision = modelRolesPublication.revision;
+			const activatedModelRoleEntryRevisions = modelRolesPublication.entryRevisions;
+			const agentModelOverridesPublication = publishProfileAgentOverrides(
+				prepared,
+				agentModelOverridesRevision,
+				true,
+			);
+			publication.publishedAgentModelOverrides = snapshotOverridePublication(agentModelOverridesPublication);
+			publication.publishedAgentModelOverrideEntryRevisions = agentModelOverridesPublication.entryRevisions;
+			const activatedAgentModelOverridesOverrideRevision = agentModelOverridesPublication.revision;
+			const activatedAgentModelOverrideEntryRevisions = agentModelOverridesPublication.entryRevisions;
+			this.setActiveModelProfile(prepared.profileName, true, prepared.projectSourcedDefault);
+			try {
+				await this.syncEagerDelegation();
+			} catch (error) {
+				logger.warn("Failed to sync eager delegation after recovered profile runtime bindings", {
+					profile: prepared.profileName,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+			if (!this.#profileSessionIdentityIsCurrent(prepared))
+				throw new Error("Session identity changed while preparing profile activation");
+			if (!isCurrent()) {
+				this.#releaseRestoredProfileRuntimeBindings(publication);
+				published = false;
+				try {
+					await this.syncEagerDelegation();
+				} catch (error) {
+					logger.warn("Failed to sync eager delegation after canceled recovered profile runtime bindings", {
+						profile: prepared.profileName,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+				return { status: "cancelled" };
+			}
+			this.noteProfileInstalledOverrides(
+				Object.keys(prepared.modelRoles),
+				Object.keys(prepared.agentModelOverrides),
+				prepared.previousModel,
+				{ modelRoles: prepared.baseModelRoles, agentModelOverrides: prepared.baseAgentModelOverrides },
+				{ modelRoles: prepared.modelRoles, agentModelOverrides: prepared.agentModelOverrides },
+				{
+					modelRoles: [...prepared.manualModelRoleOverrides],
+					agentModelOverrides: [...prepared.manualAgentModelOverrides],
+				},
+				prepared.defaultChain,
+				{
+					modelRolesOverrideRevision: activatedModelRolesOverrideRevision,
+					agentModelOverridesOverrideRevision: activatedAgentModelOverridesOverrideRevision,
+					modelRoleEntryRevisions: activatedModelRoleEntryRevisions,
+					agentModelOverrideEntryRevisions: activatedAgentModelOverrideEntryRevisions,
+				},
+			);
+			return { status: "applied", publication, prepared };
+		} catch (error) {
+			if (published) this.#releaseRestoredProfileRuntimeBindings(publication);
+			throw error;
+		} finally {
+			if (this.#profileSessionIdentityIsCurrent(prepared)) {
+				if (!isCurrent()) this.#restorePreparedProfileCanonicalVariantAfterPreparation(prepared);
+				else this.#restorePreparedProfileCanonicalVariant(prepared);
+			}
+		}
+	}
+
 	async #initializeNewSessionState(
 		nextDiscoverySessionNonMCPToolNames: string[] | undefined,
 		previousSessionFile: string | undefined,
 		auditSuccessor: AdoptedAuditSuccessor | undefined,
+		restoreSessionLocalModelFlag = false,
 	): Promise<void> {
 		// The successor session must not inherit the predecessor's profile marker
 		// or its runtime role overrides; a durable `modelProfile.default` is
 		// reapplied by the startup policy on a fresh launch instead.
 		const activeProfile = this.getActiveModelProfile();
+		const restoreSessionLocalModel =
+			restoreSessionLocalModelFlag || this.#sessionLocalModelSelection || this.#pendingSessionModelRestore;
 		const droppingSessionOnlyProfile =
 			activeProfile !== undefined &&
 			!this.#modelProfileNamesMatch(this.settings.get("modelProfile.default"), activeProfile);
 		const preProfileModel = this.#preProfileModel;
+		const previousModelBeforeRestore = this.model;
+		const profileDefinitions = this.#modelRegistry.getModelProfiles?.() ?? new Map<string, unknown>();
 		this.#resetSessionScopedModelProfileState();
-		// A dropped session-only profile must not leak its concrete model into
-		// the successor: restore the configured global default model before it is
-		// recorded as the new session's model.
-		if (droppingSessionOnlyProfile) {
+		// A dropped session-only profile or a preserved global-profile selection must
+		// not leak its concrete model into the successor: restore the configured
+		// global default model before it is recorded as the new session's model.
+		let restoredDefault: Model | undefined;
+		let restoredExplicitThinkingLevel: ThinkingLevel | undefined;
+		let restoredFallbackController: FallbackChainController | undefined;
+		let restoreSessionId: string | undefined;
+		let restoreOwnershipChanged = false;
+		let preservedProfileRestoreUnapplied = false;
+		if (restoreSessionLocalModel) {
+			restoreSessionId = this.sessionId;
+			this.#pendingSessionModelRestore = true;
+			const maxRestoreAttempts = 4;
+			let restoreResolved = false;
+			for (let attempt = 0; attempt < maxRestoreAttempts; attempt++) {
+				const observedProfileName = this.settings.get("modelProfile.default");
+				const observedProfileOwnership = readDurableModelProfileOwnership(this.settings);
+				const observedProxyPolicyKey = this.#currentModelProfileProxyPolicyKey();
+				const onlyProxyPolicyChanged = (): boolean => {
+					if (this.sessionId !== restoreSessionId) return false;
+					try {
+						return (
+							this.settings.get("modelProfile.default") === observedProfileName &&
+							util.isDeepStrictEqual(
+								readDurableModelProfileOwnership(this.settings),
+								observedProfileOwnership,
+							) &&
+							this.#currentModelProfileProxyPolicyKey() !== observedProxyPolicyKey
+						);
+					} catch {
+						return false;
+					}
+				};
+				const profileRestoreIsCurrent = (): boolean => {
+					if (this.sessionId !== restoreSessionId) return false;
+					try {
+						return (
+							this.settings.get("modelProfile.default") === observedProfileName &&
+							this.#currentModelProfileProxyPolicyKey() === observedProxyPolicyKey &&
+							util.isDeepStrictEqual(readDurableModelProfileOwnership(this.settings), observedProfileOwnership)
+						);
+					} catch {
+						return false;
+					}
+				};
+				const configuredProfileIdentity = observedProfileName
+					? resolveModelProfileName(observedProfileName, profileDefinitions)
+					: undefined;
+				const configuredProfileDefinition = configuredProfileIdentity
+					? this.#modelRegistry.getModelProfile?.(configuredProfileIdentity)
+					: undefined;
+				const alreadyActive =
+					configuredProfileIdentity !== undefined &&
+					this.#modelProfileNamesMatch(this.getActiveModelProfile(), configuredProfileIdentity) &&
+					this.getActivatedModelProfile() === configuredProfileIdentity;
+				const proxyTarget =
+					configuredProfileDefinition !== undefined &&
+					configuredProfileDefinition.source !== "user" &&
+					this.#modelProfileProxyRoutingConfigured();
+				const proxyPolicyChanged =
+					alreadyActive &&
+					configuredProfileDefinition !== undefined &&
+					configuredProfileDefinition.source !== "user" &&
+					this.#activeProfileProxyPolicyKey !== observedProxyPolicyKey;
+				let publication: RestoredProfileRuntimeBindingPublication | undefined;
+				let preparedRoute: PreparedModelProfileActivation | undefined;
+				if (
+					configuredProfileIdentity &&
+					profileDefinitions.has(configuredProfileIdentity) &&
+					(!alreadyActive || proxyPolicyChanged || (alreadyActive && proxyTarget))
+				) {
+					const preservedPreProfileModel = this.#preProfileModel;
+					try {
+						const outcome = await this.#applyRestoredProfileRuntimeBindings(
+							configuredProfileIdentity,
+							profileRestoreIsCurrent,
+						);
+						if (outcome.status === "applied") {
+							publication = outcome.publication;
+							preparedRoute = outcome.prepared;
+						} else if (outcome.status === "superseded") {
+							// A sibling published newer session-scoped role routes during preparation.
+							// Keep those shared maps and resolve the preserved default without retrying.
+						} else if (this.sessionId !== restoreSessionId) break;
+						else {
+							if (!onlyProxyPolicyChanged()) this.#releaseSessionModelProfileCache();
+							restoreOwnershipChanged = true;
+							continue;
+						}
+					} catch (error) {
+						logger.warn("Failed to restore preserved global model profile bindings", {
+							profile: configuredProfileIdentity,
+							error: safeErrorDescription(error),
+						});
+						if ((proxyTarget || proxyPolicyChanged) && profileRestoreIsCurrent()) {
+							this.#releaseFailedProfileRoleOverrides(configuredProfileDefinition);
+						}
+					} finally {
+						this.#preProfileModel = preservedPreProfileModel;
+					}
+				}
+				if (!profileRestoreIsCurrent()) {
+					if (publication) this.#releaseRestoredProfileRuntimeBindings(publication);
+					if (this.sessionId !== restoreSessionId) break;
+					if (!onlyProxyPolicyChanged()) this.#releaseSessionModelProfileCache();
+					restoreOwnershipChanged = true;
+					continue;
+				}
+				let preserved: PreservedGlobalDefaultRestore;
+				if (
+					preparedRoute !== undefined &&
+					proxyTarget &&
+					preparedRoute.defaultModel !== undefined &&
+					preparedRoute.defaultChain.length > 0
+				) {
+					preserved = {
+						model: preparedRoute.defaultModel,
+						explicitThinkingLevel: preparedRoute.defaultExplicitThinkingLevel
+							? preparedRoute.defaultThinkingLevel
+							: undefined,
+						entries: preparedRoute.defaultChain,
+						identity: preparedRoute.profileName,
+						activeIndex: preparedRoute.defaultActiveIndex ?? 0,
+						skips: preparedRoute.defaultResolutionSkips,
+					};
+				} else {
+					preserved = await this.#resolvePreservedGlobalDefaultRestore(preProfileModel);
+					if (!profileRestoreIsCurrent()) {
+						if (publication) this.#releaseRestoredProfileRuntimeBindings(publication);
+						if (this.sessionId !== restoreSessionId) break;
+						if (!onlyProxyPolicyChanged()) this.#releaseSessionModelProfileCache();
+						restoreOwnershipChanged = true;
+						continue;
+					}
+				}
+				// A role-only write does not invalidate the profile or its runtime bindings.
+				if (
+					preserved.settingsDefault &&
+					!util.isDeepStrictEqual(preserved.settingsDefault, this.#settingsDefaultSnapshot())
+				) {
+					continue;
+				}
+				if (preserved.entries.length > 0) {
+					this.setConfiguredModelChain(
+						"default",
+						preserved.entries,
+						"profile-activation",
+						preserved.identity,
+						true,
+					);
+					if (preserved.model) {
+						if (preserved.settingsFallbackEntries) {
+							this.#installPreservedProfileSettingsFallback(
+								preserved.entries,
+								preserved.settingsFallbackEntries,
+								preserved.identity,
+								preserved.skips,
+								{
+									settingsActiveIndex: preserved.settingsFallbackActiveIndex,
+									settingsSkips: preserved.settingsFallbackSkips,
+									emitResolutionEvent: false,
+								},
+							);
+						} else {
+							this.seedDefaultFallbackResolution(preserved.activeIndex, preserved.skips, {
+								emitResolutionEvent: false,
+							});
+						}
+						restoredFallbackController = this.#defaultFallbackController;
+					}
+				} else if (preserved.model && this.#hasPreservedSessionLocalDefaultChain()) {
+					// Restoration fell back to the configured Settings default without a
+					// profile chain. Drop the old session-local marker so direct reopen
+					// follows the restored model instead of the predecessor's pick.
+					this.setConfiguredModelChain("default", [], "user-selection");
+				}
+				if (
+					preparedRoute === undefined &&
+					configuredProfileIdentity !== undefined &&
+					profileDefinitions.has(configuredProfileIdentity) &&
+					preserved.entries.length === 0
+				) {
+					preservedProfileRestoreUnapplied = true;
+				}
+				restoredDefault = preserved.model;
+				restoredExplicitThinkingLevel = preserved.explicitThinkingLevel;
+				if (!restoredDefault) {
+					throw new Error("No usable model was resolved while restoring the preserved global default.");
+				}
+				restoreResolved = true;
+				break;
+			}
+			if (!restoreResolved && this.sessionId === restoreSessionId) {
+				throw new Error("Model profile ownership changed repeatedly while restoring the preserved global default.");
+			}
+			if (restoreResolved && preservedProfileRestoreUnapplied && this.sessionId === restoreSessionId) {
+				// The durable profile could not be applied, so this session still holds a
+				// session-local fallback preserving the global profile; retry on the next new session.
+				this.#sessionLocalModelSelection = true;
+			}
+			if (this.sessionId !== restoreSessionId) this.#pendingSessionModelRestore = false;
+		} else if (droppingSessionOnlyProfile) {
 			// A session-only profile has no durable default, so its pre-activation
 			// model is the only correct restore target.
-			const restoredDefault = this.resolveConfiguredDefaultModel() ?? preProfileModel;
-			if (restoredDefault && (!this.model || !modelsAreEqual(this.model, restoredDefault))) {
-				this.#setModelAuthoritatively(restoredDefault, "restore");
-			}
+			restoredDefault = this.resolveConfiguredDefaultModel() ?? preProfileModel;
+		}
+		const restoreChangesModel =
+			restoredDefault !== undefined &&
+			(!previousModelBeforeRestore || !modelsAreEqual(previousModelBeforeRestore, restoredDefault));
+		if (restoreChangesModel && restoredFallbackController) {
+			const previousModelSelector = previousModelBeforeRestore
+				? formatModelString(previousModelBeforeRestore)
+				: undefined;
+			const previousSelector =
+				previousModelSelector !== undefined
+					? (restoredFallbackController.chain.entries.find(
+							entry => entry === previousModelSelector || entry.startsWith(`${previousModelSelector}:`),
+						) ?? previousModelSelector)
+					: undefined;
+			this.#emitResolutionFallbackSwitch(restoredFallbackController, previousSelector);
+		}
+		if (restoreChangesModel && restoredDefault) {
+			this.#setModelAuthoritatively(restoredDefault, "restore");
 		}
 		this.#clearConstructorToolSelectionAuthority();
 		const nextDiscoverySessionToolNames = nextDiscoverySessionNonMCPToolNames
 			? [...nextDiscoverySessionNonMCPToolNames, ...this.#getConfiguredDefaultSelectedMCPToolNames()]
 			: undefined;
-		const configuredDefaultProfile = this.settings.get("modelProfile.default");
-		const configuredDefaultProfileIdentity = configuredDefaultProfile
-			? resolveModelProfileName(
-					configuredDefaultProfile,
-					this.#modelRegistry.getModelProfiles?.() ?? new Map<string, unknown>(),
-				)
+		const currentConfiguredProfileName = this.settings.get("modelProfile.default");
+		const currentConfiguredProfileIdentity = currentConfiguredProfileName
+			? resolveModelProfileName(currentConfiguredProfileName, profileDefinitions)
 			: undefined;
-		if (this.#activeModelProfile && this.#activeModelProfile !== configuredDefaultProfileIdentity) {
-			this.settings.clearOverride("modelRoles");
-			this.settings.clearOverride("task.agentModelOverrides");
-			this.setActiveModelProfile(undefined);
+		if (this.#activeModelProfile && this.#activeModelProfile !== currentConfiguredProfileIdentity) {
+			if (!restoreOwnershipChanged)
+				this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true, force: true });
+			this.#releaseSessionModelProfileCache();
 		}
-		const inheritedThinkingLevel = resolveThinkingLevelForModel(this.model, this.#getInheritedThinkingLevel());
+		const explicitLevel = resolveThinkingLevelForModel(this.model, restoredExplicitThinkingLevel);
+		const restoredLevel =
+			explicitLevel ?? resolveThinkingLevelForModel(this.model, this.#getInheritedThinkingLevel());
 		this.#thinkingLevelMutationRevision++;
 		this.#thinkingLevelLiveMutationRevision++;
 		this.#pendingThinkingLevelControlSuccess = undefined;
 		this.#pendingThinkingLevelControlFailure = undefined;
 		this.#pendingThinkingVisibilityControlSuccess = undefined;
 		this.#pendingThinkingVisibilityControlFailure = undefined;
-		this.#thinkingLevel = inheritedThinkingLevel;
-		this.#syncAgentThinking(inheritedThinkingLevel);
-		this.sessionManager.appendThinkingLevelChange(ThinkingLevel.Inherit);
+		this.#thinkingLevel = restoredLevel;
+		this.#syncAgentThinking(restoredLevel);
+		this.sessionManager.appendThinkingLevelChange(explicitLevel ?? ThinkingLevel.Inherit);
 		if (this.model) {
 			this.sessionManager.appendModelChange(`${this.model.provider}/${this.model.id}`);
 		}
 		this.sessionManager.appendServiceTierChange(this.serviceTier ?? null);
+		if (restoreSessionId !== undefined && this.sessionId === restoreSessionId) {
+			this.#pendingSessionModelRestore = false;
+		}
 		if (nextDiscoverySessionToolNames) {
 			// Avoid a full system-prompt rebuild when the active set is unchanged; rebuild
 			// can block on shared workspace-tree work across repeated /new transitions.
@@ -28358,13 +29221,17 @@ export class AgentSession {
 	/** History may restore the identity without proving this process activated the profile. */
 	setActiveModelProfile(name: string | undefined, activatedByThisProcess = false, projectSourced = false): void {
 		if (name !== this.#activeModelProfile) {
+			this.#clearFailedProfileRoleExclusions();
 			this.#activeProfileManualModelRoles.clear();
 			this.#activeProfileManualAgentModelOverrides.clear();
+			if (name !== undefined) this.#sessionLocalModelSelection = false;
 			this.#activeProfileActivationRoleWrites = {};
 			this.#activeProfileActivationDurableRoles = undefined;
 		} else if (!activatedByThisProcess) {
 			this.#activeProfileActivationRoleWrites = {};
 			this.#activeProfileActivationDurableRoles = undefined;
+		} else {
+			this.#clearFailedProfileRoleExclusions();
 		}
 		this.#activeModelProfile = name;
 		this.#activatedModelProfile = activatedByThisProcess ? name : undefined;
@@ -28376,8 +29243,13 @@ export class AgentSession {
 
 	markProfileRoleOverrideManual(path: "modelRoles" | "task.agentModelOverrides", role: string): void {
 		if (this.#activeModelProfile === undefined) return;
-		if (path === "modelRoles") this.#activeProfileManualModelRoles.add(role);
-		else this.#activeProfileManualAgentModelOverrides.add(role);
+		if (path === "modelRoles") {
+			this.#failedProfileModelRoleExclusions.delete(role);
+			this.#activeProfileManualModelRoles.add(role);
+		} else {
+			this.#failedProfileAgentModelOverrideExclusions.delete(role);
+			this.#activeProfileManualAgentModelOverrides.add(role);
+		}
 	}
 
 	getActiveModelProfile(): string | undefined {
@@ -28485,6 +29357,8 @@ export class AgentSession {
 			get: <P extends SettingPath>(settingPath: P) => candidate.get(settingPath),
 			getGlobal: <P extends SettingPath>(settingPath: P) => candidate.getGlobal(settingPath),
 			getOverride: <P extends SettingPath>(settingPath: P) => this.settings.getOverride(settingPath),
+			getOverrideRevision: (settingPath: SettingPath) => this.settings.getOverrideRevision(settingPath),
+			getOverrideEntryRevisions: (settingPath: SettingPath) => this.settings.getOverrideEntryRevisions(settingPath),
 			getStorage: () => this.settings.getStorage(),
 		};
 	}
@@ -29010,6 +29884,295 @@ export class AgentSession {
 		return updated;
 	}
 
+	/**
+	 * How the current catalog stands toward `model`. Only rows this session's registry published
+	 * are checked: a handle it never published belongs to its caller and is left alone. A row that
+	 * merely lacks a credential counts as current, so the ordinary sign-in error reports it. Returns
+	 * the replacement row when a configuration change put a compatible row in `model`'s place;
+	 * `"unavailable"` when no listed row remains (removed, disabled), `"incompatible"` when a listed
+	 * row cannot take its place (changed API, retained credential pin).
+	 */
+	#catalogBinding(model: Model): Model | "current" | "unavailable" | "incompatible" {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) return "current";
+		const row = currentCapturedModelRow(registry, model, this.credentialSessionId);
+		if (!row)
+			return registry.isModelBlockedBySessionPin(model, this.credentialSessionId) ? "incompatible" : "unavailable";
+		if (row === model) return "current";
+		let verdict = this.#catalogBindingVerdicts.get(model);
+		if (verdict?.row !== row) {
+			verdict = { row, same: sameModelConfiguration(this.#modelRegistry, model, row) };
+			this.#catalogBindingVerdicts.set(model, verdict);
+		}
+		if (verdict.same) return "current";
+		return row.api === model.api ? row : "incompatible";
+	}
+
+	/**
+	 * Read after a row verdict for `model`, in the same synchronous block: the provider-setup commit
+	 * to wait for (and then decide again) when one is pending, or `undefined` when the verdict stands
+	 * on a settled catalog. Refuses when the latest commit reload failed, leaving the previous
+	 * configuration published, or a commit is pending that can no longer settle (registry disposed).
+	 */
+	#unsettledCatalog(model: Model): Promise<void> | undefined {
+		const registry = this.#modelRegistry;
+		const pending = registry.pendingSavedModelCommit();
+		if (pending) return pending;
+		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit())
+			throw new ModelUnavailableError(model);
+		return undefined;
+	}
+
+	/**
+	 * Admission for a request that keeps its own captured model (a `/btw` side turn, an ephemeral
+	 * turn): validated against the settled catalog and refused, never rebound, when superseded.
+	 * Synchronous unless a commit is pending, so a settled admission adds no await before credentials.
+	 */
+	#assertCapturedModelAdmissible(model: Model, signal: AbortSignal | undefined): Promise<void> | undefined {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) return undefined;
+		const decide = (): Promise<void> | undefined => {
+			const current = this.#catalogBinding(model) === "current";
+			const pending = this.#unsettledCatalog(model);
+			if (!pending && !current) throw new ModelUnavailableError(model);
+			return pending;
+		};
+		const pending = decide();
+		if (!pending) return undefined;
+		return (async () => {
+			for (let wait: Promise<void> | undefined = pending, attempt = 0; wait; attempt++) {
+				if (attempt === 3) throw new ModelUnavailableError(model);
+				await untilAborted(signal, wait);
+				wait = decide();
+			}
+		})();
+	}
+
+	/**
+	 * Synchronous dispatch-boundary guard for a captured model: refuses pending or failed
+	 * catalog commits and any row that is no longer the current catalog binding.
+	 */
+	#assertCapturedModelCurrent(model: Model): void {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) return;
+		if (
+			registry.hasPendingSavedModelCommit() ||
+			registry.hasFailedSavedModelCommit() ||
+			this.#catalogBinding(model) !== "current"
+		) {
+			throw new ModelUnavailableError(model);
+		}
+	}
+
+	/**
+	 * Synchronous provider-dispatch admission: validates the captured model and holds the catalog
+	 * commit lease until the provider attempt settles so a configuration save cannot race past
+	 * this final check before the transport request is dispatched.
+	 */
+	#beginProviderDispatch(model: Model): (() => void) | undefined {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) {
+			this.#assertCapturedModelCurrent(model);
+			return undefined;
+		}
+		const release = registry.reserveModelDispatch();
+		if (!release) throw new ModelUnavailableError(model);
+		try {
+			this.#assertCapturedModelCurrent(model);
+			return release;
+		} catch (error) {
+			release();
+			throw error;
+		}
+	}
+
+	#assertSummarySaveNotPending(): void {
+		if (this.#modelRegistry.hasPendingSavedModelCommit()) {
+			throw new Error("Provider configuration is being saved. Retry navigation after the active request finishes.");
+		}
+	}
+
+	/** Synchronous active-model admission at the root provider-dispatch boundary. */
+	#assertActiveModelCurrent(): void {
+		const model = this.model;
+		if (model) this.#assertCapturedModelCurrent(model);
+	}
+
+	/**
+	 * Before a request is admitted, rebind a catalog-owned active model whose row a provider
+	 * configuration change replaced to the current row for the exact same provider/id, or fail
+	 * closed. A stale `Model` would otherwise keep sending to a superseded endpoint. Only the live
+	 * binding changes: selection, chain, profile, thinking and transcript records stay as they are.
+	 */
+	async #revalidateActiveModelBinding(
+		signal: AbortSignal,
+		options: { fallbackResolves?: boolean; streamingSummary?: boolean } = {},
+	): Promise<void> {
+		const registry = this.#modelRegistry;
+		const throwIfCancelled = () => {
+			if (signal.aborted) throw promptPreflightCancelledError();
+		};
+		// A user turn resolves a multi-entry default chain right after admission over the rows
+		// `getAvailable` lists, so an active row that is no longer listed (removed, disabled,
+		// or excluded by the subscription) is left to that resolution. A retained row that failed
+		// admission (blocked pin, changed API, unproven endpoint, lost credential) is refused here.
+		const refuseUnavailable = (model: Model): undefined => {
+			if (options.fallbackResolves && this.#defaultFallbackChain().chain.entries.length > 1) return undefined;
+			throw new ModelUnavailableError(model);
+		};
+		// Up to three waits or retries; the verdict after the last is final, refused if it needs another.
+		for (let attempt = 0; ; attempt++) {
+			throwIfCancelled();
+			const current = this.model;
+			if (!current || registry.isCatalogModel?.(current) !== true) return;
+			const retry = () => {
+				if (attempt === 3) throw new ModelUnavailableError(current);
+			};
+			// Discovery and registry waits take no signal: race them, so abort and stop return promptly.
+			const cancellable = <T>(work: Promise<T>) => untilAborted(signal, work);
+			const commitGeneration = registry.savedModelCommitGeneration;
+			let candidate = this.#catalogBinding(current);
+			// A queued provider-setup commit publishes first, then the verdict is taken again.
+			if (options.streamingSummary) this.#assertSummarySaveNotPending();
+			const pending = this.#unsettledCatalog(current);
+			if (pending) {
+				retry();
+				try {
+					await cancellable(pending);
+				} catch (error) {
+					throwIfCancelled();
+					throw error;
+				}
+				continue;
+			}
+			if (candidate === "current") return;
+			if (candidate === "unavailable") return refuseUnavailable(current);
+			if (candidate === "incompatible") throw new ModelUnavailableError(current);
+			const scope = this.credentialSessionId;
+			let row: Model | undefined = candidate;
+			try {
+				// A discovered row may be a previous endpoint's cache entry, rebased onto the current one.
+				if (!(await cancellable(registry.hasCurrentModelEvidence(row, scope)))) {
+					throwIfCancelled();
+					// Refresh may wait for a restore and then enqueue behind a save blocked by
+					// this stream. Pre-teardown navigation can only use already verified rows.
+					if (options.streamingSummary) {
+						row = undefined;
+					} else {
+						await cancellable(registry.refreshProvider(current.provider, "online", scope));
+						throwIfCancelled();
+						candidate = this.#catalogBinding(current);
+						row = typeof candidate === "string" ? undefined : candidate;
+						if (row && !(await cancellable(registry.hasCurrentModelEvidence(row, scope)))) row = undefined;
+					}
+				}
+				throwIfCancelled();
+				if (row && !isAuthenticatedOrKeyless(await cancellable(registry.getApiKey(row, scope, { signal }))))
+					row = undefined;
+			} catch {
+				throwIfCancelled();
+				// Discovery or credential failure cannot prove this replaced row current: refuse it as an
+				// unproven endpoint or lost credential, not through the fallbackResolves path that lets a
+				// user-turn default chain reselect a listed row.
+				row = undefined;
+			}
+			throwIfCancelled();
+			// The same model ID may support video only on its official endpoint.
+			// Prepare the inventory before publishing either the model or its tools.
+			const promptGeneration = this.#baseSystemPromptGeneration;
+			const revision = this.#defaultModelSelectionMutationRevision;
+			const rebuild = !!row && this.#videoToolChangesFor(row);
+			const prepared = row && rebuild ? await cancellable(this.#prepareDefaultModelSelectionPrompt(row)) : undefined;
+			throwIfCancelled();
+			// The selection, the catalog or a commit moved during the awaits: decide on what is current now.
+			const currentBinding = this.#catalogBinding(current);
+			if (
+				typeof candidate === "string" ||
+				this.model !== current ||
+				(row && rebuild !== this.#videoToolChangesFor(row)) ||
+				promptGeneration !== this.#baseSystemPromptGeneration ||
+				revision !== this.#defaultModelSelectionMutationRevision ||
+				registry.savedModelCommitGeneration !== commitGeneration ||
+				registry.hasPendingSavedModelCommit() ||
+				typeof currentBinding === "string" ||
+				(currentBinding !== candidate && !sameModelConfiguration(this.#modelRegistry, currentBinding, candidate))
+			) {
+				retry();
+				continue;
+			}
+			if (!row) throw new ModelUnavailableError(current);
+			this.#setModelAuthoritatively(row, "temporary-operation");
+			this.#applyPreparedDefaultModelSelectionPrompt(prepared);
+			this.#thinkingLevel = resolveThinkingLevelForModel(row, this.#thinkingLevel);
+			this.agent.setThinkingLevel(toReasoningEffort(this.#thinkingLevel));
+			return;
+		}
+	}
+
+	/**
+	 * Resolve the handoff's active model and credentials, revalidating the captured model at the
+	 * provider-dispatch boundary after credentials resolve. A pending provider-setup commit is
+	 * awaited; a superseded row with a valid current replacement is rebound and its credentials
+	 * resolved again; otherwise the handoff refuses with {@link ModelUnavailableError}.
+	 */
+	async #resolveHandoffDispatch(signal: AbortSignal): Promise<{
+		model: Model;
+		apiKey: string;
+		credentialSnapshot?: Required<ProviderSendCredentialSnapshot>;
+		releaseModelDispatch: (() => void) | undefined;
+	}> {
+		const registry = this.#modelRegistry;
+		const revalidate = async (): Promise<void> => {
+			await this.#revalidateActiveModelBinding(signal).catch((error: unknown) => {
+				throw signal.aborted ? new Error("Handoff cancelled") : error;
+			});
+		};
+		for (let attempt = 0; ; attempt++) {
+			// A handoff is a new request on the active model: admitted like a prompt.
+			await revalidate();
+			const candidate = this.#getMaintenanceModel();
+			if (!candidate) {
+				throw new Error("No model selected for handoff");
+			}
+			const catalogOwned = registry.isCatalogModel?.(candidate) === true;
+			const savedModelCommitGeneration = registry.savedModelCommitGeneration;
+			const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(registry, candidate, () =>
+				registry.getApiKey(candidate, this.credentialSessionId),
+			);
+			if (signal.aborted) {
+				throw new Error("Handoff cancelled");
+			}
+			// A provider-setup commit can replace the captured row or queue another save while
+			// credentials resolve. Decide on what is current now so the superseded endpoint never
+			// receives the handoff request; a valid replacement is rebound and retried with its
+			// own credentials, while a pending or failed commit settles or refuses through the
+			// revalidation above.
+			await revalidate();
+			if (signal.aborted) {
+				throw new Error("Handoff cancelled");
+			}
+			const current = this.#getMaintenanceModel();
+			if (
+				current === candidate &&
+				this.model === candidate &&
+				(!catalogOwned ||
+					(registry.savedModelCommitGeneration === savedModelCommitGeneration &&
+						!registry.hasPendingSavedModelCommit() &&
+						!registry.hasFailedSavedModelCommit() &&
+						this.#catalogBinding(candidate) === "current"))
+			) {
+				if (!apiKey) {
+					throw new Error(`No API key for ${candidate.provider}`);
+				}
+				const releaseModelDispatch = this.#beginProviderDispatch(candidate);
+				return { model: candidate, apiKey, credentialSnapshot, releaseModelDispatch };
+			}
+			if (attempt === 3) {
+				throw new ModelUnavailableError(candidate);
+			}
+		}
+	}
+
 	#currentModelConfigurationChanged(registry: ModelRegistry): boolean {
 		const current = this.model;
 		const updated = this.#updatedCurrentModel(registry);
@@ -29198,7 +30361,176 @@ export class AgentSession {
 		return this.#activatedModelProfileProjectSourced && this.getMaterializableModelProfile() === undefined;
 	}
 
+	#currentModelProfileProxyPolicyKey(): string {
+		return `${this.settings.get("modelProfile.proxyProvider") ?? ""}\0${this.settings.get("modelProfile.proxyMode") ?? ""}`;
+	}
+
+	#modelProfileProxyRoutingConfigured(): boolean {
+		const proxyProvider = this.settings.get("modelProfile.proxyProvider");
+		return (
+			(typeof proxyProvider === "string" && proxyProvider.trim() !== "") ||
+			this.settings.get("modelProfile.proxyMode") === "always"
+		);
+	}
+
+	#effectiveModelRoleValue(role: string): ModelSelectorValue | undefined {
+		if (this.#failedProfileModelRoleExclusions.has(role)) {
+			return this.#failedProfileModelRoleExclusions.get(role);
+		}
+		return this.settings.getModelRole(role);
+	}
+
+	#effectiveAgentModelOverrideValue(role: string): ModelSelectorValue | undefined {
+		if (this.#failedProfileAgentModelOverrideExclusions.has(role)) {
+			return this.#failedProfileAgentModelOverrideExclusions.get(role);
+		}
+		return this.settings.get("task.agentModelOverrides")[role];
+	}
+
+	#clearFailedProfileRoleExclusions(): void {
+		this.#failedProfileModelRoleExclusions.clear();
+		this.#failedProfileAgentModelOverrideExclusions.clear();
+	}
+
+	/**
+	 * Drop only role overrides installed by this session's failed profile route.
+	 * Values changed by a sibling or manually are left intact, as are roles the
+	 * profile never installed. When a sibling has replaced the shared override
+	 * revision, shared Settings is left untouched and the invalid role is
+	 * excluded for this session only.
+	 */
+	#releaseFailedProfileRoleOverrides(profile: ModelProfileDefinition | undefined): void {
+		const foreignRoutes = new Set<string>();
+		if (profile) {
+			for (const role of Object.keys(resolveProfileBindings(profile).agentModelOverrides)) {
+				const revision = this.settings.getOverrideEntryRevision("task.agentModelOverrides", role);
+				const publisher = profileAgentRoute(revision);
+				if (
+					publisher &&
+					this.#modelProfileNamesMatch(publisher.profile, profile.name) &&
+					(!this.#activeProfileInstalledAgentOverrides.has(role) ||
+						this.#activeProfileInstalledAgentOverrideEntryRevisions.get(role) !== revision)
+				) {
+					foreignRoutes.add(role);
+					this.#failedProfileAgentModelOverrideExclusions.set(role, undefined);
+				}
+			}
+		}
+		if (this.#activeProfileInstalledRoles.size === 0 && this.#activeProfileInstalledAgentOverrides.size === 0) return;
+		// Local exclusion entries (including cancelled restores) never authorize shared writes:
+		// only this session's own install token still current in Settings owns the shared override.
+		const modelRolesOverrideOwned =
+			this.#activeProfileModelRolesOverrideRevision !== undefined &&
+			this.settings.getOverrideRevision("modelRoles") === this.#activeProfileModelRolesOverrideRevision;
+		const agentModelOverridesOwned =
+			this.#activeProfileAgentModelOverridesOverrideRevision !== undefined &&
+			this.settings.getOverrideRevision("task.agentModelOverrides") ===
+				this.#activeProfileAgentModelOverridesOverrideRevision;
+		const globalModelRoles = this.settings.getGlobal("modelRoles");
+		const modelRoles = { ...(this.settings.getOverride("modelRoles") ?? {}) };
+		let modelRolesChanged = false;
+		const modelRolesClaimedKeys: string[] = [];
+		for (const [role, baseline] of this.#activeProfileInstalledRoles) {
+			if (this.#activeProfileManualModelRoles.has(role)) continue;
+			const installed = this.#activeProfileInstalledRoleValues.get(role);
+			if (
+				installed !== undefined &&
+				!util.isDeepStrictEqual(
+					normalizeModelSelectorValue(modelRoles[role]),
+					normalizeModelSelectorValue(installed),
+				)
+			)
+				continue;
+			const restoredBaseline = baseline ?? (role === "default" ? undefined : globalModelRoles?.[role as never]);
+			if (!modelRolesOverrideOwned) {
+				this.#failedProfileModelRoleExclusions.set(role, baseline ?? globalModelRoles?.[role as never]);
+				continue;
+			}
+			if (restoredBaseline === undefined) {
+				if (Object.hasOwn(modelRoles, role)) {
+					delete modelRoles[role];
+					modelRolesClaimedKeys.push(role);
+					modelRolesChanged = true;
+				}
+			} else if (
+				!util.isDeepStrictEqual(
+					normalizeModelSelectorValue(modelRoles[role]),
+					normalizeModelSelectorValue(restoredBaseline),
+				)
+			) {
+				modelRoles[role] = restoredBaseline;
+				modelRolesClaimedKeys.push(role);
+				modelRolesChanged = true;
+			}
+		}
+		if (modelRolesChanged) {
+			const publication = this.settings.override("modelRoles", modelRoles, Symbol(), {
+				claimedKeys: modelRolesClaimedKeys,
+			});
+			this.#activeProfileModelRolesOverrideRevision = publication.revision;
+		}
+		const globalAgentOverrides = this.settings.getGlobal("task.agentModelOverrides");
+		const agentOverrides = { ...(this.settings.getOverride("task.agentModelOverrides") ?? {}) };
+		let agentOverridesChanged = false;
+		const agentOverridesClaimedKeys: string[] = [];
+		const restoredRevisions = new Map<string, symbol>();
+		for (const [role, baseline] of this.#activeProfileInstalledAgentOverrides) {
+			if (foreignRoutes.has(role) || this.#activeProfileManualAgentModelOverrides.has(role)) continue;
+			const installed = this.#activeProfileInstalledAgentOverrideValues.get(role);
+			if (
+				installed !== undefined &&
+				!util.isDeepStrictEqual(
+					normalizeModelSelectorValue(agentOverrides[role]),
+					normalizeModelSelectorValue(installed),
+				)
+			)
+				continue;
+			const restoredBaseline = baseline ?? globalAgentOverrides?.[role as never];
+			const route = profileAgentRoute(this.#activeProfileInstalledAgentOverrideEntryRevisions.get(role));
+			// A sibling's original selector belongs back in Settings, but is not
+			// an independently validated route for this failed restoration.
+			if (route?.baselineRevision && baseline !== undefined) {
+				this.#failedProfileAgentModelOverrideExclusions.set(role, undefined);
+				if (!agentModelOverridesOwned) continue;
+				restoredRevisions.set(role, route.baselineRevision);
+			} else if (!agentModelOverridesOwned) {
+				this.#failedProfileAgentModelOverrideExclusions.set(role, restoredBaseline);
+				continue;
+			}
+			if (restoredBaseline === undefined) {
+				if (Object.hasOwn(agentOverrides, role)) {
+					delete agentOverrides[role];
+					agentOverridesClaimedKeys.push(role);
+					agentOverridesChanged = true;
+				}
+			} else if (
+				restoredRevisions.has(role) ||
+				!util.isDeepStrictEqual(
+					normalizeModelSelectorValue(agentOverrides[role]),
+					normalizeModelSelectorValue(restoredBaseline),
+				)
+			) {
+				agentOverrides[role] = restoredBaseline;
+				agentOverridesClaimedKeys.push(role);
+				agentOverridesChanged = true;
+			}
+		}
+		if (agentOverridesChanged) {
+			const publication = this.settings.override("task.agentModelOverrides", agentOverrides, Symbol(), {
+				claimedKeys: agentOverridesClaimedKeys,
+				...(restoredRevisions.size ? { entryRevisions: restoredRevisions } : {}),
+			});
+			this.#activeProfileAgentModelOverridesOverrideRevision = publication.revision;
+		}
+		this.#activeProfileInstalledRoles.clear();
+		this.#activeProfileInstalledAgentOverrides.clear();
+		this.#activeProfileInstalledRoleValues.clear();
+		this.#activeProfileInstalledAgentOverrideValues.clear();
+		this.#activeProfileConfiguredAgentModelOverrides.clear();
+	}
+
 	#resetSessionScopedModelProfileState(options?: { preserveDefaultConfiguredChain?: boolean; force?: boolean }): void {
+		this.#sessionLocalModelSelection = false;
 		const persistedProfile = this.settings.get("modelProfile.default");
 		if (
 			!options?.force &&
@@ -29209,9 +30541,11 @@ export class AgentSession {
 		const hadInstalledKeys =
 			this.#activeProfileInstalledRoles.size > 0 || this.#activeProfileInstalledAgentOverrides.size > 0;
 		if (hadInstalledKeys) {
-			const modelRoles = { ...this.settings.get("modelRoles") };
-			const agentOverrides = { ...this.settings.get("task.agentModelOverrides") };
+			const modelRoles = { ...(this.settings.getOverride("modelRoles") ?? {}) };
+			let modelRolesChanged = false;
+			const modelRolesClaimedKeys: string[] = [];
 			for (const [role, baseline] of this.#activeProfileInstalledRoles) {
+				if (this.#activeProfileManualModelRoles.has(role)) continue;
 				const installed = this.#activeProfileInstalledRoleValues.get(role);
 				if (
 					installed !== undefined &&
@@ -29221,10 +30555,40 @@ export class AgentSession {
 					)
 				)
 					continue;
-				if (role === "default" || baseline === undefined) delete modelRoles[role];
-				else modelRoles[role] = baseline;
+				const ownedEntryRevision = this.#activeProfileInstalledRoleEntryRevisions.get(role);
+				if (
+					ownedEntryRevision !== undefined &&
+					this.settings.getOverrideEntryRevision("modelRoles", role) !== ownedEntryRevision
+				)
+					continue;
+				if (role === "default" || baseline === undefined) {
+					if (Object.hasOwn(modelRoles, role)) {
+						delete modelRoles[role];
+						modelRolesClaimedKeys.push(role);
+						modelRolesChanged = true;
+					}
+				} else if (
+					!util.isDeepStrictEqual(
+						normalizeModelSelectorValue(modelRoles[role]),
+						normalizeModelSelectorValue(baseline),
+					)
+				) {
+					modelRoles[role] = baseline;
+					modelRolesClaimedKeys.push(role);
+					modelRolesChanged = true;
+				}
 			}
+			if (modelRolesChanged) {
+				const publication = this.settings.override("modelRoles", modelRoles, Symbol(), {
+					claimedKeys: modelRolesClaimedKeys,
+				});
+				this.#activeProfileModelRolesOverrideRevision = publication.revision;
+			}
+			const agentOverrides = { ...(this.settings.getOverride("task.agentModelOverrides") ?? {}) };
+			let agentOverridesChanged = false;
+			const agentOverridesClaimedKeys: string[] = [];
 			for (const [role, baseline] of this.#activeProfileInstalledAgentOverrides) {
+				if (this.#activeProfileManualAgentModelOverrides.has(role)) continue;
 				const installed = this.#activeProfileInstalledAgentOverrideValues.get(role);
 				if (
 					installed !== undefined &&
@@ -29234,28 +30598,111 @@ export class AgentSession {
 					)
 				)
 					continue;
-				if (baseline === undefined) delete agentOverrides[role];
-				else agentOverrides[role] = baseline;
+				const ownedEntryRevision = this.#activeProfileInstalledAgentOverrideEntryRevisions.get(role);
+				if (
+					ownedEntryRevision !== undefined &&
+					this.settings.getOverrideEntryRevision("task.agentModelOverrides", role) !== ownedEntryRevision
+				)
+					continue;
+				if (baseline === undefined) {
+					if (Object.hasOwn(agentOverrides, role)) {
+						delete agentOverrides[role];
+						agentOverridesClaimedKeys.push(role);
+						agentOverridesChanged = true;
+					}
+				} else if (
+					!util.isDeepStrictEqual(
+						normalizeModelSelectorValue(agentOverrides[role]),
+						normalizeModelSelectorValue(baseline),
+					)
+				) {
+					agentOverrides[role] = baseline;
+					agentOverridesClaimedKeys.push(role);
+					agentOverridesChanged = true;
+				}
 			}
-			this.settings.override("modelRoles", modelRoles);
-			this.settings.override("task.agentModelOverrides", agentOverrides);
+			if (agentOverridesChanged) {
+				const publication = this.settings.override("task.agentModelOverrides", agentOverrides, Symbol(), {
+					claimedKeys: agentOverridesClaimedKeys,
+				});
+				this.#activeProfileAgentModelOverridesOverrideRevision = publication.revision;
+			}
 			this.#activeProfileInstalledRoles.clear();
 			this.#activeProfileInstalledAgentOverrides.clear();
 			this.#activeProfileInstalledRoleValues.clear();
 			this.#activeProfileInstalledAgentOverrideValues.clear();
+			this.#activeProfileInstalledRoleEntryRevisions.clear();
+			this.#activeProfileInstalledAgentOverrideEntryRevisions.clear();
 			this.#activeProfileConfiguredAgentModelOverrides.clear();
 			this.#activeProfileActivationRoleWrites = {};
 			this.#activeProfileActivationDurableRoles = undefined;
 		}
+		const modelRolesOverrideOwned =
+			this.#activeProfileModelRolesOverrideRevision !== undefined &&
+			this.settings.getOverrideRevision("modelRoles") === this.#activeProfileModelRolesOverrideRevision;
+		const agentModelOverridesOwned =
+			this.#activeProfileAgentModelOverridesOverrideRevision !== undefined &&
+			this.settings.getOverrideRevision("task.agentModelOverrides") ===
+				this.#activeProfileAgentModelOverridesOverrideRevision;
+		// A profile that installed no role keys still owns restoration into an
+		// override slot that has no shared map yet; an existing map belongs to
+		// whichever writer produced it.
+		const restoreModelRolesOverride =
+			modelRolesOverrideOwned ||
+			(this.#activeProfileModelRolesOverrideRevision === undefined &&
+				this.settings.getOverride("modelRoles") === undefined);
+		const restoreAgentModelOverrides =
+			agentModelOverridesOwned ||
+			(this.#activeProfileAgentModelOverridesOverrideRevision === undefined &&
+				this.settings.getOverride("task.agentModelOverrides") === undefined);
+		this.#activeProfileModelRolesOverrideRevision = undefined;
+		this.#activeProfileAgentModelOverridesOverrideRevision = undefined;
+		// Restore configured overrides and bindings only into override paths this cleanup
+		// still owns; a sibling's newer map must survive the profile drop intact.
 		if (hadInstalledKeys || this.getActiveModelProfile() !== undefined) {
-			this.#modelRegistry.reapplyConfiguredModelBindings(this.settings);
+			const bindings = this.#modelRegistry.getConfiguredModelBindings?.();
+			// Restore only runtime- and registry-owned keys; durable global/project values
+			// must stay layered instead of being frozen into the runtime override.
+			if (restoreModelRolesOverride) {
+				const currentOverride = this.settings.getOverride("modelRoles") ?? {};
+				const modelRoles = { ...currentOverride };
+				const addedRoles: string[] = [];
+				for (const [role, value] of Object.entries(bindings?.modelRoles ?? {})) {
+					if (Object.hasOwn(currentOverride, role)) continue;
+					modelRoles[role] = structuredClone(value);
+					addedRoles.push(role);
+				}
+				if (addedRoles.length > 0)
+					this.settings.override("modelRoles", modelRoles, Symbol(), { claimedKeys: addedRoles });
+			}
+			if (restoreAgentModelOverrides) {
+				const currentOverride = this.settings.getOverride("task.agentModelOverrides") ?? {};
+				const agentOverrides = { ...currentOverride };
+				const addedRoles: string[] = [];
+				for (const [role, value] of Object.entries(bindings?.agentModelOverrides ?? {})) {
+					if (Object.hasOwn(currentOverride, role)) continue;
+					agentOverrides[role] = structuredClone(value);
+					addedRoles.push(role);
+				}
+				if (addedRoles.length > 0)
+					this.settings.override("task.agentModelOverrides", agentOverrides, Symbol(), {
+						claimedKeys: addedRoles,
+					});
+			}
 		}
 		const defaultChain = getSessionContextForInternalRead(this.sessionManager).configuredModelChains.default;
-		if (!options?.preserveDefaultConfiguredChain && defaultChain && defaultChain.identity !== undefined) {
+		if (
+			!options?.preserveDefaultConfiguredChain &&
+			defaultChain &&
+			defaultChain.identity !== undefined &&
+			!defaultChain.preserveGlobalProfile
+		) {
 			this.setConfiguredModelChain("default", [], "user-selection");
 		}
+		this.#clearFailedProfileRoleExclusions();
 		this.setActiveModelProfile(undefined);
 		this.#activeProfileConfiguredDefaultChain = undefined;
+		this.#activeProfileProxyPolicyKey = undefined;
 		this.#preProfileModel = undefined;
 	}
 
@@ -29274,8 +30721,17 @@ export class AgentSession {
 		},
 		manual?: { modelRoles: readonly string[]; agentModelOverrides: readonly string[] },
 		configuredDefaultChain?: readonly string[],
+		ownership?: ProfileInstalledOverrideOwnership,
 	): void {
+		this.#clearFailedProfileRoleExclusions();
 		const bindings = this.#modelRegistry.getConfiguredModelBindings?.();
+		const persistedRoleBaseline = this.#profileActivationPersistedRoleBaseline;
+		this.#activeProfileModelRolesOverrideRevision =
+			ownership?.modelRolesOverrideRevision ?? this.settings.getOverrideRevision("modelRoles");
+		this.#activeProfileAgentModelOverridesOverrideRevision =
+			ownership?.agentModelOverridesOverrideRevision ??
+			this.settings.getOverrideRevision("task.agentModelOverrides");
+		this.#activeProfileProxyPolicyKey = this.#currentModelProfileProxyPolicyKey();
 		if (this.#preProfileModel === undefined) this.#preProfileModel = preProfileModel;
 		const modelRoleSet = new Set(modelRoles);
 		const agentOverrideSet = new Set(agentModelOverrides);
@@ -29292,6 +30748,8 @@ export class AgentSession {
 				this.#activeProfileConfiguredAgentModelOverrides.delete(role);
 			}
 		}
+		// Without an explicit pre-profile baseline, only a registry-owned binding is
+		// restorable into the runtime layer; durable global roles stay layered.
 		for (const role of modelRoles) {
 			if (!this.#activeProfileInstalledRoles.has(role)) {
 				const bindingValue = bindings?.modelRoles?.[role];
@@ -29300,8 +30758,8 @@ export class AgentSession {
 					baseline
 						? Object.hasOwn(baseline.modelRoles, role)
 							? baseline.modelRoles[role]
-							: undefined
-						: (bindingValue ?? this.settings.getGlobal("modelRoles")?.[role as never]),
+							: persistedRoleBaseline?.modelRoles[role]
+						: bindingValue,
 				);
 			}
 			const installedValue = installed?.modelRoles[role] ?? this.settings.get("modelRoles")[role];
@@ -29320,8 +30778,8 @@ export class AgentSession {
 					baseline
 						? Object.hasOwn(baseline.agentModelOverrides, role)
 							? baseline.agentModelOverrides[role]
-							: undefined
-						: (bindingValue ?? this.settings.getGlobal("task.agentModelOverrides")?.[role as never]),
+							: persistedRoleBaseline?.agentModelOverrides[role]
+						: bindingValue,
 				);
 			}
 			const installedValue =
@@ -29330,6 +30788,22 @@ export class AgentSession {
 		}
 		this.#activeProfileManualModelRoles = new Set(manual?.modelRoles ?? []);
 		this.#activeProfileManualAgentModelOverrides = new Set(manual?.agentModelOverrides ?? []);
+		this.#activeProfileInstalledRoleEntryRevisions = new Map();
+		for (const role of this.#activeProfileInstalledRoles.keys())
+			this.#activeProfileInstalledRoleEntryRevisions.set(
+				role,
+				ownership?.modelRoleEntryRevisions !== undefined
+					? ownership.modelRoleEntryRevisions.get(role)
+					: this.settings.getOverrideEntryRevision("modelRoles", role),
+			);
+		this.#activeProfileInstalledAgentOverrideEntryRevisions = new Map();
+		for (const role of this.#activeProfileInstalledAgentOverrides.keys())
+			this.#activeProfileInstalledAgentOverrideEntryRevisions.set(
+				role,
+				ownership?.agentModelOverrideEntryRevisions !== undefined
+					? ownership.agentModelOverrideEntryRevisions.get(role)
+					: this.settings.getOverrideEntryRevision("task.agentModelOverrides", role),
+			);
 		if (this.#activeProfileActivationDurableRoles === undefined) {
 			this.#activeProfileActivationDurableRoles = {
 				modelRoles: structuredClone(this.settings.getGlobal("modelRoles") ?? {}),
@@ -29359,14 +30833,29 @@ export class AgentSession {
 			agentModelOverrides: new Map(this.#activeProfileInstalledAgentOverrides),
 			installedModelRoles: new Map(this.#activeProfileInstalledRoleValues),
 			installedAgentModelOverrides: new Map(this.#activeProfileInstalledAgentOverrideValues),
+			installedModelRoleEntryRevisions: new Map(this.#activeProfileInstalledRoleEntryRevisions),
+			installedAgentModelOverrideEntryRevisions: new Map(this.#activeProfileInstalledAgentOverrideEntryRevisions),
+			...(this.#failedProfileModelRoleExclusions.size > 0
+				? { failedModelRoleExclusions: new Map(this.#failedProfileModelRoleExclusions) }
+				: {}),
+			...(this.#failedProfileAgentModelOverrideExclusions.size > 0
+				? { failedAgentModelOverrideExclusions: new Map(this.#failedProfileAgentModelOverrideExclusions) }
+				: {}),
 			manualModelRoles: new Set(this.#activeProfileManualModelRoles),
 			manualAgentModelOverrides: new Set(this.#activeProfileManualAgentModelOverrides),
 			configuredAgentModelOverrides: new Set(this.#activeProfileConfiguredAgentModelOverrides),
 			configuredDefaultChain: this.#activeProfileConfiguredDefaultChain
 				? [...this.#activeProfileConfiguredDefaultChain]
 				: undefined,
+			proxyPolicyKey: this.#activeProfileProxyPolicyKey,
 			preProfileModel: this.#preProfileModel,
 			projectSourcedActivation: this.#activatedModelProfileProjectSourced,
+			...(this.#activeProfileModelRolesOverrideRevision !== undefined
+				? { modelRolesOverrideRevision: this.#activeProfileModelRolesOverrideRevision }
+				: {}),
+			...(this.#activeProfileAgentModelOverridesOverrideRevision !== undefined
+				? { agentModelOverridesOverrideRevision: this.#activeProfileAgentModelOverridesOverrideRevision }
+				: {}),
 			activationRoleWrites: { ...this.#activeProfileActivationRoleWrites },
 			...(this.#activeProfileActivationDurableRoles
 				? {
@@ -29396,15 +30885,30 @@ export class AgentSession {
 		this.#activeProfileInstalledAgentOverrides = new Map(state.agentModelOverrides);
 		this.#activeProfileInstalledRoleValues = new Map(state.installedModelRoles);
 		this.#activeProfileInstalledAgentOverrideValues = new Map(state.installedAgentModelOverrides);
+		this.#activeProfileInstalledRoleEntryRevisions = state.installedModelRoleEntryRevisions
+			? new Map(state.installedModelRoleEntryRevisions)
+			: new Map();
+		this.#activeProfileInstalledAgentOverrideEntryRevisions = state.installedAgentModelOverrideEntryRevisions
+			? new Map(state.installedAgentModelOverrideEntryRevisions)
+			: new Map();
+		this.#failedProfileModelRoleExclusions = state.failedModelRoleExclusions
+			? new Map(state.failedModelRoleExclusions)
+			: new Map<string, ModelSelectorValue | undefined>();
+		this.#failedProfileAgentModelOverrideExclusions = state.failedAgentModelOverrideExclusions
+			? new Map(state.failedAgentModelOverrideExclusions)
+			: new Map<string, ModelSelectorValue | undefined>();
 		this.#activeProfileManualModelRoles = new Set(state.manualModelRoles);
 		this.#activeProfileManualAgentModelOverrides = new Set(state.manualAgentModelOverrides);
 		this.#activeProfileConfiguredAgentModelOverrides = new Set(state.configuredAgentModelOverrides);
 		this.#activeProfileConfiguredDefaultChain = state.configuredDefaultChain
 			? [...state.configuredDefaultChain]
 			: undefined;
+		this.#activeProfileProxyPolicyKey = state.proxyPolicyKey;
 		this.#preProfileModel = state.preProfileModel;
 		this.#activatedModelProfileProjectSourced =
 			state.projectSourcedActivation === true && this.#activatedModelProfile === this.#activeModelProfile;
+		this.#activeProfileModelRolesOverrideRevision = state.modelRolesOverrideRevision;
+		this.#activeProfileAgentModelOverridesOverrideRevision = state.agentModelOverridesOverrideRevision;
 		this.#activeProfileActivationRoleWrites = state.activationRoleWrites ? { ...state.activationRoleWrites } : {};
 		this.#activeProfileActivationDurableRoles =
 			state.activationDurableModelRoles !== undefined ||
@@ -29426,12 +30930,18 @@ export class AgentSession {
 		this.#activeProfileInstalledAgentOverrides.clear();
 		this.#activeProfileInstalledRoleValues.clear();
 		this.#activeProfileInstalledAgentOverrideValues.clear();
+		this.#activeProfileInstalledRoleEntryRevisions.clear();
+		this.#activeProfileInstalledAgentOverrideEntryRevisions.clear();
 		this.#activeProfileManualModelRoles.clear();
 		this.#activeProfileManualAgentModelOverrides.clear();
 		this.#activeProfileConfiguredAgentModelOverrides.clear();
 		this.#activeProfileConfiguredDefaultChain = undefined;
+		this.#activeProfileProxyPolicyKey = undefined;
+		this.#activeProfileModelRolesOverrideRevision = undefined;
+		this.#activeProfileAgentModelOverridesOverrideRevision = undefined;
 		this.#activeProfileActivationRoleWrites = {};
 		this.#activeProfileActivationDurableRoles = undefined;
+		this.#clearFailedProfileRoleExclusions();
 	}
 
 	/** Current profile-installed override keys, for deriving the activation base. */
@@ -29642,13 +31152,22 @@ export class AgentSession {
 				const overrides = this.settings.getOverride(path);
 				if (!overrides) return;
 				const remaining: Record<string, ModelSelectorValue> = { ...overrides };
-				for (const role of installedRoles) delete remaining[role];
-				if (clearDefault) delete remaining.default;
-				for (const [role, value] of Object.entries(remaining)) {
-					if (this.#runtimeRoleMatchesDurable(path, role, value)) delete remaining[role];
+				const claimedKeys: string[] = [];
+				for (const role of installedRoles) {
+					if (!Object.hasOwn(remaining, role)) continue;
+					delete remaining[role];
+					claimedKeys.push(role);
 				}
-				if (Object.keys(remaining).length > 0) this.settings.override(path, remaining);
-				else this.settings.clearOverride(path);
+				if (clearDefault && Object.hasOwn(remaining, "default")) {
+					delete remaining.default;
+					claimedKeys.push("default");
+				}
+				for (const [role, value] of Object.entries(remaining)) {
+					if (!this.#runtimeRoleMatchesDurable(path, role, value)) continue;
+					delete remaining[role];
+					claimedKeys.push(role);
+				}
+				publishRoleOverrideMap(this.settings, path, remaining, claimedKeys);
 			};
 			consumeRuntimeRoles(
 				"modelRoles",
@@ -29796,28 +31315,39 @@ export class AgentSession {
 					});
 					assertRuntime();
 					applyStarted = true;
-					await applyPreparedModelProfileActivation(prepared, {
-						persistDefault: options?.persistDefault ?? false,
-						thinkingLevelOverride: options?.thinkingLevelOverride,
-						observedOwnership,
-						signal: disposalSignal,
-						validateCurrent: durableCommitted => {
-							if (!durableCommitted) {
-								assertRuntime();
-								return;
-							}
-							assertBound();
-							if (this.#thinkingLevelMutationRevision !== expectedThinkingIntentRevision)
-								throw new Error("Thinking intent changed before profile publication");
-						},
-						isCurrent: selectionIsBound,
-						onRuntimePublished: () => {
-							publication = {
-								runtime: captureRuntime(),
-								thinkingIntentRevision: this.#thinkingLevelMutationRevision,
-							};
-						},
-					});
+					const previousPersistedRoleBaseline = this.#profileActivationPersistedRoleBaseline;
+					if (options?.persistDefault) {
+						this.#profileActivationPersistedRoleBaseline = {
+							modelRoles: prepared.previousPersistedModelRoles ?? {},
+							agentModelOverrides: prepared.previousPersistedAgentModelOverrides ?? {},
+						};
+					}
+					try {
+						await applyPreparedModelProfileActivation(prepared, {
+							persistDefault: options?.persistDefault ?? false,
+							thinkingLevelOverride: options?.thinkingLevelOverride,
+							observedOwnership,
+							signal: disposalSignal,
+							validateCurrent: durableCommitted => {
+								if (!durableCommitted) {
+									assertRuntime();
+									return;
+								}
+								assertBound();
+								if (this.#thinkingLevelMutationRevision !== expectedThinkingIntentRevision)
+									throw new Error("Thinking intent changed before profile publication");
+							},
+							isCurrent: selectionIsBound,
+							onRuntimePublished: () => {
+								publication = {
+									runtime: captureRuntime(),
+									thinkingIntentRevision: this.#thinkingLevelMutationRevision,
+								};
+							},
+						});
+					} finally {
+						this.#profileActivationPersistedRoleBaseline = previousPersistedRoleBaseline;
+					}
 					applyCompleted = true;
 					assertBound();
 					if (this.getActiveModelProfile() !== canonical || this.getActivatedModelProfile() !== canonical)
@@ -29918,6 +31448,7 @@ export class AgentSession {
 				origin: string;
 				identity?: string;
 				explicitHead: boolean;
+				preserveGlobalProfile?: true;
 		  }
 		| undefined {
 		const chain = getSessionContextForInternalRead(this.sessionManager).configuredModelChains[role];
@@ -29927,6 +31458,7 @@ export class AgentSession {
 			origin: chain.origin,
 			identity: chain.identity,
 			explicitHead: chain.explicitHead,
+			...(chain.preserveGlobalProfile ? { preserveGlobalProfile: true } : {}),
 		};
 	}
 
@@ -29937,6 +31469,7 @@ export class AgentSession {
 		origin: string,
 		identity?: string,
 		explicitHead = true,
+		preserveGlobalProfile?: true,
 	): void {
 		this.#assertRecoveryPublicationSafe();
 		this.sessionManager.appendConfiguredModelChain({
@@ -29945,6 +31478,7 @@ export class AgentSession {
 			origin,
 			identity,
 			explicitHead,
+			preserveGlobalProfile,
 			cleared: entries.length === 0,
 		});
 		if (role === "default") {
@@ -29985,6 +31519,42 @@ export class AgentSession {
 		);
 	}
 
+	/**
+	 * Install a runtime fallback whose active position is the Settings default after
+	 * preserved profile candidates. The persisted profile chain remains authoritative
+	 * intent, while the appended Settings entries make the first request executable.
+	 */
+	#installPreservedProfileSettingsFallback(
+		profileEntries: readonly string[],
+		settingsEntries: readonly string[],
+		identity: string | undefined,
+		skips: Array<{ selector: string; reason: string }>,
+		options?: {
+			settingsActiveIndex?: number;
+			settingsSkips?: Array<{ selector: string; reason: string }>;
+			emitResolutionEvent?: boolean;
+		},
+	): void {
+		this.#defaultFallbackController = new FallbackChainController(
+			{
+				role: "default",
+				entries: [...profileEntries, ...settingsEntries],
+				origin: "runtime",
+				identity,
+				explicitHead: true,
+			},
+			this.settings.get("fallback.maxAttempts"),
+		);
+		this.#providerRetryMaxAttempts = undefined;
+		this.#managedFallbackProviderAttemptCount = 0;
+		this.#defaultFallbackExhaustedLastTurn = false;
+		this.seedDefaultFallbackResolution(
+			profileEntries.length + (options?.settingsActiveIndex ?? 0),
+			[...skips, ...(options?.settingsSkips ?? [])],
+			{ emitResolutionEvent: options?.emitResolutionEvent },
+		);
+	}
+
 	markStartupRecoveryBindingsRequired(): void {
 		this.#startupRecoveryBindingsRequired = true;
 	}
@@ -29997,8 +31567,17 @@ export class AgentSession {
 	 * Seed default fallback state after guarded auth-aware model resolution skips chain entries.
 	 * The configured chain's role, origin, and identity are retained by the controller.
 	 */
-	seedDefaultFallbackResolution(activeIndex: number, skips: Array<{ selector: string; reason: string }>): void {
-		this.#seedDefaultFallbackResolutionForController(this.#defaultFallbackChain(), activeIndex, skips);
+	seedDefaultFallbackResolution(
+		activeIndex: number,
+		skips: Array<{ selector: string; reason: string }>,
+		options?: { emitResolutionEvent?: boolean },
+	): void {
+		this.#seedDefaultFallbackResolutionForController(
+			this.#defaultFallbackChain(),
+			activeIndex,
+			skips,
+			options?.emitResolutionEvent,
+		);
 	}
 
 	/** Seed an already-selected runtime controller without legacy-chain materialization. */
@@ -30052,6 +31631,182 @@ export class AgentSession {
 		return this.#resolveRoleModelFull("default", availableModels, undefined).model;
 	}
 
+	#hasPreservedSessionLocalDefaultChain(): boolean {
+		const chain = getSessionContextForInternalRead(this.sessionManager).configuredModelChains.default;
+		return chain?.preserveGlobalProfile === true;
+	}
+
+	async #resolveAvailablePreProfileModel(model: Model): Promise<Model | undefined> {
+		const resolution = await resolveModelChainWithAuth(
+			[formatModelString(model)],
+			this.#modelRegistry,
+			this.settings,
+			this.credentialSessionId,
+			{
+				canonicalSessionId: this.sessionId,
+				chatRoleFilter: "chat",
+				isCredentialUnavailable: provider =>
+					isSessionCredentialPinBlocking(this.#modelRegistry, provider, this.credentialSessionId),
+			},
+		);
+		return resolution.model;
+	}
+
+	#settingsDefaultSnapshot() {
+		const writes = readDurableModelProfileRoleWrites(this.settings.getGlobal(MODEL_PROFILE_ROLE_WRITES_SETTING_PATH));
+		return {
+			entries: normalizeModelSelectorValue(this.#effectiveModelRoleValue("default")),
+			generation: writes[modelProfileRoleWriteKey("modelRoles", "default")],
+		};
+	}
+
+	/**
+	 * Restore target for a preserved global profile: resolve the effective global
+	 * default chain with the same auth/circuit-aware resolution used by profile
+	 * activation, and return the chain plus its active fallback position.
+	 */
+	async #resolvePreservedGlobalDefaultRestore(preProfileModel?: Model): Promise<PreservedGlobalDefaultRestore> {
+		const profileDefinitions = this.#modelRegistry.getModelProfiles?.() ?? new Map<string, unknown>();
+		const configuredProfileName = this.settings.get("modelProfile.default");
+		const configuredProfileIdentity = configuredProfileName
+			? resolveModelProfileName(configuredProfileName, profileDefinitions)
+			: undefined;
+		const activeProfile = this.getActiveModelProfile();
+		const activeMatchesConfigured =
+			configuredProfileIdentity !== undefined &&
+			this.#modelProfileNamesMatch(configuredProfileIdentity, activeProfile);
+		let patterns: readonly string[] = [];
+		let identity: string | undefined;
+		let activeIndex = 0;
+		let skips: Array<{ selector: string; reason: string }> = [];
+		const configuredPatterns = (name: string | undefined): readonly string[] => {
+			const profile = name ? this.#modelRegistry.getModelProfile?.(name) : undefined;
+			return profile ? normalizeModelSelectorValue(resolveProfileBindings(profile).defaultSelector) : [];
+		};
+		const activeProfileDefinition =
+			activeMatchesConfigured && configuredProfileIdentity
+				? this.#modelRegistry.getModelProfile?.(configuredProfileIdentity)
+				: undefined;
+		if (
+			activeMatchesConfigured &&
+			activeProfileDefinition?.source === "user" &&
+			this.#activeProfileConfiguredDefaultChain?.length
+		) {
+			patterns = this.#activeProfileConfiguredDefaultChain;
+			identity = configuredProfileIdentity;
+		} else if (configuredProfileIdentity && profileDefinitions.has(configuredProfileIdentity)) {
+			try {
+				const resolved = await resolveModelProfileDefaultChain({
+					modelRegistry: this.#modelRegistry,
+					settings: this.settings,
+					profileName: configuredProfileIdentity,
+					credentialSessionId: this.credentialSessionId,
+				});
+				identity = resolved.profileName;
+				patterns = resolved.entries;
+				activeIndex = resolved.activeIndex;
+				skips = resolved.skips;
+			} catch (error) {
+				logger.warn("Failed to resolve preserved global model profile default", {
+					profile: configuredProfileIdentity,
+					error: safeErrorDescription(error),
+				});
+				// A failed profile validation (for example a required proxy) must not
+				// fall through to resolving the profile's raw selectors directly.
+			}
+		} else if (activeProfile && activeMatchesConfigured) {
+			identity = activeProfile;
+			patterns = this.#activeProfileConfiguredDefaultChain?.length
+				? this.#activeProfileConfiguredDefaultChain
+				: configuredPatterns(activeProfile);
+		}
+		if (patterns.length > 0) {
+			try {
+				const resolved = await resolveModelChainWithAuth(
+					patterns,
+					this.#modelRegistry,
+					this.settings,
+					this.credentialSessionId,
+					{
+						managedFallback: true,
+						aliasIntent: "preset-equivalent",
+						canonicalSessionId: this.sessionId,
+						circuitProbeOwner: this.sessionId,
+						chatRoleFilter: "chat",
+						isCredentialUnavailable: provider =>
+							isSessionCredentialPinBlocking(this.#modelRegistry, provider, this.credentialSessionId),
+					},
+				);
+				activeIndex = resolved.activeIndex;
+				skips = resolved.skips;
+				if (resolved.model) {
+					return {
+						model: resolved.model,
+						explicitThinkingLevel: resolved.explicitThinkingLevel ? resolved.thinkingLevel : undefined,
+						entries: patterns,
+						identity,
+						activeIndex,
+						skips,
+					};
+				}
+			} catch (error) {
+				logger.warn("Failed to resolve preserved global model profile default chain", {
+					error: safeErrorDescription(error),
+				});
+			}
+		}
+		const settingsDefault = this.#settingsDefaultSnapshot();
+		const settingsEntries = settingsDefault.entries;
+		const settingsResolution =
+			settingsEntries.length === 0
+				? undefined
+				: await resolveModelChainWithAuth(
+						settingsEntries,
+						this.#modelRegistry,
+						this.settings,
+						this.credentialSessionId,
+						{
+							managedFallback: true,
+							...(this.#persistedModelProfileAliasIntent("default") ?? {}),
+							canonicalSessionId: this.sessionId,
+							circuitProbeOwner: this.sessionId,
+							chatRoleFilter: "chat",
+							isCredentialUnavailable: provider =>
+								isSessionCredentialPinBlocking(this.#modelRegistry, provider, this.credentialSessionId),
+						},
+					).catch((error: unknown) => {
+						logger.warn("Failed to resolve preserved Settings default", { error: safeErrorDescription(error) });
+						return undefined;
+					});
+		const fallback = settingsResolution?.model;
+		const cachedPreProfileModel =
+			fallback || !preProfileModel ? undefined : await this.#resolveAvailablePreProfileModel(preProfileModel);
+		const restoredFallback = fallback ?? cachedPreProfileModel;
+		const settingsFallbackEntries =
+			fallback && patterns.length > 0
+				? settingsEntries
+				: cachedPreProfileModel && patterns.length > 0 && preProfileModel
+					? [formatModelString(preProfileModel)]
+					: undefined;
+		return {
+			model: restoredFallback,
+			explicitThinkingLevel:
+				fallback && settingsResolution?.explicitThinkingLevel ? settingsResolution.thinkingLevel : undefined,
+			settingsDefault,
+			entries: patterns,
+			identity,
+			activeIndex,
+			skips,
+			...(settingsFallbackEntries && settingsFallbackEntries.length > 0
+				? {
+						settingsFallbackEntries,
+						settingsFallbackActiveIndex: fallback ? (settingsResolution?.activeIndex ?? 0) : 0,
+						settingsFallbackSkips: fallback ? (settingsResolution?.skips ?? []) : [],
+					}
+				: {}),
+		};
+	}
+
 	/**
 	 * Record or clear the session resume default ("provider/id") without touching
 	 * the live runtime model. An undefined selector appends an explicit clear
@@ -30086,6 +31841,8 @@ export class AgentSession {
 		thinkingLevel?: ThinkingLevel,
 		options?: {
 			persistAsSessionDefault?: boolean;
+			/** Keep the shared Settings/registry profile and roles; change only this session's model. */
+			preserveGlobalProfile?: boolean;
 			cause?: ModelChangeCause;
 			reason?: TemporaryModelReason;
 			providerSessionScope?: TemporaryProviderSessionScope;
@@ -30102,10 +31859,13 @@ export class AgentSession {
 		if (suppliedScope && this.#temporaryProviderSessionScopes.at(-1)?.token !== suppliedScope) return;
 		const previousEditMode = this.#resolveActiveEditMode();
 		const expectedSessionId = this.sessionId;
-		const clearsProfile = options?.persistAsSessionDefault === true && options.cause === "user-selection";
+		const preserveGlobalProfile = options?.preserveGlobalProfile === true;
+		const clearsProfile =
+			options?.persistAsSessionDefault === true && options.cause === "user-selection" && !preserveGlobalProfile;
 		const observedAtRequest = clearsProfile ? readDurableModelProfileOwnership(this.settings) : undefined;
 		const expectedMutationRevision = this.#defaultModelSelectionMutationRevision;
 		let committedOwnership: DurableModelProfileOwnership | undefined;
+		let sessionDefaultCommitted = false;
 		const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
 		this.#assertRecoveryPublicationSafe();
 		if (options?.signal?.aborted) return;
@@ -30213,7 +31973,75 @@ export class AgentSession {
 					: this.#beginTemporaryProviderSessionScope(options?.reason ?? "other", true)))
 			: undefined;
 		const ownsScope = scope !== undefined && !suppliedScope;
+		const preservesGlobalProfileDefault =
+			preserveGlobalProfile && options?.persistAsSessionDefault === true && options.cause !== "profile-activation";
+		const preservedThinkingLevel = preservesGlobalProfileDefault
+			? resolveThinkingLevelForModel(model, thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel)
+			: undefined;
 		try {
+			if (preservesGlobalProfileDefault) {
+				// Stage the preservation marker, its model receipt, and any thinking
+				// change together before changing the live model. A verified publication
+				// followed by a durability failure must retire the stale live session.
+				const stage = await this.sessionManager.stageDefaultModelSelection(
+					`${model.provider}/${model.id}`,
+					// A reset needs an explicit inherit marker: null replays as Off.
+					preservedThinkingLevel ?? (this.thinkingLevel !== undefined ? ThinkingLevel.Inherit : undefined),
+					{
+						appendThinkingLevel: preservedThinkingLevel !== this.thinkingLevel,
+						appendTemporaryModelChange: false,
+						configuredDefaultChain: [
+							formatModelSelectorValue(`${model.provider}/${model.id}`, preservedThinkingLevel),
+						],
+						configuredDefaultChainIdentity: SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY,
+						preserveGlobalProfile: true,
+					},
+				);
+				const recoveryError = () =>
+					new DefaultModelSelectionRecoveryError(
+						"Managed default model selection outcome could not be determined.",
+						{
+							message: "Managed default model selection outcome could not be determined.",
+							rollback: {
+								disposition: "unknown",
+								failures: [
+									{
+										stage: "session",
+										message: "Session replacement outcome could not be determined.",
+									},
+								],
+							},
+						},
+					);
+				let promotion: DefaultModelSelectionPromotion;
+				try {
+					promotion = this.sessionManager.promoteDefaultModelSelection(stage);
+				} catch (error) {
+					await this.#discardDefaultModelSelectionStage(stage);
+					if (error instanceof ManagedCommittedMutationError) throw recoveryError();
+					throw error;
+				}
+				if (promotion.kind !== "promoted") {
+					if (
+						promotion.kind === "unknown" &&
+						promotion.error instanceof SessionStorageExactReplacementCommittedError
+					) {
+						// The canonical transcript already contains the verified successor. The
+						// staging name is no longer ours to discard after the exchange.
+						sessionDefaultCommitted = true;
+						throw promotion.error;
+					}
+					await this.#discardDefaultModelSelectionStage(stage);
+					if (promotion.kind === "unknown" && promotion.error instanceof ManagedCommittedMutationError) {
+						throw recoveryError();
+					}
+					throw promotion.error ?? new Error("Preserved model selection was superseded before session promotion");
+				}
+				// The staged resume default is now in the transcript; later failures are committed.
+				sessionDefaultCommitted = true;
+				this.#defaultFallbackController = undefined;
+				this.#defaultFallbackExhaustedLastTurn = false;
+			}
 			if (isTemporaryOperation) {
 				this.#setAgentModelWithReasoningContext(model);
 				this.#syncAppendOnlyContext(model);
@@ -30223,14 +32051,18 @@ export class AgentSession {
 			if (options?.cause === "user-selection") {
 				this.#unavailableModelProfile = undefined;
 			}
-			this.sessionManager.appendModelChange(
-				`${model.provider}/${model.id}`,
-				options?.persistAsSessionDefault ? "default" : "temporary",
-			);
+			if (!preservesGlobalProfileDefault) {
+				this.sessionManager.appendModelChange(
+					`${model.provider}/${model.id}`,
+					options?.persistAsSessionDefault ? "default" : "temporary",
+				);
+			}
 			// A run-scoped CLI override and a rollback to a captured model are not usage
 			// choices. A profile activation records its DEFAULT only once the whole
 			// activation succeeds, so a failed or superseded switch leaves no trace.
+			// A preserved session choice must not reorder ambiguous profile roles in other sessions.
 			if (
+				!preserveGlobalProfile &&
 				options?.cause !== "startup-override" &&
 				options?.cause !== "rollback" &&
 				options?.cause !== "profile-activation"
@@ -30244,27 +32076,38 @@ export class AgentSession {
 
 			// Apply explicit thinking level if given; otherwise prefer the model's
 			// configured defaultLevel; otherwise re-clamp the current level.
-			this.setThinkingLevel(thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel);
+			if (preservesGlobalProfileDefault) {
+				// The staged publication already recorded the thinking change.
+				this.#applyThinkingLevel(preservedThinkingLevel, false, false, undefined, false);
+			} else {
+				this.setThinkingLevel(thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel);
+			}
 			if (options?.persistAsSessionDefault === true && options.cause !== "profile-activation") {
-				if (clearsProfile) this.#publishConcreteDefaultProfileState(materialized);
-				else this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true });
-				const origin = options.cause === "startup-override" ? "startup-override" : "model_selection";
-				const effectiveLevel = thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;
-				this.setConfiguredModelChain(
-					"default",
-					[formatModelSelectorValue(`${model.provider}/${model.id}`, effectiveLevel)],
-					origin,
-				);
+				if (preserveGlobalProfile) {
+					// Shared Settings and registry bindings keep their profile and roles; only
+					// this session's live model and resume default change.
+					this.#sessionLocalModelSelection = true;
+				} else {
+					if (clearsProfile) this.#publishConcreteDefaultProfileState(materialized);
+					else this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true });
+					const origin = options.cause === "startup-override" ? "startup-override" : "model_selection";
+					const effectiveLevel = thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;
+					this.setConfiguredModelChain(
+						"default",
+						[formatModelSelectorValue(`${model.provider}/${model.id}`, effectiveLevel)],
+						origin,
+					);
+				}
 			}
 			await this.#syncEditToolModeAfterModelChange(previousEditMode);
 		} catch (error) {
-			if (committedOwnership) {
+			if (committedOwnership || sessionDefaultCommitted) {
 				void this.dispose().catch(disposalError =>
 					logger.warn("Committed model teardown failed", { error: String(disposalError) }),
 				);
 				throw new ModelProfileApplyCommittedError(
 					`${model.provider}/${model.id}`,
-					committedOwnership.version,
+					committedOwnership?.version,
 					error,
 				);
 			}
@@ -30395,6 +32238,7 @@ export class AgentSession {
 				chain?.origin ?? "rollback",
 				chain?.identity,
 				chain?.explicitHead ?? true,
+				chain?.preserveGlobalProfile,
 			);
 		}
 		if (durable?.resumeDefault) this.recordResumeDefaultModel(durable.resumeDefault.selector);
@@ -30610,12 +32454,15 @@ export class AgentSession {
 		const roleOverrides = this.settings.getOverride("modelRoles");
 		if (roleOverrides && (canonicalizeRoleOverrides || Object.hasOwn(roleOverrides, "default"))) {
 			const published: Record<string, ModelSelectorValue> = {};
+			const claimedKeys: string[] = [];
 			for (const [role, value] of Object.entries(roleOverrides)) {
-				published[role] =
+				const next =
 					role === "default"
 						? (this.settings.getGlobal("modelRoles")?.default ??
 							formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel))
 						: value;
+				published[role] = next;
+				if (role === "default" || !util.isDeepStrictEqual(next, value)) claimedKeys.push(role);
 			}
 			if (canonicalizeRoleOverrides) {
 				const finalRoles: Record<string, ModelSelectorValue> = { ...this.settings.getModelRoles() };
@@ -30623,11 +32470,12 @@ export class AgentSession {
 				for (const [role, value] of Object.entries(roleOverrides)) {
 					if (role === "default") continue;
 					const canonical = this.#canonicalizeRuntimeRoleSelectors(role, value, finalRoles);
+					if (!util.isDeepStrictEqual(canonical, value)) claimedKeys.push(role);
 					published[role] = canonical;
 					finalRoles[role] = canonical;
 				}
 			}
-			this.settings.override("modelRoles", published);
+			publishRoleOverrideMap(this.settings, "modelRoles", published, claimedKeys);
 		}
 		this.markUserModelSelection();
 		this.#unavailableModelProfile = undefined;
@@ -31058,10 +32906,12 @@ export class AgentSession {
 								for (const [role, selector] of requestedAssignments) {
 									if (role === "default") continue;
 									const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
-									this.settings.override(target.settingsPath, {
-										...(this.settings.getOverride(target.settingsPath) ?? {}),
-										[role]: selector,
-									});
+									publishRoleOverrideMap(
+										this.settings,
+										target.settingsPath,
+										{ ...(this.settings.getOverride(target.settingsPath) ?? {}), [role]: selector },
+										[role],
+									);
 									this.markProfileRoleOverrideManual(target.settingsPath, role);
 								}
 								break;
@@ -31147,8 +32997,8 @@ export class AgentSession {
 		for (const role of roleOrder) {
 			const roleModelStr =
 				role === "default"
-					? (this.settings.getModelRole("default") ?? `${currentModel.provider}/${currentModel.id}`)
-					: this.settings.getModelRole(role);
+					? (this.#effectiveModelRoleValue("default") ?? `${currentModel.provider}/${currentModel.id}`)
+					: this.#effectiveModelRoleValue(role);
 			if (!roleModelStr) continue;
 
 			const resolved = resolveModelRoleValue(roleModelStr, availableModels, {
@@ -31211,7 +33061,7 @@ export class AgentSession {
 					roleCycle: {
 						role: next.role,
 						chain: normalizeModelSelectorValue(
-							this.settings.getModelRole(next.role) ?? `${next.model.provider}/${next.model.id}`,
+							this.#effectiveModelRoleValue(next.role) ?? `${next.model.provider}/${next.model.id}`,
 						),
 					},
 				},
@@ -31471,13 +33321,18 @@ export class AgentSession {
 	}
 
 	getThinkingScopeForControl(): "session" | "global config" {
-		const latest = this.sessionManager
-			.getBranch()
-			.toReversed()
-			.find(entry => entry.type === "thinking_level_change");
-		return latest && latest.thinkingLevel !== ThinkingLevel.Inherit && latest.operatorIntent === true
-			? "session"
-			: "global config";
+		const branch = this.sessionManager.getBranch();
+		for (let index = branch.length - 1; index >= 0; index -= 1) {
+			const entry = branch[index];
+			if (entry.type === "thinking_level_change") {
+				return entry.thinkingLevel !== ThinkingLevel.Inherit && entry.operatorIntent === true
+					? "session"
+					: "global config";
+			}
+			if (entry.type === "configured_model_chain" && hasEffectiveThinkingLevelChange([entry]))
+				return "global config";
+		}
+		return "global config";
 	}
 
 	getThinkingVisibility(): "visible" | "hidden" {
@@ -32328,6 +34183,22 @@ export class AgentSession {
 				const compactionStateSnapshot = await this.#compactionStateSnapshot({
 					trackWorkflowRecoveryProgress: true,
 				});
+				// The default summary is a new request on the active model: admit it like a prompt before
+				// the cut is prepared, since a rebind can change the context window that sizes the cut.
+				// A refused binding is held back while a `session_before_compact` hook may still supply a
+				// complete compaction, which sends nothing.
+				let admissionRefusal: ModelUnavailableError | undefined;
+				await this.#revalidateActiveModelBinding(compactionAbortController.signal).catch((error: unknown) => {
+					if (compactionAbortController.signal.aborted) throw new CompactionCancelledError();
+					if (
+						error instanceof ModelUnavailableError &&
+						this.#extensionRunner?.hasHandlers("session_before_compact")
+					) {
+						admissionRefusal = error;
+						return;
+					}
+					throw error;
+				});
 				if (!this.model) {
 					throw new Error("No model selected");
 				}
@@ -32396,6 +34267,10 @@ export class AgentSession {
 					details = compactionPrep.details;
 					preserveData = compactionPrep.preserveData;
 				} else {
+					if (admissionRefusal) {
+						if (compactionAbortController.signal.aborted) throw new CompactionCancelledError();
+						throw admissionRefusal;
+					}
 					// Generate compaction result. Only convert known abort-shaped
 					// rejections (AbortError raised while the abort signal is set,
 					// or an already-typed sentinel) into `CompactionCancelledError`
@@ -32654,49 +34529,46 @@ export class AgentSession {
 			if (handoffSignal.aborted) {
 				throw new Error("Handoff cancelled");
 			}
-
-			const model = this.#getMaintenanceModel();
-			if (!model) {
-				throw new Error("No model selected for handoff");
-			}
-			const { value: apiKey, credentialSnapshot: handoffCredentialSnapshot } = await resolveProviderSendCredential(
-				this.#modelRegistry,
-				model,
-				() => this.#modelRegistry.getApiKey(model, this.credentialSessionId),
-			);
-			if (!apiKey) {
-				throw new Error(`No API key for ${model.provider}`);
-			}
-
-			const handoffFreshness = createProviderSendFreshness(
-				this.#modelRegistry,
-				model,
-				this.credentialSessionId,
-				handoffCredentialSnapshot,
-				handoffSignal,
-			);
-			const handoffText = await generateHandoff(
-				this.#withoutEphemeralCustomMessages(this.agent.state.messages),
-				model,
-				apiKey,
-				{
-					...this.#maintenanceProviderTransport(),
-					...(handoffFreshness ? { onProviderDispatch: handoffFreshness } : {}),
-					authCredentialType: this.#modelRegistry.getSessionCredentialType(
-						model.provider,
-						this.credentialSessionId,
+			// A handoff is a new request on the active model: admitted like a prompt,
+			// and revalidated again after credentials resolve before the provider dispatch.
+			const { model, apiKey, credentialSnapshot, releaseModelDispatch } =
+				await this.#resolveHandoffDispatch(handoffSignal);
+			let handoffText: string;
+			try {
+				const onProviderDispatch = createProviderSendFreshness(
+					this.#modelRegistry,
+					model,
+					this.credentialSessionId,
+					credentialSnapshot,
+					handoffSignal,
+				);
+				handoffText = await this.#withMaintenanceProviderLease(() =>
+					generateHandoff(
+						this.#withoutEphemeralCustomMessages(this.agent.state.messages),
+						model,
+						apiKey,
+						{
+							...this.#maintenanceProviderTransport(),
+							...(onProviderDispatch ? { onProviderDispatch } : {}),
+							authCredentialType: this.#modelRegistry.getSessionCredentialType(
+								model.provider,
+								this.credentialSessionId,
+							),
+							systemPrompt: this.#baseSystemPrompt,
+							tools: this.agent.state.tools,
+							customInstructions,
+							promptExtension: this.settings.get("compaction.handoffPromptExtension") || undefined,
+							convertToLlm: messages => this.#summaryConvertToLlm(messages),
+							initiatorOverride: "agent",
+							metadata: this.agent.metadataForProvider(model.provider),
+							telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
+						},
+						handoffSignal,
 					),
-					systemPrompt: this.#baseSystemPrompt,
-					tools: this.agent.state.tools,
-					customInstructions,
-					promptExtension: this.settings.get("compaction.handoffPromptExtension") || undefined,
-					convertToLlm: messages => this.#summaryConvertToLlm(messages),
-					initiatorOverride: "agent",
-					metadata: this.agent.metadataForProvider(model.provider),
-					telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
-				},
-				handoffSignal,
-			);
+				);
+			} finally {
+				releaseModelDispatch?.();
+			}
 
 			if (handoffSignal.aborted) {
 				throw new Error("Handoff cancelled");
@@ -32762,7 +34634,12 @@ export class AgentSession {
 				prepared = await this.sessionManager.prepareNewSession(
 					previousSessionFile ? { parentSession: previousSessionFile } : undefined,
 				);
-				if (model) this.sessionManager.appendPreparedModelChange(prepared, `${model.provider}/${model.id}`);
+				const successorModel = this.model ?? model;
+				if (successorModel)
+					this.sessionManager.appendPreparedModelChange(
+						prepared,
+						`${successorModel.provider}/${successorModel.id}`,
+					);
 				this.sessionManager.appendPreparedThinkingLevelChange(prepared, this.thinkingLevel);
 				this.sessionManager.appendPreparedServiceTierChange(prepared, this.serviceTier ?? null);
 				this.sessionManager.appendPreparedCustomMessageEntry(
@@ -32790,6 +34667,14 @@ export class AgentSession {
 					this.sessionManager.commitPreparedNewSession(prepared);
 					this.retireSessionAgentModelOverrides();
 				} else this.#commitPreparedSessionWithExactMcpBoundary(prepared);
+				// Default-model selection is not fenced by the handoff transition: a user
+				// can switch again while successor persistence/readiness awaits. Record
+				// the committed live model so the successor default matches the live
+				// session and resume consumers restore the latest selection.
+				const committedModel = this.model ?? model;
+				if (!modelsAreEqual(committedModel, successorModel)) {
+					this.sessionManager.appendModelChange(`${committedModel.provider}/${committedModel.id}`);
+				}
 				retiredSessionAgentModelRevision = this.#sessionAgentModelSelectionRevision;
 				this.#commitSessionTransition();
 				await exactRetirement?.commit();
@@ -34052,10 +35937,7 @@ export class AgentSession {
 		this.#reasoningControlContextGeneration++;
 		this.agent.setModel(model);
 		// Publish the model-scoped tool synchronously, including temporary overrides and rollbacks.
-		if (
-			this.getActiveToolNames().includes("video_read") !==
-			(!this.#videoReadExplicitlyDisabled && this.#allowsVideoRead(model))
-		) {
+		if (this.#videoToolChangesFor(model)) {
 			const tools = this.#toolNamesForModel(model)
 				.map(name => this.#toolRegistry.get(name))
 				.filter((tool): tool is AgentTool => !!tool);
@@ -34395,7 +36277,7 @@ export class AgentSession {
 		if (thinkingLevelOverride !== undefined) {
 			return formatModelSelectorValue(modelKey, thinkingLevelOverride);
 		}
-		const existingRoleValue = this.settings.getModelRole(role);
+		const existingRoleValue = this.#effectiveModelRoleValue(role);
 		if (!existingRoleValue) return modelKey;
 
 		const thinkingLevel = extractExplicitThinkingSelector(existingRoleValue, this.settings);
@@ -34422,11 +36304,11 @@ export class AgentSession {
 		const target = GJC_MODEL_ASSIGNMENT_TARGETS[role as keyof typeof GJC_MODEL_ASSIGNMENT_TARGETS];
 		const roleModelStr =
 			target?.settingsPath === "task.agentModelOverrides"
-				? (this.#ownedSessionAgentModelSelections()[role] ?? this.settings.get("task.agentModelOverrides")[role])
+				? (this.#ownedSessionAgentModelSelections()[role] ?? this.#effectiveAgentModelOverrideValue(role))
 				: role === "default"
-					? (this.settings.getModelRole("default") ??
+					? (this.#effectiveModelRoleValue("default") ??
 						(currentModel ? `${currentModel.provider}/${currentModel.id}` : undefined))
-					: this.settings.getModelRole(role);
+					: this.#effectiveModelRoleValue(role);
 
 		if (!roleModelStr) {
 			return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning: undefined };
@@ -34492,7 +36374,7 @@ export class AgentSession {
 		const profileChain = role === "default" ? this.getConfiguredModelChainState("default") : undefined;
 		let roleModelValue: ModelSelectorValue | undefined;
 		let aliasIntent: { aliasIntent: "preset-equivalent" } | undefined;
-		if (profileChain?.origin === "profile-activation") {
+		if (profileChain?.origin === "profile-activation" && !this.#failedProfileModelRoleExclusions.has(role)) {
 			roleModelValue = profileChain.entries;
 			// Same alias intent #resolveRoleModelFull applies, so a profile's preset alias
 			// resolves to the same model here as everywhere else.
@@ -34501,11 +36383,11 @@ export class AgentSession {
 			const target = GJC_MODEL_ASSIGNMENT_TARGETS[role as keyof typeof GJC_MODEL_ASSIGNMENT_TARGETS];
 			roleModelValue =
 				target?.settingsPath === "task.agentModelOverrides"
-					? (this.#ownedSessionAgentModelSelections()[role] ?? this.settings.get("task.agentModelOverrides")[role])
+					? (this.#ownedSessionAgentModelSelections()[role] ?? this.#effectiveAgentModelOverrideValue(role))
 					: role === "default"
-						? (this.settings.getModelRole("default") ??
+						? (this.#effectiveModelRoleValue("default") ??
 							(currentModel ? `${currentModel.provider}/${currentModel.id}` : undefined))
-						: this.settings.getModelRole(role);
+						: this.#effectiveModelRoleValue(role);
 			aliasIntent = this.hasSessionAgentModelOverride(role)
 				? undefined
 				: this.#persistedModelProfileAliasIntent(role);
@@ -34811,6 +36693,18 @@ export class AgentSession {
 		return /auth_unavailable|no auth available/i.test(error.message);
 	}
 
+	#emptyCompactionCatalogError(model: Model, refusal?: ModelUnavailableError): Error {
+		if (!refusal) return this.#buildCompactionAuthError(model);
+		// An empty authenticated inventory alone does not mean the selection was removed.
+		// This second lookup chooses an error only; it never authorizes a provider call.
+		const registry = this.#modelRegistry;
+		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) return refusal;
+		const row = registry.getCredentialDiagnosticRow(model, this.credentialSessionId);
+		return row && sameModelConfiguration(this.#modelRegistry, model, row)
+			? this.#buildCompactionAuthError(model)
+			: refusal;
+	}
+
 	#buildCompactionAuthError(candidate?: Model): Error {
 		if (this.#requiredMaintenanceModel) {
 			return new Error(`Compaction requires active model ${this.#requiredMaintenanceModel} and usable credentials.`);
@@ -34839,6 +36733,22 @@ export class AgentSession {
 		const outcome = failure instanceof SummarizationRefusedError ? "also refused" : "is unavailable";
 		previousFailure.message += ` Fallback candidate ${candidate.provider}/${candidate.id} ${outcome}: ${failure.message}`;
 		return previousFailure;
+	}
+
+	/**
+	 * Run a maintenance one-shot call while deferring provider-session closes:
+	 * a model switch during the call retires the old state from the session map
+	 * (new turns get a fresh state) but leaves the in-flight WebSocket alive until
+	 * the maintenance call settles.
+	 */
+	async #withMaintenanceProviderLease<T>(run: () => Promise<T>): Promise<T> {
+		this.#activeMaintenanceProviderCalls++;
+		try {
+			return await run();
+		} finally {
+			this.#activeMaintenanceProviderCalls--;
+			if (this.#activeMaintenanceProviderCalls === 0) this.#flushDeferredProviderSessionCloses();
+		}
 	}
 
 	/**
@@ -35218,23 +37128,30 @@ export class AgentSession {
 			);
 			const onProviderDispatch = composeProviderDispatchCallbacks(options?.onProviderDispatch, freshness);
 			try {
-				const liveProviderContext =
-					options?.buildProviderContext ?? this.#compactionProviderContextForCandidate(candidate);
-				return await compact(preparation, candidate, apiKey, customInstructions, signal, {
-					...options,
-					...this.#maintenanceProviderTransport(),
-					...this.#nativeCompactionRequestOptions(candidate),
-					...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
-					isUserAuthored: options?.isUserAuthored ?? isUserAuthoredQueuedMessage,
-					metadata: this.agent.metadataForProvider(candidate.provider),
-					convertToLlm: messages => this.#summaryConvertToLlm(messages),
-					telemetry,
-					authCredentialType: this.#modelRegistry.getSessionCredentialType(
-						candidate.provider,
-						this.credentialSessionId,
-					),
-					...(onProviderDispatch ? { onProviderDispatch } : {}),
-				});
+				const releaseModelDispatch = this.#beginProviderDispatch(candidate);
+				try {
+					const liveProviderContext =
+						options?.buildProviderContext ?? this.#compactionProviderContextForCandidate(candidate);
+					return await this.#withMaintenanceProviderLease(() =>
+						compact(preparation, candidate, apiKey, customInstructions, signal, {
+							...options,
+							...this.#maintenanceProviderTransport(),
+							...(onProviderDispatch ? { onProviderDispatch } : {}),
+							...this.#nativeCompactionRequestOptions(candidate),
+							...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
+							isUserAuthored: options?.isUserAuthored ?? isUserAuthoredQueuedMessage,
+							metadata: this.agent.metadataForProvider(candidate.provider),
+							convertToLlm: messages => this.#summaryConvertToLlm(messages),
+							telemetry,
+							authCredentialType: this.#modelRegistry.getSessionCredentialType(
+								candidate.provider,
+								this.credentialSessionId,
+							),
+						}),
+					);
+				} finally {
+					releaseModelDispatch?.();
+				}
 			} catch (error) {
 				if (isLocalDispatchRefusalError(error)) throw error;
 				if (error instanceof SummarizationRefusedError) {
@@ -35535,6 +37452,20 @@ export class AgentSession {
 				}
 			}
 
+			// Auto-compaction's built-in summary is a new request on the active model: admit it
+			// before candidate selection so a replaced endpoint row is rebound, or refuse the
+			// stale row. A refusal is held back while a `session_before_compact` hook may still
+			// supply a complete compaction, which sends nothing.
+			let admissionRefusal: ModelUnavailableError | undefined;
+			try {
+				await this.#revalidateActiveModelBinding(autoCompactionSignal);
+			} catch (error) {
+				if (autoCompactionSignal.aborted) return await emitAborted();
+				if (error instanceof ModelUnavailableError) admissionRefusal = error;
+				else throw error;
+			}
+			if (autoCompactionSignal.aborted) return await emitAborted();
+
 			if (!this.model) {
 				await compactionStateSnapshotPromise;
 				throw new Error("No model selected");
@@ -35543,9 +37474,13 @@ export class AgentSession {
 			const availableModels = this.#modelRegistry.getAvailable(this.credentialSessionId);
 			// A session_before_compact hook can supply the compaction without a model
 			// call, so missing model credentials are only fatal without one.
-			if (availableModels.length === 0 && !hookServesMaintenance) {
+			const summaryRefusal =
+				availableModels.length === 0
+					? this.#emptyCompactionCatalogError(this.model, admissionRefusal)
+					: admissionRefusal;
+			if (summaryRefusal && availableModels.length === 0 && !hookServesMaintenance) {
 				await compactionStateSnapshotPromise;
-				throw this.#buildCompactionAuthError(this.model);
+				throw summaryRefusal;
 			}
 
 			if (autoCompactionSignal.aborted) return await emitAborted();
@@ -35708,9 +37643,10 @@ export class AgentSession {
 				details = compactionPrep.details;
 				preserveData = compactionPrep.preserveData;
 			} else {
-				// The hook was registered but did not supply a compaction, so the model
-				// path is now required and cannot proceed without usable credentials.
-				if (availableModels.length === 0) throw this.#buildCompactionAuthError(this.model);
+				if (summaryRefusal) {
+					if (autoCompactionSignal.aborted) return await emitAborted();
+					throw summaryRefusal;
+				}
 				// Agent-level providers refuse maintenance calls by contract, so they
 				// can only add a guaranteed refusal to the failure list — never spend a
 				// call on one while a text-model candidate exists. The pre-flight
@@ -35811,33 +37747,39 @@ export class AgentSession {
 						try {
 							if (autoCompactionSignal.aborted) return await emitAborted();
 
-							const freshness = createProviderSendFreshness(
-								this.#modelRegistry,
-								candidate,
-								this.credentialSessionId,
-								credentialSnapshot,
-								autoCompactionSignal,
-							);
-							const onProviderDispatch = composeProviderDispatchCallbacks(freshness);
-							const liveProviderContext = this.#compactionProviderContextForCandidate(candidate);
-							compactResult = await compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
-								...this.#maintenanceProviderTransport(),
-								...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
-								isUserAuthored: isUserAuthoredQueuedMessage,
-								promptOverride: compactionPrep.hookPrompt,
-								extraContext: compactionPrep.hookContext,
-								remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
-								...this.#nativeCompactionRequestOptions(candidate),
-								metadata: this.agent.metadataForProvider(candidate.provider),
-								initiatorOverride: "agent",
-								convertToLlm: messages => this.#summaryConvertToLlm(messages),
-								telemetry,
-								authCredentialType: this.#modelRegistry.getSessionCredentialType(
-									candidate.provider,
+							const releaseModelDispatch = this.#beginProviderDispatch(candidate);
+							try {
+								const onProviderDispatch = createProviderSendFreshness(
+									this.#modelRegistry,
+									candidate,
 									this.credentialSessionId,
-								),
-								...(onProviderDispatch ? { onProviderDispatch } : {}),
-							});
+									credentialSnapshot,
+									autoCompactionSignal,
+								);
+								const liveProviderContext = this.#compactionProviderContextForCandidate(candidate);
+								compactResult = await this.#withMaintenanceProviderLease(() =>
+									compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
+										...this.#maintenanceProviderTransport(),
+										...(onProviderDispatch ? { onProviderDispatch } : {}),
+										...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
+										isUserAuthored: isUserAuthoredQueuedMessage,
+										promptOverride: compactionPrep.hookPrompt,
+										extraContext: compactionPrep.hookContext,
+										remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
+										...this.#nativeCompactionRequestOptions(candidate),
+										metadata: this.agent.metadataForProvider(candidate.provider),
+										initiatorOverride: "agent",
+										convertToLlm: messages => this.#summaryConvertToLlm(messages),
+										telemetry,
+										authCredentialType: this.#modelRegistry.getSessionCredentialType(
+											candidate.provider,
+											this.credentialSessionId,
+										),
+									}),
+								);
+							} finally {
+								releaseModelDispatch?.();
+							}
 							break;
 						} catch (error) {
 							if (autoCompactionSignal.aborted) {
@@ -36318,53 +38260,47 @@ export class AgentSession {
 		);
 	}
 
-	/**
-	 * Resolve an available, untried same-kind stored row for a managed fallback
-	 * request. With `rowId`, only that exact row is considered. Returns undefined
-	 * when no such row resolves to an authenticated key bound to this session.
-	 */
+	/** Prefer the selected row, considering untried peers only if it is unavailable. */
 	async #resolveManagedFallbackCredentialRow(
 		model: Model,
 		credentialKind: string,
-		rowId?: number,
-	): Promise<ResolvedApiKey | string | undefined> {
+		rowId: number,
+	): Promise<ResolvedApiKey | undefined> {
 		const authStorage = this.#modelRegistry.authStorage;
 		const storageProvider = resolveOAuthStorageProvider(model.provider);
 		const triedRows = this.#managedFallbackTriedRows(model, credentialKind);
 		const inventory = authStorage.listCredentialInventory(storageProvider);
-		for (const credential of inventory) {
+		const selected = inventory.find(row => row.id === rowId);
+		for (const credential of [selected, ...inventory.filter(row => row.id !== rowId)]) {
 			if (
-				(rowId !== undefined && credential.id !== rowId) ||
+				!credential ||
 				credential.provider !== storageProvider ||
 				credential.credentialKind !== credentialKind ||
-				(rowId === undefined && triedRows.has(credential.id)) ||
+				triedRows.has(credential.id) ||
 				credential.disabled
 			)
 				continue;
-			let apiKey: string | undefined;
-			let credentialRowId: number | undefined;
-			try {
-				({ apiKey, credentialRowId } = await this.#modelRegistry.getApiKeyWithCredentialRowId(
-					model,
-					this.credentialSessionId,
-					{ credentialSelector: { kind: "id", value: String(credential.id) } },
-				));
-			} catch (error) {
-				const currentCredential = inventory.find(row => row.id === credential.id);
-				if (!currentCredential?.disabled) throw error;
+			// A generation retry must repeat this selector, not consume another override or pick a peer.
+			let lookups = 0;
+			const { value, credentialSnapshot } = await resolveProviderSendCredential(this.#modelRegistry, model, () => {
+				lookups++;
+				return this.#modelRegistry.getApiKeyWithCredentialRowId(model, this.credentialSessionId, {
+					credentialSelector: { kind: "id", value: String(credential.id) },
+				});
+			});
+			const { apiKey, credentialRowId } = value;
+			if (!isAuthenticated(apiKey)) {
+				if (lookups > 1) return undefined;
 				continue;
 			}
-			const currentCredential = inventory.find(row => row.id === credential.id);
+			// Config overrides can leave the sticky pointer unchanged without using its row.
 			if (
-				isAuthenticated(apiKey) &&
-				authStorage.getSessionCredentialRowId(model.provider, this.credentialSessionId) === credential.id &&
-				authStorage.getSessionCredentialType(model.provider, this.credentialSessionId) === credentialKind &&
-				currentCredential &&
-				!currentCredential.disabled
+				credentialRowId !== credential.id ||
+				authStorage.getSessionCredentialRowId(model.provider, this.credentialSessionId) !== credential.id ||
+				authStorage.getSessionCredentialType(model.provider, this.credentialSessionId) !== credentialKind
 			)
-				// Attribute only when the row itself supplied the key; a runtime or
-				// config override returns early without moving the sticky pointer.
-				return credentialRowId === credential.id ? { apiKey, credentialId: credential.id } : apiKey;
+				return undefined;
+			return { apiKey, credentialId: credentialRowId, credentialGeneration: credentialSnapshot?.generation };
 		}
 		return undefined;
 	}
@@ -36547,6 +38483,8 @@ export class AgentSession {
 		// A 2xx body in the wrong protocol replays identically; its embedded body text
 		// (e.g. "HTTP 503") must not be reparsed as a transient failure.
 		if (message.errorCode === PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE) return "terminal";
+		// Providers can report the same code; only a local admission refusal rules out fallback.
+		if (isLocalModelRefusal(message)) return "terminal";
 		if (message.errorKind === "local_snapshot_failure") return "local_snapshot";
 		if (message.errorKind === "local_buffer_overflow") return "local_buffer_overflow";
 		if (this.#isTypedFirstEventTimeout(message)) return "first_event_timeout";
@@ -36676,21 +38614,31 @@ export class AgentSession {
 	#managedFallbackPromptOptions(): {
 		fallbackManaged?: boolean;
 		contextOverflowManaged?: boolean;
+		beforeProviderRequest?: (model: Model) => (() => void) | undefined;
 		nextFallbackAttempt?: (model: Model) => FallbackAttemptToken;
+		onManagedAttemptRefused?: () => void;
 		onManagedAttemptAccepted?: () => void;
 		onManagedAttemptOutcome?: (
 			outcome: ManagedAttemptOutcome,
 		) => ManagedAttemptDecision | Promise<ManagedAttemptDecision>;
 	} {
 		const controller = this.#defaultFallbackChain();
-		if (controller.chain.entries.length < 2) return { contextOverflowManaged: true };
+		const beforeProviderRequest = (model: Model) => this.#beginProviderDispatch(model);
+		if (controller.chain.entries.length < 2) return { contextOverflowManaged: true, beforeProviderRequest };
 		return {
 			fallbackManaged: true,
 			contextOverflowManaged: true,
+			beforeProviderRequest,
 			nextFallbackAttempt: model => {
 				controller.onAttemptStarted();
 				this.#managedFallbackProviderAttemptCount++;
 				return beginAttempt(formatModelString(model), String(++this.#fallbackInvocationId));
+			},
+			onManagedAttemptRefused: () => {
+				controller.discardStartedAttempt();
+				if (controller === this.#defaultFallbackController && this.#managedFallbackProviderAttemptCount > 0) {
+					this.#managedFallbackProviderAttemptCount--;
+				}
 			},
 			onManagedAttemptAccepted: () => {
 				const acceptedSelector = controller.currentSelector();
@@ -36712,6 +38660,7 @@ export class AgentSession {
 		if (this.#defaultFallbackExhaustedLastTurn) {
 			this.#defaultFallbackExhaustedLastTurn = false;
 			controller.resetForNewTurn();
+			this.#clearPreservedProfileRequestFailures(controller);
 			if (controller.chain.entries.length > 1) await this.#advanceDefaultFallback(controller, "new_turn", 0);
 			return;
 		}
@@ -36723,6 +38672,7 @@ export class AgentSession {
 				this.#modelRegistry.isSelectorCircuitHalfOpen(head))
 		) {
 			controller.resetForNewTurn();
+			this.#clearPreservedProfileRequestFailures(controller);
 		}
 	}
 
@@ -36739,10 +38689,68 @@ export class AgentSession {
 		return explicitThinkingLevel ? resolvedThinkingLevel : this.thinkingLevel;
 	}
 
+	#recordPreservedProfileRequestFailure(controller: FallbackChainController, selector: string): void {
+		let failed = this.#preservedProfileRequestFailedSelectors.get(controller);
+		if (!failed) {
+			failed = new Set<string>();
+			this.#preservedProfileRequestFailedSelectors.set(controller, failed);
+		}
+		failed.add(selector);
+	}
+
+	#clearPreservedProfileRequestFailures(controller: FallbackChainController): void {
+		this.#preservedProfileRequestFailedSelectors.delete(controller);
+	}
+
+	/**
+	 * Number of preserved profile candidates ahead of appended Settings default
+	 * entries in a restored runtime fallback chain, or zero for any other chain.
+	 */
+	#preservedProfileFallbackCandidateCount(controller: FallbackChainController): number {
+		if (controller.chain.origin !== "runtime") return 0;
+		const configured = getSessionContextForInternalRead(this.sessionManager).configuredModelChains.default;
+		if (configured?.origin !== "profile-activation" || configured.entries.length === 0) return 0;
+		if (configured.identity !== controller.chain.identity) return 0;
+		if (controller.chain.entries.length <= configured.entries.length) return 0;
+		for (let index = 0; index < configured.entries.length; index += 1) {
+			if (controller.chain.entries[index] !== configured.entries[index]) return 0;
+		}
+		return configured.entries.length;
+	}
+
 	async #ensureDefaultFallbackResolution(): Promise<void> {
 		const controller = this.#defaultFallbackChain();
 		if (controller.chain.entries.length < 2) return;
-		const resolutionStart = controller.activeIndex;
+		const currentModelSelector = this.model ? formatModelString(this.model) : undefined;
+		const previousSelector =
+			(currentModelSelector
+				? controller.chain.entries.find(
+						entry => entry === currentModelSelector || entry.startsWith(`${currentModelSelector}:`),
+					)
+				: undefined) ?? controller.currentSelector();
+		const preservedCandidateCount = this.#preservedProfileFallbackCandidateCount(controller);
+		// Reconsider preserved profile candidates on each new turn while the
+		// runtime chain is positioned on the appended Settings default. Exclude
+		// candidates that failed an actual managed request; unavailable candidates
+		// remain eligible. Mapping the filtered indices back keeps the controller on
+		// the full runtime chain.
+		const reconsiderPreserved = preservedCandidateCount > 0 && controller.activeIndex >= preservedCandidateCount;
+		const failedPreserved = this.#preservedProfileRequestFailedSelectors.get(controller);
+		const eligiblePreservedIndices: number[] = [];
+		if (reconsiderPreserved) {
+			for (let index = 0; index < preservedCandidateCount; index += 1) {
+				const selector = controller.chain.entries[index];
+				if (selector !== undefined && !failedPreserved?.has(selector)) eligiblePreservedIndices.push(index);
+			}
+		}
+		const reconsidering = reconsiderPreserved && eligiblePreservedIndices.length > 0;
+		const resolutionStart = reconsidering ? 0 : controller.activeIndex;
+		const resolutionEntries = reconsidering
+			? [
+					...eligiblePreservedIndices.map(index => controller.chain.entries[index]!),
+					...controller.chain.entries.slice(preservedCandidateCount),
+				]
+			: controller.chain.entries.slice(resolutionStart);
 		const allowedModels = await resolveAllowedModels(
 			this.#modelRegistry,
 			this.settings,
@@ -36750,7 +38758,7 @@ export class AgentSession {
 			this.credentialSessionId,
 		);
 		const resolution = await resolveModelChainWithAuth(
-			controller.chain.entries.slice(resolutionStart),
+			resolutionEntries,
 			allowedModelChainRegistry(this.#modelRegistry, allowedModels),
 			this.settings,
 			this.credentialSessionId,
@@ -36762,18 +38770,25 @@ export class AgentSession {
 				...(this.#persistedModelProfileAliasIntent("default") ?? {}),
 			},
 		);
-		const activeIndex = resolutionStart + resolution.activeIndex;
+		const activeIndex = reconsidering
+			? resolution.activeIndex < eligiblePreservedIndices.length
+				? eligiblePreservedIndices[resolution.activeIndex]!
+				: preservedCandidateCount + (resolution.activeIndex - eligiblePreservedIndices.length)
+			: resolutionStart + resolution.activeIndex;
 		const thinkingLevel = this.#thinkingLevelForResolvedFallback(
 			resolution.explicitThinkingLevel,
 			resolution.thinkingLevel,
 		);
-		if (activeIndex > resolutionStart) {
-			this.seedDefaultFallbackResolution(activeIndex, [...controller.skips, ...resolution.skips]);
-		} else {
-			controller.seedResolution(activeIndex, [...controller.skips, ...resolution.skips]);
-		}
+		const skips =
+			reconsidering || (preservedCandidateCount > 0 && resolutionStart === 0)
+				? resolution.skips
+				: [...controller.skips, ...resolution.skips];
+		controller.seedResolution(activeIndex, skips);
 		if (!resolution.model) throw new Error(this.#fallbackExhaustionError(controller));
 		const model = resolution.model;
+		if ((!this.model || !modelsAreEqual(this.model, model)) && controller.currentSelector() !== previousSelector) {
+			this.#emitResolutionFallbackSwitch(controller, previousSelector);
+		}
 		const previousEditMode = this.#resolveActiveEditMode();
 		this.#setModelAuthoritatively(model, "restore");
 		this.setThinkingLevel(thinkingLevel);
@@ -36789,7 +38804,7 @@ export class AgentSession {
 		const configuredChain = getSessionContextForInternalRead(this.sessionManager).configuredModelChains.default;
 
 		const settingsEntries = normalizeModelSelectorValue(
-			this.settings.getModelRole("default") ?? (this.model ? formatModelString(this.model) : undefined),
+			this.#effectiveModelRoleValue("default") ?? (this.model ? formatModelString(this.model) : undefined),
 		);
 		const materializeSettingsChain =
 			configuredChain?.origin === "legacy_session" &&
@@ -36870,11 +38885,13 @@ export class AgentSession {
 		) {
 			this.setConfiguredModelChain("default", settingsEntries, "modelRoles");
 		}
-		const chain: ConfiguredFallbackChain = useSettingsChain
-			? { role: "default", entries: settingsEntries, origin: "modelRoles", explicitHead: true }
-			: configuredChain
-				? { ...configuredChain, entries: [...configuredChain.entries] }
-				: { role: "default", entries: settingsEntries, origin: "session", explicitHead: true };
+		const defaultRoleExcluded = this.#failedProfileModelRoleExclusions.has("default");
+		const chain: ConfiguredFallbackChain =
+			useSettingsChain || defaultRoleExcluded
+				? { role: "default", entries: settingsEntries, origin: "modelRoles", explicitHead: true }
+				: configuredChain
+					? { ...configuredChain, entries: [...configuredChain.entries] }
+					: { role: "default", entries: settingsEntries, origin: "session", explicitHead: true };
 		const existing = this.#defaultFallbackController;
 		if (
 			existing &&
@@ -37052,6 +39069,7 @@ export class AgentSession {
 								await restoreOwnedTransition();
 								return;
 							}
+							if (fallbackFrom) this.#recordPreservedProfileRequestFailure(controller, fallbackFrom);
 							this.#emitFallbackSwitchEvent(
 								controller,
 								fallbackFrom,
@@ -37664,10 +39682,10 @@ export class AgentSession {
 		}
 	}
 
-	#emitResolutionFallbackSwitch(controller: FallbackChainController): void {
+	#emitResolutionFallbackSwitch(controller: FallbackChainController, previousSelector?: string): void {
 		if (controller.activeIndex <= 0) return;
 		const to = controller.currentSelector();
-		const from = controller.chain.entries[controller.activeIndex - 1];
+		const from = previousSelector ?? controller.chain.entries[controller.activeIndex - 1];
 		if (!from || !to || from === to) return;
 		const event: Extract<AgentSessionEvent, { type: "model_fallback_switched" }> = {
 			type: "model_fallback_switched",
@@ -38373,6 +40391,7 @@ export class AgentSession {
 				this.emitNotice("error", errorMessage, "fallback");
 				this.#defaultFallbackExhaustedLastTurn = true;
 				controller.resetSticky();
+				this.#clearPreservedProfileRequestFailures(controller);
 				return managedOutcome ? this.#managedFallbackExhaustionDecision(message, errorMessage) : false;
 			}
 			if (classification === "first_event_timeout" || providerRetryMaxAttempts !== undefined) {
@@ -38475,6 +40494,7 @@ export class AgentSession {
 			}
 			if (retryCancelled()) {
 				controller.resetForNewTurn();
+				this.#clearPreservedProfileRequestFailures(controller);
 				return;
 			}
 			if (!advanced) {
@@ -38494,6 +40514,7 @@ export class AgentSession {
 				}
 				this.#defaultFallbackExhaustedLastTurn = true;
 				controller.resetSticky();
+				this.#clearPreservedProfileRequestFailures(controller);
 				this.#retryAttempt = 0;
 				this.#resolveRetry();
 				// The chain ran out without a retry: this turn is over, and a same-generation queued follow-up
@@ -38502,6 +40523,9 @@ export class AgentSession {
 				return;
 			}
 
+			if (managedFallback && failedSelector) {
+				this.#recordPreservedProfileRequestFailure(controller, failedSelector);
+			}
 			this.#retryAttempt = attemptsUsed;
 			if (!this.#retryPromise) {
 				const { promise, resolve } = Promise.withResolvers<void>();
@@ -38779,6 +40803,7 @@ export class AgentSession {
 						if (seam?.signal?.aborted) throw promptPreflightCancelledError();
 					}
 					seam?.onAttemptPreflight?.();
+					this.#assertActiveModelCurrent();
 					await this.agent.prompt(messages, options);
 					this.#releaseDeferredAgentEndLease(predecessorAgentEnd);
 					return;
@@ -39931,9 +41956,14 @@ export class AgentSession {
 		try {
 			const model = args.maintenanceCall ? this.#getMaintenanceModel() : this.model;
 			if (!model) throw new Error("No active model on session");
+			const admission = this.#assertCapturedModelAdmissible(model, args.signal);
+			if (admission) await admission;
 			const { value: initialApiKey } = await resolveProviderSendCredential(this.#modelRegistry, model, () =>
 				this.#modelRegistry.getApiKey(model, this.credentialSessionId),
 			);
+			args.signal?.throwIfAborted();
+			const postCredentialAdmission = this.#assertCapturedModelAdmissible(model, args.signal);
+			if (postCredentialAdmission) await postCredentialAdmission;
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
 			if (!initialApiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
@@ -39966,52 +41996,40 @@ export class AgentSession {
 			// Registry rebinding and freshness checks apply only to models this registry published.
 			// Caller-owned models are authoritative as supplied and may have no catalog row (or may
 			// share a provider/id with one while keeping custom endpoint and model settings).
-			const isRegistryModel = (selected: Model): boolean => this.#modelRegistry.isCatalogModel?.(selected) === true;
-			const resolveCurrentModel = (selected: Model): Model => {
-				if (!isRegistryModel(selected)) return selected;
-				if (typeof this.#modelRegistry.find !== "function") return selected;
-				const current = this.#modelRegistry.find(selected.provider, selected.id, this.credentialSessionId);
-				if (!current) {
-					throw new Error(
-						`Model ${selected.provider}/${selected.id} is no longer available after provider configuration changed; retry this background request.`,
-					);
-				}
-				return current;
-			};
-			// Message preparation yields to extension and context transforms. Acquire the dispatch
-			// lease first, then bind the selected model and its credential to one catalog
-			// generation before dispatch so a reloaded endpoint never receives the new provider key.
-			const effectiveModel = resolveCurrentModel(model);
-			const ownsEffectiveModel = isRegistryModel(effectiveModel);
-			const generationBeforeCredential = ownsEffectiveModel
-				? this.#modelRegistry.getCatalogGeneration?.()
-				: undefined;
+			const registry = this.#modelRegistry;
+			const owned = registry.isCatalogModel?.(model) === true;
+			const scope = this.credentialSessionId;
+			// Always resolve against the original selection, never a fuzzy match or a replacement alias.
+			const resolveCaptured = () => (owned ? currentCapturedModelRow(registry, model, scope) : model);
+			const effectiveModel = resolveCaptured();
+			if (!effectiveModel || effectiveModel.api !== model.api || (owned && !registry.isCatalogModel(effectiveModel)))
+				throw new ModelUnavailableError(model);
+			const generationBeforeCredential = owned ? registry.getCatalogGeneration() : undefined;
+			if (!sameModelConfiguration(registry, model, effectiveModel)) {
+				// A discovered row can be an old cache entry rebased onto the new endpoint. Do not
+				// queue discovery under a dispatch lease: a pending save may be waiting for us.
+				const verified = await registry.hasCurrentModelEvidence(effectiveModel, scope);
+				args.signal?.throwIfAborted();
+				this.#assertSessionAdmissionOpen();
+				if (!verified || registry.getCatalogGeneration() !== generationBeforeCredential)
+					throw new ModelUnavailableError(model);
+			}
 			const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
-				this.#modelRegistry,
+				registry,
 				effectiveModel,
-				() => this.#modelRegistry.getApiKey(effectiveModel, this.credentialSessionId),
+				() => registry.getApiKey(effectiveModel, scope),
 			);
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
 			if (!apiKey) throw new Error(`No API key for ${effectiveModel.provider}/${effectiveModel.id}`);
-			const generationAfterCredential = ownsEffectiveModel
-				? this.#modelRegistry.getCatalogGeneration?.()
-				: undefined;
-			const currentModel = resolveCurrentModel(effectiveModel);
-			// Compare headers with the resolved credential normalized into both sides: a resolver alias
-			// re-resolves to a fresh clone whose headers object is not the one getApiKey() bound.
-			const currentHeaders =
-				typeof this.#modelRegistry.getRequestHeaders === "function"
-					? this.#modelRegistry.getRequestHeaders(currentModel, apiKey)
-					: currentModel.headers;
+			const currentModel = resolveCaptured();
 			if (
-				ownsEffectiveModel &&
-				((generationBeforeCredential !== undefined && generationAfterCredential !== generationBeforeCredential) ||
-					(currentModel !== effectiveModel &&
-						(currentModel.provider !== effectiveModel.provider ||
-							currentModel.api !== effectiveModel.api ||
-							currentModel.baseUrl !== effectiveModel.baseUrl ||
-							!util.isDeepStrictEqual(effectiveModel.headers, currentHeaders))))
+				!currentModel ||
+				this.credentialSessionId !== scope ||
+				!sameModelConfiguration(registry, effectiveModel, currentModel) ||
+				(owned &&
+					!util.isDeepStrictEqual(effectiveModel.headers, registry.getRequestHeaders(currentModel, apiKey))) ||
+				(owned && registry.getCatalogGeneration() !== generationBeforeCredential)
 			) {
 				throw new Error(
 					"Provider configuration changed while preparing this background request; retry the request.",
@@ -40073,12 +42091,8 @@ export class AgentSession {
 					assistantMessage = event.message;
 					break;
 				} else if (event.type === "error") {
-					if (
-						isLocalModelRefusal(event.error) &&
-						event.error.errorKind === "local_dispatch_refusal" &&
-						event.error.errorCode === "model_unavailable"
-					) {
-						throw localDispatchRefusalErrorFromMessage(event.error);
+					if (isLocalDispatchRefusalMessage(event.error)) {
+						throw sessionDispatchError(event.error);
 					}
 					throw new Error(event.error.errorMessage || "Ephemeral turn failed");
 				}
@@ -40195,12 +42209,18 @@ export class AgentSession {
 		if (utf8ByteLength(args.turn.question) > BTW_MAX_QUESTION_UTF8_BYTES) {
 			throw new RangeError(`/btw questions are limited to ${BTW_MAX_QUESTION_UTF8_BYTES} UTF-8 bytes.`);
 		}
+		// A scope keeps the model it opened with: a superseded row is refused, never moved; reopen it.
+		const admission = this.#assertCapturedModelAdmissible(model, args.signal);
+		if (admission) await admission;
 		// Retain the real lookup, not an abort race that loses its settlement owner.
 		const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
 			this.#modelRegistry,
 			model,
 			() => this.#modelRegistry.getApiKey(model, credentialSessionId),
 		);
+		args.signal?.throwIfAborted();
+		const postCredentialAdmission = this.#assertCapturedModelAdmissible(model, args.signal);
+		if (postCredentialAdmission) await postCredentialAdmission;
 		args.signal?.throwIfAborted();
 		if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
 		if (scope.systemPrompt.length === 0) {
@@ -40211,6 +42231,9 @@ export class AgentSession {
 		// another storage snapshot. Retain this preflight in the existing turn owner.
 		if (args.onProviderCredential) await args.onProviderCredential(apiKey);
 		// Binding can fail, abort, or reenter retirement. None admits a late provider.
+		args.signal?.throwIfAborted();
+		const postCredentialBindingAdmission = this.#assertCapturedModelAdmissible(model, args.signal);
+		if (postCredentialBindingAdmission) await postCredentialBindingAdmission;
 		args.signal?.throwIfAborted();
 		if (scope.systemPrompt.length === 0) {
 			this.#btwPrefixScopes.delete(scope);
@@ -40226,7 +42249,11 @@ export class AgentSession {
 		// Side-owned provider state: never the main session's map, closed and cleared when the turn settles.
 		const providerSessionState = new Map<string, ProviderSessionState>();
 		// Every provider attempt (prefix and projected) keeps its real next() owner for the settlement join.
-		const attempts: { iterator: AsyncIterator<AssistantMessageEvent>; consumption: Promise<BtwAttemptEnd> }[] = [];
+		const attempts: {
+			iterator: AsyncIterator<AssistantMessageEvent>;
+			consumption: Promise<BtwAttemptEnd>;
+			releaseProviderDispatch?: () => void;
+		}[] = [];
 		const contexts: Context[] = [];
 		let replyText = "";
 		let completed = false;
@@ -40275,38 +42302,39 @@ export class AgentSession {
 					if (!replyText) appendText(btwFinalText(event.message));
 					return { kind: "done" };
 				} else if (event.type === "error") {
-					const localRefusal =
-						isLocalModelRefusal(event.error) &&
-						event.error.errorKind === "local_dispatch_refusal" &&
-						event.error.errorCode === "model_unavailable";
-					return {
-						kind: "failed",
-						message: event.error.errorMessage || "Ephemeral turn failed",
-						...(localRefusal ? { localRefusal: true, errorCode: event.error.errorCode } : {}),
-					};
+					return { kind: "failed", error: event.error };
 				}
 			}
 			return { kind: "incomplete" };
 		};
 		const runAttempt = (context: Context, options: SimpleStreamOptions): Promise<BtwAttemptEnd> => {
 			requestSignal.throwIfAborted();
-			const freshness = createProviderSendFreshness(
-				this.#modelRegistry,
-				scope.model,
-				this.credentialSessionId,
-				credentialSnapshot,
-				requestSignal,
-			);
-			const onProviderDispatch = composeProviderDispatchCallbacks(options.onProviderDispatch, freshness);
-			const scoped = withAcpWorkspace(
-				scope.model,
-				{ ...options, ...(onProviderDispatch ? { onProviderDispatch } : {}) },
-				this.sessionManager,
-			);
-			const iterator = streamSimple(scope.model, context, scoped)[Symbol.asyncIterator]();
-			const consumption = consume(iterator);
-			attempts.push({ iterator, consumption });
-			return awaitEphemeralAbort(consumption, requestSignal);
+			// Hold the registry dispatch lease from admission through adapter setup and the actual
+			// request attempt. The optional onProviderDispatch callback is not invoked by every
+			// supported adapter, so it cannot be the only boundary guarding a superseded endpoint.
+			const releaseProviderDispatch = this.#beginProviderDispatch(model);
+			try {
+				const freshness = createProviderSendFreshness(
+					this.#modelRegistry,
+					model,
+					credentialSessionId,
+					credentialSnapshot,
+					requestSignal,
+				);
+				const onProviderDispatch = composeProviderDispatchCallbacks(options.onProviderDispatch, freshness);
+				const scoped = withAcpWorkspace(
+					scope.model,
+					onProviderDispatch ? { ...options, onProviderDispatch } : options,
+					this.sessionManager,
+				);
+				const iterator = streamSimple(scope.model, context, scoped)[Symbol.asyncIterator]();
+				const consumption = consume(iterator);
+				attempts.push({ iterator, consumption, releaseProviderDispatch });
+				return awaitEphemeralAbort(consumption, requestSignal);
+			} catch (error) {
+				releaseProviderDispatch?.();
+				throw error;
+			}
 		};
 		const runProjected = async (): Promise<void> => {
 			requestSignal.throwIfAborted();
@@ -40337,17 +42365,13 @@ export class AgentSession {
 				streamMaxRetries: 0,
 				streamFirstEventTimeoutMs: 0,
 				attemptScope: sideAttempt.scope,
+				onProviderDispatch: () => this.#assertCapturedModelCurrent(model),
 			};
 			const end = await runAttempt(context, options);
 			requestSignal.throwIfAborted();
 			if (end.kind === "failed") {
-				if (end.localRefusal) {
-					throw localDispatchRefusalErrorFromMessage({
-						errorMessage: end.message,
-						errorCode: end.errorCode,
-					});
-				}
-				throw new Error(end.message);
+				if (isLocalDispatchRefusalMessage(end.error)) throw sessionDispatchError(end.error);
+				throw new Error(end.error.errorMessage || "Ephemeral turn failed");
 			}
 			if (end.kind !== "done") throw new Error("Ephemeral turn ended without a final message");
 		};
@@ -40393,6 +42417,7 @@ export class AgentSession {
 				attemptScope: sideAttempt.scope,
 				providerSessionState,
 				onProviderDispatch: dispatch => {
+					this.#assertCapturedModelCurrent(model);
 					candidate.validateDispatch(dispatch);
 					logger.debug("BTW prefix dispatch accepted");
 				},
@@ -40407,14 +42432,11 @@ export class AgentSession {
 				return false;
 			}
 			requestSignal.throwIfAborted();
-			if (end.kind === "failed" && end.localRefusal) {
-				throw localDispatchRefusalErrorFromMessage({
-					errorMessage: end.message,
-					errorCode: end.errorCode,
-				});
+			if (end.kind === "failed" && isLocalModelRefusal(end.error)) {
+				throw sessionDispatchError(end.error);
 			}
 			if (replyText.trim()) {
-				if (end.kind === "failed") throw new Error(end.message);
+				if (end.kind === "failed") throw new Error(end.error.errorMessage || "Ephemeral turn failed");
 				if (end.kind === "incomplete") throw new Error("Ephemeral turn ended without a final message");
 				return true;
 			}
@@ -40451,25 +42473,30 @@ export class AgentSession {
 			if (scope.systemPrompt.length === 0) this.#btwPrefixScopes.delete(scope);
 			// Retain next() and return() separately from their bounded public join. Attempt authority and the
 			// side provider state are retired only when every attempt's real iterator work settles.
-			const consumptions = attempts.map(attempt => attempt.consumption);
-			const returns = attempts.map(attempt => Promise.resolve().then(() => attempt.iterator.return?.()));
-			const cleanup = Promise.all([Promise.allSettled(consumptions), Promise.allSettled(returns)]).then(
-				([, results]) => {
-					try {
-						const failures = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
-						if (failures.length > 0) {
-							throw new BtwTurnCleanupError(
-								"The /btw provider iterator could not be closed; effects are unknown.",
-								{ cause: failures.length === 1 ? failures[0] : new AggregateError(failures) },
-							);
-						}
-					} finally {
-						this.#closeProviderSessionMap(providerSessionState, "/btw");
-						sideAttempt.dispose();
-						this.#attemptRecordStore.retire(sideAttempt.scope);
+			const attemptSettlements = attempts.map(attempt => {
+				const returned = Promise.resolve().then(() => attempt.iterator.return?.());
+				return Promise.allSettled([attempt.consumption, returned]).finally(() => {
+					attempt.releaseProviderDispatch?.();
+				});
+			});
+			const cleanup = Promise.all(attemptSettlements).then(settledAttempts => {
+				try {
+					const failures = settledAttempts.flatMap(settled => {
+						const returned = settled[1];
+						return returned.status === "rejected" ? [returned.reason] : [];
+					});
+					if (failures.length > 0) {
+						throw new BtwTurnCleanupError(
+							"The /btw provider iterator could not be closed; effects are unknown.",
+							{ cause: failures.length === 1 ? failures[0] : new AggregateError(failures) },
+						);
 					}
-				},
-			);
+				} finally {
+					this.#closeProviderSessionMap(providerSessionState, "/btw");
+					sideAttempt.dispose();
+					this.#attemptRecordStore.retire(sideAttempt.scope);
+				}
+			});
 			this.#retainBtwTurn(cleanup, true);
 			await awaitBtwSettlement(cleanup);
 		}
@@ -40829,18 +42856,34 @@ export class AgentSession {
 			const previousScheduledHiddenNextTurnGeneration = this.#scheduledHiddenNextTurnGeneration;
 			const previousModel = this.model;
 			const previousDefaultFallbackRuntimeState = this.getDefaultFallbackRuntimeState();
+			const previousSessionLocalModelSelection = this.#sessionLocalModelSelection;
 			const previousThinkingLevel = this.#thinkingLevel;
 			const previousActiveModelProfile = this.#activeModelProfile;
 			const previousModelRolesOverride = structuredClone(this.settings.getOverride("modelRoles"));
 			const previousAgentModelOverridesOverride = structuredClone(
 				this.settings.getOverride("task.agentModelOverrides"),
 			);
+			const previousModelRolesOverrideRevision = this.settings.getOverrideRevision("modelRoles");
+			const previousAgentModelOverridesOverrideRevision =
+				this.settings.getOverrideRevision("task.agentModelOverrides");
+			const previousModelRoleEntryRevisions = this.settings.getOverrideEntryRevisions("modelRoles");
+			const previousAgentModelOverrideEntryRevisions =
+				this.settings.getOverrideEntryRevisions("task.agentModelOverrides");
 			const previousActiveProfileInstalledRoles = new Map(this.#activeProfileInstalledRoles);
 			const previousActiveProfileInstalledAgentOverrides = new Map(this.#activeProfileInstalledAgentOverrides);
 			const previousActiveProfileInstalledRoleValues = new Map(this.#activeProfileInstalledRoleValues);
 			const previousActiveProfileInstalledAgentOverrideValues = new Map(
 				this.#activeProfileInstalledAgentOverrideValues,
 			);
+			const previousActiveProfileInstalledRoleEntryRevisions = new Map(
+				this.#activeProfileInstalledRoleEntryRevisions,
+			);
+			const previousActiveProfileInstalledAgentOverrideEntryRevisions = new Map(
+				this.#activeProfileInstalledAgentOverrideEntryRevisions,
+			);
+			const previousActiveProfileModelRolesOverrideRevision = this.#activeProfileModelRolesOverrideRevision;
+			const previousActiveProfileAgentModelOverridesOverrideRevision =
+				this.#activeProfileAgentModelOverridesOverrideRevision;
 			const previousActiveProfileActivationRoleWrites = { ...this.#activeProfileActivationRoleWrites };
 			const previousActiveProfileActivationDurableRoles = this.#activeProfileActivationDurableRoles
 				? structuredClone(this.#activeProfileActivationDurableRoles)
@@ -40850,6 +42893,7 @@ export class AgentSession {
 			const previousActiveProfileConfiguredAgentModelOverrides = new Set(
 				this.#activeProfileConfiguredAgentModelOverrides,
 			);
+			const previousActiveProfileProxyPolicyKey = this.#activeProfileProxyPolicyKey;
 			const previousPreProfileModel = this.#preProfileModel;
 			const previousServiceTier = this.agent.serviceTier;
 			const previousSelectedMCPToolNames = new Set(this.#selectedMCPToolNames);
@@ -41013,6 +43057,22 @@ export class AgentSession {
 				const liveProfileIdentity = previousActiveModelProfile
 					? resolveModelProfileName(previousActiveModelProfile, profileDefinitions)
 					: undefined;
+				const preservedSessionLocalDefaultChain = configuredDefaultChain?.preserveGlobalProfile === true;
+				const configuredDurableProfileLive =
+					configuredProfileIdentity !== undefined &&
+					profileDefinitions.has(configuredProfileIdentity) &&
+					liveProfileIdentity === configuredProfileIdentity;
+				// A role-only profile leaves no activation chain when a successor restores
+				// the Settings default. Retain its live bindings, not a history-only identity.
+				const liveProfileDefinition =
+					resumeModelBehavior === "keepSessionModel" &&
+					configuredDurableProfileLive &&
+					this.getActivatedModelProfile() === configuredProfileIdentity
+						? this.#modelRegistry.getModelProfile?.(configuredProfileIdentity)
+						: undefined;
+				const liveRoleOnlyProfile =
+					liveProfileDefinition !== undefined &&
+					normalizeModelSelectorValue(resolveProfileBindings(liveProfileDefinition).defaultSelector).length === 0;
 				let targetActiveModelProfile =
 					resumeModelBehavior === "useCurrentDefault"
 						? switchingToDifferentSession
@@ -41028,7 +43088,9 @@ export class AgentSession {
 								persistedProfileIdentity &&
 								profileDefinitions.has(persistedProfileIdentity)
 							? persistedProfileIdentity
-							: undefined;
+							: (preservedSessionLocalDefaultChain && configuredDurableProfileLive) || liveRoleOnlyProfile
+								? configuredProfileIdentity
+								: undefined;
 				// Keep a durable profile's existing runtime layer when the successor
 				// resolves to that same profile. A cross-file transition has no separate
 				// profile activation to reinstall its role and delegation bindings. Any
@@ -41045,7 +43107,7 @@ export class AgentSession {
 						preserveDefaultConfiguredChain: true,
 						force: true,
 					});
-				let settingsDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+				let settingsDefaultEntries = normalizeModelSelectorValue(this.#effectiveModelRoleValue("default"));
 				// Profile materialization commits durable ownership and role settings
 				// first, then appends the matching session chain. A crash in that window
 				// leaves the pre-materialization chain next to the already-committed
@@ -41110,6 +43172,10 @@ export class AgentSession {
 					targetProfileWasActivated && this.#activatedModelProfileProjectSourced,
 				);
 				this.#defaultFallbackController = undefined;
+				if (switchingToDifferentSession && this.#pendingSessionModelRestore && defaultEntries.length === 0) {
+					unavailableDefaultChainMessage = "No usable model was resolved for the switched session.";
+					throw new Error(unavailableDefaultChainMessage);
+				}
 				if (defaultEntries.length > 0) {
 					const chainResolutionRegistry =
 						persistedChainIsStale || resumeModelBehavior === "useCurrentDefault"
@@ -41247,9 +43313,7 @@ export class AgentSession {
 				// actual role routing diverge.
 				if (!targetProfileRuntimeInstalled) this.setActiveModelProfile(undefined);
 
-				const hasThinkingEntry = this.sessionManager
-					.getBranch()
-					.some(entry => entry.type === "thinking_level_change");
+				const hasThinkingEntry = hasEffectiveThinkingLevelChange(this.sessionManager.getBranch());
 				const hasServiceTierEntry = this.sessionManager
 					.getBranch()
 					.some(entry => entry.type === "service_tier_change");
@@ -41429,6 +43493,9 @@ export class AgentSession {
 					transitionCleanupCommitted = true;
 					sessionIdentityCommitted = true;
 					differentSessionCommitted = true;
+					// The pending restore belongs to the failed successor. A committed
+					// cross-file switch replaces it with a fully resolved target.
+					this.#pendingSessionModelRestore = false;
 					// Report the adopted source even if post-commit cleanup fails.
 					if (stagedAuditSource) {
 						this.#adoptedAuditIdentity = stagedAuditSource;
@@ -41658,31 +43725,68 @@ export class AgentSession {
 					this.sessionManager.getSessionFile() !== previousSessionState.sessionFile
 				) {
 					revokeExactMcpControls(this);
-				}
-				if (
-					!sessionRestoreError &&
-					stagedSessionAgentModelRevision !== undefined &&
-					this.sessionManager.getSessionId() === previousSessionState.sessionId &&
-					this.sessionManager.getSessionFile() === previousSessionState.sessionFile
-				) {
-					this.#restoreSessionAgentModelOverrides(
-						previousSessionAgentModelOverrides,
-						stagedSessionAgentModelRevision,
-					);
+				} else {
+					// A fallback can leave retry intent only in memory, without a chain marker.
+					this.#sessionLocalModelSelection = previousSessionLocalModelSelection;
+					if (stagedSessionAgentModelRevision !== undefined) {
+						this.#restoreSessionAgentModelOverrides(
+							previousSessionAgentModelOverrides,
+							stagedSessionAgentModelRevision,
+						);
+					}
 				}
 				this.restoreDefaultFallbackRuntimeState(previousDefaultFallbackRuntimeState);
 				this.#syncAgentSessionId(previousSessionState.sessionId);
-				if (previousModelRolesOverride === undefined) this.settings.clearOverride("modelRoles");
-				else this.settings.override("modelRoles", previousModelRolesOverride);
-				if (previousAgentModelOverridesOverride === undefined)
+				let restoredModelRolesRevision: symbol | undefined;
+				if (previousModelRolesOverride === undefined) {
+					this.settings.clearOverride("modelRoles");
+					restoredModelRolesRevision = this.settings.getOverrideRevision("modelRoles");
+				} else {
+					restoredModelRolesRevision = this.settings.override(
+						"modelRoles",
+						previousModelRolesOverride,
+						previousModelRolesOverrideRevision,
+						{
+							claimedKeys: Object.keys(previousModelRolesOverride),
+							...(previousModelRoleEntryRevisions.size > 0
+								? { entryRevisions: previousModelRoleEntryRevisions }
+								: {}),
+						},
+					).revision;
+				}
+				let restoredAgentModelOverridesRevision: symbol | undefined;
+				if (previousAgentModelOverridesOverride === undefined) {
 					this.settings.clearOverride("task.agentModelOverrides");
-				else this.settings.override("task.agentModelOverrides", previousAgentModelOverridesOverride);
+					restoredAgentModelOverridesRevision = this.settings.getOverrideRevision("task.agentModelOverrides");
+				} else {
+					restoredAgentModelOverridesRevision = this.settings.override(
+						"task.agentModelOverrides",
+						previousAgentModelOverridesOverride,
+						previousAgentModelOverridesOverrideRevision,
+						{
+							claimedKeys: Object.keys(previousAgentModelOverridesOverride),
+							...(previousAgentModelOverrideEntryRevisions.size > 0
+								? { entryRevisions: previousAgentModelOverrideEntryRevisions }
+								: {}),
+						},
+					).revision;
+				}
 				this.#activeProfileInstalledRoles = new Map(previousActiveProfileInstalledRoles);
 				this.#activeProfileInstalledAgentOverrides = new Map(previousActiveProfileInstalledAgentOverrides);
 				this.#activeProfileInstalledRoleValues = new Map(previousActiveProfileInstalledRoleValues);
 				this.#activeProfileInstalledAgentOverrideValues = new Map(
 					previousActiveProfileInstalledAgentOverrideValues,
 				);
+				this.#activeProfileInstalledRoleEntryRevisions = new Map(previousActiveProfileInstalledRoleEntryRevisions);
+				this.#activeProfileInstalledAgentOverrideEntryRevisions = new Map(
+					previousActiveProfileInstalledAgentOverrideEntryRevisions,
+				);
+				this.#activeProfileModelRolesOverrideRevision =
+					previousActiveProfileModelRolesOverrideRevision === undefined ? undefined : restoredModelRolesRevision;
+				this.#activeProfileAgentModelOverridesOverrideRevision =
+					previousActiveProfileAgentModelOverridesOverrideRevision === undefined
+						? undefined
+						: restoredAgentModelOverridesRevision;
 				this.#activeProfileActivationRoleWrites = { ...previousActiveProfileActivationRoleWrites };
 				this.#activeProfileActivationDurableRoles = previousActiveProfileActivationDurableRoles;
 				this.#activeProfileManualModelRoles = new Set(previousActiveProfileManualModelRoles);
@@ -41690,6 +43794,7 @@ export class AgentSession {
 				this.#activeProfileConfiguredAgentModelOverrides = new Set(
 					previousActiveProfileConfiguredAgentModelOverrides,
 				);
+				this.#activeProfileProxyPolicyKey = previousActiveProfileProxyPolicyKey;
 				this.#preProfileModel = previousPreProfileModel;
 				this.#activeModelProfile = previousActiveModelProfile;
 				if (!auditRecovery) this.#restoreWorkflowGateEmitter(suspendedWorkflowGateEmitter);
@@ -42343,6 +44448,30 @@ export class AgentSession {
 				}
 			}
 
+			const needsBuiltInSummary = options.summarize && entriesToSummarize.length > 0 && !hookSummary;
+			const summarySignal = this.#branchSummaryAbortController.signal;
+			const revalidateSummaryBinding = async (streamingSummary = false): Promise<boolean> => {
+				try {
+					await this.#revalidateActiveModelBinding(summarySignal, { streamingSummary });
+					return false;
+				} catch (error) {
+					if (summarySignal.aborted) return true;
+					throw error;
+				}
+			};
+			if (needsBuiltInSummary) {
+				// A branch summary is a new request on the active model: admitted before any teardown,
+				// so a refusal leaves an in-flight prompt untouched. Its dispatch may itself block a save.
+				if (await revalidateSummaryBinding(this.isStreaming)) return { cancelled: true, aborted: true };
+				// A save can queue between the async verdict and this continuation. Do not
+				// abort a live request just to unblock a save that invalidates navigation.
+				if (summarySignal.aborted) return { cancelled: true, aborted: true };
+				if (this.isStreaming && this.model && this.#modelRegistry.isCatalogModel?.(this.model)) {
+					this.#assertSummarySaveNotPending();
+					this.#assertCapturedModelCurrent(this.model);
+				}
+			}
+
 			this.#settleTrackedQueuedInputsBeforeAgentDisconnect();
 			this.#disconnectFromAgent();
 			await this.#settleActivePromptForHistoryTransition();
@@ -42350,41 +44479,68 @@ export class AgentSession {
 			// Run default summarizer if needed
 			let summaryText: string | undefined;
 			let summaryDetails: unknown;
-			if (options.summarize && entriesToSummarize.length > 0 && !hookSummary) {
+			if (needsBuiltInSummary) {
+				// The provider configuration can change while the previous prompt settles: decide on
+				// the current row again before the summary request is sent.
+				if (await revalidateSummaryBinding()) return { cancelled: true, aborted: true };
 				const model = this.#getMaintenanceModel();
 				if (!model) throw new Error("No model available for summarization");
-				const { value: apiKey, credentialSnapshot: branchCredentialSnapshot } = await resolveProviderSendCredential(
-					this.#modelRegistry,
-					model,
-					() => this.#modelRegistry.getApiKey(model, this.credentialSessionId),
+				const registry = this.#modelRegistry;
+				const savedModelCommitGeneration = registry.savedModelCommitGeneration;
+				const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(registry, model, () =>
+					registry.getApiKey(model, this.credentialSessionId),
 				);
+				// A provider-setup commit can republish or queue the catalog while credentials resolve.
+				// Compare the captured row and saved state synchronously so the superseded endpoint
+				// never receives the summary request.
+				const catalogOwned = registry.isCatalogModel?.(model) === true;
+				if (
+					this.model !== model ||
+					this.#getMaintenanceModel() !== model ||
+					(catalogOwned &&
+						(registry.savedModelCommitGeneration !== savedModelCommitGeneration ||
+							registry.hasPendingSavedModelCommit() ||
+							registry.hasFailedSavedModelCommit() ||
+							this.#catalogBinding(model) !== "current"))
+				) {
+					if (summarySignal.aborted) return { cancelled: true, aborted: true };
+					throw new ModelUnavailableError(model);
+				}
 				if (!apiKey) {
 					throw new Error(`No API key for ${model.provider}`);
 				}
 				const branchSummarySettings = this.settings.getGroup("branchSummary");
-				const branchFreshness = createProviderSendFreshness(
-					this.#modelRegistry,
+				const onProviderDispatch = createProviderSendFreshness(
+					registry,
 					model,
 					this.credentialSessionId,
-					branchCredentialSnapshot,
-					this.#branchSummaryAbortController.signal,
+					credentialSnapshot,
+					summarySignal,
 				);
-				const result = await generateBranchSummary(entriesToSummarize, {
-					...this.#maintenanceProviderTransport(),
-					...(branchFreshness ? { onProviderDispatch: branchFreshness } : {}),
-					authCredentialType: this.#modelRegistry.getSessionCredentialType(
-						model.provider,
-						this.credentialSessionId,
-					),
-					model,
-					apiKey,
-					signal: this.#branchSummaryAbortController.signal,
-					customInstructions: options.customInstructions,
-					reserveTokens: branchSummarySettings.reserveTokens,
-					metadata: this.agent.metadataForProvider(model.provider),
-					convertToLlm: messages => this.#summaryConvertToLlm(messages),
-					telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
-				});
+				const releaseModelDispatch = this.#beginProviderDispatch(model);
+				let result: BranchSummaryResult;
+				try {
+					result = await this.#withMaintenanceProviderLease(() =>
+						generateBranchSummary(entriesToSummarize, {
+							...this.#maintenanceProviderTransport(),
+							...(onProviderDispatch ? { onProviderDispatch } : {}),
+							authCredentialType: this.#modelRegistry.getSessionCredentialType(
+								model.provider,
+								this.credentialSessionId,
+							),
+							model,
+							apiKey,
+							signal: summarySignal,
+							customInstructions: options.customInstructions,
+							reserveTokens: branchSummarySettings.reserveTokens,
+							metadata: this.agent.metadataForProvider(model.provider),
+							convertToLlm: messages => this.#summaryConvertToLlm(messages),
+							telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
+						}),
+					);
+				} finally {
+					releaseModelDispatch?.();
+				}
 				this.#branchSummaryAbortController = undefined;
 				if (result.aborted) {
 					return { cancelled: true, aborted: true };

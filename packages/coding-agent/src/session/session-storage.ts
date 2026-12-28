@@ -4225,6 +4225,8 @@ class MemoryStagedStreamingWriter implements StagedStreamingWriter {
 
 class MemorySessionStorageWriter implements SessionStorageBufferedWriter {
 	#storage: MemorySessionStorage;
+	#lastWriteBaseStat: SessionStorageStat | undefined;
+	#lastWriteStat: SessionStorageStat | undefined;
 	#path: string;
 	#closeState: SessionStorageWriterCloseState = "open";
 	#closeError: Error | undefined;
@@ -4304,10 +4306,23 @@ class MemorySessionStorageWriter implements SessionStorageBufferedWriter {
 
 	// Memory storage retains this view, so expose only visible bytes, never capacity.
 	// Appends write after each published prefix; growth switches backing buffers.
-	#writeCurrent(bytesWritten: number): void {
+	#writeCurrent(bytesWritten: number, length = this.#length): void {
 		this.#writeCalls++;
-		this.#storage.writeBytesOwnedSync(this.#path, this.#bytes.subarray(0, this.#length));
+		this.#lastWriteStat = undefined;
+		this.#lastWriteBaseStat = undefined;
+		this.#storage.writeBytesOwnedSync(this.#path, this.#bytes.subarray(0, length), (base, written) => {
+			this.#lastWriteBaseStat = base;
+			this.#lastWriteStat = written;
+		});
 		this.#bytesWritten += bytesWritten;
+	}
+
+	lastWriteBaseStat(): SessionStorageStat | undefined {
+		return this.#lastWriteBaseStat;
+	}
+
+	lastWriteStat(): SessionStorageStat | undefined {
+		return this.#lastWriteStat;
 	}
 
 	#flushPending(): void {
@@ -4321,11 +4336,9 @@ class MemorySessionStorageWriter implements SessionStorageBufferedWriter {
 			this.#bytes = expanded;
 		}
 		this.#buffer.copy(this.#bytes, this.#length, 0, pendingBytes);
-		this.#writeCalls++;
-		this.#storage.writeBytesOwnedSync(this.#path, this.#bytes.subarray(0, nextLength));
+		this.#writeCurrent(pendingBytes, nextLength);
 		this.#length = nextLength;
 		this.#bufferedBytes = 0;
-		this.#bytesWritten += pendingBytes;
 	}
 
 	#appendBytes(bytes: Uint8Array): void {
@@ -4461,7 +4474,7 @@ class MemorySessionStorageWriter implements SessionStorageBufferedWriter {
 }
 
 export class MemorySessionStorage implements SessionStorage {
-	#files = new Map<string, { content: Buffer; mtimeMs: number; ino: bigint }>();
+	#files = new Map<string, { content: Buffer; mtimeMs: number; mtimeNs: bigint; ino: bigint }>();
 	#nextInode = 1n;
 	acquireExclusiveLockSync(
 		lockPath: string,
@@ -4469,9 +4482,11 @@ export class MemorySessionStorage implements SessionStorage {
 	): SessionStorageExclusiveLock | undefined {
 		if (this.#files.has(lockPath)) return undefined;
 		const ino = this.#nextInode++;
+		const mtimeMs = Date.now();
 		this.#files.set(lockPath, {
 			content: Buffer.from(`${process.pid}:${randomUUID()}\n`, "utf8"),
-			mtimeMs: Date.now(),
+			mtimeMs,
+			mtimeNs: BigInt(mtimeMs) * 1_000_000n,
 			ino,
 		});
 		let released = false;
@@ -4484,15 +4499,15 @@ export class MemorySessionStorage implements SessionStorage {
 		};
 	}
 
-	#statFor(entry: { content: Buffer; mtimeMs: number; ino: bigint }): SessionStorageStat {
+	#statFor(entry: { content: Buffer; mtimeMs: number; mtimeNs: bigint; ino: bigint }): SessionStorageStat {
 		return {
 			dev: 0n,
 			ino: entry.ino,
 			nlink: 1n,
 			size: entry.content.byteLength,
 			mtimeMs: entry.mtimeMs,
-			mtimeNs: BigInt(entry.mtimeMs) * 1_000_000n,
-			ctimeNs: BigInt(entry.mtimeMs) * 1_000_000n,
+			mtimeNs: entry.mtimeNs,
+			ctimeNs: entry.mtimeNs,
 			mtime: new Date(entry.mtimeMs),
 			isFile: true,
 		};
@@ -4506,22 +4521,24 @@ export class MemorySessionStorage implements SessionStorage {
 		return this.#files.has(path);
 	}
 
-	writeBytesOwnedSync(path: string, content: Buffer): void {
+	writeBytesOwnedSync(
+		path: string,
+		content: Buffer,
+		record?: (base: SessionStorageStat | undefined, written: SessionStorageStat) => void,
+	): void {
 		const existing = this.#files.get(path);
-		this.#files.set(path, {
-			content,
-			mtimeMs: Date.now(),
-			ino: existing?.ino ?? this.#nextInode++,
-		});
+		// A same-size write within one clock tick must still invalidate earlier receipts.
+		const mtimeMs = Date.now();
+		const clock = BigInt(mtimeMs) * 1_000_000n;
+		const mtimeNs = existing && existing.mtimeNs >= clock ? existing.mtimeNs + 1n : clock;
+		const written = { content, mtimeMs, mtimeNs, ino: existing?.ino ?? this.#nextInode++ };
+		this.#files.set(path, written);
+		// Issue both stats from the entries participating in this write, not a later lookup.
+		record?.(existing && this.#statFor(existing), this.#statFor(written));
 	}
 
 	writeTextSync(path: string, content: string): void {
-		const existing = this.#files.get(path);
-		this.#files.set(path, {
-			content: Buffer.from(content, "utf-8"),
-			mtimeMs: Date.now(),
-			ino: existing?.ino ?? this.#nextInode++,
-		});
+		this.writeBytesOwnedSync(path, Buffer.from(content, "utf-8"));
 	}
 
 	readTextSync(path: string): string {

@@ -809,6 +809,30 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		const ret = await runHarness(["retire", "--session", SID]);
 		expect((ret.json?.evidence as Record<string, unknown>).retired).toBe(true);
 	}, 60_000);
+	it("recover does not bootstrap an unlaunched session when a prior lease exists", async () => {
+		gitInit(workspace);
+		const started = await runHarness([
+			"start",
+			"--input",
+			JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
+		]);
+		expect(started.code).toBe(0);
+		expect((started.json?.state as Record<string, unknown>).lifecycle).toBe("started");
+		await acquireLease(root, SID, {
+			ownerId: "owner-dead",
+			pid: 2_147_483_646,
+			endpoint: { kind: "unix-socket", path: path.join(root, "dead.sock") },
+			eventsPath: sessionPaths(root, SID).events,
+			ttlMs: 30_000,
+		});
+
+		const recovered = await runHarness(["recover", "--session", SID]);
+		const evidence = (recovered.json?.evidence ?? {}) as Record<string, unknown>;
+		expect(evidence.bootstrappedOwner).toBeUndefined();
+		expect(evidence.restoredOwner).toBe(true);
+		expect((await resolveOwner(root, SID)).live).toBe(true);
+		expect((await readSessionState(root, SID))?.lifecycle).toBe("observing");
+	}, 60_000);
 	it("recover bootstraps a never-started owner even when the workspace is not a git repo (#421)", async () => {
 		// No gitInit: a bare workspace reports git delta `unknown`, so the vanish classifier
 		// returns `human-check` / `ownerRequired: false`. Bootstrap must not be gated on that.

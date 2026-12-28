@@ -523,6 +523,91 @@ describe("AgentSession managed fallback attempt transaction", () => {
 		return { agent, primary, fallback };
 	}
 
+	it("publishes the selected managed row's lookup generation even when both lookups race rotation", async () => {
+		const provider = "openai-codex";
+		const alias = "openai-codex-device";
+		const primary = getBundledModel(provider, "gpt-5.1-codex");
+		if (!primary) throw new Error("Expected bundled Codex model");
+		await authStorage.set(provider, [{ type: "api_key", key: "first-fixture-key" }]);
+		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		const source = `fixture:${tempDir.path()}`;
+		const { id, name, reasoning, input, cost, contextWindow, maxTokens } = primary;
+		registry.registerProvider(
+			alias,
+			{
+				baseUrl: primary.baseUrl,
+				api: primary.api,
+				oauth: {
+					name: "Fixture OAuth",
+					async login() {
+						throw new Error("Unexpected fixture login");
+					},
+				},
+				models: [{ id, name, reasoning, input, cost, contextWindow, maxTokens }],
+			},
+			source,
+		);
+		try {
+			// Make a new row eligible only after the canonical entry has exhausted its pool.
+			const mark = authStorage.markUsageLimitReached.bind(authStorage);
+			vi.spyOn(authStorage, "markUsageLimitReached").mockImplementationOnce(async (...args) => {
+				const result = await mark(...args);
+				authStorage.upsertCredential(provider, { type: "api_key", key: "next-fixture-key" });
+				return result;
+			});
+			const generation = () => authStorage.getProviderConfigurationGeneration(alias, registry.getAuthStorageOwner());
+			const lookups: Array<{ row: number | undefined; generation: number }> = [];
+			const lookup = registry.getApiKeyWithCredentialRowId.bind(registry);
+			vi.spyOn(registry, "getApiKeyWithCredentialRowId").mockImplementation(async (...args) => {
+				const before = generation();
+				const result = await lookup(...args);
+				lookups.push({ row: result.credentialRowId, generation: before });
+				authStorage.setRuntimeApiKey(provider, "transient-fixture-key");
+				authStorage.removeRuntimeApiKey(provider);
+				return result;
+			});
+			const requests: Array<{ provider: string; key?: string; row?: number; generation?: number }> = [];
+			const agent = new Agent({
+				initialState: { model: primary, systemPrompt: ["test"], tools: [], messages: [] },
+				getApiKey: name => registry.getApiKeyForProvider(name, session!.credentialSessionId),
+				streamFn: (model, context, options) => {
+					requests.push({
+						provider: model.provider,
+						key: options?.apiKey,
+						row: options?.credentialId,
+						generation: options?.credentialGeneration,
+					});
+					if (requests.length === 1) return failedStream(model);
+					return createMockModel({ responses: [{ content: ["accepted"] }] }).stream(model, context, options);
+				},
+			});
+			const settings = Settings.isolated({ "compaction.enabled": false, "retry.baseDelayMs": 1 });
+			settings.setModelRole("default", selector(primary));
+			session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings,
+				modelRegistry: registry,
+			});
+			session.setConfiguredModelChain(
+				"default",
+				[selector(primary), `${alias}/${primary.id}`, "openai/gpt-4o-mini"],
+				"test",
+			);
+			await session.prompt("rotate at fallback lookup");
+			await session.waitForIdle();
+			expect(lookups).toHaveLength(2);
+			expect(lookups[0]!.row).toBeDefined();
+			expect(lookups[1]!.row).toBe(lookups[0]!.row);
+			expect(lookups[1]!.generation).toBeGreaterThan(lookups[0]!.generation);
+			expect(generation()).toBeGreaterThan(lookups[1]!.generation);
+			expect(requests).toHaveLength(2);
+			expect(requests[1]).toEqual({ provider: alias, key: "next-fixture-key", ...lookups[1] });
+		} finally {
+			registry.clearSourceRegistrations(source);
+		}
+	});
+
 	it("keeps an authenticated local dispatch refusal terminal without advancing the configured chain", async () => {
 		const calls: string[] = [];
 		const { primary } = createSession(model => {
