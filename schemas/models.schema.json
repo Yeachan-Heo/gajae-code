@@ -341,6 +341,9 @@
 						],
 						"additionalProperties": false
 					},
+					"disableImplicitDiscovery": {
+						"type": "boolean"
+					},
 					"requestTransform": {
 						"type": "object",
 						"properties": {
