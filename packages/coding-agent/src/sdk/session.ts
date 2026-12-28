@@ -2521,9 +2521,7 @@ async function createRegisteredSession(
 					if (isCredentialPinBlocking(candidate.provider)) return undefined;
 					if (credentialSelector) {
 						logger.debug("Credential selector did not match model availability candidate", {
-							provider: candidate.provider,
-							model: candidate.id,
-							error: error instanceof Error ? error.message : String(error),
+							provider: sanitizeProviderForLog(candidate.provider),
 						});
 						return undefined;
 					}
@@ -2789,10 +2787,10 @@ async function createRegisteredSession(
 				await modelRegistry.getApiKeyForProvider(startupPinTarget.provider, credentialSessionId, undefined, {
 					applyAuthHeaders: false,
 				});
-			} catch (error) {
+			} catch {
+				// Lookup errors can contain the original account selector.
 				logger.debug("Pinned startup credential did not resolve before model discovery", {
-					provider: startupPinTarget.provider,
-					error: error instanceof Error ? error.message : String(error),
+					provider: sanitizeProviderForLog(startupPinTarget.provider),
 				});
 			}
 			await refreshMissingQualifiedModelProviders(

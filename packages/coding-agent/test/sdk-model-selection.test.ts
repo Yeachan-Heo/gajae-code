@@ -652,9 +652,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				explicitHead: true,
 			});
 			using _fetch = hookFetch(() => Promise.reject(new Error("offline")));
+			using debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
 			using failure = vi
 				.spyOn(registry, "getApiKeyForProvider")
-				.mockRejectedValueOnce(new Error("credential unavailable"));
+				.mockRejectedValueOnce(new Error("credential unavailable: sensitive-selector@example.test"));
 			const { session } = await createAgentSession({
 				...buildSessionOptions(undefined, manager),
 				...ownedDiscoverySessionOptions(fixture, fixture.selectedRowId),
@@ -665,6 +666,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			});
 			try {
 				expect(failure.mock.calls[0]?.[0]).toBe(fixture.provider);
+				expect(JSON.stringify(debug.mock.calls)).not.toContain("sensitive-selector@example.test");
 				expect(session.model?.id).toBe("runtime-model");
 			} finally {
 				await session.dispose();

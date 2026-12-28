@@ -643,7 +643,10 @@ The SDK's saved-chain discovery opt-in does not authorize this full reload. A ca
 can explicitly run `await registry.refresh("online")` or `online-if-uncached`.
 Once the setup lock is available, a complete reload of that same file generation
 can retire its marker. An offline refresh, a failed load or disposal alone cannot recover it.
-A new configuration file does not inherit the old marker.
+A new configuration file does not inherit the old marker. A writer predating this
+protocol left no durable publication evidence. After an interrupted upgrade, an
+unmarked file cannot distinguish a completed legacy setup from an interrupted one.
+Re-run provider setup or select the intended model explicitly before relying on fallback.
 Shared restores also detect offline and static catalog reloads. Checking a saved
 model's listing or credential does not attach that credential to shared catalog rows.
 
