@@ -430,8 +430,10 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			const snapshotModels = applyFinalCodexGpt56ContextCap(
 				mergeDynamicModels(mergeModelSources(staticModels, modelsDevModels), dynamicModels),
 			);
+			// A null order means the cache was unavailable, so no ordered publication
+			// attempted or rejected this result; keep the fetched catalog current.
 			if (refreshOrder !== null && (options.canPublishCache?.() ?? true)) {
-				writeModelCacheIfNewer(
+				const wroteCache = writeModelCacheIfNewer(
 					options.providerId,
 					refreshOrder,
 					now(),
@@ -444,6 +446,46 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 					options.discoveryUserAgent,
 					fetchedWithheldModelIds,
 				);
+				if (wroteCache === false) {
+					// A later-started refresh already published the provider's current
+					// evidence (success or failure). Reject this late response instead of
+					// returning it as a fresh fetch, and re-read the winner. Same-provenance
+					// evidence may be surfaced; foreign or unreadable rows fail closed
+					// rather than mixing discovery contexts.
+					const winner = readModelCache<TApi>(options.providerId, ttlMs, now, dbPath, options.discoveryUserAgent);
+					const winnerModelIds = winner === null ? null : new Set(winner.models.map(model => model.id));
+					const winnerDynamicIdsInModels =
+						winner !== null &&
+						(winner.dynamicModelIds === undefined ||
+							winner.dynamicModelIds.every(id => winnerModelIds?.has(id) === true));
+					const winnerMatchesCurrentContext =
+						winner !== null &&
+						cacheRowHasWithdrawalEvidence(winner) &&
+						winnerDynamicIdsInModels &&
+						(options.cacheDynamicModelProvenance === undefined
+							? winner.dynamicModelProvenance === undefined
+							: cacheRowMatchesBoundDynamicProvenance(winner, options.cacheDynamicModelProvenance));
+					const accepted =
+						winnerMatchesCurrentContext && winner?.staticFingerprint === staticFingerprint ? winner : null;
+					return {
+						models: applyFinalCodexGpt56ContextCap(
+							mergeDynamicModels(
+								mergeModelSources(staticModels, modelsDevModels),
+								normalizeModelList<TApi>(accepted?.models ?? []),
+							),
+						),
+						stale: true,
+						fetched: false,
+						cacheFresh: accepted?.fresh ?? false,
+						cacheAuthoritative: accepted?.authoritative ?? false,
+						dynamicModelIds: accepted?.authoritative ? accepted.dynamicModelIds : undefined,
+						withheldModelIds:
+							options.cacheDynamicModelProvenance !== undefined && accepted?.fresh
+								? accepted.withheldModelIds
+								: undefined,
+						fallbackSnapshotRejected: !accepted,
+					};
+				}
 			}
 		} else {
 			// Dynamic fetch failed or was not attempted — update cache with a non-authoritative snapshot so

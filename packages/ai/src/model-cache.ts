@@ -361,7 +361,7 @@ export function writeModelCache<TApi extends Api>(
  * Publish a refresh result only when no later-started refresh has already written.
  * The refresh order is allocated before the network await, so completion order
  * cannot let an older refresh replace a newer row.
- * Returns whether the row was written.
+ * False indicates a superseded refresh; null means the cache itself failed.
  */
 export function writeModelCacheIfNewer<TApi extends Api>(
 	providerId: string,
@@ -375,7 +375,7 @@ export function writeModelCacheIfNewer<TApi extends Api>(
 	dynamicModelProvenance?: string,
 	discoveryUserAgent?: string,
 	withheldModelIds?: readonly string[],
-): boolean {
+): boolean | null {
 	try {
 		return runOrderedCacheWrite(
 			getDb(dbPath),
@@ -413,7 +413,7 @@ export function writeModelCacheIfNewer<TApi extends Api>(
 			],
 		);
 	} catch {
-		return false;
+		return null;
 	}
 }
 
