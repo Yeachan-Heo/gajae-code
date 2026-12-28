@@ -1228,6 +1228,14 @@ export function acquireTargetLock(worktreePath: string): () => void {
 }
 
 const WORKTREE_OWNERSHIP_MARKER = "gjc-claim-ownership";
+const WORKTREE_DEPENDENCY_MARKER = "gjc-claim-dependencies";
+const CLAIM_DEPENDENCY_PATHS = ["node_modules"] as const;
+
+interface WorktreeDependencyMarkerV1 {
+	version: 1;
+	ownershipProof: string;
+	paths: readonly string[];
+}
 
 function worktreeAdminDir(
 	plan: GjcLaunchWorktreePlan,
@@ -1267,6 +1275,116 @@ function writeWorktreeOwnershipMarker(
 		flag: "wx",
 		mode: 0o600,
 	});
+}
+
+function isSafeRelativeWorktreePath(value: string): boolean {
+	if (value.length === 0 || value.length > 256 || value.includes("\0") || path.isAbsolute(value)) return false;
+	const segments = value.split(/[\\/]/u);
+	return segments.every(segment => segment.length > 0 && segment !== "." && segment !== "..");
+}
+
+function worktreeDependencyMarkerPath(
+	plan: GjcLaunchWorktreePlan,
+	policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY,
+): string | null {
+	const adminDir = worktreeAdminDir(plan, policy);
+	return adminDir ? path.join(adminDir, WORKTREE_DEPENDENCY_MARKER) : null;
+}
+
+/**
+ * Record dependency output this claim is about to create so a later interruption
+ * can distinguish claim-created ignored files from unrelated user work.
+ */
+export function recordClaimDependencyOutput(
+	plan: GjcLaunchWorktreePlan,
+	options?: { suppressGitFilters?: boolean },
+): void {
+	if (!plan.ownershipProof) return;
+	const policy = worktreeGitPolicy(options);
+	const markerPath = worktreeDependencyMarkerPath(plan, policy);
+	if (!markerPath) return;
+	const marker: WorktreeDependencyMarkerV1 = {
+		version: 1,
+		ownershipProof: plan.ownershipProof,
+		paths: [...CLAIM_DEPENDENCY_PATHS],
+	};
+	const tempPath = `${markerPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+	try {
+		fs.writeFileSync(tempPath, JSON.stringify(marker), { encoding: "utf8", flag: "wx", mode: 0o600 });
+		fs.renameSync(tempPath, markerPath);
+	} finally {
+		try {
+			fs.rmSync(tempPath, { force: true });
+		} catch {
+			// Best-effort cleanup of the publication temp file.
+		}
+	}
+}
+
+function readClaimDependencyMarker(
+	plan: GjcLaunchWorktreePlan,
+	policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY,
+): WorktreeDependencyMarkerV1 | null {
+	if (!plan.ownershipProof) return null;
+	const markerPath = worktreeDependencyMarkerPath(plan, policy);
+	if (!markerPath) return null;
+	try {
+		const stat = fs.lstatSync(markerPath);
+		if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096) return null;
+		const parsed: unknown = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+		const candidate = parsed as Record<string, unknown>;
+		const paths = candidate.paths;
+		if (
+			candidate.version !== 1 ||
+			candidate.ownershipProof !== plan.ownershipProof ||
+			!Array.isArray(paths) ||
+			paths.length === 0 ||
+			paths.length > 16 ||
+			!paths.every(value => typeof value === "string" && isSafeRelativeWorktreePath(value))
+		)
+			return null;
+		return { version: 1, ownershipProof: plan.ownershipProof, paths: paths as string[] };
+	} catch {
+		return null;
+	}
+}
+
+function removeClaimDependencyOutput(
+	plan: GjcLaunchWorktreePlan,
+	policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY,
+): boolean {
+	const marker = readClaimDependencyMarker(plan, policy);
+	if (!marker) return true;
+	const root = path.resolve(plan.worktreePath);
+	for (const relative of marker.paths) {
+		const target = path.resolve(root, relative);
+		const contained = path.relative(root, target);
+		if (!contained || contained.startsWith(`..${path.sep}`) || contained === ".." || path.isAbsolute(contained))
+			return false;
+		let stat: fs.Stats;
+		try {
+			stat = fs.lstatSync(target);
+		} catch (error) {
+			if (fileSystemErrorCode(error) === "ENOENT") continue;
+			return false;
+		}
+		try {
+			if (stat.isSymbolicLink()) fs.unlinkSync(target);
+			else fs.rmSync(target, { recursive: true, force: true });
+		} catch {
+			return false;
+		}
+	}
+	const markerPath = worktreeDependencyMarkerPath(plan, policy);
+	if (markerPath) {
+		try {
+			fs.rmSync(markerPath, { force: true });
+		} catch {
+			return false;
+		}
+	}
+	return true;
 }
 
 function readWorktreeOwnershipMarker(
@@ -2070,6 +2188,7 @@ export function reconcileInterruptedLaunchWorktree(
 			readWorktreeOwnershipSidecar(plan) !== plan.ownershipProof
 		)
 			return "foreign";
+		if (!removeClaimDependencyOutput(plan, policy)) return "retained";
 		if (worktreeHasUserChanges(plan, ownership, policy)) return "retained";
 		interruptedWorktreeCleanupHookForTest?.();
 		const removed = removeReconciledOwnedWorktree(plan, ownership, policy);

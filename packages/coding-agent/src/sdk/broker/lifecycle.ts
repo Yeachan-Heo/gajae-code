@@ -34,6 +34,8 @@ import {
 	ensureReusableNodeModulesCancellable,
 	type GjcLaunchWorktreePlan,
 	planLaunchWorktree,
+	reconcileInterruptedLaunchWorktree,
+	recordClaimDependencyOutput,
 	removeOwnedLaunchWorktree,
 	WorktreePreparationTimeoutError,
 } from "../../gjc-runtime/launch-worktree";
@@ -6482,6 +6484,7 @@ export async function prepareBrokerLaunchWorktree(
 		suppressGitFilters: true,
 	});
 	try {
+		if (receipt.created && !receipt.reused) recordClaimDependencyOutput(plan, { suppressGitFilters: true });
 		const dependencyDeadlineAt = Date.now() + DEFAULT_DEPENDENCY_PREPARATION_TIMEOUT_MS;
 		const depHook = ensureReusableNodeModulesForTest;
 		if (depHook) {
@@ -6494,7 +6497,16 @@ export async function prepareBrokerLaunchWorktree(
 			});
 		}
 	} catch (error) {
-		if (receipt.created && !receipt.reused) removeOwnedLaunchWorktree(plan, receipt, { suppressGitFilters: true });
+		if (receipt.created && !receipt.reused) {
+			reconcileInterruptedLaunchWorktree(
+				plan,
+				{
+					existedBefore: false,
+					branchExistedBefore: plan.branchName !== null && !receipt.createdBranch,
+				},
+				{ suppressGitFilters: true },
+			);
+		}
 		throw error;
 	}
 	return receipt;
