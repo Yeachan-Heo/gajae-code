@@ -461,6 +461,25 @@ describe("anchored conversation during normal CLI interaction", () => {
 				const buffer = term.getScrollBuffer().map(row => row.trimEnd());
 				expect(buffer.join("")).toBe(["prior-shell", ...text, "editor", "border"].join(""));
 				expect(buffer.slice(-3)).toEqual([expect.stringMatching(/\S/), "editor", "border"]);
+				if (size === 14) {
+					// Only the mask between the archive and row 30 can be empty.
+					const maskRows = buffer.length - text.length - 3;
+					expect(buffer).toEqual([
+						"prior-shell",
+						...text.slice(0, 30),
+						...Array(maskRows).fill(""),
+						...text.slice(30),
+						"editor",
+						"border",
+					]);
+				} else if (size === 28) {
+					const tail = text
+						.slice(36)
+						.flatMap(line =>
+							term.columns === 20 && line.length > 20 ? [line.slice(0, 20), line.slice(20)] : [line],
+						);
+					expect(buffer.slice(-tail.length - 2)).toEqual([...tail, "editor", "border"]);
+				}
 			};
 			try {
 				term.write("prior-shell\r\n");
