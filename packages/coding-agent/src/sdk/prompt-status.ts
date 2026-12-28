@@ -44,6 +44,8 @@ export interface TurnPromptImageInput {
 export type TurnPromptInput = {
 	text: string;
 	clientRef?: string;
+	/** Exact active SDK turn (`commandId:turnId`) or null to require an idle host. */
+	expectedSdkRunToken?: string | null;
 } & (
 	| { images?: TurnPromptImageInput[]; stagedImages?: never }
 	| { images?: never; stagedImages: Array<{ id: string }> }
