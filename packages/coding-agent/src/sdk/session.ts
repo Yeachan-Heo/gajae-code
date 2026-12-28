@@ -3006,16 +3006,35 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const recovery = await resolveMissingSessionModelRecovery({ ...options, modelRegistry: snapshotRegistry });
 			return { recovery, commitGeneration: snapshotGeneration ?? fallbackGeneration };
 		};
-		// If session has data, restore its configured default chain rather than the
-		// scalar runtime model, which may be a stale fallback from the prior run.
-		if (!hasExplicitModel && !model && hasExistingSession && defaultModelEntries.length > 0) {
-			await logger.time("restoreSessionModel", async () => {
-				// Capture the catalog generation before awaiting resolution: a provider-setup commit queued
-				// while the lookup is suspended must not be stamped onto a model resolved from the old snapshot.
-				const restoredDefaultCommitGeneration = modelRegistry.savedModelCommitGeneration;
-				const restoredDefaultResolution = await resolveModelChainWithAuth(
+		const chainProviders = (selectors: readonly string[], ...providers: string[]): string[] => {
+			const result = new Set(providers);
+			for (const selector of restoreDiscoverySelectors(selectors)) {
+				const provider = parseModelString(selector)?.provider;
+				if (provider) result.add(provider);
+			}
+			return [...result];
+		};
+		const savedProviders = sharedRestore ? chainProviders(defaultModelEntries) : [];
+		const resolveSavedDefault = async (initialAllowed?: Model<Api>[]) => {
+			for (;;) {
+				// The first available entry cannot tell us which earlier providers are still listing.
+				const current = sharedRestore
+					? await modelRegistry.waitForSavedModelListings(...savedProviders)
+					: undefined;
+				if (current && !current()) continue;
+				const generation = modelRegistry.savedModelCommitGeneration;
+				let allowed = interruptedMaterialization ? initialAllowed : undefined;
+				if (interruptedMaterialization && !allowed) {
+					allowed = await resolveAllowedModels(
+						modelRegistry,
+						settings,
+						modelMatchPreferences,
+						credentialSessionId,
+					);
+				}
+				const resolution = await resolveModelChainWithAuth(
 					savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
-					interruptedMaterialization ? allowedModelChainRegistry(modelRegistry, allowedModels) : modelRegistry,
+					allowed ? allowedModelChainRegistry(modelRegistry, allowed) : modelRegistry,
 					settings,
 					credentialSessionId,
 					{
@@ -3026,6 +3045,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
 					},
 				);
+				if (!current || current()) return { resolution, generation };
+			}
+		};
+		// If session has data, restore its configured default chain rather than the
+		// scalar runtime model, which may be a stale fallback from the prior run.
+		if (!hasExplicitModel && !model && hasExistingSession && defaultModelEntries.length > 0) {
+			await logger.time("restoreSessionModel", async () => {
+				const { resolution: restoredDefaultResolution, generation: restoredDefaultCommitGeneration } =
+					await resolveSavedDefault(sharedRestore ? undefined : allowedModels);
 				markUnavailableSavedSelectors(restoredDefaultResolution.skips);
 				if (savedHeadPinBlocked()) {
 					restoredDefaultResolution.model = undefined;
@@ -5788,14 +5816,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const selectedIndex = restoredSavedSelector ? defaultModelEntries.indexOf(restoredSavedSelector) : -1;
 			return defaultModelEntries.slice(selectedIndex >= 0 ? selectedIndex + 1 : 0);
 		};
-		const waitForChainListings = (primary: string) => {
-			const providers: string[] = [];
-			for (const selector of restoreDiscoverySelectors(savedChainSuccessors())) {
-				const provider = parseModelString(selector)?.provider;
-				if (provider) providers.push(provider);
-			}
-			return modelRegistry.waitForSavedModelListings(primary, ...providers);
-		};
 
 		// Process provider registrations queued during extension loading.
 		// This must happen before the runner is created so that models registered by
@@ -5805,9 +5825,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (!trustedPromptOnly) {
 			// Syncing extension registrations advances the catalog generation. Do not discard
 			// a shared provider's in-flight post-commit listing before restore can observe it.
-			if (sharedRestore && model && savedModelCommitChanged()) {
+			if (sharedRestore) {
+				const providers = modelFromSavedChain && model ? [...savedProviders, model.provider] : savedProviders;
 				for (;;) {
-					const current = await waitForChainListings(model.provider);
+					const current = await modelRegistry.waitForSavedModelListings(...providers);
 					if (current()) break;
 				}
 			}
@@ -5828,26 +5849,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (savedDefaultWasUnresolved && defaultModelEntries.length > 0) {
 			// Rows another context published while extensions loaded are unverified here.
 			if (revalidateOnLateRestore) await beginSavedModelRestore(restoreDiscoverySelectors(defaultModelEntries));
-			const lateRestoreCommitGeneration = modelRegistry.savedModelCommitGeneration;
-			const lateAllowedModels = interruptedMaterialization
-				? await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences, credentialSessionId)
-				: undefined;
-			const restoredAfterExtensionsRegistry = lateAllowedModels
-				? allowedModelChainRegistry(modelRegistry, lateAllowedModels)
-				: modelRegistry;
-			const restoredAfterExtensions = await resolveModelChainWithAuth(
-				savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
-				restoredAfterExtensionsRegistry,
-				settings,
-				credentialSessionId,
-				{
-					managedFallback: defaultModelEntries.length > 1,
-					canonicalSessionId: providerSessionId,
-					isCredentialUnavailable: isCredentialPinBlocking,
-					...(interruptedMaterialization ? { chatRoleFilter: "chat" as const } : {}),
-					...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
-				},
-			);
+			const { resolution: restoredAfterExtensions, generation: lateRestoreCommitGeneration } =
+				await resolveSavedDefault();
 			markUnavailableSavedSelectors(restoredAfterExtensions.skips);
 			if (savedHeadPinBlocked()) {
 				restoredAfterExtensions.model = undefined;
@@ -7112,6 +7115,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const findValidSavedSuccessor = async (
 			successors: readonly string[],
 			api: Api,
+			captureListings: () => void,
 		): Promise<{ model: Model<Api>; selector: string } | undefined> => {
 			let remaining = successors;
 			const refreshedProviders = new Set<string>();
@@ -7139,6 +7143,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					refreshedProviders.add(current.provider);
 					await modelRegistry.refreshProvider(current.provider, "online", credentialSessionId);
 					if (commitSinceSelection()) return undefined;
+					// Our own refresh changed the snapshot; reconsider skipped entries under the new one.
+					captureListings();
+					remaining = successors;
 					continue;
 				}
 				if (!isAuthenticatedOrKeyless(await modelRegistry.getApiKey(current, credentialSessionId))) {
@@ -7166,7 +7173,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				await prepareSavedModelRebind([`${provider}/${id}`], true);
 				// Shared restores never reserve the catalog. Fence before even looking up a missing
 				// row, and retry the entire lookup if another listing starts during verification.
-				const chainCurrent = sharedRestore ? await waitForChainListings(provider) : undefined;
+				const successors = savedChainSuccessors();
+				const providers = chainProviders(successors, provider);
+				let chainCurrent = sharedRestore ? await modelRegistry.waitForSavedModelListings(...providers) : undefined;
 				if (chainCurrent && (!chainCurrent() || commitSinceSelection())) {
 					selectionInterrupted = true;
 					continue;
@@ -7229,7 +7238,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (commitSinceSelection()) continue;
 				// A saved-chain successor is admissible only when the selected saved model was actually removed.
 				if (!rebound && selectedModelRemoved && !selectedModelApiChanged && modelFromSavedChain) {
-					const successors = savedChainSuccessors();
 					if (successors.length > 0) {
 						const removalGeneration = modelRegistry.savedModelCommitGeneration;
 						await prepareSavedModelRebind(restoreDiscoverySelectors(successors), true);
@@ -7240,7 +7248,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								selectionInterrupted = true;
 								continue;
 							}
-							replacement = await findValidSavedSuccessor(successors, api);
+							// Snapshot synchronously: external listings may depend on releasing this reservation.
+							const captureListings = () => {
+								chainCurrent = modelRegistry.captureSavedModelListings(...providers);
+							};
+							if (savedModelProviderMutationAllowed) captureListings();
+							replacement = await findValidSavedSuccessor(successors, api, captureListings);
 						} finally {
 							if (savedModelProviderMutationAllowed) endSavedModelRestore();
 						}
@@ -7258,6 +7271,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					}
 				}
 				if (chainCurrent && !chainCurrent()) {
+					if (savedModelProviderMutationAllowed) await modelRegistry.waitForSavedModelListings(...providers);
 					selectionInterrupted = true;
 					continue;
 				}
@@ -7285,26 +7299,30 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// Ordinary listings do not advance the commit generation. Wait outside the restore
 				// reservation and retain the original chain position until both fences are stable.
 				if (selectedModelRemoved) {
-					for (;;) {
-						const listingsCurrent = await modelRegistry.waitForSavedModelListings(provider, rebound.provider);
-						if (commitSinceSelection()) continue admission;
-						const verified =
-							(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId)) &&
-							(await isSelectedModelRemoved());
-						if (sharedRestore) await modelRegistry.waitForSavedModelCommit();
-						if (commitSinceSelection()) continue admission;
-						if (!listingsCurrent()) continue;
-						if (!verified || !modelRegistry.find(rebound.provider, rebound.id, credentialSessionId)) {
-							selectionInterrupted = true;
-							continue admission;
-						}
-						break;
+					const listingsCurrent = await modelRegistry.waitForSavedModelListings(...providers, rebound.provider);
+					if (commitSinceSelection()) continue admission;
+					const verified =
+						listingsCurrent() &&
+						chainCurrent?.() &&
+						(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId)) &&
+						(await isSelectedModelRemoved());
+					if (sharedRestore) await modelRegistry.waitForSavedModelCommit();
+					if (commitSinceSelection()) continue admission;
+					if (!listingsCurrent()) {
+						await modelRegistry.waitForSavedModelListings(...providers, rebound.provider);
+						selectionInterrupted = true;
+						continue admission;
+					}
+					if (!verified || !modelRegistry.find(rebound.provider, rebound.id, credentialSessionId)) {
+						selectionInterrupted = true;
+						continue admission;
 					}
 				} else if (chainCurrent) {
 					await modelRegistry.waitForSavedModelCommit();
 				}
 				// A skipped earlier candidate may have returned during prompt construction or verification.
 				if (chainCurrent && !chainCurrent()) {
+					if (savedModelProviderMutationAllowed) await modelRegistry.waitForSavedModelListings(...providers);
 					selectionInterrupted = true;
 					continue;
 				}

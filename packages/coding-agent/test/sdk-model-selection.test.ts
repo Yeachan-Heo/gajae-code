@@ -3100,8 +3100,20 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				}
 			});
 
-		for (const state of ["current", "withdrawn", "returned during verification"] as const)
-			test(`shared restore fences a cross-provider successor: ${state}`, async () => {
+		for (const state of [
+			"current",
+			"withdrawn",
+			"returned during verification",
+			"current before startup",
+			"withdrawn before startup",
+			"returned during first selection",
+			"opt-in returned during verification",
+		] as const) {
+			const optIn = state === "opt-in returned during verification";
+			const beforeStartup = state.endsWith("before startup");
+			const initialSelection = beforeStartup || state === "returned during first selection";
+			const withdrawn = state.startsWith("withdrawn");
+			test(`${optIn ? "opt-in" : "shared"} restore fences a cross-provider successor: ${state}`, async () => {
 				const primary = "fixture-commit-a";
 				const successor = "fixture-commit-b";
 				const last = "fixture-commit-c";
@@ -3117,9 +3129,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					if (host === NEW && holding) {
 						entered.resolve();
 						await release.promise;
-						return Response.json({ data: [{ id: state === "withdrawn" ? "other-model" : commitModel }] });
+						return Response.json({ data: [{ id: withdrawn ? "other-model" : commitModel }] });
 					}
-					return Response.json({ data: [{ id: commitModel }] });
+					return Response.json({ data: [{ id: optIn && host === NEW ? "other-model" : commitModel }] });
 				});
 				for (const provider of [primary, successor, last])
 					await modelRegistry.refreshProvider(provider, "online", commitScope);
@@ -3141,27 +3153,53 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					.spyOn(modelRegistry, "hasCurrentModelEvidence")
 					.mockImplementation(async (model, scope) => {
 						const verified = await evidence(model, scope);
-						if (state === "returned during verification" && model.provider === last && ++checks === 2)
+						if (state.endsWith("returned during verification") && model.provider === last && ++checks === 2)
 							startListing();
 						return verified;
 					});
-				const startup = createAgentSession({
-					...sharedRegistrySessionOptions(
-						commitSession(`${primary}/${commitModel}`, `${successor}/${commitModel}`, `${last}/${commitModel}`),
-					),
-					extensions: [
-						async () => {
-							await queueCommit({ [successor]: NEW, [last]: kept });
-							// Leave an apparently verified row behind while its replacement listing withdraws it.
-							if (state === "withdrawn") {
-								await modelRegistry.refreshProvider(successor, "online", commitScope);
-							}
-							if (state !== "returned during verification") startListing();
-						},
-					],
+				const commit = () => queueCommit({ [successor]: NEW, [last]: kept });
+				const manager = commitSession(
+					`${primary}/${commitModel}`,
+					`${successor}/${commitModel}`,
+					`${last}/${commitModel}`,
+				);
+				if (initialSelection) await commit();
+				const getKey = modelRegistry.getApiKey.bind(modelRegistry);
+				using _key = vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (...args) => {
+					const key = await getKey(...args);
+					if (state === "returned during first selection" && args[0].provider === last && !holding) {
+						startListing();
+					}
+					return key;
 				});
 				const timeout = Promise.withResolvers<never>();
 				const timer = setTimeout(() => timeout.reject(new Error("Timed out waiting for successor listing")), 3000);
+				if (beforeStartup) {
+					startListing();
+					try {
+						await Promise.race([entered.promise, timeout.promise]);
+					} catch (error) {
+						release.resolve();
+						clearTimeout(timer);
+						throw error;
+					}
+				}
+				let extensionLoaded = false;
+				const startup = createAgentSession({
+					...(optIn ? commitSessionOptions(manager) : sharedRegistrySessionOptions(manager)),
+					extensions: [
+						async () => {
+							extensionLoaded = true;
+							if (initialSelection) return;
+							await commit();
+							// Leave an apparently verified row behind while its replacement listing withdraws it.
+							if (state === "withdrawn" || optIn) {
+								await modelRegistry.refreshProvider(successor, "online", commitScope);
+							}
+							if (!state.endsWith("returned during verification")) startListing();
+						},
+					],
+				});
 				try {
 					const first = await Promise.race([
 						Promise.all([entered.promise, waiting.promise]).then(() => "waiting"),
@@ -3169,16 +3207,21 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						timeout.promise,
 					]);
 					expect(first).toBe("waiting");
+					expect(extensionLoaded).toBe(!initialSelection);
 					if (state === "withdrawn") {
 						expect(modelRegistry.find(successor, commitModel, commitScope)?.baseUrl).toContain(NEW);
 					}
 					release.resolve();
 					const [{ session }] = await Promise.race([Promise.all([startup, listing]), timeout.promise]);
-					expect(session.model?.provider).toBe(state === "withdrawn" ? last : successor);
+					expect(extensionLoaded).toBe(true);
+					expect(session.model?.provider).toBe(withdrawn ? last : successor);
 					expect(session.model?.id).toBe(commitModel);
-					expect(session.model?.baseUrl).toContain(state === "withdrawn" ? kept : NEW);
-					expect(refresh).toHaveBeenCalledTimes(state === "withdrawn" ? 2 : 1);
-					expect(reserve).not.toHaveBeenCalled();
+					expect(session.model?.baseUrl).toContain(withdrawn ? kept : NEW);
+					if (optIn) expect(reserve).toHaveBeenCalled();
+					else {
+						expect(refresh).toHaveBeenCalledTimes(state === "withdrawn" ? 2 : 1);
+						expect(reserve).not.toHaveBeenCalled();
+					}
 				} finally {
 					release.resolve();
 					const cleanup = Promise.all([
@@ -3191,6 +3234,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					await Promise.race([cleanup, timeout.promise]).finally(() => clearTimeout(timer));
 				}
 			});
+		}
 
 		for (const state of ["missing", "retained"] as const)
 			test(`shared restore fences a pending listing for a ${state} primary`, async () => {

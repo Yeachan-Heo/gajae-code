@@ -4269,8 +4269,7 @@ export class ModelRegistry {
 	}
 
 	/** @internal Outside restore reservations, fence the primary and any successor through synchronous admission. */
-	async waitForSavedModelListings(primary: string, ...successors: string[]): Promise<() => boolean> {
-		const providers = [...new Set([primary, ...successors])];
+	async waitForSavedModelListings(...providers: string[]): Promise<() => boolean> {
 		for (;;) {
 			if (this.#disposed) throw new Error("Model registry is disposed");
 			let pending = this.#pendingFullListing;
@@ -4282,13 +4281,21 @@ export class ModelRegistry {
 				await this.#untilDisposed(pending);
 				continue;
 			}
-			const fullGeneration = this.#fullListingGeneration;
-			const generations = providers.map(provider => this.#providerRefreshGenerations.get(provider));
-			return () =>
-				!this.#disposed &&
-				this.#fullListingGeneration === fullGeneration &&
-				providers.every((provider, index) => this.#providerRefreshGenerations.get(provider) === generations[index]);
+			return this.captureSavedModelListings(...providers);
 		}
+	}
+
+	/** @internal Snapshot before releasing a restore reservation; queued work may depend on that release. */
+	captureSavedModelListings(...providers: string[]): () => boolean {
+		const fullGeneration = this.#fullListingGeneration;
+		const generations = providers.map(provider => this.#providerRefreshGenerations.get(provider));
+		const pending =
+			this.#pendingFullListing || providers.some(provider => this.#pendingProviderRefreshes.has(provider));
+		return () =>
+			!pending &&
+			!this.#disposed &&
+			this.#fullListingGeneration === fullGeneration &&
+			providers.every((provider, index) => this.#providerRefreshGenerations.get(provider) === generations[index]);
 	}
 
 	async refreshProvider(
