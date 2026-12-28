@@ -341,6 +341,87 @@ test("managed deletion removes derived spill sidecars without touching unrelated
 	expect(await fs.readFile(unrelated, "utf8")).toBe("keep");
 });
 
+test("explicit absent-path deletion still removes stale artifacts and sidecars without touching unrelated siblings", async () => {
+	const { file, sessionId } = await transcript();
+	const artifactsDir = file.slice(0, -6);
+	const sidecar = `${file}.spill.capture-stale`;
+	const unrelated = `${file}.unrelated.keep`;
+	await fs.mkdir(artifactsDir, { recursive: true });
+	await Promise.all([
+		fs.writeFile(path.join(artifactsDir, "stale.txt"), "stale"),
+		fs.writeFile(sidecar, "stale sidecar"),
+		fs.writeFile(unrelated, "keep"),
+	]);
+	await fs.rm(file);
+	await deleteEmbeddedSession(file, { expectedSessionId: sessionId, owner: { surface: "app" } });
+	const exists = (target: string) =>
+		fs.stat(target).then(
+			() => true,
+			() => false,
+		);
+	expect(await exists(file)).toBe(false);
+	expect(await exists(artifactsDir)).toBe(false);
+	expect(await exists(sidecar)).toBe(false);
+	expect(await fs.readFile(unrelated, "utf8")).toBe("keep");
+});
+
+test("explicit absent-path deletion preserves a transcript republished after the absence check", async () => {
+	const { file, sessionId } = await transcript();
+	const artifactsDir = file.slice(0, -6);
+	const replacement = `${JSON.stringify({ type: "session", id: "republished-session", cwd: "/republished" })}\n`;
+	await fs.rm(file);
+	const originalExists = FileSessionStorage.prototype.exists;
+	const spy = vi.spyOn(FileSessionStorage.prototype, "exists").mockImplementation(async target => {
+		const present = await originalExists(target);
+		if (target !== file || present) return present;
+		// A concurrent opener publishes a fresh transcript and its derived files
+		// after deletion observed the path absent, before cleanup runs.
+		await Bun.write(file, replacement);
+		await fs.mkdir(artifactsDir, { recursive: true });
+		await fs.writeFile(path.join(artifactsDir, "republished.txt"), "republished artifact");
+		await fs.writeFile(`${file}.spill.capture-republished`, "republished sidecar");
+		return false;
+	});
+	try {
+		await deleteEmbeddedSession(file, { expectedSessionId: sessionId, owner: { surface: "app" } });
+	} finally {
+		spy.mockRestore();
+	}
+	expect(await Bun.file(file).text()).toBe(replacement);
+	expect(await Bun.file(path.join(artifactsDir, "republished.txt")).text()).toBe("republished artifact");
+	expect(await Bun.file(`${file}.spill.capture-republished`).text()).toBe("republished sidecar");
+});
+
+test("explicit absent-path deletion preserves a transcript republished after a failed header check", async () => {
+	const { file, sessionId } = await transcript();
+	const artifactsDir = file.slice(0, -6);
+	const replacement = `${JSON.stringify({ type: "session", id: "republished-session", cwd: "/republished" })}\n`;
+	const originalExists = FileSessionStorage.prototype.exists;
+	let checks = 0;
+	const spy = vi.spyOn(FileSessionStorage.prototype, "exists").mockImplementation(async target => {
+		const present = await originalExists(target);
+		if (target !== file) return present;
+		if (checks++ === 0) {
+			// The transcript disappears before its header can be read.
+			await fs.rm(file, { force: true });
+			return present;
+		}
+		await Bun.write(file, replacement);
+		await fs.mkdir(artifactsDir, { recursive: true });
+		await fs.writeFile(path.join(artifactsDir, "republished.txt"), "republished artifact");
+		await fs.writeFile(`${file}.spill.capture-republished`, "republished sidecar");
+		return false;
+	});
+	try {
+		await deleteEmbeddedSession(file, { expectedSessionId: sessionId, owner: { surface: "app" } });
+	} finally {
+		spy.mockRestore();
+	}
+	expect(await Bun.file(file).text()).toBe(replacement);
+	expect(await Bun.file(path.join(artifactsDir, "republished.txt")).text()).toBe("republished artifact");
+	expect(await Bun.file(`${file}.spill.capture-republished`).text()).toBe("republished sidecar");
+});
+
 test("absent-path artifact cleanup and managed fresh publication serialize on the canonical path lock", async () => {
 	const { agentDir, cwd, file } = await transcript();
 	const artifactsDir = file.slice(0, -6);

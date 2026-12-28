@@ -3551,6 +3551,8 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 	/**
 	 * Delete a session and sibling artifacts in an operator-selected explicit directory.
 	 * Default managed roots use deleteSessionVerified and never call this path.
+	 * This unlinks the pathname unconditionally; callers that only observed an absent
+	 * path must use deleteSessionArtifacts so a republished transcript is preserved.
 	 */
 	async deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
 		try {

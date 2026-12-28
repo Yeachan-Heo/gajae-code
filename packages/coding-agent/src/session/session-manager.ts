@@ -29636,7 +29636,9 @@ export class SessionManager {
 			return;
 		}
 		if (!(await storage.exists(sessionPath))) {
-			await storage.deleteSessionWithArtifacts(sessionPath);
+			// A concurrent opener may republish a transcript at the absent pathname;
+			// derived cleanup rechecks absence under the canonical path lock and never unlinks.
+			await storage.deleteSessionArtifacts(sessionPath);
 			return;
 		}
 		const header = inspectTranscriptHeaderBounded(sessionPath, storage, BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES, {
@@ -29644,7 +29646,7 @@ export class SessionManager {
 		});
 		if (!header.ok) {
 			if (!(await storage.exists(sessionPath))) {
-				await storage.deleteSessionWithArtifacts(sessionPath);
+				await storage.deleteSessionArtifacts(sessionPath);
 				return;
 			}
 			throw new SessionDeleteVerificationError("header", "Transcript header is missing or unreadable");
