@@ -1,5 +1,5 @@
-import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -237,6 +237,90 @@ describe("model cache migrations", () => {
 		// A fresh v7 refresh recovers the cache.
 		const recoveryOrder = beginModelCacheRefresh(dbPath);
 		expect(recoveryOrder).not.toBeNull();
+		expect(
+			writeModelCacheIfNewer(
+				"ollama-cloud",
+				recoveryOrder!,
+				3000,
+				[createModel("recovered-v7", "Recovered V7")],
+				true,
+				"static-v7",
+				dbPath,
+			),
+		).toBe(true);
+		expect(readModelCache("ollama-cloud", TTL_MS, () => 3000, dbPath)?.models.map(model => model.id)).toEqual([
+			"recovered-v7",
+		]);
+	});
+
+	it("fences a pending v7 refresh after a late v6 replacement resets the row order", () => {
+		const legacyDb = new Database(dbPath, { create: true });
+		legacyDb.run(`
+			CREATE TABLE model_cache (
+				provider_id TEXT PRIMARY KEY,
+				version INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				authoritative INTEGER NOT NULL DEFAULT 0,
+				static_fingerprint TEXT NOT NULL DEFAULT '',
+				dynamic_model_ids TEXT,
+				dynamic_model_provenance TEXT,
+				discovery_user_agent TEXT,
+				models TEXT NOT NULL
+			)
+		`);
+		legacyDb.run(
+			`INSERT INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, models)
+			 VALUES (?, ?, ?, ?, ?, ?)`,
+			["ollama-cloud", 6, 1000, 1, "static-v6", JSON.stringify([createModel("legacy-v6", "Legacy V6")])],
+		);
+		legacyDb.close();
+
+		expect(readModelCache("ollama-cloud", TTL_MS, () => 2000, dbPath)?.models.map(model => model.id)).toEqual([
+			"legacy-v6",
+		]);
+		const pendingOrder = beginModelCacheRefresh(dbPath);
+		expect(pendingOrder).toBe(1);
+
+		// A v6 process replaces the row while the order-1 refresh is still in flight.
+		const v6Writer = new Database(dbPath);
+		try {
+			v6Writer.run(
+				`INSERT OR REPLACE INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, dynamic_model_ids, dynamic_model_provenance, discovery_user_agent, models)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				[
+					"ollama-cloud",
+					6,
+					1500,
+					1,
+					"static-v6",
+					null,
+					null,
+					null,
+					JSON.stringify([createModel("late-v6", "Late V6")]),
+				],
+			);
+		} finally {
+			v6Writer.close();
+		}
+		expect(readModelCache("ollama-cloud", TTL_MS, () => 2000, dbPath)).toBeNull();
+
+		// The older order-1 refresh must not republish over the later v6 write.
+		expect(
+			writeModelCacheIfNewer(
+				"ollama-cloud",
+				pendingOrder!,
+				2000,
+				[createModel("pending-v7", "Pending V7")],
+				true,
+				"static-v7",
+				dbPath,
+			),
+		).toBe(false);
+		expect(readModelCache("ollama-cloud", TTL_MS, () => 2000, dbPath)).toBeNull();
+
+		// A refresh started after the v6 write is still allowed to recover the cache.
+		const recoveryOrder = beginModelCacheRefresh(dbPath);
+		expect(recoveryOrder).toBe(2);
 		expect(
 			writeModelCacheIfNewer(
 				"ollama-cloud",
@@ -590,6 +674,53 @@ describe("model cache migrations", () => {
 		const second = beginModelCacheRefresh(dbPath);
 		expect(second).not.toBeNull();
 		expect(second!).toBeGreaterThan(first!);
+	});
+
+	it("keeps an out-of-order unconditional cache write from replacing a newer row", () => {
+		const now = 1_700_000_000_000;
+		// Open and migrate the shared cache before intercepting publication.
+		expect(readModelCache("ollama-cloud", TTL_MS, () => now, dbPath)).toBeNull();
+
+		let interleaved = false;
+		const originalRun = Database.prototype.run;
+		const runSpy = vi.spyOn(Database.prototype, "run").mockImplementation(function (
+			this: Database,
+			query: string,
+			...bindings: SQLQueryBindings[][]
+		) {
+			if (!interleaved && query.includes("INSERT INTO model_cache")) {
+				interleaved = true;
+				// Caller B allocates a higher order and publishes before caller A's interrupted write.
+				writeModelCache(
+					"ollama-cloud",
+					now,
+					[createModel("interleaved-winner", "Interleaved Winner")],
+					true,
+					"static-winner",
+					dbPath,
+				);
+			}
+			return originalRun.call(this, query, ...bindings);
+		});
+		try {
+			writeModelCache(
+				"ollama-cloud",
+				now,
+				[createModel("interleaved-stale", "Interleaved Stale")],
+				true,
+				"static-stale",
+				dbPath,
+			);
+		} finally {
+			runSpy.mockRestore();
+		}
+
+		expect(interleaved).toBe(true);
+		expect(readModelCache<"openai-completions">("ollama-cloud", TTL_MS, () => now, dbPath)).toMatchObject({
+			authoritative: true,
+			staticFingerprint: "static-winner",
+			models: [expect.objectContaining({ id: "interleaved-winner" })],
+		});
 	});
 
 	it("rejects an older refresh after a newer refresh has written", () => {
