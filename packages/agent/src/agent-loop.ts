@@ -6161,6 +6161,14 @@ async function streamAssistantResponse(
 	// transaction hands them a private copy of any reusable shell at delivery.
 	const canReuseProvisionalShells = !hasProvisionalConsumer;
 	const safeForReuseScope = canReuseProvisionalShells && (scope === undefined || isDetachedPrimitiveRecord(scope));
+	// Resolve credentials and any same-destination catalog refresh before preparing the
+	// context, so message normalization, tool schemas and append-only prefixes all use
+	// the row actually sent. Credential lookup can yield to a catalog refresh.
+	const apiKeyResolution = config.getApiKey ? await config.getApiKey(config.model.provider) : undefined;
+	const resolvedKey = typeof apiKeyResolution === "string" ? apiKeyResolution : apiKeyResolution?.apiKey;
+	if (config.resolveProviderRequestModel) {
+		config.model = config.resolveProviderRequestModel(config.model);
+	}
 	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
 	let messages = context.messages;
 	// Revoke before invoking any caller-controlled transform so it cannot retain
@@ -6220,16 +6228,6 @@ async function streamAssistantResponse(
 	}
 	const streamFunction = streamFn || streamSimple;
 
-	// Resolve API key (important for expiring tokens) — do this before resolving
-	// metadata so that the session-sticky credential recorded by getApiKey is
-	// visible to metadataResolver (e.g. for the correct account_uuid in metadata.user_id).
-	const apiKeyResolution = config.getApiKey ? await config.getApiKey(config.model.provider) : undefined;
-	const resolvedKey = typeof apiKeyResolution === "string" ? apiKeyResolution : apiKeyResolution?.apiKey;
-	// Credential lookup can yield to a catalog refresh. Resolve same-destination request metadata
-	// now so this request uses the current row instead of a superseded one.
-	if (config.resolveProviderRequestModel) {
-		config.model = config.resolveProviderRequestModel(config.model);
-	}
 	// The stored row id only describes the resolved key; a static `config.apiKey`
 	// fallback is an external key and carries no attribution.
 	const resolvedApiKey = resolvedKey || config.apiKey;

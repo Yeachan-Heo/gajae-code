@@ -8495,8 +8495,6 @@ export class AgentSession {
 			),
 		);
 		this.agent.setBeforeModelRequest(async context => {
-			const activeModel = this.model;
-			if (activeModel) this.#resolveProviderRequestModel(activeModel);
 			this.#reconcileReadOnlyCompactionReminder(context);
 			this.#deliverQueuedResponseLanguageReminder(context);
 			this.#requestThinkingPrefixDurable = !context.messages.some(
@@ -29235,7 +29233,12 @@ export class AgentSession {
 		const binding = this.#catalogBinding(model);
 		if (binding === "current") return model;
 		if (typeof binding === "string" || !sameModelDispatchConfiguration(registry, model, binding)) return model;
-		if (binding !== this.model) {
+		// A model-scoped tool change needs prompt preparation and prefix resynchronization
+		// through admission; decline the mid-run rebind so dispatch fails closed on the old row.
+		if (this.#videoToolChangesFor(binding)) return model;
+		// Only the active session selection may update session state. A run whose model differs
+		// from the live selection adopts the refreshed row for that run only.
+		if (model === this.model && binding !== this.model) {
 			this.#setAgentModelWithReasoningContext(binding);
 			this.#thinkingLevel = resolveThinkingLevelForModel(binding, this.#thinkingLevel);
 			this.agent.setThinkingLevel(toReasoningEffort(this.#thinkingLevel));
@@ -40581,8 +40584,14 @@ export class AgentSession {
 				);
 			}
 			if (!sameModelConfiguration(registry, effectiveModel, currentModel)) {
-				// Locally rebindable metadata changed while credentials resolved: re-prepare on the current row.
-				effectiveModel = currentModel;
+				// Locally rebindable metadata changed while credentials resolved: re-prepare on the current
+				// row while keeping the request-local headers materialized for the resolved credential.
+				// The dispatch equality, exact row and header check above prove the destination did not
+				// change despite the catalog generation advancing for this metadata republication.
+				effectiveModel = {
+					...currentModel,
+					headers: registry.getRequestHeaders(currentModel, apiKey),
+				};
 			} else if (owned && registry.getCatalogGeneration() !== generationBeforeCredential) {
 				throw new Error(
 					"Provider configuration changed while preparing this background request; retry the request.",

@@ -2375,7 +2375,6 @@ export class Agent {
 				// each model request so the next request uses the current tier without
 				// altering a request that is already streaming.
 				config.serviceTier = this.#serviceTier;
-				if (this.#state.model) config.model = this.#state.model;
 			},
 			...(cursorExecHandlers ? { cursorExecHandlers } : {}),
 			...(cursorOnToolResult ? { cursorOnToolResult } : {}),

@@ -3,10 +3,12 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, type AgentTool, CompactionCancelledError } from "@gajae-code/agent-core";
-import type { AssistantMessage, Context, Model, SimpleStreamOptions } from "@gajae-code/ai";
+import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions } from "@gajae-code/ai";
 import { Effort, streamSimple } from "@gajae-code/ai";
+import { unregisterCustomApis } from "@gajae-code/ai/api-registry";
 import { createMockModel, type MockResponse } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import { unregisterOAuthProviders } from "@gajae-code/ai/utils/oauth";
 import { hookFetch, withTimeout } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { ModelRegistry } from "../src/config/model-registry";
@@ -188,6 +190,33 @@ function contextOverflowStream(model: Model): AssistantMessageEventStream {
 		};
 		stream.push({ type: "start", partial: message });
 		stream.push({ type: "error", reason: "error", error: message });
+	});
+	return stream;
+}
+
+function okTextStream(model: Model, text = "ok"): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	queueMicrotask(() => {
+		const message: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "text", text }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		};
+		stream.push({ type: "start", partial: message });
+		stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: message });
+		stream.push({ type: "done", reason: "stop", message });
 	});
 	return stream;
 }
@@ -864,6 +893,11 @@ describe("AgentSession active model rebind after a provider configuration change
 				extensions?: ExtensionFactory[];
 				diskBacked?: boolean;
 				settings?: Record<string, unknown>;
+				modelsYaml?: string;
+				toolNames?: string[];
+				initialProvider?: string;
+				initialId?: string;
+				setupAuth?: (authStorage: AuthStorage) => Promise<void> | void;
 			} = {},
 		) {
 			const { runtimeProvider } = options;
@@ -871,12 +905,13 @@ describe("AgentSession active model rebind after a provider configuration change
 			const modelsPath = path.join(tempDir, "models.yml");
 			const configPath = path.join(tempDir, "config.yml");
 			auth = await AuthStorage.create(path.join(tempDir, "auth.db"));
+			await options.setupAuth?.(auth);
 			let sessionSettings: Settings;
 			if (options.diskBacked) {
 				await Bun.write(configPath, "compaction:\n  enabled: false\nretry:\n  enabled: false\n");
 				sessionSettings = await Settings.loadForScope({ cwd: tempDir, agentDir: tempDir });
 			} else {
-				await Bun.write(modelsPath, modelsText([{ id: provider, baseUrl }]));
+				await Bun.write(modelsPath, options.modelsYaml ?? modelsText([{ id: provider, baseUrl }]));
 				sessionSettings = Settings.isolated({
 					"compaction.enabled": false,
 					"retry.enabled": true,
@@ -906,7 +941,10 @@ describe("AgentSession active model rebind after a provider configuration change
 						},
 					],
 				});
-			const initial = modelRegistry.find(runtimeProvider ?? provider, modelId);
+			const initial = modelRegistry.find(
+				options.initialProvider ?? runtimeProvider ?? provider,
+				options.initialId ?? modelId,
+			);
 			if (!initial) throw new Error("Expected the configured test model in the registry");
 			const created = await createAgentSession({
 				cwd: tempDir,
@@ -923,7 +961,7 @@ describe("AgentSession active model rebind after a provider configuration change
 				enableLsp: false,
 				skipPythonPreflight: true,
 				deferOptionalModelRefresh: true,
-				toolNames: [],
+				toolNames: options.toolNames ?? [],
 				contextFiles: [],
 			});
 			session = created.session;
@@ -2134,7 +2172,304 @@ describe("AgentSession active model rebind after a provider configuration change
 					if (scope) expect(scope.model.contextWindow).toBe(metadata.contextWindow);
 				}
 			});
+			it("repares the payload after metadata changes during credential lookup", async () => {
+				const bodies: string[] = [];
+				const server = Bun.serve({
+					hostname: "127.0.0.1",
+					port: 0,
+					async fetch(request) {
+						bodies.push(await request.text());
+						return providerSse(modelId, "ok", 1);
+					},
+				});
+				servers.push(server);
+				const aUrl = `http://127.0.0.1:${server.port}/v1`;
+				const { session, registry, modelsPath } = await sdkSetup(aUrl, {
+					settings: { "tools.intentTracing": true },
+					toolNames: ["read"],
+				});
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(aUrl, { name: "deepseek-renamed" }));
+				await registry.refresh("offline");
+				release.resolve();
+				await prompting;
+				await session.waitForIdle();
+
+				expect(bodies).toHaveLength(1);
+				const payload = JSON.parse(bodies[0]!) as {
+					tools?: Array<{ function?: { name?: string; parameters?: { properties?: Record<string, unknown> } } }>;
+				};
+				const readTool = payload.tools?.find(tool => tool.function?.name === "read");
+				expect(readTool?.function?.parameters?.properties).not.toHaveProperty("intent");
+			});
+
+			it("keeps the resolved credential header when background metadata changes during credential lookup", async () => {
+				const sourceId = "rebind-bg-header";
+				const baseUrl = "http://127.0.0.1:9/v1";
+				const sent: Array<{ model: Model; apiKey: string | undefined }> = [];
+				const storeModels = `providers:\n  ${provider}:\n    baseUrl: ${baseUrl}\n    api: openai-completions\n    credential: store\n    authHeader: true\n    models:\n      - id: ${modelId}\n        name: ${modelId}\n        contextWindow: 32768\n        maxTokens: 4096\n`;
+				const { session, registry } = await sdkSetup(baseUrl, {
+					modelsYaml: storeModels,
+					setupAuth: async authStorage => {
+						await authStorage.set(provider, [
+							{ type: "api_key" as const, key: "resolved-bg-key", origin: new URL(baseUrl).origin },
+						]);
+					},
+				});
+				try {
+					const storedRow = auth!
+						.exportSnapshot()
+						.credentials.find(
+							entry =>
+								entry.provider === provider &&
+								entry.credential.type === "api_key" &&
+								entry.credential.key === "resolved-bg-key",
+						);
+					if (!storedRow) throw new Error("Expected the stored background credential row");
+					auth!.setSessionCredentialSelector(session.credentialSessionId, provider, {
+						kind: "id",
+						value: String(storedRow.id),
+					});
+					registry.registerProvider(
+						provider,
+						{
+							api: "rebind-bg-header-api" as Api,
+							baseUrl,
+							authHeader: true,
+							oauth: {
+								name: "Rebind Background OAuth",
+								login: async () => {
+									throw new Error("Fixture OAuth provider is not used");
+								},
+							},
+							streamSimple: (model, _context, options) => {
+								sent.push({ model, apiKey: options?.apiKey });
+								return okTextStream(model);
+							},
+							models: [
+								{
+									id: modelId,
+									name: modelId,
+									reasoning: false,
+									input: ["text"],
+									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+									contextWindow: 32768,
+									maxTokens: 4096,
+								},
+							],
+						},
+						sourceId,
+					);
+					const initial = registry.find(provider, modelId);
+					if (!initial) throw new Error("Expected the runtime catalog row");
+					session.agent.setModel(initial);
+					expect(await registry.getApiKey(initial, session.credentialSessionId)).toBe("resolved-bg-key");
+					const lookup = registry.getCurrentModelRow.bind(registry);
+					let metadataChanged = false;
+					registry.getCurrentModelRow = (...args: Parameters<ModelRegistry["getCurrentModelRow"]>) => {
+						const row = lookup(...args);
+						return row && metadataChanged ? { ...row, contextWindow: 65_536, headers: undefined } : row;
+					};
+					const started = Promise.withResolvers<void>();
+					const release = Promise.withResolvers<void>();
+					const getApiKey = registry.getApiKey.bind(registry);
+					let calls = 0;
+					registry.getApiKey = async (...args: Parameters<ModelRegistry["getApiKey"]>) => {
+						calls += 1;
+						if (calls === 2) {
+							started.resolve();
+							await release.promise;
+						}
+						return getApiKey(...args);
+					};
+
+					const asking = session.runEphemeralTurn({ promptText: "side?", ircRosterClaim: null });
+					await started.promise;
+					metadataChanged = true;
+					release.resolve();
+					await expect(asking).resolves.toMatchObject({ replyText: "ok" });
+					expect(sent).toHaveLength(1);
+					expect(sent[0]?.apiKey).toBe("resolved-bg-key");
+					expect(sent[0]?.model.headers?.Authorization).toBe("Bearer resolved-bg-key");
+				} finally {
+					unregisterCustomApis(sourceId);
+					unregisterOAuthProviders(sourceId);
+				}
+			});
+
+			it("refuses a mid-run metadata refresh that would change the active video tool set", async () => {
+				const codexModels = (input: string[]) =>
+					`providers:\n  openai-codex:\n    baseUrl: https://chatgpt.com/backend-api/codex\n    api: openai-codex-responses\n    apiKey: fixture-key\n    models:\n      - id: gpt-6.3-astra\n        name: gpt-6.3-astra\n        input: [${input.join(", ")}]\n        contextWindow: 200000\n        maxTokens: 128000\n`;
+				const { session, registry, modelsPath } = await sdkSetup("https://chatgpt.com/backend-api/codex", {
+					modelsYaml: codexModels(["text", "image"]),
+					toolNames: ["video_read"],
+					initialProvider: "openai-codex",
+					initialId: "gpt-6.3-astra",
+				});
+				expect(session.model?.input).toEqual(["text", "image"]);
+				expect(session.agent.state.tools.map(tool => tool.name)).toContain("video_read");
+				const requestedModels: Model[] = [];
+				session.agent.streamFn = model => {
+					requestedModels.push(model);
+					return okTextStream(model);
+				};
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, codexModels(["text"]));
+				await registry.refresh("offline");
+				expect(registry.find("openai-codex", "gpt-6.3-astra")?.input).toEqual(["text"]);
+				release.resolve();
+
+				await prompting;
+				expect(requestedModels).toHaveLength(0);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage:
+						"Provider configuration changed. Model openai-codex/gpt-6.3-astra is no longer available with the current configuration. Choose the model again.",
+				});
+				expect(session.model?.input).toEqual(["text", "image"]);
+				expect(session.agent.state.tools.map(tool => tool.name)).toContain("video_read");
+			});
+
+			it("admits manual compaction after a metadata-only refresh without discovery evidence", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				session.settings.set("compaction.keepRecentTokens", 1);
+				for (const text of ["hello", "again"]) {
+					await session.prompt(text);
+					await session.waitForIdle();
+				}
+				registry.hasCurrentModelEvidence = async () => false;
+				registry.refreshProvider = async () => {
+					throw new Error("discovery unavailable");
+				};
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+				expect(session.model?.contextWindow).toBe(32_768);
+
+				await session.compact();
+
+				expect(session.model?.contextWindow).toBe(metadata.contextWindow);
+				expect(a.hits.count).toBe(3);
+				expect(session.sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(true);
+			});
+
+			it("hands off after a metadata-only refresh without discovery evidence", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				for (const text of ["hello", "again"]) {
+					await session.prompt(text);
+					await session.waitForIdle();
+				}
+				registry.hasCurrentModelEvidence = async () => false;
+				registry.refreshProvider = async () => {
+					throw new Error("discovery unavailable");
+				};
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+				expect(session.model?.contextWindow).toBe(32_768);
+
+				await session.handoff();
+
+				expect(session.model?.contextWindow).toBe(metadata.contextWindow);
+				expect(a.hits.count).toBe(3);
+			});
+
+			it("adopts metadata published by an online discovery refresh during credential lookup", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				let evidenceCalls = 0;
+				registry.hasCurrentModelEvidence = async () => {
+					evidenceCalls += 1;
+					return false;
+				};
+				const refreshes: Array<[string, string | undefined]> = [];
+				registry.refreshProvider = async (providerId, strategy) => {
+					refreshes.push([providerId, strategy]);
+					await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+					await registry.refresh("offline");
+				};
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await registry.refreshProvider(provider, "online", session.credentialSessionId);
+				release.resolve();
+				await prompting;
+				await session.waitForIdle();
+
+				expect(refreshes).toEqual([[provider, "online"]]);
+				expect(evidenceCalls).toBe(0);
+				expect(a.hits.count).toBe(1);
+				expect(session.model?.contextWindow).toBe(metadata.contextWindow);
+			});
 		});
+	});
+
+	it("keeps the primary model through a metadata-only refresh in a multi-entry default chain", async () => {
+		const backup = "backup";
+		const { session, registry, requests, reconfigure } = await setup(
+			[
+				{ id: provider, baseUrl: endpointA },
+				{ id: backup, baseUrl: endpointB },
+			],
+			{ settings: { modelRoles: { default: [`${provider}/${modelId}`, `${backup}/${modelId}`] } } },
+		);
+		registry.hasCurrentModelEvidence = async () => false;
+		registry.refreshProvider = async () => {
+			throw new Error("discovery unavailable");
+		};
+		await reconfigure([
+			{ id: provider, baseUrl: endpointA, contextWindow: 65_536 },
+			{ id: backup, baseUrl: endpointB },
+		]);
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.provider).toBe(provider);
+		expect(requests[0]?.contextWindow).toBe(65_536);
+		expect(session.model?.provider).toBe(provider);
 	});
 
 	it("rebinds metadata changed between tool-loop requests of one turn", async () => {
@@ -2162,6 +2497,51 @@ describe("AgentSession active model rebind after a provider configuration change
 		expect(requests[0]?.contextWindow).toBe(32_768);
 		expect(requests[1]?.contextWindow).toBe(65_536);
 		expect(session.model?.contextWindow).toBe(65_536);
+	});
+
+	it("does not replace a live user model switch with the run model's refreshed row", async () => {
+		const otherProvider = "other";
+		let onTool: () => Promise<void> = async () => {};
+		const switchTool: AgentTool = {
+			name: "switch-and-refresh",
+			label: "Switch and refresh",
+			description: "Switches live state and refreshes the run model's catalog row",
+			parameters: z.object({}),
+			execute: async () => {
+				await onTool();
+				return { content: [{ type: "text" as const, text: "ok" }] };
+			},
+		};
+		const { session, registry, requests, reconfigure } = await setup(
+			[
+				{ id: provider, baseUrl: endpointA },
+				{ id: otherProvider, baseUrl: endpointB },
+			],
+			{
+				tools: [switchTool],
+				responses: [
+					{ content: [{ type: "toolCall", name: "switch-and-refresh", arguments: {} }] },
+					{ content: ["after"] },
+				],
+			},
+		);
+		const other = registry.find(otherProvider, modelId);
+		if (!other) throw new Error("Expected the other test model in the registry");
+		onTool = async () => {
+			session.agent.setModel(other);
+			await reconfigure([
+				{ id: provider, baseUrl: endpointA, contextWindow: 65_536 },
+				{ id: otherProvider, baseUrl: endpointB },
+			]);
+		};
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(requests).toHaveLength(2);
+		expect(requests[1]?.provider).toBe(provider);
+		expect(requests[1]?.contextWindow).toBe(65_536);
+		expect(session.model).toBe(other);
 	});
 
 	it("rebinds a metadata-only refresh for an openai-responses provider without discovery evidence", async () => {
