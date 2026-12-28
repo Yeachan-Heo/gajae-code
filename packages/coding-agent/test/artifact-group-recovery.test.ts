@@ -12,6 +12,7 @@ import {
 } from "../src/session/internal/artifact-group-record";
 import {
 	type ArtifactGroupBody,
+	type ArtifactGroupExpectation,
 	type ArtifactGroupExpectedSlot,
 	inspectArtifactGroupState,
 	publishArtifactGroup,
@@ -88,6 +89,36 @@ async function replaceLeaf(target: string, bytes: Uint8Array): Promise<void> {
 }
 
 describe.skipIf(process.platform !== "linux")("artifact group resume inspection", () => {
+	it.serial("burns refused reservations without writing any group evidence", async () => {
+		const { parent, binding } = await setup();
+		const before = snapshotTree(binding.payload.canonicalPath);
+		const writes = vi.spyOn(ManagedSessionDescendantStore.prototype, "publishImmutableArtifact");
+		const slots = [first, null, second];
+		const delivered: ArtifactGroupExpectation[] = [];
+		for (const refuse of [
+			() => false,
+			() => {
+				throw new Error("handoff failed");
+			},
+			() => Promise.reject(new Error("async failure")) as unknown as boolean,
+		]) {
+			expect(() =>
+				publishArtifactGroup(parent, binding, slots, expectation => {
+					delivered.push(expectation);
+					return refuse();
+				}),
+			).toThrow("artifact_group_unpublished");
+		}
+		expect(delivered.map(item => item.transaction.start)).toEqual([0, 3, 6]);
+		for (const expectation of delivered) {
+			expect(expectation.slots).toEqual(expectedSlots(slots));
+			expect(Object.isFrozen(expectation.slots[0])).toBe(true);
+		}
+		expect(writes).not.toHaveBeenCalled();
+		expect(snapshotTree(binding.payload.canonicalPath)).toEqual(before);
+		expect(publishArtifactGroup(parent, binding, [first]).start).toBe(9);
+	});
+
 	it.serial("confirms committed groups with gaps and empty memberships", async () => {
 		const { parent, binding } = await setup();
 		const gapped = publishArtifactGroup(parent, binding, [first, null, second]);

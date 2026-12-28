@@ -315,7 +315,7 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact groups
 		expect(publishArtifactGroup(parent, binding, [first]).start).toBe(2);
 	});
 
-	for (const leaf of ["0.intent", "0.body", "1.body", "0.ref", "1.ref", "0.commit"]) {
+	for (const leaf of ["handoff", "0.intent", "0.body", "1.body", "0.ref", "1.ref", "0.commit"]) {
 		it(`recovers visibility and monotonic allocation after SIGKILL following ${leaf}`, async () => {
 			const { parent, binding, shard } = await setup();
 			const child = Bun.spawnSync(
@@ -333,12 +333,16 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact groups
 				const proto = ManagedSessionDescendantStore.prototype;
 				const publish = proto.publishImmutableArtifact;
 				proto.publishImmutableArtifact = function(name, bytes) {
-					if (name === "0.intent") fs.writeSync(1, JSON.stringify(JSON.parse(bytes.toString()).transaction));
 					const receipt = publish.call(this, name, bytes);
 					if (name === process.env.STOP_AT) process.kill(process.pid, "SIGKILL");
 					return receipt;
 				};
-				publishArtifactGroup(owner, binding, [{tool:"bash",bytes:Buffer.from("left")},{tool:"ssh",bytes:Buffer.from("right")}]);
+				publishArtifactGroup(owner, binding, [{tool:"bash",bytes:Buffer.from("left")},{tool:"ssh",bytes:Buffer.from("right")}], expectation => {
+					const bytes = Buffer.from(JSON.stringify(expectation));
+					if (fs.writeSync(1, bytes) !== bytes.length) return false;
+					if (process.env.STOP_AT === "handoff") process.kill(process.pid, "SIGKILL");
+					return true;
+				});
 			`,
 				],
 				{
@@ -354,17 +358,19 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact groups
 			);
 			if (child.signalCode !== "SIGKILL")
 				throw new Error(`unexpected child exit ${child.exitCode}: ${child.stderr.toString()}`);
-			expect(await Bun.file(path.join(shard, leaf)).exists()).toBe(true);
-			// Use the expectation delivered before the first publication, not the
-			// on-disk intent that inspection must independently verify.
-			const inspection = inspectArtifactGroupState(parent, binding, {
-				transaction: JSON.parse(child.stdout.toString()),
-				slots: [first, second].map(({ tool, bytes }) => ({
+			if (leaf === "handoff") expect(await Bun.file(path.join(shard, "0.intent")).exists()).toBe(false);
+			else expect(await Bun.file(path.join(shard, leaf)).exists()).toBe(true);
+			// Only the supported handoff supplies the expectation. The monkeypatch
+			// above injects the signal; it never reads the intent or returns data.
+			const expectation = JSON.parse(child.stdout.toString());
+			expect(expectation.slots).toEqual(
+				[first, second].map(({ tool, bytes }) => ({
 					tool,
 					size: bytes.length,
 					digest: createHash("sha256").update(bytes).digest("hex"),
 				})),
-			});
+			);
+			const inspection = inspectArtifactGroupState(parent, binding, expectation);
 			expect(inspection.status).toBe(leaf === "0.commit" ? "committed" : "uncommitted");
 			if (inspection.status === "committed") expect(inspection.items.map(item => item.id)).toEqual([0, 1]);
 			for (const [id, body] of [first, second].entries()) {

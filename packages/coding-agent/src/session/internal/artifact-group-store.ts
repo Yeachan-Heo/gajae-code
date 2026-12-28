@@ -288,11 +288,16 @@ export function inspectArtifactGroupState(
 	}
 }
 
-/** Publish one bounded, already validated attempt. No automatic retry or cleanup on any error. */
+/**
+ * Publish one bounded attempt. A caller that needs crash inspection must persist
+ * the frozen expectation independently and synchronously acknowledge it before
+ * the first group write. A refused handoff burns the reservation, never retries.
+ */
 export function publishArtifactGroup(
 	parent: ManagedSessionDescendantStore,
 	binding: ArtifactNamespaceBinding,
 	slots: readonly (ArtifactGroupBody | null)[],
+	retainExpectation?: (expectation: ArtifactGroupExpectation) => boolean,
 ): ArtifactGroupIdentity {
 	const count = slots.length;
 	if (!Number.isSafeInteger(count) || count < 1 || count > 4096) throw new RangeError("invalid_artifact_id_count");
@@ -317,6 +322,26 @@ export function publishArtifactGroup(
 		const transaction = Object.freeze({ generation: binding.generation, group, start, count });
 		let committing = false;
 		try {
+			const manifest: (ArtifactGroupIntentSlot | null)[] = Array.from({ length: count }, () => null);
+			for (const body of bodies) {
+				manifest[body.offset] = Object.freeze({
+					tool: body.tool,
+					size: body.bytes.byteLength,
+					digest: body.digest,
+				});
+			}
+			const { bytes: intent } = encodeArtifactGroupIntent(transaction, manifest);
+			if (retainExpectation !== undefined) {
+				const expectation = Object.freeze({ transaction, slots: Object.freeze(manifest) });
+				const acknowledged: unknown = retainExpectation(expectation);
+				if (acknowledged !== true) {
+					// A JavaScript caller can still supply an async function. Observe
+					// its failure but never treat a pending response as approval.
+					if (acknowledged instanceof Promise) void acknowledged.catch(() => {});
+					throw new Error("artifact_group_handoff_unconfirmed");
+				}
+				openArtifactNamespace(parent, binding).close();
+			}
 			const payload = parent.retainExistingSubtree("artifacts-v2/payload", binding.payload);
 			const shards = new Map<string, ManagedSessionDescendantStore>();
 			function shard(id: number): ManagedSessionDescendantStore {
@@ -330,11 +355,6 @@ export function publishArtifactGroup(
 			}
 			try {
 				const anchor = shard(start);
-				const manifest: (ArtifactGroupIntentSlot | null)[] = Array.from({ length: count }, () => null);
-				for (const body of bodies) {
-					manifest[body.offset] = { tool: body.tool, size: body.bytes.byteLength, digest: body.digest };
-				}
-				const { bytes: intent } = encodeArtifactGroupIntent(transaction, manifest);
 				const journal = anchor.publishImmutableArtifact(`${start}.intent`, intent);
 				const members = bodies.map(({ offset, tool, bytes, digest }) => {
 					const id = start + offset;
