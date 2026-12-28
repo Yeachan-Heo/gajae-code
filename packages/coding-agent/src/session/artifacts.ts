@@ -1543,7 +1543,7 @@ export class ArtifactManager {
 		const artifact = await this.#captureManagedArtifact(id);
 		if (!artifact) return null;
 		const { store } = artifact;
-		const readRange = (range: ArtifactByteRange = {}): string => {
+		const readBytes = (range: ArtifactByteRange = {}): Uint8Array => {
 			this.#assertNamespace();
 			const { start, endExclusive } = normalizeByteRange(artifact.size, range);
 			this.#assertNamespace();
@@ -1568,9 +1568,10 @@ export class ArtifactManager {
 				}
 				bytes = complete;
 			}
-			return new TextDecoder().decode(bytes);
+			return bytes;
 		};
-		return { filename: artifact.filename, size: artifact.size, readRange };
+		const readRange = (range?: ArtifactByteRange) => new TextDecoder().decode(readBytes(range));
+		return { filename: artifact.filename, size: artifact.size, readRange, readBytes };
 	}
 
 	async readRange(id: string, range: ArtifactByteRange = {}): Promise<string> {
