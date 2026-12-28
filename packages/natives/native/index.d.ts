@@ -562,6 +562,13 @@ export declare class RecoveryFsRoot {
   /** Create one managed artifact with the managed-storage size bound. */
   createManaged(relativePath: string, data: Uint8Array): RecoveryFsResult
   /**
+   * Publish one immutable artifact leaf directly beneath this retained root.
+   * The bytes are written and synced in an anonymous `O_TMPFILE` inode and
+   * then linked no-replace through a pinned procfs fd, so an interrupted
+   * write never leaves a named staging file behind.
+   */
+  publishImmutableArtifact(name: string, data: Uint8Array): RecoveryFsResult
+  /**
    * Atomically replace one exact regular file with a newly written managed
    * artifact. The destination must retain the supplied identity throughout
    * authorization.

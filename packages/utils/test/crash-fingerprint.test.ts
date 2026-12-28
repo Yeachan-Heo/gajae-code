@@ -6,10 +6,12 @@ import {
 	computeCrashFingerprintV2,
 	computeCrashFingerprintV3,
 	computeCrashFingerprintV4,
+	computeCrashFingerprintV5,
 	computeHandledErrorFingerprint,
 	computeHandledErrorFingerprintV2,
 	computeHandledErrorFingerprintV3,
 	computeHandledErrorFingerprintV4,
+	computeHandledErrorFingerprintV5,
 	formatCrashRecordMarker,
 	NO_APP_FRAME,
 	normalizeCrashFrames,
@@ -77,12 +79,13 @@ describe("normalizeCrashMessage", () => {
 		expect(current.version).toBe(CRASH_FINGERPRINT_VERSION);
 	});
 
-	it("keeps unaffected fatal and handled identities across v2, v3, v4 and v5", () => {
+	it("keeps unaffected fatal and handled identities across v2, v3, v4, v5 and v6", () => {
 		const input = { name: "Error", message: "connection refused", stack: "" };
 		const fatal = [
 			computeCrashFingerprintV2(input, OPTIONS),
 			computeCrashFingerprintV3(input, OPTIONS),
 			computeCrashFingerprintV4(input, OPTIONS),
+			computeCrashFingerprintV5(input, OPTIONS),
 			computeCrashFingerprint(input, OPTIONS),
 		];
 		expect(fatal.map(result => result.fingerprint)).toEqual([
@@ -90,12 +93,14 @@ describe("normalizeCrashMessage", () => {
 			"cb74bb9fb80e37acf5d1e81d52f1052f",
 			"cb74bb9fb80e37acf5d1e81d52f1052f",
 			"cb74bb9fb80e37acf5d1e81d52f1052f",
+			"cb74bb9fb80e37acf5d1e81d52f1052f",
 		]);
-		expect(fatal.map(result => result.version)).toEqual([2, 3, 4, CRASH_FINGERPRINT_VERSION]);
+		expect(fatal.map(result => result.version)).toEqual([2, 3, 4, 5, CRASH_FINGERPRINT_VERSION]);
 		const handled = [
 			computeHandledErrorFingerprintV2(input, OPTIONS),
 			computeHandledErrorFingerprintV3(input, OPTIONS),
 			computeHandledErrorFingerprintV4(input, OPTIONS),
+			computeHandledErrorFingerprintV5(input, OPTIONS),
 			computeHandledErrorFingerprint(input, OPTIONS),
 		];
 		expect(handled.map(result => result.fingerprint)).toEqual([
@@ -103,8 +108,23 @@ describe("normalizeCrashMessage", () => {
 			"5b7085bc8b247a726f7a61d2a6d1bbcc",
 			"5b7085bc8b247a726f7a61d2a6d1bbcc",
 			"5b7085bc8b247a726f7a61d2a6d1bbcc",
+			"5b7085bc8b247a726f7a61d2a6d1bbcc",
 		]);
-		expect(handled.map(result => result.version)).toEqual([2, 3, 4, CRASH_FINGERPRINT_VERSION]);
+		expect(handled.map(result => result.version)).toEqual([2, 3, 4, 5, CRASH_FINGERPRINT_VERSION]);
+	});
+
+	it("keeps the frozen v5 normalizer for apostrophe-container crash identities", () => {
+		const message = "password:\n  [\n    O'Brien\n  ]\nError: can't load usefulDiagnostic\n    at main (app.ts:2:3)";
+		const input = { name: "Error", message, stack: "" };
+		const historical = computeCrashFingerprintV5(input, OPTIONS);
+		expect(historical.version).toBe(5);
+		expect(historical.fingerprint).toBe("7b7ceee3fbb20962ae91a75aabb21d8e");
+		const current = computeCrashFingerprint(input, OPTIONS);
+		expect(current.version).toBe(CRASH_FINGERPRINT_VERSION);
+		expect(current.fingerprint).toBe("6dc0c3d4cb94b08ed36d5f4316173969");
+		const handled = computeHandledErrorFingerprintV5(input, OPTIONS);
+		expect(handled.version).toBe(5);
+		expect(computeHandledErrorFingerprint(input, OPTIONS).version).toBe(CRASH_FINGERPRINT_VERSION);
 	});
 
 	it("collapses absolute paths, home prefixes and high-entropy ids", () => {
@@ -305,6 +325,24 @@ describe("computeCrashFingerprint", () => {
 		}
 	});
 
+	it("pins historical v1 fingerprints for apostrophe credential containers", () => {
+		const message = "label: ['tis\npassword: |\n v1-secret\n]";
+		const historical = computeCrashFingerprintV1({ name: "Error", message, stack: "" }, OPTIONS);
+
+		expect(historical.version).toBe(1);
+		expect(historical.messageClass).toBe("label: ['tis password: | «redacted» ]");
+		expect(historical.fingerprint).toBe("1e9a14d1c6380cf980ae7d8baf660eab");
+	});
+
+	it("keeps the frozen v1 fingerprint when a plain apostrophe precedes a multiline quoted element", () => {
+		const message = 'wrapper: [don\'t, "ordinary\n  secret: |\n    continuation"]\npublic: visible';
+		const historical = computeCrashFingerprintV1({ name: "Error", message, stack: "" }, OPTIONS);
+
+		expect(historical.version).toBe(1);
+		expect(historical.messageClass).toBe('wrapper: [don\'t, "ordinary secret: | continuation"] public: visible');
+		expect(historical.fingerprint).toBe("13373abd7aa72c8f07dc4e7e747bccd2");
+	});
+
 	it("keeps the v1 fingerprint stable when a malformed preamble precedes a closed container", () => {
 		// 40 collapsed `<path>` prefixes stay under the 512-byte message cap, so the closed
 		// container below them is still fingerprinted. The hash is base 9bfbc54f90's value.
@@ -340,9 +378,9 @@ describe("crash record marker", () => {
 		});
 	});
 
-	it("round-trips frozen v3, frozen v4 and current version markers", () => {
-		expect(CRASH_FINGERPRINT_VERSION).toBe(5);
-		for (const version of [3, 4, CRASH_FINGERPRINT_VERSION]) {
+	it("round-trips frozen v3, frozen v4, frozen v5 and current version markers", () => {
+		expect(CRASH_FINGERPRINT_VERSION).toBe(6);
+		for (const version of [3, 4, 5, CRASH_FINGERPRINT_VERSION]) {
 			expect(parseCrashRecordMarker(formatCrashRecordMarker("b".repeat(32), version, "0123456789abcdef"))).toEqual({
 				fingerprint: "b".repeat(32),
 				version,

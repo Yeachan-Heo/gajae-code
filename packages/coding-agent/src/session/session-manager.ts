@@ -154,6 +154,7 @@ import {
 import type { SessionRecapRecord } from "../sdk/session-recap";
 import type { SpawnRelationV1 } from "../sdk/subsession-relation";
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import type { EvictedToolOutputHandle } from "../tools/output-meta";
 import {
 	confinedHostEnvironmentRefusal,
 	confinedRootRefusal,
@@ -183,6 +184,7 @@ import {
 	resolveTextBlobSync,
 	sweepResidentCacheRoot,
 } from "./blob-store";
+import { openVerifiedArtifactById } from "./internal/artifact-reader";
 import {
 	BOUNDED_FIRST_OPEN_MAX_LINE_BYTES,
 	type BoundedLineScanFailure,
@@ -9634,8 +9636,6 @@ export interface PersistenceInputToken {
 	residentBlobRevision: number;
 }
 
-type EvictedToolOutputHandle = import("../tools/output-meta").EvictedToolOutputHandle;
-
 class EvictedArtifactValidationError extends Error {
 	readonly code: string;
 
@@ -9651,30 +9651,36 @@ function validateEvictedToolOutputHandle(
 ): { ok: true; handle: EvictedToolOutputHandle } | { ok: false; diagnostic: string; code: string } {
 	if (!value || typeof value !== "object" || Array.isArray(value))
 		return { ok: false, code: "invalid_shape", diagnostic: "eviction handle must be an object" };
-	const handle = value as Record<string, unknown>;
-	if (handle.v !== 1) {
+	const input = value as Record<string, unknown>;
+	const v = input.v;
+	if (v !== 1) {
 		return {
 			ok: false,
 			code: "unsupported_version",
-			diagnostic: `unsupported eviction handle version ${String(handle.v)}; only v1 is readable`,
+			diagnostic: `unsupported eviction handle version ${String(v)}; only v1 is readable`,
 		};
 	}
-	if (handle.complete !== true)
+	if (input.complete !== true)
 		return { ok: false, code: "incomplete", diagnostic: "eviction artifact is not complete" };
+	// Snapshot scalar fields once. The caller still owns the supplied object during I/O.
+	const { artifactId, uri, encoding, bytes, sha256 } = input;
 	if (
-		typeof handle.artifactId !== "string" ||
-		!/^[0-9]+$/.test(handle.artifactId) ||
-		typeof handle.uri !== "string" ||
-		handle.uri !== `artifact://${handle.artifactId}` ||
-		handle.encoding !== "utf-8" ||
-		!Number.isSafeInteger(handle.bytes) ||
-		(handle.bytes as number) < 0 ||
-		typeof handle.sha256 !== "string" ||
-		!/^[0-9a-f]{64}$/.test(handle.sha256)
+		typeof artifactId !== "string" ||
+		!/^[0-9]+$/.test(artifactId) ||
+		uri !== `artifact://${artifactId}` ||
+		encoding !== "utf-8" ||
+		typeof bytes !== "number" ||
+		!Number.isSafeInteger(bytes) ||
+		bytes < 0 ||
+		typeof sha256 !== "string" ||
+		!/^[0-9a-f]{64}$/.test(sha256)
 	) {
 		return { ok: false, code: "invalid_shape", diagnostic: "eviction handle shape is invalid" };
 	}
-	return { ok: true, handle: value as EvictedToolOutputHandle };
+	return {
+		ok: true,
+		handle: { v, artifactId, uri: `artifact://${artifactId}`, encoding, bytes, sha256, complete: true },
+	};
 }
 interface SessionCwdMoveOptions {
 	expectedIdentity?: { dev: bigint; ino: bigint };
@@ -22822,32 +22828,37 @@ export class SessionManager {
 		};
 	}
 
-	async #validatedEvictedToolOutputHandle(
-		handle: unknown,
-	): Promise<{ manager: ArtifactManager; handle: EvictedToolOutputHandle }> {
+	#captureEvictedRead(handle: unknown, token = this.#syncArtifactLifecycle()) {
+		const sessionId = this.#sessionId;
+		const sessionFile = this.#sessionFile;
 		const validation = validateEvictedToolOutputHandle(handle);
 		if (!validation.ok) throw new EvictedArtifactValidationError(validation.code, validation.diagnostic);
-		const manager = this.#getOrCreateArtifactManager();
+		if (token !== this.#syncArtifactLifecycle())
+			throw new EvictedArtifactValidationError("unavailable", "Session changed during eviction lookup");
+		const manager = this.#currentArtifactManager();
 		if (!manager) throw new EvictedArtifactValidationError("unavailable", "artifact persistence unavailable");
-		return { manager, handle: validation.handle };
+		const check = () => this.#assertArtifactContinuation(token, sessionId, sessionFile, manager);
+		return { manager, handle: validation.handle, check };
 	}
 
 	async #readVerifiedEvictedRange(
-		manager: ArtifactManager,
-		handle: EvictedToolOutputHandle,
-		start: number,
-		endExclusive: number,
+		{ manager, handle, check }: { manager: ArtifactManager; handle: EvictedToolOutputHandle; check: () => void },
+		range?: { start: number; endExclusive: number },
 	): Promise<string> {
-		// Never allocate from an unverified handle size or reopen the path after hashing.
-		const decoder = new TextDecoder();
+		check();
+		const { start = 0, endExclusive = handle.bytes } = range ?? {};
+		// Full restoration preserves a leading BOM as text; a byte slice may split UTF-8.
+		const decoder = range ? new TextDecoder() : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 		let text = "";
 		const stream = await manager.openReadStream(handle.artifactId);
 		const reader = stream.getReader();
 		const digest = crypto.createHash("sha256");
 		let bytes = 0;
 		try {
+			check();
 			for (;;) {
 				const next = await reader.read();
+				check();
 				if (next.done) break;
 				if (!(next.value instanceof Uint8Array))
 					throw new EvictedArtifactValidationError(
@@ -22855,12 +22866,21 @@ export class SessionManager {
 						"eviction artifact stream is invalid",
 					);
 				const chunk = next.value;
+				if (chunk.byteLength > handle.bytes - bytes)
+					throw new EvictedArtifactValidationError(
+						"byte_length_mismatch",
+						"evicted artifact byte length exceeds handle",
+					);
 				digest.update(chunk);
 				const from = Math.max(0, start - bytes);
 				const to = Math.min(chunk.byteLength, endExclusive - bytes);
 				if (from < to) text += decoder.decode(chunk.subarray(from, to), { stream: true });
 				bytes += chunk.byteLength;
 			}
+		} catch (error) {
+			// An interrupted read still owns the lease until cancellation or EOF.
+			await reader.cancel().catch(() => {});
+			throw error;
 		} finally {
 			reader.releaseLock();
 		}
@@ -22875,49 +22895,29 @@ export class SessionManager {
 		return text + decoder.decode();
 	}
 
-	async #readValidatedEvictedToolOutput(
-		handle: unknown,
-	): Promise<{ manager: ArtifactManager; handle: EvictedToolOutputHandle; text: string }> {
-		const validated = await this.#validatedEvictedToolOutputHandle(handle);
-		const text = await validated.manager.readRange(validated.handle.artifactId);
-		const bytes = Buffer.from(text, "utf8");
-		if (bytes.byteLength !== validated.handle.bytes) {
-			throw new EvictedArtifactValidationError(
-				"byte_length_mismatch",
-				`evicted artifact byte length mismatch: expected ${validated.handle.bytes}, read ${bytes.byteLength}`,
-			);
-		}
-		const digest = crypto.createHash("sha256").update(bytes).digest("hex");
-		if (digest !== validated.handle.sha256)
-			throw new EvictedArtifactValidationError("sha256_mismatch", "evicted artifact sha256 mismatch");
-		return { ...validated, text };
-	}
-
 	/** Inspect an evicted artifact using a bounded range read; never rehydrates by default. */
 	async inspectEvictedToolOutput(
 		handle: unknown,
 		range?: { start?: number; endExclusive?: number },
 	): Promise<{ outcome: "saved" | "unavailable" | "failed"; text?: string; diagnostic?: string }> {
-		const { start = 0, endExclusive = range ? Number.MAX_SAFE_INTEGER : 16 * 1024 * 1024 } = range ?? {};
-		if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(endExclusive) || start > endExclusive) {
-			return { outcome: "unavailable", diagnostic: "invalid artifact byte range" };
-		}
 		try {
-			const validated = await this.#validatedEvictedToolOutputHandle(handle);
-			const size = validated.handle.bytes;
-			const text = await this.#readVerifiedEvictedRange(
-				validated.manager,
-				validated.handle,
-				Math.min(size, start),
-				Math.min(size, endExclusive),
-			);
+			const token = this.#syncArtifactLifecycle();
+			const { start = 0, endExclusive = range ? Number.MAX_SAFE_INTEGER : 16 * 1024 * 1024 } = range ?? {};
+			if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(endExclusive) || start > endExclusive) {
+				return { outcome: "unavailable", diagnostic: "invalid artifact byte range" };
+			}
+			const read = this.#captureEvictedRead(handle, token);
+			const text = await this.#readVerifiedEvictedRange(read, { start, endExclusive });
+			read.check();
 			return { outcome: "saved", text };
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			const diagnostic = error instanceof EvictedArtifactValidationError ? `${error.code}: ${message}` : message;
 			if (
 				error instanceof EvictedArtifactValidationError ||
-				/not found|ENOENT|no such file|unavailable|unsupported eviction|invalid|incomplete/i.test(message)
+				/not found|ENOENT|no such file|unavailable|unsupported eviction|invalid|incomplete|no longer authorized|manager is closing/i.test(
+					message,
+				)
 			) {
 				return { outcome: "unavailable", diagnostic };
 			}
@@ -22927,8 +22927,40 @@ export class SessionManager {
 
 	/** Explicit full rehydration operation; callers must opt into materialization. */
 	async rehydrateToolResultMessage(handle: unknown): Promise<string> {
-		const validated = await this.#readValidatedEvictedToolOutput(handle);
-		return validated.text;
+		const read = this.#captureEvictedRead(handle);
+		if (read.handle.bytes > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("artifact_capacity_exceeded");
+		const text = await this.#readVerifiedEvictedRange(read);
+		read.check();
+		return text;
+	}
+
+	/** Read a complete, default-size session artifact without granting pathname access. */
+	async readArtifactText(id: string): Promise<string | undefined> {
+		this.#assertArtifactOpen();
+		if (typeof id !== "string" || !/^\d+$/.test(id)) return undefined;
+		const manager = this.#currentArtifactManager();
+		if (!manager) return undefined;
+		const token = this.#syncArtifactLifecycle();
+		const sessionId = this.#sessionId;
+		const sessionFile = this.#sessionFile;
+		const check = () => this.#assertArtifactContinuation(token, sessionId, sessionFile, manager);
+		check();
+		if (manager.getManagedRootAuthority() || manager.getAttemptId() !== undefined) {
+			const captured = await manager.captureManagedRead(id);
+			check();
+			if (!captured) return undefined;
+			if (captured.size > DEFAULT_ARTIFACT_MAX_BYTES) throw new Error("artifact_capacity_exceeded");
+			return captured.readRange();
+		}
+		const explicit = await openVerifiedArtifactById(manager.dir, id);
+		try {
+			check();
+			if (!explicit) return undefined;
+			if (explicit.size > DEFAULT_ARTIFACT_MAX_BYTES) throw new Error("artifact_capacity_exceeded");
+			return new TextDecoder().decode(explicit.readRange(0, explicit.size));
+		} finally {
+			explicit?.close();
+		}
 	}
 
 	/**
