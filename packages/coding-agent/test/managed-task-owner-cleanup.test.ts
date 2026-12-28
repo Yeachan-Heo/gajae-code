@@ -45,7 +45,7 @@ import {
 	newSessionRootStore,
 	TaskArtifactOwnerAccessTestHooks,
 } from "../src/session/internal/task-artifact-owner-access";
-import { restoreManagedTaskArtifactOwner } from "../src/session/task-artifact-owner";
+import { ensureManagedTaskArtifactOwner, restoreManagedTaskArtifactOwner } from "../src/session/task-artifact-owner";
 import {
 	OWNER_DIRECTORY,
 	OWNER_MANIFEST,
@@ -674,6 +674,51 @@ describe("managed task-artifact owner cleanup", () => {
 		} finally {
 			owner.manager.getManagedStore()?.close();
 		}
+		const result = await deleteManagedSessionCandidate(
+			fixture.scope,
+			candidateFor(fixture.scope, fixture.transcriptPath),
+		);
+		if (result.kind === "error") throw new Error(JSON.stringify(result));
+		expect(result.kind).not.toBe("error");
+	});
+
+	it.each([
+		["recorded locator", true],
+		["existing owner directory", false],
+	] as const)("does not enroll a legacy owner manifest while retirement evidence is pending during %s ensure", async (_label, withLocator) => {
+		installWindowsOwnerHooks();
+		const fixture = makeFixture();
+		const manifestPath = path.join(fixture.ownerPath, OWNER_MANIFEST);
+		const manifestBefore = await Bun.file(manifestPath).bytes();
+		const manifestStatBefore = fs.lstatSync(manifestPath, { bigint: true });
+		const evidence = captureTaskArtifactOwnerDeletionEvidence(
+			taskArtifactOwnerStorageContextForScope(fixture.scope),
+			fixture.sessionId,
+			fixture.locator,
+		);
+		if (!evidence) throw new Error("pending_retirement_evidence_missing");
+		const prepared = await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...fixture.target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: evidence,
+		});
+		expect(prepared.state).toBe("prepared");
+
+		const owner = await ensureManagedTaskArtifactOwner(
+			taskArtifactOwnerStorageContextForScope(fixture.scope),
+			fixture.sessionId,
+			withLocator ? fixture.locator : undefined,
+		);
+		try {
+			expect(owner.locator).toEqual(fixture.locator);
+			expect(await Bun.file(manifestPath).bytes()).toEqual(manifestBefore);
+			const manifestStatAfter = fs.lstatSync(manifestPath, { bigint: true });
+			expect(manifestStatAfter.ino).toBe(manifestStatBefore.ino);
+			expect(manifestStatAfter.mtimeNs).toBe(manifestStatBefore.mtimeNs);
+		} finally {
+			owner.manager.getManagedStore()?.close();
+		}
+
 		const result = await deleteManagedSessionCandidate(
 			fixture.scope,
 			candidateFor(fixture.scope, fixture.transcriptPath),

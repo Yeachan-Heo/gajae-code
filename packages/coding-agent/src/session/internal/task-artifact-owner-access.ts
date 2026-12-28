@@ -34,7 +34,7 @@ export const TaskArtifactOwnerAccessTestHooks: {
 	resolveDirectoryIdentity?: DirectoryIdentityResolver;
 } = {};
 
-function ownerPlatform(): NodeJS.Platform {
+export function ownerPlatform(): NodeJS.Platform {
 	return TaskArtifactOwnerAccessTestHooks.platform ?? process.platform;
 }
 
@@ -182,6 +182,7 @@ type ResolvedOwnerLocatorManifest = {
 /** Restore options available only while the caller holds the owner lock. */
 export interface OwnerStoreOpenOptions {
 	readonly assertLockOwned?: () => void;
+	readonly skipLegacyVolumeGuidEnrollment?: boolean;
 }
 
 /**
@@ -324,7 +325,7 @@ export function openOwnerStoreWithLocator(
 	const reboundLocator = resolved.locator;
 	let manifest = resolved.manifest;
 	if (manifest.sessionId !== sessionId) throw new Error("task_artifact_owner_session_mismatch");
-	if (options?.assertLockOwned) {
+	if (options?.assertLockOwned && !options.skipLegacyVolumeGuidEnrollment) {
 		manifest = enrollLegacyOwnerVolumeGuid(
 			context,
 			rootStore,

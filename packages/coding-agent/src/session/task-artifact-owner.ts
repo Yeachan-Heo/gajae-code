@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ArtifactManager } from "./artifacts";
+import { discoverManagedGcSessionRetirementReceipts } from "./internal/managed-session-scope";
 import { acquireManagedLock, type ManagedSessionDescendantStore } from "./internal/managed-session-storage";
 import {
 	captureOwnerVolumeGuid,
@@ -10,6 +11,7 @@ import {
 	type OwnerStoreOpenOptions,
 	openOwnerStore,
 	openOwnerStoreWithLocator,
+	ownerPlatform,
 	reconcileOwnerLocatorManifest,
 } from "./internal/task-artifact-owner-access";
 import type { NativeDirectoryTreeSnapshot } from "./session-storage";
@@ -154,6 +156,26 @@ export function restoreManagedTaskArtifactOwner(
 	return result;
 }
 
+async function hasPendingTaskArtifactOwnerRetirement(
+	context: TaskArtifactOwnerStorageContext,
+	sessionId: string,
+	ownerId: string,
+): Promise<boolean> {
+	try {
+		const journals = await discoverManagedGcSessionRetirementReceipts({
+			agentDir: context.profileAgentDir,
+			sessionsRoot: context.sessionsRoot,
+		});
+		return journals.some(
+			({ receipt }) =>
+				receipt.sessionId === sessionId || receipt.taskArtifactOwnerDeletionEvidence.locator.ownerId === ownerId,
+		);
+	} catch {
+		// An unauthenticated inventory cannot prove the manifest is outside pending retirement evidence.
+		return true;
+	}
+}
+
 /** Establish or restore the logical-session owner under the captured managed sessions authority. */
 export async function ensureManagedTaskArtifactOwner(
 	context: TaskArtifactOwnerStorageContext,
@@ -174,9 +196,12 @@ export async function ensureManagedTaskArtifactOwner(
 
 	let result: ManagedTaskArtifactOwner | undefined;
 	const state: FailureState = { failed: false, value: undefined };
-	const ownerLockOptions: OwnerStoreOpenOptions = { assertLockOwned: () => lock.assertOwned() };
+	let ownerLockOptions: OwnerStoreOpenOptions = { assertLockOwned: () => lock.assertOwned() };
 	try {
 		lock.assertOwned();
+		if (ownerPlatform() === "win32" && (await hasPendingTaskArtifactOwnerRetirement(context, sessionId, ownerId))) {
+			ownerLockOptions = { assertLockOwned: () => lock.assertOwned(), skipLegacyVolumeGuidEnrollment: true };
+		}
 		if (locator) {
 			result = restoreManagedTaskArtifactOwner(context, sessionId, locator, ownerLockOptions);
 		} else {
