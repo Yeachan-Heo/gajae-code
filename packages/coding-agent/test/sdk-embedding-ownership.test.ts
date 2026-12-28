@@ -212,6 +212,18 @@ test("an already removed explicit branch root does not block strict close", asyn
 	expect((await fork.closeStrict()).kind).toBe("closed");
 });
 
+test("a regular file replacing a prepared local tree is preserved without blocking strict close", async () => {
+	const { cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({ file, cwd, directory: cwd });
+	const stage = await fork.prepareBranchedSession(fork.getLeafId()!);
+	const root = stage.sessionFile!.slice(0, -6);
+	await fs.rename(root, `${root}.previous`);
+	await Bun.write(root, "replacement");
+	await expect(fork.discardPreparedNewSession(stage)).rejects.toThrow(/not_directory|identity_mismatch|reparse_point/);
+	expect((await fork.closeStrict()).kind).toBe("closed");
+	expect(await Bun.file(root).text()).toBe("replacement");
+});
+
 test("unissued explicit first-turn branches release only their own empty tree after close", async () => {
 	const { cwd, file } = await transcript();
 	const fork = await forkEmbeddedSession({ file, cwd, directory: cwd });

@@ -12891,6 +12891,8 @@ export class SessionManager {
 			[
 				"fork_transcript_changed",
 				"fork_transcript_identity_unavailable",
+				"not_directory",
+				"reparse_point",
 				"identity_mismatch",
 				"source_changed",
 			].includes(sessionCleanupError.message);
