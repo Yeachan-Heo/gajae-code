@@ -20619,13 +20619,16 @@ export class AgentSession {
 		return "stopped";
 	}
 
-	async #settleEndpointOwnedWork(identity: GoalStopIdentity): Promise<"stopped" | "uncertain"> {
-		return this.#settleGoalStopOwnedWork(identity);
+	async #settleEndpointOwnedWork(
+		identity: GoalStopIdentity,
+		exactTurnJobs: TurnRegistrationKey[] = [],
+	): Promise<"stopped" | "uncertain"> {
+		return this.#settleGoalStopOwnedWork(identity, exactTurnJobs);
 	}
 
 	async #abortLocalGoalTurn(
 		identity: GoalStopIdentity,
-		options: { turnHandle?: string; expectedEpoch?: number } = {},
+		options: { turnHandle?: string; expectedEpoch?: number; lineageIdHash?: string } = {},
 	) {
 		// A late fallback must stay bound to the original turn: when the caller
 		// captured a handle and a successor now owns the session, do not abort it.
@@ -20640,7 +20643,16 @@ export class AgentSession {
 			// The foreground run may have ended while a goal-owned Bash/task job
 			// stays backgrounded; enumerate and settle the run's owned work
 			// instead of returning uncertainty with the process still running.
-			return { turn: "no_active_turn", ownedWork: await this.#settleEndpointOwnedWork(identity) };
+			const lineageIdHash = options.lineageIdHash ?? this.#turnLineageIdHash;
+			const attemptEpoch = options.lineageIdHash !== undefined ? options.expectedEpoch : this.getTerminalTurnEpoch();
+			const exactTurnJobs =
+				lineageIdHash !== undefined && attemptEpoch !== undefined
+					? findOwnedRegistrationsForTurn(lineageIdHash, attemptEpoch)
+					: [];
+			return {
+				turn: "no_active_turn",
+				ownedWork: await this.#settleEndpointOwnedWork(identity, exactTurnJobs),
+			};
 		}
 		const proof = await this.abortPromptAndWait(handle, {
 			graceMs: 1000,
@@ -20827,7 +20839,7 @@ export class AgentSession {
 		};
 		const abortLocally = async (
 			primary?: unknown,
-			options?: { turnHandle?: string; expectedEpoch?: number },
+			options?: { turnHandle?: string; expectedEpoch?: number; lineageIdHash?: string },
 		): Promise<unknown> => {
 			const local = await this.#abortLocalGoalTurn(identity, options);
 			if (abortStopped(local)) return local;
@@ -20849,7 +20861,11 @@ export class AgentSession {
 			const attemptEpoch = stopTurnScope?.attemptEpoch;
 			const activeTurnChanged = () => !sameSession() || generation !== this.#promptGeneration;
 			const finishLocally = async (primary?: unknown) => {
-				const result = await abortLocally(primary, { turnHandle: originalTurnHandle, expectedEpoch: attemptEpoch });
+				const result = await abortLocally(primary, {
+					turnHandle: originalTurnHandle,
+					expectedEpoch: attemptEpoch,
+					lineageIdHash,
+				});
 				if (activeTurnChanged())
 					return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
 				return result;

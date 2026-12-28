@@ -58,7 +58,9 @@ import {
 	lookupOwnedRegistration,
 	registerOwnedRegistration,
 	resetTerminalAbortRegistriesForTests,
+	resolveToolLineage,
 	type TurnRegistrationKey,
+	unbindToolLineage,
 	unregisterOwnedRegistration,
 } from "../src/session/terminal-abort";
 import { getWorkflowMutationDecision } from "../src/skill-state/workflow-mutation-guard";
@@ -1694,6 +1696,88 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(h.errors).toEqual([]);
 		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
 		expect(await h.session.retry()).toBe(false);
+	}, 15000);
+
+	test("force drop settles a no-goal turn's background job after the foreground ends during confirmation", async () => {
+		const h = await harness("steer", false, false, { goal: "none" });
+		const sessionId = h.manager.getSessionId();
+		const jobManager = new AsyncJobManager({ onJobComplete: async () => {} });
+		const previousManager = AsyncJobManager.instance();
+		AsyncJobManager.setInstance(jobManager);
+		vi.spyOn(AsyncJobManager, "endpointIdOf").mockReturnValue(sessionId);
+		const originalStreamFn = h.session.agent.streamFn;
+		let endTurn: (() => void) | undefined;
+		h.session.agent.streamFn = async (model, context, options) => {
+			const stream = await originalStreamFn(model, context, options);
+			if (h.requests() === 1) {
+				endTurn = () => {
+					const failed = {
+						...createAssistantMessage("ordinary turn failed"),
+						stopReason: "error" as const,
+						errorMessage: "provider failed",
+					};
+					stream.push({ type: "error", reason: "error", error: failed });
+					stream.end();
+				};
+			}
+			return stream;
+		};
+		let toolCallId: string | undefined;
+		let registration: TurnRegistrationKey | undefined;
+		try {
+			const prompt = h.session.prompt("No-goal turn with background work");
+			await h.started.promise;
+			for (let attempt = 0; attempt < 100 && !endTurn; attempt++) await Bun.sleep(1);
+			expect(endTurn).toBeDefined();
+			toolCallId = `no-goal-background-${crypto.randomUUID()}`;
+			await h.session.agent.beforeToolCall?.(
+				{ toolCall: { id: toolCallId, name: "bash" } } as never,
+				new AbortController().signal,
+			);
+			const binding = resolveToolLineage(toolCallId, sessionId);
+			expect(binding).toBeDefined();
+			const jobId = jobManager.register(
+				"bash",
+				"no-goal background job",
+				({ signal }) => {
+					const pending = Promise.withResolvers<string>();
+					if (signal.aborted) pending.resolve("cancelled");
+					else signal.addEventListener("abort", () => pending.resolve("cancelled"), { once: true });
+					return pending.promise;
+				},
+				{},
+			);
+			const job = jobManager.getJob(jobId)!;
+			registration = {
+				endpointGeneration: binding!.endpointGeneration,
+				lineageIdHash: binding!.lineageIdHash,
+				promptAttemptEpoch: binding!.promptAttemptEpoch,
+				endpointId: sessionId,
+				jobId,
+				jobGeneration: job.generation,
+			};
+			registerOwnedRegistration(registration, { isJobTerminal: () => false });
+
+			const approval = Promise.withResolvers<boolean>();
+			h.setConfirm(approval.promise);
+			const stopping = h.stop();
+			endTurn!();
+			await prompt.catch(() => {});
+			expect(h.session.isStreaming).toBe(false);
+			approval.resolve(true);
+			const result = await stopping;
+			expect(result).toMatchObject({
+				cancelled: true,
+				execution: { turn: "no_active_turn", ownedWork: "stopped" },
+			});
+			expect(lookupOwnedRegistration(jobId, job.generation, sessionId)).toBeUndefined();
+			expect(jobManager.getJob(jobId)?.status).toBe("cancelled");
+		} finally {
+			if (registration) unregisterOwnedRegistration(registration);
+			if (toolCallId) unbindToolLineage(toolCallId, sessionId);
+			await jobManager.dispose({ timeoutMs: 100 }).catch(() => {});
+			AsyncJobManager.setInstance(previousManager);
+		}
 	}, 15000);
 
 	test("a prompt cancelled during the goal hold check does not start afterward", async () => {
