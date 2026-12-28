@@ -1106,6 +1106,9 @@ describe("owner frame -> observability", () => {
 		"verified",
 		"validated",
 		"validated then restarted",
+		"recovered",
+		"direct recovered",
+		"recovered no SDK success",
 		"direct verified",
 		"direct cancelled",
 		"direct no SDK success",
@@ -1222,6 +1225,13 @@ describe("owner frame -> observability", () => {
 				},
 			});
 			let info = await owner.start();
+			if (history.includes("recovered")) {
+				expect(await callEndpoint(info.socketPath, { verb: "recover", input: {} })).toMatchObject({
+					ok: true,
+					state: { lifecycle: "finalizing" },
+				});
+				expect((await readEvents(root, SID, 0)).at(-1)?.kind).toBe("recover_classified");
+			}
 			if (history.startsWith("validated")) {
 				expect(await callEndpoint(info.socketPath, { verb: "validate", input: {} })).toMatchObject({ ok: true });
 				if (history === "validated then restarted") {
@@ -1249,6 +1259,8 @@ describe("owner frame -> observability", () => {
 					"verified",
 					"validated",
 					"validated then restarted",
+					"recovered",
+					"direct recovered",
 					"direct verified",
 					"multiple turns",
 					"turn before agent start",

@@ -285,6 +285,7 @@ function finalizingCompletion(
 			if (
 				kind !== "operate_resumed" &&
 				kind !== "classified:continue" &&
+				kind !== "recover_classified" &&
 				kind !== "rpc_activity" &&
 				kind !== "validated"
 			)
