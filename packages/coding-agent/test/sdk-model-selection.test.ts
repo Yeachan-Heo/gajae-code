@@ -23,9 +23,21 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	let tempDir: string;
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
+	let restorePresetRegistryRefresh: (() => void) | undefined;
+	let presetPublicationCapture: Array<() => void> | undefined;
 
 	beforeEach(async () => {
 		resetSettingsForTest();
+		presetPublicationCapture = undefined;
+		// Keep the background preset refresh on its 30s startup timer from calling
+		// raw.githubusercontent.com while a test is recording or blocking fetches (#8914).
+		const presetRefresh = vi
+			.spyOn(modelPresetRegistryModule, "refreshModelPresetRegistryInBackground")
+			.mockImplementation((_dependencies, onAccepted) => {
+				if (onAccepted) presetPublicationCapture?.push(onAccepted);
+				return async () => {};
+			});
+		restorePresetRegistryRefresh = () => presetRefresh.mockRestore();
 		tempDir = path.join(os.tmpdir(), `pi-sdk-model-selection-${Snowflake.next()}`);
 		fs.mkdirSync(tempDir, { recursive: true });
 		authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
@@ -40,6 +52,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		resetSettingsForTest();
 		await modelRegistry?.dispose();
 		authStorage?.close();
+		restorePresetRegistryRefresh?.();
+		restorePresetRegistryRefresh = undefined;
+		presetPublicationCapture = undefined;
 		if (tempDir && fs.existsSync(tempDir)) {
 			fs.rmSync(tempDir, { recursive: true, force: true });
 		}
@@ -348,6 +363,23 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(session.model?.id).toBe("runtime-global-b");
 		expect(session.thinkingLevel).toBe(Effort.High);
 		await session.dispose();
+	});
+
+	test("does not schedule the real background preset refresh timer", async () => {
+		const timerSpy = vi.spyOn(globalThis, "setTimeout");
+		const timerRegistry = new ModelRegistry(authStorage, path.join(tempDir, "preset-timer-models.yml"), undefined, {
+			agentDir: tempDir,
+		});
+		try {
+			expect(
+				timerSpy.mock.calls.some(
+					call => call[1] === modelPresetRegistryModule.MODEL_PRESET_REGISTRY_STARTUP_DELAY_MS,
+				),
+			).toBe(false);
+		} finally {
+			await timerRegistry.dispose();
+			timerSpy.mockRestore();
+		}
 	});
 
 	test("uses project default role C instead of machine-global B for a fresh session", async () => {
@@ -985,14 +1017,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
-	// Captures the real preset-publication callback each registry hands to the background refresher.
+	// Captures the real preset-publication callback each registry hands to the stubbed background refresher.
 	function capturePresetPublications(accepted: Array<() => void>) {
-		return vi
-			.spyOn(modelPresetRegistryModule, "refreshModelPresetRegistryInBackground")
-			.mockImplementation((_dependencies, onAccepted) => {
-				if (onAccepted) accepted.push(onAccepted);
-				return async () => {};
-			});
+		presetPublicationCapture = accepted;
+		return {
+			[Symbol.dispose]() {
+				if (presetPublicationCapture === accepted) presetPublicationCapture = undefined;
+			},
+		};
 	}
 
 	test("preset publication and scoped settings cannot expose a renamed endpoint to an active dispatch", async () => {
