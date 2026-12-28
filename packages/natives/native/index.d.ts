@@ -1508,14 +1508,17 @@ export declare function exactUnlinkDirectDetached(path: string, identity: Native
 export declare function exactUnlinkOpenFile(path: string, callerFd: number, quarantineName: string): NativeExactUnlinkResult
 
 /**
- * Quarantine and scrub one regular, single-link payload in its original parent,
- * preserving the original inode as durable zero-byte proof.
+ * Quarantine and scrub one regular, single-link payload in its original
+ * parent, preserving the original inode as durable zero-byte proof.
  *
  * This never uses the exchange placeholder protocol. The caller must bind the
  * parent, link count, byte hash and ctime; aliases, missing parent evidence,
  * unbound metadata or filesystems without no-replace rename fail closed. When
- * `path` already names the quarantine entry (same basename), an interrupted
- * detach is scrubbed in place.
+ * `path` already names the quarantine entry (same basename), the caller must
+ * supply a newly captured exact identity including the detached file's ctime;
+ * that generation and hash are revalidated before an authorized zero-byte
+ * payload may complete or any nonempty payload is scrubbed. Named Windows data
+ * streams and stream-specifying paths fail closed before mutation.
  */
 export declare function exactUnlinkRetained(path: string, identity: NativeExactFileIdentity): NativeExactUnlinkResult
 
@@ -2610,8 +2613,10 @@ export interface NativeExactUnlinkResult {
   ok: boolean
   code?: string
   /**
-   * True only when retained directory payloads were descriptor-scrubbed and
-   * every file plus containing directory namespace was fsynced before return.
+   * True only when every retained directory payload or retained regular-file
+   * payload was descriptor-scrubbed to zero bytes (or already matched an
+   * authorized zero-byte identity) and every retained file plus containing
+   * directory namespace was fsynced before return.
    */
   payloadDurable?: boolean
   /**
