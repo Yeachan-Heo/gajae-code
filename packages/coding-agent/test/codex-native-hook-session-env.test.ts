@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { GJC_SKIP_PROJECT_SETTINGS_ENV } from "../src/gjc-runtime/goal-mode-request";
 import { modeStatePath, sessionLogsDir } from "../src/gjc-runtime/session-layout";
 import { dispatchGjcNativeSkillHook } from "../src/hooks/native-skill-hook";
 
@@ -79,11 +80,10 @@ async function transcript(file: string, sessionId: string, text: string): Promis
 	);
 }
 
-async function runStop(
+async function runNativeHook(
 	root: string,
-	sessionId: string,
+	payload: Record<string, unknown>,
 	envPatch: Record<string, string | undefined>,
-	sessionFile?: string,
 ): Promise<Record<string, unknown> | null> {
 	const env: Record<string, string> = {};
 	for (const [key, value] of Object.entries(process.env)) {
@@ -93,13 +93,6 @@ async function runStop(
 		if (value === undefined) delete env[key];
 		else env[key] = value;
 	}
-	const payload: Record<string, unknown> = {
-		hook_event_name: "Stop",
-		cwd: root,
-		session_id: sessionId,
-		thread_id: sessionId,
-	};
-	if (sessionFile) payload.session_file = sessionFile;
 	const proc = Bun.spawn(["bun", path.resolve(import.meta.dir, "..", "src", "cli.ts"), "codex-native-hook"], {
 		cwd: root,
 		stdin: "pipe",
@@ -118,6 +111,86 @@ async function runStop(
 	const line = stdout.trim();
 	return line ? (JSON.parse(line) as Record<string, unknown>) : null;
 }
+
+async function runStop(
+	root: string,
+	sessionId: string,
+	envPatch: Record<string, string | undefined>,
+	sessionFile?: string,
+): Promise<Record<string, unknown> | null> {
+	const payload: Record<string, unknown> = {
+		hook_event_name: "Stop",
+		cwd: root,
+		session_id: sessionId,
+		thread_id: sessionId,
+	};
+	if (sessionFile) payload.session_file = sessionFile;
+	return await runNativeHook(root, payload, envPatch);
+}
+
+async function runUserPrompt(
+	root: string,
+	sessionId: string,
+	envPatch: Record<string, string | undefined>,
+): Promise<Record<string, unknown> | null> {
+	return await runNativeHook(
+		root,
+		{
+			hook_event_name: "UserPromptSubmit",
+			prompt: "$deep-interview clarify this",
+			cwd: root,
+			session_id: sessionId,
+			thread_id: sessionId,
+		},
+		envPatch,
+	);
+}
+
+describe("codex native hook project settings policy", () => {
+	it("uses the profile deep-interview threshold when the hook env skips project settings", async () => {
+		const root = await tempDir();
+		const home = path.join(root, "home");
+		const profile = path.join(root, "profile");
+		const projectConfig = path.join(root, ".gjc", "config.yml");
+		const profileConfig = path.join(profile, "config.yml");
+		await Promise.all([
+			fs.mkdir(path.join(root, ".gjc"), { recursive: true }),
+			fs.mkdir(home, { recursive: true }),
+			fs.mkdir(profile, { recursive: true }),
+		]);
+		await Bun.write(projectConfig, "gjc:\n  deepInterview:\n    ambiguityThreshold: 0.2\n");
+		await Bun.write(
+			profileConfig,
+			"startup:\n  networkPrewarm: false\ngjc:\n  deepInterview:\n    ambiguityThreshold: 0.8\n",
+		);
+		const env = {
+			HOME: home,
+			USERPROFILE: home,
+			GJC_CONFIG_DIR: undefined,
+			PI_CONFIG_DIR: undefined,
+			GJC_CODING_AGENT_DIR: profile,
+			PI_CODING_AGENT_DIR: profile,
+		};
+
+		const isolatedSessionId = "hook-skip-project-settings";
+		await runUserPrompt(root, isolatedSessionId, { ...env, [GJC_SKIP_PROJECT_SETTINGS_ENV]: "1" });
+		const isolatedState = (await Bun.file(modeStatePath(root, isolatedSessionId, "deep-interview")).json()) as {
+			threshold: number;
+			threshold_source: string;
+		};
+		expect(isolatedState.threshold).toBeCloseTo(0.8);
+		expect(await fs.realpath(isolatedState.threshold_source)).toBe(await fs.realpath(profileConfig));
+
+		const projectSessionId = "hook-include-project-settings";
+		await runUserPrompt(root, projectSessionId, { ...env, [GJC_SKIP_PROJECT_SETTINGS_ENV]: "0" });
+		const projectState = (await Bun.file(modeStatePath(root, projectSessionId, "deep-interview")).json()) as {
+			threshold: number;
+			threshold_source: string;
+		};
+		expect(projectState.threshold).toBeCloseTo(0.2);
+		expect(await fs.realpath(projectState.threshold_source)).toBe(await fs.realpath(projectConfig));
+	}, 60_000);
+});
 
 describe("codex native hook session env", () => {
 	it("does not read a transcript planted by the project dotenv", async () => {

@@ -2301,6 +2301,7 @@ async function handleSpecWrite(
 	cwd: string,
 	invocationCwd: string,
 	agentDir?: string,
+	skipProjectSettings?: boolean,
 ): Promise<DeepInterviewCommandResult> {
 	const resolved = await resolveSpecWriteArgs(args, cwd, invocationCwd);
 	const persisted = await persistDeepInterviewSpec(cwd, resolved);
@@ -2321,7 +2322,7 @@ async function handleSpecWrite(
 		const ralplanArgs = ["--deliberate", "--json"];
 		if (resolved.sessionId) ralplanArgs.push("--session-id", resolved.sessionId);
 		ralplanArgs.push(persisted.path);
-		const ralplanResult = await runNativeRalplanCommand(ralplanArgs, cwd, { agentDir });
+		const ralplanResult = await runNativeRalplanCommand(ralplanArgs, cwd, { agentDir, skipProjectSettings });
 		if (ralplanResult.status !== 0) {
 			throw new DeepInterviewCommandError(
 				ralplanResult.status,
@@ -2382,7 +2383,7 @@ export async function runNativeDeepInterviewCommand(
 		if (isDeepInterviewStageVerb(firstArg)) return await runDeepInterviewStageCommand(firstArg, restArgs, cwd);
 		if (hasFlag(args, "--crystallize")) return await handleCrystallize(args, cwd, invocationCwd);
 		if (isDeepInterviewSpecWriteInvocation(args))
-			return await handleSpecWrite(args, cwd, invocationCwd, options.agentDir);
+			return await handleSpecWrite(args, cwd, invocationCwd, options.agentDir, options.skipProjectSettings);
 		const resolved = await resolveDeepInterviewArgs(args, cwd, options.agentDir, options.skipProjectSettings);
 		if (!resolved.idea) {
 			throw new DeepInterviewCommandError(
