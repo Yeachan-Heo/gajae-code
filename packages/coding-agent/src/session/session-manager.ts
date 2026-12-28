@@ -411,6 +411,7 @@ import {
 	replaceSessionCommitMarkerCheckedSync,
 	SessionDeleteVerificationError,
 	SessionStorageExactReplacementCommittedError,
+	stagedPublicationOutcomeOf,
 } from "./session-storage";
 import { parseFirstJsonlLine } from "./session-transcript-header";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
@@ -4563,6 +4564,7 @@ export interface ForkPublication {
 type ForkTranscriptPublishConfirmation = {
 	readonly publishedSha256: string;
 	readonly publishedIdentity?: SessionStorageFileIdentity;
+	readonly unlinkPublishedExactSync?: (expectedSha256: string) => boolean;
 };
 
 function samePublishedTranscriptIdentity(
@@ -4608,6 +4610,13 @@ type ForkTranscriptPublication =
 			readonly sessionFile: string;
 			/** SHA-256 of the bytes installed by transcript publication. */
 			readonly publishedSha256: string;
+	  }
+	| {
+			readonly kind: "explicit-adapter";
+			readonly sessionFile: string;
+			/** SHA-256 of the bytes installed by transcript publication. */
+			readonly publishedSha256: string;
+			readonly unlinkPublishedExactSync: (expectedSha256: string) => boolean;
 	  };
 
 type ForkTranscriptPublicationRecorder = {
@@ -4642,6 +4651,13 @@ function createForkTranscriptPublicationRecorder(input: {
 					publishedSha256: confirmation.publishedSha256,
 					publishedIdentity: confirmation.publishedIdentity,
 				};
+			} else if (confirmation.unlinkPublishedExactSync) {
+				publication = {
+					kind: "explicit-adapter",
+					sessionFile,
+					publishedSha256: confirmation.publishedSha256,
+					unlinkPublishedExactSync: confirmation.unlinkPublishedExactSync,
+				};
 			} else if (input.storage instanceof MemorySessionStorage) {
 				publication = {
 					kind: "explicit-storage",
@@ -4658,7 +4674,20 @@ function createForkTranscriptPublicationRecorder(input: {
 		},
 		retarget: nextSessionFile => {
 			// Only an explicit file destination publishes via a private staging directory.
-			if (publication?.kind === "explicit-file") publication = { ...publication, sessionFile: nextSessionFile };
+			if (publication?.kind === "explicit-file") {
+				publication = { ...publication, sessionFile: nextSessionFile };
+				return;
+			}
+			if (publication?.kind === "explicit-adapter") {
+				const previousSessionFile = publication.sessionFile;
+				if (
+					!(input.storage instanceof FileSessionStorage) ||
+					!input.storage.retargetStagedWriterDestinationSync(previousSessionFile, nextSessionFile)
+				) {
+					throw new Error("fork_transcript_cleanup_not_retargetable");
+				}
+				publication = { ...publication, sessionFile: nextSessionFile };
+			}
 		},
 		current: () => publication,
 	};
@@ -4683,14 +4712,23 @@ function publishStagedForkTranscript(
 		staged.publishNoReplace();
 	} catch (error) {
 		const confirmedIdentity = staged.getConfirmedPublicationIdentity?.();
-		if (confirmedIdentity)
-			onPublished?.({ publishedSha256: confirmedIdentity.sha256, publishedIdentity: confirmedIdentity });
+		const unlinkPublishedExactSync = staged.unlinkPublishedExactSync?.bind(staged);
+		if (confirmedIdentity || (unlinkPublishedExactSync && stagedPublicationOutcomeOf(error) !== "not_published")) {
+			onPublished?.({
+				publishedSha256: confirmedIdentity ? confirmedIdentity.sha256 : publishedSha256,
+				...(confirmedIdentity ? { publishedIdentity: confirmedIdentity } : {}),
+				...(unlinkPublishedExactSync ? { unlinkPublishedExactSync } : {}),
+			});
+		}
 		throw error;
 	}
 	const publishedIdentity = staged.getPublicationIdentity?.() ?? staged.getConfirmedPublicationIdentity?.();
-	onPublished?.(
-		publishedIdentity ? { publishedSha256: publishedIdentity.sha256, publishedIdentity } : { publishedSha256 },
-	);
+	const unlinkPublishedExactSync = staged.unlinkPublishedExactSync?.bind(staged);
+	onPublished?.({
+		publishedSha256: publishedIdentity ? publishedIdentity.sha256 : publishedSha256,
+		...(publishedIdentity ? { publishedIdentity } : {}),
+		...(unlinkPublishedExactSync ? { unlinkPublishedExactSync } : {}),
+	});
 }
 
 function pruneResidentCacheEntries(snapshot: native.NativeDirectoryTreeSnapshot): native.NativeDirectoryTreeSnapshot {
@@ -10469,6 +10507,12 @@ export class SessionManager {
 			if (!this.#storage.existsSync(publication.sessionFile)) return;
 			verifyForkTranscriptPublishedBounded(this.#storage, publication.sessionFile, publication.publishedSha256);
 			await this.#storage.unlink(publication.sessionFile);
+			return;
+		}
+		if (publication.kind === "explicit-adapter") {
+			if (!this.#storage.existsSync(publication.sessionFile)) return;
+			if (!publication.unlinkPublishedExactSync(publication.publishedSha256))
+				throw new Error("fork_transcript_changed");
 			return;
 		}
 		const expected = publication.publishedIdentity;
@@ -20264,10 +20308,17 @@ export class SessionManager {
 			} catch {
 				// Preserve the staging failure.
 			}
-			try {
-				this.#storage.unlinkSync(tempPath);
-			} catch {
-				// A successfully published temp may already have been removed by cleanup.
+			// Only remove the generated temp path through the writer's own
+			// identity-bound conditional deletion, which closes the check-to-unlink
+			// race. A path replaced by another writer or lacking exact deletion is
+			// preserved for reconciliation.
+			const publishedIdentity = staged.getPublicationIdentity?.() ?? staged.getConfirmedPublicationIdentity?.();
+			if (publishedIdentity) {
+				try {
+					staged.unlinkPublishedExactSync?.(publishedIdentity.sha256);
+				} catch {
+					// The temp path is absent, unreadable, replaced, or not provably owned.
+				}
 			}
 			throw toError(error);
 		}
@@ -30273,6 +30324,10 @@ export class SessionManager {
 					if (!capturedStaging.ok || !capturedStaging.snapshot)
 						throw new Error(capturedStaging.code ?? "fork_staging_snapshot_failed");
 					privateStagingSnapshot = capturedStaging.snapshot;
+					// Bind cleanup to the final path before publishing the directory, so a
+					// post-publication failure cannot leave adapter cleanup aimed at the
+					// now-absent staging path.
+					recorder.retarget(finalSessionFile);
 					fsyncManagedArtifactTree(privateStagingDir);
 					onPublicationStarted?.();
 					const outcome = classifyNativePublishOutcome(
@@ -30292,7 +30347,6 @@ export class SessionManager {
 						throw failure;
 					}
 					privateStagingPublished = true;
-					recorder.retarget(finalSessionFile);
 					const terminal = nativeSessionManager().snapshotDirectoryTree(dir);
 					if (
 						!terminal.ok ||
