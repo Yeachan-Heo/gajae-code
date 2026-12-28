@@ -453,6 +453,73 @@ describe("ArtifactSearchIndex", () => {
 		expect(() => index.lookup("1")).toThrow("artifact_search_index_closed");
 	});
 
+	it("uses unicode61 case folding for both original and decomposed query text", () => {
+		const index = createIndex("session-a", (_session, id) => record(id, "İstanbul café"));
+		index.index("1");
+		for (const query of ["İstanbul", "café"]) expect(fulltextIds(index.search(query))).toEqual(["1"]);
+	});
+
+	it("rejects nested mutations during revalidation and releases the guard afterwards", () => {
+		let nested = false;
+		const errors: string[] = [];
+		const index = createIndex("session-a", (_session, id) => {
+			if (nested && id === "2") {
+				for (const mutate of [() => index.index("1"), () => index.delete("1")]) {
+					try {
+						mutate();
+					} catch (error) {
+						errors.push(String(error));
+					}
+				}
+			}
+			return record(id, nested && id === "1" ? "beta" : "alpha");
+		});
+		index.index("1");
+		index.index("2");
+		nested = true;
+		expect(fulltextIds(index.search("alpha"))).toEqual(["2"]);
+		expect(errors).toEqual(["Error: artifact_search_reader_reentry", "Error: artifact_search_reader_reentry"]);
+		index.index("1");
+		expect(fulltextIds(index.search("beta"))).toEqual(["1"]);
+	});
+
+	it("does not deliver exact or ranked results if the reader closes its scope", () => {
+		for (const query of ["1", "alpha"]) {
+			let close = false;
+			const ids: string[] = [];
+			const index = createIndex("session-a", (_session, id) => {
+				if (close) {
+					ids.push(id);
+					index.close();
+				}
+				return record(id, "alpha");
+			});
+			index.index("1");
+			index.index("2");
+			close = true;
+			expect(() => index.search(query)).toThrow("artifact_search_index_closed");
+			expect(ids).toEqual(["1"]);
+		}
+	});
+
+	it("isolates a throwing body getter without evicting the committed row", () => {
+		let unavailable = false;
+		const index = createIndex("session-a", (_session, id) => ({
+			...record(id, "alpha"),
+			get body() {
+				if (unavailable && id === "1") throw new Error("temporarily offline");
+				return "alpha";
+			},
+		}));
+		index.index("1");
+		index.index("2");
+		unavailable = true;
+		expect(index.lookup("1")).toBeNull();
+		expect(fulltextIds(index.search("alpha"))).toEqual(["2"]);
+		unavailable = false;
+		expect(fulltextIds(index.search("alpha"))).toEqual(["1", "2"]);
+	});
+
 	it("rejects invalid construction options and ids", () => {
 		expect(() => new ArtifactSearchIndex({ sessionId: "", readCommitted: () => null })).toThrow(
 			"artifact_search_invalid_session",

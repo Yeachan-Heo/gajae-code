@@ -20,7 +20,7 @@ const MAX_METADATA_CHARS = 256;
 const ARTIFACT_ID_RE = /^\d+$/;
 const ARTIFACT_SCHEME_PREFIX_RE = /^artifact:/i;
 const ARTIFACT_ADDRESS_RE = /^artifact:\/\/(\d+)$/i;
-const QUERY_TOKEN_SPLIT_RE = /[^\p{L}\p{N}]+/u;
+const QUERY_TOKEN_SPLIT_RE = /[^\p{L}\p{M}\p{N}]+/u;
 
 export interface ArtifactCommittedRecord {
 	readonly id: string;
@@ -140,10 +140,8 @@ function sha256Text(value: string): string {
 }
 
 function tokenizeQuery(query: string): string[] {
-	const tokens = query
-		.toLowerCase()
-		.split(QUERY_TOKEN_SPLIT_RE)
-		.filter(token => token.length > 0);
+	// Let unicode61 fold case; JavaScript lowercasing can introduce combining marks.
+	const tokens = query.split(QUERY_TOKEN_SPLIT_RE).filter(token => /[\p{L}\p{N}]/u.test(token));
 	if (tokens.length > ARTIFACT_SEARCH_MAX_QUERY_TOKENS) {
 		throw new Error("artifact_search_query_limit_exceeded");
 	}
@@ -277,6 +275,7 @@ export class ArtifactSearchIndex {
 	readonly #pending = new Set<string>();
 	#drain?: PromiseWithResolvers<void>;
 	#failedAdmissions = 0;
+	#reading = false;
 	#pumpRunning = false;
 	#closed = false;
 
@@ -297,6 +296,24 @@ export class ArtifactSearchIndex {
 
 	#assertOpen(): void {
 		if (this.#closed) throw new Error("artifact_search_index_closed");
+		if (this.#reading) throw new Error("artifact_search_reader_reentry");
+	}
+
+	/** Snapshot getters inside the same guard as the callback. A reader can
+	 * close the scope, but cannot mutate rows while a search holds their IDs. */
+	#snapshot(id: string): ArtifactCommittedRecord | null {
+		this.#assertOpen();
+		this.#reading = true;
+		try {
+			const raw = this.#readCommitted(this.#sessionId, id);
+			if (raw == null) return null;
+			const record = parseCommittedRecord(raw);
+			if (!record || record.id !== id) throw new Error("artifact_search_invalid_record");
+			return record;
+		} finally {
+			this.#reading = false;
+			this.#assertOpen();
+		}
 	}
 
 	/**
@@ -311,14 +328,10 @@ export class ArtifactSearchIndex {
 	}
 
 	#indexOne(id: string): ArtifactIndexResult {
-		const raw = this.#readCommitted(this.#sessionId, id);
-		if (raw == null) {
+		const record = this.#snapshot(id);
+		if (!record) {
 			this.#removeIndexed(id);
 			return { status: "not_committed" };
-		}
-		const record = parseCommittedRecord(raw);
-		if (!record || record.id !== id) {
-			throw new Error("artifact_search_invalid_record");
 		}
 		const bytes = Buffer.byteLength(record.body, "utf8");
 		if (bytes > ARTIFACT_SEARCH_MAX_BODY_BYTES) {
@@ -541,27 +554,22 @@ export class ArtifactSearchIndex {
 	}
 
 	#readExact(id: string): ArtifactExactCandidate | null {
-		let raw: ArtifactCommittedRecord | null;
 		try {
-			raw = this.#readCommitted(this.#sessionId, id);
+			return this.#snapshot(id) ? { id } : null;
 		} catch {
+			this.#assertOpen();
 			return null;
 		}
-		if (raw == null) return null;
-		const record = parseCommittedRecord(raw);
-		if (!record || record.id !== id) return null;
-		return { id: record.id };
 	}
 
 	#revalidate(row: SearchRow): "valid" | "stale" | "unavailable" {
-		let raw: ArtifactCommittedRecord | null;
+		let record: ArtifactCommittedRecord | null;
 		try {
-			raw = this.#readCommitted(this.#sessionId, row.artifactId);
+			record = this.#snapshot(row.artifactId);
 		} catch {
+			this.#assertOpen();
 			return "unavailable";
 		}
-		if (raw == null) return "stale";
-		const record = parseCommittedRecord(raw);
 		if (!record) return "stale";
 		if (record.id !== row.artifactId || record.generation !== row.generation || record.digest !== row.digest) {
 			return "stale";
