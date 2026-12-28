@@ -30,7 +30,11 @@ import {
 	parseAuthenticatedWorkerResponse,
 } from "@gajae-code/coding-agent/exec/bash-shell-supervisor";
 import { IsolatedShell } from "@gajae-code/coding-agent/exec/isolated-shell";
-import { DEFAULT_MAX_BYTES, ORIGINAL_ARTIFACT_UNAVAILABLE } from "@gajae-code/coding-agent/session/streaming-output";
+import {
+	DEFAULT_MAX_BYTES,
+	ORIGINAL_ARTIFACT_UNAVAILABLE,
+	runWithOutputRedaction,
+} from "@gajae-code/coding-agent/session/streaming-output";
 import * as confineSandbox from "@gajae-code/coding-agent/tools/confine-sandbox";
 import { formatArtifactReference } from "@gajae-code/coding-agent/tools/output-meta";
 import * as shellSnapshot from "@gajae-code/coding-agent/utils/shell-snapshot";
@@ -428,7 +432,13 @@ describe("executeBash", () => {
 		}
 	}, 10_000);
 
+	const secret = "secret-credential-at-byte-limit";
 	for (const scenario of [
+		{
+			name: "sensitive failure",
+			saved: { status: "failed", diagnostic: "x".repeat(256 - secret.length) + secret } as const,
+			footer: "",
+		},
 		{
 			name: "complete",
 			saved: { status: "saved", artifactId: "minimized-complete", complete: true, omittedBytes: undefined } as const,
@@ -471,23 +481,25 @@ describe("executeBash", () => {
 			let saveCalls = 0;
 			let publishCalls = 0;
 			let observedOriginal: string | undefined;
-			const result = await executeBash("unused", {
-				cwd: tempDir,
-				timeout: 5_000,
-				oneShot: true,
-				disableShellSnapshot: true,
-				spillThreshold: 1024,
-				headBytes: 0,
-				artifactPublisher: async () => {
-					publishCalls += 1;
-					return { status: "published", artifactId: "terminal-republish" };
-				},
-				onMinimizedSave: async (original: string) => {
-					saveCalls += 1;
-					observedOriginal = original;
-					return scenario.saved;
-				},
-			});
+			const result = await runWithOutputRedaction([secret], () =>
+				executeBash("unused", {
+					cwd: tempDir,
+					timeout: 5_000,
+					oneShot: true,
+					disableShellSnapshot: true,
+					spillThreshold: 1024,
+					headBytes: 0,
+					artifactPublisher: async () => {
+						publishCalls += 1;
+						return { status: "published", artifactId: "terminal-republish" };
+					},
+					onMinimizedSave: async (original: string) => {
+						saveCalls += 1;
+						observedOriginal = original;
+						return scenario.saved;
+					},
+				}),
+			);
 
 			expect(saveCalls).toBe(1);
 			expect(observedOriginal).toBe(originalText);
@@ -503,6 +515,10 @@ describe("executeBash", () => {
 				expect(result.artifactTruncatedBytes).toBe(scenario.saved.omittedBytes);
 				expect(result.artifactFailureDiagnostic).toBeUndefined();
 				expect(result.output).toContain(scenario.footer);
+			} else if (scenario.saved.status === "failed") {
+				expect(result.artifactFailureDiagnostic).toBe("failed: artifact save rejected");
+				expect(result.output).toContain("Bash output artifact save failed: artifact save rejected");
+				expect(JSON.stringify(result)).not.toContain("secret-credential");
 			} else {
 				expect(result.artifactId).toBeUndefined();
 				expect(result.artifactTruncatedBytes).toBeUndefined();

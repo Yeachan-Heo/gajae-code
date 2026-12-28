@@ -215,7 +215,7 @@ import {
 	sameModelConfiguration,
 } from "./provider-send-freshness";
 import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHandle } from "./session-work-lease";
-import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
+import { boundArtifactSaveDiagnostic, DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
 import {
 	fenceClippedCompactionText,
 	RECOVERY_GOAL_ID_MAX,
@@ -2391,14 +2391,6 @@ export function isSessionDisposalIncompleteError(error: unknown): error is Sessi
 	return error instanceof Error && error.name === "SessionDisposalIncompleteError";
 }
 
-const AGENT_BASH_ARTIFACT_SAVE_DIAGNOSTIC_MAX_BYTES = 256;
-
-function boundAgentBashArtifactSaveDiagnostic(error: unknown): string {
-	const message = (error instanceof Error ? error.message : String(error)).replace(/\s+/gu, " ").trim();
-	const normalized = message || "unknown storage error";
-	return truncateHeadBytes(normalized, AGENT_BASH_ARTIFACT_SAVE_DIAGNOSTIC_MAX_BYTES).text;
-}
-
 function summarizeAgentBashArtifactSave(
 	artifactId: string,
 	originalText: string,
@@ -2425,7 +2417,7 @@ export async function saveAgentBashOriginalArtifact(
 		if (!artifactId) return { status: "unavailable" };
 		return summarizeAgentBashArtifactSave(artifactId, originalText);
 	} catch (error) {
-		return { status: "failed", diagnostic: boundAgentBashArtifactSaveDiagnostic(error) };
+		return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(error) };
 	}
 }
 

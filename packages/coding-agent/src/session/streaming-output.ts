@@ -153,6 +153,21 @@ function columnHeadEndBeforeOpenPrefix(text: string, end: number, secrets: reado
 
 const ARTIFACT_WRITER_DIAGNOSTIC_MAX_BYTES = 256;
 
+/** Never expose a secret prefix by clipping an error before redaction. */
+export function boundArtifactSaveDiagnostic(error: unknown): string {
+	const rejected = "artifact save rejected";
+	try {
+		const raw = error instanceof Error ? error.message : String(error);
+		if (typeof raw !== "string" || Buffer.byteLength(raw) > ARTIFACT_WRITER_DIAGNOSTIC_MAX_BYTES) return rejected;
+		const message = raw.replace(/\s+/gu, " ").trim() || "unknown storage error";
+		if (activePlainSecrets()?.some(secret => secret && (raw.includes(secret) || message.includes(secret))))
+			return rejected;
+		return Buffer.byteLength(`failed: ${message}`) <= ARTIFACT_WRITER_DIAGNOSTIC_MAX_BYTES ? message : rejected;
+	} catch {
+		return rejected;
+	}
+}
+
 /**
  * Terminal publisher used when managed artifact storage exposes an ID but no
  * writable pathname. The sink supplies raw content retained up to its artifact
@@ -2059,10 +2074,7 @@ export class OutputSink {
 	#recordTerminalArtifactDiagnostic(kind: "unavailable" | "failed", error?: unknown): void {
 		if (this.#artifactFailureDiagnostic) return;
 		const message =
-			error === undefined
-				? "terminal artifact publisher unavailable"
-				: (error instanceof Error ? error.message : String(error)).replace(/\s+/gu, " ").trim() ||
-					"unknown publication error";
+			error === undefined ? "terminal artifact publisher unavailable" : boundArtifactSaveDiagnostic(error);
 		this.#artifactFailureDiagnostic = truncateHeadBytes(
 			`${kind}: ${message}`,
 			ARTIFACT_WRITER_DIAGNOSTIC_MAX_BYTES,

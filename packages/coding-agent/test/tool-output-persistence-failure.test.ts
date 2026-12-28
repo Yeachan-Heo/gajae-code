@@ -200,6 +200,50 @@ for (const [path, name, cap] of [
 	});
 }
 
+test("redaction alone does not create a truncation notice for a complete Bash result", async () => {
+	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-masked-complete-"));
+	const settings = Settings.isolated({ "secrets.enabled": true, "tools.maxInlineResultBytes": 1 });
+	const project = vi.spyOn(settings, "getCwd").mockReturnValue(cwd);
+	const agent = vi.spyOn(settings, "getAgentDir").mockReturnValue(path.join(cwd, "agent"));
+	try {
+		await Bun.write(path.join(cwd, ".gjc", "secrets.yml"), `- type: plain\n  content: "${secret}"`);
+		const text = `${secret.repeat(44)}\nBash output artifact save failed: disk full`;
+		const bytes = Buffer.byteLength(text);
+		expect(bytes).toBeGreaterThan(1024);
+		const tool = wrapToolWithMetaNotice({
+			name: "bash",
+			description: "",
+			parameters: {},
+			execute: async () => ({
+				content: [{ type: "text", text }],
+				details: {
+					meta: {
+						truncation: {
+							direction: "tail",
+							truncatedBy: "bytes",
+							totalLines: 2,
+							outputLines: 2,
+							totalBytes: bytes,
+							outputBytes: bytes,
+							noticeOwner: "body",
+							artifactFailureNoticeOwner: "body",
+							artifactFailureDiagnostic: "failed: disk full",
+						},
+					},
+				},
+			}),
+		} as unknown as AgentTool);
+		const result = await tool.execute("call", {}, undefined, undefined, { settings } as AgentToolContext);
+		const block = result.content[0];
+		if (block.type !== "text") throw new Error("Missing masked output");
+		expect(block.text).toBe(`${"[REDACTED]".repeat(44)}\nBash output artifact save failed: disk full`);
+	} finally {
+		agent.mockRestore();
+		project.mockRestore();
+		await fs.rm(cwd, { recursive: true, force: true });
+	}
+});
+
 test("re-truncation masks plain secrets in a failed-save diagnostic and the model body", async () => {
 	const diagnostic = `failed: storage rejected ${secret}-sensitive-suffix and sensitive-suffix-private-end`;
 	const original: AgentToolResult = {

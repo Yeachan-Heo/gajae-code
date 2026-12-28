@@ -48,8 +48,10 @@ import type { FoldAdapter } from "../session/fold-coordinator";
 import type { SessionArtifactPublication } from "../session/session-manager";
 import {
 	awaitBoundedArtifactOperation,
+	boundArtifactSaveDiagnostic,
 	DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS,
 	DEFAULT_ARTIFACT_MAX_BYTES,
+	ORIGINAL_ARTIFACT_UNAVAILABLE,
 	OutputSink,
 	type OutputSummary,
 	streamTailUpdates,
@@ -121,7 +123,6 @@ import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 
 export const BASH_DEFAULT_PREVIEW_LINES = 10;
 const BASH_ERROR_MAX_BYTES = 4096;
-const ARTIFACT_SAVE_DIAGNOSTIC_MAX_BYTES = 256;
 const BASH_ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MASTER_CAPABILITY_ENV = "GJC_MASTER_CAPABILITY";
 // Managed-owner env vars that must be scrubbed from child processes.
@@ -172,20 +173,6 @@ const READ_ONLY_BASH_ENV: Record<string, string> = {
 
 export type BashOriginalArtifactSaveResult = BashArtifactSaveResult;
 
-const ARTIFACT_SAVE_REJECTED_DIAGNOSTIC = "artifact save rejected";
-
-function boundArtifactSaveDiagnostic(error: unknown): string {
-	let message: string;
-	try {
-		message = error instanceof Error ? error.message : String(error);
-		if (typeof message !== "string") return ARTIFACT_SAVE_REJECTED_DIAGNOSTIC;
-	} catch {
-		message = ARTIFACT_SAVE_REJECTED_DIAGNOSTIC;
-	}
-	const normalized = message.replace(/\s+/gu, " ").trim() || "unknown storage error";
-	return truncateHeadBytes(normalized, ARTIFACT_SAVE_DIAGNOSTIC_MAX_BYTES).text;
-}
-
 function failedArtifactSaveDiagnostic(diagnostic: string): string {
 	return diagnostic.startsWith("failed:") || diagnostic.startsWith("unavailable:")
 		? diagnostic
@@ -215,7 +202,7 @@ function artifactSaveResultNotice(
 ): string | undefined {
 	if (result.status === "failed") return bashArtifactSaveFailureNotice(result.diagnostic);
 	if (result.status === "unavailable" && !hasAlternateCompleteArtifact) {
-		return "Bash output artifact unavailable: full original output could not be stored because artifact storage is unavailable.";
+		return `Bash output artifact unavailable: ${ORIGINAL_ARTIFACT_UNAVAILABLE}`;
 	}
 	return undefined;
 }
@@ -424,6 +411,8 @@ async function prepareClientTerminalOutput(
 		if (artifactSaveResult.status === "saved") appendRawArtifactFooter(summary, artifactSaveResult);
 		else if (artifactSaveResult.status === "failed") {
 			summary.artifactFailureDiagnostic = failedArtifactSaveDiagnostic(artifactSaveResult.diagnostic);
+		} else {
+			summary.artifactFailureDiagnostic = `unavailable: ${ORIGINAL_ARTIFACT_UNAVAILABLE}`;
 		}
 	}
 	const artifactSaveNotice = artifactSaveResult

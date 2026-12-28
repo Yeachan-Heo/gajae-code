@@ -60,6 +60,8 @@ export interface TruncationMeta {
 	artifactTruncatedBytes?: number;
 	/** Bounded diagnostic when artifact writer creation, write, or finalization failed. */
 	artifactFailureDiagnostic?: string;
+	/** A second cut retained the reference but still needs its own range notice. */
+	artifactReferenceOwner?: "body";
 	/** Failure notice is already rendered in the tool body; omit duplicate notice text. */
 	artifactFailureNoticeOwner?: "body";
 	/** Next offset for pagination (head truncation only) */
@@ -604,16 +606,22 @@ export function formatArtifactReference(artifactId: string, artifactTruncatedByt
 }
 
 function formatTruncationArtifactNotice(truncation: TruncationMeta): string {
-	const reference = truncation.artifactId
-		? formatArtifactReference(truncation.artifactId, truncation.artifactTruncatedBytes)
-		: undefined;
+	const reference =
+		truncation.artifactId && truncation.artifactReferenceOwner !== "body"
+			? formatArtifactReference(truncation.artifactId, truncation.artifactTruncatedBytes)
+			: undefined;
 	if (truncation.artifactFailureDiagnostic && truncation.artifactFailureNoticeOwner !== "body") {
 		const failure = `Artifact storage failed: ${truncation.artifactFailureDiagnostic}`;
 		if (reference) return `${reference}; ${failure}`;
 		return failure;
 	}
 	if (reference) return reference;
-	if (truncation.artifactFailureNoticeOwner === "body" || !truncation.artifactTruncatedBytes) return "";
+	if (
+		truncation.artifactReferenceOwner === "body" ||
+		truncation.artifactFailureNoticeOwner === "body" ||
+		!truncation.artifactTruncatedBytes
+	)
+		return "";
 	return `Artifact storage omitted at least ${formatBytes(truncation.artifactTruncatedBytes ?? 0)}; no artifact reference is available`;
 }
 
@@ -743,8 +751,12 @@ export function formatOutputNotice(meta: OutputMeta | undefined): string {
  * Returns null if no truncation metadata present.
  */
 export function formatStyledTruncationWarning(meta: OutputMeta | undefined, theme: Theme): string | null {
-	const truncation = meta?.truncation;
-	if (!truncation) return null;
+	const message = meta?.truncation && formatTruncationFooter(meta.truncation);
+	return message ? theme.fg("warning", wrapBrackets(message, theme)) : null;
+}
+
+/** Show real truncation in the terminal without repeating body-owned notices. */
+export function formatTruncationFooter(truncation: TruncationMeta): string | null {
 	if (
 		truncation.noticeOwner === "body" &&
 		truncation.totalBytes === truncation.outputBytes &&
@@ -761,8 +773,7 @@ export function formatStyledTruncationWarning(meta: OutputMeta | undefined, them
 					artifactFailureDiagnostic: undefined,
 				}
 			: truncation;
-	const message = formatTruncationMetaNotice(warningMeta);
-	return theme.fg("warning", wrapBrackets(message, theme));
+	return formatTruncationMetaNotice(warningMeta);
 }
 
 /**
@@ -1439,16 +1450,37 @@ function inlineExcerpt(
 					...artifactFailureNoticeOwnerProp,
 				};
 
+	if (
+		!truncated.truncated &&
+		priorTruncation?.noticeOwner === "body" &&
+		truncationMeta.artifactFailureNoticeOwner === "body" &&
+		!artifactId
+	) {
+		// Redaction alone may shrink the entire result below the cap.
+		truncationMeta.noticeOwner = "body";
+		if (
+			priorTruncation.totalBytes === priorTruncation.outputBytes &&
+			priorTruncation.totalLines === priorTruncation.outputLines
+		) {
+			truncationMeta.totalBytes = outputBytes;
+			truncationMeta.totalLines = outputLines;
+		}
+	}
 	if (artifactId && artifactId === priorTruncation?.artifactId) {
 		const omitted = priorTruncation.artifactTruncatedBytes;
 		if (omitted !== undefined) truncationMeta.artifactTruncatedBytes = omitted;
 		const reference = omitted ? formatArtifactReference(artifactId, omitted) : `artifact://${artifactId}`;
 		if (
-			priorTruncation.noticeOwner === "body" &&
-			truncated.content.includes(reference) &&
-			(!priorArtifactFailureDiagnostic || truncationMeta.artifactFailureNoticeOwner === "body")
+			(priorTruncation.noticeOwner === "body" || priorTruncation.artifactReferenceOwner === "body") &&
+			truncated.content.includes(reference)
 		) {
-			truncationMeta.noticeOwner = "body";
+			truncationMeta.artifactReferenceOwner = "body";
+			if (
+				!truncated.truncated &&
+				priorTruncation.noticeOwner === "body" &&
+				(!priorArtifactFailureDiagnostic || truncationMeta.artifactFailureNoticeOwner === "body")
+			)
+				truncationMeta.noticeOwner = "body";
 		}
 	}
 	const artifactFailureDiagnostic =

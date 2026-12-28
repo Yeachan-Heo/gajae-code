@@ -17,6 +17,7 @@ import { Settings, type ShellMinimizerSettings } from "../config/settings";
 import { formatCrashDiagnosticNotice, writeCrashReport } from "../debug/crash-diagnostics";
 import {
 	awaitBoundedArtifactOperation,
+	boundArtifactSaveDiagnostic,
 	DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS,
 	DEFAULT_ARTIFACT_MAX_BYTES,
 	DEFAULT_MAX_BYTES,
@@ -302,7 +303,9 @@ function normalizeMinimizedSaveResult(value: BashMinimizedSaveReturn, originalTe
 	if (!("status" in value)) {
 		return normalizeExplicitSavedArtifact(value.artifactId, value.complete, value.omittedBytes);
 	}
-	if (value.status !== "saved") return value;
+	if (value.status === "failed")
+		return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(value.diagnostic) };
+	if (value.status === "unavailable") return value;
 	return normalizeExplicitSavedArtifact(value.artifactId, value.complete, value.omittedBytes);
 }
 

@@ -330,6 +330,7 @@ describe("BashTool ACP terminal routing", () => {
 		expect(result.details?.meta?.truncation?.outputBytes).toBeLessThanOrEqual(12 * 1024);
 		expect(text).toContain(tailSentinel);
 		expect(text).toContain("for retained output");
+		expect(text).toContain("Showing");
 		expect(text).toContain("omitted by the artifact storage cap");
 		expect(text.match(/artifact:\/\/acp-partial-output/gu)).toHaveLength(1);
 		expect(text.match(/for retained output/gu)).toHaveLength(1);
@@ -390,70 +391,79 @@ describe("BashTool ACP terminal routing", () => {
 		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
 	});
 
-	it("does not retry an unsettled ACP original save through the result wrapper", async () => {
-		const tailSentinel = "ACP-WRAPPED-TAIL";
-		const line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
-		const lineCount = Math.floor((40 * 1024 - tailSentinel.length - 1) / line.length);
-		const remainder = 40 * 1024 - tailSentinel.length - 1 - lineCount * line.length;
-		const output = `${line.repeat(lineCount)}${"x".repeat(remainder)}${tailSentinel}\n`;
-		expect(Buffer.byteLength(output)).toBe(40 * 1024);
+	for (const unavailable of [false, true]) {
+		it(`does not retry an ${unavailable ? "unavailable" : "unsettled"} ACP original save through the result wrapper`, async () => {
+			const tailSentinel = "ACP-WRAPPED-TAIL";
+			const line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+			const lineCount = Math.floor((40 * 1024 - tailSentinel.length - 1) / line.length);
+			const remainder = 40 * 1024 - tailSentinel.length - 1 - lineCount * line.length;
+			const output = `${line.repeat(lineCount)}${"x".repeat(remainder)}${tailSentinel}\n`;
+			expect(Buffer.byteLength(output)).toBe(40 * 1024);
 
-		const manager = SessionManager.inMemory();
-		const pendingSave = Promise.withResolvers<string | undefined>();
-		let saveCalls = 0;
-		const saveArtifact = spyOn(manager, "saveArtifact").mockImplementation(async () => {
-			saveCalls += 1;
-			if (saveCalls > 1) return "false-second-save-artifact";
-			return await pendingSave.promise;
-		});
-		const handle: ClientBridgeTerminalHandle = {
-			terminalId: "term-unsettled-original-save",
-			waitForExit: async () => ({ exitCode: 0, signal: null }),
-			currentOutput: async () => ({ output, truncated: false }),
-			kill: async () => {},
-			release: async () => {},
-		};
-		const bridge: ClientBridge = {
-			capabilities: { terminal: true },
-			createTerminal: async () => handle,
-		};
-		const session = makeSession(bridge, {
-			tailKiB: 20,
-			saveArtifact: (content, type) => manager.saveArtifact(content, type),
-		});
-		const tool = wrapToolWithMetaNotice(new BashTool(session));
-		const settings = Settings.isolated({
-			"tools.bashOutputTailBytes": 20,
-			"tools.bashOutputHeadBytes": 0,
-			"tools.maxInlineResultBytes": 12,
-		});
-
-		const result = await tool
-			.execute("call-unsettled-original-save", { command: "wide-output" }, undefined, undefined, {
-				settings,
-				sessionManager: manager,
-			} as unknown as AgentToolContext)
-			.finally(async () => {
-				pendingSave.resolve(undefined);
-				await manager.close();
+			const manager = SessionManager.inMemory();
+			const pendingSave = Promise.withResolvers<string | undefined>();
+			if (unavailable) pendingSave.resolve(undefined);
+			let saveCalls = 0;
+			const saveArtifact = spyOn(manager, "saveArtifact").mockImplementation(async () => {
+				saveCalls += 1;
+				if (saveCalls > 1) return "false-second-save-artifact";
+				return await pendingSave.promise;
 			});
-		const text = result.content.find(block => block.type === "text")?.text ?? "";
+			const handle: ClientBridgeTerminalHandle = {
+				terminalId: "term-unsettled-original-save",
+				waitForExit: async () => ({ exitCode: 0, signal: null }),
+				currentOutput: async () => ({ output, truncated: false }),
+				kill: async () => {},
+				release: async () => {},
+			};
+			const bridge: ClientBridge = {
+				capabilities: { terminal: true },
+				createTerminal: async () => handle,
+			};
+			const session = makeSession(bridge, {
+				tailKiB: 20,
+				saveArtifact: (content, type) => manager.saveArtifact(content, type),
+			});
+			const tool = wrapToolWithMetaNotice(new BashTool(session));
+			const settings = Settings.isolated({
+				"tools.bashOutputTailBytes": 20,
+				"tools.bashOutputHeadBytes": 0,
+				"tools.maxInlineResultBytes": 12,
+			});
 
-		expect(saveCalls).toBe(1);
-		expect(saveArtifact.mock.calls).toEqual([[output, "bash-original"]]);
-		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
-		expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(
-			"failed: artifact save timed out after 1000ms",
-		);
-		expect(result.details?.meta?.truncation?.outputBytes).toBeLessThanOrEqual(12 * 1024);
-		expect(text).toContain(tailSentinel);
-		expect(text).toContain("Bash output artifact save failed: artifact save timed out after 1000ms");
-		expect(text.match(/Bash output artifact save failed/gu)).toHaveLength(1);
-		expect(text).not.toContain("artifact://");
-		expect(text).not.toContain("false-second-save-artifact");
-		expect(JSON.stringify(result)).not.toContain("artifact://");
-		expect(JSON.stringify(result)).not.toContain("false-second-save-artifact");
-	}, 10_000);
+			const result = await tool
+				.execute("call-unsettled-original-save", { command: "wide-output" }, undefined, undefined, {
+					settings,
+					sessionManager: manager,
+				} as unknown as AgentToolContext)
+				.finally(async () => {
+					pendingSave.resolve(undefined);
+					await manager.close();
+				});
+			const text = result.content.find(block => block.type === "text")?.text ?? "";
+
+			expect(saveCalls).toBe(1);
+			expect(saveArtifact.mock.calls).toEqual([[output, "bash-original"]]);
+			expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+			expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(
+				unavailable
+					? "unavailable: full original output could not be stored because artifact storage is unavailable."
+					: "failed: artifact save timed out after 1000ms",
+			);
+			expect(result.details?.meta?.truncation?.outputBytes).toBeLessThanOrEqual(12 * 1024);
+			expect(text).toContain(tailSentinel);
+			expect(text).toContain(
+				unavailable
+					? "Bash output artifact unavailable:"
+					: "Bash output artifact save failed: artifact save timed out after 1000ms",
+			);
+			expect(text.match(/Bash output artifact (?:save failed|unavailable)/gu)).toHaveLength(1);
+			expect(text).not.toContain("artifact://");
+			expect(text).not.toContain("false-second-save-artifact");
+			expect(JSON.stringify(result)).not.toContain("artifact://");
+			expect(JSON.stringify(result)).not.toContain("false-second-save-artifact");
+		}, 10_000);
+	}
 
 	it("shows the save timeout and final-read recovery failure once with a one-line tail excerpt", async () => {
 		const tailSentinel = "ACP-WRAPPED-TAIL";
