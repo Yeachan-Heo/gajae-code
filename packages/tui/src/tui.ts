@@ -5677,9 +5677,24 @@ export class TUI extends Container {
 		const lines = this.#latestRenderedLines;
 		const top = this.#viewportTopRow;
 		const physical: { row: number; column: number }[] = [];
+		// Above the border the host grows below the cursor, so the added
+		// rows do not absorb reflow. Only a bottom cursor can pull history.
+		const bottom = oldCursor === top + oldHeight - 1;
+		const capacity = this.#handoffHeight || !bottom ? Math.min(oldHeight, height) : height;
+		// When the old page was entirely pinned, the only visible body may
+		// be a fragment pulled from history. Include those candidate rows
+		// in the same physical wrap calculation rather than archiving them again.
+		const start =
+			capacity > oldHeight &&
+			top === this.#manualTranscriptLineCount &&
+			!this.#archivedMask &&
+			!this.#liveOverlapEnd &&
+			!this.#partialLaneRow
+				? Math.max(this.#latestBodyStart + this.#leadingToolRows, top - (capacity - oldHeight))
+				: top;
 		// The whole old viewport can wrap, including the border below an IME cursor.
 		const end = Math.min(lines.length, top + oldHeight);
-		for (let row = top; row < end; row++) {
+		for (let row = start; row < end; row++) {
 			physical.push({ row, column: 0 });
 			// The pinned bottom row was cleared for the foreground command.
 			if (this.#handoffHeight && row === top + this.#handoffHeight - 1) continue;
@@ -5706,13 +5721,8 @@ export class TUI extends Container {
 		if (this.#handoffHeight) {
 			for (let row = end; row < top + oldHeight; row++) physical.push({ row, column: 0 });
 		}
-		// Above the border the host grows below the cursor, so the added
-		// rows do not absorb reflow. At the bottom, only space left after
-		// wrapping can pull rows out of the archive.
-		const bottom = oldCursor === top + oldHeight - 1;
-		const capacity = this.#handoffHeight || !bottom ? Math.min(oldHeight, height) : height;
 		const pulledRows = Math.min(capacity, this.#ownedTerminalRows) - Math.max(oldHeight, physical.length);
-		if (pulledRows > 0) return { row: top, pulledRows };
+		if (start === top && pulledRows > 0) return { row: top, pulledRows };
 		const first = Math.max(0, physical.length - capacity);
 		const { row, column } = physical[first] ?? { row: top, column: 0 };
 		const prefix = column ? laneText(lines[row], column) : undefined;
@@ -6464,7 +6474,7 @@ export class TUI extends Container {
 		// Clip only the overlap in the displayed window, never in the logical
 		// history used by manual scrolling or when admitting new settled rows.
 		const clipBefore =
-			!paintManual && geometry && !this.overlayStack.length && this.#liveOverlapEnd < transcriptLineCount
+			!paintManual && geometry && !this.overlayStack.length && this.#liveOverlapEnd <= transcriptLineCount
 				? this.#liveOverlapEnd
 				: 0;
 		const lineForScreenRow = (screenRow: number): string => {
@@ -7286,7 +7296,8 @@ export class TUI extends Container {
 				const row = Math.min(limit, displaced.row - previousLeading);
 				if (
 					row >= oldBodyStart &&
-					(row > this.#nativeScrollbackViewportTop ||
+					(displaced.row < prevViewportTop ||
+						row > this.#nativeScrollbackViewportTop ||
 						(row === this.#nativeScrollbackViewportTop && displaced.prefix))
 				) {
 					let admitted = row;
@@ -8414,9 +8425,14 @@ export class TUI extends Container {
 		) {
 			const baselineTop = rebuiltViewport ? this.#nativeScrollbackViewportTop : this.#liveTailBaselineViewportTop;
 			const finalTop = naturalViewportTop;
-			if (anchoredBody)
-				this.#liveOverlapEnd =
-					baselineTop > finalTop && baselineTop < nextTranscriptLineCount - leading ? leading + baselineTop : 0;
+			if (anchoredBody) {
+				// Reflow can push even the last body row into native history.
+				// A transcript rewind, in contrast, must show the retained tail.
+				const end = leading + baselineTop;
+				const fullyArchived =
+					end === nextTranscriptLineCount && !transcriptRebuildPending && (reflow || this.#liveOverlapEnd === end);
+				this.#liveOverlapEnd = baselineTop > finalTop && (end < nextTranscriptLineCount || fullyArchived) ? end : 0;
+			}
 			if (finalTop > baselineTop) {
 				if (!this.#commitSettledRowsToScrollback(newLines, width, height, baselineTop, finalTop)) return;
 			}

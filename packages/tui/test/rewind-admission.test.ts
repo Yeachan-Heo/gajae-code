@@ -423,6 +423,56 @@ describe("anchored conversation during normal CLI interaction", () => {
 		});
 	}
 
+	for (const shape of ["short", "wrapped", "border"]) {
+		it(`keeps the last body fragment once when a split reaches the editor (${shape})`, async () => {
+			class Host extends VirtualTerminal {
+				override readonly resizeReflow = "all" as const;
+			}
+			const border = shape === "border";
+			const term = new Host(12, border ? 5 : 3, { isProcessTerminal: true, reflowCursorLine: true });
+			const tui = new TUI(term, undefined, { widthSettleMs: 5 });
+			const chat = new Container();
+			const text = border ? ["A", "B", "C", "D", "E", "F"] : ["A", "B", shape === "short" ? "C" : "C123456789"];
+			chat.addChild({
+				render: width => text.flatMap(line => Bun.wrapAnsi(line, width, { hard: true }).split("\n")),
+				invalidate() {},
+			});
+			const footer = {
+				render: (width: number) =>
+					border
+						? ["-".repeat(width), `${CURSOR_MARKER}edit`, "=".repeat(width)]
+						: ["1", "2", `${CURSOR_MARKER}3`],
+				invalidate() {},
+			};
+			tui.addChild(chat);
+			tui.addChild(footer);
+			tui.setViewportAnchorComponent(chat);
+			tui.setBottomPinnedComponent(footer);
+			tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+			const buffer = () => term.getScrollBuffer().map(row => row.trimEnd());
+			try {
+				term.write("shell\r\n");
+				await term.flush();
+				tui.start();
+				await term.waitForRender();
+				term.resize(8, border ? 6 : 4);
+				await term.waitForRender();
+				await term.waitForRender();
+				const body = shape === "wrapped" ? ["A", "B", "C1234567", "89"] : text.slice();
+				const pinned = border ? ["--------", "edit", "========"] : ["1", "2", "3"];
+				// Wrapped borders push the entire old body into history. A bottom
+				// cursor instead pulls the final physical fragment into view.
+				expect(buffer()).toEqual(["shell", ...body, ...(border ? ["", "", ""] : []), ...pinned]);
+				text.push("reply");
+				tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+				await term.waitForRender();
+				expect(buffer()).toEqual(["shell", ...body, ...(border ? ["", ""] : []), "reply", ...pinned]);
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
 	for (const [cursor, mask, size, clip] of [
 		["editor", false, 28, false],
 		["retained border", false, 28, false],
