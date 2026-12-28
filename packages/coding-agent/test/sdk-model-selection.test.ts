@@ -4666,6 +4666,49 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
+		test("a registry opened through a directory alias cannot retire a local pending publication", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using _hosts = recordHosts();
+			const file = path.join(tempDir, "models.yml");
+			const alias = path.join(tempDir, "alias");
+			fs.symlinkSync(tempDir, alias, process.platform === "win32" ? "junction" : "dir");
+			const staged = path.join(tempDir, "staged.yml");
+			fs.copyFileSync(file, staged);
+			const marker = markProviderReloadPending(staged);
+			fs.renameSync(staged, file);
+			const peer = new ModelRegistry(authStorage, path.join(alias, "models.yml"), undefined, {
+				automaticRefresh: false,
+			});
+			try {
+				await peer.refresh("online", commitScope);
+				expect(providerReloadPending(file)).toBe(true);
+			} finally {
+				marker.settled();
+				await peer.dispose();
+			}
+		});
+
+		test("an unpublished registry snapshot cannot confirm a later provider file", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using _hosts = recordHosts();
+			const file = path.join(tempDir, "models.yml");
+			const text = await Bun.file(file).text();
+			const candidate = await modelRegistry.stageModelsConfigReload({ path: file, text, identity: "before-setup" });
+			try {
+				expect(candidate.valid).toBe(true);
+				const staged = path.join(tempDir, "staged.yml");
+				await Bun.write(staged, text.replace(OLD, NEW));
+				markProviderReloadPending(staged).settled();
+				fs.renameSync(staged, file);
+				await candidate.registry.refresh("online", commitScope);
+			} finally {
+				candidate.rollback();
+			}
+			expect(providerReloadPending(file)).toBe(true);
+			await modelRegistry.refresh("online", commitScope);
+			expect(providerReloadPending(file)).toBe(false);
+		});
+
 		test("recovery skips a busy setup and never retires a replacement generation", async () => {
 			await seedProviders({ "fixture-commit": OLD });
 			const file = path.join(tempDir, "models.yml");

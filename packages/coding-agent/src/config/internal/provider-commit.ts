@@ -10,6 +10,7 @@ function pendingPath(file: string, stat = fs.statSync(file, { bigint: true })): 
 
 // The config lock covers the write and credential transition across processes.
 // Also protect this process's queued catalog reload after the write lock is released.
+// The basename encodes the file generation and is invariant under parent aliases.
 const active = new Set<string>();
 
 function removeMarker(marker: string): void {
@@ -25,11 +26,11 @@ function removeMarker(marker: string): void {
 export function markProviderReloadPending(stagedFile: string): { publish(): void; settled(): void } {
 	const marker = pendingPath(stagedFile);
 	fs.mkdirSync(marker, { mode: 0o700 });
-	active.add(marker);
+	active.add(path.basename(marker));
 	return {
 		publish: () => removeMarker(marker),
 		settled: () => {
-			active.delete(marker);
+			active.delete(path.basename(marker));
 		},
 	};
 }
@@ -53,12 +54,12 @@ export async function prepareProviderReloadRecovery(file: string): Promise<(() =
 	if (!before?.isFile()) return undefined;
 	const marker = pendingPath(file, before);
 	const evidence = fs.lstatSync(marker, { bigint: true, throwIfNoEntry: false });
-	if (!evidence?.isDirectory() || active.has(marker)) return undefined;
+	if (!evidence?.isDirectory() || active.has(path.basename(marker))) return undefined;
 	const unchanged = () => {
 		const current = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
 		const pending = fs.lstatSync(marker, { bigint: true, throwIfNoEntry: false });
 		return (
-			!active.has(marker) &&
+			!active.has(path.basename(marker)) &&
 			current?.ctimeNs === before.ctimeNs &&
 			pendingPath(file, current) === marker &&
 			pending?.dev === evidence.dev &&
