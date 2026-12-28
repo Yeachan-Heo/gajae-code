@@ -357,6 +357,11 @@ export function writeModelCacheIfNewer<TApi extends Api>(
 	}
 }
 
+/**
+ * Insert a fallback row when no current-schema row exists. A row left behind by
+ * an older schema version is unreadable to current readers and is replaced; a
+ * current-schema row is never overwritten.
+ */
 export function insertModelCacheIfAbsent<TApi extends Api>(
 	providerId: string,
 	updatedAt: number,
@@ -374,7 +379,19 @@ export function insertModelCacheIfAbsent<TApi extends Api>(
 		const result = getDb(dbPath).run(
 			`INSERT INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, dynamic_model_ids, dynamic_model_provenance, discovery_user_agent, withheld_model_ids, withdrawal_evidence_version, models, refresh_order)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(provider_id) DO NOTHING`,
+			 ON CONFLICT(provider_id) DO UPDATE SET
+				version = excluded.version,
+				updated_at = excluded.updated_at,
+				authoritative = excluded.authoritative,
+				static_fingerprint = excluded.static_fingerprint,
+				dynamic_model_ids = excluded.dynamic_model_ids,
+				dynamic_model_provenance = excluded.dynamic_model_provenance,
+				discovery_user_agent = excluded.discovery_user_agent,
+				withheld_model_ids = excluded.withheld_model_ids,
+				withdrawal_evidence_version = excluded.withdrawal_evidence_version,
+				models = excluded.models,
+				refresh_order = excluded.refresh_order
+			 WHERE model_cache.version != excluded.version`,
 			[
 				providerId,
 				MODEL_CACHE_SCHEMA_VERSION,

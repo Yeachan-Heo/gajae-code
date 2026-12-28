@@ -703,6 +703,70 @@ describe("model cache migrations", () => {
 		});
 	});
 
+	it("replaces an unreadable older-version row when inserting a fallback", () => {
+		const insertedAt = 1_700_000_000_000;
+		const tombstone = createModel("tombstone", "Tombstone");
+		writeModelCache(
+			"ollama-cloud",
+			insertedAt - 1000,
+			[createModel("fresh-v7", "Fresh V7")],
+			true,
+			"static-writer",
+			dbPath,
+		);
+		closeModelCache(dbPath);
+
+		const v6Writer = new Database(dbPath);
+		try {
+			v6Writer.run(
+				`INSERT OR REPLACE INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, models)
+				 VALUES (?, 6, ?, 1, ?, ?)`,
+				["ollama-cloud", insertedAt - 500, "static-v6", JSON.stringify([createModel("legacy-v6", "Legacy V6")])],
+			);
+		} finally {
+			v6Writer.close();
+		}
+		expect(readModelCache<"openai-completions">("ollama-cloud", TTL_MS, () => insertedAt, dbPath)).toBeNull();
+
+		expect(
+			insertModelCacheIfAbsent(
+				"ollama-cloud",
+				insertedAt,
+				[tombstone],
+				false,
+				"static-tombstone",
+				dbPath,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				5,
+			),
+		).toBe(true);
+		expect(readModelCache<"openai-completions">("ollama-cloud", TTL_MS, () => insertedAt, dbPath)).toMatchObject({
+			authoritative: false,
+			updatedAt: insertedAt,
+			staticFingerprint: "static-tombstone",
+			models: [expect.objectContaining({ id: "tombstone" })],
+		});
+
+		expect(
+			insertModelCacheIfAbsent(
+				"ollama-cloud",
+				insertedAt + 1,
+				[tombstone],
+				false,
+				"static-tombstone",
+				dbPath,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				6,
+			),
+		).toBe(false);
+	});
+
 	it("closes only the exact shared database owner before root removal", async () => {
 		writeModelCache("ollama-cloud", Date.now(), [createModel("owned", "Owned")], true, "static", dbPath);
 		expect(closeModelCache(path.join(tempDir, "other.db"))).toBe(false);

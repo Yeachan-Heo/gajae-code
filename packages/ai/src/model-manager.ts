@@ -6,7 +6,6 @@ import {
 	MODEL_CACHE_WITHDRAWAL_EVIDENCE_VERSION,
 	readModelCache,
 	updateModelCacheIfUnchanged,
-	writeModelCache,
 	writeModelCacheIfNewer,
 } from "./model-cache";
 import { isRetiredModel, isRetiredModelKey } from "./model-retirements";
@@ -353,8 +352,15 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 		}
 		const repairedModels = mergeDynamicModels(staticModels, cachedModels);
 		if (options.canPublishCache?.() ?? true) {
-			writeModelCache(
+			// Preserve the observed row's refresh order: a cache-derived repair must not
+			// fence an in-flight refresh that already allocated a newer order.
+			updateModelCacheIfUnchanged(
 				options.providerId,
+				cache.updatedAt,
+				cache.dynamicModelIds,
+				cache.dynamicModelProvenance,
+				cache.models,
+				cache.discoveryUserAgent,
 				options.providerId === "github-copilot" ? cache.updatedAt : now(),
 				repairedModels,
 				cache.authoritative,
@@ -363,6 +369,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 				cache.dynamicModelIds,
 				cache.dynamicModelProvenance,
 				options.discoveryUserAgent,
+				cache.withheldModelIds,
 				cache.withheldModelIds,
 			);
 		}
