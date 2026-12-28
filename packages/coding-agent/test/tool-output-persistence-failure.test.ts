@@ -6,7 +6,7 @@ import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/a
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { wrapUntrustedContent } from "@gajae-code/coding-agent/session/messages";
 import { createReadonlySessionManager, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
+import { formatTruncationFooter, wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
 
 const secret = "persistence-test-secret-value";
 const full = wrapUntrustedContent(`HEAD\n${"payload 한글\n".repeat(2000)}${secret}-sensitive-suffix-private-end TAIL`);
@@ -200,49 +200,54 @@ for (const [path, name, cap] of [
 	});
 }
 
-test("redaction alone does not create a truncation notice for a complete Bash result", async () => {
-	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-masked-complete-"));
-	const settings = Settings.isolated({ "secrets.enabled": true, "tools.maxInlineResultBytes": 1 });
-	const project = vi.spyOn(settings, "getCwd").mockReturnValue(cwd);
-	const agent = vi.spyOn(settings, "getAgentDir").mockReturnValue(path.join(cwd, "agent"));
-	try {
-		await Bun.write(path.join(cwd, ".gjc", "secrets.yml"), `- type: plain\n  content: "${secret}"`);
-		const text = `${secret.repeat(44)}\nBash output artifact save failed: disk full`;
-		const bytes = Buffer.byteLength(text);
-		expect(bytes).toBeGreaterThan(1024);
-		const tool = wrapToolWithMetaNotice({
-			name: "bash",
-			description: "",
-			parameters: {},
-			execute: async () => ({
-				content: [{ type: "text", text }],
-				details: {
-					meta: {
-						truncation: {
-							direction: "tail",
-							truncatedBy: "bytes",
-							totalLines: 2,
-							outputLines: 2,
-							totalBytes: bytes,
-							outputBytes: bytes,
-							noticeOwner: "body",
-							artifactFailureNoticeOwner: "body",
-							artifactFailureDiagnostic: "failed: disk full",
+for (const saved of [true, false]) {
+	test(`redaction alone does not create a truncation notice for a complete Bash result (saved=${saved})`, async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-masked-complete-"));
+		const settings = Settings.isolated({ "secrets.enabled": true, "tools.maxInlineResultBytes": 1 });
+		const project = vi.spyOn(settings, "getCwd").mockReturnValue(cwd);
+		const agent = vi.spyOn(settings, "getAgentDir").mockReturnValue(path.join(cwd, "agent"));
+		try {
+			await Bun.write(path.join(cwd, ".gjc", "secrets.yml"), `- type: plain\n  content: "${secret}"`);
+			const notice = saved ? "[raw output: artifact://42]" : "Bash output artifact save failed: disk full";
+			const text = `${secret.repeat(44)}\n${notice}`;
+			const bytes = Buffer.byteLength(text);
+			expect(bytes).toBeGreaterThan(1024);
+			const tool = wrapToolWithMetaNotice({
+				name: "bash",
+				description: "",
+				parameters: {},
+				execute: async () => ({
+					content: [{ type: "text", text }],
+					details: {
+						meta: {
+							truncation: {
+								direction: "tail",
+								truncatedBy: "bytes",
+								totalLines: 2,
+								outputLines: 2,
+								totalBytes: bytes,
+								outputBytes: bytes,
+								noticeOwner: "body",
+								...(saved
+									? { artifactId: "42" }
+									: { artifactFailureNoticeOwner: "body", artifactFailureDiagnostic: "failed: disk full" }),
+							},
 						},
 					},
-				},
-			}),
-		} as unknown as AgentTool);
-		const result = await tool.execute("call", {}, undefined, undefined, { settings } as AgentToolContext);
-		const block = result.content[0];
-		if (block.type !== "text") throw new Error("Missing masked output");
-		expect(block.text).toBe(`${"[REDACTED]".repeat(44)}\nBash output artifact save failed: disk full`);
-	} finally {
-		agent.mockRestore();
-		project.mockRestore();
-		await fs.rm(cwd, { recursive: true, force: true });
-	}
-});
+				}),
+			} as unknown as AgentTool);
+			const result = await tool.execute("call", {}, undefined, undefined, { settings } as AgentToolContext);
+			const block = result.content[0];
+			if (block.type !== "text") throw new Error("Missing masked output");
+			expect(block.text).toBe(`${"[REDACTED]".repeat(44)}\n${notice}`);
+			expect(formatTruncationFooter(result.details?.meta.truncation)).toBeNull();
+		} finally {
+			agent.mockRestore();
+			project.mockRestore();
+			await fs.rm(cwd, { recursive: true, force: true });
+		}
+	});
+}
 
 test("re-truncation masks plain secrets in a failed-save diagnostic and the model body", async () => {
 	const diagnostic = `failed: storage rejected ${secret}-sensitive-suffix and sensitive-suffix-private-end`;

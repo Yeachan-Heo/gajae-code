@@ -34,8 +34,8 @@ import { renderError, ToolError, throwIfAborted } from "./tool-errors";
  */
 export interface TruncationMeta {
 	direction: "head" | "tail" | "middle";
-	/** Coordinate basis for shown/head/tail ranges. Omitted means file coordinates; "window" is the selected-range coordinate system. */
-	rangeBase?: "file" | "window";
+	/** Rendered excerpts include tool notices and cannot be mapped to original line numbers. */
+	rangeBase?: "file" | "window" | "rendered";
 	noticeOwner?: "body";
 	truncatedBy: "lines" | "bytes" | "middle";
 	totalLines: number;
@@ -632,6 +632,11 @@ function formatTruncationRangeTotal(truncation: TruncationMeta): string {
 }
 
 export function formatTruncationMetaNotice(truncation: TruncationMeta): string {
+	if (truncation.rangeBase === "rendered") {
+		const notice = `Showing ${formatBytes(truncation.outputBytes)} of rendered output after truncation`;
+		const artifact = formatTruncationArtifactNotice(truncation);
+		return artifact ? `${notice}. ${artifact}` : notice;
+	}
 	const rangeTotal = formatTruncationRangeTotal(truncation);
 	if (truncation.partialLine) {
 		let notice = `Showing last ${formatBytes(truncation.partialLine.bytes)} of line ${truncation.partialLine.line} of ${rangeTotal}`;
@@ -1450,21 +1455,11 @@ function inlineExcerpt(
 					...artifactFailureNoticeOwnerProp,
 				};
 
-	if (
-		!truncated.truncated &&
-		priorTruncation?.noticeOwner === "body" &&
-		truncationMeta.artifactFailureNoticeOwner === "body" &&
-		!artifactId
-	) {
-		// Redaction alone may shrink the entire result below the cap.
-		truncationMeta.noticeOwner = "body";
-		if (
-			priorTruncation.totalBytes === priorTruncation.outputBytes &&
-			priorTruncation.totalLines === priorTruncation.outputLines
-		) {
-			truncationMeta.totalBytes = outputBytes;
-			truncationMeta.totalLines = outputLines;
-		}
+	if (truncated.truncated && existingMeta?.retention === "bash") {
+		// A tail containing a link, blank line and terminal notices can be
+		// longer in lines than the original command. Only bytes are known.
+		truncationMeta.rangeBase = "rendered";
+		delete truncationMeta.shownRange;
 	}
 	if (artifactId && artifactId === priorTruncation?.artifactId) {
 		const omitted = priorTruncation.artifactTruncatedBytes;
@@ -1475,12 +1470,23 @@ function inlineExcerpt(
 			truncated.content.includes(reference)
 		) {
 			truncationMeta.artifactReferenceOwner = "body";
-			if (
-				!truncated.truncated &&
-				priorTruncation.noticeOwner === "body" &&
-				(!priorArtifactFailureDiagnostic || truncationMeta.artifactFailureNoticeOwner === "body")
-			)
-				truncationMeta.noticeOwner = "body";
+		}
+	}
+	if (
+		!truncated.truncated &&
+		priorTruncation?.noticeOwner === "body" &&
+		(!artifactId || truncationMeta.artifactReferenceOwner === "body") &&
+		(!priorArtifactFailureDiagnostic || truncationMeta.artifactFailureNoticeOwner === "body")
+	) {
+		truncationMeta.noticeOwner = "body";
+		// Redaction alone may shrink the entire result below the cap.
+		if (
+			priorTruncation.totalBytes === priorTruncation.outputBytes &&
+			priorTruncation.totalLines === priorTruncation.outputLines
+		) {
+			truncationMeta.totalBytes = outputBytes;
+			truncationMeta.totalLines = outputLines;
+			delete truncationMeta.shownRange;
 		}
 	}
 	const artifactFailureDiagnostic =

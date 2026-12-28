@@ -6,7 +6,7 @@ import { SessionManager } from "../src/session/session-manager";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes, truncateTailBytes } from "../src/session/streaming-output";
 import type { ToolSession } from "../src/tools";
 import { BashTool } from "../src/tools/bash";
-import { wrapToolWithMetaNotice } from "../src/tools/output-meta";
+import { formatTruncationFooter, wrapToolWithMetaNotice } from "../src/tools/output-meta";
 import { stubBashExecutorSettings } from "./helpers/tool-session-settings";
 
 interface SessionOptions {
@@ -330,7 +330,12 @@ describe("BashTool ACP terminal routing", () => {
 		expect(result.details?.meta?.truncation?.outputBytes).toBeLessThanOrEqual(12 * 1024);
 		expect(text).toContain(tailSentinel);
 		expect(text).toContain("for retained output");
-		expect(text).toContain("Showing");
+		const truncation = result.details?.meta?.truncation;
+		if (!truncation) throw new Error("missing ACP excerpt metadata");
+		expect(truncation.shownRange).toBeUndefined();
+		expect(text).toContain("of rendered output after truncation");
+		expect(text).not.toContain("Showing lines");
+		expect(formatTruncationFooter(truncation)).toContain("of rendered output after truncation");
 		expect(text).toContain("omitted by the artifact storage cap");
 		expect(text.match(/artifact:\/\/acp-partial-output/gu)).toHaveLength(1);
 		expect(text.match(/for retained output/gu)).toHaveLength(1);
