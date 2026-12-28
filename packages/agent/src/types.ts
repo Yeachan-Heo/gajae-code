@@ -254,11 +254,19 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	canonicalEventAcknowledgment?: boolean;
 	model: Model;
 	/**
+	 * Synchronous admission check immediately before each provider stream invocation. Throwing
+	 * rejects the request with zero provider I/O; the error propagates from the run. A returned
+	 * cleanup function runs once that provider attempt's stream lifecycle settles.
+	 */
+	beforeProviderRequest?: (model: Model) => (() => void) | undefined;
+	/**
 	 * Supplies a fresh opaque token at each concrete managed transport invocation.
 	 * The callback runs at the stream boundary so controller accounting matches
 	 * upstream request count, including multi-step tool turns.
 	 */
 	nextFallbackAttempt?: (model: Model) => SimpleStreamOptions["fallbackAttempt"];
+	/** Undo the provisional charge when dispatch refuses a token before sending. */
+	onManagedAttemptRefused?: () => void;
 	/** Called after a managed upstream request is accepted and committed. */
 	onManagedAttemptAccepted?: () => void | Promise<void>;
 

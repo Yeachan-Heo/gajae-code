@@ -995,6 +995,54 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			});
 	}
 
+	test("preset publication and scoped settings cannot expose a renamed endpoint to an active dispatch", async () => {
+		const accepted: Array<() => void> = [];
+		using _presets = capturePresetPublications(accepted);
+		const file = path.join(tempDir, "lease-models.yml");
+		const write = (baseUrl: string) =>
+			Bun.write(
+				file,
+				JSON.stringify({
+					providers: {
+						gateway: { api: "openai-completions", apiKey: "fixture-key", baseUrl, models: [{ id: "stable" }] },
+					},
+				}),
+			);
+		const previous = "https://gateway.example.test/v1";
+		const next = "https://gateway.example.test/replaced/v1";
+		await write(previous);
+		const registry = new ModelRegistry(authStorage, file);
+		const endpoint = () => registry.find("gateway", "stable")?.baseUrl;
+		try {
+			expect(endpoint()).toBe(previous);
+			const release = registry.reserveModelDispatch();
+			if (!release) throw new Error("Expected an active dispatch");
+			const unlock = await registry.acquirePublicationFence();
+			const written = Promise.withResolvers<void>();
+			let reload: Promise<void> | undefined;
+			try {
+				accepted[0]!();
+				reload = registry.refresh("offline", "dispatch", written.promise);
+				await write(next);
+				written.resolve();
+				unlock();
+				// Let the earlier preset publication run while the dispatch still owns the old catalog.
+				await Bun.sleep(0);
+				expect(endpoint()).toBe(previous);
+				registry.setScopedSettings(Settings.isolated());
+				expect(endpoint()).toBe(previous);
+			} finally {
+				written.resolve();
+				unlock();
+				release();
+				await reload;
+			}
+			expect(endpoint()).toBe(next);
+		} finally {
+			await registry.dispose();
+		}
+	});
+
 	test("preset publication and scoped settings wait through nested saved-model selection", async () => {
 		const accepted: Array<() => void> = [];
 		using _presets = capturePresetPublications(accepted);

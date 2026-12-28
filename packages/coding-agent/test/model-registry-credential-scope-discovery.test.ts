@@ -33,6 +33,51 @@ afterEach(() => {
 });
 
 describe("model discovery credential scopes", () => {
+	for (const mode of ["offline", "static"] as const) {
+		test(`a non-commit ${mode} reload fences saved selections from queue admission through publication`, async () => {
+			using tempDir = TempDir.createSync("@gjc-saved-listing-reload-");
+			const modelsPath = path.join(tempDir.path(), "models.yml");
+			const provider = "saved-reload";
+			const writeCatalog = async (host: string, timestamp: number) => {
+				await Bun.write(
+					modelsPath,
+					JSON.stringify({
+						providers: {
+							[provider]: {
+								baseUrl: `https://${host}.example.test/v1`,
+								api: "openai-responses",
+								auth: "none",
+								models: [{ id: "saved-model", name: "Saved model" }],
+							},
+						},
+					}),
+				);
+				await fs.utimes(modelsPath, timestamp, timestamp);
+			};
+			await writeCatalog("before", 1_700_000_000);
+			const registry = new ModelRegistry(await createStorage([]), modelsPath);
+			try {
+				const generation = registry.savedModelCommitGeneration;
+				const before = await registry.waitForSavedModelListings(provider);
+				expect(registry.find(provider, "saved-model")?.baseUrl).toContain("before.example.test");
+				await writeCatalog("after", 1_700_000_010);
+				const reload = mode === "offline" ? registry.refresh("offline") : registry.refreshStatic();
+				const during = registry.captureSavedModelListings(provider);
+				expect(before()).toBe(false);
+				expect(during()).toBe(false);
+				const settled = await registry.waitForSavedModelListings(provider);
+				expect(registry.find(provider, "saved-model")?.baseUrl).toContain("after.example.test");
+				await reload;
+				expect(registry.savedModelCommitGeneration).toBe(generation);
+				expect(before()).toBe(false);
+				expect(during()).toBe(false);
+				expect(settled()).toBe(true);
+			} finally {
+				await registry.dispose();
+			}
+		});
+	}
+
 	test("saved listing fences match provider casing before, during and after a scoped refresh", async () => {
 		using tempDir = TempDir.createSync("@gjc-saved-listing-case-");
 		const modelsPath = path.join(tempDir.path(), "models.yml");
@@ -200,6 +245,7 @@ describe("model discovery credential scopes", () => {
 				`  ${provider}:`,
 				`    baseUrl: ${origin}/v1`,
 				"    api: openai-responses",
+				"    authHeader: true",
 				"    discovery:",
 				"      type: openai-models-list",
 				"    models: []",
@@ -237,12 +283,20 @@ describe("model discovery credential scopes", () => {
 			await registry.refreshProvider(provider, "online", "scope-a");
 			const listed = registry.find(provider, "listed-model", "scope-a");
 			expect(listed).toBeDefined();
+			const shared = registry.find(provider, "listed-model", "scope-b");
+			expect(shared).toBeDefined();
+			expect(shared?.headers?.Authorization).toBeUndefined();
 			expect(await registry.isModelExcludedByCurrentEndpoint(saved!, "scope-a")).toBe(true);
+			expect(shared?.headers?.Authorization).toBeUndefined();
 			expect(await registry.hasCurrentModelEvidence(listed!, "scope-a")).toBe(true);
+			expect(registry.find(provider, "listed-model", "scope-b")?.headers?.Authorization).toBeUndefined();
 			// Scope B cannot resolve its own key, so scope A's listing cannot answer for it.
 			expect(await registry.getApiKey(listed!, "scope-b")).toBeUndefined();
 			expect(await registry.isModelExcludedByCurrentEndpoint(saved!, "scope-b")).toBe(false);
 			expect(await registry.hasCurrentModelEvidence(listed!, "scope-b")).toBe(false);
+			// Ordinary provider lookups still render headers for existing callers.
+			expect(await registry.getApiKeyForProvider(provider, "scope-a", `${origin}/v1`)).toBe("scope-a-key");
+			expect(listed?.headers?.Authorization).toBe("Bearer scope-a-key");
 		} finally {
 			await registry.dispose();
 		}
