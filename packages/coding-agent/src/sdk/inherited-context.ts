@@ -24,6 +24,20 @@ export const INHERITED_CONTEXT_DENIED_TOOLS: ReadonlySet<string> = new Set([
 	"task",
 ]);
 
+/**
+ * Parent tools that grant process-execution authority for Broker-side worktree
+ * preparation. `subsession` is excluded: enabling subsession does not by itself
+ * grant shell or code-execution authority.
+ */
+export const INHERITED_CONTEXT_EXECUTION_TOOLS: ReadonlySet<string> = new Set(
+	[...INHERITED_CONTEXT_DENIED_TOOLS].filter(name => name !== "subsession"),
+);
+
+/** Derive process-execution authority from the parent's pre-filter active tools. */
+export function inheritedContextProcessExecution(activeToolNames: readonly string[]): boolean {
+	return activeToolNames.some(name => INHERITED_CONTEXT_EXECUTION_TOOLS.has(name));
+}
+
 /** Remove tools a hosted child must never be authorized to execute. */
 export function filterInheritedContextTools(activeToolNames: readonly string[]): string[] {
 	return activeToolNames.filter(name => !INHERITED_CONTEXT_DENIED_TOOLS.has(name));
@@ -44,6 +58,7 @@ export interface InheritedContext {
 	mcpTools: Record<string, string>;
 	readOnly: boolean;
 	plan: boolean;
+	processExecution: boolean;
 }
 
 export interface InheritedContextBinding {
@@ -100,6 +115,7 @@ export function isInheritedContext(value: unknown): value is InheritedContext {
 				"mcpTools",
 				"readOnly",
 				"plan",
+				"processExecution",
 			].includes(key),
 		) &&
 		item.version === 1 &&
@@ -116,6 +132,7 @@ export function isInheritedContext(value: unknown): value is InheritedContext {
 		item.agentDir.length > 0 &&
 		typeof item.readOnly === "boolean" &&
 		typeof item.plan === "boolean" &&
+		typeof item.processExecution === "boolean" &&
 		Array.isArray(item.tools) &&
 		item.tools.length <= 1024 &&
 		item.tools.every(tool => typeof tool === "string" && /^[A-Za-z0-9_.:-]{1,256}$/.test(tool)) &&
@@ -169,6 +186,7 @@ function signature(key: string, binding: InheritedContextBinding, context: Inher
 				canonicalMcpToolBindings(context.mcpTools),
 				context.readOnly,
 				context.plan,
+				context.processExecution,
 				...(context.requireProjectMcpOptIn ? ["requireProjectMcpOptIn"] : []),
 			]),
 		)

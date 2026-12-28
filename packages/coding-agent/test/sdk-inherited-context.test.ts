@@ -21,6 +21,7 @@ import {
 	type InheritedContextBinding,
 	InheritedContextGate,
 	inheritedContextFrame,
+	inheritedContextProcessExecution,
 	isInheritedContext,
 	isInheritedLaunchBinding,
 	scopedSeedAbortInput,
@@ -59,6 +60,7 @@ const context: InheritedContext = {
 	mcpTools: {},
 	readOnly: false,
 	plan: false,
+	processExecution: true,
 };
 function gate(enableMcpAutoload = true) {
 	const value = new InheritedContextGate(
@@ -85,6 +87,14 @@ describe("private inherited context", () => {
 				expect(isInheritedContext({ ...context, credentialRowId })).toBe(false);
 			}
 		}
+		expect(isInheritedContext({ ...context, processExecution: "true" })).toBe(false);
+	});
+
+	it("derives process-execution authority from the parent's pre-filter active tools", () => {
+		expect(inheritedContextProcessExecution(["read", "write", "subsession"])).toBe(false);
+		expect(inheritedContextProcessExecution(["read", "subsession", "write"])).toBe(false);
+		expect(inheritedContextProcessExecution(["read", "bash", "subsession"])).toBe(true);
+		expect(inheritedContextProcessExecution(["read", "subsession", "python"])).toBe(true);
 	});
 
 	it("pins the launch policy and authenticates it independently in the installed context", () => {

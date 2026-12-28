@@ -6479,6 +6479,7 @@ export async function prepareBrokerLaunchWorktree(
 		signal,
 		deadlineAt: opts.deadlineAt,
 		now: Date.now,
+		suppressGitFilters: true,
 	});
 	try {
 		const dependencyDeadlineAt = Date.now() + DEFAULT_DEPENDENCY_PREPARATION_TIMEOUT_MS;
@@ -6493,7 +6494,7 @@ export async function prepareBrokerLaunchWorktree(
 			});
 		}
 	} catch (error) {
-		if (receipt.created && !receipt.reused) removeOwnedLaunchWorktree(plan, receipt);
+		if (receipt.created && !receipt.reused) removeOwnedLaunchWorktree(plan, receipt, { suppressGitFilters: true });
 		throw error;
 	}
 	return receipt;
@@ -6501,7 +6502,7 @@ export async function prepareBrokerLaunchWorktree(
 
 async function preparePlannedWorktree(
 	plan: GjcLaunchWorktreePlan,
-	opts: { signal: AbortSignal; deadlineAt: number; now: () => number },
+	opts: { signal: AbortSignal; deadlineAt: number; now: () => number; suppressGitFilters?: boolean },
 ): Promise<SessionLifecycleWorktreeReceipt> {
 	const hooked = ensureLaunchWorktreeForTest;
 	if (hooked) {
@@ -6514,6 +6515,7 @@ async function preparePlannedWorktree(
 		signal: opts.signal,
 		deadlineAt: opts.deadlineAt,
 		now: opts.now,
+		...(opts.suppressGitFilters ? { suppressGitFilters: true } : {}),
 	});
 	if (!prepared.enabled || path.resolve(prepared.worktreePath) !== path.resolve(plan.worktreePath))
 		throw new Error("Lifecycle worktree preparation did not preserve the durable worktree identity.");

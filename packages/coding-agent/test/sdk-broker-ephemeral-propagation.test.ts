@@ -175,6 +175,7 @@ describe("Broker ephemeral session propagation and filtering", () => {
 				mcpTools: {},
 				readOnly: true,
 				plan: false,
+				processExecution: true,
 			};
 			const parent: InheritedContext = { ...baseline, requireProjectMcpOptIn: true };
 			const flag = "GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN";

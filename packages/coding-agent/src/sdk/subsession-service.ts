@@ -707,7 +707,10 @@ export class SubsessionService {
 	#recordParentLink(relation: SpawnRelationV1): void {
 		const manager = this.#sessionManager;
 		if (!manager) return;
-		if (this.#linkIds.size === 0) {
+		if (!this.#linkIds.has(relation.relationId)) {
+			// A near-limit append can retain its entry in memory while throwing before the
+			// relation reaches #linkIds. Rescanning whenever the relation is unknown keeps a
+			// retry from appending the same subsession_link twice.
 			for (const known of readSubsessionLinks(manager.getEntries())) this.#linkIds.add(known.relationId);
 		}
 		if (this.#linkIds.has(relation.relationId)) return;

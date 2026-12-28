@@ -748,10 +748,14 @@ function worktreePlanFromIntent(intent: SpawnWorktreeIntentV1): GjcLaunchWorktre
 function reconcilePreparedWorktree(claim: SpawnClaimV2): boolean {
 	const intent = claim.worktree;
 	if (!intent) return true;
-	const result = reconcileInterruptedLaunchWorktree(worktreePlanFromIntent(intent), {
-		existedBefore: intent.existedBefore,
-		branchExistedBefore: intent.branchExistedBefore,
-	});
+	const result = reconcileInterruptedLaunchWorktree(
+		worktreePlanFromIntent(intent),
+		{
+			existedBefore: intent.existedBefore,
+			branchExistedBefore: intent.branchExistedBefore,
+		},
+		{ suppressGitFilters: true },
+	);
 	// A foreign branch proves the worktree changed outside this claim; it does not prove
 	// the preserved backup was restored, so retain the prepared claim rather than releasing it.
 	return result === "absent" || result === "removed";
@@ -2540,6 +2544,8 @@ export class Broker {
 				"spawn_failed",
 				"Worktree preparation is disabled while the parent session is read-only or in plan mode.",
 			);
+		if (worktree?.plan && !parent.context.processExecution)
+			return error("spawn_failed", "Worktree preparation requires parent process-execution authority.");
 		const effectiveCwd = worktree?.plan ? path.resolve(worktree.plan.worktreePath) : cwd;
 		if (worktree?.plan && !this.#spawnAuthority?.claim(lifecycleIdentity)) {
 			const occupant = worktreeOccupant(this.index.listSessions().sessions, worktree.plan.worktreePath);

@@ -119,6 +119,7 @@ for (const authorized of [true, false]) {
 					mcpTools: authorized ? { mcp__fixture__hello: identity } : {},
 					readOnly: false,
 					plan: false,
+					processExecution: true,
 				}),
 			);
 			expect(installed).toBe(true);

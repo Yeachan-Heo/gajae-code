@@ -722,6 +722,7 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 				},
 				readOnly: false,
 				plan: false,
+				processExecution: true,
 			});
 			expect(gate.install(frame)).toBe(true);
 			await startDeferredMcpConfig!();

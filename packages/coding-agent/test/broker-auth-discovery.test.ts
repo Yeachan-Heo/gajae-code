@@ -234,6 +234,7 @@ describe("Broker-mode discovery local state safety", () => {
 						mcpTools: {},
 						readOnly: false,
 						plan: false,
+						processExecution: true,
 					}),
 				),
 			).toBe(true);

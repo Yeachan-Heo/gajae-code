@@ -3182,6 +3182,7 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 		"mcpTools",
 		"readOnly",
 		"plan",
+		"processExecution",
 	]) && value.get("version").and_then(serde_json::Value::as_u64) == Some(1)
 		&& value.get("auth").and_then(serde_json::Value::as_str) == Some("persisted")
 		&& value.get("authStore").is_some_and(hex_locator)
@@ -3204,6 +3205,9 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 			.get("readOnly")
 			.is_some_and(serde_json::Value::is_boolean)
 		&& value.get("plan").is_some_and(serde_json::Value::is_boolean)
+		&& value
+			.get("processExecution")
+			.is_some_and(serde_json::Value::is_boolean)
 		&& value
 			.get("tools")
 			.and_then(serde_json::Value::as_array)
@@ -4404,7 +4408,7 @@ mod tests {
 		serde_json::json!({
 			"type": "inherited_context_install", "id": "child-01234567890",
 			"binding": { "childId": "child-01234567890", "leaseId": "lease-01234567890", "grantEpoch": "epoch-01234567890" },
-			"context": { "version": 1, "agentDir": "/tmp/agent", "auth": "persisted", "authStore": "a".repeat(64), "credentialRowId": 7, "enableMcpAutoload": false, "modelId": "provider/model", "tools": ["read", "custom:tool-name", "mcp__remote_read"], "mcpTools": { "mcp__remote_read": "c".repeat(64) }, "readOnly": true, "plan": false },
+			"context": { "version": 1, "agentDir": "/tmp/agent", "auth": "persisted", "authStore": "a".repeat(64), "credentialRowId": 7, "enableMcpAutoload": false, "modelId": "provider/model", "tools": ["read", "custom:tool-name", "mcp__remote_read"], "mcpTools": { "mcp__remote_read": "c".repeat(64) }, "readOnly": true, "plan": false, "processExecution": true },
 			"signature": "b".repeat(64)
 		})
 	}
@@ -4466,6 +4470,7 @@ mod tests {
 			("/context/enableMcpAutoload", serde_json::json!("false")),
 			("/context/readOnly", serde_json::json!("true")),
 			("/context/plan", serde_json::json!(null)),
+			("/context/processExecution", serde_json::json!("true")),
 			("/context/tools", serde_json::json!(["read", {"token": "secret"}])),
 			("/context/tools", serde_json::json!(["read tool"])),
 			("/context/mcpTools", serde_json::json!([])),

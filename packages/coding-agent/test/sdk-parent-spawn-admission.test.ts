@@ -101,6 +101,7 @@ async function fixture(
 		mcpTools: {},
 		readOnly: false,
 		plan: false,
+		processExecution: true,
 	};
 	let contextDenied = false;
 	const grant = await createParentCapabilityGrant(
@@ -2485,6 +2486,44 @@ describe("connection-owned parent spawn admission", () => {
 			}
 		});
 	}
+
+	it("blocks model-triggered worktree preparation without parent process-execution authority", async () => {
+		const f = await fixture("supported", false, undefined, false, true);
+		let prepared = 0;
+		let installed = 0;
+		setEnsureLaunchWorktreeForTest(undefined, async plan => {
+			prepared += 1;
+			return {
+				enabled: true as const,
+				cwd: plan.worktreePath,
+				created: true,
+				reused: false,
+				createdBranch: false,
+			};
+		});
+		setEnsureReusableNodeModulesForTest(undefined, async () => {
+			installed += 1;
+			return "present";
+		});
+		try {
+			f.context.tools = ["read", "write", "subsession"];
+			f.context.processExecution = false;
+			await expect(
+				f.owner.global(
+					"subsession.spawn",
+					{ task: "no-exec-authority worktree", cwd: f.cwd, worktree: true },
+					{ idempotencyKey: "worktree-no-exec-authority" },
+				),
+			).rejects.toMatchObject({ code: "spawn_failed" });
+			expect(prepared).toBe(0);
+			expect(installed).toBe(0);
+			expect(f.counts.launches).toBe(0);
+		} finally {
+			setEnsureReusableNodeModulesForTest(undefined, undefined);
+			setEnsureLaunchWorktreeForTest(undefined, undefined);
+			await f.dispose();
+		}
+	});
 
 	it("releases durable child capacity after failed model-triggered worktree preparation", async () => {
 		const f = await fixture("supported", false, undefined, false, true);

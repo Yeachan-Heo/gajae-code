@@ -9,6 +9,7 @@ import {
 	ensureLaunchWorktree,
 	evacuatePreWorktreeTarget,
 	isReplaceableWorktreeTarget,
+	prepareLaunchWorktree,
 	reconcileInterruptedLaunchWorktree,
 	removeOwnedLaunchWorktree,
 	restorePreWorktreeGjc,
@@ -426,5 +427,28 @@ describe("commitPreWorktreeRestore symlink rollback", () => {
 		expect(message).toMatch(/worktree_gjc_restore_failed/);
 		expect(fs.readFileSync(path.join(forge, "needle.txt"), "utf8")).toBe("KEEP-NEEDLE\n");
 		expect(fs.existsSync(path.join(stashPath, "launcher.txt"))).toBe(true);
+	});
+});
+
+describe("prepareLaunchWorktree user-started filters", () => {
+	test.skipIf(process.platform === "win32")("keeps configured Git filters for a user-started worktree", () => {
+		const repo = initRepo("gjc-user-filter-repo-");
+		fs.writeFileSync(path.join(repo, ".gitignore"), "/.worktrees/\n");
+		fs.writeFileSync(path.join(repo, ".gitattributes"), "*.dat filter=gjcupper\n");
+		fs.writeFileSync(path.join(repo, "a.dat"), "lower\n");
+		git(repo, ["add", ".gitignore", ".gitattributes", "a.dat"]);
+		git(repo, ["commit", "-q", "-m", "filtered fixture"]);
+		git(repo, ["config", "filter.gjcupper.smudge", "tr a-z A-Z"]);
+		git(repo, ["config", "filter.gjcupper.clean", "tr A-Z a-z"]);
+
+		const prepared = prepareLaunchWorktree(repo, ["--worktree"]);
+		if (!prepared.worktree.enabled) throw new Error("expected an enabled worktree");
+		expect(fs.readFileSync(path.join(prepared.cwd, "a.dat"), "utf8")).toBe("LOWER\n");
+
+		const reused = prepareLaunchWorktree(repo, ["--worktree"]);
+		if (!reused.worktree.enabled) throw new Error("expected a reused worktree");
+		expect(reused.cwd).toBe(prepared.cwd);
+		expect(reused.worktree.reused).toBe(true);
+		expect(reused.worktree.dirty).toBeUndefined();
 	});
 });

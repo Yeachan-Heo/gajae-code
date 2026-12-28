@@ -307,6 +307,7 @@ import {
 	credentialStoreFingerprint,
 	filterInheritedContextTools,
 	type InheritedContextGate,
+	inheritedContextProcessExecution,
 } from "./inherited-context";
 import { JobObservation, JobObservationError } from "./job-observation";
 import { createSessionLifecycleService } from "./lifecycle/client";
@@ -5273,10 +5274,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					);
 					if (credentialRowId === undefined)
 						throw new Error("Hosted children require a bound persisted credential row.");
+					const parentToolNames = session.getActiveToolNames();
 					const activeToolNames = filterInheritedContextTools(
-						session
-							.getActiveToolNames()
-							.filter(name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps)),
+						parentToolNames.filter(
+							name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps),
+						),
 					);
 					const mcpToolEntries: Array<[string, string]> = [];
 					for (const name of activeToolNames) {
@@ -5307,6 +5309,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								session.sdkPermissionMode !== "allow",
 						),
 						plan: session.getPlanModeState()?.enabled === true,
+						processExecution: inheritedContextProcessExecution(parentToolNames),
 					};
 				},
 			);
