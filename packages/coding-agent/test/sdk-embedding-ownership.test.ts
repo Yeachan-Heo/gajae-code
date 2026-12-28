@@ -322,6 +322,19 @@ test.each([
 	expect(await fs.readFile(`${file}.spill.capture-new`, "utf8")).toBe("keep");
 }, 30000);
 
+test("a displaced managed transcript cannot be certified by absence", async () => {
+	const { file, sessionId } = await transcript();
+	const original = await fs.readFile(file, "utf8");
+	const spill = `${file}.spill.capture-first`;
+	await fs.writeFile(spill, "keep");
+	const child = crashManagedDeletionAfterTranscriptUnlink(file, sessionId, false, true);
+	expect(child.exitCode, child.stderr.toString()).toBe(86);
+	await fs.rename(file, `${file}.moved`);
+	await expect(deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId })).rejects.toThrow();
+	expect(await fs.readFile(`${file}.moved`, "utf8")).toBe(original);
+	expect(await fs.readFile(spill, "utf8")).toBe("keep");
+}, 30000);
+
 test("an unrelated empty quarantine cannot prove managed transcript deletion", async () => {
 	const { file, sessionId } = await transcript();
 	const spill = `${file}.spill.capture-first`;

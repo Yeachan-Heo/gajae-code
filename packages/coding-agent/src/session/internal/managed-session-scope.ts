@@ -5255,6 +5255,8 @@ function probePlannedCleanupDetach(target: RetiredTarget, pending: CleanupReceip
 		(pathname, index, values): pathname is string =>
 			typeof pathname === "string" && managedPathPresentNoFollow(pathname) && values.indexOf(pathname) === index,
 	);
+	if (target.verifiedDeletion && transcriptCandidates.length === 0 && !pending.taskArtifactOwnerTranscriptDeleted)
+		throw new Error("durability_failed");
 	const boundCandidates = transcriptCandidates.filter(pathname => transcriptRootMatchesTarget(pathname, target));
 	if (boundCandidates.length > 1) throw new Error("durability_failed");
 	if (boundCandidates.length === 1) {
@@ -6891,6 +6893,7 @@ async function reconcileTombstones(
 						fs.lstatSync(target.path);
 					} catch (error) {
 						if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+							if (target.verifiedDeletion && !observedPending) throw new Error("durability_failed");
 							const replayReceipt = observedPending ?? nextCleanupReceipt(target, pending);
 							const artifactsEvidence = cleanupArtifactsRemovedEvidence(
 								scope,
