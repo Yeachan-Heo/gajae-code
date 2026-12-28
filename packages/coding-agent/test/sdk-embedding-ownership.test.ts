@@ -379,10 +379,25 @@ test("absent-path artifact cleanup and managed fresh publication serialize on th
 	}
 });
 
-test("an unpublished staged writer keeps its artifact tree during absent-path cleanup", async () => {
-	const { cwd } = await transcript();
+test.each([
+	false,
+	true,
+])("a staged writer keeps its artifact tree with and without an old transcript (nested=%s)", async nested => {
+	const { cwd, file: original, sessionId } = await transcript();
 	const file = path.join(cwd, "new.jsonl");
-	const staged = await SessionManager.openStaged(file, new FileSessionStorage(), undefined, undefined, cwd);
+	const root = path.join(cwd, "new", nested ? "nested" : "");
+	await fs.copyFile(original, file);
+	const staged = await SessionManager.openStaged(
+		file,
+		new FileSessionStorage(),
+		undefined,
+		undefined,
+		cwd,
+		nested ? new ArtifactManager(root) : undefined,
+	);
+	const artifacts = staged.getArtifactManager();
+	if (!artifacts) throw new Error("Expected staged artifacts");
+	await artifacts.save("staged payload", "read");
 	const publish = ArtifactManager.prototype.commitAttemptStaging;
 	let checked = false;
 	using _publish = vi.spyOn(ArtifactManager.prototype, "commitAttemptStaging").mockImplementation(async function (
@@ -390,11 +405,21 @@ test("an unpublished staged writer keeps its artifact tree during absent-path cl
 		...args: Parameters<typeof publish>
 	) {
 		const result = await publish.apply(this, args);
+		await expect(deleteEmbeddedSession(file, { expectedSessionId: sessionId })).rejects.toThrow(
+			"Staged artifact ownership",
+		);
+		expect(await Bun.file(file).text()).toBe(await Bun.file(original).text());
+		await fs.unlink(file);
 		expect(await exists(file)).toBe(false);
 		await expect(deleteEmbeddedSession(file, { expectedSessionId: "retired" })).rejects.toThrow(
 			"Staged artifact ownership",
 		);
-		expect(await exists(path.join(cwd, "new", ".staging"))).toBe(true);
+		expect(await exists(path.join(root, ".staging"))).toBe(true);
+		const names = await fs.readdir(root, { withFileTypes: true });
+		const payloads = await Promise.all(
+			names.filter(item => item.isFile()).map(item => Bun.file(path.join(root, item.name)).text()),
+		);
+		expect(payloads).toContain("staged payload");
 		checked = true;
 		return result;
 	});

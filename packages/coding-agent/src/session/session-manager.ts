@@ -29686,6 +29686,7 @@ export class SessionManager {
 			throw new SessionDeleteVerificationError("identity", "Fork transcript changed before cleanup");
 		const storage = new FileSessionStorage();
 		const derived = bound ? await storage.captureSessionDerivedArtifacts(sessionPath, bound.identity) : undefined;
+		storage.assertUnstagedArtifacts(derived?.artifacts?.tree);
 		const deleted = await deleteManagedSessionCandidate(resolved.scope, bound ?? candidate);
 		if (deleted.kind === "error" && deleted.code === "migration_busy") throw new SessionMigrationBusyError();
 		if (deleted.kind !== "deleted" && deleted.kind !== "already_deleted") {

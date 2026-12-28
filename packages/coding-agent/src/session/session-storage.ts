@@ -51,7 +51,7 @@ import {
 	hasSiblingTaskArtifactOwnerTranscript,
 	taskArtifactOwnerLocatorFromTranscriptBytes,
 } from "./internal/task-artifact-owner-transcript";
-import { isStagedSessionPath, SESSION_STAGING_DIRNAME } from "./session-staging-paths";
+import { SESSION_STAGING_DIRNAME } from "./session-staging-paths";
 import { parseFirstJsonlLine } from "./session-transcript-header";
 import {
 	EMPTY_PAYLOAD_SHA256,
@@ -4121,20 +4121,8 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			const stat = fs.lstatSync(artifactsDir, { bigint: true, throwIfNoEntry: false });
 			if (stat && !stat.isDirectory())
 				throw new SessionDeleteVerificationError("artifacts", "Artifact path exists but is not a directory");
-			// Staged sessions can publish artifacts before the final transcript. Their
-			// reserved directory is created before any attempt populates the sibling.
-			// Never authorize removal of a staged tree from absence alone.
-			if (stat && fs.lstatSync(path.join(artifactsDir, SESSION_STAGING_DIRNAME), { throwIfNoEntry: false }))
-				throw new SessionDeleteVerificationError(
-					"artifacts",
-					"Staged artifact ownership requires explicit cleanup",
-				);
 			const tree = stat ? snapshotDirectoryTree(artifactsDir) : undefined;
-			if (tree && fs.lstatSync(path.join(artifactsDir, SESSION_STAGING_DIRNAME), { throwIfNoEntry: false }))
-				throw new SessionDeleteVerificationError(
-					"artifacts",
-					"Staged artifact ownership requires explicit cleanup",
-				);
+			this.assertUnstagedArtifacts(tree);
 			if (tree && (tree.rootDev !== String(stat?.dev) || tree.rootIno !== String(stat?.ino)))
 				throw new SessionDeleteVerificationError(
 					"artifacts",
@@ -4151,13 +4139,20 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			lock.releaseSync();
 		}
 	}
+	/** A staged successor can own artifacts before its final transcript becomes visible. */
+	assertUnstagedArtifacts(tree: NativeDirectoryTreeSnapshot | undefined): void {
+		if (
+			tree?.entries.some(entry => entry.relativePath.toLowerCase().split(/[\\/]/).includes(SESSION_STAGING_DIRNAME))
+		)
+			throw new SessionDeleteVerificationError("artifacts", "Staged artifact ownership requires explicit cleanup");
+	}
 	#artifactSibling(sessionPath: string): string {
 		const name = path.basename(sessionPath);
 		const sibling = name.slice(0, -6);
 		if (
 			!name.endsWith(".jsonl") ||
 			!sibling ||
-			isStagedSessionPath(sessionPath) ||
+			path.dirname(sessionPath).toLowerCase().split(path.sep).includes(SESSION_STAGING_DIRNAME) ||
 			sibling.toLowerCase() === SESSION_STAGING_DIRNAME ||
 			sibling === "." ||
 			sibling === ".." ||
@@ -4249,6 +4244,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			mtimeNs: snapshot.stat.mtimeNs,
 			sha256: digest,
 		});
+		this.assertUnstagedArtifacts(authorization.artifacts?.tree);
 		const pathLock = acquireTranscriptAppendLockSync(this, sessionPath);
 		if (!pathLock) throw new SessionDeleteVerificationError("artifacts", "Exact deletion lock is unavailable");
 		try {
