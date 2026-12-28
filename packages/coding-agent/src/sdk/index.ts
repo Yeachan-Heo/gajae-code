@@ -49,7 +49,7 @@ export {
 	type SessionHandoverTarget,
 	type SessionHandoverWaitOptions,
 } from "../session/session-handover";
-export { getSessionMessageEntryId } from "../session/session-manager";
+export { type ForkPublication, getSessionMessageEntryId } from "../session/session-manager";
 // Session ownership (design §2.6, §3.3): who holds a session for writing, and the refusal enforce raises.
 export {
 	probeSessionOwners,

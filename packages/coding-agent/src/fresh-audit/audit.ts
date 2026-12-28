@@ -334,8 +334,7 @@ function requestImageStore(session: AgentSession, publish: SessionArtifactPublic
 			const match = /^artifact:\/\/(\d+)$/.exec(artifact);
 			if (!match) return undefined;
 			assertFreshAuditSessionIdentity(session, identity);
-			const artifactPath = await session.sessionManager.getArtifactPath(match[1]);
-			const data = artifactPath ? await Bun.file(artifactPath).text() : undefined;
+			const data = await session.sessionManager.readArtifactText(match[1]);
 			assertFreshAuditSessionIdentity(session, identity);
 			return data;
 		},
@@ -773,11 +772,13 @@ function workspaceMatchesDigest(bundle: FreshAuditEvidenceBundle): boolean {
 export async function loadFreshAuditRecord(session: AgentSession, artifact: string): Promise<FreshAuditRecord> {
 	const match = /^artifact:\/\/(\d+)$/.exec(artifact);
 	if (!match) throw new Error(`Invalid audit artifact reference: ${artifact}`);
-	const artifactPath = await session.sessionManager.getArtifactPath(match[1]);
-	if (!artifactPath) throw new Error(`${artifact} not found in this session.`);
+	const identity = captureFreshAuditSessionIdentity(session);
+	const text = await session.sessionManager.readArtifactText(match[1]);
+	assertFreshAuditSessionIdentity(session, identity);
+	if (text === undefined) throw new Error(`${artifact} not found in this session.`);
 	let record: FreshAuditRecord;
 	try {
-		record = JSON.parse(await Bun.file(artifactPath).text()) as FreshAuditRecord;
+		record = JSON.parse(text) as FreshAuditRecord;
 	} catch {
 		throw new Error(`${artifact} is not a fresh-audit record.`);
 	}
