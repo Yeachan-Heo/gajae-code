@@ -5682,15 +5682,6 @@ export class TUI extends Container {
 		return Math.max(0, height - suffixLineCount - noticeRows);
 	}
 
-	#suffixCanReflow(lines: string[], start: number, cursor: number | undefined, width: number): boolean {
-		if (this.terminal.resizeReflow !== "except-cursor") return this.terminal.resizeReflow === "all";
-		// Even a one-column split wraps a full-width border outside the cursor row.
-		for (let row = start; row < lines.length; row++) {
-			if (row !== cursor && Bun.stringWidth(this.#unpaddedRow(lines[row]!)) >= width) return true;
-		}
-		return false;
-	}
-
 	#mayClipOnResize(): boolean {
 		return this.terminal.resizeReflow === undefined || this.terminal.resizeReflow === "clip";
 	}
@@ -7975,13 +7966,17 @@ export class TUI extends Container {
 				mappedBody = true;
 			}
 		}
-		// Compare after header remapping. Admit hidden rows before a wrapping
-		// editor can displace later text, but leave tool disclosures temporary.
+		// Compare after header remapping. An active editor can displace later
+		// text even when only rows outside its cursor reflow. Keep cursorless
+		// inspection reversible on cursor-retaining hosts until a split.
+		const editorCanReflow =
+			this.terminal.resizeReflow === "all" ||
+			(this.terminal.resizeReflow === "except-cursor" &&
+				cursorPos !== null &&
+				cursorPos.row >= nextTranscriptLineCount);
 		if (
 			this.#inspectionSource?.kind === "suffix" &&
-			(width < frontierPreviousWidth ||
-				(naturalViewportTop > this.#nativeScrollbackViewportTop &&
-					this.#suffixCanReflow(newLines, nextTranscriptLineCount, cursorPos?.row, width)))
+			(width < frontierPreviousWidth || (editorCanReflow && naturalViewportTop > this.#nativeScrollbackViewportTop))
 		) {
 			this.#inspectionSource = undefined;
 			inspecting = false;

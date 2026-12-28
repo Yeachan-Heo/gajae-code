@@ -572,9 +572,11 @@ describe("anchored conversation during normal CLI interaction", () => {
 		"border after suffix growth",
 		"border after header swap",
 		"border with retained cursor",
+		"border with retained cursor and margin",
 	]) {
 		it(`keeps the last body fragment once when a split reaches the editor (${shape})`, async () => {
-			const retained = shape === "border with retained cursor";
+			const retained = shape.startsWith("border with retained cursor");
+			const maxBorder = shape.endsWith("margin") ? 11 : 12;
 			const border = shape.startsWith("border");
 			const swap = shape === "border after header swap";
 			let compact = swap || retained || shape === "border after suffix growth";
@@ -593,12 +595,14 @@ describe("anchored conversation during normal CLI interaction", () => {
 				invalidate() {},
 			});
 			const footer = {
-				render: (width: number) =>
-					compact
+				render: (columns: number) => {
+					const width = Math.min(columns, maxBorder);
+					return compact
 						? [`${CURSOR_MARKER}edit`, "=".repeat(width)]
 						: border
 							? ["-".repeat(width), `${CURSOR_MARKER}edit`, "=".repeat(width)]
-							: ["1", "2", `${CURSOR_MARKER}3`],
+							: ["1", "2", `${CURSOR_MARKER}3`];
+				},
 				invalidate() {},
 			};
 			if (swap) tui.addChild({ render: () => (compact ? ["H"] : []), invalidate() {} });
@@ -617,7 +621,7 @@ describe("anchored conversation during normal CLI interaction", () => {
 					compact = false;
 					tui.requestRender();
 					await term.waitForRender();
-					expect(buffer()).toEqual([...history, ...text, "------------", "edit", "============"]);
+					expect(buffer()).toEqual([...history, ...text, "-".repeat(maxBorder), "edit", "=".repeat(maxBorder)]);
 				}
 				term.resize(8, border ? 6 : 4);
 				await term.waitForRender();
