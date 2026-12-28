@@ -425,6 +425,26 @@ describe("background Task cards in InteractiveMode", () => {
 		const allRows = plain(terminal.getScrollBuffer());
 		expect(allRows.filter(line => line.includes("Task: executor"))).toHaveLength(2);
 		expect(allRows.filter(line => line.includes("Task: critic"))).toHaveLength(1);
+
+		// The persisted tool results still describe launch. Rebuilds must prefer
+		// observed terminal snapshots without reopening their subscriptions.
+		const finalCards = [cardA, cardB, cardC].map(card => plain(card.render(100)).join("\n"));
+		const checkRebuild = () => {
+			const cards = mode.chatContainer.children.map(child => plain(child.render(100)).join("\n"));
+			for (const snapshot of finalCards) expect(cards.filter(text => text === snapshot)).toHaveLength(1);
+			expect(mode.pendingTools.size).toBe(0);
+		};
+		const hidden = mode.hideThinkingBlock;
+		mode.toggleThinkingBlockVisibility();
+		expect(mode.hideThinkingBlock).toBe(!hidden);
+		checkRebuild();
+		mode.rebuildInitialMessages("reconcile-same-transcript");
+		checkRebuild();
+		mode.rebuildChatFromMessages("replace-identity");
+		const replay = plain(mode.chatContainer.render(100)).join("\n");
+		expect(replay).not.toContain("✔ Task: executor");
+		expect(replay).toContain("Task: executor");
+		expect(mode.pendingTools.size).toBe(0);
 	});
 
 	it("keeps a steered user message and assistant reply reachable while detached Task cards and a live subagent await share the transcript", async () => {

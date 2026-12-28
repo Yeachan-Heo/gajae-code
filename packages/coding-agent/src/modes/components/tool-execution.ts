@@ -873,7 +873,7 @@ export class ToolExecutionComponent extends Container {
 		tool: AgentTool | undefined,
 		ui: TUI,
 		cwd: string = getProjectDir(),
-		_toolCallId?: string,
+		readonly toolCallId?: string,
 	) {
 		super();
 		this.#toolName = toolName;
@@ -1387,14 +1387,20 @@ export class ToolExecutionComponent extends Container {
 		if (this.#result) this.#updateDisplay();
 	}
 
-	/** Transfer the live snapshot, never the disposed component or its animation. */
-	restoreBackgroundProgress(previous: ToolExecutionComponent, jobId: string): boolean {
+	/** Transfer the observed snapshot, never the disposed component or its animation. */
+	restoreBackgroundProgress(previous: ToolExecutionComponent, jobId: string): "pending" | "settled" | undefined {
 		const result = previous.#result;
-		if (!previous.#isPartial || previous.#toolName !== this.#toolName || !result) return false;
+		if (previous.#toolName !== this.#toolName || !result) return;
 		const job = result.details?.async;
-		if (job?.state !== "running" || job.jobId !== jobId) return false;
-		this.updateResult(result, true);
-		return true;
+		if (job?.jobId !== jobId) return;
+		if (job.state === "running" && previous.#isPartial) {
+			this.updateResult(result, true);
+			return "pending";
+		}
+		if (job.state === "completed" || job.state === "failed") {
+			this.updateResult(result, false);
+			return "settled";
+		}
 	}
 
 	isTranscriptSettled(): boolean {

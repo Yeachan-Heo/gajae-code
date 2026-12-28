@@ -377,7 +377,11 @@ export interface InteractiveModeContext {
 	resetRenderedIrcInlineComponents(): readonly (readonly Component[])[];
 	renderSessionContext(
 		sessionContext: SessionContext,
-		options?: { updateFooter?: boolean; populateHistory?: boolean; preserveBackgroundTools?: boolean },
+		options?: {
+			updateFooter?: boolean;
+			populateHistory?: boolean;
+			previousTools?: ReadonlyMap<string, ToolExecutionHandle>;
+		},
 	): void;
 	rebuildInitialMessages(
 		policy: TranscriptRebuildPolicy,

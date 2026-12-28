@@ -23,6 +23,7 @@ import {
 	hubReceiptOptions,
 	providerToolDisplayResult,
 	ToolExecutionComponent,
+	type ToolExecutionHandle,
 } from "../../modes/components/tool-execution";
 import { UserMessageComponent } from "../../modes/components/user-message";
 import { restorePreflightDraft } from "../../modes/controllers/input-controller";
@@ -276,7 +277,7 @@ function canMountResumeProgressLease(ctx: Pick<InteractiveModeContext, "ui" | "s
 }
 type TextBlock = { type: "text"; text: string };
 interface RenderInitialMessagesOptions {
-	preserveBackgroundTools?: boolean;
+	previousTools?: ReadonlyMap<string, ToolExecutionHandle>;
 	preserveExistingChat?: boolean;
 }
 
@@ -840,6 +841,17 @@ export class UiHelpers {
 		return [];
 	}
 
+	/** Capture only for the synchronous redraw. Terminal cards have left pendingTools. */
+	previousTools(policy: TranscriptRebuildPolicy): ReadonlyMap<string, ToolExecutionHandle> | undefined {
+		if (policy !== "reconcile-same-transcript") return;
+		const previous = new Map<string, ToolExecutionHandle>();
+		for (const child of this.ctx.chatContainer.children) {
+			if (child instanceof ToolExecutionComponent && child.toolCallId) previous.set(child.toolCallId, child);
+		}
+		for (const [id, pending] of this.ctx.pendingTools) previous.set(id, pending);
+		return previous;
+	}
+
 	/**
 	 * Render session context to chat. Used for initial load and rebuild after compaction.
 	 * @param sessionContext Session context to render
@@ -848,9 +860,12 @@ export class UiHelpers {
 	 */
 	renderSessionContext(
 		sessionContext: SessionContext,
-		options: { updateFooter?: boolean; populateHistory?: boolean; preserveBackgroundTools?: boolean } = {},
+		options: {
+			updateFooter?: boolean;
+			populateHistory?: boolean;
+			previousTools?: ReadonlyMap<string, ToolExecutionHandle>;
+		} = {},
 	): void {
-		const previous = options.preserveBackgroundTools ? new Map(this.ctx.pendingTools) : undefined;
 		const restored = new Set<string>();
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		this.ctx.pendingTools.clear();
@@ -1047,19 +1062,20 @@ export class UiHelpers {
 				// existing subscription when rebuilding the same transcript.
 				const component = this.ctx.pendingTools.get(message.toolCallId);
 				if (component) {
-					const prior = previous?.get(message.toolCallId);
+					const prior = options.previousTools?.get(message.toolCallId);
 					const job = (message.details as { async?: { state?: string; jobId?: string } } | undefined)?.async;
-					if (
+					const snapshot =
 						component instanceof ToolExecutionComponent &&
 						prior instanceof ToolExecutionComponent &&
 						job?.state === "running" &&
-						job.jobId &&
-						component.restoreBackgroundProgress(prior, job.jobId)
-					) {
+						job.jobId
+							? component.restoreBackgroundProgress(prior, job.jobId)
+							: undefined;
+					if (snapshot === "pending") {
 						// Keep it in pendingTools so trimChatChildren cannot dispose it.
 						restored.add(message.toolCallId);
 					} else {
-						component.updateResult(message, false, message.toolCallId);
+						if (!snapshot) component.updateResult(message, false, message.toolCallId);
 						this.ctx.pendingTools.delete(message.toolCallId);
 					}
 				}
@@ -1123,7 +1139,7 @@ export class UiHelpers {
 		// Reuse a pre-built context when available (e.g. from navigateTree) to avoid a second O(N) walk.
 		const context = prebuiltContext ?? this.ctx.sessionManager.buildSessionContext();
 		this.ctx.renderSessionContext(context, {
-			...(options.preserveBackgroundTools && { preserveBackgroundTools: true }),
+			...(options.previousTools && { previousTools: options.previousTools }),
 			updateFooter: true,
 			populateHistory: true,
 		});
