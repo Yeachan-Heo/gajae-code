@@ -1141,7 +1141,17 @@ export class Settings implements NotificationSettingsReader {
 	#nextGeneration = 0;
 	/** Runtime intent is separate from durable-path CAS ownership. */
 	#runtimeGeneration = 0;
-	#overrideRevisions = new Map<SettingPath, { generation: number; token: symbol }>();
+	#overrideRevisions = new Map<
+		SettingPath,
+		{
+			generation: number;
+			token: symbol;
+			replacement: symbol | undefined;
+			/** Copy-on-write so a tentative config reload cannot mutate its own rollback snapshot. */
+			removedKeys?: ReadonlySet<string>;
+		}
+	>();
+	#overrideEntryRevisions = new Map<SettingPath, Map<string, symbol>>();
 	#pathRevisions = new Map<string, number>();
 	#pendingDurableReservations = new Map<string, DurableBatchRevision>();
 	#nextRevision = 0;
@@ -1991,6 +2001,9 @@ export class Settings implements NotificationSettingsReader {
 			global: this.#global,
 			overrides: structuredClone(this.#overrides),
 			overrideRevisions: new Map(this.#overrideRevisions),
+			overrideEntryRevisions: new Map(
+				[...this.#overrideEntryRevisions].map(([settingPath, entries]) => [settingPath, new Map(entries)]),
+			),
 			rawNotificationConfig: this.#rawNotificationConfig,
 			durableRawNotificationConfig: this.#durableRawNotificationConfig,
 			durableNotificationFingerprint: this.#durableNotificationFingerprint,
@@ -2012,6 +2025,7 @@ export class Settings implements NotificationSettingsReader {
 			this.#global = previous.global;
 			this.#overrides = previous.overrides;
 			this.#overrideRevisions = previous.overrideRevisions;
+			this.#overrideEntryRevisions = previous.overrideEntryRevisions;
 			this.#rawNotificationConfig = previous.rawNotificationConfig;
 			this.#durableRawNotificationConfig = previous.durableRawNotificationConfig;
 			this.#durableNotificationFingerprint = previous.durableNotificationFingerprint;
@@ -2543,16 +2557,108 @@ export class Settings implements NotificationSettingsReader {
 	/**
 	 * Apply runtime overrides (not persisted).
 	 * @param revision Internal ownership token, installed before synchronous publication.
+	 * @returns The publication snapshot captured before listeners run.
 	 */
-	override<P extends SettingPath>(path: P, value: SettingValue<P>, revision = Symbol()): void {
+	override<P extends SettingPath>(
+		path: P,
+		value: SettingValue<P>,
+		revision = Symbol(),
+		options?: {
+			claimedKeys?: readonly string[];
+			/** A profile replaces the map even when it inherits some present keys. */
+			claimOmissions?: boolean;
+			/** Explicit per-key ownership tokens restored with the value. */
+			entryRevisions?: ReadonlyMap<string, symbol>;
+		},
+	): {
+		revision: symbol;
+		previousReplacement: symbol | undefined;
+		previousRemovedKeys?: ReadonlySet<string>;
+		value: SettingValue<P>;
+		entryRevisions: ReadonlyMap<string, symbol>;
+	} {
 		assertPublicSettingPathWritable(path);
 		if (isNotificationSettingsPath(path)) throw new NotificationSettingsOverrideError(path);
 		const previous = this.get(path);
 		const clonedValue = structuredClone(value);
-		this.#overrideRevisions.set(path, { generation: ++this.#runtimeGeneration, token: revision });
+		const previousEntries = this.#overrideEntryRevisions.get(path);
+		const nextEntries = new Map<string, symbol>();
+		const claimed = options?.claimedKeys === undefined ? undefined : new Set(options.claimedKeys);
+		if (clonedValue !== null && typeof clonedValue === "object" && !Array.isArray(clonedValue)) {
+			for (const key of Object.keys(clonedValue as Record<string, unknown>)) {
+				const explicitRevision = options?.entryRevisions?.get(key);
+				if (explicitRevision !== undefined) nextEntries.set(key, explicitRevision);
+				else if (claimed === undefined) nextEntries.set(key, Symbol());
+				else if (claimed.has(key)) nextEntries.set(key, Symbol());
+				else nextEntries.set(key, previousEntries?.get(key) ?? Symbol());
+			}
+		}
+		this.#overrideEntryRevisions.set(path, nextEntries);
+		const prior = this.#overrideRevisions.get(path);
+		const previousReplacement = prior?.replacement;
+		const replacement = claimed === undefined || options?.claimOmissions ? revision : previousReplacement;
+		let removedKeys = claimed ? prior?.removedKeys : undefined;
+		if (options?.claimOmissions) {
+			removedKeys = new Set<string>();
+		} else if (claimed && removedKeys && !options?.entryRevisions) {
+			const updated = new Set(removedKeys);
+			for (const key of claimed) {
+				if (nextEntries.has(key)) updated.delete(key);
+				else updated.add(key);
+			}
+			removedKeys = updated;
+		}
+		this.#overrideRevisions.set(path, {
+			generation: ++this.#runtimeGeneration,
+			token: revision,
+			replacement,
+			removedKeys,
+		});
 		setByPath(this.#overrides, path.split("."), clonedValue);
 		this.#rebuildMerged();
+		const publication = {
+			revision,
+			previousReplacement,
+			previousRemovedKeys: prior?.removedKeys,
+			value: structuredClone(clonedValue),
+			entryRevisions: new Map(nextEntries),
+		};
 		this.#publishSettingsChanges(new Map([[path, previous]]));
+		return publication;
+	}
+
+	/** Per-key ownership token for an override record, preserving tokens for inherited keys. */
+	getOverrideEntryRevision(path: SettingPath, key: string): symbol | undefined {
+		return this.#overrideEntryRevisions.get(path)?.get(key);
+	}
+
+	/** Snapshot of per-key ownership tokens for an override record. */
+	getOverrideEntryRevisions(path: SettingPath): ReadonlyMap<string, symbol> {
+		return new Map(this.#overrideEntryRevisions.get(path) ?? []);
+	}
+
+	/** Omitted keys have no entry token. Only a map replacement or clear takes ownership of them. */
+	getOverrideReplacementRevision(path: SettingPath): symbol | undefined {
+		return this.#overrideRevisions.get(path)?.replacement;
+	}
+
+	/** Return omission ownership even when the restored map needs no write. */
+	rollbackOverrideReplacement(
+		path: SettingPath,
+		publication:
+			| { revision: symbol; previousReplacement: symbol | undefined; previousRemovedKeys?: ReadonlySet<string> }
+			| undefined,
+	): { ownsOmissions: boolean; removedKeys?: ReadonlySet<string> } {
+		const current = this.#overrideRevisions.get(path);
+		if (!current || !publication || current.replacement !== publication.revision) return { ownsOmissions: false };
+		const { removedKeys } = current;
+		const inherited = publication.previousRemovedKeys;
+		this.#overrideRevisions.set(path, {
+			...current,
+			replacement: publication.previousReplacement,
+			removedKeys: inherited && removedKeys?.size ? new Set([...inherited, ...removedKeys]) : inherited,
+		});
+		return { ownsOmissions: true, removedKeys };
 	}
 
 	/** Runtime ownership token, including newer writes to an ancestor or descendant. */
@@ -2587,16 +2693,38 @@ export class Settings implements NotificationSettingsReader {
 	/**
 	 * Clear a runtime override.
 	 */
-	clearOverride(path: SettingPath): void {
+	clearOverride(
+		path: SettingPath,
+		options?: {
+			preserveReplacement?: boolean;
+			/** Keys whose removal this partial writer owns while preserving a prior replacement owner. */
+			claimedKeys?: readonly string[];
+		},
+	): symbol {
 		assertPublicSettingPathWritable(path);
 		const previous = this.get(path);
 		// Every explicit runtime mutation invalidates prepared builders, including a clear whose
 		// path had no own override: the caller's intent is a new runtime generation.
-		this.#overrideRevisions.set(path, { generation: ++this.#runtimeGeneration, token: Symbol() });
-		if (!this.hasOverride(path)) return;
+		const token = Symbol();
+		const prior = options?.preserveReplacement ? this.#overrideRevisions.get(path) : undefined;
+		let removedKeys = options?.preserveReplacement ? prior?.removedKeys : undefined;
+		if (prior && options?.claimedKeys && removedKeys) {
+			const updated = new Set(removedKeys);
+			for (const key of options.claimedKeys) updated.add(key);
+			removedKeys = updated;
+		}
+		this.#overrideRevisions.set(path, {
+			generation: ++this.#runtimeGeneration,
+			token,
+			replacement: options?.preserveReplacement ? prior?.replacement : token,
+			removedKeys,
+		});
+		this.#overrideEntryRevisions.delete(path);
+		if (!this.hasOverride(path)) return token;
 		deleteByPath(this.#overrides, path.split("."));
 		this.#rebuildMerged();
 		this.#publishSettingsChanges(new Map([[path, previous]]));
+		return token;
 	}
 
 	/**
@@ -2866,18 +2994,13 @@ export class Settings implements NotificationSettingsReader {
 	 * Set a model role (helper for modelRoles record).
 	 */
 	setModelRole(role: ModelRole | string, modelId: ModelSelectorValue): void {
-		const runtimeOverrides = getByPath(this.#overrides, ["modelRoles"]);
-		const updateRuntimeOverride =
-			!!runtimeOverrides &&
-			typeof runtimeOverrides === "object" &&
-			!Array.isArray(runtimeOverrides) &&
-			Object.hasOwn(runtimeOverrides, role);
-
+		const previousToken = this.getOverrideEntryRevision("modelRoles", role);
 		this.setGlobalModelRole(role, modelId);
 
-		if (updateRuntimeOverride) {
-			this.override("modelRoles", { ...shallowModelSelectorRecord(runtimeOverrides), [role]: modelId });
-		}
+		if (this.getOverrideEntryRevision("modelRoles", role) !== previousToken) return;
+		if (!hasOwnModelRole(this.#overrides, role)) return;
+		const current = shallowModelSelectorRecord(getByPath(this.#overrides, ["modelRoles"]));
+		this.override("modelRoles", { ...current, [role]: modelId }, Symbol(), { claimedKeys: [role] });
 	}
 
 	setGlobalModelRole(role: ModelRole | string, modelId: ModelSelectorValue | undefined): void {
@@ -2965,18 +3088,24 @@ export class Settings implements NotificationSettingsReader {
 	 */
 	setAgentModelOverride(agentName: string, modelId: ModelSelectorValue): void {
 		const current = shallowModelSelectorRecord(getByPath(this.#global, ["task", "agentModelOverrides"]));
-		const runtimeOverrides = getByPath(this.#overrides, ["task", "agentModelOverrides"]);
-		const updateRuntimeOverride =
-			!!runtimeOverrides && typeof runtimeOverrides === "object" && !Array.isArray(runtimeOverrides);
-
+		const previousToken = this.getOverrideEntryRevision("task.agentModelOverrides", agentName);
 		this.#assertDurableConfigWritable();
 		this.#set("task.agentModelOverrides", { ...current, [agentName]: modelId }, true, [agentName]);
 
-		if (updateRuntimeOverride) {
-			this.override("task.agentModelOverrides", {
-				...shallowModelSelectorRecord(runtimeOverrides),
-				[agentName]: modelId,
-			});
+		// A synchronous listener may have made a newer selection or replaced the runtime map.
+		if (this.getOverrideEntryRevision("task.agentModelOverrides", agentName) !== previousToken) return;
+		if (!util.isDeepStrictEqual(getByPath(this.#global, ["task", "agentModelOverrides", agentName]), modelId)) return;
+		const runtimeOverrides = getByPath(this.#overrides, ["task", "agentModelOverrides"]);
+		if (runtimeOverrides && typeof runtimeOverrides === "object" && !Array.isArray(runtimeOverrides)) {
+			this.override(
+				"task.agentModelOverrides",
+				{
+					...shallowModelSelectorRecord(runtimeOverrides),
+					[agentName]: modelId,
+				},
+				Symbol(),
+				{ claimedKeys: [agentName] },
+			);
 		}
 	}
 
@@ -3006,8 +3135,10 @@ export class Settings implements NotificationSettingsReader {
 	 */
 	overrideModelRoles(roles: Readonly<Record<string, ModelSelectorValue>>): void {
 		const next = shallowModelSelectorRecord(getByPath(this.#overrides, ["modelRoles"]));
+		const claimedKeys: string[] = [];
 		for (const [role, modelId] of Object.entries(roles)) {
 			if (modelId) {
+				claimedKeys.push(role);
 				Object.defineProperty(next, role, {
 					value: Array.isArray(modelId) ? [...modelId] : modelId,
 					writable: true,
@@ -3016,7 +3147,7 @@ export class Settings implements NotificationSettingsReader {
 				});
 			}
 		}
-		this.override("modelRoles", next);
+		this.override("modelRoles", next, Symbol(), { claimedKeys });
 	}
 
 	/**
@@ -8188,6 +8319,22 @@ const SETTING_HOOKS: Partial<Record<SettingPath, SettingHook>> = {
 };
 /** Callbacks invoked when `provider.appendOnlyContext` changes at runtime. */
 const appendOnlyModeCallbacks = new Set<(value: string) => void>();
+
+/**
+ * Publish a partial role-map edit. Only `claimedKeys` receive new ownership;
+ * unclaimed entries keep their tokens and the current replacement owner.
+ * Returns the runtime revision token of this publication.
+ */
+export function publishRoleOverrideMap(
+	settings: Pick<Settings, "override" | "clearOverride">,
+	path: "modelRoles" | "task.agentModelOverrides",
+	value: Readonly<Record<string, ModelSelectorValue>>,
+	claimedKeys: readonly string[],
+): symbol {
+	if (Object.keys(value).length === 0) return settings.clearOverride(path, { preserveReplacement: true, claimedKeys });
+	const publication = settings.override(path, value, Symbol(), { claimedKeys });
+	return publication?.revision ?? Symbol();
+}
 
 /**
  * Subscribe to append-only mode setting changes.

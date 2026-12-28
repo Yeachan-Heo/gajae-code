@@ -2938,6 +2938,159 @@ it("stages and promotes default model selection without hydrating retired histor
 	}
 });
 
+it("fails closed when promoting a default model selection on storage without exact replacement", async () => {
+	const storage = new MemorySessionStorage();
+	// replaceExactSync is optional on SessionStorage; custom adapters may leave it out.
+	Object.defineProperty(storage, "replaceExactSync", { value: undefined });
+	const sessionFile = "/sessions/selection-without-exact-replacement.jsonl";
+	const records = [
+		{ type: "session", version: 5, id: "selection-no-exact", timestamp: "0", cwd: "/cwd" },
+		{ type: "custom", id: "cold", parentId: null, timestamp: "0", customType: "x", data: {} },
+		{ type: "custom", id: "kept", parentId: "cold", timestamp: "0", customType: "x", data: {} },
+		{
+			type: "compaction",
+			id: "compact",
+			parentId: "kept",
+			timestamp: "0",
+			summary: "summary",
+			firstKeptEntryId: "kept",
+			tokensBefore: 10,
+		},
+	];
+	storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+	const before = storage.readTextSync(sessionFile);
+	const open = () =>
+		SessionManager.open(
+			sessionFile,
+			SessionManager.explicitDestination("/sessions"),
+			storage,
+			"copy-retain",
+			"enabled",
+		);
+	const manager = await open();
+	try {
+		expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		const stage = await manager.stageDefaultModelSelection("provider/model", "high", { appendThinkingLevel: true });
+		expect(manager.promoteDefaultModelSelection(stage)).toMatchObject({ kind: "unknown" });
+		expect(storage.readTextSync(sessionFile)).toBe(before);
+		await manager.discardDefaultModelSelectionStage(stage);
+	} finally {
+		await manager.close();
+	}
+	const reopened = await open();
+	try {
+		expect(reopened.getLastModelChangeRole()).toBeUndefined();
+		expect(reopened.getEntry("cold")).toMatchObject({ id: "cold" });
+	} finally {
+		await reopened.close();
+	}
+});
+
+it("refuses to promote over a transcript changed after staging on storage without exact replacement", async () => {
+	const storage = new MemorySessionStorage();
+	Object.defineProperty(storage, "replaceExactSync", { value: undefined });
+	const sessionFile = "/sessions/selection-changed-without-exact-replacement.jsonl";
+	const custom = (id: string, parentId: string | null) => ({
+		type: "custom",
+		id,
+		parentId,
+		timestamp: "0",
+		customType: "x",
+		data: {},
+	});
+	const records = [
+		{ type: "session", version: 5, id: "selection-changed", timestamp: "0", cwd: "/cwd" },
+		custom("cold", null),
+		custom("kept", "cold"),
+		{
+			type: "compaction",
+			id: "compact",
+			parentId: "kept",
+			timestamp: "0",
+			summary: "summary",
+			firstKeptEntryId: "kept",
+			tokensBefore: 10,
+		},
+	];
+	storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+	const manager = await SessionManager.open(
+		sessionFile,
+		SessionManager.explicitDestination("/sessions"),
+		storage,
+		"copy-retain",
+		"enabled",
+	);
+	try {
+		expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		const stage = await manager.stageDefaultModelSelection("provider/model", "high", { appendThinkingLevel: true });
+		const changed = `${storage.readTextSync(sessionFile)}${JSON.stringify(custom("external", "compact"))}\n`;
+		storage.writeTextSync(sessionFile, changed);
+		expect(manager.promoteDefaultModelSelection(stage)).toEqual({ kind: "not_promoted" });
+		expect(storage.readTextSync(sessionFile)).toBe(changed);
+		await manager.discardDefaultModelSelectionStage(stage);
+	} finally {
+		await manager.close();
+	}
+	expect(storage.readTextSync(sessionFile)).toContain('"id":"external"');
+});
+
+it("fails closed when an append races the pre-promotion digest check without exact replacement", async () => {
+	const custom = (id: string, parentId: string | null) => ({
+		type: "custom",
+		id,
+		parentId,
+		timestamp: "0",
+		customType: "x",
+		data: {},
+	});
+	class RaceStorage extends MemorySessionStorage {
+		armed = false;
+		override readTextSync(path: string): string {
+			const original = super.readTextSync(path);
+			if (this.armed) {
+				this.armed = false;
+				super.writeTextSync(path, `${original}${JSON.stringify(custom("external", "compact"))}\n`);
+			}
+			return original;
+		}
+	}
+	const storage = new RaceStorage();
+	Object.defineProperty(storage, "replaceExactSync", { value: undefined });
+	const sessionFile = "/sessions/selection-race-without-exact-replacement.jsonl";
+	const records = [
+		{ type: "session", version: 5, id: "selection-race", timestamp: "0", cwd: "/cwd" },
+		custom("cold", null),
+		custom("kept", "cold"),
+		{
+			type: "compaction",
+			id: "compact",
+			parentId: "kept",
+			timestamp: "0",
+			summary: "summary",
+			firstKeptEntryId: "kept",
+			tokensBefore: 10,
+		},
+	];
+	storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+	const manager = await SessionManager.open(
+		sessionFile,
+		SessionManager.explicitDestination("/sessions"),
+		storage,
+		"copy-retain",
+		"enabled",
+	);
+	try {
+		expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		const stage = await manager.stageDefaultModelSelection("provider/model", "high", { appendThinkingLevel: true });
+		storage.armed = true;
+		expect(manager.promoteDefaultModelSelection(stage)).toMatchObject({ kind: "unknown" });
+		expect(storage.readTextSync(sessionFile)).toContain('"id":"external"');
+		await manager.discardDefaultModelSelectionStage(stage);
+	} finally {
+		await manager.close();
+	}
+});
+
 it("recovers eagerly when staged selection publication outlives marker publication", async () => {
 	class MarkerFailureStorage extends MemorySessionStorage {
 		failMarkers = false;
