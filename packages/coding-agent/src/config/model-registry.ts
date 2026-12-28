@@ -882,6 +882,7 @@ interface ProviderValidationConfig {
 	auth?: ProviderAuthMode;
 	oauthConfigured?: boolean;
 	discovery?: ProviderDiscovery;
+	disableImplicitDiscovery?: boolean;
 	compat?: Model<Api>["compat"];
 	requestTransform?: ModelRequestTransform;
 	disableStrictTools?: boolean;
@@ -977,11 +978,12 @@ function validateProviderConfiguration(
 				!config.cacheRetention &&
 				config.streamIdleTimeoutMs === undefined &&
 				!config.openaiCompat &&
+				!config.disableImplicitDiscovery &&
 				!hasModelOverrides &&
 				!config.discovery
 			) {
 				throw new Error(
-					`Provider ${providerName}: must specify "baseUrl", "headers", "apiKey", "compat", "requestTransform", "cacheRetention", "streamIdleTimeoutMs", "disableStrictTools", "modelOverrides", "discovery", "openaiCompat", "credential: store", or "models"`,
+					`Provider ${providerName}: must specify "baseUrl", "headers", "apiKey", "compat", "requestTransform", "cacheRetention", "streamIdleTimeoutMs", "disableStrictTools", "disableImplicitDiscovery", "modelOverrides", "discovery", "openaiCompat", "credential: store", or "models"`,
 				);
 			}
 		}
@@ -1052,6 +1054,7 @@ function validateProviderConfiguration(
 		const implicitDiscoveryBaseUrl = config.baseUrl ?? resolveProviderBaseUrlFromEnv(providerName);
 		const implicitDiscovery: ProviderDiscovery | undefined =
 			!config.discovery &&
+			!config.disableImplicitDiscovery &&
 			(config.openaiCompat !== undefined ||
 				(providerName !== "vllm" &&
 					providerName !== "sglang" &&
@@ -1157,6 +1160,7 @@ function validateProviderConfiguration(
 		const implicitDiscoveryBaseUrl = config.baseUrl ?? resolveProviderBaseUrlFromEnv(providerName);
 		const hasCompatibleImplicitDiscoveryApi =
 			!config.discovery &&
+			!config.disableImplicitDiscovery &&
 			(config.openaiCompat !== undefined ||
 				(providerName !== "vllm" &&
 					providerName !== "sglang" &&
@@ -1257,6 +1261,7 @@ export function validateModelsConfig(config: ModelsConfig): void {
 				transport: providerConfig.transport,
 				auth: (providerConfig.auth ?? "apiKey") as ProviderAuthMode,
 				discovery: providerConfig.discovery as ProviderDiscovery | undefined,
+				disableImplicitDiscovery: providerConfig.disableImplicitDiscovery,
 				compat: providerConfig.compat,
 				requestTransform: providerConfig.requestTransform,
 				disableStrictTools: providerConfig.disableStrictTools,
@@ -5618,18 +5623,20 @@ export class ModelRegistry {
 						supportsReasoningEffort: false,
 					},
 				});
-				discoverableProviders.push({
-					provider: providerName,
-					api: "openai-completions",
-					baseUrl: localOpenAICompatBaseUrl,
-					compat: {
-						supportsStore: false,
-						supportsDeveloperRole: false,
-						supportsReasoningEffort: false,
-					},
-					discovery: { type: "openai-models-list" },
-					optional: false,
-				});
+				if (!providerConfig.disableImplicitDiscovery) {
+					discoverableProviders.push({
+						provider: providerName,
+						api: "openai-completions",
+						baseUrl: localOpenAICompatBaseUrl,
+						compat: {
+							supportsStore: false,
+							supportsDeveloperRole: false,
+							supportsReasoningEffort: false,
+						},
+						discovery: { type: "openai-models-list" },
+						optional: false,
+					});
+				}
 				if (localCompatResolvedKey) {
 					this.#customProviderApiKeys.set(providerName, localCompatResolvedKey);
 					this.#setOwnedConfigApiKey(providerName, localCompatResolvedKey, !localOpenAICompat.apiKey);
@@ -5699,6 +5706,7 @@ export class ModelRegistry {
 				dominantOpenAIFamilyModelApi(providerConfig.models as { api?: string }[] | undefined);
 			const autoDiscovery: ProviderDiscovery | undefined =
 				!providerConfig.discovery &&
+				!providerConfig.disableImplicitDiscovery &&
 				!localOpenAICompat &&
 				providerName !== "vllm" &&
 				providerName !== "sglang" &&
