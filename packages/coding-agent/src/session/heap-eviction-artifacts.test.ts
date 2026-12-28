@@ -354,6 +354,139 @@ describe("W4 artifact outcomes and version-skew gates", () => {
 			}
 		});
 	});
+	test("both restore paths snapshot a mutable handle before first I/O", async () => {
+		await withTempDir(async dir => {
+			const manager = SessionManager.create(process.cwd(), dir);
+			try {
+				await manager.ensureOnDisk();
+				const artifacts = manager.getArtifactManager();
+				if (!artifacts) throw new Error("missing artifact manager");
+				const first = await artifacts.publishExactText("first payload");
+				const second = await artifacts.publishExactText("second payload");
+				if (first.outcome !== "saved") throw new Error(first.outcome);
+				if (second.outcome !== "saved") throw new Error(second.outcome);
+
+				const inspectedHandle = { ...first.handle };
+				const inspecting = manager.inspectEvictedToolOutput(inspectedHandle);
+				Object.assign(inspectedHandle, second.handle);
+				await expect(inspecting).resolves.toEqual({ outcome: "saved", text: "first payload" });
+
+				const rehydratedHandle = { ...first.handle };
+				const rehydrating = manager.rehydrateToolResultMessage(rehydratedHandle);
+				Object.assign(rehydratedHandle, second.handle);
+				await expect(rehydrating).resolves.toBe("first payload");
+			} finally {
+				await manager.close();
+			}
+		});
+	});
+
+	test("adoption before openReadStream resolves cancels the stream for both restore paths", async () => {
+		for (const restore of ["inspect", "rehydrate"] as const) {
+			await withTempDir(async dir => {
+				const manager = SessionManager.create(process.cwd(), dir);
+				try {
+					await manager.ensureOnDisk();
+					const artifactsDir = manager.getArtifactsDir();
+					if (!artifactsDir) throw new Error("missing artifacts dir");
+					const artifacts = manager.getArtifactManager();
+					if (!artifacts) throw new Error("missing artifact manager");
+					const published = await artifacts.publishExactText("prior payload");
+					if (published.outcome !== "saved") throw new Error(published.outcome);
+					let cancelled = 0;
+					let stream: ReadableStream<Uint8Array> | undefined;
+					artifacts.openReadStream = async () => {
+						manager.adoptArtifactManager(new ArtifactManager(artifactsDir));
+						stream = new ReadableStream<Uint8Array>({
+							start(controller) {
+								controller.enqueue(Buffer.from("prior payload"));
+							},
+							pull(controller) {
+								controller.close();
+							},
+							cancel() {
+								cancelled++;
+							},
+						});
+						return stream;
+					};
+
+					if (restore === "inspect") {
+						await expect(manager.inspectEvictedToolOutput(published.handle)).resolves.toMatchObject({
+							outcome: "unavailable",
+						});
+					} else {
+						await expect(manager.rehydrateToolResultMessage(published.handle)).rejects.toThrow(/authorized/i);
+					}
+					expect(cancelled).toBe(1);
+					expect(stream?.locked).toBe(false);
+				} finally {
+					await manager.close();
+				}
+			});
+		}
+	});
+
+	test("does not deliver verified bytes if the manager changes at EOF", async () => {
+		await withTempDir(async dir => {
+			const manager = SessionManager.create(process.cwd(), dir);
+			try {
+				await manager.ensureOnDisk();
+				const artifacts = manager.getArtifactManager();
+				if (!artifacts) throw new Error("missing artifact manager");
+				const published = await artifacts.publishExactText("prior payload");
+				if (published.outcome !== "saved") throw new Error(published.outcome);
+				const open = artifacts.openReadStream.bind(artifacts);
+				artifacts.openReadStream = async id =>
+					(await open(id)).pipeThrough(
+						new TransformStream<Uint8Array, Uint8Array>({
+							flush() {
+								manager.adoptArtifactManager(new ArtifactManager(artifacts.dir));
+							},
+						}),
+					);
+				const result = await manager.inspectEvictedToolOutput(published.handle);
+				expect(result.outcome).toBe("unavailable");
+				expect(result.text).toBeUndefined();
+			} finally {
+				await manager.close();
+			}
+		});
+	});
+
+	test("full rehydration preserves a leading BOM while range reads keep TextDecoder policy", async () => {
+		await withTempDir(async dir => {
+			const manager = SessionManager.create(process.cwd(), dir);
+			try {
+				await manager.ensureOnDisk();
+				const artifacts = manager.getArtifactManager();
+				if (!artifacts) throw new Error("missing artifact manager");
+				const original = `${String.fromCharCode(0xfeff)}bom-漢字`;
+				const raw = Buffer.from(original, "utf8");
+				const published = await artifacts.publishExactText(original);
+				if (published.outcome !== "saved") throw new Error(published.outcome);
+				expect(published.handle.bytes).toBe(raw.byteLength);
+				expect(published.handle.sha256).toBe(createHash("sha256").update(raw).digest("hex"));
+
+				await expect(manager.rehydrateToolResultMessage(published.handle)).resolves.toBe(original);
+
+				const strippedDigest = createHash("sha256")
+					.update(Buffer.from(original.slice(1), "utf8"))
+					.digest("hex");
+				await expect(
+					manager.rehydrateToolResultMessage({ ...published.handle, sha256: strippedDigest }),
+				).rejects.toThrow(/sha256/i);
+
+				const ranged = await manager.inspectEvictedToolOutput(published.handle, {
+					start: 0,
+					endExclusive: raw.byteLength,
+				});
+				expect(ranged).toEqual({ outcome: "saved", text: original.slice(1) });
+			} finally {
+				await manager.close();
+			}
+		});
+	});
 	test("custom-message rollback preserves an existing evicted-content marker", () => {
 		const manager = SessionManager.inMemory();
 		const id = manager.appendCustomMessageEntry("rollback", "original content", false, undefined, "agent");
