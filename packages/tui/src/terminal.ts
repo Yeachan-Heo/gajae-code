@@ -4,7 +4,13 @@ import type { reassertRawTty as reassertRawTtyFn } from "@gajae-code/natives";
 import { $env, $flag, $pickenv } from "@gajae-code/utils";
 import { setKittyProtocolActive } from "./keys";
 import { StdinBuffer } from "./stdin-buffer";
-import { detectTerminalId, isPaseoEmbedder, isUnderTerminalMultiplexer, isUnderTmux } from "./terminal-capabilities";
+import {
+	detectTerminalId,
+	isPaseoEmbedder,
+	isUnderPsmux,
+	isUnderTerminalMultiplexer,
+	isUnderTmux,
+} from "./terminal-capabilities";
 import { flushTerminalOutput, terminalWriterIsDead, writeTerminalOutput } from "./terminal-writer";
 
 type NativeReassertRawTty = typeof reassertRawTtyFn;
@@ -170,6 +176,8 @@ export interface Terminal {
 	// A missing profile does not mean cells were clipped. Only adapters
 	// that know their backend discards the right edge should specify clip.
 	readonly resizeReflow?: "all" | "except-cursor" | "clip";
+	// Vertical retention is independent of wrapping. Unspecified hosts track the cursor.
+	readonly resizeAnchor?: "top" | "bottom";
 
 	// Get terminal dimensions
 	get columns(): number;
@@ -335,6 +343,11 @@ function detectResizeReflow(): Terminal["resizeReflow"] {
  */
 export class ProcessTerminal implements Terminal {
 	readonly resizeReflow: Terminal["resizeReflow"] = detectResizeReflow();
+	readonly resizeAnchor: Terminal["resizeAnchor"] = isUnderPsmux()
+		? "top"
+		: $env.TERM_PROGRAM === "herdr" && !isUnderTerminalMultiplexer()
+			? "bottom"
+			: undefined;
 	#wasRaw = false;
 	#inputHandler?: (data: string) => void;
 	#resizeHandler?: () => void;

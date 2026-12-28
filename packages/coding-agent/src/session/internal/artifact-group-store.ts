@@ -312,6 +312,7 @@ export function publishArtifactGroup(
 	const group = crypto.randomUUID();
 	const namespace = openArtifactNamespace(parent, binding);
 	try {
+		parent.assertImmutableArtifactPublicationSupported();
 		const start = namespace.reserve(count);
 		const transaction = Object.freeze({ generation: binding.generation, group, start, count });
 		let committing = false;

@@ -3352,31 +3352,55 @@ export class ManagedSessionDescendantStore {
 		return path.relative(this.#authorityBaseDir, resolved).split(path.sep).join("/");
 	}
 
+	/** Reject a stale addon before reserving a range, not after consuming the IDs. */
+	assertImmutableArtifactPublicationSupported(): void {
+		if (typeof this.#authority?.publishImmutableArtifact !== "function")
+			throw new Error("artifact_anonymous_publication_unavailable");
+	}
+
 	/** Immutable group records need both an atomic visibility point and the terminal leaf identity. */
 	publishImmutableArtifact(leaf: string, bytes: Uint8Array): ManagedFileIdentity {
-		if (!this.#immutableArtifactBucket || !/^(?:0|[1-9]\d*)\.(?:intent|body|ref|commit)$/.test(leaf))
+		if (
+			!this.#immutableArtifactBucket ||
+			typeof leaf !== "string" ||
+			!/^(?:0|[1-9]\d*)\.(?:intent|body|ref|commit)$/.test(leaf)
+		)
 			throw new Error("unsafe_artifacts");
 		this.#assertWritable();
 		this.verifyRootSecurity();
-		const published = this.#publishRetainedNoReplace(this.#relative(this.#resolve(leaf)), bytes, "immutable");
+		// An interrupted named staging write would leave unbounded private files
+		// across buckets. Never fall back when anonymous publication is unavailable.
+		if (!this.#authority || typeof this.#authority.publishImmutableArtifact !== "function")
+			throw new Error("artifact_anonymous_publication_unavailable");
+		const digest = createHash("sha256").update(bytes).digest("hex");
+		const result = this.#authority.publishImmutableArtifact(leaf, bytes);
+		if (!result.ok) throw new Error(result.code ?? "artifact_immutable_publication_failed");
+		if (
+			!result.identity ||
+			result.identity.sha256 !== digest ||
+			result.identity.nlink !== "1" ||
+			result.identity.size !== String(bytes.byteLength)
+		)
+			throw new Error("managed_publish_identity_mismatch");
 		this.#assertBound();
-		return published;
+		return managedFileIdentityFromNative(result.identity);
 	}
 
 	#publishRetainedNoReplace(
 		relative: string,
 		bytes: Uint8Array,
-		mode?: "capture" | "artifact-id-control" | "immutable",
+		mode?: "capture" | "artifact-id-control",
 	): ManagedFileSnapshot["identity"] {
 		if (!this.#authority) throw new Error("Managed descendant authority is unavailable");
-		const capturePublished = mode === "capture" || mode === "immutable";
-		const atomic = mode === "artifact-id-control" || mode === "immutable";
+		const capturePublished = mode === "capture";
 		// Retained control has no durable receipt for recovering a second name
 		// if a publisher dies between linkat and unlinkat. Never create that pair.
-		const rename = atomic
-			? this.#authority.renameManagedFileAtomicNoReplace
-			: this.#authority.renameManagedFileNoReplace;
-		if (atomic && typeof rename !== "function") throw new Error("artifact_id_control_atomic_publish_unavailable");
+		const rename =
+			mode === "artifact-id-control"
+				? this.#authority.renameManagedFileAtomicNoReplace
+				: this.#authority.renameManagedFileNoReplace;
+		if (mode === "artifact-id-control" && typeof rename !== "function")
+			throw new Error("artifact_id_control_atomic_publish_unavailable");
 		const separator = relative.lastIndexOf("/");
 		const parent = separator < 0 ? "" : relative.slice(0, separator);
 		const temporaryName = `.gjc-publish-${process.pid}-${randomUUID()}`;
@@ -3433,7 +3457,7 @@ export class ManagedSessionDescendantStore {
 		} catch (error) {
 			// Even a known refusal must not send a control candidate through
 			// removeManaged: its quarantine can fall back to linkat on this mount.
-			if (atomic) throw error;
+			if (mode === "artifact-id-control") throw error;
 			// A committed or unknown native outcome is evidence, not authorization to
 			// probe or remove the destination. Only a validated pre-mutation result
 			// may clean this operation's still-named staging object.
