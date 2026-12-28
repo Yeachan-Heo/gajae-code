@@ -299,6 +299,144 @@ export function publishArtifactGroup(
 	slots: readonly (ArtifactGroupBody | null)[],
 	retainExpectation?: (expectation: ArtifactGroupExpectation) => boolean,
 ): ArtifactGroupIdentity {
+	return publishPreparedGroup(parent, binding, prepareGroup(slots), crypto.randomUUID(), retainExpectation);
+}
+
+/** Trusted owner input, persisted before the writer starts. Never infer a ticket from disk. */
+export interface ArtifactAttemptTicket {
+	readonly generation: string;
+	readonly group: string;
+	readonly manifestSha256: string;
+}
+
+// 4096 slots of at most 64 ASCII tool bytes, 64 digest bytes and bounded numeric fields.
+const MAX_ATTEMPT_BYTES = 1024 * 1024;
+
+function manifestDigest(generation: string, group: string, slots: ArtifactGroupExpectation["slots"]): string {
+	return hash(JSON.stringify({ version: 1, generation, group, slots }));
+}
+
+/** Issue once per isolated attempt. This does not allocate IDs or touch the filesystem. */
+export function createArtifactAttemptTicket(
+	binding: ArtifactNamespaceBinding,
+	slots: readonly (ArtifactGroupBody | null)[],
+): ArtifactAttemptTicket {
+	const { generation } = binding;
+	const group = crypto.randomUUID();
+	const { manifest } = prepareGroup(slots);
+	return Object.freeze({ generation, group, manifestSha256: manifestDigest(generation, group, manifest) });
+}
+
+function attemptLocation(binding: ArtifactNamespaceBinding, input: ArtifactAttemptTicket) {
+	const { generation, group, manifestSha256 } = input;
+	if (
+		generation !== binding.generation ||
+		typeof group !== "string" ||
+		!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(group) ||
+		typeof manifestSha256 !== "string" ||
+		!/^[0-9a-f]{64}$/.test(manifestSha256)
+	)
+		throw new Error("artifact_attempt_ticket_invalid");
+	// The isolated owner, not its payload, holds a separate immutable keyspace.
+	// Use every UUID bit in the leaf name, not just the bucket prefix.
+	const hex = group.replaceAll("-", "");
+	const key = `+0.shards/${hex.slice(0, 12).match(/../g)!.join("/")}`;
+	return { generation, group, manifestSha256, key, name: `${BigInt(`0x${hex}`)}.intent` };
+}
+
+function encodeAttempt({ transaction, slots }: ArtifactGroupExpectation): Buffer {
+	const record = { version: 1, transaction, slots };
+	return Buffer.from(JSON.stringify({ ...record, checksum: hash(JSON.stringify(record)) }));
+}
+
+/**
+ * Offline only. The owner must retain the ticket outside both the payload and journal
+ * before invoking this writer. A duplicate can burn IDs but cannot replace the journal.
+ * Neither the record nor a failed call grants permission to retry or remove evidence.
+ */
+export function publishJournaledArtifactGroup(
+	parent: ManagedSessionDescendantStore,
+	binding: ArtifactNamespaceBinding,
+	ticket: ArtifactAttemptTicket,
+	slots: readonly (ArtifactGroupBody | null)[],
+): ArtifactGroupIdentity {
+	const { generation, group, manifestSha256, key, name } = attemptLocation(binding, ticket);
+	const prepared = prepareGroup(slots);
+	if (manifestDigest(generation, group, prepared.manifest) !== manifestSha256 || binding.generation !== generation)
+		throw new Error("artifact_attempt_manifest_changed");
+	let journal: ManagedSessionDescendantStore | undefined;
+	let proof: ArtifactGroupLeafRead | undefined;
+	function verifyAttempt(): void {
+		if (!journal || !proof || !readLeaf(journal, name, MAX_ATTEMPT_BYTES, proof.fingerprint)?.equals(proof.bytes))
+			throw new Error("artifact_attempt_journal_changed");
+		checkBucket(parent, key, journal);
+	}
+	try {
+		return publishPreparedGroup(
+			parent,
+			binding,
+			prepared,
+			group,
+			expectation => {
+				const bytes = encodeAttempt(expectation);
+				if (bytes.length > MAX_ATTEMPT_BYTES) throw new Error("artifact_attempt_capacity_exceeded");
+				journal = parent.openArtifactBucketForPublication(key);
+				proof = { bytes, fingerprint: fingerprint(journal.publishImmutableArtifact(name, bytes)) };
+				verifyAttempt();
+				return true;
+			},
+			verifyAttempt,
+		);
+	} finally {
+		journal?.close();
+	}
+}
+
+/** Inspect only a known ticket. Group visibility does not establish transcript acceptance. */
+export function inspectJournaledArtifactGroup(
+	parent: ManagedSessionDescendantStore,
+	binding: ArtifactNamespaceBinding,
+	ticket: ArtifactAttemptTicket,
+): ArtifactGroupInspection | { readonly status: "unknown" } {
+	try {
+		const { generation, group, manifestSha256, key, name } = attemptLocation(binding, ticket);
+		openArtifactNamespace(parent, binding).close();
+		const root = parent.inspectArtifactBucket(key);
+		if (!root) return { status: "unknown" };
+		const journal = readOnlyChild(parent, root);
+		try {
+			const leaf = readLeafState(journal, name, MAX_ATTEMPT_BYTES);
+			if (!leaf) return { status: "unknown" };
+			const raw = JSON.parse(leaf.bytes.toString("utf8")) as ArtifactGroupExpectation;
+			const transaction = validateArtifactGroupIdentity(raw.transaction);
+			if (transaction.generation !== generation || transaction.group !== group) return { status: "unknown" };
+			const { slots } = encodeArtifactGroupIntent(transaction, raw.slots);
+			const expectation = { transaction, slots };
+			if (
+				!encodeAttempt(expectation).equals(leaf.bytes) ||
+				manifestDigest(generation, group, slots) !== manifestSha256
+			)
+				return { status: "unknown" };
+			const result = inspectArtifactGroupState(parent, binding, expectation);
+			if (!readLeaf(journal, name, MAX_ATTEMPT_BYTES, leaf.fingerprint)?.equals(leaf.bytes))
+				return { status: "unknown" };
+			checkBucket(parent, key, journal);
+			openArtifactNamespace(parent, binding).close();
+			return result;
+		} finally {
+			journal.close();
+		}
+	} catch {
+		return { status: "unknown" };
+	}
+}
+
+interface PreparedGroup {
+	readonly bodies: readonly { offset: number; tool: string; bytes: Buffer; digest: string }[];
+	readonly manifest: readonly (ArtifactGroupIntentSlot | null)[];
+}
+
+function prepareGroup(slots: readonly (ArtifactGroupBody | null)[]): PreparedGroup {
 	const count = slots.length;
 	if (!Number.isSafeInteger(count) || count < 1 || count > 4096) throw new RangeError("invalid_artifact_id_count");
 	let total = 0;
@@ -314,7 +452,22 @@ export function publishArtifactGroup(
 		const captured = Buffer.from(bytes);
 		bodies.push({ offset, tool, bytes: captured, digest: hash(captured) });
 	}
-	const group = crypto.randomUUID();
+	const manifest: (ArtifactGroupIntentSlot | null)[] = Array.from({ length: count }, () => null);
+	for (const body of bodies) {
+		manifest[body.offset] = Object.freeze({ tool: body.tool, size: body.bytes.byteLength, digest: body.digest });
+	}
+	return { bodies, manifest: Object.freeze(manifest) };
+}
+
+function publishPreparedGroup(
+	parent: ManagedSessionDescendantStore,
+	binding: ArtifactNamespaceBinding,
+	{ bodies, manifest }: PreparedGroup,
+	group: string,
+	retainExpectation?: (expectation: ArtifactGroupExpectation) => boolean,
+	verifyAttempt?: () => void,
+): ArtifactGroupIdentity {
+	const count = manifest.length;
 	const namespace = openArtifactNamespace(parent, binding);
 	try {
 		parent.assertImmutableArtifactPublicationSupported();
@@ -322,17 +475,9 @@ export function publishArtifactGroup(
 		const transaction = Object.freeze({ generation: binding.generation, group, start, count });
 		let committing = false;
 		try {
-			const manifest: (ArtifactGroupIntentSlot | null)[] = Array.from({ length: count }, () => null);
-			for (const body of bodies) {
-				manifest[body.offset] = Object.freeze({
-					tool: body.tool,
-					size: body.bytes.byteLength,
-					digest: body.digest,
-				});
-			}
 			const { bytes: intent } = encodeArtifactGroupIntent(transaction, manifest);
 			if (retainExpectation !== undefined) {
-				const expectation = Object.freeze({ transaction, slots: Object.freeze(manifest) });
+				const expectation = Object.freeze({ transaction, slots: manifest });
 				const acknowledged: unknown = retainExpectation(expectation);
 				if (acknowledged !== true) {
 					// A JavaScript caller can still supply an async function. Observe
@@ -394,6 +539,7 @@ export function publishArtifactGroup(
 					if (!readLeaf(anchor, `${start}.intent`, intent.length, fingerprint(journal))?.equals(intent))
 						throw new Error("artifact_group_intent_changed");
 					for (const [key, store] of shards) checkBucket(payload, key, store);
+					verifyAttempt?.();
 					openArtifactNamespace(parent, binding).close();
 				}
 				verifyWriteSet();
