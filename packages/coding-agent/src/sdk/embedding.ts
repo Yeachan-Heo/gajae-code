@@ -52,11 +52,13 @@ export interface EmbeddedAgentSessionOptions
 	 * so a remote client such as ACP attaches beside it and its close only detaches. Default `"sdk"`.
 	 */
 	primaryControlSurface?: PrimaryControlSurface;
+	/** A private copy awaiting a branch decision must not persist a default profile on cancellation. */
+	branchPending?: boolean;
 }
 
 export interface EmbeddedAgentSessionResult extends CreateAgentSessionResult {
 	/** Branch through the native lifecycle and bind revision authority to its settled successor. */
-	branch(entryId: string): Promise<{ selectedText: string; cancelled: boolean }>;
+	branch(entryId: string): Promise<{ selectedText: string; cancelled: boolean; modelProfileWarning?: string }>;
 	/** Factory-bound canonical same-session edit or exact answered-branch selection. */
 	revise(input: EmbeddedRevisionInput, options?: EmbeddedRevisionOptions): Promise<SdkRevisionResult>;
 	/** Initialize once per extension runner; later contexts only rebind the UI. May await an interactive session_start. */
@@ -86,6 +88,7 @@ export async function createEmbeddedAgentSession(
 		createSession = createAgentSession,
 		controlOnly = false,
 		primaryControlSurface,
+		branchPending = false,
 		...sessionOptions
 	} = options;
 	const destination =
@@ -224,27 +227,33 @@ export async function createEmbeddedAgentSession(
 		// The native factory establishes the scoped discovery context before capability reads.
 		if (!controlOnly && sessionOptions.slashCommands === undefined)
 			created.session.setSlashCommands(await loadSlashCommands({ cwd: options.cwd }));
-		let modelProfileWarning: string | undefined;
 		const defaultProfile = settings.get("modelProfile.default");
-		if (!controlOnly && defaultProfile && !restoresSavedDefault && !startupOwnsModel) {
+		let pendingProfile = !controlOnly && !!defaultProfile && !restoresSavedDefault && !startupOwnsModel;
+		const applyDefaultProfile = async (): Promise<string | undefined> => {
+			if (!pendingProfile || !defaultProfile) return undefined;
+			pendingProfile = false;
 			const controls = createSdkPreferenceControls(created.session);
 			try {
 				const outcome = await controls.selectProfile({ name: defaultProfile, scope: "session" });
 				if (!outcome.applied)
-					modelProfileWarning = `Could not apply the default model profile (${defaultProfile}). Choose a model in settings.`;
+					return `Could not apply the default model profile (${defaultProfile}). Choose a model in settings.`;
 			} catch (error) {
-				modelProfileWarning = `Could not apply the default model profile (${defaultProfile}): ${String(error).slice(0, 300)}`;
+				return `Could not apply the default model profile (${defaultProfile}): ${String(error).slice(0, 300)}`;
 			} finally {
 				controls.dispose();
 			}
-		}
+			return undefined;
+		};
+		const modelProfileWarning = branchPending ? undefined : await applyDefaultProfile();
 		let initializedRunner: CreateAgentSessionResult["session"]["extensionRunner"];
 		let initialization: Promise<void> | undefined;
 		let releasing: Promise<void> | undefined;
 		// Extend the actual result so lazy factory resource getters retain their exact ownership.
 		return Object.assign(created, {
 			...(modelProfileWarning ? { modelProfileWarning } : {}),
-			async branch(entryId: string): Promise<{ selectedText: string; cancelled: boolean }> {
+			async branch(
+				entryId: string,
+			): Promise<{ selectedText: string; cancelled: boolean; modelProfileWarning?: string }> {
 				const session = created.session;
 				if (!ownsRevisionIdentity() || session.sessionLifecycle.disposed)
 					throw new SdkRevisionError("resource_gone");
@@ -269,8 +278,26 @@ export async function createEmbeddedAgentSession(
 				)
 					throw new SdkRevisionError("resource_gone");
 				// A failure (including post-commit failure) never reaches this renewal.
-				if (!result.cancelled) revisionIdentity = identity + 1;
-				return result;
+				if (result.cancelled) return result;
+				let warning: string | undefined;
+				if (pendingProfile) {
+					const assertSuccessor = () => {
+						if (
+							session.sessionManager !== manager ||
+							session.sessionLifecycle.disposed ||
+							session.sessionLifecycle.transitioning ||
+							manager.getSessionIdentityGeneration() !== identity + 1 ||
+							session.sessionLifecycle.generation !== generation + 1
+						)
+							throw new SdkRevisionError("resource_gone");
+					};
+					await manager.ensureOnDisk();
+					assertSuccessor();
+					warning = await applyDefaultProfile();
+					assertSuccessor();
+				}
+				revisionIdentity = identity + 1;
+				return warning ? { ...result, modelProfileWarning: warning } : result;
 			},
 			revise(
 				input: EmbeddedRevisionInput,

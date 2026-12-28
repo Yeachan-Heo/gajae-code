@@ -1452,6 +1452,26 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect(await Bun.file(h.sourceFile).text()).toBe(h.sourceBytes);
 	});
 
+	test("a cancelled fork never persists the default profile into the private copy", async () => {
+		let activations = 0;
+		const h = await launch({
+			beforeBranch: async () => ({ cancel: true }),
+			configureCandidate: result => {
+				result.session.settings.set("modelProfile.default", "fork-default");
+				result.session.activateModelProfileForControl = async () => {
+					activations++;
+					throw new Error("unexpected private profile activation");
+				};
+			},
+		});
+		const before = await h.transcriptFiles();
+		expect(await h.call("session.fork", { sessionId: h.source.id, entryId: h.entryIds[0] })).toEqual({
+			cancelled: true,
+		});
+		expect(activations).toBe(0);
+		expect(await h.transcriptFiles()).toEqual(before);
+	});
+
 	test("hook cancellation publishes nothing and awaits private-candidate disposal", async () => {
 		const entered = Promise.withResolvers<void>();
 		const releaseBranch = heldRelease();
@@ -2351,7 +2371,7 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		}
 	});
 
-	test("a real post-commit SDK branch failure disposes and removes both private identities", async () => {
+	test.each([0, 1])("post-commit failure at entry %s removes the copy but never a reserved path", async index => {
 		let candidateId = "";
 		let successorFile = "";
 		const h = await launch({
@@ -2367,7 +2387,9 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 			},
 		});
 		const files = await h.transcriptFiles();
-		await expect(h.call("session.fork", { sessionId: h.source.id, entryId: h.entryIds[1] })).rejects.toThrow();
+		await expect(h.call("session.fork", { sessionId: h.source.id, entryId: h.entryIds[index] })).rejects.toThrow(
+			"Tool session transition cleanup failed.",
+		);
 		expect(h.sessions[1]!.session.sessionId).not.toBe(candidateId);
 		expect(successorFile).not.toBe("");
 		expect(await Bun.file(successorFile).exists()).toBe(false);

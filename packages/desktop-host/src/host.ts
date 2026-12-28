@@ -2679,7 +2679,11 @@ export class DesktopHost {
 		}
 	}
 	/** No catalog insertion, host subscriptions, UI binding or live controllers before publication. */
-	async #constructCandidate(metadata: SavedSession, manager?: SessionManager): Promise<SessionCandidate> {
+	async #constructCandidate(
+		metadata: SavedSession,
+		manager?: SessionManager,
+		branchPending = false,
+	): Promise<SessionCandidate> {
 		const project = this.#catalog.projects.find(item => item.id === metadata.projectId);
 		if (!project || !(await fs.stat(project.path)).isDirectory()) throw new Error("Project directory unavailable");
 		const directory = await this.#sessionDirectory(project.path, metadata);
@@ -2695,6 +2699,7 @@ export class DesktopHost {
 		}
 		const remote = (await this.#remoteControlled(metadata)) ? this.#remoteControlFor(metadata.id) : undefined;
 		const result = await createEmbeddedAgentSession({
+			branchPending,
 			cwd: project.path,
 			agentDir: this.agentDir,
 			profileAuthority: "custom",
@@ -3153,7 +3158,7 @@ export class DesktopHost {
 			const copiedId = manager.getSessionId();
 			rememberOwnedFile(manager);
 			assertSource();
-			candidate = await this.#constructCandidate(fork, manager);
+			candidate = await this.#constructCandidate(fork, manager, entryId !== undefined);
 			assertSource();
 			let selectedText = "";
 			if (entryId !== undefined) {
@@ -3171,6 +3176,16 @@ export class DesktopHost {
 					return { cancelled: true };
 				}
 				selectedText = result.selectedText;
+				if (result.modelProfileWarning)
+					candidate.notices.push({
+						anchor: candidate.sdk.messages.length,
+						message: {
+							id: `profile:${fork.id}`,
+							role: "system",
+							text: this.#redact(result.modelProfileWarning).slice(0, TEXT_LIMIT),
+							isError: true,
+						},
+					});
 			}
 			await this.#flushSession(candidate);
 			rememberOwnedFile(candidate.sdk.sessionManager);
@@ -3203,7 +3218,18 @@ export class DesktopHost {
 			// Read actual identity before disposal: branch can reject after committing B.
 			let identityKnown = true;
 			try {
-				if (candidate) rememberOwnedFile(candidate.sdk.sessionManager);
+				if (candidate) {
+					const writer = candidate.sdk.sessionManager;
+					// Before the first turn a committed branch may still be just a reservation.
+					// Its pathname grants nothing, but the verified parent can still be retired.
+					const reserved =
+						writer === manager &&
+						copiedGeneration !== undefined &&
+						writer.getSessionIdentityGeneration() === copiedGeneration + 1 &&
+						ownedFiles.has(writer.getHeader()?.parentSession ?? "") &&
+						writer.hasUnpublishedForkReservation();
+					if (!reserved) rememberOwnedFile(writer);
+				}
 			} catch (failure) {
 				identityKnown = false;
 				failures.push(failure);

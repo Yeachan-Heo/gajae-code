@@ -169,6 +169,38 @@ test.each([
 	expect(await Bun.file(prepared.sessionFile).text()).toBe(occupant);
 });
 
+test.each([
+	true,
+	false,
+])("pre-commit replacement ends discarded fork ownership instead of retrying close (managed=%s)", async managed => {
+	const { agentDir, cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({
+		file,
+		cwd,
+		...(managed ? { agentDir, managed: true as const } : { directory: cwd }),
+	});
+	const stage = await fork.prepareBranchedSession(fork.getLeafId()!);
+	const target = stage.sessionFile!;
+	const bytes = await Bun.file(target).text();
+	await Bun.write(`${target}.new`, bytes);
+	await fs.rename(`${target}.new`, target);
+	expect(() => fork.commitPreparedNewSession(stage)).toThrow("fork_transcript_changed");
+	await expect(fork.discardPreparedNewSession(stage)).rejects.toThrow("fork_transcript_changed");
+	expect((await fork.closeStrict()).kind).toBe("closed");
+	expect(await Bun.file(target).text()).toBe(bytes);
+});
+
+test("discard removes only the empty explicit local root created for the branch", async () => {
+	const { cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({ file, cwd, directory: cwd });
+	cleanups.push(() => fork.close());
+	const stage = await fork.prepareBranchedSession(fork.getLeafId()!);
+	const root = stage.sessionFile!.slice(0, -6);
+	expect(await fs.readdir(root)).toEqual(["local"]);
+	await fork.discardPreparedNewSession(stage);
+	await expect(fs.stat(root)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
 test("managed cancellation removes the exact published fork, not its source", async () => {
 	const { agentDir, cwd, file } = await transcript();
 	const fork = await forkEmbeddedSession({ file, cwd, agentDir, managed: true });

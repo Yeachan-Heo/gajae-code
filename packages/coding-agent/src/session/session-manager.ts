@@ -8992,7 +8992,8 @@ export class SessionManager {
 	readonly #headerPatchStates = new WeakMap<SessionHeader, HeaderPatchState>();
 	#committedIdentityGeneration = 0;
 	#forkPublication?: ForkPublication;
-	#reservedForkFile?: string;
+	#reservedFork?: { file: string; attempted: boolean };
+	readonly #preparedForkLocalRoots = new WeakMap<PreparedNewSessionState, ForkArtifactPublication>();
 	readonly #preparedForks = new WeakMap<PreparedNewSessionState, ForkTranscriptPublicationRecorder>();
 	#committedIdentity: { id: string; file: string | undefined } | undefined;
 	#titleMutationRevision = 0;
@@ -12406,6 +12407,7 @@ export class SessionManager {
 		if (sessionFile && this.#forkPublication && header.parentSession === this.#sessionFile)
 			this.#preparedForks.set(stage, this.#forkRecorder(sessionFile));
 		if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(sessionId);
+		if (this.#preparedForks.has(stage)) this.#reserveForkLocalRoot(stage);
 		return stage;
 	}
 
@@ -12739,6 +12741,7 @@ export class SessionManager {
 					entry => prepareEntryForPersistenceSync(entry, this.#blobStore),
 					recorder.record,
 				);
+				this.#reserveForkLocalRoot(stage);
 			} else if (sessionFile) {
 				const content = `${entries.map(entry => JSON.stringify(prepareEntryForPersistenceSync(entry, this.#blobStore))).join("\n")}\n`;
 				if (this.destination.kind === "managed") {
@@ -12851,7 +12854,7 @@ export class SessionManager {
 		const emptyFork = this.#preparedForks.has(stage) && !stage.flushed;
 		this.#noteCommittedIdentityChange(previousId, previousFile);
 		this.#forkPublication = receipt;
-		this.#reservedForkFile = emptyFork ? stage.sessionFile : undefined;
+		this.#reservedFork = emptyFork && stage.sessionFile ? { file: stage.sessionFile, attempted: false } : undefined;
 		this.#preparedNewSessions.delete(stage);
 	}
 
@@ -12868,6 +12871,8 @@ export class SessionManager {
 					// A collision never issued a publication and grants no authority over that name.
 					const publication = recorder.current();
 					if (publication) await this.#cleanupForkTranscriptPublication(publication);
+					const local = this.#preparedForkLocalRoots.get(stage);
+					if (local && !this.#storage.existsSync(stage.sessionFile)) this.#cleanupForkArtifactPublication(local);
 				} else {
 					await this.discardUncommittedSession(stage.sessionFile);
 				}
@@ -12875,17 +12880,30 @@ export class SessionManager {
 				sessionCleanupError = toError(error);
 			}
 		}
+		// Loss of fork authority is terminal. Report it once without keeping a stale
+		// claim or making strict disposal retry an operation it can never authorize.
+		const lostFork =
+			this.#preparedForks.has(stage) &&
+			sessionCleanupError &&
+			[
+				"fork_transcript_changed",
+				"fork_transcript_identity_unavailable",
+				"identity_mismatch",
+				"source_changed",
+			].includes(sessionCleanupError.message);
+		if (!persistenceCleanupError && (!sessionCleanupError || lostFork)) {
+			this.#preparedNewSessions.delete(stage);
+			stage.discarded = true;
+			this.#ownershipClaims.settle();
+			if (this.#preparedNewSessions.size === 0 && this.#fileEntries.length === 0)
+				this.#releaseOwnedManagedAuthority();
+		}
 		if (persistenceCleanupError || sessionCleanupError) {
 			const errors = [persistenceCleanupError, sessionCleanupError].filter(
 				(error): error is Error => error !== undefined,
 			);
 			throw errors.length === 1 ? errors[0] : new AggregateError(errors, "Prepared session cleanup failed.");
 		}
-		this.#preparedNewSessions.delete(stage);
-		stage.discarded = true;
-		// The target's claim goes now, or at the end of the transition this discard runs in.
-		this.#ownershipClaims.settle();
-		if (this.#preparedNewSessions.size === 0 && this.#fileEntries.length === 0) this.#releaseOwnedManagedAuthority();
 	}
 
 	async #retryPreparedNewSessionCleanups(): Promise<void> {
@@ -19007,11 +19025,12 @@ export class SessionManager {
 		this.#withSessionPersistenceFenceSync(() => {
 			// Branching before the first user turn reserves a path without publishing it.
 			// The first materialization must not replace a file installed in the meantime.
-			if (this.#reservedForkFile === sessionFile) {
+			if (this.#reservedFork?.file === sessionFile) {
 				const pathLock = acquireTranscriptAppendLockSync(this.#storage, sessionFile);
 				if (!pathLock) throw new SessionTranscriptRepairUnavailableError(sessionFile, "append_lock_unavailable");
 				try {
 					const recorder = this.#forkRecorder(sessionFile);
+					this.#reservedFork.attempted = true;
 					publishForkTranscriptStreaming(
 						this.#storage,
 						sessionFile,
@@ -19023,7 +19042,7 @@ export class SessionManager {
 					const managed =
 						this.destination.kind === "managed" ? this.#captureManagedPersistIdentity(sessionFile) : undefined;
 					this.#forkPublication = this.#verifiedForkReceipt(recorder, this.#sessionId, managed);
-					this.#reservedForkFile = undefined;
+					this.#reservedFork = undefined;
 					if (managed) {
 						this.#managedPersistExpectedIdentity = managed;
 						this.#publishCommitMarkerFromCurrentTranscriptSync();
@@ -20595,6 +20614,26 @@ export class SessionManager {
 		return this.#committedIdentityGeneration;
 	}
 
+	// Explicit local:// initialization creates these directories before adoption. Create
+	// them exclusively here so a failed prepare can remove only the empty tree we issued.
+	#reserveForkLocalRoot(stage: PreparedNewSessionState): void {
+		const root = stage.artifactsDir;
+		if (this.destination.kind !== "explicit" || !root) return;
+		fs.mkdirSync(root, { mode: 0o700 });
+		fs.mkdirSync(path.join(root, "local"), { mode: 0o700 });
+		const tree = nativeSessionManager().snapshotDirectoryTree(root);
+		if (
+			!tree.ok ||
+			!tree.snapshot ||
+			tree.snapshot.entries.length !== 2 ||
+			!tree.snapshot.entries.every(
+				entry => entry.kind === "directory" && (entry.relativePath === "" || entry.relativePath === "local"),
+			)
+		)
+			throw new Error("fork_artifact_root_changed");
+		this.#preparedForkLocalRoots.set(stage, { kind: "explicit", artifactsDir: root, snapshot: tree.snapshot });
+	}
+
 	#forkRecorder(sessionFile: string): ForkTranscriptPublicationRecorder {
 		return createForkTranscriptPublicationRecorder({
 			sessionFile,
@@ -20625,6 +20664,16 @@ export class SessionManager {
 		return { file, sessionId, identity, managed: publication.kind === "managed" };
 	}
 
+	/** Only a never-attempted empty branch may be skipped during rollback, not a failed write. */
+	hasUnpublishedForkReservation(): boolean {
+		return (
+			!!this.#reservedFork &&
+			!this.#reservedFork.attempted &&
+			this.#reservedFork.file === this.#sessionFile &&
+			!this.#flushed
+		);
+	}
+
 	/** Capture before releasing the writer; absence never authorizes path-only cleanup. */
 	getForkPublication(): ForkPublication | undefined {
 		const receipt = this.#forkPublication;
@@ -20637,7 +20686,7 @@ export class SessionManager {
 		if (this.#sessionId !== previous.id || this.#sessionFile !== previous.file) {
 			this.#committedIdentityGeneration++;
 			this.#forkPublication = undefined;
-			this.#reservedForkFile = undefined;
+			this.#reservedFork = undefined;
 		}
 		this.#committedIdentity = { id: this.#sessionId, file: this.#sessionFile };
 	}
