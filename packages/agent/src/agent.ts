@@ -625,6 +625,7 @@ export class Agent {
 	#steeringAdmissionFence?: () => boolean;
 	#maintainContext?: AgentLoopConfig["maintainContext"];
 	#beforeModelRequest?: (context: AgentContext) => void | Promise<void>;
+	#resolveProviderRequestModel?: (model: Model) => Model;
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#appendOnlyContext?: AppendOnlyContextManager;
 	#promptPrefixTracker = new PromptPrefixTracker();
@@ -1112,6 +1113,11 @@ export class Agent {
 	 */
 	setBeforeModelRequest(fn: ((context: AgentContext) => void | Promise<void>) | undefined): void {
 		this.#beforeModelRequest = fn;
+	}
+
+	/** Resolve the provider request model just before dispatch (after credentials resolve). */
+	setProviderRequestModelResolver(fn: ((model: Model) => Model) | undefined): void {
+		this.#resolveProviderRequestModel = fn;
 	}
 
 	/**
@@ -2316,6 +2322,7 @@ export class Agent {
 			contextOverflowManaged: options?.contextOverflowManaged,
 			streamFirstEventTimeoutMs: this.#streamFirstEventTimeoutMs,
 			beforeProviderRequest: options?.beforeProviderRequest,
+			resolveProviderRequestModel: this.#resolveProviderRequestModel,
 			...(fallbackManaged
 				? {
 						fallbackManaged: true,
@@ -2368,6 +2375,7 @@ export class Agent {
 				// each model request so the next request uses the current tier without
 				// altering a request that is already streaming.
 				config.serviceTier = this.#serviceTier;
+				if (this.#state.model) config.model = this.#state.model;
 			},
 			...(cursorExecHandlers ? { cursorExecHandlers } : {}),
 			...(cursorOnToolResult ? { cursorOnToolResult } : {}),

@@ -134,6 +134,34 @@ function modelsText(entries: ProviderEntry[]): string {
 	return `${lines.join("\n")}\n`;
 }
 
+/** One configured model whose descriptive/request metadata can be changed independently. */
+function metadataModelsText(
+	baseUrl: string,
+	options: { name?: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean } = {},
+): string {
+	const lines = [
+		"providers:",
+		`  ${provider}:`,
+		`    baseUrl: ${baseUrl}`,
+		"    api: openai-completions",
+		"    auth: none",
+		"    models:",
+		`      - id: ${modelId}`,
+		`        name: ${options.name ?? modelId}`,
+		`        contextWindow: ${options.contextWindow ?? 32768}`,
+		`        maxTokens: ${options.maxTokens ?? 4096}`,
+	];
+	if (options.reasoning)
+		lines.push(
+			"        reasoning: true",
+			"        thinking:",
+			"          mode: effort",
+			"          minLevel: low",
+			"          maxLevel: high",
+		);
+	return `${lines.join("\n")}\n`;
+}
+
 /** A typed provider context-window overflow, as an OpenAI-compatible endpoint reports it. */
 function contextOverflowStream(model: Model): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
@@ -1889,6 +1917,270 @@ describe("AgentSession active model rebind after a provider configuration change
 				await asking.catch(() => undefined);
 			}
 		});
+
+		describe("metadata-only catalog refresh (#8946)", () => {
+			const metadata = { name: "Renamed Model", contextWindow: 65_536, maxTokens: 8_192, reasoning: true };
+
+			it("rebinds a metadata-only row from a completed static refresh before a prompt", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+				expect(session.model?.contextWindow).toBe(32_768);
+
+				await session.prompt("hello");
+				await session.waitForIdle();
+
+				expect(a.hits.count).toBe(1);
+				expect(session.model?.name).toBe(metadata.name);
+				expect(session.model?.contextWindow).toBe(metadata.contextWindow);
+				expect(session.model?.maxTokens).toBe(metadata.maxTokens);
+			});
+
+			it("rebinds a metadata-only row before a prompt without discovery evidence", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				registry.hasCurrentModelEvidence = async () => false;
+				registry.refreshProvider = async () => {
+					throw new Error("discovery unavailable");
+				};
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+				expect(session.model?.contextWindow).toBe(32_768);
+
+				await session.prompt("hello");
+				await session.waitForIdle();
+
+				expect(a.hits.count).toBe(1);
+				expect(session.model?.name).toBe(metadata.name);
+				expect(session.model?.contextWindow).toBe(metadata.contextWindow);
+				expect(session.model?.maxTokens).toBe(metadata.maxTokens);
+			});
+
+			it("rebinds metadata changed during prompt preparation instead of refusing", async () => {
+				const a = endpoint();
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				let gated = false;
+				const hook: ExtensionFactory = api => {
+					api.on("before_agent_start", async () => {
+						if (gated) return;
+						gated = true;
+						started.resolve();
+						await release.promise;
+					});
+				};
+				const { session, registry, modelsPath } = await sdkSetup(a.url, { extensions: [hook] });
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+				release.resolve();
+				await prompting;
+				await session.waitForIdle();
+
+				expect(a.hits.count).toBe(1);
+				expect(session.model?.contextWindow).toBe(metadata.contextWindow);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			});
+
+			it("rebinds metadata changed during credential lookup instead of refusing", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url, { settings: { "retry.enabled": false } });
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+				release.resolve();
+				await prompting;
+				await session.waitForIdle();
+
+				expect(a.hits.count).toBe(1);
+				expect(session.model?.contextWindow).toBe(metadata.contextWindow);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			});
+
+			it("admits a metadata-only refreshed row for background and /btw turns", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+
+				await expect(
+					session.runEphemeralTurn({ promptText: "side?", ircRosterClaim: null }),
+				).resolves.toMatchObject({ replyText: "ok" });
+				expect(a.hits.count).toBe(1);
+
+				const scope = session.createBtwConversationScope("Answer the side question.");
+				await expect(
+					session.runEphemeralTurn({ purpose: "btw", turn: { question: "side?", scope } }),
+				).resolves.toMatchObject({ replyText: "ok" });
+				expect(a.hits.count).toBe(2);
+			});
+
+			it("rebinds metadata-only state for a /btw scope opened before the refresh", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				const scope = session.createBtwConversationScope("Answer the side question.");
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+
+				await expect(
+					session.runEphemeralTurn({ purpose: "btw", turn: { question: "side?", scope } }),
+				).resolves.toMatchObject({ replyText: "ok" });
+				expect(a.hits.count).toBe(1);
+				expect(scope.model.contextWindow).toBe(metadata.contextWindow);
+			});
+
+			it("summarizes a branch after a metadata-only row refresh without discovery evidence", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				registry.hasCurrentModelEvidence = async () => false;
+				registry.refreshProvider = async () => {
+					throw new Error("discovery unavailable");
+				};
+				const rootId = session.sessionManager.appendMessage({
+					role: "user",
+					content: "root",
+					timestamp: Date.now() - 2,
+				});
+				session.sessionManager.appendMessage({ role: "user", content: "leaf", timestamp: Date.now() - 1 });
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+
+				const result = await session.navigateTree(rootId, { summarize: true });
+				expect(result.cancelled).toBe(false);
+				expect(result.summaryEntry?.summary).toBeTruthy();
+				expect(a.hits.count).toBeGreaterThan(0);
+			});
+
+			it("re-admits branch summary metadata changed during credential lookup", async () => {
+				const a = endpoint();
+				const b = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				const rootId = session.sessionManager.appendMessage({
+					role: "user",
+					content: "root",
+					timestamp: Date.now() - 2,
+				});
+				session.sessionManager.appendMessage({ role: "user", content: "leaf", timestamp: Date.now() - 1 });
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const getApiKey = registry.getApiKey.bind(registry);
+				let gated = false;
+				registry.getApiKey = async (...args: Parameters<ModelRegistry["getApiKey"]>) => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return getApiKey(...args);
+				};
+
+				const navigating = session.navigateTree(rootId, { summarize: true });
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+				release.resolve();
+				const result = await navigating;
+				expect(result.cancelled).toBe(false);
+				expect(result.summaryEntry?.summary).toBeTruthy();
+				expect(a.hits.count).toBeGreaterThan(0);
+				expect(b.hits.count).toBe(0);
+			});
+
+			it("re-admits background and /btw metadata changed during credential lookup", async () => {
+				for (const purpose of ["background", "btw"] as const) {
+					const a = endpoint();
+					const { session, registry, modelsPath } = await sdkSetup(a.url);
+					const scope =
+						purpose === "btw" ? session.createBtwConversationScope("Answer the side question.") : undefined;
+					const started = Promise.withResolvers<void>();
+					const release = Promise.withResolvers<void>();
+					const getApiKey = registry.getApiKey.bind(registry);
+					let gated = false;
+					registry.getApiKey = async (...args: Parameters<ModelRegistry["getApiKey"]>) => {
+						if (!gated) {
+							gated = true;
+							started.resolve();
+							await release.promise;
+						}
+						return getApiKey(...args);
+					};
+					const asking =
+						purpose === "btw"
+							? session.runEphemeralTurn({ purpose: "btw", turn: { question: "side?", scope: scope! } })
+							: session.runEphemeralTurn({ promptText: "side?", ircRosterClaim: null });
+					await started.promise;
+					await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+					await registry.refresh("offline");
+					release.resolve();
+					await expect(asking).resolves.toMatchObject({ replyText: "ok" });
+					expect(a.hits.count).toBe(1);
+					if (scope) expect(scope.model.contextWindow).toBe(metadata.contextWindow);
+				}
+			});
+		});
+	});
+
+	it("rebinds metadata changed between tool-loop requests of one turn", async () => {
+		let onTool: () => Promise<void> = async () => {};
+		const reconfigureTool: AgentTool = {
+			name: "reconfigure",
+			label: "Reconfigure",
+			description: "Changes the provider configuration mid-run",
+			parameters: z.object({}),
+			execute: async () => {
+				await onTool();
+				return { content: [{ type: "text" as const, text: "ok" }] };
+			},
+		};
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }], {
+			tools: [reconfigureTool],
+			responses: [{ content: [{ type: "toolCall", name: "reconfigure", arguments: {} }] }, { content: ["after"] }],
+		});
+		onTool = () => reconfigure([{ id: provider, baseUrl: endpointA, contextWindow: 65_536 }]);
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(requests).toHaveLength(2);
+		expect(requests[0]?.contextWindow).toBe(32_768);
+		expect(requests[1]?.contextWindow).toBe(65_536);
+		expect(session.model?.contextWindow).toBe(65_536);
+	});
+
+	it("rebinds a metadata-only refresh for an openai-responses provider without discovery evidence", async () => {
+		const alt = "alt-responses";
+		const { session, registry, requests, reconfigure } = await setup(
+			[{ id: alt, baseUrl: endpointA, api: "openai-responses" }],
+			{ initialProvider: alt },
+		);
+		registry.hasCurrentModelEvidence = async () => false;
+		registry.refreshProvider = async () => {
+			throw new Error("discovery unavailable");
+		};
+		await reconfigure([{ id: alt, baseUrl: endpointA, api: "openai-responses", contextWindow: 65_536 }]);
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.contextWindow).toBe(65_536);
 	});
 
 	it("rebinds a row the registry issued even when a refresh replaced it before installation", async () => {

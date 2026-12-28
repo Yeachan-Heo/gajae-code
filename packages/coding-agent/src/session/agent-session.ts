@@ -213,6 +213,7 @@ import {
 	type ProviderSendCredentialSnapshot,
 	resolveProviderSendCredential,
 	sameModelConfiguration,
+	sameModelDispatchConfiguration,
 } from "./provider-send-freshness";
 import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHandle } from "./session-work-lease";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
@@ -8494,12 +8495,15 @@ export class AgentSession {
 			),
 		);
 		this.agent.setBeforeModelRequest(async context => {
+			const activeModel = this.model;
+			if (activeModel) this.#resolveProviderRequestModel(activeModel);
 			this.#reconcileReadOnlyCompactionReminder(context);
 			this.#deliverQueuedResponseLanguageReminder(context);
 			this.#requestThinkingPrefixDurable = !context.messages.some(
 				message => this.#requestScopedType(message) !== undefined,
 			);
 		});
+		this.agent.setProviderRequestModelResolver(model => this.#resolveProviderRequestModel(model));
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.#rebuildSystemPrompt = config.rebuildSystemPrompt;
 		this.#getMcpServerInstructions = config.getMcpServerInstructions;
@@ -16126,6 +16130,7 @@ export class AgentSession {
 		this.agent.setOnBeforeYield(undefined);
 		this.agent.setStepBoundaryMessageProvider(undefined);
 		this.agent.setBeforeModelRequest(undefined);
+		this.agent.setProviderRequestModelResolver(undefined);
 		try {
 			if (this.#extensionRunner?.hasHandlers("session_shutdown")) {
 				await awaitDisposeStep(
@@ -29205,15 +29210,60 @@ export class AgentSession {
 	}
 
 	/**
+	 * Resolve the current catalog row when a captured model still has the same strict dispatch
+	 * configuration and differs only in locally rebindable request/context metadata. Returns
+	 * `model` when already current, the current row when rebindable, or `undefined` otherwise.
+	 */
+	#localMetadataRebindRow(model: Model): Model | undefined {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) return model;
+		const binding = this.#catalogBinding(model);
+		if (binding === "current") return model;
+		if (typeof binding === "string") return undefined;
+		return sameModelDispatchConfiguration(registry, model, binding) ? binding : undefined;
+	}
+
+	/**
+	 * Adopt current locally rebindable metadata for a same-destination catalog row immediately
+	 * before a provider request. Removed, pin-blocked, or dispatch-changed rows are left untouched
+	 * so the normal admission/freshness guards still refuse them.
+	 */
+	#resolveProviderRequestModel(model: Model): Model {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) return model;
+		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) return model;
+		const binding = this.#catalogBinding(model);
+		if (binding === "current") return model;
+		if (typeof binding === "string" || !sameModelDispatchConfiguration(registry, model, binding)) return model;
+		if (binding !== this.model) {
+			this.#setAgentModelWithReasoningContext(binding);
+			this.#thinkingLevel = resolveThinkingLevelForModel(binding, this.#thinkingLevel);
+			this.agent.setThinkingLevel(toReasoningEffort(this.#thinkingLevel));
+		}
+		return binding;
+	}
+
+	/**
 	 * Admission for a request that keeps its own captured model (a `/btw` side turn, an ephemeral
-	 * turn): validated against the settled catalog and refused, never rebound, when superseded.
+	 * turn): validated against the settled catalog and refused when superseded. With
+	 * `allowLocalMetadataRebind`, a same-destination row whose only difference is locally
+	 * rebindable request/context metadata is admitted for the caller to adopt.
 	 * Synchronous unless a commit is pending, so a settled admission adds no await before credentials.
 	 */
-	#assertCapturedModelAdmissible(model: Model, signal: AbortSignal | undefined): Promise<void> | undefined {
+	#assertCapturedModelAdmissible(
+		model: Model,
+		signal: AbortSignal | undefined,
+		allowLocalMetadataRebind = false,
+	): Promise<void> | undefined {
 		const registry = this.#modelRegistry;
 		if (registry.isCatalogModel?.(model) !== true) return undefined;
 		const decide = (): Promise<void> | undefined => {
-			const current = this.#catalogBinding(model) === "current";
+			const binding = this.#catalogBinding(model);
+			const current =
+				binding === "current" ||
+				(allowLocalMetadataRebind &&
+					typeof binding !== "string" &&
+					sameModelDispatchConfiguration(registry, model, binding));
 			const pending = this.#unsettledCatalog(model);
 			if (!pending && !current) throw new ModelUnavailableError(model);
 			return pending;
@@ -29273,10 +29323,15 @@ export class AgentSession {
 		}
 	}
 
-	/** Synchronous active-model admission at the root provider-dispatch boundary. */
+	/**
+	 * Synchronous active-model admission at the root provider-dispatch boundary. Adopt current
+	 * locally rebindable metadata for the same destination; protocol/pin/endpoint changes still
+	 * fail closed through the captured-model assertion.
+	 */
 	#assertActiveModelCurrent(): void {
 		const model = this.model;
-		if (model) this.#assertCapturedModelCurrent(model);
+		if (!model) return;
+		this.#assertCapturedModelCurrent(this.#resolveProviderRequestModel(model));
 	}
 
 	/**
@@ -29332,8 +29387,13 @@ export class AgentSession {
 			const scope = this.credentialSessionId;
 			let row: Model | undefined = candidate;
 			try {
-				// A discovered row may be a previous endpoint's cache entry, rebased onto the current one.
-				if (!(await cancellable(registry.hasCurrentModelEvidence(row, scope)))) {
+				// A discovered row may be a previous endpoint's cache entry, rebased onto the current
+				// one. A row that differs only in locally rebindable request/context metadata keeps the
+				// captured destination, so using the current catalog row does not need new endpoint evidence.
+				if (
+					!sameModelDispatchConfiguration(registry, current, row) &&
+					!(await cancellable(registry.hasCurrentModelEvidence(row, scope)))
+				) {
 					throwIfCancelled();
 					// Refresh may wait for a restore and then enqueue behind a save blocked by
 					// this stream. Pre-teardown navigation can only use already verified rows.
@@ -29344,7 +29404,12 @@ export class AgentSession {
 						throwIfCancelled();
 						candidate = this.#catalogBinding(current);
 						row = typeof candidate === "string" ? undefined : candidate;
-						if (row && !(await cancellable(registry.hasCurrentModelEvidence(row, scope)))) row = undefined;
+						if (
+							row &&
+							!sameModelDispatchConfiguration(registry, current, row) &&
+							!(await cancellable(registry.hasCurrentModelEvidence(row, scope)))
+						)
+							row = undefined;
 					}
 				}
 				throwIfCancelled();
@@ -40434,13 +40499,13 @@ export class AgentSession {
 		try {
 			const model = args.maintenanceCall ? this.#getMaintenanceModel() : this.model;
 			if (!model) throw new Error("No active model on session");
-			const admission = this.#assertCapturedModelAdmissible(model, args.signal);
+			const admission = this.#assertCapturedModelAdmissible(model, args.signal, true);
 			if (admission) await admission;
 			const { value: initialApiKey } = await resolveProviderSendCredential(this.#modelRegistry, model, () =>
 				this.#modelRegistry.getApiKey(model, this.credentialSessionId),
 			);
 			args.signal?.throwIfAborted();
-			const postCredentialAdmission = this.#assertCapturedModelAdmissible(model, args.signal);
+			const postCredentialAdmission = this.#assertCapturedModelAdmissible(model, args.signal, true);
 			if (postCredentialAdmission) await postCredentialAdmission;
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
@@ -40479,11 +40544,14 @@ export class AgentSession {
 			const scope = this.credentialSessionId;
 			// Always resolve against the original selection, never a fuzzy match or a replacement alias.
 			const resolveCaptured = () => (owned ? currentCapturedModelRow(registry, model, scope) : model);
-			const effectiveModel = resolveCaptured();
+			let effectiveModel = resolveCaptured();
 			if (!effectiveModel || effectiveModel.api !== model.api || (owned && !registry.isCatalogModel(effectiveModel)))
 				throw new ModelUnavailableError(model);
 			const generationBeforeCredential = owned ? registry.getCatalogGeneration() : undefined;
-			if (!sameModelConfiguration(registry, model, effectiveModel)) {
+			if (
+				!sameModelConfiguration(registry, model, effectiveModel) &&
+				!sameModelDispatchConfiguration(registry, model, effectiveModel)
+			) {
 				// A discovered row can be an old cache entry rebased onto the new endpoint. Do not
 				// queue discovery under a dispatch lease: a pending save may be waiting for us.
 				const verified = await registry.hasCurrentModelEvidence(effectiveModel, scope);
@@ -40492,10 +40560,11 @@ export class AgentSession {
 				if (!verified || registry.getCatalogGeneration() !== generationBeforeCredential)
 					throw new ModelUnavailableError(model);
 			}
+			const selectedModel = effectiveModel;
 			const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
 				registry,
-				effectiveModel,
-				() => registry.getApiKey(effectiveModel, scope),
+				selectedModel,
+				() => registry.getApiKey(selectedModel, scope),
 			);
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
@@ -40504,11 +40573,17 @@ export class AgentSession {
 			if (
 				!currentModel ||
 				this.credentialSessionId !== scope ||
-				!sameModelConfiguration(registry, effectiveModel, currentModel) ||
-				(owned &&
-					!util.isDeepStrictEqual(effectiveModel.headers, registry.getRequestHeaders(currentModel, apiKey))) ||
-				(owned && registry.getCatalogGeneration() !== generationBeforeCredential)
+				!sameModelDispatchConfiguration(registry, effectiveModel, currentModel) ||
+				(owned && !util.isDeepStrictEqual(effectiveModel.headers, registry.getRequestHeaders(currentModel, apiKey)))
 			) {
+				throw new Error(
+					"Provider configuration changed while preparing this background request; retry the request.",
+				);
+			}
+			if (!sameModelConfiguration(registry, effectiveModel, currentModel)) {
+				// Locally rebindable metadata changed while credentials resolved: re-prepare on the current row.
+				effectiveModel = currentModel;
+			} else if (owned && registry.getCatalogGeneration() !== generationBeforeCredential) {
 				throw new Error(
 					"Provider configuration changed while preparing this background request; retry the request.",
 				);
@@ -40688,19 +40763,35 @@ export class AgentSession {
 			throw new RangeError(`/btw questions are limited to ${BTW_MAX_QUESTION_UTF8_BYTES} UTF-8 bytes.`);
 		}
 		// A scope keeps the model it opened with: a superseded row is refused, never moved; reopen it.
-		const admission = this.#assertCapturedModelAdmissible(model, args.signal);
+		let activeModel = model;
+		const adoptLocalMetadata = (): Model => {
+			const resolved = this.#localMetadataRebindRow(activeModel);
+			if (!resolved) throw new ModelUnavailableError(model);
+			if (resolved !== activeModel) {
+				activeModel = resolved;
+				if (scope.model !== resolved) {
+					scope.model = resolved;
+					this.#btwPrefixScopes.delete(scope);
+					scope.thinkingLevel = resolveThinkingLevelForModel(resolved, scope.thinkingLevel) ?? scope.thinkingLevel;
+				}
+			}
+			return activeModel;
+		};
+		const admission = this.#assertCapturedModelAdmissible(model, args.signal, true);
 		if (admission) await admission;
+		adoptLocalMetadata();
 		// Retain the real lookup, not an abort race that loses its settlement owner.
 		const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
 			this.#modelRegistry,
-			model,
-			() => this.#modelRegistry.getApiKey(model, credentialSessionId),
+			activeModel,
+			() => this.#modelRegistry.getApiKey(activeModel, credentialSessionId),
 		);
 		args.signal?.throwIfAborted();
-		const postCredentialAdmission = this.#assertCapturedModelAdmissible(model, args.signal);
+		const postCredentialAdmission = this.#assertCapturedModelAdmissible(activeModel, args.signal, true);
 		if (postCredentialAdmission) await postCredentialAdmission;
 		args.signal?.throwIfAborted();
-		if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+		adoptLocalMetadata();
+		if (!apiKey) throw new Error(`No API key for ${activeModel.provider}/${activeModel.id}`);
 		if (scope.systemPrompt.length === 0) {
 			this.#btwPrefixScopes.delete(scope);
 			throw new Error("The /btw conversation scope was scrubbed.");
@@ -40710,9 +40801,10 @@ export class AgentSession {
 		if (args.onProviderCredential) await args.onProviderCredential(apiKey);
 		// Binding can fail, abort, or reenter retirement. None admits a late provider.
 		args.signal?.throwIfAborted();
-		const postCredentialBindingAdmission = this.#assertCapturedModelAdmissible(model, args.signal);
+		const postCredentialBindingAdmission = this.#assertCapturedModelAdmissible(activeModel, args.signal, true);
 		if (postCredentialBindingAdmission) await postCredentialBindingAdmission;
 		args.signal?.throwIfAborted();
+		adoptLocalMetadata();
 		if (scope.systemPrompt.length === 0) {
 			this.#btwPrefixScopes.delete(scope);
 			throw new Error("The /btw conversation scope was scrubbed.");
@@ -40790,11 +40882,11 @@ export class AgentSession {
 			// Hold the registry dispatch lease from admission through adapter setup and the actual
 			// request attempt. The optional onProviderDispatch callback is not invoked by every
 			// supported adapter, so it cannot be the only boundary guarding a superseded endpoint.
-			const releaseProviderDispatch = this.#beginProviderDispatch(model);
+			const releaseProviderDispatch = this.#beginProviderDispatch(activeModel);
 			try {
 				const freshness = createProviderSendFreshness(
 					this.#modelRegistry,
-					model,
+					activeModel,
 					credentialSessionId,
 					credentialSnapshot,
 					requestSignal,
@@ -40843,7 +40935,7 @@ export class AgentSession {
 				streamMaxRetries: 0,
 				streamFirstEventTimeoutMs: 0,
 				attemptScope: sideAttempt.scope,
-				onProviderDispatch: () => this.#assertCapturedModelCurrent(model),
+				onProviderDispatch: () => this.#assertCapturedModelCurrent(activeModel),
 			};
 			const end = await runAttempt(context, options);
 			requestSignal.throwIfAborted();
@@ -40895,7 +40987,7 @@ export class AgentSession {
 				attemptScope: sideAttempt.scope,
 				providerSessionState,
 				onProviderDispatch: dispatch => {
-					this.#assertCapturedModelCurrent(model);
+					this.#assertCapturedModelCurrent(activeModel);
 					candidate.validateDispatch(dispatch);
 					logger.debug("BTW prefix dispatch accepted");
 				},
@@ -42882,30 +42974,47 @@ export class AgentSession {
 			if (needsBuiltInSummary) {
 				// The provider configuration can change while the previous prompt settles: decide on
 				// the current row again before the summary request is sent.
-				if (await revalidateSummaryBinding()) return { cancelled: true, aborted: true };
-				const model = this.#getMaintenanceModel();
-				if (!model) throw new Error("No model available for summarization");
 				const registry = this.#modelRegistry;
-				const savedModelCommitGeneration = registry.savedModelCommitGeneration;
-				const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(registry, model, () =>
-					registry.getApiKey(model, this.credentialSessionId),
-				);
-				// A provider-setup commit can republish or queue the catalog while credentials resolve.
-				// Compare the captured row and saved state synchronously so the superseded endpoint
-				// never receives the summary request.
-				const catalogOwned = registry.isCatalogModel?.(model) === true;
-				if (
-					this.model !== model ||
-					this.#getMaintenanceModel() !== model ||
-					(catalogOwned &&
-						(registry.savedModelCommitGeneration !== savedModelCommitGeneration ||
-							registry.hasPendingSavedModelCommit() ||
-							registry.hasFailedSavedModelCommit() ||
-							this.#catalogBinding(model) !== "current"))
-				) {
-					if (summarySignal.aborted) return { cancelled: true, aborted: true };
-					throw new ModelUnavailableError(model);
+				let model: Model | undefined;
+				let apiKey: string | undefined;
+				let credentialSnapshot: Required<ProviderSendCredentialSnapshot> | undefined;
+				for (let attempt = 0; ; attempt++) {
+					if (await revalidateSummaryBinding()) return { cancelled: true, aborted: true };
+					model = this.#getMaintenanceModel();
+					if (!model) throw new Error("No model available for summarization");
+					const candidate = model;
+					const savedModelCommitGeneration = registry.savedModelCommitGeneration;
+					const resolved = await resolveProviderSendCredential(registry, candidate, () =>
+						registry.getApiKey(candidate, this.credentialSessionId),
+					);
+					// A provider-setup commit can republish or queue the catalog while credentials resolve.
+					// Compare the captured row and saved state synchronously so the superseded endpoint
+					// never receives the summary request; locally rebindable metadata is re-admitted.
+					const catalogOwned = registry.isCatalogModel?.(candidate) === true;
+					const binding = catalogOwned ? this.#catalogBinding(candidate) : undefined;
+					const mismatched =
+						this.model !== candidate ||
+						this.#getMaintenanceModel() !== candidate ||
+						(catalogOwned &&
+							(registry.savedModelCommitGeneration !== savedModelCommitGeneration ||
+								registry.hasPendingSavedModelCommit() ||
+								registry.hasFailedSavedModelCommit() ||
+								binding !== "current"));
+					if (mismatched) {
+						if (summarySignal.aborted) return { cancelled: true, aborted: true };
+						const localMetadataOnly =
+							catalogOwned &&
+							binding !== undefined &&
+							typeof binding !== "string" &&
+							sameModelDispatchConfiguration(registry, candidate, binding);
+						if (!localMetadataOnly || attempt === 3) throw new ModelUnavailableError(candidate);
+						continue;
+					}
+					apiKey = resolved.value;
+					credentialSnapshot = resolved.credentialSnapshot;
+					break;
 				}
+				if (!model) throw new Error("No model available for summarization");
 				if (!apiKey) {
 					throw new Error(`No API key for ${model.provider}`);
 				}

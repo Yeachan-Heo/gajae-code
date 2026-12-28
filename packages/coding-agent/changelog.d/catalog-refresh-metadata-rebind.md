@@ -1,0 +1,3 @@
+### Fixed
+
+- A background catalog refresh that changes only descriptive or request/context metadata for the selected provider/model no longer refuses the next prompt, continuation, background or `/btw` turn, compaction, handoff, branch summary, or tool-loop request. New requests rebind to the current row's metadata (context window, token limits, reasoning/thinking, modalities) without needing fresh endpoint discovery; purely descriptive pricing, priority, promotion, timeout, and capability-advertised metadata no longer invalidates prepared sends. Endpoint, credential, API, removal, disable, pin, and unknown-field changes still fail closed.
