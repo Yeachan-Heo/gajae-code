@@ -5877,6 +5877,7 @@ export class TUI extends Container {
 			mapping = this.#recoverAnchoredHandoffTailStart(pending.frameLines.slice(pending.frontier), liveLines);
 		}
 		if (mapping === null) return;
+		this.#partialLaneRow = mapping.prefix ? { row: mapping.start, prefix: mapping.prefix } : undefined;
 		this.#nativeScrollbackViewportTop = mapping.start;
 		this.#liveTailBaselineViewportTop = Math.max(this.#liveTailBaselineViewportTop, mapping.start);
 	}
@@ -5989,7 +5990,7 @@ export class TUI extends Container {
 	#recoverAnchoredHandoffTailStart(
 		tailLines: string[],
 		newLines: string[],
-	): { start: number; suffix?: string } | null {
+	): { start: number; suffix?: string; prefix?: string } | null {
 		// Prefix mapping can fail when a committed row changes or a width-dependent
 		// decoration invalidates the match. Locate the captured uncommitted tail in
 		// the new frame so the erased viewport rows are still restored.
@@ -6012,7 +6013,11 @@ export class TUI extends Container {
 		const plain = Bun.stripANSI(line).replace(/[ \t]+$/g, "");
 		const end = this.#anchoredHandoffPlainIndexAt(plain, tokenOffset);
 		if (end === null) return null;
-		return { start: row, suffix: this.#anchoredHandoffStyledSuffix(line, plain, end) };
+		return {
+			start: row,
+			suffix: this.#anchoredHandoffStyledSuffix(line, plain, end),
+			prefix: plain.slice(0, end),
+		};
 	}
 
 	#tryCompleteAnchoredHandoffResume(
