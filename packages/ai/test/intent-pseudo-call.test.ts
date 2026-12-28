@@ -1,7 +1,15 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { streamOpenAICompletions } from "../src/providers/openai-completions";
+import { convertMessages, detectCompat, streamOpenAICompletions } from "../src/providers/openai-completions";
 import { convertTools } from "../src/providers/openai-responses";
-import type { AssistantMessage, AssistantMessageEvent, Model, Tool, ToolCall, ToolChoice } from "../src/types";
+import type {
+	AssistantMessage,
+	AssistantMessageEvent,
+	Model,
+	Tool,
+	ToolCall,
+	ToolChoice,
+	ToolResultMessage,
+} from "../src/types";
 import { sanitizeOpenAIResponsesHistoryItemsForReplay } from "../src/utils";
 import {
 	inferToolNameFromArgumentShape,
@@ -564,8 +572,111 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 		);
 
 		expect(calls(result)).toHaveLength(1);
-		expect(calls(result)[0].name).toBe("");
+		expect(calls(result)[0].name).toBe("_i");
 		expect(calls(result)[0].arguments).toEqual({ _i: "Do it", value: "x" });
+	});
+
+	it("keeps unresolved intent and legacy _i pseudo-call names non-empty on the wire", async () => {
+		for (const pseudoName of ["intent", "_i"] as const) {
+			const result = await response([
+				{
+					tool_calls: [{ index: 0, id: `call_${pseudoName}`, function: { name: pseudoName, arguments: "{}" } }],
+				},
+			]);
+			expect(calls(result)).toHaveLength(1);
+			expect(calls(result)[0].name).toBe(pseudoName);
+
+			const toolResult = {
+				role: "toolResult",
+				toolCallId: `call_${pseudoName}`,
+				toolName: pseudoName,
+				content: [{ type: "text", text: "Tool name missing" }],
+				isError: true,
+				timestamp: 2,
+			} as ToolResultMessage;
+			const params = convertMessages(model, { messages: [result, toolResult] }, detectCompat(model));
+			const assistant = params.find(message => message.role === "assistant");
+			if (assistant?.role !== "assistant") throw new Error("expected assistant message");
+			expect(assistant.tool_calls).toHaveLength(1);
+			const toolCall = assistant.tool_calls?.[0];
+			if (toolCall?.type !== "function") throw new Error("expected function tool call");
+			expect(toolCall.function.name).toBe(pseudoName);
+			expect(assistant.tool_calls?.every(tc => tc.type === "function" && tc.function.name.trim().length > 0)).toBe(
+				true,
+			);
+			const toolMessage = params.find(message => message.role === "tool");
+			if (toolMessage?.role !== "tool") throw new Error("expected paired tool message");
+			expect(toolMessage).toMatchObject({ tool_call_id: toolCall.id });
+		}
+	});
+
+	it("drops legacy persisted empty-name tool calls and their paired tool results before serialization", () => {
+		const usage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const mixedAssistant: AssistantMessage = {
+			role: "assistant",
+			content: [
+				{ type: "toolCall", id: "call_empty", name: "", arguments: {} },
+				{ type: "toolCall", id: "call_job", name: "job", arguments: { action: "poll", id: "bg_58" } },
+			],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage,
+			stopReason: "toolUse",
+			timestamp: 1,
+		};
+		const emptyResult = {
+			role: "toolResult",
+			toolCallId: "call_empty",
+			toolName: "",
+			content: [{ type: "text", text: "Tool name missing" }],
+			isError: true,
+			timestamp: 2,
+		} as ToolResultMessage;
+		const jobResult = {
+			role: "toolResult",
+			toolCallId: "call_job",
+			toolName: "job",
+			content: [{ type: "text", text: "polled" }],
+			isError: false,
+			timestamp: 3,
+		} as ToolResultMessage;
+		const params = convertMessages(
+			model,
+			{ messages: [mixedAssistant, emptyResult, jobResult] },
+			detectCompat(model),
+		);
+		const assistant = params.find(message => message.role === "assistant");
+		if (assistant?.role !== "assistant") throw new Error("expected assistant message");
+		expect(assistant.tool_calls).toHaveLength(1);
+		const jobCall = assistant.tool_calls?.[0];
+		if (jobCall?.type !== "function") throw new Error("expected function tool call");
+		expect(jobCall).toMatchObject({ id: "call_job", function: { name: "job" } });
+		expect(assistant.tool_calls?.every(tc => tc.type === "function" && tc.function.name.trim().length > 0)).toBe(
+			true,
+		);
+		const toolMessages = params.filter(message => message.role === "tool");
+		expect(toolMessages).toHaveLength(1);
+		expect(toolMessages[0]).toMatchObject({ tool_call_id: "call_job" });
+
+		const emptyOnlyAssistant: AssistantMessage = {
+			...mixedAssistant,
+			content: [{ type: "toolCall", id: "call_empty", name: "   ", arguments: {} }],
+		};
+		const emptyOnlyParams = convertMessages(
+			model,
+			{ messages: [emptyOnlyAssistant, emptyResult] },
+			detectCompat(model),
+		);
+		expect(emptyOnlyParams.some(message => message.role === "assistant" && message.tool_calls?.length)).toBe(false);
+		expect(emptyOnlyParams.some(message => message.role === "tool")).toBe(false);
 	});
 
 	it("recovers a DSML invoke named _i by inferring the real tool from its arguments", async () => {
@@ -738,7 +849,7 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 		);
 
 		expect(calls(result)).toHaveLength(1);
-		expect(calls(result)[0].name).toBe("");
+		expect(calls(result)[0].name).toBe("_i");
 	});
 
 	it("transfers unsafe Unicode provenance when merging a pseudo-call into a real call", async () => {
@@ -990,7 +1101,7 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 		);
 
 		expect(calls(result)).toHaveLength(1);
-		expect(calls(result)[0].name).toBe("");
+		expect(calls(result)[0].name).toBe("_i");
 	});
 
 	it("does not infer an aliasing tool whose customWireName matches the named choice", async () => {
@@ -1036,7 +1147,7 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 		);
 
 		expect(calls(result)).toHaveLength(1);
-		expect(calls(result)[0].name).toBe("");
+		expect(calls(result)[0].name).toBe("_i");
 	});
 
 	it("canonicalizes an inferred legacy _i argument to the target schema intent field under strict validation", () => {
@@ -1281,7 +1392,7 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 		);
 
 		expect(calls(result)).toHaveLength(1);
-		expect(calls(result)[0].name).toBe("");
+		expect(calls(result)[0].name).toBe("_i");
 	});
 
 	it("does not mutate a live-emitted real call when a late _i call arrives", async () => {
@@ -1483,7 +1594,7 @@ describe("intent pseudo-call repair (native OpenAI-compatible tool_calls)", () =
 		);
 
 		expect(calls(result)).toHaveLength(1);
-		expect(calls(result)[0].name).toBe("");
+		expect(calls(result)[0].name).toBe("_i");
 		expect(calls(result)[0].incompleteArguments).toBe(true);
 	});
 

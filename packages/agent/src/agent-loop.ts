@@ -7255,7 +7255,9 @@ async function executeToolCalls(
 					record.argumentValidationFailed = true;
 					const normalizedName = stripToolNamespace(toolCall.name);
 					const nameDetail =
-						normalizedName === INTENT_FIELD || normalizedName.length === 0
+						normalizedName === INTENT_FIELD ||
+						normalizedName === LEGACY_INTENT_FIELD ||
+						normalizedName.length === 0
 							? `Tool name missing; \`${INTENT_FIELD}\` is a parameter, not a tool.`
 							: `Tool name missing; \`${toolCall.name}\` is not a valid tool name.`;
 					throw markDesignedError(

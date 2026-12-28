@@ -2868,6 +2868,7 @@ export function convertMessages(
 	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id));
 
 	const remappedToolCallIds = new Map<string, string[]>();
+	const droppedToolCallIds = new Set<string>();
 	let generatedToolCallIdCounter = 0;
 
 	const generateFallbackToolCallId = (seed: string): string => {
@@ -3050,7 +3051,18 @@ export function convertMessages(
 				}
 			}
 
-			const toolCalls = msg.content.filter(b => b.type === "toolCall") as ToolCall[];
+			const storedToolCalls = msg.content.filter(b => b.type === "toolCall") as ToolCall[];
+			const toolCalls: ToolCall[] = [];
+			for (const tc of storedToolCalls) {
+				if (typeof tc.name === "string" && tc.name.trim().length > 0) {
+					toolCalls.push(tc);
+				} else {
+					// Empty/whitespace function.name is schema-invalid on the wire; a
+					// repaired pseudo-call keeps its non-empty name, but older persisted
+					// sessions may still carry one. Drop it and its paired tool result.
+					droppedToolCallIds.add(tc.id);
+				}
+			}
 			// Replay reasoning_content on assistant turns for backends that validate
 			// thinking-mode history. DeepSeek V4 requires reasoning_content on EVERY
 			// assistant turn once any prior turn included it — not just tool-call turns.
@@ -3188,6 +3200,9 @@ export function convertMessages(
 				// Always send tool result with text (or placeholder if only images)
 				const hasText = textResult.length > 0;
 				const remappedToolCallId = consumeToolCallId(toolMsg.toolCallId);
+				// A tool call dropped for an empty function.name must not leave an
+				// orphan role:"tool" message behind; strict backends reject both.
+				if (remappedToolCallId === null && droppedToolCallIds.has(toolMsg.toolCallId)) continue;
 				const resolvedToolCallId =
 					remappedToolCallId ?? ensureToolCallId(toolMsg.toolCallId, `${j}:${toolMsg.toolName ?? "tool"}`);
 				const toolResultContent = omittedImages
