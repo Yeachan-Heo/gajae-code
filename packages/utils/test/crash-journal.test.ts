@@ -54,6 +54,14 @@ describe("crash event line", () => {
 		expect(parseCrashEventLine(line)).toEqual(occurrence());
 	});
 
+	it("round-trips frozen v4 and current v5 occurrences", () => {
+		expect(CRASH_FINGERPRINT_VERSION).toBe(5);
+		for (const fpv of [4, CRASH_FINGERPRINT_VERSION]) {
+			const event = occurrence({ fpv });
+			expect(parseCrashEventLine(formatCrashEventLine(event))).toEqual(event);
+		}
+	});
+
 	it("round-trips non-product provenance while legacy events remain unchanged", () => {
 		const event = occurrence({ provenance: "bun_test" });
 		expect(parseCrashEventLine(formatCrashEventLine(event))).toEqual(event);
