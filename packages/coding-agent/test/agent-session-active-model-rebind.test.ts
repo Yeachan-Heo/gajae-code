@@ -2,11 +2,13 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Agent, type AgentTool, CompactionCancelledError } from "@gajae-code/agent-core";
-import type { AssistantMessage, Context, Model, SimpleStreamOptions } from "@gajae-code/ai";
-import { Effort, streamSimple } from "@gajae-code/ai";
+import { Agent, type AgentMessage, type AgentTool, CompactionCancelledError } from "@gajae-code/agent-core";
+import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions } from "@gajae-code/ai";
+import { Effort, IMAGE_ONLY_CHAT_MESSAGE, streamSimple } from "@gajae-code/ai";
+import { unregisterCustomApis } from "@gajae-code/ai/api-registry";
 import { createMockModel, type MockResponse } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import { unregisterOAuthProviders } from "@gajae-code/ai/utils/oauth";
 import { hookFetch, withTimeout } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { ModelRegistry } from "../src/config/model-registry";
@@ -38,7 +40,11 @@ import {
 	type TurnRegistrationKey,
 	unregisterTerminalScope,
 } from "../src/session/terminal-abort";
-import { MODEL_UNAVAILABLE_CODE, MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../src/setup/model-onboarding-guidance";
+import {
+	MODEL_UNAVAILABLE_CODE,
+	MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+	ModelUnavailableError,
+} from "../src/setup/model-onboarding-guidance";
 import { EventBus } from "../src/utils/event-bus";
 import { routeDiscoveryThroughGlobalFetch } from "./helpers/discovery-through-fetch";
 import { providerSse } from "./helpers/managed-empty-stop-harness";
@@ -79,6 +85,9 @@ interface ProviderEntry {
 	/** Requires a key from an environment variable nobody sets, instead of `auth: none`. */
 	missingKey?: boolean;
 	contextWindow?: number;
+	cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
+	streamIdleTimeoutMs?: number;
+	contextPromotionTarget?: string;
 }
 
 interface SetupOptions {
@@ -88,6 +97,7 @@ interface SetupOptions {
 	responses?: MockResponse[];
 	settings?: Record<string, unknown>;
 	tools?: AgentTool[];
+	transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 	skills?: AgentSessionConfig["skills"];
 	/** Replaces the scripted responses for the requests it answers; `undefined` falls back to them. */
 	stream?: (
@@ -129,8 +139,57 @@ function modelsText(entries: ProviderEntry[]): string {
 					"          minLevel: low",
 					"          maxLevel: high",
 				);
+			if (entry.cost)
+				lines.push(
+					"        cost:",
+					`          input: ${entry.cost.input}`,
+					`          output: ${entry.cost.output}`,
+					`          cacheRead: ${entry.cost.cacheRead}`,
+					`          cacheWrite: ${entry.cost.cacheWrite}`,
+				);
+			if (entry.streamIdleTimeoutMs !== undefined)
+				lines.push(`        streamIdleTimeoutMs: ${entry.streamIdleTimeoutMs}`);
+			if (entry.contextPromotionTarget !== undefined)
+				lines.push(`        contextPromotionTarget: ${entry.contextPromotionTarget}`);
 		}
 	}
+	return `${lines.join("\n")}\n`;
+}
+
+/** One configured model whose descriptive/request metadata can be changed independently. */
+function metadataModelsText(
+	baseUrl: string,
+	options: {
+		name?: string;
+		contextWindow?: number;
+		maxTokens?: number;
+		reasoning?: boolean;
+		input?: string[];
+		output?: string[];
+	} = {},
+): string {
+	const lines = [
+		"providers:",
+		`  ${provider}:`,
+		`    baseUrl: ${baseUrl}`,
+		"    api: openai-completions",
+		"    auth: none",
+		"    models:",
+		`      - id: ${modelId}`,
+		`        name: ${options.name ?? modelId}`,
+		`        contextWindow: ${options.contextWindow ?? 32768}`,
+		`        maxTokens: ${options.maxTokens ?? 4096}`,
+	];
+	if (options.input) lines.push(`        input: [${options.input.join(", ")}]`);
+	if (options.output) lines.push(`        output: [${options.output.join(", ")}]`);
+	if (options.reasoning)
+		lines.push(
+			"        reasoning: true",
+			"        thinking:",
+			"          mode: effort",
+			"          minLevel: low",
+			"          maxLevel: high",
+		);
 	return `${lines.join("\n")}\n`;
 }
 
@@ -160,6 +219,33 @@ function contextOverflowStream(model: Model): AssistantMessageEventStream {
 		};
 		stream.push({ type: "start", partial: message });
 		stream.push({ type: "error", reason: "error", error: message });
+	});
+	return stream;
+}
+
+function okTextStream(model: Model, text = "ok"): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	queueMicrotask(() => {
+		const message: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "text", text }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		};
+		stream.push({ type: "start", partial: message });
+		stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: message });
+		stream.push({ type: "done", reason: "stop", message });
 	});
 	return stream;
 }
@@ -235,6 +321,7 @@ describe("AgentSession active model rebind after a provider configuration change
 		});
 		const agent = new Agent({
 			initialState: { model: initial, systemPrompt: ["Test"], tools: options.tools ?? [], messages: [] },
+			...(options.transformContext ? { transformContext: options.transformContext } : {}),
 			streamFn: (model, context, streamOptions) => {
 				requests.push(model);
 				return (
@@ -836,6 +923,11 @@ describe("AgentSession active model rebind after a provider configuration change
 				extensions?: ExtensionFactory[];
 				diskBacked?: boolean;
 				settings?: Record<string, unknown>;
+				modelsYaml?: string;
+				toolNames?: string[];
+				initialProvider?: string;
+				initialId?: string;
+				setupAuth?: (authStorage: AuthStorage) => Promise<void> | void;
 			} = {},
 		) {
 			const { runtimeProvider } = options;
@@ -843,12 +935,13 @@ describe("AgentSession active model rebind after a provider configuration change
 			const modelsPath = path.join(tempDir, "models.yml");
 			const configPath = path.join(tempDir, "config.yml");
 			auth = await AuthStorage.create(path.join(tempDir, "auth.db"));
+			await options.setupAuth?.(auth);
 			let sessionSettings: Settings;
 			if (options.diskBacked) {
 				await Bun.write(configPath, "compaction:\n  enabled: false\nretry:\n  enabled: false\n");
 				sessionSettings = await Settings.loadForScope({ cwd: tempDir, agentDir: tempDir });
 			} else {
-				await Bun.write(modelsPath, modelsText([{ id: provider, baseUrl }]));
+				await Bun.write(modelsPath, options.modelsYaml ?? modelsText([{ id: provider, baseUrl }]));
 				sessionSettings = Settings.isolated({
 					"compaction.enabled": false,
 					"retry.enabled": true,
@@ -878,7 +971,10 @@ describe("AgentSession active model rebind after a provider configuration change
 						},
 					],
 				});
-			const initial = modelRegistry.find(runtimeProvider ?? provider, modelId);
+			const initial = modelRegistry.find(
+				options.initialProvider ?? runtimeProvider ?? provider,
+				options.initialId ?? modelId,
+			);
 			if (!initial) throw new Error("Expected the configured test model in the registry");
 			const created = await createAgentSession({
 				cwd: tempDir,
@@ -895,7 +991,7 @@ describe("AgentSession active model rebind after a provider configuration change
 				enableLsp: false,
 				skipPythonPreflight: true,
 				deferOptionalModelRefresh: true,
-				toolNames: [],
+				toolNames: options.toolNames ?? [],
 				contextFiles: [],
 			});
 			session = created.session;
@@ -1889,6 +1985,1222 @@ describe("AgentSession active model rebind after a provider configuration change
 				await asking.catch(() => undefined);
 			}
 		});
+
+		describe("metadata-only catalog refresh (#8946)", () => {
+			const metadata = { name: "Renamed Model", contextWindow: 65_536, maxTokens: 8_192, reasoning: true };
+
+			it("rebinds a metadata-only row from a completed static refresh before a prompt", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+				expect(session.model?.contextWindow).toBe(32_768);
+
+				await session.prompt("hello");
+				await session.waitForIdle();
+
+				expect(a.hits.count).toBe(1);
+				expect(session.model?.name).toBe(metadata.name);
+				expect(session.model?.contextWindow).toBe(metadata.contextWindow);
+				expect(session.model?.maxTokens).toBe(metadata.maxTokens);
+			});
+
+			it("rebinds a metadata-only row before a prompt without discovery evidence", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				registry.hasCurrentModelEvidence = async () => false;
+				registry.refreshProvider = async () => {
+					throw new Error("discovery unavailable");
+				};
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+				expect(session.model?.contextWindow).toBe(32_768);
+
+				await session.prompt("hello");
+				await session.waitForIdle();
+
+				expect(a.hits.count).toBe(1);
+				expect(session.model?.name).toBe(metadata.name);
+				expect(session.model?.contextWindow).toBe(metadata.contextWindow);
+				expect(session.model?.maxTokens).toBe(metadata.maxTokens);
+			});
+
+			it("rebinds metadata changed during prompt preparation instead of refusing", async () => {
+				const a = endpoint();
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				let gated = false;
+				const hook: ExtensionFactory = api => {
+					api.on("before_agent_start", async () => {
+						if (gated) return;
+						gated = true;
+						started.resolve();
+						await release.promise;
+					});
+				};
+				const { session, registry, modelsPath } = await sdkSetup(a.url, { extensions: [hook] });
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+				release.resolve();
+				await prompting;
+				await session.waitForIdle();
+
+				expect(a.hits.count).toBe(1);
+				expect(session.model?.contextWindow).toBe(metadata.contextWindow);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			});
+
+			it("rebinds metadata changed during credential lookup instead of refusing", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url, { settings: { "retry.enabled": false } });
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+				release.resolve();
+				await prompting;
+				await session.waitForIdle();
+
+				expect(a.hits.count).toBe(1);
+				expect(session.model?.contextWindow).toBe(metadata.contextWindow);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			});
+
+			it("admits a metadata-only refreshed row for background and /btw turns", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+
+				await expect(
+					session.runEphemeralTurn({ promptText: "side?", ircRosterClaim: null }),
+				).resolves.toMatchObject({ replyText: "ok" });
+				expect(a.hits.count).toBe(1);
+
+				const scope = session.createBtwConversationScope("Answer the side question.");
+				await expect(
+					session.runEphemeralTurn({ purpose: "btw", turn: { question: "side?", scope } }),
+				).resolves.toMatchObject({ replyText: "ok" });
+				expect(a.hits.count).toBe(2);
+			});
+
+			it("rebinds metadata-only state for a /btw scope opened before the refresh", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				const scope = session.createBtwConversationScope("Answer the side question.");
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+
+				await expect(
+					session.runEphemeralTurn({ purpose: "btw", turn: { question: "side?", scope } }),
+				).resolves.toMatchObject({ replyText: "ok" });
+				expect(a.hits.count).toBe(1);
+				expect(scope.model.contextWindow).toBe(metadata.contextWindow);
+			});
+
+			it("summarizes a branch after a metadata-only row refresh without discovery evidence", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				registry.hasCurrentModelEvidence = async () => false;
+				registry.refreshProvider = async () => {
+					throw new Error("discovery unavailable");
+				};
+				const rootId = session.sessionManager.appendMessage({
+					role: "user",
+					content: "root",
+					timestamp: Date.now() - 2,
+				});
+				session.sessionManager.appendMessage({ role: "user", content: "leaf", timestamp: Date.now() - 1 });
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+
+				const result = await session.navigateTree(rootId, { summarize: true });
+				expect(result.cancelled).toBe(false);
+				expect(result.summaryEntry?.summary).toBeTruthy();
+				expect(a.hits.count).toBeGreaterThan(0);
+			});
+
+			it("re-admits branch summary metadata changed during credential lookup", async () => {
+				const a = endpoint();
+				const b = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				const rootId = session.sessionManager.appendMessage({
+					role: "user",
+					content: "root",
+					timestamp: Date.now() - 2,
+				});
+				session.sessionManager.appendMessage({ role: "user", content: "leaf", timestamp: Date.now() - 1 });
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const getApiKey = registry.getApiKey.bind(registry);
+				let gated = false;
+				registry.getApiKey = async (...args: Parameters<ModelRegistry["getApiKey"]>) => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return getApiKey(...args);
+				};
+
+				const navigating = session.navigateTree(rootId, { summarize: true });
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+				release.resolve();
+				const result = await navigating;
+				expect(result.cancelled).toBe(false);
+				expect(result.summaryEntry?.summary).toBeTruthy();
+				expect(a.hits.count).toBeGreaterThan(0);
+				expect(b.hits.count).toBe(0);
+			});
+
+			it("re-admits background and /btw metadata changed during credential lookup", async () => {
+				for (const purpose of ["background", "btw"] as const) {
+					const a = endpoint();
+					const { session, registry, modelsPath } = await sdkSetup(a.url);
+					const scope =
+						purpose === "btw" ? session.createBtwConversationScope("Answer the side question.") : undefined;
+					const started = Promise.withResolvers<void>();
+					const release = Promise.withResolvers<void>();
+					const getApiKey = registry.getApiKey.bind(registry);
+					let gated = false;
+					registry.getApiKey = async (...args: Parameters<ModelRegistry["getApiKey"]>) => {
+						if (!gated) {
+							gated = true;
+							started.resolve();
+							await release.promise;
+						}
+						return getApiKey(...args);
+					};
+					const asking =
+						purpose === "btw"
+							? session.runEphemeralTurn({ purpose: "btw", turn: { question: "side?", scope: scope! } })
+							: session.runEphemeralTurn({ promptText: "side?", ircRosterClaim: null });
+					await started.promise;
+					await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+					await registry.refresh("offline");
+					release.resolve();
+					await expect(asking).resolves.toMatchObject({ replyText: "ok" });
+					expect(a.hits.count).toBe(1);
+					if (scope) expect(scope.model.contextWindow).toBe(metadata.contextWindow);
+				}
+			});
+
+			it("validates transformed background context against a smaller refreshed contextWindow", async () => {
+				const a = endpoint();
+				const expandContext: ExtensionFactory = api => {
+					api.on("context", async event => ({
+						messages: [
+							...event.messages,
+							{ role: "user" as const, content: "x".repeat(200_000), timestamp: Date.now() },
+						],
+					}));
+				};
+				const { session, registry } = await sdkSetup(a.url, { extensions: [expandContext] });
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				let shrunk = false;
+				const lookup = registry.getCurrentModelRow.bind(registry);
+				registry.getCurrentModelRow = (...args: Parameters<ModelRegistry["getCurrentModelRow"]>) => {
+					const row = lookup(...args);
+					return row && shrunk ? { ...row, contextWindow: 20_000 } : row;
+				};
+				const getApiKey = registry.getApiKey.bind(registry);
+				let credentialCalls = 0;
+				let gated = false;
+				registry.getApiKey = async (...args: Parameters<ModelRegistry["getApiKey"]>) => {
+					credentialCalls++;
+					if (!gated && credentialCalls === 2) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return getApiKey(...args);
+				};
+
+				const asking = session.runEphemeralTurn({ promptText: "side?", ircRosterClaim: null });
+				await started.promise;
+				shrunk = true;
+				release.resolve();
+
+				await expect(asking).rejects.toBeInstanceOf(ModelUnavailableError);
+				expect(a.hits.count).toBe(0);
+			});
+
+			it("re-prepares the payload after metadata changes during credential lookup", async () => {
+				const bodies: string[] = [];
+				const server = Bun.serve({
+					hostname: "127.0.0.1",
+					port: 0,
+					async fetch(request) {
+						bodies.push(await request.text());
+						return providerSse(modelId, "ok", 1);
+					},
+				});
+				servers.push(server);
+				const aUrl = `http://127.0.0.1:${server.port}/v1`;
+				const { session, registry, modelsPath } = await sdkSetup(aUrl, {
+					settings: { "tools.intentTracing": true },
+					toolNames: ["read"],
+				});
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(aUrl, { name: "deepseek-renamed" }));
+				await registry.refresh("offline");
+				release.resolve();
+				await prompting;
+				await session.waitForIdle();
+
+				expect(bodies).toHaveLength(1);
+				const payload = JSON.parse(bodies[0]!) as {
+					tools?: Array<{ function?: { name?: string; parameters?: { properties?: Record<string, unknown> } } }>;
+				};
+				const readTool = payload.tools?.find(tool => tool.function?.name === "read");
+				expect(readTool?.function?.parameters?.properties).not.toHaveProperty("intent");
+			});
+
+			it("keeps the resolved credential header when background metadata changes during credential lookup", async () => {
+				const sourceId = "rebind-bg-header";
+				const baseUrl = "http://127.0.0.1:9/v1";
+				const sent: Array<{
+					model: Model;
+					apiKey: string | undefined;
+					dispatch: SimpleStreamOptions["onProviderDispatch"];
+				}> = [];
+				const storeModels = `providers:\n  ${provider}:\n    baseUrl: ${baseUrl}\n    api: openai-completions\n    credential: store\n    authHeader: true\n    models:\n      - id: ${modelId}\n        name: ${modelId}\n        contextWindow: 32768\n        maxTokens: 4096\n`;
+				const { session, registry } = await sdkSetup(baseUrl, {
+					modelsYaml: storeModels,
+					setupAuth: async authStorage => {
+						await authStorage.set(provider, [
+							{ type: "api_key" as const, key: "resolved-bg-key", origin: new URL(baseUrl).origin },
+						]);
+					},
+				});
+				try {
+					const storedRow = auth!
+						.exportSnapshot()
+						.credentials.find(
+							entry =>
+								entry.provider === provider &&
+								entry.credential.type === "api_key" &&
+								entry.credential.key === "resolved-bg-key",
+						);
+					if (!storedRow) throw new Error("Expected the stored background credential row");
+					auth!.setSessionCredentialSelector(session.credentialSessionId, provider, {
+						kind: "id",
+						value: String(storedRow.id),
+					});
+					registry.registerProvider(
+						provider,
+						{
+							api: "rebind-bg-header-api" as Api,
+							baseUrl,
+							authHeader: true,
+							oauth: {
+								name: "Rebind Background OAuth",
+								login: async () => {
+									throw new Error("Fixture OAuth provider is not used");
+								},
+							},
+							streamSimple: (model, _context, options) => {
+								sent.push({ model, apiKey: options?.apiKey, dispatch: options?.onProviderDispatch });
+								return okTextStream(model);
+							},
+							models: [
+								{
+									id: modelId,
+									name: modelId,
+									reasoning: false,
+									input: ["text"],
+									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+									contextWindow: 32768,
+									maxTokens: 4096,
+								},
+							],
+						},
+						sourceId,
+					);
+					const initial = registry.find(provider, modelId);
+					if (!initial) throw new Error("Expected the runtime catalog row");
+					session.agent.setModel(initial);
+					expect(await registry.getApiKey(initial, session.credentialSessionId)).toBe("resolved-bg-key");
+					const lookup = registry.getCurrentModelRow.bind(registry);
+					let metadataChanged = false;
+					let removed = false;
+					let republished: Model | undefined;
+					registry.getCurrentModelRow = (...args: Parameters<ModelRegistry["getCurrentModelRow"]>) => {
+						if (removed) return undefined;
+						const row = lookup(...args);
+						if (!row || !metadataChanged) return row;
+						republished ??= { ...row, contextWindow: 65_536, headers: undefined };
+						return republished;
+					};
+					const isCatalogModel = registry.isCatalogModel.bind(registry);
+					registry.isCatalogModel = model => model === republished || isCatalogModel(model);
+					const started = Promise.withResolvers<void>();
+					const release = Promise.withResolvers<void>();
+					const getApiKey = registry.getApiKey.bind(registry);
+					let calls = 0;
+					registry.getApiKey = async (...args: Parameters<ModelRegistry["getApiKey"]>) => {
+						calls += 1;
+						if (calls === 2) {
+							started.resolve();
+							await release.promise;
+						}
+						return getApiKey(...args);
+					};
+
+					const asking = session.runEphemeralTurn({ promptText: "side?", ircRosterClaim: null });
+					await started.promise;
+					metadataChanged = true;
+					release.resolve();
+					await expect(asking).resolves.toMatchObject({ replyText: "ok" });
+					expect(sent).toHaveLength(1);
+					expect(sent[0]?.apiKey).toBe("resolved-bg-key");
+					expect(sent[0]?.model.headers?.Authorization).toBe("Bearer resolved-bg-key");
+					expect(sent[0]?.model.contextWindow).toBe(65_536);
+					// The re-prepared request is still fenced: a row removed before transport refuses it.
+					const dispatch = sent[0]?.dispatch;
+					if (!dispatch) throw new Error("Expected the re-prepared request to keep its send fence");
+					removed = true;
+					await expect(
+						(async () => dispatch({ provider, api: "rebind-bg-header-api" } as never))(),
+					).rejects.toBeInstanceOf(ModelUnavailableError);
+				} finally {
+					unregisterCustomApis(sourceId);
+					unregisterOAuthProviders(sourceId);
+				}
+			});
+
+			it("refuses a mid-run metadata refresh that would change the active video tool set", async () => {
+				const codexModels = (input: string[]) =>
+					`providers:\n  openai-codex:\n    baseUrl: https://chatgpt.com/backend-api/codex\n    api: openai-codex-responses\n    apiKey: fixture-key\n    models:\n      - id: gpt-6.3-astra\n        name: gpt-6.3-astra\n        input: [${input.join(", ")}]\n        contextWindow: 200000\n        maxTokens: 128000\n`;
+				const { session, registry, modelsPath } = await sdkSetup("https://chatgpt.com/backend-api/codex", {
+					modelsYaml: codexModels(["text", "image"]),
+					toolNames: ["video_read"],
+					initialProvider: "openai-codex",
+					initialId: "gpt-6.3-astra",
+				});
+				expect(session.model?.input).toEqual(["text", "image"]);
+				expect(session.agent.state.tools.map(tool => tool.name)).toContain("video_read");
+				const requestedModels: Model[] = [];
+				session.agent.streamFn = model => {
+					requestedModels.push(model);
+					return okTextStream(model);
+				};
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, codexModels(["text"]));
+				await registry.refresh("offline");
+				expect(registry.find("openai-codex", "gpt-6.3-astra")?.input).toEqual(["text"]);
+				release.resolve();
+
+				await prompting;
+				expect(requestedModels).toHaveLength(0);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage:
+						"Provider configuration changed. Model openai-codex/gpt-6.3-astra is no longer available with the current configuration. Choose the model again.",
+				});
+				expect(session.model?.input).toEqual(["text", "image"]);
+				expect(session.agent.state.tools.map(tool => tool.name)).toContain("video_read");
+			});
+
+			it("fails closed when a late input rebind would invalidate prepared audio", async () => {
+				const codexModels = (input: string[]) =>
+					`providers:\n  openai-codex:\n    baseUrl: https://chatgpt.com/backend-api/codex\n    api: openai-codex-responses\n    apiKey: fixture-key\n    models:\n      - id: gpt-6.3-astra\n        name: gpt-6.3-astra\n        input: [${input.join(", ")}]\n        contextWindow: 200000\n        maxTokens: 128000\n`;
+				const { session, registry, modelsPath } = await sdkSetup("https://chatgpt.com/backend-api/codex", {
+					modelsYaml: codexModels(["text", "image"]),
+					toolNames: [],
+					initialProvider: "openai-codex",
+					initialId: "gpt-6.3-astra",
+				});
+				expect(session.canReadAudio()).toBe(false);
+				const requestedModels: Model[] = [];
+				session.agent.streamFn = model => {
+					requestedModels.push(model);
+					return okTextStream(model);
+				};
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("Listen", {
+					audioAttachments: [
+						{ sourcePath: "/tmp/not-read.wav", sourceIdentity: "fixture-audio", mimeType: "audio/wav" },
+					],
+				});
+				await started.promise;
+				await Bun.write(modelsPath, codexModels(["text", "image", "audio"]));
+				await registry.refresh("offline");
+				expect(registry.find("openai-codex", "gpt-6.3-astra")?.input).toEqual(["text", "image", "audio"]);
+				release.resolve();
+
+				await prompting;
+				expect(requestedModels).toHaveLength(0);
+				expect(session.model?.input).toEqual(["text", "image"]);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage:
+						"Provider configuration changed. Model openai-codex/gpt-6.3-astra is no longer available with the current configuration. Choose the model again.",
+				});
+				const promptMessage = session.agent.state.messages.findLast(message => message.role === "user");
+				expect(JSON.stringify(promptMessage?.content)).toContain(
+					"audio not attached: native audio input is unavailable for this request",
+				);
+			});
+
+			it("refuses an image-only output refresh at chat admission", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				await Bun.write(modelsPath, metadataModelsText(a.url, { input: ["text"], output: ["image"] }));
+				await registry.refresh("offline");
+
+				await expect(session.prompt("hello")).rejects.toThrow(IMAGE_ONLY_CHAT_MESSAGE);
+				expect(a.hits.count).toBe(0);
+				expect(session.model?.output).not.toEqual(["image"]);
+			});
+
+			it("fails closed when an image-only output refresh arrives during credential lookup", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, { input: ["text"], output: ["image"] }));
+				await registry.refresh("offline");
+				release.resolve();
+
+				await prompting;
+				expect(a.hits.count).toBe(0);
+				expect(session.model?.output).not.toEqual(["image"]);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage: IMAGE_ONLY_CHAT_MESSAGE,
+				});
+			});
+
+			it("fails closed when a late contextWindow shrink no longer fits the prepared prompt", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url, {
+					settings: { "compaction.enabled": true },
+				});
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("x".repeat(8_000));
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, { contextWindow: 1024 }));
+				await registry.refresh("offline");
+				release.resolve();
+
+				await prompting;
+				expect(a.hits.count).toBe(0);
+				expect(session.model?.contextWindow).toBe(32_768);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage: unavailableMessage,
+				});
+			});
+
+			it("fails closed when a smaller refreshed contextWindow does not fit the transformed context", async () => {
+				const a = endpoint();
+				const appendContext: ExtensionFactory = api => {
+					api.on("context", async event => ({
+						messages: [
+							...event.messages,
+							{ role: "user" as const, content: "x".repeat(100_000), timestamp: Date.now() },
+						],
+					}));
+				};
+				const { session, registry, modelsPath } = await sdkSetup(a.url, { extensions: [appendContext] });
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, { contextWindow: 20_000 }));
+				await registry.refresh("offline");
+				release.resolve();
+
+				await prompting;
+				expect(a.hits.count).toBe(0);
+				expect(session.model?.contextWindow).toBe(32_768);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage: unavailableMessage,
+				});
+			});
+
+			it("refuses a smaller refreshed contextWindow when transformed history changes the anchored prefix", async () => {
+				const a = endpoint();
+				const insertBeforeAnchor: ExtensionFactory = api => {
+					api.on("context", async event => {
+						const messages = [...event.messages];
+						const anchorIndex = messages.findLastIndex(message => message.role === "assistant");
+						if (anchorIndex >= 0) {
+							messages.splice(anchorIndex, 0, {
+								role: "user" as const,
+								content: "x".repeat(200_000),
+								timestamp: Date.now(),
+							});
+						}
+						return { messages };
+					});
+				};
+				const { session, registry, modelsPath } = await sdkSetup(a.url, { extensions: [insertBeforeAnchor] });
+				const currentModel = session.model;
+				if (!currentModel) throw new Error("Expected an active model");
+				session.agent.appendMessage({
+					role: "user",
+					content: "earlier",
+					timestamp: Date.now() - 20_000,
+				});
+				session.agent.appendMessage({
+					role: "assistant",
+					content: [{ type: "text", text: "short reply" }],
+					api: currentModel.api,
+					provider: currentModel.provider,
+					model: currentModel.id,
+					usage: {
+						input: 9_000,
+						output: 1_000,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 10_000,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: Date.now() - 10_000,
+				});
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, { contextWindow: 30_000 }));
+				await registry.refresh("offline");
+				release.resolve();
+
+				await prompting;
+				expect(a.hits.count).toBe(0);
+				expect(session.model?.contextWindow).toBe(32_768);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage: unavailableMessage,
+				});
+			});
+
+			it("fails closed when a prompt-preparation contextWindow shrink does not fit the transformed context", async () => {
+				const a = endpoint();
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				let gated = false;
+				const appendContext: ExtensionFactory = api => {
+					api.on("before_agent_start", async () => {
+						if (gated) return;
+						gated = true;
+						started.resolve();
+						await release.promise;
+					});
+					api.on("context", async event => ({
+						messages: [
+							...event.messages,
+							{ role: "user" as const, content: "x".repeat(100_000), timestamp: Date.now() },
+						],
+					}));
+				};
+				const { session, registry, modelsPath } = await sdkSetup(a.url, { extensions: [appendContext] });
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, { contextWindow: 20_000 }));
+				await registry.refresh("offline");
+				release.resolve();
+
+				await prompting;
+				expect(a.hits.count).toBe(0);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage: unavailableMessage,
+				});
+			});
+
+			it("adopts a smaller refreshed contextWindow when the prepared prompt still fits", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url, {
+					settings: { "compaction.enabled": true },
+				});
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, { contextWindow: 30_000 }));
+				await registry.refresh("offline");
+				release.resolve();
+
+				await prompting;
+				expect(a.hits.count).toBe(1);
+				expect(session.model?.contextWindow).toBe(30_000);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			});
+
+			it("preserves measured usage when validating a smaller refreshed contextWindow", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				const currentModel = session.model;
+				if (!currentModel) throw new Error("Expected an active model");
+				session.agent.appendMessage({
+					role: "assistant",
+					content: [{ type: "text", text: "short reply" }],
+					api: currentModel.api,
+					provider: currentModel.provider,
+					model: currentModel.id,
+					usage: {
+						input: 30_000,
+						output: 1000,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 31_000,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: Date.now() - 10_000,
+				});
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, { contextWindow: 25_000 }));
+				await registry.refresh("offline");
+				release.resolve();
+
+				await prompting;
+				expect(a.hits.count).toBe(0);
+				expect(session.model?.contextWindow).toBe(32_768);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage: unavailableMessage,
+				});
+			});
+
+			it("does not credit hypothetical pruning when validating a smaller refreshed contextWindow", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url, {
+					modelsYaml: metadataModelsText(a.url, { contextWindow: 200_000 }),
+					settings: { "compaction.enabled": true },
+				});
+				const baseTimestamp = Date.now() - 100_000;
+				const seeded: AgentMessage[] = [
+					{ role: "user", content: "old request", timestamp: baseTimestamp },
+					{
+						role: "toolResult",
+						toolCallId: "old-bash",
+						toolName: "bash",
+						content: [{ type: "text", text: "x".repeat(170_000) }],
+						isError: false,
+						timestamp: baseTimestamp + 1,
+					},
+					{
+						role: "toolResult",
+						toolCallId: "new-bash",
+						toolName: "bash",
+						content: [{ type: "text", text: "x".repeat(300_000) }],
+						isError: false,
+						timestamp: baseTimestamp + 2,
+					},
+					{ role: "user", content: "recent request", timestamp: baseTimestamp + 3 },
+				];
+				for (const message of seeded) {
+					session.agent.emitExternalEvent({ type: "message_end", message });
+				}
+				await session.awaitSessionSettlement();
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, { contextWindow: 150_000 }));
+				await registry.refresh("offline");
+				release.resolve();
+
+				await prompting;
+				expect(a.hits.count).toBe(0);
+				expect(session.model?.contextWindow).toBe(200_000);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage: unavailableMessage,
+				});
+			});
+
+			it("admits manual compaction after a metadata-only refresh without discovery evidence", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				session.settings.set("compaction.keepRecentTokens", 1);
+				for (const text of ["hello", "again"]) {
+					await session.prompt(text);
+					await session.waitForIdle();
+				}
+				registry.hasCurrentModelEvidence = async () => false;
+				registry.refreshProvider = async () => {
+					throw new Error("discovery unavailable");
+				};
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+				expect(session.model?.contextWindow).toBe(32_768);
+
+				await session.compact();
+
+				expect(session.model?.contextWindow).toBe(metadata.contextWindow);
+				expect(a.hits.count).toBe(3);
+				expect(session.sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(true);
+			});
+
+			it("hands off after a metadata-only refresh without discovery evidence", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				for (const text of ["hello", "again"]) {
+					await session.prompt(text);
+					await session.waitForIdle();
+				}
+				registry.hasCurrentModelEvidence = async () => false;
+				registry.refreshProvider = async () => {
+					throw new Error("discovery unavailable");
+				};
+				await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+				await registry.refresh("offline");
+				expect(session.model?.contextWindow).toBe(32_768);
+
+				await session.handoff();
+
+				expect(session.model?.contextWindow).toBe(metadata.contextWindow);
+				expect(a.hits.count).toBe(3);
+			});
+
+			it("adopts metadata published by an online discovery refresh during credential lookup", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				let evidenceCalls = 0;
+				registry.hasCurrentModelEvidence = async () => {
+					evidenceCalls += 1;
+					return false;
+				};
+				const refreshes: Array<[string, string | undefined]> = [];
+				registry.refreshProvider = async (providerId, strategy) => {
+					refreshes.push([providerId, strategy]);
+					await Bun.write(modelsPath, metadataModelsText(a.url, metadata));
+					await registry.refresh("offline");
+				};
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await registry.refreshProvider(provider, "online", session.credentialSessionId);
+				release.resolve();
+				await prompting;
+				await session.waitForIdle();
+
+				expect(refreshes).toEqual([[provider, "online"]]);
+				expect(evidenceCalls).toBe(0);
+				expect(a.hits.count).toBe(1);
+				expect(session.model?.contextWindow).toBe(metadata.contextWindow);
+			});
+		});
+	});
+
+	it("keeps the primary model through a metadata-only refresh in a multi-entry default chain", async () => {
+		const backup = "backup";
+		const { session, registry, requests, reconfigure } = await setup(
+			[
+				{ id: provider, baseUrl: endpointA },
+				{ id: backup, baseUrl: endpointB },
+			],
+			{ settings: { modelRoles: { default: [`${provider}/${modelId}`, `${backup}/${modelId}`] } } },
+		);
+		registry.hasCurrentModelEvidence = async () => false;
+		registry.refreshProvider = async () => {
+			throw new Error("discovery unavailable");
+		};
+		await reconfigure([
+			{ id: provider, baseUrl: endpointA, contextWindow: 65_536 },
+			{ id: backup, baseUrl: endpointB },
+		]);
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.provider).toBe(provider);
+		expect(requests[0]?.contextWindow).toBe(65_536);
+		expect(session.model?.provider).toBe(provider);
+	});
+
+	it("rebinds metadata changed between tool-loop requests of one turn", async () => {
+		let onTool: () => Promise<void> = async () => {};
+		const reconfigureTool: AgentTool = {
+			name: "reconfigure",
+			label: "Reconfigure",
+			description: "Changes the provider configuration mid-run",
+			parameters: z.object({}),
+			execute: async () => {
+				await onTool();
+				return { content: [{ type: "text" as const, text: "ok" }] };
+			},
+		};
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }], {
+			tools: [reconfigureTool],
+			responses: [{ content: [{ type: "toolCall", name: "reconfigure", arguments: {} }] }, { content: ["after"] }],
+		});
+		onTool = () => reconfigure([{ id: provider, baseUrl: endpointA, contextWindow: 65_536 }]);
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(requests).toHaveLength(2);
+		expect(requests[0]?.contextWindow).toBe(32_768);
+		expect(requests[1]?.contextWindow).toBe(65_536);
+		expect(session.model?.contextWindow).toBe(65_536);
+	});
+
+	it("adopts ignored metadata refreshed between tool-loop requests of one turn", async () => {
+		let onTool: () => Promise<void> = async () => {};
+		const reconfigureTool: AgentTool = {
+			name: "refresh-ignored-metadata",
+			label: "Refresh ignored metadata",
+			description: "Changes descriptive metadata mid-run",
+			parameters: z.object({}),
+			execute: async () => {
+				await onTool();
+				return { content: [{ type: "text" as const, text: "ok" }] };
+			},
+		};
+		const initial: ProviderEntry = {
+			id: provider,
+			baseUrl: endpointA,
+			cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4 },
+			streamIdleTimeoutMs: 1_000,
+		};
+		const refreshed: ProviderEntry = {
+			id: provider,
+			baseUrl: endpointA,
+			cost: { input: 10, output: 20, cacheRead: 30, cacheWrite: 40 },
+			streamIdleTimeoutMs: 9_000,
+		};
+		const { session, requests, reconfigure } = await setup([initial], {
+			tools: [reconfigureTool],
+			responses: [
+				{ content: [{ type: "toolCall", name: "refresh-ignored-metadata", arguments: {} }] },
+				{ content: ["after"] },
+			],
+		});
+		onTool = () => reconfigure([refreshed]);
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(requests).toHaveLength(2);
+		expect(requests[0]?.cost.input).toBe(1);
+		expect(requests[0]?.streamIdleTimeoutMs).toBe(1_000);
+		expect(requests[1]?.cost.input).toBe(10);
+		expect(requests[1]?.streamIdleTimeoutMs).toBe(9_000);
+		expect(session.model?.cost.input).toBe(10);
+		expect(session.model?.streamIdleTimeoutMs).toBe(9_000);
+	});
+
+	it("adopts ignored metadata refreshed before a prompt", async () => {
+		const { session, requests, reconfigure } = await setup([
+			{
+				id: provider,
+				baseUrl: endpointA,
+				cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4 },
+				streamIdleTimeoutMs: 1_000,
+			},
+		]);
+		await reconfigure([
+			{
+				id: provider,
+				baseUrl: endpointA,
+				cost: { input: 10, output: 20, cacheRead: 30, cacheWrite: 40 },
+				streamIdleTimeoutMs: 9_000,
+			},
+		]);
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.cost.input).toBe(10);
+		expect(requests[0]?.streamIdleTimeoutMs).toBe(9_000);
+		expect(session.model?.cost.input).toBe(10);
+		expect(session.model?.streamIdleTimeoutMs).toBe(9_000);
+	});
+
+	it("adopts streamIdleTimeoutMs refreshed during context transformation", async () => {
+		let refresh: () => Promise<void> = async () => {};
+		let refreshed = false;
+		const { session, requests, reconfigure } = await setup(
+			[{ id: provider, baseUrl: endpointA, streamIdleTimeoutMs: 1_000 }],
+			{
+				transformContext: async messages => {
+					if (!refreshed) {
+						refreshed = true;
+						await refresh();
+					}
+					return messages;
+				},
+			},
+		);
+		refresh = () => reconfigure([{ id: provider, baseUrl: endpointA, streamIdleTimeoutMs: 9_000 }]);
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.streamIdleTimeoutMs).toBe(9_000);
+		expect(session.model?.streamIdleTimeoutMs).toBe(9_000);
+	});
+
+	it("uses contextPromotionTarget refreshed during context transformation", async () => {
+		const targetA = "promotion-a";
+		const targetB = "promotion-b";
+		const targetId = "larger-model";
+		const entries = (target: string): ProviderEntry[] => [
+			{ id: provider, baseUrl: endpointA, contextPromotionTarget: `${target}/${targetId}` },
+			{ id: targetA, baseUrl: endpointB, contextWindow: 100_000, models: [targetId] },
+			{ id: targetB, baseUrl: endpointB, contextWindow: 100_000, models: [targetId] },
+		];
+		let refresh: () => Promise<void> = async () => {};
+		let refreshed = false;
+		const { session, requests, reconfigure } = await setup(entries(targetA), {
+			settings: { "contextPromotion.enabled": true, "todo.reminders": false },
+			stream: (model, request) => (request === 1 ? contextOverflowStream(model) : undefined),
+			transformContext: async messages => {
+				if (!refreshed) {
+					refreshed = true;
+					await refresh();
+				}
+				return messages;
+			},
+		});
+		refresh = () => reconfigure(entries(targetB));
+
+		await session.prompt("hello");
+		await waitFor(() => session.model?.provider === targetB, "context promotion to the refreshed target");
+		await session.waitForIdle();
+
+		expect(requests[0]?.provider).toBe(provider);
+		expect(requests[0]?.contextPromotionTarget).toBe(`${targetB}/${targetId}`);
+		expect(session.model?.provider).toBe(targetB);
+	});
+
+	it("does not replace a live user model switch with the run model's refreshed row", async () => {
+		const otherProvider = "other";
+		let onTool: () => Promise<void> = async () => {};
+		const switchTool: AgentTool = {
+			name: "switch-and-refresh",
+			label: "Switch and refresh",
+			description: "Switches live state and refreshes the run model's catalog row",
+			parameters: z.object({}),
+			execute: async () => {
+				await onTool();
+				return { content: [{ type: "text" as const, text: "ok" }] };
+			},
+		};
+		const { session, registry, requests, reconfigure } = await setup(
+			[
+				{ id: provider, baseUrl: endpointA },
+				{ id: otherProvider, baseUrl: endpointB },
+			],
+			{
+				tools: [switchTool],
+				responses: [
+					{ content: [{ type: "toolCall", name: "switch-and-refresh", arguments: {} }] },
+					{ content: ["after"] },
+				],
+			},
+		);
+		const other = registry.find(otherProvider, modelId);
+		if (!other) throw new Error("Expected the other test model in the registry");
+		onTool = async () => {
+			session.agent.setModel(other);
+			await reconfigure([
+				{ id: provider, baseUrl: endpointA, contextWindow: 65_536 },
+				{ id: otherProvider, baseUrl: endpointB },
+			]);
+		};
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(requests).toHaveLength(2);
+		expect(requests[1]?.provider).toBe(provider);
+		expect(requests[1]?.contextWindow).toBe(65_536);
+		expect(session.model).toBe(other);
+	});
+
+	it("rebinds a metadata-only refresh for an openai-responses provider without discovery evidence", async () => {
+		const alt = "alt-responses";
+		const { session, registry, requests, reconfigure } = await setup(
+			[{ id: alt, baseUrl: endpointA, api: "openai-responses" }],
+			{ initialProvider: alt },
+		);
+		registry.hasCurrentModelEvidence = async () => false;
+		registry.refreshProvider = async () => {
+			throw new Error("discovery unavailable");
+		};
+		await reconfigure([{ id: alt, baseUrl: endpointA, api: "openai-responses", contextWindow: 65_536 }]);
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.contextWindow).toBe(65_536);
 	});
 
 	it("rebinds a row the registry issued even when a refresh replaced it before installation", async () => {

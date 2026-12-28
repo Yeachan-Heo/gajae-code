@@ -423,6 +423,95 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		expect(output).not.toContain("correct-horse-battery-staple");
 		expect(output).toContain("at main");
 	});
+
+	it("preserves diagnostics after apostrophe credential values and hides ambiguous quoted tails", () => {
+		const values = ["O'Brien", "users'", "'tis", "D'Angelo"];
+		const diagnostics = [
+			"Error: can't load usefulDiagnostic\n    at main (app.ts:2:3)",
+			"Error: usefulDiagnostic [x]\n    at main (app.ts:2:3)",
+		];
+		for (const value of values) {
+			for (const diagnostic of diagnostics) {
+				const output = sanitized(`password:\n  [\n    ${value}\n  ]\n${diagnostic}`);
+				expect(output).not.toContain(value);
+				expect(output).toContain(diagnostic);
+			}
+		}
+		const fake = sanitized("api_key:\n{\nO'Brien\n}\nNote: FAKECANARY'}");
+		expect(fake).not.toContain("O'Brien");
+		expect(fake).not.toContain("FAKECANARY");
+		expect(fake).toContain("«redacted»");
+		const closed = sanitized("api_key:\n{\nO'Brien\n}\nError: usefulDiagnostic");
+		expect(closed).not.toContain("O'Brien");
+		expect(closed).toContain("Error: usefulDiagnostic");
+	});
+
+	it("keeps masking a YAML password scalar after a closed apostrophe container", () => {
+		const output = sanitized("token: [O'Brien]\npassword: |\n  first' ]\n  opaque-password-secret-tail");
+		expect(output).not.toContain("opaque-password-secret-tail");
+		expect(output).not.toContain("first'");
+		expect(output).toContain("password: |");
+	});
+
+	it("recognizes serialized double-quoted and backtick elements during apostrophe lookahead", () => {
+		const inputs = [
+			`password: [\n  \\"safe\\",\n  O'Brien,\n  \\"users']secretValue\\",\n  tail']\nError: usefulDiagnostic\n    at main (app.ts:2:3)`,
+			`password: [\n  \\\`safe\\\`,\n  O'Brien,\n  \\\`users']secretValue\\\`,\n  tail']\nError: usefulDiagnostic\n    at main (app.ts:2:3)`,
+		];
+		for (const input of inputs) {
+			const output = sanitized(input);
+			expect(output).not.toContain("secretValue");
+			expect(output).not.toContain("tail");
+			expect(output).toContain("Error: usefulDiagnostic");
+			expect(output).toContain("at main (app.ts:2:3)");
+		}
+	});
+
+	it("masks through a paired apostrophe value after an earlier prose bracket", () => {
+		const input = "password:\n [\n O'Brien\n ] inside\nnote: hidden-sentinel-phrase']\nError: usefulDiagnostic";
+		const output = sanitized(input);
+		expect(output).not.toContain("hidden-sentinel-phrase");
+		expect(output).not.toContain("inside");
+		expect(output).toContain("Error: usefulDiagnostic");
+	});
+
+	it("does not skip plain-scalar quotes when pairing ambiguous apostrophes", () => {
+		const input = "password: [O'Brien\"]\nError: invalid value \"users']\n    at main (app.ts:2:3)";
+		const output = sanitized(input);
+		expect(output).toContain("Error: invalid value");
+		expect(output).toContain("at main (app.ts:2:3)");
+	});
+
+	it("masks fields in an unindented opening-brace credential container", () => {
+		const output = sanitized('password:\n{\nlabel: "secretValue"\n}\nError: diagnostic');
+		expect(output).not.toContain("secretValue");
+		expect(output).toContain("Error: diagnostic");
+	});
+
+	it("preserves diagnostics after a nested credential container with word-internal apostrophes", () => {
+		const output = sanitized(
+			"password:\n  [\n    O'Brien,\n    [users']\n  ]\nError: usefulDiagnostic\n    at main (app.ts:2:3)",
+		);
+		expect(output).not.toContain("O'Brien");
+		expect(output).not.toContain("users'");
+		expect(output).toContain("Error: usefulDiagnostic");
+		expect(output).toContain("at main (app.ts:2:3)");
+	});
+
+	it("masks YAML block-scalar and truncated elision credential tails", () => {
+		const blockScalar = sanitized("label: ['tis\npassword: |\n opaque-secret-tail\n]");
+		expect(blockScalar).not.toContain("opaque-secret-tail");
+		expect(blockScalar).toContain("password: |");
+		for (const input of [
+			"password:\n  ['tis hiddenSecret\n]\nleakedSecret'",
+			"password:\n [\n 'tis\n ]\nlabel: secretValue'",
+		]) {
+			const output = sanitized(input);
+			expect(output).not.toContain("hiddenSecret");
+			expect(output).not.toContain("leakedSecret");
+			expect(output).not.toContain("secretValue");
+		}
+	});
 });
 
 describe("fenceCrashText", () => {

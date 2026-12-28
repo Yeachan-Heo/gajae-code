@@ -6170,7 +6170,12 @@ async function streamAssistantResponse(
 	// transaction hands them a private copy of any reusable shell at delivery.
 	const canReuseProvisionalShells = !hasProvisionalConsumer;
 	const safeForReuseScope = canReuseProvisionalShells && (scope === undefined || isDetachedPrimitiveRecord(scope));
+	// Resolve credentials before preparing the context; credential lookup can yield to a
+	// catalog refresh.
+	const apiKeyResolution = config.getApiKey ? await config.getApiKey(config.model.provider) : undefined;
+	const resolvedKey = typeof apiKeyResolution === "string" ? apiKeyResolution : apiKeyResolution?.apiKey;
 	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
+	const sourceMessages = config.resolveProviderRequestModel ? context.messages.slice() : undefined;
 	let messages = context.messages;
 	// Revoke before invoking any caller-controlled transform so it cannot retain
 	// a live authenticated object and restore its role for a later custom stream.
@@ -6187,6 +6192,14 @@ async function streamAssistantResponse(
 	// failure (#4777 review follow-up).
 	expireProviderSafetyStopAuthority(messages);
 	if (messages !== context.messages) expireProviderSafetyStopAuthority(context.messages);
+
+	// Resolve any same-destination catalog refresh after the context transform so the row
+	// actually sent is validated against the exact transformed messages before message
+	// normalization, tool schemas, and append-only prefixes are prepared.
+	if (config.resolveProviderRequestModel) {
+		const preparedContext = messages === context.messages ? context : { ...context, messages };
+		config.model = config.resolveProviderRequestModel(config.model, preparedContext, sourceMessages);
+	}
 
 	// Convert to LLM-compatible messages (AgentMessage[] → Message[]) and normalize at the LLM boundary.
 	// Cache hits are keyed by provider-visible content hashes, never message object identity.
@@ -6229,11 +6242,6 @@ async function streamAssistantResponse(
 	}
 	const streamFunction = streamFn || streamSimple;
 
-	// Resolve API key (important for expiring tokens) — do this before resolving
-	// metadata so that the session-sticky credential recorded by getApiKey is
-	// visible to metadataResolver (e.g. for the correct account_uuid in metadata.user_id).
-	const apiKeyResolution = config.getApiKey ? await config.getApiKey(config.model.provider) : undefined;
-	const resolvedKey = typeof apiKeyResolution === "string" ? apiKeyResolution : apiKeyResolution?.apiKey;
 	// The stored row id only describes the resolved key; a static `config.apiKey`
 	// fallback is an external key and carries no attribution.
 	const resolvedApiKey = resolvedKey || config.apiKey;
