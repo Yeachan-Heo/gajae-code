@@ -470,6 +470,12 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		expect(output).toContain("Error: invalid value");
 		expect(output).toContain("at main (app.ts:2:3)");
 	});
+
+	it("masks fields in an unindented opening-brace credential container", () => {
+		const output = sanitized('password:\n{\nlabel: "secretValue"\n}\nError: diagnostic');
+		expect(output).not.toContain("secretValue");
+		expect(output).toContain("Error: diagnostic");
+	});
 });
 
 describe("fenceCrashText", () => {

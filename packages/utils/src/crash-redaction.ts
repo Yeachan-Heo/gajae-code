@@ -794,6 +794,7 @@ function positionOnCommentLine(text: string, position: number): boolean {
 function findQuotedContainerDataSpansIn(text: string): PrivateKeySpan[] {
 	const spans: PrivateKeySpan[] = [];
 	const lineScan = createLineEndScan();
+	const closerCache = new Map<string, number[]>();
 	ANY_CONTAINER_ASSIGNMENT.lastIndex = 0;
 	for (let match = ANY_CONTAINER_ASSIGNMENT.exec(text); match !== null; ) {
 		// A comment line is not YAML structure, so it cannot open a container that would
@@ -809,6 +810,11 @@ function findQuotedContainerDataSpansIn(text: string): PrivateKeySpan[] {
 			containerStart,
 			text.length - containerStart,
 			lineScan,
+			"current",
+			-1,
+			false,
+			-1,
+			closerCache,
 		).value;
 		let quote: string | undefined;
 		let quoteStart = -1;
@@ -1615,6 +1621,7 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 	// Each header owns its own quote interpretation. A prior quoted value can
 	// span another credential header, so do not skip that header during discovery.
 	const lineScan = createLineEndScan();
+	const closerCache = new Map<string, number[]>();
 	let remaining = 6 * text.length;
 	for (let header = 0; header < lines.length; header++) {
 		const line = lines[header].content;
@@ -1642,7 +1649,7 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 						continue;
 					}
 					if (isEmptyAssignment(continuationLine.trimEnd())) break;
-					const continuationMatch = continuationLine.match(/^([+-]?)([ \t]+|(?=\[))(.*)\r?$/);
+					const continuationMatch = continuationLine.match(/^([+-]?)([ \t]+|(?=[[{]))(.*)\r?$/);
 					if (continuationMatch) {
 						awaitingValue = false;
 						const [, diffPrefix, indent, content] = continuationMatch;
@@ -1659,6 +1666,7 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 						const openBracket = content.trimStart()[0];
 						if (openBracket === "[" || openBracket === "{") {
 							const closeBracket = openBracket === "[" ? "]" : "}";
+							const unindentedBrace = indent.length === 0 && openBracket === "{";
 							const start = current.start + continuationLine.indexOf(openBracket);
 							// Overlapping headers can be adversarial. Charge each scan against
 							// a linear work budget and mask the remaining lines on exhaustion.
@@ -1672,6 +1680,7 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 									lastApostrophe,
 									elisions,
 									lastCloser,
+									closerCache,
 								);
 								remaining = Math.max(0, remaining - result.scanned);
 								return result.value > start + result.scanned ? text.length + 1 : result.value;
@@ -1681,17 +1690,20 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 								lastApostrophe > start && quoted <= text.length ? Math.max(quoted, scan(true)) : quoted;
 							if (content.trim() !== openBracket) {
 								out.push({ start, end: current.end, label: "«redacted»" });
+							} else if (unindentedBrace) {
+								out.push({ start: current.start, end: current.end, label: "«redacted»" });
 							}
 							i++;
 							while (i < lines.length && lines[i].start < end) {
 								const row = lines[i++];
 								const prefix = /^[+-]?[ \t]*/.exec(row.content)?.[0] ?? "";
 								const closing = end <= row.end;
-								if (closing && row.content.slice(prefix.length).trim() === closeBracket) continue;
+								if (closing && row.content.slice(prefix.length).trim() === closeBracket && !unindentedBrace)
+									continue;
 								out.push({
 									start: row.start + prefix.length,
 									end: row.end,
-									label: closing ? "«redacted»" + closeBracket : "«redacted»",
+									label: closing && !unindentedBrace ? "«redacted»" + closeBracket : "«redacted»",
 								});
 							}
 							if (end > text.length) break;
@@ -2835,6 +2847,7 @@ function collectCredentialContainerSpans(
 ): void {
 	const budget = createContainerScanBudget(text.length, bounded);
 	const lineScan = createLineEndScan();
+	const closerCache = new Map<string, number[]>();
 	let maskedUntil = 0;
 	for (let match = assignment.exec(text); match !== null; match = assignment.exec(text)) {
 		const containerStart = assignment.lastIndex;
@@ -2852,6 +2865,10 @@ function collectCredentialContainerSpans(
 			suffixLength,
 			lineScan,
 			bounded ? "current" : "historical",
+			-1,
+			false,
+			-1,
+			closerCache,
 		);
 		budget.remaining -= scan.scanned;
 		const containerEnd = scan.value;
@@ -2973,6 +2990,7 @@ function findCredentialContainerEnd(
 	lastApostrophe = -1,
 	elisions = false,
 	lastCloser = -1,
+	standaloneCloserCache?: Map<string, number[]>,
 ): BoundedScan<number> {
 	const limit = Math.min(text.length, start + lookahead);
 	// An unterminated container always consumes at least its opening character so the
@@ -2999,15 +3017,15 @@ function findCredentialContainerEnd(
 	let quoteFallbackEnd = -1;
 	let quoteClosedAfterFallback = false;
 	let quoteCanFallback = false;
-	const standaloneCloserCache = new Map<string, number[]>();
+	const closerCache = standaloneCloserCache ?? new Map<string, number[]>();
 	const apostropheOpensAggressiveFoldedValue = (index: number, closingChar: string): boolean => {
 		const lineEnd = text.indexOf("\n", index);
 		const currentEnd = lineEnd < 0 || lineEnd > limit ? limit : lineEnd;
 		if (text.slice(index, currentEnd).includes(closingChar)) return true;
-		let starts = standaloneCloserCache.get(closingChar);
+		let starts = closerCache.get(closingChar);
 		if (starts === undefined) {
-			starts = standaloneCloserLineStarts(text, closingChar, limit);
-			standaloneCloserCache.set(closingChar, starts);
+			starts = standaloneCloserLineStarts(text, closingChar, text.length);
+			closerCache.set(closingChar, starts);
 		}
 		let low = 0;
 		let high = starts.length;
@@ -3016,7 +3034,15 @@ function findCredentialContainerEnd(
 			if (starts[middle] <= currentEnd) low = middle + 1;
 			else high = middle;
 		}
-		return starts.length - low >= 2;
+		const afterCurrent = low;
+		low = 0;
+		high = starts.length;
+		while (low < high) {
+			const middle = (low + high) >> 1;
+			if (starts[middle] < limit) low = middle + 1;
+			else high = middle;
+		}
+		return low - afterCurrent >= 2;
 	};
 	for (let index = start + 1; index < limit; index++) {
 		const character = text[index] ?? "";

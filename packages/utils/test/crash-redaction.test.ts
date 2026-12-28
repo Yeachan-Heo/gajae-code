@@ -557,6 +557,27 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(result.endsWith("  ]\nError: keep")).toBe(true);
 	});
 
+	it("keeps folded credential scope for unindented opening braces", () => {
+		const input = 'password:\n{\nlabel: "secretValue"\n}\nError: diagnostic';
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("secretValue");
+			expect(output).toContain("Error: diagnostic");
+		}
+		const preserved = redactCrashSecretsPreservingLines(input);
+		expect(preserved.split("\n")).toHaveLength(input.split("\n").length);
+	});
+
+	it("redacts repeated multiline credential containers without quadratic rescans", () => {
+		const input = "password: [\n 'hello',\n]\n".repeat(4000);
+		const startedAt = performance.now();
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("hello");
+		}
+		expect(performance.now() - startedAt).toBeLessThan(1_000);
+	});
+
 	it("continues the enclosing header after a nested header ends at a diagnostic", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			for (const prefix of ["", "-", "+"]) {
