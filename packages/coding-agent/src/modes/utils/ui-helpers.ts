@@ -1,4 +1,4 @@
-import type { AgentMessage } from "@gajae-code/agent-core";
+import type { AgentMessage, AgentTool } from "@gajae-code/agent-core";
 import type { AssistantMessage, Message } from "@gajae-code/ai/core";
 import { type Component, Loader, Spacer, Text, TruncatedText, type TUI } from "@gajae-code/tui";
 import { settings } from "../../config/settings";
@@ -475,7 +475,7 @@ export class UiHelpers {
 		const session = ctx.session as
 			| (typeof ctx.session & {
 					getAgentId?(): string | undefined;
-					getToolByName?(name: string): ReturnType<typeof ctx.session.getToolByName>;
+					getToolByName?(name: string): AgentTool | undefined;
 			  })
 			| undefined;
 		const keybindings = ctx.keybindings as typeof ctx.keybindings | undefined;

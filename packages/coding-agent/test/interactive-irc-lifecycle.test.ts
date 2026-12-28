@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 
 import { getIrcHistorySemanticProjection } from "@gajae-code/coding-agent/modes/components/irc-history";
+import { IRC_INLINE_RENDER_LIMITS } from "@gajae-code/coding-agent/modes/components/irc-observation";
 import { UserMessageSelectorComponent } from "@gajae-code/coding-agent/modes/components/user-message-selector";
 import { CommandController } from "@gajae-code/coding-agent/modes/controllers/command-controller";
 import { EventController } from "@gajae-code/coding-agent/modes/controllers/event-controller";
@@ -15,7 +16,7 @@ import { setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import { UiHelpers } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
 import * as titleGenerator from "@gajae-code/coding-agent/utils/title-generator";
-import { Container, Text } from "@gajae-code/tui";
+import { Container, Text, visibleWidth } from "@gajae-code/tui";
 import { loadTestTheme } from "./helpers/test-theme";
 
 async function dispatchAndSelectFork(ctx: InteractiveModeContext): Promise<void> {
@@ -131,7 +132,7 @@ beforeAll(async () => {
 });
 
 describe("bounded IRC inline projection", () => {
-	it("keeps near-budget bodies out of live and rebuilt transcript notices", () => {
+	it("bounds oversized bodies in live and rebuilt transcript rows", () => {
 		const chatContainer = new Container();
 		const helpers = new UiHelpers({ chatContainer } as InteractiveModeContext);
 		const message = {
@@ -142,19 +143,21 @@ describe("bounded IRC inline projection", () => {
 			text: "x".repeat(15 * 1_024 * 1_024),
 			timestamp: 1,
 		};
+		const assertBounded = (lines: string[]): void => {
+			expect(lines.length).toBeLessThanOrEqual(IRC_INLINE_RENDER_LIMITS.maxRows + 1);
+			expect(lines.every(line => visibleWidth(line) <= 80)).toBe(true);
+			const rendered = Bun.stripANSI(lines.join("\n"));
+			expect(rendered).toContain("[IRC] peer → you");
+			expect(rendered).toContain("… message elided …");
+		};
 		helpers.addLiveIrcObservationToChat(message, {
 			resolvedToggleKey: null,
 		});
-		const live = chatContainer.render(80);
-		expect(live.length).toBeLessThanOrEqual(3);
-		expect(Bun.stripANSI(live.join("\n"))).toContain("[IRC] peer → you");
-		expect(Bun.stripANSI(live.join("\n"))).not.toContain("x".repeat(80));
+		assertBounded(chatContainer.render(80));
 
 		chatContainer.clear();
 		helpers.addRebuiltIrcObservationToChat(message);
-		const rebuilt = chatContainer.render(80);
-		expect(rebuilt.length).toBeLessThanOrEqual(3);
-		expect(Bun.stripANSI(rebuilt.join("\n"))).not.toContain("x".repeat(80));
+		assertBounded(chatContainer.render(80));
 	});
 });
 

@@ -5,7 +5,7 @@ import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import { UiHelpers } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
 import type { SessionContext } from "@gajae-code/coding-agent/session/session-manager";
-import { Container } from "@gajae-code/tui";
+import { Container, visibleWidth } from "@gajae-code/tui";
 
 beforeAll(() => initTheme());
 afterEach(() => vi.useRealTimers());
@@ -206,6 +206,24 @@ describe("IRC rebuild projection", () => {
 			expect(Buffer.byteLength(rendered, "utf8")).toBeLessThan(70_000);
 			expect(rendered.split("\n").length).toBeLessThan(2_060);
 		}
+	});
+
+	it("wraps long IRC body lines before applying the inline row limit", () => {
+		const { helpers } = makeContext();
+		const longLine = `start-${"x".repeat(240)}-TAIL_MARKER`;
+		const components = helpers.addRebuiltIrcObservationToChat({
+			observationId: "wrapped",
+			kind: "incoming",
+			from: "peer",
+			to: "you",
+			text: longLine,
+			timestamp: 0,
+		});
+		const lines = components.flatMap(component => component.render(40));
+		const rendered = Bun.stripANSI(lines.join("\n"));
+		expect(rendered).toContain("TAIL_MARKER");
+		expect(rendered).not.toContain("… message elided …");
+		expect(lines.every(line => visibleWidth(line) <= 40)).toBe(true);
 	});
 
 	it("excludes off-branch notices while retaining same-branch runtime observations on rebuild", () => {

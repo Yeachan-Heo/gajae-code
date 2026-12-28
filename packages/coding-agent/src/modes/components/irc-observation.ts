@@ -1,4 +1,4 @@
-import { type Component, Text, truncateToWidth } from "@gajae-code/tui";
+import { type Component, replaceTabs, Text, truncateToWidth, wrapTextWithAnsi } from "@gajae-code/tui";
 import { theme } from "../theme/theme";
 import { formatIrcMessageBlock, type ParsedIrcMessage, projectIrcText } from "../utils/irc-message";
 
@@ -11,18 +11,29 @@ const IRC_INLINE_ELISION = "  … message elided …";
  * transcript used before Agent Hub moved bodies into its history tab.
  */
 class BoundedIrcTextComponent implements Component {
-	#text: string;
+	#lines: readonly string[];
 	#sourceTruncated: boolean;
 
-	constructor(text: string, sourceTruncated: boolean) {
-		this.#text = text;
+	constructor(lines: readonly string[], sourceTruncated: boolean) {
+		this.#lines = lines;
 		this.#sourceTruncated = sourceTruncated;
 	}
 
 	render(width: number): string[] {
-		const lines = this.#text.split("\n").map(line => truncateToWidth(line, width));
-		if (lines.length <= IRC_INLINE_BODY_MAX_RENDER_ROWS && !this.#sourceTruncated) return lines;
-		const visible = lines.slice(0, IRC_INLINE_BODY_MAX_RENDER_ROWS - 1);
+		const safeWidth = Math.max(1, width);
+		const rows: string[] = [];
+		let elided = this.#sourceTruncated;
+		outer: for (const line of this.#lines) {
+			for (const wrapped of wrapTextWithAnsi(replaceTabs(line), safeWidth)) {
+				if (rows.length >= IRC_INLINE_BODY_MAX_RENDER_ROWS) {
+					elided = true;
+					break outer;
+				}
+				rows.push(wrapped);
+			}
+		}
+		if (!elided) return rows;
+		const visible = rows.slice(0, IRC_INLINE_BODY_MAX_RENDER_ROWS - 1);
 		return [...visible, truncateToWidth(theme.fg("dim", IRC_INLINE_ELISION), width)];
 	}
 
@@ -36,7 +47,7 @@ export function buildIrcObservationComponents(message: ParsedIrcMessage, hint?: 
 	const components: Component[] = [new Text(header, 1, 0)];
 	if (block.bodyLines.length > 0) {
 		const body = new BoundedIrcTextComponent(
-			theme.fg("muted", `  ${block.bodyLines.join("\n  ")}`),
+			block.bodyLines.map(line => theme.fg("muted", `  ${line}`)),
 			projectedBody.truncated,
 		);
 		components.push(body);

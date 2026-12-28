@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as fsAsync from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { ImageProtocol, setTerminalImageProtocol, TERMINAL } from "@gajae-code/tui";
 import { Settings } from "../src/config/settings";
 import {
 	__sessionObserverProjectionCounters,
@@ -602,6 +603,75 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 		} finally {
 			__sessionObserverProjectionCounters.disable();
 			__transcriptViewerPerfCounters.disable();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("invalidates rich rows when an assistant component repaints after async image conversion", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "observer-rich-repaint-"));
+		const originalImageProtocol = TERMINAL.imageProtocol;
+		try {
+			const webpBase64 = Buffer.from(
+				await Bun.file(path.join(import.meta.dir, "../../../assets/tool-image-fixture.webp")).arrayBuffer(),
+			).toBase64();
+			setTerminalImageProtocol(ImageProtocol.Kitty);
+			const file = path.join(dir, "session.jsonl");
+			const records = [
+				assistantRecord("assistant-image", [
+					{ type: "text", text: "Attached image" },
+					{ type: "toolCall", id: "read-image", name: "read", arguments: { path: "fixture.webp" } },
+				]),
+				messageRecord("result-image", {
+					role: "toolResult",
+					toolCallId: "read-image",
+					toolName: "read",
+					content: [{ type: "image", data: webpBase64, mimeType: "image/webp" }],
+					isError: false,
+					timestamp: Date.now(),
+				}),
+			];
+			fs.writeFileSync(file, source("observed", `${records.join("\n")}\n`));
+
+			const repainted = Promise.withResolvers<"repainted">();
+			const timeout = Promise.withResolvers<"timeout">();
+			const timer = setTimeout(() => timeout.resolve("timeout"), 1_000);
+			timer.unref?.();
+			const overlay = new SessionObserverOverlayComponent(
+				registry({
+					id: "observed",
+					kind: "subagent",
+					label: "Observed",
+					status: "active",
+					sessionFile: file,
+					order: 1,
+					lastUpdate: 1,
+				}),
+				() => {},
+				["ctrl+s"],
+				{
+					requestRender: () => repainted.resolve("repainted"),
+					render: {
+						cwd: "/repo",
+						showImages: true,
+						ui: { requestRender: () => {}, requestLayoutRender: () => {} },
+					},
+				},
+			);
+			try {
+				const before = overlay.renderEmbedded(100, 1_000).lines.join("\n");
+				expect(Bun.stripANSI(before)).toContain("Attached image");
+				expect(Bun.stripANSI(before)).toContain("[Image: image/webp]");
+				expect(await Promise.race([repainted.promise, timeout.promise])).toBe("repainted");
+				const after = overlay.renderEmbedded(100, 1_000).lines.join("\n");
+				expect(after).toContain("\x1b_G");
+				expect(Bun.stripANSI(after)).not.toContain("[Image: image/webp]");
+				expect(Bun.stripANSI(after)).toContain("Attached image");
+			} finally {
+				clearTimeout(timer);
+				overlay.dispose();
+			}
+		} finally {
+			setTerminalImageProtocol(originalImageProtocol);
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	});

@@ -198,6 +198,8 @@ export interface TranscriptRenderHost {
 	hintSession?: ProviderSafetyStopHintSession;
 	terminal?: boolean;
 	getToolByName(name: string): AgentTool | undefined;
+	/** Route asynchronous component repaint requests to the entry that owns the component. */
+	requestEntryRender?(entryId: string | undefined): void;
 	getMessageRenderer?(customType: string): MessageRenderer | undefined;
 	populateHistory?(text: string): void;
 	userAnchorId?(message: Extract<Message, { role: "user" }>): string | undefined;
@@ -442,7 +444,10 @@ function createMessageComponents(
 				new AssistantMessageComponent(
 					message,
 					host.hideThinkingBlock,
-					() => host.ui.requestRender(),
+					() => {
+						if (host.requestEntryRender) host.requestEntryRender(entryId);
+						else host.ui.requestRender();
+					},
 					host.assistantAnchorId?.(message),
 					undefined,
 					host.hintSession,
@@ -525,6 +530,14 @@ export function buildTranscriptComponents(
 	options: TranscriptBuildOptions = {},
 ): TranscriptBuildResult {
 	const result: TranscriptBuildResult = { blocks: [], components: [] };
+	const entryRenderUi = (host: TranscriptRenderHost, entryId: string | undefined): TranscriptRenderUi => {
+		const getBudget = host.ui.getLiveTranscriptRowBudget;
+		return {
+			requestRender: () => host.requestEntryRender?.(entryId),
+			requestLayoutRender: () => host.requestEntryRender?.(entryId),
+			getLiveTranscriptRowBudget: getBudget ? () => getBudget.call(host.ui) : undefined,
+		};
+	};
 	const pendingTools = new Map<string, PendingTool>();
 	const readToolCallArgs = new Map<string, Record<string, unknown>>();
 	const readToolCallAssistantComponents = new Map<string, AssistantMessageComponent>();
@@ -544,9 +557,9 @@ export function buildTranscriptComponents(
 		return result.blocks.at(-1);
 	};
 
-	const processMessage = (message: AgentMessage, index: number): void => {
+	const processMessage = (message: AgentMessage, index: number, deferCompaction = true): void => {
 		const entryId = options.entryIds?.[index];
-		if (message.role === "compactionSummary") {
+		if (message.role === "compactionSummary" && deferCompaction) {
 			deferred.push({ message, index });
 			return;
 		}
@@ -654,7 +667,7 @@ export function buildTranscriptComponents(
 						editAllowFuzzy: host.editAllowFuzzy,
 					},
 					tool,
-					host.ui,
+					host.requestEntryRender ? entryRenderUi(host, entryId) : host.ui,
 					host.cwd,
 					content.id,
 				);
@@ -766,7 +779,7 @@ export function buildTranscriptComponents(
 		processMessage(messages[index]!, index);
 	}
 	for (const deferredMessage of deferred) {
-		processMessage(deferredMessage.message, deferredMessage.index);
+		processMessage(deferredMessage.message, deferredMessage.index, false);
 	}
 	for (const pending of pendingTools.values()) {
 		if (!pending.call || !pending.assistant) continue;

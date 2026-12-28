@@ -1067,6 +1067,17 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				.key,
 		);
 	}
+	#invalidateEntryRender(entryId: string | undefined): void {
+		if (this.#disposed) return;
+		const ids = entryId
+			? this.#richEntries
+					.filter(entry => entry.id === entryId || entry.id.startsWith(`${entryId}:`))
+					.map(entry => entry.id)
+			: [];
+		this.invalidateLayoutEntries(ids.length > 0 ? ids : this.#richEntries.map(entry => entry.id));
+		this.refresh(undefined, true);
+		this.#requestRender();
+	}
 	#clearRichEntries(): void {
 		for (const component of this.#richComponents) {
 			(component as Component & { dispose?: () => void }).dispose?.();
@@ -1158,6 +1169,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			observerShortcut: options.observerShortcut,
 			parentAgentId: options.parentAgentId,
 			terminal,
+			requestEntryRender: entryId => this.#invalidateEntryRender(entryId),
 			getToolByName: options.getToolByName ?? (() => undefined),
 			getMessageRenderer: options.getMessageRenderer,
 			settleToolCall: call => this.#settledToolCall(call, terminal),

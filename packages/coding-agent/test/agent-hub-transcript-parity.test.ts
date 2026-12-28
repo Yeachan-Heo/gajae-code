@@ -232,6 +232,37 @@ describe("Agent Hub main-transcript parity", () => {
 		}
 	});
 
+	test("renders persisted compaction summaries without deferring them again", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-compaction-"));
+		try {
+			const messages = [
+				{ role: "user", content: "before compaction", timestamp: 1 },
+				{
+					role: "compactionSummary",
+					summary: "Detailed summary that stays hidden while collapsed.",
+					shortSummary: "Compact summary marker",
+					tokensBefore: 1234,
+					timestamp: 2,
+				},
+				{ role: "user", content: "after compaction", timestamp: 3 },
+			] as unknown as AgentMessage[];
+			const file = path.join(dir, "session.jsonl");
+			writeSession(file, "compaction-session", messages);
+			const main = renderMain(messages, 100);
+			const plainMain = Bun.stripANSI(main.join("\n"));
+			expect(plainMain).toContain("before compaction");
+			expect(plainMain).toContain("after compaction");
+			expect(plainMain).toContain("Compacted from 1,234 tokens");
+			expect(plainMain).toContain("Compact summary marker");
+			expect(plainMain.match(/Compact summary marker/g)).toHaveLength(1);
+			const overlay = observerForSession(file);
+			expect(overlay.renderEmbedded(100, 1_000).lines).toEqual(main);
+			overlay.dispose();
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	test("settles an unresolved yield call when the Task is finished", () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-yield-"));
 		try {
