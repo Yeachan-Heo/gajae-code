@@ -270,13 +270,15 @@ describe("anchored conversation during normal CLI interaction", () => {
 		}
 	}
 
-	for (const split of ["adjacent", "separated"]) {
+	for (const split of ["adjacent", "separated", "separated with header growth"]) {
 		it(`consumes ${split} archived masks in physical order after repeated contractions`, async () => {
 			const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
 			const tui = new TUI(term, undefined, { widthSettleMs: 5 });
 			const chat = new Container();
 			const text = rows("row", 40);
 			let busy = 4;
+			let header: string[] = [];
+			tui.addChild({ render: () => header, invalidate() {} });
 			let revision = 1n;
 			const footer = {
 				render: () => [...Array(busy).fill("working"), "editor", `${CURSOR_MARKER}border`],
@@ -315,6 +317,7 @@ describe("anchored conversation during normal CLI interaction", () => {
 					expect(buffer().slice(0, -term.rows)).toEqual(["shell", ...text.slice(0, 34)]);
 				} else {
 					await resize(8);
+					if (split === "separated with header growth") header = ["welcome"];
 					await append(2);
 					busy = 2;
 					tui.requestRender();
