@@ -33,11 +33,10 @@ export async function withExternalEditor(
 	options: { useTty?: boolean; forceRender?: boolean; onError?: (error: unknown) => void },
 ): Promise<void> {
 	let tty: fs.FileHandle | undefined;
-	if (process.platform === "win32") {
-		// Let Bun finish delivering Ctrl-G before suspend() pauses inherited stdin,
-		// or resume() can stop receiving input.
-		await timers.setImmediate();
-	} else if (options.useTty) {
+	// Let the read that carried Ctrl-G finish first. Later keys in it still belong to the
+	// draft, and on Windows pausing stdin during delivery can stop input after resume().
+	await timers.setImmediate();
+	if (options.useTty && process.platform !== "win32") {
 		try {
 			tty = await fs.open("/dev/tty", "r+");
 		} catch {

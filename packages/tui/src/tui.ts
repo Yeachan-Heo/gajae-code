@@ -955,6 +955,24 @@ function safeRenderComponent(component: Component, width: number, where: string)
 	}
 }
 
+function renderFailureResult(component: Component, where: string, err: unknown): ViewportAnchorRender {
+	const lines = renderFailure(component, where, err);
+	const result: ViewportAnchorRender = { lines, anchors: lines.map(() => null) };
+	try {
+		const settlementHook = component.isTranscriptSettled;
+		if (settlementHook && settlementHook !== Container.prototype.isTranscriptSettled) {
+			result.alignTail = true;
+		}
+		if (settlementHook?.call(component) === false) {
+			// A failed live tail is a transient diagnostic until the component recovers.
+			result.preview = { start: 0, compact: lines, backed: false };
+		}
+	} catch {
+		return { lines, anchors: lines.map(() => null) };
+	}
+	return result;
+}
+
 function safeRenderComponentWithViewportAnchors(
 	component: Component,
 	width: number,
@@ -964,8 +982,7 @@ function safeRenderComponentWithViewportAnchors(
 		return renderComponentWithViewportAnchors(component, width);
 	} catch (err) {
 		viewportAnchorRenderFailureCount += 1;
-		const lines = renderFailure(component, where, err);
-		return { lines, anchors: lines.map(() => null) };
+		return renderFailureResult(component, where, err);
 	}
 }
 
@@ -979,8 +996,7 @@ function safeRenderComponentWithViewportAnchorSource(
 		return renderComponentWithViewportAnchorSource(component, width, source);
 	} catch (err) {
 		viewportAnchorRenderFailureCount += 1;
-		const lines = renderFailure(component, where, err);
-		return { lines, anchors: lines.map(() => null) };
+		return renderFailureResult(component, where, err);
 	}
 }
 
@@ -1540,6 +1556,7 @@ export class TUI extends Container {
 	#inFlightHostOffset: number | undefined;
 	#hostScrollUnavailable = false;
 	#hostScrollNeedsReset = false;
+	#hostRecoveryTarget: number | undefined;
 	#manualTranscriptLineCount = 0;
 	#manualSuffixLineCount = 0;
 	#manualFrontierSpacerLineCount = 0;
@@ -2203,7 +2220,10 @@ export class TUI extends Container {
 					continue;
 				}
 				// Zero is an explicit return to live and always wins.
-				if (this.#pendingHostOffset === 0) continue;
+				if (this.#pendingHostOffset === 0) {
+					if (actual === 0) this.#pendingHostOffset = undefined;
+					else continue;
+				}
 				if (this.#pendingHostOffset !== undefined && actual !== undefined) {
 					// Preserve a queued wheel delta, not a guessed absolute offset.
 					this.#moveHostHistory(Math.max(0, this.#pendingHostOffset + actual - offset));
@@ -2217,17 +2237,31 @@ export class TUI extends Container {
 				}
 				// A lost reply does not mean the host did not move. Restore its
 				// live viewport before handing the page back to the local pager.
-				this.#hostScrollNeedsReset = (await this.#sendHostOffset(0)) !== 0;
-				// The reset also satisfies a follow queued during recovery. Never
-				// send an unanchored wheel target after repeated lost replies.
-				const distance = this.#pendingHostOffset ?? offset;
+				// A queued absolute target was based on the optimistic request,
+				// so replay it locally at that row instead of sending it blind.
+				const localTarget = this.#pendingHostOffset ?? offset;
 				this.#pendingHostOffset = undefined;
+				this.#hostRecoveryTarget = localTarget;
+				this.#inFlightHostOffset = 0;
+				const resetResult = await this.#sendHostOffset(0);
+				this.#hostScrollNeedsReset = resetResult !== 0;
+				const queuedTarget = this.#pendingHostOffset;
+				this.#pendingHostOffset = undefined;
+				this.#hostRecoveryTarget = undefined;
 				this.#hostHistoryTop = undefined;
+				if (queuedTarget === 0) {
+					// A confirmed reset already satisfied the live request; otherwise
+					// keep it queued so the drain retries the return to live.
+					if (resetResult !== 0) this.#pendingHostOffset = 0;
+					continue;
+				}
 				this.#hostScrollUnavailable = true;
-				if (!this.#stopped && distance) this.#scrollLocalViewportBy(-distance);
+				const target = queuedTarget ?? localTarget;
+				if (!this.#stopped && target) this.#scrollLocalViewportBy(-target);
 			}
 		} finally {
 			this.#inFlightHostOffset = undefined;
+			this.#hostRecoveryTarget = undefined;
 			if (this.#hostScrollNeedsReset) {
 				// Replaying into the input gate would retry indefinitely while offline.
 				if (this.#stopped) this.#hostInput = [];
@@ -2254,8 +2288,9 @@ export class TUI extends Container {
 	#followHostHistory(): boolean {
 		const paged = this.#hostHistoryTop !== undefined;
 		if (paged && this.#inFlightHostOffset === 0) {
-			// Cancel a newer page without reissuing the outstanding return.
-			this.#pendingHostOffset = undefined;
+			// Cancel a newer page without reissuing the outstanding return, but keep
+			// a queued live request so a failed reset is retried.
+			this.#pendingHostOffset = 0;
 			this.#hostHistoryTop = undefined;
 		} else if (paged || (this.#hostScrollNeedsReset && this.#inFlightHostOffset === undefined)) {
 			this.#moveHostHistory(0);
@@ -2291,7 +2326,10 @@ export class TUI extends Container {
 			// streamed in the meantime. After acknowledgment the page stays put.
 			const frontier = this.#nativeScrollbackViewportTop;
 			const current =
-				this.#pendingHostOffset ?? this.#inFlightHostOffset ?? frontier - (this.#hostHistoryTop ?? frontier);
+				this.#pendingHostOffset ??
+				this.#hostRecoveryTarget ??
+				this.#inFlightHostOffset ??
+				frontier - (this.#hostHistoryTop ?? frontier);
 			const target = current - delta;
 			// A boundary rebase can leave the acknowledged host offset above the
 			// logical frontier. Keep relative movement outbound there and let the
@@ -3548,7 +3586,14 @@ export class TUI extends Container {
 
 	#stop(temporary: boolean): void {
 		this.#hostInput = [];
-		this.#followHostHistory();
+		const returningLive = this.#pendingHostOffset === 0 || this.#inFlightHostOffset === 0;
+		if (returningLive) {
+			// Keep a return-to-live intent behind an in-flight reset; the drain
+			// drops it when that reset acknowledges zero and retries it on failure.
+			this.#pendingHostOffset = 0;
+		} else if (this.#hostScrollNeedsReset || this.#hostHistoryTop !== undefined) {
+			this.#moveHostHistory(0);
+		}
 		this.#invalidatePreparations();
 		// Invalidate every raster-queue body captured under the running epoch
 		// before any teardown: nothing queued before stop may write after

@@ -78,6 +78,15 @@ export function createBoundedLineChunkConsumer(
 	};
 }
 
+export function preservesGlobalProfile(chain: Partial<ConfiguredModelChain>): boolean {
+	return (
+		chain.role === "default" &&
+		chain.origin === "model_selection" &&
+		chain.cleared !== true &&
+		chain.preserveGlobalProfile === true
+	);
+}
+
 export function normalizeConfiguredModelChainEntry(entry: unknown): ConfiguredModelChain | undefined {
 	if (!entry || typeof entry !== "object") return undefined;
 	const candidate = entry as Partial<ConfiguredModelChainEntry>;
@@ -99,11 +108,18 @@ export function normalizeConfiguredModelChainEntry(entry: unknown): ConfiguredMo
 		entries,
 		origin: typeof candidate.origin === "string" ? candidate.origin : "session",
 		...(typeof candidate.identity === "string" ? { identity: candidate.identity } : {}),
+		...(preservesGlobalProfile(candidate) ? { preserveGlobalProfile: true } : {}),
 		explicitHead: candidate.explicitHead === true,
 	};
 }
 
 export function hasStrictSessionSchema(entries: readonly FileEntry[]): boolean {
+	return inspectSessionSchema(entries) === "known";
+}
+
+/** Only display readers may opt in to traversing unknown nodes by their common fields. */
+export function inspectSessionSchema(entries: readonly FileEntry[]): "known" | "unknown" | false {
+	let unknown = false;
 	for (const entry of entries) {
 		const value = entry as unknown as Record<string, unknown>;
 		if (typeof value.type !== "string") return false;
@@ -133,9 +149,17 @@ export function hasStrictSessionSchema(entries: readonly FileEntry[]): boolean {
 				)
 					return false;
 				break;
-			case "configured_model_chain":
-				if (!normalizeConfiguredModelChainEntry(value)) return false;
+			case "configured_model_chain": {
+				const chain = normalizeConfiguredModelChainEntry(value);
+				if (!chain || value.preserveGlobalProfile !== chain.preserveGlobalProfile) return false;
+				if (
+					value.selectionThinkingLevel !== undefined &&
+					value.selectionThinkingLevel !== null &&
+					typeof value.selectionThinkingLevel !== "string"
+				)
+					return false;
 				break;
+			}
 			case "compaction":
 				if (
 					typeof value.summary !== "string" ||
@@ -210,8 +234,9 @@ export function hasStrictSessionSchema(entries: readonly FileEntry[]): boolean {
 				if (value.serviceTier !== null && typeof value.serviceTier !== "string") return false;
 				break;
 			default:
-				return false;
+				if (!value.type.trim()) return false;
+				unknown = true;
 		}
 	}
-	return true;
+	return unknown ? "unknown" : "known";
 }

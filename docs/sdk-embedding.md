@@ -369,6 +369,8 @@ Both previews require stable entry IDs: legacy version 1 and unversioned transcr
 
 `isEmbeddedAppendRefused(session)` reports a write refused because another writer changed the transcript before publication. `isEmbeddedWriteUncertain(session)` reports a write that may already have taken effect, including a latched write failure, a successful replacement followed by a conflicting read-back, or a disk-full append handed to storage. Disk-full uncertainty does not latch an error, so a later write can still retry, and it clears after a successful full rewrite repairs the transcript. Both predicates can be false even when further writes are blocked: relocation checks or serialization can fail before any transcript mutation. Do not automatically replay a write. Reopen and reconcile the transcript first. Neither predicate grants permission to write.
 
+Both readers reject unknown entry kinds by default. For a read-only display of a transcript from a newer writer, pass `{ unknownEntries: "topology" }` as the second argument to `readEmbeddedTranscriptTail` or the fourth to `readEmbeddedTranscriptHistory`. Unknown nodes retain their IDs and parent links but do not contribute messages. `unknownEntries: true` in the result signals an incomplete projection, even when the held and committed IDs match. This does not enable resume or writes. Malformed known entries remain subject to the same checks.
+
 ### In-memory
 
 ```ts
@@ -448,6 +450,81 @@ error rather than an inferred profile. If publication fails after an ownership
 commit, the durable winner is retained and the requesting session closes;
 reopen and inspect the committed state instead of retrying the old mutation.
 These are in-process controls, not additional transport mutation authority.
+
+For an SDK model selection (`model.select`) with `scope: "session"`, passing
+`preserveGlobalProfile: true` keeps the durable global profile ownership,
+`modelRoles`, `task.agentModelOverrides` and `defaultThinkingLevel` unchanged.
+It also leaves shared `Settings` and model-registry role bindings untouched, so
+sessions sharing those instances and sibling sessions keep their active profile
+and effective task roles. The selected model is still recorded as the session's
+resume default, canonical variant and `model_selection` default chain, marked as
+a preserved global-profile pick so a direct SDK reopen restores the selected
+model for that session; only the requesting session's live model changes. The
+selected model and explicit `preserveGlobalProfile: true` flag are written together in that
+`model_selection` chain entry before the resume-default `model_change`, so an
+interrupted append cannot separate the flag from the chain. An older selection's
+`identity` string alone never opts into preservation. If the SDK verifies
+that a failed bounded managed append was rolled back to the previous transcript,
+`model.select` rejects with `preference_failed`. An unverified rollback instead
+reports `recovery-required` with `unknown` durability.
+
+If an exact replacement of a plain transcript is confirmed published but a later
+sync or cleanup fails, the SDK closes the stale session and reports
+`committed-unapplied` with `session` durability and no global version. Reopen the
+transcript to inspect the selection rather than retrying the write. Publication
+does not guarantee that the directory entry survived a power loss.
+
+Starting a new session in that `AgentSession`,
+including after such a reopen, restores the configured global default profile,
+its effective default selection (including any configured proxy routing) and its
+roles; if profile default candidates cannot resolve, the configured profile
+chain is retained for later managed fallback while the Settings default model
+executes the first and subsequent requests. The runtime fallback places the
+Settings default after those candidates, does not persist it into the profile
+chain, and reconsiders candidates skipped as unavailable on later turns; a
+profile validation failure such as an unavailable required proxy does not fall
+back to the profile's raw selectors, including task routes installed by a sibling
+on shared Settings. Restoration keeps the selected entry's explicit thinking
+level and rechecks a Settings default changed during resolution before publishing.
+Candidates that failed an actual request
+remain governed by the managed fallback policy and are not retried by this
+reconsideration, so `retry.fallbackRevertPolicy: "never"` keeps the fallback
+model sticky; a resolution switch event is emitted only when the active model
+actually changes. If a concurrent global profile change occurs
+while that restore is in progress, ownership is verified before and after role
+preparation and again before the default model and chain are published. Roles
+restored by an in-flight restore are temporarily visible in shared `Settings`
+until that verification completes; a stale restore then rolls back the override
+paths it still owns and publishes neither its model nor its chain, and the
+current global default is re-resolved and used. Model role writes claim only the
+keys they set, so a reset still clears untouched profile roles. A rollback restores
+only overrides still owned by its own revision, preserving a sibling's
+same-valued or newer write, and releases the stale session-local profile cache
+without clearing shared overrides. If that global profile has not yet been
+activated in the process, the new-session boundary activates its runtime role
+bindings before restoring the default. If profile ownership keeps changing
+through the bounded restore retries, or no usable model can be resolved for the
+restore, `newSession()` rejects after adopting the successor identity; the
+successor does not record the predecessor's concrete model, keeps its pending
+restore state, and rejects requests with a busy error until a later
+`newSession()` call succeeds after ownership stabilizes and a usable model
+resolves. That retry restores the configured global default profile, chain, and
+`model_change`. The pending restore state belongs to that successor: a committed
+`switchSession()` to a different session file clears it and admits input for the
+restored target, while a cancelled or failed switch that leaves the pending
+successor active keeps it blocked.
+`preserveGlobalProfile` is rejected with `scope: "global"`, and omitting it keeps
+the existing behavior where a concrete session selection supersedes and
+materializes a durable profile.
+
+This guarantee covers the SDK selection and a direct SDK reopen
+(`createAgentSession` / `SessionManager.open`) that restores the persisted
+`model_selection` chain; in both cases `newSession()` restores the configured
+global default model and profile rather than the preserved pick. Root CLI startup
+and broker `session.resume` apply their startup profile policy after restoring a
+session; that startup profile application is a separate contract and may
+re-apply the global profile default model on resume, outside this session-local
+selection scope.
 
 ### Live session task-role selections
 
