@@ -276,6 +276,43 @@ describe.skipIf(process.platform !== "linux")("retained artifact namespace", () 
 		expect(resumed.reserve(2)).toBe(3);
 	});
 
+	it.serial("skips unrelated receipt recovery only for issued counter exchanges", async () => {
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		const namespace = openNamespace(parent, binding);
+		const control = path.resolve(binding.control.canonicalPath);
+		const receipt = path.join(control, ".gjc-replace-cleanup-unrelated");
+		await Bun.write(receipt, "peer", { mode: 0o600 });
+		const before = fs.statSync(receipt, { bigint: true });
+		const open = vi.spyOn(fs, "opendirSync");
+		const list = vi.spyOn(fs, "readdirSync");
+		const controlScans = () =>
+			[
+				...open.mock.calls.map(call => path.resolve(String(call[0]))),
+				...list.mock.calls.map(call => path.resolve(String(call[0]))),
+			].filter(target => target === control || target.startsWith(`${control}${path.sep}`));
+		expect(namespace.reserve(1)).toBe(0);
+		expect(controlScans()).toEqual([]);
+		expect(namespace.reserve(1)).toBe(1);
+		expect(controlScans()).toEqual([]);
+		expect(fs.statSync(receipt, { bigint: true }).ino).toBe(before.ino);
+		expect(await Bun.file(receipt).text()).toBe("peer");
+
+		const retained = parent.retainExistingSubtree("artifacts-v2/control", binding.control);
+		stores.push(retained);
+		expect(() => retained.publishNoReplaceSync("probe", Buffer.from("probe"))).toThrow(
+			"managed_replace_cleanup_receipt_invalid",
+		);
+		expect(controlScans()).toContain(control);
+		expect(await Bun.file(path.join(control, "probe")).exists()).toBe(false);
+		const current = retained.readExpectedBounded("next-id", 128);
+		if (!current) throw new Error("Missing reserved counter");
+		expect(() => retained.replaceExpected("next-id", current.bytes, current, "artifact-id-control")).toThrow(
+			"managed_replace_cleanup_receipt_invalid",
+		);
+		expect(namespace.reserve(1)).toBe(2);
+	});
+
 	it("refuses insecure permissions and a read-only parent without repair, then resumes normally", async () => {
 		const parent = openStore();
 		const binding = await createArtifactNamespace(parent);
