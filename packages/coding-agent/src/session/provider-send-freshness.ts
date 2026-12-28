@@ -102,10 +102,11 @@ export function currentCapturedModelRow(
  *
  * - `ignore`: descriptive or client-local metadata that does not decide where, how, or what a
  *   request sends. It may change without invalidating an already prepared request.
- * - `rebind`: request/context metadata that a new request should take from the current row
- *   (`contextWindow`, token budgets, reasoning/thinking, modalities, display-name heuristics).
- *   A prepared or in-flight request still refuses if it changes, but admission may rebind to the
- *   current row without proving endpoint discovery evidence because the destination is unchanged.
+ * - `rebind`: request/context or operational metadata that a new request should take from the
+ *   current row (`contextWindow`, token budgets, reasoning/thinking, modalities, display-name
+ *   heuristics, stream idle timeout, context promotion target). A prepared or in-flight request
+ *   still refuses if it changes, but admission may rebind to the current row without proving
+ *   endpoint discovery evidence because the destination is unchanged.
  * - `strict`: destination, authentication, API/wire format, headers, transport, request shaping,
  *   or compatibility. Admission keeps the full evidence/credential revalidation path.
  */
@@ -129,11 +130,11 @@ export const MODEL_FIELD_POLICIES = {
 	headers: "strict",
 	transport: "strict",
 	preferWebsockets: "strict",
-	contextPromotionTarget: "ignore",
+	contextPromotionTarget: "rebind",
 	wireModelId: "strict",
 	requestTransform: "strict",
 	cacheRetention: "strict",
-	streamIdleTimeoutMs: "ignore",
+	streamIdleTimeoutMs: "rebind",
 	priority: "ignore",
 	thinking: "rebind",
 	advertisedCapabilities: "ignore",

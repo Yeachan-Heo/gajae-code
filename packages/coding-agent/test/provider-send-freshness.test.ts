@@ -15,6 +15,7 @@ import {
 	resolveProviderSendCredential,
 	sameModelConfiguration,
 	sameModelDefinition,
+	sameModelDispatchConfiguration,
 } from "../src/session/provider-send-freshness";
 import { MODEL_UNAVAILABLE_RECOVERY_MESSAGE, ModelUnavailableError } from "../src/setup/model-onboarding-guidance";
 
@@ -83,7 +84,7 @@ describe("provider send freshness fence", () => {
 		}
 	});
 
-	test("accepts descriptive metadata changes but refuses request/context metadata at handoff", async () => {
+	test("accepts descriptive metadata changes but refuses operational or request/context metadata at handoff", async () => {
 		const { registry } = await setup();
 		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
 		const descriptive: typeof model = {
@@ -92,8 +93,6 @@ describe("provider send freshness fence", () => {
 			longContextPricing: { threshold: 100_000, cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4 } },
 			premiumMultiplier: 4,
 			priority: 77,
-			contextPromotionTarget: "other-model",
-			streamIdleTimeoutMs: 12_345,
 			advertisedCapabilities: true,
 		};
 		const descriptiveLookup = vi.spyOn(registry, "getCurrentModelRow").mockReturnValue(descriptive);
@@ -118,6 +117,8 @@ describe("provider send freshness fence", () => {
 			{ input: model.input.includes("image") ? ["text"] : ["text", "image"] },
 			{ output: model.output?.includes("image") ? ["text"] : ["image"] },
 			{ name: "Renamed Model" },
+			{ contextPromotionTarget: "other-model" },
+			{ streamIdleTimeoutMs: 12_345 },
 		];
 		for (const patch of localMetadataPatches) {
 			const changed = { ...model, ...patch } as typeof model;
@@ -125,6 +126,7 @@ describe("provider send freshness fence", () => {
 			try {
 				const freshness = createProviderSendFreshness(registry, model, undefined)!;
 				expect(sameModelConfiguration(registry, model, changed)).toBe(false);
+				expect(sameModelDispatchConfiguration(registry, model, changed)).toBe(true);
 				await expect(freshness(dispatch)).rejects.toBeInstanceOf(ModelUnavailableError);
 			} finally {
 				lookup.mockRestore();

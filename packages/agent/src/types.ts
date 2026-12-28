@@ -260,10 +260,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 */
 	beforeProviderRequest?: (model: Model) => (() => void) | undefined;
 	/**
-	 * Resolve the model used for the next provider request immediately before dispatch, after
-	 * credentials resolve and before {@link beforeProviderRequest}. Lets a session adopt current
-	 * request/context metadata for the same dispatch destination without swapping endpoints.
-	 * Receives the prepared context whose history and prompt messages this request will send.
+	 * Resolve the model used for the next provider request after credentials and context
+	 * transformation, before request normalization and {@link beforeProviderRequest}. Lets a session
+	 * adopt current request/context metadata for the same dispatch destination without swapping
+	 * endpoints. Receives the prepared context whose history and prompt messages this request will
+	 * send.
 	 */
 	resolveProviderRequestModel?: (model: Model, context: AgentContext) => Model;
 	/**

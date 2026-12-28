@@ -1115,7 +1115,7 @@ export class Agent {
 		this.#beforeModelRequest = fn;
 	}
 
-	/** Resolve the provider request model just before dispatch (after credentials resolve). */
+	/** Resolve the provider request model after credentials and context transformation. */
 	setProviderRequestModelResolver(fn: ((model: Model, context: AgentContext) => Model) | undefined): void {
 		this.#resolveProviderRequestModel = fn;
 	}

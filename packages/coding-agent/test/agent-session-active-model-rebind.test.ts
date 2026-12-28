@@ -87,6 +87,7 @@ interface ProviderEntry {
 	contextWindow?: number;
 	cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
 	streamIdleTimeoutMs?: number;
+	contextPromotionTarget?: string;
 }
 
 interface SetupOptions {
@@ -96,6 +97,7 @@ interface SetupOptions {
 	responses?: MockResponse[];
 	settings?: Record<string, unknown>;
 	tools?: AgentTool[];
+	transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 	skills?: AgentSessionConfig["skills"];
 	/** Replaces the scripted responses for the requests it answers; `undefined` falls back to them. */
 	stream?: (
@@ -147,6 +149,8 @@ function modelsText(entries: ProviderEntry[]): string {
 				);
 			if (entry.streamIdleTimeoutMs !== undefined)
 				lines.push(`        streamIdleTimeoutMs: ${entry.streamIdleTimeoutMs}`);
+			if (entry.contextPromotionTarget !== undefined)
+				lines.push(`        contextPromotionTarget: ${entry.contextPromotionTarget}`);
 		}
 	}
 	return `${lines.join("\n")}\n`;
@@ -317,6 +321,7 @@ describe("AgentSession active model rebind after a provider configuration change
 		});
 		const agent = new Agent({
 			initialState: { model: initial, systemPrompt: ["Test"], tools: options.tools ?? [], messages: [] },
+			...(options.transformContext ? { transformContext: options.transformContext } : {}),
 			streamFn: (model, context, streamOptions) => {
 				requests.push(model);
 				return (
@@ -2534,6 +2539,46 @@ describe("AgentSession active model rebind after a provider configuration change
 				});
 			});
 
+			it("fails closed when a smaller refreshed contextWindow does not fit the transformed context", async () => {
+				const a = endpoint();
+				const appendContext: ExtensionFactory = api => {
+					api.on("context", async event => ({
+						messages: [
+							...event.messages,
+							{ role: "user" as const, content: "x".repeat(100_000), timestamp: Date.now() },
+						],
+					}));
+				};
+				const { session, registry, modelsPath } = await sdkSetup(a.url, { extensions: [appendContext] });
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, { contextWindow: 20_000 }));
+				await registry.refresh("offline");
+				release.resolve();
+
+				await prompting;
+				expect(a.hits.count).toBe(0);
+				expect(session.model?.contextWindow).toBe(32_768);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage: unavailableMessage,
+				});
+			});
+
 			it("adopts a smaller refreshed contextWindow when the prepared prompt still fits", async () => {
 				const a = endpoint();
 				const { session, registry, modelsPath } = await sdkSetup(a.url, {
@@ -2886,6 +2931,64 @@ describe("AgentSession active model rebind after a provider configuration change
 		expect(requests[0]?.streamIdleTimeoutMs).toBe(9_000);
 		expect(session.model?.cost.input).toBe(10);
 		expect(session.model?.streamIdleTimeoutMs).toBe(9_000);
+	});
+
+	it("adopts streamIdleTimeoutMs refreshed during context transformation", async () => {
+		let refresh: () => Promise<void> = async () => {};
+		let refreshed = false;
+		const { session, requests, reconfigure } = await setup(
+			[{ id: provider, baseUrl: endpointA, streamIdleTimeoutMs: 1_000 }],
+			{
+				transformContext: async messages => {
+					if (!refreshed) {
+						refreshed = true;
+						await refresh();
+					}
+					return messages;
+				},
+			},
+		);
+		refresh = () => reconfigure([{ id: provider, baseUrl: endpointA, streamIdleTimeoutMs: 9_000 }]);
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.streamIdleTimeoutMs).toBe(9_000);
+		expect(session.model?.streamIdleTimeoutMs).toBe(9_000);
+	});
+
+	it("uses contextPromotionTarget refreshed during context transformation", async () => {
+		const targetA = "promotion-a";
+		const targetB = "promotion-b";
+		const targetId = "larger-model";
+		const entries = (target: string): ProviderEntry[] => [
+			{ id: provider, baseUrl: endpointA, contextPromotionTarget: `${target}/${targetId}` },
+			{ id: targetA, baseUrl: endpointB, contextWindow: 100_000, models: [targetId] },
+			{ id: targetB, baseUrl: endpointB, contextWindow: 100_000, models: [targetId] },
+		];
+		let refresh: () => Promise<void> = async () => {};
+		let refreshed = false;
+		const { session, requests, reconfigure } = await setup(entries(targetA), {
+			settings: { "contextPromotion.enabled": true, "todo.reminders": false },
+			stream: (model, request) => (request === 1 ? contextOverflowStream(model) : undefined),
+			transformContext: async messages => {
+				if (!refreshed) {
+					refreshed = true;
+					await refresh();
+				}
+				return messages;
+			},
+		});
+		refresh = () => reconfigure(entries(targetB));
+
+		await session.prompt("hello");
+		await waitFor(() => session.model?.provider === targetB, "context promotion to the refreshed target");
+		await session.waitForIdle();
+
+		expect(requests[0]?.provider).toBe(provider);
+		expect(requests[0]?.contextPromotionTarget).toBe(`${targetB}/${targetId}`);
+		expect(session.model?.provider).toBe(targetB);
 	});
 
 	it("does not replace a live user model switch with the run model's refreshed row", async () => {
