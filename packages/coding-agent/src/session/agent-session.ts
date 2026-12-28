@@ -12867,6 +12867,23 @@ export class AgentSession {
 										skip("queue_drained");
 										return;
 									}
+									// Refresh media before claiming the predecessor lease. Decoding can yield,
+									// so the final admission fence and queue snapshot must still follow it.
+									if (!startRefusal && this.agent.hasQueuedMessages()) {
+										const { steering, followUp } = this.agent.snapshotQueues();
+										for (const message of [...steering, ...followUp]) {
+											const refs = this.#queuedVideoSources.get(message);
+											if (!refs || message.role !== "user") continue;
+											const prepared = await this.#prepareVideoAttachments(
+												refs,
+												scheduledSignal,
+												message.videoReferences,
+											);
+											if (!canContinue()) return;
+											if (prepared) message.videoReferences = prepared;
+											else delete message.videoReferences;
+										}
+									}
 									// Final synchronous boundary before agent.continue* entry; no await
 									// intervenes between here and method entry. A same-turn continuation
 									// of a terminally aborted turn is denied here, while an independent
@@ -18022,9 +18039,12 @@ export class AgentSession {
 	async #prepareVideoAttachments(
 		refs: VideoReferenceContent[],
 		signal?: AbortSignal,
+		previous?: VideoReferenceContent[],
 	): Promise<VideoReferenceContent[] | undefined> {
 		if (!this.#canAttachVideo()) return undefined;
 		if (!modelSupportsCodexVideoFrames(this.model)) return refs;
+		// Only the Codex decoder produces a distinct array. Reuse its prepared frames.
+		if (previous && previous !== refs) return previous;
 		const fence = {
 			generation: this.#promptGeneration,
 			sessionId: this.sessionId,
@@ -23676,6 +23696,9 @@ export class AgentSession {
 		}
 	}
 
+	// A continuation may rebind the endpoint after queue admission. Keep the original
+	// references by message identity, never as a second serializable attachment.
+	readonly #queuedVideoSources = new WeakMap<AgentMessage, VideoReferenceContent[]>();
 	#videoSteerTail?: Promise<void>;
 
 	async #queueSteer(
@@ -23770,6 +23793,7 @@ export class AgentSession {
 			attribution: "user" as const,
 			timestamp: Date.now(),
 		};
+		if (options?.videoReferences) this.#queuedVideoSources.set(message, options.videoReferences);
 		if (options?.sdkRunToken !== undefined && options.sdkRunTokenForOwnRun)
 			this.#ownRunOnlySdkTokenMessages.add(message);
 		// Enqueue-time admission: the Agent only accepts a steer into a live,
@@ -24114,6 +24138,7 @@ export class AgentSession {
 			if (options?.videoReferences && message.role === "user") {
 				// Reserve FIFO order before yielding to ffmpeg. Never publish a half-prepared message.
 				const refs = await this.#prepareVideoAttachments(options.videoReferences, reservationSignal);
+				this.#queuedVideoSources.set(message, options.videoReferences);
 				if (refs) message.videoReferences = refs;
 			}
 			if (!options?.audioPrepared && options?.claimsGenuineUserIntent && message.role === "user") {

@@ -14,9 +14,15 @@ import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
 import * as audioUtils from "../src/utils/audio";
 
-for (const enableVideo of [true, false]) {
+for (const [enableVideo, queued] of [
+	[true, false],
+	[false, false],
+	[true, true],
+	[false, true],
+]) {
 	const direction = enableVideo ? "proxy to OpenAI" : "OpenAI to proxy";
-	test(`first direct Astra prompt rebinds video references and tool inventory from ${direction}`, async () => {
+	const delivery = queued ? "queued" : "direct";
+	test(`${delivery} Astra prompt rebinds video references and tool inventory from ${direction}`, async () => {
 		using tmp = TempDir.createSync("gjc-astra-rebind-");
 		const cwd = tmp.path();
 		const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
@@ -50,20 +56,52 @@ for (const enableVideo of [true, false]) {
 				enableLsp: false,
 			});
 			try {
-				const mock = createMockModel({ responses: [{ content: ["Done."] }] });
+				const mock = createMockModel({ responses: [{ content: ["Done."] }, { content: ["Done."] }] });
 				const requests: { active: Model; context: Context }[] = [];
 				session.agent.streamFn = (active, context, options) => {
 					requests.push({ active, context });
 					return mock.stream(active, context, options);
 				};
 				expect(session.getActiveToolNames().includes("video_read")).toBe(!enableVideo);
-				modelRegistry.registerProvider("openai", { baseUrl: target });
-				const videoId = "direct-astra-video";
-				await session.prompt("Inspect this clip", {
-					videoReferences: [
-						{ type: "video", videoId, mimeType: "video/mp4", sourcePath: path.join(cwd, "clip.mp4") },
-					],
-				});
+				const videoId = `${delivery}-astra-video`;
+				const clip = {
+					type: "video" as const,
+					videoId,
+					mimeType: "video/mp4",
+					sourcePath: path.join(cwd, "clip.mp4"),
+				};
+				if (queued) {
+					await session.prompt("Hello");
+					await session.waitForIdle();
+					requests.length = 0;
+					using continuation = spyOn(session.agent, "continueQueuedMessages");
+					const admissionHeld = Promise.withResolvers<void>();
+					const releaseAdmission = Promise.withResolvers<void>();
+					const heldPrompt = session.runWithPromptAdmissionForTests(async () => {
+						admissionHeld.resolve();
+						await releaseAdmission.promise;
+					});
+					await admissionHeld.promise;
+					try {
+						await session.prompt("Inspect this clip", {
+							streamingBehavior: "followUp",
+							videoReferences: [clip],
+						});
+						const batch = session.agent.snapshotFollowUp();
+						expect(batch).toHaveLength(1);
+						const [message] = batch;
+						expect(message.role === "user" && message.videoReferences).toEqual(enableVideo ? undefined : [clip]);
+						modelRegistry.registerProvider("openai", { baseUrl: target });
+					} finally {
+						releaseAdmission.resolve();
+						await heldPrompt;
+					}
+					await session.waitForIdle();
+					expect(continuation).toHaveBeenCalledTimes(1);
+				} else {
+					modelRegistry.registerProvider("openai", { baseUrl: target });
+					await session.prompt("Inspect this clip", { videoReferences: [clip] });
+				}
 				expect(requests).toHaveLength(1);
 				const { active, context } = requests[0];
 				expect(active).toMatchObject({ baseUrl: target, api: "openai-responses", id: model.id });
@@ -77,8 +115,14 @@ for (const enableVideo of [true, false]) {
 					"none",
 					active.baseUrl,
 				);
+				const last = context.messages.at(-1);
+				expect(last?.role).toBe("user");
+				expect(last?.role === "user" && last.videoReferences).toEqual(enableVideo ? [clip] : undefined);
+				const wire = JSON.stringify(params);
+				expect(wire).not.toContain("clip.mp4");
 				if (enableVideo) {
-					const body = JSON.parse(JSON.stringify(params));
+					expect(wire.match(/"type":"input_video_reference"/g)).toHaveLength(1);
+					const body = JSON.parse(wire);
 					expect(body.input.at(-1).content).toContainEqual({
 						type: "input_video_reference",
 						video_id: videoId,
@@ -86,9 +130,7 @@ for (const enableVideo of [true, false]) {
 					});
 					expect(body.tools).toContainEqual({ type: "video_read", execution: "client" });
 				} else {
-					expect(JSON.stringify(params)).not.toMatch(
-						/direct-astra-video|input_video_reference|"type":"video_read"/,
-					);
+					expect(wire).not.toMatch(/astra-video|input_video_reference|"type":"video_read"/);
 				}
 				const inventory = /<inventory>([\s\S]*?)<\/inventory>/.exec(context.systemPrompt?.join("\n") ?? "")?.[1];
 				expect(inventory).toMatch(/\bread\b/);
