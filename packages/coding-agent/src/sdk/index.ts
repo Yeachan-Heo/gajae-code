@@ -81,6 +81,7 @@ export * from "./composer-observation";
 export * from "./diagnostics/observe-broker";
 export * from "./diff-observation";
 export * from "./embedded-session";
+export * from "./embedding";
 export * from "./extension-interaction";
 export * as host from "./host";
 export type {
