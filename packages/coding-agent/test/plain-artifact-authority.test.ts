@@ -11,6 +11,8 @@ import { SessionManager } from "@gajae-code/coding-agent/session/session-manager
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { ReadTool } from "@gajae-code/coding-agent/tools/read";
 import { MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../src/sdk/session-readonly/inspection";
+import { bindArtifactRoot } from "../src/session/internal/artifact-reader";
+import { assertManagedDirectoryRoot } from "../src/session/internal/managed-session-storage";
 
 function toolSessionFor(sessionManager: SessionManager, cwd: string): ToolSession {
 	return {
@@ -501,6 +503,38 @@ describe("ReadTool plain artifact URL authority", () => {
 				expect(authorizedReads).toBeGreaterThanOrEqual(4);
 			} finally {
 				await owner.close();
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"normalizes signed Windows devices when binding explicit artifact roots",
+		() => {
+			const root = createPlainRoot("signed-windows-artifacts");
+			const platform = Object.getOwnPropertyDescriptor(process, "platform");
+			const rawLstat = fs.lstatSync.bind(fs);
+			try {
+				Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+				const lstat = spyOn(fs, "lstatSync").mockImplementation(((
+					target: fs.PathLike,
+					options?: fs.StatSyncOptions,
+				) => {
+					const stat = rawLstat(target, options) as fs.BigIntStats;
+					if (typeof stat.dev !== "bigint" || path.resolve(String(target)) !== path.resolve(root)) return stat;
+					return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
+						dev: -1n,
+					}) as fs.BigIntStats;
+				}) as typeof fs.lstatSync);
+				try {
+					const bound = bindArtifactRoot(root);
+					if (!bound) throw new Error("Missing explicit artifact root");
+					expect(bound.dev).toBe(0xffffffffn);
+					expect(() => assertManagedDirectoryRoot(bound)).not.toThrow();
+				} finally {
+					lstat.mockRestore();
+				}
+			} finally {
+				if (platform) Object.defineProperty(process, "platform", platform);
 			}
 		},
 	);

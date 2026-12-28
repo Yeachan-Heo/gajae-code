@@ -20560,7 +20560,7 @@ export class SessionManager {
 			sourceDescriptor = closed;
 			explicitAppendExpectation = {
 				...closed,
-				dev: canonicalFileId(sourceDescriptor.dev),
+				dev: canonicalDeviceId(sourceDescriptor.dev),
 				ino: canonicalFileId(sourceDescriptor.ino),
 				nlink: 1n,
 				sha256,
@@ -20785,7 +20785,7 @@ export class SessionManager {
 							const left = storage.statSync(this.#sessionFile);
 							attempted = !sameSessionStorageStat(stage.explicitAppendExpectation, {
 								...left,
-								dev: canonicalFileId(left.dev),
+								dev: canonicalDeviceId(left.dev),
 								ino: canonicalFileId(left.ino),
 							});
 							throw writeError;

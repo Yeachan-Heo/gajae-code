@@ -1,7 +1,11 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import { canonicalFileId, MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../../sdk/session-readonly/inspection";
+import {
+	canonicalDeviceId,
+	canonicalFileId,
+	MANAGED_ARTIFACT_MAX_FILE_BYTES,
+} from "../../sdk/session-readonly/inspection";
 import {
 	FileSessionReader,
 	SESSION_RANGE_READ_MAX_BYTES,
@@ -20,7 +24,7 @@ export function bindArtifactRoot(directory: string): ManagedDirectoryRoot | null
 	const stat = fs.lstatSync(canonicalPath, { bigint: true, throwIfNoEntry: false });
 	if (!stat) return null;
 	if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("unsafe_artifacts");
-	return { canonicalPath, dev: canonicalFileId(stat.dev), ino: canonicalFileId(stat.ino) };
+	return { canonicalPath, dev: canonicalDeviceId(stat.dev), ino: canonicalFileId(stat.ino) };
 }
 
 function sameGeneration(actual: SessionStorageStat, expected: SessionStorageStat): boolean {
