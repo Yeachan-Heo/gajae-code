@@ -2602,6 +2602,8 @@ export interface SessionTreeNode {
 
 export interface SessionContext {
 	messages: AgentMessage[];
+	/** A reserved restart seed was filtered from the projected messages. */
+	restartSeedOmitted?: true;
 	thinkingLevel?: string;
 	serviceTier?: ServiceTier;
 	/** Model roles: { default: "provider/modelId", small: "provider/modelId", ... } */
@@ -3608,7 +3610,7 @@ export function buildSessionContext(
 			restartSeedPolicy.agentDir,
 			sessionIdentityNamespace,
 			entries,
-			restartSeedPolicy.mask,
+			restartSeedPolicy.mask?.forkForPreview(),
 			() => undefined,
 		);
 		return verified;
@@ -3814,8 +3816,12 @@ function projectSessionContext(
 	// 3. Emit messages after compaction
 	const messages: AgentMessage[] = [];
 
+	let restartSeedOmitted = false;
 	const appendMessage = (entry: SessionEntry, keptAfterCompaction = false, preserveKeptThinking = false) => {
-		if (isUnprojectableRestartSeed(entry, resolveProjectableSeeds)) return;
+		if (isUnprojectableRestartSeed(entry, resolveProjectableSeeds)) {
+			restartSeedOmitted = true;
+			return;
+		}
 		if (entry.type === "message") {
 			const message =
 				keptAfterCompaction && !preserveKeptThinking ? markKeptTurnThinking(entry.message) : entry.message;
@@ -4159,6 +4165,7 @@ function projectSessionContext(
 
 	return assertSessionContextWithinBudget({
 		messages,
+		...(restartSeedOmitted ? { restartSeedOmitted: true as const } : {}),
 		thinkingLevel,
 		serviceTier,
 		models,

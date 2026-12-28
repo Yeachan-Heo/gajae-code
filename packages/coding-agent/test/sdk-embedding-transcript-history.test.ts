@@ -88,15 +88,41 @@ test("projects a seed-only restart under the trusted profile and current mask, n
 		(await readEmbeddedTranscriptHistory(file, undefined, { agentDir: profile, mask }))?.messages;
 	expect(await preview(agentDir)).toEqual([]);
 	await recordRestartSeedProvenance(agentDir, details, header.id, seed, content);
-	expect((await readEmbeddedTranscriptHistory(file))?.messages).toEqual([]);
+	expect(await readEmbeddedTranscriptHistory(file)).toMatchObject({ messages: [], restartSeedOmitted: true });
 	expect(await preview(directory)).toEqual([]);
 	expect(await preview(agentDir)).toMatchObject([{ role: "custom", customType: seed.customType, content }]);
 	const unrelated = new SecretObfuscator([{ type: "plain", content: "UnrelatedCanary8Q1" }]);
 	expect(await preview(agentDir, unrelated)).toMatchObject([{ content }]);
 	expect(await preview(agentDir, new SecretObfuscator([{ type: "plain", content }]))).toEqual([]);
 
-	const forged = { ...seed, content: "forged request" };
+	const anchored = new SecretObfuscator([{ type: "regex", content: `^${content}$` }]);
+	const prefixed = `prefix ${content}`;
+	expect(anchored.obfuscate(prefixed)).toBe(prefixed);
+	const rejected = await readEmbeddedTranscriptHistory(file, undefined, { agentDir, mask: anchored });
+	expect(rejected).toMatchObject({ messages: [], restartSeedOmitted: true });
+	expect(anchored.obfuscate(prefixed)).toBe(prefixed);
+
+	const learned = new SecretObfuscator([{ type: "regex", content: "^RequestCanary$" }]);
+	expect(await preview(agentDir, learned)).toMatchObject([{ content }]);
+	const placeholder = learned.obfuscate("RequestCanary");
+	expect(placeholder).not.toBe("RequestCanary");
+	expect(await preview(agentDir, learned)).toEqual([]);
+	expect(learned.deobfuscate(placeholder)).toBe("RequestCanary");
+
 	const next = { type: "message", id: "next", parentId: seed.id, timestamp: "0", message: user("continue") };
+	const sibling = { ...next, id: "other", parentId: null, message: user("independent") };
+	await Bun.write(file, `${[header, seed, sibling, next].map(row => JSON.stringify(row)).join("\n")}\n`);
+	const partial = await readEmbeddedTranscriptHistory(file);
+	expect(partial?.restartSeedOmitted).toBe(true);
+	expect(texts(partial!.messages)).toEqual(["continue"]);
+	const other = await readEmbeddedTranscriptHistory(file, { entryId: sibling.id, whenTail: next.id });
+	expect(other?.restartSeedOmitted).toBeUndefined();
+	expect(texts(other!.messages)).toEqual(["independent"]);
+	const complete = await readEmbeddedTranscriptHistory(file, undefined, { agentDir, mask: undefined });
+	expect(complete?.restartSeedOmitted).toBeUndefined();
+	expect(complete?.messages).toMatchObject([{ content }, user("continue")]);
+
+	const forged = { ...seed, content: "forged request" };
 	await Bun.write(file, `${[header, forged, next].map(row => JSON.stringify(row)).join("\n")}\n`);
 	expect(texts((await preview(agentDir))!)).toEqual(["continue"]);
 });

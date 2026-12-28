@@ -222,6 +222,8 @@ export interface EmbeddedTranscriptHistory {
 	tail: string | null;
 	/** The entry the messages lead to. */
 	leafId: string | null;
+	/** Present only when the selected conversation omitted a reserved restart seed, verified or not. */
+	restartSeedOmitted?: true;
 	/** That branch's conversation, excluding restart seeds not verified under the supplied policy. */
 	messages: AgentMessage[];
 }
@@ -388,12 +390,13 @@ function projectHistory(
 		if (remaining === 0 || parent === undefined) return undefined;
 		current = parent;
 	}
+	const context = buildSessionContext(sessionEntries, leafId, undefined, header.id, undefined, restartSeedPolicy);
 	return {
 		sessionId: header.id,
 		tail,
 		leafId,
-		messages: buildSessionContext(sessionEntries, leafId, undefined, header.id, undefined, restartSeedPolicy)
-			.messages,
+		messages: context.messages,
+		...(context.restartSeedOmitted ? { restartSeedOmitted: true as const } : {}),
 	};
 }
 
