@@ -660,6 +660,110 @@ for (const ordinary of ["mcp-notification", "async-result"] as const) {
 	}
 }
 
+test("ordinary idle batch is retained, retried once, then reported on local admission refusal", async () => {
+	const h = await awaitedJobSession();
+	const queue = h.session.yieldQueue;
+	let attempts = 0;
+	const reclaim = vi.spyOn(sessionClaimSetOf(h.session.sessionManager), "reclaimCurrent").mockImplementation(() => {
+		attempts++;
+		return Promise.reject(new Error("local admission refused"));
+	});
+	const unregister = queue.register<string>("ordinary-idle", {
+		build: entries => ({
+			role: "user",
+			content: [{ type: "text", text: entries.join(" ") }],
+			attribution: "agent",
+			timestamp: Date.now(),
+		}),
+	});
+	try {
+		queue.enqueue("ordinary-idle", "ORDINARY-ONLY");
+		await queue.flush("idle");
+		expect(attempts).toBe(2);
+		expect(queue.has()).toBe(false);
+		expect(h.mock.calls).toHaveLength(0);
+		expect(JSON.stringify(h.session.messages)).toContain("ORDINARY-ONLY");
+		expect(
+			h.events.filter(
+				event =>
+					event.type === "notice" &&
+					event.source === "session-ownership" &&
+					event.message.includes("automatic result admission failed twice"),
+			),
+		).toHaveLength(1);
+		await queue.flush("idle");
+		expect(attempts).toBe(2);
+	} finally {
+		reclaim.mockRestore();
+		unregister();
+		await h.dispose();
+	}
+}, 30_000);
+
+for (const withOrdinary of [false, true] as const) {
+	test(`${withOrdinary ? "mixed awaited and ordinary" : "awaited"} idle batch refused twice is reported once and never retried`, async () => {
+		const h = await awaitedJobSession();
+		const queue = h.session.yieldQueue;
+		let attempts = 0;
+		let hold = false;
+		const reclaim = vi.spyOn(sessionClaimSetOf(h.session.sessionManager), "reclaimCurrent").mockImplementation(() => {
+			if (!hold) return undefined;
+			attempts++;
+			return Promise.reject(new Error("local admission refused"));
+		});
+		const unregister = withOrdinary
+			? queue.register<string>("ordinary-mixed", {
+					build: entries => ({
+						role: "user",
+						content: [{ type: "text", text: entries.join(" ") }],
+						attribution: "agent",
+						timestamp: Date.now(),
+					}),
+				})
+			: () => {};
+		const enqueue = queue.enqueue.bind(queue);
+		const enqueueSpy = withOrdinary
+			? vi.spyOn(queue, "enqueue").mockImplementation((kind, entry) => {
+					if (kind === "async-result") enqueue("ordinary-mixed", "ORDINARY-MIXED");
+					return enqueue(kind, entry);
+				})
+			: undefined;
+		const reported = Promise.withResolvers<void>();
+		const unsubscribe = h.session.subscribe(event => {
+			if (event.type === "notice" && event.message.includes("automatic result admission failed twice"))
+				reported.resolve();
+		});
+		try {
+			await h.session.prompt("launch");
+			hold = true;
+			h.complete();
+			await Promise.race([
+				reported.promise,
+				Bun.sleep(10_000).then(() => {
+					throw new Error("permanent idle admission failure was not reported");
+				}),
+			]);
+			expect(attempts).toBe(2);
+			expect(queue.has()).toBe(false);
+			expect(h.mock.calls).toHaveLength(1);
+			const context = JSON.stringify(h.session.messages);
+			expect(context.match(/EXACT-ONCE-OUTCOME/g)).toHaveLength(1);
+			if (withOrdinary) expect(context.match(/ORDINARY-MIXED/g)).toHaveLength(1);
+			await Bun.sleep(50);
+			expect(attempts).toBe(2);
+			expect(queue.has()).toBe(false);
+		} finally {
+			hold = false;
+			h.finish();
+			unsubscribe();
+			enqueueSpy?.mockRestore();
+			unregister();
+			reclaim.mockRestore();
+			await h.dispose();
+		}
+	}, 30_000);
+}
+
 for (const route of ["prompt", "skill"] as const) {
 	test(`without hold opt-in a non-ACP ${route} still publishes the awaited pause`, async () => {
 		const h = await awaitedJobSession();
