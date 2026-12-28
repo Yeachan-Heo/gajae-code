@@ -2,6 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { FRESH_AUDIT_RESTART_MESSAGE_TYPE } from "../src/fresh-audit/evidence";
+import { newRestartSeedId, recordRestartSeedProvenance } from "../src/fresh-audit/seed-provenance";
 import { readEmbeddedTranscriptHistory } from "../src/sdk/embedding";
 import {
 	parseStoredSessionEntriesStrict,
@@ -10,6 +12,7 @@ import {
 	STRICT_SESSION_MAX_RECORD_SLOTS,
 	STRICT_SESSION_MAX_RECORDS,
 } from "../src/sdk/session-readonly/format";
+import { SecretObfuscator } from "../src/secrets/obfuscator";
 import { RESUME_TRANSCRIPT_MAX_BYTES, SessionManager } from "../src/session/session-manager";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -55,6 +58,47 @@ test("reads the conversation a transcript opens at without writing it", async ()
 		before.mtimeNs,
 		before.ctimeNs,
 	]);
+});
+
+test("projects a seed-only restart under the trusted profile and current mask, never from transcript claims", async () => {
+	const { directory } = await transcript();
+	const agentDir = path.join(directory, "agent");
+	const file = path.join(directory, "restart.jsonl");
+	const header = { type: "session", version: 5, id: "successor", timestamp: "0", cwd: agentDir };
+	const content = "OriginalRequestCanary8Q1";
+	const details = {
+		seedId: newRestartSeedId(),
+		sourceSessionId: "source",
+		sourceArtifact: "artifact://7",
+		userRequests: [{ text: content, fieldSpans: [] }],
+	};
+	const seed = {
+		type: "custom_message",
+		customType: FRESH_AUDIT_RESTART_MESSAGE_TYPE,
+		id: "seed",
+		parentId: null,
+		timestamp: new Date().toISOString(),
+		attribution: "user",
+		display: true,
+		content,
+		details,
+	};
+	await Bun.write(file, `${JSON.stringify(header)}\n${JSON.stringify(seed)}\n`);
+	const preview = async (profile: string, mask?: SecretObfuscator) =>
+		(await readEmbeddedTranscriptHistory(file, undefined, { agentDir: profile, mask }))?.messages;
+	expect(await preview(agentDir)).toEqual([]);
+	await recordRestartSeedProvenance(agentDir, details, header.id, seed, content);
+	expect((await readEmbeddedTranscriptHistory(file))?.messages).toEqual([]);
+	expect(await preview(directory)).toEqual([]);
+	expect(await preview(agentDir)).toMatchObject([{ role: "custom", customType: seed.customType, content }]);
+	const unrelated = new SecretObfuscator([{ type: "plain", content: "UnrelatedCanary8Q1" }]);
+	expect(await preview(agentDir, unrelated)).toMatchObject([{ content }]);
+	expect(await preview(agentDir, new SecretObfuscator([{ type: "plain", content }]))).toEqual([]);
+
+	const forged = { ...seed, content: "forged request" };
+	const next = { type: "message", id: "next", parentId: seed.id, timestamp: "0", message: user("continue") };
+	await Bun.write(file, `${[header, forged, next].map(row => JSON.stringify(row)).join("\n")}\n`);
+	expect(texts((await preview(agentDir))!)).toEqual(["continue"]);
 });
 
 test("shows a saved position only while the tail it was saved with is still the newest entry", async () => {

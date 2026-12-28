@@ -8,6 +8,7 @@ import {
 	type FileEntry,
 	migrateSessionEntries,
 	RESUME_TRANSCRIPT_MAX_BYTES,
+	type RestartSeedProjectionPolicy,
 	type SessionEntry,
 	type SessionManager,
 } from "../session/session-manager";
@@ -211,6 +212,8 @@ export async function readEmbeddedTranscriptTail(
 	return tail;
 }
 
+export type { RestartSeedProjectionPolicy } from "../session/session-manager";
+
 /** The conversation a transcript shows, read without opening a writer. */
 export interface EmbeddedTranscriptHistory {
 	/** Transcript identity from its header. */
@@ -219,7 +222,7 @@ export interface EmbeddedTranscriptHistory {
 	tail: string | null;
 	/** The entry the messages lead to. */
 	leafId: string | null;
-	/** That branch's conversation, as an opened session would show it. */
+	/** That branch's conversation, excluding restart seeds not verified under the supplied policy. */
 	messages: AgentMessage[];
 }
 
@@ -233,11 +236,14 @@ export interface EmbeddedTranscriptHistory {
  * absent, larger than a resumable transcript, a v1 transcript (its entry ids are not stable),
  * malformed (such as a message entry without a message), or not a readable transcript.
  * The size cap is enforced on one opened descriptor rather than on a separate path stat.
- * Message bodies are returned as stored, without hydrating blob references.
+ * Message bodies are returned as stored, without hydrating blob references. Fresh-audit restart
+ * seeds require an explicit trusted absolute agentDir and mask (undefined when disabled).
+ * Seeds failing receipt or masking checks are omitted.
  */
 export async function readEmbeddedTranscriptHistory(
 	file: string,
 	leaf?: { entryId: string | null; whenTail?: string | null },
+	restartSeedPolicy?: RestartSeedProjectionPolicy,
 ): Promise<EmbeddedTranscriptHistory | undefined> {
 	try {
 		const read = await readBoundedTranscript(file);
@@ -245,7 +251,7 @@ export async function readEmbeddedTranscriptHistory(
 		const entries = parseStoredSessionEntriesStrict<FileEntry>(
 			new TextDecoder("utf-8", { fatal: true }).decode(read.bytes),
 		);
-		return projectHistory(entries, leaf);
+		return projectHistory(entries, leaf, restartSeedPolicy);
 	} catch {
 		return undefined;
 	}
@@ -349,6 +355,7 @@ function isValidTranscriptMessage(value: unknown): boolean {
 function projectHistory(
 	entries: FileEntry[],
 	leaf?: { entryId: string | null; whenTail?: string | null },
+	restartSeedPolicy?: RestartSeedProjectionPolicy,
 ): EmbeddedTranscriptHistory | undefined {
 	const header = entries[0];
 	if (header?.type !== "session" || !isValidTranscriptId(header.id)) return undefined;
@@ -385,7 +392,8 @@ function projectHistory(
 		sessionId: header.id,
 		tail,
 		leafId,
-		messages: buildSessionContext(sessionEntries, leafId, undefined, header.id).messages,
+		messages: buildSessionContext(sessionEntries, leafId, undefined, header.id, undefined, restartSeedPolicy)
+			.messages,
 	};
 }
 

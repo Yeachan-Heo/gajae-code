@@ -3579,14 +3579,42 @@ function isUnprojectableRestartSeed(
 	return entry.type === "message" && isRestartSeedMessage(entry.message);
 }
 
+/** The host supplies both the trusted profile and its active masking policy, never the transcript. */
+export interface RestartSeedProjectionPolicy {
+	agentDir: string;
+	mask: SecretObfuscator | undefined;
+}
+
 export function buildSessionContext(
 	entries: SessionEntry[],
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
 	sessionIdentityNamespace = "legacy-session",
 	resolveClearRoot?: () => string | null,
+	restartSeedPolicy?: RestartSeedProjectionPolicy,
 ): SessionContext {
-	return projectSessionContext(entries, leafId, byId, sessionIdentityNamespace, resolveClearRoot);
+	if (
+		!restartSeedPolicy ||
+		!path.isAbsolute(restartSeedPolicy.agentDir) ||
+		!Object.hasOwn(restartSeedPolicy, "mask") ||
+		restartSeedPolicy.mask === null
+	) {
+		return projectSessionContext(entries, leafId, byId, sessionIdentityNamespace, resolveClearRoot);
+	}
+	let verified: Set<string> | undefined;
+	const resolveSeeds = () => {
+		// Verify once, only if the selected branch projects a seed. Never fetch missing image bytes.
+		verified ??= projectableRestartSeeds(
+			restartSeedPolicy.agentDir,
+			sessionIdentityNamespace,
+			entries,
+			restartSeedPolicy.mask,
+			() => undefined,
+		);
+		return verified;
+	};
+	// Build the index from the exact rows checked against receipts, not a separate caller-supplied map.
+	return projectSessionContext(entries, leafId, undefined, sessionIdentityNamespace, resolveClearRoot, resolveSeeds);
 }
 
 function projectSessionContext(
