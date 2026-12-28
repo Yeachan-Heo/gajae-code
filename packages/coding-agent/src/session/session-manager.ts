@@ -22771,8 +22771,7 @@ export class SessionManager {
 		};
 	}
 
-	#captureEvictedRead(handle: unknown) {
-		const token = this.#syncArtifactLifecycle();
+	#captureEvictedRead(handle: unknown, token = this.#syncArtifactLifecycle()) {
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
 		const validation = validateEvictedToolOutputHandle(handle);
@@ -22845,11 +22844,12 @@ export class SessionManager {
 		range?: { start?: number; endExclusive?: number },
 	): Promise<{ outcome: "saved" | "unavailable" | "failed"; text?: string; diagnostic?: string }> {
 		try {
-			const read = this.#captureEvictedRead(handle);
+			const token = this.#syncArtifactLifecycle();
 			const { start = 0, endExclusive = range ? Number.MAX_SAFE_INTEGER : 16 * 1024 * 1024 } = range ?? {};
 			if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(endExclusive) || start > endExclusive) {
 				return { outcome: "unavailable", diagnostic: "invalid artifact byte range" };
 			}
+			const read = this.#captureEvictedRead(handle, token);
 			const text = await this.#readVerifiedEvictedRange(read, { start, endExclusive });
 			read.check();
 			return { outcome: "saved", text };

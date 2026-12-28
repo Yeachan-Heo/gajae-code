@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ToolResultMessage } from "@gajae-code/ai/core";
@@ -354,6 +354,26 @@ describe("W4 artifact outcomes and version-skew gates", () => {
 			}
 		});
 	});
+	test("invalid inspection ranges do not initialize a managed artifact directory", async () => {
+		await withTempDir(async dir => {
+			const manager = SessionManager.create(dir, SessionManager.managedDestination(dir, dir));
+			try {
+				manager.appendMessage(toolResult("fixture"));
+				await manager.ensureOnDisk();
+				const root = manager.getArtifactsDir();
+				if (!root) throw new Error("missing artifact location");
+				await expect(stat(root)).rejects.toMatchObject({ code: "ENOENT" });
+				expect(await manager.inspectEvictedToolOutput(handle("0"), { start: -1 })).toEqual({
+					outcome: "unavailable",
+					diagnostic: "invalid artifact byte range",
+				});
+				await expect(stat(root)).rejects.toMatchObject({ code: "ENOENT" });
+			} finally {
+				await manager.close();
+			}
+		});
+	});
+
 	test("both restore paths snapshot a mutable handle before first I/O", async () => {
 		await withTempDir(async dir => {
 			const manager = SessionManager.create(process.cwd(), dir);
