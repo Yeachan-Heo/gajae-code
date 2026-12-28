@@ -81,6 +81,30 @@ function awaitPendingSavedModelCommit(pending: Promise<void>, signal: AbortSigna
 	});
 }
 
+/** Only a resolver-created alias may use non-exact resolution for a captured selection. */
+export function currentCapturedModelRow(
+	registry: ModelRegistry,
+	model: Model<Api>,
+	credentialSessionId: string | undefined,
+): Model<Api> | undefined {
+	const options = { allowMissingCredential: true };
+	const row =
+		registry.isResolverAliasModel?.(model) === true
+			? registry.getCurrentResolverAliasRow(model, credentialSessionId, options)
+			: registry.getCurrentModelRow(model.provider, model.id, credentialSessionId, options);
+	return row?.provider === model.provider && row.id === model.id ? row : undefined;
+}
+
+/** Ignore generated authorization and omitted top-level optional fields, not nested changes. */
+export function sameModelConfiguration(registry: ModelRegistry, left: Model<Api>, right: Model<Api>): boolean {
+	if (left === right) return true;
+	const definition = (entry: Model<Api>) => {
+		const fields = { ...entry, headers: registry.getRequestHeaders(entry, undefined) };
+		return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
+	};
+	return isDeepStrictEqual(definition(left), definition(right));
+}
+
 /**
  * Build the per-send freshness guard for a captured model handle. Catalog-owned rows must still
  * resolve to an equivalent row for the same provider/id after any pending saved-model commit
@@ -103,27 +127,13 @@ export function createProviderSendFreshness(
 	}
 
 	const currentConfigurationMatches = (): boolean => {
-		const row =
-			registry.isResolverAliasModel?.(model) === true
-				? registry.getCurrentResolverAliasRow(model, credentialSessionId, { allowMissingCredential: true })
-				: registry.getCurrentModelRow(model.provider, model.id, credentialSessionId, {
-						allowMissingCredential: true,
-					});
-		if (!row) return false;
-		if (row === model) return true;
-		// Cached rows can omit optional fields that a rebuilt catalog writes
-		// as undefined (e.g. isOAuth, longContextPricing). Compare the union
-		// of top-level fields by value, keeping nested definitions strict.
-		const definition = (entry: Model<Api>) => {
-			const fields = { ...entry, headers: registry.getRequestHeaders(entry, undefined) };
-			return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
-		};
-		return isDeepStrictEqual(definition(model), definition(row));
+		const row = currentCapturedModelRow(registry, model, credentialSessionId);
+		return !!row && sameModelConfiguration(registry, model, row);
 	};
 
 	const decide = (): Promise<void> | undefined => {
 		if (!options?.heldDispatchLease) {
-			const pending = registry.pendingSavedModelCommit();
+			const pending = registry.pendingSavedModelCommit(true);
 			if (pending) return pending;
 			if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) {
 				throw new ModelUnavailableError(model);
