@@ -2,6 +2,7 @@ import { describe, expect, it, spyOn } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Broker } from "../src/sdk/broker/broker";
+import { readBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { getBrokerIdentityKey } from "../src/sdk/broker/identity";
 import type { VerifiedParentHost } from "../src/sdk/broker/parent-capability";
 import type { IndexedSession } from "../src/sdk/broker/session-index";
@@ -25,7 +26,12 @@ function parentRow(): IndexedSession {
 	};
 }
 
-async function fixture(bindChild = true, initialCloseState: SpawnAuthorityV1["closeState"] = "active") {
+async function fixture(
+	bindChild = true,
+	initialCloseState: SpawnAuthorityV1["closeState"] = "active",
+	graceMs = 0,
+	options: { skipStart?: boolean; beforeStart?: (broker: Broker) => void } = {},
+) {
 	const agentDir = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-reaper-"));
 	const key = await getBrokerIdentityKey(agentDir);
 	const store = new SpawnAuthorityStore(agentDir, key);
@@ -78,7 +84,7 @@ async function fixture(bindChild = true, initialCloseState: SpawnAuthorityV1["cl
 	const closed: string[] = [];
 	const broker = new Broker({
 		agentDir,
-		masterOrphanGraceMs: 0,
+		masterOrphanGraceMs: graceMs,
 		spawnSubstrateProvider: {
 			launch: async () => {
 				throw new Error("The reaper must not launch a child");
@@ -97,7 +103,10 @@ async function fixture(bindChild = true, initialCloseState: SpawnAuthorityV1["cl
 	});
 	const rows: IndexedSession[] = [parentRow()];
 	const listed = spyOn(broker.index, "listSessionIdentities").mockImplementation(() => rows);
-	await broker.start();
+	// Enroll the live parent lease before startup so these live-broker reaper tests
+	// exercise an authority that the startup hard-restart fence would otherwise
+	// close immediately. Production startup has no connection yet and therefore
+	// always fences persisted parent-owned authorities.
 	const connection = broker.parentConnections.open(() => broker.parentConnections.close(connection));
 	const host: VerifiedParentHost = {
 		ownerSessionId: "parent-session",
@@ -116,6 +125,8 @@ async function fixture(bindChild = true, initialCloseState: SpawnAuthorityV1["cl
 	};
 	const lease = await broker.parentConnections.enroll(connection, enrollment, async () => host);
 	if (bindChild) broker.parentConnections.bindChild(connection, lease, authority.lifecycleIdentity);
+	options.beforeStart?.(broker);
+	if (!options.skipStart) await broker.start();
 	return {
 		broker,
 		connection,
@@ -126,6 +137,7 @@ async function fixture(bindChild = true, initialCloseState: SpawnAuthorityV1["cl
 		closed,
 		authority,
 		store,
+		agentDir,
 		async current() {
 			const reopened = new SpawnAuthorityStore(agentDir, key);
 			await reopened.open();
@@ -139,6 +151,47 @@ async function fixture(bindChild = true, initialCloseState: SpawnAuthorityV1["cl
 }
 
 describe("parent-owned spawn reaping", () => {
+	it("refuses startup publication when the orphan reaper cannot refresh the session index", async () => {
+		let refresh: ReturnType<typeof spyOn> | undefined;
+		const f = await fixture(false, "active", 120_000, {
+			skipStart: true,
+			beforeStart: broker => {
+				refresh = spyOn(broker.index, "refresh").mockRejectedValue(new Error("index lock unavailable"));
+			},
+		});
+		try {
+			await expect(f.broker.start()).rejects.toThrow(
+				"could not refresh the session index to fence orphaned spawn authorities before publication",
+			);
+			expect(f.broker.ownsDiscovery).toBe(false);
+			expect(f.broker.hasPublishedDiscovery).toBe(false);
+			expect(await readBrokerDiscovery(f.agentDir)).toBeNull();
+		} finally {
+			refresh?.mockRestore();
+			await f.dispose();
+		}
+	});
+
+	it("closes an accepted parent-owned child during hard-restart startup before any reaper pass", async () => {
+		const f = await fixture(false, "active", 120_000);
+		try {
+			expect(f.lease.signal.aborted).toBe(false);
+			expect(f.closed).toEqual(["4321:child-incarnation"]);
+			expect((await f.current())?.closeState).toBe("closed");
+		} finally {
+			await f.dispose();
+		}
+		const f2 = await fixture(true, "active", 120_000);
+		try {
+			// A pre-start live-bound enrollment models the steady-state owner path,
+			// not a hard restart: the startup pass retains it.
+			expect(f2.closed).toEqual([]);
+			expect((await f2.current())?.closeState).toBe("active");
+		} finally {
+			await f2.dispose();
+		}
+	});
+
 	it("a recovered durable child without its original connection is orphaned despite fresh enrollment", async () => {
 		const f = await fixture(false);
 		try {
@@ -146,6 +199,17 @@ describe("parent-owned spawn reaping", () => {
 			await f.broker.reapSpawnOrphansOnce();
 			await f.broker.reapSpawnOrphansOnce();
 			expect(f.closed).toEqual(["4321:child-incarnation"]);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("closes a parent-owned child immediately on lease loss without waiting the orphan grace", async () => {
+		const f = await fixture(false, "active", 120_000);
+		try {
+			await f.broker.reapSpawnOrphansOnce();
+			expect(f.closed).toEqual(["4321:child-incarnation"]);
+			expect((await f.current())?.closeState).toBe("closed");
 		} finally {
 			await f.dispose();
 		}

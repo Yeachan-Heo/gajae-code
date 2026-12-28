@@ -1,6 +1,34 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { SdkFrame } from "./host/types";
 
+/**
+ * Tools that can execute arbitrary processes/code or otherwise bypass the
+ * hosted child's row-scoped credential store and filesystem credential
+ * boundary. An ordinary hosted child has no verified sandbox, so these tools
+ * are never inherited.
+ */
+export const INHERITED_CONTEXT_DENIED_TOOLS: ReadonlySet<string> = new Set([
+	"bash",
+	"bisect",
+	"browser",
+	"computer",
+	"debug",
+	"eval",
+	"lsp",
+	"monitor",
+	"python",
+	"recipe",
+	"ssh",
+	"subagent",
+	"subsession",
+	"task",
+]);
+
+/** Remove tools a hosted child must never be authorized to execute. */
+export function filterInheritedContextTools(activeToolNames: readonly string[]): string[] {
+	return activeToolNames.filter(name => !INHERITED_CONTEXT_DENIED_TOOLS.has(name));
+}
+
 /** Credential-free, process-private snapshot; never part of a public spawn receipt. */
 export interface InheritedContext {
 	version: 1;
@@ -313,12 +341,15 @@ export class InheritedContextGate {
 		if (!this.installed) throw new Error("Inherited context must be installed before accepting a turn.");
 	}
 
-	assertTool(name: string, mcpServerIdentity?: string | null): void {
+	assertTool(name: string, mcpServerIdentity?: string | null, builtinProvenance = false): void {
 		this.assertTurn();
 		const context = this.#context!;
+		if (INHERITED_CONTEXT_DENIED_TOOLS.has(name)) {
+			throw new Error("Tool execution is prohibited by inherited parent restrictions.");
+		}
 		if (
 			!context.tools.includes(name) ||
-			((context.readOnly || context.plan) && !["read", "find", "search"].includes(name))
+			((context.readOnly || context.plan) && (!["read", "find", "search"].includes(name) || !builtinProvenance))
 		)
 			throw new Error("Tool execution is prohibited by inherited parent restrictions.");
 		const expectedMcpIdentity = Object.hasOwn(context.mcpTools, name) ? context.mcpTools[name] : undefined;
