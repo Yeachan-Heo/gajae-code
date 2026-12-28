@@ -31846,15 +31846,15 @@ export class AgentSession {
 			...DEFAULT_PRUNE_CONFIG,
 			minimumSavings: overThreshold ? 0 : DEFAULT_PRUNE_CONFIG.minimumSavings,
 		});
-		const published = new Map<string, ToolOutputPruneEvictionHandle>();
+		const published = new Map<string, { handle: ToolOutputPruneEvictionHandle; rollback: () => Promise<boolean> }>();
 		// Fail closed when tool-output eviction is planned but no artifact store can be
 		// established: do not report a successful prune that skipped durable eviction.
 		if (!artifactManager && plan.digests.length > 0) {
 			return { prunedCount: 0, tokensSaved: 0, committed: false, failure: "artifact_persistence" };
 		}
 		const removePublishedArtifacts = async (): Promise<void> => {
-			for (const handle of published.values()) {
-				const removed = await artifactManager?.removeNamedBestEffort(`${handle.artifactId}.evicted.log`);
+			for (const { handle, rollback } of published.values()) {
+				const removed = await rollback();
 				if (removed === false) {
 					logger.warn("Failed to remove unpublished tool-output eviction artifact", {
 						artifactId: handle.artifactId,
@@ -31877,7 +31877,7 @@ export class AgentSession {
 				const captured = extractToolOutputText(entry.message as ToolResultMessage);
 				const outcome = await artifactManager.publishExactText(captured.text, { toolType: "evicted" });
 				if (outcome.outcome === "saved") {
-					published.set(digest.entryId, outcome.handle as ToolOutputPruneEvictionHandle);
+					published.set(digest.entryId, outcome);
 				} else {
 					logger.info("Tool-output eviction artifact unavailable; retaining original output", {
 						entryId: digest.entryId,
@@ -31909,7 +31909,7 @@ export class AgentSession {
 		const estimatedToolEntries = [...published.keys()];
 		const estimatedToolSavings = estimatedToolEntries.reduce((total, entryId) => {
 			const proposal = plan.replacements.find(candidate => candidate.entryId === entryId);
-			const handle = published.get(entryId);
+			const handle = published.get(entryId)?.handle;
 			if (!proposal || !handle) return total;
 			const entry = branchEntries.find(candidate => candidate.type === "message" && candidate.id === entryId);
 			if (entry?.type !== "message" || entry.message.role !== "toolResult") return total;
@@ -31995,7 +31995,7 @@ export class AgentSession {
 			>();
 			for (const digest of committedPlan.digests) {
 				const proposal = committedPlan.replacements.find(candidate => candidate.entryId === digest.entryId);
-				const handle = published.get(digest.entryId);
+				const handle = published.get(digest.entryId)?.handle;
 				const entry = branchEntries.find(
 					candidate => candidate.type === "message" && candidate.id === digest.entryId,
 				);
@@ -32019,12 +32019,12 @@ export class AgentSession {
 			);
 			for (const outcome of commitOutcomes) {
 				if (outcome.outcome !== "committed") {
-					const handle = published.get(outcome.entryId);
-					if (handle) {
-						const removed = await artifactManager?.removeNamedBestEffort(`${handle.artifactId}.evicted.log`);
+					const publication = published.get(outcome.entryId);
+					if (publication) {
+						const removed = await publication.rollback();
 						if (removed === false)
 							logger.warn("Failed to remove rejected tool-output eviction artifact", {
-								artifactId: handle.artifactId,
+								artifactId: publication.handle.artifactId,
 							});
 					}
 					published.delete(outcome.entryId);
@@ -32038,7 +32038,7 @@ export class AgentSession {
 			const reminderResult = pruneSupersededMaintenanceReminders(branchEntries);
 			const toolTokensSaved = [...committedIds].reduce((total, entryId) => {
 				const proposal = plan.replacements.find(candidate => candidate.entryId === entryId);
-				const handle = published.get(entryId);
+				const handle = published.get(entryId)?.handle;
 				const entry = branchEntries.find(candidate => candidate.type === "message" && candidate.id === entryId);
 				if (!proposal || !handle || !entry || entry.type !== "message" || entry.message.role !== "toolResult")
 					return total;

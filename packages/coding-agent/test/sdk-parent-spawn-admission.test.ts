@@ -657,23 +657,19 @@ describe("connection-owned parent spawn admission", () => {
 		}
 	});
 
-	it("keeps an admitted post-send prompt reconciliation pending without replaying turn.prompt", async () => {
+	it("keeps an admitted prompt uncertain until acceptance and reconciles without replay", async () => {
 		const f = await fixture("supported", true);
 		const authority = new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd);
 		const originalRequest = f.router.request.bind(f.router);
-		let injected = false;
+		const correlation = { commandId: "router-command", turnId: "router-turn" };
+		let wireRef: string | undefined;
 		const request = spyOn(f.router, "request").mockImplementation(
 			async (...args: Parameters<SessionRouter["request"]>) => {
 				const response = await originalRequest(...args);
 				const frame = args[1] as { operation?: string; input?: { clientRef?: string } };
-				if (!injected && frame.operation === "turn.prompt") {
-					injected = true;
-					f.setRouterResult({
-						status: "admitted",
-						clientRef: frame.input?.clientRef,
-						commandId: "router-command",
-						turnId: "router-turn",
-					});
+				if (!wireRef && frame.operation === "turn.prompt") {
+					wireRef = frame.input?.clientRef;
+					f.setRouterResult({ status: "admitted", clientRef: wireRef, ...correlation });
 					throw new SdkClientError("uncertain_after_send", "lost admitted reply", { operation: "turn.prompt" });
 				}
 				return response;
@@ -681,15 +677,18 @@ describe("connection-owned parent spawn admission", () => {
 		);
 		try {
 			const child = await authority.spawn({ requestKey: "prompt-reconcile-admitted", prompt: "start" });
-			const before = f.seedAttempts.filter(frame => frame.operation === "turn.prompt").length;
-			await expect(child.prompt("continue", "next")).rejects.toMatchObject({
-				code: "uncertain_after_send",
-				message: "Prompt preflight is still pending; retry after it settles.",
-			});
 			const prompts = () => f.seedAttempts.filter(frame => frame.operation === "turn.prompt");
-			expect(prompts()).toHaveLength(before + 1);
+			const before = prompts().length;
+			await expect(child.prompt("continue", "next")).rejects.toMatchObject({ code: "uncertain_after_send" });
+			expect(wireRef).toBeDefined();
 			expect(request.mock.calls.some(call => (call[1] as { query?: string }).query === "turn.result")).toBe(true);
 			await expect(child.prompt("continue", "next")).rejects.toMatchObject({ code: "uncertain_after_send" });
+			expect(prompts()).toHaveLength(before + 1);
+			f.setRouterResult({ status: "accepted", clientRef: wireRef, ...correlation });
+			const turn = await child.prompt("continue", "next");
+			expect(turn).toMatchObject({ clientRef: "next", ...correlation });
+			expect(prompts()).toHaveLength(before + 1);
+			expect(await child.prompt("continue", "next")).toEqual(turn);
 			expect(prompts()).toHaveLength(before + 1);
 		} finally {
 			request.mockRestore();
