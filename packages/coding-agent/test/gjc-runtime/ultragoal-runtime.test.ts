@@ -2836,7 +2836,7 @@ describe("native GJC ultragoal runtime", () => {
 			tamperedAggregatePlan.goals[5].completionVerification.basis.requiredGoalSetHashBeforeCheckpoint = "f".repeat(
 				64,
 			);
-			await fs.writeFile(tamperedAggregateGoalsPath, `${JSON.stringify(tamperedAggregatePlan, null, 2)}\n`);
+			await Bun.write(tamperedAggregateGoalsPath, `${JSON.stringify(tamperedAggregatePlan, null, 2)}\n`);
 			const tamperedAggregateGate = recoveryGate("G005");
 			const tamperedAggregateValidation = await validateUltragoalQualityGateReadOnly({
 				cwd: tamperedAggregateRoot,
@@ -2876,7 +2876,7 @@ describe("native GJC ultragoal runtime", () => {
 			const staleGoalsPath = path.join(sessionUltragoalDir(staleRoot, TEST_SESSION_ID), "goals.json");
 			const stalePlan = JSON.parse(await Bun.file(staleGoalsPath).text());
 			stalePlan.goals[4].updatedAt = new Date(Date.now() + 1_000).toISOString();
-			await fs.writeFile(staleGoalsPath, `${JSON.stringify(stalePlan, null, 2)}\n`);
+			await Bun.write(staleGoalsPath, `${JSON.stringify(stalePlan, null, 2)}\n`);
 			await expect(
 				checkpointUltragoalGoal({
 					cwd: staleRoot,
@@ -2897,7 +2897,7 @@ describe("native GJC ultragoal runtime", () => {
 				status: "pending",
 				steering: { kind: "review_blocker", blockedGoalId: "G004" },
 			});
-			await fs.writeFile(multiplePlanPath, `${JSON.stringify(multiplePlan, null, 2)}\n`);
+			await Bun.write(multiplePlanPath, `${JSON.stringify(multiplePlan, null, 2)}\n`);
 			await expect(
 				checkpointUltragoalGoal({
 					cwd: multipleRoot,
