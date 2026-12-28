@@ -14163,6 +14163,8 @@ export class SessionManager {
 		let managedSourceStore: ManagedSessionDescendantStore | undefined;
 		let managedDestinationStore: ManagedSessionDescendantStore | undefined;
 		let rollbackManagedMove: (() => Promise<void>) | undefined;
+		let managedTranscript: ManagedFileSnapshot | null = null;
+		let managedPublishedTranscript: ManagedFileSnapshot | null = null;
 		let residentTransition: PreparedResidentStoreTransition | undefined;
 		const hadPersistedSession = this.#ensuredOnDisk;
 		try {
@@ -14188,9 +14190,7 @@ export class SessionManager {
 			const newSessionFile = nextSessionFile!;
 			const oldArtifactDir = oldSessionFile.slice(0, -6); // strip .jsonl
 			const newArtifactDir = newSessionFile.slice(0, -6);
-			let managedTranscript!: ReturnType<ManagedSessionDescendantStore["readExpected"]>;
 			let managedArtifacts: native.NativeDirectoryTreeSnapshot | undefined;
-			let managedPublishedTranscript!: ReturnType<ManagedSessionDescendantStore["readExpected"]>;
 			let managedPublishedArtifacts: native.NativeDirectoryTreeSnapshot | undefined;
 			hadSessionFile = managedMove ? false : this.#storage.existsSync(oldSessionFile);
 			let movedSessionFile = false;
@@ -14311,6 +14311,8 @@ export class SessionManager {
 						);
 						managedPublishedTranscript = managedDestinationStore.readExpected(path.basename(newSessionFile));
 						if (!managedPublishedTranscript) throw new Error("managed_transcript_publish_missing");
+						if (!managedPublishedTranscript.bytes.equals(managedTranscript.bytes))
+							throw new ManagedAppendIdentityMismatchError(path.basename(newSessionFile));
 						movedSessionFile = true;
 					}
 					try {
@@ -14490,7 +14492,9 @@ export class SessionManager {
 		// have no destination transcript yet, so adopting a strict expected identity here
 		// would invent identity for a nonexistent file; defer adoption until the first real
 		// publication (#writeEntriesAtomicallySync / #appendManagedRecordsSync) instead.
-		if (hadSessionFile) this.#adoptManagedPersistIdentity(this.#sessionFile);
+		// Keep the verified copy's identity across awaits rather than recapturing a peer's successor.
+		if (managedMove) this.#managedPersistExpectedIdentity = managedPublishedTranscript?.identity;
+		else if (hadSessionFile) this.#adoptManagedPersistIdentity(this.#sessionFile);
 		else this.#managedPersistExpectedIdentity = undefined;
 
 		// Copying the source bytes does not repair a failed append. Suspend the error only for
@@ -14519,22 +14523,35 @@ export class SessionManager {
 			residentTransition?.dispose();
 			await this.#closePersistWriter().catch(() => {});
 			this.#persistChain = Promise.resolve();
-			this.#persistFailure = sourceFailure;
-			this.#closeRetryOriginError = sourceRetryError;
-			this.#persistErrorReported = sourceErrorReported;
+			// Until rollback is proven, the destination is still active. Keep both handoffs and
+			// the first error, including when the source had no error of its own.
+			if (sourceFailure?.error) {
+				this.#persistFailure = {
+					error: sourceFailure.error,
+					handedOff: sourceFailure.handedOff || this.hasUncertainTranscriptWrite(),
+				};
+			} else if (sourceFailure?.handedOff) this.#noteUncertainTranscriptWrite();
 			if (rollbackManagedMove) {
-				// Even a completed destination rewrite cannot settle debt on the restored source.
-				this.#needsFullRewriteOnNextPersist ||= sourceRewriteDebt;
+				let restored: ManagedFileSnapshot | null;
 				try {
-					await rollbackManagedMove();
+					await rollbackManagedMove().catch(rollbackError => {
+						if (toError(rollbackError).message !== "cleanup_pending") throw rollbackError;
+					});
+					if (!managedSourceStore || !previousSessionFile) throw new Error("managed_move_authority_unavailable");
+					restored = managedSourceStore.readExpected(path.basename(previousSessionFile));
+					if (managedTranscript ? !restored?.bytes.equals(managedTranscript.bytes) : restored !== null)
+						throw new ManagedAppendIdentityMismatchError(path.basename(previousSessionFile));
 				} catch (rollbackError) {
-					if (toError(rollbackError).message !== "cleanup_pending") {
-						await this.#runMoveAbortListeners({ ...moveDetails, preserveRecoveryJournal: true });
-						throw new Error(`Failed to rollback managed move: ${toError(rollbackError).message}`, {
-							cause: toError(error),
-						});
-					}
+					await this.#runMoveAbortListeners({ ...moveDetails, preserveRecoveryJournal: true });
+					throw new Error(`Failed to rollback managed move: ${toError(rollbackError).message}`, {
+						cause: toError(error),
+					});
 				}
+				// Only the verified source can inherit its old rewrite obligation.
+				this.#persistFailure = sourceFailure;
+				this.#closeRetryOriginError = sourceRetryError;
+				this.#persistErrorReported = sourceErrorReported;
+				this.#needsFullRewriteOnNextPersist = sourceRewriteDebt;
 				this.#sessionFile = previousSessionFile;
 				this.cwd = previousCwd;
 				this.sessionDir = previousSessionDir;
@@ -14544,10 +14561,7 @@ export class SessionManager {
 					managedMove && managedSourceStore
 						? { directory: path.resolve(previousSessionDir), store: managedSourceStore }
 						: null;
-				// Same rationale as the forward path: only adopt strict identity when the source
-				// transcript actually existed (and was thus restorable) before the failed move.
-				if (hadSessionFile) this.#adoptManagedPersistIdentity(previousSessionFile);
-				else this.#managedPersistExpectedIdentity = undefined;
+				this.#managedPersistExpectedIdentity = restored?.identity;
 				if (previousSessionFile && previousPersistIdentity && this.#managedPersistExpectedIdentity) {
 					this.#managedRollbackIdentity = Object.freeze({
 						sessionId: this.#sessionId,

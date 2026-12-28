@@ -276,6 +276,83 @@ test.each([
 	await expect(sessionManager.close()).rejects.toBe(failure);
 });
 
+test("a failed second relocation rewrite never binds source repair debt to a peer transcript", async () => {
+	const { cwd, directory, destination } = await store();
+	const target = path.join(directory, "target");
+	await fs.mkdir(target);
+	const sessionManager = SessionManager.create(cwd, destination);
+	sessionManager.appendMessage(user("first"));
+	await sessionManager.ensureOnDisk();
+	await sessionManager.flush();
+	const source = sessionManager.getSessionFile()!;
+	const prototype = ManagedSessionDescendantStore.prototype;
+	const append = prototype.appendExpectedIdentitySync;
+	using _append = vi.spyOn(prototype, "appendExpectedIdentitySync").mockImplementationOnce(function (
+		this: ManagedSessionDescendantStore,
+		...args
+	) {
+		append.apply(this, args);
+		throw new ManagedCommittedMutationError(
+			"append",
+			new ManagedAppendNoSpaceError(captureManagedFileNoFollow(source).identity),
+		);
+	});
+	expect((await sessionManager.appendMessageDurably(user("second"))).kind).toBe("unknown");
+	expect(sessionManager.getLatchedPersistenceFailure()).toBeUndefined();
+	expect(isEmbeddedWriteUncertain({ sessionManager })).toBe(true);
+	const peer = `${await Bun.file(source).text()}{"type":"custom","id":"peer","parentId":null,"timestamp":"0","customType":"peer"}\n`;
+	const replace = prototype.replaceExpectedIdentitySync;
+	using replacements = vi
+		.spyOn(prototype, "replaceExpectedIdentitySync")
+		.mockImplementationOnce(replace)
+		.mockImplementationOnce(() => {
+			fsSync.appendFileSync(source, peer, { flag: "wx", mode: 0o600 });
+			throw new ManagedAppendIdentityMismatchError(path.basename(source));
+		});
+	await expect(sessionManager.moveTo(target)).rejects.toThrow("Failed to rollback managed move");
+	expect(sessionManager.getSessionFile()).not.toBe(source);
+	expect(isEmbeddedWriteUncertain({ sessionManager })).toBe(true);
+	await expect(sessionManager.flush()).rejects.toThrow("managed_append_identity_mismatch");
+	expect(await Bun.file(source).text()).toBe(peer);
+	expect(await sessionManager.closeStrict()).toMatchObject({ kind: "close_unknown" });
+	expect(replacements).toHaveBeenCalledTimes(2);
+	expect(await Bun.file(source).text()).toBe(peer);
+});
+
+test("a post-publication destination conflict stays uncertain when restoring a clean source fails", async () => {
+	const { cwd, directory, destination } = await store();
+	const target = path.join(directory, "target");
+	await fs.mkdir(target);
+	const sessionManager = SessionManager.create(cwd, destination);
+	sessionManager.appendMessage(user("first"));
+	await sessionManager.ensureOnDisk();
+	await sessionManager.flush();
+	const source = sessionManager.getSessionFile()!;
+	expect(isEmbeddedWriteUncertain({ sessionManager })).toBe(false);
+	const prototype = ManagedSessionDescendantStore.prototype;
+	const replace = prototype.replaceExpectedIdentitySync;
+	using publish = vi.spyOn(prototype, "publishNoReplace");
+	using replacements = vi.spyOn(prototype, "replaceExpectedIdentitySync").mockImplementationOnce(function (
+		this: ManagedSessionDescendantStore,
+		...args
+	) {
+		const terminal = replace.apply(this, args);
+		fsSync.appendFileSync(sessionManager.getSessionFile()!, '{"type":"custom","id":"foreign"}\n');
+		publish.mockRejectedValueOnce(new Error("restore failed"));
+		return terminal;
+	});
+	await expect(sessionManager.moveTo(target)).rejects.toThrow("Failed to rollback managed move: restore failed");
+	const retained = sessionManager.getSessionFile()!;
+	expect(retained).not.toBe(source);
+	expect(isEmbeddedWriteUncertain({ sessionManager })).toBe(true);
+	const failure = sessionManager.getLatchedPersistenceFailure();
+	expect(failure).toBeDefined();
+	await expect(sessionManager.flush()).rejects.toBe(failure);
+	expect(await sessionManager.closeStrict()).toMatchObject({ kind: "close_unknown", error: failure });
+	expect(replacements).toHaveBeenCalledTimes(1);
+	expect(await Bun.file(retained).text()).toContain('"id":"foreign"');
+});
+
 test("reports a disk-full managed append handed to storage as uncertain until a repaired rewrite succeeds", async () => {
 	const { cwd, destination } = await store();
 	const sessionManager = SessionManager.create(cwd, destination);
