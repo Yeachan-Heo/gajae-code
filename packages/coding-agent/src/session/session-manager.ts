@@ -20003,10 +20003,19 @@ export class SessionManager {
 						}
 						tempConsumed = true;
 					} else {
-						if (write) write.handedOff = true;
-						const replacement = this.#replaceSessionFileSync(tempPath, sessionFile);
-						if (replacement.kind === "restored_previous") throw replacement.error;
-						tempConsumed = true;
+						// Serialize ordinary publication, including recreation after ENOENT,
+						// with absent transcript cleanup. Repairs already hold this lock.
+						const publicationLock = repairLock
+							? undefined
+							: acquireTranscriptAppendLockSync(this.#storage, sessionFile);
+						try {
+							if (write) write.handedOff = true;
+							const replacement = this.#replaceSessionFileSync(tempPath, sessionFile);
+							if (replacement.kind === "restored_previous") throw replacement.error;
+							tempConsumed = true;
+						} finally {
+							publicationLock?.releaseSync();
+						}
 					}
 				}
 				const publishedStat = this.#bindPublishedPlainTranscript(sessionFile, repairedSha256);

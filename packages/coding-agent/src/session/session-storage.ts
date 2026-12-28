@@ -4119,7 +4119,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					"Artifact directory identity changed while snapshotting",
 				);
 			if (fs.lstatSync(sessionPath, { throwIfNoEntry: false })) return;
-			this.#removeDerivedSidecars(sessionPath);
+			this.#removeDerivedSidecars(sessionPath, parent);
 			if (!tree || fs.lstatSync(sessionPath, { throwIfNoEntry: false })) return;
 			const removal = removeDirectoryTreeExact(artifactsDir, tree, { dev: parent.dev, ino: parent.ino });
 			// POSIX may retain a scrubbed .removing directory after durable payload destruction.
@@ -4143,18 +4143,28 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		return path.join(path.dirname(sessionPath), sibling);
 	}
 	/** Remove `*.spill.*` derived files owned by one transcript pathname. */
-	#removeDerivedSidecars(sessionPath: string): void {
-		for (const candidate of this.listFilesSync(path.dirname(sessionPath), `${path.basename(sessionPath)}.spill.*`)) {
-			if (!candidate.startsWith(`${sessionPath}.spill.`) || !isDerivedSessionMemoryFile(candidate, sessionPath))
-				continue;
-			try {
-				this.unlinkSync(candidate);
-			} catch (error) {
-				if (isEnoent(error)) continue;
-				throw new SessionDeleteVerificationError("artifacts", "Derived session sidecar could not be removed", {
-					cause: toError(error),
-				});
-			}
+	#removeDerivedSidecars(sessionPath: string, parent: { dev: bigint; ino: bigint }): void {
+		const directory = path.dirname(sessionPath);
+		const prefix = `${path.basename(sessionPath)}.spill.`;
+		for (const name of fs.readdirSync(directory)) {
+			if (!name.startsWith(prefix)) continue;
+			const candidate = path.join(directory, name);
+			if (!isDerivedSessionMemoryFile(candidate, sessionPath)) continue;
+			const identity = captureRegularFileIdentity(candidate);
+			if (!identity) continue;
+			if (fs.lstatSync(sessionPath, { throwIfNoEntry: false })) return;
+			const removed = nativeExactUnlink(candidate, {
+				dev: identity.dev,
+				ino: identity.ino,
+				nlink: identity.nlink,
+				size: BigInt(identity.size),
+				mtimeNs: identity.mtimeNs,
+				sha256: identity.sha256,
+				parentDev: parent.dev,
+				parentIno: parent.ino,
+				quarantineName: `.gjc-delete-spill-${randomUUID()}`,
+			});
+			if (!transcriptDeletionTerminal(removed)) throw derivedSpillFailure(removed);
 		}
 	}
 	/**
@@ -4206,21 +4216,20 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				digest !== expectedIdentity.sha256)
 		)
 			throw new SessionDeleteVerificationError("identity", "Fork transcript changed before cleanup");
-		// The snapshot-absent branch above must stay outside this lock so deleteSessionArtifacts
-		// can acquire the same canonical path lock without nesting.
+		// Capture before taking the synchronous lock; validate both identities again under it.
+		const authorization = await this.captureSessionDerivedArtifacts(sessionPath, {
+			dev: snapshot.stat.dev,
+			ino: snapshot.stat.ino,
+			nlink: snapshot.stat.nlink,
+			size: snapshot.stat.size,
+			mtimeNs: snapshot.stat.mtimeNs,
+			sha256: digest,
+		});
 		const pathLock = acquireTranscriptAppendLockSync(this, sessionPath);
 		if (!pathLock) throw new SessionDeleteVerificationError("artifacts", "Exact deletion lock is unavailable");
 		try {
 			const parentIdentity = this.#directoryIdentity(path.dirname(sessionPath));
 			this.#assertPathMatchesSnapshot(sessionPath, snapshot);
-			const authorization = await this.captureSessionDerivedArtifacts(sessionPath, {
-				dev: snapshot.stat.dev,
-				ino: snapshot.stat.ino,
-				nlink: snapshot.stat.nlink,
-				size: snapshot.stat.size,
-				mtimeNs: snapshot.stat.mtimeNs,
-				sha256: digest,
-			});
 			if (
 				authorization.parentIdentity.dev !== parentIdentity.dev ||
 				authorization.parentIdentity.ino !== parentIdentity.ino
@@ -4250,11 +4259,11 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 						`Exact artifact removal rejected: ${removal.code}`,
 					);
 			}
-			const derived = await this.deleteSessionDerivedArtifacts(sessionPath, authorization);
-			if (derived.kind !== "cleaned") throw derived.error;
 		} finally {
 			pathLock.releaseSync();
 		}
+		const derived = await this.deleteSessionDerivedArtifacts(sessionPath, authorization);
+		if (derived.kind !== "cleaned") throw derived.error;
 	}
 	/**
 	 * Verified hard delete bound to exact identity evidence. Artifact directory first,

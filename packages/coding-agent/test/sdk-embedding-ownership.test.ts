@@ -295,8 +295,7 @@ test("explicit exact deletion cleans only spills captured before unlinking the t
 	const locks: string[] = [];
 	const lockTracking = spyPathLocks(locks);
 	const originalCapture = FileSessionStorage.prototype.captureSessionDerivedArtifacts;
-	let captured = false;
-	let capturedUnderLock = false;
+	let activeAtCapture: number | undefined;
 	const captureSpy = vi
 		.spyOn(FileSessionStorage.prototype, "captureSessionDerivedArtifacts")
 		.mockImplementation(async function (
@@ -306,8 +305,7 @@ test("explicit exact deletion cleans only spills captured before unlinking the t
 		) {
 			const authorization = await originalCapture.call(this, transcriptPath, expectedIdentity);
 			if (transcriptPath === file) {
-				captured = true;
-				capturedUnderLock = lockTracking.active() === 1;
+				activeAtCapture = lockTracking.active();
 				// A concurrent writer publishes a fresh spill generation after capture.
 				await fs.writeFile(successor, "successor sidecar");
 			}
@@ -319,8 +317,9 @@ test("explicit exact deletion cleans only spills captured before unlinking the t
 		captureSpy.mockRestore();
 		lockTracking.spy.mockRestore();
 	}
-	expect(captured).toBe(true);
-	expect(capturedUnderLock).toBe(true);
+	// Asynchronous capture cannot suspend a synchronous path-lock holder.
+	expect(activeAtCapture).toBe(0);
+	expect(lockTracking.active()).toBe(0);
 	expect(locks).toHaveLength(1);
 	expect(locks[0]).toMatch(/gjc-[a-f0-9]{64}\.append-lock$/);
 	expect(existsSync(file)).toBe(false);
@@ -376,6 +375,45 @@ test("absent-path artifact cleanup and managed fresh publication serialize on th
 		expect(locks.slice(1)).toContain(locks[0]);
 	} finally {
 		spy.mockRestore();
+	}
+});
+
+test("an explicit writer publishes under the cleanup lock and bracketed names are literal", async () => {
+	const { cwd } = await transcript();
+	const file = path.join(cwd, "chat[1].jsonl");
+	const spill = `${file}.spill.capture-abandoned`;
+	const unrelated = path.join(cwd, "chat1.jsonl.spill.capture-abandoned");
+	await Bun.write(spill, "stale");
+	await Bun.write(unrelated, "unrelated");
+	const locks: string[] = [];
+	const tracking = spyPathLocks(locks);
+	const storage = new FileSessionStorage();
+	const rename = storage.renameSync.bind(storage);
+	let publishing = false;
+	using _rename = vi.spyOn(storage, "renameSync").mockImplementation((from, to) => {
+		if (to === file) publishing = tracking.active() === 1 && locks.at(-1) === locks[0];
+		return rename(from, to);
+	});
+	try {
+		await storage.deleteSessionArtifacts(file);
+		expect(await exists(spill)).toBe(false);
+		expect(await Bun.file(unrelated).text()).toBe("unrelated");
+		const reopened = await SessionManager.open(
+			file,
+			cwd,
+			storage,
+			"copy-retain",
+			"off",
+			{ surface: "app" },
+			"none",
+			cwd,
+		);
+		cleanups.push(() => reopened.close());
+		await reopened.ensureOnDisk();
+		await reopened.flush();
+		expect(publishing).toBe(true);
+	} finally {
+		tracking.spy.mockRestore();
 	}
 });
 
