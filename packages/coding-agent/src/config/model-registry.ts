@@ -3191,6 +3191,7 @@ export class ModelRegistry {
 					this.#afterSavedModelRestores(() => {
 						void this.#enqueueCatalogMutation(() => {
 							if (this.#disposed) return;
+							this.#catalogRefreshGeneration++;
 							this.#reloadStaticModels();
 							this.#modelBindingsApplier.apply();
 							this.#notifyCatalogChanged();
