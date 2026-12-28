@@ -40,7 +40,11 @@ import {
 	type TurnRegistrationKey,
 	unregisterTerminalScope,
 } from "../src/session/terminal-abort";
-import { MODEL_UNAVAILABLE_CODE, MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../src/setup/model-onboarding-guidance";
+import {
+	MODEL_UNAVAILABLE_CODE,
+	MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+	ModelUnavailableError,
+} from "../src/setup/model-onboarding-guidance";
 import { EventBus } from "../src/utils/event-bus";
 import { routeDiscoveryThroughGlobalFetch } from "./helpers/discovery-through-fetch";
 import { providerSse } from "./helpers/managed-empty-stop-harness";
@@ -2172,7 +2176,7 @@ describe("AgentSession active model rebind after a provider configuration change
 					if (scope) expect(scope.model.contextWindow).toBe(metadata.contextWindow);
 				}
 			});
-			it("repares the payload after metadata changes during credential lookup", async () => {
+			it("re-prepares the payload after metadata changes during credential lookup", async () => {
 				const bodies: string[] = [];
 				const server = Bun.serve({
 					hostname: "127.0.0.1",
@@ -2220,7 +2224,11 @@ describe("AgentSession active model rebind after a provider configuration change
 			it("keeps the resolved credential header when background metadata changes during credential lookup", async () => {
 				const sourceId = "rebind-bg-header";
 				const baseUrl = "http://127.0.0.1:9/v1";
-				const sent: Array<{ model: Model; apiKey: string | undefined }> = [];
+				const sent: Array<{
+					model: Model;
+					apiKey: string | undefined;
+					dispatch: SimpleStreamOptions["onProviderDispatch"];
+				}> = [];
 				const storeModels = `providers:\n  ${provider}:\n    baseUrl: ${baseUrl}\n    api: openai-completions\n    credential: store\n    authHeader: true\n    models:\n      - id: ${modelId}\n        name: ${modelId}\n        contextWindow: 32768\n        maxTokens: 4096\n`;
 				const { session, registry } = await sdkSetup(baseUrl, {
 					modelsYaml: storeModels,
@@ -2257,7 +2265,7 @@ describe("AgentSession active model rebind after a provider configuration change
 								},
 							},
 							streamSimple: (model, _context, options) => {
-								sent.push({ model, apiKey: options?.apiKey });
+								sent.push({ model, apiKey: options?.apiKey, dispatch: options?.onProviderDispatch });
 								return okTextStream(model);
 							},
 							models: [
@@ -2280,10 +2288,17 @@ describe("AgentSession active model rebind after a provider configuration change
 					expect(await registry.getApiKey(initial, session.credentialSessionId)).toBe("resolved-bg-key");
 					const lookup = registry.getCurrentModelRow.bind(registry);
 					let metadataChanged = false;
+					let removed = false;
+					let republished: Model | undefined;
 					registry.getCurrentModelRow = (...args: Parameters<ModelRegistry["getCurrentModelRow"]>) => {
+						if (removed) return undefined;
 						const row = lookup(...args);
-						return row && metadataChanged ? { ...row, contextWindow: 65_536, headers: undefined } : row;
+						if (!row || !metadataChanged) return row;
+						republished ??= { ...row, contextWindow: 65_536, headers: undefined };
+						return republished;
 					};
+					const isCatalogModel = registry.isCatalogModel.bind(registry);
+					registry.isCatalogModel = model => model === republished || isCatalogModel(model);
 					const started = Promise.withResolvers<void>();
 					const release = Promise.withResolvers<void>();
 					const getApiKey = registry.getApiKey.bind(registry);
@@ -2305,6 +2320,14 @@ describe("AgentSession active model rebind after a provider configuration change
 					expect(sent).toHaveLength(1);
 					expect(sent[0]?.apiKey).toBe("resolved-bg-key");
 					expect(sent[0]?.model.headers?.Authorization).toBe("Bearer resolved-bg-key");
+					expect(sent[0]?.model.contextWindow).toBe(65_536);
+					// The re-prepared request is still fenced: a row removed before transport refuses it.
+					const dispatch = sent[0]?.dispatch;
+					if (!dispatch) throw new Error("Expected the re-prepared request to keep its send fence");
+					removed = true;
+					await expect(
+						(async () => dispatch({ provider, api: "rebind-bg-header-api" } as never))(),
+					).rejects.toBeInstanceOf(ModelUnavailableError);
 				} finally {
 					unregisterCustomApis(sourceId);
 					unregisterOAuthProviders(sourceId);

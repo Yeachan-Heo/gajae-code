@@ -40583,7 +40583,10 @@ export class AgentSession {
 					"Provider configuration changed while preparing this background request; retry the request.",
 				);
 			}
+			// The request-local copy below is not a published row, so the send fence tracks the row itself.
+			let catalogRow = effectiveModel;
 			if (!sameModelConfiguration(registry, effectiveModel, currentModel)) {
+				catalogRow = currentModel;
 				// Locally rebindable metadata changed while credentials resolved: re-prepare on the current
 				// row while keeping the request-local headers materialized for the resolved credential.
 				// The dispatch equality, exact row and header check above prove the destination did not
@@ -40633,7 +40636,7 @@ export class AgentSession {
 			let assistantMessage: AssistantMessage | undefined;
 			const freshness = createProviderSendFreshness(
 				this.#modelRegistry,
-				effectiveModel,
+				catalogRow,
 				this.credentialSessionId,
 				credentialSnapshot,
 				args.signal,
@@ -40771,7 +40774,8 @@ export class AgentSession {
 		if (utf8ByteLength(args.turn.question) > BTW_MAX_QUESTION_UTF8_BYTES) {
 			throw new RangeError(`/btw questions are limited to ${BTW_MAX_QUESTION_UTF8_BYTES} UTF-8 bytes.`);
 		}
-		// A scope keeps the model it opened with: a superseded row is refused, never moved; reopen it.
+		// A scope keeps the destination it opened with: only same-destination metadata is adopted, and any
+		// other superseded row is refused, never moved; reopen it.
 		let activeModel = model;
 		const adoptLocalMetadata = (): Model => {
 			const resolved = this.#localMetadataRebindRow(activeModel);
