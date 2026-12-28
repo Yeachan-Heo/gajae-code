@@ -13062,14 +13062,18 @@ describe("ModelRegistry", () => {
 			expect(await first.hasCurrentModelEvidence(old, undefined)).toBe(false);
 			expect(first.find("vllm", "old")).toBeUndefined();
 		});
-		test("applies a competing authoritative empty configured catalog", async () => {
+		test.each([
+			["openai-models-list", true],
+			["openai-models-list", false],
+			["lm-studio", true],
+		] as const)("applies a competing configured catalog (%s empty=%s)", async (type, empty) => {
 			const provider = "configured-race";
 			writeRawModelsJson({
 				[provider]: {
 					baseUrl: "https://discovery.example.com/v1",
 					api: "openai-completions",
 					auth: "none",
-					discovery: { type: "openai-models-list" },
+					discovery: { type },
 				},
 			});
 			const first = new ModelRegistry(authStorage, modelsJsonPath);
@@ -13081,7 +13085,7 @@ describe("ModelRegistry", () => {
 				return Response.json({
 					data:
 						request === 3
-							? [{ id: "non-chat", supported_endpoint_types: ["embeddings"] }]
+							? [{ id: "winner", supported_endpoint_types: [empty ? "embeddings" : "openai"] }]
 							: [{ id: request === 1 ? "old" : "loser" }],
 				});
 			});
@@ -13090,8 +13094,15 @@ describe("ModelRegistry", () => {
 			expect(await first.hasCurrentModelEvidence(old, undefined)).toBe(true);
 			await first.refreshProvider(provider, "online");
 			expect(requests).toBe(3);
-			expect(second.getProviderDiscoveryState(provider)).toMatchObject({ status: "empty", stale: false });
-			expect(first.getProviderDiscoveryState(provider)).toMatchObject({ status: "empty", stale: false });
+			const status = empty ? "empty" : "ok";
+			expect(second.getProviderDiscoveryState(provider)).toMatchObject({ status, stale: false });
+			const winner = readModelCache(provider, 60_000, Date.now, cacheDbPath)!;
+			expect(first.getProviderDiscoveryState(provider)).toMatchObject({
+				status,
+				stale: false,
+				fetchedAt: winner.updatedAt,
+			});
+			expect(!!first.find(provider, "winner")).toBe(!empty);
 			expect(first.find(provider, "old")).toBeUndefined();
 			expect(first.find(provider, "loser")).toBeUndefined();
 			expect(await first.hasCurrentModelEvidence(old, undefined)).toBe(false);

@@ -7028,6 +7028,11 @@ export class ModelRegistry {
 		// withheld by capability filtering. Both catalog retirement and evidence
 		// deduction below consume this same filtered withdrawal set.
 		const admittedIds = new Set(discoveredModels.map(model => model.id));
+		// A newer ordered publication replaces obsolete dynamic rows, including
+		// for non-OpenAI providers sharing the models-list parser.
+		const clearPublishedModelIds = mergeInput.supersedingCatalog
+			? publishedProviderModelIds().filter(id => !admittedIds.has(id))
+			: clearRejectedProvenanceModels;
 		return {
 			provider: effectiveProviderConfig.provider,
 			current: true,
@@ -7036,9 +7041,7 @@ export class ModelRegistry {
 			endpoint,
 			fetched: mergeInput.fetched ?? false,
 			withheldDiscoveredModelIds: mergeInput.withheldModelIds?.filter(id => !admittedIds.has(id)),
-			...(clearRejectedProvenanceModels !== undefined
-				? { clearPublishedModelIds: clearRejectedProvenanceModels }
-				: {}),
+			...(clearPublishedModelIds !== undefined ? { clearPublishedModelIds } : {}),
 			models: discoveredModels,
 		};
 	}
