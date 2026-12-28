@@ -414,6 +414,8 @@ const DEFERRED_WRITERS: Record<string, string> = {
 	setSessionStarredForPicker:
 		"picker write of any session, under a scoped claim of its id (4d; session-factory-claims.test.ts)",
 	deleteManagedCandidate: "deletes a session under a scoped claim of its id (4d; session-factory-claims.test.ts)",
+	deleteTranscriptVerified:
+		"deletes a managed transcript under its expected id claim and exact identity (sdk-transcript-delete.test.ts)",
 	deleteExplicitCandidate:
 		"deletes a --session-dir session under a scoped claim of its header's id (4d; session-factory-claims.test.ts)",
 	prepareManagedCandidateForWrite:
