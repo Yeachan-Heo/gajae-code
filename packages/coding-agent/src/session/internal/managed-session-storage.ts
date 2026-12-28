@@ -1927,6 +1927,16 @@ export class ManagedSessionDescendantStore {
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority)
 			return new ManagedSessionDescendantStore(this.#root, resolved, undefined, this.#policy, this.#profileAgentDir);
+		return this.retainExistingSubtree(relativePath, child);
+	}
+
+	/** Borrow the same recovery domain and pin an existing child without creating or repairing it. */
+	retainExistingSubtree(relativePath: string, child: ManagedDirectoryRoot): ManagedSessionDescendantStore {
+		this.#assertWritable();
+		this.#assertBound();
+		const resolved = this.#resolve(relativePath);
+		if (!this.#authority || child.canonicalPath !== resolved)
+			throw new Error("managed_subtree_authority_unavailable");
 		const retainedChild = this.#authority.retainManagedDirectory(
 			this.#relative(resolved),
 			child.dev.toString(),

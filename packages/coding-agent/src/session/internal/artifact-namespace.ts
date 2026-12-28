@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import { initializeArtifactIdControl, inspectArtifactIdControl, reserveArtifactIds } from "./artifact-id-control";
 import { type ManagedDirectoryRoot, ManagedSessionDescendantStore } from "./managed-session-storage";
 
@@ -12,19 +11,23 @@ const ISSUANCE = "artifact-generation";
 export interface ArtifactNamespaceBinding {
 	readonly owner: ManagedDirectoryRoot;
 	readonly generation: string;
-	readonly backend: "retained" | "path";
 	readonly root: ManagedDirectoryRoot;
 	readonly payload: ManagedDirectoryRoot;
 	readonly control: ManagedDirectoryRoot;
 }
 
 export interface ArtifactNamespace {
-	readonly payload: ManagedSessionDescendantStore;
 	reserve(count: number): number;
 	close(): void;
 }
 
-function openExisting(
+function requireRetainedOwner(parent: ManagedSessionDescendantStore): void {
+	// A path-based rename can resolve the two parents at different times.
+	if (parent.assertArtifactCounterSupported() !== "retained")
+		throw new Error("artifact_namespace_requires_retained_owner");
+}
+
+function inspectDirectory(
 	parent: ManagedSessionDescendantStore,
 	name: string,
 	expected: ManagedDirectoryRoot,
@@ -38,12 +41,17 @@ function openExisting(
 		parent.securityPolicy,
 		parent.profileAgentDir,
 		expected,
+		"read-only",
 	);
 }
 
-function childIdentity(parent: ManagedSessionDescendantStore, name: string): ManagedDirectoryRoot {
-	const { dev, ino } = parent.captureDirectoryIdentity(name);
-	return Object.freeze({ canonicalPath: path.join(parent.dir, name), dev: BigInt(dev), ino: BigInt(ino) });
+function checkMarker(store: ManagedSessionDescendantStore, name: string, generation: string): void {
+	const descriptor = store.captureArtifactDescriptor(name);
+	if (
+		descriptor?.size !== 36 ||
+		!Buffer.from(store.readRangeExpectedSync(name, 0, 36, descriptor).bytes).equals(Buffer.from(generation))
+	)
+		throw new Error("artifact_namespace_mismatch");
 }
 
 /**
@@ -54,51 +62,41 @@ function childIdentity(parent: ManagedSessionDescendantStore, name: string): Man
 export async function createArtifactNamespace(
 	parent: ManagedSessionDescendantStore,
 ): Promise<ArtifactNamespaceBinding> {
-	parent.assertArtifactCounterSupported();
+	requireRetainedOwner(parent);
 	const target = path.join(parent.dir, DIRECTORY);
 	if (fs.lstatSync(target, { throwIfNoEntry: false })) throw new Error("artifact_namespace_exists");
 	// Fence a second creation even if the whole child is lost. A crash after this
 	// point leaves an incomplete owner, never a license to start again at zero.
 	const generation = randomUUID();
-	parent.publishNoReplaceSync(ISSUANCE, Buffer.from(generation));
-	const temporary = path.basename(fs.mkdtempSync(path.join(parent.dir, ".issuing-artifacts-")));
-	const root = openExisting(parent, temporary, childIdentity(parent, temporary));
+	parent.publishNoReplaceSync(ISSUANCE, Buffer.from(generation), "artifact-id-control");
+	const temporary = `.issuing-artifacts-${randomUUID()}`;
+	const root = parent.deriveSubtree(temporary);
 	try {
-		for (const name of ["control", "payload"]) {
-			root.verifyRootSecurity();
-			fs.mkdirSync(path.join(root.dir, name), { mode: 0o700 });
-		}
-		const control = childIdentity(root, "control");
-		const payload = childIdentity(root, "payload");
-		const counter = openExisting(root, "control", control);
-		let backend: ArtifactNamespaceBinding["backend"];
+		if (root.captureTree("").entries.some(entry => entry.relativePath !== ""))
+			throw new Error("artifact_namespace_not_fresh");
+		const payload = root.ensureDirectory("payload");
+		const counter = root.deriveSubtree("control");
+		const control = counter.subtreeRootAuthority;
 		try {
-			backend = counter.assertArtifactCounterSupported();
-			initializeArtifactIdControl(counter, 0n);
+			initializeArtifactIdControl(counter, 0n, generation);
 		} finally {
 			counter.close();
 		}
-		root.publishNoReplaceSync("generation", Buffer.from(generation));
-		// The retained child omits its private recovery directory. The parent sees
-		// it and must authorize the move against its own complete, stable snapshot.
-		const snapshot = parent.captureTree(temporary);
-		const synced = root.fsyncTree();
-		if (!isDeepStrictEqual(snapshot, parent.captureTree(temporary))) throw new Error("artifact_namespace_changed");
+		root.publishNoReplaceSync("generation", Buffer.from(generation), "artifact-id-control");
+		const snapshot = root.fsyncTree();
 		const allowed = new Set(["", "control", "control/next-id", "payload", "generation"]);
-		if (synced.entries.some(entry => !allowed.delete(entry.relativePath)) || allowed.size !== 0)
+		if (snapshot.entries.some(entry => !allowed.delete(entry.relativePath)) || allowed.size !== 0)
 			throw new Error("artifact_namespace_not_fresh");
 		const binding = Object.freeze({
 			owner: parent.subtreeRootAuthority,
 			generation,
-			backend,
 			root: Object.freeze({ ...root.subtreeRootAuthority, canonicalPath: target }),
 			payload: Object.freeze({ ...payload, canonicalPath: path.join(target, "payload") }),
 			control: Object.freeze({ ...control, canonicalPath: path.join(target, "control") }),
 		});
-		// Never withdraw an uncertain publication by name. No incomplete tree can be adopted on reopen.
+		checkMarker(parent, ISSUANCE, generation);
 		await parent.moveTreeAtomicNoReplaceAsync(temporary, DIRECTORY, snapshot);
-		const issued = openArtifactNamespace(parent, binding);
-		issued.close();
+		openArtifactNamespace(parent, binding).close();
 		return binding;
 	} finally {
 		root.close();
@@ -110,7 +108,7 @@ export function openArtifactNamespace(
 	parent: ManagedSessionDescendantStore,
 	binding: ArtifactNamespaceBinding,
 ): ArtifactNamespace {
-	parent.assertArtifactCounterSupported();
+	requireRetainedOwner(parent);
 	const owner = parent.subtreeRootAuthority;
 	if (
 		binding.owner.dev !== owner.dev ||
@@ -118,47 +116,38 @@ export function openArtifactNamespace(
 		binding.owner.canonicalPath !== owner.canonicalPath
 	)
 		throw new Error("artifact_namespace_mismatch");
-	const root = openExisting(parent, DIRECTORY, binding.root);
-	const owned = [root];
-	let closed = false;
-	function close(): void {
-		if (closed) return;
-		closed = true;
-		for (const store of owned.reverse()) store.close();
+	// Opening writable Linux authority may reap old recovery files. First prove
+	// both markers and directory identities using only read-only capabilities.
+	const { generation } = binding;
+	const root = inspectDirectory(parent, DIRECTORY, binding.root);
+	const data = inspectDirectory(root, "payload", binding.payload);
+	function check(): void {
+		checkMarker(parent, ISSUANCE, generation);
+		checkMarker(root, "generation", generation);
+		data.verifyRootSecurity();
 	}
+	check();
+	const counter = parent.retainExistingSubtree(`${DIRECTORY}/control`, binding.control);
 	try {
-		const counter = openExisting(root, "control", binding.control);
-		owned.push(counter);
-		if (counter.assertArtifactCounterSupported() !== binding.backend)
-			throw new Error("artifact_namespace_backend_changed");
-		const data = openExisting(root, "payload", binding.payload);
-		owned.push(data);
-		function check(): void {
-			if (closed) throw new Error("artifact_namespace_closed");
-			parent.verifyRootSecurity();
-			root.verifyRootSecurity();
-			data.verifyRootSecurity();
-			counter.verifyRootSecurity();
-			if (
-				parent.readExpectedBounded(ISSUANCE, 36)?.bytes.toString() !== binding.generation ||
-				root.readExpectedBounded("generation", 36)?.bytes.toString() !== binding.generation
-			)
-				throw new Error("artifact_namespace_mismatch");
-		}
+		requireRetainedOwner(counter);
+		inspectArtifactIdControl(counter, generation);
 		check();
-		inspectArtifactIdControl(counter);
+		let closed = false;
 		return Object.freeze({
-			payload: data,
 			reserve(count: number): number {
+				if (closed) throw new Error("artifact_namespace_closed");
 				check();
-				const start = reserveArtifactIds(counter, count);
+				const start = reserveArtifactIds(counter, count, generation);
 				check();
 				return start;
 			},
-			close,
+			close(): void {
+				closed = true;
+				counter.close();
+			},
 		});
 	} catch (error) {
-		close();
+		counter.close();
 		throw error;
 	}
 }

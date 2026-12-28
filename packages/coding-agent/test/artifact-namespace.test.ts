@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -35,17 +35,17 @@ function openNamespace(parent: ManagedSessionDescendantStore, binding: ArtifactN
 }
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	for (const namespace of namespaces.splice(0).reverse()) namespace.close();
 	for (const store of stores.splice(0).reverse()) store.close();
 	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
-describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("artifact namespace", () => {
+describe.skipIf(process.platform !== "linux")("retained artifact namespace", () => {
 	it("starts at zero, continues across reopen, and refuses reservations after close", async () => {
 		const parent = openStore();
 		const binding = await createArtifactNamespace(parent);
 		const first = openNamespace(parent, binding);
-		expect(first.payload.dir).toBe(path.join(parent.dir, "artifacts-v2", "payload"));
 		expect(first.reserve(3)).toBe(0);
 		expect(first.reserve(2)).toBe(3);
 		first.close();
@@ -78,6 +78,21 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 		expect(resumed.reserve(1)).toBe(1);
 	});
 
+	it("never publishes the private tree into a replacement owner", async () => {
+		const parent = openStore();
+		const original = `${parent.dir}.original`;
+		roots.push(original);
+		const move = parent.moveTreeAtomicNoReplaceAsync.bind(parent);
+		vi.spyOn(parent, "moveTreeAtomicNoReplaceAsync").mockImplementationOnce((...args) => {
+			fs.renameSync(parent.dir, original);
+			fs.mkdirSync(parent.dir, { mode: 0o700 });
+			return move(...args);
+		});
+		await expect(createArtifactNamespace(parent)).rejects.toThrow();
+		expect(fs.readdirSync(parent.dir)).toEqual([]);
+		expect(fs.readdirSync(original)).toContain("artifact-generation");
+	});
+
 	it("refuses bindings from another parent without creating a namespace", async () => {
 		const left = openStore();
 		const leftBinding = await createArtifactNamespace(left);
@@ -90,6 +105,26 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 		expect(fs.existsSync(path.join(fresh.dir, "artifacts-v2"))).toBe(false);
 		const resumed = openNamespace(left, leftBinding);
 		expect(resumed.reserve(1)).toBe(0);
+	});
+
+	it("rejects a valid counter from another generation without changing it", async () => {
+		const left = openStore();
+		const right = openStore();
+		const binding = await createArtifactNamespace(left);
+		await createArtifactNamespace(right);
+		const active = openNamespace(left, binding);
+		expect(active.reserve(7)).toBe(0);
+		const target = path.join(left.dir, "artifacts-v2/control/next-id");
+		const other = path.join(right.dir, "artifacts-v2/control/next-id");
+		const foreign = await Bun.file(other).bytes();
+		fs.renameSync(target, `${target}.saved`);
+		fs.renameSync(other, target);
+		expect(() => active.reserve(1)).toThrow();
+		expect(() => openNamespace(left, binding)).toThrow();
+		expect(await Bun.file(target).bytes()).toEqual(foreign);
+		fs.renameSync(target, other);
+		fs.renameSync(`${target}.saved`, target);
+		expect(active.reserve(1)).toBe(7);
 	});
 
 	it("refuses replaced payload or control directories and resumes only after restoration", async () => {
@@ -129,6 +164,9 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 		const marker = path.join(parent.dir, "artifact-generation");
 		const original = await Bun.file(marker).bytes();
 		await Bun.write(marker, "00000000-0000-0000-0000-000000000000");
+		const retain = vi.spyOn(parent, "retainExistingSubtree");
+		expect(() => openNamespace(parent, binding)).toThrow("artifact_namespace_mismatch");
+		expect(retain).not.toHaveBeenCalled();
 		expect(() => namespace.reserve(2)).toThrow("artifact_namespace_mismatch");
 		await Bun.write(marker, original);
 		expect(namespace.reserve(1)).toBe(0);
@@ -163,8 +201,8 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 		const binding = await createArtifactNamespace(parent);
 		const first = openNamespace(parent, binding);
 		expect(first.reserve(3)).toBe(0);
-		const payload = first.payload.dir;
-		await first.payload.publishNoReplace("0.bash.log", Buffer.from("payload"));
+		const payload = path.join(parent.dir, "artifacts-v2", "payload");
+		await Bun.write(path.join(payload, "0.bash.log"), "payload");
 		first.close();
 		for (const entry of fs.readdirSync(payload))
 			fs.rmSync(path.join(payload, entry), { recursive: true, force: true });
@@ -197,11 +235,16 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 			["artifacts-v2", 0o755],
 			["artifacts-v2/payload", 0o755],
 			["artifacts-v2/control", 0o755],
+			["artifact-generation", 0o666],
+			["artifacts-v2/generation", 0o666],
 			["artifacts-v2/control/next-id", 0o644],
 		] as const) {
 			const target = relative ? path.join(parent.dir, relative) : parent.dir;
 			const original = fs.statSync(target).mode & 0o777;
+			const active = openNamespace(parent, binding);
 			fs.chmodSync(target, insecure);
+			expect(() => active.reserve(1)).toThrow();
+			active.close();
 			expect(() => openArtifactNamespace(parent, binding)).toThrow();
 			expect(fs.statSync(target).mode & 0o777).toBe(insecure);
 			fs.chmodSync(target, original);
@@ -212,24 +255,14 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 	});
 });
 
-describe.skipIf(process.platform !== "linux")("path-backed artifact namespace", () => {
-	it("creates and resumes with a path-backed control store", async () => {
+describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("path-backed artifact namespace", () => {
+	it("refuses issuance before leaving an owner fence on an unpinned backend", async () => {
 		const previous = ManagedSessionStorageTestHooks.forcePathBacked;
 		try {
 			ManagedSessionStorageTestHooks.forcePathBacked = true;
 			const parent = openStore();
-			const binding = await createArtifactNamespace(parent);
-			const namespace = openNamespace(parent, binding);
-			expect(namespace.reserve(2)).toBe(0);
-			namespace.close();
-			parent.close();
-			ManagedSessionStorageTestHooks.forcePathBacked = false;
-			expect(() => openNamespace(openStore(parent.dir), binding)).toThrow("artifact_namespace_backend_changed");
-			ManagedSessionStorageTestHooks.forcePathBacked = true;
-			const resumedParent = openStore(parent.dir);
-			const resumed = openNamespace(resumedParent, binding);
-			expect(resumed.reserve(2)).toBe(2);
-			resumed.close();
+			await expect(createArtifactNamespace(parent)).rejects.toThrow("artifact_namespace_requires_retained_owner");
+			expect(fs.readdirSync(parent.dir)).toEqual([]);
 		} finally {
 			if (previous === undefined) delete ManagedSessionStorageTestHooks.forcePathBacked;
 			else ManagedSessionStorageTestHooks.forcePathBacked = previous;
