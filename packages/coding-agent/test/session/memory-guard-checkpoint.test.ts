@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
-import { getBundledModel } from "@gajae-code/ai";
+import { Effort, getBundledModel } from "@gajae-code/ai";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import {
@@ -159,10 +159,24 @@ describe("memory guard checkpoint export/restore", () => {
 			);
 			await session.session.promoteRecoveryHydrationAfterOwnershipReadyFence(session.promotionFence);
 			expect(session.session.recoveryHydrationContext).toBeUndefined();
-			const promotedTranscript = session.session.sessionManager.getSessionFile();
+			const promotedManager = session.session.sessionManager;
+			const promotedTranscript = promotedManager.getSessionFile();
 			expect(promotedTranscript).toBeDefined();
 			expect(path.basename(promotedTranscript!)).not.toStartWith(".");
 			expect(await Bun.file(promotedTranscript!).exists()).toBe(true);
+			const stage = () =>
+				promotedManager.stageDefaultModelSelection("fixture/nested/second", Effort.High, {
+					appendTemporaryModelChange: false,
+					appendThinkingLevel: true,
+					configuredDefaultChain: ["fixture/nested/second"],
+					preserveGlobalProfile: true,
+				});
+			expect(promotedManager.promoteDefaultModelSelection(await stage())).toEqual({ kind: "promoted" });
+			const published = await Bun.file(promotedTranscript!).text();
+			const peer = '{"type":"custom","id":"peer","customType":"external"}\n';
+			await fs.appendFile(promotedTranscript!, peer);
+			await expect(stage()).rejects.toThrow("session_transcript_changed_before_repair");
+			expect(await Bun.file(promotedTranscript!).text()).toBe(published + peer);
 			await session.session.dispose();
 			await releaseMemoryGuardClaims(path.join(root, "claims"), claimsLease);
 		} finally {
