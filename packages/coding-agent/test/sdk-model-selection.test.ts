@@ -3016,7 +3016,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
-		test("opt-in restore retries the saved chain when an ordinary listing withdraws the exact rebound during prompt rebuild", async () => {
+		async function checkPromptListing(mode: "provider" | "background" | "repeated") {
 			const primary = "fixture-commit-a";
 			const successor = "fixture-commit-b";
 			const kept = "kept.commit.example.test";
@@ -3035,29 +3035,47 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					),
 				);
 			let commit: Promise<void> | undefined;
-			let listing: Promise<void> | undefined;
-			const { session } = await createAgentSession({
+			let rebuilds = 0;
+			const listings: Promise<void>[] = [];
+			const options: Parameters<typeof createAgentSession>[0] = {
 				...commitSessionOptions(commitSession(`${primary}/${commitModel}`, `${successor}/${commitModel}`)),
 				toolNames: ["read"],
 				systemPrompt: prompt => {
 					if (!commit) commit = queueCommit({ [primary]: NEW, [successor]: kept });
-					else if (!listing) {
-						withdrawn = true;
-						listing = modelRegistry.refreshProvider(primary, "online", commitScope);
+					else if (!withdrawn) {
+						if (++rebuilds > 4) throw new Error("Unbounded prompt rebuilds");
+						withdrawn = mode !== "repeated";
+						if (mode === "background") modelRegistry.refreshInBackground("online", commitScope);
+						else listings.push(modelRegistry.refreshProvider(primary, "online", commitScope));
 					}
 					return prompt;
 				},
-			});
+			};
+			if (mode === "repeated") {
+				const error = await startupError(options);
+				await Promise.all([commit, ...listings]);
+				expect(error.message).toContain("Model listings repeatedly changed");
+				expect(rebuilds).toBe(3);
+				return;
+			}
+			const { session } = await createAgentSession(options);
 			try {
-				await Promise.all([commit, listing]);
-				expect(listing).toBeDefined();
+				await Promise.all([commit, ...listings]);
+				expect(withdrawn).toBe(true);
 				expect(hosts.seen).toContain(NEW);
 				expect(session.model).toMatchObject({ provider: successor, id: commitModel });
 				expect(session.model?.baseUrl).toContain(kept);
 			} finally {
 				await session.dispose();
 			}
-		});
+		}
+
+		test("opt-in restore retries the saved chain when an ordinary listing withdraws the exact rebound during prompt rebuild", () =>
+			checkPromptListing("provider"));
+		test("opt-in restore selects a successor after background withdrawal during prompt rebuild", () =>
+			checkPromptListing("background"));
+		test("opt-in restore fails closed when every prompt rebuild refreshes unchanged model metadata", () =>
+			checkPromptListing("repeated"));
 
 		test("a late shared-registry successor keeps startup and first-turn intent guidance aligned with the tool schema", async () => {
 			const KEPT = "kept.commit.example.test";

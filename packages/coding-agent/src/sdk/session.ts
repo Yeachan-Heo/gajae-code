@@ -7161,6 +7161,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 			return undefined;
 		};
+		// A prompt callback can start a fresh listing on every rebuild, even for unchanged rows.
+		let promptListingRetriesRemaining = 2;
 		admission: for (;;) {
 			while (model && (savedModelCommitChanged() || (sharedRestore && savedModelCommitPending()))) {
 				const selected = model;
@@ -7298,6 +7300,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					const rebuilt = await rebuildSystemPrompt(reboundToolNames, toolRegistry, rebound);
 					// A commit during prompt construction must retry from the original chain position.
 					if (commitSinceSelection()) continue;
+					if (chainCurrent && !chainCurrent()) {
+						await modelRegistry.waitForSavedModelListings(...providers);
+						if (promptListingRetriesRemaining === 0) {
+							throw new Error("Model listings repeatedly changed while rebuilding the saved model prompt.");
+						}
+						promptListingRetriesRemaining--;
+						selectionInterrupted = true;
+						continue;
+					}
 					reboundPrompt = rebuilt.systemPrompt;
 				}
 				// Ordinary listings do not advance the commit generation. Wait outside the restore
