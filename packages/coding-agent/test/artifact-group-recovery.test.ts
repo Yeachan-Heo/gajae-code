@@ -58,7 +58,7 @@ function shardPath(binding: ArtifactNamespaceBinding, id: number): string {
 	const hex = Math.floor(id / 64)
 		.toString(16)
 		.padStart(12, "0");
-	return path.join(binding.payload.canonicalPath, "shards", ...hex.match(/../g)!);
+	return path.join(binding.payload.canonicalPath, "+0.shards", ...hex.match(/../g)!);
 }
 
 function snapshotTree(root: string): unknown[] {
