@@ -80,9 +80,7 @@ function isSafeFilename(filename: string): boolean {
 }
 
 function isNamespaceReservedFilename(filename: string): boolean {
-	// The flat manager and the immutable group writer share one payload root.
-	// Reserve its directory even before the first bucket exists, including on case-folded mounts.
-	return /^shards$/i.test(filename) || /^(?:[+-]?\d+(?:\.|$)|\.artifact-id(?:-|$))/.test(filename);
+	return /^(?:[+-]?\d+(?:\.|$)|\.artifact-id(?:-|$))/.test(filename);
 }
 
 function assertNamespaceNamedArtifactAllowed(filename: string): void {
