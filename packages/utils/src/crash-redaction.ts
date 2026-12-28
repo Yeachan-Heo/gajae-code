@@ -2999,6 +2999,25 @@ function findCredentialContainerEnd(
 	let quoteFallbackEnd = -1;
 	let quoteClosedAfterFallback = false;
 	let quoteCanFallback = false;
+	const standaloneCloserCache = new Map<string, number[]>();
+	const apostropheOpensAggressiveFoldedValue = (index: number, closingChar: string): boolean => {
+		const lineEnd = text.indexOf("\n", index);
+		const currentEnd = lineEnd < 0 || lineEnd > limit ? limit : lineEnd;
+		if (text.slice(index, currentEnd).includes(closingChar)) return true;
+		let starts = standaloneCloserCache.get(closingChar);
+		if (starts === undefined) {
+			starts = standaloneCloserLineStarts(text, closingChar, limit);
+			standaloneCloserCache.set(closingChar, starts);
+		}
+		let low = 0;
+		let high = starts.length;
+		while (low < high) {
+			const middle = (low + high) >> 1;
+			if (starts[middle] <= currentEnd) low = middle + 1;
+			else high = middle;
+		}
+		return starts.length - low >= 2;
+	};
 	for (let index = start + 1; index < limit; index++) {
 		const character = text[index] ?? "";
 		if (character === "\\") {
@@ -3116,7 +3135,7 @@ function findCredentialContainerEnd(
 			if (allowOpen && mode !== "historical" && character === "'" && !literalPrefix) {
 				const closeChar = closing[closing.length - 1] ?? "";
 				const possessive = isAfterPossessive(text, index, start);
-				if (!possessive && !apostropheOpensAggressiveFoldedValue(text, index, closeChar, limit)) {
+				if (!possessive && !apostropheOpensAggressiveFoldedValue(index, closeChar)) {
 					if (precededByWord) {
 						// A word-internal apostrophe is data unless its pairing closes before the container.
 						allowOpen = ambiguousApostropheOpensQuote(text, index, closeChar, limit, escapedQuoteDelimiter);
@@ -3360,49 +3379,48 @@ function ambiguousApostropheOpensQuote(
 }
 
 /**
- * Whether an apostrophe that could open a quote sits in a folded credential value whose closing
- * bracket is inline on the same line, or where several standalone closers follow. Those are the
- * adversarial folded shapes where the pre-merge scan kept redacting every following line.
+ * Whether a single quote after a delimiter closes before the container's closing bracket.
+ * Quotes retain their contents, including brackets, until the matching quote; the container
+ * only closes if a closing bracket follows that quote.
  */
-function apostropheOpensAggressiveFoldedValue(text: string, index: number, closing: string, limit: number): boolean {
-	const lineEnd = text.indexOf("\n", index);
-	const currentEnd = lineEnd < 0 || lineEnd > limit ? limit : lineEnd;
-	if (text.slice(index, currentEnd).includes(closing)) return true;
-	let standaloneClosers = 0;
-	let position = currentEnd < limit ? currentEnd + 1 : limit;
-	while (position < limit) {
-		const next = text.indexOf("\n", position);
-		const end = next < 0 || next > limit ? limit : next;
-		const line = text.slice(position, end).replace(/\r$/, "");
-		if (/^[+-]?[ \t]*([\]}])$/.test(line) && line.endsWith(closing)) standaloneClosers++;
-		if (standaloneClosers >= 2) return true;
-		if (next < 0 || next >= limit) break;
-		position = next + 1;
-	}
-	return false;
-}
-
-/** Whether a single quote after a delimiter closes before the container's closing bracket. */
 function pairedSingleQuoteBeforeContainerClose(text: string, index: number, closing: string, limit: number): boolean {
-	const nestedClosers: string[] = [];
+	let closingQuote = -1;
 	for (let cursor = index + 1; cursor < limit; cursor++) {
 		const character = text[cursor];
 		if (character === "\\") {
 			cursor++;
 			continue;
 		}
-		if (character === "'") return true;
-		if (character === "[") nestedClosers.push("]");
-		else if (character === "{") nestedClosers.push("}");
-		else if (character === "]" || character === "}") {
-			if (nestedClosers.length > 0 && nestedClosers[nestedClosers.length - 1] === character) {
-				nestedClosers.pop();
-			} else if (nestedClosers.length === 0 && character === closing) {
-				return false;
-			}
+		if (character === "'") {
+			closingQuote = cursor;
+			break;
 		}
 	}
+	if (closingQuote < 0) return false;
+	for (let cursor = closingQuote + 1; cursor < limit; cursor++) {
+		const character = text[cursor];
+		if (character === "\\") {
+			cursor++;
+			continue;
+		}
+		if (character === closing) return true;
+	}
 	return false;
+}
+
+/** Collect line starts that are a standalone closing bracket line. */
+function standaloneCloserLineStarts(text: string, closing: string, limit: number): number[] {
+	const starts: number[] = [];
+	let position = 0;
+	while (position < limit) {
+		const next = text.indexOf("\n", position);
+		const end = next < 0 || next > limit ? limit : next;
+		const line = text.slice(position, end).replace(/\r$/, "");
+		if (/^[+-]?[ \t]*([\]}])$/.test(line) && line.endsWith(closing)) starts.push(position);
+		if (next < 0 || next >= limit) break;
+		position = next + 1;
+	}
+	return starts;
 }
 
 function findEscapedQuoteDelimiter(
