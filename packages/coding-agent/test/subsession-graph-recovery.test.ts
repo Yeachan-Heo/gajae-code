@@ -468,8 +468,10 @@ describe("durable subsession graph and recovery", () => {
 			{ sessionManager: parent, agentDir: temp.path() },
 		);
 		const list = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockImplementation(async cwd => {
-			if (cwd === "/workspace/closed") return [{ id: "closed-child", path: closedFile }] as never;
-			if (cwd === "/workspace/offline") return [{ id: "offline-child", path: offlineFile }] as never;
+			if (cwd === "/workspace/closed")
+				return [{ id: "closed-child", path: closedFile, cwd: "/workspace/closed" }] as never;
+			if (cwd === "/workspace/offline")
+				return [{ id: "offline-child", path: offlineFile, cwd: "/workspace/offline" }] as never;
 			return [];
 		});
 		try {
@@ -553,7 +555,7 @@ describe("durable subsession graph and recovery", () => {
 		let inventoryAgentDir: string | undefined;
 		const inventory = spyOn(SessionManager, "listAll").mockImplementation(async (_storage, agentDir) => {
 			inventoryAgentDir = agentDir;
-			return [{ id: "worktree-child", path: retainedFile }] as never;
+			return [{ id: "worktree-child", path: retainedFile, cwd: "/workspace/removed-worktree" } as never];
 		});
 		try {
 			const retained = await service.loadRetainedChildren();
@@ -611,7 +613,7 @@ describe("durable subsession graph and recovery", () => {
 		);
 		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([]);
 		const inventory = spyOn(SessionManager, "listAll").mockResolvedValue([
-			{ id: "closed-live", path: closedFile } as never,
+			{ id: "closed-live", path: closedFile, cwd: "/workspace/closed-live" } as never,
 		]);
 		try {
 			const receipt = await service.spawn({
@@ -845,7 +847,7 @@ describe("durable subsession graph and recovery", () => {
 		parent.appendCustomEntry(SUBSESSION_LINK_CUSTOM_TYPE, linked);
 		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([]);
 		const inventory = spyOn(SessionManager, "listAll").mockResolvedValue([
-			{ id: "linked-child", path: linkedFile } as never,
+			{ id: "linked-child", path: linkedFile, cwd: "/workspace/linked-child" } as never,
 		]);
 		const unavailable = new SubsessionService(
 			{ spawn: async () => childFor("unused") },
@@ -918,7 +920,7 @@ describe("durable subsession graph and recovery", () => {
 		parent.appendCustomEntry(SUBSESSION_LINK_CUSTOM_TYPE, linked);
 		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([]);
 		const inventory = spyOn(SessionManager, "listAll").mockResolvedValue([
-			{ id: "linked-child", path: linkedFile } as never,
+			{ id: "linked-child", path: linkedFile, cwd: "C:\\workspace\\linked-child" } as never,
 		]);
 		const service = new SubsessionService(
 			{ spawn: async () => childFor("unused") },
@@ -971,7 +973,7 @@ describe("durable subsession graph and recovery", () => {
 		});
 		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([]);
 		const inventory = spyOn(SessionManager, "listAll").mockResolvedValue([
-			{ id: "broker-child", path: linkedFile } as never,
+			{ id: "broker-child", path: linkedFile, cwd: "/workspace/broker-child" } as never,
 		]);
 		const service = createSubsessionService(
 			{
@@ -1077,6 +1079,40 @@ describe("durable subsession graph and recovery", () => {
 			scoped.mockRestore();
 			inventory.mockRestore();
 			await service.dispose();
+		}
+	});
+
+	test("requires a sole unproven transcript to match the relation workspace", async () => {
+		using temp = TempDir.createSync("@gjc-foreign-singleton-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const linked = relation({ childSessionId: "foreign-child", label: "Foreign child" });
+		parent.appendCustomEntry(SUBSESSION_LINK_CUSTOM_TYPE, linked);
+		const wrongFile = path.join(temp.path(), "wrong-workspace.jsonl");
+		const provenFile = path.join(temp.path(), "proven-workspace.jsonl");
+		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([]);
+		const inventory = spyOn(SessionManager, "listAll");
+		try {
+			inventory.mockResolvedValue([{ id: "foreign-child", path: wrongFile, cwd: "/workspace/unrelated" } as never]);
+			const unrelated = await resolveRetainedTranscriptLinks(parent.getEntries(), temp.path());
+			expect(unrelated[0]).toMatchObject({ hostState: "unavailable" });
+			expect(unrelated[0]?.sessionFile).toBeUndefined();
+
+			inventory.mockResolvedValue([
+				{
+					id: "foreign-child",
+					path: provenFile,
+					cwd: "/workspace/unrelated",
+					spawnProvenance: linked,
+				} as never,
+			]);
+			const proven = await resolveRetainedTranscriptLinks(parent.getEntries(), temp.path());
+			expect(proven[0]).toMatchObject({ hostState: "offline", sessionFile: provenFile });
+		} finally {
+			scoped.mockRestore();
+			inventory.mockRestore();
 		}
 	});
 

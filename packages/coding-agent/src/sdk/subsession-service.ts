@@ -904,9 +904,10 @@ function selectRetainedTranscriptPath(sessions: readonly SessionInfo[], relation
 	if (candidates.length === 0) return undefined;
 	if (candidates.length === 1) {
 		const only = candidates[0]!;
-		if (only.spawnProvenance !== undefined && !relationProvenanceMatches(only.spawnProvenance, relation))
-			return undefined;
-		return only.path;
+		if (only.spawnProvenance !== undefined) {
+			return relationProvenanceMatches(only.spawnProvenance, relation) ? only.path : undefined;
+		}
+		return relationWorkspaceMatches(only.cwd, relation) ? only.path : undefined;
 	}
 	const proven = candidates.filter(session => relationProvenanceMatches(session.spawnProvenance, relation));
 	if (proven.length > 0) return proven.length === 1 ? proven[0]!.path : undefined;
