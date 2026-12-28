@@ -13,7 +13,8 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 	readonly scheme = "artifact";
 	readonly immutable = true;
 
-	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
+	/** Keep the exact generation available to consumers that must not reopen sourcePath. */
+	async capture(url: InternalUrl, context?: ResolveContext) {
 		const id = url.rawHost || url.hostname;
 		if (!id) throw new Error("artifact:// URL requires a numeric ID: artifact://0");
 		if (!/^\d+$/.test(id)) throw new Error(`artifact:// ID must be numeric, got: ${id}`);
@@ -65,6 +66,31 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 		if (!managed && !bindings.some(entry => entry.binding)) throw new Error("No artifacts directory found");
 		if (!foundPath || (!captured && !explicit)) throw new Error(`artifact://${id} not found`);
 		const size = captured?.size ?? explicit!.size;
+		assertAuthority();
+		const readRange = (start: number, endExclusive: number) => {
+			assertAuthority();
+			const content = captured
+				? captured.readRange({ start, endExclusive })
+				: new TextDecoder().decode(explicit!.readRange(start, endExclusive - start));
+			assertAuthority();
+			return content;
+		};
+		return {
+			sourcePath: foundPath,
+			size,
+			readRange,
+			validate() {
+				readRange(0, 0);
+			},
+			close() {
+				explicit?.close();
+			},
+		};
+	}
+
+	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
+		const artifact = await this.capture(url, context);
+		const { size, sourcePath: foundPath } = artifact;
 		const range = url.searchParams.get("range");
 		let start = 0;
 		let end = size;
@@ -79,19 +105,9 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 		const truncated = range === null && size > MAX_ARTIFACT_READ_BYTES;
 		const endExclusive = truncated ? MAX_ARTIFACT_READ_BYTES : Math.min(size, end);
 		start = Math.min(start, size);
-		assertAuthority();
-		let content = captured
-			? captured.readRange({ start, endExclusive })
-			: new TextDecoder().decode(explicit!.readRange(start, endExclusive - start));
-		assertAuthority();
-		if (context?.bindArtifactDelivery) {
-			context.bindArtifactDelivery(() => {
-				assertAuthority();
-				// Reuse the captured generation, never a fresh lookup by name.
-				if (captured) captured.readRange({ start: 0, endExclusive: 0 });
-				else explicit!.close();
-			});
-		} else explicit?.close();
+		let content = artifact.readRange(start, endExclusive);
+		if (context?.bindArtifactDelivery) context.bindArtifactDelivery(artifact.validate);
+		else artifact.close();
 		if (truncated)
 			content += `\n\n[Artifact truncated: first ${MAX_ARTIFACT_READ_BYTES} of ${size} bytes shown; use ?range=start-end for a bounded slice.]`;
 		return {

@@ -7,6 +7,9 @@ import type { Component } from "@gajae-code/tui";
 import { Text } from "@gajae-code/tui";
 import * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
+import { ArtifactProtocolHandler } from "../internal-urls/artifact-protocol";
+import { parseInternalUrl } from "../internal-urls/parse";
+import { InternalUrlRouter } from "../internal-urls/router";
 import type { Theme } from "../modes/theme/theme";
 import { DEFAULT_MAX_COLUMN, type TruncationResult, truncateHead } from "../session/streaming-output";
 import { Ellipsis, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
@@ -17,6 +20,8 @@ import {
 	openArchive,
 	parseArchivePathCandidates,
 } from "./archive-reader";
+import { grepArtifactContent } from "./artifact-grep";
+import { artifactReadContext } from "./artifact-read-context";
 import { confinedGrep } from "./confine-walk";
 import { wrapUntrustedContent } from "./fetch";
 import { createFileRecorder, formatResultPath } from "./file-recorder";
@@ -46,6 +51,14 @@ import {
 import { searchToolDescriptionForSession } from "./session-descriptions";
 import { ToolAbortError, ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
+
+// Match native grep's oversized-file prefix, not read's rendered truncation notice.
+const ARTIFACT_GREP_BYTES = 4 * 1024 * 1024;
+
+interface CapturedSearchArtifact {
+	read(): string;
+	validate(): void;
+}
 
 let searchNativesLoad:
 	| Promise<{ GrepOutputMode: typeof import("@gajae-code/natives")["GrepOutputMode"]; grep: typeof grepFn }>
@@ -345,6 +358,7 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 				unreadable: archiveUnreadable,
 				cleanup: cleanupArchiveScratch,
 			} = await resolveArchiveSearchPaths(paths, this.session.cwd, fetchEnabled, combinedSignal);
+			const artifacts = new Map<string, CapturedSearchArtifact>();
 			let completedResult: AgentToolResult<SearchToolDetails> | undefined;
 			try {
 				throwIfSearchCancelled();
@@ -376,6 +390,28 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 					mcpManager: this.session.getMcpManager?.(),
 					getAuthorizedArtifactsDirs: this.session.getAuthorizedArtifactsDirs,
 					internalUrlAction: "search",
+					captureArtifactPath: async url => {
+						const handler = InternalUrlRouter.instance().getHandler("artifact");
+						if (!(handler instanceof ArtifactProtocolHandler))
+							throw new ToolError("Artifact capture unavailable");
+						const authority = artifactReadContext(this.session);
+						const artifact = await handler.capture(parseInternalUrl(url), authority.context);
+						const file = path.resolve(artifact.sourcePath);
+						authority.validate(file);
+						// Retain proofs, not all input bodies, across a multi-target search.
+						if (!artifacts.has(file))
+							artifacts.set(file, {
+								read() {
+									authority.validate(file);
+									return artifact.readRange(0, Math.min(ARTIFACT_GREP_BYTES, artifact.size));
+								},
+								validate() {
+									authority.validate(file);
+									artifact.validate();
+								},
+							});
+						return file;
+					},
 					surfaceExactFilePaths: true,
 					multipathStatHint: " (`paths` entries must each exist relative to cwd)",
 					signal: combinedSignal,
@@ -409,7 +445,12 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 				// A confined walk runs in a worker sandboxed to the root, so a target swapped
 				// for an outside symlink after the check above cannot be followed.
 				const confinedRoot = getActiveWorkspaceConfinement()?.root;
-				const grep = confinedRoot ? confinedGrep(confinedRoot) : (this.options.grep ?? nativeGrep);
+				const diskGrep = confinedRoot ? confinedGrep(confinedRoot) : (this.options.grep ?? nativeGrep);
+				const grep: typeof grepFn = (options, onMatch) => {
+					const artifact = artifacts.get(options.path);
+					if (!artifact) return diskGrep(options, onMatch);
+					return grepArtifactContent(artifact.read(), options, combinedSignal);
+				};
 				const effectiveOutputMode = GrepOutputMode.Content;
 				// Multi-scope = more than one file may match. We fetch up to
 				// INTERNAL_TOTAL_CAP matches from native grep, then in JS group by
@@ -632,10 +673,8 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 						missingPaths: missingPaths.length > 0 ? missingPaths : undefined,
 					};
 					const text = warningNote ? `No matches found\n${warningNote}` : "No matches found";
-					const noMatchResult = toolResult(details).text(wrapUntrustedContent(text)).done();
-					await cleanupArchiveScratch();
-					throwIfSearchCancelled();
-					return noMatchResult;
+					completedResult = toolResult(details).text(wrapUntrustedContent(text)).done();
+					return completedResult;
 				}
 				const outputLines: string[] = [];
 				let linesTruncated = false;
@@ -754,12 +793,15 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 				}
 				throwIfSearchCancelled();
 				completedResult = resultBuilder.done();
+				return completedResult;
 			} finally {
 				await cleanupArchiveScratch();
+				if (completedResult) {
+					throwIfSearchCancelled();
+					for (const artifact of artifacts.values()) artifact.validate();
+					throwIfSearchCancelled();
+				}
 			}
-			throwIfSearchCancelled();
-			if (!completedResult) throw new Error("Search result assembly did not complete");
-			return completedResult;
 		} catch (error) {
 			const nativeTimedOut = error instanceof Error && error.message === "Aborted: Timeout";
 			if ((timeoutSignal.aborted || targetTimedOut || nativeTimedOut) && !signal?.aborted) {
