@@ -156,6 +156,8 @@ const DEFAULT_ACCEPT_TIMEOUT_MS = 60_000;
 const DEFAULT_CLEANUP_RETRY_MS = 500;
 const MAX_RETAINED_CLEANUP_FAILURES = 32;
 const FAILED_PROMPT = "prompt-terminal-failed";
+// Operate stops with these when it needs an operator. Rerunning checks cannot resolve them.
+const OPERATOR_HOLDS = new Set(["human-check-required", "fallback-codex-exec-requested", "invalid-vanish-receipt"]);
 
 /** The untouched state written by start without --detach. Also require no prior lease or events. */
 export function isUnlaunchedSession(state: SessionState): boolean {
@@ -541,12 +543,23 @@ export class RuntimeOwner {
 			!isTerminal(previous.lifecycle) &&
 			!previous.blockers.includes(FAILED_PROMPT) &&
 			previous.completionEventId &&
-			!previous.promptDispatchPending &&
-			!existing.some(event => event.eventId === previous.completionEventId)
+			!previous.promptDispatchPending
 		) {
-			this.#missingCompletion = { commandId: previous.promptCommandId, eventId: previous.completionEventId };
-			// Older validation writes could displace finalizing before its event append.
-			if (previous.lifecycle !== "finalizing") {
+			const missing = !existing.some(event => event.eventId === previous.completionEventId);
+			// A manual hold cannot become permission to retry, and an occupied event
+			// ID from another command cannot be repaired by a terminal replay.
+			if (
+				previous.blockers.some(blocker => OPERATOR_HOLDS.has(blocker)) ||
+				(!missing && !hasCommandCompletion(previous, existing))
+			) {
+				this.#recoveryFence = "prompt-identity-unknown";
+			} else {
+				if (missing)
+					this.#missingCompletion = { commandId: previous.promptCommandId, eventId: previous.completionEventId };
+			}
+			// Older validation writes could displace finalizing before or after its event
+			// append. Restore the fence so a retry never sends a completed command again.
+			if (previous.lifecycle !== "finalizing" && !this.#recoveryFence) {
 				previous.lifecycle = "finalizing";
 				await this.#framePersistence.writeSessionState(root, previous);
 			}
@@ -1006,13 +1019,13 @@ export class RuntimeOwner {
 			if (state.lifecycle === "finalizing" && (lifecycle === "observing" || lifecycle === "submitted")) {
 				return { state, persisted: false };
 			}
-			// Legacy owners persisted finalizing before appending the terminal.
-			// A missing terminal cannot authorize another send after failed checks.
+			// Failed checks do not undo a dispatch. Keep both bound completions and
+			// incomplete legacy terminals fenced until finalization can be retried.
 			const keepDispatchFence =
 				lifecycle === "blocked" &&
 				state.lifecycle === "finalizing" &&
-				state.promptCommandId === undefined &&
-				!isUndispatchedReview(state, await readEvents(this.#opts.root, this.#opts.sessionId, 0));
+				(!!state.promptCommandId ||
+					!isUndispatchedReview(state, await readEvents(this.#opts.root, this.#opts.sessionId, 0)));
 			if (!keepDispatchFence) state.lifecycle = lifecycle;
 			if (blockers) state.blockers = blockers;
 			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
@@ -1475,7 +1488,7 @@ export class RuntimeOwner {
 		const workspace = state.handle.workspace;
 		const reviewOnly = state.handle.mode === "review";
 		let legacyCommandId: string | undefined;
-		if (state.lifecycle === "finalizing" && state.promptCommandId === undefined) {
+		if (state.lifecycle === "finalizing" && !state.promptCommandId) {
 			const events = await readEvents(this.#opts.root, this.#opts.sessionId, 0);
 			if (!isUndispatchedReview(state, events)) {
 				const transport = this.#opts.transport;
@@ -1533,7 +1546,7 @@ export class RuntimeOwner {
 		const persisted = await this.#persistValidationLifecycle(
 			signal,
 			fin.completed ? "completed" : "blocked",
-			fin.completed ? (legacyCommandId ? [] : undefined) : fin.blockers,
+			fin.completed ? (legacyCommandId || state.promptCommandId ? [] : undefined) : fin.blockers,
 		);
 		if (!persisted.persisted) {
 			return this.#response(persisted.state, { canceled: signal.aborted, finalize: fin }, false);
