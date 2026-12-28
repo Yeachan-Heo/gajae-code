@@ -23,6 +23,7 @@ import { YAML } from "bun";
 import { absoluteConfigPath, type LoadResult } from "../config/config-file";
 import { withFileLock } from "../config/file-lock";
 import { admitsDiscoveredEndpointTypes, fetchOpenAIModelsDiscovery } from "../config/internal/openai-models-discovery";
+import { markProviderReloadPending } from "../config/internal/provider-commit";
 import {
 	isValidProviderDisplayName,
 	type ModelOverride,
@@ -192,7 +193,7 @@ export interface ProviderSetupInput {
  * nothing it checked can change before the new file is in place. Throwing instead of renaming leaves
  * models.yml unchanged. The rename must happen before this returns.
  */
-export type ModelsConfigCommit = (rename: () => void) => void;
+export type ModelsConfigCommit = (rename: () => void, stagedFile: string) => void;
 
 export interface ProviderSetupResult {
 	providerId: string;
@@ -1025,7 +1026,7 @@ async function writeModelsConfig(
 			options.commit(() => {
 				fsSync.renameSync(tempPath, modelsPath);
 				renamed = true;
-			});
+			}, tempPath);
 			if (!renamed) throw new Error("Provider setup did not commit the models config.");
 		} else await fs.rename(tempPath, modelsPath);
 		try {
@@ -1335,11 +1336,11 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 			try {
 				if (needsFence(replacedEntry) || (!replacedEntry && !sdkFenced)) {
 					await withCredentialStore(async store => {
-						await publish(rename => {
+						await publish((rename, stagedFile) => {
 							const commit = (): void => {
 								if (replacedEntry) assertNoInheritedCredential(store, replacedEntry);
 								else assertBoundCredentials(store);
-								if (input.commit) input.commit(rename);
+								if (input.commit) input.commit(rename, stagedFile);
 								else rename();
 							};
 							if (store.underCredentialWriteLock) store.underCredentialWriteLock(commit);
@@ -1720,7 +1721,7 @@ export interface DiscoveryCatalogRefresher {
 	getProviderDiscoveryState(providerId: string): { status: string; error?: string } | undefined;
 }
 
-export type CommitReload = { hold(): void; release(): void; reload(): Promise<void> };
+export type CommitReload = { hold(stagedFile: string): void; release(): void; reload(): Promise<void> };
 
 /**
  * Take the catalog queue slot synchronously before rename, closing dispatch admission.
@@ -1734,9 +1735,10 @@ export function reloadAtCommit(
 	const written = Promise.withResolvers<void>();
 	let queued: Promise<void> | undefined;
 	return {
-		hold: () => {
+		hold: stagedFile => {
 			if (queued) return;
-			queued = registry.refresh("offline", credentialSessionId, written.promise);
+			const clearPending = markProviderReloadPending(stagedFile);
+			queued = registry.refresh("offline", credentialSessionId, written.promise).then(clearPending);
 			queued.catch(() => undefined);
 		},
 		release: () => written.resolve(),
@@ -1752,8 +1754,8 @@ export async function addLiveApiCompatibleProvider(
 	const commit = reloadAtCommit(registry, credentialSessionId);
 	const result = await addApiCompatibleProvider({
 		...input,
-		commit: rename => {
-			commit.hold();
+		commit: (rename, stagedFile) => {
+			commit.hold(stagedFile);
 			rename();
 		},
 	}).finally(commit.release);

@@ -15,6 +15,7 @@ import { createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { reloadAtCommit } from "@gajae-code/coding-agent/setup/provider-onboarding";
 import { getAgentDbPath, getAgentDir, hookFetch, logger, Snowflake, setAgentDir } from "@gajae-code/utils";
 
 setDefaultTimeout(20_000);
@@ -4613,6 +4614,42 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				});
 			}
 		}
+
+		test("a fresh registry refuses an unrelated default after rename until the committing reload settles", async () => {
+			const provider = "fixture-commit";
+			await seedProviders({ [provider]: OLD });
+			using hosts = recordHosts(() => ["fallback-model"]);
+			const modelsPath = path.join(tempDir, "models.yml");
+			const staged = path.join(tempDir, "staged.yml");
+			const old = await Bun.file(modelsPath).text();
+			await Bun.write(staged, old.replace(OLD, NEW));
+			const previous = modelRegistry;
+			const commit = reloadAtCommit(previous, commitScope);
+			commit.hold(staged);
+			const options = () =>
+				commitSessionOptions(
+					commitSession(`${provider}/removed`),
+					Settings.isolated({ modelRoles: { default: `${provider}/fallback-model` } }),
+				);
+			try {
+				fs.renameSync(staged, modelsPath);
+				modelRegistry = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
+				await modelRegistry.refresh("offline");
+				const error = await startupError(options());
+				expect(error.message).toContain("is no longer available after its provider configuration changed");
+				expect(hosts.seen).toContain(NEW);
+			} finally {
+				commit.release();
+				await commit.reload();
+				await previous.dispose();
+			}
+			const { session } = await createAgentSession(options());
+			try {
+				expect(session.model?.id).toBe("fallback-model");
+			} finally {
+				await session.dispose();
+			}
+		});
 
 		test("a settings fallback taken while the saved id is missing is rebound after a commit", async () => {
 			await seedProviders({ "fixture-commit": OLD });

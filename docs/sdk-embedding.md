@@ -529,6 +529,15 @@ need no endpoint listing. Discovered successors require a current listing for th
 session's credential. The SDK rebuilds model-dependent prompt guidance before the
 first turn when the model selector or intent-field support changes.
 
+Provider setup creates an empty private `.gjc-provider-reload-*` directory beside
+the staged configuration before rename. Its name identifies the file, not the
+credential. A new registry that sees that pending generation cannot silently
+substitute an unrelated default for a missing saved model. A completed reload
+removes its own marker. After an interrupted setup, explicitly select a model or
+repeat provider setup; a new configuration file does not inherit the old marker.
+Shared restores also detect offline and static catalog reloads. Checking a saved
+model's listing or credential does not attach that credential to shared catalog rows.
+
 A provider configuration change may evict cached models before discovery finishes.
 For a still-registered provider, even an absent row does not prove
 removal: a current listing must exclude the selected model. A failed or missing listing

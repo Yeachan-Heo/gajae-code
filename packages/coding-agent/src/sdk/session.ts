@@ -68,6 +68,7 @@ import { loadCapability, reset as resetCapabilities } from "../capability";
 import { type Rule, ruleCapability, setActiveRules } from "../capability/rule";
 import type { SourceMeta } from "../capability/types";
 import { AUTOROUTING_INACTIVE_WARNING } from "../config/autorouting-contract";
+import { providerReloadPending } from "../config/internal/provider-commit";
 import { isAuthenticatedOrKeyless } from "../config/model-auth";
 import {
 	isSessionCredentialPinBlocking,
@@ -2488,7 +2489,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				return false;
 			}
 			const key = await modelRegistry
-				.getApiKey(candidate, credentialSessionId, { credentialSelector })
+				.getApiKey(candidate, credentialSessionId, { credentialSelector, applyAuthHeaders: false })
 				.catch(error => {
 					if (isCredentialPinBlocking(candidate.provider)) return undefined;
 					if (credentialSelector) {
@@ -2706,7 +2707,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// expired access token is refreshed here, exactly as the first request
 			// would, instead of leaving the target undiscovered and rejected.
 			try {
-				await modelRegistry.getApiKeyForProvider(startupPinTarget.provider, credentialSessionId);
+				await modelRegistry.getApiKeyForProvider(startupPinTarget.provider, credentialSessionId, undefined, {
+					applyAuthHeaders: false,
+				});
 			} catch (error) {
 				logger.debug("Pinned startup credential did not resolve before model discovery", {
 					provider: startupPinTarget.provider,
@@ -2778,6 +2781,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// A selecting restore acquired across a commit reload or restarted after one: the reload or the
 		// first attempt may have cached a previous endpoint's rows, which cleanup and discovery skip.
 		// Cleared only by an exact rebind with current-endpoint evidence.
+		// A process can die after the atomic rename but before the registry publishes the reload.
+		// Only the exact on-disk generation carries that interruption into a fresh registry.
+		const interruptedOnDisk =
+			restoresSavedChain && !pendingAtBaseline && providerReloadPending(modelRegistry.getModelsConfigPath());
 		let selectionInterrupted = sharedRestore && pendingAtBaseline;
 		// Selector that produced the restored saved-chain model, so a commit-interrupted restore can
 		// validate the model under that entry's semantics (concrete id, fallback entry, or glob).
@@ -7111,7 +7118,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			selectionCommitBaseline !== undefined &&
 			(modelSelectedCommitGeneration ?? modelRegistry.savedModelCommitGeneration) !== selectionCommitBaseline;
 		if (
-			(selectionInterrupted || commitBeforeModelSelection || postCommitFallbackSelected) &&
+			(interruptedOnDisk || selectionInterrupted || commitBeforeModelSelection || postCommitFallbackSelected) &&
 			model &&
 			!modelFromSavedChain
 		) {
@@ -7191,7 +7198,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					remaining = successors;
 					continue;
 				}
-				if (!isAuthenticatedOrKeyless(await modelRegistry.getApiKey(current, credentialSessionId))) {
+				if (
+					!isAuthenticatedOrKeyless(
+						await modelRegistry.getApiKey(current, credentialSessionId, { applyAuthHeaders: false }),
+					)
+				) {
 					remaining = remaining.slice(resolved.activeIndex + 1);
 					continue;
 				}
@@ -7248,8 +7259,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					// Missing current-endpoint evidence is not removal: only a successful current listing
 					// that excluded the model may unlock a saved-chain successor.
 					return (
-						isAuthenticatedOrKeyless(await modelRegistry.getApiKey(catalogModel, credentialSessionId)) &&
-						(await modelRegistry.isModelExcludedByCurrentEndpoint(catalogModel, credentialSessionId))
+						isAuthenticatedOrKeyless(
+							await modelRegistry.getApiKey(catalogModel, credentialSessionId, { applyAuthHeaders: false }),
+						) && (await modelRegistry.isModelExcludedByCurrentEndpoint(catalogModel, credentialSessionId))
 					);
 				};
 				try {
@@ -7273,7 +7285,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								}
 							}
 						}
-						if (rebound && !isAuthenticatedOrKeyless(await modelRegistry.getApiKey(rebound, credentialSessionId)))
+						if (
+							rebound &&
+							!isAuthenticatedOrKeyless(
+								await modelRegistry.getApiKey(rebound, credentialSessionId, { applyAuthHeaders: false }),
+							)
+						)
 							rebound = undefined;
 					}
 				} finally {

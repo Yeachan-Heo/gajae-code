@@ -4705,7 +4705,9 @@ export class ModelRegistry {
 
 	// Resolve the same scoped credential as a normal lookup without rendering it onto shared rows.
 	#savedModelEvidenceKey(provider: string, sessionId: string | undefined, baseUrl: string | undefined) {
-		return this.getApiKeyForProvider(provider, sessionId, baseUrl, { applyAuthHeaders: false }).catch(() => undefined);
+		return this.getApiKeyForProvider(provider, sessionId, baseUrl, { applyAuthHeaders: false }).catch(
+			() => undefined,
+		);
 	}
 
 	/**
@@ -10443,6 +10445,8 @@ export class ModelRegistry {
 			credentialSelector?: AuthCredentialSelector;
 			preferredCredentialSelector?: AuthCredentialSelector;
 			signal?: AbortSignal;
+			/** @internal A selection probe must not attach credentials to a shared model. */
+			applyAuthHeaders?: boolean;
 		} = {},
 	): Promise<string | undefined> {
 		this.#refreshRotatingConfigApiKey(model.provider);
@@ -10461,7 +10465,7 @@ export class ModelRegistry {
 				signal: options.signal,
 			}),
 		);
-		this.#applyEffectiveAuthHeader(model, apiKey);
+		if (options.applyAuthHeaders !== false) this.#applyEffectiveAuthHeader(model, apiKey);
 		return apiKey;
 	}
 

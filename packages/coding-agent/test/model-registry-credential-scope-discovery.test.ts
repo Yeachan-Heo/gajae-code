@@ -289,6 +289,8 @@ describe("model discovery credential scopes", () => {
 			expect(await registry.isModelExcludedByCurrentEndpoint(saved!, "scope-a")).toBe(true);
 			expect(shared?.headers?.Authorization).toBeUndefined();
 			expect(await registry.hasCurrentModelEvidence(listed!, "scope-a")).toBe(true);
+			expect(await registry.getApiKey(listed!, "scope-a", { applyAuthHeaders: false })).toBe("scope-a-key");
+			expect(shared?.headers?.Authorization).toBeUndefined();
 			expect(registry.find(provider, "listed-model", "scope-b")?.headers?.Authorization).toBeUndefined();
 			// Scope B cannot resolve its own key, so scope A's listing cannot answer for it.
 			expect(await registry.getApiKey(listed!, "scope-b")).toBeUndefined();
