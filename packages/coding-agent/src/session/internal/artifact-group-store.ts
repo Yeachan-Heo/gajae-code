@@ -169,17 +169,12 @@ export function readCommittedArtifact(
 	}
 }
 
-interface ArtifactGroupPresentSlot {
-	readonly id: number;
-	readonly slot: ArtifactGroupExpectedSlot;
-}
-
 function inspectArtifactGroupStateVerified(
 	parent: ManagedSessionDescendantStore,
 	binding: ArtifactNamespaceBinding,
 	transaction: ArtifactGroupIdentity,
 	intent: Buffer,
-	present: readonly ArtifactGroupPresentSlot[],
+	slots: ArtifactGroupExpectation["slots"],
 ): ArtifactGroupInspection {
 	openArtifactNamespace(parent, binding).close();
 	const payload = readOnlyChild(parent, binding.payload);
@@ -209,7 +204,13 @@ function inspectArtifactGroupStateVerified(
 		if (journal ? !journal.equals(intent) : commit) throw new Error("artifact_group_intent_mismatch");
 
 		const items: ArtifactGroupItem[] = [];
-		for (const { id, slot } of present) {
+		for (const [offset, slot] of slots.entries()) {
+			const id = transaction.start + offset;
+			if (!slot) {
+				// A gap consumes its ID. No body or reference can belong to that slot.
+				if (observe(id, "ref", 0) || observe(id, "body", 0)) throw new Error("artifact_group_gap_occupied");
+				continue;
+			}
 			const reference = observe(id, "ref", MAX_ARTIFACT_REFERENCE_BYTES);
 			if (!reference && commit) throw new Error("artifact_group_reference_missing");
 			let expected: string | undefined;
@@ -272,17 +273,14 @@ export function inspectArtifactGroupState(
 	const transaction = validateArtifactGroupIdentity(expectation.transaction);
 	if (transaction.generation !== binding.generation) throw new Error("artifact_group_generation_mismatch");
 	const { bytes: intent, slots: rawSlots } = encodeArtifactGroupIntent(transaction, expectation.slots);
-	const present: ArtifactGroupPresentSlot[] = [];
 	let total = 0;
-	for (let offset = 0; offset < rawSlots.length; offset += 1) {
-		const slot = rawSlots[offset];
+	for (const slot of rawSlots) {
 		if (!slot) continue;
 		total += slot.size;
 		if (total > MANAGED_SESSION_READ_RANGE_MAX_BYTES) throw new RangeError("artifact_group_capacity_exceeded");
-		present.push({ id: transaction.start + offset, slot });
 	}
 	try {
-		return inspectArtifactGroupStateVerified(parent, binding, transaction, intent, present);
+		return inspectArtifactGroupStateVerified(parent, binding, transaction, intent, rawSlots);
 	} catch {
 		return Object.freeze({ status: "unknown", transaction });
 	}

@@ -192,6 +192,27 @@ describe.skipIf(process.platform !== "linux")("artifact group resume inspection"
 		expect(gapPresent.status).toBe("unknown");
 	});
 
+	it.serial("refuses stray gap evidence both before and after the commit marker is removed", async () => {
+		const { parent, binding } = await setup();
+		const slots = [first, null];
+		const transaction = publishArtifactGroup(parent, binding, slots);
+		const inspect = () =>
+			inspectArtifactGroupState(parent, binding, { transaction, slots: expectedSlots(slots) }).status;
+		const shard = shardPath(binding, transaction.start);
+		for (const marker of [true, false]) {
+			if (!marker) await fsp.unlink(path.join(shard, "0.commit"));
+			expect(inspect()).toBe(marker ? "committed" : "uncommitted");
+			for (const leaf of ["1.body", "1.ref"]) {
+				const file = path.join(shard, leaf);
+				await fsp.writeFile(file, leaf.endsWith("body") ? "" : "stray", { mode: 0o600 });
+				const before = snapshotTree(parent.dir);
+				expect(inspect()).toBe("unknown");
+				expect(snapshotTree(parent.dir)).toEqual(before);
+				await fsp.unlink(file);
+			}
+		}
+	});
+
 	it.serial("returns unknown when expected references, bodies, intent, or commit evidence is missing", async () => {
 		for (const leaf of ["0.intent", "0.body", "0.ref"]) {
 			const { parent, binding } = await setup();
