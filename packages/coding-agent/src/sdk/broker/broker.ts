@@ -4821,12 +4821,29 @@ export class Broker {
 				// Retain the durable pre-proof state when uncertainty cannot be appended.
 			}
 		};
-		const persistClosed = async (): Promise<boolean> => {
+		const persistClosed = async (provenNoLaunch: boolean): Promise<boolean> => {
 			const current = store.claim(claim.lifecycleIdentity);
 			if (!current) return false;
 			if (current.state === "closed") return true;
 			if (current.authorityRef !== undefined || current.substrateProof !== undefined) return false;
 			if (current.state !== "substrate_starting" && current.state !== "uncertain") return false;
+			// A proven-unlaunched claim may still own a prepared worktree and its preserved
+			// backup. Settle both before closing the claim or releasing its reservation;
+			// retain the claim for recovery when safe settlement is not proven.
+			if (provenNoLaunch && current.worktree) {
+				let settled = false;
+				try {
+					settled = reconcilePreparedWorktree(current);
+				} catch {
+					settled = false;
+				}
+				if (!settled) return false;
+				try {
+					releasePreparedWorktreeBackup(worktreePlanFromIntent(current.worktree));
+				} catch {
+					return false;
+				}
+			}
 			try {
 				await store.persistTransition(current.lifecycleIdentity, {
 					claimId: current.claimId,
@@ -4839,7 +4856,7 @@ export class Broker {
 				return false;
 			}
 		};
-		if (outcome.kind === "absent") return (await persistClosed()) ? "closed" : "uncertain";
+		if (outcome.kind === "absent") return (await persistClosed(true)) ? "closed" : "uncertain";
 		if (outcome.kind === "uncertain") {
 			await persistUncertain("headless");
 			return "uncertain";
@@ -4851,14 +4868,14 @@ export class Broker {
 		} catch {
 			verdict = "mismatch";
 		}
-		if (verdict === "gone") return (await persistClosed()) ? "closed" : "uncertain";
+		if (verdict === "gone") return (await persistClosed(false)) ? "closed" : "uncertain";
 		if (verdict !== "verified") {
 			await persistUncertain(proof.substrateKind);
 			return "uncertain";
 		}
 		try {
 			await provider.close(proof);
-			if ((await provider.verify(proof)) === "gone") return (await persistClosed()) ? "closed" : "uncertain";
+			if ((await provider.verify(proof)) === "gone") return (await persistClosed(false)) ? "closed" : "uncertain";
 		} catch {
 			// Retain uncertainty below.
 		}

@@ -153,11 +153,60 @@ async function spawnProcessGroup(
 	}
 }
 
-/** Worktree preparation must never run repository hooks before child restrictions apply. */
-const GIT_HOOK_SUPPRESSION_ARGS = ["-c", "core.hooksPath="] as const;
+/** Worktree preparation must never run repository hooks or configured filter commands. */
+const GIT_PREPARATION_POLICY_BASE_ARGS = ["-c", "core.hooksPath=", "-c", "core.fsmonitor=false"] as const;
+
+/**
+ * A Git configuration policy for worktree preparation. Checkout evaluates `.gitattributes`
+ * filter drivers from effective Git config, so suppress every configured smudge/process/clean
+ * driver before running checkout in the Broker's OS-user context.
+ */
+function worktreeGitPolicyArgs(cwd: string): string[] {
+	const args: string[] = [...GIT_PREPARATION_POLICY_BASE_ARGS];
+	const result = Bun.spawnSync(
+		[
+			"git",
+			...GIT_PREPARATION_POLICY_BASE_ARGS,
+			"config",
+			"--includes",
+			"--name-only",
+			"--get-regexp",
+			"^filter\\..*\\.(smudge|process|clean|required)$",
+		],
+		{
+			env: projectSafeSpawnEnv(),
+			cwd,
+			stdout: "pipe",
+			stderr: "pipe",
+		},
+	);
+	if (result.exitCode === 1) return args;
+	if (result.exitCode !== 0) {
+		const stderr = sanitizeWorktreeDiagnostic(result.stderr.toString().trim());
+		throw new Error(stderr || "Unable to inspect Git filter configuration for worktree preparation.");
+	}
+	const drivers = new Set<string>();
+	for (const line of result.stdout.toString().split(/\r?\n/)) {
+		const match = /^filter\.(.+)\.(?:smudge|process|clean|required)$/iu.exec(line.trim());
+		if (match?.[1]) drivers.add(match[1]);
+	}
+	for (const driver of drivers) {
+		args.push(
+			"-c",
+			`filter.${driver}.smudge=`,
+			"-c",
+			`filter.${driver}.process=`,
+			"-c",
+			`filter.${driver}.clean=`,
+			"-c",
+			`filter.${driver}.required=false`,
+		);
+	}
+	return args;
+}
 
 function runGit(cwd: string, args: string[]): string {
-	const result = Bun.spawnSync(["git", ...GIT_HOOK_SUPPRESSION_ARGS, ...args], {
+	const result = Bun.spawnSync(["git", ...worktreeGitPolicyArgs(cwd), ...args], {
 		env: projectSafeSpawnEnv(),
 		cwd,
 		stdout: "pipe",
@@ -169,13 +218,17 @@ function runGit(cwd: string, args: string[]): string {
 }
 
 function tryRunGit(cwd: string, args: string[]): string | null {
-	const result = Bun.spawnSync(["git", ...GIT_HOOK_SUPPRESSION_ARGS, ...args], {
-		env: projectSafeSpawnEnv(),
-		cwd,
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	return result.exitCode === 0 ? result.stdout.toString().trim() : null;
+	try {
+		const result = Bun.spawnSync(["git", ...worktreeGitPolicyArgs(cwd), ...args], {
+			env: projectSafeSpawnEnv(),
+			cwd,
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		return result.exitCode === 0 ? result.stdout.toString().trim() : null;
+	} catch {
+		return null;
+	}
 }
 
 function sanitizePathToken(value: string): string {
@@ -571,7 +624,7 @@ function reuseDetachedLaunchHead(plan: GjcLaunchWorktreePlan, existingHead: stri
 	if (!isCommitAncestor(plan.worktreePath, existingHead, plan.baseRef)) {
 		throw new Error(formatWorktreeDiverged(plan.worktreePath, existingHead, plan.baseRef));
 	}
-	runGit(plan.worktreePath, [...GIT_HOOK_SUPPRESSION_ARGS, "checkout", "--detach", plan.baseRef]);
+	runGit(plan.worktreePath, ["checkout", "--detach", plan.baseRef]);
 }
 
 function resolveOptionalWorktreeName(args: string[], index: number): { name: string | null; nextIndex: number } {
@@ -1347,7 +1400,7 @@ function ensureLaunchWorktreeSync(
 					}
 				: evacuation;
 		try {
-			const result = Bun.spawnSync(["git", ...GIT_HOOK_SUPPRESSION_ARGS, ...args], {
+			const result = Bun.spawnSync(["git", ...worktreeGitPolicyArgs(plan.repoRoot), ...args], {
 				env: projectSafeSpawnEnv(),
 				cwd: plan.repoRoot,
 				stdout: "pipe",
@@ -1494,7 +1547,7 @@ export async function ensureLaunchWorktreeCancellable(
 				: evacuation;
 		try {
 			const result = await spawnProcessGroup(
-				["git", ...GIT_HOOK_SUPPRESSION_ARGS, ...args],
+				["git", ...worktreeGitPolicyArgs(plan.repoRoot), ...args],
 				plan.repoRoot,
 				options,
 				timeout,

@@ -5,7 +5,11 @@ import * as path from "node:path";
 import { AuthStorage } from "@gajae-code/ai/core";
 import { getAgentDbPath } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async/job-manager";
-import { DependencyPreparationTimeoutError, planLaunchWorktree } from "../src/gjc-runtime/launch-worktree";
+import {
+	DependencyPreparationTimeoutError,
+	ensureLaunchWorktree,
+	planLaunchWorktree,
+} from "../src/gjc-runtime/launch-worktree";
 import { reserveLaunchWorktree } from "../src/gjc-runtime/launch-worktree-reservation";
 import { Broker, type SpawnQ26Reconciliation, type SpawnRegistrationRequest } from "../src/sdk/broker/broker";
 import { deriveIdempotencyIdentity, getBrokerIdentityKey } from "../src/sdk/broker/identity";
@@ -524,6 +528,68 @@ async function fixture(
 			grant.revoke();
 			auth.close();
 		},
+	};
+}
+
+async function createGitWorkspace(root: string) {
+	const cwd = path.join(root, "workspace");
+	await fs.mkdir(cwd, { recursive: true });
+	const run = (...args: string[]) => {
+		const result = Bun.spawnSync(["git", ...args], {
+			cwd,
+			stdout: "pipe",
+			stderr: "pipe",
+			env: {
+				...process.env,
+				GIT_CONFIG_NOSYSTEM: "1",
+				GIT_AUTHOR_NAME: "Test",
+				GIT_AUTHOR_EMAIL: "test@example.invalid",
+				GIT_COMMITTER_NAME: "Test",
+				GIT_COMMITTER_EMAIL: "test@example.invalid",
+			},
+		});
+		if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
+		return result.stdout.toString();
+	};
+	run("init", "-q", "-b", "main");
+	await Bun.write(path.join(cwd, ".gitignore"), "/.worktrees/\n");
+	await Bun.write(path.join(cwd, "README.md"), "fixture\n");
+	run("add", ".gitignore", "README.md");
+	run("commit", "-q", "-m", "init");
+	return { cwd, run };
+}
+
+async function seedUnprovedWorktreeClaim(root: string, cwd: string, name: string) {
+	const planned = planLaunchWorktree(cwd, { enabled: true, detached: false, name });
+	if (!planned.enabled) throw new Error("expected worktree plan");
+	const ownershipProof = `${name}-ownership-proof`;
+	const plan = { ...planned, ownershipProof };
+	const store = new SpawnAuthorityStore(root, await getBrokerIdentityKey(root));
+	await store.open();
+	const claim = await store.claimOrJoin(`${name}-claim`, "a".repeat(64), "a".repeat(64), "parent-session", {
+		version: 1,
+		repoRoot: path.resolve(planned.repoRoot),
+		worktreePath: path.resolve(planned.worktreePath),
+		detached: planned.detached,
+		baseRef: planned.baseRef,
+		branchName: planned.branchName!,
+		existedBefore: false,
+		branchExistedBefore: false,
+		ownershipProof,
+	});
+	if (claim.kind !== "owner") throw new Error("expected worktree claim owner");
+	ensureLaunchWorktree(plan);
+	await store.persistTransition(`${name}-claim`, {
+		claimId: claim.claim.claimId,
+		from: "prepared",
+		to: "substrate_starting",
+		childId: `${name}-child`,
+		launchCwd: plan.worktreePath,
+	});
+	return {
+		plan,
+		claim,
+		sidecar: path.join(path.dirname(plan.worktreePath), `.gjc-owner-${path.basename(plan.worktreePath)}`),
 	};
 }
 
@@ -1498,6 +1564,42 @@ describe("connection-owned parent spawn admission", () => {
 			expect(f.recoverLocator).toEqual({ childSessionId: "unproved-child", cwd: root });
 			for (let i = 0; i < HOSTED_CHILDREN_PER_ROOT; i++) await f.spawn(`replacement-${i}`);
 			await expect(f.spawn("excess")).rejects.toMatchObject({ code: "capacity" });
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("reconciles a proven-unlaunched worktree and backup before closing its no-proof parent claim", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-worktree-absent-"));
+		const { cwd } = await createGitWorkspace(root);
+		const { plan, sidecar } = await seedUnprovedWorktreeClaim(root, cwd, "unproved-worktree");
+		expect(await fs.stat(plan.worktreePath)).toBeTruthy();
+		expect(await fs.stat(sidecar)).toBeTruthy();
+		const f = await fixture("supported", false, root, false, false, { kind: "absent" });
+		try {
+			const claim = (await f.store()).claims().find(c => c.lifecycleIdentity === "unproved-worktree-claim");
+			expect(claim?.state).toBe("closed");
+			expect(await fs.stat(plan.worktreePath).catch(() => null)).toBeNull();
+			expect(await fs.stat(sidecar).catch(() => null)).toBeNull();
+			const branch = Bun.spawnSync(["git", "show-ref", "--verify", "--quiet", `refs/heads/${plan.branchName}`], {
+				cwd,
+			});
+			expect(branch.exitCode).not.toBe(0);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("retains a no-proof parent claim when its worktree holds user changes", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-worktree-dirty-"));
+		const { cwd } = await createGitWorkspace(root);
+		const { plan } = await seedUnprovedWorktreeClaim(root, cwd, "dirty-worktree");
+		await Bun.write(path.join(plan.worktreePath, "user-notes.txt"), "keep these files\n");
+		const f = await fixture("supported", false, root, false, false, { kind: "absent" });
+		try {
+			const claim = (await f.store()).claims().find(c => c.lifecycleIdentity === "dirty-worktree-claim");
+			expect(claim?.state).not.toBe("closed");
+			expect(await Bun.file(path.join(plan.worktreePath, "user-notes.txt")).text()).toBe("keep these files\n");
 		} finally {
 			await f.dispose();
 		}
@@ -2498,6 +2600,56 @@ describe("connection-owned parent spawn admission", () => {
 				expect(response.ok).toBe(true);
 				await expect(fs.stat(response.result.cwd)).resolves.toBeTruthy();
 				expect(await fs.stat(marker).catch(() => null)).toBeNull();
+			} finally {
+				await f.dispose();
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"does not run configured Git smudge or process filters during model-triggered worktree preparation",
+		async () => {
+			const f = await fixture("supported", false, undefined, false, true);
+			try {
+				const smudgeMarker = path.join(f.root, "smudge-filter-ran");
+				const processMarker = path.join(f.root, "process-filter-ran");
+				const run = (...args: string[]) => {
+					const result = Bun.spawnSync(["git", ...args], {
+						cwd: f.cwd,
+						stdout: "pipe",
+						stderr: "pipe",
+						env: {
+							...process.env,
+							GIT_CONFIG_NOSYSTEM: "1",
+							GIT_AUTHOR_NAME: "Test",
+							GIT_AUTHOR_EMAIL: "test@example.invalid",
+							GIT_COMMITTER_NAME: "Test",
+							GIT_COMMITTER_EMAIL: "test@example.invalid",
+						},
+					});
+					if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
+					return result.stdout.toString();
+				};
+				await Bun.write(path.join(f.cwd, ".gitattributes"), "*.txt filter=gjcsmudge\n*.proc filter=gjcprocess\n");
+				await Bun.write(path.join(f.cwd, "filtered.txt"), "raw text\n");
+				await Bun.write(path.join(f.cwd, "filtered.proc"), "raw process\n");
+				run("add", ".gitattributes", "filtered.txt", "filtered.proc");
+				run("commit", "-q", "-m", "add filtered files");
+				run("config", "filter.gjcsmudge.smudge", `cat; echo ran >> "${smudgeMarker}"`);
+				run("config", "filter.gjcsmudge.required", "true");
+				run("config", "filter.gjcprocess.process", `sh -c 'echo ran >> "${processMarker}"; exit 1'`);
+				run("config", "filter.gjcprocess.required", "true");
+				const response = (await f.owner.global(
+					"subsession.spawn",
+					{ task: "filter-safe worktree", cwd: f.cwd, worktree: true },
+					{ idempotencyKey: "worktree-filter-safe" },
+				)) as { ok: true; result: { cwd: string } };
+				expect(response.ok).toBe(true);
+				await expect(fs.stat(response.result.cwd)).resolves.toBeTruthy();
+				expect(await fs.stat(smudgeMarker).catch(() => null)).toBeNull();
+				expect(await fs.stat(processMarker).catch(() => null)).toBeNull();
+				expect(await Bun.file(path.join(response.result.cwd, "filtered.txt")).text()).toBe("raw text\n");
+				expect(await Bun.file(path.join(response.result.cwd, "filtered.proc")).text()).toBe("raw process\n");
 			} finally {
 				await f.dispose();
 			}
