@@ -2564,6 +2564,57 @@ describe("AgentSession active model rebind after a provider configuration change
 				expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
 			});
 
+			it("preserves measured usage when validating a smaller refreshed contextWindow", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				const currentModel = session.model;
+				if (!currentModel) throw new Error("Expected an active model");
+				session.agent.appendMessage({
+					role: "assistant",
+					content: [{ type: "text", text: "short reply" }],
+					api: currentModel.api,
+					provider: currentModel.provider,
+					model: currentModel.id,
+					usage: {
+						input: 30_000,
+						output: 1000,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 31_000,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: Date.now() - 10_000,
+				});
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, { contextWindow: 25_000 }));
+				await registry.refresh("offline");
+				release.resolve();
+
+				await prompting;
+				expect(a.hits.count).toBe(0);
+				expect(session.model?.contextWindow).toBe(32_768);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage: unavailableMessage,
+				});
+			});
+
 			it("admits manual compaction after a metadata-only refresh without discovery evidence", async () => {
 				const a = endpoint();
 				const { session, registry, modelsPath } = await sdkSetup(a.url);

@@ -45375,11 +45375,9 @@ export class AgentSession {
 
 	/** Estimate the exact prepared provider context against the compaction heuristic. */
 	#estimatePreparedContextTokens(messages: readonly AgentMessage[]): number {
-		const latestCompaction = getLatestCompactionEntry(this.sessionManager.getBranch());
-		const boundaryTs = latestCompaction ? new Date(latestCompaction.timestamp).getTime() : 0;
 		return this.#estimateContextTokensWith(
 			message => this.#estimateMessageCompactionDeltaTokens(message),
-			boundaryTs,
+			undefined,
 			undefined,
 			messages,
 		).tokens;
