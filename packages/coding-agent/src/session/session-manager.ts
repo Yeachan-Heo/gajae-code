@@ -19058,8 +19058,8 @@ export class SessionManager {
 					written.size !== bytes.byteLength ||
 					written.sha256 !== crypto.createHash("sha256").update(bytes).digest("hex")
 				)
-					// The kept, now stale identity fails every later write closed; undefined would not.
-					throw new ManagedAppendIdentityMismatchError(relativePath);
+					// Replacement succeeded. Keep the stale fence but never invite a second append.
+					throw new ManagedCommittedMutationError("replace", new ManagedAppendIdentityMismatchError(relativePath));
 				this.#managedPersistExpectedIdentity = written;
 				this.#publishCommitMarkerFromCurrentTranscriptSync();
 				return;
@@ -19932,7 +19932,8 @@ export class SessionManager {
 		try {
 			await this.flush();
 		} catch (error) {
-			if (error === undefined || error !== this.getAppendIdentityMismatch()) throw error;
+			if (error === undefined || error !== this.getAppendIdentityMismatch() || this.hasUncertainTranscriptWrite())
+				throw error;
 		}
 	}
 
@@ -20285,6 +20286,14 @@ export class SessionManager {
 			!this.#persistWriter &&
 			this.#persistError instanceof ManagedAppendIdentityMismatchError
 		) {
+			// A refused repair cannot resolve a previous partial write. Release the stale
+			// owner without retrying the rewrite or reporting a clean close.
+			if (this.hasUncertainTranscriptWrite()) {
+				const failure = this.#persistError;
+				this.#strictWriterSettled = true;
+				const cleanup = await this.#releaseStrictCloseResources();
+				return { kind: "close_unknown", error: cleanup ? new AggregateError([failure, cleanup]) : failure };
+			}
 			this.#needsFullRewriteOnNextPersist = false;
 			this.#diskFullRepairExpected = undefined;
 			this.#plainDiskFullRepairPending = false;

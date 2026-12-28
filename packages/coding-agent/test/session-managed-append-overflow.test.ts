@@ -674,12 +674,19 @@ describe("SessionManager managed append overflow recovery", () => {
 			});
 			let latched: unknown;
 			try {
-				expect(() => manager.appendMessage({ role: "user", content: "second", timestamp: 2 })).toThrow();
+				const outcome = await manager.appendMessageDurably({ role: "user", content: "second", timestamp: 2 });
 				latched = manager.getLatchedPersistenceFailure();
 				expect(latched).toBeInstanceOf(Error);
 				expect(isEmbeddedWriteUncertain(session)).toBe(true);
 				expect(isEmbeddedAppendRefused(session)).toBe(false);
-				expect(await Bun.file(sessionFile).text()).toContain("second");
+				const published = await Bun.file(sessionFile).text();
+				expect(published).toContain("second");
+				expect(outcome.kind).toBe("unknown");
+				if (outcome.kind === "unknown") {
+					expect(typeof outcome.id).toBe("string");
+					expect(published).toContain(`"id":"${outcome.id}"`);
+				}
+				if (failureKind === "peer append after publish") expect(published).toContain('"id":"foreign"');
 			} finally {
 				appendSpy.mockRestore();
 				replaceSpy.mockRestore();

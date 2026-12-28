@@ -260,6 +260,36 @@ test("reports a disk-full managed append handed to storage as uncertain until a 
 	await sessionManager.close();
 });
 
+test("strict close preserves an uncertain write when its disk-full repair loses ownership", async () => {
+	const { cwd, destination } = await store();
+	const sessionManager = SessionManager.create(cwd, destination);
+	sessionManager.appendMessage(user("first"));
+	await sessionManager.ensureOnDisk();
+	await sessionManager.flush();
+	const file = sessionManager.getSessionFile()!;
+	const prototype = ManagedSessionDescendantStore.prototype;
+	const append = prototype.appendExpectedIdentitySync;
+	using _append = vi.spyOn(prototype, "appendExpectedIdentitySync").mockImplementationOnce(function (
+		this: ManagedSessionDescendantStore,
+		...args
+	) {
+		append.apply(this, args);
+		throw new ManagedCommittedMutationError(
+			"append",
+			new ManagedAppendNoSpaceError(captureManagedFileNoFollow(file).identity),
+		);
+	});
+	expect((await sessionManager.appendMessageDurably(user("second"))).kind).toBe("unknown");
+	const peer = `${await Bun.file(file).text()}{"type":"custom","id":"peer","parentId":null,"timestamp":"0","customType":"peer"}\n`;
+	await Bun.write(file, peer);
+	expect(() => sessionManager.appendMessage(user("retry"))).toThrow("managed_append_identity");
+	const failure = sessionManager.getLatchedPersistenceFailure();
+	expect(isEmbeddedWriteUncertain({ sessionManager })).toBe(true);
+	await expect(sessionManager.flushBeforeLeaving()).rejects.toBe(failure);
+	expect(await sessionManager.flushAndCloseStrict()).toMatchObject({ kind: "close_unknown", error: failure });
+	expect(await Bun.file(file).text()).toBe(peer);
+});
+
 test("keeps publication uncertainty after a preparation failure while a disk-full rewrite is owed", async () => {
 	const { cwd, destination } = await store();
 	const sessionManager = SessionManager.create(cwd, destination);
