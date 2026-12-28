@@ -5111,6 +5111,7 @@ function restoreStorageStat(stat: SnapshotStorageStat): SessionStorageStat {
 		return BigInt(value);
 	};
 	if (
+		!stat ||
 		!Number.isSafeInteger(stat.size) ||
 		stat.size < 0 ||
 		!Number.isFinite(stat.mtimeMs) ||
@@ -5137,7 +5138,9 @@ function restorePlainBaselines(snapshot: SessionManagerStateSnapshot) {
 	const repair = snapshot.plainDiskFullRepairExpected;
 	return {
 		known: known ? { ...known, stat: restoreStorageStat(known.stat) } : undefined,
-		repair: repair ? { ...repair, stat: repair.stat ? restoreStorageStat(repair.stat) : undefined } : undefined,
+		repair: repair
+			? { ...repair, stat: repair.stat === undefined ? undefined : restoreStorageStat(repair.stat) }
+			: undefined,
 	};
 }
 
