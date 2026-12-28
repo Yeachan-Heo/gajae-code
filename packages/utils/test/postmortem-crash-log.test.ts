@@ -2349,4 +2349,16 @@ describe("crash redaction apostrophe credential containers", () => {
 			expect(output).toContain("at main (app.ts:2:3)");
 		}
 	});
+
+	it("skips quoted values when pairing ambiguous apostrophes", () => {
+		const input =
+			"password: [\n  O'Brien,\n  \"users']secretValue\",\n  remainingValue\n]\nError: usefulDiagnostic\n    at main (app.ts:2:3)";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("secretValue");
+			expect(output).not.toContain("remainingValue");
+			expect(output).toContain("Error: usefulDiagnostic");
+			expect(output).toContain("at main (app.ts:2:3)");
+		}
+	});
 });

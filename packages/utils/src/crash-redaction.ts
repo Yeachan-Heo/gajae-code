@@ -717,6 +717,27 @@ function opensQuotedValue(text: string, index: number, start: number): boolean {
  * matching apostrophe is followed by the container's current closing bracket, so
  * an apostrophe in a following diagnostic (`can't load x`) cannot extend the value.
  */
+function skipEscapedSequence(text: string, index: number, limit: number): number {
+	let backslashEnd = index;
+	while (backslashEnd + 1 < limit && text[backslashEnd + 1] === "\\") backslashEnd++;
+	const backslashCount = backslashEnd - index + 1;
+	return backslashEnd + (backslashCount % 2 === 1 ? 2 : 1);
+}
+
+function findNextUnescapedQuote(text: string, from: number, quote: string, limit: number): number {
+	let cursor = from;
+	while (cursor < limit) {
+		const character = text[cursor];
+		if (character === "\\") {
+			cursor = skipEscapedSequence(text, cursor, limit);
+			continue;
+		}
+		if (character === quote) return cursor;
+		cursor++;
+	}
+	return -1;
+}
+
 function ambiguousApostropheOpensQuote(text: string, index: number, closing: string, limit: number): boolean {
 	const nestedClosers: string[] = [];
 	let outerClosedEarly = false;
@@ -725,10 +746,17 @@ function ambiguousApostropheOpensQuote(text: string, index: number, closing: str
 		const character = text[cursor];
 		if (character === "\\") {
 			// Match the container scanner: an odd backslash run escapes the next character.
-			let backslashEnd = cursor;
-			while (backslashEnd + 1 < limit && text[backslashEnd + 1] === "\\") backslashEnd++;
-			const backslashCount = backslashEnd - cursor + 1;
-			cursor = backslashEnd + (backslashCount % 2 === 1 ? 2 : 1);
+			cursor = skipEscapedSequence(text, cursor, limit);
+			continue;
+		}
+		if (character === '"' || character === "`") {
+			// An apostrophe or bracket inside a quoted value is data, not a pairing point.
+			const quotedEnd = findNextUnescapedQuote(text, cursor + 1, character, limit);
+			if (quotedEnd >= 0) {
+				cursor = quotedEnd + 1;
+				continue;
+			}
+			cursor++;
 			continue;
 		}
 		if (character === "'") {
