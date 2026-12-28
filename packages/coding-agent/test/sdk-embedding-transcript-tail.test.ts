@@ -1275,7 +1275,7 @@ for (const change of ["append", "same-size rewrite"]) {
 		});
 		cleanups.push(async () => open.mockRestore());
 		expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: own, held: own });
-		expect(committed).toBeDefined();
+		if (committed === undefined) throw new Error("Expected a peer write when the snapshot closed");
 		expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({
 			committed,
 			held: change === "append" ? own : null,

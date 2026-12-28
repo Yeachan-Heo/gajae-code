@@ -1,4 +1,5 @@
 import { afterEach, expect, test, vi } from "bun:test";
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -365,6 +366,53 @@ test("absent-path artifact cleanup and managed fresh publication serialize on th
 		publicationSpy.mockRestore();
 	}
 	expect(publicationLocks).toContain(locks[0]);
+});
+
+test("managed rewrite holds the absent-path cleanup lock across republication of a lost transcript", async () => {
+	const { agentDir, cwd, file } = await transcript();
+	const storage = new FileSessionStorage();
+	const manager = await SessionManager.open(
+		file,
+		SessionManager.managedDestination(cwd, agentDir),
+		storage,
+		"copy-retain",
+		"shadow",
+		{ surface: "app" },
+		"none",
+		cwd,
+	);
+	cleanups.push(() => manager.close());
+	await fs.rm(file);
+	const cleanup = new FileSessionStorage();
+	const cleanupSpy = vi.spyOn(cleanup, "acquireExclusiveLockSync");
+	let cleanupPath: string | undefined;
+	try {
+		await cleanup.deleteSessionArtifacts(file);
+		cleanupPath = cleanupSpy.mock.calls[0]?.[0];
+	} finally {
+		cleanupSpy.mockRestore();
+	}
+	expect(cleanupPath).toMatch(/gjc-[a-f0-9]{64}\.append-lock$/);
+	const acquire = storage.acquireExclusiveLockSync.bind(storage);
+	const present: boolean[] = [];
+	const spy = vi.spyOn(storage, "acquireExclusiveLockSync").mockImplementation((lockPath, options) => {
+		const lock = acquire(lockPath, options);
+		if (!lock || lockPath !== cleanupPath) return lock;
+		present.push(existsSync(file));
+		return {
+			releaseSync() {
+				present.push(existsSync(file));
+				lock.releaseSync();
+			},
+		};
+	});
+	try {
+		await manager.rewriteEntries();
+	} finally {
+		spy.mockRestore();
+	}
+	expect(present).toEqual([false, true]);
+	expect(await fs.readFile(file, "utf8")).toContain("earlier turn");
 });
 
 test("isTranscriptBusy finds a busy refusal itself or purely re-raised, never behind a failure of its own", () => {

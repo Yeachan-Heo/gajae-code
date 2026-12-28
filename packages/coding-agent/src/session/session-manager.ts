@@ -19231,71 +19231,78 @@ export class SessionManager {
 				return;
 			}
 			if (this.destination.kind === "managed") {
-				const bytes = Buffer.from(`${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`, "utf8");
-				const store = this.#managedTranscriptStore(sessionFile);
-				const relativePath = path.basename(sessionFile);
-				const staged = this.#stagedPublication?.stagedSessionFile === sessionFile;
-				let terminal: ManagedFileIdentity | undefined;
+				const pathLock = acquireTranscriptAppendLockSync(this.#storage, sessionFile);
+				if (!pathLock) throw new SessionTranscriptRepairUnavailableError(sessionFile, "append_lock_unavailable");
 				try {
-					if (staged && !this.#managedPersistExpectedIdentity) throw new Error("staged_session_identity_changed");
-					if (write) write.handedOff = true;
-					if (this.#managedPersistExpectedIdentity) {
-						try {
-							terminal = store.replaceExpectedIdentitySync(
-								relativePath,
-								bytes,
-								this.#managedPersistExpectedIdentity,
-								staged ? "staged" : undefined,
-							);
-						} catch (err) {
-							// A confirmed missing predecessor can be recreated from the complete
-							// resident transcript. Any present-but-different identity still fails
-							// closed so a concurrent successor is never overwritten.
-							if (staged || !isEnoent(err)) throw err;
-							this.#managedPersistExpectedIdentity = undefined;
-							store.replaceSync(relativePath, bytes);
+					const bytes = Buffer.from(`${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`, "utf8");
+					const store = this.#managedTranscriptStore(sessionFile);
+					const relativePath = path.basename(sessionFile);
+					const staged = this.#stagedPublication?.stagedSessionFile === sessionFile;
+					let terminal: ManagedFileIdentity | undefined;
+					try {
+						if (staged && !this.#managedPersistExpectedIdentity)
+							throw new Error("staged_session_identity_changed");
+						if (write) write.handedOff = true;
+						if (this.#managedPersistExpectedIdentity) {
+							try {
+								terminal = store.replaceExpectedIdentitySync(
+									relativePath,
+									bytes,
+									this.#managedPersistExpectedIdentity,
+									staged ? "staged" : undefined,
+								);
+							} catch (err) {
+								// A confirmed missing predecessor can be recreated from the complete
+								// resident transcript. Any present-but-different identity still fails
+								// closed so a concurrent successor is never overwritten.
+								if (staged || !isEnoent(err)) throw err;
+								this.#managedPersistExpectedIdentity = undefined;
+								store.replaceSync(relativePath, bytes);
+							}
+						} else store.replaceSync(relativePath, bytes);
+					} catch (err) {
+						// A live transcript that no longer fits the managed per-file cap is
+						// a typed near-limit outcome, not an unclassified abort: surface a
+						// rewrite-scoped error instead of leaking a raw `content_too_large`
+						// rejection to callers with no entry context. Resident entries stay
+						// in memory, so the transcript persists again once the user runs one
+						// of the actions in SESSION_LIMIT_RECOVERY_ACTIONS. Do not name the
+						// commands here — a second copy of the advice is how `gjc export`
+						// came back (#5732).
+						if (err instanceof Error && err.message === "content_too_large") {
+							if (write) write.handedOff = false;
+							throw new SessionNearLimitRewriteError({
+								transcriptBytes: bytes.byteLength,
+								capBytes: MANAGED_ARTIFACT_MAX_FILE_BYTES,
+							});
 						}
-					} else store.replaceSync(relativePath, bytes);
-				} catch (err) {
-					// A live transcript that no longer fits the managed per-file cap is
-					// a typed near-limit outcome, not an unclassified abort: surface a
-					// rewrite-scoped error instead of leaking a raw `content_too_large`
-					// rejection to callers with no entry context. Resident entries stay
-					// in memory, so the transcript persists again once the user runs one
-					// of the actions in SESSION_LIMIT_RECOVERY_ACTIONS. Do not name the
-					// commands here — a second copy of the advice is how `gjc export`
-					// came back (#5732).
-					if (err instanceof Error && err.message === "content_too_large") {
-						if (write) write.handedOff = false;
-						throw new SessionNearLimitRewriteError({
-							transcriptBytes: bytes.byteLength,
-							capBytes: MANAGED_ARTIFACT_MAX_FILE_BYTES,
-						});
+						// Only a refusal from the replacement itself proves no publication.
+						// A mismatch during read-back below happens after the replacement.
+						if (isPreWriteIdentityRefusal(err)) {
+							if (write) write.handedOff = false;
+							throw new ManagedAppendIdentityMismatchError(relativePath);
+						}
+						if (write && isPreMutationReplacementRefusal(err)) write.handedOff = false;
+						throw err;
 					}
-					// Only a refusal from the replacement itself proves no publication.
-					// A mismatch during read-back below happens after the replacement.
-					if (isPreWriteIdentityRefusal(err)) {
-						if (write) write.handedOff = false;
-						throw new ManagedAppendIdentityMismatchError(relativePath);
-					}
-					if (write && isPreMutationReplacementRefusal(err)) write.handedOff = false;
-					throw err;
+					const descriptor = store.descriptorExpected(relativePath);
+					if (!descriptor) throw new Error("managed_replace_identity_unavailable");
+					// A staged rewrite must still name the native successor, even when a
+					// concurrent replacement installed identical bytes.
+					const written = this.#captureManagedPersistIdentity(sessionFile);
+					if (
+						(staged && (terminal?.nlink !== 1n || !sameSessionStorageStat(written, terminal))) ||
+						written.size !== bytes.byteLength ||
+						written.sha256 !== crypto.createHash("sha256").update(bytes).digest("hex")
+					)
+						// Replacement succeeded. Keep the stale fence but never invite a second append.
+						throw new PublishedIdentityConflict(relativePath);
+					this.#managedPersistExpectedIdentity = written;
+					this.#publishCommitMarkerFromCurrentTranscriptSync();
+					return;
+				} finally {
+					pathLock.releaseSync();
 				}
-				const descriptor = store.descriptorExpected(relativePath);
-				if (!descriptor) throw new Error("managed_replace_identity_unavailable");
-				// A staged rewrite must still name the native successor, even when a
-				// concurrent replacement installed identical bytes.
-				const written = this.#captureManagedPersistIdentity(sessionFile);
-				if (
-					(staged && (terminal?.nlink !== 1n || !sameSessionStorageStat(written, terminal))) ||
-					written.size !== bytes.byteLength ||
-					written.sha256 !== crypto.createHash("sha256").update(bytes).digest("hex")
-				)
-					// Replacement succeeded. Keep the stale fence but never invite a second append.
-					throw new PublishedIdentityConflict(relativePath);
-				this.#managedPersistExpectedIdentity = written;
-				this.#publishCommitMarkerFromCurrentTranscriptSync();
-				return;
 			}
 			const dir = path.resolve(sessionFile, "..");
 			if (this.#stagedPublication?.stagedSessionFile === sessionFile) {
