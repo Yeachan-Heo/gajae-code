@@ -78,6 +78,23 @@ describe.skipIf(process.platform !== "linux")("retained artifact namespace", () 
 		expect(resumed.reserve(1)).toBe(1);
 	});
 
+	it("refuses a surviving issuance fence before recovery or temporary publication", async () => {
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		fs.renameSync(binding.root.canonicalPath, path.join(parent.dir, "displaced"));
+		const publish = vi.spyOn(parent, "publishNoReplaceSync");
+		const receipt = path.join(parent.dir, ".gjc-replace-receipt-pending-1");
+		for (const malformed of [false, true]) {
+			if (malformed) await Bun.write(receipt, "invalid receipt", { mode: 0o600 });
+			const before = fs.readdirSync(parent.dir).sort();
+			await expect(createArtifactNamespace(parent)).rejects.toThrow("destination_conflict");
+			expect(fs.readdirSync(parent.dir).sort()).toEqual(before);
+			expect(publish).not.toHaveBeenCalled();
+			expect(await Bun.file(path.join(parent.dir, "artifact-generation")).text()).toBe(binding.generation);
+		}
+		expect(await Bun.file(receipt).text()).toBe("invalid receipt");
+	});
+
 	it("never publishes the private tree into a replacement owner", async () => {
 		const parent = openStore();
 		const original = `${parent.dir}.original`;

@@ -64,6 +64,10 @@ export async function createArtifactNamespace(
 	parent.assertArtifactNamespaceOwner();
 	const target = path.join(parent.dir, DIRECTORY);
 	if (fs.lstatSync(target, { throwIfNoEntry: false })) throw new Error("artifact_namespace_exists");
+	// Reject a surviving fence before writable recovery or publish staging. The
+	// no-replace publish below still arbitrates concurrent first issuers.
+	if (fs.lstatSync(path.join(parent.dir, ISSUANCE), { throwIfNoEntry: false }))
+		throw new Error("destination_conflict");
 	// Fence a second creation even if the whole child is lost. A crash after this
 	// point leaves an incomplete owner, never a license to start again at zero.
 	const generation = randomUUID();
