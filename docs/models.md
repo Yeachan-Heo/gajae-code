@@ -1307,7 +1307,7 @@ gjc --model openai-codex/gpt-6.3-astra -p @recording.mp4 "What changes between 4
 gjc --model openai/gpt-6.3-astra -p @recording.mp4 "When does the demo start?"
 ```
 
-In the TUI, paste a workspace video path and choose **Attach media** to insert an `@` mention. Esc pastes the literal path instead. Selecting files in Finder and using the clipboard paste action counts as confirmation. GJC checks the tracks at submission, not when inserting the mention. Supported containers: MP4, MOV, MKV, WebM, M4V, AVI and WMV. Audio-only WebM follows the recording path.
+In the TUI, paste a workspace video path and choose **Attach media** to insert an `@` mention. Esc pastes the literal path instead. Selecting files in Finder and using the clipboard paste action counts as confirmation. Finder file selections are not read when the clipboard uses the SSH transport; paste the path as text instead. A Finder path is not pasted if its name contains an `@` mention of another file. GJC checks the tracks at submission, not when inserting the mention. Supported containers: MP4, MOV, MKV, WebM, M4V, AVI and WMV. Audio-only WebM follows the recording path.
 
 With both `read` and `video_read` enabled, Astra can also [read a workspace video](tools/read.md#local-videos) without a prior mention. For example, ask “Find the screen recording and tell me what happened at 5 seconds.” To explicitly attach a file outside the workspace, use a separate CLI file argument as shown above.
 

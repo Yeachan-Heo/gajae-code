@@ -48,6 +48,7 @@ describe("Codex startup discovery", () => {
 		"switch-late",
 		"switch-republished",
 		"switch-before-resume",
+		"switch-settled",
 	] as const) {
 		test(`first tool turn waits for the scoped catalog: ${change}`, async () => {
 			using tmp = TempDir.createSync("gjc-startup-codex-");
@@ -134,6 +135,13 @@ describe("Codex startup discovery", () => {
 						provider: "openai",
 						stopReason: "stop",
 					});
+					if (change === "switch-settled") {
+						// The switch can still install a row captured before discovery published.
+						const settled = registry.pendingStartupDiscovery(session.credentialSessionId);
+						release.resolve();
+						await settled;
+						while (registry.pendingStartupDiscovery(session.credentialSessionId)) await Promise.resolve();
+					}
 					await session.setModel(model);
 					if (change === "switch-late") row = discovered;
 				}
@@ -159,10 +167,10 @@ describe("Codex startup discovery", () => {
 				});
 				const prompt = session.prompt("Read note.txt.");
 				await Promise.race([joined.promise, prompt]);
-				expect(sent).toHaveLength(0);
+				if (change !== "switch-settled") expect(sent).toHaveLength(0);
 				release.resolve();
 				await prompt;
-				if (change === "limits" || change === "switch") {
+				if (change === "limits" || change === "switch" || change === "switch-settled") {
 					expect(session.model).toBe(discovered);
 					expect(sent).toHaveLength(2);
 					expect(sent[1]).toContain("startup catalog fixture");

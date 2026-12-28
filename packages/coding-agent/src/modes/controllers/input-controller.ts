@@ -41,6 +41,7 @@ import {
 	readTextFromClipboard,
 } from "../../utils/clipboard";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
+import { extractFileMentions } from "../../utils/file-mentions";
 import { ensureSupportedImageInput, ImageInputTooLargeError } from "../../utils/image-loading";
 import { resizeImage } from "../../utils/image-resize";
 import {
@@ -2764,7 +2765,13 @@ export class InputController {
 	#insertFinderMediaPaths(mediaPaths: readonly string[]): boolean {
 		const mentions = this.#formatPastedMediaMentions(mediaPaths);
 		if (!mentions) {
-			this.ctx.editor.insertText(mediaPaths.join(" "));
+			const literal = mediaPaths.join(" ");
+			// A file name such as `clip @.env.mp4` would read another file on submission.
+			if (extractFileMentions(literal).length > 0) {
+				this.ctx.showStatus("Path not pasted: a file name contains an @ mention. Rename the file and try again.");
+				return true;
+			}
+			this.ctx.editor.insertText(literal);
 			this.ctx.ui.requestRender();
 			return true;
 		}

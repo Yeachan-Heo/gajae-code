@@ -6805,8 +6805,9 @@ export class AgentSession {
 					this.#modelRegistry.isCatalogModel?.(model)
 				) {
 					const scope = this.credentialSessionId;
-					const discovery = this.#modelRegistry.pendingStartupDiscovery?.(scope);
-					if (this.#startupCatalog === "initial" || this.#startupCatalog === discovery) {
+					const pending = this.#modelRegistry.pendingStartupDiscovery?.(scope);
+					const discovery = this.#startupCatalog === "initial" ? pending : this.#startupCatalog;
+					if (!pending || pending === discovery) {
 						const publication = discovery
 							? await awaitPromptInvocationPreflight(discovery, startupSignal)
 							: undefined;

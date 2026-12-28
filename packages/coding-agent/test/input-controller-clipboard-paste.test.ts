@@ -208,6 +208,20 @@ describe("InputController Ctrl+V smart paste", () => {
 		expect(denied.showStatus).not.toHaveBeenCalled();
 	});
 
+	it("does not paste Finder media paths that would mention another file", async () => {
+		for (const file of ["/workspace/clip @.env take.mp4", '/workspace/clip @".env" take.wav']) {
+			const paste = createController({ fileUrls: [file] });
+			Object.assign(paste.ctx, { session: { canReadAudio: () => true, canReadVideo: () => true } });
+			expect(await paste.controller.handleImagePaste()).toBe(true);
+			expect(paste.inserted).toEqual([]);
+			expect(paste.showStatus).toHaveBeenCalledWith(expect.stringContaining("Path not pasted"));
+		}
+		const plain = createController({ fileUrls: ["/workspace/voice@home.mp4"] });
+		Object.assign(plain.ctx, { session: { canReadVideo: () => true } });
+		expect(await plain.controller.handleImagePaste()).toBe(true);
+		expect(plain.inserted).toEqual(["/workspace/voice@home.mp4"]);
+	});
+
 	it("quotes workspace video paths with spaces after confirmation", async () => {
 		const paste = createController({ text: '"/workspace/clip name.mp4"' });
 		Object.assign(paste.ctx, { session: { canReadVideo: () => true } });
