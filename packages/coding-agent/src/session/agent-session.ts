@@ -5701,6 +5701,9 @@ export class AgentSession {
 	readonly #deferredModelProviders?: ReadonlySet<string>;
 	// Per active model: the current row it was last compared with, and whether both publish the same definition.
 	#catalogBindingVerdicts = new WeakMap<Model, { row: Model; same: boolean }>();
+	// Rows whose smaller context window was adopted before context transformation; validate once
+	// against the transformed provider context so an appended context cannot bypass the fit guard.
+	#pendingTransformedWindowValidation = new WeakSet<Model>();
 
 	// Tool registry and prompt builder for extensions
 	#toolRegistry: Map<string, AgentTool>;
@@ -8643,7 +8646,7 @@ export class AgentSession {
 			);
 		});
 		this.agent.setProviderRequestModelResolver((model, context) =>
-			this.#resolveProviderRequestModel(model, context.messages),
+			this.#resolveProviderRequestModel(model, context.messages, { validateTransformedContext: true }),
 		);
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.#rebuildSystemPrompt = config.rebuildSystemPrompt;
@@ -30009,18 +30012,41 @@ export class AgentSession {
 		return this.#preparedContextFitsWindow(preparedMessages, replacementWindow);
 	}
 
+	/** Record a smaller-window replacement adopted before context transformation for final validation. */
+	#trackTransformedWindowValidation(captured: Model, replacement: Model): void {
+		const capturedWindow = captured.contextWindow ?? 0;
+		const replacementWindow = replacement.contextWindow ?? 0;
+		if (replacementWindow <= 0) return;
+		if (capturedWindow <= 0 || replacementWindow < capturedWindow) {
+			this.#pendingTransformedWindowValidation.add(replacement);
+		}
+	}
+
 	/**
 	 * Adopt current locally rebindable metadata for a same-destination catalog row immediately
 	 * before a provider request. Removed, pin-blocked, or dispatch-changed rows are left untouched
 	 * so the normal admission/freshness guards still refuse them.
 	 */
-	#resolveProviderRequestModel(model: Model, preparedMessages?: readonly AgentMessage[]): Model {
+	#resolveProviderRequestModel(
+		model: Model,
+		preparedMessages?: readonly AgentMessage[],
+		options?: { validateTransformedContext?: boolean },
+	): Model {
 		const registry = this.#modelRegistry;
 		if (registry.isCatalogModel?.(model) !== true) return model;
 		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) return model;
 		const binding = this.#catalogBinding(model);
 		if (binding === "current") {
 			this.#assertChatRoleModel(model);
+			if (options?.validateTransformedContext && this.#pendingTransformedWindowValidation.has(model)) {
+				this.#pendingTransformedWindowValidation.delete(model);
+				if (
+					preparedMessages !== undefined &&
+					!this.#preparedContextFitsWindow(preparedMessages, model.contextWindow ?? 0)
+				) {
+					throw new ModelUnavailableError(model);
+				}
+			}
 			return model;
 		}
 		if (typeof binding === "string" || !sameModelDispatchConfiguration(registry, model, binding)) return model;
@@ -30032,6 +30058,8 @@ export class AgentSession {
 		// A smaller context window must still fit the prepared context; otherwise leave the captured
 		// row so dispatch refuses rather than sending unchecked against the refreshed window.
 		if (!this.#contextWindowRebindFits(model, binding, preparedMessages)) return model;
+		if (options?.validateTransformedContext) this.#pendingTransformedWindowValidation.delete(binding);
+		else this.#trackTransformedWindowValidation(model, binding);
 		// A model-scoped tool change needs prompt preparation and prefix resynchronization
 		// through admission; decline the mid-run rebind so dispatch fails closed on the old row.
 		if (this.#videoToolChangesFor(binding)) return model;
@@ -30268,6 +30296,7 @@ export class AgentSession {
 			if (!options.allowInputCapabilityRebind && !util.isDeepStrictEqual(current.input, row.input)) {
 				throw new ModelUnavailableError(current);
 			}
+			this.#trackTransformedWindowValidation(current, row);
 			this.#setModelAuthoritatively(row, "temporary-operation");
 			this.#applyPreparedDefaultModelSelectionPrompt(prepared);
 			this.#thinkingLevel = resolveThinkingLevelForModel(row, this.#thinkingLevel);

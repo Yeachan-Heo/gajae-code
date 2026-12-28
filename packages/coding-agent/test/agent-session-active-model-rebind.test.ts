@@ -2579,6 +2579,42 @@ describe("AgentSession active model rebind after a provider configuration change
 				});
 			});
 
+			it("fails closed when a prompt-preparation contextWindow shrink does not fit the transformed context", async () => {
+				const a = endpoint();
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				let gated = false;
+				const appendContext: ExtensionFactory = api => {
+					api.on("before_agent_start", async () => {
+						if (gated) return;
+						gated = true;
+						started.resolve();
+						await release.promise;
+					});
+					api.on("context", async event => ({
+						messages: [
+							...event.messages,
+							{ role: "user" as const, content: "x".repeat(100_000), timestamp: Date.now() },
+						],
+					}));
+				};
+				const { session, registry, modelsPath } = await sdkSetup(a.url, { extensions: [appendContext] });
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, { contextWindow: 20_000 }));
+				await registry.refresh("offline");
+				release.resolve();
+
+				await prompting;
+				expect(a.hits.count).toBe(0);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage: unavailableMessage,
+				});
+			});
+
 			it("adopts a smaller refreshed contextWindow when the prepared prompt still fits", async () => {
 				const a = endpoint();
 				const { session, registry, modelsPath } = await sdkSetup(a.url, {
