@@ -4027,12 +4027,11 @@ export class AuthStorage {
 		const scoped = modelId?.trim() || undefined;
 		const backoffMap = this.#credentialBackoff.get(providerKey) ?? new Map<number, CredentialBackoffEntry[]>();
 		const entries = backoffMap.get(credentialIndex) ?? [];
-		const existing = entries.find(entry => entry.modelId === scoped);
+		// Keep scopes and causes independent so clearing a usage-limit block never
+		// drops a live auth-failure or refresh-failure block for the same scope.
+		const existing = entries.find(entry => entry.modelId === scoped && entry.cause === cause);
 		if (existing) {
-			if (blockedUntilMs >= existing.untilMs) {
-				existing.untilMs = blockedUntilMs;
-				existing.cause = cause;
-			}
+			if (blockedUntilMs > existing.untilMs) existing.untilMs = blockedUntilMs;
 		} else entries.push({ untilMs: blockedUntilMs, modelId: scoped, cause });
 		backoffMap.set(credentialIndex, entries);
 		this.#credentialBackoff.set(providerKey, backoffMap);

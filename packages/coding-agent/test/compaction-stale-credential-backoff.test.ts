@@ -411,4 +411,15 @@ describe("auto-compaction with credential backoff", () => {
 			expect(authStorage.isCredentialAvailable(PROVIDER, rowId, MODEL_ID)).toBe(false);
 		});
 	}
+
+	it("preserves an auth-failure block when a usage report clears a longer usage-limit block", async () => {
+		const rowId = await markAccountBlocked(undefined, 60 * 60 * 1000);
+		await authStorage.invalidateCredentialMatching(PROVIDER, "access-account-1");
+		expect(authStorage.getCredentialBackoff(PROVIDER, rowId, MODEL_ID)).toMatchObject({ usageLimit: false });
+
+		await authStorage.fetchUsageReports({ provider: PROVIDER, logDetails: false });
+
+		expect(authStorage.isCredentialAvailable(PROVIDER, rowId, MODEL_ID)).toBe(false);
+		expect(authStorage.getCredentialBackoff(PROVIDER, rowId, MODEL_ID)).toMatchObject({ usageLimit: false });
+	});
 });
