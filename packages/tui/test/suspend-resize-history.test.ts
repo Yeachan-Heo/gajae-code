@@ -442,14 +442,15 @@ describe("suspend and pane resize history handoff", () => {
 			tui.suspend();
 			await term.flush();
 			term.resize(40, 22);
+			const reflowed = wrapRows([...makeRows(80), ...FOOTER], 40);
+			const beforeResume = term.getScrollBuffer().map(line => line.trimEnd());
 			const blankHistoryBeforeResume = scrollbackBlankCount(term);
-			const scrollbackBeforeResume = term.getScrollBuffer().length - term.rows;
 			tui.start();
 			await settleRender(term);
 			expect(joined()).toBe(expected());
 			expect(visible(term).slice(-2)).toEqual(FOOTER);
-			const reflowed = wrapRows([...makeRows(80), ...FOOTER], 40);
-			expect(term.getScrollBuffer().length - term.rows - scrollbackBeforeResume).toBe(reflowed.length - 100 - 22);
+			expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual(beforeResume);
+			expect(beforeResume).toEqual(["prior-shell", ...reflowed].map(line => line.trimEnd()));
 			expect(scrollbackBlankCount(term)).toBe(blankHistoryBeforeResume);
 		} finally {
 			tui.stop();
@@ -705,6 +706,209 @@ describe("suspend and pane resize history handoff", () => {
 					.map(line => line.trimEnd())
 					.join(""),
 			).toBe(["prior-shell", ...textRows, ...liveRows, ...FOOTER].join(""));
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("restores manual prefix rows across grow-then-shrink handoff before follow", async () => {
+		const { term, tui, expected, joined } = createAnchoredTui(80, 24);
+		try {
+			await startAnchored(term, tui);
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			await term.flush();
+
+			tui.suspend();
+			await term.flush();
+			term.resize(80, 28);
+			tui.start();
+			await settleRender(term);
+
+			tui.suspend();
+			await term.flush();
+			term.resize(80, 26);
+			tui.start();
+			await settleRender(term);
+
+			expect(tui.followLiveViewport()).toBe(true);
+			await term.flush();
+			expect(joined()).toBe(expected());
+			expect(visible(term)).toEqual([...makeRows(80), ...FOOTER].slice(-26).map(line => line.trimEnd()));
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("keeps a growing live tail viewport-only when height exposes its committed prefix", async () => {
+		const { term, tui, body, textRows, joined } = createAnchoredTui(80, 24);
+		let liveRows: string[] = [];
+		let settled = true;
+		body.addChild({
+			render: (width: number) => wrapRows(liveRows, width),
+			isTranscriptSettled: () => settled,
+			invalidate() {},
+		});
+		const liveMarker = /^L\d{2}:/;
+		try {
+			await startAnchored(term, tui);
+			tui.suspend();
+			await term.flush();
+			settled = false;
+			liveRows = Array.from({ length: 30 }, (_, index) => `L${String(index).padStart(2, "0")}:`.padEnd(80, "z"));
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			term.resize(80, 80);
+			tui.start();
+			await settleRender(term);
+			const nativeHistory = term
+				.getScrollBuffer()
+				.slice(0, -term.rows)
+				.map(line => line.trimEnd());
+			expect(nativeHistory.some(line => liveMarker.test(line))).toBe(false);
+			expect(nativeHistory).toEqual(["prior-shell", ...makeRows(80).slice(0, 24)].map(line => line.trimEnd()));
+			expect(visible(term)).toEqual([...makeRows(80).slice(24), ...liveRows, ...FOOTER].map(line => line.trimEnd()));
+			expect(joined()).toBe(["prior-shell", ...textRows, ...liveRows, ...FOOTER].join(""));
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("repaints every visible row when fitting tail grows with suspended output", async () => {
+		const { term, tui, textRows, expected, joined } = createAnchoredTui(80, 24);
+		try {
+			await startAnchored(term, tui);
+			tui.suspend();
+			await term.flush();
+			textRows.push("R72:suspend-a".padEnd(80, "a"), "R73:suspend-b".padEnd(80, "b"));
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			term.resize(80, 28);
+			tui.start();
+			await settleRender(term);
+			expect(joined()).toBe(expected());
+			expect(visible(term)).toEqual(
+				[...makeRows(80), "R72:suspend-a".padEnd(80, "a"), "R73:suspend-b".padEnd(80, "b"), ...FOOTER]
+					.slice(-28)
+					.map(line => line.trimEnd()),
+			);
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+			expect(scrollbackBlankCount(term)).toBe(0);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	for (const windowsMode of [false, true]) {
+		it(`does not archive blank viewport rows when suspended height shrinks${windowsMode ? " with a clipping engine" : ""}`, async () => {
+			const { term, tui, expected, joined } = createAnchoredTui(80, 24, { windowsMode });
+			try {
+				await startAnchored(term, tui);
+				const before = term.getScrollBuffer().map(line => line.trimEnd());
+				tui.suspend();
+				await term.flush();
+				term.resize(80, 22);
+				tui.start();
+				await settleRender(term);
+				expect(joined()).toBe(expected());
+				expect(scrollbackBlankCount(term)).toBe(0);
+				expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual(before);
+				expect(visible(term).slice(-2)).toEqual(FOOTER);
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
+	it("repaints every visible row when a narrower taller resume carries suspended output", async () => {
+		const { term, tui, textRows, expected, joined } = createAnchoredTui(80, 24);
+		try {
+			await startAnchored(term, tui);
+			tui.suspend();
+			await term.flush();
+			textRows.push("R72:suspend-narrow".padEnd(80, "n"));
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			term.resize(40, 28);
+			tui.start();
+			await settleRender(term);
+			expect(joined()).toBe(expected());
+			expect(visible(term)).toEqual(
+				wrapRows([...makeRows(80), "R72:suspend-narrow".padEnd(80, "n"), ...FOOTER], 40)
+					.slice(-28)
+					.map(line => line.trimEnd()),
+			);
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+			expect(scrollbackBlankCount(term)).toBe(0);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("caps overflow growth restoration to available native history", async () => {
+		const { term, tui, textRows, expected, joined } = createAnchoredTui(80, 24);
+		try {
+			await startAnchored(term, tui);
+			tui.suspend();
+			await term.flush();
+			for (let index = 72; index < 272; index++) {
+				textRows.push(`R${String(index).padStart(3, "0")}:`.padEnd(80, "g"));
+			}
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			term.resize(80, 100);
+			tui.start();
+			await settleRender(term);
+			expect(joined()).toBe(expected());
+			expect(scrollbackBlankCount(term)).toBe(0);
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("repaints committed viewport rows when widening at unchanged height", async () => {
+		const { term, tui } = createAnchoredTui(80, 24);
+		try {
+			await startAnchored(term, tui);
+			tui.suspend();
+			await term.flush();
+			term.resize(40, 22);
+			tui.start();
+			await settleRender(term);
+
+			tui.suspend();
+			await term.flush();
+			term.resize(80, 22);
+			tui.start();
+			await settleRender(term);
+			expect(visible(term)).toEqual([...makeRows(80), ...FOOTER].slice(-22).map(line => line.trimEnd()));
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("repaints every visible row when widening and growing with suspended output", async () => {
+		const { term, tui, textRows, expected, joined } = createAnchoredTui(80, 24);
+		try {
+			await startAnchored(term, tui);
+			tui.suspend();
+			await term.flush();
+			term.resize(40, 22);
+			tui.start();
+			await settleRender(term);
+
+			tui.suspend();
+			await term.flush();
+			textRows.push("R72:widen-grow".padEnd(80, "w"));
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			term.resize(80, 28);
+			tui.start();
+			await settleRender(term);
+			expect(joined()).toBe(expected());
+			expect(visible(term)).toEqual(
+				[...makeRows(80), "R72:widen-grow".padEnd(80, "w"), ...FOOTER].slice(-28).map(line => line.trimEnd()),
+			);
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+			expect(scrollbackBlankCount(term)).toBe(0);
 		} finally {
 			tui.stop();
 		}
