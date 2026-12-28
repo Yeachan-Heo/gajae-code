@@ -1757,6 +1757,7 @@ export class ManagedSessionDescendantStore {
 	readonly #policy: ManagedSessionSecurityPolicy;
 	readonly #access: "read-only" | "read-write";
 	readonly #authority: RecoveryFsRoot | undefined;
+	readonly #directRecoveryRoot: boolean;
 	#ownsAuthority = false;
 	#closed = false;
 	#reconcilingReplacementCleanup = false;
@@ -1818,6 +1819,7 @@ export class ManagedSessionDescendantStore {
 		this.#access = access;
 		this.#profileAgentDir = profileAgentDir ?? root.canonicalPath;
 		this.#authorityBaseDir = canonicalAuthorityBaseDir;
+		this.#directRecoveryRoot = !retained;
 		if (retained) {
 			const relative = relativeWithinManagedRoot(canonicalAuthorityBaseDir, this.#baseDir).join("/");
 			// For the root case (authorityBaseDir === baseDir, relative === ""), the
@@ -3813,8 +3815,14 @@ export class ManagedSessionDescendantStore {
 		};
 	}
 
+	/** Derived handles share the ancestor's recovery area even when they own their directory fd. */
+	assertArtifactNamespaceOwner(): void {
+		this.assertArtifactCounterSupported();
+		if (!this.#authority || !this.#directRecoveryRoot) throw new Error("artifact_namespace_requires_retained_owner");
+	}
+
 	/** Require a dedicated counter root and an implementation that never falls back to an unlocked rename. */
-	assertArtifactCounterSupported(): "retained" | "path" {
+	assertArtifactCounterSupported(): void {
 		this.#assertWritable();
 		this.verifyRootSecurity();
 		if (
@@ -3825,7 +3833,6 @@ export class ManagedSessionDescendantStore {
 		) {
 			throw new Error("artifact_id_control_atomic_replace_unavailable");
 		}
-		return this.#authority ? "retained" : "path";
 	}
 
 	/**

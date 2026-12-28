@@ -95,9 +95,13 @@ export function inspectArtifactIdControl(store: ManagedSessionDescendantStore, g
 	return readCounter(store, generation).start;
 }
 
+export function assertArtifactReservationCount(count: number): void {
+	if (!Number.isSafeInteger(count) || count <= 0) throw new RangeError("invalid_artifact_id_count");
+}
+
 /** Reserve [start, start + count) in an established, dedicated control store. Never repair or retry. */
 export function reserveArtifactIds(store: ManagedSessionDescendantStore, count: number, generation?: string): number {
-	if (!Number.isSafeInteger(count) || count <= 0) throw new RangeError("invalid_artifact_id_count");
+	assertArtifactReservationCount(count);
 	assertGeneration(generation);
 	store.prepareArtifactCounterRead(RECORD_BYTES);
 	const { current, start } = readCounter(store, generation);

@@ -93,6 +93,18 @@ describe.skipIf(process.platform !== "linux")("retained artifact namespace", () 
 		expect(fs.readdirSync(original)).toContain("artifact-generation");
 	});
 
+	it("refuses an inherited recovery domain before issuance or reopening", async () => {
+		const outer = openStore();
+		const inherited = outer.deriveSubtree("isolated");
+		stores.push(inherited);
+		await expect(createArtifactNamespace(inherited)).rejects.toThrow("artifact_namespace_requires_retained_owner");
+		expect(fs.readdirSync(inherited.dir)).toEqual([]);
+		const direct = openStore(inherited.dir);
+		const binding = await createArtifactNamespace(direct);
+		expect(() => openNamespace(inherited, binding)).toThrow("artifact_namespace_requires_retained_owner");
+		expect(openNamespace(direct, binding).reserve(1)).toBe(0);
+	});
+
 	it("refuses bindings from another parent without creating a namespace", async () => {
 		const left = openStore();
 		const leftBinding = await createArtifactNamespace(left);
@@ -114,12 +126,26 @@ describe.skipIf(process.platform !== "linux")("retained artifact namespace", () 
 		await createArtifactNamespace(right);
 		const active = openNamespace(left, binding);
 		expect(active.reserve(7)).toBe(0);
+		const idle = openNamespace(left, binding);
 		const target = path.join(left.dir, "artifacts-v2/control/next-id");
 		const other = path.join(right.dir, "artifacts-v2/control/next-id");
 		const foreign = await Bun.file(other).bytes();
 		fs.renameSync(target, `${target}.saved`);
 		fs.renameSync(other, target);
 		const retain = vi.spyOn(left, "retainExistingSubtree");
+		const recovery = path.join(left.dir, ".gjc-recovery");
+		const snapshot = () =>
+			fs
+				.readdirSync(recovery)
+				.sort()
+				.map(name => {
+					const stat = fs.lstatSync(path.join(recovery, name), { bigint: true });
+					return [name, stat.ino, stat.ctimeNs, stat.size];
+				});
+		const before = snapshot();
+		expect(() => idle.reserve(0)).toThrow("invalid_artifact_id_count");
+		expect(() => idle.reserve(1)).toThrow("artifact_id_control_corrupt");
+		expect(snapshot()).toEqual(before);
 		expect(() => active.reserve(1)).toThrow();
 		expect(() => openNamespace(left, binding)).toThrow();
 		expect(retain).not.toHaveBeenCalled();

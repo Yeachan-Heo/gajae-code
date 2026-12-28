@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { initializeArtifactIdControl, inspectArtifactIdControl, reserveArtifactIds } from "./artifact-id-control";
+import {
+	assertArtifactReservationCount,
+	initializeArtifactIdControl,
+	inspectArtifactIdControl,
+	reserveArtifactIds,
+} from "./artifact-id-control";
 import { type ManagedDirectoryRoot, ManagedSessionDescendantStore } from "./managed-session-storage";
 
 const DIRECTORY = "artifacts-v2";
@@ -19,12 +24,6 @@ export interface ArtifactNamespaceBinding {
 export interface ArtifactNamespace {
 	reserve(count: number): number;
 	close(): void;
-}
-
-function requireRetainedOwner(parent: ManagedSessionDescendantStore): void {
-	// A path-based rename can resolve the two parents at different times.
-	if (parent.assertArtifactCounterSupported() !== "retained")
-		throw new Error("artifact_namespace_requires_retained_owner");
 }
 
 function inspectDirectory(
@@ -62,7 +61,7 @@ function checkMarker(store: ManagedSessionDescendantStore, name: string, generat
 export async function createArtifactNamespace(
 	parent: ManagedSessionDescendantStore,
 ): Promise<ArtifactNamespaceBinding> {
-	requireRetainedOwner(parent);
+	parent.assertArtifactNamespaceOwner();
 	const target = path.join(parent.dir, DIRECTORY);
 	if (fs.lstatSync(target, { throwIfNoEntry: false })) throw new Error("artifact_namespace_exists");
 	// Fence a second creation even if the whole child is lost. A crash after this
@@ -108,7 +107,7 @@ export function openArtifactNamespace(
 	parent: ManagedSessionDescendantStore,
 	binding: ArtifactNamespaceBinding,
 ): ArtifactNamespace {
-	requireRetainedOwner(parent);
+	parent.assertArtifactNamespaceOwner();
 	const owner = parent.subtreeRootAuthority;
 	if (
 		binding.owner.dev !== owner.dev ||
@@ -135,8 +134,14 @@ export function openArtifactNamespace(
 	return Object.freeze({
 		reserve(count: number): number {
 			if (closed) throw new Error("artifact_namespace_closed");
+			assertArtifactReservationCount(count);
 			check();
-			counter ??= parent.retainExistingSubtree(`${DIRECTORY}/control`, control.subtreeRootAuthority);
+			if (!counter) {
+				// A stale handle may have been idle since open. Check its current counter
+				// before admitting recovery; reserve revalidates it under retained authority.
+				inspectArtifactIdControl(control, generation);
+				counter = parent.retainExistingSubtree(`${DIRECTORY}/control`, control.subtreeRootAuthority);
+			}
 			const start = reserveArtifactIds(counter, count, generation);
 			check();
 			return start;
