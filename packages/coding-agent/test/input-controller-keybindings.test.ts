@@ -388,13 +388,16 @@ describe("InputController keybinding setup", () => {
 			events.push("resume");
 		};
 		const command = vi.spyOn(externalEditor, "getEditorCommand").mockReturnValue("test-editor");
-		const open = vi.spyOn(externalEditor, "openInEditor").mockResolvedValue("edited draft");
+		const open = vi.spyOn(externalEditor, "openInEditor").mockImplementation(async (_, draft) => `${draft} edited`);
 		try {
 			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
 			setImmediate(() => events.push("read finished"));
-			await controller.openExternalEditor();
+			editor.setText("draft");
+			const handoff = controller.openExternalEditor();
+			editor.setText("draft x");
+			await handoff;
 			expect(events).toEqual(["read finished", "suspend", "resume"]);
-			expect(editor.getText()).toBe("edited draft");
+			expect(editor.getText()).toBe("draft x edited");
 		} finally {
 			Object.defineProperty(process, "platform", platform);
 			open.mockRestore();

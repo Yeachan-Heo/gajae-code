@@ -140,11 +140,10 @@ export class HookEditorComponent extends Container {
 		const editorCmd = getEditorCommand();
 		if (!editorCmd) return;
 
-		const currentText = this.#editor.getExpandedText();
 		await withExternalEditor(
 			this.#tui,
 			async () => {
-				const result = await openInEditor(editorCmd, currentText);
+				const result = await openInEditor(editorCmd, this.#editor.getExpandedText());
 				if (result !== null) this.#editor.setText(result);
 			},
 			{ forceRender: true },

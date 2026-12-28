@@ -3648,13 +3648,13 @@ export class InputController {
 			return;
 		}
 
-		const currentText = this.ctx.editor.getExpandedText?.() ?? this.ctx.editor.getText();
-
 		await withExternalEditor(
 			this.ctx.ui,
 			async stdio => {
+				const { editor } = this.ctx;
+				const currentText = editor.getExpandedText?.() ?? editor.getText();
 				const result = await openInEditor(editorCmd, currentText, { extension: ".gjc.md", stdio });
-				if (result !== null) this.ctx.editor.setText(result);
+				if (result !== null) editor.setText(result);
 			},
 			{
 				useTty: true,

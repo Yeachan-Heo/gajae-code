@@ -739,11 +739,10 @@ export class HookSelectorComponent extends Container {
 		const editorCmd = getEditorCommand();
 		if (!editorCmd || !this.#tui) return;
 
-		const currentText = editor.getExpandedText();
 		await withExternalEditor(
 			this.#tui,
 			async () => {
-				const result = await openInEditor(editorCmd, currentText);
+				const result = await openInEditor(editorCmd, editor.getExpandedText());
 				if (result !== null) editor.setText(result);
 			},
 			{ forceRender: true },

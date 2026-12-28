@@ -112,22 +112,25 @@ describe("Windows hook editor handoff", () => {
 			if (mode === "selector") component.handleInput("\r");
 			component.handleInput("a");
 			vi.spyOn(externalEditor, "getEditorCommand").mockReturnValue("test-editor");
-			const open = vi.spyOn(externalEditor, "openInEditor").mockResolvedValue("edited");
+			const open = vi
+				.spyOn(externalEditor, "openInEditor")
+				.mockImplementation(async (_, draft) => `${draft}-edited`);
 			const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 			try {
 				Object.defineProperty(process, "platform", { value: "win32", configurable: true });
 				setImmediate(() => events.push("read finished"));
 				component.handleInput("\x07");
+				component.handleInput("x"); // Same key read, before the next event-loop turn.
 				await resumed.promise;
 			} finally {
 				Object.defineProperty(process, "platform", platform);
 			}
 			expect(events).toEqual(["read finished", "suspend", "start"]);
-			expect(open).toHaveBeenCalledWith("test-editor", "a");
+			expect(open).toHaveBeenCalledWith("test-editor", "ax");
 			expect(tui.requestRender).toHaveBeenCalledWith(true);
 			component.handleInput("b");
 			component.handleInput(mode === "selector" ? "\r" : "\x1b[13;5u");
-			expect(submit).toHaveBeenCalledWith("editedb");
+			expect(submit).toHaveBeenCalledWith("ax-editedb");
 		});
 	}
 });

@@ -26,7 +26,7 @@ export interface OpenInEditorOptions {
 	trimTrailingNewline?: boolean;
 }
 
-/** Hand off terminal ownership for one edit, including applying the edited draft. */
+/** Read and apply the draft inside `run`: input can still arrive until suspension. */
 export async function withExternalEditor(
 	ui: Pick<TUI, "suspend" | "start" | "requestRender">,
 	run: (stdio: NonNullable<OpenInEditorOptions["stdio"]>) => Promise<void>,
