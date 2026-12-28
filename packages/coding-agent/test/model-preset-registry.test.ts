@@ -1984,16 +1984,20 @@ describe("signed model preset registry", () => {
 			);
 			const catalogChanged = vi.fn();
 			modelRegistry.onCatalogChanged(catalogChanged);
+			const beforeAcceptance = modelRegistry.getCatalogGeneration();
 			expect(calls).toBe(0);
 			expect(modelRegistry.getModelProfile("background-profile")).toBeUndefined();
 			for (let attempt = 0; attempt < 50 && !modelRegistry.getModelProfile("background-profile"); attempt++)
 				await Bun.sleep(10);
 			expect(calls).toBe(4);
 			expect(modelRegistry.getModelProfile("background-profile")?.source).toBe("registry");
+			const acceptedGeneration = modelRegistry.getCatalogGeneration();
+			expect(acceptedGeneration).toBeGreaterThan(beforeAcceptance);
 			const publicationsAfterAcceptance = catalogChanged.mock.calls.length;
 			for (let attempt = 0; attempt < 20 && calls < 5; attempt++) await Bun.sleep(10);
 			expect(calls).toBeGreaterThanOrEqual(5);
 			expect(catalogChanged).toHaveBeenCalledTimes(publicationsAfterAcceptance);
+			expect(modelRegistry.getCatalogGeneration()).toBe(acceptedGeneration);
 			await setModelPresetRegistryDisabled({ agentDir: data.agentDir, disabled: true });
 			for (let attempt = 0; attempt < 20 && modelRegistry.getModelProfile("background-profile"); attempt++)
 				await Bun.sleep(10);

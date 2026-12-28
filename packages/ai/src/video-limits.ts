@@ -53,13 +53,14 @@ export class VideoMediaBudget {
 }
 
 /** New recordings displace older input_audio at serialization. Reserve only non-evictable
- * media for their admission; video reads still account for every prior result. */
+ * media for their admission. Do not charge reads private to another transport. */
 export function getVideoMediaBudget(
 	messages: readonly (
 		| Message
 		| { role: string; files?: { image?: ImageContent; audio?: AudioAttachment }[]; providerPayload?: unknown }
 	)[],
 	purpose: "video-read" | "audio-admission" = "video-read",
+	route?: "native" | "codex",
 ): VideoMediaBudget {
 	const includeRecordings = purpose === "video-read";
 	let budget = new VideoMediaBudget();
@@ -91,9 +92,23 @@ export function getVideoMediaBudget(
 		if (includeRecordings && "providerMetadata" in message && message.providerMetadata?.type === "audio_read") {
 			budget.consume(message.providerMetadata.output.audio_url, true);
 		}
+		if (
+			"providerMetadata" in message &&
+			message.providerMetadata?.type === "video_file" &&
+			message.providerMetadata.output?.reference?.type === "video"
+		) {
+			const { reference, frames } = message.providerMetadata.output;
+			const preview = reference.codexPreview;
+			const transport = preview === undefined ? "native" : "codex";
+			if (!message.isError && message.toolName === "read" && (!route || route === transport)) {
+				const samples = typeof preview === "object" ? preview?.frames : frames;
+				if (samples?.length) budget.consumeRead({ frames: samples });
+			}
+		}
 		if ("providerMetadata" in message && message.providerMetadata?.type === "video_read") {
 			const { output, codex } = message.providerMetadata;
-			if (typeof output !== "string") {
+			const transport = codex ? "codex" : "native";
+			if (typeof output !== "string" && (!route || route === transport)) {
 				// Codex projects the soundtrack to input_audio, unlike a native atomic read.
 				budget.consumeRead(codex && !includeRecordings ? { frames: output.frames } : output);
 			}
