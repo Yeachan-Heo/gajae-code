@@ -1293,6 +1293,7 @@ const SCRUBBED_REMNANT_REAP_BATCH_SIZE = 256;
 export async function reapScrubbedProtocolRemnants(
 	directory: string,
 	minAgeMs: number = SCRUBBED_REMNANT_MIN_AGE_MS,
+	expectedParent?: ReaperParentIdentity,
 ): Promise<ScrubbedProtocolRemnantReapResult> {
 	let names: string[];
 	try {
@@ -1332,6 +1333,14 @@ export async function reapScrubbedProtocolRemnants(
 			if (!sha256) continue;
 			if (!parentIdentity) {
 				const parent = await fsp.lstat(path.dirname(pathname), { bigint: true });
+				// A scheduled pass belongs to the original store, not a replacement
+				// installed while enumeration or the candidate probes were pending.
+				if (
+					expectedParent &&
+					(canonicalFileId(parent.dev) !== expectedParent.dev ||
+						canonicalFileId(parent.ino) !== expectedParent.ino)
+				)
+					break;
 				if (!parent.isDirectory() || parent.isSymbolicLink()) {
 					failures += 1;
 					continue;
@@ -1775,6 +1784,7 @@ export class ManagedSessionDescendantStore {
 	readonly #policy: ManagedSessionSecurityPolicy;
 	readonly #access: "read-only" | "read-write";
 	readonly #authority: RecoveryFsRoot | undefined;
+	readonly #directRecoveryRoot: boolean;
 	#ownsAuthority = false;
 	#closed = false;
 	#reconcilingReplacementCleanup = false;
@@ -1837,6 +1847,7 @@ export class ManagedSessionDescendantStore {
 		this.#access = access;
 		this.#profileAgentDir = profileAgentDir ?? root.canonicalPath;
 		this.#authorityBaseDir = canonicalAuthorityBaseDir;
+		this.#directRecoveryRoot = !retained;
 		if (retained) {
 			const relative = relativeWithinManagedRoot(canonicalAuthorityBaseDir, this.#baseDir).join("/");
 			// For the root case (authorityBaseDir === baseDir, relative === ""), the
@@ -1984,6 +1995,16 @@ export class ManagedSessionDescendantStore {
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority)
 			return new ManagedSessionDescendantStore(this.#root, resolved, undefined, this.#policy, this.#profileAgentDir);
+		return this.retainExistingSubtree(relativePath, child);
+	}
+
+	/** Borrow the same recovery domain and pin an existing child without creating or repairing it. */
+	retainExistingSubtree(relativePath: string, child: ManagedDirectoryRoot): ManagedSessionDescendantStore {
+		this.#assertWritable();
+		this.#assertBound();
+		const resolved = this.#resolve(relativePath);
+		if (!this.#authority || child.canonicalPath !== resolved)
+			throw new Error("managed_subtree_authority_unavailable");
 		const retainedChild = this.#authority.retainManagedDirectory(
 			this.#relative(resolved),
 			child.dev.toString(),
@@ -2870,7 +2891,7 @@ export class ManagedSessionDescendantStore {
 		if (this.#remnantReapInFlight || now - this.#lastRemnantReapAttempt < SCRUBBED_REMNANT_REAP_INTERVAL_MS) return;
 		this.#lastRemnantReapAttempt = now;
 		this.#remnantReapInFlight = true;
-		void reapScrubbedProtocolRemnants(this.#baseDir)
+		void reapScrubbedProtocolRemnants(this.#baseDir, SCRUBBED_REMNANT_MIN_AGE_MS, this.#subtreeRoot)
 			.catch((error: unknown) => {
 				logger.warn("Managed session remnant reaping failed", { error: String(error) });
 			})
@@ -3874,6 +3895,12 @@ export class ManagedSessionDescendantStore {
 				sha256: read.identity.sha256 ?? createHash("sha256").update(read.data).digest("hex"),
 			},
 		};
+	}
+
+	/** Derived handles share the ancestor's recovery area even when they own their directory fd. */
+	assertArtifactNamespaceOwner(): void {
+		this.assertArtifactCounterSupported();
+		if (!this.#authority || !this.#directRecoveryRoot) throw new Error("artifact_namespace_requires_retained_owner");
 	}
 
 	/** Require a dedicated counter root and an implementation that never falls back to an unlocked rename. */

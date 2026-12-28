@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
@@ -23,6 +23,7 @@ import { InteractiveMode } from "../src/modes/interactive-mode";
 import type { InteractiveModeContext } from "../src/modes/types";
 import { attachExactMcpControls } from "../src/runtime-mcp/redaction";
 import { createAgentSession, restartFromAuditArtifact } from "../src/sdk";
+import { SDK_BROKER_AUTOSTART_ENV } from "../src/sdk/broker/ensure";
 import { AgentSession } from "../src/session/agent-session";
 import { ArtifactManager } from "../src/session/artifacts";
 import { AuthStorage } from "../src/session/auth-storage";
@@ -30,6 +31,19 @@ import { ManagedSessionDescendantStore } from "../src/session/internal/managed-s
 import { SessionManager } from "../src/session/session-manager";
 import { executeBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
 import * as executorModule from "../src/task/executor";
+
+// Sessions here start SDK hosts that register with the broker for their agent
+// dir, which autostarts a detached broker that outlives this file. No test here
+// depends on an autostarted broker, so run in attach-only mode where that
+// registration is a logged no-op.
+const previousBrokerAutostart = process.env[SDK_BROKER_AUTOSTART_ENV];
+beforeAll(() => {
+	process.env[SDK_BROKER_AUTOSTART_ENV] = "0";
+});
+afterAll(() => {
+	if (previousBrokerAutostart === undefined) delete process.env[SDK_BROKER_AUTOSTART_ENV];
+	else process.env[SDK_BROKER_AUTOSTART_ENV] = previousBrokerAutostart;
+});
 
 describe("Issue #2261 InteractiveMode session-switch preparation", () => {
 	let tempDir: TempDir;
