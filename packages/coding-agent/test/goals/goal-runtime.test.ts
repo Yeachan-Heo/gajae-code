@@ -428,7 +428,7 @@ describe("goal runtime", () => {
 
 		const creating = harness.runtime.createGoal({
 			objective: "Ship from session A",
-			provenance: { source: "ultragoal", runId: "session-a" },
+			provenance: { source: "ultragoal", runId: "session-a", goalId: "goal-created" },
 		});
 		await activationEntered.promise;
 		owner = "session-b";

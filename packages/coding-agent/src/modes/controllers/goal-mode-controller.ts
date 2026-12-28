@@ -351,8 +351,10 @@ export class GoalModeController {
 			if (sessionContext.mode !== "goal" && sessionContext.mode !== "goal_paused") return false;
 			this.#enabled = false;
 			this.#paused = false;
+			const goalOwnerBeforeConfirmedCancellationCheck = this.#goalOwnerId(session);
 			const confirmedCancelled = await session.isGoalRunCancelled({ confirmedOnly: true, goal: savedGoal });
 			if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
+			if (this.#goalOwnerId(session) !== goalOwnerBeforeConfirmedCancellationCheck) return false;
 			if (!confirmedCancelled) {
 				const goal = savedGoal;
 				if (goal && (goal.status === "active" || goal.status === "paused")) {
