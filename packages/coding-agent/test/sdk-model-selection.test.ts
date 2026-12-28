@@ -6,6 +6,7 @@ import { Agent, INTENT_FIELD } from "@gajae-code/agent-core";
 import { closeModelCache, DEFAULT_MODEL_PER_PROVIDER, Effort, getBundledModel, type Model } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
+import { withFileLock } from "@gajae-code/coding-agent/config/file-lock";
 import * as modelPresetRegistryModule from "@gajae-code/coding-agent/config/model-preset-registry";
 import { materializeActiveModelProfileAssignments } from "@gajae-code/coding-agent/config/model-profile-activation";
 import type { ModelProfileDefinition } from "@gajae-code/coding-agent/config/model-profiles";
@@ -17,6 +18,7 @@ import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { reloadAtCommit } from "@gajae-code/coding-agent/setup/provider-onboarding";
 import { getAgentDbPath, getAgentDir, hookFetch, logger, Snowflake, setAgentDir } from "@gajae-code/utils";
+import { markProviderReloadPending, providerReloadPending } from "../src/config/internal/provider-commit";
 
 setDefaultTimeout(20_000);
 
@@ -4615,7 +4617,11 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		}
 
-		test.each(["published", "disposed"])("a fresh registry requires publication after rename (%s)", async outcome => {
+		test.each([
+			"published",
+			"disposed",
+			"already disposed",
+		])("a fresh registry requires publication after rename (%s)", async outcome => {
 			const provider = "fixture-commit";
 			await seedProviders({ [provider]: OLD });
 			using hosts = recordHosts(() => ["fallback-model"]);
@@ -4624,6 +4630,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			const old = await Bun.file(modelsPath).text();
 			await Bun.write(staged, old.replace(OLD, NEW));
 			const previous = modelRegistry;
+			if (outcome === "already disposed") await previous.dispose();
 			const commit = reloadAtCommit(previous, commitScope);
 			commit.hold(staged);
 			const options = () =>
@@ -4634,7 +4641,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			try {
 				fs.renameSync(staged, modelsPath);
 				modelRegistry = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
-				await modelRegistry.refresh("offline");
+				await modelRegistry.refresh("online");
 				const error = await startupError(options());
 				expect(error.message).toContain("is no longer available after its provider configuration changed");
 				expect(hosts.seen).toContain(NEW);
@@ -4644,11 +4651,12 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				await commit.reload();
 				await previous.dispose();
 			}
-			if (outcome === "disposed") {
+			if (outcome !== "published") {
 				expect((await startupError(options())).message).toContain(
 					"is no longer available after its provider configuration changed",
 				);
-				return;
+				await modelRegistry.refresh("online");
+				expect(fs.readdirSync(tempDir).filter(name => name.startsWith(".gjc-provider-reload-"))).toEqual([]);
 			}
 			const { session } = await createAgentSession(options());
 			try {
@@ -4656,6 +4664,38 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			} finally {
 				await session.dispose();
 			}
+		});
+
+		test("recovery skips a busy setup and never retires a replacement generation", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			const file = path.join(tempDir, "models.yml");
+			const staged = path.join(tempDir, "staged.yml");
+			const stage = () => {
+				fs.copyFileSync(file, staged);
+				markProviderReloadPending(staged).settled();
+				fs.renameSync(staged, file);
+			};
+			stage();
+			let replace = false;
+			using _hosts = recordHosts(() => {
+				if (replace) {
+					replace = false;
+					stage();
+				}
+				return [commitModel];
+			});
+			await withFileLock(file, async () => {
+				await modelRegistry.refresh("online", commitScope);
+				expect(providerReloadPending(file)).toBe(true);
+			});
+			await modelRegistry.refresh("offline", commitScope);
+			expect(providerReloadPending(file)).toBe(true);
+			replace = true;
+			await modelRegistry.refresh("online", commitScope);
+			expect(replace).toBe(false);
+			expect(providerReloadPending(file)).toBe(true);
+			await modelRegistry.refresh("online", commitScope);
+			expect(providerReloadPending(file)).toBe(false);
 		});
 
 		test("a settings fallback taken while the saved id is missing is rebound after a commit", async () => {

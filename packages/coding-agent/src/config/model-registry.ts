@@ -112,6 +112,7 @@ import {
 	advertisedEndpointTypesRequireAnthropic,
 	fetchOpenAIModelsDiscovery,
 } from "./internal/openai-models-discovery";
+import { prepareProviderReloadRecovery, providerReloadPending } from "./internal/provider-commit";
 import { isAuthenticated, isAuthenticatedOrKeyless, kNoAuth } from "./model-auth";
 import { type ConfiguredModelBindings, ModelBindingsApplier } from "./model-bindings-applier";
 import { ModelDiscoveryManager, type ProviderDiscoveryState } from "./model-discovery-manager";
@@ -4194,6 +4195,12 @@ export class ModelRegistry {
 				return;
 			}
 			if (commitGate && signal?.aborted) throw new Error(COMMIT_RELOAD_CANCELLED_MESSAGE);
+			const configPath = this.getModelsConfigPath();
+			const recover =
+				strategy === "online" && configPath && providerReloadPending(configPath)
+					? await prepareProviderReloadRecovery(configPath)
+					: undefined;
+			if (this.#disposed) return;
 			// Only a reload that started after a failed commit can clear that failure; an older
 			// refresh that loaded the previous configuration must not admit work over the old catalog.
 			const observedSavedModelCommitGeneration = this.#savedModelCommitGeneration;
@@ -4204,7 +4211,7 @@ export class ModelRegistry {
 			this.#suspendRebuild();
 			try {
 				// A commit can replace models.yml within the same mtime tick: never skip its reload.
-				if (commitGate) this.#staticModelsLoaded = false;
+				if (commitGate || recover) this.#staticModelsLoaded = false;
 				this.#reloadStaticModels();
 				// Only models.yml failures fail the commit; preset-registry errors leave it published (as provider setup reports).
 				configFailed = this.#configError?.id === "models";
@@ -4223,6 +4230,7 @@ export class ModelRegistry {
 			}
 			// Disposal can resolve a queued refresh without ever publishing the new catalog.
 			if (commitGate && !this.#disposed && !configFailed) onCommitPublished?.();
+			if (!this.#disposed && !configFailed && refreshGeneration === this.#catalogRefreshGeneration) recover?.();
 			// A later complete reload republished the config a failed commit reload left unapplied.
 			if (
 				!configFailed &&

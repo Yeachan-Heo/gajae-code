@@ -1739,9 +1739,13 @@ export function reloadAtCommit(
 	return {
 		hold: stagedFile => {
 			if (queued) return;
-			const clearPending = markProviderReloadPending(stagedFile);
-			queued = registry.refresh("offline", credentialSessionId, written.promise, undefined, clearPending);
-			queued.catch(() => undefined);
+			const marker = markProviderReloadPending(stagedFile);
+			try {
+				queued = registry.refresh("offline", credentialSessionId, written.promise, undefined, marker.publish);
+			} finally {
+				// Disposal can settle the reload before rename or credential publication has finished.
+				void Promise.allSettled([written.promise, queued]).then(marker.settled);
+			}
 		},
 		release: () => written.resolve(),
 		reload: () => queued ?? registry.refresh("offline", credentialSessionId),

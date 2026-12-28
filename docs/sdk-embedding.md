@@ -533,8 +533,10 @@ Provider setup creates an empty private `.gjc-provider-reload-*` directory besid
 the staged configuration before rename. Its name identifies the file, not the
 credential. A new registry that sees that pending generation cannot silently
 substitute an unrelated default for a missing saved model. A completed reload
-removes its own marker. After an interrupted setup, explicitly select a model or
-repeat provider setup; a new configuration file does not inherit the old marker.
+removes its own marker. After an interrupted setup, run `await registry.refresh("online")`
+again. Once the setup lock is available, a complete reload of that same file generation
+can retire its marker. An offline refresh, a failed load or disposal alone cannot recover it.
+A new configuration file does not inherit the old marker.
 Shared restores also detect offline and static catalog reloads. Checking a saved
 model's listing or credential does not attach that credential to shared catalog rows.
 
