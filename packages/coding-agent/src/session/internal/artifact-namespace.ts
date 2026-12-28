@@ -62,7 +62,7 @@ interface OpenedArtifactNamespace {
 	readonly binding: ArtifactNamespaceBinding;
 	readonly control: ManagedSessionDescendantStore;
 	readonly data: ManagedSessionDescendantStore;
-	readonly check: () => void;
+	readonly check: (includeControl?: boolean) => void;
 }
 
 function openValidatedArtifactNamespace(
@@ -77,16 +77,25 @@ function openValidatedArtifactNamespace(
 	const { generation } = binding;
 	const root = inspectDirectory(parent, DIRECTORY, binding.root);
 	const data = inspectDirectory(root, "payload", binding.payload);
-	const check = (): void => {
+	let control: ManagedSessionDescendantStore | undefined;
+	const check = (includeControl = true): void => {
+		parent.assertArtifactNamespaceOwner();
+		if (!sameDirectoryRoot(binding.owner, parent.subtreeRootAuthority))
+			throw new Error("artifact_namespace_mismatch");
 		checkMarker(parent, ISSUANCE, generation);
 		checkMarker(root, "generation", generation);
 		data.verifyRootSecurity();
+		if (includeControl && control) {
+			control.verifyRootSecurity();
+			inspectArtifactIdControl(control, generation);
+		}
 	};
 	check();
-	const control = inspectDirectory(root, "control", binding.control);
-	inspectArtifactIdControl(control, generation);
+	const opened = inspectDirectory(root, "control", binding.control);
+	inspectArtifactIdControl(opened, generation);
+	control = opened;
 	check();
-	return { parent, binding, control, data, check };
+	return { parent, binding, control: opened, data, check };
 }
 
 /**
@@ -162,7 +171,12 @@ function createNamespaceReservation(state: OpenedArtifactNamespace): NamespaceRe
 		counter?.close();
 	};
 	const reserve = (count: number): number => {
-		assertValid();
+		if (closed) throw new Error("artifact_namespace_closed");
+		// Keep invalid-count rejection ahead of control recovery and inspection,
+		// matching the counter primitive's validation order.
+		state.check(false);
+		if (!Number.isSafeInteger(count) || count <= 0) throw new RangeError("invalid_artifact_id_count");
+		state.check(true);
 		if (!counter) {
 			// A stale handle may have been idle since open. Check its current counter
 			// before admitting recovery; reserve revalidates it under retained authority.

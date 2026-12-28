@@ -30,6 +30,14 @@ function payloadDirectory(binding: ArtifactNamespaceBinding): string {
 	return binding.payload.canonicalPath;
 }
 
+async function discardStaging(staged: ArtifactManager): Promise<void> {
+	try {
+		await staged.discardAttemptStaging();
+	} catch (error) {
+		if (!(error instanceof Error && error.message === "cleanup_pending")) throw error;
+	}
+}
+
 afterEach(() => {
 	vi.restoreAllMocks();
 	for (const manager of managers.splice(0).reverse()) manager.close();
@@ -295,21 +303,344 @@ describe.skipIf(process.platform !== "linux")("namespace-backed ArtifactManager"
 		await Bun.write(marker, original);
 
 		const originalRetain = parent.retainExistingSubtree.bind(parent);
+		const originalClose = ManagedSessionDescendantStore.prototype.close;
+		const closedCounts = new Map<ManagedSessionDescendantStore, number>();
+		const closeSpy = vi.spyOn(ManagedSessionDescendantStore.prototype, "close").mockImplementation(function (
+			this: ManagedSessionDescendantStore,
+		) {
+			closedCounts.set(this, (closedCounts.get(this) ?? 0) + 1);
+			return originalClose.call(this);
+		});
+		let retainedPayload: ManagedSessionDescendantStore | undefined;
 		let mutateAfterRetain = true;
 		const retain = vi.spyOn(parent, "retainExistingSubtree").mockImplementation((relativePath, child) => {
 			if (mutateAfterRetain) {
 				mutateAfterRetain = false;
 				fs.writeFileSync(marker, "00000000-0000-0000-0000-000000000000");
 			}
-			return originalRetain(relativePath, child);
+			const retained = originalRetain(relativePath, child);
+			if (relativePath.endsWith("payload")) retainedPayload = retained;
+			return retained;
 		});
 		expect(() => ArtifactManager.openNamespaceManager(parent, binding)).toThrow("artifact_namespace_mismatch");
 		retain.mockRestore();
+		closeSpy.mockRestore();
+		expect(retainedPayload).toBeDefined();
+		expect(closedCounts.get(retainedPayload!)).toBe(1);
+		expect(closedCounts.get(parent) ?? 0).toBe(0);
 		expect(fs.readdirSync(payloadDirectory(binding))).toEqual([]);
 		await Bun.write(marker, original);
+		expect(() => parent.assertArtifactNamespaceOwner()).not.toThrow();
 
 		const manager = openManager(parent, binding);
 		expect(manager.allocateId()).toBe(0);
+	});
+
+	it("consumes a one-time publication right and reserves receipt deletion for rollback", async () => {
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		const manager = openManager(parent, binding);
+		const payload = payloadDirectory(binding);
+
+		const { id } = await manager.allocatePath("bash");
+		manager.publishAllocatedSync(id, "bash", Buffer.from("first"));
+		expect(await manager.removeNamedBestEffort(`${id}.bash.log`)).toBe(false);
+		expect(fs.readFileSync(path.join(payload, `${id}.bash.log`), "utf8")).toBe("first");
+		fs.unlinkSync(path.join(payload, `${id}.bash.log`));
+		expect(() => manager.publishAllocatedSync(id, "bash", Buffer.from("second"))).toThrow(
+			"artifact_publish_right_consumed",
+		);
+
+		const savedId = await manager.save("saved", "bash");
+		expect(await manager.removeNamedBestEffort(`${savedId}.bash.log`)).toBe(false);
+		fs.unlinkSync(path.join(payload, `${savedId}.bash.log`));
+		expect(() => manager.publishAllocatedSync(savedId, "bash", Buffer.from("second"))).toThrow(
+			"artifact_publish_right_consumed",
+		);
+
+		const staged = await manager.createAttemptStaging("publish-right");
+		const stagedId = (await staged.allocatePath("read")).id;
+		staged.publishAllocatedSync(stagedId, "read", Buffer.from("one"));
+		fs.unlinkSync(path.join(staged.dir, `${stagedId}.read.log`));
+		expect(() => staged.publishAllocatedSync(stagedId, "read", Buffer.from("two"))).toThrow(
+			"artifact_publish_right_consumed",
+		);
+		const stagedSaved = await staged.save("staged-save", "bash");
+		fs.unlinkSync(path.join(staged.dir, `${stagedSaved}.bash.log`));
+		expect(() => staged.publishAllocatedSync(stagedSaved, "bash", Buffer.from("two"))).toThrow(
+			"artifact_publish_right_consumed",
+		);
+		await discardStaging(staged);
+	});
+
+	it("blocks stale-generation public deletion and publishExactText rollback", async () => {
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		const manager = openManager(parent, binding);
+		const payload = payloadDirectory(binding);
+		const marker = path.join(parent.dir, "artifact-generation");
+		const original = Buffer.from(await Bun.file(marker).bytes());
+
+		await manager.replaceNamed("named.md", "named");
+		await manager.save("saved", "bash");
+		const outcome = await manager.publishExactText("evicted-body");
+		if (outcome.outcome !== "saved") throw new Error(`expected saved outcome, got ${outcome.outcome}`);
+		const evicted = path.join(payload, `${outcome.handle.artifactId}.evicted.log`);
+
+		fs.writeFileSync(marker, "00000000-0000-0000-0000-000000000000");
+		expect(await manager.removeNamedBestEffort("named.md")).toBe(false);
+		expect(fs.readFileSync(path.join(payload, "named.md"), "utf8")).toBe("named");
+		expect(await outcome.rollback()).toBe(false);
+		expect(fs.readFileSync(evicted, "utf8")).toBe("evicted-body");
+
+		fs.writeFileSync(marker, original);
+		expect(await outcome.rollback()).toBe(true);
+		expect(fs.existsSync(evicted)).toBe(false);
+		expect(await manager.removeNamedBestEffort("named.md")).toBe(true);
+	});
+
+	it("rechecks the full binding before stale-generation rollback", async () => {
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		const manager = openManager(parent, binding);
+		const payload = payloadDirectory(binding);
+		const marker = path.join(parent.dir, "artifact-generation");
+		const original = Buffer.from(await Bun.file(marker).bytes());
+
+		const staged = await manager.createAttemptStaging("rollback-generation");
+		await staged.save("body", "bash");
+		const mapping = await manager.commitAttemptStaging(staged, "rollback-generation");
+		const mapped = mapping.get("0");
+		if (!mapped) throw new Error("missing mapped artifact id");
+		const filename = `${mapped}.bash.log`;
+		fs.writeFileSync(marker, "00000000-0000-0000-0000-000000000000");
+		await expect(manager.rollbackLastAttemptCommit(staged)).rejects.toThrow("artifact_namespace_mismatch");
+		expect(fs.readFileSync(path.join(payload, filename), "utf8")).toBe("body");
+
+		fs.writeFileSync(marker, original);
+		await manager.rollbackLastAttemptCommit(staged);
+		expect(fs.existsSync(path.join(payload, filename))).toBe(false);
+	});
+
+	it("rechecks control binding after allocatePath and before synchronous publication", async () => {
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		const manager = openManager(parent, binding);
+		const payload = payloadDirectory(binding);
+
+		const { id } = await manager.allocatePath("bash");
+		const control = path.join(parent.dir, "artifacts-v2", "control");
+		const displaced = `${control}.original`;
+		fs.renameSync(control, displaced);
+		fs.mkdirSync(control, { mode: 0o700 });
+		expect(() => manager.publishAllocatedSync(id, "bash", Buffer.from("blocked"))).toThrow();
+		expect(fs.readdirSync(payload)).toEqual([]);
+		fs.rmdirSync(control);
+		fs.renameSync(displaced, control);
+		manager.publishAllocatedSync(id, "bash", Buffer.from("published"));
+		expect(await manager.readRange(id)).toBe("published");
+	});
+
+	it("rechecks the namespace after awaits in named and generation writes", async () => {
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		const manager = openManager(parent, binding);
+		const payload = payloadDirectory(binding);
+		const marker = path.join(parent.dir, "artifact-generation");
+		const original = Buffer.from(await Bun.file(marker).bytes());
+		const disrupt = (): void => fs.writeFileSync(marker, "00000000-0000-0000-0000-000000000000");
+		const restore = (): void => fs.writeFileSync(marker, original);
+
+		const replace = manager.replaceNamed("blocked.md", "blocked");
+		disrupt();
+		await expect(replace).rejects.toThrow("artifact_namespace_mismatch");
+		expect(fs.existsSync(path.join(payload, "blocked.md"))).toBe(false);
+		restore();
+
+		const replaceBytes = manager.replaceNamedBytes("blocked-bytes.md", Buffer.from("blocked"));
+		disrupt();
+		await expect(replaceBytes).rejects.toThrow("artifact_namespace_mismatch");
+		expect(fs.existsSync(path.join(payload, "blocked-bytes.md"))).toBe(false);
+		restore();
+
+		const named = manager.publishNamedNoReplace("blocked-named.md", Buffer.from("blocked"));
+		disrupt();
+		await expect(named).rejects.toThrow("artifact_namespace_mismatch");
+		expect(fs.existsSync(path.join(payload, "blocked-named.md"))).toBe(false);
+		restore();
+
+		const generation = manager.publishManagedOutputGeneration(
+			"selector.json",
+			"worker",
+			Buffer.from("payload"),
+			Buffer.from("{}"),
+		);
+		disrupt();
+		await expect(generation).rejects.toThrow("artifact_namespace_mismatch");
+		expect(fs.readdirSync(payload)).toEqual([]);
+		restore();
+
+		const saving = manager.save("blocked-save", "bash");
+		disrupt();
+		await expect(saving).rejects.toThrow("artifact_namespace_mismatch");
+		restore();
+
+		const allocating = manager.allocatePath("bash");
+		disrupt();
+		await expect(allocating).rejects.toThrow("artifact_namespace_mismatch");
+		restore();
+		expect(fs.readdirSync(payload)).toEqual([]);
+	});
+
+	it("rechecks a mapping-only staging commit after beforePublish", async () => {
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		const manager = openManager(parent, binding);
+		const payload = payloadDirectory(binding);
+		const marker = path.join(parent.dir, "artifact-generation");
+		const original = Buffer.from(await Bun.file(marker).bytes());
+
+		const staged = await manager.createAttemptStaging("mapping-only");
+		const allocated = await staged.allocatePath("read");
+		expect(allocated.id).toBe("0");
+		expect(fs.readdirSync(payload)).toEqual([".staging"]);
+		await expect(
+			manager.commitAttemptStaging(staged, "mapping-only", {
+				beforePublish: () => {
+					fs.writeFileSync(marker, "00000000-0000-0000-0000-000000000000");
+				},
+			}),
+		).rejects.toThrow("artifact_namespace_mismatch");
+		expect(fs.readdirSync(payload)).toEqual([".staging"]);
+		fs.writeFileSync(marker, original);
+
+		const control = path.join(parent.dir, "artifacts-v2", "control");
+		const displaced = `${control}.original`;
+		await expect(
+			manager.commitAttemptStaging(staged, "mapping-only", {
+				beforePublish: () => {
+					fs.renameSync(control, displaced);
+					fs.mkdirSync(control, { mode: 0o700 });
+				},
+			}),
+		).rejects.toThrow();
+		expect(fs.readdirSync(payload)).toEqual([".staging"]);
+		fs.rmdirSync(control);
+		fs.renameSync(displaced, control);
+		await discardStaging(staged);
+	});
+
+	it("rejects reserved names in namespace staging before and during commit", async () => {
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		const manager = openManager(parent, binding);
+		const payload = payloadDirectory(binding);
+		const staged = await manager.createAttemptStaging("reserved-staging");
+
+		for (const name of ["-0.bash.log", ".artifact-id"]) {
+			await expect(staged.replaceNamed(name, "x")).rejects.toThrow("artifact_namespace_reserved_name");
+			await expect(staged.replaceNamedBytes(name, Buffer.from("x"))).rejects.toThrow(
+				"artifact_namespace_reserved_name",
+			);
+			await expect(staged.publishNamedNoReplace(name, Buffer.from("x"))).rejects.toThrow(
+				"artifact_namespace_reserved_name",
+			);
+		}
+		for (const name of ["-0.bash.log", ".artifact-id"]) {
+			const file = path.join(staged.dir, name);
+			fs.writeFileSync(file, "bypass", { mode: 0o600 });
+			await expect(manager.commitAttemptStaging(staged, "reserved-staging")).rejects.toThrow(
+				"artifact_namespace_reserved_name",
+			);
+			expect(fs.readdirSync(payload)).toEqual([".staging"]);
+			expect(await Bun.file(file).text()).toBe("bypass");
+			fs.unlinkSync(file);
+		}
+		await discardStaging(staged);
+	});
+
+	it("tracks staging lifetime and rechecks generation for child writes", async () => {
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		const manager = openManager(parent, binding);
+		const marker = path.join(parent.dir, "artifact-generation");
+		const original = Buffer.from(await Bun.file(marker).bytes());
+		const staged = await manager.createAttemptStaging("lifetime");
+		expect(staged.getManagedStore()).toBeUndefined();
+		const id = await staged.save("candidate", "bash");
+
+		fs.writeFileSync(marker, "00000000-0000-0000-0000-000000000000");
+		await expect(staged.save("blocked", "bash")).rejects.toThrow("artifact_namespace_mismatch");
+		await expect(staged.replaceNamed("blocked.md", "blocked")).rejects.toThrow("artifact_namespace_mismatch");
+		expect(() => manager.close()).toThrow("artifact_namespace_staging_active");
+		await expect(staged.discardAttemptStaging()).rejects.toThrow("artifact_namespace_mismatch");
+		expect(fs.existsSync(staged.dir)).toBe(true);
+
+		fs.writeFileSync(marker, original);
+		expect(await staged.readRange(id)).toBe("candidate");
+		await discardStaging(staged);
+		manager.close();
+		expect(() => manager.allocateId()).toThrow("artifact_namespace_closed");
+	});
+
+	it("refuses parent close while a staging issuance is pending", async () => {
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		const manager = openManager(parent, binding);
+		const original = ManagedSessionDescendantStore.prototype.moveTreeAtomicNoReplaceAsync;
+		const started = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		let delayed = false;
+		const move = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "moveTreeAtomicNoReplaceAsync")
+			.mockImplementation(async function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof original>
+			) {
+				if (!delayed) {
+					delayed = true;
+					started.resolve();
+					await gate.promise;
+				}
+				return original.apply(this, args);
+			});
+		const issuing = manager.createAttemptStaging("pending-issuance");
+		try {
+			await started.promise;
+			expect(() => manager.close()).toThrow("artifact_namespace_staging_active");
+			gate.resolve();
+			const staged = await issuing;
+			await discardStaging(staged);
+			manager.close();
+		} finally {
+			gate.resolve();
+			move.mockRestore();
+		}
+	});
+
+	it("rechecks generation for delayed reads and stream pulls", async () => {
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		const manager = openManager(parent, binding);
+		const marker = path.join(parent.dir, "artifact-generation");
+		const original = Buffer.from(await Bun.file(marker).bytes());
+		const id = await manager.save("payload", "read");
+		const captured = await manager.captureManagedRead(id);
+		if (!captured) throw new Error("missing captured artifact");
+		const stream = await manager.openReadStream(id);
+
+		fs.writeFileSync(marker, "00000000-0000-0000-0000-000000000000");
+		expect(() => captured.readRange()).toThrow("artifact_namespace_mismatch");
+		const reader = stream.getReader();
+		await expect(reader.read()).rejects.toThrow("artifact_namespace_mismatch");
+		reader.releaseLock();
+		fs.writeFileSync(marker, original);
+
+		const pending = manager.readRange(id);
+		fs.writeFileSync(marker, "00000000-0000-0000-0000-000000000000");
+		await expect(pending).rejects.toThrow("artifact_namespace_mismatch");
+		fs.writeFileSync(marker, original);
+		expect(await manager.readRange(id)).toBe("payload");
 	});
 
 	it("ignores namespace reservation options on the public constructor", async () => {
