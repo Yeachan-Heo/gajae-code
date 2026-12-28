@@ -1606,6 +1606,102 @@ describe("provider slash command", () => {
 		expect(await Bun.file(path.join(tempAgentDir, "models.yml")).exists()).toBe(false);
 	});
 
+	for (const surface of ["command", "tui"] as const) {
+		it(`holds /provider add --force publication until active dispatches drain (${surface})`, async () => {
+			tempAgentDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-provider-slash-"));
+			setAgentDir(tempAgentDir);
+			const modelsPath = path.join(tempAgentDir, "models.yml");
+			const authStorage = await AuthStorage.create(path.join(tempAgentDir, "auth.db"));
+			authStorages.push(authStorage);
+			const registry = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
+			modelRegistries.push(registry);
+			const command = BUILTIN_SLASH_COMMANDS_INTERNAL.find(entry => entry.name === "provider");
+			const session = { modelRegistry: registry, credentialSessionId: "live-replacement" };
+			const outputs: string[] = [];
+			const output = (text: string) => outputs.push(text);
+			const provider = "live-replace";
+			const oldUrl = "https://proxy.example.test/old/v1";
+			const newUrl = "https://proxy.example.test/new/v1";
+			const add = async (url: string, force = false) => {
+				const args = `add --compat openai --provider ${provider} --base-url ${url} --api-key-env ${TEST_PROVIDER_KEY_ENV} --model same-model${force ? " --force" : ""}`;
+				const request = { name: "provider", args, text: `/provider ${args}` };
+				if (surface === "tui") {
+					await command?.handleTui?.(request, {
+						ctx: { session, showStatus: output, showError: output, editor: { setText: () => undefined } },
+					} as unknown as TuiSlashCommandRuntime);
+				} else {
+					await command?.handle?.(request, { session, output } as unknown as SlashCommandRuntime);
+				}
+			};
+			const persistedUrl = async () => {
+				const config = YAML.parse(await Bun.file(modelsPath).text()) as {
+					providers: Record<string, { baseUrl: string }>;
+				};
+				return config.providers[provider]?.baseUrl;
+			};
+			const catalogUrl = () => registry.find(provider, "same-model", session.credentialSessionId)?.baseUrl;
+			const expectEndpoint = async (url: string) => {
+				expect(await persistedUrl()).toBe(url);
+				expect(catalogUrl()).toBe(url);
+			};
+
+			await add(oldUrl);
+			await expectEndpoint(oldUrl);
+			const release = registry.reserveModelDispatch();
+			if (!release) throw new Error("Expected dispatch on the original endpoint");
+			// Queue a reload ahead of the replacement, but prevent it from reading until after rename.
+			const releaseFence = await registry.acquirePublicationFence();
+			let reloaded = false;
+			const queued = surface === "command" ? registry.refreshStatic({ force: true }) : registry.refresh("offline");
+			const earlierReload = queued.then(() => {
+				reloaded = true;
+			});
+			let settled = false;
+			const replacement = add(newUrl, true).finally(() => {
+				settled = true;
+			});
+			try {
+				// The file can be renamed while the old dispatch still holds the live catalog.
+				const deadline = performance.now() + 2000;
+				while (!settled && (await persistedUrl()) !== newUrl && performance.now() < deadline) {
+					await Bun.sleep(1);
+				}
+				expect(await persistedUrl()).toBe(newUrl);
+				expect(registry.hasPendingSavedModelCommit()).toBe(true);
+				const extra = registry.reserveModelDispatch();
+				extra?.();
+				expect(extra).toBeUndefined();
+				expect(catalogUrl()).toBe(oldUrl);
+
+				releaseFence();
+				// Drain the FIFO promise callbacks without awaiting a reload that needs our dispatch lease.
+				const turn = Promise.withResolvers<void>();
+				setImmediate(() => turn.resolve());
+				await turn.promise;
+				expect(catalogUrl()).toBe(oldUrl);
+				expect(registry.find(provider, "same-model")?.baseUrl).toBe(oldUrl);
+				expect(reloaded).toBe(false);
+				expect(settled).toBe(false);
+			} finally {
+				releaseFence();
+				release();
+				await Promise.all([earlierReload, replacement]);
+			}
+			await expectEndpoint(newUrl);
+			expect(outputs.join("\n")).not.toContain("Provider setup failed");
+			const resumed = registry.reserveModelDispatch();
+			resumed?.();
+			expect(resumed).toBeDefined();
+
+			await add(oldUrl);
+			expect(outputs.at(-1)).toContain("already exists");
+			await expectEndpoint(newUrl);
+			const afterFailure = registry.reserveModelDispatch();
+			afterFailure?.();
+			expect(afterFailure).toBeDefined();
+		});
+	}
+
 	it("honors trailing --force for replacement", async () => {
 		tempAgentDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-provider-slash-"));
 		setAgentDir(tempAgentDir);
