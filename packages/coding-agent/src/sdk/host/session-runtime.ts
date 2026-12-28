@@ -9003,6 +9003,13 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			}
 		};
 		const startupImageCapture = captureStartupRuntimeImage();
+		const ensureCurrentBroker = () => {
+			const verifiedHostSessionStorageModule = hostStorageModuleForSessionManager(ctx.sessionManager);
+			return (options.ensureBrokerImpl ?? ensureBroker)({
+				agentDir: options.agentDir,
+				...(verifiedHostSessionStorageModule === undefined ? {} : { verifiedHostSessionStorageModule }),
+			});
+		};
 		const registerBroker = async (): Promise<void> => {
 			if (brokerRecoveryStopped || brokerRegistered) return;
 			if (brokerRegistrationInFlight !== undefined) {
@@ -9013,7 +9020,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 				try {
 					if (options.brokerRegistrationRequired && !options.lifecycleRequestId)
 						throw new Error("Lifecycle broker registration requires a request identity.");
-					await (options.ensureBrokerImpl ?? ensureBroker)({ agentDir: options.agentDir });
+					await ensureCurrentBroker();
 					if (brokerRecoveryStopped) return;
 					const index = await new SessionIndex(options.agentDir).open();
 					if (brokerRecoveryStopped) return;
@@ -9174,7 +9181,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					return;
 				}
 				if (brokerRecoveryStopped) return;
-				if (brokerRegistered) await (options.ensureBrokerImpl ?? ensureBroker)({ agentDir: options.agentDir });
+				if (brokerRegistered) await ensureCurrentBroker();
 				else {
 					// Optional registration logs and resolves on failure; recovery must still count it
 					// as a failed attempt so the backoff holds instead of resetting every tick.

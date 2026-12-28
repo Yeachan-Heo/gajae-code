@@ -320,6 +320,8 @@ describe("broker session.resume with a host-supplied session store", () => {
 
 	it("keeps a broker-verified store when the target project's dotenv declares the same or dynamic module", async () => {
 		const { root, agentDir, broker } = await fixture(vaultModule);
+		const incumbent = await readBrokerDiscovery(agentDir);
+		if (!incumbent) throw new Error("Expected the running broker discovery");
 		setLifecycleCommandResolverForTest(broker, () => ({
 			file: process.execPath,
 			args: ["run", cli, "sdk", "session-host-internal"],
@@ -336,6 +338,16 @@ describe("broker session.resume with a host-supplied session store", () => {
 				`dotenv-resume-${index}`,
 			);
 			expect(resumed).toMatchObject({ ok: true, result: { sessionId } });
+			// The host registration must reuse the broker that verified the module instead of
+			// treating the project-dotenv rejection marker as the host's own provider.
+			const after = await readBrokerDiscovery(agentDir);
+			expect(after).toMatchObject({
+				ownerId: incumbent.ownerId,
+				pid: incumbent.pid,
+				incarnation: incumbent.incarnation,
+				hostSessionStorageModule: vaultModule,
+			});
+			expect(after?.hostSessionStorageRejected).toBeUndefined();
 			expect((await broker.handleRequest("session.close", { sessionId }, `dotenv-close-${index}`)).ok).toBe(true);
 		}
 	}, 120_000);
