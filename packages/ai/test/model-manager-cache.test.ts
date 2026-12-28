@@ -2356,6 +2356,45 @@ describe("online-if-uncached model refresh", () => {
 		expect(expired.withheldModelIds).toBeUndefined();
 	});
 
+	test.each([true, false])("revalidates an ambiguous v1 demotion once before backoff (success=%s)", async success => {
+		const providerId = "legacy-demotion";
+		const now = 1_700_000_000_000;
+		const duplicate = model(providerId, "duplicate");
+		const publicOnly = model(providerId, "public");
+		writeModelCache<Api>(
+			providerId,
+			now,
+			[duplicate, publicOnly],
+			false,
+			fingerprint([]),
+			cacheDbPath,
+			[],
+			"account",
+			undefined,
+			[duplicate.id, publicOnly.id],
+		);
+		let attempts = 0;
+		const options = {
+			providerId,
+			staticModels: [],
+			cacheDbPath,
+			now: () => now + 1,
+			cacheDynamicModelProvenance: "account",
+			fetchDynamicModelsWithWithdrawals: async () => {
+				attempts++;
+				return success ? { models: [duplicate], withheldModelIds: [duplicate.id, publicOnly.id] } : null;
+			},
+		};
+		const offline = await resolveProviderModels<Api>(options, "offline");
+		expect(offline.models).toEqual([]);
+		expect(attempts).toBe(0);
+		for (const strategy of ["online-if-uncached", "online-if-uncached", "offline"] as const) {
+			const result = await resolveProviderModels<Api>(options, strategy);
+			expect(result.models.map(entry => entry.id)).toEqual(success ? [duplicate.id] : []);
+			expect(attempts).toBe(1);
+		}
+	});
+
 	test("preserves static and same-response dynamic duplicates when a winner withdraws ids", async () => {
 		const providerId = "withdrawal-preserved-duplicates";
 		const now = 1_700_000_000_000;

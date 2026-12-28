@@ -8,6 +8,8 @@ import type { Api, Model } from "./types";
 
 export const MODEL_CACHE_SCHEMA_VERSION = 7;
 export const MODEL_CACHE_WITHDRAWAL_EVIDENCE_VERSION = 1;
+// The writer resolved same-response admissions before dropping dynamic IDs.
+export const DEMOTED_WITHDRAWAL_EVIDENCE_VERSION = 2;
 
 interface CacheRow {
 	provider_id: string;
@@ -515,6 +517,16 @@ export function updateModelCacheIfUnchanged<TApi extends Api>(
 		const nextWithheld = withheldModelIds === undefined ? null : JSON.stringify(withheldModelIds);
 		const expectedModelsJson = JSON.stringify(expectedModels);
 		const nextRefreshOrder = refreshOrder ?? null;
+		// Keep ordinary rows readable by v1 clients. Only an overlap could
+		// otherwise trigger another immediate probe on every failed retry.
+		const withdrawals =
+			!authoritative && dynamicModelIds?.length === 0 && withheldModelIds?.length && refreshOrder !== undefined
+				? new Set(withheldModelIds)
+				: undefined;
+		const evidenceVersion =
+			withdrawals && models.some(model => withdrawals.has(model.id))
+				? DEMOTED_WITHDRAWAL_EVIDENCE_VERSION
+				: MODEL_CACHE_WITHDRAWAL_EVIDENCE_VERSION;
 		return runOrderedCacheWrite(
 			getDb(dbPath),
 			`UPDATE model_cache
@@ -535,7 +547,7 @@ export function updateModelCacheIfUnchanged<TApi extends Api>(
 				nextProvenance,
 				discoveryUserAgent ?? null,
 				nextWithheld,
-				MODEL_CACHE_WITHDRAWAL_EVIDENCE_VERSION,
+				evidenceVersion,
 				JSON.stringify(models),
 				nextRefreshOrder,
 				providerId,

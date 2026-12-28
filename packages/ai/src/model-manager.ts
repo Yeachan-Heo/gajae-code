@@ -2,6 +2,7 @@ import { sanitizeText } from "@gajae-code/utils";
 import { applyFinalCodexGpt56ContextCap } from "./context-cap-policy";
 import {
 	beginModelCacheRefresh,
+	DEMOTED_WITHDRAWAL_EVIDENCE_VERSION,
 	insertModelCacheIfAbsent,
 	MODEL_CACHE_WITHDRAWAL_EVIDENCE_VERSION,
 	readModelCache,
@@ -243,10 +244,22 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 	const dynamicWithdrawalsFetcher = options.fetchDynamicModelsWithWithdrawals;
 	const hasDynamicFetcher = typeof dynamicFetcher === "function" || typeof dynamicWithdrawalsFetcher === "function";
 	const requiresWithdrawalEvidence = typeof dynamicWithdrawalsFetcher === "function";
-	const cacheRowHasWithdrawalEvidence = (row: { withdrawalEvidenceVersion?: number } | null | undefined): boolean =>
+	const cacheRowHasWithdrawalEvidence = (
+		row:
+			| {
+					withdrawalEvidenceVersion?: number;
+					authoritative: boolean;
+					dynamicModelIds?: readonly string[] | undefined;
+			  }
+			| null
+			| undefined,
+	): boolean =>
 		!requiresWithdrawalEvidence ||
 		row == null ||
-		row.withdrawalEvidenceVersion === MODEL_CACHE_WITHDRAWAL_EVIDENCE_VERSION;
+		row.withdrawalEvidenceVersion === MODEL_CACHE_WITHDRAWAL_EVIDENCE_VERSION ||
+		(row.withdrawalEvidenceVersion === DEMOTED_WITHDRAWAL_EVIDENCE_VERSION &&
+			!row.authoritative &&
+			row.dynamicModelIds?.length === 0);
 	const cacheWithdrawalEvidenceCompatible = cacheRowHasWithdrawalEvidence(cache);
 	const cacheDynamicModelIdsCurrent =
 		cache?.dynamicModelIds !== undefined &&
@@ -310,6 +323,24 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			? cache.dynamicModelIds
 			: undefined;
 	const cacheAgeMs = cache ? now() - cache.updatedAt : Number.POSITIVE_INFINITY;
+	// Old demotions erased the only distinction between a public-only row
+	// and a dynamic admission with the same ID. Keep withdrawals offline,
+	// but do not wait out backoff before trying to recover that evidence.
+	let ambiguousDemotion = false;
+	if (
+		strategy === "online-if-uncached" &&
+		requiresWithdrawalEvidence &&
+		cache?.fresh &&
+		!cache.authoritative &&
+		cache.withdrawalEvidenceVersion === MODEL_CACHE_WITHDRAWAL_EVIDENCE_VERSION &&
+		cacheDynamicModelIdsCurrent &&
+		cache.dynamicModelIds?.length === 0 &&
+		cacheWithheldModelIds?.length
+	) {
+		const unresolved = new Set(cacheWithheldModelIds);
+		for (const model of staticModels) unresolved.delete(model.id);
+		ambiguousDemotion = cache.models.some(model => unresolved.has(model.id));
+	}
 	const shouldFetchFromNetwork =
 		// A bound row whose dynamic IDs are defined but stale belongs to a
 		// different discovery context: force the validation fetch immediately,
@@ -320,6 +351,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 		// cadence follows the standard non-authoritative retry backoff instead
 		// of hammering a failing endpoint on every provider-tab visit.
 		(cacheNeedsInitialDynamicRefresh ||
+			ambiguousDemotion ||
 			!cacheWithdrawalEvidenceCompatible ||
 			(cacheProvenanceMismatch && cache?.dynamicModelIds !== undefined)) &&
 		strategy !== "offline"
