@@ -336,6 +336,7 @@ describe("/provider preset CLI surface", () => {
 			"llmtr",
 			"uberllm",
 			"morse",
+			"oaklm",
 			"openai-compatible-proxy",
 			"requesty",
 			"runcrate",
