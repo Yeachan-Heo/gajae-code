@@ -286,9 +286,11 @@ describe("suspend and pane resize history handoff", () => {
 
 			tui.suspend();
 			await term.flush();
-			// A foreground shell can overwrite the retained footer and scroll the
-			// viewport before the TUI resumes.
-			term.write("shell$ echo foreground\r\nforeground\r\n");
+			// A short shell prompt must not acquire a suffix from the pinned editor.
+			term.write("> ");
+			await term.flush();
+			expect(visible(term).at(-1)).toBe(">");
+			term.write("echo foreground\r\nforeground\r\n");
 			await term.flush();
 			tui.start();
 			await settleRender(term);
@@ -628,8 +630,11 @@ describe("suspend and pane resize history handoff", () => {
 			await settleRender(term);
 			expect(joined()).toBe(expected());
 			expect(visible(term).slice(-2)).toEqual(FOOTER);
-			expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual(beforeResume);
-			expect(beforeResume).toEqual(["prior-shell", ...reflowed].map(line => line.trimEnd()));
+			// The last pinned row belongs to the foreground program until resume.
+			// No other row, including the visible status row, may change.
+			const restored = ["prior-shell", ...reflowed].map(line => line.trimEnd());
+			expect(beforeResume).toEqual([...restored.slice(0, -1), ""]);
+			expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual(restored);
 			expect(scrollbackBlankCount(term)).toBe(blankHistoryBeforeResume);
 		} finally {
 			tui.stop();
