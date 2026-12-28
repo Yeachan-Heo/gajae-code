@@ -11,6 +11,7 @@ import {
 	probeSessionOwners,
 } from "../src/sdk";
 import { type SessionDestination, SessionManager } from "../src/session/session-manager";
+import { FileSessionStorage, type SessionStorageWriterOpenOptions } from "../src/session/session-storage";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
 const tempDirs = trackTempDirs();
@@ -176,6 +177,20 @@ describe("listEmbeddedProjectSessions", () => {
 });
 
 describe("forkEmbeddedSession", () => {
+	it("treats managed: false and managed: undefined as explicit directory destinations", async () => {
+		const { root, cwd } = await makeSyntheticProject("gjc-sdk-project-fork-managed-flag-");
+		const source = await createBranchedSource(cwd, path.join(root, "source"));
+		for (const managed of [false, undefined] as const) {
+			const directory = path.join(root, managed === false ? "fork-false" : "fork-undefined");
+			const fork = await forkEmbeddedSession({ file: source.file, cwd, directory, managed });
+			try {
+				expectForkedTranscript(fork, source);
+			} finally {
+				await closeManagerStrict(fork);
+			}
+		}
+	});
+
 	it("copies both branches to a new session id while preserving the original", async () => {
 		const { root, cwd, agentDir } = await makeSyntheticProject("gjc-sdk-project-fork-");
 		const sourceDir = path.join(root, "source");
@@ -328,6 +343,80 @@ describe("forkEmbeddedSession", () => {
 			expect((await fs.readdir(directory)).filter(file => file.endsWith(".jsonl"))).toHaveLength(1);
 		},
 	);
+
+	it("reports an existing destination rejection as not published instead of unknown", async () => {
+		const { root, cwd } = await makeSyntheticProject("gjc-fork-destination-exists-");
+		const source = await createBranchedSource(cwd, path.join(root, "source"));
+		const directory = path.join(root, "existing-destination");
+		await fs.mkdir(directory, { recursive: true });
+		let foreignFile: string | undefined;
+		const openStagedWriter = FileSessionStorage.prototype.openStagedWriter;
+		const collision = vi.spyOn(FileSessionStorage.prototype, "openStagedWriter").mockImplementation(function (
+			this: FileSessionStorage,
+			filePath: string,
+			options?: SessionStorageWriterOpenOptions,
+		) {
+			const writer = openStagedWriter.call(this, filePath, options);
+			return {
+				writeLine: writer.writeLine.bind(writer),
+				seekToLine: writer.seekToLine.bind(writer),
+				patchLine: writer.patchLine.bind(writer),
+				flush: writer.flush.bind(writer),
+				fsync: writer.fsync.bind(writer),
+				closeSync: writer.closeSync.bind(writer),
+				publishNoReplace: () => {
+					foreignFile = filePath;
+					nodeFs.writeFileSync(filePath, "foreign transcript\n", { flag: "wx" });
+					writer.publishNoReplace();
+				},
+			};
+		});
+		try {
+			const result = forkEmbeddedSession({ cwd, directory, file: source.file });
+			await expect(result).rejects.not.toBeInstanceOf(EmbeddedForkOutcomeUnknownError);
+			await expect(result).rejects.toThrow("destination was not published");
+			await expect(result).rejects.toMatchObject({
+				cause: { message: expect.stringContaining("staged_publish_rejected:destination_exists") },
+			});
+			if (!foreignFile) throw new Error("Expected a colliding destination file");
+			expect(await Bun.file(foreignFile).text()).toBe("foreign transcript\n");
+			expect((await fs.readdir(directory)).filter(file => file.endsWith(".jsonl"))).toEqual([
+				path.basename(foreignFile),
+			]);
+		} finally {
+			collision.mockRestore();
+		}
+	});
+
+	it("reports a destination appearing after the absence check as not published", async () => {
+		const { root, cwd } = await makeSyntheticProject("gjc-fork-absence-race-");
+		const source = await createBranchedSource(cwd, path.join(root, "source"));
+		const directory = path.join(root, "raced-destination");
+		const existsSync = FileSessionStorage.prototype.existsSync;
+		const race = vi.spyOn(FileSessionStorage.prototype, "existsSync").mockImplementation(function (
+			this: FileSessionStorage,
+			filePath: string,
+		) {
+			const exists = existsSync.call(this, filePath);
+			if (path.resolve(filePath) === path.resolve(directory) && !exists) {
+				nodeFs.mkdirSync(directory);
+				nodeFs.writeFileSync(path.join(directory, "foreign.txt"), "foreign");
+			}
+			return exists;
+		});
+		try {
+			const result = forkEmbeddedSession({ cwd, directory, file: source.file });
+			await expect(result).rejects.not.toBeInstanceOf(EmbeddedForkOutcomeUnknownError);
+			await expect(result).rejects.toThrow("destination was not published");
+			await expect(result).rejects.toMatchObject({
+				cause: { message: expect.stringMatching(/already_exists|destination_exists|fork_destination/) },
+			});
+			expect(await Bun.file(path.join(directory, "foreign.txt")).text()).toBe("foreign");
+			expect((await fs.readdir(directory)).filter(file => file.endsWith(".jsonl"))).toEqual([]);
+		} finally {
+			race.mockRestore();
+		}
+	});
 
 	it("reports destination setup failure before publication as retryable", async () => {
 		const { root, cwd } = await makeSyntheticProject("gjc-fork-prepublication-");
