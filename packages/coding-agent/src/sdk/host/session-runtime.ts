@@ -108,6 +108,7 @@ import { TOOL_CALL_BOUNDARY_GRACE_MS, waitForToolCallBoundary } from "../prompt-
 import { containsSecretConfigKey, validateRequiredPromptText } from "../protocol/adapter-validation";
 import { OPERATIONS } from "../protocol/operation-registry";
 import { MAX_DURABLE_TERMINAL_RESERVATIONS } from "../protocol/terminal-abort-contract";
+import { PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE } from "../provider-human-reply-proof";
 import { type ReceiptState, reduceReceiptState } from "../receipt-state";
 import {
 	createKindAwareReconciliation,
@@ -140,7 +141,6 @@ import {
 	hasBrokerRuntimeAbortCapability,
 } from "./control/runtime-gate";
 import { ExternalPermissionRuntime } from "./external-permissions";
-import { PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE } from "../provider-human-reply-proof";
 import {
 	canDeliverSdkEvent,
 	EXECUTION_APPROVAL_RESPONDER_CAPABILITY,
