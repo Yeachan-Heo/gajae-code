@@ -3043,8 +3043,8 @@ function findCredentialContainerEnd(
 		const currentEnd = aggressiveLineEnd;
 		let lastClosing = aggressiveLineLastClosing.get(closingChar);
 		if (lastClosing === undefined) {
-			lastClosing = text.lastIndexOf(closingChar, currentEnd - 1);
-			if (lastClosing < aggressiveLineStart) lastClosing = -1;
+			const lineLast = text.slice(aggressiveLineStart, currentEnd).lastIndexOf(closingChar);
+			lastClosing = lineLast < 0 ? -1 : aggressiveLineStart + lineLast;
 			aggressiveLineLastClosing.set(closingChar, lastClosing);
 		}
 		if (lastClosing >= index) return true;

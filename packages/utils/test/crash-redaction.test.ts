@@ -588,7 +588,7 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 	});
 
 	it("redacts truncated quoted containers without quadratic suffix scans", () => {
-		const input = "password:\n [\n" + " 'hello',\n".repeat(8000);
+		const input = "password:\n [\n" + " 'hello',\n".repeat(16_000);
 		const startedAt = performance.now();
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			const output = redact(input);
