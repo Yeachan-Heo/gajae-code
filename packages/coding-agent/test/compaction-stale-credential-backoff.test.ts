@@ -37,7 +37,10 @@ describe("auto-compaction with credential backoff", () => {
 	}
 
 	function formatLocalTime(timestamp: number): string {
-		return new Date(timestamp).toLocaleTimeString(undefined, {
+		const until = new Date(timestamp);
+		const sameDay = until.toDateString() === new Date().toDateString();
+		return until.toLocaleString(undefined, {
+			...(sameDay ? {} : { month: "short", day: "numeric" }),
 			hour: "2-digit",
 			minute: "2-digit",
 			hour12: false,
@@ -194,6 +197,22 @@ describe("auto-compaction with credential backoff", () => {
 		expect(message).toContain(USAGE_LIMIT);
 		expect(message).not.toContain("No available stored credential");
 		expect(authStorage.isCredentialAvailable(PROVIDER, rowId, MODEL_ID)).toBe(false);
+	});
+
+	it("includes the date when the reset is on another day", async () => {
+		const rowId = await markSoleAccountBlocked(3 * 24 * 60 * 60 * 1000);
+		const untilMs = authStorage.getCredentialBackoff(PROVIDER, rowId, MODEL_ID)?.untilMs;
+		if (untilMs === undefined) throw new Error("Expected a recorded backoff");
+		session = createSession();
+		const ends = collectCompactionEnds(session);
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error(USAGE_LIMIT));
+
+		await session.runIdleCompaction();
+
+		const message = ends[0]?.errorMessage ?? "";
+		const date = new Date(untilMs).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+		expect(message).toContain(`until ${date}`);
+		expect(message).toContain(formatLocalTime(untilMs));
 	});
 
 	it("prefers a free account over a blocked one", async () => {

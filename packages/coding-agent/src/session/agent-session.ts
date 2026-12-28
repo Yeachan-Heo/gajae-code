@@ -1989,8 +1989,12 @@ function terminalProviderFirstEventTimeoutIdentity(errorMessage: string): string
 		? PROVIDER_FIRST_EVENT_TIMEOUT_ERROR
 		: errorMessage;
 }
+/** Local reset time, with the date when it is not today: weekly limits reset days later. */
 function formatLocalBackoffTime(timestamp: number): string {
-	return new Date(timestamp).toLocaleTimeString(undefined, {
+	const until = new Date(timestamp);
+	const sameDay = until.toDateString() === new Date().toDateString();
+	return until.toLocaleString(undefined, {
+		...(sameDay ? {} : { month: "short", day: "numeric" }),
 		hour: "2-digit",
 		minute: "2-digit",
 		hour12: false,
