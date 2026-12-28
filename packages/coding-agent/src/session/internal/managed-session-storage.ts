@@ -2830,7 +2830,11 @@ export class ManagedSessionDescendantStore {
 		const resolved = this.#resolve(relativePath);
 		if (this.#authority) {
 			this.#assertBound();
-			const published = this.#publishRetainedNoReplace(this.#relative(resolved), bytes, !!onPublished);
+			const published = this.#publishRetainedNoReplace(
+				this.#relative(resolved),
+				bytes,
+				onPublished ? "capture" : undefined,
+			);
 			if (published) onPublished?.(published);
 			this.#assertBound();
 			return;
@@ -2846,11 +2850,11 @@ export class ManagedSessionDescendantStore {
 		this.#assertBound();
 	}
 
-	publishNoReplaceSync(relativePath: string, bytes: Uint8Array): void {
+	publishNoReplaceSync(relativePath: string, bytes: Uint8Array, mode?: "artifact-id-control"): void {
 		this.#beforeMutation();
 		const resolved = this.#resolve(relativePath);
 		this.#assertBound();
-		if (this.#authority) this.#publishRetainedNoReplace(this.#relative(resolved), bytes);
+		if (this.#authority) this.#publishRetainedNoReplace(this.#relative(resolved), bytes, mode);
 		else publishManagedFileOrReceiptSync(resolved, bytes, this.#root, this.#policy, this.#subtreeRoot);
 		this.#assertBound();
 	}
@@ -3272,9 +3276,18 @@ export class ManagedSessionDescendantStore {
 	#publishRetainedNoReplace(
 		relative: string,
 		bytes: Uint8Array,
-		capturePublished = false,
+		mode?: "capture" | "artifact-id-control",
 	): ManagedFileSnapshot["identity"] {
 		if (!this.#authority) throw new Error("Managed descendant authority is unavailable");
+		const capturePublished = mode === "capture";
+		// Retained control has no durable receipt for recovering a second name
+		// if a publisher dies between linkat and unlinkat. Never create that pair.
+		const rename =
+			mode === "artifact-id-control"
+				? this.#authority.renameManagedFileAtomicNoReplace
+				: this.#authority.renameManagedFileNoReplace;
+		if (mode === "artifact-id-control" && typeof rename !== "function")
+			throw new Error("artifact_id_control_atomic_publish_unavailable");
 		const separator = relative.lastIndexOf("/");
 		const parent = separator < 0 ? "" : relative.slice(0, separator);
 		const temporaryName = `.gjc-publish-${process.pid}-${randomUUID()}`;
@@ -3311,7 +3324,8 @@ export class ManagedSessionDescendantStore {
 			);
 			if (!synced.ok) throw new Error(synced.code ?? "managed_publish_fsync_failed");
 			renameAttempted = true;
-			const published = this.#authority.renameManagedFileNoReplace(
+			const published = rename.call(
+				this.#authority,
 				temporary,
 				relative,
 				captured.identity.dev,
