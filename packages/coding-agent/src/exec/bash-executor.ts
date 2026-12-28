@@ -16,6 +16,8 @@ import { projectDeclaredSpawnHookNames, stripProjectSpawnHooks } from "@gajae-co
 import { Settings, type ShellMinimizerSettings } from "../config/settings";
 import { formatCrashDiagnosticNotice, writeCrashReport } from "../debug/crash-diagnostics";
 import {
+	awaitBoundedArtifactOperation,
+	DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS,
 	DEFAULT_ARTIFACT_MAX_BYTES,
 	DEFAULT_MAX_BYTES,
 	OutputSink,
@@ -277,6 +279,13 @@ function normalizeExplicitSavedArtifact(
 	return typeof omittedBytes === "number" && omittedBytes > 0
 		? { status: "saved", artifactId, complete: false, omittedBytes }
 		: { status: "failed", diagnostic: "artifact save reported incomplete output without omitted bytes" };
+}
+
+const ARTIFACT_SAVE_DIAGNOSTIC_MAX_BYTES = 256;
+
+function boundArtifactSaveDiagnostic(error: unknown): string {
+	const message = (error instanceof Error ? error.message : String(error)).replace(/\s+/gu, " ").trim();
+	return truncateHeadBytes(message || "unknown storage error", ARTIFACT_SAVE_DIAGNOSTIC_MAX_BYTES).text;
 }
 
 function normalizeMinimizedSaveResult(value: BashMinimizedSaveReturn, originalText: string): BashArtifactSaveResult {
@@ -871,14 +880,34 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		let minimizedSaveResult: BashArtifactSaveResult | undefined;
 		if (minimized && minimized.text !== minimized.originalText) {
 			sink.replace(minimized.text);
-			const saved = options?.onMinimizedSave
-				? await options.onMinimizedSave(minimized.originalText, {
+			const saveMinimized = options?.onMinimizedSave;
+			if (saveMinimized) {
+				const timeoutMs = DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
+				const outcome = await awaitBoundedArtifactOperation(() =>
+					saveMinimized(minimized.originalText, {
 						filter: minimized.filter,
 						inputBytes: minimized.inputBytes,
 						outputBytes: minimized.outputBytes,
-					})
-				: undefined;
-			minimizedSaveResult = normalizeMinimizedSaveResult(saved, minimized.originalText);
+					}),
+				);
+				if (outcome.status === "timed-out") {
+					minimizedSaveResult = {
+						status: "failed",
+						diagnostic: `artifact save timed out after ${timeoutMs}ms`,
+					};
+				} else if (outcome.status === "busy") {
+					minimizedSaveResult = {
+						status: "failed",
+						diagnostic: "artifact save skipped: pending artifact operation limit reached",
+					};
+				} else if (outcome.status === "failed") {
+					minimizedSaveResult = { status: "failed", diagnostic: boundArtifactSaveDiagnostic(outcome.error) };
+				} else {
+					minimizedSaveResult = normalizeMinimizedSaveResult(outcome.value, minimized.originalText);
+				}
+			} else {
+				minimizedSaveResult = normalizeMinimizedSaveResult(undefined, minimized.originalText);
+			}
 			if (minimizedSaveResult.status === "saved") {
 				const sep = minimized.text.endsWith("\n") ? "" : "\n";
 				sink.push(`${sep}${minimizedArtifactFooter(minimizedSaveResult)}\n`);

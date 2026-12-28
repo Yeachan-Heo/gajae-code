@@ -2233,6 +2233,53 @@ describe("executeBash", () => {
 		expect(result.output).toContain("elided");
 	});
 
+	it("bounds a slow terminal artifact publisher without a late link or rerun", async () => {
+		if (process.platform === "win32") return;
+		const startSentinel = "SLOW-PUBLISH-START";
+		const endSentinel = "SLOW-PUBLISH-TAIL";
+		const runMarker = path.join(tempDir, "terminal-publish-runs.txt");
+		const runMarkerEscaped = runMarker.replace(/'/g, "'\\''");
+		const publish = Promise.withResolvers<{ status: "published"; artifactId: string }>();
+		let publishCalls = 0;
+		const settlePublisher = () => publish.resolve({ status: "published", artifactId: "late-publish-artifact" });
+
+		try {
+			const result = await executeBash(
+				`printf 'RUN\\n' >> '${runMarkerEscaped}'; printf '%s\\n' '${startSentinel}'; seq 1 12000; printf '%s\\n' '${endSentinel}'; exit 7`,
+				{
+					cwd: tempDir,
+					timeout: 5_000,
+					spillThreshold: 128,
+					headBytes: 128,
+					artifactPublisher: () => {
+						publishCalls++;
+						return publish.promise;
+					},
+				},
+			);
+			expect(publishCalls).toBe(1);
+			expect(result.exitCode).toBe(7);
+			expect(result.cancelled).toBe(false);
+			expect(result.truncated).toBe(true);
+			expect(result.totalBytes).toBeGreaterThan(50_000);
+			expect(result.output).toContain(startSentinel);
+			expect(result.output).toContain(endSentinel);
+			expect(result.output).not.toContain("artifact://");
+			expect(result.artifactId).toBeUndefined();
+			expect(result.artifactFailureDiagnostic).toBe("failed: terminal publication timed out after 1000ms");
+
+			settlePublisher();
+			await Bun.sleep(0);
+			expect(publishCalls).toBe(1);
+			expect(result.artifactId).toBeUndefined();
+			expect(result.output).not.toContain("artifact://");
+			expect(result.output).not.toContain("late-publish-artifact");
+			expect(await Bun.file(runMarker).text()).toBe("RUN\n");
+		} finally {
+			settlePublisher();
+		}
+	}, 10_000);
+
 	it("handles multi-million line output without freeze or OOM", async () => {
 		if (process.platform === "win32") return;
 

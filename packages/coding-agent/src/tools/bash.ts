@@ -47,6 +47,8 @@ import type {
 import type { FoldAdapter } from "../session/fold-coordinator";
 import type { SessionArtifactPublication } from "../session/session-manager";
 import {
+	awaitBoundedArtifactOperation,
+	DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS,
 	DEFAULT_ARTIFACT_MAX_BYTES,
 	OutputSink,
 	type OutputSummary,
@@ -479,7 +481,7 @@ function appendArtifactDetails(text: string, result: BashResult | BashInteractiv
 	return suffixParts.length > 0 ? `${text}${text.endsWith("\n") ? "" : "\n"}${suffixParts.join("\n\n")}` : text;
 }
 
-async function saveBashOriginalArtifact(
+async function publishBashOriginalArtifact(
 	artifactPublication: SessionArtifactPublication | undefined,
 	originalText: string,
 ): Promise<BashOriginalArtifactSaveResult> {
@@ -490,6 +492,26 @@ async function saveBashOriginalArtifact(
 	} catch (error) {
 		return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(error) };
 	}
+}
+
+async function saveBashOriginalArtifact(
+	artifactPublication: SessionArtifactPublication | undefined,
+	originalText: string,
+): Promise<BashOriginalArtifactSaveResult> {
+	if (!artifactPublication) return { status: "unavailable" };
+	const timeoutMs = DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
+	const outcome = await awaitBoundedArtifactOperation(() => artifactPublication(originalText, "bash-original"));
+	if (outcome.status === "timed-out") {
+		return { status: "failed", diagnostic: `artifact save timed out after ${timeoutMs}ms` };
+	}
+	if (outcome.status === "busy") {
+		return { status: "failed", diagnostic: "artifact save skipped: pending artifact operation limit reached" };
+	}
+	if (outcome.status === "failed") {
+		return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(outcome.error) };
+	}
+	const artifactId = outcome.value;
+	return artifactId ? summarizeOriginalArtifactSave(artifactId, originalText) : { status: "unavailable" };
 }
 
 function createBashArtifactPublisher(
@@ -1225,7 +1247,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 									awaitingInput.push(chunk);
 								},
 								onMinimizedSave: async originalText =>
-									saveBashOriginalArtifact(options.artifactPublication, originalText),
+									publishBashOriginalArtifact(options.artifactPublication, originalText),
 							});
 					executionResult = result;
 					awaitingInput.dispose();
@@ -1941,7 +1963,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							cursorOffset = slice.nextOffset;
 							dispatchLines(slice.text);
 						},
-						onMinimizedSave: async originalText => saveBashOriginalArtifact(artifactPublication, originalText),
+						onMinimizedSave: originalText => publishBashOriginalArtifact(artifactPublication, originalText),
 					});
 					flushTrailingLine();
 					const resultText = appendArtifactDetails(result.output || "(no output)", result);
@@ -3071,7 +3093,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					onChunk: streamTailUpdates(tailBuffer, onUpdate),
 					// onChunk is throttled and drops chunks; the detector needs all of them.
 					onRawChunk: chunk => awaitingInput.push(chunk),
-					onMinimizedSave: async originalText => saveBashOriginalArtifact(artifactPublication, originalText),
+					onMinimizedSave: originalText => publishBashOriginalArtifact(artifactPublication, originalText),
 					ignoreShellPrefix: this.#isolateRestrictedShell() || directMasterSpawn,
 					// Even an ordinary command name could be a destructive snapshot alias.
 					disableShellSnapshot: true,

@@ -26,6 +26,46 @@ export const DEFAULT_MAX_LINES = 3000;
 export const DEFAULT_MAX_BYTES = 50 * 1024; // 50KB
 export const DEFAULT_MAX_COLUMN = 1024; // Max chars per grep match line
 export const DEFAULT_ARTIFACT_MAX_BYTES = 10 * 1024 * 1024; // 10MB
+export const DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS = 1_000;
+export const MAX_PENDING_ARTIFACT_OPERATIONS = 8;
+
+type BoundedArtifactOperation<T> =
+	| { status: "settled"; value: T }
+	| { status: "failed"; error: unknown }
+	| { status: "timed-out" }
+	| { status: "busy" };
+
+let pendingArtifactOperations = 0;
+
+/**
+ * Bound the caller's wait for an artifact finalization operation while keeping
+ * late settlement observed and late rejection handled. A timed-out operation
+ * must never be turned into an artifact reference by the caller. Concurrent
+ * unsettled operations are capped, and capacity returns only when an operation
+ * actually settles (including after the caller already timed out).
+ */
+export async function awaitBoundedArtifactOperation<T>(
+	factory: () => Promise<T>,
+): Promise<BoundedArtifactOperation<T>> {
+	if (pendingArtifactOperations >= MAX_PENDING_ARTIFACT_OPERATIONS) return { status: "busy" };
+	pendingArtifactOperations += 1;
+	const settled: Promise<BoundedArtifactOperation<T>> = Promise.resolve()
+		.then(factory)
+		.then(
+			value => ({ status: "settled" as const, value }),
+			error => ({ status: "failed" as const, error }),
+		)
+		.finally(() => {
+			pendingArtifactOperations--;
+		});
+	const timeout = Promise.withResolvers<BoundedArtifactOperation<T>>();
+	const timer = setTimeout(() => timeout.resolve({ status: "timed-out" }), DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS);
+	try {
+		return await Promise.race([settled, timeout.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
 
 const NL = "\n";
 
@@ -2162,11 +2202,29 @@ export class OutputSink {
 		this.#pendingArtifactContent = undefined;
 		const content = pending ? pending.consume() : "";
 		const omittedBytes = this.#artifactTruncatedBytes;
+		const timeoutMs = DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
 		try {
-			const published = await this.#artifactPublisher!(content, {
-				totalBytes: this.#totalBytes,
-				omittedBytes,
-			});
+			const outcome = await awaitBoundedArtifactOperation(() =>
+				this.#artifactPublisher!(content, {
+					totalBytes: this.#totalBytes,
+					omittedBytes,
+				}),
+			);
+			if (outcome.status === "timed-out") {
+				this.#recordTerminalArtifactDiagnostic("failed", `terminal publication timed out after ${timeoutMs}ms`);
+				this.#artifactFinalizationFailed = true;
+				return undefined;
+			}
+			if (outcome.status === "busy") {
+				this.#recordTerminalArtifactDiagnostic(
+					"failed",
+					"terminal publication skipped: pending artifact operation limit reached",
+				);
+				this.#artifactFinalizationFailed = true;
+				return undefined;
+			}
+			if (outcome.status === "failed") throw outcome.error;
+			const published = outcome.value;
 			if (published.status === "unavailable") {
 				this.#recordTerminalArtifactDiagnostic("unavailable");
 				this.#artifactFinalizationFailed = true;
