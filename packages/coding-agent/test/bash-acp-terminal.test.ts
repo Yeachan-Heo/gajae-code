@@ -3,7 +3,7 @@ import type { AgentToolContext } from "@gajae-code/agent-core";
 import { Settings } from "../src/config/settings";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "../src/session/client-bridge";
 import { SessionManager } from "../src/session/session-manager";
-import { truncateHeadBytes, truncateTailBytes } from "../src/session/streaming-output";
+import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes, truncateTailBytes } from "../src/session/streaming-output";
 import type { ToolSession } from "../src/tools";
 import { BashTool } from "../src/tools/bash";
 import { wrapToolWithMetaNotice } from "../src/tools/output-meta";
@@ -236,6 +236,106 @@ describe("BashTool ACP terminal routing", () => {
 		expect(text).toContain(truncateTailBytes(stubText, 1024).text);
 		expect(text).not.toContain("�");
 		expect(result.details?.meta?.truncation?.direction).toBe("middle");
+	});
+
+	it("preserves a non-zero ACP exit when artifact save throws a non-string Error.message", async () => {
+		const stubText = `HEAD\n${"middle line\n".repeat(300)}TAIL\n`;
+		const manager = SessionManager.inMemory();
+		const malformed = new Error("unused");
+		Object.defineProperty(malformed, "message", { value: 42 });
+		const saveArtifact = spyOn(manager, "saveArtifact").mockRejectedValue(malformed);
+		const handle: ClientBridgeTerminalHandle = {
+			terminalId: "term-malformed-save-error",
+			waitForExit: async () => ({ exitCode: 7, signal: null }),
+			currentOutput: async () => ({ output: stubText, truncated: false }),
+			kill: async () => {},
+			release: async () => {},
+		};
+		const bridge: ClientBridge = {
+			capabilities: { terminal: true },
+			createTerminal: async () => handle,
+		};
+		const session = makeSession(bridge, {
+			tailKiB: 1,
+			saveArtifact: (content, type) => manager.saveArtifact(content, type),
+		});
+		const tool = wrapToolWithMetaNotice(new BashTool(session));
+		const settings = Settings.isolated({
+			"tools.bashOutputTailBytes": 1,
+			"tools.bashOutputHeadBytes": 0,
+			"tools.maxInlineResultBytes": 12,
+		});
+
+		let caught: unknown;
+		try {
+			await tool.execute("call-malformed-save-error", { command: "wide-output && exit 7" }, undefined, undefined, {
+				settings,
+				sessionManager: manager,
+			} as unknown as AgentToolContext);
+		} catch (error) {
+			caught = error;
+		} finally {
+			await manager.close();
+		}
+
+		expect(caught).toBeInstanceOf(Error);
+		const message = caught instanceof Error ? caught.message : "";
+		expect(message).toContain("Command exited with code 7");
+		expect(message).not.toContain("is not a function");
+		expect(message).not.toContain("artifact://");
+		expect(saveArtifact).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps a partial ACP artifact reference once after the inline backstop", async () => {
+		const tailSentinel = "ACP-PARTIAL-TAIL";
+		const output = `${"a".repeat(DEFAULT_ARTIFACT_MAX_BYTES + 4096)}\n${tailSentinel}\n`;
+		const omittedBytes = Buffer.byteLength(output, "utf-8") - DEFAULT_ARTIFACT_MAX_BYTES;
+		const manager = SessionManager.inMemory();
+		const saveArtifact = spyOn(manager, "saveArtifact").mockResolvedValue("acp-partial-output");
+		const handle: ClientBridgeTerminalHandle = {
+			terminalId: "term-partial-save",
+			waitForExit: async () => ({ exitCode: 0, signal: null }),
+			currentOutput: async () => ({ output, truncated: false }),
+			kill: async () => {},
+			release: async () => {},
+		};
+		const bridge: ClientBridge = {
+			capabilities: { terminal: true },
+			createTerminal: async () => handle,
+		};
+		const session = makeSession(bridge, {
+			tailKiB: 20,
+			saveArtifact: (content, type) => manager.saveArtifact(content, type),
+		});
+		const tool = wrapToolWithMetaNotice(new BashTool(session));
+		const settings = Settings.isolated({
+			"tools.bashOutputTailBytes": 20,
+			"tools.bashOutputHeadBytes": 0,
+			"tools.maxInlineResultBytes": 12,
+		});
+
+		const result = await tool
+			.execute("call-partial-save", { command: "wide-output" }, undefined, undefined, {
+				settings,
+				sessionManager: manager,
+			} as unknown as AgentToolContext)
+			.finally(async () => {
+				await manager.close();
+			});
+		const text = result.content.find(block => block.type === "text")?.text ?? "";
+
+		expect(saveArtifact.mock.calls).toEqual([[output, "bash-original"]]);
+		expect(result.details?.meta?.truncation?.artifactId).toBe("acp-partial-output");
+		expect(result.details?.meta?.truncation?.artifactTruncatedBytes).toBe(omittedBytes);
+		expect(result.details?.meta?.truncation?.outputBytes).toBeLessThanOrEqual(12 * 1024);
+		expect(text).toContain(tailSentinel);
+		expect(text).toContain("for retained output");
+		expect(text).toContain("omitted by the artifact storage cap");
+		expect(text.match(/artifact:\/\/acp-partial-output/gu)).toHaveLength(1);
+		expect(text.match(/for retained output/gu)).toHaveLength(1);
+		expect(text.match(/omitted by the artifact storage cap/gu)).toHaveLength(1);
+		expect(text).not.toContain("for full output");
+		expect(JSON.stringify(result)).not.toContain("for full output");
 	});
 
 	it("surfaces bounded artifact-save diagnostics without inventing a URI", async () => {

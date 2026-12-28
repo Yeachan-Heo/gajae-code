@@ -28,6 +28,8 @@ export const DEFAULT_MAX_COLUMN = 1024; // Max chars per grep match line
 export const DEFAULT_ARTIFACT_MAX_BYTES = 10 * 1024 * 1024; // 10MB
 export const DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS = 1_000;
 export const MAX_PENDING_ARTIFACT_OPERATIONS = 8;
+export const ORIGINAL_ARTIFACT_UNAVAILABLE =
+	"full original output could not be stored because artifact storage is unavailable.";
 
 type BoundedArtifactOperation<T> =
 	| { status: "settled"; value: T }
@@ -2321,12 +2323,26 @@ export class OutputSink {
 		this.#columnTruncatedLines = 0;
 	}
 
-	/** The minimizer already attempted to store the raw stream. Do not publish that queue a second time. */
-	failTerminalPublication(diagnostic: string): void {
-		if (!this.#artifactPublisher || this.#artifactPath || this.#artifactPublishAttempted) return;
+	/** A separate original-output save owns the raw stream, including any omission accounting. */
+	settleOriginalPublication(result: TerminalArtifactPublishResult): void {
+		if (this.#artifactPath || this.#artifactPublishAttempted) return;
+		this.#artifactPublishAttempted = true;
 		this.#pendingArtifactContent = undefined;
+		this.#artifactTruncatedBytes = 0;
+		if (result.status === "published") {
+			this.#publishedArtifactId = result.artifactId;
+			this.#artifactTruncatedBytes = result.omittedBytes ?? 0;
+			this.#finalized = true;
+			return;
+		}
 		this.#artifactFinalizationFailed = true;
-		this.#recordTerminalArtifactDiagnostic("failed", diagnostic.replace(/^(?:failed|unavailable):\s*/u, ""));
+		if (result.status === "unavailable")
+			this.#recordTerminalArtifactDiagnostic("unavailable", ORIGINAL_ARTIFACT_UNAVAILABLE);
+		else
+			this.#recordTerminalArtifactDiagnostic(
+				"failed",
+				result.diagnostic.replace(/^(?:failed|unavailable):\s*/u, ""),
+			);
 	}
 
 	async dump(notice?: string): Promise<OutputSummary> {

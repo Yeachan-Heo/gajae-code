@@ -30,8 +30,9 @@ import {
 	parseAuthenticatedWorkerResponse,
 } from "@gajae-code/coding-agent/exec/bash-shell-supervisor";
 import { IsolatedShell } from "@gajae-code/coding-agent/exec/isolated-shell";
-import { DEFAULT_MAX_BYTES } from "@gajae-code/coding-agent/session/streaming-output";
+import { DEFAULT_MAX_BYTES, ORIGINAL_ARTIFACT_UNAVAILABLE } from "@gajae-code/coding-agent/session/streaming-output";
 import * as confineSandbox from "@gajae-code/coding-agent/tools/confine-sandbox";
+import { formatArtifactReference } from "@gajae-code/coding-agent/tools/output-meta";
 import * as shellSnapshot from "@gajae-code/coding-agent/utils/shell-snapshot";
 import type { Shell } from "@gajae-code/natives";
 import * as piNatives from "@gajae-code/natives";
@@ -426,6 +427,142 @@ describe("executeBash", () => {
 			pendingSave.resolve();
 		}
 	}, 10_000);
+
+	for (const scenario of [
+		{
+			name: "complete",
+			saved: { status: "saved", artifactId: "minimized-complete", complete: true, omittedBytes: undefined } as const,
+			footer: "[raw output: artifact://minimized-complete]",
+		},
+		{
+			name: "partial",
+			saved: { status: "saved", artifactId: "minimized-partial", complete: false, omittedBytes: 321 } as const,
+			footer: `[raw output: ${formatArtifactReference("minimized-partial", 321)}]`,
+		},
+		{
+			name: "unavailable",
+			saved: { status: "unavailable" } as const,
+			footer: "",
+		},
+	] as const) {
+		it(`does not republish raw output after a ${scenario.name} minimized save`, async () => {
+			const originalText = "raw capture line\n".repeat(128);
+			const minimizedText = "minimized output line\n".repeat(128);
+			setShellFactoryForTests(() => ({
+				run: async (_options: unknown, onChunk?: (error: Error | null, chunk: string) => void) => {
+					onChunk?.(null, originalText);
+					return {
+						exitCode: 7,
+						cancelled: false,
+						timedOut: false,
+						minimized: {
+							filter: "probe",
+							text: minimizedText,
+							originalText,
+							inputBytes: Buffer.byteLength(originalText),
+							outputBytes: Buffer.byteLength(minimizedText),
+						},
+					};
+				},
+				abort: async () => undefined,
+				close: async () => undefined,
+			}));
+
+			let saveCalls = 0;
+			let publishCalls = 0;
+			let observedOriginal: string | undefined;
+			const result = await executeBash("unused", {
+				cwd: tempDir,
+				timeout: 5_000,
+				oneShot: true,
+				disableShellSnapshot: true,
+				spillThreshold: 1024,
+				headBytes: 0,
+				artifactPublisher: async () => {
+					publishCalls += 1;
+					return { status: "published", artifactId: "terminal-republish" };
+				},
+				onMinimizedSave: async (original: string) => {
+					saveCalls += 1;
+					observedOriginal = original;
+					return scenario.saved;
+				},
+			});
+
+			expect(saveCalls).toBe(1);
+			expect(observedOriginal).toBe(originalText);
+			expect(publishCalls).toBe(0);
+			expect(result.exitCode).toBe(7);
+			expect(result.cancelled).toBe(false);
+			expect(result.truncated).toBe(true);
+			expect(result.output).toContain("minimized output line");
+			expect(result.output).not.toContain("terminal-republish");
+			expect(JSON.stringify(result)).not.toContain("terminal-republish");
+			if (scenario.saved.status === "saved") {
+				expect(result.artifactId).toBe(scenario.saved.artifactId);
+				expect(result.artifactTruncatedBytes).toBe(scenario.saved.omittedBytes);
+				expect(result.artifactFailureDiagnostic).toBeUndefined();
+				expect(result.output).toContain(scenario.footer);
+			} else {
+				expect(result.artifactId).toBeUndefined();
+				expect(result.artifactTruncatedBytes).toBeUndefined();
+				expect(result.artifactFailureDiagnostic).toBe(`unavailable: ${ORIGINAL_ARTIFACT_UNAVAILABLE}`);
+				expect(result.output).toContain(`Bash output artifact unavailable: ${ORIGINAL_ARTIFACT_UNAVAILABLE}`);
+				expect(result.output).not.toContain("artifact://");
+				expect(JSON.stringify(result)).not.toContain("artifact://");
+			}
+		});
+	}
+
+	it("keeps the terminal publisher fallback when only a minimized artifact publisher exists", async () => {
+		const originalText = "raw fallback line\n".repeat(128);
+		const minimizedText = "minimized fallback line\n".repeat(128);
+		setShellFactoryForTests(() => ({
+			run: async (_options: unknown, onChunk?: (error: Error | null, chunk: string) => void) => {
+				onChunk?.(null, originalText);
+				return {
+					exitCode: 7,
+					cancelled: false,
+					timedOut: false,
+					minimized: {
+						filter: "probe",
+						text: minimizedText,
+						originalText,
+						inputBytes: Buffer.byteLength(originalText),
+						outputBytes: Buffer.byteLength(minimizedText),
+					},
+				};
+			},
+			abort: async () => undefined,
+			close: async () => undefined,
+		}));
+
+		let publishCalls = 0;
+		let publishedContent: string | undefined;
+		const result = await executeBash("unused", {
+			cwd: tempDir,
+			timeout: 5_000,
+			oneShot: true,
+			disableShellSnapshot: true,
+			spillThreshold: 1024,
+			headBytes: 0,
+			artifactPublisher: async content => {
+				publishCalls += 1;
+				publishedContent = content;
+				return { status: "published", artifactId: "terminal-fallback" };
+			},
+		});
+
+		expect(publishCalls).toBe(1);
+		expect(publishedContent).toBe(originalText);
+		expect(result.exitCode).toBe(7);
+		expect(result.cancelled).toBe(false);
+		expect(result.truncated).toBe(true);
+		expect(result.artifactId).toBe("terminal-fallback");
+		expect(result.artifactFailureDiagnostic).toBeUndefined();
+		expect(result.output).toContain("minimized fallback line");
+		expect(result.output).not.toContain("Bash output artifact unavailable");
+	});
 
 	it("returns non-zero exit codes without cancellation", async () => {
 		const result = await executeBash("exit 7", { cwd: tempDir, timeout: 5000 });

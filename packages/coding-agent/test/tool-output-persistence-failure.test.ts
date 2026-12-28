@@ -199,3 +199,68 @@ for (const [path, name, cap] of [
 		}
 	});
 }
+
+test("re-truncation masks plain secrets in a failed-save diagnostic and the model body", async () => {
+	const diagnostic = `failed: storage rejected ${secret}-sensitive-suffix and sensitive-suffix-private-end`;
+	const original: AgentToolResult = {
+		content: [image, { type: "text", text: full }],
+		isError: false,
+		details: {
+			meta: {
+				source: { type: "path", value: "probe.txt" },
+				truncation: {
+					direction: "tail",
+					truncatedBy: "bytes",
+					totalLines: 2003,
+					totalBytes: Buffer.byteLength(full),
+					outputLines: 2003,
+					outputBytes: Buffer.byteLength(full),
+					artifactFailureDiagnostic: diagnostic,
+				},
+			},
+		},
+	};
+	const tool = wrapToolWithMetaNotice({
+		name: "probe",
+		description: "",
+		parameters: {},
+		execute: async () => original,
+	} as unknown as AgentTool);
+	const manager = SessionManager.inMemory();
+	const previous = process.env.GJC_PERSISTENCE_TEST_SECRET;
+	const previousLong = process.env.GJC_PERSISTENCE_LONG_SECRET;
+	const previousCross = process.env.GJC_PERSISTENCE_CROSS_SECRET;
+	try {
+		process.env.GJC_PERSISTENCE_TEST_SECRET = secret;
+		process.env.GJC_PERSISTENCE_LONG_SECRET = `${secret}-sensitive-suffix`;
+		process.env.GJC_PERSISTENCE_CROSS_SECRET = "sensitive-suffix-private-end";
+		const result = await tool.execute("call", {}, undefined, undefined, {
+			settings: Settings.isolated({
+				"tools.artifactSpillThreshold": 1,
+				"tools.artifactTailBytes": 2,
+				"tools.artifactHeadBytes": 0,
+				"tools.maxInlineResultBytes": 1,
+				"secrets.enabled": true,
+			}),
+			sessionManager: createReadonlySessionManager(manager),
+		} as AgentToolContext);
+		const block = result.content[1];
+		if (block.type !== "text") throw new Error("Missing text excerpt");
+		expect(Buffer.byteLength(block.text)).toBeLessThanOrEqual(1024);
+		expect(block.text).toContain("Artifact storage failed");
+		expect(block.text).not.toMatch(/persistence-test-secret-value|sensitive-suffix|private-end/);
+		expect(result.details?.meta.truncation.artifactFailureDiagnostic).toBeDefined();
+		expect(result.details?.meta.truncation.artifactFailureDiagnostic).not.toMatch(
+			/persistence-test-secret-value|sensitive-suffix|private-end/,
+		);
+		expect(JSON.stringify(result)).not.toMatch(/persistence-test-secret-value|sensitive-suffix|private-end/);
+	} finally {
+		if (previous === undefined) delete process.env.GJC_PERSISTENCE_TEST_SECRET;
+		else process.env.GJC_PERSISTENCE_TEST_SECRET = previous;
+		if (previousLong === undefined) delete process.env.GJC_PERSISTENCE_LONG_SECRET;
+		else process.env.GJC_PERSISTENCE_LONG_SECRET = previousLong;
+		if (previousCross === undefined) delete process.env.GJC_PERSISTENCE_CROSS_SECRET;
+		else process.env.GJC_PERSISTENCE_CROSS_SECRET = previousCross;
+		await manager.close();
+	}
+});

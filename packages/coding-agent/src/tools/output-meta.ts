@@ -369,10 +369,13 @@ export class OutputMetaBuilder {
 
 		const { direction, startLine = 1, totalFileLines, noticeOwner, artifactFailureNoticeOwner } = options;
 		const totalLines = totalFileLines ?? summary.totalLines;
-		const failureOwner =
-			artifactFailureNoticeOwner !== undefined && summary.artifactFailureDiagnostic !== undefined
-				? { artifactFailureNoticeOwner }
-				: {};
+		// Direct user commands and the live TUI share this builder. BashTool
+		// can also supply ownership for notices added after the sink dump.
+		const bodyOwnsFailure =
+			artifactFailureDiagnostic !== undefined &&
+			(artifactFailureNoticeOwner === "body" ||
+				hasBashArtifactFailureNotice(summary.output, artifactFailureDiagnostic));
+		const failureOwner = bodyOwnsFailure ? { artifactFailureNoticeOwner: "body" as const } : {};
 		const bodyHasArtifact =
 			summary.artifactId !== undefined && summary.output.includes(`artifact://${summary.artifactId}`);
 		const bodyOwnsArtifact =
@@ -381,7 +384,9 @@ export class OutputMetaBuilder {
 				(summary.artifactId !== undefined &&
 					summary.output.includes(formatArtifactReference(summary.artifactId, artifactTruncatedBytes))));
 		const owner =
-			noticeOwner !== undefined ? { noticeOwner } : bodyOwnsArtifact ? { noticeOwner: "body" as const } : {};
+			noticeOwner === "body" || bodyOwnsArtifact || (!summary.truncated && bodyOwnsFailure)
+				? { noticeOwner: "body" as const }
+				: {};
 
 		// Middle elision: the sink retained head + tail with an elision marker.
 		if (summary.elidedBytes != null && summary.elidedBytes > 0) {
@@ -1222,7 +1227,7 @@ async function enforceInlineResultBackstop(
 	// `gjc read` has no session store), so an uncapped result beats silent loss.
 	if (!artifactId) return result;
 
-	return inlineExcerpt(result, fullText, context?.settings, artifactId);
+	return inlineExcerpt(result, fullText, context?.settings, artifactId, plainSecrets);
 }
 
 class ExcerptSecretNode {
@@ -1317,11 +1322,10 @@ function inlineExcerpt(
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	const { maxInlineBytes: cap, tailLines } = getSpillConfig(settings);
 	const { headBytes, tailBytes } = resolveInlineExcerptBudgets(result, settings);
-	let fullText = text;
+	// Mask before cutting so a partial secret cannot bypass downstream redaction.
+	const fullText = plainSecrets ? maskExcerptSecrets(text, plainSecrets) : text;
 	let maxInlineBytes = cap;
 	if (!artifactId) {
-		// Mask before cutting so a partial secret cannot bypass downstream redaction.
-		if (plainSecrets) fullText = maskExcerptSecrets(text, plainSecrets);
 		// Include the failure notice in the budget, even for a tail-only excerpt.
 		maxInlineBytes = Math.max(0, Math.min(cap || Infinity, headBytes + tailBytes) - 256);
 	}
@@ -1393,7 +1397,9 @@ function inlineExcerpt(
 
 	const nextOffsetProp =
 		isToolOwnedWindow && priorTruncation?.nextOffset !== undefined ? { nextOffset: priorTruncation.nextOffset } : {};
-	const priorArtifactFailureDiagnostic = priorTruncation?.artifactFailureDiagnostic;
+	const diagnostic = priorTruncation?.artifactFailureDiagnostic;
+	const priorArtifactFailureDiagnostic =
+		diagnostic && plainSecrets ? maskExcerptSecrets(diagnostic, plainSecrets) : diagnostic;
 	// A second truncation can drop a notice that was originally in the body.
 	const artifactFailureNoticeOwnerProp =
 		priorTruncation?.artifactFailureNoticeOwner === "body" &&
@@ -1433,6 +1439,18 @@ function inlineExcerpt(
 					...artifactFailureNoticeOwnerProp,
 				};
 
+	if (artifactId && artifactId === priorTruncation?.artifactId) {
+		const omitted = priorTruncation.artifactTruncatedBytes;
+		if (omitted !== undefined) truncationMeta.artifactTruncatedBytes = omitted;
+		const reference = omitted ? formatArtifactReference(artifactId, omitted) : `artifact://${artifactId}`;
+		if (
+			priorTruncation.noticeOwner === "body" &&
+			truncated.content.includes(reference) &&
+			(!priorArtifactFailureDiagnostic || truncationMeta.artifactFailureNoticeOwner === "body")
+		) {
+			truncationMeta.noticeOwner = "body";
+		}
+	}
 	const artifactFailureDiagnostic =
 		artifactId === undefined
 			? (priorArtifactFailureDiagnostic ?? "no artifact reference is available")

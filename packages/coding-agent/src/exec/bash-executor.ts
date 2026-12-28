@@ -20,6 +20,7 @@ import {
 	DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS,
 	DEFAULT_ARTIFACT_MAX_BYTES,
 	DEFAULT_MAX_BYTES,
+	ORIGINAL_ARTIFACT_UNAVAILABLE,
 	OutputSink,
 	type TerminalArtifactPublisher,
 	truncateHeadBytes,
@@ -276,12 +277,13 @@ function normalizeExplicitSavedArtifact(
 	complete: boolean,
 	omittedBytes: number | undefined,
 ): BashArtifactSaveResult {
+	if (!artifactId) return { status: "failed", diagnostic: "storage returned no artifact id" };
 	if (complete) {
-		return (omittedBytes ?? 0) > 0
+		return (omittedBytes ?? 0) !== 0
 			? { status: "failed", diagnostic: "artifact save reported complete output with omitted bytes" }
 			: { status: "saved", artifactId, complete: true };
 	}
-	return typeof omittedBytes === "number" && omittedBytes > 0
+	return typeof omittedBytes === "number" && Number.isSafeInteger(omittedBytes) && omittedBytes > 0
 		? { status: "saved", artifactId, complete: false, omittedBytes }
 		: { status: "failed", diagnostic: "artifact save reported incomplete output without omitted bytes" };
 }
@@ -295,8 +297,8 @@ function failedArtifactSaveDiagnostic(diagnostic: string): string {
 }
 
 function normalizeMinimizedSaveResult(value: BashMinimizedSaveReturn, originalText: string): BashArtifactSaveResult {
-	if (typeof value === "string") return summarizeLegacyArtifactSave(value, originalText);
 	if (!value) return { status: "unavailable" };
+	if (typeof value === "string") return summarizeLegacyArtifactSave(value, originalText);
 	if (!("status" in value)) {
 		return normalizeExplicitSavedArtifact(value.artifactId, value.complete, value.omittedBytes);
 	}
@@ -334,7 +336,7 @@ function minimizedSaveNotice(
 ): string | undefined {
 	if (result.status === "failed") return bashArtifactSaveFailureNotice(result.diagnostic);
 	if (result.status === "unavailable" && !completeRawArtifactAvailable(summary)) {
-		return "Bash output artifact unavailable: full original output could not be stored because artifact storage is unavailable.";
+		return `Bash output artifact unavailable: ${ORIGINAL_ARTIFACT_UNAVAILABLE}`;
 	}
 	return undefined;
 }
@@ -911,10 +913,20 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				} else {
 					minimizedSaveResult = normalizeMinimizedSaveResult(outcome.value, minimized.originalText);
 				}
+				// The callback owns this capture. Never replay it (or the footer)
+				// through the terminal publisher, regardless of the save outcome.
+				sink.settleOriginalPublication(
+					minimizedSaveResult.status === "saved"
+						? {
+								status: "published",
+								artifactId: minimizedSaveResult.artifactId,
+								omittedBytes: minimizedSaveResult.omittedBytes,
+							}
+						: minimizedSaveResult,
+				);
 			} else {
-				minimizedSaveResult = normalizeMinimizedSaveResult(undefined, minimized.originalText);
+				minimizedSaveResult = { status: "unavailable" };
 			}
-			if (minimizedSaveResult.status === "failed") sink.failTerminalPublication(minimizedSaveResult.diagnostic);
 			if (minimizedSaveResult.status === "saved") {
 				const sep = minimized.text.endsWith("\n") ? "" : "\n";
 				sink.push(`${sep}${minimizedArtifactFooter(minimizedSaveResult)}\n`);

@@ -178,6 +178,7 @@ function boundArtifactSaveDiagnostic(error: unknown): string {
 	let message: string;
 	try {
 		message = error instanceof Error ? error.message : String(error);
+		if (typeof message !== "string") return ARTIFACT_SAVE_REJECTED_DIAGNOSTIC;
 	} catch {
 		message = ARTIFACT_SAVE_REJECTED_DIAGNOSTIC;
 	}
@@ -1116,9 +1117,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			.retention("bash")
 			.truncationFromSummary(result, {
 				direction: "tail",
-				...(shortArtifactInBody || (!result.truncated && artifactFailureOwnedByBody)
-					? { noticeOwner: "body" }
-					: {}),
+				...(shortArtifactInBody ? { noticeOwner: "body" } : {}),
 				...(artifactFailureOwnedByBody ? { artifactFailureNoticeOwner: "body" } : {}),
 			});
 		this.#buildResultText(result, timeoutSec, outputText);
