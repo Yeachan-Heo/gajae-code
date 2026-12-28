@@ -3404,6 +3404,78 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
+		test("a saved-chain successor regains video_read filtered out for the primary model", async () => {
+			const provider = "fixture-commit";
+			const successor = "openai/gpt-6.3-astra";
+			authStorage.setRuntimeApiKey("openai", "openai-key");
+			await seedProviders({ [provider]: NEW });
+			let ids = [commitModel];
+			using _hook = hookFetch(() => Response.json({ data: ids.map(id => ({ id })) }));
+			await modelRegistry.refreshProvider(provider, "online", commitScope);
+			let initialMentionsVideo: boolean | undefined;
+			const { session } = await createAgentSession({
+				...sharedRegistrySessionOptions(commitSession(`${provider}/${commitModel}`, successor)),
+				toolNames: ["video_read"],
+				systemPrompt: prompt => {
+					initialMentionsVideo ??= prompt.some(block => block.includes("video_read"));
+					return prompt;
+				},
+				extensions: [
+					async () => {
+						await queueCommit({ [provider]: NEW });
+						ids = ["other-model"];
+						await modelRegistry.refreshProvider(provider, "online", commitScope);
+						const stale = modelRegistry.find(provider, commitModel, commitScope);
+						expect(stale).toBeDefined();
+						expect(await modelRegistry.isModelExcludedByCurrentEndpoint(stale!, commitScope)).toBe(true);
+					},
+				],
+			});
+			try {
+				expect(initialMentionsVideo).toBe(false);
+				expect(session.model).toMatchObject({ provider: "openai", id: "gpt-6.3-astra" });
+				expect(session.getActiveToolNames()).toContain("video_read");
+				expect(session.systemPrompt.some(block => block.includes("video_read"))).toBe(true);
+			} finally {
+				await session.dispose();
+			}
+		});
+
+		test("a saved-model rebind to a non-video endpoint removes video_read from the final tools and prompt", async () => {
+			const proxy = "proxy.commit.example.test";
+			await seedProviders({ openai: "api.openai.com" });
+			await authStorage.set("openai", [
+				{ type: "api_key", key: "fixture-key", origin: "https://api.openai.com" },
+				{ type: "api_key", key: "fixture-key", origin: `https://${proxy}` },
+			]);
+			authStorage.setSessionCredentialAuto("openai", commitScope);
+			using _hook = hookFetch(() => Response.json({ data: [{ id: "gpt-6.3-astra" }] }));
+			await modelRegistry.refreshProvider("openai", "online", commitScope);
+			let initialMentionsVideo: boolean | undefined;
+			const { session } = await createAgentSession({
+				...sharedRegistrySessionOptions(commitSession("openai/gpt-6.3-astra")),
+				toolNames: ["video_read"],
+				systemPrompt: prompt => {
+					initialMentionsVideo ??= prompt.some(block => block.includes("video_read"));
+					return prompt;
+				},
+				extensions: [
+					async () => {
+						await queueCommit({ openai: proxy });
+					},
+				],
+			});
+			try {
+				expect(initialMentionsVideo).toBe(true);
+				expect(session.model).toMatchObject({ provider: "openai", id: "gpt-6.3-astra" });
+				expect(session.model?.baseUrl).toContain(proxy);
+				expect(session.getActiveToolNames()).not.toContain("video_read");
+				expect(session.systemPrompt.some(block => block.includes("video_read"))).toBe(false);
+			} finally {
+				await session.dispose();
+			}
+		});
+
 		for (const result of [
 			"restored",
 			"503",
@@ -3699,6 +3771,87 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(reserve).not.toHaveBeenCalled();
 			expect(invalidate).not.toHaveBeenCalled();
 			expect(hosts.afterHold).toEqual([]);
+		});
+
+		test("a shared registry waits for a post-commit provider listing before rejecting a saved model", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			using _hook = hookFetch(async input => {
+				const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+				if (host === NEW) {
+					entered.resolve();
+					await release.promise;
+				}
+				return Response.json({ data: [{ id: commitModel }] });
+			});
+			await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+			using invalidate = vi.spyOn(modelRegistry, "invalidateUnscopedSavedModels");
+			using reserve = vi.spyOn(modelRegistry, "reserveSavedModelRestore");
+			using refresh = vi.spyOn(modelRegistry, "refreshProvider");
+			const waiting = Promise.withResolvers<void>();
+			const waitListings = modelRegistry.waitForSavedModelListings.bind(modelRegistry);
+			let commit: Promise<void> | undefined;
+			let listing: Promise<void> | undefined;
+			using _wait = vi.spyOn(modelRegistry, "waitForSavedModelListings").mockImplementation((...providers) => {
+				const settled = waitListings(...providers);
+				if (listing && providers.includes("fixture-commit")) waiting.resolve();
+				return settled;
+			});
+			let armed = false;
+			const waitCommit = modelRegistry.waitForSavedModelCommit.bind(modelRegistry);
+			using _waitCommit = vi.spyOn(modelRegistry, "waitForSavedModelCommit").mockImplementation(async () => {
+				await waitCommit();
+				if (armed && !listing) {
+					// Provider setup starts the changed provider's listing after the commit reload.
+					listing = modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+					await entered.promise;
+				}
+			});
+			let session: AgentSession | undefined;
+			const sessionPromise = createAgentSession({
+				...sharedRegistrySessionOptions(commitSession(`fixture-commit/${commitModel}`)),
+				extensions: [
+					async () => {
+						commit = queueCommit({ "fixture-commit": NEW });
+						await commit;
+						armed = true;
+					},
+				],
+			});
+			try {
+				const outcome = await Promise.race([
+					waiting.promise.then(() => ({ kind: "waiting" as const })),
+					sessionPromise.then(
+						result => {
+							session = result.session;
+							return { kind: "session" as const };
+						},
+						error => ({ kind: "error" as const, error }),
+					),
+				]);
+				expect(outcome.kind).toBe("waiting");
+				release.resolve();
+				await listing;
+				const result = await sessionPromise;
+				session = result.session;
+				expect(result.session.model).toMatchObject({ provider: "fixture-commit", id: commitModel });
+				expect(result.session.model?.baseUrl).toContain(NEW);
+				expect(refresh).toHaveBeenCalledTimes(1);
+				expect(invalidate).not.toHaveBeenCalled();
+				expect(reserve).not.toHaveBeenCalled();
+			} finally {
+				release.resolve();
+				await listing?.catch(() => undefined);
+				await commit?.catch(() => undefined);
+				await sessionPromise.then(
+					result => {
+						session ??= result.session;
+					},
+					() => undefined,
+				);
+				await session?.dispose();
+			}
 		});
 
 		for (const removed of [false, true])
