@@ -37,7 +37,7 @@ export function initializeArtifactIdControl(store: ManagedSessionDescendantStore
 	} finally {
 		directory.closeSync();
 	}
-	store.publishNoReplaceSync(LEAF, encode(nextId));
+	store.publishNoReplaceSync(LEAF, encode(nextId), "artifact-id-control");
 }
 
 /** Reserve [start, start + count) in an established, dedicated control store. Never repair or retry. */
