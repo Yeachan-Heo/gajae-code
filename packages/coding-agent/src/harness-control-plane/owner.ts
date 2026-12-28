@@ -255,6 +255,7 @@ function finalizingCompletion(
 	let accepted = false;
 	let completed = false;
 	let displacedByValidation = false;
+	let validationPending = false;
 	for (const [index, event] of events.entries()) {
 		const { kind, evidence } = event;
 		if (
@@ -265,18 +266,22 @@ function finalizingCompletion(
 			evidence.commandId !== undefined
 		)
 			return "invalid";
-		// Old validation could overwrite finalizing. Only a completed, accepted
-		// execution followed by a real validation record explains that transition.
+		// The old writer persisted validating before appending validated. Its
+		// operate ACK can race that append; require both by the end of the tape.
 		if (completed && event.state.lifecycle !== "finalizing") {
 			if (event.state.lifecycle !== "validating") return "invalid";
 			if (kind === "validated") {
 				const count = evidence.count;
 				if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return "invalid";
 				displacedByValidation = true;
-			} else if (!displacedByValidation) return "invalid";
+				validationPending = false;
+			} else if (!displacedByValidation) {
+				if (kind !== "prompt_accepted") return "invalid";
+				validationPending = true;
+			}
 		}
 		if (kind === "owner_started") {
-			if (writer && (!completed || !accepted)) return "invalid";
+			if (writer && (!completed || !accepted || validationPending)) return "invalid";
 			writer = event.writer;
 			if (
 				!writer?.ownerId ||
@@ -300,6 +305,7 @@ function finalizingCompletion(
 				kind !== "classified:continue" &&
 				kind !== "recover_classified" &&
 				kind !== "rpc_activity" &&
+				kind !== "validation_uncertain" &&
 				kind !== "validated"
 			)
 				return "invalid";
@@ -345,7 +351,8 @@ function finalizingCompletion(
 				if (evidence.signal === "completed" || evidence.signal === "prompt-accepted") return "invalid";
 		}
 	}
-	if (!completed || !accepted || (state.lifecycle === "validating" && !displacedByValidation)) return "invalid";
+	if (!completed || !accepted || validationPending || (state.lifecycle === "validating" && !displacedByValidation))
+		return "invalid";
 	return goal !== undefined && originalGoal && originalGoal !== goal ? "goal-mismatch" : "verified";
 }
 
@@ -986,7 +993,17 @@ export class RuntimeOwner {
 			}
 			// Validation can start either side of agent_end. Keep its consumption
 			// marker until the next ACK so replay cannot settle the same turn twice.
-			state.lifecycle = lifecycle;
+			// Legacy turns have no command ID. Their finalizing state is the only
+			// durable dispatch fence, including when a standalone validate fails.
+			// Manual reviews have no completed run and retain normal blocked semantics.
+			const keepCompletion =
+				lifecycle === "blocked" &&
+				state.lifecycle === "finalizing" &&
+				state.promptCommandId === undefined &&
+				(await readEvents(this.#opts.root, this.#opts.sessionId, 0)).some(
+					event => event.kind === "rpc_agent_completed",
+				);
+			if (!keepCompletion) state.lifecycle = lifecycle;
 			if (blockers) state.blockers = blockers;
 			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
 			await writeSessionState(this.#opts.root, state);
@@ -1379,14 +1396,6 @@ export class RuntimeOwner {
 				? this.#opts.transport.legacyCompletedCommandId
 				: undefined;
 		const finalizeChecks = this.#finalizeChecksForOwner(baseChecks, signal, legacyCommandId);
-		// The legacy record has no command ID. Keep finalizing as its durable
-		// dispatch fence even when checks fail, alongside the actual blockers.
-		const persistOperate = (lifecycle: SessionState["lifecycle"], blockers?: string[]) =>
-			this.#persistValidationLifecycle(
-				signal,
-				legacyCommandId && lifecycle === "blocked" ? "finalizing" : lifecycle,
-				blockers,
-			);
 		const emitOperateEvent = async (
 			severity: Severity,
 			kind: string,
@@ -1404,7 +1413,7 @@ export class RuntimeOwner {
 					: lifecycle === "completed"
 						? []
 						: undefined;
-				const persisted = await persistOperate(lifecycle, blockers);
+				const persisted = await this.#persistValidationLifecycle(signal, lifecycle, blockers);
 				if (!persisted.persisted) return;
 			}
 			if (kind === "operate_started" && state.lifecycle === "finalizing" && state.promptCommandId === undefined)
@@ -1440,7 +1449,7 @@ export class RuntimeOwner {
 		}
 		// Persist the loop's lifecycle/blockers from a fresh state under the same lock
 		// as retire so an older operation snapshot cannot resurrect terminal state.
-		const persisted = await persistOperate(result.lifecycle, result.blockers);
+		const persisted = await this.#persistValidationLifecycle(signal, result.lifecycle, result.blockers);
 		return this.#response(persisted.state, { operate: result }, result.completed && persisted.persisted);
 	}
 
@@ -1524,7 +1533,7 @@ export class RuntimeOwner {
 		}
 		const persisted = await this.#persistValidationLifecycle(
 			signal,
-			fin.completed ? "completed" : legacyCommandId ? "finalizing" : "blocked",
+			fin.completed ? "completed" : "blocked",
 			fin.completed ? (legacyCommandId ? [] : undefined) : fin.blockers,
 		);
 		if (!persisted.persisted) {

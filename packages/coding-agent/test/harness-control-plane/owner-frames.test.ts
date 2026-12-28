@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { ControlServer, callEndpoint } from "../../src/harness-control-plane/control-endpoint";
-import type { FinalizeChecks } from "../../src/harness-control-plane/finalize";
+import { type FinalizeChecks, ValidationObservationUncertainError } from "../../src/harness-control-plane/finalize";
 import { RuntimeOwner } from "../../src/harness-control-plane/owner";
 import { acquireLease, releaseLease } from "../../src/harness-control-plane/session-lease";
 import {
@@ -1116,6 +1116,11 @@ describe("owner frame -> observability", () => {
 		"direct legacy validating retry checks",
 		"late ACK retry checks",
 		"direct late ACK retry checks",
+		"late ACK retry checks uncertain lost proof",
+		"direct late ACK retry checks uncertain lost proof",
+		"legacy validating then late ACK before validated",
+		"direct legacy validating then late ACK before validated",
+		"legacy validating then late ACK before validated without validated",
 		"late ACK retry checks lost proof",
 		"direct late ACK retry checks lost proof",
 		"legacy validating without validated",
@@ -1230,6 +1235,7 @@ describe("owner frame -> observability", () => {
 			if (history.includes("legacy validating")) {
 				state.lifecycle = "validating";
 				await writeSessionState(root, state);
+				if (history.includes("before validated")) await accepted();
 				if (!history.endsWith("without validated")) await append("validated", { count: 1 });
 				if (history.endsWith("then recover")) await append("recover_classified", { classification: "continue" });
 				if (history.endsWith("then late ACK")) await accepted();
@@ -1252,8 +1258,13 @@ describe("owner frame -> observability", () => {
 			}
 			const send = spyOn(restarted, "sendPrompt");
 			let failChecks = history.includes("retry checks");
+			let uncertain = false;
 			owner = finishingOwner(restarted, {
 				...passingChecks,
+				async runValidation(spec, signal) {
+					if (uncertain) throw new ValidationObservationUncertainError(spec.command, root);
+					return passingChecks.runValidation(spec, signal);
+				},
 				async prOrIssue() {
 					if (failChecks) return { prUrl: null, issueArtifact: null };
 					if (history.endsWith("disconnect during validation")) {
@@ -1292,11 +1303,21 @@ describe("owner frame -> observability", () => {
 					verb: direct ? "finalize" : "operate",
 					input: direct ? {} : { goal: "finish", maxIterations: 1 },
 				});
-				expect(first.ok).toBe(false);
+				expect(first).toMatchObject({ ok: false });
 				expect((await readSessionState(root, SID))?.blockers).toContain("missing-pr-or-issue");
 				expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
 				expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
 				failChecks = false;
+				if (history.includes("uncertain")) {
+					uncertain = true;
+					expect(await callEndpoint(info.socketPath, { verb: "validate", input: {} })).toMatchObject({
+						ok: false,
+						evidence: { uncertain: true },
+					});
+					uncertain = false;
+					expect((await readSessionState(root, SID))?.blockers).toContain("validation-unknown:test");
+					expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
+				}
 				if (history.endsWith("lost proof")) restarted.legacyCompletedCommandId = undefined;
 			}
 			const differentGoal = history.endsWith("different goal");
@@ -1320,6 +1341,8 @@ describe("owner frame -> observability", () => {
 					"direct legacy validating then recover",
 					"legacy validating then late ACK",
 					"direct legacy validating then late ACK",
+					"legacy validating then late ACK before validated",
+					"direct legacy validating then late ACK before validated",
 					"legacy validating retry checks",
 					"direct legacy validating retry checks",
 					"late ACK retry checks",
