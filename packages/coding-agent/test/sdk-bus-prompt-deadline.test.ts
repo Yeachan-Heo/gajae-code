@@ -130,13 +130,13 @@ interface AcceptFailure {
  */
 type LedgerTools = Set<string>;
 
-function start(
+async function start(
 	ctx: Record<string, unknown>,
 	settings: Settings,
 	acceptFailure: AcceptFailure = { armed: false },
 	ledgerTools?: LedgerTools,
 	onSubmission?: (options: Parameters<ExtensionActions["sendUserMessage"]>[1]) => void,
-): Map<string, (event: unknown, context: unknown) => unknown> {
+): Promise<Map<string, (event: unknown, context: unknown) => unknown>> {
 	const handlers = new Map<string, (event: unknown, context: unknown) => unknown>();
 	const api = {
 		on: (event: string, handler: (event: unknown, context: unknown) => unknown) => handlers.set(event, handler),
@@ -189,7 +189,8 @@ function start(
 				: {}),
 		},
 	});
-	void handlers.get("session_start")?.({ type: "session_start" }, ctx);
+	// Endpoint publication alone does not mean the host has finished starting.
+	await handlers.get("session_start")?.({ type: "session_start" }, ctx);
 	return handlers;
 }
 
@@ -255,7 +256,7 @@ async function acceptPrompt(
 	const sessionId = `sdk-bus-deadline-${label}-${Date.now()}`;
 	const sessionContext = context(cwd, sessionId, options.abortPromptAndWait);
 	const acceptFailure: AcceptFailure = { armed: false };
-	const handlers = start(
+	const handlers = await start(
 		sessionContext,
 		options.settings?.(cwd) ?? deadlineSettings(cwd, leaseMs, maxRuntimeMs),
 		acceptFailure,
@@ -1060,9 +1061,19 @@ test("the bus deadline path autosaves the dirty worktree before ownership teardo
 		// commit already exists by the time that frame is observable.
 		expect(await git(session.cwd, ["log", "-1", "--pretty=%s"])).toBe("wip(bus): autosave on prompt deadline\n");
 		expect(await git(session.cwd, ["show", "HEAD:agent-work.ts"])).toBe("export const done = true;\n");
-		// Scoped to the agent's edit on purpose: the live session keeps writing its
-		// own state (agent.db, .gjc/) into the cwd, so the tree as a whole is never
-		// stably clean here.
+		// The live endpoint and reconciliation files are session state, not agent work.
+		expect(
+			await git(session.cwd, [
+				"ls-tree",
+				"-r",
+				"--name-only",
+				"HEAD",
+				"--",
+				".gjc/state/sdk",
+				".gjc/state/.sdk-reconciliation",
+			]),
+		).toBe("");
+		// The live session continues to write state, so only the agent's edit is clean.
 		expect(await git(session.cwd, ["status", "--porcelain", "--", "agent-work.ts"])).toBe("");
 		// The terminal itself is untouched by the autosave.
 		expect(session.deadlineTerminals()).toHaveLength(1);
@@ -1080,11 +1091,11 @@ test("a tool still executing when the boundary grace expires is force-terminated
 	const maxRuntimeMs = 800;
 	const diagnostics: Array<Record<string, unknown>> = [];
 	const forcedWarnings: Array<Record<string, unknown>> = [];
-	const errorSpy = spyOn(logger, "error").mockImplementation(((event: unknown, fields?: unknown) => {
+	using _errorSpy = spyOn(logger, "error").mockImplementation(((event: unknown, fields?: unknown) => {
 		if (event === "sdk_prompt_terminal_failed") diagnostics.push((fields ?? {}) as Record<string, unknown>);
 	}) as never);
 	const realWarn = logger.warn.bind(logger);
-	const warnSpy = spyOn(logger, "warn").mockImplementation(((event: unknown, fields?: unknown) => {
+	using _warnSpy = spyOn(logger, "warn").mockImplementation(((event: unknown, fields?: unknown) => {
 		if (event === "sdk_prompt_deadline_forced_mid_tool") {
 			forcedWarnings.push((fields ?? {}) as Record<string, unknown>);
 			return;
@@ -1129,8 +1140,6 @@ test("a tool still executing when the boundary grace expires is force-terminated
 		expect(reason).toContain("Prompt deadline exceeded.");
 		expect(reason).toContain("still executing");
 	} finally {
-		warnSpy.mockRestore();
-		errorSpy.mockRestore();
 		await shutdown(session);
 	}
 }, 40_000);
@@ -1398,7 +1407,11 @@ test("repeated tool_execution_updates at an already-due hard cap open exactly on
 		delayMs?: number,
 		...rest: unknown[]
 	) => {
-		if (delayMs === TOOL_CALL_BOUNDARY_GRACE_MS) boundaryWaits += 1;
+		// As with armPromptDeadline, count only the arming site under test:
+		// unrelated background timers can share the five-second delay.
+		if (delayMs === TOOL_CALL_BOUNDARY_GRACE_MS && /\bat waitForToolCallBoundary \(/.test(new Error().stack ?? "")) {
+			boundaryWaits += 1;
+		}
 		return realSetTimeout(callback, delayMs, ...rest);
 	}) as never);
 	const storm = setInterval(() => {
