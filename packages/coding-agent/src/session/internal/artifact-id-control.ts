@@ -95,8 +95,24 @@ export function inspectArtifactIdControl(store: ManagedSessionDescendantStore, g
 	return readCounter(store, generation).start;
 }
 
-export function assertArtifactReservationCount(count: number): void {
+function assertArtifactReservationCount(count: number): void {
 	if (!Number.isSafeInteger(count) || count <= 0) throw new RangeError("invalid_artifact_id_count");
+}
+
+function reservationEnd(start: bigint, count: number): bigint {
+	const end = start + BigInt(count);
+	if (end > EXHAUSTED) throw new RangeError("artifact_id_exhausted");
+	return end;
+}
+
+/** Reject an already-impossible first request before opening a writable recovery domain. */
+export function preflightArtifactReservation(
+	store: ManagedSessionDescendantStore,
+	count: number,
+	generation: string,
+): void {
+	assertArtifactReservationCount(count);
+	reservationEnd(inspectArtifactIdControl(store, generation), count);
 }
 
 /** Reserve [start, start + count) in an established, dedicated control store. Never repair or retry. */
@@ -105,8 +121,7 @@ export function reserveArtifactIds(store: ManagedSessionDescendantStore, count: 
 	assertGeneration(generation);
 	store.prepareArtifactCounterRead(RECORD_BYTES);
 	const { current, start } = readCounter(store, generation);
-	const nextId = start + BigInt(count);
-	if (nextId > EXHAUSTED) throw new RangeError("artifact_id_exhausted");
+	const nextId = reservationEnd(start, count);
 	store.replaceExpected(LEAF, encode(nextId, generation), current, "artifact-id-control");
 	return Number(start);
 }

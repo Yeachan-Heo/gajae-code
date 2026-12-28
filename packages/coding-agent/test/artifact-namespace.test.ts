@@ -155,6 +155,22 @@ describe.skipIf(process.platform !== "linux")("retained artifact namespace", () 
 		expect(active.reserve(1)).toBe(7);
 	});
 
+	it("refuses an oversized first reservation without acquiring recovery and keeps the last ID usable", async () => {
+		const first = openStore();
+		const peer = openStore(first.dir);
+		const binding = await createArtifactNamespace(first);
+		expect(openNamespace(first, binding).reserve(Number.MAX_SAFE_INTEGER)).toBe(0);
+		const resumed = openNamespace(peer, binding);
+		const retain = vi.spyOn(peer, "retainExistingSubtree");
+		const recovery = path.join(first.dir, ".gjc-recovery");
+		const before = fs.readdirSync(recovery).sort();
+		expect(() => resumed.reserve(2)).toThrow("artifact_id_exhausted");
+		expect(retain).not.toHaveBeenCalled();
+		expect(fs.readdirSync(recovery).sort()).toEqual(before);
+		expect(resumed.reserve(1)).toBe(Number.MAX_SAFE_INTEGER);
+		expect(() => resumed.reserve(1)).toThrow("artifact_id_exhausted");
+	});
+
 	it("refuses replaced payload or control directories and resumes only after restoration", async () => {
 		for (const name of ["payload", "control"]) {
 			const parent = openStore();

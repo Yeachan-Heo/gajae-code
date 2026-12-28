@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
-	assertArtifactReservationCount,
 	initializeArtifactIdControl,
 	inspectArtifactIdControl,
+	preflightArtifactReservation,
 	reserveArtifactIds,
 } from "./artifact-id-control";
 import { type ManagedDirectoryRoot, ManagedSessionDescendantStore } from "./managed-session-storage";
@@ -134,12 +134,11 @@ export function openArtifactNamespace(
 	return Object.freeze({
 		reserve(count: number): number {
 			if (closed) throw new Error("artifact_namespace_closed");
-			assertArtifactReservationCount(count);
 			check();
 			if (!counter) {
 				// A stale handle may have been idle since open. Check its current counter
 				// before admitting recovery; reserve revalidates it under retained authority.
-				inspectArtifactIdControl(control, generation);
+				preflightArtifactReservation(control, count, generation);
 				counter = parent.retainExistingSubtree(`${DIRECTORY}/control`, control.subtreeRootAuthority);
 			}
 			const start = reserveArtifactIds(counter, count, generation);
