@@ -30,6 +30,11 @@ import type { SessionStorageStat } from "../sdk/session-readonly/storage";
 import type { EvictedToolOutputHandle } from "../tools/output-meta";
 import { findArtifactFilename, observedArtifactId } from "./artifact-filename";
 import {
+	type ArtifactNamespaceBinding,
+	type ArtifactNamespaceManagerLease,
+	openArtifactNamespaceManagerLease,
+} from "./internal/artifact-namespace";
+import {
 	ensureManagedDirectory,
 	type ManagedDirectoryRoot,
 	ManagedSessionDescendantStore,
@@ -71,6 +76,10 @@ function assertNoPendingAttemptWrites(tree: NativeDirectoryTreeSnapshot): void {
 
 function isSafeFilename(filename: string): boolean {
 	return /^[a-zA-Z0-9_.-]+$/.test(filename);
+}
+
+function assertNamespaceNamedArtifactAllowed(filename: string): void {
+	if (/^(?:[+-]?\d+(?:\.|$)|\.artifact-id(?:-|$))/.test(filename)) throw new Error("artifact_namespace_reserved_name");
 }
 
 const MAX_ATTEMPT_ID_LENGTH = 128;
@@ -171,6 +180,8 @@ export class ArtifactManager {
 	#nextId = 0;
 	readonly #dir: string;
 	readonly #store: ManagedSessionDescendantStore | undefined;
+	#namespaceReservation: ArtifactNamespaceManagerLease | undefined;
+	readonly #namespaceToolTypes = new Map<string, string>();
 	#dirCreated = false;
 	#scan: Promise<void> | undefined;
 	#initializedComplete = false;
@@ -185,6 +196,27 @@ export class ArtifactManager {
 	#retirement?: Promise<void>;
 	readonly #stagingParentStore: ManagedSessionDescendantStore | undefined;
 	readonly #stagingRelativePath: string | undefined;
+
+	/**
+	 * Offline only. Open the real manager over a verified namespace binding from a
+	 * trusted owner. This is the only path that enables durable reserved IDs;
+	 * ordinary construction never accepts a reservation handle.
+	 */
+	static openNamespaceManager(
+		parent: ManagedSessionDescendantStore,
+		binding: ArtifactNamespaceBinding,
+	): ArtifactManager {
+		const lease = openArtifactNamespaceManagerLease(parent, binding);
+		try {
+			const manager = new ArtifactManager(lease.payload);
+			manager.#namespaceReservation = lease;
+			manager.#dirCreated = true;
+			return manager;
+		} catch (error) {
+			lease.close();
+			throw error;
+		}
+	}
 
 	/**
 	 * @param dir Directory that will hold artifact files. Created lazily on first save.
@@ -222,11 +254,20 @@ export class ArtifactManager {
 	}
 
 	getManagedStore(): ManagedSessionDescendantStore | undefined {
-		return this.#store;
+		// A namespace-bound manager owns retained payload authority; never hand out
+		// a writable handle that bypasses its reserved allocation path.
+		return this.#namespaceReservation ? undefined : this.#store;
 	}
 
 	assertManagedBinding(): void {
+		this.#namespaceReservation?.assertValid();
 		this.#store?.assertBound();
+	}
+
+	/** Close a namespace-bound offline manager; ordinary managers do not own their store. */
+	close(): void {
+		if (!this.#namespaceReservation) throw new Error("artifact_manager_close_unsupported");
+		this.#namespaceReservation.close();
 	}
 
 	#assertPathRoot(directory = this.#dir): void {
@@ -261,8 +302,24 @@ export class ArtifactManager {
 		};
 	}
 
+	#assertNamespace(): void {
+		this.#namespaceReservation?.assertValid();
+	}
+
+	#trackNamespaceToolType(id: string, toolType: string): void {
+		if (!this.#namespaceReservation) return;
+		if (!/^[a-zA-Z0-9_-]+$/.test(toolType)) throw new Error("Unsafe artifact tool type");
+		const existing = this.#namespaceToolTypes.get(id);
+		if (existing !== undefined && existing !== toolType) throw new Error("artifact_id_tool_type_conflict");
+		this.#namespaceToolTypes.set(id, toolType);
+	}
+
 	async #ensureDir(): Promise<void> {
 		if (this.#retirement) throw new Error("artifact_attempt_retired");
+		if (this.#namespaceReservation) {
+			this.#namespaceReservation.assertValid();
+			return;
+		}
 		if (!this.#dirCreated) {
 			if (this.#store) this.#store.ensureDirectory();
 			else ensureManagedDirectory(this.#dir);
@@ -299,6 +356,10 @@ export class ArtifactManager {
 	}
 
 	async #claimIdBlock(count: number): Promise<number> {
+		if (this.#namespaceReservation) {
+			// One durable reservation replaces per-ID claims, rescans, and fallback retries.
+			return this.#namespaceReservation.reserve(count);
+		}
 		for (let attempt = 0; attempt < MAX_ID_CLAIM_ATTEMPTS; attempt++) {
 			const start = this.#takeCandidateBlock(count);
 			try {
@@ -338,6 +399,7 @@ export class ArtifactManager {
 	}
 
 	#publishBytesSync(bytes: Uint8Array, filename: string): void {
+		this.#assertNamespace();
 		if (this.#store) this.#store.publishNoReplaceSync(filename, bytes);
 		else {
 			publishManagedFileNoReplaceSync(path.join(this.#dir, filename), bytes, this.#issuedPathRoot);
@@ -350,6 +412,7 @@ export class ArtifactManager {
 		filename: string,
 		onPublished?: (identity: ManagedFileSnapshot["identity"]) => void,
 	): Promise<void> {
+		this.#assertNamespace();
 		if (this.#store) return this.#store.publishNoReplace(filename, bytes, onPublished);
 		this.#assertPathRoot();
 		await publishManagedFileNoReplace(
@@ -374,6 +437,10 @@ export class ArtifactManager {
 	async replaceNamed(filename: string, content: string): Promise<void> {
 		if (!isSafeFilename(filename)) throw new Error("Unsafe named artifact");
 		if (this.#stagingParent) assertAttemptFilename(filename);
+		if (this.#namespaceReservation) {
+			this.#assertNamespace();
+			assertNamespaceNamedArtifactAllowed(filename);
+		}
 		using _write = this.#beginWrite();
 		await this.#ensureDir();
 		if (this.#store) await this.#store.replace(filename, Buffer.from(content, "utf8"));
@@ -384,6 +451,10 @@ export class ArtifactManager {
 	async replaceNamedBytes(filename: string, bytes: Uint8Array): Promise<void> {
 		if (!isSafeFilename(filename)) throw new Error("Unsafe named artifact");
 		if (this.#stagingParent) assertAttemptFilename(filename);
+		if (this.#namespaceReservation) {
+			this.#assertNamespace();
+			assertNamespaceNamedArtifactAllowed(filename);
+		}
 		using _write = this.#beginWrite();
 		await this.#ensureDir();
 		if (this.#store) await this.#store.replace(filename, bytes);
@@ -401,6 +472,11 @@ export class ArtifactManager {
 			throw new Error("Unsafe managed output generation");
 		}
 		if (this.#stagingParent) assertAttemptFilename(selectorFilename);
+		if (this.#namespaceReservation) {
+			this.#assertNamespace();
+			assertNamespaceNamedArtifactAllowed(selectorFilename);
+			assertNamespaceNamedArtifactAllowed(outputFilenamePrefix);
+		}
 		using _write = this.#beginWrite();
 		await this.#ensureDir();
 		if (!this.#store) throw new Error("Managed output generation requires retained authority");
@@ -461,6 +537,10 @@ export class ArtifactManager {
 	async publishNamedNoReplace(filename: string, bytes: Uint8Array): Promise<void> {
 		if (!isSafeFilename(filename)) throw new Error("Unsafe named artifact");
 		if (this.#stagingParent) assertAttemptFilename(filename);
+		if (this.#namespaceReservation) {
+			this.#assertNamespace();
+			assertNamespaceNamedArtifactAllowed(filename);
+		}
 		using _write = this.#beginWrite();
 		await this.#ensureDir();
 		const id = /^(\d+)\.[a-zA-Z0-9_-]+\.log$/.exec(filename)?.[1];
@@ -547,7 +627,7 @@ export class ArtifactManager {
 	 */
 	allocateId(): number {
 		using _write = this.#beginWrite();
-		const id = this.#claimNextIdSync();
+		const id = this.#namespaceReservation ? this.#namespaceReservation.reserve(1) : this.#claimNextIdSync();
 		this.#allocatedIds.add(String(id));
 		return id;
 	}
@@ -565,6 +645,7 @@ export class ArtifactManager {
 		await this.#ensureDir();
 		const id = String(await this.#claimIdBlock(1));
 		this.#allocatedIds.add(id);
+		this.#trackNamespaceToolType(id, toolType);
 		if (this.#store || this.#stagingParent) return { id };
 		return { id, path: path.join(this.#dir, this.#filename(id, toolType)) };
 	}
@@ -572,8 +653,10 @@ export class ArtifactManager {
 	/** Publish without yielding after the session's final lifecycle check. */
 	publishAllocatedSync(id: string, toolType: string, bytes: Uint8Array): void {
 		using _write = this.#beginWrite();
+		this.#assertNamespace();
 		if (!this.#allocatedIds.has(id)) throw new Error("unmapped_staged_artifact");
 		const filename = this.#filename(id, toolType);
+		this.#trackNamespaceToolType(id, toolType);
 		this.#publishBytesSync(bytes, filename);
 		if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
 	}
@@ -598,6 +681,7 @@ export class ArtifactManager {
 					})()
 				: content;
 		const filename = this.#filename(id, toolType);
+		this.#trackNamespaceToolType(id, toolType);
 		const bytes = Buffer.from(published, "utf8");
 		await this.#publishBytes(bytes, filename);
 		if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
@@ -617,6 +701,7 @@ export class ArtifactManager {
 	 * Returns empty array if directory doesn't exist.
 	 */
 	async listFiles(): Promise<string[]> {
+		if (this.#namespaceReservation) this.#assertNamespace();
 		// A staged inventory authorizes publication; it must never mask a failed listing.
 		if (this.#attemptId !== undefined) return this.#listAttemptFiles();
 		try {
@@ -701,6 +786,7 @@ export class ArtifactManager {
 	/** Create an isolated artifact manager rooted below this manager's staging area. */
 	async createAttemptStaging(attemptId: string): Promise<ArtifactManager> {
 		using _write = this.#beginWrite();
+		this.#assertNamespace();
 		assertSafeAttemptId(attemptId);
 		const stagingRelativePath = path.posix.join(".staging", attemptId);
 		const attemptDir = path.join(this.#dir, stagingRelativePath);
@@ -829,6 +915,7 @@ export class ArtifactManager {
 		options?: { beforePublish?: (mapping: ReadonlyMap<string, string>) => Promise<void> | void },
 	): Promise<ReadonlyMap<string, string>> {
 		using _write = this.#beginWrite();
+		this.#assertNamespace();
 		if (!this.ownsAttemptStaging(staging, attemptId)) throw new Error("Artifact staging ownership mismatch");
 		assertSafeAttemptId(attemptId);
 		if (staging.#activeWrites || staging.#retirement || this.#publishingAttempts.has(attemptId))
@@ -960,6 +1047,7 @@ export class ArtifactManager {
 	}
 
 	async rollbackLastAttemptCommit(staging: ArtifactManager): Promise<void> {
+		this.#assertNamespace();
 		const attemptId = staging.#attemptId;
 		const reservation = this.#reservations.get(staging);
 		if (!attemptId || !reservation) return;
@@ -975,6 +1063,7 @@ export class ArtifactManager {
 	}
 
 	finalizeLastAttemptCommit(staging: ArtifactManager): void {
+		this.#assertNamespace();
 		const attemptId = staging.#attemptId;
 		if (attemptId && this.#reservations.delete(staging)) this.#publishingAttempts.delete(attemptId);
 	}
@@ -1235,6 +1324,7 @@ export class ArtifactManager {
 		size: number;
 		expectedDescriptor: SessionStorageStat;
 	} | null> {
+		this.#assertNamespace();
 		if (typeof id !== "string" || !/^\d+$/.test(id)) return null;
 		let store = this.#store;
 		let filename: string | undefined;
