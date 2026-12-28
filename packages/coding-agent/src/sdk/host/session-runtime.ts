@@ -6077,6 +6077,13 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		{ state: RuntimeState; batch?: LifecycleBatch; correlationKey?: string }
 	>();
 	const lifecycleScopeOwners = new WeakMap<AttemptScope, { state: RuntimeState; batch: LifecycleBatch }>();
+	/**
+	 * Attempt scopes observed on streamed session events of the active run. A run
+	 * mints a new main-attempt scope per turn; remembering each scope's batch lets
+	 * late tool updates keep their originating invocation instead of borrowing a
+	 * successor's mutable activeInvocation.
+	 */
+	const streamedTurnScopeOwners = new WeakMap<AttemptScope, { state: RuntimeState; batch: LifecycleBatch }>();
 	const lifecycleCorrelationKey = (correlation: InvocationCorrelation): string =>
 		`${correlation.commandId}:${correlation.turnId}`;
 	const sessionIdentityForContext = (ctx: ExtensionContext): string | undefined => {
@@ -7544,15 +7551,11 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		"tool_execution_end",
 	]);
 	const streamTurnEvent = (event: AgentSessionEvent | null | undefined, ctx: ExtensionContext): void => {
+		// Content bypasses the lifecycle replay ring and must never interrupt its producer.
+		if (!event || typeof event.type !== "string" || !STREAMED_TURN_EVENT_TYPES.has(event.type)) return;
 		const current = lifecycleStateForContext(ctx, "agent_start");
 		const activeInvocation = current?.activeInvocation;
 		if (!current) return;
-		// Content bypasses the lifecycle replay ring and must never interrupt its producer.
-		if (!event || typeof event.type !== "string" || !STREAMED_TURN_EVENT_TYPES.has(event.type)) return;
-		// A detached late tool update belongs to the run that launched it, not the
-		// active prompt on another connection. Check the real event object before
-		// any payload conversion and route it only as an uncorrelated observer copy.
-		const lateToolUpdate = event.type === "tool_execution_update" && isLateToolUpdateEvent(event);
 		const streamConnections = current.runtime.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY]);
 		const batch = activeInvocation
 			? current.openLifecycleBatches.find(candidate =>
@@ -7563,7 +7566,25 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					),
 				)
 			: undefined;
-		const invocations = lateToolUpdate
+		const activeBatch =
+			batch ?? current.openLifecycleBatches.find(candidate => candidate.epoch === current.lifecycleEpoch);
+		const eventScope = (event as AgentSessionEvent & { scope?: AttemptScope }).scope;
+		// An explicitly late callback is detached even when it has no attempt scope.
+		let correlatedInvocation = event.type !== "tool_execution_update" || !isLateToolUpdateEvent(event);
+		if (correlatedInvocation && eventScope) {
+			if (event.type === "tool_execution_update") {
+				// A detached background task update retains the scope of the turn
+				// that dispatched it. Correlate it only while that originating batch
+				// is the active one; otherwise route it as an uncorrelated event so a
+				// successor invocation never inherits the predecessor's tool data.
+				const scopeOwner = lifecycleScopeOwners.get(eventScope) ?? streamedTurnScopeOwners.get(eventScope);
+				correlatedInvocation =
+					scopeOwner !== undefined && scopeOwner.state === current && scopeOwner.batch === activeBatch;
+			} else if (activeBatch && !lifecycleScopeOwners.has(eventScope) && !streamedTurnScopeOwners.has(eventScope)) {
+				streamedTurnScopeOwners.set(eventScope, { state: current, batch: activeBatch });
+			}
+		}
+		const invocations = !correlatedInvocation
 			? []
 			: batch
 				? [...batch.invocations, ...batch.attachedInvocations]
@@ -7597,7 +7618,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		// publishes the correlated start frame, while this subscription is
 		// synchronous. Hold content until that start is on the wire so no consumer
 		// sees turn content before the turn it belongs to.
-		if (!lateToolUpdate && batch && !batch.startPublished) {
+		if (batch && !batch.startPublished && correlatedInvocation) {
 			batch.heldContent.push({ event: event as AgentSessionEvent, recipients: invocations });
 			if (batch.heldContent.length > MAX_HELD_CONTENT_EVENTS) {
 				if (!batch.heldContentDropped) {

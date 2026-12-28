@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as path from "node:path";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async/job-manager";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
@@ -13,6 +13,8 @@ import { SessionManager } from "@gajae-code/coding-agent/session/session-manager
 import type { Component } from "@gajae-code/tui";
 import { TempDir } from "@gajae-code/utils";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
+
+setDefaultTimeout(30_000);
 
 type Completion = {
 	content?: string;
@@ -502,7 +504,17 @@ describe("background Task cards in InteractiveMode", () => {
 			"assistant reply",
 		);
 		await waitFor(() => mode.pendingTools.has("subagent-await-c"), "live subagent await");
-		await Bun.sleep(200);
+		await waitFor(
+			() =>
+				plain(mode.chatContainer.children.flatMap(child => child.render(100)))
+					.join("\n")
+					.includes("Subagent: awaiting 2 of 2"),
+			"live subagent await rendered",
+		);
+		await waitFor(
+			() => plain(terminal.getScrollBuffer()).some(line => line.includes("Subagent: awaiting 2 of 2")),
+			"live subagent await shown",
+		);
 
 		const childDescriptions = mode.chatContainer.children.map(child => plain(child.render(100)).join("\n"));
 		const indexOf = (needle: string) => childDescriptions.findIndex(text => text.includes(needle));
