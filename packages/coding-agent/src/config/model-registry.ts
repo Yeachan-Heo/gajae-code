@@ -882,6 +882,7 @@ interface ProviderValidationConfig {
 	auth?: ProviderAuthMode;
 	oauthConfigured?: boolean;
 	discovery?: ProviderDiscovery;
+	disableImplicitDiscovery?: boolean;
 	compat?: Model<Api>["compat"];
 	requestTransform?: ModelRequestTransform;
 	disableStrictTools?: boolean;
@@ -977,11 +978,12 @@ function validateProviderConfiguration(
 				!config.cacheRetention &&
 				config.streamIdleTimeoutMs === undefined &&
 				!config.openaiCompat &&
+				!config.disableImplicitDiscovery &&
 				!hasModelOverrides &&
 				!config.discovery
 			) {
 				throw new Error(
-					`Provider ${providerName}: must specify "baseUrl", "headers", "apiKey", "compat", "requestTransform", "cacheRetention", "streamIdleTimeoutMs", "disableStrictTools", "modelOverrides", "discovery", "openaiCompat", "credential: store", or "models"`,
+					`Provider ${providerName}: must specify "baseUrl", "headers", "apiKey", "compat", "requestTransform", "cacheRetention", "streamIdleTimeoutMs", "disableStrictTools", "disableImplicitDiscovery", "modelOverrides", "discovery", "openaiCompat", "credential: store", or "models"`,
 				);
 			}
 		}
@@ -1052,6 +1054,7 @@ function validateProviderConfiguration(
 		const implicitDiscoveryBaseUrl = config.baseUrl ?? resolveProviderBaseUrlFromEnv(providerName);
 		const implicitDiscovery: ProviderDiscovery | undefined =
 			!config.discovery &&
+			!config.disableImplicitDiscovery &&
 			(config.openaiCompat !== undefined ||
 				(providerName !== "vllm" &&
 					providerName !== "sglang" &&
@@ -1157,6 +1160,7 @@ function validateProviderConfiguration(
 		const implicitDiscoveryBaseUrl = config.baseUrl ?? resolveProviderBaseUrlFromEnv(providerName);
 		const hasCompatibleImplicitDiscoveryApi =
 			!config.discovery &&
+			!config.disableImplicitDiscovery &&
 			(config.openaiCompat !== undefined ||
 				(providerName !== "vllm" &&
 					providerName !== "sglang" &&
@@ -1257,6 +1261,7 @@ export function validateModelsConfig(config: ModelsConfig): void {
 				transport: providerConfig.transport,
 				auth: (providerConfig.auth ?? "apiKey") as ProviderAuthMode,
 				discovery: providerConfig.discovery as ProviderDiscovery | undefined,
+				disableImplicitDiscovery: providerConfig.disableImplicitDiscovery,
 				compat: providerConfig.compat,
 				requestTransform: providerConfig.requestTransform,
 				disableStrictTools: providerConfig.disableStrictTools,
@@ -2611,7 +2616,12 @@ interface ConfiguredDiscoveryResult {
 
 type ProviderRefreshFence = { providerId: string; generation: number } | { generations: ReadonlyMap<string, number> };
 /** A queued commit reload; `settled` never rejects, a failure is recorded instead. */
-type SavedModelCommit = { pending: boolean; failed: boolean; readonly settled: Promise<void> };
+type SavedModelCommit = {
+	readonly generation: number;
+	pending: boolean;
+	failed: boolean;
+	readonly settled: Promise<void>;
+};
 
 interface StagedConfigApiKey {
 	readonly apiKey: string;
@@ -2798,7 +2808,13 @@ export interface ModelRegistryDependencies extends ModelPresetRegistryDependenci
 	readonlyModelsConfig?: boolean;
 	/** Static catalog reads only; this does not make refresh/auth/provider operations read-only. */
 	readModelCache?: typeof readModelCache;
+	/** Bound on a config commit's reload waiting for its write and active saved-model restores or dispatches. */
+	commitReloadWaitTimeoutMs?: number;
 }
+
+const DEFAULT_COMMIT_RELOAD_WAIT_TIMEOUT_MS = 30_000;
+const COMMIT_RELOAD_CANCELLED_MESSAGE =
+	"Provider configuration reload was cancelled while waiting for active saved-model restores or dispatches to release; the saved configuration was not published to the model catalog. Retry after active requests finish.";
 
 interface ModelRegistryInternalOptions {
 	readonly configFile: ConfigFile<ModelsConfig>;
@@ -3063,6 +3079,9 @@ export class ModelRegistry {
 	// The latest commit reload (`refresh("offline", scope, after)`). Restore acquisition waits for it.
 	#savedModelCommit: SavedModelCommit | undefined;
 	#savedModelCommitGeneration = 0;
+	#commitReloadWaitTimeoutMs: number;
+	// Active provider requests hold catalog commits until their dispatch settles.
+	#modelDispatchLeases = new Set<PromiseWithResolvers<void>>();
 	// Settles every pending `#untilDisposed` wait; each removes itself when it settles first.
 	#disposeWaiters = new Set<() => void>();
 	#disposed = false;
@@ -3132,8 +3151,10 @@ export class ModelRegistry {
 			agentDir: _agentDir,
 			readModelCache: cacheReader,
 			readonlyModelsConfig: _readonlyModelsConfig,
+			commitReloadWaitTimeoutMs,
 			...registryDependencies
 		} = modelPresetRegistryDependencies;
+		this.#commitReloadWaitTimeoutMs = commitReloadWaitTimeoutMs ?? DEFAULT_COMMIT_RELOAD_WAIT_TIMEOUT_MS;
 		this.#readModelCache =
 			cacheReader ?? (internalOptions ? internalOptions.runtimeSource.#readModelCache : readModelCache);
 		this.#modelPresetRegistryDependencies = registryDependencies;
@@ -3859,6 +3880,9 @@ export class ModelRegistry {
 		const reservations = [...this.#savedModelRestoreReservations.values()];
 		this.#savedModelRestoreReservations.clear();
 		for (const reservation of reservations) reservation.released.resolve();
+		const dispatchLeases = [...this.#modelDispatchLeases];
+		this.#modelDispatchLeases.clear();
+		for (const lease of dispatchLeases) lease.resolve();
 		this.#disposePromise = awaitRefreshDisposal;
 		return this.#disposePromise;
 	}
@@ -4086,16 +4110,28 @@ export class ModelRegistry {
 	 * Reload models from disk and refresh runtime provider discovery state.
 	 * With `after`, the reload takes its place in the catalog queue now but starts once `after`
 	 * settles, so a refresh queued in between runs on the config reloaded then. An offline reload
-	 * with `after` is a config commit's reload: see {@link #commitReloadGate}.
+	 * with `after` is a config commit's reload: see {@link #commitReloadGate}. An optional `signal`
+	 * cancels that commit wait without publishing the queued configuration.
 	 */
 	async refresh(
 		strategy: ModelRefreshStrategy = "online-if-uncached",
 		credentialSessionId?: string,
 		after?: Promise<unknown>,
+		signal?: AbortSignal,
 	): Promise<void> {
 		if (this.#disposed) return;
-		const commitGate = strategy === "offline" && after !== undefined ? this.#commitReloadGate(after) : undefined;
-		const gate = commitGate ?? after;
+		let commitGateAdmitted: PromiseWithResolvers<void> | undefined;
+		let commitGate: Promise<void> | undefined;
+		if (strategy === "offline" && after !== undefined) {
+			commitGateAdmitted = Promise.withResolvers<void>();
+			commitGate = this.#commitReloadGate(after, commitGateAdmitted.promise, signal);
+		}
+		// Observe the gate immediately: if a catalog mutation is still ahead of this reload,
+		// its timeout/cancellation must not become an unhandled rejection or wait for that mutation.
+		const commitGateOutcome = commitGate?.then(
+			() => ({ ok: true as const }),
+			(error: unknown) => ({ ok: false as const, error }),
+		);
 		// A full reload can reintroduce last-known disk rows before online discovery,
 		// even in the restoring scope. Only scoped provider discovery may proceed.
 		for (let wait = commitGate ? undefined : this.#foreignSavedModelRestore(undefined); wait; ) {
@@ -4106,8 +4142,22 @@ export class ModelRegistry {
 		// models.yml read/parse failures do not throw: they leave a config error instead.
 		let configFailed = false;
 		const run = this.#enqueueCatalogMutation(async () => {
-			await gate?.catch(() => undefined);
-			if (this.#disposed) return;
+			// Mark queue admission: the commit wait, its timeout and its abort listener stay active
+			// until the reload's queue slot is actually entered, not merely until prerequisites settle.
+			commitGateAdmitted?.resolve();
+			if (commitGateOutcome) {
+				const outcome = await commitGateOutcome;
+				if (!outcome.ok) return;
+			} else await after?.catch(() => undefined);
+			if (this.#disposed) {
+				// A commit reload that disposal skipped never applied the saved configuration.
+				if (commitGate) configFailed = true;
+				return;
+			}
+			if (commitGate && signal?.aborted) throw new Error(COMMIT_RELOAD_CANCELLED_MESSAGE);
+			// Only a reload that started after a failed commit can clear that failure; an older
+			// refresh that loaded the previous configuration must not admit work over the old catalog.
+			const observedSavedModelCommitGeneration = this.#savedModelCommitGeneration;
 			const refreshGeneration = ++this.#catalogRefreshGeneration;
 			const providerRefreshFence: ProviderRefreshFence = {
 				generations: new Map(this.#providerRefreshGenerations),
@@ -4133,23 +4183,78 @@ export class ModelRegistry {
 				this.#resumeRebuild();
 			}
 			// A later complete reload republished the config a failed commit reload left unapplied.
-			if (!configFailed && this.#savedModelCommit?.failed) this.#savedModelCommit = undefined;
+			if (
+				!configFailed &&
+				this.#savedModelCommit?.failed &&
+				observedSavedModelCommitGeneration >= this.#savedModelCommit.generation
+			)
+				this.#savedModelCommit = undefined;
 		});
-		if (commitGate) this.#trackSavedModelCommit(run, () => configFailed);
-		await run;
+		const committed = commitGateOutcome
+			? commitGateOutcome.then(outcome => {
+					if (!outcome.ok) throw outcome.error;
+					return run;
+				})
+			: run;
+		if (commitGateOutcome) this.#trackSavedModelCommit(committed, () => configFailed);
+		await committed;
 	}
 
 	/**
 	 * A config commit's reload takes its queue slot synchronously, without waiting for restores, so
 	 * discovery started after the commit resolves the committed descriptor. It runs once `after`
-	 * settles and every restore holder admitted before it has released, or once the registry is
-	 * disposed; holders admitted later wait for it (see {@link reserveSavedModelRestore}).
+	 * settles, every restore holder admitted before it has released, no earlier dispatch protects
+	 * the old catalog, and its queue slot is actually entered, or once the registry is disposed;
+	 * holders admitted later wait for it (see {@link reserveSavedModelRestore}). The wait is
+	 * bounded: a stalled holder, an earlier catalog mutation, or cancellation rejects the reload
+	 * with an actionable outcome instead of publishing over the live lease.
 	 */
-	#commitReloadGate(after: Promise<unknown>): Promise<unknown> {
+	#commitReloadGate(after: Promise<unknown>, admitted: Promise<unknown>, signal?: AbortSignal): Promise<void> {
 		const holders = [...this.#savedModelRestoreReservations.values()].map(
 			reservation => reservation.released.promise,
 		);
-		return this.#untilDisposed(Promise.all([after.catch(() => undefined), ...holders]));
+		const dispatches = [...this.#modelDispatchLeases].map(lease => lease.promise);
+		const settled = Promise.all([after.catch(() => undefined), ...holders, ...dispatches, admitted]);
+		return this.#waitForCommitReloadGate(settled, signal);
+	}
+
+	#waitForCommitReloadGate(settled: Promise<unknown>, signal?: AbortSignal): Promise<void> {
+		if (this.#disposed) return Promise.resolve();
+		if (signal?.aborted) return Promise.reject(new Error(COMMIT_RELOAD_CANCELLED_MESSAGE));
+		const disposeWaiters = this.#disposeWaiters;
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		let finished = false;
+		let timer: NodeJS.Timeout | undefined;
+		const onDisposed = () => finish();
+		const onAborted = () => finish(new Error(COMMIT_RELOAD_CANCELLED_MESSAGE));
+		function finish(error?: Error): void {
+			if (finished) return;
+			finished = true;
+			if (timer !== undefined) clearTimeout(timer);
+			disposeWaiters.delete(onDisposed);
+			signal?.removeEventListener("abort", onAborted);
+			if (error) reject(error);
+			else resolve();
+		}
+		disposeWaiters.add(onDisposed);
+		signal?.addEventListener("abort", onAborted, { once: true });
+		const timeoutMs = this.#commitReloadWaitTimeoutMs;
+		if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+			timer = setTimeout(
+				() =>
+					finish(
+						new Error(
+							`Provider configuration reload timed out after ${timeoutMs}ms waiting for active saved-model restores or dispatches to release; the saved configuration was not published to the model catalog. Retry after active requests finish.`,
+						),
+					),
+				timeoutMs,
+			);
+		}
+		settled.then(
+			() => finish(),
+			() => finish(),
+		);
+		return promise;
 	}
 
 	/** Settles once `promise` settles or the registry is disposed, without retaining a dispose registration. */
@@ -4166,8 +4271,9 @@ export class ModelRegistry {
 	}
 
 	#trackSavedModelCommit(run: Promise<void>, configFailed: () => boolean): void {
-		this.#savedModelCommitGeneration++;
+		const generation = ++this.#savedModelCommitGeneration;
 		const commit: SavedModelCommit = {
+			generation,
 			pending: true,
 			failed: false,
 			settled: run.then(
@@ -4215,6 +4321,23 @@ export class ModelRegistry {
 	/** @internal Join only startup discovery for this credential scope, not unrelated catalog work. */
 	pendingStartupDiscovery(credentialSessionId?: string): Promise<void> | undefined {
 		return this.#backgroundRefreshes.get(`online-if-uncached\u0000${credentialSessionId ?? ""}`);
+	}
+
+	/**
+	 * @internal Holds a provider dispatch against a configuration commit reload until released.
+	 * Pending or failed commits and a disposed registry refuse the lease.
+	 */
+	reserveModelDispatch(): (() => void) | undefined {
+		if (this.#disposed || this.hasPendingSavedModelCommit() || this.hasFailedSavedModelCommit()) return undefined;
+		const lease = Promise.withResolvers<void>();
+		this.#modelDispatchLeases.add(lease);
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			this.#modelDispatchLeases.delete(lease);
+			lease.resolve();
+		};
 	}
 
 	refreshInBackground(strategy: ModelRefreshStrategy = "online-if-uncached", credentialSessionId?: string): void {
@@ -5505,18 +5628,20 @@ export class ModelRegistry {
 						supportsReasoningEffort: false,
 					},
 				});
-				discoverableProviders.push({
-					provider: providerName,
-					api: "openai-completions",
-					baseUrl: localOpenAICompatBaseUrl,
-					compat: {
-						supportsStore: false,
-						supportsDeveloperRole: false,
-						supportsReasoningEffort: false,
-					},
-					discovery: { type: "openai-models-list" },
-					optional: false,
-				});
+				if (!providerConfig.disableImplicitDiscovery) {
+					discoverableProviders.push({
+						provider: providerName,
+						api: "openai-completions",
+						baseUrl: localOpenAICompatBaseUrl,
+						compat: {
+							supportsStore: false,
+							supportsDeveloperRole: false,
+							supportsReasoningEffort: false,
+						},
+						discovery: { type: "openai-models-list" },
+						optional: false,
+					});
+				}
 				if (localCompatResolvedKey) {
 					this.#customProviderApiKeys.set(providerName, localCompatResolvedKey);
 					this.#setOwnedConfigApiKey(providerName, localCompatResolvedKey, !localOpenAICompat.apiKey);
@@ -5586,6 +5711,7 @@ export class ModelRegistry {
 				dominantOpenAIFamilyModelApi(providerConfig.models as { api?: string }[] | undefined);
 			const autoDiscovery: ProviderDiscovery | undefined =
 				!providerConfig.discovery &&
+				!providerConfig.disableImplicitDiscovery &&
 				!localOpenAICompat &&
 				providerName !== "vllm" &&
 				providerName !== "sglang" &&
@@ -9878,6 +10004,11 @@ export class ModelRegistry {
 
 	getProviderWebSearchMode(provider: string): WebSearchMode | undefined {
 		return this.#providerWebSearchModes.get(provider);
+	}
+
+	/** @internal Monotonic catalog publication counter for binding dispatch credentials to one config generation. */
+	getCatalogGeneration(): number {
+		return this.#catalogRefreshGeneration;
 	}
 
 	getActiveSearchModelContext(model: Model<Api>): ActiveSearchModelContext {

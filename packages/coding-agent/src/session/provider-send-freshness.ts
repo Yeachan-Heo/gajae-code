@@ -6,6 +6,14 @@ import { ModelUnavailableError } from "../setup/model-onboarding-guidance";
 
 export type ProviderSendFreshness = NonNullable<StreamOptions["onProviderDispatch"]>;
 
+export interface ProviderSendFreshnessOptions {
+	/**
+	 * The caller already holds a catalog dispatch lease admitted before any pending commit, so a
+	 * commit queued afterwards waits for this dispatch instead of blocking its provider handoff.
+	 */
+	heldDispatchLease?: boolean;
+}
+
 /** Mutable credential-generation capture shared with a request's auth retry path. */
 export interface ProviderSendCredentialSnapshot {
 	generation?: number;
@@ -86,6 +94,7 @@ export function createProviderSendFreshness(
 	credentialSessionId: string | undefined,
 	credentialSnapshot?: ProviderSendCredentialSnapshot,
 	signal?: AbortSignal,
+	options?: ProviderSendFreshnessOptions,
 ): ProviderSendFreshness | undefined {
 	if (registry.isCatalogModel?.(model) !== true) return undefined;
 	const credentialCapture = credentialSnapshot ?? {};
@@ -113,10 +122,12 @@ export function createProviderSendFreshness(
 	};
 
 	const decide = (): Promise<void> | undefined => {
-		const pending = registry.pendingSavedModelCommit();
-		if (pending) return pending;
-		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) {
-			throw new ModelUnavailableError(model);
+		if (!options?.heldDispatchLease) {
+			const pending = registry.pendingSavedModelCommit();
+			if (pending) return pending;
+			if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) {
+				throw new ModelUnavailableError(model);
+			}
 		}
 		// The row lookup may synchronize environment-backed credentials and advance the
 		// configuration generation; check generation afterwards so a stale captured key

@@ -8104,13 +8104,7 @@ export class AgentSession {
 		>();
 		this.yieldQueue = new YieldQueue({
 			isHeld: () => this.#awaitedJobs.holding || this.#deferHeldAwaitedResults,
-			retainRejectedIdleBatch: messages =>
-				!this.#idleYieldAccepted &&
-				!this.#isDisposed &&
-				(this.#awaitedResultPending ||
-					messages.some(
-						message => message.role === "custom" && this.#monitorNotificationDestinations.has(message),
-					)),
+			retainRejectedIdleBatch: () => !this.#idleYieldAccepted && !this.#isDisposed,
 			onPermanentIdleFailure: (messages, error) => this.#surfaceUnadmittedAwaitedOutcomes(messages, error),
 			onEntriesRetained: (kind, entries) => {
 				if (kind !== "async-result") return;
@@ -10009,35 +10003,52 @@ export class AgentSession {
 
 	async #surfaceUnadmittedAwaitedOutcomes(messages: readonly AgentMessage[], error: unknown): Promise<void> {
 		const settledGeneration = this.#awaitedResultGeneration;
+		const awaitedBatch = messages.some(message => this.yieldQueue.isBuiltFromAwaitedResult(message));
 		const ids: string[] = [];
 		let persistenceFailure: string | undefined;
 		for (const message of messages) {
 			if (ownedCompletionResumeAction(message) === "drop") continue;
 			this.agent.appendMessage(message);
-			if (message.role !== "custom") continue;
-			const jobs = (message.details as { jobs?: unknown } | undefined)?.jobs;
-			if (Array.isArray(jobs)) {
-				for (const job of jobs as unknown[]) {
-					if (ids.length >= 100) break;
-					const id =
-						typeof job === "string"
-							? job
-							: job && typeof job === "object" && "jobId" in job && typeof job.jobId === "string"
-								? job.jobId
-								: undefined;
-					if (id) ids.push(truncateHeadBytes(id, 128).text);
+			if (message.role === "custom") {
+				const jobs = (message.details as { jobs?: unknown } | undefined)?.jobs;
+				if (Array.isArray(jobs)) {
+					for (const job of jobs as unknown[]) {
+						if (ids.length >= 100) break;
+						const id =
+							typeof job === "string"
+								? job
+								: job && typeof job === "object" && "jobId" in job && typeof job.jobId === "string"
+									? job.jobId
+									: undefined;
+						if (id) ids.push(truncateHeadBytes(id, 128).text);
+					}
 				}
+				try {
+					await this.#appendCustomMessageEntry(
+						message.customType,
+						message.content,
+						message.display,
+						message.details,
+						message.attribution ?? "agent",
+						getSessionMessageObservationId(message),
+						this.#explicitUserSkillMessages.has(message),
+					);
+				} catch (writeError) {
+					persistenceFailure = truncateHeadBytes(operatorErrorMessage(writeError), 1024).text;
+				}
+				continue;
 			}
+			if (
+				message.role !== "user" &&
+				message.role !== "developer" &&
+				message.role !== "assistant" &&
+				message.role !== "toolResult" &&
+				message.role !== "fileMention"
+			)
+				continue;
 			try {
-				await this.#appendCustomMessageEntry(
-					message.customType,
-					message.content,
-					message.display,
-					message.details,
-					message.attribution ?? "agent",
-					getSessionMessageObservationId(message),
-					this.#explicitUserSkillMessages.has(message),
-				);
+				const appendedEntryId = this.sessionManager.appendMessage(message);
+				if (message.role === "user") this.#noteSessionRecapUserMessage(message, appendedEntryId);
 			} catch (writeError) {
 				persistenceFailure = truncateHeadBytes(operatorErrorMessage(writeError), 1024).text;
 			}
@@ -10045,10 +10056,16 @@ export class AgentSession {
 		if (this.#awaitedResultGeneration === settledGeneration) this.#awaitedResultPending = false;
 		this.#settleDeliveredOwnedRegistrations(messages);
 		const reason = truncateHeadBytes(operatorErrorMessage(error), 1024).text;
+		const subject =
+			ids.length > 0
+				? `Awaited jobs ${ids.join(", ")}`
+				: awaitedBatch
+					? "Awaited jobs (background batch)"
+					: "Background batch";
 		this.emitNotice(
 			"warning",
-			`Awaited jobs ${ids.join(", ") || "(background batch)"}: automatic result admission failed twice (${reason}). Outcomes are retained in session context; no further automatic admission retry will run.${persistenceFailure ? ` Transcript persistence also failed: ${persistenceFailure}` : ""}`,
-			"awaited-jobs",
+			`${subject}: automatic result admission failed twice (${reason}). Outcomes are retained in session context; no further automatic admission retry will run.${persistenceFailure ? ` Transcript persistence also failed: ${persistenceFailure}` : ""}`,
+			ids.length > 0 || awaitedBatch ? "awaited-jobs" : "session-ownership",
 		);
 	}
 	get isDisposed(): boolean {
@@ -39954,17 +39971,16 @@ export class AgentSession {
 		const prependMessagesValid = () => rosterClaimIsCurrent() && args.prependMessagesValid?.() !== false;
 		const rosterMessage = !callerOwnsRosterClaim && rosterClaimIsCurrent() ? rosterClaim?.message : undefined;
 		let sideAttempt: { scope: AttemptScope; dispose: () => void } | undefined;
+		let releaseProviderDispatch: (() => void) | undefined;
 		try {
 			const model = args.maintenanceCall ? this.#getMaintenanceModel() : this.model;
 			if (!model) throw new Error("No active model on session");
-			const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
-				this.#modelRegistry,
-				model,
-				() => this.#modelRegistry.getApiKey(model, this.credentialSessionId),
+			const { value: initialApiKey } = await resolveProviderSendCredential(this.#modelRegistry, model, () =>
+				this.#modelRegistry.getApiKey(model, this.credentialSessionId),
 			);
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
-			if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+			if (!initialApiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
 			sideAttempt = this.agent.mintSideAttemptScope();
 			const sideScope = sideAttempt.scope;
 			this.#attemptRecordStore.register(sideScope);
@@ -39981,9 +39997,74 @@ export class AgentSession {
 				snapshot = this.#buildEphemeralSnapshot(args.promptText);
 				llmMessages = await this.convertMessagesToLlm(snapshot.messages, args.signal, sideScope);
 			}
+			args.signal?.throwIfAborted();
+			this.#assertSessionAdmissionOpen();
+			if (typeof this.#modelRegistry.reserveModelDispatch === "function") {
+				releaseProviderDispatch = this.#modelRegistry.reserveModelDispatch();
+				if (!releaseProviderDispatch) {
+					throw new Error(
+						"Provider configuration changed or is being saved; retry this background request after the active request finishes.",
+					);
+				}
+			}
+			// Registry rebinding and freshness checks apply only to models this registry published.
+			// Caller-owned models are authoritative as supplied and may have no catalog row (or may
+			// share a provider/id with one while keeping custom endpoint and model settings).
+			const isRegistryModel = (selected: Model): boolean => this.#modelRegistry.isCatalogModel?.(selected) === true;
+			const resolveCurrentModel = (selected: Model): Model => {
+				if (!isRegistryModel(selected)) return selected;
+				if (typeof this.#modelRegistry.find !== "function") return selected;
+				const current = this.#modelRegistry.find(selected.provider, selected.id, this.credentialSessionId);
+				if (!current) {
+					throw new Error(
+						`Model ${selected.provider}/${selected.id} is no longer available after provider configuration changed; retry this background request.`,
+					);
+				}
+				return current;
+			};
+			// Message preparation yields to extension and context transforms. Acquire the dispatch
+			// lease first, then bind the selected model and its credential to one catalog
+			// generation before dispatch so a reloaded endpoint never receives the new provider key.
+			const effectiveModel = resolveCurrentModel(model);
+			const ownsEffectiveModel = isRegistryModel(effectiveModel);
+			const generationBeforeCredential = ownsEffectiveModel
+				? this.#modelRegistry.getCatalogGeneration?.()
+				: undefined;
+			const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
+				this.#modelRegistry,
+				effectiveModel,
+				() => this.#modelRegistry.getApiKey(effectiveModel, this.credentialSessionId),
+			);
+			args.signal?.throwIfAborted();
+			this.#assertSessionAdmissionOpen();
+			if (!apiKey) throw new Error(`No API key for ${effectiveModel.provider}/${effectiveModel.id}`);
+			const generationAfterCredential = ownsEffectiveModel
+				? this.#modelRegistry.getCatalogGeneration?.()
+				: undefined;
+			const currentModel = resolveCurrentModel(effectiveModel);
+			// Compare headers with the resolved credential normalized into both sides: a resolver alias
+			// re-resolves to a fresh clone whose headers object is not the one getApiKey() bound.
+			const currentHeaders =
+				typeof this.#modelRegistry.getRequestHeaders === "function"
+					? this.#modelRegistry.getRequestHeaders(currentModel, apiKey)
+					: currentModel.headers;
+			if (
+				ownsEffectiveModel &&
+				((generationBeforeCredential !== undefined && generationAfterCredential !== generationBeforeCredential) ||
+					(currentModel !== effectiveModel &&
+						(currentModel.provider !== effectiveModel.provider ||
+							currentModel.api !== effectiveModel.api ||
+							currentModel.baseUrl !== effectiveModel.baseUrl ||
+							!util.isDeepStrictEqual(effectiveModel.headers, currentHeaders))))
+			) {
+				throw new Error(
+					"Provider configuration changed while preparing this background request; retry the request.",
+				);
+			}
+			// Keep effectiveModel: it carries the generated credential header bound to apiKey.
 			const context: Context = {
 				systemPrompt: this.systemPrompt,
-				messages: normalizeMessagesForProvider(llmMessages, model),
+				messages: normalizeMessagesForProvider(llmMessages, effectiveModel),
 				tools: [],
 			};
 			const ephemeralSessionId = crypto.randomUUID();
@@ -39993,10 +40074,10 @@ export class AgentSession {
 					sessionId: ephemeralSessionId,
 					metadata: buildSessionMetadata(
 						ephemeralSessionId,
-						model.provider,
+						effectiveModel.provider,
 						this.#modelRegistry.authStorage,
 						this.credentialSessionId,
-						model,
+						effectiveModel,
 						// Optional for the same reason as the main metadata resolver above.
 						this.#modelRegistry.getAuthStorageOwner?.(),
 					),
@@ -40007,7 +40088,7 @@ export class AgentSession {
 					toolChoice: "none",
 					maintenanceCall: args.maintenanceCall,
 				},
-				model.provider,
+				effectiveModel.provider,
 				sideScope,
 			);
 			args.signal?.throwIfAborted();
@@ -40016,17 +40097,18 @@ export class AgentSession {
 			let assistantMessage: AssistantMessage | undefined;
 			const freshness = createProviderSendFreshness(
 				this.#modelRegistry,
-				model,
+				effectiveModel,
 				this.credentialSessionId,
 				credentialSnapshot,
 				args.signal,
+				releaseProviderDispatch ? { heldDispatchLease: true } : undefined,
 			);
 			const onProviderDispatch = composeProviderDispatchCallbacks(options.onProviderDispatch, freshness);
 			const streamOptions = onProviderDispatch ? { ...options, onProviderDispatch } : options;
 			for await (const event of streamSimple(
-				model,
+				effectiveModel,
 				context,
-				withAcpWorkspace(model, streamOptions, this.sessionManager),
+				withAcpWorkspace(effectiveModel, streamOptions, this.sessionManager),
 			)) {
 				if (event.type === "text_delta") {
 					replyText += event.delta;
@@ -40057,6 +40139,7 @@ export class AgentSession {
 			}
 			return { replyText: replyText.trim(), assistantMessage, snapshotClearRootId: snapshot.clearRootId };
 		} finally {
+			releaseProviderDispatch?.();
 			if (sideAttempt) {
 				sideAttempt.dispose();
 				this.#attemptRecordStore.retire(sideAttempt.scope);
