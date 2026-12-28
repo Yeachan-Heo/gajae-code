@@ -94,6 +94,7 @@ import {
 	SessionManager,
 	SessionManagerTestHooks,
 } from "../../src/session/session-manager";
+import { DEFAULT_ARTIFACT_MAX_BYTES } from "../../src/session/streaming-output";
 import * as active from "../../src/skill-state/active-state";
 import {
 	listActiveSkills,
@@ -5570,6 +5571,24 @@ describe("fresh-audit publication and sharing", () => {
 		}
 	});
 
+	it("uses the verified seed image when the original ID now belongs to oversized output", async () => {
+		await submit(true);
+		const { session, sessionManager } = ctx;
+		await sessionManager.saveArtifact("first", "bash");
+		await sessionManager.saveArtifact("second", "bash");
+		const audit = await runFreshAudit(session);
+		const image = audit.record.bundle.userRequests.entries[0]?.images?.[0];
+		const first = await sdkModule.restartFromAuditArtifact(session, audit.artifact);
+		if (!first || !image) throw new Error("Expected a copied audit with an image");
+		const collision = await sessionManager.saveArtifact("x".repeat(DEFAULT_ARTIFACT_MAX_BYTES + 1), "bash");
+		if (collision === undefined) throw new Error("Missing unrelated output");
+		expect(`artifact://${collision}`).toBe(image.artifact);
+		await expect(sessionManager.readArtifactText(collision)).rejects.toThrow("artifact_capacity_exceeded");
+		const second = await sdkModule.restartFromAuditArtifact(session, first.artifact);
+		expect(second?.previousSessionId).toBe(first.sessionId);
+		expect(restartSeeds(session)[0]?.content).toContainEqual(IMAGE);
+	});
+
 	it("seeds a clean session durably before successor hooks and carries the same request after moving and reopening", async () => {
 		await submit(true);
 		const { session, sessionManager } = ctx;
@@ -8321,14 +8340,14 @@ describe("fresh-audit publication and sharing", () => {
 		const audit = await runFreshAudit(session);
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const getPath = sessionManager.getArtifactPath.bind(sessionManager);
-		vi.spyOn(sessionManager, "getArtifactPath").mockImplementation(async id => {
-			const file = await getPath(id);
+		const readText = sessionManager.readArtifactText.bind(sessionManager);
+		vi.spyOn(sessionManager, "readArtifactText").mockImplementation(async id => {
+			const text = await readText(id);
 			if (`artifact://${id}` === audit.artifact) {
 				entered.resolve();
 				await release.promise;
 			}
-			return file;
+			return text;
 		});
 		const restart = sdkModule.restartFromAuditArtifact(session, audit.artifact);
 		try {
@@ -8445,13 +8464,13 @@ describe("fresh-audit publication and sharing", () => {
 		const sourceId = sessionManager.getSessionId();
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const getPath = sessionManager.getArtifactPath.bind(sessionManager);
+		const readText = sessionManager.readArtifactText.bind(sessionManager);
 		const tui = view(() => {
-			vi.spyOn(sessionManager, "getArtifactPath").mockImplementation(async id => {
-				const file = await getPath(id);
+			vi.spyOn(sessionManager, "readArtifactText").mockImplementation(async id => {
+				const text = await readText(id);
 				entered.resolve();
 				await release.promise;
-				return file;
+				return text;
 			});
 			return RESTART_CHOICE;
 		});

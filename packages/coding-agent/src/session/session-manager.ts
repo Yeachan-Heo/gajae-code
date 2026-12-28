@@ -22887,7 +22887,7 @@ export class SessionManager {
 		const sessionFile = this.#sessionFile;
 		const check = () => this.#assertArtifactContinuation(token, sessionId, sessionFile, manager);
 		check();
-		if (manager.getManagedStore() || manager.getAttemptId() !== undefined) {
+		if (manager.getManagedRootAuthority() || manager.getAttemptId() !== undefined) {
 			const captured = await manager.captureManagedRead(id);
 			check();
 			if (!captured) return undefined;
