@@ -4527,7 +4527,20 @@ function createForkTranscriptPublicationRecorder(input: {
 		},
 		retarget: nextSessionFile => {
 			// Only an explicit file destination publishes via a private staging directory.
-			if (publication?.kind === "explicit-file") publication = { ...publication, sessionFile: nextSessionFile };
+			if (publication?.kind === "explicit-file") {
+				publication = { ...publication, sessionFile: nextSessionFile };
+				return;
+			}
+			if (publication?.kind === "explicit-adapter") {
+				const previousSessionFile = publication.sessionFile;
+				if (
+					!(input.storage instanceof FileSessionStorage) ||
+					!input.storage.retargetStagedWriterDestinationSync(previousSessionFile, nextSessionFile)
+				) {
+					throw new Error("fork_transcript_cleanup_not_retargetable");
+				}
+				publication = { ...publication, sessionFile: nextSessionFile };
+			}
 		},
 		current: () => publication,
 	};
@@ -29705,6 +29718,10 @@ export class SessionManager {
 					if (!capturedStaging.ok || !capturedStaging.snapshot)
 						throw new Error(capturedStaging.code ?? "fork_staging_snapshot_failed");
 					privateStagingSnapshot = capturedStaging.snapshot;
+					// Bind cleanup to the final path before publishing the directory, so a
+					// post-publication failure cannot leave adapter cleanup aimed at the
+					// now-absent staging path.
+					recorder.retarget(finalSessionFile);
 					fsyncManagedArtifactTree(privateStagingDir);
 					onPublicationStarted?.();
 					const outcome = classifyNativePublishOutcome(
@@ -29724,7 +29741,6 @@ export class SessionManager {
 						throw failure;
 					}
 					privateStagingPublished = true;
-					recorder.retarget(finalSessionFile);
 					const terminal = nativeSessionManager().snapshotDirectoryTree(dir);
 					if (
 						!terminal.ok ||

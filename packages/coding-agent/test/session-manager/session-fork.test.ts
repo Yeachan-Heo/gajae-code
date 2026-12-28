@@ -128,6 +128,23 @@ class HidingPublicationIdentityStorage extends FileSessionStorage {
 	}
 }
 
+class IdentityLessExactCleanupStorage extends FileSessionStorage {
+	override openStagedWriter(filePath: string, options?: SessionStorageWriterOpenOptions): StagedStreamingWriter {
+		const writer = super.openStagedWriter(filePath, options);
+		return {
+			writeLine: bytes => writer.writeLine(bytes),
+			seekToLine: ordinal => writer.seekToLine(ordinal),
+			patchLine: (ordinal, bytes) => writer.patchLine(ordinal, bytes),
+			flush: () => writer.flush(),
+			fsync: () => writer.fsync(),
+			closeSync: () => writer.closeSync(),
+			publishNoReplace: () => writer.publishNoReplace(),
+			unlinkPublishedExactSync: (expectedSha256: string) =>
+				writer.unlinkPublishedExactSync?.(expectedSha256) ?? false,
+		};
+	}
+}
+
 function createIdentityLessFileAdapter(options: { conditionalCleanup: boolean; rangeRead?: boolean }): SessionStorage {
 	const fileStorage = new FileSessionStorage();
 	return new Proxy(fileStorage, {
@@ -556,6 +573,63 @@ describe("SessionManager fork transcript post-publication failures", () => {
 			const { session, sourceFile } = await createSourceSession(root, root);
 			await session.close();
 			const captured = SessionManager.captureTranscriptStrict(sourceFile);
+			if (captured.kind !== "captured") throw new Error(`Expected captured transcript: ${captured.reason}`);
+			let revalidateCalls = 0;
+			let publishedTarget: string | undefined;
+			let replacementBytes: Buffer | undefined;
+			const snapshot: TranscriptSnapshotHandle = new Proxy(captured.snapshot, {
+				get(target, property) {
+					if (property === "revalidate") {
+						return () => {
+							revalidateCalls += 1;
+							if (revalidateCalls === 4) {
+								const names = transcriptJsonlNames(destinationDir);
+								if (names.length !== 1) throw new Error("Expected published fork transcript");
+								publishedTarget = path.join(destinationDir, names[0]!);
+								if (replacement) replacementBytes = replaceFileWithSameBytes(publishedTarget);
+								return { kind: "error", reason: "identity-mismatch" };
+							}
+							return target.revalidate();
+						};
+					}
+					const value = Reflect.get(target, property, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+			try {
+				if (replacement) {
+					let error: unknown;
+					try {
+						await SessionManager.forkFromCaptured(snapshot, root, destinationDir);
+					} catch (caught) {
+						error = caught;
+					}
+					expect(error).toBeInstanceOf(Error);
+					expect((error as Error).message).toContain("Failed to clean up fork destination");
+					if (!publishedTarget) throw new Error("Expected published fork transcript");
+					expect(fs.existsSync(publishedTarget)).toBe(true);
+					expect(fs.readFileSync(publishedTarget, "utf8")).toBe(replacementBytes!.toString("utf8"));
+				} else {
+					const result = await SessionManager.forkFromCaptured(snapshot, root, destinationDir);
+					expect(result).toEqual({ kind: "error", reason: "identity-mismatch" });
+					expect(transcriptJsonlNames(destinationDir)).toEqual([]);
+				}
+				expect(fs.existsSync(sourceFile)).toBe(true);
+			} finally {
+				captured.snapshot.close();
+			}
+		});
+	}
+
+	for (const replacement of [false, true]) {
+		it(`forkFromCaptured new directory with an identity-less adapter ${replacement ? "preserves a same-byte replacement" : "removes the transcript"} after final source revalidation fails`, async () => {
+			using tempDir = TempDir.createSync(`@gjc-fork-newdir-adapter-${replacement ? "replaced" : "removed"}-`);
+			const root = fs.realpathSync(tempDir.path());
+			const destinationDir = path.join(root, "new-fork-dir");
+			const storage = new IdentityLessExactCleanupStorage();
+			const { session, sourceFile } = await createSourceSession(root, root, { storage });
+			await session.close();
+			const captured = SessionManager.captureTranscriptStrict(sourceFile, storage);
 			if (captured.kind !== "captured") throw new Error(`Expected captured transcript: ${captured.reason}`);
 			let revalidateCalls = 0;
 			let publishedTarget: string | undefined;

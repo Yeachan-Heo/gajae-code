@@ -2357,6 +2357,13 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 		this.#published = true;
 	}
 
+	retargetPublishedDestinationSync(previousDestinationPath: string, nextDestinationPath: string): boolean {
+		if (this.#destinationPath !== previousDestinationPath) return false;
+		if (!this.#published && !this.#confirmedPublicationIdentity) return false;
+		this.#destinationPath = nextDestinationPath;
+		return true;
+	}
+
 	unlinkPublishedExactSync(expectedSha256: string): boolean {
 		const identity = this.#publishedIdentity ?? this.#confirmedPublicationIdentity;
 		if (!identity || identity.sha256 !== expectedSha256) return false;
@@ -2740,6 +2747,8 @@ function reclaimStaleSessionStorageLockSync(lockPath: string): boolean {
 }
 
 export class FileSessionStorage extends FileSessionReader implements SessionStorage {
+	#stagedWriters = new Set<WeakRef<FileStagedStreamingWriter>>();
+
 	acquireExclusiveLockSync(
 		lockPath: string,
 		options?: { securityContext?: SessionStorageSecurityContext },
@@ -3102,7 +3111,30 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 	}
 
 	openStagedWriter(path: string, options?: SessionStorageWriterOpenOptions): StagedStreamingWriter {
-		return new FileStagedStreamingWriter(path, options);
+		for (const ref of this.#stagedWriters) {
+			if (ref.deref() === undefined) this.#stagedWriters.delete(ref);
+		}
+		const writer = new FileStagedStreamingWriter(path, options);
+		this.#stagedWriters.add(new WeakRef(writer));
+		return writer;
+	}
+
+	/**
+	 * Rebind staged writers this storage opened when their published directory was
+	 * atomically renamed, so exact destination cleanup follows the final path even
+	 * when an adapter wrapper hides the writer identity getters.
+	 */
+	retargetStagedWriterDestinationSync(previousPath: string, nextPath: string): boolean {
+		let retargeted = false;
+		for (const ref of this.#stagedWriters) {
+			const writer = ref.deref();
+			if (!writer) {
+				this.#stagedWriters.delete(ref);
+				continue;
+			}
+			if (writer.retargetPublishedDestinationSync(previousPath, nextPath)) retargeted = true;
+		}
+		return retargeted;
 	}
 
 	/**
