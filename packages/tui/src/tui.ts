@@ -7124,6 +7124,8 @@ export class TUI extends Container {
 		if (failedAdmission) {
 			this.#viewportAnchorRenderCache = undefined;
 			preview = undefined;
+			transcriptPreviewStart = undefined;
+			transcriptPreviewBacked = true;
 		}
 		const liveTailPresent = unsettledLiveTailStart !== null || failedAdmission;
 		this.#latestHasLiveTail = liveTailPresent;
@@ -7523,7 +7525,7 @@ export class TUI extends Container {
 					this.#nativeScrollbackViewportTop = this.#liveTailBaselineViewportTop;
 				}
 			}
-			this.#livePreviewStart = preview?.start;
+			this.#livePreviewStart = preview?.start ?? transcriptPreviewStart;
 			this.#liveLaneWidth = laneWidth;
 			this.#liveLaneOffset = laneOffset;
 			this.#liveLanePadding = lanePadding;
