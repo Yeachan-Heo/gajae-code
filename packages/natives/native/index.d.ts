@@ -1508,6 +1508,18 @@ export declare function exactUnlinkDirectDetached(path: string, identity: Native
 export declare function exactUnlinkOpenFile(path: string, callerFd: number, quarantineName: string): NativeExactUnlinkResult
 
 /**
+ * Quarantine and scrub one regular, single-link payload in its original parent,
+ * preserving the original inode as durable zero-byte proof.
+ *
+ * This never uses the exchange placeholder protocol. The caller must bind the
+ * parent, link count, byte hash and ctime; aliases, missing parent evidence,
+ * unbound metadata or filesystems without no-replace rename fail closed. When
+ * `path` already names the quarantine entry (same basename), an interrupted
+ * detach is scrubbed in place.
+ */
+export declare function exactUnlinkRetained(path: string, identity: NativeExactFileIdentity): NativeExactUnlinkResult
+
+/**
  * Execute a brush shell command.
  *
  * Creates a fresh session for each call. The `on_chunk` callback receives
