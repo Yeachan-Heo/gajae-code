@@ -3029,10 +3029,25 @@ function findCredentialContainerEnd(
 		}
 		return found;
 	};
+	let aggressiveLineStart = -1;
+	let aggressiveLineEnd = -1;
+	const aggressiveLineLastClosing = new Map<string, number>();
 	const apostropheOpensAggressiveFoldedValue = (index: number, closingChar: string): boolean => {
-		const lineEnd = text.indexOf("\n", index);
-		const currentEnd = lineEnd < 0 || lineEnd > limit ? limit : lineEnd;
-		if (text.slice(index, currentEnd).includes(closingChar)) return true;
+		if (index > aggressiveLineEnd) {
+			const lineStart = aggressiveLineStart < 0 ? text.lastIndexOf("\n", index - 1) + 1 : aggressiveLineEnd + 1;
+			const lineEnd = text.indexOf("\n", index);
+			aggressiveLineStart = lineStart;
+			aggressiveLineEnd = lineEnd < 0 || lineEnd > limit ? limit : lineEnd;
+			aggressiveLineLastClosing.clear();
+		}
+		const currentEnd = aggressiveLineEnd;
+		let lastClosing = aggressiveLineLastClosing.get(closingChar);
+		if (lastClosing === undefined) {
+			lastClosing = text.lastIndexOf(closingChar, currentEnd - 1);
+			if (lastClosing < aggressiveLineStart) lastClosing = -1;
+			aggressiveLineLastClosing.set(closingChar, lastClosing);
+		}
+		if (lastClosing >= index) return true;
 		let starts = closerCache.get(closingChar);
 		if (starts === undefined) {
 			starts = standaloneCloserLineStarts(text, closingChar, text.length);
@@ -3173,7 +3188,9 @@ function findCredentialContainerEnd(
 						// A word-internal apostrophe is data unless its pairing closes before the container.
 						allowOpen = ambiguousApostropheOpensQuote(text, index, closeChar, limit, escapedQuoteDelimiter);
 					} else if (opensQuotedValue(text, index, start)) {
-						allowOpen = pairedSingleQuoteBeforeContainerClose(text, index, limit, lastClosingIndexFor(closeChar));
+						allowOpen =
+							!apostropheStartsElisionWord(text, index) ||
+							pairedSingleQuoteBeforeContainerClose(text, index, limit, lastClosingIndexFor(closeChar));
 					}
 				}
 			}
@@ -3192,6 +3209,14 @@ function findCredentialContainerEnd(
 
 function hasLiteralPrefix(text: string, index: number): boolean {
 	return /\b(?:b|r|rb|br|f|fr|rf|u|ur|ru|t|rt|tr|e|n|x)$/i.test(text.slice(Math.max(0, index - 3), index));
+}
+
+/** Whether an apostrophe opens a contraction or decade word rather than a quoted scalar. */
+function apostropheStartsElisionWord(text: string, index: number): boolean {
+	return (
+		/^(?:tis|twas|cause|cos|em|til)\b/i.test(text.slice(index + 1, index + 7)) ||
+		/^\d{2}s\b/i.test(text.slice(index + 1, index + 4))
+	);
 }
 
 // A word-internal apostrophe or possessive before prose is ambiguous. A later

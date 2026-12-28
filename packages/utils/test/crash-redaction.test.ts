@@ -597,6 +597,25 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(performance.now() - startedAt).toBeLessThan(1_000);
 	});
 
+	it("keeps multiline definite quoted values opaque in truncated containers", () => {
+		const input = "password:\n [\n 'first\n ]\nlabel: secretValue'\nError: diagnostic";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("secretValue");
+			expect(output).not.toContain("first");
+		}
+	});
+
+	it("redacts single-line quoted lists without quadratic closer scans", () => {
+		const input = "password:\n [\n " + "'hello', ".repeat(64_000) + "]\nError: diagnostic";
+		const startedAt = performance.now();
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("hello");
+		}
+		expect(performance.now() - startedAt).toBeLessThan(1_000);
+	});
+
 	it("continues the enclosing header after a nested header ends at a diagnostic", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			for (const prefix of ["", "-", "+"]) {
