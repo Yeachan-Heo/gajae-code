@@ -3340,6 +3340,49 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(await h.session.retry()).toBe(false);
 	}, 15000);
 
+	test("a cleanup retry republishes stopped-history after a second stop's fence write fails", async () => {
+		const h = await harness("steer", true, true, { goal: "none" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		await h.drop();
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+
+		const followUp = h.session.prompt("Independent follow-up after the first stop");
+		await h.started.promise;
+		for (let attempt = 0; attempt < 200 && (await readStoppedHistoryState(cwd, sessionId)) !== "resumed"; attempt++) {
+			await Bun.sleep(5);
+		}
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("resumed");
+
+		const historyFence = stoppedHistoryFencePath(cwd, sessionId);
+		const write = stateWriter.writeJsonAtomic;
+		let failSecondHistoryWrite = true;
+		const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (args[0] === historyFence && failSecondHistoryWrite) {
+				failSecondHistoryWrite = false;
+				throw new Error("simulated second stopped-history write failure");
+			}
+			return write(...args);
+		});
+		try {
+			await expect(h.stop()).rejects.toMatchObject({
+				cancelled: true,
+				execution: { turn: "stopped", ownedWork: "stopped" },
+			});
+		} finally {
+			spy.mockRestore();
+		}
+		await followUp.catch(() => {});
+		expect(failSecondHistoryWrite).toBe(false);
+		// The old durable stop's marker was resumed by the follow-up, so the
+		// failed second stop left it resumed until its cleanup retry reasserts
+		// stopped history.
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("resumed");
+		await h.stop();
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+		expect(await h.session.retry()).toBe(false);
+	}, 15000);
+
 	test("human stop publishes recovery markers durably", async () => {
 		const h = await harness("steer", true, true, { goal: "user" });
 		const calls: Array<{ file: string; durable: boolean | undefined }> = [];

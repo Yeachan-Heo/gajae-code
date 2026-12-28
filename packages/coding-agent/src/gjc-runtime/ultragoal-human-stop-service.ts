@@ -171,7 +171,10 @@ export async function cancelUltragoalRun(
 					cleanupFailures.push(error);
 				}
 				try {
-					if ((await readStoppedHistoryState(cwd, sessionId)) === "absent") {
+					// A previous durable stop may have left a `resumed` marker after an
+					// ordinary follow-up; this committed inline stop still needs its own
+					// stopped-history fence on cleanup retry.
+					if ((await readStoppedHistoryState(cwd, sessionId)) !== "stopped") {
 						await writeStoppedHistoryFence(cwd, sessionId);
 					}
 				} catch (error) {
@@ -298,7 +301,10 @@ export async function cancelUltragoalRun(
 			binding?.onExistingCommit?.();
 		}
 		try {
-			if (onCommit || (await readStoppedHistoryState(cwd, sessionId)) === "absent") {
+			// The fence may already be durable from an earlier stop whose history was
+			// resumed by an ordinary follow-up. A cleanup retry for this committed
+			// stop must reassert `stopped`, not skip because the old marker remains.
+			if (onCommit || (await readStoppedHistoryState(cwd, sessionId)) !== "stopped") {
 				await writeStoppedHistoryFence(cwd, sessionId);
 			}
 		} catch (error) {
