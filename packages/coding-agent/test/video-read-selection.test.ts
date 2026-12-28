@@ -143,6 +143,9 @@ describe("video_read selection", () => {
 			"[v]",
 			"-c:v",
 			"mpeg4",
+			// FFmpeg 7 can pass concat's microsecond time base to MPEG-4, which rejects it.
+			"-enc_time_base",
+			"1:5",
 			"-q:v",
 			"2",
 			colorPath,
@@ -162,6 +165,8 @@ describe("video_read selection", () => {
 			"[v]",
 			"-c:v",
 			"mpeg4",
+			"-enc_time_base",
+			"1:5",
 			"-q:v",
 			"2",
 			"-fps_mode",
