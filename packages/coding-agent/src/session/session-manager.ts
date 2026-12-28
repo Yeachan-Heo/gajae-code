@@ -4345,7 +4345,7 @@ type ForkArtifactPublication =
 			readonly snapshot: native.NativeDirectoryTreeSnapshot;
 	  };
 
-/** The writer's receipt for one newly published fork, never a fresh read of its pathname. */
+/** Writer evidence for a captured fork at publication, not permission to delete it. */
 export interface ForkPublication {
 	readonly managed: boolean;
 	readonly file: string;
@@ -21204,7 +21204,25 @@ export class SessionManager {
 			this.#discardForkLocalRoot(reservation.file, reservation.local);
 	}
 
-	/** Capture before releasing the writer; absence never authorizes path-only cleanup. */
+	#recordCapturedFork(publication: ForkTranscriptPublication | undefined, sessionId: string): void {
+		if (
+			!(this.#storage instanceof FileSessionStorage) ||
+			!publication ||
+			(publication.kind !== "managed" && publication.kind !== "explicit-file") ||
+			!publication.publishedIdentity ||
+			publication.sessionFile !== this.#sessionFile ||
+			sessionId !== this.#sessionId
+		)
+			return;
+		this.#forkPublication = {
+			managed: publication.kind === "managed",
+			file: publication.sessionFile,
+			sessionId,
+			identity: { ...publication.publishedIdentity },
+		};
+	}
+
+	/** Original writer evidence only. Later edits and pathname replacements never refresh it. */
 	getForkPublication(): ForkPublication | undefined {
 		const receipt = this.#forkPublication;
 		if (!receipt || receipt.file !== this.#sessionFile || receipt.sessionId !== this.#sessionId) return undefined;
@@ -26687,6 +26705,7 @@ export class SessionManager {
 				}
 			}
 			await this.#initSessionFile(fresh.sessionFile);
+			this.#recordCapturedFork(forkTranscriptRecorder.current(), fresh.sessionId);
 			writeTerminalBreadcrumb(this.cwd, fresh.sessionFile);
 			return { kind: "forked", manager: this };
 		} catch (error) {
@@ -29179,15 +29198,7 @@ export class SessionManager {
 			manager.#flushed = true;
 			manager.#ensuredOnDisk = true;
 			manager.#openCommittedDigest = publishedDigest;
-			const publication = recorder.current();
-			if (publication && publication.kind !== "explicit-storage" && publication.publishedIdentity) {
-				manager.#forkPublication = {
-					managed: publication.kind === "managed",
-					file: publication.sessionFile,
-					sessionId: manager.#sessionId,
-					identity: publication.publishedIdentity,
-				};
-			}
+			manager.#recordCapturedFork(recorder.current(), fresh.sessionId);
 			manager.#managedPersistExpectedIdentity = managedForkTranscript?.identity;
 			if (manager.#effectiveSessionMemoryMode() !== "off" && manager.#sessionFile) {
 				const runtime = manager.#sidecarRuntime;

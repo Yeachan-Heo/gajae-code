@@ -212,6 +212,72 @@ describe("SessionManager fork transcript post-publication failures", () => {
 		vi.restoreAllMocks();
 	});
 
+	for (const managed of [false, true]) {
+		it(`retains the bounded captured writer's identity after same-byte replacement (managed=${managed})`, async () => {
+			using dir = TempDir.createSync("@gjc-bounded-fork-receipt-");
+			const root = dir.path();
+			const destination = managed ? SessionManager.managedDestination(root, root) : root;
+			const { session, sourceFile } = await createSourceSession(root, destination, { compacted: true });
+			await session.close();
+			const capture = SessionManager.captureTranscriptStrict(sourceFile);
+			if (capture.kind !== "captured") throw new Error(capture.reason);
+			try {
+				const result = await SessionManager.forkFromCaptured(
+					capture.snapshot,
+					root,
+					destination,
+					"copy-retain",
+					"enabled",
+				);
+				if (result.kind !== "forked") throw new Error(result.reason);
+				const fork = result.manager;
+				try {
+					const file = fork.getSessionFile();
+					if (!file) throw new Error("Expected fork file");
+					const { dev, ino, mtimeNs, size } = fs.statSync(file, { bigint: true });
+					const bytes = replaceFileWithSameBytes(file);
+					expect(fs.statSync(file, { bigint: true }).ino).not.toBe(ino);
+					expect(fork.getForkPublication()).toMatchObject({
+						file,
+						managed,
+						sessionId: fork.getSessionId(),
+						identity: {
+							dev,
+							ino,
+							mtimeNs,
+							size: Number(size),
+							sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+						},
+					});
+				} finally {
+					await fork.close();
+				}
+			} finally {
+				capture.snapshot.close();
+			}
+		});
+	}
+
+	it("does not infer publication evidence from a readable path when the writer gives none", async () => {
+		using dir = TempDir.createSync("@gjc-unproven-fork-");
+		const root = dir.path();
+		const { session, sourceFile } = await createSourceSession(root, root);
+		await session.close();
+		const capture = SessionManager.captureTranscriptStrict(sourceFile, new HidingPublicationIdentityStorage());
+		if (capture.kind !== "captured") throw new Error(capture.reason);
+		try {
+			const result = await SessionManager.forkFromCaptured(capture.snapshot, root, root);
+			if (result.kind !== "forked") throw new Error(result.reason);
+			try {
+				expect(result.manager.getForkPublication()).toBeUndefined();
+			} finally {
+				await result.manager.close();
+			}
+		} finally {
+			capture.snapshot.close();
+		}
+	});
+
 	for (const operation of ["fork", "forkFromCaptured", "forkFrom", "forkFromCapturedBounded"] as const) {
 		for (const kind of ["explicit", "managed"] as const) {
 			for (const replacement of [false, true]) {

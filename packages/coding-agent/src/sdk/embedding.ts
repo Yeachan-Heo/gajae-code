@@ -859,8 +859,6 @@ export function isEmbeddedWriteUncertain(
 	return session.sessionManager.hasUncertainTranscriptWrite();
 }
 
-export type { ForkPublication };
-
 /** Roll back an unpublished fork only after release and durable catalog rollback. */
 export async function deleteEmbeddedFork(
 	publication: ForkPublication,
