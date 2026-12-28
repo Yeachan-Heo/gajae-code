@@ -302,13 +302,17 @@ describe("GoalModeController", () => {
 	}
 
 	function restoreSessionMock(options: {
-		goal: Goal;
-		onThreadResumed: () => Promise<{ goal: Goal; enabled: boolean }>;
+		goal?: Goal;
+		onThreadResumed?: () => Promise<{ goal: Goal; enabled: boolean }>;
+		createGoal?: () => Promise<GoalModeState>;
+		dropGoal?: () => Promise<Goal | undefined>;
 		isGoalRunCancelled?: (args?: { confirmedOnly?: boolean; goal?: Goal }) => Promise<boolean>;
 		explicitEmptyTools?: boolean;
 		setActiveToolsByName?: () => Promise<void>;
 	}): AgentSession {
-		let state: GoalModeState = { enabled: true, mode: "active", goal: options.goal };
+		let state: GoalModeState | undefined = options.goal
+			? { enabled: true, mode: "active", goal: options.goal }
+			: undefined;
 		return {
 			settings: {
 				get: (key: string) => {
@@ -324,6 +328,8 @@ describe("GoalModeController", () => {
 			getGoalModeState: () => state,
 			goalRuntime: {
 				onThreadResumed: options.onThreadResumed,
+				...(options.createGoal ? { createGoal: options.createGoal } : {}),
+				...(options.dropGoal ? { dropGoal: options.dropGoal } : {}),
 				buildContinuationPromptIfAllowed: async () => "Continue",
 			},
 			isAwaitingJobs: false,
@@ -765,6 +771,42 @@ describe("GoalModeController", () => {
 		expect(controller.enabled).toBe(true);
 		expect(gate.activeMode).toBe("goal");
 		expect(warnings).toEqual([]);
+	});
+
+	test("a failed goal entry does not roll back a successor session's goal after a session switch", async () => {
+		const goalB = restoreGoal("goal-b", "Second");
+		const admissionEntered = Promise.withResolvers<void>();
+		const admissionRelease = Promise.withResolvers<void>();
+		let dropCalls = 0;
+		const sessionA = restoreSessionMock({
+			createGoal: async () => {
+				admissionEntered.resolve();
+				await admissionRelease.promise;
+				throw new Error("Goal creation ownership changed before activation could be committed.");
+			},
+		});
+		const sessionB = restoreSessionMock({
+			goal: goalB,
+			dropGoal: async () => {
+				dropCalls++;
+				return goalB;
+			},
+		});
+		let active = "a";
+		const { controller } = restoreHarness(
+			() => (active === "a" ? sessionA : sessionB),
+			() => active,
+		);
+
+		const entering = controller.enter({ objective: "Ship from session A" });
+		await admissionEntered.promise;
+		active = "b";
+		admissionRelease.resolve();
+
+		await expect(entering).rejects.toThrow("Goal creation ownership changed");
+		expect(dropCalls).toBe(0);
+		expect(sessionB.getGoalModeState()).toMatchObject({ enabled: true, goal: { id: "goal-b", status: "active" } });
+		expect(controller.enabled).toBe(false);
 	});
 
 	test("a restore cannot install its saved goal over a replacement created during the initial cancellation check", async () => {

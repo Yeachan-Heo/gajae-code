@@ -546,6 +546,9 @@ export class GoalModeController {
 	}): Promise<void> {
 		if (this.#enabled) return;
 		if (!this.ctx.modeGate.enter("goal")) return this.ctx.showWarning("Exit plan mode first.");
+		const session = this.ctx.session;
+		const sessionId = this.ctx.sessionManager.getSessionId();
+		const cwd = this.ctx.sessionManager.getCwd();
 		const previousGoalState = this.ctx.session.getGoalModeState();
 		this.#previousTools = this.ctx.session.getActiveToolNames();
 		this.#previousMCPToolNames = this.ctx.session.getActiveMCPToolNames();
@@ -569,6 +572,7 @@ export class GoalModeController {
 				);
 			}
 		} catch (error) {
+			if (!this.#isSameLogicalSession(session, sessionId, cwd)) throw error;
 			const currentGoalState = this.ctx.session.getGoalModeState();
 			const goalWasActivated =
 				currentGoalState?.enabled === true &&
