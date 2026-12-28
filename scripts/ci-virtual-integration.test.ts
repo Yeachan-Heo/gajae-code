@@ -257,15 +257,86 @@ describe("authority base selection pagination", () => {
 		expect(emptyCalls).toEqual([1]);
 	});
 
-	test("handles the filtered Actions search limit as exhausted without requesting past it", async () => {
+	test("pages beyond the 1,000-run filtered search window when needed", async () => {
+		const target = shaFor(5000);
 		const requested: number[] = [];
+		const result = await selectAuthorityBasePaged(async page => {
+			requested.push(page);
+			if (page <= SEARCH_PAGES) return pagePayload(100000 + (page - 1) * PAGE_SIZE, PAGE_SIZE);
+			if (page === SEARCH_PAGES + 1) {
+				return { total_count: 1, workflow_runs: [{ head_sha: target, id: 888, conclusion: "success" }] };
+			}
+			throw new Error(`unexpected page ${page}`);
+		}, new Set([target]));
+		expect(requested).toEqual(Array.from({ length: SEARCH_PAGES + 1 }, (_, i) => i + 1));
+		expect(result).toEqual({ baseSha: target, baseRunId: "888", baseConclusion: "success" });
+	});
+
+	test("finds a reachable green run older than 1,000 successful runs by commit lookup", async () => {
+		const target = shaFor(5000);
+		const requestedPages: number[] = [];
+		const requestedCommits: string[] = [];
+		const result = await selectAuthorityBasePaged(
+			async page => {
+				requestedPages.push(page);
+				if (page > SEARCH_PAGES) throw new Error(`unexpected page ${page}`);
+				return pagePayload(100000 + (page - 1) * PAGE_SIZE, PAGE_SIZE);
+			},
+			new Set([shaFor(4000), target, shaFor(3000)]),
+			{
+				candidateCommits: async () => [shaFor(4000), target, shaFor(3000)],
+				fetchCommitRuns: async headSha => {
+					requestedCommits.push(headSha);
+					if (headSha === target) {
+						return { workflow_runs: [{ head_sha: target, id: 999, conclusion: "success" }] };
+					}
+					return { workflow_runs: [] };
+				},
+			},
+		);
+		expect(requestedPages).toEqual(Array.from({ length: SEARCH_PAGES }, (_, i) => i + 1));
+		// Newest-first candidate order stops once the reachable green commit is found.
+		expect(requestedCommits).toEqual([shaFor(4000), target]);
+		expect(result).toEqual({ baseSha: target, baseRunId: "999", baseConclusion: "success" });
+	});
+
+	test("fails closed when commit-scoped lookup evidence is unavailable or malformed", async () => {
+		const target = shaFor(5000);
+		const fullPages = async (page: number) => pagePayload(100000 + (page - 1) * PAGE_SIZE, PAGE_SIZE);
 		await expect(
-			selectAuthorityBasePaged(async page => {
-				requested.push(page);
-				return pagePayload((page - 1) * PAGE_SIZE, PAGE_SIZE);
-			}, new Set([shaFor(100000)])),
+			selectAuthorityBasePaged(fullPages, new Set([target]), {
+				candidateCommits: async () => [target],
+				fetchCommitRuns: async () => {
+					throw new Error("virtual-integration-invalid: green dev run list unavailable");
+				},
+			}),
+		).rejects.toThrow(/green dev run list unavailable/);
+		await expect(
+			selectAuthorityBasePaged(fullPages, new Set([target]), {
+				candidateCommits: async () => [target],
+				fetchCommitRuns: async () => ({ workflow_runs: "not-an-array" }),
+			}),
+		).rejects.toThrow(/green dev run list malformed/);
+	});
+
+	test("commit-scoped lookup skips non-ancestors and mismatched evidence", async () => {
+		const unrelated = shaFor(5000);
+		const ancestor = shaFor(6000);
+		const requestedCommits: string[] = [];
+		await expect(
+			selectAuthorityBasePaged(
+				async page => pagePayload(100000 + (page - 1) * PAGE_SIZE, PAGE_SIZE),
+				new Set([ancestor]),
+				{
+					candidateCommits: async () => [unrelated, ancestor],
+					fetchCommitRuns: async headSha => {
+						requestedCommits.push(headSha);
+						return { workflow_runs: [{ head_sha: shaFor(7000), id: 10, conclusion: "success" }] };
+					},
+				},
+			),
 		).rejects.toThrow(/no reachable terminal-green/);
-		expect(requested).toEqual(Array.from({ length: SEARCH_PAGES }, (_, i) => i + 1));
+		expect(requestedCommits).toEqual([ancestor]);
 	});
 
 	test("rejects unavailable and malformed run list evidence", async () => {

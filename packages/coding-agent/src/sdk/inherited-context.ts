@@ -1,6 +1,34 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { SdkFrame } from "./host/types";
 
+/**
+ * Tools that can execute arbitrary processes/code or otherwise bypass the
+ * hosted child's row-scoped credential store and filesystem credential
+ * boundary. An ordinary hosted child has no verified sandbox, so these tools
+ * are never inherited.
+ */
+export const INHERITED_CONTEXT_DENIED_TOOLS: ReadonlySet<string> = new Set([
+	"bash",
+	"bisect",
+	"browser",
+	"computer",
+	"debug",
+	"eval",
+	"lsp",
+	"monitor",
+	"python",
+	"recipe",
+	"ssh",
+	"subagent",
+	"subsession",
+	"task",
+]);
+
+/** Remove tools a hosted child must never be authorized to execute. */
+export function filterInheritedContextTools(activeToolNames: readonly string[]): string[] {
+	return activeToolNames.filter(name => !INHERITED_CONTEXT_DENIED_TOOLS.has(name));
+}
+
 /** Credential-free, process-private snapshot; never part of a public spawn receipt. */
 export interface InheritedContext {
 	version: 1;
@@ -9,6 +37,7 @@ export interface InheritedContext {
 	authStore: string;
 	credentialRowId: number;
 	enableMcpAutoload: boolean;
+	requireProjectMcpOptIn?: true;
 	modelId: string;
 	tools: string[];
 	/** Active MCP tool name -> parent-authorized server implementation identity. */
@@ -26,6 +55,16 @@ export interface InheritedContextBinding {
 export interface InheritedLaunchBinding extends InheritedContextBinding {
 	credentialRowId: number;
 	enableMcpAutoload: boolean;
+	requireProjectMcpOptIn?: true;
+}
+
+/** Only pre-discovery authority crosses the launch boundary, never the parent's tool list. */
+export function inheritedLaunchPolicy(context: InheritedContext) {
+	return {
+		credentialRowId: context.credentialRowId,
+		enableMcpAutoload: context.enableMcpAutoload,
+		...(context.requireProjectMcpOptIn ? { requireProjectMcpOptIn: true as const } : {}),
+	};
 }
 
 function isCredentialRowId(value: unknown): value is number {
@@ -34,9 +73,12 @@ function isCredentialRowId(value: unknown): value is number {
 
 export function isInheritedLaunchBinding(value: unknown): value is InheritedLaunchBinding {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-	const { enableMcpAutoload, credentialRowId, ...binding } = value as Record<string, unknown>;
+	const { enableMcpAutoload, requireProjectMcpOptIn, credentialRowId, ...binding } = value as Record<string, unknown>;
 	return (
-		typeof enableMcpAutoload === "boolean" && isCredentialRowId(credentialRowId) && isInheritedContextBinding(binding)
+		typeof enableMcpAutoload === "boolean" &&
+		(requireProjectMcpOptIn === undefined || requireProjectMcpOptIn === true) &&
+		isCredentialRowId(credentialRowId) &&
+		isInheritedContextBinding(binding)
 	);
 }
 
@@ -52,6 +94,7 @@ export function isInheritedContext(value: unknown): value is InheritedContext {
 				"authStore",
 				"credentialRowId",
 				"enableMcpAutoload",
+				"requireProjectMcpOptIn",
 				"modelId",
 				"tools",
 				"mcpTools",
@@ -62,6 +105,7 @@ export function isInheritedContext(value: unknown): value is InheritedContext {
 		item.version === 1 &&
 		item.auth === "persisted" &&
 		typeof item.enableMcpAutoload === "boolean" &&
+		(item.requireProjectMcpOptIn === undefined || item.requireProjectMcpOptIn === true) &&
 		isCredentialRowId(item.credentialRowId) &&
 		typeof item.authStore === "string" &&
 		/^[a-f0-9]{64}$/.test(item.authStore) &&
@@ -125,6 +169,7 @@ function signature(key: string, binding: InheritedContextBinding, context: Inher
 				canonicalMcpToolBindings(context.mcpTools),
 				context.readOnly,
 				context.plan,
+				...(context.requireProjectMcpOptIn ? ["requireProjectMcpOptIn"] : []),
 			]),
 		)
 		.digest("hex");
@@ -186,6 +231,10 @@ export class InheritedContextGate {
 
 	get enableMcpAutoload(): boolean {
 		return this.#binding.enableMcpAutoload;
+	}
+
+	get requireProjectMcpOptIn(): boolean {
+		return this.#binding.requireProjectMcpOptIn === true;
 	}
 
 	get credentialRowId(): number {
@@ -258,6 +307,7 @@ export class InheritedContextGate {
 			frame.context.authStore !== this.#authStore ||
 			frame.context.credentialRowId !== this.credentialRowId ||
 			frame.context.enableMcpAutoload !== this.enableMcpAutoload ||
+			frame.context.requireProjectMcpOptIn !== this.#binding.requireProjectMcpOptIn ||
 			frame.context.modelId !== this.#modelId ||
 			typeof frame.signature !== "string" ||
 			!/^[a-f0-9]{64}$/.test(frame.signature)
@@ -291,12 +341,15 @@ export class InheritedContextGate {
 		if (!this.installed) throw new Error("Inherited context must be installed before accepting a turn.");
 	}
 
-	assertTool(name: string, mcpServerIdentity?: string | null): void {
+	assertTool(name: string, mcpServerIdentity?: string | null, builtinProvenance = false): void {
 		this.assertTurn();
 		const context = this.#context!;
+		if (INHERITED_CONTEXT_DENIED_TOOLS.has(name)) {
+			throw new Error("Tool execution is prohibited by inherited parent restrictions.");
+		}
 		if (
 			!context.tools.includes(name) ||
-			((context.readOnly || context.plan) && !["read", "find", "search"].includes(name))
+			((context.readOnly || context.plan) && (!["read", "find", "search"].includes(name) || !builtinProvenance))
 		)
 			throw new Error("Tool execution is prohibited by inherited parent restrictions.");
 		const expectedMcpIdentity = Object.hasOwn(context.mcpTools, name) ? context.mcpTools[name] : undefined;

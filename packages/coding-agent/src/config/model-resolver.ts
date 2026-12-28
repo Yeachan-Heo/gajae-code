@@ -163,12 +163,20 @@ function getOpenRouterFallbackModelIds(modelId: string): string[] {
 	return orderedCandidates;
 }
 
+const requestedIdAliasSources = new WeakMap<Model<Api>, Model<Api>>();
+
+export function getResolverAliasSource(model: Model<Api>): Model<Api> | undefined {
+	return requestedIdAliasSources.get(model);
+}
+
 function cloneModelWithRequestedId(model: Model<Api>, requestedId: string): Model<Api> {
-	return {
+	const cloned: Model<Api> = {
 		...model,
 		id: requestedId,
 		...(model.name === model.id ? { name: requestedId } : {}),
 	};
+	requestedIdAliasSources.set(cloned, model);
+	return cloned;
 }
 
 const providerModelIndexes = new WeakMap<
