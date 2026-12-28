@@ -225,7 +225,11 @@ import {
 	retainManagedDirectoryAuthority,
 } from "./internal/managed-session-storage";
 import { withManagedSessionTransaction } from "./internal/managed-session-transaction";
-import { classifyNativePublishOutcome, formatNativePublishDiagnostic } from "./internal/native-publish-outcome";
+import {
+	classifyNativePublishOutcome,
+	formatNativePublishDiagnostic,
+	mayCleanCurrentStaging,
+} from "./internal/native-publish-outcome";
 import {
 	attemptSessionClaim,
 	claimRefusal,
@@ -385,6 +389,7 @@ import {
 	createSessionCommitMarkerCheckedSync,
 	FileSessionStorage,
 	MemorySessionStorage,
+	markStagedPublicationFailure,
 	replaceSessionCommitMarkerCheckedSync,
 	SessionStorageExactReplacementCommittedError,
 } from "./session-storage";
@@ -24631,6 +24636,19 @@ export class SessionManager {
 		return children;
 	}
 
+	/** @internal One parent-to-children snapshot map; cold sidecars keep bounded per-parent reads. */
+	getRevisionChildrenMap(): Map<string | null, SessionRevisionNode[]> | undefined {
+		if (this.#coldSidecarActive()) return undefined;
+		const children = new Map<string | null, SessionRevisionNode[]>();
+		for (const entry of this.#byId.values()) {
+			const node = revisionNode(entry);
+			const siblings = children.get(node.parentId);
+			if (siblings) siblings.push(node);
+			else children.set(node.parentId, [node]);
+		}
+		return children;
+	}
+
 	/** Get all direct children of an entry. */
 	getChildren(parentId: string): SessionEntry[] {
 		const cache = new Map<string, string>();
@@ -28321,12 +28339,16 @@ export class SessionManager {
 					);
 					if (!outcome.ok) {
 						if (outcome.code === "quarantine_collision") {
+							const failure = new Error("fork_destination_authority_changed");
+							if (mayCleanCurrentStaging(outcome)) throw markStagedPublicationFailure(failure, "not_published");
 							authorityFailure = { kind: "error", reason: "identity-mismatch" };
-							throw new Error("fork_destination_authority_changed");
+							throw failure;
 						}
 						if (outcome.code === "destination_identity_changed")
 							throw new Error("fork_destination_terminal_identity_changed");
-						throw new Error(outcome.code ?? "fork_destination_publish_failed");
+						const failure = new Error(outcome.code ?? "fork_destination_publish_failed");
+						if (mayCleanCurrentStaging(outcome)) throw markStagedPublicationFailure(failure, "not_published");
+						throw failure;
 					}
 					privateStagingPublished = true;
 					recorder.retarget(finalSessionFile);
