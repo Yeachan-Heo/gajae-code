@@ -2413,4 +2413,13 @@ describe("crash redaction apostrophe credential containers", () => {
 			}
 		}
 	});
+
+	it("does not skip plain-scalar quotes when pairing ambiguous apostrophes", () => {
+		const input = "password: [O'Brien\"]\nError: invalid value \"users']\n    at main (app.ts:2:3)";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).toContain("Error: invalid value");
+			expect(output).toContain("at main (app.ts:2:3)");
+		}
+	});
 });

@@ -809,7 +809,7 @@ function ambiguousApostropheOpensQuote(
 			cursor = escaped.next;
 			continue;
 		}
-		if (character === '"' || character === "`") {
+		if ((character === '"' || character === "`") && opensQuotedValue(text, cursor, index)) {
 			// Once a quote opens at `index`, the container scanner ends it at the next
 			// unescaped apostrophe regardless of double-quoted elements in between. If
 			// that apostrophe sits inside a quoted value, this pairing would disagree

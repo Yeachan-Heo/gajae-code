@@ -289,6 +289,13 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 			expect(output).toContain("at main (app.ts:2:3)");
 		}
 	});
+
+	it("does not skip plain-scalar quotes when pairing ambiguous apostrophes", () => {
+		const input = "password: [O'Brien\"]\nError: invalid value \"users']\n    at main (app.ts:2:3)";
+		const output = sanitized(input);
+		expect(output).toContain("Error: invalid value");
+		expect(output).toContain("at main (app.ts:2:3)");
+	});
 });
 
 describe("fenceCrashText", () => {
