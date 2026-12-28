@@ -52,6 +52,7 @@ import {
 	type ManagedAttemptDecision,
 	type ManagedAttemptOutcome,
 	type MidRunMaintenanceOutcome,
+	markLateToolUpdateEvent,
 	markNonDispatchedToolEvent,
 	type RunCancellationDomain,
 	type RunCancellationDomainBridge,
@@ -15690,6 +15691,7 @@ export class AgentSession {
 					args: event.args,
 					partialResult: event.partialResult,
 				};
+				if (isLateToolUpdateEvent(event)) markLateToolUpdateEvent(extensionEvent);
 				await this.#extensionRunner.emit(extensionEvent, undefined, deliveryScope);
 			} else if (event.type === "tool_execution_end") {
 				const extensionEvent: ToolExecutionEndEvent = {

@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
 	isContinuingMidRunMaintenanceOutcome,
+	isLateToolUpdateEvent,
 	isNonDispatchedToolEvent,
 	type RunSettlementProof,
 	ThinkingLevel,
@@ -7472,6 +7473,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		// lease after claiming the terminal outcome, leaving that claim pending
 		// instead of durably finalizing it.
 		if (isNonDispatchedToolEvent(event)) return;
+		// A detached late update belongs to its launching run, not the active
+		// prompt on another connection: it must not renew that prompt's lease.
+		if (event.type === "tool_execution_update" && isLateToolUpdateEvent(event)) return;
 		// Tool events do not carry an SDK run token. Prefer the lifecycle-active
 		// runtime for the current session so a retained predecessor cannot make a
 		// live replacement look ambiguous and suppress its lease renewal.
@@ -7543,6 +7547,12 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		const current = lifecycleStateForContext(ctx, "agent_start");
 		const activeInvocation = current?.activeInvocation;
 		if (!current) return;
+		// Content bypasses the lifecycle replay ring and must never interrupt its producer.
+		if (!event || typeof event.type !== "string" || !STREAMED_TURN_EVENT_TYPES.has(event.type)) return;
+		// A detached late tool update belongs to the run that launched it, not the
+		// active prompt on another connection. Check the real event object before
+		// any payload conversion and route it only as an uncorrelated observer copy.
+		const lateToolUpdate = event.type === "tool_execution_update" && isLateToolUpdateEvent(event);
 		const streamConnections = current.runtime.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY]);
 		const batch = activeInvocation
 			? current.openLifecycleBatches.find(candidate =>
@@ -7553,14 +7563,14 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					),
 				)
 			: undefined;
-		const invocations = batch
-			? [...batch.invocations, ...batch.attachedInvocations]
-			: current.lifecycleActive
-				? (current.attachedInvocations ?? [])
-				: [];
+		const invocations = lateToolUpdate
+			? []
+			: batch
+				? [...batch.invocations, ...batch.attachedInvocations]
+				: current.lifecycleActive
+					? (current.attachedInvocations ?? [])
+					: [];
 		if (invocations.length === 0 && streamConnections.length === 0) return;
-		// Content bypasses the lifecycle replay ring and must never interrupt its producer.
-		if (!event || typeof event.type !== "string" || !STREAMED_TURN_EVENT_TYPES.has(event.type)) return;
 		if (
 			(event.type === "message_start" || event.type === "message_end") &&
 			event.message.role === "custom" &&
@@ -7587,7 +7597,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		// publishes the correlated start frame, while this subscription is
 		// synchronous. Hold content until that start is on the wire so no consumer
 		// sees turn content before the turn it belongs to.
-		if (batch && !batch.startPublished) {
+		if (!lateToolUpdate && batch && !batch.startPublished) {
 			batch.heldContent.push({ event: event as AgentSessionEvent, recipients: invocations });
 			if (batch.heldContent.length > MAX_HELD_CONTENT_EVENTS) {
 				if (!batch.heldContentDropped) {

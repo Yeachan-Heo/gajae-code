@@ -546,10 +546,15 @@ export type AgentQueueSnapshot = {
 export type SteerAdmission = { admitted: true; runId: number } | { admitted: false; reason: "idle" | "aborting" };
 
 type ToolUpdateEvent = Extract<AgentEvent, { type: "tool_execution_update" }>;
-const lateToolUpdates = new WeakSet<ToolUpdateEvent>();
+const lateToolUpdates = new WeakSet<object>();
+
+/** Preserve late-update ownership on a projected extension event. */
+export function markLateToolUpdateEvent(event: object): void {
+	lateToolUpdates.add(event);
+}
 
 /** Late progress belongs to the launching run, not any currently active prompt. */
-export function isLateToolUpdateEvent(event: ToolUpdateEvent): boolean {
+export function isLateToolUpdateEvent(event: object): boolean {
 	return lateToolUpdates.has(event);
 }
 
@@ -2517,7 +2522,7 @@ export class Agent {
 			holdAwaitedJobs: signal => this.#holdAwaitedJobs?.(signal) ?? Promise.resolve(undefined),
 			onLateToolUpdate: event => {
 				if (this.#sessionEventGeneration !== lateToolUpdateGeneration) return;
-				lateToolUpdates.add(event);
+				markLateToolUpdateEvent(event);
 				if (pendingLateToolUpdates) {
 					pendingLateToolUpdates.push(event);
 					return;
