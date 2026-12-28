@@ -50,6 +50,18 @@ const LAUNCH: MockResponse = {
 		},
 	],
 };
+/** Leave a todo open, so stopping draws a reminder. */
+const OPEN_TODO: MockResponse = {
+	stopReason: "toolUse",
+	content: [
+		{
+			type: "toolCall",
+			id: "open-todo",
+			name: "todo_write",
+			arguments: { ops: [{ op: "init", list: [{ phase: "Work", items: ["unfinished item"] }] }] },
+		},
+	],
+};
 /** Call an ordinary tool with a context just past the maintenance threshold. */
 const PROBE: MockResponse = {
 	stopReason: "toolUse",
@@ -87,7 +99,9 @@ describe("SDK prompt across a mid-run maintenance hand-over", () => {
 		tempDir.removeSync();
 	});
 
-	async function start(options: { outcome?: "pruned" | "compacted"; responses?: MockResponse[] } = {}) {
+	async function start(
+		options: { outcome?: "pruned" | "compacted"; responses?: MockResponse[]; todoReminders?: boolean } = {},
+	) {
 		registerMockApi();
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		const mock = createMockModel({
@@ -127,7 +141,7 @@ describe("SDK prompt across a mid-run maintenance hand-over", () => {
 				"compaction.thresholdTokens": THRESHOLD,
 				"compaction.keepRecentTokens": 10,
 				"contextPromotion.enabled": false,
-				"todo.reminders": false,
+				"todo.reminders": options.todoReminders ?? false,
 			}),
 			model: mock.model,
 			disableExtensionDiscovery: true,
@@ -154,7 +168,7 @@ describe("SDK prompt across a mid-run maintenance hand-over", () => {
 					}));
 				},
 			],
-			toolNames: ["monitor", "probe"],
+			toolNames: ["monitor", "probe", "todo_write"],
 			skills: [],
 			contextFiles: [],
 			promptTemplates: [],
@@ -301,6 +315,41 @@ describe("SDK prompt across a mid-run maintenance hand-over", () => {
 			await waitFor(() => !h.session.isAwaitingJobs && h.mock.calls.length === 4, "awaited result turn");
 			await h.session.awaitSessionSettlement();
 			expect(h.mock.calls).toHaveLength(4);
+		}, 60_000);
+	}
+
+	for (const maintenanceRuns of [1, 2]) {
+		test(`settles a prompt when a todo reminder follows ${maintenanceRuns} maintenance hand-over(s)`, async () => {
+			const h = await start({
+				outcome: "compacted",
+				// The summary replaces the old turns, so each round needs new ones to compact.
+				responses: [
+					OPEN_TODO,
+					...Array.from({ length: maintenanceRuns }, () => [
+						{ ...PROBE, usage: undefined },
+						{ ...PROBE, usage: undefined },
+						PROBE,
+					]).flat(),
+				],
+				todoReminders: true,
+			});
+			const client = await connect(h.session.sessionManager.getSessionId());
+			const accepted = await client.control("turn.prompt", { text: "independent work" });
+			expect(accepted.ok).toBe(true);
+			const correlation = correlationOf(accepted);
+
+			await waitFor(() => h.events.some(event => event.type === "todo_reminder"), "todo reminder");
+			await waitFor(
+				() => client.frames.some(frame => frame.type === "agent_end" && frame.turnId === correlation.turnId),
+				"prompt terminal",
+			);
+			await h.session.awaitSessionSettlement();
+
+			expect(h.checkpoints).toEqual(Array.from({ length: maintenanceRuns }, () => "compacted"));
+			expect(h.probeCalls()).toBe(maintenanceRuns * 3);
+			expect((await client.query("turn.prompt_status", correlation)).result).toMatchObject({
+				status: "terminal_ok",
+			});
 		}, 60_000);
 	}
 
