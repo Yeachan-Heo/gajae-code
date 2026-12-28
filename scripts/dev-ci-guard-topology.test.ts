@@ -1308,7 +1308,10 @@ describe("dev-ci Telegram generation on coalesced pushes", () => {
 		const served = path.join(root, "served.git");
 		await $`git clone -q --bare ${root} ${served}`.quiet();
 		await $`git -C ${served} config uploadpack.allowAnySHA1InWant true`.quiet();
-		await git("remote", "add", "guard-base", served);
+		const client = path.join(root, "shallow");
+		await $`git clone -q --no-local --depth=1 --no-tags --origin guard-base ${served} ${client}`.quiet();
+		await $`git -C ${client} fetch -q --depth=1 --no-tags guard-base ${green}`.quiet();
+		expect((await $`git -C ${client} cat-file -e ${previous}`.quiet().nothrow()).exitCode).not.toBe(0);
 
 		const bun = path.join(root, "bun");
 		await Bun.write(
@@ -1327,10 +1330,10 @@ head=$(git show "$GITHUB_HEAD_SHA:generation")
 		);
 		await fs.chmod(bun, 0o755);
 		const check = async (script: string, expectedBase: string, authorityStatus = 0) => {
-			const calls = path.join(root, "calls");
+			const calls = path.join(client, "calls");
 			await Bun.write(calls, "");
 			const result = await $`bash -e -c ${script}`
-				.cwd(root)
+				.cwd(client)
 				.env({
 					...process.env,
 					PATH: `${root}:${process.env.PATH}`,

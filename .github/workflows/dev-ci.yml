@@ -646,9 +646,9 @@ jobs:
           git remote add guard-base "https://github.com/${BASE_REPOSITORY}.git"
           # PR and dispatch authority compares the live head ref tip exactly to the
           # event head, so depth one is sufficient. A push may prove its immutable
-          # event head is an ancestor of a live ref that advanced; fetching that ref
-          # from this shallow checkout keeps the event-head boundary and transfers
-          # only the descendant delta, never unrelated branch/tag history.
+          # event head is an ancestor of a live ref that advanced. Fetch that
+          # branch without a depth cap so merged side histories cannot truncate
+          # the proof. Do not mirror unrelated refs or tags.
           case "${GUARD_EVENT_NAME}" in
             pull_request|workflow_dispatch)
               git fetch --no-tags --depth=1 guard-head "refs/heads/${HEAD_REF}:refs/remotes/guard-head/${HEAD_REF}"
