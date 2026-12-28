@@ -4,7 +4,7 @@ import type { ArtifactGrepRequest } from "./artifact-grep-worker";
 
 /** Run the synchronous regex engine off the tool event loop, once per captured target. */
 export async function grepArtifactContent(
-	content: string,
+	content: Uint8Array,
 	options: GrepOptions,
 	signal: AbortSignal,
 ): Promise<GrepResult> {

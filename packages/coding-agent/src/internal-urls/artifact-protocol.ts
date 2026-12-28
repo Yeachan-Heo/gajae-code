@@ -67,20 +67,20 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 		if (!foundPath || (!captured && !explicit)) throw new Error(`artifact://${id} not found`);
 		const size = captured?.size ?? explicit!.size;
 		assertAuthority();
-		const readRange = (start: number, endExclusive: number) => {
+		const readBytes = (start: number, endExclusive: number) => {
 			assertAuthority();
 			const content = captured
-				? captured.readRange({ start, endExclusive })
-				: new TextDecoder().decode(explicit!.readRange(start, endExclusive - start));
+				? captured.readBytes({ start, endExclusive })
+				: explicit!.readRange(start, endExclusive - start);
 			assertAuthority();
 			return content;
 		};
 		return {
 			sourcePath: foundPath,
 			size,
-			readRange,
+			readBytes,
 			validate() {
-				readRange(0, 0);
+				readBytes(0, 0);
 			},
 			close() {
 				explicit?.close();
@@ -105,7 +105,7 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 		const truncated = range === null && size > MAX_ARTIFACT_READ_BYTES;
 		const endExclusive = truncated ? MAX_ARTIFACT_READ_BYTES : Math.min(size, end);
 		start = Math.min(start, size);
-		let content = artifact.readRange(start, endExclusive);
+		let content = new TextDecoder().decode(artifact.readBytes(start, endExclusive));
 		if (context?.bindArtifactDelivery) context.bindArtifactDelivery(artifact.validate);
 		else artifact.close();
 		if (truncated)

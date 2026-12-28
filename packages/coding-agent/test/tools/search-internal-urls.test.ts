@@ -259,6 +259,85 @@ describe("SearchTool internal URL resolution", () => {
 		expect(calls.map(call => call.glob)).toEqual(["*.txt"]);
 	});
 
+	it("deduplicates artifact, directory, and overlapping glob matches on disk", async () => {
+		await Bun.write(path.join(artifactsDir, "5.bash.log"), "alpha needle five\nbeta needle five\n");
+		await Bun.write(path.join(artifactsDir, "6.bash.log"), "gamma needle six\n");
+
+		const tool = new SearchTool(createSession());
+		const result = await tool.execute("test-call", {
+			pattern: "needle",
+			paths: ["artifact://5", "artifacts", "artifacts/*.log"],
+		});
+		const details = result.details as
+			| { files?: string[]; matchCount?: number; fileMatches?: Array<{ path: string; count: number }> }
+			| undefined;
+		const text = getResultText(result);
+
+		expect(details?.files?.map(file => path.basename(file)).sort()).toEqual(["5.bash.log", "6.bash.log"]);
+		expect(details?.matchCount).toBe(3);
+		const fileMatches = details?.fileMatches ?? [];
+		expect(fileMatches).toHaveLength(2);
+		expect(fileMatches.map(entry => path.basename(entry.path)).sort()).toEqual(["5.bash.log", "6.bash.log"]);
+		expect(fileMatches.find(entry => entry.path.endsWith("5.bash.log"))?.count).toBe(2);
+		expect(fileMatches.find(entry => entry.path.endsWith("6.bash.log"))?.count).toBe(1);
+		for (const line of ["alpha needle five", "beta needle five", "gamma needle six"]) {
+			expect(text.split(line)).toHaveLength(2);
+		}
+	});
+
+	it("does not accept a disk-only match for a captured target in either input order", async () => {
+		await Bun.write(path.join(artifactsDir, "5.bash.log"), "not in the result\n");
+		for (const paths of [
+			["artifact://5", "artifacts/*.log"],
+			["artifacts/*.log", "artifact://5"],
+		]) {
+			const { grep, calls } = createRecordedGrep(() => ({
+				...grepResultForMix("needle"),
+				matches: [{ path: "5.bash.log", lineNumber: 1, line: "spurious needle" }],
+			}));
+			const result = await new SearchTool(createSession(), { grep }).execute("overlap", {
+				pattern: "needle",
+				paths,
+			});
+			expect(calls).toHaveLength(1);
+			expect(getResultText(result)).toContain("No matches found");
+			expect(getResultText(result)).not.toContain("spurious needle");
+		}
+	});
+
+	it("does not decode a split UTF-8 character at the 4MiB prefix into a replacement character", async () => {
+		const artifactPath = path.join(artifactsDir, "5.bash.log");
+		const prefixBytes = 4 * 1024 * 1024;
+		const lastLine = Buffer.from("boundary needle ", "utf8");
+		const splitChar = Buffer.from("é", "utf8");
+		const filler = Buffer.alloc(prefixBytes - lastLine.length - 2, 32);
+		await Bun.write(
+			artifactPath,
+			Buffer.concat([filler, Buffer.from("\n"), lastLine, splitChar, Buffer.from("\nend needle\n")]),
+		);
+
+		const tool = new SearchTool(createSession());
+		const replacementCharacter = "\uFFFD";
+		const nativeResult = await tool.execute("native", {
+			pattern: replacementCharacter,
+			paths: [artifactPath],
+		});
+		const artifactResult = await tool.execute("artifact", {
+			pattern: replacementCharacter,
+			paths: ["artifact://5"],
+		});
+		const nativeDetails = nativeResult.details as { matchCount?: number } | undefined;
+		const artifactDetails = artifactResult.details as { matchCount?: number } | undefined;
+
+		expect(nativeDetails?.matchCount).toBe(0);
+		expect(artifactDetails?.matchCount).toBe(nativeDetails?.matchCount);
+		expect(getResultText(artifactResult)).not.toContain(replacementCharacter);
+		expect(getResultText(artifactResult)).toBe(getResultText(nativeResult));
+		await Bun.write(artifactPath, `real ${replacementCharacter} match`);
+		const actual = await tool.execute("actual", { pattern: replacementCharacter, paths: ["artifact://5"] });
+		expect(getResultText(actual)).toContain(`real ${replacementCharacter} match`);
+	});
+
 	it("searches verified artifact content directly without file grep", async () => {
 		await Bun.write(path.join(artifactsDir, "5.bash.log"), "alpha line\nverified needle line\nomega line\n");
 		const manager = new ArtifactManager(artifactsDir);

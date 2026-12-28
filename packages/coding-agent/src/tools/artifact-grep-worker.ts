@@ -2,7 +2,7 @@ import * as threads from "node:worker_threads";
 import { type SearchOptions, search } from "@gajae-code/natives";
 
 export interface ArtifactGrepRequest {
-	content: string;
+	content: Uint8Array;
 	options: SearchOptions;
 }
 

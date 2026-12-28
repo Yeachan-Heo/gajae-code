@@ -56,7 +56,7 @@ import { toolResult } from "./tool-result";
 const ARTIFACT_GREP_BYTES = 4 * 1024 * 1024;
 
 interface CapturedSearchArtifact {
-	read(): string;
+	read(): Uint8Array;
 	validate(): void;
 }
 
@@ -403,7 +403,7 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 							artifacts.set(file, {
 								read() {
 									authority.validate(file);
-									return artifact.readRange(0, Math.min(ARTIFACT_GREP_BYTES, artifact.size));
+									return artifact.readBytes(0, Math.min(ARTIFACT_GREP_BYTES, artifact.size));
 								},
 								validate() {
 									authority.validate(file);
@@ -473,6 +473,9 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 									glob: undefined as string | undefined,
 								}))
 							: (multiTargets ?? []);
+						// A disk glob can overlap the captured file or another glob. Keep one
+						// source per file, even if the captured source has no matches.
+						const owners = artifacts.size ? new Map<string, (typeof targets)[number]>() : undefined;
 						for (const target of targets) {
 							throwIfSearchCancelled();
 							// Calculate remaining timeout for this target and create a fresh signal
@@ -519,13 +522,19 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 							filesSearched += targetResult.filesSearched;
 							for (const match of targetResult.matches) {
 								const absolute = path.resolve(target.basePath, match.path);
+								if (owners) {
+									if (artifacts.has(absolute) && target.basePath !== absolute) continue;
+									const owner = owners.get(absolute);
+									if (owner && owner !== target) continue;
+									owners.set(absolute, target);
+								}
 								const rebased = path.relative(searchPath, absolute).replace(/\\/g, "/");
 								matches.push({ ...match, path: rebased });
 							}
 						}
 						result = {
 							matches,
-							totalMatches: exactFilePaths ? matches.length : totalMatches,
+							totalMatches: exactFilePaths || owners ? matches.length : totalMatches,
 							filesWithMatches: new Set(matches.map(match => match.path)).size,
 							filesSearched: exactFilePaths ? exactFilePaths.length : filesSearched,
 							limitReached,
