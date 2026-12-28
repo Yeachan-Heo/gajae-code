@@ -5084,7 +5084,21 @@ function rebindRetiredTargetWindowsIdentity(scope: ManagedScope, target: Retired
 		observedDev = directoryIdentity.dev;
 	}
 	if (observedDev === target.identity.dev) return target;
-	return { ...target, identity: { ...target.identity, dev: observedDev } };
+	const platform = managedScopePlatform(scope);
+	const rebound: RetiredTarget = { ...target, identity: { ...target.identity, dev: observedDev } };
+	const expectedArtifactsIdentity =
+		target.expectedArtifactsIdentity === undefined
+			? undefined
+			: {
+					...target.expectedArtifactsIdentity,
+					dev: reconcilePersistedTargetDevice(target.expectedArtifactsIdentity.dev, rebound),
+				};
+	const expectedArtifactsTree = reconcileArtifactTreeTargetDevices(target.expectedArtifactsTree, rebound, platform);
+	return {
+		...rebound,
+		...(expectedArtifactsIdentity === undefined ? {} : { expectedArtifactsIdentity }),
+		...(expectedArtifactsTree === undefined ? {} : { expectedArtifactsTree }),
+	};
 }
 
 type CleanupArtifactsRemovedEvidence = { retainedArtifactsRootPath?: string };
@@ -5130,7 +5144,11 @@ function cleanupArtifactsRemovedRecordMatches(
 	)
 		return false;
 	if (target.expectedArtifactsIdentity && record.retainedArtifactsRoot !== undefined) {
-		const proof = retainedArtifactsRootProof(record);
+		const proof = reconcileRetainedArtifactsRootProof(
+			retainedArtifactsRootProof(record),
+			target,
+			managedScopePlatform(scope),
+		);
 		if (
 			!proof ||
 			proof.identity.dev !== target.expectedArtifactsIdentity.dev ||

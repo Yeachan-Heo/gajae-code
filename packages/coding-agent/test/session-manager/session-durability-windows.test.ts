@@ -34,6 +34,7 @@ import {
 import {
 	artifactTreeReplayCompatible,
 	canonicalBindingOpenFlags,
+	captureTranscriptArtifactApproval,
 	deleteManagedSessionCandidate,
 	detachArtifactRootForMigration,
 	fsyncCanonicalBinding,
@@ -522,6 +523,145 @@ describe("managed session Windows durability", () => {
 			unlink.mockRestore();
 			removeTree.mockRestore();
 		}
+	});
+
+	it("rebinds verified artifact authorization across a Windows serial transition before replay", async () => {
+		const { cwd, sessionsRoot, scope } = await fixture();
+		const legacy = legacyDirectory(sessionsRoot, cwd);
+		const source = path.join(legacy, "verified-serial-rebind.jsonl");
+		const artifacts = source.slice(0, -6);
+		await fs.mkdir(legacy, { recursive: true });
+		await fs.mkdir(artifacts, { recursive: true });
+		await Bun.write(path.join(artifacts, "payload.txt"), "payload");
+		await Bun.write(source, transcript("verified-serial-rebind", cwd));
+		const listed = listManagedCandidates(scope);
+		if (listed.kind !== "complete" || !listed.owned[0]) throw new Error("Missing legacy candidate");
+		const bound = bindManagedCandidateDigest(listed.owned[0]);
+		if (!bound) throw new Error("Missing bound legacy candidate");
+		const originalDev = syncFs.lstatSync(path.dirname(source), { bigint: true }).dev;
+		const persistedDev = originalDev === 7n ? 8n : 7n;
+		const volume = "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}";
+		const rawLstat = syncFs.lstatSync.bind(syncFs);
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionStorageTestHooks.forcePathBacked = true;
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = rawLstat(pathname, { bigint: true }) as syncFs.BigIntStats;
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: `${volume}\\sessions`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		expect(prepareManagedSessionScopeForWriteSync(scope).kind).toBe("resolved");
+		const expectedArtifacts = captureTranscriptArtifactApproval(source);
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+			if (event.flow === "direct" && event.stage === "artifact-finalization") throw new Error("test_crash");
+		};
+		try {
+			await expect(
+				deleteManagedSessionCandidate(scope, bound, {
+					path: bound.path,
+					sessionId: bound.sessionId,
+					identity: { ...bound.identity, artifacts: expectedArtifacts },
+				}),
+			).resolves.toMatchObject({ kind: "error", message: "test_crash" });
+		} finally {
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+		}
+		const tombstones = path.join(managedInternalDirectory(scope), MANAGED_TOMBSTONES_DIRECTORY);
+		const tombstoneName = (await fs.readdir(tombstones)).find(
+			name => name.endsWith(".json") && !name.includes(".cleanup-"),
+		);
+		if (!tombstoneName) throw new Error("Missing tombstone");
+		const tombstonePath = path.join(tombstones, tombstoneName);
+		const tombstone = JSON.parse(await Bun.file(tombstonePath).text()) as {
+			targets: Array<{
+				path: string;
+				sessionId: string;
+				cwd: string;
+				provenance: "legacy" | "v2" | "verified-legacy" | "verified-v2";
+				identity: {
+					canonicalPath: string;
+					dev: string;
+					ino: string;
+					nlink: string;
+					size: number;
+					mtimeMs: number;
+					mtimeNs: string;
+					sha256: string;
+					sessionId: string;
+				};
+				expectedArtifactsIdentity?: { dev: string };
+				expectedArtifactsTree?: { rootDev: string; entries: Array<{ dev: string }> };
+			}>;
+		};
+		const firstTarget = tombstone.targets[0];
+		if (!firstTarget?.expectedArtifactsIdentity || !firstTarget.expectedArtifactsTree)
+			throw new Error("Missing verified artifact authorization");
+		const originalTargetDev = firstTarget.identity.dev;
+		firstTarget.identity.dev = persistedDev.toString();
+		firstTarget.expectedArtifactsIdentity.dev = persistedDev.toString();
+		firstTarget.expectedArtifactsTree.rootDev = persistedDev.toString();
+		for (const entry of firstTarget.expectedArtifactsTree.entries) entry.dev = persistedDev.toString();
+		await Bun.write(tombstonePath, `${JSON.stringify(tombstone)}\n`);
+		const receiptNames = (await fs.readdir(tombstones)).filter(name => name.includes(".cleanup-"));
+		const provenance = firstTarget.provenance.replace(/^verified-/, "") as "legacy" | "v2";
+		const operationCandidate = (dev: string) =>
+			({
+				path: firstTarget.path,
+				sessionId: firstTarget.sessionId,
+				cwd: firstTarget.cwd,
+				provenance,
+				identity: {
+					canonicalPath: firstTarget.identity.canonicalPath,
+					sessionId: firstTarget.identity.sessionId,
+					dev: BigInt(dev),
+					ino: BigInt(firstTarget.identity.ino),
+					nlink: BigInt(firstTarget.identity.nlink),
+					size: firstTarget.identity.size,
+					mtimeMs: firstTarget.identity.mtimeMs,
+					mtimeNs: BigInt(firstTarget.identity.mtimeNs),
+					sha256: firstTarget.identity.sha256,
+				},
+			}) as unknown as Parameters<typeof stableOperationName>[0];
+		const operation = stableOperationName(operationCandidate(originalTargetDev));
+		const anchoredOperation = stableOperationName(operationCandidate(persistedDev.toString()));
+		let latestPending:
+			| {
+					attempt: number;
+					plannedArtifactsPath: string;
+					detachedArtifactsPath?: string;
+					target: { identity: { dev: string } };
+					expectedArtifactsIdentity?: { dev: string };
+					expectedArtifactsTree?: { rootDev: string; entries: Array<{ dev: string }> };
+			  }
+			| undefined;
+		for (const name of receiptNames) {
+			const receiptPath = path.join(tombstones, name);
+			const parsed = JSON.parse(await Bun.file(receiptPath).text()) as NonNullable<typeof latestPending>;
+			if (parsed.target?.identity?.dev !== undefined) parsed.target.identity.dev = persistedDev.toString();
+			if (parsed.expectedArtifactsIdentity) parsed.expectedArtifactsIdentity.dev = persistedDev.toString();
+			if (parsed.expectedArtifactsTree) {
+				parsed.expectedArtifactsTree.rootDev = persistedDev.toString();
+				for (const entry of parsed.expectedArtifactsTree.entries) entry.dev = persistedDev.toString();
+			}
+			const anchoredName = name.replace(
+				`${path.basename(tombstoneName, ".json")}.${operation}.`,
+				`${path.basename(tombstoneName, ".json")}.${anchoredOperation}.`,
+			);
+			await Bun.write(path.join(tombstones, anchoredName), `${JSON.stringify(parsed)}\n`);
+			if (anchoredName !== name) await fs.rm(receiptPath);
+			if (anchoredName.includes(".cleanup-pending-") && (!latestPending || parsed.attempt > latestPending.attempt)) {
+				latestPending = parsed;
+			}
+		}
+		if (!latestPending?.detachedArtifactsPath) throw new Error("Missing cleanup-pending receipt");
+		await fs.rename(latestPending.detachedArtifactsPath, latestPending.plannedArtifactsPath);
+		await expect(prepareManagedSessionScopeForWrite(scope)).resolves.toMatchObject({ kind: "resolved" });
+		expect(await fs.stat(source).catch(() => undefined)).toBeUndefined();
+		expect(await fs.stat(latestPending.plannedArtifactsPath).catch(() => undefined)).toBeUndefined();
 	});
 
 	it("lists an unchanged candidate when Windows exposes a signed device id", async () => {
