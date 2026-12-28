@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { RecoveryFsRoot } from "@gajae-code/natives";
 import {
 	ArtifactGroupPublicationError,
 	publishArtifactGroup,
@@ -85,6 +86,62 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact groups
 		for (const [dir] of [...open.mock.calls, ...list.mock.calls]) {
 			expect([parent.dir, binding.root.canonicalPath, binding.payload.canonicalPath]).not.toContain(String(dir));
 		}
+	});
+
+	it.serial("refuses a stale addon before consuming a range or acquiring publication authority", async () => {
+		const { parent, binding, shard } = await setup();
+		const retain = vi.spyOn(ManagedSessionDescendantStore.prototype, "retainExistingSubtree");
+		const prototype = RecoveryFsRoot.prototype;
+		const publish = prototype.publishImmutableArtifact;
+		try {
+			Reflect.set(prototype, "publishImmutableArtifact", undefined);
+			expect(() => publishArtifactGroup(parent, binding, [first])).toThrow(
+				"artifact_anonymous_publication_unavailable",
+			);
+			expect(retain).not.toHaveBeenCalled();
+			expect(fs.existsSync(shard)).toBe(false);
+		} finally {
+			Reflect.set(prototype, "publishImmutableArtifact", publish);
+		}
+		expect(publishArtifactGroup(parent, binding, [first]).start).toBe(0);
+	});
+
+	it.serial("does not fall back to named staging on unsupported mounts", async () => {
+		const { parent, binding, shard } = await setup();
+		const prototype = RecoveryFsRoot.prototype;
+		const create = vi.spyOn(prototype, "createManaged");
+		const publish = vi
+			.spyOn(prototype, "publishImmutableArtifact")
+			.mockReturnValueOnce({ ok: false, code: "atomic_unavailable" });
+		expect(() => publishArtifactGroup(parent, binding, [first])).toThrow("artifact_group_unpublished");
+		expect(publish).toHaveBeenCalledTimes(1);
+		expect(create).not.toHaveBeenCalled();
+		expect(await fsp.readdir(shard)).toEqual([]);
+		expect(publishArtifactGroup(parent, binding, [first]).start).toBe(1);
+	});
+
+	it("never leaves private staging bytes on repeated immutable destination conflicts", async () => {
+		const { parent, binding, shard } = await setup();
+		publishArtifactGroup(parent, binding, [first]);
+		const peer = path.join(shard, ".gjc-publish-unproven");
+		await fsp.writeFile(peer, "keep", { mode: 0o600 });
+		const peerIdentity = await fsp.stat(peer, { bigint: true });
+		const body = { tool: "bash", bytes: Buffer.alloc(256 * 1024, 0x62) };
+		for (let id = 1; id <= 4; id++) {
+			const existing = path.join(shard, `${id}.body`);
+			await fsp.writeFile(existing, "winner", { mode: 0o600 });
+			const original = await fsp.stat(existing, { bigint: true });
+			expect(() => publishArtifactGroup(parent, binding, [body])).toThrow("artifact_group_unpublished");
+			expect((await fsp.stat(existing, { bigint: true })).ino).toBe(original.ino);
+			expect(await Bun.file(existing).text()).toBe("winner");
+			expect(readCommittedArtifact(parent, binding, id)).toBeNull();
+		}
+		expect(publishArtifactGroup(parent, binding, [second]).start).toBe(5);
+		expect((await fsp.readdir(shard)).filter(name => name.startsWith(".gjc-publish-"))).toEqual([
+			path.basename(peer),
+		]);
+		expect((await fsp.stat(peer, { bigint: true })).ino).toBe(peerIdentity.ino);
+		expect(await Bun.file(peer).text()).toBe("keep");
 	});
 
 	it("refuses the same body bytes on a replacement inode and rejects an aliased reference", async () => {
