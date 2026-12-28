@@ -5400,8 +5400,7 @@ export class AgentSession {
 	/** MCP tool names skipped because a non-MCP tool already holds them. */
 	#startupTurnBarrier: Promise<void> | undefined;
 	#startupTurnBarrierPending = false;
-	// Only the discovery already running on the first turn may span a provider switch.
-	#startupCatalog: "initial" | Promise<number | undefined> | "checked" = "initial";
+	#startupCatalogAwaited = false;
 	#pendingPythonMessages: Array<{
 		message: PythonExecutionMessage;
 		onPersisted?: () => void;
@@ -6738,33 +6737,6 @@ export class AgentSession {
 		void this.#startupTurnBarrier?.catch(() => {});
 	}
 
-	// Codex's account-scoped catalog appears only after startup discovery. Adopt
-	// discovered limits before preparing the first turn, never between tool calls.
-	#reconcileStartupCatalog(startupRow: Model | undefined): void {
-		if (this.#startupCatalog === "checked") return;
-		const model = this.model;
-		if (model?.provider !== "openai-codex") {
-			if (this.#startupCatalog === "initial") {
-				this.#startupCatalog = this.#modelRegistry.pendingStartupDiscovery?.(this.credentialSessionId) ?? "checked";
-			}
-			return;
-		}
-		this.#startupCatalog = "checked";
-		if (!startupRow || startupRow === model || !this.#modelRegistry.isCatalogModel?.(model)) return;
-		// A separate configuration publication may have won the lease after discovery settled.
-		const current = this.#modelRegistry.getCurrentModelRow(model.provider, model.id, this.credentialSessionId);
-		if (current !== startupRow) return;
-		// A changed transport, credential policy or capability must still fail the send fence.
-		// Bundled rows explicitly set optional fields to undefined; cached JSON omits them.
-		const discovered = { name: current.name, contextWindow: current.contextWindow, thinking: current.thinking };
-		for (const key of new Set([...Object.keys(model), ...Object.keys(current)]) as Set<keyof Model>) {
-			if (!Object.hasOwn(discovered, key) && !util.isDeepStrictEqual(model[key], current[key])) return;
-		}
-		this.#setAgentModelWithReasoningContext(current);
-		this.#thinkingLevel = resolveThinkingLevelForModel(current, this.#thinkingLevel);
-		this.#syncAgentThinking(this.#thinkingLevel);
-	}
-
 	async #withSessionAdmission<T>(
 		kind: SessionAdmissionKind,
 		body: (lease: SessionAdmissionLease) => Promise<T>,
@@ -6801,33 +6773,23 @@ export class AgentSession {
 			kind === "prompt" && options?.idleDelivery !== true
 				? (options?.startupPromptWaiterRelease ?? this.#reserveStartupPromptWaiter())
 				: undefined;
-		let startupRow: Model | undefined;
 		if (kind === "prompt") {
 			const startupSignal = signal
 				? AbortSignal.any([signal, this.#disposeAbortController.signal])
 				: this.#disposeAbortController.signal;
 			try {
 				await awaitPromptInvocationPreflight(this.#awaitStartupTurnBarrier(startupSignal), startupSignal);
+				// Codex's account-scoped catalog appears only after startup discovery. Let it publish
+				// before the first Codex turn; prompt admission then rebinds the model to the current row.
 				const model = this.model;
 				if (
-					this.#startupCatalog !== "checked" &&
+					!this.#startupCatalogAwaited &&
 					model?.provider === "openai-codex" &&
 					this.#modelRegistry.isCatalogModel?.(model)
 				) {
-					const scope = this.credentialSessionId;
-					const pending = this.#modelRegistry.pendingStartupDiscovery?.(scope);
-					const discovery = this.#startupCatalog === "initial" ? pending : this.#startupCatalog;
-					if (!pending || pending === discovery) {
-						const publication = discovery
-							? await awaitPromptInvocationPreflight(discovery, startupSignal)
-							: undefined;
-						if (
-							!discovery ||
-							(publication !== undefined && publication === this.#modelRegistry.getCatalogGeneration())
-						) {
-							startupRow = this.#modelRegistry.getCurrentModelRow(model.provider, model.id, scope);
-						}
-					}
+					const discovery = this.#modelRegistry.pendingStartupDiscovery?.(this.credentialSessionId);
+					if (discovery) await awaitPromptInvocationPreflight(discovery, startupSignal);
+					this.#startupCatalogAwaited = true;
 				}
 			} catch (error) {
 				// An idle delivery is unrecoverable in exactly two cases: the session is being
@@ -6926,7 +6888,6 @@ export class AgentSession {
 							throw this.#sessionAdmissionBusyError();
 						}
 						this.#assertPromptTransitionOpen();
-						this.#reconcileStartupCatalog(startupRow);
 					}
 					return await body({ release });
 				});

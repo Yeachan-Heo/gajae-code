@@ -104,13 +104,10 @@ describe("Codex startup discovery", () => {
 				if (change === "endpoint" || change === "switch-endpoint")
 					discovered.baseUrl = "https://other.example.test";
 				let row: Model | undefined = model;
-				using _refresh = vi
-					.spyOn(registry, "refresh")
-					.mockImplementation(async (_strategy, _scope, _after, _signal, onPublished) => {
-						await release.promise;
-						row = change === "disabled" ? undefined : discovered;
-						onPublished?.(registry.getCatalogGeneration());
-					});
+				using _refresh = vi.spyOn(registry, "refresh").mockImplementation(async () => {
+					await release.promise;
+					row = change === "disabled" ? undefined : discovered;
+				});
 				const originalLookup = registry.getCurrentModelRow.bind(registry);
 				using _row = vi
 					.spyOn(registry, "getCurrentModelRow")
@@ -167,21 +164,24 @@ describe("Codex startup discovery", () => {
 				});
 				const prompt = session.prompt("Read note.txt.");
 				await Promise.race([joined.promise, prompt]);
-				if (change !== "switch-settled") expect(sent).toHaveLength(0);
+				if (change !== "switch-settled" && change !== "switch-late") {
+					// The first Codex turn must stay blocked while discovery is unpublished.
+					expect(await Promise.race([prompt.then(() => "sent"), Bun.sleep(250).then(() => "waiting")])).toBe(
+						"waiting",
+					);
+					expect(sent).toHaveLength(0);
+				}
 				release.resolve();
-				await prompt;
-				if (change === "limits" || change === "switch" || change === "switch-settled") {
-					expect(session.model).toBe(discovered);
+				if (change === "disabled") {
+					await expect(prompt).rejects.toMatchObject({ code: "model_unavailable" });
+					expect(sent).toHaveLength(0);
+				} else {
+					await prompt;
+					expect(session.model).toBe(row);
+					expect(session.model).not.toBe(model);
 					expect(sent).toHaveLength(2);
 					expect(sent[1]).toContain("startup catalog fixture");
 					expect(session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
-				} else {
-					expect(sent).toHaveLength(0);
-					expect(session.messages.at(-1)).toMatchObject({
-						role: "assistant",
-						errorKind: "local_dispatch_refusal",
-						errorCode: "model_unavailable",
-					});
 				}
 			} finally {
 				release.resolve();
