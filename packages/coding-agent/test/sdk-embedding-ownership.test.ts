@@ -604,6 +604,9 @@ test.each([
 	} finally {
 		await staged.close();
 	}
+	await deleteEmbeddedSession(file, { expectedSessionId: staged.getSessionId() });
+	expect(await exists(file)).toBe(false);
+	expect(await exists(root)).toBe(false);
 });
 
 test("an explicit writer publishes under the cleanup lock and bracketed names are literal", async () => {

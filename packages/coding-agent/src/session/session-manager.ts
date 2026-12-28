@@ -29817,7 +29817,7 @@ export class SessionManager {
 			const storage = new FileSessionStorage();
 			const derived = await storage.captureSessionDerivedArtifacts(sessionPath, bound.identity);
 			const artifacts = derived.artifacts;
-			storage.assertUnstagedArtifacts(artifacts?.tree);
+			storage.assertUnstagedArtifacts(artifacts?.tree, sessionPath);
 			const outcome = await SessionManager.#deleteManagedTranscriptVerified(
 				sessionPath,
 				{

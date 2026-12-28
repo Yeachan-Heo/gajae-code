@@ -4458,10 +4458,26 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		}
 	}
 	/** A staged successor can own artifacts before its final transcript becomes visible. */
-	assertUnstagedArtifacts(tree: NativeDirectoryTreeSnapshot | undefined): void {
-		if (
-			tree?.entries.some(entry => entry.relativePath.toLowerCase().split(/[\\/]/).includes(SESSION_STAGING_DIRNAME))
-		)
+	assertUnstagedArtifacts(tree: NativeDirectoryTreeSnapshot | undefined, publishedTranscript?: string): void {
+		if (!tree) return;
+		let emptyStaging = false;
+		for (const entry of tree.entries) {
+			const parts = entry.relativePath.toLowerCase().split(/[\\/]/);
+			const staging = parts.indexOf(SESSION_STAGING_DIRNAME);
+			if (staging < 0) continue;
+			if (staging !== parts.length - 1 || entry.kind !== "directory" || !publishedTranscript)
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Staged artifact ownership requires explicit cleanup",
+				);
+			emptyStaging = true;
+		}
+		if (!emptyStaging || !publishedTranscript) return;
+		// Artifact publication retires its attempt before the transcript moves.
+		// Until that move the empty parent can still belong to a successor.
+		const stagingDir = path.join(path.dirname(publishedTranscript), SESSION_STAGING_DIRNAME);
+		const stat = fs.lstatSync(stagingDir, { throwIfNoEntry: false });
+		if (stat && (!stat.isDirectory() || fs.readdirSync(stagingDir).length !== 0))
 			throw new SessionDeleteVerificationError("artifacts", "Staged artifact ownership requires explicit cleanup");
 	}
 	#artifactSibling(sessionPath: string): string {
@@ -4562,7 +4578,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			mtimeNs: snapshot.stat.mtimeNs,
 			sha256: digest,
 		});
-		this.assertUnstagedArtifacts(authorization.artifacts?.tree);
+		this.assertUnstagedArtifacts(authorization.artifacts?.tree, sessionPath);
 		const pathLock = acquireTranscriptAppendLockSync(this, sessionPath);
 		if (!pathLock) throw new SessionDeleteVerificationError("artifacts", "Exact deletion lock is unavailable");
 		try {
