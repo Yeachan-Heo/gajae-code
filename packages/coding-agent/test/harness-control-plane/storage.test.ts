@@ -151,6 +151,22 @@ describe("harness storage", () => {
 		expect(syncCalls).toBe(2);
 	});
 
+	it("fails closed when a required directory durability barrier is unsupported", async () => {
+		const id = "h-durable-unsupported";
+		await writeSessionState(root, state(id));
+		const before = await readFile(sessionPaths(root, id).state, "utf8");
+		const descriptor = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+		try {
+			await expect(
+				writeSessionState(root, { ...state(id), lifecycle: "submitted" }, { requireDirectorySync: true }),
+			).rejects.toMatchObject({ name: "StorageError", code: "directory_durability_unsupported" });
+		} finally {
+			if (descriptor) Object.defineProperty(process, "platform", descriptor);
+		}
+		expect(await readFile(sessionPaths(root, id).state, "utf8")).toBe(before);
+	});
+
 	it("returns null for a missing session", async () => {
 		expect(await readSessionState(root, "h-missing")).toBeNull();
 	});

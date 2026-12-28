@@ -223,7 +223,7 @@ function dispatchFenceReason(state: SessionState): string | null {
 	if (state.blockers.includes(PROMPT_FAILED_BLOCKER)) return PROMPT_FAILED_BLOCKER;
 	const pending = state.pendingDispatch;
 	if (!pending) return null;
-	return pending.phase === "intent" ? DISPATCH_UNKNOWN_BLOCKER : PROMPT_TERMINAL_PENDING_REASON;
+	return pending.phase === "acknowledged" ? PROMPT_TERMINAL_PENDING_REASON : DISPATCH_UNKNOWN_BLOCKER;
 }
 
 function ownerFrameCommandId(frame: Record<string, unknown>): string | undefined {
@@ -853,6 +853,18 @@ export class RuntimeOwner {
 		});
 	}
 
+	/**
+	 * A pre-send persistence failure can happen after the intent file was renamed
+	 * but before sendPrompt ran (for example a post-rename directory-sync error).
+	 * Roll the matching intent back; a failed rollback leaves it for the outer
+	 * ambiguous-dispatch fence.
+	 */
+	async #rollbackUnsentDispatchIntent(clientRef: string): Promise<void> {
+		const current = await readSessionState(this.#opts.root, this.#opts.sessionId).catch(() => null);
+		if (current?.pendingDispatch?.clientRef !== clientRef) return;
+		await this.#clearDispatchIntent(clientRef).catch(() => undefined);
+	}
+
 	async #startAmbiguousDispatchReconciliation(clientRef: string): Promise<void> {
 		this.#admissionReconcileActive = true;
 		await this.#markDispatchUnresolved(clientRef).catch(() => undefined);
@@ -961,9 +973,47 @@ export class RuntimeOwner {
 		}
 		if (reconciled.status === "unsupported") return await unresolved("host-unsupported");
 		if (reconciled.status === "unknown") return await unresolved("host-outcome-unknown");
-		if (reconciled.status === "admitted" || reconciled.status === "accepted" || reconciled.status === "in_flight") {
-			this.#admissionReconcileActive = reconciled.status === "admitted";
-			if (reconciled.status !== "admitted") this.#clearAdmissionRetryTimer();
+		if (reconciled.status === "admitted") {
+			// Preflight is still neither accepted nor rejected: keep the pre-ACK
+			// state and dispatch fence, record the host correlation, and keep
+			// reconciling by clientRef until acceptance, refusal, or terminal evidence.
+			this.#admissionReconcileActive = true;
+			let changed = false;
+			await this.#persistPendingDispatch(pending.clientRef, current => {
+				const target = current.pendingDispatch;
+				if (!target) return false;
+				// A stale preflight observation never downgrades a real ACK.
+				if (target.phase === "acknowledged") return false;
+				const needsUpdate =
+					target.phase !== "admitted" ||
+					target.commandId !== reconciled.commandId ||
+					(reconciled.turnId !== undefined && target.turnId !== reconciled.turnId);
+				if (!needsUpdate) return false;
+				target.phase = "admitted";
+				target.commandId = reconciled.commandId;
+				if (reconciled.turnId !== undefined) target.turnId = reconciled.turnId;
+				target.updatedAt = this.#nowIso();
+				current.schemaVersion = SESSION_SCHEMA_VERSION;
+				current.updatedAt = this.#nowIso();
+				changed = true;
+				return true;
+			});
+			this.#scheduleAdmissionReconcile();
+			await this.#drainBufferedTerminalFrames(reconciled.commandId);
+			if (!changed) return null;
+			return {
+				severity: "info",
+				kind: "dispatch_reconciled",
+				evidence: {
+					status: reconciled.status,
+					clientRef: pending.clientRef,
+					commandId: reconciled.commandId,
+				},
+			};
+		}
+		if (reconciled.status === "accepted" || reconciled.status === "in_flight") {
+			this.#admissionReconcileActive = false;
+			this.#clearAdmissionRetryTimer();
 			let changed = false;
 			await this.#persistPendingDispatch(pending.clientRef, current => {
 				const target = current.pendingDispatch;
@@ -1002,7 +1052,6 @@ export class RuntimeOwner {
 				return true;
 			});
 			this.#recoveryFence = undefined;
-			if (reconciled.status === "admitted") this.#scheduleAdmissionReconcile();
 			await this.#drainBufferedTerminalFrames(reconciled.commandId);
 			if (!changed) return null;
 			return {
@@ -1266,7 +1315,9 @@ export class RuntimeOwner {
 						return true;
 					}
 					const matchesPending =
-						pending !== undefined && pending.phase === "acknowledged" && pending.commandId === commandId;
+						pending !== undefined &&
+						(pending.phase === "acknowledged" || pending.phase === "admitted") &&
+						pending.commandId === commandId;
 					if (pending && !matchesPending) return false;
 					const missing = this.#missingCompletion;
 					if (
@@ -1294,10 +1345,13 @@ export class RuntimeOwner {
 						delete state.completionEventId;
 					} else if (!matchesPending && pendingCommand(state) !== commandId) return false;
 					delete state.promptStartPending;
+					delete state.promptDispatchPending;
 					if (matchesPending) {
 						delete state.pendingDispatch;
 						this.#admissionReconcileActive = false;
 						this.#clearAdmissionRetryTimer();
+						if (state.promptCommandId == null) state.promptCommandId = commandId;
+						if (state.promptDigest === undefined && pending) state.promptDigest = pending.promptDigest;
 						state.blockers = removeDispatchBlockers(state.blockers);
 						state.schemaVersion = SESSION_SCHEMA_VERSION;
 					}
@@ -1326,6 +1380,10 @@ export class RuntimeOwner {
 					} else {
 						state.lifecycle = "finalizing";
 						state.completionEventId = eventId;
+						// An exact terminal for a persisted command settles a state that the
+						// legacy ambiguity fence marked unknown despite having its commandId.
+						if (state.promptCommandId === commandId)
+							state.blockers = state.blockers.filter(blocker => blocker !== DISPATCH_UNKNOWN_BLOCKER);
 					}
 					state.updatedAt = this.#nowIso();
 					await this.#framePersistence.writeSessionState(this.#opts.root, state);
@@ -2192,42 +2250,47 @@ export class RuntimeOwner {
 					if (pendingCommand(prior)) throw new Error("prompt-terminal-pending");
 					if (this.#framePumpFailure !== null)
 						throw new Error("frame-persistence-failed", { cause: this.#framePumpFailure });
-					await this.#withLifecycleMutation(async () => {
-						const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
-						if (!state) throw new Error(`session_not_found:${this.#opts.sessionId}`);
-						if (this.#finalizationInProgress) throw new DispatchGateError(FINALIZE_IN_PROGRESS_REASON);
-						if (
-							state.promptDispatchPending ||
-							state.pendingDispatch ||
-							pendingCommand(state) ||
-							state.blockers.includes(FAILED_PROMPT) ||
-							isTerminal(state.lifecycle) ||
-							state.lifecycle === "finalizing"
-						)
-							throw new Error("prompt-dispatch-unavailable");
-						const fence = this.#dispatchFence(state);
-						if (fence) throw new DispatchGateError(fence);
-						const lifecycleGate = submitUnavailableReason(state.lifecycle, true);
-						if (lifecycleGate) throw new DispatchGateError(lifecycleGate);
-						const now = this.#nowIso();
-						delete state.ownerNeverStarted;
-						state.promptDispatchPending = true;
-						state.pendingDispatch = {
-							clientRef,
-							targetSessionId: this.#opts.sessionId,
-							promptDigest,
-							phase: "intent",
-							createdAt: now,
-							updatedAt: now,
-						};
-						state.schemaVersion = SESSION_SCHEMA_VERSION;
-						state.updatedAt = now;
-						await this.#framePersistence.writeSessionState(this.#opts.root, state, {
-							requireDirectorySync: true,
-						});
-						this.#recoveryFence = "prompt-identity-unknown";
-					});
 					dispatchedClientRef = clientRef;
+					try {
+						await this.#withLifecycleMutation(async () => {
+							const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
+							if (!state) throw new Error(`session_not_found:${this.#opts.sessionId}`);
+							if (this.#finalizationInProgress) throw new DispatchGateError(FINALIZE_IN_PROGRESS_REASON);
+							if (
+								state.promptDispatchPending ||
+								state.pendingDispatch ||
+								pendingCommand(state) ||
+								state.blockers.includes(FAILED_PROMPT) ||
+								isTerminal(state.lifecycle) ||
+								state.lifecycle === "finalizing"
+							)
+								throw new Error("prompt-dispatch-unavailable");
+							const fence = this.#dispatchFence(state);
+							if (fence) throw new DispatchGateError(fence);
+							const lifecycleGate = submitUnavailableReason(state.lifecycle, true);
+							if (lifecycleGate) throw new DispatchGateError(lifecycleGate);
+							const now = this.#nowIso();
+							delete state.ownerNeverStarted;
+							state.promptDispatchPending = true;
+							state.pendingDispatch = {
+								clientRef,
+								targetSessionId: this.#opts.sessionId,
+								promptDigest,
+								phase: "intent",
+								createdAt: now,
+								updatedAt: now,
+							};
+							state.schemaVersion = SESSION_SCHEMA_VERSION;
+							state.updatedAt = now;
+							await this.#framePersistence.writeSessionState(this.#opts.root, state, {
+								requireDirectorySync: true,
+							});
+							this.#recoveryFence = "prompt-identity-unknown";
+						});
+					} catch (error) {
+						await this.#rollbackUnsentDispatchIntent(clientRef);
+						throw error;
+					}
 					onIntent?.(clientRef);
 				},
 				onAcknowledged: async ({ clientRef, commandId, turnId, preSubmitCursor }) => {

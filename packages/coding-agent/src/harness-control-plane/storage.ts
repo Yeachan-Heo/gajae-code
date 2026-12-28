@@ -448,17 +448,25 @@ async function appendOwnerOnly(filePath: string, text: string): Promise<void> {
  * Crash-durability policy for harness state publication: POSIX hosts flush the
  * staged file before the atomic rename and then sync the containing directory so
  * the new directory entry survives power loss before the owner hands a prompt to
- * the host. Windows has no directory fsync through Node/Bun; the staged file is
- * still flushed before rename, and session schema v3 recovery fences states that
- * cannot prove a durable pre-send intent. A pre-send intent requires the
- * directory barrier, so a directory that cannot be opened (for example mode 0300)
- * fails before publishing the intent instead of dispatching without durability.
+ * the host. Windows has no directory fsync through Node/Bun; ordinary writes
+ * still flush the staged file before rename, but a pre-send dispatch intent
+ * requires the directory barrier and therefore fails closed on Windows instead
+ * of publishing an intent whose directory entry a crash could lose. The same
+ * required barrier fails when the directory cannot be opened (for example mode
+ * 0300).
  */
 async function openDirectoryForDurability(
 	directory: string,
 	requireDirectorySync: boolean,
 ): Promise<fs.FileHandle | null> {
-	if (process.platform === "win32") return null;
+	if (process.platform === "win32") {
+		if (requireDirectorySync)
+			throw new StorageError(
+				"Harness state directory durability sync is unavailable on Windows.",
+				"directory_durability_unsupported",
+			);
+		return null;
+	}
 	try {
 		return await fs.open(directory, fsSync.constants.O_RDONLY);
 	} catch (error) {

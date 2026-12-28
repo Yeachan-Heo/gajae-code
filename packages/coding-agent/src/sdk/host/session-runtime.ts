@@ -3989,12 +3989,17 @@ function createControlSurface(
 				...(acceptedFields?.() ?? {}),
 			};
 		} catch (caught) {
-			const error = accepted ? caught : markRefusalNotAdmitted(caught);
+			const uncertainQueued = isQueuedSubmissionUncertainError(caught);
+			const error = accepted || uncertainQueued ? caught : markRefusalNotAdmitted(caught);
 			if (!accepted) preflightController.abort();
 			if (!submission) settleAcceptedImageSubmission?.(correlation);
 			releaseAcceptedImage?.(correlation);
 			retireAcceptedQueueCancellation(acceptedQueueCancellations, correlation);
-			if (!accepted) reconciliation.release(kind, retainedClientRef, { cause: error });
+			// An uncertain queued submission may still be delivered: keep its
+			// admission reserved so turn.result continues reporting the same clientRef
+			// until delivery or a terminal outcome resolves it, instead of recording
+			// a definite non-admission that would let the harness retry it.
+			if (!accepted && !uncertainQueued) reconciliation.release(kind, retainedClientRef, { cause: error });
 			throw error;
 		} finally {
 			// Issue #7853: Keep the preflight in the set until the submission completes

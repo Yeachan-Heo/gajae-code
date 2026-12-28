@@ -173,7 +173,8 @@ export interface DispatchIntent {
 	clientRef: string;
 	targetSessionId: string;
 	promptDigest: string;
-	phase: "intent" | "acknowledged";
+	/** `admitted` records a host-generated preflight correlation that is neither accepted nor rejected yet. */
+	phase: "intent" | "admitted" | "acknowledged";
 	commandId?: string;
 	turnId?: string;
 	createdAt: string;

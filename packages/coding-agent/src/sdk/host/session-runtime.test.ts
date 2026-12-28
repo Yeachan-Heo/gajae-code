@@ -47,7 +47,10 @@ import type {
 	ClientBridgePermissionToolCall,
 } from "../../session/client-bridge";
 import { ContextClearDeliveryError } from "../../session/context-clear";
-import { PromptPreflightCancelledError } from "../../session/internal/prompt-ingress-refusal";
+import {
+	PromptPreflightCancelledError,
+	QueuedSubmissionUncertainError,
+} from "../../session/internal/prompt-ingress-refusal";
 import { SessionManager } from "../../session/session-manager";
 import { SessionHeldError } from "../../session/session-owner-holder";
 import {
@@ -16426,6 +16429,76 @@ test("SDK-only host preserves admitted:false on an accepted preflight cancellati
 		).toMatchObject({ code: "busy", admitted: false });
 	} finally {
 		release.resolve();
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SDK-only host keeps an uncertain queued prompt non-admitted for reconciliation", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-queued-uncertain-"));
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: async () => {
+			throw new QueuedSubmissionUncertainError(new Error("post-enqueue refusal"));
+		},
+	} as unknown as ExtensionAPI;
+	const transport = memoryTransport();
+	const store = createReconciliationStore({
+		sessionFile: path.join(cwd, "session.json"),
+		sessionId: transport.sessionId,
+	});
+	createTestRuntimeExtension(api, {
+		agentDir: cwd,
+		createTransport: async () => transport,
+		terminalAbortSeams: {
+			getReconciliationStore: () => store,
+			getTerminalTurnEpoch: () => 7,
+			getActivePromptHandle: () => "unrelated-handle",
+			cancelPendingPreflightForTerminalAbort: () => {},
+			abortPromptAndWaitWithTerminal: async () => ({ status: "settled", terminalScope: {} }),
+		},
+	});
+	const ctx = { ...extensionContext(transport.sessionId, cwd), isIdle: () => true } as unknown as ExtensionContext;
+	const waitFor = async (predicate: () => boolean, label: string): Promise<void> => {
+		const deadline = Date.now() + 15_000;
+		while (!predicate()) {
+			if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+			await Bun.sleep(10);
+		}
+	};
+	let requestId = 0;
+	const request = async (frame: Record<string, unknown>): Promise<ResponseFrame> => {
+		const id = `queued-uncertain-${++requestId}`;
+		transport.feed("client", { ...frame, id } as SdkFrame);
+		await waitFor(() => transport.sent.some(candidate => candidate.id === id), id);
+		return transport.sent.find(candidate => candidate.id === id) as ResponseFrame;
+	};
+	try {
+		await handlers.get("session_start")?.({}, ctx);
+		const promptResponse = await request({
+			type: "control_request",
+			operation: "turn.prompt",
+			input: { text: "queued uncertain prompt", clientRef: "queued-uncertain-ref" },
+		});
+		expect(promptResponse).toMatchObject({
+			ok: false,
+			error: { code: "delivery_uncertain" },
+		});
+		expect((promptResponse as { error?: Record<string, unknown> }).error).not.toHaveProperty("admitted");
+		const result = await request({
+			type: "query_request",
+			query: "turn.result",
+			input: { kind: "prompt", clientRef: "queued-uncertain-ref" },
+		});
+		expect(result).toMatchObject({
+			ok: true,
+			result: { status: "admitted", clientRef: "queued-uncertain-ref" },
+		});
+		expect((result as { result?: Record<string, unknown> }).result).not.toMatchObject({ status: "failed" });
+	} finally {
 		await handlers.get("session_shutdown")?.({}, ctx);
 		await rm(cwd, { recursive: true, force: true });
 	}
