@@ -209,6 +209,71 @@ describe("anchored conversation during normal CLI interaction", () => {
 		}
 	});
 
+	for (const change of ["shorter", "taller", "wrapped", "replaced", "header"] as const) {
+		it(`preserves the body after a ${change} editor handoff and a later reply`, async () => {
+			const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
+			const tui = new TUI(term);
+			tui.setClearOnShrink(false);
+			const chat = new Container();
+			const text = rows("row", 40).map(line => (change === "taller" ? line.padEnd(40, "x") : line));
+			let header = ["welcome", "session", "help"];
+			let editor = change === "wrapped" || change === "replaced" ? "z".repeat(40) : "editor";
+			let busy = change === "shorter";
+			const wrap = (line: string, width: number) => Bun.wrapAnsi(line, width, { hard: true }).split("\n");
+			const footer = {
+				render: (width: number) => [...(busy ? ["working", "cancel"] : []), "status", ...wrap(editor, width)],
+				invalidate() {},
+			};
+			chat.addChild({ render: width => text.flatMap(line => wrap(line, width)), invalidate() {} });
+			tui.addChild({ render: () => header, invalidate() {} });
+			tui.addChild(chat);
+			tui.addChild(footer);
+			tui.setViewportAnchorComponent(chat);
+			tui.setBottomPinnedComponent(footer);
+			tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+			const check = () => {
+				const buffer = term.getScrollBuffer().map(line => line.trimEnd());
+				expect(buffer[0]).toBe("prior-shell");
+				expect(buffer.filter(line => /^(row-|xx|reply)/.test(line)).join("")).toBe(text.join(""));
+				expect(visible(term).slice(-footer.render(term.columns).length)).toEqual(footer.render(term.columns));
+			};
+			try {
+				term.write("prior-shell\r\n");
+				await term.flush();
+				tui.start();
+				await term.waitForRender();
+				busy = change === "taller";
+				if (change === "header") header = ["welcome"];
+				tui.requestRender();
+				await term.waitForRender();
+				for (const width of [20, 40]) {
+					tui.suspend();
+					term.write("> ");
+					await term.flush();
+					term.resize(width, width === 20 ? 11 : 12);
+					if (change === "replaced" && width === 20) {
+						text.push("reply-during");
+						tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+					}
+					if (change !== "wrapped") editor = "editor-draft";
+					tui.start();
+					await term.waitForRender();
+					check();
+					editor = "editor";
+					tui.requestRender();
+					await term.waitForRender();
+					check();
+				}
+				text.push(...rows("reply", 10));
+				tui.setViewportOutputSource({ identity: "chat", revision: 3n });
+				await term.waitForRender();
+				check();
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
 	for (const profile of ["all", "except-cursor", "clip"] as const) {
 		it(`follows a tool completed during a manual handoff while still narrow (${profile})`, async () => {
 			class Host extends VirtualTerminal {
