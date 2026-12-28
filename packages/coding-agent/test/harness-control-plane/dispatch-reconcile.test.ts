@@ -37,6 +37,7 @@ class DurableHostTransport implements HarnessSessionTransport {
 	capability = true;
 	startMode: "correlated" | "uncorrelated" = "correlated";
 	skipStart = false;
+	echoMismatchedClientRef = false;
 	emitTerminalBeforeAck = false;
 	terminalOutcomeBeforeAck: Record<string, unknown> | undefined;
 	reconcileHook: ((clientRef: string) => Promise<void> | void) | null = null;
@@ -81,7 +82,12 @@ class DurableHostTransport implements HarnessSessionTransport {
 		} else {
 			this.emitLifecycle("agent_start");
 		}
-		return { commandId, turnId, clientRef, ack: true };
+		return {
+			commandId,
+			turnId,
+			clientRef: this.echoMismatchedClientRef ? `mismatch-${clientRef}` : clientRef,
+			ack: true,
+		};
 	}
 	async waitForAgentStart(
 		afterCursor: number,
@@ -462,6 +468,52 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(refused.ok).toBe(false);
 		expect(refused.evidence).toMatchObject({ reason: "dispatch-outcome-unknown" });
 		expect(transport.sendCalls).toBe(1);
+	});
+
+	it("keeps a dispatch intent fenced when the executed command echoes a mismatched clientRef", async () => {
+		const transport = new DurableHostTransport();
+		transport.echoMismatchedClientRef = true;
+		transport.reconcilePrompt = async () => ({ status: "unknown" });
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+
+		const executed = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "run once with a mismatched ack echo" },
+		})) as Record<string, unknown>;
+		expect(executed.ok).toBe(false);
+		expect(executed.evidence).toMatchObject({
+			accepted: false,
+			submitted: false,
+			reason: "dispatch-outcome-unknown",
+		});
+		expect(transport.sendCalls).toBe(1);
+		expect(transport.hostExecutions).toBe(1);
+		expect(executed.nextAllowedActions).toContainEqual({
+			verb: "submit",
+			available: false,
+			reason: "dispatch-outcome-unknown",
+		});
+		const state = await readSessionState(root, SID);
+		expect(state?.lifecycle).toBe("blocked");
+		expect(state?.blockers).toContain("dispatch-outcome-unknown");
+		expect(state?.pendingDispatch?.phase).toBe("intent");
+
+		const retried = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "must not redispatch after a correlation mismatch" },
+		})) as Record<string, unknown>;
+		expect(retried.ok).toBe(false);
+		expect(retried.evidence).toMatchObject({
+			accepted: false,
+			submitted: false,
+			reason: "dispatch-outcome-unknown",
+		});
+		expect(transport.sendCalls).toBe(1);
+		expect(transport.hostExecutions).toBe(1);
+		const events = await readEvents(root, SID, 0);
+		expect(events.map(event => event.kind)).toContain("dispatch_reconcile_unresolved");
+		expect(events.map(event => event.kind)).not.toContain("prompt_accepted");
 	});
 
 	it("keeps busy preflight zero-send and retryable", async () => {

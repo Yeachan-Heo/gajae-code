@@ -180,17 +180,13 @@ export async function singleFlightAccept(
 				preSubmitState: pre,
 			};
 		}
-		if (ack !== true || typeof commandId !== "string" || !commandId.trim()) throw new Error("invalid-prompt-ack");
-		if (acknowledgedClientRef !== undefined && acknowledgedClientRef !== clientRef) {
-			return {
-				accepted: false,
-				reason: "no-ack",
-				commandId,
-				preSubmitCursor,
-				agentStartCursor: null,
-				preSubmitState: pre,
-			};
-		}
+		if (
+			ack !== true ||
+			typeof commandId !== "string" ||
+			!commandId.trim() ||
+			(acknowledgedClientRef !== undefined && acknowledgedClientRef !== clientRef)
+		)
+			throw new Error("invalid-prompt-ack");
 		if (hooks.onAcknowledged) {
 			await hooks.onAcknowledged({ clientRef, commandId, turnId, preSubmitCursor });
 		}
