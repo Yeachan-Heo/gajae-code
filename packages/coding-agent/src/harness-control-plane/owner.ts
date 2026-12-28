@@ -543,31 +543,21 @@ export class RuntimeOwner {
 			previous.completionEventId &&
 			!previous.promptDispatchPending
 		) {
-			// Older validation writes could displace finalizing even after the event was appended.
-			const validationBlocked =
-				previous.lifecycle === "blocked" &&
-				previous.blockers.length > 0 &&
-				previous.blockers.every(
-					blocker =>
-						blocker.startsWith("validation-") ||
-						blocker.startsWith("missing-validation-receipt:") ||
-						blocker === "missing-commit" ||
-						blocker === "commit-not-on-branch" ||
-						blocker === "missing-pr-or-issue" ||
-						blocker === "review-verdict-invalid" ||
-						blocker === "review-verdict-missing",
-				);
-			if (!existing.some(event => event.eventId === previous.completionEventId)) {
-				this.#missingCompletion = { commandId: previous.promptCommandId, eventId: previous.completionEventId };
-			} else if (
-				previous.lifecycle === "blocked" &&
-				(!validationBlocked || !hasCommandCompletion(previous, existing))
+			const missing = !existing.some(event => event.eventId === previous.completionEventId);
+			// A manual hold cannot become permission to retry, and an occupied event
+			// ID from another command cannot be repaired by a terminal replay.
+			if (
+				previous.blockers.includes("human-check-required") ||
+				(!missing && !hasCommandCompletion(previous, existing))
 			) {
-				// Neither a manual hold nor conflicting evidence authorizes dispatch or finalization.
 				this.#recoveryFence = "prompt-identity-unknown";
+			} else {
+				if (missing)
+					this.#missingCompletion = { commandId: previous.promptCommandId, eventId: previous.completionEventId };
 			}
-			const restoreFinalizing = this.#missingCompletion || (validationBlocked && !this.#recoveryFence);
-			if (restoreFinalizing && previous.lifecycle !== "finalizing") {
+			// Older validation writes could displace finalizing before or after its event
+			// append. Restore the fence so a retry never sends a completed command again.
+			if (previous.lifecycle !== "finalizing" && !this.#recoveryFence) {
 				previous.lifecycle = "finalizing";
 				await this.#framePersistence.writeSessionState(root, previous);
 			}
