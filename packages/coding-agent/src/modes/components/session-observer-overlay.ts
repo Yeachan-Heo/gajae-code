@@ -186,6 +186,65 @@ function recordProjectionCounter(
 
 const EMPTY_SESSION_ENTRIES: readonly SessionMessageEntry[] = [];
 
+type RichSourceMessage = { message: AgentMessage; entryId: string | undefined };
+type RichPrefixCache = {
+	source: readonly SessionMessageEntry[];
+	sourceLength: number;
+	hostKey: string;
+	nonSummary: readonly RichSourceMessage[];
+	cut: number;
+	blockCount: number;
+	components: Component[];
+	entries: TranscriptViewerEntry[];
+	summaryComponents: Component[];
+	summaryBlocks: TranscriptBuildBlock[];
+};
+
+function richClosedPrefixCut(messages: readonly RichSourceMessage[]): number {
+	const callIndex = new Map<string, number>();
+	const resultIndex = new Map<string, number>();
+	for (let index = 0; index < messages.length; index++) {
+		const message = messages[index]!.message;
+		if (message.role === "assistant") {
+			for (const part of message.content) {
+				if (part.type === "toolCall" && !callIndex.has(part.id)) callIndex.set(part.id, index);
+			}
+		} else if (message.role === "toolResult" && !resultIndex.has(message.toolCallId)) {
+			resultIndex.set(message.toolCallId, index);
+		}
+	}
+	let cut = messages.length;
+	let changed = true;
+	while (changed) {
+		changed = false;
+		for (const [id, index] of callIndex) {
+			if (index >= cut) continue;
+			const result = resultIndex.get(id);
+			if (result === undefined || result >= cut) {
+				cut = index;
+				changed = true;
+			}
+		}
+	}
+	return cut;
+}
+
+function richHostKey(host: TranscriptRenderHost): string {
+	return JSON.stringify([
+		host.cwd,
+		host.hideThinkingBlock,
+		host.toolOutputExpanded,
+		host.showImages,
+		host.readToolResultPreview,
+		host.editFuzzyThreshold,
+		host.editAllowFuzzy,
+		host.observerShortcut,
+		host.parentAgentId,
+		host.retryAttempt,
+		host.terminal === true,
+	]);
+}
+
 /** Session-observer adapter. The shared viewer owns navigation and fold state. */
 export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#registry: SessionObserverRegistry;
@@ -215,7 +274,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#richLiveSig = "";
 	#richSettlementSig = "";
 	#richEntries: TranscriptViewerEntry[] = [];
-	#richComponents: Component[] = [];
+	#richPrefix?: RichPrefixCache;
+	#richSuffixComponents: Component[] = [];
 	#expandedBlocks = new Set<string>();
 	#collapsedBlocks = new Set<string>();
 	#recency = new Map<string, number>();
@@ -1113,11 +1173,21 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.refresh(undefined, true);
 		this.#requestRender();
 	}
-	#clearRichEntries(): void {
-		for (const component of this.#richComponents) {
+	#disposeComponents(components: readonly Component[]): void {
+		for (const component of components) {
 			(component as Component & { dispose?: () => void }).dispose?.();
 		}
-		this.#richComponents = [];
+	}
+	#disposeRichPrefix(prefix: RichPrefixCache | undefined): void {
+		if (!prefix) return;
+		this.#disposeComponents(prefix.components);
+		this.#disposeComponents(prefix.summaryComponents);
+	}
+	#clearRichEntries(): void {
+		this.#disposeRichPrefix(this.#richPrefix);
+		this.#disposeComponents(this.#richSuffixComponents);
+		this.#richPrefix = undefined;
+		this.#richSuffixComponents = [];
 		this.#richEntries = [];
 		this.#richSource = undefined;
 		this.#richLiveMessage = undefined;
@@ -1347,6 +1417,43 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				: undefined,
 		};
 	}
+	#buildRichPrefix(
+		sourceEntries: readonly SessionMessageEntry[],
+		host: TranscriptRenderHost,
+		hostKey: string,
+	): RichPrefixCache {
+		const nonSummary: RichSourceMessage[] = [];
+		const summaries: RichSourceMessage[] = [];
+		for (const entry of sourceEntries) {
+			const record = { message: entry.message, entryId: entry.id };
+			if (entry.message.role === "compactionSummary") summaries.push(record);
+			else nonSummary.push(record);
+		}
+		const cut = richClosedPrefixCut(nonSummary);
+		const prefixMessages = nonSummary.slice(0, cut);
+		const prefixResult = buildTranscriptComponents(
+			prefixMessages.map(entry => entry.message),
+			host,
+			{ entryIds: prefixMessages.map(entry => entry.entryId), history: true },
+		);
+		const summaryResult = buildTranscriptComponents(
+			summaries.map(entry => entry.message),
+			host,
+			{ entryIds: summaries.map(entry => entry.entryId), history: true },
+		);
+		return {
+			source: sourceEntries,
+			sourceLength: sourceEntries.length,
+			hostKey,
+			nonSummary,
+			cut,
+			blockCount: prefixResult.blocks.length,
+			components: prefixResult.components,
+			entries: prefixResult.blocks.map((block, index) => this.#richEntryFromBlock(block, index)),
+			summaryComponents: summaryResult.components,
+			summaryBlocks: summaryResult.blocks,
+		};
+	}
 	#entries(): readonly TranscriptViewerEntry[] {
 		const session = this.#detail?.live ?? this.#sessionForSource();
 		const sourceEntries = this.#detail ? this.#detail.messages : (this.#cache?.entries ?? EMPTY_SESSION_ENTRIES);
@@ -1368,25 +1475,46 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return this.#richEntries;
 		}
 
-		const messages: AgentMessage[] = [];
-		const entryIds: (string | undefined)[] = [];
-		for (const entry of sourceEntries) {
-			messages.push(entry.message);
-			entryIds.push(entry.id);
+		const host = this.#transcriptHost();
+		const hostKey = richHostKey(host);
+		const reusablePrefix =
+			this.#richPrefix &&
+			this.#richPrefix.source === sourceEntries &&
+			this.#richPrefix.sourceLength === sourceEntries.length &&
+			this.#richPrefix.hostKey === hostKey
+				? this.#richPrefix
+				: undefined;
+		if (!reusablePrefix) {
+			this.#disposeRichPrefix(this.#richPrefix);
+			this.#richPrefix = this.#buildRichPrefix(sourceEntries, host, hostKey);
 		}
-		const liveId = `live:${this.#detail?.target.sessionId ?? this.#task()?.id ?? "session"}`;
-		if (liveMessage && sourceEntries.at(-1)?.message !== liveMessage) {
-			messages.push(liveMessage);
-			entryIds.push(liveId);
-		}
+		const prefix = this.#richPrefix!;
+		this.#disposeComponents(this.#richSuffixComponents);
+		this.#richSuffixComponents = [];
+
+		const liveMessageAppended = liveMessage !== undefined && sourceEntries.at(-1)?.message !== liveMessage;
 		const knownCalls = new Set<string>();
 		const knownResults = new Set<string>();
-		const partialToolResultIds = new Set<string>();
-		for (const message of messages) {
+		const recordKnown = (message: AgentMessage): void => {
 			if (message.role === "assistant") {
 				for (const part of message.content) if (part.type === "toolCall") knownCalls.add(part.id);
 			} else if (message.role === "toolResult") knownResults.add(message.toolCallId);
+		};
+		for (const entry of sourceEntries) recordKnown(entry.message);
+		if (liveMessageAppended && liveMessage) recordKnown(liveMessage);
+
+		const suffixMessages: AgentMessage[] = [];
+		const suffixEntryIds: (string | undefined)[] = [];
+		for (const entry of prefix.nonSummary.slice(prefix.cut)) {
+			suffixMessages.push(entry.message);
+			suffixEntryIds.push(entry.entryId);
 		}
+		const liveId = `live:${this.#detail?.target.sessionId ?? this.#task()?.id ?? "session"}`;
+		if (liveMessageAppended && liveMessage) {
+			suffixMessages.push(liveMessage);
+			suffixEntryIds.push(liveId);
+		}
+		const partialToolResultIds = new Set<string>();
 		for (const [callId, tool] of liveTools?.entries() ?? []) {
 			if (!knownCalls.has(callId)) {
 				const synthetic = {
@@ -1398,31 +1526,37 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					timestamp: Date.now(),
 					stopReason: "toolUse",
 				} as unknown as AssistantMessage;
-				messages.push(synthetic);
-				entryIds.push(undefined);
+				suffixMessages.push(synthetic);
+				suffixEntryIds.push(undefined);
 				knownCalls.add(callId);
 			}
 			if (tool.result && !knownResults.has(callId)) {
-				messages.push(tool.result);
-				entryIds.push(undefined);
+				suffixMessages.push(tool.result);
+				suffixEntryIds.push(undefined);
 				knownResults.add(callId);
 				partialToolResultIds.add(callId);
 			}
 		}
 
-		const result = buildTranscriptComponents(messages, this.#transcriptHost(), {
-			entryIds,
+		const suffixResult = buildTranscriptComponents(suffixMessages, host, {
+			entryIds: suffixEntryIds,
 			history: true,
 			partialToolResultIds: partialToolResultIds.size > 0 ? partialToolResultIds : undefined,
 		});
-		this.#clearRichEntries();
+		this.#richSuffixComponents = suffixResult.components;
+		const suffixEntries = suffixResult.blocks.map((block, index) =>
+			this.#richEntryFromBlock(block, prefix.blockCount + index),
+		);
+		const summaryOffset = prefix.blockCount + suffixResult.blocks.length;
+		const summaryEntries = prefix.summaryBlocks.map((block, index) =>
+			this.#richEntryFromBlock(block, summaryOffset + index),
+		);
+		this.#richEntries = [...prefix.entries, ...suffixEntries, ...summaryEntries];
 		this.#richSource = sourceEntries;
 		this.#richLiveMessage = liveMessage;
 		this.#richLiveMessageSig = liveMessageSig;
 		this.#richLiveSig = liveSig;
 		this.#richSettlementSig = settlementSig;
-		this.#richComponents = result.components;
-		this.#richEntries = result.blocks.map((block, index) => this.#richEntryFromBlock(block, index));
 		return this.#richEntries;
 	}
 	#headerLines(): string[] {

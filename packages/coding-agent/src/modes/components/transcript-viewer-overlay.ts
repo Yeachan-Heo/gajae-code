@@ -215,10 +215,11 @@ export class TranscriptViewerOverlay extends Container {
 		if (this.#initialized && this.#followTailActive && wasAtTail && !this.#skipFollowTailOnce)
 			this.#selected = Math.max(0, this.#entries.length - 1);
 		this.#skipFollowTailOnce = false;
+		const selectionDisplaced = this.#selected !== previousPosition || this.selectedEntryId !== previous;
 		const wasInitialized = this.#initialized;
 		this.#initialized = true;
 		this.#rebuild();
-		if (wasInitialized) this.#revealSelected();
+		if (wasInitialized && selectionDisplaced) this.#revealSelected();
 	}
 	invalidateLayoutEntries(entryIds: readonly string[]): void {
 		for (const id of entryIds) this.#layoutCache.delete(id);

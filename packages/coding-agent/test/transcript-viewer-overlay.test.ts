@@ -556,23 +556,26 @@ describe("PR2a: render/refresh separation and layout cache", () => {
 		expect(viewer.render(80).join("\n")).toContain("entry-5");
 	});
 
-	test("refresh keeps the selected entry visible when compaction shortens the transcript", () => {
-		let entries = Array.from({ length: 20 }, (_, index) => entryForOverlay(`e${index}`, `payload-${index}`));
+	test("refresh preserves a manually paged viewport", () => {
+		const entries = Array.from({ length: 15 }, (_, index) =>
+			entryForOverlay(`e${index}`, Array.from({ length: 12 }, (_, line) => `payload-${index}-${line}`).join("\n"), {
+				defaultExpanded: true,
+			}),
+		);
 		const viewer = new TranscriptViewerOverlay({
 			getEntries: () => entries,
 			onClose: () => {},
 			initialSelection: "first",
 		});
 		viewer.renderEmbedded(60, 6);
-		for (let index = 0; index < 15; index++) viewer.handleInput("j");
-		expect(viewer.selectedEntryId).toBe("e15");
+		viewer.handleInput("\x1b[6~"); // pageDown
+		expect(viewer.selectedEntryId).toBe("e5");
+		const paged = Bun.stripANSI(viewer.renderEmbedded(60, 6).lines.join("\n"));
+		expect(paged).not.toContain("payload-5-0");
 
-		entries = entries.slice(11);
 		viewer.refresh();
-		expect(viewer.selectedEntryId).toBe("e15");
-		const view = Bun.stripANSI(viewer.renderEmbedded(60, 6).lines.join("\n"));
-		expect(view).toContain("▶");
-		expect(view).toContain("payload-15");
+		expect(viewer.selectedEntryId).toBe("e5");
+		expect(Bun.stripANSI(viewer.renderEmbedded(60, 6).lines.join("\n"))).toBe(paged);
 	});
 
 	test("page up/down moves selection and keeps repeated paints stable", () => {

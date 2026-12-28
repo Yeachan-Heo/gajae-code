@@ -10,6 +10,7 @@ import {
 	__sessionObserverProjectionCounters,
 	SessionObserverOverlayComponent,
 } from "../src/modes/components/session-observer-overlay";
+import { ToolExecutionComponent } from "../src/modes/components/tool-execution";
 import { __transcriptViewerPerfCounters } from "../src/modes/components/transcript-viewer-overlay";
 import { type ObservableSession, SessionObserverRegistry } from "../src/modes/session-observer-registry";
 import { initTheme, theme } from "../src/modes/theme/theme";
@@ -1524,6 +1525,70 @@ test("renders the main session active leaf after tree navigation without a new e
 		}
 	} finally {
 		await fsAsync.rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("reuses historical tool components across live assistant updates", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "observer-rich-reuse-"));
+	try {
+		const file = path.join(dir, "session.jsonl");
+		fs.writeFileSync(
+			file,
+			source(
+				"observed",
+				`${assistantRecord("assistant", [
+					{ type: "text", text: "historical assistant" },
+					{ type: "toolCall", id: "tool-history", name: "bash", arguments: { command: "echo history" } },
+				])}\n${messageRecord("result", {
+					role: "toolResult",
+					toolCallId: "tool-history",
+					toolName: "bash",
+					content: [{ type: "text", text: "history output" }],
+					isError: false,
+					timestamp: Date.now(),
+				})}\n`,
+			),
+		);
+		const session: ObservableSession = {
+			id: "observed",
+			kind: "subagent",
+			label: "Observed",
+			status: "active",
+			sessionFile: file,
+			order: 1,
+			lastUpdate: 1,
+		};
+		const overlay = new SessionObserverOverlayComponent(registry(session), () => {}, ["ctrl+s"], {
+			render: { cwd: "/repo", ui: { requestRender: () => {}, requestLayoutRender: () => {} } },
+		});
+		const disposeSpy = spyOn(ToolExecutionComponent.prototype, "dispose");
+		try {
+			expect(Bun.stripANSI(rendered(overlay))).toContain("history output");
+			session.liveMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "live delta one" }],
+				timestamp: Date.now(),
+				model: "test-model",
+			} as ObservableSession["liveMessage"];
+			overlay.refreshFromRegistry();
+			expect(Bun.stripANSI(rendered(overlay))).toContain("live delta one");
+			expect(disposeSpy).not.toHaveBeenCalled();
+
+			session.liveMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "live delta two" }],
+				timestamp: Date.now(),
+				model: "test-model",
+			} as ObservableSession["liveMessage"];
+			overlay.refreshFromRegistry();
+			expect(Bun.stripANSI(rendered(overlay))).toContain("live delta two");
+			expect(disposeSpy).not.toHaveBeenCalled();
+		} finally {
+			disposeSpy.mockRestore();
+			overlay.dispose();
+		}
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });
 
