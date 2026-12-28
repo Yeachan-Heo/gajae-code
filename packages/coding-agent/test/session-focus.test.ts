@@ -4,7 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import type { AssistantMessage } from "@gajae-code/ai/core";
+import { getKeybindings, setKeybindings } from "@gajae-code/tui";
 import type { AsyncJobManager } from "../src/async/job-manager";
+import { KeybindingsManager } from "../src/config/keybindings";
 import { Settings } from "../src/config/settings";
 import * as focus from "../src/modes/components/session-observer-overlay";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
@@ -303,6 +305,64 @@ describe("focused sub-session", () => {
 		expect(sent).toEqual(["b:hello"]);
 		expect(overlay.render(100).join("\n")).toContain("steer was not sent");
 		expect(overlay.render(100).join("\n")).toContain("hello");
+	});
+	test("preserves expanded paste draft text across session switches and other submissions", async () => {
+		const { registry } = setup();
+		const sent: string[] = [];
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
+			intervene: async (id, text) => {
+				sent.push(`${id}:${text}`);
+			},
+		});
+		const pastedText = Array.from({ length: 12 }, (_, index) => `pasted line ${index + 1}`).join("\n");
+		try {
+			overlay.focusSession("a");
+			overlay.handleInput("i");
+			overlay.handleInput(`\x1b[200~${pastedText}\x1b[201~`);
+			overlay.handleInput("\x1b");
+			overlay.focusSession("b");
+			overlay.handleInput("i");
+			overlay.handleInput("other session message");
+			overlay.handleInput("\r");
+			await Promise.resolve();
+			expect(sent).toEqual(["b:other session message"]);
+
+			overlay.focusSession("a");
+			overlay.handleInput("i");
+			overlay.handleInput("\r");
+			await Promise.resolve();
+			expect(sent).toEqual(["b:other session message", `a:${pastedText}`]);
+		} finally {
+			overlay.dispose();
+		}
+	});
+	test("clears a submitted prompt even when submit is rebound off Enter", async () => {
+		const { registry } = setup();
+		const sent: string[] = [];
+		const previous = getKeybindings();
+		setKeybindings(KeybindingsManager.inMemory({ "tui.input.submit": "ctrl+enter" }));
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
+			intervene: async (id, text) => {
+				sent.push(`${id}:${text}`);
+			},
+		});
+		try {
+			overlay.focusSession("a");
+			overlay.handleInput("i");
+			overlay.handleInput("first prompt");
+			overlay.handleInput("\r");
+			await Promise.resolve();
+			expect(sent).toEqual(["a:first prompt"]);
+
+			overlay.handleInput("i");
+			expect(overlay.render(100).join("\n")).not.toContain("first prompt");
+			overlay.handleInput("\r");
+			await Promise.resolve();
+			expect(sent).toEqual(["a:first prompt"]);
+		} finally {
+			overlay.dispose();
+			setKeybindings(previous);
+		}
 	});
 
 	test("streamed Task live message updates show the off-tail notice", () => {

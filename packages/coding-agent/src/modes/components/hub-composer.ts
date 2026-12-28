@@ -39,7 +39,7 @@ export class HubComposer implements Component, Focusable {
 	}
 
 	getValue(): string {
-		return this.#editor.getText();
+		return this.#editor.getExpandedText();
 	}
 
 	setValue(value: string): void {
@@ -47,7 +47,7 @@ export class HubComposer implements Component, Focusable {
 	}
 
 	clearSubmitted(): void {
-		this.#editor.handleInput("\r");
+		this.#editor.clear();
 	}
 
 	handleInput(data: string): void {

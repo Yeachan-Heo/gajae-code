@@ -2792,6 +2792,24 @@ describe("Editor component", () => {
 
 			expect(submitted).toBe(pastedText);
 		});
+
+		it("clears text and expanded paste state without submitting", () => {
+			const editor = new Editor(defaultEditorTheme);
+			const pastedText = Array.from({ length: 12 }, (_, index) => `line ${index + 1}`).join("\n");
+			let submitted: string | undefined;
+			editor.onSubmit = text => {
+				submitted = text;
+			};
+
+			editor.handleInput(`\x1b[200~${pastedText}\x1b[201~`);
+			editor.clear();
+
+			expect(submitted).toBeUndefined();
+			expect(editor.getText()).toBe("");
+			expect(editor.getExpandedText()).toBe("");
+			editor.setText("[paste #1 +12 lines]");
+			expect(editor.getExpandedText()).toBe("[paste #1 +12 lines]");
+		});
 	});
 
 	describe("Korean NFC paste normalization", () => {
