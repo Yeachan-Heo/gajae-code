@@ -189,7 +189,7 @@ export class ArtifactManager {
 	readonly #namespaceToolTypes = new Map<string, string>();
 	readonly #namespacePublishRights = new Set<string>();
 	readonly #activeStagings = new Set<ArtifactManager>();
-	#pendingStagingIssuances = 0;
+	#stagingReleased = false;
 	#dirCreated = false;
 	#scan: Promise<void> | undefined;
 	#initializedComplete = false;
@@ -273,12 +273,22 @@ export class ArtifactManager {
 		this.#store?.assertBound();
 	}
 
-	/** Close a namespace-bound offline manager; ordinary managers do not own their store. */
+	/** Release an offline manager without deleting evidence, even if the generation is lost. */
 	close(): void {
-		if (!this.#namespaceReservation) throw new Error("artifact_manager_close_unsupported");
-		if (this.#pendingStagingIssuances > 0 || this.#activeStagings.size > 0)
-			throw new Error("artifact_namespace_staging_active");
-		this.#namespaceReservation.close();
+		if (!this.#isNamespaceScoped()) throw new Error("artifact_manager_close_unsupported");
+		if (this.#activeWrites || this.#activeStagings.size) throw new Error("artifact_namespace_staging_active");
+		if (this.#namespaceReservation) {
+			this.#namespaceReservation.close();
+			return;
+		}
+		const parent = this.#stagingParent;
+		if (!parent) throw new Error("artifact_manager_close_unsupported");
+		if (parent.#activeStagings.has(this)) {
+			if (this.#isPublishing() || this.#retirement) throw new Error("artifact_namespace_staging_active");
+			this.#stagingReleased = true;
+			this.#store?.close();
+			parent.#activeStagings.delete(this);
+		}
 	}
 
 	#assertPathRoot(directory = this.#dir): void {
@@ -302,7 +312,7 @@ export class ArtifactManager {
 
 	#beginWrite(): Disposable | undefined {
 		this.#assertNamespace();
-		if (!this.#stagingParent) return;
+		if (!this.#stagingParent && !this.#namespaceReservation) return;
 		if (this.#retirement) throw new Error("artifact_attempt_retired");
 		if (this.#isPublishing()) throw new Error("artifact_attempt_already_claimed");
 		this.#assertPathRoot();
@@ -320,6 +330,7 @@ export class ArtifactManager {
 	}
 
 	#assertNamespace(): void {
+		if (this.#stagingReleased) throw new Error("artifact_attempt_retired");
 		this.#namespaceReservation?.assertValid();
 		if (this.#stagingParent) this.#stagingParent.#assertNamespace();
 	}
@@ -328,16 +339,12 @@ export class ArtifactManager {
 		if (this.#isNamespaceScoped()) this.#namespacePublishRights.add(id);
 	}
 
-	#consumeNamespacePublishRight(id: string): void {
-		if (!this.#isNamespaceScoped()) return;
-		if (!this.#namespacePublishRights.delete(id)) throw new Error("artifact_publish_right_consumed");
-	}
-
-	#trackNamespaceToolType(id: string, toolType: string): void {
+	#trackNamespaceToolType(id: string, toolType: string, consumeRight = false): void {
 		if (!this.#isNamespaceScoped()) return;
 		if (!/^[a-zA-Z0-9_-]+$/.test(toolType)) throw new Error("Unsafe artifact tool type");
 		const existing = this.#namespaceToolTypes.get(id);
 		if (existing !== undefined && existing !== toolType) throw new Error("artifact_id_tool_type_conflict");
+		if (consumeRight && !this.#namespacePublishRights.delete(id)) throw new Error("artifact_publish_right_consumed");
 		this.#namespaceToolTypes.set(id, toolType);
 	}
 
@@ -612,12 +619,19 @@ export class ArtifactManager {
 	async removeNamedBestEffort(filename: string, expected?: ManagedFileSnapshot["identity"]): Promise<boolean> {
 		if (this.#retirement) return false;
 		if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) return false;
-		const namespaceScoped = this.#isNamespaceScoped();
+		if (this.#isNamespaceScoped() && isNamespaceReservedFilename(filename)) return false;
+		return this.#removeNamed(filename, expected);
+	}
+
+	#rollbackPublication(filename: string, expected: ManagedFileSnapshot["identity"]): Promise<boolean> {
+		return this.#isNamespaceScoped()
+			? this.#removeNamed(filename, expected)
+			: this.removeNamedBestEffort(filename, expected);
+	}
+
+	async #removeNamed(filename: string, expected?: ManagedFileSnapshot["identity"]): Promise<boolean> {
 		try {
 			using _write = this.#beginWrite();
-			// Public named deletion cannot remove reserved artifact IDs; rollback must
-			// present the publication receipt identity captured at publication time.
-			if (namespaceScoped && expected === undefined && isNamespaceReservedFilename(filename)) return false;
 			this.#assertNamespace();
 			const proof = this.#savedFiles.get(filename);
 			if (this.#store) {
@@ -716,8 +730,7 @@ export class ArtifactManager {
 		this.#assertNamespace();
 		if (!this.#allocatedIds.has(id)) throw new Error("unmapped_staged_artifact");
 		const filename = this.#filename(id, toolType);
-		this.#trackNamespaceToolType(id, toolType);
-		this.#consumeNamespacePublishRight(id);
+		this.#trackNamespaceToolType(id, toolType, true);
 		this.#publishBytesSync(bytes, filename);
 		if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
 	}
@@ -871,120 +884,117 @@ export class ArtifactManager {
 		// would adopt an empty directory created by a concurrent path writer.
 		let issued: NativeDirectoryTreeSnapshot | undefined;
 		let pathRoot: ManagedDirectoryRoot | undefined;
-		this.#pendingStagingIssuances++;
-		try {
-			if (this.#store) {
-				if (fsSync.lstatSync(`${attemptDir}.removing`, { throwIfNoEntry: false }))
-					throw new Error("artifact_attempt_cleanup_pending");
-				const temporary = `.staging/.issuing-${randomUUID()}`;
-				const root = this.#store.ensureDirectory(temporary);
-				let empty: NativeDirectoryTreeSnapshot;
-				try {
-					empty = this.#store.captureTree(temporary);
-				} catch (cause) {
-					throw new Error(`Unverified staging directory retained at ${temporary}`, { cause });
-				}
-				if (
-					empty.rootDev !== String(root.dev) ||
-					empty.rootIno !== String(root.ino) ||
-					empty.entries.some(entry => entry.relativePath !== "")
-				)
-					throw new Error("unsafe_staged_artifact");
-				try {
-					issued = await this.#store.moveTreeAtomicNoReplaceAsync(temporary, stagingRelativePath, empty);
-				} catch (error) {
-					if (error instanceof ManagedTreeMoveOutcomeError && error.stagingCleanupSafe) {
-						try {
-							this.#store.removeTreeExpected(temporary, empty);
-						} catch (cleanup) {
-							if (classifyAttemptStagingCleanupFailure(cleanup).kind === "failure")
-								throw new AggregateError([error, cleanup], "Artifact issuance and cleanup failed");
-						}
-					}
-					throw error;
-				}
-				this.#assertNamespace();
-			} else {
-				const parent = path.dirname(attemptDir);
-				ensureManagedDirectory(parent);
-				// Capture authority before exposing the shared name. A failed rename
-				// does not authorize removing either path by name.
-				const parentRoot = managedDirectoryRoot(parent);
-				const temporary = fsSync.mkdtempSync(path.join(parentRoot.canonicalPath, ".issuing-"));
-				const initial = fsSync.lstatSync(temporary, { bigint: true });
-				if (!initial.isDirectory()) throw new Error("unsafe_staged_artifact");
-				pathRoot = {
-					canonicalPath: path.join(parentRoot.canonicalPath, attemptId),
-					dev: canonicalFileId(initial.dev),
-					ino: canonicalFileId(initial.ino),
-				};
-				const outcome = classifyNativePublishOutcome(
-					await renameNoReplacePathAsync(temporary, pathRoot.canonicalPath),
-				);
-				if (mayCleanCurrentStaging(outcome)) {
-					// Never remove a reused or populated name. A filesystem without
-					// exact detach support must retain the private directory instead.
-					const { snapshot, ok } = snapshotDirectoryTree(temporary);
-					if (
-						ok &&
-						snapshot &&
-						snapshot.rootDev === String(pathRoot.dev) &&
-						snapshot.rootIno === String(pathRoot.ino) &&
-						snapshot.entries.every(entry => !entry.relativePath)
-					) {
-						const cleanup = exactRemoveDirectoryTree(temporary, snapshot, {
-							dev: parentRoot.dev,
-							ino: parentRoot.ino,
-						});
-						if (!cleanup.ok)
-							logger.warn("Private artifact issuance cleanup incomplete", { temporary, code: cleanup.code });
-					}
-				}
-				// mkdirat + renameat can overwrite an empty successor installed after
-				// mkdirat. Reject unsupported mounts before issuing any write authority.
-				if (
-					process.platform === "linux" &&
-					outcome.primitive === "renameat2_noreplace" &&
-					mayCleanCurrentStaging(outcome) &&
-					outcome.code === outcome.reason &&
-					(outcome.reason === "atomic_unavailable" || outcome.reason === "invalid_request")
-				) {
-					throw new Error("artifact_staging_requires_atomic_directory_rename", { cause: { temporary, outcome } });
-				}
-				if (!outcome.ok)
-					throw new Error(outcome.reason === "destination_exists" ? "destination_conflict" : outcome.reason, {
-						cause: { temporary, outcome },
-					});
-				this.#assertNamespace();
-			}
-			// Never re-resolve a mutable ancestor alias for issued writes.
-			const target = this.#store ? this.#store.deriveSubtree(stagingRelativePath) : pathRoot!.canonicalPath;
-			const staging = new ArtifactManager(target, {
-				attemptId,
-				...(this.#store ? { stagingParentStore: this.#store, stagingRelativePath } : {}),
-			});
-			staging.#stagingParent = this;
+		if (this.#stagingParent && this.#isNamespaceScoped()) throw new Error("artifact_nested_staging_unsupported");
+		if (this.#store) {
+			if (fsSync.lstatSync(`${attemptDir}.removing`, { throwIfNoEntry: false }))
+				throw new Error("artifact_attempt_cleanup_pending");
+			const temporary = `.staging/.issuing-${randomUUID()}`;
+			const root = this.#store.ensureDirectory(temporary);
+			let empty: NativeDirectoryTreeSnapshot;
 			try {
-				if (issued && staging.#store) {
-					const bound = staging.#store.subtreeRootAuthority;
-					if (issued.rootDev !== String(bound.dev) || issued.rootIno !== String(bound.ino))
-						throw new Error("artifact_staging_root_changed");
-				} else if (pathRoot) {
-					staging.#issuedPathRoot = pathRoot;
-					staging.#assertPathRoot();
-				} else throw new Error("artifact_staging_root_changed");
-				staging.#dirCreated = true;
-				staging.assertManagedBinding();
-				this.#assertNamespace();
+				empty = this.#store.captureTree(temporary);
+			} catch (cause) {
+				throw new Error(`Unverified staging directory retained at ${temporary}`, { cause });
+			}
+			if (
+				empty.rootDev !== String(root.dev) ||
+				empty.rootIno !== String(root.ino) ||
+				empty.entries.some(entry => entry.relativePath !== "")
+			)
+				throw new Error("unsafe_staged_artifact");
+			try {
+				issued = await this.#store.moveTreeAtomicNoReplaceAsync(temporary, stagingRelativePath, empty);
 			} catch (error) {
-				staging.#store?.close();
+				if (error instanceof ManagedTreeMoveOutcomeError && error.stagingCleanupSafe) {
+					try {
+						this.#assertNamespace();
+						this.#store.removeTreeExpected(temporary, empty);
+					} catch (cleanup) {
+						if (classifyAttemptStagingCleanupFailure(cleanup).kind === "failure")
+							throw new AggregateError([error, cleanup], "Artifact issuance and cleanup failed");
+					}
+				}
 				throw error;
 			}
-			if (this.#isNamespaceScoped()) this.#activeStagings.add(staging);
-			return staging;
-		} finally {
-			this.#pendingStagingIssuances--;
+			this.#assertNamespace();
+		} else {
+			const parent = path.dirname(attemptDir);
+			ensureManagedDirectory(parent);
+			// Capture authority before exposing the shared name. A failed rename
+			// does not authorize removing either path by name.
+			const parentRoot = managedDirectoryRoot(parent);
+			const temporary = fsSync.mkdtempSync(path.join(parentRoot.canonicalPath, ".issuing-"));
+			const initial = fsSync.lstatSync(temporary, { bigint: true });
+			if (!initial.isDirectory()) throw new Error("unsafe_staged_artifact");
+			pathRoot = {
+				canonicalPath: path.join(parentRoot.canonicalPath, attemptId),
+				dev: canonicalFileId(initial.dev),
+				ino: canonicalFileId(initial.ino),
+			};
+			const outcome = classifyNativePublishOutcome(
+				await renameNoReplacePathAsync(temporary, pathRoot.canonicalPath),
+			);
+			if (mayCleanCurrentStaging(outcome)) {
+				// Never remove a reused or populated name. A filesystem without
+				// exact detach support must retain the private directory instead.
+				const { snapshot, ok } = snapshotDirectoryTree(temporary);
+				if (
+					ok &&
+					snapshot &&
+					snapshot.rootDev === String(pathRoot.dev) &&
+					snapshot.rootIno === String(pathRoot.ino) &&
+					snapshot.entries.every(entry => !entry.relativePath)
+				) {
+					const cleanup = exactRemoveDirectoryTree(temporary, snapshot, {
+						dev: parentRoot.dev,
+						ino: parentRoot.ino,
+					});
+					if (!cleanup.ok)
+						logger.warn("Private artifact issuance cleanup incomplete", { temporary, code: cleanup.code });
+				}
+			}
+			// mkdirat + renameat can overwrite an empty successor installed after
+			// mkdirat. Reject unsupported mounts before issuing any write authority.
+			if (
+				process.platform === "linux" &&
+				outcome.primitive === "renameat2_noreplace" &&
+				mayCleanCurrentStaging(outcome) &&
+				outcome.code === outcome.reason &&
+				(outcome.reason === "atomic_unavailable" || outcome.reason === "invalid_request")
+			) {
+				throw new Error("artifact_staging_requires_atomic_directory_rename", { cause: { temporary, outcome } });
+			}
+			if (!outcome.ok)
+				throw new Error(outcome.reason === "destination_exists" ? "destination_conflict" : outcome.reason, {
+					cause: { temporary, outcome },
+				});
+			this.#assertNamespace();
 		}
+		// Never re-resolve a mutable ancestor alias for issued writes.
+		const target = this.#store ? this.#store.deriveSubtree(stagingRelativePath) : pathRoot!.canonicalPath;
+		const staging = new ArtifactManager(target, {
+			attemptId,
+			...(this.#store ? { stagingParentStore: this.#store, stagingRelativePath } : {}),
+		});
+		staging.#stagingParent = this;
+		try {
+			if (issued && staging.#store) {
+				const bound = staging.#store.subtreeRootAuthority;
+				if (issued.rootDev !== String(bound.dev) || issued.rootIno !== String(bound.ino))
+					throw new Error("artifact_staging_root_changed");
+			} else if (pathRoot) {
+				staging.#issuedPathRoot = pathRoot;
+				staging.#assertPathRoot();
+			} else throw new Error("artifact_staging_root_changed");
+			staging.#dirCreated = true;
+			staging.assertManagedBinding();
+			this.#assertNamespace();
+		} catch (error) {
+			staging.#store?.close();
+			throw error;
+		}
+		if (this.#isNamespaceScoped()) this.#activeStagings.add(staging);
+		return staging;
 	}
 
 	ownsAttemptStaging(staging: ArtifactManager, attemptId: string): boolean {
@@ -1001,7 +1011,12 @@ export class ArtifactManager {
 		this.#assertNamespace();
 		if (!this.ownsAttemptStaging(staging, attemptId)) throw new Error("Artifact staging ownership mismatch");
 		assertSafeAttemptId(attemptId);
-		if (staging.#activeWrites || staging.#retirement || this.#publishingAttempts.has(attemptId))
+		if (
+			staging.#stagingReleased ||
+			staging.#activeWrites ||
+			staging.#retirement ||
+			this.#publishingAttempts.has(attemptId)
+		)
 			throw new Error("artifact_attempt_already_claimed");
 		// Exclude duplicates before inventory yields, through publication and deferred settlement.
 		this.#publishingAttempts.set(attemptId, staging);
@@ -1137,13 +1152,13 @@ export class ArtifactManager {
 	async #rollbackPublications(published: AttemptPublication[]): Promise<string[]> {
 		const unremoved: string[] = [];
 		for (const { filename, identity } of published.reverse()) {
-			if (!(await this.removeNamedBestEffort(filename, identity))) unremoved.push(filename);
+			if (!(await this.#rollbackPublication(filename, identity))) unremoved.push(filename);
 		}
 		return unremoved;
 	}
 
 	async rollbackLastAttemptCommit(staging: ArtifactManager): Promise<void> {
-		this.#assertNamespace();
+		using _write = this.#beginWrite();
 		const attemptId = staging.#attemptId;
 		const reservation = this.#reservations.get(staging);
 		if (!attemptId || !reservation) return;
@@ -1390,10 +1405,18 @@ export class ArtifactManager {
 		try {
 			using _write = this.#beginWrite();
 			const toolType = options.toolType ?? "evicted";
-			const id = String((await this.allocatePath(toolType)).id);
-			this.#assertNamespace();
+			let id: string;
+			if (this.#isNamespaceScoped()) {
+				await this.#ensureDir();
+				this.#assertNamespace();
+				id = String(await this.#claimIdBlock(1));
+				this.#assertNamespace();
+				this.#trackNamespaceToolType(id, toolType);
+				this.#allocatedIds.add(id);
+			} else {
+				id = (await this.allocatePath(toolType)).id;
+			}
 			const filename = this.#filename(id, toolType);
-			this.#consumeNamespacePublishRight(id);
 			await this.#publishBytes(bytes, filename, identity => {
 				published = { filename, identity };
 			});
@@ -1410,7 +1433,7 @@ export class ArtifactManager {
 			return {
 				outcome: "saved",
 				// Keep authority out of the serializable handle and do not retain the output bytes.
-				rollback: this.removeNamedBestEffort.bind(this, filename, published.identity),
+				rollback: this.#rollbackPublication.bind(this, filename, published.identity),
 				handle: {
 					v: 1,
 					artifactId: id,
@@ -1422,7 +1445,7 @@ export class ArtifactManager {
 				},
 			};
 		} catch (error) {
-			if (published) await this.removeNamedBestEffort(published.filename, published.identity);
+			if (published) await this.#rollbackPublication(published.filename, published.identity);
 			return { outcome: "failed", diagnostic: error instanceof Error ? error.message : String(error) };
 		}
 	}

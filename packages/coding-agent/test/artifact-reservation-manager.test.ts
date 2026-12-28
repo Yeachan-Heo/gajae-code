@@ -4,7 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { ArtifactManager } from "../src/session/artifacts";
 import { type ArtifactNamespaceBinding, createArtifactNamespace } from "../src/session/internal/artifact-namespace";
-import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
+import {
+	ManagedSessionDescendantStore,
+	ManagedTreeMoveOutcomeError,
+	managedDirectoryRoot,
+} from "../src/session/internal/managed-session-storage";
 
 const roots: string[] = [];
 const stores: ManagedSessionDescendantStore[] = [];
@@ -371,6 +375,82 @@ describe.skipIf(process.platform !== "linux")("namespace-backed ArtifactManager"
 			"artifact_publish_right_consumed",
 		);
 		await discardStaging(staged);
+	});
+
+	it("never lends publication or public deletion authority to internal reservations", async () => {
+		const parent = openStore();
+		const manager = openManager(parent, await createArtifactNamespace(parent));
+		const staged = await manager.createAttemptStaging("internal");
+		try {
+			for (const owner of [manager, staged]) {
+				const pending = owner.publishExactText("internal");
+				await Promise.resolve();
+				await Promise.resolve();
+				expect(() => owner.publishAllocatedSync("0", "evicted", Buffer.from("foreign"))).toThrow();
+				const result = await pending;
+				if (result.outcome !== "saved") throw new Error("expected internal publication");
+				expect(await Reflect.apply(owner.removeNamedBestEffort, owner, ["0.evicted.log", null])).toBe(false);
+				expect(await owner.readRange("0")).toBe("internal");
+				expect(await result.rollback()).toBe(true);
+				let attempted = false;
+				const id = await owner.save("original", "bash", {
+					get maxBytes() {
+						attempted = true;
+						expect(() => owner.publishAllocatedSync("1", "read", Buffer.from("other"))).toThrow(
+							"artifact_publish_right_consumed",
+						);
+						return 100;
+					},
+				});
+				expect(attempted).toBe(true);
+				expect(await owner.readRange(id)).toBe("original");
+			}
+		} finally {
+			await discardStaging(staged);
+		}
+	});
+
+	it("releases revoked children without deleting data and rejects nested staging", async () => {
+		const parent = openStore();
+		const manager = openManager(parent, await createArtifactNamespace(parent));
+		const staged = await manager.createAttemptStaging("revoked");
+		await expect(staged.createAttemptStaging("nested")).rejects.toThrow("artifact_nested_staging_unsupported");
+		await staged.save("retained", "bash");
+		fs.unlinkSync(path.join(parent.dir, "artifact-generation"));
+		await expect(staged.discardAttemptStaging()).rejects.toThrow();
+		staged.close();
+		await expect(staged.save("later", "bash")).rejects.toThrow("artifact_attempt_retired");
+		manager.close();
+		expect(await Bun.file(path.join(staged.dir, "0.bash.log")).text()).toBe("retained");
+	});
+
+	it.serial("does not retire issuance evidence under a revoked generation", async () => {
+		const parent = openStore();
+		const manager = openManager(parent, await createArtifactNamespace(parent));
+		const proto = ManagedSessionDescendantStore.prototype;
+		const removal = vi.spyOn(proto, "removeTreeExpected");
+		vi.spyOn(proto, "moveTreeAtomicNoReplaceAsync").mockImplementationOnce(async () => {
+			fs.unlinkSync(path.join(parent.dir, "artifact-generation"));
+			throw new ManagedTreeMoveOutcomeError("refused", true);
+		});
+		await expect(manager.createAttemptStaging("revoked")).rejects.toThrow("issuance and cleanup failed");
+		expect(removal).not.toHaveBeenCalled();
+		expect(fs.readdirSync(path.join(manager.dir, ".staging"))).toEqual([expect.stringMatching(/^\.issuing-/)]);
+	});
+
+	it("keeps the parent open throughout multi-file rollback", async () => {
+		const parent = openStore();
+		const manager = openManager(parent, await createArtifactNamespace(parent));
+		const staged = await manager.createAttemptStaging("settle");
+		await staged.save("one", "bash");
+		await staged.save("two", "bash");
+		await manager.commitAttemptStaging(staged, "settle");
+		const undo = manager.rollbackLastAttemptCommit(staged);
+		expect(() => manager.close()).toThrow("artifact_namespace_staging_active");
+		await undo;
+		expect(await manager.exists("0")).toBe(false);
+		expect(await manager.exists("1")).toBe(false);
+		manager.close();
 	});
 
 	it("blocks stale-generation public deletion and publishExactText rollback", async () => {
