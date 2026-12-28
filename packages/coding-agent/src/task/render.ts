@@ -498,8 +498,18 @@ function formatOutputInline(data: unknown, theme: Theme, maxWidth = 80): string 
  */
 export function renderCall(args: TaskParams, options: RenderResultOptions, theme: Theme): Component {
 	const lines: string[] = [];
-	// The call header stays above the result, so it must settle with the card.
-	const icon = options.isPartial ? "pending" : options.isError ? "error" : "success";
+	// A persisted launch receipt is neither a live subscription nor proof of success.
+	const details = options.resultDetails as TaskToolDetails | undefined;
+	const receipts = Array.isArray(details?.results) ? details.results : [];
+	const failed =
+		options.isError || details?.async?.state === "failed" || receipts.some(r => r?.status !== "completed");
+	const icon = options.isPartial
+		? "pending"
+		: failed
+			? "error"
+			: details?.async?.state === "completed" || receipts.length
+				? "success"
+				: "info";
 	lines.push(renderStatusLine({ icon, title: "Task", description: args.agent }, theme));
 
 	const contextTemplate = args.context ?? "";
@@ -551,12 +561,16 @@ function renderAgentProgress(
 	staticTime: boolean,
 	/** Columns available to these lines; width-fitted content (metric charts) is sized to it. */
 	width: number,
+	historical = false,
 ): string[] {
 	const lines: string[] = [];
 	const prefix = isLast ? theme.fg("dim", theme.tree.last) : theme.fg("dim", theme.tree.branch);
 	const continuePrefix = isLast ? "   " : `${theme.fg("dim", theme.tree.vertical)}  `;
 
-	const icon = getStatusIcon(progress.status, theme, spinnerFrame);
+	const icon =
+		historical && (progress.status === "running" || progress.status === "pending")
+			? formatStatusIcon("info", theme)
+			: getStatusIcon(progress.status, theme, spinnerFrame);
 	const iconColor =
 		progress.status === "completed"
 			? "success"
@@ -1019,6 +1033,7 @@ export function renderResult(
 				});
 			}
 			if (shouldRenderProgress && details.progress) {
+				const historical = !isPartial && details.async?.state === "running";
 				lines.push(...renderProviderDegradationNotices(details.progress, theme));
 				details.progress.forEach((progress, i) => {
 					const isLast = i === details.progress!.length - 1;
@@ -1030,8 +1045,9 @@ export function renderResult(
 							expanded,
 							theme,
 							spinnerFrame,
-							false,
+							historical,
 							width - RESULT_INDENT.length,
+							historical,
 						),
 					);
 				});

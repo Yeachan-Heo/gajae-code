@@ -4,6 +4,7 @@ import { VirtualTerminal } from "../../../../tui/test/virtual-terminal";
 import { resetSettingsForTest, Settings } from "../../../src/config/settings";
 import { ToolExecutionComponent } from "../../../src/modes/components/tool-execution";
 import { initTheme } from "../../../src/modes/theme/theme";
+import type { AgentProgress } from "../../../src/task/types";
 
 beforeEach(async () => {
 	resetSettingsForTest();
@@ -193,7 +194,7 @@ describe("pending tool cards interleaved with later transcript content", () => {
 });
 
 describe("detached background task cards and live-tail admission", () => {
-	const taskProgress = (id: string, status: "pending" | "running" | "completed" | "failed") => ({
+	const taskProgress = (id: string, status: "pending" | "running" | "completed" | "failed"): AgentProgress => ({
 		index: 0,
 		id,
 		agent: "executor",
@@ -208,7 +209,7 @@ describe("detached background task cards and live-tail admission", () => {
 		cost: 0,
 		durationMs: 0,
 	});
-	const taskResult = (progress: ReturnType<typeof taskProgress>[], state: "running" | "completed" | "failed") => ({
+	const taskResult = (progress: AgentProgress[], state: "running" | "completed" | "failed") => ({
 		content: [{ type: "text" as const, text: "Started 1 background task job using executor." }],
 		details: {
 			projectAgentsDir: null,
@@ -217,6 +218,21 @@ describe("detached background task cards and live-tail admission", () => {
 			progress,
 			async: { state, jobId: `job-${progress[0]?.id ?? "task"}`, type: "task" as const },
 		},
+	});
+
+	it("does not infer completion or ongoing work from a replayed launch receipt", () => {
+		const tui = new TUI(new VirtualTerminal(80, 24));
+		const card = new ToolExecutionComponent("task", { agent: "executor" }, {}, undefined, tui);
+		try {
+			card.updateResult(taskResult([taskProgress("Receipt", "pending")], "running"), false);
+			const text = plain(card.render(80)).join("\n");
+			expect(text).toContain("Task: executor");
+			expect(text).toContain("Receipt");
+			expect(text).not.toContain("✔");
+			expect(text).not.toContain("⏳");
+		} finally {
+			card.dispose();
+		}
 	});
 
 	it("keeps a detached background task card in place before later settled output", async () => {

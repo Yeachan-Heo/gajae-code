@@ -854,6 +854,7 @@ export class ToolExecutionComponent extends Container {
 		expanded: boolean;
 		isPartial: boolean;
 		isError?: boolean;
+		resultDetails?: unknown;
 		renderContext?: Record<string, unknown>;
 	} = {
 		expanded: false,
@@ -1385,6 +1386,16 @@ export class ToolExecutionComponent extends Container {
 		if (this.#result) this.#updateDisplay();
 	}
 
+	/** Transfer the live snapshot, never the disposed component or its animation. */
+	restoreBackgroundProgress(previous: ToolExecutionComponent, jobId: string): boolean {
+		const result = previous.#result;
+		if (!previous.#isPartial || previous.#toolName !== this.#toolName || !result) return false;
+		const job = result.details?.async;
+		if (job?.state !== "running" || job.jobId !== jobId) return false;
+		this.updateResult(result, true);
+		return true;
+	}
+
 	isTranscriptSettled(): boolean {
 		// A background job's tool call has already returned, so its card keeps its
 		// transcript position even while progress updates keep it partial. Moving it
@@ -1474,6 +1485,7 @@ export class ToolExecutionComponent extends Container {
 		this.#renderState.expanded = this.#expanded;
 		this.#renderState.isPartial = this.#isPartial;
 		this.#renderState.isError = this.#result?.isError;
+		this.#renderState.resultDetails = this.#result?.details;
 		this.#renderState.spinnerFrame = this.#spinnerFrame;
 
 		const callOnly = this.#callOnly;

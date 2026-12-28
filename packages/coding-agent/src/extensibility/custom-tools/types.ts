@@ -136,6 +136,8 @@ export interface RenderResultOptions {
 	expanded: boolean;
 	/** Whether the settled call failed; unset while no result exists */
 	isError?: boolean;
+	/** Result metadata for call headers that remain visible beside their result. */
+	resultDetails?: unknown;
 	/** Whether this is a partial/streaming result */
 	isPartial: boolean;
 	/** Current spinner frame index for animated elements (0-9, only provided during partial results) */

@@ -6,6 +6,7 @@ import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/
 import { InteractiveMode } from "@gajae-code/coding-agent/modes/interactive-mode";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
+import type { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import type { Component } from "@gajae-code/tui";
@@ -26,16 +27,6 @@ type ModelRequest = {
 };
 
 type ModelHandler = (request: ModelRequest) => Completion | Promise<Completion>;
-
-type Deferred = { promise: Promise<void>; resolve: () => void };
-
-function defer(): Deferred {
-	let resolve!: () => void;
-	const promise = new Promise<void>(r => {
-		resolve = r;
-	});
-	return { promise, resolve };
-}
 
 const plain = (lines: string[]): string[] => lines.map(line => Bun.stripANSI(line).trimEnd());
 
@@ -68,8 +59,8 @@ function sseResponse(model: string, completion: Completion): Response {
 
 type Harness = {
 	tempDir: TempDir;
-	server: ReturnType<typeof Bun.serve>;
-	session: Awaited<ReturnType<typeof createAgentSession>>["session"];
+	server: Bun.Server<undefined>;
+	session: AgentSession;
 	mode: InteractiveMode;
 	terminal: VirtualTerminal;
 	events: Array<{ type: string; [key: string]: unknown }>;
@@ -256,8 +247,8 @@ describe("background Task cards in InteractiveMode", () => {
 
 	it("settles background Task cards after the launching turn ended for success, failure, cancel, and partial completion", async () => {
 		const childNames = ["ReceiptE767", "ConflictE767", "FrozenReviewE767", "BriefReviewE767", "CancelMe"];
-		const gates = new Map(childNames.map(name => [name, defer()]));
-		const arrived = new Map(childNames.map(name => [name, defer()]));
+		const gates = new Map(childNames.map(name => [name, Promise.withResolvers<void>()]));
+		const arrived = new Map(childNames.map(name => [name, Promise.withResolvers<void>()]));
 		const errors = new Set(["FrozenReviewE767"]);
 		harness = await createHarness(
 			async ({ last, lastText, allText }) => {
@@ -297,6 +288,7 @@ describe("background Task cards in InteractiveMode", () => {
 		);
 		const { session, mode, events, terminal } = harness;
 
+		mode.renderInitialMessages();
 		await session.prompt("launch late cards");
 		expect(session.messages.some(m => JSON.stringify(m).includes("LAUNCHED-LATE"))).toBe(true);
 		expect(events.some(event => event.type === "agent_end")).toBe(true);
@@ -308,6 +300,11 @@ describe("background Task cards in InteractiveMode", () => {
 			"three pending background task cards",
 		);
 		await Promise.all(childNames.map(name => arrived.get(name)!.promise));
+		const originalCard = mode.pendingTools.get("task-call-a");
+		mode.rebuildChatFromMessages("reconcile-same-transcript");
+		expect(mode.pendingTools.get("task-call-a")).not.toBe(originalCard);
+		await terminal.waitForRender();
+		expect(mode.pendingTools.size).toBe(3);
 		const cardA = mode.pendingTools.get("task-call-a") as unknown as Component;
 		const cardB = mode.pendingTools.get("task-call-b") as unknown as Component;
 		const cardC = mode.pendingTools.get("task-call-c") as unknown as Component;
@@ -395,8 +392,8 @@ describe("background Task cards in InteractiveMode", () => {
 
 	it("keeps a steered user message and assistant reply reachable while detached Task cards and a live subagent await share the transcript", async () => {
 		const childNames = ["ReceiptE767", "ConflictE767", "FrozenReviewE767", "BriefReviewE767"];
-		const gates = new Map(childNames.map(name => [name, defer()]));
-		const arrived = new Map(childNames.map(name => [name, defer()]));
+		const gates = new Map(childNames.map(name => [name, Promise.withResolvers<void>()]));
+		const arrived = new Map(childNames.map(name => [name, Promise.withResolvers<void>()]));
 		harness = await createHarness(
 			async ({ last, lastText, allText }) => {
 				const child = childNames.find(name => last?.role === "user" && lastText.includes(`Do child ${name} only`));

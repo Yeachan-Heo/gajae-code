@@ -847,8 +847,10 @@ export class UiHelpers {
 	 */
 	renderSessionContext(
 		sessionContext: SessionContext,
-		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
+		options: { updateFooter?: boolean; populateHistory?: boolean; preserveBackgroundTools?: boolean } = {},
 	): void {
+		const previous = options.preserveBackgroundTools ? new Map(this.ctx.pendingTools) : undefined;
+		const restored = new Map<string, ToolExecutionComponent>();
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		this.ctx.pendingTools.clear();
 
@@ -1040,10 +1042,23 @@ export class UiHelpers {
 					continue;
 				}
 
-				// Match tool results to pending tool components
+				// A running receipt records launch, not completion. Only rebind an
+				// existing subscription when rebuilding the same transcript.
 				const component = this.ctx.pendingTools.get(message.toolCallId);
 				if (component) {
-					component.updateResult(message, false, message.toolCallId);
+					const prior = previous?.get(message.toolCallId);
+					const job = (message.details as { async?: { state?: string; jobId?: string } } | undefined)?.async;
+					if (
+						component instanceof ToolExecutionComponent &&
+						prior instanceof ToolExecutionComponent &&
+						job?.state === "running" &&
+						job.jobId &&
+						component.restoreBackgroundProgress(prior, job.jobId)
+					) {
+						restored.set(message.toolCallId, component);
+					} else {
+						component.updateResult(message, false, message.toolCallId);
+					}
 					this.ctx.pendingTools.delete(message.toolCallId);
 				}
 			} else {
@@ -1074,6 +1089,7 @@ export class UiHelpers {
 		}
 
 		this.ctx.pendingTools.clear();
+		for (const [id, component] of restored) this.ctx.pendingTools.set(id, component);
 		this.ctx.ui.requestRender();
 	}
 

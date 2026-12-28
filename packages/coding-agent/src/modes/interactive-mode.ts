@@ -1700,7 +1700,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.resetAssistantTextPresentation();
 		this.chatContainer.clear();
 		const context = this.session.buildDisplaySessionContext();
-		this.renderSessionContext(context);
+		this.#uiHelpers.renderSessionContext(context, {
+			preserveBackgroundTools: policy === "reconcile-same-transcript",
+		});
 	}
 
 	#sanitizeTodoText(text: string): string {
