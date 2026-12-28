@@ -26,6 +26,13 @@ class BrokenRenderCard extends OutputCard {
 	moveToTranscriptTail(): void {}
 }
 
+class ThrowingSettlementCard extends BrokenRenderCard {
+	override isTranscriptSettled(): boolean {
+		if (this.fail) throw new Error("broken settlement probe");
+		return super.isTranscriptSettled();
+	}
+}
+
 const rows = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => `${prefix}-${i}`);
 
 describe("native history after following a manual viewport", () => {
@@ -931,6 +938,51 @@ describe("host paging and initial paint regressions", () => {
 		}
 	});
 
+	it.each(["stop", "suspend"] as const)("retries a failed recovery reset after %s", async action => {
+		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
+		const reset = Promise.withResolvers<number | undefined>();
+		const offsets: number[] = [];
+		let host = 0;
+		const tui = new TUI(term, undefined, {
+			scrollHistory: async offset => {
+				offsets.push(offset);
+				if (offsets.length === 1) {
+					host = offset;
+					return undefined;
+				}
+				if (offsets.length === 2) return reset.promise;
+				host = offset;
+				return offset;
+			},
+		});
+		const body = new Container();
+		body.addChild(new Text(rows("row", 60).join("\n"), 0, 0));
+		const footer = new Text("status\neditor", 0, 0);
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 0]);
+
+			if (action === "stop") tui.stop();
+			else tui.suspend();
+			expect(offsets).toEqual([9, 0]);
+			reset.resolve(undefined);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 0, 0]);
+			expect(host).toBe(0);
+		} finally {
+			reset.resolve(0);
+			if (tui.isRunning) tui.stop();
+		}
+	});
+
 	it.each([
 		"stop",
 		"suspend",
@@ -1153,6 +1205,26 @@ describe("host paging and initial paint regressions", () => {
 					.map(line => line.trimEnd())
 					.filter(Boolean),
 			).toEqual([...prefix, "done", "footer"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("keeps a throwing settlement hook inside the render-error fallback", async () => {
+		const term = new VirtualTerminal(48, 8, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		const body = new Container();
+		body.addChild(new Text("body", 0, 0));
+		const pinned = new ThrowingSettlementCard("pinned", 0, 0);
+		tui.addChild(body);
+		tui.addChild(pinned);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(pinned);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(visible(term).join("")).toContain("render error");
 		} finally {
 			tui.stop();
 		}

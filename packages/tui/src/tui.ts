@@ -958,12 +958,17 @@ function safeRenderComponent(component: Component, width: number, where: string)
 function renderFailureResult(component: Component, where: string, err: unknown): ViewportAnchorRender {
 	const lines = renderFailure(component, where, err);
 	const result: ViewportAnchorRender = { lines, anchors: lines.map(() => null) };
-	if (component.isTranscriptSettled && component.isTranscriptSettled !== Container.prototype.isTranscriptSettled) {
-		result.alignTail = true;
-	}
-	if (component.isTranscriptSettled?.() === false) {
-		// A failed live tail is a transient diagnostic until the component recovers.
-		result.preview = { start: 0, compact: lines, backed: false };
+	try {
+		const settlementHook = component.isTranscriptSettled;
+		if (settlementHook && settlementHook !== Container.prototype.isTranscriptSettled) {
+			result.alignTail = true;
+		}
+		if (settlementHook?.call(component) === false) {
+			// A failed live tail is a transient diagnostic until the component recovers.
+			result.preview = { start: 0, compact: lines, backed: false };
+		}
+	} catch {
+		return { lines, anchors: lines.map(() => null) };
 	}
 	return result;
 }
@@ -2188,8 +2193,10 @@ export class TUI extends Container {
 				if (this.#pendingHostOffset !== undefined) {
 					// Preserve a queued wheel delta, not a guessed absolute offset.
 					// Zero is an explicit return to live and always wins.
-					if (!this.#pendingHostOffset) continue;
-					if (actual !== undefined) {
+					if (!this.#pendingHostOffset) {
+						if (actual === 0) this.#pendingHostOffset = undefined;
+						else continue;
+					} else if (actual !== undefined) {
 						this.#moveHostHistory(Math.max(0, this.#pendingHostOffset + actual - offset));
 						continue;
 					}
@@ -3516,10 +3523,14 @@ export class TUI extends Container {
 
 	#stop(temporary: boolean): void {
 		this.#hostInput = [];
-		const alreadyReturningLive =
-			this.#pendingHostOffset === 0 || (this.#pendingHostOffset === undefined && this.#inFlightHostOffset === 0);
-		if (!alreadyReturningLive && (this.#hostScrollNeedsReset || this.#hostHistoryTop !== undefined))
+		const returningLive = this.#pendingHostOffset === 0 || this.#inFlightHostOffset === 0;
+		if (returningLive) {
+			// Keep a return-to-live intent behind an in-flight reset; the drain
+			// drops it when that reset acknowledges zero and retries it on failure.
+			this.#pendingHostOffset = 0;
+		} else if (this.#hostScrollNeedsReset || this.#hostHistoryTop !== undefined) {
 			this.#moveHostHistory(0);
+		}
 		this.#invalidatePreparations();
 		// Invalidate every raster-queue body captured under the running epoch
 		// before any teardown: nothing queued before stop may write after
