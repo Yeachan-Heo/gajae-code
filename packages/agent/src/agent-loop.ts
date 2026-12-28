@@ -6174,7 +6174,7 @@ async function streamAssistantResponse(
 	const apiKeyResolution = config.getApiKey ? await config.getApiKey(config.model.provider) : undefined;
 	const resolvedKey = typeof apiKeyResolution === "string" ? apiKeyResolution : apiKeyResolution?.apiKey;
 	if (config.resolveProviderRequestModel) {
-		config.model = config.resolveProviderRequestModel(config.model);
+		config.model = config.resolveProviderRequestModel(config.model, context);
 	}
 	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
 	let messages = context.messages;

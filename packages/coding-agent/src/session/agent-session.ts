@@ -146,6 +146,7 @@ import {
 	codexToolCanonicalName,
 	codexToolWireName,
 	getSupportedEfforts,
+	IMAGE_ONLY_CHAT_MESSAGE,
 	isContextOverflow,
 	isExplicitCodexTerminalVeto,
 	isFastModeEffectiveForProvider,
@@ -8517,7 +8518,9 @@ export class AgentSession {
 				message => this.#requestScopedType(message) !== undefined,
 			);
 		});
-		this.agent.setProviderRequestModelResolver(model => this.#resolveProviderRequestModel(model));
+		this.agent.setProviderRequestModelResolver((model, context) =>
+			this.#resolveProviderRequestModel(model, context.messages),
+		);
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.#rebuildSystemPrompt = config.rebuildSystemPrompt;
 		this.#getMcpServerInstructions = config.getMcpServerInstructions;
@@ -22907,7 +22910,10 @@ export class AgentSession {
 			await this.#awaitPromptPreflight(
 				generation,
 				preflightSignal,
-				this.#revalidateActiveModelBinding(preflightSignal, { fallbackResolves: userTurn }),
+				this.#revalidateActiveModelBinding(preflightSignal, {
+					fallbackResolves: userTurn,
+					allowInputCapabilityRebind: true,
+				}),
 			);
 			if (userTurn) {
 				if (userSkillPrompt) this.#userTurnFallbackResetMessages.add(message);
@@ -29267,9 +29273,35 @@ export class AgentSession {
 		const registry = this.#modelRegistry;
 		if (registry.isCatalogModel?.(model) !== true) return model;
 		const binding = this.#catalogBinding(model);
-		if (binding === "current") return model;
+		if (binding === "current") {
+			this.#assertChatRoleModel(model);
+			return model;
+		}
 		if (typeof binding === "string") return undefined;
-		return sameModelDispatchConfiguration(registry, model, binding) ? binding : undefined;
+		if (!sameModelDispatchConfiguration(registry, model, binding)) return undefined;
+		this.#assertChatRoleModel(binding);
+		if (!util.isDeepStrictEqual(model.input, binding.input)) return undefined;
+		if (!this.#contextWindowRebindFits(model, binding)) return undefined;
+		return binding;
+	}
+
+	/** AgentSession provider requests are chat-role requests; image-only rows belong to the image role. */
+	#assertChatRoleModel(row: Model): void {
+		if (isImageOnlyModel(row)) throw new ModelUnavailableError(row, IMAGE_ONLY_CHAT_MESSAGE);
+	}
+
+	/**
+	 * Whether adopting a replacement row's context window keeps an already prepared request valid.
+	 * Increases always fit. A shrink (or a newly published window replacing an unknown one) must
+	 * still satisfy the same size and compaction rules the pre-prompt checks apply.
+	 */
+	#contextWindowRebindFits(captured: Model, replacement: Model, preparedMessages?: readonly AgentMessage[]): boolean {
+		const capturedWindow = captured.contextWindow ?? 0;
+		const replacementWindow = replacement.contextWindow ?? 0;
+		if (replacementWindow <= 0) return true;
+		if (capturedWindow > 0 && replacementWindow >= capturedWindow) return true;
+		if (preparedMessages === undefined) return false;
+		return this.#preparedContextFitsWindow(preparedMessages, replacementWindow);
 	}
 
 	/**
@@ -29277,13 +29309,24 @@ export class AgentSession {
 	 * before a provider request. Removed, pin-blocked, or dispatch-changed rows are left untouched
 	 * so the normal admission/freshness guards still refuse them.
 	 */
-	#resolveProviderRequestModel(model: Model): Model {
+	#resolveProviderRequestModel(model: Model, preparedMessages?: readonly AgentMessage[]): Model {
 		const registry = this.#modelRegistry;
 		if (registry.isCatalogModel?.(model) !== true) return model;
 		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) return model;
 		const binding = this.#catalogBinding(model);
-		if (binding === "current") return model;
+		if (binding === "current") {
+			this.#assertChatRoleModel(model);
+			return model;
+		}
 		if (typeof binding === "string" || !sameModelDispatchConfiguration(registry, model, binding)) return model;
+		this.#assertChatRoleModel(binding);
+		// Never adopt a changed input capability for an already prepared request: media preflight
+		// may have discarded audio/images under the captured row. Leave the captured model so the
+		// dispatch freshness guard refuses the stale request instead of silently dropping content.
+		if (!util.isDeepStrictEqual(model.input, binding.input)) return model;
+		// A smaller context window must still fit the prepared context; otherwise leave the captured
+		// row so dispatch refuses rather than sending unchecked against the refreshed window.
+		if (!this.#contextWindowRebindFits(model, binding, preparedMessages)) return model;
 		// A model-scoped tool change needs prompt preparation and prefix resynchronization
 		// through admission; decline the mid-run rebind so dispatch fails closed on the old row.
 		if (this.#videoToolChangesFor(binding)) return model;
@@ -29313,12 +29356,18 @@ export class AgentSession {
 		if (registry.isCatalogModel?.(model) !== true) return undefined;
 		const decide = (): Promise<void> | undefined => {
 			const binding = this.#catalogBinding(model);
-			const current =
-				binding === "current" ||
-				(typeof binding !== "string" &&
-					(allowLocalMetadataRebind
-						? sameModelDispatchConfiguration(registry, model, binding)
-						: sameModelConfiguration(this.#modelRegistry, model, binding)));
+			let current = binding === "current";
+			if (current) this.#assertChatRoleModel(model);
+			if (!current && typeof binding !== "string") {
+				if (allowLocalMetadataRebind) {
+					current =
+						sameModelDispatchConfiguration(registry, model, binding) &&
+						util.isDeepStrictEqual(model.input, binding.input);
+					if (current) this.#assertChatRoleModel(binding);
+				} else {
+					current = sameModelConfiguration(this.#modelRegistry, model, binding);
+				}
+			}
 			const pending = this.#unsettledCatalog(model);
 			if (!pending && !current) throw new ModelUnavailableError(model);
 			return pending;
@@ -29382,10 +29431,11 @@ export class AgentSession {
 	 * locally rebindable metadata for the same destination; protocol/pin/endpoint changes still
 	 * fail closed through the captured-model assertion.
 	 */
-	#assertActiveModelCurrent(): void {
+	#assertActiveModelCurrent(pendingMessages?: readonly AgentMessage[]): void {
 		const model = this.model;
 		if (!model) return;
-		this.#assertCapturedModelCurrent(this.#resolveProviderRequestModel(model));
+		const preparedMessages = pendingMessages ? [...this.agent.state.messages, ...pendingMessages] : undefined;
+		this.#assertCapturedModelCurrent(this.#resolveProviderRequestModel(model, preparedMessages));
 	}
 
 	/**
@@ -29396,7 +29446,12 @@ export class AgentSession {
 	 */
 	async #revalidateActiveModelBinding(
 		signal: AbortSignal,
-		options: { fallbackResolves?: boolean; streamingSummary?: boolean } = {},
+		options: {
+			fallbackResolves?: boolean;
+			streamingSummary?: boolean;
+			/** Safe only before prompt media preparation: prepared/queued inputs already ran modality preflight. */
+			allowInputCapabilityRebind?: boolean;
+		} = {},
 	): Promise<void> {
 		const registry = this.#modelRegistry;
 		const throwIfCancelled = () => {
@@ -29435,7 +29490,10 @@ export class AgentSession {
 				}
 				continue;
 			}
-			if (candidate === "current") return;
+			if (candidate === "current") {
+				this.#assertChatRoleModel(current);
+				return;
+			}
 			if (candidate === "unavailable") return refuseUnavailable(current);
 			if (candidate === "incompatible") throw new ModelUnavailableError(current);
 			const scope = this.credentialSessionId;
@@ -29501,6 +29559,10 @@ export class AgentSession {
 				continue;
 			}
 			if (!row) throw new ModelUnavailableError(current);
+			this.#assertChatRoleModel(row);
+			if (!options.allowInputCapabilityRebind && !util.isDeepStrictEqual(current.input, row.input)) {
+				throw new ModelUnavailableError(current);
+			}
 			this.#setModelAuthoritatively(row, "temporary-operation");
 			this.#applyPreparedDefaultModelSelectionPrompt(prepared);
 			this.#thinkingLevel = resolveThinkingLevelForModel(row, this.#thinkingLevel);
@@ -39435,7 +39497,7 @@ export class AgentSession {
 						if (seam?.signal?.aborted) throw promptPreflightCancelledError();
 					}
 					seam?.onAttemptPreflight?.();
-					this.#assertActiveModelCurrent();
+					this.#assertActiveModelCurrent(messages);
 					await this.agent.prompt(messages, options);
 					this.#releaseDeferredAgentEndLease(predecessorAgentEnd);
 					return;
@@ -40636,6 +40698,11 @@ export class AgentSession {
 			let effectiveModel = resolveCaptured();
 			if (!effectiveModel || effectiveModel.api !== model.api || (owned && !registry.isCatalogModel(effectiveModel)))
 				throw new ModelUnavailableError(model);
+			this.#assertChatRoleModel(effectiveModel);
+			if (owned && !util.isDeepStrictEqual(model.input, effectiveModel.input))
+				throw new ModelUnavailableError(model);
+			if (owned && !this.#contextWindowRebindFits(model, effectiveModel, snapshot.messages))
+				throw new ModelUnavailableError(model);
 			const generationBeforeCredential = owned ? registry.getCatalogGeneration() : undefined;
 			if (
 				!sameModelConfiguration(registry, model, effectiveModel) &&
@@ -40659,10 +40726,12 @@ export class AgentSession {
 			this.#assertSessionAdmissionOpen();
 			if (!apiKey) throw new Error(`No API key for ${effectiveModel.provider}/${effectiveModel.id}`);
 			const currentModel = resolveCaptured();
+			if (currentModel) this.#assertChatRoleModel(currentModel);
 			if (
 				!currentModel ||
 				this.credentialSessionId !== scope ||
 				!sameModelDispatchConfiguration(registry, effectiveModel, currentModel) ||
+				(owned && !util.isDeepStrictEqual(effectiveModel.input, currentModel.input)) ||
 				(owned && !util.isDeepStrictEqual(effectiveModel.headers, registry.getRequestHeaders(currentModel, apiKey)))
 			) {
 				throw new Error(
@@ -40672,6 +40741,9 @@ export class AgentSession {
 			// The request-local copy below is not a published row, so the send fence tracks the row itself.
 			let catalogRow = effectiveModel;
 			if (!sameModelConfiguration(registry, effectiveModel, currentModel)) {
+				if (!this.#contextWindowRebindFits(effectiveModel, currentModel, snapshot.messages)) {
+					throw new ModelUnavailableError(model);
+				}
 				catalogRow = currentModel;
 				// Locally rebindable metadata changed while credentials resolved: re-prepare on the current
 				// row while keeping the request-local headers materialized for the resolved credential.
@@ -43687,15 +43759,58 @@ export class AgentSession {
 		};
 	}
 
+	/** Estimate the exact prepared provider context against the compaction heuristic. */
+	#estimatePreparedContextTokens(messages: readonly AgentMessage[]): number {
+		const latestCompaction = getLatestCompactionEntry(this.sessionManager.getBranch());
+		const boundaryTs = latestCompaction ? new Date(latestCompaction.timestamp).getTime() : 0;
+		return this.#estimateContextTokensWith(
+			message => this.#estimateMessageCompactionDeltaTokens(message),
+			boundaryTs,
+			undefined,
+			messages,
+		).tokens;
+	}
+
+	/**
+	 * Whether an already prepared request still fits a replacement model's smaller context window
+	 * under the same size and compaction rules the pre-prompt checks apply.
+	 */
+	#preparedContextFitsWindow(messages: readonly AgentMessage[], contextWindow: number): boolean {
+		if (contextWindow <= 0) return true;
+		const contextTokens = this.#estimatePreparedContextTokens(messages);
+		if (contextTokens > contextWindow) return false;
+		const compactionSettings = this.settings.getGroup("compaction");
+		if (!compactionSettings.enabled || compactionSettings.strategy === "off") return true;
+		const adaptiveCompactionSettings = this.#compactionSettingsWithAdaptiveState(compactionSettings);
+		if (!shouldCompact(contextTokens, contextWindow, adaptiveCompactionSettings, 0)) {
+			return true;
+		}
+		// Match the pre-prompt check: pruning tool output first may avert compaction.
+		const pruneEstimate = estimateToolOutputPruneSavings(this.sessionManager.getBranch(), DEFAULT_PRUNE_CONFIG, {
+			relaxedMinimum: 0,
+			artifactRefMaxChars: PRUNED_ARTIFACT_REF_MAX_CHARS,
+		});
+		return (
+			pruneEstimate.tokensSaved > 0 &&
+			!shouldCompact(
+				Math.max(0, contextTokens - pruneEstimate.tokensSaved),
+				contextWindow,
+				adaptiveCompactionSettings,
+				0,
+			)
+		);
+	}
+
 	#estimateContextTokensWith(
 		estimateMessage: (message: AgentMessage) => number,
 		boundaryTs?: number,
 		knownAnchor?: { index: number; usage: Usage } | undefined,
+		messageList?: readonly AgentMessage[],
 	): {
 		tokens: number;
 		anchored: boolean;
 	} {
-		const messages = this.agent.state.messages;
+		const messages = messageList ?? this.agent.state.messages;
 		let anchor = knownAnchor;
 		if (boundaryTs === undefined) {
 			const latestCompaction = getLatestCompactionEntry(this.sessionManager.getBranch());

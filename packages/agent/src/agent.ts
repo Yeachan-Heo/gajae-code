@@ -625,7 +625,7 @@ export class Agent {
 	#steeringAdmissionFence?: () => boolean;
 	#maintainContext?: AgentLoopConfig["maintainContext"];
 	#beforeModelRequest?: (context: AgentContext) => void | Promise<void>;
-	#resolveProviderRequestModel?: (model: Model) => Model;
+	#resolveProviderRequestModel?: (model: Model, context: AgentContext) => Model;
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#appendOnlyContext?: AppendOnlyContextManager;
 	#promptPrefixTracker = new PromptPrefixTracker();
@@ -1116,7 +1116,7 @@ export class Agent {
 	}
 
 	/** Resolve the provider request model just before dispatch (after credentials resolve). */
-	setProviderRequestModelResolver(fn: ((model: Model) => Model) | undefined): void {
+	setProviderRequestModelResolver(fn: ((model: Model, context: AgentContext) => Model) | undefined): void {
 		this.#resolveProviderRequestModel = fn;
 	}
 

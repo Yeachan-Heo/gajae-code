@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, type AgentTool, CompactionCancelledError } from "@gajae-code/agent-core";
 import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions } from "@gajae-code/ai";
-import { Effort, streamSimple } from "@gajae-code/ai";
+import { Effort, IMAGE_ONLY_CHAT_MESSAGE, streamSimple } from "@gajae-code/ai";
 import { unregisterCustomApis } from "@gajae-code/ai/api-registry";
 import { createMockModel, type MockResponse } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
@@ -155,7 +155,14 @@ function modelsText(entries: ProviderEntry[]): string {
 /** One configured model whose descriptive/request metadata can be changed independently. */
 function metadataModelsText(
 	baseUrl: string,
-	options: { name?: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean } = {},
+	options: {
+		name?: string;
+		contextWindow?: number;
+		maxTokens?: number;
+		reasoning?: boolean;
+		input?: string[];
+		output?: string[];
+	} = {},
 ): string {
 	const lines = [
 		"providers:",
@@ -169,6 +176,8 @@ function metadataModelsText(
 		`        contextWindow: ${options.contextWindow ?? 32768}`,
 		`        maxTokens: ${options.maxTokens ?? 4096}`,
 	];
+	if (options.input) lines.push(`        input: [${options.input.join(", ")}]`);
+	if (options.output) lines.push(`        output: [${options.output.join(", ")}]`);
 	if (options.reasoning)
 		lines.push(
 			"        reasoning: true",
@@ -2392,6 +2401,167 @@ describe("AgentSession active model rebind after a provider configuration change
 				});
 				expect(session.model?.input).toEqual(["text", "image"]);
 				expect(session.agent.state.tools.map(tool => tool.name)).toContain("video_read");
+			});
+
+			it("fails closed when a late input rebind would invalidate prepared audio", async () => {
+				const codexModels = (input: string[]) =>
+					`providers:\n  openai-codex:\n    baseUrl: https://chatgpt.com/backend-api/codex\n    api: openai-codex-responses\n    apiKey: fixture-key\n    models:\n      - id: gpt-6.3-astra\n        name: gpt-6.3-astra\n        input: [${input.join(", ")}]\n        contextWindow: 200000\n        maxTokens: 128000\n`;
+				const { session, registry, modelsPath } = await sdkSetup("https://chatgpt.com/backend-api/codex", {
+					modelsYaml: codexModels(["text", "image"]),
+					toolNames: [],
+					initialProvider: "openai-codex",
+					initialId: "gpt-6.3-astra",
+				});
+				expect(session.canReadAudio()).toBe(false);
+				const requestedModels: Model[] = [];
+				session.agent.streamFn = model => {
+					requestedModels.push(model);
+					return okTextStream(model);
+				};
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("Listen", {
+					audioAttachments: [
+						{ sourcePath: "/tmp/not-read.wav", sourceIdentity: "fixture-audio", mimeType: "audio/wav" },
+					],
+				});
+				await started.promise;
+				await Bun.write(modelsPath, codexModels(["text", "image", "audio"]));
+				await registry.refresh("offline");
+				expect(registry.find("openai-codex", "gpt-6.3-astra")?.input).toEqual(["text", "image", "audio"]);
+				release.resolve();
+
+				await prompting;
+				expect(requestedModels).toHaveLength(0);
+				expect(session.model?.input).toEqual(["text", "image"]);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage:
+						"Provider configuration changed. Model openai-codex/gpt-6.3-astra is no longer available with the current configuration. Choose the model again.",
+				});
+				const promptMessage = session.agent.state.messages.findLast(message => message.role === "user");
+				expect(JSON.stringify(promptMessage?.content)).toContain(
+					"audio not attached: native audio input is unavailable for this request",
+				);
+			});
+
+			it("refuses an image-only output refresh at chat admission", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				await Bun.write(modelsPath, metadataModelsText(a.url, { input: ["text"], output: ["image"] }));
+				await registry.refresh("offline");
+
+				await expect(session.prompt("hello")).rejects.toThrow(IMAGE_ONLY_CHAT_MESSAGE);
+				expect(a.hits.count).toBe(0);
+				expect(session.model?.output).not.toEqual(["image"]);
+			});
+
+			it("fails closed when an image-only output refresh arrives during credential lookup", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url);
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, { input: ["text"], output: ["image"] }));
+				await registry.refresh("offline");
+				release.resolve();
+
+				await prompting;
+				expect(a.hits.count).toBe(0);
+				expect(session.model?.output).not.toEqual(["image"]);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage: IMAGE_ONLY_CHAT_MESSAGE,
+				});
+			});
+
+			it("fails closed when a late contextWindow shrink no longer fits the prepared prompt", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url, {
+					settings: { "compaction.enabled": true },
+				});
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("x".repeat(8_000));
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, { contextWindow: 1024 }));
+				await registry.refresh("offline");
+				release.resolve();
+
+				await prompting;
+				expect(a.hits.count).toBe(0);
+				expect(session.model?.contextWindow).toBe(32_768);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					errorMessage: unavailableMessage,
+				});
+			});
+
+			it("adopts a smaller refreshed contextWindow when the prepared prompt still fits", async () => {
+				const a = endpoint();
+				const { session, registry, modelsPath } = await sdkSetup(a.url, {
+					settings: { "compaction.enabled": true },
+				});
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const resolveApiKey = session.agent.getApiKey!;
+				let gated = false;
+				session.agent.getApiKey = async providerId => {
+					if (!gated) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return resolveApiKey(providerId);
+				};
+
+				const prompting = session.prompt("hello");
+				await started.promise;
+				await Bun.write(modelsPath, metadataModelsText(a.url, { contextWindow: 30_000 }));
+				await registry.refresh("offline");
+				release.resolve();
+
+				await prompting;
+				expect(a.hits.count).toBe(1);
+				expect(session.model?.contextWindow).toBe(30_000);
+				expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
 			});
 
 			it("admits manual compaction after a metadata-only refresh without discovery evidence", async () => {
