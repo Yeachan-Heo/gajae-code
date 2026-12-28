@@ -287,10 +287,14 @@ export function parseManagedSpillCleanupEvidence(
 		record.retainedPlaceholderPath === undefined
 			? undefined
 			: parseEvidencePath(record.retainedPlaceholderPath, journal.transcriptPath, ".gjc-");
+	// A failed native exchange can leave an unverified successor at the
+	// original name. It blocks replay, never authorizes deleting that successor.
 	const retainedUnknownPath =
 		record.retainedUnknownPath === undefined
 			? undefined
-			: parseEvidencePath(record.retainedUnknownPath, journal.transcriptPath, ".gjc-");
+			: active && record.retainedUnknownPath === active.path
+				? active.path
+				: parseEvidencePath(record.retainedUnknownPath, journal.transcriptPath, ".gjc-");
 	return {
 		...(record.spillPath !== undefined ? { spillPath: record.spillPath } : {}),
 		...(record.plannedQuarantinePath !== undefined ? { plannedQuarantinePath: record.plannedQuarantinePath } : {}),

@@ -11,6 +11,7 @@ import { SessionManager } from "../src/session/session-manager";
 import { probeSessionOwners, type SessionOwnerProbe } from "../src/session/session-ownership";
 import {
 	FileSessionStorage,
+	SessionDeleteVerificationError,
 	type SessionDerivedTranscriptIdentity,
 	type SessionStorageSecurityContext,
 } from "../src/session/session-storage";
@@ -236,6 +237,33 @@ test("managed deletion removes derived spill sidecars without touching unrelated
 	expect(await exists(index)).toBe(false);
 	expect(await fs.readFile(unrelated, "utf8")).toBe("keep");
 });
+
+test("managed replay accepts canonical retained evidence without granting replacement cleanup", async () => {
+	const { agentDir, cwd, file, sessionId } = await transcript();
+	const spill = `${file}.spill.capture-original`;
+	await fs.writeFile(spill, "original");
+	const crashed = crashManagedDeletionAfterTranscriptUnlink(file, sessionId);
+	expect(crashed.exitCode, crashed.stderr.toString()).toBe(86);
+	const cleanup = vi.spyOn(FileSessionStorage.prototype, "deleteSessionDerivedArtifacts");
+	try {
+		cleanup.mockImplementationOnce(async (_, authorization) => ({
+			kind: "pending" as const,
+			spillPath: spill,
+			plannedQuarantinePath: authorization.spillFiles[0]!.plannedQuarantinePath,
+			retainedUnknownPath: spill,
+			error: new SessionDeleteVerificationError("identity", "retained successor"),
+		}));
+		const first = await recoverManagedScope(file, cwd, agentDir);
+		expect(first.result.kind).toBe("error");
+		const replay = await recoverManagedScope(file, cwd, agentDir);
+		expect(replay.result.kind).toBe("error");
+		expect(cleanup).toHaveBeenCalledTimes(2);
+		expect(cleanup.mock.calls[1]?.[2]?.retainedUnknownPath).toBe(spill);
+		expect(await fs.readFile(spill, "utf8")).toBe("original");
+	} finally {
+		cleanup.mockRestore();
+	}
+}, 30_000);
 
 test("managed deletion recovers captured spill after transcript unlink and preserves unapproved files", async () => {
 	const { agentDir, cwd, file, sessionId } = await transcript();

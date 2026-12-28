@@ -6037,7 +6037,9 @@ async function publishCleanupCompleted(
 				const artifactsRemovedAttempt =
 					pending.artifactsRemovedAttempt ??
 					(cleanupArtifactsRemoved(scope, tombstone, target, pending.attempt) ? pending.attempt : undefined);
-				const retry = nextCleanupReceipt(target, pending);
+				// Keep any exact detach observed after a crash bound to the new
+				// attempt before rotating the planned quarantine names.
+				const retry = nextCleanupReceipt(target, probePlannedCleanupDetach(target, pending));
 				await publishCleanupPending(
 					scope,
 					tombstone,
