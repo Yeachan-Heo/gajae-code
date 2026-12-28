@@ -1619,6 +1619,33 @@ describe("SDK harness terminal replay recovery", () => {
 		}
 	});
 
+	it("preserves non-admission evidence in a cached startup terminal", async () => {
+		const sdk = await transport();
+		emitFrame({
+			type: "event",
+			payload: {
+				type: "agent_end",
+				sessionId,
+				commandId,
+				outcome: { kind: "failed", reason: "cancelled", admitted: false },
+			},
+		});
+		const delivered: Record<string, unknown>[] = [];
+		const unsubscribe = sdk.onEventFrame?.(frame => delivered.push(frame), commandId);
+		expect(typeof unsubscribe).toBe("function");
+		expect(delivered).toHaveLength(1);
+		expect(delivered[0]).toMatchObject({
+			type: "event",
+			payload: {
+				event_type: "agent_end",
+				event: {
+					commandId,
+					outcome: { kind: "failed", reason: "cancelled", admitted: false },
+				},
+			},
+		});
+	});
+
 	it("drops a replay that resolves after close", async () => {
 		responses = validResponses();
 		let requests = 0;

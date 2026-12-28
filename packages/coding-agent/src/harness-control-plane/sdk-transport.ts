@@ -440,11 +440,15 @@ export async function createSdkSessionTransport(
 				if (id === pendingTerminal?.commandId) pendingTerminal = undefined;
 			}
 			if (terminal && missedEnds && !missedEnds.has(id)) {
-				const outcome = event.outcome as { kind?: unknown; reason?: unknown } | undefined;
+				const outcome = event.outcome as { kind?: unknown; reason?: unknown; admitted?: unknown } | undefined;
 				missedEnds.set(id, {
 					type: "agent_end",
 					commandId: id,
-					outcome: { kind: outcome?.kind, reason: outcome?.reason },
+					outcome: {
+						kind: outcome?.kind,
+						reason: outcome?.reason,
+						...(outcome?.admitted === false ? { admitted: false } : {}),
+					},
 				});
 			}
 		}
