@@ -53,6 +53,51 @@ function checkMarker(store: ManagedSessionDescendantStore, name: string, generat
 		throw new Error("artifact_namespace_mismatch");
 }
 
+function sameDirectoryRoot(left: ManagedDirectoryRoot, right: ManagedDirectoryRoot): boolean {
+	return left.dev === right.dev && left.ino === right.ino && left.canonicalPath === right.canonicalPath;
+}
+
+interface OpenedArtifactNamespace {
+	readonly parent: ManagedSessionDescendantStore;
+	readonly binding: ArtifactNamespaceBinding;
+	readonly control: ManagedSessionDescendantStore;
+	readonly data: ManagedSessionDescendantStore;
+	readonly check: (includeControl?: boolean) => void;
+}
+
+function openValidatedArtifactNamespace(
+	parent: ManagedSessionDescendantStore,
+	binding: ArtifactNamespaceBinding,
+): OpenedArtifactNamespace {
+	parent.assertArtifactNamespaceOwner();
+	const owner = parent.subtreeRootAuthority;
+	if (!sameDirectoryRoot(binding.owner, owner)) throw new Error("artifact_namespace_mismatch");
+	// Opening writable Linux authority may reap old recovery files. First prove
+	// both markers and directory identities using only read-only capabilities.
+	const { generation } = binding;
+	const root = inspectDirectory(parent, DIRECTORY, binding.root);
+	const data = inspectDirectory(root, "payload", binding.payload);
+	let control: ManagedSessionDescendantStore | undefined;
+	const check = (includeControl = true): void => {
+		parent.assertArtifactNamespaceOwner();
+		if (!sameDirectoryRoot(binding.owner, parent.subtreeRootAuthority))
+			throw new Error("artifact_namespace_mismatch");
+		checkMarker(parent, ISSUANCE, generation);
+		checkMarker(root, "generation", generation);
+		data.verifyRootSecurity();
+		if (includeControl && control) {
+			control.verifyRootSecurity();
+			inspectArtifactIdControl(control, generation);
+		}
+	};
+	check();
+	const opened = inspectDirectory(root, "control", binding.control);
+	inspectArtifactIdControl(opened, generation);
+	control = opened;
+	check();
+	return { parent, binding, control: opened, data, check };
+}
+
 /**
  * Offline only. The caller owns a new, isolated session parent, outside the old writer and GC trees.
  * A missing directory is not evidence of a fresh session. Never use this for resume, import or fork.
@@ -106,52 +151,119 @@ export async function createArtifactNamespace(
 	}
 }
 
+interface NamespaceReservation {
+	assertValid(): void;
+	reserve(count: number): number;
+	close(): void;
+}
+
+function createNamespaceReservation(state: OpenedArtifactNamespace): NamespaceReservation {
+	const { generation } = state.binding;
+	let counter: ManagedSessionDescendantStore | undefined;
+	let closed = false;
+	const assertValid = (): void => {
+		if (closed) throw new Error("artifact_namespace_closed");
+		state.check();
+	};
+	const close = (): void => {
+		if (closed) return;
+		closed = true;
+		counter?.close();
+	};
+	const reserve = (count: number): number => {
+		if (closed) throw new Error("artifact_namespace_closed");
+		// Keep invalid-count rejection ahead of control recovery and inspection,
+		// matching the counter primitive's validation order.
+		state.check(false);
+		if (!Number.isSafeInteger(count) || count <= 0) throw new RangeError("invalid_artifact_id_count");
+		state.check(true);
+		if (!counter) {
+			// A stale handle may have been idle since open. Check its current counter
+			// before admitting recovery; reserve revalidates it under retained authority.
+			preflightArtifactReservation(state.control, count, generation);
+			const retained = state.parent.retainExistingSubtree(
+				`${DIRECTORY}/control`,
+				state.control.subtreeRootAuthority,
+			);
+			try {
+				if (!sameDirectoryRoot(retained.subtreeRootAuthority, state.binding.control))
+					throw new Error("artifact_namespace_mismatch");
+				retained.verifyRootSecurity();
+				assertValid();
+			} catch (error) {
+				retained.close();
+				throw error;
+			}
+			counter = retained;
+		}
+		const start = reserveArtifactIds(counter, count, generation);
+		assertValid();
+		return start;
+	};
+	return { assertValid, reserve, close };
+}
+
+/** Internal lease for the ArtifactManager namespace factory; the factory keeps the payload store private. */
+export interface ArtifactNamespaceManagerLease {
+	readonly payload: ManagedSessionDescendantStore;
+	assertValid(): void;
+	reserve(count: number): number;
+	close(): void;
+}
+
+/** Offline only. The ArtifactManager static factory is the sole consumer of this lease. */
+export function openArtifactNamespaceManagerLease(
+	parent: ManagedSessionDescendantStore,
+	binding: ArtifactNamespaceBinding,
+): ArtifactNamespaceManagerLease {
+	const state = openValidatedArtifactNamespace(parent, binding);
+	const reservation = createNamespaceReservation(state);
+	let payload: ManagedSessionDescendantStore | undefined;
+	let closed = false;
+	const close = (): void => {
+		if (closed) return;
+		closed = true;
+		try {
+			reservation.close();
+		} finally {
+			payload?.close();
+		}
+	};
+	try {
+		const retainedPayload = state.parent.retainExistingSubtree(
+			`${DIRECTORY}/payload`,
+			state.data.subtreeRootAuthority,
+		);
+		try {
+			if (!sameDirectoryRoot(retainedPayload.subtreeRootAuthority, binding.payload))
+				throw new Error("artifact_namespace_mismatch");
+			retainedPayload.verifyRootSecurity();
+		} catch (error) {
+			retainedPayload.close();
+			throw error;
+		}
+		payload = retainedPayload;
+		reservation.assertValid();
+		return {
+			payload: retainedPayload,
+			assertValid: reservation.assertValid,
+			reserve: reservation.reserve,
+			close,
+		};
+	} catch (error) {
+		close();
+		throw error;
+	}
+}
+
 /** Reopen only the bound generation. No ensureDirectory, counter repair, or legacy fallback. */
 export function openArtifactNamespace(
 	parent: ManagedSessionDescendantStore,
 	binding: ArtifactNamespaceBinding,
 ): ArtifactNamespace {
-	parent.assertArtifactNamespaceOwner();
-	const owner = parent.subtreeRootAuthority;
-	if (
-		binding.owner.dev !== owner.dev ||
-		binding.owner.ino !== owner.ino ||
-		binding.owner.canonicalPath !== owner.canonicalPath
-	)
-		throw new Error("artifact_namespace_mismatch");
-	// Opening writable Linux authority may reap old recovery files. First prove
-	// both markers and directory identities using only read-only capabilities.
-	const { generation } = binding;
-	const root = inspectDirectory(parent, DIRECTORY, binding.root);
-	const data = inspectDirectory(root, "payload", binding.payload);
-	function check(): void {
-		checkMarker(parent, ISSUANCE, generation);
-		checkMarker(root, "generation", generation);
-		data.verifyRootSecurity();
-	}
-	check();
-	const control = inspectDirectory(root, "control", binding.control);
-	inspectArtifactIdControl(control, generation);
-	check();
-	let counter: ManagedSessionDescendantStore | undefined;
-	let closed = false;
+	const reservation = createNamespaceReservation(openValidatedArtifactNamespace(parent, binding));
 	return Object.freeze({
-		reserve(count: number): number {
-			if (closed) throw new Error("artifact_namespace_closed");
-			check();
-			if (!counter) {
-				// A stale handle may have been idle since open. Check its current counter
-				// before admitting recovery; reserve revalidates it under retained authority.
-				preflightArtifactReservation(control, count, generation);
-				counter = parent.retainExistingSubtree(`${DIRECTORY}/control`, control.subtreeRootAuthority);
-			}
-			const start = reserveArtifactIds(counter, count, generation);
-			check();
-			return start;
-		},
-		close(): void {
-			closed = true;
-			counter?.close();
-		},
+		reserve: (count: number): number => reservation.reserve(count),
+		close: () => reservation.close(),
 	});
 }
