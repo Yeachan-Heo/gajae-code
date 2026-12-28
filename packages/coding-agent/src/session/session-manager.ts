@@ -20313,6 +20313,23 @@ export class SessionManager {
 		if (
 			this.destination.kind === "managed" &&
 			!this.#persistWriter &&
+			(error instanceof PublishedIdentityConflict ||
+				(error instanceof ManagedAppendIdentityMismatchError && this.hasUncertainTranscriptWrite()))
+		) {
+			// A refused repair cannot resolve a previous partial write. A conflict after
+			// publication is itself uncertain, even on the first strict rewrite.
+			this.#strictWriterSettled = true;
+			this.#needsFullRewriteOnNextPersist = false;
+			this.#strictResumeMutationPending = false;
+			this.#latchPersistFailure(error, true);
+			this.#terminalRewriteError = error;
+			const cleanup = await this.#releaseStrictCloseResources();
+			if (cleanup) this.#terminalRewriteError = new AggregateError([error, cleanup]);
+			return { kind: "close_unknown", error: this.#terminalRewriteError };
+		}
+		if (
+			this.destination.kind === "managed" &&
+			!this.#persistWriter &&
 			error instanceof SessionNearLimitRewriteError
 		) {
 			// Strict close has sealed mutation admission: compaction can no longer shrink this
@@ -20376,14 +20393,8 @@ export class SessionManager {
 			(this.#persistError instanceof ManagedAppendIdentityMismatchError ||
 				this.#persistError instanceof PublishedIdentityConflict)
 		) {
-			// A refused repair cannot resolve a previous partial write. Release the stale
-			// owner without retrying the rewrite or reporting a clean close.
-			if (this.hasUncertainTranscriptWrite()) {
-				const failure = this.#persistError;
-				this.#strictWriterSettled = true;
-				const cleanup = await this.#releaseStrictCloseResources();
-				return { kind: "close_unknown", error: cleanup ? new AggregateError([failure, cleanup]) : failure };
-			}
+			if (this.hasUncertainTranscriptWrite() || this.#persistError instanceof PublishedIdentityConflict)
+				return this.#strictRewriteFailure(this.#persistError);
 			this.#needsFullRewriteOnNextPersist = false;
 			this.#diskFullRepairExpected = undefined;
 			this.#plainDiskFullRepairPending = false;
@@ -22137,17 +22148,27 @@ export class SessionManager {
 			write.handedOff = true;
 			try {
 				receipt = predecessor
-					? store.appendExpectedIdentitySync(relativePath, bytes, predecessor, requireIssued ? "staged" : undefined)
+					? store.appendExpectedIdentitySync(
+							relativePath,
+							bytes,
+							predecessor,
+							requireIssued ? "staged" : undefined,
+						)
 					: store.appendSync(relativePath, bytes);
 			} catch (err) {
 				// Never reinterpret a post-write failure based on a later descriptor lookup.
 				const missing = predecessor && isEnoent(err);
-				if (!missing && !isPreWriteIdentityRefusal(err)) {
+				const refused = isPreWriteIdentityRefusal(err);
+				if (!missing && !refused) {
 					if (isPreMutationReplacementRefusal(err)) write.handedOff = false;
 					throw err;
 				}
 				write.handedOff = false;
-				if (requireIssued) throw err;
+				if (requireIssued) {
+					// An issued predecessor cannot be recreated, even if it disappeared.
+					if (refused) throw new ManagedAppendIdentityMismatchError(relativePath);
+					throw err;
+				}
 				if (!predecessor) throw new ManagedAppendIdentityMismatchError(relativePath);
 				let predecessorMissing = false;
 				try {

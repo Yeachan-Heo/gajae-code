@@ -261,7 +261,48 @@ test("reports a disk-full managed append handed to storage as uncertain until a 
 	await sessionManager.close();
 });
 
-test("strict close preserves an uncertain write when its disk-full repair loses ownership", async () => {
+test.each(["identity_mismatch", "source_changed"])("staged %s cannot recreate its predecessor", async code => {
+	const { cwd, destination } = await store();
+	if (destination.kind !== "managed") throw new Error("Expected managed destination");
+	const parent = new ManagedSessionDescendantStore(
+		destination.securityContext.rootAuthority,
+		destination.directory,
+		undefined,
+		undefined,
+		destination.securityContext.profileAgentDir,
+	);
+	cleanups.push(async () => parent.close());
+	const sessionManager = await SessionManager.stagedNestedManaged(
+		path.join(parent.dir, "candidate.jsonl"),
+		destination,
+		parent,
+		undefined,
+		undefined,
+		undefined,
+		cwd,
+	);
+	const file = sessionManager.getSessionFile()!;
+	const leaf = sessionManager.getLeafId();
+	const prototype = ManagedSessionDescendantStore.prototype;
+	using append = vi.spyOn(prototype, "appendExpectedIdentitySync").mockImplementationOnce(() => {
+		fsSync.unlinkSync(file);
+		throw new Error(code);
+	});
+	using replace = vi.spyOn(prototype, "replaceSync");
+	const outcome = await sessionManager.appendMessageDurably(user("refused"));
+	const failure = sessionManager.getAppendIdentityMismatch();
+	expect(failure).toBeInstanceOf(ManagedAppendIdentityMismatchError);
+	expect(outcome).toEqual({ kind: "not_committed", error: failure });
+	expect(append).toHaveBeenCalledTimes(1);
+	expect(sessionManager.getLeafId()).toBe(leaf);
+	expect(isEmbeddedAppendRefused({ sessionManager })).toBe(true);
+	expect(isEmbeddedWriteUncertain({ sessionManager })).toBe(false);
+	expect(await sessionManager.closeStrict()).toMatchObject({ kind: "closed" });
+	expect(replace).not.toHaveBeenCalled();
+	expect(fsSync.existsSync(file)).toBe(false);
+});
+
+async function diskFullRepairWithPeer() {
 	const { cwd, destination } = await store();
 	const sessionManager = SessionManager.create(cwd, destination);
 	sessionManager.appendMessage(user("first"));
@@ -283,6 +324,25 @@ test("strict close preserves an uncertain write when its disk-full repair loses 
 	expect((await sessionManager.appendMessageDurably(user("second"))).kind).toBe("unknown");
 	const peer = `${await Bun.file(file).text()}{"type":"custom","id":"peer","parentId":null,"timestamp":"0","customType":"peer"}\n`;
 	await Bun.write(file, peer);
+	return { sessionManager, file, peer };
+}
+
+test("direct strict close releases a stale disk-full repair without retrying it", async () => {
+	const { sessionManager, file, peer } = await diskFullRepairWithPeer();
+	using replace = vi.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync");
+	const outcome = await sessionManager.closeStrict();
+	const failure = sessionManager.getLatchedPersistenceFailure();
+	expect(failure).toBeInstanceOf(ManagedAppendIdentityMismatchError);
+	expect(outcome).toMatchObject({ kind: "close_unknown", error: failure });
+	expect(isEmbeddedWriteUncertain({ sessionManager })).toBe(true);
+	expect(sessionManager.getEntries()).toHaveLength(0);
+	expect(await sessionManager.closeStrict()).toEqual(outcome);
+	expect(replace).toHaveBeenCalledTimes(1);
+	expect(await Bun.file(file).text()).toBe(peer);
+});
+
+test("strict close preserves an uncertain write when its disk-full repair loses ownership", async () => {
+	const { sessionManager, file, peer } = await diskFullRepairWithPeer();
 	expect(() => sessionManager.appendMessage(user("retry"))).toThrow("managed_append_identity");
 	const failure = sessionManager.getLatchedPersistenceFailure();
 	expect(isEmbeddedWriteUncertain({ sessionManager })).toBe(true);
