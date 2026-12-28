@@ -26584,8 +26584,20 @@ export class AgentSession {
 		await this.#goalRuntime.onThreadResumed();
 		// A force-drop confirmed before hydration can publish its fence while this
 		// restore is in flight; do not leave the restored goal enabled in memory.
+		const holdSessionManager = this.sessionManager;
+		const holdSessionId = holdSessionManager.getSessionId();
+		const holdCwd = holdSessionManager.getCwd();
 		const current = this.#goalModeState;
 		if (current?.enabled && current.goal.id === savedGoal.id && (await this.#isGoalHeld(current.goal))) {
+			if (
+				this.sessionManager !== holdSessionManager ||
+				this.sessionManager.getSessionId() !== holdSessionId ||
+				this.sessionManager.getCwd() !== holdCwd ||
+				this.#goalModeState !== current ||
+				this.#goalModeState?.goal.id !== current.goal.id
+			) {
+				return;
+			}
 			await this.setGoalModeState({ enabled: false, mode: "active", goal: current.goal });
 		}
 	}
