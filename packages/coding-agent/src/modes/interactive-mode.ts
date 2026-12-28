@@ -2395,7 +2395,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	renderSessionContext(
 		sessionContext: SessionContext,
-		options?: { updateFooter?: boolean; populateHistory?: boolean },
+		options?: { updateFooter?: boolean; populateHistory?: boolean; preserveBackgroundTools?: boolean },
 	): void {
 		this.#uiHelpers.renderSessionContext(sessionContext, options);
 	}
@@ -2407,7 +2407,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	): void {
 		if (!this.#initialTranscriptPainted) return;
 		prepareTranscriptRebuild(this.ui, policy);
-		this.#uiHelpers.renderInitialMessages(prebuiltContext, options);
+		this.#uiHelpers.renderInitialMessages(prebuiltContext, {
+			...options,
+			preserveBackgroundTools: policy === "reconcile-same-transcript",
+		});
 	}
 	renderInitialMessages(prebuiltContext?: SessionContext, options?: { preserveExistingChat?: boolean }): void {
 		this.#uiHelpers.renderInitialMessages(prebuiltContext, options);

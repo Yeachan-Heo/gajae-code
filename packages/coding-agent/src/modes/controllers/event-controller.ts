@@ -555,7 +555,13 @@ export class EventController {
 				this.#observeIrcMessage(event.message);
 				return;
 			}
-			const signature = `${event.message.role}:${event.message.customType}:${event.message.timestamp}`;
+			let signature = `${event.message.role}:${event.message.customType}:${event.message.timestamp}`;
+			// Separate delivery batches can be created in the same millisecond.
+			if (event.message.role === "custom" && event.message.customType === "async-result") {
+				const details = event.message.details as { jobs?: { jobId?: string }[]; jobId?: string } | undefined;
+				const ids = Array.isArray(details?.jobs) ? details.jobs.map(job => job?.jobId) : [details?.jobId];
+				signature += `:${JSON.stringify(ids)}`;
+			}
 			if (this.#renderedCustomMessages.has(signature)) {
 				return;
 			}

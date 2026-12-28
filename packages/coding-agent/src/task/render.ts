@@ -493,23 +493,22 @@ function formatOutputInline(data: unknown, theme: Theme, maxWidth = 80): string 
 	return `Output: ${pairs.join(", ")}`;
 }
 
-/**
- * Render the tool call arguments.
- */
-export function renderCall(args: TaskParams, options: RenderResultOptions, theme: Theme): Component {
-	const lines: string[] = [];
+export function taskCardStatus(options: RenderResultOptions): "pending" | "error" | "success" | "info" {
+	if (options.isPartial) return "pending";
 	// A persisted launch receipt is neither a live subscription nor proof of success.
 	const details = options.resultDetails as TaskToolDetails | undefined;
 	const receipts = Array.isArray(details?.results) ? details.results : [];
 	const failed =
 		options.isError || details?.async?.state === "failed" || receipts.some(r => r?.status !== "completed");
-	const icon = options.isPartial
-		? "pending"
-		: failed
-			? "error"
-			: details?.async?.state === "completed" || receipts.length
-				? "success"
-				: "info";
+	if (failed) return "error";
+	if (details?.async) return details.async.state === "completed" ? "success" : "info";
+	return receipts.length ? "success" : "info";
+}
+
+/** Render the tool call arguments. */
+export function renderCall(args: TaskParams, options: RenderResultOptions, theme: Theme): Component {
+	const lines: string[] = [];
+	const icon = taskCardStatus(options);
 	lines.push(renderStatusLine({ icon, title: "Task", description: args.agent }, theme));
 
 	const contextTemplate = args.context ?? "";

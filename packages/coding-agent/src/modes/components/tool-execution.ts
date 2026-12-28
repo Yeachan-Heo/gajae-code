@@ -26,6 +26,7 @@ import { type EditRenderContext, getPerFileEditRenderArgs, getPerFileEditRenderC
 import { getEditRequestTargetInventory, orderedDistinctPaths } from "../../edit/streaming";
 import type { Theme } from "../../modes/theme/theme";
 import { theme } from "../../modes/theme/theme";
+import { taskCardStatus } from "../../task/render";
 import { BASH_DEFAULT_PREVIEW_LINES } from "../../tools/bash";
 import { EVAL_DEFAULT_PREVIEW_LINES } from "../../tools/eval";
 import {
@@ -1474,12 +1475,6 @@ export class ToolExecutionComponent extends Container {
 			this.#displayBuiltWithGraphicsFallback = isTerminalGraphicsFallbackActive();
 			return;
 		}
-		// Set background based on state
-		const bgFn = this.#isPartial
-			? (text: string) => theme.bg("toolPendingBg", text)
-			: this.#result?.isError
-				? (text: string) => theme.bg("toolErrorBg", text)
-				: (text: string) => theme.bg("toolSuccessBg", text);
 
 		// Sync shared mutable render state for component closures
 		this.#renderState.expanded = this.#expanded;
@@ -1488,6 +1483,21 @@ export class ToolExecutionComponent extends Container {
 		this.#renderState.resultDetails = this.#result?.details;
 		this.#renderState.spinnerFrame = this.#spinnerFrame;
 
+		const status =
+			this.#toolName === "task"
+				? taskCardStatus(this.#renderState)
+				: this.#isPartial
+					? "pending"
+					: this.#result?.isError
+						? "error"
+						: "success";
+		const bgFn = (text: string) => {
+			if (status === "info") return text;
+			return theme.bg(
+				status === "pending" ? "toolPendingBg" : status === "error" ? "toolErrorBg" : "toolSuccessBg",
+				text,
+			);
+		};
 		const callOnly = this.#callOnly;
 		// A call the loop rejected carries the loop's failure envelope in place of the
 		// tool's own details. A renderer owns only its own detail shape, so handing it

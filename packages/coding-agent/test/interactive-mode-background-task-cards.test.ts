@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async/job-manager";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
+import { EventController } from "@gajae-code/coding-agent/modes/controllers/event-controller";
 import { InteractiveMode } from "@gajae-code/coding-agent/modes/interactive-mode";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
@@ -245,6 +246,27 @@ describe("background Task cards in InteractiveMode", () => {
 		harness = undefined;
 	});
 
+	it("renders distinct completion batches from the same millisecond once each", async () => {
+		harness = await createHarness(async () => ({ content: "ok" }), { columns: 100, rows: 30 });
+		const { mode } = harness;
+		const controller = new EventController(mode);
+		for (const jobId of ["job-a", "job-b", "job-a"]) {
+			await controller.handleEvent({
+				type: "message_start",
+				message: {
+					role: "custom",
+					customType: "async-result",
+					content: jobId,
+					display: true,
+					timestamp: 123,
+					details: { jobs: [{ type: "task", jobId }] },
+				},
+			});
+		}
+		const text = plain(mode.chatContainer.render(100)).join("\n");
+		expect(text.match(/job-[ab]/g)).toEqual(["job-a", "job-b"]);
+	});
+
 	it("settles background Task cards after the launching turn ended for success, failure, cancel, and partial completion", async () => {
 		const childNames = ["ReceiptE767", "ConflictE767", "FrozenReviewE767", "BriefReviewE767", "CancelMe"];
 		const gates = new Map(childNames.map(name => [name, Promise.withResolvers<void>()]));
@@ -305,10 +327,23 @@ describe("background Task cards in InteractiveMode", () => {
 		expect(mode.pendingTools.get("task-call-a")).not.toBe(originalCard);
 		await terminal.waitForRender();
 		expect(mode.pendingTools.size).toBe(3);
+		const context = session.buildDisplaySessionContext();
+		for (let i = 0; i < 410; i++) {
+			context.messages.push({
+				role: "custom",
+				customType: "notice",
+				display: true,
+				content: `notice ${i}`,
+				timestamp: i,
+			});
+		}
+		mode.rebuildInitialMessages("reconcile-same-transcript", context);
+		expect(mode.pendingTools.size).toBe(3);
 		const cardA = mode.pendingTools.get("task-call-a") as unknown as Component;
 		const cardB = mode.pendingTools.get("task-call-b") as unknown as Component;
 		const cardC = mode.pendingTools.get("task-call-c") as unknown as Component;
 
+		expect(mode.chatContainer.children.includes(cardA)).toBe(true);
 		// Multi-agent partial completion: one child succeeds while the sibling is still running.
 		gates.get("ReceiptE767")!.resolve();
 		await waitFor(

@@ -3,7 +3,7 @@ import { type Component, Container, TUI } from "@gajae-code/tui";
 import { VirtualTerminal } from "../../../../tui/test/virtual-terminal";
 import { resetSettingsForTest, Settings } from "../../../src/config/settings";
 import { ToolExecutionComponent } from "../../../src/modes/components/tool-execution";
-import { initTheme } from "../../../src/modes/theme/theme";
+import { initTheme, theme } from "../../../src/modes/theme/theme";
 import type { AgentProgress } from "../../../src/task/types";
 
 beforeEach(async () => {
@@ -225,7 +225,9 @@ describe("detached background task cards and live-tail admission", () => {
 		const card = new ToolExecutionComponent("task", { agent: "executor" }, {}, undefined, tui);
 		try {
 			card.updateResult(taskResult([taskProgress("Receipt", "pending")], "running"), false);
-			const text = plain(card.render(80)).join("\n");
+			const rendered = card.render(80);
+			expect(rendered.join("\n")).not.toContain(theme.getBgAnsi("toolSuccessBg"));
+			const text = plain(rendered).join("\n");
 			expect(text).toContain("Task: executor");
 			expect(text).toContain("Receipt");
 			expect(text).not.toContain("✔");

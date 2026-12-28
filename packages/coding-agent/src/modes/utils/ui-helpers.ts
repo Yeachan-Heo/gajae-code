@@ -276,6 +276,7 @@ function canMountResumeProgressLease(ctx: Pick<InteractiveModeContext, "ui" | "s
 }
 type TextBlock = { type: "text"; text: string };
 interface RenderInitialMessagesOptions {
+	preserveBackgroundTools?: boolean;
 	preserveExistingChat?: boolean;
 }
 
@@ -850,7 +851,7 @@ export class UiHelpers {
 		options: { updateFooter?: boolean; populateHistory?: boolean; preserveBackgroundTools?: boolean } = {},
 	): void {
 		const previous = options.preserveBackgroundTools ? new Map(this.ctx.pendingTools) : undefined;
-		const restored = new Map<string, ToolExecutionComponent>();
+		const restored = new Set<string>();
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		this.ctx.pendingTools.clear();
 
@@ -1055,11 +1056,12 @@ export class UiHelpers {
 						job.jobId &&
 						component.restoreBackgroundProgress(prior, job.jobId)
 					) {
-						restored.set(message.toolCallId, component);
+						// Keep it in pendingTools so trimChatChildren cannot dispose it.
+						restored.add(message.toolCallId);
 					} else {
 						component.updateResult(message, false, message.toolCallId);
+						this.ctx.pendingTools.delete(message.toolCallId);
 					}
-					this.ctx.pendingTools.delete(message.toolCallId);
 				}
 			} else {
 				// All other messages use standard rendering
@@ -1088,8 +1090,9 @@ export class UiHelpers {
 			this.#renderedIrcInlineComponents.set(record.observationId, this.addRebuiltIrcObservationToChat(record));
 		}
 
-		this.ctx.pendingTools.clear();
-		for (const [id, component] of restored) this.ctx.pendingTools.set(id, component);
+		for (const id of this.ctx.pendingTools.keys()) {
+			if (!restored.has(id)) this.ctx.pendingTools.delete(id);
+		}
 		this.ctx.ui.requestRender();
 	}
 
@@ -1120,6 +1123,7 @@ export class UiHelpers {
 		// Reuse a pre-built context when available (e.g. from navigateTree) to avoid a second O(N) walk.
 		const context = prebuiltContext ?? this.ctx.sessionManager.buildSessionContext();
 		this.ctx.renderSessionContext(context, {
+			...(options.preserveBackgroundTools && { preserveBackgroundTools: true }),
 			updateFooter: true,
 			populateHistory: true,
 		});
