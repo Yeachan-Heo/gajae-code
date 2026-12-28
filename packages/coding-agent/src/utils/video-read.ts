@@ -78,6 +78,7 @@ interface ProbeStream {
 interface VideoInfo {
 	metadata: VideoMetadataWireOutput;
 	stream: number;
+	startTime: number;
 	scalePixels: boolean;
 }
 
@@ -154,9 +155,8 @@ async function probe(input: VideoInput): Promise<VideoInfo> {
 		if (bytes > 8 * 1024 * 1024) throw new MediaDiagnostic(PROBE_FAILED);
 		chunks.push(chunk);
 	});
-	const { streams, format }: { streams: ProbeStream[]; format: { duration?: string } } = JSON.parse(
-		Buffer.concat(chunks).toString(),
-	);
+	const { streams, format }: { streams: ProbeStream[]; format: { duration?: string; start_time?: string } } =
+		JSON.parse(Buffer.concat(chunks).toString());
 	const videos = streams.filter(s => s.codec_type === "video" && s.disposition?.attached_pic !== 1);
 	const video = videos.find(s => s.disposition?.default === 1) ?? videos[0];
 	if (!video) throw new MediaDiagnostic("The file has no video stream.");
@@ -184,6 +184,7 @@ async function probe(input: VideoInput): Promise<VideoInfo> {
 			has_audio: streams.some(s => s.codec_type === "audio"),
 		},
 		stream: video.index,
+		startTime: Number(format.start_time) || 0,
 		scalePixels: aspect !== 1,
 	};
 }
@@ -319,25 +320,34 @@ async function probeFrameTimestamp(
 ): Promise<number | undefined> {
 	let found: number | undefined;
 	let buffered = "";
-	let seen = 0;
+	// Unlike CSV line offsets, explicit frame indexes survive missing PTS and SEI side data.
+	const prefix = `frames.frame.${frameIndex}.best_effort_timestamp_time=`;
 	const stop = new MediaDiagnostic("Frame timestamp located.");
 	try {
 		await decode(
 			input,
 			"ffprobe",
-			["-select_streams", String(info.stream), "-show_entries", "frame=pts_time", "-of", "csv=p=0", input.arg],
+			[
+				"-select_streams",
+				String(info.stream),
+				"-show_entries",
+				"frame=best_effort_timestamp_time",
+				"-of",
+				"flat",
+				input.arg,
+			],
 			chunk => {
 				buffered += Buffer.from(chunk).toString();
 				let newline = buffered.indexOf("\n");
 				while (newline >= 0) {
 					const line = buffered.slice(0, newline).trim();
 					buffered = buffered.slice(newline + 1);
-					if (seen === frameIndex) {
-						const parsed = Number(line);
-						if (line && Number.isFinite(parsed) && parsed >= 0) found = parsed;
+					if (line.startsWith(prefix)) {
+						// ffmpeg input -ss is relative to the container start, not the raw stream PTS.
+						const seconds = Number(line.slice(prefix.length).replaceAll('"', "")) - info.startTime;
+						if (Number.isFinite(seconds)) found = Math.max(0, seconds);
 						throw stop;
 					}
-					seen++;
 					newline = buffered.indexOf("\n");
 				}
 			},
@@ -345,10 +355,6 @@ async function probeFrameTimestamp(
 	} catch (error) {
 		if (input.signal?.aborted) throw new MediaDiagnostic(CANCELLED);
 		if (error !== stop) return undefined;
-	}
-	if (found === undefined && seen === frameIndex && buffered.trim()) {
-		const parsed = Number(buffered.trim());
-		if (Number.isFinite(parsed) && parsed >= 0) found = parsed;
 	}
 	return found;
 }

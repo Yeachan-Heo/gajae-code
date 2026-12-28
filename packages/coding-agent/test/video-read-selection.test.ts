@@ -199,6 +199,21 @@ describe("video_read selection", () => {
 	});
 
 	describe.skipIf(!hasMediaBinaries)("with ffmpeg and ffprobe", () => {
+		it("reports frame PTS on the same timeline as time-based seeks for offset containers", async () => {
+			const file = path.join(testDir.path(), "offset.mp4");
+			runFfmpeg(["-i", color.sourcePath, "-c", "copy", "-output_ts_offset", "5", file]);
+			const ref = await attach(file);
+			for (const frame of [0, 2, 7]) {
+				const selected = await readVideoSelection(ref, { frame });
+				if (typeof selected === "string") throw new Error(selected);
+				const seconds = selected.frames[0].timestamp_seconds;
+				expect(seconds).toBeCloseTo(frame / 5, 3);
+				const sought = await readVideoSelection(ref, { seconds });
+				if (typeof sought === "string") throw new Error(sought);
+				expect(classifyColor(sought.frames[0].image_url)).toBe(classifyColor(selected.frames[0].image_url));
+			}
+		});
+
 		it("reads one exact frame number, its colors, and its real display timestamp", async () => {
 			const result = await readVideoSelection(color, { frame: 7 });
 			if (typeof result === "string") throw new Error(result);
