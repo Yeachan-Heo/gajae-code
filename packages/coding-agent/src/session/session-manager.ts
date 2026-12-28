@@ -22046,7 +22046,6 @@ export class SessionManager {
 
 	#recordCapturedFork(publication: ForkTranscriptPublication | undefined, sessionId: string): void {
 		if (
-			!(this.#storage instanceof FileSessionStorage) ||
 			!publication ||
 			(publication.kind !== "managed" && publication.kind !== "explicit-file") ||
 			!publication.publishedIdentity ||
