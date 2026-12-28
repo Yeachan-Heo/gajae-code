@@ -1,4 +1,4 @@
-import { afterEach, expect, test, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,9 +8,22 @@ import { ExtensionRuntime } from "../src/extensibility/extensions/loader";
 import type { ExtensionFactory, LoadExtensionsResult } from "../src/extensibility/extensions/types";
 import { AgentRegistry } from "../src/registry/agent-registry";
 import { type CreateAgentSessionOptions, createAgentSession } from "../src/sdk";
+import { SDK_BROKER_AUTOSTART_ENV } from "../src/sdk/broker/ensure";
 import { SessionDisposalIncompleteError } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
+
+// Sessions here start SDK hosts that register with the broker for their agent
+// dir, which autostarts a detached broker that outlives this file. Nothing here
+// uses the broker, so run in attach-only mode where registration is a logged no-op.
+const previousBrokerAutostart = process.env[SDK_BROKER_AUTOSTART_ENV];
+beforeAll(() => {
+	process.env[SDK_BROKER_AUTOSTART_ENV] = "0";
+});
+afterAll(() => {
+	if (previousBrokerAutostart === undefined) delete process.env[SDK_BROKER_AUTOSTART_ENV];
+	else process.env[SDK_BROKER_AUTOSTART_ENV] = previousBrokerAutostart;
+});
 
 const cleanups: Array<() => Promise<void>> = [];
 

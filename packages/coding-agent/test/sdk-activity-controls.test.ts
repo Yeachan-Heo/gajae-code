@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@gajae-code/utils";
 import {
@@ -18,6 +18,7 @@ import {
 	isActivityControlOperation,
 	isActivityControlQueryOperation,
 } from "../src/sdk/activity-controls";
+import { SDK_BROKER_AUTOSTART_ENV } from "../src/sdk/broker/ensure";
 import { createSdkSurfacePolicy } from "../src/sdk/host/surface-policy";
 import { JobObservation } from "../src/sdk/job-observation";
 import { createAgentSession } from "../src/sdk/session";
@@ -27,6 +28,18 @@ import { SessionManager } from "../src/session/session-manager";
 import { SessionHeldError } from "../src/session/session-owner-holder";
 import { CronTool, resetCronRegistryForTests } from "../src/tools/cron";
 import type { ToolSession } from "../src/tools/index";
+
+// Sessions here start SDK hosts that register with the broker for their agent
+// dir, which autostarts a detached broker that outlives this file. Nothing here
+// uses the broker, so run in attach-only mode where registration is a logged no-op.
+const previousBrokerAutostart = process.env[SDK_BROKER_AUTOSTART_ENV];
+beforeAll(() => {
+	process.env[SDK_BROKER_AUTOSTART_ENV] = "0";
+});
+afterAll(() => {
+	if (previousBrokerAutostart === undefined) delete process.env[SDK_BROKER_AUTOSTART_ENV];
+	else process.env[SDK_BROKER_AUTOSTART_ENV] = previousBrokerAutostart;
+});
 
 const cleanups: Array<() => Promise<void>> = [];
 

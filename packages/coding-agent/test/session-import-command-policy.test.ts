@@ -207,6 +207,7 @@ async function createAcpPromptFixture(): Promise<AcpPromptFixture> {
 		filtersEmbeddedLaunchEnv: 1,
 		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		exitReceipts: 1,
+		subsessions: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",
