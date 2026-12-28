@@ -364,18 +364,13 @@ test("a missing explicit transcript is created under the requested cwd", async (
 });
 
 test("a missing inherited credential row closes discovered auth storage but not caller settings", async () => {
-	const { root, agentDir, cwd } = await workspace();
+	const { agentDir, cwd } = await workspace();
 	const settings = Settings.isolated();
-	const storage = await AuthStorage.create(path.join(root, "auth.db"));
-	const create = vi.spyOn(AuthStorage, "create").mockResolvedValueOnce(storage);
-	const closeStorage = vi.spyOn(storage, "close");
-	const closeSettings = vi.spyOn(settings, "close");
+	// Inherited discovery constructs the row-scoped store directly, not via AuthStorage.create.
+	using requireRow = vi.spyOn(AuthStorage.prototype, "requirePersistedCredentials");
+	using closeStorage = vi.spyOn(AuthStorage.prototype, "close");
+	using closeSettings = vi.spyOn(settings, "close");
 	cleanups.push(async () => {
-		create.mockRestore();
-		const needsClose = closeStorage.mock.calls.length === 0;
-		closeStorage.mockRestore();
-		closeSettings.mockRestore();
-		if (needsClose) storage.close();
 		await settings.close();
 	});
 	const modelPattern = "openai/gpt-4o";
@@ -401,7 +396,9 @@ test("a missing inherited credential row closes discovered auth storage but not 
 			},
 		}),
 	).rejects.toThrow("Hosted children require the parent's persisted credential row.");
+	expect(requireRow).toHaveBeenCalledWith("openai", 1);
 	expect(closeStorage).toHaveBeenCalledTimes(1);
+	expect(closeStorage.mock.contexts[0]).toBe(requireRow.mock.contexts[0]);
 	expect(closeSettings).not.toHaveBeenCalled();
 });
 
