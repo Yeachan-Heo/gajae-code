@@ -1217,6 +1217,13 @@ function coerceToolResultProviderMetadata(raw: unknown): AgentToolResult["provid
 			return undefined;
 		return raw as AgentToolResult["providerMetadata"];
 	}
+	if (meta.type === "video_file") {
+		const output = meta.output;
+		if (!output || typeof output !== "object" || !("reference" in output)) return undefined;
+		const ref = output.reference;
+		if (!ref || typeof ref !== "object" || !("type" in ref) || ref.type !== "video") return undefined;
+		return raw as AgentToolResult["providerMetadata"];
+	}
 	if (meta.type !== "video_metadata" && meta.type !== "video_read") return undefined;
 	if (typeof meta.output !== "string" && (!meta.output || typeof meta.output !== "object")) return undefined;
 	return raw as AgentToolResult["providerMetadata"];
@@ -7294,7 +7301,9 @@ async function executeToolCalls(
 					record.argumentValidationFailed = true;
 					const normalizedName = stripToolNamespace(toolCall.name);
 					const nameDetail =
-						normalizedName === INTENT_FIELD || normalizedName.length === 0
+						normalizedName === INTENT_FIELD ||
+						normalizedName === LEGACY_INTENT_FIELD ||
+						normalizedName.length === 0
 							? `Tool name missing; \`${INTENT_FIELD}\` is a parameter, not a tool.`
 							: `Tool name missing; \`${toolCall.name}\` is not a valid tool name.`;
 					throw markDesignedError(

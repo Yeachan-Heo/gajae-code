@@ -124,6 +124,7 @@ import {
 	convertResponsesAssistantMessage,
 	convertResponsesInputContent,
 	createInitialResponsesAssistantMessage,
+	hasReadVideoFileFrames,
 	isOpenAIResponsesProgressEvent,
 	normalizeResponsesToolCallIdForTransform,
 	processResponsesStream,
@@ -388,6 +389,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 			const premiumRequestsTotal = copilotPremiumRequests;
 			const providerSessionState = getOpenAIResponsesProviderSessionState(model, options?.providerSessionState);
 			let { params } = buildParams(model, context, options, providerSessionState, cacheRetention, baseUrl);
+			const nativeReadVideoFrames = Array.isArray(params.input) && hasReadVideoFileFrames(params.input);
 			const replacementPayload = await options?.onPayload?.(
 				params,
 				undefined,
@@ -400,16 +402,23 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 			// A payload hook can change the wire model, remove tools or replace the entire
 			// input. Recheck the actual outgoing request, not the pre-hook snapshot.
 			rejectVideoReadToolChoice(params.tool_choice);
-			let videoReadOffered = false;
 			const nativeTool = params.tools?.find(tool => (tool.type as string) === "video_read");
+			const nativeVideoOffered =
+				!!nativeTool &&
+				"execution" in nativeTool &&
+				nativeTool.execution === "client" &&
+				params.model === model.id &&
+				canSendVideo(model, context, baseUrl);
+			if (
+				nativeReadVideoFrames &&
+				(!nativeVideoOffered || !Array.isArray(params.input) || !hasResponsesVideoItems(params.input))
+			) {
+				throw new Error("A request hook changed the model or tools. Video frames were not sent.");
+			}
+			let videoReadOffered = false;
 			const withAudio = Array.isArray(params.input) && hasResponsesAudio(params.input);
 			if (withAudio || nativeTool || (Array.isArray(params.input) && hasResponsesVideoItems(params.input))) {
-				videoReadOffered =
-					!!nativeTool &&
-					"execution" in nativeTool &&
-					nativeTool.execution === "client" &&
-					params.model === model.id &&
-					canSendVideo(model, context, baseUrl);
+				videoReadOffered = nativeVideoOffered;
 				if (Array.isArray(params.input))
 					params.input = finalizeVideoInput(params.input, videoReadOffered, {
 						messages: context.messages,
@@ -775,7 +784,7 @@ export function buildParams(
 	const videoEnabled = canSendVideo(model, context, resolvedBaseUrl);
 	const conversationMessages = repairOrphanResponsesToolOutputs(
 		finalizeVideoInput(
-			convertConversationMessages(model, context, strictResponsesPairing, providerSessionState),
+			convertConversationMessages(model, context, strictResponsesPairing, providerSessionState, videoEnabled),
 			videoEnabled,
 			{ audio: modelSupportsAudioInput(model, resolvedBaseUrl), messages: context.messages },
 		),
@@ -930,6 +939,7 @@ function convertConversationMessages(
 	context: Context,
 	strictResponsesPairing: boolean,
 	providerSessionState: OpenAIResponsesProviderSessionState | undefined,
+	videoEnabled: boolean,
 ): ResponseInput {
 	const messages: ResponseInput = [];
 	let knownCallIds = new Set<string>();
@@ -954,6 +964,7 @@ function convertConversationMessages(
 			strictResponsesPairing,
 			knownCallIds,
 			customCallIds,
+			{ videoFileEnabled: videoEnabled },
 		);
 		pendingToolResults = [];
 	};
