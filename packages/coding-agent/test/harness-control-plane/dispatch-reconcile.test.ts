@@ -1194,36 +1194,38 @@ describe("durable harness dispatch reconciliation", () => {
 		).toHaveLength(0);
 	});
 
-	it("keeps operate retryable after a non-admitted preflight cancellation before agent_start", async () => {
-		const transport = new DurableHostTransport();
-		transport.skipStart = true;
-		transport.terminalOutcomeBeforeAck = { kind: "failed", admitted: false };
-		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
-		const info = await owner.start();
+	for (const maxIterations of [0, 2] as const) {
+		it(`keeps operate retryable after a non-admitted preflight cancellation before agent_start (budget=${maxIterations})`, async () => {
+			const transport = new DurableHostTransport();
+			transport.skipStart = true;
+			transport.terminalOutcomeBeforeAck = { kind: "failed", admitted: false };
+			owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+			const info = await owner.start();
 
-		const operated = (await callEndpoint(info.socketPath, {
-			verb: "operate",
-			input: { goal: "cancelled preflight", maxIterations: 2 },
-		})) as Record<string, unknown>;
-		expect(operated.ok).toBe(false);
-		expect((operated.evidence as Record<string, unknown>).operate).toMatchObject({
-			completed: false,
-			lifecycle: "observing",
+			const operated = (await callEndpoint(info.socketPath, {
+				verb: "operate",
+				input: { goal: "cancelled preflight", maxIterations },
+			})) as Record<string, unknown>;
+			expect(operated.ok).toBe(false);
+			expect((operated.evidence as Record<string, unknown>).operate).toMatchObject({
+				completed: false,
+				lifecycle: "observing",
+			});
+			const state = await readSessionState(root, SID);
+			expect(state?.lifecycle).toBe("observing");
+			expect(state?.blockers).toEqual([]);
+			expect(state?.pendingDispatch).toBeUndefined();
+
+			transport.skipStart = false;
+			transport.terminalOutcomeBeforeAck = undefined;
+			const retry = (await callEndpoint(info.socketPath, {
+				verb: "submit",
+				input: { prompt: "retry after cancellation" },
+			})) as Record<string, unknown>;
+			expect(retry.ok).toBe(true);
+			expect((retry.evidence as Record<string, unknown>).accepted).toBe(true);
 		});
-		const state = await readSessionState(root, SID);
-		expect(state?.lifecycle).toBe("observing");
-		expect(state?.blockers).toEqual([]);
-		expect(state?.pendingDispatch).toBeUndefined();
-
-		transport.skipStart = false;
-		transport.terminalOutcomeBeforeAck = undefined;
-		const retry = (await callEndpoint(info.socketPath, {
-			verb: "submit",
-			input: { prompt: "retry after cancellation" },
-		})) as Record<string, unknown>;
-		expect(retry.ok).toBe(true);
-		expect((retry.evidence as Record<string, unknown>).accepted).toBe(true);
-	});
+	}
 
 	it("blocks operate finalization when its prompt ends with a failed outcome", async () => {
 		const transport = new DurableHostTransport();

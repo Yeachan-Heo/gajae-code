@@ -143,8 +143,15 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 			: initial?.reason === "no-agent-start-within-timeout"
 				? "submitted"
 				: "observing";
-	// A turn can finish before the ACK. Classify it once even without a polling budget.
-	if (maxIterations <= 0 && accepted && (opts.finalizing || (await opts.isFinalizing?.()))) maxIterations = 1;
+	const refusedBeforeStart = initial?.reason === "no-agent-start-within-timeout";
+	// A turn can finish or refuse before the ACK. Classify it once even without a
+	// polling budget so a restored pre-start refusal is not persisted as submitted.
+	if (
+		maxIterations <= 0 &&
+		(accepted || refusedBeforeStart) &&
+		(opts.finalizing || refusedBeforeStart || (await opts.isFinalizing?.()))
+	)
+		maxIterations = 1;
 	let iterations = 0;
 
 	while (iterations < maxIterations) {

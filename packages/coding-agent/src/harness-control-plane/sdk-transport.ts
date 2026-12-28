@@ -664,7 +664,15 @@ export async function createSdkSessionTransport(
 		},
 		async reconcilePrompt(clientRef: string): Promise<PromptReconciliationResult> {
 			if (!supportsPromptCorrelation()) return { status: "unsupported" };
-			return promptReconciliation(await client.query("turn.result", { kind: "prompt", clientRef }), clientRef);
+			const reconciled = promptReconciliation(
+				await client.query("turn.result", { kind: "prompt", clientRef }),
+				clientRef,
+			);
+			if (live && (reconciled.status === "accepted" || reconciled.status === "in_flight") && !pendingTerminal) {
+				pendingTerminal = { commandId: reconciled.commandId, retryOnObservation: false };
+				if (reconnectEpoch > 0) void recoverTerminal(pendingTerminal);
+			}
+			return reconciled;
 		},
 		eventCursor: () => cursor,
 		async waitForAgentStart(
