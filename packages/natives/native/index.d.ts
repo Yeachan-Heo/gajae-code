@@ -564,7 +564,7 @@ export declare class RecoveryFsRoot {
   /**
    * Publish one immutable artifact leaf directly beneath this retained root.
    * The bytes are written and synced in an anonymous `O_TMPFILE` inode and
-   * then linked no-replace with `linkat(AT_EMPTY_PATH)`, so an interrupted
+   * then linked no-replace through a pinned procfs fd, so an interrupted
    * write never leaves a named staging file behind.
    */
   publishImmutableArtifact(name: string, data: Uint8Array): RecoveryFsResult

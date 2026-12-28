@@ -1944,7 +1944,7 @@ export class ManagedSessionDescendantStore {
 
 	/** Inspect every existing prefix, even on a miss. Never open a recovery domain for lookup. */
 	inspectArtifactBucket(relativePath: string): ManagedDirectoryRoot | null {
-		if (!/^shards(?:\/[0-9a-f]{2}){6}$/.test(relativePath)) throw new Error("unsafe_artifacts");
+		if (!/^\+0\.shards(?:\/[0-9a-f]{2}){6}$/.test(relativePath)) throw new Error("unsafe_artifacts");
 		this.verifyRootSecurity();
 		let current = this.#subtreeRoot;
 		for (const component of relativePath.split("/")) {

@@ -21,7 +21,7 @@ async function setup() {
 	const parent = new ManagedSessionDescendantStore(managedDirectoryRoot(dir), dir);
 	stores.push(parent);
 	const binding = await createArtifactNamespace(parent);
-	const shard = path.join(binding.payload.canonicalPath, "shards/00/00/00/00/00/00");
+	const shard = path.join(binding.payload.canonicalPath, "+0.shards/00/00/00/00/00/00");
 	return { parent, binding, shard };
 }
 
@@ -35,22 +35,37 @@ afterEach(async () => {
 
 describe.skipIf(process.platform !== "linux")("offline committed artifact groups", () => {
 	for (const groupFirst of [false, true]) {
-		it(`reserves the shard root across flat and grouped writes (groupFirst=${groupFirst})`, async () => {
+		it(`keeps flat shards files alongside the reserved group root (groupFirst=${groupFirst})`, async () => {
 			const { parent, binding } = await setup();
 			const manager = ArtifactManager.openNamespaceManager(parent, binding);
+			const payload = binding.payload.canonicalPath;
 			try {
 				if (groupFirst) expect(publishArtifactGroup(parent, binding, [first]).start).toBe(0);
-				await expect(manager.publishNamedNoReplace("shards", first.bytes)).rejects.toThrow(
-					"artifact_namespace_reserved_name",
-				);
-				await expect(manager.replaceNamed("SHARDS", "flat")).rejects.toThrow("artifact_namespace_reserved_name");
+				await manager.publishNamedNoReplace("shards", first.bytes);
 				await manager.publishNamedNoReplace("shards.log", second.bytes);
+				const shardsBefore = await fsp.stat(path.join(payload, "shards"), { bigint: true });
+				const shardsLogBefore = await fsp.stat(path.join(payload, "shards.log"), { bigint: true });
+				for (const reserved of ["0.shards", "0.SHARDS"]) {
+					await expect(manager.publishNamedNoReplace(reserved, first.bytes)).rejects.toThrow(
+						"artifact_namespace_reserved_name",
+					);
+					await expect(manager.replaceNamed(reserved, "flat")).rejects.toThrow("artifact_namespace_reserved_name");
+				}
+				for (const reserved of ["+0.shards", "+0.SHARDS"]) {
+					await expect(manager.publishNamedNoReplace(reserved, first.bytes)).rejects.toThrow(
+						"Unsafe named artifact",
+					);
+					await expect(manager.replaceNamed(reserved, "flat")).rejects.toThrow("Unsafe named artifact");
+				}
 				const id = await manager.save("flat", "bash");
 				expect(id).toBe(groupFirst ? "1" : "0");
 				if (!groupFirst) expect(publishArtifactGroup(parent, binding, [first]).start).toBe(1);
 				expect(readCommittedArtifact(parent, binding, groupFirst ? 0 : 1)?.bytes).toEqual(first.bytes);
 				expect(await manager.readRange(id)).toBe("flat");
-				expect(await Bun.file(path.join(binding.payload.canonicalPath, "shards.log")).text()).toBe("right");
+				expect(await Bun.file(path.join(payload, "shards")).text()).toBe("left");
+				expect(await Bun.file(path.join(payload, "shards.log")).text()).toBe("right");
+				expect((await fsp.stat(path.join(payload, "shards"), { bigint: true })).ino).toBe(shardsBefore.ino);
+				expect((await fsp.stat(path.join(payload, "shards.log"), { bigint: true })).ino).toBe(shardsLogBefore.ino);
 			} finally {
 				manager.close();
 			}
@@ -261,7 +276,7 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact groups
 	it("rejects a linked shard ancestor even when the selected bucket is absent", async () => {
 		const { parent, binding } = await setup();
 		const sibling = await fsp.mkdtemp(path.join(parent.dir, "peer-"));
-		await fsp.symlink(sibling, path.join(binding.payload.canonicalPath, "shards"));
+		await fsp.symlink(sibling, path.join(binding.payload.canonicalPath, "+0.shards"));
 		expect(() => readCommittedArtifact(parent, binding, 8)).toThrow("symlink");
 		expect(() => publishArtifactGroup(parent, binding, [first])).toThrow("artifact_group_unpublished");
 		expect(await fsp.readdir(sibling)).toEqual([]);

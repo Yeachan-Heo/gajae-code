@@ -44,7 +44,7 @@ function bucketPath(id: number): string {
 	const hex = Math.floor(id / 64)
 		.toString(16)
 		.padStart(12, "0");
-	return `shards/${hex.match(/../g)!.join("/")}`;
+	return `+0.shards/${hex.match(/../g)!.join("/")}`;
 }
 
 function readLeaf(store: ManagedSessionDescendantStore, name: string, limit: number, expected?: string): Buffer | null {

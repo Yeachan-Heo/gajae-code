@@ -2018,7 +2018,7 @@ impl RecoveryFsRoot {
 
 	/// Publish one immutable artifact leaf directly beneath this retained root.
 	/// The bytes are written and synced in an anonymous `O_TMPFILE` inode and
-	/// then linked no-replace with `linkat(AT_EMPTY_PATH)`, so an interrupted
+	/// then linked no-replace through a pinned procfs fd, so an interrupted
 	/// write never leaves a named staging file behind.
 	#[napi]
 	pub fn publish_immutable_artifact(&self, name: String, data: Uint8Array) -> RecoveryFsResult {
@@ -5753,10 +5753,47 @@ fn immutable_artifact_open_error(error: &std::io::Error) -> &'static str {
 }
 
 #[cfg(target_os = "linux")]
-/// Map a `linkat(AT_EMPTY_PATH)` failure without weakening no-replace
-/// authority. `EEXIST` proves another name already owns the destination;
-/// unsupported flags or an un-linkable anonymous inode fail closed instead of
-/// trying a `/proc/self/fd` detour or deleting anything.
+/// Do not require CAP_DAC_READ_SEARCH for linkat(AT_EMPTY_PATH). Start at
+/// the kernel procfs root, not an arbitrary fd directory or a proc subtree.
+/// Resolve the current thread's fd directory without crossing a mount or
+/// following a magic link. Only the final numeric fd is a magic link.
+fn artifact_fd_directory(proc_root: &File) -> Result<File, &'static str> {
+	let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+	// SAFETY: proc_root remains open and stat is writable for the syscall.
+	if unsafe { libc::fstatfs(proc_root.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+		return Err("unsupported_filesystem");
+	}
+	// SAFETY: fstatfs succeeded above.
+	let stat = unsafe { stat.assume_init() };
+	if stat.f_type != libc::PROC_SUPER_MAGIC
+		|| proc_root.metadata().map_err(|_| "io_error")?.ino() != 1
+	{
+		return Err("unsupported_filesystem");
+	}
+	// SAFETY: open_how is the kernel integer-only ABI, initialized to zero
+	// as required for all unused and future fields.
+	let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+	how.flags = (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
+	how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_MAGICLINKS;
+	// SAFETY: retained root, static relative name and a live open_how of the
+	// supplied size.
+	let fd = unsafe {
+		libc::syscall(
+			libc::SYS_openat2,
+			proc_root.as_raw_fd(),
+			c"thread-self/fd".as_ptr(),
+			&how,
+			std::mem::size_of_val(&how),
+		)
+	};
+	if fd < 0 {
+		return Err("unsupported_filesystem");
+	}
+	// SAFETY: successful openat2 returned a new owned descriptor.
+	Ok(unsafe { File::from_raw_fd(fd as libc::c_int) })
+}
+
+#[cfg(target_os = "linux")]
 fn immutable_artifact_link_error(error: &std::io::Error) -> &'static str {
 	match error.raw_os_error() {
 		Some(libc::EEXIST) => "already_exists",
@@ -5822,8 +5859,7 @@ fn verify_published_immutable_artifact(
 #[cfg(target_os = "linux")]
 /// Publish one immutable artifact leaf beneath the retained root without
 /// creating any named staging file. An `O_TMPFILE` inode is written, synced,
-/// and verified anonymously, then revealed by one no-replace
-/// `linkat(AT_EMPTY_PATH)`.
+/// and verified anonymously, then revealed by one no-replace `linkat`.
 ///
 /// Safety rationale:
 /// - `O_TMPFILE` has no directory entry, so a failure during write, sync, or
@@ -5836,9 +5872,8 @@ fn verify_published_immutable_artifact(
 ///   reported without unlinking or retrying, because deleting a name after the
 ///   link could remove another publisher's artifact and a retry could create a
 ///   second visibility point.
-/// - A `/proc/self/fd` link detour is intentionally absent: this module holds
-///   no real procfs verification authority, so an `AT_EMPTY_PATH` refusal fails
-///   closed instead of trusting a mutable proc path.
+/// - The numeric source is resolved from a retained kernel fd directory. The
+///   owned anonymous file stays live; no path fallback or retry is allowed.
 fn publish_immutable_artifact(
 	root: &File,
 	name: &str,
@@ -5884,17 +5919,23 @@ fn publish_immutable_artifact(
 		// verified, but no directory entry has been created yet.
 		return Err(code);
 	}
-	// SAFETY: `anonymous` is the live unnamed inode, `root` is the retained
-	// directory, `leaf` is a validated single component, and `AT_EMPTY_PATH` asks
-	// the kernel to link the inode referenced by `anonymous`. The call is never
-	// followed by a retry or an unlink on failure.
+	use std::os::unix::fs::OpenOptionsExt;
+	let proc_root = File::options()
+		.read(true)
+		.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_PATH)
+		.open("/proc")
+		.map_err(|_| "unsupported_filesystem")?;
+	let sources = artifact_fd_directory(&proc_root)?;
+	let source = CString::new(anonymous.as_raw_fd().to_string()).map_err(|_| "invalid_path")?;
+	// SAFETY: both directory fds and the anonymous file are live. Only the
+	// source fd magic link is followed, never a destination entry.
 	let linked = unsafe {
 		libc::linkat(
-			anonymous.as_raw_fd(),
-			c"".as_ptr(),
+			sources.as_raw_fd(),
+			source.as_ptr(),
 			root.as_raw_fd(),
 			leaf.as_ptr(),
-			libc::AT_EMPTY_PATH,
+			libc::AT_SYMLINK_FOLLOW,
 		)
 	};
 	if linked != 0 {
@@ -9450,6 +9491,14 @@ mod tests {
 
 	fn publish_immutable(root: &RecoveryFsRoot, name: &str, data: &[u8]) -> RecoveryFsResult {
 		root.publish_immutable_artifact(name.to_owned(), Uint8Array::from(data.to_vec()))
+	}
+
+	#[test]
+	fn immutable_artifact_refuses_imitation_and_subtree_proc_roots() {
+		let fake = TempDir::new();
+		for root in [fake.root(), File::open("/proc/thread-self").expect("proc thread")] {
+			assert_eq!(artifact_fd_directory(&root).unwrap_err(), "unsupported_filesystem");
+		}
 	}
 
 	#[test]
