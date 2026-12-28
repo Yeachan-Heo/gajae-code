@@ -312,7 +312,7 @@ test("session/list loads a host store configured only in the broker launch envir
 	expect(listed.sessions.map(session => session.sessionId)).toEqual([sessionId]);
 });
 
-test("session/list reads the broker-verified host store when local configuration is rejected", async () => {
+test("session/list fails closed when local configuration is rejected and the broker is bound to another provider", async () => {
 	const { root, agentDir, cwd } = await tempRoot("gjc-acp-history-broker-verified-");
 	const vault = path.join(root, "vault");
 	const logicalRoot = path.join(agentDir, "sessions");
@@ -322,10 +322,12 @@ test("session/list reads the broker-verified host store when local configuration
 		"GJC_SESSION_STORAGE_MODULE_REJECTED",
 		"GJC_TEST_VAULT_DIR",
 		"GJC_TEST_VAULT_LOGICAL_ROOT",
+		"GJC_SDK_BROKER_AUTOSTART",
 	] as const;
 	const previous = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
 	delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
 	process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = "1";
+	process.env.GJC_SDK_BROKER_AUTOSTART = "0";
 	process.env.GJC_TEST_VAULT_DIR = vault;
 	process.env.GJC_TEST_VAULT_LOGICAL_ROOT = logicalRoot;
 	restoreEnv.push(() => {
@@ -342,12 +344,10 @@ test("session/list reads the broker-verified host store when local configuration
 	manager.appendMessage({ role: "user", content: "broker verified saved history", timestamp: Date.now() });
 	await manager.ensureOnDisk();
 	await manager.flush();
-	const sessionId = manager.getSessionId();
 	await manager.close();
 	await fakeIndexBroker(agentDir, [], { hostSessionStorageModule: vaultModule });
 	const acp = new AcpAgent(connection([]), { agentDir });
-	const listed = await acp.listSessions({ cwd });
-	expect(listed.sessions.map(session => session.sessionId)).toEqual([sessionId]);
+	await expect(acp.listSessions({ cwd })).rejects.toThrow("SDK broker is not running");
 });
 
 test("session/list omits terminal broker-index rows the configured host store cannot resolve", async () => {
@@ -420,8 +420,8 @@ test("session/list cursor continuation survives broker loss and keeps the verifi
 	const envNames = [HOST_SESSION_STORAGE_MODULE_ENV, "GJC_SESSION_STORAGE_MODULE_REJECTED"] as const;
 	const previous = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
 	const previousAutostart = process.env.GJC_SDK_BROKER_AUTOSTART;
-	delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
-	process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = "1";
+	delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+	process.env[HOST_SESSION_STORAGE_MODULE_ENV] = hostModule;
 	restoreEnv.push(() => {
 		for (const name of envNames) {
 			const value = previous[name];
