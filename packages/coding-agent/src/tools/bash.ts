@@ -47,7 +47,11 @@ import type {
 import type { FoldAdapter } from "../session/fold-coordinator";
 import type { SessionArtifactPublication } from "../session/session-manager";
 import {
+	awaitBoundedArtifactOperation,
+	boundArtifactSaveDiagnostic,
+	DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS,
 	DEFAULT_ARTIFACT_MAX_BYTES,
+	ORIGINAL_ARTIFACT_UNAVAILABLE,
 	OutputSink,
 	type OutputSummary,
 	streamTailUpdates,
@@ -82,8 +86,10 @@ import { expandInternalUrls, type InternalUrlExpansionOptions } from "./bash-ski
 import { longSleepAdvisory } from "./bash-sleep-advisory";
 import { checkComposerBashPolicy } from "./composer-bash-policy";
 import {
+	bashArtifactSaveFailureNotice,
 	formatArtifactReference,
 	formatStyledTruncationWarning,
+	hasBashArtifactFailureNotice,
 	type OutputMeta,
 	resolveBashOutputSinkHeadBytes,
 	resolveBashOutputSinkTailBytes,
@@ -117,7 +123,6 @@ import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 
 export const BASH_DEFAULT_PREVIEW_LINES = 10;
 const BASH_ERROR_MAX_BYTES = 4096;
-const ARTIFACT_SAVE_DIAGNOSTIC_MAX_BYTES = 256;
 const BASH_ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MASTER_CAPABILITY_ENV = "GJC_MASTER_CAPABILITY";
 // Managed-owner env vars that must be scrubbed from child processes.
@@ -168,10 +173,10 @@ const READ_ONLY_BASH_ENV: Record<string, string> = {
 
 export type BashOriginalArtifactSaveResult = BashArtifactSaveResult;
 
-function boundArtifactSaveDiagnostic(error: unknown): string {
-	const message = (error instanceof Error ? error.message : String(error)).replace(/\s+/gu, " ").trim();
-	const normalized = message || "unknown storage error";
-	return truncateHeadBytes(normalized, ARTIFACT_SAVE_DIAGNOSTIC_MAX_BYTES).text;
+function failedArtifactSaveDiagnostic(diagnostic: string): string {
+	return diagnostic.startsWith("failed:") || diagnostic.startsWith("unavailable:")
+		? diagnostic
+		: `failed: ${diagnostic}`;
 }
 
 function summarizeOriginalArtifactSave(
@@ -195,9 +200,9 @@ function artifactSaveResultNotice(
 	result: BashOriginalArtifactSaveResult,
 	hasAlternateCompleteArtifact = false,
 ): string | undefined {
-	if (result.status === "failed") return `Bash output artifact save failed: ${result.diagnostic}`;
+	if (result.status === "failed") return bashArtifactSaveFailureNotice(result.diagnostic);
 	if (result.status === "unavailable" && !hasAlternateCompleteArtifact) {
-		return "Bash output artifact unavailable: full original output could not be stored because artifact storage is unavailable.";
+		return `Bash output artifact unavailable: ${ORIGINAL_ARTIFACT_UNAVAILABLE}`;
 	}
 	return undefined;
 }
@@ -295,6 +300,10 @@ function artifactWriterFailureNotice(result: BashResult | BashInteractiveResult)
 	return `Bash output artifact writer failed: ${normalized}`;
 }
 
+function hasArtifactFailureNotice(text: string, result: BashResult | BashInteractiveResult): boolean {
+	return hasBashArtifactFailureNotice(text, artifactFailureDiagnosticForResult(result));
+}
+
 function completeOutputArtifactAvailable(
 	result: Pick<OutputSummary, "artifactId" | "artifactTruncatedBytes" | "artifactFailureDiagnostic">,
 ): boolean {
@@ -347,7 +356,7 @@ function formatBashFailureMessage(
 	const reference = artifactReferenceForResult(result);
 	if (reference && !artifactReferenceIsReachable(text, result)) suffixParts.push(reference);
 	const writerNotice = artifactWriterFailureNotice(result);
-	if (writerNotice) suffixParts.push(writerNotice);
+	if (writerNotice && !hasArtifactFailureNotice(bodyText, result)) suffixParts.push(writerNotice);
 	if (statusCause) suffixParts.push(statusCause);
 	const suffix = suffixParts.join("\n\n");
 	const separator = bodyText.length > 0 && suffix.length > 0 ? "\n\n" : "";
@@ -400,6 +409,11 @@ async function prepareClientTerminalOutput(
 	if (locallyTruncated && !current.truncated) {
 		artifactSaveResult = await saveBashOriginalArtifact(artifactPublication, current.output);
 		if (artifactSaveResult.status === "saved") appendRawArtifactFooter(summary, artifactSaveResult);
+		else if (artifactSaveResult.status === "failed") {
+			summary.artifactFailureDiagnostic = failedArtifactSaveDiagnostic(artifactSaveResult.diagnostic);
+		} else {
+			summary.artifactFailureDiagnostic = `unavailable: ${ORIGINAL_ARTIFACT_UNAVAILABLE}`;
+		}
 	}
 	const artifactSaveNotice = artifactSaveResult
 		? artifactSaveResultNotice(artifactSaveResult, completeOutputArtifactAvailable(summary))
@@ -475,11 +489,11 @@ function appendArtifactDetails(text: string, result: BashResult | BashInteractiv
 	const reference = artifactReferenceForResult(result);
 	if (reference && !artifactReferenceIsReachable(text, result)) suffixParts.push(reference);
 	const writerNotice = artifactWriterFailureNotice(result);
-	if (writerNotice && !text.includes(writerNotice)) suffixParts.push(writerNotice);
+	if (writerNotice && !hasArtifactFailureNotice(text, result)) suffixParts.push(writerNotice);
 	return suffixParts.length > 0 ? `${text}${text.endsWith("\n") ? "" : "\n"}${suffixParts.join("\n\n")}` : text;
 }
 
-async function saveBashOriginalArtifact(
+async function publishBashOriginalArtifact(
 	artifactPublication: SessionArtifactPublication | undefined,
 	originalText: string,
 ): Promise<BashOriginalArtifactSaveResult> {
@@ -490,6 +504,26 @@ async function saveBashOriginalArtifact(
 	} catch (error) {
 		return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(error) };
 	}
+}
+
+async function saveBashOriginalArtifact(
+	artifactPublication: SessionArtifactPublication | undefined,
+	originalText: string,
+): Promise<BashOriginalArtifactSaveResult> {
+	if (!artifactPublication) return { status: "unavailable" };
+	const timeoutMs = DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
+	const outcome = await awaitBoundedArtifactOperation(() => artifactPublication(originalText, "bash-original"));
+	if (outcome.status === "timed-out") {
+		return { status: "failed", diagnostic: `artifact save timed out after ${timeoutMs}ms` };
+	}
+	if (outcome.status === "busy") {
+		return { status: "failed", diagnostic: "artifact save skipped: pending artifact operation limit reached" };
+	}
+	if (outcome.status === "failed") {
+		return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(outcome.error) };
+	}
+	const artifactId = outcome.value;
+	return artifactId ? summarizeOriginalArtifactSave(artifactId, originalText) : { status: "unavailable" };
 }
 
 function createBashArtifactPublisher(
@@ -1045,15 +1079,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			options.artifactReferenceInBody || shortArtifactInBody
 				? appendArtifactDetails(this.#formatResultOutput(result), result)
 				: this.#formatResultOutput(result);
+		const notices = options.notices?.filter(Boolean) ?? [];
+		const preliminaryText = [baseBody, ...(notices.length > 0 ? ["", ...notices] : [])].join("\n");
 		const writerNotice = artifactWriterFailureNotice(result);
 		const body =
-			writerNotice && !baseBody.includes(writerNotice)
+			writerNotice && !hasArtifactFailureNotice(preliminaryText, result)
 				? `${baseBody}${baseBody.endsWith("\n") ? "" : "\n"}${writerNotice}`
 				: baseBody;
 		const outputLines = [body];
-		const notices = options.notices?.filter(Boolean) ?? [];
 		if (notices.length > 0) outputLines.push("", ...notices);
 		const outputText = outputLines.join("\n");
+		const artifactFailureOwnedByBody =
+			artifactFailureDiagnosticForResult(result) !== undefined && hasArtifactFailureNotice(outputText, result);
 		const details: BashToolDetails = { timeoutSeconds: timeoutSec };
 		if (options.requestedTimeoutSec !== undefined && options.requestedTimeoutSec !== timeoutSec) {
 			details.requestedTimeoutSeconds = options.requestedTimeoutSec;
@@ -1070,6 +1107,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			.truncationFromSummary(result, {
 				direction: "tail",
 				...(shortArtifactInBody ? { noticeOwner: "body" } : {}),
+				...(artifactFailureOwnedByBody ? { artifactFailureNoticeOwner: "body" } : {}),
 			});
 		this.#buildResultText(result, timeoutSec, outputText);
 		return resultBuilder.done();
@@ -1225,7 +1263,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 									awaitingInput.push(chunk);
 								},
 								onMinimizedSave: async originalText =>
-									saveBashOriginalArtifact(options.artifactPublication, originalText),
+									publishBashOriginalArtifact(options.artifactPublication, originalText),
 							});
 					executionResult = result;
 					awaitingInput.dispose();
@@ -1941,7 +1979,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							cursorOffset = slice.nextOffset;
 							dispatchLines(slice.text);
 						},
-						onMinimizedSave: async originalText => saveBashOriginalArtifact(artifactPublication, originalText),
+						onMinimizedSave: originalText => publishBashOriginalArtifact(artifactPublication, originalText),
 					});
 					flushTrailingLine();
 					const resultText = appendArtifactDetails(result.output || "(no output)", result);
@@ -3071,7 +3109,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					onChunk: streamTailUpdates(tailBuffer, onUpdate),
 					// onChunk is throttled and drops chunks; the detector needs all of them.
 					onRawChunk: chunk => awaitingInput.push(chunk),
-					onMinimizedSave: async originalText => saveBashOriginalArtifact(artifactPublication, originalText),
+					onMinimizedSave: originalText => publishBashOriginalArtifact(artifactPublication, originalText),
 					ignoreShellPrefix: this.#isolateRestrictedShell() || directMasterSpawn,
 					// Even an ordinary command name could be a destructive snapshot alias.
 					disableShellSnapshot: true,
