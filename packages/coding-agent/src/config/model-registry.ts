@@ -4255,7 +4255,10 @@ export class ModelRegistry {
 				this.#resumeRebuild();
 			}
 			// Disposal can resolve a queued refresh without ever publishing the new catalog.
-			if (commitGate && !this.#disposed && !configFailed) onCommitPublished?.();
+			// An offline commit reload can load the new configuration before configured discovery
+			// is complete; keep the restart guard until discovery can prove the committed generation,
+			// so a restarted reader still refuses an unrelated fallback.
+			if (commitGate && !this.#disposed && !configFailed && discoveryComplete) onCommitPublished?.();
 			if (
 				!this.#disposed &&
 				!configFailed &&

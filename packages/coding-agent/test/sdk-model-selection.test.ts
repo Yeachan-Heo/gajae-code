@@ -4701,6 +4701,81 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
+		test("an offline commit reload keeps the restart guard while configured discovery is incomplete", async () => {
+			const provider = "fixture-commit";
+			const fallbackProvider = "fixture-fallback";
+			await seedProviders({ [provider]: OLD });
+			const modelsPath = path.join(tempDir, "models.yml");
+			const staged = path.join(tempDir, "staged.yml");
+			await Bun.write(
+				staged,
+				JSON.stringify({
+					providers: {
+						[provider]: {
+							baseUrl: `https://${NEW}`,
+							api: "openai-responses",
+							discovery: { type: "openai-models-list" },
+						},
+						[fallbackProvider]: {
+							baseUrl: `https://${NEW}/v1`,
+							api: "openai-responses",
+							auth: "none",
+							models: [{ id: "fallback-model", name: "Fallback" }],
+						},
+					},
+				}),
+			);
+			const commit = reloadAtCommit(modelRegistry, commitScope);
+			commit.hold(staged);
+			fs.renameSync(staged, modelsPath);
+			commit.release();
+			await commit.reload();
+			expect(providerReloadPending(modelsPath)).toBe(true);
+
+			using _failed = hookFetch(() => new Response(null, { status: 401 }));
+			const error = await startupError({
+				...commitSessionOptions(
+					commitSession(`${provider}/removed`),
+					Settings.isolated({ modelRoles: { default: `${fallbackProvider}/fallback-model` } }),
+				),
+				modelRegistryStartupMutation: { owner: "cli-root", onAttempt: vi.fn() },
+			});
+			expect(error.message).toContain("is no longer available after its provider configuration changed");
+			expect(providerReloadPending(modelsPath)).toBe(true);
+		});
+
+		test("CLI recovery retires the offline commit marker once configured discovery completes", async () => {
+			const provider = "fixture-commit";
+			await seedProviders({ [provider]: OLD });
+			using _hosts = recordHosts(() => ["fallback-model"]);
+			const modelsPath = path.join(tempDir, "models.yml");
+			const staged = path.join(tempDir, "staged.yml");
+			await Bun.write(staged, (await Bun.file(modelsPath).text()).replace(OLD, NEW));
+			const commit = reloadAtCommit(modelRegistry, commitScope);
+			commit.hold(staged);
+			fs.renameSync(staged, modelsPath);
+			commit.release();
+			await commit.reload();
+			await Bun.sleep(0);
+			expect(providerReloadPending(modelsPath)).toBe(true);
+
+			const { session } = await createAgentSession({
+				...commitSessionOptions(
+					commitSession(`${provider}/removed`),
+					Settings.isolated({ modelRoles: { default: `${provider}/fallback-model` } }),
+				),
+				refreshSavedModelProviders: false,
+				modelRegistryStartupMutation: { owner: "cli-root", onAttempt: vi.fn() },
+			});
+			try {
+				expect(session.model?.id).toBe("fallback-model");
+				expect(session.model?.baseUrl).toContain(NEW);
+				expect(providerReloadPending(modelsPath)).toBe(false);
+			} finally {
+				await session.dispose();
+			}
+		});
+
 		test.each([
 			"injected",
 			"unqualified",
