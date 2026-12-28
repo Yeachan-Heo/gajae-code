@@ -3622,20 +3622,16 @@ export class TUI extends Container {
 			// pull committed rows back into view. The manual viewport keeps its cleared
 			// handoff because its displayed slice is not the live frame viewport.
 			const bottomRow = Math.max(1, this.terminal.rows);
-			// Only the first manual handoff may pull history into the screen.
-			// Park subsequent cleared pages at the top so we don't archive
-			// blank rows or restore the same pulled prefix twice.
-			const topParkedClear = manual && this.#manualAnchoredResume !== undefined;
+			// Keep the cursor at the bottom on every handoff. A top-parked
+			// second page would grow without pulling the next history rows.
+			// tmux archives a full display erase, including a temporary page.
+			// Erase its rows individually without moving past the bottom margin.
 			this.#writeTerminal(
-				topParkedClear
-					? "\x1b[H\x1b[0J"
-					: manual
-						? bottomRow > 1
-							? `\x1b[H\x1b[0J\x1b[${bottomRow};1H`
-							: "\x1b[H\x1b[0J"
-						: `\x1b[${bottomRow};1H\x1b[${this.terminal.columns}X`,
+				manual
+					? `\x1b[H${"\x1b[2K\x1b[B".repeat(bottomRow - 1)}\x1b[2K`
+					: `\x1b[${bottomRow};1H\x1b[${this.terminal.columns}X`,
 			);
-			this.#hardwareCursorRow = topParkedClear ? 0 : bottomRow - 1;
+			this.#hardwareCursorRow = bottomRow - 1;
 		} else if (
 			displayedFrameLines > 0 &&
 			(this.#manualViewportTop !== undefined || this.#liveTailActive || pinnedHandoff)
@@ -6154,12 +6150,11 @@ export class TUI extends Container {
 			this.#manualViewportTop = mapped === null ? handoff.manualViewportTop : mapped.start;
 			// Retain the original committed prefix across repeated manual suspends;
 			// a later suspension must not replace it with a frontier that includes
-			// rows that were never admitted to native history. Track rows pulled out
-			// of native history by cumulative host height growth separately from the
-			// height of the latest handoff, because a subsequent shrink does not put
-			// those rows back.
+			// rows that were never admitted to native history. A shrink archives
+			// cleared page rows. Regrowth pulls those back before any more
+			// transcript, so count only growth beyond the tallest handoff.
 			const pending = this.#manualAnchoredResume ?? handoff;
-			const pulled = this.#manualAnchoredResume ? 0 : Math.max(0, height - handoff.height);
+			const pulled = Math.max(0, height - pending.height);
 			if (pulled > 0) {
 				let frontierMapping = this.#findAnchoredHandoffResumeStart(
 					pending.frameLines.slice(0, pending.frontier),
@@ -6180,7 +6175,7 @@ export class TUI extends Container {
 					pending.pulledPrefixTokens = this.#anchoredHandoffTokenOffsetForRow(newLines, boundaryRow);
 				}
 			}
-			pending.height = Math.max(1, height);
+			pending.height = Math.max(pending.height, height);
 			this.#manualAnchoredResume = pending;
 			this.#anchoredHandoff = undefined;
 			this.#scrollbackResumeViewportTop = undefined;

@@ -209,6 +209,61 @@ describe("anchored conversation during normal CLI interaction", () => {
 		}
 	});
 
+	for (const profile of ["all", "except-cursor"] as const) {
+		for (const heights of [
+			[10, 12, 14],
+			[10, 8, 12],
+		]) {
+			it(`restores history after PageUp and 8→${heights.join("→")} handoffs (${profile})`, async () => {
+				class Host extends VirtualTerminal {
+					override readonly resizeReflow = profile;
+				}
+				const term = new Host(40, 8, { isProcessTerminal: true, reflowCursorLine: profile === "all" });
+				const tui = new TUI(term);
+				const chat = new Container();
+				const text = rows("row", 24);
+				const footer = { render: () => ["status", "editor"], invalidate() {} };
+				chat.addChild({ render: () => text.slice(), invalidate() {} });
+				tui.addChild(chat);
+				tui.addChild(footer);
+				tui.setViewportAnchorComponent(chat);
+				tui.setBottomPinnedComponent(footer);
+				tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+				const check = () =>
+					expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual([
+						"prior-shell",
+						...text,
+						"status",
+						"editor",
+					]);
+				try {
+					term.write("prior-shell\r\n");
+					await term.flush();
+					tui.start();
+					await term.waitForRender();
+					expect(tui.scrollViewportPages(-1)).toBe(true);
+					await term.flush();
+					for (const height of heights) {
+						tui.suspend();
+						await term.flush();
+						term.resize(40, height);
+						tui.start();
+						await term.waitForRender();
+					}
+					expect(tui.followLiveViewport()).toBe(true);
+					await term.flush();
+					check();
+					text.push("next reply");
+					tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+					await term.waitForRender();
+					check();
+				} finally {
+					tui.stop();
+				}
+			});
+		}
+	}
+
 	it("keeps a user row pulled into the masked overlap when a split closes", async () => {
 		class Host extends VirtualTerminal {
 			override readonly resizeReflow = "all";
