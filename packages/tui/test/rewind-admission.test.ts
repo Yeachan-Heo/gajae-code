@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { Container, isUnderTerminalMultiplexer, ProcessTerminal, TUI } from "@gajae-code/tui";
+import { Container, CURSOR_MARKER, isUnderTerminalMultiplexer, ProcessTerminal, TUI } from "@gajae-code/tui";
 import { VirtualTerminal, visible } from "./virtual-terminal";
 
 const rows = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => `${prefix}-${index}`);
@@ -209,6 +209,319 @@ describe("anchored conversation during normal CLI interaction", () => {
 		}
 	});
 
+	for (const profile of ["all", "except-cursor"] as const) {
+		for (const heights of [
+			[10, 12, 14],
+			[10, 8, 12],
+		]) {
+			it(`restores history after PageUp and 8→${heights.join("→")} handoffs (${profile})`, async () => {
+				class Host extends VirtualTerminal {
+					override readonly resizeReflow = profile;
+				}
+				const term = new Host(40, 8, { isProcessTerminal: true, reflowCursorLine: profile === "all" });
+				const tui = new TUI(term);
+				const chat = new Container();
+				const text = rows("row", 24);
+				const footer = { render: () => ["status", "editor"], invalidate() {} };
+				chat.addChild({ render: () => text.slice(), invalidate() {} });
+				tui.addChild(chat);
+				tui.addChild(footer);
+				tui.setViewportAnchorComponent(chat);
+				tui.setBottomPinnedComponent(footer);
+				tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+				const check = () =>
+					expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual([
+						"prior-shell",
+						...text,
+						"status",
+						"editor",
+					]);
+				try {
+					term.write("prior-shell\r\n");
+					await term.flush();
+					tui.start();
+					await term.waitForRender();
+					expect(tui.scrollViewportPages(-1)).toBe(true);
+					await term.flush();
+					for (const height of heights) {
+						tui.suspend();
+						await term.flush();
+						term.resize(40, height);
+						tui.start();
+						await term.waitForRender();
+					}
+					expect(tui.followLiveViewport()).toBe(true);
+					await term.flush();
+					check();
+					text.push("next reply");
+					tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+					await term.waitForRender();
+					check();
+				} finally {
+					tui.stop();
+				}
+			});
+		}
+	}
+
+	it("keeps a user row pulled into the masked overlap when a split closes", async () => {
+		class Host extends VirtualTerminal {
+			override readonly resizeReflow = "all";
+		}
+		const term = new Host(40, 12, { isProcessTerminal: true, reflowCursorLine: true });
+		const tui = new TUI(term);
+		const chat = new Container();
+		const text = rows("row", 40);
+		let busy = true;
+		const footer = {
+			render: () => [...(busy ? ["working", "cancel"] : []), `${CURSOR_MARKER}editor`, "border"],
+			invalidate() {},
+		};
+		chat.addChild({ render: () => text.slice(), invalidate() {} });
+		tui.addChild(chat);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(chat);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			busy = false;
+			tui.requestRender();
+			await term.waitForRender();
+			// Herdr pulls history on a wider, taller restore even with the
+			// editor cursor above the border. Induce that pull in xterm too.
+			term.write("\x1b[12;1H");
+			await term.flush();
+			term.resize(80, 14);
+			await term.waitForRender();
+			text.push("row-follow-up");
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			await term.waitForRender();
+			expect(
+				term
+					.getScrollBuffer()
+					.map(line => line.trimEnd())
+					.filter(Boolean),
+			).toEqual([...text, "editor", "border"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	for (const change of ["shorter", "taller", "wrapped", "replaced", "header"] as const) {
+		it(`preserves the body after a ${change} editor handoff and a later reply`, async () => {
+			const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
+			const tui = new TUI(term);
+			tui.setClearOnShrink(false);
+			const chat = new Container();
+			const text = rows("row", 40).map(line => (change === "taller" ? line.padEnd(40, "x") : line));
+			let header = ["welcome", "session", "help"];
+			let editor = change === "wrapped" || change === "replaced" ? "z".repeat(40) : "editor";
+			let busy = change === "shorter";
+			const wrap = (line: string, width: number) => Bun.wrapAnsi(line, width, { hard: true }).split("\n");
+			const footer = {
+				render: (width: number) => [...(busy ? ["working", "cancel"] : []), "status", ...wrap(editor, width)],
+				invalidate() {},
+			};
+			chat.addChild({ render: width => text.flatMap(line => wrap(line, width)), invalidate() {} });
+			tui.addChild({ render: () => header, invalidate() {} });
+			tui.addChild(chat);
+			tui.addChild(footer);
+			tui.setViewportAnchorComponent(chat);
+			tui.setBottomPinnedComponent(footer);
+			tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+			const check = () => {
+				const buffer = term.getScrollBuffer().map(line => line.trimEnd());
+				expect(buffer[0]).toBe("prior-shell");
+				expect(buffer.filter(line => /^(row-|xx|reply)/.test(line)).join("")).toBe(text.join(""));
+				expect(visible(term).slice(-footer.render(term.columns).length)).toEqual(footer.render(term.columns));
+			};
+			try {
+				term.write("prior-shell\r\n");
+				await term.flush();
+				tui.start();
+				await term.waitForRender();
+				busy = change === "taller";
+				if (change === "header") header = ["welcome"];
+				tui.requestRender();
+				await term.waitForRender();
+				for (const width of [20, 40]) {
+					tui.suspend();
+					term.write("> ");
+					await term.flush();
+					term.resize(width, width === 20 ? 11 : 12);
+					if (change === "replaced" && width === 20) {
+						text.push("reply-during");
+						tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+					}
+					if (change !== "wrapped") editor = "editor-draft";
+					tui.start();
+					await term.waitForRender();
+					check();
+					editor = "editor";
+					tui.requestRender();
+					await term.waitForRender();
+					check();
+				}
+				text.push(...rows("reply", 10));
+				tui.setViewportOutputSource({ identity: "chat", revision: 3n });
+				await term.waitForRender();
+				check();
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
+	for (const profile of ["all", "except-cursor", "clip"] as const) {
+		it(`follows a tool completed during a manual handoff while still narrow (${profile})`, async () => {
+			class Host extends VirtualTerminal {
+				override readonly resizeReflow = profile === "clip" ? undefined : profile;
+			}
+			const term = new Host(40, 8, {
+				isProcessTerminal: true,
+				reflowCursorLine: profile === "all",
+				windowsMode: profile === "clip",
+			});
+			const tui = new TUI(term);
+			const body = new Container();
+			const text = rows("row", 24).map(line => line.padEnd(40, "x"));
+			let done = false;
+			body.addChild({
+				render: width => text.flatMap(line => Bun.wrapAnsi(line, width, { hard: true }).split("\n")),
+				invalidate() {},
+			});
+			body.addChild({
+				render: () => [done ? "result" : "pending"],
+				isTranscriptSettled: () => done,
+				invalidate() {},
+			});
+			const footer = { render: () => ["status", "editor"], invalidate() {} };
+			tui.addChild(body);
+			tui.addChild(footer);
+			tui.setViewportAnchorComponent(body);
+			tui.setBottomPinnedComponent(footer);
+			tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+			try {
+				term.write("prior-shell\r\n");
+				await term.flush();
+				tui.start();
+				await term.waitForRender();
+				expect(tui.scrollViewportPages(-1)).toBe(true);
+				await term.flush();
+				for (const width of [20, 40]) {
+					tui.suspend();
+					term.write("> ");
+					await term.flush();
+					expect(visible(term).filter(line => line.startsWith(">"))).toEqual([">"]);
+					term.resize(width, 8);
+					done = true;
+					tui.setViewportOutputSource({ identity: "chat", revision: BigInt(width) });
+					tui.start();
+					await term.waitForRender();
+					if (width === 20) {
+						expect(tui.followLiveViewport()).toBe(true);
+						await term.flush();
+					}
+					expect(
+						term
+							.getScrollBuffer()
+							.map(line => line.trimEnd())
+							.join(""),
+					).toBe(["prior-shell", ...text, "result", "status", "editor"].join(""));
+				}
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
+	for (const [profile, paging, height, narrow] of [
+		["all", "reading", 10, 40],
+		["except-cursor", "reading", 12, 60],
+		["unknown", "reading", 16, 40],
+		["clip", "reading", 9, 40],
+		["all", "reading", 6, 17],
+		["all", "followed", 10, 20],
+		["except-cursor", "reading", 10, 17],
+		["except-cursor", "live", 10, 20],
+		["unknown", "live", 6, 20],
+		["unknown", "reading", 10, 17],
+		["clip", "reading", 6, 17],
+		["clip", "live", 10, 17],
+	] as const) {
+		it(`resumes a ${paging} page after 40×8 → ${narrow}×${height} → 40×8 (${profile})`, async () => {
+			class Host extends VirtualTerminal {
+				override readonly resizeReflow = profile === "all" || profile === "except-cursor" ? profile : undefined;
+			}
+			const term = new Host(40, 8, {
+				isProcessTerminal: true,
+				reflowCursorLine: profile === "all",
+				windowsMode: profile === "clip",
+			});
+			const tui = new TUI(term, undefined, { widthSettleMs: 10 });
+			const body = new Container();
+			const text = rows("row", 24).map(line => `${line}:`.padEnd(40, "x"));
+			body.addChild({
+				render: width => text.flatMap(line => Bun.wrapAnsi(line, width, { hard: true }).split("\n")),
+				invalidate() {},
+			});
+			const footer = { render: () => ["status", "editor"], invalidate() {} };
+			tui.addChild(body);
+			tui.addChild(footer);
+			tui.setViewportAnchorComponent(body);
+			tui.setBottomPinnedComponent(footer);
+			tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+			const check = () =>
+				expect(
+					term
+						.getScrollBuffer()
+						.map(line => line.trimEnd())
+						.join(""),
+				).toBe(["prior-shell", ...text, "status", "editor"].join(""));
+			try {
+				term.write("prior-shell\r\n");
+				await term.flush();
+				tui.start();
+				await term.waitForRender();
+				if (paging !== "live") {
+					expect(tui.scrollViewportPages(-1)).toBe(true);
+					await term.flush();
+					if (paging === "followed") expect(tui.followLiveViewport()).toBe(true);
+				}
+				const followWhileTall = narrow >= 40;
+				for (const [cols, lines] of [
+					[narrow, height],
+					[40, 8],
+				] as const) {
+					tui.suspend();
+					await term.flush();
+					term.resize(cols, lines);
+					if (!followWhileTall) text.push(`during-${cols}`);
+					tui.setViewportOutputSource({ identity: "chat", revision: BigInt(text.length) });
+					tui.start();
+					await term.waitForRender();
+					expect(tui.manualViewportActive).toBe(paging === "reading");
+					expect(visible(term).some(line => line.includes("editor"))).toBe(true);
+					if (followWhileTall) break;
+				}
+				if (paging === "reading") {
+					expect(tui.followLiveViewport()).toBe(true);
+					await term.waitForRender();
+				}
+				check();
+				text.push("next");
+				tui.setViewportOutputSource({ identity: "chat", revision: 99n });
+				await term.waitForRender();
+				check();
+				expect(term.getWriteLog().join("")).not.toMatch(/\x1b\[(?:3J|\?1049h)/);
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
 	for (const [manual, resize, reflowCursorLine] of [
 		[false, false, false],
 		[true, false, false],
@@ -293,17 +606,21 @@ describe("anchored conversation during normal CLI interaction", () => {
 			"Apple Terminal with disabled markers",
 			"psmux",
 			"suspended psmux",
+			"suspended shrink then live restore",
+			"suspended shrink then live restore with cursor reflow",
 		]) {
 			it(`keeps full-width rows once across ${wide} → ${narrow} → ${wide} (${mode})`, async () => {
 				const manual = mode === "manual";
-				const suspended = mode === "suspended psmux";
-				const psmux = suspended || mode === "psmux";
+				const suspendedShrink = mode.startsWith("suspended shrink");
+				const psmux = mode === "suspended psmux" || mode === "psmux";
 				const markers = mode.endsWith("disabled markers") ? { TMUX: "0", STY: "off" } : {};
 				class ProfileTerminal extends VirtualTerminal {
 					override readonly resizeReflow = appleTerminalReflow(psmux ? psmuxMarkers : markers);
 				}
-				const Host = psmux || mode.startsWith("Apple Terminal") ? ProfileTerminal : VirtualTerminal;
-				const term = new Host(wide, 24, { isProcessTerminal: true, windowsMode: psmux });
+				const reflowCursorLine = mode.endsWith("with cursor reflow");
+				const Host =
+					psmux || mode.startsWith("Apple Terminal") || reflowCursorLine ? ProfileTerminal : VirtualTerminal;
+				const term = new Host(wide, 24, { isProcessTerminal: true, windowsMode: psmux, reflowCursorLine });
 				const tui = new TUI(term, undefined, { widthSettleMs: 10 });
 				const body = new Container();
 				const text = rows("row", 72).map(line => `${line}:`.padEnd(wide, "x"));
@@ -336,13 +653,19 @@ describe("anchored conversation during normal CLI interaction", () => {
 						expect(visible(term)).toEqual([...text.slice(29, 51), ...footer]);
 					}
 					for (const width of [narrow, wide]) {
+						const suspended = mode === "suspended psmux" || (suspendedShrink && width === narrow);
 						if (suspended) {
 							tui.suspend();
 							await term.flush();
 						}
-						term.resize(width, 24);
+						term.resize(width, suspendedShrink && width === narrow ? 22 : 24);
 						if (suspended) tui.start();
 						await term.waitForRender();
+						if (suspendedShrink && width === narrow) {
+							// A no-op tick must not discard the retained wrap chain.
+							tui.requestRender();
+							await term.waitForRender();
+						}
 						await Bun.sleep(40);
 						await term.flush();
 						if (manual) {
