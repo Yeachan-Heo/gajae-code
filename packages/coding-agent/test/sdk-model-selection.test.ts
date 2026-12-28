@@ -4789,6 +4789,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			"gate*/live",
 			"vendor/live-*",
 			"vendor/live:extended",
+			"pi/default",
 			"unauthorized",
 		])("static gateway recovery with %s optional discovery", async mode => {
 			const file = path.join(tempDir, "models.yml");
@@ -4824,11 +4825,30 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				} finally {
 					await session.dispose();
 				}
+			} else if (mode === "pi/default") {
+				using refresh = vi.spyOn(modelRegistry, "refresh");
+				const { session } = await createAgentSession({
+					...commitSessionOptions(
+						commitSession(mode),
+						Settings.isolated({ modelRoles: { default: "gateway/live" } }),
+					),
+					modelRegistryStartupMutation: { owner: "cli-root", onAttempt: vi.fn() },
+				});
+				try {
+					expect(refresh.mock.calls.find(call => call[4]?.recoveryProviders)?.[4]?.recoveryProviders).toEqual(
+						new Set(["gateway"]),
+					);
+					expect(session.model).toBeUndefined();
+				} finally {
+					await session.dispose();
+				}
 			} else if (mode.includes("/")) {
 				const error = await startupError({
 					...commitSessionOptions(
 						commitSession(mode),
-						Settings.isolated({ modelRoles: { default: "gateway/static" } }),
+						Settings.isolated({
+							modelRoles: { default: "gateway/static" },
+						}),
 					),
 					modelRegistryStartupMutation: { owner: "cli-root", onAttempt: vi.fn() },
 				});
