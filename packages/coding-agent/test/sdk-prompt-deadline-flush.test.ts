@@ -620,9 +620,16 @@ describe("deadline autosave index rollback (#5623)", () => {
 		},
 	);
 
-	test("preserves intent-to-add inside an excluded runtime directory", async () => {
+	test.each(["new", "tracked empty"])("preserves intent-to-add for a %s excluded file", async kind => {
 		const root = await initRepo("gjc-deadline-runtime-intent-");
 		const file = ".gjc/state/sdk/user.ts";
+		if (kind === "tracked empty") {
+			await Bun.write(path.join(root, file), "");
+			await run(root, ["add", file]);
+			await run(root, ["commit", "-m", "track empty file"]);
+			await run(root, ["rm", "--cached", file]);
+		}
+		const head = await run(root, ["rev-parse", "HEAD"]);
 		await Bun.write(path.join(root, file), "pending\n");
 		await run(root, ["add", "-N", file]);
 		await Bun.write(path.join(root, "work.ts"), "unsaved\n");
@@ -630,7 +637,7 @@ describe("deadline autosave index rollback (#5623)", () => {
 		expect(before).toContain(file);
 		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeUndefined();
 		expect(await run(root, ["ls-files", "--debug", "--", file])).toBe(before);
-		expect(await run(root, ["rev-list", "--count", "HEAD"])).toBe("1\n");
+		expect(await run(root, ["rev-parse", "HEAD"])).toBe(head);
 	});
 
 	test("protects staged gitlinks even when configured to ignore submodule changes", async () => {
