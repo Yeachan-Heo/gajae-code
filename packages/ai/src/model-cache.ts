@@ -2,7 +2,7 @@
  * SQLite-backed model cache for atomic cross-process access.
  * Replaces per-provider JSON files with a single cache.db.
  */
-import { Database } from "bun:sqlite";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { getModelDbPath } from "@gajae-code/utils/dirs";
 import type { Api, Model } from "./types";
 
@@ -208,6 +208,15 @@ function migrateCacheSchema(db: Database): void {
 	}
 }
 
+function runOrderedCacheWrite(db: Database, sql: string, bindings: SQLQueryBindings[]): boolean {
+	const statement = db.query<{ provider_id: string }, SQLQueryBindings[]>(sql);
+	try {
+		return statement.get(...bindings) !== null;
+	} finally {
+		statement.finalize();
+	}
+}
+
 function nextModelCacheOrder(db: Database): number {
 	const select = db.query<{ last_order: number }, []>(
 		`INSERT INTO model_cache_refresh_sequence (id, last_order) VALUES (1, 1)
@@ -326,7 +335,7 @@ export function writeModelCache<TApi extends Api>(
 				models = excluded.models,
 				refresh_order = excluded.refresh_order
 			 WHERE excluded.refresh_order > model_cache.refresh_order
-			   AND excluded.refresh_order > COALESCE((SELECT last_order FROM model_cache_refresh_high_water WHERE provider_id = excluded.provider_id), 0)`,
+			   AND excluded.refresh_order > COALESCE((SELECT last_order FROM model_cache_refresh_high_water WHERE provider_id = ?), 0)`,
 			[
 				providerId,
 				MODEL_CACHE_SCHEMA_VERSION,
@@ -340,6 +349,7 @@ export function writeModelCache<TApi extends Api>(
 				MODEL_CACHE_WITHDRAWAL_EVIDENCE_VERSION,
 				JSON.stringify(models),
 				refreshOrder,
+				providerId,
 			],
 		);
 	} catch {
@@ -367,10 +377,10 @@ export function writeModelCacheIfNewer<TApi extends Api>(
 	withheldModelIds?: readonly string[],
 ): boolean {
 	try {
-		const result = getDb(dbPath).run(
+		return runOrderedCacheWrite(
+			getDb(dbPath),
 			`INSERT INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, dynamic_model_ids, dynamic_model_provenance, discovery_user_agent, withheld_model_ids, withdrawal_evidence_version, models, refresh_order)
-			 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-			 WHERE ? > COALESCE((SELECT last_order FROM model_cache_refresh_high_water WHERE provider_id = ?), 0)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(provider_id) DO UPDATE SET
 				version = excluded.version,
 				updated_at = excluded.updated_at,
@@ -384,7 +394,8 @@ export function writeModelCacheIfNewer<TApi extends Api>(
 				models = excluded.models,
 				refresh_order = excluded.refresh_order
 			 WHERE excluded.refresh_order > model_cache.refresh_order
-			   AND excluded.refresh_order > COALESCE((SELECT last_order FROM model_cache_refresh_high_water WHERE provider_id = excluded.provider_id), 0)`,
+			   AND excluded.refresh_order > COALESCE((SELECT last_order FROM model_cache_refresh_high_water WHERE provider_id = ?), 0)
+			 RETURNING provider_id`,
 			[
 				providerId,
 				MODEL_CACHE_SCHEMA_VERSION,
@@ -398,11 +409,9 @@ export function writeModelCacheIfNewer<TApi extends Api>(
 				MODEL_CACHE_WITHDRAWAL_EVIDENCE_VERSION,
 				JSON.stringify(models),
 				refreshOrder,
-				refreshOrder,
 				providerId,
 			],
 		);
-		return result.changes === 1;
 	} catch {
 		return false;
 	}
@@ -428,24 +437,25 @@ export function insertModelCacheIfAbsent<TApi extends Api>(
 ): boolean {
 	try {
 		const providedRefreshOrder = refreshOrder ?? null;
-		const result = getDb(dbPath).run(
+		return runOrderedCacheWrite(
+			getDb(dbPath),
 			`INSERT INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, dynamic_model_ids, dynamic_model_provenance, discovery_user_agent, withheld_model_ids, withdrawal_evidence_version, models, refresh_order)
-				 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-				 WHERE ? IS NULL OR ? > COALESCE((SELECT last_order FROM model_cache_refresh_high_water WHERE provider_id = ?), 0)
-				 ON CONFLICT(provider_id) DO UPDATE SET
-					version = excluded.version,
-					updated_at = excluded.updated_at,
-					authoritative = excluded.authoritative,
-					static_fingerprint = excluded.static_fingerprint,
-					dynamic_model_ids = excluded.dynamic_model_ids,
-					dynamic_model_provenance = excluded.dynamic_model_provenance,
-					discovery_user_agent = excluded.discovery_user_agent,
-					withheld_model_ids = excluded.withheld_model_ids,
-					withdrawal_evidence_version = excluded.withdrawal_evidence_version,
-					models = excluded.models,
-					refresh_order = excluded.refresh_order
-				 WHERE model_cache.version != excluded.version
-				   AND (? IS NULL OR ? > COALESCE((SELECT last_order FROM model_cache_refresh_high_water WHERE provider_id = excluded.provider_id), 0))`,
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(provider_id) DO UPDATE SET
+				version = excluded.version,
+				updated_at = excluded.updated_at,
+				authoritative = excluded.authoritative,
+				static_fingerprint = excluded.static_fingerprint,
+				dynamic_model_ids = excluded.dynamic_model_ids,
+				dynamic_model_provenance = excluded.dynamic_model_provenance,
+				discovery_user_agent = excluded.discovery_user_agent,
+				withheld_model_ids = excluded.withheld_model_ids,
+				withdrawal_evidence_version = excluded.withdrawal_evidence_version,
+				models = excluded.models,
+				refresh_order = excluded.refresh_order
+			 WHERE model_cache.version != excluded.version
+			   AND (? IS NULL OR ? > COALESCE((SELECT last_order FROM model_cache_refresh_high_water WHERE provider_id = ?), 0))
+			 RETURNING provider_id`,
 			[
 				providerId,
 				MODEL_CACHE_SCHEMA_VERSION,
@@ -462,11 +472,8 @@ export function insertModelCacheIfAbsent<TApi extends Api>(
 				providedRefreshOrder,
 				providedRefreshOrder,
 				providerId,
-				providedRefreshOrder,
-				providedRefreshOrder,
 			],
 		);
-		return result.changes === 1;
 	} catch {
 		return false;
 	}
@@ -501,7 +508,8 @@ export function updateModelCacheIfUnchanged<TApi extends Api>(
 		const nextWithheld = withheldModelIds === undefined ? null : JSON.stringify(withheldModelIds);
 		const expectedModelsJson = JSON.stringify(expectedModels);
 		const nextRefreshOrder = refreshOrder ?? null;
-		const result = getDb(dbPath).run(
+		return runOrderedCacheWrite(
+			getDb(dbPath),
 			`UPDATE model_cache
 			 SET updated_at = ?, authoritative = ?, static_fingerprint = ?, dynamic_model_ids = ?,
 			     dynamic_model_provenance = ?, discovery_user_agent = ?, withheld_model_ids = ?,
@@ -510,7 +518,8 @@ export function updateModelCacheIfUnchanged<TApi extends Api>(
 			   AND dynamic_model_ids IS ? AND dynamic_model_provenance IS ?
 			   AND discovery_user_agent IS ? AND withheld_model_ids IS ? AND models = ?
 			   AND (? IS NULL OR (refresh_order < ?
-			     AND ? > COALESCE((SELECT last_order FROM model_cache_refresh_high_water WHERE provider_id = model_cache.provider_id), 0)))`,
+			     AND ? > COALESCE((SELECT last_order FROM model_cache_refresh_high_water WHERE provider_id = ?), 0)))
+			 RETURNING provider_id`,
 			[
 				updatedAt,
 				authoritative ? 1 : 0,
@@ -532,9 +541,9 @@ export function updateModelCacheIfUnchanged<TApi extends Api>(
 				nextRefreshOrder,
 				nextRefreshOrder,
 				nextRefreshOrder,
+				providerId,
 			],
 		);
-		return result.changes === 1;
 	} catch {
 		return false;
 	}
