@@ -1119,6 +1119,43 @@ describe("owner frame -> observability", () => {
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
 	});
 
+	it.each([
+		["blocked", ["validation-unknown:test"]],
+		["validating", []],
+	] as const)("restores a %s completion written by an older owner without resending", async (lifecycle, blockers) => {
+		const transport = new FrameTransport();
+		const send = spyOn(transport, "sendPrompt");
+		transport.waitForAgentStart = async () => ({ cursor: 1 });
+		owner = finishingOwner(transport);
+		let info = await owner.start();
+		const input = { goal: "finish", maxIterations: 0 };
+		await callEndpoint(info.socketPath, { verb: "operate", input });
+		transport.emit({ type: "agent_end", commandId: "c" });
+		await waitForEventKind("rpc_agent_completed");
+		await owner.stop();
+		const old = await readSessionState(root, SID);
+		if (!old?.completionEventId) throw new Error("missing completion");
+		await writeSessionState(root, { ...old, lifecycle, blockers: [...blockers] });
+
+		const next = new FrameTransport();
+		next.sendPrompt = send;
+		owner = finishingOwner(next);
+		info = await owner.start();
+		expect(await readSessionState(root, SID)).toMatchObject({ lifecycle: "finalizing", blockers });
+		const other = await callEndpoint(info.socketPath, { verb: "operate", input: { ...input, goal: "other" } });
+		expect(other).toMatchObject({ ok: false });
+		const result = await callEndpoint(info.socketPath, { verb: "operate", input });
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(result).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
+		expect(await readSessionState(root, SID)).toMatchObject({
+			completionEventId: old.completionEventId,
+			blockers: [],
+		});
+		await callEndpoint(info.socketPath, { verb: "operate", input });
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
+	});
+
 	it("resumes a matching durable completion after restart without resubmission", async () => {
 		const transport = new FrameTransport();
 		owner = finishingOwner(transport);

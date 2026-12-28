@@ -541,12 +541,14 @@ export class RuntimeOwner {
 			!isTerminal(previous.lifecycle) &&
 			!previous.blockers.includes(FAILED_PROMPT) &&
 			previous.completionEventId &&
-			!previous.promptDispatchPending &&
-			!existing.some(event => event.eventId === previous.completionEventId)
+			!previous.promptDispatchPending
 		) {
-			this.#missingCompletion = { commandId: previous.promptCommandId, eventId: previous.completionEventId };
-			// Older validation writes could displace finalizing before its event append.
-			if (previous.lifecycle !== "finalizing") {
+			const missing = !existing.some(event => event.eventId === previous.completionEventId);
+			if (missing)
+				this.#missingCompletion = { commandId: previous.promptCommandId, eventId: previous.completionEventId };
+			// Older validation writes could displace finalizing before or after its event
+			// append. Restore the fence so a retry never sends a completed command again.
+			if (previous.lifecycle !== "finalizing" && (missing || hasCommandCompletion(previous, existing))) {
 				previous.lifecycle = "finalizing";
 				await this.#framePersistence.writeSessionState(root, previous);
 			}
