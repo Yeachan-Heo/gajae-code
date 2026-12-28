@@ -142,6 +142,29 @@ describe("flushWorktreeOnPromptDeadline", () => {
 		for (const file of runtime) expect(await Bun.file(path.join(state, file)).text()).toBe("runtime\n");
 	});
 
+	test.skipIf(process.platform === "win32")("autosaves a session opened through a linked directory", async () => {
+		const root = await initRepo("gjc-deadline-flush-linked-cwd-");
+		await fsp.mkdir(path.join(root, "nested"));
+		await fsp.symlink("nested", path.join(root, "alias"));
+		await run(root, ["add", "alias"]);
+		await run(root, ["commit", "-m", "link session directory"]);
+		const cwd = path.join(root, "alias");
+		const runtime = ["sdk/session.json", "chat/sdk/session.json", ".sdk-reconciliation/pending.tmp"];
+		for (const file of runtime) await Bun.write(path.join(cwd, ".gjc/state", file), "runtime\n");
+		await Bun.write(path.join(cwd, "work.ts"), "work\n");
+
+		expect(await flushWorktreeOnPromptDeadline(cwd, { explicitOptIn: true })).toBeDefined();
+		const committed = await run(root, ["ls-tree", "-r", "--name-only", "HEAD"]);
+		expect(committed.trim().split("\n").sort()).toEqual(["README.md", "alias", "nested/work.ts"]);
+
+		// State that links back onto project files still stops the autosave.
+		await fsp.rename(path.join(root, "nested/.gjc/state/sdk"), path.join(root, "nested/src"));
+		await fsp.symlink("../../src", path.join(root, "nested/.gjc/state/sdk"));
+		await Bun.write(path.join(cwd, "work.ts"), "edited\n");
+		expect(await flushWorktreeOnPromptDeadline(cwd, { explicitOptIn: true })).toBeUndefined();
+		expect(await run(root, ["show", "HEAD:nested/work.ts"])).toBe("work\n");
+	});
+
 	test("creates no commit when the worktree is already clean", async () => {
 		const root = await initRepo("gjc-deadline-flush-clean-");
 		const headBefore = (await run(root, ["rev-parse", "HEAD"])).trim();

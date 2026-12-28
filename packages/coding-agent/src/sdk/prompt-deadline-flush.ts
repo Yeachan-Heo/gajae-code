@@ -320,7 +320,11 @@ export async function flushWorktreeOnPromptDeadline(
 			);
 			return undefined;
 		}
-		const excluded = autosaveExclusions(worktreeRoot, cwd, agentDir);
+		// The session may have entered its directory through a link inside the worktree.
+		// Git only knows the physical path, so derive the runtime exclusions from that.
+		const [realRoot, realCwd] = await Promise.all([fsp.realpath(worktreeRoot), fsp.realpath(cwd)]);
+		const sessionDir = path.resolve(worktreeRoot, path.relative(realRoot, realCwd));
+		const excluded = autosaveExclusions(worktreeRoot, sessionDir, agentDir);
 		const staging = await stagingExclusions(worktreeRoot, excluded);
 		const paths = [":(top)**", ...staging.map(dir => `:(top,exclude,literal)${dir}`)];
 		const statusText = await git.status(worktreeRoot, { pathspecs: paths, porcelainV1: true, signal: bound });
