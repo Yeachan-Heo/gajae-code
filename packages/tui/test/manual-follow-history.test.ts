@@ -1448,63 +1448,71 @@ describe("host paging and initial paint regressions", () => {
 		}
 	});
 
-	it("keeps a transient nonzero-baseline error from overcommitting rows across a resize", async () => {
-		const term = new VirtualTerminal(48, 8, { isProcessTerminal: true });
-		const tui = new TUI(term);
-		const body = new Container();
-		const initial = rows("message", 12);
-		const next = rows("message", 14);
-		const prefix = new Text(initial.join("\n"), 0, 0);
-		const card = new PreviewCard("pending", 0, 0);
-		body.addChild(prefix);
-		body.addChild(card);
-		const status = new BrokenRenderCard("note", 0, 0);
-		status.fail = false;
-		status.settled = true;
-		const footer = new Text("status\neditor", 0, 0);
-		tui.addChild(body);
-		tui.addChild(status);
-		tui.addChild(footer);
-		tui.setBottomPinnedComponent(footer);
-		tui.setViewportAnchorComponent(body);
-		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
-		const archived = () =>
-			term
-				.getScrollBuffer()
-				.slice(0, -term.rows)
-				.map(line => line.trimEnd());
-		try {
-			tui.start();
-			await term.waitForRender();
-			expect(archived()).toEqual(initial.slice(0, 8));
-
-			prefix.setText(next.join("\n"));
-			status.fail = true;
-			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
-			tui.requestRender();
-			await term.waitForRender();
-			expect(archived()).toEqual(initial.slice(0, 8));
-			expect(visible(term).join("")).toContain("render error");
-
-			term.resize(48, 6);
-			await term.waitForRender();
-
+	for (const bottom of [false, true])
+		it(`keeps a transient nonzero-baseline error from overcommitting rows across a resize (bottom=${bottom})`, async () => {
+			class Host extends VirtualTerminal {
+				readonly resizeAnchor = bottom ? ("bottom" as const) : undefined;
+			}
+			const term = new Host(48, 8, { isProcessTerminal: true });
+			const tui = new TUI(term);
+			const body = new Container();
+			const initial = rows("message", 12);
+			const next = rows("message", 14);
+			const prefix = new Text(initial.join("\n"), 0, 0);
+			const card = new PreviewCard("pending", 0, 0);
+			body.addChild(prefix);
+			body.addChild(card);
+			const status = new BrokenRenderCard("note", 0, 0);
 			status.fail = false;
-			status.setText("note");
-			card.settled = true;
-			card.setText("done");
-			tui.setViewportOutputSource({ identity: "chat", revision: 3n });
-			tui.requestRender();
-			await term.waitForRender();
-			// The failed frame must not displace its first visible row ahead of the missing prefix.
-			expect(
+			status.settled = true;
+			const footer = new Text("status\neditor", 0, 0);
+			tui.addChild(body);
+			tui.addChild(status);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			tui.setViewportAnchorComponent(body);
+			tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+			const archived = () =>
 				term
 					.getScrollBuffer()
-					.map(line => line.trimEnd())
-					.filter(Boolean),
-			).toEqual([...next, "done", "note", "status", "editor"]);
-		} finally {
-			tui.stop();
-		}
-	});
+					.slice(0, -term.rows)
+					.map(line => line.trimEnd());
+			try {
+				tui.start();
+				await term.waitForRender();
+				expect(archived()).toEqual(initial.slice(0, 8));
+
+				prefix.setText(next.join("\n"));
+				status.fail = true;
+				tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+				tui.requestRender();
+				await term.waitForRender();
+				expect(archived()).toEqual(initial.slice(0, 8));
+				expect(visible(term).join("")).toContain("render error");
+
+				if (bottom) {
+					term.write("\x1b[8;1H");
+					await term.flush();
+				}
+				term.resize(48, 6);
+				await term.waitForRender();
+
+				status.fail = false;
+				status.setText("note");
+				card.settled = true;
+				card.setText("done");
+				tui.setViewportOutputSource({ identity: "chat", revision: 3n });
+				tui.requestRender();
+				await term.waitForRender();
+				// The failed frame must not displace its first visible row ahead of the missing prefix.
+				expect(
+					term
+						.getScrollBuffer()
+						.map(line => line.trimEnd())
+						.filter(Boolean),
+				).toEqual([...next, "done", "note", "status", "editor"]);
+			} finally {
+				tui.stop();
+			}
+		});
 });

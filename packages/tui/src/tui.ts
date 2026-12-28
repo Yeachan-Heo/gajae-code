@@ -7525,12 +7525,28 @@ export class TUI extends Container {
 					this.#nativeScrollbackViewportTop = this.#liveTailBaselineViewportTop;
 				}
 			}
-			// A failed admission clears the unproven address range; the admitted
-			// frontier remains the only safe bound for later resize displacement.
-			this.#livePreviewStart =
-				preview?.start ??
-				transcriptPreviewStart ??
-				(failedAdmission ? this.#liveTailBaselineViewportTop : undefined);
+			if (failedAdmission) {
+				// Bottom-retaining hosts can archive the top rows even with the cursor
+				// parked at home. Keep the last proven visible prefix at the frontier,
+				// deferring inserted rows until recovery instead of painting over it.
+				const baseline = this.#liveTailBaselineViewportTop;
+				let bound = baseline;
+				if (this.terminal.resizeAnchor === "bottom" && !diagnosticPage && this.#manualViewportTop === undefined) {
+					const limit = Math.min(this.#livePreviewStart ?? baseline, baseline + height - suffixRowCount - 1);
+					while (bound < limit && bound < newLines.length && this.#liveAdmissionRows[bound] === newLines[bound])
+						bound++;
+					const overflow = newLines.length - height - baseline;
+					if (overflow > 0 && bound > baseline) {
+						newLines.splice(bound, overflow);
+						sourceTranscriptLineCount -= overflow;
+						anchorFrame = null;
+						this.#viewportAnchorFrame = null;
+					}
+				}
+				this.#livePreviewStart = bound;
+			} else {
+				this.#livePreviewStart = preview?.start ?? transcriptPreviewStart;
+			}
 			this.#liveLaneWidth = laneWidth;
 			this.#liveLaneOffset = laneOffset;
 			this.#liveLanePadding = lanePadding;
