@@ -932,6 +932,15 @@ test("preserves a pre-admission refusal marker through the host control protocol
 	expect(unmarked.error).not.toHaveProperty("admitted");
 });
 
+test("marks a blank prompt as refused before admission", async () => {
+	const prompt = OPERATIONS.find(row => row.sdkId === "turn.prompt")!;
+	let calls = 0;
+	const surface = { prompt: () => calls++ } as unknown as ControlSurface;
+	const refused = await dispatchControl(surface, prompt, { ...request(prompt), input: { text: "  " } });
+	expect(refused).toMatchObject({ ok: false, error: { code: "invalid_input", admitted: false } });
+	expect(calls).toBe(0);
+});
+
 test("preserves an uncertain queued steer refusal through the host control protocol", async () => {
 	const steer = OPERATIONS.find(row => row.sdkId === "turn.steer")!;
 	const response = await dispatchControl(

@@ -317,6 +317,8 @@ const ProviderConfigSchema = z
 		authHeader: z.boolean().optional(),
 		auth: ProviderAuthSchema.optional(),
 		discovery: ProviderDiscoverySchema.optional(),
+		/** Explicit opt-out from inferred OpenAI-compatible `/v1/models` discovery. */
+		disableImplicitDiscovery: z.boolean().optional(),
 		requestTransform: RequestTransformSchema.optional(),
 		models: z.array(ModelDefinitionSchema).optional(),
 		modelOverrides: z.record(z.string(), ModelOverrideSchema).optional(),
