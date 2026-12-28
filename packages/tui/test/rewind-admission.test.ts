@@ -606,17 +606,21 @@ describe("anchored conversation during normal CLI interaction", () => {
 			"Apple Terminal with disabled markers",
 			"psmux",
 			"suspended psmux",
+			"suspended shrink then live restore",
+			"suspended shrink then live restore with cursor reflow",
 		]) {
 			it(`keeps full-width rows once across ${wide} → ${narrow} → ${wide} (${mode})`, async () => {
 				const manual = mode === "manual";
-				const suspended = mode === "suspended psmux";
-				const psmux = suspended || mode === "psmux";
+				const suspendedShrink = mode.startsWith("suspended shrink");
+				const psmux = mode === "suspended psmux" || mode === "psmux";
 				const markers = mode.endsWith("disabled markers") ? { TMUX: "0", STY: "off" } : {};
 				class ProfileTerminal extends VirtualTerminal {
 					override readonly resizeReflow = appleTerminalReflow(psmux ? psmuxMarkers : markers);
 				}
-				const Host = psmux || mode.startsWith("Apple Terminal") ? ProfileTerminal : VirtualTerminal;
-				const term = new Host(wide, 24, { isProcessTerminal: true, windowsMode: psmux });
+				const reflowCursorLine = mode.endsWith("with cursor reflow");
+				const Host =
+					psmux || mode.startsWith("Apple Terminal") || reflowCursorLine ? ProfileTerminal : VirtualTerminal;
+				const term = new Host(wide, 24, { isProcessTerminal: true, windowsMode: psmux, reflowCursorLine });
 				const tui = new TUI(term, undefined, { widthSettleMs: 10 });
 				const body = new Container();
 				const text = rows("row", 72).map(line => `${line}:`.padEnd(wide, "x"));
@@ -649,13 +653,19 @@ describe("anchored conversation during normal CLI interaction", () => {
 						expect(visible(term)).toEqual([...text.slice(29, 51), ...footer]);
 					}
 					for (const width of [narrow, wide]) {
+						const suspended = mode === "suspended psmux" || (suspendedShrink && width === narrow);
 						if (suspended) {
 							tui.suspend();
 							await term.flush();
 						}
-						term.resize(width, 24);
+						term.resize(width, suspendedShrink && width === narrow ? 22 : 24);
 						if (suspended) tui.start();
 						await term.waitForRender();
+						if (suspendedShrink && width === narrow) {
+							// A no-op tick must not discard the retained wrap chain.
+							tui.requestRender();
+							await term.waitForRender();
+						}
 						await Bun.sleep(40);
 						await term.flush();
 						if (manual) {

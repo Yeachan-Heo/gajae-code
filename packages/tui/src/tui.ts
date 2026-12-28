@@ -1416,6 +1416,9 @@ export class TUI extends Container {
 	#manualAnchoredResume: AnchoredHandoffState | undefined;
 	#lastObservedWidth = 0;
 	#liveResizeSeen = false;
+	// An in-place resume preserves the host's soft wraps. A later live
+	// widening can pull those rows out of history without another suspend.
+	#retainedReflowFrame: string[] | undefined;
 	// Preserve the last committed grid before requestRender(true) invalidates diff dimensions.
 	#forcedRenderPreviousWidth = 0;
 	#forcedRenderPreviousHeight = 0;
@@ -6001,7 +6004,7 @@ export class TUI extends Container {
 	}
 
 	#retainedHandoffOldFrameRowCount(
-		handoff: AnchoredHandoffState,
+		handoff: Pick<AnchoredHandoffState, "frameLines" | "suffixLineCount">,
 		newLines: string[],
 		width: number,
 		nextSuffixLineCount: number,
@@ -6372,6 +6375,7 @@ export class TUI extends Container {
 			this.#anchoredHandoff = undefined;
 			// Replaying changed output broke the old soft-wrap chain.
 			if (!frameUnchanged) this.#liveResizeSeen = true;
+			else if (newLines.length > handoff.frameLines.length) this.#retainedReflowFrame = newLines;
 		}
 		return "done";
 	}
@@ -6829,6 +6833,8 @@ export class TUI extends Container {
 
 	#doRender(): void {
 		if (this.#stopped || !this.terminalAvailable) return;
+		const retainedReflow = this.#retainedReflowFrame === this.#previousLines;
+		if (!retainedReflow) this.#retainedReflowFrame = undefined;
 		const layoutSpareValid = this.#layoutSpareValid;
 		this.#layoutSpareValid = false;
 		const transcriptIdentityReplaced = this.#transcriptIdentityReplaced;
@@ -7759,7 +7765,27 @@ export class TUI extends Container {
 				}
 			}
 			if ((inspecting || reflow || bodyStart !== oldBodyStart) && (frontier > 0 || count > 0)) {
-				const mapped = count > 0 ? bodyStart + count : Math.min(frontier, bodyStart);
+				let mapped = count > 0 ? bodyStart + count : Math.min(frontier, bodyStart);
+				if (
+					retainedReflow &&
+					width > frontierPreviousWidth &&
+					!liveTailPresent &&
+					this.#manualViewportTop === undefined
+				) {
+					// Mapping only the old prefix assumes independently painted
+					// rows. With preserved wraps the entire old body reflows,
+					// including the rows crossing the former viewport boundary.
+					const oldRows = this.#retainedHandoffOldFrameRowCount(
+						{ frameLines: previousLogicalFrame, suffixLineCount: this.#manualSuffixLineCount },
+						newLines,
+						width,
+						nextSuffixLineCount,
+					);
+					if (oldRows !== null) {
+						mapped = Math.max(0, oldRows - height);
+						this.#partialLaneRow = undefined;
+					}
+				}
 				this.#nativeScrollbackViewportTop = mapped;
 				if (wasLiveTailActive) this.#liveTailBaselineViewportTop = mapped;
 				this.#scrollbackResumeViewportTop = mapped > naturalViewportTop ? mapped : undefined;
@@ -8297,7 +8323,9 @@ export class TUI extends Container {
 				this.#liveTailActive = false;
 				this.#scrollbackResumeViewportTop = baselineTop > finalTop ? baselineTop : undefined;
 				this.#foldedHistory = undefined;
-				this.#durableLineCount = Math.max(this.#durableLineCount, newLines.length);
+				// A reflowed snapshot is measured at the new width. Keeping
+				// its old length would misclassify the next reply as regrowth.
+				this.#durableLineCount = reflow ? newLines.length : Math.max(this.#durableLineCount, newLines.length);
 				this.#durableRenderedLines = newLines.slice();
 				this.#durableRawLines = rawLines.slice();
 				this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, finalTop);
