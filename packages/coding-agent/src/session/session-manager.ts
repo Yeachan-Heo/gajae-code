@@ -4568,6 +4568,14 @@ type ForkArtifactPublication =
 			readonly snapshot: native.NativeDirectoryTreeSnapshot;
 	  };
 
+/** Writer evidence for a captured fork at publication, not permission to delete it. */
+export interface ForkPublication {
+	readonly managed: boolean;
+	readonly file: string;
+	readonly sessionId: string;
+	readonly identity: SessionStorageFileIdentity;
+}
+
 type ForkTranscriptPublishConfirmation = {
 	readonly publishedSha256: string;
 	readonly publishedIdentity?: SessionStorageFileIdentity;
@@ -9691,6 +9699,7 @@ export class SessionManager {
 	/** Per header object: what its transcript last received, for rolling back a refused header patch. */
 	readonly #headerPatchStates = new WeakMap<SessionHeader, HeaderPatchState>();
 	#committedIdentityGeneration = 0;
+	#forkPublication?: ForkPublication;
 	#committedIdentity: { id: string; file: string | undefined } | undefined;
 	#titleMutationRevision = 0;
 	#titleMutationTail: Promise<void> = Promise.resolve();
@@ -22063,9 +22072,36 @@ export class SessionManager {
 		return this.#committedIdentityGeneration;
 	}
 
+	#recordCapturedFork(publication: ForkTranscriptPublication | undefined, sessionId: string): void {
+		if (
+			!publication ||
+			(publication.kind !== "managed" && publication.kind !== "explicit-file") ||
+			!publication.publishedIdentity ||
+			publication.sessionFile !== this.#sessionFile ||
+			sessionId !== this.#sessionId
+		)
+			return;
+		this.#forkPublication = {
+			managed: publication.kind === "managed",
+			file: publication.sessionFile,
+			sessionId,
+			identity: { ...publication.publishedIdentity },
+		};
+	}
+
+	/** Original writer evidence only. Later edits and pathname replacements never refresh it. */
+	getForkPublication(): ForkPublication | undefined {
+		const receipt = this.#forkPublication;
+		if (!receipt || receipt.file !== this.#sessionFile || receipt.sessionId !== this.#sessionId) return undefined;
+		return { ...receipt, identity: { ...receipt.identity } };
+	}
+
 	#noteCommittedIdentityChange(previousId: string, previousFile: string | undefined): void {
 		const previous = this.#committedIdentity ?? { id: previousId, file: previousFile };
-		if (this.#sessionId !== previous.id || this.#sessionFile !== previous.file) this.#committedIdentityGeneration++;
+		if (this.#sessionId !== previous.id || this.#sessionFile !== previous.file) {
+			this.#committedIdentityGeneration++;
+			this.#forkPublication = undefined;
+		}
 		this.#committedIdentity = { id: this.#sessionId, file: this.#sessionFile };
 	}
 
@@ -27553,6 +27589,7 @@ export class SessionManager {
 				}
 			}
 			await this.#initSessionFile(fresh.sessionFile);
+			this.#recordCapturedFork(forkTranscriptRecorder.current(), fresh.sessionId);
 			writeTerminalBreadcrumb(this.cwd, fresh.sessionFile);
 			return { kind: "forked", manager: this };
 		} catch (error) {
@@ -30065,6 +30102,7 @@ export class SessionManager {
 			manager.#flushed = true;
 			manager.#ensuredOnDisk = true;
 			manager.#openCommittedDigest = publishedDigest;
+			manager.#recordCapturedFork(recorder.current(), fresh.sessionId);
 			manager.#plainKnownTranscriptStat = manager.#plainForkBaseline(recorder.current());
 			manager.#managedPersistExpectedIdentity = managedForkTranscript?.identity;
 			if (manager.#effectiveSessionMemoryMode() !== "off" && manager.#sessionFile) {
