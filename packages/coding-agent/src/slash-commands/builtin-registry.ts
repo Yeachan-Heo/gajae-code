@@ -309,7 +309,7 @@ function providerSetupUsage(): string {
 	return [
 		"Provider onboarding",
 		"Presets: /provider add --preset <id> [--force]",
-		"Preset IDs and aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, martllm, requesty, llmtr, worldrouter, teamorouter, atlara, aigrow, airub, straitly, impact-relay, hopscotch, morse, kunavo, bf16, xindu, droprouter, flatkey, gmicloud, and haryai.",
+		"Preset IDs and aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, martllm, requesty, llmtr, worldrouter, teamorouter, atlara, aigrow, airub, straitly, impact-relay, hopscotch, morse, kunavo, bf16, xindu, droprouter, flatkey, gmicloud, haryai, and voight.",
 		`API providers: ${MODEL_ONBOARDING_API_PROVIDER_COMMAND} [--force]`,
 		`Available presets:\n${formatProviderPresetList()}`,
 		"Credential status: /provider status",
@@ -1381,26 +1381,6 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 			}
 			runtime.ctx.showModelSelector();
 			runtime.ctx.editor.setText("");
-		},
-	},
-	{
-		name: "modelpreset",
-		description: "Switch to a saved model preset for this session",
-		acp: false,
-		handleTui: async (_command, runtime) => {
-			const { ctx } = runtime;
-			ctx.editor.setText("");
-			const names = [...ctx.session.modelRegistry.getModelProfiles().values()]
-				.filter(profile => profile.source === "user")
-				.map(profile => profile.name)
-				.sort();
-			if (!names.length) {
-				ctx.showStatus("No model presets saved. Open /model and press F2 to create one.");
-				return;
-			}
-			const picked = await ctx.showHookSelector("Switch to model preset", names);
-			if (picked === undefined) return;
-			return switchSessionPreset(toSlashCommandRuntime(runtime), picked);
 		},
 	},
 	{

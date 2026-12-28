@@ -134,6 +134,14 @@ export const ManagedSessionScopeTestHooks: {
 	beforeVerifiedDelete?: (event: ManagedVerifiedDeleteTestEvent) => void | Promise<void>;
 	beforeManagedLockRelease?: (event: ManagedLockReleaseTestEvent) => void | Promise<void>;
 	afterCandidatePreflight?: (event: { readonly sessionId?: string }) => void;
+	afterMigrationDestinationPublished?: (event: {
+		readonly sourcePath: string;
+		readonly destinationPath: string;
+	}) => void | Promise<void>;
+	afterMigrationCommitted?: (event: {
+		readonly sourcePath: string;
+		readonly destinationPath: string;
+	}) => void | Promise<void>;
 } = {};
 
 type NativeIdentity =
@@ -1405,7 +1413,7 @@ export function retiredTargetKeys(scope: ManagedScope): RetiredTargets {
 			if (!value || typeof value !== "object") continue;
 			const record = value as { schemaVersion?: unknown; state?: unknown; scope?: unknown; targets?: unknown };
 			if (
-				record.schemaVersion !== 2 ||
+				(record.schemaVersion !== 2 && record.schemaVersion !== 3) ||
 				record.state !== "retired" ||
 				record.scope !== digest ||
 				!Array.isArray(record.targets)

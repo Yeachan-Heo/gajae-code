@@ -538,7 +538,6 @@ const SEAM_TO_SDK: Readonly<Record<string, string>> = {
 	"agent_session:formatCompactContext": "context.get",
 	"slash_command:goal": "mode.goal.operate",
 	"slash_command:model": "model.set",
-	"slash_command:modelpreset": "model.profile.set",
 	"slash_command:effort": "thinking.set",
 	"slash_command:fast": "service_tier.set",
 	"slash_command:export": "session.export_html",
