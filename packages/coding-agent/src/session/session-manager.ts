@@ -19012,7 +19012,7 @@ export class SessionManager {
 		}
 	}
 
-	#writeEntriesAtomicallySync(entries: FileEntry[]): void {
+	#writeEntriesAtomicallySync(entries: FileEntry[], purpose: "rewrite" | "model_selection" = "rewrite"): void {
 		// A deferred publication only authorizes an append, never replacement or missing-file repair.
 		if (this.#stagedPublication?.committed && this.#stagedPublication.deferArtifactFinalize)
 			throw new Error("staged_session_write_refused");
@@ -19083,11 +19083,11 @@ export class SessionManager {
 						written.size !== bytes.byteLength ||
 						written.sha256 !== crypto.createHash("sha256").update(bytes).digest("hex")
 					)
-						throw new Error("managed_replace_identity_mismatch");
+						throw new ManagedAppendIdentityMismatchError(relativePath);
 				} catch (error) {
-					// The replacement already committed at the destination; failing to read back
-					// its identity is an uncertain committed outcome, not a pre-write refusal.
-					if (error instanceof ManagedCommittedMutationError) throw error;
+					// Only model promotion needs the committed marker for its recovery protocol.
+					// Ordinary rewrites preserve the manager's typed ownership-loss diagnostic.
+					if (purpose !== "model_selection" || error instanceof ManagedCommittedMutationError) throw error;
 					throw new ManagedCommittedMutationError("replace", error);
 				}
 				this.#managedPersistExpectedIdentity = written;
@@ -19726,7 +19726,7 @@ export class SessionManager {
 							[...stage.entries],
 							this.#residentBlobStores(),
 						).map(entry => prepareEntryForPersistenceSync(entry, this.#blobStore));
-						this.#writeEntriesAtomicallySync(persistedEntries);
+						this.#writeEntriesAtomicallySync(persistedEntries, "model_selection");
 					}
 				} catch (error) {
 					transition.dispose();
