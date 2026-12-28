@@ -375,8 +375,10 @@ import {
 	formatModelString,
 	isModelAllowedByEnabledPatternsSync,
 	managedCursorFallbackUnavailableReason,
+	parseModelPattern,
 	parseModelString,
 	type ResolvedModelRoleValue,
+	refreshMissingQualifiedModelProviders,
 	resolveAllowedModels,
 	resolveAllowedModelsSync,
 	resolveConfiguredModelPatterns,
@@ -1375,6 +1377,8 @@ export interface AgentSessionConfig {
 	skillsSettings?: SkillsSettings;
 	/** Model registry for API key resolution and model discovery */
 	modelRegistry: ModelRegistry;
+	/** @internal Providers whose embedded startup discovery could not renew OAuth. */
+	deferredModelProviders?: ReadonlySet<string>;
 	/** Task recursion depth for nested sessions. Top-level sessions use 0. */
 	taskDepth?: number;
 	/** Session-tree task concurrency pool shared with the tool session. Default: a new pool for this session. */
@@ -5591,6 +5595,7 @@ export class AgentSession {
 
 	// Model registry for API key resolution
 	#modelRegistry: ModelRegistry;
+	readonly #deferredModelProviders?: ReadonlySet<string>;
 	// Per active model: the current row it was last compared with, and whether both configure the same request.
 	#catalogBindingVerdicts = new WeakMap<Model, { row: Model; same: boolean }>();
 
@@ -7993,6 +7998,7 @@ export class AgentSession {
 		this.#customCommands = config.customCommands ?? [];
 		this.#skillsSettings = config.skillsSettings;
 		this.#modelRegistry = config.modelRegistry;
+		this.#deferredModelProviders = config.deferredModelProviders;
 		const originalGetApiKey = this.agent.getApiKey;
 		if (originalGetApiKey) {
 			const invokeOriginalGetApiKey = originalGetApiKey.bind(this.agent);
@@ -31616,6 +31622,33 @@ export class AgentSession {
 		return roleModels;
 	}
 
+	// Patterns have already been expanded once, just as in resolveModelRoleValue.
+	// Do not recursively interpret aliases inside an expanded role chain.
+	#matchesDiscoveryPattern(pattern: string, role: string, models: Model[]): boolean {
+		return !!parseModelPattern(
+			pattern,
+			models,
+			{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+			{
+				modelRegistry: this.#modelRegistry,
+				credentialSessionId: this.credentialSessionId,
+				...this.#persistedModelProfileAliasIntent(role),
+			},
+		).model;
+	}
+
+	#deferredDiscovery(selector: string): Promise<boolean> | undefined {
+		if (!this.#deferredModelProviders || this.#isDisposed || this.#sessionTransitionKind) return;
+		const provider = parseModelString(selector)?.provider;
+		if (!provider || !this.#deferredModelProviders.has(provider.toLowerCase())) return;
+		return refreshMissingQualifiedModelProviders(selector, this.#modelRegistry, this.credentialSessionId).catch(
+			() => {
+				logger.debug("Deferred role discovery failed", { provider });
+				return false;
+			},
+		);
+	}
+
 	/**
 	 * Cycle through configured role models in a fixed order.
 	 * Skips missing roles.
@@ -31626,6 +31659,48 @@ export class AgentSession {
 		roleOrder: readonly string[],
 		options?: { temporary?: boolean },
 	): Promise<RoleModelCycleResult | undefined> {
+		if (this.#deferredModelProviders && this.model && roleOrder.length > 1) {
+			const model = this.model;
+			const generation = this.#sessionTransitionGeneration;
+			const selection = this.getUserModelSelectionRevision();
+			const resolved = this.#getRoleModelCycleCandidates(roleOrder, undefined);
+			const last = this.sessionManager.getLastModelChangeRole();
+			const current =
+				resolved.find(entry => entry.role === last) ?? resolved.find(entry => modelsAreEqual(entry.model, model));
+			const start = current ? roleOrder.indexOf(current.role) : -1;
+			// Without a match the cycle treats the first distinct candidate as its starting point.
+			let baseline = current?.model;
+			// Stop at the next usable role; don't renew credentials for later roles or fallback tails.
+			for (let offset = 1; offset <= roleOrder.length; offset++) {
+				const role = roleOrder[(start + offset) % roleOrder.length]!;
+				if (role === current?.role) break;
+				for (const selector of resolveConfiguredModelPatterns(this.settings.getModelRole(role), this.settings)) {
+					const discovery = this.#deferredDiscovery(selector);
+					if (discovery) {
+						await discovery;
+						if (
+							this.#isDisposed ||
+							this.#sessionTransitionKind ||
+							this.#sessionTransitionGeneration !== generation ||
+							this.getUserModelSelectionRevision() !== selection
+						)
+							return undefined;
+					}
+					if (
+						this.#matchesDiscoveryPattern(
+							selector,
+							role,
+							this.#modelRegistry.getAvailable(this.credentialSessionId),
+						)
+					)
+						break;
+				}
+				const candidate = this.#getRoleModelCycleCandidates([role], undefined)[0];
+				if (!candidate) continue;
+				if (baseline && !modelsAreEqual(candidate.model, baseline)) break;
+				baseline = candidate.model;
+			}
+		}
 		const roleModels = this.#getRoleModelCycleCandidates(roleOrder, this.sessionId);
 		if (roleModels.length <= 1) return undefined;
 
@@ -37900,13 +37975,14 @@ export class AgentSession {
 		this.#managedFallbackNextCredentialOverride = undefined;
 		this.#managedFallbackActiveCredentialRows.clear();
 		this.#managedFallbackCapturedCredential.clear();
-		const allowedModels = await resolveAllowedModels(
-			this.#modelRegistry,
-			this.settings,
-			{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
-			this.credentialSessionId,
-		);
-		const chainResolutionRegistry = allowedModelChainRegistry(this.#modelRegistry, allowedModels);
+		const resolveCandidates = () =>
+			resolveAllowedModels(
+				this.#modelRegistry,
+				this.settings,
+				{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+				this.credentialSessionId,
+			);
+		let allowedModels = await resolveCandidates();
 		while (!controller.isExhausted()) {
 			const selector = controller.currentSelector();
 			if (!selector) return false;
@@ -37919,6 +37995,27 @@ export class AgentSession {
 			) {
 				controller.onResolutionSkip("circuit_open");
 				continue;
+			}
+			if (cancellationSignal.aborted || !transitionStillOwned()) return await rollbackCancelled();
+			if (this.#deferredModelProviders) {
+				// Keep the original controller selector for retry accounting. Only discovery
+				// needs its concrete providers, in order, up to the first allowed match.
+				const patterns = resolveConfiguredModelPatterns(selector, this.settings);
+				for (const pattern of patterns) {
+					const discovery = this.#deferredDiscovery(pattern);
+					if (discovery) {
+						const result = await awaitWithCancellation(discovery);
+						if (result.kind === "aborted" || !transitionStillOwned()) return await rollbackCancelled();
+						if (result.value) allowedModels = await resolveCandidates();
+						if (
+							cancellationSignal.aborted ||
+							!transitionStillOwned() ||
+							(abortEpoch !== undefined && this.#abortAdmissionEpoch !== abortEpoch)
+						)
+							return await rollbackCancelled();
+					}
+					if (patterns.length > 1 && this.#matchesDiscoveryPattern(pattern, "default", allowedModels)) break;
+				}
 			}
 			const profileAliasIntent = this.#persistedModelProfileAliasIntent("default");
 			const profileResolution = profileAliasIntent
@@ -37938,7 +38035,7 @@ export class AgentSession {
 						try {
 							const pendingResolution = resolveModelChainWithAuth(
 								[selector],
-								chainResolutionRegistry,
+								allowedModelChainRegistry(this.#modelRegistry, allowedModels),
 								this.settings,
 								this.credentialSessionId,
 								{

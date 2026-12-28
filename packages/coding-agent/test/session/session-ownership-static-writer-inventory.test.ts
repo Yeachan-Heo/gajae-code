@@ -375,6 +375,8 @@ const NOT_TRANSCRIPT_WRITERS: Record<string, Run> = {
 	inspectTranscriptScope: async f => SessionManager.inspectTranscriptScope(f.existing),
 	// A read-only confined-flag probe over the bounded transcript header; writes nothing.
 	isConfinedTranscriptHeader: async f => SessionManager.isConfinedTranscriptHeader(f.existing),
+	// A read-only bounded header/identity sample for an embedding preflight; writes nothing.
+	inspectTranscriptOpenPreflight: async f => SessionManager.inspectTranscriptOpenPreflight(f.existing),
 	// Decodes the first line of an already captured transcript; the session host's confinement check.
 	inspectCapturedTranscriptScope: async f => {
 		const capture = SessionManager.captureTranscriptStrict(f.existing);
