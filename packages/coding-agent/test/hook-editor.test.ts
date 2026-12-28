@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import * as timers from "node:timers/promises";
 import { KeybindingsManager } from "@gajae-code/coding-agent/config/keybindings";
 import { HookEditorComponent } from "@gajae-code/coding-agent/modes/components/hook-editor";
 import { HookSelectorComponent } from "@gajae-code/coding-agent/modes/components/hook-selector";
@@ -122,6 +123,7 @@ describe("Windows hook editor handoff", () => {
 				component.handleInput("\x07");
 				component.handleInput("x"); // Same key read, before the next event-loop turn.
 				await resumed.promise;
+				await timers.setImmediate();
 			} finally {
 				Object.defineProperty(process, "platform", platform);
 			}
@@ -132,6 +134,65 @@ describe("Windows hook editor handoff", () => {
 			component.handleInput(mode === "selector" ? "\r" : "\x1b[13;5u");
 			expect(submit).toHaveBeenCalledWith("ax-editedb");
 		});
+	}
+});
+
+describe("same-read hook dialog controls", () => {
+	for (const mode of ["editor", "prompt", "selector"]) {
+		for (const action of ["submit", "cancel"]) {
+			it(`delays ${mode} ${action} and coalesces a second Ctrl-G until the edit returns`, async () => {
+				const tui = createTui();
+				const events: string[] = [];
+				tui.suspend = () => {
+					events.push("suspend");
+				};
+				tui.start = () => {
+					events.push("resume");
+				};
+				const submit = (value: string) => {
+					events.push(`submit:${value}`);
+				};
+				const cancel = () => {
+					events.push("cancel");
+				};
+				const component =
+					mode === "selector"
+						? new HookSelectorComponent("Choose", ["Custom"], vi.fn(), cancel, {
+								tui,
+								customInput: { optionLabel: "Custom", onSubmit: submit },
+								onInputModeChange: value => {
+									if (value === "selector") events.push("back");
+								},
+							})
+						: new HookEditorComponent(tui, "Prompt", undefined, submit, cancel, {
+								promptStyle: mode === "prompt",
+							});
+				if (mode === "selector") component.handleInput("\r");
+				vi.spyOn(externalEditor, "getEditorCommand").mockReturnValue("test-editor");
+				const open = vi
+					.spyOn(externalEditor, "openInEditor")
+					.mockImplementation(async (_, draft) => `${draft}-edited`);
+				const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+				try {
+					Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+					component.handleInput("\x07");
+					component.handleInput("x");
+					component.handleInput("\x07");
+					component.handleInput(action === "cancel" ? "\x1b" : mode === "editor" ? "\x1b[13;5u" : "\r");
+					const beforeSuspend = events.slice();
+					await timers.setImmediate();
+					expect(beforeSuspend).toEqual([]);
+					expect(open).toHaveBeenCalledTimes(1);
+					expect(events).toEqual([
+						"suspend",
+						"resume",
+						action === "submit" ? "submit:x-edited" : mode === "selector" ? "back" : "cancel",
+					]);
+				} finally {
+					Object.defineProperty(process, "platform", platform);
+				}
+			});
+		}
 	}
 });
 
