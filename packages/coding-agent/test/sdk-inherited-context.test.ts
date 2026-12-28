@@ -17,12 +17,20 @@ import type { MCPServerConnection, MCPToolDefinition } from "../src/runtime-mcp/
 import {
 	credentialStoreFingerprint,
 	filterInheritedContextTools,
+	INHERITED_CONTEXT_INSTALL_V1,
+	INHERITED_CONTEXT_INSTALL_V2,
 	type InheritedContext,
 	type InheritedContextBinding,
 	InheritedContextGate,
+	type InheritedContextV1,
+	type InheritedContextV2,
+	inheritedContextForVersion,
 	inheritedContextFrame,
+	inheritedContextGrantsProcessExecution,
 	inheritedContextProcessExecution,
 	isInheritedContext,
+	isInheritedContextV1,
+	isInheritedContextV2,
 	isInheritedLaunchBinding,
 	scopedSeedAbortInput,
 } from "../src/sdk/inherited-context";
@@ -48,8 +56,8 @@ const binding: InheritedContextBinding = {
 	leaseId: "lease-identity-123456",
 	grantEpoch: "grant-identity-123456",
 };
-const context: InheritedContext = {
-	version: 1,
+const context: InheritedContextV2 = {
+	version: 2,
 	agentDir: "/test/agent",
 	auth: "persisted",
 	authStore: credentialStoreFingerprint("persisted-store"),
@@ -87,14 +95,75 @@ describe("private inherited context", () => {
 				expect(isInheritedContext({ ...context, credentialRowId })).toBe(false);
 			}
 		}
+		const v1: InheritedContextV1 = {
+			version: 1,
+			agentDir: context.agentDir,
+			auth: context.auth,
+			authStore: context.authStore,
+			credentialRowId: context.credentialRowId,
+			enableMcpAutoload: context.enableMcpAutoload,
+			modelId: context.modelId,
+			tools: context.tools,
+			mcpTools: context.mcpTools,
+			readOnly: context.readOnly,
+			plan: context.plan,
+		};
+		expect(isInheritedContext(v1)).toBe(true);
+		expect(isInheritedContextV1(v1)).toBe(true);
+		expect(isInheritedContextV2(v1)).toBe(false);
+		expect(isInheritedContext({ ...v1, processExecution: true })).toBe(false);
 		expect(isInheritedContext({ ...context, processExecution: "true" })).toBe(false);
+		expect(isInheritedContext({ ...context, version: 1 })).toBe(false);
 	});
 
-	it("derives process-execution authority from the parent's pre-filter active tools", () => {
+	it("derives local process-execution authority only from explicit local execution tools", () => {
 		expect(inheritedContextProcessExecution(["read", "write", "subsession"])).toBe(false);
 		expect(inheritedContextProcessExecution(["read", "subsession", "write"])).toBe(false);
+		expect(inheritedContextProcessExecution(["read", "ssh", "subsession"])).toBe(false);
+		expect(inheritedContextProcessExecution(["ssh", "browser", "task", "subagent"])).toBe(false);
 		expect(inheritedContextProcessExecution(["read", "bash", "subsession"])).toBe(true);
 		expect(inheritedContextProcessExecution(["read", "subsession", "python"])).toBe(true);
+	});
+
+	it("versions inherited-context signatures and preserves V1 compatibility", () => {
+		const v1: InheritedContextV1 = {
+			version: 1,
+			agentDir: context.agentDir,
+			auth: context.auth,
+			authStore: context.authStore,
+			credentialRowId: context.credentialRowId,
+			enableMcpAutoload: context.enableMcpAutoload,
+			modelId: context.modelId,
+			tools: context.tools,
+			mcpTools: context.mcpTools,
+			readOnly: context.readOnly,
+			plan: context.plan,
+		};
+		const legacyChild = gate();
+		expect(legacyChild.install(inheritedContextFrame(key, binding, v1))).toBe(true);
+		const child = gate();
+		expect(child.install(inheritedContextFrame(key, binding, context))).toBe(true);
+		const projection = inheritedContextForVersion(context, 1);
+		expect(projection.version).toBe(1);
+		expect(isInheritedContextV1(projection)).toBe(true);
+		// Projected V1 omits the execution bit and is signed under the V1 domain.
+		const projectedChild = gate();
+		expect(projectedChild.install(inheritedContextFrame(key, binding, projection))).toBe(true);
+		// V2 signs the execution bit; mutating it without a new signature is rejected.
+		const tamperedChild = gate();
+		expect(
+			tamperedChild.install({
+				...inheritedContextFrame(key, binding, context),
+				context: { ...context, processExecution: false },
+			}),
+		).toBe(false);
+		const deniedChild = gate();
+		expect(deniedChild.install(inheritedContextFrame(key, binding, { ...context, processExecution: false }))).toBe(
+			true,
+		);
+		expect(inheritedContextGrantsProcessExecution(context)).toBe(true);
+		expect(inheritedContextGrantsProcessExecution(projection)).toBe(false);
+		expect(INHERITED_CONTEXT_INSTALL_V1).not.toBe(INHERITED_CONTEXT_INSTALL_V2);
 	});
 
 	it("pins the launch policy and authenticates it independently in the installed context", () => {

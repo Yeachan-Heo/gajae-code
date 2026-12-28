@@ -3399,6 +3399,43 @@ describe("Broker spawn flow driver", () => {
 		}
 	});
 
+	it.skipIf(process.platform === "win32")(
+		"keeps a prepared claim unresolved until its ownership sidecar is released",
+		async () => {
+			const f = await preparedWorktreeCase("task-sidecar-release");
+			ensureLaunchWorktree(f.plan);
+			const sidecar = path.join(path.dirname(f.worktreePath), `.gjc-owner-${path.basename(f.worktreePath)}`);
+			expect(await fs.stat(sidecar)).toBeTruthy();
+			f.git("worktree", "remove", "--force", f.worktreePath);
+			const bucket = path.dirname(f.worktreePath);
+			await fs.chmod(bucket, 0o555);
+			try {
+				const broker = f.makeBroker();
+				await broker.start();
+				try {
+					const recovered = new SpawnAuthorityStore(f.agentDir, f.brokerKey);
+					await recovered.open();
+					expect(recovered.claim("task-sidecar-release")?.state).toBe("prepared");
+					expect(await fs.stat(sidecar)).toBeTruthy();
+				} finally {
+					await broker.stop();
+				}
+			} finally {
+				await fs.chmod(bucket, 0o755);
+			}
+			const retried = f.makeBroker();
+			await retried.start();
+			try {
+				const recovered = new SpawnAuthorityStore(f.agentDir, f.brokerKey);
+				await recovered.open();
+				expect(recovered.claim("task-sidecar-release")?.state).toBe("closed");
+				expect(await fs.stat(sidecar).catch(() => null)).toBeNull();
+			} finally {
+				await retried.stop();
+			}
+		},
+	);
+
 	it("keeps a prepared claim unresolved while locked and reclaims a dead-owner target lock", async () => {
 		const f = await preparedWorktreeCase("task-locked");
 		ensureLaunchWorktree(f.plan);

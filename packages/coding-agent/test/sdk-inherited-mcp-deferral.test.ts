@@ -108,7 +108,7 @@ for (const authorized of [true, false]) {
 			const identity = computeMCPImplementationIdentity("fixture", mcpConfig);
 			const installed = gate.install(
 				inheritedContextFrame(key, binding, {
-					version: 1,
+					version: 2,
 					agentDir,
 					auth: "persisted",
 					authStore: credentialStoreFingerprint(startupAuth.credentialStoreIdentity),

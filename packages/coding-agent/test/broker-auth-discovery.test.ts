@@ -223,7 +223,7 @@ describe("Broker-mode discovery local state safety", () => {
 			expect(
 				gate.install(
 					inheritedContextFrame(key, binding, {
-						version: 1,
+						version: 2,
 						agentDir: dir,
 						auth: "persisted",
 						authStore: credentialStoreFingerprint(activeIdentity),

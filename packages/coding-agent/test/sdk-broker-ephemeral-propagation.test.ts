@@ -164,7 +164,7 @@ describe("Broker ephemeral session propagation and filtering", () => {
 			const key = "ab".repeat(32);
 			const lease = { leaseId: "lease-01234567890ab", grantEpoch: "epoch-01234567890ab" };
 			const baseline: InheritedContext = {
-				version: 1,
+				version: 2,
 				agentDir,
 				auth: "persisted",
 				authStore: credentialStoreFingerprint("fixture"),

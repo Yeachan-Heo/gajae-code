@@ -5404,7 +5404,7 @@ async function createRegisteredSession(
 						mcpToolEntries.push([name, identity]);
 					}
 					return {
-						version: 1,
+						version: 2,
 						agentDir,
 						auth: "persisted",
 						authStore: credentialStoreFingerprint(session.credentialStoreIdentity),

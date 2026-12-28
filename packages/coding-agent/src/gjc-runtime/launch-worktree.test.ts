@@ -339,6 +339,36 @@ describe("reconcileInterruptedLaunchWorktree", () => {
 		expect(fs.existsSync(worktreePath)).toBe(false);
 		expect(countRegisteredWorktrees(repo)).toBe(1);
 	});
+
+	test("preserves checkout-materialized node_modules during interrupted recovery", () => {
+		const repo = initRepo("gjc-reconcile-tracked-node-modules-repo-");
+		fs.mkdirSync(path.join(repo, "node_modules"), { recursive: true });
+		fs.writeFileSync(path.join(repo, "node_modules", "tracked.txt"), "tracked dependency\n");
+		fs.writeFileSync(path.join(repo, ".gitignore"), "/.worktrees/\nlocal.env\n");
+		git(repo, ["add", "-f", ".gitignore", "node_modules/tracked.txt"]);
+		git(repo, ["commit", "-q", "-m", "track node_modules"]);
+		const bucket = makeTempDir("gjc-reconcile-tracked-bucket-");
+		const worktreePath = path.join(bucket, "wt");
+		const baseRef = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: repo }).stdout.toString().trim();
+		const plan: GjcLaunchWorktreePlan = {
+			...detachedPlan(repo, worktreePath),
+			baseRef,
+			ownershipProof: "reconcile-tracked-node-modules-proof",
+		};
+
+		ensureLaunchWorktree(plan);
+		recordClaimDependencyOutput(plan);
+		fs.writeFileSync(path.join(worktreePath, "local.env"), "USER_DATA=keep\n");
+
+		const result = reconcileInterruptedLaunchWorktree(plan, {
+			existedBefore: false,
+			branchExistedBefore: false,
+		});
+		expect(result).toBe("retained");
+		expect(fs.readFileSync(path.join(worktreePath, "node_modules", "tracked.txt"), "utf8")).toBe(
+			"tracked dependency\n",
+		);
+	});
 });
 
 describe("removeOwnedLaunchWorktree", () => {

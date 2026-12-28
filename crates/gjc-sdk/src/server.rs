@@ -2512,6 +2512,7 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 		hello.capabilities.extend([
 			capabilities::PARENT_CAPABILITY_VERIFY_V1.to_owned(),
 			capabilities::INHERITED_CONTEXT_INSTALL_V1.to_owned(),
+			capabilities::INHERITED_CONTEXT_INSTALL_V2.to_owned(),
 		]);
 	}
 	if send_msg(&mut write, &ServerMessage::Hello(hello))
@@ -3170,20 +3171,46 @@ fn valid_tool_name(tool: &str) -> bool {
 }
 
 fn valid_inherited_context(value: &serde_json::Value) -> bool {
-	only_keys(value, &[
-		"version",
-		"agentDir",
-		"auth",
-		"authStore",
-		"credentialRowId",
-		"enableMcpAutoload",
-		"modelId",
-		"tools",
-		"mcpTools",
-		"readOnly",
-		"plan",
-		"processExecution",
-	]) && value.get("version").and_then(serde_json::Value::as_u64) == Some(1)
+	let Some(object) = value.as_object() else {
+		return false;
+	};
+	let shape_valid = match object.get("version").and_then(serde_json::Value::as_u64) {
+		Some(1) => only_keys(value, &[
+			"version",
+			"agentDir",
+			"auth",
+			"authStore",
+			"credentialRowId",
+			"enableMcpAutoload",
+			"requireProjectMcpOptIn",
+			"modelId",
+			"tools",
+			"mcpTools",
+			"readOnly",
+			"plan",
+		]),
+		Some(2) => {
+			only_keys(value, &[
+				"version",
+				"agentDir",
+				"auth",
+				"authStore",
+				"credentialRowId",
+				"enableMcpAutoload",
+				"requireProjectMcpOptIn",
+				"modelId",
+				"tools",
+				"mcpTools",
+				"readOnly",
+				"plan",
+				"processExecution",
+			]) && object
+				.get("processExecution")
+				.is_some_and(serde_json::Value::is_boolean)
+		},
+		_ => false,
+	};
+	shape_valid
 		&& value.get("auth").and_then(serde_json::Value::as_str) == Some("persisted")
 		&& value.get("authStore").is_some_and(hex_locator)
 		&& value
@@ -3205,9 +3232,6 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 			.get("readOnly")
 			.is_some_and(serde_json::Value::is_boolean)
 		&& value.get("plan").is_some_and(serde_json::Value::is_boolean)
-		&& value
-			.get("processExecution")
-			.is_some_and(serde_json::Value::is_boolean)
 		&& value
 			.get("tools")
 			.and_then(serde_json::Value::as_array)
@@ -4408,9 +4432,39 @@ mod tests {
 		serde_json::json!({
 			"type": "inherited_context_install", "id": "child-01234567890",
 			"binding": { "childId": "child-01234567890", "leaseId": "lease-01234567890", "grantEpoch": "epoch-01234567890" },
-			"context": { "version": 1, "agentDir": "/tmp/agent", "auth": "persisted", "authStore": "a".repeat(64), "credentialRowId": 7, "enableMcpAutoload": false, "modelId": "provider/model", "tools": ["read", "custom:tool-name", "mcp__remote_read"], "mcpTools": { "mcp__remote_read": "c".repeat(64) }, "readOnly": true, "plan": false, "processExecution": true },
+			"context": { "version": 2, "agentDir": "/tmp/agent", "auth": "persisted", "authStore": "a".repeat(64), "credentialRowId": 7, "enableMcpAutoload": false, "modelId": "provider/model", "tools": ["read", "custom:tool-name", "mcp__remote_read"], "mcpTools": { "mcp__remote_read": "c".repeat(64) }, "readOnly": true, "plan": false, "processExecution": true },
 			"signature": "b".repeat(64)
 		})
+	}
+
+	#[test]
+	fn inherited_context_install_accepts_legacy_v1_shape_without_execution_authority() {
+		let mut legacy = context_install_fixture();
+		legacy["context"]["version"] = serde_json::json!(1);
+		legacy["context"]
+			.as_object_mut()
+			.unwrap()
+			.remove("processExecution");
+		assert!(is_v3_frame(&legacy.to_string()));
+		let mut result = serde_json::json!({"type": "parent_capability_verify_result", "id": "verify", "ok": true, "nonce": "nonce", "epoch": "epoch", "context": legacy["context"].clone()});
+		assert!(validate_directed_frame(result.to_string()).is_some());
+		result["context"]["processExecution"] = serde_json::json!(true);
+		assert!(validate_directed_frame(result.to_string()).is_none());
+	}
+
+	#[test]
+	fn inherited_context_install_requires_version_for_changed_shape() {
+		let valid = context_install_fixture();
+		let mut v1_with_execution = valid.clone();
+		v1_with_execution["context"]["version"] = serde_json::json!(1);
+		assert!(!is_v3_frame(&v1_with_execution.to_string()));
+
+		let mut v2_without_execution = valid;
+		v2_without_execution["context"]
+			.as_object_mut()
+			.unwrap()
+			.remove("processExecution");
+		assert!(!is_v3_frame(&v2_without_execution.to_string()));
 	}
 
 	#[test]
@@ -4461,7 +4515,7 @@ mod tests {
 		}
 		for (pointer, invalid) in [
 			("/context/auth", serde_json::json!("apiKey")),
-			("/context/version", serde_json::json!(2)),
+			("/context/version", serde_json::json!(3)),
 			("/context/credentialRowId", serde_json::json!(0)),
 			("/context/credentialRowId", serde_json::json!(-1)),
 			("/context/credentialRowId", serde_json::json!(1.5)),
@@ -4552,6 +4606,7 @@ mod tests {
 			assert!(!hello.capabilities.iter().any(|cap| {
 				cap == capabilities::PARENT_CAPABILITY_VERIFY_V1
 					|| cap == capabilities::INHERITED_CONTEXT_INSTALL_V1
+					|| cap == capabilities::INHERITED_CONTEXT_INSTALL_V2
 			}));
 			for request in [
 				context_install_fixture(),
@@ -4586,6 +4641,11 @@ mod tests {
 			hello
 				.capabilities
 				.contains(&capabilities::INHERITED_CONTEXT_INSTALL_V1.into())
+		);
+		assert!(
+			hello
+				.capabilities
+				.contains(&capabilities::INHERITED_CONTEXT_INSTALL_V2.into())
 		);
 		let owner_id = hello.connection_id.unwrap();
 		let mut observer = connect(&handle, "secret").await;

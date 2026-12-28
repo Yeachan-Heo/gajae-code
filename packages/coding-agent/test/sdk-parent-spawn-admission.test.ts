@@ -36,7 +36,12 @@ import { SessionSdkHost } from "../src/sdk/host/host";
 import type { SessionSdkTransport } from "../src/sdk/host/session-runtime";
 import type { SdkFrame } from "../src/sdk/host/types";
 import { createSdkWebSocketTransport } from "../src/sdk/host/websocket-transport";
-import { credentialStoreFingerprint, type InheritedContext, InheritedContextGate } from "../src/sdk/inherited-context";
+import {
+	credentialStoreFingerprint,
+	INHERITED_CONTEXT_INSTALL_V2,
+	InheritedContextGate,
+	type InheritedContextV2,
+} from "../src/sdk/inherited-context";
 import { PersistentParentBrokerConnection } from "../src/sdk/lifecycle/parent-connection";
 import { SessionRouter } from "../src/sdk/router/session-router";
 import { RouterSubsessionParentAuthority } from "../src/sdk/router/subsession-child";
@@ -92,8 +97,8 @@ async function fixture(
 		"providers:\n  fixture:\n    baseUrl: http://127.0.0.1:1/v1\n    credential: store\n    api: openai-completions\n    models:\n      - id: child\n        name: Child\n        contextWindow: 32768\n        maxTokens: 4096\n",
 	);
 	const incarnation = processIncarnation(process.pid)!;
-	const context: InheritedContext = {
-		version: 1,
+	const context: InheritedContextV2 = {
+		version: 2,
 		agentDir: root,
 		auth: "persisted",
 		authStore: credentialStoreFingerprint("test-store"),
@@ -188,6 +193,9 @@ async function fixture(
 				await challenge(frame);
 				return grant.verify(frame);
 			},
+			// This fixture's broker advertises the current inherited-context version
+			// through the parent handshake; production wires the transport map here.
+			connectionCapabilities: () => new Set([INHERITED_CONTEXT_INSTALL_V2]),
 			query: async (_connection, frame) => {
 				if (frame.query === "turn.result") return { id: frame.id, ok: true, result: routerResult };
 				return {

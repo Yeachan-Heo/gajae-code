@@ -1237,12 +1237,12 @@ export function acquireTargetLock(worktreePath: string): () => void {
 const WORKTREE_OWNERSHIP_MARKER = "gjc-claim-ownership";
 const WORKTREE_DEPENDENCY_MARKER = "gjc-claim-dependencies";
 const CLAIM_DEPENDENCY_PATHS = ["node_modules"] as const;
-const MAX_CLAIM_DEPENDENCY_PATHS = 512;
+const MAX_CLAIM_DEPENDENCY_PATHS = 4096;
 const MAX_CLAIM_DEPENDENCY_PATH_LENGTH = 1024;
 const MAX_CLAIM_DEPENDENCY_MARKER_BYTES = 1024 * 1024;
 
-interface WorktreeDependencyMarkerV1 {
-	version: 1;
+interface WorktreeDependencyMarkerV2 {
+	version: 2;
 	ownershipProof: string;
 	paths: readonly string[];
 }
@@ -1397,6 +1397,20 @@ function claimDependencyPaths(plan: GjcLaunchWorktreePlan): string[] {
 	return [...paths];
 }
 
+function dependencyPathPreExisted(plan: GjcLaunchWorktreePlan, relative: string): boolean {
+	const root = path.resolve(plan.worktreePath);
+	const target = path.resolve(root, relative);
+	const contained = path.relative(root, target);
+	if (!contained || contained.startsWith(`..${path.sep}`) || contained === ".." || path.isAbsolute(contained))
+		return true;
+	try {
+		fs.lstatSync(target);
+		return true;
+	} catch (error) {
+		return fileSystemErrorCode(error) !== "ENOENT";
+	}
+}
+
 /**
  * Record dependency output this claim is about to create so a later interruption
  * can distinguish claim-created ignored files from unrelated user work.
@@ -1409,14 +1423,21 @@ export function recordClaimDependencyOutput(
 	const policy = worktreeGitPolicy(options);
 	const markerPath = worktreeDependencyMarkerPath(plan, policy);
 	if (!markerPath) return;
-	const marker: WorktreeDependencyMarkerV1 = {
-		version: 1,
+	// Only paths absent before preparation are claim-owned output. A repository may
+	// legitimately checkout root or nested node_modules content; pre-existing paths
+	// and checkout-materialized tracked files must survive interrupted recovery.
+	const paths = claimDependencyPaths(plan).filter(relative => !dependencyPathPreExisted(plan, relative));
+	if (paths.length === 0 || paths.length > MAX_CLAIM_DEPENDENCY_PATHS) return;
+	const marker: WorktreeDependencyMarkerV2 = {
+		version: 2,
 		ownershipProof: plan.ownershipProof,
-		paths: claimDependencyPaths(plan),
+		paths,
 	};
+	const serialized = JSON.stringify(marker);
+	if (Buffer.byteLength(serialized, "utf8") > MAX_CLAIM_DEPENDENCY_MARKER_BYTES) return;
 	const tempPath = `${markerPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
 	try {
-		fs.writeFileSync(tempPath, JSON.stringify(marker), { encoding: "utf8", flag: "wx", mode: 0o600 });
+		fs.writeFileSync(tempPath, serialized, { encoding: "utf8", flag: "wx", mode: 0o600 });
 		fs.renameSync(tempPath, markerPath);
 	} finally {
 		try {
@@ -1430,7 +1451,7 @@ export function recordClaimDependencyOutput(
 function readClaimDependencyMarker(
 	plan: GjcLaunchWorktreePlan,
 	policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY,
-): WorktreeDependencyMarkerV1 | null {
+): WorktreeDependencyMarkerV2 | null {
 	if (!plan.ownershipProof) return null;
 	const markerPath = worktreeDependencyMarkerPath(plan, policy);
 	if (!markerPath) return null;
@@ -1442,7 +1463,7 @@ function readClaimDependencyMarker(
 		const candidate = parsed as Record<string, unknown>;
 		const paths = candidate.paths;
 		if (
-			candidate.version !== 1 ||
+			candidate.version !== 2 ||
 			candidate.ownershipProof !== plan.ownershipProof ||
 			!Array.isArray(paths) ||
 			paths.length === 0 ||
@@ -1450,7 +1471,7 @@ function readClaimDependencyMarker(
 			!paths.every(value => typeof value === "string" && isSafeRelativeWorktreePath(value))
 		)
 			return null;
-		return { version: 1, ownershipProof: plan.ownershipProof, paths: paths as string[] };
+		return { version: 2, ownershipProof: plan.ownershipProof, paths: paths as string[] };
 	} catch {
 		return null;
 	}
@@ -1535,13 +1556,15 @@ function writeWorktreeOwnershipSidecar(plan: GjcLaunchWorktreePlan): void {
 	fs.writeFileSync(sidecarPath, plan.ownershipProof, { encoding: "utf8", flag: "wx", mode: 0o600 });
 }
 
-function removeWorktreeOwnershipSidecar(plan: GjcLaunchWorktreePlan): void {
-	if (!plan.ownershipProof || readWorktreeOwnershipSidecar(plan) !== plan.ownershipProof) return;
+function removeWorktreeOwnershipSidecar(plan: GjcLaunchWorktreePlan): boolean {
+	if (!plan.ownershipProof) return true;
+	if (readWorktreeOwnershipSidecar(plan) !== plan.ownershipProof) return true;
 	try {
 		fs.rmSync(worktreeOwnershipSidecarPath(plan.worktreePath), { force: true });
 	} catch {
-		// Best-effort cleanup of the claim ownership sidecar.
+		return false;
 	}
+	return readWorktreeOwnershipSidecar(plan) !== plan.ownershipProof;
 }
 
 function buildWorktreeAddArgs(plan: GjcLaunchWorktreePlan, branchAlreadyExisted: boolean): string[] {
@@ -2128,8 +2151,8 @@ export function removeOwnedLaunchWorktree(
 }
 
 /** Remove the preserved pre-seeded `.gjc` backup and claim sidecar once its claim left prepared. */
-export function releasePreparedWorktreeBackup(plan: GjcLaunchWorktreePlan): void {
-	if (!plan.ownershipProof) return;
+export function releasePreparedWorktreeBackup(plan: GjcLaunchWorktreePlan): boolean {
+	if (!plan.ownershipProof) return true;
 	const owned =
 		readWorktreeOwnershipMarker(plan) === plan.ownershipProof ||
 		readWorktreeOwnershipSidecar(plan) === plan.ownershipProof;
@@ -2140,10 +2163,11 @@ export function releasePreparedWorktreeBackup(plan: GjcLaunchWorktreePlan): void
 				fs.rmSync(stashPath, { recursive: true, force: true });
 			}
 		} catch {
-			// Best-effort: the worktree already holds the restored overlay.
+			return false;
 		}
+		if (fs.existsSync(stashPath)) return false;
 	}
-	removeWorktreeOwnershipSidecar(plan);
+	return removeWorktreeOwnershipSidecar(plan);
 }
 
 /** Durable pre-effect ownership facts captured before worktree preparation. */

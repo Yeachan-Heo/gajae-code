@@ -36,8 +36,12 @@ import {
 } from "../host/control/runtime-gate";
 import { createDefaultSdkHostModelResolver, type SdkHostModelResolver } from "../host/model-pin";
 import {
+	INHERITED_CONTEXT_INSTALL_V1,
+	INHERITED_CONTEXT_INSTALL_V2,
 	type InheritedContext,
+	inheritedContextForVersion,
 	inheritedContextFrame,
+	inheritedContextGrantsProcessExecution,
 	inheritedLaunchPolicy,
 	SCOPED_SEED_ABORT_OPERATION,
 	scopedSeedAbortInput,
@@ -2544,7 +2548,7 @@ export class Broker {
 				"spawn_failed",
 				"Worktree preparation is disabled while the parent session is read-only or in plan mode.",
 			);
-		if (worktree?.plan && !parent.context.processExecution)
+		if (worktree?.plan && !inheritedContextGrantsProcessExecution(parent.context))
 			return error("spawn_failed", "Worktree preparation requires parent process-execution authority.");
 		const effectiveCwd = worktree?.plan ? path.resolve(worktree.plan.worktreePath) : cwd;
 		if (worktree?.plan && !this.#spawnAuthority?.claim(lifecycleIdentity)) {
@@ -2669,12 +2673,13 @@ export class Broker {
 				if (!settled) return { ok: true, result: { status: "uncertain" } };
 			}
 			try {
+				if (claim.worktree && !releasePreparedWorktreeBackup(worktreePlanFromIntent(claim.worktree)))
+					return { ok: true, result: { status: "uncertain" } };
 				await store.persistTransition(lifecycleIdentity, {
 					claimId: claim.claimId,
 					from: claim.state,
 					to: "closed",
 				});
-				if (claim.worktree) releasePreparedWorktreeBackup(worktreePlanFromIntent(claim.worktree));
 				await this.#releaseSpawnWorktreeReservation(lifecycleIdentity);
 				outcome = "closed";
 			} catch {
@@ -3879,12 +3884,16 @@ export class Broker {
 					"Parent spawn worktree cleanup could not be verified; the reserved slot remains unresolved.",
 				);
 			try {
+				if (current.worktree && !releasePreparedWorktreeBackup(worktreePlanFromIntent(current.worktree)))
+					return error(
+						"terminal_uncertain",
+						"Parent spawn worktree ownership proof could not be released; the reserved slot remains unresolved.",
+					);
 				await store.persistTransition(lifecycleIdentity, {
 					claimId: current.claimId,
 					from: "prepared",
 					to: "closed",
 				});
-				if (current.worktree) releasePreparedWorktreeBackup(worktreePlanFromIntent(current.worktree));
 				await this.#releaseSpawnWorktreeReservation(lifecycleIdentity);
 			} catch {
 				return error("terminal_uncertain", "Parent spawn pre-launch rejection could not be durably recorded.");
@@ -4420,19 +4429,22 @@ export class Broker {
 					const { lease, connection, context } = admission.parent;
 					contextInstallationPending = true;
 					lease.assertCurrent(connection);
-					const frame = inheritedContextFrame(
-						await getSecureLocalAuthority(this.settings.agentDir),
-						{ childId: prep.childId, leaseId: lease.id, grantEpoch: lease.epoch },
-						context,
-					);
+					const authorityKey = await getSecureLocalAuthority(this.settings.agentDir);
+					const binding = { childId: prep.childId, leaseId: lease.id, grantEpoch: lease.epoch };
 					lease.assertCurrent(connection);
 					const installed = await this.#spawnChildExchange({
 						sessionId: prep.childId,
 						pinned: pinnedRegistration,
-						frame: id => ({ ...frame, id }),
+						frameWithCapabilities: (id, _row, capabilities) => {
+							const childContext = inheritedContextForVersion(
+								context,
+								capabilities.has(INHERITED_CONTEXT_INSTALL_V2) ? 2 : 1,
+							);
+							return { ...inheritedContextFrame(authorityKey, binding, childContext), id };
+						},
 						responseType: "inherited_context_install_result",
 						timeoutMs: 2_000,
-						requiredCapability: "inherited_context_install_v1",
+						requiredCapability: INHERITED_CONTEXT_INSTALL_V1,
 						signal: lease.signal,
 						beforeSend: () => lease.assertCurrent(connection),
 					});
@@ -4844,11 +4856,7 @@ export class Broker {
 					settled = false;
 				}
 				if (!settled) return false;
-				try {
-					releasePreparedWorktreeBackup(worktreePlanFromIntent(current.worktree));
-				} catch {
-					return false;
-				}
+				if (!releasePreparedWorktreeBackup(worktreePlanFromIntent(current.worktree))) return false;
 			}
 			try {
 				await store.persistTransition(current.lifecycleIdentity, {
@@ -5026,14 +5034,15 @@ export class Broker {
 				// substrate_starting transition, so only prepared proves no effect.
 				if (claim.state === "prepared" && claim.parentRootSessionId !== undefined) {
 					// Preparation runs while the claim is still prepared; reconcile its exact
-					// worktree effect before closing the claim as having had no launch.
+					// worktree effect and release its ownership proof before closing the claim
+					// as having had no launch. A crash before the durable close retries both.
 					if (!reconcilePreparedWorktree(claim)) continue;
+					if (claim.worktree && !releasePreparedWorktreeBackup(worktreePlanFromIntent(claim.worktree))) continue;
 					await store.persistTransition(claim.lifecycleIdentity, {
 						claimId: claim.claimId,
 						from: "prepared",
 						to: "closed",
 					});
-					if (claim.worktree) releasePreparedWorktreeBackup(worktreePlanFromIntent(claim.worktree));
 					await this.#releaseSpawnWorktreeReservation(claim.lifecycleIdentity);
 					continue;
 				}
@@ -5161,13 +5170,18 @@ export class Broker {
 								"fenced managed prepared worktree could not be reconciled during startup reconciliation",
 							);
 						}
+						if (!releasePreparedWorktreeBackup(worktreePlanFromIntent(claim.worktree))) {
+							await this.#observeManagedNative(ref.nativeIdentity, "unknown").catch(() => undefined);
+							throw new Error(
+								"fenced managed prepared worktree ownership proof could not be released during startup reconciliation",
+							);
+						}
 					}
 					await store.persistTransition(ref.nativeIdentity, {
 						claimId: claim.claimId,
 						from: "prepared",
 						to: "closed",
 					});
-					if (claim.worktree) releasePreparedWorktreeBackup(worktreePlanFromIntent(claim.worktree));
 					await this.#releaseSpawnWorktreeReservation(ref.nativeIdentity);
 					await this.#observeManagedNative(ref.nativeIdentity, "no-effect");
 					continue;
@@ -5272,7 +5286,13 @@ export class Broker {
 		/** Endpoint identity captured at registration; the exchange refuses to talk to anything else. */
 		pinned: SpawnHostRegistration;
 		/** Request for the exact pinned row; `undefined` refuses the exchange before connecting. */
-		frame: (id: string, row: IndexedSession) => Record<string, unknown> | undefined;
+		frame?: (id: string, row: IndexedSession) => Record<string, unknown> | undefined;
+		/** Request built from the server hello capabilities; `undefined` refuses before sending. */
+		frameWithCapabilities?: (
+			id: string,
+			row: IndexedSession,
+			capabilities: ReadonlySet<string>,
+		) => Record<string, unknown> | undefined;
 		responseType: string;
 		timeoutMs: number;
 		requiredCapability?: string;
@@ -5303,8 +5323,8 @@ export class Broker {
 		const endpoint = await readEndpoint(row);
 		if (!endpoint) return { handedOff: false };
 		const id = randomBytes(16).toString("base64url");
-		const request = input.frame(id, row);
-		if (!request) return { handedOff: false };
+		const request = input.frame?.(id, row);
+		if (input.frame && !request) return { handedOff: false };
 		const settled = Promise.withResolvers<Record<string, unknown> | undefined>();
 		let handedOff = false;
 		let complete = false;
@@ -5331,16 +5351,29 @@ export class Broker {
 				}
 				if (frame.type === "hello") {
 					try {
+						const capabilities = new Set(
+							Array.isArray(frame.capabilities)
+								? frame.capabilities.filter(
+										(capability): capability is string => typeof capability === "string",
+									)
+								: [],
+						);
 						if (
 							input.signal?.aborted ||
-							(input.requiredCapability &&
-								(!Array.isArray(frame.capabilities) || !frame.capabilities.includes(input.requiredCapability)))
+							(input.requiredCapability && !capabilities.has(input.requiredCapability))
 						) {
 							settle(undefined);
 							return;
 						}
+						const outgoing = input.frameWithCapabilities
+							? input.frameWithCapabilities(id, row, capabilities)
+							: request;
+						if (!outgoing) {
+							settle(undefined);
+							return;
+						}
 						input.beforeSend?.();
-						socket?.send(JSON.stringify(request));
+						socket?.send(JSON.stringify(outgoing));
 						handedOff = true;
 					} catch {
 						settle(undefined);
