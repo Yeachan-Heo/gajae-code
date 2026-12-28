@@ -14899,6 +14899,12 @@ export class SessionManager {
 		return this.#persistFailure?.handedOff === true;
 	}
 
+	/** @internal Test seam: seed a handoff-only uncertainty record without latched error. */
+	noteUncertainTranscriptWriteForTests(): void {
+		if (!this.persist || !this.#sessionFile) return;
+		this.#noteUncertainTranscriptWrite();
+	}
+
 	/** Ownership loss remains observable even when an agent event listener aborts the turn. */
 	getAppendIdentityMismatch(): ManagedAppendIdentityMismatchError | undefined {
 		return this.#persistError instanceof ManagedAppendIdentityMismatchError ? this.#persistError : undefined;
@@ -19374,10 +19380,14 @@ export class SessionManager {
 						(staged && (terminal?.nlink !== 1n || !sameSessionStorageStat(written, terminal))) ||
 						written.size !== bytes.byteLength ||
 						written.sha256 !== crypto.createHash("sha256").update(bytes).digest("hex")
-					)
-						throw new PublishedIdentityConflict(relativePath);
+					) {
+						// Replacement succeeded. Keep the stale fence but never invite a second append.
+						if (purpose !== "model_selection") throw new PublishedIdentityConflict(relativePath);
+						throw new ManagedAppendIdentityMismatchError(relativePath);
+					}
 				} catch (error) {
 					// Only model promotion needs the committed marker for its recovery protocol.
+					// Ordinary rewrites preserve the manager's typed ownership-loss diagnostic.
 					if (purpose !== "model_selection" || error instanceof ManagedCommittedMutationError) throw error;
 					throw new ManagedCommittedMutationError("replace", error);
 				}
@@ -20116,6 +20126,7 @@ export class SessionManager {
 			}
 			if (this.destination.kind === "managed") {
 				let attemptedBytes: Buffer | undefined;
+				let write: TranscriptWriteAttempt | undefined;
 				try {
 					this.#ownershipClaims.checkWrite("default model promotion");
 					if (stage.boundedCold) {
@@ -20150,10 +20161,12 @@ export class SessionManager {
 							[...stage.entries],
 							this.#residentBlobStores(),
 						).map(entry => prepareEntryForPersistenceSync(entry, this.#blobStore));
-						this.#writeEntriesAtomicallySync(persistedEntries, undefined, "model_selection");
+						write = { handedOff: false };
+						this.#writeEntriesAtomicallySync(persistedEntries, write, "model_selection");
 					}
 				} catch (error) {
 					transition.dispose();
+					if (write?.handedOff) this.#noteUncertainTranscriptWrite();
 					if (isManagedNearLimitFailure(error)) {
 						const entryBytes = (() => {
 							try {
@@ -20192,6 +20205,7 @@ export class SessionManager {
 				}
 			} else if (stage.explicitAppendExpectation) {
 				let attempted = false;
+				let writer: SessionStorageWriter | undefined;
 				let publishedSha256: string | undefined;
 				try {
 					this.#ownershipClaims.checkWrite("default model promotion");
@@ -20206,18 +20220,31 @@ export class SessionManager {
 						.map(entry => `${JSON.stringify(prepareEntryForPersistenceSync(entry, this.#blobStore))}\n`)
 						.join("");
 					this.#closePersistWriterInternalSync();
-					const writer = storage.openWriter(this.#sessionFile, {
+					writer = storage.openWriter(this.#sessionFile, {
 						flags: "a",
 						expectedFirstAppend: stage.explicitAppendExpectation,
 						appendLock: lockPath => storage.acquireExclusiveLockSync(lockPath),
 					});
+					const activeWriter = writer;
 					try {
-						if (!writer.fsyncSync) throw new Error("Synchronous transcript fsync is unavailable");
-						attempted = true;
-						writer.writeLineSync(suffix);
+						if (!activeWriter.fsyncSync) throw new Error("Synchronous transcript fsync is unavailable");
+						try {
+							activeWriter.writeLineSync(suffix);
+							attempted = true;
+						} catch (writeError) {
+							// Only an unchanged transcript proves that a refused write added nothing.
+							attempted = true;
+							const left = storage.statSync(this.#sessionFile);
+							attempted = !sameSessionStorageStat(stage.explicitAppendExpectation, {
+								...left,
+								dev: canonicalFileId(left.dev),
+								ino: canonicalFileId(left.ino),
+							});
+							throw writeError;
+						}
 						// fsync takes the lock again; only the write's own receipt covers our suffix.
-						publishedStat = writer.lastWriteStat?.();
-						writer.fsyncSync();
+						publishedStat = activeWriter.lastWriteStat?.();
+						activeWriter.fsyncSync();
 						if (!publishedStat || !sameDescriptor(publishedStat, storage.statSync(this.#sessionFile)))
 							throw new Error("bounded_default_selection_source_changed");
 						if (process.platform === "win32") {
@@ -20228,7 +20255,7 @@ export class SessionManager {
 							}
 						}
 					} finally {
-						writer.closeSync();
+						activeWriter.closeSync();
 					}
 					if (process.platform === "win32" && publishedStat) {
 						try {
@@ -20315,6 +20342,7 @@ export class SessionManager {
 					if (this.#persistWriter?.getCloseState() === "close_failed_retryable") {
 						return { kind: "not_promoted", error: new Error("Session replacement could not be completed.") };
 					}
+					if (error instanceof SessionStorageExactReplacementCommittedError) this.#noteUncertainTranscriptWrite();
 					return { kind: "unknown", error: toError(error) };
 				}
 			}
@@ -20322,7 +20350,6 @@ export class SessionManager {
 		this.#needsFullRewriteOnNextPersist = false;
 		this.#diskFullRepairExpected = undefined;
 		this.#plainDiskFullRepairPending = false;
-		// An append receipt proves the new suffix, not a repair of earlier uncertainty.
 		if (
 			stage.persistsToExistingFile &&
 			!stage.explicitAppendExpectation &&
@@ -20441,8 +20468,6 @@ export class SessionManager {
 			this.#blockUncertainSelection(sessionFile);
 			return "unknown";
 		}
-		// Keep the committed replacement uncertain until the old resident view is republished.
-		this.#noteUncertainTranscriptWrite();
 		let repairIdentity = diskFullAppendIdentity(error);
 		if (!repairIdentity) {
 			try {
