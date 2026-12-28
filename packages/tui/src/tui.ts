@@ -5878,7 +5878,8 @@ export class TUI extends Container {
 		}
 		if (mapping === null) return;
 		this.#partialLaneRow = mapping.prefix ? { row: mapping.start, prefix: mapping.prefix } : undefined;
-		this.#nativeScrollbackViewportTop = mapping.start;
+		const growth = Math.max(0, pending.pulledPrefixRows);
+		this.#nativeScrollbackViewportTop = Math.max(0, mapping.start - growth);
 		this.#liveTailBaselineViewportTop = Math.max(this.#liveTailBaselineViewportTop, mapping.start);
 	}
 
@@ -5981,7 +5982,7 @@ export class TUI extends Container {
 			return {
 				start: index,
 				suffix: this.#anchoredHandoffStyledSuffix(line, plain, end),
-				prefix: plain.slice(0, end),
+				prefix: reflowBoundaryText(plain.slice(0, end)),
 			};
 		}
 		return null;
@@ -6016,7 +6017,7 @@ export class TUI extends Container {
 		return {
 			start: row,
 			suffix: this.#anchoredHandoffStyledSuffix(line, plain, end),
-			prefix: plain.slice(0, end),
+			prefix: reflowBoundaryText(plain.slice(0, end)),
 		};
 	}
 
