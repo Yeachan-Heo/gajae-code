@@ -523,6 +523,31 @@ describe("deadline autosave index rollback (#5623)", () => {
 		expect(after.status).toEqual(before.status);
 	});
 
+	test.skipIf(process.platform === "win32")("autosaves edits when session state is a symlink", async () => {
+		const root = await initRepo("gjc-deadline-linked-state-");
+		const outside = await fsp.mkdtemp(path.join(os.tmpdir(), "gjc-deadline-outside-"));
+		tempRoots.push(outside);
+		await fsp.mkdir(path.join(root, ".gjc"));
+		await fsp.symlink(outside, path.join(root, ".gjc/state"));
+		await Bun.write(path.join(outside, "sdk/session.json"), "runtime\n");
+		await Bun.write(path.join(root, "work.ts"), "edit\n");
+		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeDefined();
+		expect(await run(root, ["show", "HEAD:work.ts"])).toBe("edit\n");
+		expect(await run(root, ["show", "HEAD:.gjc/state"])).toBe(outside);
+	});
+
+	test("protects staged gitlinks even when configured to ignore submodule changes", async () => {
+		const root = await initRepo("gjc-deadline-gitlink-");
+		const head = (await run(root, ["rev-parse", "HEAD"])).trim();
+		await run(root, ["config", "diff.ignoreSubmodules", "all"]);
+		await run(root, ["update-index", "--add", "--cacheinfo", `160000,${head},.gjc/state/sdk/nested`]);
+		await Bun.write(path.join(root, "work.ts"), "edit\n");
+		const before = await run(root, ["ls-files", "--stage"]);
+		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeUndefined();
+		expect(await run(root, ["ls-files", "--stage"])).toBe(before);
+		expect((await run(root, ["rev-parse", "HEAD"])).trim()).toBe(head);
+	});
+
 	test("keeps a same-named ordinary file eligible for autosave", async () => {
 		const root = await initRepo("gjc-deadline-runtime-file-");
 		await Bun.write(path.join(root, ".gjc/state/chat/sdk"), "ordinary file\n");
