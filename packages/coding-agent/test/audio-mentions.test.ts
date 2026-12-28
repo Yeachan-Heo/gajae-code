@@ -162,6 +162,28 @@ describe("audio file mentions", () => {
 		);
 	});
 
+	test.skipIf(!canCreateSymlink)("does not reinterpret clipboard media as a linked file at submission", async () => {
+		const cwd = await createTempDir();
+		const name = "clipboard-2026-12-29-123456-abcd.mp4";
+		const target = path.join(cwd, "note.txt");
+		await Bun.write(target, "fixture");
+		await fs.symlink(target, path.join(cwd, name));
+		expect(await generateFileMentionMessages([name], cwd)).toEqual([]);
+	});
+
+	test("requires a regular single-link file for automatic clipboard media", async () => {
+		const cwd = await createTempDir();
+		const name = "clipboard-2026-12-29-123456-abcd.wav";
+		const file = path.join(cwd, name);
+		await fs.mkdir(file);
+		expect(await generateFileMentionMessages([name], cwd)).toEqual([]);
+		await fs.rmdir(file);
+		await Bun.write(file, RAW_AUDIO_SENTINEL);
+		expect(mentionFiles(await generateFileMentionMessages([name], cwd))[0]?.path).toBe(name);
+		await fs.link(file, path.join(cwd, "copy.wav"));
+		expect(await generateFileMentionMessages([name], cwd)).toEqual([]);
+	});
+
 	test("parses a dragged audio file containing spaces as a single exact mention", () => {
 		expect(extractFileMentions('Summarize @"recordings/first take.wav" then @second.mp3')).toEqual([
 			"recordings/first take.wav",

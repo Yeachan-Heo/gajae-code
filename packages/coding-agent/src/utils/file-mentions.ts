@@ -6,7 +6,8 @@
  * so the agent doesn't need to read them manually.
  */
 import * as fs from "node:fs/promises";
-import path from "node:path";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import type { AudioAttachment, ImageContent } from "@gajae-code/ai/core";
 import { VideoMediaBudget } from "@gajae-code/ai/video-limits";
@@ -24,6 +25,7 @@ import {
 import { resolveReadPath } from "../tools/path-utils";
 import { type AudioFileReference, audioMimeType, createAudioReference, isAudioOnlyWebm, prepareAudio } from "./audio";
 import { formatDimensionNote, resizeImage } from "./image-resize";
+import { isRecognizedClipboardTempPath } from "./pasted-image-path";
 import { createVideoReference, videoMimeType } from "./video";
 
 let fileMentionGlobLoad: Promise<typeof globFn> | undefined;
@@ -431,6 +433,14 @@ export async function generateFileMentionMessages(
 			isMediaMentionPath(canonicalPath)
 		)
 			continue;
+		// Automatic media mentions are inserted without opening the file. At submission
+		// require the original path below the real temp root, never a link or directory.
+		if (isMediaMentionPath(absolutePath) && isRecognizedClipboardTempPath(absolutePath, process.platform)) {
+			const temp = await fs.realpath(os.tmpdir()).catch(() => undefined);
+			if (!temp || canonicalPath !== path.join(temp, path.relative(os.tmpdir(), absolutePath))) continue;
+			const source = await fs.lstat(absolutePath).catch(() => undefined);
+			if (!source?.isFile() || source.nlink !== 1) continue;
+		}
 		const extensionAudioMime = audioMimeType(canonicalPath);
 		let audioOnlyWebm = false;
 		if (
