@@ -5000,6 +5000,7 @@ thread_local! {
 	static BEFORE_MANAGED_REPLACE_EXCHANGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 	static CONTROL_REFRESH_ERRNO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 	static BEFORE_CONTROL_CANDIDATE_DISCARD: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+	static AFTER_CONTROL_RECOVERY_SYNC: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 /// Every time `lock_managed_transcript` found the lock held, the `(dev, ino)`
@@ -5574,6 +5575,10 @@ fn replace_managed_inner(
 	candidate_parent
 		.sync_all()
 		.map_err(|_| "rollback_unavailable")?;
+	#[cfg(test)]
+	if atomic && let Some(hook) = AFTER_CONTROL_RECOVERY_SYNC.with(|hook| hook.borrow_mut().take()) {
+		hook();
+	}
 	// These check the displaced predecessor's recovery file, not the live
 	// transcript: the rewrite has already landed, so a failure is not a refusal
 	// before the write.
@@ -5583,6 +5588,21 @@ fn replace_managed_inner(
 		|| !reaper_owner_file_stat(&terminal_completed)
 	{
 		return Err("identity_changed_after_write");
+	}
+	if atomic {
+		// Completing and syncing the recovery name can outlive the last check of
+		// the live counter. Prove both its contents and its name before returning
+		// a reservation. The exchange committed; never undo it on a mismatch.
+		verify_retained_owner_only_directory(&destination_parent)
+			.map_err(|_| "identity_changed_after_write")?;
+		if terminal_digest(&replacement)? != candidate_digest {
+			return Err("identity_changed_after_write");
+		}
+		let live = statat(&destination_parent, &destination_name)
+			.map_err(|_| "identity_changed_after_write")?;
+		if !stat_matches_regular_identity(&live, &replacement_identity) {
+			return Err("identity_changed_after_write");
+		}
 	}
 	// Publication is committed and the displaced object remains recoverable under
 	// a terminal name. The reaper retains it for the configured TTL, then removes
@@ -6632,6 +6652,48 @@ mod tests {
 				.count(),
 			0
 		);
+	}
+
+	#[test]
+	fn atomic_control_rejects_same_width_rewrite_after_recovery_sync() {
+		let (temporary, root, identity) = control_fixture();
+		let counter = temporary.0.join("counter");
+		AFTER_CONTROL_RECOVERY_SYNC.with(|hook| {
+			*hook.borrow_mut() = Some(Box::new(move || {
+				assert_eq!(fs::read(&counter).expect("published"), b"0002");
+				fs::write(counter, b"0003").expect("edit counter");
+			}));
+		});
+		let result = swap_control(&root, &identity, "counter", b"0002");
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("edited"), b"0003");
+		assert_eq!(result.err(), Some("identity_changed_after_write"));
+	}
+
+	#[test]
+	fn atomic_control_rejects_identical_successor_after_recovery_sync() {
+		let (temporary, root, identity) = control_fixture();
+		let directory = temporary.0.clone();
+		write_reaper_file(&directory, "successor", b"0002", 0o600);
+		let successor = File::open(directory.join("successor")).expect("successor");
+		AFTER_CONTROL_RECOVERY_SYNC.with(|hook| {
+			*hook.borrow_mut() = Some(Box::new(move || {
+				fs::rename(directory.join("counter"), directory.join("published")).expect("move live");
+				fs::rename(directory.join("successor"), directory.join("counter"))
+					.expect("replace live");
+			}));
+		});
+		let result = swap_control(&root, &identity, "counter", b"0002");
+		let live = File::open(temporary.0.join("counter")).expect("live");
+		assert_eq!(
+			live.metadata().expect("live metadata").ino(),
+			successor.metadata().expect("successor metadata").ino()
+		);
+		assert_eq!(fs::read(temporary.0.join("published")).expect("published"), b"0002");
+		let mut recovery = fs::read_dir(temporary.0.join(".gjc-recovery")).expect("recovery");
+		let evidence = recovery.next().expect("predecessor").expect("entry");
+		assert_eq!(fs::read(evidence.path()).expect("predecessor"), b"0001");
+		assert!(recovery.next().is_none());
+		assert_eq!(result.err(), Some("identity_changed_after_write"));
 	}
 
 	#[test]
