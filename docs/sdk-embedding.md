@@ -636,6 +636,9 @@ substitute an unrelated default for a missing saved model. A completed reload
 removes its own marker. CLI resume without an explicit credential selector attempts one
 `online-if-uncached` reload before saved-model selection if setup was interrupted.
 Failed discovery for an enabled, configured provider keeps the marker in place.
+If an unrelated static gateway does not implement the optional models endpoint,
+the CLI can still resume this session. That exception never clears the shared marker
+or applies to a saved selector that could match the gateway.
 The SDK's saved-chain discovery opt-in does not authorize this full reload. A caller managing its own registry
 can explicitly run `await registry.refresh("online")` or `online-if-uncached`.
 Once the setup lock is available, a complete reload of that same file generation

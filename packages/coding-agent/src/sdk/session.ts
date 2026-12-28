@@ -70,7 +70,7 @@ import { loadCapability, reset as resetCapabilities } from "../capability";
 import { type Rule, ruleCapability, setActiveRules } from "../capability/rule";
 import type { SourceMeta } from "../capability/types";
 import { AUTOROUTING_INACTIVE_WARNING } from "../config/autorouting-contract";
-import { captureProviderConfigGeneration, providerReloadPending } from "../config/internal/provider-commit";
+import { providerReloadPending } from "../config/internal/provider-commit";
 import { isAuthenticatedOrKeyless } from "../config/model-auth";
 import {
 	isSessionCredentialPinBlocking,
@@ -2876,17 +2876,18 @@ async function createRegisteredSession(
 			!options.embeddedModelSelectors &&
 			!savedModelCommitPending()
 		) {
-			recoveryCurrent = captureProviderConfigGeneration(restoreConfig);
-			let recovered = false;
 			await modelRegistry.refresh("online-if-uncached", credentialSessionId, undefined, undefined, {
 				recoveryProviders: new Set(
-					defaultModelEntries.map(entry => parseModelString(entry)?.provider.toLowerCase() ?? "*"),
+					defaultModelEntries.map(entry => {
+						const provider = parseModelString(entry)?.provider;
+						return provider && /^[a-z0-9._-]+$/i.test(provider) ? provider.toLowerCase() : "*";
+					}),
 				),
-				onRecovered: () => {
-					recovered = true;
+				onRecovered: current => {
+					recoveryCurrent = current;
 				},
 			});
-			interruptedOnDisk = !recovered || providerReloadPending(modelRegistry.getModelsConfigPath());
+			interruptedOnDisk = !recoveryCurrent;
 		}
 		let selectionInterrupted = sharedRestore && pendingAtBaseline;
 		// Selector that produced the restored saved-chain model, so a commit-interrupted restore can

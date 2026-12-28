@@ -2638,6 +2638,7 @@ type ProviderRefreshFence = (
 	/** Non-target role discovery may use existing credentials but not renew them. */
 	refreshOAuth?: boolean;
 	recoveryProviders?: ReadonlySet<string>;
+	sessionOnlyRecovery?: boolean;
 };
 /** A queued commit reload; `settled` never rejects, a failure is recorded instead. */
 type SavedModelCommit = {
@@ -4173,7 +4174,7 @@ export class ModelRegistry {
 		}: {
 			refreshOAuth?: boolean;
 			onCommitPublished?: () => void;
-			onRecovered?: () => void;
+			onRecovered?: (isCurrent: () => boolean) => void;
 			recoveryProviders?: ReadonlySet<string>;
 		} = {},
 	): Promise<void> {
@@ -4260,9 +4261,11 @@ export class ModelRegistry {
 				!configFailed &&
 				discoveryComplete &&
 				refreshGeneration === this.#catalogRefreshGeneration &&
-				recover?.()
-			)
-				onRecovered?.();
+				recover
+			) {
+				const current = recover(!providerRefreshFence.sessionOnlyRecovery);
+				if (current) onRecovered?.(current);
+			}
 			// A later complete reload republished the config a failed commit reload left unapplied.
 			if (
 				!configFailed &&
@@ -6592,10 +6595,13 @@ export class ModelRegistry {
 				provider.optional &&
 				this.#acceptedConfigValue?.providers?.[provider.provider]?.models?.length &&
 				state?.error?.startsWith("HTTP 404 from ") &&
-				!providerRefresh?.recoveryProviders?.has(provider.provider.toLowerCase()) &&
-				!providerRefresh?.recoveryProviders?.has("*");
-			if (configured && !authoritativeState && !verifiedOfflineCacheReuse && !unsupportedStaticProbe)
-				discoveryComplete = false;
+				providerRefresh?.recoveryProviders?.size &&
+				!providerRefresh.recoveryProviders.has(provider.provider.toLowerCase()) &&
+				!providerRefresh.recoveryProviders.has("*");
+			if (configured && !authoritativeState && !verifiedOfflineCacheReuse) {
+				if (unsupportedStaticProbe && providerRefresh) providerRefresh.sessionOnlyRecovery = true;
+				else discoveryComplete = false;
+			}
 			const replacesOfflineCatalog = usesStrictCatalogFormat(effectiveProvider) && verifiedOfflineCacheReuse;
 			const appliesOfflineWithdrawals =
 				verifiedOfflineCacheReuse &&

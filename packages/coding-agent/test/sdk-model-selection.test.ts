@@ -4784,7 +4784,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 		test.each([
 			"unrelated",
+			"background",
 			"saved",
+			"glob",
 			"unauthorized",
 		])("static gateway recovery with %s optional discovery", async mode => {
 			const file = path.join(tempDir, "models.yml");
@@ -4807,10 +4809,23 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				hosts.add(new URL(input instanceof Request ? input.url : String(input)).hostname);
 				return new Response(null, { status: mode === "unauthorized" ? 401 : 404 });
 			});
-			if (mode === "saved") {
+			if (mode === "unrelated") {
+				const { session } = await createAgentSession({
+					...commitSessionOptions(
+						commitSession("other/removed"),
+						Settings.isolated({ modelRoles: { default: "gateway/static" } }),
+					),
+					modelRegistryStartupMutation: { owner: "cli-root", onAttempt: vi.fn() },
+				});
+				try {
+					expect(session.model?.id).toBe("static");
+				} finally {
+					await session.dispose();
+				}
+			} else if (mode === "saved" || mode === "glob") {
 				const error = await startupError({
 					...commitSessionOptions(
-						commitSession("gateway/live"),
+						commitSession(mode === "glob" ? "gate*/live" : "gateway/live"),
 						Settings.isolated({ modelRoles: { default: "gateway/static" } }),
 					),
 					modelRegistryStartupMutation: { owner: "cli-root", onAttempt: vi.fn() },
@@ -4819,7 +4834,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			} else await modelRegistry.refresh("online-if-uncached", commitScope);
 			expect(hosts.has(NEW)).toBe(true);
 			expect(modelRegistry.find("gateway", "static", commitScope)?.id).toBe("static");
-			expect(providerReloadPending(file)).toBe(mode !== "unrelated");
+			expect(providerReloadPending(file)).toBe(true);
 		});
 
 		test("failed discovery cannot retire an interrupted provider generation", async () => {
