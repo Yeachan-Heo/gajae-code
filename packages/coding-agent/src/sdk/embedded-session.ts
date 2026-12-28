@@ -451,7 +451,8 @@ export async function createEmbeddedAgentSession(
 				if (session.sessionLifecycle.transitioning) throw new SdkRevisionError("busy");
 				const identity = revisionIdentity;
 				const generation = session.sessionLifecycle.generation;
-				const sessionId = session.sessionId;
+				// AgentSession.sessionId may be a pinned providerSessionId that survives branching.
+				const sessionId = manager.getSessionId();
 				const agent = session.agent;
 				// A copy may be published unchanged. Once branching starts, only a successful
 				// successor may consume its deferred profile, never a cancelled or failed attempt.
@@ -470,7 +471,7 @@ export async function createEmbeddedAgentSession(
 					lifecycle.transitioning ||
 					manager.getSessionIdentityGeneration() !== identity + (result.cancelled ? 0 : 1) ||
 					lifecycle.generation !== generation + (result.cancelled ? 0 : 1) ||
-					(result.cancelled ? session.sessionId !== sessionId : session.sessionId === sessionId)
+					(manager.getSessionId() === sessionId) !== result.cancelled
 				)
 					throw new SdkRevisionError("resource_gone");
 				// A failure (including post-commit failure) never reaches this renewal.
