@@ -2,7 +2,12 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { verifyOwnerOnlyFdSecurity } from "@gajae-code/natives";
-import { identity, sameIdentity, validateNativeSecurityResult } from "../../sdk/session-readonly/inspection";
+import {
+	identity,
+	type ManagedFileSnapshot,
+	sameIdentity,
+	validateNativeSecurityResult,
+} from "../../sdk/session-readonly/inspection";
 import type { ManagedSessionDescendantStore } from "./managed-session-storage";
 
 const LEAF = "next-id";
@@ -40,9 +45,7 @@ export function initializeArtifactIdControl(store: ManagedSessionDescendantStore
 	store.publishNoReplaceSync(LEAF, encode(nextId), "artifact-id-control");
 }
 
-/** Reserve [start, start + count) in an established, dedicated control store. Never repair or retry. */
-export function reserveArtifactIds(store: ManagedSessionDescendantStore, count: number): number {
-	if (!Number.isSafeInteger(count) || count <= 0) throw new RangeError("invalid_artifact_id_count");
+function readCounter(store: ManagedSessionDescendantStore): { current: ManagedFileSnapshot; start: bigint } {
 	store.prepareArtifactCounterRead(RECORD_BYTES);
 	const current = store.readExpectedBounded(LEAF, RECORD_BYTES);
 	if (!current) throw new Error("artifact_id_control_missing");
@@ -58,7 +61,18 @@ export function reserveArtifactIds(store: ManagedSessionDescendantStore, count: 
 	} finally {
 		fs.closeSync(fd);
 	}
-	const start = decode(current.bytes);
+	return { current, start: decode(current.bytes) };
+}
+
+/** Verify an established counter without consuming a reservation or reseeding it. */
+export function inspectArtifactIdControl(store: ManagedSessionDescendantStore): bigint {
+	return readCounter(store).start;
+}
+
+/** Reserve [start, start + count) in an established, dedicated control store. Never repair or retry. */
+export function reserveArtifactIds(store: ManagedSessionDescendantStore, count: number): number {
+	if (!Number.isSafeInteger(count) || count <= 0) throw new RangeError("invalid_artifact_id_count");
+	const { current, start } = readCounter(store);
 	const nextId = start + BigInt(count);
 	if (nextId > EXHAUSTED) throw new RangeError("artifact_id_exhausted");
 	store.replaceExpected(LEAF, encode(nextId), current, "artifact-id-control");

@@ -3795,7 +3795,7 @@ export class ManagedSessionDescendantStore {
 	}
 
 	/** Require a dedicated counter root and an implementation that never falls back to an unlocked rename. */
-	assertArtifactCounterSupported(): void {
+	assertArtifactCounterSupported(): "retained" | "path" {
 		this.#assertWritable();
 		this.verifyRootSecurity();
 		if (
@@ -3806,6 +3806,7 @@ export class ManagedSessionDescendantStore {
 		) {
 			throw new Error("artifact_id_control_atomic_replace_unavailable");
 		}
+		return this.#authority ? "retained" : "path";
 	}
 
 	/**

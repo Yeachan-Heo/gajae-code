@@ -1,0 +1,238 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+	type ArtifactNamespace,
+	type ArtifactNamespaceBinding,
+	createArtifactNamespace,
+	openArtifactNamespace,
+} from "../src/session/internal/artifact-namespace";
+import {
+	ManagedSessionDescendantStore,
+	ManagedSessionStorageTestHooks,
+	managedDirectoryRoot,
+} from "../src/session/internal/managed-session-storage";
+
+const roots: string[] = [];
+const stores: ManagedSessionDescendantStore[] = [];
+const namespaces: ArtifactNamespace[] = [];
+
+function openStore(directory?: string): ManagedSessionDescendantStore {
+	if (!directory) {
+		directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "artifact-namespace-"));
+		roots.push(directory);
+	}
+	const store = new ManagedSessionDescendantStore(managedDirectoryRoot(directory), directory);
+	stores.push(store);
+	return store;
+}
+
+function openNamespace(parent: ManagedSessionDescendantStore, binding: ArtifactNamespaceBinding): ArtifactNamespace {
+	const namespace = openArtifactNamespace(parent, binding);
+	namespaces.push(namespace);
+	return namespace;
+}
+
+afterEach(() => {
+	for (const namespace of namespaces.splice(0).reverse()) namespace.close();
+	for (const store of stores.splice(0).reverse()) store.close();
+	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+});
+
+describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("artifact namespace", () => {
+	it("starts at zero, continues across reopen, and refuses reservations after close", async () => {
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		const first = openNamespace(parent, binding);
+		expect(first.payload.dir).toBe(path.join(parent.dir, "artifacts-v2", "payload"));
+		expect(first.reserve(3)).toBe(0);
+		expect(first.reserve(2)).toBe(3);
+		first.close();
+		expect(() => first.reserve(1)).toThrow();
+		parent.close();
+		const resumed = openNamespace(openStore(parent.dir), binding);
+		expect(resumed.reserve(4)).toBe(5);
+		resumed.close();
+		expect(() => resumed.reserve(1)).toThrow();
+	});
+
+	it("refuses existing generations and competing issuance without adopting or resetting them", async () => {
+		const occupied = openStore();
+		const empty = path.join(occupied.dir, "artifacts-v2");
+		fs.mkdirSync(empty, { mode: 0o700 });
+		await expect(createArtifactNamespace(occupied)).rejects.toThrow();
+		expect(fs.readdirSync(empty)).toEqual([]);
+
+		const parent = openStore();
+		const results = await Promise.allSettled([createArtifactNamespace(parent), createArtifactNamespace(parent)]);
+		const issued = results.flatMap(result => (result.status === "fulfilled" ? [result.value] : []));
+		expect(issued).toHaveLength(1);
+		expect(results.filter(result => result.status === "rejected")).toHaveLength(1);
+		const binding = issued[0]!;
+		const first = openNamespace(parent, binding);
+		expect(first.reserve(1)).toBe(0);
+		first.close();
+		await expect(createArtifactNamespace(parent)).rejects.toThrow();
+		const resumed = openNamespace(parent, binding);
+		expect(resumed.reserve(1)).toBe(1);
+	});
+
+	it("refuses bindings from another parent without creating a namespace", async () => {
+		const left = openStore();
+		const leftBinding = await createArtifactNamespace(left);
+		const right = openStore();
+		const rightBinding = await createArtifactNamespace(right);
+		expect(() => openArtifactNamespace(left, rightBinding)).toThrow();
+		expect(() => openArtifactNamespace(right, leftBinding)).toThrow();
+		const fresh = openStore();
+		expect(() => openArtifactNamespace(fresh, leftBinding)).toThrow();
+		expect(fs.existsSync(path.join(fresh.dir, "artifacts-v2"))).toBe(false);
+		const resumed = openNamespace(left, leftBinding);
+		expect(resumed.reserve(1)).toBe(0);
+	});
+
+	it("refuses replaced payload or control directories and resumes only after restoration", async () => {
+		for (const name of ["payload", "control"]) {
+			const parent = openStore();
+			const binding = await createArtifactNamespace(parent);
+			const target = path.join(parent.dir, "artifacts-v2", name);
+			const original = `${target}.original`;
+			fs.renameSync(target, original);
+			fs.mkdirSync(target, { mode: 0o700 });
+			expect(() => openArtifactNamespace(parent, binding)).toThrow();
+			fs.rmdirSync(target);
+			fs.renameSync(original, target);
+			const resumed = openNamespace(parent, binding);
+			expect(resumed.reserve(1)).toBe(0);
+			resumed.close();
+		}
+	});
+
+	it("refuses a binding after its generation directory is replaced", async () => {
+		const parent = openStore();
+		const oldBinding = await createArtifactNamespace(parent);
+		const target = path.join(parent.dir, "artifacts-v2");
+		fs.renameSync(target, `${target}.saved`);
+		fs.mkdirSync(target, { mode: 0o700 });
+		expect(() => openArtifactNamespace(parent, oldBinding)).toThrow();
+		expect(fs.readdirSync(target)).toEqual([]);
+		fs.rmdirSync(target);
+		fs.renameSync(`${target}.saved`, target);
+		expect(openNamespace(parent, oldBinding).reserve(1)).toBe(0);
+	});
+
+	it("does not consume a range if the owner generation changes while the namespace is open", async () => {
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		const namespace = openNamespace(parent, binding);
+		const marker = path.join(parent.dir, "artifact-generation");
+		const original = await Bun.file(marker).bytes();
+		await Bun.write(marker, "00000000-0000-0000-0000-000000000000");
+		expect(() => namespace.reserve(2)).toThrow("artifact_namespace_mismatch");
+		await Bun.write(marker, original);
+		expect(namespace.reserve(1)).toBe(0);
+	});
+
+	it("refuses missing or damaged namespace members on resume without repair", async () => {
+		for (const relative of ["artifacts-v2", "artifacts-v2/payload", "artifacts-v2/control/next-id"]) {
+			const parent = openStore();
+			const binding = await createArtifactNamespace(parent);
+			const target = path.join(parent.dir, relative);
+			fs.rmSync(target, { recursive: true, force: true });
+			expect(() => openArtifactNamespace(parent, binding)).toThrow();
+			expect(fs.existsSync(target)).toBe(false);
+		}
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		const first = openNamespace(parent, binding);
+		expect(first.reserve(1)).toBe(0);
+		first.close();
+		const counter = path.join(parent.dir, "artifacts-v2", "control", "next-id");
+		const damaged = Buffer.from(await Bun.file(counter).arrayBuffer());
+		damaged.writeUInt8(damaged.readUInt8(damaged.length - 1) ^ 0xff, damaged.length - 1);
+		await Bun.write(counter, damaged);
+		parent.close();
+		const reopened = openStore(parent.dir);
+		expect(() => openArtifactNamespace(reopened, binding)).toThrow();
+		expect(Buffer.from(await Bun.file(counter).arrayBuffer())).toEqual(damaged);
+	});
+
+	it("does not reuse reserved ranges after GC removes every payload entry", async () => {
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		const first = openNamespace(parent, binding);
+		expect(first.reserve(3)).toBe(0);
+		const payload = first.payload.dir;
+		await first.payload.publishNoReplace("0.bash.log", Buffer.from("payload"));
+		first.close();
+		for (const entry of fs.readdirSync(payload))
+			fs.rmSync(path.join(payload, entry), { recursive: true, force: true });
+		expect(fs.readdirSync(payload)).toEqual([]);
+		const resumed = openNamespace(openStore(parent.dir), binding);
+		expect(resumed.reserve(2)).toBe(3);
+	});
+
+	it("refuses insecure permissions and a read-only parent without repair, then resumes normally", async () => {
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		const readOnlyRoot = managedDirectoryRoot(parent.dir);
+		const reader = new ManagedSessionDescendantStore(
+			readOnlyRoot,
+			parent.dir,
+			undefined,
+			undefined,
+			undefined,
+			readOnlyRoot,
+			"read-only",
+		);
+		stores.push(reader);
+		expect(() => openArtifactNamespace(reader, binding)).toThrow();
+		let expected = 0;
+		const first = openNamespace(parent, binding);
+		expect(first.reserve(1)).toBe(expected++);
+		first.close();
+		for (const [relative, insecure] of [
+			["", 0o755],
+			["artifacts-v2", 0o755],
+			["artifacts-v2/payload", 0o755],
+			["artifacts-v2/control", 0o755],
+			["artifacts-v2/control/next-id", 0o644],
+		] as const) {
+			const target = relative ? path.join(parent.dir, relative) : parent.dir;
+			const original = fs.statSync(target).mode & 0o777;
+			fs.chmodSync(target, insecure);
+			expect(() => openArtifactNamespace(parent, binding)).toThrow();
+			expect(fs.statSync(target).mode & 0o777).toBe(insecure);
+			fs.chmodSync(target, original);
+			const resumed = openNamespace(parent, binding);
+			expect(resumed.reserve(1)).toBe(expected++);
+			resumed.close();
+		}
+	});
+});
+
+describe.skipIf(process.platform !== "linux")("path-backed artifact namespace", () => {
+	it("creates and resumes with a path-backed control store", async () => {
+		const previous = ManagedSessionStorageTestHooks.forcePathBacked;
+		try {
+			ManagedSessionStorageTestHooks.forcePathBacked = true;
+			const parent = openStore();
+			const binding = await createArtifactNamespace(parent);
+			const namespace = openNamespace(parent, binding);
+			expect(namespace.reserve(2)).toBe(0);
+			namespace.close();
+			parent.close();
+			ManagedSessionStorageTestHooks.forcePathBacked = false;
+			expect(() => openNamespace(openStore(parent.dir), binding)).toThrow("artifact_namespace_backend_changed");
+			ManagedSessionStorageTestHooks.forcePathBacked = true;
+			const resumedParent = openStore(parent.dir);
+			const resumed = openNamespace(resumedParent, binding);
+			expect(resumed.reserve(2)).toBe(2);
+			resumed.close();
+		} finally {
+			if (previous === undefined) delete ManagedSessionStorageTestHooks.forcePathBacked;
+			else ManagedSessionStorageTestHooks.forcePathBacked = previous;
+		}
+	});
+});
