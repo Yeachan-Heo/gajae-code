@@ -5863,7 +5863,11 @@ async function invocationHarness(
 	hooks: {
 		sendUserMessage?: (
 			content: unknown,
-			options?: PreflightHooks & { deliverAs?: string; expectedPromptHandle?: string | null },
+			options?: PreflightHooks & {
+				deliverAs?: string;
+				expectedPromptHandle?: string | null;
+				expectedSdkRunToken?: string | null;
+			},
 		) => Promise<unknown>;
 		/** Active prompt handle reported by the extension context; undefined when absent. */
 		activePromptHandle?: () => string | undefined;
@@ -5929,7 +5933,11 @@ async function invocationHarness(
 		},
 		sendUserMessage: async (
 			content: unknown,
-			options?: PreflightHooks & { deliverAs?: string; expectedPromptHandle?: string | null },
+			options?: PreflightHooks & {
+				deliverAs?: string;
+				expectedPromptHandle?: string | null;
+				expectedSdkRunToken?: string | null;
+			},
 		) => {
 			const result = await hooks.sendUserMessage?.(content, options);
 			return result === undefined ? "completed" : result;
@@ -13645,6 +13653,42 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 			expect(response).toMatchObject({ ok: true, result: { accepted: true } });
 			expect(state.attempts).toHaveLength(1);
 			expect(state.attempts[0]?.options).not.toHaveProperty("expectedPromptHandle");
+		} finally {
+			await harness?.stop();
+			await Bun.sleep(10);
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("turn.prompt with an idle fence forwards it and rejects busy admission", async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-prompt-idle-fence-"));
+		let harness: InvocationHarness | undefined;
+		const attempts: Array<{ content: unknown; options: Record<string, unknown> }> = [];
+		let idle = true;
+		try {
+			harness = await invocationHarness("prompt-idle-fence", cwd, {
+				isIdle: () => idle,
+				sendUserMessage: async (content, options) => {
+					attempts.push({ content, options: { ...options } });
+					await options?.onPreflightAcceptCommit?.();
+				},
+			});
+			const invalid = await harness.control("turn.prompt", {
+				text: "bad fence",
+				expectedSdkRunToken: "not-a-turn-token",
+			});
+			expect(invalid).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+			expect(attempts).toHaveLength(0);
+
+			const accepted = await harness.control("turn.prompt", { text: "idle prompt", expectedSdkRunToken: null });
+			expect(accepted).toMatchObject({ ok: true, result: { accepted: true } });
+			expect(attempts).toHaveLength(1);
+			expect(attempts[0]?.options).toMatchObject({ expectedSdkRunToken: null });
+
+			idle = false;
+			const busy = await harness.control("turn.prompt", { text: "busy prompt", expectedSdkRunToken: null });
+			expect(busy).toMatchObject({ ok: false, error: { code: "busy" } });
+			expect(attempts).toHaveLength(1);
 		} finally {
 			await harness?.stop();
 			await Bun.sleep(10);
