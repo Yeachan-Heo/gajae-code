@@ -2940,6 +2940,7 @@ export class DesktopHost {
 			void live.factory
 				.initializeUI({
 					uiContext: currentUI,
+					drainStartupOnDispose: true,
 					reportSendError: (action, error) => currentUI.notify(`Extension ${action}: ${error.message}`, "error"),
 					reportRuntimeError: error => currentUI.notify(`Extension ${error.event}: ${error.error}`, "error"),
 					...live.remote,
@@ -2954,6 +2955,7 @@ export class DesktopHost {
 		live.startupPending = true;
 		const initialization = live.factory.initializeUI({
 			uiContext: currentUI,
+			drainStartupOnDispose: true,
 			reportSendError: (action, error) => live.extensionUI?.notify(`Extension ${action}: ${error.message}`, "error"),
 			reportRuntimeError: error => live.extensionUI?.notify(`Extension ${error.event}: ${error.error}`, "error"),
 			// A broker close of this conversation (a remote client's `session.close`, a handover) is a

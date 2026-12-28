@@ -503,6 +503,70 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		};
 	}
 
+	test("SDK factory keeps dependencies alive until session_start finishes during host shutdown", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const disposing = Promise.withResolvers<void>();
+		const order: string[] = [];
+		const createEmbedded = sdk.createEmbeddedAgentSession;
+		let drainStartup: boolean | undefined;
+		spies.push(
+			vi.spyOn(sdk, "createEmbeddedAgentSession").mockImplementation(async options => {
+				const result = await createEmbedded(options);
+				if (!options.controlOnly) {
+					const initialize = result.initializeUI.bind(result);
+					spies.push(
+						vi.spyOn(result, "initializeUI").mockImplementation(ui => {
+							drainStartup = ui.drainStartupOnDispose;
+							return initialize(ui);
+						}),
+					);
+				}
+				return result;
+			}),
+		);
+		try {
+			const h = await launch({
+				onSessionStart: async () => {
+					entered.resolve();
+					await release.promise;
+					order.push("startup finished");
+				},
+			});
+			await bounded(entered.promise, "SDK session_start entry");
+			const { registry, settings } = h.dependencies[0]!;
+			const dispose = h.sdk.dispose.bind(h.sdk);
+			spies.push(
+				vi.spyOn(registry, "dispose"),
+				vi.spyOn(settings, "close"),
+				vi.spyOn(h.sdk, "dispose").mockImplementation(() => {
+					const pending = dispose();
+					disposing.resolve();
+					return pending;
+				}),
+			);
+			h.sdk.registerToolSessionCleanup(async () => {
+				order.push("tool cleanup");
+			});
+			const closing = h.close().then(() => {
+				order.push("host closed");
+			});
+			await bounded(Promise.race([disposing.promise, closing]), "SDK disposal during session_start");
+			expect(drainStartup).toBe(true);
+			expect(order).toEqual([]);
+			expect(registry.dispose).not.toHaveBeenCalled();
+			expect(settings.close).not.toHaveBeenCalled();
+			release.resolve();
+			await bounded(closing, "host shutdown after session_start");
+			await bounded(h.sdk.awaitDisposeCompletion(), "actual SDK teardown after session_start");
+			expect(order).toEqual(["startup finished", "tool cleanup", "host closed"]);
+			expect(registry.dispose).toHaveBeenCalledTimes(1);
+			expect(settings.close).toHaveBeenCalledTimes(1);
+		} finally {
+			release.resolve();
+		}
+	});
+
 	test("SDK factory initialization publishes an interactive session_start without blocking creation", async () => {
 		const entered = Promise.withResolvers<void>();
 		const answered = Promise.withResolvers<boolean>();
