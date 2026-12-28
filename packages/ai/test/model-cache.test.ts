@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	beginModelCacheRefresh,
+	type CacheEntry,
 	closeModelCache,
 	insertModelCacheIfAbsent,
 	readModelCache,
@@ -12,7 +13,9 @@ import {
 	writeModelCache,
 	writeModelCacheIfNewer,
 } from "../src/model-cache";
+import { openModelCacheSnapshot } from "../src/model-cache-snapshot";
 import type { Model } from "../src/types";
+import { checkpointModelCacheFixture } from "./model-cache-fixture";
 
 const TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -248,6 +251,194 @@ describe("model cache migrations", () => {
 		expect(readModelCache("ollama-cloud", TTL_MS, () => 3000, dbPath)?.models.map(model => model.id)).toEqual([
 			"recovered-v7",
 		]);
+	});
+
+	it("keeps v6 rows compatible across old and new writers with a nullable withdrawal column", () => {
+		const legacyModel = createModel("legacy-v6-model", "Legacy V6 Model");
+		const legacyDb = new Database(dbPath, { create: true });
+		legacyDb.run(`
+			CREATE TABLE model_cache (
+				provider_id TEXT PRIMARY KEY,
+				version INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				authoritative INTEGER NOT NULL DEFAULT 0,
+				static_fingerprint TEXT NOT NULL DEFAULT '',
+				dynamic_model_ids TEXT,
+				dynamic_model_provenance TEXT,
+				discovery_user_agent TEXT,
+				models TEXT NOT NULL
+			)
+		`);
+		legacyDb.run(
+			`INSERT INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, dynamic_model_ids, dynamic_model_provenance, discovery_user_agent, models)
+			 VALUES (?, 6, ?, 1, ?, ?, ?, ?, ?)`,
+			[
+				"ollama-cloud",
+				Date.now(),
+				"static-v6",
+				JSON.stringify([legacyModel.id]),
+				"provenance-v6",
+				"ua-v6",
+				JSON.stringify([legacyModel]),
+			],
+		);
+
+		const migrated = readModelCache<"openai-completions">("ollama-cloud", TTL_MS, Date.now, dbPath);
+		expect(migrated?.models.map(model => model.id)).toEqual(["legacy-v6-model"]);
+		expect(migrated?.withheldModelIds).toBeUndefined();
+
+		const withdrawnModel = createModel("withdrawn-model", "Withdrawn Model");
+		writeModelCache(
+			"ollama-cloud",
+			Date.now(),
+			[withdrawnModel],
+			true,
+			"static-v6",
+			dbPath,
+			[withdrawnModel.id],
+			"provenance-v6",
+			"ua-v6",
+			["withdrawn-model"],
+		);
+		const written = readModelCache<"openai-completions">("ollama-cloud", TTL_MS, Date.now, dbPath);
+		expect(written?.withheldModelIds).toEqual(["withdrawn-model"]);
+		expect(
+			legacyDb
+				.query<{ version: number; withheld_model_ids: string | null }, []>(
+					"SELECT version, withheld_model_ids FROM model_cache WHERE provider_id = 'ollama-cloud'",
+				)
+				.get(),
+		).toEqual({ version: 7, withheld_model_ids: JSON.stringify(["withdrawn-model"]) });
+
+		// A concurrent v6 writer using the old column list replaces the v7 row with
+		// version 6 and a NULL withdrawal column; v7 must reject that late write on
+		// later initializations instead of promoting it.
+		const oldWriterModel = createModel("old-writer-model", "Old Writer Model");
+		legacyDb.run(
+			`INSERT OR REPLACE INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, dynamic_model_ids, dynamic_model_provenance, discovery_user_agent, models)
+			 VALUES (?, 6, ?, 1, ?, ?, ?, ?, ?)`,
+			[
+				"ollama-cloud",
+				Date.now() + 1,
+				"static-v6",
+				JSON.stringify([oldWriterModel.id]),
+				"provenance-v6",
+				"ua-v6",
+				JSON.stringify([oldWriterModel]),
+			],
+		);
+		const overwrittenByOldWriter = readModelCache<"openai-completions">("ollama-cloud", TTL_MS, Date.now, dbPath);
+		expect(overwrittenByOldWriter).toBeNull();
+		expect(closeModelCache(dbPath)).toBe(true);
+		expect(readModelCache<"openai-completions">("ollama-cloud", TTL_MS, Date.now, dbPath)).toBeNull();
+
+		legacyDb.close();
+	});
+
+	it.each([
+		["JSON object", JSON.stringify({ id: "withdrawn-model" })],
+		["JSON string", JSON.stringify("withdrawn-model")],
+		["non-string array element", JSON.stringify(["withdrawn-model", 1])],
+		["JSON null", "null"],
+	])("rejects a v6 cache row with %s in withheld_model_ids", (_label, withheldJson) => {
+		const updatedAt = 1_700_000_000_000;
+		const model = createModel("withdrawn-model", "Withdrawn Model");
+		writeModelCache(
+			"ollama-cloud",
+			updatedAt,
+			[model],
+			true,
+			"static-v6",
+			dbPath,
+			[model.id],
+			"provenance-v6",
+			"ua-v6",
+			["withdrawn-model"],
+		);
+		closeModelCache(dbPath);
+
+		const db = new Database(dbPath);
+		try {
+			db.run("UPDATE model_cache SET withheld_model_ids = ? WHERE provider_id = ?", [withheldJson, "ollama-cloud"]);
+		} finally {
+			db.close();
+		}
+
+		expect(readModelCache<"openai-completions">("ollama-cloud", TTL_MS, () => updatedAt, dbPath)).toBeNull();
+	});
+
+	it("reads migrated v6 rows and withdrawal evidence from a snapshot without rejecting nullable columns", async () => {
+		const legacyModel = createModel("legacy-snapshot-model", "Legacy Snapshot Model");
+		const legacyDb = new Database(dbPath, { create: true });
+		legacyDb.run(`
+			CREATE TABLE model_cache (
+				provider_id TEXT PRIMARY KEY,
+				version INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				authoritative INTEGER NOT NULL DEFAULT 0,
+				static_fingerprint TEXT NOT NULL DEFAULT '',
+				dynamic_model_ids TEXT,
+				dynamic_model_provenance TEXT,
+				discovery_user_agent TEXT,
+				models TEXT NOT NULL
+			)
+		`);
+		legacyDb.run(
+			`INSERT INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, dynamic_model_ids, dynamic_model_provenance, discovery_user_agent, models)
+			 VALUES (?, 6, ?, 1, ?, ?, ?, ?, ?)`,
+			[
+				"legacy-provider",
+				Date.now(),
+				"static-v6",
+				JSON.stringify([legacyModel.id]),
+				"provenance-v6",
+				"ua-v6",
+				JSON.stringify([legacyModel]),
+			],
+		);
+		legacyDb.close();
+
+		// Unmigrated v6 rows are unavailable to the v7 snapshot reader.
+		const pureLegacySnapshot = await openModelCacheSnapshot(dbPath);
+		expect(pureLegacySnapshot).toEqual({ status: "unavailable", reason: "invalid_schema" });
+
+		// The first v7 startup promotes the legacy row; later snapshots accept its
+		// NULL withdrawal column alongside rows written with withdrawal evidence.
+		expect(
+			readModelCache<"openai-completions">("legacy-provider", TTL_MS, Date.now, dbPath)?.models.map(
+				model => model.id,
+			),
+		).toEqual(["legacy-snapshot-model"]);
+
+		const currentModel = createModel("current-model", "Current Model");
+		writeModelCache(
+			"current-provider",
+			Date.now(),
+			[currentModel],
+			true,
+			"static-v6",
+			dbPath,
+			[currentModel.id],
+			"provenance-v6",
+			"ua-v6",
+			["withdrawn-model"],
+		);
+		closeModelCache(dbPath);
+		checkpointModelCacheFixture(dbPath);
+
+		const mixedSnapshot = await openModelCacheSnapshot(dbPath);
+		expect(mixedSnapshot.status).toBe("available");
+		if (mixedSnapshot.status !== "available") throw new Error("snapshot unavailable");
+		try {
+			const legacy = mixedSnapshot.read<"openai-completions">("legacy-provider", TTL_MS, Date.now);
+			expect(legacy?.models.map(model => model.id)).toEqual(["legacy-snapshot-model"]);
+			expect(legacy?.withheldModelIds).toBeUndefined();
+			const current = mixedSnapshot.read<"openai-completions">("current-provider", TTL_MS, Date.now);
+			expect(current?.models.map(model => model.id)).toEqual(["current-model"]);
+			expect(current?.withheldModelIds).toEqual(["withdrawn-model"]);
+		} finally {
+			mixedSnapshot.close();
+		}
 	});
 
 	it("does not conditionally replace a row changed after it was observed", () => {
@@ -557,6 +748,22 @@ describe("model cache migrations", () => {
 		await fs.rm(tempDir, { recursive: true });
 		tempDir = "";
 		dbPath = "";
+	});
+
+	it("accepts base-shaped cache readers that omit withdrawal evidence", () => {
+		// Base CacheEntry consumers return entries without withheldModelIds; the
+		// public field must remain optional so those readers stay assignable.
+		const legacyReader = (): CacheEntry<"openai-completions"> | null => ({
+			models: [],
+			fresh: true,
+			authoritative: true,
+			updatedAt: 0,
+			staticFingerprint: "",
+			dynamicModelIds: undefined,
+			dynamicModelProvenance: undefined,
+			discoveryUserAgent: undefined,
+		});
+		expect(legacyReader()?.withheldModelIds).toBeUndefined();
 	});
 
 	it("fully releases a database it switches away from", async () => {
