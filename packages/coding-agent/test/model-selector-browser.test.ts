@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { getBundledModel } from "@gajae-code/ai";
+import { getBundledModel, type Model } from "@gajae-code/ai";
 import type { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import {
@@ -112,11 +112,19 @@ function expectAssignHeader(
 	expect(rawLines[index]).toContain(slot);
 }
 
-function expectNarrowCategory(
-	b: Awaited<ReturnType<typeof browser>>,
-	label: string,
-	width = 60,
-): { plain: string; raw: string } {
+type BrowserFixture = {
+	selector: ModelSelectorComponent;
+	settings: Settings;
+	selections: ModelSelectorSelection[];
+	press: (...keys: string[]) => void;
+	raw: (width?: number) => string[];
+	lines: (width?: number) => string[];
+	render: (width?: number) => string;
+	cancelled: () => number;
+	models: Model[];
+};
+
+function expectNarrowCategory(b: BrowserFixture, label: string, width = 60): { plain: string; raw: string } {
 	const rawLines = b.selector.render(width);
 	for (const line of rawLines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
 	const plainLines = stripAnsiLines(rawLines);
@@ -141,7 +149,7 @@ async function browser(
 	rows = 26,
 	columns = 110,
 	extraProviders = 0,
-) {
+): Promise<BrowserFixture> {
 	const base = reasoning ? getBundledModel("openai", "o3") : getBundledModel("openai", "gpt-4o");
 	const models = ["alpha", "beta"].map(provider => ({
 		...base,
