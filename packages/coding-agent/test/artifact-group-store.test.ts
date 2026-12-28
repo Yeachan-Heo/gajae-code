@@ -32,6 +32,15 @@ afterEach(async () => {
 });
 
 describe.skipIf(process.platform !== "linux")("offline committed artifact groups", () => {
+	it("rejects negative zero independently of a live ID zero", async () => {
+		const { parent, binding } = await setup();
+		expect(() => readCommittedArtifact(parent, binding, -0)).toThrow("invalid_artifact_id");
+		expect(readCommittedArtifact(parent, binding, 0)).toBeNull();
+		publishArtifactGroup(parent, binding, [first]);
+		expect(() => readCommittedArtifact(parent, binding, -0)).toThrow("invalid_artifact_id");
+		expect(readCommittedArtifact(parent, binding, 0)?.bytes).toEqual(first.bytes);
+	});
+
 	it.serial("crosses shard boundaries with one visibility point and leaves mapped gaps unpopulated", async () => {
 		const { parent, binding } = await setup();
 		const namespace = openArtifactNamespace(parent, binding);

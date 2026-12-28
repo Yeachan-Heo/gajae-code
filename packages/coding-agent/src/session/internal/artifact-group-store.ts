@@ -40,7 +40,7 @@ function fingerprint(stat: ManagedFileIdentity | SessionStorageStat): string {
 
 /** Six radix-256 directories above a bucket of at most 64 IDs. */
 function bucketPath(id: number): string {
-	if (!Number.isSafeInteger(id) || id < 0) throw new RangeError("invalid_artifact_id");
+	if (!Number.isSafeInteger(id) || id < 0 || Object.is(id, -0)) throw new RangeError("invalid_artifact_id");
 	const hex = Math.floor(id / 64)
 		.toString(16)
 		.padStart(12, "0");
