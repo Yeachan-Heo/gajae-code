@@ -545,6 +545,14 @@ export type AgentQueueSnapshot = {
  */
 export type SteerAdmission = { admitted: true; runId: number } | { admitted: false; reason: "idle" | "aborting" };
 
+type ToolUpdateEvent = Extract<AgentEvent, { type: "tool_execution_update" }>;
+const lateToolUpdates = new WeakSet<ToolUpdateEvent>();
+
+/** Late progress belongs to the launching run, not any currently active prompt. */
+export function isLateToolUpdateEvent(event: ToolUpdateEvent): boolean {
+	return lateToolUpdates.has(event);
+}
+
 export class Agent {
 	#state: AgentState;
 	#contextRevision = 0;
@@ -602,6 +610,7 @@ export class Agent {
 	#activeResourceRunId?: string;
 	#activeResourceCancellationDomain?: RunCancellationDomain;
 	#continuationGeneration = 0;
+	#sessionEventGeneration = 0;
 	#kimiApiFormat?: "openai" | "anthropic";
 	#preferWebsockets?: boolean;
 	#transformToolCallArguments?: (args: Record<string, unknown>, toolName: string) => Record<string, unknown>;
@@ -768,6 +777,7 @@ export class Agent {
 	 */
 	set sessionId(value: string | undefined) {
 		this.#sessionId = value;
+		this.#sessionEventGeneration += 1;
 	}
 
 	get providerSessionId(): string | undefined {
@@ -2173,6 +2183,7 @@ export class Agent {
 
 		const runId = ++this.#runSequence;
 		const continuationGeneration = ++this.#continuationGeneration;
+		const lateToolUpdateGeneration = this.#sessionEventGeneration;
 		this.#activeRunId = runId;
 		const abortController = new AbortController();
 		this.#abortController = abortController;
@@ -2290,6 +2301,15 @@ export class Agent {
 		let managedDecision: ManagedAttemptDecision | undefined;
 		let managedOutcome: ManagedAttemptOutcome | undefined;
 		let maintenanceInterrupted = false;
+		// The producer can finish while canonical processing still has queued events.
+		let pendingLateToolUpdates: ToolUpdateEvent[] | undefined = [];
+		const flushLateToolUpdates = (): void => {
+			for (const event of pendingLateToolUpdates ?? []) {
+				if (this.#sessionEventGeneration !== lateToolUpdateGeneration) break;
+				this.emitExternalEvent(event);
+			}
+			pendingLateToolUpdates = undefined;
+		};
 
 		const config: AgentLoopConfig = {
 			model,
@@ -2495,7 +2515,15 @@ export class Agent {
 				return this.#shouldPause?.() ?? false;
 			},
 			holdAwaitedJobs: signal => this.#holdAwaitedJobs?.(signal) ?? Promise.resolve(undefined),
-			onLateToolUpdate: event => this.emitExternalEvent(event),
+			onLateToolUpdate: event => {
+				if (this.#sessionEventGeneration !== lateToolUpdateGeneration) return;
+				lateToolUpdates.add(event);
+				if (pendingLateToolUpdates) {
+					pendingLateToolUpdates.push(event);
+					return;
+				}
+				this.emitExternalEvent(event);
+			},
 			maintainContext: this.#maintainContext
 				? async (context, lifecycle) => {
 						if (this.#activeRunId !== runId) return "not-needed";
@@ -2606,6 +2634,7 @@ export class Agent {
 					}
 				}
 			}
+			flushLateToolUpdates();
 
 			if (this.#activeRunId !== runId) {
 				return;
@@ -2637,6 +2666,7 @@ export class Agent {
 				}
 			}
 		} catch (err: any) {
+			flushLateToolUpdates();
 			if (this.#activeRunId !== runId) {
 				return;
 			}

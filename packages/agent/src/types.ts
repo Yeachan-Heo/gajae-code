@@ -444,6 +444,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * Publish a tool progress update produced after its originating run stream ended.
 	 * Background jobs retain their tool callback past `agent_end`; without this sink
 	 * those final states never reach session listeners or the transcript UI.
+	 * Agent defers delivery until the stream's original queued events drain.
 	 */
 	onLateToolUpdate?: (event: Extract<AgentEvent, { type: "tool_execution_update" }>) => void;
 	/**

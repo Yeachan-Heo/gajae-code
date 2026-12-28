@@ -46,6 +46,7 @@ import {
 	getAgentTerminalOwnerContext,
 	getPersistedContinuationTail,
 	isContinuingMidRunMaintenanceOutcome,
+	isLateToolUpdateEvent,
 	isNonDispatchedToolEvent,
 	type ManagedAttemptContinuationOwnership,
 	type ManagedAttemptDecision,
@@ -10953,6 +10954,7 @@ export class AgentSession {
 
 	#trackAgentEvent = (event: AgentEvent): Promise<void> | undefined => {
 		const eventScope = (event as AgentEvent & { scope?: AttemptScope }).scope;
+		const lateToolUpdate = event.type === "tool_execution_update" && isLateToolUpdateEvent(event);
 		if ((event.type === "agent_start" || event.type === "turn_start") && eventScope !== undefined) {
 			this.#bindAttemptScopeToActiveRun(eventScope);
 		}
@@ -10972,8 +10974,8 @@ export class AgentSession {
 		if (event.type === "message_start" && event.message.role === "assistant") this.#assistantStreamSequence++;
 		else if (event.type === "message_update") this.#assistantStreamByUpdate.set(event, this.#assistantStreamSequence);
 		this.#agentEventAdmission.set(event, {
-			scope: this.#activeAttemptScope,
-			sdkRunToken: this.#activeSdkRunToken,
+			scope: lateToolUpdate ? eventScope : this.#activeAttemptScope,
+			sdkRunToken: lateToolUpdate ? undefined : this.#activeSdkRunToken,
 			persistGeneration: this.#coordinatorPersistGeneration,
 			persistBarrier: this.#coordinatorRescopeBarrier,
 		});
@@ -11025,11 +11027,13 @@ export class AgentSession {
 		// logical handle synchronously, then reserve its producer before this listener
 		// creates any async work. True terminals must never fall back to this mutable
 		// session state: their owner context is the only authority.
-		const activePromptHandle = maintenanceCheckpoint
-			? this.activePromptHandle
-			: event.type === "agent_end"
-				? terminalOwner?.resourceRunId
-				: this.activePromptHandle;
+		const activePromptHandle = lateToolUpdate
+			? undefined
+			: maintenanceCheckpoint
+				? this.activePromptHandle
+				: event.type === "agent_end"
+					? terminalOwner?.resourceRunId
+					: this.activePromptHandle;
 		const domain = activePromptHandle ? this.#runCancellationDomains.lookup(activePromptHandle) : undefined;
 		const eventReservation = terminalClaim?.ok
 			? terminalClaim
@@ -11487,6 +11491,7 @@ export class AgentSession {
 		eventLease?: RunResourceProducerLease,
 	): Promise<void> => {
 		const attemptScope = (event as AgentEvent & { scope?: AttemptScope }).scope;
+		const lateToolUpdate = event.type === "tool_execution_update" && isLateToolUpdateEvent(event);
 		const terminalSdkOwnership =
 			event.type === "agent_end" ? this.#captureSdkContinuationOwnership(attemptScope) : undefined;
 		// The ended attempt's remote input, with or without an SDK token, for a continuation to keep.
@@ -11509,9 +11514,10 @@ export class AgentSession {
 		}
 
 		if (
-			event.type === "tool_execution_start" ||
-			event.type === "tool_execution_update" ||
-			event.type === "tool_execution_end"
+			!lateToolUpdate &&
+			(event.type === "tool_execution_start" ||
+				event.type === "tool_execution_update" ||
+				event.type === "tool_execution_end")
 		) {
 			this.#markRetryReplayUnsafe();
 		} else if (event.type === "message_end") {
