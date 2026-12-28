@@ -626,6 +626,17 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(performance.now() - startedAt).toBeLessThan(1_000);
 	});
 
+	it("keeps ambiguous apostrophe lookahead linear across same-line closing brackets", () => {
+		const input = "password:\n [\n O'Brien\n " + "] ".repeat(32_000) + "\n]\nError: diagnostic";
+		const startedAt = performance.now();
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("O'Brien");
+			expect(output).toContain("Error: diagnostic");
+		}
+		expect(performance.now() - startedAt).toBeLessThan(1_000);
+	});
+
 	it("redacts many same-line containers without quadratic line scans", () => {
 		const input = "password: ['hello'], ".repeat(32_000);
 		const startedAt = performance.now();

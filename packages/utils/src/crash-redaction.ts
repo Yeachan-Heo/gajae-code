@@ -3216,7 +3216,14 @@ function findCredentialContainerEnd(
 				if (!possessive && !apostropheOpensAggressiveFoldedValue(index, closeChar)) {
 					if (precededByWord) {
 						// A word-internal apostrophe is data unless its pairing closes before the container.
-						allowOpen = ambiguousApostropheOpensQuote(text, index, closeChar, limit, escapedQuoteDelimiter);
+						allowOpen = ambiguousApostropheOpensQuote(
+							text,
+							index,
+							closeChar,
+							limit,
+							escapedQuoteDelimiter,
+							lineBoundsFor(index),
+						);
 					} else if (opensQuotedValue(text, index, start)) {
 						allowOpen =
 							!apostropheStartsElisionWord(text, index) ||
@@ -3393,19 +3400,6 @@ function serializedQuotedElementEnd(
 }
 
 /**
- * Whether a closing bracket sits alone on its line (optionally with a diff prefix and indentation).
- * Only such a bracket unambiguously closes a folded container; a bracket sharing its line with
- * prose can belong to a word-internal apostrophe's paired value.
- */
-function isStandaloneClosingBracketLine(text: string, index: number, limit: number): boolean {
-	const lineStart = text.lastIndexOf("\n", index - 1) + 1;
-	const newline = text.indexOf("\n", index);
-	const lineEnd = newline < 0 || newline > limit ? limit : newline;
-	const line = text.slice(lineStart, lineEnd).replace(/\r$/, "");
-	return /^[+-]?[ \t]*[\]\}][ \t]*$/.test(line);
-}
-
-/**
  * A word-internal apostrophe (`O'Brien`, `users'`) is normally data, but it may also open a
  * string that ends at the closing quote right before a bracket. Treat it as an opening quote only
  * when the container is still open when that closing quote is reached; a standalone bracket line
@@ -3419,10 +3413,20 @@ function ambiguousApostropheOpensQuote(
 	closing: string,
 	limit: number,
 	escapedQuoteDelimiter: EscapedQuoteDelimiter | undefined,
+	lineBounds: { start: number; end: number },
 ): boolean {
 	const nestedClosers: string[] = [];
 	let cursor = index + 1;
+	let lineStart = lineBounds.start;
+	let lineEnd = Math.min(lineBounds.end, limit);
+	let lineStandalone: boolean | undefined;
 	while (cursor < limit) {
+		while (cursor > lineEnd) {
+			lineStart = lineEnd + 1;
+			const newline = text.indexOf("\n", lineStart);
+			lineEnd = newline < 0 || newline > limit ? limit : newline;
+			lineStandalone = undefined;
+		}
 		const character = text[cursor];
 		if (character === "\\") {
 			const escaped = escapedQuoteDelimiterClosesApostrophe(text, cursor, limit, escapedQuoteDelimiter);
@@ -3466,7 +3470,11 @@ function ambiguousApostropheOpensQuote(
 			if (nestedClosers.length > 0 && nestedClosers[nestedClosers.length - 1] === character) {
 				nestedClosers.pop();
 			} else if (nestedClosers.length === 0 && character === closing) {
-				if (isStandaloneClosingBracketLine(text, cursor, limit)) return false;
+				if (lineStandalone === undefined) {
+					const line = text.slice(lineStart, lineEnd).replace(/\r$/, "");
+					lineStandalone = /^[+-]?[ \t]*[\]\}][ \t]*$/.test(line);
+				}
+				if (lineStandalone) return false;
 			}
 		}
 		cursor++;
