@@ -13191,9 +13191,6 @@ export class SessionManager {
 
 		await this.#closePersistWriter();
 		this.#persistChain = Promise.resolve();
-		this.#persistFailure = undefined;
-		this.#closeRetryOriginError = undefined;
-		this.#persistErrorReported = false;
 		let forkArtifactPublication: ForkArtifactPublication | undefined;
 		let transition: PreparedResidentStoreTransition | undefined;
 		const forkTranscriptRecorder = createForkTranscriptPublicationRecorder({
@@ -13300,6 +13297,10 @@ export class SessionManager {
 			}
 			throw failure;
 		}
+		// A failed fork leaves the source active, so its failure state is settled only here.
+		this.#persistFailure = undefined;
+		this.#closeRetryOriginError = undefined;
+		this.#persistErrorReported = false;
 		this.#bindSessionId(newSessionId);
 		this.#sessionFile = newSessionFile;
 		this.#sessionName = newHeader.title;
