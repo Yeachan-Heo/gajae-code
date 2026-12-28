@@ -763,17 +763,46 @@ function publicationGeneration(cwd: string, sessionId: string): string {
 
 /**
  * Reconcile pending inline markers whose publication generation committed but
- * whose marker cleanup failed before a restart. Markers without a matching
- * authenticated publication generation stay pending and continue to fence
- * admission.
+ * whose marker cleanup failed before a restart. A generation also records the
+ * pending markers that existed before it committed, letting reconciliation
+ * retire only markers proven to predate that successful generation. Markers
+ * without either provenance stay pending and continue to fence admission.
  */
-export async function reconcilePendingInlineGoalCancellations(cwd: string, sessionId: string): Promise<void> {
+export async function reconcilePendingInlineGoalCancellations(
+	cwd: string,
+	sessionId: string,
+	options: { lockHeld?: boolean } = {},
+): Promise<void> {
+	if (!options.lockHeld) {
+		return withExistingUltragoalPlanOwnership(cwd, sessionId, async goalsPath => {
+			if (goalsPath === undefined) return;
+			await reconcilePendingInlineGoalCancellations(cwd, sessionId, { lockHeld: true });
+		});
+	}
 	const pending = await listPendingInlineGoalCancellations(cwd, sessionId);
 	if (pending.length === 0) return;
 	const committed = await readPublicationGeneration(cwd, sessionId);
 	if (!committed) return;
+	const retire = new Set(committed.retirePendingEventIds);
 	for (const marker of pending) {
-		if (marker.eventId !== committed) continue;
+		if (marker.eventId !== committed.generation && !retire.has(marker.eventId)) continue;
+		await writeJsonAtomic(marker.file, await createInlineGoalCancellationMarkerAtFile(cwd, sessionId, marker.file), {
+			cwd,
+			durable: true,
+		});
+	}
+}
+
+/** Retire pending markers recorded by a committed publication generation. */
+export async function retirePendingInlineGoalCancellations(
+	cwd: string,
+	sessionId: string,
+	eventIds: readonly string[],
+): Promise<void> {
+	const targets = new Set(eventIds);
+	if (targets.size === 0) return;
+	for (const marker of await listPendingInlineGoalCancellations(cwd, sessionId)) {
+		if (!targets.has(marker.eventId)) continue;
 		await writeJsonAtomic(marker.file, await createInlineGoalCancellationMarkerAtFile(cwd, sessionId, marker.file), {
 			cwd,
 			durable: true,

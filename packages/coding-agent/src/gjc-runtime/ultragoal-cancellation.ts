@@ -1,6 +1,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { resolveEquivalentPath } from "@gajae-code/utils";
 import { signHostEvidenceEnvelope, verifyHostEvidenceStatus } from "../config/machine-identity";
 import { sessionUltragoalDir } from "./session-layout";
 
@@ -33,7 +34,12 @@ export type SignedInlineGoalCancellationMarker = InlineGoalCancellationMarker & 
 	hostAuth: string;
 	hostAuthKeyId: string;
 };
-export type PublicationGenerationMarker = { generation: string; hostAuth: string; hostAuthKeyId: string };
+export type PublicationGenerationMarker = {
+	generation: string;
+	retirePendingEventIds: string[];
+	hostAuth: string;
+	hostAuthKeyId: string;
+};
 export type StoppedHistoryState = "stopped" | "resumed";
 export type StoppedHistoryMarker = { state: StoppedHistoryState };
 export type SignedStoppedHistoryMarker = StoppedHistoryMarker & {
@@ -55,10 +61,19 @@ function humanMarkerShape(goalId?: string): HumanCancellationMarker {
 	return goalId ? { held: true, goalId } : { held: true, scope: "run" };
 }
 
+/**
+ * Sign and verify every marker with one canonical cwd identity so a session
+ * reopened through an equivalent workspace alias (symlink, macOS `/private`)
+ * still authenticates the fence written under the other spelling.
+ */
+function markerCwdIdentity(cwd: string): string {
+	return resolveEquivalentPath(cwd);
+}
+
 function humanMarkerPayload(cwd: string, sessionId: string, marker: HumanCancellationMarker): string {
 	return JSON.stringify([
 		"human-cancellation",
-		path.resolve(cwd),
+		markerCwdIdentity(cwd),
 		sessionId,
 		"goalId" in marker ? marker.goalId : null,
 		"scope" in marker ? marker.scope : null,
@@ -73,7 +88,7 @@ function inlineMarkerPayload(
 ): string {
 	return JSON.stringify([
 		"inline-cancellation",
-		path.resolve(cwd),
+		markerCwdIdentity(cwd),
 		sessionId,
 		path.basename(file),
 		marker.publicationPending === true,
@@ -81,12 +96,23 @@ function inlineMarkerPayload(
 	]);
 }
 
-function publicationMarkerPayload(cwd: string, sessionId: string, generation: string): string {
-	return JSON.stringify(["publication-generation", path.resolve(cwd), sessionId, generation]);
+function publicationMarkerPayload(
+	cwd: string,
+	sessionId: string,
+	generation: string,
+	retirePendingEventIds: readonly string[],
+): string {
+	return JSON.stringify([
+		"publication-generation",
+		markerCwdIdentity(cwd),
+		sessionId,
+		generation,
+		retirePendingEventIds,
+	]);
 }
 
 function stoppedHistoryMarkerPayload(cwd: string, sessionId: string, marker: StoppedHistoryMarker): string {
-	return JSON.stringify(["stopped-history", path.resolve(cwd), sessionId, marker.state]);
+	return JSON.stringify(["stopped-history", markerCwdIdentity(cwd), sessionId, marker.state]);
 }
 
 export async function createHumanCancellationMarker(
@@ -144,13 +170,15 @@ export async function createPublicationGenerationMarker(
 	cwd: string,
 	sessionId: string,
 	eventId: string,
+	retirePendingEventIds: readonly string[] = [],
 ): Promise<PublicationGenerationMarker> {
 	if (!eventId) throw new Error("Publication generation requires an event id.");
+	const retire = [...new Set(retirePendingEventIds)].filter(id => id !== eventId).sort();
 	const envelope = await signHostEvidenceEnvelope(
 		PUBLICATION_GENERATION_DOMAIN,
-		publicationMarkerPayload(cwd, sessionId, eventId),
+		publicationMarkerPayload(cwd, sessionId, eventId, retire),
 	);
-	return { generation: eventId, ...envelope };
+	return { generation: eventId, retirePendingEventIds: retire, ...envelope };
 }
 
 export async function createStoppedHistoryMarker(
@@ -345,26 +373,41 @@ export async function listPendingInlineGoalCancellations(
 	return pending;
 }
 
-export async function readPublicationGeneration(cwd: string, sessionId: string): Promise<string | undefined> {
+export async function readPublicationGeneration(
+	cwd: string,
+	sessionId: string,
+): Promise<{ generation: string; retirePendingEventIds: string[] } | undefined> {
 	const raw = await readRegularJsonFile(publicationGenerationPath(cwd, sessionId));
 	if (!isRecord(raw)) return undefined;
 	const keys = Object.keys(raw);
-	if (keys.some(key => key !== "generation" && key !== "hostAuth" && key !== "hostAuthKeyId")) return undefined;
+	if (
+		keys.some(
+			key =>
+				key !== "generation" && key !== "retirePendingEventIds" && key !== "hostAuth" && key !== "hostAuthKeyId",
+		)
+	)
+		return undefined;
 	const generation = raw.generation;
+	const retirePendingEventIds = raw.retirePendingEventIds;
 	const hostAuth = raw.hostAuth;
 	const keyId = Object.hasOwn(raw, "hostAuthKeyId") ? raw.hostAuthKeyId : undefined;
 	if (typeof generation !== "string" || generation.length === 0 || typeof hostAuth !== "string") return undefined;
 	if (
+		!Array.isArray(retirePendingEventIds) ||
+		retirePendingEventIds.some(eventId => typeof eventId !== "string" || eventId.length === 0)
+	)
+		return undefined;
+	if (
 		(await verifyHostEvidenceStatus(
 			PUBLICATION_GENERATION_DOMAIN,
-			publicationMarkerPayload(cwd, sessionId, generation),
+			publicationMarkerPayload(cwd, sessionId, generation, retirePendingEventIds),
 			hostAuth,
 			keyId,
 		)) !== "valid"
 	) {
 		return undefined;
 	}
-	return generation;
+	return { generation, retirePendingEventIds: [...retirePendingEventIds] };
 }
 
 async function readAuthenticatedStoppedHistoryFence(

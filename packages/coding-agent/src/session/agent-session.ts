@@ -540,6 +540,7 @@ import {
 	humanCancellationHoldsGoal,
 	inlineGoalCancellationEvidenceExists,
 	readStoppedHistoryState,
+	stoppedHistoryFenceExists,
 } from "../gjc-runtime/ultragoal-cancellation";
 import {
 	cancelUltragoalRun,
@@ -8031,9 +8032,12 @@ export class AgentSession {
 			if (
 				(goal?.provenance?.source === "ultragoal" && goal.status !== "complete" && goal.status !== "dropped") ||
 				(await this.#goalContinuationHeld()) ||
-				(await hasUnfinishedUltragoalState(move.previousCwd, this.sessionManager.getSessionId()))
+				(await hasUnfinishedUltragoalState(move.previousCwd, this.sessionManager.getSessionId())) ||
+				(await stoppedHistoryFenceExists(move.previousCwd, this.sessionManager.getSessionId()))
 			) {
-				throw new Error("Refusing to rescope: unfinished Ultragoal or held goal state belongs to this workspace.");
+				throw new Error(
+					"Refusing to rescope: unfinished Ultragoal, stopped-history, or held goal state belongs to this workspace.",
+				);
 			}
 			const admittedBeforeBarrier = this.#beginCoordinatorRescopeBarrier();
 			await Promise.allSettled([

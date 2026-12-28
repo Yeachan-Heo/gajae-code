@@ -11,6 +11,7 @@ import {
 	humanCancellationPath,
 	inlineGoalCancellationPath,
 	isUltragoalRunHeld,
+	listPendingInlineGoalCancellations,
 	publicationGenerationPath,
 	readHumanCancellationGoalId,
 	readStoppedHistoryState,
@@ -23,6 +24,7 @@ import {
 	readUltragoalLedger,
 	reconcilePendingInlineGoalCancellations,
 	reconcileUltragoalState,
+	retirePendingInlineGoalCancellations,
 	withUltragoalPlanOwnership,
 } from "./ultragoal-runtime";
 
@@ -147,7 +149,9 @@ export async function cancelUltragoalRun(
 			}
 		};
 		bindIdentity();
-		if (binding?.retryScope !== "inline") await reconcilePendingInlineGoalCancellations(cwd, sessionId);
+		if (binding?.retryScope !== "inline") {
+			await reconcilePendingInlineGoalCancellations(cwd, sessionId, { lockHeld: true });
+		}
 		// Retain the original stop scope across cleanup retries. An inline stop's
 		// retry must clear its goal-scoped marker without promoting the stop to a
 		// session-wide durable run hold unless a canonical run fence already exists.
@@ -175,6 +179,12 @@ export async function cancelUltragoalRun(
 					cleanupFailures.push(error);
 				}
 			}
+			try {
+				await reconcilePendingInlineGoalCancellations(cwd, sessionId, { lockHeld: true });
+			} catch (error) {
+				logger.warn("Failed to reconcile pending inline goal cancellations", { error: String(error) });
+				cleanupFailures.push(error);
+			}
 			if (cleanupFailures.length) throw new AggregateError(cleanupFailures, "Inline goal marker cleanup failed.");
 			return false;
 		}
@@ -200,6 +210,9 @@ export async function cancelUltragoalRun(
 			// A crash after either write still leaves the saved goal held; writing the
 			// generation first left a window where the persisted goal could restore and
 			// auto-continue before its cancellation marker existed.
+			const priorPendingEventIds = (await listPendingInlineGoalCancellations(cwd, sessionId))
+				.map(entry => entry.eventId)
+				.filter(eventId => eventId !== confirmation.eventId);
 			const inlineGoalId = confirmation.goalId;
 			const inlineMarker = inlineGoalId ? inlineGoalCancellationPath(cwd, sessionId, inlineGoalId) : undefined;
 			if (inlineMarker && inlineGoalId) {
@@ -214,7 +227,7 @@ export async function cancelUltragoalRun(
 			}
 			await writeJsonAtomic(
 				publicationGenerationPath(cwd, sessionId),
-				await createPublicationGenerationMarker(cwd, sessionId, confirmation.eventId),
+				await createPublicationGenerationMarker(cwd, sessionId, confirmation.eventId, priorPendingEventIds),
 				{ cwd, durable: true },
 			);
 			// Dispatch owned abort at the publication commit, before the secondary marker
@@ -239,6 +252,16 @@ export async function cancelUltragoalRun(
 					);
 				} catch (error) {
 					logger.warn("Failed to clear pending inline goal cancellation marker", { error: String(error) });
+					cleanupFailures.push(error);
+				}
+			}
+			if (priorPendingEventIds.length > 0) {
+				try {
+					await retirePendingInlineGoalCancellations(cwd, sessionId, priorPendingEventIds);
+				} catch (error) {
+					logger.warn("Failed to retire superseded pending inline goal cancellation markers", {
+						error: String(error),
+					});
 					cleanupFailures.push(error);
 				}
 			}

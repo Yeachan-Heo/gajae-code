@@ -22,6 +22,7 @@ import {
 	inlineGoalCancellationEvidenceExists,
 	inlineGoalCancellationPath,
 	isUltragoalRunHeld,
+	readPublicationGeneration,
 	readStoppedHistoryState,
 	stoppedHistoryFenceExists,
 	stoppedHistoryFencePath,
@@ -315,6 +316,34 @@ describe("human-authoritative Ultragoal stop", () => {
 		});
 	}
 
+	test("refuses cwd rescope while stopped-history state belongs to the previous workspace", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		await h.stop();
+		expect(await stoppedHistoryFenceExists(cwd, sessionId)).toBe(true);
+		const target = path.join(cwd, "subdir");
+		await fs.mkdir(target);
+		await expect(h.manager.moveTo(target)).rejects.toThrow("Refusing to rescope");
+		expect(h.manager.getCwd()).toBe(cwd);
+		expect(await stoppedHistoryFenceExists(cwd, sessionId)).toBe(true);
+		const user = { role: "user", content: "Resume the stopped inline tail", timestamp: Date.now() } as const;
+		const agent = new Agent({ initialState: { tools: [], messages: [user] } });
+		const reloaded = new AgentSession({
+			agent,
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			await expect(reloaded.continuePersistedHistory()).rejects.toThrow("held");
+			expect(await reloaded.retry()).toBe(false);
+			expect(agent.state.messages).toEqual([user]);
+		} finally {
+			await reloaded.dispose();
+		}
+	});
+
 	test("failed inline cancellation publication leaves the goal intact and does not abort", async () => {
 		const h = await harness("steer", false, true, { goal: "user" });
 		const saved = h.session.getGoalModeState()!;
@@ -402,6 +431,39 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(await Bun.file(marker).json()).toMatchObject({ held: true });
 		const plan = await createUltragoalPlan(input);
 		expect(plan.goals).toHaveLength(1);
+	});
+
+	test("a later distinct-goal stop retires an interrupted inline stop's pending marker", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const firstGoal = h.session.getGoalModeState()!.goal;
+		const firstMarker = inlineGoalCancellationPath(cwd, sessionId, firstGoal.id);
+		const input = { cwd, sessionId, brief: "Publish a plan after an interrupted and a distinct-goal stop" };
+		const write = stateWriter.writeJsonAtomic;
+		const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (path.basename(args[0]) === "publication-generation.json") {
+				throw new Error("generation write failed");
+			}
+			return write(...args);
+		});
+		try {
+			await expect(h.stop()).rejects.toThrow("generation write failed");
+		} finally {
+			spy.mockRestore();
+		}
+		expect(await Bun.file(firstMarker).json()).toMatchObject({ held: true, publicationPending: true });
+		await expect(createUltragoalPlan(input)).rejects.toThrow("held");
+		await h.session.goalRuntime.dropGoal();
+		const secondGoal = (await h.session.goalRuntime.createGoal({ objective: "Second ordinary goal" })).goal;
+		expect(secondGoal.id).not.toBe(firstGoal.id);
+		await h.stop();
+		expect(h.errors).toEqual([]);
+		expect((await Bun.file(firstMarker).json()).publicationPending).toBeUndefined();
+		expect(await Bun.file(firstMarker).json()).toMatchObject({ held: true });
+		expect(await hasPendingInlineGoalCancellation(cwd, sessionId)).toBe(false);
+		const plan = await createUltragoalPlan(input);
+		expect(plan.goals.length).toBeGreaterThan(0);
 	});
 
 	test("failed inline marker cleanup rejects the stop and retry restores same-session admission", async () => {
@@ -2573,6 +2635,80 @@ describe("human-authoritative Ultragoal stop", () => {
 			h.session.setGoalModeState(undefined);
 		}
 	});
+
+	test.skipIf(process.platform === "win32")(
+		"inline force-drop markers verify when the session reopens through a workspace symlink",
+		async () => {
+			const h = await harness("steer", false, true, { goal: "user" });
+			const cwd = h.root.path();
+			const sessionId = h.manager.getSessionId();
+			const savedGoal = h.session.getGoalModeState()!.goal;
+			await h.stop();
+			expect(h.errors).toEqual([]);
+			const linkRoot = TempDir.createSync("@gjc-human-stop-symlink-");
+			const alias = path.join(linkRoot.path(), "workspace");
+			await fs.symlink(cwd, alias, "dir");
+			const cwdSpy = vi.spyOn(h.manager, "getCwd").mockReturnValue(alias);
+			try {
+				expect(await inlineGoalCancellationEvidenceExists(alias, sessionId, savedGoal.id)).toBe(true);
+				expect(await stoppedHistoryFenceExists(alias, sessionId)).toBe(true);
+				expect(await readPublicationGeneration(alias, sessionId)).toMatchObject({ generation: expect.any(String) });
+				const user = { role: "user", content: "Resume the stopped inline tail", timestamp: Date.now() } as const;
+				const agent = new Agent({ initialState: { tools: [], messages: [user] } });
+				const reloaded = new AgentSession({
+					agent,
+					sessionManager: h.manager,
+					settings: h.settings,
+					modelRegistry: h.registry,
+				});
+				try {
+					await expect(reloaded.continuePersistedHistory()).rejects.toThrow("held");
+					expect(await reloaded.retry()).toBe(false);
+					expect(agent.state.messages).toEqual([user]);
+				} finally {
+					await reloaded.dispose();
+				}
+			} finally {
+				cwdSpy.mockRestore();
+				linkRoot.removeSync();
+			}
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"durable force-drop human cancellation holds a user goal reopened through a workspace symlink",
+		async () => {
+			const h = await harness("steer", true, true, { goal: "user" });
+			const cwd = h.root.path();
+			const sessionId = h.manager.getSessionId();
+			const savedGoal = h.session.getGoalModeState()!.goal;
+			await h.stop();
+			expect(h.errors).toEqual([]);
+			const linkRoot = TempDir.createSync("@gjc-human-stop-symlink-");
+			const alias = path.join(linkRoot.path(), "workspace");
+			await fs.symlink(cwd, alias, "dir");
+			try {
+				expect(await humanCancellationHoldsGoal(alias, sessionId, savedGoal.id)).toBe(true);
+				expect(await isUltragoalRunHeld(alias, sessionId)).toBe(true);
+				expect(await stoppedHistoryFenceExists(alias, sessionId)).toBe(true);
+				const cwdSpy = vi.spyOn(h.manager, "getCwd").mockReturnValue(alias);
+				const reloaded = new AgentSession({
+					agent: new Agent({ initialState: { tools: [], messages: [] } }),
+					sessionManager: h.manager,
+					settings: h.settings,
+					modelRegistry: h.registry,
+				});
+				try {
+					expect(await reloaded.isGoalRunCancelled({ goal: savedGoal })).toBe(true);
+				} finally {
+					await reloaded.dispose();
+					cwdSpy.mockRestore();
+				}
+			} finally {
+				linkRoot.removeSync();
+			}
+		},
+	);
 
 	test("confirmation refusal leaves the run and turn alone", async () => {
 		const h = await harness();
