@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { getBundledModel } from "@gajae-code/ai";
+import { getBundledModel, type Model } from "@gajae-code/ai";
 import type { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import {
@@ -112,6 +112,36 @@ function expectAssignHeader(
 	expect(rawLines[index]).toContain(slot);
 }
 
+type BrowserFixture = {
+	selector: ModelSelectorComponent;
+	settings: Settings;
+	selections: ModelSelectorSelection[];
+	press: (...keys: string[]) => void;
+	raw: (width?: number) => string[];
+	lines: (width?: number) => string[];
+	render: (width?: number) => string;
+	cancelled: () => number;
+	models: Model[];
+};
+
+function expectNarrowCategory(b: BrowserFixture, label: string, width = 60): { plain: string; raw: string } {
+	const rawLines = b.selector.render(width);
+	for (const line of rawLines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+	const plainLines = stripAnsiLines(rawLines);
+	let index = plainLines.findIndex(line => line.includes("Models · "));
+	const titled = index >= 0;
+	if (!titled) {
+		const assignIndex = plainLines.findIndex(line => line.includes("Assign"));
+		if (assignIndex >= 0) index = assignIndex + 1;
+	}
+	expect(index).toBeGreaterThanOrEqual(0);
+	const header = { plain: plainLines[index]!, raw: rawLines[index]! };
+	if (titled) expect(header.plain).toContain(`Models · ${label}`);
+	else expect(header.plain.trim()).toMatch(new RegExp(`^${label}`));
+	expect(header.raw).toContain(theme.fg("accent", label));
+	return header;
+}
+
 async function browser(
 	temporaryOnly = true,
 	reasoning = false,
@@ -119,7 +149,7 @@ async function browser(
 	rows = 26,
 	columns = 110,
 	extraProviders = 0,
-) {
+): Promise<BrowserFixture> {
 	const base = reasoning ? getBundledModel("openai", "o3") : getBundledModel("openai", "gpt-4o");
 	const models = ["alpha", "beta"].map(provider => ({
 		...base,
@@ -558,7 +588,7 @@ test("short action menus follow the selection even when the cursor matches label
 test("compact tabs accept Right before the first render", async () => {
 	const b = await browser(false, false, 0, 26, 80);
 	b.press(KEY.right);
-	expect(b.render(80)).toContain("Models · All models");
+	expect(b.render(80)).toContain("Models · Presets");
 });
 
 test("PageDown before the first render uses the visible role count on a short terminal", async () => {
@@ -573,7 +603,7 @@ test("short scoped menus preserve Escape and narrow pickers advertise Tab", asyn
 	expect(b.lines(32).at(-2)).toContain("Esc back");
 	for (const temporary of [true, false]) {
 		const picker = await browser(temporary);
-		expect(picker.render(80)).toContain("Tab next category");
+		expect(picker.render(80)).toContain(temporary ? "Tab next category" : "←/→ category · Tab/Shift+Tab next/prev");
 	}
 });
 
@@ -618,6 +648,107 @@ test("Tab and Shift+Tab follow visible Browse order, including presets and provi
 	b.press("\x1b[Z");
 	expect(railCursorLabels(b.raw())).toEqual(["BETA"]);
 	expect(b.selections).toEqual([]);
+});
+
+test("narrow Tab and Shift+Tab follow the same Browse order and wrap", async () => {
+	const b = await browser(false, false, 0, 26, 60);
+	expectNarrowCategory(b, "Roles");
+	for (const label of ["Presets", "All models", "Recent", "Canonical", "ALPHA", "BETA", "Roles"]) {
+		b.press("\t");
+		expectNarrowCategory(b, label);
+	}
+	b.press("\x1b[Z");
+	const wrapped = expectNarrowCategory(b, "BETA");
+	expect(wrapped.raw).toContain(theme.getFgAnsi("accent"));
+	for (const label of ["ALPHA", "Canonical", "Recent", "All models", "Presets", "Roles"]) {
+		b.press("\x1b[Z");
+		expectNarrowCategory(b, label);
+	}
+	expect(b.selections).toEqual([]);
+});
+
+test("narrow left and right cycle categories in Browse order", async () => {
+	const b = await browser(false, false, 0, 26, 60);
+	b.press(KEY.right);
+	expectNarrowCategory(b, "Presets");
+	b.press("\t");
+	expectNarrowCategory(b, "All models");
+	b.press(KEY.right);
+	expectNarrowCategory(b, "Recent");
+	b.press(KEY.left);
+	expectNarrowCategory(b, "All models");
+	b.press(KEY.left);
+	expectNarrowCategory(b, "Presets");
+	b.press("\x1b[Z");
+	expectNarrowCategory(b, "Roles");
+	b.press(KEY.left);
+	expectNarrowCategory(b, "BETA");
+	b.press(KEY.right);
+	expectNarrowCategory(b, "Roles");
+	expect(b.selections).toEqual([]);
+});
+
+test("narrow Presets exposes its category and leaves through Tab and Shift+Tab", async () => {
+	const b = await browser(false, false, 0, 26, 60);
+	b.press("\t");
+	const presets = expectNarrowCategory(b, "Presets");
+	expect(presets.raw).toContain(theme.bold(theme.fg("accent", "Presets")));
+	expect(b.render(60)).toContain("Model presets");
+	b.press("\t");
+	expectNarrowCategory(b, "All models");
+	b.press("\x1b[Z");
+	expectNarrowCategory(b, "Presets");
+	b.press("\x1b[Z");
+	expectNarrowCategory(b, "Roles");
+});
+
+test("resizing between wide and narrow while in Presets keeps Browse order and category visibility", async () => {
+	const b = await browser(false);
+	b.press(KEY.left, "\t");
+	expect(railCursorLabels(b.raw(110))).toEqual(["Presets"]);
+	expectNarrowCategory(b, "Presets");
+	expect(b.render(60)).not.toContain("← Browse");
+	b.press("\x1b[Z");
+	expectNarrowCategory(b, "Roles");
+	b.press("\t");
+	expectNarrowCategory(b, "Presets");
+	b.press("\t");
+	expectNarrowCategory(b, "All models");
+	const wide = b.raw(110);
+	expect(expectActiveRail(findRailLine(wide, "All models")).plain).toContain("All models");
+});
+
+test("narrow category cycling preserves the role assignment in progress", async () => {
+	const b = await browser(false, false, 0, 26, 60);
+	b.press(KEY.down, "\r");
+	expectAssignHeader(b.raw(60), "EXECUTOR", "accent", "primary model");
+	for (const label of ["Recent", "Canonical", "ALPHA", "BETA", "Roles", "Presets", "All models"]) {
+		b.press("\t");
+		if (label !== "Roles") expectAssignHeader(b.raw(60), "EXECUTOR", "accent", "primary model");
+		expectNarrowCategory(b, label);
+	}
+	expect(b.selections).toEqual([]);
+	b.press("\r", "\r");
+	expect(b.selections).toEqual([expect.objectContaining({ role: "executor", selector: "beta/shared" })]);
+});
+
+test("narrow category hints match the real keys and stay bounded at 60 and 28 columns", async () => {
+	for (const width of [60, 28]) {
+		const b = await browser(false, false, 0, 26, width);
+		const roles = b.render(width);
+		expect(roles).toContain("←/→ category");
+		expect(roles).toContain("Tab/Shift+Tab next/prev");
+		for (const label of ["Presets", "All models", "Recent", "Canonical", "ALPHA", "BETA", "Roles"]) {
+			b.press("\t");
+			const raw = b.selector.render(width);
+			for (const line of raw) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+			const rendered = stripAnsiLines(raw).join("\n");
+			if (label === "Presets") {
+				expect(rendered).toContain("Tab/Shift+Tab next/prev");
+				expect(rendered).not.toContain("Tab browse");
+			}
+		}
+	}
 });
 
 test("cycling through Presets preserves the assignment target and cycling through Roles preserves search", async () => {
