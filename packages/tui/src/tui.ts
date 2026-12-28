@@ -7169,18 +7169,30 @@ export class TUI extends Container {
 				!reviewingHistory &&
 				!initialRender &&
 				!this.#handoffHeight &&
+				this.terminal.resizeReflow !== "clip" &&
 				frontierPreviousHeight > 0 &&
 				height > frontierPreviousHeight
 			) {
 				const growth = height - frontierPreviousHeight;
-				if (hardwareCursorRow === prevViewportTop + frontierPreviousHeight - 1) {
+				const oldBottom = prevViewportTop + frontierPreviousHeight - 1;
+				const overlap = Math.max(0, this.#liveOverlapEnd - prevViewportTop);
+				if (
+					this.#nativeScrollbackViewportTop > 0 &&
+					!retainedReflow &&
+					!this.#mayClipOnResize() &&
+					(width > frontierPreviousWidth || overlap > 0)
+				) {
+					// A split can pull more history than the masked rows. Move from
+					// the old cursor: IND consumes unused space below the old page
+					// before scrolling any pulled rows back. Full reflow can also
+					// move the cursor up; only masked cells are safe to overshoot.
+					const masked =
+						this.terminal.resizeReflow === "all" && width > frontierPreviousWidth ? Math.min(growth, overlap) : 0;
+					const down = oldBottom - hardwareCursorRow + masked;
+					const move = down > 0 ? `\x1b[${down}B` : "";
+					if (!this.#beginScrollbackFrame() || !this.#writeTerminal(move + "\r\x1bD".repeat(growth))) return;
+				} else if (hardwareCursorRow === oldBottom) {
 					this.#nativeScrollbackViewportTop = Math.max(0, this.#nativeScrollbackViewportTop - growth);
-				} else if (this.terminal.resizeReflow === "all" && width > frontierPreviousWidth) {
-					// Closing a split can pull history back above the editor even
-					// with its cursor above the bottom border. Return those cells
-					// before repainting, but never scroll an uncommitted row.
-					const masked = Math.min(growth, this.#liveOverlapEnd - prevViewportTop);
-					if (masked > 0 && (!this.#beginScrollbackFrame() || !this.#scrollPhysicalRows(height, masked))) return;
 				}
 			}
 			if (

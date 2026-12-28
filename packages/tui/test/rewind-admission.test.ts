@@ -264,50 +264,79 @@ describe("anchored conversation during normal CLI interaction", () => {
 		}
 	}
 
-	it("keeps a user row pulled into the masked overlap when a split closes", async () => {
-		class Host extends VirtualTerminal {
-			override readonly resizeReflow = "all";
-		}
-		const term = new Host(40, 12, { isProcessTerminal: true, reflowCursorLine: true });
-		const tui = new TUI(term);
-		const chat = new Container();
-		const text = rows("row", 40);
-		let busy = true;
-		const footer = {
-			render: () => [...(busy ? ["working", "cancel"] : []), `${CURSOR_MARKER}editor`, "border"],
-			invalidate() {},
-		};
-		chat.addChild({ render: () => text.slice(), invalidate() {} });
-		tui.addChild(chat);
-		tui.addChild(footer);
-		tui.setViewportAnchorComponent(chat);
-		tui.setBottomPinnedComponent(footer);
-		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
-		try {
-			tui.start();
-			await term.waitForRender();
-			busy = false;
-			tui.requestRender();
-			await term.waitForRender();
-			// Herdr pulls history on a wider, taller restore even with the
-			// editor cursor above the border. Induce that pull in xterm too.
-			term.write("\x1b[12;1H");
-			await term.flush();
-			term.resize(80, 14);
-			await term.waitForRender();
-			text.push("row-follow-up");
-			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
-			await term.waitForRender();
-			expect(
-				term
-					.getScrollBuffer()
-					.map(line => line.trimEnd())
-					.filter(Boolean),
-			).toEqual([...text, "editor", "border"]);
-		} finally {
-			tui.stop();
-		}
-	});
+	for (const [profile, growth, cursor] of [
+		["all", 2, "pulled"],
+		["all", 5, "pulled"],
+		["all", 5, "editor"],
+		["all", 3, "bottom"],
+		["except-cursor", 3, "pulled"],
+		["except-cursor", 3, "editor"],
+		["clip", 3, "bottom"],
+	] as const) {
+		it(`preserves a masked split on growth by ${growth} (${profile}, ${cursor})`, async () => {
+			class Host extends VirtualTerminal {
+				override readonly resizeReflow = profile;
+			}
+			const term = new Host(40, 12, {
+				isProcessTerminal: true,
+				reflowCursorLine: profile === "all",
+				windowsMode: profile === "clip",
+			});
+			const tui = new TUI(term, undefined, { widthSettleMs: 5 });
+			const chat = new Container();
+			const text = rows("row", 40);
+			let busy = true;
+			const footer = {
+				render: () => [
+					...(busy ? ["working", "cancel"] : []),
+					...(cursor === "bottom" ? ["editor", `${CURSOR_MARKER}border`] : [`${CURSOR_MARKER}editor`, "border"]),
+				],
+				invalidate() {},
+			};
+			chat.addChild({ render: () => text.slice(), invalidate() {} });
+			tui.addChild(chat);
+			tui.addChild(footer);
+			tui.setViewportAnchorComponent(chat);
+			tui.setBottomPinnedComponent(footer);
+			tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+			try {
+				tui.start();
+				await term.waitForRender();
+				busy = false;
+				tui.requestRender();
+				await term.waitForRender();
+				const check = () => {
+					expect(
+						term
+							.getScrollBuffer()
+							.map(line => line.trimEnd())
+							.filter(Boolean),
+					).toEqual([...text, "editor", "border"]);
+					expect(visible(term).slice(-3)).toEqual([...text.slice(-1), "editor", "border"]);
+				};
+				for (const width of [80, 40, 80]) {
+					// Emulate hosts that pull history on split close even with
+					// the editor cursor above the border.
+					if (width === 80 && cursor === "pulled") {
+						term.write("\x1b[12;1H");
+						await term.flush();
+					}
+					term.resize(width, width === 80 ? 12 + growth : 12);
+					await term.waitForRender();
+					await term.waitForRender();
+					check();
+					if (text.length === 40) {
+						text.push("row-follow-up");
+						tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+						await term.waitForRender();
+						check();
+					}
+				}
+			} finally {
+				tui.stop();
+			}
+		});
+	}
 
 	for (const change of ["shorter", "taller", "wrapped", "replaced", "header"] as const) {
 		it(`preserves the body after a ${change} editor handoff and a later reply`, async () => {
