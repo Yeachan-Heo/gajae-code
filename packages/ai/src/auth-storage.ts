@@ -6323,6 +6323,136 @@ export class AuthStorage {
 		});
 	}
 
+	#isFreshUsageReportForBackoffClearing(report: UsageReport, nowMs = Date.now()): boolean {
+		return Number.isFinite(report.fetchedAt) && report.fetchedAt + USAGE_REPORT_TTL_MS > nowMs;
+	}
+
+	#clearUsageLimitBackoffForStoreUsageReport(
+		provider: Provider,
+		credential: OAuthCredential,
+		report: UsageReport,
+		credentialId?: number,
+	): void {
+		if (!this.#isFreshUsageReportForBackoffClearing(report)) return;
+		this.#clearUsageLimitBackoffForUsageReport(
+			provider,
+			this.#buildUsageCredential(credential),
+			report,
+			credentialId,
+		);
+	}
+
+	#usageReportOrganizationMatchesStoredCredential(
+		report: UsageReport,
+		credential: OAuthCredential,
+		claimedOrganizationIds: ReadonlySet<string>,
+	): boolean {
+		const credentialOrganization = credential.organizationId?.trim().toLowerCase();
+		const reportOrganization = this.#getUsageReportMetadataValue(report, "orgId")?.trim().toLowerCase();
+		if (credentialOrganization) return reportOrganization === credentialOrganization;
+		return reportOrganization === undefined || !claimedOrganizationIds.has(reportOrganization);
+	}
+
+	#usageReportMatchesStoredCredentialIdentity(report: UsageReport, credential: OAuthCredential): boolean {
+		const organizationId = credential.organizationId?.trim().toLowerCase();
+		if (organizationId) {
+			const reportOrganization = this.#getUsageReportMetadataValue(report, "orgId")?.trim().toLowerCase();
+			if (reportOrganization && reportOrganization === organizationId) return true;
+		}
+		const accountId = credential.accountId?.trim().toLowerCase();
+		if (accountId) {
+			const metaAccount = (
+				this.#getUsageReportMetadataValue(report, "accountId") ??
+				this.#getUsageReportMetadataValue(report, "account_id")
+			)?.toLowerCase();
+			if (metaAccount && metaAccount === accountId) return true;
+			if (report.limits.some(limit => limit.scope.accountId?.trim().toLowerCase() === accountId)) return true;
+		}
+		const email = credential.email?.trim().toLowerCase();
+		if (email) {
+			const metaEmail = this.#getUsageReportMetadataValue(report, "email")?.toLowerCase();
+			if (metaEmail && metaEmail === email) return true;
+		}
+		const projectId = credential.projectId?.trim().toLowerCase();
+		if (projectId) {
+			const metaProject = (
+				this.#getUsageReportMetadataValue(report, "projectId") ??
+				this.#getUsageReportMetadataValue(report, "project_id")
+			)?.toLowerCase();
+			if (metaProject && metaProject === projectId) return true;
+			if (report.limits.some(limit => limit.scope.projectId?.trim().toLowerCase() === projectId)) return true;
+		}
+		return false;
+	}
+
+	#usageReportCarriesStoredIdentity(report: UsageReport): boolean {
+		for (const key of ["accountId", "account_id", "email", "projectId", "project_id", "orgId", "org_id"]) {
+			if (this.#getUsageReportMetadataValue(report, key) !== undefined) return true;
+		}
+		return report.limits.some(limit => Boolean(limit.scope.accountId || limit.scope.projectId || limit.scope.orgId));
+	}
+
+	#clearUsageLimitBackoffsForStoreUsageReports(provider: Provider | undefined, reports: UsageReport[] | null): void {
+		if (!reports || reports.length === 0) return;
+		const nowMs = Date.now();
+		const requestedProvider = provider ? resolveOAuthStorageProvider(provider) : undefined;
+		const reportsByProvider = new Map<string, UsageReport[]>();
+		for (const report of reports) {
+			if (!this.#isFreshUsageReportForBackoffClearing(report, nowMs)) continue;
+			const storageProvider = resolveOAuthStorageProvider(report.provider);
+			if (requestedProvider && storageProvider !== requestedProvider) continue;
+			const existing = reportsByProvider.get(storageProvider);
+			if (existing) existing.push(report);
+			else reportsByProvider.set(storageProvider, [report]);
+		}
+		for (const [storageProvider, providerReports] of reportsByProvider) {
+			const oauthEntries = this.#getStoredCredentials(storageProvider).filter(
+				(entry): entry is StoredCredential & { credential: OAuthCredential } => entry.credential.type === "oauth",
+			);
+			if (oauthEntries.length === 0) continue;
+			const claimedOrganizationIds = new Set<string>();
+			for (const entry of oauthEntries) {
+				const organizationId = entry.credential.organizationId?.trim().toLowerCase();
+				if (organizationId) claimedOrganizationIds.add(organizationId);
+			}
+			const rowsByReport = new Map<UsageReport, number[]>();
+			for (const entry of oauthEntries) {
+				const organizationScoped = providerReports.filter(report =>
+					this.#usageReportOrganizationMatchesStoredCredential(report, entry.credential, claimedOrganizationIds),
+				);
+				if (organizationScoped.length === 0) continue;
+				let matches = organizationScoped.filter(report =>
+					this.#usageReportMatchesStoredCredentialIdentity(report, entry.credential),
+				);
+				if (
+					matches.length === 0 &&
+					oauthEntries.length === 1 &&
+					organizationScoped.length === 1 &&
+					!this.#usageReportCarriesStoredIdentity(organizationScoped[0]!)
+				) {
+					matches = [organizationScoped[0]!];
+				}
+				if (matches.length !== 1) continue;
+				const report = matches[0]!;
+				const rowIds = rowsByReport.get(report);
+				if (rowIds) rowIds.push(entry.id);
+				else rowsByReport.set(report, [entry.id]);
+			}
+			for (const [report, rowIds] of rowsByReport) {
+				if (rowIds.length !== 1) continue;
+				const rowId = rowIds[0]!;
+				const entry = oauthEntries.find(candidate => candidate.id === rowId);
+				if (!entry) continue;
+				this.#clearUsageLimitBackoffForUsageReport(
+					storageProvider,
+					this.#buildUsageCredential(entry.credential),
+					report,
+					rowId,
+				);
+			}
+		}
+	}
+
 	#persistRefreshedUsageCredential(
 		provider: Provider,
 		previous: UsageCredential,
@@ -6988,7 +7118,11 @@ export class AuthStorage {
 			return this.#peekFreshUsageReport(provider, credential, options?.baseUrl, options?.credentialId);
 		const storeHook = this.#store.getUsageReport?.bind(this.#store);
 		if (storeHook) {
-			return storeHook(provider, credential, options?.signal);
+			const report = await storeHook(provider, credential, options?.signal);
+			if (report) {
+				this.#clearUsageLimitBackoffForStoreUsageReport(provider, credential, report, options?.credentialId);
+			}
+			return report;
 		}
 		return raceUsageWithSignal(
 			this.#fetchUsageCached(
@@ -7044,7 +7178,9 @@ export class AuthStorage {
 			? (this.#fetchUsageReportsForProviderOverride ?? this.#store.fetchUsageReportsForProvider?.bind(this.#store))
 			: undefined;
 		if (scopedStoreFetch && options?.provider) {
-			return raceUsageWithSignal(scopedStoreFetch(options.provider), options.signal);
+			const reports = await raceUsageWithSignal(scopedStoreFetch(options.provider), options.signal);
+			this.#clearUsageLimitBackoffsForStoreUsageReports(options.provider, reports);
+			return reports;
 		}
 		if (options?.provider && (this.#fetchUsageReportsOverride || this.#store.fetchUsageReports)) {
 			throw new Error("Provider-scoped usage fetch is unavailable");
@@ -7067,7 +7203,9 @@ export class AuthStorage {
 				});
 				this.#usageReportsInFlight.set(OVERRIDE_KEY, shared);
 			}
-			return raceUsageWithSignal(shared, options?.signal);
+			const reports = await raceUsageWithSignal(shared, options?.signal);
+			this.#clearUsageLimitBackoffsForStoreUsageReports(undefined, reports);
+			return reports;
 		}
 		if (!this.#usageProviderResolver) return null;
 
