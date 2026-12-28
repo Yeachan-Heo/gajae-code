@@ -662,13 +662,13 @@ describe("SessionManager managed append overflow recovery", () => {
 				this: ManagedSessionDescendantStore,
 				...args
 			) {
-				replace.apply(this, args);
+				const terminal = replace.apply(this, args);
 				if (failureKind === "peer append after publish") {
 					fs.appendFileSync(
 						sessionFile,
 						`${JSON.stringify({ type: "custom", id: "foreign", parentId: null, timestamp: "0", customType: "peer" })}\n`,
 					);
-					return;
+					return terminal;
 				}
 				throw new Error("EIO after publish");
 			});

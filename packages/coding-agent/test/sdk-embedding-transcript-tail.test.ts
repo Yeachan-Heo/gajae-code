@@ -195,12 +195,13 @@ test.each([
 		this: ManagedSessionDescendantStore,
 		...args
 	) {
-		replace.apply(this, args);
+		const terminal = replace.apply(this, args);
 		if (cause !== "peer append") throw failure;
 		fsSync.appendFileSync(
 			sessionManager.getSessionFile()!,
 			`${JSON.stringify({ type: "custom", id: "foreign", parentId: null, timestamp: "0", customType: "peer" })}\n`,
 		);
+		return terminal;
 	});
 	try {
 		const message = cause === "peer append" ? "managed_append_identity_mismatch" : failure.message;
