@@ -1528,11 +1528,11 @@ test("renders the main session active leaf after tree navigation without a new e
 	}
 });
 
-test("reuses historical tool components across live assistant updates", () => {
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "observer-rich-reuse-"));
+test("reuses historical tool components across live assistant updates", async () => {
+	const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-rich-reuse-"));
 	try {
 		const file = path.join(dir, "session.jsonl");
-		fs.writeFileSync(
+		await Bun.write(
 			file,
 			source(
 				"observed",
@@ -1588,7 +1588,115 @@ test("reuses historical tool components across live assistant updates", () => {
 			overlay.dispose();
 		}
 	} finally {
-		fs.rmSync(dir, { recursive: true, force: true });
+		await fsAsync.rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("applies live updates to a persisted running background task", async () => {
+	const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-background-live-"));
+	try {
+		const file = path.join(dir, "session.jsonl");
+		const call = {
+			type: "toolCall" as const,
+			id: "tool-bg",
+			name: "task",
+			arguments: { agent: "executor", tasks: [{ id: "task-1", description: "background task" }] },
+		};
+		const taskDetails = (state: "running" | "completed", marker: string) => ({
+			projectAgentsDir: null,
+			results: [],
+			totalDurationMs: 0,
+			progress: [
+				{
+					index: 0,
+					id: "child-1",
+					agent: "executor",
+					status: state === "completed" ? "completed" : "running",
+					task: marker,
+					assignment: marker,
+					description: marker,
+					recentTools: [],
+					recentOutput: [],
+					toolCount: 0,
+					tokens: 0,
+					cost: 0,
+					durationMs: 0,
+				},
+			],
+			async: { state, jobId: "job-bg", type: "task" },
+		});
+		await Bun.write(
+			file,
+			source(
+				"observed",
+				`${assistantRecord("assistant", [call])}\n${messageRecord("result", {
+					role: "toolResult",
+					toolCallId: "tool-bg",
+					toolName: "task",
+					content: [{ type: "text", text: "Initial background result" }],
+					details: taskDetails("running", "INITIAL_BG_PROGRESS"),
+					isError: false,
+					timestamp: Date.now(),
+				})}\n`,
+			),
+		);
+		const session: ObservableSession = {
+			id: "observed",
+			kind: "subagent",
+			label: "Observed",
+			status: "active",
+			sessionFile: file,
+			order: 1,
+			lastUpdate: 1,
+		};
+		const overlay = new SessionObserverOverlayComponent(registry(session), () => {}, ["ctrl+s"], {
+			render: { cwd: "/repo", ui: { requestRender: () => {}, requestLayoutRender: () => {} } },
+		});
+		try {
+			expect(Bun.stripANSI(rendered(overlay))).toContain("INITIAL_BG_PROGRESS");
+			session.liveTools = new Map([
+				[
+					"tool-bg",
+					{
+						call,
+						result: {
+							role: "toolResult",
+							toolCallId: "tool-bg",
+							toolName: "task",
+							content: [{ type: "text", text: "Running progress" }],
+							details: taskDetails("running", "UPDATED_BG_PROGRESS"),
+							isError: false,
+							timestamp: 2,
+						},
+					},
+				],
+			]);
+			overlay.refreshFromRegistry();
+			let view = Bun.stripANSI(rendered(overlay));
+			expect(view).toContain("UPDATED_BG_PROGRESS");
+			expect(view).not.toContain("INITIAL_BG_PROGRESS");
+
+			session.liveTools.set("tool-bg", {
+				call,
+				result: {
+					role: "toolResult",
+					toolCallId: "tool-bg",
+					toolName: "task",
+					content: [{ type: "text", text: "Background task completed" }],
+					details: taskDetails("completed", "COMPLETED_BG_PROGRESS"),
+					isError: false,
+					timestamp: 3,
+				},
+			});
+			overlay.refreshFromRegistry();
+			view = Bun.stripANSI(rendered(overlay));
+			expect(view).toContain("COMPLETED_BG_PROGRESS");
+			expect(view).not.toContain("UPDATED_BG_PROGRESS");
+		} finally {
+			overlay.dispose();
+		}
+	} finally {
+		await fsAsync.rm(dir, { recursive: true, force: true });
 	}
 });
 

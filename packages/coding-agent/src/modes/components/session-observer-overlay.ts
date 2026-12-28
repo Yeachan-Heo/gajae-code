@@ -31,6 +31,7 @@ import type { ObservableSession, SessionObserverRegistry } from "../session-obse
 import { theme } from "../theme/theme";
 import { AssistantMessageComponent } from "./assistant-message";
 import { HubComposer } from "./hub-composer";
+import type { ToolExecutionHandle } from "./tool-execution";
 import {
 	buildToolTranscriptEntry,
 	composeToolText,
@@ -199,18 +200,69 @@ type RichPrefixCache = {
 	summaryComponents: Component[];
 	summaryBlocks: TranscriptBuildBlock[];
 };
+type RichSuffixPending = {
+	component: Component & ToolExecutionHandle;
+	block: TranscriptBuildBlock;
+	blockIndex: number;
+};
+type RichSuffixCache = {
+	prefix: RichPrefixCache;
+	liveMessageKey: string;
+	liveToolKey: string;
+	settlementSig: string;
+	blockCount: number;
+	components: Component[];
+	entries: TranscriptViewerEntry[];
+	pending: Map<string, RichSuffixPending>;
+};
+
+function rawToolResultText(result: ToolResultMessage): string {
+	return result.content
+		.filter(part => part.type === "text")
+		.map(part => part.text)
+		.join("\n");
+}
+
+function stableToolCallArgs(tool: ToolCall): string {
+	try {
+		return JSON.stringify(tool.arguments);
+	} catch {
+		return "?";
+	}
+}
+
+function asyncToolState(details: unknown): string | undefined {
+	const state = (details as { async?: { state?: unknown } } | undefined)?.async?.state;
+	return typeof state === "string" ? state : undefined;
+}
+
+function isRunningBackgroundResult(message: AgentMessage): message is Extract<AgentMessage, { role: "toolResult" }> {
+	return message.role === "toolResult" && asyncToolState(message.details) === "running";
+}
+
+function isPartialLiveToolResult(result: ToolResultMessage): boolean {
+	const state = asyncToolState(result.details);
+	return state !== "completed" && state !== "failed";
+}
+
+function normalizeLiveToolResult(result: ToolResultMessage): ToolResultMessage {
+	if (asyncToolState(result.details) === "failed" && !result.isError) return { ...result, isError: true };
+	return result;
+}
 
 function richClosedPrefixCut(messages: readonly RichSourceMessage[]): number {
 	const callIndex = new Map<string, number>();
 	const resultIndex = new Map<string, number>();
+	const liveMutableCalls = new Set<string>();
 	for (let index = 0; index < messages.length; index++) {
 		const message = messages[index]!.message;
 		if (message.role === "assistant") {
 			for (const part of message.content) {
 				if (part.type === "toolCall" && !callIndex.has(part.id)) callIndex.set(part.id, index);
 			}
-		} else if (message.role === "toolResult" && !resultIndex.has(message.toolCallId)) {
-			resultIndex.set(message.toolCallId, index);
+		} else if (message.role === "toolResult") {
+			if (!resultIndex.has(message.toolCallId)) resultIndex.set(message.toolCallId, index);
+			if (isRunningBackgroundResult(message)) liveMutableCalls.add(message.toolCallId);
 		}
 	}
 	let cut = messages.length;
@@ -220,7 +272,7 @@ function richClosedPrefixCut(messages: readonly RichSourceMessage[]): number {
 		for (const [id, index] of callIndex) {
 			if (index >= cut) continue;
 			const result = resultIndex.get(id);
-			if (result === undefined || result >= cut) {
+			if (result === undefined || result >= cut || liveMutableCalls.has(id)) {
 				cut = index;
 				changed = true;
 			}
@@ -275,7 +327,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#richSettlementSig = "";
 	#richEntries: TranscriptViewerEntry[] = [];
 	#richPrefix?: RichPrefixCache;
-	#richSuffixComponents: Component[] = [];
+	#richSuffix?: RichSuffixCache;
 	#expandedBlocks = new Set<string>();
 	#collapsedBlocks = new Set<string>();
 	#recency = new Map<string, number>();
@@ -1040,7 +1092,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}
 		const leafId = session.kind === "main" ? this.#renderOptions.getLeafId?.() : undefined;
 		const preserveLayoutCache = this.#load(session.sessionFile, leafId);
-		this.refresh(undefined, preserveLayoutCache && !session.liveMessage && !session.liveTools?.size);
+		// Rich entries key layout variants by content version, so live updates can keep
+		// cached history layouts while only changed live entries miss the cache.
+		this.refresh(undefined, preserveLayoutCache);
 		this.#trackOutput();
 	}
 	#trackOutput(): void {
@@ -1185,9 +1239,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	}
 	#clearRichEntries(): void {
 		this.#disposeRichPrefix(this.#richPrefix);
-		this.#disposeComponents(this.#richSuffixComponents);
+		this.#disposeComponents(this.#richSuffix?.components ?? []);
 		this.#richPrefix = undefined;
-		this.#richSuffixComponents = [];
+		this.#richSuffix = undefined;
 		this.#richEntries = [];
 		this.#richSource = undefined;
 		this.#richLiveMessage = undefined;
@@ -1489,10 +1543,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			this.#richPrefix = this.#buildRichPrefix(sourceEntries, host, hostKey);
 		}
 		const prefix = this.#richPrefix!;
-		this.#disposeComponents(this.#richSuffixComponents);
-		this.#richSuffixComponents = [];
 
 		const liveMessageAppended = liveMessage !== undefined && sourceEntries.at(-1)?.message !== liveMessage;
+		const sourceRunningResults = new Set<string>();
 		const knownCalls = new Set<string>();
 		const knownResults = new Set<string>();
 		const recordKnown = (message: AgentMessage): void => {
@@ -1500,13 +1553,57 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				for (const part of message.content) if (part.type === "toolCall") knownCalls.add(part.id);
 			} else if (message.role === "toolResult") knownResults.add(message.toolCallId);
 		};
-		for (const entry of sourceEntries) recordKnown(entry.message);
+		for (const entry of sourceEntries) {
+			recordKnown(entry.message);
+			if (isRunningBackgroundResult(entry.message)) sourceRunningResults.add(entry.message.toolCallId);
+		}
 		if (liveMessageAppended && liveMessage) recordKnown(liveMessage);
+
+		const partialToolResultIds = new Set<string>();
+		const liveResultsByCallId = new Map<string, ToolResultMessage>();
+		const liveToolEntries: {
+			callId: string;
+			call: ToolCall;
+			result?: ToolResultMessage;
+			needsSynthetic: boolean;
+			appendResult: boolean;
+		}[] = [];
+		const liveToolKeyParts: string[] = [];
+		for (const [callId, tool] of liveTools?.entries() ?? []) {
+			const needsSynthetic = !knownCalls.has(callId);
+			if (needsSynthetic) knownCalls.add(callId);
+			const normalizedResult = tool.result ? normalizeLiveToolResult(tool.result) : undefined;
+			const substitutesRunning = normalizedResult !== undefined && sourceRunningResults.has(callId);
+			const appendResult = normalizedResult !== undefined && !substitutesRunning && !knownResults.has(callId);
+			if (appendResult) knownResults.add(callId);
+			const effectiveResult = substitutesRunning || appendResult ? normalizedResult : undefined;
+			if (effectiveResult) {
+				liveResultsByCallId.set(callId, effectiveResult);
+				if (isPartialLiveToolResult(effectiveResult)) partialToolResultIds.add(callId);
+			}
+			liveToolKeyParts.push(
+				`${callId}\u0000${tool.call.name}\u0000${stableToolCallArgs(tool.call)}\u0000${needsSynthetic ? 1 : 0}\u0000${substitutesRunning ? 1 : 0}\u0000${appendResult ? 1 : 0}\u0000${effectiveResult ? 1 : 0}`,
+			);
+			liveToolEntries.push({
+				callId,
+				call: tool.call,
+				result: effectiveResult,
+				needsSynthetic,
+				appendResult,
+			});
+		}
+		const liveToolKey = liveToolKeyParts.join("|");
+		const liveMessageKey = liveMessageAppended ? liveMessageSig : "";
 
 		const suffixMessages: AgentMessage[] = [];
 		const suffixEntryIds: (string | undefined)[] = [];
 		for (const entry of prefix.nonSummary.slice(prefix.cut)) {
-			suffixMessages.push(entry.message);
+			const message = entry.message;
+			const substitute =
+				message.role === "toolResult" && sourceRunningResults.has(message.toolCallId)
+					? liveResultsByCallId.get(message.toolCallId)
+					: undefined;
+			suffixMessages.push(substitute ?? message);
 			suffixEntryIds.push(entry.entryId);
 		}
 		const liveId = `live:${this.#detail?.target.sessionId ?? this.#task()?.id ?? "session"}`;
@@ -1514,12 +1611,11 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			suffixMessages.push(liveMessage);
 			suffixEntryIds.push(liveId);
 		}
-		const partialToolResultIds = new Set<string>();
-		for (const [callId, tool] of liveTools?.entries() ?? []) {
-			if (!knownCalls.has(callId)) {
+		for (const entry of liveToolEntries) {
+			if (entry.needsSynthetic) {
 				const synthetic = {
 					role: "assistant",
-					content: [tool.call],
+					content: [entry.call],
 					api: "unknown",
 					provider: "unknown",
 					model: "",
@@ -1528,26 +1624,77 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				} as unknown as AssistantMessage;
 				suffixMessages.push(synthetic);
 				suffixEntryIds.push(undefined);
-				knownCalls.add(callId);
 			}
-			if (tool.result && !knownResults.has(callId)) {
-				suffixMessages.push(tool.result);
+			if (entry.appendResult && entry.result) {
+				suffixMessages.push(entry.result);
 				suffixEntryIds.push(undefined);
-				knownResults.add(callId);
-				partialToolResultIds.add(callId);
 			}
 		}
 
-		const suffixResult = buildTranscriptComponents(suffixMessages, host, {
-			entryIds: suffixEntryIds,
-			history: true,
-			partialToolResultIds: partialToolResultIds.size > 0 ? partialToolResultIds : undefined,
-		});
-		this.#richSuffixComponents = suffixResult.components;
-		const suffixEntries = suffixResult.blocks.map((block, index) =>
-			this.#richEntryFromBlock(block, prefix.blockCount + index),
-		);
-		const summaryOffset = prefix.blockCount + suffixResult.blocks.length;
+		const cachedSuffix = this.#richSuffix;
+		const reusableSuffix =
+			cachedSuffix !== undefined &&
+			cachedSuffix.prefix === prefix &&
+			cachedSuffix.liveMessageKey === liveMessageKey &&
+			cachedSuffix.liveToolKey === liveToolKey &&
+			cachedSuffix.settlementSig === settlementSig &&
+			liveToolEntries.every(entry => entry.result === undefined || cachedSuffix.pending.has(entry.callId));
+
+		let suffixEntries: TranscriptViewerEntry[];
+		let suffixBlockCount: number;
+		if (reusableSuffix && cachedSuffix) {
+			for (const entry of liveToolEntries) {
+				if (!entry.result) continue;
+				const pending = cachedSuffix.pending.get(entry.callId)!;
+				pending.component.updateResult(entry.result, isPartialLiveToolResult(entry.result), entry.callId);
+				pending.block.copyText = rawToolResultText(entry.result);
+				const previousEntry = cachedSuffix.entries[pending.blockIndex];
+				if (previousEntry) this.invalidateLayoutEntries([previousEntry.id]);
+				cachedSuffix.entries[pending.blockIndex] = this.#richEntryFromBlock(
+					pending.block,
+					prefix.blockCount + pending.blockIndex,
+				);
+			}
+			suffixEntries = cachedSuffix.entries;
+			suffixBlockCount = cachedSuffix.blockCount;
+		} else {
+			this.#disposeComponents(this.#richSuffix?.components ?? []);
+			const capturedPending = new Map<string, Component & ToolExecutionHandle>();
+			const suffixHost: TranscriptRenderHost = {
+				...host,
+				onPendingTool: (callId, component) => {
+					capturedPending.set(callId, component);
+					host.onPendingTool?.(callId, component);
+				},
+			};
+			const suffixResult = buildTranscriptComponents(suffixMessages, suffixHost, {
+				entryIds: suffixEntryIds,
+				history: true,
+				partialToolResultIds: partialToolResultIds.size > 0 ? partialToolResultIds : undefined,
+			});
+			suffixEntries = suffixResult.blocks.map((block, index) =>
+				this.#richEntryFromBlock(block, prefix.blockCount + index),
+			);
+			suffixBlockCount = suffixResult.blocks.length;
+			const pending = new Map<string, RichSuffixPending>();
+			for (const [callId, component] of capturedPending) {
+				const blockIndex = suffixResult.blocks.findIndex(block => block.components.includes(component));
+				const block = blockIndex < 0 ? undefined : suffixResult.blocks[blockIndex];
+				if (!block) continue;
+				pending.set(callId, { component, block, blockIndex });
+			}
+			this.#richSuffix = {
+				prefix,
+				liveMessageKey,
+				liveToolKey,
+				settlementSig,
+				blockCount: suffixResult.blocks.length,
+				components: suffixResult.components,
+				entries: suffixEntries,
+				pending,
+			};
+		}
+		const summaryOffset = prefix.blockCount + suffixBlockCount;
 		const summaryEntries = prefix.summaryBlocks.map((block, index) =>
 			this.#richEntryFromBlock(block, summaryOffset + index),
 		);
