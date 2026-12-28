@@ -239,7 +239,10 @@ describe("video_read selection", () => {
 		it("selects VFR frame indexes exactly and reports the real presentation time", async () => {
 			const result = await readVideoSelection(vfr, { frame: 5 });
 			if (typeof result === "string") throw new Error(result);
-			expect(result.metadata.source_fps ?? 0).toBeGreaterThan(4);
+			const fps = result.metadata.source_fps;
+			expect(fps ?? 0).toBeGreaterThan(4);
+			// The gap at the color change distinguishes decoded PTS from the fallback.
+			expect(5 / fps!).not.toBeCloseTo(1.2, 3);
 			expect(result.frames).toHaveLength(1);
 			expect(classifyColor(result.frames[0]!.image_url)).toBe("green");
 			expect(result.frames[0]!.timestamp_seconds).toBeCloseTo(1.2, 3);

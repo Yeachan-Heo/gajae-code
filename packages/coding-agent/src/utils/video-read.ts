@@ -330,6 +330,7 @@ async function probeFrameTimestamp(
 			[
 				"-select_streams",
 				String(info.stream),
+				"-show_frames",
 				"-show_entries",
 				"frame=best_effort_timestamp_time",
 				"-of",
