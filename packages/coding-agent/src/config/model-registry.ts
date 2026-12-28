@@ -3114,7 +3114,13 @@ export class ModelRegistry {
 	// The latest commit reload (`refresh("offline", scope, after)`). Restore acquisition waits for it.
 	#savedModelCommit: SavedModelCommit | undefined;
 	#savedModelCommitGeneration = 0;
-	#pendingSetupListing?: { provider: string; scope: string | undefined; generation: string; refresh: number };
+	#pendingSetupListing?: {
+		provider: string;
+		scope: string | undefined;
+		generation: string;
+		refresh: number;
+		disabled: ReadonlySet<string>;
+	};
 	#commitReloadWaitTimeoutMs: number;
 	// Active provider requests hold catalog commits until their dispatch settles.
 	#modelDispatchLeases = new Set<PromiseWithResolvers<void>>();
@@ -4229,6 +4235,9 @@ export class ModelRegistry {
 			if (commitGate && signal?.aborted) throw new Error(COMMIT_RELOAD_CANCELLED_MESSAGE);
 			this.#pendingSetupListing = undefined;
 			const configPath = this.getModelsConfigPath();
+			// Settings overrides can change the set of required listings without
+			// changing either the registry generation or the file identity.
+			const disabled = getDisabledProviderIdsFromSettings(this.#settings);
 			const setupGeneration =
 				commitGate && onCommitPublished && configPath ? pendingProviderGeneration(configPath) : undefined;
 			const recover =
@@ -4271,7 +4280,14 @@ export class ModelRegistry {
 			// An offline commit reload can load the new configuration before configured discovery
 			// is complete; keep the restart guard until discovery can prove the committed generation,
 			// so a restarted reader still refuses an unrelated fallback.
-			if (commitGate && !this.#disposed && !configFailed && refreshGeneration === this.#catalogRefreshGeneration) {
+			const sameProviders = isDeepStrictEqual(disabled, getDisabledProviderIdsFromSettings(this.#settings));
+			if (
+				commitGate &&
+				sameProviders &&
+				!this.#disposed &&
+				!configFailed &&
+				refreshGeneration === this.#catalogRefreshGeneration
+			) {
 				if (discoveryComplete) onCommitPublished?.();
 				else if (setupGeneration && providerRefreshFence.incompleteListings?.size === 1) {
 					const [provider] = providerRefreshFence.incompleteListings;
@@ -4280,6 +4296,7 @@ export class ModelRegistry {
 						scope: credentialSessionId,
 						generation: setupGeneration,
 						refresh: refreshGeneration,
+						disabled,
 					};
 				}
 			}
@@ -4287,6 +4304,7 @@ export class ModelRegistry {
 				!this.#disposed &&
 				!configFailed &&
 				discoveryComplete &&
+				sameProviders &&
 				refreshGeneration === this.#catalogRefreshGeneration &&
 				recover
 			) {
@@ -4597,6 +4615,7 @@ export class ModelRegistry {
 				pending?.provider === providerId &&
 				pending.scope === credentialSessionId &&
 				pending.refresh === refreshGeneration &&
+				isDeepStrictEqual(pending.disabled, getDisabledProviderIdsFromSettings(this.#settings)) &&
 				!this.#stagedReloadCandidate &&
 				pending.generation === pendingProviderGeneration(file)
 					? await prepareProviderReloadRecovery(file)
@@ -4639,7 +4658,9 @@ export class ModelRegistry {
 						!this.#disposed &&
 						pending === this.#pendingSetupListing &&
 						file &&
-						pending?.generation === pendingProviderGeneration(file) &&
+						pending &&
+						isDeepStrictEqual(pending.disabled, getDisabledProviderIdsFromSettings(this.#settings)) &&
+						pending.generation === pendingProviderGeneration(file) &&
 						finishSetup(true)
 					)
 						this.#pendingSetupListing = undefined;

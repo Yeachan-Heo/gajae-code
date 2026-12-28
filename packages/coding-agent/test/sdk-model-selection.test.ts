@@ -4749,16 +4749,18 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			"foreign scope",
 			"replaced",
 			"other incomplete",
+			"enabled peer",
 			"disabled",
 		])("targeted setup publication only completes the same pending generation (%s)", async mode => {
 			const provider = "fixture-commit";
 			const scoped = Settings.isolated();
 			modelRegistry.setScopedSettings(scoped);
 			await seedProviders(
-				mode === "other incomplete"
+				mode === "other incomplete" || mode === "enabled peer"
 					? { [provider]: OLD, "fixture-second": "another.example.test" }
 					: { [provider]: OLD },
 			);
+			if (mode === "enabled peer") scoped.override("disabledProviders", ["fixture-second"]);
 			using _hosts = recordHosts(() => ["fallback-model"]);
 			const modelsPath = path.join(tempDir, "models.yml");
 			const staged = path.join(tempDir, "staged.yml");
@@ -4769,6 +4771,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			commit.release();
 			await commit.reload();
 			expect(providerReloadPending(modelsPath)).toBe(true);
+			if (mode === "enabled peer") scoped.override("disabledProviders", []);
 			if (mode === "replaced") {
 				await Bun.write(staged, await Bun.file(modelsPath).text());
 				const replacement = markProviderReloadPending(staged);
