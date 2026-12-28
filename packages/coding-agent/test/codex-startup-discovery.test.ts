@@ -39,7 +39,15 @@ function codexResponse(step: number): Response {
 }
 
 describe("Codex startup discovery", () => {
-	for (const change of ["limits", "endpoint", "disabled", "switch", "switch-endpoint", "switch-late"] as const) {
+	for (const change of [
+		"limits",
+		"endpoint",
+		"disabled",
+		"switch",
+		"switch-endpoint",
+		"switch-late",
+		"switch-republished",
+	] as const) {
 		test(`first tool turn waits for the scoped catalog: ${change}`, async () => {
 			using tmp = TempDir.createSync("gjc-startup-codex-");
 			const cwd = tmp.path();
@@ -106,10 +114,13 @@ describe("Codex startup discovery", () => {
 							? row
 							: originalLookup(provider, id, scope, options),
 					);
+				const republished = { ...discovered, contextWindow: discovered.contextWindow - 512 };
 				const owned = registry.isCatalogModel.bind(registry);
 				using _owned = vi
 					.spyOn(registry, "isCatalogModel")
-					.mockImplementation(candidate => candidate === discovered || owned(candidate));
+					.mockImplementation(
+						candidate => candidate === discovered || candidate === republished || owned(candidate),
+					);
 				if (change !== "switch-late")
 					registry.refreshInBackground("online-if-uncached", session.credentialSessionId);
 				if (switching) {
@@ -128,6 +139,12 @@ describe("Codex startup discovery", () => {
 					const wait = pending(scope);
 					if (wait) joined.resolve();
 					return wait;
+				});
+				// A later configuration publication can win the consumer lease after discovery settled.
+				const lease = registry.withConsumerLease.bind(registry);
+				using _lease = vi.spyOn(registry, "withConsumerLease").mockImplementation((body, signal) => {
+					if (change === "switch-republished" && row === discovered) row = republished;
+					return lease(body, signal);
 				});
 				const prompt = session.prompt("Read note.txt.");
 				await Promise.race([joined.promise, prompt]);

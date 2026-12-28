@@ -6730,7 +6730,7 @@ export class AgentSession {
 
 	// Codex's account-scoped catalog appears only after startup discovery. Adopt
 	// discovered limits before preparing the first turn, never between tool calls.
-	#reconcileStartupCatalog(joinedDiscovery: Promise<void> | undefined): void {
+	#reconcileStartupCatalog(startupRow: Model | undefined): void {
 		if (this.#startupCatalog === "checked") return;
 		const model = this.model;
 		if (model?.provider !== "openai-codex") {
@@ -6739,12 +6739,11 @@ export class AgentSession {
 			}
 			return;
 		}
-		const startup = this.#startupCatalog;
 		this.#startupCatalog = "checked";
-		if (startup !== "initial" && startup !== joinedDiscovery) return;
-		if (!this.#modelRegistry.isCatalogModel?.(model)) return;
+		if (!startupRow || startupRow === model || !this.#modelRegistry.isCatalogModel?.(model)) return;
+		// A separate configuration publication may have won the lease after discovery settled.
 		const current = this.#modelRegistry.getCurrentModelRow(model.provider, model.id, this.credentialSessionId);
-		if (!current || current === model) return;
+		if (current !== startupRow) return;
 		// A changed transport, credential policy or capability must still fail the send fence.
 		// Bundled rows explicitly set optional fields to undefined; cached JSON omits them.
 		const discovered = { name: current.name, contextWindow: current.contextWindow, thinking: current.thinking };
@@ -6792,18 +6791,24 @@ export class AgentSession {
 			kind === "prompt" && options?.idleDelivery !== true
 				? (options?.startupPromptWaiterRelease ?? this.#reserveStartupPromptWaiter())
 				: undefined;
-		let joinedDiscovery: Promise<void> | undefined;
+		let startupRow: Model | undefined;
 		if (kind === "prompt") {
 			const startupSignal = signal
 				? AbortSignal.any([signal, this.#disposeAbortController.signal])
 				: this.#disposeAbortController.signal;
 			try {
 				await awaitPromptInvocationPreflight(this.#awaitStartupTurnBarrier(startupSignal), startupSignal);
-				if (this.#startupCatalog !== "checked" && this.model?.provider === "openai-codex") {
-					const discovery = this.#modelRegistry.pendingStartupDiscovery?.(this.credentialSessionId);
-					if (discovery && (this.#startupCatalog === "initial" || this.#startupCatalog === discovery)) {
-						await awaitPromptInvocationPreflight(discovery, startupSignal);
-						joinedDiscovery = discovery;
+				const model = this.model;
+				if (
+					this.#startupCatalog !== "checked" &&
+					model?.provider === "openai-codex" &&
+					this.#modelRegistry.isCatalogModel?.(model)
+				) {
+					const scope = this.credentialSessionId;
+					const discovery = this.#modelRegistry.pendingStartupDiscovery?.(scope);
+					if (this.#startupCatalog === "initial" || this.#startupCatalog === discovery) {
+						if (discovery) await awaitPromptInvocationPreflight(discovery, startupSignal);
+						startupRow = this.#modelRegistry.getCurrentModelRow(model.provider, model.id, scope);
 					}
 				}
 			} catch (error) {
@@ -6903,7 +6908,7 @@ export class AgentSession {
 							throw this.#sessionAdmissionBusyError();
 						}
 						this.#assertPromptTransitionOpen();
-						this.#reconcileStartupCatalog(joinedDiscovery);
+						this.#reconcileStartupCatalog(startupRow);
 					}
 					return await body({ release });
 				});
