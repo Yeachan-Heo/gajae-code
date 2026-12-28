@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getTrustedHomeDir } from "@gajae-code/utils";
 import { deleteEmbeddedSession } from "../src/sdk";
 import { resolveManagedScope } from "../src/sdk/session-readonly/scope";
 import { ArtifactManager } from "../src/session/artifacts";
@@ -80,7 +81,7 @@ const openManaged = (file: string, cwd: string, agentDir: string, storage?: File
 		cwd,
 	);
 
-function crashManagedDeletionAfterTranscriptUnlink(file: string, sessionId: string) {
+function crashManagedDeletionAfterTranscriptUnlink(file: string, sessionId: string, afterSpills = false) {
 	const storageUrl = new URL("../src/session/session-storage.ts", import.meta.url).href;
 	const sdkUrl = new URL("../src/sdk/index.ts", import.meta.url).href;
 	const script = `
@@ -90,10 +91,11 @@ import { deleteEmbeddedSession } from ${JSON.stringify(sdkUrl)};
 	// Leave a genuinely abandoned, expired managed lease without waiting a minute.
 	const now = Date.now;
 	Date.now = () => now() - 120_000;
-	const original = FileSessionStorage.prototype.deleteSessionVerified;
-	FileSessionStorage.prototype.deleteSessionVerified = async function (...args) {
+	const method = ${JSON.stringify(afterSpills ? "deleteSessionDerivedArtifacts" : "deleteSessionVerified")};
+	const original = FileSessionStorage.prototype[method];
+	FileSessionStorage.prototype[method] = async function (...args) {
 		const result = await original.apply(this, args);
-		if (result?.kind === "deleted") process.exit(86);
+		if (result?.kind === ${JSON.stringify(afterSpills ? "cleaned" : "deleted")}) process.exit(86);
 		return result;
 	};
 	await deleteEmbeddedSession(${JSON.stringify(file)}, {
@@ -109,6 +111,7 @@ import { deleteEmbeddedSession } from ${JSON.stringify(sdkUrl)};
 `;
 	return Bun.spawnSync({
 		cmd: [process.execPath, "-e", script],
+		env: { ...process.env, HOME: getTrustedHomeDir(), USERPROFILE: getTrustedHomeDir() },
 		cwd: path.join(import.meta.dir, ".."),
 		stdout: "pipe",
 		stderr: "pipe",
@@ -277,6 +280,36 @@ test("managed replay accepts canonical retained evidence without granting replac
 		cleanup.mockRestore();
 	}
 }, 30_000);
+
+test("SDK retries a managed spill journal without needing a separate scope open", async () => {
+	const { file, sessionId } = await transcript();
+	const spill = `${file}.spill.capture-original`;
+	await fs.writeFile(spill, "original");
+	const child = crashManagedDeletionAfterTranscriptUnlink(file, sessionId);
+	expect(child.exitCode, child.stderr.toString()).toBe(86);
+	await deleteEmbeddedSession(file, { managed: true, expectedSessionId: "another-session" });
+	expect(await fs.readFile(spill, "utf8")).toBe("original");
+	await deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId });
+	expect(await exists(spill)).toBe(false);
+	await fs.writeFile(spill, "replacement");
+	await deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId });
+	expect(await fs.readFile(spill, "utf8")).toBe("replacement");
+}, 30000);
+
+test("managed recovery proves both scrubbed spill generations before terminal publication", async () => {
+	const { file, sessionId } = await transcript();
+	const first = `${file}.spill.capture-first`;
+	const second = `${file}.spill.capture-second`;
+	await Promise.all([fs.writeFile(first, "one"), fs.writeFile(second, "two")]);
+	const child = crashManagedDeletionAfterTranscriptUnlink(file, sessionId, true);
+	expect(child.exitCode, child.stderr.toString()).toBe(86);
+	expect(await exists(first)).toBe(false);
+	expect(await exists(second)).toBe(false);
+	await deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId });
+	await fs.writeFile(first, "replacement");
+	await deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId });
+	expect(await fs.readFile(first, "utf8")).toBe("replacement");
+}, 30000);
 
 test("managed deletion recovers captured spill after transcript unlink and preserves unapproved files", async () => {
 	const { agentDir, cwd, file, sessionId } = await transcript();
@@ -526,14 +559,153 @@ test("explicit exact deletion preserves a spill replaced after its generation wa
 		await expect(
 			deleteEmbeddedSession(file, { expectedSessionId: sessionId, owner: { surface: "app" } }),
 		).rejects.toThrow("Derived artifact identity_mismatch");
+		await expect(
+			deleteEmbeddedSession(file, { expectedSessionId: sessionId, owner: { surface: "app" } }),
+		).rejects.toThrow("Derived artifact identity_mismatch");
 	} finally {
 		captureSpy.mockRestore();
 	}
 	expect(await fs.readFile(sidecar, "utf8")).toBe("replacement sidecar");
 });
 
+test("explicit exact deletion rejects a replaced artifact root on the first call and retry", async () => {
+	const { file, sessionId } = await transcript();
+	const before = await Bun.file(file).text();
+	const artifactsDir = file.slice(0, -6);
+	const originalArtifact = path.join(artifactsDir, "original.txt");
+	await fs.mkdir(artifactsDir, { recursive: true });
+	await fs.writeFile(originalArtifact, "original artifact");
+	const displacedRoots: string[] = [];
+	const originalCapture = FileSessionStorage.prototype.captureSessionDerivedArtifacts;
+	const captureSpy = vi
+		.spyOn(FileSessionStorage.prototype, "captureSessionDerivedArtifacts")
+		.mockImplementation(async function (
+			this: FileSessionStorage,
+			transcriptPath: string,
+			expectedIdentity?: SessionDerivedTranscriptIdentity,
+		) {
+			const authorization = await originalCapture.call(this, transcriptPath, expectedIdentity);
+			if (transcriptPath === file) {
+				const generation = displacedRoots.length;
+				const displaced = `${artifactsDir}.displaced-${generation}`;
+				await fs.rename(artifactsDir, displaced);
+				await fs.mkdir(artifactsDir, { recursive: true });
+				await fs.writeFile(
+					path.join(artifactsDir, `replacement-${generation}.txt`),
+					`replacement artifact ${generation}`,
+				);
+				displacedRoots.push(displaced);
+			}
+			return authorization;
+		});
+	try {
+		await expect(
+			deleteEmbeddedSession(file, { expectedSessionId: sessionId, owner: { surface: "app" } }),
+		).rejects.toThrow();
+		await expect(
+			deleteEmbeddedSession(file, { expectedSessionId: sessionId, owner: { surface: "app" } }),
+		).rejects.toThrow();
+	} finally {
+		captureSpy.mockRestore();
+	}
+	expect(displacedRoots).toHaveLength(2);
+	expect(await fs.readFile(path.join(displacedRoots[0]!, "original.txt"), "utf8")).toBe("original artifact");
+	expect(await fs.readFile(path.join(displacedRoots[1]!, "replacement-0.txt"), "utf8")).toBe("replacement artifact 0");
+	expect(await fs.readFile(path.join(artifactsDir, "replacement-1.txt"), "utf8")).toBe("replacement artifact 1");
+	expect(await Bun.file(file).text()).toBe(before);
+});
+
+test.each([
+	"detached",
+	"partial-tree",
+	"before-receipt",
+] as const)("explicit deletion resumes the sealed generation after %s", async phase => {
+	const { file, sessionId } = await transcript();
+	const root = file.slice(0, -6);
+	await fs.mkdir(root, { recursive: true });
+	await fs.writeFile(path.join(root, "first"), "one");
+	await fs.writeFile(path.join(root, "second"), "two");
+	const spill = `${file}.spill.capture-original`;
+	await fs.writeFile(spill, "spill");
+	const script = `
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { ManagedSessionDescendantStore } from ${JSON.stringify(new URL("../src/session/internal/managed-session-storage.ts", import.meta.url).href)};
+import { deleteEmbeddedSession } from ${JSON.stringify(new URL("../src/sdk/index.ts", import.meta.url).href)};
+const original=ManagedSessionDescendantStore.prototype.publishNoReplaceSync;
+const phase=${JSON.stringify(phase)};
+ManagedSessionDescendantStore.prototype.publishNoReplaceSync=function(name,bytes,...args){
+	if(phase==="before-receipt" && name.endsWith(".complete")) process.exit(86);
+	const result=original.call(this,name,bytes,...args);
+	if(name.endsWith(".plan") && phase!=="before-receipt") {
+		const plan=JSON.parse(Buffer.from(bytes).toString());
+		const detached=path.join(path.dirname(plan.path),plan.transcript.quarantine);
+		fs.renameSync(plan.path,detached);
+		if(phase==="partial-tree") {
+			fs.truncateSync(detached);
+			const root=plan.path.slice(0,-6);
+			fs.renameSync(root,root+".removing");
+			fs.truncateSync(path.join(root+".removing","first"));
+		}
+		process.exit(86);
+	}
+	return result;
+};
+await deleteEmbeddedSession(${JSON.stringify(file)},{expectedSessionId:${JSON.stringify(sessionId)}});
+`;
+	const child = Bun.spawnSync({
+		cmd: [process.execPath, "-e", script],
+		env: { ...process.env, HOME: getTrustedHomeDir(), USERPROFILE: getTrustedHomeDir() },
+		cwd: path.join(import.meta.dir, ".."),
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	expect(child.exitCode, child.stderr.toString()).toBe(86);
+	expect(await exists(file)).toBe(false);
+	const added = `${file}.spill.capture-new`;
+	await fs.writeFile(added, "new");
+	await deleteEmbeddedSession(file, { expectedSessionId: sessionId });
+	expect(await exists(spill)).toBe(false);
+	expect(await fs.readFile(added, "utf8")).toBe("new");
+	expect(await exists(root)).toBe(false);
+	for (const suffix of ["first", "second"]) {
+		const entry = path.join(`${root}.removing`, suffix);
+		if (await exists(entry)) expect((await fs.stat(entry)).size).toBe(0);
+	}
+}, 30000);
+
+test("explicit exact deletion retry after success is an idempotent no-op for recreated siblings", async () => {
+	const { file, sessionId } = await transcript();
+	const artifactsDir = file.slice(0, -6);
+	const artifact = path.join(artifactsDir, "original.txt");
+	const sidecar = `${file}.spill.capture-original`;
+	await fs.mkdir(artifactsDir, { recursive: true });
+	await Promise.all([fs.writeFile(artifact, "original artifact"), fs.writeFile(sidecar, "original sidecar")]);
+	await deleteEmbeddedSession(file, { expectedSessionId: sessionId, owner: { surface: "app" } });
+	expect(await exists(file)).toBe(false);
+	expect(await exists(artifactsDir)).toBe(false);
+	expect(await exists(sidecar)).toBe(false);
+	const reconstructedSpill = `${file}.spill.capture-successor`;
+	await fs.mkdir(artifactsDir, { recursive: true });
+	await Promise.all([
+		fs.writeFile(artifact, "successor artifact"),
+		fs.writeFile(sidecar, "successor sidecar"),
+		fs.writeFile(reconstructedSpill, "reconstructed sidecar"),
+	]);
+	await deleteEmbeddedSession(file, { expectedSessionId: sessionId, owner: { surface: "app" } });
+	expect(await exists(file)).toBe(false);
+	expect(await fs.readFile(artifact, "utf8")).toBe("successor artifact");
+	expect(await fs.readFile(sidecar, "utf8")).toBe("successor sidecar");
+	expect(await fs.readFile(reconstructedSpill, "utf8")).toBe("reconstructed sidecar");
+	await expect(deleteEmbeddedSession(file, { expectedSessionId: "different-session" })).rejects.toThrow(
+		"Missing original deletion plan",
+	);
+	expect(await fs.readFile(artifact, "utf8")).toBe("successor artifact");
+	expect(await fs.readFile(sidecar, "utf8")).toBe("successor sidecar");
+});
+
 test("absent-path artifact cleanup and managed fresh publication serialize on the canonical path lock", async () => {
-	const { agentDir, cwd, file } = await transcript();
+	const { agentDir, cwd, file, sessionId } = await transcript();
 	const artifactsDir = file.slice(0, -6);
 	await fs.mkdir(artifactsDir, { recursive: true });
 	await fs.writeFile(path.join(artifactsDir, "stale.txt"), "stale");
@@ -541,7 +713,7 @@ test("absent-path artifact cleanup and managed fresh publication serialize on th
 	const locks: string[] = [];
 	const { spy } = spyPathLocks(locks);
 	try {
-		await new FileSessionStorage().deleteSessionArtifacts(file);
+		await new FileSessionStorage().deleteSessionArtifacts(file, sessionId);
 		expect(locks).toHaveLength(1);
 		expect(locks[0]).toMatch(/gjc-[a-f0-9]{64}\.append-lock$/);
 		expect(await exists(artifactsDir)).toBe(false);
@@ -630,7 +802,7 @@ test("an explicit writer publishes under the cleanup lock and bracketed names ar
 		return rename(from, to);
 	});
 	try {
-		await storage.deleteSessionArtifacts(file);
+		await storage.deleteSessionArtifacts(file, "retired");
 		expect(await exists(spill)).toBe(false);
 		expect(await Bun.file(unrelated).text()).toBe("unrelated");
 		const reopened = await SessionManager.open(

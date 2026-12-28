@@ -84,6 +84,7 @@ import type { ResumeSessionIdentity, SessionStorageSnapshot } from "../../sdk/se
 import {
 	FileSessionStorage,
 	type NativeDirectoryTreeSnapshot,
+	prepareRuntimeLockDirectory,
 	SessionDeleteVerificationError,
 	type SessionDerivedArtifactsAuthorization,
 	type SessionDerivedSpillCleanupEvidence,
@@ -100,6 +101,7 @@ import {
 	type TaskArtifactOwnerStorageContext,
 } from "../task-artifact-owner-codec";
 import { verifyTaskArtifactOwnerPhysicalRetirement } from "../task-artifact-owner-retirement";
+import { artifactTreePayloadAbsent, artifactTreeReplayCompatible } from "./artifact-tree-replay";
 import {
 	continuationExtendsPrevious,
 	type ManagedGcSessionRetirementReceipt,
@@ -163,6 +165,8 @@ import {
 import { attemptSessionClaim, claimRefusal, resolveSessionOwnership } from "./session-claim-set";
 import { captureTaskArtifactOwnerDeletionEvidence } from "./task-artifact-owner-access";
 import { taskArtifactOwnerLocatorFromTranscriptBytes } from "./task-artifact-owner-transcript";
+
+export { artifactTreePayloadAbsent, artifactTreeReplayCompatible } from "./artifact-tree-replay";
 
 export interface ManagedGcProtocolPathIdentity {
 	readonly path: string;
@@ -5163,81 +5167,6 @@ function sameArtifactRootIdentity(left: SessionStorageFileIdentity, right: Sessi
 	return left.dev === right.dev && left.ino === right.ino;
 }
 
-type ManagedArtifactTreeEntry = NativeDirectoryTreeSnapshot["entries"][number];
-
-function artifactTreeQuarantineName(entry: ManagedArtifactTreeEntry): string {
-	const material = Buffer.concat([
-		Buffer.from(entry.relativePath),
-		Buffer.from([0]),
-		Buffer.from(entry.dev),
-		Buffer.from([0]),
-		Buffer.from(entry.ino),
-	]);
-	return `.pi-tree-detached-${createHash("sha256").update(material).digest("hex")}`;
-}
-
-function artifactTreeReplayPathCompatible(
-	observedPath: string,
-	expectedPath: string,
-	expectedByPath: ReadonlyMap<string, ManagedArtifactTreeEntry>,
-): boolean {
-	if (expectedPath === "") return observedPath === "";
-	const observedParts = observedPath.split("/");
-	const expectedParts = expectedPath.split("/");
-	if (observedParts.length !== expectedParts.length) return false;
-	for (let index = 0; index < expectedParts.length; index += 1) {
-		const logicalPath = expectedParts.slice(0, index + 1).join("/");
-		const logicalEntry = expectedByPath.get(logicalPath);
-		if (!logicalEntry) return false;
-		const observedPart = observedParts[index];
-		if (observedPart !== expectedParts[index] && observedPart !== artifactTreeQuarantineName(logicalEntry))
-			return false;
-	}
-	return true;
-}
-
-export function artifactTreeReplayCompatible(
-	observed: NativeDirectoryTreeSnapshot,
-	expected: NativeDirectoryTreeSnapshot,
-): boolean {
-	if (observed.rootDev !== expected.rootDev || observed.rootIno !== expected.rootIno) return false;
-	const emptyDigest = createHash("sha256").update("").digest("hex");
-	const expectedByIdentity = new Map(
-		expected.entries.map(entry => [JSON.stringify([entry.kind, entry.dev, entry.ino]), entry] as const),
-	);
-	const expectedByPath = new Map(expected.entries.map(entry => [entry.relativePath, entry] as const));
-	const seen = new Set<string>();
-	let rootObserved = false;
-	const compatible = observed.entries.every(entry => {
-		const key = JSON.stringify([entry.kind, entry.dev, entry.ino]);
-		if (seen.has(key)) return false;
-		seen.add(key);
-		const original = expectedByIdentity.get(key);
-		if (!original || !artifactTreeReplayPathCompatible(entry.relativePath, original.relativePath, expectedByPath))
-			return false;
-		if (entry.relativePath === "" && entry.kind === "directory") rootObserved = true;
-		if (entry.kind === "directory") return true;
-		return (
-			(entry.size === original.size && entry.mtimeNs === original.mtimeNs && entry.sha256 === original.sha256) ||
-			(entry.size === "0" && entry.sha256 === emptyDigest)
-		);
-	});
-	return compatible && rootObserved;
-}
-
-/**
- * True when a retained artifact namespace holds no payload: every entry is a
- * directory or a zero-length file. Native POSIX exact tree removal scrubs file
- * payloads but keeps the authorized namespace, so this is its completion proof.
- */
-export function artifactTreePayloadAbsent(snapshot: NativeDirectoryTreeSnapshot): boolean {
-	const emptyDigest = createHash("sha256").update("").digest("hex");
-	return snapshot.entries.every(
-		entry =>
-			entry.kind === "directory" || (entry.kind === "file" && entry.size === "0" && entry.sha256 === emptyDigest),
-	);
-}
-
 function assertRetainedArtifactsAuthority(pending: CleanupReceipt): void {
 	if (!pending.detachedArtifactsPath) return;
 	if (!pending.expectedArtifactsIdentity || !pending.expectedArtifactsTree) throw new Error("durability_failed");
@@ -6761,10 +6690,80 @@ function validateCandidateForScope(scope: ManagedScope, candidate: ManagedCandid
 	return inspected;
 }
 
+// Only a verified deletion can install a pointer. A pathname supplied by an
+// embedder (or a sibling file beside it) cannot select a scope for recovery.
+function spillRetryPointer(
+	file: string,
+	sessionId: string,
+	record?: { cwd: string; operation: string },
+): { cwd: string; operation: string } | undefined {
+	const directory = prepareRuntimeLockDirectory("managed-spill-retries");
+	const store = new ManagedSessionDescendantStore(managedDirectoryRoot(directory.path), directory.path);
+	try {
+		const name = createHash("sha256")
+			.update(JSON.stringify([path.resolve(file), sessionId]))
+			.digest("hex");
+		const previous = store.readExpected(name);
+		if (!previous) {
+			if (record) store.publishNoReplaceSync(name, Buffer.from(JSON.stringify(record)));
+			return record;
+		}
+		const value = JSON.parse(Buffer.from(previous.bytes).toString("utf8"));
+		if (
+			typeof value?.cwd !== "string" ||
+			!path.isAbsolute(value.cwd) ||
+			typeof value.operation !== "string" ||
+			!/^[a-f0-9]{64}$/.test(value.operation) ||
+			(record && !deepSame(record, value))
+		)
+			throw new Error("durability_failed");
+		return { cwd: value.cwd, operation: value.operation };
+	} finally {
+		store.close();
+	}
+}
+
+export async function resumeManagedSpillDeletion(file: string, sessionId: string): Promise<void> {
+	const pointer = spillRetryPointer(file, sessionId);
+	if (!pointer) return;
+	const sessionsRoot = path.resolve(file, "../..");
+	const resolved = resolveManagedGcScopeForRead({
+		cwd: pointer.cwd,
+		agentDir: path.dirname(sessionsRoot),
+		sessionsRoot,
+	});
+	if (resolved.kind !== "resolved") throw new Error(resolved.message);
+	const scope = resolved.scope;
+	const name = `${pointer.operation}.json`;
+	const tombstone = path.join(managedInternalDirectory(scope), MANAGED_TOMBSTONES_DIRECTORY, name);
+	const targets = retiredTargets(scope, tombstone);
+	const target = targets?.[0];
+	if (
+		targets?.length !== 1 ||
+		!target?.spillCleanup ||
+		target.sessionId !== sessionId ||
+		path.resolve(file) !== target.path ||
+		stableOperationName(target) !== pointer.operation
+	)
+		throw new Error("durability_failed");
+	if (await cleanupCompleted(scope, tombstone, target)) return;
+	await reconcileTombstones(scope, undefined, { name, target });
+	if (!(await cleanupCompleted(scope, tombstone, target)))
+		throw new SessionDeleteVerificationError("artifacts", "Managed spill cleanup is pending");
+}
+
 /** Resume tombstoned cleanup under its original operation lease without restoring retired candidates. */
 export async function reconcileManagedTombstones(
 	scope: ManagedScope,
 	expectedCandidate?: ManagedCandidate,
+): Promise<void> {
+	return reconcileTombstones(scope, expectedCandidate);
+}
+
+async function reconcileTombstones(
+	scope: ManagedScope,
+	expectedCandidate?: ManagedCandidate,
+	retry?: { name: string; target: RetiredTarget },
 ): Promise<void> {
 	const directory = path.join(managedInternalDirectory(scope), MANAGED_TOMBSTONES_DIRECTORY);
 	// Ensure scope authority is prepared before any operations that might access the GC protocol
@@ -6774,9 +6773,10 @@ export async function reconcileManagedTombstones(
 	);
 	if (prepared.kind === "error") throw new Error(prepared.message);
 	const ownership = resolveSessionOwnership();
-	tombstones: for (const name of fs.readdirSync(directory)) {
+	tombstones: for (const name of retry ? [retry.name] : fs.readdirSync(directory)) {
 		const tombstone = path.join(directory, name);
 		const discoveredTargets = retiredTargets(scope, tombstone);
+		if (retry && !deepSame(discoveredTargets, [retry.target])) throw new Error("source_changed");
 		if (!discoveredTargets || discoveredTargets.some(target => hasUnsupportedLegacyOwnerTarget(scope, target)))
 			continue;
 		const nonCompletedTargets: RetiredTarget[] = [];
@@ -6806,6 +6806,7 @@ export async function reconcileManagedTombstones(
 				scopeRoot(scope),
 			);
 			const discoveredLockedTargets = retiredTargets(scope, tombstone);
+			if (retry && !deepSame(discoveredLockedTargets, [retry.target])) throw new Error("source_changed");
 			if (
 				!discoveredLockedTargets ||
 				discoveredLockedTargets.some(target => hasUnsupportedLegacyOwnerTarget(scope, target))
@@ -7803,6 +7804,11 @@ async function deleteManagedSessionCandidateInternal(
 			const spillCleanup = expected?.spillAuthorization
 				? bindManagedSpillJournal(expected.spillAuthorization, preparedTargets[0]!)
 				: undefined;
+			if (spillCleanup)
+				spillRetryPointer(spillCleanup.transcriptPath, spillCleanup.targetIdentity.sessionId, {
+					cwd: scope.canonicalCwd,
+					operation,
+				});
 			const publishedTargets: RetiredTarget[] = expected
 				? [
 						{

@@ -29583,7 +29583,7 @@ export class SessionManager {
 		}
 		const cleanupAbsent = () =>
 			withScopedSessionClaim(resolveSessionOwnership(ownership), expectedSessionId, "delete", () =>
-				storage.deleteSessionArtifacts(sessionPath),
+				storage.deleteSessionArtifacts(sessionPath, expectedSessionId),
 			);
 		if (!(await storage.exists(sessionPath))) {
 			// A concurrent opener may republish a transcript at the absent pathname;

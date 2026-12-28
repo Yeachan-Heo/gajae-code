@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import { isRecord } from "@gajae-code/utils";
 import { inspectSessionSchema } from "../session/internal/bounded-transcript";
+import { resumeManagedSpillDeletion } from "../session/internal/managed-session-scope";
 import {
 	buildSessionContext,
 	type FileEntry,
@@ -494,7 +495,7 @@ export async function deleteEmbeddedSession(
 			throw new SessionDeleteVerificationError("identity", "Transcript is not a regular file");
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-		if (options.managed) return;
+		if (options.managed) return resumeManagedSpillDeletion(file, options.expectedSessionId);
 	}
 	if (!options.managed) return SessionManager.deleteExplicitCandidate(file, ownership, options.expectedSessionId);
 	await SessionManager.deleteManagedCandidate(file, ownership, options.expectedSessionId);

@@ -438,7 +438,11 @@ After releasing the writer and durably removing the catalog reference, a trusted
 
 A missing managed transcript does not authorize sibling cleanup. Managed deletion records the identities of the spill files it inspected before retirement. After an interruption, managed scope recovery uses that record before marking cleanup complete. It does not rescan for new files or authorize replacements. An older deletion record without spill evidence cannot authorize this cleanup.
 
-A missing explicit transcript permits cleanup of its reserved artifact directory and spill names under the path lock. Do not reuse that namespace for unrelated data. Reserved staging paths and staged artifact trees are not eligible for absence-based cleanup. Ownership enforcement rejects competing holders; observe mode records contention without blocking, and off mode does not claim the session. A cleanup failure can follow transcript removal; inspect state before retrying. This helper does not replace managed verified deletion with independent identity evidence.
+For an explicit transcript, the first call records its authorized generations before removal. If the transcript was already absent, only its reserved artifact directory and spill names are eligible for that first capture under the path lock. Do not reuse that namespace for unrelated data. A dangling link is not absence. Reserved staging paths and staged artifact trees are not eligible for absence-based cleanup.
+
+Retry with the same trusted home, absolute path, session ID and storage mode. The runtime keeps private plans and completion records under `.gjc/runtime/explicit-deletions` and managed retry references under `.gjc/runtime/managed-spill-retries`. A `.gjc-retired-*` marker beside the explicit transcript prevents a missing plan from authorizing a new absence-based capture. Empty quarantine files can remain as proof that the exact payload was scrubbed; do not remove them during recovery. An interrupted call from an older release without these records cannot be safely reconstructed.
+
+Ownership enforcement rejects competing holders; observe mode records contention without blocking, and off mode does not claim the session. A cleanup failure can follow transcript removal; inspect state before retrying. This helper does not replace managed verified deletion with independent identity evidence.
 
 ## Embedded session factory
 
