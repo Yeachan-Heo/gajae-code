@@ -1,10 +1,12 @@
 import { afterEach, expect, test, vi } from "bun:test";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { deleteEmbeddedSession } from "../src/sdk";
+import { resolveManagedScope } from "../src/sdk/session-readonly/scope";
 import { ArtifactManager } from "../src/session/artifacts";
+import { prepareManagedSessionScopeForWrite } from "../src/session/internal/managed-session-scope";
 import { SessionManager } from "../src/session/session-manager";
 import { probeSessionOwners, type SessionOwnerProbe } from "../src/session/session-ownership";
 import {
@@ -76,6 +78,58 @@ const openManaged = (file: string, cwd: string, agentDir: string, storage?: File
 		"none",
 		cwd,
 	);
+
+function crashManagedDeletionAfterTranscriptUnlink(file: string, sessionId: string) {
+	const storageUrl = new URL("../src/session/session-storage.ts", import.meta.url).href;
+	const sdkUrl = new URL("../src/sdk/index.ts", import.meta.url).href;
+	const script = `
+import { FileSessionStorage } from ${JSON.stringify(storageUrl)};
+import { deleteEmbeddedSession } from ${JSON.stringify(sdkUrl)};
+(async () => {
+	// Leave a genuinely abandoned, expired managed lease without waiting a minute.
+	const now = Date.now;
+	Date.now = () => now() - 120_000;
+	const original = FileSessionStorage.prototype.deleteSessionVerified;
+	FileSessionStorage.prototype.deleteSessionVerified = async function (...args) {
+		const result = await original.apply(this, args);
+		if (result?.kind === "deleted") process.exit(86);
+		return result;
+	};
+	await deleteEmbeddedSession(${JSON.stringify(file)}, {
+		managed: true,
+		owner: { surface: "app" },
+		expectedSessionId: ${JSON.stringify(sessionId)},
+	});
+	process.exit(2);
+})().catch(error => {
+	process.stderr.write(String(error));
+	process.exit(1);
+});
+`;
+	return Bun.spawnSync({
+		cmd: [process.execPath, "-e", script],
+		cwd: path.join(import.meta.dir, ".."),
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+}
+
+async function recoverManagedScope(file: string, cwd: string, agentDir: string) {
+	const resolved = resolveManagedScope({
+		cwd,
+		agentDir,
+		sessionsRoot: path.resolve(file, "../.."),
+	});
+	if (resolved.kind !== "resolved") throw new Error(resolved.message);
+	return {
+		scope: resolved.scope,
+		result: await prepareManagedSessionScopeForWrite(resolved.scope),
+	};
+}
+
+function tombstoneNames(scope: { readonly directoryPath: string }): string[] {
+	return readdirSync(path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones"));
+}
 
 function spyPathLocks(locks: string[]) {
 	let active = 0;
@@ -182,6 +236,61 @@ test("managed deletion removes derived spill sidecars without touching unrelated
 	expect(await exists(index)).toBe(false);
 	expect(await fs.readFile(unrelated, "utf8")).toBe("keep");
 });
+
+test("managed deletion recovers captured spill after transcript unlink and preserves unapproved files", async () => {
+	const { agentDir, cwd, file, sessionId } = await transcript();
+	const originalSpill = `${file}.spill.capture-original`;
+	const addedSpill = `${file}.spill.capture-added`;
+	await fs.writeFile(originalSpill, "original spill");
+	const crashed = crashManagedDeletionAfterTranscriptUnlink(file, sessionId);
+	expect(crashed.exitCode, crashed.stderr.toString()).toBe(86);
+	expect(await exists(file)).toBe(false);
+	expect(await fs.readFile(originalSpill, "utf8")).toBe("original spill");
+	await fs.writeFile(addedSpill, "added spill");
+	const recovered = await recoverManagedScope(file, cwd, agentDir);
+	expect(recovered.result.kind, recovered.result.kind === "error" ? recovered.result.message : undefined).toBe(
+		"resolved",
+	);
+	expect(await exists(file)).toBe(false);
+	expect(await exists(originalSpill)).toBe(false);
+	expect(await fs.readFile(addedSpill, "utf8")).toBe("added spill");
+	expect(tombstoneNames(recovered.scope).some(name => name.includes(".cleanup-completed-"))).toBe(true);
+	const recoveredAgain = await recoverManagedScope(file, cwd, agentDir);
+	expect(recoveredAgain.result.kind).toBe("resolved");
+	expect(await exists(originalSpill)).toBe(false);
+	expect(await fs.readFile(addedSpill, "utf8")).toBe("added spill");
+}, 30_000);
+
+test("managed deletion recovery preserves the captured spill set when one is replaced after the crash", async () => {
+	const { agentDir, cwd, file, sessionId } = await transcript();
+	const untouchedSpill = `${file}.spill.capture-untouched`;
+	const replacedSpill = `${file}.spill.capture-replaced`;
+	const addedSpill = `${file}.spill.capture-added`;
+	await Promise.all([
+		fs.writeFile(untouchedSpill, "untouched original spill"),
+		fs.writeFile(replacedSpill, "replaced original spill"),
+	]);
+	const crashed = crashManagedDeletionAfterTranscriptUnlink(file, sessionId);
+	expect(crashed.exitCode, crashed.stderr.toString()).toBe(86);
+	expect(await exists(file)).toBe(false);
+	const replacement = path.join(path.dirname(file), "replacement.tmp");
+	await fs.writeFile(replacement, "replacement spill");
+	await fs.rename(replacement, replacedSpill);
+	await fs.writeFile(addedSpill, "added spill");
+	const recovered = await recoverManagedScope(file, cwd, agentDir);
+	expect(recovered.result.kind).toBe("error");
+	if (recovered.result.kind === "error") expect(recovered.result.code).not.toBe("migration_busy");
+	expect(await fs.readFile(untouchedSpill, "utf8")).toBe("untouched original spill");
+	expect(await fs.readFile(replacedSpill, "utf8")).toBe("replacement spill");
+	expect(await fs.readFile(addedSpill, "utf8")).toBe("added spill");
+	expect(tombstoneNames(recovered.scope).some(name => name.includes(".cleanup-completed-"))).toBe(false);
+	const recoveredAgain = await recoverManagedScope(file, cwd, agentDir);
+	expect(recoveredAgain.result.kind).toBe("error");
+	expect(await fs.readFile(untouchedSpill, "utf8")).toBe("untouched original spill");
+	expect(await fs.readFile(replacedSpill, "utf8")).toBe("replacement spill");
+	expect(await fs.readFile(addedSpill, "utf8")).toBe("added spill");
+	expect(tombstoneNames(recoveredAgain.scope).some(name => name.includes(".cleanup-completed-"))).toBe(false);
+}, 30_000);
 
 test("explicit absent-path deletion still removes stale artifacts and sidecars without touching unrelated siblings", async () => {
 	const { file, sessionId } = await transcript();

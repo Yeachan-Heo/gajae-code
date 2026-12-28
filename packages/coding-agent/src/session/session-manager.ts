@@ -411,6 +411,7 @@ import {
 	markStagedPublicationFailure,
 	replaceSessionCommitMarkerCheckedSync,
 	SessionDeleteVerificationError,
+	type SessionDerivedArtifactsAuthorization,
 	SessionStorageExactReplacementCommittedError,
 } from "./session-storage";
 import { parseFirstJsonlLine } from "./session-transcript-header";
@@ -29549,6 +29550,7 @@ export class SessionManager {
 	static async #deleteManagedTranscriptVerified(
 		transcriptPath: string,
 		expected: { readonly sessionId: string; readonly identity: TranscriptDeleteIdentity },
+		spillAuthorization?: SessionDerivedArtifactsAuthorization,
 	): Promise<DeleteSessionTranscriptResult> {
 		// A case-insensitive alias such as .JSONL resolves to the listed .jsonl entry.
 		// Verify the actual leaf spelling before deciding that this path is out of scope.
@@ -29556,13 +29558,18 @@ export class SessionManager {
 		if (!/\.jsonl$/i.test(verifiedTranscriptPath))
 			throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
 		return withManagedSessionDeleteBarrier(managedSessionDeleteBarrierKey(verifiedTranscriptPath), () =>
-			SessionManager.#deleteManagedTranscriptVerifiedUnbarriered(verifiedTranscriptPath, expected),
+			SessionManager.#deleteManagedTranscriptVerifiedUnbarriered(
+				verifiedTranscriptPath,
+				expected,
+				spillAuthorization,
+			),
 		);
 	}
 
 	static async #deleteManagedTranscriptVerifiedUnbarriered(
 		transcriptPath: string,
 		expected: { readonly sessionId: string; readonly identity: TranscriptDeleteIdentity },
+		spillAuthorization?: SessionDerivedArtifactsAuthorization,
 	): Promise<DeleteSessionTranscriptResult> {
 		const inspected = inspectTranscriptForDelete(transcriptPath, expected);
 		if (inspected.absent) return { kind: "absent", transcriptCommitted: false };
@@ -29648,6 +29655,7 @@ export class SessionManager {
 			assertNoLiveOwner: () => {
 				if (SessionManager.#hasLiveTranscriptOwner(expected.sessionId, targetPath)) throw new Error("session_live");
 			},
+			...(spillAuthorization ? { spillAuthorization } : {}),
 		});
 		return mapVerifiedManagedDeleteOutcome(deleted);
 	}
@@ -29727,18 +29735,18 @@ export class SessionManager {
 			const derived = await storage.captureSessionDerivedArtifacts(sessionPath, bound.identity);
 			const artifacts = derived.artifacts;
 			storage.assertUnstagedArtifacts(artifacts?.tree);
-			const outcome = await SessionManager.#deleteManagedTranscriptVerified(sessionPath, {
-				sessionId: expectedSessionId,
-				identity: {
-					...bound.identity,
-					artifacts: artifacts ? transcriptArtifactApproval(artifacts.identity, artifacts.tree) : null,
+			const outcome = await SessionManager.#deleteManagedTranscriptVerified(
+				sessionPath,
+				{
+					sessionId: expectedSessionId,
+					identity: {
+						...bound.identity,
+						artifacts: artifacts ? transcriptArtifactApproval(artifacts.identity, artifacts.tree) : null,
+					},
 				},
-			});
+				derived.spillFiles.length > 0 ? derived : undefined,
+			);
 			if (outcome.kind === "cleanup_pending") throw outcome.error;
-			if (outcome.kind === "deleted" && derived.spillFiles.length > 0) {
-				const cleanup = await storage.deleteSessionDerivedArtifacts(sessionPath, derived);
-				if (cleanup.kind !== "cleaned") throw cleanup.error;
-			}
 			return;
 		}
 		const deleted = await deleteManagedSessionCandidate(resolved.scope, candidate);

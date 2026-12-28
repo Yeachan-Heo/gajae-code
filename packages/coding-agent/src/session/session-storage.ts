@@ -41,6 +41,10 @@ import {
 	shouldFsyncManagedDirectory,
 } from "./internal/managed-session-storage";
 import {
+	consumeManagedSpillJournalCleanupCapability,
+	type ManagedSpillJournalCleanupCapability,
+} from "./internal/managed-spill-capability";
+import {
 	classifyNativePublishOutcome,
 	mayCleanCurrentStaging,
 	type NativePublishOutcome,
@@ -900,6 +904,29 @@ export interface SessionDerivedFileAuthorization {
 	/** Caller-planned no-replace quarantine destination bound before any mutation. */
 	readonly plannedQuarantinePath: string;
 }
+/** Journaled spill authority bound to the transcript target before retirement. */
+export interface SessionDerivedSpillJournalFile extends SessionDerivedFileAuthorization {
+	readonly name: string;
+}
+/** Target identity bound into a durable spill-cleanup tombstone entry. */
+export interface SessionDerivedSpillJournalTargetIdentity {
+	readonly canonicalPath: string;
+	readonly sessionId: string;
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly size: number;
+	readonly mtimeMs: number;
+	readonly mtimeNs: bigint;
+	readonly sha256: string;
+}
+/** Durable description of spilt files authorized before transcript deletion. */
+export interface SessionDerivedSpillJournal {
+	readonly schemaVersion: 1;
+	readonly transcriptPath: string;
+	readonly targetIdentity: SessionDerivedSpillJournalTargetIdentity;
+	readonly parentIdentity: { readonly dev: bigint; readonly ino: bigint };
+	readonly spillFiles: readonly SessionDerivedSpillJournalFile[];
+}
 /** Caller-verified live transcript identity accepted by derived-artifact capture. */
 export interface SessionDerivedTranscriptIdentity {
 	readonly dev: bigint;
@@ -1215,6 +1242,210 @@ function assertLiveTranscriptUnchanged(pathname: string, expected: SessionStorag
 }
 
 const issuedDerivedAuthorizations = new WeakSet<SessionDerivedArtifactsAuthorization>();
+
+function sameDerivedSpillTranscriptPath(left: string, right: string): boolean {
+	const resolvedLeft = path.resolve(left);
+	const resolvedRight = path.resolve(right);
+	if (resolvedLeft === resolvedRight) return true;
+	return process.platform === "win32" && resolvedLeft.toLowerCase() === resolvedRight.toLowerCase();
+}
+
+function validateDerivedSpillIdentity(identity: SessionDerivedFileIdentity): void {
+	if (
+		typeof identity.dev !== "bigint" ||
+		typeof identity.ino !== "bigint" ||
+		identity.nlink !== 1n ||
+		!Number.isSafeInteger(identity.size) ||
+		identity.size < 0 ||
+		typeof identity.mtimeNs !== "bigint" ||
+		typeof identity.ctimeNs !== "bigint" ||
+		(identity.birthtimeNs !== undefined && typeof identity.birthtimeNs !== "bigint") ||
+		typeof identity.sha256 !== "string" ||
+		!/^[0-9a-f]{64}$/u.test(identity.sha256)
+	)
+		throw new Error("durability_failed");
+}
+
+function validateDerivedSpillJournalTarget(journal: SessionDerivedSpillJournal): void {
+	const target = journal.targetIdentity;
+	if (
+		!target ||
+		typeof target.canonicalPath !== "string" ||
+		typeof target.sessionId !== "string" ||
+		target.sessionId.length === 0 ||
+		typeof target.dev !== "bigint" ||
+		typeof target.ino !== "bigint" ||
+		!Number.isSafeInteger(target.size) ||
+		target.size < 0 ||
+		typeof target.mtimeMs !== "number" ||
+		!Number.isFinite(target.mtimeMs) ||
+		typeof target.mtimeNs !== "bigint" ||
+		typeof target.sha256 !== "string" ||
+		!/^[0-9a-f]{64}$/u.test(target.sha256)
+	)
+		throw new Error("durability_failed");
+}
+
+function derivedSpillJournalAuthorization(
+	transcriptPath: string,
+	journal: SessionDerivedSpillJournal,
+): SessionDerivedArtifactsAuthorization {
+	if (journal?.schemaVersion !== 1) throw new Error("durability_failed");
+	const resolved = path.resolve(transcriptPath);
+	if (
+		!resolved.endsWith(".jsonl") ||
+		!sameDerivedSpillTranscriptPath(journal.transcriptPath, resolved) ||
+		path.resolve(journal.transcriptPath) !== journal.transcriptPath
+	)
+		throw new Error("durability_failed");
+	validateDerivedSpillJournalTarget(journal);
+	if (!sameDerivedSpillTranscriptPath(journal.targetIdentity.canonicalPath, resolved))
+		throw new Error("durability_failed");
+	const parent = journal.parentIdentity;
+	if (!parent || typeof parent.dev !== "bigint" || typeof parent.ino !== "bigint")
+		throw new Error("durability_failed");
+	if (!Array.isArray(journal.spillFiles) || journal.spillFiles.length === 0) throw new Error("durability_failed");
+	const directory = path.dirname(resolved);
+	const caseInsensitiveSpillPaths = process.platform === "win32";
+	const allDerivedPaths = new Set<string>([resolved, resolved.slice(0, -6)]);
+	const register = (pathname: string): void => {
+		if (allDerivedPaths.has(pathname)) throw new Error("durability_failed");
+		allDerivedPaths.add(pathname);
+	};
+	const spillPrefix = `${resolved}.spill.`;
+	const spillFiles: SessionDerivedFileAuthorization[] = [];
+	for (const spill of journal.spillFiles) {
+		if (
+			!spill ||
+			spill.name !== path.basename(spill.path) ||
+			spill.path !== path.resolve(spill.path) ||
+			path.dirname(spill.path) !== directory ||
+			!spillNamespaceStartsWith(spill.path, spillPrefix, caseInsensitiveSpillPaths) ||
+			!isDerivedSessionMemoryFile(spill.path, resolved, { caseInsensitive: caseInsensitiveSpillPaths })
+		)
+			throw new Error("durability_failed");
+		validateDerivedSpillIdentity(spill.identity);
+		register(spill.path);
+		const planned = spill.plannedQuarantinePath;
+		if (
+			planned !== path.resolve(planned) ||
+			path.dirname(planned) !== directory ||
+			!path.basename(planned).startsWith(".gjc-delete-spill-") ||
+			planned === spill.path
+		)
+			throw new Error("durability_failed");
+		register(planned);
+		register(`${planned}.recovery`);
+		register(`${planned}.placeholder`);
+		spillFiles.push({ path: spill.path, identity: spill.identity, plannedQuarantinePath: planned });
+	}
+	return issueDerivedArtifactsAuthorization({
+		transcriptPath: resolved,
+		parentIdentity: { dev: parent.dev, ino: parent.ino },
+		spillFiles,
+	});
+}
+
+/** Bind an issued pre-deletion capture into the durable tombstone journal shape. */
+export function captureSessionDerivedSpillJournal(
+	authorization: SessionDerivedArtifactsAuthorization,
+	target: {
+		readonly path: string;
+		readonly sessionId: string;
+		readonly identity: {
+			readonly canonicalPath: string;
+			readonly sessionId: string;
+			readonly dev: bigint;
+			readonly ino: bigint;
+			readonly size: number;
+			readonly mtimeMs: number;
+			readonly mtimeNs: bigint;
+			readonly sha256: string;
+		};
+	},
+): SessionDerivedSpillJournal | undefined {
+	if (!issuedDerivedAuthorizations.has(authorization))
+		throw new SessionDeleteVerificationError("containment", "Derived spill authorization was not issued by capture");
+	const resolved = path.resolve(target.path);
+	if (!sameDerivedSpillTranscriptPath(authorization.transcriptPath, resolved))
+		throw new SessionDeleteVerificationError(
+			"containment",
+			"Derived spill authorization is bound to another transcript path",
+		);
+	if (target.identity.sessionId !== target.sessionId) throw new Error("durability_failed");
+	if (authorization.spillFiles.length === 0) return undefined;
+	const journal: SessionDerivedSpillJournal = {
+		schemaVersion: 1,
+		transcriptPath: resolved,
+		targetIdentity: {
+			canonicalPath: target.identity.canonicalPath,
+			sessionId: target.sessionId,
+			dev: target.identity.dev,
+			ino: target.identity.ino,
+			size: target.identity.size,
+			mtimeMs: target.identity.mtimeMs,
+			mtimeNs: target.identity.mtimeNs,
+			sha256: target.identity.sha256,
+		},
+		parentIdentity: { ...authorization.parentIdentity },
+		spillFiles: authorization.spillFiles.map(spill => ({
+			name: path.basename(spill.path),
+			path: spill.path,
+			identity: spill.identity,
+			plannedQuarantinePath: spill.plannedQuarantinePath,
+		})),
+	};
+	derivedSpillJournalAuthorization(resolved, journal);
+	return journal;
+}
+
+function rebindSessionDerivedSpillEvidence(
+	authorization: SessionDerivedArtifactsAuthorization,
+	priorEvidence?: SessionDerivedSpillCleanupEvidence,
+): SessionDerivedSpillCleanupEvidence | undefined {
+	if (!priorEvidence || priorEvidence.completedSpills === undefined) return priorEvidence;
+	if (!Array.isArray(priorEvidence.completedSpills)) return priorEvidence;
+	const rebound: SessionDerivedCompletedSpill[] = [];
+	for (const receipt of priorEvidence.completedSpills) {
+		if (!receipt || typeof receipt.spillPath !== "string" || typeof receipt.plannedQuarantinePath !== "string")
+			return priorEvidence;
+		const matched = authorization.spillFiles.find(
+			spill => spill.path === receipt.spillPath && spill.plannedQuarantinePath === receipt.plannedQuarantinePath,
+		);
+		if (!matched) return priorEvidence;
+		const proof = Object.freeze({
+			spillPath: matched.path,
+			plannedQuarantinePath: matched.plannedQuarantinePath,
+		});
+		completedSpillOwners.set(proof, {
+			owner: authorization,
+			parent: { ...authorization.parentIdentity },
+			identity: { ...matched.identity },
+			transcript: authorization.transcriptPath,
+		});
+		rebound.push(proof);
+	}
+	return { ...priorEvidence, completedSpills: rebound };
+}
+
+/**
+ * Resume exact spill cleanup from an internal tombstone-verified journal capability.
+ * Raw journals are not accepted here, and the capability is consumed exactly once into
+ * a fresh issued authorization bound to the same target-bound file identities.
+ */
+export async function resumeSessionDerivedSpillCleanup(
+	capability: ManagedSpillJournalCleanupCapability,
+	priorEvidence?: SessionDerivedSpillCleanupEvidence,
+): Promise<SessionDerivedArtifactsCleanupResult> {
+	const verified = consumeManagedSpillJournalCleanupCapability(capability);
+	if (verified.transcriptPath !== path.resolve(verified.journal.transcriptPath)) throw new Error("durability_failed");
+	const authorization = derivedSpillJournalAuthorization(verified.transcriptPath, verified.journal);
+	return new FileSessionStorage().deleteSessionDerivedArtifacts(
+		verified.transcriptPath,
+		authorization,
+		rebindSessionDerivedSpillEvidence(authorization, priorEvidence),
+	);
+}
 
 function issueDerivedArtifactsAuthorization(
 	authorization: SessionDerivedArtifactsAuthorization,
