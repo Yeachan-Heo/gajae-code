@@ -58,6 +58,24 @@ describe("ApprovedArtifactSearch", () => {
 		expect(reads).toHaveLength(readsBeforeRevocation);
 	});
 
+	it("detects first revocation at enqueue and cancels pending admissions before reading", async () => {
+		const reads: string[] = [];
+		let current = true;
+		const scope = createScope(
+			"session-a",
+			(_, id) => {
+				reads.push(id);
+				return record(id, "alpha");
+			},
+			() => current,
+		);
+		scope.enqueue("1");
+		current = false;
+		expect(() => scope.enqueue("2")).toThrow("artifact_search_scope_revoked");
+		await scope.drain();
+		expect(reads).toEqual([]);
+	});
+
 	it("resolves numeric ids and artifact URLs by exact lookup without indexing", () => {
 		const store = new Map([
 			["7", record("7", "exact body")],
