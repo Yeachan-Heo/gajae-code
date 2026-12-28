@@ -217,8 +217,8 @@ import {
 	resecureOwnerOnlyManagedTree,
 	resolveManagedGcScopeForRead,
 	resolveManagedScopeForWrite,
-	transcriptArtifactApproval,
 	type TranscriptDeleteIdentity,
+	transcriptArtifactApproval,
 } from "./internal/managed-session-scope";
 import {
 	assertManagedDirectoryRoot,
@@ -29716,8 +29716,7 @@ export class SessionManager {
 		if (expectedSessionId !== undefined || expectedIdentity) {
 			const bound = bindManagedCandidateDigest(candidate, resolved.scope);
 			if (
-				!bound ||
-				bound.identity.nlink !== 1n ||
+				bound?.identity.nlink !== 1n ||
 				!expectedSessionId ||
 				(expectedIdentity &&
 					(!samePublishedTranscriptIdentity(expectedIdentity, bound.identity) ||
