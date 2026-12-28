@@ -16,7 +16,12 @@ function nativeSessionStorage(): typeof import("@gajae-code/natives") {
 }
 
 import { getTrustedHomeDir, isEnoent, pathIsWithin, toError } from "@gajae-code/utils";
-import { validateNativeSecurityResult } from "../sdk/session-readonly/inspection";
+import {
+	identity,
+	type ManagedFileSnapshot,
+	sameIdentity,
+	validateNativeSecurityResult,
+} from "../sdk/session-readonly/inspection";
 import {
 	FileSessionReader,
 	type SessionStorageRangeSnapshot,
@@ -376,6 +381,8 @@ export interface SessionStorageWriterOpenOptions {
 	securityContext?: SessionStorageSecurityContext;
 	/** Enable bounded synchronous buffering for disposable sidecar writes. */
 	bufferSize?: number;
+	/** Existing-only open; verify this publication under the lock before the first append. */
+	expectedFirstAppend?: ManagedFileSnapshot["identity"];
 	/** Internal lock provider for cross-process append serialization. */
 	appendLock?: (path: string) => SessionStorageExclusiveLock | undefined;
 }
@@ -1217,8 +1224,8 @@ function isDiskFullStorageError(error: unknown): boolean {
 	return false;
 }
 
-/** Hash the file as a failed write left it, only if it is still the same descriptor state. */
-function hashFailedWriteFile(pathname: string, expected: SessionStorageStat): string | undefined {
+/** Hash the named file only while it matches the captured descriptor state. */
+function hashExpectedFile(pathname: string, expected: SessionStorageStat): string | undefined {
 	let fd: number | undefined;
 	try {
 		fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
@@ -1497,6 +1504,7 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	#closeAdapter: SessionStorageWriterCloseAdapter;
 	#securityContext: SessionStorageSecurityContext;
 	#appendLock: ((path: string) => SessionStorageExclusiveLock | undefined) | undefined;
+	#expectedAppend: ManagedFileSnapshot["identity"] | undefined;
 	#appendLockTarget: AppendLockTarget | undefined;
 	#appendLockHandle: SessionStorageExclusiveLock | undefined;
 	#descriptorLockHeld = false;
@@ -1520,13 +1528,16 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 		this.#closeAdapter = options?.closeAdapter ?? defaultCloseAdapter;
 		this.#securityContext = options?.securityContext;
 		this.#appendLock = options?.appendLock;
+		this.#expectedAppend = options?.expectedFirstAppend;
 		this.#bufferSize =
 			options?.bufferSize === undefined ? undefined : normalizeBufferedWriterCapacity(options.bufferSize);
 		this.#buffer = this.#bufferSize === undefined ? undefined : Buffer.allocUnsafe(this.#bufferSize);
 		const flags = options?.flags ?? "a";
+		if (this.#expectedAppend && (flags !== "a" || !this.#expectedAppend.sha256 || this.#expectedAppend.nlink !== 1n))
+			throw new Error("staged_session_write_refused");
 		const dir = path.dirname(fpath);
 		assertNoReparsePath(dir);
-		if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		if (!this.#expectedAppend && !fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 		assertNoReparsePath(dir);
 		assertNoReparsePath(fpath);
 		// Fallible lock-namespace setup runs before the target is opened or truncated,
@@ -1534,12 +1545,14 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 		this.#appendLockTarget = this.#appendLock ? prepareAppendLockTarget(fpath) : undefined;
 		// Never truncate before the descriptor and its terminal pathname have passed native security.
 		const openFlags =
-			(flags === "w"
-				? fs.constants.O_WRONLY | fs.constants.O_CREAT
-				: fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND) | (fs.constants.O_NOFOLLOW ?? 0);
+			fs.constants.O_WRONLY |
+			(this.#expectedAppend ? fs.constants.O_NONBLOCK : fs.constants.O_CREAT) |
+			(flags === "a" ? fs.constants.O_APPEND : 0) |
+			(fs.constants.O_NOFOLLOW ?? 0);
 		const fd = fs.openSync(fpath, openFlags, 0o600);
 		try {
-			secureOwnerOnlyFileDescriptor(fpath, fd, "apply", this.#securityContext);
+			// Even applying permissions would mutate a successor before proving ownership.
+			secureOwnerOnlyFileDescriptor(fpath, fd, this.#expectedAppend ? "verify" : "apply", this.#securityContext);
 			if (flags === "w") fs.ftruncateSync(fd, 0);
 		} catch (error) {
 			fs.closeSync(fd);
@@ -1585,6 +1598,15 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	#writeToKernel(bytes: Uint8Array): void {
 		const buffer = this.#asBuffer(bytes);
 		this.#withAppendLockSync(() => {
+			const expected = this.#expectedAppend;
+			if (expected) {
+				const current = fs.fstatSync(this.#fd, { bigint: true });
+				if (
+					!sameIdentity(identity(current), expected) ||
+					(expected.sha256 && hashExpectedFile(this.#path, statFromNode(current)) !== expected.sha256)
+				)
+					throw new Error("staged_session_identity_changed");
+			}
 			let offset = 0;
 			while (offset < buffer.byteLength) {
 				this.#writeCalls++;
@@ -1592,6 +1614,16 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 				if (written === 0) throw new Error("Short write");
 				offset += written;
 				this.#bytesWritten += written;
+			}
+			if (expected) {
+				// The issued digest protects the first write. Keep the exact descriptor
+				// generation under lock for later appends without rehashing the entire prefix.
+				const terminal = fs.fstatSync(this.#fd, { bigint: true });
+				const next = identity(terminal);
+				if (next.nlink !== 1n || next.size !== expected.size + buffer.byteLength)
+					throw new Error("staged_session_identity_changed");
+				this.#expectedAppend = next;
+				this.#lastWriteStat = statFromNode(terminal);
 			}
 		});
 	}
@@ -1667,7 +1699,9 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 				// Still under the lock: no serialized writer has appended since this operation, so
 				// this stat names only this process's own bytes and may become the known view.
 				try {
-					this.#lastWriteStat = statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
+					// A staged append already pinned its terminal generation. A second
+					// observation could adopt a non-cooperating writer's later change.
+					this.#lastWriteStat ??= statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
 				} catch {
 					this.#lastWriteStat = undefined;
 				}
@@ -1682,7 +1716,7 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 					this.#failedWriteStat = operationBaseStat;
 				}
 				if (this.#failedWriteStat && isDiskFullStorageError(error)) {
-					this.#failedWriteSha256 = hashFailedWriteFile(this.#path, this.#failedWriteStat);
+					this.#failedWriteSha256 = hashExpectedFile(this.#path, this.#failedWriteStat);
 				}
 				throw error;
 			}

@@ -1932,6 +1932,11 @@ export class AuthStorage {
 	#providerRoundRobinIndex: Map<string, number> = new Map();
 	/** Tracks the last used credential per provider for a session (used for rate-limit switching). */
 	#sessionLastCredential: Map<string, Map<string, { type: AuthCredential["type"]; index: number }>> = new Map();
+	/** Tracks the last successful API-key resolution, including non-persisted fallback evidence. */
+	#sessionApiKeyResolutions: Map<
+		string,
+		Map<string, { rowId: number | undefined; baseUrl?: string; modelId?: string; switchGeneration: number }>
+	> = new Map();
 	/** Explicit soft switches, independent of automatic routing and token rotation. */
 	#sessionCredentialSwitchGenerations = new Map<string, Map<string, number>>();
 	/** Maps provider:type -> credentialIndex -> blockedUntilMs for temporary backoff. */
@@ -2102,6 +2107,7 @@ export class AuthStorage {
 		this.#sessionCredentialAutoMasks.clear();
 		this.#sessionCredentialUnavailable.clear();
 		this.#sessionLastCredential.clear();
+		this.#sessionApiKeyResolutions.clear();
 		this.#sessionCredentialSwitchGenerations.clear();
 		this.#store.close();
 	}
@@ -2781,6 +2787,10 @@ export class AuthStorage {
 			if (removed.has(previousEntries[sticky.index]?.id ?? -1))
 				this.#clearSessionCredential(storageProvider, sessionId);
 		}
+		for (const [sessionId, resolution] of this.#sessionApiKeyResolutions.get(storageProvider) ?? []) {
+			if (resolution.rowId !== undefined && removed.has(resolution.rowId))
+				this.#sessionApiKeyResolutions.get(storageProvider)?.delete(sessionId);
+		}
 		this.#resetProviderAssignments(storageProvider);
 		return result;
 	}
@@ -2902,7 +2912,13 @@ export class AuthStorage {
 
 	assertPersistedCredentialContext(provider: string, sessionId?: string, owner?: object): void {
 		provider = resolveOAuthStorageProvider(provider);
+		const storedResolution = sessionId ? this.#sessionApiKeyResolutions.get(provider)?.get(sessionId) : undefined;
+		const lastResolution =
+			storedResolution?.switchGeneration === this.getSessionCredentialSwitchGeneration(provider, sessionId)
+				? storedResolution
+				: undefined;
 		if (
+			(lastResolution !== undefined && lastResolution.rowId === undefined) ||
 			(this.#persistedCredentialProvider !== undefined && this.#persistedCredentialProvider !== provider) ||
 			this.hasRuntimeApiKey(provider) ||
 			this.hasEffectiveCredentialSelector(provider, sessionId) ||
@@ -3010,6 +3026,20 @@ export class AuthStorage {
 	): number | undefined {
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		if (!sessionId) return undefined;
+		const resolved = this.#sessionApiKeyResolutions.get(storageProvider)?.get(sessionId);
+		if (
+			resolved !== undefined &&
+			resolved.switchGeneration === this.getSessionCredentialSwitchGeneration(storageProvider, sessionId)
+		) {
+			if (options?.baseUrl !== undefined && resolved.baseUrl !== undefined && resolved.baseUrl !== options.baseUrl)
+				return undefined;
+			if (resolved.rowId === undefined) return undefined;
+			const row = this.#getStoredCredentials(storageProvider).find(entry => entry.id === resolved.rowId);
+			if (!row) return undefined;
+			if (options?.baseUrl !== undefined && !credentialMatchesOrigin(row.credential, options.baseUrl))
+				return undefined;
+			return row.id;
+		}
 		const sticky = this.#getSessionCredential(storageProvider, sessionId);
 		if (sticky) {
 			const row = this.#getStoredCredentials(storageProvider)[sticky.index];
@@ -3297,6 +3327,7 @@ export class AuthStorage {
 			);
 		}
 		this.#recordSessionCredential(storageProvider, sessionId, "oauth", matched.index);
+		this.#sessionApiKeyResolutions.get(storageProvider)?.delete(sessionId);
 		const generations = this.#sessionCredentialSwitchGenerations.get(sessionId) ?? new Map<string, number>();
 		generations.set(storageProvider, this.getSessionCredentialSwitchGeneration(storageProvider, sessionId) + 1);
 		this.#sessionCredentialSwitchGenerations.set(sessionId, generations);
@@ -3913,6 +3944,25 @@ export class AuthStorage {
 		else entries.push({ untilMs: blockedUntilMs, modelId: scoped });
 		backoffMap.set(credentialIndex, entries);
 		this.#credentialBackoff.set(providerKey, backoffMap);
+	}
+
+	#recordSessionApiKeyResolution(
+		provider: string,
+		sessionId: string | undefined,
+		rowId: number | undefined,
+		options: AuthApiKeyOptions | undefined,
+		switchGeneration: number,
+	): void {
+		if (!sessionId) return;
+		if (this.getSessionCredentialSwitchGeneration(provider, sessionId) !== switchGeneration) return;
+		const sessions = this.#sessionApiKeyResolutions.get(provider) ?? new Map();
+		sessions.set(sessionId, {
+			rowId,
+			switchGeneration,
+			...(options?.baseUrl === undefined ? {} : { baseUrl: options.baseUrl }),
+			...(options?.modelId === undefined ? {} : { modelId: options.modelId }),
+		});
+		this.#sessionApiKeyResolutions.set(provider, sessions);
 	}
 
 	/** Records which credential was used for a session (for rate-limit switching). */
@@ -8904,10 +8954,20 @@ export class AuthStorage {
 				throw new Error("Hosted children require persisted auth without runtime selectors.");
 		}
 		const selectedCredential = this.#resolveSelectedStoredCredential(provider, options, sessionId);
+		const switchGeneration = this.getSessionCredentialSwitchGeneration(provider, sessionId);
+		const recordResolution = (rowId: number | undefined): void =>
+			this.#recordSessionApiKeyResolution(provider, sessionId, rowId, options, switchGeneration);
+		const recordResolved = (rowId: number): void => {
+			recordResolution(rowId);
+			onCredentialRowResolved?.(rowId);
+		};
 
 		// Runtime override takes highest priority after selector validation.
 		const runtimeKey = this.#runtimeOverrides.get(provider);
-		if (runtimeKey) return runtimeKey;
+		if (runtimeKey) {
+			recordResolution(undefined);
+			return runtimeKey;
+		}
 
 		// Config override: explicit apiKey pinned in models.yml beats the broker's
 		// OAuth credentials. The user redirected a provider at a custom baseUrl
@@ -8917,7 +8977,10 @@ export class AuthStorage {
 		const configOverride = this.#configOverrideRegistration(provider, options?.owner);
 		const configKey = configOverride?.apiKey;
 		if (configKey) {
-			if (!configOverride?.envSourced) return configKey;
+			if (!configOverride?.envSourced) {
+				recordResolution(undefined);
+				return configKey;
+			}
 			// The override is an `apiKeyEnv` indirection, not a pinned value. A
 			// stored api_key credential from `auth login` is actively managed
 			// (validated at login, rotated on 401), while the pointed-to env
@@ -8928,14 +8991,22 @@ export class AuthStorage {
 			// row here would retarget the pin to a different account. Only a runtime
 			// or literal config key (both returned above) outranks the marker.
 			this.#assertSessionCredentialAvailable(provider, sessionId, options);
+			let storedRowId: number | undefined;
 			const storedApiKey = await this.#resolveStoredApiKeyOverEnvConfig(
 				provider,
 				selectedCredential,
 				options?.baseUrl,
 				sessionId,
-				onCredentialRowResolved,
+				rowId => {
+					storedRowId = rowId;
+					onCredentialRowResolved?.(rowId);
+				},
 			);
-			if (storedApiKey) return storedApiKey;
+			if (storedApiKey) {
+				recordResolution(storedRowId);
+				return storedApiKey;
+			}
+			recordResolution(undefined);
 			return configKey;
 		}
 		this.#assertSessionCredentialAvailable(provider, sessionId, options);
@@ -8945,7 +9016,7 @@ export class AuthStorage {
 				return undefined;
 			this.#recordSessionCredential(provider, sessionId, "api_key", selectedCredential.index);
 			const apiKey = await this.#resolveStoredApiKey(provider, selectedCredential.credential, options?.baseUrl);
-			if (apiKey) onCredentialRowResolved?.(selectedCredential.id);
+			if (apiKey) recordResolved(selectedCredential.id);
 			return apiKey;
 		}
 
@@ -8955,7 +9026,7 @@ export class AuthStorage {
 			oauthAttempted = true;
 			if (oauthResolved) {
 				this.#captureOAuthResolution(provider, oauthResolved);
-				onCredentialRowResolved?.(oauthResolved.credentialRowId);
+				recordResolved(oauthResolved.credentialRowId);
 				return oauthResolved.apiKey;
 			}
 		}
@@ -8969,7 +9040,7 @@ export class AuthStorage {
 				const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, options?.baseUrl);
 				if (resolved) {
 					this.#recordSessionCredential(provider, sessionId, "api_key", apiKeySelection.index);
-					onCredentialRowResolved?.(apiKeySelection.id);
+					recordResolved(apiKeySelection.id);
 					return resolved;
 				}
 			}
@@ -8979,7 +9050,7 @@ export class AuthStorage {
 			const oauthResolved = await this.#resolveOAuthSelection(provider, sessionId, options);
 			if (oauthResolved) {
 				this.#captureOAuthResolution(provider, oauthResolved);
-				onCredentialRowResolved?.(oauthResolved.credentialRowId);
+				recordResolved(oauthResolved.credentialRowId);
 				return oauthResolved.apiKey;
 			}
 		}
@@ -8992,7 +9063,7 @@ export class AuthStorage {
 				const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, options?.baseUrl);
 				if (resolved) {
 					this.#recordSessionCredential(provider, sessionId, "api_key", apiKeySelection.index);
-					onCredentialRowResolved?.(apiKeySelection.id);
+					recordResolved(apiKeySelection.id);
 					return resolved;
 				}
 			}
@@ -9005,8 +9076,16 @@ export class AuthStorage {
 		if (sessionId) this.#sessionLastCredential.get(provider)?.delete(sessionId);
 		if (this.#persistedCredentialsRequired) return undefined;
 		const envKey = getEnvApiKey(provider);
-		if (envKey) return envKey;
-		return this.#resolveFallback(provider, options?.owner) ?? undefined;
+		if (envKey) {
+			recordResolution(undefined);
+			return envKey;
+		}
+		const fallback = this.#resolveFallback(provider, options?.owner);
+		if (fallback) {
+			recordResolution(undefined);
+			return fallback;
+		}
+		return undefined;
 	}
 
 	/** Fail closed when this scope's hard pin was marked unavailable and no explicit selector replaces it. */
