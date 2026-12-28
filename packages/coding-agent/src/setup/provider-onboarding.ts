@@ -1746,7 +1746,12 @@ export function reloadAtCommit(
 				});
 			} finally {
 				// Disposal can settle the reload before rename or credential publication has finished.
-				void Promise.allSettled([written.promise, queued]).then(marker.settled);
+				const settled = Promise.allSettled([written.promise, queued]).then(marker.settled);
+				// A follow-up targeted probe must see a settled marker, not the queued writer.
+				if (queued) {
+					queued = queued.finally(() => settled);
+					void queued.catch(() => {});
+				}
 			}
 		},
 		release: () => written.resolve(),

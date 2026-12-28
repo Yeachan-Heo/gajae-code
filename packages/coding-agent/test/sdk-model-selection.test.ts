@@ -4744,6 +4744,53 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(providerReloadPending(modelsPath)).toBe(true);
 		});
 
+		test.each([
+			"complete",
+			"foreign scope",
+			"replaced",
+			"other incomplete",
+		])("targeted setup publication only completes the same pending generation (%s)", async mode => {
+			const provider = "fixture-commit";
+			await seedProviders(
+				mode === "other incomplete"
+					? { [provider]: OLD, "fixture-second": "another.example.test" }
+					: { [provider]: OLD },
+			);
+			using _hosts = recordHosts(() => ["fallback-model"]);
+			const modelsPath = path.join(tempDir, "models.yml");
+			const staged = path.join(tempDir, "staged.yml");
+			await Bun.write(staged, (await Bun.file(modelsPath).text()).replace(OLD, NEW));
+			const commit = reloadAtCommit(modelRegistry, commitScope);
+			commit.hold(staged);
+			fs.renameSync(staged, modelsPath);
+			commit.release();
+			await commit.reload();
+			expect(providerReloadPending(modelsPath)).toBe(true);
+			if (mode === "replaced") {
+				await Bun.write(staged, await Bun.file(modelsPath).text());
+				const replacement = markProviderReloadPending(staged);
+				fs.renameSync(staged, modelsPath);
+				replacement.settled();
+			}
+			await modelRegistry.refreshProvider(provider, "online", mode === "foreign scope" ? "foreign" : commitScope);
+			expect(modelRegistry.find(provider, "fallback-model")).toBeDefined();
+			expect(providerReloadPending(modelsPath)).toBe(mode !== "complete");
+			if (mode !== "complete") return;
+			await modelRegistry.dispose();
+			modelRegistry = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
+			const { session } = await createAgentSession(
+				commitSessionOptions(
+					commitSession(`${provider}/removed`),
+					Settings.isolated({ modelRoles: { default: `${provider}/fallback-model` } }),
+				),
+			);
+			try {
+				expect(session.model?.id).toBe("fallback-model");
+			} finally {
+				await session.dispose();
+			}
+		});
+
 		test("CLI recovery retires the offline commit marker once configured discovery completes", async () => {
 			const provider = "fixture-commit";
 			await seedProviders({ [provider]: OLD });

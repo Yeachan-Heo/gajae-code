@@ -112,7 +112,11 @@ import {
 	advertisedEndpointTypesRequireAnthropic,
 	fetchOpenAIModelsDiscovery,
 } from "./internal/openai-models-discovery";
-import { prepareProviderReloadRecovery, providerReloadPending } from "./internal/provider-commit";
+import {
+	pendingProviderGeneration,
+	prepareProviderReloadRecovery,
+	providerReloadPending,
+} from "./internal/provider-commit";
 import { isAuthenticated, isAuthenticatedOrKeyless, kNoAuth } from "./model-auth";
 import { type ConfiguredModelBindings, ModelBindingsApplier } from "./model-bindings-applier";
 import { ModelDiscoveryManager, type ProviderDiscoveryState } from "./model-discovery-manager";
@@ -2639,6 +2643,8 @@ type ProviderRefreshFence = (
 	refreshOAuth?: boolean;
 	recoveryProviders?: ReadonlySet<string>;
 	sessionOnlyRecovery?: boolean;
+	/** Only the setup commit records which configured listings still need an online probe. */
+	incompleteListings?: Set<string>;
 };
 /** A queued commit reload; `settled` never rejects, a failure is recorded instead. */
 type SavedModelCommit = {
@@ -3106,6 +3112,7 @@ export class ModelRegistry {
 	// The latest commit reload (`refresh("offline", scope, after)`). Restore acquisition waits for it.
 	#savedModelCommit: SavedModelCommit | undefined;
 	#savedModelCommitGeneration = 0;
+	#pendingSetupListing?: { provider: string; scope: string | undefined; generation: string; refresh: number };
 	#commitReloadWaitTimeoutMs: number;
 	// Active provider requests hold catalog commits until their dispatch settles.
 	#modelDispatchLeases = new Set<PromiseWithResolvers<void>>();
@@ -4218,7 +4225,10 @@ export class ModelRegistry {
 				return;
 			}
 			if (commitGate && signal?.aborted) throw new Error(COMMIT_RELOAD_CANCELLED_MESSAGE);
+			this.#pendingSetupListing = undefined;
 			const configPath = this.getModelsConfigPath();
+			const setupGeneration =
+				commitGate && onCommitPublished && configPath ? pendingProviderGeneration(configPath) : undefined;
 			const recover =
 				strategy !== "offline" && !this.#stagedReloadCandidate && configPath && providerReloadPending(configPath)
 					? await prepareProviderReloadRecovery(configPath)
@@ -4232,6 +4242,7 @@ export class ModelRegistry {
 				generations: new Map(this.#providerRefreshGenerations),
 				refreshOAuth,
 				recoveryProviders,
+				incompleteListings: setupGeneration ? new Set() : undefined,
 			};
 			this.#suspendRebuild();
 			let discoveryComplete: boolean;
@@ -4258,7 +4269,18 @@ export class ModelRegistry {
 			// An offline commit reload can load the new configuration before configured discovery
 			// is complete; keep the restart guard until discovery can prove the committed generation,
 			// so a restarted reader still refuses an unrelated fallback.
-			if (commitGate && !this.#disposed && !configFailed && discoveryComplete) onCommitPublished?.();
+			if (commitGate && !this.#disposed && !configFailed && refreshGeneration === this.#catalogRefreshGeneration) {
+				if (discoveryComplete) onCommitPublished?.();
+				else if (setupGeneration && providerRefreshFence.incompleteListings?.size === 1) {
+					const [provider] = providerRefreshFence.incompleteListings;
+					this.#pendingSetupListing = {
+						provider,
+						scope: credentialSessionId,
+						generation: setupGeneration,
+						refresh: refreshGeneration,
+					};
+				}
+			}
 			if (
 				!this.#disposed &&
 				!configFailed &&
@@ -4565,6 +4587,19 @@ export class ModelRegistry {
 		const run = this.#enqueueCatalogMutation(async () => {
 			if (this.#disposed) return;
 			const refreshGeneration = this.#catalogRefreshGeneration;
+			const pending = this.#pendingSetupListing;
+			const file = this.getModelsConfigPath();
+			const finishSetup =
+				strategy === "online" &&
+				file &&
+				pending?.provider === providerId &&
+				pending.scope === credentialSessionId &&
+				pending.refresh === refreshGeneration &&
+				!this.#stagedReloadCandidate &&
+				pending.generation === pendingProviderGeneration(file)
+					? await prepareProviderReloadRecovery(file)
+					: undefined;
+			if (this.#disposed) return;
 			this.#suspendRebuild();
 			try {
 				// A provider refresh only updates discovery for this provider.
@@ -4579,7 +4614,7 @@ export class ModelRegistry {
 						this.#selectorCircuits.delete(selector);
 					}
 				}
-				await this.#refreshRuntimeDiscoveries(
+				const complete = await this.#refreshRuntimeDiscoveries(
 					strategy,
 					new Set([providerId]),
 					refreshGeneration,
@@ -4595,6 +4630,16 @@ export class ModelRegistry {
 					this.#providerRefreshGenerations.get(providerId) === providerRefreshGeneration
 				) {
 					this.#modelBindingsApplier.apply();
+					if (
+						complete &&
+						finishSetup &&
+						!this.#disposed &&
+						pending === this.#pendingSetupListing &&
+						file &&
+						pending?.generation === pendingProviderGeneration(file) &&
+						finishSetup(true)
+					)
+						this.#pendingSetupListing = undefined;
 				}
 			} finally {
 				this.#resumeRebuild();
@@ -6562,6 +6607,8 @@ export class ModelRegistry {
 		// A failed request can resolve normally with a stale or unavailable catalog.
 		// Such a result cannot establish that a saved model was withdrawn.
 		let discoveryComplete = builtInDiscovery.complete;
+		// A targeted configured probe cannot prove missing built-in credentials.
+		if (!builtInDiscovery.complete && providerRefresh) providerRefresh.incompleteListings = undefined;
 		const authoritativeConfiguredDiscoveryProviders = new Set<string>();
 		for (const provider of selectedDiscoverableProviders) {
 			const evidence = configuredDiscoveryEvidence.get(provider.provider);
@@ -6570,7 +6617,10 @@ export class ModelRegistry {
 			// Optional local runtime probes do not belong to the models.yml publication.
 			const configured = this.#configuredProviderIds.has(provider.provider);
 			if (!discovery?.current) {
-				if (configured) discoveryComplete = false;
+				if (configured) {
+					discoveryComplete = false;
+					providerRefresh?.incompleteListings?.add(provider.provider);
+				}
 				if (discovery?.invalidatesPublishedState) this.#discoveryManager.invalidate(provider.provider);
 				continue;
 			}
@@ -6603,7 +6653,10 @@ export class ModelRegistry {
 				!providerRefresh.recoveryProviders.has("*");
 			if (configured && !authoritativeState && !verifiedOfflineCacheReuse) {
 				if (unsupportedStaticProbe && providerRefresh) providerRefresh.sessionOnlyRecovery = true;
-				else discoveryComplete = false;
+				else {
+					discoveryComplete = false;
+					providerRefresh?.incompleteListings?.add(provider.provider);
+				}
 			}
 			const replacesOfflineCatalog = usesStrictCatalogFormat(effectiveProvider) && verifiedOfflineCacheReuse;
 			const appliesOfflineWithdrawals =

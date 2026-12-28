@@ -47,6 +47,17 @@ export function providerReloadPending(file: string | undefined): boolean {
 	}
 }
 
+/** Bind the queued offline publication to the config and marker seen before discovery. */
+export function pendingProviderGeneration(file: string): string | undefined {
+	const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+	if (!stat?.isFile()) return undefined;
+	const marker = pendingPath(file, stat);
+	const evidence = fs.lstatSync(marker, { bigint: true, throwIfNoEntry: false });
+	return evidence?.isDirectory()
+		? `${marker}:${stat.ctimeNs}:${evidence.dev}:${evidence.ino}:${evidence.ctimeNs}`
+		: undefined;
+}
+
 /** Take a non-waiting turn under the writer's lock before reading an interrupted generation.
  * Never hold the config lock across catalog discovery. Recheck both objects at publication. */
 export async function prepareProviderReloadRecovery(

@@ -635,7 +635,10 @@ Provider setup creates an empty private `.gjc-provider-reload-*` directory besid
 the staged configuration before rename. Its name identifies the file, not the
 credential. A new registry that sees that pending generation cannot silently
 substitute an unrelated default for a missing saved model. A completed reload
-removes its own marker. CLI resume without an explicit credential selector attempts one
+removes its own marker. If the offline setup reload lacks only the configured listing
+for the provider being added, its successful online setup probe can finish publication
+for the same registry, credential scope and file generation. A targeted probe cannot
+clear another provider's incomplete listing. CLI resume without an explicit credential selector attempts one
 `online-if-uncached` reload before saved-model selection if setup was interrupted.
 Failed discovery for an enabled, configured provider keeps the marker in place.
 If an unrelated static gateway does not implement the optional models endpoint,
