@@ -9,7 +9,7 @@
 
 import { type Component, Container, Loader, Spacer, Text, type TUI } from "@gajae-code/tui";
 import { getSymbolTheme, theme } from "../../modes/theme/theme";
-import { formatTruncationMetaNotice, type TruncationMeta } from "../../tools/output-meta";
+import { formatTruncationFooter, type TruncationMeta } from "../../tools/output-meta";
 import { DynamicBorder } from "./dynamic-border";
 import { truncateToVisualLines } from "./visual-truncate";
 
@@ -86,9 +86,8 @@ export function buildStatusFooter(opts: {
 			theme.fg("error", opts.signal ? `(${opts.signal}, exit ${opts.exitCode})` : `(exit ${opts.exitCode})`),
 		);
 	}
-	if (opts.truncation) {
-		parts.push(theme.fg("warning", formatTruncationMetaNotice(opts.truncation)));
-	}
+	const notice = opts.truncation && formatTruncationFooter(opts.truncation);
+	if (notice) parts.push(theme.fg("warning", notice));
 
 	if (parts.length === 0) return undefined;
 	return new Text(`\n${parts.join("\n")}`, 1, 0);

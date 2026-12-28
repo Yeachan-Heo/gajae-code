@@ -7,6 +7,7 @@ import {
 	formatHeadTruncationNotice,
 	formatMiddleElisionMarker,
 	formatTailTruncationNotice,
+	MAX_PENDING_ARTIFACT_OPERATIONS,
 	OutputSink,
 	TailBuffer,
 	truncateContent,
@@ -715,6 +716,96 @@ describe("OutputSink", () => {
 		expect(summary.artifactId).toBeUndefined();
 		expect(summary.artifactFailureDiagnostic).toBe("failed: managed store offline");
 	});
+
+	test("does not adopt an overdue publication even if its microtask beats the timer", async () => {
+		const clock = vi.spyOn(performance, "now");
+		try {
+			clock.mockReturnValue(100);
+			const sink = new OutputSink({
+				spillThreshold: 4,
+				artifactPublisher: async () => {
+					clock.mockReturnValue(1101);
+					return { status: "published", artifactId: "late" };
+				},
+			});
+			sink.push("HEAD-TAIL");
+			const output = await sink.dump();
+			expect(output.artifactId).toBeUndefined();
+			expect(output.artifactFailureDiagnostic).toContain("timed out");
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
+	test("slow terminal publisher rejection is bounded and repeated dump publishes nothing", async () => {
+		const deferred = Promise.withResolvers<{ status: "published"; artifactId: string }>();
+		let publishes = 0;
+		let settled = false;
+		const settleWithRejection = (error: Error) => {
+			if (settled) return;
+			settled = true;
+			deferred.reject(error);
+		};
+		const remaining = Array.from(
+			{ length: MAX_PENDING_ARTIFACT_OPERATIONS - 1 },
+			() =>
+				new OutputSink({
+					spillThreshold: 4,
+					artifactPublisher: () => deferred.promise,
+				}),
+		);
+		for (const sink of remaining) sink.push("HEAD-TAIL");
+		try {
+			const sink = new OutputSink({
+				spillThreshold: 4,
+				artifactPublisher: () => {
+					publishes++;
+					return deferred.promise;
+				},
+			});
+			sink.push("HEAD-TAIL");
+
+			const [first] = await Promise.all([sink.dump(), ...remaining.map(item => item.dump())]);
+			expect(publishes).toBe(1);
+			expect(first.artifactId).toBeUndefined();
+			expect(first.output).toBe("TAIL");
+			expect(first.artifactFailureDiagnostic).toBe("failed: terminal publication timed out after 1000ms");
+
+			const second = await sink.dump();
+			expect(publishes).toBe(1);
+			expect(second.artifactId).toBeUndefined();
+			expect(second.artifactFailureDiagnostic).toBe(first.artifactFailureDiagnostic);
+
+			let accepted = 0;
+			const attempt = () => {
+				const next = new OutputSink({
+					spillThreshold: 4,
+					artifactPublisher: async () => {
+						accepted++;
+						return { status: "published", artifactId: "42" };
+					},
+				});
+				next.push("HEAD-TAIL");
+				return next.dump();
+			};
+			expect((await attempt()).artifactFailureDiagnostic).toContain("pending artifact operation limit");
+			expect(accepted).toBe(0);
+			settleWithRejection(new Error("late publication rejected"));
+			await Bun.sleep(0);
+			expect((await attempt()).artifactId).toBe("42");
+			expect(accepted).toBe(1);
+
+			const third = await sink.dump();
+			expect(publishes).toBe(1);
+			expect(third.artifactId).toBeUndefined();
+			expect(third.artifactFailureDiagnostic).toBe(first.artifactFailureDiagnostic);
+		} finally {
+			if (!settled) {
+				settleWithRejection(new Error("late publication rejected after test"));
+				await Bun.sleep(0);
+			}
+		}
+	}, 5_000);
 
 	test("artifact late-open replay remains byte-correct after tail trimming", async () => {
 		const dir = await createTempDir();
