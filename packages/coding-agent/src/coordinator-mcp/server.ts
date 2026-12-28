@@ -42,6 +42,7 @@ import {
 } from "../sdk/session-activation";
 import { SessionListTraversalError, sessionListPageFromResponse, traverseSessionList } from "../sdk/session-list";
 import { sanitizeSdkStartupMessage } from "../sdk/startup-capability";
+import { MODEL_UNAVAILABLE_CODE, MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../setup/model-onboarding-guidance";
 import { canonicalJson } from "./canonical-json";
 import {
 	ackCodexWakeEvent,
@@ -1274,6 +1275,7 @@ const PUBLIC_ERROR_MESSAGES: Record<string, string> = {
 	unknown_operation: "Coordinator operation is unsupported.",
 	not_found: "Coordinator resource was not found.",
 	resource_gone: "Coordinator resource is no longer available.",
+	[MODEL_UNAVAILABLE_CODE]: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
 	unavailable: "Coordinator service is unavailable.",
 	timeout: "Coordinator request timed out.",
 	connection_closed: "Coordinator connection closed before completion.",

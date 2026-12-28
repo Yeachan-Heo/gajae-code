@@ -15,6 +15,10 @@ import {
 	formatNoCredentialOnboardingError,
 	formatNoModelOnboardingError,
 	formatNoModelsAvailableFallback,
+	isLocalModelRefusal,
+	MODEL_UNAVAILABLE_CODE,
+	MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+	ModelUnavailableError,
 } from "../src/setup/model-onboarding-guidance";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL } from "../src/slash-commands/builtin-registry";
 import type { SlashCommandRuntime } from "../src/slash-commands/types";
@@ -75,6 +79,29 @@ function createRuntime(outputs: string[], availableModels = [] as Model[]): Slas
 }
 
 describe("model onboarding guidance", () => {
+	it("omits both identifiers without losing local refusal evidence when either is unsafe", () => {
+		for (const control of [
+			"\x1b]52;c;data\x07",
+			"\x9b2J",
+			"\r\n",
+			"\x7f",
+			String.fromCharCode(0x2028),
+			String.fromCharCode(0x2029),
+			String.fromCharCode(0x202e),
+		]) {
+			for (const model of [
+				{ provider: `custom${control}`, id: "org/model" },
+				{ provider: "custom", id: `org/${control}model` },
+			]) {
+				const error = new ModelUnavailableError(model);
+				expect(error.name).toBe("ModelUnavailableError");
+				expect(error.code).toBe(MODEL_UNAVAILABLE_CODE);
+				expect(error.message).toBe(MODEL_UNAVAILABLE_RECOVERY_MESSAGE);
+				expect(isLocalModelRefusal(error)).toBe(true);
+			}
+		}
+	});
+
 	it("keeps all model setup fallbacks on the shared provider onboarding architecture", () => {
 		for (const text of [
 			formatModelOnboardingGuidance(),
