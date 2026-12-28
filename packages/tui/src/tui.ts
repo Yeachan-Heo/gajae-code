@@ -1459,8 +1459,9 @@ export class TUI extends Container {
 	#liveTailBaselineViewportTop = 0;
 	// First uncommitted row when a shrinking tool exposes native history.
 	#liveOverlapEnd = 0;
-	// A split can archive masked (empty) rows before the next body row.
-	#archivedMask: { row: number; prefix?: string; rows: number } | undefined;
+	// Masked (empty) rows can enter history at multiple body boundaries.
+	// Keep them in physical order so growth consumes the newest range first.
+	readonly #archivedMasks: { row: number; prefix?: string; rows: number }[] = [];
 	#livePreviewStart: number | undefined;
 	// Last painted preview frame, independent of the normalization cache.
 	#liveAdmissionRows: string[] = [];
@@ -2019,7 +2020,7 @@ export class TUI extends Container {
 		this.#latestHasLiveTail = false;
 		this.#liveTailBaselineViewportTop = 0;
 		this.#liveOverlapEnd = 0;
-		this.#archivedMask = undefined;
+		this.#archivedMasks.length = 0;
 		this.#livePreviewStart = undefined;
 		this.#liveAdmissionRows = [];
 		this.#partialLaneRow = undefined;
@@ -3765,7 +3766,7 @@ export class TUI extends Container {
 		this.#latestRaw = [];
 		this.#liveAdmissionRows = [];
 		this.#liveOverlapEnd = 0;
-		this.#archivedMask = undefined;
+		this.#archivedMasks.length = 0;
 		this.#layoutSpareRaw = null;
 		this.#layoutSpareRendered = null;
 		this.#layoutSpareValid = false;
@@ -5687,7 +5688,7 @@ export class TUI extends Container {
 		const start =
 			capacity > oldHeight &&
 			top === this.#manualTranscriptLineCount &&
-			!this.#archivedMask &&
+			!this.#archivedMasks.length &&
 			!this.#liveOverlapEnd &&
 			!this.#partialLaneRow
 				? Math.max(this.#latestBodyStart + this.#leadingToolRows, top - (capacity - oldHeight))
@@ -5754,7 +5755,7 @@ export class TUI extends Container {
 		this.#scrollbackResumeViewportTop = shared;
 		this.#liveTailBaselineViewportTop = shared;
 		this.#liveOverlapEnd = 0;
-		this.#archivedMask = undefined;
+		this.#archivedMasks.length = 0;
 		this.#partialLaneRow = undefined;
 	}
 
@@ -7195,7 +7196,7 @@ export class TUI extends Container {
 			// history. Count those in the old coordinates before mapping a fold
 			// or rebuild; never count leading padding or a transient preview.
 			const reviewingHistory = this.#manualViewportTop !== undefined || this.overlayStack.length > 0;
-			if (transcriptRebuildPending || transcriptIdentityReplaced) this.#archivedMask = undefined;
+			if (transcriptRebuildPending || transcriptIdentityReplaced) this.#archivedMasks.length = 0;
 			const overlap = Math.max(0, this.#liveOverlapEnd - prevViewportTop);
 			const oldBottom = prevViewportTop + frontierPreviousHeight - 1;
 			// psmux grows and clips at the bottom without moving history in either direction.
@@ -7222,14 +7223,16 @@ export class TUI extends Container {
 				if (hardwareCursorRow === oldBottom && !narrowerReflow) {
 					// The host pulls recent body rows, then any archived blanks,
 					// then older text. Only text moves the admission boundary.
-					const mask = this.#archivedMask;
 					let pulled = growth;
-					if (mask) {
+					while (pulled > 0 && this.#archivedMasks.length) {
+						const mask = this.#archivedMasks.at(-1)!;
 						const newer = Math.max(0, this.#nativeScrollbackViewportTop - mask.row);
-						const blanks = Math.min(mask.rows, Math.max(0, growth - newer));
+						if (pulled <= newer) break;
+						const blanks = Math.min(mask.rows, pulled - newer);
 						pulled -= blanks;
 						mask.rows -= blanks;
-						if (!mask.rows) this.#archivedMask = undefined;
+						if (mask.rows) break;
+						this.#archivedMasks.pop();
 					}
 					this.#nativeScrollbackViewportTop = Math.max(0, this.#nativeScrollbackViewportTop - pulled);
 				} else if (
@@ -7325,7 +7328,9 @@ export class TUI extends Container {
 				}
 			}
 			if (archivedBlanks > 0 && !this.#mayClipOnResize() && !this.#handoffHeight) {
-				this.#archivedMask = { row: maskBoundary, prefix: maskPrefix, rows: archivedBlanks };
+				const last = this.#archivedMasks.at(-1);
+				if (last?.row === maskBoundary && last.prefix === maskPrefix) last.rows += archivedBlanks;
+				else this.#archivedMasks.push({ row: maskBoundary, prefix: maskPrefix, rows: archivedBlanks });
 			}
 			if (
 				wasLiveTailActive &&
@@ -7850,14 +7855,15 @@ export class TUI extends Container {
 						oldStart + this.#latestBodyRows,
 					);
 				const remap = remapBoundary(oldBodyStart + count, fragment);
-				const mask = this.#archivedMask;
-				if (mask && mask.row >= oldBodyStart) {
+				for (let i = this.#archivedMasks.length - 1; i >= 0; i--) {
+					const mask = this.#archivedMasks[i];
+					if (mask.row < oldBodyStart) continue;
 					const moved =
 						mask.row === frontier && mask.prefix === fragment ? remap : remapBoundary(mask.row, mask.prefix);
 					if (moved.complete) {
 						mask.row = moved.row - leading;
 						mask.prefix = moved.prefix;
-					} else this.#archivedMask = undefined;
+					} else this.#archivedMasks.splice(i, 1);
 				}
 				if (remap.complete || remap.row > start) count = remap.row - start;
 				this.#partialLaneRow = remap.prefix ? { row: bodyStart + count, prefix: remap.prefix } : undefined;
@@ -8128,7 +8134,7 @@ export class TUI extends Container {
 						? this.#viewportTopRow
 						: Math.max(this.#nativeScrollbackViewportTop, this.#viewportTopRow);
 					if (clear && (forceScrollbackClear || !shouldPreserveScrollbackOnFullClear)) {
-						this.#archivedMask = undefined;
+						this.#archivedMasks.length = 0;
 						this.#scrollbackResumeViewportTop = undefined;
 					}
 					this.#previousLines = newLines;
