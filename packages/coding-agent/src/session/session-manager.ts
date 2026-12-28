@@ -1290,6 +1290,8 @@ export interface ColdEntryIndex {
 export interface SessionMemorySidecarRuntime {
 	/** Transcript v5 remains authoritative; sidecars are disposable/rebuildable. */
 	enabled: boolean;
+	/** A short managed append leaves the complete entry resident, outside the durable prefix. */
+	pendingRepair?: { entryId: string; predecessor: ManagedFileIdentity | undefined };
 	/** Set when duplicate record IDs were detected; session stays eager. */
 	sidecarIneligible: boolean;
 	base: BaseAnchor;
@@ -18499,10 +18501,37 @@ export class SessionManager {
 				? (() => {
 						const snapshot = this.#managedTranscriptStore().readExpected(path.basename(this.#sessionFile!));
 						if (!snapshot) throw new Error("cold_transcript_unavailable");
+						if (runtime.pendingRepair) {
+							const expected = this.#managedPersistExpectedIdentity;
+							const { predecessor } = runtime.pendingRepair;
+							if (
+								!expected ||
+								!sameManagedTranscript(snapshot.identity, expected) ||
+								!predecessor?.sha256 ||
+								predecessor.size > snapshot.bytes.length ||
+								crypto
+									.createHash("sha256")
+									.update(snapshot.bytes.subarray(0, predecessor.size))
+									.digest("hex") !== predecessor.sha256
+							)
+								throw new ManagedAppendIdentityMismatchError(path.basename(this.#sessionFile!));
+							// Replay the attempted line from memory, even if all its bytes reached disk.
+							return snapshot.bytes.toString("utf8", 0, predecessor.size);
+						}
 						return Buffer.from(snapshot.bytes).toString("utf8");
 					})()
 				: this.#storage.readTextSync(this.#sessionFile);
 		const entries = parseSessionEntries(transcriptText);
+		if (runtime.pendingRepair) {
+			const { entryId } = runtime.pendingRepair;
+			const start = this.#fileEntries.findIndex(entry => entry.type !== "session" && entry.id === entryId);
+			if (start < 0) throw new Error("cold_repair_entry_unavailable");
+			const pending = materializeResidentEntriesForPersistenceSync(
+				this.#fileEntries.slice(start),
+				this.#residentBlobStores(),
+			);
+			for (const entry of pending) entries.push(entry);
+		}
 		const header = entries[0];
 		if (header?.type !== "session" || !isCurrentSessionHeaderVersion(header)) {
 			throw new Error("cold_transcript_header_invalid");
@@ -18543,7 +18572,7 @@ export class SessionManager {
 		const leafId = this.#leafId;
 		if (this.#sessionFile && this.#storage.statSync(this.#sessionFile).size > eagerHydrationMaxBytes())
 			throw new Error("cold_sidecar_rebuild_required_for_bounded_transcript");
-		if (!this.#validateColdBase(runtime.base) || !this.#coldTailMatchesDisk()) {
+		if (runtime.pendingRepair || !this.#validateColdBase(runtime.base) || !this.#coldTailMatchesDisk()) {
 			this.#hydrateAuthoritativeTranscriptSync(runtime);
 			return;
 		}
@@ -19745,13 +19774,15 @@ export class SessionManager {
 		const publicationSettled = this.#publicationSettled();
 		const persistsToExistingFile =
 			publicationSettled && this.persist && sessionFile !== undefined && this.#storage.existsSync(sessionFile);
+		const cold = this.#coldSidecarActive();
+		if (persistsToExistingFile && cold && this.#managedSelectionAppendNeedsRepair())
+			throw new Error("Managed model selection requires transcript repair");
 		const managedAppendExpectation =
-			persistsToExistingFile && this.#coldSidecarActive() && this.destination.kind === "managed"
+			persistsToExistingFile && cold && this.destination.kind === "managed"
 				? this.#managedTranscriptStore(sessionFile).captureBoundedAppendExpectation(path.basename(sessionFile))
 				: undefined;
 		const preservedExplicit =
 			options?.preserveGlobalProfile === true && this.destination.kind !== "managed" && this.persist;
-		const cold = this.#coldSidecarActive();
 		// Plain rename can clobber a peer append. Use conditional replacement except on
 		// Windows, where replacement would temporarily detach the canonical name.
 		const requireAppend =
@@ -19997,9 +20028,17 @@ export class SessionManager {
 		};
 	}
 
+	#managedSelectionAppendNeedsRepair(): boolean {
+		return (
+			this.destination.kind === "managed" &&
+			(Boolean(this.#needsFullRewriteOnNextPersist) || this.hasUncertainTranscriptWrite())
+		);
+	}
+
 	promoteDefaultModelSelection(stage: DefaultModelSelectionStage): DefaultModelSelectionPromotion {
 		this.#assertColdRecoveryHydrationAllowed();
 		if (
+			(stage.boundedCold && this.#managedSelectionAppendNeedsRepair()) ||
 			// A task queued during asynchronous staging may already be preparing old bytes.
 			((stage.boundedCold || stage.explicitAppendExpectation || stage.preservedExact) &&
 				stage.persistenceBarrier &&
@@ -23328,6 +23367,7 @@ export class SessionManager {
 			label: this.#labelRevision,
 		};
 		const priorPersistenceError = this.#persistError;
+		const predecessor = this.#managedPersistExpectedIdentity;
 		const previousHasResidentSentinel = this.#hasResidentSentinel;
 		this.#fileEntries.push(residentEntry);
 		this.#byId.set(residentEntry.id, residentEntry);
@@ -23351,6 +23391,8 @@ export class SessionManager {
 			this._persist(residentEntry);
 		} catch (error) {
 			if (!priorPersistenceError && error instanceof ManagedCommittedMutationError) {
+				if (activeRuntime?.enabled && this.destination.kind === "managed" && diskFullAppendIdentity(error))
+					activeRuntime.pendingRepair ??= { entryId: residentEntry.id, predecessor };
 				if (sidecarAppendCharge > 0) activeRuntime?.accountant.release(sidecarAppendCharge);
 				if (sidecarTailCharge > 0) activeRuntime?.tailCache.release(sidecarTailCharge);
 				this.#needsFullRewriteOnNextPersist = !(error instanceof PublishedIdentityConflict);

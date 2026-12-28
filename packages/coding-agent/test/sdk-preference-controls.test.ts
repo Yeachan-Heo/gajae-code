@@ -2541,6 +2541,59 @@ describe("SDK preference controls", () => {
 		}
 	});
 
+	it("refuses a cold managed selection until strict close repairs a torn message", async () => {
+		if (process.platform === "win32") return;
+		const f = await fixture(true, true, undefined, undefined, true);
+		await f.controls.writeModelDefaults({
+			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+		});
+		await activateCold(f);
+		const owner = f.session.sessionManager;
+		const file = owner.getSessionFile()!;
+		const before = await Bun.file(file).text();
+		const prototype = ManagedSessionDescendantStore.prototype;
+		const append = prototype.appendExpectedIdentitySync;
+		using _shortWrite = vi.spyOn(prototype, "appendExpectedIdentitySync").mockImplementationOnce(function (
+			this: ManagedSessionDescendantStore,
+			...args
+		) {
+			const [relativePath, bytes, expected, purpose] = args;
+			append.call(this, relativePath, bytes.subarray(0, 8), expected, purpose);
+			throw new ManagedCommittedMutationError(
+				"append",
+				new ManagedAppendNoSpaceError(managedIdentityFromStore(this, relativePath)),
+			);
+		});
+		const content = "recover this torn message";
+		expect((await owner.appendMessageDurably({ role: "user", content, timestamp: 4 })).kind).toBe("unknown");
+		expect(owner.getLatchedPersistenceFailure()).toBeUndefined();
+		expect(owner.hasUncertainTranscriptWrite()).toBe(true);
+		const torn = await Bun.file(file).text();
+		expect(torn.startsWith(before)).toBe(true);
+		expect(torn.length - before.length).toBe(8);
+		await expect(
+			f.controls.selectModel({
+				provider: "fixture",
+				modelId: "nested/second",
+				scope: "session",
+				preserveGlobalProfile: true,
+			}),
+		).rejects.toMatchObject({ code: "preference_failed" });
+		expect(f.session.model).toBe(first);
+		expect(await Bun.file(file).text()).toBe(torn);
+		expect(owner.hasUncertainTranscriptWrite()).toBe(true);
+		expect(await owner.closeStrict()).toEqual({ kind: "closed" });
+		expect(owner.hasUncertainTranscriptWrite()).toBe(false);
+		const repaired = await Bun.file(file).text();
+		const records = repaired
+			.trimEnd()
+			.split("\n")
+			.map(line => JSON.parse(line));
+		expect(records.filter(entry => entry.message?.content === content)).toHaveLength(1);
+		expect(repaired).toContain("cold-old");
+		expect(repaired).not.toContain("fixture/nested/second");
+	});
+
 	it("keeps a cold managed preserved selection and the following message after direct reopen", async () => {
 		if (process.platform === "win32") return;
 		const f = await fixture(true, true, undefined, undefined, true);
