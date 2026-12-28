@@ -81,6 +81,7 @@ describe("first transcript paint", () => {
 		"anchored",
 		"shrink",
 		"repeated shrink",
+		"grow then shrink",
 	])("recovers messages around a failed first render (%s)", async mode => {
 		const anchored = mode !== "regular";
 		const term = new VirtualTerminal(40, 6, { isProcessTerminal: true });
@@ -121,7 +122,8 @@ describe("first transcript paint", () => {
 			expect(term.getScrollBuffer().slice(0, -term.rows).join("")).not.toContain("render error");
 			expect(term.getViewport().map(line => line.trimEnd())).toEqual([...sibling.slice(-4), ...footer]);
 			if (mode.endsWith("shrink")) {
-				for (const height of mode === "shrink" ? [4] : [5, 4]) {
+				const heights = mode === "shrink" ? [4] : mode === "grow then shrink" ? [10, 4] : [5, 4];
+				for (const height of heights) {
 					term.resize(40, height);
 					await term.waitForRender();
 					expect(term.getViewport().map(line => line.trimEnd())).toEqual([

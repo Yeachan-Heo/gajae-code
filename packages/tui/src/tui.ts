@@ -2488,6 +2488,20 @@ export class TUI extends Container {
 			const frontier = this.#nativeScrollbackViewportTop;
 			const settledEnd = this.#latestHasLiveTail ? (this.#livePreviewStart ?? frontier) : liveTranscriptLineCount;
 			const end = Math.min(liveViewportTop, settledEnd);
+			// A clipping host keeps committed rows archived on height growth.
+			// Leave any overlap above the transcript rather than duplicating
+			// those rows or introducing a gap under the last card.
+			if (
+				!this.#inspectionSource &&
+				!this.#latestHasLiveTail &&
+				this.#viewportOutputSource &&
+				this.#bottomPinnedComponent &&
+				frontier > liveViewportTop &&
+				frontier < liveTranscriptLineCount
+			) {
+				this.#liveOverlapEnd = frontier;
+				this.#scrollbackResumeViewportTop = frontier;
+			}
 			if (
 				end > frontier &&
 				!this.#inspectionSource &&
@@ -2527,6 +2541,7 @@ export class TUI extends Container {
 				// repaint just committed its result; do not resume a stale preview
 				// if another foreground handoff follows immediately.
 				if (this.#liveTailActive && !this.#latestHasLiveTail) {
+					this.#liveResizeSeen = true;
 					this.#liveTailActive = false;
 					this.#foldedHistory = undefined;
 				}
@@ -3564,8 +3579,13 @@ export class TUI extends Container {
 		}
 		const displayedFrameLines = this.#previousLines.length || this.#latestRenderedLines.length;
 		const anchoredHandoffLines = this.#previousLines.length ? this.#previousLines : this.#latestRenderedLines;
+		// A clipping host, or a screen already repainted in independent rows,
+		// has no reliable soft-wrap chain. Use the live resize path for those
+		// frames instead of predicting where the host will reflow each row.
 		const anchoredHandoff =
 			temporary &&
+			!this.#mayClipOnResize() &&
+			(!this.#liveResizeSeen || this.#manualViewportTop !== undefined) &&
 			this.#viewportAnchorComponent !== null &&
 			this.#bottomPinnedComponent !== null &&
 			this.#viewportOutputSource !== null &&
@@ -3575,9 +3595,6 @@ export class TUI extends Container {
 			anchoredHandoffLines.length >= Math.max(1, this.terminal.rows);
 		const retainedAnchoredHandoff =
 			this.#manualViewportTop === undefined &&
-			!this.#mayClipOnResize() &&
-			!this.#liveResizeSeen &&
-			anchoredHandoffLines.length >= Math.max(1, this.terminal.rows) &&
 			Math.max(this.#nativeScrollbackViewportTop, this.#scrollbackResumeViewportTop ?? 0) ===
 				anchoredHandoffLines.length - Math.max(1, this.terminal.rows);
 		const anchoredHandoffState = anchoredHandoff
@@ -3608,7 +3625,11 @@ export class TUI extends Container {
 			// handoff because its displayed slice is not the live frame viewport.
 			const bottomRow = Math.max(1, this.terminal.rows);
 			const clearViewport = !anchoredHandoffState?.retained;
-			const topParkedClear = clearViewport && this.#manualViewportTop === undefined;
+			// Only the first manual handoff may pull history into the screen.
+			// Park subsequent cleared pages at the top so we don't archive
+			// blank rows or restore the same pulled prefix twice.
+			const topParkedClear =
+				clearViewport && (this.#manualViewportTop === undefined || this.#manualAnchoredResume !== undefined);
 			this.#writeTerminal(
 				topParkedClear
 					? "\x1b[H\x1b[0J"
@@ -5906,6 +5927,15 @@ export class TUI extends Container {
 		const revealStart = this.#manualAnchoredPulledStart(pending, liveLines, mapping.start);
 		const restoreEnd = Math.min(mapping.start, viewportTop);
 		const prefixRestore = restoreEnd > revealStart ? liveLines.slice(revealStart, restoreEnd) : [];
+		// Widening can put the first pulled cell in the middle of a row.
+		// Its prefix is still archived at the previous width.
+		if (prefixRestore.length && pending.pulledPrefixTokens !== undefined) {
+			const skipped = pending.pulledPrefixTokens - this.#anchoredHandoffTokenOffsetForRow(liveLines, revealStart);
+			const line = prefixRestore[0];
+			const plain = Bun.stripANSI(line);
+			const end = this.#anchoredHandoffPlainIndexAt(plain, skipped);
+			if (end) prefixRestore[0] = this.#anchoredHandoffStyledSuffix(line, plain, end);
+		}
 		const admitted = [...prefixRestore, ...tail.slice(0, tailHeadCount)];
 		if (admitted.length === 0) {
 			this.#scrollbackResumeViewportTop = undefined;
@@ -6102,7 +6132,7 @@ export class TUI extends Container {
 			// height of the latest handoff, because a subsequent shrink does not put
 			// those rows back.
 			const pending = this.#manualAnchoredResume ?? handoff;
-			const pulled = this.#mayClipOnResize() ? 0 : Math.max(0, height - handoff.height);
+			const pulled = this.#manualAnchoredResume ? 0 : Math.max(0, height - handoff.height);
 			if (pulled > 0) {
 				let frontierMapping = this.#findAnchoredHandoffResumeStart(
 					pending.frameLines.slice(0, pending.frontier),
@@ -6319,7 +6349,11 @@ export class TUI extends Container {
 					: undefined;
 			this.#refreshPaintedLiveViewportObservation(height);
 		});
-		if (writeSucceeded) this.#anchoredHandoff = undefined;
+		if (writeSucceeded) {
+			this.#anchoredHandoff = undefined;
+			// Replaying changed output broke the old soft-wrap chain.
+			if (!frameUnchanged) this.#liveResizeSeen = true;
+		}
 		return "done";
 	}
 

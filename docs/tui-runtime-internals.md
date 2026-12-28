@@ -214,7 +214,7 @@ Escape exits inactive mode by clearing editor text and restoring border color; w
 `InputController.handleCtrlZ()`:
 
 1. Registers one-shot `SIGCONT` handler to restart TUI and force render.
-2. Suspends the TUI without tearing down its history. A full anchored conversation releases the pinned bottom row without scrolling. For a settled conversation the TUI retains the last physical frame and its history boundary even during inline paging. It keeps cursor pages joined and parks the cursor at the top to prevent a height reduction from archiving a copy of an old page. On return, it remaps the previous width and consumes any height growth only once, including when several chunks of new output need admission. The TUI can reconcile the observed size change, not intermediate sizes or independent writes to the primary buffer by another program.
+2. Suspends the TUI without tearing down its history. A full anchored conversation releases the terminal without scrolling. For a settled conversation the TUI saves the last frame and its history boundary, then maps that boundary into the resized transcript on resume. An inline page is temporary, not another range of committed history. If a tool is pending while reading, preserve the prior width and committed prefix until follow, even when the tool settles during handoff. After growth, rows already in history may leave space **above** the live tail rather than being printed twice; no spacer is inserted below a tool. The TUI can reconcile the observed size change, not intermediate sizes or independent writes to the primary buffer by another program.
 3. Sends `SIGTSTP` to process group.
 
 ### Background mode (`/background` or `/bg`)
