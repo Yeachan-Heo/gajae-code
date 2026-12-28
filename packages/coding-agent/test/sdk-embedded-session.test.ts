@@ -1682,6 +1682,11 @@ for (const inferProvider of [false, true]) {
 			slashCommands: [],
 		});
 		try {
+			if (inferProvider) {
+				// A pinned concrete model needs no role catalog until that role is used.
+				expect(discovery.mock.calls).toEqual([["google", "offline", scope]]);
+				await embedded.session.cycleRoleModels(["smol", "default"]);
+			}
 			expect(discovery).toHaveBeenCalledWith("google", "online-if-uncached", scope);
 			expect(rows).toEqual([pinned.id]);
 			expect(preflight.length).toBeGreaterThan(0);
@@ -2072,5 +2077,57 @@ test("a factory-opened missing transcript can later switch to another valid boun
 		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = previousEager;
 		await embedded.releaseResources();
 		await manager.close();
+	}
+});
+
+test("releaseResources joins an in-flight model refresh before releasing scoped settings", async () => {
+	const { agentDir, cwd } = await workspace();
+	const { manager } = stubManager({ cwd });
+	const order: string[] = [];
+	const entered = Promise.withResolvers<void>();
+	const finish = Promise.withResolvers<void>();
+	const stub = stubResult({ manager });
+	stub.result.session.modelRegistry.refresh = async strategy => {
+		order.push(`refresh-started:${strategy}`);
+		entered.resolve();
+		await finish.promise;
+		order.push("refresh-finished");
+	};
+	const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
+		const settings = options.settings;
+		if (!settings) throw new Error("Missing scoped settings");
+		const close = settings.close.bind(settings);
+		settings.close = async () => {
+			order.push("settings-closed");
+			await close();
+		};
+		return stub.result;
+	};
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		storage: { manager },
+		slashCommands: [],
+		createSession,
+	});
+	try {
+		const refresh = embedded.refreshModels("online");
+		await entered.promise;
+		const released = embedded.releaseResources();
+		let releasedSettled = false;
+		void released.then(() => {
+			releasedSettled = true;
+		});
+		await Bun.sleep(20);
+		const settledWhileRefreshPending = releasedSettled;
+		expect(settledWhileRefreshPending).toBe(false);
+		await expect(embedded.refreshModels("offline")).rejects.toThrow("Session changed while refreshing models");
+		finish.resolve();
+		await expect(refresh).rejects.toThrow("Session changed while refreshing models");
+		await released;
+		expect(order).toEqual(["refresh-started:online", "refresh-finished", "settings-closed"]);
+	} finally {
+		finish.resolve();
+		await embedded.releaseResources().catch(() => {});
 	}
 });

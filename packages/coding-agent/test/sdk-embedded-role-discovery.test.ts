@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -12,6 +12,7 @@ import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { hookFetch, TempDir } from "@gajae-code/utils";
 import { YAML } from "bun";
+import { ModelRegistry } from "../src/config/model-registry";
 import { createEmbeddedAgentSession } from "../src/sdk";
 
 function rateLimited(model: Model) {
@@ -194,3 +195,159 @@ for (const scenario of [
 		}
 	});
 }
+
+test("an API-key pinned startup keeps cold same-provider role discovery", async () => {
+	using root = TempDir.createSync("@gjc-embedded-pinned-role-2-");
+	const cwd = path.join(root.path(), "project");
+	const agentDir = path.join(root.path(), "agent");
+	await Promise.all([fs.mkdir(cwd), fs.mkdir(agentDir)]);
+	await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+	await Bun.write(
+		path.join(cwd, ".gjc", "settings.json"),
+		JSON.stringify({ modelRoles: { default: "google/gemini-1.5-flash", smol: "google/cold-model" } }),
+	);
+	const authStorage = await AuthStorage.create(path.join(root.path(), "auth.db"));
+	await authStorage.set("google", [
+		{ type: "api_key", key: "fixture-google-key", origin: "https://generativelanguage.googleapis.com" },
+	]);
+	const row = authStorage.listCredentialInventory("google")[0];
+	if (!row) throw new Error("Expected stored api_key row");
+	const discoveryCalls: Array<[string, string, string | undefined]> = [];
+	const originalRefreshProvider = ModelRegistry.prototype.refreshProvider;
+	const discovery = vi.spyOn(ModelRegistry.prototype, "refreshProvider").mockImplementation(async function (
+		this: ModelRegistry,
+		provider: string,
+		strategy = "online-if-uncached",
+		id?: string,
+	) {
+		if (strategy === "offline") {
+			return originalRefreshProvider.call(this, provider, strategy, id);
+		}
+		discoveryCalls.push([provider, strategy, id]);
+		this.registerProvider(provider, {
+			baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+			api: "google-generative-ai",
+			// An apiKey here would override the pinned stored key.
+			oauth: {
+				name: "Fixture OAuth",
+				login: async () => {
+					throw new Error("Unexpected fixture login");
+				},
+				refreshToken: async credentials => credentials,
+				getApiKey: credentials => credentials.access,
+			},
+			models: ["gemini-1.5-flash", "cold-model"].map(id => ({
+				id,
+				name: id,
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 8192,
+			})),
+		});
+	});
+	try {
+		const embedded = await createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			storage: { persist: false },
+			authStorage,
+			modelPattern: "google/gemini-1.5-flash",
+			credentialSelector: {
+				provider: "google",
+				selector: { kind: "id", value: String(row.id) },
+				raw: `google/id:${row.id}`,
+			},
+			systemPrompt: ["Trusted prompt"],
+			trustedPromptOnly: true,
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableLsp: false,
+			slashCommands: [],
+		});
+		try {
+			expect(embedded.session.model).toMatchObject({ provider: "google", id: "gemini-1.5-flash" });
+			expect(discoveryCalls).toEqual([]);
+			const result = await embedded.session.cycleRoleModels(["default", "smol"]);
+			expect(result?.role).toBe("smol");
+			expect(embedded.session.model).toMatchObject({ provider: "google", id: "cold-model" });
+			expect(discoveryCalls).toEqual([["google", "online-if-uncached", embedded.session.credentialSessionId]]);
+		} finally {
+			await embedded.session.dispose();
+			await embedded.releaseResources();
+		}
+	} finally {
+		discovery.mockRestore();
+		authStorage.close();
+	}
+});
+
+test("a concrete startup model does not eagerly refresh a pinned provider role", async () => {
+	using root = TempDir.createSync("@gjc-embedded-pinned-role-3-");
+	const cwd = path.join(root.path(), "project");
+	const agentDir = path.join(root.path(), "agent");
+	await Promise.all([fs.mkdir(cwd), fs.mkdir(agentDir)]);
+	await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+	await Bun.write(
+		path.join(cwd, ".gjc", "settings.json"),
+		JSON.stringify({ modelRoles: { smol: "google/cold-model" } }),
+	);
+	const authStorage = await AuthStorage.create(path.join(root.path(), "auth.db"));
+	await authStorage.set("google", [
+		{
+			type: "oauth",
+			access: "pinned-token",
+			refresh: "pinned-refresh",
+			expires: Date.now() + 3_600_000,
+			email: "pinned@example.test",
+		},
+	]);
+	const pinned = authStorage.listCredentialInventory("google")[0];
+	if (!pinned) throw new Error("Expected stored oauth row");
+	const google = getBundledModel("google", "gemini-1.5-flash");
+	if (!google) throw new Error("Expected bundled Google model");
+	const discoveryCalls: Array<[string, string, string | undefined]> = [];
+	const originalRefreshProvider = ModelRegistry.prototype.refreshProvider;
+	const discovery = vi.spyOn(ModelRegistry.prototype, "refreshProvider").mockImplementation(async function (
+		this: ModelRegistry,
+		provider: string,
+		strategy = "online-if-uncached",
+		id?: string,
+	) {
+		if (strategy === "offline") {
+			return originalRefreshProvider.call(this, provider, strategy, id);
+		}
+		discoveryCalls.push([provider, strategy, id]);
+	});
+	try {
+		const embedded = await createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			storage: { persist: false },
+			authStorage,
+			model: google,
+			credentialSelector: {
+				provider: "google",
+				selector: { kind: "id", value: String(pinned.id) },
+				raw: `google/id:${pinned.id}`,
+			},
+			systemPrompt: ["Trusted prompt"],
+			trustedPromptOnly: true,
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableLsp: false,
+			slashCommands: [],
+		});
+		try {
+			expect(embedded.session.model).toMatchObject({ provider: "google", id: "gemini-1.5-flash" });
+			expect(discoveryCalls).toEqual([]);
+		} finally {
+			await embedded.session.dispose();
+			await embedded.releaseResources();
+		}
+	} finally {
+		discovery.mockRestore();
+		authStorage.close();
+	}
+});

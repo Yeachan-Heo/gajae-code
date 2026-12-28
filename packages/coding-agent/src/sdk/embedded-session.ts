@@ -359,6 +359,7 @@ export async function createEmbeddedAgentSession(
 		let initialization: Promise<void> | undefined;
 		let releasing: Promise<void> | undefined;
 		let teardownStarted = false;
+		const pendingModelRefreshes = new Set<Promise<void>>();
 		// Extend the actual result so lazy factory resource getters retain their exact ownership.
 		return Object.assign(created, {
 			...(modelProfileWarning ? { modelProfileWarning } : {}),
@@ -426,6 +427,7 @@ export async function createEmbeddedAgentSession(
 					if (
 						lifecycle.disposed ||
 						lifecycle.transitioning ||
+						teardownStarted ||
 						lifecycle.generation !== generation ||
 						session.sessionManager !== manager ||
 						session.sessionId !== sessionId ||
@@ -434,7 +436,13 @@ export async function createEmbeddedAgentSession(
 						throw new Error("Session changed while refreshing models");
 				};
 				assertCurrent();
-				await ownerRegistry.refresh(strategy, session.credentialSessionId);
+				const refresh = ownerRegistry.refresh(strategy, session.credentialSessionId);
+				pendingModelRefreshes.add(refresh);
+				try {
+					await refresh;
+				} finally {
+					pendingModelRefreshes.delete(refresh);
+				}
 				assertCurrent();
 			},
 			releaseResources(): Promise<void> {
@@ -449,6 +457,9 @@ export async function createEmbeddedAgentSession(
 							/* Initialization failure remains with its caller; teardown still joins it. */
 						}
 					}
+					// A refresh still publishes models and credentials through these dependencies.
+					// Its failure remains with its caller.
+					await Promise.allSettled(pendingModelRefreshes);
 					await releaseDependencies(created);
 				})();
 				void releasing.catch(() => {
