@@ -1134,7 +1134,7 @@ export class EventController {
 		) {
 			this.ctx.showStatus(event.errorMessage);
 		} else if (event.errorMessage) {
-			this.ctx.showWarning(event.errorMessage);
+			if (!event.suppressFailureWarning) this.ctx.showWarning(event.errorMessage);
 		} else if (isHandoffAction) {
 			// Reset BEFORE rebuild so the new session's transcript is not replayed
 			// from the old ledger.

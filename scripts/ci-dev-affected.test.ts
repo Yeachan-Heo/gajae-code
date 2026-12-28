@@ -2049,6 +2049,7 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		const testKey = "test:packages/coding-agent/test/session/session-memory-integration.test.ts";
 		const tasks = await targeted(["packages/coding-agent/src/session/session-manager.ts"]);
 		const keys = tasks.map(task => task.key);
+		expect(keys).toContain("test:packages/coding-agent/test/session-manager/lifecycle-contracts-regression.test.ts");
 		expect(keys.filter(key => key === testKey)).toHaveLength(1);
 		expect(tasks.find(task => task.key === testKey)?.command).toEqual([
 			"bun",
