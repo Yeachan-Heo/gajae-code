@@ -13,6 +13,7 @@ import { readSessionState, writeSessionState } from "../src/harness-control-plan
 import { SESSION_SCHEMA_VERSION, type SessionHandle } from "../src/harness-control-plane/types";
 import { createSdkSessionRuntimeExtension } from "../src/sdk/host/session-runtime";
 import type { SdkFrame } from "../src/sdk/host/types";
+import { TURN_PROMPT_CORRELATION_CAPABILITY } from "../src/sdk/prompt-status";
 import { AgentSession } from "../src/session/agent-session";
 import { SessionManager } from "../src/session/session-manager";
 import { testBrokerDiscovery } from "./sdk-test-broker-discovery";
@@ -240,7 +241,13 @@ test("an owner can retry after a missing provider credential is configured and t
 		},
 		websocket: {
 			open(ws) {
-				ws.send(JSON.stringify({ type: "hello", connectionId: "fixture" }));
+				ws.send(
+					JSON.stringify({
+						type: "hello",
+						connectionId: "fixture",
+						capabilities: [TURN_PROMPT_CORRELATION_CAPABILITY],
+					}),
+				);
 			},
 			async message(ws, raw) {
 				const { type, id, query, operation, input } = JSON.parse(String(raw));
