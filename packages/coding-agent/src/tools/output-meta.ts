@@ -1455,7 +1455,12 @@ function inlineExcerpt(
 					...artifactFailureNoticeOwnerProp,
 				};
 
-	if (truncated.truncated && existingMeta?.retention === "bash") {
+	const priorCut =
+		priorTruncation !== undefined &&
+		(priorTruncation.totalBytes !== priorTruncation.outputBytes ||
+			priorTruncation.totalLines !== priorTruncation.outputLines);
+	const renderedCut = existingMeta?.retention === "bash" && (priorCut || truncated.truncated);
+	if (renderedCut) {
 		// A tail containing a link, blank line and terminal notices can be
 		// longer in lines than the original command. Only bytes are known.
 		truncationMeta.rangeBase = "rendered";
@@ -1473,6 +1478,7 @@ function inlineExcerpt(
 		}
 	}
 	if (
+		!renderedCut &&
 		!truncated.truncated &&
 		priorTruncation?.noticeOwner === "body" &&
 		(!artifactId || truncationMeta.artifactReferenceOwner === "body") &&
@@ -1480,10 +1486,7 @@ function inlineExcerpt(
 	) {
 		truncationMeta.noticeOwner = "body";
 		// Redaction alone may shrink the entire result below the cap.
-		if (
-			priorTruncation.totalBytes === priorTruncation.outputBytes &&
-			priorTruncation.totalLines === priorTruncation.outputLines
-		) {
+		if (!priorCut) {
 			truncationMeta.totalBytes = outputBytes;
 			truncationMeta.totalLines = outputLines;
 			delete truncationMeta.shownRange;

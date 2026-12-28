@@ -286,6 +286,59 @@ describe("BashTool ACP terminal routing", () => {
 		expect(saveArtifact).toHaveBeenCalledTimes(1);
 	});
 
+	for (const saved of [true, false]) {
+		it(`keeps the initial ACP cut after redaction alone shrinks the excerpt (saved=${saved})`, async () => {
+			const secret = "private-".repeat(8);
+			const output = "x".repeat(2048) + secret.repeat(32);
+			const manager = SessionManager.inMemory();
+			const save = spyOn(manager, "saveArtifact").mockResolvedValue(saved ? "23" : undefined);
+			const session = makeSession(
+				{
+					capabilities: { terminal: true },
+					createTerminal: async () => ({
+						terminalId: "masked-original",
+						waitForExit: async () => ({ exitCode: 0, signal: null }),
+						currentOutput: async () => ({ output, truncated: false }),
+						kill: async () => {},
+						release: async () => {},
+					}),
+				},
+				{ tailKiB: 2, saveArtifact: (content, type) => manager.saveArtifact(content, type) },
+			);
+			const before = process.env.GJC_ACP_OUTPUT_TEST_SECRET;
+			try {
+				process.env.GJC_ACP_OUTPUT_TEST_SECRET = secret;
+				const settings = Settings.isolated({
+					"tools.bashOutputTailBytes": 2,
+					"tools.bashOutputHeadBytes": 0,
+					"tools.maxInlineResultBytes": 1,
+					"secrets.enabled": true,
+				});
+				const result = await wrapToolWithMetaNotice(new BashTool(session)).execute(
+					"masked",
+					{ command: "wide-output" },
+					undefined,
+					undefined,
+					{ settings, sessionManager: manager } as unknown as AgentToolContext,
+				);
+				const text = result.content.find(block => block.type === "text")?.text ?? "";
+				const truncation = result.details?.meta?.truncation;
+				if (!truncation) throw new Error("missing initial ACP truncation");
+				expect(save).toHaveBeenCalledTimes(1);
+				expect(text).toContain("[REDACTED]".repeat(32));
+				expect(text).not.toContain(secret);
+				expect(truncation.shownRange).toBeUndefined();
+				expect(text).toContain("of rendered output after truncation");
+				expect(formatTruncationFooter(truncation)).toContain("of rendered output after truncation");
+				expect(text.match(/artifact:\/\/23|Bash output artifact unavailable/g)).toHaveLength(1);
+			} finally {
+				if (before === undefined) delete process.env.GJC_ACP_OUTPUT_TEST_SECRET;
+				else process.env.GJC_ACP_OUTPUT_TEST_SECRET = before;
+				await manager.close();
+			}
+		});
+	}
+
 	it("keeps a partial ACP artifact reference once after the inline backstop", async () => {
 		const tailSentinel = "ACP-PARTIAL-TAIL";
 		const output = `${"a".repeat(DEFAULT_ARTIFACT_MAX_BYTES + 4096)}\n${tailSentinel}\n`;
