@@ -29,6 +29,7 @@ import {
 import type { SessionStorageStat } from "../sdk/session-readonly/storage";
 import type { EvictedToolOutputHandle } from "../tools/output-meta";
 import { findArtifactFilename, observedArtifactId } from "./artifact-filename";
+import { openVerifiedArtifactById } from "./internal/artifact-reader";
 import {
 	ensureManagedDirectory,
 	type ManagedDirectoryRoot,
@@ -1315,76 +1316,72 @@ export class ArtifactManager {
 			if (!artifact) throw new Error(`artifact://${id} not found`);
 			return artifact.readRange(range);
 		}
-		const artifactPath = await this.getPath(id);
-		if (!artifactPath) throw new Error(`artifact://${id} not found`);
-		const file = Bun.file(artifactPath);
-		const size = file.size;
-		const start = Math.max(0, Math.min(size, range.start ?? 0));
-		const end = Math.max(start, Math.min(size, range.endExclusive ?? size));
-		return await file.slice(start, end).text();
+		const artifact = await openVerifiedArtifactById(this.#dir, id);
+		if (!artifact) throw new Error(`artifact://${id} not found`);
+		try {
+			const { start, endExclusive } = normalizeByteRange(artifact.size, range);
+			return new TextDecoder().decode(artifact.readRange(start, endExclusive - start));
+		} finally {
+			artifact.close();
+		}
 	}
 
 	async openReadStream(id: string, range: ArtifactByteRange = {}): Promise<ReadableStream<Uint8Array>> {
-		if (this.#store || this.#attemptId !== undefined) {
-			const artifact = await this.#captureManagedArtifact(id);
-			if (!artifact) throw new Error(`artifact://${id} not found`);
-			const { start, endExclusive } = normalizeByteRange(artifact.size, range);
-			const lease = artifact.store.openReadLease(artifact.filename, artifact.expectedDescriptor);
-			let offset = start;
-			let closed = false;
-			const closeLease = (): void => {
-				if (closed) return;
-				closed = true;
-				lease.close();
-			};
-			const closeAfterFailure = (): void => {
-				try {
-					closeLease();
-				} catch {
-					// Keep the read failure as the stream's observable error.
-				}
-			};
-			return new ReadableStream<Uint8Array>(
-				{
-					start: controller => {
-						if (offset !== endExclusive) return;
-						try {
-							closeLease();
-							controller.close();
-						} catch (error) {
-							closeAfterFailure();
-							controller.error(error);
-						}
-					},
-					pull: controller => {
-						if (closed) return;
-						try {
-							const length = Math.min(ARTIFACT_STREAM_CHUNK_BYTES, endExclusive - offset);
-							const bytes = lease.readRange(offset, length);
-							if (bytes.byteLength !== length) throw new Error("range_not_present");
-							offset += bytes.byteLength;
-							if (offset === endExclusive) closeLease();
-							controller.enqueue(bytes);
-							if (offset === endExclusive) controller.close();
-						} catch (error) {
-							closeAfterFailure();
-							controller.error(error);
-						}
-					},
-					cancel: () => {
+		const artifact =
+			this.#store || this.#attemptId !== undefined
+				? await this.#captureManagedArtifact(id)
+				: await openVerifiedArtifactById(this.#dir, id);
+		if (!artifact) throw new Error(`artifact://${id} not found`);
+		const { start, endExclusive } = normalizeByteRange(artifact.size, range);
+		const lease =
+			"store" in artifact ? artifact.store.openReadLease(artifact.filename, artifact.expectedDescriptor) : artifact;
+		let offset = start;
+		let closed = false;
+		const closeLease = (): void => {
+			if (closed) return;
+			closed = true;
+			lease.close();
+		};
+		const closeAfterFailure = (): void => {
+			try {
+				closeLease();
+			} catch {
+				// Keep the read failure as the stream's observable error.
+			}
+		};
+		return new ReadableStream<Uint8Array>(
+			{
+				start: controller => {
+					if (offset !== endExclusive) return;
+					try {
 						closeLease();
-					},
+						controller.close();
+					} catch (error) {
+						closeAfterFailure();
+						controller.error(error);
+					}
 				},
-				{ highWaterMark: 0 },
-			);
-		}
-		const artifactPath = await this.getPath(id);
-		if (!artifactPath) throw new Error(`artifact://${id} not found`);
-		const file = Bun.file(artifactPath);
-		const size = file.size;
-		const start = Math.max(0, Math.min(size, range.start ?? 0));
-		const end = Math.max(start, Math.min(size, range.endExclusive ?? size));
-		return file.slice(start, end).stream();
+				pull: controller => {
+					if (closed) return;
+					try {
+						const length = Math.min(ARTIFACT_STREAM_CHUNK_BYTES, endExclusive - offset);
+						const bytes = lease.readRange(offset, length);
+						if (bytes.byteLength !== length) throw new Error("range_not_present");
+						offset += bytes.byteLength;
+						if (offset === endExclusive) closeLease();
+						controller.enqueue(bytes);
+						if (offset === endExclusive) controller.close();
+					} catch (error) {
+						closeAfterFailure();
+						controller.error(error);
+					}
+				},
+				cancel: () => {
+					closeLease();
+				},
+			},
+			{ highWaterMark: 0 },
+		);
 	}
 
 	/**
@@ -1399,12 +1396,9 @@ export class ArtifactManager {
 			const artifact = await this.#captureManagedArtifact(id);
 			return artifact ? path.join(this.#dir, artifact.filename) : null;
 		}
-		const directory = await fs.opendir(this.#dir).catch((error: NodeJS.ErrnoException) => {
-			if (error.code === "ENOENT") return null;
-			throw error;
-		});
-		if (!directory) return null;
-		const filename = await findArtifactFilename(directory, id);
-		return filename ? path.join(this.#dir, filename) : null;
+		const artifact = await openVerifiedArtifactById(this.#dir, id);
+		if (!artifact) return null;
+		artifact.close();
+		return path.join(this.#dir, artifact.filename);
 	}
 }

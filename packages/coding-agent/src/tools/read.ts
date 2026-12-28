@@ -3756,6 +3756,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		// Do not expose the session's writable manager to protocol handlers.
 		let managedArtifactReader: ResolveContext["managedArtifactReader"];
 		let snapshotRoot: string | null = null;
+		let assertPlainManager: (() => void) | undefined;
 		if (scheme === "artifact" && this.session.getArtifactManager) {
 			const manager = this.session.getArtifactManager();
 			if (!manager) {
@@ -3774,6 +3775,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							throw new ToolError("Session artifact read is not authorized");
 					},
 				};
+			} else {
+				assertPlainManager = () => {
+					if (
+						this.session.getArtifactManager?.() !== manager ||
+						this.session.isArtifactManagerAuthorized?.(manager) === false
+					)
+						throw new ToolError("Session artifact read is not authorized");
+				};
+				assertPlainManager();
 			}
 		}
 		const context: ResolveContext = {
@@ -3798,6 +3808,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			if (!authorizedArtifactsDirsFromContext(context).includes(path.resolve(managedArtifactReader.root)))
 				throw new ToolError("Session artifact read is not authorized");
 			managedArtifactReader.assertAuthorized();
+		} else if (scheme === "artifact") {
+			assertPlainManager?.();
+			if (
+				!resource.sourcePath ||
+				!authorizedArtifactsDirsFromContext(context).includes(path.dirname(path.resolve(resource.sourcePath)))
+			)
+				throw new ToolError("Session artifact read is not authorized");
 		}
 		const details: ReadToolDetails = { resolvedPath: resource.sourcePath, contentType: resource.contentType };
 		// issue:// and pr:// are remote third-party text. SSH artifacts are marked
