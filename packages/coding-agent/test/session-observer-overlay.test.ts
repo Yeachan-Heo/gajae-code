@@ -676,6 +676,135 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 		}
 	});
 
+	test("invalidates assistant layouts when PNG read images are appended incrementally", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "observer-png-append-"));
+		const originalImageProtocol = TERMINAL.imageProtocol;
+		try {
+			const pngBase64 =
+				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+			setTerminalImageProtocol(null);
+			const file = path.join(dir, "session.jsonl");
+			fs.writeFileSync(
+				file,
+				source(
+					"observed",
+					`${assistantRecord("assistant-png", [
+						{ type: "text", text: "Attached PNG" },
+						{ type: "toolCall", id: "read-png", name: "read", arguments: { path: "image.png" } },
+					])}\n`,
+				),
+			);
+			const overlay = new SessionObserverOverlayComponent(
+				registry({
+					id: "observed",
+					kind: "subagent",
+					label: "Observed",
+					status: "active",
+					sessionFile: file,
+					order: 1,
+					lastUpdate: 1,
+				}),
+				() => {},
+				["ctrl+s"],
+				{
+					render: {
+						cwd: "/repo",
+						showImages: true,
+						ui: { requestRender: () => {}, requestLayoutRender: () => {} },
+					},
+				},
+			);
+			try {
+				const before = overlay.renderEmbedded(100, 1_000).lines.join("\n");
+				expect(Bun.stripANSI(before)).toContain("Attached PNG");
+				expect(Bun.stripANSI(before)).not.toContain("[Image: image/png]");
+				fs.appendFileSync(
+					file,
+					`${messageRecord("result-png", {
+						role: "toolResult",
+						toolCallId: "read-png",
+						toolName: "read",
+						content: [{ type: "image", data: pngBase64, mimeType: "image/png" }],
+						isError: false,
+						timestamp: Date.now(),
+					})}\n`,
+				);
+				overlay.refreshFromRegistry();
+				const after = overlay.renderEmbedded(100, 1_000).lines.join("\n");
+				expect(Bun.stripANSI(after)).toContain("[Image: image/png]");
+				expect(Bun.stripANSI(after)).toContain("Attached PNG");
+			} finally {
+				overlay.dispose();
+			}
+		} finally {
+			setTerminalImageProtocol(originalImageProtocol);
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("includes result details in the live-tool signature", () => {
+		const assignment = (text: string) => ({
+			index: 0,
+			id: "child-1",
+			agent: "executor",
+			status: "running",
+			task: text,
+			assignment: text,
+			description: text,
+			recentTools: [],
+			recentOutput: [],
+			toolCount: 0,
+			tokens: 0,
+			cost: 0,
+			durationMs: 0,
+		});
+		const liveTools: NonNullable<ObservableSession["liveTools"]> = new Map();
+		const setDetails = (text: string) => {
+			liveTools.set("task-live", {
+				call: {
+					type: "toolCall",
+					id: "task-live",
+					name: "task",
+					arguments: { tasks: [{ assignment: text }] },
+				} as never,
+				result: {
+					role: "toolResult",
+					toolCallId: "task-live",
+					toolName: "task",
+					content: [{ type: "text", text: "Running 1 agents..." }],
+					details: { projectAgentsDir: null, results: [], totalDurationMs: 0, progress: [assignment(text)] },
+					isError: false,
+					timestamp: 0,
+				} as never,
+			});
+		};
+		setDetails("Inspect alpha");
+		const session: ObservableSession = {
+			id: "live-details",
+			kind: "subagent",
+			label: "Live Details",
+			status: "active",
+			order: 1,
+			lastUpdate: 1,
+			liveTools,
+		};
+		const overlay = new SessionObserverOverlayComponent(registry(session), () => {}, ["ctrl+s"], {
+			render: { cwd: "/repo" },
+		});
+		overlay.focusSession(session.id);
+		try {
+			const before = Bun.stripANSI(overlay.renderEmbedded(120, 1_000).lines.join("\n"));
+			expect(before).toContain("Inspect alpha");
+			setDetails("Inspect beta");
+			overlay.refreshFromRegistry();
+			const after = Bun.stripANSI(overlay.renderEmbedded(120, 1_000).lines.join("\n"));
+			expect(after).toContain("Inspect beta");
+			expect(after).not.toContain("Inspect alpha");
+		} finally {
+			overlay.dispose();
+		}
+	});
+
 	test("keeps orphan results on the eager path until resolved and rejects duplicate call ids", () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "observer-projection-fallback-"));
 		try {

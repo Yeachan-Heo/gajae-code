@@ -1142,10 +1142,18 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				} catch {
 					args = "?";
 				}
+				let details = "";
+				if (tool.result?.details !== undefined) {
+					try {
+						details = JSON.stringify(tool.result.details) ?? "";
+					} catch {
+						details = "?";
+					}
+				}
 				const result = tool.result
 					? `${tool.result.timestamp}:${tool.result.isError ? 1 : 0}:${tool.result.content
 							.map(part => (part.type === "text" ? part.text : `[${part.type}]`))
-							.join("\n")}`
+							.join("\n")}:${details}`
 					: "";
 				return `${id}:${tool.call.name}:${args}:${result}`;
 			})
@@ -1265,6 +1273,13 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		hash.update(block.rawText);
 		hash.update("\u0000");
 		hash.update(String(block.components.length));
+		for (const component of block.components) {
+			if (component instanceof AssistantMessageComponent) {
+				hash.update("\u0000");
+				hash.update("assistant-image:");
+				hash.update(component.imageRevision);
+			}
+		}
 		return hash.digest("hex");
 	}
 	#richEntryFromBlock(block: TranscriptBuildBlock, index: number): TranscriptViewerEntry {
