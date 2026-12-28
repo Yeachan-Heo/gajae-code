@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolContext } from "@gajae-code/agent-core";
@@ -225,6 +226,26 @@ describe("ReadTool plain artifact URL authority", () => {
 				return pending;
 			});
 			await expect(readInternalUrl(session, "artifact://0")).rejects.toThrow("artifact_root_changed");
+		} finally {
+			await owner.close();
+		}
+	});
+
+	it("rechecks a bound root when opendir fails during a rename but preserves unrelated errors", async () => {
+		const owner = SessionManager.create(tempDir, SessionManager.explicitDestination(tempDir));
+		try {
+			const root = ensurePlainRoot(owner.getArtifactManager()!.dir);
+			writePlainArtifact(root, "0", "note.log", "first");
+			const session = toolSessionFor(owner, tempDir);
+			const open = spyOn(fsp, "opendir");
+			open.mockRejectedValueOnce(new Error("directory I/O failed"));
+			await expect(readInternalUrl(session, "artifact://0")).rejects.toThrow("directory I/O failed");
+			open.mockImplementationOnce(async () => {
+				fs.renameSync(root, `${root}.previous`);
+				ensurePlainRoot(root);
+				throw new Error("transient directory gap");
+			});
+			await expect(readInternalUrl(session, "artifact://0")).rejects.toThrow("Managed root authority changed");
 		} finally {
 			await owner.close();
 		}

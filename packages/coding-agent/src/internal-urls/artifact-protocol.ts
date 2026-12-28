@@ -43,9 +43,18 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 		// A secondary root can make a managed result ambiguous but never supply its bytes.
 		for (const { dir, binding } of bindings) {
 			if (!binding) continue;
-			const filename = await findArtifactFilename(await fs.opendir(dir), id, {
-				alreadyFound: foundPath !== undefined,
-			});
+			let filename: string | undefined;
+			try {
+				filename = await findArtifactFilename(await fs.opendir(dir), id, {
+					alreadyFound: foundPath !== undefined,
+				});
+			} catch (error) {
+				// A rename can race opendir itself. Prefer the authority failure
+				// over a transient lookup error from the displaced directory.
+				assertAuthority();
+				throw error;
+			}
+			assertManagedDirectoryRoot(binding);
 			if (!filename) continue;
 			foundPath = path.join(dir, filename);
 			if (!managed) {
