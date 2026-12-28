@@ -191,6 +191,30 @@ describe("forkEmbeddedSession", () => {
 		}
 	});
 
+	it("returns independent publication evidence at the final path and discards it across switches", async () => {
+		const { root, cwd } = await makeSyntheticProject("gjc-sdk-fork-publication-");
+		const source = await createBranchedSource(cwd, path.join(root, "source"));
+		const directory = path.join(root, "new-directory");
+		const fork = await forkEmbeddedSession({ file: source.file, cwd, directory });
+		try {
+			const receipt = fork.getForkPublication();
+			if (!receipt) throw new Error("Expected writer evidence");
+			expect(receipt.file).toBe(fork.getSessionFile()!);
+			expect(path.dirname(receipt.file)).toBe(directory);
+			expect(receipt.sessionId).toBe(fork.getSessionId());
+			const original = await fs.stat(receipt.file, { bigint: true });
+			receipt.identity.ino += 1n;
+			expect(fork.getForkPublication()?.identity.ino).toBe(original.ino);
+			await fork.newSession();
+			expect(fork.getForkPublication()).toBeUndefined();
+			await fork.setSessionFile(receipt.file);
+			expect(fork.getSessionId()).toBe(receipt.sessionId);
+			expect(fork.getForkPublication()).toBeUndefined();
+		} finally {
+			await closeManagerStrict(fork);
+		}
+	});
+
 	it("copies both branches to a new session id while preserving the original", async () => {
 		const { root, cwd, agentDir } = await makeSyntheticProject("gjc-sdk-project-fork-");
 		const sourceDir = path.join(root, "source");
