@@ -188,6 +188,18 @@ export interface SessionState {
 	handle: SessionHandle;
 	/** Durable dispatch awaiting acknowledgement or terminal evidence; blocks duplicate sends. */
 	pendingDispatch?: DispatchIntent;
+	/** One-shot proof from recover that no owner ever ran; consumed at replacement startup. */
+	ownerNeverStarted?: true;
+	/** Persisted before dispatch; until a definite response arrives the effect is unknown. */
+	promptDispatchPending?: true;
+	/** Only this acknowledged command may conclude the submitted turn. Null denotes known idle. */
+	promptCommandId?: string | null;
+	/** The SDK owns the command, but no matching start or terminal has been observed. */
+	promptStartPending?: true;
+	/** Bind a resumed operation to the same goal without storing another copy of the prompt. */
+	promptDigest?: string;
+	/** Exact event required to resume a frame-driven finalizing transition. */
+	completionEventId?: string;
 	/** Per-classification retry counters consumed by the recovery policy. */
 	retries: Record<string, number>;
 	blockers: string[];

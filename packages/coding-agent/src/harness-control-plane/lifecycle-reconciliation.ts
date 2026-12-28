@@ -15,7 +15,24 @@ export function isOwnerLivenessBlocker(blocker: string): boolean {
 	return blocker === "detached-owner-not-live" || blocker.startsWith("owner-vanished:");
 }
 
+export function hasOwnerNeverStartedProof(state: SessionState): boolean {
+	return (
+		state.ownerNeverStarted === true &&
+		(state.lifecycle === "started" || state.lifecycle === "observing") &&
+		state.pendingDispatch === undefined &&
+		!state.promptDispatchPending &&
+		!state.promptStartPending &&
+		state.promptCommandId == null &&
+		state.promptDigest === undefined &&
+		state.completionEventId === undefined &&
+		!state.blockers.includes(DISPATCH_UNKNOWN_BLOCKER) &&
+		!state.blockers.includes(DISPATCH_TARGET_BLOCKER) &&
+		!state.blockers.includes(PROMPT_FAILED_BLOCKER)
+	);
+}
+
 export function isLegacyAmbiguousDispatchState(state: SessionState): boolean {
+	if (hasOwnerNeverStartedProof(state)) return false;
 	if (state.schemaVersion >= SESSION_SCHEMA_VERSION) return false;
 	if (state.pendingDispatch) return false;
 	if (

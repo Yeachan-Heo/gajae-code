@@ -13597,7 +13597,23 @@ test("busy rejection releases the clientRef admission so a same-ref retry succee
 
 	// While busy, the same clientRef admission is rejected but must not linger.
 	const rejected = await prompt("busy-rejected", "rejected while busy", "busy-ref-retry");
-	expect(rejected).toMatchObject({ ok: false, error: { code: "busy" } });
+	expect(rejected).toMatchObject({ ok: false, error: { code: "busy", admitted: false } });
+	socket.send(
+		JSON.stringify({
+			type: "query_request",
+			id: "busy-result",
+			query: "turn.result",
+			input: { kind: "prompt", clientRef: "busy-ref-retry" },
+		}),
+	);
+	await waitFor(
+		() => frames.some(frame => frame.type === "query_response" && frame.id === "busy-result"),
+		"busy turn.result response",
+	);
+	expect(frames.find(frame => frame.type === "query_response" && frame.id === "busy-result")).toMatchObject({
+		ok: true,
+		result: { status: "failed", error: { code: "busy", admitted: false } },
+	});
 
 	await handlers.get("agent_end")?.({ type: "agent_end" }, sessionContext);
 

@@ -454,7 +454,16 @@ async function appendOwnerOnly(filePath: string, text: string): Promise<void> {
  */
 async function syncDirectoryForDurability(directory: string): Promise<void> {
 	if (process.platform === "win32") return;
-	const handle = await fs.open(directory, fsSync.constants.O_RDONLY);
+	let handle: Awaited<ReturnType<typeof fs.open>>;
+	try {
+		handle = await fs.open(directory, fsSync.constants.O_RDONLY);
+	} catch (error) {
+		// A directory may be write+execute only (mode 0300); the atomic rename has
+		// already published the entry, so skip the directory sync when it cannot be opened.
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "EACCES" || code === "EPERM") return;
+		throw error;
+	}
 	try {
 		await handle.sync();
 	} finally {

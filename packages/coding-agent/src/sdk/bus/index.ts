@@ -88,6 +88,7 @@ import {
 	isOwnedAttemptRegistrationIncomplete,
 	settleOwnedWork,
 } from "../../session/terminal-abort";
+import { isLocalModelRefusal, MODEL_UNAVAILABLE_CODE } from "../../setup/model-onboarding-guidance";
 import { parseThinkingLevel } from "../../thinking";
 import type {
 	AskAnswerRequest,
@@ -174,8 +175,11 @@ import {
 	assistantFailureCode,
 	failedPromptOutcome,
 	formatPromptFailureForLocalLog,
+	hasLocalRefusalEvidence,
 	isSafePromptFailureCode,
+	markRefusalNotAdmitted,
 	PROMPT_FAILURE_MESSAGE_DEADLINE,
+	promptFailureCategory,
 	providerDiagnosticField,
 	publishedPromptFailure,
 	sanitizePromptFailure,
@@ -283,6 +287,54 @@ export function notificationInboundAdmission(input: {
 		return { outcome: "drop", reason: "policy_suspended" };
 	}
 	return { outcome: "accept" };
+}
+
+interface TerminalAssistantFailure {
+	stopReason?: unknown;
+	errorCode?: unknown;
+	errorStatus?: unknown;
+	transportFailure?: { providerCode?: unknown; status?: unknown };
+}
+
+function assistantHttpStatus(assistant: TerminalAssistantFailure): number | undefined {
+	for (const field of ["errorStatus", "transportFailure"] as const) {
+		try {
+			const status = field === "errorStatus" ? assistant.errorStatus : assistant.transportFailure?.status;
+			if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) return status;
+		} catch {
+			// An untrusted accessor cannot prevent terminalization or hide the other status source.
+		}
+	}
+	return undefined;
+}
+
+/** Keep the legacy error discriminator separate from the retry classifier. */
+export function terminalAssistantFailureCodes(assistant: TerminalAssistantFailure | undefined): {
+	localRefusal: boolean;
+	modelFailureCode?: string;
+	providerCode: string | undefined;
+} {
+	if (isLocalModelRefusal(assistant)) {
+		return { localRefusal: true, modelFailureCode: MODEL_UNAVAILABLE_CODE, providerCode: MODEL_UNAVAILABLE_CODE };
+	}
+	let providerCode = assistantFailureCode(assistant);
+	if (assistant?.stopReason === "error") {
+		try {
+			if (
+				assistant.errorCode === MODEL_UNAVAILABLE_CODE ||
+				assistant.transportFailure?.providerCode === MODEL_UNAVAILABLE_CODE
+			) {
+				if (promptFailureCategory(providerCode, "agent_failed") !== "provider_transport") {
+					const status = assistantHttpStatus(assistant);
+					providerCode = status !== undefined && status >= 500 ? `provider_http_${status}` : "provider_rejected";
+				}
+				return { localRefusal: false, modelFailureCode: "provider_rejected", providerCode };
+			}
+		} catch {
+			// Untrusted adapter accessors cannot prevent terminalization.
+		}
+	}
+	return { localRefusal: false, providerCode };
 }
 
 const PROMPT_SETTLEMENT_DIAGNOSTIC_ENTRY_LIMIT = 8;
@@ -3135,9 +3187,11 @@ function sdkControlSurface(
 	) => {
 		const trimmedClientRef = typeof clientRef === "string" ? clientRef.trim() : undefined;
 		if (clientRef !== undefined && (!trimmedClientRef || trimmedClientRef.length > PROMPT_CLIENT_REF_MAX_LENGTH))
-			throw Object.assign(new Error("clientRef must be a non-empty string of at most 128 characters."), {
-				code: "invalid_input",
-			});
+			throw markRefusalNotAdmitted(
+				Object.assign(new Error("clientRef must be a non-empty string of at most 128 characters."), {
+					code: "invalid_input",
+				}),
+			);
 		// An explicit steer/follow-up is queued and settles at its promotion
 		// boundary; a fresh prompt settles when its run resolves. A plain prompt
 		// that finds the loop busy at dispatch is queued as steering (below), and
@@ -3159,9 +3213,13 @@ function sdkControlSurface(
 				bindAdmission = admitPrompt(trimmedClientRef);
 			} catch (error) {
 				admission.abandon();
-				throw error;
+				throw markRefusalNotAdmitted(error);
 			}
 		}
+		const commandId = crypto.randomUUID();
+		const turnId = crypto.randomUUID();
+		const correlation = { commandId, turnId };
+		bindAdmission?.(correlation);
 		try {
 			if (forceFresh && isSessionBusy()) {
 				throw Object.assign(
@@ -3180,9 +3238,10 @@ function sdkControlSurface(
 				);
 			// Staged bytes are one-shot: reserve reconciliation before consuming them.
 			if (resolveImages) images = resolveImages();
-		} catch (error) {
+		} catch (caught) {
+			const error = markRefusalNotAdmitted(caught);
 			admission.abandon();
-			if (trackReconciliation) releasePromptAdmission(trimmedClientRef);
+			if (trackReconciliation) releasePromptAdmission(trimmedClientRef, { cause: error });
 			throw error;
 		}
 		const promptImages = Array.isArray(images) ? (images as { data: string; mimeType?: string }[]) : [];
@@ -3195,25 +3254,21 @@ function sdkControlSurface(
 						),
 					]
 				: text;
-		const commandId = crypto.randomUUID();
-		const turnId = crypto.randomUUID();
 		const sdkRunToken = deliverAs === "followUp" ? crypto.randomUUID() : undefined;
 		type PreflightTerminalResult = { status: "accepted" } | { status: "rejected"; error: unknown };
 		const preflight = Promise.withResolvers<PreflightTerminalResult>();
 		const preflightController = new AbortController();
-		const cancellationError = Object.assign(new Error("Prompt preflight was cancelled before execution."), {
-			code: "busy",
-		});
+		const cancellationError = markRefusalNotAdmitted(
+			Object.assign(new Error("Prompt preflight was cancelled before execution."), {
+				code: "busy",
+			}),
+		);
 		let preflightSettled = false;
 		let accepting = false;
 		let accepted = false;
 		let submission: Promise<void> | undefined;
 		const submissionSettled = Promise.withResolvers<void>();
 		let cancellation: Promise<void> | undefined;
-		const correlation = { commandId, turnId };
-		// Preflight (a pre-prompt compaction, for example) can outlast the client's
-		// acknowledgement budget; make the admission observable until it settles.
-		bindAdmission?.(correlation);
 		let queuedRunRefused = false;
 		const imageLifecycle = onCorrelation?.(correlation, preflightController.signal, submissionSettled.promise);
 		const key = preflightKey(requesterConnectionId, correlation);
@@ -3352,7 +3407,8 @@ function sdkControlSurface(
 			const result = await preflight.promise;
 			if (result.status === "rejected") throw result.error;
 			return { commandId, turnId, accepted: true, ...(trimmedClientRef ? { clientRef: trimmedClientRef } : {}) };
-		} catch (error) {
+		} catch (caught) {
+			const error = accepted ? caught : markRefusalNotAdmitted(caught);
 			admission.abandon();
 			if (trackReconciliation) releasePromptAdmission(trimmedClientRef, { cause: error });
 			throw error;
@@ -7472,6 +7528,7 @@ export function createNotificationsExtension(
 				code: "prompt_failed",
 				provenance: "agent_failed",
 				providerCode: sanitized.code,
+				localRefusal: hasLocalRefusalEvidence(sanitized),
 				evidence: {},
 			});
 			// This rejection bypasses `agent_end`, so record its local-only reason at
@@ -11424,6 +11481,8 @@ export function createNotificationsExtension(
 				| { stopReason?: "error" | "aborted"; errorMessage?: unknown; errorKind?: unknown; errorCode?: unknown }
 				| undefined;
 			const pendingOutcome = rt.peekPromptPendingOutcome(correlation);
+			// Only a session-marked assistant may publish the reserved recovery signal.
+			let modelFailureCode: string | undefined;
 			let outcome: SdkPromptTerminalOutcome;
 			if (pendingOutcome) outcome = pendingOutcome;
 			else if (finalAssistant?.stopReason === "length")
@@ -11443,11 +11502,14 @@ export function createNotificationsExtension(
 				// The provider/agent's own bounded classifier travels on the terminal
 				// assistant message; the phase is finalized against the durable record
 				// (startedAt) when the outcome is claimed.
-				const providerCode = assistantFailureCode(terminalAssistant);
+				const codes = terminalAssistantFailureCodes(terminalAssistant);
+				modelFailureCode = codes.modelFailureCode;
+				const { localRefusal, providerCode } = codes;
 				outcome = failedPromptOutcome({
 					code: "prompt_failed",
 					provenance: "agent_failed",
 					...(providerCode !== undefined ? { providerCode } : {}),
+					localRefusal,
 					evidence: {},
 					// The terminal assistant carries the adapter's already validated DTO
 					// alongside its bounded classifier; revalidation in failedPromptOutcome
@@ -11468,7 +11530,7 @@ export function createNotificationsExtension(
 				event.stopReason === "cancelled"
 					? "cancelled"
 					: terminalAssistant?.stopReason === "error"
-						? "agent_error"
+						? (modelFailureCode ?? "agent_error")
 						: terminalAssistant?.stopReason === "aborted"
 							? "aborted"
 							: undefined;

@@ -59,6 +59,8 @@ import type { AbortScope } from "../../sdk/host/control/operations";
 import { SYNTHETIC_PROVIDER_ID } from "../../sdk/model-profile-namespace";
 import {
 	failedPromptOutcome,
+	hasLocalRefusalEvidence,
+	isProviderFailureCode,
 	isSafePromptFailureCode,
 	isSdkPromptFailurePhase,
 	promptFailureRetryability,
@@ -916,7 +918,9 @@ function promptFailureFromDirectError(error: unknown): SdkPromptFailedOutcome | 
 			phase?: unknown;
 		};
 		code = candidate?.code;
-		providerCode = candidate?.providerCode ?? candidate?.transportFailure?.providerCode;
+		const transport = candidate?.transportFailure?.providerCode;
+		// A raw transport token is provider-supplied: it never selects the local refusal classifier.
+		providerCode = candidate?.providerCode ?? (isProviderFailureCode(transport) ? transport : undefined);
 		phase = candidate?.phase;
 	} catch {
 		return undefined;
@@ -1139,6 +1143,7 @@ function terminalOutcome(event: JsonObject): SdkPromptTerminalOutcome | undefine
 			code: outcome.code,
 			provenance: outcome.provenance,
 			...(typeof outcome.providerCode === "string" ? { providerCode: outcome.providerCode } : {}),
+			localRefusal: hasLocalRefusalEvidence(outcome),
 			...(isSdkPromptFailurePhase(outcome.phase) ? { phase: outcome.phase } : {}),
 			evidence: {},
 		});

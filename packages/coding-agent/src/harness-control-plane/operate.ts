@@ -36,10 +36,14 @@ export interface OperateOptions {
 	workspace: string;
 	branch: string;
 	transport: HarnessSessionTransport;
+	/** Owner admission also binds terminal frames to the accepted command. */
+	acceptPrompt?: typeof singleFlightAccept;
+	/** Finish an already completed turn without submitting the goal a second time. */
+	finalizing?: boolean;
+	/** Drain frames after submission when there is no polling budget. */
+	isFinalizing?: () => Promise<boolean>;
 	/** Factory used to recreate an SDK transport on restart recovery. Defaults to reusing `transport`. */
 	transportFactory?: () => HarnessSessionTransport;
-	/** Owner-supplied acceptance path that persists durable dispatch intent/acknowledgement. */
-	acceptPrompt?: (transport: HarnessSessionTransport, prompt: string, timeoutMs: number) => Promise<AcceptanceResult>;
 	/** Bounded observation provider (scripted in tests; real = git + SDK session state). */
 	observe: () => Promise<Observation>;
 	/** Optional hard fence checked before autonomous finalization; non-null blocks with that reason. */
@@ -69,7 +73,7 @@ export interface OperateResult {
 export async function operate(goal: string, opts: OperateOptions): Promise<OperateResult> {
 	const budget: RetryBudget = { ...DEFAULT_RETRY_BUDGET, ...opts.retryBudget };
 	const acceptanceTimeoutMs = opts.acceptanceTimeoutMs ?? 30_000;
-	const maxIterations = opts.maxIterations ?? 10;
+	let maxIterations = opts.maxIterations ?? 10;
 	const subject: ReceiptSubject = { workspace: opts.workspace, branch: opts.branch, head: null, commit: null };
 	const classifications: RecoveryClassification[] = [];
 	const vanishReceiptIds: string[] = [];
@@ -121,17 +125,26 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 		return outcome.valid;
 	};
 
-	const submit = async (): Promise<boolean> => {
+	const submit = async (): Promise<AcceptanceResult> => {
 		const acc = await (opts.acceptPrompt ?? singleFlightAccept)(transport, goal, acceptanceTimeoutMs);
 		await emit(acc.accepted ? "info" : "warn", acc.accepted ? "prompt_accepted" : "prompt_not_accepted", {
 			reason: acc.reason,
 		});
-		return acc.accepted;
+		return acc;
 	};
 
 	await emit("info", "operate_started", { goal });
-	let accepted = await submit();
-	lifecycle = accepted ? "observing" : "submitted";
+	const initial = opts.finalizing ? null : await submit();
+	let accepted = opts.finalizing || initial?.accepted === true;
+	lifecycle = opts.finalizing
+		? "observing"
+		: initial?.accepted
+			? "observing"
+			: initial?.reason === "no-agent-start-within-timeout"
+				? "submitted"
+				: "observing";
+	// A turn can finish before the ACK. Classify it once even without a polling budget.
+	if (maxIterations <= 0 && accepted && (opts.finalizing || (await opts.isFinalizing?.()))) maxIterations = 1;
 	let iterations = 0;
 
 	while (iterations < maxIterations) {
@@ -142,7 +155,7 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 		await emit(decision.severity, `classified:${decision.classification}`, { reason: decision.reason });
 
 		if (decision.classification === "continue") {
-			if (obs.observedSignals.includes("completed") || obs.lifecycle === "finalizing") {
+			if (accepted && (obs.observedSignals.includes("completed") || obs.lifecycle === "finalizing")) {
 				lifecycle = "finalizing";
 				break;
 			}
@@ -162,15 +175,15 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 
 		if (decision.classification === "reinject-prompt") {
 			budget.reinjectPrompt = Math.max(0, budget.reinjectPrompt - 1);
-			accepted = await submit();
+			accepted = (await submit()).accepted;
 		} else if (decision.classification === "restart-clean") {
 			budget.zeroDeltaVanish = Math.max(0, budget.zeroDeltaVanish - 1);
 			transport = opts.transportFactory ? opts.transportFactory() : transport;
-			accepted = await submit();
+			accepted = (await submit()).accepted;
 		} else if (decision.classification === "restart-preserve-delta") {
 			budget.dirtyVanishPreserve = Math.max(0, budget.dirtyVanishPreserve - 1);
 			transport = opts.transportFactory ? opts.transportFactory() : transport;
-			accepted = await submit();
+			accepted = (await submit()).accepted;
 		} else if (decision.classification === "fallback-codex-exec") {
 			lifecycle = "blocked";
 			blockers.push("fallback-codex-exec-requested");

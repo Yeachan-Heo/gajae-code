@@ -629,7 +629,19 @@ connection closing, reports `failed` with `receiptState: "missing"`: it never ra
 not recorded. A `model_not_selected` refusal is the exception: it leaves no record, and
 the same `clientRef` can be submitted again. When another process holds the session under
 enforced [session ownership](./session-ownership.md), a turn is refused with
-`live_session` and the holder's details.
+`live_session` and the holder's details. An accepted prompt whose continuation is refused
+because its model is no longer available with the provider's current configuration fails
+with `error.code: "model_unavailable"`, `outcome.providerCode: "model_unavailable"` and
+`category: "agent_runtime"`; its fixed message asks you to choose the model again. No
+provider was asked to resume the turn, though the accepted turn may already have called the
+provider before the refusal. A provider that itself reports `model_unavailable` is a provider
+failure: its error code stays `provider_rejected` or `provider_http_<status>`, and the outcome
+never carries the local classifier or its recovery message. If the same failure also carries
+an independent transport code such as `server_is_overloaded`, `outcome.providerCode` keeps
+that code and `category` remains `provider_transport` (transient). Recovery and replay keep a
+record's own classification: a stored outcome with `providerCode: "model_unavailable"` and
+any category other than `agent_runtime`, as older hosts recorded a provider 404, stays
+`category: "unknown"` with the standard message.
 
 Correlated `agent_failed` is a sanitized, nonterminal diagnostic. It may arrive while the
 prompt is still `accepted` or `in_flight`; it carries no finalized `outcome` and does not
@@ -727,10 +739,15 @@ duplicate dispatch. If the owner terminates after host execution but before that
 `unknown` result, the replacement owner refuses a second dispatch and records an unresolved
 `dispatch-outcome-unknown` blocker instead of retrying work whose first execution cannot be proven or
 fabricating completion. Explicit pre-admission refusals clear the invocation's own intent so the request
-remains retryable. A synchronous SDK send failure before frame handoff is marked `admitted: false` and clears
-only the matching intent; failures after frame handoff remain fenced as uncertain. Busy preflight rejects before
-intent persistence and remains retryable with zero sends. Hosts without the capability are rejected before dispatch when capability evidence is
-available. Acknowledged dispatches are reconciled again after transport reconnect, while correlated
+remains retryable. Known pre-acceptance host rejections (including `busy`) are published with
+`admitted: false` on both the control response and `turn.result`; a synchronous SDK send failure
+before frame handoff is also marked `admitted: false`. Only proven non-admission clears the matching
+intent; failures after frame handoff and ambiguous outcomes remain fenced as uncertain. A legacy
+schema-v1 `started` session is exempted from the ambiguous-dispatch fence only when recovery persisted
+a durable `ownerNeverStarted` proof (no lease, endpoint, owner-run evidence, dispatch intent, or prompt
+identity); other ambiguous v1 states remain fenced. Both the SDK-only Bun host and the native
+notifications host advertise `turn_prompt_correlation_v1`. Hosts without the capability are rejected
+before dispatch when capability evidence is available. Acknowledged dispatches are reconciled again after transport reconnect, while correlated
 `agent_failed` diagnostics retain the fence until the actual `agent_end` terminal boundary.
 
 ### Correlated steer acknowledgement (Q31)

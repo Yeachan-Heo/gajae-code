@@ -52,13 +52,22 @@ export interface HarnessSessionTransportCloseContext {
 	acknowledgeDirectOwnerStopReentry(): Promise<void>;
 }
 
+/** The prompt definitely did not run: it was refused before admission or never left this process. */
+export class PromptNotAdmittedError extends Error {
+	constructor(cause: Error) {
+		super(cause.message, { cause });
+		this.name = "PromptNotAdmittedError";
+	}
+}
+
 /** SDK-backed transport contract for a live harness session. */
 export interface HarnessSessionTransport {
 	getState(): Promise<SessionStateSnapshot>;
+	/** Throws PromptNotAdmittedError only with proof that the prompt did not run; any other error leaves it unknown. */
 	sendPrompt(prompt: string, options?: SendPromptOptions): Promise<PromptDispatchAck>;
 	eventCursor(): number;
-	/** Require a live start strictly after the cursor carrying the accepted commandId. */
-	waitForAgentStart(afterCursor: number, timeoutMs: number, commandId: string): Promise<{ cursor: number } | null>;
+	/** Require a live start strictly after the cursor and, when supplied, an exact command ID match. */
+	waitForAgentStart(afterCursor: number, timeoutMs: number, commandId?: string): Promise<{ cursor: number } | null>;
 	/** Host capability evidence; false rejects dispatch before sending. */
 	supportsPromptCorrelation?(): boolean;
 	/** Durable host lookup for a previously dispatched clientRef after owner loss. */
@@ -72,8 +81,14 @@ export interface HarnessSessionTransport {
 	 * `context.acknowledgeDirectOwnerStopReentry()` before its first await.
 	 */
 	close(context?: HarnessSessionTransportCloseContext): Promise<void>;
-	/** Return a synchronous disposer that fully severs this event subscription. */
-	onEventFrame?(listener: (frame: Record<string, unknown>) => void): () => void;
+	/** Initial SDK history, when this transport supports replay. Idle does not settle a missing command. */
+	readonly initialReplay?: "complete" | "gap";
+	/** The sole correlated successful SDK run in an uninterrupted replay, invalidated by later activity. */
+	readonly legacyCompletedCommandId?: string;
+	/** Complete SDK generation replayed from sequence one despite an initial generation-zero reset. */
+	readonly legacyReplayGeneration?: number;
+	/** Deliver a missed terminal only for the persisted command, never replay start evidence. */
+	onEventFrame?(listener: (frame: Record<string, unknown>) => void, resumeCommandId?: string): () => void;
 	isLive?(): boolean;
 	lastFrameAt?(): string | null;
 	getLastAssistantText?(): Promise<string | null>;
@@ -88,7 +103,8 @@ export interface AcceptanceResult {
 	preSubmitState: SessionStateSnapshot;
 }
 
-// Reserve the transport before polling idle state so one live start cannot acknowledge two prompts.
+// Both direct submit and operate use this entry point. Reserve the transport
+// before polling idle state so one live start cannot acknowledge two prompts.
 const accepting = new WeakSet<HarnessSessionTransport>();
 
 export async function singleFlightAccept(
@@ -101,13 +117,12 @@ export async function singleFlightAccept(
 	if (!busy) accepting.add(transport);
 	try {
 		const pre = await transport.getState();
-		const preSubmitCursor = transport.eventCursor();
 		if (busy || pre.isStreaming || pre.steeringQueueDepth > 0 || pre.followupQueueDepth > 0) {
 			return {
 				accepted: false,
 				reason: "pre-state-not-idle",
 				commandId: null,
-				preSubmitCursor,
+				preSubmitCursor: transport.eventCursor(),
 				agentStartCursor: null,
 				preSubmitState: pre,
 			};
@@ -117,21 +132,21 @@ export async function singleFlightAccept(
 				accepted: false,
 				reason: "unsupported-host:turn-prompt-correlation",
 				commandId: null,
-				preSubmitCursor,
+				preSubmitCursor: transport.eventCursor(),
 				agentStartCursor: null,
 				preSubmitState: pre,
 			};
 		}
 		const clientRef = crypto.randomUUID();
 		const promptDigest = crypto.createHash("sha256").update(prompt).digest("hex");
+		// The owner must commit its uncertainty marker before the SDK can have an effect.
+		// Frames arriving during that write cannot belong to this request.
 		if (hooks.beforeDispatch) await hooks.beforeDispatch({ clientRef, promptDigest });
-		const {
-			commandId,
-			turnId,
-			clientRef: acknowledgedClientRef,
-			ack,
-		} = await transport.sendPrompt(prompt, { clientRef });
-		if (ack !== true || !commandId) {
+		const preSubmitCursor = transport.eventCursor();
+		const { commandId, turnId, clientRef: acknowledgedClientRef, ack } = await transport.sendPrompt(prompt, {
+			clientRef,
+		});
+		if (ack === false) {
 			return {
 				accepted: false,
 				reason: "no-ack",
@@ -141,6 +156,7 @@ export async function singleFlightAccept(
 				preSubmitState: pre,
 			};
 		}
+		if (ack !== true || typeof commandId !== "string" || !commandId.trim()) throw new Error("invalid-prompt-ack");
 		if (acknowledgedClientRef !== undefined && acknowledgedClientRef !== clientRef) {
 			return {
 				accepted: false,

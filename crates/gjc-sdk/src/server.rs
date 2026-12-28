@@ -2500,6 +2500,7 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 			capabilities::TOOL_ACTIVITY_V1.into(),
 			capabilities::AWAITING_INPUT_V1.into(),
 			capabilities::EPHEMERAL_TURN_V1.into(),
+			capabilities::TURN_PROMPT_CORRELATION_V1.into(),
 		],
 		connection_id:    Some(connection_id.clone()),
 	};
@@ -5567,6 +5568,7 @@ mod tests {
 			capabilities::TOOL_ACTIVITY_V1,
 			capabilities::AWAITING_INPUT_V1,
 			capabilities::EPHEMERAL_TURN_V1,
+			capabilities::TURN_PROMPT_CORRELATION_V1,
 		]);
 
 		match next_server_msg(&mut ws).await {

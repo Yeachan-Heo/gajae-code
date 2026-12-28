@@ -131,11 +131,31 @@ function seedState(workspace: string): SessionState {
 		schemaVersion: SESSION_SCHEMA_VERSION,
 		sessionId: SID,
 		lifecycle: "started",
+		promptCommandId: null,
 		harness: "gajae-code",
 		handle,
 		retries: {},
 		blockers: [],
 		createdAt: now,
+		updatedAt: now,
+	};
+}
+
+function fullSeedHandle(workspace: string, now: string): SessionHandle {
+	return {
+		sessionId: SID,
+		harness: "gajae-code",
+		repo: workspace,
+		workspace,
+		branch: "feat/x",
+		base: null,
+		issueOrPr: null,
+		processHandle: { kind: "runtime-owner", ownerId: null, pid: null },
+		sdkHandle: { kind: "sdk-session-endpoint", sessionId: SID },
+		ownerHandle: { leasePath: path.join(workspace, "lease.json"), endpoint: null, heartbeatAt: null },
+		routerHandle: { kind: "default-in-owner", policy: "default", eventsPath: path.join(workspace, "events.jsonl") },
+		viewportHandle: { kind: "event-monitor", tmuxSessionName: null, viewOnly: true },
+		startedAt: now,
 		updatedAt: now,
 	};
 }
@@ -231,7 +251,11 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(beforeMatch?.lifecycle).toBe("observing");
 
 		transport.emitLifecycle("agent_end", "sdk-command-1");
-		await waitFor(async () => (await readSessionState(root, SID))?.pendingDispatch === undefined);
+		await waitFor(async () => {
+			const current = await readSessionState(root, SID);
+			const events = await readEvents(root, SID, 0);
+			return current?.pendingDispatch === undefined && events.some(event => event.kind === "rpc_agent_completed");
+		});
 		const settled = await readSessionState(root, SID);
 		expect(settled?.lifecycle).toBe("finalizing");
 		const events = await readEvents(root, SID, 0);
@@ -889,6 +913,73 @@ describe("durable harness dispatch reconciliation", () => {
 			reason: "dispatch-outcome-unknown",
 		});
 		expect(transport.sendCalls).toBe(0);
+	});
+
+	it("exempts a replacement-startup proof for a provably never-started legacy v1 session", async () => {
+		const state = seedState(root);
+		const now = new Date().toISOString();
+		await writeSessionState(root, {
+			...state,
+			schemaVersion: 1,
+			lifecycle: "started",
+			ownerNeverStarted: true,
+			handle: fullSeedHandle(root, now),
+			createdAt: now,
+			updatedAt: now,
+		});
+		const transport = new DurableHostTransport();
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start({ restore: true, tmuxSessionName: null });
+
+		expect(transport.sendCalls).toBe(0);
+		expect(transport.reconcileCalls).toBe(0);
+		const recovered = await readSessionState(root, SID);
+		expect(recovered?.schemaVersion).toBe(SESSION_SCHEMA_VERSION);
+		expect(recovered?.ownerNeverStarted).toBeUndefined();
+		expect(recovered?.lifecycle).toBe("observing");
+		expect(recovered?.blockers).toEqual([]);
+		const events = await readEvents(root, SID, 0);
+		expect(events.find(event => event.kind === "dispatch_reconcile_unresolved")).toBeUndefined();
+		const submit = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "first prompt after legacy bootstrap" },
+		})) as Record<string, unknown>;
+		expect(submit.ok).toBe(true);
+		expect((submit.evidence as Record<string, unknown>).accepted).toBe(true);
+	});
+
+	it("keeps an ambiguous legacy v1 started state fenced despite a stale never-started marker", async () => {
+		await writeSessionState(root, {
+			...seedState(root),
+			schemaVersion: 1,
+			lifecycle: "started",
+			ownerNeverStarted: true,
+			promptCommandId: "legacy-dispatch-command",
+		});
+		const transport = new DurableHostTransport();
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+
+		expect(transport.sendCalls).toBe(0);
+		const state = await readSessionState(root, SID);
+		expect(state?.schemaVersion).toBe(SESSION_SCHEMA_VERSION);
+		expect(state?.lifecycle).toBe("blocked");
+		expect(state?.blockers).toContain("dispatch-outcome-unknown");
+		const events = await readEvents(root, SID, 0);
+		expect(events.find(event => event.kind === "dispatch_reconcile_unresolved")).toMatchObject({
+			severity: "critical",
+			evidence: { reason: "legacy-dispatch-ambiguous", schemaVersion: 1 },
+		});
+		const refused = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "must not bypass legacy ambiguity" },
+		})) as Record<string, unknown>;
+		expect(refused.ok).toBe(false);
+		expect(refused.evidence).toMatchObject({
+			accepted: false,
+			submitted: false,
+			reason: "dispatch-outcome-unknown",
+		});
 	});
 
 	it("rechecks reconciliation when the transport reconnects during startup", async () => {

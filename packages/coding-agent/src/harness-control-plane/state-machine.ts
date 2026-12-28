@@ -32,10 +32,10 @@ export function canTransition(from: HarnessLifecycle, to: HarnessLifecycle): boo
 }
 
 export interface NextAllowedActionsOptions {
+	/** Restored commands awaiting terminal evidence or an unresolved dispatch fence. */
+	recoveryFence?: string | null;
 	/** Additional live-owner/RPC readiness gate for submit, e.g. rpc-not-idle. */
 	submitUnavailableReason?: string | null;
-	/** Unresolved durable dispatch fence; blocks submit and terminal/recovery actions. */
-	recoveryFence?: string | null;
 }
 
 export function submitUnavailableReason(
