@@ -470,7 +470,8 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 					// Keep independent public metadata, but do not resurrect a losing dynamic
 					// ID or bypass a subscription listing or explicit withdrawal.
 					const excluded = new Set(dynamicModels.map(model => model.id));
-					for (const id of accepted?.withheldModelIds ?? []) excluded.add(id);
+					const withheldModelIds = accepted?.fresh ? accepted.withheldModelIds : undefined;
+					for (const id of withheldModelIds ?? []) excluded.add(id);
 					const fallback =
 						options.providerId === "github-copilot"
 							? staticModels
@@ -485,10 +486,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						cacheFresh: accepted?.fresh ?? false,
 						cacheAuthoritative: accepted?.authoritative ?? false,
 						dynamicModelIds: accepted?.fresh && accepted.authoritative ? accepted.dynamicModelIds : undefined,
-						withheldModelIds:
-							options.cacheDynamicModelProvenance !== undefined && accepted?.fresh
-								? accepted.withheldModelIds
-								: undefined,
+						withheldModelIds,
 						fallbackSnapshotRejected: !accepted,
 					};
 				}

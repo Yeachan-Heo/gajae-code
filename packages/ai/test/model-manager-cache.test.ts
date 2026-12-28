@@ -2227,6 +2227,44 @@ describe("online-if-uncached model refresh", () => {
 	});
 
 	test.each([
+		0, 1,
+	])("a competing withdrawal filters public fallback only through its TTL (offset %i)", async offset => {
+		const providerId = "withdrawal-clock";
+		let clock = Date.now();
+		const options = {
+			providerId,
+			cacheTtlMs: CACHE_TTL_MS,
+			cacheDbPath,
+			now: () => clock,
+			cacheDynamicModelProvenance: "account",
+			staticModels: [model(providerId, "static")],
+		};
+		const result = await resolveProviderModels<Api>(
+			{
+				...options,
+				modelsDev: { fetch: async () => ({}), map: () => [model(providerId, "public")] },
+				fetchDynamicModelsWithWithdrawals: async () => {
+					await resolveProviderModels<Api>(
+						{
+							...options,
+							fetchDynamicModelsWithWithdrawals: async () => ({
+								models: [model(providerId, "kept")],
+								withheldModelIds: ["public"],
+							}),
+						},
+						"online",
+					);
+					clock += CACHE_TTL_MS + offset;
+					return { models: [model(providerId, "loser")] };
+				},
+			},
+			"online",
+		);
+		expect(result.models.map(m => m.id).sort()).toEqual(offset ? ["kept", "public", "static"] : ["kept", "static"]);
+		expect(result.withheldModelIds).toEqual(offset ? undefined : ["public"]);
+	});
+
+	test.each([
 		"expired",
 		"invalid models",
 		"invalid ids",
