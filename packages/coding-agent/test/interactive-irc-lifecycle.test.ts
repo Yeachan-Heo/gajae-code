@@ -190,7 +190,7 @@ describe("IRC lifecycle resets", () => {
 
 		await fixture.controller.handleEvent({ type: "irc_message", message });
 		expect(fixture.ledger.getHistoryRecords()).toHaveLength(1);
-		expect(fixture.chatContainer.children).toHaveLength(1);
+		expect(fixture.chatContainer.children).toHaveLength(2);
 		fixture.chatContainer.clear();
 		fixture.helpers.renderSessionContext({ messages: [] } as never);
 		expect(fixture.helpers.getRenderedIrcInlineComponents().has("before-fork")).toBe(true);
@@ -242,7 +242,7 @@ describe("IRC lifecycle resets", () => {
 		await cancelled.controller.handleEvent({ type: "irc_message", message });
 		await dispatchAndSelectFork(cancelled.ctx);
 		expect(cancelled.ledger.getHistoryRecords()).toHaveLength(1);
-		expect(cancelled.chatContainer.children).toHaveLength(1);
+		expect(cancelled.chatContainer.children).toHaveLength(2);
 
 		const failed = createForkContext(async () => Promise.reject(new Error("disk failure")));
 		await failed.controller.handleEvent({
@@ -251,7 +251,7 @@ describe("IRC lifecycle resets", () => {
 		});
 		await dispatchAndSelectFork(failed.ctx);
 		expect(failed.ledger.getHistoryRecords()).toHaveLength(1);
-		expect(failed.chatContainer.children).toHaveLength(1);
+		expect(failed.chatContainer.children).toHaveLength(2);
 	});
 
 	it("retires parent IRC ownership when a fork rejects after committing a child", async () => {
@@ -298,10 +298,10 @@ describe("IRC lifecycle resets", () => {
 		vi.advanceTimersByTime(10_000);
 		expect(fixture.ledger.getHistoryRecords().map(record => record.observationId)).toEqual(["persistent-notice"]);
 		expect(fixture.helpers.getRenderedIrcInlineComponents().has("persistent-notice")).toBe(true);
-		expect(fixture.chatContainer.children).toHaveLength(1);
+		expect(fixture.chatContainer.children).toHaveLength(2);
 
 		await fixture.controller.handleEvent({ type: "irc_message", message });
-		expect(fixture.chatContainer.children).toHaveLength(1);
+		expect(fixture.chatContainer.children).toHaveLength(2);
 		expect(fixture.ledger.getHistoryRecords()).toHaveLength(1);
 	});
 

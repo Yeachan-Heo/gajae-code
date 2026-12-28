@@ -3,7 +3,13 @@
  *
  * Subagents must call this tool to finish and return structured JSON output.
  */
-import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
+import type {
+	AgentTool,
+	AgentToolContext,
+	AgentToolResult,
+	AgentToolUpdateCallback,
+	RenderResultOptions,
+} from "@gajae-code/agent-core";
 import type { TSchema } from "@gajae-code/ai/types";
 import {
 	dereferenceJsonSchema,
@@ -14,6 +20,8 @@ import {
 	tryEnforceStrictSchema,
 	validateJsonSchemaValue,
 } from "@gajae-code/ai/utils/schema";
+import { type Component, Text } from "@gajae-code/tui";
+import type { Theme } from "../modes/theme/theme";
 import { wrapUntrustedContent } from "../session/messages";
 import { truncateMiddle, truncateTail } from "../session/streaming-output";
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
@@ -191,7 +199,33 @@ function wrapYieldParameters(dataSchema: Record<string, unknown>): Record<string
 	};
 }
 
-export class YieldTool implements AgentTool<TSchema, YieldDetails> {
+export function renderYieldCall(_args: unknown, _options: RenderResultOptions, uiTheme: Theme): Component {
+	return new Text(uiTheme.fg("toolTitle", uiTheme.bold("yield")), 0, 0);
+}
+
+export function renderYieldResult(
+	result: AgentToolResult<YieldDetails>,
+	_options: RenderResultOptions,
+	uiTheme: Theme,
+): Component {
+	const details = result.details as YieldDetails | undefined;
+	const aborted = details?.status === "aborted" || result.isError === true;
+	const text = result.content?.find(part => part.type === "text")?.text ?? "";
+	const detailText = aborted
+		? (details?.error ?? (text.replace(/^Task aborted:\s*/, "") || "Aborted"))
+		: text || "Result submitted.";
+	const icon = aborted ? uiTheme.status.error : uiTheme.status.success;
+	return new Text(
+		`${uiTheme.fg(aborted ? "error" : "success", icon)} ${uiTheme.fg("toolTitle", uiTheme.bold("yield"))} ${uiTheme.fg(
+			aborted ? "error" : "dim",
+			detailText,
+		)}`,
+		0,
+		0,
+	);
+}
+
+export class YieldTool implements AgentTool<TSchema, YieldDetails, Theme> {
 	readonly name = "yield";
 	readonly label = "Submit Result";
 	readonly description =
@@ -284,6 +318,14 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 
 		this.#validate = validate;
 		this.parameters = parameters;
+	}
+
+	renderCall(args: unknown, options: RenderResultOptions, uiTheme: Theme): Component {
+		return renderYieldCall(args, options, uiTheme);
+	}
+
+	renderResult(result: AgentToolResult<YieldDetails>, options: RenderResultOptions, uiTheme: Theme): Component {
+		return renderYieldResult(result, options, uiTheme);
 	}
 
 	async execute(

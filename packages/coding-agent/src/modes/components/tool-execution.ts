@@ -17,7 +17,6 @@ import {
 	sliceByColumn,
 	TERMINAL,
 	Text,
-	type TUI,
 	visibleWidth,
 } from "@gajae-code/tui";
 import { getProjectDir, logger, sanitizeText } from "@gajae-code/utils";
@@ -736,6 +735,11 @@ export function hubReceiptOptions(name: string, ctx: InteractiveModeContext): To
 	};
 }
 
+export interface ToolExecutionRenderHost {
+	requestRender(force?: boolean, source?: string): void;
+	getLiveTranscriptRowBudget?(): number;
+}
+
 export interface ToolExecutionOptions {
 	showImages?: boolean; // default: true (only used if terminal supports images)
 	/** Effective app.session.observe binding, supplied by the owning UI. */
@@ -809,7 +813,7 @@ export class ToolExecutionComponent extends Container {
 	#callOnly = false;
 	#tool?: AgentTool;
 	#intentArgVisibility?: IntentArgumentVisibility;
-	#ui: TUI;
+	#ui: ToolExecutionRenderHost;
 	#cwd: string;
 	/** Set when `cwd` is beneath a confined session root; edit previews then read through its pinned walk. */
 	#confinement: WorkspaceConfinement | undefined;
@@ -868,7 +872,7 @@ export class ToolExecutionComponent extends Container {
 		args: any,
 		options: ToolExecutionOptions = {},
 		tool: AgentTool | undefined,
-		ui: TUI,
+		ui: ToolExecutionRenderHost,
 		cwd: string = getProjectDir(),
 		_toolCallId?: string,
 	) {
@@ -1273,7 +1277,7 @@ export class ToolExecutionComponent extends Container {
 
 	#liveTranscriptRowBudget(): number | undefined {
 		if (!this.#isPartial) return undefined;
-		const getBudget = (this.#ui as { getLiveTranscriptRowBudget?: () => number }).getLiveTranscriptRowBudget;
+		const getBudget = this.#ui.getLiveTranscriptRowBudget;
 		return typeof getBudget === "function" ? Math.max(1, getBudget.call(this.#ui)) : undefined;
 	}
 

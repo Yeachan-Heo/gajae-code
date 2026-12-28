@@ -7,7 +7,7 @@
  * stay in their respective files.
  */
 
-import { type Component, Container, Loader, Spacer, Text, type TUI } from "@gajae-code/tui";
+import { type Component, Container, Loader, type LoaderHost, Spacer, Text } from "@gajae-code/tui";
 import { getSymbolTheme, theme } from "../../modes/theme/theme";
 import { formatTruncationFooter, type TruncationMeta } from "../../tools/output-meta";
 import { DynamicBorder } from "./dynamic-border";
@@ -26,7 +26,7 @@ export type ExecutionColorKey = "dim" | "bashMode" | "pythonMode";
  */
 export function buildExecutionFrame(
 	parent: Container,
-	ui: TUI,
+	ui: LoaderHost,
 	colorKey: ExecutionColorKey,
 ): { contentContainer: Container; loader: Loader } {
 	const borderColor = (str: string) => theme.fg(colorKey, str);
