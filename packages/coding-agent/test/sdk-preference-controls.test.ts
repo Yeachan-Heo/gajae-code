@@ -41,8 +41,11 @@ import {
 	SdkPreferenceError,
 } from "../src/sdk/preference-controls";
 import { createAgentSession } from "../src/sdk/session";
+import { ManagedSessionScopeTestHooks } from "../src/sdk/session-readonly/scope";
+import { captureTranscriptDeleteIdentity, deleteSessionTranscript } from "../src/sdk/transcript-delete";
 import { AgentSession, type AgentSessionEvent } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
+import { ManagedSessionDeletionInProgressError } from "../src/session/internal/managed-session-delete-barrier";
 import {
 	ManagedAppendNoSpaceError,
 	ManagedAppendRepairUnavailableError,
@@ -50,6 +53,7 @@ import {
 	ManagedSessionDescendantStore,
 } from "../src/session/internal/managed-session-storage";
 import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
+import { SessionOwnershipTestHooks } from "../src/session/session-ownership";
 import { FileSessionStorage, MemorySessionStorage } from "../src/session/session-storage";
 import { TaskTool } from "../src/task";
 import * as discoveryModule from "../src/task/discovery";
@@ -2286,6 +2290,79 @@ describe("SDK preference controls", () => {
 			expect(owner.promoteDefaultModelSelection(await stage())).toEqual({ kind: "promoted" });
 		} finally {
 			await owner.close();
+		}
+	});
+
+	function deleteManagedFixtureTranscript(owner: SessionManager, file: string) {
+		return deleteSessionTranscript(file, {
+			expectedSessionId: owner.getSessionId(),
+			expectedIdentity: captureTranscriptDeleteIdentity(file),
+			managed: true,
+			owner: { surface: "sdk" },
+		});
+	}
+
+	it.each(["success", "failure"] as const)("releases the temporary cold rollback owner on %s", async outcome => {
+		if (process.platform === "win32") return;
+		const f = await fixture(true, true, undefined, undefined, true);
+		await activateCold(f);
+		const owner = f.session.sessionManager;
+		const file = owner.getSessionFile()!;
+		const snapshot = await owner.captureRollbackState();
+		expect(snapshot.coldRestoreFile).toBe(file);
+		if (outcome === "failure") {
+			const previous = SessionManagerTestHooks.beforeColdRollbackCommit;
+			SessionManagerTestHooks.beforeColdRollbackCommit = () => {
+				throw new Error("injected rollback refusal");
+			};
+			try {
+				await expect(owner.restoreRollbackState(snapshot)).rejects.toThrow("injected rollback refusal");
+			} finally {
+				SessionManagerTestHooks.beforeColdRollbackCommit = previous;
+			}
+		} else await owner.restoreRollbackState(snapshot);
+		expect(await owner.closeStrict()).toEqual({ kind: "closed" });
+		expect((await deleteManagedFixtureTranscript(owner, file)).transcriptCommitted).toBe(true);
+		expect(await Bun.file(file).exists()).toBe(false);
+	});
+
+	it.each(["hot", "cold"] as const)("blocks %s managed selection during verified deletion", async mode => {
+		if (mode === "cold" && process.platform === "win32") return;
+		const previousMode = SessionOwnershipTestHooks.mode;
+		const previousRelease = ManagedSessionScopeTestHooks.beforeManagedLockRelease;
+		SessionOwnershipTestHooks.mode = "off";
+		try {
+			const f = await fixture(true, true, undefined, undefined, true);
+			const owner = f.session.sessionManager;
+			if (mode === "cold") await activateCold(f);
+			else owner.setSessionMemoryMode("off");
+			const file = owner.getSessionFile()!;
+			const before = await Bun.file(file).text();
+			const leaf = owner.getLeafId();
+			const stage = await owner.stageDefaultModelSelection("fixture/nested/second", Effort.High);
+			expect(stage.boundedCold).toBe(mode === "cold");
+			let result: ReturnType<typeof owner.promoteDefaultModelSelection> | undefined;
+			ManagedSessionScopeTestHooks.beforeManagedLockRelease = async () => {
+				result ??= owner.promoteDefaultModelSelection(stage);
+			};
+			try {
+				await expect(deleteManagedFixtureTranscript(owner, file)).rejects.toThrow("live session manager");
+			} finally {
+				ManagedSessionScopeTestHooks.beforeManagedLockRelease = previousRelease;
+			}
+			expect(result).toMatchObject({
+				kind: "not_promoted",
+				error: expect.any(ManagedSessionDeletionInProgressError),
+			});
+			expect(await Bun.file(file).text()).toBe(before);
+			expect(owner.getLeafId()).toBe(leaf);
+			expect(f.session.model).toBe(first);
+			expect(owner.hasUncertainTranscriptWrite()).toBe(false);
+			expect(owner.getLatchedPersistenceFailure()).toBeUndefined();
+			expect(owner.promoteDefaultModelSelection(stage)).toEqual({ kind: "promoted" });
+			expect(await Bun.file(file).text()).toContain('"model":"fixture/nested/second"');
+		} finally {
+			SessionOwnershipTestHooks.mode = previousMode;
 		}
 	});
 

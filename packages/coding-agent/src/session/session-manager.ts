@@ -2837,7 +2837,7 @@ function isManagedAppendRepairUnavailable(error: unknown): boolean {
 	return false;
 }
 
-// Only the two transcript write gates prove deletion refused publication. A deletion
+// Only transcript write gates prove deletion refused publication. A deletion
 // error from downstream work must still latch like any other uncertain failure.
 class DeletionWriteRefusal extends ManagedSessionDeletionInProgressError {}
 
@@ -10659,6 +10659,7 @@ export class SessionManager {
 		candidate.#memoryGuardCheckpointBlobs = this.#memoryGuardCheckpointBlobs;
 		let installed = false;
 		const disposeCandidate = (): void => {
+			SessionManager.#unregisterLiveManager(candidate);
 			const residentStore = candidate.#residentTextBlobStore;
 			candidate.#residentTextBlobStore = new MemoryBlobStore();
 			candidate.#disposeResidentTextStore(residentStore);
@@ -10796,8 +10797,11 @@ export class SessionManager {
 			if (!installed) managedTransition?.rollback();
 			throw error;
 		} finally {
-			managedTransition?.dispose();
-			disposeCandidate();
+			try {
+				managedTransition?.dispose();
+			} finally {
+				disposeCandidate();
+			}
 		}
 	}
 	captureState(): SessionManagerStateSnapshot {
@@ -20421,6 +20425,7 @@ export class SessionManager {
 				let attemptedBytes: Buffer | undefined;
 				let write: TranscriptWriteAttempt | undefined;
 				try {
+					checkManagedWriteBarrier(this.#sessionFile);
 					this.#ownershipClaims.checkWrite("default model promotion");
 					if (stage.boundedCold) {
 						if (!stage.managedAppendExpectation) throw new Error("Managed bounded append expectation is missing");
@@ -20459,6 +20464,7 @@ export class SessionManager {
 					}
 				} catch (error) {
 					transition.dispose();
+					if (error instanceof DeletionWriteRefusal) return { kind: "not_promoted", error };
 					if (write?.handedOff) this.#noteUncertainTranscriptWrite();
 					if (isManagedNearLimitFailure(error)) {
 						const entryBytes = (() => {
