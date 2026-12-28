@@ -608,6 +608,8 @@ export interface SessionStorage extends SessionStorageReader {
 	openBufferedWriter?(path: string, options?: SessionStorageWriterOpenOptions): SessionStorageBufferedWriter;
 	/** Open a staged streaming writer for one immutable one-shot destination (additive). */
 	openStagedWriter?(path: string, options?: SessionStorageWriterOpenOptions): StagedStreamingWriter;
+	/** Filesystem backends serialize rename with sibling cleanup. Virtual stores have no host pathname. */
+	acquireTranscriptPublicationLockSync?(file: string): SessionStorageExclusiveLock;
 	/** Acquire an owner-bound exclusive lock; returns undefined while another owner holds it. */
 	acquireExclusiveLockSync?(
 		path: string,
@@ -3183,6 +3185,12 @@ function reclaimStaleSessionStorageLockSync(lockPath: string): boolean {
 }
 
 export class FileSessionStorage extends FileSessionReader implements SessionStorage {
+	acquireTranscriptPublicationLockSync(file: string): SessionStorageExclusiveLock {
+		const lock = acquireTranscriptAppendLockSync(this, file);
+		if (!lock) throw new Error("Transcript publication lock is unavailable");
+		return lock;
+	}
+
 	acquireExclusiveLockSync(
 		lockPath: string,
 		options?: { securityContext?: SessionStorageSecurityContext },

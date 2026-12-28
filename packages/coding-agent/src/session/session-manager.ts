@@ -20007,7 +20007,7 @@ export class SessionManager {
 						// with absent transcript cleanup. Repairs already hold this lock.
 						const publicationLock = repairLock
 							? undefined
-							: acquireTranscriptAppendLockSync(this.#storage, sessionFile);
+							: this.#storage.acquireTranscriptPublicationLockSync?.(sessionFile);
 						try {
 							if (write) write.handedOff = true;
 							const replacement = this.#replaceSessionFileSync(tempPath, sessionFile);

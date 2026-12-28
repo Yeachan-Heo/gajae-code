@@ -391,7 +391,11 @@ test("an explicit writer publishes under the cleanup lock and bracketed names ar
 	const rename = storage.renameSync.bind(storage);
 	let publishing = false;
 	using _rename = vi.spyOn(storage, "renameSync").mockImplementation((from, to) => {
-		if (to === file) publishing = tracking.active() === 1 && locks.at(-1) === locks[0];
+		if (to === file) {
+			const competing = new FileSessionStorage().acquireExclusiveLockSync(locks[0]!);
+			competing?.releaseSync();
+			publishing = !competing && tracking.active() === 1 && locks.at(-1) === locks[0];
+		}
 		return rename(from, to);
 	});
 	try {
