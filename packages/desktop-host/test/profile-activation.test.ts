@@ -69,6 +69,16 @@ async function fixture() {
 	const prototype = Object.getPrototypeOf(control.session.modelRegistry) as typeof control.session.modelRegistry;
 	const original = prototype.refresh;
 	const strategies: string[] = [];
+	const originalProvider = prototype.refreshProvider;
+	const providerRefresh = vi.spyOn(prototype, "refreshProvider").mockImplementation(function (
+		this: typeof prototype,
+		provider,
+		_strategy,
+		scope,
+		options,
+	) {
+		return originalProvider.call(this, provider, "offline", scope, options);
+	});
 	vi.spyOn(prototype, "refresh").mockImplementation(function (this: typeof prototype, strategy, credentialSessionId) {
 		strategies.push(strategy ?? "default");
 		// Preserve actual registry parsing while forbidding provider network discovery.
@@ -100,7 +110,7 @@ async function fixture() {
 		resources.push(resource);
 		return resource;
 	};
-	return { directory, cwd, agentDir, control, create, strategies };
+	return { directory, cwd, agentDir, control, create, strategies, providerRefresh };
 }
 
 describe("public SDK embedding initialization", () => {
@@ -222,7 +232,13 @@ describe("public SDK embedding initialization", () => {
 	test("persisted role selectors missing from the offline catalog request SDK discovery", async () => {
 		const f = await fixture();
 		await Bun.write(path.join(f.agentDir, "config.yml"), "modelRoles:\n  executor: fixture/missing:high\n");
-		await f.create();
-		expect(f.strategies).toContain("online");
+		const result = await f.create();
+		expect(f.providerRefresh).toHaveBeenCalledWith(
+			"fixture",
+			"online-if-uncached",
+			result.session.credentialSessionId,
+			{ refreshOAuth: false },
+		);
+		expect(f.strategies).not.toContain("online");
 	});
 });

@@ -56,7 +56,7 @@ const ids = (models: readonly DesktopModel[]) => models.map(model => model.id).s
 describe("desktop canonical model availability", () => {
 	let environment: NodeJS.ProcessEnv;
 	let previousAgentDir: string;
-	let originalRefresh: ModelRegistry["refresh"];
+	const originalRefresh = ModelRegistry.prototype.refresh;
 	const cleanups: Array<() => Promise<void>> = [];
 	beforeEach(() => {
 		environment = { ...process.env };
@@ -64,7 +64,6 @@ describe("desktop canonical model availability", () => {
 		process.env.GJC_DESKTOP_ISOLATED = "1";
 		// Do not probe provider/credential endpoints: exercise the real offline
 		// catalog refresh while downgrading only the host's startup online request.
-		originalRefresh = ModelRegistry.prototype.refresh;
 		vi.spyOn(ModelRegistry.prototype, "refresh").mockImplementation(function (
 			this: ModelRegistry,
 			_strategy,
@@ -291,11 +290,16 @@ describe("desktop canonical model availability", () => {
 			value => ({ status: "resolved", value }),
 			(error: Error) => ({ status: "rejected", message: error.message }),
 		);
+		await entered.promise;
+		// Deletion disposes the session, then joins in-flight refreshes before releasing the registry.
+		const deletion = call("session.delete", { sessionId: first.id });
 		try {
-			await entered.promise;
-			await call("session.delete", { sessionId: first.id });
+			const deadline = performance.now() + 5000;
+			while (!sdk.sessionLifecycle.disposed && performance.now() < deadline) await Bun.sleep(10);
+			expect(sdk.sessionLifecycle.disposed).toBe(true);
 		} finally {
 			release.resolve();
+			await deletion;
 		}
 		expect(await pending).toEqual({ status: "rejected", message: "Session changed while refreshing model catalog" });
 	});
