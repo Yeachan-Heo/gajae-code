@@ -70,7 +70,9 @@ describe("task agent visibility", () => {
 			"Other configured agents (project, user, plugin) may also be available; calling with an unknown `agent` lists the agents callable in this session.",
 		);
 		expect(description).toContain("Bundled role names: executor, architect, planner, critic.");
-		expect(description).toContain("Local project and user agent definitions can override bundled roles. Marketplace agents with a bundled role name are shadowed by the bundled definition.");
+		expect(description).toContain(
+			"For same-name roles, priority is local project/user definitions, then bundled roles, then marketplace agents.",
+		);
 		for (const agent of loadBundledAgents()) {
 			expect(description).not.toContain(agent.description);
 		}

@@ -63,7 +63,7 @@ Parallel when tasks touch disjoint files, are independent refactors/tests, or ne
 {{#if spawningDisabled}}
 Agent spawning is disabled for this context.
 {{else}}
-Bundled role names: {{#list agents join=", "}}{{name}}{{/list}}. Local project and user agent definitions can override bundled roles. Marketplace agents with a bundled role name are shadowed by the bundled definition.
+Bundled role names: {{#list agents join=", "}}{{name}}{{/list}}. For same-name roles, priority is local project/user definitions, then bundled roles, then marketplace agents.
 Other configured agents (project, user, plugin) may also be available; calling with an unknown `agent` lists the agents callable in this session.
 {{/if}}
 </agents>
