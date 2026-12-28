@@ -3845,6 +3845,7 @@ interface CanonicalMessageAdmission {
 	completion: Promise<void>;
 	completed: boolean;
 	succeeded: boolean;
+	humanStopGeneration: number;
 	failure?: unknown;
 	succeed: () => void;
 	fail: (error: unknown) => void;
@@ -11122,6 +11123,7 @@ export class AgentSession {
 			completion: completion.promise,
 			completed: false,
 			succeeded: false,
+			humanStopGeneration: this.#humanGoalStopGeneration,
 			succeed: () => {
 				if (admission.completed) return;
 				admission.completed = true;
@@ -11950,7 +11952,7 @@ export class AgentSession {
 							);
 						}
 						if (event.message.role === "custom" && event.message.attribution === "user") {
-							await this.#clearStoppedHistoryFence();
+							await this.#clearStoppedHistoryFence(canonicalAdmission);
 						}
 					} catch (error) {
 						this.#abortRunForPublicationFailure("custom message append", error);
@@ -11977,7 +11979,7 @@ export class AgentSession {
 					);
 					if (event.message.role === "user") this.#noteSessionRecapUserMessage(event.message, appendedEntryId);
 					if (event.message.role === "user" || event.message.role === "developer") {
-						await this.#clearStoppedHistoryFence();
+						await this.#clearStoppedHistoryFence(canonicalAdmission);
 					}
 				} catch (error) {
 					canonicalAdmission?.fail(error);
@@ -13588,7 +13590,11 @@ export class AgentSession {
 		return (await this.#goalSessionHeld()) || (await this.#goalContinuationHeld());
 	}
 
-	async #clearStoppedHistoryFence(): Promise<void> {
+	async #clearStoppedHistoryFence(admission?: CanonicalMessageAdmission): Promise<void> {
+		// A message admitted before the latest human stop belongs to the stopped turn;
+		// if it completes behind a contended canonical predecessor it must not turn the
+		// newer stopped-history marker back into resumed.
+		if (admission && admission.humanStopGeneration !== this.#humanGoalStopGeneration) return;
 		try {
 			await clearStoppedHistoryFence(this.sessionManager.getCwd(), this.sessionManager.getSessionId());
 		} catch (error) {

@@ -3,6 +3,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
+import type { ToolResultMessage } from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { getAgentDir, getConfigRootDir, setAgentDir, TempDir } from "@gajae-code/utils";
@@ -104,7 +105,7 @@ async function harness(
 	busyPromptMode: "steer" | "queue" = "steer",
 	seedPlan = true,
 	hosted = true,
-	options?: { providerSessionId?: string; goal?: "user" | "none" },
+	options?: { providerSessionId?: string; goal?: "user" | "none"; preAdmissionArtifactSpill?: boolean },
 ): Promise<UltragoalHumanStopHarness> {
 	const root = TempDir.createSync("@gjc-human-stop-");
 	const auth = await AuthStorage.create(path.join(root.path(), "auth.db"));
@@ -146,6 +147,7 @@ async function harness(
 		"goal.continuationModes": ["interactive"],
 		"compaction.enabled": false,
 		"todo.reminders": false,
+		...(options?.preAdmissionArtifactSpill ? { "tools.preAdmissionArtifactSpill": true } : {}),
 		busyPromptMode,
 	});
 	const registry = new ModelRegistry(auth);
@@ -1700,6 +1702,51 @@ describe("human-authoritative Ultragoal stop", () => {
 			if (fresh) await fresh;
 			await stopping.catch(() => {});
 		}
+	}, 15000);
+
+	test("a pre-stop user message waiting behind canonical admission does not clear the stopped-history fence", async () => {
+		const h = await harness("steer", false, true, { goal: "user", preAdmissionArtifactSpill: true });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const spillEntered = Promise.withResolvers<void>();
+		const spillGate = Promise.withResolvers<void>();
+		const saveArtifact = h.manager.saveArtifact.bind(h.manager);
+		vi.spyOn(h.manager, "saveArtifact").mockImplementation(async (...args) => {
+			spillEntered.resolve();
+			await spillGate.promise;
+			return saveArtifact(...args);
+		});
+		const toolResult: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "pre-stop-spill",
+			toolName: "read",
+			content: [{ type: "text", text: "x".repeat(50_000) }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+		h.session.agent.emitExternalEvent({ type: "message_end", message: toolResult });
+		h.session.agent.emitExternalEvent({
+			type: "message_end",
+			message: { role: "user", content: "Pre-stop stopped-turn message", timestamp: Date.now() },
+		});
+		try {
+			await spillEntered.promise;
+			await h.stop();
+			expect(h.errors).toEqual([]);
+			expect(await stoppedHistoryFenceExists(cwd, sessionId)).toBe(true);
+		} finally {
+			spillGate.resolve();
+		}
+		await h.session.awaitSessionSettlement();
+		expect(
+			h.manager
+				.getBranch()
+				.filter(entry => entry.type === "message")
+				.map(entry => entry.message.role),
+		).toContain("user");
+		expect(await stoppedHistoryFenceExists(cwd, sessionId)).toBe(true);
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+		expect(await h.session.retry()).toBe(false);
 	}, 15000);
 
 	test("a prompt cancelled while waiting for stop publication does not start afterward", async () => {
