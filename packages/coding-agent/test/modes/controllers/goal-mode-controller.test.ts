@@ -728,6 +728,45 @@ describe("GoalModeController", () => {
 		expect(warnings).toEqual([]);
 	});
 
+	test("a stale restore preserves a same-session replacement goal created during the confirmed cancellation check", async () => {
+		const goalA = restoreGoal("goal-a", "First");
+		const goalB = restoreGoal("goal-b", "Second");
+		const cancellationEntered = Promise.withResolvers<void>();
+		const cancellationRelease = Promise.withResolvers<boolean>();
+		let cancelChecks = 0;
+		const session = restoreSessionMock({
+			goal: goalA,
+			isGoalRunCancelled: async () => {
+				cancelChecks++;
+				if (cancelChecks === 1) return false;
+				if (cancelChecks === 2) return true;
+				cancellationEntered.resolve();
+				return cancellationRelease.promise;
+			},
+			onThreadResumed: async () => ({ goal: goalA, enabled: true }),
+		});
+		const { controller, gate, warnings } = restoreHarness(
+			() => session,
+			() => "a",
+		);
+
+		const stale = controller.restoreFromSession(restoreContext(goalA));
+		await cancellationEntered.promise;
+		await session.setGoalModeState({ enabled: true, mode: "active", goal: goalB });
+		await controller.handleSessionEvent({
+			type: "goal_updated",
+			goal: goalB,
+			state: { enabled: true, mode: "active", goal: goalB },
+		} as unknown as Parameters<GoalModeController["handleSessionEvent"]>[0]);
+		cancellationRelease.resolve(false);
+
+		expect(await stale).toBe(false);
+		expect(session.getGoalModeState()).toMatchObject({ enabled: true, goal: { id: "goal-b", status: "active" } });
+		expect(controller.enabled).toBe(true);
+		expect(gate.activeMode).toBe("goal");
+		expect(warnings).toEqual([]);
+	});
+
 	test("a restore cannot install its saved goal over a replacement created during the initial cancellation check", async () => {
 		const goalA = restoreGoal("goal-a", "First");
 		const goalB = restoreGoal("goal-b", "Second");

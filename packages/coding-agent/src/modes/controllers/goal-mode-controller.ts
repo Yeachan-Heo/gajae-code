@@ -401,11 +401,13 @@ export class GoalModeController {
 				const restorationGoalId = restored?.goal?.id ?? savedGoal?.id;
 				if (currentState?.goal && restorationGoalId && currentState.goal.id !== restorationGoalId) return false;
 				this.#clearRestoredState();
+				const goalOwnerBeforeConfirmedCancellationCheck = this.#goalOwnerId(session);
 				const confirmedCancelled =
 					!currentState?.goal || (currentState.goal.status !== "active" && currentState.goal.status !== "paused")
 						? true
 						: await session.isGoalRunCancelled({ confirmedOnly: true, goal: savedGoal });
 				if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
+				if (this.#goalOwnerId(session) !== goalOwnerBeforeConfirmedCancellationCheck) return false;
 				if (
 					!confirmedCancelled &&
 					currentState?.goal &&
