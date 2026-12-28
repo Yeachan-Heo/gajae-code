@@ -976,10 +976,6 @@ function spillNamespaceStartsWith(candidate: string, prefix: string, caseInsensi
 	return caseInsensitive ? candidate.toLowerCase().startsWith(prefix.toLowerCase()) : candidate.startsWith(prefix);
 }
 
-function spillNamespacePathsEqual(left: string, right: string, caseInsensitive: boolean): boolean {
-	return left === right || (caseInsensitive && left.toLowerCase() === right.toLowerCase());
-}
-
 function derivedPathPresent(pathname: string): boolean {
 	try {
 		fs.lstatSync(pathname);
@@ -3656,6 +3652,22 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				})
 			)
 				continue;
+			// Windows directories can be case-sensitive. A folded match is only a
+			// candidate until its transcript spelling names the same live file.
+			const ownerPath = resolvedCandidate.slice(0, resolved.length);
+			if (ownerPath !== resolved) {
+				let owner: fs.BigIntStats;
+				try {
+					owner = fs.lstatSync(ownerPath, { bigint: true });
+				} catch (error) {
+					if (isEnoent(error)) continue;
+					throw new SessionDeleteVerificationError("stat", "Spill owner could not be inspected", {
+						cause: toError(error),
+					});
+				}
+				if (!owner.isFile() || owner.dev !== transcriptIdentity.dev || owner.ino !== transcriptIdentity.ino)
+					continue;
+			}
 			// A neighboring transcript's artifact directory (`<other>.jsonl` stripped)
 			// can share our spill prefix; it belongs to that live transcript.
 			if (isLiveNeighborTranscriptArtifactsDirectory(resolvedCandidate)) continue;
@@ -3753,7 +3765,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		};
 		const assertTranscriptAbsent = (): void => {
 			try {
-				fs.lstatSync(resolved);
+				fs.lstatSync(authorization.transcriptPath);
 			} catch (error) {
 				if (isEnoent(error)) return;
 				throw new SessionDeleteVerificationError("stat", "Transcript path could not be revalidated", {
@@ -3773,7 +3785,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				);
 			if (!resolved.endsWith(".jsonl"))
 				throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
-			if (!spillNamespacePathsEqual(authorization.transcriptPath, resolved, caseInsensitiveSpillPaths))
+			if (authorization.transcriptPath !== resolved)
 				throw new SessionDeleteVerificationError(
 					"containment",
 					"Derived artifact authorization is bound to another transcript path",
@@ -3809,7 +3821,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				activeSpill = spill;
 				if (
 					spill.path !== path.resolve(spill.path) ||
-					!spillNamespacePathsEqual(path.dirname(spill.path), directory, caseInsensitiveSpillPaths) ||
+					path.dirname(spill.path) !== directory ||
 					!spillNamespaceStartsWith(spill.path, spillPrefix, caseInsensitiveSpillPaths) ||
 					!isDerivedSessionMemoryFile(spill.path, resolved, {
 						caseInsensitive: caseInsensitiveSpillPaths,
@@ -3823,7 +3835,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				const planned = spill.plannedQuarantinePath;
 				if (
 					planned !== path.resolve(planned) ||
-					!spillNamespacePathsEqual(path.dirname(planned), directory, caseInsensitiveSpillPaths) ||
+					path.dirname(planned) !== directory ||
 					!path.basename(planned).startsWith(".gjc-delete-spill-") ||
 					planned === spill.path
 				)

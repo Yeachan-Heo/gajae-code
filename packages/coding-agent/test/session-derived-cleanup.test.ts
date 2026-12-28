@@ -1203,6 +1203,38 @@ describe("session derived artifact cleanup", () => {
 		expect(fs.readFileSync(neighborTranscript, "utf8")).toBe('{"type":"session"}\n');
 	});
 
+	it("binds win32 cleanup and retries to the captured spelling in a case-sensitive directory", async () => {
+		const fixture = makeFixture("Session.jsonl");
+		const owned = writeSpill(fixture, "idx", "owned\n");
+		const other = path.join(fixture.sessionsDir, "session.jsonl");
+		const foreign = `${other}.spill.tail`;
+		fs.writeFileSync(foreign, "foreign\n");
+		await fixture.storage.listFilesByMtime(fixture.sessionsDir, "*.jsonl");
+		// Model an absent lowercase spelling even on case-insensitive hosts.
+		const lstatSync = fs.lstatSync.bind(fs);
+		vi.spyOn(fs, "lstatSync").mockImplementation(((pathname: fs.PathLike, options?: unknown) => {
+			if (pathname === other) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+			return lstatSync(pathname, options as never);
+		}) as typeof fs.lstatSync);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		try {
+			const authorization = await authorize(fixture, [owned]);
+			const cleanup = (pathname: string) => fixture.storage.deleteSessionDerivedArtifacts(pathname, authorization);
+			expect(expectPending(await cleanup(other)).kind).toBe("containment");
+			expect(expectPending(await cleanup(fixture.transcriptPath)).kind).toBe("identity");
+			expect(fs.readFileSync(owned, "utf8")).toBe("owned\n");
+			removeTranscript(fixture);
+			expect(expectPending(await cleanup(other)).kind).toBe("containment");
+			expect(fs.readFileSync(owned, "utf8")).toBe("owned\n");
+			expect(await cleanup(fixture.transcriptPath)).toEqual({ kind: "cleaned" });
+			expect(pathExists(owned)).toBe(false);
+			expect(fs.readFileSync(foreign, "utf8")).toBe("foreign\n");
+		} finally {
+			if (platform) Object.defineProperty(process, "platform", platform);
+		}
+	});
+
 	it("authorizes and cleans spills for a case-variant transcript spelling on win32", async () => {
 		const fixture = makeFixture("Session.jsonl");
 		const actualSpill = writeSpill(fixture, "idx", "index\n");
