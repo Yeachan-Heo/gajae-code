@@ -565,16 +565,24 @@ describe("anchored conversation during normal CLI interaction", () => {
 		});
 	}
 
-	for (const shape of ["short", "wrapped", "border", "border after suffix growth", "border after header swap"]) {
+	for (const shape of [
+		"short",
+		"wrapped",
+		"border",
+		"border after suffix growth",
+		"border after header swap",
+		"border with retained cursor",
+	]) {
 		it(`keeps the last body fragment once when a split reaches the editor (${shape})`, async () => {
-			class Host extends VirtualTerminal {
-				override readonly resizeReflow = "all" as const;
-			}
+			const retained = shape === "border with retained cursor";
 			const border = shape.startsWith("border");
 			const swap = shape === "border after header swap";
-			let compact = swap || shape === "border after suffix growth";
+			let compact = swap || retained || shape === "border after suffix growth";
 			const history = swap ? ["shell", "H"] : ["shell"];
-			const term = new Host(12, border ? 5 : 3, { isProcessTerminal: true, reflowCursorLine: true });
+			class Host extends VirtualTerminal {
+				override readonly resizeReflow = retained ? ("except-cursor" as const) : ("all" as const);
+			}
+			const term = new Host(12, border ? 5 : 3, { isProcessTerminal: true, reflowCursorLine: !retained });
 			const tui = new TUI(term, undefined, { widthSettleMs: 5 });
 			const chat = new Container();
 			const text = border

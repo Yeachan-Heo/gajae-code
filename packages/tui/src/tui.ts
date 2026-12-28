@@ -5682,6 +5682,15 @@ export class TUI extends Container {
 		return Math.max(0, height - suffixLineCount - noticeRows);
 	}
 
+	#suffixCanReflow(lines: string[], start: number, cursor: number | undefined, width: number): boolean {
+		if (this.terminal.resizeReflow !== "except-cursor") return this.terminal.resizeReflow === "all";
+		// Even a one-column split wraps a full-width border outside the cursor row.
+		for (let row = start; row < lines.length; row++) {
+			if (row !== cursor && Bun.stringWidth(this.#unpaddedRow(lines[row]!)) >= width) return true;
+		}
+		return false;
+	}
+
 	#mayClipOnResize(): boolean {
 		return this.terminal.resizeReflow === undefined || this.terminal.resizeReflow === "clip";
 	}
@@ -7966,14 +7975,13 @@ export class TUI extends Container {
 				mappedBody = true;
 			}
 		}
-		// Full reflow can push the entire frame into history, including the
-		// cursor line. Admit rows hidden by a taller editor before that happens.
-		// Compare after mapping: a shrinking header can offset footer growth.
-		// Other hosts keep draft-only layout changes reversible until a split.
+		// Compare after header remapping. Admit hidden rows before a wrapping
+		// editor can displace later text, but leave tool disclosures temporary.
 		if (
 			this.#inspectionSource?.kind === "suffix" &&
 			(width < frontierPreviousWidth ||
-				(this.terminal.resizeReflow === "all" && naturalViewportTop > this.#nativeScrollbackViewportTop))
+				(naturalViewportTop > this.#nativeScrollbackViewportTop &&
+					this.#suffixCanReflow(newLines, nextTranscriptLineCount, cursorPos?.row, width)))
 		) {
 			this.#inspectionSource = undefined;
 			inspecting = false;
