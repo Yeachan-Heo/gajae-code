@@ -644,7 +644,8 @@ function Invoke-PostInstallRecovery {
     param(
         [string]$ExePath,
         [string]$ExpectedVersion,
-        [switch]$RestoredPrevious
+        [switch]$RestoredPrevious,
+        [switch]$PreserveLegacyDaemons
     )
     if ($RestoredPrevious) { Assert-TrustedExistingRuntime -Path $ExePath }
     $help = ""
@@ -664,6 +665,9 @@ function Invoke-PostInstallRecovery {
         }
         throw "Installed gjc $ExpectedVersion to $ExePath, but post-update daemon recovery failed (exit $recoveryExit). Run '$ExePath' update update-recovery after resolving the reported problem."
     }
+    # Deferred pre-publish retirement left the restored legacy runtime's live
+    # daemons untouched; never stop them through the consent-unaware fallback.
+    if ($PreserveLegacyDaemons) { return }
     # Older installed runtimes predate update-recovery. Retire any old daemon
     # owner best-effort without depending on session opt-out state.
     try { & $ExePath daemon stop --all --force | Out-Null } catch {}
@@ -1312,7 +1316,7 @@ function Install-Binary {
         Publish-Binary -SourcePath $DownloadTmp -TargetPath $OutPath -BackupPath $BackupPath -RejectedPath $RejectedPath -ExpectedVersion $ExpectedVersion -RecoverRestoredRuntime {
             param($RestoredPath, $CandidatePath)
             if ($RestoredPath) {
-                Invoke-PostInstallRecovery -ExePath $RestoredPath -ExpectedVersion $ExpectedVersion -RestoredPrevious
+                Invoke-PostInstallRecovery -ExePath $RestoredPath -ExpectedVersion $ExpectedVersion -RestoredPrevious -PreserveLegacyDaemons:$deferPrePublishRetirement
                 if ($CandidatePath) {
                     Invoke-ClearRecoveryIntent -ExePath $CandidatePath
                 }

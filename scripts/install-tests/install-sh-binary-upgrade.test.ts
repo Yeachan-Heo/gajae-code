@@ -950,6 +950,54 @@ exec "${realMv}" "$@"
 		expect(clearIndex).toBeGreaterThan(recoveryIndex);
 	});
 
+	test("failed publication after deferred retirement preserves base-era live daemons", async () => {
+		const existingPath = path.join(sandbox.installDir, "gjc");
+		const existing = fakeGjcScript({
+			version: "0.8.1",
+			supportsRecovery: false,
+			supportsRetireOnly: false,
+			logPrefix: "old:",
+		});
+		fs.writeFileSync(existingPath, existing);
+		fs.chmodSync(existingPath, 0o755);
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const intentFile = path.join(sandbox.root, "notification-recovery-intent.json");
+		const payload = fakeGjcScript({ version: VERSION, logPrefix: "new:" });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+		const realMv = process.platform === "darwin" ? "/bin/mv" : "/usr/bin/mv";
+		const mvShim = path.join(sandbox.shimDir, "mv");
+		fs.writeFileSync(
+			mvShim,
+			`#!/bin/sh
+if [ "$1" = "-f" ]; then source="$2"; dest="$3"; else source="$1"; dest="$2"; fi
+case "$source" in
+  *"/gjc.download."*) [ "$dest" = "${existingPath}" ] && exit 1 ;;
+esac
+exec "${realMv}" "$@"
+`,
+		);
+		fs.chmodSync(mvShim, 0o755);
+
+		const result = await runInstaller(
+			["--binary"],
+			{ GJC_FAKE_GJC_LOG: invocationLog, GJC_INTENT_FILE: intentFile },
+		);
+		expect(result.exitCode).not.toBe(0);
+		expect(fs.readFileSync(existingPath, "utf8")).toBe(existing);
+		expect(fs.existsSync(intentFile)).toBe(false);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).toContain("new:update update-recovery --persist-intent-only");
+		expect(calls).toContain("new:update update-recovery --clear-intent-only");
+		expect(calls).not.toContain("old:update update-recovery");
+		expect(calls).not.toContain("old:daemon stop --all --force");
+		expect(calls).not.toContain("old:notify recovery");
+	});
+
 	test("failed publication without a restorable destination recovers through a compatible installed runtime", async () => {
 		const fallbackPath = path.join(sandbox.root, ".bun", "bin", "gjc");
 		fs.mkdirSync(path.dirname(fallbackPath), { recursive: true });

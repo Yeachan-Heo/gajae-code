@@ -110,7 +110,9 @@ describe("install.ps1 Windows PowerShell 5.1 compatibility", () => {
 		const rollbackEnd = install.indexOf("if ($deferPrePublishRetirement)", rollbackStart);
 		const rollback = install.slice(rollbackStart, rollbackEnd);
 		expect(rollback).toContain("Invoke-PostInstallRecovery -ExePath $fallbackRuntime");
+		expect(rollback).toContain("Invoke-PostInstallRecovery -ExePath $RestoredPath -ExpectedVersion $ExpectedVersion -RestoredPrevious -PreserveLegacyDaemons:$deferPrePublishRetirement");
 		expect(rollback).toContain("Pre-update notification recovery intent retained");
+		expect(installer).toContain("if ($PreserveLegacyDaemons) { return }");
 	});
 
 	test("legacy pre-publish retirement parses structured outcomes and recovers without a destination", async () => {

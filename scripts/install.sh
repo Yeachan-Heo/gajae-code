@@ -839,6 +839,7 @@ legacy_daemon_stop_only_unconfigured_failures() {
 # session can register with the previous daemon's opt-out-blind router.
 run_post_install_recovery() {
     dest="$1"
+    preserve_legacy_daemons="${2:-0}"
     assert_trusted_existing_runtime "$dest"
     if runtime_supports_update_recovery "$dest"; then
         if "$dest" update update-recovery; then
@@ -846,8 +847,11 @@ run_post_install_recovery() {
         fi
         return 1
     fi
+    if [ "$preserve_legacy_daemons" -eq 1 ]; then
+        return 0
+    fi
     # Older installed runtimes predate update-recovery. Retire any old daemon
-# owner best-effort without depending on session opt-out state.
+    # owner best-effort without depending on session opt-out state.
     "$dest" daemon stop --all --force >/dev/null 2>&1 || true
     "$dest" notify recovery >/dev/null 2>&1 || true
     return 0
@@ -1224,7 +1228,7 @@ install_binary() {
     if ! mv -f "$DOWNLOAD_TMP" "$DEST_PATH"; then
         restore_backup
         if [ -x "$DEST_PATH" ]; then
-            if ! run_post_install_recovery "$DEST_PATH"; then
+            if ! run_post_install_recovery "$DEST_PATH" "$defer_pre_publish_retirement"; then
                 die "Failed to publish the downloaded binary, and post-update daemon recovery failed after restoring the previous gjc binary at ${DEST_PATH}. Run '${DEST_PATH}' update update-recovery after resolving the reported problem."
             fi
             clear_persisted_recovery_intent "$DOWNLOAD_TMP"
@@ -1255,7 +1259,7 @@ install_binary() {
         fi
         restore_backup
         if [ -x "$DEST_PATH" ]; then
-            if ! run_post_install_recovery "$DEST_PATH"; then
+            if ! run_post_install_recovery "$DEST_PATH" "$defer_pre_publish_retirement"; then
                 die "Verification failed, and post-update daemon recovery failed after restoring the previous gjc binary at ${DEST_PATH}. Run '${DEST_PATH}' update update-recovery after resolving the reported problem."
             fi
             clear_persisted_recovery_intent "$rejected_candidate"

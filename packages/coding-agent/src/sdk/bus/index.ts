@@ -1564,6 +1564,8 @@ interface SessionRuntime {
 	emitPromptEvent: (event: AgentSessionEvent) => void;
 	/** Inbound Telegram update ids injected but not yet consumed by a turn. */
 	pendingInbound: Set<number>;
+	/** Exact pending notification-origin user_message preflights aborted on revocation. */
+	pendingNotificationInboundPreflights: Set<AbortController>;
 	/** Latest assistant text of the in-flight turn (from message_update). */
 	currentTurnText?: string;
 	/** Assistant text already flushed before an ask this turn (turn-scoped dedupe
@@ -5149,6 +5151,12 @@ export function createNotificationsExtension(
 		releaseActiveWorkLease(rt);
 	};
 
+	function abortPendingNotificationInboundPreflights(rt: SessionRuntime): void {
+		const pending = [...rt.pendingNotificationInboundPreflights];
+		rt.pendingNotificationInboundPreflights.clear();
+		for (const controller of pending) controller.abort();
+	}
+
 	async function stopSession(
 		id: string,
 		reason: "session" | "notifications" = "session",
@@ -5158,6 +5166,7 @@ export function createNotificationsExtension(
 		const activeRuntime = runtimes.get(id);
 		const requestedRuntime = retryRuntime ?? activeRuntime;
 		if (expectedRuntime && requestedRuntime !== expectedRuntime) return false;
+		if (requestedRuntime) abortPendingNotificationInboundPreflights(requestedRuntime);
 		if (reason === "session" && requestedRuntime) {
 			requestedRuntime.inboundFenced = true;
 			requestedRuntime.stopping = true;
@@ -9690,6 +9699,7 @@ export function createNotificationsExtension(
 			emitPromptLifecycle,
 			emitPromptEvent,
 			pendingInbound: new Set<number>(),
+			pendingNotificationInboundPreflights: new Set<AbortController>(),
 			inFlightTools: new Map<
 				string,
 				{ toolName: string; args?: unknown; pendingPhase?: "completed" | "failed" | "cancelled" }
@@ -9711,6 +9721,7 @@ export function createNotificationsExtension(
 		initializedRuntime.revokeNotificationDelivery = () => {
 			const wasRevoked = initializedRuntime.notificationDeliveryRevoked;
 			initializedRuntime.notificationDeliveryRevoked = true;
+			abortPendingNotificationInboundPreflights(initializedRuntime);
 			if (wasRevoked) return;
 			const notice = JSON.stringify({ type: "notifications_revoked", sessionId: id });
 			for (const connectionId of initializedRuntime.notificationRouterConnections()) {
@@ -10328,6 +10339,13 @@ export function createNotificationsExtension(
 								]
 							: text;
 					let acceptedSent = false;
+					let abortedByConsentRevocation = false;
+					const pendingInboundController = new AbortController();
+					const onPendingInboundAbort = (): void => {
+						if (initializedRuntime.notificationDeliveryRevoked) abortedByConsentRevocation = true;
+					};
+					pendingInboundController.signal.addEventListener("abort", onPendingInboundAbort, { once: true });
+					initializedRuntime.pendingNotificationInboundPreflights.add(pendingInboundController);
 					const deliverAsSteer = runtime?.busy === true;
 					const admission = createAdmissionWorkLease(workLease, deliverAsSteer, promoteWorkLease);
 					const acceptAdmission = (): void => {
@@ -10336,6 +10354,10 @@ export function createNotificationsExtension(
 						// acking here means turn_start can no longer race ahead of the
 						// pendingInbound registration it consumes.
 						if (acceptedSent) return;
+						if (initializedRuntime.notificationDeliveryRevoked || pendingInboundController.signal.aborted) {
+							pendingInboundController.abort();
+							throw new Error("notification consent is revoked; inbound preflight aborted");
+						}
 						acceptedSent = true;
 						admission.accepted();
 						if (runtime && typeof inbound.updateId === "number") runtime.pendingInbound.add(inbound.updateId);
@@ -10349,6 +10371,7 @@ export function createNotificationsExtension(
 						inboundWork++;
 						await api.sendUserMessage(content, {
 							...(deliverAsSteer ? { deliverAs: "steer" as const } : {}),
+							preflightSignal: pendingInboundController.signal,
 							onPreflightAcceptCommit: acceptAdmission,
 							onPreflightAccepted: acceptAdmission,
 							...admission.hooks,
@@ -10357,14 +10380,17 @@ export function createNotificationsExtension(
 						admission.dispatched();
 					} catch (e) {
 						admission.abandon();
+						const consentRevoked = initializedRuntime.notificationDeliveryRevoked || abortedByConsentRevocation;
 						sendInboundAck(
 							authenticatedInbound.connectionId,
 							authenticatedInbound,
-							"rejected",
-							"injection_failed",
+							consentRevoked ? "dropped" : "rejected",
+							consentRevoked ? "consent_revoked" : "injection_failed",
 						);
 						logger.warn(`notifications: sendUserMessage failed: ${String(e)}`);
 					} finally {
+						pendingInboundController.signal.removeEventListener("abort", onPendingInboundAbort);
+						initializedRuntime.pendingNotificationInboundPreflights.delete(pendingInboundController);
 						inboundWork--;
 					}
 					return;
