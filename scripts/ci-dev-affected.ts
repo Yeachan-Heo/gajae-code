@@ -308,6 +308,7 @@ const BEHAVIORAL_OWNER_TESTS: Readonly<Record<string, readonly string[]>> = {
 	// contract is not basename-matched and needs explicit behavioral-owner coverage.
 	"packages/coding-agent/src/session/session-manager.ts": [
 		"packages/coding-agent/test/session/session-memory-integration.test.ts",
+		"packages/coding-agent/test/session-manager/lifecycle-contracts-regression.test.ts",
 		SESSION_OWNER_ATTACH_TEST,
 	],
 	// The managed-scope owner-only self-heal budget/latency contract is verified by
