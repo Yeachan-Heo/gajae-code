@@ -12,7 +12,7 @@ import { materializeActiveModelProfileAssignments } from "@gajae-code/coding-age
 import type { ModelProfileDefinition } from "@gajae-code/coding-agent/config/model-profiles";
 import { ModelRegistry, ModelsConfigFile } from "@gajae-code/coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
-import { createAgentSession } from "@gajae-code/coding-agent/sdk";
+import { type CreateAgentSessionResult, createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
@@ -583,6 +583,47 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 	}
+
+	test("an unresolved restart marker rejects a saved dynamic model without current credential evidence", async () => {
+		const fixture = await seedOwnedDiscoveryFixture("wrong");
+		const registry = fixture.preloadedRegistry;
+		if (!registry) throw new Error("Expected preloaded foreign-credential registry");
+		const { provider, modelId } = fixture;
+		const modelsPath = path.join(fixture.agentDir, "models.yml");
+		markProviderReloadPending(modelsPath).settled();
+		const discoveryStateBefore = registry.getProviderDiscoveryState(provider);
+		let providerRequests = 0;
+		using _blockedFetch = hookFetch(() => {
+			providerRequests += 1;
+			return Promise.reject(new Error("provider request"));
+		});
+		let outcome: CreateAgentSessionResult | Error | undefined;
+		try {
+			expect(providerReloadPending(modelsPath)).toBe(true);
+			expect(registry.find(provider, modelId)).toBeDefined();
+			outcome = await createAgentSession({
+				...buildSessionOptions(undefined, savedModelSession(`${provider}/${modelId}`)),
+				...ownedDiscoverySessionOptions(fixture, fixture.selectedRowId),
+				modelPattern: undefined,
+				modelRegistry: registry,
+				settings: Settings.isolated(),
+			}).catch((error: unknown) => {
+				if (!(error instanceof Error)) throw error;
+				return error;
+			});
+			expect(outcome).toBeInstanceOf(Error);
+			expect((outcome as Error).message).toContain(
+				`Model ${provider}/${modelId} is no longer available after its provider configuration changed`,
+			);
+			expect(providerRequests).toBe(0);
+			expect(registry.find(provider, modelId)).toBeDefined();
+			expect(registry.getProviderDiscoveryState(provider)).toEqual(discoveryStateBefore);
+			expect(providerReloadPending(modelsPath)).toBe(true);
+		} finally {
+			if (outcome && !(outcome instanceof Error)) await outcome.session.dispose();
+			await fixture.cleanup();
+		}
+	});
 
 	test("profile writes during saved-model discovery keep a live-only fallback through late recovery", async () => {
 		const fixture = await seedOwnedDiscoveryFixture("wrong");

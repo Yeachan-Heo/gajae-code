@@ -7233,6 +7233,8 @@ async function createRegisteredSession(
 		// A commit that interrupted the saved-model restore must not be papered over by a fallback that
 		// selects a different id on the committed endpoint: the saved selector is authoritative, so
 		// rebind it or fail closed instead of starting on a model the transcript never named.
+		// An unresolved restart marker also requires current credential-scope evidence for a saved-chain
+		// model: an injected registry may still expose a dynamic row discovered under another credential.
 		const sanitizeSavedSelectorLabel = (selector: string): string => {
 			const parsed = parseModelString(selector);
 			return sanitizeDisplayLine(parsed ? `${parsed.provider}/${parsed.id}` : selector);
@@ -7266,6 +7268,16 @@ async function createRegisteredSession(
 		const commitBeforeModelSelection =
 			selectionCommitBaseline !== undefined &&
 			(modelSelectedCommitGeneration ?? modelRegistry.savedModelCommitGeneration) !== selectionCommitBaseline;
+		let savedChainEvidenceMissing = false;
+		if (
+			(interruptedOnDisk || recoveryCurrent?.() === false) &&
+			model &&
+			modelFromSavedChain &&
+			!savedModelCommitChanged() &&
+			!(sharedRestore && savedModelCommitPending())
+		) {
+			savedChainEvidenceMissing = !(await modelRegistry.hasCurrentModelEvidence(model, credentialSessionId));
+		}
 		if (
 			(interruptedOnDisk ||
 				recoveryCurrent?.() === false ||
@@ -7273,9 +7285,12 @@ async function createRegisteredSession(
 				commitBeforeModelSelection ||
 				postCommitFallbackSelected) &&
 			model &&
-			!modelFromSavedChain
+			(!modelFromSavedChain || savedChainEvidenceMissing)
 		) {
-			const headLabel = defaultModelEntries[0] ? sanitizeSavedSelectorLabel(defaultModelEntries[0]) : "saved model";
+			const rejectedSelector = modelFromSavedChain
+				? (restoredSavedSelector ?? defaultModelEntries[0])
+				: defaultModelEntries[0];
+			const headLabel = rejectedSelector ? sanitizeSavedSelectorLabel(rejectedSelector) : "saved model";
 			throw new Error(`Model ${headLabel} is no longer available after its provider configuration changed.`);
 		}
 		const prepareSavedModelRebind = async (selectors: readonly string[], discover: boolean): Promise<void> => {

@@ -654,6 +654,9 @@ A new configuration file does not inherit the old marker. A writer predating thi
 protocol left no durable publication evidence. After an interrupted upgrade, an
 unmarked file cannot distinguish a completed legacy setup from an interrupted one.
 Re-run provider setup or select the intended model explicitly before relying on fallback.
+While a restart marker remains unresolved, a saved dynamic model also needs listing
+evidence for the resumed credential. A row discovered under another credential
+cannot authorize it, even when the model ID matches and both keys are usable.
 Shared restores also detect offline and static catalog reloads. Checking a saved
 model's listing or credential does not attach that credential to shared catalog rows.
 
