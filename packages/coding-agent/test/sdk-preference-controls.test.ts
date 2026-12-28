@@ -2618,8 +2618,8 @@ describe("SDK preference controls", () => {
 			const writer = original.apply(this, args);
 			if (args[0] === file && args[1]?.expectedFirstAppend) {
 				writer.writeLineSync = line => {
-					fsSync.appendFileSync(file, line.slice(0, 20));
-					throw new Error("injected partial selection write");
+					fsSync.appendFileSync(file, line);
+					throw new Error("injected selection failure after writing");
 				};
 				// The writer falls back to its base stat when it cannot stat the descriptor.
 				writer.failedWriteStat = writer.failedWriteBaseStat;
@@ -2638,8 +2638,9 @@ describe("SDK preference controls", () => {
 		} finally {
 			delete SessionManagerTestHooks.forceColdSelectionAppend;
 		}
-		expect((await Bun.file(file).text()).length).toBe(before.length + 20);
+		expect((await Bun.file(file).text()).slice(before.length)).toContain('"model":"fixture/nested/second"');
 		expect(owner.hasUncertainTranscriptWrite()).toBe(true);
+		await owner.recoverPersistenceFailure();
 	});
 
 	it("keeps prior handoff uncertainty across a preserved selection explicit append", async () => {
