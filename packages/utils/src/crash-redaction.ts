@@ -717,22 +717,43 @@ function opensQuotedValue(text: string, index: number, start: number): boolean {
  * matching apostrophe is followed by the container's current closing bracket, so
  * an apostrophe in a following diagnostic (`can't load x`) cannot extend the value.
  */
-function skipEscapedSequence(text: string, index: number, limit: number): number {
+function escapedQuoteDelimiterClosesApostrophe(
+	text: string,
+	index: number,
+	limit: number,
+	escapedQuoteDelimiter: EscapedQuoteDelimiter | undefined,
+): { closes: boolean; next: number } {
 	let backslashEnd = index;
 	while (backslashEnd + 1 < limit && text[backslashEnd + 1] === "\\") backslashEnd++;
 	const backslashCount = backslashEnd - index + 1;
-	return backslashEnd + (backslashCount % 2 === 1 ? 2 : 1);
+	const nextCharacter = text[backslashEnd + 1];
+	if (
+		escapedQuoteDelimiter !== undefined &&
+		nextCharacter === escapedQuoteDelimiter.delimiter &&
+		backslashCount === escapedQuoteDelimiter.backslashCount
+	) {
+		return { closes: escapedQuoteDelimiter.delimiter === "'", next: backslashEnd + 2 };
+	}
+	return { closes: false, next: backslashEnd + (backslashCount % 2 === 1 ? 2 : 1) };
 }
 
-function ambiguousApostropheOpensQuote(text: string, index: number, closing: string, limit: number): boolean {
+function ambiguousApostropheOpensQuote(
+	text: string,
+	index: number,
+	closing: string,
+	limit: number,
+	escapedQuoteDelimiter: EscapedQuoteDelimiter | undefined,
+): boolean {
 	const nestedClosers: string[] = [];
 	let outerClosedEarly = false;
 	let cursor = index + 1;
 	while (cursor < limit) {
 		const character = text[cursor];
 		if (character === "\\") {
-			// Match the container scanner: an odd backslash run escapes the next character.
-			cursor = skipEscapedSequence(text, cursor, limit);
+			// Match the container scanner: escaped quote delimiters and odd backslash runs.
+			const escaped = escapedQuoteDelimiterClosesApostrophe(text, cursor, limit, escapedQuoteDelimiter);
+			if (escaped.closes) return false;
+			cursor = escaped.next;
 			continue;
 		}
 		if (character === '"' || character === "`") {
@@ -744,7 +765,9 @@ function ambiguousApostropheOpensQuote(text: string, index: number, closing: str
 			while (quotedCursor < limit) {
 				const inner = text[quotedCursor];
 				if (inner === "\\") {
-					quotedCursor = skipEscapedSequence(text, quotedCursor, limit);
+					const escaped = escapedQuoteDelimiterClosesApostrophe(text, quotedCursor, limit, escapedQuoteDelimiter);
+					if (escaped.closes) return false;
+					quotedCursor = escaped.next;
 					continue;
 				}
 				if (inner === "'") return false;
@@ -2723,7 +2746,13 @@ function findCredentialContainerEnd(
 			(opensQuotedValue(text, index, start) ||
 				(allowAmbiguousApostrophe &&
 					character === "'" &&
-					ambiguousApostropheOpensQuote(text, index, closing[closing.length - 1] ?? "", limit)))
+					ambiguousApostropheOpensQuote(
+						text,
+						index,
+						closing[closing.length - 1] ?? "",
+						limit,
+						escapedQuoteDelimiter,
+					)))
 		) {
 			quote = character;
 			continue;

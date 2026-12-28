@@ -2373,4 +2373,16 @@ describe("crash redaction apostrophe credential containers", () => {
 			expect(output).toContain("at main (app.ts:2:3)");
 		}
 	});
+
+	it("honors serialized quote delimiters when pairing ambiguous apostrophes", () => {
+		const input =
+			"password: [\n  \\'safe\\',\n  O'Brien,\n  \\']secretValue\\',\n  tail']\nError: usefulDiagnostic\n    at main (app.ts:2:3)";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("secretValue");
+			expect(output).not.toContain("tail");
+			expect(output).toContain("Error: usefulDiagnostic");
+			expect(output).toContain("at main (app.ts:2:3)");
+		}
+	});
 });
