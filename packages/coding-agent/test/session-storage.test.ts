@@ -4354,20 +4354,23 @@ describe.skipIf(process.platform !== "linux")("managed descendant retained bindi
 });
 
 describe("FileSessionStorageWriter path security", () => {
+	let agentDir: string;
 	let tempDir: string;
 	let storage: FileSessionStorage;
 
 	beforeEach(async () => {
-		tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "gjc-writer-security-"));
+		agentDir = await fsp.mkdtemp(path.join(os.tmpdir(), "gjc-writer-security-"));
+		tempDir = path.join(agentDir, "sessions");
+		await fsp.mkdir(tempDir, { mode: 0o700 });
 		storage = new FileSessionStorage();
 	});
 
 	const managedOptions = (extra: Omit<SessionStorageWriterOpenOptions, "securityContext">) => {
-		const rootAuthority = managedDirectoryRoot(path.dirname(tempDir));
+		const rootAuthority = managedDirectoryRoot(agentDir);
 		return {
 			...extra,
 			securityContext: createManagedSessionSecurityContext({
-				agentDir: path.dirname(tempDir),
+				agentDir,
 				sessionsRoot: tempDir,
 				sessionDir: tempDir,
 				rootAuthority,
@@ -4378,8 +4381,19 @@ describe("FileSessionStorageWriter path security", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
-		await fsp.rm(tempDir, { recursive: true, force: true });
+		await fsp.rm(agentDir, { recursive: true, force: true });
 	});
+
+	it.skipIf(process.platform !== "linux")(
+		"refuses a shared recovery root even for a private session directory",
+		async () => {
+			await fsp.chmod(agentDir, 0o755);
+			const root = managedDirectoryRoot(agentDir);
+			expect(() => retainManagedDirectoryAuthority(root, tempDir)).toThrow("mode_mismatch");
+			expect((await fsp.stat(agentDir)).mode & 0o777).toBe(0o755);
+			expect(await fsp.readdir(agentDir)).toEqual(["sessions"]);
+		},
+	);
 
 	it("applies owner-only security to every independently-created writer file", async () => {
 		const first = path.join(tempDir, "first.jsonl");
