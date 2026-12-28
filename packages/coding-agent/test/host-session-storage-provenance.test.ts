@@ -192,7 +192,7 @@ describe("host session storage module specifier matching", () => {
 		expect(hostSessionStorageModuleSpecifiersMatch(file, file)).toBe(true);
 	});
 
-	it("compares existing Windows module paths by filesystem identity", async () => {
+	it("compares existing Windows and Darwin module paths by filesystem identity", async () => {
 		const root = await tempDir();
 		const file = path.join(root, "Store.ts");
 		const alias = path.join(root, "alias.ts");
@@ -202,13 +202,20 @@ describe("host session storage module specifier matching", () => {
 		await fs.writeFile(other, "export default 2;\n");
 		expect(withPlatform("win32", () => hostSessionStorageModuleSpecifiersMatch(alias, file))).toBe(true);
 		expect(withPlatform("win32", () => hostSessionStorageModuleSpecifiersMatch(other, file))).toBe(false);
+		expect(withPlatform("darwin", () => hostSessionStorageModuleSpecifiersMatch(alias, file))).toBe(true);
+		expect(withPlatform("darwin", () => hostSessionStorageModuleSpecifiersMatch(other, file))).toBe(false);
 		// Unknown identity stays conservative: differing case is not folded into equality.
 		expect(
 			withPlatform("win32", () =>
 				hostSessionStorageModuleSpecifiersMatch(path.join(root, "MISSING.ts"), path.join(root, "missing.ts")),
 			),
 		).toBe(false);
-		// POSIX keeps its existing exact-normalized comparison.
+		expect(
+			withPlatform("darwin", () =>
+				hostSessionStorageModuleSpecifiersMatch(path.join(root, "MISSING.ts"), path.join(root, "missing.ts")),
+			),
+		).toBe(false);
+		// Linux keeps its exact-normalized comparison.
 		expect(hostSessionStorageModuleSpecifiersMatch(alias, file)).toBe(false);
 	});
 
@@ -227,6 +234,8 @@ describe("host session storage module specifier matching", () => {
 		expect(hostSessionStorageProviderBindingMatches(alias, file)).toBe(false);
 		expect(withPlatform("win32", () => hostSessionStorageProviderBindingMatches(alias, file))).toBe(true);
 		expect(withPlatform("win32", () => hostSessionStorageProviderBindingMatches(other, file))).toBe(false);
+		expect(withPlatform("darwin", () => hostSessionStorageProviderBindingMatches(alias, file))).toBe(true);
+		expect(withPlatform("darwin", () => hostSessionStorageProviderBindingMatches(other, file))).toBe(false);
 	});
 
 	it.skipIf(process.platform !== "win32")(

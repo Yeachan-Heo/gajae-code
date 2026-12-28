@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { CURRENT_SESSION_VERSION } from "../src/sdk/session-readonly/format";
-import { readSessionMetadata } from "../src/sdk/session-readonly/metadata";
+import { readSessionMetadata, sessionListPrefixCoversFile } from "../src/sdk/session-readonly/metadata";
 import { FileSessionReader, type SessionStorageReader } from "../src/sdk/session-readonly/storage";
 
 const directories: string[] = [];
@@ -157,6 +157,17 @@ describe("readonly session metadata", () => {
 			title: "Short prefix title",
 			starred: true,
 		});
+	});
+
+	it("does not treat a short direct prefix read as proof of file coverage", () => {
+		const shortDirect = { content: "half", bytesRead: 4 };
+		expect(sessionListPrefixCoversFile(shortDirect, 100)).toBe(false);
+		expect(sessionListPrefixCoversFile(shortDirect, undefined)).toBe(false);
+		expect(sessionListPrefixCoversFile(shortDirect, 4097)).toBe(false);
+		expect(sessionListPrefixCoversFile(shortDirect, 4)).toBe(true);
+		// A storage reader exposes only decoded text, so its length must account for the file.
+		expect(sessionListPrefixCoversFile({ content: "short" }, 100)).toBe(false);
+		expect(sessionListPrefixCoversFile({ content: "x".repeat(4093) }, 4096)).toBe(true);
 	});
 
 	it("omits unreadable selected paths without creating their parent directory", async () => {

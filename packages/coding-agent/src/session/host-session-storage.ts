@@ -213,8 +213,8 @@ function existingHostStorageFileIdentity(specifier: string): string | undefined 
 
 /**
  * Whether two module specifiers name the same configured module. Equivalent spellings collapse
- * through normalization. On Windows, case-only aliases of the same existing module can name
- * one file on a case-insensitive directory, so existing files compare by filesystem identity;
+ * through normalization. On Windows and Darwin, case-only aliases of the same existing module can
+ * name one file on a case-insensitive directory, so existing files compare by filesystem identity;
  * distinct files in a case-sensitive directory stay distinct, and unknown identity falls back
  * to conservative normalized-text equality.
  */
@@ -222,7 +222,7 @@ export function hostSessionStorageModuleSpecifiersMatch(left: string, right: str
 	const normalizedLeft = normalizeHostSessionStorageModuleSpecifier(left);
 	const normalizedRight = normalizeHostSessionStorageModuleSpecifier(right);
 	if (normalizedLeft === normalizedRight) return true;
-	if (process.platform !== "win32") return false;
+	if (process.platform !== "win32" && process.platform !== "darwin") return false;
 	if (!path.isAbsolute(normalizedLeft) || !path.isAbsolute(normalizedRight)) return false;
 	const leftIdentity = existingHostStorageFileIdentity(normalizedLeft);
 	const rightIdentity = existingHostStorageFileIdentity(normalizedRight);

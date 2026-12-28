@@ -53,20 +53,20 @@ export interface SessionListPrefix {
 }
 
 /**
- * True when a `readSessionListPrefix` result already reached EOF: fewer bytes came back
- * than the reader budget allowed, so no transcript bytes (and no trailing header patch)
- * can exist beyond it. A storage reader only returns decoded text, so its decoded length
- * cannot prove EOF by itself (a stripped BOM or a short reader result narrows it); its
- * result is complete only when the file size confirms it fits within the prefix budget
- * and the decoded text accounts for that byte length.
+ * True when a `readSessionListPrefix` result is known to cover the whole transcript: a direct
+ * read whose observed byte count reaches the observed file size, or decoded storage text that
+ * accounts for the file within the prefix budget (allowing a stripped leading BOM). A short
+ * read is not proof of EOF, so an unconfirmed size stays false and trailing patches are scanned.
  */
 export function sessionListPrefixCoversFile(
 	prefix: SessionListPrefix,
 	fileSize: number | undefined,
 	maxBytes = SESSION_LIST_PREFIX_BYTES,
 ): boolean {
-	if (prefix.bytesRead !== undefined) return prefix.bytesRead < maxBytes;
 	if (fileSize === undefined || fileSize > maxBytes) return false;
+	// A direct read reports the exact byte count it observed; a short read is not proof of EOF
+	// until that count is at least the observed file size.
+	if (prefix.bytesRead !== undefined) return prefix.bytesRead >= fileSize;
 	// A UTF-8 decoder may strip a leading BOM (at most 3 bytes); otherwise valid UTF-8
 	// re-encodes to the same byte length. Replacement characters only expand it.
 	return Buffer.byteLength(prefix.content) >= Math.max(0, fileSize - 3);
