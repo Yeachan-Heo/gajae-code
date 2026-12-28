@@ -24,7 +24,7 @@ afterEach(() => {
 });
 
 function pasteTextContext(signal = new AbortController().signal): PasteTextContext {
-	return { signal, commit: commit => commit() };
+	return { signal, commit: commit => commit(), waitForChoice: choose => choose() };
 }
 type FakeEditor = {
 	onEscape?: () => void;
@@ -65,6 +65,7 @@ type FakeEditor = {
 
 async function createContext(options?: {
 	busyPromptMode?: "steer" | "queue";
+	cwd?: string;
 	followUpKeys?: string[];
 	ircHubOpenKeys?: string[];
 	oauthCopyKeys?: string[];
@@ -272,7 +273,7 @@ async function createContext(options?: {
 		} as unknown as InteractiveModeContext["settings"],
 		sessionManager: {
 			getCwd() {
-				return "/";
+				return options?.cwd ?? "/";
 			},
 			getSessionName() {
 				return "test-session";
@@ -1810,6 +1811,38 @@ describe("InputController pasted image path transactions", () => {
 		expect(handled).toBe(false);
 		expect(editor.getText()).toBe("");
 		expect(ctx.pendingImages).toHaveLength(0);
+	});
+});
+
+describe("InputController pasted media path transactions", () => {
+	it("inserts one path immediately and redraws multiple paths on Esc after a long choice", async () => {
+		const { InputController, ctx, spies } = await createContext({ cwd: "/workspace" });
+		Object.assign(ctx.session, { canReadVideo: () => true, canReadAudio: () => true });
+		const editor = new CustomEditor(defaultEditorTheme);
+		ctx.editor = editor;
+		const choice = Promise.withResolvers<string | undefined>();
+		spies.showHookSelector.mockReturnValueOnce(choice.promise);
+		new InputController(ctx).setupKeyHandlers();
+		const single = "'/workspace/.ovis/mixed-20261228-154938-a90a57fd.mp4' ";
+		const many = "clip.mp4 voice.wav";
+		vi.useFakeTimers();
+		try {
+			editor.handleInput(`\x1b[200~${single}\x1b[201~`);
+			expect(editor.getText()).toBe(single);
+			expect(spies.showHookSelector).not.toHaveBeenCalled();
+			editor.handleInput(`\x1b[200~${many}\x1b[201~`);
+			expect(spies.showHookSelector).toHaveBeenCalledTimes(1);
+			vi.advanceTimersByTime(30000);
+			expect(editor.getText()).toBe(single);
+			const rendered = Promise.withResolvers<string>();
+			using render = vi.spyOn(ctx.ui, "requestRender").mockImplementation(() => rendered.resolve(editor.getText()));
+			choice.resolve(undefined);
+			expect(await rendered.promise).toBe(single + many);
+			expect(render).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+			editor.dispose();
+		}
 	});
 });
 
