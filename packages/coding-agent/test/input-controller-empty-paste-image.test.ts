@@ -3,7 +3,11 @@ import type { PasteTextContext } from "../src/modes/components/custom-editor";
 import { InputController } from "../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../src/modes/types";
 
-const context: PasteTextContext = { signal: new AbortController().signal, commit: commit => commit() };
+const context: PasteTextContext = {
+	signal: new AbortController().signal,
+	commit: commit => commit(),
+	waitForChoice: choose => choose(),
+};
 
 function createController(mode: { bash?: boolean } = {}) {
 	const ctx = {

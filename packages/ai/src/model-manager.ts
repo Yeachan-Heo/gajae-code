@@ -1,11 +1,12 @@
 import { sanitizeText } from "@gajae-code/utils";
 import { applyFinalCodexGpt56ContextCap } from "./context-cap-policy";
 import {
+	beginModelCacheRefresh,
 	insertModelCacheIfAbsent,
 	MODEL_CACHE_WITHDRAWAL_EVIDENCE_VERSION,
 	readModelCache,
 	updateModelCacheIfUnchanged,
-	writeModelCache,
+	writeModelCacheIfNewer,
 } from "./model-cache";
 import { isRetiredModel, isRetiredModelKey } from "./model-retirements";
 import { applyGeneratedModelPolicies, enrichModelThinking } from "./model-thinking";
@@ -351,8 +352,15 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 		}
 		const repairedModels = mergeDynamicModels(staticModels, cachedModels);
 		if (options.canPublishCache?.() ?? true) {
-			writeModelCache(
+			// Preserve the observed row's refresh order: a cache-derived repair must not
+			// fence an in-flight refresh that already allocated a newer order.
+			updateModelCacheIfUnchanged(
 				options.providerId,
+				cache.updatedAt,
+				cache.dynamicModelIds,
+				cache.dynamicModelProvenance,
+				cache.models,
+				cache.discoveryUserAgent,
 				options.providerId === "github-copilot" ? cache.updatedAt : now(),
 				repairedModels,
 				cache.authoritative,
@@ -361,6 +369,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 				cache.dynamicModelIds,
 				cache.dynamicModelProvenance,
 				options.discoveryUserAgent,
+				cache.withheldModelIds,
 				cache.withheldModelIds,
 			);
 		}
@@ -376,6 +385,9 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 		};
 	}
 
+	// Allocate the refresh order before awaiting the network fetch so a later-started
+	// cross-process refresh owns a higher order even when an older fetch finishes last.
+	const refreshOrder = shouldFetchFromNetwork ? beginModelCacheRefresh(dbPath) : null;
 	const fetchedDynamicModelsPromise: Promise<FetchedDynamicModels<TApi> | null> | null = shouldFetchFromNetwork
 		? dynamicWithdrawalsFetcher
 			? fetchDynamicModelsWithWithdrawals(dynamicWithdrawalsFetcher)
@@ -418,9 +430,10 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			const snapshotModels = applyFinalCodexGpt56ContextCap(
 				mergeDynamicModels(mergeModelSources(staticModels, modelsDevModels), dynamicModels),
 			);
-			if (options.canPublishCache?.() ?? true) {
-				writeModelCache(
+			if (refreshOrder !== null && (options.canPublishCache?.() ?? true)) {
+				writeModelCacheIfNewer(
 					options.providerId,
+					refreshOrder,
 					now(),
 					snapshotModels,
 					true,
@@ -549,7 +562,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			// stored provenance doesn't match the current context. A provenance mismatch
 			// should trigger a rewrite, not skip the write.
 			const fetchedModelsDevSuccessfully = fetchedModelsDevModels !== null;
-			if (options.canPublishCache?.() ?? true) {
+			if (refreshOrder !== null && (options.canPublishCache?.() ?? true)) {
 				const snapshotModels = applyFinalCodexGpt56ContextCap(
 					mergeDynamicModels(mergeModelSources(staticModels, modelsDevModels), fallbackCacheModels),
 				);
@@ -576,6 +589,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						latestCache.withheldModelIds,
 						// Do not refresh the TTL of expired or unverified withdrawal evidence.
 						fallbackWithheldModelIds,
+						refreshOrder,
 					);
 					lostCacheWrite = !updated;
 				} else if (latestCache == null) {
@@ -589,6 +603,8 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						options.cacheDynamicModelProvenance === undefined ? undefined : [],
 						options.cacheDynamicModelProvenance,
 						options.discoveryUserAgent,
+						undefined,
+						refreshOrder,
 					);
 					lostCacheWrite = !inserted;
 				} else if (
@@ -616,6 +632,8 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						options.cacheDynamicModelProvenance,
 						options.discoveryUserAgent,
 						latestCache.withheldModelIds,
+						undefined,
+						refreshOrder,
 					);
 					lostCacheWrite = !updated;
 				}

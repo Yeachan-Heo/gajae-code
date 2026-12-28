@@ -34,8 +34,8 @@ import { renderError, ToolError, throwIfAborted } from "./tool-errors";
  */
 export interface TruncationMeta {
 	direction: "head" | "tail" | "middle";
-	/** Coordinate basis for shown/head/tail ranges. Omitted means file coordinates; "window" is the selected-range coordinate system. */
-	rangeBase?: "file" | "window";
+	/** Rendered excerpts include tool notices and cannot be mapped to original line numbers. */
+	rangeBase?: "file" | "window" | "rendered";
 	noticeOwner?: "body";
 	truncatedBy: "lines" | "bytes" | "middle";
 	totalLines: number;
@@ -60,6 +60,10 @@ export interface TruncationMeta {
 	artifactTruncatedBytes?: number;
 	/** Bounded diagnostic when artifact writer creation, write, or finalization failed. */
 	artifactFailureDiagnostic?: string;
+	/** A second cut retained the reference but still needs its own range notice. */
+	artifactReferenceOwner?: "body";
+	/** Failure notice is already rendered in the tool body; omit duplicate notice text. */
+	artifactFailureNoticeOwner?: "body";
 	/** Next offset for pagination (head truncation only) */
 	nextOffset?: number;
 }
@@ -141,6 +145,7 @@ export interface TruncationSummaryOptions {
 	startLine?: number;
 	totalFileLines?: number;
 	noticeOwner?: "body";
+	artifactFailureNoticeOwner?: "body";
 }
 
 export interface TruncationTextOptions {
@@ -364,8 +369,15 @@ export class OutputMetaBuilder {
 			artifactTruncatedBytes !== undefined;
 		if (!summary.truncated && !hasArtifactEvidence) return this;
 
-		const { direction, startLine = 1, totalFileLines, noticeOwner } = options;
+		const { direction, startLine = 1, totalFileLines, noticeOwner, artifactFailureNoticeOwner } = options;
 		const totalLines = totalFileLines ?? summary.totalLines;
+		// Direct user commands and the live TUI share this builder. BashTool
+		// can also supply ownership for notices added after the sink dump.
+		const bodyOwnsFailure =
+			artifactFailureDiagnostic !== undefined &&
+			(artifactFailureNoticeOwner === "body" ||
+				hasBashArtifactFailureNotice(summary.output, artifactFailureDiagnostic));
+		const failureOwner = bodyOwnsFailure ? { artifactFailureNoticeOwner: "body" as const } : {};
 		const bodyHasArtifact =
 			summary.artifactId !== undefined && summary.output.includes(`artifact://${summary.artifactId}`);
 		const bodyOwnsArtifact =
@@ -374,7 +386,9 @@ export class OutputMetaBuilder {
 				(summary.artifactId !== undefined &&
 					summary.output.includes(formatArtifactReference(summary.artifactId, artifactTruncatedBytes))));
 		const owner =
-			noticeOwner !== undefined ? { noticeOwner } : bodyOwnsArtifact ? { noticeOwner: "body" as const } : {};
+			noticeOwner === "body" || bodyOwnsArtifact || (!summary.truncated && bodyOwnsFailure)
+				? { noticeOwner: "body" as const }
+				: {};
 
 		// Middle elision: the sink retained head + tail with an elision marker.
 		if (summary.elidedBytes != null && summary.elidedBytes > 0) {
@@ -397,6 +411,7 @@ export class OutputMetaBuilder {
 				artifactId: summary.artifactId,
 				artifactTruncatedBytes,
 				artifactFailureDiagnostic,
+				...failureOwner,
 			};
 			return this;
 		}
@@ -431,6 +446,7 @@ export class OutputMetaBuilder {
 			artifactId: summary.artifactId,
 			artifactTruncatedBytes,
 			artifactFailureDiagnostic,
+			...failureOwner,
 			nextOffset: direction === "head" ? shownEnd + 1 : undefined,
 		};
 
@@ -590,24 +606,23 @@ export function formatArtifactReference(artifactId: string, artifactTruncatedByt
 }
 
 function formatTruncationArtifactNotice(truncation: TruncationMeta): string {
-	const reference = truncation.artifactId
-		? formatArtifactReference(truncation.artifactId, truncation.artifactTruncatedBytes)
-		: undefined;
-	if (truncation.artifactFailureDiagnostic) {
+	const reference =
+		truncation.artifactId && truncation.artifactReferenceOwner !== "body"
+			? formatArtifactReference(truncation.artifactId, truncation.artifactTruncatedBytes)
+			: undefined;
+	if (truncation.artifactFailureDiagnostic && truncation.artifactFailureNoticeOwner !== "body") {
 		const failure = `Artifact storage failed: ${truncation.artifactFailureDiagnostic}`;
 		if (reference) return `${reference}; ${failure}`;
 		return failure;
 	}
 	if (reference) return reference;
+	if (
+		truncation.artifactReferenceOwner === "body" ||
+		truncation.artifactFailureNoticeOwner === "body" ||
+		!truncation.artifactTruncatedBytes
+	)
+		return "";
 	return `Artifact storage omitted at least ${formatBytes(truncation.artifactTruncatedBytes ?? 0)}; no artifact reference is available`;
-}
-
-function hasArtifactNotice(truncation: TruncationMeta): boolean {
-	return (
-		truncation.artifactId != null ||
-		(truncation.artifactTruncatedBytes ?? 0) > 0 ||
-		truncation.artifactFailureDiagnostic != null
-	);
 }
 
 function formatTruncationRangeTotal(truncation: TruncationMeta): string {
@@ -617,14 +632,20 @@ function formatTruncationRangeTotal(truncation: TruncationMeta): string {
 }
 
 export function formatTruncationMetaNotice(truncation: TruncationMeta): string {
+	if (truncation.rangeBase === "rendered") {
+		const notice = `Showing ${formatBytes(truncation.outputBytes)} of rendered output after truncation`;
+		const artifact = formatTruncationArtifactNotice(truncation);
+		return artifact ? `${notice}. ${artifact}` : notice;
+	}
 	const rangeTotal = formatTruncationRangeTotal(truncation);
 	if (truncation.partialLine) {
 		let notice = `Showing last ${formatBytes(truncation.partialLine.bytes)} of line ${truncation.partialLine.line} of ${rangeTotal}`;
 		if (truncation.partialLine.sourceBytes > truncation.partialLine.bytes) {
 			notice += ` (line is ${formatBytes(truncation.partialLine.sourceBytes)})`;
 		}
-		if (hasArtifactNotice(truncation)) {
-			notice += `. ${formatTruncationArtifactNotice(truncation)}`;
+		const partialArtifactNotice = formatTruncationArtifactNotice(truncation);
+		if (partialArtifactNotice) {
+			notice += `. ${partialArtifactNotice}`;
 		}
 		return notice;
 	}
@@ -649,8 +670,9 @@ export function formatTruncationMetaNotice(truncation: TruncationMeta): string {
 		if (truncation.nextOffset != null) {
 			notice += `. Use :${truncation.nextOffset} to continue`;
 		}
-		if (hasArtifactNotice(truncation)) {
-			notice += `. ${formatTruncationArtifactNotice(truncation)}`;
+		const middleArtifactNotice = formatTruncationArtifactNotice(truncation);
+		if (middleArtifactNotice) {
+			notice += `. ${middleArtifactNotice}`;
 		}
 		return notice;
 	}
@@ -671,8 +693,9 @@ export function formatTruncationMetaNotice(truncation: TruncationMeta): string {
 		notice += `. Use :${truncation.nextOffset} to continue`;
 	}
 
-	if (hasArtifactNotice(truncation)) {
-		notice += `. ${formatTruncationArtifactNotice(truncation)}`;
+	const artifactNotice = formatTruncationArtifactNotice(truncation);
+	if (artifactNotice) {
+		notice += `. ${artifactNotice}`;
 	}
 
 	return notice;
@@ -733,8 +756,12 @@ export function formatOutputNotice(meta: OutputMeta | undefined): string {
  * Returns null if no truncation metadata present.
  */
 export function formatStyledTruncationWarning(meta: OutputMeta | undefined, theme: Theme): string | null {
-	const truncation = meta?.truncation;
-	if (!truncation) return null;
+	const message = meta?.truncation && formatTruncationFooter(meta.truncation);
+	return message ? theme.fg("warning", wrapBrackets(message, theme)) : null;
+}
+
+/** Show real truncation in the terminal without repeating body-owned notices. */
+export function formatTruncationFooter(truncation: TruncationMeta): string | null {
 	if (
 		truncation.noticeOwner === "body" &&
 		truncation.totalBytes === truncation.outputBytes &&
@@ -751,8 +778,7 @@ export function formatStyledTruncationWarning(meta: OutputMeta | undefined, them
 					artifactFailureDiagnostic: undefined,
 				}
 			: truncation;
-	const message = formatTruncationMetaNotice(warningMeta);
-	return theme.fg("warning", wrapBrackets(message, theme));
+	return formatTruncationMetaNotice(warningMeta);
 }
 
 /**
@@ -1041,7 +1067,7 @@ async function spillLargeResultToArtifact(
 	const effectiveThreshold = toolName === "read" ? readThreshold : threshold;
 	if (effectiveThreshold <= 0) return result;
 
-	// Skip if tool already saved an artifact
+	// Skip if tool already saved an artifact or already reported a terminal save failure.
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	if (existingMeta?.truncation?.artifactId || existingMeta?.truncation?.artifactFailureDiagnostic) return result;
 
@@ -1217,7 +1243,7 @@ async function enforceInlineResultBackstop(
 	// `gjc read` has no session store), so an uncapped result beats silent loss.
 	if (!artifactId) return result;
 
-	return inlineExcerpt(result, fullText, context?.settings, artifactId);
+	return inlineExcerpt(result, fullText, context?.settings, artifactId, plainSecrets);
 }
 
 class ExcerptSecretNode {
@@ -1287,7 +1313,21 @@ function maskExcerptSecrets(text: string, secrets: readonly string[]): string {
 	return end === 0 ? text : masked + text.slice(end);
 }
 
-// A missing ID here means the save threw, not that persistence was unavailable.
+export function bashArtifactSaveFailureNotice(diagnostic: string): string {
+	return `Bash output artifact save failed: ${diagnostic.replace(/^(?:failed|unavailable):\s*/u, "")}`;
+}
+
+export function hasBashArtifactFailureNotice(text: string, diagnostic: string | undefined): boolean {
+	if (!diagnostic) return false;
+	const normalized = diagnostic.replace(/^(?:failed|unavailable):\s*/u, "");
+	return (
+		text.includes(bashArtifactSaveFailureNotice(diagnostic)) ||
+		text.includes(`Bash output artifact writer failed: ${normalized}`) ||
+		(diagnostic.startsWith("unavailable:") && text.includes(`Bash output artifact unavailable: ${normalized}`))
+	);
+}
+
+// Without an ID, preserve the storage failure and mask secrets before truncating.
 function inlineExcerpt(
 	result: AgentToolResult,
 	text: string,
@@ -1298,11 +1338,10 @@ function inlineExcerpt(
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	const { maxInlineBytes: cap, tailLines } = getSpillConfig(settings);
 	const { headBytes, tailBytes } = resolveInlineExcerptBudgets(result, settings);
-	let fullText = text;
+	// Mask before cutting so a partial secret cannot bypass downstream redaction.
+	const fullText = plainSecrets ? maskExcerptSecrets(text, plainSecrets) : text;
 	let maxInlineBytes = cap;
 	if (!artifactId) {
-		// Mask before cutting so a partial secret cannot bypass downstream redaction.
-		if (plainSecrets) fullText = maskExcerptSecrets(text, plainSecrets);
 		// Include the failure notice in the budget, even for a tail-only excerpt.
 		maxInlineBytes = Math.max(0, Math.min(cap || Infinity, headBytes + tailBytes) - 256);
 	}
@@ -1374,6 +1413,15 @@ function inlineExcerpt(
 
 	const nextOffsetProp =
 		isToolOwnedWindow && priorTruncation?.nextOffset !== undefined ? { nextOffset: priorTruncation.nextOffset } : {};
+	const diagnostic = priorTruncation?.artifactFailureDiagnostic;
+	const priorArtifactFailureDiagnostic =
+		diagnostic && plainSecrets ? maskExcerptSecrets(diagnostic, plainSecrets) : diagnostic;
+	// A second truncation can drop a notice that was originally in the body.
+	const artifactFailureNoticeOwnerProp =
+		priorTruncation?.artifactFailureNoticeOwner === "body" &&
+		hasBashArtifactFailureNotice(truncated.content, priorArtifactFailureDiagnostic)
+			? { artifactFailureNoticeOwner: "body" as const }
+			: {};
 
 	const truncationMeta: TruncationMeta =
 		truncated.truncatedBy === "middle"
@@ -1391,6 +1439,7 @@ function inlineExcerpt(
 					elidedBytes,
 					artifactId,
 					...nextOffsetProp,
+					...artifactFailureNoticeOwnerProp,
 				}
 			: {
 					direction: "tail",
@@ -1403,9 +1452,51 @@ function inlineExcerpt(
 					shownRange: { start: realTotalLines - outputLines + 1, end: realTotalLines },
 					artifactId,
 					...nextOffsetProp,
+					...artifactFailureNoticeOwnerProp,
 				};
 
-	if (!artifactId) truncationMeta.artifactFailureDiagnostic = "no artifact reference is available";
+	const priorCut =
+		priorTruncation !== undefined &&
+		(priorTruncation.totalBytes !== priorTruncation.outputBytes ||
+			priorTruncation.totalLines !== priorTruncation.outputLines);
+	const renderedCut = existingMeta?.retention === "bash" && (priorCut || truncated.truncated);
+	if (renderedCut) {
+		// A tail containing a link, blank line and terminal notices can be
+		// longer in lines than the original command. Only bytes are known.
+		truncationMeta.rangeBase = "rendered";
+		delete truncationMeta.shownRange;
+	}
+	if (artifactId && artifactId === priorTruncation?.artifactId) {
+		const omitted = priorTruncation.artifactTruncatedBytes;
+		if (omitted !== undefined) truncationMeta.artifactTruncatedBytes = omitted;
+		const reference = omitted ? formatArtifactReference(artifactId, omitted) : `artifact://${artifactId}`;
+		if (
+			(priorTruncation.noticeOwner === "body" || priorTruncation.artifactReferenceOwner === "body") &&
+			truncated.content.includes(reference)
+		) {
+			truncationMeta.artifactReferenceOwner = "body";
+		}
+	}
+	if (
+		!renderedCut &&
+		!truncated.truncated &&
+		priorTruncation?.noticeOwner === "body" &&
+		(!artifactId || truncationMeta.artifactReferenceOwner === "body") &&
+		(!priorArtifactFailureDiagnostic || truncationMeta.artifactFailureNoticeOwner === "body")
+	) {
+		truncationMeta.noticeOwner = "body";
+		// Redaction alone may shrink the entire result below the cap.
+		if (!priorCut) {
+			truncationMeta.totalBytes = outputBytes;
+			truncationMeta.totalLines = outputLines;
+			delete truncationMeta.shownRange;
+		}
+	}
+	const artifactFailureDiagnostic =
+		artifactId === undefined
+			? (priorArtifactFailureDiagnostic ?? "no artifact reference is available")
+			: priorArtifactFailureDiagnostic;
+	if (artifactFailureDiagnostic !== undefined) truncationMeta.artifactFailureDiagnostic = artifactFailureDiagnostic;
 	const newMeta: OutputMeta = { ...(existingMeta ?? {}), truncation: truncationMeta };
 	const newDetails = { ...(result.details ?? {}), meta: newMeta };
 	return { ...result, content: newContent, details: newDetails };

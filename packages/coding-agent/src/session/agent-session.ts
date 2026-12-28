@@ -215,7 +215,7 @@ import {
 	sameModelConfiguration,
 } from "./provider-send-freshness";
 import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHandle } from "./session-work-lease";
-import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
+import { boundArtifactSaveDiagnostic, DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
 import {
 	fenceClippedCompactionText,
 	RECOVERY_GOAL_ID_MAX,
@@ -286,6 +286,7 @@ import {
 	resolveEquivalentPath,
 	Snowflake,
 	safeErrorDescription,
+	sanitizeDisplayLine,
 	untilAborted,
 } from "@gajae-code/utils";
 import { createAppendOnlyContextManager, resolveAppendOnlyMode } from "../append-only-mode";
@@ -1203,6 +1204,8 @@ export type AgentSessionEvent =
 			errorMessage?: string;
 			/** True when compaction was skipped for a benign reason (no model, no candidates, nothing to compact). */
 			skipped?: boolean;
+			/** Mid-run failures also arrive as a terminal assistant message, so skip the duplicate UI warning. */
+			suppressFailureWarning?: boolean;
 			continuationSkipReason?: AutoCompactionContinuationSkipReason;
 	  }
 	| {
@@ -2023,6 +2026,28 @@ function terminalProviderFirstEventTimeoutIdentity(errorMessage: string): string
 		? PROVIDER_FIRST_EVENT_TIMEOUT_ERROR
 		: errorMessage;
 }
+const MAX_COMPACTION_PROVIDER_ERROR_CHARS = 300;
+
+/** Redact and flatten provider-controlled error text to one bounded display line. */
+function sanitizeCompactionProviderError(providerError: string, credentials: readonly string[] = []): string {
+	const sanitized = sanitizeCompactionCandidateFailureMessage(providerError, credentials);
+	const flattened = sanitizeDisplayLine(sanitized).replace(/\s+/gu, " ").trim();
+	if (flattened.length <= MAX_COMPACTION_PROVIDER_ERROR_CHARS) return flattened;
+	return `${flattened.slice(0, MAX_COMPACTION_PROVIDER_ERROR_CHARS - 3)}...`;
+}
+
+/** Local reset time, with the date when it is not today: weekly limits reset days later. */
+function formatLocalBackoffTime(timestamp: number): string {
+	const until = new Date(timestamp);
+	const sameDay = until.toDateString() === new Date().toDateString();
+	return until.toLocaleString(undefined, {
+		...(sameDay ? {} : { month: "short", day: "numeric" }),
+		hour: "2-digit",
+		minute: "2-digit",
+		hour12: false,
+	});
+}
+
 function attachRetryableAtHint(errorMessage: string | undefined, retryableAt: number): string {
 	if (!Number.isFinite(retryableAt)) return errorMessage?.trim() || "";
 	let iso: string;
@@ -2391,14 +2416,6 @@ export function isSessionDisposalIncompleteError(error: unknown): error is Sessi
 	return error instanceof Error && error.name === "SessionDisposalIncompleteError";
 }
 
-const AGENT_BASH_ARTIFACT_SAVE_DIAGNOSTIC_MAX_BYTES = 256;
-
-function boundAgentBashArtifactSaveDiagnostic(error: unknown): string {
-	const message = (error instanceof Error ? error.message : String(error)).replace(/\s+/gu, " ").trim();
-	const normalized = message || "unknown storage error";
-	return truncateHeadBytes(normalized, AGENT_BASH_ARTIFACT_SAVE_DIAGNOSTIC_MAX_BYTES).text;
-}
-
 function summarizeAgentBashArtifactSave(
 	artifactId: string,
 	originalText: string,
@@ -2425,7 +2442,7 @@ export async function saveAgentBashOriginalArtifact(
 		if (!artifactId) return { status: "unavailable" };
 		return summarizeAgentBashArtifactSave(artifactId, originalText);
 	} catch (error) {
-		return { status: "failed", diagnostic: boundAgentBashArtifactSaveDiagnostic(error) };
+		return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(error) };
 	}
 }
 
@@ -11684,8 +11701,19 @@ export class AgentSession {
 		// reorder ahead of the branch entries they respond to.
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			this.#lastAssistantMessage = event.message;
-			if (this.#rejectedOAuthCredential && isRejectedAccessTokenFailure(event.message.transportFailure)) {
-				this.#rejectedOAuthCredentialsByMessage.set(event.message, this.#rejectedOAuthCredential);
+			const resolvedOAuthCredential = this.#rejectedOAuthCredential;
+			const completedCredentialRowId =
+				event.message.stopReason !== "error" && event.message.stopReason !== "aborted"
+					? event.message.credentialId
+					: undefined;
+			if (resolvedOAuthCredential && isRejectedAccessTokenFailure(event.message.transportFailure)) {
+				this.#rejectedOAuthCredentialsByMessage.set(event.message, resolvedOAuthCredential);
+			} else if (completedCredentialRowId !== undefined) {
+				this.#modelRegistry.authStorage.recordRequestSuccess(
+					event.message.provider,
+					completedCredentialRowId,
+					event.message.model,
+				);
 			}
 			this.#rejectedOAuthCredential = undefined;
 			this.#lastAssistantAdmissionByMessage.set(event.message, canonicalAdmission);
@@ -35256,6 +35284,7 @@ export class AgentSession {
 				continueAfterMaintenance: false,
 				deferHandoffMaintenance: false,
 				signal: maintenanceSignal,
+				suppressFailureWarning: true,
 			});
 			if (isAborted()) return result("aborted");
 			if (compactionStatus.kind === "compacted") return result("compacted", true);
@@ -36550,6 +36579,7 @@ export class AgentSession {
 		retryAfterMs: number | undefined,
 		failedRowIds: Set<number>,
 		signal: AbortSignal,
+		confirmedWideBlockedRowIds?: Set<string>,
 	): Promise<
 		| { apiKey: string; credentialRowId: number; credentialSnapshot?: Required<ProviderSendCredentialSnapshot> }
 		| undefined
@@ -36582,6 +36612,9 @@ export class AgentSession {
 				rowId: failedRowId,
 				modelId: candidate.id,
 			});
+			if (authStorage.hasWideUsageLimitBackoff(candidate.provider, failedRowId)) {
+				confirmedWideBlockedRowIds?.add(`${candidate.provider}:${failedRowId}`);
+			}
 		}
 		const inventory = authStorage.listCredentialInventory(candidate.provider);
 		// A row's backoff can expire while compaction is in flight and move the
@@ -36626,6 +36659,9 @@ export class AgentSession {
 					rowId: peer.id,
 					modelId: candidate.id,
 				});
+				if (authStorage.hasWideUsageLimitBackoff(candidate.provider, peer.id)) {
+					confirmedWideBlockedRowIds?.add(`${candidate.provider}:${peer.id}`);
+				}
 				continue;
 			}
 			if (authStorage.isCredentialAvailable(candidate.provider, peer.id, candidate.id)) {
@@ -36638,8 +36674,14 @@ export class AgentSession {
 	async #resolveCompactionCandidateCredential(
 		candidate: Model,
 		signal?: AbortSignal,
+		confirmedWideBlockedRowIds?: Set<string>,
 	): Promise<
-		| { apiKey: string; credentialRowId: number | undefined; authError?: undefined }
+		| {
+				apiKey: string;
+				credentialRowId: number | undefined;
+				authError?: undefined;
+				blockedBackoff?: { untilMs: number; usageLimit: boolean };
+		  }
 		| { apiKey: undefined; authError: Error }
 	> {
 		const authStorage = this.#modelRegistry.authStorage;
@@ -36655,6 +36697,7 @@ export class AgentSession {
 			resolved = await resolveCurrentSelection();
 			signal?.throwIfAborted();
 		}
+		let blockedBackoff: { untilMs: number; usageLimit: boolean } | undefined;
 		if (
 			resolved.credentialRowId !== undefined &&
 			!authStorage.isCredentialAvailable(candidate.provider, resolved.credentialRowId, candidate.id)
@@ -36714,16 +36757,57 @@ export class AgentSession {
 				resolved.credentialRowId !== undefined &&
 				!authStorage.isCredentialAvailable(candidate.provider, resolved.credentialRowId, candidate.id)
 			) {
-				return {
-					apiKey: undefined,
-					authError: new Error(`No available stored credential for ${candidate.provider}.`),
-				};
+				const status = authStorage.getCredentialBackoff(candidate.provider, resolved.credentialRowId, candidate.id);
+				const pinned = this.#hasManagedFallbackCredentialPin(candidate.provider);
+				// Available alternatives were already resolved above; only another blocked
+				// row that satisfies this candidate's constraints can remain selectable.
+				const hasOtherSelectableBlockedRow =
+					!pinned &&
+					authStorage
+						.listCredentialInventory(candidate.provider)
+						.some(
+							credential =>
+								credential.id !== resolved.credentialRowId &&
+								!credential.disabled &&
+								!authStorage.isCredentialAvailable(candidate.provider, credential.id, candidate.id) &&
+								this.#modelRegistry.isCredentialRowSelectableForModel(
+									candidate,
+									credential.id,
+									this.credentialSessionId,
+								),
+						);
+				const wideBlocked = authStorage.hasWideUsageLimitBackoff(candidate.provider, resolved.credentialRowId);
+				const wideBlockedKey = `${candidate.provider}:${resolved.credentialRowId}`;
+				const confirmedWideBlocked = wideBlocked && confirmedWideBlockedRowIds?.has(wideBlockedKey) === true;
+				if (
+					!pinned &&
+					!hasOtherSelectableBlockedRow &&
+					!confirmedWideBlocked &&
+					status?.usageLimit &&
+					resolved.apiKey !== undefined
+				) {
+					// Normal requests already fall back to this sole blocked account; let
+					// compaction try it once instead of refusing locally. A wide block that
+					// already failed in this candidate chain is not reopened for later models.
+					if (wideBlocked) confirmedWideBlockedRowIds?.add(wideBlockedKey);
+					blockedBackoff = status;
+				} else {
+					return {
+						apiKey: undefined,
+						authError: this.#buildCompactionBackoffError(candidate, resolved.credentialRowId),
+					};
+				}
 			}
 		}
 		const apiKey = resolved.apiKey;
 		if (!apiKey) return { apiKey: undefined, authError: this.#buildCompactionAuthError(candidate) };
 		signal?.throwIfAborted();
-		return { apiKey, credentialRowId: resolved.credentialRowId, authError: undefined };
+		return {
+			apiKey,
+			credentialRowId: resolved.credentialRowId,
+			authError: undefined,
+			...(blockedBackoff ? { blockedBackoff } : {}),
+		};
 	}
 
 	async #resolveCompactionCandidate(
@@ -36733,17 +36817,19 @@ export class AgentSession {
 		/** Keys the previous candidate was called with; withheld by value from the substitution notice. */
 		previousCredentials: readonly string[] = [],
 		signal?: AbortSignal,
+		confirmedWideBlockedRowIds?: Set<string>,
 	): Promise<
 		| {
 				apiKey: string;
 				credentialRowId: number | undefined;
 				authError?: undefined;
+				blockedBackoff?: { untilMs: number; usageLimit: boolean };
 				credentialSnapshot?: Required<ProviderSendCredentialSnapshot>;
 		  }
 		| { apiKey: undefined; authError: Error }
 	> {
 		const resolution = await resolveProviderSendCredential(this.#modelRegistry, candidate, () =>
-			this.#resolveCompactionCandidateCredential(candidate, signal),
+			this.#resolveCompactionCandidateCredential(candidate, signal, confirmedWideBlockedRowIds),
 		);
 		if (resolution.value.apiKey === undefined) return resolution.value;
 		signal?.throwIfAborted();
@@ -36790,9 +36876,74 @@ export class AgentSession {
 				"Compaction requires a model with usable credentials, but no authenticated compaction model is available.",
 			);
 		}
+		const hasConfiguredCredential = this.#modelRegistry.authStorage.hasAuth(currentModel.provider, undefined, {
+			owner: this.#modelRegistry.getAuthStorageOwner(),
+		});
+		const credentialHint = hasConfiguredCredential
+			? `Re-authenticate with /login ${currentModel.provider} or assign an authenticated fallback via modelRoles.default.`
+			: `No available stored credential for ${currentModel.provider}; run /login ${currentModel.provider} to add one, or switch models with /model and assign an authenticated fallback via modelRoles.default.`;
 		return new Error(
-			`Compaction requires usable credentials for ${currentModel.provider}/${currentModel.id}. ` +
-				`Configure ${currentModel.provider} credentials or assign an authenticated fallback via modelRoles.default.`,
+			`Compaction requires usable credentials for ${currentModel.provider}/${currentModel.id}. ${credentialHint}`,
+		);
+	}
+
+	/**
+	 * Explain a compaction credential pause with the recorded cause (usage limit
+	 * only when that is really what was recorded), its expiry in local time, and
+	 * concrete next actions.
+	 */
+	#buildCompactionBackoffError(
+		candidate: Model,
+		rowId?: number,
+		providerError?: string,
+		credentials: readonly string[] = [],
+	): Error {
+		const authStorage = this.#modelRegistry.authStorage;
+		const statuses: Array<{ untilMs: number; usageLimit: boolean }> = [];
+		const seen = new Set<number>();
+		const addRow = (id: number): void => {
+			if (seen.has(id)) return;
+			seen.add(id);
+			const status = authStorage.getCredentialBackoff(candidate.provider, id, candidate.id);
+			if (status) statuses.push(status);
+		};
+		const owner = this.#modelRegistry.getAuthStorageOwner();
+		const pinnedRowId =
+			authStorage.getSelectedOAuthCredentialRowId(candidate.provider, this.credentialSessionId, { owner }) ??
+			authStorage.getSelectedApiKeyCredentialRowId(candidate.provider, this.credentialSessionId, { owner });
+		if (pinnedRowId !== undefined) {
+			addRow(pinnedRowId);
+		} else {
+			const selectable = (id: number): boolean =>
+				this.#modelRegistry.isCredentialRowSelectableForModel(candidate, id, this.credentialSessionId);
+			if (rowId !== undefined && selectable(rowId)) addRow(rowId);
+			for (const row of authStorage.listCredentialInventory(candidate.provider)) {
+				if (!row.disabled && selectable(row.id)) addRow(row.id);
+			}
+		}
+		if (statuses.length === 0) {
+			return this.#buildCompactionAuthError(candidate);
+		}
+		const untilValues = statuses
+			.map(status => status.untilMs)
+			.filter((until): until is number => Number.isFinite(until));
+		const untilMs = untilValues.length > 0 ? Math.min(...untilValues) : undefined;
+		const usageLimit = statuses.every(status => status.usageLimit);
+		const untilText = untilMs !== undefined ? ` until ${formatLocalBackoffTime(untilMs)}` : "";
+		const waitText =
+			untilMs !== undefined
+				? usageLimit
+					? "Wait for the reset,"
+					: "Wait until then,"
+				: "Wait until the account is available again,";
+		const providerDetail = providerError ? sanitizeCompactionProviderError(providerError, credentials) : "";
+		const detail = providerDetail ? ` Provider error: ${providerDetail}` : "";
+		const hardPinned = authStorage.hasEffectiveCredentialSelector(candidate.provider, this.credentialSessionId);
+		const recovery = hardPinned
+			? "change the hard credential pin or switch models with /model."
+			: "switch to another account with /credential, or switch models with /model.";
+		return new Error(
+			`Auto-compaction paused: the ${candidate.provider} account ${usageLimit ? "reached its usage limit and is" : "is"} temporarily paused${untilText}. ${waitText} ${recovery}${detail}`,
 		);
 	}
 	/**
@@ -37159,6 +37310,7 @@ export class AgentSession {
 		let previousCandidate: Model | undefined;
 		let previousFailure: unknown;
 		const attemptedCredentials: string[] = [];
+		const confirmedWideBlockedRowIds = new Set<string>();
 
 		for (const candidate of candidates) {
 			signal.throwIfAborted();
@@ -37168,6 +37320,7 @@ export class AgentSession {
 				previousFailure,
 				attemptedCredentials,
 				signal,
+				confirmedWideBlockedRowIds,
 			).catch((error: unknown) => {
 				// A lost hard pin rejects lookup rather than returning a missing key.
 				// Skip this candidate without trying another credential for it.
@@ -37207,11 +37360,10 @@ export class AgentSession {
 				try {
 					const liveProviderContext =
 						options?.buildProviderContext ?? this.#compactionProviderContextForCandidate(candidate);
-					return await this.#withMaintenanceProviderLease(() =>
+					const compacted = await this.#withMaintenanceProviderLease(() =>
 						compact(preparation, candidate, apiKey, customInstructions, signal, {
 							...options,
 							...this.#maintenanceProviderTransport(),
-							...(onProviderDispatch ? { onProviderDispatch } : {}),
 							...this.#nativeCompactionRequestOptions(candidate),
 							...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
 							isUserAuthored: options?.isUserAuthored ?? isUserAuthoredQueuedMessage,
@@ -37222,13 +37374,33 @@ export class AgentSession {
 								candidate.provider,
 								this.credentialSessionId,
 							),
+							...(onProviderDispatch ? { onProviderDispatch } : {}),
 						}),
 					);
+					if (resolved.credentialRowId !== undefined) {
+						this.#modelRegistry.authStorage.recordRequestSuccess(
+							candidate.provider,
+							resolved.credentialRowId,
+							candidate.id,
+						);
+					}
+					return compacted;
 				} finally {
 					releaseModelDispatch?.();
 				}
 			} catch (error) {
 				if (isLocalDispatchRefusalError(error)) throw error;
+				const message = error instanceof Error ? error.message : String(error);
+				if (resolved.blockedBackoff && isUsageLimitError(message)) {
+					previousCandidate = candidate;
+					previousFailure = this.#mergeCompactionCandidateFailure(
+						previousFailure,
+						candidate,
+						this.#buildCompactionBackoffError(candidate, resolved.credentialRowId, message, attemptedCredentials),
+					);
+					signal.throwIfAborted();
+					continue;
+				}
 				if (error instanceof SummarizationRefusedError) {
 					// A refused summarization call is deterministic for this history, so
 					// retrying the same candidate only re-bills the context. Walk to the
@@ -37344,6 +37516,8 @@ export class AgentSession {
 			remoteInput?: boolean;
 			/** Suppress fresh-audit carry-forward for an unrelated incoming user root. */
 			suppressAuditContext?: boolean;
+			/** Mid-run failures reach the transcript as an assistant error; skip the duplicate warning. */
+			suppressFailureWarning?: boolean;
 		},
 	): Promise<AutoCompactionTerminalStatus> {
 		if (this.#isDisposed || this.#sessionAdmissionClosing) return Promise.resolve({ kind: "skipped" });
@@ -37368,6 +37542,8 @@ export class AgentSession {
 			remoteInput?: boolean;
 			/** Suppress fresh-audit carry-forward for an unrelated incoming user root. */
 			suppressAuditContext?: boolean;
+			/** Mid-run failures reach the transcript as an assistant error; skip the duplicate warning. */
+			suppressFailureWarning?: boolean;
 		},
 	): Promise<AutoCompactionTerminalStatus> {
 		const compactionSettings = this.settings.getGroup("compaction");
@@ -37790,6 +37966,7 @@ export class AgentSession {
 				};
 				let previousCandidate: Model | undefined;
 				let previousFailure: unknown;
+				const confirmedWideBlockedRowIds = new Set<string>();
 
 				for (const candidate of candidates) {
 					const resolved = await this.#resolveCompactionCandidate(
@@ -37799,6 +37976,7 @@ export class AgentSession {
 						// Every previousFailure assignment in this loop records the same failure here.
 						candidateFailures.at(-1)?.credentials,
 						autoCompactionSignal,
+						confirmedWideBlockedRowIds,
 					);
 					if (resolved.apiKey === undefined) {
 						lastError = resolved.authError;
@@ -37810,6 +37988,7 @@ export class AgentSession {
 					let apiKey = resolved.apiKey;
 					let credentialRowId = resolved.credentialRowId;
 					let credentialSnapshot = resolved.credentialSnapshot;
+					const blockedBackoff = resolved.blockedBackoff;
 					// Every key this candidate was called with, withheld by value from its displayed failure.
 					const triedApiKeys = [apiKey];
 					const usageLimitedRowIds = new Set<number>();
@@ -37824,24 +38003,24 @@ export class AgentSession {
 
 							const releaseModelDispatch = this.#beginProviderDispatch(candidate);
 							try {
-								const onProviderDispatch = createProviderSendFreshness(
+								const freshness = createProviderSendFreshness(
 									this.#modelRegistry,
 									candidate,
 									this.credentialSessionId,
 									credentialSnapshot,
 									autoCompactionSignal,
 								);
+								const onProviderDispatch = composeProviderDispatchCallbacks(freshness);
 								const liveProviderContext = this.#compactionProviderContextForCandidate(candidate);
 								compactResult = await this.#withMaintenanceProviderLease(() =>
 									compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
 										...this.#maintenanceProviderTransport(),
-										...(onProviderDispatch ? { onProviderDispatch } : {}),
+										...this.#nativeCompactionRequestOptions(candidate),
 										...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
 										isUserAuthored: isUserAuthoredQueuedMessage,
 										promptOverride: compactionPrep.hookPrompt,
 										extraContext: compactionPrep.hookContext,
 										remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
-										...this.#nativeCompactionRequestOptions(candidate),
 										metadata: this.agent.metadataForProvider(candidate.provider),
 										initiatorOverride: "agent",
 										convertToLlm: messages => this.#summaryConvertToLlm(messages),
@@ -37850,10 +38029,18 @@ export class AgentSession {
 											candidate.provider,
 											this.credentialSessionId,
 										),
+										...(onProviderDispatch ? { onProviderDispatch } : {}),
 									}),
 								);
 							} finally {
 								releaseModelDispatch?.();
+							}
+							if (credentialRowId !== undefined) {
+								this.#modelRegistry.authStorage.recordRequestSuccess(
+									candidate.provider,
+									credentialRowId,
+									candidate.id,
+								);
 							}
 							break;
 						} catch (error) {
@@ -37882,6 +38069,45 @@ export class AgentSession {
 								break;
 							}
 							const retryAfterMs = this.#parseRetryAfterMsFromError(message);
+							if (blockedBackoff) {
+								if (isUsageLimitError(message)) {
+									await this.#rotateCompactionCredentialAfterUsageLimit(
+										candidate,
+										apiKey,
+										credentialRowId,
+										retryAfterMs,
+										usageLimitedRowIds,
+										autoCompactionSignal,
+										confirmedWideBlockedRowIds,
+									);
+									const authError = this.#buildCompactionBackoffError(candidate, credentialRowId, message, [
+										...candidateFailures.flatMap(failure => failure.credentials ?? []),
+										...triedApiKeys,
+									]);
+									lastError = authError;
+									previousCandidate = candidate;
+									previousFailure = authError;
+									recordCandidateFailure(
+										candidate,
+										authError.message,
+										error,
+										"auth_unavailable",
+										triedApiKeys,
+									);
+								} else {
+									lastError = error;
+									previousCandidate = candidate;
+									previousFailure = error;
+									recordCandidateFailure(
+										candidate,
+										message,
+										error,
+										this.#classifyCompactionCandidateFailure(candidate, message),
+										triedApiKeys,
+									);
+								}
+								break;
+							}
 							if (isUsageLimitError(message)) {
 								usageLimitedApiKeys.add(apiKey);
 								const rotatedCredential = await this.#rotateCompactionCredentialAfterUsageLimit(
@@ -37891,6 +38117,7 @@ export class AgentSession {
 									retryAfterMs,
 									usageLimitedRowIds,
 									autoCompactionSignal,
+									confirmedWideBlockedRowIds,
 								);
 								if (rotatedCredential !== undefined && !usageLimitedApiKeys.has(rotatedCredential.apiKey)) {
 									apiKey = rotatedCredential.apiKey;
@@ -38114,6 +38341,7 @@ export class AgentSession {
 				result: undefined,
 				aborted: false,
 				willRetry: false,
+				...(options?.suppressFailureWarning ? { suppressFailureWarning: true } : {}),
 				errorMessage:
 					reason === "overflow"
 						? `Context overflow recovery failed: ${errorMessage}`
@@ -39950,7 +40178,9 @@ export class AgentSession {
 				this.#trackManagedFallbackCredential(model, beforeKind, before);
 			const markResult = await authStorage.markUsageLimitReached(provider, credentialSessionId, {
 				// Account-model rejection retains default backoff, not response retry-after.
-				...(trigger.class === "credential" ? {} : { retryAfterMs: trigger.retryAfterMs }),
+				...(trigger.class === "credential"
+					? { cause: "credential_rejection" as const }
+					: { retryAfterMs: trigger.retryAfterMs }),
 				owner: this.#modelRegistry.getAuthStorageOwner(),
 				...(before === undefined ? {} : { rowId: before }),
 				modelId: model.id,

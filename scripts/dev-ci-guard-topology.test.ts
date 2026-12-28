@@ -565,9 +565,21 @@ bun() { printf '%s\\n' "$npm_package_config_node_gyp_nodedir" "$*"; return 42; }
 		// PR authority remains pinned to the immutable queued event object, not a
 		// mutable base branch ref.
 		expect(authorityFetch).toContain('pull_request)');
-		expect(authorityFetch).toContain('guard-base "${GITHUB_BASE_SHA}"');
-		expect(checkoutStep(guard.steps).with?.["fetch-depth"]).toBe(0);
-		expect(authorityFetch).not.toContain("--depth");
+		expect(authorityFetch).toContain('git fetch --no-tags --depth=1 guard-base "${GITHUB_BASE_SHA}"');
+		expect(authorityFetch).toContain(
+			'git fetch --no-tags --depth=1 guard-base "refs/heads/${BASE_REF}:refs/remotes/guard-base/${BASE_REF}"',
+		);
+		expect(authorityFetch).toContain(
+			'git fetch --no-tags --depth=1 guard-head "refs/heads/${HEAD_REF}:refs/remotes/guard-head/${HEAD_REF}"',
+		);
+		// A push keeps the shallow event-head boundary so fetching the live head ref
+		// transfers only the descendant delta needed for its ancestry proof.
+		expect(authorityFetch).toContain(
+			'git fetch --no-tags guard-head "refs/heads/${HEAD_REF}:refs/remotes/guard-head/${HEAD_REF}"',
+		);
+		expect(authorityFetch).not.toContain("+refs/heads/*");
+		expect(authorityFetch).not.toContain("+refs/tags/*");
+		expect(checkoutStep(guard.steps).with?.["fetch-depth"]).toBe(1);
 	});
 	test("binds stable virtual integration admission to an authoritative terminal-green base", async () => {
 		const d = await workflow();
@@ -1130,6 +1142,143 @@ async function resolve(
 	return { exitCode: result.exitCode, output: await Bun.file(outputFile).text(), log: `${result.stdout}${result.stderr}` };
 }
 
+describe("dev-ci Telegram daemon generation fetch authority", () => {
+	test("shallow exact-revision fetches preserve push ancestry and PR/dispatch authority without all-ref history", async () => {
+		const job = requiredJob(await workflow(), "telegram-daemon-generation");
+		const authority = namedStep(job, "Fetch and prove authoritative guard revisions").run;
+		if (!authority) throw new Error("Missing guard authority fetch script");
+
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "dev-ci-guard-fetch-"));
+		tempDirs.push(root);
+		const work = path.join(root, "work");
+		await fs.mkdir(work);
+		const git = (cwd: string, ...args: string[]) =>
+			$`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false ${args}`.cwd(cwd).quiet();
+		const commit = async (file: string, message: string) => {
+			await Bun.write(path.join(work, file), `${message}\n`);
+			await git(work, "add", "-A");
+			await git(work, "commit", "-q", "-m", message);
+			return (await git(work, "rev-parse", "HEAD")).text().trim();
+		};
+		await git(work, "init", "-q", "-b", "dev");
+		const rootCommit = await commit("root.txt", "root");
+		const base = await commit("base.txt", "base");
+		const eventHead = await commit("event.txt", "event");
+		const descendant = await commit("descendant.txt", "descendant");
+		await git(work, "checkout", "-q", "-b", "feature", eventHead);
+		await git(work, "checkout", "-q", "-b", "release", base);
+		await git(work, "checkout", "-q", "-b", "other", rootCommit);
+		const unrelated = await commit("other.txt", "other");
+		await git(work, "tag", "unrelated-tag", unrelated);
+		await git(work, "checkout", "-q", "dev");
+
+		const githubRoot = path.join(root, "github");
+		const servedDir = path.join(githubRoot, "owner");
+		await fs.mkdir(servedDir, { recursive: true });
+		const served = path.join(servedDir, "repo.git");
+		await $`git clone -q --bare ${work} ${served}`.quiet();
+		await $`git -C ${served} config uploadpack.allowAnySHA1InWant true`.quiet();
+
+		let clients = 0;
+		const checkoutHead = async (head: string) => {
+			const client = path.join(root, `client-${++clients}`);
+			await fs.mkdir(client);
+			await git(client, "init", "-q");
+			await git(client, "config", "--local", `url.file://${githubRoot}/.insteadOf`, "https://github.com/");
+			await git(client, "fetch", "-q", "--no-tags", "--depth=1", served, head);
+			await git(client, "checkout", "-q", "--detach", "FETCH_HEAD");
+			return client;
+		};
+		const runFetch = async (eventName: string, head: string, extraEnv: Record<string, string>) => {
+			const client = await checkoutHead(head);
+			const envFile = path.join(client, "github-env");
+			await Bun.write(envFile, "");
+			const result = await $`bash -e -c ${authority}`.cwd(client).env({
+				...process.env,
+				GITHUB_ENV: envFile,
+				GUARD_EVENT_NAME: eventName,
+				GITHUB_HEAD_SHA: head,
+				GITHUB_BASE_SHA: base,
+				BASE_REPOSITORY: "owner/repo",
+				HEAD_REPOSITORY: "owner/repo",
+				GUARD_REPOSITORY: "owner/repo",
+				HEAD_REF: "feature",
+				BASE_REF: "release",
+				...extraEnv,
+			}).quiet().nothrow();
+			const lines = (await Bun.file(envFile).text()).split("\n").filter(Boolean);
+			const values = Object.fromEntries(
+				lines.map(line => {
+					const separator = line.indexOf("=");
+					return [line.slice(0, separator), line.slice(separator + 1)] as const;
+				}),
+			);
+			return { client, status: result.exitCode, output: `${result.stdout}${result.stderr}`, values };
+		};
+		const refs = async (client: string) => {
+			const output = (await git(client, "for-each-ref", "--format=%(refname)", "refs/remotes/guard-head", "refs/tags"))
+				.text()
+				.trim();
+			return output ? output.split("\n").sort() : [];
+		};
+		const objectExists = async (client: string, sha: string) =>
+			(await git(client, "cat-file", "-e", `${sha}^{commit}`).nothrow()).exitCode === 0;
+
+		const pullRequest = await runFetch("pull_request", eventHead, { HEAD_REF: "feature", BASE_REF: "dev" });
+		expect(pullRequest.status).toBe(0);
+		expect(pullRequest.values).toMatchObject({
+			GUARD_CHECKED_OUT_HEAD: eventHead,
+			GUARD_HEAD_REF_SHA: eventHead,
+			GUARD_HEAD_REF_DESCENDS_FROM_EVENT_HEAD: "",
+			GUARD_BASE_OBJECT_SHA: base,
+			GUARD_BASE_REF_SHA: "",
+		});
+		expect(await refs(pullRequest.client)).toEqual(["refs/remotes/guard-head/feature"]);
+		expect((await git(pullRequest.client, "rev-parse", "--is-shallow-repository")).text().trim()).toBe("true");
+		expect(await objectExists(pullRequest.client, rootCommit)).toBe(false);
+		expect(await objectExists(pullRequest.client, unrelated)).toBe(false);
+
+		const movedPullRequest = await runFetch("pull_request", eventHead, { HEAD_REF: "dev", BASE_REF: "dev" });
+		expect(movedPullRequest.status).toBe(0);
+		expect(movedPullRequest.values.GUARD_HEAD_REF_SHA).toBe(descendant);
+		expect(movedPullRequest.values.GUARD_HEAD_REF_SHA).not.toBe(eventHead);
+
+		const dispatch = await runFetch("workflow_dispatch", eventHead, { HEAD_REF: "feature", BASE_REF: "release" });
+		expect(dispatch.status).toBe(0);
+		expect(dispatch.values).toMatchObject({
+			GUARD_CHECKED_OUT_HEAD: eventHead,
+			GUARD_HEAD_REF_SHA: eventHead,
+			GUARD_HEAD_REF_DESCENDS_FROM_EVENT_HEAD: "",
+			GUARD_BASE_OBJECT_SHA: base,
+			GUARD_BASE_REF_SHA: base,
+		});
+
+		const movedDispatch = await runFetch("workflow_dispatch", eventHead, { HEAD_REF: "feature", BASE_REF: "dev" });
+		expect(movedDispatch.status).not.toBe(0);
+		expect(movedDispatch.output).toContain(`Dispatch base ref dev resolves to ${descendant}, not ${base}`);
+		expect(movedDispatch.values).toEqual({});
+
+		const push = await runFetch("push", eventHead, { HEAD_REF: "dev", BASE_REF: "dev" });
+		expect(push.status).toBe(0);
+		expect(push.values).toMatchObject({
+			GUARD_CHECKED_OUT_HEAD: eventHead,
+			GUARD_HEAD_REF_SHA: descendant,
+			GUARD_HEAD_REF_DESCENDS_FROM_EVENT_HEAD: "true",
+			GUARD_BASE_OBJECT_SHA: base,
+			GUARD_BASE_REF_SHA: "",
+		});
+		expect(await refs(push.client)).toEqual(["refs/remotes/guard-head/dev"]);
+		expect((await git(push.client, "rev-parse", "--is-shallow-repository")).text().trim()).toBe("true");
+		expect(await objectExists(push.client, rootCommit)).toBe(false);
+		expect(await objectExists(push.client, unrelated)).toBe(false);
+
+		const divergedPush = await runFetch("push", eventHead, { HEAD_REF: "other", BASE_REF: "dev" });
+		expect(divergedPush.status).not.toBe(0);
+		expect(divergedPush.output).toContain("does not descend from immutable event head");
+		expect(divergedPush.values).toEqual({});
+	});
+});
+
 describe("dev-ci Telegram generation on coalesced pushes", () => {
 	test("a bump since green cannot cover a second protected change since the previous dev tip", async () => {
 		const job = requiredJob(await workflow(), "telegram-daemon-generation");
@@ -1138,6 +1287,7 @@ describe("dev-ci Telegram generation on coalesced pushes", () => {
 		expect(step.env?.PREVIOUS_TIP).toBe("${{ github.event.before }}");
 		expect(step["continue-on-error"]).toBeUndefined();
 		if (!step.run) throw new Error("Missing previous dev tip generation check");
+		expect(step.run).toContain('git fetch --no-tags --depth=1 guard-base "$PREVIOUS_TIP"');
 
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "dev-ci-generation-"));
 		tempDirs.push(root);
@@ -1155,6 +1305,13 @@ describe("dev-ci Telegram generation on coalesced pushes", () => {
 		const green = await commit("G", 10);
 		const previous = await commit("P", 11);
 		const head = await commit("H", 11);
+		const served = path.join(root, "served.git");
+		await $`git clone -q --bare ${root} ${served}`.quiet();
+		await $`git -C ${served} config uploadpack.allowAnySHA1InWant true`.quiet();
+		const client = path.join(root, "shallow");
+		await $`git clone -q --no-local --depth=1 --no-tags --origin guard-base ${served} ${client}`.quiet();
+		await $`git -C ${client} fetch -q --depth=1 --no-tags guard-base ${green}`.quiet();
+		expect((await $`git -C ${client} cat-file -e ${previous}`.quiet().nothrow()).exitCode).not.toBe(0);
 
 		const bun = path.join(root, "bun");
 		await Bun.write(
@@ -1173,10 +1330,10 @@ head=$(git show "$GITHUB_HEAD_SHA:generation")
 		);
 		await fs.chmod(bun, 0o755);
 		const check = async (script: string, expectedBase: string, authorityStatus = 0) => {
-			const calls = path.join(root, "calls");
+			const calls = path.join(client, "calls");
 			await Bun.write(calls, "");
 			const result = await $`bash -e -c ${script}`
-				.cwd(root)
+				.cwd(client)
 				.env({
 					...process.env,
 					PATH: `${root}:${process.env.PATH}`,
