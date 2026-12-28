@@ -1266,3 +1266,46 @@ test("a same-size rewrite after the pre-read stat is seen even when file times l
 	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: replacement, held: null });
 	expect(rewritten).toBe(true);
 });
+
+for (const change of ["append", "same-size rewrite"]) {
+	test(`a snapshot followed by a concurrent ${change} at close is not reused`, async () => {
+		const { cwd, destination } = await store();
+		const app = SessionManager.create(cwd, destination);
+		cleanups.push(() => app.close().catch(() => {}));
+		const own = app.appendMessage(user("app turn"));
+		await app.ensureOnDisk();
+		await app.flush();
+		const file = app.getSessionFile()!;
+		const lagging = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+		cleanups.push(async () => lagging.mockRestore());
+		const realOpen = fs.open;
+		let committed: string | undefined;
+		const open = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+			const handle = await realOpen(...args);
+			const close = handle.close.bind(handle);
+			open.mockRestore();
+			handle.close = async () => {
+				await close();
+				if (change === "append") {
+					const terminal = await SessionManager.open(file, destination);
+					committed = terminal.appendMessage(user("terminal turn"));
+					await terminal.flush();
+					await terminal.closeStrict();
+				} else {
+					const replacement = own.replace(/./, character => (character === "0" ? "1" : "0"));
+					const text = await Bun.file(file).text();
+					await fs.writeFile(file, text.replaceAll(own, replacement), { flag: "r+" });
+					committed = replacement;
+				}
+			};
+			return handle;
+		});
+		cleanups.push(async () => open.mockRestore());
+		expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: own, held: own });
+		if (committed === undefined) throw new Error("Expected a peer write when the snapshot closed");
+		expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({
+			committed,
+			held: change === "append" ? own : null,
+		});
+	});
+}
