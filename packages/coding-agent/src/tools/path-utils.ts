@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as url from "node:url";
@@ -7,13 +8,50 @@ import type { Settings } from "../config/settings";
 import { InternalUrlRouter } from "../internal-urls";
 import type { MCPManager } from "../runtime-mcp/manager";
 import { expandTilde } from "../utils/expand-tilde";
+import type { CredentialBoundary } from "./credential-boundary";
 import { ToolError } from "./tool-errors";
 import type { WorkspaceConfinement } from "./workspace-confine";
 import { getActiveWorkspaceConfinement, runWithWorkspaceConfine } from "./workspace-confine-context";
 
+const activeCredentialBoundary = new AsyncLocalStorage<CredentialBoundary>();
+
 export { expandTilde, getActiveWorkspaceConfinement, runWithWorkspaceConfine };
 
+/** Run `fn` with the hosted child's shared-credential-database boundary active. */
+export function runWithCredentialBoundary<T>(boundary: CredentialBoundary, fn: () => T): T {
+	return activeCredentialBoundary.run(boundary, fn);
+}
+
+/** The active credential boundary, or `undefined` for an ordinary session. */
+export function getActiveCredentialBoundary(): CredentialBoundary | undefined {
+	return activeCredentialBoundary.getStore();
+}
+
+function credentialBoundaryError(original?: string): ToolError {
+	return new ToolError(
+		original
+			? `Access to the shared credential database is prohibited in a hosted child session: ${original}.`
+			: "Access to the shared credential database is prohibited in a hosted child session.",
+	);
+}
+
+/** Throw when the active hosted-child boundary protects `absolutePath`. */
+export async function assertPathAllowedByCredentialBoundary(
+	absolutePath: string,
+	boundary: CredentialBoundary | undefined = activeCredentialBoundary.getStore(),
+): Promise<void> {
+	if (boundary && (await boundary.isProtected(absolutePath))) throw credentialBoundaryError(absolutePath);
+}
+
+function assertPathAllowedLexicallyByCredentialBoundary(
+	absolutePath: string,
+	boundary: CredentialBoundary | undefined = activeCredentialBoundary.getStore(),
+): void {
+	if (boundary?.isProtectedLexically(absolutePath)) throw credentialBoundaryError(absolutePath);
+}
+
 function assertInsideActiveWorkspace(resolved: string, original: string): void {
+	assertPathAllowedLexicallyByCredentialBoundary(resolved);
 	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement?.escapes(resolved)) return;
 	throw new ToolError(
@@ -23,6 +61,7 @@ function assertInsideActiveWorkspace(resolved: string, original: string): void {
 
 /** Reject a lexically admitted path whose real target leaves the confined root. */
 export async function assertRealpathInsideActiveWorkspace(resolved: string): Promise<void> {
+	await assertPathAllowedByCredentialBoundary(resolved);
 	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement || !(await confinement.realpathEscapes(resolved))) return;
 	throw new ToolError(
@@ -32,6 +71,7 @@ export async function assertRealpathInsideActiveWorkspace(resolved: string): Pro
 
 /** Read a file as text; confined sessions read through the pinned walk. */
 export async function readFileTextInsideActiveWorkspace(absolutePath: string): Promise<string> {
+	await assertPathAllowedByCredentialBoundary(absolutePath);
 	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) return readTextFromDisk(absolutePath);
 	const handle = await confinement.openFile(absolutePath);
@@ -46,6 +86,7 @@ export async function readFileTextInsideActiveWorkspace(absolutePath: string): P
 
 /** Open an existing file for reading; confined sessions open it through the pinned walk. */
 export async function openFileInsideActiveWorkspace(absolutePath: string): Promise<fs.promises.FileHandle> {
+	await assertPathAllowedByCredentialBoundary(absolutePath);
 	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) return fs.promises.open(absolutePath, "r");
 	return confinement.openFile(absolutePath);
@@ -57,6 +98,7 @@ export async function peekFileInsideActiveWorkspace<T>(
 	maxBytes: number,
 	op: (header: Uint8Array) => T,
 ): Promise<T> {
+	await assertPathAllowedByCredentialBoundary(absolutePath);
 	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) return peekFile(absolutePath, maxBytes, op);
 	const handle = await confinement.openFile(absolutePath);
@@ -89,6 +131,7 @@ async function confinedPathKind(confinement: WorkspaceConfinement, absolutePath:
 
 /** Look up what a path names; confined sessions look it up through the pinned walk. */
 export async function pathKindInsideActiveWorkspace(absolutePath: string): Promise<WorkspacePathKind> {
+	await assertPathAllowedByCredentialBoundary(absolutePath);
 	const confinement = getActiveWorkspaceConfinement();
 	if (confinement) return confinedPathKind(confinement, absolutePath);
 	try {
@@ -107,6 +150,7 @@ export async function pathKindInsideActiveWorkspace(absolutePath: string): Promi
 export async function statInsideActiveWorkspace(
 	absolutePath: string,
 ): Promise<{ isDirectory: boolean; size: number; specialKind: string | undefined }> {
+	await assertPathAllowedByCredentialBoundary(absolutePath);
 	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) {
 		const stat = await fs.promises.stat(absolutePath);
@@ -141,6 +185,7 @@ export interface SearchBaseKind {
  * that is, or was swapped for, an outside symlink and report whether its target exists.
  */
 export async function statSearchBase(absolutePath: string): Promise<SearchBaseKind | undefined> {
+	await assertPathAllowedByCredentialBoundary(absolutePath);
 	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) {
 		try {
@@ -164,6 +209,7 @@ export async function existsInsideActiveWorkspace(
 	absolutePath: string,
 	unconfinedExists: (absolutePath: string) => Promise<boolean>,
 ): Promise<boolean> {
+	await assertPathAllowedByCredentialBoundary(absolutePath);
 	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) return unconfinedExists(absolutePath);
 	return (await confinedPathKind(confinement, absolutePath)) !== "missing";
@@ -171,6 +217,7 @@ export async function existsInsideActiveWorkspace(
 
 /** Read a file's bytes; confined sessions read through the pinned walk. */
 export async function readFileBytesInsideActiveWorkspace(absolutePath: string): Promise<Uint8Array> {
+	await assertPathAllowedByCredentialBoundary(absolutePath);
 	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) {
 		const kind = specialFileKind(await fs.promises.stat(absolutePath));
@@ -189,6 +236,7 @@ export async function readFileBytesInsideActiveWorkspace(absolutePath: string): 
 
 /** Replace a file; confined sessions publish atomically through the pinned walk. */
 export async function writeFileTextInsideActiveWorkspace(absolutePath: string, content: string): Promise<void> {
+	await assertPathAllowedByCredentialBoundary(absolutePath);
 	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) {
 		await Bun.write(absolutePath, content);
@@ -204,11 +252,13 @@ export async function writeFileTextInsideActiveWorkspace(absolutePath: string, c
  * write). An ordinary session admits everything here.
  */
 export async function assertWritableInsideActiveWorkspace(absolutePath: string, followFinal: boolean): Promise<void> {
+	await assertPathAllowedByCredentialBoundary(absolutePath);
 	await getActiveWorkspaceConfinement()?.assertWritable(absolutePath, followFinal);
 }
 
 /** Remove a file; confined sessions unlink through the pinned walk. */
 export async function unlinkInsideActiveWorkspace(absolutePath: string): Promise<void> {
+	await assertPathAllowedByCredentialBoundary(absolutePath);
 	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) {
 		await fs.promises.unlink(absolutePath);
@@ -219,6 +269,7 @@ export async function unlinkInsideActiveWorkspace(absolutePath: string): Promise
 
 /** Create a directory tree; confined sessions create it through the pinned walk. */
 export async function mkdirInsideActiveWorkspace(absolutePath: string): Promise<void> {
+	await assertPathAllowedByCredentialBoundary(absolutePath);
 	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) {
 		await fs.promises.mkdir(absolutePath, { recursive: true });
