@@ -1503,6 +1503,32 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		}
 	});
 
+	test.each(["same id", "different id"] as const)("cancelled fork preserves a replacement with %s", async identity => {
+		let file = "";
+		let replacement = "";
+		const h = await launch({
+			beforeBranch: async () => ({ cancel: true }),
+			configureCandidate: result => {
+				result.session.registerToolSessionCleanup(async () => {
+					file = result.session.sessionFile!;
+					const original = await Bun.file(file).text();
+					replacement =
+						identity === "same id" ? original : original.replace(result.session.sessionId, "other-session");
+					await Bun.write(`${file}.replacement`, replacement);
+					await fs.rename(`${file}.replacement`, file);
+				});
+			},
+		});
+		await expect(h.call("session.fork", { sessionId: h.source.id, entryId: h.entryIds[1] })).rejects.toThrow(
+			identity === "same id"
+				? "Fork transcript changed before cleanup"
+				: "Transcript header id does not match authorization",
+		);
+		expect(replacement.length).toBeGreaterThan(0);
+		expect(await Bun.file(file).text()).toBe(replacement);
+		expect(await Bun.file(h.sourceFile).text()).toBe(h.sourceBytes);
+	});
+
 	test("rejects publication if the source SDK identity changes while a candidate hook awaits", async () => {
 		const entered = Promise.withResolvers<void>();
 		const release = heldRelease();

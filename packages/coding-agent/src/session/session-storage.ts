@@ -3127,13 +3127,17 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 	 * header check and the unlink to the exact file identity observed. A replacement transcript and
 	 * its artifacts are preserved.
 	 */
-	async deleteSessionWithArtifactsExact(sessionPath: string, expectedSessionId: string): Promise<void> {
+	async deleteSessionWithArtifactsExact(
+		sessionPath: string,
+		expectedSessionId: string,
+		expectedIdentity?: SessionStorageFileIdentity,
+	): Promise<void> {
 		let snapshot: SessionStorageSnapshot;
 		try {
 			snapshot = this.readSnapshotSync(sessionPath);
 		} catch (err) {
 			const code = (err as NodeJS.ErrnoException)?.code;
-			if (code === "ENOENT") {
+			if (code === "ENOENT" && !expectedIdentity) {
 				await fs.promises.rm(sessionPath.slice(0, -6), { recursive: true, force: true });
 				return;
 			}
@@ -3155,6 +3159,15 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				"Single-link transcript authority is required for exact deletion",
 			);
 		const digest = createHash("sha256").update(snapshot.bytes).digest("hex");
+		if (
+			expectedIdentity &&
+			(snapshot.stat.dev !== expectedIdentity.dev ||
+				snapshot.stat.ino !== expectedIdentity.ino ||
+				snapshot.stat.size !== expectedIdentity.size ||
+				snapshot.stat.mtimeNs !== expectedIdentity.mtimeNs ||
+				digest !== expectedIdentity.sha256)
+		)
+			throw new SessionDeleteVerificationError("identity", "Fork transcript changed before cleanup");
 		const parentIdentity = this.#directoryIdentity(path.dirname(sessionPath));
 		this.#assertPathMatchesSnapshot(sessionPath, snapshot);
 		const artifactsDir = sessionPath.slice(0, -6);

@@ -4205,6 +4205,14 @@ type ForkArtifactPublication =
 			readonly snapshot: native.NativeDirectoryTreeSnapshot;
 	  };
 
+/** The writer's receipt for one newly published fork, never a fresh read of its pathname. */
+export interface ForkPublication {
+	readonly managed: boolean;
+	readonly file: string;
+	readonly sessionId: string;
+	readonly identity: SessionStorageFileIdentity;
+}
+
 type ForkTranscriptPublishConfirmation = {
 	readonly publishedSha256: string;
 	readonly publishedIdentity?: SessionStorageFileIdentity;
@@ -8983,6 +8991,9 @@ export class SessionManager {
 	/** Per header object: what its transcript last received, for rolling back a refused header patch. */
 	readonly #headerPatchStates = new WeakMap<SessionHeader, HeaderPatchState>();
 	#committedIdentityGeneration = 0;
+	#forkPublication?: ForkPublication;
+	#reservedForkFile?: string;
+	readonly #preparedForks = new WeakMap<PreparedNewSessionState, ForkTranscriptPublicationRecorder>();
 	#committedIdentity: { id: string; file: string | undefined } | undefined;
 	#titleMutationRevision = 0;
 	#titleMutationTail: Promise<void> = Promise.resolve();
@@ -12392,6 +12403,8 @@ export class SessionManager {
 		};
 		this.#preparedNewSessions.add(stage);
 		this.#freezePreparedNewSessionIdentity(stage);
+		if (sessionFile && this.#forkPublication && header.parentSession === this.#sessionFile)
+			this.#preparedForks.set(stage, this.#forkRecorder(sessionFile));
 		if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(sessionId);
 		return stage;
 	}
@@ -12472,7 +12485,17 @@ export class SessionManager {
 		const entries = await Promise.all(
 			stage.fileEntries.map(entry => prepareEntryForPersistence(entry, this.#blobStore)),
 		);
-		if (this.destination.kind === "managed") {
+		const recorder = this.#preparedForks.get(stage);
+		if (recorder) {
+			publishForkTranscriptStreaming(
+				this.#storage,
+				stage.sessionFile,
+				this.destination,
+				entries,
+				entry => entry,
+				recorder.record,
+			);
+		} else if (this.destination.kind === "managed") {
 			const bytes = Buffer.from(`${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`, "utf8");
 			await this.#managedTranscriptStore(stage.sessionFile).publishNoReplace(
 				path.basename(stage.sessionFile),
@@ -12703,9 +12726,20 @@ export class SessionManager {
 		this.#preparedNewSessions.add(stage);
 		this.#freezePreparedNewSessionIdentity(stage);
 		try {
+			const recorder = sessionFile && this.#forkPublication ? this.#forkRecorder(sessionFile) : undefined;
+			if (recorder) this.#preparedForks.set(stage, recorder);
 			if (sessionFile && this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(sessionId);
 			if (sessionFile) this.#ownershipClaims.checkWrite("branch successor", stage.sessionId);
-			if (sessionFile) {
+			if (sessionFile && recorder) {
+				publishForkTranscriptStreaming(
+					this.#storage,
+					sessionFile,
+					this.destination,
+					entries,
+					entry => prepareEntryForPersistenceSync(entry, this.#blobStore),
+					recorder.record,
+				);
+			} else if (sessionFile) {
 				const content = `${entries.map(entry => JSON.stringify(prepareEntryForPersistenceSync(entry, this.#blobStore))).join("\n")}\n`;
 				if (this.destination.kind === "managed") {
 					this.#managedTranscriptStore(sessionFile).publishNoReplaceSync(
@@ -12768,9 +12802,13 @@ export class SessionManager {
 			throw error;
 		}
 		let expectedIdentity: ManagedFileIdentity | undefined;
+		let receipt: ForkPublication | undefined;
 		try {
 			if (stage.flushed && stage.sessionFile && this.destination.kind === "managed")
 				expectedIdentity = this.#captureManagedPersistIdentity(stage.sessionFile);
+			const recorder = this.#preparedForks.get(stage);
+			if (recorder && stage.flushed)
+				receipt = this.#verifiedForkReceipt(recorder, stage.sessionId, expectedIdentity);
 		} catch (error) {
 			transition.dispose();
 			throw error;
@@ -12810,7 +12848,10 @@ export class SessionManager {
 		this.#clearManagedTranscriptRelocationResolver();
 		this.#retireEphemeralArtifacts();
 		stage.committed = true;
+		const emptyFork = this.#preparedForks.has(stage) && !stage.flushed;
 		this.#noteCommittedIdentityChange(previousId, previousFile);
+		this.#forkPublication = receipt;
+		this.#reservedForkFile = emptyFork ? stage.sessionFile : undefined;
 		this.#preparedNewSessions.delete(stage);
 	}
 
@@ -12822,7 +12863,14 @@ export class SessionManager {
 		let sessionCleanupError: Error | undefined;
 		if (stage.sessionFile) {
 			try {
-				await this.discardUncommittedSession(stage.sessionFile);
+				const recorder = this.#preparedForks.get(stage);
+				if (recorder) {
+					// A collision never issued a publication and grants no authority over that name.
+					const publication = recorder.current();
+					if (publication) await this.#cleanupForkTranscriptPublication(publication);
+				} else {
+					await this.discardUncommittedSession(stage.sessionFile);
+				}
 			} catch (error) {
 				sessionCleanupError = toError(error);
 			}
@@ -18957,6 +19005,34 @@ export class SessionManager {
 		if (!sessionFile) return;
 		this.#ownershipClaims.checkWrite("rewrite");
 		this.#withSessionPersistenceFenceSync(() => {
+			// Branching before the first user turn reserves a path without publishing it.
+			// The first materialization must not replace a file installed in the meantime.
+			if (this.#reservedForkFile === sessionFile) {
+				const pathLock = acquireTranscriptAppendLockSync(this.#storage, sessionFile);
+				if (!pathLock) throw new SessionTranscriptRepairUnavailableError(sessionFile, "append_lock_unavailable");
+				try {
+					const recorder = this.#forkRecorder(sessionFile);
+					publishForkTranscriptStreaming(
+						this.#storage,
+						sessionFile,
+						this.destination,
+						entries,
+						entry => entry,
+						recorder.record,
+					);
+					const managed =
+						this.destination.kind === "managed" ? this.#captureManagedPersistIdentity(sessionFile) : undefined;
+					this.#forkPublication = this.#verifiedForkReceipt(recorder, this.#sessionId, managed);
+					this.#reservedForkFile = undefined;
+					if (managed) {
+						this.#managedPersistExpectedIdentity = managed;
+						this.#publishCommitMarkerFromCurrentTranscriptSync();
+					}
+				} finally {
+					pathLock.releaseSync();
+				}
+				return;
+			}
 			if (this.destination.kind === "managed") {
 				const pathLock = acquireTranscriptAppendLockSync(this.#storage, sessionFile);
 				if (!pathLock) throw new SessionTranscriptRepairUnavailableError(sessionFile, "append_lock_unavailable");
@@ -20519,9 +20595,50 @@ export class SessionManager {
 		return this.#committedIdentityGeneration;
 	}
 
+	#forkRecorder(sessionFile: string): ForkTranscriptPublicationRecorder {
+		return createForkTranscriptPublicationRecorder({
+			sessionFile,
+			storage: this.#storage,
+			destination: this.destination,
+			managedStore: () => this.#managedTranscriptStore(sessionFile),
+		});
+	}
+
+	#verifiedForkReceipt(
+		recorder: ForkTranscriptPublicationRecorder,
+		sessionId: string,
+		managed?: ManagedFileIdentity,
+	): ForkPublication {
+		const publication = recorder.current();
+		if (!publication || publication.kind === "explicit-storage" || !publication.publishedIdentity)
+			throw new Error("fork_transcript_identity_unavailable");
+		const { sessionFile: file, publishedIdentity: identity } = publication;
+		const plain = managed ? undefined : this.#bindPublishedPlainTranscript(file, identity.sha256);
+		const current = managed ?? plain;
+		if (
+			current?.nlink !== 1n ||
+			!samePublishedTranscriptIdentity(identity, current) ||
+			(managed && managed.sha256 !== identity.sha256)
+		)
+			throw new Error("fork_transcript_changed");
+		if (plain) this.#rememberPlainTranscriptStat(file, plain, identity.sha256);
+		return { file, sessionId, identity, managed: publication.kind === "managed" };
+	}
+
+	/** Capture before releasing the writer; absence never authorizes path-only cleanup. */
+	getForkPublication(): ForkPublication | undefined {
+		const receipt = this.#forkPublication;
+		if (!receipt || receipt.file !== this.#sessionFile || receipt.sessionId !== this.#sessionId) return undefined;
+		return { ...receipt, identity: { ...receipt.identity } };
+	}
+
 	#noteCommittedIdentityChange(previousId: string, previousFile: string | undefined): void {
 		const previous = this.#committedIdentity ?? { id: previousId, file: previousFile };
-		if (this.#sessionId !== previous.id || this.#sessionFile !== previous.file) this.#committedIdentityGeneration++;
+		if (this.#sessionId !== previous.id || this.#sessionFile !== previous.file) {
+			this.#committedIdentityGeneration++;
+			this.#forkPublication = undefined;
+			this.#reservedForkFile = undefined;
+		}
 		this.#committedIdentity = { id: this.#sessionId, file: this.#sessionFile };
 	}
 
@@ -27650,6 +27767,7 @@ export class SessionManager {
 		sessionPath: string,
 		ownership?: SessionOwnershipDecision,
 		expectedSessionId?: string,
+		expectedIdentity?: SessionStorageFileIdentity,
 	): Promise<void> {
 		const storage = new FileSessionStorage();
 		// `growing`: a holder may be appending; the header line never changes.
@@ -27665,7 +27783,7 @@ export class SessionManager {
 			throw new SessionDeleteVerificationError("identity", "Transcript header id does not match authorization");
 		const headerCwd = inspected.inspection.cwd;
 		await withScopedSessionClaim(resolveSessionOwnership(ownership), inspected.inspection.sessionId, "delete", () =>
-			SessionManager.#deleteAuthorizedCandidate(sessionPath, headerCwd, expectedSessionId),
+			SessionManager.#deleteAuthorizedCandidate(sessionPath, headerCwd, expectedSessionId, expectedIdentity),
 		);
 	}
 
@@ -27677,8 +27795,16 @@ export class SessionManager {
 		sessionPath: string,
 		ownership?: SessionOwnershipDecision,
 		expectedSessionId?: string,
+		expectedIdentity?: SessionStorageFileIdentity,
 	): Promise<void> {
 		const storage = new FileSessionStorage();
+		if (expectedIdentity) {
+			if (!expectedSessionId) throw new SessionDeleteVerificationError("identity", "Missing fork session id");
+			await withScopedSessionClaim(resolveSessionOwnership(ownership), expectedSessionId, "delete", () =>
+				storage.deleteSessionWithArtifactsExact(sessionPath, expectedSessionId, expectedIdentity),
+			);
+			return;
+		}
 		if (expectedSessionId === undefined) {
 			await SessionManager.#deleteUnderHeaderClaim(sessionPath, storage, resolveSessionOwnership(ownership), () =>
 				storage.deleteSessionWithArtifacts(sessionPath),
@@ -27727,9 +27853,11 @@ export class SessionManager {
 		sessionPath: string,
 		headerCwd: string,
 		expectedSessionId?: string,
+		expectedIdentity?: SessionStorageFileIdentity,
 	): Promise<void> {
 		const projectGjcDir = path.join(path.resolve(headerCwd), ".gjc");
 		if (isProjectSessionTranscriptPath(projectGjcDir, sessionPath)) {
+			if (expectedIdentity) throw new SessionDeleteVerificationError("identity", "Expected a managed fork");
 			const relativePath = path.relative(projectGjcDir, path.resolve(sessionPath)).split(path.sep).join("/");
 			const authority = nativeSessionManager().openRecoveryFsRoot(projectGjcDir);
 			try {
@@ -27764,7 +27892,15 @@ export class SessionManager {
 		if (!candidate) throw new Error("Session is not an authorized managed candidate.");
 		if (expectedSessionId !== undefined && candidate.sessionId !== expectedSessionId)
 			throw new SessionDeleteVerificationError("identity", "Transcript header id does not match authorization");
-		const deleted = await deleteManagedSessionCandidate(resolved.scope, candidate);
+		const bound = expectedIdentity ? bindManagedCandidateDigest(candidate) : undefined;
+		if (
+			expectedIdentity &&
+			(bound?.identity.nlink !== 1n ||
+				!samePublishedTranscriptIdentity(expectedIdentity, bound.identity) ||
+				bound.identity.sha256 !== expectedIdentity.sha256)
+		)
+			throw new SessionDeleteVerificationError("identity", "Fork transcript changed before cleanup");
+		const deleted = await deleteManagedSessionCandidate(resolved.scope, bound ?? candidate);
 		if (deleted.kind === "error" && deleted.code === "migration_busy") throw new SessionMigrationBusyError();
 		if (deleted.kind !== "deleted" && deleted.kind !== "already_deleted") {
 			if (expectedSessionId !== undefined && deleted.kind === "error" && deleted.code === "source_changed")
@@ -28175,6 +28311,15 @@ export class SessionManager {
 			manager.#flushed = true;
 			manager.#ensuredOnDisk = true;
 			manager.#openCommittedDigest = publishedDigest;
+			const publication = recorder.current();
+			if (publication && publication.kind !== "explicit-storage" && publication.publishedIdentity) {
+				manager.#forkPublication = {
+					managed: publication.kind === "managed",
+					file: publication.sessionFile,
+					sessionId: manager.#sessionId,
+					identity: publication.publishedIdentity,
+				};
+			}
 			manager.#managedPersistExpectedIdentity = managedForkTranscript?.identity;
 			if (manager.#effectiveSessionMemoryMode() !== "off" && manager.#sessionFile) {
 				const runtime = manager.#sidecarRuntime;

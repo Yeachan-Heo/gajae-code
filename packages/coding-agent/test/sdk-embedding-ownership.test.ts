@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	createEmbeddedAgentSession,
+	deleteEmbeddedFork,
 	deleteEmbeddedSession,
 	findSessionOwnershipError,
 	forkEmbeddedSession,
@@ -121,6 +122,62 @@ test("a fork is claimed under the embedding's surface; its source is read in pla
 		holder: expect.objectContaining({ surface: "app" }),
 	});
 	expect(await probe(sessionId)).toEqual({ state: "free" });
+});
+
+test.each([
+	true,
+	false,
+])("fork cleanup rejects identical replacement bytes and preserves artifacts (managed=%s)", async managed => {
+	const { agentDir, cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({
+		file,
+		cwd,
+		...(managed ? { agentDir, managed: true as const } : { directory: cwd }),
+	});
+	const receipt = fork.getForkPublication();
+	await fork.close();
+	if (!receipt) throw new Error("Missing fork receipt");
+	const contents = await Bun.file(receipt.file).text();
+	const artifact = path.join(receipt.file.slice(0, -6), "keep");
+	await Bun.write(artifact, "replacement");
+	await Bun.write(`${receipt.file}.new`, contents);
+	await fs.rename(`${receipt.file}.new`, receipt.file);
+	await expect(deleteEmbeddedFork(receipt, { surface: "app" })).rejects.toThrow(
+		"Fork transcript changed before cleanup",
+	);
+	expect(await Bun.file(receipt.file).text()).toBe(contents);
+	expect(await Bun.file(artifact).text()).toBe("replacement");
+});
+
+test.each([
+	true,
+	false,
+])("unpublished branch never adopts a collision at its reserved path (managed=%s)", async managed => {
+	const { agentDir, cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({
+		file,
+		cwd,
+		...(managed ? { agentDir, managed: true as const } : { directory: cwd }),
+	});
+	cleanups.push(() => fork.close());
+	const prepared = await fork.prepareNewSession({ parentSession: fork.getSessionFile() });
+	if (!prepared.sessionFile) throw new Error("Missing reservation");
+	const occupant = `${JSON.stringify({ type: "session", id: prepared.sessionId, cwd })}\n`;
+	await Bun.write(prepared.sessionFile, occupant);
+	await expect(fork.ensurePreparedNewSessionOnDisk(prepared)).rejects.toThrow("staged_publish_rejected");
+	await fork.discardPreparedNewSession(prepared);
+	expect(await Bun.file(prepared.sessionFile).text()).toBe(occupant);
+});
+
+test("managed cancellation removes the exact published fork, not its source", async () => {
+	const { agentDir, cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({ file, cwd, agentDir, managed: true });
+	const receipt = fork.getForkPublication();
+	await fork.close();
+	if (!receipt) throw new Error("Missing fork receipt");
+	await deleteEmbeddedFork(receipt, { surface: "app" });
+	expect(await Bun.file(receipt.file).exists()).toBe(false);
+	expect(await Bun.file(file).exists()).toBe(true);
 });
 
 test("managed deletion never unlinks a transcript reopened at the deleted path after the claim is released", async () => {

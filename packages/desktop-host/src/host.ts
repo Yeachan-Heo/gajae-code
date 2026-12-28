@@ -22,12 +22,14 @@ import {
 	createSdkDiffObservation,
 	createSdkPreferenceControls,
 	createSessionImageInput,
+	deleteEmbeddedFork,
 	deleteEmbeddedSession,
 	type EmbeddedAgentSessionResult,
 	type EmbeddedTranscriptTail,
 	type ExtensionUIContext,
 	type ExtensionUIDialogOptions,
 	executeAcpBuiltinSlashCommand,
+	type ForkPublication,
 	findSessionOwnershipError,
 	forkEmbeddedSession,
 	getEmbeddedAvailableModels,
@@ -2265,11 +2267,13 @@ export class DesktopHost {
 	async #discardUnpublishedTranscript(metadata: SavedSession): Promise<void> {
 		const file = metadata.file;
 		const scope = metadata.scope;
+		const sessionId = metadata.sessionId;
 		if (!file) return;
 		metadata.file = undefined;
 		metadata.scope = undefined;
 		metadata.sessionId = undefined;
-		await this.#deleteTranscript(file, scope);
+		if (!sessionId) throw new Error("Missing unpublished session identity");
+		await this.#deleteTranscript(file, scope, sessionId);
 	}
 	/**
 	 * Remove one transcript plus its artifacts. A managed transcript is deleted through
@@ -3105,9 +3109,20 @@ export class DesktopHost {
 		let candidate: SessionCandidate | undefined;
 		let published: LiveSession | undefined;
 		let publication: PromiseWithResolvers<LiveSession> | undefined;
-		const ownedFiles = new Set<string>();
-		const rememberOwnedFile = (file: string | undefined) => {
-			if (!file) throw new Error("Fork has no persistent transcript");
+		const ownedFiles = new Map<string, ForkPublication>();
+		let copiedGeneration: number | undefined;
+		const rememberOwnedFile = (writer: SessionManager) => {
+			const receipt = writer.getForkPublication();
+			if (writer !== manager || !receipt || receipt.managed !== (source.scope === "managed"))
+				throw new Error("Fork has no verified publication");
+			const generation = writer.getSessionIdentityGeneration();
+			copiedGeneration ??= generation;
+			if (
+				generation !== copiedGeneration &&
+				(generation !== copiedGeneration + 1 || !ownedFiles.has(writer.getHeader()?.parentSession ?? ""))
+			)
+				throw new Error("Unexpected fork successor");
+			const { file, sessionId } = receipt;
 			if (
 				path.dirname(file) !== directory ||
 				file === sourceFile ||
@@ -3116,7 +3131,16 @@ export class DesktopHost {
 				)
 			)
 				throw new Error("Fork cleanup cannot claim an existing session file");
-			ownedFiles.add(file);
+			// Branch hooks and disposal can yield to a replacement. Never refresh the
+			// original evidence from a pathname observed again during rollback.
+			const known = ownedFiles.get(file);
+			if (known && known.sessionId !== sessionId) throw new Error("Fork transcript identity changed");
+			if (!known) ownedFiles.set(file, receipt);
+		};
+		const removeOwnedFile = async (receipt: ForkPublication) => {
+			// Never retry an uncertain delete from the exception path.
+			ownedFiles.delete(receipt.file);
+			await deleteEmbeddedFork(receipt, APP_OWNER);
 		};
 		try {
 			manager = await forkEmbeddedSession({
@@ -3127,7 +3151,7 @@ export class DesktopHost {
 			});
 			this.#holdTranscript(manager);
 			const copiedId = manager.getSessionId();
-			rememberOwnedFile(manager.getSessionFile());
+			rememberOwnedFile(manager);
 			assertSource();
 			candidate = await this.#constructCandidate(fork, manager);
 			assertSource();
@@ -3139,17 +3163,17 @@ export class DesktopHost {
 				const result = await candidate.factory.branch(entryId);
 				// The SDK may rotate identity even when later cleanup or hooks throw.
 				this.#holdTranscript(candidate.sdk.sessionManager);
-				rememberOwnedFile(candidate.sdk.sessionManager.getSessionFile());
 				assertSource();
 				if (result.cancelled) {
 					await this.#disposeCandidate(candidate);
 					candidate = undefined;
-					for (const file of ownedFiles) await deleteEmbeddedSession(file, deleteOptions(fork.scope));
+					for (const receipt of ownedFiles.values()) await removeOwnedFile(receipt);
 					return { cancelled: true };
 				}
 				selectedText = result.selectedText;
 			}
 			await this.#flushSession(candidate);
+			rememberOwnedFile(candidate.sdk.sessionManager);
 			assertSource();
 			// A is deliberately retained as B's private parentSession lineage ancestor.
 			// Only the uncancelled, materialized current successor B enters the catalog.
@@ -3179,7 +3203,7 @@ export class DesktopHost {
 			// Read actual identity before disposal: branch can reject after committing B.
 			let identityKnown = true;
 			try {
-				if (candidate) rememberOwnedFile(candidate.sdk.sessionManager.getSessionFile());
+				if (candidate) rememberOwnedFile(candidate.sdk.sessionManager);
 			} catch (failure) {
 				identityKnown = false;
 				failures.push(failure);
@@ -3212,9 +3236,9 @@ export class DesktopHost {
 			}
 			// A settled writer is insufficient when the durable catalog may still reference B.
 			if (disposed && identityKnown && rollbackSaved) {
-				for (const file of ownedFiles) {
+				for (const receipt of ownedFiles.values()) {
 					try {
-						await deleteEmbeddedSession(file, deleteOptions(fork.scope));
+						await removeOwnedFile(receipt);
 					} catch (failure) {
 						failures.push(failure);
 					}
