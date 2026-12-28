@@ -576,7 +576,7 @@ export async function createSdkSessionTransport(
 			if (missed) listener(sdkEventToAgentWire({ type: "event", payload: missed }));
 			frames.add(listener);
 			if (resumeCommandId && !missed) {
-				pendingTerminal = { commandId: resumeCommandId, retryOnObservation: false };
+				pendingTerminal = { commandId: resumeCommandId, retryOnObservation: true };
 				if (reconnectEpoch > 0) void recoverTerminal(pendingTerminal);
 			}
 			return () => frames.delete(listener);

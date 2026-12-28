@@ -1159,6 +1159,48 @@ describe("SDK harness terminal replay recovery", () => {
 		});
 	}
 
+	for (const replayState of ["empty", "gap"] as const) {
+		it(`retries an initial replay without the terminal on a later observe: ${replayState}`, async () => {
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
+			let owner: RuntimeOwner | undefined;
+			try {
+				await seedSubmitted(root);
+				responses = validResponses();
+				responses.replay = replayResponse([], replayState === "gap");
+				let requests = 0;
+				const sdk = await transport({
+					...client,
+					request: async () => {
+						requests++;
+						return responses.replay;
+					},
+				});
+				owner = new RuntimeOwner({ root, sessionId, transport: sdk, acceptanceTimeoutMs: 100 });
+				const { socketPath } = await owner.start();
+				expect(requests).toBe(1);
+				expect(await completionEvents(root)).toHaveLength(0);
+				expect((await readSessionState(root, sessionId))?.promptStartPending).toBe(true);
+
+				// The terminal lands in the retained event ring after attachment while
+				// its live broadcast is dropped, so only observation retry can recover it.
+				responses.replay = replayResponse([promptStart(), foreignEnd(), terminalEnd(), terminalEnd()]);
+				expect(await callEndpoint(socketPath, { verb: "observe", input: {} })).toMatchObject({ ok: true });
+				await tick();
+				expect(requests).toBe(2);
+				expect(await callEndpoint(socketPath, { verb: "observe", input: {} })).toMatchObject({ ok: true });
+				const settled = await completionEvents(root);
+				expect(settled).toHaveLength(1);
+				expect(settled[0]).toMatchObject({ kind: "rpc_agent_completed", evidence: { commandId } });
+			} finally {
+				try {
+					await owner?.stop();
+				} finally {
+					await fs.rm(root, { recursive: true, force: true });
+				}
+			}
+		});
+	}
+
 	it("re-arms terminal replay retry after repeated failures", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
 		let owner: RuntimeOwner | undefined;
