@@ -1,0 +1,305 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
+import { Agent } from "@gajae-code/agent-core";
+import * as compactionModule from "@gajae-code/agent-core/compaction";
+import { getBundledModel, type UsageProvider } from "@gajae-code/ai";
+import * as oauth from "@gajae-code/ai/utils/oauth";
+import type { OAuthCredentials } from "@gajae-code/ai/utils/oauth/types";
+import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
+import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { TempDir } from "@gajae-code/utils";
+import { assistantMsg, userMsg } from "./utilities";
+
+const PROVIDER = "openai-codex";
+const MODEL_ID = "gpt-5.4-mini";
+const USAGE_LIMIT =
+	"Summarization failed: Codex error event: The usage limit has been reached (code=usage_limit_reached)";
+
+describe("auto-compaction with credential backoff", () => {
+	let tempDir: TempDir;
+	let authStorage: AuthStorage;
+	let session: AgentSession | undefined;
+	let usageReportExhausted = false;
+	const savedEnv: Record<string, string | undefined> = {};
+
+	function oauthCredential(accountId: string) {
+		return {
+			type: "oauth" as const,
+			access: `access-${accountId}`,
+			refresh: `refresh-${accountId}`,
+			expires: Date.now() + 60 * 60 * 1000,
+			accountId,
+			email: `${accountId}@example.com`,
+		};
+	}
+
+	function formatLocalTime(timestamp: number): string {
+		return new Date(timestamp).toLocaleTimeString(undefined, {
+			hour: "2-digit",
+			minute: "2-digit",
+			hour12: false,
+		});
+	}
+
+	beforeEach(async () => {
+		tempDir = TempDir.createSync("@compaction-stale-backoff-");
+		for (const key of ["HOME", "GJC_CODING_AGENT_DIR", "GJC_AGENT_DIR", "OPENAI_BASE_URL", "OPENAI_API_KEY"]) {
+			savedEnv[key] = process.env[key];
+		}
+		process.env.HOME = tempDir.path();
+		process.env.GJC_CODING_AGENT_DIR = path.join(tempDir.path(), ".gjc-coding-agent");
+		process.env.GJC_AGENT_DIR = path.join(tempDir.path(), ".gjc");
+		delete process.env.OPENAI_BASE_URL;
+		delete process.env.OPENAI_API_KEY;
+		usageReportExhausted = false;
+		vi.spyOn(oauth, "refreshOAuthToken").mockImplementation(async (_provider, credential) => credential);
+		vi.spyOn(oauth, "getOAuthApiKey").mockImplementation(async (_provider, credentials) => {
+			const credential = credentials[PROVIDER] as OAuthCredentials | undefined;
+			if (!credential) return null;
+			return { apiKey: credential.access, newCredentials: credential };
+		});
+		const usageProvider: UsageProvider = {
+			id: PROVIDER,
+			async fetchUsage(params) {
+				const accountId = params.credential.accountId ?? "unknown";
+				return {
+					provider: PROVIDER,
+					fetchedAt: Date.now(),
+					limits: [
+						{
+							id: `requests-${accountId}`,
+							label: "Requests",
+							scope: { provider: PROVIDER, accountId },
+							amount: { unit: "requests", used: usageReportExhausted ? 100 : 10, limit: 100 },
+							status: usageReportExhausted ? "exhausted" : "ok",
+						},
+					],
+				};
+			},
+		};
+		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"), {
+			usageProviderResolver: provider => (provider === PROVIDER ? usageProvider : undefined),
+			rankingStrategyResolver: () => undefined,
+		});
+		await authStorage.set(PROVIDER, [oauthCredential("account-1")]);
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await session?.dispose();
+		session = undefined;
+		authStorage.close();
+		tempDir.removeSync();
+		for (const [key, value] of Object.entries(savedEnv)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	});
+
+	function createSession(): AgentSession {
+		const model = getBundledModel(PROVIDER, MODEL_ID);
+		if (!model) throw new Error("Expected bundled test model");
+		const settings = Settings.isolated({
+			"compaction.keepRecentTokens": 1,
+			"retry.maxRetries": 2,
+			"retry.baseDelayMs": 1,
+		});
+		const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
+		const created = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+		});
+		for (const [userText, assistantText] of [
+			["first question", "first answer"],
+			["second question", "second answer"],
+		] as const) {
+			const user = userMsg(userText);
+			const assistant = assistantMsg(assistantText);
+			created.agent.appendMessage(user);
+			created.sessionManager.appendMessage(user);
+			created.agent.appendMessage(assistant);
+			created.sessionManager.appendMessage(assistant);
+		}
+		return created;
+	}
+
+	function collectCompactionEnds(target: AgentSession): Array<{ errorMessage?: string; result?: unknown }> {
+		const ends: Array<{ errorMessage?: string; result?: unknown }> = [];
+		target.subscribe(event => {
+			if (event.type === "auto_compaction_end") ends.push(event as (typeof ends)[number]);
+		});
+		return ends;
+	}
+
+	async function markSoleAccountBlocked(retryAfterMs = 60 * 60 * 1000): Promise<number> {
+		const row = authStorage.listCredentialInventory(PROVIDER)[0];
+		if (!row) throw new Error("Expected one stored credential");
+		await authStorage.markUsageLimitReached(PROVIDER, undefined, {
+			rowId: row.id,
+			retryAfterMs,
+			modelId: MODEL_ID,
+		});
+		return row.id;
+	}
+
+	function stubCompactSuccess() {
+		return vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "summary",
+			shortSummary: "short",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: 42,
+			details: { provider: PROVIDER },
+		}));
+	}
+
+	it("runs auto-compaction on the sole OAuth account blocked by stale usage-limit backoff", async () => {
+		const rowId = await markSoleAccountBlocked();
+		expect(authStorage.isCredentialAvailable(PROVIDER, rowId, MODEL_ID)).toBe(false);
+		session = createSession();
+		const ends = collectCompactionEnds(session);
+		const compactSpy = stubCompactSuccess();
+
+		await session.runIdleCompaction();
+
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		expect(ends).toHaveLength(1);
+		expect(ends[0]?.errorMessage).toBeUndefined();
+		expect(ends[0]?.result).toBeDefined();
+		expect(authStorage.isCredentialAvailable(PROVIDER, rowId, MODEL_ID)).toBe(true);
+	});
+
+	it("makes one attempt for a truly exhausted sole account and explains the reset time", async () => {
+		const rowId = await markSoleAccountBlocked(45 * 60 * 1000);
+		const untilMs = authStorage.getCredentialBackoff(PROVIDER, rowId, MODEL_ID)?.untilMs;
+		if (untilMs === undefined) throw new Error("Expected a recorded backoff");
+		session = createSession();
+		const ends = collectCompactionEnds(session);
+		const compactSpy = vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error(USAGE_LIMIT));
+
+		await session.runIdleCompaction();
+
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		expect(ends).toHaveLength(1);
+		const message = ends[0]?.errorMessage ?? "";
+		expect(message).toContain("Auto-compaction paused");
+		expect(message).toContain("reached its usage limit");
+		expect(message).toContain(`until ${formatLocalTime(untilMs)}`);
+		expect(message).toContain("/credential");
+		expect(message).toContain("/model");
+		expect(message).toContain(USAGE_LIMIT);
+		expect(message).not.toContain("No available stored credential");
+		expect(authStorage.isCredentialAvailable(PROVIDER, rowId, MODEL_ID)).toBe(false);
+	});
+
+	it("prefers a free account over a blocked one", async () => {
+		await authStorage.set(PROVIDER, [oauthCredential("account-1"), oauthCredential("account-2")]);
+		const snapshot = authStorage.exportSnapshot().credentials;
+		const blockedRow = snapshot.find(
+			entry =>
+				entry.provider === PROVIDER &&
+				entry.credential.type === "oauth" &&
+				entry.credential.accountId === "account-1",
+		);
+		const healthyRow = snapshot.find(
+			entry =>
+				entry.provider === PROVIDER &&
+				entry.credential.type === "oauth" &&
+				entry.credential.accountId === "account-2",
+		);
+		if (!blockedRow || !healthyRow) throw new Error("Expected two stored OAuth credentials");
+		await authStorage.markUsageLimitReached(PROVIDER, undefined, {
+			rowId: blockedRow.id,
+			retryAfterMs: 60 * 60 * 1000,
+			modelId: MODEL_ID,
+		});
+		session = createSession();
+		const ends = collectCompactionEnds(session);
+		const compactSpy = stubCompactSuccess();
+
+		await session.runIdleCompaction();
+
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		expect(compactSpy.mock.calls[0]?.[2]).toBe("access-account-2");
+		expect(ends[0]?.errorMessage).toBeUndefined();
+		expect(authStorage.isCredentialAvailable(PROVIDER, blockedRow.id, MODEL_ID)).toBe(false);
+		expect(authStorage.isCredentialAvailable(PROVIDER, healthyRow.id, MODEL_ID)).toBe(true);
+	});
+
+	it("clears a stale usage-limit block after a successful provider response", async () => {
+		const rowId = await markSoleAccountBlocked();
+		session = createSession();
+		const apiKey = await session.resolveRequestOAuthCredential(PROVIDER, () =>
+			authStorage.getApiKey(PROVIDER, session!.credentialSessionId, { modelId: MODEL_ID }),
+		);
+		expect(apiKey).toBe("access-account-1");
+		expect(authStorage.isCredentialAvailable(PROVIDER, rowId, MODEL_ID)).toBe(false);
+		const accepted = assistantMsg("accepted");
+		accepted.provider = PROVIDER;
+		accepted.model = MODEL_ID;
+		await session.agent.emitExternalEvent({ type: "message_end", message: accepted }, { awaitCanonical: true });
+
+		expect(authStorage.isCredentialAvailable(PROVIDER, rowId, MODEL_ID)).toBe(true);
+	});
+
+	it("keeps a model-scoped block when another model succeeds", async () => {
+		const rowId = await markSoleAccountBlocked();
+		authStorage.recordRequestSuccess(PROVIDER, rowId, "gpt-5.4");
+		expect(authStorage.isCredentialAvailable(PROVIDER, rowId, MODEL_ID)).toBe(false);
+		expect(authStorage.getCredentialBackoff(PROVIDER, rowId, MODEL_ID)).toMatchObject({ usageLimit: true });
+
+		authStorage.recordRequestSuccess(PROVIDER, rowId, MODEL_ID);
+		expect(authStorage.isCredentialAvailable(PROVIDER, rowId, MODEL_ID)).toBe(true);
+	});
+
+	it("reports a non-usage-limit pause without guessing a usage limit", async () => {
+		const rowId = authStorage.listCredentialInventory(PROVIDER)[0]?.id;
+		if (rowId === undefined) throw new Error("Expected one stored credential");
+		const invalidated = await authStorage.invalidateCredentialMatching(PROVIDER, "access-account-1");
+		expect(invalidated).toBe(true);
+		expect(authStorage.getCredentialBackoff(PROVIDER, rowId, MODEL_ID)?.usageLimit).toBe(false);
+		session = createSession();
+		const ends = collectCompactionEnds(session);
+		const compactSpy = stubCompactSuccess();
+
+		await session.runIdleCompaction();
+
+		expect(compactSpy).not.toHaveBeenCalled();
+		const message = ends[0]?.errorMessage ?? "";
+		expect(message).toContain("Auto-compaction paused");
+		expect(message).toContain("is temporarily paused until ");
+		expect(message).toContain("/credential");
+		expect(message).toContain("/model");
+		expect(message).not.toContain("usage limit");
+		expect(message).not.toContain("No available stored credential");
+	});
+
+	it("points to login when no credential is stored", async () => {
+		await authStorage.set(PROVIDER, []);
+		session = createSession();
+		const ends = collectCompactionEnds(session);
+		const compactSpy = stubCompactSuccess();
+
+		await session.runIdleCompaction();
+
+		expect(compactSpy).not.toHaveBeenCalled();
+		const message = ends[0]?.errorMessage ?? "";
+		expect(message).toContain(`No available stored credential for ${PROVIDER}`);
+		expect(message).toContain(`/login ${PROVIDER}`);
+		expect(message).not.toContain("temporarily paused");
+		expect(message).not.toContain("usage limit");
+	});
+
+	it("clears a stale usage-limit block when a fresh usage report shows quota", async () => {
+		const rowId = await markSoleAccountBlocked();
+		expect(authStorage.isCredentialAvailable(PROVIDER, rowId, MODEL_ID)).toBe(false);
+
+		await authStorage.fetchUsageReports({ provider: PROVIDER, logDetails: false });
+
+		expect(authStorage.isCredentialAvailable(PROVIDER, rowId, MODEL_ID)).toBe(true);
+	});
+});
