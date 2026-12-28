@@ -19,6 +19,7 @@ const REQUIRED_COLUMNS = [
 	"dynamic_model_provenance",
 	"discovery_user_agent",
 	"models",
+	"refresh_order",
 ];
 
 export type ModelCacheReader = typeof readModelCache;

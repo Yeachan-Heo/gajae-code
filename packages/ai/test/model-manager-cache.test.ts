@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readModelCache, writeModelCache } from "../src/model-cache";
-import { resolveProviderModels } from "../src/model-manager";
+import { type DynamicModelFetchResult, resolveProviderModels } from "../src/model-manager";
 import { Effort } from "../src/model-thinking";
 import { getBundledModel, getBundledModels } from "../src/models";
 import {
@@ -2147,5 +2147,327 @@ describe("online-if-uncached model refresh", () => {
 		expect(result.models.map(m => m.id)).not.toContain("old-model");
 		// With no dynamicFetcher and failed models.dev, we still have static models
 		expect(result.models.length).toBeGreaterThanOrEqual(1);
+	});
+
+	test("does not let an older refresh that finishes last overwrite a newer cache row", async () => {
+		const providerId = "cache-refresh-order-older-last";
+		const now = 1_700_000_000_000;
+		const staticModels = [model(providerId, "static")];
+		const olderStarted = Promise.withResolvers<void>();
+		const olderResume = Promise.withResolvers<readonly Model<Api>[] | null>();
+		const newerStarted = Promise.withResolvers<void>();
+		const newerResume = Promise.withResolvers<readonly Model<Api>[] | null>();
+
+		const older = resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 1000,
+				fetchDynamicModels: async () => {
+					olderStarted.resolve();
+					return olderResume.promise;
+				},
+			},
+			"online",
+		);
+		await olderStarted.promise;
+
+		const newer = resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 2000,
+				fetchDynamicModels: async () => {
+					newerStarted.resolve();
+					return newerResume.promise;
+				},
+			},
+			"online",
+		);
+		await newerStarted.promise;
+
+		// The newer refresh publishes first after withdrawing a model.
+		newerResume.resolve([model(providerId, "kept")]);
+		await newer;
+		expect(
+			readModelCache<Api>(providerId, CACHE_TTL_MS, () => now + 2000, cacheDbPath)?.models.map(m => m.id),
+		).not.toContain("withdrawn");
+
+		// The older refresh finishes last with the stale catalog.
+		olderResume.resolve([model(providerId, "kept"), model(providerId, "withdrawn")]);
+		await older;
+
+		const cachedAfter = readModelCache<Api>(providerId, CACHE_TTL_MS, () => now + 2000, cacheDbPath);
+		expect(cachedAfter?.models.map(m => m.id)).toContain("kept");
+		expect(cachedAfter?.models.map(m => m.id)).not.toContain("withdrawn");
+		expect(cachedAfter?.dynamicModelIds).toEqual(["kept"]);
+
+		const offline = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 2000,
+			},
+			"offline",
+		);
+		expect(offline.models.map(m => m.id)).toContain("kept");
+		expect(offline.models.map(m => m.id)).not.toContain("withdrawn");
+	});
+
+	test("lets a newer refresh replace an older refresh that finished first", async () => {
+		const providerId = "cache-refresh-order-newer-last";
+		const now = 1_700_000_000_000;
+		const staticModels = [model(providerId, "static")];
+		const olderStarted = Promise.withResolvers<void>();
+		const olderResume = Promise.withResolvers<readonly Model<Api>[] | null>();
+		const newerStarted = Promise.withResolvers<void>();
+		const newerResume = Promise.withResolvers<readonly Model<Api>[] | null>();
+
+		const older = resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 1000,
+				fetchDynamicModels: async () => {
+					olderStarted.resolve();
+					return olderResume.promise;
+				},
+			},
+			"online",
+		);
+		await olderStarted.promise;
+
+		const newer = resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 2000,
+				fetchDynamicModels: async () => {
+					newerStarted.resolve();
+					return newerResume.promise;
+				},
+			},
+			"online",
+		);
+		await newerStarted.promise;
+
+		olderResume.resolve([model(providerId, "older")]);
+		await older;
+		expect(
+			readModelCache<Api>(providerId, CACHE_TTL_MS, () => now + 2000, cacheDbPath)?.models.map(m => m.id),
+		).toContain("older");
+
+		newerResume.resolve([model(providerId, "newer")]);
+		await newer;
+
+		const cachedAfter = readModelCache<Api>(providerId, CACHE_TTL_MS, () => now + 2000, cacheDbPath);
+		expect(cachedAfter?.models.map(m => m.id)).toContain("newer");
+		expect(cachedAfter?.models.map(m => m.id)).not.toContain("older");
+		expect(cachedAfter?.dynamicModelIds).toEqual(["newer"]);
+	});
+
+	test("does not let an older successful refresh overwrite a newer failed refresh publication", async () => {
+		const providerId = "cache-refresh-order-failed-newer";
+		const now = 1_700_000_000_000;
+		const staticModels = [model(providerId, "static")];
+		writeModelCache(providerId, now, [model(providerId, "cached")], true, fingerprint(staticModels), cacheDbPath);
+
+		const olderStarted = Promise.withResolvers<void>();
+		const olderResume = Promise.withResolvers<readonly Model<Api>[] | null>();
+		const older = resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 1000,
+				fetchDynamicModels: async () => {
+					olderStarted.resolve();
+					return olderResume.promise;
+				},
+			},
+			"online",
+		);
+		await olderStarted.promise;
+
+		// The newer refresh fails and publishes its non-authoritative tombstone first.
+		await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 2000,
+				fetchDynamicModels: async () => null,
+			},
+			"online",
+		);
+		const afterNewer = readModelCache<Api>(providerId, CACHE_TTL_MS, () => now + 2000, cacheDbPath);
+		expect(afterNewer?.authoritative).toBe(false);
+		expect(afterNewer?.updatedAt).toBe(now + 2000);
+
+		olderResume.resolve([model(providerId, "older-dynamic")]);
+		await older;
+
+		const afterOlder = readModelCache<Api>(providerId, CACHE_TTL_MS, () => now + 2000, cacheDbPath);
+		expect(afterOlder?.authoritative).toBe(false);
+		expect(afterOlder?.updatedAt).toBe(now + 2000);
+		expect(afterOlder?.models.map(m => m.id)).not.toContain("older-dynamic");
+	});
+
+	test("cache repair preserves an in-flight refresh order and its withdrawals", async () => {
+		const providerId = "cache-repair-preserves-refresh-order";
+		const now = 1_700_000_000_000;
+		const staticModels = [model(providerId, "static")];
+		const driftedCachedModels: Model<Api>[] = [
+			{ ...staticModels[0]!, api: "anthropic-messages" },
+			model(providerId, "withdrawn-cached"),
+		];
+		writeModelCache(providerId, now, driftedCachedModels, true, fingerprint(staticModels), cacheDbPath);
+
+		const refreshStarted = Promise.withResolvers<void>();
+		const refreshResume = Promise.withResolvers<DynamicModelFetchResult<Api> | null>();
+		const refresh = resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 100,
+				fetchDynamicModelsWithWithdrawals: async () => {
+					refreshStarted.resolve();
+					return refreshResume.promise;
+				},
+			},
+			"online",
+		);
+		await refreshStarted.promise;
+
+		// The repair observes the existing row while the newer refresh is still fetching.
+		const repaired = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 50,
+			},
+			"offline",
+		);
+		expect(repaired.models.find(entry => entry.id === "static")?.api).toBe("openai-completions");
+		expect(repaired.models.map(entry => entry.id)).toContain("withdrawn-cached");
+
+		refreshResume.resolve({
+			models: [model(providerId, "fresh-dynamic")],
+			withheldModelIds: ["withdrawn-cached"],
+		});
+		const result = await refresh;
+		expect(result.fetched).toBe(true);
+		expect(result.dynamicModelIds).toEqual(["fresh-dynamic"]);
+		expect(result.withheldModelIds).toEqual(["withdrawn-cached"]);
+
+		const cached = readModelCache<Api>(providerId, CACHE_TTL_MS, () => now + 100, cacheDbPath);
+		expect(cached?.authoritative).toBe(true);
+		expect(cached?.updatedAt).toBe(now + 100);
+		expect(cached?.dynamicModelIds).toEqual(["fresh-dynamic"]);
+		expect(cached?.withheldModelIds).toEqual(["withdrawn-cached"]);
+		expect(cached?.models.map(entry => entry.id)).toContain("fresh-dynamic");
+		expect(cached?.models.map(entry => entry.id)).not.toContain("withdrawn-cached");
+	});
+
+	test("persists failed-refresh retry backoff over a late v6 cache row", async () => {
+		const providerId = "cache-failed-fetch-late-v6";
+		const staticModels = [model(providerId, "static")];
+		const now = 1_700_000_000_000;
+		const legacyModels = [model(providerId, "legacy-v6"), model(providerId, "withdrawn-v7")];
+
+		// Initialize the v7 schema, then let a still-running v6 writer replace the row.
+		writeModelCache(
+			providerId,
+			now - 1000,
+			[model(providerId, "fresh-v7")],
+			true,
+			fingerprint(staticModels),
+			cacheDbPath,
+		);
+		const oldWriter = new Database(cacheDbPath);
+		try {
+			oldWriter.run(
+				`INSERT OR REPLACE INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, dynamic_model_ids, dynamic_model_provenance, discovery_user_agent, models)
+				 VALUES (?, 6, ?, 1, ?, ?, ?, ?, ?)`,
+				[
+					providerId,
+					now,
+					fingerprint(staticModels),
+					JSON.stringify(legacyModels.map(entry => entry.id)),
+					"legacy-provenance",
+					null,
+					JSON.stringify(legacyModels),
+				],
+			);
+		} finally {
+			oldWriter.close();
+		}
+		expect(readModelCache<Api>(providerId, CACHE_TTL_MS, () => now, cacheDbPath)).toBeNull();
+
+		let discoveryCalls = 0;
+		const failed = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now,
+				fetchDynamicModels: async () => {
+					discoveryCalls += 1;
+					return null;
+				},
+			},
+			"online",
+		);
+		expect(discoveryCalls).toBe(1);
+		expect(failed.models.map(entry => entry.id)).toEqual(["static"]);
+
+		const persisted = readModelCache<Api>(providerId, CACHE_TTL_MS, () => now, cacheDbPath);
+		expect(persisted).toMatchObject({
+			authoritative: false,
+			updatedAt: now,
+			dynamicModelIds: undefined,
+			dynamicModelProvenance: undefined,
+		});
+		expect(persisted?.models.map(entry => entry.id)).toEqual(["static"]);
+		expect(persisted?.models.map(entry => entry.id)).not.toContain("legacy-v6");
+
+		const revisit = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 1000,
+				fetchDynamicModels: async () => {
+					discoveryCalls += 1;
+					return [model(providerId, "dynamic")];
+				},
+			},
+			"online-if-uncached",
+		);
+		expect(revisit.fetched).toBe(false);
+		expect(discoveryCalls).toBe(1);
+		expect(revisit.models.map(entry => entry.id)).toEqual(["static"]);
+
+		await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 1000 + NON_AUTHORITATIVE_RETRY_MS,
+				fetchDynamicModels: async () => {
+					discoveryCalls += 1;
+					return [model(providerId, "dynamic")];
+				},
+			},
+			"online-if-uncached",
+		);
+		expect(discoveryCalls).toBe(2);
 	});
 });
