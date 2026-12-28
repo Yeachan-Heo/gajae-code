@@ -338,6 +338,54 @@ describe("anchored conversation during normal CLI interaction", () => {
 		});
 	}
 
+	for (const shape of ["short", "ordinary", "narrower"] as const) {
+		it(`does not double-scroll a ${shape} transcript when a split grows`, async () => {
+			const wrapping = shape === "narrower";
+			const term = new VirtualTerminal(wrapping ? 80 : 40, 12, { isProcessTerminal: true });
+			const tui = new TUI(term, undefined, { widthSettleMs: 5 });
+			const chat = new Container();
+			const text = rows("row", shape === "short" ? 11 : 40).map((line, i) =>
+				wrapping && i >= 32 ? line.padEnd(80, "x") : line,
+			);
+			let busy = wrapping;
+			const footer = {
+				render: () => [...(busy ? ["working", "cancel"] : []), "editor", `${CURSOR_MARKER}border`],
+				invalidate() {},
+			};
+			chat.addChild({
+				render: width => text.flatMap(line => Bun.wrapAnsi(line, width, { hard: true }).split("\n")),
+				invalidate() {},
+			});
+			tui.addChild(chat);
+			tui.addChild(footer);
+			tui.setViewportAnchorComponent(chat);
+			tui.setBottomPinnedComponent(footer);
+			tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+			try {
+				term.write("prior-shell\r\n");
+				await term.flush();
+				tui.start();
+				await term.waitForRender();
+				if (busy) {
+					busy = false;
+					tui.requestRender();
+					await term.waitForRender();
+				}
+				const expected = ["prior-shell", ...text, "editor", "border"];
+				for (const width of wrapping ? [40] : [80, 40, 80]) {
+					term.resize(width, wrapping ? 14 : width === 80 ? 15 : 12);
+					await term.waitForRender();
+					await term.waitForRender();
+					const actual = term.getScrollBuffer().map(line => line.trimEnd());
+					if (shape === "ordinary") expect(actual).toEqual(expected);
+					else expect(actual.join("")).toBe(expected.join(""));
+				}
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
 	for (const change of ["shorter", "taller", "wrapped", "replaced", "header"] as const) {
 		it(`preserves the body after a ${change} editor handoff and a later reply`, async () => {
 			const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
