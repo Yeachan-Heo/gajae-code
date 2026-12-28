@@ -90,7 +90,7 @@ function createControllerContext(rows = 30, columns = 120) {
 	return { ctx, editor, editorContainer, ui };
 }
 
-describe("Windows hook editor handoff", () => {
+describe.each(["win32", "linux"])("hook editor handoff on %s", host => {
 	for (const mode of ["editor", "selector"]) {
 		it(`finishes Ctrl-G delivery before suspending the ${mode} and accepts input after resume`, async () => {
 			const tui = createTui();
@@ -119,7 +119,7 @@ describe("Windows hook editor handoff", () => {
 				.mockImplementation(async (_, draft) => `${draft}-edited`);
 			const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 			try {
-				Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+				Object.defineProperty(process, "platform", { value: host, configurable: true });
 				setImmediate(() => events.push("read finished"));
 				component.handleInput("\x07");
 				component.handleInput("x"); // Same key read, before the next event-loop turn.
@@ -138,7 +138,7 @@ describe("Windows hook editor handoff", () => {
 	}
 });
 
-describe("same-read hook dialog controls", () => {
+describe.each(["win32", "linux"])("same-read hook dialog controls on %s", host => {
 	for (const mode of ["editor", "prompt", "selector"]) {
 		for (const action of ["submit", "cancel"]) {
 			it(`delays ${mode} ${action} and coalesces a second Ctrl-G until the edit returns`, async () => {
@@ -175,7 +175,7 @@ describe("same-read hook dialog controls", () => {
 					.mockImplementation(async (_, draft) => `${draft}-edited`);
 				const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 				try {
-					Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+					Object.defineProperty(process, "platform", { value: host, configurable: true });
 					component.handleInput("\x07");
 					component.handleInput("x");
 					component.handleInput("\x07");
