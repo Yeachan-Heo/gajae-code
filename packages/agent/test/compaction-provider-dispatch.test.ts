@@ -7,7 +7,7 @@ import {
 	markLocalDispatchRefusal,
 	markLocalDispatchRefusalError,
 } from "@gajae-code/ai/utils/provider-dispatch";
-import { hookFetch } from "@gajae-code/utils";
+import { hookFetch, isLocalModelRefusal } from "@gajae-code/utils";
 import { generateBranchSummary } from "../src/compaction/branch-summarization";
 import { generateHandoff, generateSummary } from "../src/compaction/compaction";
 import { requestOpenAiRemoteCompaction, requestRemoteCompaction } from "../src/compaction/openai";
@@ -106,7 +106,9 @@ describe("compaction provider dispatch forwarding", () => {
 			name: "SummarizationProviderError",
 			errorKind: "local_dispatch_refusal",
 			errorCode: "model_unavailable",
+			code: "model_unavailable",
 		});
+		expect(isLocalModelRefusal(error)).toBe(true);
 		expect(isLocalDispatchRefusalError(error)).toBe(true);
 	});
 
@@ -124,7 +126,9 @@ describe("compaction provider dispatch forwarding", () => {
 
 		expect(seen).toBe(hook);
 		expect(isLocalDispatchRefusalError(error)).toBe(true);
-		expect(error).toMatchObject({ errorKind: "local_dispatch_refusal", errorCode: "model_unavailable" });
+		expect(error).toMatchObject({ errorKind: "local_dispatch_refusal", code: "model_unavailable" });
+		expect(error.errorCode).toBe("model_unavailable");
+		expect(isLocalModelRefusal(error)).toBe(true);
 	});
 
 	it("forwards onProviderDispatch through branch summary and throws instead of returning a soft error", async () => {
@@ -143,6 +147,7 @@ describe("compaction provider dispatch forwarding", () => {
 		expect(seen).toBe(hook);
 		expect(isLocalDispatchRefusalError(error)).toBe(true);
 		expect(error).toMatchObject({ errorKind: "local_dispatch_refusal", code: "model_unavailable" });
+		expect(isLocalModelRefusal(error)).toBe(true);
 	});
 
 	it("invokes a rejecting dispatch hook before completeSimple returns and preserves the refusal", async () => {
@@ -208,6 +213,20 @@ describe("compaction provider dispatch forwarding", () => {
 		expect(redirects).toEqual(["error", undefined]);
 	});
 
+	it("does not promote a dispatch-only refusal with a provider-supplied model code during handoff", async () => {
+		const response = localRefusalResponse();
+		const refusal = new Error("Dispatch refused");
+		markLocalDispatchRefusalError(refusal);
+		markLocalDispatchRefusal(response, refusal);
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(response);
+
+		const error = await generateHandoff([message], MODEL, "k", { systemPrompt: [] }).catch(caught => caught);
+		expect(isLocalDispatchRefusalError(error)).toBe(true);
+		expect(error.errorCode).toBeUndefined();
+		expect(isLocalModelRefusal(error)).toBe(false);
+		expect(error.code).toBeUndefined();
+	});
+
 	it("treats an unauthenticated local_dispatch_refusal label as an ordinary provider error", async () => {
 		vi.spyOn(ai, "completeSimple").mockResolvedValue(localRefusalResponse());
 
@@ -215,6 +234,9 @@ describe("compaction provider dispatch forwarding", () => {
 		expect(error).toMatchObject({ name: "SummarizationProviderError" });
 		expect((error as { errorKind?: string }).errorKind).toBeUndefined();
 		expect(isLocalDispatchRefusalError(error)).toBe(false);
+		expect(isLocalModelRefusal(error)).toBe(false);
+		expect(error.code).toBeUndefined();
+		expect(error.errorCode).toBeUndefined();
 
 		const branch = await generateBranchSummary(
 			[{ type: "message", id: "m1", parentId: null, timestamp: "1", message }],
