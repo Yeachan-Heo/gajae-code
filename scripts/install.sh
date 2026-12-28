@@ -819,9 +819,10 @@ runtime_supports_optout_recovery() {
 
 # Only an installed runtime that advertises retire-only consumes the persisted
 # recovery intent on startup. When an installed runtime predates that contract,
-# do not write an intent or stop daemons before the new verified binary is
-# published: an interruption would otherwise leave a base-era runtime installed
-# with stopped daemons and an intent it cannot consume.
+# defer stopping daemons until the verified replacement is published so an
+# interruption cannot leave a base-era runtime installed with stopped daemons;
+# the base-era path may still persist the intent before publication without
+# stopping daemons, preserving service while letting a future start recover.
 installed_runtime_consumes_recovery_intent() {
     if [ -e "$DEST_PATH" ]; then
         [ -x "$DEST_PATH" ] && runtime_supports_optout_recovery "$DEST_PATH"

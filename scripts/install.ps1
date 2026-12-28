@@ -1111,7 +1111,7 @@ function Install-Binary {
     $OutPath = Join-Path $InstallDir "gjc.exe"
     $DownloadTmp = Join-Path $InstallDir (".gjc.download." + [System.Guid]::NewGuid().ToString("N") + ".exe")
     $BackupPath = Join-Path $InstallDir (".gjc.bak." + [System.Guid]::NewGuid().ToString("N"))
-    $RejectedPath = Join-Path $InstallDir (".gjc.rejected." + [System.Guid]::NewGuid().ToString("N"))
+    $RejectedPath = Join-Path $InstallDir (".gjc.rejected." + [System.Guid]::NewGuid().ToString("N") + ".exe")
     try {
         $existing = Get-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue
         $isReparse = $false
