@@ -2200,6 +2200,67 @@ describe("SDK preference controls", () => {
 		},
 	);
 
+	it.each([
+		"switch",
+		"prepared fork",
+		"prepared branch",
+		"fork",
+		"branch",
+	] as const)("binds preserved selections to the verified explicit successor after %s", async operation => {
+		const f = await fixture(true);
+		const owner = f.session.sessionManager;
+		const source = owner.getSessionFile();
+		const leaf = owner.getLeafId();
+		if (!source || !leaf) throw new Error("Expected durable session with a leaf");
+		const before = await Bun.file(source).text();
+		if (operation === "switch") {
+			const copy = path.join(path.dirname(source), "switch.jsonl");
+			await fs.copyFile(source, copy);
+			await owner.setSessionFile(copy);
+		} else if (operation === "fork") await owner.fork();
+		else if (operation === "branch") owner.createBranchedSession(leaf);
+		else {
+			const prepared =
+				operation === "prepared fork" ? await owner.prepareFork() : await owner.prepareBranchedSession(leaf);
+			if (!prepared) throw new Error("Expected prepared successor");
+			owner.commitPreparedNewSession(prepared);
+		}
+		const file = owner.getSessionFile();
+		if (!file || file === source) throw new Error("Expected a different transcript");
+		const stage = () =>
+			owner.stageDefaultModelSelection("fixture/nested/second", Effort.High, {
+				appendTemporaryModelChange: false,
+				appendThinkingLevel: true,
+				configuredDefaultChain: ["fixture/nested/second"],
+				preserveGlobalProfile: true,
+			});
+		expect(owner.promoteDefaultModelSelection(await stage())).toEqual({ kind: "promoted" });
+		const published = await Bun.file(file).text();
+		expect(published).toContain('"model":"fixture/nested/second"');
+		const peer = '{"type":"model_change","id":"peer","parentId":null,"role":"default","model":"fixture/first"}\n';
+		await fs.appendFile(file, peer);
+		await expect(stage()).rejects.toThrow("session_transcript_changed_before_repair");
+		expect(await Bun.file(file).text()).toBe(published + peer);
+		expect(await Bun.file(source).text()).toBe(before);
+	});
+
+	it("does not adopt a peer append between fork preparation and commit", async () => {
+		const f = await fixture(true);
+		const owner = f.session.sessionManager;
+		const prepared = await owner.prepareFork();
+		if (!prepared?.sessionFile) throw new Error("Expected a published fork");
+		await fs.appendFile(prepared.sessionFile, '{"type":"custom","id":"peer","customType":"external"}\n');
+		const changed = await Bun.file(prepared.sessionFile).text();
+		owner.commitPreparedNewSession(prepared);
+		await expect(
+			owner.stageDefaultModelSelection("fixture/nested/second", Effort.High, {
+				appendThinkingLevel: true,
+				preserveGlobalProfile: true,
+			}),
+		).rejects.toThrow("session_transcript_changed_before_repair");
+		expect(await Bun.file(prepared.sessionFile).text()).toBe(changed);
+	});
+
 	it("requires exact publication for preserved selections on non-cold custom storage", async () => {
 		const storage = new MemorySessionStorage();
 		const f = await fixture(false);
@@ -2221,11 +2282,22 @@ describe("SDK preference controls", () => {
 				expect(owner.promoteDefaultModelSelection(await stage())).toEqual({ kind: "promoted" });
 				expect(exact).toHaveBeenCalledTimes(1);
 			}
+			owner.appendMessage({ role: "user", content: "ordinary append", timestamp: 2 });
+			expect(owner.promoteDefaultModelSelection(await stage())).toEqual({ kind: "promoted" });
+			owner.appendMessage({ role: "user", content: "after selection", timestamp: 3 });
+			expect(owner.promoteDefaultModelSelection(await stage())).toEqual({ kind: "promoted" });
 			const published = storage.readTextSync(file);
 			expect(published).toContain('"model":"fixture/nested/second"');
-			Object.defineProperty(storage, "replaceExactSync", { value: undefined });
+			expect(published).toContain("ordinary append");
+			expect(published).toContain("after selection");
+			Object.defineProperty(storage, "replaceExactSync", { value: undefined, configurable: true });
 			await expect(stage()).rejects.toThrow("Safe preserved model selection publication is unavailable");
 			expect(storage.readTextSync(file)).toBe(published);
+			Reflect.deleteProperty(storage, "replaceExactSync");
+			const changed = `${published}{"type":"custom","id":"peer","customType":"external"}\n`;
+			storage.writeTextSync(file, changed);
+			await expect(stage()).rejects.toThrow("session_transcript_changed_before_repair");
+			expect(storage.readTextSync(file)).toBe(changed);
 		} finally {
 			await owner.close();
 		}

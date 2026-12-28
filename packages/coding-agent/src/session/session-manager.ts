@@ -4794,6 +4794,12 @@ export async function loadEntriesFromFile(
 	return entries;
 }
 
+interface PlainTranscriptBaseline {
+	readonly sessionFile: string;
+	readonly stat: SessionStorageStat;
+	readonly sha256?: string;
+}
+
 interface PlainTranscriptLoadIdentity {
 	readonly dev: bigint;
 	readonly ino: bigint;
@@ -9114,9 +9120,8 @@ export class SessionManager {
 	 * after its last read or successful own write. Repair from resident entries may only proceed
 	 * while the transcript is still this file (or this file plus this manager's own failed write).
 	 */
-	#plainKnownTranscriptStat:
-		| { readonly sessionFile: string; readonly stat: SessionStorageStat; readonly sha256?: string }
-		| undefined;
+	#plainKnownTranscriptStat: PlainTranscriptBaseline | undefined;
+	#preparedPlainBaselines = new WeakMap<PreparedNewSessionState, PlainTranscriptBaseline>();
 	/** A plain transcript full-disk failure still owes a validated repair rewrite. */
 	#plainDiskFullRepairPending = false;
 	/** Disk-full errors already warned for this operation; nested writer/catch paths reuse one error. */
@@ -12303,6 +12308,13 @@ export class SessionManager {
 				this.#titleHistoryPolicyTrusted = false;
 				this.#needsFullRewriteOnNextPersist = migrationApplied ? "migration" : false;
 				this.#managedPersistExpectedIdentity = expectedIdentity;
+				this.#plainKnownTranscriptStat = undefined;
+				if (candidateIdentity)
+					this.#rememberPlainTranscriptStat(
+						resolvedSessionFile,
+						plainTranscriptStatFromIdentity(candidateIdentity),
+						candidateIdentity.sha256,
+					);
 				this.#artifactManager = null;
 				this.#artifactManagerSessionFile = null;
 				this.#artifactLifecycle = Symbol("session-artifact-adoption");
@@ -12562,13 +12574,18 @@ export class SessionManager {
 			stage.persistenceTempPath = tempPath;
 			stage.persistenceWriter = writer;
 			try {
-				for (const entry of entries) await writer.write(entry);
+				const hash = crypto.createHash("sha256");
+				for (const entry of entries) {
+					hash.update(`${JSON.stringify(entry)}\n`);
+					await writer.write(entry);
+				}
 				await writer.flush();
 				await writer.fsync();
 				await writer.close();
 				stage.persistenceWriter = undefined;
 				await this.#replaceSessionFile(tempPath, stage.sessionFile);
 				stage.persistenceTempPath = undefined;
+				this.#recordPreparedPlainBaseline(stage, stage.sessionFile, hash.digest("hex"));
 			} catch (error) {
 				const cleanupError = await this.#cleanupPreparedNewSessionPersistence(stage);
 				if (cleanupError)
@@ -12644,6 +12661,44 @@ export class SessionManager {
 		return generateId(ids);
 	}
 
+	#writePreparedPlainTranscript(stage: PreparedNewSessionState, sessionFile: string, content: string): void {
+		this.#storage.writeTextSync(sessionFile, content);
+		this.#recordPreparedPlainBaseline(stage, sessionFile, crypto.createHash("sha256").update(content).digest("hex"));
+	}
+
+	// Keep the publication receipt private and separate from the still-active predecessor.
+	// A later commit must never adopt a peer's intervening write as its own baseline.
+	#recordPreparedPlainBaseline(stage: PreparedNewSessionState, sessionFile: string, sha256: string): void {
+		const baseline = this.#plainPublicationBaseline(sessionFile, sha256);
+		if (baseline) this.#preparedPlainBaselines.set(stage, baseline);
+	}
+
+	#plainPublicationBaseline(
+		sessionFile: string,
+		sha256: string,
+		issued?: SessionStorageFileIdentity,
+	): PlainTranscriptBaseline | undefined {
+		if (this.destination.kind === "managed" || !this.#storage.readRangeSync) return undefined;
+		try {
+			const stat = this.#bindPublishedPlainTranscript(sessionFile, sha256);
+			if (issued && !samePublishedTranscriptIdentity(issued, stat)) return undefined;
+			return { sessionFile: path.resolve(sessionFile), stat, sha256 };
+		} catch {
+			// Do not trigger pathname-based cleanup of an already published, possibly
+			// changed successor. Without a baseline preserved selection fails closed.
+			return undefined;
+		}
+	}
+
+	#plainForkBaseline(publication: ForkTranscriptPublication | undefined): PlainTranscriptBaseline | undefined {
+		if (!publication || publication.kind === "managed") return undefined;
+		return this.#plainPublicationBaseline(
+			publication.sessionFile,
+			publication.publishedSha256,
+			publication.kind === "explicit-file" ? publication.publishedIdentity : undefined,
+		);
+	}
+
 	/** Prepare a forked successor without publishing it through public manager state. @internal */
 	async prepareFork(): Promise<PreparedNewSession | undefined> {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
@@ -12699,7 +12754,7 @@ export class SessionManager {
 					Buffer.from(content, "utf8"),
 				);
 			} else {
-				this.#storage.writeTextSync(sessionFile, content);
+				this.#writePreparedPlainTranscript(stage, sessionFile, content);
 			}
 		} catch (error) {
 			try {
@@ -12788,7 +12843,7 @@ export class SessionManager {
 						Buffer.from(content, "utf8"),
 					);
 				} else {
-					this.#storage.writeTextSync(sessionFile, content);
+					this.#writePreparedPlainTranscript(stage, sessionFile, content);
 				}
 			}
 			return stage;
@@ -12869,6 +12924,7 @@ export class SessionManager {
 		this.#titleSource = stage.titleSource;
 		this.#titleHistoryPolicyTrusted = stage.titleHistoryPolicyTrusted;
 		this.#sessionFile = stage.sessionFile;
+		this.#plainKnownTranscriptStat = this.#preparedPlainBaselines.get(stage);
 		this.#flushed = stage.flushed;
 		this.#needsFullRewriteOnNextPersist = false;
 		this.#diskFullRepairExpected = undefined;
@@ -13270,6 +13326,7 @@ export class SessionManager {
 		this.#ensuredOnDisk = true;
 		this.#commitResidentTextStoreTransition(transition);
 		this.#adoptManagedPersistIdentity(newSessionFile);
+		this.#plainKnownTranscriptStat = this.#plainForkBaseline(forkTranscriptRecorder.current());
 		this.#noteCommittedIdentityChange(oldSessionId, oldSessionFile);
 		return { oldSessionFile, newSessionFile };
 	}
@@ -25802,6 +25859,7 @@ export class SessionManager {
 				},
 				"retain-and-throw",
 			);
+			let plainBaseline: PlainTranscriptBaseline | undefined;
 			try {
 				// Sync: the fresh id is claimed in the background, which covers this write.
 				this.#ownershipClaims.claimInBackground(newSessionId);
@@ -25812,7 +25870,12 @@ export class SessionManager {
 						Buffer.from(`${lines.join("\n")}\n`, "utf8"),
 					);
 				} else {
-					this.#storage.writeTextSync(newSessionFile, `${lines.join("\n")}\n`);
+					const content = `${lines.join("\n")}\n`;
+					this.#storage.writeTextSync(newSessionFile, content);
+					plainBaseline = this.#plainPublicationBaseline(
+						newSessionFile,
+						crypto.createHash("sha256").update(content).digest("hex"),
+					);
 				}
 			} catch (error) {
 				transition.dispose();
@@ -25824,6 +25887,7 @@ export class SessionManager {
 			this.#flushed = true;
 			this.#commitResidentTextStoreTransition(transition);
 			this.#adoptManagedPersistIdentity(newSessionFile);
+			this.#plainKnownTranscriptStat = plainBaseline;
 			this.#noteCommittedIdentityChange(previousSessionId, previousSessionFile);
 			return newSessionFile;
 		}
@@ -28739,6 +28803,7 @@ export class SessionManager {
 			manager.#flushed = true;
 			manager.#ensuredOnDisk = true;
 			manager.#openCommittedDigest = publishedDigest;
+			manager.#plainKnownTranscriptStat = manager.#plainForkBaseline(recorder.current());
 			manager.#managedPersistExpectedIdentity = managedForkTranscript?.identity;
 			if (manager.#effectiveSessionMemoryMode() !== "off" && manager.#sessionFile) {
 				const runtime = manager.#sidecarRuntime;
