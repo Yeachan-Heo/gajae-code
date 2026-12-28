@@ -6,6 +6,7 @@ import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/
 import { EventController } from "@gajae-code/coding-agent/modes/controllers/event-controller";
 import { InteractiveMode } from "@gajae-code/coding-agent/modes/interactive-mode";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
+import { rememberSettledTask } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
 import type { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
@@ -436,6 +437,13 @@ describe("background Task cards in InteractiveMode", () => {
 		};
 		mode.rebuildInitialMessages("reconcile-same-transcript", context);
 		expect(plain(mode.chatContainer.render(100)).join("\n")).not.toContain("Task: executor");
+		// Rewinding can bring back a task older than the live renderer cap.
+		for (let i = 0; i < 410; i++) {
+			rememberSettledTask(mode.ui, `later-call-${i}`, {
+				content: [],
+				details: { async: { jobId: `later-${i}`, state: "completed" } },
+			});
+		}
 		const hidden = mode.hideThinkingBlock;
 		mode.toggleThinkingBlockVisibility();
 		expect(mode.hideThinkingBlock).toBe(!hidden);

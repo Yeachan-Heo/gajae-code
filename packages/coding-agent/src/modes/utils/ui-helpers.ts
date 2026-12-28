@@ -311,14 +311,12 @@ const CHAT_COLLAPSE_BATCH_SIZE = 300;
 const chatChildAddedAt = new WeakMap<Component, number>();
 
 // A redraw can bring back cards that live rendering collapsed. Retain results,
-// not disposed renderers, within the same transcript and display budget.
-interface SettledTask {
-	jobId: string;
-	result: Parameters<ToolExecutionComponent["updateResult"]>[0];
-}
-const settledTasks = new WeakMap<TUI, Map<string, SettledTask>>();
+// not disposed renderers, for the transcript lifetime. A rewind can expose
+// older calls even after the live renderer window has moved past them.
+type SettledTaskResult = Parameters<ToolExecutionComponent["updateResult"]>[0];
+const settledTasks = new WeakMap<TUI, Map<string, SettledTaskResult>>();
 
-export function rememberSettledTask(ui: TUI, callId: string, result: SettledTask["result"]): void {
+export function rememberSettledTask(ui: TUI, callId: string, result: SettledTaskResult): void {
 	const jobId = result.details?.async?.jobId;
 	if (typeof jobId !== "string" || !jobId) return;
 	let cards = settledTasks.get(ui);
@@ -326,12 +324,7 @@ export function rememberSettledTask(ui: TUI, callId: string, result: SettledTask
 		cards = new Map();
 		settledTasks.set(ui, cards);
 	}
-	cards.delete(callId);
-	cards.set(callId, { jobId, result });
-	if (cards.size > CHAT_CHILD_CAP) {
-		const oldest = cards.keys().next();
-		if (!oldest.done) cards.delete(oldest.value);
-	}
+	cards.set(JSON.stringify([callId, jobId]), result);
 }
 
 export class CollapsedChatHistoryComponent implements Component {
@@ -1088,13 +1081,9 @@ export class UiHelpers {
 					} else {
 						const settled =
 							message.toolName === "task" && job?.state === "running" && job.jobId
-								? settledTasks.get(this.ctx.ui)?.get(message.toolCallId)
+								? settledTasks.get(this.ctx.ui)?.get(JSON.stringify([message.toolCallId, job.jobId]))
 								: undefined;
-						component.updateResult(
-							settled && settled.jobId === job?.jobId ? settled.result : message,
-							false,
-							message.toolCallId,
-						);
+						component.updateResult(settled ?? message, false, message.toolCallId);
 						this.ctx.pendingTools.delete(message.toolCallId);
 					}
 				}
