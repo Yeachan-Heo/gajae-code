@@ -817,6 +817,23 @@ runtime_supports_optout_recovery() {
     "$1" update --help 2>/dev/null | grep -q "retire-only"
 }
 
+# Only an installed runtime that advertises retire-only consumes the persisted
+# recovery intent on startup. When an installed runtime predates that contract,
+# do not write an intent or stop daemons before the new verified binary is
+# published: an interruption would otherwise leave a base-era runtime installed
+# with stopped daemons and an intent it cannot consume.
+installed_runtime_consumes_recovery_intent() {
+    if [ -e "$DEST_PATH" ]; then
+        [ -x "$DEST_PATH" ] && runtime_supports_optout_recovery "$DEST_PATH"
+        return $?
+    fi
+    installed=$(resolve_installed_gjc 2>/dev/null || true)
+    if [ -z "$installed" ]; then
+        return 0
+    fi
+    runtime_supports_optout_recovery "$installed"
+}
+
 # Package-manager installs replace the installed package in place. For runtimes
 # whose full recovery already honors opt-out, retire any resident old-generation
 # daemon before that replacement begins so an interruption between replacement
@@ -963,19 +980,27 @@ install_binary() {
 
     refuse_symlinked_destination
 
-    # Retire old-generation notification daemons before publishing the new
-    # binary so an interruption after publication cannot leave a stale daemon
-    # attached to a resumed opted-out session. Retirement only: the verified
-    # installed binary runs full recovery only after verification succeeds.
-    if ! run_pre_publish_retirement "$DOWNLOAD_TMP"; then
-        recovery_runtime=$(resolve_pre_publish_recovery_runtime 2>/dev/null || true)
-        if [ -n "$recovery_runtime" ] && ! run_post_install_recovery "$recovery_runtime"; then
-            die "pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}, and post-update daemon recovery failed for the existing install at ${recovery_runtime}. Existing install was not changed. Run '${recovery_runtime} update update-recovery' after resolving the reported problem."
+    # Retire old-generation notification daemons before publishing only when
+    # the runtime left behind by an interruption can consume the persisted
+    # recovery intent on startup. Base-era installs defer retirement until
+    # after the verified replacement is published so an interrupted download
+    # cannot strand them with stopped daemons and an unconsumable intent.
+    defer_pre_publish_retirement=0
+    if ! installed_runtime_consumes_recovery_intent; then
+        defer_pre_publish_retirement=1
+    else
+        # Retirement only: the verified installed binary runs full recovery
+        # only after verification succeeds.
+        if ! run_pre_publish_retirement "$DOWNLOAD_TMP"; then
+            recovery_runtime=$(resolve_pre_publish_recovery_runtime 2>/dev/null || true)
+            if [ -n "$recovery_runtime" ] && ! run_post_install_recovery "$recovery_runtime"; then
+                die "pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}, and post-update daemon recovery failed for the existing install at ${recovery_runtime}. Existing install was not changed. Run '${recovery_runtime} update update-recovery' after resolving the reported problem."
+            fi
+            if [ -n "$recovery_runtime" ]; then
+                die "pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}. Existing install was not changed. Run '${recovery_runtime} update update-recovery --retire-only' after resolving the reported problem."
+            fi
+            die "pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}. Existing install was not changed. Run '${DEST_PATH} update update-recovery --retire-only' after resolving the reported problem."
         fi
-        if [ -n "$recovery_runtime" ]; then
-            die "pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}. Existing install was not changed. Run '${recovery_runtime} update update-recovery --retire-only' after resolving the reported problem."
-        fi
-        die "pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}. Existing install was not changed. Run '${DEST_PATH} update update-recovery --retire-only' after resolving the reported problem."
     fi
 
     if [ -e "$DEST_PATH" ]; then
@@ -999,6 +1024,18 @@ install_binary() {
             die "Verification failed, and post-update daemon recovery failed after restoring the previous gjc binary at ${DEST_PATH}. Run '${DEST_PATH}' update update-recovery after resolving the reported problem."
         fi
         die "Verification failed; existing install was preserved if one existed."
+    fi
+
+    if [ "$defer_pre_publish_retirement" -eq 1 ]; then
+        # The verified replacement is now installed and can consume a persisted
+        # recovery intent, so retirement may safely persist it before stopping
+        # daemons and full recovery restarts them from this generation.
+        if ! run_pre_publish_retirement "$DEST_PATH"; then
+            if run_post_install_recovery "$DEST_PATH"; then
+                die "pre-update daemon retirement failed after publishing gjc ${EXPECTED_VERSION}; post-update daemon recovery restored daemon service. Run '${DEST_PATH} update update-recovery --retire-only' after resolving the reported problem."
+            fi
+            die "pre-update daemon retirement failed after publishing gjc ${EXPECTED_VERSION}, and post-update daemon recovery failed. Run '${DEST_PATH} update update-recovery' after resolving the reported problem."
+        fi
     fi
 
     rm -f "$BACKUP_PATH"

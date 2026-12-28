@@ -752,6 +752,66 @@ exec "${realMv}" "$@"
 		expect(recoveryIndex).toBeGreaterThan(retirementIndex);
 	});
 
+	test("defers retirement intent until a base-era binary is replaced and published", async () => {
+		const existingPath = path.join(sandbox.installDir, "gjc");
+		const existing = fakeGjcScript({ version: "0.8.1", supportsRetireOnly: false, logPrefix: "old:" });
+		fs.writeFileSync(existingPath, existing);
+		fs.chmodSync(existingPath, 0o755);
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const retirePathLog = path.join(sandbox.root, "retire-paths.log");
+		const payload = [
+			"#!/bin/sh",
+			`if [ -n "\${GJC_FAKE_GJC_LOG:-}" ]; then printf '%s\\n' "new:$*" >> "$GJC_FAKE_GJC_LOG"; fi`,
+			`if [ "$1" = "--version" ]; then echo "gjc/${VERSION}"; exit 0; fi`,
+			`if [ "$1" = "--smoke-test" ]; then exit 0; fi`,
+			'if [ "$1" = "update" ] && [ "$2" = "--help" ]; then echo "update-recovery retire-only"; exit 0; fi',
+			'if [ "$1" = "update" ] && [ "$2" = "update-recovery" ] && [ "$3" = "--retire-only" ]; then printf \'%s\\n\' "$0" >> "$GJC_RETIRE_PATH_LOG"; exit 0; fi',
+			'if [ "$1" = "update" ] && [ "$2" = "update-recovery" ] && [ "$3" != "--retire-only" ]; then exit 0; fi',
+			"exit 0",
+			"",
+		].join("\n");
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(
+			["--binary"],
+			{ GJC_FAKE_GJC_LOG: invocationLog, GJC_RETIRE_PATH_LOG: retirePathLog },
+		);
+		expect(result.exitCode).toBe(0);
+		expect(fs.readFileSync(retirePathLog, "utf8").trim()).toBe(existingPath);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		const retirementIndex = calls.indexOf("new:update update-recovery --retire-only");
+		const recoveryIndex = calls.lastIndexOf("new:update update-recovery");
+		expect(retirementIndex).toBeGreaterThan(-1);
+		expect(recoveryIndex).toBeGreaterThan(retirementIndex);
+	});
+
+	test("verification failure for a base-era install does not persist retirement intent", async () => {
+		const existingPath = path.join(sandbox.installDir, "gjc");
+		const existing = fakeGjcScript({ version: "0.8.1", supportsRetireOnly: false, logPrefix: "old:" });
+		fs.writeFileSync(existingPath, existing);
+		fs.chmodSync(existingPath, 0o755);
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const payload = fakeGjcScript({ version: "9.9.9", smokeFails: true, logPrefix: "new:" });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(fs.readFileSync(existingPath, "utf8")).toBe(existing);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).not.toContain("new:update update-recovery --retire-only");
+		expect(calls).toContain("old:update update-recovery");
+	});
+
 	test("a failed pre-publish daemon retirement fails closed and recovers the existing runtime", async () => {
 		const existingPath = path.join(sandbox.installDir, "gjc");
 		const existing = fakeGjcScript({ version: "0.8.1", logPrefix: "old:" });

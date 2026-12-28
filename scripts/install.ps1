@@ -885,6 +885,18 @@ function Test-OptOutAwareRuntime {
     return $helpExit -eq 0 -and $help -match "retire-only"
 }
 
+function Test-InstalledRuntimeConsumesRecoveryIntent {
+    param(
+        [string]$InstalledPath = ""
+    )
+    if ($InstalledPath -and (Test-Path -LiteralPath $InstalledPath)) {
+        return (Test-OptOutAwareRuntime -ExePath $InstalledPath)
+    }
+    $resolved = Resolve-InstalledGjc
+    if (-not $resolved) { return $true }
+    return (Test-OptOutAwareRuntime -ExePath $resolved)
+}
+
 function Invoke-PreReplaceRecovery {
     $existingGjc = Resolve-InstalledGjc
     if (-not $existingGjc) { return }
@@ -1057,13 +1069,35 @@ function Install-Binary {
 
         Assert-Checksum -Tag $Latest -AssetName $BinaryName -DownloadedPath $DownloadTmp
 
-        # Retire old-generation notification daemons before publishing the new
-        # binary so interruption after publication cannot leave a stale daemon
-        # attached to a resumed opted-out session. Retirement only: the verified
-        # installed binary runs full recovery only after verification succeeds.
-        Invoke-PrePublishRetirementWithRecovery -ExePath $DownloadTmp -InstalledPath $OutPath -ExpectedVersion $ExpectedVersion
+        # Retire old-generation notification daemons before publishing only when
+        # the runtime left behind by an interruption can consume the persisted
+        # recovery intent on startup. Base-era installs defer retirement until
+        # after the verified replacement is published so an interrupted download
+        # cannot strand them with stopped daemons and an unconsumable intent.
+        $deferPrePublishRetirement = -not (Test-InstalledRuntimeConsumesRecoveryIntent -InstalledPath $OutPath)
+        if (-not $deferPrePublishRetirement) {
+            # Retirement only: the verified installed binary runs full recovery
+            # only after verification succeeds.
+            Invoke-PrePublishRetirementWithRecovery -ExePath $DownloadTmp -InstalledPath $OutPath -ExpectedVersion $ExpectedVersion
+        }
 
         Publish-Binary -SourcePath $DownloadTmp -TargetPath $OutPath -BackupPath $BackupPath -RejectedPath $RejectedPath -ExpectedVersion $ExpectedVersion -RecoverRestoredRuntime { param($RestoredPath) Invoke-PostInstallRecovery -ExePath $RestoredPath -ExpectedVersion $ExpectedVersion -RestoredPrevious }
+        if ($deferPrePublishRetirement) {
+            # The verified replacement is now installed and can consume a persisted
+            # recovery intent, so retirement may safely persist it before stopping
+            # daemons and full recovery restarts them from this generation.
+            try {
+                Invoke-PrePublishRetirement -ExePath $OutPath -InstalledPath $OutPath
+            } catch {
+                $retirementError = $_.Exception.Message
+                try {
+                    Invoke-PostInstallRecovery -ExePath $OutPath -ExpectedVersion $ExpectedVersion
+                } catch {
+                    throw "Pre-update daemon retirement failed after publishing gjc $ExpectedVersion ($retirementError), and post-update daemon recovery failed ($($_.Exception.Message)). Run '$OutPath update update-recovery' after resolving the reported problem."
+                }
+                throw "Pre-update daemon retirement failed after publishing gjc $ExpectedVersion ($retirementError); post-update daemon recovery restored daemon service. Run '$OutPath update update-recovery --retire-only' after resolving the reported problem."
+            }
+        }
         Invoke-PostInstallRecovery -ExePath $OutPath -ExpectedVersion $ExpectedVersion
 
         Write-Host ""
