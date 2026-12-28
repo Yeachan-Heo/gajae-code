@@ -46,6 +46,10 @@ export class HubComposer implements Component, Focusable {
 		this.#editor.setText(value);
 	}
 
+	clearSubmitted(): void {
+		this.#editor.handleInput("\r");
+	}
+
 	handleInput(data: string): void {
 		if (matchesKey(data, "escape")) {
 			this.onEscape?.();

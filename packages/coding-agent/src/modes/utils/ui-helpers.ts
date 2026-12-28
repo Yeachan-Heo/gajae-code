@@ -1,5 +1,5 @@
 import type { AgentMessage, AgentTool } from "@gajae-code/agent-core";
-import type { AssistantMessage, Message } from "@gajae-code/ai/core";
+import type { AssistantMessage, Message, ToolResultMessage } from "@gajae-code/ai/core";
 import { type Component, Loader, Spacer, Text, TruncatedText, type TUI } from "@gajae-code/tui";
 import { settings } from "../../config/settings";
 import { resolveSubskillActivationForSkillInvocation } from "../../extensibility/gjc-plugins";
@@ -8,6 +8,7 @@ import { BashExecutionComponent } from "../../modes/components/bash-execution";
 import { DynamicBorder } from "../../modes/components/dynamic-border";
 import { EvalExecutionComponent } from "../../modes/components/eval-execution";
 import { buildIrcObservationComponents } from "../../modes/components/irc-observation";
+import { ToolExecutionComponent, type ToolExecutionHandle } from "../../modes/components/tool-execution";
 import {
 	buildTranscriptComponents,
 	createTranscriptMessageComponents,
@@ -38,8 +39,10 @@ export { argsWithPartialJson } from "../../modes/components/transcript-component
 export type { TranscriptRebuildPolicy } from "../../modes/types";
 
 export function prepareTranscriptRebuild(ui: TUI, policy: TranscriptRebuildPolicy): void {
-	if (policy === "replace-identity") ui.resetViewportAnchorIntent();
-	else ui.prepareViewportAnchorForTranscriptRebuild();
+	if (policy === "replace-identity") {
+		settledTasks.delete(ui);
+		ui.resetViewportAnchorIntent();
+	} else ui.prepareViewportAnchorForTranscriptRebuild();
 }
 
 export const RESUME_PROGRESS_COMMIT_TIMEOUT_MS = 250;
@@ -136,6 +139,7 @@ function canMountResumeProgressLease(ctx: Pick<InteractiveModeContext, "ui" | "s
 }
 type TextBlock = { type: "text"; text: string };
 interface RenderInitialMessagesOptions {
+	preserveBackgroundTools?: boolean;
 	preserveExistingChat?: boolean;
 }
 
@@ -143,6 +147,23 @@ const CHAT_CHILD_CAP = 400;
 const CHAT_COLLAPSE_BATCH_SIZE = 300;
 
 const chatChildAddedAt = new WeakMap<Component, number>();
+
+// A redraw can bring back cards that live rendering collapsed. Retain results,
+// not disposed renderers, for the transcript lifetime. A rewind can expose
+// older calls even after the live renderer window has moved past them.
+type SettledTaskResult = Parameters<ToolExecutionComponent["updateResult"]>[0];
+const settledTasks = new WeakMap<TUI, Map<string, SettledTaskResult>>();
+
+export function rememberSettledTask(ui: TUI, callId: string, result: SettledTaskResult): void {
+	const jobId = result.details?.async?.jobId;
+	if (typeof jobId !== "string" || !jobId) return;
+	let cards = settledTasks.get(ui);
+	if (!cards) {
+		cards = new Map();
+		settledTasks.set(ui, cards);
+	}
+	cards.set(JSON.stringify([callId, jobId]), result);
+}
 
 export class CollapsedChatHistoryComponent implements Component {
 	readonly isCollapsedChatHistory = true;
@@ -469,7 +490,16 @@ export class UiHelpers {
 	}
 
 	#transcriptHost(
-		options: { history?: boolean; persistedIrcObservationIds?: Set<string> } = {},
+		options: {
+			history?: boolean;
+			persistedIrcObservationIds?: Set<string>;
+			onPendingTool?: (toolCallId: string, component: Component & ToolExecutionHandle) => void;
+			applyPendingToolResult?: (
+				message: ToolResultMessage,
+				component: Component & ToolExecutionHandle,
+				options: { partial: boolean },
+			) => void;
+		} = {},
 	): TranscriptRenderHost {
 		const ctx = this.ctx;
 		const session = ctx.session as
@@ -523,6 +553,8 @@ export class UiHelpers {
 				}
 				return "skip";
 			},
+			onPendingTool: options.onPendingTool,
+			applyPendingToolResult: options.applyPendingToolResult,
 		};
 	}
 
@@ -540,9 +572,13 @@ export class UiHelpers {
 	 */
 	renderSessionContext(
 		sessionContext: SessionContext,
-		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
+		options: { updateFooter?: boolean; populateHistory?: boolean; preserveBackgroundTools?: boolean } = {},
 	): void {
-		this.ctx.pendingTools?.clear();
+		if (!options.preserveBackgroundTools) settledTasks.delete(this.ctx.ui);
+		const previous = options.preserveBackgroundTools ? new Map(this.ctx.pendingTools) : undefined;
+		const restored = new Set<string>();
+		// Preserved: message_start handler owns this lifecycle (see #783)
+		this.ctx.pendingTools.clear();
 
 		if (options.updateFooter) {
 			this.ctx.statusLine?.invalidate?.();
@@ -552,7 +588,33 @@ export class UiHelpers {
 		const persistedIrcObservationIds = new Set<string>();
 		this.#resetViewportAnchorOccurrencePass();
 		this.#renderedIrcInlineComponents.clear();
-		const host = this.#transcriptHost({ history: true, persistedIrcObservationIds });
+		const host = this.#transcriptHost({
+			history: true,
+			persistedIrcObservationIds,
+			onPendingTool: (toolCallId, component) => {
+				this.ctx.pendingTools.set(toolCallId, component);
+			},
+			applyPendingToolResult: (message, component, { partial }) => {
+				const prior = previous?.get(message.toolCallId);
+				const job = (message.details as { async?: { state?: string; jobId?: string } } | undefined)?.async;
+				if (
+					component instanceof ToolExecutionComponent &&
+					prior instanceof ToolExecutionComponent &&
+					job?.state === "running" &&
+					job.jobId &&
+					component.restoreBackgroundProgress(prior, job.jobId)
+				) {
+					restored.add(message.toolCallId);
+					return;
+				}
+				const settled =
+					message.toolName === "task" && job?.state === "running" && job.jobId
+						? settledTasks.get(this.ctx.ui)?.get(JSON.stringify([message.toolCallId, job.jobId]))
+						: undefined;
+				component.updateResult(settled ?? message, partial, message.toolCallId);
+				this.ctx.pendingTools.delete(message.toolCallId);
+			},
+		});
 		const built = buildTranscriptComponents(sessionContext.messages, host, {
 			populateHistory: options.populateHistory,
 		});
@@ -573,7 +635,9 @@ export class UiHelpers {
 			this.#renderedIrcInlineComponents.set(record.observationId, components);
 		}
 
-		this.ctx.pendingTools?.clear();
+		for (const id of this.ctx.pendingTools.keys()) {
+			if (!restored.has(id)) this.ctx.pendingTools.delete(id);
+		}
 		this.ctx.ui?.requestRender?.();
 	}
 
@@ -604,6 +668,7 @@ export class UiHelpers {
 		// Reuse a pre-built context when available (e.g. from navigateTree) to avoid a second O(N) walk.
 		const context = prebuiltContext ?? this.ctx.sessionManager.buildSessionContext();
 		this.ctx.renderSessionContext(context, {
+			...(options.preserveBackgroundTools && { preserveBackgroundTools: true }),
 			updateFooter: true,
 			populateHistory: true,
 		});

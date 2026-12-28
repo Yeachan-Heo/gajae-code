@@ -72,7 +72,7 @@ The tool returns a single text block in `content[0].text` plus structured `detai
    - if compile fails with unopened/unclosed-group errors, it retries after escaping previously unescaped parentheses;
    - directory scans use the grep pipeline described in `docs/natives-text-search-pipeline.md`.
 9. Search dispatch differs by resolved path set:
-   - exact explicit files or degenerate-root multi-targets: JS loops over targets and merges `grep()` results itself;
+   - exact explicit files, degenerate-root multi-targets or mixed artifact inputs: JS loops over targets and merges results itself;
    - single file/directory base: one `grep()` call handles offset/limit natively.
 10. JS output shaping then:
    - round-robins directory matches down to `100` visible matches so one file does not monopolize the page;
@@ -98,20 +98,19 @@ The tool returns a single text block in `content[0].text` plus structured `detai
 4. **Internal URL paths**
    - Supported only when the internal resource resolves to a real backing file.
    - No internal-URL globbing.
-   - Immutable sources switch to the immutable display mode when formatting anchors.
+   - `artifact://<id>` uses the same read authority as `read`. Search matches the first 4 MiB of the captured generation, not the backing pathname or a rendered truncation notice. Mixed paths keep artifact targets separate from disk globs. Replacement or loss of permission before delivery rejects the result, including a no-match result.
 
 ## Side Effects
 - Filesystem
   - Stats resolved search roots and input paths.
-  - Reads matched files through native `grep()`.
+  - Reads ordinary files through native `grep()`. Artifact text goes to an in-memory regex worker without a temporary copy on disk.
   - Records sparse matched/context lines into the session file-read cache via `getFileReadCache(...).recordSparse(...)`.
 - Session state (transcript, memory, jobs, checkpoints, registries)
   - Reads session settings for context defaults.
   - Uses `session.internalRouter` to resolve internal URLs.
   - Populates tool `details.meta` with truncation/limit metadata.
 - Background work / cancellation
-  - Wrapped in `untilAborted(signal, ...)` at the JS level.
-  - `search.ts` does not pass `signal` or `timeoutMs` into native `grep()`, so native grep cancellation/timeouts are not used by this tool.
+  - `search.ts` passes a signal and time budget to disk grep. The artifact regex worker is terminated on cancellation or timeout. Synchronous generation checks do not become interruptible.
 
 ## Limits & Caps
 - Visible page limit: `100` matches (`DEFAULT_MATCH_LIMIT` in `packages/coding-agent/src/tools/search.ts`).

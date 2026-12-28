@@ -215,8 +215,10 @@ export class TranscriptViewerOverlay extends Container {
 		if (this.#initialized && this.#followTailActive && wasAtTail && !this.#skipFollowTailOnce)
 			this.#selected = Math.max(0, this.#entries.length - 1);
 		this.#skipFollowTailOnce = false;
+		const wasInitialized = this.#initialized;
 		this.#initialized = true;
 		this.#rebuild();
+		if (wasInitialized) this.#revealSelected();
 	}
 	invalidateLayoutEntries(entryIds: readonly string[]): void {
 		for (const id of entryIds) this.#layoutCache.delete(id);
@@ -398,6 +400,21 @@ export class TranscriptViewerOverlay extends Container {
 			this.#scrollOffset -= PAGE_SIZE;
 		this.#requestRender();
 	}
+	#revealSelected(): void {
+		const entry = this.#renderedEntries[this.#fullscreen ? 0 : this.#selected];
+		if (!entry) return;
+		const viewportHeight = Math.max(1, this.#viewportHeight);
+		const entryBottom = entry.lineStart + entry.lineCount;
+		if (entry.lineCount >= viewportHeight) {
+			if (this.#scrollOffset + viewportHeight <= entry.lineStart)
+				this.#scrollOffset = Math.max(0, entry.lineStart - 1);
+			else if (this.#scrollOffset >= entryBottom) this.#scrollOffset = Math.max(0, entryBottom - viewportHeight);
+		} else {
+			if (entry.lineStart < this.#scrollOffset) this.#scrollOffset = Math.max(0, entry.lineStart - 1);
+			if (entryBottom > this.#scrollOffset + viewportHeight)
+				this.#scrollOffset = Math.max(0, entryBottom - viewportHeight + 1);
+		}
+	}
 	#move(delta: number): void {
 		this.#selected = Math.max(0, Math.min(this.#selected + delta, this.#entries.length - 1));
 		if (delta !== 0) {
@@ -405,20 +422,7 @@ export class TranscriptViewerOverlay extends Container {
 			this.#followTailPending = false;
 		}
 		this.#rebuild();
-		const entry = this.#renderedEntries[this.#selected];
-		if (entry) {
-			const entryBottom = entry.lineStart + entry.lineCount;
-			if (entry.lineCount >= this.#viewportHeight) {
-				if (this.#scrollOffset + this.#viewportHeight <= entry.lineStart)
-					this.#scrollOffset = Math.max(0, entry.lineStart - 1);
-				else if (this.#scrollOffset >= entryBottom)
-					this.#scrollOffset = Math.max(0, entryBottom - this.#viewportHeight);
-			} else {
-				if (entry.lineStart < this.#scrollOffset) this.#scrollOffset = Math.max(0, entry.lineStart - 1);
-				if (entryBottom > this.#scrollOffset + this.#viewportHeight)
-					this.#scrollOffset = Math.max(0, entryBottom - this.#viewportHeight + 1);
-			}
-		}
+		this.#revealSelected();
 		this.#requestRender();
 	}
 	#page(direction: 1 | -1): void {

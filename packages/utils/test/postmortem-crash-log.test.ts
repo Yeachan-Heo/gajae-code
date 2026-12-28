@@ -2564,3 +2564,149 @@ describe("fatal handler process fixtures", () => {
 		expect(contents).toContain("spawned rejection boom");
 	});
 });
+
+describe("crash redaction apostrophe credential containers", () => {
+	const values = ["O'Brien", "users'", "'tis", "D'Angelo"];
+	const diagnostics = [
+		"Error: can't load usefulDiagnostic\n    at main (app.ts:2:3)",
+		"Error: usefulDiagnostic [x]\n    at main (app.ts:2:3)",
+	];
+
+	it("keeps the following diagnostic after a bracketed value with an apostrophe", () => {
+		for (const value of values) {
+			for (const diagnostic of diagnostics) {
+				const input = `password:\n  [\n    ${value}\n  ]\n${diagnostic}`;
+				for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+					const output = redact(input);
+					expect(output).not.toContain(value);
+					expect(output).toContain(diagnostic);
+				}
+			}
+		}
+	});
+
+	it("masks through a paired apostrophe value after an earlier prose bracket", () => {
+		const input = "password:\n [\n O'Brien\n ] inside\nnote: hidden-sentinel-phrase']\nError: usefulDiagnostic";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("hidden-sentinel-phrase");
+			expect(output).not.toContain("inside");
+			expect(output).toContain("Error: usefulDiagnostic");
+		}
+	});
+
+	it("keeps hiding an ambiguous quoted tail after a standalone container closer", () => {
+		const input = `api_key:\n{\nO'Brien\n}\nNote: FAKECANARY'}`;
+		const closed = "api_key:\n{\nO'Brien\n}\nError: usefulDiagnostic";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("FAKECANARY");
+			expect(output).toContain("«redacted»");
+			const unambiguous = redact(closed);
+			expect(unambiguous).not.toContain("O'Brien");
+			expect(unambiguous).toContain("Error: usefulDiagnostic");
+		}
+	});
+
+	it("keeps masking a YAML block scalar after a closed bracket container with an apostrophe", () => {
+		const input = "token: [O'Brien]\npassword: |\n  first' ]\n  opaque-password-secret-tail";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("opaque-password-secret-tail");
+			expect(output).not.toContain("first'");
+			expect(output).toContain("token: «redacted»");
+			expect(output).toContain("password: |");
+		}
+	});
+
+	it("ignores escaped apostrophes when looking for a closing quote", () => {
+		const input = "password: [\n  O'Brien\\']\nError: usefulDiagnostic\n    at main (app.ts:2:3)";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("O'Brien");
+			expect(output).toContain("Error: usefulDiagnostic");
+			expect(output).toContain("at main (app.ts:2:3)");
+		}
+	});
+
+	it("preserves an enclosing quoted credential before redacting nested container-like text", () => {
+		const input = 'password: "outer\n token: [\n x"\nError: unexpected ]\n    at main (app.ts:2:3)';
+		const output = redactCrashSecretsPreservingLines(input);
+		expect(output).not.toContain("outer");
+		expect(output).not.toContain("token");
+		expect(output).toContain("Error: unexpected ]");
+		expect(output).toContain("at main (app.ts:2:3)");
+	});
+
+	it("keeps nested container depth when disambiguating apostrophes", () => {
+		const input =
+			"password: [\n  O'Brien,\n  [users'],\n  remainingValue\n]\nError: usefulDiagnostic\n    at main (app.ts:2:3)";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("remainingValue");
+			expect(output).toContain("Error: usefulDiagnostic");
+			expect(output).toContain("at main (app.ts:2:3)");
+		}
+	});
+
+	it("skips quoted values when pairing ambiguous apostrophes", () => {
+		const input =
+			"password: [\n  O'Brien,\n  \"users']secretValue\",\n  remainingValue\n]\nError: usefulDiagnostic\n    at main (app.ts:2:3)";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("secretValue");
+			expect(output).not.toContain("remainingValue");
+			expect(output).toContain("Error: usefulDiagnostic");
+			expect(output).toContain("at main (app.ts:2:3)");
+		}
+	});
+
+	it("matches the scanner's first apostrophe termination when pairing ambiguous apostrophes", () => {
+		const input =
+			"password: [\n  O'Brien,\n  \"users']secretValue\",\n  tail']\nError: usefulDiagnostic\n    at main (app.ts:2:3)";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("secretValue");
+			expect(output).not.toContain("tail");
+			expect(output).toContain("Error: usefulDiagnostic");
+			expect(output).toContain("at main (app.ts:2:3)");
+		}
+	});
+
+	it("honors serialized quote delimiters when pairing ambiguous apostrophes", () => {
+		const input =
+			"password: [\n  \\'safe\\',\n  O'Brien,\n  \\']secretValue\\',\n  tail']\nError: usefulDiagnostic\n    at main (app.ts:2:3)";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("secretValue");
+			expect(output).not.toContain("tail");
+			expect(output).toContain("Error: usefulDiagnostic");
+			expect(output).toContain("at main (app.ts:2:3)");
+		}
+	});
+
+	it("recognizes serialized double-quoted and backtick elements during apostrophe lookahead", () => {
+		const inputs = [
+			`password: [\n  \\"safe\\",\n  O'Brien,\n  \\"users']secretValue\\",\n  tail']\nError: usefulDiagnostic\n    at main (app.ts:2:3)`,
+			`password: [\n  \\\`safe\\\`,\n  O'Brien,\n  \\\`users']secretValue\\\`,\n  tail']\nError: usefulDiagnostic\n    at main (app.ts:2:3)`,
+		];
+		for (const input of inputs) {
+			for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+				const output = redact(input);
+				expect(output).not.toContain("secretValue");
+				expect(output).not.toContain("tail");
+				expect(output).toContain("Error: usefulDiagnostic");
+				expect(output).toContain("at main (app.ts:2:3)");
+			}
+		}
+	});
+
+	it("does not skip plain-scalar quotes when pairing ambiguous apostrophes", () => {
+		const input = "password: [O'Brien\"]\nError: invalid value \"users']\n    at main (app.ts:2:3)";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).toContain("Error: invalid value");
+			expect(output).toContain("at main (app.ts:2:3)");
+		}
+	});
+});

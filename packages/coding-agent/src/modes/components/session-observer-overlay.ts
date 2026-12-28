@@ -11,7 +11,12 @@ import type { MessageRenderer } from "../../extensibility/extensions/types";
 import type { HostedFocusTarget, HostedSessionSummary } from "../../sdk/subsession-service";
 import { isSilentAbort } from "../../session/messages";
 import type { FileEntry, SessionEntry, SessionMessageEntry } from "../../session/session-manager";
-import { buildSessionContext, getSessionMessageEntryId, parseSessionEntries } from "../../session/session-manager";
+import {
+	buildSessionContext,
+	getSessionMessageEntryId,
+	migrateSessionEntries,
+	parseSessionEntries,
+} from "../../session/session-manager";
 import { type FocusService, HostedFocus } from "../hosted-focus";
 import {
 	type HubSessionKind,
@@ -640,7 +645,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				this.#notice = `Steer queued for ${task.id}; takes effect at its next steering boundary.`;
 			}
 			this.#recipient = undefined;
-			this.#composer.setValue("");
+			this.#composer.clearSubmitted();
 			this.#composing = false;
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -1844,6 +1849,7 @@ function completePrefix(bytes: Buffer): { bytes: Buffer } | undefined {
 
 function parseCompleteEntries(
 	bytes: Buffer,
+	options: { migrate?: boolean } = {},
 ): { sessionEntries: SessionEntry[]; model?: string; hasPatchRecords: boolean } | null {
 	try {
 		const text = FATAL_UTF8_DECODER.decode(bytes);
@@ -1860,6 +1866,7 @@ function parseCompleteEntries(
 				hasPatchRecords = true;
 		}
 		const parsed = parseSessionEntries(text);
+		if (options.migrate) migrateSessionEntries(parsed);
 		return {
 			sessionEntries: parsed.filter((entry): entry is SessionEntry => entry.type !== "session"),
 			model: modelFromEntries(parsed),
@@ -1933,7 +1940,7 @@ function cacheEntries(filePath: string, snapshot: StableSnapshot, leafId?: strin
 	}
 	const remainder = snapshot.tail.subarray(complete.bytes.length);
 	if (!isValidUtf8Prefix(remainder)) return null;
-	const parsed = parseCompleteEntries(complete.bytes);
+	const parsed = parseCompleteEntries(complete.bytes, { migrate: true });
 	if (!parsed) return null;
 	const entries = contextMessageEntries(parsed.sessionEntries, leafId);
 	return {

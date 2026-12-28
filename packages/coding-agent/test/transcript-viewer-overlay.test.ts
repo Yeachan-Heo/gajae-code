@@ -265,6 +265,31 @@ test("reconciles missing IDs by position and keeps followed tail content visible
 	expect(positioned.selectedEntryId).toBe("replacement");
 });
 
+test("refresh keeps the reconciled selection visible when earlier history shortens", () => {
+	const longEntry = (id: string, marker: string, lineCount: number) =>
+		entryForOverlay(id, Array.from({ length: lineCount }, (_, index) => `${marker} line ${index}`).join("\n"), {
+			defaultExpanded: true,
+		});
+	let entries = [
+		longEntry("old-a", "old-a", 20),
+		longEntry("old-b", "old-b", 20),
+		longEntry("kept", "KEPT_MARKER", 10),
+		longEntry("after-a", "after-a", 20),
+		longEntry("after-b", "after-b", 40),
+	];
+	const viewer = new TranscriptViewerOverlay({ getEntries: () => entries, onClose: () => {} });
+	viewer.render(100);
+	viewer.handleInput("j");
+	viewer.handleInput("j");
+	expect(viewer.selectedEntryId).toBe("kept");
+	expect(viewer.render(100).join("\n")).toContain("KEPT_MARKER");
+
+	entries = [longEntry("summary", "summary", 2), entries[2]!, entries[3]!, entries[4]!];
+	viewer.refresh();
+	expect(viewer.selectedEntryId).toBe("kept");
+	expect(viewer.render(100).join("\n")).toContain("KEPT_MARKER");
+});
+
 test("renders tool names, state-aware folded display, and preserves neighboring tool folds", () => {
 	const registry = new TranscriptItemRegistry();
 	const toolPayload = (id: string, resultText: string, isError: boolean, hasResult: boolean) => ({

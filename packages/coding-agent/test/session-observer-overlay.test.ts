@@ -1459,6 +1459,18 @@ test("renders the active compaction summary and excludes dropped history", async
 	}
 });
 
+test("migrates legacy session entries before rendering the Hub transcript", () => {
+	const fixture = path.resolve(import.meta.dirname, "fixtures/before-compaction.jsonl");
+	const overlay = observer(fixture);
+	try {
+		const output = Bun.stripANSI(overlay.renderEmbedded(120, 10_000).lines.join("\n"));
+		expect(output).not.toContain("No transcript entries yet.");
+		expect(output).toContain("can leave it");
+	} finally {
+		overlay.dispose();
+	}
+});
+
 test("renders the main session active leaf after tree navigation without a new entry", async () => {
 	const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-leaf-"));
 	try {

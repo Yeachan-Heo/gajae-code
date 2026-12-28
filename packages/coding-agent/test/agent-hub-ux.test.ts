@@ -841,6 +841,32 @@ test("submits expanded large paste content from the Hub composer", async () => {
 	}
 });
 
+test("clears sent Hub paste expansions before the next composer submission", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		f.focus(f.beta.handle);
+		await flush();
+		f.keys("i");
+		const pastedText = Array.from({ length: 12 }, (_, index) => `pasted line ${index + 1}`).join("\n");
+		f.keys(`\x1b[200~${pastedText}\x1b[201~`);
+		expect(f.view(120, 36)).toContain("[paste #1 +12 lines]");
+		f.keys("\r");
+		await flush();
+		expect(f.promptCalls).toHaveLength(1);
+		expect(f.promptCalls[0]).toMatchObject({ id: "beta", text: pastedText });
+
+		f.keys("i");
+		f.keys("[paste #1 +12 lines]");
+		expect(f.view(120, 36)).toContain("[paste #1 +12 lines]");
+		f.keys("\r");
+		await flush();
+		expect(f.promptCalls).toHaveLength(2);
+		expect(f.promptCalls[1]).toMatchObject({ id: "beta", text: "[paste #1 +12 lines]" });
+	} finally {
+		await f.dispose();
+	}
+});
+
 test("keeps the Hub draft open for a bare LF newline", async () => {
 	const f = await fixture({ withTasks: false });
 	try {

@@ -217,6 +217,12 @@ export interface TranscriptRenderHost {
 		call: ToolCall,
 		context: { assistant: AssistantMessage; terminal: boolean },
 	): ToolResultMessage | undefined;
+	onPendingTool?(toolCallId: string, component: Component & ToolExecutionHandle): void;
+	applyPendingToolResult?(
+		message: ToolResultMessage,
+		component: Component & ToolExecutionHandle,
+		options: { partial: boolean },
+	): void;
 }
 
 export interface TranscriptBuildBlock {
@@ -711,6 +717,7 @@ export function buildTranscriptComponents(
 						call: content,
 						assistant: message,
 					});
+					host.onPendingTool?.(content.id, component);
 				}
 			}
 			return;
@@ -779,7 +786,11 @@ export function buildTranscriptComponents(
 
 			const pending = pendingTools.get(message.toolCallId);
 			if (pending) {
-				pending.component.updateResult(message, partialResult, message.toolCallId);
+				if (host.applyPendingToolResult) {
+					host.applyPendingToolResult(message, pending.component, { partial: partialResult });
+				} else {
+					pending.component.updateResult(message, partialResult, message.toolCallId);
+				}
 				if (pending.block) pending.block.copyText = rawTextForMessage(message);
 				pendingTools.delete(message.toolCallId);
 			}
