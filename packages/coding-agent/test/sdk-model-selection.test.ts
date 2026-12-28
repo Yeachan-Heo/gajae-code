@@ -4679,6 +4679,56 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
+		test.each([
+			"injected",
+			"unqualified",
+			"empty provider",
+		])("pending recovery respects %s discovery scope", async mode => {
+			await seedProviders({ "fixture-commit": OLD });
+			using _hosts = recordHosts(() => ["fallback-model"]);
+			const file = path.join(tempDir, "models.yml");
+			const staged = path.join(tempDir, "staged.yml");
+			fs.copyFileSync(file, staged);
+			markProviderReloadPending(staged).settled();
+			fs.renameSync(staged, file);
+			using refresh = vi.spyOn(modelRegistry, "refresh");
+			const options = commitSessionOptions(
+				commitSession("fixture-commit/removed"),
+				Settings.isolated({ modelRoles: { default: "fixture-commit/fallback-model" } }),
+			);
+			const result = await createAgentSession({
+				...options,
+				...(mode === "injected"
+					? {}
+					: {
+							modelRegistryStartupMutation: { owner: "cli-root" as const, onAttempt: vi.fn() },
+							credentialSelector: {
+								provider: mode === "unqualified" ? undefined : "",
+								selector: { kind: "id" as const, value: "1" },
+								raw: "id:1",
+							},
+						}),
+			}).catch((error: unknown) => {
+				if (!(error instanceof Error)) throw error;
+				return error;
+			});
+			if (!(result instanceof Error)) await result.session.dispose();
+			expect(refresh).not.toHaveBeenCalled();
+			expect(providerReloadPending(file)).toBe(true);
+		});
+
+		test("failed discovery cannot retire an interrupted provider generation", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			const file = path.join(tempDir, "models.yml");
+			const staged = path.join(tempDir, "staged.yml");
+			await Bun.write(staged, (await Bun.file(file).text()).replace(OLD, NEW));
+			markProviderReloadPending(staged).settled();
+			fs.renameSync(staged, file);
+			using failed = hookFetch(() => new Response(null, { status: 401 }));
+			await modelRegistry.refresh("online-if-uncached", commitScope);
+			expect(providerReloadPending(file)).toBe(true);
+		});
+
 		test("a registry opened through a directory alias cannot retire a local pending publication", async () => {
 			await seedProviders({ "fixture-commit": OLD });
 			using _hosts = recordHosts();
@@ -4758,7 +4808,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			await modelRegistry.refresh("offline", commitScope);
 			expect(providerReloadPending(file)).toBe(true);
 			replace = true;
-			await modelRegistry.refresh("online", commitScope);
+			const onRecovered = vi.fn();
+			await modelRegistry.refresh("online", commitScope, undefined, undefined, { onRecovered });
+			expect(onRecovered).not.toHaveBeenCalled();
 			expect(replace).toBe(false);
 			expect(providerReloadPending(file)).toBe(true);
 			await modelRegistry.refresh("online", commitScope);

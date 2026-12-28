@@ -49,7 +49,7 @@ export function providerReloadPending(file: string | undefined): boolean {
 
 /** Take a non-waiting turn under the writer's lock before reading an interrupted generation.
  * Never hold the config lock across catalog discovery. Recheck both objects at publication. */
-export async function prepareProviderReloadRecovery(file: string): Promise<(() => void) | undefined> {
+export async function prepareProviderReloadRecovery(file: string): Promise<(() => boolean) | undefined> {
 	const before = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
 	if (!before?.isFile()) return undefined;
 	const marker = pendingPath(file, before);
@@ -73,13 +73,19 @@ export async function prepareProviderReloadRecovery(file: string): Promise<(() =
 			async () => {
 				if (!unchanged()) return undefined;
 				return () => {
-					if (unchanged()) removeMarker(marker);
+					if (!unchanged()) return false;
+					removeMarker(marker);
+					return true;
 				};
 			},
 			{ retries: 1 },
 		);
 	} catch (error) {
-		if (isFileLockAcquireTimeout(error)) return undefined;
+		if (
+			isFileLockAcquireTimeout(error) ||
+			["EACCES", "EROFS", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")
+		)
+			return undefined;
 		throw error;
 	}
 }

@@ -2868,12 +2868,18 @@ async function createRegisteredSession(
 		// a restore reservation; a live writer or a replacement marker still blocks fallback.
 		if (
 			interruptedOnDisk &&
-			savedModelProviderMutationAllowed &&
+			options.modelRegistryStartupMutation?.owner === "cli-root" &&
+			!options.credentialSelector &&
 			!options.embeddedModelSelectors &&
 			!savedModelCommitPending()
 		) {
-			await modelRegistry.refresh("online-if-uncached", credentialSessionId);
-			interruptedOnDisk = providerReloadPending(modelRegistry.getModelsConfigPath());
+			let recovered = false;
+			await modelRegistry.refresh("online-if-uncached", credentialSessionId, undefined, undefined, {
+				onRecovered: () => {
+					recovered = true;
+				},
+			});
+			interruptedOnDisk = !recovered || providerReloadPending(modelRegistry.getModelsConfigPath());
 		}
 		let selectionInterrupted = sharedRestore && pendingAtBaseline;
 		// Selector that produced the restored saved-chain model, so a commit-interrupted restore can

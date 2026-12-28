@@ -633,8 +633,10 @@ Provider setup creates an empty private `.gjc-provider-reload-*` directory besid
 the staged configuration before rename. Its name identifies the file, not the
 credential. A new registry that sees that pending generation cannot silently
 substitute an unrelated default for a missing saved model. A completed reload
-removes its own marker. CLI resume attempts one `online-if-uncached` reload before
-saved-model selection if setup was interrupted. A caller managing its own registry
+removes its own marker. CLI resume without an explicit credential selector attempts one
+`online-if-uncached` reload before saved-model selection if setup was interrupted.
+Failed discovery for an enabled, configured provider keeps the marker in place.
+The SDK's saved-chain discovery opt-in does not authorize this full reload. A caller managing its own registry
 can explicitly run `await registry.refresh("online")` or `online-if-uncached`.
 Once the setup lock is available, a complete reload of that same file generation
 can retire its marker. An offline refresh, a failed load or disposal alone cannot recover it.

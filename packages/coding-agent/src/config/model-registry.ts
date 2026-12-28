@@ -4159,7 +4159,11 @@ export class ModelRegistry {
 		credentialSessionId?: string,
 		after?: Promise<unknown>,
 		signal?: AbortSignal,
-		{ refreshOAuth = true, onCommitPublished }: { refreshOAuth?: boolean; onCommitPublished?: () => void } = {},
+		{
+			refreshOAuth = true,
+			onCommitPublished,
+			onRecovered,
+		}: { refreshOAuth?: boolean; onCommitPublished?: () => void; onRecovered?: () => void } = {},
 	): Promise<void> {
 		if (this.#disposed) return;
 		let commitGateAdmitted: PromiseWithResolvers<void> | undefined;
@@ -4216,6 +4220,7 @@ export class ModelRegistry {
 				refreshOAuth,
 			};
 			this.#suspendRebuild();
+			let discoveryComplete: boolean;
 			try {
 				// A commit can replace models.yml within the same mtime tick: never skip its reload.
 				if (commitGate || recover) this.#staticModelsLoaded = false;
@@ -4224,7 +4229,7 @@ export class ModelRegistry {
 				configFailed = this.#configError?.id === "models";
 				this.#suppressedSelectors.clear();
 				this.#selectorCircuits.clear();
-				await this.#refreshRuntimeDiscoveries(
+				discoveryComplete = await this.#refreshRuntimeDiscoveries(
 					strategy,
 					undefined,
 					refreshGeneration,
@@ -4237,7 +4242,14 @@ export class ModelRegistry {
 			}
 			// Disposal can resolve a queued refresh without ever publishing the new catalog.
 			if (commitGate && !this.#disposed && !configFailed) onCommitPublished?.();
-			if (!this.#disposed && !configFailed && refreshGeneration === this.#catalogRefreshGeneration) recover?.();
+			if (
+				!this.#disposed &&
+				!configFailed &&
+				discoveryComplete &&
+				refreshGeneration === this.#catalogRefreshGeneration &&
+				recover?.()
+			)
+				onRecovered?.();
 			// A later complete reload republished the config a failed commit reload left unapplied.
 			if (
 				!configFailed &&
@@ -6318,7 +6330,7 @@ export class ModelRegistry {
 		refreshGeneration = this.#catalogRefreshGeneration,
 		providerRefresh?: ProviderRefreshFence,
 		credentialSessionId?: string,
-	): Promise<void> {
+	): Promise<boolean> {
 		const profileAvailabilityEvidenceBefore = this.#profileAvailabilityEvidenceFingerprint();
 		const googleDescriptorGenerationsBefore = new Map(
 			([] as string[]).map(provider => [provider, this.#descriptorDiscoveryGenerations.get(provider) ?? 0]),
@@ -6347,7 +6359,7 @@ export class ModelRegistry {
 				"providerId" in providerRefresh &&
 				this.#providerRefreshGenerations.get(providerRefresh.providerId) !== providerRefresh.generation)
 		) {
-			return;
+			return false;
 		}
 		const currentConfiguredDiscoveryResults = configuredDiscoveryResults.map(result => {
 			const providerConfig = selectedDiscoverableProviders.find(provider => provider.provider === result.provider);
@@ -6527,12 +6539,18 @@ export class ModelRegistry {
 				.filter(result => result.current && result.clearPublishedModelIds !== undefined)
 				.map(result => [result.provider, new Set(result.clearPublishedModelIds ?? [])]),
 		);
+		// A failed request can resolve normally with a stale or unavailable catalog.
+		// Such a result cannot establish that a saved model was withdrawn.
+		let discoveryComplete = true;
 		const authoritativeConfiguredDiscoveryProviders = new Set<string>();
 		for (const provider of selectedDiscoverableProviders) {
 			const evidence = configuredDiscoveryEvidence.get(provider.provider);
 			const discovery = configuredDiscoveries.get(provider.provider);
 			const state = this.#discoveryManager.getState(provider.provider);
+			// Optional local runtime probes do not belong to the models.yml publication.
+			const configured = this.#configuredProviderIds.has(provider.provider);
 			if (!discovery?.current) {
+				if (configured) discoveryComplete = false;
 				if (discovery?.invalidatesPublishedState) this.#discoveryManager.invalidate(provider.provider);
 				continue;
 			}
@@ -6554,6 +6572,7 @@ export class ModelRegistry {
 				state.status === "cached" &&
 				!state.stale &&
 				state.error === undefined;
+			if (configured && !authoritativeState && !verifiedOfflineCacheReuse) discoveryComplete = false;
 			const replacesOfflineCatalog = usesStrictCatalogFormat(effectiveProvider) && verifiedOfflineCacheReuse;
 			const appliesOfflineWithdrawals =
 				verifiedOfflineCacheReuse &&
@@ -6715,9 +6734,10 @@ export class ModelRegistry {
 			) {
 				this.#invalidateCanonicalIndex();
 			}
-			return;
+			return discoveryComplete;
 		}
 		this.#mergeDiscoveredModels(discovered);
+		return discoveryComplete;
 	}
 
 	#googleDescriptorContextIdentity(
