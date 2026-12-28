@@ -264,8 +264,16 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 			}
 		}
 		const fake = sanitized("api_key:\n{\nO'Brien\n}\nNote: FAKECANARY'}");
-		expect(fake).not.toContain("FAKECANARY");
+		expect(fake).not.toContain("O'Brien");
+		expect(fake).toContain("Note: FAKECANARY'}");
 		expect(fake).toContain("«redacted»");
+	});
+
+	it("keeps masking a YAML password scalar after a closed apostrophe container", () => {
+		const output = sanitized("token: [O'Brien]\npassword: |\n  first' ]\n  opaque-password-secret-tail");
+		expect(output).not.toContain("opaque-password-secret-tail");
+		expect(output).not.toContain("first'");
+		expect(output).toContain("password: |");
 	});
 });
 

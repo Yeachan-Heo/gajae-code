@@ -712,10 +712,10 @@ function opensQuotedValue(text: string, index: number, start: number): boolean {
 
 /**
  * A word-internal apostrophe (`O'Brien`, `users'`) is normally data, but it may also
- * open a string that ends at the closing quote right before a bracket, such as the
- * `'}` in `Note: FAKECANARY'}`. Treat it as an opening quote only when the next
- * matching apostrophe is followed by the container's current closing bracket, so
- * an apostrophe in a following diagnostic (`can't load x`) cannot extend the value.
+ * open a string that ends at the closing quote right before a bracket. Treat it as
+ * an opening quote only when the container is still open when that closing quote is
+ * reached; a bracket that closes the container first ends the value for good, so a
+ * later apostrophe in following text such as a YAML password tail cannot reopen it.
  */
 function escapedQuoteDelimiterClosesApostrophe(
 	text: string,
@@ -745,7 +745,6 @@ function ambiguousApostropheOpensQuote(
 	escapedQuoteDelimiter: EscapedQuoteDelimiter | undefined,
 ): boolean {
 	const nestedClosers: string[] = [];
-	let outerClosedEarly = false;
 	let cursor = index + 1;
 	while (cursor < limit) {
 		const character = text[cursor];
@@ -781,7 +780,7 @@ function ambiguousApostropheOpensQuote(
 		if (character === "'") {
 			// A nested opener skipped by the quote would make this apostrophe's closing
 			// bracket end the outer container too early; keep the apostrophe as data.
-			if (!outerClosedEarly && nestedClosers.length > 0) return false;
+			if (nestedClosers.length > 0) return false;
 			let after = cursor + 1;
 			while (after < limit && (text[after] === " " || text[after] === "\t")) after++;
 			return text[after] === closing;
@@ -792,7 +791,9 @@ function ambiguousApostropheOpensQuote(
 			if (nestedClosers.length > 0 && nestedClosers[nestedClosers.length - 1] === character) {
 				nestedClosers.pop();
 			} else if (nestedClosers.length === 0 && character === closing) {
-				outerClosedEarly = true;
+				// The container closes before any opening quote can end at it; a later
+				// apostrophe belongs to following text and cannot reopen the value.
+				return false;
 			}
 		}
 		cursor++;
@@ -2948,14 +2949,10 @@ function redactEscapedAuthorizationContinuations(text: string): string {
  */
 function redactCrashSecretsWithRulesPreservingLines(text: string, rules: CredentialRedactionRules): string {
 	let redacted: string = redactEscapedAuthorizationContinuations(text);
-	// Mask enclosing multiline quoted credentials before container rules can misinterpret
-	// embedded assignments like `token: [` inside the quoted value.
-	redacted = redactMultilineQuotedCredentials(redacted, rules);
-	// Container redaction must see the original brackets before folded-header line rules
-	// rewrite their structure into placeholders.
+	// Redact folded headers first (already works line-by-line)
+	redacted = redactFoldedHeaders(redactMultilineQuotedCredentials(redacted, rules), rules);
+	// Then container redaction with line-preserving hook
 	redacted = redactCredentialContainersPreservingLines(redacted, rules);
-	// Redact folded headers next (already works line-by-line)
-	redacted = redactFoldedHeaders(redacted, rules);
 	// Block scalar bodies (already works line-by-line, preserving structure)
 	redacted = redactYamlBlockScalars(redacted, rules);
 
