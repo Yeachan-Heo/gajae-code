@@ -59,6 +59,7 @@ type NativeManagedScope = Pick<
 	| "canonicalExistingDirectoryIdentity"
 	| "exactRestore"
 	| "exactUnlink"
+	| "exactUnlinkRetained"
 	| "snapshotDirectoryTree"
 	| "snapshotEmptyDirectory"
 	| "verifyOwnerOnlyPathSecurity"
@@ -5258,6 +5259,39 @@ function probePlannedCleanupDetach(target: RetiredTarget, pending: CleanupReceip
 		detachedTranscriptPath = boundCandidates[0] === target.path ? undefined : boundCandidates[0];
 	} else if (transcriptCandidates.length > 0) {
 		if (!transcriptCandidates.every(isScrubbedTranscriptPlaceholder)) throw new Error("durability_failed");
+		// An empty exchange placeholder alone proves nothing about the payload.
+		// For an SDK operation, reprove the original generation and all streams
+		// at its planned quarantine name before certifying an interrupted scrub.
+		const proof = spillRetryPointer(target.path, target.sessionId);
+		if (proof && proof.operation === stableOperationName(target)) {
+			const quarantine = pending.plannedTranscriptPath;
+			if (!transcriptCandidates.includes(quarantine) || transcriptCandidates.includes(target.path))
+				throw new Error("durability_failed");
+			const stat = fs.lstatSync(quarantine, { bigint: true });
+			if (
+				!stat.isFile() ||
+				stat.nlink !== 1n ||
+				stat.size !== 0n ||
+				stat.dev !== target.identity.dev ||
+				stat.ino !== target.identity.ino ||
+				stat.birthtimeNs <= 0n ||
+				String(stat.birthtimeNs) !== proof.birth
+			)
+				throw new Error("durability_failed");
+			const observed = nativeScope().exactUnlinkRetained(quarantine, {
+				dev: stat.dev,
+				ino: stat.ino,
+				nlink: stat.nlink,
+				size: 0n,
+				mtimeNs: stat.mtimeNs,
+				ctimeNs: stat.ctimeNs,
+				sha256: createHash("sha256").update("").digest("hex"),
+				parentDev: BigInt(proof.parentDev),
+				parentIno: BigInt(proof.parentIno),
+				quarantineName: path.basename(quarantine),
+			});
+			if (!observed.ok || !observed.payloadDurable) throw new Error("durability_failed");
+		}
 		for (const pathname of transcriptCandidates)
 			if (!reconcileScrubbedTranscriptPlaceholder(pathname)) throw new Error("durability_failed");
 		return {
@@ -6692,11 +6726,18 @@ function validateCandidateForScope(scope: ManagedScope, candidate: ManagedCandid
 
 // Only a verified deletion can install a pointer. A pathname supplied by an
 // embedder (or a sibling file beside it) cannot select a scope for recovery.
+interface ManagedRetryPointer {
+	cwd: string;
+	operation: string;
+	birth: string;
+	parentDev: string;
+	parentIno: string;
+}
 function spillRetryPointer(
 	file: string,
 	sessionId: string,
-	record?: { cwd: string; operation: string },
-): { cwd: string; operation: string } | undefined {
+	record?: ManagedRetryPointer,
+): ManagedRetryPointer | undefined {
 	const directory = prepareRuntimeLockDirectory("managed-spill-retries");
 	const store = new ManagedSessionDescendantStore(managedDirectoryRoot(directory.path), directory.path);
 	try {
@@ -6717,7 +6758,9 @@ function spillRetryPointer(
 			(record && !deepSame(record, value))
 		)
 			throw new Error("durability_failed");
-		return { cwd: value.cwd, operation: value.operation };
+		if (![value.birth, value.parentDev, value.parentIno].every(v => typeof v === "string" && /^\d+$/.test(v)))
+			throw new Error("durability_failed");
+		return value;
 	} finally {
 		store.close();
 	}
@@ -7812,11 +7855,24 @@ async function deleteManagedSessionCandidateInternal(
 			const spillCleanup = expected?.spillAuthorization
 				? bindManagedSpillJournal(expected.spillAuthorization, preparedTargets[0]!)
 				: undefined;
-			if (expected?.spillAuthorization)
-				spillRetryPointer(expected.spillAuthorization.transcriptPath, expected.sessionId, {
+			if (expected?.spillAuthorization) {
+				const file = expected.spillAuthorization.transcriptPath;
+				const generation = fs.lstatSync(file, { bigint: true });
+				if (
+					!generation.isFile() ||
+					generation.nlink !== 1n ||
+					generation.dev !== expected.identity.dev ||
+					generation.ino !== expected.identity.ino
+				)
+					throw new Error("source_changed");
+				spillRetryPointer(file, expected.sessionId, {
 					cwd: scope.canonicalCwd,
 					operation,
+					birth: String(generation.birthtimeNs),
+					parentDev: String(expected.spillAuthorization.parentIdentity.dev),
+					parentIno: String(expected.spillAuthorization.parentIdentity.ino),
 				});
+			}
 			const publishedTargets: RetiredTarget[] = expected
 				? [
 						{

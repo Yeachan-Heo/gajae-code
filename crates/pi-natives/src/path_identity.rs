@@ -7200,6 +7200,13 @@ pub(crate) mod platform {
 		) {
 			Ok(()) => close_parent(NativeExactUnlinkResult::retained_durable_success(detached_path)),
 			Err(code) => {
+				// An interrupted parent sync leaves the unchanged payload resumable.
+				// Never advertise the name as detached without rechecking its generation.
+				if matches!(retained_detached_regular_match_stat(parent_fd, &quarantine, identity),
+					Ok(Some(current)) if read_stat_unchanged(&detached_stat, &current))
+				{
+					return close_parent(NativeExactUnlinkResult::detached_failure(code, detached_path));
+				}
 				close_parent(NativeExactUnlinkResult::retained_unknown_failure(code, detached_path))
 			},
 		}

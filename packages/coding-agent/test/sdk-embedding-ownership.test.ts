@@ -101,7 +101,10 @@ import { deleteEmbeddedSession } from ${JSON.stringify(sdkUrl)};
 	FileSessionStorage.prototype[method] = async function (...args) {
 		if(${JSON.stringify(beforeTranscript)}) process.exit(86);
 		const result = await original.apply(this, args);
-		if (result?.kind === ${JSON.stringify(afterSpills ? "cleaned" : "deleted")}) process.exit(86);
+		if (result?.kind === ${JSON.stringify(afterSpills ? "cleaned" : "deleted")}) {
+			if(args[0].plannedTranscriptPath) process.stdout.write(args[0].plannedTranscriptPath);
+			process.exit(86);
+		}
 		return result;
 	};
 	await deleteEmbeddedSession(${JSON.stringify(file)}, {
@@ -317,6 +320,21 @@ test.each([
 	expect(await exists(file)).toBe(false);
 	expect(await exists(spill)).toBe(false);
 	expect(await fs.readFile(`${file}.spill.capture-new`, "utf8")).toBe("keep");
+}, 30000);
+
+test("an unrelated empty quarantine cannot prove managed transcript deletion", async () => {
+	const { file, sessionId } = await transcript();
+	const spill = `${file}.spill.capture-first`;
+	await fs.writeFile(spill, "keep");
+	const child = crashManagedDeletionAfterTranscriptUnlink(file, sessionId);
+	expect(child.exitCode, child.stderr.toString()).toBe(86);
+	const quarantine = child.stdout.toString();
+	expect(path.dirname(quarantine)).toBe(path.dirname(file));
+	if (await exists(quarantine)) await fs.rename(quarantine, `${quarantine}.original`);
+	await fs.writeFile(quarantine, "", { flag: "wx" });
+	await expect(deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId })).rejects.toThrow();
+	expect(await fs.readFile(spill, "utf8")).toBe("keep");
+	expect(await exists(quarantine)).toBe(true);
 }, 30000);
 
 test("managed recovery proves both scrubbed spill generations before terminal publication", async () => {
