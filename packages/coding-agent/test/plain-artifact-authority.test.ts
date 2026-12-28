@@ -208,6 +208,27 @@ describe("plain artifact read identity", () => {
 });
 
 describe("ReadTool plain artifact URL authority", () => {
+	it("refuses a duplicate in a previously missing secondary root during resolution", async () => {
+		const owner = SessionManager.create(tempDir, SessionManager.explicitDestination(tempDir));
+		try {
+			const root = ensurePlainRoot(owner.getArtifactManager()!.dir);
+			writePlainArtifact(root, "0", "note.log", "first");
+			const missing = path.join(tempDir, "not-yet-created");
+			const session = { ...toolSessionFor(owner, tempDir), getAuthorizedArtifactsDirs: () => [root, missing] };
+			expect(textOf(await readInternalUrl(session, "artifact://0"))).toContain("first");
+			const router = InternalUrlRouter.instance();
+			const resolve = router.resolve.bind(router);
+			spyOn(router, "resolve").mockImplementationOnce((...args) => {
+				const pending = resolve(...args);
+				writePlainArtifact(ensurePlainRoot(missing), "0", "other.log", "duplicate");
+				return pending;
+			});
+			await expect(readInternalUrl(session, "artifact://0")).rejects.toThrow("artifact_root_changed");
+		} finally {
+			await owner.close();
+		}
+	});
+
 	it("rejects a replacement directory installed during the first router yield", async () => {
 		const owner = SessionManager.create(tempDir, SessionManager.explicitDestination(tempDir));
 		try {
@@ -274,9 +295,30 @@ describe("ReadTool plain artifact URL authority", () => {
 				isArtifactManagerAuthorized: candidate => candidate === attempt,
 			};
 			expect(textOf(await readInternalUrl(session, `artifact://${id}`))).toContain("issued");
-			fs.renameSync(attempt.dir, `${attempt.dir}.original`);
-			fs.mkdirSync(attempt.dir, { mode: 0o700 });
-			await Bun.write(path.join(attempt.dir, `${id}.note.log`), "other");
+			const router = InternalUrlRouter.instance();
+			const resolve = router.resolve.bind(router);
+			const leaf = path.join(attempt.dir, `${id}.note.log`);
+			const spy = spyOn(router, "resolve");
+			spy.mockImplementationOnce(async (...args) => {
+				const result = await resolve(...args);
+				fs.renameSync(leaf, path.join(tempDir, "issued-original"));
+				await Bun.write(leaf, "issued");
+				fs.chmodSync(leaf, 0o600);
+				return result;
+			});
+			await expect(readInternalUrl(session, `artifact://${id}`)).rejects.toThrow(
+				"managed_range_generation_mismatch",
+			);
+			spy.mockImplementationOnce(async (...args) => {
+				const result = await resolve(...args);
+				fs.renameSync(attempt.dir, `${attempt.dir}.original`);
+				fs.mkdirSync(attempt.dir, { mode: 0o700 });
+				await Bun.write(leaf, "other");
+				return result;
+			});
+			await expect(readInternalUrl(session, `artifact://${id}`)).rejects.toThrow(
+				/authority changed|binding changed/,
+			);
 			await expect(readInternalUrl(session, `artifact://${id}`)).rejects.toThrow("artifact_staging_root_changed");
 		} finally {
 			await owner.close();

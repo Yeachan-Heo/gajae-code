@@ -3792,12 +3792,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			getArtifactsDir: () => snapshotRoot ?? this.session.getArtifactsDir?.() ?? null,
 			getAuthorizedArtifactsDirs: () => (snapshotRoot ? [] : (this.session.getAuthorizedArtifactsDirs?.() ?? [])),
 			...(managedArtifactReader && { managedArtifactReader }),
-			...(scheme === "artifact" &&
-				!managedArtifactReader && {
-					bindArtifactDelivery: (check: () => void) => {
-						validateDelivery = check;
-					},
-				}),
+			...(scheme === "artifact" && {
+				bindArtifactDelivery: (check: () => void) => {
+					validateDelivery = check;
+				},
+			}),
 			settings: this.session.settings,
 			signal,
 			mcpManager: this.session.getMcpManager?.(),
