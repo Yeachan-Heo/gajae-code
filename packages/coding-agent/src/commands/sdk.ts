@@ -1328,6 +1328,11 @@ export async function runSessionHost(
 					ephemeral: request.ephemeral,
 					sessionManager: opened?.sessionManager,
 					...(request.spawnProvenance === undefined ? {} : { spawnProvenance: request.spawnProvenance }),
+					// Either the parent or Desktop can require opt-in; neither can relax the other.
+					...(inheritedContext?.requireProjectMcpOptIn ||
+					process.env.GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN === "1"
+						? { requireProjectMcpOptIn: true }
+						: {}),
 					...(mcpConfigPath ? { mcpConfigPath, lifecycleMcpOrigin: true } : {}),
 					...(mcpStartupTimeoutMs !== undefined ? { mcpStartupTimeoutMs } : {}),
 					...(request.readiness ? { readiness: request.readiness } : {}),

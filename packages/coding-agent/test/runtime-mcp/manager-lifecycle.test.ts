@@ -1,4 +1,5 @@
 import { describe, expect, test, vi } from "bun:test";
+import { readFileSync } from "node:fs";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,10 +33,21 @@ const waitFor = (predicate: () => boolean | Promise<boolean>, timeoutMs = 3_000)
 function isAlive(pid: number): boolean {
 	try {
 		process.kill(pid, 0);
-		return true;
 	} catch (error) {
 		return (error as NodeJS.ErrnoException).code === "EPERM";
 	}
+	// A killed process stays signalable as a zombie until its parent reaps it. An
+	// orphaned grandchild is reaped by the nearest subreaper, which can be slow
+	// (e.g. when the suite runs under a gjc session), so a zombie counts as dead.
+	if (process.platform === "linux") {
+		try {
+			const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+			if (stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z")) return false;
+		} catch {
+			return false;
+		}
+	}
+	return true;
 }
 
 async function readPidList(path: string): Promise<number[]> {
@@ -2456,7 +2468,10 @@ setInterval(() => {}, 1000);
 const fs = require("fs");
 const cp = require("child_process");
 function alive(pid) {
-  try { process.kill(pid, 0); return true; } catch (error) { return error && error.code === "EPERM"; }
+  try { process.kill(pid, 0); } catch (error) { return error && error.code === "EPERM"; }
+  // A zombie awaiting its reaper is dead; see isAlive in the test file.
+  if (process.platform !== "linux") return true;
+  try { const stat = fs.readFileSync("/proc/" + pid + "/stat", "utf8"); return !stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z"); } catch { return false; }
 }
 const priorChildren = fs.existsSync(${JSON.stringify(childPidFile)}) ? fs.readFileSync(${JSON.stringify(childPidFile)}, "utf8").trim().split(/\\n+/).filter(Boolean).map(Number) : [];
 if (priorChildren.length > 0) fs.appendFileSync(${JSON.stringify(startupOldAliveFile)}, String(alive(priorChildren[0])) + "\\n");

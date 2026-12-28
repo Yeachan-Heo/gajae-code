@@ -326,6 +326,8 @@ describe("/provider preset CLI surface", () => {
 			"cloudgpu",
 			"droprouter",
 			"flatkey",
+			"gmicloud",
+			"haryai",
 			"hopscotch",
 			"impact-relay",
 			"ionet",

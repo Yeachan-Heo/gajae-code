@@ -159,10 +159,12 @@ export type ChatDaemonAction = "stop" | "reload";
  * Discord generation 101 treats typed connection-failure codes as definite
  * pre-send SDK failures so an unreachable owner endpoint is not misclassified as
  * ambiguous delivery.
+ * Discord generation 102 / Slack generation 108 keep SessionRouter notification
+ * timeout budgets monotonic across provider-wait pauses and re-attachment.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 101,
-	slack: 107,
+	discord: 104,
+	slack: 110,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {

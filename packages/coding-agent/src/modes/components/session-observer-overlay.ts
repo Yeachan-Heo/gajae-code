@@ -527,7 +527,6 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#sending = true;
 		this.#notice = "Sending… Navigation locked";
 		this.#requestRender();
-		let refreshAfter = false;
 		try {
 			if (recipient) {
 				const { target } = recipient;
@@ -538,11 +537,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					this.#assertRecipient(recipient);
 					const turn = await recipient.prompt(text);
 					this.#notice = `Prompt accepted for ${target.sessionId} · turn ${turn.clientRef}.`;
-					refreshAfter = true;
 				} else if (recipient.running) {
 					this.#assertRecipient(recipient);
 					const status = await recipient.steer(text);
-					this.#assertRecipient(recipient);
 					this.#notice =
 						status === "queued"
 							? `Steer queued for ${target.sessionId}; takes effect at its next steering boundary.`
@@ -551,7 +548,6 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					this.#assertPromptable(recipient);
 					const turn = await recipient.prompt(text, null);
 					this.#notice = `Prompt accepted for ${target.sessionId} · turn ${turn.clientRef}.`;
-					refreshAfter = true;
 				}
 			} else {
 				if (!this.#intervene || task?.status !== "active")
@@ -568,8 +564,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			if (this.#selectedKey) this.#drafts.set(this.#selectedKey, this.#composer.getValue());
 		} finally {
 			this.#sending = false;
-			if (refreshAfter && this.#selectedKey?.startsWith("GJC:"))
-				this.#refreshCurrentSource({ preserveNotice: true });
+			this.#refreshCurrentSource({ preserveNotice: true });
 			this.#requestRender();
 		}
 	}

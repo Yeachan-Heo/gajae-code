@@ -5,6 +5,7 @@ import type { AgentState } from "@gajae-code/agent-core";
 import { toolParametersOwnIntentField } from "@gajae-code/ai/utils/intent-field";
 import { APP_NAME, isEnoent, isFsError, logger, postmortem, redactStructuredSecrets } from "@gajae-code/utils";
 import { getResolvedThemeColors, getThemeExportColors } from "../../modes/theme/theme";
+import { omitPrivateMediaData } from "../../session/private-media";
 import {
 	BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES,
 	RESUME_TRANSCRIPT_MAX_BYTES,
@@ -378,9 +379,12 @@ async function writeSessionHtmlAtomically(
 	}
 }
 
+/** Drop hidden video and private audio data before the JSON clone so even large extracts never enter the export string. */
+
 function sessionEmbedJson(value: unknown): string {
 	// Session JSON carries MCP/HTTP header collections as flat name/value arrays.
-	return JSON.stringify(redactStructuredSecrets(JSON.parse(JSON.stringify(value)), undefined, { headerPairs: true }));
+	const safe = JSON.parse(JSON.stringify(value, omitPrivateMediaData));
+	return JSON.stringify(redactStructuredSecrets(safe, undefined, { headerPairs: true }));
 }
 
 /** Export session to HTML using SessionManager and AgentState. */

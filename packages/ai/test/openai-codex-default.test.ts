@@ -3,8 +3,12 @@ import { Effort, getBundledModel } from "@gajae-code/ai";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@gajae-code/ai/provider-models";
 
 describe("OpenAI Codex defaults", () => {
-	it("pins provider default to GPT-5.5", () => {
-		expect(DEFAULT_MODEL_PER_PROVIDER["openai-codex"]).toBe("gpt-5.5");
+	it("uses a bundled Codex Responses model as the provider default", () => {
+		const id = DEFAULT_MODEL_PER_PROVIDER["openai-codex"];
+		expect(getBundledModel("openai-codex", id)).toMatchObject({
+			id: "gpt-6.2-sol",
+			api: "openai-codex-responses",
+		});
 	});
 
 	it("represents GPT-5.5 as the xhigh default effort", () => {
@@ -43,7 +47,7 @@ describe("OpenAI Codex defaults", () => {
 				name,
 				api: "openai-codex-responses",
 				reasoning: true,
-				input: ["text", "image"],
+				input: id === "gpt-6.3-astra" ? ["text", "image", "audio"] : ["text", "image"],
 				contextWindow: 1_050_000,
 				maxTokens: 128_000,
 				preferWebsockets: true,

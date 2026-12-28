@@ -83,6 +83,9 @@
 							"supportsUltrafastTier": {
 								"type": "boolean"
 							},
+							"supportsVideoRead": {
+								"type": "boolean"
+							},
 							"supportsMultipleSystemMessages": {
 								"type": "boolean"
 							},
@@ -299,6 +302,7 @@
 									"type": "string",
 									"enum": [
 										"openai-completions",
+										"openai-responses",
 										"anthropic-messages"
 									]
 								}
@@ -336,6 +340,9 @@
 							"type"
 						],
 						"additionalProperties": false
+					},
+					"disableImplicitDiscovery": {
+						"type": "boolean"
 					},
 					"requestTransform": {
 						"type": "object",
@@ -498,7 +505,8 @@
 										"type": "string",
 										"enum": [
 											"text",
-											"image"
+											"image",
+											"audio"
 										]
 									}
 								},
@@ -575,6 +583,9 @@
 											"type": "boolean"
 										},
 										"supportsUltrafastTier": {
+											"type": "boolean"
+										},
+										"supportsVideoRead": {
 											"type": "boolean"
 										},
 										"supportsMultipleSystemMessages": {
@@ -913,7 +924,8 @@
 										"type": "string",
 										"enum": [
 											"text",
-											"image"
+											"image",
+											"audio"
 										]
 									}
 								},
@@ -984,6 +996,9 @@
 											"type": "boolean"
 										},
 										"supportsUltrafastTier": {
+											"type": "boolean"
+										},
+										"supportsVideoRead": {
 											"type": "boolean"
 										},
 										"supportsMultipleSystemMessages": {

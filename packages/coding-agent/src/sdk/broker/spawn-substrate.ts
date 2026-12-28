@@ -633,6 +633,26 @@ export function signalExactHeadless(
 	}
 }
 
+/**
+ * Exact close for a legacy Darwin headless child. Base versions could launch
+ * headless children on Darwin, while this version refuses every fresh Darwin
+ * headless launch, so a verified Darwin headless proof only names upgrade
+ * recovery state. The native process reference pins the kernel start-time
+ * incarnation and re-validates that exact identity inside the addon right
+ * before delivery; never fall back to a raw PID signal here.
+ */
+function signalLegacyDarwinHeadless(pid: number, expectedIncarnation: string, signal: "SIGTERM" | "SIGKILL"): boolean {
+	try {
+		const reference = nativeProcessBindings().Process.fromPid(pid);
+		if (!reference || reference.incarnation !== expectedIncarnation) return false;
+		const signalNumber = signal === "SIGTERM" ? os.constants.signals.SIGTERM : os.constants.signals.SIGKILL;
+		if (signalNumber === undefined) return false;
+		return reference.killTree(signalNumber) > 0;
+	} catch {
+		return false;
+	}
+}
+
 function readStateProof(proof: SpawnSubstrateProof): { stateFile: string; childSessionId: string } | null {
 	const stateFile = proof.stateFileProof?.stateFile;
 	const childSessionId = proof.stateFileProof?.childSessionId;
@@ -742,7 +762,11 @@ export function createSpawnSubstrateProvider(
 	const readIncarnation = dependencies.processIncarnation ?? processIncarnation;
 	const paneTmux = dependencies.paneTmux ?? (pid => readPaneTmux(pid, platform));
 	const launchHeadless = dependencies.startHeadless ?? startHeadless;
-	const signalHeadless = dependencies.signalHeadless ?? signalExactHeadless;
+	const signalHeadless =
+		dependencies.signalHeadless ??
+		((pid, incarnation, signalPlatform, signal) =>
+			signalExactHeadless(pid, incarnation, signalPlatform, signal) ||
+			(signalPlatform === "darwin" && signalLegacyDarwinHeadless(pid, incarnation, signal)));
 	const isGone = dependencies.isProcessGone ?? defaultIsProcessGone;
 	const sleep = dependencies.sleep ?? (milliseconds => Bun.sleep(milliseconds));
 	const now = dependencies.now ?? Date.now;

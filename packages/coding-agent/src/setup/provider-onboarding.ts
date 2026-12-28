@@ -25,6 +25,8 @@ import { withFileLock } from "../config/file-lock";
 import { admitsDiscoveredEndpointTypes, fetchOpenAIModelsDiscovery } from "../config/internal/openai-models-discovery";
 import {
 	isValidProviderDisplayName,
+	type ModelOverride,
+	ModelOverrideSchema,
 	type ModelsConfig,
 	ModelsConfigSchema,
 	PROVIDER_CREDENTIAL_STORE,
@@ -279,8 +281,12 @@ interface ProviderPreset {
 	modelMaxTokens?: Readonly<Record<string, number>>;
 	/** Fallback effort map for seeded models when live discovery is unavailable. */
 	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
+	/** Per-model overrides (including capability overrides) for discovered models. */
+	modelOverrides?: Readonly<Record<string, ModelOverride>>;
 	compat?: ProviderCompatConfig;
 	discovery?: ProviderDiscovery;
+	/** Skip inferred OpenAI-compatible `/v1/models` discovery for a fixed seeded catalog. */
+	disableImplicitDiscovery?: boolean;
 	/**
 	 * Parameterized presets (proxy gateways) do not hardcode a base URL or an
 	 * unoverridable apiKeyEnv: the caller must supply `--base-url` and may
@@ -637,9 +643,11 @@ function resolvePresetInput(input: ProviderSetupInput): {
 	modelContextWindow?: Readonly<Record<string, number>>;
 	modelMaxTokens?: Readonly<Record<string, number>>;
 	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
+	modelOverrides?: Readonly<Record<string, ModelOverride>>;
 	api: ProviderSetupApi;
 	compat?: ProviderCompatConfig;
 	discovery?: ProviderDiscovery;
+	disableImplicitDiscovery?: boolean;
 	requestedDiscovery: boolean;
 } {
 	const preset = input.preset ? findProviderPreset(input.preset) : undefined;
@@ -705,9 +713,11 @@ function resolvePresetInput(input: ProviderSetupInput): {
 		modelContextWindow: preset?.modelContextWindow,
 		modelMaxTokens: preset?.modelMaxTokens,
 		modelReasoningEfforts: preset?.modelReasoningEfforts,
+		modelOverrides: preset?.modelOverrides,
 		api: preset?.api ?? input.api ?? apiForCompatibility(compatibility),
 		compat: preset?.compat,
 		discovery: preset?.discovery,
+		disableImplicitDiscovery: preset?.disableImplicitDiscovery,
 		requestedDiscovery: input.discover === true,
 	};
 }
@@ -823,6 +833,25 @@ export function validateModelApi(
 	}
 }
 
+function validateModelOverrides(
+	modelOverrides: Readonly<Record<string, ModelOverride>> | undefined,
+	presetId: string,
+): void {
+	if (!modelOverrides) return;
+	for (const [key, value] of Object.entries(modelOverrides)) {
+		if (!key.trim()) {
+			throw new Error(`Provider preset '${presetId}' declares modelOverrides with an empty model id.`);
+		}
+		const parsed = ModelOverrideSchema.safeParse(value);
+		if (!parsed.success) {
+			const first = parsed.error.issues[0];
+			throw new Error(
+				`Provider preset '${presetId}' declares invalid modelOverrides for model '${key}': ${first?.message ?? "invalid value"}.`,
+			);
+		}
+	}
+}
+
 function validateSetupInput(input: ProviderSetupInput): {
 	providerId: string;
 	displayName?: string;
@@ -838,7 +867,9 @@ function validateSetupInput(input: ProviderSetupInput): {
 	modelContextWindow?: Readonly<Record<string, number>>;
 	modelMaxTokens?: Readonly<Record<string, number>>;
 	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
+	modelOverrides?: Readonly<Record<string, ModelOverride>>;
 	discovery?: ProviderDiscovery;
+	disableImplicitDiscovery?: boolean;
 	preset?: ProviderPreset;
 } {
 	const resolved = resolvePresetInput(input);
@@ -890,6 +921,7 @@ function validateSetupInput(input: ProviderSetupInput): {
 	validateModelContextWindow(resolved.modelContextWindow, models, resolved.preset?.id ?? resolved.providerId);
 	validateModelMaxTokens(resolved.modelMaxTokens, models, resolved.preset?.id ?? resolved.providerId);
 	validateModelReasoningEfforts(resolved.modelReasoningEfforts, models, resolved.preset?.id ?? resolved.providerId);
+	validateModelOverrides(resolved.modelOverrides, resolved.preset?.id ?? resolved.providerId);
 
 	return {
 		providerId,
@@ -905,8 +937,10 @@ function validateSetupInput(input: ProviderSetupInput): {
 		modelContextWindow: resolved.modelContextWindow,
 		modelMaxTokens: resolved.modelMaxTokens,
 		modelReasoningEfforts: resolved.modelReasoningEfforts,
+		modelOverrides: resolved.modelOverrides,
 		compat: resolved.compat,
 		discovery,
+		disableImplicitDiscovery: resolved.disableImplicitDiscovery,
 		preset: resolved.preset,
 	};
 }
@@ -1184,7 +1218,9 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 			: {}),
 	};
 	if (validated.compat) provider.compat = validated.compat;
+	if (validated.modelOverrides) provider.modelOverrides = { ...validated.modelOverrides };
 	if (validated.discovery) provider.discovery = validated.discovery;
+	if (validated.disableImplicitDiscovery) provider.disableImplicitDiscovery = true;
 	if (validated.credentialSource === "env") {
 		provider.apiKeyEnv = validated.apiKey;
 	} else {

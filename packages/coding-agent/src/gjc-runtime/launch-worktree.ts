@@ -7,7 +7,7 @@ import { canonicalEnvKey, projectEnvSnapshot } from "@gajae-code/utils/env-file"
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { processStartTime } from "../config/file-lock";
 import { processIncarnation } from "../sdk/broker/process-incarnation";
-import { shortenPath } from "../tools/render-utils";
+import { shortenPath } from "../utils/shorten-path";
 
 export type GjcLaunchWorktreeMode =
 	| { enabled: false }

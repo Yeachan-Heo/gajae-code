@@ -4,8 +4,10 @@ import type { AssistantMessage, ImageContent, Message, UsageReport } from "@gaja
 import type { Component, EditorTheme, SlashCommand } from "@gajae-code/tui";
 import {
 	Container,
+	clearGajaePetGifCache,
 	clearRenderCache,
 	getRenderCacheRetainedBytes,
+	isUnderTerminalMultiplexer,
 	Loader,
 	onImageProtocolChanged,
 	ProcessTerminal,
@@ -65,9 +67,11 @@ import { getRecentSessions, getSessionMessageEntryId } from "../session/session-
 import { SessionHeldError } from "../session/session-ownership";
 import { createDefaultPaseoAnnounceDependencies, startPaseoAnnouncement } from "../setup/paseo/announce";
 import type { LspStartupServerInfo } from "../tools";
+import { registerMemoryPressureCacheClearer } from "../tools/resource-gc";
 import { formatPhaseDisplayName } from "../tools/todo-write";
 import { copyToClipboard } from "../utils/clipboard";
 import type { EventBus } from "../utils/event-bus";
+import { createHerdrHistoryScroller } from "../utils/herdr-pane";
 import { restoreSubmittedImageReferences } from "../utils/pasted-image-path";
 import { getSessionAccentAnsi, getSessionAccentHex } from "../utils/session-color";
 import { popTerminalTitle, pushTerminalTitle, setSessionTerminalTitle } from "../utils/title-generator";
@@ -723,6 +727,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		this.ui = new TUI(new ProcessTerminal(), settings.get("showHardwareCursor"), {
 			enableMouse: settings.get("mouse.enabled"),
+			scrollHistory: isUnderTerminalMultiplexer() ? undefined : createHerdrHistoryScroller(),
 			copySelection: async text => {
 				try {
 					await copyToClipboard(text);
@@ -1214,6 +1219,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#eventBusUnsubscribers.push(
 			this.session.subscribe(event => {
 				void this.#handleGoalSessionEvent(event);
+			}),
+		);
+		// Shed re-computable TUI caches when the memory guard triggers GC under RSS pressure.
+		this.#stopListeners.add(
+			registerMemoryPressureCacheClearer(() => {
+				if (this.#stopped) return;
+				clearRenderCache();
+				clearGajaePetGifCache();
 			}),
 		);
 		// Set up theme file watcher
