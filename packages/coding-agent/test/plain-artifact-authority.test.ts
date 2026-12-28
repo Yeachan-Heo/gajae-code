@@ -9,6 +9,7 @@ import { ArtifactManager } from "@gajae-code/coding-agent/session/artifacts";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { ReadTool } from "@gajae-code/coding-agent/tools/read";
+import { MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../src/sdk/session-readonly/inspection";
 
 function toolSessionFor(sessionManager: SessionManager, cwd: string): ToolSession {
 	return {
@@ -320,6 +321,34 @@ describe("ReadTool plain artifact URL authority", () => {
 				/authority changed|binding changed/,
 			);
 			await expect(readInternalUrl(session, `artifact://${id}`)).rejects.toThrow("artifact_staging_root_changed");
+		} finally {
+			await owner.close();
+		}
+	});
+
+	it("caps the materialized range of a path-backed issued attempt with a sparse leaf", async () => {
+		const manager = new ArtifactManager(createPlainRoot());
+		const attempt = await manager.createAttemptStaging("sparse-read");
+		const id = await attempt.save("issued", "note");
+		fs.truncateSync(path.join(attempt.dir, `${id}.note.log`), 129 * 1024 * 1024);
+		const owner = SessionManager.create(tempDir, SessionManager.explicitDestination(tempDir));
+		try {
+			const session: ToolSession = {
+				...toolSessionFor(owner, tempDir),
+				getArtifactsDir: () => attempt.dir,
+				getArtifactManager: () => attempt,
+				getAuthorizedArtifactsDirs: () => [attempt.dir],
+				isArtifactManagerAuthorized: candidate => candidate === attempt,
+			};
+
+			const short = textOf(await readInternalUrl(session, `artifact://${id}?range=1-4`));
+			expect(short).toContain("ssue");
+			expect(short).not.toContain("issued");
+			await expect(
+				readInternalUrl(session, `artifact://${id}?range=0-${MANAGED_ARTIFACT_MAX_FILE_BYTES}`),
+			).rejects.toThrow("artifact_capacity_exceeded");
+			const stream = await attempt.openReadStream(id, { start: 0, endExclusive: 6 });
+			expect(await new Response(stream).text()).toBe("issued");
 		} finally {
 			await owner.close();
 		}

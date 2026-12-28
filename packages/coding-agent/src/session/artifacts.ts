@@ -1270,7 +1270,10 @@ export class ArtifactManager {
 		const stat = store.captureArtifactDescriptor(filename);
 		if (!stat) return null;
 		if (!Number.isSafeInteger(stat.size) || stat.size < 0) throw new Error("source_changed");
-		if (stat.size > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("artifact_capacity_exceeded");
+		// Managed stores retain their whole-file ceiling. Path-backed attempts
+		// bound each actual read materialization instead, so sparse leaves stay
+		// readable through short bounded ranges.
+		if (this.#store && stat.size > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("artifact_capacity_exceeded");
 		return { store, filename, size: stat.size, expectedDescriptor: stat };
 	}
 
@@ -1287,6 +1290,7 @@ export class ArtifactManager {
 		const readRange = (range: ArtifactByteRange = {}): string => {
 			const { start, endExclusive } = normalizeByteRange(artifact.size, range);
 			const length = Math.max(0, endExclusive - start);
+			if (length > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("artifact_capacity_exceeded");
 			let bytes: Uint8Array;
 			if (length <= ARTIFACT_RANGE_READ_CHUNK_BYTES) {
 				bytes = store.readRangeExpectedSync(artifact.filename, start, length, artifact.expectedDescriptor).bytes;
