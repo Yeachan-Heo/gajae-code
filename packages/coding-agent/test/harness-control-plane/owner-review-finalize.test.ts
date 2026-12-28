@@ -111,6 +111,38 @@ describe("owner review-only finalize via live RPC assistant text", () => {
 		expect(evidence.verdictSource).toBe("assistant");
 	});
 
+	it.each([false, true])("allows a manual verdict after review-only validation (restart=%p)", async restart => {
+		await writeSessionState(root, seedReview(root));
+		const start = async () => {
+			owner = new RuntimeOwner({
+				root,
+				sessionId: SID,
+				transport: new FakeTransport(""),
+				finalizeChecks: passingChecks,
+			});
+			return owner.start();
+		};
+		let info = await start();
+		expect(await callEndpoint(info.socketPath, { verb: "validate", input: {} })).toMatchObject({
+			ok: true,
+			evidence: { reviewOnly: true, validation: [] },
+		});
+		if (restart) {
+			await owner?.stop();
+			info = await start();
+		}
+		const result = await callEndpoint(info.socketPath, {
+			verb: "finalize",
+			input: { verdict: "APPROVE_MERGE_READY" },
+		});
+		expect(result).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
+		expect(await readEvidence<ReviewVerdictEvidence>("review-verdict")).toMatchObject({
+			verdict: "APPROVE_MERGE_READY",
+			verdictSource: "input",
+		});
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+	});
+
 	it("completes when the assistant text approves merge readiness", async () => {
 		await writeSessionState(root, seedReview(root));
 		owner = new RuntimeOwner({
