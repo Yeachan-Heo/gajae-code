@@ -4212,6 +4212,7 @@ type ForkArtifactPublication =
 type ForkTranscriptPublishConfirmation = {
 	readonly publishedSha256: string;
 	readonly publishedIdentity?: SessionStorageFileIdentity;
+	readonly unlinkPublishedExactSync?: (expectedSha256: string) => boolean;
 };
 
 function samePublishedTranscriptIdentity(
@@ -4257,6 +4258,13 @@ type ForkTranscriptPublication =
 			readonly sessionFile: string;
 			/** SHA-256 of the bytes installed by transcript publication. */
 			readonly publishedSha256: string;
+	  }
+	| {
+			readonly kind: "explicit-adapter";
+			readonly sessionFile: string;
+			/** SHA-256 of the bytes installed by transcript publication. */
+			readonly publishedSha256: string;
+			readonly unlinkPublishedExactSync: (expectedSha256: string) => boolean;
 	  };
 
 type ForkTranscriptPublicationRecorder = {
@@ -4291,11 +4299,18 @@ function createForkTranscriptPublicationRecorder(input: {
 					publishedSha256: confirmation.publishedSha256,
 					publishedIdentity: confirmation.publishedIdentity,
 				};
-			} else if (!(input.storage instanceof FileSessionStorage)) {
+			} else if (input.storage instanceof MemorySessionStorage) {
 				publication = {
 					kind: "explicit-storage",
 					sessionFile,
 					publishedSha256: confirmation.publishedSha256,
+				};
+			} else if (confirmation.unlinkPublishedExactSync) {
+				publication = {
+					kind: "explicit-adapter",
+					sessionFile,
+					publishedSha256: confirmation.publishedSha256,
+					unlinkPublishedExactSync: confirmation.unlinkPublishedExactSync,
 				};
 			} else {
 				publication = {
@@ -4337,9 +4352,12 @@ function publishStagedForkTranscript(
 		throw error;
 	}
 	const publishedIdentity = staged.getPublicationIdentity?.() ?? staged.getConfirmedPublicationIdentity?.();
-	onPublished?.(
-		publishedIdentity ? { publishedSha256: publishedIdentity.sha256, publishedIdentity } : { publishedSha256 },
-	);
+	const unlinkPublishedExactSync = staged.unlinkPublishedExactSync?.bind(staged);
+	onPublished?.({
+		publishedSha256: publishedIdentity ? publishedIdentity.sha256 : publishedSha256,
+		...(publishedIdentity ? { publishedIdentity } : {}),
+		...(unlinkPublishedExactSync ? { unlinkPublishedExactSync } : {}),
+	});
 }
 
 function pruneResidentCacheEntries(snapshot: native.NativeDirectoryTreeSnapshot): native.NativeDirectoryTreeSnapshot {
@@ -9746,6 +9764,13 @@ export class SessionManager {
 			if (!this.#storage.existsSync(publication.sessionFile)) return;
 			verifyForkTranscriptPublishedBounded(this.#storage, publication.sessionFile, publication.publishedSha256);
 			await this.#storage.unlink(publication.sessionFile);
+			return;
+		}
+		if (publication.kind === "explicit-adapter") {
+			if (!this.#storage.existsSync(publication.sessionFile)) return;
+			verifyForkTranscriptPublishedBounded(this.#storage, publication.sessionFile, publication.publishedSha256);
+			if (!publication.unlinkPublishedExactSync(publication.publishedSha256))
+				throw new Error("fork_transcript_changed");
 			return;
 		}
 		const expected = publication.publishedIdentity;
