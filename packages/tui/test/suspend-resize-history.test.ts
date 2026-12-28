@@ -334,6 +334,51 @@ describe("suspend and pane resize history handoff", () => {
 		}
 	});
 
+	it("does not archive the old footer when retained replay crosses the body boundary", async () => {
+		const { term, tui, textRows, expected, joined } = createAnchoredTui(80, 24);
+		try {
+			await startAnchored(term, tui);
+			tui.suspend();
+			await term.flush();
+			for (let index = 72; index < 95; index++) {
+				textRows.push(`R${String(index).padStart(2, "0")}:`.padEnd(80, "g"));
+			}
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			tui.start();
+			await settleRender(term);
+			expect(joined()).toBe(expected());
+			expect(visible(term)).toEqual([...textRows.slice(73), ...FOOTER].map(line => line.trimEnd()));
+			expect(
+				term
+					.getScrollBuffer()
+					.slice(0, -24)
+					.map(line => line.trimEnd()),
+			).toEqual(["prior-shell", ...textRows.slice(0, 73)].map(line => line.trimEnd()));
+			expect(scrollbackBlankCount(term)).toBe(0);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("keeps a grown top-parked handoff tail bottom-aligned after a live resize", async () => {
+		const { term, tui, expected, joined } = createAnchoredTui(80, 24);
+		try {
+			await startAnchored(term, tui);
+			term.resize(80, 24);
+			await settleRender(term);
+			tui.suspend();
+			await term.flush();
+			term.resize(80, 28);
+			tui.start();
+			await settleRender(term);
+			expect(joined()).toBe(expected());
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+			expect(visible(term).slice(-24)).toEqual([...makeRows(80), ...FOOTER].slice(-24).map(line => line.trimEnd()));
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("preserves the pending manual handoff frontier across repeated suspensions", async () => {
 		const { term, tui, replyRows, expected, joined } = createAnchoredTui(80, 24);
 		try {

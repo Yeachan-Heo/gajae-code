@@ -1059,6 +1059,7 @@ type AnchoredHandoffState = {
 	height: number;
 	pulledPrefixRows: number;
 	retained: boolean;
+	topParked: boolean;
 	suffixLineCount: number;
 };
 
@@ -3551,6 +3552,13 @@ export class TUI extends Container {
 			!this.#liveTailActive &&
 			anchoredHandoffLines.length > 0 &&
 			anchoredHandoffLines.length >= Math.max(1, this.terminal.rows);
+		const retainedAnchoredHandoff =
+			this.#manualViewportTop === undefined &&
+			!this.#mayClipOnResize() &&
+			!this.#liveResizeSeen &&
+			anchoredHandoffLines.length >= Math.max(1, this.terminal.rows) &&
+			Math.max(this.#nativeScrollbackViewportTop, this.#scrollbackResumeViewportTop ?? 0) ===
+				anchoredHandoffLines.length - Math.max(1, this.terminal.rows);
 		const anchoredHandoffState = anchoredHandoff
 			? {
 					frameLines: anchoredHandoffLines.slice(),
@@ -3559,13 +3567,8 @@ export class TUI extends Container {
 					height: Math.max(1, this.terminal.rows),
 					pulledPrefixRows: 0,
 					suffixLineCount: this.#latestRenderedSuffixLineCount,
-					retained:
-						this.#manualViewportTop === undefined &&
-						!this.#mayClipOnResize() &&
-						!this.#liveResizeSeen &&
-						anchoredHandoffLines.length >= Math.max(1, this.terminal.rows) &&
-						Math.max(this.#nativeScrollbackViewportTop, this.#scrollbackResumeViewportTop ?? 0) ===
-							anchoredHandoffLines.length - Math.max(1, this.terminal.rows),
+					retained: retainedAnchoredHandoff,
+					topParked: !retainedAnchoredHandoff && this.#manualViewportTop === undefined,
 				}
 			: undefined;
 		// A CRLF at the bottom would archive the first visible conversation
@@ -6066,6 +6069,7 @@ export class TUI extends Container {
 		const visibleCommitted = Math.max(0, mapping.start - viewportTop);
 		const pulledLowerBound = Math.min(heightGrowth, mapping.start);
 		const streamGrowth =
+			!handoff.topParked &&
 			heightGrowth > 0 &&
 			mapping.suffix === undefined &&
 			(visibleCommitted === 0 || pulledLowerBound >= visibleCommitted);
@@ -6076,7 +6080,12 @@ export class TUI extends Container {
 		const oldFrameRowCount =
 			this.#retainedHandoffOldFrameRowCount(handoff, newLines, width, nextSuffixLineCount) ??
 			this.#anchoredHandoffReflowRowCount(handoff.frameLines, width);
+		const oldFooter = handoff.frameLines.slice(
+			handoff.frameLines.length - Math.min(handoff.suffixLineCount, handoff.frameLines.length),
+		);
+		const oldBodyRowCount = oldFrameRowCount - this.#anchoredHandoffReflowRowCount(oldFooter, width);
 		const retainedFrontier = Math.max(0, oldFrameRowCount - height);
+		const retainedBodyRowsInViewport = Math.max(0, oldBodyRowCount - retainedFrontier);
 		const retainedDelta = frameUnchanged ? 0 : viewportTop - retainedFrontier;
 		const retainedReplay =
 			handoff.retained &&
@@ -6084,7 +6093,7 @@ export class TUI extends Container {
 			!liveTailPresent &&
 			mapping.suffix === undefined &&
 			retainedDelta >= 0 &&
-			retainedDelta <= height;
+			retainedDelta <= retainedBodyRowsInViewport;
 		const repaintViewport = (out: string): string => {
 			const visible = newLines.slice(viewportTop);
 			return this.#appendAnchoredTailRows(out, visible, Math.max(0, height - visible.length));
