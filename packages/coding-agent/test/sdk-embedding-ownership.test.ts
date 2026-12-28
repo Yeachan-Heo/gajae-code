@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -16,7 +16,11 @@ import { ManagedCommittedMutationError } from "../src/session/internal/managed-s
 import { primaryControlSurfaceFor } from "../src/session/primary-control-surface";
 import { SessionManager } from "../src/session/session-manager";
 import { probeSessionOwners, type SessionOwnerProbe } from "../src/session/session-ownership";
-import { FileSessionStorage } from "../src/session/session-storage";
+import {
+	FileSessionStorage,
+	type SessionDerivedTranscriptIdentity,
+	type SessionStorageSecurityContext,
+} from "../src/session/session-storage";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -420,6 +424,171 @@ test("explicit absent-path deletion preserves a transcript republished after a f
 	expect(await Bun.file(file).text()).toBe(replacement);
 	expect(await Bun.file(path.join(artifactsDir, "republished.txt")).text()).toBe("republished artifact");
 	expect(await Bun.file(`${file}.spill.capture-republished`).text()).toBe("republished sidecar");
+});
+
+test("explicit exact deletion routes a vanished snapshot through locked absent-path cleanup", async () => {
+	const { file, sessionId } = await transcript();
+	const artifactsDir = file.slice(0, -6);
+	const sidecar = `${file}.spill.capture-stale`;
+	const unrelated = `${file}.unrelated.keep`;
+	await fs.mkdir(artifactsDir, { recursive: true });
+	await Promise.all([
+		fs.writeFile(path.join(artifactsDir, "stale.txt"), "stale"),
+		fs.writeFile(sidecar, "stale sidecar"),
+		fs.writeFile(unrelated, "keep"),
+	]);
+	const originalSnapshot = FileSessionStorage.prototype.readSnapshotSync;
+	const snapshotSpy = vi.spyOn(FileSessionStorage.prototype, "readSnapshotSync").mockImplementation(function (
+		this: FileSessionStorage,
+		target: string,
+	) {
+		if (target !== file) return originalSnapshot.call(this, target);
+		// The transcript disappears after header inspection and before exact cleanup snapshots it.
+		rmSync(file, { force: true });
+		return originalSnapshot.call(this, target);
+	});
+	const locks: string[] = [];
+	const acquire = FileSessionStorage.prototype.acquireExclusiveLockSync;
+	const lockSpy = vi.spyOn(FileSessionStorage.prototype, "acquireExclusiveLockSync").mockImplementation(function (
+		this: FileSessionStorage,
+		lockPath: string,
+		options?: { securityContext?: SessionStorageSecurityContext },
+	) {
+		locks.push(lockPath);
+		return acquire.call(this, lockPath, options);
+	});
+	try {
+		await deleteEmbeddedSession(file, { expectedSessionId: sessionId, owner: { surface: "app" } });
+	} finally {
+		snapshotSpy.mockRestore();
+		lockSpy.mockRestore();
+	}
+	expect(existsSync(file)).toBe(false);
+	expect(existsSync(artifactsDir)).toBe(false);
+	expect(existsSync(sidecar)).toBe(false);
+	expect(await fs.readFile(unrelated, "utf8")).toBe("keep");
+	expect(locks).toHaveLength(1);
+	expect(locks[0]).toMatch(/gjc-[a-f0-9]{64}\.append-lock$/);
+});
+
+test("explicit exact deletion preserves a transcript republished after snapshot ENOENT", async () => {
+	const { file, sessionId } = await transcript();
+	const artifactsDir = file.slice(0, -6);
+	const replacement = `${JSON.stringify({ type: "session", id: "republished-session", cwd: "/republished" })}\n`;
+	const originalSnapshot = FileSessionStorage.prototype.readSnapshotSync;
+	const snapshotSpy = vi.spyOn(FileSessionStorage.prototype, "readSnapshotSync").mockImplementation(function (
+		this: FileSessionStorage,
+		target: string,
+	) {
+		if (target !== file) return originalSnapshot.call(this, target);
+		rmSync(file, { force: true });
+		try {
+			return originalSnapshot.call(this, target);
+		} catch (error) {
+			mkdirSync(artifactsDir, { recursive: true });
+			writeFileSync(path.join(artifactsDir, "republished.txt"), "republished artifact");
+			writeFileSync(`${file}.spill.capture-republished`, "republished sidecar");
+			writeFileSync(file, replacement);
+			throw error;
+		}
+	});
+	try {
+		await deleteEmbeddedSession(file, { expectedSessionId: sessionId, owner: { surface: "app" } });
+	} finally {
+		snapshotSpy.mockRestore();
+	}
+	expect(await Bun.file(file).text()).toBe(replacement);
+	expect(await Bun.file(path.join(artifactsDir, "republished.txt")).text()).toBe("republished artifact");
+	expect(await Bun.file(`${file}.spill.capture-republished`).text()).toBe("republished sidecar");
+});
+
+test("explicit exact deletion cleans only spills captured before unlinking the transcript", async () => {
+	const { file, sessionId } = await transcript();
+	const original = `${file}.spill.capture-original`;
+	const successor = `${file}.spill.capture-successor`;
+	const unrelated = `${file}.unrelated.keep`;
+	await Promise.all([fs.writeFile(original, "original sidecar"), fs.writeFile(unrelated, "keep")]);
+	const locks: string[] = [];
+	let activeLocks = 0;
+	const acquire = FileSessionStorage.prototype.acquireExclusiveLockSync;
+	const lockSpy = vi.spyOn(FileSessionStorage.prototype, "acquireExclusiveLockSync").mockImplementation(function (
+		this: FileSessionStorage,
+		lockPath: string,
+		options?: { securityContext?: SessionStorageSecurityContext },
+	) {
+		locks.push(lockPath);
+		const lock = acquire.call(this, lockPath, options);
+		if (!lock) return lock;
+		activeLocks++;
+		return {
+			releaseSync() {
+				activeLocks--;
+				lock.releaseSync();
+			},
+		};
+	});
+	const originalCapture = FileSessionStorage.prototype.captureSessionDerivedArtifacts;
+	let captured = false;
+	let capturedUnderLock = false;
+	const captureSpy = vi
+		.spyOn(FileSessionStorage.prototype, "captureSessionDerivedArtifacts")
+		.mockImplementation(async function (
+			this: FileSessionStorage,
+			transcriptPath: string,
+			expectedIdentity?: SessionDerivedTranscriptIdentity,
+		) {
+			const authorization = await originalCapture.call(this, transcriptPath, expectedIdentity);
+			if (transcriptPath === file) {
+				captured = true;
+				capturedUnderLock = activeLocks === 1;
+				// A concurrent writer publishes a fresh spill generation after capture.
+				await fs.writeFile(successor, "successor sidecar");
+			}
+			return authorization;
+		});
+	try {
+		await deleteEmbeddedSession(file, { expectedSessionId: sessionId, owner: { surface: "app" } });
+	} finally {
+		captureSpy.mockRestore();
+		lockSpy.mockRestore();
+	}
+	expect(captured).toBe(true);
+	expect(capturedUnderLock).toBe(true);
+	expect(locks).toHaveLength(1);
+	expect(locks[0]).toMatch(/gjc-[a-f0-9]{64}\.append-lock$/);
+	expect(existsSync(file)).toBe(false);
+	expect(existsSync(original)).toBe(false);
+	expect(await fs.readFile(successor, "utf8")).toBe("successor sidecar");
+	expect(await fs.readFile(unrelated, "utf8")).toBe("keep");
+});
+
+test("explicit exact deletion preserves a spill replaced after its generation was captured", async () => {
+	const { file, sessionId } = await transcript();
+	const sidecar = `${file}.spill.capture-original`;
+	await fs.writeFile(sidecar, "original sidecar");
+	const originalCapture = FileSessionStorage.prototype.captureSessionDerivedArtifacts;
+	const captureSpy = vi
+		.spyOn(FileSessionStorage.prototype, "captureSessionDerivedArtifacts")
+		.mockImplementation(async function (
+			this: FileSessionStorage,
+			transcriptPath: string,
+			expectedIdentity?: SessionDerivedTranscriptIdentity,
+		) {
+			const authorization = await originalCapture.call(this, transcriptPath, expectedIdentity);
+			if (transcriptPath === file) {
+				await fs.writeFile(`${sidecar}.replacement`, "replacement sidecar");
+				await fs.rename(`${sidecar}.replacement`, sidecar);
+			}
+			return authorization;
+		});
+	try {
+		await expect(
+			deleteEmbeddedSession(file, { expectedSessionId: sessionId, owner: { surface: "app" } }),
+		).rejects.toThrow("Derived artifact identity_mismatch");
+	} finally {
+		captureSpy.mockRestore();
+	}
+	expect(await fs.readFile(sidecar, "utf8")).toBe("replacement sidecar");
 });
 
 test("absent-path artifact cleanup and managed fresh publication serialize on the canonical path lock", async () => {

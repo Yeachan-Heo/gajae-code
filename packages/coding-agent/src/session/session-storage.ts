@@ -4164,7 +4164,9 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		} catch (err) {
 			const code = (err as NodeJS.ErrnoException)?.code;
 			if (code === "ENOENT" && !expectedIdentity) {
-				await fs.promises.rm(sessionPath.slice(0, -6), { recursive: true, force: true });
+				// The snapshot is absent, but a concurrent opener may already have republished a
+				// transcript and derived files; acquire the path lock before rechecking absence.
+				await this.deleteSessionArtifacts(sessionPath);
 				return;
 			}
 			throw new SessionDeleteVerificationError(
@@ -4194,51 +4196,55 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				digest !== expectedIdentity.sha256)
 		)
 			throw new SessionDeleteVerificationError("identity", "Fork transcript changed before cleanup");
-		const parentIdentity = this.#directoryIdentity(path.dirname(sessionPath));
-		this.#assertPathMatchesSnapshot(sessionPath, snapshot);
-		const artifactsDir = sessionPath.slice(0, -6);
-		let artifactsTree: NativeDirectoryTreeSnapshot | undefined;
+		// The snapshot-absent branch above must stay outside this lock so deleteSessionArtifacts
+		// can acquire the same canonical path lock without nesting.
+		const pathLock = acquireTranscriptAppendLockSync(this, sessionPath);
+		if (!pathLock) throw new SessionDeleteVerificationError("artifacts", "Exact deletion lock is unavailable");
 		try {
-			const ignored = fs.lstatSync(artifactsDir, { bigint: true });
-			if (ignored.isSymbolicLink() || !ignored.isDirectory())
-				throw new SessionDeleteVerificationError("artifacts", "Artifact path exists but is not a directory");
-			artifactsTree = snapshotDirectoryTree(artifactsDir);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-				if (error instanceof SessionDeleteVerificationError) throw error;
-				throw new SessionDeleteVerificationError("artifacts", "Artifact directory could not be inspected", {
-					cause: toError(error),
-				});
-			}
-		}
-		const deletion = nativeExactUnlink(sessionPath, {
-			dev: snapshot.stat.dev,
-			ino: snapshot.stat.ino,
-			nlink: snapshot.stat.nlink,
-			size: BigInt(snapshot.stat.size),
-			mtimeNs: snapshot.stat.mtimeNs,
-			parentDev: parentIdentity.dev,
-			parentIno: parentIdentity.ino,
-			sha256: digest,
-			quarantineName: `.gjc-delete-${randomUUID()}.jsonl`,
-		});
-		if (!deletion.ok && !transcriptDeletionTerminal(deletion)) throw exactUnlinkFailure(deletion);
-		if (artifactsTree) {
-			const removal = removeDirectoryTreeExact(artifactsDir, artifactsTree, {
-				dev: parentIdentity.dev,
-				ino: parentIdentity.ino,
+			const parentIdentity = this.#directoryIdentity(path.dirname(sessionPath));
+			this.#assertPathMatchesSnapshot(sessionPath, snapshot);
+			const authorization = await this.captureSessionDerivedArtifacts(sessionPath, {
+				dev: snapshot.stat.dev,
+				ino: snapshot.stat.ino,
+				nlink: snapshot.stat.nlink,
+				size: snapshot.stat.size,
+				mtimeNs: snapshot.stat.mtimeNs,
+				sha256: digest,
 			});
-			if (!removal.ok)
-				throw new SessionDeleteVerificationError("artifacts", `Exact artifact removal rejected: ${removal.code}`);
-		}
-		for (const candidate of this.listFilesSync(path.dirname(sessionPath), `${path.basename(sessionPath)}.spill.*`)) {
-			if (candidate.startsWith(`${sessionPath}.spill.`) && isDerivedSessionMemoryFile(candidate)) {
-				try {
-					await this.unlink(candidate);
-				} catch (error) {
-					if (!isEnoent(error)) throw error;
-				}
+			if (
+				authorization.parentIdentity.dev !== parentIdentity.dev ||
+				authorization.parentIdentity.ino !== parentIdentity.ino
+			)
+				throw new SessionDeleteVerificationError("identity", "Parent directory identity changed during deletion");
+			const artifactsDir = sessionPath.slice(0, -6);
+			const deletion = nativeExactUnlink(sessionPath, {
+				dev: snapshot.stat.dev,
+				ino: snapshot.stat.ino,
+				nlink: snapshot.stat.nlink,
+				size: BigInt(snapshot.stat.size),
+				mtimeNs: snapshot.stat.mtimeNs,
+				parentDev: parentIdentity.dev,
+				parentIno: parentIdentity.ino,
+				sha256: digest,
+				quarantineName: `.gjc-delete-${randomUUID()}.jsonl`,
+			});
+			if (!deletion.ok && !transcriptDeletionTerminal(deletion)) throw exactUnlinkFailure(deletion);
+			const artifacts = authorization.artifacts;
+			if (artifacts) {
+				const removal = removeDirectoryTreeExact(artifactsDir, artifacts.tree, {
+					dev: parentIdentity.dev,
+					ino: parentIdentity.ino,
+				});
+				if (!removal.ok)
+					throw new SessionDeleteVerificationError(
+						"artifacts",
+						`Exact artifact removal rejected: ${removal.code}`,
+					);
 			}
+			const derived = await this.deleteSessionDerivedArtifacts(sessionPath, authorization);
+			if (derived.kind !== "cleaned") throw derived.error;
+		} finally {
+			pathLock.releaseSync();
 		}
 	}
 	/**
