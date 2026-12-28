@@ -192,6 +192,28 @@ describe("host session storage module specifier matching", () => {
 		expect(hostSessionStorageModuleSpecifiersMatch(file, file)).toBe(true);
 	});
 
+	it("folds Windows UNC server-root casing while keeping different roots distinct", () => {
+		// A file URL's hostname is lowercased by the URL parser, so its file path has a lowercased
+		// server while a direct UNC path keeps what the operator typed.
+		const direct = "\\\\StoreServer\\Share\\mod.ts";
+		const fromFileUrl = "\\\\storeserver\\Share\\mod.ts";
+		expect(withPlatform("win32", () => normalizeHostSessionStorageModuleSpecifier(direct))).toBe(
+			withPlatform("win32", () => normalizeHostSessionStorageModuleSpecifier(fromFileUrl)),
+		);
+		expect(withPlatform("win32", () => hostSessionStorageModuleSpecifiersMatch(direct, fromFileUrl))).toBe(true);
+		expect(
+			withPlatform("win32", () => hostSessionStorageModuleSpecifiersMatch(direct, "\\\\storeServer\\share\\mod.ts")),
+		).toBe(true);
+		expect(
+			withPlatform("win32", () => hostSessionStorageModuleSpecifiersMatch(direct, "\\\\otherserver\\Share\\mod.ts")),
+		).toBe(false);
+		expect(
+			withPlatform("win32", () =>
+				hostSessionStorageModuleSpecifiersMatch(direct, "\\\\storeserver\\OtherShare\\mod.ts"),
+			),
+		).toBe(false);
+	});
+
 	it("keeps hard-linked Windows and Darwin module entrypoints distinct", async () => {
 		const root = await tempDir();
 		const firstDir = path.join(root, "first");

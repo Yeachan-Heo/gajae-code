@@ -1356,3 +1356,27 @@ describe("broker host session storage configuration reuse", () => {
 		}
 	}, 60_000);
 });
+
+describe("broker host session storage provider configuration", () => {
+	it("refuses per-session env overrides that could split host and broker stores", async () => {
+		const { root, broker } = await fixture(vaultModule);
+		const spawned: string[] = [];
+		setLifecycleCommandResolverForTest(broker, () => {
+			spawned.push("spawn");
+			throw new Error("must not spawn");
+		});
+		const overridden = await broker.handleRequest(
+			"session.create",
+			{ cwd: root, env: { SESSION_STORE_ROOT: path.join(root, "other-store") } },
+			"host-store-env-override",
+		);
+		expect(overridden).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+		const unset = await broker.handleRequest(
+			"session.create",
+			{ cwd: root, unsetEnv: ["SESSION_STORE_ROOT"] },
+			"host-store-env-unset",
+		);
+		expect(unset).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+		expect(spawned).toEqual([]);
+	});
+});

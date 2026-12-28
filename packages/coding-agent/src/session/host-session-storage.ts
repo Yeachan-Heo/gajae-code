@@ -176,6 +176,21 @@ function moduleUrl(specifier: string): string {
 }
 
 /**
+ * Windows UNC server and share names identify the same root regardless of case. Lowercase that
+ * root while preserving the case of the path below it, so a UNC path and its equivalent file URL
+ * (whose hostname the URL parser lowercases) share one identity. Returns undefined when the
+ * specifier is not a Windows UNC path.
+ */
+function canonicalWindowsUncRoot(specifier: string): string | undefined {
+	if (process.platform !== "win32") return undefined;
+	if (!/^[\\/]{2}(?![?.][\\/])[^\\/]/u.test(specifier)) return undefined;
+	const normalized = path.win32.normalize(specifier);
+	const match = /^(\\\\[^\\]+\\[^\\]+)(?=\\|$)/u.exec(normalized);
+	if (!match) return undefined;
+	return `${match[1]!.toLowerCase()}${normalized.slice(match[1]!.length)}`;
+}
+
+/**
  * One identity for every spelling of the same module specifier. Absolute paths and their
  * equivalent `file:` URLs (URL schemes are case-insensitive) collapse to the same path when the
  * URL names a local file, so broker discovery, reuse checks, and the module cache compare one
@@ -184,13 +199,16 @@ function moduleUrl(specifier: string): string {
 export function normalizeHostSessionStorageModuleSpecifier(specifier: string): string {
 	const trimmed = specifier.trim();
 	if (trimmed.length === 0) return trimmed;
+	const unc = canonicalWindowsUncRoot(trimmed);
+	if (unc !== undefined) return unc;
 	if (path.isAbsolute(trimmed)) return path.resolve(trimmed);
 	try {
 		const url = new URL(trimmed);
 		if (url.protocol === "file:") {
 			if (url.search || url.hash) return url.href;
 			try {
-				return path.resolve(fileURLToPath(url));
+				const resolved = path.resolve(fileURLToPath(url));
+				return canonicalWindowsUncRoot(resolved) ?? resolved;
 			} catch {
 				return url.href;
 			}
@@ -213,7 +231,11 @@ function existingHostStorageFileCanonicalPath(specifier: string): string | undef
 		return undefined;
 	}
 	const { root } = path.parse(specifier);
-	let current = /^[a-z]:[\\/]/iu.test(root) ? root[0].toUpperCase() + root.slice(1) : root;
+	let current = /^[a-z]:[\\/]/iu.test(root)
+		? root[0].toUpperCase() + root.slice(1)
+		: process.platform === "win32" && root.startsWith("\\\\") && !/^\\\\[?.]\\/u.test(root)
+			? root.toLowerCase()
+			: root;
 	for (const segment of specifier.slice(root.length).split(path.sep)) {
 		if (segment.length === 0) continue;
 		let entries: string[];

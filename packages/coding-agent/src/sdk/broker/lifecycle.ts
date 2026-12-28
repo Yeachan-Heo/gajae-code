@@ -6866,6 +6866,19 @@ async function launchInput(
 			"invalid_input",
 			"env must map valid non-GJC_ variable names to strings, and unsetEnv must list distinct valid names not also set in env.",
 		);
+	// A host storage module's factory reads its configuration from the process environment, so
+	// a per-session overlay can make the host write to a different backend than the broker's own
+	// instance of the same module. Refuse those overrides instead of persisting a binding whose
+	// stores disagree.
+	if (
+		!ephemeral &&
+		(sessionEnv.env !== undefined || sessionEnv.unsetEnv !== undefined) &&
+		resolveConfiguredHostSessionStorageModule().kind === "trusted"
+	)
+		return fail(
+			"invalid_input",
+			"Per-session env and unsetEnv are unavailable while a host session storage module is configured; the broker and session host must instantiate the store from the same environment.",
+		);
 
 	/**
 	 * Prepared readiness is an explicit creation-only intent. Only the two exact
