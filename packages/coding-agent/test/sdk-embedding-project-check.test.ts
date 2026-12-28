@@ -12,7 +12,7 @@ afterEach(async () => {
 });
 
 /** A project reached through a symlink, and a transcript a terminal wrote from that spelling. */
-async function workspace() {
+async function workspace(recordRealPath = false) {
 	const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-embedding-project-")));
 	cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
 	const agentDir = path.join(root, "agent");
@@ -21,7 +21,8 @@ async function workspace() {
 	const other = path.join(root, "other-project");
 	await Promise.all([agentDir, project, other].map(directory => fs.mkdir(directory, { recursive: true })));
 	await fs.symlink(project, linked);
-	const manager = SessionManager.create(linked, SessionManager.managedDestination(linked, agentDir));
+	const cwd = recordRealPath ? project : linked;
+	const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir));
 	manager.appendMessage({ role: "user", content: [{ type: "text", text: "from the terminal" }], timestamp: 1 });
 	await manager.ensureOnDisk();
 	await manager.flush();
@@ -45,7 +46,12 @@ test("a transcript recorded under a symlinked spelling of the project opens for 
 	await expect(
 		createEmbeddedAgentSession({ cwd: project, agentDir, storage: { managed: true, file }, createSession }),
 	).rejects.toBe(reached);
-	// And the other way round: the real path recorded, the symlink asked for.
+});
+
+test("a transcript recorded at the real path opens through its project symlink", async () => {
+	const { agentDir, project, linked, file } = await workspace(true);
+	const header = JSON.parse((await Bun.file(file).text()).split("\n")[0]!) as { cwd: string };
+	expect(header.cwd).toBe(project);
 	await expect(
 		createEmbeddedAgentSession({ cwd: linked, agentDir, storage: { managed: true, file }, createSession }),
 	).rejects.toBe(reached);

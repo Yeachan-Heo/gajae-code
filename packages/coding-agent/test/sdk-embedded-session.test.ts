@@ -8,12 +8,15 @@ import { getTerminalSessionsDir, resetAgentDirFromEnvironment, setAgentDir } fro
 import { YAML } from "bun";
 import { ModelRegistry } from "../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
+import * as lifecyclePlugins from "../src/extensibility/gjc-plugins/lifecycle";
+import * as pluginAdapters from "../src/extensibility/gjc-plugins/runtime-adapters";
 import { AgentRegistry } from "../src/registry/agent-registry";
 import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
 	createAgentSession,
 	createEmbeddedAgentSession,
+	type EmbeddedAgentSessionOptions,
 	type EmbeddedSessionInitializationError,
 	SessionHeldError,
 } from "../src/sdk";
@@ -91,6 +94,8 @@ function stubManager(options: {
 	closeError?: unknown;
 	closeFailures?: number;
 	confined?: boolean;
+	sessionId?: () => string;
+	identityGeneration?: () => number;
 }) {
 	let closeCalls = 0;
 	let remainingCloseFailures = options.closeFailures ?? (options.closeError === undefined ? 0 : Infinity);
@@ -102,9 +107,9 @@ function stubManager(options: {
 		getArtifactsDir: () => null,
 		isManagedDestination: () => false,
 		getManagedLegacyLocalMigrationSource: () => null,
-		getSessionId: () => "session-id",
-		getSessionIdentityGeneration: () => 0,
-		buildSessionContext: () => ({}),
+		getSessionId: () => options.sessionId?.() ?? "session-id",
+		getSessionIdentityGeneration: () => options.identityGeneration?.() ?? 0,
+		buildSessionContext: () => ({ configuredModelChains: {}, models: {} }),
 		close: async () => {
 			closeCalls++;
 			if (remainingCloseFailures > 0) {
@@ -130,14 +135,21 @@ function stubResult(options: {
 	awaitDispose?: () => Promise<void>;
 	canReleaseAfterDisposeFailure?: (error: unknown) => boolean;
 	extensionRunner?: unknown;
+	settings?: unknown;
+	profiles?: ReadonlyMap<string, unknown>;
+	agent?: { hasQueuedMessages: () => boolean };
+	branch?: (entryId: string) => Promise<{ selectedText: string; cancelled: boolean }>;
 }) {
 	const lifecycle = options.lifecycle ?? { generation: 0, transitioning: false, disposed: false };
+	const profiles = options.profiles ?? new Map<string, unknown>();
 	const calls = {
 		setSlashCommands: [] as unknown[],
 		dispose: 0,
 		awaitDispose: 0,
 		refresh: [] as Array<[string, string | undefined]>,
 		toolUI: [] as Array<[unknown, boolean]>,
+		profiles: [] as string[],
+		branches: [] as string[],
 	};
 	const session = {
 		sessionLifecycle: lifecycle,
@@ -145,10 +157,28 @@ function stubResult(options: {
 		sessionManager: options.manager,
 		sessionId: "session-id",
 		credentialSessionId: "credential-session-id",
+		sessionFile: undefined,
+		settings: options.settings,
+		agent: options.agent ?? { hasQueuedMessages: () => false },
+		isRevisionControlBusy: false,
+		isAwaitingIdle: false,
+		isCompacting: false,
+		isBashRunning: false,
+		hasPendingBashMessages: false,
+		hasPendingPythonMessages: false,
+		queuedMessageCount: 0,
 		modelRegistry: {
 			refresh: async (strategy: string, credentialSessionId?: string) => {
 				calls.refresh.push([strategy, credentialSessionId]);
 			},
+			getModelProfiles: () => profiles,
+			getAll: () => [],
+			getError: () => undefined,
+		},
+		branch: async (entryId: string) => {
+			calls.branches.push(entryId);
+			if (!options.branch) throw new Error("Unexpected branch");
+			return options.branch(entryId);
 		},
 		setSlashCommands: (commands: unknown) => {
 			calls.setSlashCommands.push(commands);
@@ -164,6 +194,15 @@ function stubResult(options: {
 		},
 		canReleaseDependenciesAfterDisposeFailure: (error: unknown) =>
 			options.canReleaseAfterDisposeFailure?.(error) ?? false,
+		subscribeSessionIdentityChanges: () => () => {},
+		registerToolSessionTransitionCleanup: () => () => {},
+		registerToolSessionCleanup: () => () => {},
+		getUserModelSelectionRevision: () => 0,
+		getActiveModelProfile: () => calls.profiles.at(-1),
+		setDefaultModelProfileForControl: async (name: string) => {
+			calls.profiles.push(name);
+			return { id: name };
+		},
 	};
 	const result = {
 		session,
@@ -173,7 +212,23 @@ function stubResult(options: {
 		},
 		eventBus: {},
 	};
-	return { result: result as unknown as CreateAgentSessionResult, calls, lifecycle };
+	return { result: result as unknown as CreateAgentSessionResult, calls, lifecycle, session };
+}
+
+function openStub(
+	base: { cwd: string; agentDir: string },
+	manager: SessionManager,
+	stub: ReturnType<typeof stubResult>,
+	extra: Partial<EmbeddedAgentSessionOptions> = {},
+) {
+	return createEmbeddedAgentSession({
+		cwd: base.cwd,
+		agentDir: base.agentDir,
+		storage: { manager },
+		slashCommands: [],
+		createSession: async () => stub.result,
+		...extra,
+	});
 }
 
 async function writeOwnershipMode(agentDir: string, mode: "off" | "observe" | "enforce") {
@@ -2131,4 +2186,290 @@ test("releaseResources joins an in-flight model refresh before releasing scoped 
 		finish.resolve();
 		await embedded.releaseResources().catch(() => {});
 	}
+});
+
+test("native control startup skips project plugins and explicit extension modules", async () => {
+	const { cwd, agentDir, root } = await workspace();
+	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+	cleanups.push(async () => authStorage.close());
+	using declarations = vi.spyOn(pluginAdapters, "getGjcPluginToolDeclarations");
+	using fingerprint = vi.spyOn(lifecyclePlugins, "currentActivationFingerprint");
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		authStorage,
+		controlOnly: true,
+		storage: { persist: false },
+		loadGjcPlugins: true,
+		additionalExtensionPaths: [path.join(cwd, "missing-extension.ts")],
+	});
+	try {
+		expect(embedded.extensionsResult.errors).toEqual([]);
+		expect(embedded.extensionsResult.extensions).toEqual([]);
+		expect(declarations).not.toHaveBeenCalled();
+		expect(fingerprint).not.toHaveBeenCalled();
+	} finally {
+		await embedded.session.dispose();
+		await embedded.releaseResources();
+	}
+});
+
+test("control-only sessions isolate discovery and refuse session-bound operations", async () => {
+	const { root, agentDir, cwd } = await workspace();
+	const { manager: supplied, closeCalls } = stubManager({ cwd });
+	let constructed = false;
+	const rejectSession = async (): Promise<CreateAgentSessionResult> => {
+		constructed = true;
+		throw stopped;
+	};
+	const rejected: Array<Pick<EmbeddedAgentSessionOptions, "storage" | "controlOnly" | "branchPending">> = [
+		{ controlOnly: true, storage: { manager: supplied } },
+		{ controlOnly: true, storage: { directory: path.join(root, "transcripts") } },
+		{ controlOnly: true, storage: { managed: true } },
+		{ controlOnly: true, branchPending: true, storage: { persist: false } },
+	];
+	for (const extra of rejected)
+		await expect(
+			createEmbeddedAgentSession({ cwd, agentDir, createSession: rejectSession, ...extra }),
+		).rejects.toThrow("Control-only sessions require in-memory storage and cannot stage a branch");
+	expect(constructed).toBe(false);
+	expect(closeCalls()).toBe(1);
+	await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+	await Bun.write(path.join(cwd, ".gjc", "config.yml"), YAML.stringify({ task: { isolation: { mode: "apfs" } } }));
+	await Bun.write(
+		path.join(agentDir, "config.yml"),
+		YAML.stringify({ modelProfile: { default: "fast" }, modelRoles: { default: "openai/gpt-4o" } }),
+	);
+	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+	cleanups.push(async () => authStorage.close());
+	const load = vi.spyOn(Settings, "loadForScope");
+	cleanups.push(async () => load.mockRestore());
+	let factory: CreateAgentSessionOptions | undefined;
+	let stub: { calls: { profiles: string[]; setSlashCommands: unknown[]; refresh: unknown[] } } | undefined;
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		authStorage,
+		controlOnly: true,
+		storage: { persist: false },
+		disableExtensionDiscovery: false,
+		contextFiles: [{ path: "caller", content: "caller" }],
+		enableMCP: true,
+		enableMcpAutoload: true,
+		deferModelProfileActivation: false,
+		deferOptionalModelRefresh: false,
+		enableLsp: true,
+		skipPythonPreflight: false,
+		toolNames: ["read"],
+		notificationHostModeSupported: true,
+		sdkHostModeSupported: true,
+		createSession: async options => {
+			factory = options;
+			const created = stubResult({ manager: options.sessionManager!, settings: options.settings });
+			stub = created;
+			return created.result;
+		},
+	});
+	if (!factory || !stub) throw new Error("Missing control-only factory");
+	try {
+		expect(factory).toMatchObject({
+			extensions: [],
+			disableExtensionDiscovery: true,
+			skills: [],
+			rules: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			customTools: [],
+			enableMCP: false,
+			enableMcpAutoload: false,
+			deferModelProfileActivation: true,
+			deferOptionalModelRefresh: true,
+			enableLsp: false,
+			skipPythonPreflight: true,
+			toolNames: [],
+			notificationHostModeSupported: false,
+			sdkHostModeSupported: false,
+			embeddedModelSelectors: [],
+		});
+		expect(factory.settings?.get("task.isolation.mode")).toBe("none");
+		expect(load).toHaveBeenCalledWith(expect.objectContaining({ projectSettings: false }));
+		expect(embedded.modelProfileWarning).toBeUndefined();
+		expect(embedded.applyPublishedForkProfile).toBeUndefined();
+		expect(stub.calls.profiles).toEqual([]);
+		expect(stub.calls.setSlashCommands).toEqual([]);
+		await expect(embedded.refreshCommands()).rejects.toThrow(
+			"Command discovery is unavailable for control-only sessions",
+		);
+		await embedded.refreshModels("online");
+		expect(stub.calls.refresh).toEqual([["online", undefined]]);
+		await expect(embedded.branch("entry-1")).rejects.toMatchObject({ code: "resource_gone" });
+		await expect(embedded.revise({ entryId: "entry-1", action: "edit", body: "hello" })).rejects.toMatchObject({
+			code: "resource_gone",
+		});
+	} finally {
+		await embedded.releaseResources();
+	}
+});
+
+test("branch renews revision authority on commit and preserves it on cancellation", async () => {
+	const { agentDir, cwd } = await workspace();
+	const lifecycle: StubLifecycle = { generation: 0, transitioning: false, disposed: false };
+	let identity = 0;
+	let managerSessionId = "session-id";
+	const { manager } = stubManager({ cwd, identityGeneration: () => identity, sessionId: () => managerSessionId });
+	let cancelled = true;
+	let adopt = false;
+	const stub = stubResult({
+		manager,
+		lifecycle,
+		branch: async () => {
+			if (cancelled) {
+				cancelled = false;
+				return { selectedText: "cancelled", cancelled: true };
+			}
+			identity++;
+			lifecycle.generation++;
+			managerSessionId = "session-2";
+			stub.session.sessionId = managerSessionId;
+			if (adopt) {
+				stub.session.agent = { hasQueuedMessages: () => false };
+				return { selectedText: "adopted", cancelled: false };
+			}
+			return { selectedText: "selected", cancelled: false };
+		},
+	});
+	const embedded = await openStub({ cwd, agentDir }, manager, stub);
+	const base = { entryId: "entry-1", action: "edit" as const, body: "hello" };
+	try {
+		for (const sessionId of ["session-id", undefined]) {
+			const externalInput = { ...base, sessionId };
+			await expect(embedded.revise(externalInput)).rejects.toMatchObject({ code: "invalid_input" });
+		}
+		expect(await embedded.branch("entry-1")).toEqual({ selectedText: "cancelled", cancelled: true });
+		stub.session.agent.hasQueuedMessages = () => true;
+		await expect(embedded.revise(base)).rejects.toMatchObject({ code: "busy" });
+		stub.session.agent.hasQueuedMessages = () => false;
+		expect(await embedded.branch("entry-2")).toEqual({ selectedText: "selected", cancelled: false });
+		stub.session.agent.hasQueuedMessages = () => true;
+		await expect(embedded.revise(base)).rejects.toMatchObject({ code: "busy" });
+		adopt = true;
+		await expect(embedded.branch("entry-3")).rejects.toMatchObject({ code: "resource_gone" });
+		await expect(embedded.revise(base)).rejects.toMatchObject({ code: "resource_gone" });
+		expect(stub.calls.branches).toEqual(["entry-1", "entry-2", "entry-3"]);
+	} finally {
+		await embedded.releaseResources();
+	}
+});
+
+test("branch-pending sessions defer the default profile until the published branch applies it", async () => {
+	const { agentDir, cwd } = await workspace();
+	await Bun.write(path.join(agentDir, "config.yml"), YAML.stringify({ modelProfile: { default: "fast" } }));
+	const lifecycle: StubLifecycle = { generation: 0, transitioning: false, disposed: false };
+	let identity = 0;
+	let managerSessionId = "session-id";
+	const { manager } = stubManager({ cwd, identityGeneration: () => identity, sessionId: () => managerSessionId });
+	const stub = stubResult({
+		manager,
+		lifecycle,
+		profiles: new Map([["fast", {}]]),
+		branch: async () => {
+			identity++;
+			lifecycle.generation++;
+			managerSessionId = "session-2";
+			stub.session.sessionId = "session-2";
+			return { selectedText: "selected", cancelled: false };
+		},
+	});
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		storage: { manager },
+		slashCommands: [],
+		branchPending: true,
+		createSession: async options => {
+			stub.session.settings = options.settings;
+			return stub.result;
+		},
+	});
+	const base = { entryId: "entry-1", action: "edit" as const, body: "hello" };
+	try {
+		expect(embedded.applyPublishedForkProfile).toBeDefined();
+		expect(embedded.modelProfileWarning).toBeUndefined();
+		expect(stub.calls.profiles).toEqual([]);
+		expect(await embedded.branch("entry-1")).toEqual({ selectedText: "selected", cancelled: false });
+		expect(await embedded.applyPublishedForkProfile!()).toBeUndefined();
+		expect(stub.calls.profiles).toEqual(["fast"]);
+		expect(await embedded.applyPublishedForkProfile!()).toBeUndefined();
+		expect(stub.calls.profiles).toEqual(["fast"]);
+		identity++;
+		await expect(embedded.applyPublishedForkProfile!()).rejects.toMatchObject({ code: "resource_gone" });
+		await expect(embedded.branch("entry-2")).rejects.toMatchObject({ code: "resource_gone" });
+		await expect(embedded.revise(base)).rejects.toMatchObject({ code: "resource_gone" });
+	} finally {
+		await embedded.releaseResources();
+	}
+});
+
+test.each(["cancelled", "failed"])("a %s branch cannot consume the unpublished profile", async mode => {
+	const { agentDir, cwd } = await workspace();
+	await Bun.write(path.join(agentDir, "config.yml"), YAML.stringify({ modelProfile: { default: "fast" } }));
+	const { manager } = stubManager({ cwd });
+	const stub = stubResult({
+		manager,
+		profiles: new Map([["fast", {}]]),
+		branch: async () => {
+			if (mode === "failed") throw new Error("branch refused");
+			return { selectedText: "", cancelled: true };
+		},
+	});
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		storage: { manager },
+		branchPending: true,
+		slashCommands: [],
+		createSession: async options => {
+			stub.session.settings = options.settings;
+			return stub.result;
+		},
+	});
+	try {
+		if (mode === "failed") await expect(embedded.branch("entry")).rejects.toThrow("branch refused");
+		else expect((await embedded.branch("entry")).cancelled).toBe(true);
+		expect(await embedded.applyPublishedForkProfile!()).toBeUndefined();
+		expect(stub.calls.profiles).toEqual([]);
+	} finally {
+		await embedded.releaseResources();
+	}
+});
+
+test("branch-pending omits activation when a startup model owns the profile and reports an unavailable profile", async () => {
+	const { agentDir, cwd } = await workspace();
+	await Bun.write(path.join(agentDir, "config.yml"), YAML.stringify({ modelProfile: { default: "fast" } }));
+	const { manager } = stubManager({ cwd });
+	let stub: { calls: { profiles: string[] } } | undefined;
+	const open = (profiles: ReadonlyMap<string, unknown>, extra: Partial<EmbeddedAgentSessionOptions> = {}) =>
+		createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			storage: { manager },
+			slashCommands: [],
+			branchPending: true,
+			...extra,
+			createSession: async options => {
+				const created = stubResult({ manager, profiles, settings: options.settings });
+				stub = created;
+				return created.result;
+			},
+		});
+	const owned = await open(new Map([["fast", {}]]), { modelPattern: "openai/gpt-4o" });
+	expect(owned.applyPublishedForkProfile).toBeUndefined();
+	expect(stub?.calls.profiles).toEqual([]);
+	await owned.releaseResources();
+	const missing = await open(new Map());
+	expect(missing.applyPublishedForkProfile).toBeDefined();
+	expect(await missing.applyPublishedForkProfile!()).toContain("Could not apply the default model profile (fast)");
+	expect(stub?.calls.profiles).toEqual([]);
+	await missing.releaseResources();
 });

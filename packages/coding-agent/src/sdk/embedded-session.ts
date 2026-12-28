@@ -119,6 +119,8 @@ export async function createEmbeddedAgentSession(
 		// failure still closes the transferred writer.
 		const suppliedManager = "manager" in storage ? storage.manager : undefined;
 		if (suppliedManager) preflightManager = suppliedManager;
+		if (controlOnly && (!("persist" in storage) || storage.persist !== false || suppliedManager || branchPending))
+			throw new Error("Control-only sessions require in-memory storage and cannot stage a branch");
 		// A confined root or transcript is model-writable, so its settings layer must not configure
 		// the host (task-isolation guidance, plugins, MCP); match createAgentSession's
 		// supplied-manager safeguard. File-backed confinement is persisted in the transcript header,
@@ -163,7 +165,7 @@ export async function createEmbeddedAgentSession(
 		preflightSettings = await Settings.loadForScope({
 			cwd: sessionOptions.cwd,
 			agentDir: sessionOptions.agentDir,
-			...(confinedTranscript ? { projectSettings: false } : {}),
+			...(confinedTranscript || controlOnly ? { projectSettings: false } : {}),
 		});
 		// A manager this factory builds claims its session under the embedding's `owner` surface and
 		// scoped settings mode, as one `createAgentSession` builds does; a held session throws
@@ -323,23 +325,34 @@ export async function createEmbeddedAgentSession(
 			await registry.refreshStatic();
 			const profile = registry.getModelProfiles().get(settings.get("modelProfile.default") ?? "");
 			// Online discovery belongs to the factory after it has replayed the session's pins.
-			embeddedModelSelectors = [
-				...Object.values(profile?.modelMapping ?? {}),
-				...Object.values(settings.get("modelRoles") ?? {}),
-				...Object.values(settings.get("task.agentModelOverrides") ?? {}),
-			].flatMap(normalizeModelSelectorValue);
+			embeddedModelSelectors = controlOnly
+				? []
+				: [
+						...Object.values(profile?.modelMapping ?? {}),
+						...Object.values(settings.get("modelRoles") ?? {}),
+						...Object.values(settings.get("task.agentModelOverrides") ?? {}),
+					].flatMap(normalizeModelSelectorValue);
 		}
 		const factoryOptions: CreateAgentSessionOptions = {
 			...sessionOptions,
 			...(controlOnly
 				? {
+						// Reuse the native no-discovery path: it also excludes plugin declarations,
+						// workspace scans, explicit extension paths and inherited MCP managers.
+						trustedPromptOnly: true,
+						systemPrompt: [],
+						skipIgnoreFiles: true,
+						workspaceTree: undefined,
 						extensions: [],
 						disableExtensionDiscovery: true,
+						disableBundledExtensions: true,
 						skills: [],
 						rules: [],
 						contextFiles: [],
 						promptTemplates: [],
 						slashCommands: [],
+						customTools: [],
+						enableMCP: false,
 						enableMcpAutoload: false,
 						deferModelProfileActivation: true,
 						deferOptionalModelRefresh: true,
@@ -440,11 +453,16 @@ export async function createEmbeddedAgentSession(
 				const generation = session.sessionLifecycle.generation;
 				const sessionId = session.sessionId;
 				const agent = session.agent;
+				// A copy may be published unchanged. Once branching starts, only a successful
+				// successor may consume its deferred profile, never a cancelled or failed attempt.
+				const deferredProfile = pendingProfile;
+				pendingProfile = false;
 				const result = await session.branch(entryId);
 				const lifecycle = session.sessionLifecycle;
 				// Native branch commits one prepared identity and one lifecycle transition;
 				// reject any intervening adoption instead of trusting its mutable current token.
 				if (
+					teardownStarted ||
 					created.session !== session ||
 					session.sessionManager !== manager ||
 					session.agent !== agent ||
@@ -456,7 +474,10 @@ export async function createEmbeddedAgentSession(
 				)
 					throw new SdkRevisionError("resource_gone");
 				// A failure (including post-commit failure) never reaches this renewal.
-				if (!result.cancelled) revisionIdentity = identity + 1;
+				if (!result.cancelled) {
+					revisionIdentity = identity + 1;
+					pendingProfile = deferredProfile;
+				}
 				return result;
 			},
 			revise(
