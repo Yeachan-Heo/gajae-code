@@ -48,9 +48,11 @@ describe.skipIf(process.platform === "win32")("Herdr native history", () => {
 	});
 
 	afterEach(async () => {
-		const closed = Promise.withResolvers<void>();
-		server.close(() => closed.resolve());
-		await closed.promise;
+		if (server.listening) {
+			const closed = Promise.withResolvers<void>();
+			server.close(() => closed.resolve());
+			await closed.promise;
+		}
 		await fs.rm(directory, { recursive: true, force: true });
 	});
 
@@ -94,6 +96,18 @@ describe.skipIf(process.platform === "win32")("Herdr native history", () => {
 		expect(createHerdrHistoryScroller({ env })).toBeUndefined();
 		expect(await scroll?.(9)).toBe("unsent");
 		expect(await scroll?.(0)).toBe("unsent");
+		expect(requests).toHaveLength(0);
+	});
+
+	it("reports an unsent page when a stale socket refuses the connection", async () => {
+		const stale = path.join(directory, "stale.sock");
+		// Move the socket before close so the server cannot unlink its inode.
+		await fs.rename(socketPath, stale);
+		const closed = Promise.withResolvers<void>();
+		server.close(() => closed.resolve());
+		await closed.promise;
+		const scroll = createHerdrHistoryScroller({ env: { ...env, HERDR_SOCKET_PATH: stale } });
+		expect(await scroll?.(9)).toBe("unsent");
 		expect(requests).toHaveLength(0);
 	});
 

@@ -21,7 +21,11 @@ import {
 	snapshotDirectoryTree,
 } from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
-import { canonicalFileId, MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../sdk/session-readonly/inspection";
+import {
+	canonicalFileId,
+	MANAGED_ARTIFACT_MAX_FILE_BYTES,
+	type ManagedFileSnapshot,
+} from "../sdk/session-readonly/inspection";
 import type { SessionStorageStat } from "../sdk/session-readonly/storage";
 import { findArtifactFilename, observedArtifactId } from "./artifact-filename";
 import {
@@ -32,7 +36,9 @@ import {
 	managedDirectoryRoot,
 	publishManagedFileNoReplace,
 	publishManagedFileNoReplaceSync,
+	removePublishedFileExpected,
 	replaceManagedFileSync,
+	UnreceiptedPublicationError,
 } from "./internal/managed-session-storage";
 import { classifyNativePublishOutcome, mayCleanCurrentStaging } from "./internal/native-publish-outcome";
 import { writeExplicitOwnerOnlyTextSync } from "./session-storage";
@@ -140,6 +146,11 @@ export interface ArtifactPublishOptions {
 	toolType?: string;
 }
 
+interface AttemptPublication {
+	filename: string;
+	identity: ManagedFileSnapshot["identity"];
+}
+
 export interface ArtifactByteRange {
 	start?: number;
 	endExclusive?: number;
@@ -168,7 +179,7 @@ export class ArtifactManager {
 	#activeWrites = 0;
 	#issuedPathRoot?: ManagedDirectoryRoot;
 	readonly #publishingAttempts = new Map<string, ArtifactManager>();
-	readonly #reservations = new WeakMap<ArtifactManager, string[]>();
+	readonly #reservations = new WeakMap<ArtifactManager, AttemptPublication[]>();
 	#stagingParent: ArtifactManager | undefined;
 	#retirement?: Promise<void>;
 	readonly #stagingParentStore: ManagedSessionDescendantStore | undefined;
@@ -333,17 +344,21 @@ export class ArtifactManager {
 		}
 	}
 
-	async #publishBytes(bytes: Uint8Array, filename: string): Promise<void> {
-		if (this.#store) await this.#store.publishNoReplace(filename, bytes);
-		else if (this.#issuedPathRoot) {
-			this.#assertPathRoot();
-			await publishManagedFileNoReplace(
-				path.join(this.#dir, filename),
-				bytes,
-				() => this.#assertPathRoot(),
-				this.#issuedPathRoot,
-			);
-		} else await publishManagedFileNoReplace(path.join(this.#dir, filename), bytes);
+	async #publishBytes(
+		bytes: Uint8Array,
+		filename: string,
+		onPublished?: (identity: ManagedFileSnapshot["identity"]) => void,
+	): Promise<void> {
+		if (this.#store) return this.#store.publishNoReplace(filename, bytes, onPublished);
+		this.#assertPathRoot();
+		await publishManagedFileNoReplace(
+			path.join(this.#dir, filename),
+			bytes,
+			this.#issuedPathRoot ? () => this.#assertPathRoot() : undefined,
+			this.#issuedPathRoot,
+			undefined,
+			onPublished,
+		);
 	}
 
 	#replaceAttemptBytes(filename: string, bytes: Uint8Array): void {
@@ -467,16 +482,20 @@ export class ArtifactManager {
 	 * when the exact named artifact is absent or could not be removed; success does
 	 * not claim that unrelated native cleanup residue was reclaimed.
 	 */
-	async removeNamedBestEffort(filename: string): Promise<boolean> {
+	async removeNamedBestEffort(filename: string, expected?: ManagedFileSnapshot["identity"]): Promise<boolean> {
 		if (this.#retirement) return false;
 		if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) return false;
 		try {
 			using _write = this.#beginWrite();
 			const proof = this.#savedFiles.get(filename);
 			if (this.#store) {
-				const staged = this.#store.readExpected(filename);
+				const staged = expected
+					? { identity: expected, bytes: Buffer.alloc(0) }
+					: this.#store.readExpected(filename);
 				if (!staged) return false;
 				this.#store.removeExpected(filename, staged);
+			} else if (expected) {
+				removePublishedFileExpected(path.join(this.#dir, filename), expected);
 			} else {
 				await fs.unlink(path.join(this.#dir, filename));
 			}
@@ -884,7 +903,9 @@ export class ArtifactManager {
 			},
 		});
 		Object.freeze(frozenMap);
-		const publishedNames: string[] = [];
+		// Only metadata survives publication. Reopening a name at rollback would
+		// instead authorize the object that replaced our publication.
+		const published: AttemptPublication[] = [];
 		try {
 			for (const entry of manifest) {
 				if (entry.id === undefined) continue;
@@ -894,8 +915,16 @@ export class ArtifactManager {
 			}
 			if (hasArtifacts) await beforePublish?.(frozenMap);
 			for (const { source, name } of manifest) {
-				await this.#publishBytes(await staging.#readAttemptFile(source), name);
-				publishedNames.push(name);
+				const count = published.length;
+				await this.#publishBytes(await staging.#readAttemptFile(source), name, identity => {
+					published.push({ filename: name, identity });
+				});
+				if (published.length === count)
+					throw new UnreceiptedPublicationError(
+						name,
+						"committed",
+						new Error("managed_publish_identity_unavailable"),
+					);
 			}
 			try {
 				await staging.#retireAttempt(inventory);
@@ -903,22 +932,30 @@ export class ArtifactManager {
 				const cleanup = classifyAttemptStagingCleanupFailure(error);
 				if (cleanup.kind === "failure") throw cleanup.error;
 			}
-			this.#reservations.set(staging, publishedNames);
+			this.#reservations.set(staging, published);
 			return frozenMap;
 		} catch (error) {
 			// Cleanup is best-effort, but a durable removal failure must never be silent: it leaves a
 			// published artifact behind under an id we are about to retire. Surface it alongside the
 			// original publication error rather than dropping the boolean.
-			const unremoved: string[] = [];
-			for (const filename of publishedNames.reverse())
-				if (!(await this.removeNamedBestEffort(filename))) unremoved.push(filename);
+			const unremoved = await this.#rollbackPublications(published);
 			if (unremoved.length > 0)
 				throw new AggregateError(
 					[error, new Error(`Failed to roll back published artifacts: ${unremoved.join(", ")}`)],
-					"Attempt-staging publication failed and rollback left artifacts behind.",
+					error instanceof UnreceiptedPublicationError
+						? `${error.message}; rollback failed for: ${unremoved.join(", ")}`
+						: "Attempt-staging publication failed and rollback left artifacts behind.",
 				);
 			throw error;
 		}
+	}
+
+	async #rollbackPublications(published: AttemptPublication[]): Promise<string[]> {
+		const unremoved: string[] = [];
+		for (const { filename, identity } of published.reverse()) {
+			if (!(await this.removeNamedBestEffort(filename, identity))) unremoved.push(filename);
+		}
+		return unremoved;
 	}
 
 	async rollbackLastAttemptCommit(staging: ArtifactManager): Promise<void> {
@@ -926,10 +963,9 @@ export class ArtifactManager {
 		const reservation = this.#reservations.get(staging);
 		if (!attemptId || !reservation) return;
 		this.#reservations.delete(staging);
-		const unremoved: string[] = [];
+		let unremoved: string[];
 		try {
-			for (const filename of reservation.reverse())
-				if (!(await this.removeNamedBestEffort(filename))) unremoved.push(filename);
+			unremoved = await this.#rollbackPublications(reservation);
 		} finally {
 			// Rollback releases only the body cleanup list, never the numeric claims.
 			this.#publishingAttempts.delete(attemptId);
