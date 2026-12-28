@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { ModelBindingsApplier } from "../src/config/model-bindings-applier";
+import { restoreConcurrentProfileOverrides } from "../src/config/model-profile-activation";
 import { Settings } from "../src/config/settings";
 
 function createSettings(initial: {
@@ -273,5 +274,56 @@ describe("ModelBindingsApplier", () => {
 		applier.applyTo(settings);
 
 		expect(values.modelRoles.default).toEqual(["config/primary", "config/fallback"]);
+	});
+
+	test("claims a removed configured role so profile rollback cannot restore it", () => {
+		const settings = Settings.isolated({ modelRoles: {}, "task.agentModelOverrides": {} });
+		const applier = new ModelBindingsApplier();
+		applier.setBindings({ modelRoles: { default: "cfg/default", reviewer: "cfg/reviewer" } });
+		applier.applyTo(settings);
+		const previous = settings.getOverride("modelRoles");
+		const previousEntryRevisions = settings.getOverrideEntryRevisions("modelRoles");
+
+		// Profile activation B starts from the applier snapshot and omits reviewer.
+		const publicationB = settings.override("modelRoles", { default: "B/default" }, Symbol("B"), {
+			claimedKeys: ["default"],
+			claimOmissions: true,
+		});
+
+		// A registry refresh drops reviewer while leaving default unchanged.
+		applier.setBindings({ modelRoles: { default: "cfg/default" } });
+		applier.apply();
+		const current = settings.getOverride("modelRoles");
+		const currentEntryRevisions = settings.getOverrideEntryRevisions("modelRoles");
+		const ownership = settings.rollbackOverrideReplacement("modelRoles", publicationB);
+		expect(ownership.removedKeys?.has("reviewer")).toBe(true);
+
+		const restored = restoreConcurrentProfileOverrides(
+			previous,
+			publicationB.value,
+			current,
+			previousEntryRevisions,
+			currentEntryRevisions,
+			publicationB.entryRevisions,
+			ownership,
+		);
+		expect(restored.override).toEqual({ default: "cfg/default" });
+	});
+
+	test("clearing the last configured role preserves the active replacement owner and claims its removal", () => {
+		const settings = Settings.isolated();
+		const profilePublication = settings.override("modelRoles", {}, Symbol("profile"), {
+			claimedKeys: [],
+			claimOmissions: true,
+		});
+		const applier = new ModelBindingsApplier();
+		applier.setBindings({ modelRoles: { default: "cfg/default" } });
+		applier.applyTo(settings);
+		applier.setBindings(undefined);
+		applier.apply();
+		expect(settings.getOverride("modelRoles")).toBeUndefined();
+		const ownership = settings.rollbackOverrideReplacement("modelRoles", profilePublication);
+		expect(ownership.ownsOmissions).toBe(true);
+		expect(ownership.removedKeys?.has("default")).toBe(true);
 	});
 });
