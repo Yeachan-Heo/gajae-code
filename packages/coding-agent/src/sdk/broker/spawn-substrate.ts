@@ -116,6 +116,11 @@ const HEADLESS_CLOSE_POLL_MS = 50;
 const PANE_TMUX_TIMEOUT_MS = 2_000;
 const MAX_PANE_TMUX_VALUES = 64;
 
+export const DARWIN_SPAWN_SUBSTRATE_REQUIREMENT =
+	"Spawned child sessions on macOS require tmux. Install tmux or configure GJC_TMUX_COMMAND.";
+
+export type SpawnSubstrateAvailability = { ok: true } | { ok: false; code: "substrate_unavailable"; message: string };
+
 function messageFor(code: "substrate_unavailable" | "substrate_proof_failed"): string {
 	return code === "substrate_unavailable"
 		? "No safe spawn substrate is available."
@@ -190,10 +195,10 @@ function filterInheritedEnvironment(
 	environment: NodeJS.ProcessEnv | Readonly<Record<string, string>>,
 	platform: NodeJS.Platform,
 ): {
-	environment: NodeJS.ProcessEnv;
+	environment: Record<string, string>;
 	dropped: string[];
 } {
-	const filtered: NodeJS.ProcessEnv = {};
+	const filtered: Record<string, string> = {};
 	const dropped: string[] = [];
 	for (const [name, value] of Object.entries(environment).sort(([left], [right]) =>
 		left < right ? -1 : left > right ? 1 : 0,
@@ -302,6 +307,7 @@ function isHeadlessState(value: unknown): value is HeadlessState {
 }
 
 const PENDING_LAUNCH_FILE = "pending.json";
+const DISPATCH_LAUNCH_FILE = "dispatched.json";
 const LAUNCH_PROOF_FILE = "proof.json";
 
 function launchRecoveryDirectory(stateRoot: string, childSessionId: string): string {
@@ -350,10 +356,33 @@ async function writePendingLaunch(
 	const file = path.join(launchRecoveryDirectory(stateRoot, locator.childSessionId), PENDING_LAUNCH_FILE);
 	await writeDurableExclusiveFile(
 		file,
-		`${JSON.stringify({ version: 1, childSessionId: locator.childSessionId })}\n`,
+		`${JSON.stringify({ version: 2, phase: "pre_dispatch", childSessionId: locator.childSessionId })}\n`,
 		platform,
 	);
 	return file;
+}
+
+async function writeDispatchLaunchMarker(
+	stateRoot: string,
+	locator: SpawnLaunchLocator,
+	platform: NodeJS.Platform,
+): Promise<void> {
+	await writeDurableExclusiveFile(
+		path.join(launchRecoveryDirectory(stateRoot, locator.childSessionId), DISPATCH_LAUNCH_FILE),
+		`${JSON.stringify({ version: 1, childSessionId: locator.childSessionId })}\n`,
+		platform,
+	);
+}
+
+function isPreDispatchLaunchMarker(value: unknown, childSessionId: string): boolean {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const marker = value as Record<string, unknown>;
+	return (
+		Object.keys(marker).every(key => key === "version" || key === "phase" || key === "childSessionId") &&
+		marker.version === 2 &&
+		marker.phase === "pre_dispatch" &&
+		marker.childSessionId === childSessionId
+	);
 }
 
 async function writeLaunchProof(
@@ -394,13 +423,114 @@ async function clearLaunchRecoveryForProof(stateRoot: string | undefined, proof:
 		.catch(() => undefined);
 }
 
-async function readHeadlessState(file: string): Promise<HeadlessState | null> {
+type HeadlessIdentity = {
+	pid: number;
+	processIncarnation: string;
+	providerIdentity: string;
+	childSessionId: string;
+};
+
+const LIFECYCLE_READY_SUFFIX = ".lifecycle.ready.json";
+const LIFECYCLE_COMMITTED_SUFFIX = ".lifecycle.committed";
+const LIFECYCLE_FAILURE_INFIX = ".lifecycle.failure.";
+
+function lifecycleProviderIdentity(pid: number, incarnation: string): string {
+	return `lifecycle:${pid}:${incarnation}`;
+}
+
+function readLifecycleMarkerIdentity(parsed: unknown, file: string): HeadlessIdentity | null {
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+	const record = parsed as Record<string, unknown>;
+	const basename = path.basename(file);
+	let childSessionId: string;
+	let expectedMarker: string | undefined;
+	if (basename.endsWith(LIFECYCLE_READY_SUFFIX)) {
+		childSessionId = basename.slice(0, -LIFECYCLE_READY_SUFFIX.length);
+		if (!childSessionId || Object.keys(record).length !== 3) return null;
+		if (!["pid", "incarnation", "effectMarker"].every(key => Object.hasOwn(record, key))) return null;
+	} else if (basename.endsWith(LIFECYCLE_COMMITTED_SUFFIX)) {
+		childSessionId = basename.slice(0, -LIFECYCLE_COMMITTED_SUFFIX.length);
+		if (!childSessionId || Object.keys(record).length !== 3) return null;
+		if (!["pid", "incarnation", "effectMarkerSha256"].every(key => Object.hasOwn(record, key))) return null;
+		if (typeof record.effectMarkerSha256 !== "string" || !/^[a-f0-9]{64}$/.test(record.effectMarkerSha256))
+			return null;
+	} else {
+		const markerIndex = basename.indexOf(LIFECYCLE_FAILURE_INFIX);
+		if (markerIndex <= 0 || !basename.endsWith(".json")) return null;
+		childSessionId = basename.slice(0, markerIndex);
+		expectedMarker = basename.slice(markerIndex + LIFECYCLE_FAILURE_INFIX.length, -".json".length);
+		if (!childSessionId || !expectedMarker) return null;
+		if (Object.keys(record).length > 32) return null;
+		if (!["pid", "incarnation", "effectMarker"].every(key => Object.hasOwn(record, key))) return null;
+		if (
+			typeof record.phase !== "string" ||
+			typeof record.reason !== "string" ||
+			typeof record.message !== "string" ||
+			!record.rollback ||
+			typeof record.rollback !== "object" ||
+			Array.isArray(record.rollback)
+		)
+			return null;
+		if (record.effectMarker !== expectedMarker) return null;
+	}
+	const pid = record.pid;
+	const incarnation = record.incarnation;
+	if (!isPositiveInteger(pid) || !isNonEmptyString(incarnation) || incarnation.length > 480) return null;
+	const providerIdentity = lifecycleProviderIdentity(pid, incarnation);
+	if (!isNonEmptyString(providerIdentity)) return null;
+	return { pid, processIncarnation: incarnation, providerIdentity, childSessionId };
+}
+
+async function readHeadlessIdentity(file: string): Promise<HeadlessIdentity | null> {
 	try {
 		const parsed: unknown = JSON.parse(await fs.readFile(file, "utf8"));
-		return isHeadlessState(parsed) ? parsed : null;
+		if (isHeadlessState(parsed)) {
+			return {
+				pid: parsed.pid,
+				processIncarnation: parsed.processIncarnation,
+				providerIdentity: parsed.providerIdentity,
+				childSessionId: parsed.childSessionId,
+			};
+		}
+		return readLifecycleMarkerIdentity(parsed, file);
 	} catch {
 		return null;
 	}
+}
+
+async function readLifecycleLaunchProofs(
+	locator: SpawnLaunchLocator,
+): Promise<{ kind: "found"; proofs: SpawnSubstrateProof[] } | { kind: "uncertain" }> {
+	const directory = path.join(path.resolve(locator.cwd), ".gjc", "state", "sdk");
+	let names: string[];
+	try {
+		names = (await fs.readdir(directory)).sort();
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "found", proofs: [] };
+		return { kind: "uncertain" };
+	}
+	const byIdentity = new Map<string, SpawnSubstrateProof>();
+	const failurePrefix = `${locator.childSessionId}${LIFECYCLE_FAILURE_INFIX}`;
+	for (const name of names) {
+		const isLifecycleMarker =
+			name === `${locator.childSessionId}${LIFECYCLE_READY_SUFFIX}` ||
+			name === `${locator.childSessionId}${LIFECYCLE_COMMITTED_SUFFIX}` ||
+			(name.startsWith(failurePrefix) && name.endsWith(".json"));
+		if (!isLifecycleMarker) continue;
+		const stateFile = path.join(directory, name);
+		const identity = await readHeadlessIdentity(stateFile);
+		if (!identity || identity.childSessionId !== locator.childSessionId) return { kind: "uncertain" };
+		if (!byIdentity.has(identity.providerIdentity)) {
+			byIdentity.set(identity.providerIdentity, {
+				substrateKind: "headless",
+				providerIdentity: identity.providerIdentity,
+				pid: identity.pid,
+				processIncarnation: identity.processIncarnation,
+				stateFileProof: { stateFile, childSessionId: locator.childSessionId },
+			});
+		}
+	}
+	return { kind: "found", proofs: [...byIdentity.values()] };
 }
 
 function commandAvailable(command: string): boolean {
@@ -430,6 +560,33 @@ function defaultMultiplexerSelection(platform: NodeJS.Platform, env: NodeJS.Proc
 	}
 }
 
+function spawnSubstrateAvailabilityFor(
+	platform: NodeJS.Platform,
+	selectMultiplexer: () => SpawnMultiplexerSelection,
+	selected?: SpawnMultiplexerSelection,
+): SpawnSubstrateAvailability {
+	if (platform !== "darwin") return { ok: true };
+	let selection = selected;
+	if (selection === undefined) {
+		try {
+			selection = managedLifecycleOwnerPlatform(platform) ? selectMultiplexer() : "none";
+		} catch {
+			selection = "proof_failed";
+		}
+	}
+	return selection === "tmux"
+		? { ok: true }
+		: { ok: false, code: "substrate_unavailable", message: DARWIN_SPAWN_SUBSTRATE_REQUIREMENT };
+}
+
+/** Whether this host can reach a viable managed substrate for spawned children. */
+export function spawnSubstrateAvailability(
+	platform: NodeJS.Platform = process.platform,
+	env: NodeJS.ProcessEnv = brokerEnvironment(),
+): SpawnSubstrateAvailability {
+	return spawnSubstrateAvailabilityFor(platform, () => defaultMultiplexerSelection(platform, env));
+}
+
 function startHeadless(spec: SpawnSubstrateLaunchSpec, env: NodeJS.ProcessEnv): SpawnHeadlessProcess {
 	const child = Bun.spawn({
 		cmd: [...spec.argv],
@@ -454,7 +611,7 @@ function defaultIsProcessGone(pid: number): boolean {
 	}
 }
 
-function signalExactHeadless(
+export function signalExactHeadless(
 	pid: number,
 	expectedIncarnation: string,
 	platform: NodeJS.Platform,
@@ -464,14 +621,33 @@ function signalExactHeadless(
 		const reference = nativeProcessBindings().Process.fromPid(pid);
 		if (!reference || reference.incarnation !== expectedIncarnation) return false;
 		if (platform === "darwin") {
-			const current = nativeProcessBindings().Process.fromPid(pid);
-			if (!current || current.incarnation !== expectedIncarnation) return false;
-			process.kill(pid, signal);
-			return true;
+			// Darwin has no atomic identity-bound signal primitive; fail closed
+			// rather than racing a raw PID signal after the incarnation check.
+			return false;
 		}
 		const rootProcess = reference as typeof reference & { signalRoot(signal: number): boolean };
 		const signalNumber = signal === "SIGTERM" ? os.constants.signals.SIGTERM : os.constants.signals.SIGKILL;
 		return signalNumber !== undefined && rootProcess.signalRoot(signalNumber);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Exact close for a legacy Darwin headless child. Base versions could launch
+ * headless children on Darwin, while this version refuses every fresh Darwin
+ * headless launch, so a verified Darwin headless proof only names upgrade
+ * recovery state. The native process reference pins the kernel start-time
+ * incarnation and re-validates that exact identity inside the addon right
+ * before delivery; never fall back to a raw PID signal here.
+ */
+function signalLegacyDarwinHeadless(pid: number, expectedIncarnation: string, signal: "SIGTERM" | "SIGKILL"): boolean {
+	try {
+		const reference = nativeProcessBindings().Process.fromPid(pid);
+		if (!reference || reference.incarnation !== expectedIncarnation) return false;
+		const signalNumber = signal === "SIGTERM" ? os.constants.signals.SIGTERM : os.constants.signals.SIGKILL;
+		if (signalNumber === undefined) return false;
+		return reference.killTree(signalNumber) > 0;
 	} catch {
 		return false;
 	}
@@ -521,7 +697,7 @@ function managedProofFrom(proof: SpawnSubstrateProof): ManagedTmuxLaunchProof | 
 	};
 }
 
-function headlessProofMatches(proof: SpawnSubstrateProof, state: HeadlessState): boolean {
+function headlessProofMatches(proof: SpawnSubstrateProof, state: HeadlessIdentity): boolean {
 	const stateProof = readStateProof(proof);
 	return (
 		proof.substrateKind === "headless" &&
@@ -586,7 +762,11 @@ export function createSpawnSubstrateProvider(
 	const readIncarnation = dependencies.processIncarnation ?? processIncarnation;
 	const paneTmux = dependencies.paneTmux ?? (pid => readPaneTmux(pid, platform));
 	const launchHeadless = dependencies.startHeadless ?? startHeadless;
-	const signalHeadless = dependencies.signalHeadless ?? signalExactHeadless;
+	const signalHeadless =
+		dependencies.signalHeadless ??
+		((pid, incarnation, signalPlatform, signal) =>
+			signalExactHeadless(pid, incarnation, signalPlatform, signal) ||
+			(signalPlatform === "darwin" && signalLegacyDarwinHeadless(pid, incarnation, signal)));
 	const isGone = dependencies.isProcessGone ?? defaultIsProcessGone;
 	const sleep = dependencies.sleep ?? (milliseconds => Bun.sleep(milliseconds));
 	const now = dependencies.now ?? Date.now;
@@ -616,25 +796,40 @@ export function createSpawnSubstrateProvider(
 		if (launchStateRoot !== undefined) {
 			try {
 				await writeLaunchProof(launchStateRoot, spec, proof, platform);
-				await clearPendingLaunch(
-					path.join(launchRecoveryDirectory(launchStateRoot, spec.childSessionId), PENDING_LAUNCH_FILE),
-				);
+				const recoveryDirectory = launchRecoveryDirectory(launchStateRoot, spec.childSessionId);
+				await clearPendingLaunch(path.join(recoveryDirectory, PENDING_LAUNCH_FILE));
+				await clearPendingLaunch(path.join(recoveryDirectory, DISPATCH_LAUNCH_FILE));
 			} catch {
 				// Keep the pending launch marker so recovery remains conservative.
 			}
 		}
 		return { ok: true as const, proof };
 	};
+	const clearPendingHeadlessLaunch = async (spec: SpawnSubstrateLaunchSpec): Promise<void> => {
+		if (launchStateRoot === undefined) return;
+		const recoveryDirectory = launchRecoveryDirectory(launchStateRoot, spec.childSessionId);
+		await clearPendingLaunch(path.join(recoveryDirectory, PENDING_LAUNCH_FILE));
+		await clearPendingLaunch(path.join(recoveryDirectory, DISPATCH_LAUNCH_FILE));
+		await fs.rmdir(recoveryDirectory).catch(() => undefined);
+	};
 	const launchHeadlessSubstrate = async (spec: SpawnSubstrateLaunchSpec, launchEnv: NodeJS.ProcessEnv) => {
+		// A Darwin headless child has no atomic identity-bound signal, so an unreachable
+		// or termination-resistant child cannot be force-closed. Spawn admission is
+		// gated on a viable managed substrate before reaching this point; keep the
+		// pre-dispatch refusal as a defense in depth.
+		if (platform === "darwin") {
+			await clearPendingHeadlessLaunch(spec);
+			return {
+				ok: false as const,
+				code: "substrate_unavailable" as const,
+				message: messageFor("substrate_unavailable"),
+			};
+		}
 		let child: SpawnHeadlessProcess;
 		try {
 			child = launchHeadless(spec, launchEnv);
 		} catch {
-			if (launchStateRoot !== undefined) {
-				const recoveryDirectory = launchRecoveryDirectory(launchStateRoot, spec.childSessionId);
-				await clearPendingLaunch(path.join(recoveryDirectory, PENDING_LAUNCH_FILE));
-				await fs.rmdir(recoveryDirectory).catch(() => undefined);
-			}
+			await clearPendingHeadlessLaunch(spec);
 			return {
 				ok: false as const,
 				code: "substrate_unavailable" as const,
@@ -682,6 +877,7 @@ export function createSpawnSubstrateProvider(
 	};
 
 	const provider: SpawnSubstrateProvider = {
+		availability: () => spawnSubstrateAvailabilityFor(platform, selectMultiplexer),
 		async launch(spec) {
 			if (!validLaunchSpec(spec, platform))
 				return { ok: false, code: "substrate_proof_failed", message: messageFor("substrate_proof_failed") };
@@ -693,14 +889,24 @@ export function createSpawnSubstrateProvider(
 						names: inherited.dropped,
 					});
 			}
-			const launchEnv: NodeJS.ProcessEnv = { ...inherited.environment, ...(spec.env ?? {}) };
+			const launchEnv: Record<string, string> = { ...inherited.environment, ...(spec.env ?? {}) };
 			const selected = managedLifecycleOwnerPlatform(platform) ? selectMultiplexer() : "none";
 			if (selected === "proof_failed")
 				return { ok: false, code: "substrate_proof_failed", message: messageFor("substrate_proof_failed") };
+			const availability = spawnSubstrateAvailabilityFor(platform, selectMultiplexer, selected);
+			if (!availability.ok) return availability;
 			if (launchStateRoot !== undefined) {
 				try {
 					await writePendingLaunch(launchStateRoot, spec, platform);
 				} catch {
+					return { ok: false, code: "substrate_unavailable", message: messageFor("substrate_unavailable") };
+				}
+			}
+			if (launchStateRoot !== undefined) {
+				try {
+					await writeDispatchLaunchMarker(launchStateRoot, spec, platform);
+				} catch {
+					await clearPendingHeadlessLaunch(spec);
 					return { ok: false, code: "substrate_unavailable", message: messageFor("substrate_unavailable") };
 				}
 			}
@@ -718,7 +924,9 @@ export function createSpawnSubstrateProvider(
 							if (isBoundedString(value) && !value.includes("\0")) multiplexerEnv[name] ??= value;
 						}
 					}
-					managed = launchManaged(spec, multiplexerEnv, platform);
+					// The managed tmux pane starts with `env -i`; its child needs the same
+					// filtered inherited values as a headless launch, with child-specific values winning.
+					managed = launchManaged({ ...spec, env: launchEnv }, multiplexerEnv, platform);
 				} catch (error) {
 					const failure = launchFailureMessage(selected, error);
 					if (!cleanupWasVerifiedAfterManagedLaunchFailure(error))
@@ -789,7 +997,8 @@ export function createSpawnSubstrateProvider(
 		},
 		async recoverLaunch(locator): Promise<SpawnLaunchRecovery> {
 			try {
-				let pending = launchStateRoot === undefined;
+				let pending: "none" | "pre_dispatch" | "possibly_dispatched" =
+					launchStateRoot === undefined ? "possibly_dispatched" : "none";
 				if (launchStateRoot !== undefined) {
 					const recoveryDirectory = launchRecoveryDirectory(launchStateRoot, locator.childSessionId);
 					let names: string[];
@@ -810,7 +1019,28 @@ export function createSpawnSubstrateProvider(
 							return { kind: "uncertain" };
 						return { kind: "found", proof: parsed };
 					}
-					pending = names.includes(PENDING_LAUNCH_FILE);
+					const dispatched = names.includes(DISPATCH_LAUNCH_FILE);
+					if (names.includes(PENDING_LAUNCH_FILE)) {
+						let parsed: unknown;
+						try {
+							parsed = JSON.parse(await fs.readFile(path.join(recoveryDirectory, PENDING_LAUNCH_FILE), "utf8"));
+						} catch {
+							return { kind: "uncertain" };
+						}
+						const preDispatch = isPreDispatchLaunchMarker(parsed, locator.childSessionId);
+						if (
+							!preDispatch &&
+							!(
+								parsed &&
+								typeof parsed === "object" &&
+								!Array.isArray(parsed) &&
+								(parsed as { version?: unknown }).version === 1 &&
+								(parsed as { childSessionId?: unknown }).childSessionId === locator.childSessionId
+							)
+						)
+							return { kind: "uncertain" };
+						pending = dispatched ? "possibly_dispatched" : preDispatch ? "pre_dispatch" : "possibly_dispatched";
+					} else if (dispatched) pending = "possibly_dispatched";
 				}
 				const proofs: SpawnSubstrateProof[] = [];
 				const headlessDirectory = headlessStateDirectory(locator);
@@ -824,7 +1054,7 @@ export function createSpawnSubstrateProvider(
 				for (const name of headlessNames) {
 					if (!name.endsWith(".json")) continue;
 					const stateFile = path.join(headlessDirectory, name);
-					const state = await readHeadlessState(stateFile);
+					const state = await readHeadlessIdentity(stateFile);
 					if (!state || state.childSessionId !== locator.childSessionId) return { kind: "uncertain" };
 					proofs.push({
 						substrateKind: "headless",
@@ -834,7 +1064,7 @@ export function createSpawnSubstrateProvider(
 						stateFileProof: { stateFile, childSessionId: state.childSessionId },
 					});
 				}
-				if (pending && proofs.length === 0) {
+				if (pending === "possibly_dispatched" && proofs.length === 0) {
 					try {
 						const managed = findManagedGjcTmuxLaunchProofBySessionId(locator.childSessionId, env);
 						if (managed === "ambiguous") return { kind: "uncertain" };
@@ -853,10 +1083,15 @@ export function createSpawnSubstrateProvider(
 					} catch {
 						return { kind: "uncertain" };
 					}
+					if (proofs.length === 0) {
+						const lifecycle = await readLifecycleLaunchProofs(locator);
+						if (lifecycle.kind === "uncertain") return { kind: "uncertain" };
+						proofs.push(...lifecycle.proofs);
+					}
 				}
 				if (proofs.length > 1) return { kind: "uncertain" };
 				if (proofs.length === 1) return { kind: "found", proof: proofs[0]! };
-				return pending ? { kind: "uncertain" } : { kind: "absent" };
+				return pending === "possibly_dispatched" ? { kind: "uncertain" } : { kind: "absent" };
 			} catch {
 				return { kind: "uncertain" };
 			}
@@ -873,7 +1108,7 @@ export function createSpawnSubstrateProvider(
 			if (proof.substrateKind !== "headless") return "mismatch";
 			const stateProof = readStateProof(proof);
 			if (!stateProof) return "mismatch";
-			const state = await readHeadlessState(stateProof.stateFile);
+			const state = await readHeadlessIdentity(stateProof.stateFile);
 			if (!state || !headlessProofMatches(proof, state)) return "mismatch";
 			const incarnation = proof.pid === undefined ? undefined : readIncarnation(proof.pid);
 			if (!incarnation) return proof.pid !== undefined && isGone(proof.pid) ? "gone" : "mismatch";
