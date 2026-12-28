@@ -35086,6 +35086,7 @@ export class AgentSession {
 		retryAfterMs: number | undefined,
 		failedRowIds: Set<number>,
 		signal: AbortSignal,
+		confirmedWideBlockedRowIds?: Set<string>,
 	): Promise<
 		| { apiKey: string; credentialRowId: number; credentialSnapshot?: Required<ProviderSendCredentialSnapshot> }
 		| undefined
@@ -35118,6 +35119,9 @@ export class AgentSession {
 				rowId: failedRowId,
 				modelId: candidate.id,
 			});
+			if (authStorage.hasWideUsageLimitBackoff(candidate.provider, failedRowId)) {
+				confirmedWideBlockedRowIds?.add(`${candidate.provider}:${failedRowId}`);
+			}
 		}
 		const inventory = authStorage.listCredentialInventory(candidate.provider);
 		// A row's backoff can expire while compaction is in flight and move the
@@ -35162,6 +35166,9 @@ export class AgentSession {
 					rowId: peer.id,
 					modelId: candidate.id,
 				});
+				if (authStorage.hasWideUsageLimitBackoff(candidate.provider, peer.id)) {
+					confirmedWideBlockedRowIds?.add(`${candidate.provider}:${peer.id}`);
+				}
 				continue;
 			}
 			if (authStorage.isCredentialAvailable(candidate.provider, peer.id, candidate.id)) {
@@ -36558,6 +36565,7 @@ export class AgentSession {
 										retryAfterMs,
 										usageLimitedRowIds,
 										autoCompactionSignal,
+										confirmedWideBlockedRowIds,
 									);
 									const authError = this.#buildCompactionBackoffError(candidate, credentialRowId, message, [
 										...candidateFailures.flatMap(failure => failure.credentials ?? []),
@@ -36596,6 +36604,7 @@ export class AgentSession {
 									retryAfterMs,
 									usageLimitedRowIds,
 									autoCompactionSignal,
+									confirmedWideBlockedRowIds,
 								);
 								if (rotatedCredential !== undefined && !usageLimitedApiKeys.has(rotatedCredential.apiKey)) {
 									apiKey = rotatedCredential.apiKey;

@@ -23,6 +23,7 @@ describe("auto-compaction with credential backoff", () => {
 	let authStorage: AuthStorage;
 	let session: AgentSession | undefined;
 	let usageReportMode: "ok" | "exhausted" | "disabled" | "reset-only" = "ok";
+	let rankingStrategyEnabled = false;
 	const savedEnv: Record<string, string | undefined> = {};
 
 	function oauthCredential(accountId: string) {
@@ -58,6 +59,7 @@ describe("auto-compaction with credential backoff", () => {
 		delete process.env.OPENAI_BASE_URL;
 		delete process.env.OPENAI_API_KEY;
 		usageReportMode = "ok";
+		rankingStrategyEnabled = false;
 		vi.spyOn(oauth, "refreshOAuthToken").mockImplementation(async (_provider, credential) => credential);
 		vi.spyOn(oauth, "getOAuthApiKey").mockImplementation(async (_provider, credentials) => {
 			const credential = credentials[PROVIDER] as OAuthCredentials | undefined;
@@ -115,7 +117,13 @@ describe("auto-compaction with credential backoff", () => {
 		};
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"), {
 			usageProviderResolver: provider => (provider === PROVIDER ? usageProvider : undefined),
-			rankingStrategyResolver: () => undefined,
+			rankingStrategyResolver: provider =>
+				provider === PROVIDER && rankingStrategyEnabled
+					? {
+							findWindowLimits: () => ({}),
+							windowDefaults: { primaryMs: 5 * 60 * 60 * 1000, secondaryMs: 7 * 24 * 60 * 60 * 1000 },
+						}
+					: undefined,
 		});
 		await authStorage.set(PROVIDER, [oauthCredential("account-1")]);
 	});
@@ -370,6 +378,23 @@ describe("auto-compaction with credential backoff", () => {
 
 		await session.runIdleCompaction();
 
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		const message = ends[0]?.errorMessage ?? "";
+		expect(message).toContain("Auto-compaction paused");
+		expect(message).toContain("2 compaction candidates failed");
+	});
+
+	it("does not reopen an account for a later candidate after the first candidate's failure records a wide block", async () => {
+		const rowId = await markSoleAccountBlocked();
+		usageReportMode = "exhausted";
+		rankingStrategyEnabled = true;
+		session = createSession({ modelRoleDefault: `${PROVIDER}/gpt-5.4` });
+		const ends = collectCompactionEnds(session);
+		const compactSpy = vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error(USAGE_LIMIT));
+
+		await session.runIdleCompaction();
+
+		expect(authStorage.hasWideUsageLimitBackoff(PROVIDER, rowId)).toBe(true);
 		expect(compactSpy).toHaveBeenCalledTimes(1);
 		const message = ends[0]?.errorMessage ?? "";
 		expect(message).toContain("Auto-compaction paused");
