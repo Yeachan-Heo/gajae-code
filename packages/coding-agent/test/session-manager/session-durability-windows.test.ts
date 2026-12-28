@@ -2423,7 +2423,6 @@ describe("managed session Windows durability", () => {
 		temporaryDirectories.push(root);
 		const cwd = path.join(root, "workspace");
 		const agentDir = path.join(root, "agent");
-		const sessionsRoot = path.join(agentDir, "sessions");
 		await fs.mkdir(cwd, { recursive: true });
 		await fs.mkdir(agentDir, { recursive: true });
 		const volume = "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}";
@@ -2434,9 +2433,7 @@ describe("managed session Windows durability", () => {
 		const descriptors = new Map<number, string>();
 		const underShiftedPath = (target: unknown): boolean => {
 			const candidate = path.resolve(String(target));
-			return (
-				candidate === path.resolve(sessionsRoot) || candidate.startsWith(`${path.resolve(sessionsRoot)}${path.sep}`)
-			);
+			return candidate === path.resolve(agentDir) || candidate.startsWith(`${path.resolve(agentDir)}${path.sep}`);
 		};
 		const shifted = (stat: syncFs.BigIntStats): syncFs.BigIntStats =>
 			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: stat.dev + 1n });
@@ -2518,6 +2515,11 @@ describe("managed session Windows durability", () => {
 			expect(bytes).toContain("after-rebind");
 			const expected = manager.captureState().managedPersistExpectedIdentity;
 			expect(expected?.dev).toBe(before.dev + 1n);
+			// The manager's frozen managed destination security context still carries
+			// the pre-renumber root identity when the fork's staged writer opens.
+			const forked = await manager.fork();
+			if (!forked) throw new Error("Missing fork transcript");
+			expect(await Bun.file(forked.newSessionFile).text()).toContain("after-rebind");
 		} finally {
 			shift = false;
 			await manager?.close().catch(() => {});
@@ -2561,7 +2563,7 @@ describe("managed session Windows durability", () => {
 		try {
 			expect(
 				() => new ManagedSessionDescendantStore(root, sessionsRoot, undefined, undefined, parent, expected),
-			).toThrow("Managed subtree authority changed during establishment");
+			).toThrow("Managed directory identity changed during capture");
 		} finally {
 			verify.mockRestore();
 			Object.defineProperty(process, "platform", platform!);

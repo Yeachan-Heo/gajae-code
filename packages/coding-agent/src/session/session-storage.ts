@@ -18,6 +18,7 @@ function nativeSessionStorage(): typeof import("@gajae-code/natives") {
 import { getTrustedHomeDir, isEnoent, pathIsWithin, toError } from "@gajae-code/utils";
 import {
 	canonicalDeviceId,
+	canonicalFileId,
 	identity,
 	type ManagedFileSnapshot,
 	sameIdentity,
@@ -34,11 +35,11 @@ import {
 } from "../sdk/session-readonly/storage";
 import type { ManagedGcProtocolScopeInspector } from "./internal/managed-session-scope";
 import {
-	assertManagedDirectoryRoot,
 	ensureManagedDirectory,
 	type ManagedDirectoryRoot,
 	type ManagedSessionSecurityPolicy,
 	renameFlagsUnsupported,
+	revalidateManagedDirectoryRoot,
 	shouldFsyncManagedDirectory,
 } from "./internal/managed-session-storage";
 import {
@@ -61,6 +62,7 @@ import {
 	normalizeRetainedTreeSnapshot,
 	parseTaskArtifactOwnerDeletionEvidence,
 	parseTaskArtifactOwnerRetirementOutcome,
+	sameArtifactTreeSnapshot,
 	sameTaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerLocator,
@@ -1471,18 +1473,14 @@ function transcriptDeletionTerminal(result: NativeExactUnlinkResult): boolean {
 }
 
 function isValidManagedSecurityContext(value: SessionStorageSecurityContext): value is ManagedSessionSecurityContext {
-	if (
-		value?.kind !== "managed" ||
-		!Object.isFrozen(value) ||
-		!managedSecurityContexts.has(value) ||
-		!pathIsWithin(value.agentDir, value.sessionsRoot) ||
-		!pathIsWithin(value.sessionsRoot, value.sessionDir)
-	) {
-		return false;
-	}
-	assertManagedDirectoryRoot(value.rootAuthority);
-	if (!pathIsWithin(value.rootAuthority.canonicalPath, value.agentDir)) return false;
-	return true;
+	return (
+		value?.kind === "managed" &&
+		Object.isFrozen(value) &&
+		managedSecurityContexts.has(value) &&
+		pathIsWithin(value.agentDir, value.sessionsRoot) &&
+		pathIsWithin(value.sessionsRoot, value.sessionDir) &&
+		pathIsWithin(value.rootAuthority.canonicalPath, value.agentDir)
+	);
 }
 
 function secureOwnerOnlyFileDescriptor(
@@ -1494,12 +1492,15 @@ function secureOwnerOnlyFileDescriptor(
 	if (securityContext && !isValidManagedSecurityContext(securityContext))
 		throw new Error("Invalid managed session security context");
 	if (securityContext) {
-		const root = fs.lstatSync(securityContext.rootAuthority.canonicalPath, { bigint: true });
+		const rootAuthority = revalidateManagedDirectoryRoot(securityContext.rootAuthority);
+		if (!pathIsWithin(rootAuthority.canonicalPath, securityContext.agentDir))
+			throw new Error("Invalid managed session security context");
+		const root = fs.lstatSync(rootAuthority.canonicalPath, { bigint: true });
 		if (
 			!root.isDirectory() ||
 			root.isSymbolicLink() ||
-			root.dev !== securityContext.rootAuthority.dev ||
-			root.ino !== securityContext.rootAuthority.ino
+			canonicalDeviceId(root.dev) !== rootAuthority.dev ||
+			canonicalFileId(root.ino) !== rootAuthority.ino
 		)
 			throw new Error("Managed writer root authority changed");
 		if (securityContext.retainedAuthority) {
@@ -4653,7 +4654,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				throw new SessionDeleteVerificationError("artifacts", "Artifact directory changed before deletion");
 			}
 			const observedArtifactsTree = snapshotDirectoryTree(artifactsDir);
-			if (expectedArtifactsTree && JSON.stringify(observedArtifactsTree) !== JSON.stringify(expectedArtifactsTree))
+			if (expectedArtifactsTree && !sameArtifactTreeSnapshot(observedArtifactsTree, expectedArtifactsTree))
 				throw new SessionDeleteVerificationError("artifacts", "Artifact tree changed before root detach");
 			const artifactsTree = expectedArtifactsTree ?? observedArtifactsTree;
 			const detach = nativeExactUnlink(artifactsDir, {

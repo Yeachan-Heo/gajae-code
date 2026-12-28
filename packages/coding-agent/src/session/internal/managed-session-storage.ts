@@ -1467,7 +1467,12 @@ export function managedDirectoryRoot(configuredRoot: string): ManagedDirectoryRo
 	const canonicalPath = fs.realpathSync.native(configuredRoot);
 	const stat = fs.lstatSync(canonicalPath, { bigint: true });
 	if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Unsafe managed root: ${configuredRoot}`);
-	const identity = captureManagedDirectoryIdentity(canonicalPath, stat);
+	const identity = captureManagedDirectoryIdentity(
+		canonicalPath,
+		stat,
+		managedStoragePlatform(),
+		managedStorageIdentityResolver(),
+	);
 	return Object.freeze({
 		canonicalPath,
 		dev: identity.dev,
@@ -1552,7 +1557,13 @@ function ensureDirectoryComponent(pathname: string): boolean {
 
 export function revalidateManagedDirectoryRoot(root: ManagedDirectoryRoot): ManagedDirectoryRoot {
 	const named = fs.lstatSync(root.canonicalPath, { bigint: true });
-	const validation = validateManagedDirectoryIdentity(root.canonicalPath, named, root);
+	const validation = validateManagedDirectoryIdentity(
+		root.canonicalPath,
+		named,
+		root,
+		managedStoragePlatform(),
+		managedStorageIdentityResolver(),
+	);
 	if (validation.match === "same") return root;
 	if (validation.match === "volume_renumbered") {
 		return Object.freeze({

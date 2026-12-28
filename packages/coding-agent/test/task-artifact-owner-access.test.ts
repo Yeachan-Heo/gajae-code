@@ -757,13 +757,16 @@ describe("task artifact owner read-only access", () => {
 			),
 		);
 		TaskArtifactOwnerAccessTestHooks.platform = "win32";
-		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = () => ({
-			ok: true,
-			platform: "win32",
-			canonicalPath: "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\owner",
-			dev: fixture.locator.directoryDev,
-			ino: fixture.locator.directoryIno,
-		});
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = fs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\owner",
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
 		const rootStore = newSessionRootStore(fixture.context);
 		let first: ManagedSessionDescendantStore | undefined;
 		let second: ManagedSessionDescendantStore | undefined;
@@ -808,13 +811,16 @@ describe("task artifact owner read-only access", () => {
 			),
 		);
 		TaskArtifactOwnerAccessTestHooks.platform = "win32";
-		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = () => ({
-			ok: true,
-			platform: "win32",
-			canonicalPath: "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\owner",
-			dev: fixture.locator.directoryDev,
-			ino: fixture.locator.directoryIno,
-		});
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = fs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\owner",
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
 		const rootStore = newSessionRootStore(fixture.context);
 		let ownerStore: ManagedSessionDescendantStore | undefined;
 		try {
@@ -848,13 +854,16 @@ describe("task artifact owner read-only access", () => {
 		);
 		const manifestBefore = await Bun.file(path.join(fixture.ownerPath, OWNER_MANIFEST)).bytes();
 		TaskArtifactOwnerAccessTestHooks.platform = "win32";
-		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = () => ({
-			ok: true,
-			platform: "win32",
-			canonicalPath: "\\\\?\\Volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}\\owner",
-			dev: fixture.locator.directoryDev,
-			ino: fixture.locator.directoryIno,
-		});
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = fs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: "\\\\?\\Volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}\\owner",
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
 		const rootStore = newSessionRootStore(fixture.context);
 		try {
 			expect(() => openOwnerStoreWithLocator(fixture.context, rootStore, staleLocator, fixture.sessionId)).toThrow(
@@ -876,13 +885,16 @@ describe("task artifact owner read-only access", () => {
 		};
 		const manifestBefore = await Bun.file(path.join(fixture.ownerPath, OWNER_MANIFEST)).bytes();
 		TaskArtifactOwnerAccessTestHooks.platform = "win32";
-		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = () => ({
-			ok: true,
-			platform: "win32",
-			canonicalPath: "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\owner",
-			dev: fixture.locator.directoryDev,
-			ino: fixture.locator.directoryIno,
-		});
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = fs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\owner",
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
 		const rootStore = newSessionRootStore(fixture.context);
 		try {
 			expect(() => openOwnerStoreWithLocator(fixture.context, rootStore, staleLocator, fixture.sessionId)).toThrow(

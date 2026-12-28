@@ -333,6 +333,32 @@ export function retainedTreeDoesNotExpandAuthority(
 	return normalizeRetainedTreeSnapshot(expected, retained) !== undefined;
 }
 
+export function sameArtifactTreeSnapshot(
+	left: NativeDirectoryTreeSnapshot,
+	right: NativeDirectoryTreeSnapshot,
+): boolean {
+	if (left.rootDev !== right.rootDev || left.rootIno !== right.rootIno) return false;
+	if (left.entries.length !== right.entries.length) return false;
+	for (let index = 0; index < left.entries.length; index++) {
+		const leftEntry = left.entries[index]!;
+		const rightEntry = right.entries[index]!;
+		if (
+			leftEntry.quarantineDev !== undefined &&
+			rightEntry.quarantineDev !== undefined &&
+			leftEntry.quarantineDev !== rightEntry.quarantineDev
+		)
+			return false;
+		if (!util.isDeepStrictEqual(stripQuarantineDev(leftEntry), stripQuarantineDev(rightEntry))) return false;
+	}
+	return true;
+}
+
+function stripQuarantineDev(entry: NativeDirectoryTreeEntry): NativeDirectoryTreeEntry {
+	if (entry.quarantineDev === undefined) return entry;
+	const { quarantineDev: _quarantineDev, ...rest } = entry;
+	return rest;
+}
+
 export function sameTreeContents(left: NativeDirectoryTreeSnapshot, right: NativeDirectoryTreeSnapshot): boolean {
 	const project = (snapshot: NativeDirectoryTreeSnapshot) =>
 		snapshot.entries.map(entry =>

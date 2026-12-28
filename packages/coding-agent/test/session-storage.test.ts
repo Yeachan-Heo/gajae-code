@@ -15,6 +15,7 @@ import {
 	type ManagedFileIdentity,
 	validateNativeSecurityResult,
 } from "../src/sdk/session-readonly/inspection";
+import { ManagedSessionScopeTestHooks } from "../src/sdk/session-readonly/scope";
 import {
 	ensureManagedDirectory,
 	ManagedAppendIdentityMismatchError,
@@ -4440,6 +4441,55 @@ describe("FileSessionStorageWriter path security", () => {
 		await fsp.rm(tempDir, { recursive: true, force: true });
 	});
 
+	it("accepts a verified Windows serial renumbering for a frozen managed writer security context", () => {
+		const volume = "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}";
+		const agentDir = path.dirname(tempDir);
+		let shift = false;
+		const rawLstat = fs.lstatSync.bind(fs);
+		const lstat = vi.spyOn(fs, "lstatSync").mockImplementation(((
+			target: fs.PathLike,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawLstat(target, options) as fs.BigIntStats;
+			if (!shift || typeof stat.dev !== "bigint" || path.resolve(String(target)) !== path.resolve(agentDir))
+				return stat;
+			return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
+				dev: stat.dev + 1n,
+			}) as fs.BigIntStats;
+		}) as typeof fs.lstatSync);
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = fs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: `${volume}\\sessions`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		try {
+			const securityContext = createManagedSessionSecurityContext({
+				agentDir,
+				sessionsRoot: tempDir,
+				sessionDir: tempDir,
+				rootAuthority: managedDirectoryRoot(agentDir),
+			});
+			shift = true;
+			const destination = path.join(tempDir, "serially-renumbered.jsonl");
+			const writer = storage.openStagedWriter(destination, { securityContext });
+			writer.writeLine(Buffer.from('{"type":"session"}\n', "utf8"));
+			writer.fsync();
+			writer.closeSync();
+			writer.publishNoReplace();
+			expect(fs.existsSync(destination)).toBe(true);
+		} finally {
+			ManagedSessionScopeTestHooks.platform = undefined;
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
+			lstat.mockRestore();
+		}
+	});
+
 	it("applies owner-only security to every independently-created writer file", async () => {
 		const first = path.join(tempDir, "first.jsonl");
 		const second = path.join(tempDir, "second.jsonl");
@@ -5644,6 +5694,42 @@ describe("FileSessionStorage.deleteSessionVerified artifact-first", () => {
 		} finally {
 			if (platform) Object.defineProperty(process, "platform", platform);
 		}
+	});
+
+	it("accepts additive quarantine provenance before artifact-root detach", async () => {
+		const transcriptPath = await createTranscript("additive-quarantine-artifacts");
+		const artifactsDir = transcriptPath.slice(0, -6);
+		await fsp.mkdir(artifactsDir, { recursive: true });
+		await Bun.write(path.join(artifactsDir, "artifact.txt"), "payload");
+		const stat = fs.lstatSync(artifactsDir, { bigint: true });
+		const expectedTree = native.snapshotDirectoryTree(artifactsDir);
+		if (!expectedTree.ok || !expectedTree.snapshot) throw new Error("Expected artifact tree snapshot");
+		const reboundTree = {
+			...expectedTree.snapshot,
+			entries: expectedTree.snapshot.entries.map(entry => ({
+				...entry,
+				quarantineDev: (BigInt(entry.dev) - 1n).toString(),
+			})),
+		};
+		const result = await storage.deleteSessionVerified({
+			sessionsRoot: tempDir,
+			transcriptPath,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity: verifiedIdentity(transcriptPath),
+			plannedArtifactsPath: path.join(tempDir, ".gjc-delete-additive-quarantine-artifacts"),
+			plannedTranscriptPath: path.join(tempDir, ".gjc-delete-additive-quarantine-transcript"),
+			expectedArtifactsIdentity: {
+				dev: canonicalDeviceId(stat.dev),
+				ino: stat.ino,
+				nlink: stat.nlink,
+				size: Number(stat.size),
+				mtimeNs: stat.mtimeNs,
+				sha256: "",
+			},
+			expectedArtifactsTree: reboundTree,
+		});
+		expect(result.kind === "cleanup_pending" || result.kind === "artifacts_removed").toBe(true);
 	});
 
 	it("allows quarantined scrubbed retained artifacts and rejects foreign retained entries", async () => {

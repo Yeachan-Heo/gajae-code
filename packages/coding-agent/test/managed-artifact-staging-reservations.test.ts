@@ -438,6 +438,16 @@ it("accepts signed Windows device ids for path-backed staged artifact writes", a
 	}) as typeof fsSync.lstatSync);
 	const applySecurity = vi.spyOn(native, "applyOwnerOnlyPathSecurity").mockReturnValue({ ok: true });
 	const verifySecurity = vi.spyOn(native, "verifyOwnerOnlyPathSecurity").mockReturnValue({ ok: true });
+	const canonicalIdentity = vi.spyOn(native, "canonicalExistingDirectoryIdentity").mockImplementation(pathname => {
+		const stat = fsSync.lstatSync(String(pathname), { bigint: true }) as fsSync.BigIntStats;
+		return {
+			ok: true,
+			platform: "win32",
+			canonicalPath: "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\signed-win",
+			dev: BigInt.asUintN(32, stat.dev).toString(),
+			ino: stat.ino.toString(),
+		};
+	});
 	try {
 		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
 		const manager = new ArtifactManager(explicitRoot);
@@ -446,6 +456,7 @@ it("accepts signed Windows device ids for path-backed staged artifact writes", a
 		expect(await Bun.file(path.join(staging.dir, "worker.md")).text()).toBe("payload");
 	} finally {
 		if (platform) Object.defineProperty(process, "platform", platform);
+		canonicalIdentity.mockRestore();
 		lstat.mockRestore();
 		applySecurity.mockRestore();
 		verifySecurity.mockRestore();

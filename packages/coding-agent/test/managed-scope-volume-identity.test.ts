@@ -80,6 +80,25 @@ describe("Windows managed directory volume identity", () => {
 		expect(identity).toEqual({ dev: 0xf1234567n, ino: 42n, volumeGuid: VOLUME_A.toLowerCase() });
 	});
 
+	it("refuses a Windows native observation that differs from the prechecked stat", () => {
+		expect(() =>
+			captureManagedDirectoryIdentity(
+				"C:\\sessions",
+				directoryStat(1n, 42n),
+				"win32",
+				resolveVolume(`${VOLUME_A}\\sessions`, 2n, 42n),
+			),
+		).toThrow("Managed directory identity changed during capture");
+		expect(() =>
+			captureManagedDirectoryIdentity(
+				"C:\\sessions",
+				directoryStat(1n, 42n),
+				"win32",
+				resolveVolume(`${VOLUME_A}\\sessions`, 1n, 43n),
+			),
+		).toThrow("Managed directory identity changed during capture");
+	});
+
 	it("accepts a dev-only renumbering when the stable volume identity matches", () => {
 		const identity = captureManagedDirectoryIdentity(
 			"C:\\sessions",

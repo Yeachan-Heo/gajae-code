@@ -141,6 +141,13 @@ export function captureManagedDirectoryIdentity(
 	if (platform === "win32") {
 		const observed = observeManagedDirectoryIdentity(pathname, platform, resolve);
 		if (observed) {
+			const statDev = canonicalDeviceId(stat.dev, platform);
+			const statIno = canonicalFileId(stat.ino);
+			// Bind the native handle observation to the prechecked object before
+			// adopting it: a path replaced between the stat and the open must not
+			// replace the captured identity.
+			if (observed.dev !== statDev || observed.ino !== statIno)
+				throw new Error("Managed directory identity changed during capture");
 			return observed.volumeGuid === undefined
 				? { dev: observed.dev, ino: observed.ino }
 				: { dev: observed.dev, ino: observed.ino, volumeGuid: observed.volumeGuid };
