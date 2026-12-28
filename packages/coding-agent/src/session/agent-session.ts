@@ -17852,7 +17852,13 @@ export class AgentSession {
 		this.#assertPromptAdmissionFence(fence);
 		// Older input_audio can be evicted at replay. Within this turn, mentions follow explicit
 		// attachments on the wire, so reserve their bytes first and restore prompt order below.
-		const budget = admissionBudget ?? getVideoMediaBudget(this.messages, "audio-admission");
+		const budget =
+			admissionBudget ??
+			getVideoMediaBudget(
+				this.messages,
+				"audio-admission",
+				modelSupportsCodexVideoFrames(this.model) ? "codex" : "native",
+			);
 		const mentioned: AudioAttachment[] = [];
 		const diagnostics: string[] = [];
 		if (mentionPaths.length > 0) {
@@ -22927,7 +22933,11 @@ export class AgentSession {
 					const explicitAudio = genuineUserPrompt ? options?.audioAttachments : undefined;
 					const audioBudget =
 						genuineUserPrompt && (explicitAudio?.length || fileMentions.length) && this.canReadAudio()
-							? getVideoMediaBudget(this.messages, "audio-admission")
+							? getVideoMediaBudget(
+									this.messages,
+									"audio-admission",
+									modelSupportsCodexVideoFrames(this.model) ? "codex" : "native",
+								)
 							: undefined;
 					if (fileMentions.length === 0 && this.sessionManager.isFilesystemConfined() && genuineUserPrompt) {
 						const confinedAudioMentions = allFileMentions.filter(mention => this.#isAudioMentionPath(mention));

@@ -13,6 +13,7 @@ import type {
 	VideoReadMediaWireOutput,
 	VideoReferenceContent,
 } from "../src/types";
+import { getVideoMediaBudget, MAX_VIDEO_INLINE_BYTES } from "../src/video-limits";
 
 const codex = getBundledModel("openai-codex", "gpt-6.3-astra") as Model<"openai-codex-responses">;
 const native = getBundledModel("openai", "gpt-6.3-astra") as Model<"openai-responses">;
@@ -94,6 +95,20 @@ function itemKind(item: Record<string, unknown>): string {
 }
 
 describe("read video_file projection", () => {
+	test("reserves only the active transport's read frames after switching models", () => {
+		const frames = [{ timestamp_seconds: 0, image_url: previewFrame }];
+		const preview = makeReference({ codexPreview: { durationSeconds: 1, width: 10, height: 10, frames } });
+		const messages = [makeReadResult("a", preview), makeReadResult("b", makeReference(), [...frames, ...frames])];
+		for (const purpose of ["video-read", "audio-admission"] as const) {
+			expect(getVideoMediaBudget(messages, purpose, "native").remainingInlineBytes).toBe(
+				MAX_VIDEO_INLINE_BYTES - 2 * previewFrame.length,
+			);
+			expect(getVideoMediaBudget(messages, purpose, "codex").remainingInlineBytes).toBe(
+				MAX_VIDEO_INLINE_BYTES - previewFrame.length,
+			);
+		}
+	});
+
 	test("projects a Codex read preview into batched tool result images without mutating history", async () => {
 		const reference = makeReference({
 			codexPreview: {

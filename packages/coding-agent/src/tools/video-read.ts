@@ -248,7 +248,7 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 			};
 		}
 
-		const { remainingInlineBytes, remainingAudioBytes } = getVideoMediaBudget(messages);
+		const { remainingInlineBytes, remainingAudioBytes } = getVideoMediaBudget(messages, "video-read", "native");
 		const output = await executeVideoRead(
 			reference,
 			{
@@ -302,7 +302,7 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 		if (wantsAudio && this.session.canReadAudio?.() !== true) {
 			return diagnosticResult("read", CODEX_AUDIO_DIAGNOSTIC, true);
 		}
-		const { remainingInlineBytes, remainingAudioBytes } = getVideoMediaBudget(messages);
+		const { remainingInlineBytes, remainingAudioBytes } = getVideoMediaBudget(messages, "video-read", "codex");
 		const output = await readCodexVideoFrames(
 			reference,
 			{

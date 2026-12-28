@@ -2735,7 +2735,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		let metadata: VideoMetadataWireOutput;
 		let frames: NonNullable<VideoReadMediaWireOutput["frames"]> | undefined;
 		if (selection || codex) {
-			const budget = getVideoMediaBudget(this.session.getVideoMessages?.() ?? []);
+			const budget = getVideoMediaBudget(
+				this.session.getVideoMessages?.() ?? [],
+				"video-read",
+				codex ? "codex" : "native",
+			);
 			const result = await readVideoSelection(reference, selection, {
 				signal,
 				remainingInlineBytes: budget.remainingInlineBytes,
