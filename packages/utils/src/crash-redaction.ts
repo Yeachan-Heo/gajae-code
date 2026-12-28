@@ -2928,6 +2928,8 @@ interface ContainerScanCache {
 	lineStarts?: number[];
 	lineEnds?: number[];
 	lineLastClosing: Map<string, number>;
+	/** Unescaped apostrophes that can close an elision pairing in the untruncated text. */
+	closingSingleQuotes?: number[];
 }
 
 function createContainerScanCache(): ContainerScanCache {
@@ -3235,7 +3237,7 @@ function findCredentialContainerEnd(
 						} else if (opensQuotedValue(text, index, start)) {
 							allowOpen =
 								!apostropheStartsElisionWord(text, index) ||
-								pairedSingleQuoteBeforeContainerClose(text, index, limit);
+								pairedSingleQuoteBeforeContainerClose(text, index, limit, scanCache);
 						}
 					}
 				}
@@ -3507,27 +3509,60 @@ function hasNestedContainerOpenerBeforeClose(text: string, index: number, closin
 }
 
 /**
+ * Unescaped apostrophes in `text` that a contraction inside a following word does not continue.
+ * Built once per container pass so repeated elision lookaheads stay logarithmic instead of
+ * rescanning the remaining suffix per candidate apostrophe.
+ */
+function eligibleClosingSingleQuotes(text: string, cache: ContainerScanCache): number[] {
+	let positions = cache.closingSingleQuotes;
+	if (positions === undefined) {
+		positions = [];
+		for (let cursor = 0; cursor < text.length; cursor++) {
+			const character = text[cursor];
+			if (character === "\\") {
+				cursor++;
+				continue;
+			}
+			if (character === "'" && !/^[\p{L}\p{N}_]/u.test(text.slice(cursor + 1, cursor + 3))) {
+				positions.push(cursor);
+			}
+		}
+		cache.closingSingleQuotes = positions;
+	}
+	return positions;
+}
+
+/**
  * Whether an elision apostrophe introducing a quoted value has a matching closing quote.
  * A contraction apostrophe inside a following word is data, not that closing quote. A matched
  * quote never fails open: when no closing bracket follows it, the container is truncated or
  * multiline and stays masked through the quote and scan limit.
  */
-function pairedSingleQuoteBeforeContainerClose(text: string, index: number, limit: number): boolean {
-	let closingQuote = -1;
-	for (let cursor = index + 1; cursor < limit; cursor++) {
-		const character = text[cursor];
-		if (character === "\\") {
-			cursor++;
-			continue;
-		}
-		if (character === "'") {
-			const following = text.slice(cursor + 1, Math.min(limit, cursor + 3));
-			if (/^[\p{L}\p{N}_]/u.test(following)) continue;
-			closingQuote = cursor;
-			break;
-		}
+function pairedSingleQuoteBeforeContainerClose(
+	text: string,
+	index: number,
+	limit: number,
+	cache: ContainerScanCache,
+): boolean {
+	const closingQuotes = eligibleClosingSingleQuotes(text, cache);
+	let low = 0;
+	let high = closingQuotes.length;
+	while (low < high) {
+		const middle = (low + high) >> 1;
+		if (closingQuotes[middle] > index) high = middle;
+		else low = middle + 1;
 	}
-	return closingQuote >= 0;
+	if (low < closingQuotes.length && closingQuotes[low] < limit) return true;
+	// The cached list filters against the untruncated suffix. At the scan limit the final two
+	// positions see only the truncated suffix, so recheck them with the bounded slice.
+	for (let cursor = Math.max(index + 1, limit - 2); cursor < limit; cursor++) {
+		if (text[cursor] !== "'") continue;
+		let backslashes = 0;
+		for (let previous = cursor - 1; previous >= 0 && text[previous] === "\\"; previous--) backslashes++;
+		if (backslashes % 2 === 1) continue;
+		if (!/^[\p{L}\p{N}_]/u.test(text.slice(cursor + 1, Math.min(limit, cursor + 3)))) return true;
+	}
+	return false;
 }
 
 /** Collect line starts that are a standalone closing bracket line. */

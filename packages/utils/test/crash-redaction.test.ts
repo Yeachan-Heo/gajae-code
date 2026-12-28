@@ -675,6 +675,16 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(performance.now() - startedAt).toBeLessThan(1_000);
 	});
 
+	it("redacts truncated containers with many elision words without quadratic quote scans", () => {
+		const input = `password:\n [\n${" 'tis,\n".repeat(8_000)}`;
+		const startedAt = performance.now();
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("tis");
+		}
+		expect(performance.now() - startedAt).toBeLessThan(1_000);
+	});
+
 	it("keeps multiline definite quoted values opaque in truncated containers", () => {
 		const input = "password:\n [\n 'first\n ]\nlabel: secretValue'\nError: diagnostic";
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
