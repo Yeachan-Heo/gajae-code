@@ -84,10 +84,7 @@ class FakeTransport implements HarnessSessionTransport {
 			...(outcome ? { outcome } : {}),
 		};
 		const frame = { type: "event", payload: { event_type: type, event } };
-		for (const listener of new Set([
-			...this.frameListeners,
-			...(this.listener ? [this.listener] : []),
-		])) {
+		for (const listener of new Set([...this.frameListeners, ...(this.listener ? [this.listener] : [])])) {
 			listener(frame);
 		}
 	}
