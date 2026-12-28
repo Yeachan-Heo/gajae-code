@@ -9,7 +9,14 @@ import {
 	type SessionOwnerHolderSummary,
 	sessionOwnerHolderSummary,
 } from "../../../session/session-owner-holder";
-import { MODEL_NOT_SELECTED_CODE, MODEL_NOT_SELECTED_PUBLIC_MESSAGE } from "../../../setup/model-onboarding-guidance";
+import {
+	isLocalModelRefusal,
+	MODEL_NOT_SELECTED_CODE,
+	MODEL_NOT_SELECTED_PUBLIC_MESSAGE,
+	MODEL_UNAVAILABLE_CODE,
+	MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+} from "../../../setup/model-onboarding-guidance";
+import { sanitizePromptFailure } from "../../prompt-failure";
 import { validateRequiredPromptText } from "../../protocol/adapter-validation";
 import { isSecureLocalOperation } from "../../protocol/client-control-contracts";
 import { OPERATIONS, type Operation } from "../../protocol/operation-registry";
@@ -615,6 +622,19 @@ function errorResponse(id: string, row: Operation, error: unknown): ControlRespo
 	// instead so the client still learns the actual, actionable state.
 	if (code === MODEL_NOT_SELECTED_CODE && row.errorCodes.includes(code))
 		return failure(id, code, MODEL_NOT_SELECTED_PUBLIC_MESSAGE, undefined, undefined, admitted);
+	// `model_unavailable` is reserved for the session's own admission refusal. A
+	// provider or extension stream can collide with the same code and control its
+	// message, so only identity-marked local refusal evidence may publish the token,
+	// with fixed recovery text for compaction and side questions. Preserve the
+	// existing local model diagnostics for other operations.
+	if (code === MODEL_UNAVAILABLE_CODE) {
+		if (row.errorCodes.includes(code) && isLocalModelRefusal(error)) {
+			const fixed = row.sdkId === "btw.ask" || row.sdkId === "compaction.run";
+			return failure(id, code, fixed ? MODEL_UNAVAILABLE_RECOVERY_MESSAGE : message, undefined, details, admitted);
+		}
+		const sanitized = sanitizePromptFailure(error);
+		return failure(id, "internal", sanitized.message, undefined, details, admitted);
+	}
 	if (code && (row.errorCodes.includes(code) || SHARED_ERROR_CODES.has(code)))
 		return failure(id, code, message, undefined, details, admitted);
 	if (code === "resource_gone" || /not found|gone/i.test(message))
@@ -808,7 +828,8 @@ export function dispatchControl(
 		dispatchRequest = { ...request, input: identity.input };
 	}
 	const promptError = validateRequiredPromptText(row.sdkId, dispatchRequest.input as ControlInput);
-	if (promptError) return Promise.resolve(failure(request.id, promptError.code, promptError.message));
+	if (promptError)
+		return Promise.resolve(failure(request.id, promptError.code, promptError.message, undefined, undefined, false));
 	if ((row.sdkId === "context.clear" || row.sdkId === "session.delete") && request.confirm !== true)
 		return Promise.resolve(
 			failure(request.id, "invalid_input", "confirm: true is required for this destructive operation."),
