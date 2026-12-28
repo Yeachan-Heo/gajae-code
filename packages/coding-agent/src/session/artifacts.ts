@@ -27,6 +27,7 @@ import {
 	type ManagedFileSnapshot,
 } from "../sdk/session-readonly/inspection";
 import type { SessionStorageStat } from "../sdk/session-readonly/storage";
+import type { EvictedToolOutputHandle } from "../tools/output-meta";
 import { findArtifactFilename, observedArtifactId } from "./artifact-filename";
 import {
 	ensureManagedDirectory,
@@ -134,7 +135,7 @@ export interface ArtifactSaveOptions {
 }
 
 export type ArtifactPublishOutcome =
-	| { outcome: "saved"; handle: import("../tools/output-meta").EvictedToolOutputHandle }
+	| { outcome: "saved"; handle: EvictedToolOutputHandle; rollback: () => Promise<boolean> }
 	| { outcome: "incomplete"; bytes: number; maxBytes: number }
 	| { outcome: "unavailable"; diagnostic: string }
 	| { outcome: "failed"; diagnostic: string };
@@ -1200,6 +1201,7 @@ export class ArtifactManager {
 			await this.#publishBytes(bytes, filename, identity => {
 				published = { filename, identity };
 			});
+			if (!published) throw new Error("managed_publish_identity_unavailable");
 			const written = this.#store
 				? this.#store.readExpected(filename)?.bytes
 				: await fs.readFile(path.join(this.#dir, filename));
@@ -1209,6 +1211,8 @@ export class ArtifactManager {
 			if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
 			return {
 				outcome: "saved",
+				// Keep authority out of the serializable handle and do not retain the output bytes.
+				rollback: this.removeNamedBestEffort.bind(this, filename, published.identity),
 				handle: {
 					v: 1,
 					artifactId: id,
