@@ -1159,6 +1159,8 @@ describe("owner frame -> observability", () => {
 		"no SDK success",
 		"replay gap",
 		"missing",
+		"uncertain missing",
+		"direct uncertain missing",
 		"command-bound",
 		"error",
 		"aborted",
@@ -1227,7 +1229,7 @@ describe("owner frame -> observability", () => {
 				: { kind: "stopped", reason: "end_turn", provenance: "agent" };
 			const end = history === "maintenance" ? {} : { commandId: "original", outcome };
 			if (history === "error" || history === "aborted") await rpc("agent_end", { stopReason: history });
-			else if (history !== "missing") await rpc("agent_end", end);
+			else if (!history.endsWith("missing")) await rpc("agent_end", end);
 			// Legacy operate could record the protocol ACK after the original command had already ended.
 			if (lateAck && !history.endsWith("missing late ACK") && !history.includes("then late ACK")) await accepted();
 			if (history === "duplicate late ACK") await accepted();
@@ -1308,18 +1310,18 @@ describe("owner frame -> observability", () => {
 				expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
 				expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
 				failChecks = false;
-				if (history.includes("uncertain")) {
-					uncertain = true;
-					expect(await callEndpoint(info.socketPath, { verb: "validate", input: {} })).toMatchObject({
-						ok: false,
-						evidence: { uncertain: true },
-					});
-					uncertain = false;
-					expect((await readSessionState(root, SID))?.blockers).toContain("validation-unknown:test");
-					expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
-				}
-				if (history.endsWith("lost proof")) restarted.legacyCompletedCommandId = undefined;
 			}
+			if (history.includes("uncertain")) {
+				uncertain = true;
+				expect(await callEndpoint(info.socketPath, { verb: "validate", input: {} })).toMatchObject({
+					ok: false,
+					evidence: { uncertain: true },
+				});
+				uncertain = false;
+				expect((await readSessionState(root, SID))?.blockers).toContain("validation-unknown:test");
+				expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
+			}
+			if (history.endsWith("lost proof")) restarted.legacyCompletedCommandId = undefined;
 			const differentGoal = history.endsWith("different goal");
 			const result = await callEndpoint(info.socketPath, {
 				verb: direct ? "finalize" : "operate",

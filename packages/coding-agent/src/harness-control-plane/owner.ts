@@ -217,6 +217,21 @@ function hasCommandCompletion(state: SessionState, events: EventEnvelope[]): boo
 	);
 }
 
+// A manual review can start in finalizing without ever dispatching a turn.
+function isUndispatchedReview(state: SessionState, events: EventEnvelope[]): boolean {
+	return (
+		state.handle.mode === "review" &&
+		state.promptDigest === undefined &&
+		state.completionEventId === undefined &&
+		events.every(
+			event =>
+				event.state.sessionId === state.sessionId &&
+				(event.kind === "owner_started" ||
+					(event.kind === "validated" && event.evidence.reviewOnly === true && event.evidence.count === 0)),
+		)
+	);
+}
+
 function finalizingCompletion(
 	state: SessionState,
 	events: EventEnvelope[],
@@ -991,19 +1006,14 @@ export class RuntimeOwner {
 			if (state.lifecycle === "finalizing" && (lifecycle === "observing" || lifecycle === "submitted")) {
 				return { state, persisted: false };
 			}
-			// Validation can start either side of agent_end. Keep its consumption
-			// marker until the next ACK so replay cannot settle the same turn twice.
-			// Legacy turns have no command ID. Their finalizing state is the only
-			// durable dispatch fence, including when a standalone validate fails.
-			// Manual reviews have no completed run and retain normal blocked semantics.
-			const keepCompletion =
+			// Legacy owners persisted finalizing before appending the terminal.
+			// A missing terminal cannot authorize another send after failed checks.
+			const keepDispatchFence =
 				lifecycle === "blocked" &&
 				state.lifecycle === "finalizing" &&
 				state.promptCommandId === undefined &&
-				(await readEvents(this.#opts.root, this.#opts.sessionId, 0)).some(
-					event => event.kind === "rpc_agent_completed",
-				);
-			if (!keepCompletion) state.lifecycle = lifecycle;
+				!isUndispatchedReview(state, await readEvents(this.#opts.root, this.#opts.sessionId, 0));
+			if (!keepDispatchFence) state.lifecycle = lifecycle;
 			if (blockers) state.blockers = blockers;
 			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
 			await writeSessionState(this.#opts.root, state);
@@ -1467,18 +1477,7 @@ export class RuntimeOwner {
 		let legacyCommandId: string | undefined;
 		if (state.lifecycle === "finalizing" && state.promptCommandId === undefined) {
 			const events = await readEvents(this.#opts.root, this.#opts.sessionId, 0);
-			// A manual review can start in finalizing without ever dispatching a turn.
-			const manualReview =
-				reviewOnly &&
-				state.promptDigest === undefined &&
-				state.completionEventId === undefined &&
-				events.every(
-					event =>
-						event.state.sessionId === state.sessionId &&
-						(event.kind === "owner_started" ||
-							(event.kind === "validated" && event.evidence.reviewOnly === true && event.evidence.count === 0)),
-				);
-			if (!manualReview) {
+			if (!isUndispatchedReview(state, events)) {
 				const transport = this.#opts.transport;
 				const rpc = await transport.getState();
 				if (
