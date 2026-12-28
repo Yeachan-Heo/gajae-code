@@ -142,6 +142,14 @@ export const ManagedSessionScopeTestHooks: {
 	afterCandidatePreflight?: (event: { readonly sessionId?: string }) => void;
 	platform?: NodeJS.Platform;
 	resolveDirectoryIdentity?: (pathname: string) => NativeIdentity;
+	afterMigrationDestinationPublished?: (event: {
+		readonly sourcePath: string;
+		readonly destinationPath: string;
+	}) => void | Promise<void>;
+	afterMigrationCommitted?: (event: {
+		readonly sourcePath: string;
+		readonly destinationPath: string;
+	}) => void | Promise<void>;
 } = {};
 
 export type NativeIdentity =
@@ -1533,7 +1541,7 @@ export function retiredTargetKeys(scope: ManagedScope): RetiredTargets {
 			if (!value || typeof value !== "object") continue;
 			const record = value as { schemaVersion?: unknown; state?: unknown; scope?: unknown; targets?: unknown };
 			if (
-				record.schemaVersion !== 2 ||
+				(record.schemaVersion !== 2 && record.schemaVersion !== 3) ||
 				record.state !== "retired" ||
 				record.scope !== digest ||
 				!Array.isArray(record.targets)

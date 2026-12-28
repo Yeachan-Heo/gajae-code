@@ -1815,14 +1815,22 @@ describe("managed session Windows durability", () => {
 			const originalUnlink = native.exactUnlink;
 			let interruptDetach = true;
 			const unlink = vi.spyOn(native, "exactUnlink").mockImplementation((pathname, identity) => {
-				if (!identity?.detachOnly) return originalUnlink(pathname, identity);
-				if (interruptDetach) {
-					interruptDetach = false;
-					throw new Error("test_migration_interruption");
+				if (identity?.detachOnly) {
+					if (interruptDetach) {
+						interruptDetach = false;
+						throw new Error("test_migration_interruption");
+					}
+					const detachedPath = path.join(path.dirname(String(pathname)), identity.quarantineName!);
+					syncFs.renameSync(String(pathname), detachedPath);
+					return { ok: true, detachedPath } as NativeExactUnlinkResult;
 				}
-				const detachedPath = path.join(path.dirname(String(pathname)), identity.quarantineName!);
-				syncFs.renameSync(String(pathname), detachedPath);
-				return { ok: true, detachedPath } as NativeExactUnlinkResult;
+				if (shift === 0n || !underShiftedPath(pathname)) return originalUnlink(pathname, identity);
+				const shiftedDev = originalDev + shift;
+				return originalUnlink(pathname, {
+					...identity,
+					...(identity.dev === shiftedDev ? { dev: originalDev } : {}),
+					...("parentDev" in identity && identity.parentDev === shiftedDev ? { parentDev: originalDev } : {}),
+				} as typeof identity);
 			});
 			try {
 				shift = 1n;
