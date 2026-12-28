@@ -42,6 +42,28 @@ describe("unified diff scrubber", () => {
 		expect(scrubbed.split("\n").map(line => line[0])).toEqual(diff.split("\n").map(line => line[0]));
 	});
 
+	it("redacts a CRLF secret quoted after a possessive without changing line count", () => {
+		const payload = [
+			"password:",
+			"[",
+			"users' 'alpha]",
+			"Error: FAKECANARYz793'",
+			"]",
+			"Error: usefulDiagnostic",
+			" at main (app.ts:2:3)",
+		];
+		for (const newline of ["\n", "\r\n"]) {
+			const suffix = newline === "\r\n" ? "\r" : "";
+			const diff = [...HEADER, `@@ -0,0 +1,${payload.length} @@`, ...payload.map(line => `+${line}${suffix}`)].join(
+				"\n",
+			);
+			const scrubbed = scrubUnifiedDiff(`${diff}\n`);
+			expect(scrubbed).not.toContain("FAKECANARYz793");
+			expect(scrubbed).toContain("Error: usefulDiagnostic");
+			expect(scrubbed.split("\n")).toHaveLength(`${diff}\n`.split("\n").length);
+		}
+	});
+
 	it("redacts opaque credentials in source-like Authorization continuations", () => {
 		const secret = "GHIJKLMNOPQRSTUVWXYZGHIJKLMNOPGH";
 		const diff = [...HEADER, "@@ -0,0 +1,2 @@", "+Authorization:", `+  return "${secret}";`].join("\n");

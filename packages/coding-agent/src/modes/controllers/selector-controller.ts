@@ -3738,6 +3738,10 @@ export class SelectorController {
 			},
 			initial,
 			id,
+			{
+				parentLabel: parent.getAgentId?.() ?? "Main",
+				formatKey: key => this.ctx.keybindings.formatKeyHint(key),
+			},
 		);
 		overlayHandle = this.ctx.ui.showOverlay(hub, {
 			anchor: "bottom-center",
