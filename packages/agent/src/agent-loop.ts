@@ -8,6 +8,7 @@ import type {
 	AssistantMessage,
 	AssistantMessageEvent,
 	Context,
+	SimpleStreamOptions,
 	ToolChoice,
 	ToolResultMessage,
 	TSchema,
@@ -6316,9 +6317,13 @@ async function streamAssistantResponse(
 		});
 	};
 
+	let fallbackAttempt: SimpleStreamOptions["fallbackAttempt"];
+	let dispatchRefused = false;
+	let releaseProviderRequest: (() => void) | undefined;
+	let providerLifecycle: Promise<void> | undefined;
+	let providerLifecycleSettled = false;
 	try {
-		return await runInActiveSpan(chatSpan, async () => {
-			const fallbackAttempt = config.fallbackManaged ? config.nextFallbackAttempt?.(config.model) : undefined;
+		const result = await runInActiveSpan(chatSpan, async () => {
 			const providerReservation =
 				config.resourceLedger && config.resourceRunId
 					? config.resourceLedger.reserveProducer(
@@ -6335,6 +6340,15 @@ async function streamAssistantResponse(
 				const aborted = emitAbortedAssistantMessage(null, false, context, config, stream, scope);
 				await finishChat(aborted);
 				return aborted;
+			}
+			// Admission can refuse before a token is charged; transport can still veto it afterwards.
+			try {
+				const release = config.beforeProviderRequest?.(config.model);
+				if (typeof release === "function") releaseProviderRequest = release;
+				fallbackAttempt = config.fallbackManaged ? config.nextFallbackAttempt?.(config.model) : undefined;
+			} catch (error) {
+				providerReservation?.ok && providerReservation.lease.closeDiscovery();
+				throw error;
 			}
 			// Fingerprint the exact provider-visible request only once it is really sent.
 			const promptPrefix = config.promptPrefixTracker?.observe(config.model, llmContext, {
@@ -6373,11 +6387,15 @@ async function streamAssistantResponse(
 			let responseForResult: { result(): Promise<AssistantMessage> } | undefined;
 			const getResponseResult = (): Promise<AssistantMessage> =>
 				(responseResultPromise ??= Promise.resolve().then(() => responseForResult!.result()));
-			const providerLifecycle = responsePromise.then(async response => {
+			providerLifecycle = responsePromise.then(async response => {
 				responseForResult = response;
 				await iteratorSettled;
 				await Promise.allSettled([getResponseResult()]);
 			});
+			const markSettled = () => {
+				providerLifecycleSettled = true;
+			};
+			void providerLifecycle.then(markSettled, markSettled);
 			const closeLateFactoryResponse = (): void => {
 				void responsePromise.then(
 					response => {
@@ -6432,7 +6450,13 @@ async function streamAssistantResponse(
 			let partialMessage: AssistantMessage | null = null;
 			let addedPartial = false;
 
-			const responseIterator = response[Symbol.asyncIterator]();
+			let responseIterator: AsyncIterator<AssistantMessageEvent>;
+			try {
+				responseIterator = response[Symbol.asyncIterator]();
+			} catch (error) {
+				settleIterator();
+				throw error;
+			}
 			let iteratorClosed = false;
 			const closeIterator = (): void => {
 				if (iteratorClosed) return;
@@ -6866,7 +6890,10 @@ async function streamAssistantResponse(
 			await finishChat(trailing);
 			return trailing;
 		});
+		dispatchRefused = result.stopReason === "error" && isLocalDispatchRefusalMessage(result);
+		return result;
 	} catch (err) {
+		dispatchRefused = isLocalDispatchRefusalError(err);
 		failChatSpan(telemetry, chatSpan, {
 			stepNumber: chatStepNumber,
 			errorObject: err,
@@ -6874,6 +6901,18 @@ async function streamAssistantResponse(
 			baseUrl: config.model.baseUrl,
 		});
 		throw err;
+	} finally {
+		const release = releaseProviderRequest;
+		releaseProviderRequest = undefined;
+		if (release) {
+			// An aborted attempt returns before its late factory/iterator cleanup settles.
+			// Keep the dispatch lease held until the attempt's provider lifecycle completes.
+			if (providerLifecycle && !providerLifecycleSettled) void providerLifecycle.then(release, release);
+			else release();
+		}
+		// Managed streams disable internal retries. Only undo this invocation's charge,
+		// never a previous attempt or a provider failure with a lookalike error code.
+		if (fallbackAttempt && dispatchRefused && !capturedHeaders) config.onManagedAttemptRefused?.();
 	}
 }
 

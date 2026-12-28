@@ -32,6 +32,11 @@ import {
 	boundBtwExchanges,
 	utf8ByteLength,
 } from "../src/session/btw-contract";
+import {
+	MODEL_UNAVAILABLE_CODE,
+	MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+	markLocalModelRefusal,
+} from "../src/setup/model-onboarding-guidance";
 
 /** Unit fixtures must never launch the production broker daemon. */
 const testBrokerDiscovery: BrokerDiscovery = {
@@ -423,6 +428,44 @@ test("property: caller exchanges are bounded like the /btw panel, keeping the ne
 		),
 		{ seed: 7322, numRuns: 120 },
 	);
+});
+
+test("btw.ask rejects an unmarked provider model_unavailable with sanitized failure text", async () => {
+	const providerError = Object.assign(new Error("provider secret endpoint detail"), {
+		code: MODEL_UNAVAILABLE_CODE,
+	});
+	const harness = await createBtwAskHarness(async () => {
+		throw providerError;
+	});
+	try {
+		const response = await harness.control("btw.ask", { question: "question" });
+		expect(response.ok).toBe(false);
+		expect(response.error).toEqual({ code: "internal", message: "Prompt submission failed." });
+		expect(JSON.stringify(response)).not.toContain("provider secret endpoint detail");
+		expect(JSON.stringify(response)).not.toContain(MODEL_UNAVAILABLE_RECOVERY_MESSAGE);
+	} finally {
+		await harness.stop();
+	}
+});
+
+test("btw.ask keeps a locally marked model_unavailable refusal with fixed recovery text", async () => {
+	const harness = await createBtwAskHarness(async () => {
+		const refusal = Object.assign(new Error("model provider/id private wording"), {
+			code: MODEL_UNAVAILABLE_CODE,
+		});
+		markLocalModelRefusal(refusal);
+		throw refusal;
+	});
+	try {
+		const response = await harness.control("btw.ask", { question: "question" });
+		expect(response).toMatchObject({
+			ok: false,
+			error: { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+		});
+		expect(JSON.stringify(response)).not.toContain("model provider/id private wording");
+	} finally {
+		await harness.stop();
+	}
 });
 
 test("btw.ask reports unavailable when the host has no ephemeral runner seam", async () => {
