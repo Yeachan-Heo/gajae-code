@@ -626,7 +626,7 @@ export function buildTranscriptComponents(
 							readGroup.setExpanded(host.toolOutputExpanded);
 							readGroupBlock = push([readGroup], {
 								entryId,
-								primaryEntryId: entryId ? `${entryId}:read` : undefined,
+								primaryEntryId: entryId ? `${entryId}:read:${content.id}` : undefined,
 								kind: "tool",
 								copyText: errorMessage,
 								message,
@@ -652,12 +652,13 @@ export function buildTranscriptComponents(
 							readGroup.setExpanded(host.toolOutputExpanded);
 							readGroupBlock = push([readGroup], {
 								entryId,
-								primaryEntryId: entryId ? `${entryId}:read` : `tool:${content.id}`,
+								primaryEntryId: entryId ? `${entryId}:read:${content.id}` : `tool:${content.id}`,
 								kind: "tool",
 								message,
 							});
 						}
 						readGroup.updateArgs(normalizedArgs, content.id);
+						pendingTools.set(content.id, { component: readGroup, block: readGroupBlock });
 					}
 					continue;
 				}
@@ -732,6 +733,7 @@ export function buildTranscriptComponents(
 				}
 				let pending = pendingTools.get(message.toolCallId);
 				let component = pending?.component;
+				let pendingBlock = pending?.block;
 				if (!component) {
 					if (!readGroup) {
 						readGroup = new ReadToolGroupComponent({ showContentPreview: host.readToolResultPreview });
@@ -739,7 +741,7 @@ export function buildTranscriptComponents(
 						const group = readGroup;
 						readGroupBlock = push([group], {
 							entryId,
-							primaryEntryId: entryId ? `${entryId}:read` : `tool:${message.toolCallId}`,
+							primaryEntryId: entryId ? `${entryId}:read:${message.toolCallId}` : `tool:${message.toolCallId}`,
 							kind: "tool",
 							message,
 						});
@@ -747,14 +749,15 @@ export function buildTranscriptComponents(
 					const args = readToolCallArgs.get(message.toolCallId);
 					if (args) readGroup.updateArgs(args, message.toolCallId);
 					component = readGroup;
-					pending = { component: readGroup, block: readGroupBlock };
+					pendingBlock = readGroupBlock;
+					pending = { component: readGroup, block: pendingBlock };
 					pendingTools.set(message.toolCallId, pending);
 				}
 				component.updateResult(message, partialResult, message.toolCallId);
-				if (readGroupBlock) {
+				if (pendingBlock) {
 					const copy = rawTextForMessage(message);
-					readGroupBlock.copyText = readGroupBlock.copyText ? `${readGroupBlock.copyText}\n${copy}` : copy;
-					readGroupBlock.rawText = readGroupBlock.copyText;
+					pendingBlock.copyText = pendingBlock.copyText ? `${pendingBlock.copyText}\n${copy}` : copy;
+					pendingBlock.rawText = pendingBlock.copyText;
 				}
 				pendingTools.delete(message.toolCallId);
 				readToolCallArgs.delete(message.toolCallId);

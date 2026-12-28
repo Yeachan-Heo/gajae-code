@@ -1,10 +1,11 @@
 import { beforeAll, describe, expect, test } from "bun:test";
-import * as fs from "node:fs";
+import * as fsAsync from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import { Container, ImageProtocol, setTerminalImageProtocol, TERMINAL, visibleWidth } from "@gajae-code/tui";
 import { Settings } from "../src/config/settings";
+import { ReadToolGroupComponent } from "../src/modes/components/read-tool-group";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
 import { buildTranscriptComponents, type TranscriptRenderHost } from "../src/modes/components/transcript-components";
 import { IrcObservationLedger } from "../src/modes/irc-observation-ledger";
@@ -194,7 +195,7 @@ function renderMain(messages: readonly AgentMessage[], width: number): string[] 
 
 describe("Agent Hub main-transcript parity", () => {
 	test("renders the same session entries as the main transcript at wide and narrow widths", async () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-parity-"));
+		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "hub-parity-"));
 		try {
 			const file = path.join(dir, "session.jsonl");
 			await writeSession(file, "parity-session", parityMessages);
@@ -229,7 +230,7 @@ describe("Agent Hub main-transcript parity", () => {
 			}
 			overlay.dispose();
 		} finally {
-			fs.rmSync(dir, { recursive: true, force: true });
+			await fsAsync.rm(dir, { recursive: true, force: true });
 		}
 	});
 
@@ -260,7 +261,7 @@ describe("Agent Hub main-transcript parity", () => {
 	});
 
 	test("settles a pending yield call when the selected task becomes terminal without transcript changes", async () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-yield-transition-"));
+		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "hub-yield-transition-"));
 		try {
 			const file = path.join(dir, "session.jsonl");
 			await writeSession(file, "yield-transition", [
@@ -312,12 +313,11 @@ describe("Agent Hub main-transcript parity", () => {
 			expect(after).toContain("Result submitted.");
 			overlay.dispose();
 		} finally {
-			fs.rmSync(dir, { recursive: true, force: true });
+			await fsAsync.rm(dir, { recursive: true, force: true });
 		}
 	});
 
 	test("routes tool component repaint requests to the tool entry id", async () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-tool-repaint-"));
 		const originalImageProtocol = TERMINAL.imageProtocol;
 		try {
 			setTerminalImageProtocol(ImageProtocol.Kitty);
@@ -357,12 +357,41 @@ describe("Agent Hub main-transcript parity", () => {
 			}
 		} finally {
 			setTerminalImageProtocol(originalImageProtocol);
-			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	});
 
+	test("keeps separated pending read groups distinct and updates them in place", () => {
+		const host: TranscriptRenderHost = {
+			ui: { requestRender: () => {}, requestLayoutRender: () => {} },
+			cwd: "/repo",
+			hideThinkingBlock: false,
+			toolOutputExpanded: false,
+			showImages: false,
+			readToolResultPreview: false,
+			getToolByName: () => undefined,
+		};
+		const messages = [
+			assistant("assistant-mixed-reads", [
+				{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "one.ts" } },
+				{ type: "toolCall", id: "bash-1", name: "bash", arguments: { command: "true" } },
+				{ type: "toolCall", id: "read-2", name: "read", arguments: { path: "two.ts" } },
+			]),
+			toolResult("res-read-1", "read-1", "read", "one result"),
+			toolResult("res-read-2", "read-2", "read", "two result"),
+		] as unknown as AgentMessage[];
+		const built = buildTranscriptComponents(messages, host, { entryIds: ["entry-1", "entry-2", "entry-3"] });
+		const readBlocks = built.blocks.filter(
+			block => block.kind === "tool" && block.components[0] instanceof ReadToolGroupComponent,
+		);
+		expect(readBlocks).toHaveLength(2);
+		expect(readBlocks.map(block => block.primaryEntryId)).toEqual(["entry-1:read:read-1", "entry-1:read:read-2"]);
+		const rendered = Bun.stripANSI(built.components.flatMap(component => component.render(100)).join("\n"));
+		expect(rendered.match(/one\.ts/g)).toHaveLength(1);
+		expect(rendered.match(/two\.ts/g)).toHaveLength(1);
+	});
+
 	test("renders persisted compaction summaries without deferring them again", async () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-compaction-"));
+		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "hub-compaction-"));
 		try {
 			const messages = [
 				{ role: "user", content: "before compaction", timestamp: 1 },
@@ -388,12 +417,12 @@ describe("Agent Hub main-transcript parity", () => {
 			expect(overlay.renderEmbedded(100, 1_000).lines).toEqual(main);
 			overlay.dispose();
 		} finally {
-			fs.rmSync(dir, { recursive: true, force: true });
+			await fsAsync.rm(dir, { recursive: true, force: true });
 		}
 	});
 
 	test("settles an unresolved yield call when the Task is finished", async () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-yield-"));
+		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "hub-yield-"));
 		try {
 			const file = path.join(dir, "session.jsonl");
 			const messages = [
@@ -430,12 +459,12 @@ describe("Agent Hub main-transcript parity", () => {
 			expect(text).not.toContain("pending");
 			overlay.dispose();
 		} finally {
-			fs.rmSync(dir, { recursive: true, force: true });
+			await fsAsync.rm(dir, { recursive: true, force: true });
 		}
 	});
 
 	test("shows received and sent IRC bodies from the subagent point of view", async () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-irc-pov-"));
+		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "hub-irc-pov-"));
 		try {
 			const file = path.join(dir, "session.jsonl");
 			const messages = [
@@ -467,7 +496,7 @@ describe("Agent Hub main-transcript parity", () => {
 			expect(text).toContain("sent body");
 			overlay.dispose();
 		} finally {
-			fs.rmSync(dir, { recursive: true, force: true });
+			await fsAsync.rm(dir, { recursive: true, force: true });
 		}
 	});
 });

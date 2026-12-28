@@ -608,7 +608,7 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 	});
 
 	test("invalidates rich rows when an assistant component repaints after async image conversion", async () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "observer-rich-repaint-"));
+		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-rich-repaint-"));
 		const originalImageProtocol = TERMINAL.imageProtocol;
 		try {
 			const webpBase64 = Buffer.from(
@@ -672,12 +672,12 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 			}
 		} finally {
 			setTerminalImageProtocol(originalImageProtocol);
-			fs.rmSync(dir, { recursive: true, force: true });
+			await fsAsync.rm(dir, { recursive: true, force: true });
 		}
 	});
 
 	test("invalidates assistant layouts when PNG read images are appended incrementally", async () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "observer-png-append-"));
+		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-png-append-"));
 		const originalImageProtocol = TERMINAL.imageProtocol;
 		try {
 			const pngBase64 =
@@ -738,7 +738,7 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 			}
 		} finally {
 			setTerminalImageProtocol(originalImageProtocol);
-			fs.rmSync(dir, { recursive: true, force: true });
+			await fsAsync.rm(dir, { recursive: true, force: true });
 		}
 	});
 
@@ -806,7 +806,7 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 	});
 
 	test("rebuilds assistant children when thinking visibility is toggled", async () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "observer-thinking-toggle-"));
+		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-thinking-toggle-"));
 		try {
 			const file = path.join(dir, "session.jsonl");
 			await Bun.write(
@@ -835,12 +835,12 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 				overlay.dispose();
 			}
 		} finally {
-			fs.rmSync(dir, { recursive: true, force: true });
+			await fsAsync.rm(dir, { recursive: true, force: true });
 		}
 	});
 
 	test("renders pending read calls before their results arrive", async () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "observer-pending-read-"));
+		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-pending-read-"));
 		try {
 			const file = path.join(dir, "session.jsonl");
 			await Bun.write(
@@ -862,12 +862,12 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 				overlay.dispose();
 			}
 		} finally {
-			fs.rmSync(dir, { recursive: true, force: true });
+			await fsAsync.rm(dir, { recursive: true, force: true });
 		}
 	});
 
 	test("preserves explicit collapsed state across component rebuilds", async () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "observer-collapsed-rebuild-"));
+		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-collapsed-rebuild-"));
 		try {
 			const file = path.join(dir, "session.jsonl");
 			await Bun.write(
@@ -898,7 +898,7 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 				overlay.dispose();
 			}
 		} finally {
-			fs.rmSync(dir, { recursive: true, force: true });
+			await fsAsync.rm(dir, { recursive: true, force: true });
 		}
 	});
 
