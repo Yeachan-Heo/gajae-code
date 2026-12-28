@@ -4530,6 +4530,14 @@ test.each([
 			socket.addEventListener("open", () => resolve(), { once: true });
 			socket.addEventListener("error", () => reject(new Error("WS error")), { once: true });
 		});
+		// The native server emits hello only after it has registered this exact
+		// connection. Wait for that handshake before sending the first control
+		// request, otherwise a loaded runner can dispatch into an unregistered
+		// socket and leave the request waiting until the test deadline.
+		await waitFor(
+			() => frames.some(frame => frame.type === "hello" && typeof frame.connectionId === "string"),
+			"SDK hello",
+		);
 		const control = async (
 			id: string,
 			operation: string,
