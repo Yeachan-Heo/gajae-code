@@ -340,7 +340,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 254 binds native file publication to the terminal generation.
  * Generation 255 verifies the staged transcript generation before native moves.
  */
-export const DAEMON_GENERATION = 255;
+export const DAEMON_GENERATION = 256;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
