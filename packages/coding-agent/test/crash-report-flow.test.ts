@@ -818,7 +818,7 @@ describe("stored fingerprint compatibility", () => {
 		const v4 = computeCrashFingerprintV4({ name: "Error", message, stack });
 		const current = computeCrashFingerprint({ name: "Error", message, stack });
 		expect(v4.version).toBe(4);
-		expect(current.version).toBe(5);
+		expect(current.version).toBe(6);
 		expect(v4.fingerprint).not.toBe(current.fingerprint);
 
 		const dir = await tempDirs.mkdtemp(path.join(os.tmpdir(), "gjc-crash-flow-"));

@@ -13,6 +13,9 @@ import {
 	captureProviderSendCredentialSnapshot,
 	createProviderSendFreshness,
 	resolveProviderSendCredential,
+	sameModelConfiguration,
+	sameModelDefinition,
+	sameModelDispatchConfiguration,
 } from "../src/session/provider-send-freshness";
 import { MODEL_UNAVAILABLE_RECOVERY_MESSAGE, ModelUnavailableError } from "../src/setup/model-onboarding-guidance";
 
@@ -79,6 +82,61 @@ describe("provider send freshness fence", () => {
 		} finally {
 			lookup.mockRestore();
 		}
+	});
+
+	test("accepts descriptive metadata changes but refuses operational or request/context metadata at handoff", async () => {
+		const { registry } = await setup();
+		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
+		const descriptive: typeof model = {
+			...model,
+			cost: { input: 9, output: 9, cacheRead: 9, cacheWrite: 9 },
+			longContextPricing: { threshold: 100_000, cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4 } },
+			premiumMultiplier: 4,
+			priority: 77,
+			advertisedCapabilities: true,
+		};
+		const descriptiveLookup = vi.spyOn(registry, "getCurrentModelRow").mockReturnValue(descriptive);
+		try {
+			const freshness = createProviderSendFreshness(registry, model, undefined)!;
+			const finalize = await freshness(dispatch);
+			if (typeof finalize !== "function") throw new Error("Missing transport handoff");
+			finalize();
+			expect(sameModelConfiguration(registry, model, descriptive)).toBe(true);
+			expect(sameModelDefinition(registry, model, descriptive)).toBe(false);
+			expect(sameModelDefinition(registry, model, { ...model })).toBe(true);
+		} finally {
+			descriptiveLookup.mockRestore();
+		}
+
+		const localMetadataPatches: Array<Partial<typeof model>> = [
+			{ contextWindow: model.contextWindow + 1_000 },
+			{ maxTokens: model.maxTokens + 100 },
+			{ maxTokensSource: model.maxTokensSource === "configured" ? "discovered" : "configured" },
+			{ thinking: { mode: "budget", budget: 12_345 } as unknown as typeof model.thinking },
+			{ reasoning: !model.reasoning },
+			{ input: model.input.includes("image") ? ["text"] : ["text", "image"] },
+			{ output: model.output?.includes("image") ? ["text"] : ["image"] },
+			{ name: "Renamed Model" },
+			{ contextPromotionTarget: "other-model" },
+			{ streamIdleTimeoutMs: 12_345 },
+		];
+		for (const patch of localMetadataPatches) {
+			const changed = { ...model, ...patch } as typeof model;
+			const lookup = vi.spyOn(registry, "getCurrentModelRow").mockReturnValue(changed);
+			try {
+				const freshness = createProviderSendFreshness(registry, model, undefined)!;
+				expect(sameModelConfiguration(registry, model, changed)).toBe(false);
+				expect(sameModelDispatchConfiguration(registry, model, changed)).toBe(true);
+				await expect(freshness(dispatch)).rejects.toBeInstanceOf(ModelUnavailableError);
+			} finally {
+				lookup.mockRestore();
+			}
+		}
+
+		const strict = { ...model, headers: { ...(model.headers ?? {}), "x-future": "1" } } as typeof model;
+		expect(sameModelConfiguration(registry, model, strict)).toBe(false);
+		const unknown = { ...model, futureRequestField: { enabled: true } } as unknown as typeof model;
+		expect(sameModelConfiguration(registry, model, unknown)).toBe(false);
 	});
 
 	test("waits for a pending commit, then refuses a superseded catalog row", async () => {
