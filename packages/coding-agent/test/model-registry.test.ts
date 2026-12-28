@@ -7424,6 +7424,43 @@ describe("ModelRegistry", () => {
 			).toBe(true);
 		});
 	});
+	describe("disableImplicitDiscovery", () => {
+		test("skips inferred OpenAI models-list discovery and preserves seeded models", async () => {
+			writeRawModelsConfig({
+				providers: {
+					haryai: {
+						baseUrl: "https://api.haryai.com/v1",
+						apiKey: "TEST_KEY",
+						api: "openai-completions",
+						disableImplicitDiscovery: true,
+						models: [{ id: "deepseek-flash", contextWindow: 1_048_576, maxTokens: 384_000 }],
+					},
+				},
+			});
+
+			let modelsListRequests = 0;
+			using _hook = hookFetch(() => {
+				modelsListRequests++;
+				throw new Error("disabled implicit discovery must not request /models");
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				expect(registry.getError()).toBeUndefined();
+				expect(registry.mayDiscoverModels("haryai")).toBe(false);
+				await registry.refreshProvider("haryai", "online");
+				expect(modelsListRequests).toBe(0);
+				expect(registry.find("haryai", "deepseek-flash")).toMatchObject({
+					contextWindow: 1_048_576,
+					maxTokens: 384_000,
+				});
+				expect(getModelsForProvider(registry, "haryai").map(model => model.id)).toEqual(["deepseek-flash"]);
+			} finally {
+				await registry.dispose();
+			}
+		});
+	});
 	describe("disableStrictTools", () => {
 		test("custom provider with models gets disableStrictTools merged into compat", () => {
 			writeRawModelsJson({

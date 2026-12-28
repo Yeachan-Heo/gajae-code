@@ -1163,6 +1163,53 @@ describe("SDK secure-local provider setup controls", () => {
 		expect(refreshModes).toEqual(["offline"]);
 	});
 
+	it("publishes a durable save after retirement while the commit reload is gated", async () => {
+		useRealRefresh();
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({
+				providers: {
+					ollama: {
+						baseUrl: "http://127.0.0.1:11434",
+						api: "openai-responses",
+						auth: "none",
+						models: [{ id: "old-model" }],
+					},
+				},
+			}),
+		);
+		await registry.refresh("offline");
+		const renamed = Promise.withResolvers<void>();
+		const rename = fsSync.renameSync;
+		const renameSpy = spyOn(fsSync, "renameSync").mockImplementation((from, to) => {
+			const result = rename(from, to);
+			if (String(to) === modelsPath) renamed.resolve();
+			return result;
+		});
+		restore.push(() => renameSpy.mockRestore());
+		const releaseHolder = await registry.reserveSavedModelRestore("provider-setup-close");
+		const baseUrl = "http://127.0.0.1:39991/v1";
+		const pending = controls
+			.execute("provider.endpoint.set", { provider: "ollama", values: { baseUrl } })
+			.catch((error: unknown) => error);
+		try {
+			await renamed.promise;
+			const closing = controls.close();
+			releaseHolder();
+			await closing;
+			expect(await pending).toMatchObject({ provider: "ollama", saved: true });
+		} finally {
+			releaseHolder();
+		}
+		await registry.pendingSavedModelCommit();
+		expect(registry.hasPendingSavedModelCommit()).toBe(false);
+		expect(registry.hasFailedSavedModelCommit()).toBe(false);
+		expect(registry.find("ollama", "old-model")?.baseUrl).toBe(baseUrl);
+		const releaseDispatch = registry.reserveModelDispatch();
+		expect(releaseDispatch).toBeDefined();
+		releaseDispatch?.();
+	});
+
 	it("asks to confirm any origin change and refuses a pasted key on a broker-backed store", async () => {
 		await Bun.write(modelsPath, "providers:\n  litellm:\n    baseUrl: https://first.litellm.example.test/v1\n");
 		// A snapshot-backed store, like the credential broker client: inventory answers from the last
