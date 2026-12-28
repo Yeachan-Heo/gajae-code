@@ -42,6 +42,7 @@ const CODEX_PREVIEW_UNAVAILABLE = "The video preview is unavailable. Attach the 
 const CODEX_FRAME_LIMIT =
 	"The Codex video reader supports at most 12 frames. Use a shorter interval or lower frame rate.";
 const AUDIO_LIMIT = "The video reader supports at most 20 minutes of audio. Use a shorter interval.";
+const SELECTION_MAX_FRAMES = 8;
 // Never let a file masquerade as a playlist, concat script or network stream.
 const VIDEO_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf";
 
@@ -77,6 +78,7 @@ interface ProbeStream {
 interface VideoInfo {
 	metadata: VideoMetadataWireOutput;
 	stream: number;
+	startTime: number;
 	scalePixels: boolean;
 }
 
@@ -86,6 +88,8 @@ export interface VideoReadSegmentRequest {
 	readonly modalities: readonly ("frames" | "audio")[];
 	readonly frames?: VideoReadFrameOptions | null;
 }
+
+export type VideoSelection = { frame: number } | { seconds: number } | { startSeconds: number; endSeconds: number };
 
 export interface VideoReadExecutionOptions {
 	readonly signal?: AbortSignal;
@@ -151,9 +155,8 @@ async function probe(input: VideoInput): Promise<VideoInfo> {
 		if (bytes > 8 * 1024 * 1024) throw new MediaDiagnostic(PROBE_FAILED);
 		chunks.push(chunk);
 	});
-	const { streams, format }: { streams: ProbeStream[]; format: { duration?: string } } = JSON.parse(
-		Buffer.concat(chunks).toString(),
-	);
+	const { streams, format }: { streams: ProbeStream[]; format: { duration?: string; start_time?: string } } =
+		JSON.parse(Buffer.concat(chunks).toString());
 	const videos = streams.filter(s => s.codec_type === "video" && s.disposition?.attached_pic !== 1);
 	const video = videos.find(s => s.disposition?.default === 1) ?? videos[0];
 	if (!video) throw new MediaDiagnostic("The file has no video stream.");
@@ -181,6 +184,7 @@ async function probe(input: VideoInput): Promise<VideoInfo> {
 			has_audio: streams.some(s => s.codec_type === "audio"),
 		},
 		stream: video.index,
+		startTime: Number(format.start_time) || 0,
 		scalePixels: aspect !== 1,
 	};
 }
@@ -201,13 +205,20 @@ async function readFrames(
 	remaining: number,
 	// Codex seeks individual samples instead of decoding a whole long recording.
 	singleFrameMaxSide?: number,
-) {
+	// Exact decoded positions need ffmpeg's frame-index selector, never average-fps arithmetic.
+	exactFrameIndex?: number,
+): Promise<{ frames: NonNullable<VideoReadMediaWireOutput["frames"]>; remaining: number }> {
 	const { fps, crop, size } = options;
 	if (!Number.isFinite(fps) || fps <= 0) throw new MediaDiagnostic("Choose a positive frame rate.");
-	const count = singleFrameMaxSide ? 1 : Math.ceil((end - start) * fps);
+	const exactFrame = exactFrameIndex !== undefined;
+	const count = exactFrame || singleFrameMaxSide ? 1 : Math.ceil((end - start) * fps);
 	if (count > MAX_VIDEO_FRAMES || remaining <= 0) throw new MediaDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
 	const { width, height } = info.metadata;
-	const filters = singleFrameMaxSide ? [] : [`fps=${fps}:start_time=0:round=near`];
+	const filters = exactFrame
+		? [`select=eq(n\\,${exactFrameIndex})`]
+		: singleFrameMaxSide
+			? []
+			: [`fps=${fps}:start_time=0:round=near`];
 	if (info.scalePixels) filters.push(`scale=${width}:${height}:flags=bilinear`);
 	if (crop) {
 		const { x, y, width: w, height: h } = crop;
@@ -251,8 +262,7 @@ async function readFrames(
 			start.toFixed(6),
 			"-i",
 			input.arg,
-			"-t",
-			(end - start).toFixed(6),
+			...(exactFrame ? [] : ["-t", (end - start).toFixed(6)]),
 			"-map",
 			`0:${info.stream}`,
 			...(filters.length ? ["-vf", filters.join(",")] : []),
@@ -296,9 +306,58 @@ async function readFrames(
 			}
 		},
 	);
-	if (jpeg || (!frames.length && !singleFrameMaxSide))
+	if (jpeg || (!frames.length && !singleFrameMaxSide && !exactFrame))
 		throw new MediaDiagnostic("No complete frame falls inside this interval. Try a wider interval.");
 	return { frames, remaining };
+}
+
+/** Read one decoded frame's real presentation time. ffprobe streams frame lines, so stop as
+ * soon as the requested decoded index appears; callers fall back to an approximation on failure. */
+async function probeFrameTimestamp(
+	input: VideoInput,
+	info: VideoInfo,
+	frameIndex: number,
+): Promise<number | undefined> {
+	let found: number | undefined;
+	let buffered = "";
+	// Unlike CSV line offsets, explicit frame indexes survive missing PTS and SEI side data.
+	const prefix = `frames.frame.${frameIndex}.best_effort_timestamp_time=`;
+	const stop = new MediaDiagnostic("Frame timestamp located.");
+	try {
+		await decode(
+			input,
+			"ffprobe",
+			[
+				"-select_streams",
+				String(info.stream),
+				"-show_frames",
+				"-show_entries",
+				"frame=best_effort_timestamp_time",
+				"-of",
+				"flat",
+				input.arg,
+			],
+			chunk => {
+				buffered += Buffer.from(chunk).toString();
+				let newline = buffered.indexOf("\n");
+				while (newline >= 0) {
+					const line = buffered.slice(0, newline).trim();
+					buffered = buffered.slice(newline + 1);
+					if (line.startsWith(prefix)) {
+						// ffmpeg input -ss is relative to the container start, not the raw stream PTS.
+						const seconds = Number(line.slice(prefix.length).replaceAll('"', "")) - info.startTime;
+						if (Number.isFinite(seconds)) found = Math.max(0, seconds);
+						throw stop;
+					}
+					newline = buffered.indexOf("\n");
+				}
+			},
+		);
+	} catch (error) {
+		if (input.signal?.aborted) throw new MediaDiagnostic(CANCELLED);
+		if (error !== stop) return undefined;
+	}
+	return found;
 }
 
 function codexPreviewTimestamps(duration: number, sourceFps: number): number[] {
@@ -351,25 +410,25 @@ export async function prepareCodexVideo(
 	reference: VideoReferenceContent,
 	signal?: AbortSignal,
 ): Promise<VideoReferenceContent> {
-	const codexPreview = await withVideo(reference, signal, async (input, info) => {
-		const timestamps = codexPreviewTimestamps(info.metadata.duration_seconds, info.metadata.source_fps ?? 0);
-		const frames = await sampleCodexFrames(
-			input,
-			info,
-			timestamps,
-			info.metadata.duration_seconds,
-			{ fps: 1 },
-			CODEX_PREVIEW_MAX_INLINE_BYTES,
-			CODEX_PREVIEW_MAX_SIDE,
-		);
-		return {
-			durationSeconds: info.metadata.duration_seconds,
-			width: info.metadata.width,
-			height: info.metadata.height,
+	const result = await readVideoSelection(reference, undefined, { signal });
+	if (typeof result === "string") return { ...reference, codexPreview: result };
+	return withVideoPreview(reference, result.metadata, result.frames);
+}
+
+export function withVideoPreview(
+	reference: VideoReferenceContent,
+	metadata: VideoMetadataWireOutput,
+	frames: NonNullable<VideoReadMediaWireOutput["frames"]>,
+): VideoReferenceContent {
+	return {
+		...reference,
+		codexPreview: {
+			durationSeconds: metadata.duration_seconds,
+			width: metadata.width,
+			height: metadata.height,
 			frames,
-		};
-	});
-	return { ...reference, codexPreview };
+		},
+	};
 }
 
 /** Explicit Codex follow-up for sampled frames and/or audio. Never resolves model paths. */
@@ -484,6 +543,113 @@ async function readAudio(
 	if (audio.size > maxBytes) throw new MediaDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
 	if (audio.size < 600) throw new MediaDiagnostic("The decoder produced too little audio for this interval.");
 	return prefix + (await audio.bytes()).toBase64();
+}
+
+/** Approximate CFR placement only when ffprobe cannot report the decoded frame's real time. */
+function approximateFrameTimestamp(frameIndex: number, metadata: VideoMetadataWireOutput): number {
+	const fps = metadata.source_fps ?? 0;
+	const seconds = fps > 0 ? frameIndex / fps : 0;
+	return Math.min(metadata.duration_seconds, Math.max(0, seconds));
+}
+
+function selectionRangeTimestamps(start: number, end: number, sourceFps?: number | null): number[] {
+	const fps = sourceFps && Number.isFinite(sourceFps) && sourceFps > 0 ? sourceFps : 1;
+	const count = Math.min(SELECTION_MAX_FRAMES, Math.max(1, Math.ceil((end - start) * fps)));
+	const step = (end - start) / count;
+	return Array.from({ length: count }, (_, index) => start + index * step);
+}
+
+/** Resolve explicit frame, timestamp, or bounded interval selections into wire frames. */
+export function readVideoSelection(
+	reference: VideoReferenceContent,
+	selection: VideoSelection | undefined,
+	options?: VideoReadExecutionOptions,
+): Promise<{ metadata: VideoMetadataWireOutput; frames: NonNullable<VideoReadMediaWireOutput["frames"]> } | string> {
+	return withVideo(reference, options?.signal, async (input, info) => {
+		const limit = selection ? CODEX_FOLLOWUP_MAX_INLINE_BYTES : CODEX_PREVIEW_MAX_INLINE_BYTES;
+		const remaining = Math.min(options?.remainingInlineBytes ?? limit, limit);
+		if (!Number.isFinite(remaining) || remaining <= 0) throw new MediaDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
+		if (!selection) {
+			const { metadata } = info;
+			const timestamps = codexPreviewTimestamps(metadata.duration_seconds, metadata.source_fps ?? 0);
+			const frames = await sampleCodexFrames(
+				input,
+				info,
+				timestamps,
+				metadata.duration_seconds,
+				{ fps: 1 },
+				remaining,
+				CODEX_PREVIEW_MAX_SIDE,
+			);
+			return { metadata, frames };
+		}
+		if ("frame" in selection) {
+			const frameIndex = selection.frame;
+			if (!Number.isSafeInteger(frameIndex) || frameIndex < 0)
+				throw new MediaDiagnostic("Choose a non-negative whole frame number.");
+			const { metadata } = info;
+			let read: { frames: NonNullable<VideoReadMediaWireOutput["frames"]>; remaining: number };
+			try {
+				read = await readFrames(
+					input,
+					info,
+					0,
+					metadata.duration_seconds,
+					{ fps: 1 },
+					remaining,
+					CODEX_FOLLOWUP_MAX_SIDE,
+					frameIndex,
+				);
+			} catch (error) {
+				if (error instanceof MediaDiagnostic && error.message === READ_FAILED)
+					throw new MediaDiagnostic("Choose a frame number inside the video.");
+				throw error;
+			}
+			const frame = read.frames[0];
+			if (!frame) throw new MediaDiagnostic("Choose a frame number inside the video.");
+			const observed = await probeFrameTimestamp(input, info, frameIndex);
+			return {
+				metadata,
+				frames: [{ ...frame, timestamp_seconds: observed ?? approximateFrameTimestamp(frameIndex, metadata) }],
+			};
+		}
+		if ("seconds" in selection) {
+			const timestamp = selection.seconds;
+			const { metadata } = info;
+			if (!Number.isFinite(timestamp) || timestamp < 0 || timestamp >= metadata.duration_seconds)
+				throw new MediaDiagnostic("Choose a timestamp inside the video.");
+			const frames = await sampleCodexFrames(
+				input,
+				info,
+				[timestamp],
+				metadata.duration_seconds,
+				{ fps: 1 },
+				remaining,
+				CODEX_FOLLOWUP_MAX_SIDE,
+			);
+			return { metadata, frames };
+		}
+		if ("startSeconds" in selection && "endSeconds" in selection) {
+			const start = selection.startSeconds;
+			const requestedEnd = selection.endSeconds;
+			if (!Number.isFinite(start) || !Number.isFinite(requestedEnd))
+				throw new MediaDiagnostic("Specify a finite start and end time.");
+			const { metadata } = info;
+			const end = Math.min(requestedEnd, metadata.duration_seconds);
+			if (start < 0 || start >= end) throw new MediaDiagnostic("Choose a nonempty interval inside the video.");
+			const frames = await sampleCodexFrames(
+				input,
+				info,
+				selectionRangeTimestamps(start, end, metadata.source_fps),
+				end,
+				{ fps: 1 },
+				remaining,
+				CODEX_FOLLOWUP_MAX_SIDE,
+			);
+			return { metadata, frames };
+		}
+		throw new MediaDiagnostic("Choose a frame, timestamp, or interval.");
+	});
 }
 
 export function executeVideoRead(

@@ -8,6 +8,7 @@
 import type * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { AgentMessage } from "@gajae-code/agent-core";
 import type { VideoReferenceContent } from "@gajae-code/ai/core";
 
 const VIDEO_MIME_BY_EXT: Record<string, string> = {
@@ -31,6 +32,22 @@ export function videoFileIdentity(
 		return `${stat.ino}:${stat.birthtimeNs}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 	}
 	return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+/** Resolve only structured attachments on the active branch, never paths from tool text or arguments. */
+export function attachedVideos(message: AgentMessage): VideoReferenceContent[] {
+	if (message.role === "user") return message.videoReferences ?? [];
+	if (message.role === "fileMention") return message.files.flatMap(file => (file.video ? [file.video] : []));
+	if (
+		message.role === "toolResult" &&
+		message.toolName === "read" &&
+		!message.isError &&
+		message.providerMetadata?.type === "video_file"
+	) {
+		const reference = message.providerMetadata.output?.reference;
+		if (reference?.type === "video" && reference.sourceIdentity) return [reference];
+	}
+	return [];
 }
 
 /** Container MIME for a video path, or undefined for a non-video path. */
