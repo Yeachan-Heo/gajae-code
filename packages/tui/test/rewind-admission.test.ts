@@ -12,7 +12,7 @@ const psmuxMarkers = {
 	TMUX_PANE: "%0",
 };
 
-function appleTerminalReflow(markers: NodeJS.ProcessEnv = {}) {
+function appleTerminal(markers: NodeJS.ProcessEnv = {}) {
 	const saved = new Map(
 		[
 			"TERM_PROGRAM",
@@ -38,7 +38,7 @@ function appleTerminalReflow(markers: NodeJS.ProcessEnv = {}) {
 		Bun.env.TERM_PROGRAM = "Apple_Terminal";
 		Bun.env.TERM = "xterm-256color";
 		Object.assign(Bun.env, markers);
-		return new ProcessTerminal().resizeReflow;
+		return new ProcessTerminal();
 	} finally {
 		for (const [key, value] of saved) {
 			if (value === undefined) delete Bun.env[key];
@@ -56,9 +56,14 @@ describe("rewind admission", () => {
 			{ ...psmuxMarkers, TMUX: "/custom/socket,5678,0", TERM: "tmux-256color" },
 		]) {
 			expect(isUnderTerminalMultiplexer(markers)).toBe(true);
-			expect(appleTerminalReflow(markers)).toBeUndefined();
+			const host = appleTerminal(markers);
+			expect(host.resizeReflow).toBeUndefined();
+			expect(host.resizeAnchor).toBe(markers.PSMUX_SESSION || markers.TMUX ? "top" : undefined);
 		}
-		expect(appleTerminalReflow({ GJC_TMUX_LAUNCHED: "1", TMUX: "/tmp/tmux-501/default,123,0" })).toBe("all");
+		const tmux = appleTerminal({ GJC_TMUX_LAUNCHED: "1", TMUX: "/tmp/tmux-501/default,123,0" });
+		expect(tmux.resizeReflow).toBe("all");
+		expect(tmux.resizeAnchor).toBeUndefined();
+		expect(appleTerminal({ TERM_PROGRAM: "herdr" }).resizeAnchor).toBe("bottom");
 	});
 
 	for (const mode of [
@@ -488,13 +493,18 @@ describe("anchored conversation during normal CLI interaction", () => {
 		["editor", false, 28, false],
 		["retained border", false, 28, false],
 		["bottom", false, 14, false],
+		["psmux", false, 14, true],
+		["psmux", true, 64, true],
 		["bottom", true, 39, false],
 		["bottom", true, 64, false],
 		["editor", true, 28, true],
 	] as const) {
 		it(`keeps a 32×12 → 20×16 split intact (${cursor}, ${size} columns, mask=${mask}, clip=${clip})`, async () => {
 			class Host extends VirtualTerminal {
-				readonly resizeKeepsBottom = cursor === "retained border";
+				override readonly resizeReflow: VirtualTerminal["resizeReflow"] =
+					cursor === "psmux" ? undefined : clip ? "clip" : "except-cursor";
+				readonly resizeAnchor: "top" | "bottom" | undefined =
+					cursor === "psmux" ? "top" : cursor === "retained border" ? "bottom" : undefined;
 			}
 			const term = new Host(32, 12, { isProcessTerminal: true, windowsMode: clip });
 			const tui = new TUI(term, undefined, { widthSettleMs: 5 });
@@ -504,7 +514,9 @@ describe("anchored conversation during normal CLI interaction", () => {
 			const footer = {
 				render: () => [
 					...(busy ? ["working", "cancel"] : []),
-					...(cursor === "bottom" ? ["editor", `${CURSOR_MARKER}border`] : [`${CURSOR_MARKER}editor`, "border"]),
+					...(cursor === "bottom" || cursor === "psmux"
+						? ["editor", `${CURSOR_MARKER}border`]
+						: [`${CURSOR_MARKER}editor`, "border"]),
 				],
 				invalidate() {},
 			};
@@ -560,7 +572,12 @@ describe("anchored conversation during normal CLI interaction", () => {
 				tui.setViewportOutputSource({ identity: "chat", revision: 2n });
 				await term.waitForRender();
 				check();
-				if (term.resizeKeepsBottom) {
+				if (term.resizeAnchor === "top") {
+					// psmux drops the bottom on shrink. Park xterm above the cut
+					// and discard those cells so it doesn't archive the top instead.
+					term.write("\x1b[13;1H\x1b[J\x1b[H");
+					await term.flush();
+				} else if (term.resizeAnchor === "bottom") {
 					// Model a pane that preserves the line under the IME caret.
 					term.write("\x1b[16;1H");
 					await term.flush();
@@ -881,7 +898,7 @@ describe("anchored conversation during normal CLI interaction", () => {
 				const psmux = mode === "suspended psmux" || mode === "psmux";
 				const markers = mode.endsWith("disabled markers") ? { TMUX: "0", STY: "off" } : {};
 				class ProfileTerminal extends VirtualTerminal {
-					override readonly resizeReflow = appleTerminalReflow(psmux ? psmuxMarkers : markers);
+					override readonly resizeReflow = appleTerminal(psmux ? psmuxMarkers : markers).resizeReflow;
 				}
 				const reflowCursorLine = mode.endsWith("with cursor reflow");
 				const Host =

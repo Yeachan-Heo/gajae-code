@@ -7198,6 +7198,8 @@ export class TUI extends Container {
 			if (transcriptRebuildPending || transcriptIdentityReplaced) this.#archivedMask = undefined;
 			const overlap = Math.max(0, this.#liveOverlapEnd - prevViewportTop);
 			const oldBottom = prevViewportTop + frontierPreviousHeight - 1;
+			// psmux grows and clips at the bottom without moving history in either direction.
+			const fixedTop = this.terminal.resizeAnchor === "top";
 			const narrowerReflow =
 				anchoredBody &&
 				!this.#mayClipOnResize() &&
@@ -7211,6 +7213,7 @@ export class TUI extends Container {
 				!reviewingHistory &&
 				!initialRender &&
 				!this.#handoffHeight &&
+				!fixedTop &&
 				this.terminal.resizeReflow !== "clip" &&
 				frontierPreviousHeight > 0 &&
 				height > frontierPreviousHeight
@@ -7255,7 +7258,7 @@ export class TUI extends Container {
 			// On split restore Herdr keeps the border below the IME cursor.
 			// A nested multiplexer may instead drop it and keep only the cursor.
 			const retainedBottom =
-				this.terminal.resizeKeepsBottom && width > frontierPreviousWidth && overlap > 0
+				this.terminal.resizeAnchor === "bottom" && width > frontierPreviousWidth && overlap > 0
 					? oldBottom
 					: hardwareCursorRow;
 			const maskBoundary = this.#nativeScrollbackViewportTop;
@@ -7265,6 +7268,7 @@ export class TUI extends Container {
 				!reviewingHistory &&
 				(wasLiveTailActive || transcriptRebuildPending || anchoredBody) &&
 				(frontierPreviousWidth === width || anchoredBody) &&
+				!fixedTop &&
 				frontierPreviousHeight > height &&
 				retainedBottom >= prevViewportTop + height
 			) {
