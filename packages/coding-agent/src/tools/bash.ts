@@ -2020,9 +2020,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			activity,
 		}: BashToolInput,
 		signal?: AbortSignal,
-		onUpdate?: AgentToolUpdateCallback<BashToolDetails>,
+		observer?: AgentToolUpdateCallback<BashToolDetails>,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<BashToolDetails>> {
+		// A void callback may still return a promise. Keep synchronous throws on
+		// their existing cleanup path, but never await or leak an async rejection.
+		const onUpdate: AgentToolUpdateCallback<BashToolDetails> | undefined = observer
+			? frame => {
+					const pending: unknown = observer(frame);
+					if (pending !== undefined)
+						void Promise.resolve(pending).catch(() => logger.warn("Bash progress observer rejected"));
+				}
+			: undefined;
 		if (awaitRequested && !asyncRequested) throw new ToolError("await:true requires async:true.");
 
 		if (asyncRequested && !this.#asyncEnabled) {
