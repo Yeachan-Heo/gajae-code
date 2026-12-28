@@ -305,13 +305,20 @@ export interface ArtifactAttemptTicket {
 	readonly generation: string;
 	readonly group: string;
 	readonly manifestSha256: string;
+	/** Per-attempt secret. Keep in private owner state, never in a transcript, log or journal. */
+	readonly journalKey: string;
 }
 
 // 4096 slots of at most 64 ASCII tool bytes, 64 digest bytes and bounded numeric fields.
 const MAX_ATTEMPT_BYTES = 1024 * 1024;
 
-function manifestDigest(generation: string, group: string, slots: ArtifactGroupExpectation["slots"]): string {
-	return hash(JSON.stringify({ version: 1, generation, group, slots }));
+function manifestDigest(
+	generation: string,
+	group: string,
+	slots: ArtifactGroupExpectation["slots"],
+	journalKey: string,
+): string {
+	return hash(JSON.stringify({ version: 1, generation, group, slots, keyId: hash(journalKey) }));
 }
 
 /** Issue once per isolated attempt. This does not allocate IDs or touch the filesystem. */
@@ -322,15 +329,23 @@ export function createArtifactAttemptTicket(
 	const { generation } = binding;
 	const group = crypto.randomUUID();
 	const { manifest } = prepareGroup(slots);
-	return Object.freeze({ generation, group, manifestSha256: manifestDigest(generation, group, manifest) });
+	const journalKey = crypto.randomBytes(32).toString("hex");
+	return Object.freeze({
+		generation,
+		group,
+		journalKey,
+		manifestSha256: manifestDigest(generation, group, manifest, journalKey),
+	});
 }
 
 function attemptLocation(binding: ArtifactNamespaceBinding, input: ArtifactAttemptTicket) {
-	const { generation, group, manifestSha256 } = input;
+	const { generation, group, manifestSha256, journalKey } = input;
 	if (
 		generation !== binding.generation ||
 		typeof group !== "string" ||
 		!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(group) ||
+		typeof journalKey !== "string" ||
+		!/^[0-9a-f]{64}$/.test(journalKey) ||
 		typeof manifestSha256 !== "string" ||
 		!/^[0-9a-f]{64}$/.test(manifestSha256)
 	)
@@ -339,12 +354,15 @@ function attemptLocation(binding: ArtifactNamespaceBinding, input: ArtifactAttem
 	// Use every UUID bit in the leaf name, not just the bucket prefix.
 	const hex = group.replaceAll("-", "");
 	const key = `+0.shards/${hex.slice(0, 12).match(/../g)!.join("/")}`;
-	return { generation, group, manifestSha256, key, name: `${BigInt(`0x${hex}`)}.intent` };
+	return { generation, group, manifestSha256, journalKey, key, name: `${BigInt(`0x${hex}`)}.intent` };
 }
 
-function encodeAttempt({ transaction, slots }: ArtifactGroupExpectation): Buffer {
+function encodeAttempt({ transaction, slots }: ArtifactGroupExpectation, journalKey: string): Buffer {
+	// The start ID is assigned after ticket issuance. Authenticate the complete
+	// reservation so recomputing a public checksum cannot redirect inspection.
 	const record = { version: 1, transaction, slots };
-	return Buffer.from(JSON.stringify({ ...record, checksum: hash(JSON.stringify(record)) }));
+	const mac = crypto.createHmac("sha256", Buffer.from(journalKey, "hex")).update(JSON.stringify(record)).digest("hex");
+	return Buffer.from(JSON.stringify({ ...record, mac }));
 }
 
 /**
@@ -358,9 +376,12 @@ export function publishJournaledArtifactGroup(
 	ticket: ArtifactAttemptTicket,
 	slots: readonly (ArtifactGroupBody | null)[],
 ): ArtifactGroupIdentity {
-	const { generation, group, manifestSha256, key, name } = attemptLocation(binding, ticket);
+	const { generation, group, manifestSha256, journalKey, key, name } = attemptLocation(binding, ticket);
 	const prepared = prepareGroup(slots);
-	if (manifestDigest(generation, group, prepared.manifest) !== manifestSha256 || binding.generation !== generation)
+	if (
+		manifestDigest(generation, group, prepared.manifest, journalKey) !== manifestSha256 ||
+		binding.generation !== generation
+	)
 		throw new Error("artifact_attempt_manifest_changed");
 	let journal: ManagedSessionDescendantStore | undefined;
 	let proof: ArtifactGroupLeafRead | undefined;
@@ -376,7 +397,7 @@ export function publishJournaledArtifactGroup(
 			prepared,
 			group,
 			expectation => {
-				const bytes = encodeAttempt(expectation);
+				const bytes = encodeAttempt(expectation, journalKey);
 				if (bytes.length > MAX_ATTEMPT_BYTES) throw new Error("artifact_attempt_capacity_exceeded");
 				journal = parent.openArtifactBucketForPublication(key);
 				proof = { bytes, fingerprint: fingerprint(journal.publishImmutableArtifact(name, bytes)) };
@@ -397,7 +418,7 @@ export function inspectJournaledArtifactGroup(
 	ticket: ArtifactAttemptTicket,
 ): ArtifactGroupInspection | { readonly status: "unknown" } {
 	try {
-		const { generation, group, manifestSha256, key, name } = attemptLocation(binding, ticket);
+		const { generation, group, manifestSha256, journalKey, key, name } = attemptLocation(binding, ticket);
 		openArtifactNamespace(parent, binding).close();
 		const root = parent.inspectArtifactBucket(key);
 		if (!root) return { status: "unknown" };
@@ -410,9 +431,11 @@ export function inspectJournaledArtifactGroup(
 			if (transaction.generation !== generation || transaction.group !== group) return { status: "unknown" };
 			const { slots } = encodeArtifactGroupIntent(transaction, raw.slots);
 			const expectation = { transaction, slots };
+			const canonical = encodeAttempt(expectation, journalKey);
 			if (
-				!encodeAttempt(expectation).equals(leaf.bytes) ||
-				manifestDigest(generation, group, slots) !== manifestSha256
+				canonical.byteLength !== leaf.bytes.byteLength ||
+				!crypto.timingSafeEqual(canonical, leaf.bytes) ||
+				manifestDigest(generation, group, slots, journalKey) !== manifestSha256
 			)
 				return { status: "unknown" };
 			const result = inspectArtifactGroupState(parent, binding, expectation);
@@ -534,9 +557,32 @@ function publishPreparedGroup(
 						)
 							throw new Error("artifact_group_changed");
 					}
+					// Match restart inspection on both sides of the visibility point. Even
+					// an empty file contradicts a reservation with no assigned body.
+					const missing = new Set<string>();
+					for (const [offset, slot] of manifest.entries()) {
+						if (slot) continue;
+						const id = start + offset;
+						const key = bucketPath(id);
+						if (missing.has(key)) continue;
+						let store = shards.get(key);
+						if (!store) {
+							const root = payload.inspectArtifactBucket(key);
+							if (!root) {
+								missing.add(key);
+								continue;
+							}
+							store = readOnlyChild(payload, root);
+							shards.set(key, store);
+						}
+						if (store.captureArtifactDescriptor(`${id}.ref`) || store.captureArtifactDescriptor(`${id}.body`))
+							throw new Error("artifact_group_gap_occupied");
+					}
 					if (!readLeaf(anchor, `${start}.intent`, intent.length, fingerprint(journal))?.equals(intent))
 						throw new Error("artifact_group_intent_changed");
 					for (const [key, store] of shards) checkBucket(payload, key, store);
+					for (const key of missing)
+						if (payload.inspectArtifactBucket(key)) throw new Error("artifact_bucket_changed");
 					verifyAttempt?.();
 					openArtifactNamespace(parent, binding).close();
 				}

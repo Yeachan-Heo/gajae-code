@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
@@ -18,7 +19,7 @@ import { type ArtifactNamespaceBinding, createArtifactNamespace } from "../src/s
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
 
 const OTHER_GENERATION = "cccccccc-ccc4-4ccc-8ccc-cccccccccccc";
-const STAGES = ["journal", "0.intent", "0.body", "1.body", "0.ref", "1.ref", "0.commit"] as const;
+const STAGES = ["before-journal", "journal", "0.intent", "0.body", "1.body", "0.ref", "1.ref", "0.commit"] as const;
 const stores: ManagedSessionDescendantStore[] = [];
 const first: ArtifactGroupBody = { tool: "bash", bytes: Buffer.from("left") };
 const second: ArtifactGroupBody = { tool: "ssh", bytes: Buffer.from("right") };
@@ -403,6 +404,35 @@ describe.skipIf(process.platform !== "linux")("journaled artifact attempts", () 
 		expect(publishArtifactGroup(parent, binding, [first]).start).toBe(4);
 	});
 
+	for (const [stop, visibility] of [
+		["0.ref", "unpublished"],
+		["0.commit", "unknown"],
+	] as const) {
+		it.serial(`rejects a gap occupied just after ${stop} without undoing publication`, async () => {
+			const { parent, binding } = await setup();
+			const slots = [first, null];
+			const ticket = createArtifactAttemptTicket(binding, slots);
+			const shard = shardPath(binding, 0);
+			const stray = path.join(shard, "1.body");
+			const publish = ManagedSessionDescendantStore.prototype.publishImmutableArtifact;
+			vi.spyOn(ManagedSessionDescendantStore.prototype, "publishImmutableArtifact").mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				leaf,
+				bytes,
+			) {
+				const result = publish.call(this, leaf, bytes);
+				if (leaf === stop) fs.closeSync(fs.openSync(stray, "wx", 0o600));
+				return result;
+			});
+			expect(() => publishJournaledArtifactGroup(parent, binding, ticket, slots)).toThrow(
+				`artifact_group_${visibility}`,
+			);
+			expect(fs.existsSync(stray)).toBe(true);
+			expect(fs.existsSync(path.join(shard, "0.commit"))).toBe(stop === "0.commit");
+			expect(inspectJournaledArtifactGroup(parent, binding, ticket).status).toBe("unknown");
+		});
+	}
+
 	it.serial("retains committed evidence after an uncertain final commit failure", async () => {
 		const { parent, binding } = await setup();
 		const slots = [first, second];
@@ -473,6 +503,25 @@ describe.skipIf(process.platform !== "linux")("journaled artifact attempts", () 
 		const secondInspection = inspectJournaledArtifactGroup(parent, binding, secondTicket);
 		expect(secondInspection.status).toBe("committed");
 		if (secondInspection.status === "committed") expect(secondInspection.transaction).toEqual(secondIdentity);
+	});
+
+	it.serial("refuses redirection to an empty range even with a recomputed public checksum", async () => {
+		const { parent, binding } = await setup();
+		const slots = [first, ...Array<null>(64).fill(null)];
+		const ticket = createArtifactAttemptTicket(binding, slots);
+		publishJournaledArtifactGroup(parent, binding, ticket, slots);
+		expect(inspectJournaledArtifactGroup(parent, binding, ticket).status).toBe("committed");
+		expect(fs.existsSync(shardPath(binding, 64))).toBe(false);
+		const file = journalFilePath(parent.dir, ticket.group);
+		const original = await Bun.file(file).text();
+		expect(original).not.toContain(ticket.journalKey);
+		const { version, transaction, slots: manifest } = JSON.parse(original);
+		const record = { version, transaction: { ...transaction, start: 128 }, slots: manifest };
+		const checksum = createHash("sha256").update(JSON.stringify(record)).digest("hex");
+		for (const auth of [{ checksum }, { mac: checksum }]) {
+			await fsp.writeFile(file, JSON.stringify({ ...record, ...auth }));
+			expect(inspectJournaledArtifactGroup(parent, binding, ticket)).toEqual({ status: "unknown" });
+		}
 	});
 
 	it.serial("returns unknown for corrupted journal bytes without repairing them", async () => {
@@ -576,6 +625,7 @@ describe.skipIf(process.platform !== "linux")("journaled artifact attempts", () 
 				const proto = ManagedSessionDescendantStore.prototype;
 				const publish = proto.publishImmutableArtifact;
 				proto.publishImmutableArtifact = function(name, bytes) {
+					if (process.env.STOP_AT === "before-journal") process.kill(process.pid, "SIGKILL");
 					const receipt = publish.call(this, name, bytes);
 					if (name === process.env.STOP_AT) process.kill(process.pid, "SIGKILL");
 					return receipt;
@@ -598,6 +648,12 @@ describe.skipIf(process.platform !== "linux")("journaled artifact attempts", () 
 				if (child.signalCode !== "SIGKILL")
 					throw new Error(`unexpected child exit ${child.exitCode}: ${child.stderr.toString()}`);
 				const journalFile = journalFilePath(parent.dir, ticket.group);
+				if (stage === "before-journal") {
+					expect(fs.existsSync(journalFile)).toBe(false);
+					expect(inspectJournaledArtifactGroup(parent, binding, ticket)).toEqual({ status: "unknown" });
+					expect(publishArtifactGroup(parent, binding, [first]).start).toBe(2);
+					return;
+				}
 				expect(fs.existsSync(journalFile)).toBe(true);
 				const shard = shardPath(binding, 0);
 				if (stage === "journal") expect(fs.existsSync(path.join(shard, "0.intent"))).toBe(false);
@@ -657,12 +713,18 @@ describe.skipIf(process.platform !== "linux")("journaled artifact attempts", () 
 				const owner = new ManagedSessionDescendantStore(managedDirectoryRoot(dir), dir);
 				const binding = JSON.parse(process.env.BINDING,(key,value)=>key==="dev"||key==="ino"?BigInt(value):value);
 				const ticket = JSON.parse(process.env.TICKET);
-				await Bun.write(process.env.READY, "ready");
-				const deadline = Date.now() + 10000;
-				while (!fs.existsSync(process.env.GO)) {
-					if (Date.now() > deadline) throw new Error("writer barrier timed out");
-					await Bun.sleep(5);
-				}
+				const proto = ManagedSessionDescendantStore.prototype;
+				const publish = proto.publishImmutableArtifact;
+				proto.publishImmutableArtifact = function(name,bytes) {
+					proto.publishImmutableArtifact = publish;
+					fs.closeSync(fs.openSync(process.env.READY, 'wx'));
+					const deadline = Date.now() + 10000;
+					while (!fs.existsSync(process.env.GO)) {
+						if (Date.now() > deadline) throw new Error("writer barrier timed out");
+						Bun.sleepSync(5);
+					}
+					return publish.call(this,name,bytes);
+				};
 				try {
 					const result = publishJournaledArtifactGroup(owner, binding, ticket, [{tool:"bash",bytes:Buffer.from("left")},{tool:"ssh",bytes:Buffer.from("right")}]);
 					fs.writeSync(1, JSON.stringify({ok:true,result}));
@@ -684,12 +746,17 @@ describe.skipIf(process.platform !== "linux")("journaled artifact attempts", () 
 					stdout: "pipe",
 					stderr: "pipe",
 				});
-			const children = [spawnChild(readyA), spawnChild(readyB)];
+			const children = [spawnChild(readyA)];
 			try {
+				// Serialize only reservation. Both processes must reach the same
+				// no-replace journal publication before either is allowed to link.
 				const deadline = Date.now() + 8000;
-				while (!fs.existsSync(readyA) || !fs.existsSync(readyB)) {
-					if (Date.now() > deadline) throw new Error("race children did not become ready");
-					await Bun.sleep(10);
+				for (const ready of [readyA, readyB]) {
+					if (ready === readyB) children.push(spawnChild(readyB));
+					while (!fs.existsSync(ready)) {
+						if (Date.now() > deadline) throw new Error("race children did not become ready");
+						await Bun.sleep(10);
+					}
 				}
 				await fsp.writeFile(go, "");
 				const outcomes = await Promise.all(
@@ -735,6 +802,11 @@ describe.skipIf(process.platform !== "linux")("journaled artifact attempts", () 
 				expect(readCommittedArtifact(parent, binding, winner.start)?.bytes).toEqual(first.bytes);
 				expect(readCommittedArtifact(parent, binding, winner.start + 1)?.bytes).toEqual(second.bytes);
 
+				expect([0, 2]).toContain(winner.start);
+				const loser = winner.start === 0 ? 2 : 0;
+				for (const leaf of ["intent", "ref", "body", "commit"]) {
+					expect(fs.existsSync(path.join(shardPath(binding, loser), `${loser}.${leaf}`))).toBe(false);
+				}
 				let resubmission: unknown;
 				try {
 					publishJournaledArtifactGroup(parent, binding, ticket, slots);
