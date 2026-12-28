@@ -528,6 +528,25 @@ describe("scrubbed protocol remnant reaping (issue #4394)", () => {
 		expect(await reapScrubbedProtocolRemnants(missing)).toEqual({ reaped: 0, failures: 0 });
 	});
 
+	it("never reaps a successor after a pass starts in the original directory", async () => {
+		await withTempDir("gjc-remnant-successor-", async dir => {
+			const sessionDir = path.join(dir, "session");
+			const successor = path.join(dir, "next");
+			await fsp.mkdir(sessionDir, { mode: 0o700 });
+			await fsp.mkdir(successor, { mode: 0o700 });
+			const name = `${REMNANT_PREFIX}aged`;
+			await seedRemnant(sessionDir, name, 60 * 60 * 1000);
+			await seedRemnant(successor, name, 60 * 60 * 1000);
+			const bound = managedDirectoryRoot(sessionDir);
+			const pass = reapScrubbedProtocolRemnants(sessionDir, 0, bound);
+			fs.renameSync(sessionDir, `${sessionDir}.old`);
+			fs.renameSync(successor, sessionDir);
+			expect(await pass).toEqual({ reaped: 0, failures: 0 });
+			expect(fs.existsSync(path.join(sessionDir, name))).toBe(true);
+			expect(fs.existsSync(path.join(`${sessionDir}.old`, name))).toBe(true);
+		});
+	});
+
 	it("store mutations schedule best-effort reaping of the bound per-session directory", async () => {
 		await withTempDir("gjc-remnant-store-", async dir => {
 			const sessionDir = path.join(dir, "session");
