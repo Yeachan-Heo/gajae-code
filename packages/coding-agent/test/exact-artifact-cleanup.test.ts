@@ -42,6 +42,48 @@ function makeArtifactFixture(): ArtifactFixture {
 }
 
 describe("exact managed artifact cleanup", () => {
+	it("preserves the winner of an exact-text collision after ID allocation", async () => {
+		const { root } = makeArtifactFixture();
+		const manager = new ArtifactManager(path.join(root, "explicit"));
+		const allocate = manager.allocatePath.bind(manager);
+		let target = "";
+		using _hook = vi.spyOn(manager, "allocatePath").mockImplementationOnce(async toolType => {
+			const allocation = await allocate(toolType);
+			if (!allocation.path) throw new Error("Expected a path-backed allocation");
+			target = allocation.path;
+			await Bun.write(target, "winner");
+			return allocation;
+		});
+		expect(await manager.publishExactText("candidate")).toEqual({
+			outcome: "failed",
+			diagnostic: "destination_conflict",
+		});
+		expect(await Bun.file(target).text()).toBe("winner");
+	});
+
+	for (const replace of [false, true]) {
+		const action = replace ? "preserves a same-byte replacement" : "removes the original";
+		it(`exact-text verification failure ${action}`, async () => {
+			const { root, manager, store } = makeArtifactFixture();
+			let target = "";
+			using _hook = vi.spyOn(store, "readExpected").mockImplementationOnce(filename => {
+				target = path.join(root, filename);
+				if (replace) {
+					fs.renameSync(target, `${target}.original`);
+					fs.copyFileSync(`${target}.original`, target);
+				}
+				return null;
+			});
+			expect(await manager.publishExactText("candidate")).toEqual({
+				outcome: "failed",
+				diagnostic: "artifact publication verification failed",
+			});
+			expect(target).toBe(path.join(root, "0.evicted.log"));
+			if (replace) expect(await Bun.file(target).text()).toBe("candidate");
+			else expect(fs.existsSync(target)).toBe(false);
+		});
+	}
+
 	it.skipIf(process.platform === "win32")("refuses an extra source link before a receipted rename", async () => {
 		const { root } = makeArtifactFixture();
 		const destination = path.join(root, "destination.md");

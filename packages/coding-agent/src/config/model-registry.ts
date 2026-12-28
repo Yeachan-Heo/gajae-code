@@ -882,6 +882,7 @@ interface ProviderValidationConfig {
 	auth?: ProviderAuthMode;
 	oauthConfigured?: boolean;
 	discovery?: ProviderDiscovery;
+	disableImplicitDiscovery?: boolean;
 	compat?: Model<Api>["compat"];
 	requestTransform?: ModelRequestTransform;
 	disableStrictTools?: boolean;
@@ -977,11 +978,12 @@ function validateProviderConfiguration(
 				!config.cacheRetention &&
 				config.streamIdleTimeoutMs === undefined &&
 				!config.openaiCompat &&
+				!config.disableImplicitDiscovery &&
 				!hasModelOverrides &&
 				!config.discovery
 			) {
 				throw new Error(
-					`Provider ${providerName}: must specify "baseUrl", "headers", "apiKey", "compat", "requestTransform", "cacheRetention", "streamIdleTimeoutMs", "disableStrictTools", "modelOverrides", "discovery", "openaiCompat", "credential: store", or "models"`,
+					`Provider ${providerName}: must specify "baseUrl", "headers", "apiKey", "compat", "requestTransform", "cacheRetention", "streamIdleTimeoutMs", "disableStrictTools", "disableImplicitDiscovery", "modelOverrides", "discovery", "openaiCompat", "credential: store", or "models"`,
 				);
 			}
 		}
@@ -1052,6 +1054,7 @@ function validateProviderConfiguration(
 		const implicitDiscoveryBaseUrl = config.baseUrl ?? resolveProviderBaseUrlFromEnv(providerName);
 		const implicitDiscovery: ProviderDiscovery | undefined =
 			!config.discovery &&
+			!config.disableImplicitDiscovery &&
 			(config.openaiCompat !== undefined ||
 				(providerName !== "vllm" &&
 					providerName !== "sglang" &&
@@ -1157,6 +1160,7 @@ function validateProviderConfiguration(
 		const implicitDiscoveryBaseUrl = config.baseUrl ?? resolveProviderBaseUrlFromEnv(providerName);
 		const hasCompatibleImplicitDiscoveryApi =
 			!config.discovery &&
+			!config.disableImplicitDiscovery &&
 			(config.openaiCompat !== undefined ||
 				(providerName !== "vllm" &&
 					providerName !== "sglang" &&
@@ -1257,6 +1261,7 @@ export function validateModelsConfig(config: ModelsConfig): void {
 				transport: providerConfig.transport,
 				auth: (providerConfig.auth ?? "apiKey") as ProviderAuthMode,
 				discovery: providerConfig.discovery as ProviderDiscovery | undefined,
+				disableImplicitDiscovery: providerConfig.disableImplicitDiscovery,
 				compat: providerConfig.compat,
 				requestTransform: providerConfig.requestTransform,
 				disableStrictTools: providerConfig.disableStrictTools,
@@ -1688,7 +1693,11 @@ function usesImpactRelayCatalog(providerConfig: DiscoveryProviderConfig): boolea
 // discovery filters wire rows, but cached Models cannot be re-admitted, so
 // bumping the policy invalidates base-version caches that may contain
 // media- or embedding-only rows.
-const MODELS_LIST_METADATA_PARSER_VERSION = "advertised-metadata-v2";
+// v3 adds withdrawal evidence to the cache reuse contract. A still-running v2
+// process can rewrite the shared row without `withheld_model_ids` under the
+// same provider identity, so v2 provenance must not be mistaken for current
+// withdrawal-aware evidence by fresh or authoritative cache reuse.
+const MODELS_LIST_METADATA_PARSER_VERSION = "advertised-metadata-v3";
 
 function usesModelsListDiscovery(providerConfig: DiscoveryProviderConfig): boolean {
 	const type = providerConfig.discovery.type;
@@ -2560,10 +2569,17 @@ interface ProviderActivityEvidence {
 	endpoint: string;
 }
 
+interface ConfiguredDiscoveryEvidence {
+	authGeneration: string;
+	configurationGeneration: number;
+	endpoint: string;
+	modelIds: ReadonlySet<string>;
+}
+
 interface PreservedProviderDiscovery {
 	models: Model<Api>[];
 	discoveryState: ProviderDiscoveryState | undefined;
-	configuredEvidence: { authGeneration: string; endpoint: string; modelIds: ReadonlySet<string> } | undefined;
+	configuredEvidence: ConfiguredDiscoveryEvidence | undefined;
 	descriptorEvidence:
 		| {
 				fresh: boolean;
@@ -2611,7 +2627,12 @@ interface ConfiguredDiscoveryResult {
 
 type ProviderRefreshFence = { providerId: string; generation: number } | { generations: ReadonlyMap<string, number> };
 /** A queued commit reload; `settled` never rejects, a failure is recorded instead. */
-type SavedModelCommit = { pending: boolean; failed: boolean; readonly settled: Promise<void> };
+type SavedModelCommit = {
+	readonly generation: number;
+	pending: boolean;
+	failed: boolean;
+	readonly settled: Promise<void>;
+};
 
 interface StagedConfigApiKey {
 	readonly apiKey: string;
@@ -2798,7 +2819,13 @@ export interface ModelRegistryDependencies extends ModelPresetRegistryDependenci
 	readonlyModelsConfig?: boolean;
 	/** Static catalog reads only; this does not make refresh/auth/provider operations read-only. */
 	readModelCache?: typeof readModelCache;
+	/** Bound on a config commit's reload waiting for its write and active saved-model restores or dispatches. */
+	commitReloadWaitTimeoutMs?: number;
 }
+
+const DEFAULT_COMMIT_RELOAD_WAIT_TIMEOUT_MS = 30_000;
+const COMMIT_RELOAD_CANCELLED_MESSAGE =
+	"Provider configuration reload was cancelled while waiting for active saved-model restores or dispatches to release; the saved configuration was not published to the model catalog. Retry after active requests finish.";
 
 interface ModelRegistryInternalOptions {
 	readonly configFile: ConfigFile<ModelsConfig>;
@@ -3009,10 +3036,7 @@ export class ModelRegistry {
 		}
 	>();
 	#descriptorDiscoveryGenerations = new Map<string, number>();
-	#configuredDiscoveryEvidence = new Map<
-		string,
-		{ authGeneration: string; endpoint: string; modelIds: ReadonlySet<string> }
-	>();
+	#configuredDiscoveryEvidence = new Map<string, ConfiguredDiscoveryEvidence>();
 	#discoveryManager = new ModelDiscoveryManager<DiscoveryProviderConfig>();
 	#customModelOverlays: CustomModelOverlay[] = [];
 	#providerOverrides: Map<string, ProviderOverride> = new Map();
@@ -3063,6 +3087,9 @@ export class ModelRegistry {
 	// The latest commit reload (`refresh("offline", scope, after)`). Restore acquisition waits for it.
 	#savedModelCommit: SavedModelCommit | undefined;
 	#savedModelCommitGeneration = 0;
+	#commitReloadWaitTimeoutMs: number;
+	// Active provider requests hold catalog commits until their dispatch settles.
+	#modelDispatchLeases = new Set<PromiseWithResolvers<void>>();
 	// Settles every pending `#untilDisposed` wait; each removes itself when it settles first.
 	#disposeWaiters = new Set<() => void>();
 	#disposed = false;
@@ -3132,8 +3159,10 @@ export class ModelRegistry {
 			agentDir: _agentDir,
 			readModelCache: cacheReader,
 			readonlyModelsConfig: _readonlyModelsConfig,
+			commitReloadWaitTimeoutMs,
 			...registryDependencies
 		} = modelPresetRegistryDependencies;
+		this.#commitReloadWaitTimeoutMs = commitReloadWaitTimeoutMs ?? DEFAULT_COMMIT_RELOAD_WAIT_TIMEOUT_MS;
 		this.#readModelCache =
 			cacheReader ?? (internalOptions ? internalOptions.runtimeSource.#readModelCache : readModelCache);
 		this.#modelPresetRegistryDependencies = registryDependencies;
@@ -3859,6 +3888,9 @@ export class ModelRegistry {
 		const reservations = [...this.#savedModelRestoreReservations.values()];
 		this.#savedModelRestoreReservations.clear();
 		for (const reservation of reservations) reservation.released.resolve();
+		const dispatchLeases = [...this.#modelDispatchLeases];
+		this.#modelDispatchLeases.clear();
+		for (const lease of dispatchLeases) lease.resolve();
 		this.#disposePromise = awaitRefreshDisposal;
 		return this.#disposePromise;
 	}
@@ -4086,16 +4118,28 @@ export class ModelRegistry {
 	 * Reload models from disk and refresh runtime provider discovery state.
 	 * With `after`, the reload takes its place in the catalog queue now but starts once `after`
 	 * settles, so a refresh queued in between runs on the config reloaded then. An offline reload
-	 * with `after` is a config commit's reload: see {@link #commitReloadGate}.
+	 * with `after` is a config commit's reload: see {@link #commitReloadGate}. An optional `signal`
+	 * cancels that commit wait without publishing the queued configuration.
 	 */
 	async refresh(
 		strategy: ModelRefreshStrategy = "online-if-uncached",
 		credentialSessionId?: string,
 		after?: Promise<unknown>,
+		signal?: AbortSignal,
 	): Promise<void> {
 		if (this.#disposed) return;
-		const commitGate = strategy === "offline" && after !== undefined ? this.#commitReloadGate(after) : undefined;
-		const gate = commitGate ?? after;
+		let commitGateAdmitted: PromiseWithResolvers<void> | undefined;
+		let commitGate: Promise<void> | undefined;
+		if (strategy === "offline" && after !== undefined) {
+			commitGateAdmitted = Promise.withResolvers<void>();
+			commitGate = this.#commitReloadGate(after, commitGateAdmitted.promise, signal);
+		}
+		// Observe the gate immediately: if a catalog mutation is still ahead of this reload,
+		// its timeout/cancellation must not become an unhandled rejection or wait for that mutation.
+		const commitGateOutcome = commitGate?.then(
+			() => ({ ok: true as const }),
+			(error: unknown) => ({ ok: false as const, error }),
+		);
 		// A full reload can reintroduce last-known disk rows before online discovery,
 		// even in the restoring scope. Only scoped provider discovery may proceed.
 		for (let wait = commitGate ? undefined : this.#foreignSavedModelRestore(undefined); wait; ) {
@@ -4106,8 +4150,22 @@ export class ModelRegistry {
 		// models.yml read/parse failures do not throw: they leave a config error instead.
 		let configFailed = false;
 		const run = this.#enqueueCatalogMutation(async () => {
-			await gate?.catch(() => undefined);
-			if (this.#disposed) return;
+			// Mark queue admission: the commit wait, its timeout and its abort listener stay active
+			// until the reload's queue slot is actually entered, not merely until prerequisites settle.
+			commitGateAdmitted?.resolve();
+			if (commitGateOutcome) {
+				const outcome = await commitGateOutcome;
+				if (!outcome.ok) return;
+			} else await after?.catch(() => undefined);
+			if (this.#disposed) {
+				// A commit reload that disposal skipped never applied the saved configuration.
+				if (commitGate) configFailed = true;
+				return;
+			}
+			if (commitGate && signal?.aborted) throw new Error(COMMIT_RELOAD_CANCELLED_MESSAGE);
+			// Only a reload that started after a failed commit can clear that failure; an older
+			// refresh that loaded the previous configuration must not admit work over the old catalog.
+			const observedSavedModelCommitGeneration = this.#savedModelCommitGeneration;
 			const refreshGeneration = ++this.#catalogRefreshGeneration;
 			const providerRefreshFence: ProviderRefreshFence = {
 				generations: new Map(this.#providerRefreshGenerations),
@@ -4133,23 +4191,78 @@ export class ModelRegistry {
 				this.#resumeRebuild();
 			}
 			// A later complete reload republished the config a failed commit reload left unapplied.
-			if (!configFailed && this.#savedModelCommit?.failed) this.#savedModelCommit = undefined;
+			if (
+				!configFailed &&
+				this.#savedModelCommit?.failed &&
+				observedSavedModelCommitGeneration >= this.#savedModelCommit.generation
+			)
+				this.#savedModelCommit = undefined;
 		});
-		if (commitGate) this.#trackSavedModelCommit(run, () => configFailed);
-		await run;
+		const committed = commitGateOutcome
+			? commitGateOutcome.then(outcome => {
+					if (!outcome.ok) throw outcome.error;
+					return run;
+				})
+			: run;
+		if (commitGateOutcome) this.#trackSavedModelCommit(committed, () => configFailed);
+		await committed;
 	}
 
 	/**
 	 * A config commit's reload takes its queue slot synchronously, without waiting for restores, so
 	 * discovery started after the commit resolves the committed descriptor. It runs once `after`
-	 * settles and every restore holder admitted before it has released, or once the registry is
-	 * disposed; holders admitted later wait for it (see {@link reserveSavedModelRestore}).
+	 * settles, every restore holder admitted before it has released, no earlier dispatch protects
+	 * the old catalog, and its queue slot is actually entered, or once the registry is disposed;
+	 * holders admitted later wait for it (see {@link reserveSavedModelRestore}). The wait is
+	 * bounded: a stalled holder, an earlier catalog mutation, or cancellation rejects the reload
+	 * with an actionable outcome instead of publishing over the live lease.
 	 */
-	#commitReloadGate(after: Promise<unknown>): Promise<unknown> {
+	#commitReloadGate(after: Promise<unknown>, admitted: Promise<unknown>, signal?: AbortSignal): Promise<void> {
 		const holders = [...this.#savedModelRestoreReservations.values()].map(
 			reservation => reservation.released.promise,
 		);
-		return this.#untilDisposed(Promise.all([after.catch(() => undefined), ...holders]));
+		const dispatches = [...this.#modelDispatchLeases].map(lease => lease.promise);
+		const settled = Promise.all([after.catch(() => undefined), ...holders, ...dispatches, admitted]);
+		return this.#waitForCommitReloadGate(settled, signal);
+	}
+
+	#waitForCommitReloadGate(settled: Promise<unknown>, signal?: AbortSignal): Promise<void> {
+		if (this.#disposed) return Promise.resolve();
+		if (signal?.aborted) return Promise.reject(new Error(COMMIT_RELOAD_CANCELLED_MESSAGE));
+		const disposeWaiters = this.#disposeWaiters;
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		let finished = false;
+		let timer: NodeJS.Timeout | undefined;
+		const onDisposed = () => finish();
+		const onAborted = () => finish(new Error(COMMIT_RELOAD_CANCELLED_MESSAGE));
+		function finish(error?: Error): void {
+			if (finished) return;
+			finished = true;
+			if (timer !== undefined) clearTimeout(timer);
+			disposeWaiters.delete(onDisposed);
+			signal?.removeEventListener("abort", onAborted);
+			if (error) reject(error);
+			else resolve();
+		}
+		disposeWaiters.add(onDisposed);
+		signal?.addEventListener("abort", onAborted, { once: true });
+		const timeoutMs = this.#commitReloadWaitTimeoutMs;
+		if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+			timer = setTimeout(
+				() =>
+					finish(
+						new Error(
+							`Provider configuration reload timed out after ${timeoutMs}ms waiting for active saved-model restores or dispatches to release; the saved configuration was not published to the model catalog. Retry after active requests finish.`,
+						),
+					),
+				timeoutMs,
+			);
+		}
+		settled.then(
+			() => finish(),
+			() => finish(),
+		);
+		return promise;
 	}
 
 	/** Settles once `promise` settles or the registry is disposed, without retaining a dispose registration. */
@@ -4166,8 +4279,9 @@ export class ModelRegistry {
 	}
 
 	#trackSavedModelCommit(run: Promise<void>, configFailed: () => boolean): void {
-		this.#savedModelCommitGeneration++;
+		const generation = ++this.#savedModelCommitGeneration;
 		const commit: SavedModelCommit = {
+			generation,
 			pending: true,
 			failed: false,
 			settled: run.then(
@@ -4210,6 +4324,23 @@ export class ModelRegistry {
 	/** @internal The latest commit reload failed or left a models.yml error that no later reload cleared. */
 	hasFailedSavedModelCommit(): boolean {
 		return this.#savedModelCommit?.failed === true;
+	}
+
+	/**
+	 * @internal Holds a provider dispatch against a configuration commit reload until released.
+	 * Pending or failed commits and a disposed registry refuse the lease.
+	 */
+	reserveModelDispatch(): (() => void) | undefined {
+		if (this.#disposed || this.hasPendingSavedModelCommit() || this.hasFailedSavedModelCommit()) return undefined;
+		const lease = Promise.withResolvers<void>();
+		this.#modelDispatchLeases.add(lease);
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			this.#modelDispatchLeases.delete(lease);
+			lease.resolve();
+		};
 	}
 
 	refreshInBackground(strategy: ModelRefreshStrategy = "online-if-uncached", credentialSessionId?: string): void {
@@ -5183,6 +5314,10 @@ export class ModelRegistry {
 				) {
 					this.#configuredDiscoveryEvidence.set(effectiveConfig.provider, {
 						authGeneration: expectedAuthGeneration,
+						configurationGeneration: this.authStorage.getProviderConfigurationGeneration(
+							effectiveConfig.provider,
+							this.#authStorageConfigOwner,
+						),
 						endpoint: expectedEndpoint,
 						modelIds: new Set(cache.dynamicModelIds),
 					});
@@ -5500,18 +5635,20 @@ export class ModelRegistry {
 						supportsReasoningEffort: false,
 					},
 				});
-				discoverableProviders.push({
-					provider: providerName,
-					api: "openai-completions",
-					baseUrl: localOpenAICompatBaseUrl,
-					compat: {
-						supportsStore: false,
-						supportsDeveloperRole: false,
-						supportsReasoningEffort: false,
-					},
-					discovery: { type: "openai-models-list" },
-					optional: false,
-				});
+				if (!providerConfig.disableImplicitDiscovery) {
+					discoverableProviders.push({
+						provider: providerName,
+						api: "openai-completions",
+						baseUrl: localOpenAICompatBaseUrl,
+						compat: {
+							supportsStore: false,
+							supportsDeveloperRole: false,
+							supportsReasoningEffort: false,
+						},
+						discovery: { type: "openai-models-list" },
+						optional: false,
+					});
+				}
 				if (localCompatResolvedKey) {
 					this.#customProviderApiKeys.set(providerName, localCompatResolvedKey);
 					this.#setOwnedConfigApiKey(providerName, localCompatResolvedKey, !localOpenAICompat.apiKey);
@@ -5581,6 +5718,7 @@ export class ModelRegistry {
 				dominantOpenAIFamilyModelApi(providerConfig.models as { api?: string }[] | undefined);
 			const autoDiscovery: ProviderDiscovery | undefined =
 				!providerConfig.discovery &&
+				!providerConfig.disableImplicitDiscovery &&
 				!localOpenAICompat &&
 				providerName !== "vllm" &&
 				providerName !== "sglang" &&
@@ -6139,6 +6277,7 @@ export class ModelRegistry {
 					result.provider,
 					{
 						authGeneration: result.authGeneration,
+						configurationGeneration: result.configurationGeneration,
 						endpoint: result.endpoint,
 						modelIds: new Set(result.models.map(model => model.id)),
 					},
@@ -6162,9 +6301,8 @@ export class ModelRegistry {
 				continue;
 			}
 			const currentAuthGeneration = discovery.authGeneration;
-			const currentEndpoint = this.#normalizeDiscoveryEvidenceEndpoint(
-				this.#effectiveDiscoveryProviderConfig(provider).baseUrl ?? "",
-			);
+			const effectiveProvider = this.#effectiveDiscoveryProviderConfig(provider);
+			const currentEndpoint = this.#normalizeDiscoveryEvidenceEndpoint(effectiveProvider.baseUrl ?? "");
 			const authoritativeState =
 				state !== undefined &&
 				state.error === undefined &&
@@ -6172,14 +6310,27 @@ export class ModelRegistry {
 				((state.status === "ok" && discovery.fetched) ||
 					state.status === "empty" ||
 					(state.status === "ok" && !discovery.fetched));
-			// A verified offline strict-catalog snapshot can retract dynamic IDs without
+			// A verified offline snapshot can apply explicit withdrawals without
 			// establishing new online credential evidence.
-			const replacesOfflineCatalog =
-				usesStrictCatalogFormat(provider) &&
-				state?.status === "cached" &&
+			const verifiedOfflineCacheReuse =
+				!discovery.fetched &&
+				state !== undefined &&
+				state.status === "cached" &&
 				!state.stale &&
 				state.error === undefined;
-			if (authoritativeState || replacesOfflineCatalog)
+			const replacesOfflineCatalog = usesStrictCatalogFormat(effectiveProvider) && verifiedOfflineCacheReuse;
+			const appliesOfflineWithdrawals =
+				verifiedOfflineCacheReuse &&
+				!usesStrictCatalogFormat(effectiveProvider) &&
+				(discovery.withheldDiscoveredModelIds?.length ?? 0) > 0;
+			// Verified withdrawals survive a failed refresh or retry-window reuse, even
+			// when no chat models remain and the provider status is unavailable.
+			const appliesFallbackWithdrawals =
+				!discovery.fetched &&
+				state?.stale &&
+				(state.status === "cached" || state.status === "unavailable") &&
+				(discovery.withheldDiscoveredModelIds?.length ?? 0) > 0;
+			if (authoritativeState || replacesOfflineCatalog || appliesOfflineWithdrawals || appliesFallbackWithdrawals)
 				authoritativeConfiguredDiscoveryProviders.add(provider.provider);
 			if (
 				evidence !== undefined &&
@@ -6205,6 +6356,15 @@ export class ModelRegistry {
 						modelIds: new Set([...previous.modelIds].filter(id => evidence.modelIds.has(id))),
 					});
 				}
+			} else if ((appliesOfflineWithdrawals || appliesFallbackWithdrawals) && evidence) {
+				const previous = this.#configuredDiscoveryEvidence.get(provider.provider);
+				if (previous) {
+					const withheld = new Set(discovery.withheldDiscoveredModelIds ?? []);
+					this.#configuredDiscoveryEvidence.set(provider.provider, {
+						...previous,
+						modelIds: new Set([...previous.modelIds].filter(id => !withheld.has(id))),
+					});
+				}
 			}
 		}
 		this.#rebuildProviderActivity();
@@ -6227,6 +6387,18 @@ export class ModelRegistry {
 				const effective = this.#effectiveDiscoveryProviderConfig(providerConfig);
 				const authoritativeRefresh =
 					result.fetched && state !== undefined && state.error === undefined && !state.stale;
+				const authoritativeCacheReuse =
+					!result.fetched &&
+					state !== undefined &&
+					(state.status === "ok" || state.status === "empty") &&
+					state.error === undefined &&
+					!state.stale;
+				const verifiedOfflineCacheReuse =
+					!result.fetched &&
+					state !== undefined &&
+					state.status === "cached" &&
+					state.error === undefined &&
+					!state.stale;
 				// The shared /models parser filters rows by advertised endpoint
 				// capability. An authoritative refresh that publishes no chat rows at
 				// all must retire previously discovered dynamic IDs for every provider
@@ -6234,11 +6406,32 @@ export class ModelRegistry {
 				const authoritativeEmptyCatalog =
 					(effective.discovery.type === "openai-models-list" && state?.status === "empty") ||
 					(authoritativeRefresh && usesModelsListDiscovery(effective) && state?.status === "empty");
+				const targetedFallback =
+					!result.fetched &&
+					state?.stale &&
+					(state.status === "cached" || state.status === "unavailable") &&
+					(result.withheldDiscoveredModelIds?.length ?? 0) > 0;
 				if (authoritativeRefresh && effective.discovery.catalogFormat !== "kunavo") {
 					withheldIds = result.withheldDiscoveredModelIds ?? [];
+				} else if (targetedFallback) {
+					withheldIds = result.withheldDiscoveredModelIds ?? [];
+				} else if (
+					(authoritativeCacheReuse && !usesImpactRelayCatalog(effective) && !usesStrictCatalogFormat(effective)) ||
+					(verifiedOfflineCacheReuse && !usesStrictCatalogFormat(effective))
+				) {
+					withheldIds = result.withheldDiscoveredModelIds ?? [];
 				}
+				// A fresh verified offline Impact Relay snapshot applies its explicit
+				// withdrawals without retiring unrelated partial rows; online refresh
+				// and strict offline reuse still replace the full discovered catalog.
+				// A failed online refresh only applies targeted withdrawals from its
+				// verified fallback snapshot, never a full catalog replacement.
+				const offlineImpactRelayWithdrawal = verifiedOfflineCacheReuse && usesImpactRelayCatalog(effective);
 				retireAllDiscovered =
-					usesImpactRelayCatalog(effective) || usesStrictCatalogFormat(effective) || authoritativeEmptyCatalog;
+					!targetedFallback &&
+					(usesStrictCatalogFormat(effective) ||
+						(usesImpactRelayCatalog(effective) && !offlineImpactRelayWithdrawal) ||
+						authoritativeEmptyCatalog);
 			} catch {
 				continue;
 			}
@@ -6508,12 +6701,85 @@ export class ModelRegistry {
 				fetched: false,
 			};
 		}
+		const inspectPersistedProvenance = (authGeneration: string) => {
+			const cacheDynamicModelProvenance = fingerprintConfiguredDiscoveryRequestShape(
+				effectiveProviderConfig,
+				authGeneration,
+				endpoint,
+			);
+			const requiresWireAdmission =
+				effectiveProviderConfig.discovery.type === "rapid-mlx" &&
+				rapidMlxAdmissionPolicy(effectiveProviderConfig) === "identity-required";
+			// The implicit Rapid-MLX probe admits rows by evidence that exists only in
+			// the wire response, and a cached Model cannot be re-admitted; the offline
+			// cache path also serves a provenance-mismatched row on purpose. Impact
+			// Relay cache rows likewise encode the pricing policy in their provenance,
+			// so a pre-policy row must not be served offline after upgrade. An offline
+			// refresh may therefore serve these cached catalogs only while the row
+			// itself carries the current provenance. Rows from any other policy are
+			// refused instead of published, while generic providers retain stale-cache
+			// behavior for their offline refresh.
+			// Kunavo's endpoint discriminator and AIGROW's image-only row filter also
+			// exist only on the wire. Models-list endpoint-type admission likewise runs
+			// only while parsing the live wire response, so an offline read must not
+			// reuse a cache that predates the current parser policy.
+			const requiresCurrentOfflineProvenance =
+				requiresWireAdmission ||
+				usesModelsListDiscovery(effectiveProviderConfig) ||
+				usesImpactRelayCatalog(effectiveProviderConfig) ||
+				usesStrictCatalogFormat(effectiveProviderConfig);
+			// Read the shared cache once; the same verified snapshot seeds both offline
+			// admission and discovery, so a concurrent writer cannot invalidate the
+			// row between those two reads.
+			const offlineCacheSnapshot =
+				requiresCurrentOfflineProvenance && cacheDynamicModelProvenance !== undefined
+					? readModelCache<Api>(effectiveProviderConfig.provider, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath)
+					: null;
+			const offlineCacheAdmitted =
+				offlineCacheSnapshot !== null &&
+				offlineCacheSnapshot.dynamicModelIds !== undefined &&
+				offlineCacheSnapshot.dynamicModelProvenance === cacheDynamicModelProvenance;
+			const rejectedPersistedProvenance =
+				cacheDynamicModelProvenance !== undefined && requiresCurrentOfflineProvenance && !offlineCacheAdmitted;
+			return {
+				cacheDynamicModelProvenance,
+				requiresCurrentOfflineProvenance,
+				offlineCacheSnapshot,
+				offlineCacheAdmitted,
+				rejectedPersistedProvenance,
+			};
+		};
+		const publishedProviderModelIds = (): string[] =>
+			this.#models.filter(model => model.provider === provider).map(model => model.id);
+		const rejectPersistedProvenance = (authGeneration: string): ConfiguredDiscoveryResult => {
+			// Rejecting a persisted provenance row must fail closed on dynamic rows:
+			// an old-version writer can replace the shared row without withdrawal
+			// evidence while warm in-memory models are still published. Static and
+			// configured overrides survive the final removal pass.
+			this.#discoveryManager.invalidate(provider);
+			this.#configuredDiscoveryEvidence.delete(provider);
+			return {
+				provider: effectiveProviderConfig.provider,
+				current: true,
+				models: [],
+				authGeneration,
+				configurationGeneration: preflightAuthConfigurationGeneration,
+				endpoint,
+				fetched: false,
+				clearPublishedModelIds: publishedProviderModelIds(),
+			};
+		};
 		if (optionalAuth && preflightFailed) {
+			const authGeneration = this.#getProviderEvidenceGeneration(provider, preflightApiKey);
+			const persistedProvenance = inspectPersistedProvenance(authGeneration);
+			if (persistedProvenance.rejectedPersistedProvenance) {
+				return rejectPersistedProvenance(authGeneration);
+			}
 			return {
 				provider: effectiveProviderConfig.provider,
 				current: false,
 				models: [],
-				authGeneration: this.#getProviderEvidenceGeneration(provider, preflightApiKey),
+				authGeneration,
 				configurationGeneration: preflightAuthConfigurationGeneration,
 				endpoint,
 				fetched: false,
@@ -6556,55 +6822,28 @@ export class ModelRegistry {
 				: (this.#providerRefreshGenerations.get(provider) ?? 0) ===
 					(providerRefresh.generations.get(provider) ?? 0));
 		const evidence = this.#configuredDiscoveryEvidence.get(provider);
-		const cacheDynamicModelProvenance = fingerprintConfiguredDiscoveryRequestShape(
-			effectiveProviderConfig,
-			authGenerationBeforeDiscovery,
-			endpoint,
-		);
-		const requiresWireAdmission =
-			effectiveProviderConfig.discovery.type === "rapid-mlx" &&
-			rapidMlxAdmissionPolicy(effectiveProviderConfig) === "identity-required";
-		// The implicit Rapid-MLX probe admits rows by evidence that exists only in
-		// the wire response, and a cached Model cannot be re-admitted; the offline
-		// cache path also serves a provenance-mismatched row on purpose. Impact
-		// Relay cache rows likewise encode the pricing policy in their provenance,
-		// so a pre-policy row must not be served offline after upgrade. An offline
-		// refresh may therefore serve these cached catalogs only while the row
-		// itself carries the current provenance. Rows from any other policy are
-		// refused instead of published, while generic providers retain stale-cache
-		// behavior for their offline refresh.
-		// Kunavo's endpoint discriminator and AIGROW's image-only row filter also
-		// exist only on the wire. Models-list endpoint-type admission likewise runs
-		// only while parsing the live wire response, so an offline read must not
-		// reuse a cache that predates the current parser policy.
-		const requiresCurrentOfflineProvenance =
-			requiresWireAdmission ||
-			usesModelsListDiscovery(effectiveProviderConfig) ||
-			usesImpactRelayCatalog(effectiveProviderConfig) ||
-			usesStrictCatalogFormat(effectiveProviderConfig);
-		// Read the shared cache once; the same verified snapshot seeds both offline
-		// admission and discovery, so a concurrent writer cannot invalidate the
-		// row between those two reads.
-		const offlineCacheSnapshot =
-			requiresCurrentOfflineProvenance && cacheDynamicModelProvenance !== undefined
-				? readModelCache<Api>(effectiveProviderConfig.provider, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath)
-				: null;
-		const offlineCacheAdmitted =
-			offlineCacheSnapshot !== null &&
-			offlineCacheSnapshot.dynamicModelIds !== undefined &&
-			offlineCacheSnapshot.dynamicModelProvenance === cacheDynamicModelProvenance;
+		const {
+			cacheDynamicModelProvenance,
+			requiresCurrentOfflineProvenance,
+			offlineCacheSnapshot,
+			offlineCacheAdmitted,
+			rejectedPersistedProvenance,
+		} = inspectPersistedProvenance(authGenerationBeforeDiscovery);
 		if (
 			(cacheDynamicModelProvenance === undefined || (requiresCurrentOfflineProvenance && !offlineCacheAdmitted)) &&
 			strategy === "offline"
 		) {
+			// Rejecting a persisted provenance row must fail closed on dynamic rows
+			// instead of trusting older in-memory evidence: an old-version writer can
+			// clear withdrawal evidence in the shared row, so local IDs cannot prove
+			// that another registry's withdrawal is absent. Static IDs survive the
+			// final removal pass.
 			let previouslyPublishedModelIds = [...(evidence?.modelIds ?? [])];
-			if (usesStrictCatalogFormat(effectiveProviderConfig)) {
+			if (rejectedPersistedProvenance || usesStrictCatalogFormat(effectiveProviderConfig)) {
 				this.#discoveryManager.invalidate(provider);
 				// A previous failed fetch may have cleared evidence but left rows visible.
 				// The final removal pass preserves static IDs.
-				previouslyPublishedModelIds = this.#models
-					.filter(model => model.provider === provider)
-					.map(model => model.id);
+				previouslyPublishedModelIds = publishedProviderModelIds();
 			}
 			this.#configuredDiscoveryEvidence.delete(provider);
 			return {
@@ -6628,7 +6867,6 @@ export class ModelRegistry {
 				? "online"
 				: strategy;
 		let discoveryFailureEvidence: unknown;
-		let withheldModelIds: string[] = [];
 
 		const mergeInput = await this.#discoveryManager.discover(effectiveProviderConfig, refreshStrategy, {
 			cacheDbPath: this.#cacheDbPath,
@@ -6646,8 +6884,10 @@ export class ModelRegistry {
 			fetchModels: async (provider, apiKey) => {
 				try {
 					const discovery = await this.#discoverModelsByProviderType(provider, apiKey);
-					withheldModelIds = discovery.withheldModelIds;
-					return this.#sanitizeDiscoverableModelsForCache(provider, discovery.models);
+					return {
+						models: this.#sanitizeDiscoverableModelsForCache(provider, discovery.models),
+						withheldModelIds: discovery.withheldModelIds,
+					};
 				} catch (error) {
 					// ONE credential-safe discovery error boundary: transport
 					// layers may echo request details (including the bearer)
@@ -6684,6 +6924,21 @@ export class ModelRegistry {
 				fetched: false,
 			};
 		}
+		// A failed non-offline refresh cannot establish current provenance when
+		// the persisted row was rejected: an old-version writer may have restored a
+		// stale snapshot and cleared withdrawal evidence, including while discovery
+		// is pending. Consume the manager's actual fallback rejection signal instead
+		// of re-reading the shared row, which another process may have restored with
+		// current provenance during the race. Fail closed on dynamic rows instead of
+		// retaining previously published IDs in memory. Static and configured
+		// overrides survive the final removal pass.
+		const clearRejectedProvenanceModels =
+			strategy !== "offline" &&
+			!mergeInput.fetched &&
+			(rejectedPersistedProvenance ||
+				(requiresCurrentOfflineProvenance && mergeInput.fallbackSnapshotRejected === true))
+				? publishedProviderModelIds()
+				: undefined;
 		if (mergeInput.warning) {
 			const baseUrl = effectiveProviderConfig.baseUrl ?? "";
 			const fields = {
@@ -6696,6 +6951,17 @@ export class ModelRegistry {
 			else logger.warn("model discovery failed for provider", fields);
 		}
 		this.#providerEvidenceApiKeys.set(effectiveProviderConfig.provider, preflightApiKey);
+		const discoveredModels = this.#applyProviderModelOverrides(
+			effectiveProviderConfig.provider,
+			this.#normalizeDiscoverableModels(
+				effectiveProviderConfig,
+				this.#applyProviderCompat(effectiveProviderConfig.compat, [...mergeInput.models]),
+			),
+		);
+		// An ID admitted by any row in this snapshot wins over a duplicate row
+		// withheld by capability filtering. Both catalog retirement and evidence
+		// deduction below consume this same filtered withdrawal set.
+		const admittedIds = new Set(discoveredModels.map(model => model.id));
 		return {
 			provider: effectiveProviderConfig.provider,
 			current: true,
@@ -6703,14 +6969,11 @@ export class ModelRegistry {
 			configurationGeneration: preflightAuthConfigurationGeneration,
 			endpoint,
 			fetched: mergeInput.fetched ?? false,
-			withheldDiscoveredModelIds: withheldModelIds,
-			models: this.#applyProviderModelOverrides(
-				effectiveProviderConfig.provider,
-				this.#normalizeDiscoverableModels(
-					effectiveProviderConfig,
-					this.#applyProviderCompat(effectiveProviderConfig.compat, [...mergeInput.models]),
-				),
-			),
+			withheldDiscoveredModelIds: mergeInput.withheldModelIds?.filter(id => !admittedIds.has(id)),
+			...(clearRejectedProvenanceModels !== undefined
+				? { clearPublishedModelIds: clearRejectedProvenanceModels }
+				: {}),
+			models: discoveredModels,
 		};
 	}
 	#effectiveDiscoveryProviderConfig(providerConfig: DiscoveryProviderConfig): DiscoveryProviderConfig {
@@ -8058,9 +8321,13 @@ export class ModelRegistry {
 			models.length > 0 &&
 			safeCatalogRows === models.length &&
 			capabilityFilteredRows + (impactRelay ? pricingRejectedRows : 0) === safeCatalogRows;
+		const discoveredModels = this.#applyProviderModelOverrides(providerConfig.provider, discovered);
+		const admittedIds = new Set(discoveredModels.map(model => model.id));
 		return {
-			models: this.#applyProviderModelOverrides(providerConfig.provider, discovered),
-			withheldModelIds,
+			models: discoveredModels,
+			// A duplicate row admitted by the same response takes precedence over a
+			// capability-filtered row with the same ID.
+			withheldModelIds: withheldModelIds.filter(id => !admittedIds.has(id)),
 			// Count safe, recognized Kunavo rows before modality filters and safe,
 			// recognized AIGROW rows (image-only or withheld by advertised endpoint
 			// capability) before chat filtering. A fully filtered list retires old
@@ -9560,6 +9827,8 @@ export class ModelRegistry {
 		return (
 			(discoveryState?.status === "ok" || discoveryState?.status === "cached") &&
 			configuredEvidence?.authGeneration === this.#getProviderEvidenceGeneration(model.provider) &&
+			configuredEvidence.configurationGeneration ===
+				this.authStorage.getProviderConfigurationGeneration(model.provider, this.#authStorageConfigOwner) &&
 			configuredEvidence.endpoint ===
 				this.#normalizeDiscoveryEvidenceEndpoint(this.#getProviderBaseUrlForDiscovery(model.provider) ?? "") &&
 			configuredEvidence.modelIds.has(model.id)
@@ -9613,7 +9882,12 @@ export class ModelRegistry {
 					this.#discoveryManager.getState(model.provider)?.error !== undefined ||
 					(this.#optionalAuthProviders.has(model.provider) &&
 						(configuredEvidence === undefined ||
-							configuredEvidence.authGeneration !== this.#getProviderEvidenceGeneration(model.provider)))
+							configuredEvidence.authGeneration !== this.#getProviderEvidenceGeneration(model.provider) ||
+							configuredEvidence.configurationGeneration !==
+								this.authStorage.getProviderConfigurationGeneration(
+									model.provider,
+									this.#authStorageConfigOwner,
+								)))
 				)
 					return undefined;
 			}
@@ -9873,6 +10147,11 @@ export class ModelRegistry {
 
 	getProviderWebSearchMode(provider: string): WebSearchMode | undefined {
 		return this.#providerWebSearchModes.get(provider);
+	}
+
+	/** @internal Monotonic catalog publication counter for binding dispatch credentials to one config generation. */
+	getCatalogGeneration(): number {
+		return this.#catalogRefreshGeneration;
 	}
 
 	getActiveSearchModelContext(model: Model<Api>): ActiveSearchModelContext {

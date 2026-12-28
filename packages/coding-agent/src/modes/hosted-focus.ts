@@ -1,24 +1,80 @@
 import type { AgentEvent } from "@gajae-code/agent-core";
-import { SdkClientError } from "../sdk/client/client";
-import { type HostedFocusTarget, SubsessionError, type SubsessionService } from "../sdk/subsession-service";
+import type { HostedFocusTarget, SubsessionService, SubsessionTurn } from "../sdk/subsession-service";
 import type { SessionMessageEntry } from "../session/session-manager";
 import { type ObservableSession, projectLiveEvent } from "./session-observer-registry";
 
-export type FocusService = Pick<SubsessionService, "subscribeFocus" | "assertFocus" | "read" | "result" | "steer">;
+export type FocusService = Pick<
+	SubsessionService,
+	"subscribeFocus" | "assertFocus" | "read" | "result" | "steer" | "prompt"
+>;
+
+type PendingRequest = { text: string; key: string; expectedTurn?: SubsessionTurn | null };
 
 // Keep an uncertain request's identity across closing and reopening the overlay.
-const unconfirmed = new WeakMap<FocusService, Map<string, { text: string; key: string }>>();
+const unconfirmed = new WeakMap<FocusService, Map<string, PendingRequest>>();
 
 function pendingKey(target: HostedFocusTarget): string {
 	return JSON.stringify([target.handle, target.turn.clientRef]);
 }
 
-function deliveryUnconfirmed(error: unknown): boolean {
+const DEFINITE_REJECTION_CODES = new Set([
+	"invalid_input",
+	"unknown_operation",
+	"not_found",
+	"endpoint_credential_forbidden",
+	"not_owned",
+	"idempotency_conflict",
+	"capacity",
+	"closed",
+	"aborted",
+	"busy",
+	"turn_not_active",
+	"prompt_rejected",
+	"model_not_selected",
+]);
+const UNCONFIRMED_CODES = new Set([
+	"client_ref_conflict",
+	"uncertain",
+	"uncertain_after_send",
+	"connection_closed",
+	"timeout",
+]);
+
+function requestWasNotSent(error: Error): boolean {
+	if (!("details" in error)) return false;
+	const details = (error as { details?: unknown }).details;
 	return (
-		(error instanceof Error && "phase" in error && error.phase === "ambiguous") ||
-		(error instanceof SdkClientError && error.code === "uncertain_after_send") ||
-		(error instanceof SubsessionError && error.code === "uncertain") ||
-		(error instanceof Error && error.message.startsWith("Delivery unconfirmed"))
+		typeof details === "object" &&
+		details !== null &&
+		"requestSent" in details &&
+		(details as { requestSent?: unknown }).requestSent === false
+	);
+}
+
+/** Only a definite pre-effect rejection may release the retry identity. */
+function isDefiniteRejection(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	if ("phase" in error) {
+		const phase = (error as { phase?: unknown }).phase;
+		if (phase === "pre_send") return true;
+		if (phase === "ambiguous") return false;
+	}
+	if (error.name === "SdkPreparedDispatchError") return true;
+	if ("code" in error && typeof (error as { code?: unknown }).code === "string") {
+		const code = (error as { code: string }).code;
+		if (DEFINITE_REJECTION_CODES.has(code)) return true;
+		if (code === "timeout" && requestWasNotSent(error)) return true;
+	}
+	return false;
+}
+function isUnconfirmedDelivery(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	if (error.message.startsWith("Delivery unconfirmed")) return true;
+	if ("phase" in error && (error as { phase?: unknown }).phase === "ambiguous") return true;
+	return (
+		"code" in error &&
+		typeof (error as { code?: unknown }).code === "string" &&
+		UNCONFIRMED_CODES.has((error as { code: string }).code)
 	);
 }
 
@@ -28,6 +84,11 @@ export class HostedFocus {
 	messages: SessionMessageEntry[] = [];
 	status = "Loading transcript…";
 	running = false;
+	loaded = false;
+	turnState: "Running" | "Waiting" | "Finished" | "Error" | "Unavailable" = "Waiting";
+	get idle(): boolean {
+		return this.loaded && !this.running && this.turnState !== "Unavailable" && this.turnState !== "Waiting";
+	}
 	#off?: () => void;
 	#disposed = false;
 	#reading = false;
@@ -39,17 +100,60 @@ export class HostedFocus {
 	get hasContinuation(): boolean {
 		return this.#continuation !== undefined;
 	}
+	pendingPrompt() {
+		return unconfirmed.get(this.service)?.get(JSON.stringify(["prompt", this.target.handle]));
+	}
+	async prompt(text: string, expectedTurn?: SubsessionTurn | null) {
+		const { service, target } = this;
+		const pending = unconfirmed.get(service) ?? new Map<string, PendingRequest>();
+		unconfirmed.set(service, pending);
+		const run = JSON.stringify(["prompt", target.handle]);
+		const prior = pending.get(run);
+		if (prior && prior.text !== text) throw new Error("Delivery unconfirmed; retry the original draft first.");
+		if (prior && expectedTurn !== undefined && prior.expectedTurn !== expectedTurn)
+			throw new Error("Delivery unconfirmed; retry the original draft first.");
+		const request: PendingRequest = prior ?? {
+			text,
+			key: crypto.randomUUID(),
+			...(expectedTurn === undefined ? {} : { expectedTurn }),
+		};
+		pending.set(run, request);
+		const timeout = Promise.withResolvers<never>();
+		const timer = setTimeout(() => timeout.reject(new Error("Delivery unconfirmed; retry the same draft.")), 10000);
+		try {
+			const turn = await Promise.race([
+				service.prompt(target.handle, text, request.key, request.expectedTurn),
+				timeout.promise,
+			]);
+			pending.delete(run);
+			return turn;
+		} catch (error) {
+			if (isDefiniteRejection(error)) {
+				pending.delete(run);
+				throw error;
+			}
+			if (isUnconfirmedDelivery(error)) {
+				if (error instanceof Error && error.message.startsWith("Delivery unconfirmed")) throw error;
+				throw new Error("Delivery unconfirmed; retry the same draft.");
+			}
+			throw error;
+		} finally {
+			clearTimeout(timer);
+		}
+	}
 	pendingSteerDraft(): string | undefined {
 		return unconfirmed.get(this.service)?.get(pendingKey(this.target))?.text;
 	}
 	async steer(text: string) {
 		const { service, target } = this;
-		const pending = unconfirmed.get(service) ?? new Map<string, { text: string; key: string }>();
+		const pending = unconfirmed.get(service) ?? new Map<string, PendingRequest>();
 		unconfirmed.set(service, pending);
+		if (pending.has(JSON.stringify(["prompt", target.handle])))
+			throw new Error("Delivery unconfirmed; retry the original draft first.");
 		const run = pendingKey(target);
 		const prior = pending.get(run);
 		if (prior && prior.text !== text) throw new Error("Delivery unconfirmed; retry the original draft first.");
-		const request = prior ?? { text, key: crypto.randomUUID() };
+		const request: PendingRequest = prior ?? { text, key: crypto.randomUUID() };
 		pending.set(run, request);
 		const timeout = Promise.withResolvers<never>();
 		const timer = setTimeout(() => timeout.reject(new Error("Delivery unconfirmed; retry the same draft.")), 10000);
@@ -61,8 +165,14 @@ export class HostedFocus {
 			pending.delete(run);
 			return status;
 		} catch (error) {
-			if (deliveryUnconfirmed(error)) throw new Error("Delivery unconfirmed; retry the same draft.");
-			if (error instanceof Error) pending.delete(run);
+			if (isDefiniteRejection(error)) {
+				pending.delete(run);
+				throw error;
+			}
+			if (isUnconfirmedDelivery(error)) {
+				if (error instanceof Error && error.message.startsWith("Delivery unconfirmed")) throw error;
+				throw new Error("Delivery unconfirmed; retry the same draft.");
+			}
 			throw error;
 		} finally {
 			clearTimeout(timer);
@@ -89,6 +199,8 @@ export class HostedFocus {
 	#lost() {
 		this.dispose();
 		this.running = false;
+		this.loaded = false;
+		this.turnState = "Unavailable";
 		this.status = "Child attachment or run unavailable";
 		this.changed(false);
 	}
@@ -150,8 +262,18 @@ export class HostedFocus {
 			const result = await this.service.result(handle, turn);
 			if (this.#disposed) return;
 			this.service.assertFocus(this.target);
-			this.running = result.status === "in_flight";
-			this.status = `${this.running ? "Running" : `${result.status} · steer unavailable`}${partial || cursor ? " · partial transcript" : ""}`;
+			this.loaded = true;
+			this.running = result.status === "in_flight" || result.status === "accepted" || result.status === "admitted";
+			this.turnState = this.running
+				? "Running"
+				: result.status === "terminal_ok"
+					? "Finished"
+					: result.status === "failed"
+						? "Error"
+						: result.status === "unknown"
+							? "Unavailable"
+							: "Waiting";
+			this.status = `${this.turnState}${this.turnState === "Finished" ? " · prompt available" : ""}${partial || cursor ? " · partial transcript" : ""}`;
 			const output = this.messages.at(-1)?.id !== messages.at(-1)?.id;
 			this.messages = messages;
 			this.#continuation = cursor ? { cursor, partial } : undefined;

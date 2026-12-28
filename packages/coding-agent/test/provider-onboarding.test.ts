@@ -1106,6 +1106,58 @@ describe("provider onboarding setup core", () => {
 		}
 	});
 
+	it("adds HaryAI with seeded chat models, their limits and per-model API routing", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "haryai", modelsPath });
+		const seeded = [
+			{ id: "deepseek-flash", input: ["text", "image"], contextWindow: 1_048_576, maxTokens: 384_000 },
+			{ id: "deepseek-v4-pro", input: ["text"], contextWindow: 1_048_576, maxTokens: 384_000 },
+			{ id: "claude-opus-5-6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000 },
+			{ id: "claude-sonnet-5-6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000 },
+			{ id: "claude-haiku-5-5", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000 },
+			{ id: "gpt-6.2-sol", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000 },
+		];
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<string, { discovery?: unknown; disableImplicitDiscovery?: unknown; models?: unknown }>;
+		};
+		const provider = parsed.providers?.haryai;
+
+		expect(result.providerId).toBe("haryai");
+		expect(result.presetName).toBe("HaryAI");
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.haryai.com/v1",
+			api: "openai-completions",
+			apiKeyEnv: "HARYAI_API_KEY",
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+		});
+		expect(provider?.discovery).toBeUndefined();
+		expect(provider?.disableImplicitDiscovery).toBe(true);
+		expect(result.modelIds).toEqual(seeded.map(model => model.id));
+		expect(provider?.models).toEqual(
+			seeded.map(model => ({
+				...model,
+				api: model.id === "gpt-6.2-sol" ? "openai-responses" : "openai-completions",
+			})),
+		);
+
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey("haryai", "test-key");
+		const registry = new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			expect(registry.mayDiscoverModels("haryai")).toBe(false);
+			for (const model of seeded) {
+				expect(registry.find("haryai", model.id)).toMatchObject({
+					...model,
+					baseUrl: "https://api.haryai.com/v1",
+					api: model.id === "gpt-6.2-sol" ? "openai-responses" : "openai-completions",
+				});
+			}
+		} finally {
+			await registry.dispose();
+			authStorage.close();
+		}
+	});
+
 	it("rejects preset context windows for unknown models or invalid sizes", () => {
 		expect(() => validateModelContextWindow({ other: 1000 }, ["model"], "example")).toThrow("unknown model 'other'");
 		for (const value of [0, -1, 1.5, Number.NaN]) {
