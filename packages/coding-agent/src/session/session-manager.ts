@@ -14183,9 +14183,6 @@ export class SessionManager {
 				throw error;
 			}
 			this.#persistChain = Promise.resolve();
-			this.#persistFailure = undefined;
-			this.#closeRetryOriginError = undefined;
-			this.#persistErrorReported = false;
 
 			const oldSessionFile = this.#sessionFile;
 			const newSessionFile = nextSessionFile!;
@@ -14496,6 +14493,17 @@ export class SessionManager {
 		if (hadSessionFile) this.#adoptManagedPersistIdentity(this.#sessionFile);
 		else this.#managedPersistExpectedIdentity = undefined;
 
+		// Copying the source bytes does not repair a failed append. Suspend the error only for
+		// destination writes; the atomic rewrite itself clears handoff uncertainty on success.
+		const sourceFailure = this.#persistFailure;
+		const sourceRetryError = this.#closeRetryOriginError;
+		const sourceErrorReported = this.#persistErrorReported;
+		const sourceRewriteDebt = this.#needsFullRewriteOnNextPersist;
+		if (this.persist && this.#sessionFile) {
+			this.#persistFailure = sourceFailure?.handedOff ? { error: undefined, handedOff: true } : undefined;
+			this.#closeRetryOriginError = undefined;
+			this.#persistErrorReported = false;
+		}
 		const hasAssistant = this.#fileEntries.some(e => e.type === "message" && e.message.role === "assistant");
 		try {
 			if (this.persist && this.#sessionFile && hadSessionFile) {
@@ -14511,10 +14519,12 @@ export class SessionManager {
 			residentTransition?.dispose();
 			await this.#closePersistWriter().catch(() => {});
 			this.#persistChain = Promise.resolve();
-			this.#persistFailure = undefined;
-			this.#closeRetryOriginError = undefined;
-			this.#persistErrorReported = false;
+			this.#persistFailure = sourceFailure;
+			this.#closeRetryOriginError = sourceRetryError;
+			this.#persistErrorReported = sourceErrorReported;
 			if (rollbackManagedMove) {
+				// Even a completed destination rewrite cannot settle debt on the restored source.
+				this.#needsFullRewriteOnNextPersist ||= sourceRewriteDebt;
 				try {
 					await rollbackManagedMove();
 				} catch (rollbackError) {

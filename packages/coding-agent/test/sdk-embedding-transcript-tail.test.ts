@@ -221,6 +221,61 @@ test.each([
 	}
 });
 
+test.each([
+	"repair",
+	"rollback",
+	"rollback failure",
+])("settles an uncertain managed append only after a successful relocation rewrite: %s", async outcome => {
+	const { directory, cwd, destination } = await store();
+	const target = path.join(directory, "target");
+	await fs.mkdir(target);
+	const sessionManager = SessionManager.create(cwd, destination);
+	const session = { sessionManager };
+	sessionManager.appendMessage(user("first"));
+	await sessionManager.ensureOnDisk();
+	await sessionManager.flush();
+	const source = sessionManager.getSessionFile()!;
+	const original = await Bun.file(source).text();
+	const prototype = ManagedSessionDescendantStore.prototype;
+	const failure = new ManagedCommittedMutationError("append", new Error("io_error"));
+	using _append = vi.spyOn(prototype, "appendExpectedIdentitySync").mockImplementationOnce(() => {
+		throw failure;
+	});
+	expect((await sessionManager.appendMessageDurably(user("owed entry"))).kind).toBe("unknown");
+	expect(sessionManager.getLatchedPersistenceFailure()).toBe(failure);
+	expect(isEmbeddedWriteUncertain(session)).toBe(true);
+	expect(await Bun.file(source).text()).toBe(original);
+
+	if (outcome === "repair") {
+		await sessionManager.moveTo(target);
+		expect(sessionManager.getLatchedPersistenceFailure()).toBeUndefined();
+		expect(isEmbeddedWriteUncertain(session)).toBe(false);
+		expect(await Bun.file(sessionManager.getSessionFile()!).text()).toContain("owed entry");
+		await sessionManager.close();
+		return;
+	}
+
+	using publish = vi.spyOn(prototype, "publishNoReplace");
+	using replace = vi.spyOn(prototype, "replaceExpectedIdentitySync").mockImplementationOnce(() => {
+		if (outcome === "rollback failure") publish.mockRejectedValueOnce(new Error("restore failed"));
+		throw new ManagedAppendIdentityMismatchError(path.basename(source));
+	});
+	await expect(sessionManager.moveTo(target)).rejects.toThrow(
+		outcome === "rollback failure"
+			? "Failed to rollback managed move: restore failed"
+			: "managed_append_identity_mismatch",
+	);
+	expect(replace).toHaveBeenCalledTimes(1);
+	if (outcome === "rollback") {
+		expect(sessionManager.getSessionFile()).toBe(source);
+		expect(await Bun.file(source).text()).toBe(original);
+	}
+	expect(isEmbeddedWriteUncertain(session)).toBe(true);
+	expect(sessionManager.getLatchedPersistenceFailure()).toBe(failure);
+	await expect(sessionManager.flush()).rejects.toBe(failure);
+	await expect(sessionManager.close()).rejects.toBe(failure);
+});
+
 test("reports a disk-full managed append handed to storage as uncertain until a repaired rewrite succeeds", async () => {
 	const { cwd, destination } = await store();
 	const sessionManager = SessionManager.create(cwd, destination);
