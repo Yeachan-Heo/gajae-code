@@ -21031,7 +21031,7 @@ export class SessionManager {
 		if (
 			!(this.#storage instanceof FileSessionStorage) ||
 			!publication ||
-			publication.kind === "explicit-storage" ||
+			(publication.kind !== "managed" && publication.kind !== "explicit-file") ||
 			!publication.publishedIdentity ||
 			publication.sessionFile !== this.#sessionFile ||
 			sessionId !== this.#sessionId
