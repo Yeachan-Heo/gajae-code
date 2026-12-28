@@ -5029,6 +5029,14 @@ function cleanupRootsAbsent(
 	pending: CleanupReceipt,
 	allowedRetainedArtifactsRoot?: string,
 ): boolean {
+	// An earlier probe may have observed a live transcript that was moved
+	// before the root checks. Absence is never a verified destruction receipt.
+	if (
+		target.verifiedDeletion &&
+		pending.transcriptPayloadDurable !== true &&
+		pending.taskArtifactOwnerTranscriptDeleted !== true
+	)
+		return false;
 	const prefix = `${path.basename(tombstone, ".json")}.${stableOperationName(target)}.cleanup-pending-`;
 	const activeTranscriptRoots = new Set(
 		[pending.plannedTranscriptPath, pending.detachedTranscriptPath].filter((pathname): pathname is string =>
@@ -6893,7 +6901,13 @@ async function reconcileTombstones(
 						fs.lstatSync(target.path);
 					} catch (error) {
 						if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-							if (target.verifiedDeletion && !observedPending) throw new Error("durability_failed");
+							if (
+								target.verifiedDeletion &&
+								observedPending?.transcriptPayloadDurable !== true &&
+								observedPending?.taskArtifactOwnerTranscriptDeleted !== true &&
+								!observedPending?.detachedTranscriptPath
+							)
+								throw new Error("durability_failed");
 							const replayReceipt = observedPending ?? nextCleanupReceipt(target, pending);
 							const artifactsEvidence = cleanupArtifactsRemovedEvidence(
 								scope,
