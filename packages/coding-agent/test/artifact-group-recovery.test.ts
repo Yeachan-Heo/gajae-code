@@ -8,6 +8,7 @@ import {
 	type ArtifactGroupIdentity,
 	type ArtifactGroupItem,
 	encodeArtifactGroup,
+	inspectArtifactReferenceRecord,
 } from "../src/session/internal/artifact-group-record";
 import {
 	type ArtifactGroupBody,
@@ -133,14 +134,10 @@ describe.skipIf(process.platform !== "linux")("artifact group resume inspection"
 		});
 		expect(changedDigest.status).toBe("unknown");
 
-		const item0: ArtifactGroupItem = {
-			id: 0,
-			tool: first.tool,
-			size: first.bytes.byteLength,
-			digest: sha256Hex(first.bytes),
-			identity: "a".repeat(64),
-			untrusted: false,
-		};
+		// Keep both authentic reference digests intact. Only the extra gap member differs.
+		const originalItem = async (id: number) =>
+			inspectArtifactReferenceRecord(await Bun.file(path.join(shard, `${id}.ref`)).bytes(), binding.generation, id)
+				.item;
 		const gapItem: ArtifactGroupItem = {
 			id: 1,
 			tool: "read",
@@ -149,15 +146,7 @@ describe.skipIf(process.platform !== "linux")("artifact group resume inspection"
 			identity: "c".repeat(64),
 			untrusted: false,
 		};
-		const item2: ArtifactGroupItem = {
-			id: 2,
-			tool: second.tool,
-			size: second.bytes.byteLength,
-			digest: sha256Hex(second.bytes),
-			identity: "d".repeat(64),
-			untrusted: true,
-		};
-		const forged = encodeArtifactGroup(transaction, [item0, gapItem, item2]);
+		const forged = encodeArtifactGroup(transaction, [await originalItem(0), gapItem, await originalItem(2)]);
 		await replaceLeaf(path.join(shard, "0.commit"), forged.commit);
 		const forgery = inspectArtifactGroupState(parent, binding, {
 			transaction,
@@ -478,6 +467,12 @@ describe.skipIf(process.platform !== "linux")("artifact group resume inspection"
 			inspectArtifactGroupState(parent, binding, {
 				transaction,
 				slots: [{ tool: "bash", size: 64 * 1024 * 1024 + 1, digest: "a".repeat(64) }],
+			}),
+		).toThrow("artifact_group_capacity_exceeded");
+		expect(() =>
+			inspectArtifactGroupState(parent, binding, {
+				transaction: { ...transaction, count: 2 },
+				slots: [64 * 1024 * 1024, 1].map(size => ({ tool: "bash", size, digest: "a".repeat(64) })),
 			}),
 		).toThrow("artifact_group_capacity_exceeded");
 		expect(access).not.toHaveBeenCalled();
