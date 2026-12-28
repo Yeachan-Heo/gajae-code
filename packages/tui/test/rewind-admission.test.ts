@@ -340,6 +340,71 @@ describe("anchored conversation during normal CLI interaction", () => {
 		});
 	}
 
+	for (const profile of ["all", "except-cursor"] as const) {
+		for (const steps of [
+			[11, 10, 12],
+			[10, 8, 12],
+			[10, 8, 10, 12],
+			[9, 8, 14],
+			[11, "reply", 10, 12],
+		] as const) {
+			it(`restores masked rows after repeated height changes (${profile}, ${steps.join(" → ")})`, async () => {
+				class Host extends VirtualTerminal {
+					override readonly resizeReflow = profile;
+				}
+				const term = new Host(40, 12, { isProcessTerminal: true, reflowCursorLine: profile === "all" });
+				const tui = new TUI(term);
+				const chat = new Container();
+				const text = rows("row", 40);
+				let revision = 1n;
+				let busy = true;
+				const footer = {
+					render: () => [...(busy ? rows("busy", 4) : []), "editor", `${CURSOR_MARKER}border`],
+					invalidate() {},
+				};
+				chat.addChild({ render: () => text.slice(), invalidate() {} });
+				tui.addChild(chat);
+				tui.addChild(footer);
+				tui.setViewportAnchorComponent(chat);
+				tui.setBottomPinnedComponent(footer);
+				tui.setViewportOutputSource({ identity: "chat", revision });
+				const check = () =>
+					expect(
+						term
+							.getScrollBuffer()
+							.map(line => line.trimEnd())
+							.filter(Boolean),
+					).toEqual([...text, "editor", "border"]);
+				const reply = async () => {
+					text.push(`reply-${revision}`);
+					tui.setViewportOutputSource({ identity: "chat", revision: ++revision });
+					await term.waitForRender();
+				};
+				try {
+					tui.start();
+					await term.waitForRender();
+					busy = false;
+					tui.requestRender();
+					await term.waitForRender();
+					for (const step of steps) {
+						if (step === "reply") await reply();
+						else {
+							term.resize(40, step);
+							await term.waitForRender();
+						}
+						check();
+					}
+					for (let index = 0; index < 3; index++) {
+						await reply();
+						check();
+					}
+				} finally {
+					tui.stop();
+				}
+			});
+		}
+	}
+
 	for (const [shape, cursor] of [
 		["short", "bottom"],
 		["short", "editor"],
