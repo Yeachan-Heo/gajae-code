@@ -85,6 +85,8 @@ interface ProviderEntry {
 	/** Requires a key from an environment variable nobody sets, instead of `auth: none`. */
 	missingKey?: boolean;
 	contextWindow?: number;
+	cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
+	streamIdleTimeoutMs?: number;
 }
 
 interface SetupOptions {
@@ -135,6 +137,16 @@ function modelsText(entries: ProviderEntry[]): string {
 					"          minLevel: low",
 					"          maxLevel: high",
 				);
+			if (entry.cost)
+				lines.push(
+					"        cost:",
+					`          input: ${entry.cost.input}`,
+					`          output: ${entry.cost.output}`,
+					`          cacheRead: ${entry.cost.cacheRead}`,
+					`          cacheWrite: ${entry.cost.cacheWrite}`,
+				);
+			if (entry.streamIdleTimeoutMs !== undefined)
+				lines.push(`        streamIdleTimeoutMs: ${entry.streamIdleTimeoutMs}`);
 		}
 	}
 	return `${lines.join("\n")}\n`;
@@ -2520,6 +2532,79 @@ describe("AgentSession active model rebind after a provider configuration change
 		expect(requests[0]?.contextWindow).toBe(32_768);
 		expect(requests[1]?.contextWindow).toBe(65_536);
 		expect(session.model?.contextWindow).toBe(65_536);
+	});
+
+	it("adopts ignored metadata refreshed between tool-loop requests of one turn", async () => {
+		let onTool: () => Promise<void> = async () => {};
+		const reconfigureTool: AgentTool = {
+			name: "refresh-ignored-metadata",
+			label: "Refresh ignored metadata",
+			description: "Changes descriptive metadata mid-run",
+			parameters: z.object({}),
+			execute: async () => {
+				await onTool();
+				return { content: [{ type: "text" as const, text: "ok" }] };
+			},
+		};
+		const initial: ProviderEntry = {
+			id: provider,
+			baseUrl: endpointA,
+			cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4 },
+			streamIdleTimeoutMs: 1_000,
+		};
+		const refreshed: ProviderEntry = {
+			id: provider,
+			baseUrl: endpointA,
+			cost: { input: 10, output: 20, cacheRead: 30, cacheWrite: 40 },
+			streamIdleTimeoutMs: 9_000,
+		};
+		const { session, requests, reconfigure } = await setup([initial], {
+			tools: [reconfigureTool],
+			responses: [
+				{ content: [{ type: "toolCall", name: "refresh-ignored-metadata", arguments: {} }] },
+				{ content: ["after"] },
+			],
+		});
+		onTool = () => reconfigure([refreshed]);
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(requests).toHaveLength(2);
+		expect(requests[0]?.cost.input).toBe(1);
+		expect(requests[0]?.streamIdleTimeoutMs).toBe(1_000);
+		expect(requests[1]?.cost.input).toBe(10);
+		expect(requests[1]?.streamIdleTimeoutMs).toBe(9_000);
+		expect(session.model?.cost.input).toBe(10);
+		expect(session.model?.streamIdleTimeoutMs).toBe(9_000);
+	});
+
+	it("adopts ignored metadata refreshed before a prompt", async () => {
+		const { session, requests, reconfigure } = await setup([
+			{
+				id: provider,
+				baseUrl: endpointA,
+				cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4 },
+				streamIdleTimeoutMs: 1_000,
+			},
+		]);
+		await reconfigure([
+			{
+				id: provider,
+				baseUrl: endpointA,
+				cost: { input: 10, output: 20, cacheRead: 30, cacheWrite: 40 },
+				streamIdleTimeoutMs: 9_000,
+			},
+		]);
+
+		await session.prompt("hello");
+		await session.waitForIdle();
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.cost.input).toBe(10);
+		expect(requests[0]?.streamIdleTimeoutMs).toBe(9_000);
+		expect(session.model?.cost.input).toBe(10);
+		expect(session.model?.streamIdleTimeoutMs).toBe(9_000);
 	});
 
 	it("does not replace a live user model switch with the run model's refreshed row", async () => {

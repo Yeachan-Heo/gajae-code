@@ -14,6 +14,7 @@ import {
 	createProviderSendFreshness,
 	resolveProviderSendCredential,
 	sameModelConfiguration,
+	sameModelDefinition,
 } from "../src/session/provider-send-freshness";
 import { MODEL_UNAVAILABLE_RECOVERY_MESSAGE, ModelUnavailableError } from "../src/setup/model-onboarding-guidance";
 
@@ -102,6 +103,8 @@ describe("provider send freshness fence", () => {
 			if (typeof finalize !== "function") throw new Error("Missing transport handoff");
 			finalize();
 			expect(sameModelConfiguration(registry, model, descriptive)).toBe(true);
+			expect(sameModelDefinition(registry, model, descriptive)).toBe(false);
+			expect(sameModelDefinition(registry, model, { ...model })).toBe(true);
 		} finally {
 			descriptiveLookup.mockRestore();
 		}

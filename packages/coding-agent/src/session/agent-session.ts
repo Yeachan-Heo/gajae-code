@@ -213,6 +213,7 @@ import {
 	type ProviderSendCredentialSnapshot,
 	resolveProviderSendCredential,
 	sameModelConfiguration,
+	sameModelDefinition,
 	sameModelDispatchConfiguration,
 } from "./provider-send-freshness";
 import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHandle } from "./session-work-lease";
@@ -5592,8 +5593,6 @@ export class AgentSession {
 
 	// Model registry for API key resolution
 	#modelRegistry: ModelRegistry;
-	// Per active model: the current row it was last compared with, and whether both configure the same request.
-	#catalogBindingVerdicts = new WeakMap<Model, { row: Model; same: boolean }>();
 
 	// Tool registry and prompt builder for extensions
 	#toolRegistry: Map<string, AgentTool>;
@@ -29174,7 +29173,9 @@ export class AgentSession {
 	 * merely lacks a credential counts as current, so the ordinary sign-in error reports it. Returns
 	 * the replacement row when a configuration change put a compatible row in `model`'s place;
 	 * `"unavailable"` when no listed row remains (removed, disabled), `"incompatible"` when a listed
-	 * row cannot take its place (changed API, retained credential pin).
+	 * row cannot take its place (changed API, retained credential pin). A replacement row is
+	 * returned even when only ignored metadata changed, so new requests can adopt it; callers
+	 * deciding prepared-request freshness compare it with {@link sameModelConfiguration}.
 	 */
 	#catalogBinding(model: Model): Model | "current" | "unavailable" | "incompatible" {
 		const registry = this.#modelRegistry;
@@ -29183,12 +29184,7 @@ export class AgentSession {
 		if (!row)
 			return registry.isModelBlockedBySessionPin(model, this.credentialSessionId) ? "incompatible" : "unavailable";
 		if (row === model) return "current";
-		let verdict = this.#catalogBindingVerdicts.get(model);
-		if (verdict?.row !== row) {
-			verdict = { row, same: sameModelConfiguration(this.#modelRegistry, model, row) };
-			this.#catalogBindingVerdicts.set(model, verdict);
-		}
-		if (verdict.same) return "current";
+		if (sameModelDefinition(this.#modelRegistry, model, row)) return "current";
 		return row.api === model.api ? row : "incompatible";
 	}
 
@@ -29264,9 +29260,10 @@ export class AgentSession {
 			const binding = this.#catalogBinding(model);
 			const current =
 				binding === "current" ||
-				(allowLocalMetadataRebind &&
-					typeof binding !== "string" &&
-					sameModelDispatchConfiguration(registry, model, binding));
+				(typeof binding !== "string" &&
+					(allowLocalMetadataRebind
+						? sameModelDispatchConfiguration(registry, model, binding)
+						: sameModelConfiguration(this.#modelRegistry, model, binding)));
 			const pending = this.#unsettledCatalog(model);
 			if (!pending && !current) throw new ModelUnavailableError(model);
 			return pending;
@@ -29289,11 +29286,10 @@ export class AgentSession {
 	#assertCapturedModelCurrent(model: Model): void {
 		const registry = this.#modelRegistry;
 		if (registry.isCatalogModel?.(model) !== true) return;
-		if (
-			registry.hasPendingSavedModelCommit() ||
-			registry.hasFailedSavedModelCommit() ||
-			this.#catalogBinding(model) !== "current"
-		) {
+		const binding = this.#catalogBinding(model);
+		const current =
+			binding === "current" || (typeof binding !== "string" && sameModelConfiguration(registry, model, binding));
+		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit() || !current) {
 			throw new ModelUnavailableError(model);
 		}
 	}

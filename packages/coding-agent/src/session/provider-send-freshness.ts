@@ -156,6 +156,19 @@ function normalizedModelFields(
 }
 
 /**
+ * Whether two catalog rows publish the identical complete definition, including ignored
+ * descriptive metadata. Keeps an already-captured handle when a reload republished an equal
+ * row while letting a changed ignored field identify a refreshed row to adopt.
+ */
+export function sameModelDefinition(registry: ModelRegistry, left: Model<Api>, right: Model<Api>): boolean {
+	if (left === right) return true;
+	return isDeepStrictEqual(
+		normalizedModelFields(registry, left, () => true),
+		normalizedModelFields(registry, right, () => true),
+	);
+}
+
+/**
  * Ignore generated authorization, omitted top-level optional fields, and descriptive metadata;
  * every field that can shape a request or its validity must still match exactly.
  */
