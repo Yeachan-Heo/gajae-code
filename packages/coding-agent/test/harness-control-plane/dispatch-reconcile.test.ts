@@ -469,6 +469,36 @@ describe("durable harness dispatch reconciliation", () => {
 		expect((await readSessionState(root, SID))?.pendingDispatch?.phase).toBe("acknowledged");
 	});
 
+	it("keeps a zero-send busy operate rejection submit-ready after its observation window", async () => {
+		const transport = new DurableHostTransport();
+		transport.state = { isStreaming: true, steeringQueueDepth: 0, followupQueueDepth: 0 };
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+
+		const operated = (await callEndpoint(info.socketPath, {
+			verb: "operate",
+			input: { goal: "retry after busy host", maxIterations: 1 },
+		})) as Record<string, unknown>;
+		expect(operated.ok).toBe(false);
+		expect((operated.evidence as Record<string, unknown>).operate).toMatchObject({
+			completed: false,
+			lifecycle: "observing",
+		});
+		expect(transport.sendCalls).toBe(0);
+		const state = await readSessionState(root, SID);
+		expect(state?.lifecycle).toBe("observing");
+		expect(state?.pendingDispatch).toBeUndefined();
+
+		transport.state = { isStreaming: false, steeringQueueDepth: 0, followupQueueDepth: 0 };
+		const retried = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "retry after busy host" },
+		})) as Record<string, unknown>;
+		expect(retried.ok).toBe(true);
+		expect((retried.evidence as Record<string, unknown>).accepted).toBe(true);
+		expect(transport.sendCalls).toBe(1);
+	});
+
 	it("rejects an unsupported host before dispatch when capability evidence is absent", async () => {
 		const transport = new DurableHostTransport();
 		transport.capability = false;
@@ -819,6 +849,38 @@ describe("durable harness dispatch reconciliation", () => {
 		>;
 		expect(finalized).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
+	});
+
+	it("preserves reconciled terminal evidence when a delayed ACK callback runs afterward", async () => {
+		const transport = new DurableHostTransport();
+		transport.onSend = async clientRef => {
+			transport.records.set(clientRef, {
+				status: "terminal_ok",
+				commandId: "sdk-command-1",
+				turnId: "turn-1",
+			});
+			transport.triggerReconnect();
+			await waitFor(async () => {
+				const current = await readSessionState(root, SID);
+				return current?.lifecycle === "finalizing" && current.completionEventId !== undefined;
+			});
+		};
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+
+		const submitted = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "work" },
+		})) as Record<string, unknown>;
+		expect(submitted.ok).toBe(true);
+		const state = await readSessionState(root, SID);
+		expect(state?.lifecycle).toBe("finalizing");
+		expect(state?.promptCommandId).toBe("sdk-command-1");
+		expect(state?.pendingDispatch).toBeUndefined();
+		expect(state?.promptStartPending).toBeUndefined();
+		const completions = (await readEvents(root, SID, 0)).filter(event => event.kind === "rpc_agent_completed");
+		expect(completions).toHaveLength(1);
+		expect(state?.completionEventId).toBe(completions[0]?.eventId);
 	});
 
 	it("fences a pre-durability v2 submit-ready state without an intent before dispatch", async () => {

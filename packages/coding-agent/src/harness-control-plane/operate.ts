@@ -159,7 +159,9 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 				lifecycle = "finalizing";
 				break;
 			}
-			lifecycle = accepted || obs.lifecycle === "observing" ? "observing" : "submitted";
+			// A zero-send rejection (for example a busy host before preflight) must
+			// not turn a submit-ready observation into submitted.
+			lifecycle = accepted || obs.lifecycle !== "submitted" ? "observing" : "submitted";
 			continue;
 		}
 

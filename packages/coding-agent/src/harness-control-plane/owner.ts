@@ -2185,17 +2185,23 @@ export class RuntimeOwner {
 						() =>
 							this.#withLifecycleMutation(async () => {
 								const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
-								if (!state || isTerminal(state.lifecycle)) return;
+								if (
+									!state ||
+									isTerminal(state.lifecycle) ||
+									state.lifecycle === "finalizing" ||
+									state.completionEventId !== undefined
+								)
+									return;
+								const pending = state.pendingDispatch;
+								if (!pending || pending.clientRef !== clientRef) return;
 								delete state.promptDispatchPending;
 								state.promptCommandId = commandId;
 								state.promptDigest = crypto.createHash("sha256").update(prompt).digest("hex");
 								state.promptStartPending = true;
-								if (state.pendingDispatch?.clientRef === clientRef) {
-									state.pendingDispatch.phase = "acknowledged";
-									state.pendingDispatch.commandId = commandId;
-									if (turnId !== undefined) state.pendingDispatch.turnId = turnId;
-									state.pendingDispatch.updatedAt = this.#nowIso();
-								}
+								pending.phase = "acknowledged";
+								pending.commandId = commandId;
+								if (turnId !== undefined) pending.turnId = turnId;
+								pending.updatedAt = this.#nowIso();
 								state.lifecycle = "submitted";
 								delete state.completionEventId;
 								state.schemaVersion = SESSION_SCHEMA_VERSION;
