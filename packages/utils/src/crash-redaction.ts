@@ -794,8 +794,7 @@ function positionOnCommentLine(text: string, position: number): boolean {
 function findQuotedContainerDataSpansIn(text: string): PrivateKeySpan[] {
 	const spans: PrivateKeySpan[] = [];
 	const lineScan = createLineEndScan();
-	const closerCache = new Map<string, number[]>();
-	const lastClosingCache = new Map<string, number>();
+	const scanCache = createContainerScanCache();
 	ANY_CONTAINER_ASSIGNMENT.lastIndex = 0;
 	for (let match = ANY_CONTAINER_ASSIGNMENT.exec(text); match !== null; ) {
 		// A comment line is not YAML structure, so it cannot open a container that would
@@ -815,8 +814,7 @@ function findQuotedContainerDataSpansIn(text: string): PrivateKeySpan[] {
 			-1,
 			false,
 			-1,
-			closerCache,
-			lastClosingCache,
+			scanCache,
 		).value;
 		let quote: string | undefined;
 		let quoteStart = -1;
@@ -1623,8 +1621,7 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 	// Each header owns its own quote interpretation. A prior quoted value can
 	// span another credential header, so do not skip that header during discovery.
 	const lineScan = createLineEndScan();
-	const closerCache = new Map<string, number[]>();
-	const lastClosingCache = new Map<string, number>();
+	const scanCache = createContainerScanCache();
 	let remaining = 6 * text.length;
 	for (let header = 0; header < lines.length; header++) {
 		const line = lines[header].content;
@@ -1683,8 +1680,7 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 									lastApostrophe,
 									elisions,
 									lastCloser,
-									closerCache,
-									lastClosingCache,
+									scanCache,
 								);
 								remaining = Math.max(0, remaining - result.scanned);
 								return result.value > start + result.scanned ? text.length + 1 : result.value;
@@ -2851,8 +2847,7 @@ function collectCredentialContainerSpans(
 ): void {
 	const budget = createContainerScanBudget(text.length, bounded);
 	const lineScan = createLineEndScan();
-	const closerCache = new Map<string, number[]>();
-	const lastClosingCache = new Map<string, number>();
+	const scanCache = createContainerScanCache();
 	let maskedUntil = 0;
 	for (let match = assignment.exec(text); match !== null; match = assignment.exec(text)) {
 		const containerStart = assignment.lastIndex;
@@ -2873,8 +2868,7 @@ function collectCredentialContainerSpans(
 			-1,
 			false,
 			-1,
-			closerCache,
-			lastClosingCache,
+			scanCache,
 		);
 		budget.remaining -= scan.scanned;
 		const containerEnd = scan.value;
@@ -2918,6 +2912,23 @@ function applyContainerSpans(text: string, spans: readonly PrivateKeySpan[]): st
 /** Whether a container pass gave up and masked a suffix it could not delimit. */
 interface ContainerScanState {
 	exhausted: boolean;
+}
+
+/** Per-redactor caches shared by every container scan of the same text. */
+interface ContainerScanCache {
+	standaloneClosers: Map<string, number[]>;
+	lastClosing: Map<string, number>;
+	lineStarts?: number[];
+	lineEnds?: number[];
+	lineLastClosing: Map<string, number>;
+}
+
+function createContainerScanCache(): ContainerScanCache {
+	return {
+		standaloneClosers: new Map<string, number[]>(),
+		lastClosing: new Map<string, number>(),
+		lineLastClosing: new Map<string, number>(),
+	};
 }
 
 type EscapedQuoteDelimiter = { delimiter: "'" | '"' | "`"; backslashCount: number };
@@ -2996,8 +3007,7 @@ function findCredentialContainerEnd(
 	lastApostrophe = -1,
 	elisions = false,
 	lastCloser = -1,
-	standaloneCloserCache?: Map<string, number[]>,
-	lastClosingCache?: Map<string, number>,
+	sharedScanCache?: ContainerScanCache,
 ): BoundedScan<number> {
 	const limit = Math.min(text.length, start + lookahead);
 	// An unterminated container always consumes at least its opening character so the
@@ -3018,40 +3028,60 @@ function findCredentialContainerEnd(
 	let ambiguousDepth = 0;
 	const closing = [text[start] === "[" ? "]" : "}"];
 	let quote: "'" | '"' | "`" | undefined;
-	const closerCache = standaloneCloserCache ?? new Map<string, number[]>();
-	const closingIndexCache = lastClosingCache ?? new Map<string, number>();
+	const scanCache = sharedScanCache ?? createContainerScanCache();
 	const lastClosingIndexFor = (closingChar: string): number => {
 		const key = `${closingChar}:${limit}`;
-		let found = closingIndexCache.get(key);
+		let found = scanCache.lastClosing.get(key);
 		if (found === undefined) {
 			found = text.lastIndexOf(closingChar, limit - 1);
-			closingIndexCache.set(key, found);
+			scanCache.lastClosing.set(key, found);
 		}
 		return found;
 	};
-	let aggressiveLineStart = -1;
-	let aggressiveLineEnd = -1;
-	const aggressiveLineLastClosing = new Map<string, number>();
+	const lineBoundsFor = (index: number): { start: number; end: number; lineIndex: number } => {
+		if (scanCache.lineStarts === undefined || scanCache.lineEnds === undefined) {
+			const starts: number[] = [0];
+			const ends: number[] = [];
+			let position = 0;
+			while (position <= text.length) {
+				const newline = text.indexOf("\n", position);
+				if (newline < 0) {
+					ends.push(text.length);
+					break;
+				}
+				ends.push(newline);
+				starts.push(newline + 1);
+				position = newline + 1;
+			}
+			scanCache.lineStarts = starts;
+			scanCache.lineEnds = ends;
+		}
+		const starts = scanCache.lineStarts;
+		const ends = scanCache.lineEnds;
+		let low = 0;
+		let high = starts.length - 1;
+		while (low < high) {
+			const middle = (low + high + 1) >> 1;
+			if (starts[middle] <= index) low = middle;
+			else high = middle - 1;
+		}
+		return { start: starts[low], end: ends[low], lineIndex: low };
+	};
 	const apostropheOpensAggressiveFoldedValue = (index: number, closingChar: string): boolean => {
-		if (index > aggressiveLineEnd) {
-			const lineStart = aggressiveLineStart < 0 ? text.lastIndexOf("\n", index - 1) + 1 : aggressiveLineEnd + 1;
-			const lineEnd = text.indexOf("\n", index);
-			aggressiveLineStart = lineStart;
-			aggressiveLineEnd = lineEnd < 0 || lineEnd > limit ? limit : lineEnd;
-			aggressiveLineLastClosing.clear();
-		}
-		const currentEnd = aggressiveLineEnd;
-		let lastClosing = aggressiveLineLastClosing.get(closingChar);
+		const bounds = lineBoundsFor(index);
+		const currentEnd = Math.min(bounds.end, limit);
+		const lastClosingKey = `${bounds.lineIndex}:${closingChar}`;
+		let lastClosing = scanCache.lineLastClosing.get(lastClosingKey);
 		if (lastClosing === undefined) {
-			const lineLast = text.slice(aggressiveLineStart, currentEnd).lastIndexOf(closingChar);
-			lastClosing = lineLast < 0 ? -1 : aggressiveLineStart + lineLast;
-			aggressiveLineLastClosing.set(closingChar, lastClosing);
+			const lineLast = text.slice(bounds.start, bounds.end).lastIndexOf(closingChar);
+			lastClosing = lineLast < 0 ? -1 : bounds.start + lineLast;
+			scanCache.lineLastClosing.set(lastClosingKey, lastClosing);
 		}
-		if (lastClosing >= index) return true;
-		let starts = closerCache.get(closingChar);
+		if (lastClosing >= index && lastClosing < limit) return true;
+		let starts = scanCache.standaloneClosers.get(closingChar);
 		if (starts === undefined) {
 			starts = standaloneCloserLineStarts(text, closingChar, text.length);
-			closerCache.set(closingChar, starts);
+			scanCache.standaloneClosers.set(closingChar, starts);
 		}
 		let low = 0;
 		let high = starts.length;

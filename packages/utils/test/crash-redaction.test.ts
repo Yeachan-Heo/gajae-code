@@ -616,6 +616,16 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(performance.now() - startedAt).toBeLessThan(1_000);
 	});
 
+	it("redacts many same-line containers without quadratic line scans", () => {
+		const input = "password: ['hello'], ".repeat(32_000);
+		const startedAt = performance.now();
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("hello");
+		}
+		expect(performance.now() - startedAt).toBeLessThan(1_000);
+	});
+
 	it("continues the enclosing header after a nested header ends at a diagnostic", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			for (const prefix of ["", "-", "+"]) {
