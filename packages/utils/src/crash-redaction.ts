@@ -1642,7 +1642,7 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 						continue;
 					}
 					if (isEmptyAssignment(continuationLine.trimEnd())) break;
-					const continuationMatch = continuationLine.match(/^([+-]?)([ \t]+|(?=[[{]))(.*)\r?$/);
+					const continuationMatch = continuationLine.match(/^([+-]?)([ \t]+|(?=\[))(.*)\r?$/);
 					if (continuationMatch) {
 						awaitingValue = false;
 						const [, diffPrefix, indent, content] = continuationMatch;
@@ -2993,6 +2993,12 @@ function findCredentialContainerEnd(
 	let ambiguousDepth = 0;
 	const closing = [text[start] === "[" ? "]" : "}"];
 	let quote: "'" | '"' | "`" | undefined;
+	// A closing bracket seen while a single-quoted candidate was open. When that quote closes
+	// without the container closing afterwards, fall back to this bracket so diagnostics after
+	// the closed container are preserved.
+	let quoteFallbackEnd = -1;
+	let quoteClosedAfterFallback = false;
+	let quoteCanFallback = false;
 	for (let index = start + 1; index < limit; index++) {
 		const character = text[index] ?? "";
 		if (character === "\\") {
@@ -3075,11 +3081,15 @@ function findCredentialContainerEnd(
 			}
 		}
 		if (quote) {
+			if (ambiguousDepth === 0 && closing.length === 1 && character === closing[0] && quoteFallbackEnd < 0) {
+				quoteFallbackEnd = index + 1;
+			}
 			if (
 				character === quote &&
 				quoteEscapeDepth === 0 &&
 				!(ambiguousDepth > 0 && isWordApostrophe(text, index, index))
 			) {
+				if (quoteCanFallback && quoteFallbackEnd >= 0) quoteClosedAfterFallback = true;
 				quote = undefined;
 				ambiguousDepth = 0;
 			}
@@ -3100,13 +3110,36 @@ function findCredentialContainerEnd(
 				isAfterPossessive(text, index, start) ||
 				/(?:^|\W)(?:rb|br|b)$/i.test(text.slice(Math.max(start, index - 3), index)))
 		) {
-			quote = character;
-			ambiguousDepth =
-				character === "'" &&
-				((mode === "folded" && isWordApostrophe(text, index, index)) || isAfterPossessive(text, index, start))
-					? closing.length
-					: 0;
+			const literalPrefix = hasLiteralPrefix(text, index);
+			const precededByWord = index > start && /[\p{L}\p{N}_]/u.test(text[index - 1] ?? "");
+			let allowOpen = true;
+			if (allowOpen && mode !== "historical" && character === "'" && !literalPrefix) {
+				const closeChar = closing[closing.length - 1] ?? "";
+				const possessive = isAfterPossessive(text, index, start);
+				if (!possessive && !apostropheOpensAggressiveFoldedValue(text, index, closeChar, limit)) {
+					if (precededByWord) {
+						// A word-internal apostrophe is data unless its pairing closes before the container.
+						allowOpen = ambiguousApostropheOpensQuote(text, index, closeChar, limit, escapedQuoteDelimiter);
+					} else if (opensQuotedValue(text, index, start)) {
+						allowOpen = pairedSingleQuoteBeforeContainerClose(text, index, closeChar, limit);
+					}
+				}
+			}
+			if (allowOpen) {
+				quote = character;
+				quoteCanFallback = character === "'";
+				quoteFallbackEnd = -1;
+				quoteClosedAfterFallback = false;
+				ambiguousDepth =
+					character === "'" &&
+					((mode === "folded" && isWordApostrophe(text, index, index)) || isAfterPossessive(text, index, start))
+						? closing.length
+						: 0;
+			}
 		}
+	}
+	if (quoteCanFallback && quoteClosedAfterFallback && quoteFallbackEnd >= 0) {
+		return { value: quoteFallbackEnd, scanned: preScanned + (limit - start) };
 	}
 	return { value: unclosedEnd, scanned: preScanned + (limit - start) };
 }
@@ -3192,6 +3225,184 @@ function isFoldedContraction(
 	if (/\bi$/i.test(before) && /^(?:m|d|ve|ll)\b/i.test(after)) return true;
 	if (/\bwe$/i.test(before) && /^(?:re|d|ve|ll)\b/i.test(after)) return true;
 	return /\b(?:it|he)$/i.test(before) && /^(?:s|d|ll)\b/i.test(after);
+}
+
+interface EscapedQuoteStep {
+	/** A serialized single-quoted delimiter closes an apostrophe pairing. */
+	readonly closes: boolean;
+	/** The escaped delimiter opens a serialized quoted element of this kind, when not `'`. */
+	readonly serializedDelimiter?: '"' | "`";
+	readonly next: number;
+}
+
+function escapedQuoteDelimiterClosesApostrophe(
+	text: string,
+	index: number,
+	limit: number,
+	escapedQuoteDelimiter: EscapedQuoteDelimiter | undefined,
+): EscapedQuoteStep {
+	let backslashEnd = index;
+	while (backslashEnd + 1 < limit && text[backslashEnd + 1] === "\\") backslashEnd++;
+	const backslashCount = backslashEnd - index + 1;
+	const nextCharacter = text[backslashEnd + 1];
+	if (
+		escapedQuoteDelimiter !== undefined &&
+		nextCharacter === escapedQuoteDelimiter.delimiter &&
+		backslashCount === escapedQuoteDelimiter.backslashCount
+	) {
+		const delimiter = escapedQuoteDelimiter.delimiter;
+		return {
+			closes: delimiter === "'",
+			serializedDelimiter: delimiter === "'" ? undefined : delimiter,
+			next: backslashEnd + 2,
+		};
+	}
+	return { closes: false, next: backslashEnd + (backslashCount % 2 === 1 ? 2 : 1) };
+}
+
+/**
+ * End of a serialized quoted element opened by an escaped delimiter (`\\"...\\"` or ``\\`...\\```),
+ * or -1 when the element is unterminated or contains an apostrophe that would close a paired
+ * ambiguous apostrophe early.
+ */
+function serializedQuotedElementEnd(
+	text: string,
+	from: number,
+	limit: number,
+	escapedQuoteDelimiter: EscapedQuoteDelimiter,
+): number {
+	const { delimiter, backslashCount } = escapedQuoteDelimiter;
+	let cursor = from;
+	while (cursor < limit) {
+		const character = text[cursor];
+		if (character === "\\") {
+			let backslashEnd = cursor;
+			while (backslashEnd + 1 < limit && text[backslashEnd + 1] === "\\") backslashEnd++;
+			const count = backslashEnd - cursor + 1;
+			const nextCharacter = text[backslashEnd + 1];
+			if (nextCharacter === delimiter && count === backslashCount) return backslashEnd + 2;
+			cursor = nextCharacter !== undefined && count % 2 === 1 ? backslashEnd + 2 : backslashEnd + 1;
+			continue;
+		}
+		if (character === "'") return -1;
+		if (character === delimiter) return cursor + 1;
+		cursor++;
+	}
+	return -1;
+}
+
+/**
+ * A word-internal apostrophe (`O'Brien`, `users'`) is normally data, but it may also open a
+ * string that ends at the closing quote right before a bracket. Treat it as an opening quote only
+ * when the container is still open when that closing quote is reached; a bracket that closes the
+ * container first ends the value for good, so a later apostrophe in following text cannot reopen
+ * it.
+ */
+function ambiguousApostropheOpensQuote(
+	text: string,
+	index: number,
+	closing: string,
+	limit: number,
+	escapedQuoteDelimiter: EscapedQuoteDelimiter | undefined,
+): boolean {
+	const nestedClosers: string[] = [];
+	let cursor = index + 1;
+	while (cursor < limit) {
+		const character = text[cursor];
+		if (character === "\\") {
+			const escaped = escapedQuoteDelimiterClosesApostrophe(text, cursor, limit, escapedQuoteDelimiter);
+			if (escaped.closes) return false;
+			if (escaped.serializedDelimiter !== undefined && escapedQuoteDelimiter !== undefined) {
+				const elementEnd = serializedQuotedElementEnd(text, escaped.next, limit, escapedQuoteDelimiter);
+				if (elementEnd < 0) return false;
+				cursor = elementEnd;
+				continue;
+			}
+			cursor = escaped.next;
+			continue;
+		}
+		if ((character === '"' || character === "`") && opensQuotedValue(text, cursor, index)) {
+			let quotedCursor = cursor + 1;
+			while (quotedCursor < limit) {
+				const inner = text[quotedCursor];
+				if (inner === "\\") {
+					const escaped = escapedQuoteDelimiterClosesApostrophe(text, quotedCursor, limit, escapedQuoteDelimiter);
+					if (escaped.closes) return false;
+					quotedCursor = escaped.next;
+					continue;
+				}
+				if (inner === "'") return false;
+				if (inner === character) break;
+				quotedCursor++;
+			}
+			if (quotedCursor >= limit) return false;
+			cursor = quotedCursor + 1;
+			continue;
+		}
+		if (character === "'") {
+			if (nestedClosers.length > 0) return false;
+			let after = cursor + 1;
+			while (after < limit && (text[after] === " " || text[after] === "\t")) after++;
+			return text[after] === closing;
+		}
+		if (character === "[") nestedClosers.push("]");
+		else if (character === "{") nestedClosers.push("}");
+		else if (character === "]" || character === "}") {
+			if (nestedClosers.length > 0 && nestedClosers[nestedClosers.length - 1] === character) {
+				nestedClosers.pop();
+			} else if (nestedClosers.length === 0 && character === closing) {
+				return false;
+			}
+		}
+		cursor++;
+	}
+	return false;
+}
+
+/**
+ * Whether an apostrophe that could open a quote sits in a folded credential value whose closing
+ * bracket is inline on the same line, or where several standalone closers follow. Those are the
+ * adversarial folded shapes where the pre-merge scan kept redacting every following line.
+ */
+function apostropheOpensAggressiveFoldedValue(text: string, index: number, closing: string, limit: number): boolean {
+	const lineEnd = text.indexOf("\n", index);
+	const currentEnd = lineEnd < 0 || lineEnd > limit ? limit : lineEnd;
+	if (text.slice(index, currentEnd).includes(closing)) return true;
+	let standaloneClosers = 0;
+	let position = currentEnd < limit ? currentEnd + 1 : limit;
+	while (position < limit) {
+		const next = text.indexOf("\n", position);
+		const end = next < 0 || next > limit ? limit : next;
+		const line = text.slice(position, end).replace(/\r$/, "");
+		if (/^[+-]?[ \t]*([\]}])$/.test(line) && line.endsWith(closing)) standaloneClosers++;
+		if (standaloneClosers >= 2) return true;
+		if (next < 0 || next >= limit) break;
+		position = next + 1;
+	}
+	return false;
+}
+
+/** Whether a single quote after a delimiter closes before the container's closing bracket. */
+function pairedSingleQuoteBeforeContainerClose(text: string, index: number, closing: string, limit: number): boolean {
+	const nestedClosers: string[] = [];
+	for (let cursor = index + 1; cursor < limit; cursor++) {
+		const character = text[cursor];
+		if (character === "\\") {
+			cursor++;
+			continue;
+		}
+		if (character === "'") return true;
+		if (character === "[") nestedClosers.push("]");
+		else if (character === "{") nestedClosers.push("}");
+		else if (character === "]" || character === "}") {
+			if (nestedClosers.length > 0 && nestedClosers[nestedClosers.length - 1] === character) {
+				nestedClosers.pop();
+			} else if (nestedClosers.length === 0 && character === closing) {
+				return false;
+			}
+		}
+	}
+	return false;
 }
 
 function findEscapedQuoteDelimiter(
