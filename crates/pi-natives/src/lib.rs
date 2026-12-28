@@ -296,8 +296,8 @@ pub const fn pi_natives_version_sentinel() {}
 ///
 /// The loader requires this in addition to the release sentinel, so a
 /// same-version addon cannot rename a file before the caller discovers that
-/// it lacks the terminal identity receipt required for compensation.
-#[napi(js_name = "__piNativesPublishOutcomeV2")]
+/// it ignores the expected source or lacks a terminal replacement receipt.
+#[napi(js_name = "__piNativesPublishOutcomeV3")]
 pub const fn pi_natives_publish_outcome_sentinel() {}
 
 /// Distinguishes mark-before-remove pruning from the same-signature one-pass

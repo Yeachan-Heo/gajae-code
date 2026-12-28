@@ -825,10 +825,10 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 				"release than this loader — reinstall to re-sync.",
 		);
 	}
-	if (typeof bindings.__piNativesPublishOutcomeV2 !== "function") {
+	if (typeof bindings.__piNativesPublishOutcomeV3 !== "function") {
 		throw new Error(
 			`Loaded ${candidate} but it lacks publication-receipt capability sentinel ` +
-			"`__piNativesPublishOutcomeV2`; trying the next compatible artifact.",
+			"`__piNativesPublishOutcomeV3`; trying the next compatible artifact.",
 		);
 	}
 	if (typeof bindings.__gjcInstallTokioRuntime !== "function") {
@@ -861,6 +861,12 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 	}
 	if (typeof bindings.publishLinkedFileNoReplaceAsync !== "function") {
 		throw new Error(`Loaded ${candidate} but it lacks required link receipt capability \`publishLinkedFileNoReplaceAsync\`.`);
+	}
+	const root = bindings.RecoveryFsRoot;
+	if (typeof root !== "function" || typeof root.prototype?.renameManagedFileNoReplaceAsync !== "function") {
+		throw new Error(
+			`Loaded ${candidate} but it lacks required retained rename capability \`RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync\`.`,
+		);
 	}
 }
 

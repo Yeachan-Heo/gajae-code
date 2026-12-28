@@ -50,7 +50,7 @@ describe("probeWindowsJobMemory", () => {
 		const bindings = {
 			__piNativesVCurrent: () => undefined,
 			__gjcInstallTokioRuntime: () => undefined,
-			__piNativesPublishOutcomeV2: () => undefined,
+			__piNativesPublishOutcomeV3: () => undefined,
 			renameNoReplacePath: () => undefined,
 		};
 		expect(() =>
@@ -66,7 +66,7 @@ describe("probeWindowsJobMemory", () => {
 		const bindings = {
 			__piNativesVCurrent: () => undefined,
 			__gjcInstallTokioRuntime: () => undefined,
-			__piNativesPublishOutcomeV2: () => undefined,
+			__piNativesPublishOutcomeV3: () => undefined,
 			renameNoReplacePath: () => undefined,
 			probeWindowsJobMemory: () => undefined,
 		};
@@ -83,7 +83,7 @@ describe("probeWindowsJobMemory", () => {
 		const bindings = {
 			__piNativesVCurrent: () => undefined,
 			__gjcInstallTokioRuntime: () => undefined,
-			__piNativesPublishOutcomeV2: () => undefined,
+			__piNativesPublishOutcomeV3: () => undefined,
 			renameNoReplacePath: () => undefined,
 			probeWindowsJobMemory: () => undefined,
 			currentExecutablePath: () => undefined,
@@ -109,6 +109,15 @@ describe("probeWindowsJobMemory", () => {
 		expect(() => validate(current)).toThrow("publishLinkedFileNoReplace");
 		const sync = { ...current, publishLinkedFileNoReplace: () => undefined };
 		expect(() => validate(sync)).toThrow("publishLinkedFileNoReplaceAsync");
-		validate({ ...sync, publishLinkedFileNoReplaceAsync: () => undefined });
+		const linked = { ...sync, publishLinkedFileNoReplaceAsync: () => undefined };
+		expect(() => validate(linked)).toThrow("RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync");
+		const StaticOnly = Object.assign(class {}, { renameManagedFileNoReplaceAsync: () => Promise.resolve() });
+		expect(() => validate({ ...linked, RecoveryFsRoot: StaticOnly })).toThrow("renameManagedFileNoReplaceAsync");
+		class RecoveryFsRoot {
+			renameManagedFileNoReplaceAsync() {
+				return Promise.resolve();
+			}
+		}
+		validate({ ...linked, RecoveryFsRoot });
 	});
 });

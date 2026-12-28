@@ -29,7 +29,11 @@ import * as sdkModule from "../src/sdk";
 import type { RoutingSettingsPreview } from "../src/sdk/routing-settings";
 import { ArtifactManager } from "../src/session/artifacts";
 import { AuthStorage } from "../src/session/auth-storage";
-import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
+import {
+	classifyManagedTreePayloadRetirement,
+	ManagedSessionDescendantStore,
+	managedDirectoryRoot,
+} from "../src/session/internal/managed-session-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { FileSessionStorage, type SessionStorage } from "../src/session/session-storage";
 import { TaskTool } from "../src/task";
@@ -1865,7 +1869,7 @@ describe("autorouting boundary red-team generation 2 delta re-attacks", () => {
 		await collisionArtifacts.save("candidate", "tool");
 		await writeFile(collisionPath, "pre-existing-final");
 		const cleanupFailure = new Error("discard-cleanup-failed");
-		vi.spyOn(collisionManager, "discardStaged").mockRejectedValue(cleanupFailure);
+		vi.spyOn(collisionArtifacts, "discardAttemptStaging").mockRejectedValueOnce(cleanupFailure);
 		let commitFailure: unknown;
 		try {
 			await collisionManager.commitStaged();
@@ -1895,7 +1899,7 @@ describe("autorouting boundary red-team generation 2 delta re-attacks", () => {
 			afterDeferredCommit === beforeBreadcrumb &&
 			afterRollback === beforeBreadcrumb &&
 			commitFailure instanceof AggregateError &&
-			causes.some(cause => cause === cleanupFailure) &&
+			causes.some(cause => cause instanceof AggregateError && cause.errors.includes(cleanupFailure)) &&
 			causes.length >= 2 &&
 			discardFailure instanceof AggregateError &&
 			discardCauses.some(cause => cause === discardCleanupFailure);
@@ -2219,7 +2223,7 @@ describe("autorouting boundary red-team generation 3 delta re-attacks", () => {
 		await aggregateArtifacts.save("candidate", "tool");
 		await writeFile(aggregatePath, "existing-final");
 		const cleanupFailure = new Error("aggregate-discard-cleanup-failed");
-		vi.spyOn(aggregateManager, "discardStaged").mockRejectedValue(cleanupFailure);
+		vi.spyOn(aggregateArtifacts, "discardAttemptStaging").mockRejectedValueOnce(cleanupFailure);
 		let aggregateFailure: unknown;
 		try {
 			await aggregateManager.commitStaged();
@@ -2234,8 +2238,9 @@ describe("autorouting boundary red-team generation 3 delta re-attacks", () => {
 			rolledBack === before &&
 			afterNoopFinalize === before &&
 			aggregateFailure instanceof AggregateError &&
-			aggregateErrors.some(error => error !== cleanupFailure) &&
-			aggregateErrors.some(error => error === cleanupFailure) &&
+			aggregateErrors[0] instanceof Error &&
+			!(aggregateErrors[0] instanceof AggregateError) &&
+			aggregateErrors.some(error => error instanceof AggregateError && error.errors.includes(cleanupFailure)) &&
 			aggregateErrors.length >= 2;
 		record(
 			"gen3-breadcrumb-aggregate-interleaving",
@@ -3166,7 +3171,7 @@ describe("autorouting boundary red-team generation 6 varied delta re-attacks", (
 });
 
 describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
-	it("CLEAN ownership keeps sibling residue while removing the artifact's own native and quarantine residue", async () => {
+	it("CLEAN ownership retires only the captured artifact and preserves unclaimed native and quarantine names", async () => {
 		const root = await fs.realpath(await mkdtemp(path.join(tmpdir(), "autorouting-gen8-cleanup-ownership-")));
 		const parentDir = path.join(root, "parent");
 		const parent = new ArtifactManager(new ManagedSessionDescendantStore(managedDirectoryRoot(root), parentDir));
@@ -3175,8 +3180,10 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 		await parent.publishNamedNoReplace(filename, Buffer.from("target", "utf8"));
 		const siblingQuarantine = path.join(parentDir, "11.tool.log.removing");
 		const siblingPlaceholder = path.join(parentDir, ".gjc-exact-unlink-placeholder-other");
-		const ownNativePlaceholder = path.join(parentDir, ".gjc-exact-unlink-placeholder-owned");
-		const ownQuarantine = path.join(parentDir, `${filename}.removing`);
+		const target = path.join(parentDir, filename);
+		const initial = await fs.lstat(target, { bigint: true });
+		const concurrentPlaceholder = path.join(parentDir, ".gjc-exact-unlink-placeholder-concurrent");
+		const concurrentQuarantine = path.join(parentDir, `${filename}.removing`);
 		await fs.writeFile(siblingQuarantine, "sibling quarantine", "utf8");
 		await fs.writeFile(siblingPlaceholder, "sibling placeholder", "utf8");
 		const usesRetainedAuthority = process.platform === "linux";
@@ -3185,10 +3192,11 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 			? undefined
 			: vi.spyOn(native, "exactUnlink").mockImplementation((pathname, identity) => {
 					if (pathname !== path.join(parentDir, filename)) return originalExactUnlink(pathname, identity);
-					fsSync.unlinkSync(pathname);
-					fsSync.writeFileSync(ownNativePlaceholder, "owned native residue", "utf8");
-					fsSync.writeFileSync(ownQuarantine, "owned quarantine residue", "utf8");
-					return { ok: true };
+					const outcome = originalExactUnlink(pathname, identity);
+					// Names created after the native operation are not part of its receipt.
+					fsSync.writeFileSync(concurrentPlaceholder, "other placeholder", { flag: "wx" });
+					fsSync.writeFileSync(concurrentQuarantine, "other quarantine", { flag: "wx" });
+					return outcome;
 				});
 		let removed = false;
 		try {
@@ -3197,14 +3205,25 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 			exactUnlinkSpy?.mockRestore();
 		}
 		const remaining = await tree(parentDir);
+		if (!usesRetainedAuthority) {
+			expect(await readFile(concurrentPlaceholder, "utf8")).toBe("other placeholder");
+			expect(await readFile(concurrentQuarantine, "utf8")).toBe("other quarantine");
+			const detached = remaining.filter(name => name.startsWith(`.gjc-remove-${process.pid}-`));
+			expect(detached.length).toBeLessThanOrEqual(1);
+			for (const name of detached) {
+				const scrubbed = await fs.lstat(path.join(parentDir, name), { bigint: true });
+				expect(scrubbed.isFile()).toBe(true);
+				expect(scrubbed).toMatchObject({ dev: initial.dev, ino: initial.ino, size: 0n, nlink: 1n });
+			}
+		}
 		const observed = {
 			removed,
 			remaining,
 			targetBytes: await fileBytes(path.join(parentDir, filename)),
 			siblingQuarantineBytes: await fileBytes(siblingQuarantine),
 			siblingPlaceholderBytes: await fileBytes(siblingPlaceholder),
-			ownNativePlaceholderBytes: await fileBytes(ownNativePlaceholder),
-			ownQuarantineBytes: await fileBytes(ownQuarantine),
+			concurrentPlaceholderBytes: await fileBytes(concurrentPlaceholder),
+			concurrentQuarantineBytes: await fileBytes(concurrentQuarantine),
 		};
 		const pass =
 			removed &&
@@ -3212,8 +3231,8 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 			remaining.includes("0.tool.log") &&
 			remaining.includes(path.basename(siblingQuarantine)) &&
 			remaining.includes(path.basename(siblingPlaceholder)) &&
-			(usesRetainedAuthority || !remaining.includes(path.basename(ownNativePlaceholder))) &&
-			(usesRetainedAuthority || !remaining.includes(path.basename(ownQuarantine))) &&
+			(usesRetainedAuthority || remaining.includes(path.basename(concurrentPlaceholder))) &&
+			(usesRetainedAuthority || remaining.includes(path.basename(concurrentQuarantine))) &&
 			observed.siblingQuarantineBytes !== null &&
 			observed.siblingPlaceholderBytes !== null &&
 			observed.targetBytes === null;
@@ -3223,7 +3242,7 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 			rootCommand,
 			observed,
 			pass,
-			"Owned cleanup residue was not removed, or a sibling .removing/native placeholder was cross-deleted by a substring match.",
+			"The target survived or a concurrent .removing/native placeholder was cross-deleted by a substring match.",
 		);
 		expect(pass).toBe(true);
 		await rm(root, { recursive: true, force: true });
@@ -3278,7 +3297,23 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 		try {
 			if (process.platform === "linux")
 				await expect(staged.discardAttemptStaging()).rejects.toThrow("cleanup_pending");
-			else await staged.discardAttemptStaging();
+			else if (process.platform === "darwin") {
+				const attempt = path.join(parentDir, ".staging", "gen8-publication-retire");
+				const names = ["0.tool.log", "1.tool.log"];
+				const files = await Promise.all(names.map(name => fs.lstat(path.join(attempt, name), { bigint: true })));
+				const error = await staged.discardAttemptStaging().catch((cause: unknown) => cause);
+				const retired = classifyManagedTreePayloadRetirement(error);
+				if (!retired) throw error ?? new Error("Missing native retirement evidence");
+				expect(retired.detachedPath).toBe(`${attempt}.removing`);
+				expect(retired.retainedPlaceholderPath).toBeUndefined();
+				await expect(fs.lstat(attempt)).rejects.toMatchObject({ code: "ENOENT" });
+				for (const [i, file] of files.entries()) {
+					const scrubbed = await fs.lstat(path.join(retired.detachedPath, names[i]!), { bigint: true });
+					expect(scrubbed.isFile()).toBe(true);
+					expect(scrubbed).toMatchObject({ dev: file.dev, ino: file.ino, nlink: 1n, size: 0n });
+				}
+				expect(await readFile(path.join(parentDir, "1.tool.log"), "utf8")).toBe("first");
+			} else await staged.discardAttemptStaging();
 		} finally {
 			discardSpy.mockRestore();
 		}

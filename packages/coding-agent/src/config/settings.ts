@@ -32,8 +32,10 @@ import {
 // gate: the package barrel's procmgr namespace pulls @gajae-code/natives.
 import { getShellConfig as resolveShellConfig } from "@gajae-code/utils/shell-config";
 import { YAML } from "bun";
+import { findRepoRoot } from "../capability/fs";
 import { type Settings as SettingsCapabilityItem, settingsCapability } from "../capability/settings";
 import type { ModelRole } from "../config/model-registry";
+import { isRecoveryProjectPath, withRecoveryProjectFiles } from "../discovery/recovery-project-files";
 import { extractWorkflowSetting, type WorkflowSettingKey } from "../gjc-runtime/workflow-settings";
 import { isLightTheme, setAutoThemeMapping, setColorBlindMode, setSymbolPreset } from "../modes/theme/theme";
 import {
@@ -56,6 +58,7 @@ import {
 	assertSafeAtomicYamlSettingsFlush,
 	atomicYamlPathHash,
 	type CasReceipt,
+	canonicalConfigPath,
 	deleteByPath,
 	enqueueAtomicYamlOperation,
 	isSafeAtomicYamlPath,
@@ -69,6 +72,7 @@ import {
 	validateAutoroutingLocal,
 } from "./autorouting-contract";
 import { type ConfigHotReloadFileSnapshot, isTransientConfigReloadFailure } from "./config-hot-reload";
+import { withFileLock } from "./file-lock";
 import {
 	buildDurableModelProfileRoleWritePatch,
 	MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
@@ -308,12 +312,29 @@ export interface SettingsOptions {
 	 */
 	readonly?: boolean;
 	/**
+	 * Skip project-scope settings discovery and legacy project workflow migration.
+	 * Global config.yml settings, agent DB initialization, and agent-directory
+	 * legacy migrations still run normally; config-root and project workflow
+	 * migrations are skipped because config-root collision detection inspects the
+	 * project settings path. Loading rejects before initialization when the resolved
+	 * `agentDir` path equals `<cwd>/.gjc`. Callers must avoid filesystem aliases
+	 * (including symlinks and case variants) of the project settings directory:
+	 * the selected agent profile is still read and may be migrated.
+	 * Equivalent to `projectSettings: false`.
+	 */
+	skipProjectSettings?: boolean;
+	/**
 	 * Load the project layer (every settings provider at level `project`) and run the
 	 * project workflow migration. `false` keeps the instance and every clone or
 	 * snapshot of it on global settings only: a confined root is model-writable, so
 	 * its files must not configure the unsandboxed host. Default: true.
+	 * Equivalent to `skipProjectSettings: true`.
 	 */
 	projectSettings?: boolean;
+}
+
+function blocksProjectSettings(options: SettingsOptions | null): boolean {
+	return options?.skipProjectSettings === true || options?.projectSettings === false;
 }
 
 function summarizeSettingsOptions(options: SettingsOptions | null): {
@@ -342,6 +363,21 @@ export interface SettingsPathResolution {
 export interface IsolatedSettingsOptions {
 	/** Initial runtime overrides. Notification paths are rejected. */
 	overrides?: Partial<Record<SettingPath, unknown>>;
+}
+
+class ProjectSettingsDirectoryConflictError extends Error {
+	constructor(cwd: string, agentDir: string) {
+		super(
+			`skipProjectSettings cannot use the project settings directory (${path.resolve(cwd, ".gjc")}) as agentDir (${path.resolve(agentDir)}).`,
+		);
+		this.name = "ProjectSettingsDirectoryConflictError";
+	}
+}
+
+function assertProjectSettingsDirectoryIsNotAgentDir(cwd: string, agentDir: string): void {
+	if (path.resolve(agentDir) === path.resolve(cwd, ".gjc")) {
+		throw new ProjectSettingsDirectoryConflictError(cwd, agentDir);
+	}
 }
 
 /** Raised when an ephemeral override attempts to change global-only notification settings. */
@@ -1152,16 +1188,20 @@ export class Settings implements NotificationSettingsReader {
 	#persist: boolean;
 	/** Read-only inspection mode: config.yml is read but never written/migrated. */
 	#readonly: boolean;
-	/** Whether the project layer is ever read; see {@link SettingsOptions.projectSettings}. */
-	#projectSettings: boolean;
+	/** Project-scope discovery and migration are disabled for this scope. */
+	#skipProjectSettings: boolean;
 
 	private constructor(options: SettingsOptions = {}, isolatedStorage = false) {
-		this.#cwd = path.normalize(options.cwd ?? getProjectDir());
-		this.#agentDir = path.normalize(options.agentDir ?? getAgentDir());
+		const cwd = path.normalize(options.cwd ?? getProjectDir());
+		const agentDir = path.normalize(options.agentDir ?? getAgentDir());
+		const skipProjectSettings = blocksProjectSettings(options);
+		if (skipProjectSettings) assertProjectSettingsDirectoryIsNotAgentDir(cwd, agentDir);
+		this.#cwd = cwd;
+		this.#agentDir = agentDir;
 		this.#configPath = options.inMemory ? null : path.resolve(this.#agentDir, "config.yml");
 		this.#persist = !options.inMemory && !options.readonly;
 		this.#readonly = options.readonly === true;
-		this.#projectSettings = options.projectSettings !== false;
+		this.#skipProjectSettings = skipProjectSettings;
 		this.#isolatedStorage = isolatedStorage;
 
 		if (options.overrides) {
@@ -1185,7 +1225,7 @@ export class Settings implements NotificationSettingsReader {
 	static init(options: SettingsOptions = {}): Promise<Settings> {
 		if (globalInstancePromise) {
 			// Reusing a singleton that already read the project layer would silently undo the request.
-			if (options.projectSettings === false && globalInitOptions?.projectSettings !== false) {
+			if (blocksProjectSettings(options) && !blocksProjectSettings(globalInitOptions)) {
 				return Promise.reject(
 					new Error("Settings were already initialized with project settings; cannot drop the project layer."),
 				);
@@ -1196,11 +1236,24 @@ export class Settings implements NotificationSettingsReader {
 					requestedOptions: summarizeSettingsOptions(options),
 				});
 			}
+			if (blocksProjectSettings(options)) {
+				const cwd = options.cwd ?? getProjectDir();
+				return globalInstancePromise.then(instance => {
+					assertProjectSettingsDirectoryIsNotAgentDir(cwd, instance.#agentDir);
+					return instance;
+				});
+			}
 			return globalInstancePromise;
 		}
 
+		let instance: Settings;
+		try {
+			instance = new Settings(options);
+		} catch (error) {
+			if (error instanceof ProjectSettingsDirectoryConflictError) return Promise.reject(error);
+			throw error;
+		}
 		globalInitOptions = structuredClone(options);
-		const instance = new Settings(options);
 		instance.#ownsPresentation = true;
 		const promise = instance.#load();
 		globalInstancePromise = promise;
@@ -1222,7 +1275,12 @@ export class Settings implements NotificationSettingsReader {
 	 * Load settings for an explicit workspace without changing the global singleton.
 	 * Managed-session policy resolution must be bound to the workspace being opened.
 	 */
-	static loadForScope(options: { cwd: string; agentDir?: string; projectSettings?: boolean }): Promise<Settings> {
+	static async loadForScope(options: {
+		cwd: string;
+		agentDir?: string;
+		skipProjectSettings?: boolean;
+		projectSettings?: boolean;
+	}): Promise<Settings> {
 		const instance = new Settings(options, true);
 		return instance.#load();
 	}
@@ -1301,6 +1359,203 @@ export class Settings implements NotificationSettingsReader {
 			return (pathScopedValue ?? value) as SettingValue<P>;
 		}
 		return getDefault(path);
+	}
+
+	/** Keep the project writer fence through the synchronous recovery append, inside the global transaction. */
+	async withRecoveryModelPolicy(
+		global: AtomicYamlConfigTransaction,
+		publish: (
+			snapshot: Readonly<Record<string, unknown>>,
+			enabledModels: string[],
+			disabledProviders: string[],
+		) => void,
+	): Promise<void> {
+		const view = new Settings({ cwd: this.#cwd, agentDir: this.#agentDir, inMemory: true });
+		const globalPath = this.#configPath ?? global.configPath;
+		if (canonicalConfigPath(globalPath) !== global.configPath)
+			throw new Error("Global settings redirected during recovery");
+		// Pin both the lexical entry and the file it reaches before waiting for the
+		// project lock. An in-place edit can be reread; a different target cannot.
+		const watch = (file: string, target = canonicalConfigPath(file)) => {
+			const entry = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+			const initial = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+			if (entry && !initial?.isFile()) throw new Error(`Expected a regular settings file: ${file}`);
+			const pinned = initial && {
+				async read() {
+					const flags = fs.constants.O_RDONLY | (process.platform === "win32" ? 0 : fs.constants.O_NONBLOCK);
+					const handle = await fs.promises.open(target, flags);
+					try {
+						const opened = await handle.stat({ bigint: true });
+						if (!opened.isFile() || opened.dev !== initial.dev || opened.ino !== initial.ino)
+							throw new Error("Settings replaced during profile recovery");
+						return await handle.readFile("utf8");
+					} finally {
+						await handle.close();
+					}
+				},
+			};
+			const version = (retryReplacement = false) => {
+				const link = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+				const current = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+				if (
+					canonicalConfigPath(file) !== target ||
+					entry?.dev !== link?.dev ||
+					entry?.ino !== link?.ino ||
+					initial?.dev !== current?.dev ||
+					initial?.ino !== current?.ino
+				) {
+					if (retryReplacement) return null;
+					throw new Error("Settings replaced during profile recovery");
+				}
+				return current && `${current.size}:${current.mtimeNs}:${current.ctimeNs}`;
+			};
+			return { file, pinned, version };
+		};
+		const globalFile = watch(globalPath, global.configPath);
+		const dir = path.resolve(this.#cwd, ".gjc");
+		const projectPath = path.join(dir, "config.yml");
+		const legacyPath = path.join(dir, "settings.json");
+		const projectRoot = !this.#skipProjectSettings
+			? fs.realpathSync((await findRepoRoot(this.#cwd)) ?? this.#cwd)
+			: undefined;
+		const projectTargetFor = (file: string) => {
+			const target = canonicalConfigPath(file);
+			if (!projectRoot || !isRecoveryProjectPath(projectRoot, target))
+				throw new Error("Project settings outside the repository during recovery");
+			return target;
+		};
+		const directoryPath = projectRoot ? projectTargetFor(dir) : undefined;
+		const directoryEntry = directoryPath ? fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false }) : undefined;
+		const directory = directoryPath ? fs.statSync(directoryPath, { bigint: true, throwIfNoEntry: false }) : undefined;
+		const projectTarget = projectRoot ? projectTargetFor(projectPath) : undefined;
+		const projectFiles = new Map<string, { read(): Promise<string> }>();
+		const project = projectTarget
+			? [watch(projectPath, projectTarget), watch(legacyPath, projectTargetFor(legacyPath))]
+			: [];
+		for (const { file, pinned } of project) {
+			if (pinned) projectFiles.set(file, pinned);
+		}
+		const versions = [globalFile, ...project].map(file => file.version);
+		const refresh = async () => {
+			// Editors need not take writer locks. Retry only discovery, never publication,
+			// and rebuild every layer so a newly restrictive policy takes effect too.
+			for (let attempt = 0; attempt < 3; attempt++) {
+				const before = versions.map(version => version());
+				const runtimeGeneration = this.#runtimeGeneration;
+				view.#overrides = structuredClone(this.#overrides);
+				const snapshot = globalFile.pinned
+					? (rawSettingsRecord(YAML.parse(await globalFile.pinned.read())) ?? {})
+					: {};
+				view.#global = snapshot;
+				view.#project = {};
+				view.#rebuildMerged();
+				if (!this.#skipProjectSettings) {
+					// Follow the enabled providers' actual reads, including missing files.
+					// Native files remain pinned across attempts under the writer lock.
+					const providerChecks: Array<() => boolean> = [];
+					let readFailure: unknown;
+					const read = async (file: string): Promise<string | null> => {
+						try {
+							if (file === projectPath || file === legacyPath) {
+								const pinned = projectFiles.get(file);
+								if (!pinned) return null;
+								const content = await pinned.read();
+								return file === projectPath && content === "" ? "{}" : content;
+							}
+							const target = canonicalConfigPath(file);
+							if (!projectRoot || !isRecoveryProjectPath(projectRoot, target)) {
+								// Ordinary discovery ignores out-of-repository provider links.
+								// A link redirected back into scope requires fresh discovery.
+								providerChecks.push(() => canonicalConfigPath(file) === target);
+								return null;
+							}
+							const input = watch(file, target);
+							const initial = input.version();
+							providerChecks.push(() => input.version(true) === initial);
+							return input.pinned ? await input.pinned.read() : null;
+						} catch (error) {
+							// Discovery converts a provider exception into a warning. Never
+							// publish a more permissive policy after a failed recovery read.
+							readFailure = error;
+							return null;
+						}
+					};
+					view.#project = await withRecoveryProjectFiles(view, read, () =>
+						view.#loadProjectSettings(true, projectFiles.keys()),
+					);
+					if (readFailure !== undefined) throw readFailure;
+					if (providerChecks.some(unchanged => !unchanged())) continue;
+					view.#rebuildMerged();
+					const entry = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+					const current = fs.statSync(dir, { bigint: true, throwIfNoEntry: false });
+					if (
+						projectTargetFor(dir) !== directoryPath ||
+						directoryEntry?.dev !== entry?.dev ||
+						directoryEntry?.ino !== entry?.ino ||
+						directory?.dev !== current?.dev ||
+						directory?.ino !== current?.ino
+					)
+						throw new Error("Project directory changed during recovery");
+				}
+				if (versions.some((version, index) => version() !== before[index])) continue;
+				if (runtimeGeneration !== this.#runtimeGeneration) continue;
+				// Ordinary setters update memory immediately but their save is queued
+				// behind our global transaction. Never wait for it or publish stale policy.
+				for (const key of ["enabledModels", "disabledProviders"]) {
+					const queued = this.#modified.get(key);
+					if (
+						this.#pendingDurableReservations.has(key) ||
+						(queued && !util.isDeepStrictEqual(queued.value, snapshot[key]))
+					)
+						throw new Error("Model policy changed during recovery");
+				}
+				return publish(snapshot, view.get("enabledModels"), view.get("disabledProviders"));
+			}
+			throw new Error("Settings changed during profile recovery");
+		};
+		if (!directoryPath || !projectTarget) return refresh();
+		if (!directory) {
+			// Do not create .gjc just to take config.yml.lock. First writers check
+			// this sibling lock after mkdir; a writer already past that check must
+			// have created the directory, which we reject under the lock.
+			const cwd = fs.realpathSync(this.#cwd);
+			if (
+				directoryEntry ||
+				directoryPath !== path.join(cwd, ".gjc") ||
+				projectTarget !== path.join(directoryPath, "config.yml")
+			)
+				throw new Error("Cannot verify the absent project configuration directory during recovery");
+			// A shared checkout need not belong to us. Pin its identity and require
+			// successful lock creation; ownership checks apply to an existing .gjc.
+			const expectedParent = fs.lstatSync(cwd, { bigint: true });
+			await enqueueAtomicYamlOperation(projectTarget, async target => {
+				if (target !== projectTarget) throw new Error("Project settings redirected during recovery");
+				return withFileLock(
+					directoryPath,
+					async () => {
+						if (projectTargetFor(dir) !== directoryPath || fs.lstatSync(dir, { throwIfNoEntry: false }))
+							throw new Error("Project directory changed during recovery");
+						return refresh();
+					},
+					{ expectedParent },
+				);
+			});
+			return;
+		}
+		const parentPath = path.dirname(projectTarget);
+		const parent = fs.lstatSync(parentPath, { bigint: true });
+		if (!parent.isDirectory() || fs.realpathSync(parentPath) !== parentPath)
+			throw new Error("Project lock parent changed during recovery");
+		if (!directory.isDirectory() || !(await this.#projectConfigDirIsUsable(directoryPath)))
+			throw new Error("Cannot verify the project configuration directory during recovery");
+		if (projectTarget === global.configPath) return refresh();
+		// Use the same queue and writer lock, without an eager YAML read or mkdir.
+		// Only the identity-checked readers above may consume a project file.
+		await enqueueAtomicYamlOperation(projectTarget, async target => {
+			if (target !== projectTarget || projectTargetFor(projectPath) !== projectTarget)
+				throw new Error("Project settings redirected during recovery");
+			return withFileLock(target, refresh, { expectedParent: { dev: parent.dev, ino: parent.ino } });
+		});
 	}
 
 	/**
@@ -2413,7 +2668,7 @@ export class Settings implements NotificationSettingsReader {
 			cwd: this.#cwd,
 			agentDir: this.#agentDir,
 			inMemory: true,
-			projectSettings: this.#projectSettings,
+			skipProjectSettings: this.#skipProjectSettings,
 		});
 		cloned.#global = structuredClone(this.#global);
 		cloned.#project = structuredClone(this.#project);
@@ -2436,18 +2691,20 @@ export class Settings implements NotificationSettingsReader {
 
 	/** Resolve a retained execution's project layer without persistence or global hooks. */
 	async snapshotForCwd(cwd: string): Promise<Settings> {
+		if (this.#skipProjectSettings) assertProjectSettingsDirectoryIsNotAgentDir(cwd, this.#agentDir);
 		const cloned = this.snapshot();
 		if (path.resolve(cwd) === path.resolve(this.#cwd)) return cloned;
 		cloned.#cwd = path.resolve(cwd);
 		cloned.#readonly = true;
 		cloned.#project = {};
 		cloned.#rebuildMerged();
-		cloned.#project = await cloned.#loadProjectSettings(true);
+		if (!cloned.#skipProjectSettings) cloned.#project = await cloned.#loadProjectSettings(true);
 		await cloned.#normalizeAfterLoad(false);
 		return cloned;
 	}
 
 	async cloneForCwd(cwd: string): Promise<Settings> {
+		if (this.#skipProjectSettings) assertProjectSettingsDirectoryIsNotAgentDir(cwd, this.#agentDir);
 		// A clone shares the same config queue. Settle an already-reserved local
 		// debounce before the clone can enqueue a durable selector, preventing it
 		// from waiting behind a slot only this instance can open.
@@ -2456,7 +2713,7 @@ export class Settings implements NotificationSettingsReader {
 			cwd,
 			agentDir: this.#agentDir,
 			inMemory: !this.#persist,
-			projectSettings: this.#projectSettings,
+			skipProjectSettings: this.#skipProjectSettings,
 		});
 		cloned.#storage = this.#storage;
 		cloned.#schemaReport = structuredClone(this.#schemaReport);
@@ -2474,7 +2731,10 @@ export class Settings implements NotificationSettingsReader {
 		cloned.#rawNotificationConfig = structuredClone(this.#rawNotificationConfig);
 		cloned.#durableRawNotificationConfig = structuredClone(this.#durableRawNotificationConfig);
 		cloned.#durableNotificationFingerprint = this.#durableNotificationFingerprint;
-		cloned.#project = this.#persist ? await cloned.#loadProjectSettings() : structuredClone(this.#project);
+		cloned.#project =
+			this.#persist && !this.#skipProjectSettings
+				? await cloned.#loadProjectSettings()
+				: structuredClone(this.#project);
 		cloned.#overrides = structuredClone(this.#overrides);
 		if (cloned.#hasRecoveredConfigSyntax) {
 			cloned.#sanitizeModelSelectorRecords();
@@ -2487,6 +2747,11 @@ export class Settings implements NotificationSettingsReader {
 	// ─────────────────────────────────────────────────────────────────────────
 	// Accessors
 	// ─────────────────────────────────────────────────────────────────────────
+
+	/** Whether project-scope settings discovery and migration are disabled. */
+	get skipsProjectSettings(): boolean {
+		return this.#skipProjectSettings;
+	}
 
 	getStorage(): AgentStorage | null {
 		return this.#storage;
@@ -2798,9 +3063,13 @@ export class Settings implements NotificationSettingsReader {
 				// workflow keys from the retained .gjc/settings.json, so on a first
 				// load the migrated config.yml value must already exist when the
 				// project layer is scanned - otherwise settings.get()/gjc config
-				// get/list return the schema default for one cycle.
-				await this.#migrateConfigRootWorkflowSettings();
-				if (this.#projectSettings) await this.#migrateProjectWorkflowSettings();
+				// get/list return the schema default for one cycle. Project-isolated
+				// scopes skip both: config-root collision detection inspects the
+				// workspace's .gjc/settings.json, which this scope must not touch.
+				if (!this.#skipProjectSettings) {
+					await this.#migrateConfigRootWorkflowSettings();
+					await this.#migrateProjectWorkflowSettings();
+				}
 				if (!this.#storage) {
 					// The database was unavailable during the merge: re-open it now
 					// (an unavailable/corrupt database still fails the full load, as
@@ -2980,8 +3249,8 @@ export class Settings implements NotificationSettingsReader {
 		return reconciled.settings;
 	}
 
-	async #loadProjectSettings(bypassCache = false): Promise<RawSettings> {
-		if (!this.#projectSettings) return {};
+	async #loadProjectSettings(bypassCache = false, recoveryFiles?: Iterable<string>): Promise<RawSettings> {
+		if (this.#skipProjectSettings) return {};
 		try {
 			const { loadCapability } = await import("../discovery");
 			const result = await loadCapability(settingsCapability.id, {
@@ -2990,6 +3259,18 @@ export class Settings implements NotificationSettingsReader {
 				settings: this,
 				bypassCache,
 			});
+			if (recoveryFiles && !this.get("disabledProviders").includes("native")) {
+				// Provider errors and invalid items normally become warnings. Recovery
+				// must not interpret a missing input as a more permissive policy.
+				const discovered = new Set(
+					(result.items as SettingsCapabilityItem[])
+						.filter(item => item.level === "project" && item._source.provider === "native")
+						.map(item => path.resolve(item.path)),
+				);
+				for (const file of recoveryFiles) {
+					if (!discovered.has(file)) throw new Error(`Missing project settings during recovery: ${file}`);
+				}
+			}
 			let merged: RawSettings = {};
 
 			// Log any warnings from settings discovery (parse failures, unreadable files, etc.)
@@ -3023,6 +3304,7 @@ export class Settings implements NotificationSettingsReader {
 			const reconciled = reconcileSettingsSchema(migrated);
 			return reconciled.settings;
 		} catch (error) {
+			if (recoveryFiles) throw error;
 			// A malformed project file is tolerated (its layer is skipped), but a
 			// marker-read failure (EACCES/EISDIR/transient I/O - an fs error with
 			// a code, not a parse error) must PROPAGATE: silently returning {}
