@@ -717,12 +717,20 @@ function opensQuotedValue(text: string, index: number, start: number): boolean {
  * reached; a bracket that closes the container first ends the value for good, so a
  * later apostrophe in following text such as a YAML password tail cannot reopen it.
  */
+interface EscapedQuoteStep {
+	/** A serialized single-quoted delimiter closes an apostrophe pairing. */
+	readonly closes: boolean;
+	/** The escaped delimiter opens a serialized quoted element of this kind, when not `'`. */
+	readonly serializedDelimiter?: '"' | "`";
+	readonly next: number;
+}
+
 function escapedQuoteDelimiterClosesApostrophe(
 	text: string,
 	index: number,
 	limit: number,
 	escapedQuoteDelimiter: EscapedQuoteDelimiter | undefined,
-): { closes: boolean; next: number } {
+): EscapedQuoteStep {
 	let backslashEnd = index;
 	while (backslashEnd + 1 < limit && text[backslashEnd + 1] === "\\") backslashEnd++;
 	const backslashCount = backslashEnd - index + 1;
@@ -732,9 +740,46 @@ function escapedQuoteDelimiterClosesApostrophe(
 		nextCharacter === escapedQuoteDelimiter.delimiter &&
 		backslashCount === escapedQuoteDelimiter.backslashCount
 	) {
-		return { closes: escapedQuoteDelimiter.delimiter === "'", next: backslashEnd + 2 };
+		const delimiter = escapedQuoteDelimiter.delimiter;
+		return {
+			closes: delimiter === "'",
+			serializedDelimiter: delimiter === "'" ? undefined : delimiter,
+			next: backslashEnd + 2,
+		};
 	}
 	return { closes: false, next: backslashEnd + (backslashCount % 2 === 1 ? 2 : 1) };
+}
+
+/**
+ * End of a serialized quoted element opened by an escaped delimiter (`\"...\"` or ``\`...\```),
+ * or -1 when the element is unterminated or contains an apostrophe that would close a paired
+ * ambiguous apostrophe early. Mirrors how the container scanner bounds a quoted element once the
+ * escape layer's own quote is open.
+ */
+function serializedQuotedElementEnd(
+	text: string,
+	from: number,
+	limit: number,
+	escapedQuoteDelimiter: EscapedQuoteDelimiter,
+): number {
+	const { delimiter, backslashCount } = escapedQuoteDelimiter;
+	let cursor = from;
+	while (cursor < limit) {
+		const character = text[cursor];
+		if (character === "\\") {
+			let backslashEnd = cursor;
+			while (backslashEnd + 1 < limit && text[backslashEnd + 1] === "\\") backslashEnd++;
+			const count = backslashEnd - cursor + 1;
+			const nextCharacter = text[backslashEnd + 1];
+			if (nextCharacter === delimiter && count === backslashCount) return backslashEnd + 2;
+			cursor = nextCharacter !== undefined && count % 2 === 1 ? backslashEnd + 2 : backslashEnd + 1;
+			continue;
+		}
+		if (character === "'") return -1;
+		if (character === delimiter) return cursor + 1;
+		cursor++;
+	}
+	return -1;
 }
 
 function ambiguousApostropheOpensQuote(
@@ -752,6 +797,15 @@ function ambiguousApostropheOpensQuote(
 			// Match the container scanner: escaped quote delimiters and odd backslash runs.
 			const escaped = escapedQuoteDelimiterClosesApostrophe(text, cursor, limit, escapedQuoteDelimiter);
 			if (escaped.closes) return false;
+			if (escaped.serializedDelimiter !== undefined && escapedQuoteDelimiter !== undefined) {
+				// A serialized double-quoted or backtick element is a quoted boundary, not plain
+				// content: an apostrophe inside it would close the paired quote, and an
+				// unterminated element cannot prove the pairing safe.
+				const elementEnd = serializedQuotedElementEnd(text, escaped.next, limit, escapedQuoteDelimiter);
+				if (elementEnd < 0) return false;
+				cursor = elementEnd;
+				continue;
+			}
 			cursor = escaped.next;
 			continue;
 		}

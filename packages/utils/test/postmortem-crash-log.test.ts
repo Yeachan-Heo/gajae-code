@@ -2397,4 +2397,20 @@ describe("crash redaction apostrophe credential containers", () => {
 			expect(output).toContain("at main (app.ts:2:3)");
 		}
 	});
+
+	it("recognizes serialized double-quoted and backtick elements during apostrophe lookahead", () => {
+		const inputs = [
+			`password: [\n  \\"safe\\",\n  O'Brien,\n  \\"users']secretValue\\",\n  tail']\nError: usefulDiagnostic\n    at main (app.ts:2:3)`,
+			`password: [\n  \\\`safe\\\`,\n  O'Brien,\n  \\\`users']secretValue\\\`,\n  tail']\nError: usefulDiagnostic\n    at main (app.ts:2:3)`,
+		];
+		for (const input of inputs) {
+			for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+				const output = redact(input);
+				expect(output).not.toContain("secretValue");
+				expect(output).not.toContain("tail");
+				expect(output).toContain("Error: usefulDiagnostic");
+				expect(output).toContain("at main (app.ts:2:3)");
+			}
+		}
+	});
 });
