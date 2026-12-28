@@ -282,6 +282,7 @@ import {
 	resolveEquivalentPath,
 	Snowflake,
 	safeErrorDescription,
+	sanitizeDisplayLine,
 	untilAborted,
 } from "@gajae-code/utils";
 import { createAppendOnlyContextManager, resolveAppendOnlyMode } from "../append-only-mode";
@@ -1993,6 +1994,15 @@ function terminalProviderFirstEventTimeoutIdentity(errorMessage: string): string
 		? PROVIDER_FIRST_EVENT_TIMEOUT_ERROR
 		: errorMessage;
 }
+const MAX_COMPACTION_PROVIDER_ERROR_CHARS = 300;
+
+/** Flatten provider-controlled error text to one bounded display line. */
+function sanitizeCompactionProviderError(providerError: string): string {
+	const flattened = sanitizeDisplayLine(providerError).replace(/\s+/gu, " ").trim();
+	if (flattened.length <= MAX_COMPACTION_PROVIDER_ERROR_CHARS) return flattened;
+	return `${flattened.slice(0, MAX_COMPACTION_PROVIDER_ERROR_CHARS - 3)}...`;
+}
+
 /** Local reset time, with the date when it is not today: weekly limits reset days later. */
 function formatLocalBackoffTime(timestamp: number): string {
 	const until = new Date(timestamp);
@@ -34799,10 +34809,24 @@ export class AgentSession {
 			) {
 				const status = authStorage.getCredentialBackoff(candidate.provider, resolved.credentialRowId, candidate.id);
 				const pinned = this.#hasManagedFallbackCredentialPin(candidate.provider);
-				const activeRows = authStorage
-					.listCredentialInventory(candidate.provider)
-					.filter(credential => !credential.disabled);
-				if (!pinned && activeRows.length === 1 && status?.usageLimit && resolved.apiKey !== undefined) {
+				// Available alternatives were already resolved above; only another blocked
+				// row that satisfies this candidate's constraints can remain selectable.
+				const hasOtherSelectableBlockedRow =
+					!pinned &&
+					authStorage
+						.listCredentialInventory(candidate.provider)
+						.some(
+							credential =>
+								credential.id !== resolved.credentialRowId &&
+								!credential.disabled &&
+								!authStorage.isCredentialAvailable(candidate.provider, credential.id, candidate.id) &&
+								this.#modelRegistry.isCredentialRowSelectableForModel(
+									candidate,
+									credential.id,
+									this.credentialSessionId,
+								),
+						);
+				if (!pinned && !hasOtherSelectableBlockedRow && status?.usageLimit && resolved.apiKey !== undefined) {
 					// Normal requests already fall back to this sole blocked account; let
 					// compaction try it once instead of refusing locally.
 					blockedBackoff = status;
@@ -34904,9 +34928,17 @@ export class AgentSession {
 			const status = authStorage.getCredentialBackoff(candidate.provider, id, candidate.id);
 			if (status) statuses.push(status);
 		};
-		if (rowId !== undefined) addRow(rowId);
-		for (const row of authStorage.listCredentialInventory(candidate.provider)) {
-			if (!row.disabled) addRow(row.id);
+		const owner = this.#modelRegistry.getAuthStorageOwner();
+		const pinnedRowId =
+			authStorage.getSelectedOAuthCredentialRowId(candidate.provider, this.credentialSessionId, { owner }) ??
+			authStorage.getSelectedApiKeyCredentialRowId(candidate.provider, this.credentialSessionId, { owner });
+		if (pinnedRowId !== undefined) {
+			addRow(pinnedRowId);
+		} else {
+			if (rowId !== undefined) addRow(rowId);
+			for (const row of authStorage.listCredentialInventory(candidate.provider)) {
+				if (!row.disabled) addRow(row.id);
+			}
 		}
 		if (statuses.length === 0) {
 			return this.#buildCompactionAuthError(candidate);
@@ -34923,7 +34955,8 @@ export class AgentSession {
 					? "Wait for the reset,"
 					: "Wait until then,"
 				: "Wait until the account is available again,";
-		const detail = providerError?.trim() ? ` Provider error: ${providerError.trim()}` : "";
+		const providerDetail = providerError ? sanitizeCompactionProviderError(providerError) : "";
+		const detail = providerDetail ? ` Provider error: ${providerDetail}` : "";
 		return new Error(
 			`Auto-compaction paused: the ${candidate.provider} account ${usageLimit ? "reached its usage limit and is" : "is"} temporarily paused${untilText}. ${waitText} switch to another account with /credential, or switch models with /model.${detail}`,
 		);

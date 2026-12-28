@@ -1426,6 +1426,8 @@ type UsageRequestDescriptor = {
 	provider: Provider;
 	credential: UsageCredential;
 	baseUrl?: string;
+	/** Exact stored row this request was built for, when any. */
+	credentialId?: number;
 };
 
 // Broker polls and gateway checks may have no model URL. Pin the adapter's destination before refresh or fetch.
@@ -3280,6 +3282,29 @@ export class AuthStorage {
 	}
 
 	/**
+	 * Whether an enabled stored row satisfies selection constraints for `provider`
+	 * at `baseUrl` (origin match and known API-key usability), ignoring temporary
+	 * backoff. Does not resolve OAuth tokens or execute command-backed keys.
+	 */
+	isCredentialRowSelectable(provider: string, rowId: number, options?: { baseUrl?: string }): boolean {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const entry = this.#getStoredCredentials(storageProvider).find(candidate => candidate.id === rowId);
+		if (!entry) return false;
+
+		const inventory = this.#store.listCredentialInventory?.(storageProvider);
+		if (inventory) {
+			const row = inventory.find(candidate => candidate.id === rowId);
+			if (!row || row.disabled) return false;
+		}
+
+		if (!this.credentialMatchesProviderOrigin(storageProvider, entry.credential, options?.baseUrl)) return false;
+		if (entry.credential.type === "api_key") {
+			return this.#storedApiKeyUsability(storageProvider, entry.credential.key) !== false;
+		}
+		return true;
+	}
+
+	/**
 	 * Force a running session's OAuth credential for a provider to a specific
 	 * stored row, independent of quota/rate-limit state. Used for a mid-session
 	 * `/credential <selector>` switch that has nothing to do with exhaustion —
@@ -4311,6 +4336,7 @@ export class AuthStorage {
 					baseUrl: options?.baseUrl,
 					timeoutMs: this.#usageRequestTimeoutMs,
 					signal: options?.signal,
+					credentialId: candidate.selection.id,
 				});
 				candidate.usageChecked = true;
 			}),
@@ -6056,16 +6082,22 @@ export class AuthStorage {
 		return `reports:${Bun.hash(snapshot).toString(16)}`;
 	}
 
-	#buildUsageRequest(provider: Provider, credential: UsageCredential, baseUrl?: string): UsageRequestDescriptor {
-		return { provider, credential, baseUrl };
+	#buildUsageRequest(
+		provider: Provider,
+		credential: UsageCredential,
+		baseUrl?: string,
+		credentialId?: number,
+	): UsageRequestDescriptor {
+		return { provider, credential, baseUrl, ...(credentialId === undefined ? {} : { credentialId }) };
 	}
 
 	#buildUsageRequestForOauth(
 		provider: Provider,
 		credential: OAuthCredential,
 		baseUrl?: string,
+		credentialId?: number,
 	): UsageRequestDescriptor {
-		return this.#buildUsageRequest(provider, this.#buildUsageCredential(credential), baseUrl);
+		return this.#buildUsageRequest(provider, this.#buildUsageCredential(credential), baseUrl, credentialId);
 	}
 
 	#buildRefreshableOauthCredential(credential: UsageCredential): OAuthCredential | null {
@@ -6170,10 +6202,15 @@ export class AuthStorage {
 	 * recorded usage-limit block for the scopes the report covers. Reports with
 	 * only unknown or disabled limits leave recorded blocks intact.
 	 */
-	#clearUsageLimitBackoffForUsageReport(provider: Provider, credential: UsageCredential, report: UsageReport): void {
+	#clearUsageLimitBackoffForUsageReport(
+		provider: Provider,
+		credential: UsageCredential,
+		report: UsageReport,
+		credentialId?: number,
+	): void {
 		if (report.limits.length === 0) return;
 		const storageProvider = resolveOAuthStorageProvider(provider);
-		const id = this.#findStoredCredentialIdForUsageCredential(storageProvider, credential);
+		const id = credentialId ?? this.#findStoredCredentialIdForUsageCredential(storageProvider, credential);
 		if (id === undefined) return;
 		const entries = this.#getStoredCredentials(storageProvider);
 		const index = entries.findIndex(entry => entry.id === id);
@@ -6305,7 +6342,9 @@ export class AuthStorage {
 			typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
 				? AbortSignal.timeout(timeoutMs)
 				: undefined;
-		let params: UsageRequestDescriptor & { signal?: AbortSignal } = { ...request, signal: timeoutSignal };
+		const requestCredentialId = request.credentialId;
+		const { credentialId: _credentialId, ...providerRequest } = request;
+		let params: UsageFetchParams & { signal?: AbortSignal } = { ...providerRequest, signal: timeoutSignal };
 
 		if (
 			request.credential.type === "oauth" &&
@@ -6315,10 +6354,9 @@ export class AuthStorage {
 			const refreshableCredential = this.#buildRefreshableOauthCredential(request.credential);
 			if (refreshableCredential) {
 				try {
-					const refreshableCredentialId = this.#findStoredCredentialIdForUsageCredential(
-						request.provider,
-						request.credential,
-					);
+					const refreshableCredentialId =
+						requestCredentialId ??
+						this.#findStoredCredentialIdForUsageCredential(request.provider, request.credential);
 					const refreshed = await this.#refreshOAuthCredential(
 						request.provider,
 						refreshableCredential,
@@ -6350,11 +6388,17 @@ export class AuthStorage {
 		if (providerImpl.supports && !providerImpl.supports(params)) return null;
 
 		try {
-			const { report, credential } = await this.#fetchUsageWithAuthRecovery(providerImpl, params, {
-				fetch: this.#usageFetch,
-				logger: logDetails ? this.#usageLogger : undefined,
-			});
-			if (report) this.#clearUsageLimitBackoffForUsageReport(request.provider, credential, report);
+			const { report, credential } = await this.#fetchUsageWithAuthRecovery(
+				providerImpl,
+				params,
+				{
+					fetch: this.#usageFetch,
+					logger: logDetails ? this.#usageLogger : undefined,
+				},
+				requestCredentialId,
+			);
+			if (report)
+				this.#clearUsageLimitBackoffForUsageReport(request.provider, credential, report, requestCredentialId);
 			return report;
 		} catch (error) {
 			if (logDetails) {
@@ -6578,8 +6622,8 @@ export class AuthStorage {
 				const credential = entry.credential;
 				const request =
 					credential.type === "api_key"
-						? this.#buildUsageRequest(provider, { type: "api_key", apiKey: credential.key }, baseUrl)
-						: this.#buildUsageRequestForOauth(provider, credential, baseUrl);
+						? this.#buildUsageRequest(provider, { type: "api_key", apiKey: credential.key }, baseUrl, entry.id)
+						: this.#buildUsageRequestForOauth(provider, credential, baseUrl, entry.id);
 				if (providerImpl.supports && !providerImpl.supports(request)) continue;
 				if (
 					!pinUsageDestination(
@@ -6842,7 +6886,7 @@ export class AuthStorage {
 	async #getUsageReport(
 		provider: Provider,
 		credential: OAuthCredential,
-		options?: { baseUrl?: string; timeoutMs?: number; signal?: AbortSignal },
+		options?: { baseUrl?: string; timeoutMs?: number; signal?: AbortSignal; credentialId?: number },
 	): Promise<UsageReport | null> {
 		if (!this.credentialMatchesProviderOrigin(provider, credential, options?.baseUrl)) return null;
 		// Store-level hook (e.g. `RemoteAuthCredentialStore`) is authoritative
@@ -6852,14 +6896,14 @@ export class AuthStorage {
 		// Cache-only mode must precede the store hook: a remote store's hook
 		// fetches the broker's /v1/usage, which can probe upstream providers.
 		if (this.#usageProbeMode === "cache-only")
-			return this.#peekFreshUsageReport(provider, credential, options?.baseUrl);
+			return this.#peekFreshUsageReport(provider, credential, options?.baseUrl, options?.credentialId);
 		const storeHook = this.#store.getUsageReport?.bind(this.#store);
 		if (storeHook) {
 			return storeHook(provider, credential, options?.signal);
 		}
 		return raceUsageWithSignal(
 			this.#fetchUsageCached(
-				this.#buildUsageRequestForOauth(provider, credential, options?.baseUrl),
+				this.#buildUsageRequestForOauth(provider, credential, options?.baseUrl, options?.credentialId),
 				options?.timeoutMs ?? this.#usageRequestTimeoutMs,
 			),
 			options?.signal,
@@ -6871,10 +6915,16 @@ export class AuthStorage {
 	 * keep reports in their presentation cache rather than the local usage map,
 	 * so consult that first; accept only fresh entries either way.
 	 */
-	#peekFreshUsageReport(provider: Provider, credential: OAuthCredential, baseUrl?: string): UsageReport | null {
+	#peekFreshUsageReport(
+		provider: Provider,
+		credential: OAuthCredential,
+		baseUrl?: string,
+		storedCredentialId?: number,
+	): UsageReport | null {
 		const now = Date.now();
-		const request = this.#buildUsageRequestForOauth(provider, credential, baseUrl);
-		const credentialId = this.#findStoredCredentialIdForUsageCredential(provider, request.credential);
+		const request = this.#buildUsageRequestForOauth(provider, credential, baseUrl, storedCredentialId);
+		const credentialId =
+			storedCredentialId ?? this.#findStoredCredentialIdForUsageCredential(provider, request.credential);
 		if (credentialId !== undefined) {
 			const storageProvider = resolveOAuthStorageProvider(provider);
 			const presentation = this.#store.peekCachedUsagePresentation?.(storageProvider, credentialId);
@@ -7404,7 +7454,7 @@ export class AuthStorage {
 					base.reason = "usage probe returned no data for this credential";
 				} else {
 					base.ok = true;
-					this.#clearUsageLimitBackoffForUsageReport(row.provider as Provider, credential, report);
+					this.#clearUsageLimitBackoffForUsageReport(row.provider as Provider, credential, report, row.id);
 					const accountId = this.#getUsageReportMetadataValue(report, "accountId");
 					const email = this.#getUsageReportMetadataValue(report, "email");
 					if (accountId) base.accountId = accountId;
@@ -7493,7 +7543,10 @@ export class AuthStorage {
 		let scopedBlocks: Array<{ modelId: string; untilMs: number }> = [];
 		let reportHasWideLimit = false;
 		if (initial.credential.type === "oauth" && this.#rankingStrategyResolver?.(provider)) {
-			const report = await this.#getUsageReport(provider, initial.credential, options);
+			const report = await this.#getUsageReport(provider, initial.credential, {
+				...options,
+				credentialId: initial.id,
+			});
 			if (report) {
 				const targets = this.#exhaustedLimitBlockTargets(report, Date.now(), blockedUntil);
 				if (targets.wideUntil !== undefined) {
@@ -7540,12 +7593,14 @@ export class AuthStorage {
 		// limits are model-scoped must not; those scopes carry the backoff instead.
 		// Without report evidence the caller's retry-after applies to its model.
 		if (reportHasWideLimit) {
-			this.#markCredentialBlocked(providerKey, targetIndex, blockedUntil, undefined, options?.cause);
+			// The wide block came from the report's exhausted limit, not the caller's
+			// trigger, so a later fresh report showing quota may clear it.
+			this.#markCredentialBlocked(providerKey, targetIndex, blockedUntil, undefined, "usage_limit");
 		} else if (scopedBlocks.length === 0) {
 			this.#markCredentialBlocked(providerKey, targetIndex, blockedUntil, options?.modelId, options?.cause);
 		}
 		for (const scoped of scopedBlocks) {
-			this.#markCredentialBlocked(providerKey, targetIndex, scoped.untilMs, scoped.modelId, options?.cause);
+			this.#markCredentialBlocked(providerKey, targetIndex, scoped.untilMs, scoped.modelId, "usage_limit");
 		}
 		return {
 			state: "marked",
@@ -7724,6 +7779,7 @@ export class AuthStorage {
 				const usage = await this.#getUsageReport(args.provider, selection.credential, {
 					baseUrl: args.options?.baseUrl,
 					timeoutMs: this.#usageRequestTimeoutMs,
+					credentialId: selection.id,
 				});
 				return { selection, usage, usageChecked: true, blockedUntil: undefined as number | undefined };
 			}),
@@ -8475,6 +8531,7 @@ export class AuthStorage {
 				usage = await this.#getUsageReport(provider, selection.credential, {
 					...options,
 					timeoutMs: this.#usageRequestTimeoutMs,
+					credentialId: selection.id,
 				});
 				usageChecked = true;
 			}
@@ -8575,6 +8632,7 @@ export class AuthStorage {
 					usage = await this.#getUsageReport(provider, updated, {
 						...options,
 						timeoutMs: this.#usageRequestTimeoutMs,
+						credentialId: selection.id,
 					});
 					usageChecked = true;
 				}

@@ -283,6 +283,103 @@ describe("auto-compaction with credential backoff", () => {
 		expect(authStorage.isCredentialAvailable(PROVIDER, healthyRow.id, MODEL_ID)).toBe(true);
 	});
 
+	it("tries the sole selectable blocked account when another inventory row cannot serve the candidate", async () => {
+		await authStorage.set(PROVIDER, [
+			oauthCredential("account-1"),
+			{ ...oauthCredential("account-2"), origin: "https://other.example" },
+		]);
+		const blockedRow = authStorage
+			.listCredentialInventory(PROVIDER)
+			.find(row => row.email === "account-1@example.com");
+		if (!blockedRow) throw new Error("Expected account-1 credential");
+		await authStorage.markUsageLimitReached(PROVIDER, undefined, {
+			rowId: blockedRow.id,
+			retryAfterMs: 60 * 60 * 1000,
+			modelId: MODEL_ID,
+		});
+		session = createSession();
+		const ends = collectCompactionEnds(session);
+		const compactSpy = stubCompactSuccess();
+
+		await session.runIdleCompaction();
+
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		expect(ends).toHaveLength(1);
+		expect(ends[0]?.errorMessage).toBeUndefined();
+		expect(ends[0]?.result).toBeDefined();
+		expect(authStorage.isCredentialAvailable(PROVIDER, blockedRow.id, MODEL_ID)).toBe(true);
+	});
+
+	it("does not try one blocked account when another selectable account is also blocked", async () => {
+		await authStorage.set(PROVIDER, [oauthCredential("account-1"), oauthCredential("account-2")]);
+		for (const row of authStorage.listCredentialInventory(PROVIDER)) {
+			await authStorage.markUsageLimitReached(PROVIDER, undefined, {
+				rowId: row.id,
+				retryAfterMs: 60 * 60 * 1000,
+				modelId: MODEL_ID,
+			});
+		}
+		session = createSession();
+		const ends = collectCompactionEnds(session);
+		const compactSpy = stubCompactSuccess();
+
+		await session.runIdleCompaction();
+
+		expect(compactSpy).not.toHaveBeenCalled();
+		expect(ends[0]?.errorMessage).toContain("Auto-compaction paused");
+	});
+
+	it("sanitizes and bounds provider error detail in a paused error", async () => {
+		await markSoleAccountBlocked(45 * 60 * 1000);
+		const rawError = `${USAGE_LIMIT}\n\x1b[2J\x1b[H spoof \u202e${"x".repeat(500)}`;
+		session = createSession();
+		const ends = collectCompactionEnds(session);
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error(rawError));
+
+		await session.runIdleCompaction();
+
+		const message = ends[0]?.errorMessage ?? "";
+		expect(message).toContain("Provider error:");
+		expect(message).not.toContain("\x1b");
+		expect(message).not.toContain("\n");
+		expect(message).not.toContain("\u202e");
+		const detail = message.split("Provider error: ")[1] ?? "";
+		expect(detail.length).toBeLessThanOrEqual(300);
+	});
+
+	it("shows the pinned account's reset time when a hard pin holds a later-expiring paused account", async () => {
+		await authStorage.set(PROVIDER, [oauthCredential("account-1"), oauthCredential("account-2")]);
+		const inventory = authStorage.listCredentialInventory(PROVIDER);
+		const pinnedRow = inventory.find(row => row.email === "account-1@example.com");
+		const otherRow = inventory.find(row => row.email === "account-2@example.com");
+		if (!pinnedRow || !otherRow) throw new Error("Expected two stored credentials");
+		authStorage.setRuntimeCredentialSelector(PROVIDER, { kind: "id", value: String(pinnedRow.id) });
+		await authStorage.markUsageLimitReached(PROVIDER, undefined, {
+			rowId: pinnedRow.id,
+			retryAfterMs: 3 * 60 * 60 * 1000,
+			modelId: MODEL_ID,
+		});
+		await authStorage.markUsageLimitReached(PROVIDER, undefined, {
+			rowId: otherRow.id,
+			retryAfterMs: 30 * 60 * 1000,
+			modelId: MODEL_ID,
+		});
+		const pinnedUntil = authStorage.getCredentialBackoff(PROVIDER, pinnedRow.id, MODEL_ID)?.untilMs;
+		const otherUntil = authStorage.getCredentialBackoff(PROVIDER, otherRow.id, MODEL_ID)?.untilMs;
+		if (pinnedUntil === undefined || otherUntil === undefined) throw new Error("Expected recorded backoffs");
+		session = createSession();
+		const ends = collectCompactionEnds(session);
+		const compactSpy = stubCompactSuccess();
+
+		await session.runIdleCompaction();
+
+		expect(compactSpy).not.toHaveBeenCalled();
+		const message = ends[0]?.errorMessage ?? "";
+		expect(message).toContain("Auto-compaction paused");
+		expect(message).toContain(`until ${formatLocalTime(pinnedUntil)}`);
+		expect(message).not.toContain(formatLocalTime(otherUntil));
+	});
+
 	it("clears a stale usage-limit block after a successful provider response", async () => {
 		const rowId = await markSoleAccountBlocked();
 		session = createSession();
@@ -349,6 +446,22 @@ describe("auto-compaction with credential backoff", () => {
 
 	it("clears a stale usage-limit block when a fresh usage report shows quota", async () => {
 		const rowId = await markSoleAccountBlocked();
+		expect(authStorage.isCredentialAvailable(PROVIDER, rowId, MODEL_ID)).toBe(false);
+
+		await authStorage.fetchUsageReports({ provider: PROVIDER, logDetails: false });
+
+		expect(authStorage.isCredentialAvailable(PROVIDER, rowId, MODEL_ID)).toBe(true);
+	});
+
+	it("clears an API-key usage-limit block when a fresh usage report shows quota", async () => {
+		await authStorage.set(PROVIDER, [{ type: "api_key", key: "codex-api-key" }]);
+		const rowId = authStorage.listCredentialInventory(PROVIDER).find(row => !row.disabled)?.id;
+		if (rowId === undefined) throw new Error("Expected one stored credential");
+		await authStorage.markUsageLimitReached(PROVIDER, undefined, {
+			rowId,
+			retryAfterMs: 60 * 60 * 1000,
+			modelId: MODEL_ID,
+		});
 		expect(authStorage.isCredentialAvailable(PROVIDER, rowId, MODEL_ID)).toBe(false);
 
 		await authStorage.fetchUsageReports({ provider: PROVIDER, logDetails: false });
