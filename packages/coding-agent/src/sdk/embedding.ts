@@ -488,8 +488,14 @@ export async function deleteEmbeddedSession(
 	if (!options?.expectedSessionId)
 		throw new SessionDeleteVerificationError("identity", "Expected session id is required");
 	const ownership = embeddedOwnership(options.owner);
+	// A dangling link is an occupied name, not authority to clean siblings.
+	try {
+		if (!(await fs.lstat(file)).isFile())
+			throw new SessionDeleteVerificationError("identity", "Transcript is not a regular file");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		if (options.managed) return;
+	}
 	if (!options.managed) return SessionManager.deleteExplicitCandidate(file, ownership, options.expectedSessionId);
-	// Without a managed candidate there is no scope authorization to remove siblings.
-	if (!(await Bun.file(file).exists())) return;
 	await SessionManager.deleteManagedCandidate(file, ownership, options.expectedSessionId);
 }

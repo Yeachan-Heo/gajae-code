@@ -238,6 +238,19 @@ test("managed deletion removes derived spill sidecars without touching unrelated
 	expect(await fs.readFile(unrelated, "utf8")).toBe("keep");
 });
 
+test.each([false, true])("rejects a dangling transcript link without cleaning siblings (managed=%s)", async managed => {
+	const { file, sessionId } = await transcript();
+	await fs.unlink(file);
+	await fs.symlink(`${file}.missing`, file, "file");
+	const spill = `${file}.spill.still-owned`;
+	await fs.writeFile(spill, "preserve");
+	await expect(
+		deleteEmbeddedSession(file, { expectedSessionId: sessionId, managed: managed ? true : undefined }),
+	).rejects.toThrow("regular file");
+	expect((await fs.lstat(file)).isSymbolicLink()).toBe(true);
+	expect(await fs.readFile(spill, "utf8")).toBe("preserve");
+});
+
 test("managed replay accepts canonical retained evidence without granting replacement cleanup", async () => {
 	const { agentDir, cwd, file, sessionId } = await transcript();
 	const spill = `${file}.spill.capture-original`;
