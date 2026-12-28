@@ -117,6 +117,30 @@ describe("provider send freshness fence", () => {
 		expect(error.message).toContain(`${provider}/${modelId}`);
 	});
 
+	test("a dispatch lease holder does not wait for a commit queued after admission", async () => {
+		const { registry } = await setup();
+		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
+		const releaseLease = registry.reserveModelDispatch();
+		expect(releaseLease).toBeDefined();
+		const gate = Promise.withResolvers<void>();
+		const pendingRefresh = registry.refresh("offline", undefined, gate.promise);
+		expect(registry.hasPendingSavedModelCommit()).toBe(true);
+		const freshness = createProviderSendFreshness(registry, model, undefined, undefined, undefined, {
+			heldDispatchLease: true,
+		})!;
+		let settled = false;
+		const verdict = Promise.resolve(freshness(dispatch)).then(result => {
+			settled = true;
+			return result;
+		});
+		await Promise.resolve();
+		expect(settled).toBe(true);
+		await verdict;
+		gate.resolve();
+		releaseLease?.();
+		await pendingRefresh;
+	});
+
 	test("interrupts a pending saved-model commit wait when the request is aborted", async () => {
 		const { registry } = await setup();
 		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
