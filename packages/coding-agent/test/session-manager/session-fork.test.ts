@@ -206,6 +206,16 @@ async function exerciseForkReadbackFailure(options: {
 	}
 }
 
+function fileAdapter(): SessionStorage {
+	return new Proxy(new FileSessionStorage(), {
+		getPrototypeOf: () => null,
+		get(target, property) {
+			const value = Reflect.get(target, property, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+}
+
 describe("SessionManager fork transcript post-publication failures", () => {
 	afterEach(() => {
 		SessionManagerTestHooks.afterForkTranscriptPublished = undefined;
@@ -258,6 +268,35 @@ describe("SessionManager fork transcript post-publication failures", () => {
 		});
 	}
 
+	it("retains a file writer receipt through a structural storage adapter", async () => {
+		using dir = TempDir.createSync("@gjc-fork-adapter-receipt-");
+		const root = fs.realpathSync(dir.path());
+		const { session, sourceFile } = await createSourceSession(root, root);
+		await session.close();
+		const capture = SessionManager.captureTranscriptStrict(sourceFile, fileAdapter());
+		if (capture.kind !== "captured") throw new Error(capture.reason);
+		try {
+			const result = await SessionManager.forkFromCaptured(capture.snapshot, root, root);
+			if (result.kind !== "forked") throw new Error(result.reason);
+			try {
+				const file = result.manager.getSessionFile();
+				if (!file) throw new Error("Expected a published file");
+				const { dev, ino } = fs.statSync(file, { bigint: true });
+				replaceFileWithSameBytes(file);
+				expect(result.manager.getForkPublication()).toMatchObject({
+					file,
+					managed: false,
+					sessionId: result.manager.getSessionId(),
+					identity: { dev, ino },
+				});
+			} finally {
+				await result.manager.close();
+			}
+		} finally {
+			capture.snapshot.close();
+		}
+	});
+
 	it("does not infer publication evidence from a readable path when the writer gives none", async () => {
 		using dir = TempDir.createSync("@gjc-unproven-fork-");
 		const root = dir.path();
@@ -291,14 +330,7 @@ describe("SessionManager fork transcript post-publication failures", () => {
 	it("preserves a same-byte replacement when an explicit SessionStorage adapter delegates to a File writer", async () => {
 		using tempDir = TempDir.createSync("@gjc-fork-adapter-replaced-");
 		const root = fs.realpathSync(tempDir.path());
-		const fileStorage = new FileSessionStorage();
-		const adapter = new Proxy(fileStorage, {
-			getPrototypeOf: () => null,
-			get(target, property) {
-				const value = Reflect.get(target, property, target);
-				return typeof value === "function" ? value.bind(target) : value;
-			},
-		}) as SessionStorage;
+		const adapter = fileAdapter();
 		const { session, sourceFile } = await createSourceSession(root, root, { storage: adapter });
 		const injection = injectPostPublicationReadbackFailure({ replaceWithSameBytes: true });
 		try {
