@@ -351,10 +351,11 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * and slow-frame/idle re-attach contracts, and binds native file publication to
  * the terminal generation.
  * Generation 255 verifies the staged transcript generation before native moves.
- * Generation 256 re-fences the notification opt-out lifecycle and slow-frame/idle
- * re-attach contracts over the merged dev generation 255.
+ * Generation 256 reports model admission refusals separately from provider failures.
+ * Generation 257 re-fences the notification opt-out lifecycle and slow-frame/idle
+ * re-attach contracts over the merged dev generation 256.
  */
-export const DAEMON_GENERATION = 256;
+export const DAEMON_GENERATION = 257;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

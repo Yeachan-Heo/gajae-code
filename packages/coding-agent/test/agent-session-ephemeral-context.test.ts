@@ -8,6 +8,7 @@ import { AgentRegistry } from "@gajae-code/coding-agent/registry/agent-registry"
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { convertToLlm } from "@gajae-code/coding-agent/session/messages";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { ModelUnavailableError } from "../src/setup/model-onboarding-guidance";
 
 registerMockApi();
 
@@ -98,6 +99,12 @@ function createHarness(
 		modelRegistry: {
 			getApiKey: options.getApiKey ?? (async () => "test-key"),
 			getAvailable: () => [model],
+			getCurrentModelRow: () => model,
+			getRequestHeaders: (row: { headers?: Record<string, string> }) => row.headers,
+			hasCurrentModelEvidence: async () => true,
+			pendingSavedModelCommit: () => undefined,
+			hasPendingSavedModelCommit: () => false,
+			hasFailedSavedModelCommit: () => false,
 			withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
 			...options.registryOverrides,
 		} as never,
@@ -282,7 +289,7 @@ describe("AgentSession ephemeral context", () => {
 					releaseCredentialScope: () => {},
 				},
 				getAuthStorageOwner: () => undefined,
-				find: () => currentModel,
+				getCurrentModelRow: () => currentModel,
 				getCatalogGeneration: () => generation,
 				reserveModelDispatch: () => {
 					dispatches++;
@@ -317,6 +324,40 @@ describe("AgentSession ephemeral context", () => {
 		expect(newModel.calls[0]?.options?.apiKey).toBe("synthetic-new-key");
 	});
 
+	for (const change of ["case-only ID", "different API", "unverified endpoint"] as const) {
+		it(`refuses a replacement during background preparation: ${change}`, async () => {
+			const replacement = createMockModel({ id: change === "case-only ID" ? "MOCK-MODEL" : "mock-model" });
+			if (change === "different API") Object.defineProperty(replacement, "api", { value: "openai-responses" });
+			Object.defineProperty(replacement, "baseUrl", { value: "https://new.endpoint.example/v1" });
+			let prepared = false;
+			const getApiKey = vi.fn(async () => "synthetic-key");
+			const { session, model } = createHarness({
+				onConvert: async () => {
+					prepared = true;
+				},
+				registryOverrides: {
+					getApiKey,
+					isCatalogModel: () => true,
+					authStorage: { getProviderConfigurationGeneration: () => 0, releaseCredentialScope: () => {} },
+					getAuthStorageOwner: () => undefined,
+					getCatalogGeneration: () => Number(prepared),
+					getCurrentModelRow: (): MockModel | undefined =>
+						prepared ? (change === "case-only ID" ? undefined : replacement) : model,
+					find: () => replacement,
+					hasCurrentModelEvidence: async () => change !== "unverified endpoint",
+					reserveModelDispatch: () => () => {},
+				},
+			});
+			await expect(session.runEphemeralTurn({ promptText: "replacement race" })).rejects.toBeInstanceOf(
+				ModelUnavailableError,
+			);
+			expect(prepared).toBe(true);
+			expect(getApiKey).toHaveBeenCalledTimes(1);
+			expect(model.calls).toHaveLength(0);
+			expect(replacement.calls).toHaveLength(0);
+		});
+	}
+
 	it("refuses when provider configuration changes while resolving the pre-dispatch credential", async () => {
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
@@ -338,7 +379,7 @@ describe("AgentSession ephemeral context", () => {
 					releaseCredentialScope: () => {},
 				},
 				getAuthStorageOwner: () => undefined,
-				find: () => currentModel,
+				getCurrentModelRow: () => currentModel,
 				getCatalogGeneration: () => generation,
 				reserveModelDispatch: () => () => {},
 			},
@@ -418,13 +459,19 @@ describe("AgentSession ephemeral context", () => {
 	it("accepts resolver aliases whose re-resolved headers use a fresh object", async () => {
 		type AliasedModel = MockModel & { headers?: Record<string, string> };
 		const clones: AliasedModel[] = [];
+		const template = createMockModel({ handler: () => ({ content: ["alias reply"] }) });
+		let prepared = false;
 		const makeAlias = (): MockModel => {
-			const clone = createMockModel({ handler: () => ({ content: ["alias reply"] }) });
+			const clone = createMockModel({ handler: template.fallback });
+			clone.stream = template.stream;
 			(clone as AliasedModel).headers = { "X-Base": "v" };
 			clones.push(clone as AliasedModel);
 			return clone;
 		};
-		const { session } = createHarness({
+		const { session, model: original } = createHarness({
+			onConvert: async () => {
+				prepared = true;
+			},
 			registryOverrides: {
 				getApiKey: async (model: { headers?: Record<string, string> }) => {
 					model.headers = { ...(model.headers ?? {}), Authorization: "Bearer alias-key" };
@@ -436,10 +483,11 @@ describe("AgentSession ephemeral context", () => {
 					releaseCredentialScope: () => {},
 				},
 				getAuthStorageOwner: () => undefined,
-				find: () => makeAlias(),
+				isResolverAliasModel: () => true,
+				getCurrentResolverAliasRow: (): MockModel => (prepared ? makeAlias() : original),
 				getCatalogGeneration: () => 0,
 				getRequestHeaders: (model: { headers?: Record<string, string> }, apiKey: string | undefined) => ({
-					...(model.headers ?? {}),
+					"X-Base": model.headers?.["X-Base"],
 					...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
 				}),
 				reserveModelDispatch: () => () => {},
