@@ -1,10 +1,6 @@
 import * as path from "node:path";
 import { audioMimeType } from "./audio";
-import {
-	type DecodePastedPathOptions,
-	decodePastedPathCandidates,
-	isRecognizedClipboardTempPath,
-} from "./pasted-image-path";
+import { type DecodePastedPathOptions, decodePastedPathCandidates } from "./pasted-image-path";
 import { videoMimeType } from "./video";
 
 export const MAX_PASTED_AUDIO_COUNT = 16;
@@ -17,7 +13,7 @@ export interface ResolvePastedAudioPathOptions extends DecodePastedPathOptions {
 export type PastedAudioPathParseResult = {
 	kind: "paths";
 	paths: string[];
-	access: "literal" | "clipboard-temp" | "confirm";
+	requiresConfirmation: true;
 };
 
 export type PastedMediaKind = "audio" | "video" | "webm";
@@ -74,8 +70,8 @@ export function audioFilePathsFromList(
  * Parse a complete pasted audio or video path list without filesystem access.
  *
  * Every token must decode to a media candidate, so prose or non-media path pastes
- * keep their existing literal-text behavior. A single ordinary path is text,
- * even when the active model supports media attachments.
+ * keep their existing literal-text behavior. Terminal pastes require explicit
+ * confirmation before any mention token is inserted.
  */
 export function parsePastedAudioPaths(
 	text: string,
@@ -83,7 +79,8 @@ export function parsePastedAudioPaths(
 ): PastedAudioPathParseResult | undefined {
 	const platform = options.platform ?? process.platform;
 	const candidates = decodePastedPathCandidates(text, options, MAX_PASTED_AUDIO_COUNT);
-	if (!candidates || candidates.length === 0) return undefined;
+	// A single text path is never proof of a file selection, even with a clipboard-style name.
+	if (!candidates || candidates.length < 2) return undefined;
 
 	const api = pathApi(platform);
 	const cwd = options.cwd ?? process.cwd();
@@ -94,10 +91,7 @@ export function parsePastedAudioPaths(
 		if (isUnsupportedWindowsPath(candidate, platform)) return undefined;
 		paths.push(api.resolve(cwd, candidate));
 	}
-	if (paths.length > 1) return { kind: "paths", paths, access: "confirm" };
-	const automatic =
-		isRecognizedClipboardTempPath(paths[0], platform) && formatPastedAudioMention(paths[0], options) !== undefined;
-	return { kind: "paths", paths, access: automatic ? "clipboard-temp" : "literal" };
+	return { kind: "paths", paths, requiresConfirmation: true };
 }
 
 const UNSAFE_MENTION_PATH_CHARACTERS =

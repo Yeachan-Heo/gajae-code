@@ -1296,7 +1296,7 @@ gjc --model openai-codex/gpt-6.3-astra -p @voice.wav 'Transcribe the speaker and
 
 In WSL, use a workspace path such as `/mnt/c/project/voice.wav`. Pasted Windows drive and UNC paths stay literal.
 
-In the TUI, pasting one ordinary recording or video path inserts the original text without opening a menu. Use `@voice.wav` to attach it explicitly. A recognized `clipboard-YYYY-MM-DD-HHMMSS-ID` file in the system temporary directory becomes an `@` mention automatically only if it is also inside the workspace and the model supports it. For multiple eligible paths, choose whether to attach them or paste the text. The selector waits for your choice; Esc pastes the original text. GJC checks the tracks on submission: audio-only WebM is a recording, while WebM with a video track follows the video path and may send frames.
+In the TUI, pasting a single recording or video path as text inserts it without opening a menu, even for a temporary file named `clipboard-…`. Use `@voice.wav` to attach it explicitly. For multiple eligible paths, choose whether to attach them or paste the text. The selector waits for your choice; Esc pastes the original text. GJC checks the tracks on submission: audio-only WebM is a recording, while WebM with a video track follows the video path and may send frames.
 
 Unlike video previews, **standalone audio sends the recording to OpenAI** as `input_audio`. The `video_read` tool is not required. Explicit CLI file arguments can be outside the workspace. In prompts use exact paths inside the workspace. For a long recording, ask the `read` tool for a specific interval such as `meeting.flac:90-120` instead of attaching the whole file. Use local paths, not remote URLs. ACP supports text mentions, not native audio blocks.
 

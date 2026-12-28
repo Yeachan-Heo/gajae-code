@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const IMAGE_FILE_EXTENSION_PATTERN = /\.(?:png|jpe?g|gif|webp)$/i;
-const CLIPBOARD_TEMP_STEM_PATTERN = /^clipboard-\d{4}-\d{2}-\d{2}-\d{6}-[A-Za-z0-9-]+$/i;
+const CLIPBOARD_TEMP_BASENAME_PATTERN = /^clipboard-\d{4}-\d{2}-\d{2}-\d{6}-[A-Za-z0-9-]+\.(?:png|jpe?g|gif|webp)$/i;
 
 export const MAX_PASTED_IMAGE_COUNT = 16;
 export const MAX_PASTED_IMAGE_PASTE_CHARACTERS = 1024 * 1024;
@@ -252,13 +252,12 @@ function resolveCandidate(
 	return pathApi(platform).resolve(options.cwd ?? process.cwd(), candidate);
 }
 
-/** Callers validate the extension for their own media type before checking the shared clipboard name. */
-export function isRecognizedClipboardTempPath(filePath: string, platform: NodeJS.Platform): boolean {
+function isRecognizedClipboardTempPath(filePath: string, platform: NodeJS.Platform): boolean {
 	const api = pathApi(platform);
 	const resolved = api.resolve(filePath);
 	const tempRoot = api.resolve(os.tmpdir());
 	if (resolved !== tempRoot && !resolved.startsWith(`${tempRoot}${api.sep}`)) return false;
-	return CLIPBOARD_TEMP_STEM_PATTERN.test(api.parse(resolved).name);
+	return CLIPBOARD_TEMP_BASENAME_PATTERN.test(api.basename(resolved));
 }
 
 /**

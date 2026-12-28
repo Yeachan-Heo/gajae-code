@@ -2718,15 +2718,10 @@ export class InputController {
 
 	#handlePastedMediaText(text: string, context: PasteTextContext): boolean | Promise<boolean> {
 		const parsed = parsePastedAudioPaths(text, { cwd: this.ctx.sessionManager.getCwd() });
-		if (!parsed || parsed.access === "literal") return false;
-		return this.#attachPastedMediaPaths(parsed.paths, parsed.access, context);
+		return parsed ? this.#attachPastedMediaPaths(parsed.paths, context) : false;
 	}
 
-	async #attachPastedMediaPaths(
-		mediaPaths: readonly string[],
-		access: "clipboard-temp" | "confirm",
-		context: PasteTextContext,
-	): Promise<boolean> {
+	async #attachPastedMediaPaths(mediaPaths: readonly string[], context: PasteTextContext): Promise<boolean> {
 		const cwd = this.ctx.sessionManager.getCwd();
 		const sessionId = this.ctx.sessionManager.getSessionId?.();
 		const mentions = this.#formatPastedMediaMentions(mediaPaths, cwd);
@@ -2736,21 +2731,19 @@ export class InputController {
 		const signal = context.signal;
 		const kind = pastedMediaLabel(mediaPaths);
 		try {
-			if (access === "confirm") {
-				const action = `Attach ${kind}`;
-				const notice =
-					kind === "media"
-						? "Media may send audio or video frames to the model."
-						: "Only attach files you intend to send to the model.";
-				const selection = await context.waitForChoice(() =>
-					this.ctx.showHookSelector(
-						`Attach ${mediaPaths.length} pasted ${kind} files?\n${notice}`,
-						[action, "Paste paths literally"],
-						{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
-					),
-				);
-				if (selection !== action) return false;
-			}
+			const action = `Attach ${kind}`;
+			const notice =
+				kind === "media"
+					? "Media may send audio or video frames to the model."
+					: "Only attach files you intend to send to the model.";
+			const selection = await context.waitForChoice(() =>
+				this.ctx.showHookSelector(
+					`Attach ${mediaPaths.length} pasted ${kind} files?\n${notice}`,
+					[action, "Paste paths literally"],
+					{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
+				),
+			);
+			if (selection !== action) return false;
 			signal.throwIfAborted();
 			return context.commit(() => {
 				if (
