@@ -8,7 +8,7 @@ import {
 	SessionDeleteVerificationError,
 	type SessionDerivedArtifactsAuthorization,
 	type SessionDerivedArtifactsCleanupResult,
-	type SessionStorageFileIdentity,
+	type SessionDerivedFileIdentity,
 } from "../src/session/session-storage";
 
 const temporaryRoots: string[] = [];
@@ -55,7 +55,7 @@ function sha256File(pathname: string): string {
 	return createHash("sha256").update(fs.readFileSync(pathname)).digest("hex");
 }
 
-function fileIdentity(pathname: string): SessionStorageFileIdentity {
+function fileIdentity(pathname: string): SessionDerivedFileIdentity {
 	const stat = fs.lstatSync(pathname, { bigint: true });
 	return {
 		dev: stat.dev,
@@ -63,6 +63,7 @@ function fileIdentity(pathname: string): SessionStorageFileIdentity {
 		nlink: stat.nlink,
 		size: Number(stat.size),
 		mtimeNs: stat.mtimeNs,
+		ctimeNs: stat.ctimeNs,
 		sha256: sha256File(pathname),
 	};
 }
@@ -145,6 +146,7 @@ async function authorize(
 		expect(spill.identity.nlink).toBe(observed.nlink);
 		expect(spill.identity.size).toBe(observed.size);
 		expect(spill.identity.mtimeNs).toBe(observed.mtimeNs);
+		expect(spill.identity.ctimeNs).toBe(observed.ctimeNs);
 		expect(spill.identity.sha256).toBe(observed.sha256);
 	}
 	return authorization;
@@ -194,6 +196,47 @@ describe("session derived artifact cleanup", () => {
 		expect(directorySnapshot(fixture.sessionsDir)).toEqual(stateBefore);
 	});
 
+	// Rewriting the mode advances only ctime, like a same-content replacement that reuses the inode.
+	const advanceCtime = (pathname: string): void => {
+		const before = fs.statSync(pathname, { bigint: true });
+		const deadline = Date.now() + 3_000;
+		while (fs.statSync(pathname, { bigint: true }).ctimeNs === before.ctimeNs) {
+			if (Date.now() > deadline) throw new Error("ctime did not advance");
+			fs.chmodSync(pathname, Number(before.mode & 0o777n));
+		}
+	};
+
+	it.skipIf(process.platform === "win32").each(["before cleanup", "before native deletion"] as const)(
+		"refuses a spill whose ctime changed %s",
+		async phase => {
+			const fixture = makeFixture();
+			const spillPath = writeSpill(fixture, "idx", "authorized-index\n");
+			const authorization = await authorize(fixture, [spillPath]);
+			const authorized = authorization.spillFiles[0];
+			if (!authorized) throw new Error("Expected exactly one authorized spill file");
+			removeTranscript(fixture);
+			if (phase === "before cleanup") advanceCtime(spillPath);
+			else {
+				// The second absence check runs after validation, right before the native call.
+				const lstat = fs.lstatSync;
+				let checks = 0;
+				vi.spyOn(fs, "lstatSync").mockImplementation(((...args: Parameters<typeof fs.lstatSync>) => {
+					if (args[0] === fixture.transcriptPath && ++checks === 2) advanceCtime(spillPath);
+					return lstat(...args);
+				}) as typeof fs.lstatSync);
+			}
+			const error = expectPending(
+				await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization),
+			);
+			vi.restoreAllMocks();
+			expect(error.kind).toBe("identity");
+			const current = fileIdentity(spillPath);
+			expect(current.ctimeNs).not.toBe(authorized.identity.ctimeNs);
+			expect({ ...current, ctimeNs: authorized.identity.ctimeNs }).toEqual(authorized.identity);
+			expect(pathExists(authorized.plannedQuarantinePath)).toBe(false);
+		},
+	);
+
 	it("keeps spill files when a transcript reappears at the authorized pathname", async () => {
 		const fixture = makeFixture();
 		const spillPath = writeSpill(fixture, "idx", "authorized-index\n");
@@ -231,13 +274,13 @@ describe("session derived artifact cleanup", () => {
 		const retainedDir = path.join(fixture.root, "sessions-retained");
 		fs.renameSync(fixture.sessionsDir, retainedDir);
 		fs.mkdirSync(fixture.sessionsDir);
-		// Moving the file preserves every authorized file identity; only the parent inode changes.
+		// Moving the file preserves its identity apart from ctime; the parent inode changes.
 		fs.renameSync(path.join(retainedDir, path.basename(spillPath)), spillPath);
 
 		const parentStat = fs.lstatSync(fixture.sessionsDir, { bigint: true });
 		expect(parentStat.dev).toBe(authorization.parentIdentity.dev);
 		expect(parentStat.ino).not.toBe(authorization.parentIdentity.ino);
-		expect(fileIdentity(spillPath)).toEqual(authorized.identity);
+		expect({ ...fileIdentity(spillPath), ctimeNs: authorized.identity.ctimeNs }).toEqual(authorized.identity);
 		const stateBefore = directorySnapshot(fixture.sessionsDir);
 
 		const error = expectPending(

@@ -854,6 +854,7 @@ type NativeExactUnlink = (
 		nlink?: bigint;
 		size: bigint;
 		mtimeNs: bigint;
+		ctimeNs?: bigint;
 		parentDev?: bigint;
 		parentIno?: bigint;
 		/** Required for regular-file deletion; directories are identity-bound only. */
@@ -872,6 +873,7 @@ function nativeExactUnlink(
 		nlink?: bigint;
 		size: bigint;
 		mtimeNs: bigint;
+		ctimeNs?: bigint;
 		/** Required for regular-file deletion; directories are identity-bound only. */
 		sha256?: string;
 		parentDev?: bigint;
@@ -899,10 +901,14 @@ export type NativeDirectoryTreeSnapshot = {
 	rootIno: string;
 	entries: NativeDirectoryTreeEntry[];
 };
+/** Derived spill identity, including the metadata generation that a reused inode cannot repeat. */
+export interface SessionDerivedFileIdentity extends SessionStorageFileIdentity {
+	ctimeNs: bigint;
+}
 /** One exact derived spill file captured before transcript deletion. */
 export interface SessionDerivedFileAuthorization {
 	readonly path: string;
-	readonly identity: SessionStorageFileIdentity;
+	readonly identity: SessionDerivedFileIdentity;
 	/** Caller-planned no-replace quarantine destination bound before any mutation. */
 	readonly plannedQuarantinePath: string;
 }
@@ -1011,7 +1017,7 @@ function isLiveNeighborTranscriptArtifactsDirectory(pathname: string): boolean {
 	return !neighbor.isSymbolicLink() && neighbor.isFile();
 }
 
-function captureRegularFileIdentity(pathname: string): SessionStorageFileIdentity | undefined {
+function captureRegularFileIdentity(pathname: string): SessionDerivedFileIdentity | undefined {
 	let pre: fs.BigIntStats;
 	try {
 		pre = fs.lstatSync(pathname, { bigint: true });
@@ -1070,6 +1076,7 @@ function captureRegularFileIdentity(pathname: string): SessionStorageFileIdentit
 			nlink: before.nlink,
 			size: Number(before.size),
 			mtimeNs: before.mtimeNs,
+			ctimeNs: before.ctimeNs,
 			sha256: hash.digest("hex"),
 		};
 	} finally {
@@ -3847,6 +3854,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			type RemovalPlan = {
 				path: string;
 				identity: SessionStorageFileIdentity;
+				ctimeNs?: bigint;
 				quarantineName: string;
 			};
 			type SpillPlan = {
@@ -3967,6 +3975,10 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				if (state0 === "scrubbed" || state3 === "payload" || state3 === "scrubbed")
 					throw new SessionDeleteVerificationError("identity", "Derived artifact identity_mismatch");
 				const payloads: Array<{ index: 0 | 1 | 2; path: string; identity: SessionStorageFileIdentity }> = [];
+				// Detaching advances ctime, so only the original pathname can prove that
+				// this is still the captured generation and not a reused inode.
+				if (state0 === "payload" && observed0?.ctimeNs !== spill.identity.ctimeNs)
+					throw new SessionDeleteVerificationError("identity", "Derived artifact identity_mismatch");
 				if (state0 === "payload" && observed0) payloads.push({ index: 0, path: spill.path, identity: observed0 });
 				if (state1 === "payload" && observed1) payloads.push({ index: 1, path: planned, identity: observed1 });
 				if (state2 === "payload" && observed2) payloads.push({ index: 2, path: recovery, identity: observed2 });
@@ -3986,6 +3998,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					payloadRemoval = {
 						path: spill.path,
 						identity: spill.identity,
+						ctimeNs: spill.identity.ctimeNs,
 						quarantineName: path.basename(planned),
 					};
 				} else if (payload?.index === 1) {
@@ -4049,6 +4062,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 						nlink: payload.identity.nlink,
 						size: BigInt(payload.identity.size),
 						mtimeNs: payload.identity.mtimeNs,
+						ctimeNs: payload.ctimeNs,
 						parentDev: authorization.parentIdentity.dev,
 						parentIno: authorization.parentIdentity.ino,
 						sha256: payload.identity.sha256,
