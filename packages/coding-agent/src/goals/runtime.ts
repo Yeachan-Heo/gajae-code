@@ -359,16 +359,31 @@ export class GoalRuntime {
 	async replaceGoal(input: { objective: string }): Promise<GoalModeState> {
 		const objective = validateGoalObjective(input.objective, "replace");
 		return await this.#withAccounting(async () => {
+			const ownership = this.#host.getOwnership?.();
+			const state = this.#getStateClone();
 			await this.#host.assertCanActivate?.("replace", { source: "user" });
-			const existing = this.#getStateClone();
-			if (!existing?.enabled || !isAccountingStatus(existing.goal)) {
+			if (ownership !== undefined && this.#host.getOwnership?.() !== ownership) {
+				throw new Error("Goal replacement ownership changed before activation could be committed.");
+			}
+			if (!state?.enabled || !isAccountingStatus(state.goal)) {
 				throw new Error("cannot replace goal because no goal is active");
 			}
+			const current = this.#getStateClone();
+			if (
+				!current?.goal ||
+				current.goal.id !== state.goal.id ||
+				current.goal.status !== state.goal.status ||
+				current.enabled !== state.enabled ||
+				current.mode !== state.mode ||
+				current.reason !== state.reason
+			) {
+				throw new Error("Goal replacement ownership changed before activation could be committed.");
+			}
 			await this.#flushUsageLocked();
-			const state = this.#createGoalState({ objective, provenance: { source: "user" } });
-			this.#markActiveAccounting(state.goal);
-			await this.#commitState(state, { persist: "goal" });
-			return state;
+			const next = this.#createGoalState({ objective, provenance: { source: "user" } });
+			this.#markActiveAccounting(next.goal);
+			await this.#commitState(next, { persist: "goal" });
+			return next;
 		});
 	}
 

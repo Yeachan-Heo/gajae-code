@@ -440,6 +440,39 @@ describe("goal runtime", () => {
 		expect(harness.events).toEqual([]);
 	});
 
+	it("rejects replacing a goal when session ownership changes during activation admission", async () => {
+		const activationEntered = Promise.withResolvers<void>();
+		const activationRelease = Promise.withResolvers<void>();
+		let owner = "session-a";
+		const harness = createHarness({
+			state: {
+				enabled: false,
+				mode: "active",
+				goal: createGoal({ id: "goal-a", objective: "Paused source", status: "paused" }),
+			},
+			getOwnership: () => owner,
+			assertCanActivate: async () => {
+				activationEntered.resolve();
+				await activationRelease.promise;
+			},
+		});
+
+		const replacing = harness.runtime.replaceGoal({ objective: "Replace from session A" });
+		await activationEntered.promise;
+		owner = "session-b";
+		harness.setState({
+			enabled: true,
+			mode: "active",
+			goal: createGoal({ id: "goal-b", objective: "Destination goal", status: "active" }),
+		});
+		activationRelease.resolve();
+
+		await expect(replacing).rejects.toThrow("Goal replacement ownership changed");
+		expect(harness.getState()).toMatchObject({ enabled: true, goal: { id: "goal-b", status: "active" } });
+		expect(harness.persists).toEqual([]);
+		expect(harness.events).toEqual([]);
+	});
+
 	it("rejects resuming a paused goal when session ownership or destination state changes during activation", async () => {
 		const activationEntered = Promise.withResolvers<void>();
 		const activationRelease = Promise.withResolvers<void>();
