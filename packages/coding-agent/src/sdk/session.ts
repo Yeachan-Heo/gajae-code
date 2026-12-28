@@ -7291,6 +7291,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					rebound.id !== id ||
 					supportsIntentField(rebound) !== supportsIntentField(selected)
 				) {
+					// Exact opt-in rebinds have finished their own discovery and released the reservation.
+					// Fence the rebuild without replacing an earlier shared or successor snapshot.
+					if (savedModelProviderMutationAllowed)
+						chainCurrent ??= modelRegistry.captureSavedModelListings(...providers);
 					const rebuilt = await rebuildSystemPrompt(reboundToolNames, toolRegistry, rebound);
 					// A commit during prompt construction must retry from the original chain position.
 					if (commitSinceSelection()) continue;
@@ -7317,7 +7321,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						selectionInterrupted = true;
 						continue admission;
 					}
-				} else if (chainCurrent) {
+				} else if (sharedRestore) {
 					await modelRegistry.waitForSavedModelCommit();
 				}
 				// A skipped earlier candidate may have returned during prompt construction or verification.

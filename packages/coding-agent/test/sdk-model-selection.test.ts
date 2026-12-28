@@ -3016,6 +3016,49 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
+		test("opt-in restore retries the saved chain when an ordinary listing withdraws the exact rebound during prompt rebuild", async () => {
+			const primary = "fixture-commit-a";
+			const successor = "fixture-commit-b";
+			const kept = "kept.commit.example.test";
+			await seedProviders({ [primary]: OLD, [successor]: kept });
+			let withdrawn = false;
+			using hosts = recordHosts(host => (withdrawn && host === NEW ? ["other-model"] : [commitModel]));
+			await modelRegistry.refreshProvider(primary, "online", commitScope);
+			await modelRegistry.refreshProvider(successor, "online", commitScope);
+			// Change intent support on the new endpoint without changing provider, id or API.
+			const available = modelRegistry.getAvailable.bind(modelRegistry);
+			using _available = vi
+				.spyOn(modelRegistry, "getAvailable")
+				.mockImplementation((...args) =>
+					available(...args).map(model =>
+						model.provider === primary && model.baseUrl.includes(NEW) ? { ...model, name: "DeepSeek" } : model,
+					),
+				);
+			let commit: Promise<void> | undefined;
+			let listing: Promise<void> | undefined;
+			const { session } = await createAgentSession({
+				...commitSessionOptions(commitSession(`${primary}/${commitModel}`, `${successor}/${commitModel}`)),
+				toolNames: ["read"],
+				systemPrompt: prompt => {
+					if (!commit) commit = queueCommit({ [primary]: NEW, [successor]: kept });
+					else if (!listing) {
+						withdrawn = true;
+						listing = modelRegistry.refreshProvider(primary, "online", commitScope);
+					}
+					return prompt;
+				},
+			});
+			try {
+				await Promise.all([commit, listing]);
+				expect(listing).toBeDefined();
+				expect(hosts.seen).toContain(NEW);
+				expect(session.model).toMatchObject({ provider: successor, id: commitModel });
+				expect(session.model?.baseUrl).toContain(kept);
+			} finally {
+				await session.dispose();
+			}
+		});
+
 		test("a late shared-registry successor keeps startup and first-turn intent guidance aligned with the tool schema", async () => {
 			const KEPT = "kept.commit.example.test";
 			const successor = "deepseek-chat";
