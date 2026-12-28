@@ -1711,7 +1711,7 @@ describe("gjc gc --disk (session tool artifacts)", () => {
 		}
 	});
 
-	test("keeps the highest numeric claim per surviving transcript for a reopened manager", async () => {
+	test("keeps a claim and the highest claimless payload across gc for a reopened manager", async () => {
 		const fixture = await makeTestRoot();
 		try {
 			await writeSession(fixture, "repo-a", "first", { ageDays: 10 });
@@ -1745,13 +1745,200 @@ describe("gjc gc --disk (session tool artifacts)", () => {
 				const reasons = reasonById(report, "artifacts");
 				expect(reasons.get("first/.artifact-id-10")).toBe("keep:artifact_id_high_water_mark");
 				expect(reasons.get("second/.artifact-id-0")).toBe("keep:artifact_id_high_water_mark");
+				expect(reasons.get("second/20.bash.log")).toBe("keep:artifact_id_high_water_mark");
 				expect(report.surfaces.artifacts.families).toContainEqual({ family: ".artifact-id-*", count: 3, bytes: 0 });
+				expect(report.surfaces.artifacts.families).toContainEqual({
+					family: "*.bash.log",
+					count: 2,
+					bytes: "old".length + "claimless".length,
+				});
 			}
-			expect(dry.surfaces.artifacts.reclaimable).toBe(3);
-			expect(disk.surfaces.artifacts.reclaimed).toBe(3);
+			expect(reasonById(dry, "artifacts").get("first/.artifact-id-9")).toBe(
+				"would_reclaim:unreferenced_by_any_live_session",
+			);
+			expect(reasonById(dry, "artifacts").get("first/10.bash.log")).toBe(
+				"would_reclaim:unreferenced_by_any_live_session",
+			);
+			expect(reasonById(disk, "artifacts").get("first/.artifact-id-9")).toBe(
+				"reclaimed:unreferenced_by_any_live_session",
+			);
+			expect(reasonById(disk, "artifacts").get("first/10.bash.log")).toBe(
+				"reclaimed:unreferenced_by_any_live_session",
+			);
+			const reclaimedBytes = "old".length;
+			const keptBytes = "claimless".length;
+			expect(dry.surfaces.artifacts.scanned).toBe(5);
+			expect(dry.surfaces.artifacts.scanned_bytes).toBe(reclaimedBytes + keptBytes);
+			expect(dry.surfaces.artifacts.reclaimable).toBe(2);
+			expect(dry.surfaces.artifacts.reclaimable_bytes).toBe(reclaimedBytes);
+			expect(dry.surfaces.artifacts.kept).toBe(3);
+			expect(dry.surfaces.artifacts.kept_bytes).toBe(keptBytes);
+			expect(disk.surfaces.artifacts.reclaimed).toBe(dry.surfaces.artifacts.reclaimable);
+			expect(disk.surfaces.artifacts.reclaimed_bytes).toBe(dry.surfaces.artifacts.reclaimable_bytes);
+			expect(disk.surfaces.artifacts.reclaimed_bytes).toBe(reclaimedBytes);
+			expect(disk.surfaces.artifacts.failed).toBe(0);
+			expect(disk.surfaces.artifacts.kept).toBe(3);
+			expect(disk.surfaces.artifacts.kept_bytes).toBe(keptBytes);
 			expect(await fsp.readdir(first)).toEqual([".artifact-id-10"]);
-			expect(await fsp.readdir(second)).toEqual([".artifact-id-0"]);
+			expect((await fsp.readdir(second)).sort()).toEqual([".artifact-id-0", "20.bash.log"]);
+			expect(await Bun.file(path.join(second, "20.bash.log")).text()).toBe("claimless");
 			expect(await new ArtifactManager(first).save("new", "bash")).toBe("11");
+			const reopened = new ArtifactManager(second);
+			expect(await reopened.save("new", "bash")).toBe("21");
+			expect(await reopened.readRange("21")).toBe("new");
+		} finally {
+			await fsp.rm(fixture.root, { recursive: true, force: true });
+		}
+	});
+
+	test("keeps ambiguous, out-of-range and claimless ID evidence across legacy artifact names", async () => {
+		const fixture = await makeTestRoot();
+		try {
+			await writeSession(fixture, "repo-a", "mixed", { ageDays: 10 });
+			await writeSession(fixture, "repo-a", "duplicate-payloads", { ageDays: 10 });
+			await writeSession(fixture, "repo-a", "leading-zero-claim", { ageDays: 10 });
+			await writeSession(fixture, "repo-a", "out-of-range", { ageDays: 10 });
+			await writeSession(fixture, "repo-a", "superseded", { ageDays: 10 });
+			await writeSession(fixture, "repo-a", "newest", { ageDays: 0 });
+			const mixed = await writeArtifacts(
+				fixture,
+				"repo-a",
+				"mixed",
+				{
+					"3.bash.log": "3b",
+					"5.edit.log": "5e",
+					"07.tool-output.9f2a.output": "7o",
+					"07.tool-output.9f2a.output.meta.json": "7m",
+					"99.tool-output.9f2a.output.meta.json": "9m",
+				},
+				10,
+			);
+			const duplicatePayloads = await writeArtifacts(
+				fixture,
+				"repo-a",
+				"duplicate-payloads",
+				{
+					"9.bash.log": "9b",
+					"9.edit.log": "9e",
+					"7.txt": "separate spelling",
+					"07.bash.log": "7b",
+					"07.edit.log": "7e",
+				},
+				10,
+			);
+			const leadingZeroClaim = await writeArtifacts(
+				fixture,
+				"repo-a",
+				"leading-zero-claim",
+				{
+					".artifact-id-007": "",
+					"7.bash.log": "7b",
+				},
+				10,
+			);
+			const outOfRange = await writeArtifacts(
+				fixture,
+				"repo-a",
+				"out-of-range",
+				{
+					".artifact-id-9007199254740992": "",
+					"9007199254740992.bash.log": "big",
+				},
+				10,
+			);
+			const superseded = await writeArtifacts(
+				fixture,
+				"repo-a",
+				"superseded",
+				{
+					".artifact-id-30": "",
+					"20.bash.log": "old",
+				},
+				10,
+			);
+
+			const dry = requireDisk(await runDisk(fixture, ["--disk", "--json"]));
+			const disk = requireDisk(await runDisk(fixture, ["--disk", "--prune", "--json"]));
+			for (const report of [dry, disk]) {
+				const reasons = reasonById(report, "artifacts");
+				expect(reasons.get("mixed/07.tool-output.9f2a.output")).toBe("keep:artifact_id_high_water_mark");
+				expect(reasons.get("duplicate-payloads/9.bash.log")).toBe("keep:artifact_id_ambiguous");
+				expect(reasons.get("duplicate-payloads/9.edit.log")).toBe("keep:artifact_id_ambiguous");
+				expect(reasons.get("duplicate-payloads/07.bash.log")).toBe("keep:artifact_id_ambiguous");
+				expect(reasons.get("duplicate-payloads/07.edit.log")).toBe("keep:artifact_id_ambiguous");
+				expect(reasons.get("leading-zero-claim/.artifact-id-007")).toBe("keep:artifact_id_high_water_mark");
+				expect(reasons.get("out-of-range/.artifact-id-9007199254740992")).toBe("keep:artifact_id_out_of_range");
+				expect(reasons.get("out-of-range/9007199254740992.bash.log")).toBe("keep:artifact_id_out_of_range");
+				expect(reasons.get("superseded/.artifact-id-30")).toBe("keep:artifact_id_high_water_mark");
+			}
+			const reclaimable = [
+				"duplicate-payloads/7.txt",
+				"mixed/3.bash.log",
+				"mixed/5.edit.log",
+				"mixed/07.tool-output.9f2a.output.meta.json",
+				"mixed/99.tool-output.9f2a.output.meta.json",
+				"leading-zero-claim/7.bash.log",
+				"superseded/20.bash.log",
+			];
+			for (const id of reclaimable) {
+				expect(reasonById(dry, "artifacts").get(id)).toBe("would_reclaim:unreferenced_by_any_live_session");
+				expect(reasonById(disk, "artifacts").get(id)).toBe("reclaimed:unreferenced_by_any_live_session");
+			}
+			expect(await fsp.readdir(mixed)).toEqual(["07.tool-output.9f2a.output"]);
+			expect((await fsp.readdir(duplicatePayloads)).sort()).toEqual([
+				"07.bash.log",
+				"07.edit.log",
+				"9.bash.log",
+				"9.edit.log",
+			]);
+			expect(await fsp.readdir(leadingZeroClaim)).toEqual([".artifact-id-007"]);
+			expect((await fsp.readdir(outOfRange)).sort()).toEqual([
+				".artifact-id-9007199254740992",
+				"9007199254740992.bash.log",
+			]);
+			expect(await fsp.readdir(superseded)).toEqual([".artifact-id-30"]);
+			expect(await new ArtifactManager(mixed).save("new", "bash")).toBe("8");
+			await expect(new ArtifactManager(duplicatePayloads).readRange("9")).rejects.toThrow("ambiguous id");
+		} finally {
+			await fsp.rm(fixture.root, { recursive: true, force: true });
+		}
+	});
+
+	test("refuses a capped artifact directory before removing any member", async () => {
+		const fixture = await makeTestRoot();
+		try {
+			await writeSession(fixture, "repo-a", "worked-session", { ageDays: 10 });
+			await writeSession(fixture, "repo-a", "newest-session", { ageDays: 0 });
+			const directory = await writeArtifacts(fixture, "repo-a", "worked-session", payload, 10);
+			const realReaddir = fsp.readdir as unknown as (
+				dir: PathLike,
+				options?: { withFileTypes?: true },
+			) => Promise<Array<string | Dirent>>;
+			const spy = spyOn(fsp, "readdir");
+			try {
+				spy.mockImplementation((async (dir: PathLike, options?: { withFileTypes?: true }) => {
+					const entries = await realReaddir(dir, options);
+					if (options?.withFileTypes && path.resolve(String(dir)) === directory) {
+						return entries.concat(Array<string | Dirent>(200_001 - entries.length).fill(entries[0]));
+					}
+					return entries;
+				}) as unknown as typeof fsp.readdir);
+				const disk = await collectGcDiskReport({
+					agentDir: fixture.agentDir,
+					env: fixture.env,
+					policy: policy(),
+					prune: true,
+				});
+				expect(disk.errors).toContainEqual({
+					surface: "artifacts",
+					scope: directory,
+					message: "artifact_walk_capped",
+				});
+				expect(disk.surfaces.artifacts.reclaimed).toBe(0);
+			} finally {
+				spy.mockRestore();
+			}
+			expect((await fsp.readdir(directory)).sort()).toEqual(Object.keys(payload).sort());
 		} finally {
 			await fsp.rm(fixture.root, { recursive: true, force: true });
 		}

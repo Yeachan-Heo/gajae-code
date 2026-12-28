@@ -70,7 +70,9 @@ No session-local counter is used.
 
 ## Artifact IDs: session-local monotonic integer
 
-`ArtifactManager` scans existing `*.log` artifacts and hidden `.artifact-id-{id}` claims on first use to find the next numeric candidate. Every allocation atomically publishes its claim before exposing the ID; a competing manager or process that loses the no-replace publication retries the next candidate. Claims remain with the artifact root, so abandoned path reservations consume an ID instead of allowing later reuse or ambiguous resolution.
+The flat-file `ArtifactManager` scans names starting with a decimal ID and a dot (excluding `*.meta.json`) and hidden `.artifact-id-{id}` claims on first use. It claims an ID before exposing it and bounds retries when another writer wins.
+
+For a surviving session, `gjc gc --disk --prune` retains the highest numeric claim. If the highest payload ID exceeds all claims, GC also keeps the payload at that ID until a claim covers it. This can retain legacy output bytes. GC does not pick a winner among duplicate payloads with the same ID spelling or remove out-of-range ID evidence. These rules preserve the observed floor only: they cannot reconstruct names lost to an earlier cleanup or establish a safe migration counter.
 
 Allocation behavior:
 
