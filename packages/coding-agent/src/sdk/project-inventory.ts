@@ -1,5 +1,6 @@
 import { SessionManager } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
+import { stagedPublicationOutcomeOf } from "../session/session-storage";
 
 /** Resume candidates for a project and an explicit embedding directory, without claiming either. */
 export async function listEmbeddedProjectSessions(input: { cwd: string; agentDir: string; directory: string }) {
@@ -23,13 +24,12 @@ export class EmbeddedForkOutcomeUnknownError extends Error {
 /** Capture all branches without taking ownership of the source. The caller owns the returned manager. */
 export async function forkEmbeddedSession(
 	input: { file: string; cwd: string; owner?: { readonly surface: SessionOwnerSurface } } & (
-		| { directory: string }
+		| { directory: string; managed?: false }
 		| { agentDir: string; managed: true }
 	),
 ): Promise<SessionManager> {
-	const managed = "managed" in input;
-	if (managed ? input.managed !== true || !input.agentDir : !input.directory)
-		throw new Error("An explicit fork destination is required");
+	const managed = input.managed === true;
+	if (managed ? !input.agentDir : !input.directory) throw new Error("An explicit fork destination is required");
 	const capture = SessionManager.captureTranscriptStrict(input.file);
 	if (capture.kind !== "captured") throw new Error("Could not capture source transcript for fork");
 	let publicationStarted = false;
@@ -49,6 +49,10 @@ export async function forkEmbeddedSession(
 		).catch((error: unknown) => {
 			if (!publicationStarted)
 				throw new Error("Could not create captured session fork: destination setup failed before publication", {
+					cause: error,
+				});
+			if (stagedPublicationOutcomeOf(error) === "not_published")
+				throw new Error("Could not create captured session fork: destination was not published", {
 					cause: error,
 				});
 			throw new EmbeddedForkOutcomeUnknownError(error);
