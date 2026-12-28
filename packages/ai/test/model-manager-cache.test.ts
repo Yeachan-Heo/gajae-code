@@ -2395,6 +2395,54 @@ describe("online-if-uncached model refresh", () => {
 		}
 	});
 
+	test("offline transport repair does not restart legacy withdrawal revalidation", async () => {
+		const providerId = "legacy-repair";
+		const now = 1_700_000_000_000;
+		const staticModels = [model(providerId, "static")];
+		const common = {
+			providerId,
+			staticModels,
+			cacheDbPath,
+			now: () => now + 1,
+			cacheDynamicModelProvenance: "account",
+		};
+		writeModelCache<Api>(
+			providerId,
+			now,
+			[model(providerId, "public")],
+			false,
+			fingerprint(staticModels),
+			cacheDbPath,
+			[],
+			"account",
+			undefined,
+			["public"],
+		);
+		let attempts = 0;
+		const options = {
+			...common,
+			modelsDev: {
+				fetch: async () => ({}),
+				map: () => [{ ...staticModels[0]!, api: "anthropic-messages" as const }],
+			},
+			fetchDynamicModelsWithWithdrawals: async () => {
+				attempts++;
+				return null;
+			},
+		};
+		await resolveProviderModels<Api>(options, "online-if-uncached");
+		expect(attempts).toBe(1);
+		const cached = () =>
+			readModelCache<Api>(providerId, CACHE_TTL_MS, common.now, cacheDbPath)?.models.find(
+				entry => entry.id === "static",
+			)?.api;
+		expect(cached()).toBe("anthropic-messages");
+		await resolveProviderModels<Api>(common, "offline");
+		expect(cached()).toBe("openai-completions");
+		await resolveProviderModels<Api>(options, "online-if-uncached");
+		expect(attempts).toBe(1);
+	});
+
 	test("preserves static and same-response dynamic duplicates when a winner withdraws ids", async () => {
 		const providerId = "withdrawal-preserved-duplicates";
 		const now = 1_700_000_000_000;

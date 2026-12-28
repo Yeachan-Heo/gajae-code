@@ -532,7 +532,7 @@ export function updateModelCacheIfUnchanged<TApi extends Api>(
 			`UPDATE model_cache
 			 SET updated_at = ?, authoritative = ?, static_fingerprint = ?, dynamic_model_ids = ?,
 			     dynamic_model_provenance = ?, discovery_user_agent = ?, withheld_model_ids = ?,
-			     withdrawal_evidence_version = ?, models = ?, refresh_order = COALESCE(?, refresh_order)
+			     withdrawal_evidence_version = COALESCE(?, withdrawal_evidence_version), models = ?, refresh_order = COALESCE(?, refresh_order)
 			 WHERE provider_id = ? AND updated_at = ?
 			   AND dynamic_model_ids IS ? AND dynamic_model_provenance IS ?
 			   AND discovery_user_agent IS ? AND withheld_model_ids IS ? AND models = ?
@@ -547,7 +547,8 @@ export function updateModelCacheIfUnchanged<TApi extends Api>(
 				nextProvenance,
 				discoveryUserAgent ?? null,
 				nextWithheld,
-				evidenceVersion,
+				// Transport-only repairs have no new discovery evidence.
+				refreshOrder === undefined ? null : evidenceVersion,
 				JSON.stringify(models),
 				nextRefreshOrder,
 				providerId,
