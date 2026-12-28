@@ -1276,12 +1276,15 @@ for (const change of ["append", "same-size rewrite"]) {
 		await app.ensureOnDisk();
 		await app.flush();
 		const file = app.getSessionFile()!;
+		if (change === "same-size rewrite") await fs.utimes(file, 1_700_000_000, 1_700_000_000);
+		const before = await fs.stat(file, { bigint: true });
 		const lagging = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
 		cleanups.push(async () => lagging.mockRestore());
 		const realOpen = fs.open;
 		let committed: string | undefined;
 		const open = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
 			const handle = await realOpen(...args);
+			if (args[0] !== file) return handle;
 			const close = handle.close.bind(handle);
 			open.mockRestore();
 			handle.close = async () => {
@@ -1295,6 +1298,7 @@ for (const change of ["append", "same-size rewrite"]) {
 					const replacement = own.replace(/./, character => (character === "0" ? "1" : "0"));
 					const text = await Bun.file(file).text();
 					await fs.writeFile(file, text.replaceAll(own, replacement), { flag: "r+" });
+					await fs.utimes(file, 1_700_000_010, 1_700_000_010);
 					committed = replacement;
 				}
 			};
@@ -1303,6 +1307,12 @@ for (const change of ["append", "same-size rewrite"]) {
 		cleanups.push(async () => open.mockRestore());
 		expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: own, held: own });
 		if (committed === undefined) throw new Error("Expected a peer write when the snapshot closed");
+		if (change === "same-size rewrite") {
+			const after = await fs.stat(file, { bigint: true });
+			expect(after.ino).toBe(before.ino);
+			expect(after.size).toBe(before.size);
+			expect(after.mtimeNs).not.toBe(before.mtimeNs);
+		}
 		expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({
 			committed,
 			held: change === "append" ? own : null,
