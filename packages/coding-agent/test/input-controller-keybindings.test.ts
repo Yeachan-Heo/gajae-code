@@ -402,6 +402,42 @@ describe("InputController keybinding setup", () => {
 		}
 	});
 
+	it.skipIf(process.platform === "win32")(
+		"resumes and preserves the edited draft if closing the controlling tty fails",
+		async () => {
+			const { ctx, editor } = await createContext();
+			const controller = new InputController(ctx);
+			const tty = await fs.open(import.meta.path, "r");
+			const events: string[] = [];
+			ctx.ui.suspend = () => {
+				events.push("suspend");
+			};
+			ctx.ui.start = () => {
+				events.push("start");
+			};
+			ctx.showWarning = message => {
+				events.push(message);
+			};
+			const command = vi.spyOn(externalEditor, "getEditorCommand").mockReturnValue("test-editor");
+			const open = vi.spyOn(externalEditor, "openInEditor").mockResolvedValue("edited draft");
+			const openTty = vi.spyOn(fs, "open").mockResolvedValueOnce(tty);
+			const close = vi.spyOn(tty, "close").mockRejectedValueOnce(new Error("tty close failed"));
+			try {
+				await controller.openExternalEditor();
+				expect(openTty).toHaveBeenCalledWith("/dev/tty", "r+");
+				expect(events).toEqual(["suspend", "start", expect.stringContaining("tty close failed")]);
+				expect(ctx.ui.requestRender).toHaveBeenCalled();
+				expect(editor.getText()).toBe("edited draft");
+			} finally {
+				close.mockRestore();
+				openTty.mockRestore();
+				open.mockRestore();
+				command.mockRestore();
+				await tty.close();
+			}
+		},
+	);
+
 	it("reports model, streaming, and unfinished action availability", async () => {
 		const { InputController, ctx } = await createContext();
 		const session = ctx.session as unknown as {

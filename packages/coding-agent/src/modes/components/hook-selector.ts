@@ -19,13 +19,14 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@gajae-code/tui";
+import { logger } from "@gajae-code/utils";
 import { getEditorTheme, getMarkdownTheme, theme } from "../../modes/theme/theme";
 import {
 	matchesAppExternalEditor,
 	matchesAppInterrupt,
 	matchesSelectCancel,
 } from "../../modes/utils/keybinding-matchers";
-import { getEditorCommand, openInEditor } from "../../utils/external-editor";
+import { getEditorCommand, openInEditor, withExternalEditor } from "../../utils/external-editor";
 import { CountdownTimer } from "./countdown-timer";
 import { DynamicBorder } from "./dynamic-border";
 
@@ -741,18 +742,16 @@ export class HookSelectorComponent extends Container {
 
 		const currentText = editor.getExpandedText();
 		try {
-			this.#tui.suspend();
-			try {
-				const result = await openInEditor(editorCmd, currentText);
-				if (result !== null) {
-					editor.setText(result);
-				}
-			} catch {
-				// The external editor is unavailable, for example in a confined session.
-			}
-		} finally {
-			this.#tui.start();
-			this.#tui.requestRender(true);
+			await withExternalEditor(
+				this.#tui,
+				async () => {
+					const result = await openInEditor(editorCmd, currentText);
+					if (result !== null) editor.setText(result);
+				},
+				{ forceRender: true },
+			);
+		} catch (error) {
+			logger.warn("External editor failed in hook selector", { error: String(error) });
 		}
 	}
 

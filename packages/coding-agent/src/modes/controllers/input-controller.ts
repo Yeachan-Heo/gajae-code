@@ -1,6 +1,4 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import * as timers from "node:timers/promises";
 import { type AgentMessage, ThinkingLevel } from "@gajae-code/agent-core";
 import type { ImageContent } from "@gajae-code/ai/core";
 import type { ClipboardImage } from "@gajae-code/natives";
@@ -40,7 +38,7 @@ import {
 	readMacFileUrlsFromClipboard,
 	readTextFromClipboard,
 } from "../../utils/clipboard";
-import { getEditorCommand, openInEditor } from "../../utils/external-editor";
+import { getEditorCommand, openInEditor, withExternalEditor } from "../../utils/external-editor";
 import { ensureSupportedImageInput, ImageInputTooLargeError } from "../../utils/image-loading";
 import { resizeImage } from "../../utils/image-resize";
 import {
@@ -3643,28 +3641,6 @@ export class InputController {
 		this.ctx.showStatus(`Thinking blocks: ${this.ctx.hideThinkingBlock ? "hidden" : "visible"}`);
 	}
 
-	#getEditorTerminalPath(): string | null {
-		if (process.platform === "win32") {
-			return null;
-		}
-		return "/dev/tty";
-	}
-
-	async #openEditorTerminalHandle(): Promise<fs.FileHandle | null> {
-		const terminalPath = this.#getEditorTerminalPath();
-		if (!terminalPath) {
-			// Windows inherits stdin. Let Bun finish delivering the Ctrl-G read
-			// before suspend() pauses it, or resume() can stop receiving input.
-			await timers.setImmediate();
-			return null;
-		}
-		try {
-			return await fs.open(terminalPath, "r+");
-		} catch {
-			return null;
-		}
-	}
-
 	async openExternalEditor(): Promise<void> {
 		const editorCmd = getEditorCommand();
 		if (!editorCmd) {
@@ -3674,30 +3650,19 @@ export class InputController {
 
 		const currentText = this.ctx.editor.getExpandedText?.() ?? this.ctx.editor.getText();
 
-		let ttyHandle: fs.FileHandle | null = null;
 		try {
-			ttyHandle = await this.#openEditorTerminalHandle();
-			this.ctx.ui.suspend();
-
-			const stdio: [number | "inherit", number | "inherit", number | "inherit"] = ttyHandle
-				? [ttyHandle.fd, ttyHandle.fd, ttyHandle.fd]
-				: ["inherit", "inherit", "inherit"];
-
-			const result = await openInEditor(editorCmd, currentText, { extension: ".gjc.md", stdio });
-			if (result !== null) {
-				this.ctx.editor.setText(result);
-			}
+			await withExternalEditor(
+				this.ctx.ui,
+				async stdio => {
+					const result = await openInEditor(editorCmd, currentText, { extension: ".gjc.md", stdio });
+					if (result !== null) this.ctx.editor.setText(result);
+				},
+				{ useTty: true },
+			);
 		} catch (error) {
 			this.ctx.showWarning(
 				`Failed to open external editor: ${error instanceof Error ? error.message : String(error)}`,
 			);
-		} finally {
-			if (ttyHandle) {
-				await ttyHandle.close();
-			}
-
-			this.ctx.ui.start();
-			this.ctx.ui.requestRender();
 		}
 	}
 

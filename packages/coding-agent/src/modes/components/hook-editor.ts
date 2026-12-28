@@ -7,9 +7,10 @@
  * - Prompt-style (ask): Enter submits, Shift+Enter inserts newline, legacy ask chrome
  */
 import { Container, Editor, isBareLineFeed, matchesKey, Spacer, Text, type TUI } from "@gajae-code/tui";
+import { logger } from "@gajae-code/utils";
 import { getEditorTheme, theme } from "../../modes/theme/theme";
 import { matchesAppExternalEditor, matchesAppInterrupt } from "../../modes/utils/keybinding-matchers";
-import { getEditorCommand, openInEditor } from "../../utils/external-editor";
+import { getEditorCommand, openInEditor, withExternalEditor } from "../../utils/external-editor";
 import { DynamicBorder } from "./dynamic-border";
 
 export interface HookEditorOptions {
@@ -142,18 +143,16 @@ export class HookEditorComponent extends Container {
 
 		const currentText = this.#editor.getExpandedText();
 		try {
-			this.#tui.suspend();
-			try {
-				const result = await openInEditor(editorCmd, currentText);
-				if (result !== null) {
-					this.#editor.setText(result);
-				}
-			} catch {
-				// The external editor is unavailable, for example in a confined session.
-			}
-		} finally {
-			this.#tui.start();
-			this.#tui.requestRender(true);
+			await withExternalEditor(
+				this.#tui,
+				async () => {
+					const result = await openInEditor(editorCmd, currentText);
+					if (result !== null) this.#editor.setText(result);
+				},
+				{ forceRender: true },
+			);
+		} catch (error) {
+			logger.warn("External editor failed in hook editor", { error: String(error) });
 		}
 	}
 }

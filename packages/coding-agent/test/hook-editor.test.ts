@@ -1,9 +1,11 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { KeybindingsManager } from "@gajae-code/coding-agent/config/keybindings";
 import { HookEditorComponent } from "@gajae-code/coding-agent/modes/components/hook-editor";
+import { HookSelectorComponent } from "@gajae-code/coding-agent/modes/components/hook-selector";
 import { ExtensionUiController } from "@gajae-code/coding-agent/modes/controllers/extension-ui-controller";
 import { setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
+import * as externalEditor from "@gajae-code/coding-agent/utils/external-editor";
 import { setKeybindings, type TUI } from "@gajae-code/tui";
 import { loadTestTheme } from "./helpers/test-theme";
 
@@ -19,6 +21,7 @@ afterEach(() => {
 
 function createTui(): TUI {
 	return {
+		getShowHardwareCursor: () => false,
 		requestRender: vi.fn(),
 		setFocus: vi.fn(),
 		start: vi.fn(),
@@ -84,6 +87,50 @@ function createControllerContext(rows = 30, columns = 120) {
 
 	return { ctx, editor, editorContainer, ui };
 }
+
+describe("Windows hook editor handoff", () => {
+	for (const mode of ["editor", "selector"]) {
+		it(`finishes Ctrl-G delivery before suspending the ${mode} and accepts input after resume`, async () => {
+			const tui = createTui();
+			const events: string[] = [];
+			const submit = vi.fn();
+			const resumed = Promise.withResolvers<void>();
+			tui.suspend = () => {
+				events.push("suspend");
+			};
+			tui.start = () => {
+				events.push("start");
+				resumed.resolve();
+			};
+			const component =
+				mode === "editor"
+					? new HookEditorComponent(tui, "Prompt", undefined, submit, vi.fn())
+					: new HookSelectorComponent("Prompt", ["Custom"], vi.fn(), vi.fn(), {
+							tui,
+							customInput: { optionLabel: "Custom", onSubmit: submit },
+						});
+			if (mode === "selector") component.handleInput("\r");
+			component.handleInput("a");
+			vi.spyOn(externalEditor, "getEditorCommand").mockReturnValue("test-editor");
+			const open = vi.spyOn(externalEditor, "openInEditor").mockResolvedValue("edited");
+			const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+			try {
+				Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+				setImmediate(() => events.push("read finished"));
+				component.handleInput("\x07");
+				await resumed.promise;
+			} finally {
+				Object.defineProperty(process, "platform", platform);
+			}
+			expect(events).toEqual(["read finished", "suspend", "start"]);
+			expect(open).toHaveBeenCalledWith("test-editor", "a");
+			expect(tui.requestRender).toHaveBeenCalledWith(true);
+			component.handleInput("b");
+			component.handleInput(mode === "selector" ? "\r" : "\x1b[13;5u");
+			expect(submit).toHaveBeenCalledWith("editedb");
+		});
+	}
+});
 
 describe("HookEditorComponent default (hook) mode", () => {
 	it("inserts a newline on Enter instead of submitting immediately", () => {

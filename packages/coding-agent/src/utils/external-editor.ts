@@ -6,7 +6,9 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { $pickCredentialEnv } from "@gajae-code/utils";
+import * as timers from "node:timers/promises";
+import type { TUI } from "@gajae-code/tui";
+import { $pickCredentialEnv, logger } from "@gajae-code/utils";
 import { hostCommandCwd, WorkspaceConfinement } from "../tools/workspace-confine";
 
 /** Returns the user's preferred editor command, or undefined if not configured. */
@@ -22,6 +24,50 @@ export interface OpenInEditorOptions {
 	stdio?: [number | "inherit", number | "inherit", number | "inherit"];
 	/** Keep the file's trailing newline instead of trimming it from the returned text. */
 	trimTrailingNewline?: boolean;
+}
+
+/** Hand off terminal ownership for one edit, including applying the edited draft. */
+export async function withExternalEditor(
+	ui: Pick<TUI, "suspend" | "start" | "requestRender">,
+	run: (stdio: NonNullable<OpenInEditorOptions["stdio"]>) => Promise<void>,
+	options: { useTty?: boolean; forceRender?: boolean },
+): Promise<void> {
+	let tty: fs.FileHandle | undefined;
+	if (process.platform === "win32") {
+		// Let Bun finish delivering Ctrl-G before suspend() pauses inherited stdin,
+		// or resume() can stop receiving input.
+		await timers.setImmediate();
+	} else if (options.useTty) {
+		try {
+			tty = await fs.open("/dev/tty", "r+");
+		} catch {
+			// No controlling terminal: inherit the parent streams instead.
+		}
+	}
+
+	let suspended = false;
+	let completed = false;
+	try {
+		ui.suspend();
+		suspended = true;
+		await run(tty ? [tty.fd, tty.fd, tty.fd] : ["inherit", "inherit", "inherit"]);
+		completed = true;
+	} finally {
+		try {
+			if (completed) await tty?.close();
+			else {
+				// Preserve the original editor or suspension error for the caller.
+				await tty?.close().catch(error => {
+					logger.warn("Failed to close external editor terminal", { error: String(error) });
+				});
+			}
+		} finally {
+			if (suspended) {
+				ui.start();
+				ui.requestRender(options.forceRender);
+			}
+		}
+	}
 }
 
 /** Remove one platform-standard trailing line terminator from editor content. */
