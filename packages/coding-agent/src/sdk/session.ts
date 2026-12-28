@@ -2862,8 +2862,19 @@ async function createRegisteredSession(
 		// Cleared only by an exact rebind with current-endpoint evidence.
 		// A process can die after the atomic rename but before the registry publishes the reload.
 		// Only the exact on-disk generation carries that interruption into a fresh registry.
-		const interruptedOnDisk =
+		let interruptedOnDisk =
 			restoresSavedChain && !pendingAtBaseline && providerReloadPending(modelRegistry.getModelsConfigPath());
+		// CLI background discovery starts only after creation succeeds. Recover before taking
+		// a restore reservation; a live writer or a replacement marker still blocks fallback.
+		if (
+			interruptedOnDisk &&
+			savedModelProviderMutationAllowed &&
+			!options.embeddedModelSelectors &&
+			!savedModelCommitPending()
+		) {
+			await modelRegistry.refresh("online-if-uncached", credentialSessionId);
+			interruptedOnDisk = providerReloadPending(modelRegistry.getModelsConfigPath());
+		}
 		let selectionInterrupted = sharedRestore && pendingAtBaseline;
 		// Selector that produced the restored saved-chain model, so a commit-interrupted restore can
 		// validate the model under that entry's semantics (concrete id, fallback entry, or glob).

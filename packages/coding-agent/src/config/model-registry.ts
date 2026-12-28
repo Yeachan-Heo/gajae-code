@@ -4203,7 +4203,7 @@ export class ModelRegistry {
 			if (commitGate && signal?.aborted) throw new Error(COMMIT_RELOAD_CANCELLED_MESSAGE);
 			const configPath = this.getModelsConfigPath();
 			const recover =
-				strategy === "online" && !this.#stagedReloadCandidate && configPath && providerReloadPending(configPath)
+				strategy !== "offline" && !this.#stagedReloadCandidate && configPath && providerReloadPending(configPath)
 					? await prepareProviderReloadRecovery(configPath)
 					: undefined;
 			if (this.#disposed) return;

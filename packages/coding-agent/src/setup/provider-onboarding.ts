@@ -1741,7 +1741,9 @@ export function reloadAtCommit(
 			if (queued) return;
 			const marker = markProviderReloadPending(stagedFile);
 			try {
-				queued = registry.refresh("offline", credentialSessionId, written.promise, undefined, { onCommitPublished: marker.publish });
+				queued = registry.refresh("offline", credentialSessionId, written.promise, undefined, {
+					onCommitPublished: marker.publish,
+				});
 			} finally {
 				// Disposal can settle the reload before rename or credential publication has finished.
 				void Promise.allSettled([written.promise, queued]).then(marker.settled);

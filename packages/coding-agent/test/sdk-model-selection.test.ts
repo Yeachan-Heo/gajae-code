@@ -4652,15 +4652,28 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				await previous.dispose();
 			}
 			if (outcome !== "published") {
-				expect((await startupError(options())).message).toContain(
+				expect(providerReloadPending(modelsPath)).toBe(true);
+				// An ordinary shared registry cannot authorize discovery or clear this marker.
+				const shared = { ...options(), refreshSavedModelProviders: false };
+				expect((await startupError(shared)).message).toContain(
 					"is no longer available after its provider configuration changed",
 				);
-				await modelRegistry.refresh("online");
-				expect(fs.readdirSync(tempDir).filter(name => name.startsWith(".gjc-provider-reload-"))).toEqual([]);
+				expect(providerReloadPending(modelsPath)).toBe(true);
+				await modelRegistry.dispose();
+				modelRegistry = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
+				if (outcome === "disposed") {
+					await modelRegistry.refresh("online-if-uncached", commitScope);
+					expect(providerReloadPending(modelsPath)).toBe(false);
+				}
 			}
-			const { session } = await createAgentSession(options());
+			const { session } = await createAgentSession({
+				...options(),
+				refreshSavedModelProviders: false,
+				modelRegistryStartupMutation: { owner: "cli-root", onAttempt: vi.fn() },
+			});
 			try {
 				expect(session.model?.id).toBe("fallback-model");
+				expect(fs.readdirSync(tempDir).filter(name => name.startsWith(".gjc-provider-reload-"))).toEqual([]);
 			} finally {
 				await session.dispose();
 			}
@@ -4709,7 +4722,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(providerReloadPending(file)).toBe(false);
 		});
 
-		test("recovery skips a busy setup and never retires a replacement generation", async () => {
+		test.each([
+			"file",
+			"marker",
+		])("recovery skips a busy setup and never retires a replacement %s", async replacement => {
 			await seedProviders({ "fixture-commit": OLD });
 			const file = path.join(tempDir, "models.yml");
 			const staged = path.join(tempDir, "staged.yml");
@@ -4723,7 +4739,15 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			using _hosts = recordHosts(() => {
 				if (replace) {
 					replace = false;
-					stage();
+					if (replacement === "file") stage();
+					else {
+						const marker = path.join(
+							tempDir,
+							fs.readdirSync(tempDir).find(name => name.startsWith(".gjc-provider-reload-"))!,
+						);
+						fs.renameSync(marker, `${marker}.previous`);
+						fs.mkdirSync(marker);
+					}
 				}
 				return [commitModel];
 			});
