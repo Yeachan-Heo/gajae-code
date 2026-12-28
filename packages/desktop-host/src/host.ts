@@ -3535,7 +3535,7 @@ export class DesktopHost {
 	/** The committed transcript's tails; undefined when unreadable, which never blocks persistence. */
 	async #transcriptTail(candidate: SessionCandidate): Promise<EmbeddedTranscriptTail | undefined> {
 		try {
-			return await readEmbeddedTranscriptTail(candidate.sdk);
+			return await readEmbeddedTranscriptTail(candidate.sdk, { unknownEntries: "topology" });
 		} catch {
 			return undefined;
 		}
@@ -4697,6 +4697,8 @@ export class DesktopHost {
 							entryId: view.leafEntryId,
 							...(metadata.viewTail === undefined ? {} : { whenTail: metadata.viewTail }),
 						},
+						undefined,
+						{ unknownEntries: "topology" },
 					)
 				: undefined;
 		const loaded: ReadOnlyView = {
@@ -4850,7 +4852,7 @@ export class DesktopHost {
 		const tail = await this.#transcriptTail(live);
 		const moved =
 			latchedCopy(live.sdk) !== undefined ||
-			(tail !== undefined && tail.committed !== tail.held) ||
+			(tail !== undefined && (tail.unknownEntries || tail.committed !== tail.held)) ||
 			// Waiting for its endpoint (`#reopenLateEndpoints` skips the shown conversation): a select or
 			// a send reopens it here, before anything new starts in it.
 			this.#lateEndpoints.has(live.metadata.id);
