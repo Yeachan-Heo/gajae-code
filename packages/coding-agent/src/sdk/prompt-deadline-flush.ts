@@ -89,9 +89,7 @@ function wipCommitMessage(branch: string | undefined): string {
 /** Porcelain v1 XY codes for a path with unresolved merge stages. */
 const UNMERGED_STATUS_CODES = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
 
-const AUTOSAVE_PATHS = [":(top)**", ":(top,exclude).gjc/agents/**", ":(top,exclude).gjc/skills/**"] as const;
-
-function autosavePaths(worktreeRoot: string, cwd: string, agentDir: string | undefined): readonly string[] {
+function autosaveExclusions(worktreeRoot: string, cwd: string, agentDir: string | undefined): string[] {
 	// The bus publishes endpoints and reconciliation receipts under the session cwd,
 	// separately from the broker's agent directory. Their atomic renames can race
 	// Git between directory enumeration and staging, aborting the entire autosave.
@@ -102,12 +100,12 @@ function autosavePaths(worktreeRoot: string, cwd: string, agentDir: string | und
 		path.join(state, ".sdk-reconciliation"),
 	];
 	if (agentDir) runtimeDirs.push(path.resolve(agentDir, "sdk"));
-	const paths: string[] = [...AUTOSAVE_PATHS];
+	const paths = [".gjc/agents/", ".gjc/skills/"];
 	for (const dir of runtimeDirs) {
 		const relative = path.relative(worktreeRoot, dir);
 		if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
-		// Use a literal pathspec so special characters in the cwd cannot hide unrelated work.
-		paths.push(`:(top,exclude,literal)${relative.split(path.sep).join("/")}`);
+		// A trailing slash leaves a same-named ordinary file eligible for staging.
+		paths.push(`${relative.split(path.sep).join("/")}/`);
 	}
 	return paths;
 }
@@ -282,7 +280,8 @@ export async function flushWorktreeOnPromptDeadline(
 			);
 			return undefined;
 		}
-		const paths = autosavePaths(worktreeRoot, cwd, agentDir);
+		const excluded = autosaveExclusions(worktreeRoot, cwd, agentDir);
+		const paths = [":(top)**", ...excluded.map(dir => `:(top,exclude,literal)${dir}`)];
 		const statusText = await git.status(worktreeRoot, { pathspecs: paths, porcelainV1: true, signal: bound });
 		const summary = git.status.parse(statusText);
 		if (summary.staged + summary.unstaged + summary.untracked === 0) return undefined;
@@ -305,6 +304,19 @@ export async function flushWorktreeOnPromptDeadline(
 		const headSha = await git.head.sha(worktreeRoot, bound);
 		const indexPath = path.join(repository.gitDir, "index");
 		const indexSnapshot = await snapshotIndex(indexPath);
+		// The filtered status cannot see staged changes or conflicts in excluded
+		// directories. Adopting the complete scratch tree would erase those entries.
+		// Check after the snapshot so later changes trip the existing byte fence.
+		if (
+			await git.diff.has(worktreeRoot, {
+				cached: true,
+				files: excluded.map(dir => `:(top,literal)${dir}`),
+				signal: bound,
+			})
+		) {
+			logger.warn("sdk: prompt deadline worktree autosave skipped; excluded paths have pending index changes.");
+			return undefined;
+		}
 		// The ref adoption targets. On a detached HEAD that is HEAD itself;
 		// otherwise the branch ref, so the swap cannot be confused by a checkout.
 		const refName = headState?.kind === "ref" ? headState.ref : "HEAD";

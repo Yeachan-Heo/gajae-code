@@ -523,6 +523,29 @@ describe("deadline autosave index rollback (#5623)", () => {
 		expect(after.status).toEqual(before.status);
 	});
 
+	test("keeps a same-named ordinary file eligible for autosave", async () => {
+		const root = await initRepo("gjc-deadline-runtime-file-");
+		await Bun.write(path.join(root, ".gjc/state/chat/sdk"), "ordinary file\n");
+		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeDefined();
+		expect(await run(root, ["show", "HEAD:.gjc/state/chat/sdk"])).toBe("ordinary file\n");
+	});
+
+	test.each(["staged", "unmerged"])("preserves %s index entries hidden by a runtime exclusion", async state => {
+		const root = await initRepo("gjc-deadline-runtime-index-");
+		const file = ".gjc/state/sdk/session.json";
+		await Bun.write(path.join(root, "work.ts"), "unsaved work\n");
+		await Bun.write(path.join(root, file), "on disk\n");
+		const staged = await hashBlob(root, "only in the index\n");
+		const stage = state === "staged" ? 0 : 2;
+		await gitStdin(root, ["update-index", "--index-info"], `100644 ${staged} ${stage}\t${file}\n`);
+		const before = await run(root, ["ls-files", "--stage"]);
+		expect(before).toContain(`${staged} ${stage}\t${file}`);
+		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeUndefined();
+		expect(await run(root, ["ls-files", "--stage"])).toBe(before);
+		expect(await run(root, ["rev-list", "--count", "HEAD"])).toBe("1\n");
+		expect(await Bun.file(path.join(root, "work.ts")).text()).toBe("unsaved work\n");
+	});
+
 	test("never stages an index it cannot snapshot", async () => {
 		const root = await initMixedIndexRepo("gjc-deadline-unmerged-");
 		// A real unmerged index: `git write-tree` refuses on stage 1/2/3 entries,

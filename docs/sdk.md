@@ -840,8 +840,10 @@ in the user/global config or a runtime override; a project `.gjc/settings.json` 
 `.gjc/config.yml` does not count. Without that opt-in the flush is skipped and the prompt
 still terminalizes. The WIP commit excludes the active agent directory's `sdk/` and the
 session's runtime files under `.gjc/state/sdk/`, `.gjc/state/chat/sdk/` and
-`.gjc/state/.sdk-reconciliation/` relative to its working directory. Publishing those
-files during a deadline must not interrupt staging the user's edits.
+`.gjc/state/.sdk-reconciliation/` relative to its working directory. This covers the
+bus's default local state, not reconciliation files beside a custom transcript elsewhere.
+If excluded paths contain staged changes or unresolved conflicts, the autosave stops
+without moving HEAD or replacing the index.
 
 ### GJC-private SDK image staging
 
