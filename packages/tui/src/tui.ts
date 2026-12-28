@@ -7782,6 +7782,13 @@ export class TUI extends Container {
 			const oldStart = oldBodyStart + previousLeading;
 			const start = bodyStart + leading;
 			const fragment = this.#partialLaneRow?.prefix;
+			// The frontier and every older blank range share body coordinates.
+			// Width reflow maps both below; a header-only move just shifts them.
+			if (sameWidth && bodyStart !== oldBodyStart) {
+				for (const mask of this.#archivedMasks) {
+					if (mask.row >= oldBodyStart) mask.row += bodyStart - oldBodyStart;
+				}
+			}
 			if (reflow && (count || fragment)) {
 				const remapBoundary = (row: number, prefix?: string) =>
 					mapLaneHistory(

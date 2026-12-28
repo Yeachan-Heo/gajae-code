@@ -265,6 +265,78 @@ describe("anchored conversation during normal CLI interaction", () => {
 		}
 	}
 
+	for (const split of ["adjacent", "separated", "separated with header growth"]) {
+		it(`consumes ${split} archived masks in physical order after repeated contractions`, async () => {
+			const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
+			const tui = new TUI(term, undefined, { widthSettleMs: 5 });
+			const chat = new Container();
+			const text = rows("row", 40);
+			let busy = 4;
+			let header: string[] = [];
+			tui.addChild({ render: () => header, invalidate() {} });
+			let revision = 1n;
+			const footer = {
+				render: () => [...Array(busy).fill("working"), "editor", `${CURSOR_MARKER}border`],
+				invalidate() {},
+			};
+			chat.addChild({ render: () => text.slice(), invalidate() {} });
+			tui.addChild(chat);
+			tui.addChild(footer);
+			tui.setViewportAnchorComponent(chat);
+			tui.setBottomPinnedComponent(footer);
+			tui.setViewportOutputSource({ identity: "chat", revision });
+			const buffer = () => term.getScrollBuffer().map(line => line.trimEnd());
+			const resize = async (height: number, width = term.columns) => {
+				term.resize(width, height);
+				await term.waitForRender();
+				expect(buffer().filter(Boolean)).toEqual(["shell", ...text, "editor", "border"]);
+			};
+			const append = async (count: number) => {
+				for (let i = 0; i < count; i++) text.push(`row-${text.length}`);
+				tui.setViewportOutputSource({ identity: "chat", revision: ++revision });
+				await term.waitForRender();
+			};
+			try {
+				term.write("shell\r\n");
+				await term.flush();
+				tui.start();
+				await term.waitForRender();
+				busy = 0;
+				tui.requestRender();
+				await term.waitForRender();
+				if (split === "adjacent") {
+					await resize(11);
+					await resize(10);
+					await resize(11);
+					await resize(12);
+					expect(buffer().slice(0, -term.rows)).toEqual(["shell", ...text.slice(0, 34)]);
+				} else {
+					await resize(8);
+					if (split === "separated with header growth") header = ["welcome"];
+					await append(2);
+					busy = 2;
+					tui.requestRender();
+					await term.waitForRender();
+					await append(2);
+					busy = 0;
+					tui.requestRender();
+					await term.waitForRender();
+					await resize(6);
+					await resize(6, 44);
+					await resize(8);
+					await resize(12);
+					await resize(16);
+					expect(buffer().slice(0, -term.rows)).toEqual(["shell", ...text.slice(0, 34), "", ""]);
+				}
+				await append(15);
+				expect(buffer().filter(Boolean)).toEqual(["shell", ...text, "editor", "border"]);
+				expect(visible(term)).toEqual([...text.slice(2 - term.rows), "editor", "border"]);
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
 	for (const [profile, growth, cursor, count = 40] of [
 		["all", 3, "pulled", 10],
 		["all", 2, "pulled"],
