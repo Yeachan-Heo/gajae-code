@@ -440,8 +440,22 @@ describe.skipIf(process.platform !== "linux")("artifact group resume inspection"
 		expect(snapshotTree(parent.dir)).toEqual(before);
 	});
 
+	it.serial("uses one snapshot of the expected manifest for intent, membership and read limits", async () => {
+		const { parent, binding } = await setup();
+		const transaction = publishArtifactGroup(parent, binding, [first]);
+		let reads = 0;
+		const slots = Object.defineProperty([null], 0, {
+			get() {
+				return ++reads === 1 ? slotOf(first) : null;
+			},
+		});
+		expect(inspectArtifactGroupState(parent, binding, { transaction, slots }).status).toBe("committed");
+		expect(reads).toBe(1);
+	});
+
 	it.serial("validates the trusted identity and 64 MiB total before touching storage", async () => {
 		const { parent, binding } = await setup();
+		const access = vi.spyOn(parent, "assertArtifactNamespaceOwner");
 		const transaction: ArtifactGroupIdentity = {
 			generation: binding.generation,
 			group: OTHER_GROUP,
@@ -466,70 +480,6 @@ describe.skipIf(process.platform !== "linux")("artifact group resume inspection"
 				slots: [{ tool: "bash", size: 64 * 1024 * 1024 + 1, digest: "a".repeat(64) }],
 			}),
 		).toThrow("artifact_group_capacity_exceeded");
+		expect(access).not.toHaveBeenCalled();
 	});
-
-	for (const leaf of ["0.intent", "0.body", "1.body", "0.ref", "1.ref", "0.commit"]) {
-		it.serial(
-			`reports SIGKILL after ${leaf} without mutating or retrying`,
-			async () => {
-				const { parent, binding } = await setup();
-				const shard = shardPath(binding, 0);
-				const child = Bun.spawnSync(
-					[
-						process.execPath,
-						"--no-env-file",
-						"-e",
-						`
-				import {publishArtifactGroup} from "./artifact-group-store";
-				import {ManagedSessionDescendantStore,managedDirectoryRoot} from "./managed-session-storage";
-				const dir = process.env.OWNER;
-				const owner = new ManagedSessionDescendantStore(managedDirectoryRoot(dir),dir);
-				const binding = JSON.parse(process.env.BINDING,(key,value)=>key==="dev"||key==="ino"?BigInt(value):value);
-				const proto = ManagedSessionDescendantStore.prototype;
-				const publish = proto.publishImmutableArtifact;
-				proto.publishImmutableArtifact = function(name, bytes) {
-					const receipt = publish.call(this, name, bytes);
-					if (name === process.env.STOP_AT) process.kill(process.pid, "SIGKILL");
-					return receipt;
-				};
-				publishArtifactGroup(owner, binding, [{tool:"bash",bytes:Buffer.from("left")},{tool:"ssh",bytes:Buffer.from("right")}]);
-			`,
-					],
-					{
-						cwd: path.join(import.meta.dir, "../src/session/internal"),
-						env: {
-							...process.env,
-							OWNER: parent.dir,
-							STOP_AT: leaf,
-							BINDING: JSON.stringify(binding, (_, value) =>
-								typeof value === "bigint" ? String(value) : value,
-							),
-						},
-						timeout: 8000,
-					},
-				);
-				if (child.signalCode !== "SIGKILL")
-					throw new Error(`unexpected child exit ${child.exitCode}: ${child.stderr.toString()}`);
-				expect(await Bun.file(path.join(shard, leaf)).exists()).toBe(true);
-				const parsed = JSON.parse(await Bun.file(path.join(shard, "0.intent")).text()) as {
-					transaction: ArtifactGroupIdentity;
-				};
-				const transaction = parsed.transaction;
-				const before = snapshotTree(shard);
-				const result = inspectArtifactGroupState(parent, binding, {
-					transaction,
-					slots: expectedSlots([first, second]),
-				});
-				if (leaf === "0.commit") {
-					expect(result.status).toBe("committed");
-					if (result.status === "committed") expect(result.items.map(item => item.id)).toEqual([0, 1]);
-				} else {
-					expect(result.status).toBe("uncommitted");
-				}
-				expect(snapshotTree(shard)).toEqual(before);
-				expect(publishArtifactGroup(parent, binding, [first]).start).toBe(2);
-			},
-			15000,
-		);
-	}
 });

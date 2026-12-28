@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
@@ -6,6 +7,7 @@ import * as path from "node:path";
 import { RecoveryFsRoot } from "@gajae-code/natives";
 import {
 	ArtifactGroupPublicationError,
+	inspectArtifactGroupState,
 	publishArtifactGroup,
 	readCommittedArtifact,
 } from "../src/session/internal/artifact-group-store";
@@ -298,6 +300,7 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact groups
 					"--no-env-file",
 					"-e",
 					`
+				import * as fs from "node:fs";
 				import {publishArtifactGroup} from "./artifact-group-store";
 				import {ManagedSessionDescendantStore,managedDirectoryRoot} from "./managed-session-storage";
 				const dir = process.env.OWNER;
@@ -306,6 +309,7 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact groups
 				const proto = ManagedSessionDescendantStore.prototype;
 				const publish = proto.publishImmutableArtifact;
 				proto.publishImmutableArtifact = function(name, bytes) {
+					if (name === "0.intent") fs.writeSync(1, JSON.stringify(JSON.parse(bytes.toString()).transaction));
 					const receipt = publish.call(this, name, bytes);
 					if (name === process.env.STOP_AT) process.kill(process.pid, "SIGKILL");
 					return receipt;
@@ -327,6 +331,18 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact groups
 			if (child.signalCode !== "SIGKILL")
 				throw new Error(`unexpected child exit ${child.exitCode}: ${child.stderr.toString()}`);
 			expect(await Bun.file(path.join(shard, leaf)).exists()).toBe(true);
+			// Use the expectation delivered before the first publication, not the
+			// on-disk intent that inspection must independently verify.
+			const inspection = inspectArtifactGroupState(parent, binding, {
+				transaction: JSON.parse(child.stdout.toString()),
+				slots: [first, second].map(({ tool, bytes }) => ({
+					tool,
+					size: bytes.length,
+					digest: createHash("sha256").update(bytes).digest("hex"),
+				})),
+			});
+			expect(inspection.status).toBe(leaf === "0.commit" ? "committed" : "uncommitted");
+			if (inspection.status === "committed") expect(inspection.items.map(item => item.id)).toEqual([0, 1]);
 			for (const [id, body] of [first, second].entries()) {
 				const found = readCommittedArtifact(parent, binding, id);
 				if (leaf === "0.commit") expect(found?.bytes).toEqual(body.bytes);
