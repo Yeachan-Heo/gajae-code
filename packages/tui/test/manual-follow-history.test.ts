@@ -796,6 +796,13 @@ describe("host paging across a transcript rewind", () => {
 			expect(afterRewind.slice(0, -term.rows)).toEqual(beforeRewind.slice(0, -term.rows));
 			expect(visible(term)).toEqual([...retained.slice(-10), "status", "editor"]);
 
+			// Reflow is not evidence that the host scrolled these rows away.
+			for (const width of [49, 48]) {
+				term.resize(width, 12);
+				await term.waitForRender();
+				expect(visible(term)).toEqual([...retained.slice(-10), "status", "editor"]);
+			}
+
 			tui.scrollViewportBy(1);
 			await Bun.sleep(0);
 			expect(offsets).toEqual([9, 8]);

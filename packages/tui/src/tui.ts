@@ -7157,6 +7157,7 @@ export class TUI extends Container {
 				frontierSpacerLineCount = this.#latestRenderedFrontierSpacerLineCount;
 			}
 		}
+		let displacedBodyEnd = false;
 		if (!stitched) {
 			this.#layoutSpareRaw = null;
 			this.#layoutSpareRendered = null;
@@ -7306,6 +7307,7 @@ export class TUI extends Container {
 							return;
 						admitted++;
 					}
+					displacedBodyEnd = admitted === limit && this.#livePreviewStart === undefined;
 					this.#nativeScrollbackViewportTop = admitted;
 					if (wasLiveTailActive) this.#liveTailBaselineViewportTop = admitted;
 					this.#partialLaneRow =
@@ -8429,8 +8431,7 @@ export class TUI extends Container {
 				// Reflow can push even the last body row into native history.
 				// A transcript rewind, in contrast, must show the retained tail.
 				const end = leading + baselineTop;
-				const fullyArchived =
-					end === nextTranscriptLineCount && !transcriptRebuildPending && (reflow || this.#liveOverlapEnd === end);
+				const fullyArchived = end === nextTranscriptLineCount && (displacedBodyEnd || this.#liveOverlapEnd === end);
 				this.#liveOverlapEnd = baselineTop > finalTop && (end < nextTranscriptLineCount || fullyArchived) ? end : 0;
 			}
 			if (finalTop > baselineTop) {
