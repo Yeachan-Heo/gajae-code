@@ -541,12 +541,33 @@ export class RuntimeOwner {
 			!isTerminal(previous.lifecycle) &&
 			!previous.blockers.includes(FAILED_PROMPT) &&
 			previous.completionEventId &&
-			!previous.promptDispatchPending &&
-			!existing.some(event => event.eventId === previous.completionEventId)
+			!previous.promptDispatchPending
 		) {
-			this.#missingCompletion = { commandId: previous.promptCommandId, eventId: previous.completionEventId };
-			// Older validation writes could displace finalizing before its event append.
-			if (previous.lifecycle !== "finalizing") {
+			// Older validation writes could displace finalizing even after the event was appended.
+			const validationBlocked =
+				previous.lifecycle === "blocked" &&
+				previous.blockers.length > 0 &&
+				previous.blockers.every(
+					blocker =>
+						blocker.startsWith("validation-") ||
+						blocker.startsWith("missing-validation-receipt:") ||
+						blocker === "missing-commit" ||
+						blocker === "commit-not-on-branch" ||
+						blocker === "missing-pr-or-issue" ||
+						blocker === "review-verdict-invalid" ||
+						blocker === "review-verdict-missing",
+				);
+			if (!existing.some(event => event.eventId === previous.completionEventId)) {
+				this.#missingCompletion = { commandId: previous.promptCommandId, eventId: previous.completionEventId };
+			} else if (
+				previous.lifecycle === "blocked" &&
+				(!validationBlocked || !hasCommandCompletion(previous, existing))
+			) {
+				// Neither a manual hold nor conflicting evidence authorizes dispatch or finalization.
+				this.#recoveryFence = "prompt-identity-unknown";
+			}
+			const restoreFinalizing = this.#missingCompletion || (validationBlocked && !this.#recoveryFence);
+			if (restoreFinalizing && previous.lifecycle !== "finalizing") {
 				previous.lifecycle = "finalizing";
 				await this.#framePersistence.writeSessionState(root, previous);
 			}
