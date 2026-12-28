@@ -11,6 +11,7 @@ import {
 	isReplaceableWorktreeTarget,
 	prepareLaunchWorktree,
 	reconcileInterruptedLaunchWorktree,
+	recordClaimDependencyOutput,
 	removeOwnedLaunchWorktree,
 	restorePreWorktreeGjc,
 	setInterruptedWorktreeCleanupHookForTest,
@@ -305,6 +306,38 @@ describe("reconcileInterruptedLaunchWorktree", () => {
 		} finally {
 			setInterruptedWorktreeCleanupHookForTest(undefined);
 		}
+	});
+
+	test("removes nested pnpm workspace dependency output recorded before install", () => {
+		const repo = initRepo("gjc-reconcile-pnpm-repo-");
+		fs.writeFileSync(path.join(repo, ".gitignore"), "/.worktrees/\nnode_modules/\n");
+		fs.writeFileSync(path.join(repo, "pnpm-workspace.yaml"), "packages:\n  - packages/*\n");
+		fs.mkdirSync(path.join(repo, "packages", "a"), { recursive: true });
+		fs.writeFileSync(path.join(repo, "packages", "a", "package.json"), '{"name":"@scope/a"}\n');
+		git(repo, ["add", ".gitignore", "pnpm-workspace.yaml", "packages/a/package.json"]);
+		git(repo, ["commit", "-q", "-m", "pnpm workspace"]);
+		const bucket = makeTempDir("gjc-reconcile-pnpm-bucket-");
+		const worktreePath = path.join(bucket, "wt");
+		const baseRef = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: repo }).stdout.toString().trim();
+		const plan: GjcLaunchWorktreePlan = {
+			...detachedPlan(repo, worktreePath),
+			baseRef,
+			ownershipProof: "reconcile-pnpm-proof",
+		};
+
+		ensureLaunchWorktree(plan);
+		recordClaimDependencyOutput(plan);
+		const nested = path.join(worktreePath, "packages", "a", "node_modules", "y");
+		fs.mkdirSync(nested, { recursive: true });
+		fs.writeFileSync(path.join(nested, "i"), "nested dependency\n");
+
+		const result = reconcileInterruptedLaunchWorktree(plan, {
+			existedBefore: false,
+			branchExistedBefore: false,
+		});
+		expect(result).toBe("removed");
+		expect(fs.existsSync(worktreePath)).toBe(false);
+		expect(countRegisteredWorktrees(repo)).toBe(1);
 	});
 });
 

@@ -1657,15 +1657,82 @@ describe("connection-owned parent spawn admission", () => {
 		}
 	});
 
+	it("reconciles claim-created nested workspace dependency output before closing a proven-unlaunched parent claim", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-worktree-nested-deps-"));
+		const { cwd, run } = await createGitWorkspace(root);
+		await Bun.write(path.join(cwd, ".gitignore"), "/.worktrees/\nnode_modules/\n");
+		await Bun.write(
+			path.join(cwd, "package.json"),
+			JSON.stringify({ name: "workspace-root", private: true, workspaces: ["packages/*"] }),
+		);
+		await fs.mkdir(path.join(cwd, "packages", "a"), { recursive: true });
+		await Bun.write(
+			path.join(cwd, "packages", "a", "package.json"),
+			JSON.stringify({ name: "@scope/a", version: "1.0.0" }),
+		);
+		run("add", ".gitignore", "package.json", "packages/a/package.json");
+		run("commit", "-q", "-m", "ignore nested node_modules");
+		setEnsureReusableNodeModulesForTest(undefined, async (_sourceRoot, worktreePath) => {
+			await fs.mkdir(path.join(worktreePath, "node_modules"), { recursive: true });
+			await Bun.write(path.join(worktreePath, "node_modules", "fixture.js"), "claim dependency\n");
+			await fs.mkdir(path.join(worktreePath, "packages", "a", "node_modules", "y"), { recursive: true });
+			await Bun.write(path.join(worktreePath, "packages", "a", "node_modules", "y", "i"), "nested dependency\n");
+			return "present";
+		});
+		let plan!: GjcLaunchWorktreePlan;
+		try {
+			({ plan } = await seedUnprovedWorktreeClaim(root, cwd, "nested-dependency-worktree", async value => {
+				const receipt = await prepareBrokerLaunchWorktree(value, { deadlineAt: Date.now() + 10_000 });
+				expect(receipt.created).toBe(true);
+			}));
+			releasePreparedWorktreeBackup(plan);
+		} finally {
+			setEnsureReusableNodeModulesForTest(undefined, undefined);
+		}
+		await fs.rm(path.join(plan.worktreePath, "node_modules"), { recursive: true, force: true });
+		expect(await Bun.file(path.join(plan.worktreePath, "packages", "a", "node_modules", "y", "i")).text()).toBe(
+			"nested dependency\n",
+		);
+		const f = await fixture("supported", false, root, false, false, { kind: "absent" });
+		try {
+			const claim = (await f.store()).claims().find(c => c.lifecycleIdentity === "nested-dependency-worktree-claim");
+			expect(claim?.state).toBe("closed");
+			expect(await fs.stat(plan.worktreePath).catch(() => null)).toBeNull();
+			const branch = Bun.spawnSync(["git", "show-ref", "--verify", "--quiet", `refs/heads/${plan.branchName}`], {
+				cwd,
+			});
+			expect(branch.exitCode).not.toBe(0);
+			const reservation = await reserveLaunchWorktree(root, plan.worktreePath);
+			expect(reservation).not.toBeNull();
+			await reservation!.release();
+		} finally {
+			await f.dispose();
+		}
+	});
+
 	it("preserves unrelated ignored work while reconciling claim dependency output", async () => {
 		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-worktree-deps-dirty-"));
 		const { cwd, run } = await createGitWorkspace(root);
 		await Bun.write(path.join(cwd, ".gitignore"), "/.worktrees/\nnode_modules/\nlocal.env\n");
-		run("add", ".gitignore");
+		await Bun.write(
+			path.join(cwd, "package.json"),
+			JSON.stringify({ name: "workspace-root", private: true, workspaces: ["packages/*"] }),
+		);
+		await fs.mkdir(path.join(cwd, "packages", "a"), { recursive: true });
+		await Bun.write(
+			path.join(cwd, "packages", "a", "package.json"),
+			JSON.stringify({ name: "@scope/a", version: "1.0.0" }),
+		);
+		run("add", ".gitignore", "package.json", "packages/a/package.json");
 		run("commit", "-q", "-m", "ignore node_modules and local env");
 		setEnsureReusableNodeModulesForTest(undefined, async (_sourceRoot, worktreePath) => {
 			await fs.mkdir(path.join(worktreePath, "node_modules"), { recursive: true });
 			await Bun.write(path.join(worktreePath, "node_modules", "fixture.js"), "claim dependency\n");
+			await fs.mkdir(path.join(worktreePath, "packages", "a", "node_modules"), { recursive: true });
+			await Bun.write(
+				path.join(worktreePath, "packages", "a", "node_modules", "fixture.js"),
+				"nested claim dependency\n",
+			);
 			return "present";
 		});
 		let plan!: GjcLaunchWorktreePlan;
@@ -1685,6 +1752,9 @@ describe("connection-owned parent spawn admission", () => {
 			expect(claim?.state).not.toBe("closed");
 			expect(await Bun.file(path.join(plan.worktreePath, "local.env")).text()).toBe("USER_DATA=keep\n");
 			expect(await fs.stat(path.join(plan.worktreePath, "node_modules")).catch(() => null)).toBeNull();
+			expect(
+				await fs.stat(path.join(plan.worktreePath, "packages", "a", "node_modules")).catch(() => null),
+			).toBeNull();
 		} finally {
 			await f.dispose();
 		}

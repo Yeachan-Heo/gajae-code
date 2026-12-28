@@ -248,14 +248,21 @@ function tryRunGit(cwd: string, args: string[], policy: WorktreeGitPolicy = NORM
 	}
 }
 
+// Keep the directory component comfortably inside the common 255-byte filename
+// limit even after sibling lock, owner, and quarantine files add fixed prefixes
+// and suffixes (up to ~60 bytes).
+const MAX_WORKTREE_SLUG_BYTES = 192;
+const WORKTREE_SLUG_DIGEST_CHARS = 8;
+const MAX_WORKTREE_SLUG_PREFIX_CHARS = MAX_WORKTREE_SLUG_BYTES - 1 - WORKTREE_SLUG_DIGEST_CHARS;
+
 function sanitizePathToken(value: string): string {
 	const readable = value
 		.toLowerCase()
 		.replace(/[^a-z0-9]+/g, "-")
 		.replace(/-+/g, "-")
 		.replace(/^-|-$/g, "");
-	const prefix = readable || "default";
-	const digest = crypto.createHash("sha256").update(value).digest("hex").slice(0, 8);
+	const prefix = (readable || "default").slice(0, MAX_WORKTREE_SLUG_PREFIX_CHARS).replace(/-+$/g, "") || "default";
+	const digest = crypto.createHash("sha256").update(value).digest("hex").slice(0, WORKTREE_SLUG_DIGEST_CHARS);
 	return `${prefix}-${digest}`;
 }
 
@@ -1230,6 +1237,9 @@ export function acquireTargetLock(worktreePath: string): () => void {
 const WORKTREE_OWNERSHIP_MARKER = "gjc-claim-ownership";
 const WORKTREE_DEPENDENCY_MARKER = "gjc-claim-dependencies";
 const CLAIM_DEPENDENCY_PATHS = ["node_modules"] as const;
+const MAX_CLAIM_DEPENDENCY_PATHS = 512;
+const MAX_CLAIM_DEPENDENCY_PATH_LENGTH = 1024;
+const MAX_CLAIM_DEPENDENCY_MARKER_BYTES = 1024 * 1024;
 
 interface WorktreeDependencyMarkerV1 {
 	version: 1;
@@ -1278,7 +1288,13 @@ function writeWorktreeOwnershipMarker(
 }
 
 function isSafeRelativeWorktreePath(value: string): boolean {
-	if (value.length === 0 || value.length > 256 || value.includes("\0") || path.isAbsolute(value)) return false;
+	if (
+		value.length === 0 ||
+		value.length > MAX_CLAIM_DEPENDENCY_PATH_LENGTH ||
+		value.includes("\0") ||
+		path.isAbsolute(value)
+	)
+		return false;
 	const segments = value.split(/[\\/]/u);
 	return segments.every(segment => segment.length > 0 && segment !== "." && segment !== "..");
 }
@@ -1289,6 +1305,96 @@ function worktreeDependencyMarkerPath(
 ): string | null {
 	const adminDir = worktreeAdminDir(plan, policy);
 	return adminDir ? path.join(adminDir, WORKTREE_DEPENDENCY_MARKER) : null;
+}
+
+function normalizeWorkspacePattern(raw: string): string | null {
+	let value = raw.trim().replaceAll("\\", "/");
+	while (value.startsWith("./")) value = value.slice(2);
+	while (value.endsWith("/")) value = value.slice(0, -1);
+	if (!value || value === "." || path.posix.isAbsolute(value) || /^[A-Za-z]:\//u.test(value)) return null;
+	const segments = value.split("/");
+	if (segments.some(segment => segment.length === 0 || segment === "." || segment === "..")) return null;
+	return value;
+}
+
+function workspacePatterns(worktreePath: string, manifest: WorkspacePackageManifest | null): string[] {
+	const patterns: string[] = [];
+	const workspaces = manifest?.workspaces;
+	const declared = Array.isArray(workspaces)
+		? workspaces
+		: workspaces && typeof workspaces === "object"
+			? (workspaces as { packages?: unknown }).packages
+			: null;
+	if (Array.isArray(declared)) {
+		for (const pattern of declared) if (typeof pattern === "string") patterns.push(pattern);
+	}
+	try {
+		const yamlPath = path.join(worktreePath, "pnpm-workspace.yaml");
+		if (fs.existsSync(yamlPath)) {
+			const parsed: unknown = Bun.YAML.parse(fs.readFileSync(yamlPath, "utf8"));
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				const packages = (parsed as { packages?: unknown }).packages;
+				if (Array.isArray(packages)) {
+					for (const pattern of packages) if (typeof pattern === "string") patterns.push(pattern);
+				}
+			}
+		}
+	} catch {
+		// Malformed workspace metadata falls back to the root dependency directory.
+	}
+	return [...new Set(patterns)];
+}
+
+function workspaceDependencyPaths(worktreePath: string, patterns: string[]): string[] {
+	const positive: string[] = [];
+	const negative = new Set<string>();
+	for (const raw of patterns) {
+		const trimmed = raw.trim();
+		const negated = trimmed.startsWith("!");
+		const pattern = normalizeWorkspacePattern(negated ? trimmed.slice(1) : trimmed);
+		if (!pattern) continue;
+		if (negated) negative.add(pattern);
+		else positive.push(pattern);
+	}
+	const excluded = [...negative].map(pattern => new Bun.Glob(pattern));
+	const directories = new Set<string>();
+	for (const pattern of positive) {
+		let matches: string[];
+		try {
+			matches = [...new Bun.Glob(`${pattern}/package.json`).scanSync({ cwd: worktreePath, onlyFiles: true })];
+		} catch {
+			continue;
+		}
+		for (const match of matches) {
+			const normalized = match.replaceAll("\\", "/");
+			const directory = path.posix.dirname(normalized);
+			if (
+				directory === "." ||
+				path.posix.isAbsolute(directory) ||
+				directory.split("/").includes("node_modules") ||
+				excluded.some(glob => glob.match(directory))
+			)
+				continue;
+			directories.add(directory);
+		}
+	}
+	return [...directories].sort().map(directory => `${directory}/node_modules`);
+}
+
+function claimDependencyPaths(plan: GjcLaunchWorktreePlan): string[] {
+	const paths = new Set<string>(CLAIM_DEPENDENCY_PATHS);
+	let manifest: WorkspacePackageManifest | null = null;
+	try {
+		manifest = readWorkspacePackageManifest(plan.worktreePath);
+	} catch {
+		manifest = null;
+	}
+	const patterns = workspacePatterns(plan.worktreePath, manifest);
+	if (patterns.length === 0) return [...paths];
+	for (const dependencyPath of workspaceDependencyPaths(plan.worktreePath, patterns)) {
+		if (isSafeRelativeWorktreePath(dependencyPath)) paths.add(dependencyPath);
+	}
+	return [...paths];
 }
 
 /**
@@ -1306,7 +1412,7 @@ export function recordClaimDependencyOutput(
 	const marker: WorktreeDependencyMarkerV1 = {
 		version: 1,
 		ownershipProof: plan.ownershipProof,
-		paths: [...CLAIM_DEPENDENCY_PATHS],
+		paths: claimDependencyPaths(plan),
 	};
 	const tempPath = `${markerPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
 	try {
@@ -1330,7 +1436,7 @@ function readClaimDependencyMarker(
 	if (!markerPath) return null;
 	try {
 		const stat = fs.lstatSync(markerPath);
-		if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096) return null;
+		if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_CLAIM_DEPENDENCY_MARKER_BYTES) return null;
 		const parsed: unknown = JSON.parse(fs.readFileSync(markerPath, "utf8"));
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
 		const candidate = parsed as Record<string, unknown>;
@@ -1340,7 +1446,7 @@ function readClaimDependencyMarker(
 			candidate.ownershipProof !== plan.ownershipProof ||
 			!Array.isArray(paths) ||
 			paths.length === 0 ||
-			paths.length > 16 ||
+			paths.length > MAX_CLAIM_DEPENDENCY_PATHS ||
 			!paths.every(value => typeof value === "string" && isSafeRelativeWorktreePath(value))
 		)
 			return null;
