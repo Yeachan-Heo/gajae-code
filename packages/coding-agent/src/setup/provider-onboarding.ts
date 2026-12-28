@@ -1713,7 +1713,7 @@ export interface DiscoveryCatalogRefresher {
 		credentialSessionId?: string,
 		after?: Promise<unknown>,
 		signal?: AbortSignal,
-		onCommitPublished?: () => void,
+		options?: { onCommitPublished?: () => void },
 	): Promise<void>;
 	refreshProvider(
 		providerId: string,
@@ -1741,7 +1741,7 @@ export function reloadAtCommit(
 			if (queued) return;
 			const marker = markProviderReloadPending(stagedFile);
 			try {
-				queued = registry.refresh("offline", credentialSessionId, written.promise, undefined, marker.publish);
+				queued = registry.refresh("offline", credentialSessionId, written.promise, undefined, { onCommitPublished: marker.publish });
 			} finally {
 				// Disposal can settle the reload before rename or credential publication has finished.
 				void Promise.allSettled([written.promise, queued]).then(marker.settled);
