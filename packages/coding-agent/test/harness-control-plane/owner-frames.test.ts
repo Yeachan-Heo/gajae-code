@@ -1125,7 +1125,12 @@ describe("owner frame -> observability", () => {
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
 	});
 
-	it("does not turn a human-check block into a validation retry on restore", async () => {
+	it.each([
+		["blocked", "human-check-required"],
+		["blocked", "fallback-codex-exec-requested"],
+		["blocked", "invalid-vanish-receipt"],
+		["finalizing", "fallback-codex-exec-requested"],
+	] as const)("does not turn a %s %s hold into a validation retry on restore", async (lifecycle, blocker) => {
 		await bindTurn("prior");
 		const transport = new FrameTransport();
 		owner = finishingOwner(transport);
@@ -1134,7 +1139,7 @@ describe("owner frame -> observability", () => {
 		await owner.stop();
 		const state = await readSessionState(root, SID);
 		if (!state?.completionEventId) throw new Error("missing fixture completion");
-		await writeSessionState(root, { ...state, lifecycle: "blocked", blockers: ["human-check-required"] });
+		await writeSessionState(root, { ...state, lifecycle, blockers: [blocker] });
 		const next = new FrameTransport();
 		const send = spyOn(next, "sendPrompt");
 		owner = finishingOwner(next);
@@ -1144,8 +1149,8 @@ describe("owner frame -> observability", () => {
 		).toMatchObject({ ok: false });
 		expect(send).not.toHaveBeenCalled();
 		expect(await readSessionState(root, SID)).toMatchObject({
-			lifecycle: "blocked",
-			blockers: ["human-check-required"],
+			lifecycle,
+			blockers: [blocker],
 		});
 	});
 

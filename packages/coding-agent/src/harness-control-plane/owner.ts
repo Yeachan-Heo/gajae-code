@@ -156,6 +156,8 @@ const DEFAULT_ACCEPT_TIMEOUT_MS = 60_000;
 const DEFAULT_CLEANUP_RETRY_MS = 500;
 const MAX_RETAINED_CLEANUP_FAILURES = 32;
 const FAILED_PROMPT = "prompt-terminal-failed";
+// Operate stops with these when it needs an operator. Rerunning checks cannot resolve them.
+const OPERATOR_HOLDS = new Set(["human-check-required", "fallback-codex-exec-requested", "invalid-vanish-receipt"]);
 
 /** The untouched state written by start without --detach. Also require no prior lease or events. */
 export function isUnlaunchedSession(state: SessionState): boolean {
@@ -547,7 +549,7 @@ export class RuntimeOwner {
 			// A manual hold cannot become permission to retry, and an occupied event
 			// ID from another command cannot be repaired by a terminal replay.
 			if (
-				previous.blockers.includes("human-check-required") ||
+				previous.blockers.some(blocker => OPERATOR_HOLDS.has(blocker)) ||
 				(!missing && !hasCommandCompletion(previous, existing))
 			) {
 				this.#recoveryFence = "prompt-identity-unknown";
