@@ -2610,6 +2610,11 @@ interface ModelManagerDiscoveryOptions {
 	credentialSessionId?: string;
 }
 
+interface BuiltInProviderDiscoveryResult {
+	models: Model<Api>[];
+	complete: boolean;
+}
+
 interface GoogleSessionDiscoveryCatalog {
 	models: Model<Api>[];
 }
@@ -6349,7 +6354,7 @@ export class ModelRegistry {
 							this.#discoverProviderModels(provider, strategy, providerRefresh, credentialSessionId),
 						),
 					);
-		const [configuredDiscoveryResults, builtInDiscovered] = await Promise.all([
+		const [configuredDiscoveryResults, builtInDiscovery] = await Promise.all([
 			configuredDiscoveriesPromise,
 			this.#discoverBuiltInProviderModels(strategy, providerFilter, providerRefresh, credentialSessionId),
 		]);
@@ -6361,6 +6366,7 @@ export class ModelRegistry {
 		) {
 			return false;
 		}
+		const builtInDiscovered = builtInDiscovery.models;
 		const currentConfiguredDiscoveryResults = configuredDiscoveryResults.map(result => {
 			const providerConfig = selectedDiscoverableProviders.find(provider => provider.provider === result.provider);
 			const current =
@@ -6541,7 +6547,7 @@ export class ModelRegistry {
 		);
 		// A failed request can resolve normally with a stale or unavailable catalog.
 		// Such a result cannot establish that a saved model was withdrawn.
-		let discoveryComplete = true;
+		let discoveryComplete = builtInDiscovery.complete;
 		const authoritativeConfiguredDiscoveryProviders = new Set<string>();
 		for (const provider of selectedDiscoverableProviders) {
 			const evidence = configuredDiscoveryEvidence.get(provider.provider);
@@ -7299,7 +7305,7 @@ export class ModelRegistry {
 		providerFilter?: ReadonlySet<string>,
 		providerRefresh?: ProviderRefreshFence,
 		credentialSessionId?: string,
-	): Promise<Model<Api>[]> {
+	): Promise<BuiltInProviderDiscoveryResult> {
 		// Skip providers already handled by configured discovery (e.g. user-configured ollama with discovery.type)
 		const configuredDiscoveryProviders = new Set(this.#discoveryManager.providers.map(p => p.provider));
 		// An explicit static vLLM/SGLang provider owns its catalog. Unlike other
@@ -7317,14 +7323,31 @@ export class ModelRegistry {
 			providerRefresh?.refreshOAuth,
 		);
 		if (managerOptions.length === 0) {
-			return [];
+			return { models: [], complete: true };
 		}
+		// Configured dynamic descriptors share discoveryComplete with configured discovery;
+		// optional probes and static-only descriptors do not gate publication.
+		const tracked = managerOptions.map(
+			entry =>
+				this.#configuredProviderIds.has(entry.options.providerId) &&
+				(typeof entry.options.fetchDynamicModels === "function" ||
+					typeof entry.options.fetchDynamicModelsWithWithdrawals === "function" ||
+					(providerRefresh?.refreshOAuth !== false &&
+						strategy === "online-if-uncached" &&
+						this.authStorage.hasOAuth(entry.options.providerId))),
+		);
 		const discoveries = await Promise.all(
 			managerOptions.map(entry => this.#discoverWithModelManager(entry, strategy, providerRefresh)),
 		);
-		return discoveries.flatMap((models, index) =>
-			(managerOptions[index].isCurrentContext?.() ?? true) ? models : [],
-		);
+		const models: Model<Api>[] = [];
+		let complete = true;
+		for (let index = 0; index < discoveries.length; index++) {
+			const discovery = discoveries[index];
+			const current = managerOptions[index].isCurrentContext?.() ?? true;
+			if (tracked[index] && (!current || !discovery.complete)) complete = false;
+			if (current) models.push(...discovery.models);
+		}
+		return { models, complete };
 	}
 
 	#specialProviderDescriptors(credentialSessionId?: string): SpecialProviderDescriptor[] {
@@ -7606,7 +7629,7 @@ export class ModelRegistry {
 		}: ModelManagerDiscoveryOptions,
 		strategy: ModelRefreshStrategy,
 		providerRefresh?: ProviderRefreshFence,
-	): Promise<Model<Api>[]> {
+	): Promise<BuiltInProviderDiscoveryResult> {
 		const generation = (this.#descriptorDiscoveryGenerations.get(options.providerId) ?? 0) + 1;
 		this.#descriptorDiscoveryGenerations.set(options.providerId, generation);
 		const previousEvidence = this.#descriptorDiscoveryEvidence.get(options.providerId);
@@ -7673,7 +7696,7 @@ export class ModelRegistry {
 					? strategy !== "online-if-uncached" || isCurrentDiscovery()
 					: isCurrentProviderRefresh()));
 		try {
-			if (!isCurrentDiscovery()) return [];
+			if (!isCurrentDiscovery()) return { models: [], complete: false };
 			if (discoveryContextChanged && previousEvidence) {
 				const removedPreviousModels = this.#removeDescriptorDiscoveredModels(
 					options.providerId,
@@ -7710,7 +7733,7 @@ export class ModelRegistry {
 						this.#rebuildProviderActivity();
 						this.#invalidateCanonicalIndex();
 					}
-					return [];
+					return { models: [], complete: false };
 				}
 			}
 			const copilotSubscriptionAuth =
@@ -7843,7 +7866,7 @@ export class ModelRegistry {
 				});
 			}
 			if (!isCurrentDiscovery()) {
-				return [];
+				return { models: [], complete: false };
 			}
 			this.#providerEvidenceApiKeys.set(options.providerId, apiKey);
 			if (options.providerId === "opencodex" && !isAuthenticated(apiKey)) {
@@ -7856,7 +7879,7 @@ export class ModelRegistry {
 					});
 				}
 			}
-			return models;
+			return { models, complete: !result.stale };
 		} catch (error) {
 			if (isCurrentDiscovery()) {
 				this.#descriptorFetchResults.delete(options.providerId);
@@ -7873,7 +7896,7 @@ export class ModelRegistry {
 				provider: options.providerId,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			return [];
+			return { models: [], complete: false };
 		}
 	}
 

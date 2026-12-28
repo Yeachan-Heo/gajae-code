@@ -4621,6 +4621,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			"published",
 			"disposed",
 			"already disposed",
+			"replaced after recovery",
 		])("a fresh registry requires publication after rename (%s)", async outcome => {
 			const provider = "fixture-commit";
 			await seedProviders({ [provider]: OLD });
@@ -4645,7 +4646,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				const error = await startupError(options());
 				expect(error.message).toContain("is no longer available after its provider configuration changed");
 				expect(hosts.seen).toContain(NEW);
-				if (outcome === "disposed") await previous.dispose();
+				if (outcome === "disposed" || outcome === "replaced after recovery") await previous.dispose();
 			} finally {
 				commit.release();
 				await commit.reload();
@@ -4666,6 +4667,25 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					expect(providerReloadPending(modelsPath)).toBe(false);
 				}
 			}
+			if (outcome === "replaced after recovery") {
+				let replaced = false;
+				const error = await startupError({
+					...options(),
+					refreshSavedModelProviders: false,
+					modelRegistryStartupMutation: { owner: "cli-root", onAttempt: vi.fn() },
+					extensions: [
+						() => {
+							if (providerReloadPending(modelsPath)) throw new Error("expected completed recovery");
+							fs.copyFileSync(modelsPath, staged);
+							fs.renameSync(staged, modelsPath);
+							replaced = true;
+						},
+					],
+				});
+				expect(replaced).toBe(true);
+				expect(error.message).toContain("is no longer available after its provider configuration changed");
+				return;
+			}
 			const { session } = await createAgentSession({
 				...options(),
 				refreshSavedModelProviders: false,
@@ -4683,6 +4703,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			"injected",
 			"unqualified",
 			"empty provider",
+			"preferred",
 		])("pending recovery respects %s discovery scope", async mode => {
 			await seedProviders({ "fixture-commit": OLD });
 			using _hosts = recordHosts(() => ["fallback-model"]);
@@ -4702,8 +4723,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					? {}
 					: {
 							modelRegistryStartupMutation: { owner: "cli-root" as const, onAttempt: vi.fn() },
-							credentialSelector: {
-								provider: mode === "unqualified" ? undefined : "",
+							[mode === "preferred" ? "preferredCredentialSelector" : "credentialSelector"]: {
+								provider: mode === "empty provider" ? "" : undefined,
 								selector: { kind: "id" as const, value: "1" },
 								raw: "id:1",
 							},
@@ -4724,8 +4745,27 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			await Bun.write(staged, (await Bun.file(file).text()).replace(OLD, NEW));
 			markProviderReloadPending(staged).settled();
 			fs.renameSync(staged, file);
-			using failed = hookFetch(() => new Response(null, { status: 401 }));
+			using _failed = hookFetch(() => new Response(null, { status: 401 }));
 			await modelRegistry.refresh("online-if-uncached", commitScope);
+			expect(providerReloadPending(file)).toBe(true);
+		});
+
+		test("an overridden built-in endpoint cannot confirm recovery after a 401", async () => {
+			const file = path.join(tempDir, "models.yml");
+			const staged = path.join(tempDir, "staged.yml");
+			await authStorage.set("openai", [{ type: "api_key", key: "fixture-key", origin: `https://${NEW}` }]);
+			await Bun.write(staged, JSON.stringify({ providers: { openai: { baseUrl: `https://${NEW}/v1` } } }));
+			markProviderReloadPending(staged).settled();
+			fs.renameSync(staged, file);
+			const hosts = new Set<string>();
+			using _failed = hookFetch(input => {
+				hosts.add(new URL(input instanceof Request ? input.url : String(input)).hostname);
+				return new Response(null, { status: 401 });
+			});
+			const onRecovered = vi.fn();
+			await modelRegistry.refresh("online-if-uncached", commitScope, undefined, undefined, { onRecovered });
+			expect(hosts.has(NEW)).toBe(true);
+			expect(onRecovered).not.toHaveBeenCalled();
 			expect(providerReloadPending(file)).toBe(true);
 		});
 

@@ -47,6 +47,19 @@ export function providerReloadPending(file: string | undefined): boolean {
 	}
 }
 
+/** A recovered catalog may authorize fallback only while its input file is still current. */
+export function captureProviderConfigGeneration(file: string): () => boolean {
+	const before = fs.statSync(file, { bigint: true });
+	return () => {
+		const current = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+		return (
+			current?.ctimeNs === before.ctimeNs &&
+			pendingPath(file, current) === pendingPath(file, before) &&
+			!providerReloadPending(file)
+		);
+	};
+}
+
 /** Take a non-waiting turn under the writer's lock before reading an interrupted generation.
  * Never hold the config lock across catalog discovery. Recheck both objects at publication. */
 export async function prepareProviderReloadRecovery(file: string): Promise<(() => boolean) | undefined> {

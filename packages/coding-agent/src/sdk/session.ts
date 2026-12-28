@@ -70,7 +70,7 @@ import { loadCapability, reset as resetCapabilities } from "../capability";
 import { type Rule, ruleCapability, setActiveRules } from "../capability/rule";
 import type { SourceMeta } from "../capability/types";
 import { AUTOROUTING_INACTIVE_WARNING } from "../config/autorouting-contract";
-import { providerReloadPending } from "../config/internal/provider-commit";
+import { captureProviderConfigGeneration, providerReloadPending } from "../config/internal/provider-commit";
 import { isAuthenticatedOrKeyless } from "../config/model-auth";
 import {
 	isSessionCredentialPinBlocking,
@@ -2862,17 +2862,21 @@ async function createRegisteredSession(
 		// Cleared only by an exact rebind with current-endpoint evidence.
 		// A process can die after the atomic rename but before the registry publishes the reload.
 		// Only the exact on-disk generation carries that interruption into a fresh registry.
-		let interruptedOnDisk =
-			restoresSavedChain && !pendingAtBaseline && providerReloadPending(modelRegistry.getModelsConfigPath());
+		const restoreConfig = restoresSavedChain && !pendingAtBaseline ? modelRegistry.getModelsConfigPath() : undefined;
+		let interruptedOnDisk = providerReloadPending(restoreConfig);
+		let recoveryCurrent: (() => boolean) | undefined;
 		// CLI background discovery starts only after creation succeeds. Recover before taking
 		// a restore reservation; a live writer or a replacement marker still blocks fallback.
 		if (
 			interruptedOnDisk &&
+			restoreConfig &&
+			!options.preferredCredentialSelector &&
 			options.modelRegistryStartupMutation?.owner === "cli-root" &&
 			!options.credentialSelector &&
 			!options.embeddedModelSelectors &&
 			!savedModelCommitPending()
 		) {
+			recoveryCurrent = captureProviderConfigGeneration(restoreConfig);
 			let recovered = false;
 			await modelRegistry.refresh("online-if-uncached", credentialSessionId, undefined, undefined, {
 				onRecovered: () => {
@@ -7258,7 +7262,11 @@ async function createRegisteredSession(
 			selectionCommitBaseline !== undefined &&
 			(modelSelectedCommitGeneration ?? modelRegistry.savedModelCommitGeneration) !== selectionCommitBaseline;
 		if (
-			(interruptedOnDisk || selectionInterrupted || commitBeforeModelSelection || postCommitFallbackSelected) &&
+			(interruptedOnDisk ||
+				recoveryCurrent?.() === false ||
+				selectionInterrupted ||
+				commitBeforeModelSelection ||
+				postCommitFallbackSelected) &&
 			model &&
 			!modelFromSavedChain
 		) {
