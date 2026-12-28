@@ -285,6 +285,8 @@ interface ProviderPreset {
 	modelOverrides?: Readonly<Record<string, ModelOverride>>;
 	compat?: ProviderCompatConfig;
 	discovery?: ProviderDiscovery;
+	/** Skip inferred OpenAI-compatible `/v1/models` discovery for a fixed seeded catalog. */
+	disableImplicitDiscovery?: boolean;
 	/**
 	 * Parameterized presets (proxy gateways) do not hardcode a base URL or an
 	 * unoverridable apiKeyEnv: the caller must supply `--base-url` and may
@@ -645,6 +647,7 @@ function resolvePresetInput(input: ProviderSetupInput): {
 	api: ProviderSetupApi;
 	compat?: ProviderCompatConfig;
 	discovery?: ProviderDiscovery;
+	disableImplicitDiscovery?: boolean;
 	requestedDiscovery: boolean;
 } {
 	const preset = input.preset ? findProviderPreset(input.preset) : undefined;
@@ -714,6 +717,7 @@ function resolvePresetInput(input: ProviderSetupInput): {
 		api: preset?.api ?? input.api ?? apiForCompatibility(compatibility),
 		compat: preset?.compat,
 		discovery: preset?.discovery,
+		disableImplicitDiscovery: preset?.disableImplicitDiscovery,
 		requestedDiscovery: input.discover === true,
 	};
 }
@@ -865,6 +869,7 @@ function validateSetupInput(input: ProviderSetupInput): {
 	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
 	modelOverrides?: Readonly<Record<string, ModelOverride>>;
 	discovery?: ProviderDiscovery;
+	disableImplicitDiscovery?: boolean;
 	preset?: ProviderPreset;
 } {
 	const resolved = resolvePresetInput(input);
@@ -935,6 +940,7 @@ function validateSetupInput(input: ProviderSetupInput): {
 		modelOverrides: resolved.modelOverrides,
 		compat: resolved.compat,
 		discovery,
+		disableImplicitDiscovery: resolved.disableImplicitDiscovery,
 		preset: resolved.preset,
 	};
 }
@@ -1214,6 +1220,7 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 	if (validated.compat) provider.compat = validated.compat;
 	if (validated.modelOverrides) provider.modelOverrides = { ...validated.modelOverrides };
 	if (validated.discovery) provider.discovery = validated.discovery;
+	if (validated.disableImplicitDiscovery) provider.disableImplicitDiscovery = true;
 	if (validated.credentialSource === "env") {
 		provider.apiKeyEnv = validated.apiKey;
 	} else {
