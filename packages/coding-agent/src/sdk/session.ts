@@ -5783,6 +5783,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			extensionsResult.extensions.push(loaded);
 		}
 
+		const savedChainSuccessors = (): readonly string[] => {
+			if (!modelFromSavedChain || defaultModelEntries.length === 0) return [];
+			const selectedIndex = restoredSavedSelector ? defaultModelEntries.indexOf(restoredSavedSelector) : -1;
+			return defaultModelEntries.slice(selectedIndex >= 0 ? selectedIndex + 1 : 0);
+		};
+		const waitForChainListings = (primary: string) => {
+			const providers: string[] = [];
+			for (const selector of restoreDiscoverySelectors(savedChainSuccessors())) {
+				const provider = parseModelString(selector)?.provider;
+				if (provider) providers.push(provider);
+			}
+			return modelRegistry.waitForSavedModelListings(primary, ...providers);
+		};
+
 		// Process provider registrations queued during extension loading.
 		// This must happen before the runner is created so that models registered by
 		// extensions are available for model selection on session resume / fallback.
@@ -5792,7 +5806,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// Syncing extension registrations advances the catalog generation. Do not discard
 			// a shared provider's in-flight post-commit listing before restore can observe it.
 			if (sharedRestore && model && savedModelCommitChanged()) {
-				await modelRegistry.waitForSavedModelListings(model.provider);
+				for (;;) {
+					const current = await waitForChainListings(model.provider);
+					if (current()) break;
+				}
 			}
 			const activeExtensionSources = extensionsResult.extensions.map(extension => extension.path);
 			modelRegistry.syncExtensionSources(activeExtensionSources);
@@ -7092,11 +7109,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			if (!selector) return undefined;
 			return { model: resolved.model, selector, activeIndex: resolved.activeIndex };
 		};
-		const savedChainSuccessors = (): readonly string[] => {
-			if (!modelFromSavedChain || defaultModelEntries.length === 0) return [];
-			const selectedIndex = restoredSavedSelector ? defaultModelEntries.indexOf(restoredSavedSelector) : -1;
-			return defaultModelEntries.slice(selectedIndex >= 0 ? selectedIndex + 1 : 0);
-		};
 		const findValidSavedSuccessor = async (
 			successors: readonly string[],
 			api: Api,
@@ -7154,8 +7166,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				await prepareSavedModelRebind([`${provider}/${id}`], true);
 				// Shared restores never reserve the catalog. Fence before even looking up a missing
 				// row, and retry the entire lookup if another listing starts during verification.
-				const primaryCurrent = sharedRestore ? await modelRegistry.waitForSavedModelListings(provider) : undefined;
-				if (primaryCurrent && commitSinceSelection()) continue;
+				const chainCurrent = sharedRestore ? await waitForChainListings(provider) : undefined;
+				if (chainCurrent && (!chainCurrent() || commitSinceSelection())) {
+					selectionInterrupted = true;
+					continue;
+				}
 				let rebound: Model | undefined;
 				let reboundSelector = restoredSavedSelector;
 				let selectedModelRemoved = false;
@@ -7242,7 +7257,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						}
 					}
 				}
-				if (primaryCurrent && !primaryCurrent()) {
+				if (chainCurrent && !chainCurrent()) {
 					selectionInterrupted = true;
 					continue;
 				}
@@ -7285,12 +7300,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						}
 						break;
 					}
-				} else if (primaryCurrent) {
+				} else if (chainCurrent) {
 					await modelRegistry.waitForSavedModelCommit();
-					if (!primaryCurrent()) {
-						selectionInterrupted = true;
-						continue;
-					}
+				}
+				// A skipped earlier candidate may have returned during prompt construction or verification.
+				if (chainCurrent && !chainCurrent()) {
+					selectionInterrupted = true;
+					continue;
 				}
 				if (commitSinceSelection()) continue;
 				initialToolNames = reboundToolNames;

@@ -3100,6 +3100,98 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				}
 			});
 
+		for (const state of ["current", "withdrawn", "returned during verification"] as const)
+			test(`shared restore fences a cross-provider successor: ${state}`, async () => {
+				const primary = "fixture-commit-a";
+				const successor = "fixture-commit-b";
+				const last = "fixture-commit-c";
+				const kept = "kept.commit.example.test";
+				await seedProviders({ [primary]: OLD, [successor]: OLD, [last]: kept });
+				const release = Promise.withResolvers<void>();
+				const entered = Promise.withResolvers<void>();
+				const waiting = Promise.withResolvers<void>();
+				let holding = false;
+				let listing: Promise<void> | undefined;
+				using _hook = hookFetch(async input => {
+					const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+					if (host === NEW && holding) {
+						entered.resolve();
+						await release.promise;
+						return Response.json({ data: [{ id: state === "withdrawn" ? "other-model" : commitModel }] });
+					}
+					return Response.json({ data: [{ id: commitModel }] });
+				});
+				for (const provider of [primary, successor, last])
+					await modelRegistry.refreshProvider(provider, "online", commitScope);
+				using reserve = vi.spyOn(modelRegistry, "reserveSavedModelRestore");
+				using refresh = vi.spyOn(modelRegistry, "refreshProvider");
+				const startListing = () => {
+					holding = true;
+					listing = modelRegistry.refreshProvider(successor, "online", commitScope);
+				};
+				const wait = modelRegistry.waitForSavedModelListings.bind(modelRegistry);
+				using _wait = vi.spyOn(modelRegistry, "waitForSavedModelListings").mockImplementation((...providers) => {
+					const settled = wait(...providers);
+					if (holding && providers.includes(successor)) waiting.resolve();
+					return settled;
+				});
+				const evidence = modelRegistry.hasCurrentModelEvidence.bind(modelRegistry);
+				let checks = 0;
+				using _evidence = vi
+					.spyOn(modelRegistry, "hasCurrentModelEvidence")
+					.mockImplementation(async (model, scope) => {
+						const verified = await evidence(model, scope);
+						if (state === "returned during verification" && model.provider === last && ++checks === 2)
+							startListing();
+						return verified;
+					});
+				const startup = createAgentSession({
+					...sharedRegistrySessionOptions(
+						commitSession(`${primary}/${commitModel}`, `${successor}/${commitModel}`, `${last}/${commitModel}`),
+					),
+					extensions: [
+						async () => {
+							await queueCommit({ [successor]: NEW, [last]: kept });
+							// Leave an apparently verified row behind while its replacement listing withdraws it.
+							if (state === "withdrawn") {
+								await modelRegistry.refreshProvider(successor, "online", commitScope);
+							}
+							if (state !== "returned during verification") startListing();
+						},
+					],
+				});
+				const timeout = Promise.withResolvers<never>();
+				const timer = setTimeout(() => timeout.reject(new Error("Timed out waiting for successor listing")), 3000);
+				try {
+					const first = await Promise.race([
+						Promise.all([entered.promise, waiting.promise]).then(() => "waiting"),
+						startup.then(() => "admitted"),
+						timeout.promise,
+					]);
+					expect(first).toBe("waiting");
+					if (state === "withdrawn") {
+						expect(modelRegistry.find(successor, commitModel, commitScope)?.baseUrl).toContain(NEW);
+					}
+					release.resolve();
+					const [{ session }] = await Promise.race([Promise.all([startup, listing]), timeout.promise]);
+					expect(session.model?.provider).toBe(state === "withdrawn" ? last : successor);
+					expect(session.model?.id).toBe(commitModel);
+					expect(session.model?.baseUrl).toContain(state === "withdrawn" ? kept : NEW);
+					expect(refresh).toHaveBeenCalledTimes(state === "withdrawn" ? 2 : 1);
+					expect(reserve).not.toHaveBeenCalled();
+				} finally {
+					release.resolve();
+					const cleanup = Promise.all([
+						listing,
+						startup.then(
+							({ session }) => session.dispose(),
+							() => undefined,
+						),
+					]);
+					await Promise.race([cleanup, timeout.promise]).finally(() => clearTimeout(timer));
+				}
+			});
+
 		for (const state of ["missing", "retained"] as const)
 			test(`shared restore fences a pending listing for a ${state} primary`, async () => {
 				const provider = "fixture-commit";
@@ -3118,8 +3210,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					listing = modelRegistry.refreshProvider(provider, "online", commitScope);
 				};
 				const wait = modelRegistry.waitForSavedModelListings.bind(modelRegistry);
-				using _wait = vi.spyOn(modelRegistry, "waitForSavedModelListings").mockImplementation((first, next) => {
-					const settled = wait(first, next);
+				using _wait = vi.spyOn(modelRegistry, "waitForSavedModelListings").mockImplementation((...providers) => {
+					const settled = wait(...providers);
 					if (listing) waiting.resolve();
 					return settled;
 				});
@@ -3411,8 +3503,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						return removed;
 					});
 				const wait = modelRegistry.waitForSavedModelListings.bind(modelRegistry);
-				using _wait = vi.spyOn(modelRegistry, "waitForSavedModelListings").mockImplementation((first, next) => {
-					const settled = wait(first, next);
+				using _wait = vi.spyOn(modelRegistry, "waitForSavedModelListings").mockImplementation((...providers) => {
+					const settled = wait(...providers);
 					if (refreshes.length) waiting.resolve();
 					return settled;
 				});
