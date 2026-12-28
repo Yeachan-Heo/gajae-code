@@ -1738,6 +1738,8 @@ export class TUI extends Container {
 		}
 		this.#imeCursorActive = !this.#showHardwareCursor && this.#useImeBlockCursor;
 		this.#unsubscribeTabWidthChange = onDefaultTabWidthChange(() => {
+			// Components may already have expanded tabs into their cached rows.
+			this.invalidate();
 			this.#lineTruncationCache.clear();
 			this.#lineNormalizationCache.clear();
 			this.#lineEmitWidthCache.clear();

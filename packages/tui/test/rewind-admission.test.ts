@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { Container, CURSOR_MARKER, isUnderTerminalMultiplexer, ProcessTerminal, TUI } from "@gajae-code/tui";
+import { Container, CURSOR_MARKER, isUnderTerminalMultiplexer, ProcessTerminal, Text, TUI } from "@gajae-code/tui";
 import { getDefaultTabWidth, setDefaultTabWidth } from "@gajae-code/utils";
 import { VirtualTerminal, visible } from "./virtual-terminal";
 
@@ -365,10 +365,14 @@ describe("anchored conversation during normal CLI interaction", () => {
 				],
 				invalidate() {},
 			};
-			chat.addChild({
-				render: width => text.flatMap(line => Bun.wrapAnsi(line, width, { hard: true }).split("\n")),
-				invalidate() {},
-			});
+			if (shape === "tab reset") {
+				chat.addChild(new Text(text.map(line => `${line}\tvalue`).join("\n"), 0, 0));
+			} else {
+				chat.addChild({
+					render: width => text.flatMap(line => Bun.wrapAnsi(line, width, { hard: true }).split("\n")),
+					invalidate() {},
+				});
+			}
 			tui.addChild(chat);
 			tui.addChild(footer);
 			tui.setViewportAnchorComponent(chat);
@@ -387,11 +391,20 @@ describe("anchored conversation during normal CLI interaction", () => {
 				if (shape === "tab reset") {
 					term.resize(40, 10);
 					await term.waitForRender();
-					setDefaultTabWidth(originalTabWidth === 8 ? 4 : 8);
+					const expectedRows = (tabWidth: number) => [
+						...text.map(line => `${line}${" ".repeat(tabWidth)}value`),
+						"editor",
+						"border",
+					];
+					expect(visible(term)).toEqual(expectedRows(originalTabWidth).slice(-10));
+					const nextTabWidth = originalTabWidth === 8 ? 4 : 8;
+					setDefaultTabWidth(nextTabWidth);
 					await term.waitForRender();
+					const expected = expectedRows(nextTabWidth);
+					expect(visible(term)).toEqual(expected.slice(-10));
 					term.resize(40, 12);
 					await term.waitForRender();
-					expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual([...text, "editor", "border"]);
+					expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual(expected);
 					return;
 				}
 				const expected = ["prior-shell", ...text, "editor", "border"];
