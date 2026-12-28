@@ -1,14 +1,18 @@
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
+import type { AgentToolContext } from "@gajae-code/agent-core";
+import { Settings } from "../src/config/settings";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "../src/session/client-bridge";
+import { SessionManager } from "../src/session/session-manager";
 import { truncateHeadBytes, truncateTailBytes } from "../src/session/streaming-output";
 import type { ToolSession } from "../src/tools";
 import { BashTool } from "../src/tools/bash";
+import { wrapToolWithMetaNotice } from "../src/tools/output-meta";
 import { stubBashExecutorSettings } from "./helpers/tool-session-settings";
 
 interface SessionOptions {
 	tailKiB?: number;
 	headKiB?: number;
-	saveArtifact?: (content: string, type: string) => Promise<string>;
+	saveArtifact?: (content: string, type: string) => Promise<string | undefined>;
 }
 
 function makeSession(bridge: ClientBridge, options: SessionOptions = {}): ToolSession {
@@ -285,6 +289,71 @@ describe("BashTool ACP terminal routing", () => {
 		expect(text).not.toContain("artifact://");
 		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
 	});
+
+	it("does not retry an unsettled ACP original save through the result wrapper", async () => {
+		const tailSentinel = "ACP-WRAPPED-TAIL";
+		const line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+		const lineCount = Math.floor((40 * 1024 - tailSentinel.length - 1) / line.length);
+		const remainder = 40 * 1024 - tailSentinel.length - 1 - lineCount * line.length;
+		const output = `${line.repeat(lineCount)}${"x".repeat(remainder)}${tailSentinel}\n`;
+		expect(Buffer.byteLength(output)).toBe(40 * 1024);
+
+		const manager = SessionManager.inMemory();
+		const pendingSave = Promise.withResolvers<string | undefined>();
+		let saveCalls = 0;
+		const saveArtifact = spyOn(manager, "saveArtifact").mockImplementation(async () => {
+			saveCalls += 1;
+			if (saveCalls > 1) return "false-second-save-artifact";
+			return await pendingSave.promise;
+		});
+		const handle: ClientBridgeTerminalHandle = {
+			terminalId: "term-unsettled-original-save",
+			waitForExit: async () => ({ exitCode: 0, signal: null }),
+			currentOutput: async () => ({ output, truncated: false }),
+			kill: async () => {},
+			release: async () => {},
+		};
+		const bridge: ClientBridge = {
+			capabilities: { terminal: true },
+			createTerminal: async () => handle,
+		};
+		const session = makeSession(bridge, {
+			tailKiB: 20,
+			saveArtifact: (content, type) => manager.saveArtifact(content, type),
+		});
+		const tool = wrapToolWithMetaNotice(new BashTool(session));
+		const settings = Settings.isolated({
+			"tools.bashOutputTailBytes": 20,
+			"tools.bashOutputHeadBytes": 0,
+			"tools.maxInlineResultBytes": 12,
+		});
+
+		const result = await tool
+			.execute("call-unsettled-original-save", { command: "wide-output" }, undefined, undefined, {
+				settings,
+				sessionManager: manager,
+			} as unknown as AgentToolContext)
+			.finally(async () => {
+				pendingSave.resolve(undefined);
+				await manager.close();
+			});
+		const text = result.content.find(block => block.type === "text")?.text ?? "";
+
+		expect(saveCalls).toBe(1);
+		expect(saveArtifact.mock.calls).toEqual([[output, "bash-original"]]);
+		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+		expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(
+			"failed: artifact save timed out after 1000ms",
+		);
+		expect(result.details?.meta?.truncation?.outputBytes).toBeLessThanOrEqual(12 * 1024);
+		expect(text).toContain(tailSentinel);
+		expect(text).toContain("Bash output artifact save failed: artifact save timed out after 1000ms");
+		expect(text.match(/Bash output artifact save failed/gu)).toHaveLength(1);
+		expect(text).not.toContain("artifact://");
+		expect(text).not.toContain("false-second-save-artifact");
+		expect(JSON.stringify(result)).not.toContain("artifact://");
+		expect(JSON.stringify(result)).not.toContain("false-second-save-artifact");
+	}, 10_000);
 
 	it("does not label already-truncated client output as a full artifact", async () => {
 		const stubText = `REMOTE-PARTIAL\n${"middle\n".repeat(400)}TAIL\n`;

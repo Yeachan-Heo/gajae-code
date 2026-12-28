@@ -49,6 +49,7 @@ export async function awaitBoundedArtifactOperation<T>(
 ): Promise<BoundedArtifactOperation<T>> {
 	if (pendingArtifactOperations >= MAX_PENDING_ARTIFACT_OPERATIONS) return { status: "busy" };
 	pendingArtifactOperations += 1;
+	const deadline = performance.now() + DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
 	const settled: Promise<BoundedArtifactOperation<T>> = Promise.resolve()
 		.then(factory)
 		.then(
@@ -61,7 +62,9 @@ export async function awaitBoundedArtifactOperation<T>(
 	const timeout = Promise.withResolvers<BoundedArtifactOperation<T>>();
 	const timer = setTimeout(() => timeout.resolve({ status: "timed-out" }), DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS);
 	try {
-		return await Promise.race([settled, timeout.promise]);
+		const result = await Promise.race([settled, timeout.promise]);
+		// A publisher can settle in a microtask before an overdue timer gets its turn.
+		return performance.now() >= deadline ? { status: "timed-out" } : result;
 	} finally {
 		clearTimeout(timer);
 	}

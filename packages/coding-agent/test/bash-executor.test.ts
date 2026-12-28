@@ -9,6 +9,7 @@ import { PassThrough } from "node:stream";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
 import { getRuntimeResourceCounts } from "@gajae-code/coding-agent/debug/runtime-gauges";
 import {
+	type BashExecutorOptions,
 	type BashResult,
 	buildMinimizerOptions,
 	disposeAllShellSessions,
@@ -226,6 +227,134 @@ describe("executeBash", () => {
 			complete: false,
 			omittedBytes: 7,
 		});
+	});
+
+	it("invokes a minimized save callback with the executor options as its receiver", async () => {
+		const originalText = "original capture\n";
+		const minimizedText = "minimized output\n";
+		setShellFactoryForTests(() => ({
+			run: async () => ({
+				exitCode: 7,
+				cancelled: false,
+				timedOut: false,
+				minimized: {
+					filter: "probe",
+					text: minimizedText,
+					originalText,
+					inputBytes: Buffer.byteLength(originalText),
+					outputBytes: Buffer.byteLength(minimizedText),
+				},
+			}),
+			abort: async () => undefined,
+			close: async () => undefined,
+		}));
+
+		let observedThis: unknown;
+		let observedOriginal: string | undefined;
+		let observedInfo: unknown;
+		const options: BashExecutorOptions = {
+			cwd: tempDir,
+			timeout: 5_000,
+			oneShot: true,
+			disableShellSnapshot: true,
+			onMinimizedSave(original, info) {
+				observedThis = this;
+				observedOriginal = original;
+				observedInfo = info;
+				return Promise.resolve({ status: "saved", artifactId: "minimized-receiver", complete: true } as const);
+			},
+		};
+
+		const result = await executeBash("unused", options);
+
+		expect(observedThis).toBe(options);
+		expect(observedOriginal).toBe(originalText);
+		expect(observedInfo).toEqual({
+			filter: "probe",
+			inputBytes: Buffer.byteLength(originalText),
+			outputBytes: Buffer.byteLength(minimizedText),
+		});
+		expect(result.exitCode).toBe(7);
+		expect(result.cancelled).toBe(false);
+		expect(result.artifactFailureDiagnostic).toBeUndefined();
+		expect(result.output).toContain(minimizedText);
+		expect(result.output).toContain("[raw output: artifact://minimized-receiver]");
+	});
+
+	it("preserves the original exit and bounded diagnostic when minimized save rejects with a null-prototype object", async () => {
+		setShellFactoryForTests(() => ({
+			run: async () => ({
+				exitCode: 7,
+				cancelled: false,
+				timedOut: false,
+				minimized: {
+					filter: "probe",
+					text: "minimized\n",
+					originalText: "original\n",
+					inputBytes: 9,
+					outputBytes: 10,
+				},
+			}),
+			abort: async () => undefined,
+			close: async () => undefined,
+		}));
+
+		const result = await executeBash("unused", {
+			cwd: tempDir,
+			timeout: 5_000,
+			oneShot: true,
+			disableShellSnapshot: true,
+			onMinimizedSave: async () => {
+				throw Object.create(null);
+			},
+		});
+
+		expect(result.exitCode).toBe(7);
+		expect(result.cancelled).toBe(false);
+		expect(result.artifactFailureDiagnostic).toBe("failed: artifact save rejected");
+		expect(result.output).toContain("minimized\n");
+		expect(result.output).toContain("Bash output artifact save failed: artifact save rejected");
+		expect(result.output).not.toContain("artifact://");
+	});
+
+	it("does not leak a long sensitive rejection message while preserving exit and failure diagnostic", async () => {
+		const sensitive = `sk-live-${`secret-value-`.repeat(48)}PRIVATE`;
+		setShellFactoryForTests(() => ({
+			run: async () => ({
+				exitCode: 9,
+				cancelled: false,
+				timedOut: false,
+				minimized: {
+					filter: "probe",
+					text: "minimized\n",
+					originalText: "original\n",
+					inputBytes: 9,
+					outputBytes: 10,
+				},
+			}),
+			abort: async () => undefined,
+			close: async () => undefined,
+		}));
+
+		const result = await executeBash("unused", {
+			cwd: tempDir,
+			timeout: 5_000,
+			oneShot: true,
+			disableShellSnapshot: true,
+			onMinimizedSave: async () => {
+				throw new Error(sensitive);
+			},
+		});
+
+		expect(result.exitCode).toBe(9);
+		expect(result.cancelled).toBe(false);
+		expect(result.artifactFailureDiagnostic).toBe("failed: artifact save rejected");
+		expect(Buffer.byteLength(result.artifactFailureDiagnostic ?? "")).toBeLessThanOrEqual(256);
+		expect(result.output).toContain("minimized\n");
+		expect(result.output).toContain("Bash output artifact save failed: artifact save rejected");
+		expect(result.output).not.toContain("sk-live-");
+		expect(JSON.stringify(result)).not.toContain("sk-live-");
+		expect(result.output).not.toContain("artifact://");
 	});
 
 	it("returns non-zero exit codes without cancellation", async () => {

@@ -281,11 +281,12 @@ function normalizeExplicitSavedArtifact(
 		: { status: "failed", diagnostic: "artifact save reported incomplete output without omitted bytes" };
 }
 
-const ARTIFACT_SAVE_DIAGNOSTIC_MAX_BYTES = 256;
+const ARTIFACT_SAVE_REJECTED_DIAGNOSTIC = "artifact save rejected";
 
-function boundArtifactSaveDiagnostic(error: unknown): string {
-	const message = (error instanceof Error ? error.message : String(error)).replace(/\s+/gu, " ").trim();
-	return truncateHeadBytes(message || "unknown storage error", ARTIFACT_SAVE_DIAGNOSTIC_MAX_BYTES).text;
+function failedArtifactSaveDiagnostic(diagnostic: string): string {
+	return diagnostic.startsWith("failed:") || diagnostic.startsWith("unavailable:")
+		? diagnostic
+		: `failed: ${diagnostic}`;
 }
 
 function normalizeMinimizedSaveResult(value: BashMinimizedSaveReturn, originalText: string): BashArtifactSaveResult {
@@ -881,10 +882,10 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		if (minimized && minimized.text !== minimized.originalText) {
 			sink.replace(minimized.text);
 			const saveMinimized = options?.onMinimizedSave;
-			if (saveMinimized) {
+			if (saveMinimized && options) {
 				const timeoutMs = DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
 				const outcome = await awaitBoundedArtifactOperation(() =>
-					saveMinimized(minimized.originalText, {
+					saveMinimized.call(options, minimized.originalText, {
 						filter: minimized.filter,
 						inputBytes: minimized.inputBytes,
 						outputBytes: minimized.outputBytes,
@@ -901,7 +902,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 						diagnostic: "artifact save skipped: pending artifact operation limit reached",
 					};
 				} else if (outcome.status === "failed") {
-					minimizedSaveResult = { status: "failed", diagnostic: boundArtifactSaveDiagnostic(outcome.error) };
+					minimizedSaveResult = { status: "failed", diagnostic: ARTIFACT_SAVE_REJECTED_DIAGNOSTIC };
 				} else {
 					minimizedSaveResult = normalizeMinimizedSaveResult(outcome.value, minimized.originalText);
 				}
@@ -932,11 +933,16 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		// Normal completion
 		const summary = await sink.dump();
 		const saveNotice = minimizedSaveResult ? minimizedSaveNotice(minimizedSaveResult, summary) : undefined;
+		const artifactFailureDiagnostic =
+			minimizedSaveResult?.status === "failed"
+				? (summary.artifactFailureDiagnostic ?? failedArtifactSaveDiagnostic(minimizedSaveResult.diagnostic))
+				: summary.artifactFailureDiagnostic;
 		return {
 			exitCode: winner.result.exitCode,
 			...(winner.result.signal ? { signal: winner.result.signal } : {}),
 			cancelled: false,
 			...summary,
+			...(artifactFailureDiagnostic !== undefined ? { artifactFailureDiagnostic } : {}),
 			...(saveNotice ? { output: appendModelNotice(summary.output, saveNotice) } : {}),
 		};
 	} catch (err) {

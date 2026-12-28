@@ -717,6 +717,26 @@ describe("OutputSink", () => {
 		expect(summary.artifactFailureDiagnostic).toBe("failed: managed store offline");
 	});
 
+	test("does not adopt an overdue publication even if its microtask beats the timer", async () => {
+		const clock = vi.spyOn(performance, "now");
+		try {
+			clock.mockReturnValue(100);
+			const sink = new OutputSink({
+				spillThreshold: 4,
+				artifactPublisher: async () => {
+					clock.mockReturnValue(1101);
+					return { status: "published", artifactId: "late" };
+				},
+			});
+			sink.push("HEAD-TAIL");
+			const output = await sink.dump();
+			expect(output.artifactId).toBeUndefined();
+			expect(output.artifactFailureDiagnostic).toContain("timed out");
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
 	test("slow terminal publisher rejection is bounded and repeated dump publishes nothing", async () => {
 		const deferred = Promise.withResolvers<{ status: "published"; artifactId: string }>();
 		let publishes = 0;

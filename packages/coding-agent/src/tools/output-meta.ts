@@ -60,6 +60,8 @@ export interface TruncationMeta {
 	artifactTruncatedBytes?: number;
 	/** Bounded diagnostic when artifact writer creation, write, or finalization failed. */
 	artifactFailureDiagnostic?: string;
+	/** Failure notice is already rendered in the tool body; omit duplicate notice text. */
+	artifactFailureNoticeOwner?: "body";
 	/** Next offset for pagination (head truncation only) */
 	nextOffset?: number;
 }
@@ -141,6 +143,7 @@ export interface TruncationSummaryOptions {
 	startLine?: number;
 	totalFileLines?: number;
 	noticeOwner?: "body";
+	artifactFailureNoticeOwner?: "body";
 }
 
 export interface TruncationTextOptions {
@@ -364,8 +367,12 @@ export class OutputMetaBuilder {
 			artifactTruncatedBytes !== undefined;
 		if (!summary.truncated && !hasArtifactEvidence) return this;
 
-		const { direction, startLine = 1, totalFileLines, noticeOwner } = options;
+		const { direction, startLine = 1, totalFileLines, noticeOwner, artifactFailureNoticeOwner } = options;
 		const totalLines = totalFileLines ?? summary.totalLines;
+		const failureOwner =
+			artifactFailureNoticeOwner !== undefined && summary.artifactFailureDiagnostic !== undefined
+				? { artifactFailureNoticeOwner }
+				: {};
 		const bodyHasArtifact =
 			summary.artifactId !== undefined && summary.output.includes(`artifact://${summary.artifactId}`);
 		const bodyOwnsArtifact =
@@ -397,6 +404,7 @@ export class OutputMetaBuilder {
 				artifactId: summary.artifactId,
 				artifactTruncatedBytes,
 				artifactFailureDiagnostic,
+				...failureOwner,
 			};
 			return this;
 		}
@@ -431,6 +439,7 @@ export class OutputMetaBuilder {
 			artifactId: summary.artifactId,
 			artifactTruncatedBytes,
 			artifactFailureDiagnostic,
+			...failureOwner,
 			nextOffset: direction === "head" ? shownEnd + 1 : undefined,
 		};
 
@@ -593,21 +602,14 @@ function formatTruncationArtifactNotice(truncation: TruncationMeta): string {
 	const reference = truncation.artifactId
 		? formatArtifactReference(truncation.artifactId, truncation.artifactTruncatedBytes)
 		: undefined;
-	if (truncation.artifactFailureDiagnostic) {
+	if (truncation.artifactFailureDiagnostic && truncation.artifactFailureNoticeOwner !== "body") {
 		const failure = `Artifact storage failed: ${truncation.artifactFailureDiagnostic}`;
 		if (reference) return `${reference}; ${failure}`;
 		return failure;
 	}
 	if (reference) return reference;
+	if (truncation.artifactFailureNoticeOwner === "body" || !truncation.artifactTruncatedBytes) return "";
 	return `Artifact storage omitted at least ${formatBytes(truncation.artifactTruncatedBytes ?? 0)}; no artifact reference is available`;
-}
-
-function hasArtifactNotice(truncation: TruncationMeta): boolean {
-	return (
-		truncation.artifactId != null ||
-		(truncation.artifactTruncatedBytes ?? 0) > 0 ||
-		truncation.artifactFailureDiagnostic != null
-	);
 }
 
 function formatTruncationRangeTotal(truncation: TruncationMeta): string {
@@ -623,8 +625,9 @@ export function formatTruncationMetaNotice(truncation: TruncationMeta): string {
 		if (truncation.partialLine.sourceBytes > truncation.partialLine.bytes) {
 			notice += ` (line is ${formatBytes(truncation.partialLine.sourceBytes)})`;
 		}
-		if (hasArtifactNotice(truncation)) {
-			notice += `. ${formatTruncationArtifactNotice(truncation)}`;
+		const partialArtifactNotice = formatTruncationArtifactNotice(truncation);
+		if (partialArtifactNotice) {
+			notice += `. ${partialArtifactNotice}`;
 		}
 		return notice;
 	}
@@ -649,8 +652,9 @@ export function formatTruncationMetaNotice(truncation: TruncationMeta): string {
 		if (truncation.nextOffset != null) {
 			notice += `. Use :${truncation.nextOffset} to continue`;
 		}
-		if (hasArtifactNotice(truncation)) {
-			notice += `. ${formatTruncationArtifactNotice(truncation)}`;
+		const middleArtifactNotice = formatTruncationArtifactNotice(truncation);
+		if (middleArtifactNotice) {
+			notice += `. ${middleArtifactNotice}`;
 		}
 		return notice;
 	}
@@ -671,8 +675,9 @@ export function formatTruncationMetaNotice(truncation: TruncationMeta): string {
 		notice += `. Use :${truncation.nextOffset} to continue`;
 	}
 
-	if (hasArtifactNotice(truncation)) {
-		notice += `. ${formatTruncationArtifactNotice(truncation)}`;
+	const artifactNotice = formatTruncationArtifactNotice(truncation);
+	if (artifactNotice) {
+		notice += `. ${artifactNotice}`;
 	}
 
 	return notice;
@@ -1041,7 +1046,7 @@ async function spillLargeResultToArtifact(
 	const effectiveThreshold = toolName === "read" ? readThreshold : threshold;
 	if (effectiveThreshold <= 0) return result;
 
-	// Skip if tool already saved an artifact
+	// Skip if tool already saved an artifact or already reported a terminal save failure.
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	if (existingMeta?.truncation?.artifactId || existingMeta?.truncation?.artifactFailureDiagnostic) return result;
 
@@ -1374,6 +1379,10 @@ function inlineExcerpt(
 
 	const nextOffsetProp =
 		isToolOwnedWindow && priorTruncation?.nextOffset !== undefined ? { nextOffset: priorTruncation.nextOffset } : {};
+	const artifactFailureNoticeOwnerProp =
+		priorTruncation?.artifactFailureNoticeOwner !== undefined
+			? { artifactFailureNoticeOwner: priorTruncation.artifactFailureNoticeOwner }
+			: {};
 
 	const truncationMeta: TruncationMeta =
 		truncated.truncatedBy === "middle"
@@ -1391,6 +1400,7 @@ function inlineExcerpt(
 					elidedBytes,
 					artifactId,
 					...nextOffsetProp,
+					...artifactFailureNoticeOwnerProp,
 				}
 			: {
 					direction: "tail",
@@ -1403,9 +1413,15 @@ function inlineExcerpt(
 					shownRange: { start: realTotalLines - outputLines + 1, end: realTotalLines },
 					artifactId,
 					...nextOffsetProp,
+					...artifactFailureNoticeOwnerProp,
 				};
 
-	if (!artifactId) truncationMeta.artifactFailureDiagnostic = "no artifact reference is available";
+	const priorArtifactFailureDiagnostic = priorTruncation?.artifactFailureDiagnostic;
+	const artifactFailureDiagnostic =
+		artifactId === undefined
+			? (priorArtifactFailureDiagnostic ?? "no artifact reference is available")
+			: priorArtifactFailureDiagnostic;
+	if (artifactFailureDiagnostic !== undefined) truncationMeta.artifactFailureDiagnostic = artifactFailureDiagnostic;
 	const newMeta: OutputMeta = { ...(existingMeta ?? {}), truncation: truncationMeta };
 	const newDetails = { ...(result.details ?? {}), meta: newMeta };
 	return { ...result, content: newContent, details: newDetails };
