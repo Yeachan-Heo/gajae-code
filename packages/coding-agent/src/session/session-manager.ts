@@ -4904,6 +4904,17 @@ interface PlainTranscriptBaseline {
 	readonly sha256?: string;
 }
 
+function clonePlainTranscriptBaseline(
+	baseline: PlainTranscriptBaseline | undefined,
+): PlainTranscriptBaseline | undefined {
+	if (!baseline) return undefined;
+	return {
+		sessionFile: baseline.sessionFile,
+		stat: { ...baseline.stat },
+		...(baseline.sha256 !== undefined ? { sha256: baseline.sha256 } : {}),
+	};
+}
+
 interface PlainTranscriptLoadIdentity {
 	readonly dev: bigint;
 	readonly ino: bigint;
@@ -8805,6 +8816,7 @@ interface SessionManagerStateSnapshot {
 	plainDiskFullRepairExpected:
 		| { readonly sessionFile: string; readonly stat: SessionStorageStat | undefined; readonly sha256?: string }
 		| undefined;
+	plainKnownTranscriptStat: PlainTranscriptBaseline | undefined;
 	fileEntries: readonly FileEntry[];
 	materializedFileEntries: readonly FileEntry[];
 	adoptedArtifactManager: ArtifactManager | null;
@@ -10142,6 +10154,7 @@ export class SessionManager {
 						: {}),
 				}
 			: undefined;
+		snapshot.plainKnownTranscriptStat = clonePlainTranscriptBaseline(snapshot.plainKnownTranscriptStat);
 		const explicitPersistIdentity =
 			this.destination.kind === "explicit" &&
 			this.#storage instanceof FileSessionStorage &&
@@ -10172,6 +10185,7 @@ export class SessionManager {
 				managedPersistExpectedIdentity: snapshot.managedPersistExpectedIdentity
 					? Object.freeze({ ...snapshot.managedPersistExpectedIdentity })
 					: undefined,
+				plainKnownTranscriptStat: clonePlainTranscriptBaseline(snapshot.plainKnownTranscriptStat),
 				explicitPersistIdentity: explicitPersistIdentity
 					? Object.freeze({ ...explicitPersistIdentity })
 					: undefined,
@@ -10247,6 +10261,7 @@ export class SessionManager {
 			snapshot.needsFullRewriteOnNextPersist !== issued.needsFullRewriteOnNextPersist ||
 			snapshot.plainDiskFullRepairPending !== issued.plainDiskFullRepairPending ||
 			!util.isDeepStrictEqual(snapshot.plainDiskFullRepairExpected, issued.plainDiskFullRepairExpected) ||
+			!util.isDeepStrictEqual(snapshot.plainKnownTranscriptStat, issued.plainKnownTranscriptStat) ||
 			!util.isDeepStrictEqual(snapshot.managedPersistExpectedIdentity, issued.managedPersistExpectedIdentity) ||
 			!util.isDeepStrictEqual(snapshot.fileEntries, issued.fileEntries) ||
 			!util.isDeepStrictEqual(snapshot.materializedFileEntries, issued.materializedFileEntries)
@@ -10300,6 +10315,7 @@ export class SessionManager {
 				migrationOnly: this.#needsFullRewriteOnNextPersist === "migration",
 				plainDiskFullRepairPending: this.#plainDiskFullRepairPending,
 				plainDiskFullRepairExpected: this.#diskFullRepairExpected,
+				plainKnownTranscriptStat: this.#plainKnownTranscriptStat,
 				managedPersistExpectedIdentity: this.#managedPersistExpectedIdentity,
 				fileEntries: [],
 				materializedFileEntries: [],
@@ -10441,6 +10457,7 @@ export class SessionManager {
 							: {}),
 					}
 				: undefined;
+			this.#plainKnownTranscriptStat = clonePlainTranscriptBaseline(issued.plainKnownTranscriptStat);
 			this.#sessionMemoryMode = candidate.#sessionMemoryMode;
 			this.#sessionMemoryAutoDisabledReason = candidate.#sessionMemoryAutoDisabledReason;
 			this.#titleHistoryPolicyTrusted = issued.titleHistoryPolicyTrusted;
@@ -10511,6 +10528,7 @@ export class SessionManager {
 			migrationOnly: this.#needsFullRewriteOnNextPersist === "migration",
 			plainDiskFullRepairPending: this.#plainDiskFullRepairPending,
 			plainDiskFullRepairExpected: this.#diskFullRepairExpected,
+			plainKnownTranscriptStat: this.#plainKnownTranscriptStat,
 			managedPersistExpectedIdentity: this.#managedPersistExpectedIdentity,
 			fileEntries: this.#fileEntries.map(entry => (entry.type === "session" ? { ...entry } : entry)),
 			// Rollback snapshots must own resident data before another session reset disposes
@@ -10592,6 +10610,7 @@ export class SessionManager {
 							: {}),
 					}
 				: undefined;
+			this.#plainKnownTranscriptStat = clonePlainTranscriptBaseline(issued.plainKnownTranscriptStat);
 			this.#managedPersistExpectedIdentity = restoredIdentity;
 			this.#artifactManager = null;
 			this.#artifactManagerSessionFile = null;
@@ -20173,6 +20192,7 @@ export class SessionManager {
 				}
 			} else if (stage.explicitAppendExpectation) {
 				let attempted = false;
+				let publishedSha256: string | undefined;
 				try {
 					this.#ownershipClaims.checkWrite("default model promotion");
 					const storage = this.#storage;
@@ -20200,8 +20220,34 @@ export class SessionManager {
 						writer.fsyncSync();
 						if (!publishedStat || !sameDescriptor(publishedStat, storage.statSync(this.#sessionFile)))
 							throw new Error("bounded_default_selection_source_changed");
+						if (process.platform === "win32") {
+							try {
+								publishedSha256 = this.#hashPlainTranscriptForRepair(this.#sessionFile, publishedStat);
+							} catch {
+								// Keep the pre-close stat; a changed transcript is refused on the next check.
+							}
+						}
 					} finally {
 						writer.closeSync();
+					}
+					if (process.platform === "win32" && publishedStat) {
+						try {
+							const closed = storage.statSync(this.#sessionFile);
+							// Windows can finalize timestamps on close. Keep the published identity,
+							// size and pre-close hash even when those timestamps advance.
+							if (
+								!sameDescriptor(publishedStat, closed) &&
+								closed.dev === publishedStat.dev &&
+								closed.ino === publishedStat.ino &&
+								closed.nlink === 1n &&
+								closed.size === publishedStat.size &&
+								publishedSha256 !== undefined &&
+								this.#hashPlainTranscriptForRepair(this.#sessionFile, closed) === publishedSha256
+							)
+								publishedStat = closed;
+						} catch {
+							// Keep the pre-close stat when the closed transcript cannot be verified.
+						}
 					}
 				} catch (error) {
 					transition.dispose();
@@ -29610,6 +29656,10 @@ export class SessionManager {
 		if (!promotionPath) throw new Error("Recovery transcript promotion path is unavailable.");
 		const promotedSource = inspectResumeSessionFile(context.identity.canonicalPath, this.#storage);
 		if ("kind" in promotedSource) throw new Error("Recovery transcript became unavailable before publication.");
+		const promotedPlainSha256 =
+			this.destination.kind === "managed"
+				? undefined
+				: crypto.createHash("sha256").update(promotedSource.content).digest("hex");
 		const transition = this.#prepareResidentTextStoreTransition(
 			{
 				target: { sessionId: this.#sessionId, sessionFile: promotionPath },
@@ -29650,6 +29700,8 @@ export class SessionManager {
 		this.#recoveryPromotionTranscriptPath = undefined;
 		this.#commitResidentTextStoreTransition(transition);
 		this.#adoptManagedPersistIdentity(promotionPath);
+		if (promotedPlainSha256 !== undefined)
+			this.#plainKnownTranscriptStat = this.#plainPublicationBaseline(promotionPath, promotedPlainSha256);
 		writeTerminalBreadcrumb(this.cwd, promotionPath);
 		this.#recoveryHydrationContext = undefined;
 	}
