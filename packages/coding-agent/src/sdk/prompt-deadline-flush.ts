@@ -112,10 +112,10 @@ function autosaveExclusions(worktreeRoot: string, cwd: string, agentDir: string 
 	return paths;
 }
 
-// Git rejects pathspecs below a link, but will stage an in-tree target under
-// its physical name. Resolve existing prefixes even before a session creates
-// its first state file. Keep both names for the independent index guard.
-async function physicalExclusions(root: string, excluded: readonly string[]): Promise<string[]> {
+// Git rejects pathspecs below a link. An in-tree SDK alias is ambiguous:
+// following it could hide project edits, while ignoring it could commit live
+// state. Refuse the entire autosave with a warning rather than a partial WIP.
+async function stagingExclusions(root: string, excluded: readonly string[]): Promise<string[]> {
 	const realRoot = await fsp.realpath(root);
 	const paths = new Set<string>();
 	directory: for (const dir of excluded) {
@@ -140,7 +140,12 @@ async function physicalExclusions(root: string, excluded: readonly string[]): Pr
 		const relative = path.relative(realRoot, physical);
 		if (!relative) throw new Error("Cannot isolate runtime state at the worktree root");
 		if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
-		paths.add(`${relative.split(path.sep).join("/")}/`);
+		if (`${relative.split(path.sep).join("/")}/` !== dir) {
+			throw new Error(
+				"SDK runtime link points inside the worktree; cannot separate session state from project edits",
+			);
+		}
+		paths.add(dir);
 	}
 	return [...paths];
 }
@@ -316,8 +321,8 @@ export async function flushWorktreeOnPromptDeadline(
 			return undefined;
 		}
 		const excluded = autosaveExclusions(worktreeRoot, cwd, agentDir);
-		const physical = await physicalExclusions(worktreeRoot, excluded);
-		const paths = [":(top)**", ...physical.map(dir => `:(top,exclude,literal)${dir}`)];
+		const staging = await stagingExclusions(worktreeRoot, excluded);
+		const paths = [":(top)**", ...staging.map(dir => `:(top,exclude,literal)${dir}`)];
 		const statusText = await git.status(worktreeRoot, { pathspecs: paths, porcelainV1: true, signal: bound });
 		const summary = git.status.parse(statusText);
 		if (summary.staged + summary.unstaged + summary.untracked === 0) return undefined;
@@ -347,7 +352,8 @@ export async function flushWorktreeOnPromptDeadline(
 			await git.diff.has(worktreeRoot, {
 				cached: true,
 				includeSubmoduleChanges: true,
-				files: [...new Set([...excluded, ...physical])].map(dir => `:(top,literal)${dir}`),
+				includeIntentToAdd: true,
+				files: excluded.map(dir => `:(top,literal)${dir}`),
 				signal: bound,
 			})
 		) {

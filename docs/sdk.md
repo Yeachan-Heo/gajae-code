@@ -842,8 +842,10 @@ still terminalizes. The WIP commit excludes the active agent directory's `sdk/` 
 session's runtime files under `.gjc/state/sdk/`, `.gjc/state/chat/sdk/` and
 `.gjc/state/.sdk-reconciliation/` relative to its working directory. This covers the
 bus's default local state, not reconciliation files beside a custom transcript elsewhere.
-If excluded paths contain staged changes or unresolved conflicts, the autosave stops
-without moving HEAD or replacing the index.
+If an SDK state link points back into the worktree, the autosave warns and stops rather
+than risk omitting project edits or committing session state. Staged changes, intent-to-add
+entries and unresolved conflicts in excluded paths also stop the autosave without moving
+HEAD or replacing the index.
 
 ### GJC-private SDK image staging
 

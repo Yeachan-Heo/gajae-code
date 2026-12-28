@@ -1043,11 +1043,15 @@ export const diff = Object.assign(
 		/** Check whether a diff exists (uses `--quiet` for efficiency). */
 		async has(
 			cwd: string,
-			options: Pick<DiffOptions, "cached" | "files" | "signal"> & { includeSubmoduleChanges?: boolean } = {},
+			options: Pick<DiffOptions, "cached" | "files" | "signal"> & {
+				includeSubmoduleChanges?: boolean;
+				includeIntentToAdd?: boolean;
+			} = {},
 		): Promise<boolean> {
 			const args = ["diff"];
 			if (options.cached) args.push("--cached");
 			if (options.includeSubmoduleChanges) args.push("--ignore-submodules=none");
+			if (options.includeIntentToAdd) args.push("--ita-visible-in-index");
 			args.push("--quiet");
 			if (options.files?.length) args.push("--", ...options.files);
 			const result = await runCommand(cwd, args, { readOnly: true, signal: options.signal });

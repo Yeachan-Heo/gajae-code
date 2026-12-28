@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { logger } from "@gajae-code/utils";
 import { waitForCondition } from "../../utils/test/helpers/wait-for";
 import { Settings } from "../src/config/settings";
 import { autosaveWorktreeOnPromptDeadline, flushWorktreeOnPromptDeadline } from "../src/sdk/prompt-deadline-flush";
@@ -576,8 +577,9 @@ describe("deadline autosave index rollback (#5623)", () => {
 		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeUndefined();
 		expect(await run(root, ["show", ":endpoints/session.json"])).toBe("endpoint\n");
 		await run(root, ["restore", "--staged", "endpoints/session.json"]);
-		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeDefined();
-		expect(await run(root, ["show", "HEAD:local/state/notes.txt"])).toBe("notes\n");
+		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeUndefined();
+		expect(await run(root, ["rev-list", "--count", "HEAD"])).toBe("1\n");
+		expect(await Bun.file(path.join(root, "local/state/notes.txt")).text()).toBe("notes\n");
 		expect(
 			await run(root, [
 				"ls-tree",
@@ -589,6 +591,44 @@ describe("deadline autosave index rollback (#5623)", () => {
 				"local/state/.sdk-reconciliation",
 			]),
 		).toBe("");
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"warns instead of silently omitting a linked project directory",
+		async () => {
+			const root = await initRepo("gjc-deadline-project-link-");
+			await Bun.write(path.join(root, "src/user.ts"), "initial\n");
+			await fsp.mkdir(path.join(root, ".gjc/state"), { recursive: true });
+			await fsp.symlink("../../src", path.join(root, ".gjc/state/sdk"));
+			await run(root, ["add", "src/user.ts", ".gjc/state/sdk"]);
+			await run(root, ["commit", "-m", "link project directory"]);
+			const head = await run(root, ["rev-parse", "HEAD"]);
+			await Bun.write(path.join(root, "src/user.ts"), "edited\n");
+			using warnings = spyOn(logger, "warn");
+			for (const otherEdit of [false, true]) {
+				if (otherEdit) await Bun.write(path.join(root, "unrelated.ts"), "other\n");
+				warnings.mockClear();
+				expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeUndefined();
+				expect(
+					warnings.mock.calls.some(([message]) => String(message).includes("SDK runtime link points inside")),
+				).toBe(true);
+				expect(await run(root, ["rev-parse", "HEAD"])).toBe(head);
+				expect(await Bun.file(path.join(root, "src/user.ts")).text()).toBe("edited\n");
+			}
+		},
+	);
+
+	test("preserves intent-to-add inside an excluded runtime directory", async () => {
+		const root = await initRepo("gjc-deadline-runtime-intent-");
+		const file = ".gjc/state/sdk/user.ts";
+		await Bun.write(path.join(root, file), "pending\n");
+		await run(root, ["add", "-N", file]);
+		await Bun.write(path.join(root, "work.ts"), "unsaved\n");
+		const before = await run(root, ["ls-files", "--debug", "--", file]);
+		expect(before).toContain(file);
+		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeUndefined();
+		expect(await run(root, ["ls-files", "--debug", "--", file])).toBe(before);
+		expect(await run(root, ["rev-list", "--count", "HEAD"])).toBe("1\n");
 	});
 
 	test("protects staged gitlinks even when configured to ignore submodule changes", async () => {
