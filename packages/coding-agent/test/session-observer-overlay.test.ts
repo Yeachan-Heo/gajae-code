@@ -46,8 +46,8 @@ function record(id: string, text: string): string {
 	});
 }
 
-function messageRecord(id: string, message: unknown): string {
-	return JSON.stringify({ type: "message", id, parentId: null, timestamp: new Date().toISOString(), message });
+function messageRecord(id: string, message: unknown, parentId: string | null = null): string {
+	return JSON.stringify({ type: "message", id, parentId, timestamp: new Date().toISOString(), message });
 }
 
 function rendered(overlay: SessionObserverOverlayComponent): string {
@@ -1397,4 +1397,63 @@ describe("SessionObserverOverlayComponent hosted roster polling", () => {
 		expect(roster()).not.toContain("Finished");
 		overlay.dispose();
 	});
+});
+
+test("renders only the active branch of a forked session file", async () => {
+	const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-branch-"));
+	try {
+		const file = path.join(dir, "session.jsonl");
+		const records = [
+			messageRecord("root", { role: "user", content: "root shared message", timestamp: 1 }, null),
+			messageRecord("abandoned", { role: "user", content: "abandoned branch marker", timestamp: 2 }, "root"),
+			messageRecord("active", { role: "user", content: "active branch marker", timestamp: 3 }, "root"),
+		];
+		await Bun.write(file, source("observed", `${records.join("\n")}\n`));
+		const overlay = observer(file);
+		try {
+			const output = Bun.stripANSI(rendered(overlay));
+			expect(output).toContain("root shared message");
+			expect(output).toContain("active branch marker");
+			expect(output).not.toContain("abandoned branch marker");
+		} finally {
+			overlay.dispose();
+		}
+	} finally {
+		await fsAsync.rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("renders the active compaction summary and excludes dropped history", async () => {
+	const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-compaction-"));
+	try {
+		const file = path.join(dir, "session.jsonl");
+		const records = [
+			messageRecord("old", { role: "user", content: "dropped history marker", timestamp: 1 }, null),
+			messageRecord("kept", { role: "user", content: "kept history marker", timestamp: 2 }, "old"),
+			JSON.stringify({
+				type: "compaction",
+				id: "compact",
+				parentId: "kept",
+				timestamp: new Date(3000).toISOString(),
+				summary: "Detailed compaction summary body",
+				shortSummary: "COMPACTION_SUMMARY_MARKER",
+				firstKeptEntryId: "kept",
+				tokensBefore: 500,
+			}),
+			messageRecord("after", { role: "user", content: "after compaction marker", timestamp: 4 }, "compact"),
+		];
+		await Bun.write(file, source("observed", `${records.join("\n")}\n`));
+		const overlay = observer(file);
+		try {
+			const output = Bun.stripANSI(rendered(overlay));
+			expect(output).toContain("COMPACTION_SUMMARY_MARKER");
+			expect(output).toContain("kept history marker");
+			expect(output).toContain("after compaction marker");
+			expect(output).not.toContain("dropped history marker");
+		} finally {
+			overlay.dispose();
+		}
+	} finally {
+		await fsAsync.rm(dir, { recursive: true, force: true });
+	}
 });

@@ -10,8 +10,8 @@ import { settings } from "../../config/settings";
 import type { MessageRenderer } from "../../extensibility/extensions/types";
 import type { HostedFocusTarget, HostedSessionSummary } from "../../sdk/subsession-service";
 import { isSilentAbort } from "../../session/messages";
-import type { FileEntry, SessionMessageEntry } from "../../session/session-manager";
-import { parseSessionEntries } from "../../session/session-manager";
+import type { FileEntry, SessionEntry, SessionMessageEntry } from "../../session/session-manager";
+import { buildSessionContext, getSessionMessageEntryId, parseSessionEntries } from "../../session/session-manager";
 import { type FocusService, HostedFocus } from "../hosted-focus";
 import {
 	type HubSessionKind,
@@ -124,6 +124,7 @@ type ObserverCache = {
 	identity: FileIdentity;
 	completeOffset: number;
 	prefixDigest: string;
+	rawEntries: SessionEntry[];
 	entries: SessionMessageEntry[];
 	model?: string;
 	projectedCount: number;
@@ -1512,12 +1513,16 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return false;
 		}
 
-		const entries = [...cache.entries, ...parsed.entries];
-		const projection = this.#appendProjection(cache, parsed.entries);
+		const rawEntries = [...cache.rawEntries, ...parsed.sessionEntries];
+		const entries = contextMessageEntries(rawEntries);
+		const projection = isMessageEntryPrefix(cache.entries, entries)
+			? this.#appendProjection(cache, entries.slice(cache.entries.length))
+			: { state: fullProjection(entries), preserveLayoutCache: false };
 		this.#cache = {
 			...cache,
 			completeOffset: cache.completeOffset + complete.bytes.length,
 			prefixDigest: crypto.createHash("sha256").update(snapshot.prefix).update(complete.bytes).digest("hex"),
+			rawEntries,
 			entries,
 			model: parsed.model ?? cache.model,
 			...projection.state,
@@ -1822,7 +1827,7 @@ function completePrefix(bytes: Buffer): { bytes: Buffer } | undefined {
 
 function parseCompleteEntries(
 	bytes: Buffer,
-): { entries: SessionMessageEntry[]; model?: string; hasPatchRecords: boolean } | null {
+): { sessionEntries: SessionEntry[]; model?: string; hasPatchRecords: boolean } | null {
 	try {
 		const text = FATAL_UTF8_DECODER.decode(bytes);
 		let hasPatchRecords = false;
@@ -1839,13 +1844,40 @@ function parseCompleteEntries(
 		}
 		const parsed = parseSessionEntries(text);
 		return {
-			entries: parsed.filter((entry): entry is SessionMessageEntry => entry.type === "message"),
+			sessionEntries: parsed.filter((entry): entry is SessionEntry => entry.type !== "session"),
 			model: modelFromEntries(parsed),
 			hasPatchRecords,
 		};
 	} catch {
 		return null;
 	}
+}
+
+function normalizeLegacyParentChain(entries: readonly SessionEntry[]): SessionEntry[] {
+	if (entries.length <= 1 || entries.some(entry => entry.parentId !== null)) return [...entries];
+	return entries.map((entry, index) => (index === 0 ? entry : { ...entry, parentId: entries[index - 1]!.id }));
+}
+
+function contextMessageEntries(entries: readonly SessionEntry[]): SessionMessageEntry[] {
+	if (entries.length === 0) return [];
+	const context = buildSessionContext(normalizeLegacyParentChain(entries));
+	return context.messages.map((message, index) => {
+		const entryId = getSessionMessageEntryId(message);
+		const timestamp = Number.isFinite(message.timestamp)
+			? new Date(message.timestamp).toISOString()
+			: new Date(0).toISOString();
+		return {
+			type: "message",
+			id: entryId ?? `context:${index}:${message.role}:${message.timestamp}`,
+			parentId: null,
+			timestamp,
+			message,
+		};
+	});
+}
+
+function isMessageEntryPrefix(previous: readonly SessionMessageEntry[], next: readonly SessionMessageEntry[]): boolean {
+	return previous.length <= next.length && previous.every((entry, index) => entry.id === next[index]?.id);
 }
 
 function modelFromEntries(entries: readonly FileEntry[]): string | undefined {
@@ -1876,6 +1908,7 @@ function cacheEntries(filePath: string, snapshot: StableSnapshot): ObserverCache
 			identity: snapshot.identity,
 			completeOffset: 0,
 			prefixDigest: digest(Buffer.alloc(0)),
+			rawEntries: [],
 			entries: [],
 			...fullProjection([]),
 		};
@@ -1884,13 +1917,15 @@ function cacheEntries(filePath: string, snapshot: StableSnapshot): ObserverCache
 	if (!isValidUtf8Prefix(remainder)) return null;
 	const parsed = parseCompleteEntries(complete.bytes);
 	if (!parsed) return null;
+	const entries = contextMessageEntries(parsed.sessionEntries);
 	return {
 		path: filePath,
 		identity: snapshot.identity,
 		completeOffset: complete.bytes.length,
 		prefixDigest: digest(complete.bytes),
-		entries: parsed.entries,
+		rawEntries: parsed.sessionEntries,
+		entries,
 		model: parsed.model,
-		...fullProjection(parsed.entries),
+		...fullProjection(entries),
 	};
 }

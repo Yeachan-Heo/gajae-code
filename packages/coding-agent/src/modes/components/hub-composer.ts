@@ -1,4 +1,12 @@
-import { type Component, Editor, type Focusable, matchesKey, truncateToWidth, visibleWidth } from "@gajae-code/tui";
+import {
+	type Component,
+	Editor,
+	type Focusable,
+	isBareLineFeed,
+	matchesKey,
+	truncateToWidth,
+	visibleWidth,
+} from "@gajae-code/tui";
 import { getEditorTheme } from "../theme/theme";
 
 /**
@@ -43,8 +51,8 @@ export class HubComposer implements Component, Focusable {
 			this.onEscape?.();
 			return;
 		}
-		if (data === "\r" || data === "\n" || matchesKey(data, "enter")) {
-			this.onSubmit?.(this.getValue());
+		if (!isBareLineFeed(data) && (matchesKey(data, "enter") || matchesKey(data, "return"))) {
+			this.onSubmit?.(this.#editor.getExpandedText());
 			return;
 		}
 		this.#editor.handleInput(data);
