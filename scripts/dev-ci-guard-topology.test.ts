@@ -362,6 +362,33 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 			expect(guard.run).toContain("scripts/ci-pr-supersession-guard.ts");
 		}
 	});
+	test("Linux shards build node-pty with setup-node headers and propagate install failures", async () => {
+		const d = await workflow();
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "ci headers-"));
+		tempDirs.push(root);
+		const env = { ...process.env, NODE_ROOT: root };
+		const probe = `
+node() { printf '%s\\n' "$NODE_ROOT"; }
+bun() { printf '%s\\n' "$npm_package_config_node_gyp_nodedir" "$*"; return 42; }
+`;
+		const header = path.join(root, "include/node/node.h");
+		for (const id of ["affected-shards", "affected-fast-shards", "gjc-state-gates-matrix"]) {
+			const job = requiredJob(d, id);
+			const install = namedStep(job, "Install with setup-node headers");
+			const prior = job.steps.slice(0, job.steps.indexOf(install));
+			expect(prior.some(step => step.uses?.startsWith("actions/setup-node@"))).toBe(true);
+			if (!install.run) throw new Error(`Missing install command in ${id}`);
+			const execute = () => $`bash -e -c ${probe + install.run}`.env(env).quiet().nothrow();
+			const missing = await execute();
+			expect(missing.exitCode).not.toBe(0);
+			expect(missing.text()).toBe("");
+			await Bun.write(header, "");
+			const result = await execute();
+			expect(result.text()).toBe(`${root}\ninstall --frozen-lockfile\n`);
+			expect(result.exitCode).toBe(42);
+			await fs.unlink(header);
+		}
+	});
 	test("affected shard jobs run deterministic batches and upload exact key receipts", async () => {
 		const d = await workflow();
 		for (const [id, matrixOutput] of [
