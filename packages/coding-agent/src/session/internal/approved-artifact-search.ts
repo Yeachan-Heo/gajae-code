@@ -25,8 +25,10 @@ interface ApprovedArtifactHit {
 
 const SNIPPET_BYTES = 512;
 
-function excerpt(body: string, anchor: RegExp | undefined): string {
-	const position = anchor?.exec(body)?.index ?? 0;
+function excerpt(body: string, anchor: RegExp | undefined, literal: RegExp | undefined): string {
+	// unicode61 can split where JavaScript sees a combining mark. Prefer a
+	// whole word, then a literal on the same masked snapshot, never a reread.
+	const position = anchor?.exec(body)?.index ?? literal?.exec(body)?.index ?? 0;
 	if (!position) return truncateHeadBytes(body, SNIPPET_BYTES).text;
 	const before = truncateTailBytes(body.slice(0, position), SNIPPET_BYTES / 4);
 	return before.text + truncateHeadBytes(body.slice(position), SNIPPET_BYTES - before.bytes).text;
@@ -127,6 +129,7 @@ export class ApprovedArtifactSearch {
 		// The index validates the query before invoking the reader. Anchor only
 		// on literal word characters; exact IDs show the head, not an ID match.
 		let anchor: RegExp | undefined;
+		let literal: RegExp | undefined;
 		let initialized = false;
 		this.#collect = (id, body) => {
 			if (!initialized) {
@@ -135,9 +138,12 @@ export class ApprovedArtifactSearch {
 				const token = /^(?:artifact:\/\/)?\d+$/i.test(text)
 					? undefined
 					: text.match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/u)?.[0];
-				if (token) anchor = new RegExp(String.raw`(?<![\p{L}\p{N}\p{M}])${token}(?![\p{L}\p{N}\p{M}])`, "iu");
+				if (token) {
+					anchor = new RegExp(String.raw`(?<![\p{L}\p{N}\p{M}])${token}(?![\p{L}\p{N}\p{M}])`, "iu");
+					literal = new RegExp(token, "iu");
+				}
 			}
-			excerpts.set(id, excerpt(body, anchor));
+			excerpts.set(id, excerpt(body, anchor, literal));
 		};
 		try {
 			const result = this.#index.search(query, options);

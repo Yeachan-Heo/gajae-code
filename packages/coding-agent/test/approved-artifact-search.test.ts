@@ -125,6 +125,13 @@ describe("ApprovedArtifactSearch", () => {
 		expect(Buffer.byteLength(exact.snippet, "utf8")).toBeLessThanOrEqual(512);
 	});
 
+	it("keeps a late unicode61 match following a variation selector in the snippet", async () => {
+		const body = `${"prefix ".repeat(200)}${String.fromCodePoint(0xfe0f)}needle`;
+		const scope = createScope("session-a", (_, id) => record(id, body));
+		await admit(scope, "1");
+		expect(scope.search("needle").hits[0]?.snippet).toContain("needle");
+	});
+
 	it("excludes bodies larger than 256 KiB from full-text and exact results", async () => {
 		const store = new Map([["1", record("1", `needle ${"x".repeat(256 * 1024)}`)]]);
 		const scope = createScope("session-a", (_sessionId, id) => store.get(id) ?? null);
