@@ -2038,6 +2038,7 @@ export type DefaultModelSelectionStage = {
 	readonly sourceStat: SessionStorageStat | undefined;
 	readonly sourceSha256: string | undefined;
 	readonly explicitAppendExpectation?: ManagedFileSnapshot["identity"];
+	readonly preservedExact?: boolean;
 	readonly managedAppendExpectation: ManagedBoundedAppendExpectation | undefined;
 };
 /**
@@ -19501,25 +19502,35 @@ export class SessionManager {
 			persistsToExistingFile && this.#coldSidecarActive() && this.destination.kind === "managed"
 				? this.#managedTranscriptStore(sessionFile).captureBoundedAppendExpectation(path.basename(sessionFile))
 				: undefined;
-		// Windows exact replacement temporarily removes the canonical name. A preserved
-		// selection can instead publish its prefix-replayable records under the append lock.
+		const preservedExplicit =
+			options?.preserveGlobalProfile === true && this.destination.kind !== "managed" && this.persist;
+		const cold = this.#coldSidecarActive();
+		// Plain rename can clobber a peer append. Use conditional replacement except on
+		// Windows, where replacement would temporarily detach the canonical name.
+		const requireAppend =
+			(process.platform === "win32" && !(this.#storage instanceof MemorySessionStorage)) ||
+			SessionManagerTestHooks.forceColdSelectionAppend === true;
 		const appendExplicit =
-			(process.platform === "win32" || SessionManagerTestHooks.forceColdSelectionAppend === true) &&
-			options?.preserveGlobalProfile === true &&
-			this.destination.kind !== "managed" &&
-			this.persist &&
-			this.#coldSidecarActive();
+			preservedExplicit &&
+			persistsToExistingFile &&
+			requireAppend &&
+			this.#storage instanceof FileSessionStorage &&
+			Object.getPrototypeOf(this.#storage) === FileSessionStorage.prototype &&
+			!Object.hasOwn(this.#storage, "openWriter") &&
+			typeof this.#storage.acquireExclusiveLockSync === "function";
+		const preservedExact = preservedExplicit && persistsToExistingFile && !appendExplicit;
+		if (preservedExplicit && this.#ensuredOnDisk && !persistsToExistingFile)
+			throw new Error("Preserved selection transcript is unavailable");
 		if (
-			appendExplicit &&
-			(!persistsToExistingFile ||
-				this.#sidecarBranchActivationDirty ||
-				!(this.#storage instanceof FileSessionStorage) ||
-				Object.getPrototypeOf(this.#storage) !== FileSessionStorage.prototype ||
-				Object.hasOwn(this.#storage, "openWriter") ||
-				!this.#storage.acquireExclusiveLockSync ||
-				!this.#storage.readRangeSync)
+			preservedExplicit &&
+			persistsToExistingFile &&
+			(this.#needsFullRewriteOnNextPersist ||
+				(cold && this.#sidecarBranchActivationDirty) ||
+				!this.#storage.readRangeSync ||
+				(preservedExact &&
+					(requireAppend || !this.#storage.replaceExactSync || (cold && !this.#storage.openStagedWriter))))
 		)
-			throw new Error("Safe cold model selection append is unavailable");
+			throw new Error("Safe preserved model selection publication is unavailable");
 		const boundedExplicit =
 			this.destination.kind !== "managed" &&
 			typeof this.#storage.openStagedWriter === "function" &&
@@ -19625,49 +19636,98 @@ export class SessionManager {
 			};
 			entries.push(roleEntry);
 		}
-		// Windows may finalize the previous writer's timestamps only when its handle closes.
-		if (appendExplicit) this.#closePersistWriterInternalSync();
-		const sourceDescriptor = boundedCold ? (this.#managedDescriptorSnapshotOrNull() ?? undefined) : undefined;
+		const baseline = preservedExplicit && persistsToExistingFile ? this.#plainKnownTranscriptStat : undefined;
+		if (preservedExplicit && persistsToExistingFile) {
+			if (
+				!baseline ||
+				baseline.sessionFile !== path.resolve(sessionFile) ||
+				!sameDescriptor(baseline.stat, this.#storage.statSync(sessionFile)) ||
+				(boundedCold && this.#sidecarRuntime?.tail.transcriptSize !== baseline.stat.size)
+			)
+				throw new SessionTranscriptChangedError(sessionFile);
+		}
+		let sourceDescriptor: DescriptorSnapshot | undefined =
+			baseline?.stat ?? (boundedCold ? (this.#managedDescriptorSnapshotOrNull() ?? undefined) : undefined);
 		if (boundedCold && !sourceDescriptor) throw new Error("bounded_default_selection_source_unavailable");
 		if (boundedCold && (!this.#coldIndexDigestValid() || !this.#coldTailMatchesDisk()))
 			throw new Error("bounded_default_selection_sidecar_changed");
 		const appendEntries = entries.slice(this.#fileEntries.length) as SessionEntry[];
 		const sourceStat =
-			boundedCold && !appendExplicit && this.destination.kind !== "managed"
-				? this.#storage.statSync(sessionFile)
+			(boundedCold || preservedExact) && !appendExplicit && this.destination.kind !== "managed"
+				? (baseline?.stat ?? this.#storage.statSync(sessionFile))
 				: undefined;
 		let explicitAppendExpectation: ManagedFileSnapshot["identity"] | undefined;
 		if (appendExplicit) {
-			if (!sourceDescriptor || sourceDescriptor.nlink !== 1n || !sessionFile)
+			if (
+				!baseline ||
+				!sessionFile ||
+				baseline.stat.nlink !== 1n ||
+				!baseline.stat.size ||
+				!this.#storage.readRangeSync
+			)
 				throw new Error("bounded_default_selection_source_unavailable");
-			const hash = crypto.createHash("sha256");
-			const failure = scanTranscriptLinesBounded(
-				this.#storage,
-				sessionFile,
-				sourceDescriptor.size,
-				(_offset, line) => {
-					hash.update(line);
-					return undefined;
-				},
-			);
-			if (failure) throw new Error(`bounded_default_selection_${failure}`);
+			// Stage the small selection batch separately: an interrupted marker write must
+			// fail before touching the live transcript. Never copy the cold prefix.
+			const batch = await this.#writeStagedDefaultModelSelection(appendEntries, sessionFile);
+			if (!batch) throw new SessionTranscriptChangedError(sessionFile);
+			try {
+				const expected = appendEntries
+					.map(entry => `${JSON.stringify(prepareEntryForPersistenceSync(entry, this.#blobStore))}\n`)
+					.join("");
+				const batchBytes = Buffer.byteLength(expected);
+				const staged = this.#storage.readRangeSync(batch, 0, batchBytes);
+				if (staged.stat.size !== batchBytes || !Buffer.from(staged.bytes).equals(Buffer.from(expected)))
+					throw new SessionTranscriptChangedError(batch);
+			} finally {
+				await this.#storage.unlink(batch);
+			}
+			const last = this.#storage.readRangeSync(sessionFile, baseline.stat.size - 1, 1);
+			if (!sameDescriptor(last.stat, baseline.stat) || last.bytes[0] !== 10)
+				throw new SessionTranscriptChangedError(sessionFile);
+			const sha256 = this.#hashPlainTranscriptForRepair(sessionFile, baseline.stat);
+			if (baseline.sha256 !== undefined && baseline.sha256 !== sha256)
+				throw new SessionTranscriptChangedError(sessionFile);
+			// Windows can finalize timestamps on close. Keep the resident identity,
+			// size and pre-close hash even when those timestamps advance.
+			const closingWriter = this.#persistWriter !== undefined;
+			this.#closePersistWriterInternalSync();
+			const closed = this.#storage.statSync(sessionFile);
+			if (!sameDescriptor(baseline.stat, closed)) {
+				if (
+					process.platform !== "win32" ||
+					!closingWriter ||
+					closed.dev !== baseline.stat.dev ||
+					closed.ino !== baseline.stat.ino ||
+					closed.nlink !== 1n ||
+					closed.size !== baseline.stat.size ||
+					this.#hashPlainTranscriptForRepair(sessionFile, closed) !== sha256
+				)
+					throw new SessionTranscriptChangedError(sessionFile);
+			}
+			sourceDescriptor = closed;
 			explicitAppendExpectation = {
-				...sourceDescriptor,
+				...closed,
 				dev: canonicalFileId(sourceDescriptor.dev),
 				ino: canonicalFileId(sourceDescriptor.ino),
 				nlink: 1n,
-				sha256: hash.digest("hex"),
+				sha256,
 			};
 		}
 		const boundedStage =
 			boundedCold && !appendExplicit && this.destination.kind !== "managed"
 				? await this.#writeBoundedDefaultModelSelection(appendEntries, sessionFile, sourceDescriptor!)
 				: undefined;
+		const sourceSha256 =
+			boundedStage?.sourceSha256 ??
+			(preservedExact ? this.#hashPlainTranscriptForRepair(sessionFile, sourceStat!) : renamedSourceSha256);
+		if (preservedExact && baseline?.sha256 !== undefined && baseline.sha256 !== sourceSha256) {
+			if (boundedStage) await this.#storage.unlink(boundedStage.tempPath);
+			throw new SessionTranscriptChangedError(sessionFile);
+		}
 		const tempPath =
 			persistsToExistingFile && !appendExplicit && this.destination.kind !== "managed"
 				? (boundedStage?.tempPath ?? (await this.#writeStagedDefaultModelSelection(entries, sessionFile)))
 				: undefined;
-		const sourceSha256 = boundedStage?.sourceSha256 ?? renamedSourceSha256;
 		return {
 			persistenceBarrier,
 			entryRevision,
@@ -19685,6 +19745,7 @@ export class SessionManager {
 			sourceStat,
 			sourceSha256,
 			explicitAppendExpectation,
+			preservedExact,
 			managedAppendExpectation,
 		};
 	}
@@ -19693,7 +19754,9 @@ export class SessionManager {
 		this.#assertColdRecoveryHydrationAllowed();
 		if (
 			// A task queued during asynchronous staging may already be preparing old bytes.
-			(stage.boundedCold && stage.persistenceBarrier && stage.persistenceBarrier !== this.#persistChain) ||
+			((stage.boundedCold || stage.explicitAppendExpectation || stage.preservedExact) &&
+				stage.persistenceBarrier &&
+				stage.persistenceBarrier !== this.#persistChain) ||
 			!stage.publicationSettled ||
 			!this.#publicationSettled() ||
 			stage.entryRevision !== this.#entryRevision ||
@@ -19704,14 +19767,17 @@ export class SessionManager {
 		) {
 			return { kind: "not_promoted" };
 		}
-		if (stage.boundedCold) {
+		if (stage.boundedCold || stage.explicitAppendExpectation || stage.preservedExact) {
 			const currentDescriptor = this.#managedDescriptorSnapshotOrNull();
 			if (
 				!stage.sourceDescriptor ||
 				!currentDescriptor ||
 				!sameDescriptor(stage.sourceDescriptor, currentDescriptor) ||
-				!this.#coldIndexDigestValid() ||
-				!this.#coldTailMatchesDisk()
+				(stage.boundedCold &&
+					(!this.#coldIndexDigestValid() ||
+						!this.#coldTailMatchesDisk() ||
+						((stage.explicitAppendExpectation || stage.preservedExact) &&
+							this.#sidecarRuntime?.tail.transcriptSize !== currentDescriptor.size)))
 			)
 				return { kind: "not_promoted" };
 		}
@@ -19731,6 +19797,7 @@ export class SessionManager {
 		} catch (error) {
 			return { kind: "unknown", error: toError(error) };
 		}
+		let publishedStat: SessionStorageStat | undefined;
 		if (stage.persistsToExistingFile) {
 			if (!this.#sessionFile) {
 				transition.dispose();
@@ -19828,7 +19895,7 @@ export class SessionManager {
 						Object.getPrototypeOf(storage) !== FileSessionStorage.prototype ||
 						Object.hasOwn(storage, "openWriter")
 					)
-						throw new Error("Safe cold model selection append is unavailable");
+						throw new Error("Safe preserved model selection append is unavailable");
 					const suffix = stage.appendEntries
 						.map(entry => `${JSON.stringify(prepareEntryForPersistenceSync(entry, this.#blobStore))}\n`)
 						.join("");
@@ -19842,9 +19909,10 @@ export class SessionManager {
 						if (!writer.fsyncSync) throw new Error("Synchronous transcript fsync is unavailable");
 						attempted = true;
 						writer.writeLineSync(suffix);
-						const receipt = writer.lastWriteStat?.();
+						// fsync takes the lock again; only the write's own receipt covers our suffix.
+						publishedStat = writer.lastWriteStat?.();
 						writer.fsyncSync();
-						if (!receipt || !sameDescriptor(receipt, storage.statSync(this.#sessionFile)))
+						if (!publishedStat || !sameDescriptor(publishedStat, storage.statSync(this.#sessionFile)))
 							throw new Error("bounded_default_selection_source_changed");
 					} finally {
 						writer.closeSync();
@@ -19852,8 +19920,8 @@ export class SessionManager {
 				} catch (error) {
 					transition.dispose();
 					if (!attempted) return { kind: "not_promoted", error: toError(error) };
-					// Never repair an uncertain append by replacing the Windows transcript.
-					this.#blockUncertainColdSelection(this.#sessionFile);
+					// An uncertain append must never trigger an automatic full rewrite.
+					this.#blockUncertainSelection(this.#sessionFile);
 					return { kind: "unknown", error: new ManagedCommittedMutationError("append", error) };
 				}
 			} else {
@@ -19863,7 +19931,7 @@ export class SessionManager {
 				}
 				try {
 					this.#ownershipClaims.checkWrite("default model promotion");
-					if (!stage.boundedCold && stage.sourceSha256 !== undefined) {
+					if (!stage.boundedCold && !stage.preservedExact && stage.sourceSha256 !== undefined) {
 						if (this.#transcriptTextSha256(this.#sessionFile) !== stage.sourceSha256) {
 							transition.dispose();
 							return { kind: "not_promoted" };
@@ -19874,11 +19942,12 @@ export class SessionManager {
 						return { kind: "unknown", error: new Error("Exact staged replacement is unavailable") };
 					}
 					this.#closePersistWriterInternalSync();
-					if (stage.boundedCold) {
+					if (stage.boundedCold || stage.preservedExact) {
 						if (!this.#storage.replaceExactSync || !stage.sourceStat || !stage.sourceSha256) {
 							transition.dispose();
 							return { kind: "unknown", error: new Error("Exact staged replacement is unavailable") };
 						}
+						const stagedStat = stage.preservedExact ? this.#storage.statSync(stage.tempPath) : undefined;
 						if (
 							!this.#storage.replaceExactSync(stage.tempPath, this.#sessionFile, {
 								stat: stage.sourceStat,
@@ -19887,6 +19956,20 @@ export class SessionManager {
 						) {
 							transition.dispose();
 							return { kind: "not_promoted" };
+						}
+						if (stagedStat) {
+							try {
+								const installed = this.#storage.statSync(this.#sessionFile);
+								if (
+									!sameSessionStorageContentStat(stagedStat, installed) ||
+									stagedStat.nlink !== installed.nlink
+								)
+									throw new SessionTranscriptChangedError(this.#sessionFile);
+								publishedStat = installed;
+							} catch (error) {
+								this.#blockUncertainSelection(this.#sessionFile);
+								throw new ManagedCommittedMutationError("replace", error);
+							}
 						}
 					} else {
 						const replacement = this.#replaceSessionFileSync(stage.tempPath, this.#sessionFile);
@@ -19907,7 +19990,8 @@ export class SessionManager {
 		this.#needsFullRewriteOnNextPersist = false;
 		this.#diskFullRepairExpected = undefined;
 		this.#plainDiskFullRepairPending = false;
-		if (stage.persistsToExistingFile && this.#sessionFile) this.#rememberPlainTranscriptStat(this.#sessionFile);
+		if (stage.persistsToExistingFile && this.#sessionFile)
+			this.#rememberPlainTranscriptStat(this.#sessionFile, publishedStat);
 		this.#flushed = stage.persistsToExistingFile;
 		this.#ensuredOnDisk = stage.persistsToExistingFile;
 		if (stage.persistsToExistingFile && this.#readOnlyResume && this.#sessionFile) {
@@ -19968,18 +20052,18 @@ export class SessionManager {
 				this.#ensureFullHotView();
 				return { kind: "promoted" };
 			}
-			if (!this.#appendColdSidecarRecord(item.entry, item.line, undefined, ordinal)) {
+			if (!this.#appendColdSidecarRecord(item.entry, item.line, publishedStat, ordinal)) {
 				this.#ensureFullHotView();
 				return { kind: "promoted" };
 			}
 			runtime.hotSuffixBytes += item.line.byteLength;
 		}
-		this.#publishCommitMarkerFromCurrentTranscriptSync();
+		if (!publishedStat) this.#publishCommitMarkerFromCurrentTranscriptSync();
 		runtime.terminalTransition = this.#classifySidecarReopen();
 		return { kind: "promoted" };
 	}
 
-	#blockUncertainColdSelection(sessionFile: string): void {
+	#blockUncertainSelection(sessionFile: string): void {
 		this.#needsFullRewriteOnNextPersist = false;
 		this.#flushed = false;
 		this.#strictResumeMutationPending = false;
@@ -20015,7 +20099,7 @@ export class SessionManager {
 			// Without proof that the suffix belongs to this attempt, the cold view cannot be
 			// rehydrated or rewritten: keep the session in an unrecoverable stop state so
 			// flush and later saves never adopt another writer's bytes as the prior view.
-			this.#blockUncertainColdSelection(sessionFile);
+			this.#blockUncertainSelection(sessionFile);
 			return "unknown";
 		}
 		let repairIdentity = diskFullAppendIdentity(error);

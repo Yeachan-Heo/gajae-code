@@ -50,7 +50,7 @@ import {
 	ManagedSessionDescendantStore,
 } from "../src/session/internal/managed-session-storage";
 import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
-import { FileSessionStorage } from "../src/session/session-storage";
+import { FileSessionStorage, MemorySessionStorage } from "../src/session/session-storage";
 import { TaskTool } from "../src/task";
 import * as discoveryModule from "../src/task/discovery";
 import type { runSubprocess } from "../src/task/executor";
@@ -2199,6 +2199,192 @@ describe("SDK preference controls", () => {
 			}
 		},
 	);
+
+	it("requires exact publication for preserved selections on non-cold custom storage", async () => {
+		const storage = new MemorySessionStorage();
+		const f = await fixture(false);
+		const owner = SessionManager.create(f.cwd, path.join(f.root, "sessions"), storage);
+		try {
+			owner.appendMessage({ role: "user", content: "before selection", timestamp: 1 });
+			await owner.ensureOnDisk();
+			const file = owner.getSessionFile();
+			if (!file) throw new Error("Expected durable session file");
+			const stage = () =>
+				owner.stageDefaultModelSelection("fixture/nested/second", Effort.High, {
+					appendTemporaryModelChange: false,
+					appendThinkingLevel: true,
+					configuredDefaultChain: ["fixture/nested/second"],
+					preserveGlobalProfile: true,
+				});
+			{
+				using exact = vi.spyOn(storage, "replaceExactSync");
+				expect(owner.promoteDefaultModelSelection(await stage())).toEqual({ kind: "promoted" });
+				expect(exact).toHaveBeenCalledTimes(1);
+			}
+			const published = storage.readTextSync(file);
+			expect(published).toContain('"model":"fixture/nested/second"');
+			Object.defineProperty(storage, "replaceExactSync", { value: undefined });
+			await expect(stage()).rejects.toThrow("Safe preserved model selection publication is unavailable");
+			expect(storage.readTextSync(file)).toBe(published);
+		} finally {
+			await owner.close();
+		}
+	});
+
+	for (const mode of ["hot", "cold"] as const) {
+		it.each([
+			["append", "before"],
+			["replace", "before"],
+			["append", "after"],
+			["replace", "after"],
+		] as const)(`refuses a ${mode} preserved selection after a peer %s %s staging`, async (mutation, timing) => {
+			const f = await fixture(true);
+			if (mode === "cold") await activateCold(f);
+			const owner = f.session.sessionManager;
+			const file = f.session.sessionFile;
+			if (!file) throw new Error("Expected durable session file");
+			const before = await Bun.file(file).text();
+			const peer = `${JSON.stringify({
+				type: "model_change",
+				id: "peer",
+				parentId: owner.getLeafId(),
+				model: "fixture/first",
+				role: "default",
+				timestamp: new Date().toISOString(),
+			})}\n`;
+			const mutate = async () => {
+				if (mutation === "append") await fs.appendFile(file, peer);
+				else {
+					// Identical bytes must not authorize writing to a different inode.
+					await fs.copyFile(file, `${file}.peer`);
+					await fs.rename(`${file}.peer`, file);
+				}
+			};
+			const original = owner.stageDefaultModelSelection.bind(owner);
+			using stage = vi.spyOn(owner, "stageDefaultModelSelection").mockImplementationOnce(async (...args) => {
+				if (timing === "before") await mutate();
+				const selection = await original(...args);
+				if (timing === "after") await mutate();
+				return selection;
+			});
+			using promote = vi.spyOn(owner, "promoteDefaultModelSelection");
+			SessionManagerTestHooks.forceColdSelectionAppend = true;
+			try {
+				await expect(
+					f.session.setModelTemporary(second, Effort.High, {
+						persistAsSessionDefault: true,
+						cause: "user-selection",
+						preserveGlobalProfile: true,
+					}),
+				).rejects.toThrow(
+					timing === "before"
+						? "session_transcript_changed_before_repair"
+						: "Preserved model selection was superseded before session promotion",
+				);
+			} finally {
+				delete SessionManagerTestHooks.forceColdSelectionAppend;
+			}
+			expect(stage).toHaveBeenCalledTimes(1);
+			expect(promote).toHaveBeenCalledTimes(timing === "before" ? 0 : 1);
+			expect(f.session.model).toBe(first);
+			// A pre-stage swap may also invalidate the already-open ordinary writer.
+			if (timing === "after") await owner.flush();
+			expect(await Bun.file(file).text()).toBe(mutation === "append" ? before + peer : before);
+		});
+
+		it(`does not adopt a peer suffix after the ${mode} selection writer releases its lock`, async () => {
+			const f = await fixture(true);
+			if (mode === "cold") await activateCold(f);
+			const owner = f.session.sessionManager;
+			const file = f.session.sessionFile;
+			if (!file) throw new Error("Expected durable session file");
+			const original = FileSessionStorage.prototype.openWriter;
+			const peer = '{"type":"model_change","id":"peer","parentId":null,"role":"default","model":"fixture/first"}\n';
+			let injected = false;
+			using open = vi.spyOn(FileSessionStorage.prototype, "openWriter").mockImplementation(function (
+				this: FileSessionStorage,
+				...args: Parameters<typeof original>
+			) {
+				const writer = original.apply(this, args);
+				if (args[0] === file && args[1]?.expectedFirstAppend) {
+					const close = writer.closeSync.bind(writer);
+					writer.closeSync = () => {
+						close();
+						fsSync.appendFileSync(file, peer);
+						injected = true;
+					};
+				}
+				return writer;
+			});
+			const stage = () =>
+				owner.stageDefaultModelSelection("fixture/nested/second", Effort.High, {
+					appendTemporaryModelChange: false,
+					appendThinkingLevel: true,
+					configuredDefaultChain: ["fixture/nested/second"],
+					preserveGlobalProfile: true,
+				});
+			SessionManagerTestHooks.forceColdSelectionAppend = true;
+			try {
+				expect(owner.promoteDefaultModelSelection(await stage())).toEqual({ kind: "promoted" });
+				expect(open).toHaveBeenCalled();
+				expect(injected).toBe(true);
+				const after = await Bun.file(file).text();
+				expect(after.endsWith(peer)).toBe(true);
+				await expect(stage()).rejects.toThrow("session_transcript_changed_before_repair");
+				expect(await Bun.file(file).text()).toBe(after);
+			} finally {
+				delete SessionManagerTestHooks.forceColdSelectionAppend;
+			}
+		});
+
+		it(`blocks rewrites after uncertain ${mode} preserved selection fsync`, async () => {
+			const f = await fixture(true);
+			await f.controls.writeModelDefaults({
+				roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+			});
+			if (mode === "cold") await activateCold(f);
+			const owner = f.session.sessionManager;
+			const file = f.session.sessionFile;
+			if (!file) throw new Error("Expected durable session file");
+			const before = await Bun.file(file).text();
+			const original = FileSessionStorage.prototype.openWriter;
+			let failed = false;
+			using open = vi.spyOn(FileSessionStorage.prototype, "openWriter").mockImplementation(function (
+				this: FileSessionStorage,
+				...args: Parameters<typeof original>
+			) {
+				const writer = original.apply(this, args);
+				if (args[0] === file && args[1]?.expectedFirstAppend) {
+					writer.fsyncSync = () => {
+						failed = true;
+						throw new Error("injected selection fsync failure");
+					};
+				}
+				return writer;
+			});
+			SessionManagerTestHooks.forceColdSelectionAppend = true;
+			const result = await f.controls
+				.selectModel({
+					provider: "fixture",
+					modelId: "nested/second",
+					scope: "session",
+					preserveGlobalProfile: true,
+				})
+				.finally(() => {
+					delete SessionManagerTestHooks.forceColdSelectionAppend;
+				});
+			expect(open).toHaveBeenCalled();
+			expect(failed).toBe(true);
+			expect(result).toMatchObject({ durability: "unknown", applied: false, application: "recovery-required" });
+			expect(f.session.model).toBe(first);
+			const after = await Bun.file(file).text();
+			expect(after.startsWith(before)).toBe(true);
+			expect(after.slice(before.length)).toContain('"model":"fixture/nested/second"');
+			await expect(owner.flush()).rejects.toThrow("session_transcript_repair_unavailable:identity_unavailable");
+			expect(await Bun.file(file).text()).toBe(after);
+			await owner.recoverPersistenceFailure();
+		});
+	}
 
 	it("appends a preserved cold selection without detaching the Windows transcript", async () => {
 		const f = await fixture(true);
