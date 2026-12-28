@@ -46,6 +46,7 @@ class FrameTransport implements HarnessSessionTransport {
 	eventCursor(): number {
 		return this.cursor;
 	}
+	supportsPromptCorrelation?: () => boolean;
 	async sendPrompt(): Promise<{ commandId: string; ack: boolean }> {
 		return { commandId: "c", ack: true };
 	}
@@ -260,6 +261,37 @@ describe("owner frame -> observability", () => {
 			});
 		});
 	}
+
+	it("reconnects through getState before rejecting an idle host capability", async () => {
+		let connected = true;
+		const transport = new FrameTransport();
+		const getState = transport.getState.bind(transport);
+		transport.getState = async () => {
+			connected = true;
+			return await getState();
+		};
+		transport.supportsPromptCorrelation = () => connected;
+		let sends = 0;
+		transport.sendPrompt = async () => {
+			sends += 1;
+			transport.emit({ type: "agent_start", commandId: "c" });
+			return { commandId: "c", ack: true };
+		};
+		transport.waitForAgentStart = async () => ({ cursor: transport.cursor });
+		owner = new RuntimeOwner({ root, sessionId: SID, transport });
+		const info = await owner.start();
+
+		connected = false;
+		const submitted = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "after disconnect" },
+		})) as PrimitiveResponse;
+		expect(submitted.ok).toBe(true);
+		expect(submitted.evidence).toMatchObject({ accepted: true });
+		expect(connected).toBe(true);
+		expect(sends).toBe(1);
+		expect((await readSessionState(root, SID))?.lifecycle).toBe("observing");
+	});
 
 	it("refuses operate while submit is waiting for completion persistence", async () => {
 		const transport = new FrameTransport();

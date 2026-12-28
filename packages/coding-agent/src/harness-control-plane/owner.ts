@@ -2365,15 +2365,6 @@ export class RuntimeOwner {
 				FINALIZE_IN_PROGRESS_REASON,
 			);
 		}
-		if (this.#opts.transport.supportsPromptCorrelation?.() === false) {
-			await this.#emit("warn", "prompt_not_accepted", { reason: DISPATCH_UNSUPPORTED_REASON });
-			return this.#response(
-				state,
-				{ accepted: false, submitted: false, reason: DISPATCH_UNSUPPORTED_REASON },
-				false,
-				DISPATCH_UNSUPPORTED_REASON,
-			);
-		}
 		const captured: { clientRef: string | null } = { clientRef: null };
 		let result: AcceptanceResult;
 		try {
