@@ -565,12 +565,13 @@ describe("anchored conversation during normal CLI interaction", () => {
 		});
 	}
 
-	for (const shape of ["short", "wrapped", "border"]) {
+	for (const shape of ["short", "wrapped", "border", "border after suffix growth"]) {
 		it(`keeps the last body fragment once when a split reaches the editor (${shape})`, async () => {
 			class Host extends VirtualTerminal {
 				override readonly resizeReflow = "all" as const;
 			}
-			const border = shape === "border";
+			const border = shape.startsWith("border");
+			let compact = shape === "border after suffix growth";
 			const term = new Host(12, border ? 5 : 3, { isProcessTerminal: true, reflowCursorLine: true });
 			const tui = new TUI(term, undefined, { widthSettleMs: 5 });
 			const chat = new Container();
@@ -583,9 +584,11 @@ describe("anchored conversation during normal CLI interaction", () => {
 			});
 			const footer = {
 				render: (width: number) =>
-					border
-						? ["-".repeat(width), `${CURSOR_MARKER}edit`, "=".repeat(width)]
-						: ["1", "2", `${CURSOR_MARKER}3`],
+					compact
+						? [`${CURSOR_MARKER}edit`, "=".repeat(width)]
+						: border
+							? ["-".repeat(width), `${CURSOR_MARKER}edit`, "=".repeat(width)]
+							: ["1", "2", `${CURSOR_MARKER}3`],
 				invalidate() {},
 			};
 			tui.addChild(chat);
@@ -599,6 +602,11 @@ describe("anchored conversation during normal CLI interaction", () => {
 				await term.flush();
 				tui.start();
 				await term.waitForRender();
+				if (compact) {
+					compact = false;
+					tui.requestRender();
+					await term.waitForRender();
+				}
 				term.resize(8, border ? 6 : 4);
 				await term.waitForRender();
 				await term.waitForRender();

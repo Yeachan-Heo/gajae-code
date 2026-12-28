@@ -7860,12 +7860,12 @@ export class TUI extends Container {
 		const inspecting =
 			this.#inspectionSource !== undefined &&
 			this.#inspectionSource.output === this.#viewportOutputSource &&
-			// A narrower body can push settled text past a collapsed footer's
-			// mask. Admit it now, but never archive temporary tool expansions.
+			// Admit settled rows before a growing footer hides them. Narrowing
+			// can then archive the whole body, even without a prior overlap.
+			// Tool expansions, unlike suffix changes, remain temporary.
 			!(
 				this.#inspectionSource.kind === "suffix" &&
-				width < frontierPreviousWidth &&
-				this.#liveOverlapEnd > prevViewportTop
+				(width < frontierPreviousWidth || (sameWidth && naturalViewportTop > this.#nativeScrollbackViewportTop))
 			) &&
 			!transcriptRebuildPending &&
 			!liveTailPresent &&
