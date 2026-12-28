@@ -10574,6 +10574,18 @@ export class ModelRegistry {
 			this.#refreshRotatingConfigApiKey(provider, true);
 	}
 
+	/**
+	 * Whether a stored credential row satisfies this model's origin and credential
+	 * constraints, ignoring temporary backoff. Does not resolve credentials.
+	 */
+	isCredentialRowSelectableForModel(model: Model<Api>, rowId: number, sessionId?: string): boolean {
+		const baseUrl = this.#credentialBaseUrlForProvider(model.provider, modelCredentialBaseUrl(model), sessionId, {
+			kind: "id",
+			value: String(rowId),
+		});
+		return this.authStorage.isCredentialRowSelectable(model.provider, rowId, { baseUrl });
+	}
+
 	/** Get a model API key together with the stored row that resolved it, when any. */
 	async getApiKeyWithCredentialRowId(
 		model: Model<Api>,
