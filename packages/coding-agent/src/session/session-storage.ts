@@ -885,12 +885,15 @@ export type NativeDirectoryTreeSnapshot = {
 	rootIno: string;
 	entries: NativeDirectoryTreeEntry[];
 };
-type DerivedSpillIdentity = SessionStorageFileIdentity & { readonly ctimeNs: bigint };
-
+/** Derived spill identity, including generation evidence available at capture. */
+export interface SessionDerivedFileIdentity extends SessionStorageFileIdentity {
+	ctimeNs: bigint;
+	birthtimeNs?: bigint;
+}
 /** One exact derived spill file captured before transcript deletion. */
 export interface SessionDerivedFileAuthorization {
 	readonly path: string;
-	readonly identity: DerivedSpillIdentity;
+	readonly identity: SessionDerivedFileIdentity;
 	/** Caller-planned no-replace quarantine destination bound before any mutation. */
 	readonly plannedQuarantinePath: string;
 }
@@ -999,7 +1002,11 @@ function isLiveNeighborTranscriptArtifactsDirectory(pathname: string): boolean {
 	return !neighbor.isSymbolicLink() && neighbor.isFile();
 }
 
-function captureRegularFileIdentity(pathname: string): DerivedSpillIdentity | undefined {
+function spillBirthtime(stat: fs.BigIntStats): bigint | undefined {
+	return typeof stat.birthtimeNs === "bigint" && stat.birthtimeNs > 0n ? stat.birthtimeNs : undefined;
+}
+
+function captureRegularFileIdentity(pathname: string): SessionDerivedFileIdentity | undefined {
 	let pre: fs.BigIntStats;
 	try {
 		pre = fs.lstatSync(pathname, { bigint: true });
@@ -1031,7 +1038,8 @@ function captureRegularFileIdentity(pathname: string): DerivedSpillIdentity | un
 			before.ino !== pre.ino ||
 			before.size !== pre.size ||
 			before.mtimeNs !== pre.mtimeNs ||
-			before.ctimeNs !== pre.ctimeNs
+			before.ctimeNs !== pre.ctimeNs ||
+			spillBirthtime(before) !== spillBirthtime(pre)
 		)
 			throw new SessionDeleteVerificationError("identity", "Derived artifact changed before identity capture");
 		const hash = createHash("sha256");
@@ -1050,9 +1058,11 @@ function captureRegularFileIdentity(pathname: string): DerivedSpillIdentity | un
 			after.ino !== before.ino ||
 			after.size !== before.size ||
 			after.mtimeNs !== before.mtimeNs ||
-			after.ctimeNs !== before.ctimeNs
+			after.ctimeNs !== before.ctimeNs ||
+			spillBirthtime(after) !== spillBirthtime(before)
 		)
 			throw new SessionDeleteVerificationError("identity", "Derived artifact changed while hashing");
+		const birthtimeNs = spillBirthtime(before);
 		return {
 			dev: before.dev,
 			ino: before.ino,
@@ -1060,6 +1070,7 @@ function captureRegularFileIdentity(pathname: string): DerivedSpillIdentity | un
 			size: Number(before.size),
 			mtimeNs: before.mtimeNs,
 			ctimeNs: before.ctimeNs,
+			...(birthtimeNs !== undefined ? { birthtimeNs } : {}),
 			sha256: hash.digest("hex"),
 		};
 	} finally {
@@ -1067,9 +1078,24 @@ function captureRegularFileIdentity(pathname: string): DerivedSpillIdentity | un
 	}
 }
 
-function sameDerivedFileIdentity(left: DerivedSpillIdentity, right: DerivedSpillIdentity, detached = false): boolean {
+function sameDerivedGeneration(
+	left: SessionDerivedFileIdentity,
+	right: SessionDerivedFileIdentity,
+	detached: boolean,
+): boolean {
 	return (
-		(detached || left.ctimeNs === right.ctimeNs) &&
+		left.birthtimeNs === right.birthtimeNs &&
+		(left.ctimeNs === right.ctimeNs || (detached && left.birthtimeNs !== undefined))
+	);
+}
+
+function sameDerivedFileIdentity(
+	left: SessionDerivedFileIdentity,
+	right: SessionDerivedFileIdentity,
+	detached = false,
+): boolean {
+	return (
+		sameDerivedGeneration(left, right, detached) &&
 		left.dev === right.dev &&
 		left.ino === right.ino &&
 		left.nlink === right.nlink &&
@@ -1211,16 +1237,18 @@ function issueDerivedArtifactsAuthorization(
 type DerivedFileState = "payload" | "scrubbed" | "unknown_empty";
 
 function classifyDerivedFile(
-	observed: DerivedSpillIdentity | undefined,
-	expected: DerivedSpillIdentity,
+	observed: SessionDerivedFileIdentity | undefined,
+	expected: SessionDerivedFileIdentity,
 	detached = false,
 ): DerivedFileState | undefined {
 	if (!observed) return undefined;
-	// Quarantine renames can change ctime. Bind native unlink to the fresh observation instead.
+	// Rename and permission repair can advance ctime. Require stable creation evidence
+	// before accepting that change, then pin the observed ctime for native unlink.
 	if (sameDerivedFileIdentity(observed, expected, detached)) return "payload";
 	if (
 		observed.dev === expected.dev &&
 		observed.ino === expected.ino &&
+		sameDerivedGeneration(observed, expected, detached) &&
 		observed.size === 0 &&
 		observed.sha256 === EMPTY_DERIVED_SHA256
 	)
@@ -1329,7 +1357,7 @@ const completedSpillOwners = new WeakMap<
 	{
 		owner: SessionDerivedArtifactsAuthorization;
 		parent: SessionDerivedArtifactsAuthorization["parentIdentity"];
-		identity: DerivedSpillIdentity;
+		identity: SessionDerivedFileIdentity;
 		transcript: string;
 	}
 >();
@@ -3839,7 +3867,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			}
 			type RemovalPlan = {
 				path: string;
-				identity: DerivedSpillIdentity;
+				identity: SessionDerivedFileIdentity;
 				quarantineName: string;
 			};
 			type SpillPlan = {
@@ -3959,7 +3987,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				}
 				if (state0 === "scrubbed" || state3 === "payload" || state3 === "scrubbed")
 					throw new SessionDeleteVerificationError("identity", "Derived artifact identity_mismatch");
-				const payloads: Array<{ index: 0 | 1 | 2; path: string; identity: DerivedSpillIdentity }> = [];
+				const payloads: Array<{ index: 0 | 1 | 2; path: string; identity: SessionDerivedFileIdentity }> = [];
 				if (state0 === "payload" && observed0) payloads.push({ index: 0, path: spill.path, identity: observed0 });
 				if (state1 === "payload" && observed1) payloads.push({ index: 1, path: planned, identity: observed1 });
 				if (state2 === "payload" && observed2) payloads.push({ index: 2, path: recovery, identity: observed2 });

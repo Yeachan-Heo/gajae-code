@@ -8,7 +8,7 @@ import {
 	SessionDeleteVerificationError,
 	type SessionDerivedArtifactsAuthorization,
 	type SessionDerivedArtifactsCleanupResult,
-	type SessionStorageFileIdentity,
+	type SessionDerivedFileIdentity,
 } from "../src/session/session-storage";
 
 const temporaryRoots: string[] = [];
@@ -55,7 +55,7 @@ function sha256File(pathname: string): string {
 	return createHash("sha256").update(fs.readFileSync(pathname)).digest("hex");
 }
 
-function fileIdentity(pathname: string): SessionStorageFileIdentity & { ctimeNs: bigint } {
+function fileIdentity(pathname: string): SessionDerivedFileIdentity {
 	const stat = fs.lstatSync(pathname, { bigint: true });
 	return {
 		dev: stat.dev,
@@ -64,6 +64,7 @@ function fileIdentity(pathname: string): SessionStorageFileIdentity & { ctimeNs:
 		size: Number(stat.size),
 		mtimeNs: stat.mtimeNs,
 		ctimeNs: stat.ctimeNs,
+		...(stat.birthtimeNs > 0n ? { birthtimeNs: stat.birthtimeNs } : {}),
 		sha256: sha256File(pathname),
 	};
 }
@@ -147,6 +148,7 @@ async function authorize(
 		expect(spill.identity.size).toBe(observed.size);
 		expect(spill.identity.mtimeNs).toBe(observed.mtimeNs);
 		expect(spill.identity.ctimeNs).toBe(observed.ctimeNs);
+		expect(spill.identity.birthtimeNs).toBe(observed.birthtimeNs);
 		expect(spill.identity.sha256).toBe(observed.sha256);
 	}
 	return authorization;
@@ -238,6 +240,46 @@ describe("session derived artifact cleanup", () => {
 			},
 		);
 	}
+	// Rewriting the mode advances only ctime, like a same-content replacement that reuses the inode.
+	const advanceCtime = (pathname: string): void => {
+		const before = fs.statSync(pathname, { bigint: true });
+		const deadline = Date.now() + 3_000;
+		while (fs.statSync(pathname, { bigint: true }).ctimeNs === before.ctimeNs) {
+			if (Date.now() > deadline) throw new Error("ctime did not advance");
+			fs.chmodSync(pathname, Number(before.mode & 0o777n));
+		}
+	};
+
+	it.skipIf(process.platform === "win32").each(["before cleanup", "before native deletion"] as const)(
+		"refuses a spill whose ctime changed %s",
+		async phase => {
+			const fixture = makeFixture();
+			const spillPath = writeSpill(fixture, "idx", "authorized-index\n");
+			const authorization = await authorize(fixture, [spillPath]);
+			const authorized = authorization.spillFiles[0];
+			if (!authorized) throw new Error("Expected exactly one authorized spill file");
+			removeTranscript(fixture);
+			if (phase === "before cleanup") advanceCtime(spillPath);
+			else {
+				// The second absence check runs after validation, right before the native call.
+				const lstat = fs.lstatSync;
+				let checks = 0;
+				vi.spyOn(fs, "lstatSync").mockImplementation(((...args: Parameters<typeof fs.lstatSync>) => {
+					if (args[0] === fixture.transcriptPath && ++checks === 2) advanceCtime(spillPath);
+					return lstat(...args);
+				}) as typeof fs.lstatSync);
+			}
+			const error = expectPending(
+				await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization),
+			);
+			vi.restoreAllMocks();
+			expect(error.kind).toBe("identity");
+			const current = fileIdentity(spillPath);
+			expect(current.ctimeNs).not.toBe(authorized.identity.ctimeNs);
+			expect({ ...current, ctimeNs: authorized.identity.ctimeNs }).toEqual(authorized.identity);
+			expect(pathExists(authorized.plannedQuarantinePath)).toBe(false);
+		},
+	);
 
 	it("keeps spill files when a transcript reappears at the authorized pathname", async () => {
 		const fixture = makeFixture();
@@ -276,16 +318,13 @@ describe("session derived artifact cleanup", () => {
 		const retainedDir = path.join(fixture.root, "sessions-retained");
 		fs.renameSync(fixture.sessionsDir, retainedDir);
 		fs.mkdirSync(fixture.sessionsDir);
-		// Moving the file preserves the inode and content but may update ctime.
+		// Moving the file preserves its identity apart from ctime; the parent inode changes.
 		fs.renameSync(path.join(retainedDir, path.basename(spillPath)), spillPath);
 
 		const parentStat = fs.lstatSync(fixture.sessionsDir, { bigint: true });
 		expect(parentStat.dev).toBe(authorization.parentIdentity.dev);
 		expect(parentStat.ino).not.toBe(authorization.parentIdentity.ino);
-		expect(fileIdentity(spillPath)).toEqual({
-			...authorized.identity,
-			ctimeNs: fs.lstatSync(spillPath, { bigint: true }).ctimeNs,
-		});
+		expect({ ...fileIdentity(spillPath), ctimeNs: authorized.identity.ctimeNs }).toEqual(authorized.identity);
 		const stateBefore = directorySnapshot(fixture.sessionsDir);
 
 		const error = expectPending(
@@ -680,6 +719,72 @@ describe("session derived artifact cleanup", () => {
 		expect(directorySnapshot(fixture.sessionsDir)).toEqual(before);
 		expect(fs.readFileSync(spillB, "utf8")).toBe("tail\n");
 	});
+
+	for (const suffix of ["", ".recovery"]) {
+		it.skipIf(process.platform === "win32")(
+			`pins the fresh ctime for native unlink at quarantine${suffix}`,
+			async () => {
+				const fixture = makeFixture();
+				const spill = writeSpill(fixture, "idx", "same bytes\n");
+				const authorization = await authorize(fixture, [spill]);
+				const authorized = authorization.spillFiles[0];
+				if (!authorized) throw new Error("Expected one authorized spill");
+				removeTranscript(fixture);
+				const target = authorized.plannedQuarantinePath + suffix;
+				fs.renameSync(spill, target);
+				advanceCtime(target);
+				const birthtime = fileIdentity(target).birthtimeNs;
+				const lstat = fs.lstatSync;
+				let checks = 0;
+				vi.spyOn(fs, "lstatSync").mockImplementation(((...args: Parameters<typeof fs.lstatSync>) => {
+					if (args[0] === fixture.transcriptPath && ++checks === 2) advanceCtime(target);
+					return lstat(...args);
+				}) as typeof fs.lstatSync);
+				const result = await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization);
+				const error = expectPending(result);
+				expect(error.message).toBe(
+					birthtime === undefined || birthtime !== authorized.identity.birthtimeNs
+						? "Derived artifact identity_mismatch"
+						: "Derived artifact deletion rejected: identity_mismatch",
+				);
+				expect(fs.readFileSync(target, "utf8")).toBe("same bytes\n");
+			},
+		);
+
+		it.each([
+			"changed",
+			"missing",
+		] as const)(`preserves a detached spill at quarantine${suffix} with changed ctime and %s creation evidence`, async evidence => {
+			const fixture = makeFixture();
+			const spill = writeSpill(fixture, "idx", "same bytes\n");
+			const original = fileIdentity(spill);
+			let detached = false;
+			// Simulate reuse without relying on the filesystem to recycle a particular inode.
+			const generation = <T extends fs.Stats | fs.BigIntStats | undefined>(stat: T): T => {
+				if (stat?.dev === original.dev && stat.ino === original.ino) {
+					Object.defineProperty(stat, "birthtimeNs", { value: evidence === "missing" ? 0n : detached ? 2n : 1n });
+					Object.defineProperty(stat, "ctimeNs", { value: original.ctimeNs - (detached ? 0n : 1n) });
+				}
+				return stat;
+			};
+			const lstat = fs.lstatSync.bind(fs);
+			const fstat = fs.fstatSync.bind(fs);
+			vi.spyOn(fs, "lstatSync").mockImplementation(((pathname: fs.PathLike, options?: unknown) =>
+				generation(lstat(pathname, options as never))) as typeof fs.lstatSync);
+			vi.spyOn(fs, "fstatSync").mockImplementation(((fd: number, options?: unknown) =>
+				generation(fstat(fd, options as never))) as typeof fs.fstatSync);
+			const authorization = await authorize(fixture, [spill]);
+			const authorized = authorization.spillFiles[0];
+			if (!authorized) throw new Error("Expected one authorized spill");
+			removeTranscript(fixture);
+			const target = authorized.plannedQuarantinePath + suffix;
+			fs.renameSync(spill, target);
+			detached = true;
+			const result = await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization);
+			expect(expectPending(result).message).toBe("Derived artifact identity_mismatch");
+			expect(fs.readFileSync(target, "utf8")).toBe("same bytes\n");
+		});
+	}
 
 	it("cleans a detached spill at its planned quarantine path when the original path is absent", async () => {
 		const fixture = makeFixture();
