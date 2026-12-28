@@ -5753,7 +5753,7 @@ fn immutable_artifact_open_error(error: &std::io::Error) -> &'static str {
 }
 
 #[cfg(target_os = "linux")]
-/// Do not require CAP_DAC_READ_SEARCH for linkat(AT_EMPTY_PATH). Start at
+/// Do not require `CAP_DAC_READ_SEARCH` for `linkat(AT_EMPTY_PATH)`. Start at
 /// the kernel procfs root, not an arbitrary fd directory or a proc subtree.
 /// Resolve the current thread's fd directory without crossing a mount or
 /// following a magic link. Only the final numeric fd is a magic link.
