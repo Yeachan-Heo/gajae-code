@@ -2362,6 +2362,45 @@ test("branch renews revision authority on commit and preserves it on cancellatio
 	}
 });
 
+test("a native branch renews revision authority when the provider session ID is pinned", async () => {
+	const { cwd, agentDir, root } = await workspace();
+	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+	cleanups.push(async () => authStorage.close());
+	const manager = SessionManager.create(cwd, path.join(cwd, "transcripts"), undefined, "exempt");
+	const entries = ["first", "second", "third"].map(content =>
+		manager.appendMessage({ role: "user", content, timestamp: Date.now() }),
+	);
+	await manager.ensureOnDisk();
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		authStorage,
+		storage: { manager },
+		providerSessionId: "pinned-provider-id",
+		systemPrompt: ["Trusted prompt"],
+		trustedPromptOnly: true,
+		disableExtensionDiscovery: true,
+		enableMCP: false,
+		enableLsp: false,
+		slashCommands: [],
+	});
+	try {
+		const ids = [manager.getSessionId()];
+		for (const [entryId, selectedText] of [
+			[entries[2]!, "third"],
+			[entries[1]!, "second"],
+		] as const) {
+			expect(await embedded.branch(entryId)).toEqual({ selectedText, cancelled: false });
+			expect(embedded.session.sessionId).toBe("pinned-provider-id");
+			ids.push(manager.getSessionId());
+		}
+		expect(new Set(ids).size).toBe(3);
+	} finally {
+		await embedded.session.dispose();
+		await embedded.releaseResources();
+	}
+});
+
 test("branch-pending sessions defer the default profile until the published branch applies it", async () => {
 	const { agentDir, cwd } = await workspace();
 	await Bun.write(path.join(agentDir, "config.yml"), YAML.stringify({ modelProfile: { default: "fast" } }));
