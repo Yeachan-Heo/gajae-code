@@ -7966,14 +7966,12 @@ export class TUI extends Container {
 				mappedBody = true;
 			}
 		}
-		// Compare after header remapping. An active editor can displace later
-		// text even when only rows outside its cursor reflow. Keep cursorless
-		// inspection reversible on cursor-retaining hosts until a split.
+		// A cursorless layout can temporarily trade header space for a picker.
+		// Once the header is exhausted, even an editor without an IME marker
+		// (e.g. autocomplete) can displace settled rows on the next split.
 		const editorCanReflow =
 			this.terminal.resizeReflow === "all" ||
-			(this.terminal.resizeReflow === "except-cursor" &&
-				cursorPos !== null &&
-				cursorPos.row >= nextTranscriptLineCount);
+			(this.terminal.resizeReflow === "except-cursor" && (bodyStart === 0 || cursorPos !== null));
 		if (
 			this.#inspectionSource?.kind === "suffix" &&
 			(width < frontierPreviousWidth || (editorCanReflow && naturalViewportTop > this.#nativeScrollbackViewportTop))

@@ -573,6 +573,7 @@ describe("anchored conversation during normal CLI interaction", () => {
 		"border after header swap",
 		"border with retained cursor",
 		"border with retained cursor and margin",
+		"border with retained cursor and autocomplete",
 	]) {
 		it(`keeps the last body fragment once when a split reaches the editor (${shape})`, async () => {
 			const retained = shape.startsWith("border with retained cursor");
@@ -600,7 +601,11 @@ describe("anchored conversation during normal CLI interaction", () => {
 					return compact
 						? [`${CURSOR_MARKER}edit`, "=".repeat(width)]
 						: border
-							? ["-".repeat(width), `${CURSOR_MARKER}edit`, "=".repeat(width)]
+							? [
+									"-".repeat(width),
+									shape.endsWith("autocomplete") ? "edit" : `${CURSOR_MARKER}edit`,
+									"=".repeat(width),
+								]
 							: ["1", "2", `${CURSOR_MARKER}3`];
 				},
 				invalidate() {},
