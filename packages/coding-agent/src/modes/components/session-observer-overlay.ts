@@ -209,6 +209,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#richEntries: TranscriptViewerEntry[] = [];
 	#richComponents: Component[] = [];
 	#expandedBlocks = new Set<string>();
+	#collapsedBlocks = new Set<string>();
 	#recency = new Map<string, number>();
 	#recencySeq = 0;
 	#previewQueued = false;
@@ -1287,6 +1288,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		const baseId = block.primaryEntryId ?? block.entryId ?? `block:${index}`;
 		const expandable = this.#blockExpandable(block);
 		if (this.#expandedBlocks.has(baseId)) this.#applyBlockExpanded(block, true);
+		else if (this.#collapsedBlocks.has(baseId)) this.#applyBlockExpanded(block, false);
 		return {
 			id: baseId,
 			kind: block.kind,
@@ -1299,8 +1301,13 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			renderMainLines: width => block.components.flatMap(component => component.render(width)),
 			toggleExpanded: expandable
 				? expanded => {
-						if (expanded) this.#expandedBlocks.add(baseId);
-						else this.#expandedBlocks.delete(baseId);
+						if (expanded) {
+							this.#expandedBlocks.add(baseId);
+							this.#collapsedBlocks.delete(baseId);
+						} else {
+							this.#expandedBlocks.delete(baseId);
+							this.#collapsedBlocks.add(baseId);
+						}
 						this.#applyBlockExpanded(block, expanded);
 					}
 				: undefined,

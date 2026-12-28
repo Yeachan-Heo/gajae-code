@@ -647,6 +647,17 @@ export function buildTranscriptComponents(
 						if (assistantComponent instanceof AssistantMessageComponent) {
 							readToolCallAssistantComponents.set(content.id, assistantComponent);
 						}
+						if (!readGroup) {
+							readGroup = new ReadToolGroupComponent({ showContentPreview: host.readToolResultPreview });
+							readGroup.setExpanded(host.toolOutputExpanded);
+							readGroupBlock = push([readGroup], {
+								entryId,
+								primaryEntryId: entryId ? `${entryId}:read` : `tool:${content.id}`,
+								kind: "tool",
+								message,
+							});
+						}
+						readGroup.updateArgs(normalizedArgs, content.id);
 					}
 					continue;
 				}
@@ -668,7 +679,7 @@ export function buildTranscriptComponents(
 						editAllowFuzzy: host.editAllowFuzzy,
 					},
 					tool,
-					host.requestEntryRender ? entryRenderUi(host, entryId) : host.ui,
+					host.requestEntryRender ? entryRenderUi(host, `tool:${content.id}`) : host.ui,
 					host.cwd,
 					content.id,
 				);

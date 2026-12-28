@@ -839,6 +839,69 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 		}
 	});
 
+	test("renders pending read calls before their results arrive", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "observer-pending-read-"));
+		try {
+			const file = path.join(dir, "session.jsonl");
+			await Bun.write(
+				file,
+				source(
+					"observed",
+					`${assistantRecord("assistant-read", [
+						{ type: "text", text: "Reading..." },
+						{ type: "toolCall", id: "read-pending", name: "read", arguments: { path: "src/pending-read.ts" } },
+					])}\n`,
+				),
+			);
+			const overlay = observer(file);
+			try {
+				const text = overlay.renderEmbedded(100, 1_000).lines.join("\n");
+				expect(Bun.stripANSI(text)).toContain("src/pending-read.ts");
+				expect(text).toContain(theme.status.pending);
+			} finally {
+				overlay.dispose();
+			}
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("preserves explicit collapsed state across component rebuilds", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "observer-collapsed-rebuild-"));
+		try {
+			const file = path.join(dir, "session.jsonl");
+			await Bun.write(
+				file,
+				source(
+					"observed",
+					`${assistantRecord("assistant-thinking", [
+						{ type: "thinking", thinking: "Secret reasoning block" },
+						{ type: "text", text: "Answer paragraph" },
+					])}\n`,
+				),
+			);
+			const overlay = observer(file);
+			try {
+				overlay.renderEmbedded(100, 1_000);
+				overlay.handleInput(" ");
+				overlay.handleInput(" ");
+				const collapsed = Bun.stripANSI(overlay.renderEmbedded(100, 1_000).lines.join("\n"));
+				expect(collapsed).toContain("Thinking...");
+				expect(collapsed).not.toContain("Secret reasoning block");
+				await fsAsync.appendFile(file, `${record("follow-up", "new message")}\n`);
+				overlay.refreshFromRegistry();
+				const rebuilt = Bun.stripANSI(overlay.renderEmbedded(100, 1_000).lines.join("\n"));
+				expect(rebuilt).toContain("Thinking...");
+				expect(rebuilt).not.toContain("Secret reasoning block");
+				expect(rebuilt).toContain("new message");
+			} finally {
+				overlay.dispose();
+			}
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	test("keeps live tool progress partial during observed tool execution", () => {
 		const liveTools: NonNullable<ObservableSession["liveTools"]> = new Map([
 			[

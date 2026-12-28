@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
-import { Container, visibleWidth } from "@gajae-code/tui";
+import { Container, ImageProtocol, setTerminalImageProtocol, TERMINAL, visibleWidth } from "@gajae-code/tui";
 import { Settings } from "../src/config/settings";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
 import { buildTranscriptComponents, type TranscriptRenderHost } from "../src/modes/components/transcript-components";
@@ -312,6 +312,51 @@ describe("Agent Hub main-transcript parity", () => {
 			expect(after).toContain("Result submitted.");
 			overlay.dispose();
 		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("routes tool component repaint requests to the tool entry id", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-tool-repaint-"));
+		const originalImageProtocol = TERMINAL.imageProtocol;
+		try {
+			setTerminalImageProtocol(ImageProtocol.Kitty);
+			const webpBase64 = Buffer.from(
+				await Bun.file(path.join(import.meta.dir, "../../../assets/tool-image-fixture.webp")).arrayBuffer(),
+			).toBase64();
+			const repainted = Promise.withResolvers<string | undefined>();
+			const timeout = Promise.withResolvers<string>();
+			const timer = setTimeout(() => timeout.resolve("timeout"), 1_000);
+			timer.unref?.();
+			try {
+				const host: TranscriptRenderHost = {
+					ui: { requestRender: () => {}, requestLayoutRender: () => {} },
+					cwd: "/repo",
+					hideThinkingBlock: false,
+					toolOutputExpanded: false,
+					showImages: true,
+					readToolResultPreview: false,
+					getToolByName: () => undefined,
+					requestEntryRender: entryId => repainted.resolve(entryId),
+				};
+				const messages = [
+					assistant("assistant-view", [{ type: "toolCall", id: "view-1", name: "view_image", arguments: {} }]),
+					{
+						role: "toolResult",
+						toolCallId: "view-1",
+						toolName: "view_image",
+						content: [{ type: "image", data: webpBase64, mimeType: "image/webp" }],
+						isError: false,
+						timestamp: 2,
+					} as unknown as AgentMessage,
+				];
+				buildTranscriptComponents(messages, host, { entryIds: ["entry-1", "entry-2"] });
+				expect(await Promise.race([repainted.promise, timeout.promise])).toBe("tool:view-1");
+			} finally {
+				clearTimeout(timer);
+			}
+		} finally {
+			setTerminalImageProtocol(originalImageProtocol);
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	});
