@@ -1712,6 +1712,8 @@ export interface DiscoveryCatalogRefresher {
 		mode: "offline" | "online" | "online-if-uncached",
 		credentialSessionId?: string,
 		after?: Promise<unknown>,
+		signal?: AbortSignal,
+		onCommitPublished?: () => void,
 	): Promise<void>;
 	refreshProvider(
 		providerId: string,
@@ -1738,7 +1740,7 @@ export function reloadAtCommit(
 		hold: stagedFile => {
 			if (queued) return;
 			const clearPending = markProviderReloadPending(stagedFile);
-			queued = registry.refresh("offline", credentialSessionId, written.promise).then(clearPending);
+			queued = registry.refresh("offline", credentialSessionId, written.promise, undefined, clearPending);
 			queued.catch(() => undefined);
 		},
 		release: () => written.resolve(),

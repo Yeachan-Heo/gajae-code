@@ -4615,7 +4615,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		}
 
-		test("a fresh registry refuses an unrelated default after rename until the committing reload settles", async () => {
+		test.each(["published", "disposed"])("a fresh registry requires publication after rename (%s)", async outcome => {
 			const provider = "fixture-commit";
 			await seedProviders({ [provider]: OLD });
 			using hosts = recordHosts(() => ["fallback-model"]);
@@ -4638,10 +4638,17 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				const error = await startupError(options());
 				expect(error.message).toContain("is no longer available after its provider configuration changed");
 				expect(hosts.seen).toContain(NEW);
+				if (outcome === "disposed") await previous.dispose();
 			} finally {
 				commit.release();
 				await commit.reload();
 				await previous.dispose();
+			}
+			if (outcome === "disposed") {
+				expect((await startupError(options())).message).toContain(
+					"is no longer available after its provider configuration changed",
+				);
+				return;
 			}
 			const { session } = await createAgentSession(options());
 			try {

@@ -33,7 +33,7 @@ afterEach(() => {
 });
 
 describe("model discovery credential scopes", () => {
-	for (const mode of ["offline", "static"] as const) {
+	for (const mode of ["offline", "static", "profile", "staged"] as const) {
 		test(`a non-commit ${mode} reload fences saved selections from queue admission through publication`, async () => {
 			using tempDir = TempDir.createSync("@gjc-saved-listing-reload-");
 			const modelsPath = path.join(tempDir.path(), "models.yml");
@@ -61,6 +61,35 @@ describe("model discovery credential scopes", () => {
 				const before = await registry.waitForSavedModelListings(provider);
 				expect(registry.find(provider, "saved-model")?.baseUrl).toContain("before.example.test");
 				await writeCatalog("after", 1_700_000_010);
+				if (mode === "staged") {
+					const stage = await registry.stageModelsConfigReload({
+						path: modelsPath,
+						text: await Bun.file(modelsPath).text(),
+						identity: "new-host",
+					});
+					try {
+						stage.commit();
+						expect(before()).toBe(false);
+						expect(registry.find(provider, "saved-model")?.baseUrl).toContain("after.example.test");
+						const during = registry.captureSavedModelListings(provider);
+						stage.rollback();
+						expect(during()).toBe(false);
+						expect(registry.find(provider, "saved-model")?.baseUrl).toContain("before.example.test");
+					} finally {
+						stage.rollback();
+					}
+					return;
+				}
+				if (mode === "profile") {
+					await registry.saveCustomModelProfile("selection", {
+						display_name: "Selection",
+						required_providers: [provider],
+						model_mapping: { default: `${provider}/saved-model` },
+					});
+					expect(before()).toBe(false);
+					expect(registry.find(provider, "saved-model")?.baseUrl).toContain("after.example.test");
+					return;
+				}
 				const reload = mode === "offline" ? registry.refresh("offline") : registry.refreshStatic();
 				const during = registry.captureSavedModelListings(provider);
 				expect(before()).toBe(false);

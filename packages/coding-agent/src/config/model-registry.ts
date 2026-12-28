@@ -3291,6 +3291,9 @@ export class ModelRegistry {
 	}
 
 	#swapReloadableState(other: ModelRegistry): void {
+		// Invalidate selections on the provisional swap and again if publication rolls back.
+		this.#fullListingGeneration++;
+		other.#fullListingGeneration++;
 		[this.#models, other.#models] = [other.#models, this.#models];
 		[this.#configuredCopilotModels, other.#configuredCopilotModels] = [
 			other.#configuredCopilotModels,
@@ -4148,6 +4151,7 @@ export class ModelRegistry {
 		credentialSessionId?: string,
 		after?: Promise<unknown>,
 		signal?: AbortSignal,
+		onCommitPublished?: () => void,
 	): Promise<void> {
 		if (this.#disposed) return;
 		let commitGateAdmitted: PromiseWithResolvers<void> | undefined;
@@ -4216,6 +4220,8 @@ export class ModelRegistry {
 			} finally {
 				this.#resumeRebuild();
 			}
+			// Disposal can resolve a queued refresh without ever publishing the new catalog.
+			if (commitGate && !this.#disposed && !configFailed) onCommitPublished?.();
 			// A later complete reload republished the config a failed commit reload left unapplied.
 			if (
 				!configFailed &&
@@ -6261,6 +6267,8 @@ export class ModelRegistry {
 			this.#invalidateCanonicalIndex();
 			return;
 		}
+		// This profile write can also adopt provider rows changed by another process.
+		this.#fullListingGeneration++;
 		this.#reloadStaticModels();
 	}
 	applyConfiguredModelBindings(targetSettings: Settings): void {
