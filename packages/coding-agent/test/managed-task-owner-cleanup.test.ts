@@ -491,12 +491,13 @@ describe("managed task-artifact owner cleanup", () => {
 			.readdirSync(receiptsDirectory)
 			.find(name => name.startsWith("gc-retirement-") && name.endsWith("-prepared.json"));
 		if (!preparedName) throw new Error("Missing prepared owner receipt");
-		const preparedRecord = JSON.parse(fs.readFileSync(path.join(receiptsDirectory, preparedName), "utf8")) as {
+		const preparedRecord = JSON.parse(await Bun.file(path.join(receiptsDirectory, preparedName)).text()) as {
 			taskArtifactOwnerDeletionEvidence: { volumeGuid?: string; locator: { directoryDev: string } };
 		};
 		const evidence = preparedRecord.taskArtifactOwnerDeletionEvidence;
 		const preparedPath = path.join(managedInternalDirectory(fixture.scope), MANAGED_RECEIPTS_DIRECTORY, preparedName);
-		fs.writeFileSync(preparedPath, `${JSON.stringify(preparedRecord)}\n`, { mode: 0o600 });
+		await Bun.write(preparedPath, `${JSON.stringify(preparedRecord)}\n`);
+		fs.chmodSync(preparedPath, 0o600);
 		fs.rmSync(receiptsDirectory, { recursive: true, force: true });
 		const originalRemove = native.exactRemoveDirectoryTree;
 		const removeTree = vi.spyOn(native, "exactRemoveDirectoryTree").mockImplementation((pathname, tree, options) => {
@@ -513,7 +514,7 @@ describe("managed task-artifact owner cleanup", () => {
 		expect(liveDev).not.toBe(oldDev);
 		const tombstoneName = `${crypto.createHash("sha256").update("windows-old-authorization").digest("hex")}.json`;
 		const tombstonePath = path.join(managedInternalDirectory(fixture.scope), "tombstones", tombstoneName);
-		fs.writeFileSync(
+		await Bun.write(
 			tombstonePath,
 			`${JSON.stringify({
 				schemaVersion: 2,
@@ -541,13 +542,13 @@ describe("managed task-artifact owner cleanup", () => {
 					},
 				],
 			})}\n`,
-			{ mode: 0o600 },
 		);
+		fs.chmodSync(tombstonePath, 0o600);
 		await expect(prepareManagedSessionScopeForWrite(fixture.scope)).resolves.toMatchObject({ kind: "resolved" });
 		const tombstones = path.join(managedInternalDirectory(fixture.scope), "tombstones");
 		const completedName = fs.readdirSync(tombstones).find(name => name.includes(".cleanup-completed-"));
 		if (!completedName) throw new Error("Missing completed cleanup receipt");
-		const completed = JSON.parse(fs.readFileSync(path.join(tombstones, completedName), "utf8")) as {
+		const completed = JSON.parse(await Bun.file(path.join(tombstones, completedName)).text()) as {
 			target: { identity: { dev: string } };
 			taskArtifactOwnerDeletionEvidence: { locator: { directoryDev: string } };
 			taskArtifactOwnerRetirementOutcome: { evidence: { locator: { directoryDev: string } } };
