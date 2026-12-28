@@ -301,15 +301,15 @@ export class ArtifactSearchIndex {
 
 	/** Snapshot getters inside the same guard as the callback. A reader can
 	 * close the scope, but cannot mutate rows while a search holds their IDs. */
-	#snapshot(id: string): ArtifactCommittedRecord | null {
+	#snapshot(id: string): ArtifactCommittedRecord | null | undefined {
 		this.#assertOpen();
 		this.#reading = true;
 		try {
 			const raw = this.#readCommitted(this.#sessionId, id);
 			if (raw == null) return null;
 			const record = parseCommittedRecord(raw);
-			if (!record || record.id !== id) throw new Error("artifact_search_invalid_record");
-			return record;
+			// Only a thrown read is transient. A malformed snapshot cannot own a row.
+			return record?.id === id ? record : undefined;
 		} finally {
 			this.#reading = false;
 			this.#assertOpen();
@@ -331,6 +331,7 @@ export class ArtifactSearchIndex {
 		const record = this.#snapshot(id);
 		if (!record) {
 			this.#removeIndexed(id);
+			if (record === undefined) throw new Error("artifact_search_invalid_record");
 			return { status: "not_committed" };
 		}
 		const bytes = Buffer.byteLength(record.body, "utf8");
@@ -563,7 +564,7 @@ export class ArtifactSearchIndex {
 	}
 
 	#revalidate(row: SearchRow): "valid" | "stale" | "unavailable" {
-		let record: ArtifactCommittedRecord | null;
+		let record: ArtifactCommittedRecord | null | undefined;
 		try {
 			record = this.#snapshot(row.artifactId);
 		} catch {

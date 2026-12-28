@@ -502,6 +502,17 @@ describe("ArtifactSearchIndex", () => {
 		}
 	});
 
+	it("evicts mismatched identities instead of repeatedly exhausting a bounded scan", () => {
+		let mismatch = false;
+		const index = createIndex("session-a", (_session, id) => record(mismatch && id !== "5" ? "9" : id, "alpha"));
+		for (const id of ["1", "2", "3", "4", "5"]) index.index(id);
+		mismatch = true;
+		expect(fulltextIds(index.search("alpha", { limit: 1 }))).toEqual([]);
+		expect(fulltextIds(index.search("alpha", { limit: 1 }))).toEqual(["5"]);
+		mismatch = false;
+		expect(fulltextIds(index.search("alpha"))).toEqual(["5"]);
+	});
+
 	it("isolates a throwing body getter without evicting the committed row", () => {
 		let unavailable = false;
 		const index = createIndex("session-a", (_session, id) => ({
