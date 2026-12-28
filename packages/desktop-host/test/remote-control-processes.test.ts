@@ -163,22 +163,23 @@ async function createConversations(root: string, agentDir: string, workspace: st
 		dataDir: root,
 		emit: frame => frames.push(frame),
 		createSession: async (options: CreateAgentSessionOptions) => {
-			const result = await createAgentSession({
-				...options,
-				extensions: [],
-				model,
-				systemPrompt: ["Test"],
-				toolNames: [],
-				skills: [],
-				rules: [],
-				contextFiles: [],
-				promptTemplates: [],
-				slashCommands: [],
-				enableMcpAutoload: false,
-				enableLsp: false,
-				skipPythonPreflight: true,
-				deferOptionalModelRefresh: true,
-			});
+			const result = await createAgentSession(
+				Object.assign(options, {
+					extensions: [],
+					model,
+					systemPrompt: ["Test"],
+					toolNames: [],
+					skills: [],
+					rules: [],
+					contextFiles: [],
+					promptTemplates: [],
+					slashCommands: [],
+					enableMcpAutoload: false,
+					enableLsp: false,
+					skipPythonPreflight: true,
+					deferOptionalModelRefresh: true,
+				} satisfies typeof options),
+			);
 			result.session.modelRegistry.authStorage.setRuntimeApiKey(model.provider, "fixture-only");
 			result.session.settings.set("compaction.enabled", false);
 			created.push(result);

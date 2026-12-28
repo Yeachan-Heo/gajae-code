@@ -76,7 +76,9 @@ async function fixture() {
 			dataDir,
 			emit: frame => frames.push(frame),
 			createSession: async options => {
-				const result = await createAgentSession({ ...options, extensions: [] });
+				const result = await createAgentSession(
+					Object.assign(options, { extensions: [] } satisfies typeof options),
+				);
 				created.push(result);
 				return result;
 			},

@@ -165,33 +165,34 @@ async function launchFinalView({
 	const created: CreateAgentSessionResult[] = [];
 	const fixture = await launch({
 		createSession: async options => {
-			const result = await createAgentSession({
-				...options,
-				// Resume may explicitly retain the existing provider/logical identity.
-				// The public SDK then scopes jobs to provider+file rather than the initial
-				// default endpoint; neither job ownership nor exact-view identity is bypassed.
-				...(explicitResumeProviderScope && created.length > 0
-					? { providerSessionId: options.sessionManager?.getSessionId() }
-					: {}),
-				model,
-				extensions: onSessionStart
-					? [
-							...extensions,
-							extension => extension.on("session_start", (_event, context) => onSessionStart(context)),
-						]
-					: extensions,
-				systemPrompt: ["Test"],
-				toolNames: [],
-				skills: [],
-				rules: [],
-				contextFiles: [],
-				promptTemplates: [],
-				slashCommands: [],
-				enableMcpAutoload: false,
-				enableLsp: false,
-				skipPythonPreflight: true,
-				deferOptionalModelRefresh: true,
-			});
+			const result = await createAgentSession(
+				Object.assign(options, {
+					// Resume may explicitly retain the existing provider/logical identity.
+					// The public SDK then scopes jobs to provider+file rather than the initial
+					// default endpoint; neither job ownership nor exact-view identity is bypassed.
+					...(explicitResumeProviderScope && created.length > 0
+						? { providerSessionId: options.sessionManager?.getSessionId() }
+						: {}),
+					model,
+					extensions: onSessionStart
+						? [
+								...extensions,
+								extension => extension.on("session_start", (_event, context) => onSessionStart(context)),
+							]
+						: extensions,
+					systemPrompt: ["Test"],
+					toolNames: [],
+					skills: [],
+					rules: [],
+					contextFiles: [],
+					promptTemplates: [],
+					slashCommands: [],
+					enableMcpAutoload: false,
+					enableLsp: false,
+					skipPythonPreflight: true,
+					deferOptionalModelRefresh: true,
+				} satisfies typeof options),
+			);
 			result.session.modelRegistry.authStorage.setRuntimeApiKey(model.provider, "fixture-only");
 			result.session.settings.set("compaction.enabled", false);
 			result.session.settings.set("retry.enabled", false);
@@ -304,7 +305,9 @@ describe("desktop workspace layout", () => {
 				options.authStorage.setRuntimeApiKey(model.provider, "local-close-only");
 				options.settings.override("compaction.enabled", false);
 				options.settings.override("retry.enabled", false);
-				const result = await createAgentSession({ ...options, model, extensions: [] });
+				const result = await createAgentSession(
+					Object.assign(options, { model, extensions: [] } satisfies typeof options),
+				);
 				vi.spyOn(result.session, "generateAutoSessionTitle").mockResolvedValue({
 					kind: "skipped",
 					reason: "disabled",

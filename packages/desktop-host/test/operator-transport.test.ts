@@ -154,27 +154,28 @@ async function fixture() {
 		options.settings.override("compaction.enabled", false);
 		options.settings.override("retry.enabled", false);
 		options.settings.override("bash.autoBackground.enabled", false);
-		const result = await createAgentSession({
-			...options,
-			model,
-			agentId: crypto.randomUUID(),
-			extensions: [],
-			additionalExtensionPaths: [],
-			hookPaths: [],
-			disableExtensionDiscovery: true,
-			toolNames: [],
-			skills: [],
-			rules: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			workspaceTree: { rootPath: projectPath, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
-			enableMCP: false,
-			enableMcpAutoload: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-			deferOptionalModelRefresh: true,
-		});
+		const result = await createAgentSession(
+			Object.assign(options, {
+				model,
+				agentId: crypto.randomUUID(),
+				extensions: [],
+				additionalExtensionPaths: [],
+				hookPaths: [],
+				disableExtensionDiscovery: true,
+				toolNames: [],
+				skills: [],
+				rules: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				workspaceTree: { rootPath: projectPath, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+				enableMCP: false,
+				enableMcpAutoload: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				deferOptionalModelRefresh: true,
+			} satisfies typeof options),
+		);
 		// Preserve actual SDK objects and factory UI setup. Only forbid provider entry.
 		vi.spyOn(result.session.agent, "streamFn").mockImplementation(() => {
 			throw new Error("No provider turns are allowed in operator transport tests");

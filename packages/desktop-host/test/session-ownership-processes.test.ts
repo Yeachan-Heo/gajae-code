@@ -100,22 +100,23 @@ async function fixture(options: { releaseTimings?: Partial<ReleaseTimings> } = {
 	const frames: DesktopFrame[] = [];
 	const created: CreateAgentSessionResult[] = [];
 	const createSession = async (options: CreateAgentSessionOptions) => {
-		const result = await createAgentSession({
-			...options,
-			extensions: [],
-			model,
-			systemPrompt: ["Test"],
-			toolNames: [],
-			skills: [],
-			rules: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMcpAutoload: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-			deferOptionalModelRefresh: true,
-		});
+		const result = await createAgentSession(
+			Object.assign(options, {
+				extensions: [],
+				model,
+				systemPrompt: ["Test"],
+				toolNames: [],
+				skills: [],
+				rules: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMcpAutoload: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				deferOptionalModelRefresh: true,
+			} satisfies typeof options),
+		);
 		result.session.modelRegistry.authStorage.setRuntimeApiKey(model.provider, "fixture-only");
 		result.session.settings.set("compaction.enabled", false);
 		result.session.settings.set("retry.enabled", false);

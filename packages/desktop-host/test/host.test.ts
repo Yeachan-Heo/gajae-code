@@ -342,17 +342,18 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 							}
 						}
 					}
-					const result = await createAgentSession({
-						...factoryOptions,
-						extensions: [
-							extension => {
-								if (candidate && options.beforeBranch)
-									extension.on("session_before_branch", () => options.beforeBranch!());
-								if (options.onSessionStart)
-									extension.on("session_start", (_event, context) => options.onSessionStart!(context));
-							},
-						],
-					});
+					const result = await createAgentSession(
+						Object.assign(factoryOptions, {
+							extensions: [
+								extension => {
+									if (candidate && options.beforeBranch)
+										extension.on("session_before_branch", () => options.beforeBranch!());
+									if (options.onSessionStart)
+										extension.on("session_start", (_event, context) => options.onSessionStart!(context));
+								},
+							],
+						} satisfies typeof factoryOptions),
+					);
 					sessions.push(result);
 					if (!candidate && options.profileFailureSecret) {
 						result.session.settings.set("modelProfile.default", options.profileFailureSecret);

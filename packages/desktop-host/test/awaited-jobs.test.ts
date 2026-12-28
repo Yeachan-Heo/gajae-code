@@ -102,40 +102,41 @@ async function fixture(options: { launchAt: number; holdFirstCall?: boolean }) {
 	/** The id of each job the `launch` tool registered. */
 	const jobIds: string[] = [];
 	const createSession = async (input: CreateAgentSessionOptions) => {
-		const result = await createAgentSession({
-			...input,
-			extensions: [],
-			model,
-			systemPrompt: ["Test"],
-			toolNames: ["launch"],
-			customTools: [
-				{
-					name: "launch",
-					label: "Launch",
-					description: "Launch a background job this turn waits for",
-					parameters: z.object({}),
-					execute: async () => {
-						const manager = AsyncJobManager.instance();
-						if (!manager) throw new Error("The SDK session owns no background job manager");
-						const id = manager.register("bash", "awaited build", () => job.promise, {
-							await: true,
-							ownerId: MAIN_AGENT_ID,
-						});
-						jobIds.push(id);
-						return { content: [{ type: "text" as const, text: `Started ${id}` }] };
+		const result = await createAgentSession(
+			Object.assign(input, {
+				extensions: [],
+				model,
+				systemPrompt: ["Test"],
+				toolNames: ["launch"],
+				customTools: [
+					{
+						name: "launch",
+						label: "Launch",
+						description: "Launch a background job this turn waits for",
+						parameters: z.object({}),
+						execute: async () => {
+							const manager = AsyncJobManager.instance();
+							if (!manager) throw new Error("The SDK session owns no background job manager");
+							const id = manager.register("bash", "awaited build", () => job.promise, {
+								await: true,
+								ownerId: MAIN_AGENT_ID,
+							});
+							jobIds.push(id);
+							return { content: [{ type: "text" as const, text: `Started ${id}` }] };
+						},
 					},
-				},
-			],
-			skills: [],
-			rules: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMcpAutoload: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-			deferOptionalModelRefresh: true,
-		});
+				],
+				skills: [],
+				rules: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMcpAutoload: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				deferOptionalModelRefresh: true,
+			} satisfies typeof input),
+		);
 		result.session.modelRegistry.authStorage.setRuntimeApiKey(model.provider, "fixture-only");
 		result.session.settings.set("compaction.enabled", false);
 		result.session.settings.set("retry.enabled", false);

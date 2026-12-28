@@ -80,26 +80,27 @@ async function fixture(model?: Model) {
 			hold.entered();
 			await hold.release;
 		}
-		const result = await createAgentSession({
-			...options,
-			extensions: [],
-			...(model
-				? {
-						model,
-						systemPrompt: ["Test"],
-						toolNames: [],
-						skills: [],
-						rules: [],
-						contextFiles: [],
-						promptTemplates: [],
-						slashCommands: [],
-						enableMcpAutoload: false,
-						enableLsp: false,
-						skipPythonPreflight: true,
-						deferOptionalModelRefresh: true,
-					}
-				: {}),
-		});
+		const result = await createAgentSession(
+			Object.assign(options, {
+				extensions: [],
+				...(model
+					? {
+							model,
+							systemPrompt: ["Test"],
+							toolNames: [],
+							skills: [],
+							rules: [],
+							contextFiles: [],
+							promptTemplates: [],
+							slashCommands: [],
+							enableMcpAutoload: false,
+							enableLsp: false,
+							skipPythonPreflight: true,
+							deferOptionalModelRefresh: true,
+						}
+					: {}),
+			} satisfies typeof options),
+		);
 		if (model) {
 			result.session.modelRegistry.authStorage.setRuntimeApiKey(model.provider, "fixture-only");
 			result.session.settings.set("compaction.enabled", false);

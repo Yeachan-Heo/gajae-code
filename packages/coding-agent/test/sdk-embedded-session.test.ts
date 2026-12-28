@@ -103,6 +103,7 @@ function stubManager(options: {
 		isManagedDestination: () => false,
 		getManagedLegacyLocalMigrationSource: () => null,
 		getSessionId: () => "session-id",
+		getSessionIdentityGeneration: () => 0,
 		buildSessionContext: () => ({}),
 		close: async () => {
 			closeCalls++;

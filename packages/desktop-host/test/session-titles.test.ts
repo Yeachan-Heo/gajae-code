@@ -55,18 +55,19 @@ describe("desktop automatic session titles", () => {
 					if (frame.type === "session" && frame.session.title === "Generated title") titlePublished.resolve();
 				},
 				createSession: async options => {
-					const result = await createAgentSession({
-						...options,
-						extensions: [
-							extension => {
-								extension.on("session_start", () => {
-									extensionStarts++;
-									extensionStarted.resolve();
-								});
-								if (inputHandler) extension.on("input", event => inputHandler(event.text));
-							},
-						],
-					});
+					const result = await createAgentSession(
+						Object.assign(options, {
+							extensions: [
+								extension => {
+									extension.on("session_start", () => {
+										extensionStarts++;
+										extensionStarted.resolve();
+									});
+									if (inputHandler) extension.on("input", event => inputHandler(event.text));
+								},
+							],
+						} satisfies typeof options),
+					);
 					sessions.push(result);
 					return result;
 				},

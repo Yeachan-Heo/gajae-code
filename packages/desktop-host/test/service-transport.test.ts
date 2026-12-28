@@ -354,38 +354,39 @@ async function fixture(
 			},
 		};
 		options.sessionManager.appendMessage(message);
-		const result = await createAgentSession({
-			...options,
-			model,
-			agentId: crypto.randomUUID(),
-			providerSessionId: crypto.randomUUID(),
-			credentialSessionId: crypto.randomUUID(),
-			extensions: [],
-			additionalExtensionPaths: [],
-			hookPaths: [],
-			disableExtensionDiscovery: true,
-			toolNames: allowMoveSession ? ["move_session"] : [],
-			skills: [],
-			rules: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			...(allowMoveSession
-				? {}
-				: {
-						workspaceTree: {
-							rootPath: projectPath,
-							rendered: "",
-							truncated: false,
-							totalLines: 0,
-							agentsMdFiles: [],
-						},
-					}),
-			enableMcpAutoload: true,
-			enableLsp: false,
-			skipPythonPreflight: true,
-			deferOptionalModelRefresh: true,
-		});
+		const result = await createAgentSession(
+			Object.assign(options, {
+				model,
+				agentId: crypto.randomUUID(),
+				providerSessionId: crypto.randomUUID(),
+				credentialSessionId: crypto.randomUUID(),
+				extensions: [],
+				additionalExtensionPaths: [],
+				hookPaths: [],
+				disableExtensionDiscovery: true,
+				toolNames: allowMoveSession ? ["move_session"] : [],
+				skills: [],
+				rules: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				...(allowMoveSession
+					? {}
+					: {
+							workspaceTree: {
+								rootPath: projectPath,
+								rendered: "",
+								truncated: false,
+								totalLines: 0,
+								agentsMdFiles: [],
+							},
+						}),
+				enableMcpAutoload: true,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				deferOptionalModelRefresh: true,
+			} satisfies typeof options),
+		);
 		vi.spyOn(result.session.agent, "streamFn").mockImplementation(() => {
 			throw new Error("Provider turns are forbidden in service transport fixtures");
 		});

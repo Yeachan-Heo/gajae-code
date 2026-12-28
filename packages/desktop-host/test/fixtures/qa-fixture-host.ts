@@ -185,17 +185,18 @@ export async function main(): Promise<void> {
 			// models.list, model.set and SDK requests must share this exact catalog.
 			// No replacement registry, fake session methods or stream overrides.
 			const services = await Bun.file(path.join(layout.root, "enable-services")).exists();
-			const result = await createAgentSession({
-				...options,
-				enableMcpAutoload: services,
-				enableLsp: services,
-				skipPythonPreflight: true,
-				skills: [],
-				rules: [],
-				contextFiles: [],
-				promptTemplates: [],
-				slashCommands: [],
-			});
+			const result = await createAgentSession(
+				Object.assign(options, {
+					enableMcpAutoload: services,
+					enableLsp: services,
+					skipPythonPreflight: true,
+					skills: [],
+					rules: [],
+					contextFiles: [],
+					promptTemplates: [],
+					slashCommands: [],
+				} satisfies typeof options),
+			);
 			// Fault injection targets the real runner's initialization boundary, not
 			// prompt or transport behavior. It is armed only by the owned test root.
 			if (await Bun.file(path.join(layout.root, "extension-init-failure")).exists()) {

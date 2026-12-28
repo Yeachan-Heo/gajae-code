@@ -283,30 +283,31 @@ async function fixture(retentionMs?: number, canonicalFactory = false) {
 		const control = heldAgent(model);
 		if (canonicalFactory) {
 			options.settings.override("bash.autoBackground.enabled", false);
-			const factory = await createAgentSession({
-				...options,
-				model,
-				agentId: owner,
-				extensions: [],
-				toolNames: [],
-				skills: [],
-				rules: [],
-				contextFiles: [],
-				promptTemplates: [],
-				slashCommands: [],
-				workspaceTree: {
-					rootPath: String(options.cwd),
-					rendered: "",
-					truncated: false,
-					totalLines: 0,
-					agentsMdFiles: [],
-				},
-				enableMCP: false,
-				enableMcpAutoload: false,
-				enableLsp: false,
-				skipPythonPreflight: true,
-				deferOptionalModelRefresh: true,
-			});
+			const factory = await createAgentSession(
+				Object.assign(options, {
+					model,
+					agentId: owner,
+					extensions: [],
+					toolNames: [],
+					skills: [],
+					rules: [],
+					contextFiles: [],
+					promptTemplates: [],
+					slashCommands: [],
+					workspaceTree: {
+						rootPath: String(options.cwd),
+						rendered: "",
+						truncated: false,
+						totalLines: 0,
+						agentsMdFiles: [],
+					},
+					enableMCP: false,
+					enableMcpAutoload: false,
+					enableLsp: false,
+					skipPythonPreflight: true,
+					deferOptionalModelRefresh: true,
+				} satisfies typeof options),
+			);
 			const observation = factory.jobObservation;
 			const manager = AsyncJobManager.instance();
 			if (!observation || !manager)

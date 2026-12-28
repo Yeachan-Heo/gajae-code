@@ -790,19 +790,20 @@ describe("desktop factory-bound MCP controls", () => {
 			emit: frame => frames.push(frame),
 			createSession: async options => {
 				if (holder) throw holder;
-				const result = await createAgentSession({
-					...options,
-					model: getBundledModel("openai", "gpt-4o-mini"),
-					extensions: [],
-					disableExtensionDiscovery: true,
-					enableMcpAutoload: true,
-					skills: [],
-					contextFiles: [],
-					promptTemplates: [],
-					slashCommands: [],
-					enableLsp: false,
-					toolNames: [],
-				});
+				const result = await createAgentSession(
+					Object.assign(options, {
+						model: getBundledModel("openai", "gpt-4o-mini"),
+						extensions: [],
+						disableExtensionDiscovery: true,
+						enableMcpAutoload: true,
+						skills: [],
+						contextFiles: [],
+						promptTemplates: [],
+						slashCommands: [],
+						enableLsp: false,
+						toolNames: [],
+					} satisfies typeof options),
+				);
 				created.push(result);
 				return result;
 			},

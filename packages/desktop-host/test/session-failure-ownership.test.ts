@@ -144,16 +144,17 @@ test("workspace close retires both question owners despite persistent publicatio
 			}
 		},
 		createSession: options =>
-			createAgentSession({
-				...options,
-				extensions: [
-					extension => {
-						extension.on("session_start", async (_event, context) => {
-							answers.push(await context.ui.confirm("Pending close question", "Continue?"));
-						});
-					},
-				],
-			}),
+			createAgentSession(
+				Object.assign(options, {
+					extensions: [
+						extension => {
+							extension.on("session_start", async (_event, context) => {
+								answers.push(await context.ui.confirm("Pending close question", "Continue?"));
+							});
+						},
+					],
+				} satisfies typeof options),
+			),
 	});
 	const first = await open();
 	const second = await call<DesktopSession>("session.create", { projectId: first.projectId });
@@ -199,16 +200,17 @@ test("mandatory shutdown settles both question owners before rejecting persisten
 			}
 		},
 		createSession: options =>
-			createAgentSession({
-				...options,
-				extensions: [
-					extension => {
-						extension.on("session_start", async (_event, context) => {
-							answers.push(await context.ui.confirm("Pending shutdown question", "Continue?"));
-						});
-					},
-				],
-			}),
+			createAgentSession(
+				Object.assign(options, {
+					extensions: [
+						extension => {
+							extension.on("session_start", async (_event, context) => {
+								answers.push(await context.ui.confirm("Pending shutdown question", "Continue?"));
+							});
+						},
+					],
+				} satisfies typeof options),
+			),
 	});
 	const first = await open();
 	const second = await call<DesktopSession>("session.create", { projectId: first.projectId });
