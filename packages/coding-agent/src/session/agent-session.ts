@@ -13055,6 +13055,14 @@ export class AgentSession {
 									settleLease();
 									return;
 								}
+								// Queued follow-up and delivery continuations bypass #promptWithMessage, so
+								// they must honor the same publication and owned-work settlement fence before
+								// admitting a turn beside surviving goal-owned work.
+								await this.#assertOwnedWorkSettledForNewTurn();
+								if (!(await canContinue())) {
+									settleLease();
+									return;
+								}
 								try {
 									// A queue-consuming continuation that the active model refuses still takes
 									// its queued batch: the Agent dequeues it and reports it not-started, so each
@@ -24868,6 +24876,8 @@ export class AgentSession {
 			attribution: "user" as const,
 			timestamp: Date.now(),
 		};
+		await this.#assertOwnedWorkSettledForNewTurn();
+		if (options?.reservationSignal?.aborted) throw promptPreflightCancelledError();
 		return this.#queueFollowUpMessage(message, text || (images && images.length > 0 ? "[Image]" : ""), {
 			...options,
 			audioPrepared: true,
@@ -25051,6 +25061,7 @@ export class AgentSession {
 					this.#applyPreparedAudioToUserMessage(message, preparedAudio);
 				}
 			}
+			await this.#assertOwnedWorkSettledForNewTurn();
 			if (reservationSignal?.aborted) throw promptPreflightCancelledError();
 			this.#assertExternalSessionIngress({
 				allowTrackedSuccessor: options?.allowDuringSessionTransition,

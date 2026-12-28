@@ -2025,6 +2025,69 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("an uncertain inline force-drop refuses queued follow-up admission", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const sessionId = h.manager.getSessionId();
+		const savedGoal = h.session.getGoalModeState()!.goal;
+		const key: TurnRegistrationKey = {
+			endpointGeneration: 1,
+			lineageIdHash: "queued-follow-up-fence-lineage",
+			promptAttemptEpoch: 1,
+			endpointId: sessionId,
+			jobId: "queued-follow-up-fence-job",
+			jobGeneration: "gen-1",
+			goalId: savedGoal.id,
+			goalSource: "user",
+			goalRunId: sessionId,
+		};
+		registerHumanGoalStopAbortHost(h.session, async () => ({ turn: "no_active_turn", ownedWork: "uncertain" }));
+		vi.spyOn(AsyncJobManager, "endpointIdOf").mockReturnValue(sessionId);
+		registerOwnedRegistration(key, { isJobTerminal: () => false });
+		try {
+			await h.drop();
+			await expect(h.session.followUp("Continue in the same session")).rejects.toMatchObject({
+				code: "owned_work_unsettled",
+			});
+			expect(h.session.pendingMessageCounts.followUp).toBe(0);
+			expect(h.requests()).toBe(0);
+			expect(h.session.isStreaming).toBe(false);
+		} finally {
+			unregisterOwnedRegistration(key);
+		}
+	});
+
+	test("a queued follow-up scheduled before an unsettled force-drop cannot start a turn", async () => {
+		const h = await harness();
+		const sessionId = h.manager.getSessionId();
+		const savedGoal = h.session.getGoalModeState()!.goal;
+		vi.spyOn(AsyncJobManager, "endpointIdOf").mockReturnValue(sessionId);
+		const earlier: TurnRegistrationKey = {
+			endpointGeneration: 1,
+			lineageIdHash: "queued-follow-up-scheduled-fence-lineage",
+			promptAttemptEpoch: 1,
+			endpointId: sessionId,
+			jobId: "queued-follow-up-scheduled-fence-job",
+			jobGeneration: "gen-1",
+			goalId: savedGoal.id,
+			goalSource: "ultragoal",
+			goalRunId: sessionId,
+		};
+		registerOwnedRegistration(earlier, { isJobTerminal: () => false });
+		const prompt = h.session.prompt("Execute the later attempt");
+		await h.started.promise;
+		await h.session.followUp("Queued before the stop");
+		try {
+			const result = await h.stop();
+			expect(result).toMatchObject({ cancelled: true, execution: { ownedWork: "uncertain" } });
+			await prompt;
+			await Bun.sleep(25);
+			expect(h.requests()).toBe(1);
+			expect(h.session.isStreaming).toBe(false);
+		} finally {
+			unregisterOwnedRegistration(earlier);
+		}
+	});
+
 	test("an uncertain inline force-drop fences a same-session turn without a durable run", async () => {
 		const h = await harness("steer", false, true, { goal: "user" });
 		const sessionId = h.manager.getSessionId();
