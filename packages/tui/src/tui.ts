@@ -7857,16 +7857,9 @@ export class TUI extends Container {
 				this.#inspectionSource = { output: this.#viewportOutputSource, kind: "suffix" };
 			}
 		}
-		const inspecting =
+		let inspecting =
 			this.#inspectionSource !== undefined &&
 			this.#inspectionSource.output === this.#viewportOutputSource &&
-			// Admit settled rows before a growing footer hides them. Narrowing
-			// can then archive the whole body, even without a prior overlap.
-			// Tool expansions, unlike suffix changes, remain temporary.
-			!(
-				this.#inspectionSource.kind === "suffix" &&
-				(width < frontierPreviousWidth || (sameWidth && naturalViewportTop > this.#nativeScrollbackViewportTop))
-			) &&
 			!transcriptRebuildPending &&
 			!liveTailPresent &&
 			!wasLiveTailActive;
@@ -7972,6 +7965,16 @@ export class TUI extends Container {
 				this.#suffixContractionFrontier = false;
 				mappedBody = true;
 			}
+		}
+		// Compare after mapping: header shrink can offset footer growth
+		// while another settled row leaves the screen. Keep tool expansions temporary.
+		if (
+			this.#inspectionSource?.kind === "suffix" &&
+			(width < frontierPreviousWidth || naturalViewportTop > this.#nativeScrollbackViewportTop)
+		) {
+			this.#inspectionSource = undefined;
+			inspecting = false;
+			mappedBody = true;
 		}
 		this.#latestBodyRows = anchoredBody?.length ?? 0;
 		this.#latestBodyStart = this.#viewportAnchorComponent ? bodyStart : 0;
@@ -8402,9 +8405,14 @@ export class TUI extends Container {
 				}
 			}
 		}
+		// Reflow can archive the last body row; a rewind must show the retained tail.
+		const overlapEnd = (top: number) => {
+			const end = leading + top;
+			const fullyArchived = end === nextTranscriptLineCount && bodyEndArchived;
+			return top > naturalViewportTop && (end < nextTranscriptLineCount || fullyArchived) ? end : 0;
+		};
 		if (inspecting && anchoredBody && !initialRender) {
-			const top = this.#nativeScrollbackViewportTop;
-			this.#liveOverlapEnd = top > naturalViewportTop && top < nextTranscriptLineCount - leading ? leading + top : 0;
+			this.#liveOverlapEnd = overlapEnd(this.#nativeScrollbackViewportTop);
 			viewportRepaint("inspecting transcript");
 			return;
 		}
@@ -8496,13 +8504,7 @@ export class TUI extends Container {
 		) {
 			const baselineTop = rebuiltViewport ? this.#nativeScrollbackViewportTop : this.#liveTailBaselineViewportTop;
 			const finalTop = naturalViewportTop;
-			if (anchoredBody) {
-				// Reflow can push even the last body row into native history.
-				// A transcript rewind, in contrast, must show the retained tail.
-				const end = leading + baselineTop;
-				const fullyArchived = end === nextTranscriptLineCount && bodyEndArchived;
-				this.#liveOverlapEnd = baselineTop > finalTop && (end < nextTranscriptLineCount || fullyArchived) ? end : 0;
-			}
+			if (anchoredBody) this.#liveOverlapEnd = overlapEnd(baselineTop);
 			if (finalTop > baselineTop) {
 				if (!this.#commitSettledRowsToScrollback(newLines, width, height, baselineTop, finalTop)) return;
 			}

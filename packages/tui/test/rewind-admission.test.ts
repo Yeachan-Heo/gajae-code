@@ -565,13 +565,15 @@ describe("anchored conversation during normal CLI interaction", () => {
 		});
 	}
 
-	for (const shape of ["short", "wrapped", "border", "border after suffix growth"]) {
+	for (const shape of ["short", "wrapped", "border", "border after suffix growth", "border after header swap"]) {
 		it(`keeps the last body fragment once when a split reaches the editor (${shape})`, async () => {
 			class Host extends VirtualTerminal {
 				override readonly resizeReflow = "all" as const;
 			}
 			const border = shape.startsWith("border");
-			let compact = shape === "border after suffix growth";
+			const swap = shape === "border after header swap";
+			let compact = swap || shape === "border after suffix growth";
+			const history = swap ? ["shell", "H"] : ["shell"];
 			const term = new Host(12, border ? 5 : 3, { isProcessTerminal: true, reflowCursorLine: true });
 			const tui = new TUI(term, undefined, { widthSettleMs: 5 });
 			const chat = new Container();
@@ -591,6 +593,7 @@ describe("anchored conversation during normal CLI interaction", () => {
 							: ["1", "2", `${CURSOR_MARKER}3`],
 				invalidate() {},
 			};
+			if (swap) tui.addChild({ render: () => (compact ? ["H"] : []), invalidate() {} });
 			tui.addChild(chat);
 			tui.addChild(footer);
 			tui.setViewportAnchorComponent(chat);
@@ -606,6 +609,7 @@ describe("anchored conversation during normal CLI interaction", () => {
 					compact = false;
 					tui.requestRender();
 					await term.waitForRender();
+					expect(buffer()).toEqual([...history, ...text, "------------", "edit", "============"]);
 				}
 				term.resize(8, border ? 6 : 4);
 				await term.waitForRender();
@@ -614,7 +618,7 @@ describe("anchored conversation during normal CLI interaction", () => {
 				let pinned = border ? ["--------", "edit", "========"] : ["1", "2", "3"];
 				// Wrapped borders push the entire old body into history. A bottom
 				// cursor instead pulls the final physical fragment into view.
-				expect(buffer()).toEqual(["shell", ...body, ...(border ? ["", "", ""] : []), ...pinned]);
+				expect(buffer()).toEqual([...history, ...body, ...(border ? ["", "", ""] : []), ...pinned]);
 				if (border) {
 					// The first archived row now wraps too, moving the end of the mask.
 					term.resize(7, 6);
@@ -622,12 +626,21 @@ describe("anchored conversation during normal CLI interaction", () => {
 					await term.waitForRender();
 					body.splice(0, 1, "A123456", "7");
 					pinned = ["-------", "edit", "======="];
-					expect(buffer()).toEqual(["shell", ...body, "", "", "", "", "", ...pinned]);
+					expect(buffer()).toEqual([...history, ...body, "", "", "", "", "", ...pinned]);
+					if (shape === "border after suffix growth") {
+						compact = true;
+						tui.requestRender();
+						await term.waitForRender();
+						expect(buffer()).toEqual([...history, ...body, "", "", "", "", "", "", "edit", "======="]);
+						compact = false;
+						tui.requestRender();
+						await term.waitForRender();
+					}
 				}
 				text.push("reply");
 				tui.setViewportOutputSource({ identity: "chat", revision: 2n });
 				await term.waitForRender();
-				expect(buffer()).toEqual(["shell", ...body, ...(border ? ["", "", "", ""] : []), "reply", ...pinned]);
+				expect(buffer()).toEqual([...history, ...body, ...(border ? ["", "", "", ""] : []), "reply", ...pinned]);
 			} finally {
 				tui.stop();
 			}
