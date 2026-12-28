@@ -21,11 +21,13 @@ import {
 	computeCrashFingerprintV2,
 	computeCrashFingerprintV3,
 	computeCrashFingerprintV4,
+	computeCrashFingerprintV5,
 	computeHandledErrorFingerprint,
 	computeHandledErrorFingerprintV1,
 	computeHandledErrorFingerprintV2,
 	computeHandledErrorFingerprintV3,
 	computeHandledErrorFingerprintV4,
+	computeHandledErrorFingerprintV5,
 	parseCrashRecordMarker,
 } from "@gajae-code/utils";
 
@@ -106,6 +108,10 @@ function crashFingerprintsForVersion(
 			compute(input, { alreadyMasked: true }),
 			compute(input, { alreadyMasked: true, preserveV3LiteralAuthMarkers: true }),
 		];
+	}
+	if (version === 5) {
+		const compute = handled ? computeHandledErrorFingerprintV5 : computeCrashFingerprintV5;
+		return [compute(input, { alreadyMasked: true }), compute(input)];
 	}
 	if (version !== CRASH_FINGERPRINT_VERSION) return [];
 	const compute = handled ? computeHandledErrorFingerprint : computeCrashFingerprint;
