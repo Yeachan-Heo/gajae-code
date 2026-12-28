@@ -1758,4 +1758,48 @@ describe("AgentSession handoff", () => {
 		expect(session.model?.provider).toBe(nextModel.provider);
 		expect(session.model?.id).toBe(nextModel.id);
 	});
+
+	it("persists the live model when it changes again after the successor model snapshot", async () => {
+		const initialModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const nextModel = getBundledModel("openai", "gpt-4o");
+		if (!initialModel || !nextModel) throw new Error("Expected bundled Anthropic and OpenAI models");
+		authStorage.setRuntimeApiKey("openai", "test-key");
+		session.agent.setModel(initialModel);
+
+		const handoffText = "## Goal\nContinue after a second model switch";
+		const handoffStarted = Promise.withResolvers<void>();
+		const modelSwitchFinished = Promise.withResolvers<void>();
+		vi.spyOn(compactionModule, "generateHandoff").mockImplementation(async () => {
+			handoffStarted.resolve();
+			await modelSwitchFinished.promise;
+			return handoffText;
+		});
+
+		// Pause handoff after successor preparation (which snapshots the model)
+		// but before commit, so a second selection lands inside the race window.
+		const stagingPaused = Promise.withResolvers<void>();
+		const stagingRelease = Promise.withResolvers<void>();
+		const originalInitializeLocalRoot = internalUrls.initializeLocalRoot;
+		vi.spyOn(internalUrls, "initializeLocalRoot").mockImplementationOnce(async options => {
+			stagingPaused.resolve();
+			await stagingRelease.promise;
+			return await originalInitializeLocalRoot(options);
+		});
+
+		const previousSessionId = session.sessionId;
+		const handoffPromise = session.handoff();
+		await handoffStarted.promise;
+		await session.setModel(nextModel, "default", { cause: "user-selection" });
+		modelSwitchFinished.resolve();
+		await stagingPaused.promise;
+		await session.setModel(initialModel, "default", { cause: "user-selection" });
+		stagingRelease.resolve();
+
+		const result = await handoffPromise;
+		expect(result?.document).toBe(handoffText);
+		expect(session.sessionId).not.toBe(previousSessionId);
+		expect(session.model?.provider).toBe(initialModel.provider);
+		expect(session.model?.id).toBe(initialModel.id);
+		expect(sessionManager.buildSessionContext().models.default).toBe(`${initialModel.provider}/${initialModel.id}`);
+	});
 });

@@ -32721,6 +32721,14 @@ export class AgentSession {
 					this.sessionManager.commitPreparedNewSession(prepared);
 					this.retireSessionAgentModelOverrides();
 				} else this.#commitPreparedSessionWithExactMcpBoundary(prepared);
+				// Default-model selection is not fenced by the handoff transition: a user
+				// can switch again while successor persistence/readiness awaits. Record
+				// the committed live model so the successor default matches the live
+				// session and resume consumers restore the latest selection.
+				const committedModel = this.model ?? model;
+				if (!modelsAreEqual(committedModel, successorModel)) {
+					this.sessionManager.appendModelChange(`${committedModel.provider}/${committedModel.id}`);
+				}
 				retiredSessionAgentModelRevision = this.#sessionAgentModelSelectionRevision;
 				this.#commitSessionTransition();
 				await exactRetirement?.commit();
