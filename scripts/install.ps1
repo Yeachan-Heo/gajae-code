@@ -804,11 +804,16 @@ function Publish-Binary {
                 $restored = Restore-PreviousBinary -BackupPath $BackupPath -TargetPath $TargetPath
                 $restoreFailed = -not $restored
                 if ($restored -and $RecoverRestoredRuntime) {
-                    try { & $RecoverRestoredRuntime $TargetPath } catch { $recoveryError = $_.Exception.Message }
+                    try { & $RecoverRestoredRuntime $TargetPath $SourcePath } catch { $recoveryError = $_.Exception.Message }
                 }
+            } elseif ($RecoverRestoredRuntime) {
+                try { & $RecoverRestoredRuntime $null $SourcePath } catch { $recoveryError = $_.Exception.Message }
             }
             if ($recoveryError) {
-                throw "Failed to publish the downloaded binary. Existing install was preserved if one existed. $publishError Post-update daemon recovery failed after restoring the previous binary: $recoveryError"
+                if ($hadExisting) {
+                    throw "Failed to publish the downloaded binary. Existing install was preserved if one existed. $publishError Post-update daemon recovery failed after restoring the previous binary: $recoveryError"
+                }
+                throw "Failed to publish the downloaded binary. Existing install was preserved if one existed. $publishError Cleanup failed: $recoveryError"
             }
             throw "Failed to publish the downloaded binary. Existing install was preserved if one existed. $publishError"
         }
@@ -824,12 +829,13 @@ function Publish-Binary {
             } catch {
                 $retired = Remove-OwnedFile -Path $TargetPath
             }
+            $rejectedCandidate = if ($retired) { $RejectedPath } else { $null }
             if ($hadExisting) {
                 if ($retired) {
                     $restored = Restore-PreviousBinary -BackupPath $BackupPath -TargetPath $TargetPath
                     $restoreFailed = -not $restored
                     if ($restored -and $RecoverRestoredRuntime) {
-                        try { & $RecoverRestoredRuntime $TargetPath } catch { $recoveryError = $_.Exception.Message }
+                        try { & $RecoverRestoredRuntime $TargetPath $rejectedCandidate } catch { $recoveryError = $_.Exception.Message }
                     }
                 } else {
                     $restoreFailed = $true
@@ -837,9 +843,14 @@ function Publish-Binary {
                 }
             } elseif (-not $retired) {
                 Write-Warning "The binary that failed verification is still at $TargetPath; delete it after closing gjc."
+            } elseif ($RecoverRestoredRuntime) {
+                try { & $RecoverRestoredRuntime $null $rejectedCandidate } catch { $recoveryError = $_.Exception.Message }
             }
             if ($recoveryError) {
-                throw "Verification failed; existing install was preserved if one existed. $verifyError Post-update daemon recovery failed after restoring the previous binary: $recoveryError"
+                if ($hadExisting) {
+                    throw "Verification failed; existing install was preserved if one existed. $verifyError Post-update daemon recovery failed after restoring the previous binary: $recoveryError"
+                }
+                throw "Verification failed; existing install was preserved if one existed. $verifyError Cleanup failed: $recoveryError"
             }
             throw "Verification failed; existing install was preserved if one existed. $verifyError"
         }
@@ -895,6 +906,64 @@ function Test-InstalledRuntimeConsumesRecoveryIntent {
     $resolved = Resolve-InstalledGjc
     if (-not $resolved) { return $true }
     return (Test-OptOutAwareRuntime -ExePath $resolved)
+}
+
+function Test-PersistRecoveryIntentSupported {
+    param(
+        [string]$ExePath
+    )
+    $help = ""
+    $helpExit = 1
+    try {
+        $help = (& $ExePath update --help | Out-String)
+        $helpExit = $LASTEXITCODE
+    } catch {
+        $helpExit = 1
+    }
+    return $helpExit -eq 0 -and $help -match "persist-intent-only"
+}
+
+function Test-ClearRecoveryIntentSupported {
+    param(
+        [string]$ExePath
+    )
+    $help = ""
+    $helpExit = 1
+    try {
+        $help = (& $ExePath update --help | Out-String)
+        $helpExit = $LASTEXITCODE
+    } catch {
+        $helpExit = 1
+    }
+    return $helpExit -eq 0 -and $help -match "clear-intent-only"
+}
+
+function Invoke-PersistRecoveryIntent {
+    param(
+        [string]$ExePath
+    )
+    & $ExePath update update-recovery --persist-intent-only
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to persist the pre-update notification recovery intent (exit $LASTEXITCODE). Existing install was not changed."
+    }
+}
+
+function Invoke-ClearRecoveryIntent {
+    param(
+        [string]$ExePath
+    )
+    if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath)) { return }
+    if (-not (Test-ClearRecoveryIntentSupported -ExePath $ExePath)) { return }
+    try {
+        & $ExePath update update-recovery --clear-intent-only | Out-Null
+        $clearExit = $LASTEXITCODE
+    } catch {
+        Write-Warning "Failed to clear the pre-update notification recovery intent after rollback; the next new gjc runtime start will consume it."
+        return
+    }
+    if ($clearExit -ne 0) {
+        Write-Warning "Failed to clear the pre-update notification recovery intent after rollback (exit $clearExit); the next new gjc runtime start will consume it."
+    }
 }
 
 function Invoke-PreReplaceRecovery {
@@ -1079,9 +1148,24 @@ function Install-Binary {
             # Retirement only: the verified installed binary runs full recovery
             # only after verification succeeds.
             Invoke-PrePublishRetirementWithRecovery -ExePath $DownloadTmp -InstalledPath $OutPath -ExpectedVersion $ExpectedVersion
+        } else {
+            # Persist durable intent before publication without stopping the
+            # legacy daemon, so an interruption after publication triggers startup
+            # recovery in the new runtime while old daemons keep service until then.
+            if (Test-PersistRecoveryIntentSupported -ExePath $DownloadTmp) {
+                Invoke-PersistRecoveryIntent -ExePath $DownloadTmp
+            }
         }
 
-        Publish-Binary -SourcePath $DownloadTmp -TargetPath $OutPath -BackupPath $BackupPath -RejectedPath $RejectedPath -ExpectedVersion $ExpectedVersion -RecoverRestoredRuntime { param($RestoredPath) Invoke-PostInstallRecovery -ExePath $RestoredPath -ExpectedVersion $ExpectedVersion -RestoredPrevious }
+        Publish-Binary -SourcePath $DownloadTmp -TargetPath $OutPath -BackupPath $BackupPath -RejectedPath $RejectedPath -ExpectedVersion $ExpectedVersion -RecoverRestoredRuntime {
+            param($RestoredPath, $CandidatePath)
+            if ($RestoredPath) {
+                Invoke-PostInstallRecovery -ExePath $RestoredPath -ExpectedVersion $ExpectedVersion -RestoredPrevious
+            }
+            if ($CandidatePath) {
+                Invoke-ClearRecoveryIntent -ExePath $CandidatePath
+            }
+        }
         if ($deferPrePublishRetirement) {
             # The verified replacement is now installed and can consume a persisted
             # recovery intent, so retirement may safely persist it before stopping

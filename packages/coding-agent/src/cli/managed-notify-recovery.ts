@@ -184,11 +184,25 @@ export async function recoverPendingDaemonRetirement(
 	}
 }
 
+export interface ManagedNotifyRecoveryOptions {
+	retireOnly?: boolean;
+	persistIntentOnly?: boolean;
+	clearIntentOnly?: boolean;
+}
+
 export async function runManagedNotifyRecovery(
 	deps: ManagedNotifyRecoveryDependencies,
-	options: { retireOnly?: boolean } = {},
+	options: ManagedNotifyRecoveryOptions = {},
 ): Promise<void> {
 	const settings = await (deps.settings ?? (() => Settings.init()))();
+	if (options.clearIntentOnly) {
+		await clearDaemonRecoveryIntent(settings);
+		return;
+	}
+	if (options.persistIntentOnly) {
+		await writeDaemonRecoveryIntent(settings);
+		return;
+	}
 	if (options.retireOnly) await writeDaemonRecoveryIntent(settings);
 	if (!options.retireOnly) {
 		const legacyHosts = await (deps.inspectLegacyNotificationHosts ?? inspectLiveLegacyNotificationHosts)(settings);

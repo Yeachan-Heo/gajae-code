@@ -834,6 +834,31 @@ installed_runtime_consumes_recovery_intent() {
     runtime_supports_optout_recovery "$installed"
 }
 
+runtime_supports_intent_persistence() {
+    "$1" update --help 2>/dev/null | grep -q "persist-intent-only"
+}
+
+runtime_supports_intent_clear() {
+    "$1" update --help 2>/dev/null | grep -q "clear-intent-only"
+}
+
+# Rollback restored the previous runtime and its notification service. If a
+# pre-publication intent was persisted, consume it with the staged candidate so
+# the previous runtime is not left with a stale marker.
+clear_persisted_recovery_intent() {
+    candidate="$1"
+    if [ "${recovery_intent_persisted:-0}" -eq 0 ]; then
+        return 0
+    fi
+    if [ -z "$candidate" ] || [ ! -x "$candidate" ] || ! runtime_supports_intent_clear "$candidate"; then
+        echo "Warning: pre-update notification recovery intent remains; the next new gjc runtime start will consume it." >&2
+        return 0
+    fi
+    if ! "$candidate" update update-recovery --clear-intent-only; then
+        echo "Warning: failed to clear the pre-update notification recovery intent after rollback; the next new gjc runtime start will consume it." >&2
+    fi
+}
+
 # Package-manager installs replace the installed package in place. For runtimes
 # whose full recovery already honors opt-out, retire any resident old-generation
 # daemon before that replacement begins so an interruption between replacement
@@ -985,9 +1010,19 @@ install_binary() {
     # recovery intent on startup. Base-era installs defer retirement until
     # after the verified replacement is published so an interrupted download
     # cannot strand them with stopped daemons and an unconsumable intent.
+    # They still persist the durable intent before publication without stopping
+    # the legacy daemon, so an interruption after publication triggers startup
+    # recovery in the new runtime while old daemons keep service until then.
+    recovery_intent_persisted=0
     defer_pre_publish_retirement=0
     if ! installed_runtime_consumes_recovery_intent; then
         defer_pre_publish_retirement=1
+        if runtime_supports_intent_persistence "$DOWNLOAD_TMP"; then
+            if ! "$DOWNLOAD_TMP" update update-recovery --persist-intent-only; then
+                die "Failed to persist the pre-update notification recovery intent for gjc ${EXPECTED_VERSION}. Existing install was not changed."
+            fi
+            recovery_intent_persisted=1
+        fi
     else
         # Retirement only: the verified installed binary runs full recovery
         # only after verification succeeds.
@@ -1015,14 +1050,26 @@ install_binary() {
         if [ -x "$DEST_PATH" ] && ! run_post_install_recovery "$DEST_PATH"; then
             die "Failed to publish the downloaded binary, and post-update daemon recovery failed after restoring the previous gjc binary at ${DEST_PATH}. Run '${DEST_PATH}' update update-recovery after resolving the reported problem."
         fi
+        clear_persisted_recovery_intent "$DOWNLOAD_TMP"
         die "Failed to publish the downloaded binary. Existing install was preserved if one existed."
     fi
 
     if ! verify_installed_binary "$DEST_PATH" "$EXPECTED_VERSION"; then
+        rejected_candidate=""
+        if [ "$recovery_intent_persisted" -eq 1 ]; then
+            exclusive_tmp "gjc.rejected"
+            rejected_candidate="$LAST_EXCLUSIVE_TMP"
+            rm -f "$rejected_candidate"
+            if ! mv -f "$DEST_PATH" "$rejected_candidate"; then
+                rejected_candidate=""
+                rm -f "$LAST_EXCLUSIVE_TMP"
+            fi
+        fi
         restore_backup
         if [ -x "$DEST_PATH" ] && ! run_post_install_recovery "$DEST_PATH"; then
             die "Verification failed, and post-update daemon recovery failed after restoring the previous gjc binary at ${DEST_PATH}. Run '${DEST_PATH}' update update-recovery after resolving the reported problem."
         fi
+        clear_persisted_recovery_intent "$rejected_candidate"
         die "Verification failed; existing install was preserved if one existed."
     fi
 

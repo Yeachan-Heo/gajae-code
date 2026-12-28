@@ -83,6 +83,31 @@ describe("install.ps1 Windows PowerShell 5.1 compatibility", () => {
 		expect(recoveryIndex).toBeGreaterThan(publishIndex);
 	});
 
+	test("persists base-era recovery intent before publishing and clears it on rollback", async () => {
+		const installer = await Bun.file(installPs1Path).text();
+		const publishIndex = installer.indexOf("Publish-Binary -SourcePath $DownloadTmp");
+		const persistIndex = installer.indexOf("Invoke-PersistRecoveryIntent -ExePath $DownloadTmp");
+		const helperIndex = installer.indexOf("function Invoke-PersistRecoveryIntent");
+		const clearHelperIndex = installer.indexOf("function Invoke-ClearRecoveryIntent");
+		expect(installer).toContain("function Test-PersistRecoveryIntentSupported");
+		expect(installer).toContain("function Test-ClearRecoveryIntentSupported");
+		expect(installer).toContain("update update-recovery --persist-intent-only");
+		expect(installer).toContain("update update-recovery --clear-intent-only");
+		expect(helperIndex).toBeGreaterThan(-1);
+		expect(clearHelperIndex).toBeGreaterThan(-1);
+		expect(persistIndex).toBeGreaterThan(helperIndex);
+		expect(persistIndex).toBeLessThan(publishIndex);
+		const publishStart = installer.indexOf("function Publish-Binary {");
+		const publishEnd = installer.indexOf("function Resolve-InstalledGjc", publishStart);
+		const publish = installer.slice(publishStart, publishEnd);
+		expect(publish).toContain("& $RecoverRestoredRuntime $TargetPath $SourcePath");
+		expect(publish).toContain("& $RecoverRestoredRuntime $TargetPath $rejectedCandidate");
+		const installStart = installer.indexOf("function Install-Binary {");
+		const installEnd = installer.indexOf("if ($Source -and $Binary)", installStart);
+		const install = installer.slice(installStart, installEnd);
+		expect(install).toContain("Invoke-ClearRecoveryIntent -ExePath $CandidatePath");
+	});
+
 	test("legacy pre-publish retirement parses structured outcomes and recovers without a destination", async () => {
 		const installer = await Bun.file(installPs1Path).text();
 		expect(installer).toContain("function Test-LegacyDaemonStopOnlyUnconfigured");

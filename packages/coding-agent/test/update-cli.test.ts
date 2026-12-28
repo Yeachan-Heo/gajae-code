@@ -128,6 +128,8 @@ describe("update-cli recovery command surface", () => {
 		expect(result.exitCode).toBe(0);
 		expect(result.stdout.toString()).toContain("update-recovery");
 		expect(result.stdout.toString()).toContain("retire-only");
+		expect(result.stdout.toString()).toContain("persist-intent-only");
+		expect(result.stdout.toString()).toContain("clear-intent-only");
 	});
 });
 
@@ -1033,6 +1035,25 @@ describe("update-cli managed notification recovery", () => {
 			write.mockRestore();
 			process.exitCode = priorExitCode ?? 0;
 		}
+	});
+
+	it("forwards update-recovery intent-only modes to the managed recovery runner", async () => {
+		const received: Array<{ retireOnly?: boolean; persistIntentOnly?: boolean; clearIntentOnly?: boolean }> = [];
+		const record = async (options: {
+			retireOnly?: boolean;
+			persistIntentOnly?: boolean;
+			clearIntentOnly?: boolean;
+		}): Promise<void> => {
+			received.push(options);
+		};
+		await runUpdateRecoveryCommand(record, { persistIntentOnly: true });
+		await runUpdateRecoveryCommand(record, { clearIntentOnly: true });
+		await runUpdateRecoveryCommand(record);
+		expect(received).toEqual([
+			{ retireOnly: false, persistIntentOnly: true, clearIntentOnly: false },
+			{ retireOnly: false, persistIntentOnly: false, clearIntentOnly: true },
+			{ retireOnly: false, persistIntentOnly: false, clearIntentOnly: false },
+		]);
 	});
 
 	const release = {
@@ -2173,6 +2194,36 @@ describe("update-cli managed notification recovery", () => {
 		calls.length = 0;
 		expect(await recoverPendingDaemonRetirement(settings, deps)).toBe(false);
 		expect(calls).toEqual([]);
+	});
+
+	it("persists and clears intent without touching daemons, and startup recovery consumes a persisted intent", async () => {
+		const root = await makeTempDir();
+		const settings = settingsWithAgentDir(root);
+		const calls: string[] = [];
+		const deps = {
+			settings: async () => settings,
+			stopDaemon: async () => {
+				calls.push("stop");
+			},
+			restartDaemon: async () => {
+				calls.push("restart");
+			},
+			recoverNotifications: async () => {
+				calls.push("recovery");
+			},
+		};
+		await runManagedNotifyRecovery(deps, { persistIntentOnly: true });
+		expect(calls).toEqual([]);
+		expect(await hasDaemonRecoveryIntent(settings)).toBe(true);
+
+		await runManagedNotifyRecovery(deps, { clearIntentOnly: true });
+		expect(calls).toEqual([]);
+		expect(await hasDaemonRecoveryIntent(settings)).toBe(false);
+
+		await runManagedNotifyRecovery(deps, { persistIntentOnly: true });
+		expect(await recoverPendingDaemonRetirement(settings, deps)).toBe(true);
+		expect(calls).toEqual(["stop", "restart", "recovery"]);
+		expect(await hasDaemonRecoveryIntent(settings)).toBe(false);
 	});
 
 	it("stops quarantined or disabled configured daemons without restarting them", async () => {
