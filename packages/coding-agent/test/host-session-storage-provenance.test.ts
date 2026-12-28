@@ -192,18 +192,46 @@ describe("host session storage module specifier matching", () => {
 		expect(hostSessionStorageModuleSpecifiersMatch(file, file)).toBe(true);
 	});
 
-	it("compares existing Windows and Darwin module paths by filesystem identity", async () => {
+	it("keeps hard-linked Windows and Darwin module entrypoints distinct", async () => {
+		const root = await tempDir();
+		const firstDir = path.join(root, "first");
+		const secondDir = path.join(root, "second");
+		await fs.mkdir(firstDir);
+		await fs.mkdir(secondDir);
+		const first = path.join(firstDir, "store.ts");
+		const second = path.join(secondDir, "store.ts");
+		const alias = path.join(firstDir, "alias.ts");
+		const other = path.join(firstDir, "Other.ts");
+		await fs.writeFile(first, `import "./backend";\nexport default 1;\n`);
+		await fs.link(first, second);
+		await fs.link(first, alias);
+		await fs.writeFile(path.join(firstDir, "backend.ts"), `export const backend = "first";\n`);
+		await fs.writeFile(path.join(secondDir, "backend.ts"), `export const backend = "second";\n`);
+		await fs.writeFile(other, "export default 2;\n");
+		for (const platform of ["win32", "darwin"] as const) {
+			expect(withPlatform(platform, () => hostSessionStorageModuleSpecifiersMatch(first, second))).toBe(false);
+			expect(withPlatform(platform, () => hostSessionStorageModuleSpecifiersMatch(alias, first))).toBe(false);
+			expect(withPlatform(platform, () => hostSessionStorageModuleSpecifiersMatch(other, first))).toBe(false);
+			expect(withPlatform(platform, () => hostSessionStorageModuleSpecifiersMatch(first, first))).toBe(true);
+		}
+		expect(hostSessionStorageModuleSpecifiersMatch(alias, first)).toBe(false);
+	});
+
+	it("matches case-only aliases only when the directory resolves the same entry", async () => {
 		const root = await tempDir();
 		const file = path.join(root, "Store.ts");
-		const alias = path.join(root, "alias.ts");
-		const other = path.join(root, "Other.ts");
+		const alias = path.join(root, "store.ts");
 		await fs.writeFile(file, "export default 1;\n");
-		await fs.link(file, alias);
-		await fs.writeFile(other, "export default 2;\n");
-		expect(withPlatform("win32", () => hostSessionStorageModuleSpecifiersMatch(alias, file))).toBe(true);
-		expect(withPlatform("win32", () => hostSessionStorageModuleSpecifiersMatch(other, file))).toBe(false);
-		expect(withPlatform("darwin", () => hostSessionStorageModuleSpecifiersMatch(alias, file))).toBe(true);
-		expect(withPlatform("darwin", () => hostSessionStorageModuleSpecifiersMatch(other, file))).toBe(false);
+		const aliasExists = await fs.stat(alias).then(
+			() => true,
+			() => false,
+		);
+		expect(hostSessionStorageModuleSpecifiersMatch(alias, file)).toBe(
+			(process.platform === "win32" || process.platform === "darwin") && aliasExists,
+		);
+		for (const platform of ["win32", "darwin"] as const) {
+			expect(withPlatform(platform, () => hostSessionStorageModuleSpecifiersMatch(alias, file))).toBe(aliasExists);
+		}
 		// Unknown identity stays conservative: differing case is not folded into equality.
 		expect(
 			withPlatform("win32", () =>
@@ -215,8 +243,21 @@ describe("host session storage module specifier matching", () => {
 				hostSessionStorageModuleSpecifiersMatch(path.join(root, "MISSING.ts"), path.join(root, "missing.ts")),
 			),
 		).toBe(false);
-		// Linux keeps its exact-normalized comparison.
-		expect(hostSessionStorageModuleSpecifiersMatch(alias, file)).toBe(false);
+	});
+
+	it("keeps case-differing hard-linked entries distinct on a case-sensitive directory", async () => {
+		const root = await tempDir();
+		const file = path.join(root, "Store.ts");
+		const lower = path.join(root, "store.ts");
+		await fs.writeFile(file, "export default 1;\n");
+		try {
+			await fs.link(file, lower);
+		} catch {
+			// A case-insensitive directory cannot hold both spellings as distinct entries.
+			return;
+		}
+		expect(withPlatform("win32", () => hostSessionStorageModuleSpecifiersMatch(lower, file))).toBe(false);
+		expect(withPlatform("darwin", () => hostSessionStorageModuleSpecifiersMatch(lower, file))).toBe(false);
 	});
 
 	it("binds live hosts and cleanup receipts by proven provider identity", async () => {
@@ -232,9 +273,9 @@ describe("host session storage module specifier matching", () => {
 		expect(hostSessionStorageProviderBindingMatches(undefined, file)).toBe(false);
 		expect(hostSessionStorageProviderBindingMatches(file, file)).toBe(true);
 		expect(hostSessionStorageProviderBindingMatches(alias, file)).toBe(false);
-		expect(withPlatform("win32", () => hostSessionStorageProviderBindingMatches(alias, file))).toBe(true);
+		expect(withPlatform("win32", () => hostSessionStorageProviderBindingMatches(alias, file))).toBe(false);
 		expect(withPlatform("win32", () => hostSessionStorageProviderBindingMatches(other, file))).toBe(false);
-		expect(withPlatform("darwin", () => hostSessionStorageProviderBindingMatches(alias, file))).toBe(true);
+		expect(withPlatform("darwin", () => hostSessionStorageProviderBindingMatches(alias, file))).toBe(false);
 		expect(withPlatform("darwin", () => hostSessionStorageProviderBindingMatches(other, file))).toBe(false);
 	});
 

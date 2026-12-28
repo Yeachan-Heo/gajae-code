@@ -201,22 +201,45 @@ export function normalizeHostSessionStorageModuleSpecifier(specifier: string): s
 	return trimmed;
 }
 
-function existingHostStorageFileIdentity(specifier: string): string | undefined {
+/**
+ * Spell an existing file through the on-disk case of every directory entry. A wrong-case
+ * component resolves only on a case-insensitive directory; two distinct entries that happen
+ * to share an inode (hard links) keep their own directory names and stay distinct.
+ */
+function existingHostStorageFileCanonicalPath(specifier: string): string | undefined {
 	try {
-		const stats = fs.statSync(specifier, { bigint: true });
-		if (!stats.isFile() || stats.dev === 0n || stats.ino === 0n) return undefined;
-		return `${stats.dev}:${stats.ino}`;
+		if (!fs.statSync(specifier).isFile()) return undefined;
 	} catch {
 		return undefined;
 	}
+	const { root } = path.parse(specifier);
+	let current = /^[a-z]:[\\/]/iu.test(root) ? root[0].toUpperCase() + root.slice(1) : root;
+	for (const segment of specifier.slice(root.length).split(path.sep)) {
+		if (segment.length === 0) continue;
+		let entries: string[];
+		try {
+			entries = fs.readdirSync(current);
+		} catch {
+			return undefined;
+		}
+		let entry = entries.includes(segment) ? segment : undefined;
+		if (entry === undefined) {
+			const folded = segment.toLowerCase();
+			const matches = entries.filter(name => name.toLowerCase() === folded);
+			if (matches.length !== 1) return undefined;
+			entry = matches[0];
+		}
+		current = path.join(current, entry);
+	}
+	return current;
 }
 
 /**
  * Whether two module specifiers name the same configured module. Equivalent spellings collapse
- * through normalization. On Windows and Darwin, case-only aliases of the same existing module can
- * name one file on a case-insensitive directory, so existing files compare by filesystem identity;
- * distinct files in a case-sensitive directory stay distinct, and unknown identity falls back
- * to conservative normalized-text equality.
+ * through normalization. On Windows and Darwin, a case-only alias can name the same existing
+ * entry on a case-insensitive directory; paths are compared by their canonical directory-entry
+ * spelling so distinct hard-linked module URLs stay distinct. Unknown case semantics stay
+ * conservative through normalized-text equality.
  */
 export function hostSessionStorageModuleSpecifiersMatch(left: string, right: string): boolean {
 	const normalizedLeft = normalizeHostSessionStorageModuleSpecifier(left);
@@ -224,9 +247,10 @@ export function hostSessionStorageModuleSpecifiersMatch(left: string, right: str
 	if (normalizedLeft === normalizedRight) return true;
 	if (process.platform !== "win32" && process.platform !== "darwin") return false;
 	if (!path.isAbsolute(normalizedLeft) || !path.isAbsolute(normalizedRight)) return false;
-	const leftIdentity = existingHostStorageFileIdentity(normalizedLeft);
-	const rightIdentity = existingHostStorageFileIdentity(normalizedRight);
-	return leftIdentity !== undefined && rightIdentity !== undefined && leftIdentity === rightIdentity;
+	if (normalizedLeft.toLowerCase() !== normalizedRight.toLowerCase()) return false;
+	const leftPath = existingHostStorageFileCanonicalPath(normalizedLeft);
+	const rightPath = existingHostStorageFileCanonicalPath(normalizedRight);
+	return leftPath !== undefined && rightPath !== undefined && leftPath === rightPath;
 }
 
 /**
