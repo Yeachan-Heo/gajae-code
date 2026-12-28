@@ -300,6 +300,7 @@ import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { guardToolForUltragoalAsk } from "../tools/ultragoal-ask-guard";
 import { EventBus } from "../utils/event-bus";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
+import { attachedVideos } from "../utils/video";
 import type { WorkspaceTree } from "../workspace-tree";
 import { createParentCapabilityGrant, type ParentCapabilityGrant } from "./broker/parent-capability";
 import { spawnSubstrateAvailability } from "./broker/spawn-substrate";
@@ -3734,11 +3735,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		// Recover only pre-compaction attachments on this leaf. Do not materialize old
 		// tool results, collect sibling IDs, or move a newer video into an earlier turn.
-		const attachedVideos = (message: AgentMessage) => {
-			if (message.role === "user") return message.videoReferences ?? [];
-			if (message.role === "fileMention") return message.files.flatMap(file => (file.video ? [file.video] : []));
-			return [];
-		};
 		const compactedVideos = (restorePreviews = false) => {
 			const branch = session.sessionManager.getActivePathEntriesCanonical();
 			const end = branch.findLastIndex(entry => entry.type === "compaction");
@@ -4167,6 +4163,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			goalToolAllowedOps: options.goalToolAllowedOps,
 			discoverableToolAllowedNames: options.discoverableToolAllowedNames,
 			canReadAudio: () => session?.canReadAudio() === true,
+			canReadVideo: () => session?.canReadVideo() === true,
 			useCodexVideoFrames: () => modelSupportsCodexVideoFrames(session?.model),
 			getVideoMessages: () => {
 				if (
@@ -6794,8 +6791,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						const retained = submittedVideoIds(history.items);
 						const codex = modelSupportsCodexVideoFrames(session.model);
 						for (const message of converted) {
-							if (message.role === "user")
-								for (const ref of message.videoReferences ?? []) retained.add(ref.videoId);
+							for (const ref of attachedVideos(message)) retained.add(ref.videoId);
 						}
 						const missing = compactedVideos(codex).filter(
 							ref => (ref.codexPreview !== undefined) === codex && !retained.has(ref.videoId),

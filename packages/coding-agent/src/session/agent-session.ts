@@ -17758,6 +17758,14 @@ export class AgentSession {
 		return this.#allowsVideoRead(this.model) && this.agent.state.tools.some(tool => tool.name === "video_read");
 	}
 
+	/** Reading a workspace video requires an active, built-in video tool on its original transport. */
+	canReadVideo(): boolean {
+		const model = this.model;
+		if (this.#trustedPromptOnly || !model || !this.#canAttachVideo()) return false;
+		const baseUrl = this.#modelRegistry.getProviderBaseUrl?.(model.provider);
+		return !baseUrl || modelSupportsVideoAttachments({ ...model, baseUrl });
+	}
+
 	canReadAudio(): boolean {
 		const model = this.model;
 		return (
