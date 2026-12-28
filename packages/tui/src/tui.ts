@@ -1057,7 +1057,7 @@ type AnchoredHandoffState = {
 	frontier: number;
 	manualViewportTop: number | undefined;
 	height: number;
-	pulledPrefixRows: number;
+	pulledPrefixTokens: number | undefined;
 	retained: boolean;
 	topParked: boolean;
 	suffixLineCount: number;
@@ -3565,7 +3565,7 @@ export class TUI extends Container {
 					frontier: Math.max(this.#nativeScrollbackViewportTop, this.#scrollbackResumeViewportTop ?? 0),
 					manualViewportTop: this.#manualViewportTop,
 					height: Math.max(1, this.terminal.rows),
-					pulledPrefixRows: 0,
+					pulledPrefixTokens: undefined,
 					suffixLineCount: this.#latestRenderedSuffixLineCount,
 					retained: retainedAnchoredHandoff,
 					topParked: !retainedAnchoredHandoff && this.#manualViewportTop === undefined,
@@ -5830,6 +5830,31 @@ export class TUI extends Container {
 		return buffer;
 	}
 
+	#anchoredHandoffTokenOffsetForRow(lines: string[], row: number): number {
+		let offset = 0;
+		const limit = Math.min(Math.max(0, row), lines.length);
+		for (let index = 0; index < limit; index++) {
+			offset += this.#anchoredHandoffRowText(lines[index] ?? "").length;
+		}
+		return offset;
+	}
+
+	#anchoredHandoffRowForTokenOffset(lines: string[], offset: number): number {
+		let remaining = Math.max(0, offset);
+		for (let index = 0; index < lines.length; index++) {
+			if (remaining <= 0) return index;
+			const length = this.#anchoredHandoffRowText(lines[index] ?? "").length;
+			if (remaining < length) return index;
+			remaining -= length;
+		}
+		return lines.length;
+	}
+
+	#manualAnchoredPulledStart(pending: AnchoredHandoffState, lines: string[], mappingStart: number): number {
+		if (pending.pulledPrefixTokens === undefined) return mappingStart;
+		return Math.min(mappingStart, this.#anchoredHandoffRowForTokenOffset(lines, pending.pulledPrefixTokens));
+	}
+
 	#appendManualAnchoredResumeTail(liveLines: string[], height: number): void {
 		const pending = this.#manualAnchoredResume;
 		if (!pending) return;
@@ -5849,8 +5874,7 @@ export class TUI extends Container {
 		// A host height growth can pull the tail of the committed prefix into the
 		// viewport. Restore only the pulled prefix rows that belong above the live
 		// viewport, leaving overlapping live viewport rows for the repaint below.
-		const growth = Math.max(0, pending.pulledPrefixRows);
-		const revealStart = Math.max(0, mapping.start - growth);
+		const revealStart = this.#manualAnchoredPulledStart(pending, liveLines, mapping.start);
 		const restoreEnd = Math.min(mapping.start, viewportTop);
 		const prefixRestore = restoreEnd > revealStart ? liveLines.slice(revealStart, restoreEnd) : [];
 		const admitted = [...prefixRestore, ...tail.slice(0, tailHeadCount)];
@@ -5878,8 +5902,7 @@ export class TUI extends Container {
 		}
 		if (mapping === null) return;
 		this.#partialLaneRow = mapping.prefix ? { row: mapping.start, prefix: mapping.prefix } : undefined;
-		const growth = Math.max(0, pending.pulledPrefixRows);
-		this.#nativeScrollbackViewportTop = Math.max(0, mapping.start - growth);
+		this.#nativeScrollbackViewportTop = this.#manualAnchoredPulledStart(pending, liveLines, mapping.start);
 		this.#liveTailBaselineViewportTop = Math.max(this.#liveTailBaselineViewportTop, mapping.start);
 	}
 
@@ -6049,8 +6072,27 @@ export class TUI extends Container {
 			// height of the latest handoff, because a subsequent shrink does not put
 			// those rows back.
 			const pending = this.#manualAnchoredResume ?? handoff;
-			const pulled = Math.max(0, height - handoff.height);
-			if (pulled > 0) pending.pulledPrefixRows += pulled;
+			const pulled = this.#mayClipOnResize() ? 0 : Math.max(0, height - handoff.height);
+			if (pulled > 0) {
+				let frontierMapping = this.#findAnchoredHandoffResumeStart(
+					pending.frameLines.slice(0, pending.frontier),
+					newLines,
+				);
+				if (frontierMapping === null) {
+					frontierMapping = this.#recoverAnchoredHandoffTailStart(
+						pending.frameLines.slice(pending.frontier),
+						newLines,
+					);
+				}
+				if (frontierMapping !== null) {
+					const previousBoundaryRow =
+						pending.pulledPrefixTokens === undefined
+							? frontierMapping.start
+							: this.#anchoredHandoffRowForTokenOffset(newLines, pending.pulledPrefixTokens);
+					const boundaryRow = Math.max(0, previousBoundaryRow - pulled);
+					pending.pulledPrefixTokens = this.#anchoredHandoffTokenOffsetForRow(newLines, boundaryRow);
+				}
+			}
 			pending.height = Math.max(1, height);
 			this.#manualAnchoredResume = pending;
 			this.#anchoredHandoff = undefined;
