@@ -631,9 +631,16 @@ import {
 } from "../tools/browser/owner-cleanup";
 import type { CheckpointState } from "../tools/checkpoint";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
+import { type CredentialBoundary, createHostedChildCredentialBoundary } from "../tools/credential-boundary";
 import { githubPermissionIntent } from "../tools/github-side-effect";
 import { outputMeta, wrapToolWithMetaNotice } from "../tools/output-meta";
-import { normalizeLocalScheme, resolveReadPath, resolveToCwd, runWithWorkspaceConfine } from "../tools/path-utils";
+import {
+	normalizeLocalScheme,
+	resolveReadPath,
+	resolveToCwd,
+	runWithCredentialBoundary,
+	runWithWorkspaceConfine,
+} from "../tools/path-utils";
 import { closePendingAsks } from "../tools/pending-asks";
 import { registerResourceGcSession } from "../tools/resource-gc";
 import { getLatestTodoPhasesFromEntries, type TodoItem, type TodoPhase } from "../tools/todo-write";
@@ -798,6 +805,9 @@ import { TerminalIdleAdmissionError, YieldQueue } from "./yield-queue";
 
 /** Internal lifecycle capability; not a public session control. */
 export const prepareIdleRelease = Symbol("prepareIdleRelease");
+
+/** Internal capability for joining startup work before extension and registry resources are released; browser leases keep their independent expiry policy. */
+export const disposalJoinCapability: unique symbol = Symbol.for("gajae-code.agent-session.disposal-join.v1");
 
 /** Internal capability for releasing session-owned resources only after every tool session cleanup settles. */
 export const postToolSessionCleanupCapability: unique symbol = Symbol.for(
@@ -1663,10 +1673,14 @@ export interface TrackedSendUserMessageOptions extends SendUserMessageOptions {
 
 type SendUserMessageDispatchOptions = SendUserMessageOptions & {
 	trackSubmission?: boolean;
-	expectedSdkRunToken?: string;
+	/** Exact active turn token, or null to require an idle admission. */
+	expectedSdkRunToken?: string | null;
 };
 
-type InternalPromptOptions = PromptOptions & { sdkRunToken?: string };
+type InternalPromptOptions = PromptOptions & {
+	sdkRunToken?: string;
+	expectedSdkRunToken?: string | null;
+};
 type PromptAdmissionFence = {
 	generation: number;
 	signal: AbortSignal;
@@ -3902,6 +3916,7 @@ function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: 
 
 export class AgentSession {
 	readonly #inheritedContext: InheritedContextGate | undefined;
+	#inheritedCredentialBoundary: CredentialBoundary | undefined;
 	#provisionalStreamingToolCallIds = new Set<string>();
 	readonly agent: Agent;
 	sessionManager: SessionManager;
@@ -5448,6 +5463,8 @@ export class AgentSession {
 	#disposeDeadlineExpired: PromiseWithResolvers<void> | undefined;
 	#disposeTimeoutMs = SIGNAL_TEARDOWN_TIMEOUT_MS;
 	#disposeActiveStepLabel: string | undefined;
+	readonly #disposalJoins = new Set<() => Promise<void> | void>();
+	#disposalJoinDrain: Promise<void> | undefined;
 	readonly #toolSessionCleanups: ToolSessionCleanupSet = new Set();
 	readonly #toolSessionTransitionCleanups: ToolSessionCleanupSet = new Set();
 	readonly #postToolSessionCleanups: ToolSessionCleanupSet = new Set();
@@ -6919,6 +6936,21 @@ export class AgentSession {
 			if (!this.#abandonedInFlightPrompts.has(token) && generation !== this.#abortEpoch) return false;
 		}
 		return true;
+	}
+	/**
+	 * Host admission fence for prompt submissions: an exact expected SDK turn must
+	 * still be active, while `null` requires the session to be idle so a competing
+	 * turn cannot silently absorb the prompt as queued steering.
+	 */
+	#assertExpectedPromptRunFence(expectedSdkRunToken: string | null | undefined): void {
+		if (expectedSdkRunToken === undefined) return;
+		if (expectedSdkRunToken === null) {
+			if (this.#isLiveTurnBusy() || this.hasPromptAdmission)
+				throw Object.assign(new AgentBusyError("Session is not idle."), { code: "busy" });
+			return;
+		}
+		if (this.#activeSdkRunToken !== expectedSdkRunToken)
+			throw Object.assign(new Error("The expected SDK run is not active."), { code: "turn_not_active" });
 	}
 	#discardClosedTurnSuccessors(): void {
 		// Check before advancing the epoch, while the aborted turn's fence is
@@ -8609,7 +8641,12 @@ export class AgentSession {
 		// original tool call id and must retain the same owned-completion origin.
 		// They are superseded by a rebind on the same id or by bounded eviction.
 		this.agent.beforeToolCall = (ctx, signal) => {
-			this.#assertInheritedTool(ctx.toolCall.name);
+			const inheritedBinding = this.#inheritedToolBinding(this.#toolRegistry.get(ctx.toolCall.name));
+			this.#assertInheritedTool(
+				ctx.toolCall.name,
+				inheritedBinding.mcpServerIdentity,
+				inheritedBinding.builtinProvenance,
+			);
 			if (!this.#isStrictToolInvocationAllowed(ctx.toolCall.name)) {
 				return {
 					block: true,
@@ -9992,6 +10029,26 @@ export class AgentSession {
 		return this.#isDisposed;
 	}
 
+	/** Join work disposal must finish before releasing extension and registry resources; internal lifecycle seam. */
+	[disposalJoinCapability](join: () => Promise<void> | void): () => void {
+		if (this.#isDisposed) throw new Error("Cannot register a disposal join after session disposal has started.");
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register a disposal join after signal teardown has started.");
+		this.#disposalJoins.add(join);
+		return () => this.#disposalJoins.delete(join);
+	}
+
+	#drainDisposalJoins(): Promise<void> | undefined {
+		if (this.#disposalJoins.size === 0) return this.#disposalJoinDrain;
+		const joins = Array.from(this.#disposalJoins);
+		this.#disposalJoins.clear();
+		this.#disposalJoinDrain = Promise.allSettled(joins.map(join => Promise.resolve().then(join))).then(results => {
+			const failures = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
+			if (failures.length > 0) throw new AggregateError(failures, "Session disposal joins failed.");
+		});
+		return this.#disposalJoinDrain;
+	}
+
 	registerToolSessionCleanup(cleanup: ToolSessionCleanup): () => void {
 		if (this.#isDisposed) throw new Error("Cannot register tool cleanup after session disposal has started.");
 		if (this.#toolCleanupRegistrationClosed)
@@ -10110,6 +10167,16 @@ export class AgentSession {
 						this.#toolSessionCleanups.clear();
 					}
 					try {
+						// Signal teardown can bypass #dispose. Keep owned resources alive for
+						// startup handlers without delaying the signal's tool cleanup attempts.
+						if (owner === "signal") {
+							const drain = this.#drainDisposalJoins();
+							if (drain) {
+								await drain.catch(error => {
+									failures.push({ label: "pending disposal joins", error });
+								});
+							}
+						}
 						const postToolRun = this.#startFullRunCleanupSet(
 							attempts,
 							this.#postToolSessionCleanups,
@@ -11311,6 +11378,9 @@ export class AgentSession {
 		// a later raw listener cannot revive a cancelled/replaced continuation.
 		const maintenanceGeneration =
 			event.type === "agent_end" && event.stopReason === "maintenance" ? this.#promptGeneration : undefined;
+		// The checkpoint's own scope was minted for a turn that never started, so nothing is bound to
+		// it. The scope this run was accepted with is what ties its continuation to the prompt.
+		const maintenanceRunScope = maintenanceGeneration !== undefined ? this.#acceptedAttemptScope : undefined;
 		// Same pre-yield capture for ordinary agent_end stops: the deep-interview
 		// continuation check reads durable stop-state asynchronously and must stay
 		// bound to the generation that produced this stop.
@@ -11970,6 +12040,7 @@ export class AgentSession {
 							resourceRunId: activePromptHandle,
 							maintenanceContinuation: true,
 							sdkOwnership: terminalSdkOwnership,
+							predecessorScope: maintenanceRunScope,
 							onSkip: () => this.#endUnresumedMaintenanceRun(logicalRunId),
 							onError: error => this.#endUnresumedMaintenanceRun(logicalRunId, error),
 						});
@@ -12602,6 +12673,8 @@ export class AgentSession {
 		deferredPredecessorAgentEnd?: AgentSessionEvent;
 		/** Internal causal SDK owner captured when this continuation was scheduled. */
 		sdkOwnership?: SdkContinuationOwnership;
+		/** Attempt this continues when neither SDK ownership nor a held `agent_end` identifies it. */
+		predecessorScope?: AttemptScope;
 		/**
 		 * The run this continues carries remote input, with or without an SDK token (a run with no
 		 * token has no `sdkOwnership` to carry it).
@@ -12813,7 +12886,9 @@ export class AgentSession {
 												const inheritedPredecessorScope =
 													options?.continueQueuedOnly || startsQueuedSuccessor
 														? undefined
-														: (inheritedSdkOwnership?.scope ?? predecessorScope);
+														: (inheritedSdkOwnership?.scope ??
+															predecessorScope ??
+															options?.predecessorScope);
 												// A maintenance continuation takes queued messages into the run in
 												// progress: a remote steer among them joins it without handing it its
 												// token, as at any other in-run consumption (`#inRunSdkToken`).
@@ -15746,7 +15821,11 @@ export class AgentSession {
 		return boundedTeardown;
 	}
 
-	/** Join the retained teardown owner without allocating another public deadline. */
+	/**
+	 * Join the retained teardown owner without allocating another public deadline.
+	 * After the public dispose deadline rejects with SessionDisposalIncompleteError, callers
+	 * that borrowed resources must wait for this completion before releasing them.
+	 */
 	awaitDisposeCompletion(): Promise<void> {
 		if (!this.#disposeRunPromise) void this.dispose().catch(() => {});
 		return this.#disposeRunPromise!;
@@ -15800,9 +15879,6 @@ export class AgentSession {
 
 	async #dispose(): Promise<void> {
 		const disposeFailures: Array<{ label: string; error: unknown; critical: boolean }> = [];
-		this.#restoreManagedFallbackGetApiKey?.();
-		this.#restoreManagedFallbackGetApiKey = undefined;
-		this.#managedFallbackNextCredentialOverride = undefined;
 		const awaitDisposeStep = async <T>(
 			label: string,
 			operation: Promise<T>,
@@ -15819,6 +15895,11 @@ export class AgentSession {
 				if (this.#disposeActiveStepLabel === label) this.#disposeActiveStepLabel = undefined;
 			}
 		};
+		const disposalJoins = this.#drainDisposalJoins();
+		if (disposalJoins) await awaitDisposeStep("pending disposal joins", disposalJoins, true);
+		this.#restoreManagedFallbackGetApiKey?.();
+		this.#restoreManagedFallbackGetApiKey = undefined;
+		this.#managedFallbackNextCredentialOverride = undefined;
 		const drainCoordinatorEventHandlers = async (): Promise<void> => {
 			while (this.#coordinatorEventHandlers.size > 0) {
 				await Promise.allSettled([...this.#coordinatorEventHandlers]);
@@ -18394,12 +18475,24 @@ export class AgentSession {
 		].join("|");
 	}
 
-	#assertInheritedTool(name: string, mcpServerIdentity?: string | null): void {
+	#assertInheritedTool(name: string, mcpServerIdentity?: string | null, builtinProvenance = false): void {
 		if (!this.#inheritedContext) return;
-		this.#inheritedContext.assertTool(name, mcpServerIdentity);
+		this.#inheritedContext.assertTool(name, mcpServerIdentity, builtinProvenance);
 		// TaskTool selects a fresh tool set from the agent definition. Its SDK session
 		// cannot reuse this host's credential-bound gate, so refuse before dispatch.
 		if (name === "task") throw new ToolError("Task delegation cannot preserve inherited tool restrictions.");
+	}
+
+	#inheritedToolBinding(tool: AgentTool | undefined): {
+		mcpServerIdentity: string | null | undefined;
+		builtinProvenance: boolean;
+	} {
+		if (!tool) return { mcpServerIdentity: undefined, builtinProvenance: false };
+		const innerTool = tool instanceof ExtensionToolWrapper ? tool.getInnerTool() : tool;
+		return {
+			mcpServerIdentity: this.#inheritedMcpIdentity(innerTool),
+			builtinProvenance: this.#builtinToolIdentities.has(tool),
+		};
 	}
 
 	#inheritedMcpIdentity(tool: AgentTool): string | null | undefined {
@@ -18411,6 +18504,18 @@ export class AgentSession {
 		return identity ?? null;
 	}
 
+	#inheritedCredentialBoundaryForToolExecution(): CredentialBoundary {
+		const modelsPath =
+			typeof this.#modelRegistry.getModelsConfigPath === "function"
+				? this.#modelRegistry.getModelsConfigPath()
+				: undefined;
+		this.#inheritedCredentialBoundary ??= createHostedChildCredentialBoundary(this.getSessionAgentDir(), {
+			cwd: this.sessionManager.getCwd(),
+			...(modelsPath ? { modelsPaths: [modelsPath] } : {}),
+		});
+		return this.#inheritedCredentialBoundary;
+	}
+
 	#prepareToolForExecution<T extends AgentTool>(tool: T): T {
 		const cacheKey = this.#guardedToolWrapperCacheKey();
 		let wrappersByVersion = this.#guardedToolWrapperCache.get(tool);
@@ -18418,6 +18523,7 @@ export class AgentSession {
 		if (cached) return cached as T;
 		wrappersByVersion?.clear();
 		const innerTool = tool instanceof ExtensionToolWrapper ? tool.getInnerTool() : tool;
+		const builtinProvenance = this.#builtinToolIdentities.has(tool);
 		const guarded = this.#wrapToolForWorkspaceConfine(
 			this.#wrapToolForCwdTransitionFence(
 				this.#wrapToolForWorkflowMutationGuard(
@@ -18434,7 +18540,7 @@ export class AgentSession {
 					),
 				),
 			),
-			this.#builtinToolIdentities.has(tool),
+			builtinProvenance,
 		);
 		const extensionWrapped = (
 			this.#extensionRunner ? new ExtensionToolWrapper(guarded, this.#extensionRunner) : guarded
@@ -18444,8 +18550,14 @@ export class AgentSession {
 					get: (target, prop) => {
 						if (prop !== "execute") return Reflect.get(target, prop, target);
 						return (...args: Parameters<AgentTool["execute"]>) => {
-							this.#assertInheritedTool(target.name, this.#inheritedMcpIdentity(innerTool));
-							return target.execute(...args);
+							this.#assertInheritedTool(target.name, this.#inheritedMcpIdentity(innerTool), builtinProvenance);
+							// A hosted child is not OS-sandboxed, so its inherited filesystem tools
+							// stay within its own workspace root rather than the host's whole tree.
+							return runWithCredentialBoundary(this.#inheritedCredentialBoundaryForToolExecution(), () =>
+								runWithWorkspaceConfine(WorkspaceConfinement.forRoot(this.sessionManager.getCwd()), () =>
+									target.execute(...args),
+								),
+							);
 						};
 					},
 				})
@@ -18454,7 +18566,7 @@ export class AgentSession {
 		// agent loop actually dispatches to — is this guard wrapper, not the registry
 		// entry. A wrapper built from a proven built-in inherits that proof; one built
 		// from a custom, MCP, or extension tool inherits nothing.
-		if (this.#builtinToolIdentities.has(tool)) this.#builtinToolIdentities.add(wrapped);
+		if (builtinProvenance) this.#builtinToolIdentities.add(wrapped);
 		if (!wrappersByVersion) {
 			wrappersByVersion = new Map();
 			this.#guardedToolWrapperCache.set(tool, wrappersByVersion);
@@ -21774,7 +21886,7 @@ export class AgentSession {
 
 	async #promptInternal(
 		text: string,
-		options: PromptOptions | undefined,
+		options: InternalPromptOptions | undefined,
 		releaseStartupPromptWaiter: () => void,
 		pending?: PendingSelectionSubmission,
 	): Promise<void> {
@@ -21832,6 +21944,7 @@ export class AgentSession {
 					};
 				}
 				this.#assertPromptAdmissionFence(promptAdmissionFence);
+				this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 				const promptAdmissionContended = options?.streamingBehavior !== undefined && this.hasPromptAdmission;
 				if (promptAdmissionContended)
 					promptAdmissionFence.predecessorCancellationGeneration = this.#promptPreflightCancellationGeneration;
@@ -21993,6 +22106,7 @@ export class AgentSession {
 				await awaitPromptInvocationPreflight(this.#selectionFenceTail, admissionSignal);
 			}
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
+			this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 			const queued = await this.#queueSteer(expandedText, options?.images, {
 				videoReferences,
 				audioAttachments,
@@ -22010,6 +22124,7 @@ export class AgentSession {
 		if (this.#pendingSelectionFences > 0) {
 			await awaitPromptInvocationPreflight(this.#selectionFenceTail, admissionSignal);
 		}
+		this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 
 		// If streaming, queue via steer() or followUp() based on option.
 		// Abort unwind is awaited above so a successor is not busy against leftover in-flight.
@@ -23457,7 +23572,7 @@ export class AgentSession {
 			 * SDK ownership over (`#ownRunOnlySdkTokenMessages`).
 			 */
 			sdkRunTokenForOwnRun?: boolean;
-			expectedSdkRunToken?: string;
+			expectedSdkRunToken?: string | null;
 			expectedPromptHandle?: string | null;
 			forceOneAtATime?: boolean;
 			allowDuringSessionTransition?: boolean;
@@ -23534,6 +23649,7 @@ export class AgentSession {
 		// prompt still in preflight, aborting) has no run to steer. Ordinary steers
 		// become a sequential follow-up owned by the next turn; SDK turn-bound
 		// steers fail closed rather than being delivered to a successor run.
+		if (options?.expectedSdkRunToken === null) this.#assertExpectedPromptRunFence(null);
 		if (options?.expectedSdkRunToken !== undefined && this.#activeSdkRunToken !== options.expectedSdkRunToken)
 			throw Object.assign(new Error("The expected SDK run is not active."), { code: "turn_not_active" });
 		const expectedPromptHandle = options?.expectedPromptHandle;
@@ -24923,6 +25039,7 @@ export class AgentSession {
 				: this.#promptPreflightAbortController.signal;
 			waitedForAbortUnwind = true;
 		}
+		this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 		// Classify and reserve follow-up order synchronously, before any await
 		// (selection fence or durable acceptance): a follow-up dispatch that is
 		// not yet durably enqueued must already count as ahead, or a later plain
@@ -24995,6 +25112,7 @@ export class AgentSession {
 				}
 			};
 			assertPreflightStillOpen();
+			this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 			if (deliverAs === "followUp") {
 				// Durable enqueue preserves reservation order: while an earlier
 				// follow-up dispatch is still between its reservation and its own
@@ -25011,6 +25129,7 @@ export class AgentSession {
 				assertPreflightStillOpen();
 				if (options?.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
 				assertPreflightStillOpen();
+				this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 				if (options?.trackSubmission === true) {
 					trackedQueuedInput = this.#createTrackedQueuedInput(deliverAs, options.queuePolicy ?? "respect-mode");
 					onTrackedQueued = (message: AgentMessage, cancelQueued: () => boolean) =>
@@ -25048,6 +25167,7 @@ export class AgentSession {
 			if (deliverAs === "steer") {
 				if (options?.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
 				assertPreflightStillOpen();
+				this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 				if (options?.trackSubmission === true) {
 					trackedQueuedInput = this.#createTrackedQueuedInput(deliverAs, options.queuePolicy ?? "respect-mode");
 					onTrackedQueued = (message: AgentMessage, cancelQueued: () => boolean) =>
@@ -25098,9 +25218,11 @@ export class AgentSession {
 			// the message in the steering queue with no turn to consume it.
 			// Abort unwind is awaited before classification so a successor is not
 			// parked in the dying turn's steer queue.
+			this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 			if (this.#isLiveTurnBusy() && !waitedForAbortUnwind) {
 				if (options?.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
 				assertPreflightStillOpen();
+				this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 				const queuedSteer = await this.#queueSteer(text, images, {
 					claimsGenuineUserIntent: true,
 					reservationSignal: options?.preflightSignal,
@@ -25108,6 +25230,7 @@ export class AgentSession {
 					onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
 					external: true,
 					sdkRunToken: internalOptions?.sdkRunToken,
+					expectedSdkRunToken: internalOptions?.expectedSdkRunToken,
 				});
 				let queuedSteerWithdrawn = false;
 				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedSteer, undefined, () => {
@@ -25145,6 +25268,7 @@ export class AgentSession {
 				holdAwaitedJobs: options?.holdAwaitedJobs,
 				images,
 				sdkRunToken: internalOptions?.sdkRunToken,
+				expectedSdkRunToken: internalOptions?.expectedSdkRunToken,
 				// This token was read from the caller's run capability: a remote client's message.
 				sdkRunRemote: internalOptions?.sdkRunToken !== undefined,
 				onRunAccepted:

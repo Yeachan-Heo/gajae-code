@@ -227,6 +227,33 @@ test("SdkClient defers hello and response settlement out of the WebSocket messag
 	});
 });
 
+test("SdkClient delivers follow-up frames after deferred response continuations", async () => {
+	await withFakeTransport(async () => {
+		const client = new SdkClient("ws://sdk.test", "token", { reconnectAttempts: 0 });
+		const socket = await connect(client);
+		let correlated = false;
+		const observed: boolean[] = [];
+		client.onFrame(frame => {
+			if (frame.type === "event") observed.push(correlated);
+		});
+
+		const request = client.control("turn.prompt", { text: "hello" });
+		await flush();
+		const frame = sent(socket);
+		if (typeof frame.id !== "string") throw new Error("request id missing");
+		const markedResponse = request.then(value => {
+			correlated = true;
+			return value;
+		});
+		socket.message({ type: "control_response", id: frame.id, ok: true, result: { accepted: true } });
+		socket.message({ type: "event", kind: "agent_end", payload: {} });
+		await expect(markedResponse).resolves.toMatchObject({ result: { accepted: true } });
+		await Bun.sleep(0);
+		expect(observed).toEqual([true]);
+		await client.close();
+	});
+});
+
 test("SdkClient sends configured capabilities in the client hello", async () => {
 	await withFakeTransport(async () => {
 		const client = new SdkClient("ws://sdk.test", "token", {
