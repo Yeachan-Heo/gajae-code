@@ -6008,13 +6008,13 @@ export class AcpAgent implements AcpAgentHandlers {
 			// Terminal ownership requires a complete identity. Unowned, partial, and
 			// duplicate terminals are never allowed to publish or query anything.
 			if (activePrompt.settled) return;
+			if (!hasCompleteCorrelation(correlation)) {
+				logDroppedPromptTerminal(id, event, "incomplete_correlation", correlation, activePrompt.correlation);
+				return;
+			}
 			if (!activePrompt.acknowledged) {
 				// Hold the entire frame until the prompt acknowledgement proves ownership.
 				activePrompt.deferredFrames.push({ frame, publicationGeneration });
-				return;
-			}
-			if (!hasCompleteCorrelation(correlation)) {
-				logDroppedPromptTerminal(id, event, "incomplete_correlation", correlation, activePrompt.correlation);
 				return;
 			}
 			const matchesPrompt = correlationsExactlyMatch(activePrompt.correlation, correlation);
