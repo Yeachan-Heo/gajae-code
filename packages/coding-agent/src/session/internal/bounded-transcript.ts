@@ -114,6 +114,12 @@ export function normalizeConfiguredModelChainEntry(entry: unknown): ConfiguredMo
 }
 
 export function hasStrictSessionSchema(entries: readonly FileEntry[]): boolean {
+	return inspectSessionSchema(entries) === "known";
+}
+
+/** Only display readers may opt in to traversing unknown nodes by their common fields. */
+export function inspectSessionSchema(entries: readonly FileEntry[]): "known" | "unknown" | false {
+	let unknown = false;
 	for (const entry of entries) {
 		const value = entry as unknown as Record<string, unknown>;
 		if (typeof value.type !== "string") return false;
@@ -228,8 +234,9 @@ export function hasStrictSessionSchema(entries: readonly FileEntry[]): boolean {
 				if (value.serviceTier !== null && typeof value.serviceTier !== "string") return false;
 				break;
 			default:
-				return false;
+				if (!value.type.trim()) return false;
+				unknown = true;
 		}
 	}
-	return true;
+	return unknown ? "unknown" : "known";
 }
