@@ -65,6 +65,7 @@ const errorMessages = {
 	closed: "The parent or child is closed for this operation.",
 	unavailable: "The subsession service or operation is unavailable; completion is not confirmed.",
 	aborted: "The subsession operation was aborted.",
+	prompt_rejected: "The child rejected the prompt before it was accepted; it never ran and can be submitted again.",
 	uncertain:
 		"The subsession operation outcome is uncertain. Reconcile with the spawn reference returned in this result before starting another spawn.",
 } as const;
