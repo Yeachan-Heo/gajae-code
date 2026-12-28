@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -286,11 +287,11 @@ describe.skipIf(process.platform !== "linux")("retained artifact namespace", () 
 		const before = fs.statSync(receipt, { bigint: true });
 		const open = vi.spyOn(fs, "opendirSync");
 		const list = vi.spyOn(fs, "readdirSync");
+		const reap = vi.spyOn(fsp, "readdir");
 		const controlScans = () =>
-			[
-				...open.mock.calls.map(call => path.resolve(String(call[0]))),
-				...list.mock.calls.map(call => path.resolve(String(call[0]))),
-			].filter(target => target === control || target.startsWith(`${control}${path.sep}`));
+			[...open.mock.calls, ...list.mock.calls, ...reap.mock.calls]
+				.map(([target]) => path.resolve(String(target)))
+				.filter(target => target === control || target.startsWith(`${control}${path.sep}`));
 		expect(namespace.reserve(1)).toBe(0);
 		expect(controlScans()).toEqual([]);
 		expect(namespace.reserve(1)).toBe(1);
@@ -303,7 +304,8 @@ describe.skipIf(process.platform !== "linux")("retained artifact namespace", () 
 		expect(() => retained.publishNoReplaceSync("probe", Buffer.from("probe"))).toThrow(
 			"managed_replace_cleanup_receipt_invalid",
 		);
-		expect(controlScans()).toContain(control);
+		expect(open).toHaveBeenCalledWith(control);
+		expect(reap).toHaveBeenCalledWith(control);
 		expect(await Bun.file(path.join(control, "probe")).exists()).toBe(false);
 		const current = retained.readExpectedBounded("next-id", 128);
 		if (!current) throw new Error("Missing reserved counter");
