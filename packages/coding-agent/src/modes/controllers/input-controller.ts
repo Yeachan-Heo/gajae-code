@@ -1,6 +1,4 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import * as timers from "node:timers/promises";
 import { type AgentMessage, ThinkingLevel } from "@gajae-code/agent-core";
 import type { ImageContent } from "@gajae-code/ai/core";
 import type { ClipboardImage } from "@gajae-code/natives";
@@ -40,7 +38,7 @@ import {
 	readMacFileUrlsFromClipboard,
 	readTextFromClipboard,
 } from "../../utils/clipboard";
-import { getEditorCommand, openInEditor } from "../../utils/external-editor";
+import { getEditorCommand, openInEditor, withExternalEditor } from "../../utils/external-editor";
 import { extractFileMentions } from "../../utils/file-mentions";
 import { ensureSupportedImageInput, ImageInputTooLargeError } from "../../utils/image-loading";
 import { resizeImage } from "../../utils/image-resize";
@@ -953,6 +951,7 @@ export class InputController {
 		this.#registerCommandPaletteAction("app.clipboard.copyPrompt", copyPrompt);
 		this.#registerCommandPaletteAction("app.clipboard.copyOAuthUrl", () => this.ctx.copyOAuthUrl(), true);
 		this.ctx.editor.onPasteText = (text, context) => this.handleTextPaste(text, context);
+		this.ctx.editor.onAsyncPasteRestored = () => this.ctx.ui.requestRender();
 		this.ctx.editor.onPastePendingInputCleared = (reason, restoredInputCount) => {
 			const reasonText = reason === "timeout" ? "timed out" : "exceeded the input queue limit";
 			this.ctx.showWarning(
@@ -2640,7 +2639,7 @@ export class InputController {
 		if (this.ctx.isBashMode || this.ctx.isPythonMode) return false;
 		// Cmd+V on an image-only clipboard arrives as an empty bracketed paste in some
 		// terminals: read the image from the clipboard instead of inserting nothing.
-		if (text.length === 0) return this.handleImagePaste();
+		if (text.length === 0) return this.handleImagePaste(context);
 		const parsedImages = parsePastedImagePaths(text, { cwd: this.ctx.sessionManager.getCwd() });
 		if (parsedImages) {
 			if (parsedImages.kind === "too-many") {
@@ -2653,9 +2652,7 @@ export class InputController {
 				context,
 			);
 		}
-		const parsedMedia = parsePastedAudioPaths(text, { cwd: this.ctx.sessionManager.getCwd() });
-		if (!parsedMedia) return false;
-		return this.#attachPastedMediaPaths(parsedMedia.paths, context);
+		return this.#handlePastedMediaText(text, context);
 	}
 
 	#pastedMediaBlocked(): boolean {
@@ -2719,6 +2716,11 @@ export class InputController {
 		this.ctx.ui.requestRender();
 	}
 
+	#handlePastedMediaText(text: string, context: PasteTextContext): boolean | Promise<boolean> {
+		const parsed = parsePastedAudioPaths(text, { cwd: this.ctx.sessionManager.getCwd() });
+		return parsed ? this.#attachPastedMediaPaths(parsed.paths, context) : false;
+	}
+
 	async #attachPastedMediaPaths(mediaPaths: readonly string[], context: PasteTextContext): Promise<boolean> {
 		const cwd = this.ctx.sessionManager.getCwd();
 		const sessionId = this.ctx.sessionManager.getSessionId?.();
@@ -2734,14 +2736,15 @@ export class InputController {
 				kind === "media"
 					? "Media may send audio or video frames to the model."
 					: "Only attach files you intend to send to the model.";
-			const selection = await this.ctx.showHookSelector(
-				`Attach ${mediaPaths.length} pasted ${kind} ${mediaPaths.length === 1 ? "file" : "files"}?\n${notice}`,
-				[action, "Paste paths literally"],
-				{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
+			const selection = await context.waitForChoice(() =>
+				this.ctx.showHookSelector(
+					`Attach ${mediaPaths.length} pasted ${kind} files?\n${notice}`,
+					[action, "Paste paths literally"],
+					{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
+				),
 			);
-			signal.throwIfAborted();
 			if (selection !== action) return false;
-			if (this.ctx.sessionManager.getSessionId?.() !== sessionId) return false;
+			signal.throwIfAborted();
 			return context.commit(() => {
 				if (
 					this.ctx.editor !== editor ||
@@ -2804,10 +2807,12 @@ export class InputController {
 		const pendingImageCount = pendingImages.length;
 		try {
 			if (access === "confirm") {
-				const selection = await this.ctx.showHookSelector(
-					`Attach ${imagePaths.length} pasted images?\nOnly attach files you intend to send to the model.`,
-					["Attach images", "Paste paths literally"],
-					{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
+				const selection = await context.waitForChoice(() =>
+					this.ctx.showHookSelector(
+						`Attach ${imagePaths.length} pasted images?\nOnly attach files you intend to send to the model.`,
+						["Attach images", "Paste paths literally"],
+						{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
+					),
 				);
 				signal.throwIfAborted();
 				if (selection !== "Attach images") return false;
@@ -3295,12 +3300,13 @@ export class InputController {
 	 * image also carries a generic file-icon bitmap; audio and video files become @mentions or literal paths),
 	 * then the bitmap, then clipboard text, inserted verbatim.
 	 */
-	async handleImagePaste(): Promise<boolean> {
+	async handleImagePaste(context: PasteTextContext = this.#unguardedPasteContext()): Promise<boolean> {
 		try {
 			const editor = this.ctx.editor;
 			const cwd = this.ctx.sessionManager.getCwd();
 			const sessionId = this.ctx.sessionManager.getSessionId?.();
 			const current = () =>
+				!context.signal.aborted &&
 				this.ctx.editor === editor &&
 				this.ctx.sessionManager.getCwd() === cwd &&
 				this.ctx.sessionManager.getSessionId?.() === sessionId;
@@ -3309,12 +3315,7 @@ export class InputController {
 			const filePaths = imageFilePathsFromList(fileUrls);
 			const mediaFilePaths = audioFilePathsFromList(fileUrls);
 			if (filePaths.length > 0)
-				return await this.#attachPastedImagePaths(
-					filePaths,
-					"user-selected",
-					this.#unguardedPasteContext(),
-					mediaFilePaths,
-				);
+				return await this.#attachPastedImagePaths(filePaths, "user-selected", context, mediaFilePaths);
 			if (mediaFilePaths.length > 0) return this.#insertFinderMediaPaths(mediaFilePaths);
 
 			// Start the text bridge alongside the image bridge: either can shell out, so serial awaits
@@ -3335,8 +3336,7 @@ export class InputController {
 				this.ctx.showStatus("Clipboard is empty");
 				return false;
 			}
-			const parsedMedia = parsePastedAudioPaths(text, { cwd: this.ctx.sessionManager.getCwd() });
-			if (parsedMedia && (await this.#attachPastedMediaPaths(parsedMedia.paths, this.#unguardedPasteContext()))) {
+			if (await this.#handlePastedMediaText(text, context)) {
 				return true;
 			}
 			if (!current()) return false;
@@ -3351,7 +3351,7 @@ export class InputController {
 
 	/** Paste context for keybinding-driven pastes, which have no editor transaction to abort or commit. */
 	#unguardedPasteContext(): PasteTextContext {
-		return { signal: new AbortController().signal, commit: commit => commit() };
+		return { signal: new AbortController().signal, waitForChoice: choose => choose(), commit: commit => commit() };
 	}
 
 	async #attachClipboardImage(image: ClipboardImage, current: () => boolean): Promise<boolean> {
@@ -3703,28 +3703,6 @@ export class InputController {
 		this.ctx.showStatus(`Thinking blocks: ${this.ctx.hideThinkingBlock ? "hidden" : "visible"}`);
 	}
 
-	#getEditorTerminalPath(): string | null {
-		if (process.platform === "win32") {
-			return null;
-		}
-		return "/dev/tty";
-	}
-
-	async #openEditorTerminalHandle(): Promise<fs.FileHandle | null> {
-		const terminalPath = this.#getEditorTerminalPath();
-		if (!terminalPath) {
-			// Windows inherits stdin. Let Bun finish delivering the Ctrl-G read
-			// before suspend() pauses it, or resume() can stop receiving input.
-			await timers.setImmediate();
-			return null;
-		}
-		try {
-			return await fs.open(terminalPath, "r+");
-		} catch {
-			return null;
-		}
-	}
-
 	async openExternalEditor(): Promise<void> {
 		const editorCmd = getEditorCommand();
 		if (!editorCmd) {
@@ -3732,33 +3710,22 @@ export class InputController {
 			return;
 		}
 
-		const currentText = this.ctx.editor.getExpandedText?.() ?? this.ctx.editor.getText();
-
-		let ttyHandle: fs.FileHandle | null = null;
-		try {
-			ttyHandle = await this.#openEditorTerminalHandle();
-			this.ctx.ui.suspend();
-
-			const stdio: [number | "inherit", number | "inherit", number | "inherit"] = ttyHandle
-				? [ttyHandle.fd, ttyHandle.fd, ttyHandle.fd]
-				: ["inherit", "inherit", "inherit"];
-
-			const result = await openInEditor(editorCmd, currentText, { extension: ".gjc.md", stdio });
-			if (result !== null) {
-				this.ctx.editor.setText(result);
-			}
-		} catch (error) {
-			this.ctx.showWarning(
-				`Failed to open external editor: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		} finally {
-			if (ttyHandle) {
-				await ttyHandle.close();
-			}
-
-			this.ctx.ui.start();
-			this.ctx.ui.requestRender();
-		}
+		await withExternalEditor(
+			this.ctx.ui,
+			async stdio => {
+				const { editor } = this.ctx;
+				const currentText = editor.getExpandedText?.() ?? editor.getText();
+				const result = await openInEditor(editorCmd, currentText, { extension: ".gjc.md", stdio });
+				if (result !== null) editor.setText(result);
+			},
+			{
+				useTty: true,
+				onError: error =>
+					this.ctx.showWarning(
+						`External editor failed: ${error instanceof Error ? error.message : String(error)}`,
+					),
+			},
+		);
 	}
 
 	registerExtensionShortcuts(): void {

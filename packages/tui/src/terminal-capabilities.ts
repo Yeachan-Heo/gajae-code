@@ -87,7 +87,7 @@ export function isRemoteTerminalSession(env: NodeJS.ProcessEnv = Bun.env): boole
 	return Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY);
 }
 
-function isUnderPsmux(env: NodeJS.ProcessEnv): boolean {
+export function isUnderPsmux(env: NodeJS.ProcessEnv = Bun.env): boolean {
 	// PSMUX_SESSION is a session name (including "0"), not an enable flag.
 	return !!env.PSMUX_SESSION?.trim() || /^\/tmp\/psmux-\d+\//.test(env.TMUX ?? "");
 }

@@ -371,6 +371,8 @@ Both previews require stable entry IDs: legacy version 1 and unversioned transcr
 
 `isEmbeddedAppendRefused(session)` reports a write refused because another writer changed the transcript before publication. `isEmbeddedWriteUncertain(session)` reports a write that may already have taken effect, including a latched write failure, a successful replacement followed by a conflicting read-back, or a disk-full append handed to storage. Disk-full uncertainty does not latch an error, so a later write can still retry, and it clears after a successful full rewrite repairs the transcript. Both predicates can be false even when further writes are blocked: relocation checks or serialization can fail before any transcript mutation. Do not automatically replay a write. Reopen and reconcile the transcript first. Neither predicate grants permission to write.
 
+Both readers reject unknown entry kinds by default. For a read-only display of a transcript from a newer writer, pass `{ unknownEntries: "topology" }` as the second argument to `readEmbeddedTranscriptTail` or the fourth to `readEmbeddedTranscriptHistory`. Unknown nodes retain their IDs and parent links but do not contribute messages. `unknownEntries: true` in the result signals an incomplete projection, even when the held and committed IDs match. This does not enable resume or writes. Malformed known entries remain subject to the same checks.
+
 ### In-memory
 
 ```ts
@@ -429,6 +431,29 @@ For a failed transcript write, `isTranscriptBusy(error)` identifies contention b
 - A broker that predates this refuses every close of such a session. Publish endpoints only while `brokerSupportsOwnerSessionClose(agentDir)` is true (it starts the broker on demand, which can take seconds, so bound the wait and reuse the answer), so a remote close is answered by the owner; leave `sdkHostModeSupported` off otherwise.
 - `sdkEndpointAttachedClients(sessionId)` counts the clients attached to the session's endpoint, leaving out observer-only sockets (an idle chat daemon). Use it to keep a session open while a remote client is attached. `session.isSdkRunActive` tells whether the run in progress carries a remote client's message received through the endpoint, rather than only the process's own prompts, its queued messages or an extension's turns. It is true from `agent_start` for a run a remote prompt started, and from the moment a remote steer or follow-up is consumed into a running run; read it at `agent_start` and at `turn_start` to see both.
 - A process that sanitizes its own `process.env` can save a startup snapshot and pass it to `setBrokerLaunchEnvironment(env)` before changing directories. The SDK filters project `.env` values from the snapshot using the same rules as a terminal launch. The broker can outlive the process and launch hosts for sessions in other projects.
+
+## Embedded session factory
+
+`createEmbeddedAgentSession(options)` owns a session's creation, initialization and scoped resource cleanup for applications embedding the SDK. It extends `createAgentSession()` options with required `cwd` and `agentDir`, plus `storage`:
+
+- `{ directory, file? }` opens or creates a transcript in that directory;
+- `{ managed: true, file? }` resolves the canonical managed destination inside the SDK;
+- `{ persist: false }` creates an in-memory session;
+- `{ manager }` adopts an already open/claimed `SessionManager` without opening or re-claiming it. The manager keeps its existing path, destination and claim surface (`owner` is not applied to it), and the SDK closes it on failure and through the returned session's disposal.
+
+Every storage variant refuses a transcript whose recorded directory does not match `cwd` (`Session project does not match catalog`) and runs the applicable managed `local://` migration barrier before constructing the session. Only managers the factory builds are opened or claimed under `owner` (default `sdk`); a supplied `file` is opened under that surface. `createSession` can be injected to replace the SDK constructor in integration tests.
+
+Embedded roots have separate IRC registries by default. To let trusted roots communicate, pass the same `agentRegistry` and a distinct `agentId` for each root. Use `AgentRegistry.global()` to join the process-wide SDK registry. The ID defaults to `parentTaskPrefix` when supplied, otherwise `0-Main`. An explicitly shared registry requires distinct IDs across `createAgentSession()` and `createEmbeddedAgentSession()`. Either factory rejects a collision with the other during startup or while registered, including when an ordinary session uses the implicit global registry (`Agent ID "<id>" is already in use in this registry`). A failed factory releases its reservation. Teardown removes only the session's own registration, never a replacement. After removal the ID is reusable; the host retains the registry.
+
+Task IDs are local to a root session. If two roots start a child with the same task ID, the second child gets a distinct live IRC address (for example `0-Review-2`). Use the registry roster for messaging and the original task ID for task control and artifacts.
+
+With a supplied `authStorage`, discovery runs after credential replay. The initial offline lookup is scoped to the target provider or pinned default when known. Without a target, it reads the catalog without renewing OAuth credentials. A missing OAuth `modelPattern` is discovered through its selected account, not through the workspace default. Other configured providers can supply role and fallback models using existing credentials. If renewal is needed for a missing model, role cycling and managed fallback retry discovery in the session's credential scope when they reach that provider. This includes a missing role on the pinned provider even when its startup model was already available offline.
+
+`primaryControlSurface: "cli"` keeps the embedding's own UI as the session's primary control surface. Remote clients such as ACP then attach beside it without installing their own permission provider, and their close only detaches. The default stays `"sdk"`.
+
+`initializeUI(options)` binds the host UI through SDK-owned extension initialization; it runs once per extension runner and later calls only rebind the UI context. It may await an interactive `session_start`. A scheduled attempt that never starts because the session changed is not cached, so a later call after the transition settles can initialize. `refreshCommands()` and `refreshModels(strategy)` refresh discovery through the same factory owner and reject a retired session identity. `releaseResources()` joins actual session disposal and any model refresh already in progress before closing the embedding's scoped registry and settings; it is idempotent and retries after a failed close. If session teardown finishes in a way that does not permit dependency release, it rejects without closing the scoped registry/settings; a cancellation acknowledgement alone is not resource-settlement proof. Dispose the session first.
+
+Initialization failures clean up before rejecting: the factory observes both the disposal request and completion results, closes the session manager, disposes a constructed session, and releases scoped dependencies independently, preserving the original failure and aggregating cleanup failures (deduplicating the same failure). When cleanup is incomplete, including deferred dependency release or a failed scoped close, the thrown `EmbeddedSessionInitializationError` exposes `releaseResources()` to retry joining teardown and releasing scoped dependencies. A successful `releaseResources()` does not certify transcript durability; observe session disposal separately.
 
 ## Model and auth wiring
 
@@ -1097,31 +1122,17 @@ Use `setToolUIContext(...)` only if your embedder provides UI capabilities that 
 ## Minimal controlled embed example
 
 ```ts
-import {
-  createAgentSession,
-  discoverAuthStorage,
-  ModelRegistry,
-  SessionManager,
-  Settings,
-} from "@gajae-code/coding-agent";
+import { createEmbeddedAgentSession, createSdkPreferenceControls } from "@gajae-code/coding-agent/sdk";
 
-const authStorage = await discoverAuthStorage();
-const modelRegistry = new ModelRegistry(authStorage);
-await modelRegistry.refresh();
-
-const settings = Settings.isolated({
-  "compaction.enabled": true,
-  "retry.enabled": true,
-});
-
-const { session } = await createAgentSession({
-  authStorage,
-  modelRegistry,
-  settings,
-  sessionManager: SessionManager.inMemory(),
+const embedded = await createEmbeddedAgentSession({
+  cwd: projectDirectory,
+  agentDir: configurationDirectory,
+  storage: { persist: false },
   toolNames: ["read", "search", "find", "edit", "write"],
   enableLsp: true,
 });
+const { session } = embedded;
+const preferences = createSdkPreferenceControls(session);
 
 session.subscribe((event) => {
   if (
@@ -1132,6 +1143,20 @@ session.subscribe((event) => {
   }
 });
 
-await session.prompt("Find all TODO comments in this repo and propose fixes.");
-await session.dispose();
+try {
+  await preferences.patchConfig({
+    scope: "session",
+    patch: { "compaction.enabled": true, "retry.enabled": true },
+  });
+  await session.prompt("Find all TODO comments in this repo and propose fixes.");
+} finally {
+  preferences.dispose();
+  const cleanup = await Promise.allSettled([
+    (async () => session.dispose())(),
+    embedded.releaseResources(),
+  ]);
+  const failures = cleanup.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, "Embedding session cleanup failed");
+}
 ```
