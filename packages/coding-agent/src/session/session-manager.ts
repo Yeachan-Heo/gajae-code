@@ -18967,7 +18967,8 @@ export class SessionManager {
 					const staged = this.#stagedPublication?.stagedSessionFile === sessionFile;
 					let terminal: ManagedFileIdentity | undefined;
 					try {
-						if (staged && !this.#managedPersistExpectedIdentity) throw new Error("staged_session_identity_changed");
+						if (staged && !this.#managedPersistExpectedIdentity)
+							throw new Error("staged_session_identity_changed");
 						if (this.#managedPersistExpectedIdentity) {
 							try {
 								terminal = store.replaceExpectedIdentitySync(
@@ -19023,7 +19024,6 @@ export class SessionManager {
 				} finally {
 					pathLock.releaseSync();
 				}
-
 			}
 			const dir = path.resolve(sessionFile, "..");
 			if (this.#stagedPublication?.stagedSessionFile === sessionFile) {
