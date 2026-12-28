@@ -5756,7 +5756,10 @@ fn immutable_artifact_open_error(error: &std::io::Error) -> &'static str {
 /// Do not require `CAP_DAC_READ_SEARCH` for `linkat(AT_EMPTY_PATH)`. Start at
 /// the kernel procfs root, not an arbitrary fd directory or a proc subtree.
 /// Resolve the current thread's fd directory without crossing a mount or
-/// following a magic link. Only the final numeric fd is a magic link.
+/// following a magic link. Linux `proc_thread_self_get_link` returns the
+/// relative string `<tgid>/task/<tid>` in the proc mount's PID namespace.
+/// Unlike the numeric fd entries, it does not jump via `nd_jump_link`.
+/// Keep `RESOLVE_NO_MAGICLINKS` here, but not `RESOLVE_NO_SYMLINKS`.
 fn artifact_fd_directory(proc_root: &File) -> Result<File, &'static str> {
 	let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
 	// SAFETY: proc_root remains open and stat is writable for the syscall.
@@ -9491,6 +9494,17 @@ mod tests {
 
 	fn publish_immutable(root: &RecoveryFsRoot, name: &str, data: &[u8]) -> RecoveryFsResult {
 		root.publish_immutable_artifact(name.to_owned(), Uint8Array::from(data.to_vec()))
+	}
+
+	#[test]
+	fn immutable_artifact_resolves_thread_self_with_magic_links_disabled() {
+		let root = File::open("/proc").expect("proc root");
+		let relative = fs::read_link("/proc/thread-self").expect("thread link");
+		assert!(relative.is_relative());
+		let expected = fs::metadata(Path::new("/proc").join(relative).join("fd")).expect("thread fd");
+		let directory = artifact_fd_directory(&root).expect("resolve thread-self/fd");
+		let actual = directory.metadata().expect("retained fd directory");
+		assert_eq!((actual.dev(), actual.ino()), (expected.dev(), expected.ino()));
 	}
 
 	#[test]
