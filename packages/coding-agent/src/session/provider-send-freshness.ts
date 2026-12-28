@@ -95,14 +95,105 @@ export function currentCapturedModelRow(
 	return row?.provider === model.provider && row.id === model.id ? row : undefined;
 }
 
-/** Ignore generated authorization and omitted top-level optional fields, not nested changes. */
+/**
+ * Classification for every field on a catalog model row. Unknown fields fall back to
+ * `strict` at runtime, so adding a field to {@link Model} fails the type check here until its
+ * request role is decided explicitly.
+ *
+ * - `ignore`: descriptive or client-local metadata that does not decide where, how, or what a
+ *   request sends. It may change without invalidating an already prepared request.
+ * - `rebind`: request/context or operational metadata that a new request should take from the
+ *   current row (`contextWindow`, token budgets, reasoning/thinking, modalities, display-name
+ *   heuristics, stream idle timeout, context promotion target). A prepared or in-flight request
+ *   still refuses if it changes, but admission may rebind to the current row without proving
+ *   endpoint discovery evidence because the destination is unchanged.
+ * - `strict`: destination, authentication, API/wire format, headers, transport, request shaping,
+ *   or compatibility. Admission keeps the full evidence/credential revalidation path.
+ */
+export type ModelFieldPolicy = "ignore" | "rebind" | "strict";
+
+export const MODEL_FIELD_POLICIES = {
+	id: "strict",
+	name: "rebind", // request heuristics (gpt-5 developer message, deepseek compat) read display names
+	api: "strict",
+	provider: "strict",
+	baseUrl: "strict",
+	reasoning: "rebind",
+	input: "rebind",
+	output: "rebind",
+	cost: "ignore",
+	longContextPricing: "ignore",
+	premiumMultiplier: "ignore",
+	contextWindow: "rebind",
+	maxTokens: "rebind",
+	maxTokensSource: "rebind",
+	headers: "strict",
+	transport: "strict",
+	preferWebsockets: "strict",
+	contextPromotionTarget: "rebind",
+	wireModelId: "strict",
+	requestTransform: "strict",
+	cacheRetention: "strict",
+	streamIdleTimeoutMs: "rebind",
+	priority: "ignore",
+	thinking: "rebind",
+	advertisedCapabilities: "ignore",
+	compat: "strict",
+	applyPatchToolType: "strict",
+	isOAuth: "strict",
+} as const satisfies { [K in keyof Model<Api>]-?: ModelFieldPolicy };
+
+function modelFieldPolicy(field: string): ModelFieldPolicy {
+	return (MODEL_FIELD_POLICIES as Record<string, ModelFieldPolicy | undefined>)[field] ?? "strict";
+}
+
+function normalizedModelFields(
+	registry: ModelRegistry,
+	entry: Model<Api>,
+	include: (field: string) => boolean,
+): Record<string, unknown> {
+	const fields = { ...entry, headers: registry.getRequestHeaders(entry, undefined) };
+	return Object.fromEntries(Object.entries(fields).filter(([field, value]) => value !== undefined && include(field)));
+}
+
+/**
+ * Whether two catalog rows publish the identical complete definition, including ignored
+ * descriptive metadata. Keeps an already-captured handle when a reload republished an equal
+ * row while letting a changed ignored field identify a refreshed row to adopt.
+ */
+export function sameModelDefinition(registry: ModelRegistry, left: Model<Api>, right: Model<Api>): boolean {
+	if (left === right) return true;
+	return isDeepStrictEqual(
+		normalizedModelFields(registry, left, () => true),
+		normalizedModelFields(registry, right, () => true),
+	);
+}
+
+/**
+ * Ignore generated authorization, omitted top-level optional fields, and descriptive metadata;
+ * every field that can shape a request or its validity must still match exactly.
+ */
 export function sameModelConfiguration(registry: ModelRegistry, left: Model<Api>, right: Model<Api>): boolean {
 	if (left === right) return true;
-	const definition = (entry: Model<Api>) => {
-		const fields = { ...entry, headers: registry.getRequestHeaders(entry, undefined) };
-		return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
-	};
-	return isDeepStrictEqual(definition(left), definition(right));
+	const include = (field: string) => modelFieldPolicy(field) !== "ignore";
+	return isDeepStrictEqual(
+		normalizedModelFields(registry, left, include),
+		normalizedModelFields(registry, right, include),
+	);
+}
+
+/**
+ * Whether two rows share every strict dispatch/auth/API/wire/headers/compat field. When true,
+ * any remaining difference is locally rebindable request/context metadata and no new endpoint
+ * discovery evidence is needed to admit a new request on the current row.
+ */
+export function sameModelDispatchConfiguration(registry: ModelRegistry, left: Model<Api>, right: Model<Api>): boolean {
+	if (left === right) return true;
+	const include = (field: string) => modelFieldPolicy(field) === "strict";
+	return isDeepStrictEqual(
+		normalizedModelFields(registry, left, include),
+		normalizedModelFields(registry, right, include),
+	);
 }
 
 /**

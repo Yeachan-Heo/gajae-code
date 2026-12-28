@@ -639,6 +639,11 @@ export class Agent {
 	#steeringAdmissionFence?: () => boolean;
 	#maintainContext?: AgentLoopConfig["maintainContext"];
 	#beforeModelRequest?: (context: AgentContext) => void | Promise<void>;
+	#resolveProviderRequestModel?: (
+		model: Model,
+		context: AgentContext,
+		sourceMessages?: readonly AgentMessage[],
+	) => Model;
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#appendOnlyContext?: AppendOnlyContextManager;
 	#promptPrefixTracker = new PromptPrefixTracker();
@@ -1127,6 +1132,13 @@ export class Agent {
 	 */
 	setBeforeModelRequest(fn: ((context: AgentContext) => void | Promise<void>) | undefined): void {
 		this.#beforeModelRequest = fn;
+	}
+
+	/** Resolve the provider request model after credentials and context transformation. */
+	setProviderRequestModelResolver(
+		fn: ((model: Model, context: AgentContext, sourceMessages?: readonly AgentMessage[]) => Model) | undefined,
+	): void {
+		this.#resolveProviderRequestModel = fn;
 	}
 
 	/**
@@ -2341,6 +2353,7 @@ export class Agent {
 			contextOverflowManaged: options?.contextOverflowManaged,
 			streamFirstEventTimeoutMs: this.#streamFirstEventTimeoutMs,
 			beforeProviderRequest: options?.beforeProviderRequest,
+			resolveProviderRequestModel: this.#resolveProviderRequestModel,
 			...(fallbackManaged
 				? {
 						fallbackManaged: true,
