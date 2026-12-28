@@ -3068,6 +3068,104 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
+		for (const policy of ["allowed", "blocked images", "not requested"] as const)
+			test(`a late video-capable successor updates startup tools and prompt: ${policy}`, async () => {
+				const primary = "fixture-commit";
+				await seedProviders({ [primary]: OLD }, { pin: false, keyless: false });
+				authStorage.setRuntimeApiKey("openai", "fixture-key");
+				using hosts = recordHosts();
+				await modelRegistry.refreshProvider(primary, "online", commitScope);
+				const manager = commitSession(`${primary}/${commitModel}`, "openai/gpt-6.3-astra");
+				const settings = Settings.isolated({ "images.blockImages": policy === "blocked images" });
+				let commit: Promise<void> | undefined;
+				let originalVideo: boolean | undefined;
+				const { session } = await createAgentSession({
+					...sharedRegistrySessionOptions(manager, settings),
+					toolNames: policy === "not requested" ? ["read"] : ["read", "video_read"],
+					systemPrompt: prompt => {
+						originalVideo ??= prompt.some(block => block.includes("video_read"));
+						commit ??= queueCommit({});
+						return prompt;
+					},
+				});
+				try {
+					await commit;
+					expect(originalVideo).toBe(false);
+					expect(session.model?.id).toBe("gpt-6.3-astra");
+					expect(session.getActiveToolNames().includes("video_read")).toBe(policy === "allowed");
+					expect(session.systemPrompt.some(block => block.includes("video_read"))).toBe(policy === "allowed");
+					expect(hosts.seen).toEqual([OLD]);
+				} finally {
+					await session.dispose();
+				}
+			});
+
+		for (const state of ["missing", "retained"] as const)
+			test(`shared restore fences a pending listing for a ${state} primary`, async () => {
+				const provider = "fixture-commit";
+				await seedProviders({ [provider]: OLD });
+				const release = Promise.withResolvers<void>();
+				const waiting = Promise.withResolvers<void>();
+				let listing: Promise<void> | undefined;
+				let holding = false;
+				using _hook = hookFetch(async () => {
+					if (holding) await release.promise;
+					return Response.json({ data: [{ id: holding && state === "retained" ? "other-model" : commitModel }] });
+				});
+				await modelRegistry.refreshProvider(provider, "online", commitScope);
+				const startListing = () => {
+					holding = true;
+					listing = modelRegistry.refreshProvider(provider, "online", commitScope);
+				};
+				const wait = modelRegistry.waitForSavedModelListings.bind(modelRegistry);
+				using _wait = vi.spyOn(modelRegistry, "waitForSavedModelListings").mockImplementation((first, next) => {
+					const settled = wait(first, next);
+					if (listing) waiting.resolve();
+					return settled;
+				});
+				const evidence = modelRegistry.hasCurrentModelEvidence.bind(modelRegistry);
+				let retained = false;
+				using _evidence = vi
+					.spyOn(modelRegistry, "hasCurrentModelEvidence")
+					.mockImplementation(async (model, scope) => {
+						const verified = await evidence(model, scope);
+						if (verified && state === "retained" && model.baseUrl.includes(NEW)) retained = true;
+						return verified;
+					});
+				const waitCommit = modelRegistry.waitForSavedModelCommit.bind(modelRegistry);
+				using _commit = vi.spyOn(modelRegistry, "waitForSavedModelCommit").mockImplementation(async () => {
+					if (retained && !listing) startListing();
+					await waitCommit();
+				});
+				const startup = createAgentSession({
+					...sharedRegistrySessionOptions(commitSession(`${provider}/${commitModel}`)),
+					extensions: [
+						async () => {
+							await queueCommit({ [provider]: NEW });
+							if (state === "missing") startListing();
+							else await modelRegistry.refreshProvider(provider, "online", commitScope);
+						},
+					],
+				});
+				try {
+					const first = await Promise.race([
+						waiting.promise.then(() => "waiting"),
+						startup.then(() => "admitted"),
+					]);
+					expect(first).toBe("waiting");
+					release.resolve();
+					await listing;
+					if (state === "missing") expect((await startup).session.model?.baseUrl).toContain(NEW);
+					else await expect(startup).rejects.toThrow(`Model ${provider}/${commitModel} is no longer available`);
+				} finally {
+					release.resolve();
+					await startup.then(
+						({ session }) => session.dispose(),
+						() => undefined,
+					);
+				}
+			});
+
 		for (const restorePrimary of [false, true])
 			test(`a missing primary excluded by a current listing ${restorePrimary ? "wins again if restored during successor preparation" : "allows its saved successor"}`, async () => {
 				const provider = "fixture-commit";
@@ -3112,6 +3210,30 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					await session.dispose();
 				}
 			});
+
+		for (const failure of ["missing", "rejected"] as const) {
+			test(`a ${failure} scoped credential cannot borrow another scope's listing`, async () => {
+				const provider = "fixture-commit";
+				await seedProviders({ [provider]: OLD });
+				using hosts = recordHosts(host => (host === OLD ? [commitModel] : ["successor"]));
+				await modelRegistry.refreshProvider(provider, "online", commitScope);
+				const selected = modelRegistry.find(provider, commitModel, commitScope)!;
+				await queueCommit({ [provider]: NEW });
+				await modelRegistry.refreshProvider(provider, "online", commitScope);
+				const successor = modelRegistry.find(provider, "successor", commitScope)!;
+				expect(hosts.seen).toEqual([OLD, NEW]);
+				expect(await modelRegistry.isModelExcludedByCurrentEndpoint(selected, commitScope)).toBe(true);
+				expect(await modelRegistry.hasCurrentModelEvidence(successor, commitScope)).toBe(true);
+				const lookup = modelRegistry.getApiKeyForProvider.bind(modelRegistry);
+				using _lookup = vi.spyOn(modelRegistry, "getApiKeyForProvider").mockImplementation(async (...args) => {
+					if (args[1] !== "unresolved-scope") return lookup(...args);
+					if (failure === "rejected") throw new Error("Fixture selector unavailable");
+					return undefined;
+				});
+				expect(await modelRegistry.isModelExcludedByCurrentEndpoint(selected, "unresolved-scope")).toBe(false);
+				expect(await modelRegistry.hasCurrentModelEvidence(successor, "unresolved-scope")).toBe(false);
+			});
+		}
 
 		test("a catalog row excluded by the current listing allows its saved successor", async () => {
 			const provider = "fixture-commit";

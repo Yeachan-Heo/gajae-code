@@ -5738,6 +5738,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// An audit has no extension providers of its own and must not prune the
 		// parent's live registrations from the shared model registry.
 		if (!trustedPromptOnly) {
+			// Syncing extension registrations advances the catalog generation. Do not discard
+			// a shared provider's in-flight post-commit listing before restore can observe it.
+			if (sharedRestore && model && savedModelCommitChanged()) {
+				await modelRegistry.waitForSavedModelListings(model.provider);
+			}
 			const activeExtensionSources = extensionsResult.extensions.map(extension => extension.path);
 			modelRegistry.syncExtensionSources(activeExtensionSources);
 			for (const sourceId of new Set(activeExtensionSources)) {
@@ -6760,13 +6765,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (strictToolAllowlist) initialToolNames = initialToolNames.filter(isStrictToolAllowed);
 
 		// Keep the built-in registered for model switches, but out of the active prompt and tools elsewhere.
-		if (
-			!modelSupportsVideoAttachments(model) ||
-			sessionManager.isFilesystemConfined() ||
-			settings.get("images.blockImages")
-		) {
-			initialToolNames = initialToolNames.filter(name => name !== "video_read");
-		}
+		const eligibleToolNames = initialToolNames;
+		const activeToolNamesFor = (candidate: Model | undefined): string[] =>
+			modelSupportsVideoAttachments(candidate) &&
+			!sessionManager.isFilesystemConfined() &&
+			!settings.get("images.blockImages")
+				? eligibleToolNames
+				: eligibleToolNames.filter(name => name !== "video_read");
+		initialToolNames = activeToolNamesFor(model);
 
 		// Pre-register in the global agent registry BEFORE building the system prompt,
 		// so that subagents launched in the same parallel batch can see each other in
@@ -6910,22 +6916,22 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			toolContextStore.setUIContext(uiContext, hasUI);
 		};
 
-		const initialTools = initialToolNames
-			.map(name => toolRegistry.get(name))
-			.filter((tool): tool is AgentTool => tool !== undefined)
-			// AgentSession tool wrapping is not installed until after Agent construction.
-			.map(tool =>
-				guardToolForUltragoalAsk(
-					tool,
-					() => sessionManager.getCwd(),
-					// AgentSession reuses this proxy rather than installing a second ask guard.
-					() => ({
-						sessionId: sessionManager.getSessionId?.() ?? null,
-						skipProjectSettings: sessionManager.isFilesystemConfined() || settings.skipsProjectSettings,
-					}),
-					toolSession.getSessionAgentDir,
-				),
-			);
+		const buildInitialTools = () =>
+			initialToolNames
+				.map(name => toolRegistry.get(name))
+				.filter((tool): tool is AgentTool => tool !== undefined)
+				.map(tool =>
+					guardToolForUltragoalAsk(
+						tool,
+						() => sessionManager.getCwd(),
+						// AgentSession reuses this proxy rather than installing a second ask guard.
+						() => ({
+							sessionId: sessionManager.getSessionId?.() ?? null,
+							skipProjectSettings: sessionManager.isFilesystemConfined() || settings.skipsProjectSettings,
+						}),
+						toolSession.getSessionAgentDir,
+					),
+				);
 
 		const openaiWebsocketSetting = settings.get("providers.openaiWebsockets") ?? "off";
 		const preferOpenAICodexWebsockets =
@@ -7095,6 +7101,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						.getAvailable(credentialSessionId)
 						.find(candidate => candidate.provider === provider && candidate.id === id);
 				await prepareSavedModelRebind([`${provider}/${id}`], true);
+				// Shared restores never reserve the catalog. Fence before even looking up a missing
+				// row, and retry the entire lookup if another listing starts during verification.
+				const primaryCurrent = sharedRestore ? await modelRegistry.waitForSavedModelListings(provider) : undefined;
+				if (primaryCurrent && commitSinceSelection()) continue;
 				let rebound: Model | undefined;
 				let reboundSelector = restoredSavedSelector;
 				let selectedModelRemoved = false;
@@ -7181,6 +7191,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						}
 					}
 				}
+				if (primaryCurrent && !primaryCurrent()) {
+					selectionInterrupted = true;
+					continue;
+				}
 				// The system prompt projected tool names for the selected model's api.
 				if (!rebound || rebound.api !== api) {
 					const failedModelLabel = sanitizeDisplayLine(`${provider}/${id}`);
@@ -7190,12 +7204,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				}
 				// Tool metadata uses the model selector, and even same-API models can differ on intent.
 				let reboundPrompt = systemPrompt;
+				const reboundToolNames = activeToolNamesFor(rebound);
 				if (
+					reboundToolNames.includes("video_read") !== initialToolNames.includes("video_read") ||
 					rebound.provider !== provider ||
 					rebound.id !== id ||
 					supportsIntentField(rebound) !== supportsIntentField(selected)
 				) {
-					const rebuilt = await rebuildSystemPrompt(initialToolNames, toolRegistry, rebound);
+					const rebuilt = await rebuildSystemPrompt(reboundToolNames, toolRegistry, rebound);
 					// A commit during prompt construction must retry from the original chain position.
 					if (commitSinceSelection()) continue;
 					reboundPrompt = rebuilt.systemPrompt;
@@ -7218,16 +7234,23 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						}
 						break;
 					}
+				} else if (primaryCurrent) {
+					await modelRegistry.waitForSavedModelCommit();
+					if (!primaryCurrent()) {
+						selectionInterrupted = true;
+						continue;
+					}
 				}
 				if (commitSinceSelection()) continue;
+				initialToolNames = reboundToolNames;
 				systemPrompt = reboundPrompt;
 				restoredSavedSelector = reboundSelector;
 				model = rebound;
 				modelSelectedApi = rebound.api;
 				thinkingLevel = resolveThinkingLevelForModel(model, thinkingLevel);
 				selectionInterrupted = false;
-				// The successor already passed the final commit wait; don't reopen an await gap.
-				if (selectedModelRemoved) break admission;
+				// Shared rebinds already passed the final commit wait; don't reopen an await gap.
+				break admission;
 			}
 			if (!sharedRestore) break;
 			const generation = modelRegistry.savedModelCommitGeneration;
@@ -7319,7 +7342,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				systemPrompt,
 				model,
 				thinkingLevel: toReasoningEffort(thinkingLevel),
-				tools: initialTools,
+				tools: buildInitialTools(),
 				...(options.forkContextSeed && !hasExistingSession
 					? { messages: options.forkContextSeed.agentMessages }
 					: {}),

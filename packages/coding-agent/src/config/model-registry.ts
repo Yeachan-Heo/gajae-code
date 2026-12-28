@@ -112,7 +112,7 @@ import {
 	advertisedEndpointTypesRequireAnthropic,
 	fetchOpenAIModelsDiscovery,
 } from "./internal/openai-models-discovery";
-import { isAuthenticated, kNoAuth } from "./model-auth";
+import { isAuthenticated, isAuthenticatedOrKeyless, kNoAuth } from "./model-auth";
 import { type ConfiguredModelBindings, ModelBindingsApplier } from "./model-bindings-applier";
 import { ModelDiscoveryManager, type ProviderDiscoveryState } from "./model-discovery-manager";
 import {
@@ -4268,8 +4268,8 @@ export class ModelRegistry {
 		this.#backgroundRefreshes.set(contextKey, refreshPromise);
 	}
 
-	/** @internal After releasing restore reservations, fence both listings through synchronous admission. */
-	async waitForSavedModelListings(primary: string, successor: string): Promise<() => boolean> {
+	/** @internal Outside restore reservations, fence the primary and any successor through synchronous admission. */
+	async waitForSavedModelListings(primary: string, successor = primary): Promise<() => boolean> {
 		for (;;) {
 			if (this.#disposed) throw new Error("Model registry is disposed");
 			const pending =
@@ -4508,6 +4508,8 @@ export class ModelRegistry {
 			? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
 			: this.#getProviderBaseUrlForDiscovery(provider);
 		const key = await this.getApiKeyForProvider(provider, credentialSessionId, baseUrl).catch(() => undefined);
+		// An unresolved scope must not fall back to the last discovery key for this provider.
+		if (!isAuthenticatedOrKeyless(key)) return false;
 		const descriptor = configured ? undefined : this.#descriptorDiscoveryEvidence.get(provider);
 		const evidence = configured ? this.#configuredDiscoveryEvidence.get(provider) : descriptor?.fresh && descriptor;
 		return (
@@ -4534,6 +4536,7 @@ export class ModelRegistry {
 			? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
 			: this.#getProviderBaseUrlForDiscovery(provider);
 		const key = await this.getApiKeyForProvider(provider, credentialSessionId, baseUrl).catch(() => undefined);
+		if (!isAuthenticatedOrKeyless(key)) return false;
 		const expectedAuthGeneration = this.#getProviderEvidenceGeneration(provider, key);
 		const expectedEndpoint = this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "");
 		if (configured) {
