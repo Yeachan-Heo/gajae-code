@@ -4785,8 +4785,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		test.each([
 			"unrelated",
 			"background",
-			"saved",
-			"glob",
+			"gateway/live",
+			"gate*/live",
+			"vendor/live-*",
+			"vendor/live:extended",
 			"unauthorized",
 		])("static gateway recovery with %s optional discovery", async mode => {
 			const file = path.join(tempDir, "models.yml");
@@ -4822,10 +4824,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				} finally {
 					await session.dispose();
 				}
-			} else if (mode === "saved" || mode === "glob") {
+			} else if (mode.includes("/")) {
 				const error = await startupError({
 					...commitSessionOptions(
-						commitSession(mode === "glob" ? "gate*/live" : "gateway/live"),
+						commitSession(mode),
 						Settings.isolated({ modelRoles: { default: "gateway/static" } }),
 					),
 					modelRegistryStartupMutation: { owner: "cli-root", onAttempt: vi.fn() },

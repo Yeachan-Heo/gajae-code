@@ -2879,8 +2879,9 @@ async function createRegisteredSession(
 			await modelRegistry.refresh("online-if-uncached", credentialSessionId, undefined, undefined, {
 				recoveryProviders: new Set(
 					defaultModelEntries.map(entry => {
-						const provider = parseModelString(entry)?.provider;
-						return provider && /^[a-z0-9._-]+$/i.test(provider) ? provider.toLowerCase() : "*";
+						// Globs and route suffixes can also match a raw ID under another provider.
+						// Only a plain, qualified literal proves a failed gateway is unrelated.
+						return /^([a-z0-9._-]+)\/[a-z0-9._-]+$/i.exec(entry)?.[1].toLowerCase() ?? "*";
 					}),
 				),
 				onRecovered: current => {
