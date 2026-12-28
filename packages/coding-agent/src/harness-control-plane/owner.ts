@@ -12,7 +12,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import * as crypto from "node:crypto";
 import { existsSync } from "node:fs";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import type { AgentWireOwnerObservation } from "../modes/shared/agent-wire/event-contract";
@@ -419,7 +419,7 @@ export class RuntimeOwner {
 	#framePersistence: Required<NonNullable<OwnerOptions["framePersistence"]>>;
 
 	constructor(opts: OwnerOptions) {
-		this.ownerId = opts.ownerId ?? `owner-${randomUUID()}`;
+		this.ownerId = opts.ownerId ?? `owner-${crypto.randomUUID()}`;
 		this.#socketPath = controlSocketPath(opts.root, opts.sessionId);
 		this.#opts = {
 			root: opts.root,
@@ -725,7 +725,7 @@ export class RuntimeOwner {
 								if (!state || isTerminal(state.lifecycle)) return;
 								delete state.promptDispatchPending;
 								state.promptCommandId = commandId;
-								state.promptDigest = createHash("sha256").update(prompt).digest("hex");
+								state.promptDigest = crypto.createHash("sha256").update(prompt).digest("hex");
 								state.promptStartPending = true;
 								state.lifecycle = "submitted";
 								delete state.completionEventId;
@@ -774,7 +774,7 @@ export class RuntimeOwner {
 	}
 
 	async #emitMapped(mapped: AgentWireOwnerObservation, commandId: unknown, failed: boolean): Promise<void> {
-		let eventId: string = randomUUID();
+		let eventId: string = crypto.randomUUID();
 		if (mapped.kind === "rpc_agent_completed") {
 			const applicable = await this.#withLifecycleMutation(async () => {
 				const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
@@ -858,7 +858,7 @@ export class RuntimeOwner {
 		kind: string,
 		evidence: Record<string, unknown>,
 		framePersistence = false,
-		eventId: string = randomUUID(),
+		eventId: string = crypto.randomUUID(),
 	): Promise<void> {
 		const lease = await readLease(this.#opts.root, this.#opts.sessionId);
 		// Single-writer guard: only emit while we still hold a live lease.
@@ -1306,7 +1306,7 @@ export class RuntimeOwner {
 					commitUnderTest: commit,
 				};
 				const receipt = buildReceipt<ValidationEvidence>({
-					receiptId: `val-${Date.now()}-${randomBytes(4).toString("hex")}`,
+					receiptId: `val-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
 					sessionId: this.#opts.sessionId,
 					family: "validation",
 					source: "owner",
@@ -1349,7 +1349,7 @@ export class RuntimeOwner {
 				forbiddenActions: dirty ? ["restart-clean", "delete", "reset"] : [],
 			};
 			const receipt = buildReceipt<VanishEvidence>({
-				receiptId: `vanish-${Date.now()}-${randomBytes(4).toString("hex")}`,
+				receiptId: `vanish-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
 				sessionId: this.#opts.sessionId,
 				family: "vanish",
 				source: "owner",
@@ -1416,7 +1416,7 @@ export class RuntimeOwner {
 		if (
 			state.lifecycle === "finalizing" &&
 			state.promptDigest &&
-			state.promptDigest !== createHash("sha256").update(goal).digest("hex")
+			state.promptDigest !== crypto.createHash("sha256").update(goal).digest("hex")
 		)
 			return this.#response(state, { reason: "prompt-goal-mismatch" }, false, "prompt-goal-mismatch");
 		if (isTerminal(state.lifecycle))
