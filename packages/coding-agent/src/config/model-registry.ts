@@ -3051,6 +3051,8 @@ export class ModelRegistry {
 		{
 			fresh: boolean;
 			modelIds: ReadonlySet<string>;
+			/** Independent public metadata can be displayed without proving credential access. */
+			catalogIds?: ReadonlySet<string>;
 			/** Copilot subscription inventory, excluding static rows merged by the model manager. */
 			subscriptionIds?: ReadonlySet<string>;
 			credentialRowId?: number;
@@ -6522,6 +6524,7 @@ export class ModelRegistry {
 				| {
 						fresh: boolean;
 						modelIds: ReadonlySet<string>;
+						catalogIds?: ReadonlySet<string>;
 						authGeneration: string;
 						endpoint: string;
 				  }
@@ -6574,7 +6577,7 @@ export class ModelRegistry {
 					(evidence.endpoint === currentEndpoint ||
 						(state.canUseCredentialDerivedXiaomiEndpoint &&
 							evidence.endpoint === this.#normalizeDiscoveryEvidenceEndpoint(model.baseUrl ?? ""))) &&
-					evidence.modelIds.has(model.id)
+					(evidence.catalogIds ?? evidence.modelIds).has(model.id)
 				);
 			} catch {
 				return false;
@@ -7347,6 +7350,11 @@ export class ModelRegistry {
 		// withheld by capability filtering. Both catalog retirement and evidence
 		// deduction below consume this same filtered withdrawal set.
 		const admittedIds = new Set(discoveredModels.map(model => model.id));
+		// A newer ordered publication replaces obsolete dynamic rows, including
+		// for non-OpenAI providers sharing the models-list parser.
+		const clearPublishedModelIds = mergeInput.supersedingCatalog
+			? publishedProviderModelIds().filter(id => !admittedIds.has(id))
+			: clearRejectedProvenanceModels;
 		return {
 			provider: effectiveProviderConfig.provider,
 			current: true,
@@ -7355,9 +7363,7 @@ export class ModelRegistry {
 			endpoint,
 			fetched: mergeInput.fetched ?? false,
 			withheldDiscoveredModelIds: mergeInput.withheldModelIds?.filter(id => !admittedIds.has(id)),
-			...(clearRejectedProvenanceModels !== undefined
-				? { clearPublishedModelIds: clearRejectedProvenanceModels }
-				: {}),
+			...(clearPublishedModelIds !== undefined ? { clearPublishedModelIds } : {}),
 			models: discoveredModels,
 		};
 	}
@@ -7972,7 +7978,11 @@ export class ModelRegistry {
 				}) === "oauth"
 					? new Set(result.dynamicModelIds)
 					: undefined;
+			// A verified newer publication supersedes our prior listing even though
+			// the losing request is stale and cannot count as a live fetch.
+			const winnerIds = result.supersedingCatalog ? result.dynamicModelIds : undefined;
 			const preservesExistingDescriptorEvidence =
+				winnerIds === undefined &&
 				subscriptionIds === undefined &&
 				((result.dynamicModelIds === undefined && !result.fetched && !result.stale) ||
 					// A provenance-matched cache hit can return dynamic IDs without a new probe.
@@ -7989,9 +7999,23 @@ export class ModelRegistry {
 					this.#descriptorDiscoveryEvidence.get(options.providerId)?.endpoint !== endpoint ||
 					this.#descriptorDiscoveryEvidence.get(options.providerId)?.projectId !== projectId)
 			) {
+				const catalogIds = new Set(models.map(model => model.id));
+				if (winnerIds) {
+					// The merged catalog may still contain older or constructor-loaded rows
+					// that were never in the most recent descriptor evidence.
+					const removed = new Set<string>();
+					for (const model of this.#models) {
+						if (model.provider === options.providerId && !catalogIds.has(model.id)) removed.add(model.id);
+					}
+					if (removed.size && this.#removeDescriptorDiscoveredModels(options.providerId, removed)) {
+						this.#rebuildProviderActivity();
+						this.#invalidateCanonicalIndex();
+					}
+				}
 				this.#descriptorDiscoveryEvidence.set(options.providerId, {
-					fresh: result.fetched,
-					modelIds: new Set(models.map(model => model.id)),
+					fresh: result.fetched || winnerIds !== undefined,
+					modelIds: winnerIds ? new Set(winnerIds) : catalogIds,
+					...(winnerIds ? { catalogIds } : {}),
 					subscriptionIds,
 					credentialRowId,
 					authGeneration,
