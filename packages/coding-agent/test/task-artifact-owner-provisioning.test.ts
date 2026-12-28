@@ -318,7 +318,7 @@ describe("managed task artifact owner provisioning", () => {
 			owner = await ensureManagedTaskArtifactOwner(fixture.context, fixture.sessionId, undefined);
 			const manifestPath = path.join(owner.manager.dir, OWNER_MANIFEST);
 			const ownerLocator = owner.locator;
-			fs.writeFileSync(
+			await Bun.write(
 				manifestPath,
 				`${JSON.stringify({
 					schemaVersion: ownerLocator.schemaVersion,
@@ -327,8 +327,8 @@ describe("managed task artifact owner provisioning", () => {
 					directoryIno: ownerLocator.directoryIno,
 					sessionId: fixture.sessionId,
 				})}\n`,
-				{ mode: 0o600 },
 			);
+			fs.chmodSync(manifestPath, 0o600);
 			closeOwner(owner);
 			owner = undefined;
 			TaskArtifactOwnerAccessTestHooks.platform = "win32";
