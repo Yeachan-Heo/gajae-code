@@ -542,6 +542,83 @@ function Assert-Checksum {
     }
 }
 
+function Test-InstallerElevated {
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
+
+function Test-PathAclTrusted {
+    param(
+        [string]$Path,
+        [bool]$Directory = $false
+    )
+    try {
+        $trusted = @(
+            "S-1-5-18",
+            "S-1-5-32-544",
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+            [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        )
+        if ($PSVersionTable.PSVersion.Major -ge 6) {
+            $sections = [Security.AccessControl.AccessControlSections]::Access
+            if ($Directory) {
+                $acl = [IO.FileSystemAclExtensions]::GetAccessControl([IO.DirectoryInfo]$Path, $sections)
+            } else {
+                $acl = [IO.FileSystemAclExtensions]::GetAccessControl([IO.FileInfo]$Path, $sections)
+            }
+        } elseif ($Directory) {
+            $acl = [IO.Directory]::GetAccessControl($Path)
+        } else {
+            $acl = [IO.File]::GetAccessControl($Path)
+        }
+        $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier])
+        if ($trusted -notcontains $owner.Value) { return $false }
+        $rules = @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))
+        foreach ($rule in $rules) {
+            if ($rule.AccessControlType -ne 'Allow') { continue }
+            $rights = [long][int]$rule.FileSystemRights
+            if (($rights -band 0x520D0156) -ne 0 -and ($trusted -notcontains $rule.IdentityReference.Value)) {
+                return $false
+            }
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Test-TrustedExistingRuntimePath {
+    param([string]$Path)
+    if (-not $Path) { return $false }
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($item -isnot [System.IO.FileInfo]) { return $false }
+        if ([bool]($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or $item.LinkType) {
+            return $false
+        }
+        if (-not (Test-PathAclTrusted -Path $Path -Directory $false)) { return $false }
+        $parent = Split-Path -Parent $Path
+        if (-not $parent) { return $false }
+        if (-not (Test-PathAclTrusted -Path $parent -Directory $true)) { return $false }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Assert-TrustedExistingRuntime {
+    param([string]$Path)
+    if (-not (Test-InstallerElevated)) { return }
+    if (-not (Test-TrustedExistingRuntimePath -Path $Path)) {
+        throw "Refusing to execute existing gjc runtime at $Path: destination is modifiable by a less-privileged principal under an elevated install."
+    }
+}
+
 function Assert-InstalledBinary {
     param(
         [string]$ExePath,
@@ -569,6 +646,7 @@ function Invoke-PostInstallRecovery {
         [string]$ExpectedVersion,
         [switch]$RestoredPrevious
     )
+    if ($RestoredPrevious) { Assert-TrustedExistingRuntime -Path $ExePath }
     $help = ""
     $helpExit = 1
     try {
@@ -596,6 +674,7 @@ function Test-UpdateRecoverySupported {
     param(
         [string]$ExePath
     )
+    Assert-TrustedExistingRuntime -Path $ExePath
     $help = ""
     $helpExit = 1
     try {
@@ -623,6 +702,52 @@ function Resolve-PrePublishRecoveryRuntime {
     return $null
 }
 
+# Structured daemon stop results prove every selected target ended with no
+# live owner, for both zero-exit success arrays and daemon_mixed error payloads.
+function Test-LegacyDaemonStopResultsRetired {
+    param(
+        [object[]]$Results
+    )
+    if ($Results.Count -ne 3) { return $false }
+    $seen = @{}
+    foreach ($result in $Results) {
+        if (-not $result.kind -or $result.action -ne "stop") { return $false }
+        $kind = [string]$result.kind
+        if ($kind -ne "telegram" -and $kind -ne "discord" -and $kind -ne "slack") { return $false }
+        if ($seen.ContainsKey($kind)) { return $false }
+        $seen[$kind] = $true
+        if ($result.ok -eq $true) {
+            $after = $result.after
+            if ($null -eq $after -or $after.kind -ne $result.kind) { return $false }
+            if ($after.health -ne "stopped" -and $after.health -ne "not_configured") { return $false }
+            continue
+        }
+        if ($result.ok -ne $false) { return $false }
+        foreach ($phase in @($result.before, $result.after)) {
+            if ($null -eq $phase) { return $false }
+            if ($phase.kind -ne $result.kind -or $phase.configured -ne $false -or $phase.health -ne "not_configured") { return $false }
+            if ($phase.PSObject.Properties.Name -contains "pid" -or $phase.PSObject.Properties.Name -contains "ownerId") { return $false }
+        }
+    }
+    foreach ($kind in "telegram", "discord", "slack") {
+        if (-not $seen.ContainsKey($kind)) { return $false }
+    }
+    return $true
+}
+
+function Test-LegacyDaemonStopSuccess {
+    param(
+        [string]$StopOutput
+    )
+    try {
+        $parsed = $StopOutput | ConvertFrom-Json
+        if ($parsed -isnot [Array]) { return $false }
+        return (Test-LegacyDaemonStopResultsRetired -Results @($parsed))
+    } catch {
+        return $false
+    }
+}
+
 # Structured daemon_mixed partialResults are authoritative: unconfigured
 # providers are harmless no-ops, while any failed configured provider or
 # unknown shape must fail closed.
@@ -633,27 +758,11 @@ function Test-LegacyDaemonStopOnlyUnconfigured {
     try {
         $parsed = $StopOutput | ConvertFrom-Json
         if ($parsed.schema -ne "gjc.command-error") { return $false }
+        if (-not $parsed.complete) { return $false }
         if (-not $parsed.error -or $parsed.error.kind -ne "daemon_mixed") { return $false }
         $results = @($parsed.error.partialResults)
         if ($results.Count -eq 0) { return $false }
-        $seen = @{}
-        foreach ($result in $results) {
-            if (-not $result.kind -or $result.action -ne "stop") { return $false }
-            $seen[[string]$result.kind] = $true
-            if ($result.ok -eq $true) { continue }
-            $before = $result.before
-            if ($null -eq $before -or $before.configured -ne $false -or $before.health -ne "not_configured") {
-                return $false
-            }
-            $after = $result.after
-            if ($null -ne $after -and ($after.configured -ne $false -or $after.health -ne "not_configured")) {
-                return $false
-            }
-        }
-        foreach ($kind in "telegram", "discord", "slack") {
-            if (-not $seen.ContainsKey($kind)) { return $false }
-        }
-        return $true
+        return (Test-LegacyDaemonStopResultsRetired -Results $results)
     } catch {
         return $false
     }
@@ -713,10 +822,17 @@ function Invoke-PrePublishRetirement {
     if (-not $recoveryPath -and -not (Test-LegacyStopSafeWithoutRecovery -ExePath $ExePath)) {
         throw "Pre-publish daemon retirement failed for $ExePath. Existing install was not changed. No installed gjc runtime supports update-recovery to restore a daemon stopped by legacy retirement, and a notification daemon is active."
     }
+    # Fence ordinary daemon startup during the retirement/replacement window
+    # whenever a consent-aware session host may observe the durable intent.
+    Write-RecoveryIntentDirectly
     try {
         $stopOutput = (& $ExePath daemon stop --all --force --json 2>&1 | Out-String)
         $stopExit = $LASTEXITCODE
-        if ($stopExit -ne 0 -and -not (Test-LegacyDaemonStopOnlyUnconfigured -StopOutput $stopOutput)) {
+        if ($stopExit -eq 0) {
+            if (-not (Test-LegacyDaemonStopSuccess -StopOutput $stopOutput)) {
+                throw "daemon stop exited 0 without verified stopped final state`n$stopOutput"
+            }
+        } elseif (-not (Test-LegacyDaemonStopOnlyUnconfigured -StopOutput $stopOutput)) {
             throw "daemon stop exited $stopExit`n$stopOutput"
         }
     } catch {
@@ -881,10 +997,42 @@ function Resolve-InstalledGjc {
     return $null
 }
 
+function Get-RecoveryIntentPath {
+    $agentDir = $env:GJC_CODING_AGENT_DIR
+    if (-not $agentDir) { $agentDir = $env:PI_CODING_AGENT_DIR }
+    if (-not $agentDir) {
+        $configName = $env:GJC_CONFIG_DIR
+        if (-not $configName) { $configName = $env:PI_CONFIG_DIR }
+        if (-not $configName) { $configName = ".gjc" }
+        $configName = $configName.Trim()
+        if (-not $configName) { $configName = ".gjc" }
+        $parts = $configName -split '[\\/]'
+        if ($parts -contains "..") { $configName = ".gjc" }
+        $agentDir = Join-Path (Join-Path $HOME $configName) "agent"
+    }
+    return (Join-Path (Join-Path $agentDir "notifications") "notification-recovery-intent.json")
+}
+
+function Write-RecoveryIntentDirectly {
+    param(
+        [string]$Version = "source"
+    )
+    $intentPath = Get-RecoveryIntentPath
+    $intentDir = Split-Path -Parent $intentPath
+    New-Item -ItemType Directory -Force -Path $intentDir | Out-Null
+    $body = @{
+        schema = "gjc.notification-recovery-intent.v1"
+        version = $Version
+        createdAt = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+    } | ConvertTo-Json -Compress
+    [System.IO.File]::WriteAllText($intentPath, $body)
+}
+
 function Test-OptOutAwareRuntime {
     param(
         [string]$ExePath
     )
+    Assert-TrustedExistingRuntime -Path $ExePath
     $help = ""
     $helpExit = 1
     try {
@@ -971,12 +1119,16 @@ function Invoke-PreReplaceRecovery {
     if (-not $existingGjc) { return }
     # Older opt-out-blind runtimes are left running here because a failed Bun
     # install must not leave the previous installation without notification
-    # service and restarting an opt-out-blind daemon is unsafe. The new runtime
-    # retires and replaces that daemon during post-install recovery after the
-    # package replacement succeeds. Runtimes that advertise retire-only persist
-    # durable recovery intent before stopping daemons and never start a daemon
-    # from the soon-to-be-replaced package.
-    if (-not (Test-OptOutAwareRuntime -ExePath $existingGjc)) { return }
+    # service and restarting an opt-out-blind daemon is unsafe. Persist the
+    # durable recovery intent directly before package replacement so an
+    # interruption after replacement still triggers startup recovery in the new
+    # runtime, while the old service keeps running until replacement succeeds.
+    # Runtimes that advertise retire-only persist the intent before stopping
+    # daemons and never start a daemon from the soon-to-be-replaced package.
+    if (-not (Test-OptOutAwareRuntime -ExePath $existingGjc)) {
+        Write-RecoveryIntentDirectly
+        return
+    }
     & $existingGjc update update-recovery --retire-only
     if ($LASTEXITCODE -ne 0) {
         throw "Pre-install daemon retirement failed for $existingGjc. Existing install was not changed."
@@ -1161,9 +1313,31 @@ function Install-Binary {
             param($RestoredPath, $CandidatePath)
             if ($RestoredPath) {
                 Invoke-PostInstallRecovery -ExePath $RestoredPath -ExpectedVersion $ExpectedVersion -RestoredPrevious
+                if ($CandidatePath) {
+                    Invoke-ClearRecoveryIntent -ExePath $CandidatePath
+                }
+                return
             }
-            if ($CandidatePath) {
-                Invoke-ClearRecoveryIntent -ExePath $CandidatePath
+            # No destination binary was restored. If another compatible installed
+            # runtime exists, recover daemon service through it before clearing the
+            # marker. If none is trusted and available, retain the marker for the
+            # next consent-aware startup to consume.
+            $fallbackRuntime = $null
+            try {
+                $resolved = Resolve-InstalledGjc
+                if ($resolved -and $resolved -ne $CandidatePath -and (Test-UpdateRecoverySupported -ExePath $resolved) -and (Test-OptOutAwareRuntime -ExePath $resolved)) {
+                    $fallbackRuntime = $resolved
+                }
+            } catch {
+                $fallbackRuntime = $null
+            }
+            if ($fallbackRuntime) {
+                Invoke-PostInstallRecovery -ExePath $fallbackRuntime -ExpectedVersion $ExpectedVersion -RestoredPrevious
+                if ($CandidatePath) {
+                    Invoke-ClearRecoveryIntent -ExePath $CandidatePath
+                }
+            } else {
+                Write-Warning "Pre-update notification recovery intent retained because no trusted compatible installed runtime was available to restore daemon service."
             }
         }
         if ($deferPrePublishRetirement) {

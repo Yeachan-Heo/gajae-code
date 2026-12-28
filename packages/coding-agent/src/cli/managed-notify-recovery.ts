@@ -6,6 +6,7 @@ import { Settings } from "../config/settings";
 import { SessionIndex } from "../sdk/broker/session-index";
 import { getNotificationConfig, type NotificationProvider, resolveNotificationProvider } from "../sdk/bus/config";
 import { daemonPaths } from "../sdk/bus/daemon-paths";
+import { withDaemonRecoveryRestartAuthorization } from "../sdk/bus/daemon-recovery-fence";
 import { runDaemonCommand } from "./daemon-cli";
 import { runNotifyCommand } from "./notify-cli";
 
@@ -92,6 +93,12 @@ export async function inspectLiveLegacyNotificationHosts(settings: Settings): Pr
 		});
 		return [];
 	}
+}
+
+export async function listLiveNotificationConsentUnsafeHosts(
+	settings: Pick<Settings, "getAgentDir">,
+): Promise<Array<{ sessionId: string; pid: number; notificationsOptOut?: boolean }>> {
+	return await new SessionIndex(settings.getAgentDir()).listLiveNotificationConsentUnsafeHosts();
 }
 
 export function formatLiveLegacyNotificationHostWarning(hosts: readonly LegacyNotificationHost[]): string | undefined {
@@ -215,7 +222,15 @@ export async function runManagedNotifyRecovery(
 	const stages: [string, (settings: Settings) => Promise<void>][] = [
 		["daemon stop --force", deps.stopDaemon ?? stopManagedDaemon],
 	];
-	if (restartManaged) stages.push(["daemon restart", deps.restartDaemon ?? restartManagedDaemon]);
+	if (restartManaged)
+		stages.push([
+			"daemon restart",
+			async settings => {
+				await withDaemonRecoveryRestartAuthorization(async () => {
+					await (deps.restartDaemon ?? restartManagedDaemon)(settings);
+				});
+			},
+		]);
 	if (!options.retireOnly) stages.push(["notify recovery", deps.recoverNotifications ?? recoverManagedNotifications]);
 	for (const [name, run] of stages) {
 		try {

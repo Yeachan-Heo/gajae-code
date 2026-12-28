@@ -3117,6 +3117,28 @@ export class SessionIndex {
 	}
 
 	/**
+	 * Best-effort read-only scan for live session hosts whose notification consent
+	 * is either explicitly opted out or unknown (registered by an older build).
+	 * A consent-unaware notification target must not restart its daemon while one
+	 * of these hosts is live.
+	 */
+	async listLiveNotificationConsentUnsafeHosts(): Promise<
+		Array<{ sessionId: string; pid: number; notificationsOptOut?: boolean }>
+	> {
+		const scan = await this.#scan();
+		return reduceEvents([...scan.snapshotEvents, ...scan.validLogEvents], this.#policy.clock(), this.#agentDir)
+			.sessions.filter(
+				session => session.live && session.endpointGeneration > 0 && session.notificationsOptOut !== false,
+			)
+			.map(session => ({
+				sessionId: session.sessionId,
+				pid: session.pid,
+				...(session.notificationsOptOut === undefined ? {} : { notificationsOptOut: session.notificationsOptOut }),
+			}))
+			.sort((left, right) => left.sessionId.localeCompare(right.sessionId));
+	}
+
+	/**
 	 * Credential-free proof for one exact public endpoint generation.
 	 *
 	 * A strictly newer live generation proves replacement only when this

@@ -29,6 +29,7 @@ import { resolveGjcRuntimeSpawnInfo } from "../../daemon/runtime";
 import { isProcessIncarnation, processIncarnation } from "../broker/process-incarnation";
 import { CHAT_DAEMON_DIRECTORY, CHAT_DAEMON_FILES, canonicalServiceRootDigest } from "../service-artifact-paths";
 import { getNotificationConfig, isDiscordComplete, isProviderEffectivelyEnabled, isSlackComplete } from "./config";
+import { isDaemonStartupFenced } from "./daemon-recovery-fence";
 import { withDaemonStartupExclusion } from "./daemon-startup-exclusion";
 import { type DoctorDaemonControlRequest, isDoctorDaemonControlRequest } from "./doctor-daemon-restart";
 
@@ -665,7 +666,7 @@ export class ChatDaemonController implements BuiltInDaemonController {
 		};
 	}
 	async stop(opts: DaemonOperationOptions = {}): Promise<DaemonOperationResult> {
-		return await this.operate("stop", opts);
+		return await withDaemonStartupExclusion(this.settings.getAgentDir(), this.kind, () => this.operate("stop", opts));
 	}
 	async reload(opts: DaemonOperationOptions = {}): Promise<DaemonOperationResult> {
 		return await this.operate("reload", opts);
@@ -674,6 +675,8 @@ export class ChatDaemonController implements BuiltInDaemonController {
 		if (!this.effectivelyEnabled()) return "disabled";
 		const identity = this.identity();
 		if (!identity) return "disabled";
+		if (await isDaemonStartupFenced(this.settings.getAgentDir()))
+			throw new Error(`${this.kind} daemon startup is fenced while a pending notification recovery is active`);
 		const existing = await readChatDaemonState(this.settings.getAgentDir(), this.kind);
 		const classification = this.classify(existing, identity);
 		if (classification === "malformed" || classification === "unauthorized")
@@ -702,6 +705,15 @@ export class ChatDaemonController implements BuiltInDaemonController {
 	private async operate(action: ChatDaemonAction, opts: DaemonOperationOptions): Promise<DaemonOperationResult> {
 		const before = await this.status();
 		const warnings = before.runtime.warning ? [before.runtime.warning] : [];
+		if (action === "reload" && (await isDaemonStartupFenced(this.settings.getAgentDir())))
+			return this.result(
+				action,
+				false,
+				`${this.kind} daemon startup is fenced while a pending notification recovery is active`,
+				before,
+				before,
+				warnings,
+			);
 		const configlessStop = !before.configured && action === "stop";
 		if (!before.configured && !configlessStop)
 			return this.result(action, false, `${this.kind} notifications are not configured`, before, before, warnings);
@@ -1004,6 +1016,7 @@ export class ChatDaemonController implements BuiltInDaemonController {
 		if (!this.effectivelyEnabled()) return false;
 		const identity = this.identity();
 		if (!identity) return false;
+		if (await isDaemonStartupFenced(this.settings.getAgentDir())) return false;
 		const paths = chatDaemonPaths(this.settings.getAgentDir(), this.kind);
 		await fs.promises.mkdir(paths.dir, { recursive: true, mode: 0o700 });
 		const existing = await readChatDaemonState(this.settings.getAgentDir(), this.kind);
@@ -1094,6 +1107,7 @@ export interface AcquireChatDaemonOwnershipInput {
  * of a non-reentrant lock.
  */
 async function acquireChatDaemonOwnershipLocked(input: AcquireChatDaemonOwnershipInput): Promise<boolean> {
+	if (await isDaemonStartupFenced(input.agentDir)) return false;
 	const paths = chatDaemonPaths(input.agentDir, input.kind);
 	const pid = input.pid ?? process.pid;
 	const probe: ChatDaemonOwnershipProbe = {
@@ -1163,6 +1177,7 @@ async function acquireChatDaemonOwnershipLocked(input: AcquireChatDaemonOwnershi
  * a nested reacquisition of itself.
  */
 export async function acquireChatDaemonOwnership(input: AcquireChatDaemonOwnershipInput): Promise<boolean> {
+	if (await isDaemonStartupFenced(input.agentDir)) return false;
 	return await withDaemonStartupExclusion(input.agentDir, input.kind, () => acquireChatDaemonOwnershipLocked(input));
 }
 

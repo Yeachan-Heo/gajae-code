@@ -950,6 +950,80 @@ exec "${realMv}" "$@"
 		expect(clearIndex).toBeGreaterThan(recoveryIndex);
 	});
 
+	test("failed publication without a restorable destination recovers through a compatible installed runtime", async () => {
+		const fallbackPath = path.join(sandbox.root, ".bun", "bin", "gjc");
+		fs.mkdirSync(path.dirname(fallbackPath), { recursive: true });
+		fs.writeFileSync(fallbackPath, fakeGjcScript({ version: VERSION, logPrefix: "fallback:" }));
+		fs.chmodSync(fallbackPath, 0o755);
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const intentFile = path.join(sandbox.root, "notification-recovery-intent.json");
+		const payload = fakeGjcScript({ version: VERSION, logPrefix: "new:" });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+		const realMv = process.platform === "darwin" ? "/bin/mv" : "/usr/bin/mv";
+		const mvShim = path.join(sandbox.shimDir, "mv");
+		fs.writeFileSync(
+			mvShim,
+			`#!/bin/sh
+if [ "$1" = "-f" ]; then src="$2"; dest="$3"; else src="$1"; dest="$2"; fi
+case "$src" in
+  *"/gjc.download."*) [ "$dest" = "${sandbox.installDir}/gjc" ] && exit 1 ;;
+esac
+exec "${realMv}" "$@"
+`,
+		);
+		fs.chmodSync(mvShim, 0o755);
+
+		const result = await runInstaller(
+			["--binary"],
+			{ GJC_FAKE_GJC_LOG: invocationLog, GJC_INTENT_FILE: intentFile },
+		);
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("Failed to publish the downloaded binary");
+		expect(fs.existsSync(intentFile)).toBe(false);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).toContain("fallback:update update-recovery");
+	});
+
+	test("failed publication without any compatible runtime retains the recovery intent", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const intentFile = path.join(sandbox.root, "notification-recovery-intent.json");
+		const payload = fakeGjcScript({ version: VERSION, logPrefix: "new:" });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+		const realMv = process.platform === "darwin" ? "/bin/mv" : "/usr/bin/mv";
+		const mvShim = path.join(sandbox.shimDir, "mv");
+		fs.writeFileSync(
+			mvShim,
+			`#!/bin/sh
+if [ "$1" = "-f" ]; then src="$2"; dest="$3"; else src="$1"; dest="$2"; fi
+case "$src" in
+  *"/gjc.download."*) [ "$dest" = "${sandbox.installDir}/gjc" ] && exit 1 ;;
+esac
+exec "${realMv}" "$@"
+`,
+		);
+		fs.chmodSync(mvShim, 0o755);
+
+		const result = await runInstaller(
+			["--binary"],
+			{ GJC_FAKE_GJC_LOG: invocationLog, GJC_INTENT_FILE: intentFile },
+		);
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("Pre-update notification recovery intent retained");
+		expect(fs.existsSync(intentFile)).toBe(true);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).not.toContain("fallback:update update-recovery");
+	});
+
 	test("failed pre-publication intent persistence aborts before changing a base-era install", async () => {
 		const existingPath = path.join(sandbox.installDir, "gjc");
 		const existing = fakeGjcScript({ version: "0.8.1", supportsRetireOnly: false, logPrefix: "old:" });
@@ -1024,6 +1098,95 @@ exec "${realMv}" "$@"
 		expect(calls).toContain("new:daemon stop --all --force --json");
 		expect(calls).toContain("new:update update-recovery");
 		expect(calls).not.toContain("old:update update-recovery");
+	});
+
+	test("legacy pre-publish zero-exit success must prove stopped final health before publication", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const oldRuntimeDir = path.join(sandbox.root, ".bun", "bin");
+		fs.mkdirSync(oldRuntimeDir, { recursive: true });
+		const oldRuntime = path.join(oldRuntimeDir, "gjc");
+		fs.writeFileSync(oldRuntime, fakeGjcScript({ version: "0.8.1", logPrefix: "old:" }));
+		fs.chmodSync(oldRuntime, 0o755);
+		const stopped = JSON.stringify([
+			daemonResult("telegram", true, true, "running", "stopped"),
+			daemonResult("discord", true, false, "not_configured", "not_configured"),
+			daemonResult("slack", true, false, "not_configured", "not_configured"),
+		]);
+		const payload = legacyCandidateScript({
+			version: VERSION,
+			logPrefix: "new:",
+			stopJson: stopped,
+			stopExit: 0,
+		});
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).toBe(0);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).toContain("new:daemon stop --all --force --json");
+		expect(calls).toContain("new:update update-recovery");
+	});
+
+	test("legacy pre-publish zero-exit stop rejects a final running daemon state", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const oldRuntimeDir = path.join(sandbox.root, ".bun", "bin");
+		fs.mkdirSync(oldRuntimeDir, { recursive: true });
+		const oldRuntime = path.join(oldRuntimeDir, "gjc");
+		fs.writeFileSync(oldRuntime, fakeGjcScript({ version: "0.8.1", logPrefix: "old:" }));
+		fs.chmodSync(oldRuntime, 0o755);
+		const stillLive = JSON.stringify([
+			daemonResult("telegram", true, true, "running", "running"),
+			daemonResult("discord", true, false, "not_configured", "not_configured"),
+			daemonResult("slack", true, false, "not_configured", "not_configured"),
+		]);
+		const payload = legacyCandidateScript({
+			version: VERSION,
+			logPrefix: "new:",
+			stopJson: stillLive,
+			stopExit: 0,
+		});
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).toContain("new:daemon stop --all --force --json");
+		expect(calls).not.toContain("new:update update-recovery");
+	});
+
+	test("elevated install refuses to probe an existing destination modifiable by a less-privileged principal", async () => {
+		const existingPath = path.join(sandbox.installDir, "gjc");
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		fs.writeFileSync(existingPath, fakeGjcScript({ version: "0.8.1", logPrefix: "old:" }));
+		fs.chmodSync(existingPath, 0o755);
+		const payload = fakeGjcScript({ version: VERSION });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+		const idShim = path.join(sandbox.shimDir, "id");
+		fs.writeFileSync(idShim, "#!/bin/sh\necho 0\n");
+		fs.chmodSync(idShim, 0o755);
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("Refusing to execute existing gjc runtime");
+		expect(fs.readFileSync(existingPath, "utf8")).toContain("0.8.1");
+		const calls = fs.existsSync(invocationLog) ? fs.readFileSync(invocationLog, "utf8").trim().split("\n") : [];
+		expect(calls).not.toContain("old:update --help");
 	});
 
 	test("legacy pre-publish partial failure recovers the installed runtime when the destination is absent", async () => {
@@ -1243,10 +1406,12 @@ exit 98
 		expect(lines.slice(0, installIndex)).not.toContain("update update-recovery");
 	});
 
-	test("--source failure with an opt-out-blind runtime leaves its running daemon untouched", async () => {
+	test("--source failure with an opt-out-blind runtime persists intent directly and leaves its running daemon untouched", async () => {
 		const sourceBinDir = path.join(sandbox.root, ".bun", "bin");
 		fs.mkdirSync(sourceBinDir, { recursive: true });
 		const orderLog = path.join(sandbox.root, "source-blind-failure.log");
+		const agentDir = path.join(sandbox.root, "agent");
+		const intentFile = path.join(agentDir, "notifications", "notification-recovery-intent.json");
 		const gjcPath = path.join(sourceBinDir, "gjc");
 		fs.writeFileSync(
 			gjcPath,
@@ -1259,7 +1424,11 @@ exit 98
 			`#!/bin/sh
 if [ "$1" = "--version" ]; then echo "1.3.14"; exit 0; fi
 if [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then printf '%s\n' "${sourceBinDir}"; exit 0; fi
-if [ "$1" = "install" ] && [ "$2" = "-g" ]; then printf '%s\n' "bun install -g FAILED" >> "$GJC_ORDER_LOG"; exit 1; fi
+if [ "$1" = "install" ] && [ "$2" = "-g" ]; then
+  if [ -f "${intentFile}" ]; then printf '%s\n' "intent-before-replace" >> "$GJC_ORDER_LOG"; else printf '%s\n' "missing-intent-before-replace" >> "$GJC_ORDER_LOG"; fi
+  printf '%s\n' "bun install -g FAILED" >> "$GJC_ORDER_LOG"
+  exit 1
+fi
 exit 98
 `,
 		);
@@ -1268,14 +1437,20 @@ exit 98
 		const result = await runInstaller(["--source"], {
 			GJC_FAKE_GJC_LOG: orderLog,
 			GJC_ORDER_LOG: orderLog,
+			GJC_CODING_AGENT_DIR: agentDir,
 		});
 		expect(result.exitCode).not.toBe(0);
 		expect(result.stderr + result.stdout).toContain("Failed to install @gajae-code/coding-agent");
 		const lines = fs.readFileSync(orderLog, "utf8").trim().split("\n");
+		expect(lines).toContain("intent-before-replace");
 		expect(lines).toContain("bun install -g FAILED");
+		expect(lines).not.toContain("missing-intent-before-replace");
 		expect(lines).not.toContain("daemon stop --all --force");
 		expect(lines).not.toContain("notify recovery");
 		expect(lines).not.toContain("update update-recovery");
+		expect(fs.existsSync(intentFile)).toBe(true);
+		const intent = JSON.parse(fs.readFileSync(intentFile, "utf8"));
+		expect(intent.schema).toBe("gjc.notification-recovery-intent.v1");
 	});
 
 	test("--dev failure with a pre-stopped opt-out-aware runtime restores the daemon", async () => {

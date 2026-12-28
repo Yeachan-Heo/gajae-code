@@ -51,6 +51,7 @@ import {
 import {
 	clearDaemonRecoveryIntent,
 	type LegacyNotificationHost,
+	listLiveNotificationConsentUnsafeHosts,
 	managedNotifyDaemonKinds,
 	writeDaemonRecoveryIntent,
 } from "./managed-notify-recovery";
@@ -2031,36 +2032,70 @@ async function runLegacyPostUpdateRecovery(
 	runtimePath: string,
 	spawn: PostUpdateRecoverySpawn,
 	managedKinds: LegacyRecoveryDaemonKinds,
+	hasUnsafeLiveHosts: LegacyRecoveryUnsafeHostCheck,
 ): Promise<void> {
 	const kinds = await managedKinds();
 	// Legacy installs may have stale daemons with no current managed setup
 	// (absent, quarantined, or removed config). Always retire every daemon kind
 	// using persisted ownership and clear stale locks instead of returning early.
-	const steps: [string, string[]][] = [["daemon stop --force", [runtimePath, "daemon", "stop", "--all", "--force"]]];
-	if (kinds.length > 0) steps.push(["daemon reload", [runtimePath, "daemon", "reload", ...kinds]]);
-	steps.push(["notify recovery", [runtimePath, "notify", "recovery"]]);
-	for (const [name, argv] of steps) {
-		const exitCode = await spawn(argv);
-		if (exitCode !== 0) throw new Error(`legacy post-update ${name} exited ${exitCode}`);
+	let exitCode = await spawn([runtimePath, "daemon", "stop", "--all", "--force"]);
+	if (exitCode !== 0) throw new Error(`legacy post-update daemon stop --force exited ${exitCode}`);
+	if (kinds.length > 0) {
+		// A target without update-recovery predates persisted notification-consent
+		// enforcement. Never reload its daemon while an opted-out or unknown-consent
+		// session host is live: keep daemons retired and leave the recovery intent
+		// for a consent-aware runtime to consume on a later start.
+		if (await hasUnsafeLiveHosts())
+			throw new Error(
+				"legacy post-update daemon reload deferred: live opted-out or unknown-consent session hosts require a consent-aware runtime",
+			);
+		exitCode = await spawn([runtimePath, "daemon", "reload", ...kinds]);
+		if (exitCode !== 0) throw new Error(`legacy post-update daemon reload exited ${exitCode}`);
 	}
+	exitCode = await spawn([runtimePath, "notify", "recovery"]);
+	if (exitCode !== 0) throw new Error(`legacy post-update notify recovery exited ${exitCode}`);
 }
+
+export type LegacyRecoveryUnsafeHostCheck = () => Promise<boolean>;
 
 export async function runPostUpdateRecoveryForTest(
 	runtimePath: string,
 	spawn: PostUpdateRecoverySpawn = spawnPostUpdateRecovery,
 	supportsRecovery: PostUpdateRecoverySupportCheck = supportsUpdateRecovery,
 	managedKinds: LegacyRecoveryDaemonKinds = async () => managedNotifyDaemonKinds(await Settings.init()),
+	hasUnsafeLiveHosts: LegacyRecoveryUnsafeHostCheck = async () => false,
 ): Promise<void> {
 	if (!(await supportsRecovery(runtimePath))) {
-		await runLegacyPostUpdateRecovery(runtimePath, spawn, managedKinds);
+		await runLegacyPostUpdateRecovery(runtimePath, spawn, managedKinds, hasUnsafeLiveHosts);
 		return;
 	}
 	const exitCode = await spawn([runtimePath, "update", "update-recovery"]);
 	if (exitCode !== 0) throw new Error(`the verified installed runtime exited ${exitCode}`);
 }
 
-async function runPostUpdateRecovery(runtimePath: string): Promise<void> {
-	await runPostUpdateRecoveryForTest(runtimePath);
+async function runPostUpdateRecovery(
+	runtimePath: string,
+	loadSettings: () => Promise<Settings> = () => Settings.init(),
+): Promise<void> {
+	const hasUnsafeLiveHosts = async (): Promise<boolean> => {
+		try {
+			const settings = await loadSettings();
+			return (await listLiveNotificationConsentUnsafeHosts(settings)).length > 0;
+		} catch (error) {
+			// Fail closed: an unreadable index cannot prove no opted-out host is live.
+			logger.warn("Legacy post-update consent host inspection failed; keeping daemons retired", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return true;
+		}
+	};
+	await runPostUpdateRecoveryForTest(
+		runtimePath,
+		spawnPostUpdateRecovery,
+		supportsUpdateRecovery,
+		async () => managedNotifyDaemonKinds(await loadSettings()),
+		hasUnsafeLiveHosts,
+	);
 }
 
 async function supportsUpdateRetireOnly(runtimePath: string): Promise<boolean> {
@@ -2089,8 +2124,11 @@ export async function runPreReplaceRetirementForTest(
 	// Older candidates predate --retire-only: stop every persisted daemon owner
 	// without invoking full recovery (which could restart from this candidate).
 	const result = await normalize([runtimePath, "daemon", "stop", "--all", "--force", "--json"]);
-	if (result.exitCode === 0) return;
-	if (isVerifiedLegacyStopRetirement(result.stdout)) return;
+	if (result.exitCode === 0) {
+		if (isVerifiedLegacyStopRetirement(result.stdout, "success")) return;
+		throw new Error("pre-update daemon stop exited 0 without verified stopped final state");
+	}
+	if (isVerifiedLegacyStopRetirement(result.stdout, "failure")) return;
 	throw new Error(`pre-update daemon stop exited ${result.exitCode}`);
 }
 
@@ -2104,7 +2142,7 @@ const LEGACY_DAEMON_KINDS = ["telegram", "discord", "slack"] as const;
  * report a stopped/unconfigured final state. Any live or uncertain owner stays
  * fail-closed.
  */
-function isVerifiedLegacyStopRetirement(stdout: string): boolean {
+function isVerifiedLegacyStopRetirement(stdout: string, expected: "success" | "failure"): boolean {
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(stdout);
@@ -2112,14 +2150,17 @@ function isVerifiedLegacyStopRetirement(stdout: string): boolean {
 		return false;
 	}
 	let results: unknown;
-	if (Array.isArray(parsed)) results = parsed;
-	else if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+	if (expected === "success") {
+		if (!Array.isArray(parsed)) return false;
+		results = parsed;
+	} else {
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
 		const envelope = parsed as Record<string, unknown>;
 		const error = envelope.error;
 		if (envelope.schema !== "gjc.command-error" || envelope.ok !== false || envelope.complete === false) return false;
 		if (!error || typeof error !== "object" || Array.isArray(error)) return false;
 		results = (error as Record<string, unknown>).partialResults;
-	} else return false;
+	}
 	if (!Array.isArray(results) || results.length !== LEGACY_DAEMON_KINDS.length) return false;
 	const seen = new Set<string>();
 	for (const raw of results) {
@@ -2298,7 +2339,8 @@ export async function runUpdateCommand(
 	const resolveTarget = deps.resolveUpdateTarget ?? resolveUpdateTarget;
 	const verifyTarget = deps.verifyMigrationTarget ?? verifyMigrationTarget;
 	const loadUpdateSettings = deps.settings ?? (() => Settings.init());
-	const baseRecoverPostUpdate = deps.runPostUpdateRecovery ?? runPostUpdateRecovery;
+	const baseRecoverPostUpdate =
+		deps.runPostUpdateRecovery ?? ((runtimePath: string) => runPostUpdateRecovery(runtimePath, loadUpdateSettings));
 	const recoverPostUpdate = async (runtimePath: string): Promise<void> => {
 		await baseRecoverPostUpdate(runtimePath);
 		await clearDaemonRecoveryIntent(await loadUpdateSettings());

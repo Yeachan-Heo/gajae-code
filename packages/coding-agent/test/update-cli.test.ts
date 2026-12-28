@@ -68,6 +68,7 @@ import { Settings } from "../src/config/settings";
 import { distTagForChannel, isUpdateChannel } from "../src/config/update-channel";
 import { initTheme } from "../src/modes/theme/theme";
 import { resolveSessionLocator, SessionIndex } from "../src/sdk/broker/session-index";
+import { DAEMON_RECOVERY_RESTART_ENV } from "../src/sdk/bus/daemon-recovery-fence";
 import { DEFAULT_NPM_REGISTRY } from "../src/utils/npm-registry";
 
 const tempDirs: string[] = [];
@@ -1569,6 +1570,23 @@ describe("update-cli managed notification recovery", () => {
 		]);
 	});
 
+	it("keeps daemons retired and does not reload a consent-unaware legacy target while opted-out or unknown-consent hosts are live", async () => {
+		const argv: string[][] = [];
+		await expect(
+			runPostUpdateRecoveryForTest(
+				"/older stable/gjc",
+				async args => {
+					argv.push(args);
+					return 0;
+				},
+				async () => false,
+				async () => ["telegram", "discord"],
+				async () => true,
+			),
+		).rejects.toThrow("legacy post-update daemon reload deferred");
+		expect(argv).toEqual([["/older stable/gjc", "daemon", "stop", "--all", "--force"]]);
+	});
+
 	it("fails fast when a legacy recovery stage fails", async () => {
 		const argv: string[][] = [];
 		await expect(
@@ -1610,15 +1628,79 @@ describe("update-cli managed notification recovery", () => {
 
 	it("falls back to a retirement-only daemon stop when the candidate predates --retire-only", async () => {
 		const argv: string[][] = [];
+		const results = (["telegram", "discord", "slack"] as const).map(kind => ({
+			kind,
+			action: "stop",
+			ok: true,
+			before: legacyStopStatus(kind),
+			after: legacyStopStatus(kind),
+		}));
 		await runPreReplaceRetirementForTest(
 			"/older/gjc",
 			async args => {
 				argv.push(args);
-				return 0;
+				return { exitCode: 0, stdout: JSON.stringify(results), stderr: "" };
 			},
 			async () => false,
 		);
 		expect(argv).toEqual([["/older/gjc", "daemon", "stop", "--all", "--force", "--json"]]);
+	});
+
+	it("rejects a zero-exit legacy stop without verified stopped final health", async () => {
+		const results = [
+			{
+				kind: "telegram",
+				action: "stop",
+				ok: true,
+				before: legacyStopStatus("telegram", { configured: true, health: "running" }),
+				after: legacyStopStatus("telegram", { configured: true, health: "running" }),
+			},
+			...(["discord", "slack"] as const).map(kind => ({
+				kind,
+				action: "stop",
+				ok: true,
+				before: legacyStopStatus(kind),
+				after: legacyStopStatus(kind),
+			})),
+		];
+		await expect(
+			runPreReplaceRetirementForTest(
+				"/older/gjc",
+				async () => ({ exitCode: 0, stdout: JSON.stringify(results), stderr: "" }),
+				async () => false,
+			),
+		).rejects.toThrow("exited 0 without verified stopped final state");
+		await expect(
+			runPreReplaceRetirementForTest(
+				"/older/gjc",
+				async () => 0,
+				async () => false,
+			),
+		).rejects.toThrow("exited 0 without verified stopped final state");
+	});
+
+	it("accepts a zero-exit legacy stop only when every result proves a stopped or unconfigured final state", async () => {
+		const results = [
+			{
+				kind: "telegram",
+				action: "stop",
+				ok: true,
+				before: legacyStopStatus("telegram", { configured: true, health: "running", pid: 4242 }),
+				after: legacyStopStatus("telegram", { configured: true, health: "stopped", pid: 4242 }),
+			},
+			...(["discord", "slack"] as const).map(kind => ({
+				kind,
+				action: "stop",
+				ok: true,
+				before: legacyStopStatus(kind),
+				after: legacyStopStatus(kind),
+			})),
+		];
+		await runPreReplaceRetirementForTest(
+			"/older/gjc",
+			async () => ({ exitCode: 0, stdout: JSON.stringify(results), stderr: "" }),
+			async () => false,
+		);
 	});
 
 	function legacyStopStatus(kind: "telegram" | "discord" | "slack", overrides: Record<string, unknown> = {}) {
@@ -2069,6 +2151,11 @@ describe("update-cli managed notification recovery", () => {
 			{ sessionId: "legacy-eligible", pid: process.pid },
 			{ sessionId: "legacy-opted-out", pid: process.pid },
 		]);
+		expect(await index.listLiveNotificationConsentUnsafeHosts()).toEqual([
+			{ sessionId: "current-opted-out", pid: process.pid, notificationsOptOut: true },
+			{ sessionId: "legacy-eligible", pid: process.pid },
+			{ sessionId: "legacy-opted-out", pid: process.pid },
+		]);
 
 		const warnings: string[] = [];
 		const calls: string[] = [];
@@ -2133,6 +2220,30 @@ describe("update-cli managed notification recovery", () => {
 		expect(calls).toEqual(["stop"]);
 		expect(intentPresentDuringStop).toBe(true);
 		expect(await hasDaemonRecoveryIntent(settings)).toBe(true);
+	});
+
+	it("authorizes the durable startup fence only during full recovery restart", async () => {
+		const root = await makeTempDir();
+		const settings = settingsWithAgentDir(root);
+		await writeDaemonRecoveryIntent(settings);
+		const previous = process.env[DAEMON_RECOVERY_RESTART_ENV];
+		delete process.env[DAEMON_RECOVERY_RESTART_ENV];
+		let restartGrant: string | undefined;
+		try {
+			await runManagedNotifyRecovery({
+				settings: async () => settings,
+				stopDaemon: async () => {},
+				restartDaemon: async () => {
+					restartGrant = process.env[DAEMON_RECOVERY_RESTART_ENV];
+				},
+				recoverNotifications: async () => {},
+			});
+		} finally {
+			if (previous === undefined) delete process.env[DAEMON_RECOVERY_RESTART_ENV];
+			else process.env[DAEMON_RECOVERY_RESTART_ENV] = previous;
+		}
+		expect(restartGrant).toBe("1");
+		expect(process.env[DAEMON_RECOVERY_RESTART_ENV]).toBe(previous);
 	});
 
 	it("full recovery consumes a pending retirement intent and failure preserves it for the next start", async () => {

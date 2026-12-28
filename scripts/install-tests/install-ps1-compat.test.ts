@@ -106,11 +106,17 @@ describe("install.ps1 Windows PowerShell 5.1 compatibility", () => {
 		const installEnd = installer.indexOf("if ($Source -and $Binary)", installStart);
 		const install = installer.slice(installStart, installEnd);
 		expect(install).toContain("Invoke-ClearRecoveryIntent -ExePath $CandidatePath");
+		const rollbackStart = install.indexOf("-RecoverRestoredRuntime {");
+		const rollbackEnd = install.indexOf("if ($deferPrePublishRetirement)", rollbackStart);
+		const rollback = install.slice(rollbackStart, rollbackEnd);
+		expect(rollback).toContain("Invoke-PostInstallRecovery -ExePath $fallbackRuntime");
+		expect(rollback).toContain("Pre-update notification recovery intent retained");
 	});
 
 	test("legacy pre-publish retirement parses structured outcomes and recovers without a destination", async () => {
 		const installer = await Bun.file(installPs1Path).text();
 		expect(installer).toContain("function Test-LegacyDaemonStopOnlyUnconfigured");
+		expect(installer).toContain("function Test-LegacyDaemonStopSuccess");
 		expect(installer).toContain("function Test-LegacyStopSafeWithoutRecovery");
 		expect(installer).toContain("daemon stop --all --force --json");
 		expect(installer).toContain("ConvertFrom-Json");
@@ -120,6 +126,7 @@ describe("install.ps1 Windows PowerShell 5.1 compatibility", () => {
 		const prePublishEnd = installer.indexOf("function Invoke-PrePublishRetirementWithRecovery", prePublishStart);
 		const prePublish = installer.slice(prePublishStart, prePublishEnd);
 		expect(prePublish).toContain("Test-LegacyDaemonStopOnlyUnconfigured -StopOutput $stopOutput");
+		expect(prePublish).toContain("Test-LegacyDaemonStopSuccess -StopOutput $stopOutput");
 		expect(prePublish).toContain("Test-LegacyStopSafeWithoutRecovery -ExePath $ExePath");
 		const recoveryStart = installer.indexOf("function Invoke-PrePublishRetirementWithRecovery");
 		const recoveryEnd = installer.indexOf("function Restore-PreviousBinary", recoveryStart);
@@ -165,9 +172,24 @@ describe("install.ps1 Windows PowerShell 5.1 compatibility", () => {
 		const preStart = installer.indexOf("function Invoke-PreReplaceRecovery");
 		const preEnd = installer.indexOf("function Invoke-FailedSourceInstallRecovery", preStart);
 		const pre = installer.slice(preStart, preEnd);
-		expect(pre).toContain("if (-not (Test-OptOutAwareRuntime -ExePath $existingGjc)) { return }");
+		expect(pre).toContain("if (-not (Test-OptOutAwareRuntime -ExePath $existingGjc)) {");
+		expect(pre).toContain("Write-RecoveryIntentDirectly");
 		expect(pre).toContain("update update-recovery --retire-only");
 		expect(pre).not.toContain("daemon stop --all --force");
+	});
+
+	test("elevated installer trust-guards existing runtime probes and rollback recovery", async () => {
+		const installer = await Bun.file(installPs1Path).text();
+		expect(installer).toContain("function Test-InstallerElevated");
+		expect(installer).toContain("function Test-TrustedExistingRuntimePath");
+		expect(installer).toContain("function Assert-TrustedExistingRuntime");
+		expect(installer).toContain("Refusing to execute existing gjc runtime");
+		const optStart = installer.indexOf("function Test-OptOutAwareRuntime");
+		const optEnd = installer.indexOf("function Test-InstalledRuntimeConsumesRecoveryIntent", optStart);
+		expect(installer.slice(optStart, optEnd)).toContain("Assert-TrustedExistingRuntime -Path $ExePath");
+		const updateStart = installer.indexOf("function Test-UpdateRecoverySupported");
+		const updateEnd = installer.indexOf("function Resolve-PrePublishRecoveryRuntime", updateStart);
+		expect(installer.slice(updateStart, updateEnd)).toContain("Assert-TrustedExistingRuntime -Path $ExePath");
 	});
 
 	test.skipIf(!pwsh)("parses without syntax errors under PowerShell", async () => {

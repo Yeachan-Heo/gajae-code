@@ -27,6 +27,7 @@ import {
 	parseToolActivityToggleCommand,
 } from "./config-commands";
 import { agentDirDigest, daemonPaths, HEARTBEAT_TTL_MS } from "./daemon-paths";
+import { isDaemonStartupFenced } from "./daemon-recovery-fence";
 import { type DoctorDaemonOccupancy, doctorDaemonOccupancySettled } from "./doctor-daemon-restart";
 import {
 	acquireDaemonTransitionLock,
@@ -2139,6 +2140,8 @@ export async function acquireDaemonOwnership(input: {
 	const pidIncarnation = input.pidIncarnation ?? defaultPidIncarnation;
 	const incarnation = pidIncarnation(pid);
 	if (!isProcessIncarnation(incarnation)) return { acquired: false, attached: false, provisional: true };
+	if (await isDaemonStartupFenced(input.settings.getAgentDir()))
+		return { acquired: false, attached: false, blocked: true };
 	const paths = daemonPaths(input.settings.getAgentDir());
 	await ensureDir(fsImpl, paths.dir);
 	const ownerId =
@@ -3209,6 +3212,13 @@ export async function spawnTelegramDaemonOwner(
 ): Promise<TelegramSpawnOwnerResult> {
 	const agentDir = input.settings.getAgentDir();
 	const execPath = deps.execPath ?? process.execPath;
+	if (await isDaemonStartupFenced(agentDir)) {
+		return {
+			result: "blocked",
+			runtime: buildTelegramDaemonSpawnArgs({ execPath, ownerId: "", agentDir }).runtime,
+			warnings: ["pending notification recovery fences Telegram daemon startup"],
+		};
+	}
 	// A detached child can begin after any short-lived CLI parent has exited.
 	// Keep the owner id opaque so daemon-internal does not reject a valid owner
 	// based on that transient PID; ownership is instead bound to the child PID,
@@ -3379,6 +3389,7 @@ async function ensureTelegramDaemonRunningDetailedOnce(
 ): Promise<EnsureTelegramDaemonDetailedResult> {
 	const cfg = getNotificationConfig(input.settings);
 	if (!isProviderEffectivelyEnabled(cfg, "telegram") || !isTelegramComplete(cfg)) return "disabled";
+	if (await isDaemonStartupFenced(input.settings.getAgentDir())) return "disabled";
 	const fp = tokenFingerprint(cfg.botToken);
 	// A live v0.10 parent has no stable process authority on Windows. Never turn an
 	// unproven cooperative handoff into destructive cleanup or a replacement spawn.
