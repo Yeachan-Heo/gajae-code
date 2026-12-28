@@ -567,6 +567,8 @@ export declare class RecoveryFsRoot {
    * authorization.
    */
   replaceManaged(relativePath: string, data: Uint8Array, expectedDev: string, expectedIno: string, expectedSize: string, expectedMtimeNs: string, expectedCtimeNs: string, expectedSha256: string): RecoveryFsResult
+  /** Exchange a fixed-width owner-only control leaf without a link fallback. */
+  replaceManagedAtomicOwnerOnly(relativePath: string, data: Uint8Array, expectedDev: string, expectedIno: string, expectedSize: string, expectedMtimeNs: string, expectedCtimeNs: string, expectedSha256: string): RecoveryFsResult
   /**
    * Synchronously append one record to an exact retained managed file without
    * replacing its inode or creating recovery copies.

@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+// Resolve the host addon before the Windows console tests override process.platform.
+import "@gajae-code/natives";
 import { keyboardEnhancementEnabled, ProcessTerminal } from "@gajae-code/tui/terminal";
 
 const stdinIsTtyDescriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
