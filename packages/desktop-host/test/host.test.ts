@@ -1452,24 +1452,34 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect(await Bun.file(h.sourceFile).text()).toBe(h.sourceBytes);
 	});
 
-	test("a cancelled fork never persists the default profile into the private copy", async () => {
-		let activations = 0;
+	test.each([true, false])("applies a default profile only on the published fork (cancel=%s)", async cancel => {
+		const activations: string[] = [];
+		let privateId = "";
 		const h = await launch({
-			beforeBranch: async () => ({ cancel: true }),
-			configureCandidate: result => {
-				result.session.settings.set("modelProfile.default", "fork-default");
-				result.session.activateModelProfileForControl = async () => {
-					activations++;
-					throw new Error("unexpected private profile activation");
-				};
+			beforeBranch: async () => ({ cancel }),
+			configureCandidate: (result, { registry }) => {
+				privateId = result.session.sessionId;
+				const profile = { name: "fork-default", source: "user" as const, requiredProviders: [], modelMapping: {} };
+				spies.push(vi.spyOn(registry, "getModelProfiles").mockReturnValue(new Map([[profile.name, profile]])));
+				result.session.settings.set("modelProfile.default", profile.name);
+				const activate = result.session.setDefaultModelProfileForControl.bind(result.session);
+				spies.push(
+					vi.spyOn(result.session, "setDefaultModelProfileForControl").mockImplementation((name, options) => {
+						activations.push(result.session.sessionId);
+						return activate(name, options);
+					}),
+				);
 			},
 		});
 		const before = await h.transcriptFiles();
-		expect(await h.call("session.fork", { sessionId: h.source.id, entryId: h.entryIds[0] })).toEqual({
-			cancelled: true,
+		const result = await h.call<DesktopForkResult>("session.fork", {
+			sessionId: h.source.id,
+			entryId: h.entryIds[0],
 		});
-		expect(activations).toBe(0);
-		expect(await h.transcriptFiles()).toEqual(before);
+		expect(result.cancelled).toBe(cancel);
+		expect(activations).not.toContain(privateId);
+		expect(activations).toEqual(cancel ? [] : [h.sessions[1]!.session.sessionId]);
+		if (cancel) expect(await h.transcriptFiles()).toEqual(before);
 	});
 
 	test("hook cancellation publishes nothing and awaits private-candidate disposal", async () => {

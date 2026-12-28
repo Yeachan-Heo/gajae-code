@@ -8992,7 +8992,7 @@ export class SessionManager {
 	readonly #headerPatchStates = new WeakMap<SessionHeader, HeaderPatchState>();
 	#committedIdentityGeneration = 0;
 	#forkPublication?: ForkPublication;
-	#reservedFork?: { file: string; attempted: boolean };
+	#reservedFork?: { file: string; attempted: boolean; local?: ForkArtifactPublication };
 	readonly #preparedForkLocalRoots = new WeakMap<PreparedNewSessionState, ForkArtifactPublication>();
 	readonly #preparedForks = new WeakMap<PreparedNewSessionState, ForkTranscriptPublicationRecorder>();
 	#committedIdentity: { id: string; file: string | undefined } | undefined;
@@ -12854,7 +12854,10 @@ export class SessionManager {
 		const emptyFork = this.#preparedForks.has(stage) && !stage.flushed;
 		this.#noteCommittedIdentityChange(previousId, previousFile);
 		this.#forkPublication = receipt;
-		this.#reservedFork = emptyFork && stage.sessionFile ? { file: stage.sessionFile, attempted: false } : undefined;
+		this.#reservedFork =
+			emptyFork && stage.sessionFile
+				? { file: stage.sessionFile, attempted: false, local: this.#preparedForkLocalRoots.get(stage) }
+				: undefined;
 		this.#preparedNewSessions.delete(stage);
 	}
 
@@ -12872,7 +12875,7 @@ export class SessionManager {
 					const publication = recorder.current();
 					if (publication) await this.#cleanupForkTranscriptPublication(publication);
 					const local = this.#preparedForkLocalRoots.get(stage);
-					if (local && !this.#storage.existsSync(stage.sessionFile)) this.#cleanupForkArtifactPublication(local);
+					if (local) this.#discardForkLocalRoot(stage.sessionFile, local);
 				} else {
 					await this.discardUncommittedSession(stage.sessionFile);
 				}
@@ -20666,12 +20669,30 @@ export class SessionManager {
 
 	/** Only a never-attempted empty branch may be skipped during rollback, not a failed write. */
 	hasUnpublishedForkReservation(): boolean {
-		return (
-			!!this.#reservedFork &&
-			!this.#reservedFork.attempted &&
-			this.#reservedFork.file === this.#sessionFile &&
-			!this.#flushed
-		);
+		return !!this.#reservedFork && !this.#reservedFork.attempted && this.#reservedFork.file === this.#sessionFile;
+	}
+
+	#discardForkLocalRoot(file: string, local: ForkArtifactPublication): void {
+		if (local.kind !== "explicit") return;
+		const lock = acquireTranscriptAppendLockSync(this.#storage, file);
+		if (!lock) throw new SessionTranscriptRepairUnavailableError(file, "append_lock_unavailable");
+		try {
+			if (fs.lstatSync(file, { throwIfNoEntry: false })) return;
+			try {
+				this.#cleanupForkArtifactPublication(local);
+			} catch (error) {
+				if (!(error instanceof Error) || error.message !== "not_found") throw error;
+			}
+		} finally {
+			lock.releaseSync();
+		}
+	}
+
+	/** After release, discard only the exact empty local tree, never the reserved file. */
+	discardReservedForkArtifacts(): void {
+		const reservation = this.#reservedFork;
+		if (reservation?.local && this.hasUnpublishedForkReservation())
+			this.#discardForkLocalRoot(reservation.file, reservation.local);
 	}
 
 	/** Capture before releasing the writer; absence never authorizes path-only cleanup. */

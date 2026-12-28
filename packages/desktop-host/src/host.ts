@@ -3158,7 +3158,7 @@ export class DesktopHost {
 			const copiedId = manager.getSessionId();
 			rememberOwnedFile(manager);
 			assertSource();
-			candidate = await this.#constructCandidate(fork, manager, entryId !== undefined);
+			candidate = await this.#constructCandidate(fork, manager, true);
 			assertSource();
 			let selectedText = "";
 			if (entryId !== undefined) {
@@ -3176,16 +3176,6 @@ export class DesktopHost {
 					return { cancelled: true };
 				}
 				selectedText = result.selectedText;
-				if (result.modelProfileWarning)
-					candidate.notices.push({
-						anchor: candidate.sdk.messages.length,
-						message: {
-							id: `profile:${fork.id}`,
-							role: "system",
-							text: this.#redact(result.modelProfileWarning).slice(0, TEXT_LIMIT),
-							isError: true,
-						},
-					});
 			}
 			await this.#flushSession(candidate);
 			rememberOwnedFile(candidate.sdk.sessionManager);
@@ -3203,6 +3193,21 @@ export class DesktopHost {
 			await this.#save();
 			assertSource();
 			published = this.#publishCandidate(candidate);
+			// Profile activation can append to the transcript. Only do that once the
+			// catalog and live owner have committed, never on a private rollback target.
+			if (published.factory.applyPublishedForkProfile) {
+				const warning = await published.factory.applyPublishedForkProfile();
+				if (warning)
+					published.notices.push({
+						anchor: published.sdk.messages.length,
+						message: {
+							id: `profile:${fork.id}`,
+							role: "system",
+							text: this.#redact(warning).slice(0, TEXT_LIMIT),
+							isError: true,
+						},
+					});
+			}
 			this.#pendingForks.delete(fork.id);
 			candidate = undefined;
 			// Durable catalog and live-owner publication are committed. Transport or
@@ -3217,6 +3222,7 @@ export class DesktopHost {
 			candidate ??= [...this.#candidates].find(item => item.metadata === fork);
 			// Read actual identity before disposal: branch can reject after committing B.
 			let identityKnown = true;
+			let reservedWriter: SessionManager | undefined;
 			try {
 				if (candidate) {
 					const writer = candidate.sdk.sessionManager;
@@ -3228,7 +3234,8 @@ export class DesktopHost {
 						writer.getSessionIdentityGeneration() === copiedGeneration + 1 &&
 						ownedFiles.has(writer.getHeader()?.parentSession ?? "") &&
 						writer.hasUnpublishedForkReservation();
-					if (!reserved) rememberOwnedFile(writer);
+					if (reserved) reservedWriter = writer;
+					else rememberOwnedFile(writer);
 				}
 			} catch (failure) {
 				identityKnown = false;
@@ -3262,6 +3269,11 @@ export class DesktopHost {
 			}
 			// A settled writer is insufficient when the durable catalog may still reference B.
 			if (disposed && identityKnown && rollbackSaved) {
+				try {
+					reservedWriter?.discardReservedForkArtifacts();
+				} catch (failure) {
+					failures.push(failure);
+				}
 				for (const receipt of ownedFiles.values()) {
 					try {
 						await removeOwnedFile(receipt);

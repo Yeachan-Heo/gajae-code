@@ -58,7 +58,9 @@ export interface EmbeddedAgentSessionOptions
 
 export interface EmbeddedAgentSessionResult extends CreateAgentSessionResult {
 	/** Branch through the native lifecycle and bind revision authority to its settled successor. */
-	branch(entryId: string): Promise<{ selectedText: string; cancelled: boolean; modelProfileWarning?: string }>;
+	branch(entryId: string): Promise<{ selectedText: string; cancelled: boolean }>;
+	/** Called only after durable and live publication, outside the rollback window. */
+	applyPublishedForkProfile?(): Promise<string | undefined>;
 	/** Factory-bound canonical same-session edit or exact answered-branch selection. */
 	revise(input: EmbeddedRevisionInput, options?: EmbeddedRevisionOptions): Promise<SdkRevisionResult>;
 	/** Initialize once per extension runner; later contexts only rebind the UI. May await an interactive session_start. */
@@ -251,9 +253,20 @@ export async function createEmbeddedAgentSession(
 		// Extend the actual result so lazy factory resource getters retain their exact ownership.
 		return Object.assign(created, {
 			...(modelProfileWarning ? { modelProfileWarning } : {}),
-			async branch(
-				entryId: string,
-			): Promise<{ selectedText: string; cancelled: boolean; modelProfileWarning?: string }> {
+			...(branchPending && pendingProfile
+				? {
+						applyPublishedForkProfile: async () => {
+							if (
+								!ownsRevisionIdentity() ||
+								created.session.sessionLifecycle.disposed ||
+								created.session.sessionLifecycle.transitioning
+							)
+								throw new SdkRevisionError("resource_gone");
+							return applyDefaultProfile();
+						},
+					}
+				: {}),
+			async branch(entryId: string): Promise<{ selectedText: string; cancelled: boolean }> {
 				const session = created.session;
 				if (!ownsRevisionIdentity() || session.sessionLifecycle.disposed)
 					throw new SdkRevisionError("resource_gone");
@@ -278,26 +291,8 @@ export async function createEmbeddedAgentSession(
 				)
 					throw new SdkRevisionError("resource_gone");
 				// A failure (including post-commit failure) never reaches this renewal.
-				if (result.cancelled) return result;
-				let warning: string | undefined;
-				if (pendingProfile) {
-					const assertSuccessor = () => {
-						if (
-							session.sessionManager !== manager ||
-							session.sessionLifecycle.disposed ||
-							session.sessionLifecycle.transitioning ||
-							manager.getSessionIdentityGeneration() !== identity + 1 ||
-							session.sessionLifecycle.generation !== generation + 1
-						)
-							throw new SdkRevisionError("resource_gone");
-					};
-					await manager.ensureOnDisk();
-					assertSuccessor();
-					warning = await applyDefaultProfile();
-					assertSuccessor();
-				}
-				revisionIdentity = identity + 1;
-				return warning ? { ...result, modelProfileWarning: warning } : result;
+				if (!result.cancelled) revisionIdentity = identity + 1;
+				return result;
 			},
 			revise(
 				input: EmbeddedRevisionInput,

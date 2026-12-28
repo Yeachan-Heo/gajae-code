@@ -201,6 +201,29 @@ test("discard removes only the empty explicit local root created for the branch"
 	await expect(fs.stat(root)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
+test("an already removed explicit branch root does not block strict close", async () => {
+	const { cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({ file, cwd, directory: cwd });
+	const stage = await fork.prepareBranchedSession(fork.getLeafId()!);
+	const root = stage.sessionFile!.slice(0, -6);
+	await fs.rmdir(path.join(root, "local"));
+	await fs.rmdir(root);
+	await fork.discardPreparedNewSession(stage);
+	expect((await fork.closeStrict()).kind).toBe("closed");
+});
+
+test("unissued explicit first-turn branches release only their own empty tree after close", async () => {
+	const { cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({ file, cwd, directory: cwd });
+	const stage = await fork.prepareNewSession({ parentSession: fork.getSessionFile() });
+	fork.commitPreparedNewSession(stage);
+	const root = stage.sessionFile!.slice(0, -6);
+	expect(await fs.readdir(root)).toEqual(["local"]);
+	expect((await fork.closeStrict()).kind).toBe("closed");
+	fork.discardReservedForkArtifacts();
+	await expect(fs.stat(root)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
 test("managed cancellation removes the exact published fork, not its source", async () => {
 	const { agentDir, cwd, file } = await transcript();
 	const fork = await forkEmbeddedSession({ file, cwd, agentDir, managed: true });
