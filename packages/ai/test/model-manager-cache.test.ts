@@ -2191,6 +2191,42 @@ describe("online-if-uncached model refresh", () => {
 	});
 
 	test.each([
+		undefined,
+		"same-account",
+	])("superseded Cursor retains only independent fallback and verified discovery (%s)", async provenance => {
+		const providerId = "cursor";
+		const options = {
+			providerId,
+			cacheDbPath,
+			staticModels: [model(providerId, "static")],
+			cacheDynamicModelProvenance: provenance,
+		};
+		const result = await resolveProviderModels<Api>(
+			{
+				...options,
+				modelsDev: {
+					fetch: async () => ({}),
+					map: () => [model(providerId, "public"), model(providerId, "removed")],
+				},
+				fetchDynamicModels: async () => {
+					await resolveProviderModels<Api>(
+						{ ...options, fetchDynamicModels: async () => [model(providerId, "other")] },
+						"online",
+					);
+					return [model(providerId, "removed")];
+				},
+			},
+			"online",
+		);
+		expect(result.models.map(m => m.id).sort()).toEqual(
+			provenance ? ["other", "public", "static"] : ["public", "static"],
+		);
+		expect(result.fallbackSnapshotRejected).toBe(!provenance);
+		expect(result.dynamicModelIds).toEqual(provenance ? ["other"] : undefined);
+		expect(result.cacheAuthoritative).toBe(!!provenance);
+	});
+
+	test.each([
 		"expired",
 		"invalid models",
 		"invalid ids",
@@ -2245,6 +2281,7 @@ describe("online-if-uncached model refresh", () => {
 
 	test("does not let an older refresh that finishes last overwrite a newer cache row", async () => {
 		const providerId = "cache-refresh-order-older-last";
+		const scope = { providerId, cacheDynamicModelProvenance: "account" };
 		const now = 1_700_000_000_000;
 		const staticModels = [model(providerId, "static")];
 		const olderStarted = Promise.withResolvers<void>();
@@ -2254,7 +2291,7 @@ describe("online-if-uncached model refresh", () => {
 
 		const older = resolveProviderModels<Api>(
 			{
-				providerId,
+				...scope,
 				staticModels,
 				cacheDbPath,
 				now: () => now + 1000,
@@ -2269,7 +2306,7 @@ describe("online-if-uncached model refresh", () => {
 
 		const newer = resolveProviderModels<Api>(
 			{
-				providerId,
+				...scope,
 				staticModels,
 				cacheDbPath,
 				now: () => now + 2000,
@@ -2324,6 +2361,7 @@ describe("online-if-uncached model refresh", () => {
 
 	test("lets a newer refresh replace an older refresh that finished first", async () => {
 		const providerId = "cache-refresh-order-newer-last";
+		const scope = { providerId, cacheDynamicModelProvenance: "account" };
 		const now = 1_700_000_000_000;
 		const staticModels = [model(providerId, "static")];
 		const olderStarted = Promise.withResolvers<void>();
@@ -2333,7 +2371,7 @@ describe("online-if-uncached model refresh", () => {
 
 		const older = resolveProviderModels<Api>(
 			{
-				providerId,
+				...scope,
 				staticModels,
 				cacheDbPath,
 				now: () => now + 1000,
@@ -2348,7 +2386,7 @@ describe("online-if-uncached model refresh", () => {
 
 		const newer = resolveProviderModels<Api>(
 			{
-				providerId,
+				...scope,
 				staticModels,
 				cacheDbPath,
 				now: () => now + 2000,
@@ -2386,13 +2424,23 @@ describe("online-if-uncached model refresh", () => {
 		const providerId = "cache-refresh-order-failed-newer";
 		const now = 1_700_000_000_000;
 		const staticModels = [model(providerId, "static")];
-		writeModelCache(providerId, now, [model(providerId, "cached")], true, fingerprint(staticModels), cacheDbPath);
+		const scope = { providerId, cacheDynamicModelProvenance: "account" };
+		writeModelCache(
+			providerId,
+			now,
+			[model(providerId, "cached")],
+			true,
+			fingerprint(staticModels),
+			cacheDbPath,
+			["cached"],
+			scope.cacheDynamicModelProvenance,
+		);
 
 		const olderStarted = Promise.withResolvers<void>();
 		const olderResume = Promise.withResolvers<readonly Model<Api>[] | null>();
 		const older = resolveProviderModels<Api>(
 			{
-				providerId,
+				...scope,
 				staticModels,
 				cacheDbPath,
 				now: () => now + 1000,
@@ -2408,7 +2456,7 @@ describe("online-if-uncached model refresh", () => {
 		// The newer refresh fails and publishes its non-authoritative tombstone first.
 		await resolveProviderModels<Api>(
 			{
-				providerId,
+				...scope,
 				staticModels,
 				cacheDbPath,
 				now: () => now + 2000,

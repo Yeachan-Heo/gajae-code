@@ -454,27 +454,32 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 					// rather than mixing discovery contexts.
 					const winner = readModelCache<TApi>(options.providerId, ttlMs, now, dbPath, options.discoveryUserAgent);
 					const usable = normalizeModelList<TApi>(winner?.models ?? []);
-					const ids = new Set(usable.map(model => model.id));
+					// Two missing provenance values do not identify the same account.
 					const winnerMatchesCurrentContext =
-						winner !== null &&
+						!!options.cacheDynamicModelProvenance &&
+						cacheRowMatchesBoundDynamicProvenance(winner, options.cacheDynamicModelProvenance) &&
 						cacheRowHasWithdrawalEvidence(winner) &&
 						usable.length === winner.models.length &&
-						usable.every(model => model.provider === options.providerId) &&
-						(winner.dynamicModelIds === undefined || winner.dynamicModelIds.every(id => ids.has(id))) &&
-						(options.cacheDynamicModelProvenance === undefined
-							? winner.dynamicModelProvenance === undefined
-							: cacheRowMatchesBoundDynamicProvenance(winner, options.cacheDynamicModelProvenance));
+						usable.every(model => model.provider === options.providerId);
 					const accepted =
 						winnerMatchesCurrentContext &&
-						winner?.staticFingerprint === staticFingerprint &&
-						(options.providerId !== "github-copilot" ||
-							(winner.fresh &&
-								winner.authoritative &&
-								cacheRowMatchesBoundDynamicProvenance(winner, options.cacheDynamicModelProvenance)))
+						winner.staticFingerprint === staticFingerprint &&
+						(options.providerId !== "github-copilot" || (winner.fresh && winner.authoritative))
 							? winner
 							: null;
+					// Keep independent public metadata, but do not resurrect a losing dynamic
+					// ID or bypass a subscription listing or explicit withdrawal.
+					const excluded = new Set(dynamicModels.map(model => model.id));
+					for (const id of accepted?.withheldModelIds ?? []) excluded.add(id);
+					const fallback =
+						options.providerId === "github-copilot"
+							? staticModels
+							: mergeModelSources(
+									staticModels,
+									modelsDevModels.filter(model => !excluded.has(model.id)),
+								);
 					return {
-						models: applyFinalCodexGpt56ContextCap(mergeDynamicModels(staticModels, accepted ? usable : [])),
+						models: applyFinalCodexGpt56ContextCap(mergeDynamicModels(fallback, accepted ? usable : [])),
 						stale: true,
 						fetched: false,
 						cacheFresh: accepted?.fresh ?? false,
