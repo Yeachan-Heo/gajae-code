@@ -182,6 +182,7 @@ import {
 	resolveTextBlobSync,
 	sweepResidentCacheRoot,
 } from "./blob-store";
+import { openVerifiedArtifactById } from "./internal/artifact-reader";
 import {
 	BOUNDED_FIRST_OPEN_MAX_LINE_BYTES,
 	type BoundedLineScanFailure,
@@ -22924,6 +22925,35 @@ export class SessionManager {
 	async rehydrateToolResultMessage(handle: unknown): Promise<string> {
 		const validated = await this.#readValidatedEvictedToolOutput(handle);
 		return validated.text;
+	}
+
+	/** Read a complete, default-size session artifact without granting pathname access. */
+	async readArtifactText(id: string): Promise<string | undefined> {
+		this.#assertArtifactOpen();
+		if (typeof id !== "string" || !/^\d+$/.test(id)) return undefined;
+		const manager = this.#currentArtifactManager();
+		if (!manager) return undefined;
+		const token = this.#syncArtifactLifecycle();
+		const sessionId = this.#sessionId;
+		const sessionFile = this.#sessionFile;
+		const check = () => this.#assertArtifactContinuation(token, sessionId, sessionFile, manager);
+		check();
+		if (manager.getManagedRootAuthority() || manager.getAttemptId() !== undefined) {
+			const captured = await manager.captureManagedRead(id);
+			check();
+			if (!captured) return undefined;
+			if (captured.size > DEFAULT_ARTIFACT_MAX_BYTES) throw new Error("artifact_capacity_exceeded");
+			return captured.readRange();
+		}
+		const explicit = await openVerifiedArtifactById(manager.dir, id);
+		try {
+			check();
+			if (!explicit) return undefined;
+			if (explicit.size > DEFAULT_ARTIFACT_MAX_BYTES) throw new Error("artifact_capacity_exceeded");
+			return new TextDecoder().decode(explicit.readRange(0, explicit.size));
+		} finally {
+			explicit?.close();
+		}
 	}
 
 	/**
