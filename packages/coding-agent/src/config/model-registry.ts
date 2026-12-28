@@ -7617,7 +7617,11 @@ export class ModelRegistry {
 				}) === "oauth"
 					? new Set(result.dynamicModelIds)
 					: undefined;
+			// A verified newer publication supersedes our prior listing even though
+			// the losing request is stale and cannot count as a live fetch.
+			const winnerIds = result.supersedingCatalog ? result.dynamicModelIds : undefined;
 			const preservesExistingDescriptorEvidence =
+				winnerIds === undefined &&
 				subscriptionIds === undefined &&
 				((result.dynamicModelIds === undefined && !result.fetched && !result.stale) ||
 					// A provenance-matched cache hit can return dynamic IDs without a new probe.
@@ -7634,9 +7638,17 @@ export class ModelRegistry {
 					this.#descriptorDiscoveryEvidence.get(options.providerId)?.endpoint !== endpoint ||
 					this.#descriptorDiscoveryEvidence.get(options.providerId)?.projectId !== projectId)
 			) {
+				const modelIds = new Set(winnerIds ?? models.map(model => model.id));
+				if (winnerIds && evidence) {
+					const removed = new Set([...evidence.modelIds].filter(id => !modelIds.has(id)));
+					if (removed.size && this.#removeDescriptorDiscoveredModels(options.providerId, removed)) {
+						this.#rebuildProviderActivity();
+						this.#invalidateCanonicalIndex();
+					}
+				}
 				this.#descriptorDiscoveryEvidence.set(options.providerId, {
-					fresh: result.fetched,
-					modelIds: new Set(models.map(model => model.id)),
+					fresh: result.fetched || winnerIds !== undefined,
+					modelIds,
 					subscriptionIds,
 					credentialRowId,
 					authGeneration,

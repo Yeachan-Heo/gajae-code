@@ -13027,6 +13027,38 @@ describe("ModelRegistry", () => {
 			expect(activeRowsFor(registry, ["vllm"])).toEqual([]);
 			registry.clearSourceRegistrations("test-vllm-oauth");
 		});
+		test.each([
+			true,
+			false,
+		])("adopts verified descriptor evidence without claiming a live fetch (empty=%s)", async empty => {
+			authStorage.setRuntimeApiKey("vllm", "same-key");
+			const first = new ModelRegistry(authStorage, modelsJsonPath);
+			const second = new ModelRegistry(authStorage, modelsJsonPath);
+			let requests = 0;
+			using _hook = hookFetch(async input => {
+				expect(String(input)).toBe("http://127.0.0.1:8000/v1/models");
+				const request = ++requests;
+				if (request === 2) await second.refreshProvider("vllm", "online");
+				return Response.json({
+					data: request === 3 && empty ? [] : [{ id: ["old", "loser", "winner"][request - 1] }],
+				});
+			});
+			await first.refreshProvider("vllm", "online");
+			const old = first.find("vllm", "old")!;
+			expect(await first.hasCurrentModelEvidence(old, undefined)).toBe(true);
+			await first.refreshProvider("vllm", "online");
+			expect(requests).toBe(3);
+			expect(first.find("vllm", "loser")).toBeUndefined();
+			const winner = first.find("vllm", "winner");
+			if (empty) expect(winner).toBeUndefined();
+			else {
+				expect(winner).toBeDefined();
+				expect(await first.hasCurrentModelEvidence(winner!, undefined)).toBe(true);
+			}
+			expect(first.getDescriptorDiscoveryResult("vllm")).toEqual({ fetched: false, modelCount: 0 });
+			expect(await first.hasCurrentModelEvidence(old, undefined)).toBe(false);
+			expect(first.find("vllm", "old")).toBeUndefined();
+		});
 		test("does not restore descriptor evidence after an in-flight discovery is invalidated", async () => {
 			authStorage.setRuntimeApiKey("vllm", "fresh-vllm-key");
 			const { promise: response, resolve: resolveResponse } = Promise.withResolvers<Response>();

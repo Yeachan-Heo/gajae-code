@@ -128,6 +128,8 @@ export interface ModelResolutionResult<TApi extends Api = Api> {
 	 * row, which another process may have restored in the meantime.
 	 */
 	fallbackSnapshotRejected: boolean;
+	/** A newer publication supplied verified dynamic IDs, not a fresh probe by this caller. */
+	supersedingCatalog?: true;
 }
 
 /**
@@ -488,6 +490,9 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						dynamicModelIds: accepted?.fresh && accepted.authoritative ? accepted.dynamicModelIds : undefined,
 						withheldModelIds,
 						fallbackSnapshotRejected: !accepted,
+						...(accepted?.fresh && accepted.authoritative && accepted.dynamicModelIds !== undefined
+							? { supersedingCatalog: true as const }
+							: {}),
 					};
 				}
 			}
