@@ -7525,7 +7525,12 @@ export class TUI extends Container {
 					this.#nativeScrollbackViewportTop = this.#liveTailBaselineViewportTop;
 				}
 			}
-			this.#livePreviewStart = preview?.start ?? transcriptPreviewStart;
+			// A failed admission clears the unproven address range; the admitted
+			// frontier remains the only safe bound for later resize displacement.
+			this.#livePreviewStart =
+				preview?.start ??
+				transcriptPreviewStart ??
+				(failedAdmission ? this.#liveTailBaselineViewportTop : undefined);
 			this.#liveLaneWidth = laneWidth;
 			this.#liveLaneOffset = laneOffset;
 			this.#liveLanePadding = lanePadding;
@@ -7697,7 +7702,7 @@ export class TUI extends Container {
 			}
 			// Extract cursor position (marker must be found before diff comparison)
 			cursorPos = this.#extractCursorPosition(newLines, height);
-			if (diagnosticPage) cursorPos = null;
+			if (failedAdmission) cursorPos = null;
 			newLines = this.#applyMouseSelection(newLines);
 			// Terminate every non-image line so the latest frame mirrors emitted bytes
 			// (closes SGR + OSC 8 hyperlink state). Must run after cursor extraction
@@ -8279,7 +8284,7 @@ export class TUI extends Container {
 				nextKittyPlacementSpans,
 				nextFrameGeometry,
 				true,
-				diagnosticPage,
+				failedAdmission,
 			);
 		};
 		if (transcriptIdentityReplaced && !initialRender) {
