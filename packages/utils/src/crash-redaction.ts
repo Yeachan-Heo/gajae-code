@@ -672,7 +672,7 @@ function findYamlBlockScalarSpansWithRules(
 	// the container's close bounds the scalar, so the body scan cannot walk past it into unrelated
 	// text that merely looks indented. The blind scan still accepts an indented header there, but
 	// it must stop at the same container close or it would delete text no structure-aware mask owns.
-	const containers = findCredentialContainerSpansIn(text, rules);
+	const containers = findCredentialContainerSpansIn(text, rules, rules.isV1 ? "historical" : "current");
 	let quotedContainers: PrivateKeySpan[] | undefined;
 	let lineStart = 0;
 
@@ -685,7 +685,7 @@ function findYamlBlockScalarSpansWithRules(
 		}
 		if (structure !== "blind") {
 			// A "header" inside a quoted container value is data, not a block scalar.
-			quotedContainers ??= findQuotedContainerDataSpansIn(text);
+			quotedContainers ??= findQuotedContainerDataSpansIn(text, rules.isV1 ? "historical" : "current");
 			if (
 				positionInsideSpans(quotedContainers, lineStart) ||
 				positionInsideSpans(quotedContainers, lineStart + header.indentation)
@@ -791,7 +791,7 @@ function positionOnCommentLine(text: string, position: number): boolean {
  * inside one of these is ordinary string data, not document structure, so the block scan must not
  * start there and eat the rest of the enclosing document.
  */
-function findQuotedContainerDataSpansIn(text: string): PrivateKeySpan[] {
+function findQuotedContainerDataSpansIn(text: string, mode: "current" | "historical" = "current"): PrivateKeySpan[] {
 	const spans: PrivateKeySpan[] = [];
 	const lineScan = createLineEndScan();
 	const scanCache = createContainerScanCache();
@@ -805,16 +805,18 @@ function findQuotedContainerDataSpansIn(text: string): PrivateKeySpan[] {
 			continue;
 		}
 		const containerStart = ANY_CONTAINER_ASSIGNMENT.lastIndex;
+		const declinedQuotes = new Set<number>();
 		const containerEnd = findCredentialContainerEnd(
 			text,
 			containerStart,
 			text.length - containerStart,
 			lineScan,
-			"current",
+			mode,
 			-1,
 			false,
 			-1,
 			scanCache,
+			declinedQuotes,
 		).value;
 		let quote: string | undefined;
 		let quoteStart = -1;
@@ -835,6 +837,7 @@ function findQuotedContainerDataSpansIn(text: string): PrivateKeySpan[] {
 				(character === '"' || character === "'" || character === "`") &&
 				opensQuotedValue(text, index, containerStart)
 			) {
+				if (character === "'" && declinedQuotes.has(index)) continue;
 				quote = character;
 				quoteStart = index;
 			}
@@ -1691,7 +1694,7 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 							if (content.trim() !== openBracket) {
 								out.push({ start, end: current.end, label: "«redacted»" });
 							} else if (unindentedBrace) {
-								out.push({ start: current.start, end: current.end, label: "«redacted»" });
+								out.push({ start: current.start + diffPrefix.length, end: current.end, label: "«redacted»" });
 							}
 							i++;
 							while (i < lines.length && lines[i].start < end) {
@@ -2789,17 +2792,21 @@ export function findCredentialContainerSpans(text: OriginalText): PrivateKeySpan
 	return findCredentialContainerSpansIn(text, getCurrentCredentialRedactionRules());
 }
 
-function findCredentialContainerSpansIn(text: string, rules: CredentialRedactionRules): PrivateKeySpan[] {
+function findCredentialContainerSpansIn(
+	text: string,
+	rules: CredentialRedactionRules,
+	mode: "current" | "historical" = "current",
+): PrivateKeySpan[] {
 	if (!rules.containerCandidatePattern.test(text) && !rules.camelContainerCandidatePattern.test(text)) return [];
 	const { assignment, camel } = containerAssignmentPatterns(rules);
 	const spans: PrivateKeySpan[] = [];
 	const state: ContainerScanState = { exhausted: false };
-	collectCredentialContainerSpans(text, assignment, true, state, spans);
+	collectCredentialContainerSpans(text, assignment, true, state, spans, mode);
 	// The camel pass scans the same original text instead of the generic pass's output. Its key
 	// pattern is expensive on a long run of one letter, so it only runs when a camel-shaped key is
 	// actually followed by an assignment; without one the container pattern cannot match.
 	if (!state.exhausted && rules.camelContainerCandidatePattern.test(text)) {
-		collectCredentialContainerSpans(text, camel, true, state, spans);
+		collectCredentialContainerSpans(text, camel, true, state, spans, mode);
 	}
 	if (state.exhausted) return [{ start: 0, end: text.length }];
 	spans.sort((left, right) => left.start - right.start || right.end - left.end);
@@ -2844,6 +2851,7 @@ function collectCredentialContainerSpans(
 	bounded: boolean,
 	state: ContainerScanState,
 	spans: PrivateKeySpan[],
+	mode: "current" | "historical" = bounded ? "current" : "historical",
 ): void {
 	const budget = createContainerScanBudget(text.length, bounded);
 	const lineScan = createLineEndScan();
@@ -2864,7 +2872,7 @@ function collectCredentialContainerSpans(
 			containerStart,
 			suffixLength,
 			lineScan,
-			bounded ? "current" : "historical",
+			mode,
 			-1,
 			false,
 			-1,
@@ -2917,7 +2925,6 @@ interface ContainerScanState {
 /** Per-redactor caches shared by every container scan of the same text. */
 interface ContainerScanCache {
 	standaloneClosers: Map<string, number[]>;
-	lastClosing: Map<string, number>;
 	lineStarts?: number[];
 	lineEnds?: number[];
 	lineLastClosing: Map<string, number>;
@@ -2926,7 +2933,6 @@ interface ContainerScanCache {
 function createContainerScanCache(): ContainerScanCache {
 	return {
 		standaloneClosers: new Map<string, number[]>(),
-		lastClosing: new Map<string, number>(),
 		lineLastClosing: new Map<string, number>(),
 	};
 }
@@ -3008,6 +3014,7 @@ function findCredentialContainerEnd(
 	elisions = false,
 	lastCloser = -1,
 	sharedScanCache?: ContainerScanCache,
+	declinedQuotes?: Set<number>,
 ): BoundedScan<number> {
 	const limit = Math.min(text.length, start + lookahead);
 	// An unterminated container always consumes at least its opening character so the
@@ -3029,15 +3036,6 @@ function findCredentialContainerEnd(
 	const closing = [text[start] === "[" ? "]" : "}"];
 	let quote: "'" | '"' | "`" | undefined;
 	const scanCache = sharedScanCache ?? createContainerScanCache();
-	const lastClosingIndexFor = (closingChar: string): number => {
-		const key = `${closingChar}:${limit}`;
-		let found = scanCache.lastClosing.get(key);
-		if (found === undefined) {
-			found = text.lastIndexOf(closingChar, limit - 1);
-			scanCache.lastClosing.set(key, found);
-		}
-		return found;
-	};
 	const lineBoundsFor = (index: number): { start: number; end: number; lineIndex: number } => {
 		if (scanCache.lineStarts === undefined || scanCache.lineEnds === undefined) {
 			const starts: number[] = [0];
@@ -3208,29 +3206,41 @@ function findCredentialContainerEnd(
 				/(?:^|\W)(?:rb|br|b)$/i.test(text.slice(Math.max(start, index - 3), index)))
 		) {
 			const literalPrefix = hasLiteralPrefix(text, index);
-			const precededByWord = index > start && /[\p{L}\p{N}_]/u.test(text[index - 1] ?? "");
+			// Classify the full preceding code point so a supplementary-plane letter counts as a word character.
+			const precededByWord = index > start && /[\p{L}\p{N}_]$/u.test(text.slice(Math.max(start, index - 2), index));
 			let allowOpen = true;
 			if (allowOpen && mode !== "historical" && character === "'" && !literalPrefix) {
 				const closeChar = closing[closing.length - 1] ?? "";
 				const possessive = isAfterPossessive(text, index, start);
-				if (!possessive && !apostropheOpensAggressiveFoldedValue(index, closeChar)) {
-					if (precededByWord) {
-						// A word-internal apostrophe is data unless its pairing closes before the container.
-						allowOpen = ambiguousApostropheOpensQuote(
-							text,
-							index,
-							closeChar,
-							limit,
-							escapedQuoteDelimiter,
-							lineBoundsFor(index),
+				if (!possessive) {
+					// The aggressive same-line/repeated-closer shortcut must not bypass ambiguity for a
+					// word-internal apostrophe inside or before a nested container.
+					const aggressive =
+						apostropheOpensAggressiveFoldedValue(index, closeChar) &&
+						!(
+							precededByWord &&
+							(closing.length > 1 || hasNestedContainerOpenerBeforeClose(text, index, closeChar, limit))
 						);
-					} else if (opensQuotedValue(text, index, start)) {
-						allowOpen =
-							!apostropheStartsElisionWord(text, index) ||
-							pairedSingleQuoteBeforeContainerClose(text, index, limit, lastClosingIndexFor(closeChar));
+					if (!aggressive) {
+						if (precededByWord) {
+							// A word-internal apostrophe is data unless its pairing closes before the container.
+							allowOpen = ambiguousApostropheOpensQuote(
+								text,
+								index,
+								closeChar,
+								limit,
+								escapedQuoteDelimiter,
+								lineBoundsFor(index),
+							);
+						} else if (opensQuotedValue(text, index, start)) {
+							allowOpen =
+								!apostropheStartsElisionWord(text, index) ||
+								pairedSingleQuoteBeforeContainerClose(text, index, limit);
+						}
 					}
 				}
 			}
+			if (!allowOpen) declinedQuotes?.add(index);
 			if (allowOpen) {
 				quote = character;
 				ambiguousDepth =
@@ -3472,7 +3482,7 @@ function ambiguousApostropheOpensQuote(
 			} else if (nestedClosers.length === 0 && character === closing) {
 				if (lineStandalone === undefined) {
 					const line = text.slice(lineStart, lineEnd).replace(/\r$/, "");
-					lineStandalone = /^[+-]?[ \t]*[\]\}][ \t]*$/.test(line);
+					lineStandalone = /^[+-]?[ \t]*[\]}][ \t]*$/.test(line);
 				}
 				if (lineStandalone) return false;
 			}
@@ -3482,17 +3492,27 @@ function ambiguousApostropheOpensQuote(
 	return false;
 }
 
+/** Whether an unclosed nested container opens before the candidate closing bracket. */
+function hasNestedContainerOpenerBeforeClose(text: string, index: number, closing: string, limit: number): boolean {
+	for (let cursor = index + 1; cursor < limit; cursor++) {
+		const character = text[cursor];
+		if (character === "\\") {
+			cursor++;
+			continue;
+		}
+		if (character === "[" || character === "{") return true;
+		if (character === closing) return false;
+	}
+	return false;
+}
+
 /**
- * Whether a single quote after a delimiter closes before the container's closing bracket.
- * Quotes retain their contents, including brackets, until the matching quote; the container
- * only closes if a closing bracket follows that quote.
+ * Whether an elision apostrophe introducing a quoted value has a matching closing quote.
+ * A contraction apostrophe inside a following word is data, not that closing quote. A matched
+ * quote never fails open: when no closing bracket follows it, the container is truncated or
+ * multiline and stays masked through the quote and scan limit.
  */
-function pairedSingleQuoteBeforeContainerClose(
-	text: string,
-	index: number,
-	limit: number,
-	lastClosingIndex: number,
-): boolean {
+function pairedSingleQuoteBeforeContainerClose(text: string, index: number, limit: number): boolean {
 	let closingQuote = -1;
 	for (let cursor = index + 1; cursor < limit; cursor++) {
 		const character = text[cursor];
@@ -3501,11 +3521,13 @@ function pairedSingleQuoteBeforeContainerClose(
 			continue;
 		}
 		if (character === "'") {
+			const following = text.slice(cursor + 1, Math.min(limit, cursor + 3));
+			if (/^[\p{L}\p{N}_]/u.test(following)) continue;
 			closingQuote = cursor;
 			break;
 		}
 	}
-	return closingQuote >= 0 && lastClosingIndex > closingQuote;
+	return closingQuote >= 0;
 }
 
 /** Collect line starts that are a standalone closing bracket line. */

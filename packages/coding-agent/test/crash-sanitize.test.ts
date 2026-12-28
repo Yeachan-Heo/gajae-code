@@ -484,6 +484,31 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		expect(output).not.toContain("secretValue");
 		expect(output).toContain("Error: diagnostic");
 	});
+
+	it("preserves diagnostics after a nested credential container with word-internal apostrophes", () => {
+		const output = sanitized(
+			"password:\n  [\n    O'Brien,\n    [users']\n  ]\nError: usefulDiagnostic\n    at main (app.ts:2:3)",
+		);
+		expect(output).not.toContain("O'Brien");
+		expect(output).not.toContain("users'");
+		expect(output).toContain("Error: usefulDiagnostic");
+		expect(output).toContain("at main (app.ts:2:3)");
+	});
+
+	it("masks YAML block-scalar and truncated elision credential tails", () => {
+		const blockScalar = sanitized("label: ['tis\npassword: |\n opaque-secret-tail\n]");
+		expect(blockScalar).not.toContain("opaque-secret-tail");
+		expect(blockScalar).toContain("password: |");
+		for (const input of [
+			"password:\n  ['tis hiddenSecret\n]\nleakedSecret'",
+			"password:\n [\n 'tis\n ]\nlabel: secretValue'",
+		]) {
+			const output = sanitized(input);
+			expect(output).not.toContain("hiddenSecret");
+			expect(output).not.toContain("leakedSecret");
+			expect(output).not.toContain("secretValue");
+		}
+	});
 });
 
 describe("fenceCrashText", () => {
