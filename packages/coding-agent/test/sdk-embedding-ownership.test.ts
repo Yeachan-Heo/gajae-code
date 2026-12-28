@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { deleteEmbeddedSession } from "../src/sdk";
+import { ArtifactManager } from "../src/session/artifacts";
 import { SessionManager } from "../src/session/session-manager";
 import { probeSessionOwners, type SessionOwnerProbe } from "../src/session/session-ownership";
 import {
@@ -375,6 +376,34 @@ test("absent-path artifact cleanup and managed fresh publication serialize on th
 		expect(locks.slice(1)).toContain(locks[0]);
 	} finally {
 		spy.mockRestore();
+	}
+});
+
+test("an unpublished staged writer keeps its artifact tree during absent-path cleanup", async () => {
+	const { cwd } = await transcript();
+	const file = path.join(cwd, "new.jsonl");
+	const staged = await SessionManager.openStaged(file, new FileSessionStorage(), undefined, undefined, cwd);
+	const publish = ArtifactManager.prototype.commitAttemptStaging;
+	let checked = false;
+	using _publish = vi.spyOn(ArtifactManager.prototype, "commitAttemptStaging").mockImplementation(async function (
+		this: ArtifactManager,
+		...args: Parameters<typeof publish>
+	) {
+		const result = await publish.apply(this, args);
+		expect(await exists(file)).toBe(false);
+		await expect(deleteEmbeddedSession(file, { expectedSessionId: "retired" })).rejects.toThrow(
+			"Staged artifact ownership",
+		);
+		expect(await exists(path.join(cwd, "new", ".staging"))).toBe(true);
+		checked = true;
+		return result;
+	});
+	try {
+		await staged.commitStaged();
+		expect(checked).toBe(true);
+		expect(await exists(file)).toBe(true);
+	} finally {
+		await staged.close();
 	}
 });
 

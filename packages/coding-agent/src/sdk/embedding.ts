@@ -471,8 +471,8 @@ export function isEmbeddedWriteUncertain(
 
 /**
  * The embedding must first release its writer and remove the durable catalog reference. The
- * transcript is claimed under `owner`'s surface for the delete, so one another process holds is
- * refused (an `Error` whose `cause` is the `SessionHeldError`) and left as it was.
+ * deletion uses the configured ownership policy. Only enforce mode rejects a competing
+ * holder; observe and off modes are not exclusive.
  */
 export async function deleteEmbeddedSession(
 	file: string,

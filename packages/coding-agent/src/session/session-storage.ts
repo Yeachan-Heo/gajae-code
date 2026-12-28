@@ -51,6 +51,7 @@ import {
 	hasSiblingTaskArtifactOwnerTranscript,
 	taskArtifactOwnerLocatorFromTranscriptBytes,
 } from "./internal/task-artifact-owner-transcript";
+import { isStagedSessionPath, SESSION_STAGING_DIRNAME } from "./session-staging-paths";
 import { parseFirstJsonlLine } from "./session-transcript-header";
 import {
 	EMPTY_PAYLOAD_SHA256,
@@ -4111,7 +4112,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		// Serialize with managed publication of a fresh transcript at the same canonical path.
 		// The lock is held through every removal and the removals stay synchronous, so no opener
 		// can publish between the absence checks and the cleanup effects.
-		if (!fs.existsSync(path.dirname(sessionPath))) return;
+		if (!fs.lstatSync(path.dirname(sessionPath), { throwIfNoEntry: false })) return;
 		const lock = acquireTranscriptAppendLockSync(this, sessionPath);
 		if (!lock) throw new SessionDeleteVerificationError("artifacts", "Artifact cleanup lock is unavailable");
 		try {
@@ -4120,7 +4121,20 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			const stat = fs.lstatSync(artifactsDir, { bigint: true, throwIfNoEntry: false });
 			if (stat && !stat.isDirectory())
 				throw new SessionDeleteVerificationError("artifacts", "Artifact path exists but is not a directory");
+			// Staged sessions can publish artifacts before the final transcript. Their
+			// reserved directory is created before any attempt populates the sibling.
+			// Never authorize removal of a staged tree from absence alone.
+			if (stat && fs.lstatSync(path.join(artifactsDir, SESSION_STAGING_DIRNAME), { throwIfNoEntry: false }))
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Staged artifact ownership requires explicit cleanup",
+				);
 			const tree = stat ? snapshotDirectoryTree(artifactsDir) : undefined;
+			if (tree && fs.lstatSync(path.join(artifactsDir, SESSION_STAGING_DIRNAME), { throwIfNoEntry: false }))
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Staged artifact ownership requires explicit cleanup",
+				);
 			if (tree && (tree.rootDev !== String(stat?.dev) || tree.rootIno !== String(stat?.ino)))
 				throw new SessionDeleteVerificationError(
 					"artifacts",
@@ -4143,6 +4157,8 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		if (
 			!name.endsWith(".jsonl") ||
 			!sibling ||
+			isStagedSessionPath(sessionPath) ||
+			sibling.toLowerCase() === SESSION_STAGING_DIRNAME ||
 			sibling === "." ||
 			sibling === ".." ||
 			sessionPath !== path.resolve(sessionPath)

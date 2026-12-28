@@ -434,7 +434,7 @@ For a failed transcript write, `isTranscriptBusy(error)` identifies contention b
 
 After releasing the writer and durably removing the catalog reference, a trusted host can call `deleteEmbeddedSession(file, { expectedSessionId, owner, managed: true })` for a managed transcript. Omit `managed` for an operator-selected explicit directory. Supply the absolute `.jsonl` path and the ID recorded before release, not an ID read back from the path at deletion time. The ID identifies a session, not a particular historical version of its bytes.
 
-A missing managed transcript does not authorize sibling cleanup. A missing explicit transcript permits cleanup of its reserved artifact directory and spill names under the path lock. Do not reuse that namespace for unrelated data. A cleanup failure can follow transcript removal; inspect state before retrying. This helper does not replace managed verified deletion with independent identity evidence.
+A missing managed transcript does not authorize sibling cleanup. A missing explicit transcript permits cleanup of its reserved artifact directory and spill names under the path lock. Do not reuse that namespace for unrelated data. Reserved staging paths and staged artifact trees are not eligible for absence-based cleanup. Ownership enforcement rejects competing holders; observe mode records contention without blocking, and off mode does not claim the session. A cleanup failure can follow transcript removal; inspect state before retrying. This helper does not replace managed verified deletion with independent identity evidence.
 
 ## Embedded session factory
 
