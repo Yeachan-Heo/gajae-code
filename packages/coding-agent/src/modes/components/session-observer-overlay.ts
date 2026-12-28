@@ -395,7 +395,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			const detail = new HostedFocus(this.#service, child, output => {
 				if (output && !this.followingTail) this.#newOutput = true;
 				this.refresh();
-				if (view && !restored && this.#detail?.messages.length) {
+				if (
+					view &&
+					!restored &&
+					this.#detail?.messages.length &&
+					(this.canRestoreView(view) || !this.#detail.hasContinuation)
+				) {
 					this.restoreView(view);
 					restored = true;
 				}
