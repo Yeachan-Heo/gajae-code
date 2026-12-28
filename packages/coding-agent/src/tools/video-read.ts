@@ -1,5 +1,5 @@
 import type { AgentMessage, AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
-import type { ToolResultProviderMetadata, UserMessage, VideoReferenceContent } from "@gajae-code/ai/core";
+import type { ToolResultProviderMetadata, VideoReferenceContent } from "@gajae-code/ai/core";
 import { getVideoMediaBudget } from "@gajae-code/ai/video-limits";
 import type { Component } from "@gajae-code/tui";
 import { Text } from "@gajae-code/tui";
@@ -8,8 +8,8 @@ import * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import type { Theme } from "../modes/theme/theme";
 import videoReadDescription from "../prompts/tools/video-read.md" with { type: "text" };
-import type { FileMentionMessage } from "../session/messages";
 import { renderStatusLine } from "../tui";
+import { attachedVideos } from "../utils/video";
 import { executeVideoRead, probeVideoReadMetadata, readCodexVideoFrames } from "../utils/video-read";
 import type { ToolSession } from ".";
 
@@ -81,30 +81,14 @@ function isValidVideoReference(reference: VideoReferenceContent): boolean {
 	);
 }
 
-function isUserVideoMessage(message: AgentMessage): message is AgentMessage & UserMessage {
-	return message.role === "user" && "videoReferences" in message && Array.isArray(message.videoReferences);
-}
-
-function isFileMentionVideoMessage(message: AgentMessage): message is AgentMessage & FileMentionMessage {
-	return message.role === "fileMention" && "files" in message && Array.isArray(message.files);
-}
-
 /**
  * Resolve an opaque `video_id` only from videos carried by this session's
  * messages. Model-supplied filesystem paths are never accepted.
  */
 function resolveVideoReference(messages: readonly AgentMessage[], videoId: string): VideoReferenceContent | undefined {
 	for (const message of messages) {
-		if (isUserVideoMessage(message)) {
-			for (const reference of message.videoReferences ?? []) {
-				if (isValidVideoReference(reference) && reference.videoId === videoId) return reference;
-			}
-		}
-		if (isFileMentionVideoMessage(message)) {
-			for (const file of message.files) {
-				const reference = file.video;
-				if (reference && isValidVideoReference(reference) && reference.videoId === videoId) return reference;
-			}
+		for (const reference of attachedVideos(message)) {
+			if (reference && isValidVideoReference(reference) && reference.videoId === videoId) return reference;
 		}
 	}
 	return undefined;
@@ -264,7 +248,7 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 			};
 		}
 
-		const { remainingInlineBytes, remainingAudioBytes } = getVideoMediaBudget(messages);
+		const { remainingInlineBytes, remainingAudioBytes } = getVideoMediaBudget(messages, "video-read", "native");
 		const output = await executeVideoRead(
 			reference,
 			{
@@ -318,7 +302,7 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 		if (wantsAudio && this.session.canReadAudio?.() !== true) {
 			return diagnosticResult("read", CODEX_AUDIO_DIAGNOSTIC, true);
 		}
-		const { remainingInlineBytes, remainingAudioBytes } = getVideoMediaBudget(messages);
+		const { remainingInlineBytes, remainingAudioBytes } = getVideoMediaBudget(messages, "video-read", "codex");
 		const output = await readCodexVideoFrames(
 			reference,
 			{

@@ -3195,6 +3195,7 @@ export class ModelRegistry {
 							const drain = this.#pendingCommitDispatchDrain();
 							if (drain) await drain;
 							if (this.#disposed) return;
+							this.#catalogRefreshGeneration++;
 							this.#reloadStaticModels();
 							this.#modelBindingsApplier.apply();
 							this.#notifyCatalogChanged();
@@ -4357,6 +4358,11 @@ export class ModelRegistry {
 	/** @internal The latest commit reload failed or left a models.yml error that no later reload cleared. */
 	hasFailedSavedModelCommit(): boolean {
 		return this.#savedModelCommit?.failed === true;
+	}
+
+	/** @internal Join only startup discovery for this credential scope, not unrelated catalog work. */
+	pendingStartupDiscovery(credentialSessionId?: string): Promise<void> | undefined {
+		return this.#backgroundRefreshes.get(`online-if-uncached\u0000${credentialSessionId ?? ""}`);
 	}
 
 	/**
