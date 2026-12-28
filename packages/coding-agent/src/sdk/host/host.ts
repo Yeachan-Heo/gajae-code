@@ -189,21 +189,23 @@ export const NOTIFICATION_ROUTER_CAPABILITY = "notification_router_v1";
 export const CLIENT_PING_PONG_CAPABILITY = "client_ping_pong";
 /**
  * Explicit notification-adapter markers that classify a connection on their
- * own: the current router role and the notification-specific positioned-effects
- * capability. Shared feature capabilities (tool activity, ping/pong, ask
- * controls, ephemeral turns, turn streaming) are negotiated by ordinary SDK
- * clients too and must never classify such a client as a notification adapter
- * on their own.
+ * own: the current router role, the notification-specific positioned-effects
+ * capability, and a provider-attested legacy adapter (which sends
+ * `provider_human_reply_attestation` before any v3 request). Shared feature
+ * capabilities negotiable by ordinary SDK clients (tool activity, ping/pong,
+ * ask controls, ephemeral turns, turn streaming) never classify a client as a
+ * notification adapter on their own.
  */
 export const NOTIFICATION_ADAPTER_CAPABILITIES: readonly string[] = [
 	NOTIFICATION_ROUTER_CAPABILITY,
 	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
 ];
 /**
- * Narrow legacy-adapter signature for pre-router daemons: notification daemons
- * from before the explicit router role negotiate the non-demanding observer
- * marker together with turn streaming. The observer capability alone marks a
- * general SDK observer, so an observer-only client must stay an ordinary client.
+ * Shared observer and turn-stream pair negotiated by both legacy notification
+ * daemons and legacy hosted-subsession routers. It is ambiguous by itself: a
+ * base-version parent router connecting to a new opted-out child must remain
+ * admitted, while a legacy notification adapter is recognized separately by
+ * its provider attestation or its explicit notification marker.
  */
 export const LEGACY_NOTIFICATION_ADAPTER_CAPABILITIES: readonly string[] = [
 	SESSION_HOST_OBSERVER_CAPABILITY,
@@ -212,15 +214,23 @@ export const LEGACY_NOTIFICATION_ADAPTER_CAPABILITIES: readonly string[] = [
 /**
  * Explicit role for the internal parent-side subsession router. It shares the
  * non-demanding observer and turn-stream capabilities with legacy notification
- * daemons, so it must be excluded from the legacy signature to keep hosted
- * child control/query RPCs admitted on an opted-out host.
+ * daemons, so it must be excluded from the ambiguous legacy signature to keep
+ * hosted child control/query RPCs admitted on an opted-out host.
  */
 export const SUBSESSION_ROUTER_CAPABILITY = "subsession_router_v1";
 
 /** True when negotiated capabilities identify a notification-adapter connection. */
 export function isNotificationAdapterCapabilities(capabilities: ReadonlySet<string> | undefined): boolean {
 	if (capabilities === undefined) return false;
-	if (NOTIFICATION_ADAPTER_CAPABILITIES.some(capability => capabilities.has(capability))) return true;
+	return NOTIFICATION_ADAPTER_CAPABILITIES.some(capability => capabilities.has(capability));
+}
+
+/** True when capabilities match the shared legacy pair and nothing explicitly resolves the role. */
+export function isAmbiguousLegacyNotificationAdapterCapabilities(
+	capabilities: ReadonlySet<string> | undefined,
+): boolean {
+	if (capabilities === undefined) return false;
+	if (NOTIFICATION_ADAPTER_CAPABILITIES.some(capability => capabilities.has(capability))) return false;
 	if (capabilities.has(SUBSESSION_ROUTER_CAPABILITY)) return false;
 	return LEGACY_NOTIFICATION_ADAPTER_CAPABILITIES.every(capability => capabilities.has(capability));
 }

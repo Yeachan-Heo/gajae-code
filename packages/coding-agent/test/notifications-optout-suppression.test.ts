@@ -23,6 +23,7 @@ import {
 } from "../src/sdk/host/host";
 import { createSdkSessionRuntimeExtension } from "../src/sdk/host/session-runtime";
 import { createSdkWebSocketTransport } from "../src/sdk/host/websocket-transport";
+import { PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE } from "../src/sdk/provider-human-reply-proof";
 import { SessionRouter, type SessionRouterClient } from "../src/sdk/router";
 import {
 	attachLifecycleStartupCapability,
@@ -40,6 +41,22 @@ const waitFor = (pred: () => boolean, ms = 4_000, label = "condition"): Promise<
 
 const tempDirs: string[] = [];
 const openSockets: WebSocket[] = [];
+
+async function sendProviderAttestation(ws: WebSocket, frames: Array<Record<string, unknown>>): Promise<void> {
+	await waitFor(
+		() => frames.some(frame => frame.type === "hello" && typeof frame.connectionId === "string"),
+		4_000,
+		"server hello for provider attestation",
+	);
+	const hello = frames.find(frame => frame.type === "hello" && typeof frame.connectionId === "string");
+	ws.send(
+		JSON.stringify({
+			type: PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE,
+			connectionId: hello?.connectionId,
+			proof: "legacy-notification-adapter-test",
+		}),
+	);
+}
 
 afterEach(() => {
 	for (const ws of openSockets.splice(0)) ws.close();
@@ -515,7 +532,8 @@ describe("notification opt-out suppression (#8383)", () => {
 					);
 
 					// Legacy pre-router daemon: no router marker, but it advertises the
-					// narrow observer+turn-stream signature base-version daemons negotiate.
+					// narrow observer+turn-stream signature base-version daemons negotiate
+					// and proves its provider role with an attestation before any v3 frame.
 					const legacyRouter = await openSocket();
 					legacyRouter.ws.send(
 						JSON.stringify({
@@ -524,6 +542,7 @@ describe("notification opt-out suppression (#8383)", () => {
 							capabilities: [SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY],
 						}),
 					);
+					await sendProviderAttestation(legacyRouter.ws, legacyRouter.frames);
 					legacyRouter.ws.send(
 						JSON.stringify({
 							type: "event_replay",
@@ -649,6 +668,7 @@ describe("notification opt-out suppression (#8383)", () => {
 							capabilities: [SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY],
 						}),
 					);
+					await sendProviderAttestation(reattachedLegacyRouter.ws, reattachedLegacyRouter.frames);
 					reattachedLegacyRouter.ws.send(
 						JSON.stringify({
 							type: "event_replay",
@@ -1076,10 +1096,11 @@ describe("notification opt-out suppression (#8383)", () => {
 				let legacyAttached = false;
 				// Base-version notification adapters read the additive v4 registration
 				// with no opt-out filter and connect with the observer/turn-stream
-				// legacy signature (no NOTIFICATION_ROUTER_CAPABILITY).
+				// legacy signature plus provider attestation (no explicit router role).
 				const legacyRouter = new SessionRouter({
 					agentDir,
 					observer: true,
+					providerHumanReplyCredential: "legacy-notification-adapter-test",
 					deps: {
 						onAttachmentReady: () => {
 							legacyAttached = true;
@@ -1651,11 +1672,13 @@ describe("notification opt-out suppression (#8383)", () => {
 				const legacyDelivered: Array<Record<string, unknown>> = [];
 				let legacyAttached = false;
 				// Base-version notification routers have no opt-out filter and do not
-				// advertise NOTIFICATION_ROUTER_CAPABILITY; they attach by the legacy
-				// observer+turn-stream signature.
+				// advertise NOTIFICATION_ROUTER_CAPABILITY; they share the legacy
+				// observer+turn-stream signature and prove provider provenance by
+				// sending provider_human_reply_attestation before any v3 request.
 				const legacyRouter = new SessionRouter({
 					agentDir,
 					observer: true,
+					providerHumanReplyCredential: "legacy-notification-adapter-test",
 					deps: {
 						onAttachmentReady: () => {
 							legacyAttached = true;
@@ -1898,7 +1921,7 @@ describe("notification opt-out suppression (#8383)", () => {
 					await waitFor(() => fs.existsSync(endpointPath), 8_000, "sdk-only endpoint file");
 					const { url, token } = readTestSdkEndpoint(endpointPath);
 
-					const connect = async (capabilities: string[]) => {
+					const connect = async (capabilities: string[], providerAttestation = false) => {
 						const frames: Array<Record<string, unknown>> = [];
 						const ws = new WebSocket(`${url}/?token=${encodeURIComponent(token)}`);
 						openSockets.push(ws);
@@ -1908,10 +1931,11 @@ describe("notification opt-out suppression (#8383)", () => {
 							ws.addEventListener("error", () => reject(new Error("ws error")));
 						});
 						ws.send(JSON.stringify({ type: "hello", protocolVersion: 3, capabilities }));
+						if (providerAttestation) await sendProviderAttestation(ws, frames);
 						return { ws, frames };
 					};
 
-					const legacy = await connect([SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY]);
+					const legacy = await connect([SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY], true);
 					legacy.ws.send(
 						JSON.stringify({
 							type: "control_request",
@@ -1945,6 +1969,46 @@ describe("notification opt-out suppression (#8383)", () => {
 					expect(control?.error?.code).toBe("operation_prohibited");
 					expect(query?.ok).toBe(false);
 					expect(query?.error?.code).toBe("operation_prohibited");
+
+					// A base-version hosted-subsession router shares the observer+turn-stream
+					// pair without the new subsession marker or provider attestation. Its
+					// replay and control/query calls must stay admitted on an opted-out host.
+					const legacySubsession = await connect([SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY]);
+					legacySubsession.ws.send(
+						JSON.stringify({
+							type: "event_replay",
+							id: "legacy-subsession-replay",
+							fromSeq: 0,
+						}),
+					);
+					legacySubsession.ws.send(
+						JSON.stringify({
+							type: "query_request",
+							id: "legacy-subsession-query",
+							query: "session.status",
+							input: {},
+						}),
+					);
+					await waitFor(
+						() =>
+							legacySubsession.frames.some(
+								frame => frame.type === "event_replay_result" && frame.id === "legacy-subsession-replay",
+							) &&
+							legacySubsession.frames.some(
+								frame => frame.type === "query_response" && frame.id === "legacy-subsession-query",
+							),
+						4_000,
+						"legacy hosted-subsession router responses",
+					);
+					const legacySubsessionReplay = legacySubsession.frames.find(
+						frame => frame.type === "event_replay_result" && frame.id === "legacy-subsession-replay",
+					) as { ok?: boolean; events?: unknown[] } | undefined;
+					expect(legacySubsessionReplay?.ok).toBe(true);
+					expect((legacySubsessionReplay?.events ?? []).length).toBeGreaterThan(0);
+					const legacySubsessionQuery = legacySubsession.frames.find(
+						frame => frame.type === "query_response" && frame.id === "legacy-subsession-query",
+					) as { error?: { code?: string } } | undefined;
+					expect(legacySubsessionQuery?.error?.code).not.toBe("operation_prohibited");
 
 					const ordinary = await connect([]);
 					ordinary.ws.send(

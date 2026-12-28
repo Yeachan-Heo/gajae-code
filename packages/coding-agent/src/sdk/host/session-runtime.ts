@@ -140,10 +140,12 @@ import {
 	hasBrokerRuntimeAbortCapability,
 } from "./control/runtime-gate";
 import { ExternalPermissionRuntime } from "./external-permissions";
+import { PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE } from "../provider-human-reply-proof";
 import {
 	canDeliverSdkEvent,
 	EXECUTION_APPROVAL_RESPONDER_CAPABILITY,
 	GATE_RESPONDER_CAPABILITY,
+	isAmbiguousLegacyNotificationAdapterCapabilities,
 	isNotificationAdapterCapabilities,
 	SessionSdkHost,
 	type SessionSdkHostOptions,
@@ -594,6 +596,8 @@ export class SessionSdkSessionRuntime {
 	readonly transport: SessionSdkTransport;
 	readonly #connectionCapabilities = new Map<string, ReadonlySet<string>>();
 	readonly #connectionIds = new Set<string>();
+	readonly #providerAttestedConnections = new Set<string>();
+	readonly #legacyRoleResolvedConnections = new Set<string>();
 	readonly #btwControllers = new Map<string, Set<AbortController>>();
 	#btwStopping = false;
 	readonly #connectionCapabilitiesProvider: (connectionId: string) => ReadonlySet<string> | undefined;
@@ -646,6 +650,12 @@ export class SessionSdkSessionRuntime {
 			onFrame: handler =>
 				options.transport.onFrame((connectionId, frame) => {
 					this.#connectionIds.add(connectionId);
+					if (frame.type === PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE && frame.connectionId === connectionId) {
+						this.#providerAttestedConnections.add(connectionId);
+						this.#legacyRoleResolvedConnections.delete(connectionId);
+					} else if (frame.type !== "hello" && !this.#providerAttestedConnections.has(connectionId)) {
+						this.#legacyRoleResolvedConnections.add(connectionId);
+					}
 					if (
 						!options.connectionCapabilities &&
 						frame.type === "event_replay" &&
@@ -663,6 +673,8 @@ export class SessionSdkSessionRuntime {
 		this.#connectionDisposer = options.transport.onConnectionClose?.(connectionId => {
 			this.#connectionIds.delete(connectionId);
 			this.#connectionCapabilities.delete(connectionId);
+			this.#providerAttestedConnections.delete(connectionId);
+			this.#legacyRoleResolvedConnections.delete(connectionId);
 			for (const controller of this.#btwControllers.get(connectionId) ?? []) controller.abort();
 			options.onDisconnected?.(connectionId);
 			this.host.handleDisconnect(connectionId);
@@ -753,6 +765,23 @@ export class SessionSdkSessionRuntime {
 	/** Snapshot negotiated capabilities for one connection, if still live. */
 	connectionCapabilities(connectionId: string): ReadonlySet<string> | undefined {
 		return this.#connectionCapabilitiesProvider(connectionId);
+	}
+
+	/**
+	 * Resolve the opt-out delivery role. Explicit notification markers and
+	 * provider-attested legacy adapters are blocked; an unmarked legacy
+	 * observer+turn-stream connection stays conservatively blocked only until
+	 * its first non-hello frame identifies a subsession router or ordinary SDK
+	 * client.
+	 */
+	connectionHasNotificationAdapterRole(connectionId: string): boolean {
+		if (this.#providerAttestedConnections.has(connectionId)) return true;
+		const capabilities = this.#connectionCapabilitiesProvider(connectionId);
+		if (isNotificationAdapterCapabilities(capabilities)) return true;
+		return (
+			isAmbiguousLegacyNotificationAdapterCapabilities(capabilities) &&
+			!this.#legacyRoleResolvedConnections.has(connectionId)
+		);
 	}
 
 	/** Snapshot connections that negotiated every capability in the requirement set. */
@@ -5826,10 +5855,10 @@ function isNotificationsEnvOptedOut(env: NodeJS.ProcessEnv): boolean {
 
 /** True when this SDK-only host must withhold delivery from notification-adapter connections. */
 function isNotificationAdapterConnection(
-	runtime: Pick<SessionSdkSessionRuntime, "connectionCapabilities"> | undefined,
+	runtime: Pick<SessionSdkSessionRuntime, "connectionHasNotificationAdapterRole"> | undefined,
 	connectionId: string,
 ): boolean {
-	return isNotificationAdapterCapabilities(runtime?.connectionCapabilities(connectionId));
+	return runtime?.connectionHasNotificationAdapterRole(connectionId) ?? false;
 }
 
 /** Install a complete SDK host for a session when notifications are inactive. */

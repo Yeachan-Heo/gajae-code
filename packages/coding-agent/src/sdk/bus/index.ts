@@ -5782,6 +5782,7 @@ export function createNotificationsExtension(
 				: undefined;
 		};
 		const notificationAdapterConnection = (connectionId: string): boolean =>
+			sdkRuntime?.connectionHasNotificationAdapterRole(connectionId) ??
 			isNotificationAdapterCapabilities(liveHostCapabilities(connectionId));
 		const notificationRouterDeliveryBlocked = (connectionId: string): boolean =>
 			runtime?.notificationDeliveryRevoked === true && notificationAdapterConnection(connectionId);
@@ -6035,7 +6036,7 @@ export function createNotificationsExtension(
 				const capabilities = liveHostCapabilities(connectionId);
 				// Fail closed: only positively classified non-adapter connections may
 				// receive raw frames while notification delivery is revoked.
-				if (capabilities === undefined || isNotificationAdapterCapabilities(capabilities)) continue;
+				if (capabilities === undefined || notificationAdapterConnection(connectionId)) continue;
 				if (canDeliverSdkEvent(frameKind, capabilities)) recipients.push(connectionId);
 			}
 			return recipients;

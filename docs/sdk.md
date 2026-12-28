@@ -416,8 +416,13 @@ duplicate. `session_host_observer_v1` marks the connection as a non-demanding ob
 so it does not keep a detached host alive; it does not gate delivery. An opted-out host
 withholds replay and live frames from notification-adapter connections: current adapters
 negotiate the explicit `notification_router_v1` role (chat adapters also negotiate
-`positioned_notification_effects_v1`), while legacy pre-router adapters are recognized
-by the narrow `session_host_observer_v1` plus `turn_stream` pair. An observer-only SDK
+`positioned_notification_effects_v1`), while legacy pre-router notification adapters
+are recognized by their `provider_human_reply_attestation` role marker before any v3
+request. The shared `session_host_observer_v1` plus `turn_stream` pair is not
+notification-only: hosted-subsession routers negotiate it too (current ones also set
+`subsession_router_v1`), so a legacy subsession router remains admitted, and an
+unmarked pair is held conservatively only until its first non-hello frame resolves the
+role. An observer-only SDK
 client negotiating `session_host_observer_v1` alone remains an ordinary client and keeps
 ordinary replay and live delivery. ACP attaches with `turn_stream` alone and stays
 demanding; notification daemons send both. On the internal
