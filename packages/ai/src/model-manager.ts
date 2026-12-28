@@ -453,15 +453,14 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 					// evidence may be surfaced; foreign or unreadable rows fail closed
 					// rather than mixing discovery contexts.
 					const winner = readModelCache<TApi>(options.providerId, ttlMs, now, dbPath, options.discoveryUserAgent);
-					const winnerModelIds = winner === null ? null : new Set(winner.models.map(model => model.id));
-					const winnerDynamicIdsInModels =
-						winner !== null &&
-						(winner.dynamicModelIds === undefined ||
-							winner.dynamicModelIds.every(id => winnerModelIds?.has(id) === true));
+					const usable = normalizeModelList<TApi>(winner?.models ?? []);
+					const ids = new Set(usable.map(model => model.id));
 					const winnerMatchesCurrentContext =
 						winner !== null &&
 						cacheRowHasWithdrawalEvidence(winner) &&
-						winnerDynamicIdsInModels &&
+						usable.length === winner.models.length &&
+						usable.every(model => model.provider === options.providerId) &&
+						(winner.dynamicModelIds === undefined || winner.dynamicModelIds.every(id => ids.has(id))) &&
 						(options.cacheDynamicModelProvenance === undefined
 							? winner.dynamicModelProvenance === undefined
 							: cacheRowMatchesBoundDynamicProvenance(winner, options.cacheDynamicModelProvenance));
@@ -475,9 +474,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 							? winner
 							: null;
 					return {
-						models: applyFinalCodexGpt56ContextCap(
-							mergeDynamicModels(staticModels, normalizeModelList<TApi>(accepted?.models ?? [])),
-						),
+						models: applyFinalCodexGpt56ContextCap(mergeDynamicModels(staticModels, accepted ? usable : [])),
 						stale: true,
 						fetched: false,
 						cacheFresh: accepted?.fresh ?? false,

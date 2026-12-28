@@ -2194,6 +2194,8 @@ describe("online-if-uncached model refresh", () => {
 		"expired",
 		"invalid models",
 		"invalid ids",
+		"id only",
+		"foreign provider",
 	])("rejects a superseding %s subscription snapshot", async mode => {
 		const providerId = "github-copilot";
 		let clock = Date.now();
@@ -2219,11 +2221,16 @@ describe("online-if-uncached model refresh", () => {
 					if (mode === "expired") clock += CACHE_TTL_MS + 1;
 					else {
 						using db = new Database(cacheDbPath);
-						db.run(
-							mode === "invalid models"
-								? `UPDATE model_cache SET models='[null]'`
-								: `UPDATE model_cache SET dynamic_model_ids='{}'`,
-						);
+						if (mode === "invalid ids") db.run(`UPDATE model_cache SET dynamic_model_ids='{}'`);
+						else {
+							const row =
+								mode === "invalid models"
+									? null
+									: mode === "id only"
+										? { id: "subscription" }
+										: model("other", "subscription");
+							db.run("UPDATE model_cache SET models=?", [JSON.stringify([row])]);
+						}
 					}
 					return [model(providerId, "older")];
 				},
