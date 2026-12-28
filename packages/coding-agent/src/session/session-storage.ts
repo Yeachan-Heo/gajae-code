@@ -854,6 +854,7 @@ type NativeExactUnlink = (
 		nlink?: bigint;
 		size: bigint;
 		mtimeNs: bigint;
+		ctimeNs?: bigint;
 		parentDev?: bigint;
 		parentIno?: bigint;
 		/** Required for regular-file deletion; directories are identity-bound only. */
@@ -864,22 +865,7 @@ type NativeExactUnlink = (
 	},
 ) => NativeExactUnlinkResult;
 
-function nativeExactUnlink(
-	pathname: string,
-	identity: {
-		dev: bigint;
-		ino: bigint;
-		nlink?: bigint;
-		size: bigint;
-		mtimeNs: bigint;
-		/** Required for regular-file deletion; directories are identity-bound only. */
-		sha256?: string;
-		parentDev?: bigint;
-		parentIno?: bigint;
-		directory?: boolean;
-		quarantineName?: string;
-	},
-): NativeExactUnlinkResult {
+function nativeExactUnlink(pathname: string, identity: Parameters<NativeExactUnlink>[1]): NativeExactUnlinkResult {
 	return (nativeSessionStorage().exactUnlink as unknown as NativeExactUnlink)(pathname, identity);
 }
 
@@ -899,10 +885,12 @@ export type NativeDirectoryTreeSnapshot = {
 	rootIno: string;
 	entries: NativeDirectoryTreeEntry[];
 };
+type DerivedSpillIdentity = SessionStorageFileIdentity & { readonly ctimeNs: bigint };
+
 /** One exact derived spill file captured before transcript deletion. */
 export interface SessionDerivedFileAuthorization {
 	readonly path: string;
-	readonly identity: SessionStorageFileIdentity;
+	readonly identity: DerivedSpillIdentity;
 	/** Caller-planned no-replace quarantine destination bound before any mutation. */
 	readonly plannedQuarantinePath: string;
 }
@@ -1011,7 +999,7 @@ function isLiveNeighborTranscriptArtifactsDirectory(pathname: string): boolean {
 	return !neighbor.isSymbolicLink() && neighbor.isFile();
 }
 
-function captureRegularFileIdentity(pathname: string): SessionStorageFileIdentity | undefined {
+function captureRegularFileIdentity(pathname: string): DerivedSpillIdentity | undefined {
 	let pre: fs.BigIntStats;
 	try {
 		pre = fs.lstatSync(pathname, { bigint: true });
@@ -1042,7 +1030,8 @@ function captureRegularFileIdentity(pathname: string): SessionStorageFileIdentit
 			before.dev !== pre.dev ||
 			before.ino !== pre.ino ||
 			before.size !== pre.size ||
-			before.mtimeNs !== pre.mtimeNs
+			before.mtimeNs !== pre.mtimeNs ||
+			before.ctimeNs !== pre.ctimeNs
 		)
 			throw new SessionDeleteVerificationError("identity", "Derived artifact changed before identity capture");
 		const hash = createHash("sha256");
@@ -1070,6 +1059,7 @@ function captureRegularFileIdentity(pathname: string): SessionStorageFileIdentit
 			nlink: before.nlink,
 			size: Number(before.size),
 			mtimeNs: before.mtimeNs,
+			ctimeNs: before.ctimeNs,
 			sha256: hash.digest("hex"),
 		};
 	} finally {
@@ -1077,8 +1067,9 @@ function captureRegularFileIdentity(pathname: string): SessionStorageFileIdentit
 	}
 }
 
-function sameDerivedFileIdentity(left: SessionStorageFileIdentity, right: SessionStorageFileIdentity): boolean {
+function sameDerivedFileIdentity(left: DerivedSpillIdentity, right: DerivedSpillIdentity, detached = false): boolean {
 	return (
+		(detached || left.ctimeNs === right.ctimeNs) &&
 		left.dev === right.dev &&
 		left.ino === right.ino &&
 		left.nlink === right.nlink &&
@@ -1220,11 +1211,13 @@ function issueDerivedArtifactsAuthorization(
 type DerivedFileState = "payload" | "scrubbed" | "unknown_empty";
 
 function classifyDerivedFile(
-	observed: SessionStorageFileIdentity | undefined,
-	expected: SessionStorageFileIdentity,
+	observed: DerivedSpillIdentity | undefined,
+	expected: DerivedSpillIdentity,
+	detached = false,
 ): DerivedFileState | undefined {
 	if (!observed) return undefined;
-	if (sameDerivedFileIdentity(observed, expected)) return "payload";
+	// Quarantine renames can change ctime. Bind native unlink to the fresh observation instead.
+	if (sameDerivedFileIdentity(observed, expected, detached)) return "payload";
 	if (
 		observed.dev === expected.dev &&
 		observed.ino === expected.ino &&
@@ -1336,7 +1329,7 @@ const completedSpillOwners = new WeakMap<
 	{
 		owner: SessionDerivedArtifactsAuthorization;
 		parent: SessionDerivedArtifactsAuthorization["parentIdentity"];
-		identity: SessionStorageFileIdentity;
+		identity: DerivedSpillIdentity;
 		transcript: string;
 	}
 >();
@@ -3846,7 +3839,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			}
 			type RemovalPlan = {
 				path: string;
-				identity: SessionStorageFileIdentity;
+				identity: DerivedSpillIdentity;
 				quarantineName: string;
 			};
 			type SpillPlan = {
@@ -3948,8 +3941,8 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				const observed2 = captureRegularFileIdentity(recovery);
 				const observed3 = captureRegularFileIdentity(placeholderPath);
 				const state0 = classifyDerivedFile(observed0, spill.identity);
-				const state1 = classifyDerivedFile(observed1, spill.identity);
-				const state2 = classifyDerivedFile(observed2, spill.identity);
+				const state1 = classifyDerivedFile(observed1, spill.identity, true);
+				const state2 = classifyDerivedFile(observed2, spill.identity, true);
 				const state3 = classifyDerivedFile(observed3, spill.identity);
 				const labeledStates: Array<[string, DerivedFileState | undefined]> = [
 					["original", state0],
@@ -3966,7 +3959,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				}
 				if (state0 === "scrubbed" || state3 === "payload" || state3 === "scrubbed")
 					throw new SessionDeleteVerificationError("identity", "Derived artifact identity_mismatch");
-				const payloads: Array<{ index: 0 | 1 | 2; path: string; identity: SessionStorageFileIdentity }> = [];
+				const payloads: Array<{ index: 0 | 1 | 2; path: string; identity: DerivedSpillIdentity }> = [];
 				if (state0 === "payload" && observed0) payloads.push({ index: 0, path: spill.path, identity: observed0 });
 				if (state1 === "payload" && observed1) payloads.push({ index: 1, path: planned, identity: observed1 });
 				if (state2 === "payload" && observed2) payloads.push({ index: 2, path: recovery, identity: observed2 });
@@ -3985,7 +3978,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 						);
 					payloadRemoval = {
 						path: spill.path,
-						identity: spill.identity,
+						identity: payload.identity,
 						quarantineName: path.basename(planned),
 					};
 				} else if (payload?.index === 1) {
@@ -3996,7 +3989,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 						);
 					payloadRemoval = {
 						path: planned,
-						identity: spill.identity,
+						identity: payload.identity,
 						quarantineName: path.basename(recovery),
 					};
 				} else if (payload?.index === 2) {
@@ -4007,7 +4000,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 						);
 					payloadRemoval = {
 						path: recovery,
-						identity: spill.identity,
+						identity: payload.identity,
 						quarantineName: path.basename(planned),
 					};
 				}
@@ -4049,6 +4042,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 						nlink: payload.identity.nlink,
 						size: BigInt(payload.identity.size),
 						mtimeNs: payload.identity.mtimeNs,
+						ctimeNs: payload.identity.ctimeNs,
 						parentDev: authorization.parentIdentity.dev,
 						parentIno: authorization.parentIdentity.ino,
 						sha256: payload.identity.sha256,

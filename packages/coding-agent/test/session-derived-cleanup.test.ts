@@ -55,7 +55,7 @@ function sha256File(pathname: string): string {
 	return createHash("sha256").update(fs.readFileSync(pathname)).digest("hex");
 }
 
-function fileIdentity(pathname: string): SessionStorageFileIdentity {
+function fileIdentity(pathname: string): SessionStorageFileIdentity & { ctimeNs: bigint } {
 	const stat = fs.lstatSync(pathname, { bigint: true });
 	return {
 		dev: stat.dev,
@@ -63,6 +63,7 @@ function fileIdentity(pathname: string): SessionStorageFileIdentity {
 		nlink: stat.nlink,
 		size: Number(stat.size),
 		mtimeNs: stat.mtimeNs,
+		ctimeNs: stat.ctimeNs,
 		sha256: sha256File(pathname),
 	};
 }
@@ -145,6 +146,7 @@ async function authorize(
 		expect(spill.identity.nlink).toBe(observed.nlink);
 		expect(spill.identity.size).toBe(observed.size);
 		expect(spill.identity.mtimeNs).toBe(observed.mtimeNs);
+		expect(spill.identity.ctimeNs).toBe(observed.ctimeNs);
 		expect(spill.identity.sha256).toBe(observed.sha256);
 	}
 	return authorization;
@@ -194,6 +196,49 @@ describe("session derived artifact cleanup", () => {
 		expect(directorySnapshot(fixture.sessionsDir)).toEqual(stateBefore);
 	});
 
+	for (const stage of ["preflight", "native unlink"] as const) {
+		it.skipIf(stage === "native unlink" && process.platform === "win32")(
+			`preserves a reused spill inode when only ctime differs at ${stage}`,
+			async () => {
+				const fixture = makeFixture();
+				const spill = writeSpill(fixture, "idx", "same bytes\n");
+				const current = fileIdentity(spill);
+				// Model an earlier generation without depending on inode recycling or clock resolution.
+				const earlier = <T extends fs.Stats | fs.BigIntStats | undefined>(stat: T): T => {
+					if (stat?.dev === current.dev && stat.ino === current.ino)
+						Object.defineProperty(stat, "ctimeNs", { value: current.ctimeNs - 1n });
+					return stat;
+				};
+				const lstat = fs.lstatSync.bind(fs);
+				const fstat = fs.fstatSync.bind(fs);
+				const named = vi
+					.spyOn(fs, "lstatSync")
+					.mockImplementation(((pathname: fs.PathLike, options?: unknown) =>
+						earlier(lstat(pathname, options as never))) as typeof fs.lstatSync);
+				const opened = vi
+					.spyOn(fs, "fstatSync")
+					.mockImplementation(((fd: number, options?: unknown) =>
+						earlier(fstat(fd, options as never))) as typeof fs.fstatSync);
+				const authorization = await authorize(fixture, [spill]);
+				expect(authorization.spillFiles[0]?.identity).toEqual({ ...current, ctimeNs: current.ctimeNs - 1n });
+				removeTranscript(fixture);
+				if (stage === "preflight") {
+					named.mockRestore();
+					opened.mockRestore();
+				}
+				const result = await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization);
+				const error = expectPending(result);
+				expect(error.kind).toBe("identity");
+				expect(error.message).toBe(
+					stage === "preflight"
+						? "Derived artifact identity_mismatch"
+						: "Derived artifact deletion rejected: identity_mismatch",
+				);
+				expect(fs.readFileSync(spill, "utf8")).toBe("same bytes\n");
+			},
+		);
+	}
+
 	it("keeps spill files when a transcript reappears at the authorized pathname", async () => {
 		const fixture = makeFixture();
 		const spillPath = writeSpill(fixture, "idx", "authorized-index\n");
@@ -231,13 +276,16 @@ describe("session derived artifact cleanup", () => {
 		const retainedDir = path.join(fixture.root, "sessions-retained");
 		fs.renameSync(fixture.sessionsDir, retainedDir);
 		fs.mkdirSync(fixture.sessionsDir);
-		// Moving the file preserves every authorized file identity; only the parent inode changes.
+		// Moving the file preserves the inode and content but may update ctime.
 		fs.renameSync(path.join(retainedDir, path.basename(spillPath)), spillPath);
 
 		const parentStat = fs.lstatSync(fixture.sessionsDir, { bigint: true });
 		expect(parentStat.dev).toBe(authorization.parentIdentity.dev);
 		expect(parentStat.ino).not.toBe(authorization.parentIdentity.ino);
-		expect(fileIdentity(spillPath)).toEqual(authorized.identity);
+		expect(fileIdentity(spillPath)).toEqual({
+			...authorized.identity,
+			ctimeNs: fs.lstatSync(spillPath, { bigint: true }).ctimeNs,
+		});
 		const stateBefore = directorySnapshot(fixture.sessionsDir);
 
 		const error = expectPending(
@@ -455,12 +503,12 @@ describe("session derived artifact cleanup", () => {
 			const fixture = makeFixture();
 			const spillPath = writeSpill(fixture, "idx", "authorized-index\n");
 			const unrelatedSpill = writeSpill(fixture, "foreign", "foreign\n");
+			fs.chmodSync(spillPath, 0o444);
 			const authorization = await authorize(fixture, [spillPath]);
 			const authorized = authorization.spillFiles[0];
 			if (!authorized) throw new Error("Expected exactly one authorized spill file");
 			const plannedQuarantinePath = authorized.plannedQuarantinePath;
 			removeTranscript(fixture);
-			fs.chmodSync(spillPath, 0o444);
 
 			const pending = await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization);
 			if (pending.kind !== "pending") throw new Error("Expected post-detach scrub failure to remain pending");
@@ -513,12 +561,12 @@ describe("session derived artifact cleanup", () => {
 			const spillA = writeSpill(fixture, "idx", "index\n");
 			const spillB = writeSpill(fixture, "tail", "tail\n");
 			const unrelatedSpill = writeSpill(fixture, "foreign", "foreign\n");
+			fs.chmodSync(spillB, 0o444);
 			const authorization = await authorize(fixture, [spillA, spillB]);
 			const first = authorization.spillFiles.find(spill => spill.path === spillA);
 			const second = authorization.spillFiles.find(spill => spill.path === spillB);
 			if (!first || !second) throw new Error("Expected both authorized spill files");
 			removeTranscript(fixture);
-			fs.chmodSync(spillB, 0o444);
 
 			const pending = await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization);
 			if (pending.kind !== "pending") throw new Error("Expected second spill to remain pending");
