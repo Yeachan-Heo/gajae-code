@@ -23363,6 +23363,19 @@ export class SessionManager {
 
 	#appendEntryWithinPersistenceFence(entry: SessionEntry): void {
 		this.#assertRecoveryHydrationWritable();
+		// Repair rebuilds the resident index, usage totals and sidecars. Finish it before
+		// reserving or inserting this entry so only the incremental path accounts for it.
+		if (this.#sidecarRuntime?.pendingRepair && this.#needsFullRewriteOnNextPersist) {
+			if (this.#strictClosePending) throw new Error("Session manager is closing.");
+			if (this.#persistError) throw new SessionAppendPersistenceError("prior_failure", entry.id, this.#persistError);
+			const write = { handedOff: false };
+			try {
+				this.#rewriteFileSync(write);
+			} catch (error) {
+				const failure = this.#recordPersistError(error, write.handedOff);
+				throw new SessionAppendPersistenceError("prior_failure", entry.id, failure);
+			}
+		}
 		const stageEviction =
 			entry.type === "compaction" &&
 			this.destination.kind === "managed" &&

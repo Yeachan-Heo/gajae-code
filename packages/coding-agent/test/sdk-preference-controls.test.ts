@@ -2622,8 +2622,7 @@ describe("SDK preference controls", () => {
 		}
 	});
 
-	it("refuses a cold managed selection until strict close repairs a torn message", async () => {
-		if (process.platform === "win32") return;
+	async function tearColdManagedMessage() {
 		const f = await fixture(true, true, undefined, undefined, true);
 		await f.controls.writeModelDefaults({
 			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
@@ -2652,6 +2651,66 @@ describe("SDK preference controls", () => {
 		const torn = await Bun.file(file).text();
 		expect(torn.startsWith(before)).toBe(true);
 		expect(torn.length - before.length).toBe(8);
+		return { f, owner, file, content, torn };
+	}
+
+	it("repairs a cold managed message before accounting for the next assistant append", async () => {
+		if (process.platform === "win32") return;
+		const { f, owner, file } = await tearColdManagedMessage();
+		const firstId = owner.getLeafId();
+		const assistant = createAssistantMessage("after short write");
+		const result = await owner.appendMessageDurably({
+			...assistant,
+			usage: { ...assistant.usage, input: 5, output: 7, totalTokens: 12 },
+		});
+		if (result.kind !== "committed") throw new Error("Expected a committed assistant message");
+		expect(owner.hasUncertainTranscriptWrite()).toBe(false);
+		expect(owner.getUsageStatistics()).toMatchObject({ input: 5, output: 7 });
+		expect(owner.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		const marker = [...snapshotManagedSidecarFiles(f)].find(([name]) =>
+			name.endsWith(".session-memory.spill.commit"),
+		);
+		if (!marker) throw new Error("Expected a managed sidecar commit");
+		const commit = JSON.parse(Buffer.from(marker[1], "base64").toString("utf8"));
+		expect(commit.transcriptSize).toBe((await fs.stat(file)).size);
+		expect(commit.leafId).toBe(result.id);
+		expect(await owner.closeStrict()).toEqual({ kind: "closed" });
+		const reopened = await SessionManager.open(file, f.sessionDestination);
+		try {
+			const branch = reopened.getBranch();
+			expect(branch.filter(entry => entry.id === firstId)).toHaveLength(1);
+			expect(branch.at(-1)?.parentId).toBe(firstId);
+			expect(branch.filter(entry => entry.id === result.id)).toHaveLength(1);
+			expect(reopened.getUsageStatistics()).toMatchObject({ input: 5, output: 7 });
+		} finally {
+			await reopened.close();
+		}
+	});
+
+	it("does not admit a follow-up append when the preceding cold repair fails", async () => {
+		if (process.platform === "win32") return;
+		const { owner, file, content, torn } = await tearColdManagedMessage();
+		const leaf = owner.getLeafId();
+		using repair = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync")
+			.mockImplementationOnce(() => {
+				throw Object.assign(new Error("disk still full"), { code: "ENOSPC" });
+			});
+		const result = await owner.appendMessageDurably(createAssistantMessage("must not be admitted"));
+		expect(result.kind).toBe("not_committed");
+		expect(repair).toHaveBeenCalledTimes(1);
+		expect(owner.getLeafId()).toBe(leaf);
+		expect(owner.hasUncertainTranscriptWrite()).toBe(true);
+		expect(await Bun.file(file).text()).toBe(torn);
+		await owner.flush();
+		const repaired = await Bun.file(file).text();
+		expect(repaired).toContain(content);
+		expect(repaired).not.toContain("must not be admitted");
+	});
+
+	it("refuses a cold managed selection until strict close repairs a torn message", async () => {
+		if (process.platform === "win32") return;
+		const { f, owner, file, content, torn } = await tearColdManagedMessage();
 		await expect(
 			f.controls.selectModel({
 				provider: "fixture",
