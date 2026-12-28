@@ -2595,14 +2595,17 @@ describe("crash redaction apostrophe credential containers", () => {
 		}
 	});
 
-	it("does not reopen a closed container from an apostrophe in following text", () => {
+	it("keeps hiding an ambiguous quoted tail after a standalone container closer", () => {
 		const input = `api_key:\n{\nO'Brien\n}\nNote: FAKECANARY'}`;
-		// Base-compatible fpv:4 identity: the first `}` closes the container and the tail stays
-		// as it was, rather than pairing the earlier apostrophe with the later `'}`.
-		expect(redactCrashSecrets(input)).toBe("api_key:\n«redacted»\nNote: FAKECANARY'}");
-		expect(redactCrashSecretsPreservingLines(input)).toBe(
-			"api_key:\n«redacted»\n«redacted»\n«redacted»\nNote: FAKECANARY'}",
-		);
+		const closed = "api_key:\n{\nO'Brien\n}\nError: usefulDiagnostic";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("FAKECANARY");
+			expect(output).toContain("«redacted»");
+			const unambiguous = redact(closed);
+			expect(unambiguous).not.toContain("O'Brien");
+			expect(unambiguous).toContain("Error: usefulDiagnostic");
+		}
 	});
 
 	it("keeps masking a YAML block scalar after a closed bracket container with an apostrophe", () => {

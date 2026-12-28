@@ -439,8 +439,11 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		}
 		const fake = sanitized("api_key:\n{\nO'Brien\n}\nNote: FAKECANARY'}");
 		expect(fake).not.toContain("O'Brien");
-		expect(fake).toContain("Note: FAKECANARY'}");
+		expect(fake).not.toContain("FAKECANARY");
 		expect(fake).toContain("«redacted»");
+		const closed = sanitized("api_key:\n{\nO'Brien\n}\nError: usefulDiagnostic");
+		expect(closed).not.toContain("O'Brien");
+		expect(closed).toContain("Error: usefulDiagnostic");
 	});
 
 	it("keeps masking a YAML password scalar after a closed apostrophe container", () => {

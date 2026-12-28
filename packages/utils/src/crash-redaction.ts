@@ -3433,11 +3433,12 @@ function serializedQuotedElementEnd(
 
 /**
  * A word-internal apostrophe (`O'Brien`, `users'`) is normally data, but it may also open a
- * string that ends at the closing quote right before a bracket. Treat it as an opening quote only
- * when the container is still open when that closing quote is reached; a standalone bracket line
- * that closes the container first ends the value for good, so a later apostrophe in following text
- * cannot reopen it. A bracket sharing a line with prose stays ambiguous and masks through the
- * paired quote and final closer.
+ * string that ends at the closing quote right before a bracket, such as the `'}` in
+ * `Note: FAKECANARY'}`. Treat it as an opening quote when the next matching apostrophe is followed
+ * by the container's closing bracket, even across a standalone bracket line; a following
+ * diagnostic without that paired `'}` (for example `can't load usefulDiagnostic`) does not reopen
+ * the value. A bracket sharing a line with prose stays ambiguous and masks through the paired
+ * quote and final closer.
  */
 function ambiguousApostropheOpensQuote(
 	text: string,
@@ -3448,6 +3449,7 @@ function ambiguousApostropheOpensQuote(
 	lineBounds: { start: number; end: number },
 ): boolean {
 	const nestedClosers: string[] = [];
+	let outerClosedAtStandalone = false;
 	let cursor = index + 1;
 	let lineStart = lineBounds.start;
 	let lineEnd = Math.min(lineBounds.end, limit);
@@ -3491,7 +3493,7 @@ function ambiguousApostropheOpensQuote(
 			continue;
 		}
 		if (character === "'") {
-			if (nestedClosers.length > 0) return false;
+			if (!outerClosedAtStandalone && nestedClosers.length > 0) return false;
 			let after = cursor + 1;
 			while (after < limit && (text[after] === " " || text[after] === "\t")) after++;
 			return text[after] === closing;
@@ -3506,7 +3508,11 @@ function ambiguousApostropheOpensQuote(
 					const line = text.slice(lineStart, lineEnd).replace(/\r$/, "");
 					lineStandalone = /^[+-]?[ \t]*[\]}][ \t]*$/.test(line);
 				}
-				if (lineStandalone) return false;
+				if (lineStandalone) {
+					// Accept the standalone boundary only if no later matching apostrophe pairs
+					// with a container closer; that pairing marks an ambiguous credential tail.
+					outerClosedAtStandalone = true;
+				}
 			}
 		}
 		cursor++;
