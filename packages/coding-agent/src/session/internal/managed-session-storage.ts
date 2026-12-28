@@ -1941,6 +1941,24 @@ export class ManagedSessionDescendantStore {
 		return this.retainExistingSubtree(relativePath, child);
 	}
 
+	/** Resolve an optional descendant through the retained parent, never through a symlink. */
+	retainSubtreeIfPresent(relativePath: string): ManagedSessionDescendantStore | null {
+		this.#assertWritable();
+		this.#assertBound();
+		const canonicalPath = canonicalizeManagedPathWithinRoot(this.#baseDir, this.#resolve(relativePath));
+		const named = fs.lstatSync(canonicalPath, { bigint: true, throwIfNoEntry: false });
+		if (!named) {
+			this.#assertBound();
+			return null;
+		}
+		if (!named.isDirectory() || named.isSymbolicLink()) throw new Error("unsafe_artifacts");
+		return this.retainExistingSubtree(relativePath, {
+			canonicalPath,
+			dev: canonicalFileId(named.dev),
+			ino: canonicalFileId(named.ino),
+		});
+	}
+
 	/** Borrow the same recovery domain and pin an existing child without creating or repairing it. */
 	retainExistingSubtree(relativePath: string, child: ManagedDirectoryRoot): ManagedSessionDescendantStore {
 		this.#assertWritable();
@@ -3294,21 +3312,30 @@ export class ManagedSessionDescendantStore {
 		return path.relative(this.#authorityBaseDir, resolved).split(path.sep).join("/");
 	}
 
+	/** Immutable group records need both an atomic visibility point and the terminal leaf identity. */
+	publishImmutableArtifact(leaf: string, bytes: Uint8Array): ManagedFileIdentity {
+		if (!leaf || /[\\/]/.test(leaf)) throw new Error("unsafe_artifacts");
+		this.#beforeMutation();
+		this.#assertBound();
+		const published = this.#publishRetainedNoReplace(this.#relative(this.#resolve(leaf)), bytes, "immutable");
+		this.#assertBound();
+		return published;
+	}
+
 	#publishRetainedNoReplace(
 		relative: string,
 		bytes: Uint8Array,
-		mode?: "capture" | "artifact-id-control",
+		mode?: "capture" | "artifact-id-control" | "immutable",
 	): ManagedFileSnapshot["identity"] {
 		if (!this.#authority) throw new Error("Managed descendant authority is unavailable");
-		const capturePublished = mode === "capture";
+		const capturePublished = mode === "capture" || mode === "immutable";
+		const atomic = mode === "artifact-id-control" || mode === "immutable";
 		// Retained control has no durable receipt for recovering a second name
 		// if a publisher dies between linkat and unlinkat. Never create that pair.
-		const rename =
-			mode === "artifact-id-control"
-				? this.#authority.renameManagedFileAtomicNoReplace
-				: this.#authority.renameManagedFileNoReplace;
-		if (mode === "artifact-id-control" && typeof rename !== "function")
-			throw new Error("artifact_id_control_atomic_publish_unavailable");
+		const rename = atomic
+			? this.#authority.renameManagedFileAtomicNoReplace
+			: this.#authority.renameManagedFileNoReplace;
+		if (atomic && typeof rename !== "function") throw new Error("artifact_id_control_atomic_publish_unavailable");
 		const separator = relative.lastIndexOf("/");
 		const parent = separator < 0 ? "" : relative.slice(0, separator);
 		const temporaryName = `.gjc-publish-${process.pid}-${randomUUID()}`;
@@ -3365,7 +3392,7 @@ export class ManagedSessionDescendantStore {
 		} catch (error) {
 			// Even a known refusal must not send a control candidate through
 			// removeManaged: its quarantine can fall back to linkat on this mount.
-			if (mode === "artifact-id-control") throw error;
+			if (atomic) throw error;
 			// A committed or unknown native outcome is evidence, not authorization to
 			// probe or remove the destination. Only a validated pre-mutation result
 			// may clean this operation's still-named staging object.

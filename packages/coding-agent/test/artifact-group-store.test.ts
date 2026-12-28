@@ -1,0 +1,193 @@
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+	ArtifactGroupPublicationError,
+	publishArtifactGroup,
+	readCommittedArtifact,
+} from "../src/session/internal/artifact-group-store";
+import { createArtifactNamespace, openArtifactNamespace } from "../src/session/internal/artifact-namespace";
+import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
+
+const stores: ManagedSessionDescendantStore[] = [];
+const first = { tool: "bash", bytes: Buffer.from("left") };
+const second = { tool: "ssh", bytes: Buffer.from("right") };
+async function setup() {
+	const dir = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), "group-store-")));
+	const parent = new ManagedSessionDescendantStore(managedDirectoryRoot(dir), dir);
+	stores.push(parent);
+	const binding = await createArtifactNamespace(parent);
+	const shard = path.join(binding.payload.canonicalPath, "shards/00/00/00/00/00/00");
+	return { parent, binding, shard };
+}
+
+afterEach(async () => {
+	vi.restoreAllMocks();
+	for (const parent of stores.splice(0)) {
+		parent.close();
+		await fsp.rm(parent.dir, { recursive: true, force: true });
+	}
+});
+
+describe.skipIf(process.platform !== "linux")("offline committed artifact groups", () => {
+	it.serial("crosses shard boundaries with one visibility point and leaves mapped gaps unpopulated", async () => {
+		const { parent, binding } = await setup();
+		const namespace = openArtifactNamespace(parent, binding);
+		try {
+			expect(namespace.reserve(63)).toBe(0);
+		} finally {
+			namespace.close();
+		}
+		const store = ManagedSessionDescendantStore.prototype;
+		const publish = store.publishImmutableArtifact;
+		const events: string[] = [];
+		vi.spyOn(store, "publishImmutableArtifact").mockImplementation(function (
+			this: ManagedSessionDescendantStore,
+			leaf,
+			bytes,
+		) {
+			if (leaf === "63.commit") {
+				expect(readCommittedArtifact(parent, binding, 63)).toBeNull();
+				expect(readCommittedArtifact(parent, binding, 65)).toBeNull();
+			}
+			events.push(leaf);
+			return publish.call(this, leaf, bytes);
+		});
+		const result = publishArtifactGroup(parent, binding, [first, null, second]);
+		expect(result).toMatchObject({ start: 63, count: 3, generation: binding.generation });
+		expect(events).toEqual(["63.intent", "63.body", "65.body", "63.ref", "65.ref", "63.commit"]);
+		expect(readCommittedArtifact(parent, binding, 63)?.bytes).toEqual(first.bytes);
+		expect(readCommittedArtifact(parent, binding, 64)).toBeNull();
+		expect(readCommittedArtifact(parent, binding, 65)?.item).toMatchObject({ id: 65, tool: "ssh", untrusted: true });
+	});
+
+	it.serial("does not enumerate the payload root during exact lookup or a warm write", async () => {
+		const { parent, binding } = await setup();
+		publishArtifactGroup(parent, binding, [first]);
+		const open = vi.spyOn(fs, "opendirSync");
+		const list = vi.spyOn(fs, "readdirSync");
+		expect(readCommittedArtifact(parent, binding, 0)?.bytes).toEqual(first.bytes);
+		expect(readCommittedArtifact(parent, binding, 1000000000000)).toBeNull();
+		expect(open).not.toHaveBeenCalled();
+		expect(list).not.toHaveBeenCalled();
+		expect(publishArtifactGroup(parent, binding, [second]).start).toBe(1);
+		for (const [dir] of [...open.mock.calls, ...list.mock.calls]) {
+			expect([parent.dir, binding.root.canonicalPath, binding.payload.canonicalPath]).not.toContain(String(dir));
+		}
+	});
+
+	it("refuses the same body bytes on a replacement inode and rejects an aliased reference", async () => {
+		const { parent, binding, shard } = await setup();
+		publishArtifactGroup(parent, binding, [first, second]);
+		const body = path.join(shard, "0.body");
+		await fsp.rename(body, `${body}.prior`);
+		await fsp.copyFile(`${body}.prior`, body);
+		expect(() => readCommittedArtifact(parent, binding, 0)).toThrow("artifact_group_identity_changed");
+		await fsp.link(path.join(shard, "1.ref"), path.join(shard, "alias"));
+		expect(() => readCommittedArtifact(parent, binding, 1)).toThrow();
+	});
+
+	it("rejects a linked shard ancestor even when the selected bucket is absent", async () => {
+		const { parent, binding } = await setup();
+		const sibling = await fsp.mkdtemp(path.join(parent.dir, "peer-"));
+		await fsp.symlink(sibling, path.join(binding.payload.canonicalPath, "shards"));
+		expect(() => readCommittedArtifact(parent, binding, 8)).toThrow("symlink");
+		expect(() => publishArtifactGroup(parent, binding, [first])).toThrow("artifact_group_unpublished");
+		expect(await fsp.readdir(sibling)).toEqual([]);
+	});
+
+	it.serial("does not publish a partial group or rewind on a reference write error", async () => {
+		const { parent, binding, shard } = await setup();
+		const store = ManagedSessionDescendantStore.prototype;
+		const publish = store.publishImmutableArtifact;
+		vi.spyOn(store, "publishImmutableArtifact").mockImplementation(function (
+			this: ManagedSessionDescendantStore,
+			leaf,
+			bytes,
+		) {
+			if (leaf === "1.ref") throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+			return publish.call(this, leaf, bytes);
+		});
+		expect(() => publishArtifactGroup(parent, binding, [first, second])).toThrow("artifact_group_unpublished");
+		expect(await fsp.readdir(shard)).toEqual(expect.arrayContaining(["0.intent", "0.body", "1.body", "0.ref"]));
+		expect(await Bun.file(path.join(shard, "0.commit")).exists()).toBe(false);
+		expect(readCommittedArtifact(parent, binding, 0)).toBeNull();
+		expect(readCommittedArtifact(parent, binding, 1)).toBeNull();
+		expect(publishArtifactGroup(parent, binding, [first]).start).toBe(2);
+	});
+
+	it.serial("retains the journal and never rolls back after an uncertain final publication", async () => {
+		const { parent, binding, shard } = await setup();
+		const store = ManagedSessionDescendantStore.prototype;
+		const publish = store.publishImmutableArtifact;
+		vi.spyOn(store, "publishImmutableArtifact").mockImplementation(function (
+			this: ManagedSessionDescendantStore,
+			leaf,
+			bytes,
+		) {
+			const result = publish.call(this, leaf, bytes);
+			if (leaf === "0.commit") throw new Error("lost confirmation");
+			return result;
+		});
+		let failure: unknown;
+		try {
+			publishArtifactGroup(parent, binding, [first, second]);
+		} catch (error) {
+			failure = error;
+		}
+		expect(failure).toBeInstanceOf(ArtifactGroupPublicationError);
+		expect(failure).toMatchObject({ visibility: "unknown", transaction: { start: 0, count: 2 } });
+		expect(await Bun.file(path.join(shard, "0.intent")).exists()).toBe(true);
+		expect(readCommittedArtifact(parent, binding, 1)?.bytes).toEqual(second.bytes);
+		expect(publishArtifactGroup(parent, binding, [first]).start).toBe(2);
+	});
+
+	for (const leaf of ["0.intent", "0.body", "1.body", "0.ref", "1.ref", "0.commit"]) {
+		it(`recovers visibility and monotonic allocation after SIGKILL following ${leaf}`, async () => {
+			const { parent, binding, shard } = await setup();
+			const child = Bun.spawnSync(
+				[
+					process.execPath,
+					"--no-env-file",
+					"-e",
+					`
+				import {publishArtifactGroup} from "./artifact-group-store";
+				import {ManagedSessionDescendantStore,managedDirectoryRoot} from "./managed-session-storage";
+				const dir = process.env.OWNER;
+				const owner = new ManagedSessionDescendantStore(managedDirectoryRoot(dir),dir);
+				const binding = JSON.parse(process.env.BINDING,(key,value)=>key==="dev"||key==="ino"?BigInt(value):value);
+				const proto = ManagedSessionDescendantStore.prototype;
+				const publish = proto.publishImmutableArtifact;
+				proto.publishImmutableArtifact = function(name, bytes) {
+					const receipt = publish.call(this, name, bytes);
+					if (name === process.env.STOP_AT) process.kill(process.pid, "SIGKILL");
+					return receipt;
+				};
+				publishArtifactGroup(owner, binding, [{tool:"bash",bytes:Buffer.from("left")},{tool:"ssh",bytes:Buffer.from("right")}]);
+			`,
+				],
+				{
+					cwd: path.join(import.meta.dir, "../src/session/internal"),
+					env: {
+						...process.env,
+						OWNER: parent.dir,
+						STOP_AT: leaf,
+						BINDING: JSON.stringify(binding, (_, value) => (typeof value === "bigint" ? String(value) : value)),
+					},
+					timeout: 8000,
+				},
+			);
+			if (child.signalCode !== "SIGKILL")
+				throw new Error(`unexpected child exit ${child.exitCode}: ${child.stderr.toString()}`);
+			expect(await Bun.file(path.join(shard, leaf)).exists()).toBe(true);
+			for (const [id, body] of [first, second].entries()) {
+				const found = readCommittedArtifact(parent, binding, id);
+				if (leaf === "0.commit") expect(found?.bytes).toEqual(body.bytes);
+				else expect(found).toBeNull();
+			}
+			expect(publishArtifactGroup(parent, binding, [first]).start).toBe(2);
+		}, 15000);
+	}
+});
