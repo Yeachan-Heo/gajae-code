@@ -51,7 +51,6 @@ export function openVerifiedArtifact(root: ManagedDirectoryRoot, filename: strin
 	assertManagedDirectoryRoot(root);
 	if (expected.nlink !== 1n || !Number.isSafeInteger(expected.size) || expected.size < 0)
 		throw new Error("source_changed");
-	if (expected.size > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("artifact_capacity_exceeded");
 	let closed = false;
 	function chunk(start: number, length: number): Uint8Array {
 		assertManagedDirectoryRoot(root);
@@ -74,6 +73,7 @@ export function openVerifiedArtifact(root: ManagedDirectoryRoot, filename: strin
 				start + length > expected.size
 			)
 				throw new Error("range_not_present");
+			if (length > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("artifact_capacity_exceeded");
 			if (length <= SESSION_RANGE_READ_MAX_BYTES) return chunk(start, length);
 			const result = Buffer.allocUnsafe(length);
 			for (let offset = 0; offset < length; offset += SESSION_RANGE_READ_MAX_BYTES) {

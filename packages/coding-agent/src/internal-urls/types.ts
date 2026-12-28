@@ -65,6 +65,8 @@ export interface ResolveContext {
 	settings?: unknown;
 	/** Artifacts directory of the calling session. */
 	getArtifactsDir?: () => string | null;
+	/** Pass the explicit read's final identity check through the router's async return boundary. */
+	bindArtifactDelivery?: (validate: () => void) => void;
 	/** Additional artifacts directories explicitly authorized for this caller (for parent/child agent trees). */
 	getAuthorizedArtifactsDirs?: () => readonly string[];
 	/**

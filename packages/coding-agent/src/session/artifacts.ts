@@ -1248,7 +1248,8 @@ export class ArtifactManager {
 			const root = fsSync.lstatSync(this.#dir, { bigint: true, throwIfNoEntry: false });
 			if (!root && !this.#dirCreated) return null;
 			if (!root?.isDirectory()) throw new Error("unsafe_staged_artifact");
-			const bound = managedDirectoryRoot(this.#dir);
+			this.#assertPathRoot();
+			const bound = this.#issuedPathRoot ?? managedDirectoryRoot(this.#dir);
 			if (bound.dev !== canonicalFileId(root.dev) || bound.ino !== canonicalFileId(root.ino))
 				throw new Error("unsafe_staged_artifact");
 			store = new ManagedSessionDescendantStore(
@@ -1275,7 +1276,7 @@ export class ArtifactManager {
 
 	/** Bind size and subsequent byte reads to one verified leaf, never to a reopened pathname. */
 	async captureManagedRead(id: string) {
-		if (!this.#store) throw new Error("Managed artifact read requires retained authority");
+		if (!this.#store && !this.#issuedPathRoot) throw new Error("Managed artifact read requires retained authority");
 		return this.#captureRead(id);
 	}
 

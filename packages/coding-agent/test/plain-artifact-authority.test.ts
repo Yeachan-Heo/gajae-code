@@ -84,6 +84,17 @@ afterEach(() => {
 });
 
 describe("plain artifact read identity", () => {
+	it("reads a short range and stream from a large sparse artifact", async () => {
+		const root = createPlainRoot();
+		const file = writePlainArtifact(root, "1", "note.log", "hello");
+		fs.truncateSync(file, 129 * 1024 * 1024);
+		const manager = new ArtifactManager(root);
+		expect(await manager.exists("1")).toBe(true);
+		expect(await manager.readRange("1", { start: 1, endExclusive: 2 })).toBe("e");
+		const stream = await manager.openReadStream("1", { start: 2, endExclusive: 5 });
+		expect(await new Response(stream).text()).toBe("llo");
+	});
+
 	it.skipIf(process.platform === "win32")("rejects plain artifact symlink and hard-link leaves", async () => {
 		const root = createPlainRoot();
 		const outside = path.join(tempDir, "outside-secret");
@@ -197,6 +208,81 @@ describe("plain artifact read identity", () => {
 });
 
 describe("ReadTool plain artifact URL authority", () => {
+	it("rejects a replacement directory installed during the first router yield", async () => {
+		const owner = SessionManager.create(tempDir, SessionManager.explicitDestination(tempDir));
+		try {
+			const root = ensurePlainRoot(owner.getArtifactManager()!.dir);
+			writePlainArtifact(root, "0", "note.log", "first");
+			const router = InternalUrlRouter.instance();
+			const resolve = router.resolve.bind(router);
+			spyOn(router, "resolve").mockImplementationOnce((...args) => {
+				const pending = resolve(...args);
+				fs.renameSync(root, `${root}.previous`);
+				writePlainArtifact(ensurePlainRoot(root), "0", "note.log", "other");
+				return pending;
+			});
+			await expect(readInternalUrl(toolSessionFor(owner, tempDir), "artifact://0")).rejects.toThrow(
+				"Managed root authority changed",
+			);
+		} finally {
+			await owner.close();
+		}
+	});
+
+	for (const mode of ["snapshot", "plain"] as const) {
+		it(`discards ${mode} bytes if the file changes after router resolution`, async () => {
+			const file = path.join(tempDir, "delivery.jsonl");
+			await Bun.write(
+				file,
+				`${JSON.stringify({ type: "session", version: 5, id: "delivery", timestamp: new Date().toISOString(), cwd: tempDir })}\n`,
+			);
+			const owner =
+				mode === "snapshot"
+					? await SessionManager.openReadOnlySnapshot(file)
+					: SessionManager.create(tempDir, SessionManager.explicitDestination(tempDir));
+			try {
+				const root = ensurePlainRoot(owner.getSnapshotArtifactsDir() ?? owner.getArtifactManager()!.dir);
+				const leaf = writePlainArtifact(root, "0", "note.log", "old");
+				const router = InternalUrlRouter.instance();
+				const resolve = router.resolve.bind(router);
+				spyOn(router, "resolve").mockImplementationOnce(async (...args) => {
+					const result = await resolve(...args);
+					fs.renameSync(leaf, `${leaf}.prior`);
+					await Bun.write(leaf, "new");
+					return result;
+				});
+				await expect(readInternalUrl(toolSessionFor(owner, tempDir), "artifact://0")).rejects.toThrow(
+					"source_changed",
+				);
+			} finally {
+				await owner.close();
+			}
+		});
+	}
+
+	it("uses issued attempt authority instead of reading an identically named successor", async () => {
+		const manager = new ArtifactManager(createPlainRoot());
+		const attempt = await manager.createAttemptStaging("read-identity");
+		const id = await attempt.save("issued", "note");
+		const owner = SessionManager.create(tempDir, SessionManager.explicitDestination(tempDir));
+		try {
+			const session: ToolSession = {
+				...toolSessionFor(owner, tempDir),
+				getArtifactsDir: () => attempt.dir,
+				getArtifactManager: () => attempt,
+				getAuthorizedArtifactsDirs: () => [attempt.dir],
+				isArtifactManagerAuthorized: candidate => candidate === attempt,
+			};
+			expect(textOf(await readInternalUrl(session, `artifact://${id}`))).toContain("issued");
+			fs.renameSync(attempt.dir, `${attempt.dir}.original`);
+			fs.mkdirSync(attempt.dir, { mode: 0o700 });
+			await Bun.write(path.join(attempt.dir, `${id}.note.log`), "other");
+			await expect(readInternalUrl(session, `artifact://${id}`)).rejects.toThrow("artifact_staging_root_changed");
+		} finally {
+			await owner.close();
+		}
+	});
+
 	it("frames plain SSH URL ranges as untrusted without wrapping ordinary ranges", async () => {
 		const owner = SessionManager.create(tempDir, SessionManager.explicitDestination(tempDir));
 		try {

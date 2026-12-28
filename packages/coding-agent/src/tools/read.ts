@@ -3757,13 +3757,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		let managedArtifactReader: ResolveContext["managedArtifactReader"];
 		let snapshotRoot: string | null = null;
 		let assertPlainManager: (() => void) | undefined;
+		let validateDelivery: (() => void) | undefined;
 		if (scheme === "artifact" && this.session.getArtifactManager) {
 			const manager = this.session.getArtifactManager();
 			if (!manager) {
 				snapshotRoot = this.session.getSnapshotArtifactsDir?.() ?? null;
 				if (!snapshotRoot || this.session.getArtifactsDir?.() !== snapshotRoot)
 					throw new ToolError("Session artifact read is not authorized");
-			} else if (manager.getManagedStore()) {
+			} else if (manager.getManagedStore() || manager.getAttemptId() !== undefined) {
 				managedArtifactReader = {
 					root: manager.dir,
 					capture: manager.captureManagedRead.bind(manager),
@@ -3791,6 +3792,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			getArtifactsDir: () => snapshotRoot ?? this.session.getArtifactsDir?.() ?? null,
 			getAuthorizedArtifactsDirs: () => (snapshotRoot ? [] : (this.session.getAuthorizedArtifactsDirs?.() ?? [])),
 			...(managedArtifactReader && { managedArtifactReader }),
+			...(scheme === "artifact" &&
+				!managedArtifactReader && {
+					bindArtifactDelivery: (check: () => void) => {
+						validateDelivery = check;
+					},
+				}),
 			settings: this.session.settings,
 			signal,
 			mcpManager: this.session.getMcpManager?.(),
@@ -3816,6 +3823,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			)
 				throw new ToolError("Session artifact read is not authorized");
 		}
+		validateDelivery?.();
 		const details: ReadToolDetails = { resolvedPath: resource.sourcePath, contentType: resource.contentType };
 		// issue:// and pr:// are remote third-party text. SSH artifacts are marked
 		// by their protocol handler and wrapped after selection/truncation below.

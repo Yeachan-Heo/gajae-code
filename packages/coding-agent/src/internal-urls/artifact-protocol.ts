@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { findArtifactFilename } from "../session/artifact-filename";
 import { bindArtifactRoot, type ExplicitArtifactRead, openVerifiedArtifact } from "../session/internal/artifact-reader";
-import { assertManagedDirectoryRoot, type ManagedDirectoryRoot } from "../session/internal/managed-session-storage";
+import { assertManagedDirectoryRoot } from "../session/internal/managed-session-storage";
 import { authorizedArtifactsDirsFromContext } from "./registry-helpers";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext } from "./types";
 
@@ -21,7 +21,10 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 		if (dirs.length === 0) throw new Error("No session - artifacts unavailable");
 		const managed = context?.managedArtifactReader;
 		const root = managed && path.resolve(managed.root);
-		const bindings: ManagedDirectoryRoot[] = [];
+		const bindings = dirs
+			.filter(dir => dir !== root)
+			.map(bindArtifactRoot)
+			.filter(binding => binding !== null);
 		const assertAuthority = () => {
 			const current = authorizedArtifactsDirsFromContext(context);
 			if (
@@ -34,15 +37,12 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 			for (const binding of bindings) assertManagedDirectoryRoot(binding);
 		};
 		assertAuthority();
-		const captured = await managed?.capture(id);
+		const captured = managed ? await managed.capture(id) : null;
 		let explicit: ExplicitArtifactRead | undefined;
 		let foundPath = captured && root ? path.join(root, captured.filename) : undefined;
 		// A secondary root can make a managed result ambiguous but never supply its bytes.
-		for (const dir of dirs) {
-			if (dir === root) continue;
-			const binding = bindArtifactRoot(dir);
-			if (!binding) continue;
-			bindings.push(binding);
+		for (const binding of bindings) {
+			const dir = binding.canonicalPath;
 			const filename = await findArtifactFilename(await fs.opendir(dir), id, {
 				alreadyFound: foundPath !== undefined,
 			});
@@ -75,7 +75,16 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 			? captured.readRange({ start, endExclusive })
 			: new TextDecoder().decode(explicit!.readRange(start, endExclusive - start));
 		assertAuthority();
-		explicit?.close();
+		if (explicit) {
+			const source = explicit;
+			if (context?.bindArtifactDelivery) {
+				source.readRange(0, 0);
+				context.bindArtifactDelivery(() => {
+					assertAuthority();
+					source.close();
+				});
+			} else source.close();
+		}
 		if (truncated)
 			content += `\n\n[Artifact truncated: first ${MAX_ARTIFACT_READ_BYTES} of ${size} bytes shown; use ?range=start-end for a bounded slice.]`;
 		return {
