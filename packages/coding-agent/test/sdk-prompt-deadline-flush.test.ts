@@ -124,6 +124,23 @@ describe("flushWorktreeOnPromptDeadline", () => {
 		expect(sdkStatus).toContain("agent-state/sdk/broker.startup.lock.removing/info");
 	});
 
+	test("excludes only session-local SDK state from a nested deadline autosave", async () => {
+		const root = await initRepo("gjc-deadline-flush-session-");
+		const cwd = path.join(root, "app[1]");
+		const state = path.join(cwd, ".gjc", "state");
+		const runtime = ["sdk/session.json", "chat/sdk/session.json", ".sdk-reconciliation/pending.tmp"];
+		for (const file of runtime) await Bun.write(path.join(state, file), "runtime\n");
+		expect(await flushWorktreeOnPromptDeadline(cwd, { explicitOptIn: true })).toBeUndefined();
+		expect(await run(root, ["rev-list", "--count", "HEAD"])).toBe("1\n");
+
+		const work = ["app[1]/work.ts", "app[1]/.gjc/state/notes.txt", "app1/.gjc/state/sdk/user.ts"];
+		for (const file of work) await Bun.write(path.join(root, file), "work\n");
+		expect(await flushWorktreeOnPromptDeadline(cwd, { explicitOptIn: true })).toBeDefined();
+		const committed = await run(root, ["ls-tree", "-r", "--name-only", "HEAD"]);
+		expect(committed.trim().split("\n").sort()).toEqual(["README.md", ...work].sort());
+		for (const file of runtime) expect(await Bun.file(path.join(state, file)).text()).toBe("runtime\n");
+	});
+
 	test("creates no commit when the worktree is already clean", async () => {
 		const root = await initRepo("gjc-deadline-flush-clean-");
 		const headBefore = (await run(root, ["rev-parse", "HEAD"])).trim();

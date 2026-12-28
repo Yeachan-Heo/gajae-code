@@ -838,7 +838,10 @@ worktree as a WIP commit when a deadline retires a prompt. A primary checkout is
 directory the session does not own, so there the flush requires an explicit `true` written
 in the user/global config or a runtime override; a project `.gjc/settings.json` or
 `.gjc/config.yml` does not count. Without that opt-in the flush is skipped and the prompt
-still terminalizes.
+still terminalizes. The WIP commit excludes the active agent directory's `sdk/` and the
+session's runtime files under `.gjc/state/sdk/`, `.gjc/state/chat/sdk/` and
+`.gjc/state/.sdk-reconciliation/` relative to its working directory. Publishing those
+files during a deadline must not interrupt staging the user's edits.
 
 ### GJC-private SDK image staging
 

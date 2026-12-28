@@ -1060,9 +1060,19 @@ test("the bus deadline path autosaves the dirty worktree before ownership teardo
 		// commit already exists by the time that frame is observable.
 		expect(await git(session.cwd, ["log", "-1", "--pretty=%s"])).toBe("wip(bus): autosave on prompt deadline\n");
 		expect(await git(session.cwd, ["show", "HEAD:agent-work.ts"])).toBe("export const done = true;\n");
-		// Scoped to the agent's edit on purpose: the live session keeps writing its
-		// own state (agent.db, .gjc/) into the cwd, so the tree as a whole is never
-		// stably clean here.
+		// The live endpoint and reconciliation files are session state, not agent work.
+		expect(
+			await git(session.cwd, [
+				"ls-tree",
+				"-r",
+				"--name-only",
+				"HEAD",
+				"--",
+				".gjc/state/sdk",
+				".gjc/state/.sdk-reconciliation",
+			]),
+		).toBe("");
+		// The live session continues to write state, so only the agent's edit is clean.
 		expect(await git(session.cwd, ["status", "--porcelain", "--", "agent-work.ts"])).toBe("");
 		// The terminal itself is untouched by the autosave.
 		expect(session.deadlineTerminals()).toHaveLength(1);

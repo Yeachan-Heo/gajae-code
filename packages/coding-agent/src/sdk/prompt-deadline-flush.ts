@@ -91,21 +91,25 @@ const UNMERGED_STATUS_CODES = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]
 
 const AUTOSAVE_PATHS = [":(top)**", ":(top,exclude).gjc/agents/**", ":(top,exclude).gjc/skills/**"] as const;
 
-function autosavePaths(worktreeRoot: string, agentDir: string | undefined): readonly string[] {
-	if (!agentDir) return AUTOSAVE_PATHS;
-	const sdkDir = path.resolve(agentDir, "sdk");
-	const relativeSdkDir = path.relative(path.resolve(worktreeRoot), sdkDir);
-	if (
-		!relativeSdkDir ||
-		relativeSdkDir === ".." ||
-		relativeSdkDir.startsWith(`..${path.sep}`) ||
-		path.isAbsolute(relativeSdkDir)
-	)
-		return AUTOSAVE_PATHS;
-	// Git pathspecs always use `/`. Literal mode avoids interpreting special
-	// characters in an agent directory's name as pathspec patterns.
-	const pathspec = relativeSdkDir.split(path.sep).join("/");
-	return [...AUTOSAVE_PATHS, `:(top,exclude,literal)${pathspec}`];
+function autosavePaths(worktreeRoot: string, cwd: string, agentDir: string | undefined): readonly string[] {
+	// The bus publishes endpoints and reconciliation receipts under the session cwd,
+	// separately from the broker's agent directory. Their atomic renames can race
+	// Git between directory enumeration and staging, aborting the entire autosave.
+	const state = path.resolve(cwd, ".gjc", "state");
+	const runtimeDirs = [
+		path.join(state, "sdk"),
+		path.join(state, "chat", "sdk"),
+		path.join(state, ".sdk-reconciliation"),
+	];
+	if (agentDir) runtimeDirs.push(path.resolve(agentDir, "sdk"));
+	const paths: string[] = [...AUTOSAVE_PATHS];
+	for (const dir of runtimeDirs) {
+		const relative = path.relative(worktreeRoot, dir);
+		if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
+		// Use a literal pathspec so special characters in the cwd cannot hide unrelated work.
+		paths.push(`:(top,exclude,literal)${relative.split(path.sep).join("/")}`);
+	}
+	return paths;
 }
 
 type IndexSnapshot = Uint8Array | undefined;
@@ -278,7 +282,7 @@ export async function flushWorktreeOnPromptDeadline(
 			);
 			return undefined;
 		}
-		const paths = autosavePaths(worktreeRoot, agentDir);
+		const paths = autosavePaths(worktreeRoot, cwd, agentDir);
 		const statusText = await git.status(worktreeRoot, { pathspecs: paths, porcelainV1: true, signal: bound });
 		const summary = git.status.parse(statusText);
 		if (summary.staged + summary.unstaged + summary.untracked === 0) return undefined;
