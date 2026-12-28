@@ -55,6 +55,7 @@ describe("model discovery credential scopes", () => {
 			const unrelated = registry.captureSavedModelListings("other");
 			const refresh = registry.refreshProvider("MixedCase", "online", "scope");
 			const during = registry.captureSavedModelListings("MIXEDCASE");
+			const pendingFallback = registry.captureSavedModelListings();
 			const settled = await registry.waitForSavedModelListings("mixedCASE");
 			expect(registry.find("MixedCase", "listed-model", "scope")).toBeDefined();
 			await refresh;
@@ -62,6 +63,9 @@ describe("model discovery credential scopes", () => {
 			expect(during()).toBe(false);
 			expect(settled()).toBe(true);
 			expect(unrelated()).toBe(true);
+			expect(unrelated("mixedCase")).toBe(false);
+			expect(pendingFallback("MIXEDCASE")).toBe(false);
+			expect(pendingFallback("other")).toBe(true);
 		} finally {
 			await registry.dispose();
 		}

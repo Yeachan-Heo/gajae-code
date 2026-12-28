@@ -4421,16 +4421,22 @@ export class ModelRegistry {
 		}
 	}
 
-	/** @internal Snapshot before releasing a restore reservation; queued work may depend on that release. */
-	captureSavedModelListings(...providers: string[]): () => boolean {
+	/** @internal Capture before reading the catalog; a fallback's provider may only be known after selection. */
+	captureSavedModelListings(...providers: string[]): (selectedProvider?: string) => boolean {
 		const fullGeneration = this.#fullListingGeneration;
 		const names = new Set(providers.map(provider => provider.toLowerCase()));
-		const pending = this.#pendingSavedListing(names);
+		const pending = this.#pendingFullListing !== undefined;
+		const pendingProviders = new Set([...this.#pendingProviderRefreshes.keys()].map(id => id.toLowerCase()));
 		const generations = new Map(this.#providerRefreshGenerations);
-		return () => {
+		return selectedProvider => {
 			if (pending || this.#disposed || this.#fullListingGeneration !== fullGeneration) return false;
+			const selected = selectedProvider?.toLowerCase();
+			for (const name of pendingProviders) {
+				if (name === selected || names.has(name)) return false;
+			}
 			for (const [provider, generation] of this.#providerRefreshGenerations) {
-				if (names.has(provider.toLowerCase()) && generations.get(provider) !== generation) return false;
+				const name = provider.toLowerCase();
+				if ((name === selected || names.has(name)) && generations.get(provider) !== generation) return false;
 			}
 			return true;
 		};

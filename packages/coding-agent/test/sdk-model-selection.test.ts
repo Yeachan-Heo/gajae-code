@@ -4099,6 +4099,31 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(hosts.afterHold).toEqual([]);
 		});
 
+		test("an ordinary prompt-time listing preserves a model-less shared credential diagnostic", async () => {
+			const provider = "fixture-commit";
+			await seedProviders({ [provider]: OLD });
+			using hosts = recordHosts();
+			await modelRegistry.refreshProvider(provider, "online", commitScope);
+			let listing: Promise<void> | undefined;
+			const { session, modelFallbackMessage } = await createAgentSession({
+				...sharedRegistrySessionOptions(unavailablePinSession(`${provider}/${commitModel}`)),
+				systemPrompt: prompt => {
+					listing ??= modelRegistry.refreshProvider(provider, "online", "other-scope");
+					return prompt;
+				},
+			});
+			try {
+				expect(listing).toBeDefined();
+				await listing;
+				expect(hosts.seen).toEqual([OLD, OLD]);
+				expect(session.model).toBeUndefined();
+				expect(modelFallbackMessage).toContain("Re-pin a credential or select AUTO explicitly");
+				expect(authStorage.hasSessionCredentialUnavailable(provider, commitScope)).toBe(true);
+			} finally {
+				await session.dispose();
+			}
+		});
+
 		test("a late successful commit preserves a model-less shared credential diagnostic", async () => {
 			await seedProviders({ "fixture-commit": OLD });
 			using hosts = recordHosts();
@@ -4454,6 +4479,60 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				await session.dispose();
 			}
 		});
+
+		for (const source of ["settings", "profile", "late profile"] as const) {
+			for (const sameProvider of [true, false]) {
+				const relation = sameProvider ? "same" : "different";
+				test(`shared restore rejects a withdrawn ${source} fallback on the ${relation} provider`, async () => {
+					const saved = "fixture-commit-a";
+					const fallback = sameProvider ? saved : "fixture-commit-b";
+					const selector = `${fallback}/${commitModel}`;
+					await seedProviders(sameProvider ? { [saved]: OLD } : { [saved]: NEW, [fallback]: OLD });
+					let withdrawn = false;
+					using hosts = recordHosts(() => (withdrawn ? ["unrelated-model"] : [commitModel]));
+					if (source !== "late profile") await modelRegistry.refreshProvider(fallback, "online", commitScope);
+					const profileName = "fixture-listing-recovery";
+					const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
+					using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
+						const next = new Map(profiles());
+						next.set(profileName, {
+							name: profileName,
+							source: "user",
+							requiredProviders: [],
+							modelMapping: { default: selector },
+						});
+						return next;
+					});
+					const settings =
+						source === "settings"
+							? Settings.isolated({ modelRoles: { default: selector } })
+							: Settings.isolated({ "modelProfile.default": profileName });
+					const withdraw = () => {
+						withdrawn = true;
+						return modelRegistry.refreshProvider(fallback, "online", commitScope);
+					};
+					let listing: Promise<void> | undefined;
+					const error = await startupError({
+						...sharedRegistrySessionOptions(commitSession(`${saved}/missing-model`), settings),
+						extensions: [
+							async () => {
+								// The failed saved-chain retry must not renew the settings selection.
+								if (source === "settings") await withdraw();
+								if (source === "late profile")
+									await modelRegistry.refreshProvider(fallback, "online", commitScope);
+							},
+						],
+						systemPrompt: prompt => {
+							if (source !== "settings") listing ??= withdraw();
+							return prompt;
+						},
+					});
+					await listing;
+					expect(hosts.seen).toEqual([OLD, OLD]);
+					expect(error.message).toContain("Model listings changed during saved model startup");
+				});
+			}
+		}
 
 		test("a settings fallback taken while the saved id is missing is rebound after a commit", async () => {
 			await seedProviders({ "fixture-commit": OLD });

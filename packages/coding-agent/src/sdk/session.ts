@@ -2877,6 +2877,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const settingsProfileAliasIntent: { aliasIntent: "preset-equivalent" } | undefined = inheritedProfileOwnsDefault
 			? { aliasIntent: "preset-equivalent" }
 			: undefined;
+		// Capture before catalog reads, not when a fallback is finally assigned after async work.
+		const captureFallbackListings = () => (sharedRestore ? modelRegistry.captureSavedModelListings() : undefined);
+		const settingsListings = captureFallbackListings();
+		let fallbackListingsCurrent: ((provider: string) => boolean) | undefined;
 		const allowedModels = await logger.time("resolveAllowedModels", () =>
 			resolveAllowedModels(modelRegistry, settings, modelMatchPreferences, credentialSessionId),
 		);
@@ -2986,7 +2990,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		): Promise<{
 			recovery: Awaited<ReturnType<typeof resolveMissingSessionModelRecovery>>;
 			commitGeneration: number;
+			listings: ((provider: string) => boolean) | undefined;
 		}> => {
+			const listings = captureFallbackListings();
 			let snapshotGeneration: number | undefined;
 			const snapshotRegistry = new Proxy(modelRegistry, {
 				get(target, property) {
@@ -3004,7 +3010,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}) as ModelRegistry;
 			const fallbackGeneration = modelRegistry.savedModelCommitGeneration;
 			const recovery = await resolveMissingSessionModelRecovery({ ...options, modelRegistry: snapshotRegistry });
-			return { recovery, commitGeneration: snapshotGeneration ?? fallbackGeneration };
+			return { recovery, commitGeneration: snapshotGeneration ?? fallbackGeneration, listings };
 		};
 		const chainProviders = (selectors: readonly string[], ...providers: string[]): string[] => {
 			const result = new Set(providers);
@@ -3058,8 +3064,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					continue;
 				}
 				if (current && !current()) continue;
-				savedListingsCurrent = current;
-				return { resolution, generation };
+				return { resolution, generation, current };
 			}
 			throw new Error("Model listings repeatedly changed while resolving the saved model.");
 		};
@@ -3067,8 +3072,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// scalar runtime model, which may be a stale fallback from the prior run.
 		if (!hasExplicitModel && !model && hasExistingSession && defaultModelEntries.length > 0) {
 			await logger.time("restoreSessionModel", async () => {
-				const { resolution: restoredDefaultResolution, generation: restoredDefaultCommitGeneration } =
-					await resolveSavedDefault(sharedRestore ? undefined : allowedModels);
+				const {
+					resolution: restoredDefaultResolution,
+					generation: restoredDefaultCommitGeneration,
+					current,
+				} = await resolveSavedDefault(sharedRestore ? undefined : allowedModels);
+				savedListingsCurrent = current;
 				markUnavailableSavedSelectors(restoredDefaultResolution.skips);
 				if (savedHeadPinBlocked()) {
 					restoredDefaultResolution.model = undefined;
@@ -3110,16 +3119,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				savedDefaultWasUnresolved = !model;
 				if (!model && resumeModelBehavior !== "useCurrentDefault") {
 					try {
-						const { recovery, commitGeneration: recoveryCommitGeneration } =
-							await resolveMissingSessionModelRecoveryWithSnapshot({
-								settings,
-								defaultEntries: defaultModelEntries,
-								skips: restoredDefaultResolution.skips,
-								savedDefault: existingSession.models.default,
-								credentialSessionId,
-								...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
-								...(modelMatchPreferences.usageOrder ? { usageOrder: modelMatchPreferences.usageOrder } : {}),
-							});
+						const {
+							recovery,
+							commitGeneration: recoveryCommitGeneration,
+							listings,
+						} = await resolveMissingSessionModelRecoveryWithSnapshot({
+							settings,
+							defaultEntries: defaultModelEntries,
+							skips: restoredDefaultResolution.skips,
+							savedDefault: existingSession.models.default,
+							credentialSessionId,
+							...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
+							...(modelMatchPreferences.usageOrder ? { usageOrder: modelMatchPreferences.usageOrder } : {}),
+						});
 						deferredMissingSessionRecovery = true;
 						if (
 							recovery?.model &&
@@ -3128,6 +3140,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							model = recovery.model;
 							restoredSavedSelector = undefined;
 							modelFromSavedChain = false;
+							fallbackListingsCurrent = listings;
 							modelSelectedCommitGeneration = recoveryCommitGeneration;
 							modelSelectedApi = recovery.model.api;
 							provisionalRecoveryModel = {
@@ -3223,6 +3236,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// defaultRoleSpec.model already comes from modelRegistry.getAvailable(),
 				// so re-validating auth here just repeats the expensive lookup path.
 				model = settingsDefaultModel;
+				fallbackListingsCurrent = settingsListings;
 				restoredSavedSelector = undefined;
 				modelFromSavedChain = false;
 				modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
@@ -5864,8 +5878,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (savedDefaultWasUnresolved && defaultModelEntries.length > 0) {
 			// Rows another context published while extensions loaded are unverified here.
 			if (revalidateOnLateRestore) await beginSavedModelRestore(restoreDiscoverySelectors(defaultModelEntries));
-			const { resolution: restoredAfterExtensions, generation: lateRestoreCommitGeneration } =
-				await resolveSavedDefault();
+			const {
+				resolution: restoredAfterExtensions,
+				generation: lateRestoreCommitGeneration,
+				current,
+			} = await resolveSavedDefault();
+			// An unsuccessful retry cannot renew the evidence for a retained settings fallback.
+			if (!model) savedListingsCurrent = current;
 			markUnavailableSavedSelectors(restoredAfterExtensions.skips);
 			if (savedHeadPinBlocked()) {
 				restoredAfterExtensions.model = undefined;
@@ -5885,6 +5904,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				(!preferredCredentialProvider || restoredAfterExtensions.model.provider === preferredCredentialProvider)
 			) {
 				model = restoredAfterExtensions.model;
+				savedListingsCurrent = current;
+				fallbackListingsCurrent = undefined;
 				if (interruptedMaterialization && defaultModelEntries.length > 0) {
 					recoveredMaterializationDefaultChain = {
 						entries: [...defaultModelEntries],
@@ -5923,16 +5944,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const hadProvisionalRecovery = recoveredSessionDefault !== undefined;
 				let lateRecoveryAccepted = false;
 				try {
-					const { recovery, commitGeneration: lateRecoveryCommitGeneration } =
-						await resolveMissingSessionModelRecoveryWithSnapshot({
-							settings,
-							defaultEntries: defaultModelEntries,
-							skips: restoredAfterExtensions.skips,
-							savedDefault: existingSession.models.default,
-							credentialSessionId,
-							...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
-							...(modelMatchPreferences.usageOrder ? { usageOrder: modelMatchPreferences.usageOrder } : {}),
-						});
+					const {
+						recovery,
+						commitGeneration: lateRecoveryCommitGeneration,
+						listings,
+					} = await resolveMissingSessionModelRecoveryWithSnapshot({
+						settings,
+						defaultEntries: defaultModelEntries,
+						skips: restoredAfterExtensions.skips,
+						savedDefault: existingSession.models.default,
+						credentialSessionId,
+						...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
+						...(modelMatchPreferences.usageOrder ? { usageOrder: modelMatchPreferences.usageOrder } : {}),
+					});
 					if (
 						recovery?.model &&
 						(!preferredCredentialProvider || recovery.model.provider === preferredCredentialProvider)
@@ -5954,6 +5978,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								provisionalRecoveryCommitGeneration ?? lateRecoveryCommitGeneration;
 							modelSelectedApi = provisionalRecoveryModel.api;
 						} else {
+							savedListingsCurrent = current;
+							fallbackListingsCurrent = listings;
 							modelSelectedCommitGeneration = lateRecoveryCommitGeneration;
 							modelSelectedApi = recovery.model.api;
 							postCommitFallbackSelected =
@@ -6180,6 +6206,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		) {
 			// Re-resolve the allowed set: extension factories above may have
 			// registered providers/models that weren't visible at startup.
+			const candidateListings = captureFallbackListings();
 			let allowedFallbackCandidates = await resolveAllowedModels(
 				modelRegistry,
 				settings,
@@ -6215,6 +6242,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (interruptedMaterialization && isImageOnlyModel(candidate)) continue;
 				if (await hasModelApiKey(candidate)) {
 					model = candidate;
+					fallbackListingsCurrent = candidateListings;
 					modelFromSavedChain = false;
 					modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
 					modelSelectedApi = model.api;
@@ -7380,7 +7408,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			if (settledGeneration !== generation) continue;
 			// Ordinary listings do not move the commit generation. Never admit a stale
 			// saved selection or its provisional fallback after asynchronous startup.
-			if (savedListingsCurrent && !savedListingsCurrent()) {
+			if (model && (savedListingsCurrent?.() === false || fallbackListingsCurrent?.(model.provider) === false)) {
 				throw new Error("Model listings changed during saved model startup. Retry the session restore.");
 			}
 			break;
