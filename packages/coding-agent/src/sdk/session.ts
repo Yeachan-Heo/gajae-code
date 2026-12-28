@@ -2879,6 +2879,9 @@ async function createRegisteredSession(
 			recoveryCurrent = captureProviderConfigGeneration(restoreConfig);
 			let recovered = false;
 			await modelRegistry.refresh("online-if-uncached", credentialSessionId, undefined, undefined, {
+				recoveryProviders: new Set(
+					defaultModelEntries.map(entry => parseModelString(entry)?.provider.toLowerCase() ?? "*"),
+				),
 				onRecovered: () => {
 					recovered = true;
 				},

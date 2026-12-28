@@ -4782,7 +4782,11 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(providerReloadPending(file)).toBe(true);
 		});
 
-		test("a static gateway without optional discovery does not block recovery", async () => {
+		test.each([
+			"unrelated",
+			"saved",
+			"unauthorized",
+		])("static gateway recovery with %s optional discovery", async mode => {
 			const file = path.join(tempDir, "models.yml");
 			await Bun.write(
 				file,
@@ -4801,12 +4805,21 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			const hosts = new Set<string>();
 			using _failed = hookFetch(input => {
 				hosts.add(new URL(input instanceof Request ? input.url : String(input)).hostname);
-				return new Response(null, { status: 404 });
+				return new Response(null, { status: mode === "unauthorized" ? 401 : 404 });
 			});
-			await modelRegistry.refresh("online-if-uncached", commitScope);
+			if (mode === "saved") {
+				const error = await startupError({
+					...commitSessionOptions(
+						commitSession("gateway/live"),
+						Settings.isolated({ modelRoles: { default: "gateway/static" } }),
+					),
+					modelRegistryStartupMutation: { owner: "cli-root", onAttempt: vi.fn() },
+				});
+				expect(error.message).toContain("is no longer available after its provider configuration changed");
+			} else await modelRegistry.refresh("online-if-uncached", commitScope);
 			expect(hosts.has(NEW)).toBe(true);
 			expect(modelRegistry.find("gateway", "static", commitScope)?.id).toBe("static");
-			expect(providerReloadPending(file)).toBe(false);
+			expect(providerReloadPending(file)).toBe(mode !== "unrelated");
 		});
 
 		test("failed discovery cannot retire an interrupted provider generation", async () => {

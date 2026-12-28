@@ -2637,6 +2637,7 @@ type ProviderRefreshFence = (
 ) & {
 	/** Non-target role discovery may use existing credentials but not renew them. */
 	refreshOAuth?: boolean;
+	recoveryProviders?: ReadonlySet<string>;
 };
 /** A queued commit reload; `settled` never rejects, a failure is recorded instead. */
 type SavedModelCommit = {
@@ -4168,7 +4169,13 @@ export class ModelRegistry {
 			refreshOAuth = true,
 			onCommitPublished,
 			onRecovered,
-		}: { refreshOAuth?: boolean; onCommitPublished?: () => void; onRecovered?: () => void } = {},
+			recoveryProviders,
+		}: {
+			refreshOAuth?: boolean;
+			onCommitPublished?: () => void;
+			onRecovered?: () => void;
+			recoveryProviders?: ReadonlySet<string>;
+		} = {},
 	): Promise<void> {
 		if (this.#disposed) return;
 		let commitGateAdmitted: PromiseWithResolvers<void> | undefined;
@@ -4223,6 +4230,7 @@ export class ModelRegistry {
 			const providerRefreshFence: ProviderRefreshFence = {
 				generations: new Map(this.#providerRefreshGenerations),
 				refreshOAuth,
+				recoveryProviders,
 			};
 			this.#suspendRebuild();
 			let discoveryComplete: boolean;
@@ -6554,9 +6562,7 @@ export class ModelRegistry {
 			const discovery = configuredDiscoveries.get(provider.provider);
 			const state = this.#discoveryManager.getState(provider.provider);
 			// Optional local runtime probes do not belong to the models.yml publication.
-			const configured =
-				this.#configuredProviderIds.has(provider.provider) &&
-				!(provider.optional && this.#acceptedConfigValue?.providers?.[provider.provider]?.models?.length);
+			const configured = this.#configuredProviderIds.has(provider.provider);
 			if (!discovery?.current) {
 				if (configured) discoveryComplete = false;
 				if (discovery?.invalidatesPublishedState) this.#discoveryManager.invalidate(provider.provider);
@@ -6580,7 +6586,16 @@ export class ModelRegistry {
 				state.status === "cached" &&
 				!state.stale &&
 				state.error === undefined;
-			if (configured && !authoritativeState && !verifiedOfflineCacheReuse) discoveryComplete = false;
+			// An unrelated static gateway may not implement the implicit /models probe.
+			// Never waive a credential failure, or use a 404 to withdraw a saved model.
+			const unsupportedStaticProbe =
+				provider.optional &&
+				this.#acceptedConfigValue?.providers?.[provider.provider]?.models?.length &&
+				state?.error?.startsWith("HTTP 404 from ") &&
+				!providerRefresh?.recoveryProviders?.has(provider.provider.toLowerCase()) &&
+				!providerRefresh?.recoveryProviders?.has("*");
+			if (configured && !authoritativeState && !verifiedOfflineCacheReuse && !unsupportedStaticProbe)
+				discoveryComplete = false;
 			const replacesOfflineCatalog = usesStrictCatalogFormat(effectiveProvider) && verifiedOfflineCacheReuse;
 			const appliesOfflineWithdrawals =
 				verifiedOfflineCacheReuse &&
