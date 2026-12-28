@@ -406,6 +406,38 @@ describe("suspend and pane resize history handoff", () => {
 		}
 	});
 
+	it("retains a partial admission boundary when live-tail height growth keeps it archived", async () => {
+		const textRows = makeRows(80);
+		textRows[49] = "AB";
+		const { term, tui, body, joined } = createAnchoredTui(80, 24, { textRows });
+		let liveRows: string[] = [];
+		let settled = true;
+		body.addChild({
+			render: (width: number) => wrapRows(liveRows, width),
+			isTranscriptSettled: () => settled,
+			invalidate() {},
+		});
+		try {
+			await startAnchored(term, tui);
+			tui.suspend();
+			await term.flush();
+			textRows[49] = "ABX";
+			settled = false;
+			liveRows = Array.from({ length: 8 }, (_, index) => `L${String(index).padStart(2, "0")}:`.padEnd(80, "z"));
+			term.resize(80, 28);
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			tui.start();
+			await settleRender(term);
+			settled = true;
+			tui.setViewportOutputSource({ identity: "chat", revision: 3n });
+			await settleRender(term);
+			expect(joined()).toBe(["prior-shell", ...textRows, ...liveRows, ...FOOTER].join(""));
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("keeps a grown top-parked handoff tail bottom-aligned after a live resize", async () => {
 		const { term, tui, expected, joined } = createAnchoredTui(80, 24);
 		try {

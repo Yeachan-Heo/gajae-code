@@ -6283,7 +6283,9 @@ export class TUI extends Container {
 			this.#transcriptIdentityReplaced = false;
 			this.#liveOverlapEnd = 0;
 			this.#partialLaneRow =
-				heightGrowth === 0 && mapping.suffix !== undefined && mapping.prefix !== undefined
+				(heightGrowth === 0 || mapping.start < viewportTop) &&
+				mapping.suffix !== undefined &&
+				mapping.prefix !== undefined
 					? { row: mapping.start - this.#leadingToolRows, prefix: mapping.prefix }
 					: undefined;
 			this.#refreshPaintedLiveViewportObservation(height);
