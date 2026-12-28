@@ -1,11 +1,13 @@
-import { beforeAll, expect, test } from "bun:test";
+import { beforeAll, expect, spyOn, test } from "bun:test";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
 import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
 import { initTheme } from "../src/modes/theme/theme";
+import { SdkClientError } from "../src/sdk/client/client";
+import { SessionRouter } from "../src/sdk/router/session-router";
+import { RouterSubsessionParentAuthority } from "../src/sdk/router/subsession-child";
 import {
 	type SubsessionChild,
-	SubsessionError,
 	SubsessionService,
 	type SubsessionTranscriptPage,
 	type SubsessionTurn,
@@ -108,17 +110,47 @@ test("hosted focus follows tools, restores manual anchors and isolates drafts", 
 	f.keys("\x1b");
 	expect(f.closed()).toBe(true);
 });
-test("late success after replacement cannot clear the old draft or claim acceptance", async () => {
+test("accepted steer stays confirmed when a successor prompt advances the latest turn", async () => {
 	const f = await fixture();
 	const response = Promise.withResolvers<"queued">();
 	f.children.get("alpha")!.steer = () => response.promise;
 	f.keys("i", "retain", "\r");
+	await flush();
 	await f.service.prompt(f.a.handle, "next", "replacement");
+	f.overlay.refreshFromRegistry();
 	response.resolve("queued");
 	await flush();
-	expect(f.view()).toContain("unavailable");
-	expect(f.view()).toContain("retain");
-	expect(f.view()).not.toContain("Steer queued");
+	await flush();
+	const view = f.view();
+	expect(view).toContain("Steer queued for alpha");
+	expect(view).not.toContain("draft retained");
+	expect(view).not.toContain("unavailable");
+	f.keys("i");
+	expect(f.view()).not.toContain("retain");
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+test("production steer acceptance followed by a successor prompt stays confirmed", async () => {
+	const f = await fixture();
+	const alpha = f.children.get("alpha")!;
+	const accept = alpha.steer.bind(alpha);
+	alpha.steer = async (text, clientRef, turn) => {
+		const status = await accept(text, clientRef, turn);
+		await f.service.prompt(f.a.handle, "next", "replacement");
+		return status;
+	};
+	f.keys("i", "retain", "\r");
+	await flush();
+	await flush();
+	const view = f.view();
+	expect(view).toContain("Steer queued for alpha");
+	expect(view).not.toContain("draft retained");
+	expect(view).not.toContain("unavailable");
+	expect(f.sent).toEqual([{ id: "alpha", text: "retain", turn: alpha.initialTurn }]);
+	f.keys("i");
+	expect(f.view()).not.toContain("retain");
+	f.overlay.dispose();
+	await f.service.dispose();
 });
 test("ambiguous delivery retries with the same request identity", async () => {
 	const f = await fixture();
@@ -137,13 +169,13 @@ test("ambiguous delivery retries with the same request identity", async () => {
 	expect(refs[0]).toBe(refs[1]);
 	expect(f.view()).toContain("Steer acknowledged");
 });
-test("uncertain host steer outcome retains the retry identity", async () => {
+test("uncertain_after_send retries with the same request identity", async () => {
 	const f = await fixture();
 	const refs: string[] = [];
 	f.children.get("alpha")!.steer = async (_, ref) => {
 		refs.push(ref);
 		if (refs.length === 1)
-			throw new SubsessionError("uncertain", "Child steer delivery is uncertain; retry the same draft.");
+			throw new SdkClientError("uncertain_after_send", "SDK request outcome is uncertain after the frame was sent.");
 		return "acknowledged";
 	};
 	f.keys("i", "retain", "\r");
@@ -154,6 +186,111 @@ test("uncertain host steer outcome retains the retry identity", async () => {
 	expect(refs).toHaveLength(2);
 	expect(refs[0]).toBe(refs[1]);
 	expect(f.view()).toContain("Steer acknowledged");
+});
+test("uncertain Router steer response retains request identity across UI retry", async () => {
+	const initialTurn = { clientRef: "seed", commandId: "seed-command", turnId: "seed-turn" };
+	const pin = {
+		sessionId: "alpha",
+		endpointGeneration: 1,
+		pid: 123,
+		processIncarnation: "incarnation",
+		cwd: "/repo",
+		stateRoot: "/state",
+	};
+	const forbidden = async (): Promise<never> => {
+		throw new Error("Unexpected transport operation");
+	};
+	const parent = {
+		assertCurrent() {},
+		async spawn() {
+			return { ok: true, result: { sessionId: pin.sessionId, seed: initialTurn } };
+		},
+		reconcileSpawn: forbidden,
+		async childAuthority() {
+			return { ok: true, result: { pin } };
+		},
+		prepareTurn: forbidden,
+		abortTurn: forbidden,
+		abortSeed: forbidden,
+		async closeChild() {
+			return { ok: true, result: { status: "closed" } };
+		},
+	};
+	const router = new SessionRouter({ agentDir: "/unused-offline" });
+	const reconcile = spyOn(router, "reconcile").mockResolvedValue(undefined);
+	const attachment = spyOn(router, "pinnedAttachment").mockReturnValue({
+		sessionId: pin.sessionId,
+		connectionId: "connection",
+		generation: 1,
+		isCurrent: () => true,
+		send() {},
+	});
+	const wireRefs: string[] = [];
+	const dispatched = new Set<string>();
+	const request = spyOn(router, "request").mockImplementation(async (_sessionId, frame) => {
+		if (frame.type === "control_request" && frame.operation === "turn.steer") {
+			const input = frame.input as { clientRef: string };
+			wireRefs.push(input.clientRef);
+			dispatched.add(input.clientRef);
+			return {
+				ok: true,
+				result: {
+					accepted: false,
+					status: "uncertain",
+					commandId: initialTurn.commandId,
+					turnId: initialTurn.turnId,
+					clientRef: input.clientRef,
+					acceptedAt: 1,
+					error: { code: "delivery_uncertain", message: "Steer delivery is still dispatching or uncertain." },
+				},
+			};
+		}
+		if (frame.query === "turn.result") {
+			return { ok: true, result: { status: "in_flight", ...initialTurn } };
+		}
+		return {
+			ok: true,
+			page: {
+				items: [{ id: "seed-entry", text: JSON.stringify({ role: "assistant", body: "alpha line 0" }) }],
+				complete: true,
+			},
+		};
+	});
+	const service = new SubsessionService(
+		new RouterSubsessionParentAuthority(parent, router, pin.cwd),
+		{ async connect() {}, assertCurrent() {}, async close() {} },
+		{ allowPersistedChildren: true },
+	);
+	let overlay: SessionObserverOverlayComponent | undefined;
+	try {
+		await service.spawn({ requestKey: "alpha", prompt: "seed", label: "Alpha" });
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession();
+		overlay = new SessionObserverOverlayComponent(registry, () => {}, [], {
+			hosted: () => service.focusRoster(),
+			service,
+		});
+		const keys = (...values: string[]) => {
+			for (const value of values) overlay!.handleInput(value);
+		};
+		const view = () => Bun.stripANSI(overlay!.render(80).join("\n"));
+		await flush();
+		keys("i", "retain", "\r");
+		await flush();
+		expect(view()).toContain("Delivery unconfirmed; retry the same draft.");
+		keys("\r");
+		await flush();
+		expect(wireRefs).toHaveLength(2);
+		expect(wireRefs[0]).toBe(wireRefs[1]);
+		expect(dispatched.size).toBe(1);
+		expect(view()).toContain("Delivery unconfirmed; retry the same draft.");
+	} finally {
+		overlay?.dispose();
+		await service.dispose();
+		request.mockRestore();
+		attachment.mockRestore();
+		reconcile.mockRestore();
+	}
 });
 test("reopening hosted focus restores an unconfirmed steer draft", async () => {
 	const f = await fixture();
@@ -375,6 +512,102 @@ test("bounded transcript previews remain readable without losing the subscriptio
 	expect(f.view()).toContain("partial transcript");
 	expect(f.view()).not.toContain("attachment or run unavailable");
 	expect(f.listeners.has("alpha")).toBe(true);
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("recoverable transcript read failure reattaches on same-target refresh", async () => {
+	const f = await fixture();
+	const alpha = f.children.get("alpha")!;
+	const read = alpha.read.bind(alpha);
+	let fail = true;
+	alpha.read = async input => {
+		if (fail) {
+			fail = false;
+			throw new Error("transient transcript read failure");
+		}
+		return read(input);
+	};
+	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
+	await flush();
+	expect(f.listeners.has("alpha")).toBe(false);
+	f.overlay.refreshFromRegistry();
+	await flush();
+	expect(f.view()).toContain("alpha line 23");
+	expect(f.listeners.has("alpha")).toBe(true);
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("roster refresh during pending steer reattaches after accepted send and clears the draft", async () => {
+	const f = await fixture();
+	const response = Promise.withResolvers<"queued">();
+	let body = "old turn";
+	f.children.get("alpha")!.read = async () => ({
+		entries: [{ id: "stream", text: JSON.stringify({ role: "assistant", body }) }],
+		truncated: false,
+		retentionGap: false,
+	});
+	f.children.get("alpha")!.steer = () => response.promise;
+	f.keys("i", "retained", "\r");
+	await flush();
+	body = "new turn";
+	await f.service.prompt(f.a.handle, "next", "replacement");
+	f.overlay.refreshFromRegistry();
+	response.resolve("queued");
+	await flush();
+	await flush();
+	const view = f.view();
+	expect(view).toContain("new turn");
+	expect(view).not.toContain("old turn");
+	expect(view).toContain("Steer queued for alpha");
+	expect(view).not.toContain("draft retained");
+	f.keys("i");
+	expect(f.view()).not.toContain("retained");
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("hosted labels strip ANSI, line breaks and bidi controls in roster and focused header", async () => {
+	const f = await fixture();
+	const label = "safe\u001b[31m evil\u202E\nnext\u2066";
+	const evil = await f.service.spawn({ requestKey: "evil", prompt: "seed", label });
+	await flush();
+	expect(f.overlay.focusChild(evil.handle)).toBe(true);
+	await flush();
+	const header = f.view();
+	expect(header).toContain("safe evil next");
+	expect(header).not.toMatch(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u);
+	f.keys("\x1b");
+	const roster = f.view();
+	expect(roster).toContain("Sessions [3]");
+	expect(roster).toContain("safe evil next");
+	expect(roster).not.toMatch(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u);
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("accepted steer stays confirmed when the child ends the run before the UI continuation", async () => {
+	const f = await fixture();
+	const response = Promise.withResolvers<"queued">();
+	let status: "in_flight" | "terminal_ok" = "in_flight";
+	f.children.get("alpha")!.result = async () => ({ status });
+	f.children.get("alpha")!.steer = () => response.promise;
+	f.keys("i", "confirmed", "\r");
+	await flush();
+	status = "terminal_ok";
+	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
+	await flush();
+	expect(f.view()).toContain("steer unavailable");
+	response.resolve("queued");
+	await flush();
+	expect(f.view()).toContain("Steer queued for alpha");
+	expect(f.view()).not.toContain("draft retained");
+	status = "in_flight";
+	f.listeners.get("alpha")?.({ type: "agent_start" });
+	await flush();
+	f.keys("i");
+	expect(f.view()).not.toContain("confirmed");
 	f.overlay.dispose();
 	await f.service.dispose();
 });

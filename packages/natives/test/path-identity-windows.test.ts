@@ -195,7 +195,20 @@ describe.skipIf(process.platform !== "win32")("Windows native path identity", ()
 			mtimeNs: destinationStat.mtimeNs,
 			sha256: sha256("old-state"),
 		};
-		expect(exactReplacePath(source, destination, sourceIdentity, destinationIdentity)).toEqual({ ok: true });
+		const result = exactReplacePath(source, destination, sourceIdentity, destinationIdentity);
+		const published = await fs.stat(destination, { bigint: true });
+		expect(published.ino).toBe(sourceStat.ino);
+		expect(result).toEqual({
+			ok: true,
+			identity: {
+				dev: BigInt.asUintN(64, published.dev).toString(),
+				ino: BigInt.asUintN(64, published.ino).toString(),
+				nlink: "1",
+				size: sourceStat.size.toString(),
+				mtimeNs: published.mtimeNs.toString(),
+				ctimeNs: published.ctimeNs.toString(),
+			},
+		});
 		expect(await fs.readFile(destination, "utf8")).toBe("new-state");
 		await expect(fs.access(source)).rejects.toMatchObject({ code: "ENOENT" });
 	});

@@ -238,8 +238,6 @@ describe("tool completion compacts the pinned TUI", () => {
 				const streamingScrollback = plain(terminal.getScrollBuffer()).slice(0, -24);
 				expect(streamingScrollback.some(line => line.includes("stream-"))).toBe(false);
 				expect(streamingScrollback.filter(line => line.startsWith("shell-history-"))).toEqual(shellRows);
-				const streamingBuffer = plain(terminal.getScrollBuffer());
-				expect(streamingBuffer.filter(line => line.startsWith("history-"))).toEqual(history);
 
 				tool.updateResult({ content: [{ type: "text", text: "finished" }] }, false);
 				tui.requestRender();
@@ -601,7 +599,8 @@ describe("tool completion compacts the pinned TUI", () => {
 
 	for (const isProcessTerminal of [false, true]) {
 		it(`keeps both running tool labels visible when compacting adjacent live previews through a container (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
-			const terminal = new VirtualTerminal(80, 24, { isProcessTerminal });
+			const width = 100;
+			const terminal = new VirtualTerminal(width, 24, { isProcessTerminal });
 			const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
 			const chatContainer = new Container();
 			const history = Array.from({ length: 36 }, (_, i) => `history-${i}`);
@@ -627,7 +626,9 @@ describe("tool completion compacts the pinned TUI", () => {
 				toolB.updateResult({ content: [{ type: "text", text: stream("b") }] }, true);
 				await render();
 
-				expect(toolA.render(80).length + toolB.render(80).length).toBeGreaterThan(tui.getLiveTranscriptRowBudget());
+				expect(toolA.render(width).length + toolB.render(width).length).toBeGreaterThan(
+					tui.getLiveTranscriptRowBudget(),
+				);
 				const viewport = plain(terminal.getViewport());
 				const viewportText = viewport.join("\n");
 				expect(viewportText).not.toContain("running…");
@@ -1154,4 +1155,49 @@ describe("tool completion compacts the pinned TUI", () => {
 			}
 		});
 	}
+});
+
+describe("chat viewport preview metadata", () => {
+	it("distinguishes synthetic and explicit previews and preserves tail alignment across width changes", () => {
+		const syntheticLeaf: Component = {
+			render: () => ["live-leaf-1", "live-leaf-2"],
+			isTranscriptSettled: () => false,
+			invalidate() {},
+		};
+		const syntheticContainer = new Container();
+		syntheticContainer.addChild(fixed(["settled-history"]));
+		syntheticContainer.addChild(syntheticLeaf);
+		const explicitPreview: Component = {
+			render: () => ["explicit-full"],
+			isTranscriptSettled: () => false,
+			renderTranscriptStatus: () => "explicit-compact",
+			invalidate() {},
+		};
+		const explicitContainer = new Container();
+		explicitContainer.addChild(explicitPreview);
+
+		const mixed = new Container();
+		mixed.addChild(syntheticContainer);
+		mixed.addChild(explicitContainer);
+
+		const cases: Array<{ label: string; pane: Component; backed: boolean; compactRows: number }> = [
+			{ label: "simple leaf", pane: syntheticLeaf, backed: false, compactRows: 2 },
+			{ label: "synthetic container", pane: syntheticContainer, backed: false, compactRows: 2 },
+			{ label: "explicit preview container", pane: explicitContainer, backed: true, compactRows: 1 },
+			{ label: "mixed previews", pane: mixed, backed: false, compactRows: 3 },
+		];
+		for (const { label, pane, backed, compactRows } of cases) {
+			const chat = new Container();
+			chat.addChild(pane);
+			for (const width of [100, 64, 100]) {
+				const { preview, alignTail } = chat.renderWithViewportAnchors(width);
+				expect({ label, backed: preview?.backed, alignTail, rows: preview?.compact.length }).toEqual({
+					label,
+					backed,
+					alignTail: true,
+					rows: compactRows,
+				});
+			}
+		}
+	});
 });

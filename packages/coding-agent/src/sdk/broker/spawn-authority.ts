@@ -774,6 +774,23 @@ export function validateSpawnAuthorityJournalAliases(state: SpawnAuthorityJourna
 		if (state.latest.has(alias)) throw new Error("Spawn authority journal aliases an ordinary claim.");
 }
 
+const spawnAuthorityFileOperations = new Map<string, Promise<void>>();
+
+async function withSpawnAuthorityFileLock<T>(file: string, operation: () => Promise<T>): Promise<T> {
+	const key = path.resolve(file);
+	const prior = spawnAuthorityFileOperations.get(key) ?? Promise.resolve();
+	const completion = Promise.withResolvers<void>();
+	const gate = prior.then(() => completion.promise);
+	spawnAuthorityFileOperations.set(key, gate);
+	await prior;
+	try {
+		return await operation();
+	} finally {
+		completion.resolve();
+		if (spawnAuthorityFileOperations.get(key) === gate) spawnAuthorityFileOperations.delete(key);
+	}
+}
+
 /**
  * Append-only source of spawn-effect authority. It deliberately records no request
  * input: the opaque identity and raw/canonical structural binding MACs are its
@@ -1371,14 +1388,16 @@ export class SpawnAuthorityStore {
 	}
 
 	async #serial<T>(operation: () => Promise<T>): Promise<T> {
-		const prior = this.#tail;
-		const completion = Promise.withResolvers<void>();
-		this.#tail = prior.then(() => completion.promise);
-		await prior;
-		try {
-			return await operation();
-		} finally {
-			completion.resolve();
-		}
+		return await withSpawnAuthorityFileLock(this.#file, async () => {
+			const prior = this.#tail;
+			const completion = Promise.withResolvers<void>();
+			this.#tail = prior.then(() => completion.promise);
+			await prior;
+			try {
+				return await operation();
+			} finally {
+				completion.resolve();
+			}
+		});
 	}
 }

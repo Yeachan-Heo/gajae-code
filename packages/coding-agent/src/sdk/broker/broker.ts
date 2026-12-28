@@ -31,6 +31,7 @@ import { createDefaultSdkHostModelResolver, type SdkHostModelResolver } from "..
 import {
 	type InheritedContext,
 	inheritedContextFrame,
+	inheritedLaunchPolicy,
 	SCOPED_SEED_ABORT_OPERATION,
 	scopedSeedAbortInput,
 } from "../inherited-context";
@@ -559,7 +560,7 @@ export type SpawnPromptDispatch =
 	| { kind: "uncertain" };
 
 export type SpawnQ26Reconciliation = {
-	status: "accepted" | "in_flight" | "terminal_ok" | "failed" | "unknown";
+	status: "admitted" | "accepted" | "in_flight" | "terminal_ok" | "failed" | "unknown";
 	clientRef?: string;
 	commandId?: string;
 	turnId?: string;
@@ -1148,7 +1149,11 @@ function q26FromResponse(value: unknown): SpawnQ26Reconciliation {
 	const result = objectRecord(outer?.result) ?? outer;
 	const rawStatus = result?.status;
 	const status =
-		rawStatus === "accepted" || rawStatus === "in_flight" || rawStatus === "terminal_ok" || rawStatus === "failed"
+		rawStatus === "admitted" ||
+		rawStatus === "accepted" ||
+		rawStatus === "in_flight" ||
+		rawStatus === "terminal_ok" ||
+		rawStatus === "failed"
 			? rawStatus
 			: "unknown";
 	return {
@@ -2900,8 +2905,6 @@ export class Broker {
 		admission.parent?.lease.assertCurrent(admission.parent.connection);
 		const authority = this.#spawnAuthority;
 		if (!authority) return error("unavailable", "spawn authority is unavailable");
-		const availability = this.#spawnSubstrateProvider().availability?.();
-		if (availability && !availability.ok) return error("substrate_unavailable", availability.message);
 		const requestBindingMac = spawnBindingMac(
 			key,
 			admission,
@@ -2909,6 +2912,12 @@ export class Broker {
 			admission.modelPreset ?? null,
 		);
 		const existing = authority.claim(lifecycleIdentity);
+		const availability = this.#spawnSubstrateProvider().availability?.();
+		// A new idempotency key must not write a durable claim when no substrate is available,
+		// but an existing durable claim still needs its terminal result or replay reconciled first.
+		// Only a claim that has not launched yet needs current substrate availability.
+		if (availability && !availability.ok && (existing === undefined || existing.state === "prepared"))
+			return error("substrate_unavailable", availability.message);
 		const resolveModels = async (): Promise<BrokerResponse | undefined> => {
 			admission.parent?.lease.assertCurrent(admission.parent.connection);
 			if (admission.modelPreset !== undefined) {
@@ -3641,8 +3650,7 @@ export class Broker {
 								inheritedContext: {
 									leaseId: admission.parent.lease.id,
 									grantEpoch: admission.parent.lease.epoch,
-									credentialRowId: admission.parent.context.credentialRowId,
-									enableMcpAutoload: admission.parent.context.enableMcpAutoload,
+									...inheritedLaunchPolicy(admission.parent.context),
 								},
 							}
 						: {}),
@@ -3704,7 +3712,16 @@ export class Broker {
 					argv: prep.argv,
 					inheritedEnv: prep.inheritedEnv,
 					env: admission.parent
-						? { ...prep.env, GJC_SPAWNED_BY_SESSION: admission.parent.lease.host.ownerSessionId }
+						? {
+								...prep.env,
+								GJC_SPAWNED_BY_SESSION: admission.parent.lease.host.ownerSessionId,
+								GJC_SPAWNED_BY_STATE_ROOT: admission.parent.lease.host.ownerStateRoot,
+								GJC_PARENT_SDK_ENDPOINT: path.join(
+									admission.parent.lease.host.ownerStateRoot,
+									"sdk",
+									`${admission.parent.lease.host.ownerSessionId}.json`,
+								),
+							}
 						: prep.env,
 				});
 				if (launched.ok) launchedProof = launched.proof;
@@ -5347,12 +5364,12 @@ export class Broker {
 		}
 	}
 
-	async #reapSpawnOrphans(): Promise<void> {
-		if (this.#spawnReapInFlight || this.#stopping) return;
+	async #reapSpawnOrphans(): Promise<boolean> {
+		if (this.#spawnReapInFlight || this.#stopping) return false;
 		this.#spawnReapInFlight = true;
 		try {
 			const store = this.#spawnAuthority;
-			if (!store) return;
+			if (!store) return true;
 			const grace = this.settings.masterOrphanGraceMs;
 			let rows: readonly IndexedSession[] | undefined;
 			for (const claim of store.claims()) {
@@ -5401,7 +5418,7 @@ export class Broker {
 					try {
 						await this.index.refresh();
 					} catch {
-						return;
+						return false;
 					}
 					rows = this.index.listSessionIdentities();
 				}
@@ -5466,6 +5483,7 @@ export class Broker {
 					// One authority's reap failure never blocks the remaining scan.
 				}
 			}
+			return true;
 		} finally {
 			this.#spawnReapInFlight = false;
 		}
@@ -5868,7 +5886,10 @@ export class Broker {
 			// A hard restart loses every process-local parent lease. Fence and begin
 			// exact closure of persisted parent-owned accepted authorities before
 			// publishing this successor as healthy; the periodic reaper is too late.
-			await this.#reapSpawnOrphans();
+			if (!(await this.#reapSpawnOrphans()))
+				throw new Error(
+					"SDK broker could not refresh the session index to fence orphaned spawn authorities before publication.",
+				);
 			await this.#reconcileManagedNativeLifetimes();
 			const reconciledRoots = new Set<string>();
 			for (const ref of this.#managedAttempts.values()) {

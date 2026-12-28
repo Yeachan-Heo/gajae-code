@@ -9,6 +9,9 @@ const XtermTerminal = xterm.Terminal;
  * Virtual terminal for testing using xterm.js for accurate terminal emulation
  */
 export class VirtualTerminal implements Terminal {
+	// @xterm/headless defaults to reflowCursorLine: false. Windows mode disables
+	// reflow and history pull on resize, matching a clipping host.
+	readonly resizeReflow: Terminal["resizeReflow"];
 	private xterm: XtermTerminalType;
 	private inputHandler?: (data: string) => void;
 	private resizeHandler?: () => void;
@@ -18,18 +21,27 @@ export class VirtualTerminal implements Terminal {
 
 	#isProcessTerminal = false;
 
-	constructor(columns = 80, rows = 24, options: { isProcessTerminal?: boolean } = {}) {
-		this.#isProcessTerminal = options.isProcessTerminal === true;
+	constructor(
+		columns = 80,
+		rows = 24,
+		options: { isProcessTerminal?: boolean; reflowCursorLine?: boolean; windowsMode?: boolean } = {},
+	) {
+		const { isProcessTerminal, ...xtermOptions } = options;
+		this.#isProcessTerminal = isProcessTerminal === true;
+		this.resizeReflow = options.windowsMode === true ? "clip" : "except-cursor";
 		this._columns = columns;
 		this._rows = rows;
 
 		// Create xterm instance with specified dimensions
 		this.xterm = new XtermTerminal({
+			...xtermOptions,
 			cols: columns,
 			rows: rows,
 			// Disable all interactive features for testing
 			disableStdin: true,
 			allowProposedApi: true,
+			...(options.reflowCursorLine !== undefined ? { reflowCursorLine: options.reflowCursorLine } : {}),
+			...(options.windowsMode !== undefined ? { windowsMode: options.windowsMode } : {}),
 		});
 	}
 

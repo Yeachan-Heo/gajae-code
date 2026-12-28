@@ -37,6 +37,7 @@ export interface InheritedContext {
 	authStore: string;
 	credentialRowId: number;
 	enableMcpAutoload: boolean;
+	requireProjectMcpOptIn?: true;
 	modelId: string;
 	tools: string[];
 	/** Active MCP tool name -> parent-authorized server implementation identity. */
@@ -54,6 +55,16 @@ export interface InheritedContextBinding {
 export interface InheritedLaunchBinding extends InheritedContextBinding {
 	credentialRowId: number;
 	enableMcpAutoload: boolean;
+	requireProjectMcpOptIn?: true;
+}
+
+/** Only pre-discovery authority crosses the launch boundary, never the parent's tool list. */
+export function inheritedLaunchPolicy(context: InheritedContext) {
+	return {
+		credentialRowId: context.credentialRowId,
+		enableMcpAutoload: context.enableMcpAutoload,
+		...(context.requireProjectMcpOptIn ? { requireProjectMcpOptIn: true as const } : {}),
+	};
 }
 
 function isCredentialRowId(value: unknown): value is number {
@@ -62,9 +73,12 @@ function isCredentialRowId(value: unknown): value is number {
 
 export function isInheritedLaunchBinding(value: unknown): value is InheritedLaunchBinding {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-	const { enableMcpAutoload, credentialRowId, ...binding } = value as Record<string, unknown>;
+	const { enableMcpAutoload, requireProjectMcpOptIn, credentialRowId, ...binding } = value as Record<string, unknown>;
 	return (
-		typeof enableMcpAutoload === "boolean" && isCredentialRowId(credentialRowId) && isInheritedContextBinding(binding)
+		typeof enableMcpAutoload === "boolean" &&
+		(requireProjectMcpOptIn === undefined || requireProjectMcpOptIn === true) &&
+		isCredentialRowId(credentialRowId) &&
+		isInheritedContextBinding(binding)
 	);
 }
 
@@ -80,6 +94,7 @@ export function isInheritedContext(value: unknown): value is InheritedContext {
 				"authStore",
 				"credentialRowId",
 				"enableMcpAutoload",
+				"requireProjectMcpOptIn",
 				"modelId",
 				"tools",
 				"mcpTools",
@@ -90,6 +105,7 @@ export function isInheritedContext(value: unknown): value is InheritedContext {
 		item.version === 1 &&
 		item.auth === "persisted" &&
 		typeof item.enableMcpAutoload === "boolean" &&
+		(item.requireProjectMcpOptIn === undefined || item.requireProjectMcpOptIn === true) &&
 		isCredentialRowId(item.credentialRowId) &&
 		typeof item.authStore === "string" &&
 		/^[a-f0-9]{64}$/.test(item.authStore) &&
@@ -153,6 +169,7 @@ function signature(key: string, binding: InheritedContextBinding, context: Inher
 				canonicalMcpToolBindings(context.mcpTools),
 				context.readOnly,
 				context.plan,
+				...(context.requireProjectMcpOptIn ? ["requireProjectMcpOptIn"] : []),
 			]),
 		)
 		.digest("hex");
@@ -214,6 +231,10 @@ export class InheritedContextGate {
 
 	get enableMcpAutoload(): boolean {
 		return this.#binding.enableMcpAutoload;
+	}
+
+	get requireProjectMcpOptIn(): boolean {
+		return this.#binding.requireProjectMcpOptIn === true;
 	}
 
 	get credentialRowId(): number {
@@ -286,6 +307,7 @@ export class InheritedContextGate {
 			frame.context.authStore !== this.#authStore ||
 			frame.context.credentialRowId !== this.credentialRowId ||
 			frame.context.enableMcpAutoload !== this.enableMcpAutoload ||
+			frame.context.requireProjectMcpOptIn !== this.#binding.requireProjectMcpOptIn ||
 			frame.context.modelId !== this.#modelId ||
 			typeof frame.signature !== "string" ||
 			!/^[a-f0-9]{64}$/.test(frame.signature)

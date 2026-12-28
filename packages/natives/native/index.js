@@ -35,7 +35,8 @@ export const TtyWriter = nativeBindings.TtyWriter;
 
 // functions
 export const __gjcInstallTokioRuntime = nativeBindings.__gjcInstallTokioRuntime;
-export const __piNativesPublishOutcomeV1 = nativeBindings.__piNativesPublishOutcomeV1;
+export const __piNativesConfinedFsV1 = nativeBindings.__piNativesConfinedFsV1;
+export const __piNativesPublishOutcomeV3 = nativeBindings.__piNativesPublishOutcomeV3;
 export const __piNativesTwoPassPruneV1 = nativeBindings.__piNativesTwoPassPruneV1;
 export const __piNativesV0_24_1 = nativeBindings.__piNativesV0_24_1;
 export const applyBashFixups = nativeBindings.applyBashFixups;
@@ -115,6 +116,8 @@ export const probeFileLock = nativeBindings.probeFileLock;
 export const probeWindowsJobMemory = nativeBindings.probeWindowsJobMemory;
 export const pruneFileLock = nativeBindings.pruneFileLock;
 export const ptyTimeoutCount = nativeBindings.ptyTimeoutCount;
+export const publishLinkedFileNoReplace = nativeBindings.publishLinkedFileNoReplace;
+export const publishLinkedFileNoReplaceAsync = nativeBindings.publishLinkedFileNoReplaceAsync;
 export const putResidentCacheBlob = nativeBindings.putResidentCacheBlob;
 export const rasterizeSvg = nativeBindings.rasterizeSvg;
 export const readImageFromClipboard = nativeBindings.readImageFromClipboard;

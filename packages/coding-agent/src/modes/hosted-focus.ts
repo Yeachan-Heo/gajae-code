@@ -94,6 +94,9 @@ export class HostedFocus {
 	#reading = false;
 	#dirty = false;
 	#continuation?: { cursor: string; partial: boolean };
+	get active(): boolean {
+		return !this.#disposed;
+	}
 	get hasContinuation(): boolean {
 		return this.#continuation !== undefined;
 	}
@@ -160,7 +163,6 @@ export class HostedFocus {
 				timeout.promise,
 			]);
 			pending.delete(run);
-			service.assertFocus(target);
 			return status;
 		} catch (error) {
 			if (isDefiniteRejection(error)) {

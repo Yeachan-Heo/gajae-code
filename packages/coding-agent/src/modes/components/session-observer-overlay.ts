@@ -515,7 +515,6 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#sending = true;
 		this.#notice = "Sending… Navigation locked";
 		this.#requestRender();
-		let refreshAfter = false;
 		try {
 			if (recipient) {
 				const { target } = recipient;
@@ -526,11 +525,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					this.#assertRecipient(recipient);
 					const turn = await recipient.prompt(text);
 					this.#notice = `Prompt accepted for ${target.sessionId} · turn ${turn.clientRef}.`;
-					refreshAfter = true;
 				} else if (recipient.running) {
 					this.#assertRecipient(recipient);
 					const status = await recipient.steer(text);
-					this.#assertRecipient(recipient);
 					this.#notice =
 						status === "queued"
 							? `Steer queued for ${target.sessionId}; takes effect at its next steering boundary.`
@@ -539,7 +536,6 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					this.#assertPromptable(recipient);
 					const turn = await recipient.prompt(text, null);
 					this.#notice = `Prompt accepted for ${target.sessionId} · turn ${turn.clientRef}.`;
-					refreshAfter = true;
 				}
 			} else {
 				if (!this.#intervene || task?.status !== "active")
@@ -556,13 +552,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			if (this.#selectedKey) this.#drafts.set(this.#selectedKey, this.#composer.getValue());
 		} finally {
 			this.#sending = false;
-			if (refreshAfter && this.#selectedKey?.startsWith("GJC:"))
-				this.#refreshCurrentSource({ preserveNotice: true });
+			this.#refreshCurrentSource({ preserveNotice: true });
 			this.#requestRender();
 		}
 	}
 	override render(width: number): string[] {
-		const line = (text: string) => truncateToWidth(singleLine(Bun.stripANSI(text)), width);
+		const line = (text: string) => truncateToWidth(singleLine(text), width);
 		if (this.#rosterKey !== undefined) {
 			const sessions = this.#rows();
 			const selected = sessions.findIndex(row => row.key === this.#rosterKey);
@@ -778,33 +773,40 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#refreshCurrentSource();
 	}
 	#refreshCurrentSource(options: { preserveNotice?: boolean } = {}): void {
+		if (this.#sending) return;
 		const child = this.#child();
 		if (this.#detail) {
-			if (
+			const sameTarget = Boolean(
 				child &&
-				"handle" in child &&
-				child.hostState === "open" &&
-				child.turn.clientRef === this.#detail.target.turn.clientRef
-			)
-				return;
-			this.#detail.dispose();
-			this.#detail.running = false;
-			this.#detail.turnState = "Unavailable";
-			this.#detail.status = "Child or run unavailable";
-			if (!options.preserveNotice)
-				this.#notice = this.#unavailableReason() || "Child or run unavailable; draft retained.";
-			if (!this.#sending) {
-				this.#composing = false;
-				this.#recipient = undefined;
-				if (this.#selectedKey) this.#drafts.set(this.#selectedKey, this.#composer.getValue());
+					"handle" in child &&
+					child.hostState === "open" &&
+					child.turn.clientRef === this.#detail.target.turn.clientRef,
+			);
+			if (sameTarget && this.#detail.active) return;
+			if (sameTarget) {
+				this.#detail.dispose();
+				this.#detail = undefined;
+			} else {
+				this.#detail.dispose();
+				this.#detail.running = false;
+				this.#detail.turnState = "Unavailable";
+				this.#detail.status = "Child or run unavailable";
+				if (!options.preserveNotice && (this.#composing || this.#composer.getValue().length > 0))
+					this.#notice = this.#unavailableReason() || "Child or run unavailable; draft retained.";
+				if (!this.#sending) {
+					this.#composing = false;
+					this.#recipient = undefined;
+					if (this.#selectedKey) this.#drafts.set(this.#selectedKey, this.#composer.getValue());
+				}
+				if (child?.hostState !== "open" || this.#sending) return;
 			}
-			if (child?.hostState !== "open" || this.#sending) return;
 		}
 		if (child && "handle" in child && child.hostState === "open" && this.#service) {
 			const view = this.#views.get(hostedKey(child));
+			const previousRecipient = this.#recipient;
 			let restored = false;
 			this.refresh();
-			this.#detail = new HostedFocus(this.#service, child, output => {
+			const detail = new HostedFocus(this.#service, child, output => {
 				if (output && !this.followingTail) this.#newOutput = true;
 				this.refresh();
 				if (
@@ -818,12 +820,14 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				}
 				this.#requestRender();
 			});
-			const pendingPrompt = this.#detail.pendingPrompt();
-			const pending = pendingPrompt?.text ?? this.#detail.pendingSteerDraft();
+			this.#detail = detail;
+			if (previousRecipient && !previousRecipient.active) this.#recipient = detail;
+			const pendingPrompt = detail.pendingPrompt();
+			const pending = pendingPrompt?.text ?? detail.pendingSteerDraft();
 			if (pending !== undefined && this.#composer.getValue() === "") this.#composer.setValue(pending);
 			if (pendingPrompt && this.#composer.getValue() === pendingPrompt.text)
 				this.#notice = "Delivery unconfirmed; retry the same draft.";
-			this.#detail.start();
+			detail.start();
 			return;
 		}
 
@@ -964,7 +968,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return [
 				`[GJC] [${this.#child()?.hostState ?? "unavailable"}] ${child.label} (${child.sessionId})`,
 				`${this.#detail.status} · cwd: ${child.cwd}`,
-			].map(text => Bun.stripANSI(text).replace(/[\r\n\t]/g, " "));
+			].map(text => sanitizeDisplayLine(text).replace(/\t/g, " "));
 		}
 
 		const session = this.#task();

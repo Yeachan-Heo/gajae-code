@@ -23,6 +23,8 @@ type PersistedTopic = {
 	topicId?: string;
 	identitySent?: boolean;
 	authorityState?: string;
+	chatId?: string;
+	telegramBinding?: { chatId: string; transport: string };
 	leaseOwner?: string;
 	leaseExpiresAt?: number;
 	orphanedAt?: number;
@@ -332,10 +334,9 @@ describe("Telegram trusted attachment topic-host lease renewal (#4647)", () => {
 	});
 
 	test.each([
-		"deadline equal",
-		"deadline past",
 		"foreign lease",
 		"topic collision",
+		"different chat",
 	])("identity-less replay rejects %s without writes", async condition => {
 		const agentDir = tempAgentDir();
 		agentDirs.push(agentDir);
@@ -346,11 +347,14 @@ describe("Telegram trusted attachment topic-host lease renewal (#4647)", () => {
 			const topic = topics.topics[SESSION_ID]!;
 			topic.authorityState = "disconnect_grace";
 			topic.orphanedAt = now;
-			topic.disconnectGraceExpiresAt =
-				condition === "deadline equal" ? now : condition === "deadline past" ? now - 1 : now + 60_000;
+			topic.disconnectGraceExpiresAt = now - 1;
 			if (condition === "foreign lease") {
 				topic.leaseOwner = "foreign";
 				topic.leaseExpiresAt = now + 1;
+			}
+			if (condition === "different chat") {
+				topic.chatId = "99";
+				topic.telegramBinding = { chatId: "99", transport: "telegram" };
 			}
 			if (condition === "topic collision")
 				topics.topics.other = { ...topic, authorityState: "active", disconnectGraceExpiresAt: undefined };
@@ -385,6 +389,84 @@ describe("Telegram trusted attachment topic-host lease renewal (#4647)", () => {
 			expect(bot.calls.filter(call => call.method === "createForumTopic" || call.method === "sendMessage")).toEqual(
 				[],
 			);
+		} finally {
+			daemon.requestStop();
+		}
+	});
+
+	test("expired grace resumes its existing topic through a live-host identity replay", async () => {
+		const agentDir = tempAgentDir();
+		agentDirs.push(agentDir);
+		const nowRef = { now: 1_000 };
+		const harness = await trustedAttachedSession(agentDir, nowRef);
+		harness.daemon.requestStop();
+		await mutatePersistedTopics(agentDir, topics => {
+			const topic = topics.topics[SESSION_ID]!;
+			topic.authorityState = "disconnect_grace";
+			topic.orphanedAt = nowRef.now;
+			// Deadline equality is already expired for the grace-window fence.
+			topic.disconnectGraceExpiresAt = nowRef.now;
+		});
+		const bot = fakeBot();
+		const daemon = new TelegramNotificationDaemon({
+			settings: settings(agentDir),
+			ownerId: HOST_ID,
+			botToken: BOT_TOKEN,
+			chatId: "42",
+			botApi: bot.bot,
+			now: () => nowRef.now,
+			installationHostId: HOST_ID,
+		});
+		const sent: Record<string, unknown>[] = [];
+		const cancelReasons: string[] = [];
+		const base = notificationSubscription(SESSION_ID);
+		const attachment = {
+			...base,
+			send: (frame: Record<string, unknown>) => {
+				sent.push(frame);
+			},
+			cancel: (reason?: string) => {
+				cancelReasons.push(String(reason));
+				base.cancel();
+			},
+		};
+		try {
+			await daemon.loadTopics();
+			daemon.attachmentRoutingHarnessForTest().attach(attachment);
+			const session = daemon.sessions.get(SESSION_ID);
+			if (!session) throw new Error("Expected attachment");
+			await daemon.handleSessionMessage(session, {
+				type: "event_replay_result",
+				id: session.replayId,
+				ok: true,
+				generation: 1,
+				lastSeq: 1,
+				events: [],
+			});
+			expect(daemon.sessions.get(SESSION_ID)).toBe(session);
+			expect(session.replayPending).toBe(true);
+			expect(cancelReasons).toEqual([]);
+			const identityRequest = sent.find(frame => frame.type === "event_replay");
+			expect(identityRequest).toMatchObject({ sinceGeneration: 1, sinceSeq: 0 });
+			if (!identityRequest || typeof identityRequest.id !== "string")
+				throw new Error("Missing identity replay request");
+			await daemon.handleSessionMessage(session, {
+				type: "event_replay_result",
+				id: identityRequest.id,
+				ok: true,
+				generation: 1,
+				lastSeq: 1,
+				events: [
+					{ seq: 1, payload: { type: "identity_header", sessionId: SESSION_ID, telegramTopicsEnabled: true } },
+				],
+			});
+			expect(session.replayPending).toBe(false);
+			expect(daemon.sessions.get(SESSION_ID)).toBe(session);
+			expect(cancelReasons).toEqual([]);
+			const persisted = await persistedTopic(agentDir, SESSION_ID);
+			expect(persisted.topicId).toBe("555");
+			expect(persisted.authorityState).toBe("active");
+			expect(bot.calls.filter(call => call.method === "createForumTopic")).toEqual([]);
 		} finally {
 			daemon.requestStop();
 		}

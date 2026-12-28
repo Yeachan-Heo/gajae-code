@@ -89,7 +89,7 @@ import {
 } from "../../session/task-artifact-owner-retirement";
 import { spawnDetachedChild } from "../../utils/detached-spawn";
 import type { SessionLifecycleMcpServer } from "../acp/mcp";
-import { SdkClient, SdkClientError } from "../client/client";
+import { isTypedConnectionFailureCode, SdkClient, SdkClientError } from "../client/client";
 import { BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD } from "../host/control/runtime-gate";
 import { SESSION_PREPARED_EVENT } from "../host/host";
 import {
@@ -1960,6 +1960,12 @@ function allowHostedChildVariable(name: string): boolean {
 	);
 }
 
+/** Windows names ignore case, but a copied environment keeps the spelling it was set with. */
+function hasRestriction(env: Record<string, string | undefined>, name: string): boolean {
+	if (process.platform !== "win32") return env[name] === "1";
+	return Object.entries(env).some(([key, value]) => value === "1" && key.toUpperCase() === name);
+}
+
 export function prepareSpawnChildHostLaunch(
 	broker: Broker,
 	input: {
@@ -2006,8 +2012,19 @@ export function prepareSpawnChildHostLaunch(
 		argv: [cmd.file, ...cmd.args],
 		inheritedEnv,
 		env: {
-			// The Broker's ambient opt-ins cannot authorize delivery for a parent-backed child.
-			...(input.inheritedContext ? { GJC_NOTIFY: "off", GJC_NOTIFICATIONS: "0" } : {}),
+			// Forward only restrictions from the filtered broker environment, never ambient opt-ins.
+			...(input.inheritedContext
+				? {
+						GJC_NOTIFY: "off",
+						GJC_NOTIFICATIONS: "0",
+						...(hasRestriction(inherited, "GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN")
+							? { GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN: "1" }
+							: {}),
+						...(hasRestriction(inherited, "GJC_DISABLE_PROJECT_PLUGINS")
+							? { GJC_DISABLE_PROJECT_PLUGINS: "1" }
+							: {}),
+					}
+				: {}),
 			GJC_AGENT_DIR: broker.settings.agentDir,
 			GJC_CODING_AGENT_DIR: broker.settings.agentDir,
 			GJC_SESSION_ID: childId,
@@ -7352,7 +7369,8 @@ async function revalidateCloseGeneration(
 function isTransportFailure(error: unknown): error is SdkClientError {
 	return (
 		error instanceof SdkClientError &&
-		["unavailable", "timeout", "connection_closed", "reconnect_exhausted"].includes(error.code)
+		(["unavailable", "timeout", "connection_closed", "reconnect_exhausted"].includes(error.code) ||
+			isTypedConnectionFailureCode(error.code))
 	);
 }
 
@@ -7391,8 +7409,7 @@ async function releaseIdleHost(
 		});
 	const check = (current: IndexedSession | undefined): BrokerResponse | undefined => {
 		if (
-			!current ||
-			!current.live ||
+			!current?.live ||
 			current.terminal ||
 			current.terminalUncertain ||
 			current.ephemeral ||

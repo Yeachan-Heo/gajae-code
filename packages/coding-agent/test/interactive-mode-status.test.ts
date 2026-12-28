@@ -5,7 +5,16 @@ import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import { UiHelpers } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
 import { buildSessionContext, type SessionContext } from "@gajae-code/coding-agent/session/session-manager";
-import { Container } from "@gajae-code/tui";
+import { type Component, Container } from "@gajae-code/tui";
+
+function liveCard(isTranscriptSettled = () => false): Component {
+	return {
+		render: () => ["RUNNING"],
+		invalidate: () => {},
+		moveToTranscriptTail: () => {},
+		isTranscriptSettled,
+	};
+}
 
 function renderLastLine(container: Container, width = 120): string {
 	const last = container.children[container.children.length - 1];
@@ -80,6 +89,66 @@ describe("InteractiveMode.showStatus", () => {
 		expect(renderLastLine(ctx.chatContainer)).toContain("STATUS_TWO");
 		expect(renderLastLine(ctx.chatContainer)).not.toContain("STATUS_ONE");
 	});
+
+	test("reuses the same pair across repeated live card tail moves", () => {
+		const { ctx, helpers } = createInitialRenderHarness();
+		const chat = ctx.chatContainer;
+		const bash = liveCard();
+		const evalCard = liveCard();
+		chat.addChild(bash);
+		chat.addChild(evalCard);
+		helpers.showStatus("FIRST");
+		const [lastStatusSpacer, lastStatusText] = chat.children.slice(-2);
+		for (const message of ["SECOND", "THIRD"]) {
+			chat.prepareTranscriptTail(120, null);
+			helpers.showStatus(message);
+			expect(chat.children).toHaveLength(4);
+			expect(chat.children[0]).toBe(lastStatusSpacer);
+			expect(chat.children[1]).toBe(lastStatusText);
+			expect(chat.children[2]).toBe(bash);
+			expect(chat.children[3]).toBe(evalCard);
+			expect(renderContainer(chat)).toContain(message);
+		}
+	});
+
+	for (const kind of ["live card", "message"]) {
+		test(`starts a new pair after a new ${kind} despite tail movement`, () => {
+			const { ctx, helpers } = createInitialRenderHarness();
+			const chat = ctx.chatContainer;
+			chat.addChild(liveCard());
+			helpers.showStatus("FIRST");
+			chat.prepareTranscriptTail(120, null);
+			chat.addChild(kind === "live card" ? liveCard() : { render: () => ["OTHER"], invalidate: () => {} });
+			chat.prepareTranscriptTail(120, null);
+			helpers.showStatus("SECOND");
+			chat.prepareTranscriptTail(120, null);
+			helpers.showStatus("THIRD");
+			expect(chat.children).toHaveLength(6);
+			const output = renderContainer(chat);
+			expect(output).toContain("FIRST");
+			expect(output).not.toContain("SECOND");
+			expect(output).toContain("THIRD");
+		});
+	}
+
+	for (const state of ["settled", "throwing"]) {
+		test(`treats a ${state} card as a status boundary`, () => {
+			const { ctx, helpers } = createInitialRenderHarness();
+			const chat = ctx.chatContainer;
+			let closed = false;
+			const card = liveCard(() => {
+				if (closed && state === "throwing") throw new Error("disposed");
+				return closed;
+			});
+			chat.addChild(card);
+			helpers.showStatus("FIRST");
+			chat.prepareTranscriptTail(120, null);
+			closed = true;
+			helpers.showStatus("SECOND");
+			expect(chat.children).toHaveLength(5);
+			expect(renderLastLine(chat)).toContain("SECOND");
+		});
+	}
 
 	test("appends a new status line if something else was added in between", () => {
 		const ctx = {
