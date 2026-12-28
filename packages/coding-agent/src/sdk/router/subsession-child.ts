@@ -12,7 +12,7 @@ import {
 	type SubsessionTurn,
 } from "../subsession-service";
 import type { TurnResultPage } from "../turn-result";
-import type { SessionAttachment, SessionRouter } from "./session-router";
+import { type SessionAttachment, type SessionRouter, SessionRouterError } from "./session-router";
 
 type Parent = Pick<
 	PersistentParentBrokerConnection,
@@ -204,8 +204,13 @@ export class RouterSubsessionParentAuthority implements SubsessionParentAuthorit
 			const attachment = this.router.pinnedAttachment(pin);
 			if (!attachment) throw new SubsessionError("unavailable", "The exact child host is not attached.");
 			return new RouterSubsessionChild(this.connection, this.router, attachment, pin, initialTurn);
-		} catch {
-			return lifecycleChild(cwd);
+		} catch (error) {
+			if (signal?.aborted) return lifecycleChild(cwd);
+			if (error instanceof SubsessionError && error.code === "uncertain") throw error;
+			throw new SubsessionError(
+				"uncertain",
+				"The admitted child is not verified as attached; retry the same request to reconcile.",
+			);
 		}
 	}
 }
@@ -282,7 +287,7 @@ class RouterSubsessionChild implements SubsessionChild {
 	readonly cwd: string;
 	readonly transcriptRef: string;
 	readonly #connectionId: string;
-	readonly #turns = new Map<string, { wireRef: string; turn?: SubsessionTurn; text?: string }>();
+	readonly #turns = new Map<string, { wireRef: string; turn?: SubsessionTurn; text?: string; dispatched?: boolean }>();
 	#closing = false;
 	readonly #steers = new Map<string, { binding: string; wireRef: string }>();
 	readonly #cursors = new Map<string, ReadCursor>();
@@ -353,6 +358,22 @@ class RouterSubsessionChild implements SubsessionChild {
 			throw new SubsessionError("not_owned", "This parent did not submit that child turn.");
 		return owned.wireRef;
 	}
+	async #reconcilePrompt(clientRef: string, wireRef: string): Promise<SubsessionTurn | undefined> {
+		const response = result(
+			await this.#request({
+				type: "query_request",
+				query: "turn.result",
+				input: { kind: "prompt", clientRef: wireRef },
+			}),
+		);
+		const status = String(response.status);
+		if (status === "unknown") return undefined;
+		if (!["admitted", "accepted", "in_flight", "terminal_ok", "failed"].includes(status))
+			throw new SubsessionError("unavailable", "Invalid child prompt reconciliation status.");
+		if (response.clientRef !== undefined && string(response.clientRef) !== wireRef)
+			throw new SubsessionError("unavailable", "Child prompt reconciliation correlation mismatch.");
+		return { clientRef, commandId: string(response.commandId), turnId: string(response.turnId) };
+	}
 	async prompt(text: string, clientRef: string): Promise<SubsessionTurn> {
 		this.#assertNotClosing();
 		await this.#authorize();
@@ -367,16 +388,46 @@ class RouterSubsessionChild implements SubsessionChild {
 			reserved = { wireRef: string(prepared.clientRef), text };
 			this.#turns.set(clientRef, reserved);
 		}
-		const response = result(
-			await this.#request(
-				{
-					type: "control_request",
-					operation: "turn.prompt",
-					input: { text, clientRef: reserved.wireRef },
-				},
-				{ turn: true },
-			),
-		);
+		if (reserved.dispatched) {
+			const reconciled = await this.#reconcilePrompt(clientRef, reserved.wireRef);
+			if (!reconciled)
+				throw new SubsessionError(
+					"uncertain",
+					"The child prompt outcome is unknown; reconcile through turn.result before starting another prompt.",
+				);
+			reserved.turn = reconciled;
+			return reconciled;
+		}
+		let response: Record<string, unknown>;
+		try {
+			response = result(
+				await this.#request(
+					{
+						type: "control_request",
+						operation: "turn.prompt",
+						input: { text, clientRef: reserved.wireRef },
+					},
+					{ turn: true },
+				),
+			);
+		} catch (error) {
+			if (
+				!(error instanceof SdkPreparedDispatchError) &&
+				((error instanceof SdkClientError && error.code === "uncertain_after_send") ||
+					(error instanceof SessionRouterError && error.phase === "ambiguous"))
+			) {
+				reserved.dispatched = true;
+				const reconciled = await this.#reconcilePrompt(clientRef, reserved.wireRef);
+				if (!reconciled)
+					throw new SubsessionError(
+						"uncertain",
+						"The child prompt outcome is unknown; reconcile through turn.result before starting another prompt.",
+					);
+				reserved.turn = reconciled;
+				return reconciled;
+			}
+			throw error;
+		}
 		const turn = { clientRef, commandId: string(response.commandId), turnId: string(response.turnId) };
 		reserved.turn = turn;
 		return turn;
@@ -476,11 +527,18 @@ class RouterSubsessionChild implements SubsessionChild {
 		const more = offset < pending.entries.length || pending.remote !== undefined;
 		let cursor: string | undefined;
 		if (more) {
-			if (this.#cursors.size >= 256) throw new SubsessionError("capacity", "Child transcript cursor limit reached.");
+			const consumedCursor = input.cursor;
+			const reusesConsumedCursor = consumedCursor !== undefined && this.#cursors.has(consumedCursor);
+			if (!reusesConsumedCursor && this.#cursors.size >= 256)
+				throw new SubsessionError("capacity", "Child transcript cursor limit reached.");
 			cursor = randomUUID();
+			// Reuse the consumed slot at capacity only after the next page was fetched
+			// successfully; a failed fetch above leaves the consumed cursor intact.
+			if (reusesConsumedCursor) this.#cursors.delete(consumedCursor);
 			this.#cursors.set(cursor, { ...pending, entries: pending.entries.slice(offset) });
 		}
-		if (input.cursor !== undefined) this.#cursors.delete(input.cursor);
+		if (input.cursor !== undefined && this.#cursors.has(input.cursor) && input.cursor !== cursor)
+			this.#cursors.delete(input.cursor);
 		return { entries, ...(cursor ? { cursor } : {}), truncated: more || pending.truncated, retentionGap: false };
 	}
 	assertCurrent(): void {

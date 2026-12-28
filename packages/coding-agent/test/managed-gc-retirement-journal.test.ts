@@ -189,6 +189,58 @@ describe("bounded exchange-placeholder cleanup authority", () => {
 	});
 });
 
+// Scope preparation races the already-installed binding. Only its actual losing
+// staging generation and the journal lease may be retired, never a payload.
+function observeJournalCleanup(scope: ManagedScope): () => void {
+	const journalLock = path.join(
+		scope.directoryPath,
+		".gjc-managed-session-internal/locks",
+		`${MANAGED_GC_SCOPE_LOCK_NAME}.lock`,
+	);
+	const bindingPath = path.join(scope.directoryPath, ".gjc-managed-session-scope.v2.json");
+	const binding = captureManagedFileNoFollow(bindingPath);
+	const staged = new Map<string, ManagedFileIdentity>();
+	const rename = native.renameNoReplacePathAsync;
+	vi.spyOn(native, "renameNoReplacePathAsync").mockImplementation((...args) => {
+		const [source, target] = args;
+		if (target === bindingPath) staged.set(source, captureManagedFileNoFollow(source).identity);
+		return rename(...args);
+	});
+	const unlink = vi.spyOn(native, "exactUnlink");
+	const removal = vi.spyOn(native, "exactRemoveDirectoryTree");
+	return () => {
+		for (const [pathname, identity] of unlink.mock.calls) {
+			const candidate = staged.get(pathname);
+			if (candidate) {
+				expect(path.dirname(pathname)).toBe(scope.directoryPath);
+				expect(path.basename(pathname)).toMatch(
+					/^\.\.gjc-managed-session-scope\.v2\.json\.[0-9a-f-]{36}\.staging$/u,
+				);
+				expect(candidate.sha256).toBe(binding.identity.sha256);
+				expect(identity).toMatchObject({
+					...candidate,
+					size: BigInt(candidate.size),
+					nlink: 1n,
+					retirePublication: true,
+				});
+				expect(fs.existsSync(pathname)).toBe(false);
+				staged.delete(pathname);
+				continue;
+			}
+			expect(pathname).toBe(journalLock);
+			expect(identity.quarantineName).toMatch(
+				/^\.gjc-lock-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.stale$/u,
+			);
+			expect(identity.sha256).toMatch(/^[0-9a-f]{64}$/u);
+			expect(identity.dev).toBeGreaterThan(0n);
+			expect(identity.ino).toBeGreaterThan(0n);
+		}
+		expect(staged.size).toBe(0);
+		expect(captureManagedFileNoFollow(bindingPath).identity).toEqual(binding.identity);
+		expect(removal).toHaveBeenCalledTimes(0);
+	};
+}
+
 describe("owner-aware data cannot bypass live consumer authority", () => {
 	it("refuses a v4 owner patch with an unauthenticated reserved protocol alias before deleting artifacts", async () => {
 		const fixture = makeFixture();
@@ -209,8 +261,7 @@ describe("owner-aware data cannot bypass live consumer authority", () => {
 		const artifactsBefore = protocolFilesystemSnapshot(artifactRoot);
 		const ownerRoot = path.join(fixture.sessionsRoot, ownerRelativePath(fixture.evidence.locator.ownerId));
 		const ownerBefore = protocolFilesystemSnapshot(ownerRoot);
-		const unlink = vi.spyOn(native, "exactUnlink");
-		const removal = vi.spyOn(native, "exactRemoveDirectoryTree");
+		const assertCleanup = observeJournalCleanup(fixture.scope);
 		const result = await deleteManagedSessionCandidate(fixture.scope, candidate);
 		expect(result).toMatchObject({
 			kind: "cleanup_pending",
@@ -221,22 +272,7 @@ describe("owner-aware data cannot bypass live consumer authority", () => {
 		expect(fs.readFileSync(path.join(artifactRoot, "retained.txt"), "utf8")).toBe("retained artifact");
 		expect(protocolFilesystemSnapshot(artifactRoot)).toEqual(artifactsBefore);
 		expect(protocolFilesystemSnapshot(ownerRoot)).toEqual(ownerBefore);
-		// Journal reads/preparation may release their own identity-fenced lease, never payloads.
-		const journalLock = path.join(
-			fixture.scope.directoryPath,
-			".gjc-managed-session-internal/locks",
-			`${MANAGED_GC_SCOPE_LOCK_NAME}.lock`,
-		);
-		for (const [pathname, identity] of unlink.mock.calls) {
-			expect(pathname).toBe(journalLock);
-			expect(identity.quarantineName).toMatch(
-				/^\.gjc-lock-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.stale$/u,
-			);
-			expect(identity.sha256).toMatch(/^[0-9a-f]{64}$/u);
-			expect(identity.dev).toBeGreaterThan(0n);
-			expect(identity.ino).toBeGreaterThan(0n);
-		}
-		expect(removal).toHaveBeenCalledTimes(0);
+		assertCleanup();
 	});
 
 	it("rechecks owner header patches at the immediate deletion fence", async () => {
@@ -331,8 +367,7 @@ describe("owner-aware data cannot bypass live consumer authority", () => {
 			"payload.json",
 		);
 		const before = fs.readFileSync(ownerPayload);
-		const unlink = vi.spyOn(native, "exactUnlink");
-		const removal = vi.spyOn(native, "exactRemoveDirectoryTree");
+		const assertCleanup = observeJournalCleanup(fixture.scope);
 		await expect(reconcileManagedTombstones(fixture.scope)).rejects.toThrow(
 			"task_artifact_owner_continuation_state_missing",
 		);
@@ -340,22 +375,7 @@ describe("owner-aware data cannot bypass live consumer authority", () => {
 		expect(
 			fs.readdirSync(path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal/tombstones")),
 		).toEqual([name]);
-		// Journal reads/preparation may release their own identity-fenced lease, never payloads.
-		const journalLock = path.join(
-			fixture.scope.directoryPath,
-			".gjc-managed-session-internal/locks",
-			`${MANAGED_GC_SCOPE_LOCK_NAME}.lock`,
-		);
-		for (const [pathname, identity] of unlink.mock.calls) {
-			expect(pathname).toBe(journalLock);
-			expect(identity.quarantineName).toMatch(
-				/^\.gjc-lock-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.stale$/u,
-			);
-			expect(identity.sha256).toMatch(/^[0-9a-f]{64}$/u);
-			expect(identity.dev).toBeGreaterThan(0n);
-			expect(identity.ino).toBeGreaterThan(0n);
-		}
-		expect(removal).toHaveBeenCalledTimes(0);
+		assertCleanup();
 	});
 });
 

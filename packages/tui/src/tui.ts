@@ -1052,6 +1052,16 @@ function reflowBoundaryText(line: string): string {
 }
 
 type LaneHistory = { rows: string[]; top: number; width: number; offset: number };
+type AnchoredHandoffState = {
+	frameLines: string[];
+	frontier: number;
+	manualViewportTop: number | undefined;
+	height: number;
+	pulledPrefixTokens: number | undefined;
+	retained: boolean;
+	topParked: boolean;
+	suffixLineCount: number;
+};
 
 // Ignore box edges that repeat on every wrapped row and the variable-length
 // horizontal fill of a card header. Keep text inside a card in reading order.
@@ -1403,7 +1413,11 @@ export class TUI extends Container {
 	#forcedRenderQueued = false;
 	#restartViewportRepaintPending = false;
 	#handoffHeight = 0;
+	/** Anchored pinned conversation state captured across a temporary stop. */
+	#anchoredHandoff: AnchoredHandoffState | undefined;
+	#manualAnchoredResume: AnchoredHandoffState | undefined;
 	#lastObservedWidth = 0;
+	#liveResizeSeen = false;
 	// Preserve the last committed grid before requestRender(true) invalidates diff dimensions.
 	#forcedRenderPreviousWidth = 0;
 	#forcedRenderPreviousHeight = 0;
@@ -2005,6 +2019,8 @@ export class TUI extends Container {
 		this.#partialLaneRow = undefined;
 		this.#foldedHistory = undefined;
 		this.#manualResumeViewportTop = undefined;
+		this.#manualAnchoredResume = undefined;
+		this.#anchoredHandoff = undefined;
 		this.#leadingToolRows = 0;
 		this.#latestBodyStart = 0;
 		this.#latestBodyRows = 0;
@@ -2463,35 +2479,26 @@ export class TUI extends Container {
 			};
 		}
 		const liveViewportTop = Math.max(0, liveLines.length - height);
-		// Manual paging paints in place. The rows that left the *live* viewport
-		// while we were reading have not actually scrolled through the terminal.
-		const frontier = this.#nativeScrollbackViewportTop;
-		const settledEnd = this.#latestHasLiveTail ? (this.#livePreviewStart ?? frontier) : liveTranscriptLineCount;
-		const end = Math.min(liveViewportTop, settledEnd);
-		// Height growth can expose rows already archived while we were
-		// reading. Keep the same overlap as a settled live resize, including
-		// for the next append rather than moving the frontier backwards.
-		if (
-			!this.#inspectionSource &&
-			!this.#latestHasLiveTail &&
-			this.#viewportOutputSource &&
-			this.#bottomPinnedComponent &&
-			frontier > liveViewportTop &&
-			frontier < liveTranscriptLineCount
-		) {
-			this.#liveOverlapEnd = frontier;
-			this.#scrollbackResumeViewportTop = frontier;
-		}
-		if (
-			end > frontier &&
-			!this.#inspectionSource &&
-			!this.#clearOnShrinkReplays() &&
-			this.#bottomPinnedComponent &&
-			(!this.#widthSettleRepairPending || (this.#viewportAnchorComponent && this.#viewportOutputSource)) &&
-			!this.#tabWidthRepairPending
-		) {
-			if (!this.#commitSettledRowsToScrollback(liveLines, width, height, frontier, end)) return false;
-			if (end >= (this.#scrollbackResumeViewportTop ?? 0)) this.#scrollbackResumeViewportTop = undefined;
+		if (this.#manualAnchoredResume && !this.#latestHasLiveTail) {
+			this.#appendManualAnchoredResumeTail(liveLines, height);
+		} else {
+			if (this.#manualAnchoredResume) this.#remapManualAnchoredResumeFrontier(liveLines);
+			// Manual paging paints in place. The rows that left the *live* viewport
+			// while we were reading have not actually scrolled through the terminal.
+			const frontier = this.#nativeScrollbackViewportTop;
+			const settledEnd = this.#latestHasLiveTail ? (this.#livePreviewStart ?? frontier) : liveTranscriptLineCount;
+			const end = Math.min(liveViewportTop, settledEnd);
+			if (
+				end > frontier &&
+				!this.#inspectionSource &&
+				!this.#clearOnShrinkReplays() &&
+				this.#bottomPinnedComponent &&
+				(!this.#widthSettleRepairPending || (this.#viewportAnchorComponent && this.#viewportOutputSource)) &&
+				!this.#tabWidthRepairPending
+			) {
+				if (!this.#commitSettledRowsToScrollback(liveLines, width, height, frontier, end)) return false;
+				if (end >= (this.#scrollbackResumeViewportTop ?? 0)) this.#scrollbackResumeViewportTop = undefined;
+			}
 		}
 		return this.#repaintViewportFromLines(
 			liveLines,
@@ -3104,6 +3111,7 @@ export class TUI extends Container {
 			this.terminal.start(
 				data => this.#handleInput(data),
 				() => {
+					this.#liveResizeSeen = true;
 					const hadRasterLease = this.#rasterLeases.size > 0;
 					this.#revokeRasterLeases("resize");
 					// Only a pet raster lease needs refreshed cell metrics on resize; a
@@ -3555,6 +3563,35 @@ export class TUI extends Container {
 			this.#manualResumeViewportTop = undefined;
 		}
 		const displayedFrameLines = this.#previousLines.length || this.#latestRenderedLines.length;
+		const anchoredHandoffLines = this.#previousLines.length ? this.#previousLines : this.#latestRenderedLines;
+		const anchoredHandoff =
+			temporary &&
+			this.#viewportAnchorComponent !== null &&
+			this.#bottomPinnedComponent !== null &&
+			this.#viewportOutputSource !== null &&
+			this.overlayStack.length === 0 &&
+			!this.#liveTailActive &&
+			anchoredHandoffLines.length > 0 &&
+			anchoredHandoffLines.length >= Math.max(1, this.terminal.rows);
+		const retainedAnchoredHandoff =
+			this.#manualViewportTop === undefined &&
+			!this.#mayClipOnResize() &&
+			!this.#liveResizeSeen &&
+			anchoredHandoffLines.length >= Math.max(1, this.terminal.rows) &&
+			Math.max(this.#nativeScrollbackViewportTop, this.#scrollbackResumeViewportTop ?? 0) ===
+				anchoredHandoffLines.length - Math.max(1, this.terminal.rows);
+		const anchoredHandoffState = anchoredHandoff
+			? {
+					frameLines: anchoredHandoffLines.slice(),
+					frontier: Math.max(this.#nativeScrollbackViewportTop, this.#scrollbackResumeViewportTop ?? 0),
+					manualViewportTop: this.#manualViewportTop,
+					height: Math.max(1, this.terminal.rows),
+					pulledPrefixTokens: undefined,
+					suffixLineCount: this.#latestRenderedSuffixLineCount,
+					retained: retainedAnchoredHandoff,
+					topParked: !retainedAnchoredHandoff && this.#manualViewportTop === undefined,
+				}
+			: undefined;
 		// A CRLF at the bottom would archive the first visible conversation
 		// row without moving its admission boundary. Hand off the pinned row
 		// instead; it will be repainted when the foreground command returns.
@@ -3563,7 +3600,29 @@ export class TUI extends Container {
 			this.#viewportAnchorComponent &&
 			this.#bottomPinnedComponent &&
 			displayedFrameLines >= this.terminal.rows;
-		if (displayedFrameLines > 0 && (this.#manualViewportTop !== undefined || this.#liveTailActive || pinnedHandoff)) {
+		if (anchoredHandoff) {
+			// Keep the committed scrollback untouched. For the anchored frame, retain
+			// the owned viewport rows on screen so a host height shrink archives real
+			// transcript rows instead of cleared blank rows, and a width reflow can
+			// pull committed rows back into view. The manual viewport keeps its cleared
+			// handoff because its displayed slice is not the live frame viewport.
+			const bottomRow = Math.max(1, this.terminal.rows);
+			const clearViewport = !anchoredHandoffState?.retained;
+			const topParkedClear = clearViewport && this.#manualViewportTop === undefined;
+			this.#writeTerminal(
+				topParkedClear
+					? "\x1b[H\x1b[0J"
+					: clearViewport
+						? bottomRow > 1
+							? `\x1b[H\x1b[0J\x1b[${bottomRow};1H`
+							: "\x1b[H\x1b[0J"
+						: `\x1b[${bottomRow};1H`,
+			);
+			this.#hardwareCursorRow = topParkedClear ? 0 : bottomRow - 1;
+		} else if (
+			displayedFrameLines > 0 &&
+			(this.#manualViewportTop !== undefined || this.#liveTailActive || pinnedHandoff)
+		) {
 			// The manual viewport's logical row is not a physical screen coordinate, and
 			// a live tail's unsettled rows must never scroll into native scrollback.
 			// Insert a blank bottom handoff row and discard the pinned row rather than
@@ -3619,6 +3678,7 @@ export class TUI extends Container {
 		// foreground resize. A manual page is not a new transcript: follow
 		// must still map the last committed prefix at its original width.
 		if (
+			!anchoredHandoff &&
 			pinnedHandoff &&
 			this.#viewportOutputSource &&
 			(!this.#liveTailActive || this.#manualViewportTop !== undefined) &&
@@ -3697,6 +3757,8 @@ export class TUI extends Container {
 		this.#renderMutationQueued = false;
 		this.#widthSettleRenderQueued = false;
 		this.#forcedRenderQueued = false;
+		this.#anchoredHandoff = anchoredHandoffState;
+		if (!temporary) this.#manualAnchoredResume = undefined;
 	}
 
 	/** Host gate for viewport-repaint decisions, resolved against this terminal. */
@@ -5744,6 +5806,523 @@ export class TUI extends Container {
 		return this.#resolveManualAnchor(frame);
 	}
 
+	#appendAnchoredHistoryAdmission(buffer: string, rows: string[], height: number): string {
+		// Paint a chunk at the top of the viewport and scroll it into native
+		// history with linefeeds at the bottom margin. Only the chunk rows are
+		// pushed to scrollback, never the cleared screen rows above the tail.
+		for (let index = 0; index < rows.length; index += height) {
+			const chunk = rows.slice(index, index + height);
+			buffer += "\x1b[1;1H";
+			for (let row = 0; row < chunk.length; row++) {
+				if (row > 0) buffer += "\r\x1b[1B";
+				const line = chunk[row] ?? "";
+				if (!TERMINAL.isImageLine(line)) buffer += "\x1b[2K";
+				buffer += line;
+			}
+			buffer += `\x1b[${height};1H`;
+			buffer += "\n".repeat(chunk.length);
+		}
+		return buffer;
+	}
+
+	#appendAnchoredTailRows(buffer: string, rows: string[], firstScreenRow: number): string {
+		if (rows.length === 0) return buffer;
+		buffer += `\x1b[${Math.max(1, firstScreenRow + 1)};1H`;
+		for (let index = 0; index < rows.length; index++) {
+			if (index > 0) buffer += "\r\x1b[1B";
+			const line = rows[index] ?? "";
+			if (!TERMINAL.isImageLine(line)) buffer += "\x1b[2K";
+			buffer += line;
+		}
+		return buffer;
+	}
+
+	#appendAnchoredInPlaceRows(buffer: string, rows: string[], firstScreenRow: number, width: number): string {
+		if (rows.length === 0) return buffer;
+		buffer += `\x1b[${Math.max(1, firstScreenRow + 1)};1H`;
+		for (let index = 0; index < rows.length; index++) {
+			if (index > 0) buffer += "\r\x1b[1B";
+			const line = rows[index] ?? "";
+			buffer += line;
+			if (!TERMINAL.isImageLine(line) && visibleWidth(line) < width) buffer += "\x1b[K";
+		}
+		return buffer;
+	}
+
+	#appendAnchoredStreamedRows(buffer: string, rows: string[]): string {
+		for (let index = 0; index < rows.length; index++) {
+			if (index > 0) buffer += "\r\n";
+			const line = rows[index] ?? "";
+			if (!TERMINAL.isImageLine(line)) buffer += "\x1b[2K";
+			buffer += line;
+		}
+		return buffer;
+	}
+
+	#anchoredHandoffTokenOffsetForRow(lines: string[], row: number): number {
+		let offset = 0;
+		const limit = Math.min(Math.max(0, row), lines.length);
+		for (let index = 0; index < limit; index++) {
+			offset += this.#anchoredHandoffRowText(lines[index] ?? "").length;
+		}
+		return offset;
+	}
+
+	#anchoredHandoffRowForTokenOffset(lines: string[], offset: number): number {
+		let remaining = Math.max(0, offset);
+		for (let index = 0; index < lines.length; index++) {
+			if (remaining <= 0) return index;
+			const length = this.#anchoredHandoffRowText(lines[index] ?? "").length;
+			if (remaining < length) return index;
+			remaining -= length;
+		}
+		return lines.length;
+	}
+
+	#manualAnchoredPulledStart(pending: AnchoredHandoffState, lines: string[], mappingStart: number): number {
+		if (pending.pulledPrefixTokens === undefined) return mappingStart;
+		return Math.min(mappingStart, this.#anchoredHandoffRowForTokenOffset(lines, pending.pulledPrefixTokens));
+	}
+
+	#appendManualAnchoredResumeTail(liveLines: string[], height: number): void {
+		const pending = this.#manualAnchoredResume;
+		if (!pending) return;
+		const prefixLines = pending.frameLines.slice(0, pending.frontier);
+		let mapping = this.#findAnchoredHandoffResumeStart(prefixLines, liveLines);
+		if (mapping === null) {
+			mapping = this.#recoverAnchoredHandoffTailStart(pending.frameLines.slice(pending.frontier), liveLines);
+		}
+		this.#manualAnchoredResume = undefined;
+		if (mapping === null) return;
+		const tail =
+			mapping.suffix !== undefined
+				? [mapping.suffix, ...liveLines.slice(mapping.start + 1)]
+				: liveLines.slice(mapping.start);
+		const viewportTop = Math.max(0, liveLines.length - height);
+		const tailHeadCount = Math.max(0, viewportTop - mapping.start);
+		// A host height growth can pull the tail of the committed prefix into the
+		// viewport. Restore only the pulled prefix rows that belong above the live
+		// viewport, leaving overlapping live viewport rows for the repaint below.
+		const revealStart = this.#manualAnchoredPulledStart(pending, liveLines, mapping.start);
+		const restoreEnd = Math.min(mapping.start, viewportTop);
+		const prefixRestore = restoreEnd > revealStart ? liveLines.slice(revealStart, restoreEnd) : [];
+		const admitted = [...prefixRestore, ...tail.slice(0, tailHeadCount)];
+		if (admitted.length === 0) {
+			this.#scrollbackResumeViewportTop = undefined;
+			this.#suffixContractionFrontier = false;
+			return;
+		}
+		let buffer = this.#appendAnchoredHistoryAdmission("", admitted, height);
+		buffer += "\x1b[?25l";
+		buffer = this.#frameSynchronizedOutput(buffer);
+		if (this.#writeRenderBufferAndReanchorImeCursor(buffer, null, liveLines.length)) {
+			this.#scrollbackResumeViewportTop = undefined;
+			this.#suffixContractionFrontier = false;
+		}
+	}
+
+	#remapManualAnchoredResumeFrontier(liveLines: string[]): void {
+		const pending = this.#manualAnchoredResume;
+		this.#manualAnchoredResume = undefined;
+		if (!pending) return;
+		let mapping = this.#findAnchoredHandoffResumeStart(pending.frameLines.slice(0, pending.frontier), liveLines);
+		if (mapping === null) {
+			mapping = this.#recoverAnchoredHandoffTailStart(pending.frameLines.slice(pending.frontier), liveLines);
+		}
+		if (mapping === null) return;
+		this.#partialLaneRow = mapping.prefix ? { row: mapping.start, prefix: mapping.prefix } : undefined;
+		this.#nativeScrollbackViewportTop = this.#manualAnchoredPulledStart(pending, liveLines, mapping.start);
+		this.#liveTailBaselineViewportTop = Math.max(this.#liveTailBaselineViewportTop, mapping.start);
+	}
+
+	#anchoredHandoffReflowRowCount(lines: string[], width: number): number {
+		let count = 0;
+		for (const line of lines) {
+			if (TERMINAL.isImageLine(line)) {
+				count += 1;
+				continue;
+			}
+			count += Math.max(1, Bun.wrapAnsi(line, Math.max(1, width), { hard: true }).split("\n").length);
+		}
+		return count;
+	}
+
+	#retainedHandoffOldFrameRowCount(
+		handoff: AnchoredHandoffState,
+		newLines: string[],
+		width: number,
+		nextSuffixLineCount: number,
+	): number | null {
+		const oldSuffixCount = Math.min(handoff.suffixLineCount, handoff.frameLines.length);
+		const oldBody = handoff.frameLines.slice(0, handoff.frameLines.length - oldSuffixCount);
+		const oldFooter = handoff.frameLines.slice(handoff.frameLines.length - oldSuffixCount);
+		const newBodyLength = Math.max(0, newLines.length - Math.min(nextSuffixLineCount, newLines.length));
+		const target = oldBody.map(line => this.#anchoredHandoffRowText(line)).join("");
+		let consumed = 0;
+		let oldBodyRows = 0;
+		while (oldBodyRows < newBodyLength) {
+			if (consumed === target.length) break;
+			const text = this.#anchoredHandoffRowText(newLines[oldBodyRows] ?? "");
+			const remaining = target.length - consumed;
+			if (text.length > remaining) return null;
+			if (target.slice(consumed, consumed + text.length) !== text) return null;
+			consumed += text.length;
+			oldBodyRows += 1;
+		}
+		if (consumed !== target.length) return null;
+		return oldBodyRows + this.#anchoredHandoffReflowRowCount(oldFooter, width);
+	}
+
+	#anchoredHandoffFrameText(lines: string[]): string {
+		let text = "";
+		for (const line of lines) text += this.#anchoredHandoffRowText(line);
+		return text;
+	}
+
+	#anchoredHandoffRowText(line: string): string {
+		const text = reflowBoundaryText(line);
+		// Preserve physical blank rows as explicit boundaries so a committed blank
+		// row before the frontier cannot be mistaken for the start of the tail.
+		return text.length > 0 ? text : "\n";
+	}
+
+	#anchoredHandoffStyledSuffix(line: string, plain: string, end: number): string {
+		const suffixPlain = plain.slice(end).trimEnd();
+		const startColumn = visibleWidth(plain.slice(0, end));
+		const suffixWidth = visibleWidth(suffixPlain);
+		const styled = suffixWidth > 0 ? sliceByColumn(line, startColumn, suffixWidth, false) : "";
+		const terminator = line.includes("\x1b]8;") ? LINE_TERMINATOR : SEGMENT_RESET;
+		return styled.length > 0 ? styled + terminator : suffixPlain;
+	}
+
+	#anchoredHandoffPlainIndexAt(plain: string, skippedTarget: number): number | null {
+		let skipped = 0;
+		let end = 0;
+		while (end < plain.length && skipped < skippedTarget) {
+			const codePoint = plain.codePointAt(end);
+			const char = codePoint === undefined ? "" : String.fromCodePoint(codePoint);
+			const step = char.length || 1;
+			if (!/\s/u.test(char)) skipped += step;
+			end += step;
+		}
+		return skipped === skippedTarget ? end : null;
+	}
+
+	#findAnchoredHandoffResumeStart(
+		prefixLines: string[],
+		newLines: string[],
+	): { start: number; suffix?: string; prefix?: string; matchedPrefix?: boolean } | null {
+		const target = prefixLines.map(line => this.#anchoredHandoffRowText(line)).join("");
+		if (target.length === 0) return { start: 0 };
+		let consumed = 0;
+		for (let index = 0; index < newLines.length; index++) {
+			const line = newLines[index] ?? "";
+			const text = this.#anchoredHandoffRowText(line);
+			const remaining = target.length - consumed;
+			if (text.length <= remaining) {
+				if (target.slice(consumed, consumed + text.length) !== text) return null;
+				consumed += text.length;
+				if (consumed === target.length) return { start: index + 1 };
+				continue;
+			}
+			const prefixPart = target.slice(consumed);
+			if (!text.startsWith(prefixPart)) return null;
+			if (text === "\n") return null;
+			const plain = Bun.stripANSI(line).replace(/[ \t]+$/g, "");
+			const end = this.#anchoredHandoffPlainIndexAt(plain, prefixPart.length);
+			if (end === null) return null;
+			return {
+				start: index,
+				suffix: this.#anchoredHandoffStyledSuffix(line, plain, end),
+				prefix: reflowBoundaryText(plain.slice(0, end)),
+				matchedPrefix: true,
+			};
+		}
+		return null;
+	}
+
+	#recoverAnchoredHandoffTailStart(
+		tailLines: string[],
+		newLines: string[],
+	): { start: number; suffix?: string; prefix?: string } | null {
+		// Prefix mapping can fail when a committed row changes or a width-dependent
+		// decoration invalidates the match. Locate the captured uncommitted tail in
+		// the new frame so the erased viewport rows are still restored.
+		const target = tailLines.map(line => this.#anchoredHandoffRowText(line)).join("");
+		if (target.length === 0) return null;
+		const rowTexts = newLines.map(line => this.#anchoredHandoffRowText(line));
+		const rowStarts: number[] = [];
+		let stream = "";
+		for (const text of rowTexts) {
+			rowStarts.push(stream.length);
+			stream += text;
+		}
+		const offset = stream.indexOf(target);
+		if (offset < 0) return null;
+		let row = rowStarts.length - 1;
+		while (row > 0 && (rowStarts[row] ?? 0) > offset) row -= 1;
+		const tokenOffset = offset - (rowStarts[row] ?? 0);
+		if (tokenOffset === 0) return { start: row };
+		const line = newLines[row] ?? "";
+		const plain = Bun.stripANSI(line).replace(/[ \t]+$/g, "");
+		const end = this.#anchoredHandoffPlainIndexAt(plain, tokenOffset);
+		if (end === null) return null;
+		return {
+			start: row,
+			suffix: this.#anchoredHandoffStyledSuffix(line, plain, end),
+			prefix: reflowBoundaryText(plain.slice(0, end)),
+		};
+	}
+
+	#tryCompleteAnchoredHandoffResume(
+		newLines: string[],
+		rawLines: string[],
+		width: number,
+		height: number,
+		cursorPos: { row: number; col: number } | null,
+		nextTranscriptLineCount: number,
+		nextSuffixLineCount: number,
+		frontierSpacerLineCount: number,
+		nextKittyPlacementSpans: KittyPlacementSpan[],
+		liveTailPresent: boolean,
+	): "done" | "continue" | "fallback" {
+		const handoff = this.#anchoredHandoff;
+		if (!handoff) return "fallback";
+		const prefixLines = handoff.frameLines.slice(0, handoff.frontier);
+		if (handoff.manualViewportTop !== undefined) {
+			const mapped = this.#findAnchoredHandoffResumeStart(
+				handoff.frameLines.slice(0, handoff.manualViewportTop),
+				newLines,
+			);
+			this.#manualViewportTop = mapped === null ? handoff.manualViewportTop : mapped.start;
+			// Retain the original committed prefix across repeated manual suspends;
+			// a later suspension must not replace it with a frontier that includes
+			// rows that were never admitted to native history. Track rows pulled out
+			// of native history by cumulative host height growth separately from the
+			// height of the latest handoff, because a subsequent shrink does not put
+			// those rows back.
+			const pending = this.#manualAnchoredResume ?? handoff;
+			const pulled = this.#mayClipOnResize() ? 0 : Math.max(0, height - handoff.height);
+			if (pulled > 0) {
+				let frontierMapping = this.#findAnchoredHandoffResumeStart(
+					pending.frameLines.slice(0, pending.frontier),
+					newLines,
+				);
+				if (frontierMapping === null) {
+					frontierMapping = this.#recoverAnchoredHandoffTailStart(
+						pending.frameLines.slice(pending.frontier),
+						newLines,
+					);
+				}
+				if (frontierMapping !== null) {
+					const previousBoundaryRow =
+						pending.pulledPrefixTokens === undefined
+							? frontierMapping.start
+							: this.#anchoredHandoffRowForTokenOffset(newLines, pending.pulledPrefixTokens);
+					const boundaryRow = Math.max(0, previousBoundaryRow - pulled);
+					pending.pulledPrefixTokens = this.#anchoredHandoffTokenOffsetForRow(newLines, boundaryRow);
+				}
+			}
+			pending.height = Math.max(1, height);
+			this.#manualAnchoredResume = pending;
+			this.#anchoredHandoff = undefined;
+			this.#scrollbackResumeViewportTop = undefined;
+			this.#suffixContractionFrontier = false;
+			return "continue";
+		}
+		let mapping = this.#findAnchoredHandoffResumeStart(prefixLines, newLines);
+		if (mapping === null) {
+			mapping = this.#recoverAnchoredHandoffTailStart(handoff.frameLines.slice(handoff.frontier), newLines);
+		}
+		if (mapping === null) {
+			this.#anchoredHandoff = undefined;
+			return "fallback";
+		}
+		const tail =
+			mapping.suffix !== undefined
+				? [mapping.suffix, ...newLines.slice(mapping.start + 1)]
+				: newLines.slice(mapping.start);
+		const viewportTop = Math.max(0, newLines.length - height);
+		const heightGrowth = handoff.height > 0 ? Math.max(0, height - handoff.height) : 0;
+		const visibleCommitted = Math.max(0, mapping.start - viewportTop);
+		const pulledLowerBound = Math.min(heightGrowth, mapping.start);
+		const streamGrowth =
+			!handoff.topParked &&
+			heightGrowth > 0 &&
+			mapping.suffix === undefined &&
+			(visibleCommitted === 0 || pulledLowerBound >= visibleCommitted);
+		const streamedLiveFrontier = Math.min(mapping.start, viewportTop);
+		const frameUnchanged =
+			handoff.retained &&
+			this.#anchoredHandoffFrameText(handoff.frameLines) === this.#anchoredHandoffFrameText(newLines);
+		const oldFrameRowCount =
+			this.#retainedHandoffOldFrameRowCount(handoff, newLines, width, nextSuffixLineCount) ??
+			this.#anchoredHandoffReflowRowCount(handoff.frameLines, width);
+		const oldFooter = handoff.frameLines.slice(
+			handoff.frameLines.length - Math.min(handoff.suffixLineCount, handoff.frameLines.length),
+		);
+		const oldBodyRowCount = oldFrameRowCount - this.#anchoredHandoffReflowRowCount(oldFooter, width);
+		const retainedFrontier = Math.max(0, oldFrameRowCount - height);
+		const retainedBodyRowsInViewport = Math.max(0, oldBodyRowCount - retainedFrontier);
+		const retainedDelta = frameUnchanged ? 0 : viewportTop - retainedFrontier;
+		const retainedReplay =
+			handoff.retained &&
+			!frameUnchanged &&
+			!liveTailPresent &&
+			mapping.suffix === undefined &&
+			retainedDelta >= 0 &&
+			retainedDelta <= retainedBodyRowsInViewport;
+		const repaintViewport = (out: string): string => {
+			const visible = newLines.slice(viewportTop);
+			return this.#appendAnchoredTailRows(out, visible, Math.max(0, height - visible.length));
+		};
+		let buffer = "";
+		if (frameUnchanged) {
+			// A retained handoff lets host reflow/height changes preserve the complete
+			// frame in native history plus viewport, but foreground commands can still
+			// overwrite or scroll the retained screen. Repaint the viewport in place so
+			// resumed content is restored rather than trusting the physical screen,
+			// while leaving host wrap flags intact for the retained reflowed rows.
+			const visible = newLines.slice(viewportTop);
+			buffer = this.#appendAnchoredInPlaceRows(buffer, visible, Math.max(0, height - visible.length), width);
+		} else if (retainedReplay) {
+			// Retained resize placed the old frame at the new geometry, but foreground
+			// activity may have overwritten or scrolled the physical rows. Explicitly
+			// admit the captured rows that moved above the viewport, then repaint the
+			// whole viewport in place from the new frame without admitting blank rows.
+			const admitted = newLines.slice(retainedFrontier, viewportTop);
+			if (admitted.length > 0) {
+				buffer = this.#appendAnchoredHistoryAdmission(buffer, admitted, height);
+			}
+			buffer = repaintViewport(buffer);
+		} else if (streamGrowth && handoff.height > 1) {
+			// After a host height growth from a bottom-parked cursor, the cursor sits
+			// at `handoff.height - 1 + pulledRows`. Move up by the old bottom offset
+			// to address the first row after the history pulled into the viewport,
+			// then stream the resumed suffix downward. Rows that no longer belong in
+			// the viewport are pushed into native history in order, without emitting
+			// blank rows when growth exceeds the available native history.
+			buffer += `\x1b[${handoff.height - 1}A`;
+		}
+		if (frameUnchanged || retainedReplay) {
+			// Viewport repainted above.
+		} else if (streamGrowth) {
+			buffer += "\r";
+			const rows = liveTailPresent ? newLines.slice(Math.max(mapping.start, viewportTop)) : tail;
+			buffer = this.#appendAnchoredStreamedRows(buffer, rows);
+		} else if (liveTailPresent) {
+			// Unsettled output must stay viewport-only so contraction can remove it.
+			// Restore any height-growth exposure first only when the viewport does not
+			// overlap the committed prefix, then paint the last viewport rows.
+			if (this.#handoffHeight > 0 && height > this.#handoffHeight && viewportTop >= mapping.start) {
+				if (this.#handoffHeight > 1) buffer += `\x1b[${this.#handoffHeight - 1}B`;
+				buffer += "\n".repeat(height - this.#handoffHeight);
+			}
+			buffer = this.#appendAnchoredTailRows(buffer, newLines.slice(viewportTop), 0);
+		} else if (tail.length > height) {
+			// The tail overflows the viewport: admit only its off-screen head to
+			// native history, then paint the last viewport rows from the top of the
+			// cleared screen so no blank screen rows are scrolled into history.
+			// If the pane grew during handoff, first scroll the exposed prior-history
+			// rows back out of the viewport so the tail owns the whole screen.
+			if (this.#handoffHeight > 0 && height > this.#handoffHeight) {
+				if (this.#handoffHeight > 1) buffer += `\x1b[${this.#handoffHeight - 1}B`;
+				buffer += "\n".repeat(height - this.#handoffHeight);
+			}
+			const historyRows = tail.length - height;
+			// A retained host resize already archived old-frame rows beyond the
+			// mapped frontier (for example, rows exposed by a height shrink). Start
+			// admission at that archived frontier so those rows are not duplicated in
+			// native history.
+			const admissionRows =
+				handoff.retained && mapping.suffix === undefined
+					? newLines.slice(Math.min(viewportTop, Math.max(mapping.start, retainedFrontier)), viewportTop)
+					: tail.slice(0, historyRows);
+			if (admissionRows.length > 0) {
+				buffer = this.#appendAnchoredHistoryAdmission(buffer, admissionRows, height);
+			}
+			buffer = this.#appendAnchoredTailRows(buffer, tail.slice(historyRows), 0);
+		} else {
+			// The tail fits in the viewport. Rows above it are either already
+			// pulled into the viewport by a host height growth or remain in native
+			// history, so restore only the tail without scrolling blank rows into
+			// history. If the committed boundary is a visible partial row, repaint
+			// that complete row rather than its uncommitted suffix alone.
+			const fittedTail =
+				mapping.matchedPrefix && mapping.suffix !== undefined && mapping.start >= viewportTop
+					? newLines.slice(mapping.start)
+					: tail;
+			buffer = this.#appendAnchoredTailRows(buffer, fittedTail, height - fittedTail.length);
+		}
+		const lastRow = Math.max(0, newLines.length - 1);
+		const cursorFromRow = viewportTop + height - 1;
+		const cursor = this.#cursorControlSequence(cursorPos, newLines.length, cursorFromRow);
+		buffer += cursor.seq;
+		buffer = this.#frameSynchronizedOutput(buffer);
+		const writeSucceeded = this.#writeRenderBufferAndReanchorImeCursor(buffer, cursorPos, newLines.length, () => {
+			this.#previousLines = newLines;
+			this.#previousWidth = width;
+			this.#previousHeight = height;
+			this.#manualTranscriptLineCount = nextTranscriptLineCount;
+			this.#manualSuffixLineCount = nextSuffixLineCount;
+			this.#manualFrontierSpacerLineCount = frontierSpacerLineCount;
+			this.#cursorRow = lastRow;
+			this.#hardwareCursorRow = cursor.toRow;
+			this.#viewportTopRow = Math.max(0, newLines.length - height);
+			this.#maxLinesRendered = newLines.length;
+			this.#ownedTerminalRows = newLines.length;
+			if (liveTailPresent) {
+				this.#liveTailActive = true;
+				this.#liveAdmissionRows = rawLines.slice();
+				const liveFrontier = streamGrowth
+					? streamedLiveFrontier
+					: handoff.retained
+						? Math.max(mapping.start, retainedFrontier)
+						: mapping.start;
+				this.#liveTailBaselineViewportTop = liveFrontier;
+				this.#nativeScrollbackViewportTop = liveFrontier;
+			} else {
+				this.#nativeScrollbackViewportTop =
+					frameUnchanged || retainedReplay || streamGrowth
+						? viewportTop
+						: Math.max(viewportTop, mapping.start - heightGrowth);
+				this.#durableLineCount = newLines.length;
+				this.#durableRenderedLines = newLines.slice();
+				this.#durableRawLines = rawLines.slice();
+			}
+			if (this.#virtualViewport) this.#latestRaw = rawLines.slice();
+			this.#latestRenderedLines = newLines.slice();
+			this.#kittyPlacementSpans = this.#kittyCommittedPlacementsAfterPaint(
+				[],
+				nextKittyPlacementSpans,
+				{ deletedKeys: new Set<string>(), output: "" },
+				[{ top: mapping.start, bottom: newLines.length }],
+			);
+			this.#restartViewportRepaintPending = false;
+			this.#restartNeedsClear = false;
+			this.#handoffHeight = 0;
+			this.#restartDurableLineCount = 0;
+			this.#restartDurableRenderedLines = [];
+			this.#restartDurableRawLines = [];
+			this.#restartDurableWidth = 0;
+			this.#scrollbackResumeViewportTop = undefined;
+			this.#suffixContractionFrontier = false;
+			this.#nativeScrollbackAdmissionPending = false;
+			this.#compactReplayFrontier = false;
+			this.#transcriptIdentityReplaced = false;
+			this.#liveOverlapEnd = 0;
+			this.#partialLaneRow =
+				(heightGrowth === 0 || mapping.start < viewportTop) &&
+				mapping.suffix !== undefined &&
+				mapping.prefix !== undefined
+					? { row: mapping.start - this.#leadingToolRows, prefix: mapping.prefix }
+					: undefined;
+			this.#refreshPaintedLiveViewportObservation(height);
+		});
+		if (writeSucceeded) this.#anchoredHandoff = undefined;
+		return "done";
+	}
+
 	#repaintViewportFromLines(
 		lines: string[],
 		width: number,
@@ -6976,6 +7555,21 @@ export class TUI extends Container {
 		this.#latestRenderedSuffixLineCount = nextSuffixLineCount;
 		this.#latestRenderedFrontierSpacerLineCount = frontierSpacerLineCount;
 		this.#latestRenderedPlacementOwners = placementOwners;
+		if (initialRender && this.#anchoredHandoff) {
+			const outcome = this.#tryCompleteAnchoredHandoffResume(
+				newLines,
+				rawLines,
+				width,
+				height,
+				cursorPos,
+				nextTranscriptLineCount,
+				nextSuffixLineCount,
+				frontierSpacerLineCount,
+				nextKittyPlacementSpans,
+				liveTailPresent,
+			);
+			if (outcome === "done") return;
+		}
 		const naturalViewportTop = Math.max(0, newLines.length - height);
 		const priorLogicalLineCount = Math.max(this.#previousLines.length, this.#maxLinesRendered);
 		if (this.#transcriptIdentityResetPending) {
@@ -7649,7 +8243,6 @@ export class TUI extends Container {
 					this.#restartDurableRenderedLines = [];
 					this.#restartDurableRawLines = [];
 					this.#restartDurableWidth = 0;
-					this.#handoffHeight = 0;
 					this.#restartViewportRepaintPending = false;
 				}
 				if (this.#widthSettleRepairPending) {
@@ -7708,7 +8301,6 @@ export class TUI extends Container {
 					this.#restartDurableRenderedLines = [];
 					this.#restartDurableRawLines = [];
 					this.#restartDurableWidth = 0;
-					this.#handoffHeight = 0;
 					this.#restartViewportRepaintPending = false;
 				}
 				return;
