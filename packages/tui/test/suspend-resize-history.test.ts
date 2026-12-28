@@ -796,6 +796,38 @@ describe("suspend and pane resize history handoff", () => {
 		}
 	});
 
+	it("advances the live-tail frontier past rows archived by a retained shrink", async () => {
+		const { term, tui, body, expected, joined } = createAnchoredTui(80, 24);
+		let liveRows: string[] = [];
+		let settled = true;
+		body.addChild({
+			render: (width: number) => wrapRows(liveRows, width),
+			isTranscriptSettled: () => settled,
+			invalidate() {},
+		});
+		try {
+			await startAnchored(term, tui);
+			tui.suspend();
+			await term.flush();
+			term.resize(80, 22);
+			settled = false;
+			liveRows = Array.from({ length: 8 }, (_, index) => `L${String(index).padStart(2, "0")}:`.padEnd(80, "z"));
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			tui.start();
+			await settleRender(term);
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+
+			liveRows = [];
+			settled = true;
+			tui.setViewportOutputSource({ identity: "chat", revision: 3n });
+			await settleRender(term);
+			expect(joined()).toBe(expected());
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("remaps the pending manual handoff frontier before following a live tail", async () => {
 		const { term, tui, body, textRows } = createAnchoredTui(80, 24);
 		let liveRows: string[] = [];

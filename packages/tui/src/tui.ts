@@ -6239,7 +6239,11 @@ export class TUI extends Container {
 			if (liveTailPresent) {
 				this.#liveTailActive = true;
 				this.#liveAdmissionRows = rawLines.slice();
-				const liveFrontier = frameUnchanged ? mapping.start : streamGrowth ? streamedLiveFrontier : mapping.start;
+				const liveFrontier = streamGrowth
+					? streamedLiveFrontier
+					: handoff.retained
+						? Math.max(mapping.start, retainedFrontier)
+						: mapping.start;
 				this.#liveTailBaselineViewportTop = liveFrontier;
 				this.#nativeScrollbackViewportTop = liveFrontier;
 			} else {
