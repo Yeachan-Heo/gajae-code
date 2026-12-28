@@ -765,7 +765,10 @@ function pseudoPayloadEqualsReal(pseudo: ToolCallLike, real: ToolCallLike, inten
  * merge a standalone pseudo-call's intent into an adjacent real call, otherwise
  * infer the real tool from its argument shape when unambiguous, otherwise drop
  * an intent-only leak. Unresolved calls are left intact for the agent loop to
- * report as a missing tool name rather than a generic unknown tool.
+ * report as a missing tool name rather than a generic unknown tool. Their
+ * original pseudo-tool name is preserved so persisted history never carries a
+ * schema-invalid empty function name; `isMissingToolName` still treats it as
+ * missing.
  */
 export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 	calls: readonly T[],
@@ -792,8 +795,6 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 		if (normalizeCallNameForRepair(call, options.offeredNames, exactIdentities, intentField)) stats.changed = true;
 	}
 
-	const isPseudoIndex = (index: number): boolean =>
-		isIntentPseudoToolName(items[index].name, intentField, exactIdentities);
 	const isMissingName = (name: string): boolean => isMissingToolName(name, intentField, exactIdentities);
 	const canMutate = (call: ToolCallLike): boolean => options.isCallMutable?.(call) ?? true;
 	const targetIntentFieldFor = (target: ToolCallLike): string =>
@@ -837,7 +838,6 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 			if (incomplete) {
 				unresolved.push(call);
 				stats.unresolved += 1;
-				if (isPseudoIndex(i) && canMutate(call)) call.name = "";
 				continue;
 			}
 			// Payload-bearing pseudo-calls must resolve by schema, never by
@@ -975,9 +975,6 @@ export function repairIntentPseudoToolCallList<T extends ToolCallLike>(
 
 		unresolved.push(call);
 		stats.unresolved += 1;
-		// `_i` is never a usable tool name; mark the name so downstream checks see
-		// it as missing rather than a legitimate tool named after a parameter.
-		if (isPseudoIndex(i) && canMutate(call)) call.name = "";
 	}
 
 	const kept = items.filter((_, index) => !removed.has(index));
