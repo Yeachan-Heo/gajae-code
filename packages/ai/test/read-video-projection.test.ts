@@ -95,6 +95,20 @@ function itemKind(item: Record<string, unknown>): string {
 }
 
 describe("read video_file projection", () => {
+	test("ignores damaged video records without dropping the next frame reservation", () => {
+		const valid = makeReadResult("valid", makeReference(), [{ timestamp_seconds: 1, image_url: selectedFrame }]);
+		for (const missing of ["output", "reference"]) {
+			const damaged: ToolResultMessage = JSON.parse(
+				JSON.stringify(valid, (key, value) => (key === missing ? undefined : value)),
+			);
+			for (const purpose of ["video-read", "audio-admission"] as const) {
+				expect(getVideoMediaBudget([damaged, valid], purpose, "native").remainingInlineBytes).toBe(
+					MAX_VIDEO_INLINE_BYTES - selectedFrame.length,
+				);
+			}
+		}
+	});
+
 	test("reserves only the active transport's read frames after switching models", () => {
 		const frames = [{ timestamp_seconds: 0, image_url: previewFrame }];
 		const preview = makeReference({ codexPreview: { durationSeconds: 1, width: 10, height: 10, frames } });

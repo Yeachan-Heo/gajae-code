@@ -92,12 +92,16 @@ export function getVideoMediaBudget(
 		if (includeRecordings && "providerMetadata" in message && message.providerMetadata?.type === "audio_read") {
 			budget.consume(message.providerMetadata.output.audio_url, true);
 		}
-		if ("providerMetadata" in message && message.providerMetadata?.type === "video_file") {
+		if (
+			"providerMetadata" in message &&
+			message.providerMetadata?.type === "video_file" &&
+			message.providerMetadata.output?.reference?.type === "video"
+		) {
 			const { reference, frames } = message.providerMetadata.output;
 			const preview = reference.codexPreview;
 			const transport = preview === undefined ? "native" : "codex";
 			if (!message.isError && message.toolName === "read" && (!route || route === transport)) {
-				const samples = typeof preview === "object" ? preview.frames : frames;
+				const samples = typeof preview === "object" ? preview?.frames : frames;
 				if (samples?.length) budget.consumeRead({ frames: samples });
 			}
 		}
