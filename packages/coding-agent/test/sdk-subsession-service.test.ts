@@ -32,7 +32,7 @@ function childFixture(sessionId: string) {
 		turnId: `${sessionId}-turn`,
 	});
 	const listeners = new Set<() => void>();
-	const prompts: { text: string; clientRef: string }[] = [];
+	const prompts: { text: string; clientRef: string; expectedTurn?: SubsessionTurn | null }[] = [];
 	const cancellations: SubsessionTurn[] = [];
 	let closes = 0;
 	let lookups = 0;
@@ -42,8 +42,8 @@ function childFixture(sessionId: string) {
 		cwd: "/workspace",
 		transcriptRef: `session:${sessionId}`,
 		initialTurn,
-		prompt: async (text, clientRef) => {
-			prompts.push({ text, clientRef });
+		prompt: async (text, clientRef, expectedTurn) => {
+			prompts.push({ text, clientRef, expectedTurn });
 			return { clientRef, commandId: `${clientRef}-command`, turnId: `${clientRef}-turn` };
 		},
 		steer: async () => "queued",
@@ -1153,6 +1153,23 @@ describe("SubsessionService ownership and observation", () => {
 		await expect(service.cancel(receipt.handle, { scope: "turn", turn: forged })).rejects.toThrow("did not submit");
 		expect(fixture.lookups).toBe(0);
 		expect(fixture.cancellations).toHaveLength(0);
+		await service.dispose();
+	});
+
+	test("prompt forwards an idle fence and binds it to the request key", async () => {
+		const first = childFixture("one");
+		const second = childFixture("two");
+		let count = 0;
+		const service = new SubsessionService({
+			spawn: async () => (count++ === 0 ? first.child : second.child),
+		});
+		const a = await service.spawn(seed);
+		const b = await service.spawn({ ...seed, requestKey: "tool-call-2" });
+		await service.prompt(a.handle, "continue", "idle", null);
+		expect(first.prompts).toEqual([{ text: "continue", clientRef: expect.any(String), expectedTurn: null }]);
+		expect(() => service.prompt(a.handle, "continue", "forged", b.initialTurn)).toThrow("did not submit");
+		expect(() => service.prompt(a.handle, "continue", "idle", a.initialTurn)).toThrow("different prompt");
+		expect(first.prompts).toHaveLength(1);
 		await service.dispose();
 	});
 

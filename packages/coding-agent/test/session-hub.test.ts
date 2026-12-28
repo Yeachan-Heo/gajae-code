@@ -68,7 +68,7 @@ test("inline help follows active context and never takes input from the child", 
 	expect(view()).toContain("j/k:select");
 	keys("?", "j", "\r", "i", "?");
 	expect(view()).not.toContain("Tab/Shift");
-	expect(view()).toContain("Enter:send");
+	expect(view()).toContain("Enter:queue steer");
 	keys(esc, esc, "\t", "\r", "j", "j", "j", "j", "\r");
 	expect(view()).not.toContain("Tab/Shift");
 	expect(view()).toContain("y:confirm");
@@ -83,11 +83,11 @@ test("hub forwards transcript clicks to the session viewer below its header", ()
 	expect(calls).toHaveLength(0);
 	keys("j", "\r");
 	hub.render(80);
-	hub.handleMouse({ kind: "click", button: 0, x: 1, y: 1, localX: 1, localY: 1 });
+	hub.handleMouse({ kind: "click", button: 0, x: 1, y: 5, localX: 1, localY: 5 });
 	expect(calls).toHaveLength(0);
-	hub.handleMouse({ kind: "click", button: 0, x: 1, y: 4, localX: 1, localY: 4 });
+	hub.handleMouse({ kind: "click", button: 0, x: 1, y: 6, localX: 1, localY: 6 });
 	expect(calls).toHaveLength(1);
-	expect(calls[0]?.localY).toBe(3);
+	expect(calls[0]?.localY).toBe(1);
 });
 test("job links resolve exact details and unavailable targets do not open another row", () => {
 	expect(fixture("Jobs", "watch").view()).toContain("compiling");
@@ -215,7 +215,7 @@ test("roster survives empty startup; tab switches retain target, input owns arro
 	keys(esc, "[", "i");
 	expect(view()).toContain("draft");
 	keys(back, back);
-	expect(view()).toContain("> [Task]");
+	expect(view()).toContain("> Subagent #0 [Task] [Running]");
 	expect(actions).toEqual(["ack"]);
 	keys(back);
 	expect(actions).toEqual(["ack", "editor"]);
@@ -266,6 +266,39 @@ test("IRC counts only unseen retained observations and scrolls back without losi
 	expect(ledger.unreadCount).toBe(0);
 });
 
+test("hub hints list every configured observe shortcut with one Esc presentation", () => {
+	const registry = new SessionObserverRegistry();
+	registry.setMainSession();
+	const sessions = new SessionObserverOverlayComponent(registry, () => {}, [], { startOnRoster: true });
+	const hub = new SessionHub(
+		sessions,
+		new IrcObservationLedger(),
+		undefined,
+		["ctrl+s", "ctrl+o"],
+		{ close() {}, requestRender() {} },
+		"Jobs",
+		undefined,
+		{ formatKey: key => (key === "ctrl+s" ? "Ctrl+S" : key === "ctrl+o" ? "Ctrl+O" : key) },
+	);
+	const view = Bun.stripANSI(hub.render(120).join("\n"));
+	expect(view).toContain("Esc/Ctrl+S/Ctrl+O:main");
+	hub.dispose();
+	const escapedRegistry = new SessionObserverRegistry();
+	escapedRegistry.setMainSession();
+	const escapedSessions = new SessionObserverOverlayComponent(escapedRegistry, () => {}, [], { startOnRoster: true });
+	const escapedHub = new SessionHub(
+		escapedSessions,
+		new IrcObservationLedger(),
+		undefined,
+		["escape", "ctrl+s"],
+		{ close() {}, requestRender() {} },
+		"Jobs",
+		undefined,
+		{ formatKey: key => (key === "ctrl+s" ? "Ctrl+S" : key) },
+	);
+	expect(Bun.stripANSI(escapedHub.render(120).join("\n"))).toContain("Esc/Ctrl+S:main");
+	escapedHub.dispose();
+});
 test("failed subsession cards show local admission reasons without backend output or a Hub target", async () => {
 	for (const [code, message] of [
 		["capacity", "Subsession capacity has been reached."],
