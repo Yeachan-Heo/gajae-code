@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
@@ -27,6 +28,41 @@ async function makeRoot(): Promise<string> {
 	roots.push(root);
 	return root;
 }
+
+it.skipIf(process.platform !== "darwin")(
+	"keeps the same-byte winner installed after the path-backed append check",
+	async () => {
+		const root = await makeRoot();
+		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), root);
+		try {
+			const file = path.join(root, "session.jsonl");
+			const winner = path.join(root, "winner");
+			await Bun.write(file, "unchanged\n");
+			await Bun.write(winner, "unchanged\n");
+			const winnerStat = await fs.stat(winner, { bigint: true });
+			const expected = store.captureBoundedAppendExpectation("session.jsonl");
+			if (!expected) throw new Error("Missing expectation");
+			let swapped = false;
+			const raced = {
+				...expected,
+				get sha256() {
+					// The descriptor has already been captured. Swap the name before the copy.
+					if (!swapped) fsSync.renameSync(winner, file);
+					swapped = true;
+					return expected.sha256;
+				},
+			};
+			expect(() => store.appendExpectedSync("session.jsonl", Buffer.from("suffix\n"), raced)).toThrow(
+				/identity_mismatch/,
+			);
+			expect(swapped).toBe(true);
+			expect((await fs.stat(file, { bigint: true })).ino).toBe(winnerStat.ino);
+			expect(await Bun.file(file).text()).toBe("unchanged\n");
+		} finally {
+			store.close();
+		}
+	},
+);
 
 it("throws the typed pre-write rejection when the append expectation no longer matches", async () => {
 	const root = await makeRoot();

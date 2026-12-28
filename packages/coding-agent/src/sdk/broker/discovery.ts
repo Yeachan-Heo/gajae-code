@@ -442,6 +442,14 @@ export interface BrokerDiscovery {
 	 * rejects them as `unknown_operation`.
 	 */
 	exitReceipts?: 1;
+	/**
+	 * The broker serves the hosted-subsession operations (enrollment, spawn, turn
+	 * control). Absent on a broker built before them: `ensureBroker` replaces it,
+	 * also when its package version is the same, so hosted subsessions are not
+	 * routed to a transport that rejects `subsession.enroll` as
+	 * `unknown_operation` after the grant is already revoked.
+	 */
+	subsessions?: 1;
 	host: "127.0.0.1";
 	port: number;
 	url: string;

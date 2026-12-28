@@ -825,10 +825,10 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 				"release than this loader — reinstall to re-sync.",
 		);
 	}
-	if (typeof bindings.__piNativesPublishOutcomeV1 !== "function") {
+	if (typeof bindings.__piNativesPublishOutcomeV3 !== "function") {
 		throw new Error(
-			`Loaded ${candidate} but it lacks retained-publish capability sentinel ` +
-			"`__piNativesPublishOutcomeV1`; trying the next compatible artifact.",
+			`Loaded ${candidate} but it lacks publication-receipt capability sentinel ` +
+			"`__piNativesPublishOutcomeV3`; trying the next compatible artifact.",
 		);
 	}
 	if (typeof bindings.__gjcInstallTokioRuntime !== "function") {
@@ -855,6 +855,18 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 	}
 	if (typeof bindings.__piNativesConfinedFsV1 !== "function") {
 		throw new Error(`Loaded ${candidate} but it lacks required confined filesystem capability.`);
+	}
+	if (typeof bindings.publishLinkedFileNoReplace !== "function") {
+		throw new Error(`Loaded ${candidate} but it lacks required link receipt capability \`publishLinkedFileNoReplace\`.`);
+	}
+	if (typeof bindings.publishLinkedFileNoReplaceAsync !== "function") {
+		throw new Error(`Loaded ${candidate} but it lacks required link receipt capability \`publishLinkedFileNoReplaceAsync\`.`);
+	}
+	const root = bindings.RecoveryFsRoot;
+	if (typeof root !== "function" || typeof root.prototype?.renameManagedFileNoReplaceAsync !== "function") {
+		throw new Error(
+			`Loaded ${candidate} but it lacks required retained rename capability \`RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync\`.`,
+		);
 	}
 }
 

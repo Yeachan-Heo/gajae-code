@@ -9,6 +9,7 @@ import {
 	RemoteAuthCredentialStore,
 	SqliteAuthCredentialStore,
 } from "./auth-storage";
+import { createRowScopedAuthCredentialStore, type HostedChildCredentialScope } from "./row-scoped-credential-store";
 import {
 	brokerCredentialStoreIdentity,
 	resolveStartupAuthConfig,
@@ -94,6 +95,7 @@ function rejectDuplicateCredentialPreferences(storage: AuthStorage, agentDir: st
 export async function discoverAuthStorage(
 	agentDir: string = getAgentDir(),
 	startupAuth?: StartupAuthConfigSnapshot,
+	credentialScope?: HostedChildCredentialScope,
 ): Promise<AuthStorage> {
 	const resolvedStartupAuth = startupAuth ?? (await resolveStartupAuthConfig(agentDir));
 	const brokerConfig = resolvedStartupAuth.broker;
@@ -134,12 +136,13 @@ export async function discoverAuthStorage(
 		// when the broker doesn't serve a provider's credentials.
 		let storage: AuthStorage;
 		try {
-			const store = new HybridAuthCredentialStore({
+			const hybridStore = new HybridAuthCredentialStore({
 				broker: brokerStore,
 				...(localStore ? { local: localStore } : { localPath: dbPath }),
 			});
+			const store = credentialScope ? createRowScopedAuthCredentialStore(hybridStore, credentialScope) : hybridStore;
 			// Report unresolved revocations; the broker protocol cannot safely replay ID-only disables.
-			await store.retryPendingRevocations();
+			await hybridStore.retryPendingRevocations();
 			storage = new AuthStorage(store, {
 				configValueResolver: resolveApiKeyConfigValue,
 				sourceLabel: `broker ${brokerConfig.url}`,
@@ -160,13 +163,25 @@ export async function discoverAuthStorage(
 	const dbPath = getAgentDbPath(agentDir);
 	let storage: AuthStorage;
 	try {
-		storage = await AuthStorage.create(dbPath, {
-			configValueResolver: resolveApiKeyConfigValue,
-			sourceLabel: `local ${dbPath}`,
-			credentialRankingMode,
-			credentialPreferences,
-			credentialStoreIdentity: resolvedStartupAuth.credentialStoreIdentity,
-		});
+		if (credentialScope) {
+			const localStore = await SqliteAuthCredentialStore.open(dbPath);
+			const store = createRowScopedAuthCredentialStore(localStore, credentialScope);
+			storage = new AuthStorage(store, {
+				configValueResolver: resolveApiKeyConfigValue,
+				sourceLabel: `local ${dbPath}`,
+				credentialRankingMode,
+				credentialPreferences,
+				credentialStoreIdentity: resolvedStartupAuth.credentialStoreIdentity,
+			});
+		} else {
+			storage = await AuthStorage.create(dbPath, {
+				configValueResolver: resolveApiKeyConfigValue,
+				sourceLabel: `local ${dbPath}`,
+				credentialRankingMode,
+				credentialPreferences,
+				credentialStoreIdentity: resolvedStartupAuth.credentialStoreIdentity,
+			});
+		}
 	} catch (error) {
 		// A read-only home (or agent dir) fails here first at startup (#8074). With an
 		// existing database the denial surfaces as a SQLite code instead of an errno.
