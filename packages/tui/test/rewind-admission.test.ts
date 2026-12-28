@@ -340,8 +340,15 @@ describe("anchored conversation during normal CLI interaction", () => {
 		});
 	}
 
-	for (const shape of ["short", "ordinary", "narrower", "tab reset"] as const) {
-		it(`does not double-scroll when a split grows (${shape})`, async () => {
+	for (const [shape, cursor] of [
+		["short", "bottom"],
+		["short", "editor"],
+		["ordinary", "bottom"],
+		["narrower", "bottom"],
+		["narrower", "editor"],
+		["tab reset", "bottom"],
+	] as const) {
+		it(`does not double-scroll when a split grows (${shape}, ${cursor})`, async () => {
 			const wrapping = shape === "narrower";
 			const term = new VirtualTerminal(wrapping ? 80 : 40, 12, { isProcessTerminal: true });
 			const tui = new TUI(term, undefined, { widthSettleMs: 5 });
@@ -352,7 +359,10 @@ describe("anchored conversation during normal CLI interaction", () => {
 			let busy = wrapping || shape === "tab reset";
 			const originalTabWidth = getDefaultTabWidth();
 			const footer = {
-				render: () => [...(busy ? ["working", "cancel"] : []), "editor", `${CURSOR_MARKER}border`],
+				render: () => [
+					...(busy ? ["working", "cancel"] : []),
+					...(cursor === "bottom" ? ["editor", `${CURSOR_MARKER}border`] : [`${CURSOR_MARKER}editor`, "border"]),
+				],
 				invalidate() {},
 			};
 			chat.addChild({

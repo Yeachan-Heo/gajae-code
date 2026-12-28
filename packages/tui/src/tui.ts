@@ -5701,7 +5701,10 @@ export class TUI extends Container {
 		if (this.#handoffHeight) {
 			for (let row = end; row < top + oldHeight; row++) physical.push({ row, column: 0 });
 		}
-		const capacity = this.#handoffHeight ? Math.min(oldHeight, height) : height;
+		// With the editor above the border, growth appends unused rows
+		// below the masked page. Those cells do not absorb its reflow.
+		const growsBelowMask = this.#liveOverlapEnd > top && this.#hardwareCursorRow < top + oldHeight - 1;
+		const capacity = this.#handoffHeight || growsBelowMask ? Math.min(oldHeight, height) : height;
 		const first = Math.max(0, physical.length - capacity);
 		const { row, column } = physical[first] ?? { row: top, column: 0 };
 		const prefix = column ? laneText(lines[row], column) : undefined;
@@ -7212,6 +7215,9 @@ export class TUI extends Container {
 					const down = oldBottom - hardwareCursorRow + masked;
 					const move = down > 0 ? `\x1b[${down}B` : "";
 					if (!this.#beginScrollbackFrame() || !this.#writeTerminal(move + "\r\x1bD".repeat(within))) return;
+					// The repaint must not move down from the old IME anchor a
+					// second time when extending past the previously owned rows.
+					this.#hardwareCursorRow = oldBottom + within;
 				}
 			}
 			const maskBoundary = this.#nativeScrollbackViewportTop;
