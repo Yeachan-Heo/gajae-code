@@ -5,6 +5,7 @@ import * as path from "node:path";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import type { AssistantMessage } from "@gajae-code/ai/core";
 import type { AsyncJobManager } from "../src/async/job-manager";
+import { Settings } from "../src/config/settings";
 import * as focus from "../src/modes/components/session-observer-overlay";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
 import { SelectorController } from "../src/modes/controllers/selector-controller";
@@ -14,7 +15,10 @@ import type { InteractiveModeContext } from "../src/modes/types";
 import { TASK_SUBAGENT_EVENT_CHANNEL, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../src/task/types";
 import { EventBus } from "../src/utils/event-bus";
 
-beforeAll(() => initTheme());
+beforeAll(async () => {
+	initTheme();
+	await Settings.init({ inMemory: true });
+});
 function setup() {
 	const bus = new EventBus();
 	const registry = new SessionObserverRegistry();
@@ -50,9 +54,9 @@ describe("focused sub-session", () => {
 		overlay.handleInput("\r");
 		expect(sent).toEqual([]);
 		expect(overlay.render(80).join("\n")).toContain("[paused]");
-		overlay.handleInput("]");
-		expect(overlay.render(80).join("\n")).toContain("[GJC] [closed]");
 		overlay.handleInput("[");
+		expect(overlay.render(80).join("\n")).toContain("[GJC] [closed]");
+		overlay.handleInput("]");
 		bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "b", status: "started" });
 		overlay.refreshFromRegistry();
 		overlay.handleInput("i");
@@ -85,7 +89,7 @@ describe("focused sub-session", () => {
 		overlay.handleInput("s");
 		expect(view()).toContain("Sessions [3]");
 		expect(view()).toContain("[Task]");
-		for (let i = 0; i < 3; i++) overlay.handleInput("j");
+		for (let i = 0; i < 1; i++) overlay.handleInput("j");
 		hosted = [{ ...child, sessionId: "other", label: "Another" }, child];
 		overlay.handleInput("\r");
 		expect(view()).toContain("Hosted");
@@ -245,7 +249,7 @@ describe("focused sub-session", () => {
 		});
 		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"]);
 		overlay.focusSession("a");
-		expect(overlay.render(100).join("\n")).toContain("partial output");
+		expect(Bun.stripANSI(overlay.render(100).join("\n"))).toContain("Read a.ts");
 		emit(bus, "a", { type: "tool_execution_end", toolCallId: "t", toolName: "read", result: { content: [] } });
 		expect(registry.getSessions().find(s => s.id === "a")?.liveTools?.size).toBe(0);
 	});

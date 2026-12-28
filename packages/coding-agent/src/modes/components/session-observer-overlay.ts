@@ -1,10 +1,13 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
-import type { ToolCall, ToolResultMessage } from "@gajae-code/ai/core";
-import { Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@gajae-code/tui";
-import { formatDuration, formatNumber, sanitizeDisplayLine, sanitizeText } from "@gajae-code/utils";
+import type { AgentMessage, AgentTool } from "@gajae-code/agent-core";
+import type { AssistantMessage, ToolCall, ToolResultMessage } from "@gajae-code/ai/core";
+import { type Component, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@gajae-code/tui";
+import { formatDuration, formatNumber, getProjectDir, sanitizeDisplayLine, sanitizeText } from "@gajae-code/utils";
 import type { AsyncJobManager } from "../../async/job-manager";
 import type { KeyId } from "../../config/keybindings";
+import { settings } from "../../config/settings";
+import type { MessageRenderer } from "../../extensibility/extensions/types";
 import type { HostedFocusTarget, HostedSessionSummary } from "../../sdk/subsession-service";
 import { isSilentAbort } from "../../session/messages";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-manager";
@@ -21,11 +24,19 @@ import {
 } from "../hub-model";
 import type { ObservableSession, SessionObserverRegistry } from "../session-observer-registry";
 import { theme } from "../theme/theme";
+import { AssistantMessageComponent } from "./assistant-message";
+import { HubComposer } from "./hub-composer";
 import {
 	buildToolTranscriptEntry,
 	composeToolText,
 	createToolTranscriptRenderDescriptor,
 } from "./tool-transcript-format";
+import {
+	buildTranscriptComponents,
+	type TranscriptBuildBlock,
+	type TranscriptRenderHost,
+	type TranscriptRenderUi,
+} from "./transcript-components";
 import {
 	type TranscriptViewerEntry,
 	TranscriptViewerOverlay,
@@ -33,6 +44,21 @@ import {
 } from "./transcript-viewer-overlay";
 
 type HostedRow = HostedSessionSummary | HostedFocusTarget;
+
+export interface ObserverRenderOptions {
+	ui?: TranscriptRenderUi;
+	cwd?: string | (() => string);
+	getToolByName?: (name: string) => AgentTool | undefined;
+	getMessageRenderer?: (customType: string) => MessageRenderer | undefined;
+	hideThinkingBlock?: boolean;
+	toolOutputExpanded?: boolean;
+	showImages?: boolean;
+	readToolResultPreview?: boolean;
+	editFuzzyThreshold?: number;
+	editAllowFuzzy?: boolean;
+	observerShortcut?: string;
+	parentAgentId?: string;
+}
 type HubRow = {
 	key: string;
 	kind: "Main" | HubSessionKind;
@@ -48,6 +74,14 @@ function hostedKey(child: HostedRow) {
 }
 function singleLine(text: string): string {
 	return sanitizeDisplayLine(text).replace(/\t/g, " ");
+}
+
+function optionalSetting<T>(read: () => T, fallback: T): T {
+	try {
+		return read();
+	} catch {
+		return fallback;
+	}
 }
 const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
@@ -142,6 +176,8 @@ function recordProjectionCounter(
 	if (__sessionObserverProjectionCounters.enabled) __sessionObserverProjectionCounters[counter] += amount;
 }
 
+const EMPTY_SESSION_ENTRIES: readonly SessionMessageEntry[] = [];
+
 /** Session-observer adapter. The shared viewer owns navigation and fold state. */
 export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#registry: SessionObserverRegistry;
@@ -162,8 +198,19 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#drafts = new Map<string, string>();
 	#cache?: ObserverCache;
 	#rosterKey?: string;
-	#composer = new Input();
+	#composer = new HubComposer();
 	#composing = false;
+	#renderOptions: ObserverRenderOptions = {};
+	#richSource?: readonly SessionMessageEntry[];
+	#richLiveMessage?: AssistantMessage;
+	#richLiveMessageSig = "";
+	#richLiveSig = "";
+	#richEntries: TranscriptViewerEntry[] = [];
+	#richComponents: Component[] = [];
+	#expandedBlocks = new Set<string>();
+	#recency = new Map<string, number>();
+	#recencySeq = 0;
+	#previewQueued = false;
 	readonly #startOnRoster: boolean;
 
 	get composing(): boolean {
@@ -233,6 +280,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			service?: FocusService;
 			intervene?: (id: string, text: string) => Promise<void>;
 			requestRender?: () => void;
+			render?: ObserverRenderOptions;
 		} = {},
 	) {
 		// The option closures run during the base constructor's initial refresh,
@@ -268,6 +316,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#observeKeys = observeKeys;
 		this.#intervene = options.intervene;
 		this.#requestRender = options.requestRender ?? (() => {});
+		this.#renderOptions = options.render ?? {};
 		this.#composer.onEscape = () => {
 			this.#composing = false;
 			this.#recipient = undefined;
@@ -283,10 +332,26 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return;
 		}
 		const recent = this.#mostRecent();
-		this.#selectedKey = recent ? `Task:${recent.id}` : this.#rows().find(row => row.key !== "main")?.key;
+		this.#selectedKey = recent ? `Task:${recent.id}` : this.#defaultChildKey();
 		if (!this.#selectedKey) queueMicrotask(onDone);
 		this.#refreshCurrentSource();
 		this.#pollHostedStates();
+	}
+	#recordRecency(keys: readonly string[]): void {
+		const present = new Set(keys);
+		for (const key of [...this.#recency.keys()]) {
+			if (!present.has(key)) this.#recency.delete(key);
+		}
+		for (const key of keys) {
+			if (key !== "main" && !this.#recency.has(key)) this.#recency.set(key, ++this.#recencySeq);
+		}
+	}
+	#sortByRecency<T extends { key: string }>(rows: readonly T[]): T[] {
+		const main = rows.filter(row => row.key === "main");
+		const children = rows
+			.filter(row => row.key !== "main")
+			.sort((a, b) => (this.#recency.get(b.key) ?? 0) - (this.#recency.get(a.key) ?? 0));
+		return [...main, ...children];
 	}
 	#rows() {
 		const rows = this.#registry.getSessions().map(session => ({
@@ -298,7 +363,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				key: hostedKey(child),
 				text: `[GJC] [${child.hostState}] ${child.label} (${child.sessionId})`,
 			});
-		return rows;
+		this.#recordRecency(rows.map(row => row.key));
+		return this.#sortByRecency(rows);
 	}
 	#hostedPollPending(): boolean {
 		return (this.#hosted?.() ?? []).some(child => {
@@ -404,7 +470,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				hostState: child.hostState,
 			});
 		}
-		return rows;
+		this.#recordRecency(rows.map(row => row.key));
+		return this.#sortByRecency(rows);
 	}
 	#task(): ObservableSession | undefined {
 		return this.#registry
@@ -424,13 +491,33 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	get onRoster(): boolean {
 		return this.#rosterKey !== undefined;
 	}
-	#focus(key: string): void {
+	#sessionForSource(): ObservableSession | undefined {
+		if (this.#selectedKey === "main") return this.#registry.getSessions().find(session => session.kind === "main");
+		return this.#task();
+	}
+	#scheduleRosterPreview(): void {
+		if (this.#previewQueued) return;
+		this.#previewQueued = true;
+		queueMicrotask(() => {
+			this.#previewQueued = false;
+			if (this.#disposed || this.#rosterKey === undefined || this.#composing) return;
+			this.#focus(this.#rosterKey, { preview: true });
+			this.#requestRender();
+		});
+	}
+	#applyRosterPreview(key: string | undefined): void {
+		if (!key || this.#composing || key === this.#selectedKey) return;
+		if (this.#rosterKey !== undefined && !this.#rows().some(row => row.key === key)) return;
+		this.#previewQueued = false;
+		this.#focus(key, { preview: true });
+	}
+	#focus(key: string, options: { preview?: boolean } = {}): void {
 		if (this.#composing || !this.#rows().some(row => row.key === key)) return;
-		if (key === "main") {
+		if (key === "main" && !options.preview) {
 			this.#onDone();
 			return;
 		}
-		this.#rosterKey = undefined;
+		if (!options.preview) this.#rosterKey = undefined;
 		if (this.#selectedKey === key) return;
 		if (this.#selectedKey) {
 			this.#drafts.set(this.#selectedKey, this.#composer.getValue());
@@ -444,6 +531,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 
 		this.#notice = "";
 		this.#cache = undefined;
+		this.#clearRichEntries();
 		this.resetSourceState();
 		this.#refreshCurrentSource();
 		const view = this.#views.get(key);
@@ -456,6 +544,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			this.#hostedPollTimer = undefined;
 		}
 		this.#detail?.dispose();
+		this.#clearRichEntries();
+		this.#composer.dispose();
 	}
 	#child() {
 		return this.#hosted?.().find(row => hostedKey(row) === this.#selectedKey);
@@ -478,6 +568,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		detail.service.assertFocus(detail.target);
 	}
 	#unavailableReason(): string {
+		if (this.#selectedKey === "main") return "Main session is running underneath; Esc restores the editor.";
 		if (this.#selectedKey?.startsWith("GJC:")) {
 			const child = this.#child();
 			if (!child) return "Session target is unavailable; draft retained.";
@@ -579,17 +670,14 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				...(child
 					? [`cwd: ${child.cwd}`, "Last recorded host state only. Transcript and controls unavailable."]
 					: []),
-				"[/]:cycle  s:sessions  Esc:roster",
+				...(this.#composing ? this.#renderComposer(width) : []),
 			].map(line);
 		}
 		const lines = super.render(width);
 		const footer: string[] = [];
 		if (this.#notice) footer.push(line(this.#notice));
-		if (this.#composing) {
-			footer.push(line(`${this.composerLabel} — ${this.hubHint()}`));
-			this.#composer.focused = true;
-			footer.push(...this.#composer.render(width));
-		}
+		if (this.#composing) footer.push(...this.#renderComposer(width));
+		if (footer.length === 0) return lines;
 		return [...lines.slice(0, Math.max(0, lines.length - footer.length)), ...footer];
 	}
 
@@ -651,6 +739,25 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		lines.push(truncateToWidth(theme.fg("dim", footer), width));
 		return lines.slice(0, Math.max(1, height)).map(line => truncateToWidth(line, width));
 	}
+	#renderComposer(width: number): string[] {
+		const editing = this.#composing && !this.#sending;
+		this.#composer.focused = editing;
+		const reason =
+			this.#selectedKey === "main"
+				? "Main session is running underneath; Esc restores the editor."
+				: this.#unavailableReason();
+		if (editing) {
+			this.#composer.setTopBorder(theme.fg("accent", sanitizeText(this.composerLabel)));
+			this.#composer.setPlaceholder(this.hubHint());
+		} else if (reason) {
+			this.#composer.setTopBorder(theme.fg("dim", sanitizeText(reason)));
+			this.#composer.setPlaceholder("Read-only · draft retained");
+		} else {
+			this.#composer.setTopBorder(theme.fg("accent", sanitizeText(this.composerLabel)));
+			this.#composer.setPlaceholder(this.composerMode === "prompt" ? "i: prompt" : "i: steer");
+		}
+		return this.#composer.render(width);
+	}
 	#hubPreviewLines(key: string | undefined, width: number): string[] {
 		const row = this.#hubRows().find(candidate => candidate.key === key);
 		if (!row) return [theme.fg("dim", "Session unavailable.")];
@@ -675,21 +782,34 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		height: number,
 		options: { previewKey?: string; parentLabel?: string } = {},
 	): string[] {
-		if (options.previewKey && options.previewKey !== this.#selectedKey) {
-			return this.#hubPreviewLines(options.previewKey, width).slice(0, height);
-		}
+		this.#applyRosterPreview(options.previewKey);
 		const key = this.#selectedKey;
-		if (!key || key === "main") {
-			return this.#hubPreviewLines(key ?? "main", width).slice(0, height);
+		const row = key ? this.#hubRows().find(candidate => candidate.key === key) : undefined;
+		if (!key || !row) {
+			const fallback =
+				key === "main" ? this.#hubPreviewLines("main", width) : [theme.fg("dim", "Session unavailable.")];
+			return [...fallback, ...this.#renderComposer(width)]
+				.slice(0, height)
+				.map(line => truncateToWidth(line, width));
 		}
-		const row = this.#hubRows().find(candidate => candidate.key === key);
+		const isGjc = key.startsWith("GJC:");
+		const isMain = row.kind === "Main";
 		const parentLabel = options.parentLabel ?? this.mainLabel;
-		if (key.startsWith("GJC:") && !this.#detail) {
+		if (isGjc && !this.#detail) {
 			const child = this.#child();
+			const composerLines = this.#renderComposer(width);
 			if (!child) {
-				return [truncateToWidth(theme.fg("error", `Session unavailable: ${sanitizeText(key)}`), width)];
+				return [
+					truncateToWidth(theme.fg("error", `Session unavailable: ${sanitizeText(key)}`), width),
+					...composerLines,
+				]
+					.slice(0, height)
+					.map(line => truncateToWidth(line, width));
 			}
-			const state = row?.state ?? hostedHubState(child.hostState);
+			const state = row.state ?? hostedHubState(child.hostState);
+			const noticeLines = this.#notice
+				? wrapTextWithAnsi(sanitizeText(this.#notice), Math.max(1, width)).slice(0, 3)
+				: [];
 			return [
 				this.#hubStyledHeader(
 					`${theme.bold(singleLine(child.label))} ${theme.fg("muted", "[GJC]")} [${state}]`,
@@ -701,21 +821,29 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					width,
 				),
 				theme.fg("dim", "Last recorded host state only. Transcript and controls unavailable."),
-				...(this.#notice ? wrapTextWithAnsi(sanitizeText(this.#notice), Math.max(1, width)).slice(0, 3) : []),
-			].slice(0, height);
+				...noticeLines,
+				...composerLines,
+			]
+				.slice(0, height)
+				.map(line => truncateToWidth(line, width));
 		}
-		const isGjc = key.startsWith("GJC:");
-		const state: HubSessionState | undefined = row?.state;
-		const left = `${theme.bold(singleLine(row?.label ?? key))} ${theme.fg("muted", `[${row?.kind ?? (isGjc ? "GJC" : "Task")}]`)} ${theme.fg(state === "Error" ? "error" : "accent", `[${state ?? "Unavailable"}]`)}${isGjc && state === "Finished" ? theme.fg("dim", " · prompt available") : ""}`;
+		const state: HubSessionState | undefined = row.state;
+		const left = isMain
+			? `${theme.bold(singleLine(row.label))} ${theme.fg("muted", "[Main]")}`
+			: `${theme.bold(singleLine(row.label))} ${theme.fg("muted", `[${row.kind}]`)} ${theme.fg(state === "Error" ? "error" : "accent", `[${state ?? "Unavailable"}]`)}${isGjc && state === "Finished" ? theme.fg("dim", " · prompt available") : ""}`;
 		const follow = this.followingTail
 			? theme.fg("accent", "FOLLOW")
 			: this.#newOutput
 				? theme.fg("warning", "G:follow")
 				: "";
 		const header = [this.#hubStyledHeader(left, follow, width)];
-		if (isGjc) {
+		if (isMain) {
+			header.push(
+				truncateToWidth(theme.fg("dim", "Main remains running underneath; Esc restores the editor."), width),
+			);
+		} else if (isGjc) {
 			const child = this.#child();
-			const cwd = this.#detail?.target.cwd ?? child?.cwd ?? row?.cwd ?? "";
+			const cwd = this.#detail?.target.cwd ?? child?.cwd ?? row.cwd ?? "";
 			header.push(
 				truncateToWidth(
 					`${theme.fg("muted", `cwd: ${singleLine(cwd)}`)}   ${theme.fg("dim", `parent: ${singleLine(parentLabel)}`)}`,
@@ -726,19 +854,14 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				header.push(truncateToWidth(theme.fg("dim", sanitizeText(this.#detail.status)), width));
 		} else {
 			const task = this.#task();
-			const info = [task?.agent, row?.activity].filter(Boolean).join(" · ");
+			const info = [task?.agent, row.activity].filter(Boolean).join(" · ");
 			if (info) header.push(truncateToWidth(theme.fg("dim", singleLine(info)), width));
 		}
 		const noticeLines = this.#notice
 			? wrapTextWithAnsi(sanitizeText(this.#notice), Math.max(1, width)).slice(0, 3)
 			: [];
 		const footerLines = this.#footerLines().map(text => truncateToWidth(singleLine(text), width));
-		const composerLines: string[] = [];
-		if (this.#composing) {
-			composerLines.push(truncateToWidth(theme.fg("accent", this.composerLabel), width));
-			this.#composer.focused = !this.#sending;
-			composerLines.push(...this.#composer.render(width));
-		}
+		const composerLines = this.#renderComposer(width);
 		const fixedRows = header.length + noticeLines.length + footerLines.length + composerLines.length + 1;
 		const transcriptHeight = Math.max(1, height - fixedRows);
 		const transcript = this.renderEmbedded(width, transcriptHeight, header.length + 1);
@@ -831,7 +954,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return;
 		}
 
-		const session = this.#task();
+		const session = this.#sessionForSource();
 		if (!session?.sessionFile) {
 			this.#clearSource();
 			this.refresh(undefined, false);
@@ -866,10 +989,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			if (matchesKey(keyData, "escape")) this.#onDone();
 			else if (matchesKey(keyData, "enter")) this.#focus(this.#rosterKey);
 			else if (sessions.length) {
+				const previous = this.#rosterKey;
 				if (keyData === "j" || matchesKey(keyData, "down"))
 					this.#rosterKey = sessions[(index + 1) % sessions.length].key;
 				if (keyData === "k" || matchesKey(keyData, "up"))
 					this.#rosterKey = sessions[(Math.max(index, 0) + sessions.length - 1) % sessions.length].key;
+				if (this.#rosterKey !== previous) this.#scheduleRosterPreview();
 			}
 			return;
 		}
@@ -920,6 +1045,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}
 		super.handleInput(keyData);
 	}
+	#defaultChildKey(): string | undefined {
+		const task = this.#registry.getSessions().find(session => session.kind === "subagent");
+		if (task) return `Task:${task.id}`;
+		const hosted = this.#hosted?.()[0];
+		return hosted ? hostedKey(hosted) : undefined;
+	}
 	#mostRecent(): ObservableSession | undefined {
 		const all = this.#registry.getSessions().filter(session => session.kind === "subagent");
 		return (
@@ -936,31 +1067,263 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				.key,
 		);
 	}
-	#entries(): readonly TranscriptViewerEntry[] {
-		const persisted = this.#detail
-			? entriesFromMessages(this.#detail.messages)
-			: (this.#cache?.projectedOutput ?? []);
-		const session = this.#detail?.live ?? this.#task();
-		if (!session?.liveMessage && !session?.liveTools?.size) return persisted;
-		const live = session.liveMessage
-			? entriesFromMessages([
-					{
-						type: "message",
-						id: `live:${this.#detail?.target.sessionId ?? this.#task()?.id}`,
-						parentId: null,
-						timestamp: "",
-						message: session.liveMessage,
-					},
-				])
-			: [];
-		for (const tool of session.liveTools?.values() ?? []) {
-			const entry = toolEntry(tool.call, tool.result);
-			const index = live.findIndex(candidate => candidate.id === entry.id);
-			if (index === -1) live.push(entry);
-			else live[index] = entry;
+	#clearRichEntries(): void {
+		for (const component of this.#richComponents) {
+			(component as Component & { dispose?: () => void }).dispose?.();
 		}
-		const ids = new Set(live.map(entry => entry.id));
-		return [...persisted.filter(entry => !ids.has(entry.id)), ...live];
+		this.#richComponents = [];
+		this.#richEntries = [];
+		this.#richSource = undefined;
+		this.#richLiveMessage = undefined;
+		this.#richLiveMessageSig = "";
+		this.#richLiveSig = "";
+	}
+	#liveMessageSignature(message: AssistantMessage | undefined): string {
+		if (!message) return "";
+		const hash = crypto.createHash("sha1");
+		hash.update(`${message.timestamp}:${message.stopReason ?? ""}:${message.errorMessage ?? ""}\u0000`);
+		for (const part of message.content) {
+			hash.update(part.type);
+			hash.update("\u0000");
+			if (part.type === "text") hash.update(part.text);
+			else if (part.type === "thinking") hash.update(part.thinking);
+			else if (part.type === "toolCall") {
+				hash.update(part.id);
+				hash.update("\u0000");
+				hash.update(part.name);
+				hash.update("\u0000");
+				try {
+					hash.update(JSON.stringify(part.arguments));
+				} catch {
+					hash.update("?");
+				}
+			}
+			hash.update("\u0000");
+		}
+		return hash.digest("hex");
+	}
+	#liveToolsSignature(liveTools: ObservableSession["liveTools"]): string {
+		if (!liveTools?.size) return "";
+		return [...liveTools.entries()]
+			.map(([id, tool]) => {
+				let args = "";
+				try {
+					args = JSON.stringify(tool.call.arguments);
+				} catch {
+					args = "?";
+				}
+				const result = tool.result
+					? `${tool.result.timestamp}:${tool.result.isError ? 1 : 0}:${tool.result.content
+							.map(part => (part.type === "text" ? part.text : `[${part.type}]`))
+							.join("\n")}`
+					: "";
+				return `${id}:${tool.call.name}:${args}:${result}`;
+			})
+			.join("|");
+	}
+	#transcriptHost(): TranscriptRenderHost {
+		const options = this.#renderOptions;
+		const selectedSession = this.#sessionForSource();
+		const child = this.#selectedKey?.startsWith("GJC:") ? this.#child() : undefined;
+		const cwdOption = options.cwd;
+		const cwd =
+			child && "cwd" in child
+				? child.cwd
+				: typeof cwdOption === "function"
+					? cwdOption()
+					: (cwdOption ?? getProjectDir());
+		const fallbackUi: TranscriptRenderUi = {
+			requestRender: () => {},
+			requestLayoutRender: () => {},
+			getLiveTranscriptRowBudget: () => 2048,
+		};
+		const detail = this.#detail;
+		const terminal = detail
+			? isTerminalHubState(detail.turnState)
+			: selectedSession
+				? isTerminalHubState(taskHubState(selectedSession.status))
+				: false;
+		return {
+			ui: options.ui ?? fallbackUi,
+			cwd,
+			hideThinkingBlock:
+				options.hideThinkingBlock ?? optionalSetting(() => settings.get("hideThinkingBlock"), false),
+			toolOutputExpanded: options.toolOutputExpanded ?? false,
+			showImages: options.showImages ?? optionalSetting(() => settings.get("terminal.showImages"), true),
+			readToolResultPreview:
+				options.readToolResultPreview ?? optionalSetting(() => settings.get("read.toolResultPreview"), false),
+			editFuzzyThreshold:
+				options.editFuzzyThreshold ?? optionalSetting(() => settings.get("edit.fuzzyThreshold"), 0.95),
+			editAllowFuzzy: options.editAllowFuzzy ?? optionalSetting(() => settings.get("edit.fuzzyMatch"), true),
+			observerShortcut: options.observerShortcut,
+			parentAgentId: options.parentAgentId,
+			terminal,
+			getToolByName: options.getToolByName ?? (() => undefined),
+			getMessageRenderer: options.getMessageRenderer,
+			settleToolCall: call => this.#settledToolCall(call, terminal),
+		};
+	}
+	#settledToolCall(call: ToolCall, terminal: boolean): ToolResultMessage | undefined {
+		if (!terminal || call.name !== "yield") return undefined;
+		let status: "success" | "aborted" | "error" = "success";
+		let error: string | undefined;
+		let data: unknown;
+		if (this.#detail) {
+			const state = this.#detail.turnState;
+			if (state === "Error") {
+				status = "error";
+				error = "Subagent failed";
+			}
+		} else {
+			const session = this.#task();
+			const yieldItems = session?.progress?.extractedToolData?.yield as
+				| Array<{ data?: unknown; status?: string; error?: string }>
+				| undefined;
+			const last = Array.isArray(yieldItems) ? yieldItems.at(-1) : undefined;
+			data = last?.data;
+			if (last?.status === "aborted") {
+				status = "aborted";
+				error = last.error ?? "Aborted";
+			} else if (last?.status && last.status !== "success") {
+				status = "error";
+				error = last.error ?? `Yield ${last.status}`;
+			} else if (session?.status === "failed") {
+				status = "error";
+				error = "Subagent failed";
+			} else if (session?.status === "aborted") {
+				status = "aborted";
+				error = "Subagent aborted";
+			}
+		}
+		const text =
+			status === "success"
+				? "Result submitted."
+				: `Task ${status === "aborted" ? "aborted" : "failed"}: ${error ?? "No result"}`;
+		return {
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: call.name,
+			content: [{ type: "text", text }],
+			details: { data, status, error },
+			isError: status !== "success",
+			timestamp: Date.now(),
+		};
+	}
+	#blockExpandable(block: TranscriptBuildBlock): boolean {
+		return block.components.some(
+			component =>
+				component instanceof AssistantMessageComponent ||
+				typeof (component as { setExpanded?: unknown }).setExpanded === "function",
+		);
+	}
+	#applyBlockExpanded(block: TranscriptBuildBlock, expanded: boolean): void {
+		for (const component of block.components) {
+			if (component instanceof AssistantMessageComponent) {
+				component.setHideThinkingBlock(!expanded);
+			} else if (typeof (component as { setExpanded?: unknown }).setExpanded === "function") {
+				(component as unknown as { setExpanded: (value: boolean) => void }).setExpanded(expanded);
+			}
+		}
+	}
+	#blockVersion(block: TranscriptBuildBlock): string {
+		const hash = crypto.createHash("sha1");
+		hash.update(block.kind);
+		hash.update("\u0000");
+		hash.update(block.copyText);
+		hash.update("\u0000");
+		hash.update(block.rawText);
+		hash.update("\u0000");
+		hash.update(String(block.components.length));
+		return hash.digest("hex");
+	}
+	#richEntryFromBlock(block: TranscriptBuildBlock, index: number): TranscriptViewerEntry {
+		const baseId = block.primaryEntryId ?? block.entryId ?? `block:${index}`;
+		const expandable = this.#blockExpandable(block);
+		if (this.#expandedBlocks.has(baseId)) this.#applyBlockExpanded(block, true);
+		return {
+			id: baseId,
+			kind: block.kind,
+			label: block.kind,
+			payload: { text: block.copyText, metadata: { kind: block.kind }, source: block.message },
+			copyable: true,
+			foldable: expandable,
+			rawViewable: false,
+			renderMainVersion: this.#blockVersion(block),
+			renderMainLines: width => block.components.flatMap(component => component.render(width)),
+			toggleExpanded: expandable
+				? expanded => {
+						if (expanded) this.#expandedBlocks.add(baseId);
+						else this.#expandedBlocks.delete(baseId);
+						this.#applyBlockExpanded(block, expanded);
+					}
+				: undefined,
+		};
+	}
+	#entries(): readonly TranscriptViewerEntry[] {
+		const session = this.#detail?.live ?? this.#sessionForSource();
+		const sourceEntries = this.#detail ? this.#detail.messages : (this.#cache?.entries ?? EMPTY_SESSION_ENTRIES);
+		const liveMessage = session?.liveMessage;
+		const liveTools = session?.liveTools;
+		const liveMessageSig = this.#liveMessageSignature(liveMessage);
+		const liveSig = this.#liveToolsSignature(liveTools);
+		if (
+			this.#richSource === sourceEntries &&
+			this.#richLiveMessage === liveMessage &&
+			this.#richLiveMessageSig === liveMessageSig &&
+			this.#richLiveSig === liveSig
+		) {
+			return this.#richEntries;
+		}
+
+		const messages: AgentMessage[] = [];
+		const entryIds: (string | undefined)[] = [];
+		for (const entry of sourceEntries) {
+			messages.push(entry.message);
+			entryIds.push(entry.id);
+		}
+		const liveId = `live:${this.#detail?.target.sessionId ?? this.#task()?.id ?? "session"}`;
+		if (liveMessage && sourceEntries.at(-1)?.message !== liveMessage) {
+			messages.push(liveMessage);
+			entryIds.push(liveId);
+		}
+		const knownCalls = new Set<string>();
+		const knownResults = new Set<string>();
+		for (const message of messages) {
+			if (message.role === "assistant") {
+				for (const part of message.content) if (part.type === "toolCall") knownCalls.add(part.id);
+			} else if (message.role === "toolResult") knownResults.add(message.toolCallId);
+		}
+		for (const [callId, tool] of liveTools?.entries() ?? []) {
+			if (!knownCalls.has(callId)) {
+				const synthetic = {
+					role: "assistant",
+					content: [tool.call],
+					api: "unknown",
+					provider: "unknown",
+					model: "",
+					timestamp: Date.now(),
+					stopReason: "toolUse",
+				} as unknown as AssistantMessage;
+				messages.push(synthetic);
+				entryIds.push(undefined);
+				knownCalls.add(callId);
+			}
+			if (tool.result && !knownResults.has(callId)) {
+				messages.push(tool.result);
+				entryIds.push(undefined);
+				knownResults.add(callId);
+			}
+		}
+
+		const result = buildTranscriptComponents(messages, this.#transcriptHost(), { entryIds, history: true });
+		this.#clearRichEntries();
+		this.#richSource = sourceEntries;
+		this.#richLiveMessage = liveMessage;
+		this.#richLiveMessageSig = liveMessageSig;
+		this.#richLiveSig = liveSig;
+		this.#richComponents = result.components;
+		this.#richEntries = result.blocks.map((block, index) => this.#richEntryFromBlock(block, index));
+		return this.#richEntries;
 	}
 	#headerLines(): string[] {
 		if (this.#detail) {
@@ -971,17 +1334,19 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			].map(text => sanitizeDisplayLine(text).replace(/\t/g, " "));
 		}
 
-		const session = this.#task();
+		const session = this.#sessionForSource();
 		if (!session) return [theme.fg("dim", "Session no longer available.")];
 		const rows = this.#rows().filter(row => row.key !== "main");
 		const position =
-			rows.length > 1
+			session.kind !== "main" && rows.length > 1
 				? theme.fg("dim", ` (${rows.findIndex(row => row.key === this.#selectedKey) + 1}/${rows.length})`)
 				: "";
 		const color = session.status === "active" ? "success" : session.status === "failed" ? "error" : "dim";
 		const model = this.#cache?.model ? theme.fg("muted", ` · ${this.#cache.model}`) : "";
 		return [
-			`${theme.bold(session.label)} ${theme.fg(color, `[${session.status}]`)}${session.agent ? theme.fg("dim", ` ${session.agent}`) : ""}${position}${model}`,
+			session.kind === "main"
+				? `${theme.bold(session.label)} ${theme.fg("muted", "[Main]")}${model}`
+				: `${theme.bold(session.label)} ${theme.fg(color, `[${session.status}]`)}${session.agent ? theme.fg("dim", ` ${session.agent}`) : ""}${position}${model}`,
 		];
 	}
 	#footerLines(): string[] {

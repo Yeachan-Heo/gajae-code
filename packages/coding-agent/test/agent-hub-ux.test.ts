@@ -1,6 +1,7 @@
 import { beforeAll, expect, test } from "bun:test";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import { type MouseEvent, visibleWidth } from "@gajae-code/tui";
+import { Settings } from "../src/config/settings";
 import type { JobsOverlayController } from "../src/modes/components/jobs-overlay";
 import { SessionHub } from "../src/modes/components/session-hub";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
@@ -19,7 +20,10 @@ import type { TurnResultPage } from "../src/sdk/turn-result";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../src/task/types";
 import { EventBus } from "../src/utils/event-bus";
 
-beforeAll(() => initTheme());
+beforeAll(async () => {
+	initTheme();
+	await Settings.init({ inMemory: true });
+});
 const flush = async (rounds = 4) => {
 	for (let i = 0; i < rounds; i++) await Bun.sleep(0);
 };
@@ -734,6 +738,114 @@ test("IRC header acknowledges visible bodies before computing unread counts", as
 		expect(frame).toContain("[IRC 0 unread]");
 		expect(frame).toContain("0 unread · 3 retained");
 		expect(frame).not.toContain("3 unread");
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("roster cursor movement previews immediately without stale fast-move renders or unbounded reads", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		const reads = { alpha: 0, beta: 0 };
+		for (const id of ["alpha", "beta"] as const) {
+			const child = f.children.get(id)!;
+			const original = child.read.bind(child);
+			child.read = async options => {
+				reads[id]++;
+				return original(options);
+			};
+		}
+		const initial = f.view(120, 36);
+		expect(initial).toContain("Main session is running underneath; Esc restores the editor.");
+		expect(initial).toContain("╭");
+		f.keys("j");
+		await flush();
+		const betaPreview = f.view(120, 36);
+		expect(betaPreview).toContain("beta line 11");
+		expect(betaPreview).not.toContain("alpha line 11");
+
+		// Two cursor moves in one input burst coalesce into the latest preview target.
+		f.keys("j");
+		f.keys("k");
+		await flush();
+		const afterBounce = f.view(120, 36);
+		expect(afterBounce).toContain("beta line 11");
+		expect(afterBounce).not.toContain("alpha line 11");
+		expect(reads.alpha).toBe(0);
+
+		f.keys("j");
+		await flush();
+		const alphaPreview = f.view(120, 36);
+		expect(alphaPreview).toContain("alpha line 11");
+		expect(alphaPreview).not.toContain("beta line 11");
+		expect(reads.beta).toBeLessThanOrEqual(2);
+		expect(reads.alpha).toBeLessThanOrEqual(2);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("roster lists newest sessions first under pinned Main and keeps the cursor on the selected row", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		const rowLines = () => f.view(60, 36).split("\n");
+		let rows = rowLines();
+		const mainRow = rows.findIndex(line => line.includes("Main Session"));
+		const docsRow = rows.findIndex(line => line.includes("Docs [GJC]"));
+		const reviewRow = rows.findIndex(line => line.includes("Review [GJC]"));
+		expect(mainRow).toBeGreaterThan(0);
+		expect(docsRow).toBeGreaterThan(mainRow);
+		expect(reviewRow).toBeGreaterThan(docsRow);
+
+		f.keys("j", "j");
+		const selected = rowLines().find(line => line.trimStart().startsWith(">"));
+		expect(selected).toContain("Review");
+
+		f.bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+			id: "fresh",
+			description: "Fresh task",
+			agent: "executor",
+			status: "started",
+			index: 0,
+		});
+		f.sessions.refreshFromRegistry();
+		await flush();
+		rows = rowLines();
+		const freshRow = rows.findIndex(line => line.includes("Fresh task"));
+		const docsAfter = rows.findIndex(line => line.includes("Docs [GJC]"));
+		expect(rows.findIndex(line => line.includes("Main Session"))).toBeLessThan(freshRow);
+		expect(freshRow).toBeLessThan(docsAfter);
+		const selectedAfter = rows.find(line => line.trimStart().startsWith(">"));
+		expect(selectedAfter).toContain("Review");
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("session view keeps the main-style composer field visible with read-only state and draft retention", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		f.bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+			id: "done",
+			description: "Done task",
+			agent: "executor",
+			status: "started",
+			index: 0,
+		});
+		f.sessions.refreshFromRegistry();
+		f.focus("done");
+		f.keys("i");
+		for (const char of "retain me") f.keys(char);
+		const editing = f.view(120, 36);
+		expect(editing).toContain("╭");
+		expect(editing).toContain("retain me");
+		f.bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "done", status: "completed" });
+		f.sessions.refreshFromRegistry();
+		const finished = f.view(120, 36);
+		expect(finished).toContain("Finished Task is read-only; draft retained.");
+		expect(finished).toContain("╭");
+		expect(finished).toContain("retain me");
+		expect(finished).not.toContain("Steer done · Task");
 	} finally {
 		await f.dispose();
 	}

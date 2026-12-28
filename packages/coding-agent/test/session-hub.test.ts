@@ -1,5 +1,6 @@
 import { beforeAll, expect, test } from "bun:test";
 import { type MouseEvent, type TUI, visibleWidth } from "@gajae-code/tui";
+import { Settings } from "../src/config/settings";
 import { BUILTIN_SLASH_COMMANDS } from "../src/extensibility/slash-commands";
 import { SessionHub } from "../src/modes/components/session-hub";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
@@ -16,7 +17,10 @@ import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../src/task/types";
 import { SubsessionTool } from "../src/tools/subsession";
 import { EventBus } from "../src/utils/event-bus";
 
-beforeAll(() => initTheme());
+beforeAll(async () => {
+	initTheme();
+	await Settings.init({ inMemory: true });
+});
 test("hub autocomplete, tab and exact target dispatch share the TUI entry without clearing another draft", async () => {
 	const command = BUILTIN_SLASH_COMMANDS.find(item => item.name === "hub");
 	expect(command?.getArgumentCompletions?.("")?.map(item => item.value)).toEqual(["sessions ", "jobs ", "irc "]);
@@ -207,7 +211,7 @@ test("roster survives empty startup; tab switches retain target, input owns arro
 	for (const id of ["검토", "review"])
 		bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id, agent: "executor", status: "started", index: 0 });
 	keys("j", "\r", "i", "draft", "\t", "\x1b[D");
-	expect(view()).toContain("Steer 검토");
+	expect(view()).toContain("Steer review");
 	keys(back, "\t", prev, "i");
 	expect(view(120)).toContain("draft");
 	keys(esc, "]", "i");

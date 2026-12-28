@@ -33,6 +33,11 @@ export type TranscriptViewerEntry = {
 	getDisplayText?: (expanded: boolean) => string;
 	renderDescriptor?: ToolTranscriptRenderDescriptor;
 	richRenderEligible?: boolean;
+	/** Main-TUI component rendering for embedded Agent Hub transcripts. */
+	renderMainLines?: (width: number, expanded: boolean, raw: boolean) => string[];
+	renderMainVersion?: string;
+	/** Apply a fold toggle to the real component(s) before re-rendering main lines. */
+	toggleExpanded?: (expanded: boolean) => void;
 };
 
 export type TranscriptViewerOverlayOptions = {
@@ -114,6 +119,7 @@ export class TranscriptViewerOverlay extends Container {
 	#skipFollowTailOnce = false;
 	#followTailActive = false;
 	#layoutCache = new Map<string, Map<string, string[]>>();
+	#embedded = false;
 
 	constructor(options: TranscriptViewerOverlayOptions) {
 		super();
@@ -206,6 +212,7 @@ export class TranscriptViewerOverlay extends Container {
 		for (const id of entryIds) this.#layoutCache.delete(id);
 	}
 	override render(width: number): string[] {
+		this.#embedded = false;
 		const nextWidth = Math.max(1, width);
 		const widthChanged = nextWidth !== this.#width;
 		this.#width = nextWidth;
@@ -258,6 +265,7 @@ export class TranscriptViewerOverlay extends Container {
 
 	/** Render only the scrolling transcript rows for an embedding host. */
 	renderEmbedded(width: number, viewportHeight: number, contentOrigin = 0): { lines: string[]; range?: string } {
+		this.#embedded = true;
 		const nextWidth = Math.max(1, width);
 		const widthChanged = nextWidth !== this.#width;
 		this.#width = nextWidth;
@@ -418,6 +426,8 @@ export class TranscriptViewerOverlay extends Container {
 		const expanding = !this.#expanded.has(entry.id);
 		if (expanding) this.#expanded.add(entry.id);
 		else this.#expanded.delete(entry.id);
+		entry.toggleExpanded?.(expanding);
+		if (entry.renderMainLines) this.invalidateLayoutEntries([entry.id]);
 		this.#rebuild();
 		if (expanding) {
 			this.#scrollOffset = this.#renderedEntries[this.#selected]?.lineStart ?? 0;
@@ -477,6 +487,24 @@ export class TranscriptViewerOverlay extends Container {
 		const selected = entry.id === this.selectedEntryId;
 		const expanded = this.#fullscreen || this.#expanded.has(entry.id);
 		const raw = this.#raw.has(entry.id);
+		if (entry.renderMainLines) {
+			const richWidth = this.#embedded ? this.#width : Math.max(1, this.#width - 1);
+			const richKey = `main|${expanded ? 1 : 0}|${raw ? 1 : 0}|${entry.renderMainVersion ?? ""}|${richWidth}`;
+			let richVariants = this.#layoutCache.get(entry.id);
+			const richCached = richVariants?.get(richKey);
+			if (richCached) {
+				if (__transcriptViewerPerfCounters.enabled) __transcriptViewerPerfCounters.layoutCacheHits++;
+				return richCached;
+			}
+			if (__transcriptViewerPerfCounters.enabled) __transcriptViewerPerfCounters.layoutCacheMisses++;
+			const richLines = entry.renderMainLines(richWidth, expanded, raw);
+			if (!richVariants) {
+				richVariants = new Map();
+				this.#layoutCache.set(entry.id, richVariants);
+			}
+			richVariants.set(richKey, richLines);
+			return richLines;
+		}
 		const variantKey = `${expanded ? 1 : 0}|${raw ? 1 : 0}|${selected ? 1 : 0}|${contentWidth}`;
 		let variants = this.#layoutCache.get(entry.id);
 		if (variants) {

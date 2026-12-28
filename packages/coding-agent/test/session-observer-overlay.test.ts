@@ -4,15 +4,12 @@ import * as fs from "node:fs";
 import * as fsAsync from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Settings } from "../src/config/settings";
 import {
 	__sessionObserverProjectionCounters,
-	entriesFromMessages,
 	SessionObserverOverlayComponent,
 } from "../src/modes/components/session-observer-overlay";
-import {
-	__transcriptViewerPerfCounters,
-	TranscriptViewerOverlay,
-} from "../src/modes/components/transcript-viewer-overlay";
+import { __transcriptViewerPerfCounters } from "../src/modes/components/transcript-viewer-overlay";
 import { type ObservableSession, SessionObserverRegistry } from "../src/modes/session-observer-registry";
 import { initTheme } from "../src/modes/theme/theme";
 import {
@@ -24,7 +21,10 @@ import {
 } from "../src/task/types";
 import { EventBus } from "../src/utils/event-bus";
 
-beforeAll(() => initTheme());
+beforeAll(async () => {
+	initTheme();
+	await Settings.init({ inMemory: true });
+});
 
 function registry(session: ObservableSession): SessionObserverRegistry {
 	return {
@@ -102,14 +102,6 @@ function modelChangeRecord(model: string): string {
 		role: "default",
 		timestamp: new Date().toISOString(),
 	});
-}
-
-function parsedMessages(records: string): Parameters<typeof entriesFromMessages>[0] {
-	return records
-		.trim()
-		.split("\n")
-		.map(line => JSON.parse(line))
-		.filter(entry => entry.type === "message");
 }
 
 describe("SessionObserverOverlayComponent source snapshots", () => {
@@ -559,7 +551,7 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 			const output = rendered(overlay);
 			expect(output).toContain("considering");
 			expect(output).toContain("answer");
-			expect(output).toContain("read");
+			expect(output).not.toContain("[read]");
 			expect(__sessionObserverProjectionCounters.snapshot()).toMatchObject({
 				projectionFullRuns: 0,
 				projectionIncrementalRuns: 1,
@@ -594,29 +586,19 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 			overlay.refreshFromRegistry();
 			const actual = overlay.render(80).join("\n");
 			const layout = __transcriptViewerPerfCounters.snapshot();
-			const eagerEntries = entriesFromMessages(parsedMessages(`${initial}${results}`));
-			const eagerOverlay = new TranscriptViewerOverlay({
-				title: "Session Observer",
-				getEntries: () => eagerEntries,
-				onClose: () => {},
-				enterExpands: true,
-				initialSelection: "latest",
-				followTail: true,
-				maxExpandedLines: 100,
-				getHeaderLines: () => ["Observed [active] · test-model"],
-				footerControls: "j/k:select  Enter:expand  [/]:sessions  s:sessions  Esc:main",
-			});
-			const eager = eagerOverlay.render(80).join("\n");
+			const projection = __sessionObserverProjectionCounters.snapshot();
+			const eager = observer(file).render(80).join("\n");
 			expect(actual).toBe(eager);
-			expect(actual).toContain("first result");
-			expect(actual).toContain("second result");
-			expect(__sessionObserverProjectionCounters.snapshot()).toMatchObject({
+			expect(Bun.stripANSI(actual)).toContain("Read (2)");
+			expect(Bun.stripANSI(actual)).toContain("one");
+			expect(Bun.stripANSI(actual)).toContain("two");
+			expect(projection).toMatchObject({
 				projectionFullRuns: 0,
 				projectionIncrementalRuns: 1,
 				resultPatchCount: 2,
 			});
 			expect(layout.layoutCacheHits).toBeGreaterThan(0);
-			expect(layout.layoutCacheMisses).toBe(2);
+			expect(layout.layoutCacheMisses).toBe(1);
 		} finally {
 			__sessionObserverProjectionCounters.disable();
 			__transcriptViewerPerfCounters.disable();
@@ -641,7 +623,7 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 				`${assistantRecord("resolved", [{ type: "toolCall", id: "missing", name: "read", arguments: {} }])}\n`,
 			);
 			overlay.refreshFromRegistry();
-			expect(rendered(overlay)).toContain("orphan result");
+			expect(rendered(overlay)).toContain("Read");
 			expect(__sessionObserverProjectionCounters.snapshot().projectionFullRuns).toBe(2);
 
 			fs.appendFileSync(
@@ -713,9 +695,9 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 			overlay.handleInput("]");
 			const cycled = rendered(overlay);
 			expect(cycled).toContain("session B only");
-			expect(cycled).toContain("result B");
+			expect(Bun.stripANSI(cycled)).toContain("Read b");
 			expect(cycled).not.toContain("session A only");
-			expect(cycled).not.toContain("result A");
+			expect(Bun.stripANSI(cycled)).not.toContain("Read a");
 			expect(__sessionObserverProjectionCounters.snapshot()).toMatchObject({
 				projectionFullRuns: 1,
 				projectionIncrementalRuns: 0,
@@ -838,7 +820,7 @@ describe("SessionObserverOverlayComponent stable position", () => {
 		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"]);
 		overlay.focusSession("a");
 		expect(rendered(overlay)).toContain("Alpha");
-		expect(rendered(overlay)).toContain("(1/2)");
+		expect(rendered(overlay)).toContain("(2/2)");
 
 		const now = Date.now();
 		const clock = spyOn(Date, "now").mockReturnValue(now + 10_000);
@@ -868,7 +850,7 @@ describe("SessionObserverOverlayComponent stable position", () => {
 		}
 		overlay.refreshFromRegistry();
 		expect(rendered(overlay)).toContain("Alpha");
-		expect(rendered(overlay)).toContain("(1/2)");
+		expect(rendered(overlay)).toContain("(2/2)");
 		expect(
 			registry
 				.getSessions()
@@ -879,7 +861,7 @@ describe("SessionObserverOverlayComponent stable position", () => {
 		// Recency is still used to pick the initial focus target.
 		const fresh = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"]);
 		expect(rendered(fresh)).toContain("Alpha");
-		expect(rendered(fresh)).toContain("(1/2)");
+		expect(rendered(fresh)).toContain("(2/2)");
 		registry.dispose();
 	});
 });
