@@ -130,17 +130,17 @@ export function readCommittedArtifact(
 		if (!root) return null;
 		const shard = readOnlyChild(payload, root);
 		try {
-			const reference = readLeaf(shard, `${id}.ref`, MAX_ARTIFACT_REFERENCE_BYTES);
+			const reference = readLeafState(shard, `${id}.ref`, MAX_ARTIFACT_REFERENCE_BYTES);
 			if (!reference) return null;
-			const group = inspectArtifactReference(reference, binding.generation, id);
+			const group = inspectArtifactReference(reference.bytes, binding.generation, id);
 			const anchorRoot = payload.inspectArtifactBucket(bucketPath(group.start));
 			if (!anchorRoot) throw new Error("artifact_group_anchor_missing");
 			const anchor = readOnlyChild(payload, anchorRoot);
 			try {
 				const name = `${group.start}.commit`;
-				const commit = readLeaf(anchor, name, MAX_ARTIFACT_GROUP_COMMIT_BYTES);
+				const commit = readLeafState(anchor, name, MAX_ARTIFACT_GROUP_COMMIT_BYTES);
 				if (!commit) return null;
-				const item = verifyArtifactMembership(reference, commit, binding.generation, id);
+				const item = verifyArtifactMembership(reference.bytes, commit.bytes, binding.generation, id);
 				const bytes = readLeaf(
 					shard,
 					`${id}.body`,
@@ -149,11 +149,15 @@ export function readCommittedArtifact(
 				);
 				if (!bytes || bytes.length !== item.size || hash(bytes) !== item.digest)
 					throw new Error("artifact_group_body_changed");
+				// A byte-identical replacement is still a different publication. Recheck
+				// the two bounded records without reading the entire body a second time.
 				if (
-					!readLeaf(shard, `${id}.ref`, reference.length)?.equals(reference) ||
-					!readLeaf(anchor, name, commit.length)?.equals(commit)
+					!readLeaf(shard, `${id}.ref`, reference.bytes.length, reference.fingerprint)?.equals(reference.bytes) ||
+					!readLeaf(anchor, name, commit.bytes.length, commit.fingerprint)?.equals(commit.bytes)
 				)
 					throw new Error("artifact_group_changed");
+				const current = shard.captureArtifactDescriptor(`${id}.body`);
+				if (!current || fingerprint(current) !== item.identity) throw new Error("artifact_group_identity_changed");
 				return { item, bytes };
 			} finally {
 				anchor.close();

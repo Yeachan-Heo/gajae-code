@@ -196,6 +196,37 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact groups
 		expect(() => readCommittedArtifact(parent, binding, 1)).toThrow();
 	});
 
+	for (const leaf of ["0.ref", "0.commit", "0.body"]) {
+		it.serial(`rejects replacing ${leaf} with identical bytes after reading the original 0.body`, async () => {
+			const { parent, binding, shard } = await setup();
+			publishArtifactGroup(parent, binding, [first]);
+			const target = path.join(shard, leaf);
+			const replacement = `${target}.replacement`;
+			const originalBytes = await Bun.file(target).bytes();
+			const originalStat = await fsp.stat(target, { bigint: true });
+			await fsp.copyFile(target, replacement);
+			await fsp.chmod(replacement, 0o600);
+			let mutated = false;
+			const proto = ManagedSessionDescendantStore.prototype;
+			const originalRead = proto.readRangeExpectedSync;
+			vi.spyOn(proto, "readRangeExpectedSync").mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof originalRead>
+			) {
+				const result = originalRead.apply(this, args);
+				if (!mutated && args[0] === "0.body" && first.bytes.equals(result.bytes)) {
+					fs.renameSync(replacement, target);
+					mutated = true;
+				}
+				return result;
+			});
+			expect(() => readCommittedArtifact(parent, binding, 0)).toThrow("artifact_group_identity_changed");
+			expect(mutated).toBe(true);
+			expect(await Bun.file(target).bytes()).toEqual(originalBytes);
+			expect((await fsp.stat(target, { bigint: true })).ino).not.toBe(originalStat.ino);
+		});
+	}
+
 	it.serial("does not acquire recovery for a hit, miss or rejected first reservation", async () => {
 		const { parent, binding } = await setup();
 		publishArtifactGroup(parent, binding, [first]);
