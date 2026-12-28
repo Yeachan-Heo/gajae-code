@@ -344,9 +344,15 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * human-authoritative goal force-drop lifecycle contracts.
  * Generation 253 keeps Telegram notification subscriptions attached across slow
  * frames and lets an idle host re-attach without displacing a live attachment.
- * Generation 254 combines generation 253's notification attachment continuity with the human-authoritative goal force-drop seam.
+ * Generation 254 binds native file publication to the terminal generation and
+ * combines generation 253's notification attachment continuity with the
+ * human-authoritative goal force-drop seam.
+ * Generation 255 verifies the staged transcript generation before native moves.
+ * Generation 256 combines generation 254's native publication binding and
+ * human-authoritative goal force-drop seam with generation 255's staged
+ * transcript verification.
  */
-export const DAEMON_GENERATION = 254;
+export const DAEMON_GENERATION = 256;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

@@ -585,6 +585,11 @@ export declare class RecoveryFsRoot {
    * rename, and the move is rolled back on a mismatch.
    */
   renameManagedFileNoReplace(sourceRelativePath: string, destinationRelativePath: string, expectedDev: string, expectedIno: string, expectedSize: string, expectedMtimeNs: string, expectedCtimeNs: string, expectedSha256: string): RecoveryFsPublishResult
+  /**
+   * Retain the descriptor before queueing so a later close cannot revoke
+   * this move or block on its hashing, rename, and durability checks.
+   */
+  renameManagedFileNoReplaceAsync(sourceRelativePath: string, destinationRelativePath: string, expectedDev: string, expectedIno: string, expectedSize: string, expectedMtimeNs: string, expectedCtimeNs: string, expectedSha256: string): Promise<RecoveryFsPublishResult>
   /** Snapshot a managed directory tree entirely through the retained root. */
   snapshotManagedTree(relativePath: string): NativeDirectoryTreeResult
   /**
@@ -708,10 +713,10 @@ export declare function __piNativesConfinedFsV1(): void
  * Publish-result wire-contract sentinel.
  *
  * The loader requires this in addition to the release sentinel, so a
- * same-version modern artifact built before the retained-publish contract
- * cannot be selected over a compatible baseline.
+ * same-version addon cannot rename a file before the caller discovers that
+ * it ignores the expected source or lacks a terminal replacement receipt.
  */
-export declare function __piNativesPublishOutcomeV1(): void
+export declare function __piNativesPublishOutcomeV3(): void
 
 /**
  * Distinguishes mark-before-remove pruning from the same-signature one-pass
@@ -2568,10 +2573,17 @@ export interface NativeExactFileIdentity {
   requireHardLink?: boolean
   /** Best-effort Unix cleanup of receipt-free append locks after scrubbing. */
   reclaimLock?: boolean
+  /**
+   * Retire an owner-only publication through an exclusive private directory
+   * without requiring rename flags. Requires a complete single-link receipt.
+   */
+  retirePublication?: boolean
 }
 
 /** Typed result of an identity-bound regular-file deletion or directory detach. */
 export interface NativeExactUnlinkResult {
+  /** Terminal generation of a verified replacement, after staging cleanup. */
+  identity?: RecoveryFsIdentity
   ok: boolean
   code?: string
   /**
@@ -2626,6 +2638,7 @@ export interface NativeExactUnlinkResult {
 /** Dedicated result for an atomic no-replace namespace publication. */
 export interface NativeNoReplaceResult {
   ok: boolean
+  identity?: RecoveryFsIdentity
   code?: string
   mutationState: string
   durabilityState: string
@@ -3108,6 +3121,18 @@ export interface PtyStartOptions {
 export declare function ptyTimeoutCount(): bigint
 
 /**
+ * Synchronous variant for publication paths that must complete before
+ * returning.
+ */
+export declare function publishLinkedFileNoReplace(sourcePath: string, destinationPath: string, expected: NativeExactFileIdentity): NativeNoReplaceResult
+
+/**
+ * Publish closed staging and return authority for the final single-link
+ * generation. The caller remains responsible for syncing the parent directory.
+ */
+export declare function publishLinkedFileNoReplaceAsync(sourcePath: string, destinationPath: string, expected: NativeExactFileIdentity): Promise<NativeNoReplaceResult>
+
+/**
  * Write a content-addressed resident-cache blob under `dir` with owner-only
  * `0600` permissions and `O_NOFOLLOW`, or verify an existing `EEXIST` blob in
  * place without copying bytes back into JavaScript.
@@ -3278,8 +3303,11 @@ export declare function renameNoReplacePath(sourcePath: string, destinationPath:
  * pool thread instead of the agent's event loop: await timeouts, sibling
  * subagents, and watchdogs keep running, and a hung publication degrades to
  * one unresolved receipt rather than a frozen process.
+ * When requested, success requires a terminal single-link regular file
+ * identity. An expected source binds the worker to the caller's single-link
+ * generation, independently of whether a terminal identity is requested.
  */
-export declare function renameNoReplacePathAsync(sourcePath: string, destinationPath: string): Promise<NativeNoReplaceResult>
+export declare function renameNoReplacePathAsync(sourcePath: string, destinationPath: string, captureIdentity?: boolean | undefined | null, expectedSource?: NativeExactFileIdentity | undefined | null): Promise<NativeNoReplaceResult>
 
 /**
  * Render Mermaid diagram text (flowchart, state, sequence, class, ER, or
