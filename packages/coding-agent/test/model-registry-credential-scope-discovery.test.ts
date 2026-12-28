@@ -33,6 +33,40 @@ afterEach(() => {
 });
 
 describe("model discovery credential scopes", () => {
+	test("saved listing fences match provider casing before, during and after a scoped refresh", async () => {
+		using tempDir = TempDir.createSync("@gjc-saved-listing-case-");
+		const modelsPath = path.join(tempDir.path(), "models.yml");
+		await Bun.write(
+			modelsPath,
+			[
+				"providers:",
+				"  MixedCase:",
+				"    baseUrl: https://catalog.example.test/v1",
+				"    api: openai-responses",
+				"    auth: none",
+				"    discovery:",
+				"      type: openai-models-list",
+			].join("\n"),
+		);
+		const registry = new ModelRegistry(await createStorage([]), modelsPath);
+		using _fetch = hookFetch(() => Response.json({ data: [{ id: "listed-model" }] }));
+		try {
+			const before = registry.captureSavedModelListings("mixedcase");
+			const unrelated = registry.captureSavedModelListings("other");
+			const refresh = registry.refreshProvider("MixedCase", "online", "scope");
+			const during = registry.captureSavedModelListings("MIXEDCASE");
+			const settled = await registry.waitForSavedModelListings("mixedCASE");
+			expect(registry.find("MixedCase", "listed-model", "scope")).toBeDefined();
+			await refresh;
+			expect(before()).toBe(false);
+			expect(during()).toBe(false);
+			expect(settled()).toBe(true);
+			expect(unrelated()).toBe(true);
+		} finally {
+			await registry.dispose();
+		}
+	});
+
 	test("a scoped pin supplies the catalog credential regardless of account order", async () => {
 		for (const order of [
 			["limited", "entitled"],

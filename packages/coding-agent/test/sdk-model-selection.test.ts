@@ -3018,6 +3018,36 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
+		for (const phase of ["prompt", "final commit wait"] as const)
+			test(`shared restore refuses a withdrawn model during ${phase} instead of admitting an unrelated fallback`, async () => {
+				const provider = "fixture-commit";
+				await seedProviders({ [provider]: OLD }, { pin: false, keyless: true });
+				let prompted = false;
+				let listing: Promise<void> | undefined;
+				using hosts = recordHosts(() => (prompted ? ["unrelated-model"] : [commitModel]));
+				await modelRegistry.refreshProvider(provider, "online", commitScope);
+				const wait = modelRegistry.waitForSavedModelCommit.bind(modelRegistry);
+				using _wait = vi.spyOn(modelRegistry, "waitForSavedModelCommit").mockImplementation(async () => {
+					await wait();
+					if (prompted && phase === "final commit wait") {
+						listing ??= modelRegistry.refreshProvider(provider, "online", commitScope);
+						await listing;
+					}
+				});
+				const selector = phase === "prompt" ? provider : provider.toUpperCase();
+				const error = await startupError({
+					...sharedRegistrySessionOptions(commitSession(`${selector}/${commitModel}`)),
+					systemPrompt: prompt => {
+						prompted = true;
+						if (phase === "prompt") listing ??= modelRegistry.refreshProvider(provider, "online", commitScope);
+						return prompt;
+					},
+				});
+				await listing;
+				expect(hosts.seen).toEqual([OLD, OLD]);
+				expect(error.message).toContain("Model listings changed during saved model startup");
+			});
+
 		async function checkPromptListing(mode: "provider" | "background" | "repeated") {
 			const primary = "fixture-commit-a";
 			const successor = "fixture-commit-b";

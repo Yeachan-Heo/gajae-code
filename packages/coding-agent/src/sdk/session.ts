@@ -3015,8 +3015,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			return [...result];
 		};
 		const savedProviders = sharedRestore ? chainProviders(defaultModelEntries) : [];
+		let savedListingsCurrent: (() => boolean) | undefined;
 		const resolveSavedDefault = async (initialAllowed?: Model<Api>[]) => {
-			for (;;) {
+			for (let attempt = 0; attempt < 3; attempt++) {
 				// The first available entry cannot tell us which earlier providers are still listing.
 				const current = sharedRestore
 					? await modelRegistry.waitForSavedModelListings(...savedProviders)
@@ -3045,8 +3046,22 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
 					},
 				);
-				if (!current || current()) return { resolution, generation };
+				// An alias or unqualified selector can resolve outside the parsed provider set.
+				// Repeat with the actual provider fenced before reading its catalog.
+				const actualProvider = resolution.model?.provider;
+				if (
+					current &&
+					actualProvider &&
+					!savedProviders.some(id => id.toLowerCase() === actualProvider.toLowerCase())
+				) {
+					savedProviders.push(actualProvider);
+					continue;
+				}
+				if (current && !current()) continue;
+				savedListingsCurrent = current;
+				return { resolution, generation };
 			}
+			throw new Error("Model listings repeatedly changed while resolving the saved model.");
 		};
 		// If session has data, restore its configured default chain rather than the
 		// scalar runtime model, which may be a stale fallback from the prior run.
@@ -7358,14 +7373,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			await modelRegistry.waitForSavedModelCommit();
 			if (savedModelCommitPending()) continue;
 			const settledGeneration = modelRegistry.savedModelCommitGeneration;
-			if (model) {
-				if (commitPending || settledGeneration !== generation || commitSinceSelection()) {
-					selectionInterrupted = true;
-					continue;
-				}
-				break;
+			if (model && (commitPending || settledGeneration !== generation || commitSinceSelection())) {
+				selectionInterrupted = true;
+				continue;
 			}
 			if (settledGeneration !== generation) continue;
+			// Ordinary listings do not move the commit generation. Never admit a stale
+			// saved selection or its provisional fallback after asynchronous startup.
+			if (savedListingsCurrent && !savedListingsCurrent()) {
+				throw new Error("Model listings changed during saved model startup. Retry the session restore.");
+			}
 			break;
 		}
 		if (model && modelSelectedApi !== undefined && model.api !== modelSelectedApi) {

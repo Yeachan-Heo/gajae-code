@@ -4398,15 +4398,21 @@ export class ModelRegistry {
 		this.#backgroundRefreshes.set(contextKey, refreshPromise);
 	}
 
+	// Selector matching ignores case, but discovery and credential ownership use exact provider IDs.
+	#pendingSavedListing(providers: ReadonlySet<string>): Promise<void> | undefined {
+		if (this.#pendingFullListing) return this.#pendingFullListing;
+		for (const [provider, pending] of this.#pendingProviderRefreshes) {
+			if (providers.has(provider.toLowerCase())) return pending;
+		}
+		return undefined;
+	}
+
 	/** @internal Outside restore reservations, fence the primary and any successor through synchronous admission. */
 	async waitForSavedModelListings(...providers: string[]): Promise<() => boolean> {
+		const names = new Set(providers.map(provider => provider.toLowerCase()));
 		for (;;) {
 			if (this.#disposed) throw new Error("Model registry is disposed");
-			let pending = this.#pendingFullListing;
-			for (const provider of providers) {
-				pending ??= this.#pendingProviderRefreshes.get(provider);
-				if (pending) break;
-			}
+			const pending = this.#pendingSavedListing(names);
 			if (pending) {
 				await this.#untilDisposed(pending);
 				continue;
@@ -4418,14 +4424,16 @@ export class ModelRegistry {
 	/** @internal Snapshot before releasing a restore reservation; queued work may depend on that release. */
 	captureSavedModelListings(...providers: string[]): () => boolean {
 		const fullGeneration = this.#fullListingGeneration;
-		const generations = providers.map(provider => this.#providerRefreshGenerations.get(provider));
-		const pending =
-			this.#pendingFullListing || providers.some(provider => this.#pendingProviderRefreshes.has(provider));
-		return () =>
-			!pending &&
-			!this.#disposed &&
-			this.#fullListingGeneration === fullGeneration &&
-			providers.every((provider, index) => this.#providerRefreshGenerations.get(provider) === generations[index]);
+		const names = new Set(providers.map(provider => provider.toLowerCase()));
+		const pending = this.#pendingSavedListing(names);
+		const generations = new Map(this.#providerRefreshGenerations);
+		return () => {
+			if (pending || this.#disposed || this.#fullListingGeneration !== fullGeneration) return false;
+			for (const [provider, generation] of this.#providerRefreshGenerations) {
+				if (names.has(provider.toLowerCase()) && generations.get(provider) !== generation) return false;
+			}
+			return true;
+		};
 	}
 
 	async refreshProvider(
