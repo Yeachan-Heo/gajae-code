@@ -916,6 +916,7 @@ export class Container implements ViewportAnchorProvider {
 }
 
 const MAX_REPORTED_RENDER_ERRORS = 200;
+const renderErrorPrefix = "[render error: ";
 const reportedRenderErrors = new Set<string>();
 
 /**
@@ -942,7 +943,7 @@ function renderFailure(component: Component, where: string, err: unknown): strin
 			stack: err instanceof Error ? err.stack : undefined,
 		});
 	}
-	return [`[render error: ${name}]`];
+	return [`${renderErrorPrefix}${name}]`];
 }
 
 let viewportAnchorRenderFailureCount = 0;
@@ -7537,7 +7538,17 @@ export class TUI extends Container {
 						bound++;
 					const overflow = newLines.length - height - baseline;
 					if (overflow > 0 && bound > baseline) {
-						newLines.splice(bound, overflow);
+						// Keep any visible diagnostics in the deferred interval. Drop
+						// ordinary siblings first, never rows from the pinned suffix.
+						const tail = newLines.slice(bound, newLines.length - suffixRowCount);
+						const capacity = tail.length - overflow;
+						let deferred = 0;
+						const retained = tail.filter(line => {
+							if (deferred >= overflow || line.startsWith(renderErrorPrefix)) return true;
+							deferred++;
+							return false;
+						});
+						newLines.splice(bound, tail.length, ...retained.slice(-capacity));
 						sourceTranscriptLineCount -= overflow;
 						anchorFrame = null;
 						this.#viewportAnchorFrame = null;

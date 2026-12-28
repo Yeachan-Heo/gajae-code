@@ -1448,8 +1448,12 @@ describe("host paging and initial paint regressions", () => {
 		}
 	});
 
-	for (const bottom of [false, true])
-		it(`keeps a transient nonzero-baseline error from overcommitting rows across a resize (bottom=${bottom})`, async () => {
+	for (const [bottom, growSibling] of [
+		[false, false],
+		[true, false],
+		[true, true],
+	] as const)
+		it(`keeps transient errors visible without overcommitting on resize (bottom=${bottom}, sibling=${growSibling})`, async () => {
 			class Host extends VirtualTerminal {
 				readonly resizeAnchor = bottom ? ("bottom" as const) : undefined;
 			}
@@ -1457,7 +1461,7 @@ describe("host paging and initial paint regressions", () => {
 			const tui = new TUI(term);
 			const body = new Container();
 			const initial = rows("message", 12);
-			const next = rows("message", 14);
+			const next = growSibling ? initial : rows("message", 14);
 			const prefix = new Text(initial.join("\n"), 0, 0);
 			const card = new PreviewCard("pending", 0, 0);
 			body.addChild(prefix);
@@ -1483,6 +1487,8 @@ describe("host paging and initial paint regressions", () => {
 				expect(archived()).toEqual(initial.slice(0, 8));
 
 				prefix.setText(next.join("\n"));
+				const sibling = new Text("extra-1\nextra-2", 0, 0);
+				if (growSibling) tui.children.splice(tui.children.indexOf(footer), 0, sibling);
 				status.fail = true;
 				tui.setViewportOutputSource({ identity: "chat", revision: 2n });
 				tui.requestRender();
@@ -1497,6 +1503,7 @@ describe("host paging and initial paint regressions", () => {
 				term.resize(48, 6);
 				await term.waitForRender();
 
+				if (growSibling) tui.removeChild(sibling);
 				status.fail = false;
 				status.setText("note");
 				card.settled = true;
