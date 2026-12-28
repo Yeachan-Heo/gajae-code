@@ -4,6 +4,7 @@ import { VirtualTerminal } from "../../../../tui/test/virtual-terminal";
 import { resetSettingsForTest, Settings } from "../../../src/config/settings";
 import { ToolExecutionComponent } from "../../../src/modes/components/tool-execution";
 import { initTheme } from "../../../src/modes/theme/theme";
+import type { AgentProgress } from "../../../src/task/types";
 
 beforeEach(async () => {
 	resetSettingsForTest();
@@ -193,7 +194,7 @@ describe("pending tool cards interleaved with later transcript content", () => {
 });
 
 describe("detached background task cards and live-tail admission", () => {
-	const taskProgress = (id: string, status: "pending" | "running" | "completed" | "failed") => ({
+	const taskProgress = (id: string, status: "pending" | "running" | "completed" | "failed"): AgentProgress => ({
 		index: 0,
 		id,
 		agent: "executor",
@@ -208,7 +209,7 @@ describe("detached background task cards and live-tail admission", () => {
 		cost: 0,
 		durationMs: 0,
 	});
-	const taskResult = (progress: ReturnType<typeof taskProgress>[], state: "running" | "completed" | "failed") => ({
+	const taskResult = (progress: AgentProgress[], state: "running" | "completed" | "failed") => ({
 		content: [{ type: "text" as const, text: "Started 1 background task job using executor." }],
 		details: {
 			projectAgentsDir: null,

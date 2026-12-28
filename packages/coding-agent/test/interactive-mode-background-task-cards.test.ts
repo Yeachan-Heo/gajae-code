@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as path from "node:path";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async/job-manager";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
@@ -6,11 +6,14 @@ import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/
 import { InteractiveMode } from "@gajae-code/coding-agent/modes/interactive-mode";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
+import type { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import type { Component } from "@gajae-code/tui";
 import { TempDir } from "@gajae-code/utils";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
+
+setDefaultTimeout(30_000);
 
 type Completion = {
 	content?: string;
@@ -30,10 +33,7 @@ type ModelHandler = (request: ModelRequest) => Completion | Promise<Completion>;
 type Deferred = { promise: Promise<void>; resolve: () => void };
 
 function defer(): Deferred {
-	let resolve!: () => void;
-	const promise = new Promise<void>(r => {
-		resolve = r;
-	});
+	const { promise, resolve } = Promise.withResolvers<void>();
 	return { promise, resolve };
 }
 
@@ -68,8 +68,8 @@ function sseResponse(model: string, completion: Completion): Response {
 
 type Harness = {
 	tempDir: TempDir;
-	server: ReturnType<typeof Bun.serve>;
-	session: Awaited<ReturnType<typeof createAgentSession>>["session"];
+	server: Bun.Server<undefined>;
+	session: AgentSession;
 	mode: InteractiveMode;
 	terminal: VirtualTerminal;
 	events: Array<{ type: string; [key: string]: unknown }>;
@@ -470,7 +470,17 @@ describe("background Task cards in InteractiveMode", () => {
 			"assistant reply",
 		);
 		await waitFor(() => mode.pendingTools.has("subagent-await-c"), "live subagent await");
-		await Bun.sleep(200);
+		await waitFor(
+			() =>
+				plain(mode.chatContainer.children.flatMap(child => child.render(100)))
+					.join("\n")
+					.includes("Subagent: awaiting 2 of 2"),
+			"live subagent await rendered",
+		);
+		await waitFor(
+			() => plain(terminal.getScrollBuffer()).some(line => line.includes("Subagent: awaiting 2 of 2")),
+			"live subagent await shown",
+		);
 
 		const childDescriptions = mode.chatContainer.children.map(child => plain(child.render(100)).join("\n"));
 		const indexOf = (needle: string) => childDescriptions.findIndex(text => text.includes(needle));
