@@ -853,6 +853,7 @@ test("publishes exact durable authority generation 256 at serving epoch 88", () 
 	// Generation 251 carries hosted subsession parent lifecycle and notification authority changes over dev generation 250.
 	// Generation 253 keeps notification attachments live across slow frames and idle re-attach.
 	// Generation 254 adds terminal publication identity to native authority.
+	// Generation 256 keeps model admission refusals distinct from provider failures.
 	expect(DAEMON_GENERATION).toBe(256);
 	expect(SERVING_EPOCH).toBe(88);
 });

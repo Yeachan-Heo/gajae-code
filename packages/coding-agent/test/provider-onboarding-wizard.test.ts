@@ -196,9 +196,9 @@ describe("provider onboarding wizard", () => {
 			const registry = new ModelRegistry(authStorage, path.join(tempAgentDir, "models.yml"));
 			const refreshModes: (string | undefined)[] = [];
 			const originalRefresh = registry.refresh.bind(registry);
-			registry.refresh = async mode => {
+			registry.refresh = async (mode, ...rest) => {
 				refreshModes.push(mode);
-				await originalRefresh(mode);
+				await originalRefresh(mode, ...rest);
 			};
 			let configChanged = false;
 			const ctx = createControllerContext(registry, () => {
@@ -247,10 +247,8 @@ describe("provider onboarding wizard", () => {
 			// Slow the registry reload so the submit stays pending while we cancel.
 			const originalRefresh = registry.refresh.bind(registry);
 			const { promise: refreshGate, resolve: releaseRefresh } = Promise.withResolvers<void>();
-			registry.refresh = async mode => {
-				await refreshGate;
-				await originalRefresh(mode);
-			};
+			registry.refresh = (mode, credentialSessionId, written) =>
+				originalRefresh(mode, credentialSessionId, Promise.all([written, refreshGate]));
 			controller.showCustomProviderWizard();
 			const wizard = ctx.ui.focused as CustomProviderWizardComponent;
 			driveEnvWizard(wizard, { providerId: "late-provider", model: "late-model" });
