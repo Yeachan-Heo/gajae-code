@@ -5151,11 +5151,10 @@ function cleanupArtifactsRemovedRecordMatches(
 	)
 		return false;
 	if (target.expectedArtifactsIdentity && record.retainedArtifactsRoot !== undefined) {
-		const proof = reconcileRetainedArtifactsRootProof(
-			retainedArtifactsRootProof(record),
-			target,
-			managedScopePlatform(scope),
-		);
+		const rawProof = retainedArtifactsRootProof(record);
+		const proof = rawProof
+			? reconcileRetainedArtifactsRootProof(rawProof, target, managedScopePlatform(scope))
+			: undefined;
 		if (
 			!proof ||
 			proof.identity.dev !== target.expectedArtifactsIdentity.dev ||
