@@ -20193,12 +20193,14 @@ export class SessionManager {
 							activeWriter.writeLineSync(suffix);
 							attempted = true;
 						} catch (writeError) {
-							// A refusal proven before the kernel write (for example an identity
-							// check under the append lock) leaves the transcript untouched.
-							const base = activeWriter.failedWriteBaseStat?.();
-							const failed = activeWriter.failedWriteStat?.();
-							attempted =
-								base !== undefined && failed !== undefined && !sameSessionStorageContentStat(base, failed);
+							// Only an unchanged transcript proves that a refused write added nothing.
+							attempted = true;
+							const left = storage.statSync(this.#sessionFile);
+							attempted = !sameSessionStorageStat(stage.explicitAppendExpectation, {
+								...left,
+								dev: canonicalFileId(left.dev),
+								ino: canonicalFileId(left.ino),
+							});
 							throw writeError;
 						}
 						// fsync takes the lock again; only the write's own receipt covers our suffix.

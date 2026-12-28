@@ -2604,6 +2604,44 @@ describe("SDK preference controls", () => {
 		});
 	}
 
+	it("reports uncertainty when a failed preserved selection append left bytes behind", async () => {
+		const f = await fixture(true);
+		const owner = f.session.sessionManager;
+		const file = f.session.sessionFile;
+		if (!file) throw new Error("Expected durable session file");
+		const before = await Bun.file(file).text();
+		const original = FileSessionStorage.prototype.openWriter;
+		using _open = vi.spyOn(FileSessionStorage.prototype, "openWriter").mockImplementation(function (
+			this: FileSessionStorage,
+			...args: Parameters<typeof original>
+		) {
+			const writer = original.apply(this, args);
+			if (args[0] === file && args[1]?.expectedFirstAppend) {
+				writer.writeLineSync = line => {
+					fsSync.appendFileSync(file, line.slice(0, 20));
+					throw new Error("injected partial selection write");
+				};
+				// The writer falls back to its base stat when it cannot stat the descriptor.
+				writer.failedWriteStat = writer.failedWriteBaseStat;
+			}
+			return writer;
+		});
+		SessionManagerTestHooks.forceColdSelectionAppend = true;
+		try {
+			const stage = await owner.stageDefaultModelSelection("fixture/nested/second", Effort.High, {
+				appendTemporaryModelChange: false,
+				appendThinkingLevel: true,
+				configuredDefaultChain: ["fixture/nested/second:high"],
+				preserveGlobalProfile: true,
+			});
+			expect(owner.promoteDefaultModelSelection(stage)).toMatchObject({ kind: "unknown" });
+		} finally {
+			delete SessionManagerTestHooks.forceColdSelectionAppend;
+		}
+		expect((await Bun.file(file).text()).length).toBe(before.length + 20);
+		expect(owner.hasUncertainTranscriptWrite()).toBe(true);
+	});
+
 	it("keeps prior handoff uncertainty across a preserved selection explicit append", async () => {
 		const f = await fixture(true);
 		const owner = f.session.sessionManager;
