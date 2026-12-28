@@ -171,6 +171,20 @@ describe("parseCrashRecords", () => {
 		expect(findRecordById(text, historical.fingerprint, recordId)?.recordId).toBe(recordId);
 	});
 
+	it("recovers a base-produced fpv:5 apostrophe-container record", () => {
+		const message = "password:   «redacted» «redacted»     «redacted»";
+		const fingerprint = "7b7ceee3fbb20962ae91a75aabb21d8e";
+		const recordId = "5123456789abcdef";
+		const text =
+			`2026-08-11T12:00:00.000Z pid=4242 [Uncaught Exception] Error: ${message}\n` +
+			`${formatCrashRecordMarker(fingerprint, 5, recordId)}\n\n`;
+
+		expect(
+			parseRecoverableCrashRecords(text).map(record => [record.fingerprint, record.fpv, record.recordId]),
+		).toEqual([[fingerprint, 5, recordId]]);
+		expect(findRecordById(text, fingerprint, recordId)?.recordId).toBe(recordId);
+	});
+
 	it("recomputes historical v1 markers with the pre-alias normalizer", () => {
 		const message = "failed to authenticate pw=legacy-secret";
 		const headline = `Error: ${message}`;

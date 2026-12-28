@@ -2585,6 +2585,16 @@ describe("crash redaction apostrophe credential containers", () => {
 		}
 	});
 
+	it("masks through a paired apostrophe value after an earlier prose bracket", () => {
+		const input = "password:\n [\n O'Brien\n ] inside\nnote: hidden-sentinel-phrase']\nError: usefulDiagnostic";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("hidden-sentinel-phrase");
+			expect(output).not.toContain("inside");
+			expect(output).toContain("Error: usefulDiagnostic");
+		}
+	});
+
 	it("does not reopen a closed container from an apostrophe in following text", () => {
 		const input = `api_key:\n{\nO'Brien\n}\nNote: FAKECANARY'}`;
 		// Base-compatible fpv:4 identity: the first `}` closes the container and the tail stays

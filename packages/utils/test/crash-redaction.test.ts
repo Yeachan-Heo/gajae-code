@@ -568,6 +568,16 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(preserved.split("\n")).toHaveLength(input.split("\n").length);
 	});
 
+	it("masks through a paired apostrophe value after an earlier prose bracket", () => {
+		const input = "password:\n [\n O'Brien\n ] inside\nnote: hidden-sentinel-phrase']\nError: usefulDiagnostic";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("hidden-sentinel-phrase");
+			expect(output).not.toContain("inside");
+			expect(output).toContain("Error: usefulDiagnostic");
+		}
+	});
+
 	it("redacts repeated multiline credential containers without quadratic rescans", () => {
 		const input = "password: [\n 'hello',\n]\n".repeat(4000);
 		const startedAt = performance.now();

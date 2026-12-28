@@ -464,6 +464,14 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		}
 	});
 
+	it("masks through a paired apostrophe value after an earlier prose bracket", () => {
+		const input = "password:\n [\n O'Brien\n ] inside\nnote: hidden-sentinel-phrase']\nError: usefulDiagnostic";
+		const output = sanitized(input);
+		expect(output).not.toContain("hidden-sentinel-phrase");
+		expect(output).not.toContain("inside");
+		expect(output).toContain("Error: usefulDiagnostic");
+	});
+
 	it("does not skip plain-scalar quotes when pairing ambiguous apostrophes", () => {
 		const input = "password: [O'Brien\"]\nError: invalid value \"users']\n    at main (app.ts:2:3)";
 		const output = sanitized(input);

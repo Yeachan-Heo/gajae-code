@@ -3393,11 +3393,25 @@ function serializedQuotedElementEnd(
 }
 
 /**
+ * Whether a closing bracket sits alone on its line (optionally with a diff prefix and indentation).
+ * Only such a bracket unambiguously closes a folded container; a bracket sharing its line with
+ * prose can belong to a word-internal apostrophe's paired value.
+ */
+function isStandaloneClosingBracketLine(text: string, index: number, limit: number): boolean {
+	const lineStart = text.lastIndexOf("\n", index - 1) + 1;
+	const newline = text.indexOf("\n", index);
+	const lineEnd = newline < 0 || newline > limit ? limit : newline;
+	const line = text.slice(lineStart, lineEnd).replace(/\r$/, "");
+	return /^[+-]?[ \t]*[\]\}][ \t]*$/.test(line);
+}
+
+/**
  * A word-internal apostrophe (`O'Brien`, `users'`) is normally data, but it may also open a
  * string that ends at the closing quote right before a bracket. Treat it as an opening quote only
- * when the container is still open when that closing quote is reached; a bracket that closes the
- * container first ends the value for good, so a later apostrophe in following text cannot reopen
- * it.
+ * when the container is still open when that closing quote is reached; a standalone bracket line
+ * that closes the container first ends the value for good, so a later apostrophe in following text
+ * cannot reopen it. A bracket sharing a line with prose stays ambiguous and masks through the
+ * paired quote and final closer.
  */
 function ambiguousApostropheOpensQuote(
 	text: string,
@@ -3452,7 +3466,7 @@ function ambiguousApostropheOpensQuote(
 			if (nestedClosers.length > 0 && nestedClosers[nestedClosers.length - 1] === character) {
 				nestedClosers.pop();
 			} else if (nestedClosers.length === 0 && character === closing) {
-				return false;
+				if (isStandaloneClosingBracketLine(text, cursor, limit)) return false;
 			}
 		}
 		cursor++;
