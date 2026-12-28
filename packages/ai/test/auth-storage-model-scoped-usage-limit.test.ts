@@ -368,5 +368,39 @@ describe("AuthStorage model-scoped usage limits", () => {
 			expect(marked.state).toBe("marked");
 			expect(storage.isCredentialAvailable("anthropic", firstRowId, "claude-opus-4-1")).toBe(false);
 		}, 20_000);
+
+		it("records report-derived quota exhaustion as a usage limit even when the caller reported credential rejection", async () => {
+			const wideExhausted = [
+				exhausted("7d", { provider: "anthropic", accountId: "acct-first" }, Date.now() + HOUR_MS),
+			];
+			const { storage, firstRowId } = await useReports(wideExhausted);
+			const marked = await storage.markUsageLimitReached("anthropic", undefined, {
+				retryAfterMs: 60_000,
+				rowId: firstRowId,
+				modelId: "claude-sonnet-4-5",
+				cause: "credential_rejection",
+			});
+			expect(marked.state).toBe("marked");
+			expect(storage.getCredentialBackoff("anthropic", firstRowId, "claude-sonnet-4-5")).toMatchObject({
+				usageLimit: true,
+			});
+			storage.recordRequestSuccess("anthropic", firstRowId, "claude-sonnet-4-5");
+			expect(storage.isCredentialAvailable("anthropic", firstRowId, "claude-sonnet-4-5")).toBe(true);
+		}, 20_000);
+
+		it("keeps a model-scoped credential-rejection block when the report shows no broader exhausted limit", async () => {
+			const { storage, firstRowId } = await useReports([healthy("acct-first")]);
+			const marked = await storage.markUsageLimitReached("anthropic", undefined, {
+				retryAfterMs: 60_000,
+				rowId: firstRowId,
+				modelId: "claude-sonnet-4-5",
+				cause: "credential_rejection",
+			});
+			expect(marked.state).toBe("marked");
+			expect(storage.getCredentialBackoff("anthropic", firstRowId, "claude-sonnet-4-5")).toMatchObject({
+				usageLimit: false,
+			});
+			expect(storage.isCredentialAvailable("anthropic", firstRowId, "claude-opus-4-1")).toBe(true);
+		}, 20_000);
 	});
 });
