@@ -1058,8 +1058,6 @@ type AnchoredHandoffState = {
 	manualViewportTop: number | undefined;
 	height: number;
 	pulledPrefixTokens: number | undefined;
-	retained: boolean;
-	topParked: boolean;
 	suffixLineCount: number;
 };
 
@@ -1418,6 +1416,9 @@ export class TUI extends Container {
 	#manualAnchoredResume: AnchoredHandoffState | undefined;
 	#lastObservedWidth = 0;
 	#liveResizeSeen = false;
+	// An in-place resume preserves the host's soft wraps. A later live
+	// widening can pull those rows out of history without another suspend.
+	#retainedReflowFrame: string[] | undefined;
 	// Preserve the last committed grid before requestRender(true) invalidates diff dimensions.
 	#forcedRenderPreviousWidth = 0;
 	#forcedRenderPreviousHeight = 0;
@@ -2174,7 +2175,13 @@ export class TUI extends Container {
 				const offset = this.#pendingHostOffset;
 				this.#pendingHostOffset = undefined;
 				this.#inFlightHostOffset = offset;
-				const result = await this.#sendHostOffset(offset);
+				let result = await this.#sendHostOffset(offset);
+				// A queued delta needs the host's clamp, not the requested offset.
+				// Repeat the absolute page once; keep coalescing while it settles.
+				if (offset && result === undefined && this.#pendingHostOffset) {
+					this.#hostScrollNeedsReset = true;
+					result = await this.#sendHostOffset(offset);
+				}
 				// The requested top is optimistic. Track possible host movement even
 				// across coalesced requests; an unsent request cannot undo it.
 				if (result !== "unsent") this.#hostScrollNeedsReset = result !== 0;
@@ -2189,12 +2196,11 @@ export class TUI extends Container {
 					if (!this.#stopped && distance) this.#scrollLocalViewportBy(-distance);
 					continue;
 				}
-				if (this.#pendingHostOffset !== undefined) {
+				// Zero is an explicit return to live and always wins.
+				if (this.#pendingHostOffset === 0) continue;
+				if (this.#pendingHostOffset !== undefined && actual !== undefined) {
 					// Preserve a queued wheel delta, not a guessed absolute offset.
-					// Zero is an explicit return to live and always wins.
-					if (this.#pendingHostOffset && actual !== undefined) {
-						this.#moveHostHistory(Math.max(0, this.#pendingHostOffset + actual - offset));
-					}
+					this.#moveHostHistory(Math.max(0, this.#pendingHostOffset + actual - offset));
 					continue;
 				}
 				if (actual !== undefined && (offset !== 0 || actual === 0)) {
@@ -2206,10 +2212,13 @@ export class TUI extends Container {
 				// A lost reply does not mean the host did not move. Restore its
 				// live viewport before handing the page back to the local pager.
 				this.#hostScrollNeedsReset = (await this.#sendHostOffset(0)) !== 0;
-				if (this.#pendingHostOffset !== undefined) continue;
+				// The reset also satisfies a follow queued during recovery. Never
+				// send an unanchored wheel target after repeated lost replies.
+				const distance = this.#pendingHostOffset ?? offset;
+				this.#pendingHostOffset = undefined;
 				this.#hostHistoryTop = undefined;
 				this.#hostScrollUnavailable = true;
-				if (!this.#stopped && offset) this.#scrollLocalViewportBy(-offset);
+				if (!this.#stopped && distance) this.#scrollLocalViewportBy(-distance);
 			}
 		} finally {
 			this.#inFlightHostOffset = undefined;
@@ -2238,7 +2247,13 @@ export class TUI extends Container {
 
 	#followHostHistory(): boolean {
 		const paged = this.#hostHistoryTop !== undefined;
-		if (paged || (this.#hostScrollNeedsReset && this.#inFlightHostOffset === undefined)) this.#moveHostHistory(0);
+		if (paged && this.#inFlightHostOffset === 0) {
+			// Cancel a newer page without reissuing the outstanding return.
+			this.#pendingHostOffset = undefined;
+			this.#hostHistoryTop = undefined;
+		} else if (paged || (this.#hostScrollNeedsReset && this.#inFlightHostOffset === undefined)) {
+			this.#moveHostHistory(0);
+		}
 		return paged || this.#hostScrollNeedsReset;
 	}
 
@@ -2474,6 +2489,20 @@ export class TUI extends Container {
 			const frontier = this.#nativeScrollbackViewportTop;
 			const settledEnd = this.#latestHasLiveTail ? (this.#livePreviewStart ?? frontier) : liveTranscriptLineCount;
 			const end = Math.min(liveViewportTop, settledEnd);
+			// A clipping host keeps committed rows archived on height growth.
+			// Leave any overlap above the transcript rather than duplicating
+			// those rows or introducing a gap under the last card.
+			if (
+				!this.#inspectionSource &&
+				!this.#latestHasLiveTail &&
+				this.#viewportOutputSource &&
+				this.#bottomPinnedComponent &&
+				frontier > liveViewportTop &&
+				frontier < liveTranscriptLineCount
+			) {
+				this.#liveOverlapEnd = frontier;
+				this.#scrollbackResumeViewportTop = frontier;
+			}
 			if (
 				end > frontier &&
 				!this.#inspectionSource &&
@@ -2509,6 +2538,14 @@ export class TUI extends Container {
 				this.#manualSuffixLineCount = liveSuffixLineCount;
 				this.#manualFrontierSpacerLineCount = liveFrontierSpacerLineCount;
 				this.#latestRenderedLines = liveLines.slice();
+				// A tool can finish while the manual page owns the screen. The
+				// repaint just committed its result; do not resume a stale preview
+				// if another foreground handoff follows immediately.
+				if (this.#liveTailActive && !this.#latestHasLiveTail) {
+					this.#liveResizeSeen = true;
+					this.#liveTailActive = false;
+					this.#foldedHistory = undefined;
+				}
 				this.#paintedOutputSource = this.#viewportOutputSource;
 				this.#latestRenderedFrontierSpacerLineCount = liveFrontierSpacerLineCount;
 				if (
@@ -3505,7 +3542,7 @@ export class TUI extends Container {
 
 	#stop(temporary: boolean): void {
 		this.#hostInput = [];
-		if (this.#hostScrollNeedsReset || this.#hostHistoryTop !== undefined) this.#moveHostHistory(0);
+		this.#followHostHistory();
 		this.#invalidatePreparations();
 		// Invalidate every raster-queue body captured under the running epoch
 		// before any teardown: nothing queued before stop may write after
@@ -3543,8 +3580,19 @@ export class TUI extends Container {
 		}
 		const displayedFrameLines = this.#previousLines.length || this.#latestRenderedLines.length;
 		const anchoredHandoffLines = this.#previousLines.length ? this.#previousLines : this.#latestRenderedLines;
+		// A clipping host, or a screen already repainted in independent rows,
+		// has no reliable soft-wrap chain. Use the live resize path for those
+		// frames instead of predicting where the host will reflow each row.
+		const manual = this.#manualViewportTop !== undefined;
+		const frontier = Math.max(this.#nativeScrollbackViewportTop, this.#scrollbackResumeViewportTop ?? 0);
+		// A contraction can leave the committed prefix ahead of the painted
+		// viewport. Its tail is not a complete physical screen to restore.
+		const retainedAnchoredHandoff =
+			!manual && !this.#liveResizeSeen && frontier === anchoredHandoffLines.length - Math.max(1, this.terminal.rows);
 		const anchoredHandoff =
 			temporary &&
+			!this.#mayClipOnResize() &&
+			(retainedAnchoredHandoff || manual) &&
 			this.#viewportAnchorComponent !== null &&
 			this.#bottomPinnedComponent !== null &&
 			this.#viewportOutputSource !== null &&
@@ -3552,23 +3600,14 @@ export class TUI extends Container {
 			!this.#liveTailActive &&
 			anchoredHandoffLines.length > 0 &&
 			anchoredHandoffLines.length >= Math.max(1, this.terminal.rows);
-		const retainedAnchoredHandoff =
-			this.#manualViewportTop === undefined &&
-			!this.#mayClipOnResize() &&
-			!this.#liveResizeSeen &&
-			anchoredHandoffLines.length >= Math.max(1, this.terminal.rows) &&
-			Math.max(this.#nativeScrollbackViewportTop, this.#scrollbackResumeViewportTop ?? 0) ===
-				anchoredHandoffLines.length - Math.max(1, this.terminal.rows);
 		const anchoredHandoffState = anchoredHandoff
 			? {
 					frameLines: anchoredHandoffLines.slice(),
-					frontier: Math.max(this.#nativeScrollbackViewportTop, this.#scrollbackResumeViewportTop ?? 0),
+					frontier,
 					manualViewportTop: this.#manualViewportTop,
 					height: Math.max(1, this.terminal.rows),
 					pulledPrefixTokens: undefined,
 					suffixLineCount: this.#latestRenderedSuffixLineCount,
-					retained: retainedAnchoredHandoff,
-					topParked: !retainedAnchoredHandoff && this.#manualViewportTop === undefined,
 				}
 			: undefined;
 		// A CRLF at the bottom would archive the first visible conversation
@@ -3586,18 +3625,16 @@ export class TUI extends Container {
 			// pull committed rows back into view. The manual viewport keeps its cleared
 			// handoff because its displayed slice is not the live frame viewport.
 			const bottomRow = Math.max(1, this.terminal.rows);
-			const clearViewport = !anchoredHandoffState?.retained;
-			const topParkedClear = clearViewport && this.#manualViewportTop === undefined;
+			// Keep the cursor at the bottom on every handoff. A top-parked
+			// second page would grow without pulling the next history rows.
+			// tmux archives a full display erase, including a temporary page.
+			// Erase its rows individually without moving past the bottom margin.
 			this.#writeTerminal(
-				topParkedClear
-					? "\x1b[H\x1b[0J"
-					: clearViewport
-						? bottomRow > 1
-							? `\x1b[H\x1b[0J\x1b[${bottomRow};1H`
-							: "\x1b[H\x1b[0J"
-						: `\x1b[${bottomRow};1H`,
+				manual
+					? `\x1b[H${"\x1b[2K\x1b[B".repeat(bottomRow - 1)}\x1b[2K`
+					: `\x1b[${bottomRow};1H\x1b[${this.terminal.columns}X`,
 			);
-			this.#hardwareCursorRow = topParkedClear ? 0 : bottomRow - 1;
+			this.#hardwareCursorRow = bottomRow - 1;
 		} else if (
 			displayedFrameLines > 0 &&
 			(this.#manualViewportTop !== undefined || this.#liveTailActive || pinnedHandoff)
@@ -3608,22 +3645,54 @@ export class TUI extends Container {
 			// emitting a scroll-producing CRLF at the bottom margin. start() redraws the
 			// viewport and pinned suffix on resume.
 			const bottomRow = Math.max(1, this.terminal.rows);
+			const manualPage = pinnedHandoff && this.#manualPageCells !== undefined;
 			// During suspension the terminal can independently reflow visible
 			// conversation rows into history. Remove only the owned, restorable
 			// viewport before handoff, never the native history or shell prefix.
 			if (
-				temporary &&
-				this.#livePreviewStart !== undefined &&
-				this.#manualViewportTop === undefined &&
-				this.#liveTailBaselineViewportTop > 0 &&
-				displayedFrameLines >= bottomRow
+				(manualPage && this.terminal.resizeReflow === "all") ||
+				(temporary &&
+					this.#livePreviewStart !== undefined &&
+					this.#manualViewportTop === undefined &&
+					this.#liveTailBaselineViewportTop > 0 &&
+					displayedFrameLines >= bottomRow)
 			) {
 				this.#writeTerminal("\x1b[H\x1b[0J");
+				this.#manualPageCells = undefined;
 			}
-			// Inserting a line breaks the soft-wrap chain of a cursor page.
-			const clearRow = pinnedHandoff && this.#needsCursorPage() ? `\x1b[${this.terminal.columns}X` : "\x1b[1L";
-			this.#writeTerminal(`\x1b[${bottomRow};1H${clearRow}`);
-			this.#hardwareCursorRow = this.#viewportTopRow + bottomRow - 1;
+			// Keep cursor pages joined and park at the top so a height
+			// reduction discards the bottom instead of archiving the page.
+			// Leave a clean row for a short shell prompt at either position.
+			const cursorPage = manualPage || (pinnedHandoff && this.#needsCursorPage());
+			// A shorter editor exposes archived rows; a taller one can hide
+			// unarchived rows. A host shrink archives the physical top first.
+			// Align it with the next uncommitted row before giving up control.
+			const start = frontier + this.#leadingToolRows;
+			if (
+				pinnedHandoff &&
+				!manual &&
+				!this.#liveTailActive &&
+				!this.overlayStack.length &&
+				this.#viewportOutputSource &&
+				start !== displayedFrameLines - bottomRow &&
+				start < this.#latestRenderedTranscriptLineCount &&
+				!this.#clearOnShrinkReplays()
+			) {
+				this.#inspectionSource = undefined;
+				// A clipped overlap already excludes every archived row. Keep
+				// its physical padding so resize accounts for it exactly once.
+				if (!this.#liveOverlapEnd || start !== this.#liveOverlapEnd) {
+					const rows = anchoredHandoffLines.slice(start, start + bottomRow - 1);
+					if (rows.length) rows[0] = this.#uncommittedRow(rows[0], frontier, this.terminal.columns);
+					while (rows.length < bottomRow - 1) rows.push("");
+					this.#writeTerminal(this.#frameSynchronizedOutput(this.#appendAnchoredTailRows("", rows, 0)));
+					this.#viewportTopRow = start;
+					this.#liveResizeSeen = true;
+				}
+			}
+			const erase = `\x1b[${this.terminal.columns}X`;
+			this.#writeTerminal(`\x1b[${bottomRow};1H${cursorPage ? `${erase}\x1b[H${erase}` : "\x1b[1L"}`);
+			this.#hardwareCursorRow = this.#viewportTopRow + (cursorPage ? 0 : bottomRow - 1);
 		} else if (displayedFrameLines > 0) {
 			// The latest logical frame can differ from the last painted frame when a
 			// semantic viewport retains its previous image.
@@ -3647,15 +3716,14 @@ export class TUI extends Container {
 		} catch {
 			this.#markTerminalUnavailable();
 		}
-		// A full, settled conversation is still on the primary screen. Keep
-		// its physical frame so a resize during handoff uses the same reflow
-		// and history mapping as one observed while the TUI was running.
+		// Keep both the physical frame and its history boundary across a
+		// foreground resize. A manual page is not a new transcript: follow
+		// must still map the last committed prefix at its original width.
 		if (
 			!anchoredHandoff &&
 			pinnedHandoff &&
 			this.#viewportOutputSource &&
-			!this.#liveTailActive &&
-			this.#manualViewportTop === undefined &&
+			(!this.#liveTailActive || this.#manualViewportTop !== undefined) &&
 			!this.overlayStack.length &&
 			!this.#clearOnShrinkReplays()
 		) {
@@ -5622,7 +5690,15 @@ export class TUI extends Container {
 				physical.push({ row, column });
 			}
 		}
-		const first = Math.max(0, physical.length - height);
+		// On resume the repaint scrolls any added screen rows back into
+		// history. Don't count that extra capacity a second time here.
+		// A handoff aligned past the natural top has blank physical rows
+		// below the tail. These take space but cannot wrap.
+		if (this.#handoffHeight) {
+			for (let row = end; row < top + oldHeight; row++) physical.push({ row, column: 0 });
+		}
+		const capacity = this.#handoffHeight ? Math.min(oldHeight, height) : height;
+		const first = Math.max(0, physical.length - capacity);
 		const { row, column } = physical[first] ?? { row: top, column: 0 };
 		const prefix = column ? laneText(lines[row], column) : undefined;
 		// A background can wrap after the last glyph of a user message. The
@@ -5877,6 +5953,15 @@ export class TUI extends Container {
 		const revealStart = this.#manualAnchoredPulledStart(pending, liveLines, mapping.start);
 		const restoreEnd = Math.min(mapping.start, viewportTop);
 		const prefixRestore = restoreEnd > revealStart ? liveLines.slice(revealStart, restoreEnd) : [];
+		// Widening can put the first pulled cell in the middle of a row.
+		// Its prefix is still archived at the previous width.
+		if (prefixRestore.length && pending.pulledPrefixTokens !== undefined) {
+			const skipped = pending.pulledPrefixTokens - this.#anchoredHandoffTokenOffsetForRow(liveLines, revealStart);
+			const line = prefixRestore[0];
+			const plain = Bun.stripANSI(line);
+			const end = this.#anchoredHandoffPlainIndexAt(plain, skipped);
+			if (end) prefixRestore[0] = this.#anchoredHandoffStyledSuffix(line, plain, end);
+		}
 		const admitted = [...prefixRestore, ...tail.slice(0, tailHeadCount)];
 		if (admitted.length === 0) {
 			this.#scrollbackResumeViewportTop = undefined;
@@ -5919,7 +6004,7 @@ export class TUI extends Container {
 	}
 
 	#retainedHandoffOldFrameRowCount(
-		handoff: AnchoredHandoffState,
+		handoff: Pick<AnchoredHandoffState, "frameLines" | "suffixLineCount">,
 		newLines: string[],
 		width: number,
 		nextSuffixLineCount: number,
@@ -6068,12 +6153,11 @@ export class TUI extends Container {
 			this.#manualViewportTop = mapped === null ? handoff.manualViewportTop : mapped.start;
 			// Retain the original committed prefix across repeated manual suspends;
 			// a later suspension must not replace it with a frontier that includes
-			// rows that were never admitted to native history. Track rows pulled out
-			// of native history by cumulative host height growth separately from the
-			// height of the latest handoff, because a subsequent shrink does not put
-			// those rows back.
+			// rows that were never admitted to native history. A shrink archives
+			// cleared page rows. Regrowth pulls those back before any more
+			// transcript, so count only growth beyond the tallest handoff.
 			const pending = this.#manualAnchoredResume ?? handoff;
-			const pulled = this.#mayClipOnResize() ? 0 : Math.max(0, height - handoff.height);
+			const pulled = Math.max(0, height - pending.height);
 			if (pulled > 0) {
 				let frontierMapping = this.#findAnchoredHandoffResumeStart(
 					pending.frameLines.slice(0, pending.frontier),
@@ -6094,7 +6178,7 @@ export class TUI extends Container {
 					pending.pulledPrefixTokens = this.#anchoredHandoffTokenOffsetForRow(newLines, boundaryRow);
 				}
 			}
-			pending.height = Math.max(1, height);
+			pending.height = Math.max(pending.height, height);
 			this.#manualAnchoredResume = pending;
 			this.#anchoredHandoff = undefined;
 			this.#scrollbackResumeViewportTop = undefined;
@@ -6118,13 +6202,15 @@ export class TUI extends Container {
 		const visibleCommitted = Math.max(0, mapping.start - viewportTop);
 		const pulledLowerBound = Math.min(heightGrowth, mapping.start);
 		const streamGrowth =
-			!handoff.topParked &&
 			heightGrowth > 0 &&
 			mapping.suffix === undefined &&
 			(visibleCommitted === 0 || pulledLowerBound >= visibleCommitted);
 		const streamedLiveFrontier = Math.min(mapping.start, viewportTop);
+		// ECH left the last pinned row empty. Its old text cannot have
+		// wrapped into additional physical rows while the host was resizing.
+		const erasedWraps = this.#anchoredHandoffReflowRowCount(handoff.frameLines.slice(-1), width) - 1;
 		const frameUnchanged =
-			handoff.retained &&
+			erasedWraps === 0 &&
 			this.#anchoredHandoffFrameText(handoff.frameLines) === this.#anchoredHandoffFrameText(newLines);
 		const oldFrameRowCount =
 			this.#retainedHandoffOldFrameRowCount(handoff, newLines, width, nextSuffixLineCount) ??
@@ -6133,11 +6219,10 @@ export class TUI extends Container {
 			handoff.frameLines.length - Math.min(handoff.suffixLineCount, handoff.frameLines.length),
 		);
 		const oldBodyRowCount = oldFrameRowCount - this.#anchoredHandoffReflowRowCount(oldFooter, width);
-		const retainedFrontier = Math.max(0, oldFrameRowCount - height);
+		const retainedFrontier = Math.max(0, oldFrameRowCount - erasedWraps - height);
 		const retainedBodyRowsInViewport = Math.max(0, oldBodyRowCount - retainedFrontier);
 		const retainedDelta = frameUnchanged ? 0 : viewportTop - retainedFrontier;
 		const retainedReplay =
-			handoff.retained &&
 			!frameUnchanged &&
 			!liveTailPresent &&
 			mapping.suffix === undefined &&
@@ -6206,7 +6291,7 @@ export class TUI extends Container {
 			// admission at that archived frontier so those rows are not duplicated in
 			// native history.
 			const admissionRows =
-				handoff.retained && mapping.suffix === undefined
+				mapping.suffix === undefined
 					? newLines.slice(Math.min(viewportTop, Math.max(mapping.start, retainedFrontier)), viewportTop)
 					: tail.slice(0, historyRows);
 			if (admissionRows.length > 0) {
@@ -6245,11 +6330,7 @@ export class TUI extends Container {
 			if (liveTailPresent) {
 				this.#liveTailActive = true;
 				this.#liveAdmissionRows = rawLines.slice();
-				const liveFrontier = streamGrowth
-					? streamedLiveFrontier
-					: handoff.retained
-						? Math.max(mapping.start, retainedFrontier)
-						: mapping.start;
+				const liveFrontier = streamGrowth ? streamedLiveFrontier : Math.max(mapping.start, retainedFrontier);
 				this.#liveTailBaselineViewportTop = liveFrontier;
 				this.#nativeScrollbackViewportTop = liveFrontier;
 			} else {
@@ -6290,7 +6371,12 @@ export class TUI extends Container {
 					: undefined;
 			this.#refreshPaintedLiveViewportObservation(height);
 		});
-		if (writeSucceeded) this.#anchoredHandoff = undefined;
+		if (writeSucceeded) {
+			this.#anchoredHandoff = undefined;
+			// Replaying changed output broke the old soft-wrap chain.
+			if (!frameUnchanged) this.#liveResizeSeen = true;
+			else if (newLines.length > handoff.frameLines.length) this.#retainedReflowFrame = newLines;
+		}
 		return "done";
 	}
 
@@ -6308,6 +6394,7 @@ export class TUI extends Container {
 		placementsToPaint: KittyPlacementSpan[] = placementsToClear,
 		geometry?: { transcriptLineCount: number; suffixLineCount: number; frontierSpacerLineCount?: number },
 		avoidScrollback = true,
+		parkDiagnosticPage = false,
 	): boolean {
 		const paintManual = this.#manualViewportTop !== undefined && !paintLive;
 		const transcriptLineCount = geometry?.transcriptLineCount ?? this.#manualTranscriptLineCount;
@@ -6376,7 +6463,7 @@ export class TUI extends Container {
 				);
 			const suffixRow = screenRow - transcriptCapacity - noticeRows;
 			return paintManual && screenRow === transcriptCapacity && noticeRows > 0
-				? "New output — type to follow"
+				? truncateToWidth("New output — type to follow", width, Ellipsis.Omit)
 				: paintManual && suffixRow >= 0
 					? (lines[suffixStart + suffixRow] ?? "")
 					: paintManual && lineIndex >= transcriptLineCount
@@ -6408,7 +6495,6 @@ export class TUI extends Container {
 		// Replace the owned physical rows, never the surrounding history.
 		if (
 			!preserveRasterLeases &&
-			!paintManual &&
 			this.#viewportAnchorComponent &&
 			this.#viewportOutputSource &&
 			this.#bottomPinnedComponent &&
@@ -6484,7 +6570,7 @@ export class TUI extends Container {
 		}
 		// A bottom-row cursor causes height changes to push/pull history.
 		// Park an invisible cursor away from that edge; leave IME anchors alone.
-		if (cursorPage && (paintManual || !cursorPos)) {
+		if (parkDiagnosticPage || (cursorPage && (paintManual || !cursorPos))) {
 			cursorSeq = "\x1b[?25l\x1b[H";
 			cursorToRow = nextViewportTop;
 		} else if (
@@ -6506,6 +6592,9 @@ export class TUI extends Container {
 			lines.length,
 			() => {
 				contentWritten = true;
+				// Only the first successful paint owns the growth adjustment,
+				// even when admission requires several scrolling chunks.
+				this.#handoffHeight = 0;
 				this.#ownedTerminalRows = Math.max(this.#ownedTerminalRows, height);
 				this.#hardwareCursorRow = cursorToRow;
 				this.#committedTranscriptRows = committedTranscriptRows;
@@ -6744,6 +6833,8 @@ export class TUI extends Container {
 
 	#doRender(): void {
 		if (this.#stopped || !this.terminalAvailable) return;
+		const retainedReflow = this.#retainedReflowFrame === this.#previousLines;
+		if (!retainedReflow) this.#retainedReflowFrame = undefined;
 		const layoutSpareValid = this.#layoutSpareValid;
 		this.#layoutSpareValid = false;
 		const transcriptIdentityReplaced = this.#transcriptIdentityReplaced;
@@ -6942,7 +7033,21 @@ export class TUI extends Container {
 				if (renderScope === "layout") TUI.#renderCounters.layoutAssemblyRows += 1;
 			}
 		}
-		const liveTailPresent = unsettledLiveTailStart !== null;
+		const anchorRenderFailed = viewportAnchorRenderFailureCount !== anchorRenderFailureCountBefore;
+		const initialRender = this.#previousLines.length === 0 && this.#maxLinesRendered === 0;
+		// A failed renderer can precede settled siblings, so even a valid tail
+		// preview cannot prove which rows are safe to admit. Retry the whole
+		// transcript on recovery, including children with unchanged revisions.
+		const failedAdmission = anchorRenderFailed && (initialRender || this.#liveTailActive);
+		// Until the first successful paint, none of the displayed siblings
+		// may be scrolled into history by a height reduction. Re-trim every
+		// failing frame and keep its terminal cursor off the lower margin.
+		const diagnosticPage = failedAdmission && (initialRender || this.#liveTailBaselineViewportTop === 0);
+		if (failedAdmission) {
+			this.#viewportAnchorRenderCache = undefined;
+			preview = undefined;
+		}
+		const liveTailPresent = unsettledLiveTailStart !== null || failedAdmission;
 		this.#latestHasLiveTail = liveTailPresent;
 		const wasLiveTailActive = this.#liveTailActive;
 		const settlingLiveTail = wasLiveTailActive && !liveTailPresent;
@@ -6952,7 +7057,6 @@ export class TUI extends Container {
 					.slice(0, pinnedChildIndex)
 					.reduce((count, child) => count + this.#pinnedChildLines(child, renderedChildren).length, 0)
 			: frameLineCount;
-		const anchorRenderFailed = viewportAnchorRenderFailureCount !== anchorRenderFailureCountBefore;
 		this.#viewportAnchorFrame = anchorFrame;
 		if (renderMetrics.enabled) renderMetrics.recordHelper("renderTree", renderMetrics.now() - renderTreeStart);
 		let suffixRowCount = 0;
@@ -6989,7 +7093,6 @@ export class TUI extends Container {
 			height > frontierPreviousHeight &&
 			prevViewportTop > 0 &&
 			this.#hardwareCursorRow - prevViewportTop === frontierPreviousHeight - 1;
-		const initialRender = this.#previousLines.length === 0 && this.#maxLinesRendered === 0;
 		let coalescedWidthAppend = false;
 		const VIEWPORT_NORMALIZE_OVERSCAN = TUI.#viewportNormalizeOverscan;
 		let newLines = renderedLines;
@@ -7067,13 +7170,18 @@ export class TUI extends Container {
 				!initialRender &&
 				!this.#handoffHeight &&
 				frontierPreviousHeight > 0 &&
-				height > frontierPreviousHeight &&
-				hardwareCursorRow === prevViewportTop + frontierPreviousHeight - 1
+				height > frontierPreviousHeight
 			) {
-				this.#nativeScrollbackViewportTop = Math.max(
-					0,
-					this.#nativeScrollbackViewportTop - (height - frontierPreviousHeight),
-				);
+				const growth = height - frontierPreviousHeight;
+				if (hardwareCursorRow === prevViewportTop + frontierPreviousHeight - 1) {
+					this.#nativeScrollbackViewportTop = Math.max(0, this.#nativeScrollbackViewportTop - growth);
+				} else if (this.terminal.resizeReflow === "all" && width > frontierPreviousWidth) {
+					// Closing a split can pull history back above the editor even
+					// with its cursor above the bottom border. Return those cells
+					// before repainting, but never scroll an uncommitted row.
+					const masked = Math.min(growth, this.#liveOverlapEnd - prevViewportTop);
+					if (masked > 0 && (!this.#beginScrollbackFrame() || !this.#scrollPhysicalRows(height, masked))) return;
+				}
 			}
 			if (
 				!reviewingHistory &&
@@ -7324,6 +7432,20 @@ export class TUI extends Container {
 					}
 				}
 			}
+			// The first full paint scrolls every offscreen row into native history.
+			// Paint just the visible page so settlement starts at row zero.
+			if (diagnosticPage && newLines.length > height) {
+				const hidden = newLines.length - height;
+				newLines = newLines.slice(hidden);
+				sourceTranscriptLineCount -= hidden;
+				if (anchorFrame) {
+					anchorFrame = {
+						startRow: Math.max(0, anchorFrame.startRow - hidden),
+						anchors: anchorFrame.anchors.slice(Math.max(0, hidden - anchorFrame.startRow)),
+					};
+					this.#viewportAnchorFrame = anchorFrame;
+				}
+			}
 			// Manual history also caches the next live frame. Apply short-card
 			// alignment before recording its cursor, anchors and selection so the
 			// first followLiveViewport paint uses the same geometry as the next tick.
@@ -7419,6 +7541,7 @@ export class TUI extends Container {
 			}
 			// Extract cursor position (marker must be found before diff comparison)
 			cursorPos = this.#extractCursorPosition(newLines, height);
+			if (diagnosticPage) cursorPos = null;
 			newLines = this.#applyMouseSelection(newLines);
 			// Terminate every non-image line so the latest frame mirrors emitted bytes
 			// (closes SGR + OSC 8 hyperlink state). Must run after cursor extraction
@@ -7509,7 +7632,13 @@ export class TUI extends Container {
 				nextKittyPlacementSpans,
 				liveTailPresent,
 			);
-			if (outcome === "done") return;
+			if (outcome === "done") {
+				// The next render maps the committed prefix relative to the body,
+				// not row zero. Teardown cleared these offsets along with the frame.
+				this.#latestBodyRows = anchoredBody?.length ?? 0;
+				this.#latestBodyStart = bodyStart;
+				return;
+			}
 		}
 		const naturalViewportTop = Math.max(0, newLines.length - height);
 		const priorLogicalLineCount = Math.max(this.#previousLines.length, this.#maxLinesRendered);
@@ -7573,7 +7702,7 @@ export class TUI extends Container {
 			!initialRender &&
 			sameWidth &&
 			frontierPreviousHeight === height &&
-			nextSuffixLineCount > this.#manualSuffixLineCount &&
+			nextSuffixLineCount !== this.#manualSuffixLineCount &&
 			previousTranscriptLineCount - oldBodyStart - previousLeading === nextTranscriptLineCount - bodyStart - leading
 		) {
 			this.#inspectionSource = this.#viewportOutputSource;
@@ -7636,7 +7765,27 @@ export class TUI extends Container {
 				}
 			}
 			if ((inspecting || reflow || bodyStart !== oldBodyStart) && (frontier > 0 || count > 0)) {
-				const mapped = count > 0 ? bodyStart + count : Math.min(frontier, bodyStart);
+				let mapped = count > 0 ? bodyStart + count : Math.min(frontier, bodyStart);
+				if (
+					retainedReflow &&
+					width > frontierPreviousWidth &&
+					!liveTailPresent &&
+					this.#manualViewportTop === undefined
+				) {
+					// Mapping only the old prefix assumes independently painted
+					// rows. With preserved wraps the entire old body reflows,
+					// including the rows crossing the former viewport boundary.
+					const oldRows = this.#retainedHandoffOldFrameRowCount(
+						{ frameLines: previousLogicalFrame, suffixLineCount: this.#manualSuffixLineCount },
+						newLines,
+						width,
+						nextSuffixLineCount,
+					);
+					if (oldRows !== null) {
+						mapped = Math.max(0, oldRows - height);
+						this.#partialLaneRow = undefined;
+					}
+				}
 				this.#nativeScrollbackViewportTop = mapped;
 				if (wasLiveTailActive) this.#liveTailBaselineViewportTop = mapped;
 				this.#scrollbackResumeViewportTop = mapped > naturalViewportTop ? mapped : undefined;
@@ -7841,7 +7990,7 @@ export class TUI extends Container {
 			}
 			const cursorRow = Math.max(0, newLines.length - 1);
 			const { seq, toRow } =
-				page && !cursorPos
+				(page || (diagnosticPage && newLines.length === height)) && !cursorPos
 					? { seq: "\x1b[?25l\x1b[H", toRow: cursorRow - height + 1 }
 					: this.#cursorControlSequence(cursorPos, newLines.length, cursorRow);
 			buffer += seq;
@@ -7934,6 +8083,7 @@ export class TUI extends Container {
 				nextKittyPlacementSpans,
 				nextFrameGeometry,
 				true,
+				diagnosticPage,
 			);
 		};
 		if (transcriptIdentityReplaced && !initialRender) {
@@ -8173,7 +8323,9 @@ export class TUI extends Container {
 				this.#liveTailActive = false;
 				this.#scrollbackResumeViewportTop = baselineTop > finalTop ? baselineTop : undefined;
 				this.#foldedHistory = undefined;
-				this.#durableLineCount = Math.max(this.#durableLineCount, newLines.length);
+				// A reflowed snapshot is measured at the new width. Keeping
+				// its old length would misclassify the next reply as regrowth.
+				this.#durableLineCount = reflow ? newLines.length : Math.max(this.#durableLineCount, newLines.length);
 				this.#durableRenderedLines = newLines.slice();
 				this.#durableRawLines = rawLines.slice();
 				this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, finalTop);

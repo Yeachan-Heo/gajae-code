@@ -1,0 +1,3 @@
+### Fixed
+
+- Recover matching orphaned staging-removal transitions without bypassing their remover ownership records, and make GC dry-run classification retain host-qualified `.removing` entries blocked by a live, foreign, malformed, or mismatched receipt just as pruning does. Hostless legacy UUID staging directories remain fail-closed unless a well-formed persisted owner record matches the current or previous local host; the rotating 64-entry batch skips live or uncertain PIDs before opening `info` to avoid blocking publication on Windows. Staging owner reads are capped at 64 KiB, and a dead PID alone never authorizes removal. (#7151)

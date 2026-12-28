@@ -171,6 +171,11 @@ export class TranscriptViewerOverlay extends Container {
 			: state.scrollOffset;
 		this.#requestRender();
 	}
+	/** True when the saved selection and scroll anchor are present in the loaded entries. */
+	canRestoreView(state: TranscriptViewState): boolean {
+		const hasEntry = (id: string | undefined) => id === undefined || this.#entries.some(entry => entry.id === id);
+		return hasEntry(state.selectedEntryId) && hasEntry(state.scrollAnchorId);
+	}
 	refresh(identityMap?: ReadonlyMap<string, string>, preserveLayoutCache = false): void {
 		if (__transcriptViewerPerfCounters.enabled) __transcriptViewerPerfCounters.refreshRuns++;
 		// Incremental sources explicitly invalidate same-id payload patches before requesting a
@@ -249,6 +254,29 @@ export class TranscriptViewerOverlay extends Container {
 		for (let i = visible.length; i < this.#viewportHeight; i++) lines.push("");
 		lines.push("", ...footer.map(line => ` ${line}`), ...new DynamicBorder().render(this.#width));
 		return lines.map(line => truncateToWidth(line, this.#width));
+	}
+
+	/** Render only the scrolling transcript rows for an embedding host. */
+	renderEmbedded(width: number, viewportHeight: number, contentOrigin = 0): { lines: string[]; range?: string } {
+		const nextWidth = Math.max(1, width);
+		const widthChanged = nextWidth !== this.#width;
+		this.#width = nextWidth;
+		if (widthChanged) this.#layoutCache.clear();
+		if (widthChanged || getMarkdownTheme() !== this.#mdTheme) this.#rebuild();
+		this.#viewportHeight = Math.max(1, viewportHeight);
+		this.#contentOrigin = Math.max(0, contentOrigin);
+		const maxScroll = Math.max(0, this.#lines.length - this.#viewportHeight);
+		if (this.#followTailPending) {
+			this.#scrollOffset = maxScroll;
+			this.#followTailPending = false;
+		}
+		this.#scrollOffset = Math.max(0, Math.min(this.#scrollOffset, maxScroll));
+		const visible = this.#lines.slice(this.#scrollOffset, this.#scrollOffset + this.#viewportHeight);
+		const range =
+			this.#lines.length > this.#viewportHeight
+				? `[${this.#scrollOffset + 1}-${this.#scrollOffset + visible.length}/${this.#lines.length}]`
+				: undefined;
+		return { lines: visible.map(line => truncateToWidth(line, this.#width)), range };
 	}
 
 	handleMouse(event: MouseEvent): void {

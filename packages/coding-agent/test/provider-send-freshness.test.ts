@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -61,6 +61,26 @@ describe("provider send freshness fence", () => {
 		return { registry, modelsPath, authStorage };
 	}
 
+	test("accepts omitted optional fields across catalog reloads but rejects an actual auth change", async () => {
+		const { registry } = await setup();
+		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
+		const freshness = createProviderSendFreshness(registry, model, undefined)!;
+		const current: typeof model = { ...model, isOAuth: undefined, longContextPricing: undefined };
+		if (Object.hasOwn(model, "isOAuth")) delete current.isOAuth;
+		if (Object.hasOwn(model, "longContextPricing")) delete current.longContextPricing;
+		const lookup = vi.spyOn(registry, "getCurrentModelRow").mockReturnValue(current);
+		try {
+			const finalize = await freshness(dispatch);
+			if (typeof finalize !== "function") throw new Error("Missing transport handoff");
+			finalize();
+			current.isOAuth = true;
+			expect(() => finalize()).toThrow(ModelUnavailableError);
+			await expect(freshness(dispatch)).rejects.toBeInstanceOf(ModelUnavailableError);
+		} finally {
+			lookup.mockRestore();
+		}
+	});
+
 	test("waits for a pending commit, then refuses a superseded catalog row", async () => {
 		const { registry, modelsPath } = await setup();
 		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId);
@@ -95,6 +115,30 @@ describe("provider send freshness fence", () => {
 		expect(error).toBeInstanceOf(ModelUnavailableError);
 		expect(error).toMatchObject({ code: "model_unavailable", errorKind: "local_dispatch_refusal" });
 		expect(error.message).toContain(`${provider}/${modelId}`);
+	});
+
+	test("a dispatch lease holder does not wait for a commit queued after admission", async () => {
+		const { registry } = await setup();
+		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
+		const releaseLease = registry.reserveModelDispatch();
+		expect(releaseLease).toBeDefined();
+		const gate = Promise.withResolvers<void>();
+		const pendingRefresh = registry.refresh("offline", undefined, gate.promise);
+		expect(registry.hasPendingSavedModelCommit()).toBe(true);
+		const freshness = createProviderSendFreshness(registry, model, undefined, undefined, undefined, {
+			heldDispatchLease: true,
+		})!;
+		let settled = false;
+		const verdict = Promise.resolve(freshness(dispatch)).then(result => {
+			settled = true;
+			return result;
+		});
+		await Promise.resolve();
+		expect(settled).toBe(true);
+		await verdict;
+		gate.resolve();
+		releaseLease?.();
+		await pendingRefresh;
 	});
 
 	test("interrupts a pending saved-model commit wait when the request is aborted", async () => {
