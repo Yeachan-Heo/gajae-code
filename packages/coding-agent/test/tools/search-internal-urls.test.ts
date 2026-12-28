@@ -4,9 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { InternalUrlRouter, LocalProtocolHandler } from "@gajae-code/coding-agent/internal-urls";
+import { ArtifactManager } from "@gajae-code/coding-agent/session/artifacts";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { FindTool } from "@gajae-code/coding-agent/tools/find";
 import { SearchTool } from "@gajae-code/coding-agent/tools/search";
+import type { GrepOptions, GrepResult, grep as grepFn } from "@gajae-code/natives";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 
 function getResultText(result: { content: Array<{ type: string; text?: string }> }): string {
@@ -14,6 +16,28 @@ function getResultText(result: { content: Array<{ type: string; text?: string }>
 		.filter(c => c.type === "text")
 		.map(c => c.text ?? "")
 		.join("\n");
+}
+
+function createRecordedGrep(respond: (options: GrepOptions) => GrepResult | Promise<GrepResult>): {
+	grep: typeof grepFn;
+	calls: GrepOptions[];
+} {
+	const calls: GrepOptions[] = [];
+	const grep: typeof grepFn = async options => {
+		calls.push(options);
+		return await respond(options);
+	};
+	return { grep, calls };
+}
+
+function grepResultForMix(pattern: string): GrepResult {
+	const matched = pattern === "needle";
+	return {
+		matches: matched ? [{ path: "", lineNumber: 1, line: "mixed needle line" }] : [],
+		totalMatches: matched ? 1 : 0,
+		filesWithMatches: matched ? 1 : 0,
+		filesSearched: 1,
+	};
 }
 
 describe("SearchTool internal URL resolution", () => {
@@ -29,8 +53,7 @@ describe("SearchTool internal URL resolution", () => {
 		LocalProtocolHandler.resetOverrideForTests();
 		InternalUrlRouter.resetForTests();
 
-		// Register a synthetic main session so artifact:// can derive
-		// `artifactsDir` from its sessionFile (sessionFile.slice(0,-6)).
+		// The registry entry must not grant access when session authority is missing.
 		AgentRegistry.global().register({
 			id: "test-main",
 			displayName: "test",
@@ -59,7 +82,7 @@ describe("SearchTool internal URL resolution", () => {
 		};
 	}
 
-	it("resolves artifact:// URL to backing file and greps it", async () => {
+	it("searches the captured artifact:// body", async () => {
 		const content = "line one\nfound the needle here\nline three\n";
 		await Bun.write(path.join(artifactsDir, "5.bash.log"), content);
 
@@ -210,5 +233,237 @@ describe("SearchTool internal URL resolution", () => {
 		expect(tool.execute("test-call", { pattern: "foo", paths: ["artifact://999"] })).rejects.toThrow(
 			"artifact://999 not found",
 		);
+	});
+
+	it("keeps snapshot artifacts separate from disk globs and caps input at the native prefix", async () => {
+		const snapshot = path.join(tmpDir, "[snapshot]");
+		await fs.mkdir(snapshot);
+		const prefix = Buffer.alloc(4 * 1024 * 1024, 32);
+		prefix.write("Start Needle\n");
+		await Bun.write(path.join(snapshot, "12.ssh.log"), Buffer.concat([prefix, Buffer.from("\nend needle\n")]));
+		await Bun.write(path.join(tmpDir, "local.txt"), "mixed needle line\n");
+		const { grep, calls } = createRecordedGrep(() => grepResultForMix("needle"));
+		const tool = new SearchTool(
+			createSession({
+				getArtifactsDir: () => snapshot,
+				getSnapshotArtifactsDir: () => snapshot,
+				getArtifactManager: () => null,
+			}),
+			{ grep },
+		);
+		const result = await tool.execute("snapshot", { pattern: "needle", i: true, paths: ["artifact://12", "*.txt"] });
+		const text = getResultText(result);
+		expect(text).toContain("Start Needle");
+		expect(text).not.toContain("end needle");
+		expect(text).toContain("mixed needle line");
+		expect(calls.map(call => call.glob)).toEqual(["*.txt"]);
+	});
+
+	it("deduplicates artifact, directory, and overlapping glob matches on disk", async () => {
+		await Bun.write(path.join(artifactsDir, "5.bash.log"), "alpha needle five\nbeta needle five\n");
+		await Bun.write(path.join(artifactsDir, "6.bash.log"), "gamma needle six\n");
+
+		const tool = new SearchTool(createSession());
+		const result = await tool.execute("test-call", {
+			pattern: "needle",
+			paths: ["artifact://5", "artifacts", "artifacts/*.log"],
+		});
+		const details = result.details as
+			| { files?: string[]; matchCount?: number; fileMatches?: Array<{ path: string; count: number }> }
+			| undefined;
+		const text = getResultText(result);
+
+		expect(details?.files?.map(file => path.basename(file)).sort()).toEqual(["5.bash.log", "6.bash.log"]);
+		expect(details?.matchCount).toBe(3);
+		const fileMatches = details?.fileMatches ?? [];
+		expect(fileMatches).toHaveLength(2);
+		expect(fileMatches.map(entry => path.basename(entry.path)).sort()).toEqual(["5.bash.log", "6.bash.log"]);
+		expect(fileMatches.find(entry => entry.path.endsWith("5.bash.log"))?.count).toBe(2);
+		expect(fileMatches.find(entry => entry.path.endsWith("6.bash.log"))?.count).toBe(1);
+		for (const line of ["alpha needle five", "beta needle five", "gamma needle six"]) {
+			expect(text.split(line)).toHaveLength(2);
+		}
+	});
+
+	it("does not accept a disk-only match for a captured target in either input order", async () => {
+		await Bun.write(path.join(artifactsDir, "5.bash.log"), "not in the result\n");
+		for (const paths of [
+			["artifact://5", "artifacts/*.log"],
+			["artifacts/*.log", "artifact://5"],
+		]) {
+			const { grep, calls } = createRecordedGrep(() => ({
+				...grepResultForMix("needle"),
+				matches: [{ path: "5.bash.log", lineNumber: 1, line: "spurious needle" }],
+			}));
+			const result = await new SearchTool(createSession(), { grep }).execute("overlap", {
+				pattern: "needle",
+				paths,
+			});
+			expect(calls).toHaveLength(1);
+			expect(getResultText(result)).toContain("No matches found");
+			expect(getResultText(result)).not.toContain("spurious needle");
+		}
+	});
+
+	it("does not decode a split UTF-8 character at the 4MiB prefix into a replacement character", async () => {
+		const artifactPath = path.join(artifactsDir, "5.bash.log");
+		const prefixBytes = 4 * 1024 * 1024;
+		const lastLine = Buffer.from("boundary needle ", "utf8");
+		const splitChar = Buffer.from("é", "utf8");
+		const filler = Buffer.alloc(prefixBytes - lastLine.length - 2, 32);
+		await Bun.write(
+			artifactPath,
+			Buffer.concat([filler, Buffer.from("\n"), lastLine, splitChar, Buffer.from("\nend needle\n")]),
+		);
+
+		const tool = new SearchTool(createSession());
+		const replacementCharacter = "\uFFFD";
+		const nativeResult = await tool.execute("native", {
+			pattern: replacementCharacter,
+			paths: [artifactPath],
+		});
+		const artifactResult = await tool.execute("artifact", {
+			pattern: replacementCharacter,
+			paths: ["artifact://5"],
+		});
+		const nativeDetails = nativeResult.details as { matchCount?: number } | undefined;
+		const artifactDetails = artifactResult.details as { matchCount?: number } | undefined;
+
+		expect(nativeDetails?.matchCount).toBe(0);
+		expect(artifactDetails?.matchCount).toBe(nativeDetails?.matchCount);
+		expect(getResultText(artifactResult)).not.toContain(replacementCharacter);
+		expect(getResultText(artifactResult)).toBe(getResultText(nativeResult));
+		await Bun.write(artifactPath, `real ${replacementCharacter} match`);
+		const actual = await tool.execute("actual", { pattern: replacementCharacter, paths: ["artifact://5"] });
+		expect(getResultText(actual)).toContain(`real ${replacementCharacter} match`);
+	});
+
+	it("searches verified artifact content directly without file grep", async () => {
+		await Bun.write(path.join(artifactsDir, "5.bash.log"), "alpha line\nverified needle line\nomega line\n");
+		const manager = new ArtifactManager(artifactsDir);
+		const { grep, calls } = createRecordedGrep(() => grepResultForMix("absent"));
+		const session = createSession({
+			getArtifactManager: () => manager,
+			isArtifactManagerAuthorized: candidate => candidate === manager,
+			getSnapshotArtifactsDir: () => null,
+			getAuthorizedArtifactsDirs: () => [artifactsDir],
+		});
+		const tool = new SearchTool(session, { grep });
+
+		const result = await tool.execute("test-call", {
+			pattern: "needle",
+			paths: ["artifact://5"],
+		});
+
+		expect(getResultText(result)).toContain("verified needle line");
+		expect(calls).toHaveLength(0);
+	});
+
+	it("rejects mixed artifact search when manager approval is revoked during regular grep", async () => {
+		await Bun.write(path.join(artifactsDir, "4.bash.log"), "artifact needle line\n");
+		await Bun.write(path.join(tmpDir, "mixed.txt"), "mixed needle line\n");
+		const mixedPath = path.resolve(tmpDir, "mixed.txt");
+
+		for (const pattern of ["needle", "absent-token"]) {
+			let authorized = true;
+			const manager = new ArtifactManager(artifactsDir);
+			const session = createSession({
+				getArtifactManager: () => manager,
+				isArtifactManagerAuthorized: candidate => candidate === manager && authorized,
+				getSnapshotArtifactsDir: () => null,
+				getAuthorizedArtifactsDirs: () => [artifactsDir],
+			});
+			const { grep, calls } = createRecordedGrep(options => {
+				authorized = false;
+				return grepResultForMix(options.pattern);
+			});
+			const tool = new SearchTool(session, { grep });
+
+			await expect(
+				tool.execute("test-call", {
+					pattern,
+					paths: ["artifact://4", "mixed.txt"],
+				}),
+			).rejects.toThrow("not authorized");
+			expect(calls.map(call => path.resolve(call.path))).toEqual([mixedPath]);
+		}
+	});
+
+	it("rejects mixed artifact search when the artifact file is replaced with same bytes during regular grep", async () => {
+		const artifactContent = "artifact needle line\n";
+		const artifactPath = path.join(artifactsDir, "6.bash.log");
+		await Bun.write(path.join(tmpDir, "mixed.txt"), "mixed needle line\n");
+		const mixedPath = path.resolve(tmpDir, "mixed.txt");
+
+		for (const [index, pattern] of ["needle", "absent-token"].entries()) {
+			await Bun.write(artifactPath, artifactContent);
+			const manager = new ArtifactManager(artifactsDir);
+			const session = createSession({
+				getArtifactManager: () => manager,
+				isArtifactManagerAuthorized: candidate => candidate === manager,
+				getSnapshotArtifactsDir: () => null,
+				getAuthorizedArtifactsDirs: () => [artifactsDir],
+			});
+			const { grep, calls } = createRecordedGrep(async options => {
+				const replacement = path.join(tmpDir, `same-byte-replacement-${index}`);
+				await Bun.write(replacement, artifactContent);
+				await fs.rename(artifactPath, path.join(tmpDir, `same-byte-displaced-${index}`));
+				await fs.rename(replacement, artifactPath);
+				return grepResultForMix(options.pattern);
+			});
+			const tool = new SearchTool(session, { grep });
+
+			await expect(
+				tool.execute("test-call", {
+					pattern,
+					paths: ["artifact://6", "mixed.txt"],
+				}),
+			).rejects.toThrow("source_changed");
+			expect(calls.map(call => path.resolve(call.path))).toEqual([mixedPath]);
+			expect(await Bun.file(artifactPath).text()).toBe(artifactContent);
+		}
+	});
+
+	it("rejects artifact search when the manager is absent and the snapshot is not authorized", async () => {
+		await Bun.write(path.join(artifactsDir, "7.bash.log"), "artifact needle line\n");
+
+		for (const snapshot of [() => null, () => path.join(tmpDir, "snapshot-artifacts")]) {
+			const { grep, calls } = createRecordedGrep(() => grepResultForMix("absent"));
+			const session = createSession({
+				getArtifactManager: () => null,
+				getSnapshotArtifactsDir: snapshot,
+				getAuthorizedArtifactsDirs: () => [artifactsDir],
+			});
+			const tool = new SearchTool(session, { grep });
+
+			await expect(
+				tool.execute("test-call", {
+					pattern: "needle",
+					paths: ["artifact://7"],
+				}),
+			).rejects.toThrow("not authorized");
+			expect(calls).toHaveLength(0);
+		}
+	});
+
+	it("rejects artifact search when explicit manager approval is false", async () => {
+		await Bun.write(path.join(artifactsDir, "8.bash.log"), "artifact needle line\n");
+		const manager = new ArtifactManager(artifactsDir);
+		const { grep, calls } = createRecordedGrep(() => grepResultForMix("absent"));
+		const session = createSession({
+			getArtifactManager: () => manager,
+			isArtifactManagerAuthorized: () => false,
+			getSnapshotArtifactsDir: () => null,
+			getAuthorizedArtifactsDirs: () => [artifactsDir],
+		});
+		const tool = new SearchTool(session, { grep });
+
+		await expect(
+			tool.execute("test-call", {
+				pattern: "needle",
+				paths: ["artifact://8"],
+			}),
+		).rejects.toThrow("not authorized");
+		expect(calls).toHaveLength(0);
 	});
 });

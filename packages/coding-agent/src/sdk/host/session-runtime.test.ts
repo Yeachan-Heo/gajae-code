@@ -11,6 +11,7 @@ import {
 	type AgentTool,
 	type AgentToolContext,
 	createRunResourceLedger,
+	markLateToolUpdateEvent,
 	markNonDispatchedToolEvent,
 	ThinkingLevel,
 } from "@gajae-code/agent-core";
@@ -33,7 +34,12 @@ import { Settings } from "../../config/settings";
 import type { ExtensionAPI, ExtensionContext, ExtensionTranscriptEntry } from "../../extensibility/extensions";
 import { ExtensionRunner } from "../../extensibility/extensions/runner";
 import { BrokerWorkflowGateEmitter, FileGateStore } from "../../modes/shared/agent-wire/workflow-gate-broker";
-import { AgentSession, type QueuedRunStartFailure, type SendUserMessageOptions } from "../../session/agent-session";
+import {
+	AgentSession,
+	type AgentSessionEvent,
+	type QueuedRunStartFailure,
+	type SendUserMessageOptions,
+} from "../../session/agent-session";
 import { AuthStorage } from "../../session/auth-storage";
 import type {
 	ClientBridgePermissionOption,
@@ -6046,6 +6052,9 @@ interface InvocationHarness {
 	requestOnSession(sessionId: string, frame: Record<string, unknown>): Promise<ResponseFrame>;
 	sendToSession(sessionId: string, frame: Record<string, unknown>): void;
 	sent(sessionId: string): SdkFrame[];
+	sentTo(connectionId: string): SdkFrame[];
+	setCapabilities(connectionId: string, capabilities: readonly string[]): void;
+	emitSessionEvent(event: AgentSessionEvent): void;
 	readonly broadcasts: SdkFrame[];
 	connect(connectionId: string): void;
 	disconnect(connectionId: string): void;
@@ -6125,6 +6134,9 @@ async function invocationHarness(
 	let connectionCloseHandler: ((connectionId: string) => void) | undefined;
 	const deliveries = new Map<string, (connectionId: string, frame: SdkFrame) => void>();
 	const sentFrames = new Map<string, SdkFrame[]>();
+	const sentFramesByConnection = new Map<string, SdkFrame[]>();
+	let negotiatedCapabilities: ((connectionId: string, capabilities: readonly string[]) => void) | undefined;
+	let sessionEventListener: ((event: AgentSessionEvent) => void) | undefined;
 	let nextId = 0;
 	const api = {
 		on(event: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) {
@@ -6202,11 +6214,20 @@ async function invocationHarness(
 						},
 					}
 				: {}),
-			sendFrame(_connectionId, frame) {
+			onNegotiatedCapabilities(handler) {
+				negotiatedCapabilities = handler;
+				return () => {
+					if (negotiatedCapabilities === handler) negotiatedCapabilities = undefined;
+				};
+			},
+			sendFrame(connectionId, frame) {
 				const response = frame as ResponseFrame;
 				const frames = sentFrames.get(id) ?? [];
 				frames.push(frame);
 				sentFrames.set(id, frames);
+				const connectionFrames = sentFramesByConnection.get(connectionId) ?? [];
+				connectionFrames.push(frame);
+				sentFramesByConnection.set(connectionId, connectionFrames);
 				if (typeof response.id === "string") waiters.get(response.id)?.(response);
 			},
 			broadcastFrame(frame) {
@@ -6235,6 +6256,12 @@ async function invocationHarness(
 		isIdle: hooks.isIdle ?? (() => true),
 		abort: hooks.abort ?? (() => {}),
 		getActivePromptHandle: hooks.activePromptHandle ?? (() => undefined),
+		onSessionEvent: (listener: (event: AgentSessionEvent) => void) => {
+			sessionEventListener = listener;
+			return () => {
+				if (sessionEventListener === listener) sessionEventListener = undefined;
+			};
+		},
 		...(hooks.invokeSkill ? { invokeSkill: hooks.invokeSkill } : {}),
 		sessionManager: {
 			getSessionId: () => sessionId,
@@ -6321,8 +6348,100 @@ async function invocationHarness(
 			deliveries.get(sessionId)?.("client", frame as SdkFrame);
 		},
 		sent: sessionId => sentFrames.get(sessionId) ?? [],
+		sentTo: connectionId => sentFramesByConnection.get(connectionId) ?? [],
+		setCapabilities: (connectionId, capabilities) => negotiatedCapabilities?.(connectionId, capabilities),
+		emitSessionEvent: event => sessionEventListener?.(event),
 	};
 }
+
+test("late detached tool updates from prompt A are not correlated to active prompt B on another connection", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-late-update-isolation-"));
+	const release = Promise.withResolvers<void>();
+	const harness = await invocationHarness("late-update-isolation", cwd, {
+		sendUserMessage: async (_content, options) => {
+			await options?.onPreflightAcceptCommit?.();
+			await release.promise;
+		},
+	});
+	try {
+		harness.setCapabilities("tui", [TURN_STREAM_CAPABILITY]);
+		const promptA = await harness.controlAs("conn-a", "turn.prompt", { text: "A" });
+		expect(promptA.ok).toBe(true);
+		const correlationA = promptA.result as { commandId: string; turnId: string };
+		await harness.emit("agent_start");
+		await harness.emit("agent_end", { messages: [{ role: "assistant", content: "done-A" }] });
+
+		const promptB = await harness.controlAs("conn-b", "turn.prompt", { text: "B" });
+		expect(promptB.ok).toBe(true);
+		const correlationB = promptB.result as { commandId: string; turnId: string };
+		expect(correlationB.commandId).not.toBe(correlationA.commandId);
+		const broadcastsBeforeB = harness.broadcasts.length;
+		await harness.emit("agent_start");
+		const startDeadline = Date.now() + 5_000;
+		while (
+			!harness.broadcasts
+				.slice(broadcastsBeforeB)
+				.some(
+					frame =>
+						frame.kind === "agent_start" &&
+						(frame.payload as { turnId?: unknown } | undefined)?.turnId === correlationB.turnId,
+				)
+		) {
+			if (Date.now() > startDeadline) throw new Error("Timed out waiting for prompt B agent_start");
+			await Bun.sleep(10);
+		}
+
+		const lateEvent: AgentSessionEvent = {
+			type: "tool_execution_update",
+			toolCallId: "a-call",
+			toolName: "task",
+			args: {},
+			partialResult: { content: [{ type: "text", text: "late-A" }] },
+		};
+		markLateToolUpdateEvent(lateEvent);
+
+		const connBFramesBeforeLate = harness.sentTo("conn-b").length;
+		const tuiFramesBeforeLate = harness.sentTo("tui").length;
+		harness.emitSessionEvent(lateEvent);
+		expect(
+			harness
+				.sentTo("conn-b")
+				.slice(connBFramesBeforeLate)
+				.filter(frame => frame.type === "event"),
+		).toEqual([]);
+		const lateTuiFrames = harness
+			.sentTo("tui")
+			.slice(tuiFramesBeforeLate)
+			.filter(frame => frame.type === "event" && frame.kind === "tool_execution_update");
+		expect(lateTuiFrames).toHaveLength(1);
+		expect(lateTuiFrames[0]).not.toHaveProperty("commandId");
+		expect(lateTuiFrames[0]).not.toHaveProperty("turnId");
+		expect(JSON.stringify(lateTuiFrames[0])).toContain("late-A");
+
+		const connBFramesBeforeNormal = harness.sentTo("conn-b").length;
+		harness.emitSessionEvent({
+			type: "tool_execution_update",
+			toolCallId: "b-call",
+			toolName: "bash",
+			args: {},
+			partialResult: { content: [{ type: "text", text: "B-normal" }] },
+		});
+		const normalBFrames = harness
+			.sentTo("conn-b")
+			.slice(connBFramesBeforeNormal)
+			.filter(frame => frame.type === "event" && frame.kind === "tool_execution_update");
+		expect(normalBFrames).toHaveLength(1);
+		expect(normalBFrames[0]).toMatchObject({
+			commandId: correlationB.commandId,
+			turnId: correlationB.turnId,
+		});
+		expect(JSON.stringify(normalBFrames[0])).toContain("B-normal");
+	} finally {
+		release.resolve();
+		await harness.stop();
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
 
 for (const operation of ["turn.prompt", "skill.invoke"] as const) {
 	test(`awaited hold marker is invocation-scoped through SDK host dispatch (${operation})`, async () => {

@@ -1,5 +1,5 @@
 /**
- * Crash fingerprinting, algorithms v1 through v5.
+ * Crash fingerprinting, algorithms v1 through v6.
  *
  * A fingerprint is a stable, versioned identity for a crash *class*, computed
  * at `recordFatalCrash` time from the already-captured diagnostic text (error
@@ -31,9 +31,9 @@
  * existing identity; records carry the normalizer version in their marker.
  * Version 3 adds folded and multiline credential handling. Version 4 extends
  * multiline key/value separator handling. Version 5 merges the v4 separator
- * handling with escaped-quote, CRLF and line-continuation boundary fixes. V2,
- * V3 and V4 verification use frozen normalizers, independent of evolving
- * persistence-time policy.
+ * handling with escaped-quote, CRLF and line-continuation boundary fixes. Version 6
+ * adds apostrophe-aware folded container boundaries. V2 through V5 verification use
+ * frozen normalizers, independent of evolving persistence-time policy.
  */
 import { createHash } from "node:crypto";
 import * as os from "node:os";
@@ -42,12 +42,14 @@ import { redactCrashSecrets, redactCrashSecretsV1 } from "./crash-redaction";
 import { redactCrashSecrets as redactCrashSecretsV2 } from "./crash-redaction-v2";
 import { redactCrashSecrets as redactCrashSecretsV3 } from "./crash-redaction-v3";
 import { redactCrashSecrets as redactCrashSecretsV4 } from "./crash-redaction-v4";
+import { redactCrashSecrets as redactCrashSecretsV5 } from "./crash-redaction-v5";
 
 /** Algorithm version recorded beside every emitted fingerprint. */
-export const CRASH_FINGERPRINT_VERSION = 5;
+export const CRASH_FINGERPRINT_VERSION = 6;
 const CRASH_FINGERPRINT_VERSION_V1 = 1;
 const CRASH_FINGERPRINT_VERSION_V3 = 3;
 const CRASH_FINGERPRINT_VERSION_V4 = 4;
+const CRASH_FINGERPRINT_VERSION_V5 = 5;
 /** Hex length of a published fingerprint (128 bits). */
 export const CRASH_FINGERPRINT_HEX_LENGTH = 32;
 /** Matches exactly a published fingerprint. */
@@ -182,6 +184,14 @@ function normalizeMessageForVersion(message: string, options: CrashFingerprintOp
 		return normalizeCrashMessageWithRedactor(message, options, redactCrashSecretsV3);
 	if (version === CRASH_FINGERPRINT_VERSION_V4 && !options.alreadyMasked)
 		return normalizeCrashMessageWithRedactor(message, options, redactCrashSecretsV4);
+	if (version === CRASH_FINGERPRINT_VERSION_V5 && !options.alreadyMasked) {
+		return normalizeCrashMessageWithRedactor(
+			message,
+			options,
+			redactCrashSecretsV5,
+			options.preserveV3LiteralAuthMarkers ? identity : restoreV3AuthIdentity,
+		);
+	}
 	return normalizeCrashMessage(message, options);
 }
 
@@ -447,6 +457,21 @@ export function computeHandledErrorFingerprintV4(
 	options: CrashFingerprintOptions = {},
 ): CrashFingerprint {
 	return computeFingerprint(input, options, false, CRASH_FINGERPRINT_VERSION_V4);
+}
+
+/** Immutable v5 identities; verification only, never emitted by new records. */
+export function computeCrashFingerprintV5(
+	input: CrashFingerprintInput,
+	options: CrashFingerprintOptions = {},
+): CrashFingerprint {
+	return computeFingerprint(input, options, true, CRASH_FINGERPRINT_VERSION_V5);
+}
+
+export function computeHandledErrorFingerprintV5(
+	input: CrashFingerprintInput,
+	options: CrashFingerprintOptions = {},
+): CrashFingerprint {
+	return computeFingerprint(input, options, false, CRASH_FINGERPRINT_VERSION_V5);
 }
 
 /** The machine-readable identity line appended to every new crash record. */
