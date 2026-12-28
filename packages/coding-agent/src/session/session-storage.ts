@@ -4094,6 +4094,169 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		}
 	}
 	/**
+	 * Remove a transcript's derived artifacts and spill sidecars without touching the transcript
+	 * pathname. When the transcript is absent, a concurrent opener may publish a replacement there;
+	 * this leaves that transcript and its holder untouched.
+	 */
+	async deleteSessionArtifacts(sessionPath: string): Promise<void> {
+		const artifactsDir = this.#artifactSibling(sessionPath);
+		// Serialize with managed publication of a fresh transcript at the same canonical path.
+		// The lock is held through every removal and the removals stay synchronous, so no opener
+		// can publish between the absence checks and the cleanup effects.
+		if (!fs.existsSync(path.dirname(sessionPath))) return;
+		const lock = acquireTranscriptAppendLockSync(this, sessionPath);
+		if (!lock) throw new SessionDeleteVerificationError("artifacts", "Artifact cleanup lock is unavailable");
+		try {
+			if (fs.lstatSync(sessionPath, { throwIfNoEntry: false })) return;
+			const parent = this.#directoryIdentity(path.dirname(sessionPath));
+			const stat = fs.lstatSync(artifactsDir, { bigint: true, throwIfNoEntry: false });
+			if (stat && !stat.isDirectory())
+				throw new SessionDeleteVerificationError("artifacts", "Artifact path exists but is not a directory");
+			const tree = stat ? snapshotDirectoryTree(artifactsDir) : undefined;
+			if (tree && (tree.rootDev !== String(stat?.dev) || tree.rootIno !== String(stat?.ino)))
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Artifact directory identity changed while snapshotting",
+				);
+			if (fs.lstatSync(sessionPath, { throwIfNoEntry: false })) return;
+			this.#removeDerivedSidecars(sessionPath);
+			if (!tree || fs.lstatSync(sessionPath, { throwIfNoEntry: false })) return;
+			const removal = removeDirectoryTreeExact(artifactsDir, tree, { dev: parent.dev, ino: parent.ino });
+			// POSIX may retain a scrubbed .removing directory after durable payload destruction.
+			if (!removal.ok && !transcriptDeletionTerminal(removal))
+				throw new SessionDeleteVerificationError("artifacts", `Exact artifact removal rejected: ${removal.code}`);
+		} finally {
+			lock.releaseSync();
+		}
+	}
+	#artifactSibling(sessionPath: string): string {
+		const name = path.basename(sessionPath);
+		const sibling = name.slice(0, -6);
+		if (
+			!name.endsWith(".jsonl") ||
+			!sibling ||
+			sibling === "." ||
+			sibling === ".." ||
+			sessionPath !== path.resolve(sessionPath)
+		)
+			throw new SessionDeleteVerificationError("containment", "Expected an absolute .jsonl transcript path");
+		return path.join(path.dirname(sessionPath), sibling);
+	}
+	/** Remove `*.spill.*` derived files owned by one transcript pathname. */
+	#removeDerivedSidecars(sessionPath: string): void {
+		for (const candidate of this.listFilesSync(path.dirname(sessionPath), `${path.basename(sessionPath)}.spill.*`)) {
+			if (!candidate.startsWith(`${sessionPath}.spill.`) || !isDerivedSessionMemoryFile(candidate, sessionPath))
+				continue;
+			try {
+				this.unlinkSync(candidate);
+			} catch (error) {
+				if (isEnoent(error)) continue;
+				throw new SessionDeleteVerificationError("artifacts", "Derived session sidecar could not be removed", {
+					cause: toError(error),
+				});
+			}
+		}
+	}
+	/**
+	 * Delete one transcript only when its header still names `expectedSessionId`, binding both the
+	 * header check and the unlink to the exact file identity observed. A replacement transcript and
+	 * its artifacts are preserved.
+	 */
+	async deleteSessionWithArtifactsExact(
+		sessionPath: string,
+		expectedSessionId: string,
+		expectedIdentity?: SessionStorageFileIdentity,
+	): Promise<void> {
+		const artifactsDir = this.#artifactSibling(sessionPath);
+		let snapshot: SessionStorageSnapshot;
+		try {
+			snapshot = this.readSnapshotSync(sessionPath);
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException)?.code;
+			if (code === "ENOENT" && !expectedIdentity) {
+				// The snapshot is absent, but a concurrent opener may already have republished a
+				// transcript and derived files; acquire the path lock before rechecking absence.
+				await this.deleteSessionArtifacts(sessionPath);
+				return;
+			}
+			throw new SessionDeleteVerificationError(
+				code === "ELOOP" || code === "SYMLINK" ? "symlink" : "stat",
+				"Transcript could not be opened or read",
+				{ cause: toError(err) },
+			);
+		}
+		const header = parseFirstJsonlLine(snapshot.bytes);
+		if (!header) throw new SessionDeleteVerificationError("header", "Transcript header is missing or unreadable");
+		if (header.type !== "session" || typeof header.id !== "string")
+			throw new SessionDeleteVerificationError("header", "Transcript header is not a valid session header");
+		if (header.id !== expectedSessionId)
+			throw new SessionDeleteVerificationError("identity", "Transcript header id does not match authorization");
+		if (snapshot.stat.nlink === undefined || snapshot.stat.nlink !== 1n)
+			throw new SessionDeleteVerificationError(
+				"identity",
+				"Single-link transcript authority is required for exact deletion",
+			);
+		const digest = createHash("sha256").update(snapshot.bytes).digest("hex");
+		if (
+			expectedIdentity &&
+			(snapshot.stat.dev !== expectedIdentity.dev ||
+				snapshot.stat.ino !== expectedIdentity.ino ||
+				snapshot.stat.size !== expectedIdentity.size ||
+				snapshot.stat.mtimeNs !== expectedIdentity.mtimeNs ||
+				digest !== expectedIdentity.sha256)
+		)
+			throw new SessionDeleteVerificationError("identity", "Fork transcript changed before cleanup");
+		// The snapshot-absent branch above must stay outside this lock so deleteSessionArtifacts
+		// can acquire the same canonical path lock without nesting.
+		const pathLock = acquireTranscriptAppendLockSync(this, sessionPath);
+		if (!pathLock) throw new SessionDeleteVerificationError("artifacts", "Exact deletion lock is unavailable");
+		try {
+			const parentIdentity = this.#directoryIdentity(path.dirname(sessionPath));
+			this.#assertPathMatchesSnapshot(sessionPath, snapshot);
+			const authorization = await this.captureSessionDerivedArtifacts(sessionPath, {
+				dev: snapshot.stat.dev,
+				ino: snapshot.stat.ino,
+				nlink: snapshot.stat.nlink,
+				size: snapshot.stat.size,
+				mtimeNs: snapshot.stat.mtimeNs,
+				sha256: digest,
+			});
+			if (
+				authorization.parentIdentity.dev !== parentIdentity.dev ||
+				authorization.parentIdentity.ino !== parentIdentity.ino
+			)
+				throw new SessionDeleteVerificationError("identity", "Parent directory identity changed during deletion");
+			const deletion = nativeExactUnlink(sessionPath, {
+				dev: snapshot.stat.dev,
+				ino: snapshot.stat.ino,
+				nlink: snapshot.stat.nlink,
+				size: BigInt(snapshot.stat.size),
+				mtimeNs: snapshot.stat.mtimeNs,
+				parentDev: parentIdentity.dev,
+				parentIno: parentIdentity.ino,
+				sha256: digest,
+				quarantineName: `.gjc-delete-${randomUUID()}.jsonl`,
+			});
+			if (!deletion.ok && !transcriptDeletionTerminal(deletion)) throw exactUnlinkFailure(deletion);
+			const artifacts = authorization.artifacts;
+			if (artifacts) {
+				const removal = removeDirectoryTreeExact(artifactsDir, artifacts.tree, {
+					dev: parentIdentity.dev,
+					ino: parentIdentity.ino,
+				});
+				if (!removal.ok && !transcriptDeletionTerminal(removal))
+					throw new SessionDeleteVerificationError(
+						"artifacts",
+						`Exact artifact removal rejected: ${removal.code}`,
+					);
+			}
+			const derived = await this.deleteSessionDerivedArtifacts(sessionPath, authorization);
+			if (derived.kind !== "cleaned") throw derived.error;
+		} finally {
+			pathLock.releaseSync();
+		}
+	}
+	/**
 	 * Verified hard delete bound to exact identity evidence. Artifact directory first,
 	 * revalidate, transcript last. Partial deletion returns typed cleanup_pending
 	 * evidence; identity/symlink/containment/header/cwd mismatch throws.

@@ -430,6 +430,12 @@ For a failed transcript write, `isTranscriptBusy(error)` identifies contention b
 - `sdkEndpointAttachedClients(sessionId)` counts the clients attached to the session's endpoint, leaving out observer-only sockets (an idle chat daemon). Use it to keep a session open while a remote client is attached. `session.isSdkRunActive` tells whether the run in progress carries a remote client's message received through the endpoint, rather than only the process's own prompts, its queued messages or an extension's turns. It is true from `agent_start` for a run a remote prompt started, and from the moment a remote steer or follow-up is consumed into a running run; read it at `agent_start` and at `turn_start` to see both.
 - A process that sanitizes its own `process.env` can save a startup snapshot and pass it to `setBrokerLaunchEnvironment(env)` before changing directories. The SDK filters project `.env` values from the snapshot using the same rules as a terminal launch. The broker can outlive the process and launch hosts for sessions in other projects.
 
+## Embedded session deletion
+
+After releasing the writer and durably removing the catalog reference, a trusted host can call `deleteEmbeddedSession(file, { expectedSessionId, owner, managed: true })` for a managed transcript. Omit `managed` for an operator-selected explicit directory. Supply the absolute `.jsonl` path and the ID recorded before release, not an ID read back from the path at deletion time. The ID identifies a session, not a particular historical version of its bytes.
+
+A missing managed transcript does not authorize sibling cleanup. A missing explicit transcript permits cleanup of its reserved artifact directory and spill names under the path lock. Do not reuse that namespace for unrelated data. A cleanup failure can follow transcript removal; inspect state before retrying. This helper does not replace managed verified deletion with independent identity evidence.
+
 ## Embedded session factory
 
 `createEmbeddedAgentSession(options)` owns a session's creation, initialization and scoped resource cleanup for applications embedding the SDK. It extends `createAgentSession()` options with required `cwd` and `agentDir`, plus `storage`:

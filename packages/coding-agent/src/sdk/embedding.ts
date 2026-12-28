@@ -10,10 +10,18 @@ import {
 	RESUME_TRANSCRIPT_MAX_BYTES,
 	type RestartSeedProjectionPolicy,
 	type SessionEntry,
-	type SessionManager,
+	SessionManager,
 } from "../session/session-manager";
+import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
+import { SessionDeleteVerificationError } from "../session/session-storage";
 import type { CreateAgentSessionResult } from "./session";
 import { parseStoredSessionEntriesStrict } from "./session-readonly/format";
+
+function embeddedOwnership(owner: { readonly surface: SessionOwnerSurface } | undefined): {
+	surface: SessionOwnerSurface;
+} {
+	return { surface: owner?.surface ?? sessionOwnerSurface() };
+}
 
 /** Read-only previews may traverse unknown entry kinds without displaying their contents. */
 export interface EmbeddedTranscriptReadOptions {
@@ -459,4 +467,29 @@ export function isEmbeddedWriteUncertain(
 	session: Pick<CreateAgentSessionResult["session"], "sessionManager">,
 ): boolean {
 	return session.sessionManager.hasUncertainTranscriptWrite();
+}
+
+/**
+ * The embedding must first release its writer and remove the durable catalog reference. The
+ * transcript is claimed under `owner`'s surface for the delete, so one another process holds is
+ * refused (an `Error` whose `cause` is the `SessionHeldError`) and left as it was.
+ */
+export async function deleteEmbeddedSession(
+	file: string,
+	options: {
+		managed?: true;
+		owner?: { readonly surface: SessionOwnerSurface };
+		/** Refuse to unlink unless the transcript header still names this SDK session id. */
+		expectedSessionId: string;
+	},
+): Promise<void> {
+	if (!file.endsWith(".jsonl"))
+		throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
+	if (!options?.expectedSessionId)
+		throw new SessionDeleteVerificationError("identity", "Expected session id is required");
+	const ownership = embeddedOwnership(options.owner);
+	if (!options.managed) return SessionManager.deleteExplicitCandidate(file, ownership, options.expectedSessionId);
+	// Without a managed candidate there is no scope authorization to remove siblings.
+	if (!(await Bun.file(file).exists())) return;
+	await SessionManager.deleteManagedCandidate(file, ownership, options.expectedSessionId);
 }

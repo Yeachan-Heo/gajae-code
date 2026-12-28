@@ -19844,6 +19844,8 @@ export class SessionManager {
 				const relativePath = path.basename(sessionFile);
 				const staged = this.#stagedPublication?.stagedSessionFile === sessionFile;
 				let terminal: ManagedFileIdentity | undefined;
+				const pathLock = acquireTranscriptAppendLockSync(this.#storage, sessionFile);
+				if (!pathLock) throw new SessionTranscriptRepairUnavailableError(sessionFile, "append_lock_unavailable");
 				try {
 					if (staged && !this.#managedPersistExpectedIdentity) throw new Error("staged_session_identity_changed");
 					if (write) write.handedOff = true;
@@ -19888,6 +19890,8 @@ export class SessionManager {
 					}
 					if (write && isPreMutationReplacementRefusal(err)) write.handedOff = false;
 					throw err;
+				} finally {
+					pathLock.releaseSync();
 				}
 				let written: ManagedFileIdentity;
 				try {
@@ -28845,16 +28849,22 @@ export class SessionManager {
 					if (manager.#ownershipClaims.claiming) await manager.#ownershipClaims.claim(fresh.sessionId);
 					managedInspectionStore.assertBound();
 					manager.#ownershipClaims.checkWrite("open create");
-					managedInspectionStore.publishNoReplaceSync(path.basename(filePath), Buffer.from(content, "utf8"));
-					publishedTranscript = managedInspectionStore.readExpected(path.basename(filePath));
-					if (publishedTranscript?.bytes?.equals(Buffer.from(content, "utf8")) !== true)
-						throw new Error("Could not open session: unstable");
-					if (manager.#effectiveSessionMemoryMode() !== "off") {
-						manager.#buildDisposableSidecars(manager.#fileEntries);
-						if (manager.#coldSidecarActive()) manager.#retireColdEntries();
+					const pathLock = acquireTranscriptAppendLockSync(storage, filePath);
+					if (!pathLock) throw new SessionTranscriptRepairUnavailableError(filePath, "append_lock_unavailable");
+					try {
+						managedInspectionStore.publishNoReplaceSync(path.basename(filePath), Buffer.from(content, "utf8"));
+						publishedTranscript = managedInspectionStore.readExpected(path.basename(filePath));
+						if (publishedTranscript?.bytes?.equals(Buffer.from(content, "utf8")) !== true)
+							throw new Error("Could not open session: unstable");
+						if (manager.#effectiveSessionMemoryMode() !== "off") {
+							manager.#buildDisposableSidecars(manager.#fileEntries);
+							if (manager.#coldSidecarActive()) manager.#retireColdEntries();
+						}
+						manager.#flushed = true;
+						manager.#ensuredOnDisk = true;
+					} finally {
+						pathLock.releaseSync();
 					}
-					manager.#flushed = true;
-					manager.#ensuredOnDisk = true;
 					await SessionManagerTestHooks.beforeManagedMissingReturn?.(filePath, managedInspectionStorage);
 					const returnTranscript = managedInspectionStore.readExpected(path.basename(filePath));
 					if (!returnTranscript || !managedFileSnapshotEquals(returnTranscript, publishedTranscript))
@@ -29392,16 +29402,27 @@ export class SessionManager {
 	}
 
 	/** Delete an authorized managed or project-local picker candidate, under a scoped claim of its id (design §1 row 17). */
-	static async deleteManagedCandidate(sessionPath: string, ownership?: SessionOwnershipDecision): Promise<void> {
+	static async deleteManagedCandidate(
+		sessionPath: string,
+		ownership?: SessionOwnershipDecision,
+		expectedSessionId?: string,
+		expectedIdentity?: SessionStorageFileIdentity,
+	): Promise<void> {
 		const storage = new FileSessionStorage();
 		// `growing`: a holder may be appending; the header line never changes.
 		const inspected = inspectTranscriptHeaderBounded(sessionPath, storage, BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES, {
 			growing: true,
 		});
-		if (!inspected.ok || !inspected.inspection.cwd) throw new Error("Session has no valid workspace header.");
+		if (!inspected.ok || !inspected.inspection.cwd) {
+			if (expectedSessionId !== undefined)
+				throw new SessionDeleteVerificationError("header", "Transcript header is missing or unreadable");
+			throw new Error("Session has no valid workspace header.");
+		}
+		if (expectedSessionId !== undefined && inspected.inspection.sessionId !== expectedSessionId)
+			throw new SessionDeleteVerificationError("identity", "Transcript header id does not match authorization");
 		const headerCwd = inspected.inspection.cwd;
 		await withScopedSessionClaim(resolveSessionOwnership(ownership), inspected.inspection.sessionId, "delete", () =>
-			SessionManager.#deleteAuthorizedCandidate(sessionPath, headerCwd),
+			SessionManager.#deleteAuthorizedCandidate(sessionPath, headerCwd, expectedSessionId, expectedIdentity),
 		);
 	}
 
@@ -29409,10 +29430,50 @@ export class SessionManager {
 	 * Delete a picker candidate of an explicit `--session-dir` (transcript and artifacts), under a
 	 * scoped claim of the id its header names (design §1 row 17).
 	 */
-	static async deleteExplicitCandidate(sessionPath: string, ownership?: SessionOwnershipDecision): Promise<void> {
+	static async deleteExplicitCandidate(
+		sessionPath: string,
+		ownership?: SessionOwnershipDecision,
+		expectedSessionId?: string,
+		expectedIdentity?: SessionStorageFileIdentity,
+	): Promise<void> {
 		const storage = new FileSessionStorage();
-		await SessionManager.#deleteUnderHeaderClaim(sessionPath, storage, resolveSessionOwnership(ownership), () =>
-			storage.deleteSessionWithArtifacts(sessionPath),
+		if (expectedIdentity) {
+			if (!expectedSessionId) throw new SessionDeleteVerificationError("identity", "Missing fork session id");
+			await withScopedSessionClaim(resolveSessionOwnership(ownership), expectedSessionId, "delete", () =>
+				storage.deleteSessionWithArtifactsExact(sessionPath, expectedSessionId, expectedIdentity),
+			);
+			return;
+		}
+		if (expectedSessionId === undefined) {
+			await SessionManager.#deleteUnderHeaderClaim(sessionPath, storage, resolveSessionOwnership(ownership), () =>
+				storage.deleteSessionWithArtifacts(sessionPath),
+			);
+			return;
+		}
+		const cleanupAbsent = () =>
+			withScopedSessionClaim(resolveSessionOwnership(ownership), expectedSessionId, "delete", () =>
+				storage.deleteSessionArtifacts(sessionPath),
+			);
+		if (!(await storage.exists(sessionPath))) {
+			// A concurrent opener may republish a transcript at the absent pathname;
+			// derived cleanup rechecks absence under the canonical path lock and never unlinks.
+			await cleanupAbsent();
+			return;
+		}
+		const header = inspectTranscriptHeaderBounded(sessionPath, storage, BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES, {
+			growing: true,
+		});
+		if (!header.ok) {
+			if (!(await storage.exists(sessionPath))) {
+				await cleanupAbsent();
+				return;
+			}
+			throw new SessionDeleteVerificationError("header", "Transcript header is missing or unreadable");
+		}
+		if (header.inspection.sessionId !== expectedSessionId)
+			throw new SessionDeleteVerificationError("identity", "Transcript header id does not match authorization");
+		await withScopedSessionClaim(resolveSessionOwnership(ownership), expectedSessionId, "delete", () =>
+			storage.deleteSessionWithArtifactsExact(sessionPath, expectedSessionId),
 		);
 	}
 
@@ -29561,9 +29622,16 @@ export class SessionManager {
 		else await remove();
 	}
 
-	static async #deleteAuthorizedCandidate(sessionPath: string, headerCwd: string): Promise<void> {
+	static async #deleteAuthorizedCandidate(
+		sessionPath: string,
+		headerCwd: string,
+		expectedSessionId?: string,
+		expectedIdentity?: SessionStorageFileIdentity,
+	): Promise<void> {
 		const projectGjcDir = path.join(path.resolve(headerCwd), ".gjc");
 		if (isProjectSessionTranscriptPath(projectGjcDir, sessionPath)) {
+			if (expectedIdentity || expectedSessionId !== undefined)
+				throw new SessionDeleteVerificationError("identity", "Expected a managed session");
 			const relativePath = path.relative(projectGjcDir, path.resolve(sessionPath)).split(path.sep).join("/");
 			const authority = nativeSessionManager().openRecoveryFsRoot(projectGjcDir);
 			try {
@@ -29596,10 +29664,30 @@ export class SessionManager {
 		if (listing.kind !== "complete") throw new Error("Managed session scan did not grant deletion authority.");
 		const candidate = listing.owned.find(item => path.resolve(item.path) === path.resolve(sessionPath));
 		if (!candidate) throw new Error("Session is not an authorized managed candidate.");
-		const deleted = await deleteManagedSessionCandidate(resolved.scope, candidate);
+		if (expectedSessionId !== undefined && candidate.sessionId !== expectedSessionId)
+			throw new SessionDeleteVerificationError("identity", "Transcript header id does not match authorization");
+		const bound =
+			expectedSessionId !== undefined || expectedIdentity ? bindManagedCandidateDigest(candidate) : undefined;
+		if (
+			expectedIdentity &&
+			(bound?.identity.nlink !== 1n ||
+				!samePublishedTranscriptIdentity(expectedIdentity, bound.identity) ||
+				bound.identity.sha256 !== expectedIdentity.sha256)
+		)
+			throw new SessionDeleteVerificationError("identity", "Fork transcript changed before cleanup");
+		const storage = new FileSessionStorage();
+		const derived = bound ? await storage.captureSessionDerivedArtifacts(sessionPath, bound.identity) : undefined;
+		const deleted = await deleteManagedSessionCandidate(resolved.scope, bound ?? candidate);
 		if (deleted.kind === "error" && deleted.code === "migration_busy") throw new SessionMigrationBusyError();
-		if (deleted.kind !== "deleted" && deleted.kind !== "already_deleted")
+		if (deleted.kind !== "deleted" && deleted.kind !== "already_deleted") {
+			if (expectedSessionId !== undefined && deleted.kind === "error" && deleted.code === "source_changed")
+				throw new SessionDeleteVerificationError("identity", "Transcript identity changed during deletion");
 			throw new Error(`Could not delete managed session: ${deleted.message}`);
+		}
+		if (derived && deleted.kind === "deleted" && derived.spillFiles.length > 0) {
+			const cleanup = await storage.deleteSessionDerivedArtifacts(sessionPath, derived);
+			if (cleanup.kind !== "cleaned") throw cleanup.error;
+		}
 	}
 
 	/** Capture exact source content for a strict fork without granting write ownership. */
