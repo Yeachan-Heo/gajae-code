@@ -4212,6 +4212,11 @@ export class ModelRegistry {
 		return this.#savedModelCommit?.failed === true;
 	}
 
+	/** @internal Join only startup discovery for this credential scope, not unrelated catalog work. */
+	pendingStartupDiscovery(credentialSessionId?: string): Promise<void> | undefined {
+		return this.#backgroundRefreshes.get(`online-if-uncached\u0000${credentialSessionId ?? ""}`);
+	}
+
 	refreshInBackground(strategy: ModelRefreshStrategy = "online-if-uncached", credentialSessionId?: string): void {
 		// Each credential context has an isolated discovery catalog. Coalescing every
 		// request behind one global promise discarded B's refresh when A was pending.

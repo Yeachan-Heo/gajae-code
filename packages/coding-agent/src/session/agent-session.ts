@@ -5392,6 +5392,7 @@ export class AgentSession {
 	/** MCP tool names skipped because a non-MCP tool already holds them. */
 	#startupTurnBarrier: Promise<void> | undefined;
 	#startupTurnBarrierPending = false;
+	#startupCatalogChecked = false;
 	#pendingPythonMessages: Array<{
 		message: PythonExecutionMessage;
 		onPersisted?: () => void;
@@ -6726,6 +6727,26 @@ export class AgentSession {
 		void this.#startupTurnBarrier?.catch(() => {});
 	}
 
+	// Codex's account-scoped catalog appears only after startup discovery. Adopt
+	// discovered limits before preparing the first turn, never between tool calls.
+	#reconcileStartupCatalog(): void {
+		if (this.#startupCatalogChecked) return;
+		this.#startupCatalogChecked = true;
+		const model = this.model;
+		if (model?.provider !== "openai-codex" || !this.#modelRegistry.isCatalogModel?.(model)) return;
+		const current = this.#modelRegistry.getCurrentModelRow(model.provider, model.id, this.credentialSessionId);
+		if (!current || current === model) return;
+		// A changed transport, credential policy or capability must still fail the send fence.
+		// Bundled rows explicitly set optional fields to undefined; cached JSON omits them.
+		const discovered = { name: current.name, contextWindow: current.contextWindow, thinking: current.thinking };
+		for (const key of new Set([...Object.keys(model), ...Object.keys(current)]) as Set<keyof Model>) {
+			if (!Object.hasOwn(discovered, key) && !util.isDeepStrictEqual(model[key], current[key])) return;
+		}
+		this.#setAgentModelWithReasoningContext(current);
+		this.#thinkingLevel = resolveThinkingLevelForModel(current, this.#thinkingLevel);
+		this.#syncAgentThinking(this.#thinkingLevel);
+	}
+
 	async #withSessionAdmission<T>(
 		kind: SessionAdmissionKind,
 		body: (lease: SessionAdmissionLease) => Promise<T>,
@@ -6768,6 +6789,10 @@ export class AgentSession {
 				: this.#disposeAbortController.signal;
 			try {
 				await awaitPromptInvocationPreflight(this.#awaitStartupTurnBarrier(startupSignal), startupSignal);
+				if (!this.#startupCatalogChecked && this.model?.provider === "openai-codex") {
+					const discovery = this.#modelRegistry.pendingStartupDiscovery?.(this.credentialSessionId);
+					if (discovery) await awaitPromptInvocationPreflight(discovery, startupSignal);
+				}
 			} catch (error) {
 				// An idle delivery is unrecoverable in exactly two cases: the session is being
 				// torn down, or startup readiness itself rejected (the barrier stays rejected
@@ -6865,6 +6890,7 @@ export class AgentSession {
 							throw this.#sessionAdmissionBusyError();
 						}
 						this.#assertPromptTransitionOpen();
+						this.#reconcileStartupCatalog();
 					}
 					return await body({ release });
 				});
