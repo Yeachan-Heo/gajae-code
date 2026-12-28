@@ -2950,6 +2950,38 @@ describe("ModelRegistry", () => {
 		});
 	});
 	describe("OpenRouter routed suffix fallback", () => {
+		test("getCurrentResolverAliasRow follows changed base metadata and rejects a retired route", async () => {
+			const baseId = "fixture/route-source";
+			const requestedId = `${baseId}:nitro`;
+			const publish = (id: string, name: string) =>
+				writeRawModelsJson({
+					openrouter: providerConfig("https://router.example.com/v1", [{ id, name }], "openai-completions"),
+				});
+			publish(baseId, "Original");
+			authStorage.setRuntimeApiKey("openrouter", "fixture-key");
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			const alias = registry.find("openrouter", requestedId)!;
+			expect(registry.isResolverAliasModel(alias)).toBe(true);
+			expect(alias.name).toBe("Original");
+
+			publish(baseId, "Updated");
+			await registry.refresh("offline");
+			expect(registry.getCurrentModelRow("openrouter", requestedId, undefined)).toBeUndefined();
+			expect(registry.getCurrentResolverAliasRow(alias, undefined)).toMatchObject({
+				provider: "openrouter",
+				id: requestedId,
+				name: "Updated",
+			});
+
+			expect(registry.getCredentialDiagnosticRow(alias, undefined)?.id).toBe(requestedId);
+			publish("fixture/replacement", "Replacement");
+			await registry.refresh("offline");
+			expect(
+				registry.getCurrentResolverAliasRow(alias, undefined, { allowMissingCredential: true }),
+			).toBeUndefined();
+			expect(registry.getCredentialDiagnosticRow(alias, undefined)).toBeUndefined();
+		});
+
 		test("find synthesizes a routed model id from the base OpenRouter metadata", () => {
 			writeRawModelsJson({
 				openrouter: providerConfig("https://openrouter.ai/api/v1", [{ id: "z-ai/glm-4.7" }]),
@@ -5160,6 +5192,12 @@ describe("ModelRegistry", () => {
 				{ id: "gpt-6-nova", levels: [Effort.Low, Effort.High] },
 			]);
 			expect(registry.find("github-copilot", "gpt-6-astra")?.id).toBe("gpt-6-astra");
+			const options = { allowMissingCredential: true };
+			expect(registry.getCurrentModelRow("github-copilot", "gpt-6-astra", scope, options)).toBeUndefined();
+			expect(
+				registry.getCredentialDiagnosticRow(registry.find("github-copilot", "gpt-6-astra")!, scope),
+			).toBeUndefined();
+			expect(registry.getCurrentModelRow("github-copilot", "gpt-6-luna", scope, options)?.id).toBe("gpt-6-luna");
 			expect(requested).toHaveLength(1);
 
 			const reloaded = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
@@ -5290,8 +5328,15 @@ describe("ModelRegistry", () => {
 			expect(availableCopilotModels(registry, scope)).toHaveLength(2);
 			authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "second@example.test" });
 			expect(copilotThinkingSnapshot(registry, scope)).toEqual(fallback);
-			expect(registry.find(provider, "gpt-6-luna", scope)?.api).toBe("openai-responses");
+			const selected = availableCopilotModels(registry, scope).find(model => model.id === "gpt-6-luna");
+			if (!selected) throw new Error("Expected a static Copilot fallback");
+			expect(selected.api).toBe("openai-responses");
+			expect(registry.isCatalogModel(selected)).toBe(true);
+			expect(registry.isCatalogModel({ ...selected })).toBe(false);
+			expect(registry.find(provider, selected.id, scope)).toBe(selected);
+			expect(registry.getCurrentModelRow(provider, selected.id, scope)).toBe(selected);
 			await registry.refreshProvider(provider, "offline", scope);
+			expect(registry.isCatalogModel(selected)).toBe(true);
 			expect(copilotThinkingSnapshot(registry, scope)).toEqual(fallback);
 		});
 
@@ -6191,6 +6236,70 @@ describe("ModelRegistry", () => {
 			expect(model?.maxTokens).toBe(66_000);
 			expect(model?.maxTokensSource).toBe("discovered");
 			expect(model ? getSupportedEfforts(model) : []).toContain(Effort.High);
+		});
+
+		test("models.dev rejects unsafe explicit and fallback IDs before reading row metadata", async () => {
+			const provider = "models-dev-early-check";
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: "https://proxy.example.com/v1",
+					api: "openai-completions",
+					auth: "none",
+					discovery: { type: "models-dev", modelsDevProvider: "fixture" },
+				},
+			});
+			// A later catalog filter could hide the same IDs after processing their metadata.
+			const metadataReads = new Set<string>();
+			const row = (label: string, id?: string) => ({
+				id,
+				tool_call: true,
+				get limit() {
+					metadataReads.add(label);
+					return { context: 12345 };
+				},
+			});
+			const models = {
+				explicit: row("explicit", "bad\x07id"),
+				"bad\x07key": row("fallback"),
+				safe: row("safe"),
+			};
+			const response = new Response();
+			using _json = vi.spyOn(response, "json").mockResolvedValue({ fixture: { models } });
+			using _hook = hookFetch(() => response);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await registry.refreshProvider(provider, "online");
+			expect(registry.find(provider, "safe")?.contextWindow).toBe(12345);
+			expect([...metadataReads]).toEqual(["safe"]);
+		});
+
+		test("filters unsafe models.dev identifiers and replaces unsafe display names", async () => {
+			const provider = "models-dev-safe";
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: "https://proxy.example.com/v1",
+					api: "openai-completions",
+					auth: "none",
+					discovery: { type: "models-dev", modelsDevProvider: "openai" },
+				},
+			});
+			const unsafe = "bad\x1b]0;title\x07";
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe("https://models.dev/api.json");
+				return Response.json({
+					openai: {
+						models: {
+							explicit: { id: unsafe, tool_call: true },
+							[`${unsafe}-key`]: { tool_call: true },
+							safe: { name: unsafe, tool_call: true },
+						},
+					},
+				});
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			await registry.refresh();
+			expect(registry.find(provider, unsafe)).toBeUndefined();
+			expect(registry.find(provider, `${unsafe}-key`)).toBeUndefined();
+			expect(registry.find(provider, "safe")?.name).toBe("safe");
 		});
 
 		test("preserves explicit reasoning effort opt-in through models.dev discovery", async () => {
@@ -10956,6 +11065,9 @@ describe("ModelRegistry", () => {
 				{ provider: "discovery-provider", connectionKind: "credential" },
 			]);
 
+			const row = registry.getCurrentModelRow("discovery-provider", "discovered-model", undefined);
+			if (!row) throw new Error("Expected a discovered model before reconfiguration");
+			expect(await registry.hasCurrentModelEvidence(row, undefined)).toBe(true);
 			const originalConfigurationGeneration = authStorage.getProviderConfigurationGeneration.bind(authStorage);
 			const configurationGenerationSpy = vi
 				.spyOn(authStorage, "getProviderConfigurationGeneration")
@@ -10965,6 +11077,7 @@ describe("ModelRegistry", () => {
 				);
 			try {
 				expect(activeRowsFor(registry, ["discovery-provider"])).toEqual([]);
+				expect(await registry.hasCurrentModelEvidence(row, undefined)).toBe(false);
 			} finally {
 				configurationGenerationSpy.mockRestore();
 			}

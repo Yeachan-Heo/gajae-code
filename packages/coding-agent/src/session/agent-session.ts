@@ -68,6 +68,7 @@ import {
 import type { AttemptRunHandle, AttemptScope, AttemptScopeAuthority } from "@gajae-code/agent-core/attempt-scope";
 import {
 	AUTO_HANDOFF_THRESHOLD_FOCUS,
+	type BranchSummaryResult,
 	CompactionCancelledError,
 	type CompactionPreparation,
 	type CompactionProviderContext,
@@ -208,8 +209,10 @@ import { createBtwStatusSanitizer, projectBtwVisibleText } from "./btw-projectio
 import {
 	composeProviderDispatchCallbacks,
 	createProviderSendFreshness,
+	currentCapturedModelRow,
 	type ProviderSendCredentialSnapshot,
 	resolveProviderSendCredential,
+	sameModelConfiguration,
 } from "./provider-send-freshness";
 import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHandle } from "./session-work-lease";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
@@ -278,6 +281,7 @@ import {
 	isRecord,
 	isUnexpectedSocketCloseMessage,
 	logger,
+	markLocalModelRefusal,
 	prompt,
 	resolveEquivalentPath,
 	Snowflake,
@@ -305,6 +309,7 @@ import {
 	type ConfigHotReloadPaths,
 	isTransientConfigReloadFailure,
 } from "../config/config-hot-reload";
+import { isAuthenticatedOrKeyless } from "../config/model-auth";
 import {
 	applyModelProfileRuntimeBindings,
 	applyPreparedModelProfileActivation,
@@ -591,7 +596,11 @@ import type { InheritedContextGate } from "../sdk/inherited-context";
 import { buildSyntheticModelId, syntheticNamespaceCollision } from "../sdk/model-profile-model";
 import { sanitizePromptFailure } from "../sdk/prompt-failure";
 import { obfuscateMessages, type SecretObfuscator } from "../secrets/obfuscator";
-import { formatNoCredentialOnboardingError, NoModelSelectedError } from "../setup/model-onboarding-guidance";
+import {
+	formatNoCredentialOnboardingError,
+	ModelUnavailableError,
+	NoModelSelectedError,
+} from "../setup/model-onboarding-guidance";
 import {
 	type ActiveStateSignature,
 	activeStateSignaturesEqual,
@@ -2249,18 +2258,17 @@ interface BtwPrefixScopeState {
 	instruction: string;
 }
 
-type BtwAttemptEnd =
-	| { kind: "done" }
-	| { kind: "failed"; message: string; localRefusal?: boolean; errorCode?: string }
-	| { kind: "incomplete" };
+type BtwAttemptEnd = { kind: "done" } | { kind: "failed"; error: AssistantMessage } | { kind: "incomplete" };
+
+function sessionDispatchError(message: AssistantMessage): Error {
+	const error = localDispatchRefusalErrorFromMessage(message);
+	// Only carry the session's own evidence across the message-to-error conversion.
+	if (isLocalModelRefusal(message)) markLocalModelRefusal(error);
+	return error;
+}
 
 function isModelUnavailableDispatchRefusal(error: unknown): boolean {
-	return (
-		isLocalDispatchRefusalError(error) &&
-		typeof error === "object" &&
-		error !== null &&
-		(error as { code?: unknown }).code === "model_unavailable"
-	);
+	return isLocalDispatchRefusalError(error) && isLocalModelRefusal(error);
 }
 
 /** Detached copy of a provider dispatch: fresh headers and a copied body, so a hook cannot alter the original frame. */
@@ -5665,6 +5673,8 @@ export class AgentSession {
 
 	// Model registry for API key resolution
 	#modelRegistry: ModelRegistry;
+	// Per active model: the current row it was last compared with, and whether both configure the same request.
+	#catalogBindingVerdicts = new WeakMap<Model, { row: Model; same: boolean }>();
 
 	// Tool registry and prompt builder for extensions
 	#toolRegistry: Map<string, AgentTool>;
@@ -8102,17 +8112,11 @@ export class AgentSession {
 				if (shouldCapture && modelKey) this.#managedFallbackActiveCredentialRows.delete(modelKey);
 				if (override && model && storageProvider === override.storageProvider && modelKey === override.modelKey) {
 					this.#managedFallbackNextCredentialOverride = undefined;
-					const { apiKey, credentialRowId } = await this.#modelRegistry.getApiKeyWithCredentialRowId(
+					const fallbackApiKey = await this.#resolveManagedFallbackCredentialRow(
 						model,
-						this.credentialSessionId,
-						{ credentialSelector: { kind: "id", value: String(override.rowId) } },
+						override.credentialKind,
+						override.rowId,
 					);
-					if (isAuthenticated(apiKey)) {
-						if (shouldCapture && model) this.#captureManagedFallbackActiveCredential(model);
-						return credentialRowId === undefined ? apiKey : { apiKey, credentialId: credentialRowId };
-					}
-					// The preselected credential is no longer available; try to resolve another one of the same kind.
-					const fallbackApiKey = await this.#resolveManagedFallbackCredentialRow(model, override.credentialKind);
 					if (fallbackApiKey !== undefined) {
 						if (shouldCapture && model) this.#captureManagedFallbackActiveCredential(model);
 						return fallbackApiKey;
@@ -8448,8 +8452,25 @@ export class AgentSession {
 						);
 						throw failure.error;
 					}
-					if (fresh) this.#resumeFromOwnedCompletion();
-					await this.agent.prompt(messages.length === 1 ? first : messages, {
+					// An awaited batch already at the ownership gate is out of an abort's reach: the gate's
+					// outcome decides whether its turn still runs, so only disposal cancels it there.
+					const revalidationSignal = awaitedBatch ? gateSignal : (signal ?? this.#disposeAbortController.signal);
+					await this.#revalidateActiveModelBinding(revalidationSignal);
+					if (abandoned()) return;
+					if (fenced()) {
+						deferred = true;
+						return "defer";
+					}
+					// An abort while the model was revalidated cancels this delivery, not only a later await.
+					if (!awaitedBatch && (signal?.aborted || this.#yieldDropEpoch !== dropEpoch))
+						throw promptPreflightCancelledError();
+					// Revalidation can await a pending provider-setup commit; classify any
+					// notifications that went stale during that wait before starting the run.
+					const readyFresh = classify();
+					const ready = messages[0];
+					if (!ready) return;
+					if (fresh || readyFresh) this.#resumeFromOwnedCompletion();
+					await this.agent.prompt(messages.length === 1 ? ready : messages, {
 						...this.#managedFallbackPromptOptions(),
 						onRunAccepted: (handle: AttemptRunHandle) => {
 							this.#idleYieldAccepted = true;
@@ -12916,7 +12937,39 @@ export class AgentSession {
 									return;
 								}
 								try {
-									if (!options?.skipCompactionCheck) {
+									// A queue-consuming continuation that the active model refuses still takes
+									// its queued batch: the Agent dequeues it and reports it not-started, so each
+									// queued input is settled as refused instead of staying queued.
+									// A continuation of a logical run still open (a maintenance resume, a managed
+									// successor) ends that run with the refusal instead of leaving it open, unless
+									// an abort or a newer prompt landed meanwhile: the skip wins over the refusal.
+									let startRefusal: ModelUnavailableError | undefined;
+									try {
+										await this.#revalidateActiveModelBinding(scheduledSignal);
+									} catch (error) {
+										if (!(error instanceof ModelUnavailableError)) throw error;
+										startRefusal = error;
+									}
+									if (!canContinue()) return;
+									// The refused batch left the queue, whether refused or wholly parked or dropped
+									// by the consumption hook. Whatever is still queued (or deferred behind it)
+									// gets its own continuation, which revalidates the model again.
+									const handOffAfterRefusal = (refusal: ModelUnavailableError) => {
+										// Close only a matching owner still open after queue settlement. A no-op
+										// overflow may already have published its own terminal before this drain.
+										if (
+											!scheduledSignal.aborted &&
+											(scheduledGeneration === undefined || this.#promptGeneration === scheduledGeneration)
+										)
+											this.#terminalizeRefusedContinuation(options?.resourceRunId, refusal);
+										if (!this.#releaseDeferredSdkFollowUps() && this.agent.hasQueuedMessages())
+											this.#scheduleQueuedDelivery();
+									};
+									if (startRefusal && !options?.continueQueuedOnly) {
+										handOffAfterRefusal(startRefusal);
+										throw startRefusal;
+									}
+									if (!options?.skipCompactionCheck && !startRefusal) {
 										await this.#checkEstimatedContextBeforePrompt();
 										if (!canContinue()) return;
 									}
@@ -12931,6 +12984,23 @@ export class AgentSession {
 									if (options?.shouldContinue && !options.shouldContinue()) {
 										skip("queue_drained");
 										return;
+									}
+									// Refresh media before claiming the predecessor lease. Decoding can yield,
+									// so the final admission fence and queue snapshot must still follow it.
+									if (!startRefusal && this.agent.hasQueuedMessages()) {
+										const { steering, followUp } = this.agent.snapshotQueues();
+										for (const message of [...steering, ...followUp]) {
+											const refs = this.#queuedVideoSources.get(message);
+											if (!refs || message.role !== "user") continue;
+											const prepared = await this.#prepareVideoAttachments(
+												refs,
+												scheduledSignal,
+												message.videoReferences,
+											);
+											if (!canContinue()) return;
+											if (prepared) message.videoReferences = prepared;
+											else delete message.videoReferences;
+										}
 									}
 									// Final synchronous boundary before agent.continue* entry; no await
 									// intervenes between here and method entry. A same-turn continuation
@@ -12986,6 +13056,7 @@ export class AgentSession {
 												? { fallbackManaged: false }
 												: this.#managedFallbackPromptOptions()),
 											maintenanceContinuation: options?.maintenanceContinuation,
+											startRefusal,
 											// Reset only after continue() has claimed the queued turn. Skipped or stale
 											// continuations retain predecessor accounting, and resetAttemptBudget keeps
 											// the sticky fallback cursor unchanged.
@@ -13062,7 +13133,11 @@ export class AgentSession {
 										});
 										const acceptedRun = continuationRunAccepted;
 										releasePredecessor();
-										if (!acceptedRun) {
+										// Returning under an armed refusal means the consumption hook took the whole batch.
+										// A filtered queued batch also leaves no run accepted and no agent_end to hand off.
+										if (startRefusal !== undefined) {
+											handOffAfterRefusal(startRefusal);
+										} else if (!acceptedRun) {
 											if (options?.maintenanceContinuation) options.onSkip?.("queue_drained");
 											// The consumption hook filtered the whole queued batch, so no
 											// run started and no agent_end will fire. Hand off queued work
@@ -13115,6 +13190,8 @@ export class AgentSession {
 											this.#settleTrackedOwnRunPromotionFailures();
 											this.#restoreDeferredAgentEndAfterContinuationFailure(predecessorAgentEnd);
 										}
+										if (startRefusal !== undefined && error === startRefusal)
+											handOffAfterRefusal(startRefusal);
 										throw error;
 									}
 								} catch (error) {
@@ -13226,6 +13303,47 @@ export class AgentSession {
 
 	#continueAgentFromTail(options: AgentPromptOptions): Promise<void> {
 		return this.agent.continue(options, this.#isCleanupWarning);
+	}
+
+	/**
+	 * End the logical run a scheduled continuation was to resume once admission refused its model,
+	 * with the refusal as the run's failure. Only the idle run still open under `resourceRunId` is
+	 * ended (a maintenance checkpoint or a managed successor keeps it open). A continuation that
+	 * starts its own run has none open, and a held predecessor terminal is restored on failure.
+	 */
+	#terminalizeRefusedContinuation(resourceRunId: string | undefined, error: ModelUnavailableError): void {
+		const logicalRunId = this.agent.currentManagedLogicalRunId;
+		const model = this.model;
+		if (
+			logicalRunId === undefined ||
+			!model ||
+			this.agent.state.isStreaming ||
+			resourceRunId !== String(logicalRunId)
+		)
+			return;
+		const refusal: AssistantMessage = {
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage: error.message,
+			errorCode: error.code,
+			timestamp: Date.now(),
+		};
+		// The SDK host reports this terminal as the local refusal only by this identity: a provider
+		// or custom stream reporting the same `errorCode` stays a provider failure.
+		markLocalModelRefusal(refusal);
+		this.agent.requestRunTerminal(logicalRunId, { stopReason: "error", messages: [refusal] });
 	}
 
 	#stripOverflowFailedTurnForRetry(): void {
@@ -13479,6 +13597,10 @@ export class AgentSession {
 						this.#logCompactionContinuationSkipped("auto_continue_prompt", "aborted_signal");
 						return;
 					}
+					// Refused before its run started, so the logical run it was to continue (a managed
+					// overflow leaves it open) ends with the refusal, unless a newer prompt superseded it.
+					if (error instanceof ModelUnavailableError && this.#promptGeneration === scheduledGeneration)
+						this.#terminalizeRefusedContinuation(resourceRunId, error);
 					this.#logCompactionContinuationError("auto_continue_prompt", error);
 				} finally {
 					this.#releaseDeferredAgentEndContinuation(predecessorAgentEndHold);
@@ -18035,9 +18157,12 @@ export class AgentSession {
 	async #prepareVideoAttachments(
 		refs: VideoReferenceContent[],
 		signal?: AbortSignal,
+		previous?: VideoReferenceContent[],
 	): Promise<VideoReferenceContent[] | undefined> {
 		if (!this.#canAttachVideo()) return undefined;
 		if (!modelSupportsCodexVideoFrames(this.model)) return refs;
+		// Only the Codex decoder produces a distinct array. Reuse its prepared frames.
+		if (previous && previous !== refs) return previous;
 		const fence = {
 			generation: this.#promptGeneration,
 			sessionId: this.sessionId,
@@ -18054,6 +18179,13 @@ export class AgentSession {
 		}
 		this.#assertPromptAdmissionFence(fence);
 		return this.#canAttachVideo() && modelSupportsCodexVideoFrames(this.model) ? prepared : undefined;
+	}
+
+	#videoToolChangesFor(model: Model | undefined): boolean {
+		return (
+			this.getActiveToolNames().includes("video_read") !==
+			(!this.#videoReadExplicitlyDisabled && this.#allowsVideoRead(model))
+		);
 	}
 
 	#toolNamesForModel(model: Model | undefined): string[] {
@@ -19950,6 +20082,11 @@ export class AgentSession {
 		let hindsightRecall: string | undefined;
 		let continuationSdkRunToken: string | undefined;
 		try {
+			await this.#awaitPromptPreflight(
+				generation,
+				preflightSignal,
+				this.#revalidateActiveModelBinding(preflightSignal),
+			);
 			// The share is already in history. Only check current size: replaying the
 			// previous assistant's maintenance can independently schedule a retry.
 			if (audit)
@@ -22343,9 +22480,6 @@ export class AgentSession {
 				}
 
 				const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
-				const attached = videoReferences
-					? await this.#prepareVideoAttachments(videoReferences, admissionSignal)
-					: undefined;
 				const message = options?.synthetic
 					? {
 							role: "developer" as const,
@@ -22355,7 +22489,6 @@ export class AgentSession {
 						}
 					: {
 							role: "user" as const,
-							...(attached ? { videoReferences: attached } : {}),
 							content: userContent,
 							attribution: promptAttribution,
 							timestamp: Date.now(),
@@ -22373,6 +22506,7 @@ export class AgentSession {
 				try {
 					await this.#promptWithMessage(message, expandedText, {
 						...options,
+						videoReferences,
 						audioAttachments,
 						originalInputText,
 						prependMessages: eagerTodoPrelude ? [eagerTodoPrelude.message] : undefined,
@@ -22726,6 +22860,7 @@ export class AgentSession {
 			| "originalInputText"
 			| "toolChoice"
 			| "images"
+			| "videoReferences"
 			| "skipCompactionCheck"
 			| "onPreflightAccepted"
 			| "onPreflightAcceptCommit"
@@ -22820,7 +22955,14 @@ export class AgentSession {
 				message.role === "custom" &&
 				message.customType === SKILL_PROMPT_MESSAGE_TYPE &&
 				message.attribution === "user";
-			if (message.role === "user" || userSkillPrompt) {
+			const userTurn = message.role === "user" || userSkillPrompt;
+			// Before fallback resolution, credentials and compaction: none may use a superseded endpoint.
+			await this.#awaitPromptPreflight(
+				generation,
+				preflightSignal,
+				this.#revalidateActiveModelBinding(preflightSignal, { fallbackResolves: userTurn }),
+			);
+			if (userTurn) {
 				if (userSkillPrompt) this.#userTurnFallbackResetMessages.add(message);
 				await this.#resetDefaultFallbackForNewTurn();
 				await this.#ensureDefaultFallbackResolution();
@@ -22842,6 +22984,14 @@ export class AgentSession {
 			// Validate model
 			if (!this.model) {
 				throw new NoModelSelectedError();
+			}
+
+			// Only the admitted endpoint and resolved fallback determine whether to
+			// use native video references, prepare frames, or omit disabled media.
+			if (message.role === "user" && options?.videoReferences?.length) {
+				const attached = await this.#prepareVideoAttachments(options.videoReferences, preflightSignal);
+				this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
+				if (attached) message.videoReferences = attached;
 			}
 
 			// Validate API key
@@ -23671,6 +23821,9 @@ export class AgentSession {
 		}
 	}
 
+	// A continuation may rebind the endpoint after queue admission. Keep the original
+	// references by message identity, never as a second serializable attachment.
+	readonly #queuedVideoSources = new WeakMap<AgentMessage, VideoReferenceContent[]>();
 	#videoSteerTail?: Promise<void>;
 
 	async #queueSteer(
@@ -23765,6 +23918,7 @@ export class AgentSession {
 			attribution: "user" as const,
 			timestamp: Date.now(),
 		};
+		if (options?.videoReferences) this.#queuedVideoSources.set(message, options.videoReferences);
 		if (options?.sdkRunToken !== undefined && options.sdkRunTokenForOwnRun)
 			this.#ownRunOnlySdkTokenMessages.add(message);
 		// Enqueue-time admission: the Agent only accepts a steer into a live,
@@ -24109,6 +24263,7 @@ export class AgentSession {
 			if (options?.videoReferences && message.role === "user") {
 				// Reserve FIFO order before yielding to ffmpeg. Never publish a half-prepared message.
 				const refs = await this.#prepareVideoAttachments(options.videoReferences, reservationSignal);
+				this.#queuedVideoSources.set(message, options.videoReferences);
 				if (refs) message.videoReferences = refs;
 			}
 			if (!options?.audioPrepared && options?.claimsGenuineUserIntent && message.role === "user") {
@@ -29674,6 +29829,295 @@ export class AgentSession {
 		return updated;
 	}
 
+	/**
+	 * How the current catalog stands toward `model`. Only rows this session's registry published
+	 * are checked: a handle it never published belongs to its caller and is left alone. A row that
+	 * merely lacks a credential counts as current, so the ordinary sign-in error reports it. Returns
+	 * the replacement row when a configuration change put a compatible row in `model`'s place;
+	 * `"unavailable"` when no listed row remains (removed, disabled), `"incompatible"` when a listed
+	 * row cannot take its place (changed API, retained credential pin).
+	 */
+	#catalogBinding(model: Model): Model | "current" | "unavailable" | "incompatible" {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) return "current";
+		const row = currentCapturedModelRow(registry, model, this.credentialSessionId);
+		if (!row)
+			return registry.isModelBlockedBySessionPin(model, this.credentialSessionId) ? "incompatible" : "unavailable";
+		if (row === model) return "current";
+		let verdict = this.#catalogBindingVerdicts.get(model);
+		if (verdict?.row !== row) {
+			verdict = { row, same: sameModelConfiguration(this.#modelRegistry, model, row) };
+			this.#catalogBindingVerdicts.set(model, verdict);
+		}
+		if (verdict.same) return "current";
+		return row.api === model.api ? row : "incompatible";
+	}
+
+	/**
+	 * Read after a row verdict for `model`, in the same synchronous block: the provider-setup commit
+	 * to wait for (and then decide again) when one is pending, or `undefined` when the verdict stands
+	 * on a settled catalog. Refuses when the latest commit reload failed, leaving the previous
+	 * configuration published, or a commit is pending that can no longer settle (registry disposed).
+	 */
+	#unsettledCatalog(model: Model): Promise<void> | undefined {
+		const registry = this.#modelRegistry;
+		const pending = registry.pendingSavedModelCommit();
+		if (pending) return pending;
+		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit())
+			throw new ModelUnavailableError(model);
+		return undefined;
+	}
+
+	/**
+	 * Admission for a request that keeps its own captured model (a `/btw` side turn, an ephemeral
+	 * turn): validated against the settled catalog and refused, never rebound, when superseded.
+	 * Synchronous unless a commit is pending, so a settled admission adds no await before credentials.
+	 */
+	#assertCapturedModelAdmissible(model: Model, signal: AbortSignal | undefined): Promise<void> | undefined {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) return undefined;
+		const decide = (): Promise<void> | undefined => {
+			const current = this.#catalogBinding(model) === "current";
+			const pending = this.#unsettledCatalog(model);
+			if (!pending && !current) throw new ModelUnavailableError(model);
+			return pending;
+		};
+		const pending = decide();
+		if (!pending) return undefined;
+		return (async () => {
+			for (let wait: Promise<void> | undefined = pending, attempt = 0; wait; attempt++) {
+				if (attempt === 3) throw new ModelUnavailableError(model);
+				await untilAborted(signal, wait);
+				wait = decide();
+			}
+		})();
+	}
+
+	/**
+	 * Synchronous dispatch-boundary guard for a captured model: refuses pending or failed
+	 * catalog commits and any row that is no longer the current catalog binding.
+	 */
+	#assertCapturedModelCurrent(model: Model): void {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) return;
+		if (
+			registry.hasPendingSavedModelCommit() ||
+			registry.hasFailedSavedModelCommit() ||
+			this.#catalogBinding(model) !== "current"
+		) {
+			throw new ModelUnavailableError(model);
+		}
+	}
+
+	/**
+	 * Synchronous provider-dispatch admission: validates the captured model and holds the catalog
+	 * commit lease until the provider attempt settles so a configuration save cannot race past
+	 * this final check before the transport request is dispatched.
+	 */
+	#beginProviderDispatch(model: Model): (() => void) | undefined {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) {
+			this.#assertCapturedModelCurrent(model);
+			return undefined;
+		}
+		const release = registry.reserveModelDispatch();
+		if (!release) throw new ModelUnavailableError(model);
+		try {
+			this.#assertCapturedModelCurrent(model);
+			return release;
+		} catch (error) {
+			release();
+			throw error;
+		}
+	}
+
+	#assertSummarySaveNotPending(): void {
+		if (this.#modelRegistry.hasPendingSavedModelCommit()) {
+			throw new Error("Provider configuration is being saved. Retry navigation after the active request finishes.");
+		}
+	}
+
+	/** Synchronous active-model admission at the root provider-dispatch boundary. */
+	#assertActiveModelCurrent(): void {
+		const model = this.model;
+		if (model) this.#assertCapturedModelCurrent(model);
+	}
+
+	/**
+	 * Before a request is admitted, rebind a catalog-owned active model whose row a provider
+	 * configuration change replaced to the current row for the exact same provider/id, or fail
+	 * closed. A stale `Model` would otherwise keep sending to a superseded endpoint. Only the live
+	 * binding changes: selection, chain, profile, thinking and transcript records stay as they are.
+	 */
+	async #revalidateActiveModelBinding(
+		signal: AbortSignal,
+		options: { fallbackResolves?: boolean; streamingSummary?: boolean } = {},
+	): Promise<void> {
+		const registry = this.#modelRegistry;
+		const throwIfCancelled = () => {
+			if (signal.aborted) throw promptPreflightCancelledError();
+		};
+		// A user turn resolves a multi-entry default chain right after admission over the rows
+		// `getAvailable` lists, so an active row that is no longer listed (removed, disabled,
+		// or excluded by the subscription) is left to that resolution. A retained row that failed
+		// admission (blocked pin, changed API, unproven endpoint, lost credential) is refused here.
+		const refuseUnavailable = (model: Model): undefined => {
+			if (options.fallbackResolves && this.#defaultFallbackChain().chain.entries.length > 1) return undefined;
+			throw new ModelUnavailableError(model);
+		};
+		// Up to three waits or retries; the verdict after the last is final, refused if it needs another.
+		for (let attempt = 0; ; attempt++) {
+			throwIfCancelled();
+			const current = this.model;
+			if (!current || registry.isCatalogModel?.(current) !== true) return;
+			const retry = () => {
+				if (attempt === 3) throw new ModelUnavailableError(current);
+			};
+			// Discovery and registry waits take no signal: race them, so abort and stop return promptly.
+			const cancellable = <T>(work: Promise<T>) => untilAborted(signal, work);
+			const commitGeneration = registry.savedModelCommitGeneration;
+			let candidate = this.#catalogBinding(current);
+			// A queued provider-setup commit publishes first, then the verdict is taken again.
+			if (options.streamingSummary) this.#assertSummarySaveNotPending();
+			const pending = this.#unsettledCatalog(current);
+			if (pending) {
+				retry();
+				try {
+					await cancellable(pending);
+				} catch (error) {
+					throwIfCancelled();
+					throw error;
+				}
+				continue;
+			}
+			if (candidate === "current") return;
+			if (candidate === "unavailable") return refuseUnavailable(current);
+			if (candidate === "incompatible") throw new ModelUnavailableError(current);
+			const scope = this.credentialSessionId;
+			let row: Model | undefined = candidate;
+			try {
+				// A discovered row may be a previous endpoint's cache entry, rebased onto the current one.
+				if (!(await cancellable(registry.hasCurrentModelEvidence(row, scope)))) {
+					throwIfCancelled();
+					// Refresh may wait for a restore and then enqueue behind a save blocked by
+					// this stream. Pre-teardown navigation can only use already verified rows.
+					if (options.streamingSummary) {
+						row = undefined;
+					} else {
+						await cancellable(registry.refreshProvider(current.provider, "online", scope));
+						throwIfCancelled();
+						candidate = this.#catalogBinding(current);
+						row = typeof candidate === "string" ? undefined : candidate;
+						if (row && !(await cancellable(registry.hasCurrentModelEvidence(row, scope)))) row = undefined;
+					}
+				}
+				throwIfCancelled();
+				if (row && !isAuthenticatedOrKeyless(await cancellable(registry.getApiKey(row, scope, { signal }))))
+					row = undefined;
+			} catch {
+				throwIfCancelled();
+				// Discovery or credential failure cannot prove this replaced row current: refuse it as an
+				// unproven endpoint or lost credential, not through the fallbackResolves path that lets a
+				// user-turn default chain reselect a listed row.
+				row = undefined;
+			}
+			throwIfCancelled();
+			// The same model ID may support video only on its official endpoint.
+			// Prepare the inventory before publishing either the model or its tools.
+			const promptGeneration = this.#baseSystemPromptGeneration;
+			const revision = this.#defaultModelSelectionMutationRevision;
+			const rebuild = !!row && this.#videoToolChangesFor(row);
+			const prepared = row && rebuild ? await cancellable(this.#prepareDefaultModelSelectionPrompt(row)) : undefined;
+			throwIfCancelled();
+			// The selection, the catalog or a commit moved during the awaits: decide on what is current now.
+			const currentBinding = this.#catalogBinding(current);
+			if (
+				typeof candidate === "string" ||
+				this.model !== current ||
+				(row && rebuild !== this.#videoToolChangesFor(row)) ||
+				promptGeneration !== this.#baseSystemPromptGeneration ||
+				revision !== this.#defaultModelSelectionMutationRevision ||
+				registry.savedModelCommitGeneration !== commitGeneration ||
+				registry.hasPendingSavedModelCommit() ||
+				typeof currentBinding === "string" ||
+				(currentBinding !== candidate && !sameModelConfiguration(this.#modelRegistry, currentBinding, candidate))
+			) {
+				retry();
+				continue;
+			}
+			if (!row) throw new ModelUnavailableError(current);
+			this.#setModelAuthoritatively(row, "temporary-operation");
+			this.#applyPreparedDefaultModelSelectionPrompt(prepared);
+			this.#thinkingLevel = resolveThinkingLevelForModel(row, this.#thinkingLevel);
+			this.agent.setThinkingLevel(toReasoningEffort(this.#thinkingLevel));
+			return;
+		}
+	}
+
+	/**
+	 * Resolve the handoff's active model and credentials, revalidating the captured model at the
+	 * provider-dispatch boundary after credentials resolve. A pending provider-setup commit is
+	 * awaited; a superseded row with a valid current replacement is rebound and its credentials
+	 * resolved again; otherwise the handoff refuses with {@link ModelUnavailableError}.
+	 */
+	async #resolveHandoffDispatch(signal: AbortSignal): Promise<{
+		model: Model;
+		apiKey: string;
+		credentialSnapshot?: Required<ProviderSendCredentialSnapshot>;
+		releaseModelDispatch: (() => void) | undefined;
+	}> {
+		const registry = this.#modelRegistry;
+		const revalidate = async (): Promise<void> => {
+			await this.#revalidateActiveModelBinding(signal).catch((error: unknown) => {
+				throw signal.aborted ? new Error("Handoff cancelled") : error;
+			});
+		};
+		for (let attempt = 0; ; attempt++) {
+			// A handoff is a new request on the active model: admitted like a prompt.
+			await revalidate();
+			const candidate = this.#getMaintenanceModel();
+			if (!candidate) {
+				throw new Error("No model selected for handoff");
+			}
+			const catalogOwned = registry.isCatalogModel?.(candidate) === true;
+			const savedModelCommitGeneration = registry.savedModelCommitGeneration;
+			const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(registry, candidate, () =>
+				registry.getApiKey(candidate, this.credentialSessionId),
+			);
+			if (signal.aborted) {
+				throw new Error("Handoff cancelled");
+			}
+			// A provider-setup commit can replace the captured row or queue another save while
+			// credentials resolve. Decide on what is current now so the superseded endpoint never
+			// receives the handoff request; a valid replacement is rebound and retried with its
+			// own credentials, while a pending or failed commit settles or refuses through the
+			// revalidation above.
+			await revalidate();
+			if (signal.aborted) {
+				throw new Error("Handoff cancelled");
+			}
+			const current = this.#getMaintenanceModel();
+			if (
+				current === candidate &&
+				this.model === candidate &&
+				(!catalogOwned ||
+					(registry.savedModelCommitGeneration === savedModelCommitGeneration &&
+						!registry.hasPendingSavedModelCommit() &&
+						!registry.hasFailedSavedModelCommit() &&
+						this.#catalogBinding(candidate) === "current"))
+			) {
+				if (!apiKey) {
+					throw new Error(`No API key for ${candidate.provider}`);
+				}
+				const releaseModelDispatch = this.#beginProviderDispatch(candidate);
+				return { model: candidate, apiKey, credentialSnapshot, releaseModelDispatch };
+			}
+			if (attempt === 3) {
+				throw new ModelUnavailableError(candidate);
+			}
+		}
+	}
+
 	#currentModelConfigurationChanged(registry: ModelRegistry): boolean {
 		const current = this.model;
 		const updated = this.#updatedCurrentModel(registry);
@@ -33684,6 +34128,22 @@ export class AgentSession {
 				const compactionStateSnapshot = await this.#compactionStateSnapshot({
 					trackWorkflowRecoveryProgress: true,
 				});
+				// The default summary is a new request on the active model: admit it like a prompt before
+				// the cut is prepared, since a rebind can change the context window that sizes the cut.
+				// A refused binding is held back while a `session_before_compact` hook may still supply a
+				// complete compaction, which sends nothing.
+				let admissionRefusal: ModelUnavailableError | undefined;
+				await this.#revalidateActiveModelBinding(compactionAbortController.signal).catch((error: unknown) => {
+					if (compactionAbortController.signal.aborted) throw new CompactionCancelledError();
+					if (
+						error instanceof ModelUnavailableError &&
+						this.#extensionRunner?.hasHandlers("session_before_compact")
+					) {
+						admissionRefusal = error;
+						return;
+					}
+					throw error;
+				});
 				if (!this.model) {
 					throw new Error("No model selected");
 				}
@@ -33752,6 +34212,10 @@ export class AgentSession {
 					details = compactionPrep.details;
 					preserveData = compactionPrep.preserveData;
 				} else {
+					if (admissionRefusal) {
+						if (compactionAbortController.signal.aborted) throw new CompactionCancelledError();
+						throw admissionRefusal;
+					}
 					// Generate compaction result. Only convert known abort-shaped
 					// rejections (AbortError raised while the abort signal is set,
 					// or an already-typed sentinel) into `CompactionCancelledError`
@@ -34010,49 +34474,44 @@ export class AgentSession {
 			if (handoffSignal.aborted) {
 				throw new Error("Handoff cancelled");
 			}
-
-			const model = this.#getMaintenanceModel();
-			if (!model) {
-				throw new Error("No model selected for handoff");
+			// A handoff is a new request on the active model: admitted like a prompt,
+			// and revalidated again after credentials resolve before the provider dispatch.
+			const { model, apiKey, credentialSnapshot, releaseModelDispatch } =
+				await this.#resolveHandoffDispatch(handoffSignal);
+			let handoffText: string;
+			try {
+				const onProviderDispatch = createProviderSendFreshness(
+					this.#modelRegistry,
+					model,
+					this.credentialSessionId,
+					credentialSnapshot,
+					handoffSignal,
+				);
+				handoffText = await generateHandoff(
+					this.#withoutEphemeralCustomMessages(this.agent.state.messages),
+					model,
+					apiKey,
+					{
+						...this.#maintenanceProviderTransport(),
+						...(onProviderDispatch ? { onProviderDispatch } : {}),
+						authCredentialType: this.#modelRegistry.getSessionCredentialType(
+							model.provider,
+							this.credentialSessionId,
+						),
+						systemPrompt: this.#baseSystemPrompt,
+						tools: this.agent.state.tools,
+						customInstructions,
+						promptExtension: this.settings.get("compaction.handoffPromptExtension") || undefined,
+						convertToLlm: messages => this.#summaryConvertToLlm(messages),
+						initiatorOverride: "agent",
+						metadata: this.agent.metadataForProvider(model.provider),
+						telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
+					},
+					handoffSignal,
+				);
+			} finally {
+				releaseModelDispatch?.();
 			}
-			const { value: apiKey, credentialSnapshot: handoffCredentialSnapshot } = await resolveProviderSendCredential(
-				this.#modelRegistry,
-				model,
-				() => this.#modelRegistry.getApiKey(model, this.credentialSessionId),
-			);
-			if (!apiKey) {
-				throw new Error(`No API key for ${model.provider}`);
-			}
-
-			const handoffFreshness = createProviderSendFreshness(
-				this.#modelRegistry,
-				model,
-				this.credentialSessionId,
-				handoffCredentialSnapshot,
-				handoffSignal,
-			);
-			const handoffText = await generateHandoff(
-				this.#withoutEphemeralCustomMessages(this.agent.state.messages),
-				model,
-				apiKey,
-				{
-					...this.#maintenanceProviderTransport(),
-					...(handoffFreshness ? { onProviderDispatch: handoffFreshness } : {}),
-					authCredentialType: this.#modelRegistry.getSessionCredentialType(
-						model.provider,
-						this.credentialSessionId,
-					),
-					systemPrompt: this.#baseSystemPrompt,
-					tools: this.agent.state.tools,
-					customInstructions,
-					promptExtension: this.settings.get("compaction.handoffPromptExtension") || undefined,
-					convertToLlm: messages => this.#summaryConvertToLlm(messages),
-					initiatorOverride: "agent",
-					metadata: this.agent.metadataForProvider(model.provider),
-					telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
-				},
-				handoffSignal,
-			);
 
 			if (handoffSignal.aborted) {
 				throw new Error("Handoff cancelled");
@@ -35408,10 +35867,7 @@ export class AgentSession {
 		this.#reasoningControlContextGeneration++;
 		this.agent.setModel(model);
 		// Publish the model-scoped tool synchronously, including temporary overrides and rollbacks.
-		if (
-			this.getActiveToolNames().includes("video_read") !==
-			(!this.#videoReadExplicitlyDisabled && this.#allowsVideoRead(model))
-		) {
+		if (this.#videoToolChangesFor(model)) {
 			const tools = this.#toolNamesForModel(model)
 				.map(name => this.#toolRegistry.get(name))
 				.filter((tool): tool is AgentTool => !!tool);
@@ -36167,6 +36623,18 @@ export class AgentSession {
 		return /auth_unavailable|no auth available/i.test(error.message);
 	}
 
+	#emptyCompactionCatalogError(model: Model, refusal?: ModelUnavailableError): Error {
+		if (!refusal) return this.#buildCompactionAuthError(model);
+		// An empty authenticated inventory alone does not mean the selection was removed.
+		// This second lookup chooses an error only; it never authorizes a provider call.
+		const registry = this.#modelRegistry;
+		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) return refusal;
+		const row = registry.getCredentialDiagnosticRow(model, this.credentialSessionId);
+		return row && sameModelConfiguration(this.#modelRegistry, model, row)
+			? this.#buildCompactionAuthError(model)
+			: refusal;
+	}
+
 	#buildCompactionAuthError(candidate?: Model): Error {
 		if (this.#requiredMaintenanceModel) {
 			return new Error(`Compaction requires active model ${this.#requiredMaintenanceModel} and usable credentials.`);
@@ -36574,23 +37042,28 @@ export class AgentSession {
 			);
 			const onProviderDispatch = composeProviderDispatchCallbacks(options?.onProviderDispatch, freshness);
 			try {
-				const liveProviderContext =
-					options?.buildProviderContext ?? this.#compactionProviderContextForCandidate(candidate);
-				return await compact(preparation, candidate, apiKey, customInstructions, signal, {
-					...options,
-					...this.#maintenanceProviderTransport(),
-					...this.#nativeCompactionRequestOptions(candidate),
-					...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
-					isUserAuthored: options?.isUserAuthored ?? isUserAuthoredQueuedMessage,
-					metadata: this.agent.metadataForProvider(candidate.provider),
-					convertToLlm: messages => this.#summaryConvertToLlm(messages),
-					telemetry,
-					authCredentialType: this.#modelRegistry.getSessionCredentialType(
-						candidate.provider,
-						this.credentialSessionId,
-					),
-					...(onProviderDispatch ? { onProviderDispatch } : {}),
-				});
+				const releaseModelDispatch = this.#beginProviderDispatch(candidate);
+				try {
+					const liveProviderContext =
+						options?.buildProviderContext ?? this.#compactionProviderContextForCandidate(candidate);
+					return await compact(preparation, candidate, apiKey, customInstructions, signal, {
+						...options,
+						...this.#maintenanceProviderTransport(),
+						...(onProviderDispatch ? { onProviderDispatch } : {}),
+						...this.#nativeCompactionRequestOptions(candidate),
+						...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
+						isUserAuthored: options?.isUserAuthored ?? isUserAuthoredQueuedMessage,
+						metadata: this.agent.metadataForProvider(candidate.provider),
+						convertToLlm: messages => this.#summaryConvertToLlm(messages),
+						telemetry,
+						authCredentialType: this.#modelRegistry.getSessionCredentialType(
+							candidate.provider,
+							this.credentialSessionId,
+						),
+					});
+				} finally {
+					releaseModelDispatch?.();
+				}
 			} catch (error) {
 				if (isLocalDispatchRefusalError(error)) throw error;
 				if (error instanceof SummarizationRefusedError) {
@@ -36891,6 +37364,20 @@ export class AgentSession {
 				}
 			}
 
+			// Auto-compaction's built-in summary is a new request on the active model: admit it
+			// before candidate selection so a replaced endpoint row is rebound, or refuse the
+			// stale row. A refusal is held back while a `session_before_compact` hook may still
+			// supply a complete compaction, which sends nothing.
+			let admissionRefusal: ModelUnavailableError | undefined;
+			try {
+				await this.#revalidateActiveModelBinding(autoCompactionSignal);
+			} catch (error) {
+				if (autoCompactionSignal.aborted) return await emitAborted();
+				if (error instanceof ModelUnavailableError) admissionRefusal = error;
+				else throw error;
+			}
+			if (autoCompactionSignal.aborted) return await emitAborted();
+
 			if (!this.model) {
 				await compactionStateSnapshotPromise;
 				throw new Error("No model selected");
@@ -36899,9 +37386,13 @@ export class AgentSession {
 			const availableModels = this.#modelRegistry.getAvailable(this.credentialSessionId);
 			// A session_before_compact hook can supply the compaction without a model
 			// call, so missing model credentials are only fatal without one.
-			if (availableModels.length === 0 && !hookServesMaintenance) {
+			const summaryRefusal =
+				availableModels.length === 0
+					? this.#emptyCompactionCatalogError(this.model, admissionRefusal)
+					: admissionRefusal;
+			if (summaryRefusal && availableModels.length === 0 && !hookServesMaintenance) {
 				await compactionStateSnapshotPromise;
-				throw this.#buildCompactionAuthError(this.model);
+				throw summaryRefusal;
 			}
 
 			if (autoCompactionSignal.aborted) return await emitAborted();
@@ -37064,9 +37555,10 @@ export class AgentSession {
 				details = compactionPrep.details;
 				preserveData = compactionPrep.preserveData;
 			} else {
-				// The hook was registered but did not supply a compaction, so the model
-				// path is now required and cannot proceed without usable credentials.
-				if (availableModels.length === 0) throw this.#buildCompactionAuthError(this.model);
+				if (summaryRefusal) {
+					if (autoCompactionSignal.aborted) return await emitAborted();
+					throw summaryRefusal;
+				}
 				// Agent-level providers refuse maintenance calls by contract, so they
 				// can only add a guaranteed refusal to the failure list — never spend a
 				// call on one while a text-model candidate exists. The pre-flight
@@ -37167,33 +37659,37 @@ export class AgentSession {
 						try {
 							if (autoCompactionSignal.aborted) return await emitAborted();
 
-							const freshness = createProviderSendFreshness(
-								this.#modelRegistry,
-								candidate,
-								this.credentialSessionId,
-								credentialSnapshot,
-								autoCompactionSignal,
-							);
-							const onProviderDispatch = composeProviderDispatchCallbacks(freshness);
-							const liveProviderContext = this.#compactionProviderContextForCandidate(candidate);
-							compactResult = await compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
-								...this.#maintenanceProviderTransport(),
-								...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
-								isUserAuthored: isUserAuthoredQueuedMessage,
-								promptOverride: compactionPrep.hookPrompt,
-								extraContext: compactionPrep.hookContext,
-								remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
-								...this.#nativeCompactionRequestOptions(candidate),
-								metadata: this.agent.metadataForProvider(candidate.provider),
-								initiatorOverride: "agent",
-								convertToLlm: messages => this.#summaryConvertToLlm(messages),
-								telemetry,
-								authCredentialType: this.#modelRegistry.getSessionCredentialType(
-									candidate.provider,
+							const releaseModelDispatch = this.#beginProviderDispatch(candidate);
+							try {
+								const onProviderDispatch = createProviderSendFreshness(
+									this.#modelRegistry,
+									candidate,
 									this.credentialSessionId,
-								),
-								...(onProviderDispatch ? { onProviderDispatch } : {}),
-							});
+									credentialSnapshot,
+									autoCompactionSignal,
+								);
+								const liveProviderContext = this.#compactionProviderContextForCandidate(candidate);
+								compactResult = await compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
+									...this.#maintenanceProviderTransport(),
+									...(onProviderDispatch ? { onProviderDispatch } : {}),
+									...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
+									isUserAuthored: isUserAuthoredQueuedMessage,
+									promptOverride: compactionPrep.hookPrompt,
+									extraContext: compactionPrep.hookContext,
+									remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
+									...this.#nativeCompactionRequestOptions(candidate),
+									metadata: this.agent.metadataForProvider(candidate.provider),
+									initiatorOverride: "agent",
+									convertToLlm: messages => this.#summaryConvertToLlm(messages),
+									telemetry,
+									authCredentialType: this.#modelRegistry.getSessionCredentialType(
+										candidate.provider,
+										this.credentialSessionId,
+									),
+								});
+							} finally {
+								releaseModelDispatch?.();
+							}
 							break;
 						} catch (error) {
 							if (autoCompactionSignal.aborted) {
@@ -37674,53 +38170,47 @@ export class AgentSession {
 		);
 	}
 
-	/**
-	 * Resolve an available, untried same-kind stored row for a managed fallback
-	 * request. With `rowId`, only that exact row is considered. Returns undefined
-	 * when no such row resolves to an authenticated key bound to this session.
-	 */
+	/** Prefer the selected row, considering untried peers only if it is unavailable. */
 	async #resolveManagedFallbackCredentialRow(
 		model: Model,
 		credentialKind: string,
-		rowId?: number,
-	): Promise<ResolvedApiKey | string | undefined> {
+		rowId: number,
+	): Promise<ResolvedApiKey | undefined> {
 		const authStorage = this.#modelRegistry.authStorage;
 		const storageProvider = resolveOAuthStorageProvider(model.provider);
 		const triedRows = this.#managedFallbackTriedRows(model, credentialKind);
 		const inventory = authStorage.listCredentialInventory(storageProvider);
-		for (const credential of inventory) {
+		const selected = inventory.find(row => row.id === rowId);
+		for (const credential of [selected, ...inventory.filter(row => row.id !== rowId)]) {
 			if (
-				(rowId !== undefined && credential.id !== rowId) ||
+				!credential ||
 				credential.provider !== storageProvider ||
 				credential.credentialKind !== credentialKind ||
-				(rowId === undefined && triedRows.has(credential.id)) ||
+				triedRows.has(credential.id) ||
 				credential.disabled
 			)
 				continue;
-			let apiKey: string | undefined;
-			let credentialRowId: number | undefined;
-			try {
-				({ apiKey, credentialRowId } = await this.#modelRegistry.getApiKeyWithCredentialRowId(
-					model,
-					this.credentialSessionId,
-					{ credentialSelector: { kind: "id", value: String(credential.id) } },
-				));
-			} catch (error) {
-				const currentCredential = inventory.find(row => row.id === credential.id);
-				if (!currentCredential?.disabled) throw error;
+			// A generation retry must repeat this selector, not consume another override or pick a peer.
+			let lookups = 0;
+			const { value, credentialSnapshot } = await resolveProviderSendCredential(this.#modelRegistry, model, () => {
+				lookups++;
+				return this.#modelRegistry.getApiKeyWithCredentialRowId(model, this.credentialSessionId, {
+					credentialSelector: { kind: "id", value: String(credential.id) },
+				});
+			});
+			const { apiKey, credentialRowId } = value;
+			if (!isAuthenticated(apiKey)) {
+				if (lookups > 1) return undefined;
 				continue;
 			}
-			const currentCredential = inventory.find(row => row.id === credential.id);
+			// Config overrides can leave the sticky pointer unchanged without using its row.
 			if (
-				isAuthenticated(apiKey) &&
-				authStorage.getSessionCredentialRowId(model.provider, this.credentialSessionId) === credential.id &&
-				authStorage.getSessionCredentialType(model.provider, this.credentialSessionId) === credentialKind &&
-				currentCredential &&
-				!currentCredential.disabled
+				credentialRowId !== credential.id ||
+				authStorage.getSessionCredentialRowId(model.provider, this.credentialSessionId) !== credential.id ||
+				authStorage.getSessionCredentialType(model.provider, this.credentialSessionId) !== credentialKind
 			)
-				// Attribute only when the row itself supplied the key; a runtime or
-				// config override returns early without moving the sticky pointer.
-				return credentialRowId === credential.id ? { apiKey, credentialId: credential.id } : apiKey;
+				return undefined;
+			return { apiKey, credentialId: credentialRowId, credentialGeneration: credentialSnapshot?.generation };
 		}
 		return undefined;
 	}
@@ -37903,6 +38393,8 @@ export class AgentSession {
 		// A 2xx body in the wrong protocol replays identically; its embedded body text
 		// (e.g. "HTTP 503") must not be reparsed as a transient failure.
 		if (message.errorCode === PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE) return "terminal";
+		// Providers can report the same code; only a local admission refusal rules out fallback.
+		if (isLocalModelRefusal(message)) return "terminal";
 		if (message.errorKind === "local_snapshot_failure") return "local_snapshot";
 		if (message.errorKind === "local_buffer_overflow") return "local_buffer_overflow";
 		if (this.#isTypedFirstEventTimeout(message)) return "first_event_timeout";
@@ -38032,21 +38524,31 @@ export class AgentSession {
 	#managedFallbackPromptOptions(): {
 		fallbackManaged?: boolean;
 		contextOverflowManaged?: boolean;
+		beforeProviderRequest?: (model: Model) => (() => void) | undefined;
 		nextFallbackAttempt?: (model: Model) => FallbackAttemptToken;
+		onManagedAttemptRefused?: () => void;
 		onManagedAttemptAccepted?: () => void;
 		onManagedAttemptOutcome?: (
 			outcome: ManagedAttemptOutcome,
 		) => ManagedAttemptDecision | Promise<ManagedAttemptDecision>;
 	} {
 		const controller = this.#defaultFallbackChain();
-		if (controller.chain.entries.length < 2) return { contextOverflowManaged: true };
+		const beforeProviderRequest = (model: Model) => this.#beginProviderDispatch(model);
+		if (controller.chain.entries.length < 2) return { contextOverflowManaged: true, beforeProviderRequest };
 		return {
 			fallbackManaged: true,
 			contextOverflowManaged: true,
+			beforeProviderRequest,
 			nextFallbackAttempt: model => {
 				controller.onAttemptStarted();
 				this.#managedFallbackProviderAttemptCount++;
 				return beginAttempt(formatModelString(model), String(++this.#fallbackInvocationId));
+			},
+			onManagedAttemptRefused: () => {
+				controller.discardStartedAttempt();
+				if (controller === this.#defaultFallbackController && this.#managedFallbackProviderAttemptCount > 0) {
+					this.#managedFallbackProviderAttemptCount--;
+				}
 			},
 			onManagedAttemptAccepted: () => {
 				const acceptedSelector = controller.currentSelector();
@@ -40211,6 +40713,7 @@ export class AgentSession {
 						if (seam?.signal?.aborted) throw promptPreflightCancelledError();
 					}
 					seam?.onAttemptPreflight?.();
+					this.#assertActiveModelCurrent();
 					await this.agent.prompt(messages, options);
 					this.#releaseDeferredAgentEndLease(predecessorAgentEnd);
 					return;
@@ -41363,9 +41866,14 @@ export class AgentSession {
 		try {
 			const model = args.maintenanceCall ? this.#getMaintenanceModel() : this.model;
 			if (!model) throw new Error("No active model on session");
+			const admission = this.#assertCapturedModelAdmissible(model, args.signal);
+			if (admission) await admission;
 			const { value: initialApiKey } = await resolveProviderSendCredential(this.#modelRegistry, model, () =>
 				this.#modelRegistry.getApiKey(model, this.credentialSessionId),
 			);
+			args.signal?.throwIfAborted();
+			const postCredentialAdmission = this.#assertCapturedModelAdmissible(model, args.signal);
+			if (postCredentialAdmission) await postCredentialAdmission;
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
 			if (!initialApiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
@@ -41398,52 +41906,40 @@ export class AgentSession {
 			// Registry rebinding and freshness checks apply only to models this registry published.
 			// Caller-owned models are authoritative as supplied and may have no catalog row (or may
 			// share a provider/id with one while keeping custom endpoint and model settings).
-			const isRegistryModel = (selected: Model): boolean => this.#modelRegistry.isCatalogModel?.(selected) === true;
-			const resolveCurrentModel = (selected: Model): Model => {
-				if (!isRegistryModel(selected)) return selected;
-				if (typeof this.#modelRegistry.find !== "function") return selected;
-				const current = this.#modelRegistry.find(selected.provider, selected.id, this.credentialSessionId);
-				if (!current) {
-					throw new Error(
-						`Model ${selected.provider}/${selected.id} is no longer available after provider configuration changed; retry this background request.`,
-					);
-				}
-				return current;
-			};
-			// Message preparation yields to extension and context transforms. Acquire the dispatch
-			// lease first, then bind the selected model and its credential to one catalog
-			// generation before dispatch so a reloaded endpoint never receives the new provider key.
-			const effectiveModel = resolveCurrentModel(model);
-			const ownsEffectiveModel = isRegistryModel(effectiveModel);
-			const generationBeforeCredential = ownsEffectiveModel
-				? this.#modelRegistry.getCatalogGeneration?.()
-				: undefined;
+			const registry = this.#modelRegistry;
+			const owned = registry.isCatalogModel?.(model) === true;
+			const scope = this.credentialSessionId;
+			// Always resolve against the original selection, never a fuzzy match or a replacement alias.
+			const resolveCaptured = () => (owned ? currentCapturedModelRow(registry, model, scope) : model);
+			const effectiveModel = resolveCaptured();
+			if (!effectiveModel || effectiveModel.api !== model.api || (owned && !registry.isCatalogModel(effectiveModel)))
+				throw new ModelUnavailableError(model);
+			const generationBeforeCredential = owned ? registry.getCatalogGeneration() : undefined;
+			if (!sameModelConfiguration(registry, model, effectiveModel)) {
+				// A discovered row can be an old cache entry rebased onto the new endpoint. Do not
+				// queue discovery under a dispatch lease: a pending save may be waiting for us.
+				const verified = await registry.hasCurrentModelEvidence(effectiveModel, scope);
+				args.signal?.throwIfAborted();
+				this.#assertSessionAdmissionOpen();
+				if (!verified || registry.getCatalogGeneration() !== generationBeforeCredential)
+					throw new ModelUnavailableError(model);
+			}
 			const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
-				this.#modelRegistry,
+				registry,
 				effectiveModel,
-				() => this.#modelRegistry.getApiKey(effectiveModel, this.credentialSessionId),
+				() => registry.getApiKey(effectiveModel, scope),
 			);
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
 			if (!apiKey) throw new Error(`No API key for ${effectiveModel.provider}/${effectiveModel.id}`);
-			const generationAfterCredential = ownsEffectiveModel
-				? this.#modelRegistry.getCatalogGeneration?.()
-				: undefined;
-			const currentModel = resolveCurrentModel(effectiveModel);
-			// Compare headers with the resolved credential normalized into both sides: a resolver alias
-			// re-resolves to a fresh clone whose headers object is not the one getApiKey() bound.
-			const currentHeaders =
-				typeof this.#modelRegistry.getRequestHeaders === "function"
-					? this.#modelRegistry.getRequestHeaders(currentModel, apiKey)
-					: currentModel.headers;
+			const currentModel = resolveCaptured();
 			if (
-				ownsEffectiveModel &&
-				((generationBeforeCredential !== undefined && generationAfterCredential !== generationBeforeCredential) ||
-					(currentModel !== effectiveModel &&
-						(currentModel.provider !== effectiveModel.provider ||
-							currentModel.api !== effectiveModel.api ||
-							currentModel.baseUrl !== effectiveModel.baseUrl ||
-							!util.isDeepStrictEqual(effectiveModel.headers, currentHeaders))))
+				!currentModel ||
+				this.credentialSessionId !== scope ||
+				!sameModelConfiguration(registry, effectiveModel, currentModel) ||
+				(owned &&
+					!util.isDeepStrictEqual(effectiveModel.headers, registry.getRequestHeaders(currentModel, apiKey))) ||
+				(owned && registry.getCatalogGeneration() !== generationBeforeCredential)
 			) {
 				throw new Error(
 					"Provider configuration changed while preparing this background request; retry the request.",
@@ -41505,12 +42001,8 @@ export class AgentSession {
 					assistantMessage = event.message;
 					break;
 				} else if (event.type === "error") {
-					if (
-						isLocalModelRefusal(event.error) &&
-						event.error.errorKind === "local_dispatch_refusal" &&
-						event.error.errorCode === "model_unavailable"
-					) {
-						throw localDispatchRefusalErrorFromMessage(event.error);
+					if (isLocalDispatchRefusalMessage(event.error)) {
+						throw sessionDispatchError(event.error);
 					}
 					throw new Error(event.error.errorMessage || "Ephemeral turn failed");
 				}
@@ -41627,12 +42119,18 @@ export class AgentSession {
 		if (utf8ByteLength(args.turn.question) > BTW_MAX_QUESTION_UTF8_BYTES) {
 			throw new RangeError(`/btw questions are limited to ${BTW_MAX_QUESTION_UTF8_BYTES} UTF-8 bytes.`);
 		}
+		// A scope keeps the model it opened with: a superseded row is refused, never moved; reopen it.
+		const admission = this.#assertCapturedModelAdmissible(model, args.signal);
+		if (admission) await admission;
 		// Retain the real lookup, not an abort race that loses its settlement owner.
 		const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
 			this.#modelRegistry,
 			model,
 			() => this.#modelRegistry.getApiKey(model, credentialSessionId),
 		);
+		args.signal?.throwIfAborted();
+		const postCredentialAdmission = this.#assertCapturedModelAdmissible(model, args.signal);
+		if (postCredentialAdmission) await postCredentialAdmission;
 		args.signal?.throwIfAborted();
 		if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
 		if (scope.systemPrompt.length === 0) {
@@ -41643,6 +42141,9 @@ export class AgentSession {
 		// another storage snapshot. Retain this preflight in the existing turn owner.
 		if (args.onProviderCredential) await args.onProviderCredential(apiKey);
 		// Binding can fail, abort, or reenter retirement. None admits a late provider.
+		args.signal?.throwIfAborted();
+		const postCredentialBindingAdmission = this.#assertCapturedModelAdmissible(model, args.signal);
+		if (postCredentialBindingAdmission) await postCredentialBindingAdmission;
 		args.signal?.throwIfAborted();
 		if (scope.systemPrompt.length === 0) {
 			this.#btwPrefixScopes.delete(scope);
@@ -41658,7 +42159,11 @@ export class AgentSession {
 		// Side-owned provider state: never the main session's map, closed and cleared when the turn settles.
 		const providerSessionState = new Map<string, ProviderSessionState>();
 		// Every provider attempt (prefix and projected) keeps its real next() owner for the settlement join.
-		const attempts: { iterator: AsyncIterator<AssistantMessageEvent>; consumption: Promise<BtwAttemptEnd> }[] = [];
+		const attempts: {
+			iterator: AsyncIterator<AssistantMessageEvent>;
+			consumption: Promise<BtwAttemptEnd>;
+			releaseProviderDispatch?: () => void;
+		}[] = [];
 		const contexts: Context[] = [];
 		let replyText = "";
 		let completed = false;
@@ -41707,38 +42212,39 @@ export class AgentSession {
 					if (!replyText) appendText(btwFinalText(event.message));
 					return { kind: "done" };
 				} else if (event.type === "error") {
-					const localRefusal =
-						isLocalModelRefusal(event.error) &&
-						event.error.errorKind === "local_dispatch_refusal" &&
-						event.error.errorCode === "model_unavailable";
-					return {
-						kind: "failed",
-						message: event.error.errorMessage || "Ephemeral turn failed",
-						...(localRefusal ? { localRefusal: true, errorCode: event.error.errorCode } : {}),
-					};
+					return { kind: "failed", error: event.error };
 				}
 			}
 			return { kind: "incomplete" };
 		};
 		const runAttempt = (context: Context, options: SimpleStreamOptions): Promise<BtwAttemptEnd> => {
 			requestSignal.throwIfAborted();
-			const freshness = createProviderSendFreshness(
-				this.#modelRegistry,
-				scope.model,
-				this.credentialSessionId,
-				credentialSnapshot,
-				requestSignal,
-			);
-			const onProviderDispatch = composeProviderDispatchCallbacks(options.onProviderDispatch, freshness);
-			const scoped = withAcpWorkspace(
-				scope.model,
-				{ ...options, ...(onProviderDispatch ? { onProviderDispatch } : {}) },
-				this.sessionManager,
-			);
-			const iterator = streamSimple(scope.model, context, scoped)[Symbol.asyncIterator]();
-			const consumption = consume(iterator);
-			attempts.push({ iterator, consumption });
-			return awaitEphemeralAbort(consumption, requestSignal);
+			// Hold the registry dispatch lease from admission through adapter setup and the actual
+			// request attempt. The optional onProviderDispatch callback is not invoked by every
+			// supported adapter, so it cannot be the only boundary guarding a superseded endpoint.
+			const releaseProviderDispatch = this.#beginProviderDispatch(model);
+			try {
+				const freshness = createProviderSendFreshness(
+					this.#modelRegistry,
+					model,
+					credentialSessionId,
+					credentialSnapshot,
+					requestSignal,
+				);
+				const onProviderDispatch = composeProviderDispatchCallbacks(options.onProviderDispatch, freshness);
+				const scoped = withAcpWorkspace(
+					scope.model,
+					onProviderDispatch ? { ...options, onProviderDispatch } : options,
+					this.sessionManager,
+				);
+				const iterator = streamSimple(scope.model, context, scoped)[Symbol.asyncIterator]();
+				const consumption = consume(iterator);
+				attempts.push({ iterator, consumption, releaseProviderDispatch });
+				return awaitEphemeralAbort(consumption, requestSignal);
+			} catch (error) {
+				releaseProviderDispatch?.();
+				throw error;
+			}
 		};
 		const runProjected = async (): Promise<void> => {
 			requestSignal.throwIfAborted();
@@ -41769,17 +42275,13 @@ export class AgentSession {
 				streamMaxRetries: 0,
 				streamFirstEventTimeoutMs: 0,
 				attemptScope: sideAttempt.scope,
+				onProviderDispatch: () => this.#assertCapturedModelCurrent(model),
 			};
 			const end = await runAttempt(context, options);
 			requestSignal.throwIfAborted();
 			if (end.kind === "failed") {
-				if (end.localRefusal) {
-					throw localDispatchRefusalErrorFromMessage({
-						errorMessage: end.message,
-						errorCode: end.errorCode,
-					});
-				}
-				throw new Error(end.message);
+				if (isLocalDispatchRefusalMessage(end.error)) throw sessionDispatchError(end.error);
+				throw new Error(end.error.errorMessage || "Ephemeral turn failed");
 			}
 			if (end.kind !== "done") throw new Error("Ephemeral turn ended without a final message");
 		};
@@ -41825,6 +42327,7 @@ export class AgentSession {
 				attemptScope: sideAttempt.scope,
 				providerSessionState,
 				onProviderDispatch: dispatch => {
+					this.#assertCapturedModelCurrent(model);
 					candidate.validateDispatch(dispatch);
 					logger.debug("BTW prefix dispatch accepted");
 				},
@@ -41839,14 +42342,11 @@ export class AgentSession {
 				return false;
 			}
 			requestSignal.throwIfAborted();
-			if (end.kind === "failed" && end.localRefusal) {
-				throw localDispatchRefusalErrorFromMessage({
-					errorMessage: end.message,
-					errorCode: end.errorCode,
-				});
+			if (end.kind === "failed" && isLocalModelRefusal(end.error)) {
+				throw sessionDispatchError(end.error);
 			}
 			if (replyText.trim()) {
-				if (end.kind === "failed") throw new Error(end.message);
+				if (end.kind === "failed") throw new Error(end.error.errorMessage || "Ephemeral turn failed");
 				if (end.kind === "incomplete") throw new Error("Ephemeral turn ended without a final message");
 				return true;
 			}
@@ -41883,25 +42383,30 @@ export class AgentSession {
 			if (scope.systemPrompt.length === 0) this.#btwPrefixScopes.delete(scope);
 			// Retain next() and return() separately from their bounded public join. Attempt authority and the
 			// side provider state are retired only when every attempt's real iterator work settles.
-			const consumptions = attempts.map(attempt => attempt.consumption);
-			const returns = attempts.map(attempt => Promise.resolve().then(() => attempt.iterator.return?.()));
-			const cleanup = Promise.all([Promise.allSettled(consumptions), Promise.allSettled(returns)]).then(
-				([, results]) => {
-					try {
-						const failures = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
-						if (failures.length > 0) {
-							throw new BtwTurnCleanupError(
-								"The /btw provider iterator could not be closed; effects are unknown.",
-								{ cause: failures.length === 1 ? failures[0] : new AggregateError(failures) },
-							);
-						}
-					} finally {
-						this.#closeProviderSessionMap(providerSessionState, "/btw");
-						sideAttempt.dispose();
-						this.#attemptRecordStore.retire(sideAttempt.scope);
+			const attemptSettlements = attempts.map(attempt => {
+				const returned = Promise.resolve().then(() => attempt.iterator.return?.());
+				return Promise.allSettled([attempt.consumption, returned]).finally(() => {
+					attempt.releaseProviderDispatch?.();
+				});
+			});
+			const cleanup = Promise.all(attemptSettlements).then(settledAttempts => {
+				try {
+					const failures = settledAttempts.flatMap(settled => {
+						const returned = settled[1];
+						return returned.status === "rejected" ? [returned.reason] : [];
+					});
+					if (failures.length > 0) {
+						throw new BtwTurnCleanupError(
+							"The /btw provider iterator could not be closed; effects are unknown.",
+							{ cause: failures.length === 1 ? failures[0] : new AggregateError(failures) },
+						);
 					}
-				},
-			);
+				} finally {
+					this.#closeProviderSessionMap(providerSessionState, "/btw");
+					sideAttempt.dispose();
+					this.#attemptRecordStore.retire(sideAttempt.scope);
+				}
+			});
 			this.#retainBtwTurn(cleanup, true);
 			await awaitBtwSettlement(cleanup);
 		}
@@ -43853,6 +44358,30 @@ export class AgentSession {
 				}
 			}
 
+			const needsBuiltInSummary = options.summarize && entriesToSummarize.length > 0 && !hookSummary;
+			const summarySignal = this.#branchSummaryAbortController.signal;
+			const revalidateSummaryBinding = async (streamingSummary = false): Promise<boolean> => {
+				try {
+					await this.#revalidateActiveModelBinding(summarySignal, { streamingSummary });
+					return false;
+				} catch (error) {
+					if (summarySignal.aborted) return true;
+					throw error;
+				}
+			};
+			if (needsBuiltInSummary) {
+				// A branch summary is a new request on the active model: admitted before any teardown,
+				// so a refusal leaves an in-flight prompt untouched. Its dispatch may itself block a save.
+				if (await revalidateSummaryBinding(this.isStreaming)) return { cancelled: true, aborted: true };
+				// A save can queue between the async verdict and this continuation. Do not
+				// abort a live request just to unblock a save that invalidates navigation.
+				if (summarySignal.aborted) return { cancelled: true, aborted: true };
+				if (this.isStreaming && this.model && this.#modelRegistry.isCatalogModel?.(this.model)) {
+					this.#assertSummarySaveNotPending();
+					this.#assertCapturedModelCurrent(this.model);
+				}
+			}
+
 			this.#settleTrackedQueuedInputsBeforeAgentDisconnect();
 			this.#disconnectFromAgent();
 			await this.#settleActivePromptForHistoryTransition();
@@ -43860,41 +44389,66 @@ export class AgentSession {
 			// Run default summarizer if needed
 			let summaryText: string | undefined;
 			let summaryDetails: unknown;
-			if (options.summarize && entriesToSummarize.length > 0 && !hookSummary) {
+			if (needsBuiltInSummary) {
+				// The provider configuration can change while the previous prompt settles: decide on
+				// the current row again before the summary request is sent.
+				if (await revalidateSummaryBinding()) return { cancelled: true, aborted: true };
 				const model = this.#getMaintenanceModel();
 				if (!model) throw new Error("No model available for summarization");
-				const { value: apiKey, credentialSnapshot: branchCredentialSnapshot } = await resolveProviderSendCredential(
-					this.#modelRegistry,
-					model,
-					() => this.#modelRegistry.getApiKey(model, this.credentialSessionId),
+				const registry = this.#modelRegistry;
+				const savedModelCommitGeneration = registry.savedModelCommitGeneration;
+				const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(registry, model, () =>
+					registry.getApiKey(model, this.credentialSessionId),
 				);
+				// A provider-setup commit can republish or queue the catalog while credentials resolve.
+				// Compare the captured row and saved state synchronously so the superseded endpoint
+				// never receives the summary request.
+				const catalogOwned = registry.isCatalogModel?.(model) === true;
+				if (
+					this.model !== model ||
+					this.#getMaintenanceModel() !== model ||
+					(catalogOwned &&
+						(registry.savedModelCommitGeneration !== savedModelCommitGeneration ||
+							registry.hasPendingSavedModelCommit() ||
+							registry.hasFailedSavedModelCommit() ||
+							this.#catalogBinding(model) !== "current"))
+				) {
+					if (summarySignal.aborted) return { cancelled: true, aborted: true };
+					throw new ModelUnavailableError(model);
+				}
 				if (!apiKey) {
 					throw new Error(`No API key for ${model.provider}`);
 				}
 				const branchSummarySettings = this.settings.getGroup("branchSummary");
-				const branchFreshness = createProviderSendFreshness(
-					this.#modelRegistry,
+				const onProviderDispatch = createProviderSendFreshness(
+					registry,
 					model,
 					this.credentialSessionId,
-					branchCredentialSnapshot,
-					this.#branchSummaryAbortController.signal,
+					credentialSnapshot,
+					summarySignal,
 				);
-				const result = await generateBranchSummary(entriesToSummarize, {
-					...this.#maintenanceProviderTransport(),
-					...(branchFreshness ? { onProviderDispatch: branchFreshness } : {}),
-					authCredentialType: this.#modelRegistry.getSessionCredentialType(
-						model.provider,
-						this.credentialSessionId,
-					),
-					model,
-					apiKey,
-					signal: this.#branchSummaryAbortController.signal,
-					customInstructions: options.customInstructions,
-					reserveTokens: branchSummarySettings.reserveTokens,
-					metadata: this.agent.metadataForProvider(model.provider),
-					convertToLlm: messages => this.#summaryConvertToLlm(messages),
-					telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
-				});
+				const releaseModelDispatch = this.#beginProviderDispatch(model);
+				let result: BranchSummaryResult;
+				try {
+					result = await generateBranchSummary(entriesToSummarize, {
+						...this.#maintenanceProviderTransport(),
+						...(onProviderDispatch ? { onProviderDispatch } : {}),
+						authCredentialType: this.#modelRegistry.getSessionCredentialType(
+							model.provider,
+							this.credentialSessionId,
+						),
+						model,
+						apiKey,
+						signal: this.#branchSummaryAbortController.signal,
+						customInstructions: options.customInstructions,
+						reserveTokens: branchSummarySettings.reserveTokens,
+						metadata: this.agent.metadataForProvider(model.provider),
+						convertToLlm: messages => this.#summaryConvertToLlm(messages),
+						telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
+					});
+				} finally {
+					releaseModelDispatch?.();
+				}
 				this.#branchSummaryAbortController = undefined;
 				if (result.aborted) {
 					return { cancelled: true, aborted: true };
