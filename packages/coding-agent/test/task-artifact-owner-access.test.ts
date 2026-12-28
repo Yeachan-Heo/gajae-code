@@ -896,6 +896,92 @@ describe("task artifact owner read-only access", () => {
 		}
 	});
 
+	it("enrolls a legacy manifest volume GUID only under held owner lock authority", async () => {
+		const fixture = await makeOwnerFixture();
+		const volumeGuid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		const manifestPath = path.join(fixture.ownerPath, OWNER_MANIFEST);
+		const legacyManifest = await Bun.file(manifestPath).bytes();
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = fs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: volumeGuid,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		const rootStore = newSessionRootStore(fixture.context);
+		let ownerStore: ManagedSessionDescendantStore | undefined;
+		try {
+			ownerStore = openOwnerStoreWithLocator(fixture.context, rootStore, fixture.locator, fixture.sessionId).store;
+			ownerStore.close();
+			ownerStore = undefined;
+			expect(await Bun.file(manifestPath).bytes()).toEqual(legacyManifest);
+
+			let lockChecks = 0;
+			const opened = openOwnerStoreWithLocator(fixture.context, rootStore, fixture.locator, fixture.sessionId, {
+				assertLockOwned: () => {
+					lockChecks++;
+				},
+			});
+			ownerStore = opened.store;
+			expect(opened.locator.directoryDev).toBe(fixture.locator.directoryDev);
+			expect(lockChecks).toBeGreaterThanOrEqual(2);
+			const parsed: unknown = JSON.parse(await Bun.file(manifestPath).text());
+			expect(parsed).toEqual({
+				...fixture.locator,
+				sessionId: fixture.sessionId,
+				directoryVolumeGuid: volumeGuid,
+			});
+		} finally {
+			ownerStore?.close();
+			rootStore.close();
+			TaskArtifactOwnerAccessTestHooks.platform = undefined;
+			TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = undefined;
+		}
+	});
+
+	it("does not enroll a legacy manifest when owner and sessions root volume identities differ", async () => {
+		const fixture = await makeOwnerFixture();
+		const manifestPath = path.join(fixture.ownerPath, OWNER_MANIFEST);
+		const legacyManifest = await Bun.file(manifestPath).bytes();
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = fs.lstatSync(pathname, { bigint: true });
+			const volumeGuid =
+				path.resolve(pathname) === path.resolve(fixture.context.sessionsRoot)
+					? "\\\\?\\volume{22222222-2222-3333-4444-555555555555}"
+					: "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: volumeGuid,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		const rootStore = newSessionRootStore(fixture.context);
+		let ownerStore: ManagedSessionDescendantStore | undefined;
+		try {
+			let lockChecks = 0;
+			const opened = openOwnerStoreWithLocator(fixture.context, rootStore, fixture.locator, fixture.sessionId, {
+				assertLockOwned: () => {
+					lockChecks++;
+				},
+			});
+			ownerStore = opened.store;
+			expect(lockChecks).toBe(0);
+			expect(await Bun.file(manifestPath).bytes()).toEqual(legacyManifest);
+		} finally {
+			ownerStore?.close();
+			rootStore.close();
+			TaskArtifactOwnerAccessTestHooks.platform = undefined;
+			TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = undefined;
+		}
+	});
+
 	it("opens a complete owner only after validating its locator and manifest", async () => {
 		const fixture = await makeOwnerFixture();
 		const rootStore = newSessionRootStore(fixture.context);

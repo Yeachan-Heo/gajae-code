@@ -7,6 +7,7 @@ import {
 	captureOwnerVolumeGuid,
 	newSessionRootStore,
 	type OwnerManifest,
+	type OwnerStoreOpenOptions,
 	openOwnerStore,
 	openOwnerStoreWithLocator,
 	reconcileOwnerLocatorManifest,
@@ -131,6 +132,7 @@ export function restoreManagedTaskArtifactOwner(
 	context: TaskArtifactOwnerStorageContext,
 	sessionId: string,
 	locatorValue: unknown,
+	options?: OwnerStoreOpenOptions,
 ): ManagedTaskArtifactOwner {
 	const locator = parseTaskArtifactOwnerLocator(locatorValue);
 	if (!locator) throw new Error("task_artifact_owner_locator_missing");
@@ -138,7 +140,7 @@ export function restoreManagedTaskArtifactOwner(
 	const state: FailureState = { failed: false, value: undefined };
 	let result: ManagedTaskArtifactOwner | undefined;
 	try {
-		const opened = openOwnerStoreWithLocator(context, rootStore, locator, sessionId);
+		const opened = openOwnerStoreWithLocator(context, rootStore, locator, sessionId, options);
 		result = taskArtifactOwnerFromStore(opened.locator, opened.store);
 	} catch (error) {
 		recordFailure(state, error, "Restoring the task artifact owner failed.");
@@ -172,10 +174,11 @@ export async function ensureManagedTaskArtifactOwner(
 
 	let result: ManagedTaskArtifactOwner | undefined;
 	const state: FailureState = { failed: false, value: undefined };
+	const ownerLockOptions: OwnerStoreOpenOptions = { assertLockOwned: () => lock.assertOwned() };
 	try {
 		lock.assertOwned();
 		if (locator) {
-			result = restoreManagedTaskArtifactOwner(context, sessionId, locator);
+			result = restoreManagedTaskArtifactOwner(context, sessionId, locator, ownerLockOptions);
 		} else {
 			const rootStore = newSessionRootStore(context);
 			let ownerStore: ManagedSessionDescendantStore | undefined;
@@ -197,7 +200,7 @@ export async function ensureManagedTaskArtifactOwner(
 					const restoredLocator = restored.locator;
 					const manifest: OwnerManifest = restored.manifest;
 					if (manifest.sessionId !== sessionId) throw new Error("task_artifact_owner_session_mismatch");
-					const restoredStore = openOwnerStore(context, rootStore, restoredLocator, sessionId);
+					const restoredStore = openOwnerStore(context, rootStore, restoredLocator, sessionId, ownerLockOptions);
 					result = taskArtifactOwnerFromStore(restoredLocator, restoredStore);
 				} else {
 					let legacySource: { relativePath: string; snapshot: NativeDirectoryTreeSnapshot } | undefined;

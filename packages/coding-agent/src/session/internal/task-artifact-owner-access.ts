@@ -179,6 +179,11 @@ type ResolvedOwnerLocatorManifest = {
 	readonly manifest: OwnerManifest;
 };
 
+/** Restore options available only while the caller holds the owner lock. */
+export interface OwnerStoreOpenOptions {
+	readonly assertLockOwned?: () => void;
+}
+
 /**
  * Validate a persisted locator against the owner manifest and live owner directory.
  * On Windows, a different device serial is accepted only when the manifest's stable
@@ -254,19 +259,81 @@ export function assertOwnerIdentity(store: ManagedSessionDescendantStore, locato
 		throw new Error("task_artifact_owner_identity_mismatch");
 }
 
+/**
+ * Enroll a legacy manifest with the live Windows volume GUID only while the owner lock is held
+ * and only when the persisted owner identity still matches the live owner on the shared volume.
+ */
+function enrollLegacyOwnerVolumeGuid(
+	context: TaskArtifactOwnerStorageContext,
+	rootStore: ManagedSessionDescendantStore,
+	sessionId: string,
+	locator: TaskArtifactOwnerLocator,
+	manifest: OwnerManifest,
+	assertLockOwned: () => void,
+): OwnerManifest {
+	const platform = ownerPlatform();
+	if (platform !== "win32" || manifest.directoryVolumeGuid !== undefined) return manifest;
+	if (manifest.sessionId !== sessionId) throw new Error("task_artifact_owner_session_mismatch");
+	const ownerPath = path.join(context.sessionsRoot, ownerRelativePath(locator.ownerId));
+	const observed = observeOwnerVolumeIdentity(context, ownerPath);
+	if (!observed) return manifest;
+	if (
+		observed.dev.toString() !== locator.directoryDev ||
+		observed.ino.toString() !== locator.directoryIno ||
+		!persistedOwnerDeviceMatchesSerial(observed.dev.toString(), manifest.directoryDev, platform)
+	)
+		throw new Error("task_artifact_owner_identity_mismatch");
+	const manifestRelative = manifestRelativePath(locator.ownerId);
+	const snapshot = rootStore.readExpected(manifestRelative);
+	if (!snapshot) throw new Error("task_artifact_owner_manifest_missing");
+	const currentManifest = parseOwnerManifest(snapshot.bytes);
+	if (JSON.stringify(currentManifest) !== JSON.stringify(manifest))
+		throw new Error("task_artifact_owner_manifest_mismatch");
+	const upgradedManifest: OwnerManifest = {
+		schemaVersion: currentManifest.schemaVersion,
+		ownerId: currentManifest.ownerId,
+		directoryDev: currentManifest.directoryDev,
+		directoryIno: currentManifest.directoryIno,
+		sessionId: currentManifest.sessionId,
+		directoryVolumeGuid: observed.volumeGuid,
+	};
+	assertLockOwned();
+	rootStore.replaceExpectedIdentitySync(
+		manifestRelative,
+		Buffer.from(`${JSON.stringify(upgradedManifest)}\n`, "utf8"),
+		snapshot.identity,
+	);
+	assertLockOwned();
+	const verified = readOwnerManifestUnchecked(rootStore, locator.ownerId);
+	if (JSON.stringify(verified) !== JSON.stringify(upgradedManifest))
+		throw new Error("task_artifact_owner_manifest_mismatch");
+	return verified;
+}
+
 export function openOwnerStoreWithLocator(
 	context: TaskArtifactOwnerStorageContext,
 	rootStore: ManagedSessionDescendantStore,
 	locator: TaskArtifactOwnerLocator,
 	sessionId: string,
+	options?: OwnerStoreOpenOptions,
 ): { readonly store: ManagedSessionDescendantStore; readonly locator: TaskArtifactOwnerLocator } {
 	if (locator.ownerId !== ownerIdForSession(sessionId)) throw new Error("task_artifact_owner_session_mismatch");
 	assertOwnerDirectoryExists(context, locator.ownerId);
 	const ownerPath = path.join(context.sessionsRoot, ownerRelativePath(locator.ownerId));
 	const resolved = resolveOwnerLocatorManifest(context, rootStore, locator, ownerPath);
 	const reboundLocator = resolved.locator;
-	const manifest = resolved.manifest;
+	let manifest = resolved.manifest;
 	if (manifest.sessionId !== sessionId) throw new Error("task_artifact_owner_session_mismatch");
+	if (options?.assertLockOwned) {
+		manifest = enrollLegacyOwnerVolumeGuid(
+			context,
+			rootStore,
+			sessionId,
+			reboundLocator,
+			manifest,
+			options.assertLockOwned,
+		);
+	}
 	const identity = rootStore.captureDirectoryIdentity(ownerRelativePath(reboundLocator.ownerId));
 	if (identity.dev !== reboundLocator.directoryDev || identity.ino !== reboundLocator.directoryIno)
 		throw new Error("task_artifact_owner_identity_mismatch");
@@ -302,8 +369,9 @@ export function openOwnerStore(
 	rootStore: ManagedSessionDescendantStore,
 	locator: TaskArtifactOwnerLocator,
 	sessionId: string,
+	options?: OwnerStoreOpenOptions,
 ): ManagedSessionDescendantStore {
-	return openOwnerStoreWithLocator(context, rootStore, locator, sessionId).store;
+	return openOwnerStoreWithLocator(context, rootStore, locator, sessionId, options).store;
 }
 
 /** Reconcile an existing owner directory with its manifest across an accepted Windows serial change. */
