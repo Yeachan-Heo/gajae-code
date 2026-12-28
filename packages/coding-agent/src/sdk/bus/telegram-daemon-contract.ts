@@ -352,8 +352,10 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * human-authoritative goal force-drop seam with generation 255's staged
  * transcript verification, and reports model admission refusals separately from
  * provider failures.
+ * Generation 257 combines generation 256's Telegram lifecycle changes with the
+ * human-authoritative goal force-drop seam.
  */
-export const DAEMON_GENERATION = 256;
+export const DAEMON_GENERATION = 257;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
