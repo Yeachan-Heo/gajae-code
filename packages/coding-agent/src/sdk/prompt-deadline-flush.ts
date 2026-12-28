@@ -89,6 +89,8 @@ function wipCommitMessage(branch: string | undefined): string {
 /** Porcelain v1 XY codes for a path with unresolved merge stages. */
 const UNMERGED_STATUS_CODES = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
 
+const LOCAL_DEFINITIONS = new Set([".gjc/agents/", ".gjc/skills/"]);
+
 function autosaveExclusions(worktreeRoot: string, cwd: string, agentDir: string | undefined): string[] {
 	// The bus publishes endpoints and reconciliation receipts under the session cwd,
 	// separately from the broker's agent directory. Their atomic renames can race
@@ -100,7 +102,7 @@ function autosaveExclusions(worktreeRoot: string, cwd: string, agentDir: string 
 		path.join(state, ".sdk-reconciliation"),
 	];
 	if (agentDir) runtimeDirs.push(path.resolve(agentDir, "sdk"));
-	const paths = [".gjc/agents/", ".gjc/skills/"];
+	const paths = [...LOCAL_DEFINITIONS];
 	for (const dir of runtimeDirs) {
 		const relative = path.relative(worktreeRoot, dir);
 		if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
@@ -123,6 +125,9 @@ async function physicalExclusions(root: string, excluded: readonly string[]): Pr
 			let link = false;
 			try {
 				link = (await fsp.lstat(physical)).isSymbolicLink();
+				// Only SDK state follows links for exclusion. A linked definition
+				// tree (e.g. .agents/skills) is shared project work, not runtime data.
+				if (link && LOCAL_DEFINITIONS.has(dir)) continue directory;
 				if (link) physical = await fsp.realpath(physical);
 			} catch (error) {
 				if (!(error instanceof Error && "code" in error)) throw error;

@@ -536,6 +536,25 @@ describe("deadline autosave index rollback (#5623)", () => {
 		expect(await run(root, ["show", "HEAD:.gjc/state"])).toBe(outside);
 	});
 
+	test.skipIf(process.platform === "win32")(
+		"saves tracked project skills shared through a definition link",
+		async () => {
+			const root = await initRepo("gjc-deadline-shared-skills-");
+			const skill = ".agents/skills/shared/SKILL.md";
+			await Bun.write(path.join(root, skill), "initial\n");
+			await fsp.mkdir(path.join(root, ".gjc"));
+			await fsp.symlink("../.agents/skills", path.join(root, ".gjc/skills"));
+			await run(root, ["add", skill, ".gjc/skills"]);
+			await run(root, ["commit", "-m", "share skills"]);
+			for (const edit of ["unstaged", "staged"]) {
+				await Bun.write(path.join(root, skill), edit);
+				if (edit === "staged") await run(root, ["add", skill]);
+				expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeDefined();
+				expect(await run(root, ["show", `HEAD:${skill}`])).toBe(edit);
+			}
+		},
+	);
+
 	test.skipIf(process.platform === "win32")("a dangling chat link does not block other edits", async () => {
 		const root = await initRepo("gjc-deadline-dangling-");
 		await fsp.mkdir(path.join(root, ".gjc/state"), { recursive: true });
