@@ -5077,14 +5077,70 @@ interface PlainTranscriptBaseline {
 	readonly sha256?: string;
 }
 
-function clonePlainTranscriptBaseline(
-	baseline: PlainTranscriptBaseline | undefined,
-): PlainTranscriptBaseline | undefined {
-	if (!baseline) return undefined;
+// Snapshot copies cross JSON boundaries. Keep the exact nanosecond and inode
+// values without changing the native stat used by live persistence checks.
+interface SnapshotStorageStat {
+	readonly dev: string;
+	readonly ino: string;
+	readonly nlink?: string;
+	readonly size: number;
+	readonly mtimeMs: number;
+	readonly mtimeNs: string;
+	readonly ctimeNs: string;
+	readonly mtime: number;
+	readonly isFile: boolean;
+}
+
+function snapshotStorageStat(stat: SessionStorageStat): SnapshotStorageStat {
 	return {
-		sessionFile: baseline.sessionFile,
-		stat: { ...baseline.stat },
-		...(baseline.sha256 !== undefined ? { sha256: baseline.sha256 } : {}),
+		dev: String(stat.dev),
+		ino: String(stat.ino),
+		...(stat.nlink !== undefined ? { nlink: String(stat.nlink) } : {}),
+		size: stat.size,
+		mtimeMs: stat.mtimeMs,
+		mtimeNs: String(stat.mtimeNs),
+		ctimeNs: String(stat.ctimeNs),
+		mtime: stat.mtime.getTime(),
+		isFile: stat.isFile,
+	};
+}
+
+function restoreStorageStat(stat: SnapshotStorageStat): SessionStorageStat {
+	const integer = (value: string): bigint => {
+		if (typeof value !== "string" || !/^-?\d{1,20}$/.test(value)) throw new Error("Invalid session snapshot stat.");
+		return BigInt(value);
+	};
+	if (
+		!stat ||
+		!Number.isSafeInteger(stat.size) ||
+		stat.size < 0 ||
+		!Number.isFinite(stat.mtimeMs) ||
+		!Number.isFinite(stat.mtime) ||
+		!Number.isFinite(new Date(stat.mtime).getTime()) ||
+		typeof stat.isFile !== "boolean"
+	)
+		throw new Error("Invalid session snapshot stat.");
+	return {
+		dev: integer(stat.dev),
+		ino: integer(stat.ino),
+		...(stat.nlink !== undefined ? { nlink: integer(stat.nlink) } : {}),
+		size: stat.size,
+		mtimeMs: stat.mtimeMs,
+		mtimeNs: integer(stat.mtimeNs),
+		ctimeNs: integer(stat.ctimeNs),
+		mtime: new Date(stat.mtime),
+		isFile: stat.isFile,
+	};
+}
+
+function restorePlainBaselines(snapshot: SessionManagerStateSnapshot) {
+	const known = snapshot.plainKnownTranscriptStat;
+	const repair = snapshot.plainDiskFullRepairExpected;
+	return {
+		known: known ? { ...known, stat: restoreStorageStat(known.stat) } : undefined,
+		repair: repair
+			? { ...repair, stat: repair.stat === undefined ? undefined : restoreStorageStat(repair.stat) }
+			: undefined,
 	};
 }
 
@@ -9236,9 +9292,11 @@ interface SessionManagerStateSnapshot {
 	migrationOnly: boolean;
 	plainDiskFullRepairPending: boolean;
 	plainDiskFullRepairExpected:
-		| { readonly sessionFile: string; readonly stat: SessionStorageStat | undefined; readonly sha256?: string }
+		| { readonly sessionFile: string; readonly stat: SnapshotStorageStat | undefined; readonly sha256?: string }
 		| undefined;
-	plainKnownTranscriptStat: PlainTranscriptBaseline | undefined;
+	plainKnownTranscriptStat:
+		| { readonly sessionFile: string; readonly stat: SnapshotStorageStat; readonly sha256?: string }
+		| undefined;
 	fileEntries: readonly FileEntry[];
 	materializedFileEntries: readonly FileEntry[];
 	adoptedArtifactManager: ArtifactManager | null;
@@ -10582,6 +10640,17 @@ export class SessionManager {
 		return this.#blobStore.put(data);
 	}
 
+	#capturePlainBaselines() {
+		const known = this.#plainKnownTranscriptStat;
+		const repair = this.#diskFullRepairExpected;
+		return {
+			plainKnownTranscriptStat: known ? { ...known, stat: snapshotStorageStat(known.stat) } : undefined,
+			plainDiskFullRepairExpected: repair
+				? { ...repair, stat: repair.stat ? snapshotStorageStat(repair.stat) : undefined }
+				: undefined,
+		};
+	}
+
 	#issueStateSnapshot(snapshot: SessionManagerStateSnapshot): SessionManagerStateSnapshot {
 		const cloneEntry = (entry: FileEntry): FileEntry =>
 			entry.type === "session" ? { ...entry } : cloneSessionEntry(entry);
@@ -10593,18 +10662,6 @@ export class SessionManager {
 		snapshot.managedPersistExpectedIdentity = snapshot.managedPersistExpectedIdentity
 			? { ...snapshot.managedPersistExpectedIdentity }
 			: undefined;
-		snapshot.plainDiskFullRepairExpected = snapshot.plainDiskFullRepairExpected
-			? {
-					sessionFile: snapshot.plainDiskFullRepairExpected.sessionFile,
-					stat: snapshot.plainDiskFullRepairExpected.stat
-						? { ...snapshot.plainDiskFullRepairExpected.stat }
-						: undefined,
-					...(snapshot.plainDiskFullRepairExpected.sha256 !== undefined
-						? { sha256: snapshot.plainDiskFullRepairExpected.sha256 }
-						: {}),
-				}
-			: undefined;
-		snapshot.plainKnownTranscriptStat = clonePlainTranscriptBaseline(snapshot.plainKnownTranscriptStat);
 		const explicitPersistIdentity =
 			this.destination.kind === "explicit" &&
 			this.#storage instanceof FileSessionStorage &&
@@ -10635,7 +10692,8 @@ export class SessionManager {
 				managedPersistExpectedIdentity: snapshot.managedPersistExpectedIdentity
 					? Object.freeze({ ...snapshot.managedPersistExpectedIdentity })
 					: undefined,
-				plainKnownTranscriptStat: clonePlainTranscriptBaseline(snapshot.plainKnownTranscriptStat),
+				plainKnownTranscriptStat: structuredClone(snapshot.plainKnownTranscriptStat),
+				plainDiskFullRepairExpected: structuredClone(snapshot.plainDiskFullRepairExpected),
 				explicitPersistIdentity: explicitPersistIdentity
 					? Object.freeze({ ...explicitPersistIdentity })
 					: undefined,
@@ -10764,8 +10822,7 @@ export class SessionManager {
 				needsFullRewriteOnNextPersist: !!this.#needsFullRewriteOnNextPersist,
 				migrationOnly: this.#needsFullRewriteOnNextPersist === "migration",
 				plainDiskFullRepairPending: this.#plainDiskFullRepairPending,
-				plainDiskFullRepairExpected: this.#diskFullRepairExpected,
-				plainKnownTranscriptStat: this.#plainKnownTranscriptStat,
+				...this.#capturePlainBaselines(),
 				managedPersistExpectedIdentity: this.#managedPersistExpectedIdentity,
 				fileEntries: [],
 				materializedFileEntries: [],
@@ -10862,10 +10919,11 @@ export class SessionManager {
 			)
 				throw new Error("Session changed before rollback commit.");
 			const restoredIdentity = this.#assertSnapshotPersistenceIdentity(issued, managedTransition?.store);
+			const baselines = restorePlainBaselines(issued);
 			this.#assertPlainRepairSnapshotCurrent(
 				issued.coldRestoreFile,
 				issued.plainDiskFullRepairPending,
-				issued.plainDiskFullRepairExpected,
+				baselines.repair,
 			);
 			managedTransition?.adopt();
 			const predecessorStore = this.#residentTextBlobStore;
@@ -10897,18 +10955,8 @@ export class SessionManager {
 				? "migration"
 				: issued.needsFullRewriteOnNextPersist;
 			this.#plainDiskFullRepairPending = issued.plainDiskFullRepairPending === true;
-			this.#diskFullRepairExpected = issued.plainDiskFullRepairExpected
-				? {
-						sessionFile: issued.plainDiskFullRepairExpected.sessionFile,
-						stat: issued.plainDiskFullRepairExpected.stat
-							? { ...issued.plainDiskFullRepairExpected.stat }
-							: undefined,
-						...(issued.plainDiskFullRepairExpected.sha256 !== undefined
-							? { sha256: issued.plainDiskFullRepairExpected.sha256 }
-							: {}),
-					}
-				: undefined;
-			this.#plainKnownTranscriptStat = clonePlainTranscriptBaseline(issued.plainKnownTranscriptStat);
+			this.#diskFullRepairExpected = baselines.repair;
+			this.#plainKnownTranscriptStat = baselines.known;
 			this.#sessionMemoryMode = candidate.#sessionMemoryMode;
 			this.#sessionMemoryAutoDisabledReason = candidate.#sessionMemoryAutoDisabledReason;
 			this.#titleHistoryPolicyTrusted = issued.titleHistoryPolicyTrusted;
@@ -10981,8 +11029,7 @@ export class SessionManager {
 			needsFullRewriteOnNextPersist: !!this.#needsFullRewriteOnNextPersist,
 			migrationOnly: this.#needsFullRewriteOnNextPersist === "migration",
 			plainDiskFullRepairPending: this.#plainDiskFullRepairPending,
-			plainDiskFullRepairExpected: this.#diskFullRepairExpected,
-			plainKnownTranscriptStat: this.#plainKnownTranscriptStat,
+			...this.#capturePlainBaselines(),
 			managedPersistExpectedIdentity: this.#managedPersistExpectedIdentity,
 			fileEntries: this.#fileEntries.map(entry => (entry.type === "session" ? { ...entry } : entry)),
 			// Rollback snapshots must own resident data before another session reset disposes
@@ -11009,10 +11056,11 @@ export class SessionManager {
 				: undefined;
 		try {
 			const restoredIdentity = this.#assertSnapshotPersistenceIdentity(issued, managedTransition?.store);
+			const baselines = restorePlainBaselines(issued);
 			this.#assertPlainRepairSnapshotCurrent(
 				issued.sessionFile,
 				issued.plainDiskFullRepairPending,
-				issued.plainDiskFullRepairExpected,
+				baselines.repair,
 			);
 			const restoredFileEntries = issued.materializedFileEntries.map(entry =>
 				entry.type === "session" ? { ...entry } : entry,
@@ -11053,18 +11101,8 @@ export class SessionManager {
 				? "migration"
 				: issued.needsFullRewriteOnNextPersist;
 			this.#plainDiskFullRepairPending = issued.plainDiskFullRepairPending === true;
-			this.#diskFullRepairExpected = issued.plainDiskFullRepairExpected
-				? {
-						sessionFile: issued.plainDiskFullRepairExpected.sessionFile,
-						stat: issued.plainDiskFullRepairExpected.stat
-							? { ...issued.plainDiskFullRepairExpected.stat }
-							: undefined,
-						...(issued.plainDiskFullRepairExpected.sha256 !== undefined
-							? { sha256: issued.plainDiskFullRepairExpected.sha256 }
-							: {}),
-					}
-				: undefined;
-			this.#plainKnownTranscriptStat = clonePlainTranscriptBaseline(issued.plainKnownTranscriptStat);
+			this.#diskFullRepairExpected = baselines.repair;
+			this.#plainKnownTranscriptStat = baselines.known;
 			this.#managedPersistExpectedIdentity = restoredIdentity;
 			this.#artifactManager = null;
 			this.#artifactManagerSessionFile = null;
