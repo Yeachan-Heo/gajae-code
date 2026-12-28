@@ -1081,6 +1081,44 @@ describe("owner frame -> observability", () => {
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
 	});
 
+	it.each([false, true])("keeps a bound completion after uncertain validation (restart=%s)", async restart => {
+		const transport = new FrameTransport();
+		const send = spyOn(transport, "sendPrompt");
+		transport.waitForAgentStart = async () => ({ cursor: 1 });
+		let uncertain = true;
+		owner = finishingOwner(transport, {
+			...passingChecks,
+			async runValidation(spec, signal) {
+				if (uncertain) throw new ValidationObservationUncertainError(spec.command, root);
+				return passingChecks.runValidation(spec, signal);
+			},
+		});
+		let info = await owner.start();
+		const input = { goal: "finish", maxIterations: 0 };
+		await callEndpoint(info.socketPath, { verb: "operate", input });
+		transport.emit({ type: "agent_end", commandId: "c" });
+		await waitForEventKind("rpc_agent_completed");
+		const completion = (await readSessionState(root, SID))?.completionEventId;
+		expect(completion).toBeTruthy();
+		expect(await callEndpoint(info.socketPath, { verb: "validate", input: {} })).toMatchObject({
+			ok: false,
+			evidence: { uncertain: true },
+		});
+		uncertain = false;
+		if (restart) {
+			await owner.stop();
+			const next = new FrameTransport();
+			next.sendPrompt = send;
+			owner = finishingOwner(next);
+			info = await owner.start();
+		}
+		const result = await callEndpoint(info.socketPath, { verb: "operate", input });
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(result).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
+		expect(await readSessionState(root, SID)).toMatchObject({ completionEventId: completion, blockers: [] });
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
+	});
+
 	it("resumes a matching durable completion after restart without resubmission", async () => {
 		const transport = new FrameTransport();
 		owner = finishingOwner(transport);
@@ -1410,14 +1448,17 @@ describe("owner frame -> observability", () => {
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
 	});
 
-	it("does not credit an unrelated terminal to inherited unmarked finalizing state", async () => {
+	it.each([
+		"operate",
+		"finalize",
+	] as const)("does not credit an unrelated terminal to inherited unmarked finalizing state via %s", async verb => {
 		await writeSessionState(root, { ...seed(root), lifecycle: "finalizing" });
 		const transport = new FrameTransport();
 		owner = finishingOwner(transport);
 		const info = await owner.start();
 		transport.emit({ type: "agent_end" });
-		const input = { goal: "finish", maxIterations: 0 };
-		const result = await callEndpoint(info.socketPath, { verb: "operate", input });
+		const input = verb === "operate" ? { goal: "finish", maxIterations: 0 } : {};
+		const result = await callEndpoint(info.socketPath, { verb, input });
 		expect(result).toMatchObject({ ok: false, error: "frame-persistence-failed" });
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
 	});

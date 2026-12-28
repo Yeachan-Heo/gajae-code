@@ -1006,13 +1006,13 @@ export class RuntimeOwner {
 			if (state.lifecycle === "finalizing" && (lifecycle === "observing" || lifecycle === "submitted")) {
 				return { state, persisted: false };
 			}
-			// Legacy owners persisted finalizing before appending the terminal.
-			// A missing terminal cannot authorize another send after failed checks.
+			// Failed checks do not undo a dispatch. Keep both bound completions and
+			// incomplete legacy terminals fenced until finalization can be retried.
 			const keepDispatchFence =
 				lifecycle === "blocked" &&
 				state.lifecycle === "finalizing" &&
-				state.promptCommandId === undefined &&
-				!isUndispatchedReview(state, await readEvents(this.#opts.root, this.#opts.sessionId, 0));
+				(!!state.promptCommandId ||
+					!isUndispatchedReview(state, await readEvents(this.#opts.root, this.#opts.sessionId, 0)));
 			if (!keepDispatchFence) state.lifecycle = lifecycle;
 			if (blockers) state.blockers = blockers;
 			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
@@ -1475,7 +1475,7 @@ export class RuntimeOwner {
 		const workspace = state.handle.workspace;
 		const reviewOnly = state.handle.mode === "review";
 		let legacyCommandId: string | undefined;
-		if (state.lifecycle === "finalizing" && state.promptCommandId === undefined) {
+		if (state.lifecycle === "finalizing" && !state.promptCommandId) {
 			const events = await readEvents(this.#opts.root, this.#opts.sessionId, 0);
 			if (!isUndispatchedReview(state, events)) {
 				const transport = this.#opts.transport;
@@ -1533,7 +1533,7 @@ export class RuntimeOwner {
 		const persisted = await this.#persistValidationLifecycle(
 			signal,
 			fin.completed ? "completed" : "blocked",
-			fin.completed ? (legacyCommandId ? [] : undefined) : fin.blockers,
+			fin.completed ? (legacyCommandId || state.promptCommandId ? [] : undefined) : fin.blockers,
 		);
 		if (!persisted.persisted) {
 			return this.#response(persisted.state, { canceled: signal.aborted, finalize: fin }, false);
