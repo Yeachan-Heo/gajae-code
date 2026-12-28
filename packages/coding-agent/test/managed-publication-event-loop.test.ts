@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { NativeNoReplaceResult } from "@gajae-code/natives";
 import * as native from "@gajae-code/natives";
-import { MANAGED_ARTIFACT_MAX_FILES } from "../src/sdk/session-readonly/inspection";
+import { canonicalFileId, MANAGED_ARTIFACT_MAX_FILES } from "../src/sdk/session-readonly/inspection";
 import { ArtifactManager } from "../src/session/artifacts";
 import {
 	ManagedSessionDescendantStore,
@@ -113,6 +113,80 @@ describe("async native no-replace publication boundary (issue #4394)", () => {
 			expect(await fsp.readFile(syncDestination)).toEqual(Buffer.from(bytes));
 		});
 	});
+
+	it("closes the Windows writer but retains the POSIX security descriptor through strict rename", async () => {
+		await withTempDir("gjc-strict-writer-", async dir => {
+			const destination = path.join(dir, "session.jsonl");
+			const open = fsp.open;
+			const rename = native.renameNoReplacePathAsync;
+			let writer: fsp.FileHandle | undefined;
+			const opened = vi.spyOn(fsp, "open").mockImplementation(async (...args) => {
+				const handle = await open(...args);
+				if (String(args[0]).endsWith(".staging")) writer = handle;
+				return handle;
+			});
+			const renamed = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementation((...args) => {
+				if (process.platform === "win32") expect(writer?.fd).toBe(-1);
+				else expect(writer?.fd).toBeGreaterThanOrEqual(0);
+				expect(args[2]).toBe(true);
+				expect(args[3]?.size).toBe(3n);
+				return rename(...args);
+			});
+			try {
+				const receipts: bigint[] = [];
+				await publishManagedFileNoReplace(destination, Buffer.from("{}\n"), undefined, undefined, "default", id => {
+					receipts.push(id.ino);
+				});
+				expect(renamed).toHaveBeenCalledTimes(1);
+				expect(writer?.fd).toBe(-1);
+				expect(receipts).toEqual([canonicalFileId((await fsp.stat(destination, { bigint: true })).ino)]);
+				expect(await fsp.readdir(dir)).toEqual(["session.jsonl"]);
+			} finally {
+				renamed.mockRestore();
+				opened.mockRestore();
+			}
+		});
+	});
+
+	it.skipIf(process.platform !== "linux")(
+		"awaits retained rename across a timer turn before issuing a receipt",
+		async () => {
+			await withTempDir("gjc-retained-move-", async dir => {
+				const store = new ManagedSessionDescendantStore(managedDirectoryRoot(dir), path.join(dir, "session"));
+				const rename = native.RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync;
+				const events: string[] = [];
+				const delayed = vi
+					.spyOn(native.RecoveryFsRoot.prototype, "renameManagedFileNoReplaceAsync")
+					.mockImplementation(async function (this: native.RecoveryFsRoot, ...args: Parameters<typeof rename>) {
+						events.push("started");
+						await Bun.sleep(0);
+						events.push("timer");
+						const result = await rename.apply(this, args);
+						events.push("native result");
+						return result;
+					});
+				try {
+					store.publishNoReplaceSync("source", Buffer.from("transcript\n"));
+					const source = store.readExpected("source");
+					if (!source) throw new Error("missing staged transcript");
+					const pending = store.moveFileNoReplace("source", "session.jsonl", source).then(receipt => {
+						events.push("receipt");
+						return receipt;
+					});
+					await Promise.resolve();
+					expect(events).toEqual(["started"]);
+					const receipt = await pending;
+					expect(events).toEqual(["started", "timer", "native result", "receipt"]);
+					expect(store.readExpected("session.jsonl")).toEqual(receipt);
+					expect(receipt.bytes).toEqual(source.bytes);
+					expect(store.readExpected("source")).toBeNull();
+				} finally {
+					delayed.mockRestore();
+					store.close();
+				}
+			});
+		},
+	);
 
 	it("reports pre-mutation access denial as an actionable managed permission error", async () => {
 		await withTempDir("gjc-async-publish-access-denied-", async dir => {

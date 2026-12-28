@@ -393,6 +393,13 @@ export interface MCPServerConnection {
 	name: string;
 	/** Original config */
 	config: MCPServerConfig;
+	/**
+	 * Launch-artifact implementation identity captured when this connection
+	 * started. Present with `undefined` means the identity could not be
+	 * established and must fail closed; an absent property marks an older or
+	 * mock connection that derives identity from `config` on demand.
+	 */
+	implementationIdentity?: string;
 	/** Transport instance */
 	transport: MCPTransport;
 	/** Server info from initialize */
