@@ -337,6 +337,48 @@ describe("SDK harness transport response validation", () => {
 		triggerReconnect();
 		expect(reconnects).toBe(1);
 	});
+
+	it("returns an agent_start observed while sendPrompt was awaiting its deferred control response", async () => {
+		let frameListener: ((frame: Record<string, unknown>) => void) | undefined;
+		const baseline = validResponses();
+		const localClient = {
+			onFrame: (listener: (frame: Record<string, unknown>) => void): (() => void) => {
+				frameListener = listener;
+				return () => {};
+			},
+			onReconnectFailed: (_listener: () => void): void => {},
+			hasHostCapability: (capability: string): boolean => capability === TURN_PROMPT_CORRELATION_CAPABILITY,
+			request: async (): Promise<unknown> => baseline.replay,
+			query: async (query: string): Promise<unknown> =>
+				query === "session.metadata" ? baseline.metadata : baseline.context,
+			control: async (_operation: string, input: Record<string, unknown>): Promise<unknown> => {
+				// SdkClient settles requests on a macrotask, so frames delivered in the same
+				// tick as the control response reach onFrame before sendPrompt resolves.
+				frameListener?.({
+					type: "event",
+					payload: { type: "agent_start", commandId: "command-id" },
+				});
+				const response = baseline.control as Record<string, unknown>;
+				const result = response.result as Record<string, unknown>;
+				return { ...response, result: { ...result, clientRef: input.clientRef } };
+			},
+			close: async (): Promise<void> => {},
+		};
+		const sdkTransport = await createSdkSessionTransport({
+			repo: "/repo",
+			sessionId: "session",
+			connect: async () => localClient as unknown as SdkClient,
+			readEndpoint: async () => ({ url: "ws://127.0.0.1:9", token: "token", pid: process.pid }),
+		});
+		const preSubmitCursor = sdkTransport.eventCursor();
+		await expect(sdkTransport.sendPrompt("hello")).resolves.toMatchObject({
+			commandId: "command-id",
+			ack: true,
+		});
+		await expect(sdkTransport.waitForAgentStart(preSubmitCursor, 50, "command-id")).resolves.toEqual({
+			cursor: preSubmitCursor + 1,
+		});
+	});
 });
 describe("SDK harness child lifecycle", () => {
 	it("awaits spawned-child cleanup before reporting discovery failure", async () => {

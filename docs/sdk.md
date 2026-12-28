@@ -171,7 +171,7 @@ enrollment remains disabled, so the enrolled top-level parent is the root.
 The parent launch path inherits only an explicit platform environment allowlist,
 not Broker provider keys, auth-broker tokens or arbitrary environment values.
 The child starts with an inherited-context-required barrier: controls other than
-close and local turns are denied until installation. A private, signed, single-use
+close are denied until installation, including local turn admission. A private, signed, single-use
 frame binds the child session, connection lease and parent grant epoch. The child
 also checks its pinned model, agent directory and credential-store fingerprint.
 No API keys or OAuth credentials are sent in this frame, launch request or public
@@ -267,6 +267,10 @@ The discoverable `subsession` tool is limited to eligible interactive CLI
 parents using the SDK WebSocket host, persisted credentials and the CLI's own
 store and identity-registration extension. No service is offered through the
 notification adapter, to nested sessions, or outside the parent's tool selection.
+Spawned children require a viable managed substrate: on macOS this requires a
+discoverable tmux (or an explicitly configured `GJC_TMUX_COMMAND`). Without it,
+Broker `session.spawn` and hosted `subsession.spawn` are refused before any launch
+claim is written, and the `subsession` tool is not exposed.
 The grant rechecks live credentials and policy at spawn. Before discovery, the
 Broker copies `enableMcpAutoload` into the private launch binding. The native
 verifier requires a boolean, and the signed context must match the launch

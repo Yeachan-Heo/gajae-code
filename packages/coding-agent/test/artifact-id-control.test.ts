@@ -183,20 +183,21 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 		expect(reserveArtifactIds(store, 1)).toBe(9);
 	});
 
-	it("does not reissue a block when a competing process dies after commit and before returning its IDs", () => {
-		const store = openStore();
-		initializeArtifactIdControl(store, 400n);
-		const replace = store.replaceExpected.bind(store);
-		const write = vi.spyOn(store, "replaceExpected").mockImplementationOnce((...args) => {
-			const child = Bun.spawnSync(
-				[
-					process.execPath,
-					"--no-env-file",
-					"-e",
-					`
+	for (const pathBacked of process.platform === "linux" ? [true, false] : [true]) {
+		it(`does not reissue a competing process's block after SIGKILL at commit (pathBacked=${pathBacked})`, () => {
+			const store = openStore(undefined, pathBacked);
+			initializeArtifactIdControl(store, 400n);
+			const replace = store.replaceExpected.bind(store);
+			const write = vi.spyOn(store, "replaceExpected").mockImplementationOnce((...args) => {
+				const child = Bun.spawnSync(
+					[
+						process.execPath,
+						"--no-env-file",
+						"-e",
+						`
 				import { ManagedSessionDescendantStore, ManagedSessionStorageTestHooks, managedDirectoryRoot } from "./managed-session-storage";
 				import { reserveArtifactIds } from "./artifact-id-control";
-				ManagedSessionStorageTestHooks.forcePathBacked = true;
+				ManagedSessionStorageTestHooks.forcePathBacked = ${pathBacked};
 				const root = process.env.CONTROL_ROOT;
 				const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), root);
 				const replace = store.replaceExpected.bind(store);
@@ -205,21 +206,22 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 					process.kill(process.pid, "SIGKILL");
 				};
 				reserveArtifactIds(store, 63);`,
-				],
-				{
-					cwd: path.join(import.meta.dir, "../src/session/internal"),
-					env: { ...process.env, CONTROL_ROOT: store.dir },
-					timeout: 8000,
-				},
-			);
-			if (child.signalCode !== "SIGKILL")
-				throw new Error(`unexpected child exit: ${child.exitCode} ${child.stderr.toString()}`);
-			replace(...args);
-		});
-		expect(() => reserveArtifactIds(store, 5)).toThrow("managed_replace_identity_mismatch");
-		expect(write).toHaveBeenCalledTimes(1);
-		expect(reserveArtifactIds(openStore(store.dir), 1)).toBe(463);
-	}, 15_000);
+					],
+					{
+						cwd: path.join(import.meta.dir, "../src/session/internal"),
+						env: { ...process.env, CONTROL_ROOT: store.dir },
+						timeout: 8000,
+					},
+				);
+				if (child.signalCode !== "SIGKILL")
+					throw new Error(`unexpected child exit: ${child.exitCode} ${child.stderr.toString()}`);
+				replace(...args);
+			});
+			expect(() => reserveArtifactIds(store, 5)).toThrow("managed_replace_identity_mismatch");
+			expect(write).toHaveBeenCalledTimes(1);
+			expect(reserveArtifactIds(openStore(store.dir, pathBacked), 1)).toBe(463);
+		}, 15_000);
+	}
 
 	it("recovers only a dead publisher's linked counter before the first reservation read", () => {
 		const childRoot = process.env.GJC_TEST_INTERRUPTED_COUNTER_ROOT;
@@ -318,13 +320,40 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 	}
 });
 
-it.skipIf(process.platform !== "linux")("refuses retained replacement without creating or advancing state", () => {
-	const retained = openStore(undefined, false);
-	const unavailable = "artifact_id_control_atomic_replace_unavailable";
-	expect(() => initializeArtifactIdControl(retained, 0n)).toThrow(unavailable);
-	const fixture = openStore();
-	initializeArtifactIdControl(fixture, 20n);
-	const established = openStore(fixture.dir, false);
-	expect(() => reserveArtifactIds(established, 5)).toThrow(unavailable);
-	expect(reserveArtifactIds(fixture, 1)).toBe(20);
+describe.skipIf(process.platform !== "linux")("retained artifact ID control", () => {
+	it("does not retry through ordinary replacement when atomic exchange is unavailable", () => {
+		const store = openStore(undefined, false);
+		initializeArtifactIdControl(store, 20n);
+		const ordinary = vi.spyOn(native.RecoveryFsRoot.prototype, "replaceManaged");
+		const atomic = vi.spyOn(native.RecoveryFsRoot.prototype, "replaceManagedAtomicOwnerOnly").mockReturnValueOnce({
+			ok: false,
+			code: "atomic_unavailable",
+		});
+		expect(() => reserveArtifactIds(store, 5)).toThrow("artifact_id_control_atomic_replace_unavailable");
+		expect(atomic).toHaveBeenCalledTimes(1);
+		expect(reserveArtifactIds(store, 5)).toBe(20);
+		expect(reserveArtifactIds(openStore(store.dir, false), 1)).toBe(25);
+		expect(ordinary).not.toHaveBeenCalled();
+	});
+
+	it("refuses unproven aliases and oversized or insecure predecessors without rewriting them", () => {
+		const store = openStore(undefined, false);
+		initializeArtifactIdControl(store, 19n);
+		const file = path.join(store.dir, "next-id");
+		const alias = path.join(store.dir, ".next-id.unowned.replacement");
+		const old = fs.statSync(file, { bigint: true });
+		fs.linkSync(file, alias);
+		expect(() => reserveArtifactIds(store, 1)).toThrow();
+		expect(fs.statSync(alias, { bigint: true }).nlink).toBe(2n);
+		fs.unlinkSync(alias);
+		fs.chmodSync(file, 0o644);
+		expect(() => reserveArtifactIds(store, 1)).toThrow();
+		expect(fs.statSync(file).mode & 0o777).toBe(0o644);
+		fs.chmodSync(file, 0o600);
+		fs.truncateSync(file, 1024 * 1024);
+		expect(() => reserveArtifactIds(store, 1)).toThrow("artifact_capacity_exceeded");
+		expect(fs.statSync(file, { bigint: true })).toMatchObject({ ino: old.ino, size: 1048576n });
+		fs.truncateSync(file, Number(old.size));
+		expect(reserveArtifactIds(store, 1)).toBe(19);
+	});
 });

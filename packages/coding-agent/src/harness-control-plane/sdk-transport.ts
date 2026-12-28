@@ -332,6 +332,8 @@ export async function createSdkSessionTransport(
 		);
 	};
 	const deliver = (frame: Record<string, unknown>): void => {
+		cursor += 1;
+		lastFrameAt = new Date().toISOString();
 		const info = wireEventInfo(frame);
 		if (info.eventType === "agent_start") {
 			starts.push({ cursor, commandId: info.commandId });
@@ -345,8 +347,6 @@ export async function createSdkSessionTransport(
 			if (!supportsPromptCorrelation()) correlationUnsupportedReason = "hello-capability-absent";
 			return;
 		}
-		cursor += 1;
-		lastFrameAt = new Date().toISOString();
 		deliver(frame);
 	});
 	const reconnectListeners = new Set<() => void>();
@@ -374,8 +374,6 @@ export async function createSdkSessionTransport(
 			sinceSeq: 0,
 		});
 		for (const event of replayEvents(response)) {
-			cursor += 1;
-			lastFrameAt = new Date().toISOString();
 			deliver(event);
 		}
 	};
