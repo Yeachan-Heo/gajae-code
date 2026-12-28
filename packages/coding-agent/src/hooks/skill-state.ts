@@ -152,6 +152,10 @@ export interface RecordSkillActivationInput {
 	turnId?: string;
 	nowIso?: string;
 	stateDir?: string;
+	/** The session's effective agent directory, for profile-scoped settings. */
+	agentDir?: string;
+	/** Whether the session's Settings instance disables project-scope discovery. */
+	skipProjectSettings?: boolean;
 }
 
 export interface StopHookInput {

@@ -6,6 +6,14 @@ import { ModelUnavailableError } from "../setup/model-onboarding-guidance";
 
 export type ProviderSendFreshness = NonNullable<StreamOptions["onProviderDispatch"]>;
 
+export interface ProviderSendFreshnessOptions {
+	/**
+	 * The caller already holds a catalog dispatch lease admitted before any pending commit, so a
+	 * commit queued afterwards waits for this dispatch instead of blocking its provider handoff.
+	 */
+	heldDispatchLease?: boolean;
+}
+
 /** Mutable credential-generation capture shared with a request's auth retry path. */
 export interface ProviderSendCredentialSnapshot {
 	generation?: number;
@@ -73,6 +81,30 @@ function awaitPendingSavedModelCommit(pending: Promise<void>, signal: AbortSigna
 	});
 }
 
+/** Only a resolver-created alias may use non-exact resolution for a captured selection. */
+export function currentCapturedModelRow(
+	registry: ModelRegistry,
+	model: Model<Api>,
+	credentialSessionId: string | undefined,
+): Model<Api> | undefined {
+	const options = { allowMissingCredential: true };
+	const row =
+		registry.isResolverAliasModel?.(model) === true
+			? registry.getCurrentResolverAliasRow(model, credentialSessionId, options)
+			: registry.getCurrentModelRow(model.provider, model.id, credentialSessionId, options);
+	return row?.provider === model.provider && row.id === model.id ? row : undefined;
+}
+
+/** Ignore generated authorization and omitted top-level optional fields, not nested changes. */
+export function sameModelConfiguration(registry: ModelRegistry, left: Model<Api>, right: Model<Api>): boolean {
+	if (left === right) return true;
+	const definition = (entry: Model<Api>) => {
+		const fields = { ...entry, headers: registry.getRequestHeaders(entry, undefined) };
+		return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
+	};
+	return isDeepStrictEqual(definition(left), definition(right));
+}
+
 /**
  * Build the per-send freshness guard for a captured model handle. Catalog-owned rows must still
  * resolve to an equivalent row for the same provider/id after any pending saved-model commit
@@ -86,6 +118,7 @@ export function createProviderSendFreshness(
 	credentialSessionId: string | undefined,
 	credentialSnapshot?: ProviderSendCredentialSnapshot,
 	signal?: AbortSignal,
+	options?: ProviderSendFreshnessOptions,
 ): ProviderSendFreshness | undefined {
 	if (registry.isCatalogModel?.(model) !== true) return undefined;
 	const credentialCapture = credentialSnapshot ?? {};
@@ -94,25 +127,17 @@ export function createProviderSendFreshness(
 	}
 
 	const currentConfigurationMatches = (): boolean => {
-		const row =
-			registry.isResolverAliasModel?.(model) === true
-				? registry.getCurrentResolverAliasRow(model, credentialSessionId, { allowMissingCredential: true })
-				: registry.getCurrentModelRow(model.provider, model.id, credentialSessionId, {
-						allowMissingCredential: true,
-					});
-		if (!row) return false;
-		if (row === model) return true;
-		return isDeepStrictEqual(
-			{ ...model, headers: registry.getRequestHeaders(model, undefined) },
-			{ ...row, headers: registry.getRequestHeaders(row, undefined) },
-		);
+		const row = currentCapturedModelRow(registry, model, credentialSessionId);
+		return !!row && sameModelConfiguration(registry, model, row);
 	};
 
 	const decide = (): Promise<void> | undefined => {
-		const pending = registry.pendingSavedModelCommit();
-		if (pending) return pending;
-		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) {
-			throw new ModelUnavailableError(model);
+		if (!options?.heldDispatchLease) {
+			const pending = registry.pendingSavedModelCommit(true);
+			if (pending) return pending;
+			if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) {
+				throw new ModelUnavailableError(model);
+			}
 		}
 		// The row lookup may synchronize environment-backed credentials and advance the
 		// configuration generation; check generation afterwards so a stale captured key

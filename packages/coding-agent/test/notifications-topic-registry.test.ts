@@ -862,7 +862,9 @@ test("publishes exact durable authority generation 256 at serving epoch 88", () 
 	// Generation 254 binds native file publication to the terminal generation and
 	// combines generation 253's notification attachment continuity with the human-authoritative goal force-drop seam.
 	// Generation 255 verifies the staged transcript generation before native moves.
-	// Generation 256 combines generation 254's native publication binding and goal force-drop seam with generation 255's staged transcript verification.
+	// Generation 256 combines generation 254's native publication binding and goal force-drop seam
+	// with generation 255's staged transcript verification, and keeps model admission refusals
+	// distinct from provider failures.
 	expect(DAEMON_GENERATION).toBe(256);
 	expect(SERVING_EPOCH).toBe(88);
 });

@@ -8,6 +8,7 @@ import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { AcpSdkAdapter } from "../src/sdk/acp/adapter";
 import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { SdkClientError } from "../src/sdk/client";
+import { MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../src/setup/model-onboarding-guidance";
 import {
 	type ExactSessionAuthorityFixture,
 	type ExactSessionAuthorityOptions,
@@ -128,6 +129,7 @@ async function createFixture(
 		blockedAgentMessageText?: string;
 		deferSecondPromptAcknowledgement?: boolean;
 		deferFirstPromptAcknowledgement?: boolean;
+		deferFirstPromptAcknowledgementWithCorrelation?: boolean;
 		deferredPromptAcknowledgementError?: { code: string; message: string };
 		reusePromptCorrelationOnSecond?: boolean;
 		failBrokerSessionClose?: boolean;
@@ -572,15 +574,19 @@ async function createFixture(
 				if (
 					frame.operation === "turn.prompt" &&
 					((options.deferFirstPromptAcknowledgement && promptDeliveries === 1) ||
+						(options.deferFirstPromptAcknowledgementWithCorrelation && promptDeliveries === 1) ||
 						(options.deferSecondPromptAcknowledgement && promptDeliveries === 2))
 				) {
+					const deferredResult = options.deferFirstPromptAcknowledgementWithCorrelation
+						? { ...activeCorrelation(), accepted: true }
+						: { accepted: true, commandId };
 					deferredPromptAcknowledgement = () =>
 						socket.send(
 							JSON.stringify({
 								type: "control_response",
 								id: frame.id,
 								ok: true,
-								result: { accepted: true, commandId },
+								result: deferredResult,
 							}),
 						);
 					rejectPromptAcknowledgement = () =>
@@ -3515,6 +3521,64 @@ test("ACP logs incomplete-correlation terminals dropped from an acknowledged pro
 	}
 });
 
+test("ACP drops incomplete-correlation terminals before buffering while acknowledgement is pending", async () => {
+	const fixture = await createFixture({ deferFirstPromptAcknowledgementWithCorrelation: true });
+	const errorSpy = vi.spyOn(logger, "error").mockImplementation(() => {});
+	try {
+		let settled = false;
+		const pending = prompt(fixture, "pre-ack incomplete terminal correlation").then(
+			result => {
+				settled = true;
+				return result;
+			},
+			error => {
+				settled = true;
+				throw error;
+			},
+		);
+		await bounded(fixture.promptDelivered, "prompt delivery");
+		for (const _ of [0, 1]) {
+			fixture.sendTerminal({
+				type: "agent_end",
+				sessionId: "prompt-terminal-session",
+				commandId: "prompt-terminal-command",
+				outcome: { kind: "stopped", reason: "end_turn", provenance: "agent" },
+			});
+		}
+		await waitFor(
+			() => errorSpy.mock.calls.filter(([event]) => event === "acp_prompt_terminal_dropped").length === 2,
+			"pre-ack incomplete terminal drop logs",
+		);
+		expect(errorSpy).toHaveBeenCalledWith("acp_prompt_terminal_dropped", {
+			sessionId: "prompt-terminal-session",
+			terminalType: "agent_end",
+			reason: "incomplete_correlation",
+			commandId: "prompt-terminal-command",
+		});
+		expect(settled).toBe(false);
+		fixture.releasePromptAcknowledgement();
+		fixture.sendAssistantMessage("acknowledged prefix", true);
+		await waitFor(
+			() =>
+				fixture.updates.some(
+					({ update }) =>
+						update.sessionUpdate === "agent_message_chunk" &&
+						update.content.type === "text" &&
+						update.content.text === "acknowledged prefix",
+				),
+			"acknowledged prompt output",
+		);
+		expect(errorSpy.mock.calls.filter(([event]) => event === "acp_prompt_terminal_dropped")).toHaveLength(2);
+		fixture.sendStopped("end_turn");
+		expect(await bounded(pending, "prompt completion after pre-ack incomplete terminals")).toEqual({
+			stopReason: "end_turn",
+		});
+	} finally {
+		errorSpy.mockRestore();
+		fixture.dispose();
+	}
+});
+
 for (const terminalType of ["agent_end"] as const) {
 	test(`ACP rejects a matching ${terminalType} without a normalized outcome before idle`, async () => {
 		const fixture = await createFixture();
@@ -4065,6 +4129,61 @@ for (const kind of ["prompt", "skill"] as const) {
 			}
 		});
 	}
+}
+
+// A retained `model_unavailable` classifier is the local admission refusal only when the record
+// already classified it so. An older writer stored a provider 404 carrying that token with
+// category `unknown`; recovery must not rebuild it into the local "choose the model again" refusal.
+for (const { label, category, message, expected } of [
+	{
+		label: "an older writer's provider model_unavailable token",
+		category: "unknown",
+		message: "Prompt failed after the run started.",
+		expected: { category: "unknown", retryability: "unknown" },
+	},
+	{
+		label: "the local model refusal",
+		category: "agent_runtime",
+		message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+		expected: { category: "agent_runtime", retryability: "terminal" },
+	},
+]) {
+	test(`ACP recovery keeps the recorded classification of ${label}`, async () => {
+		const fixture = await createRecoveryFixture("rejected");
+		try {
+			const pending = prompt(fixture, "recover a refused model");
+			const rejection = pending.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			await bounded(fixture.promptDelivered, "recovery mutation delivery");
+			fixture.notify();
+			await waitFor(() => fixture.recoveryInputs.length === 1, "recovery query");
+			fixture.releaseRecoveryResult({
+				...retainedTerminal(fixture),
+				status: "failed",
+				outcome: {
+					kind: "failed",
+					code: "prompt_failed",
+					message,
+					provenance: "agent_failed",
+					phase: "post_start",
+					category,
+					providerCode: "model_unavailable",
+				},
+				receiptState: "unknown",
+				content: undefined,
+			});
+			const failure = acpRequestFailure(await bounded(rejection, "recovered failure")) as RequestError;
+			expect(failure).toBeInstanceOf(RequestError);
+			expect(failure.data).toMatchObject({ code: "prompt_failed", providerCode: "model_unavailable", ...expected });
+			if (category === "agent_runtime") expect(JSON.stringify(failure)).toContain("Choose the model again");
+			else expect(JSON.stringify(failure)).not.toContain("Choose the model again");
+			expect(fixture.promptDeliveryCount()).toBe(1);
+		} finally {
+			fixture.dispose();
+		}
+	});
 }
 
 test("ACP preserves the retained truncation flag when publishing recovered text", async () => {

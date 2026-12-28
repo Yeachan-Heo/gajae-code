@@ -13,7 +13,28 @@
 
 import { isProviderSafetyStopAuthenticated } from "@gajae-code/ai/agent-runtime";
 import { type AssistantMessage, type ProviderDiagnostic, sanitizeProviderDiagnostic } from "@gajae-code/ai/core";
-import { isLocalDispatchRefusalMessage, markLocalDispatchRefusalError } from "@gajae-code/ai/utils/provider-dispatch";
+import {
+	isLocalDispatchRefusalMessage,
+	localDispatchRefusalErrorFromMessage,
+	markLocalDispatchRefusalError,
+} from "@gajae-code/ai/utils/provider-dispatch";
+import { isLocalModelRefusal, MODEL_UNAVAILABLE_CODE, markLocalModelRefusal } from "@gajae-code/utils";
+
+// Dispatch provenance alone does not authenticate a provider-supplied model code.
+function dispatchErrorCode(response: Pick<AssistantMessage, "errorCode">): string | undefined {
+	const code = response.errorCode;
+	return code === MODEL_UNAVAILABLE_CODE && !isLocalModelRefusal(response) ? undefined : code;
+}
+
+export function throwIfLocalDispatchRefusal(response: AssistantMessage): void {
+	if (!isLocalDispatchRefusalMessage(response)) return;
+	const error = localDispatchRefusalErrorFromMessage({
+		errorMessage: response.errorMessage,
+		errorCode: dispatchErrorCode(response),
+	});
+	if (error.code === MODEL_UNAVAILABLE_CODE) markLocalModelRefusal(error);
+	throw error;
+}
 
 export class CompactionCancelledError extends Error {
 	readonly name = "CompactionCancelledError" as const;
@@ -45,6 +66,8 @@ export class SummarizationProviderError extends Error {
 	readonly errorKind: AssistantMessage["errorKind"];
 	/** Closed local error code carried with a dispatch refusal. */
 	readonly errorCode: string | undefined;
+	/** SDK control code, only for an authenticated local model refusal. */
+	readonly code?: typeof MODEL_UNAVAILABLE_CODE;
 
 	constructor(
 		stage: string,
@@ -61,8 +84,14 @@ export class SummarizationProviderError extends Error {
 		this.providerDiagnostic = sanitizeProviderDiagnostic(response.providerDiagnostic);
 		const localDispatchRefusal = isLocalDispatchRefusalMessage(response);
 		this.errorKind = localDispatchRefusal ? response.errorKind : undefined;
-		this.errorCode = localDispatchRefusal ? response.errorCode : undefined;
-		if (localDispatchRefusal) markLocalDispatchRefusalError(this);
+		this.errorCode = localDispatchRefusal ? dispatchErrorCode(response) : undefined;
+		if (localDispatchRefusal) {
+			markLocalDispatchRefusalError(this);
+			if (this.errorCode === MODEL_UNAVAILABLE_CODE) {
+				this.code = MODEL_UNAVAILABLE_CODE;
+				markLocalModelRefusal(this);
+			}
+		}
 	}
 }
 

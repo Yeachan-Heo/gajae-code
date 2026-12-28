@@ -350,7 +350,8 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 255 verifies the staged transcript generation before native moves.
  * Generation 256 combines generation 254's native publication binding and
  * human-authoritative goal force-drop seam with generation 255's staged
- * transcript verification.
+ * transcript verification, and reports model admission refusals separately from
+ * provider failures.
  */
 export const DAEMON_GENERATION = 256;
 

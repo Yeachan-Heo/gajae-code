@@ -22,9 +22,21 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	let tempDir: string;
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
+	let restorePresetRegistryRefresh: (() => void) | undefined;
+	let presetPublicationCapture: Array<() => void> | undefined;
 
 	beforeEach(async () => {
 		resetSettingsForTest();
+		presetPublicationCapture = undefined;
+		// Keep the background preset refresh on its 30s startup timer from calling
+		// raw.githubusercontent.com while a test is recording or blocking fetches (#8914).
+		const presetRefresh = vi
+			.spyOn(modelPresetRegistryModule, "refreshModelPresetRegistryInBackground")
+			.mockImplementation((_dependencies, onAccepted) => {
+				if (onAccepted) presetPublicationCapture?.push(onAccepted);
+				return async () => {};
+			});
+		restorePresetRegistryRefresh = () => presetRefresh.mockRestore();
 		tempDir = path.join(os.tmpdir(), `pi-sdk-model-selection-${Snowflake.next()}`);
 		fs.mkdirSync(tempDir, { recursive: true });
 		authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
@@ -36,6 +48,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		resetSettingsForTest();
 		await modelRegistry?.dispose();
 		authStorage?.close();
+		restorePresetRegistryRefresh?.();
+		restorePresetRegistryRefresh = undefined;
+		presetPublicationCapture = undefined;
 		if (tempDir && fs.existsSync(tempDir)) {
 			fs.rmSync(tempDir, { recursive: true, force: true });
 		}
@@ -344,6 +359,23 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(session.model?.id).toBe("runtime-global-b");
 		expect(session.thinkingLevel).toBe(Effort.High);
 		await session.dispose();
+	});
+
+	test("does not schedule the real background preset refresh timer", async () => {
+		const timerSpy = vi.spyOn(globalThis, "setTimeout");
+		const timerRegistry = new ModelRegistry(authStorage, path.join(tempDir, "preset-timer-models.yml"), undefined, {
+			agentDir: tempDir,
+		});
+		try {
+			expect(
+				timerSpy.mock.calls.some(
+					call => call[1] === modelPresetRegistryModule.MODEL_PRESET_REGISTRY_STARTUP_DELAY_MS,
+				),
+			).toBe(false);
+		} finally {
+			await timerRegistry.dispose();
+			timerSpy.mockRestore();
+		}
 	});
 
 	test("uses project default role C instead of machine-global B for a fresh session", async () => {
@@ -981,15 +1013,63 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
-	// Captures the real preset-publication callback each registry hands to the background refresher.
+	// Captures the real preset-publication callback each registry hands to the stubbed background refresher.
 	function capturePresetPublications(accepted: Array<() => void>) {
-		return vi
-			.spyOn(modelPresetRegistryModule, "refreshModelPresetRegistryInBackground")
-			.mockImplementation((_dependencies, onAccepted) => {
-				if (onAccepted) accepted.push(onAccepted);
-				return async () => {};
-			});
+		presetPublicationCapture = accepted;
+		return {
+			[Symbol.dispose]() {
+				if (presetPublicationCapture === accepted) presetPublicationCapture = undefined;
+			},
+		};
 	}
+
+	test("preset publication and scoped settings cannot expose a renamed endpoint to an active dispatch", async () => {
+		const accepted: Array<() => void> = [];
+		using _presets = capturePresetPublications(accepted);
+		const file = path.join(tempDir, "lease-models.yml");
+		const write = (baseUrl: string) =>
+			Bun.write(
+				file,
+				JSON.stringify({
+					providers: {
+						gateway: { api: "openai-completions", apiKey: "fixture-key", baseUrl, models: [{ id: "stable" }] },
+					},
+				}),
+			);
+		const previous = "https://gateway.example.test/v1";
+		const next = "https://gateway.example.test/replaced/v1";
+		await write(previous);
+		const registry = new ModelRegistry(authStorage, file);
+		const endpoint = () => registry.find("gateway", "stable")?.baseUrl;
+		try {
+			expect(endpoint()).toBe(previous);
+			const release = registry.reserveModelDispatch();
+			if (!release) throw new Error("Expected an active dispatch");
+			const unlock = await registry.acquirePublicationFence();
+			const written = Promise.withResolvers<void>();
+			let reload: Promise<void> | undefined;
+			try {
+				accepted[0]!();
+				reload = registry.refresh("offline", "dispatch", written.promise);
+				await write(next);
+				written.resolve();
+				unlock();
+				// Let the earlier preset publication run while the dispatch still owns the old catalog.
+				await Bun.sleep(0);
+				expect(endpoint()).toBe(previous);
+				registry.setScopedSettings(Settings.isolated());
+				expect(endpoint()).toBe(previous);
+			} finally {
+				written.resolve();
+				unlock();
+				release();
+				await reload;
+			}
+			expect(endpoint()).toBe(next);
+		} finally {
+			await registry.dispose();
+		}
+	});
 
 	test("preset publication and scoped settings wait through nested saved-model selection", async () => {
 		const accepted: Array<() => void> = [];
@@ -1421,6 +1501,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(providerRequests).toBe(0);
 		} finally {
 			await session?.dispose();
+			await sharedRegistry.dispose();
 			sharedAuth.close();
 			await fixture.cleanup();
 		}
@@ -1754,6 +1835,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		} finally {
 			getApiKeySpy.mockRestore();
+			await modelRegistry.dispose();
 			authStorage.close();
 		}
 	});
@@ -3332,6 +3414,323 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			await commit;
 			await follower;
 			expect(hosts.seen).toEqual([]);
+		});
+
+		test("a commit reload waiting on a stalled holder is bounded without publishing over the lease", async () => {
+			const boundedModelsPath = path.join(tempDir, "bounded-models.yml");
+			const bounded = new ModelRegistry(authStorage, boundedModelsPath, Settings.isolated(), {
+				automaticRefresh: false,
+				commitReloadWaitTimeoutMs: 40,
+			});
+			const writeBounded = async (host: string) => {
+				await Bun.write(
+					boundedModelsPath,
+					JSON.stringify({
+						providers: {
+							"fixture-bounded": {
+								baseUrl: `https://${host}`,
+								api: "openai-responses",
+								auth: "none",
+								models: [{ id: commitModel }],
+							},
+						},
+					}),
+				);
+			};
+			try {
+				await writeBounded(OLD);
+				await bounded.refresh("offline");
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
+
+				const releaseHolder = await bounded.reserveSavedModelRestore(commitScope);
+				try {
+					const written = Promise.withResolvers<void>();
+					const reload = bounded.refresh("offline", commitScope, written.promise);
+					await writeBounded(NEW);
+					written.resolve();
+					await expect(reload).rejects.toThrow(/timed out after 40ms.*not published to the model catalog/);
+					expect(bounded.hasPendingSavedModelCommit()).toBe(false);
+					expect(bounded.hasFailedSavedModelCommit()).toBe(true);
+					expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
+					await expect(bounded.reserveSavedModelRestore(commitScope)).rejects.toThrow("could not be reloaded");
+				} finally {
+					releaseHolder();
+				}
+				// The timed-out reload does not publish late once the holder releases.
+				await Bun.sleep(20);
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
+				// A later successful reload clears the failed commit and publishes the saved configuration.
+				await bounded.refresh("offline");
+				expect(bounded.hasFailedSavedModelCommit()).toBe(false);
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(NEW);
+			} finally {
+				await bounded.dispose();
+			}
+		});
+
+		test("a commit reload waiting on a held dispatch lease is bounded and recovers after release", async () => {
+			const boundedModelsPath = path.join(tempDir, "bounded-dispatch-models.yml");
+			const bounded = new ModelRegistry(authStorage, boundedModelsPath, Settings.isolated(), {
+				automaticRefresh: false,
+				commitReloadWaitTimeoutMs: 40,
+			});
+			const writeBounded = async (host: string) => {
+				await Bun.write(
+					boundedModelsPath,
+					JSON.stringify({
+						providers: {
+							"fixture-bounded": {
+								baseUrl: `https://${host}`,
+								api: "openai-responses",
+								auth: "none",
+								models: [{ id: commitModel }],
+							},
+						},
+					}),
+				);
+			};
+			try {
+				await writeBounded(OLD);
+				await bounded.refresh("offline");
+				const releaseDispatch = bounded.reserveModelDispatch();
+				expect(releaseDispatch).toBeDefined();
+				try {
+					const written = Promise.withResolvers<void>();
+					const reload = bounded.refresh("offline", commitScope, written.promise);
+					await writeBounded(NEW);
+					written.resolve();
+					await expect(reload).rejects.toThrow(/timed out after 40ms/);
+					expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
+					expect(bounded.reserveModelDispatch()).toBeUndefined();
+				} finally {
+					releaseDispatch?.();
+				}
+				await bounded.refresh("offline");
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(NEW);
+			} finally {
+				await bounded.dispose();
+			}
+		});
+
+		test("a commit reload wait is cancellable without publishing over the live holder", async () => {
+			const boundedModelsPath = path.join(tempDir, "bounded-cancel-models.yml");
+			const bounded = new ModelRegistry(authStorage, boundedModelsPath, Settings.isolated(), {
+				automaticRefresh: false,
+				commitReloadWaitTimeoutMs: 5_000,
+			});
+			const writeBounded = async (host: string) => {
+				await Bun.write(
+					boundedModelsPath,
+					JSON.stringify({
+						providers: {
+							"fixture-bounded": {
+								baseUrl: `https://${host}`,
+								api: "openai-responses",
+								auth: "none",
+								models: [{ id: commitModel }],
+							},
+						},
+					}),
+				);
+			};
+			try {
+				await writeBounded(OLD);
+				await bounded.refresh("offline");
+				const releaseHolder = await bounded.reserveSavedModelRestore(commitScope);
+				try {
+					const controller = new AbortController();
+					const written = Promise.withResolvers<void>();
+					const reload = bounded.refresh("offline", commitScope, written.promise, controller.signal);
+					await writeBounded(NEW);
+					written.resolve();
+					controller.abort();
+					await expect(reload).rejects.toThrow(/cancelled.*not published to the model catalog/);
+					expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
+				} finally {
+					releaseHolder();
+				}
+				await bounded.refresh("offline");
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(NEW);
+			} finally {
+				await bounded.dispose();
+			}
+		});
+
+		test("a commit reload timed out behind a held catalog queue rejects promptly and never publishes", async () => {
+			const boundedModelsPath = path.join(tempDir, "bounded-queued-models.yml");
+			const bounded = new ModelRegistry(authStorage, boundedModelsPath, Settings.isolated(), {
+				automaticRefresh: false,
+				commitReloadWaitTimeoutMs: 40,
+			});
+			const writeBounded = async (host: string) => {
+				await Bun.write(
+					boundedModelsPath,
+					JSON.stringify({
+						providers: {
+							"fixture-bounded": {
+								baseUrl: `https://${host}`,
+								api: "openai-responses",
+								auth: "none",
+								models: [{ id: commitModel }],
+							},
+						},
+					}),
+				);
+			};
+			const blocker = Promise.withResolvers<void>();
+			let held: Promise<void> | undefined;
+			let releaseHolder: (() => void) | undefined;
+			try {
+				using _fetch = hookFetch(() => Response.json({ data: [] }));
+				await writeBounded(OLD);
+				await bounded.refresh("offline");
+				held = bounded.refresh("online", undefined, blocker.promise);
+				releaseHolder = await bounded.reserveSavedModelRestore(commitScope);
+				const written = Promise.withResolvers<void>();
+				const reload = bounded.refresh("offline", commitScope, written.promise);
+				await writeBounded(NEW);
+				written.resolve();
+				const started = Date.now();
+				await expect(reload).rejects.toThrow(/timed out after 40ms/);
+				expect(Date.now() - started).toBeLessThan(1_000);
+				expect(bounded.hasPendingSavedModelCommit()).toBe(false);
+				expect(bounded.hasFailedSavedModelCommit()).toBe(true);
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
+				releaseHolder();
+				releaseHolder = undefined;
+				// Releasing the earlier queue entry cannot let the cancelled commit publish later.
+				await writeBounded(OLD);
+				blocker.resolve();
+				await held;
+				await Bun.sleep(20);
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
+			} finally {
+				releaseHolder?.();
+				blocker.resolve();
+				await held?.catch(() => undefined);
+				await bounded.dispose();
+			}
+		});
+
+		test("a commit reload cancelled while queued behind an earlier mutation rejects and never publishes", async () => {
+			const boundedModelsPath = path.join(tempDir, "bounded-queued-cancel-models.yml");
+			const bounded = new ModelRegistry(authStorage, boundedModelsPath, Settings.isolated(), {
+				automaticRefresh: false,
+				commitReloadWaitTimeoutMs: 5_000,
+			});
+			const writeBounded = async (host: string) => {
+				await Bun.write(
+					boundedModelsPath,
+					JSON.stringify({
+						providers: {
+							"fixture-bounded": {
+								baseUrl: `https://${host}`,
+								api: "openai-responses",
+								auth: "none",
+								discovery: { type: "openai-models-list" },
+								models: [{ id: commitModel }],
+							},
+						},
+					}),
+				);
+			};
+			const fetchEntered = Promise.withResolvers<void>();
+			const releaseFetch = Promise.withResolvers<void>();
+			try {
+				using _fetch = hookFetch(async input => {
+					const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+					if (host === OLD) {
+						fetchEntered.resolve();
+						await releaseFetch.promise;
+					}
+					return Response.json({ data: [] });
+				});
+				await writeBounded(OLD);
+				await bounded.refresh("offline");
+				const earlier = bounded.refresh("online");
+				await fetchEntered.promise;
+				const controller = new AbortController();
+				const written = Promise.withResolvers<void>();
+				const reload = bounded.refresh("offline", commitScope, written.promise, controller.signal);
+				await writeBounded(NEW);
+				written.resolve();
+				await Bun.sleep(10);
+				controller.abort();
+				await expect(reload).rejects.toThrow(/cancelled.*not published to the model catalog/);
+				expect(bounded.hasPendingSavedModelCommit()).toBe(false);
+				expect(bounded.hasFailedSavedModelCommit()).toBe(true);
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
+				releaseFetch.resolve();
+				await earlier;
+				await Bun.sleep(10);
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
+				expect(bounded.hasFailedSavedModelCommit()).toBe(true);
+				await bounded.refresh("offline");
+				expect(bounded.hasFailedSavedModelCommit()).toBe(false);
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(NEW);
+			} finally {
+				releaseFetch.resolve();
+				await bounded.dispose();
+			}
+		});
+
+		test("a commit timeout while queued behind an older refresh is not cleared by that older refresh", async () => {
+			const boundedModelsPath = path.join(tempDir, "bounded-queued-timeout-models.yml");
+			const bounded = new ModelRegistry(authStorage, boundedModelsPath, Settings.isolated(), {
+				automaticRefresh: false,
+				commitReloadWaitTimeoutMs: 40,
+			});
+			const writeBounded = async (host: string) => {
+				await Bun.write(
+					boundedModelsPath,
+					JSON.stringify({
+						providers: {
+							"fixture-bounded": {
+								baseUrl: `https://${host}`,
+								api: "openai-responses",
+								auth: "none",
+								discovery: { type: "openai-models-list" },
+								models: [{ id: commitModel }],
+							},
+						},
+					}),
+				);
+			};
+			const fetchEntered = Promise.withResolvers<void>();
+			const releaseFetch = Promise.withResolvers<void>();
+			try {
+				using _fetch = hookFetch(async input => {
+					const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+					if (host === OLD) {
+						fetchEntered.resolve();
+						await releaseFetch.promise;
+					}
+					return Response.json({ data: [] });
+				});
+				await writeBounded(OLD);
+				await bounded.refresh("offline");
+				const earlier = bounded.refresh("online");
+				await fetchEntered.promise;
+				const written = Promise.withResolvers<void>();
+				const reload = bounded.refresh("offline", commitScope, written.promise);
+				await writeBounded(NEW);
+				written.resolve();
+				await expect(reload).rejects.toThrow(/timed out after 40ms/);
+				expect(bounded.hasFailedSavedModelCommit()).toBe(true);
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
+				releaseFetch.resolve();
+				await earlier;
+				expect(bounded.hasFailedSavedModelCommit()).toBe(true);
+				expect(bounded.reserveModelDispatch()).toBeUndefined();
+				await expect(bounded.reserveSavedModelRestore(commitScope)).rejects.toThrow("could not be reloaded");
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
+				await bounded.refresh("offline");
+				expect(bounded.hasFailedSavedModelCommit()).toBe(false);
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(NEW);
+			} finally {
+				releaseFetch.resolve();
+				await bounded.dispose();
+			}
 		});
 
 		test("without a restore, a refresh started right before a settings swap runs under the swapped settings", async () => {

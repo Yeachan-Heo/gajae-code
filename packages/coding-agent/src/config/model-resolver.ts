@@ -163,20 +163,23 @@ function getOpenRouterFallbackModelIds(modelId: string): string[] {
 	return orderedCandidates;
 }
 
-const requestedIdAliasSources = new WeakMap<Model<Api>, Model<Api>>();
+// Provenance from an OpenRouter route/date-suffix alias clone back to the published catalog row
+// it was derived from. ModelRegistry uses this to keep the alias catalog-owned across refreshes.
+const resolverAliasSources = new WeakMap<Model<Api>, Model<Api>>();
 
+/** The published source row behind a resolver-created alias clone, if `model` is one. */
 export function getResolverAliasSource(model: Model<Api>): Model<Api> | undefined {
-	return requestedIdAliasSources.get(model);
+	return resolverAliasSources.get(model);
 }
 
 function cloneModelWithRequestedId(model: Model<Api>, requestedId: string): Model<Api> {
-	const cloned: Model<Api> = {
+	const clone: Model<Api> = {
 		...model,
 		id: requestedId,
 		...(model.name === model.id ? { name: requestedId } : {}),
 	};
-	requestedIdAliasSources.set(cloned, model);
-	return cloned;
+	resolverAliasSources.set(clone, model);
+	return clone;
 }
 
 const providerModelIndexes = new WeakMap<

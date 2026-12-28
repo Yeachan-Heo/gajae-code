@@ -285,6 +285,8 @@ interface ProviderPreset {
 	modelOverrides?: Readonly<Record<string, ModelOverride>>;
 	compat?: ProviderCompatConfig;
 	discovery?: ProviderDiscovery;
+	/** Skip inferred OpenAI-compatible `/v1/models` discovery for a fixed seeded catalog. */
+	disableImplicitDiscovery?: boolean;
 	/**
 	 * Parameterized presets (proxy gateways) do not hardcode a base URL or an
 	 * unoverridable apiKeyEnv: the caller must supply `--base-url` and may
@@ -645,6 +647,7 @@ function resolvePresetInput(input: ProviderSetupInput): {
 	api: ProviderSetupApi;
 	compat?: ProviderCompatConfig;
 	discovery?: ProviderDiscovery;
+	disableImplicitDiscovery?: boolean;
 	requestedDiscovery: boolean;
 } {
 	const preset = input.preset ? findProviderPreset(input.preset) : undefined;
@@ -714,6 +717,7 @@ function resolvePresetInput(input: ProviderSetupInput): {
 		api: preset?.api ?? input.api ?? apiForCompatibility(compatibility),
 		compat: preset?.compat,
 		discovery: preset?.discovery,
+		disableImplicitDiscovery: preset?.disableImplicitDiscovery,
 		requestedDiscovery: input.discover === true,
 	};
 }
@@ -865,6 +869,7 @@ function validateSetupInput(input: ProviderSetupInput): {
 	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
 	modelOverrides?: Readonly<Record<string, ModelOverride>>;
 	discovery?: ProviderDiscovery;
+	disableImplicitDiscovery?: boolean;
 	preset?: ProviderPreset;
 } {
 	const resolved = resolvePresetInput(input);
@@ -935,6 +940,7 @@ function validateSetupInput(input: ProviderSetupInput): {
 		modelOverrides: resolved.modelOverrides,
 		compat: resolved.compat,
 		discovery,
+		disableImplicitDiscovery: resolved.disableImplicitDiscovery,
 		preset: resolved.preset,
 	};
 }
@@ -1214,6 +1220,7 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 	if (validated.compat) provider.compat = validated.compat;
 	if (validated.modelOverrides) provider.modelOverrides = { ...validated.modelOverrides };
 	if (validated.discovery) provider.discovery = validated.discovery;
+	if (validated.disableImplicitDiscovery) provider.disableImplicitDiscovery = true;
 	if (validated.credentialSource === "env") {
 		provider.apiKeyEnv = validated.apiKey;
 	} else {
@@ -1700,13 +1707,69 @@ export async function probeOpenAIModelsList(input: ProviderDiscoveryProbeInput):
 }
 
 export interface DiscoveryCatalogRefresher {
-	refresh(mode: "offline" | "online" | "online-if-uncached", credentialSessionId?: string): Promise<void>;
+	refresh(
+		mode: "offline" | "online" | "online-if-uncached",
+		credentialSessionId?: string,
+		after?: Promise<unknown>,
+	): Promise<void>;
 	refreshProvider(
 		providerId: string,
 		strategy?: "offline" | "online" | "online-if-uncached",
 		credentialSessionId?: string,
 	): Promise<void>;
 	getProviderDiscoveryState(providerId: string): { status: string; error?: string } | undefined;
+}
+
+export type CommitReload = { hold(): void; release(): void; reload(): Promise<void> };
+
+/**
+ * Take the catalog queue slot synchronously before rename, closing dispatch admission.
+ * The registry waits for earlier leases and for release after credential publication or
+ * rollback. Observe failures even when a failed write skips the caller's reload().
+ */
+export function reloadAtCommit(
+	registry: Pick<DiscoveryCatalogRefresher, "refresh">,
+	credentialSessionId?: string,
+): CommitReload {
+	const written = Promise.withResolvers<void>();
+	let queued: Promise<void> | undefined;
+	return {
+		hold: () => {
+			if (queued) return;
+			queued = registry.refresh("offline", credentialSessionId, written.promise);
+			queued.catch(() => undefined);
+		},
+		release: () => written.resolve(),
+		reload: () => queued ?? registry.refresh("offline", credentialSessionId),
+	};
+}
+
+export async function addLiveApiCompatibleProvider(
+	input: Omit<ProviderSetupInput, "commit" | "beforeCommit">,
+	registry: DiscoveryCatalogRefresher & { getError(): { id: string; message: string } | undefined },
+	credentialSessionId?: string,
+): Promise<{ result: ProviderSetupResult; recoveryHint: string | null }> {
+	const commit = reloadAtCommit(registry, credentialSessionId);
+	const result = await addApiCompatibleProvider({
+		...input,
+		commit: rename => {
+			commit.hold();
+			rename();
+		},
+	}).finally(commit.release);
+	let recoveryHint: string | null = null;
+	if (result.discoveryEnabled && !result.preset) {
+		recoveryHint = await reloadAndRefreshDiscoveryCatalog(
+			registry,
+			result.providerId,
+			credentialSessionId,
+			commit.reload(),
+		);
+	} else {
+		await commit.reload();
+	}
+	assertProviderConfigLoaded(registry, result.providerId, result.modelsPath, result.credentialSource);
+	return { result, recoveryHint };
 }
 
 /**
@@ -1723,8 +1786,9 @@ export async function reloadAndRefreshDiscoveryCatalog(
 	registry: DiscoveryCatalogRefresher,
 	providerId: string,
 	credentialSessionId?: string,
+	reload = registry.refresh("offline", credentialSessionId),
 ): Promise<string | null> {
-	await registry.refresh("offline", credentialSessionId);
+	await reload;
 	try {
 		await registry.refreshProvider(providerId, "online", credentialSessionId);
 	} catch {

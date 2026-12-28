@@ -89,6 +89,7 @@ import {
 	isOwnedAttemptRegistrationIncomplete,
 	settleOwnedWork,
 } from "../../session/terminal-abort";
+import { isLocalModelRefusal, MODEL_UNAVAILABLE_CODE } from "../../setup/model-onboarding-guidance";
 import { parseThinkingLevel } from "../../thinking";
 import type {
 	AskAnswerRequest,
@@ -175,8 +176,10 @@ import {
 	assistantFailureCode,
 	failedPromptOutcome,
 	formatPromptFailureForLocalLog,
+	hasLocalRefusalEvidence,
 	isSafePromptFailureCode,
 	PROMPT_FAILURE_MESSAGE_DEADLINE,
+	promptFailureCategory,
 	providerDiagnosticField,
 	publishedPromptFailure,
 	sanitizePromptFailure,
@@ -284,6 +287,54 @@ export function notificationInboundAdmission(input: {
 		return { outcome: "drop", reason: "policy_suspended" };
 	}
 	return { outcome: "accept" };
+}
+
+interface TerminalAssistantFailure {
+	stopReason?: unknown;
+	errorCode?: unknown;
+	errorStatus?: unknown;
+	transportFailure?: { providerCode?: unknown; status?: unknown };
+}
+
+function assistantHttpStatus(assistant: TerminalAssistantFailure): number | undefined {
+	for (const field of ["errorStatus", "transportFailure"] as const) {
+		try {
+			const status = field === "errorStatus" ? assistant.errorStatus : assistant.transportFailure?.status;
+			if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) return status;
+		} catch {
+			// An untrusted accessor cannot prevent terminalization or hide the other status source.
+		}
+	}
+	return undefined;
+}
+
+/** Keep the legacy error discriminator separate from the retry classifier. */
+export function terminalAssistantFailureCodes(assistant: TerminalAssistantFailure | undefined): {
+	localRefusal: boolean;
+	modelFailureCode?: string;
+	providerCode: string | undefined;
+} {
+	if (isLocalModelRefusal(assistant)) {
+		return { localRefusal: true, modelFailureCode: MODEL_UNAVAILABLE_CODE, providerCode: MODEL_UNAVAILABLE_CODE };
+	}
+	let providerCode = assistantFailureCode(assistant);
+	if (assistant?.stopReason === "error") {
+		try {
+			if (
+				assistant.errorCode === MODEL_UNAVAILABLE_CODE ||
+				assistant.transportFailure?.providerCode === MODEL_UNAVAILABLE_CODE
+			) {
+				if (promptFailureCategory(providerCode, "agent_failed") !== "provider_transport") {
+					const status = assistantHttpStatus(assistant);
+					providerCode = status !== undefined && status >= 500 ? `provider_http_${status}` : "provider_rejected";
+				}
+				return { localRefusal: false, modelFailureCode: "provider_rejected", providerCode };
+			}
+		} catch {
+			// Untrusted adapter accessors cannot prevent terminalization.
+		}
+	}
+	return { localRefusal: false, providerCode };
 }
 
 const PROMPT_SETTLEMENT_DIAGNOSTIC_ENTRY_LIMIT = 8;
@@ -7478,6 +7529,7 @@ export function createNotificationsExtension(
 				code: "prompt_failed",
 				provenance: "agent_failed",
 				providerCode: sanitized.code,
+				localRefusal: hasLocalRefusalEvidence(sanitized),
 				evidence: {},
 			});
 			// This rejection bypasses `agent_end`, so record its local-only reason at
@@ -11430,6 +11482,8 @@ export function createNotificationsExtension(
 				| { stopReason?: "error" | "aborted"; errorMessage?: unknown; errorKind?: unknown; errorCode?: unknown }
 				| undefined;
 			const pendingOutcome = rt.peekPromptPendingOutcome(correlation);
+			// Only a session-marked assistant may publish the reserved recovery signal.
+			let modelFailureCode: string | undefined;
 			let outcome: SdkPromptTerminalOutcome;
 			if (pendingOutcome) outcome = pendingOutcome;
 			else if (finalAssistant?.stopReason === "length")
@@ -11449,11 +11503,14 @@ export function createNotificationsExtension(
 				// The provider/agent's own bounded classifier travels on the terminal
 				// assistant message; the phase is finalized against the durable record
 				// (startedAt) when the outcome is claimed.
-				const providerCode = assistantFailureCode(terminalAssistant);
+				const codes = terminalAssistantFailureCodes(terminalAssistant);
+				modelFailureCode = codes.modelFailureCode;
+				const { localRefusal, providerCode } = codes;
 				outcome = failedPromptOutcome({
 					code: "prompt_failed",
 					provenance: "agent_failed",
 					...(providerCode !== undefined ? { providerCode } : {}),
+					localRefusal,
 					evidence: {},
 					// The terminal assistant carries the adapter's already validated DTO
 					// alongside its bounded classifier; revalidation in failedPromptOutcome
@@ -11474,7 +11531,7 @@ export function createNotificationsExtension(
 				event.stopReason === "cancelled"
 					? "cancelled"
 					: terminalAssistant?.stopReason === "error"
-						? "agent_error"
+						? (modelFailureCode ?? "agent_error")
 						: terminalAssistant?.stopReason === "aborted"
 							? "aborted"
 							: undefined;

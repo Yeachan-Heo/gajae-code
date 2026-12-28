@@ -371,7 +371,7 @@ export class ProcessTerminal implements Terminal {
 	#mode2031DebounceTimer?: Timer;
 	#progressTimer?: ReturnType<typeof setInterval>;
 	#mouseEnabled = false;
-	#started = false;
+	#started: boolean | undefined; // undefined before the first start; false after stop().
 
 	get isProcessTerminal(): boolean {
 		return true;
@@ -408,6 +408,7 @@ export class ProcessTerminal implements Terminal {
 	start(onInput: (data: string) => void, onResize: () => void): void {
 		this.#inputHandler = onInput;
 		this.#resizeHandler = onResize;
+		const restarting = this.#started === false;
 		this.#started = true;
 
 		// Register for emergency cleanup
@@ -438,7 +439,18 @@ export class ProcessTerminal implements Terminal {
 				: "\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[?1007l",
 		);
 
-		// Set up resize handler immediately
+		// On Windows Bun's getWindowSize() still returns the pre-suspend
+		// dimensions until the queued console resize event runs. Refresh the
+		// TTY cache before attaching our listener or painting the first frame.
+		if (
+			restarting &&
+			process.platform === "win32" &&
+			process.stdout.isTTY &&
+			"_refreshSize" in process.stdout &&
+			typeof process.stdout._refreshSize === "function"
+		) {
+			process.stdout._refreshSize();
+		}
 		process.stdout.on("resize", this.#resizeHandler);
 		if (this.#stdoutErrorHandlerCleanupTimer) {
 			clearTimeout(this.#stdoutErrorHandlerCleanupTimer);

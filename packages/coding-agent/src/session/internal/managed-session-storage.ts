@@ -2830,7 +2830,11 @@ export class ManagedSessionDescendantStore {
 		const resolved = this.#resolve(relativePath);
 		if (this.#authority) {
 			this.#assertBound();
-			const published = this.#publishRetainedNoReplace(this.#relative(resolved), bytes, !!onPublished);
+			const published = this.#publishRetainedNoReplace(
+				this.#relative(resolved),
+				bytes,
+				onPublished ? "capture" : undefined,
+			);
 			if (published) onPublished?.(published);
 			this.#assertBound();
 			return;
@@ -2846,11 +2850,11 @@ export class ManagedSessionDescendantStore {
 		this.#assertBound();
 	}
 
-	publishNoReplaceSync(relativePath: string, bytes: Uint8Array): void {
+	publishNoReplaceSync(relativePath: string, bytes: Uint8Array, mode?: "artifact-id-control"): void {
 		this.#beforeMutation();
 		const resolved = this.#resolve(relativePath);
 		this.#assertBound();
-		if (this.#authority) this.#publishRetainedNoReplace(this.#relative(resolved), bytes);
+		if (this.#authority) this.#publishRetainedNoReplace(this.#relative(resolved), bytes, mode);
 		else publishManagedFileOrReceiptSync(resolved, bytes, this.#root, this.#policy, this.#subtreeRoot);
 		this.#assertBound();
 	}
@@ -3027,7 +3031,9 @@ export class ManagedSessionDescendantStore {
 			);
 			return;
 		}
-		const replaced = (this.#authority as RecoveryFsRoot & RetainedManagedReplacer).replaceManaged(
+		const replace = control ? this.#authority.replaceManagedAtomicOwnerOnly : this.#authority.replaceManaged;
+		const replaced = replace.call(
+			this.#authority,
 			this.#relative(resolved),
 			bytes,
 			expected.identity.dev.toString(),
@@ -3037,6 +3043,10 @@ export class ManagedSessionDescendantStore {
 			expected.identity.ctimeNs.toString(),
 			expected.identity.sha256,
 		);
+		if (control && !replaced.ok) {
+			if (replaced.code === "atomic_unavailable") throw new Error("artifact_id_control_atomic_replace_unavailable");
+			if (replaced.code === "identity_mismatch") throw new Error("managed_replace_identity_mismatch");
+		}
 		if (!replaced.ok) throw new Error(replaced.code ?? "managed_replace_failed");
 		this.#assertBound();
 	}
@@ -3266,9 +3276,18 @@ export class ManagedSessionDescendantStore {
 	#publishRetainedNoReplace(
 		relative: string,
 		bytes: Uint8Array,
-		capturePublished = false,
+		mode?: "capture" | "artifact-id-control",
 	): ManagedFileSnapshot["identity"] {
 		if (!this.#authority) throw new Error("Managed descendant authority is unavailable");
+		const capturePublished = mode === "capture";
+		// Retained control has no durable receipt for recovering a second name
+		// if a publisher dies between linkat and unlinkat. Never create that pair.
+		const rename =
+			mode === "artifact-id-control"
+				? this.#authority.renameManagedFileAtomicNoReplace
+				: this.#authority.renameManagedFileNoReplace;
+		if (mode === "artifact-id-control" && typeof rename !== "function")
+			throw new Error("artifact_id_control_atomic_publish_unavailable");
 		const separator = relative.lastIndexOf("/");
 		const parent = separator < 0 ? "" : relative.slice(0, separator);
 		const temporaryName = `.gjc-publish-${process.pid}-${randomUUID()}`;
@@ -3305,7 +3324,8 @@ export class ManagedSessionDescendantStore {
 			);
 			if (!synced.ok) throw new Error(synced.code ?? "managed_publish_fsync_failed");
 			renameAttempted = true;
-			const published = this.#authority.renameManagedFileNoReplace(
+			const published = rename.call(
+				this.#authority,
 				temporary,
 				relative,
 				captured.identity.dev,
@@ -3322,6 +3342,9 @@ export class ManagedSessionDescendantStore {
 				? publicationIdentity(outcome, source, expectedDigest)
 				: { ...source, sha256: expectedDigest };
 		} catch (error) {
+			// Even a known refusal must not send a control candidate through
+			// removeManaged: its quarantine can fall back to linkat on this mount.
+			if (mode === "artifact-id-control") throw error;
 			// A committed or unknown native outcome is evidence, not authorization to
 			// probe or remove the destination. Only a validated pre-mutation result
 			// may clean this operation's still-named staging object.
@@ -3771,15 +3794,30 @@ export class ManagedSessionDescendantStore {
 		};
 	}
 
+	/** Require a dedicated counter root and an implementation that never falls back to an unlocked rename. */
+	assertArtifactCounterSupported(): void {
+		this.#assertWritable();
+		this.verifyRootSecurity();
+		if (
+			(process.platform !== "darwin" && process.platform !== "linux") ||
+			(this.#authority &&
+				(this.#authorityBaseDir !== this.#baseDir ||
+					typeof this.#authority.replaceManagedAtomicOwnerOnly !== "function"))
+		) {
+			throw new Error("artifact_id_control_atomic_replace_unavailable");
+		}
+	}
+
 	/**
 	 * An interrupted POSIX exchange can leave the published counter linked to
 	 * its staging name. A normal single-link read cannot reach reconciliation.
 	 * Only a bound receipt from a dead publisher authorizes removing that alias.
 	 */
-	recoverArtifactCounterAlias(recordBytes: number): void {
-		this.#assertWritable();
-		this.verifyRootSecurity();
-		if (this.#authority) throw new Error("artifact_id_control_atomic_replace_unavailable");
+	prepareArtifactCounterRead(recordBytes: number): void {
+		this.assertArtifactCounterSupported();
+		// Retained atomic exchange never creates an alias of the live counter. Do not
+		// interpret path-backed cleanup receipts under retained authority.
+		if (this.#authority) return;
 		const destination = this.#resolve("next-id");
 		const named = fs.lstatSync(destination, { bigint: true, throwIfNoEntry: false });
 		if (!named?.isFile() || named.nlink !== 2n || named.size !== BigInt(recordBytes)) return;

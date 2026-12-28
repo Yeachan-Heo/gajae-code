@@ -567,6 +567,8 @@ export declare class RecoveryFsRoot {
    * authorization.
    */
   replaceManaged(relativePath: string, data: Uint8Array, expectedDev: string, expectedIno: string, expectedSize: string, expectedMtimeNs: string, expectedCtimeNs: string, expectedSha256: string): RecoveryFsResult
+  /** Exchange a fixed-width owner-only control leaf without a link fallback. */
+  replaceManagedAtomicOwnerOnly(relativePath: string, data: Uint8Array, expectedDev: string, expectedIno: string, expectedSize: string, expectedMtimeNs: string, expectedCtimeNs: string, expectedSha256: string): RecoveryFsResult
   /**
    * Synchronously append one record to an exact retained managed file without
    * replacing its inode or creating recovery copies.
@@ -585,6 +587,8 @@ export declare class RecoveryFsRoot {
    * rename, and the move is rolled back on a mismatch.
    */
   renameManagedFileNoReplace(sourceRelativePath: string, destinationRelativePath: string, expectedDev: string, expectedIno: string, expectedSize: string, expectedMtimeNs: string, expectedCtimeNs: string, expectedSha256: string): RecoveryFsPublishResult
+  /** Issue a direct-child control file without ever creating a second link. */
+  renameManagedFileAtomicNoReplace(sourceRelativePath: string, destinationRelativePath: string, expectedDev: string, expectedIno: string, expectedSize: string, expectedMtimeNs: string, expectedCtimeNs: string, expectedSha256: string): RecoveryFsPublishResult
   /**
    * Retain the descriptor before queueing so a later close cannot revoke
    * this move or block on its hashing, rename, and durability checks.
