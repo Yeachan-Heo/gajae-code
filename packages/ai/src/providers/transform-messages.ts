@@ -259,7 +259,14 @@ export function transformMessages<TApi extends Api>(
 		if (msg.role === "toolResult") {
 			// The Codex serializer already projected any authorized sampled frames. Other
 			// transports only replay this as an ordinary text function result.
-			if (msg.providerMetadata?.codex || (msg.providerMetadata?.type === "audio_read" && !supportsAudio))
+			const metadata = msg.providerMetadata;
+			const videoFileUnused =
+				metadata?.type === "video_file" &&
+				(!supportsVideo ||
+					msg.toolName !== "read" ||
+					msg.isError ||
+					metadata.output?.reference?.codexPreview !== undefined);
+			if (metadata?.codex || (metadata?.type === "audio_read" && !supportsAudio) || videoFileUnused)
 				msg = { ...msg, providerMetadata: undefined };
 			const normalizedId = toolCallIdMap.get(msg.toolCallId);
 			if (normalizedId && normalizedId !== msg.toolCallId) {

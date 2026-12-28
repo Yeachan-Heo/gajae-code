@@ -872,6 +872,12 @@ export interface VideoReadMediaWireOutput {
 
 export type ToolResultProviderMetadata = (
 	| { type: "audio_read"; execution: "client"; output: AudioAttachment }
+	/** Ordinary read result. Keep its local reference and selected images out of generic tool content. */
+	| {
+			type: "video_file";
+			execution: "client";
+			output: { reference: VideoReferenceContent; frames?: NonNullable<VideoReadMediaWireOutput["frames"]> };
+	  }
 	| { type: "video_metadata"; execution: "client"; output: VideoMetadataWireOutput | string }
 	| { type: "video_read"; execution: "client"; output: VideoReadMediaWireOutput | string }
 ) & {

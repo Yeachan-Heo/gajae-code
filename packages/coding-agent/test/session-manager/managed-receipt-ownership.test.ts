@@ -498,7 +498,10 @@ describe("managed artifact completion receipt resume", () => {
 				root.replace(/\.removing$/, "-historical.removing"),
 			);
 			expect(retainedRoot.endsWith("-historical.removing")).toBe(true);
-			fs.rmSync(retainedRoot, { recursive: true, force: true });
+			// Keep the old inode allocated outside the managed tree until the replacement is checked.
+			// Removing it first can recycle its identity and exercise the payload guard instead.
+			fs.renameSync(retainedRoot, path.join(fixture.cwd, "displaced-root"));
+			expect(fs.existsSync(retainedRoot)).toBe(false);
 			expect(fs.existsSync(fixture.transcript)).toBe(true);
 			let replaced = false;
 			const previousHook = ManagedSessionScopeTestHooks.beforeVerifiedDelete;
@@ -593,7 +596,7 @@ describe("managed artifact completion receipt resume", () => {
 	it("rejects a replaced receipt-bound removing root before transcript deletion", async () => {
 		const fixture = await managedDeletionFixture();
 		const { retainedRoot } = await interruptAfterScrubbedRemovingArtifacts(fixture);
-		fs.rmSync(retainedRoot, { recursive: true, force: true });
+		fs.renameSync(retainedRoot, path.join(fixture.cwd, "displaced-root"));
 		fs.mkdirSync(retainedRoot, { recursive: true });
 		await Bun.write(path.join(retainedRoot, "replacement.txt"), "replacement payload");
 		expect(fs.existsSync(fixture.transcript)).toBe(true);

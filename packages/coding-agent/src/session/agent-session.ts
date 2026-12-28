@@ -5400,6 +5400,7 @@ export class AgentSession {
 	/** MCP tool names skipped because a non-MCP tool already holds them. */
 	#startupTurnBarrier: Promise<void> | undefined;
 	#startupTurnBarrierPending = false;
+	#startupCatalogAwaited = false;
 	#pendingPythonMessages: Array<{
 		message: PythonExecutionMessage;
 		onPersisted?: () => void;
@@ -5904,6 +5905,10 @@ export class AgentSession {
 
 	#providerSessionState = new Map<string, ProviderSessionState>();
 	#temporaryProviderSessionScopes: TemporaryProviderSessionScopeRecord[] = [];
+	/** Active maintenance one-shot calls that may still be streaming over session provider state. */
+	#activeMaintenanceProviderCalls = 0;
+	/** Provider session states retired during active maintenance; closed once all maintenance settles. */
+	readonly #deferredProviderSessionCloses = new Map<ProviderSessionState, { providerKey: string; reason: string }>();
 
 	/**
 	 * Provider keys for which the Anthropic fast-mode auto-fallback fired this
@@ -6778,6 +6783,18 @@ export class AgentSession {
 				: this.#disposeAbortController.signal;
 			try {
 				await awaitPromptInvocationPreflight(this.#awaitStartupTurnBarrier(startupSignal), startupSignal);
+				// Codex's account-scoped catalog appears only after startup discovery. Let it publish
+				// before the first Codex turn; prompt admission then rebinds the model to the current row.
+				const model = this.model;
+				if (
+					!this.#startupCatalogAwaited &&
+					model?.provider === "openai-codex" &&
+					this.#modelRegistry.isCatalogModel?.(model)
+				) {
+					const discovery = this.#modelRegistry.pendingStartupDiscovery?.(this.credentialSessionId);
+					if (discovery) await awaitPromptInvocationPreflight(discovery, startupSignal);
+					this.#startupCatalogAwaited = true;
+				}
 			} catch (error) {
 				// An idle delivery is unrecoverable in exactly two cases: the session is being
 				// torn down, or startup readiness itself rejected (the barrier stays rejected
@@ -16278,6 +16295,7 @@ export class AgentSession {
 			this.#detachPersistErrorObserver(this.sessionManager);
 		}
 		this.#closeAllProviderSessions("dispose");
+		this.#flushDeferredProviderSessionCloses();
 		const hindsightState = this.getHindsightSessionState();
 		await awaitDisposeStep("hindsight state", hindsightState?.dispose() ?? Promise.resolve());
 		this.setHindsightSessionState(undefined);
@@ -16416,6 +16434,16 @@ export class AgentSession {
 	}
 
 	#closeProviderState(state: ProviderSessionState, providerKey: string, reason: string): void {
+		if (this.#activeMaintenanceProviderCalls > 0) {
+			if (!this.#deferredProviderSessionCloses.has(state)) {
+				this.#deferredProviderSessionCloses.set(state, { providerKey, reason });
+			}
+			return;
+		}
+		this.#closeProviderStateNow(state, providerKey, reason);
+	}
+
+	#closeProviderStateNow(state: ProviderSessionState, providerKey: string, reason: string): void {
 		try {
 			state.close();
 		} catch (error) {
@@ -16426,6 +16454,15 @@ export class AgentSession {
 				reason,
 				error: safeErrorDescription(error),
 			});
+		}
+	}
+
+	#flushDeferredProviderSessionCloses(): void {
+		if (this.#deferredProviderSessionCloses.size === 0) return;
+		const deferred = [...this.#deferredProviderSessionCloses];
+		this.#deferredProviderSessionCloses.clear();
+		for (const [state, { providerKey, reason }] of deferred) {
+			this.#closeProviderStateNow(state, providerKey, reason);
 		}
 	}
 
@@ -17897,6 +17934,14 @@ export class AgentSession {
 		return this.#allowsVideoRead(this.model) && this.agent.state.tools.some(tool => tool.name === "video_read");
 	}
 
+	/** Reading a workspace video requires an active, built-in video tool on its original transport. */
+	canReadVideo(): boolean {
+		const model = this.model;
+		if (this.#trustedPromptOnly || !model || !this.#canAttachVideo()) return false;
+		const baseUrl = this.#modelRegistry.getProviderBaseUrl?.(model.provider);
+		return !baseUrl || modelSupportsVideoAttachments({ ...model, baseUrl });
+	}
+
 	canReadAudio(): boolean {
 		const model = this.model;
 		return (
@@ -17957,7 +18002,13 @@ export class AgentSession {
 		this.#assertPromptAdmissionFence(fence);
 		// Older input_audio can be evicted at replay. Within this turn, mentions follow explicit
 		// attachments on the wire, so reserve their bytes first and restore prompt order below.
-		const budget = admissionBudget ?? getVideoMediaBudget(this.messages, "audio-admission");
+		const budget =
+			admissionBudget ??
+			getVideoMediaBudget(
+				this.messages,
+				"audio-admission",
+				modelSupportsCodexVideoFrames(this.model) ? "codex" : "native",
+			);
 		const mentioned: AudioAttachment[] = [];
 		const diagnostics: string[] = [];
 		if (mentionPaths.length > 0) {
@@ -23060,7 +23111,11 @@ export class AgentSession {
 					const explicitAudio = genuineUserPrompt ? options?.audioAttachments : undefined;
 					const audioBudget =
 						genuineUserPrompt && (explicitAudio?.length || fileMentions.length) && this.canReadAudio()
-							? getVideoMediaBudget(this.messages, "audio-admission")
+							? getVideoMediaBudget(
+									this.messages,
+									"audio-admission",
+									modelSupportsCodexVideoFrames(this.model) ? "codex" : "native",
+								)
 							: undefined;
 					if (fileMentions.length === 0 && this.sessionManager.isFilesystemConfined() && genuineUserPrompt) {
 						const confinedAudioMentions = allFileMentions.filter(mention => this.#isAudioMentionPath(mention));
@@ -33131,27 +33186,29 @@ export class AgentSession {
 					credentialSnapshot,
 					handoffSignal,
 				);
-				handoffText = await generateHandoff(
-					this.#withoutEphemeralCustomMessages(this.agent.state.messages),
-					model,
-					apiKey,
-					{
-						...this.#maintenanceProviderTransport(),
-						...(onProviderDispatch ? { onProviderDispatch } : {}),
-						authCredentialType: this.#modelRegistry.getSessionCredentialType(
-							model.provider,
-							this.credentialSessionId,
-						),
-						systemPrompt: this.#baseSystemPrompt,
-						tools: this.agent.state.tools,
-						customInstructions,
-						promptExtension: this.settings.get("compaction.handoffPromptExtension") || undefined,
-						convertToLlm: messages => this.#summaryConvertToLlm(messages),
-						initiatorOverride: "agent",
-						metadata: this.agent.metadataForProvider(model.provider),
-						telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
-					},
-					handoffSignal,
+				handoffText = await this.#withMaintenanceProviderLease(() =>
+					generateHandoff(
+						this.#withoutEphemeralCustomMessages(this.agent.state.messages),
+						model,
+						apiKey,
+						{
+							...this.#maintenanceProviderTransport(),
+							...(onProviderDispatch ? { onProviderDispatch } : {}),
+							authCredentialType: this.#modelRegistry.getSessionCredentialType(
+								model.provider,
+								this.credentialSessionId,
+							),
+							systemPrompt: this.#baseSystemPrompt,
+							tools: this.agent.state.tools,
+							customInstructions,
+							promptExtension: this.settings.get("compaction.handoffPromptExtension") || undefined,
+							convertToLlm: messages => this.#summaryConvertToLlm(messages),
+							initiatorOverride: "agent",
+							metadata: this.agent.metadataForProvider(model.provider),
+							telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
+						},
+						handoffSignal,
+					),
 				);
 			} finally {
 				releaseModelDispatch?.();
@@ -33221,7 +33278,12 @@ export class AgentSession {
 				prepared = await this.sessionManager.prepareNewSession(
 					previousSessionFile ? { parentSession: previousSessionFile } : undefined,
 				);
-				if (model) this.sessionManager.appendPreparedModelChange(prepared, `${model.provider}/${model.id}`);
+				const successorModel = this.model ?? model;
+				if (successorModel)
+					this.sessionManager.appendPreparedModelChange(
+						prepared,
+						`${successorModel.provider}/${successorModel.id}`,
+					);
 				this.sessionManager.appendPreparedThinkingLevelChange(prepared, this.thinkingLevel);
 				this.sessionManager.appendPreparedServiceTierChange(prepared, this.serviceTier ?? null);
 				this.sessionManager.appendPreparedCustomMessageEntry(
@@ -33249,6 +33311,14 @@ export class AgentSession {
 					this.sessionManager.commitPreparedNewSession(prepared);
 					this.retireSessionAgentModelOverrides();
 				} else this.#commitPreparedSessionWithExactMcpBoundary(prepared);
+				// Default-model selection is not fenced by the handoff transition: a user
+				// can switch again while successor persistence/readiness awaits. Record
+				// the committed live model so the successor default matches the live
+				// session and resume consumers restore the latest selection.
+				const committedModel = this.model ?? model;
+				if (!modelsAreEqual(committedModel, successorModel)) {
+					this.sessionManager.appendModelChange(`${committedModel.provider}/${committedModel.id}`);
+				}
 				retiredSessionAgentModelRevision = this.#sessionAgentModelSelectionRevision;
 				this.#commitSessionTransition();
 				await exactRetirement?.commit();
@@ -35310,6 +35380,22 @@ export class AgentSession {
 	}
 
 	/**
+	 * Run a maintenance one-shot call while deferring provider-session closes:
+	 * a model switch during the call retires the old state from the session map
+	 * (new turns get a fresh state) but leaves the in-flight WebSocket alive until
+	 * the maintenance call settles.
+	 */
+	async #withMaintenanceProviderLease<T>(run: () => Promise<T>): Promise<T> {
+		this.#activeMaintenanceProviderCalls++;
+		try {
+			return await run();
+		} finally {
+			this.#activeMaintenanceProviderCalls--;
+			if (this.#activeMaintenanceProviderCalls === 0) this.#flushDeferredProviderSessionCloses();
+		}
+	}
+
+	/**
 	 * Transport-affinity fields forwarded into local maintenance one-shot LLM
 	 * calls (compaction, handoff, branch summary) so they reuse the live turn's
 	 * provider session state and configured WebSocket transport preference
@@ -35690,21 +35776,23 @@ export class AgentSession {
 				try {
 					const liveProviderContext =
 						options?.buildProviderContext ?? this.#compactionProviderContextForCandidate(candidate);
-					return await compact(preparation, candidate, apiKey, customInstructions, signal, {
-						...options,
-						...this.#maintenanceProviderTransport(),
-						...(onProviderDispatch ? { onProviderDispatch } : {}),
-						...this.#nativeCompactionRequestOptions(candidate),
-						...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
-						isUserAuthored: options?.isUserAuthored ?? isUserAuthoredQueuedMessage,
-						metadata: this.agent.metadataForProvider(candidate.provider),
-						convertToLlm: messages => this.#summaryConvertToLlm(messages),
-						telemetry,
-						authCredentialType: this.#modelRegistry.getSessionCredentialType(
-							candidate.provider,
-							this.credentialSessionId,
-						),
-					});
+					return await this.#withMaintenanceProviderLease(() =>
+						compact(preparation, candidate, apiKey, customInstructions, signal, {
+							...options,
+							...this.#maintenanceProviderTransport(),
+							...(onProviderDispatch ? { onProviderDispatch } : {}),
+							...this.#nativeCompactionRequestOptions(candidate),
+							...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
+							isUserAuthored: options?.isUserAuthored ?? isUserAuthoredQueuedMessage,
+							metadata: this.agent.metadataForProvider(candidate.provider),
+							convertToLlm: messages => this.#summaryConvertToLlm(messages),
+							telemetry,
+							authCredentialType: this.#modelRegistry.getSessionCredentialType(
+								candidate.provider,
+								this.credentialSessionId,
+							),
+						}),
+					);
 				} finally {
 					releaseModelDispatch?.();
 				}
@@ -36313,24 +36401,26 @@ export class AgentSession {
 									autoCompactionSignal,
 								);
 								const liveProviderContext = this.#compactionProviderContextForCandidate(candidate);
-								compactResult = await compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
-									...this.#maintenanceProviderTransport(),
-									...(onProviderDispatch ? { onProviderDispatch } : {}),
-									...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
-									isUserAuthored: isUserAuthoredQueuedMessage,
-									promptOverride: compactionPrep.hookPrompt,
-									extraContext: compactionPrep.hookContext,
-									remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
-									...this.#nativeCompactionRequestOptions(candidate),
-									metadata: this.agent.metadataForProvider(candidate.provider),
-									initiatorOverride: "agent",
-									convertToLlm: messages => this.#summaryConvertToLlm(messages),
-									telemetry,
-									authCredentialType: this.#modelRegistry.getSessionCredentialType(
-										candidate.provider,
-										this.credentialSessionId,
-									),
-								});
+								compactResult = await this.#withMaintenanceProviderLease(() =>
+									compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
+										...this.#maintenanceProviderTransport(),
+										...(onProviderDispatch ? { onProviderDispatch } : {}),
+										...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
+										isUserAuthored: isUserAuthoredQueuedMessage,
+										promptOverride: compactionPrep.hookPrompt,
+										extraContext: compactionPrep.hookContext,
+										remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
+										...this.#nativeCompactionRequestOptions(candidate),
+										metadata: this.agent.metadataForProvider(candidate.provider),
+										initiatorOverride: "agent",
+										convertToLlm: messages => this.#summaryConvertToLlm(messages),
+										telemetry,
+										authCredentialType: this.#modelRegistry.getSessionCredentialType(
+											candidate.provider,
+											this.credentialSessionId,
+										),
+									}),
+								);
 							} finally {
 								releaseModelDispatch?.();
 							}
@@ -42920,22 +43010,24 @@ export class AgentSession {
 				const releaseModelDispatch = this.#beginProviderDispatch(model);
 				let result: BranchSummaryResult;
 				try {
-					result = await generateBranchSummary(entriesToSummarize, {
-						...this.#maintenanceProviderTransport(),
-						...(onProviderDispatch ? { onProviderDispatch } : {}),
-						authCredentialType: this.#modelRegistry.getSessionCredentialType(
-							model.provider,
-							this.credentialSessionId,
-						),
-						model,
-						apiKey,
-						signal: this.#branchSummaryAbortController.signal,
-						customInstructions: options.customInstructions,
-						reserveTokens: branchSummarySettings.reserveTokens,
-						metadata: this.agent.metadataForProvider(model.provider),
-						convertToLlm: messages => this.#summaryConvertToLlm(messages),
-						telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
-					});
+					result = await this.#withMaintenanceProviderLease(() =>
+						generateBranchSummary(entriesToSummarize, {
+							...this.#maintenanceProviderTransport(),
+							...(onProviderDispatch ? { onProviderDispatch } : {}),
+							authCredentialType: this.#modelRegistry.getSessionCredentialType(
+								model.provider,
+								this.credentialSessionId,
+							),
+							model,
+							apiKey,
+							signal: summarySignal,
+							customInstructions: options.customInstructions,
+							reserveTokens: branchSummarySettings.reserveTokens,
+							metadata: this.agent.metadataForProvider(model.provider),
+							convertToLlm: messages => this.#summaryConvertToLlm(messages),
+							telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
+						}),
+					);
 				} finally {
 					releaseModelDispatch?.();
 				}
