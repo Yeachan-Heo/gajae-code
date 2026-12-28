@@ -4283,6 +4283,7 @@ export class ModelRegistry {
 			const sameProviders = isDeepStrictEqual(disabled, getDisabledProviderIdsFromSettings(this.#settings));
 			if (
 				commitGate &&
+				!providerRefreshFence.sessionOnlyRecovery &&
 				sameProviders &&
 				!this.#disposed &&
 				!configFailed &&
@@ -6424,6 +6425,10 @@ export class ModelRegistry {
 			([] as string[]).map(provider => [provider, this.#descriptorDiscoveryGenerations.get(provider) ?? 0]),
 		);
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
+		// The marker belongs to the file, but disabled providers belong to this
+		// settings scope. A filtered sweep cannot certify the file for other readers.
+		if (providerRefresh && [...disabledProviders].some(id => this.#configuredProviderIds.has(id)))
+			providerRefresh.sessionOnlyRecovery = true;
 		const selectedDiscoverableProviders = (
 			providerFilter
 				? this.#discoveryManager.providers.filter(provider => providerFilter.has(provider.provider))
@@ -6633,6 +6638,7 @@ export class ModelRegistry {
 		const required = providerRefresh?.requiredSetupListing;
 		let discoveryComplete = builtInDiscovery.complete;
 		if (required !== undefined) {
+			if (providerRefresh?.sessionOnlyRecovery) discoveryComplete = false;
 			const result = configuredDiscoveries.get(required);
 			const state = this.#discoveryManager.getState(required);
 			if (

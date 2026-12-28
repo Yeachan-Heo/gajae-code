@@ -4750,17 +4750,19 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			"replaced",
 			"other incomplete",
 			"enabled peer",
+			"disabled peer",
 			"disabled",
 		])("targeted setup publication only completes the same pending generation (%s)", async mode => {
 			const provider = "fixture-commit";
 			const scoped = Settings.isolated();
 			modelRegistry.setScopedSettings(scoped);
 			await seedProviders(
-				mode === "other incomplete" || mode === "enabled peer"
+				mode === "other incomplete" || mode === "enabled peer" || mode === "disabled peer"
 					? { [provider]: OLD, "fixture-second": "another.example.test" }
 					: { [provider]: OLD },
 			);
-			if (mode === "enabled peer") scoped.override("disabledProviders", ["fixture-second"]);
+			if (mode === "enabled peer" || mode === "disabled peer")
+				scoped.override("disabledProviders", ["fixture-second"]);
 			using _hosts = recordHosts(() => ["fallback-model"]);
 			const modelsPath = path.join(tempDir, "models.yml");
 			const staged = path.join(tempDir, "staged.yml");
@@ -4783,6 +4785,17 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			if (mode === "disabled") expect(_hosts.seen).toEqual([]);
 			else expect(modelRegistry.find(provider, "fallback-model")).toBeDefined();
 			expect(providerReloadPending(modelsPath)).toBe(mode !== "complete");
+			if (mode === "disabled peer") {
+				await modelRegistry.refresh("online", commitScope);
+				expect(_hosts.seen).not.toContain("another.example.test");
+				expect(providerReloadPending(modelsPath)).toBe(true);
+				await modelRegistry.dispose();
+				modelRegistry = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
+				await modelRegistry.refresh("online", commitScope);
+				expect(_hosts.seen).toContain("another.example.test");
+				expect(providerReloadPending(modelsPath)).toBe(false);
+				return;
+			}
 			if (mode !== "complete") return;
 			await modelRegistry.dispose();
 			modelRegistry = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
