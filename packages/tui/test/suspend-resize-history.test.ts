@@ -360,6 +360,31 @@ describe("suspend and pane resize history handoff", () => {
 		}
 	});
 
+	it("admits captured rows instead of scrolling foreground-modified rows during retained replay", async () => {
+		const { term, tui, textRows } = createAnchoredTui(80, 24);
+		try {
+			await startAnchored(term, tui);
+			tui.suspend();
+			await term.flush();
+			term.write("\r\n\r\n");
+			await term.flush();
+			textRows.push("R72:appended".padEnd(80, "g"));
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			tui.start();
+			await settleRender(term);
+			expect(visible(term)).toEqual([...textRows, ...FOOTER].slice(-24).map(line => line.trimEnd()));
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+			const history = term
+				.getScrollBuffer()
+				.slice(0, -24)
+				.map(line => line.trimEnd());
+			expect(history.some(line => line.startsWith("R52:"))).toBe(false);
+			expect(scrollbackBlankCount(term)).toBe(0);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("keeps a grown top-parked handoff tail bottom-aligned after a live resize", async () => {
 		const { term, tui, expected, joined } = createAnchoredTui(80, 24);
 		try {

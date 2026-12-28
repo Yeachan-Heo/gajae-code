@@ -6108,12 +6108,14 @@ export class TUI extends Container {
 			const visible = newLines.slice(viewportTop);
 			buffer = this.#appendAnchoredInPlaceRows(buffer, visible, Math.max(0, height - visible.length), width);
 		} else if (retainedReplay) {
-			// Retained resize already placed the old frame at the new geometry. The
-			// new frame advances the viewport frontier by `retainedDelta` rows: push
-			// that many old viewport rows into native history, then repaint the whole
-			// viewport in place from the new frame without admitting blank rows.
-			buffer += `\x1b[${Math.max(1, height)};1H`;
-			if (retainedDelta > 0) buffer += "\n".repeat(retainedDelta);
+			// Retained resize placed the old frame at the new geometry, but foreground
+			// activity may have overwritten or scrolled the physical rows. Explicitly
+			// admit the captured rows that moved above the viewport, then repaint the
+			// whole viewport in place from the new frame without admitting blank rows.
+			const admitted = newLines.slice(retainedFrontier, viewportTop);
+			if (admitted.length > 0) {
+				buffer = this.#appendAnchoredHistoryAdmission(buffer, admitted, height);
+			}
 			buffer = repaintViewport(buffer);
 		} else if (streamGrowth && handoff.height > 1) {
 			// After a host height growth from a bottom-parked cursor, the cursor sits
