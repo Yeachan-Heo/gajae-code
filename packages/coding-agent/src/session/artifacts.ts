@@ -1191,13 +1191,15 @@ export class ArtifactManager {
 		const maxBytes = Math.max(0, options.maxBytes ?? DEFAULT_ARTIFACT_MAX_BYTES);
 		if (options.persist === false) return { outcome: "unavailable", diagnostic: "artifact persistence disabled" };
 		if (bytes.byteLength > maxBytes) return { outcome: "incomplete", bytes: bytes.byteLength, maxBytes };
-		let filename: string | undefined;
+		let published: AttemptPublication | undefined;
 		try {
 			using _write = this.#beginWrite();
 			const toolType = options.toolType ?? "evicted";
 			const id = String((await this.allocatePath(toolType)).id);
-			filename = this.#filename(id, toolType);
-			await this.#publish(bytes.toString("utf8"), filename);
+			const filename = this.#filename(id, toolType);
+			await this.#publishBytes(bytes, filename, identity => {
+				published = { filename, identity };
+			});
 			const written = this.#store
 				? this.#store.readExpected(filename)?.bytes
 				: await fs.readFile(path.join(this.#dir, filename));
@@ -1218,7 +1220,7 @@ export class ArtifactManager {
 				},
 			};
 		} catch (error) {
-			if (filename) await this.removeNamedBestEffort(filename);
+			if (published) await this.removeNamedBestEffort(published.filename, published.identity);
 			return { outcome: "failed", diagnostic: error instanceof Error ? error.message : String(error) };
 		}
 	}
