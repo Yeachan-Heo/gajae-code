@@ -50,6 +50,7 @@ import {
 	ManagedSessionDescendantStore,
 } from "../src/session/internal/managed-session-storage";
 import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
+import { FileSessionStorage } from "../src/session/session-storage";
 import { TaskTool } from "../src/task";
 import * as discoveryModule from "../src/task/discovery";
 import type { runSubprocess } from "../src/task/executor";
@@ -2198,6 +2199,62 @@ describe("SDK preference controls", () => {
 			}
 		},
 	);
+
+	it("appends a preserved cold selection without detaching the Windows transcript", async () => {
+		const f = await fixture(true);
+		await f.controls.writeModelDefaults({
+			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+		});
+		await activateCold(f);
+		const file = f.session.sessionFile;
+		if (!file) throw new Error("Expected durable session file");
+		const owner = f.session.sessionManager;
+		const before = await Bun.file(file).text();
+		const inode = (await fs.stat(file, { bigint: true })).ino;
+		using replace = vi.spyOn(FileSessionStorage.prototype, "replaceExactSync");
+		using open = vi.spyOn(FileSessionStorage.prototype, "openWriter");
+		SessionManagerTestHooks.forceColdSelectionAppend = true;
+		const result = await f.controls
+			.selectModel({
+				provider: "fixture",
+				modelId: "nested/second",
+				scope: "session",
+				preserveGlobalProfile: true,
+			})
+			.finally(() => {
+				delete SessionManagerTestHooks.forceColdSelectionAppend;
+			});
+		expect(result).toMatchObject({ scope: "session", durability: "session", applied: true });
+		expect(replace.mock.calls.some(([, destination]) => destination === file)).toBe(false);
+		expect(open).toHaveBeenCalledWith(
+			file,
+			expect.objectContaining({
+				flags: "a",
+				appendLock: expect.any(Function),
+				expectedFirstAppend: expect.objectContaining({
+					size: Buffer.byteLength(before),
+					sha256: new Bun.CryptoHasher("sha256").update(before).digest("hex"),
+				}),
+			}),
+		);
+		expect((await fs.stat(file, { bigint: true })).ino).toBe(inode);
+		expect(owner.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		owner.appendMessage({ role: "user", content: "after cold selection", timestamp: Date.now() });
+		await owner.flush();
+		const transcript = await Bun.file(file).text();
+		expect(transcript.startsWith(before)).toBe(true);
+		expect(transcript.slice(before.length)).toContain('"identity":"session-local-preserved-global-profile"');
+		expect(transcript).toContain("after cold selection");
+		const { session, manager, settings } = await reopenSession(f, file);
+		try {
+			expect(session.model).toBe(second);
+			expect(session.getSessionDefaultModelSelector()).toBe("fixture/nested/second");
+		} finally {
+			await session.dispose();
+			await manager.close();
+			await settings.close();
+		}
+	});
 
 	it("keeps a cold managed preserved selection and the following message after direct reopen", async () => {
 		if (process.platform === "win32") return;

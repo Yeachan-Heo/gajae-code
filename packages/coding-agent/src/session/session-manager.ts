@@ -119,6 +119,7 @@ import {
 	sessionVersionForScope,
 } from "../sdk/session-readonly/format";
 import {
+	canonicalFileId,
 	captureManagedFileNoFollow,
 	captureManagedFilePrefixNoFollow,
 	MANAGED_ARTIFACT_MAX_FILE_BYTES,
@@ -2036,6 +2037,7 @@ export type DefaultModelSelectionStage = {
 	readonly sourceDescriptor: DescriptorSnapshot | undefined;
 	readonly sourceStat: SessionStorageStat | undefined;
 	readonly sourceSha256: string | undefined;
+	readonly explicitAppendExpectation?: ManagedFileSnapshot["identity"];
 	readonly managedAppendExpectation: ManagedBoundedAppendExpectation | undefined;
 };
 /**
@@ -8703,6 +8705,8 @@ export class SessionTitlePersistenceStaleError extends Error {
 /** Test-only cache retention and transition seams; these are intentionally not user settings. */
 export const SessionManagerTestHooks: {
 	materializedCacheMaxBytesOverride?: number;
+	/** Exercise the Windows no-detach selection path on other native test hosts. */
+	forceColdSelectionAppend?: boolean;
 	beforeResidentTransitionIndexBuild?: () => void;
 	beforeEntryResidentPreparation?: () => void;
 	afterForkSnapshot?: () => void | Promise<void>;
@@ -19497,6 +19501,25 @@ export class SessionManager {
 			persistsToExistingFile && this.#coldSidecarActive() && this.destination.kind === "managed"
 				? this.#managedTranscriptStore(sessionFile).captureBoundedAppendExpectation(path.basename(sessionFile))
 				: undefined;
+		// Windows exact replacement temporarily removes the canonical name. A preserved
+		// selection can instead publish its prefix-replayable records under the append lock.
+		const appendExplicit =
+			(process.platform === "win32" || SessionManagerTestHooks.forceColdSelectionAppend === true) &&
+			options?.preserveGlobalProfile === true &&
+			this.destination.kind !== "managed" &&
+			this.persist &&
+			this.#coldSidecarActive();
+		if (
+			appendExplicit &&
+			(!persistsToExistingFile ||
+				this.#sidecarBranchActivationDirty ||
+				!(this.#storage instanceof FileSessionStorage) ||
+				Object.getPrototypeOf(this.#storage) !== FileSessionStorage.prototype ||
+				Object.hasOwn(this.#storage, "openWriter") ||
+				!this.#storage.acquireExclusiveLockSync ||
+				!this.#storage.readRangeSync)
+		)
+			throw new Error("Safe cold model selection append is unavailable");
 		const boundedExplicit =
 			this.destination.kind !== "managed" &&
 			typeof this.#storage.openStagedWriter === "function" &&
@@ -19506,13 +19529,14 @@ export class SessionManager {
 			persistsToExistingFile &&
 			this.#coldSidecarActive() &&
 			!this.#sidecarBranchActivationDirty &&
-			(boundedExplicit || managedAppendExpectation !== undefined);
+			(appendExplicit || boundedExplicit || managedAppendExpectation !== undefined);
 		// Without exact replacement the full stage is published by a plain rename. Hash the
 		// source before hydrating it, so promotion can refuse a transcript that changed since.
 		const renamedSourceSha256 =
 			persistsToExistingFile &&
 			this.#coldSidecarActive() &&
 			this.destination.kind !== "managed" &&
+			!appendExplicit &&
 			typeof this.#storage.replaceExactSync !== "function"
 				? this.#transcriptTextSha256(sessionFile)
 				: undefined;
@@ -19601,19 +19625,46 @@ export class SessionManager {
 			};
 			entries.push(roleEntry);
 		}
+		// Windows may finalize the previous writer's timestamps only when its handle closes.
+		if (appendExplicit) this.#closePersistWriterInternalSync();
 		const sourceDescriptor = boundedCold ? (this.#managedDescriptorSnapshotOrNull() ?? undefined) : undefined;
 		if (boundedCold && !sourceDescriptor) throw new Error("bounded_default_selection_source_unavailable");
 		if (boundedCold && (!this.#coldIndexDigestValid() || !this.#coldTailMatchesDisk()))
 			throw new Error("bounded_default_selection_sidecar_changed");
 		const appendEntries = entries.slice(this.#fileEntries.length) as SessionEntry[];
 		const sourceStat =
-			boundedCold && this.destination.kind !== "managed" ? this.#storage.statSync(sessionFile) : undefined;
+			boundedCold && !appendExplicit && this.destination.kind !== "managed"
+				? this.#storage.statSync(sessionFile)
+				: undefined;
+		let explicitAppendExpectation: ManagedFileSnapshot["identity"] | undefined;
+		if (appendExplicit) {
+			if (!sourceDescriptor || sourceDescriptor.nlink !== 1n || !sessionFile)
+				throw new Error("bounded_default_selection_source_unavailable");
+			const hash = crypto.createHash("sha256");
+			const failure = scanTranscriptLinesBounded(
+				this.#storage,
+				sessionFile,
+				sourceDescriptor.size,
+				(_offset, line) => {
+					hash.update(line);
+					return undefined;
+				},
+			);
+			if (failure) throw new Error(`bounded_default_selection_${failure}`);
+			explicitAppendExpectation = {
+				...sourceDescriptor,
+				dev: canonicalFileId(sourceDescriptor.dev),
+				ino: canonicalFileId(sourceDescriptor.ino),
+				nlink: 1n,
+				sha256: hash.digest("hex"),
+			};
+		}
 		const boundedStage =
-			boundedCold && this.destination.kind !== "managed"
+			boundedCold && !appendExplicit && this.destination.kind !== "managed"
 				? await this.#writeBoundedDefaultModelSelection(appendEntries, sessionFile, sourceDescriptor!)
 				: undefined;
 		const tempPath =
-			persistsToExistingFile && this.destination.kind !== "managed"
+			persistsToExistingFile && !appendExplicit && this.destination.kind !== "managed"
 				? (boundedStage?.tempPath ?? (await this.#writeStagedDefaultModelSelection(entries, sessionFile)))
 				: undefined;
 		const sourceSha256 = boundedStage?.sourceSha256 ?? renamedSourceSha256;
@@ -19633,6 +19684,7 @@ export class SessionManager {
 			sourceDescriptor,
 			sourceStat,
 			sourceSha256,
+			explicitAppendExpectation,
 			managedAppendExpectation,
 		};
 	}
@@ -19766,6 +19818,44 @@ export class SessionManager {
 					}
 					return { kind: "unknown", error: toError(error) };
 				}
+			} else if (stage.explicitAppendExpectation) {
+				let attempted = false;
+				try {
+					this.#ownershipClaims.checkWrite("default model promotion");
+					const storage = this.#storage;
+					if (
+						!(storage instanceof FileSessionStorage) ||
+						Object.getPrototypeOf(storage) !== FileSessionStorage.prototype ||
+						Object.hasOwn(storage, "openWriter")
+					)
+						throw new Error("Safe cold model selection append is unavailable");
+					const suffix = stage.appendEntries
+						.map(entry => `${JSON.stringify(prepareEntryForPersistenceSync(entry, this.#blobStore))}\n`)
+						.join("");
+					this.#closePersistWriterInternalSync();
+					const writer = storage.openWriter(this.#sessionFile, {
+						flags: "a",
+						expectedFirstAppend: stage.explicitAppendExpectation,
+						appendLock: lockPath => storage.acquireExclusiveLockSync(lockPath),
+					});
+					try {
+						if (!writer.fsyncSync) throw new Error("Synchronous transcript fsync is unavailable");
+						attempted = true;
+						writer.writeLineSync(suffix);
+						const receipt = writer.lastWriteStat?.();
+						writer.fsyncSync();
+						if (!receipt || !sameDescriptor(receipt, storage.statSync(this.#sessionFile)))
+							throw new Error("bounded_default_selection_source_changed");
+					} finally {
+						writer.closeSync();
+					}
+				} catch (error) {
+					transition.dispose();
+					if (!attempted) return { kind: "not_promoted", error: toError(error) };
+					// Never repair an uncertain append by replacing the Windows transcript.
+					this.#blockUncertainColdSelection(this.#sessionFile);
+					return { kind: "unknown", error: new ManagedCommittedMutationError("append", error) };
+				}
 			} else {
 				if (!stage.tempPath) {
 					transition.dispose();
@@ -19889,6 +19979,14 @@ export class SessionManager {
 		return { kind: "promoted" };
 	}
 
+	#blockUncertainColdSelection(sessionFile: string): void {
+		this.#needsFullRewriteOnNextPersist = false;
+		this.#flushed = false;
+		this.#strictResumeMutationPending = false;
+		this.#coldRecoveryHydrationBlocked = true;
+		this.#recordPersistError(new SessionTranscriptRepairUnavailableError(sessionFile, "identity_unavailable"));
+	}
+
 	#recoverUncertainManagedDefaultSelectionPromotion(
 		error: ManagedCommittedMutationError,
 		stage: DefaultModelSelectionStage,
@@ -19917,11 +20015,7 @@ export class SessionManager {
 			// Without proof that the suffix belongs to this attempt, the cold view cannot be
 			// rehydrated or rewritten: keep the session in an unrecoverable stop state so
 			// flush and later saves never adopt another writer's bytes as the prior view.
-			this.#needsFullRewriteOnNextPersist = false;
-			this.#flushed = false;
-			this.#strictResumeMutationPending = false;
-			this.#coldRecoveryHydrationBlocked = true;
-			this.#recordPersistError(new SessionTranscriptRepairUnavailableError(sessionFile, "identity_unavailable"));
+			this.#blockUncertainColdSelection(sessionFile);
 			return "unknown";
 		}
 		let repairIdentity = diskFullAppendIdentity(error);
