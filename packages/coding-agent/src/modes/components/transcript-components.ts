@@ -726,6 +726,14 @@ export function buildTranscriptComponents(
 					assistantComponent.setToolResultImages(message.toolCallId, images);
 					const hasText = message.content.some(content => content.type === "text");
 					if (!hasText) {
+						const pending = pendingTools.get(message.toolCallId);
+						pending?.component.updateResult(message, partialResult, message.toolCallId);
+						if (pending?.block) {
+							const copy = rawTextForMessage(message);
+							pending.block.copyText = pending.block.copyText ? `${pending.block.copyText}\n${copy}` : copy;
+							pending.block.rawText = pending.block.copyText;
+						}
+						pendingTools.delete(message.toolCallId);
 						readToolCallArgs.delete(message.toolCallId);
 						readToolCallAssistantComponents.delete(message.toolCallId);
 						return;

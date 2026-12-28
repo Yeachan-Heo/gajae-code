@@ -33,6 +33,8 @@ export type TranscriptViewerEntry = {
 	getDisplayText?: (expanded: boolean) => string;
 	renderDescriptor?: ToolTranscriptRenderDescriptor;
 	richRenderEligible?: boolean;
+	/** Whether the underlying component starts in its expanded state. */
+	defaultExpanded?: boolean;
 	/** Main-TUI component rendering for embedded Agent Hub transcripts. */
 	renderMainLines?: (width: number, expanded: boolean, raw: boolean) => string[];
 	renderMainVersion?: string;
@@ -105,6 +107,7 @@ export class TranscriptViewerOverlay extends Container {
 	#entries: readonly TranscriptViewerEntry[] = [];
 	#renderedEntries: RenderedEntry[] = [];
 	#expanded = new Set<string>();
+	#foldSeen = new Set<string>();
 	#raw = new Set<string>();
 	#selected = 0;
 	#scrollOffset = 0;
@@ -160,6 +163,7 @@ export class TranscriptViewerOverlay extends Container {
 		this.#selected =
 			selectedIndex >= 0 ? selectedIndex : Math.max(0, Math.min(state.selectedIndex, this.#entries.length - 1));
 		this.#expanded = new Set(state.expandedEntryIds);
+		this.#foldSeen = new Set(this.#entries.map(entry => entry.id));
 		this.#raw = new Set(state.rawEntryIds);
 		this.#fullscreen = state.fullscreen;
 		this.#followTailActive = state.followingTail;
@@ -192,6 +196,12 @@ export class TranscriptViewerOverlay extends Container {
 		const reconciledPrevious = previous ? (identityMap?.get(previous) ?? previous) : undefined;
 		const wasAtTail = this.#selected >= this.#entries.length - 1;
 		this.#entries = this.#options.getEntries();
+		for (const entry of this.#entries) {
+			if (!this.#foldSeen.has(entry.id)) {
+				this.#foldSeen.add(entry.id);
+				if (entry.defaultExpanded) this.#expanded.add(entry.id);
+			}
+		}
 		const reconciledIndex = reconciledPrevious
 			? this.#entries.findIndex(entry => entry.id === reconciledPrevious)
 			: -1;
@@ -437,6 +447,7 @@ export class TranscriptViewerOverlay extends Container {
 	}
 	resetSourceState(): void {
 		this.#expanded.clear();
+		this.#foldSeen.clear();
 		this.#raw.clear();
 		this.#scrollOffset = 0;
 		this.#initialized = false;

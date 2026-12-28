@@ -21,12 +21,21 @@ import {
 	validateJsonSchemaValue,
 } from "@gajae-code/ai/utils/schema";
 import { type Component, Text } from "@gajae-code/tui";
+import { sanitizeText } from "@gajae-code/utils";
 import type { Theme } from "../modes/theme/theme";
 import { wrapUntrustedContent } from "../session/messages";
 import { truncateMiddle, truncateTail } from "../session/streaming-output";
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { ToolSession } from ".";
 import { jtdToJsonSchema, normalizeSchema } from "./jtd-to-json-schema";
+import {
+	Ellipsis,
+	formatExpandHint,
+	getPreviewLines,
+	PREVIEW_LIMITS,
+	replaceTabs,
+	TRUNCATE_LENGTHS,
+} from "./render-utils";
 
 export interface YieldDetails {
 	data: unknown;
@@ -205,24 +214,29 @@ export function renderYieldCall(_args: unknown, _options: RenderResultOptions, u
 
 export function renderYieldResult(
 	result: AgentToolResult<YieldDetails>,
-	_options: RenderResultOptions,
+	options: RenderResultOptions,
 	uiTheme: Theme,
 ): Component {
 	const details = result.details as YieldDetails | undefined;
 	const aborted = details?.status === "aborted" || result.isError === true;
 	const text = result.content?.find(part => part.type === "text")?.text ?? "";
-	const detailText = aborted
+	const rawDetail = aborted
 		? (details?.error ?? (text.replace(/^Task aborted:\s*/, "") || "Aborted"))
 		: text || "Result submitted.";
+	const detailText = replaceTabs(sanitizeText(rawDetail));
+	const maxLines = options.expanded ? PREVIEW_LIMITS.EXPANDED_LINES : PREVIEW_LIMITS.COLLAPSED_LINES;
+	const rawLines = detailText.split("\n");
+	const hasMore = rawLines.length > maxLines || rawLines.some(line => line.length > TRUNCATE_LENGTHS.LINE);
+	const previewLines = getPreviewLines(detailText, maxLines, TRUNCATE_LENGTHS.LINE, Ellipsis.Unicode);
+	if (previewLines.length === 0) previewLines.push(aborted ? "Aborted" : "Result submitted.");
 	const icon = aborted ? uiTheme.status.error : uiTheme.status.success;
-	return new Text(
-		`${uiTheme.fg(aborted ? "error" : "success", icon)} ${uiTheme.fg("toolTitle", uiTheme.bold("yield"))} ${uiTheme.fg(
-			aborted ? "error" : "dim",
-			detailText,
-		)}`,
-		0,
-		0,
-	);
+	const header = `${uiTheme.fg(aborted ? "error" : "success", icon)} ${uiTheme.fg("toolTitle", uiTheme.bold("yield"))}`;
+	const bodyColor = aborted ? "error" : "dim";
+	const lines = [`${header} ${uiTheme.fg(bodyColor, previewLines[0] ?? "")}`];
+	for (const line of previewLines.slice(1)) lines.push(`  ${uiTheme.fg(bodyColor, line)}`);
+	const hint = formatExpandHint(uiTheme, options.expanded, hasMore);
+	if (hint) lines.push(`  ${hint}`);
+	return new Text(lines.join("\n"), 0, 0);
 }
 
 export class YieldTool implements AgentTool<TSchema, YieldDetails, Theme> {

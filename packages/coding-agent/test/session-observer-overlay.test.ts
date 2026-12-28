@@ -733,6 +733,8 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 				const after = overlay.renderEmbedded(100, 1_000).lines.join("\n");
 				expect(Bun.stripANSI(after)).toContain("[Image: image/png]");
 				expect(Bun.stripANSI(after)).toContain("Attached PNG");
+				expect(after).toContain(theme.status.success);
+				expect(after).not.toContain(theme.status.pending);
 			} finally {
 				overlay.dispose();
 			}
@@ -824,7 +826,6 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 				const initial = Bun.stripANSI(overlay.renderEmbedded(100, 1_000).lines.join("\n"));
 				expect(initial).toContain("Secret reasoning block");
 				overlay.handleInput(" ");
-				overlay.handleInput(" ");
 				const collapsed = Bun.stripANSI(overlay.renderEmbedded(100, 1_000).lines.join("\n"));
 				expect(collapsed).toContain("Thinking...");
 				expect(collapsed).not.toContain("Secret reasoning block");
@@ -883,7 +884,6 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 			const overlay = observer(file);
 			try {
 				overlay.renderEmbedded(100, 1_000);
-				overlay.handleInput(" ");
 				overlay.handleInput(" ");
 				const collapsed = Bun.stripANSI(overlay.renderEmbedded(100, 1_000).lines.join("\n"));
 				expect(collapsed).toContain("Thinking...");

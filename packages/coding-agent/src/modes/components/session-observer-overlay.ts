@@ -1281,14 +1281,31 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				hash.update("assistant-image:");
 				hash.update(component.imageRevision);
 			}
+			const revision = (component as { revision?: unknown }).revision;
+			if (typeof revision === "number") {
+				hash.update("\u0000");
+				hash.update("revision:");
+				hash.update(String(revision));
+			}
 		}
 		return hash.digest("hex");
 	}
 	#richEntryFromBlock(block: TranscriptBuildBlock, index: number): TranscriptViewerEntry {
 		const baseId = block.primaryEntryId ?? block.entryId ?? `block:${index}`;
 		const expandable = this.#blockExpandable(block);
-		if (this.#expandedBlocks.has(baseId)) this.#applyBlockExpanded(block, true);
-		else if (this.#collapsedBlocks.has(baseId)) this.#applyBlockExpanded(block, false);
+		const explicitlyExpanded = this.#expandedBlocks.has(baseId);
+		const explicitlyCollapsed = this.#collapsedBlocks.has(baseId);
+		if (explicitlyExpanded) this.#applyBlockExpanded(block, true);
+		else if (explicitlyCollapsed) this.#applyBlockExpanded(block, false);
+		const toolOutputExpanded = this.#renderOptions.toolOutputExpanded ?? false;
+		const hideThinkingBlock =
+			this.#renderOptions.hideThinkingBlock ?? optionalSetting(() => settings.get("hideThinkingBlock"), false);
+		let defaultExpanded = block.components.some(component => {
+			if (component instanceof AssistantMessageComponent) return !hideThinkingBlock;
+			return typeof (component as { setExpanded?: unknown }).setExpanded === "function" && toolOutputExpanded;
+		});
+		if (explicitlyExpanded) defaultExpanded = true;
+		else if (explicitlyCollapsed) defaultExpanded = false;
 		return {
 			id: baseId,
 			kind: block.kind,
@@ -1297,6 +1314,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			copyable: true,
 			foldable: expandable,
 			rawViewable: false,
+			defaultExpanded,
 			renderMainVersion: this.#blockVersion(block),
 			renderMainLines: width => block.components.flatMap(component => component.render(width)),
 			toggleExpanded: expandable
