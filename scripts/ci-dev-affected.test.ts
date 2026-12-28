@@ -2301,6 +2301,20 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		const tasks = await targeted(["packages/coding-agent/src/sdk/broker/lifecycle.ts"]);
 		expect(tasks.map(task => task.key)).toContain("test:packages/coding-agent/test/sdk-broker-lifecycle-e2e.test.ts");
 	});
+	test("SDK inventory inputs select the committed matrix check before merge", async () => {
+		const inputs = [
+			"packages/coding-agent/src/session/agent-session.ts",
+			"packages/coding-agent/src/slash-commands/builtin-registry.ts",
+			"packages/coding-agent/src/modes/acp/acp-agent.ts",
+			"packages/coding-agent/src/sdk/protocol/operation-registry.ts",
+			"packages/coding-agent/scripts/generate-sdk-operation-inventory.ts",
+			"packages/coding-agent/src/sdk/protocol/operation-inventory.generated.json",
+		];
+		const key = "test:packages/coding-agent/test/sdk-operation-inventory.test.ts";
+		for (const files of [...inputs.map(file => [file]), inputs]) {
+			expect((await targeted(files)).filter(task => task.key === key), files.join(", ")).toHaveLength(1);
+		}
+	});
 	test("agent-session source changes select the promotion and concurrency suites", async () => {
 		const tasks = await targeted(["packages/coding-agent/src/session/agent-session.ts"]);
 		const keys = tasks.map(task => task.key);
