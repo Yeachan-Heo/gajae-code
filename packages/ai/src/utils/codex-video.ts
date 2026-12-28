@@ -25,29 +25,43 @@ export function hasCodexVideo(model: Model, context: Context): boolean {
 
 const JPEG = "data:image/jpeg;base64,";
 
+/** Shared newest-first replay window for preview frames in one Codex request. */
+export class CodexVideoReplayWindow {
+	#remainingFrames = 48;
+	#remainingBytes = 32 * 1024 * 1024;
+
+	readonly #budget = new VideoMediaBudget();
+
+	// The session can check counts before dereferencing external frame blobs.
+	canLoad(count: number): boolean {
+		return count > 0 && count <= this.#remainingFrames && this.#remainingBytes > 0;
+	}
+
+	consume(frames: NonNullable<VideoReadMediaWireOutput["frames"]>): boolean {
+		if (!Array.isArray(frames) || !this.canLoad(frames.length)) return false;
+		let size = 0;
+		for (const frame of frames) {
+			if (
+				typeof frame?.image_url !== "string" ||
+				!frame.image_url.startsWith(JPEG) ||
+				!Number.isFinite(frame.timestamp_seconds)
+			)
+				return false;
+			size += frame.image_url.length;
+		}
+		if (size > this.#remainingBytes || !this.#budget.consumeRead({ frames })) return false;
+		this.#remainingFrames -= frames.length;
+		this.#remainingBytes -= size;
+		return true;
+	}
+}
+
 /** Prefer recent samples when a long conversation exceeds the replay window. */
 export function projectCodexVideoFrames(messages: Message[]): Message[] {
 	const projected = messages.slice();
-	const budget = new VideoMediaBudget();
-	let remaining = 48;
-	let bytes = 32 * 1024 * 1024;
+	const replay = new CodexVideoReplayWindow();
 	function images(frames: VideoReadMediaWireOutput["frames"]): ImageContent[] {
-		if (
-			!Array.isArray(frames) ||
-			!frames.length ||
-			frames.length > remaining ||
-			frames.some(
-				frame =>
-					typeof frame?.image_url !== "string" ||
-					!frame.image_url.startsWith(JPEG) ||
-					!Number.isFinite(frame.timestamp_seconds),
-			)
-		)
-			return [];
-		const size = frames.reduce((sum, frame) => sum + frame.image_url.length, 0);
-		if (size > bytes || !budget.consumeRead({ frames })) return [];
-		bytes -= size;
-		remaining -= frames.length;
+		if (!frames || !replay.consume(frames)) return [];
 		return frames.map(frame => ({ type: "image", mimeType: "image/jpeg", data: frame.image_url.slice(JPEG.length) }));
 	}
 	function previewParts(

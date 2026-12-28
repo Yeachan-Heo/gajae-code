@@ -1,7 +1,13 @@
-import { expect, test } from "bun:test";
+import { expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getBundledModel, type Model, type VideoReferenceContent } from "@gajae-code/ai/core";
+import {
+	getBundledModel,
+	type Model,
+	type ToolResultMessage,
+	type UserMessage,
+	type VideoReferenceContent,
+} from "@gajae-code/ai/core";
 import { streamOpenAICodexResponses } from "@gajae-code/ai/providers/openai-codex-responses";
 import { resetAgentDirFromEnvironment, setAgentDir, TempDir } from "@gajae-code/utils";
 import { $ } from "bun";
@@ -450,3 +456,112 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
 	},
 	30_000,
 );
+
+// Compacted video references resolve newest-first inside the shared 48-frame preview window.
+// Retained IDs stay unloaded, and previews outside the window keep only video_id text.
+test("restores compacted Codex video previews newest-first within the replay window", async () => {
+	using tmp = TempDir.createSync("gjc-compacted-video-window-");
+	const cwd = tmp.path();
+	const agentDir = path.join(cwd, "agent");
+	const sessionsDir = path.join(cwd, "sessions");
+	await fs.mkdir(agentDir, { recursive: true });
+	const model = getBundledModel("openai-codex", "gpt-6.3-astra") as Model<"openai-codex-responses">;
+
+	await withIsolatedAgentDir(agentDir, async () => {
+		const authStorage = await AuthStorage.create(path.join(agentDir, "auth.db"));
+		authStorage.setRuntimeApiKey("openai-codex", "test-key");
+		const destination = SessionManager.explicitDestination(sessionsDir);
+		try {
+			const videoIds: string[] = [];
+			const frameUrls: string[][] = [];
+			const entryIds: string[] = [];
+			const manager = SessionManager.create(cwd, destination);
+			for (let index = 0; index < 8; index++) {
+				const videoId = `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
+				const frames = Array.from({ length: 8 }, (_, frame) => ({
+					timestamp_seconds: frame,
+					image_url: `data:image/jpeg;base64,${Buffer.from(`clip-${index}-frame-${frame}:${"A".repeat(1024)}`).toString("base64")}`,
+				}));
+				videoIds.push(videoId);
+				frameUrls.push(frames.map(frame => frame.image_url));
+				const reference: VideoReferenceContent = {
+					type: "video",
+					videoId,
+					mimeType: "video/mp4",
+					sourcePath: path.join(cwd, `clip-${index}.mp4`),
+					sourceIdentity: `identity-${index}`,
+					codexPreview: { durationSeconds: 8, width: 96, height: 64, frames },
+				};
+				if (index % 2 === 0) {
+					const message: ToolResultMessage = {
+						role: "toolResult",
+						toolCallId: `call_${index}`,
+						toolName: "read",
+						isError: false,
+						timestamp: index + 1,
+						content: [{ type: "text", text: `Video: video_id=${videoId}` }],
+						providerMetadata: { type: "video_file", execution: "client", output: { reference } },
+					};
+					entryIds.push(manager.appendMessage(message));
+				} else {
+					const message: UserMessage = {
+						role: "user",
+						content: `Attached clip ${index}.`,
+						videoReferences: [reference],
+						timestamp: index + 1,
+					};
+					entryIds.push(manager.appendMessage(message));
+				}
+			}
+			const compact = { type: "compaction", encrypted_content: "opaque" };
+			// The last user attachment remains in the live tail and consumes eight of the 48 frames.
+			manager.appendCompaction("summary", "short", manager.getLeafId()!, 42, undefined, undefined, {
+				openaiRemoteCompaction: {
+					provider: "openai-codex",
+					replacementHistory: [compact],
+					compactionItem: compact,
+				},
+			});
+			await manager.ensureOnDisk();
+			await manager.flush();
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected persisted session file");
+			await manager.close();
+
+			const reopenedManager = await SessionManager.open(sessionFile, destination);
+			const session = await createCodexVideoSession({
+				cwd,
+				agentDir,
+				authStorage,
+				sessionManager: reopenedManager,
+				model,
+			});
+			const requests: string[] = [];
+			using getEntry = vi.spyOn(reopenedManager, "getEntry");
+			try {
+				installCodexHttpMock(session, model, requests, (_body, requestNumber) =>
+					sseResponse(`resp_window_${requestNumber}`, [completedMessageItem(1)]),
+				);
+				await session.prompt("Continue after compaction.");
+				expect(requests).toHaveLength(1);
+				const loadedCompacted = getEntry.mock.calls.map(([id]) => id).filter(id => entryIds.includes(id));
+				expect(loadedCompacted).toEqual(entryIds.slice(2, 7).reverse());
+
+				const raw = requests[0];
+				const body = parseBody(raw);
+				const labels = contentParts(body.input, "input_text").filter(part =>
+					String(part.text).startsWith("Video video_id="),
+				);
+				expect(labels.map(part => extractVideoId(String(part.text)))).toEqual(videoIds.toReversed());
+				for (const label of labels.slice(-2)) expect(String(label.text)).not.toContain("Sampled frames");
+
+				const imageUrls = contentParts(body.input, "input_image").map(part => part.image_url);
+				expect(imageUrls).toEqual(frameUrls.slice(2).reverse().flat());
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			authStorage.close();
+		}
+	});
+});

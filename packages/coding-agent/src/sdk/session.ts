@@ -36,7 +36,9 @@ import {
 	type SimpleStreamOptions,
 	streamSimple,
 	type ToolResultMessage,
+	type VideoReferenceContent,
 } from "@gajae-code/ai/core";
+import { CodexVideoReplayWindow } from "@gajae-code/ai/utils/codex-video";
 import { submittedVideoIds } from "@gajae-code/ai/utils/openai-responses-video";
 import { registerFinalizedModelClone } from "@gajae-code/ai/utils/trusted-model-clone";
 import type { Component } from "@gajae-code/tui";
@@ -3735,19 +3737,53 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		// Recover only pre-compaction attachments on this leaf. Do not materialize old
 		// tool results, collect sibling IDs, or move a newer video into an earlier turn.
-		const compactedVideos = (restorePreviews = false) => {
+		const compactedEntries = () => {
 			const branch = session.sessionManager.getActivePathEntriesCanonical();
 			const end = branch.findLastIndex(entry => entry.type === "compaction");
-			if (end < 0) return [];
-			return branch.slice(0, end).flatMap(entry => {
-				if (entry.type !== "message") return [];
-				const refs = attachedVideos(entry.message);
-				if (!restorePreviews || !refs.some(ref => typeof ref.codexPreview === "object")) return refs;
-				// Canonical entries reference external blobs. Resolve just this attachment,
-				// never the full branch or historical tool-result images.
-				const restored = session.sessionManager.getEntry(entry.id);
-				return restored?.type === "message" ? attachedVideos(restored.message) : [];
-			});
+			return end < 0 ? [] : branch.slice(0, end);
+		};
+		const compactedVideos = () =>
+			compactedEntries().flatMap(entry => (entry.type === "message" ? attachedVideos(entry.message) : []));
+
+		// Restore only missing compacted videos, newest-first and within the same replay window
+		// as Codex preview projection. Retained IDs are skipped before any external blob load;
+		// older previews outside the window keep video_id text so video_read can still resolve them.
+		const CODEX_COMPACTED_PREVIEW_OMITTED =
+			"Preview omitted from the replay window. Request a short interval with video_read.";
+		const missingCompactedVideos = (retained: Set<string>, replay: CodexVideoReplayWindow | undefined) => {
+			const missing: VideoReferenceContent[] = [];
+			const entries = compactedEntries();
+			if (replay) entries.reverse();
+			for (const entry of entries) {
+				if (entry.type !== "message") continue;
+				let restoredRefs: VideoReferenceContent[] | undefined;
+				for (const ref of attachedVideos(entry.message)) {
+					const preview = ref.codexPreview;
+					if ((preview !== undefined) !== !!replay || retained.has(ref.videoId)) continue;
+					retained.add(ref.videoId);
+					if (typeof preview !== "object") {
+						missing.push(ref);
+						continue;
+					}
+					if (replay?.canLoad(preview?.frames?.length)) {
+						if (!restoredRefs) {
+							const entryWithMedia = session.sessionManager.getEntry(entry.id);
+							restoredRefs = entryWithMedia?.type === "message" ? attachedVideos(entryWithMedia.message) : [];
+						}
+						const restored = restoredRefs.find(candidate => candidate.videoId === ref.videoId);
+						if (
+							restored?.codexPreview &&
+							typeof restored.codexPreview === "object" &&
+							replay.consume(restored.codexPreview.frames)
+						) {
+							missing.push(restored);
+							continue;
+						}
+					}
+					missing.push({ ...ref, codexPreview: CODEX_COMPACTED_PREVIEW_OMITTED });
+				}
+			}
+			return missing;
 		};
 
 		const hostedChildModelsPath =
@@ -6789,13 +6825,29 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					);
 					if (next?.role === "user" && summaryIndex >= 0) {
 						const retained = submittedVideoIds(history.items);
-						const codex = modelSupportsCodexVideoFrames(session.model);
-						for (const message of converted) {
-							for (const ref of attachedVideos(message)) retained.add(ref.videoId);
+						const replay = modelSupportsCodexVideoFrames(session.model)
+							? new CodexVideoReplayWindow()
+							: undefined;
+						// Newer live results and retained attachments take priority over compacted previews.
+						for (let i = converted.length - 1; i >= 0; i--) {
+							const message = converted[i];
+							for (const ref of attachedVideos(message)) {
+								retained.add(ref.videoId);
+								if (ref.codexPreview && typeof ref.codexPreview === "object")
+									replay?.consume(ref.codexPreview.frames);
+							}
+							if (message.role === "toolResult" && !message.isError && message.toolName === "video_read") {
+								const meta = message.providerMetadata;
+								if (
+									meta?.type === "video_read" &&
+									meta.codex &&
+									typeof meta.output !== "string" &&
+									meta.output.frames
+								)
+									replay?.consume(meta.output.frames);
+							}
 						}
-						const missing = compactedVideos(codex).filter(
-							ref => (ref.codexPreview !== undefined) === codex && !retained.has(ref.videoId),
-						);
+						const missing = missingCompactedVideos(retained, replay);
 						if (missing.length) next.videoReferences = [...(next.videoReferences ?? []), ...missing];
 					}
 				}
