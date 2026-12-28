@@ -3075,7 +3075,7 @@ export class ModelRegistry {
 	#cacheDbPath?: string;
 	#suppressedSelectors: Map<string, number> = new Map();
 	#selectorCircuits: Map<string, SelectorCircuit> = new Map();
-	#backgroundRefreshes: Map<string, Promise<void>> = new Map();
+	#backgroundRefreshes = new Map<string, Promise<number | undefined>>();
 	#catalogMutationTail: Promise<void> = Promise.resolve();
 	#pendingCatalogMutations = 0;
 	#catalogRefreshGeneration = 0;
@@ -4126,6 +4126,7 @@ export class ModelRegistry {
 		credentialSessionId?: string,
 		after?: Promise<unknown>,
 		signal?: AbortSignal,
+		onPublished?: (generation: number) => void,
 	): Promise<void> {
 		if (this.#disposed) return;
 		let commitGateAdmitted: PromiseWithResolvers<void> | undefined;
@@ -4190,6 +4191,8 @@ export class ModelRegistry {
 			} finally {
 				this.#resumeRebuild();
 			}
+			// Record the generation inside the mutation slot, before another reload can publish.
+			if (!configFailed && refreshGeneration === this.#catalogRefreshGeneration) onPublished?.(refreshGeneration);
 			// A later complete reload republished the config a failed commit reload left unapplied.
 			if (
 				!configFailed &&
@@ -4327,7 +4330,7 @@ export class ModelRegistry {
 	}
 
 	/** @internal Join only startup discovery for this credential scope, not unrelated catalog work. */
-	pendingStartupDiscovery(credentialSessionId?: string): Promise<void> | undefined {
+	pendingStartupDiscovery(credentialSessionId?: string): Promise<number | undefined> | undefined {
 		return this.#backgroundRefreshes.get(`online-if-uncached\u0000${credentialSessionId ?? ""}`);
 	}
 
@@ -4355,11 +4358,16 @@ export class ModelRegistry {
 		// mutation tail so their overlays remain independently populated.
 		const contextKey = `${strategy}\u0000${credentialSessionId ?? ""}`;
 		if (this.#backgroundRefreshes.has(contextKey)) return;
-		const refreshPromise = this.refresh(strategy, credentialSessionId)
+		let publication: number | undefined;
+		const refreshPromise = this.refresh(strategy, credentialSessionId, undefined, undefined, generation => {
+			publication = generation;
+		})
+			.then(() => publication)
 			.catch(error => {
 				logger.warn("background model refresh failed", {
 					error: error instanceof Error ? error.message : String(error),
 				});
+				return undefined;
 			})
 			.finally(() => {
 				if (this.#backgroundRefreshes.get(contextKey) === refreshPromise) {

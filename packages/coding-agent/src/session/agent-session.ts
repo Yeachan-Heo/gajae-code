@@ -5393,7 +5393,7 @@ export class AgentSession {
 	#startupTurnBarrier: Promise<void> | undefined;
 	#startupTurnBarrierPending = false;
 	// Only the discovery already running on the first turn may span a provider switch.
-	#startupCatalog: "initial" | Promise<void> | "checked" = "initial";
+	#startupCatalog: "initial" | Promise<number | undefined> | "checked" = "initial";
 	#pendingPythonMessages: Array<{
 		message: PythonExecutionMessage;
 		onPersisted?: () => void;
@@ -6807,8 +6807,15 @@ export class AgentSession {
 					const scope = this.credentialSessionId;
 					const discovery = this.#modelRegistry.pendingStartupDiscovery?.(scope);
 					if (this.#startupCatalog === "initial" || this.#startupCatalog === discovery) {
-						if (discovery) await awaitPromptInvocationPreflight(discovery, startupSignal);
-						startupRow = this.#modelRegistry.getCurrentModelRow(model.provider, model.id, scope);
+						const publication = discovery
+							? await awaitPromptInvocationPreflight(discovery, startupSignal)
+							: undefined;
+						if (
+							!discovery ||
+							(publication !== undefined && publication === this.#modelRegistry.getCatalogGeneration())
+						) {
+							startupRow = this.#modelRegistry.getCurrentModelRow(model.provider, model.id, scope);
+						}
 					}
 				}
 			} catch (error) {

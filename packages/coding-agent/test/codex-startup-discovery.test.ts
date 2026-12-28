@@ -47,6 +47,7 @@ describe("Codex startup discovery", () => {
 		"switch-endpoint",
 		"switch-late",
 		"switch-republished",
+		"switch-before-resume",
 	] as const) {
 		test(`first tool turn waits for the scoped catalog: ${change}`, async () => {
 			using tmp = TempDir.createSync("gjc-startup-codex-");
@@ -102,10 +103,13 @@ describe("Codex startup discovery", () => {
 				if (change === "endpoint" || change === "switch-endpoint")
 					discovered.baseUrl = "https://other.example.test";
 				let row: Model | undefined = model;
-				using _refresh = vi.spyOn(registry, "refresh").mockImplementation(async () => {
-					await release.promise;
-					row = change === "disabled" ? undefined : discovered;
-				});
+				using _refresh = vi
+					.spyOn(registry, "refresh")
+					.mockImplementation(async (_strategy, _scope, _after, _signal, onPublished) => {
+						await release.promise;
+						row = change === "disabled" ? undefined : discovered;
+						onPublished?.(registry.getCatalogGeneration());
+					});
 				const originalLookup = registry.getCurrentModelRow.bind(registry);
 				using _row = vi
 					.spyOn(registry, "getCurrentModelRow")
@@ -135,6 +139,13 @@ describe("Codex startup discovery", () => {
 				}
 				expect(registry.pendingStartupDiscovery("another-session")).toBeUndefined();
 				const pending = registry.pendingStartupDiscovery.bind(registry);
+				if (change === "switch-before-resume") {
+					// A previously registered waiter can republish before the prompt's await resumes.
+					void pending(session.credentialSessionId)!.then(() => {
+						row = republished;
+						void registry.refreshStatic({ force: true });
+					});
+				}
 				using _joined = vi.spyOn(registry, "pendingStartupDiscovery").mockImplementation(scope => {
 					const wait = pending(scope);
 					if (wait) joined.resolve();
