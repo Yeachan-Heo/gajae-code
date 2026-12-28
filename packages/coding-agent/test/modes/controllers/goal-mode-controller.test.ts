@@ -888,4 +888,102 @@ describe("GoalModeController", () => {
 		expect(session.getGoalModeState()).toMatchObject({ enabled: false, goal: { id: "goal-a", status: "paused" } });
 		expect(controller.enabled).toBe(false);
 	});
+
+	test("a stale restore preserves a same-goal resume during restoration validation", async () => {
+		const goalA = restoreGoal("goal-a", "First");
+		const pausedGoal = { ...goalA, status: "paused" as const, updatedAt: 1 };
+		const resumedGoal = { ...goalA, status: "active" as const, updatedAt: 2 };
+		const validationEntered = Promise.withResolvers<void>();
+		const validationRelease = Promise.withResolvers<boolean>();
+		let cancelChecks = 0;
+		const session = restoreSessionMock({
+			goal: pausedGoal,
+			isGoalRunCancelled: async () => {
+				cancelChecks++;
+				if (cancelChecks === 1) return false;
+				validationEntered.resolve();
+				return validationRelease.promise;
+			},
+			onThreadResumed: async () => ({ goal: pausedGoal, enabled: false }),
+		});
+		const { controller, gate, warnings } = restoreHarness(
+			() => session,
+			() => "a",
+		);
+		const context = {
+			mode: "goal_paused",
+			modeData: { goal: pausedGoal },
+		} as unknown as Parameters<GoalModeController["restoreFromSession"]>[0];
+
+		const stale = controller.restoreFromSession(context);
+		await validationEntered.promise;
+		await session.setGoalModeState({ enabled: true, mode: "active", goal: resumedGoal });
+		await controller.handleSessionEvent({
+			type: "goal_updated",
+			goal: resumedGoal,
+			state: { enabled: true, mode: "active", goal: resumedGoal },
+		} as unknown as Parameters<GoalModeController["handleSessionEvent"]>[0]);
+		validationRelease.resolve(false);
+
+		expect(await stale).toBe(false);
+		expect(cancelChecks).toBe(2);
+		expect(session.getGoalModeState()).toMatchObject({
+			enabled: true,
+			mode: "active",
+			goal: { id: "goal-a", status: "active", updatedAt: 2 },
+		});
+		expect(controller.enabled).toBe(true);
+		expect(controller.paused).toBe(false);
+		expect(gate.activeMode).toBe("goal");
+		expect(warnings).toEqual([]);
+	});
+
+	test("a stale restore preserves a same-goal pause during tool selection", async () => {
+		const goalA = restoreGoal("goal-a", "First");
+		const pausedGoal = { ...goalA, status: "paused" as const, updatedAt: 2 };
+		const validationEntered = Promise.withResolvers<void>();
+		const validationRelease = Promise.withResolvers<boolean>();
+		let cancelChecks = 0;
+		let toolUpdates = 0;
+		const session = restoreSessionMock({
+			goal: goalA,
+			isGoalRunCancelled: async () => {
+				cancelChecks++;
+				if (cancelChecks < 3) return false;
+				validationEntered.resolve();
+				return validationRelease.promise;
+			},
+			onThreadResumed: async () => ({ goal: goalA, enabled: true }),
+			explicitEmptyTools: false,
+			setActiveToolsByName: async () => {
+				toolUpdates++;
+			},
+		});
+		const { controller, gate, warnings } = restoreHarness(
+			() => session,
+			() => "a",
+		);
+
+		const stale = controller.restoreFromSession(restoreContext(goalA));
+		await validationEntered.promise;
+		await session.setGoalModeState({ enabled: false, mode: "active", goal: pausedGoal });
+		await controller.handleSessionEvent({
+			type: "goal_updated",
+			goal: pausedGoal,
+			state: { enabled: false, mode: "active", goal: pausedGoal },
+		} as unknown as Parameters<GoalModeController["handleSessionEvent"]>[0]);
+		validationRelease.resolve(false);
+
+		expect(await stale).toBe(false);
+		expect(cancelChecks).toBe(3);
+		expect(toolUpdates).toBe(1);
+		expect(session.getGoalModeState()).toMatchObject({
+			enabled: false,
+			goal: { id: "goal-a", status: "paused", updatedAt: 2 },
+		});
+		expect(controller.enabled).toBe(false);
+		expect(controller.paused).toBe(true);
+		expect(gate.activeMode).toBe("goal");
+		expect(warnings).toEqual([]);
+	});
 });

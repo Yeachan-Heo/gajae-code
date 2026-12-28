@@ -391,15 +391,35 @@ export class GoalModeController {
 				return true;
 			}
 			const restored = await session.goalRuntime.onThreadResumed();
+			const restoredGoal = restored?.goal;
+			const restoreValidation = restoredGoal
+				? await this.#restoreStillValid(session, sessionId, cwd, restoredGoal.id)
+				: "invalid";
 			// A confirmed stop or session switch can land while onThreadResumed awaits
 			// continuation checks or goal-update delivery. Do not adopt stale state.
-			if (!restored?.goal || !(await this.#restoreStillValid(session, sessionId, cwd, restored.goal.id))) {
+			if (!restoredGoal || restoreValidation !== "valid") {
 				if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
 				const currentState = session.getGoalModeState();
 				// A same-session replacement owns the controller now; a stale restore for
 				// the older goal must not clear it or disable its continuation.
-				const restorationGoalId = restored?.goal?.id ?? savedGoal?.id;
+				const restorationGoalId = restoredGoal?.id ?? savedGoal?.id;
 				if (currentState?.goal && restorationGoalId && currentState.goal.id !== restorationGoalId) return false;
+				if (
+					restoreValidation === "changed" &&
+					currentState?.goal &&
+					restorationGoalId &&
+					currentState.goal.id === restorationGoalId
+				) {
+					// A newer same-goal transition (for example an SDK resume or pause) won
+					// while validation was in flight; adopt its controller state without
+					// clearing or disabling the live goal.
+					await this.handleSessionEvent({
+						type: "goal_updated",
+						goal: currentState.goal,
+						state: currentState,
+					});
+					return false;
+				}
 				this.#clearRestoredState();
 				const goalOwnerBeforeConfirmedCancellationCheck = this.#goalOwnerId(session);
 				const confirmedCancelled =
@@ -433,9 +453,21 @@ export class GoalModeController {
 					persistMCPSelection: false,
 					retryOnMcpCatalogChange: true,
 				});
-				if (!(await this.#restoreStillValid(session, sessionId, cwd, restored.goal.id))) {
+				const restoreValidation = await this.#restoreStillValid(session, sessionId, cwd, restored.goal.id);
+				if (restoreValidation !== "valid") {
 					if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
 					if (this.#hasReplacementGoal(session, restored.goal.id)) return false;
+					const currentState = session.getGoalModeState();
+					if (restoreValidation === "changed" && currentState?.goal && currentState.goal.id === restored.goal.id) {
+						// A newer same-goal transition won while tools were being updated;
+						// keep the updated tools and adopt the live controller state.
+						await this.handleSessionEvent({
+							type: "goal_updated",
+							goal: currentState.goal,
+							state: currentState,
+						});
+						return false;
+					}
 					const previousTools = this.#previousTools;
 					if (previousTools) {
 						await session.setActiveToolsByName(this.#restoreToolsWithCurrentMCPSelection(previousTools), {
@@ -502,21 +534,29 @@ export class GoalModeController {
 		]);
 	}
 
-	async #restoreStillValid(session: AgentSession, sessionId: string, cwd: string, goalId: string): Promise<boolean> {
-		if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
+	async #restoreStillValid(
+		session: AgentSession,
+		sessionId: string,
+		cwd: string,
+		goalId: string,
+	): Promise<"valid" | "cancelled" | "changed" | "invalid"> {
+		if (!this.#isSameLogicalSession(session, sessionId, cwd)) return "invalid";
 		const currentState = session.getGoalModeState();
 		const current = currentState?.goal;
-		if (!current || current.id !== goalId) return false;
-		if (await session.isGoalRunCancelled({ goal: current })) return false;
-		if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
+		if (!current || current.id !== goalId) return "invalid";
+		if (await session.isGoalRunCancelled({ goal: current })) return "cancelled";
+		if (!this.#isSameLogicalSession(session, sessionId, cwd)) return "invalid";
 		const latestState = session.getGoalModeState();
 		const latest = latestState?.goal;
-		return (
-			latest?.id === goalId &&
-			latest.status === current.status &&
-			latestState?.enabled === currentState.enabled &&
-			latestState?.mode === currentState.mode
-		);
+		if (!latest || latest.id !== goalId) return "invalid";
+		if (
+			latest.status !== current.status ||
+			latestState?.enabled !== currentState.enabled ||
+			latestState?.mode !== currentState.mode
+		) {
+			return "changed";
+		}
+		return "valid";
 	}
 
 	#clearRestoredState(): void {
