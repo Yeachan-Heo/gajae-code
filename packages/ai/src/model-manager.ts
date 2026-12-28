@@ -339,7 +339,12 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 		cache.staticFingerprint === staticFingerprint &&
 		cache.staticFingerprint.length > 0
 	) {
-		const cachedModels = passModelList<TApi>(cache.models);
+		const cachedModels = excludeWithdrawnModels(
+			passModelList<TApi>(cache.models),
+			cacheWithheldModelIds,
+			staticModels,
+			cache.dynamicModelIds,
+		);
 		if (!hasStaticTransportDrift(staticModels, cachedModels)) {
 			return {
 				models: cachedModels,
@@ -418,11 +423,19 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 		cacheWithdrawalEvidenceCompatible && (!cacheProvenanceMismatch || strategy === "offline");
 	let cacheModels =
 		dynamicFetchSucceeded || !cacheModelsServeCurrentContext ? [] : normalizeModelList<TApi>(cache?.models ?? []);
+	cacheModels = excludeWithdrawnModels(cacheModels, cacheWithheldModelIds, staticModels, cache?.dynamicModelIds);
 	let fallbackWithheldModelIds: readonly string[] | undefined;
+	let fallbackApprovedDynamicModelIds: readonly string[] | undefined;
 	let fallbackSnapshotRejected = false;
 	const dynamicModels = fetchedDynamicModels?.models ?? [];
+	const dynamicModelIds = dynamicModels.map(model => model.id);
 	const mergedWithCache = mergeDynamicModels(mergeModelSources(staticModels, modelsDevModels), cacheModels);
-	const models = applyFinalCodexGpt56ContextCap(mergeDynamicModels(mergedWithCache, dynamicModels));
+	const models = excludeWithdrawnModels(
+		applyFinalCodexGpt56ContextCap(mergeDynamicModels(mergedWithCache, dynamicModels)),
+		fetchedWithheldModelIds,
+		staticModels,
+		dynamicModelIds,
+	);
 	const dynamicAuthoritative =
 		!hasDynamicFetcher ||
 		dynamicFetchSucceeded ||
@@ -443,7 +456,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 					true,
 					staticFingerprint,
 					dbPath,
-					dynamicModels.map(model => model.id),
+					dynamicModelIds,
 					options.cacheDynamicModelProvenance,
 					options.discoveryUserAgent,
 					fetchedWithheldModelIds,
@@ -471,9 +484,15 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 							: null;
 					// Keep independent public metadata, but do not resurrect a losing dynamic
 					// ID or bypass a subscription listing or explicit withdrawal.
-					const excluded = new Set(dynamicModels.map(model => model.id));
+					const excluded = new Set(dynamicModelIds);
 					const withheldModelIds = accepted?.fresh ? accepted.withheldModelIds : undefined;
 					for (const id of withheldModelIds ?? []) excluded.add(id);
+					const usableModels = excludeWithdrawnModels(
+						usable,
+						withheldModelIds,
+						staticModels,
+						accepted?.dynamicModelIds,
+					);
 					const fallback =
 						options.providerId === "github-copilot"
 							? staticModels
@@ -482,7 +501,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 									modelsDevModels.filter(model => !excluded.has(model.id)),
 								);
 					return {
-						models: applyFinalCodexGpt56ContextCap(mergeDynamicModels(fallback, accepted ? usable : [])),
+						models: applyFinalCodexGpt56ContextCap(mergeDynamicModels(fallback, accepted ? usableModels : [])),
 						stale: true,
 						fetched: false,
 						cacheFresh: accepted?.fresh ?? false,
@@ -517,9 +536,14 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 				)
 					return undefined;
 				return {
-					models: mergeDynamicModels(
-						mergeModelSources(staticModels, modelsDevModels),
-						normalizeModelList<TApi>(row.models),
+					models: excludeWithdrawnModels(
+						mergeDynamicModels(
+							mergeModelSources(staticModels, modelsDevModels),
+							normalizeModelList<TApi>(row.models),
+						),
+						row.withheldModelIds,
+						staticModels,
+						row.dynamicModelIds,
 					),
 					dynamicModelIds: row.dynamicModelIds,
 					withheldModelIds: row.withheldModelIds,
@@ -572,12 +596,18 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 				(latestCacheMatchesCurrentContext || latestCacheServesLegacyRow) && latestCache !== null
 					? normalizeModelList<TApi>(latestCache.models)
 					: [];
-			cacheModels = fallbackCacheModels;
 			// A failed explicit online refresh may still apply withdrawals retained by
 			// a fresh, same-provenance fallback snapshot — even a row an earlier
 			// failure demoted — without treating its stale model list as a full
 			// authoritative replacement.
 			fallbackWithheldModelIds = fallbackCacheRetainsWithdrawals ? latestCache?.withheldModelIds : undefined;
+			fallbackApprovedDynamicModelIds = fallbackCacheRetainsWithdrawals ? latestCache?.dynamicModelIds : undefined;
+			cacheModels = excludeWithdrawnModels(
+				fallbackCacheModels,
+				fallbackWithheldModelIds,
+				staticModels,
+				fallbackApprovedDynamicModelIds,
+			);
 			fallbackSnapshotRejected =
 				latestCache === null || (!latestCacheMatchesCurrentContext && !latestCacheServesLegacyRow);
 			// A concurrent writer can win the conditional cache update after our
@@ -597,16 +627,23 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 					options.cacheDynamicModelProvenance === undefined &&
 					cacheRowHasWithdrawalEvidence(winner);
 				if (winner !== null && (winnerMatchesCurrentContext || winnerServesLegacyRow)) {
-					cacheModels = normalizeModelList<TApi>(winner.models);
 					fallbackWithheldModelIds =
 						options.cacheDynamicModelProvenance !== undefined && winnerMatchesCurrentContext && winner.fresh
 							? winner.withheldModelIds
 							: undefined;
+					fallbackApprovedDynamicModelIds = winnerMatchesCurrentContext ? winner.dynamicModelIds : undefined;
+					cacheModels = excludeWithdrawnModels(
+						normalizeModelList<TApi>(winner.models),
+						fallbackWithheldModelIds,
+						staticModels,
+						fallbackApprovedDynamicModelIds,
+					);
 					fallbackSnapshotRejected = false;
 					return;
 				}
 				cacheModels = [];
 				fallbackWithheldModelIds = undefined;
+				fallbackApprovedDynamicModelIds = undefined;
 				fallbackSnapshotRejected = true;
 			};
 			// #7748: If we successfully fetched from models.dev, write the cache even if the
@@ -699,8 +736,13 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 	}
 	const returnedModels =
 		shouldFetchFromNetwork && !dynamicFetchSucceeded
-			? applyFinalCodexGpt56ContextCap(
-					mergeDynamicModels(mergeModelSources(staticModels, modelsDevModels), cacheModels),
+			? excludeWithdrawnModels(
+					applyFinalCodexGpt56ContextCap(
+						mergeDynamicModels(mergeModelSources(staticModels, modelsDevModels), cacheModels),
+					),
+					fallbackWithheldModelIds,
+					staticModels,
+					fallbackApprovedDynamicModelIds,
 				)
 			: models;
 	return {
@@ -710,7 +752,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 		cacheAuthoritative: cache?.authoritative ?? false,
 		fetched: shouldFetchFromNetwork && dynamicFetchSucceeded,
 		dynamicModelIds: dynamicFetchSucceeded
-			? dynamicModels.map(model => model.id)
+			? dynamicModelIds
 			: shouldUseFreshCacheAsAuthoritative || copilotOffline
 				? cachedDynamicModelIds
 				: undefined,
@@ -847,6 +889,19 @@ function mergeModelSources<TApi extends Api>(...sources: readonly (readonly Mode
 		}
 	}
 	return Array.from(merged.values());
+}
+
+function excludeWithdrawnModels<TApi extends Api>(
+	models: Model<TApi>[],
+	withheldModelIds: readonly string[] | undefined,
+	staticModels: readonly Model<TApi>[],
+	approvedDynamicModelIds: readonly string[] | undefined,
+): Model<TApi>[] {
+	if (!withheldModelIds?.length || !models.length) return models;
+	const withheld = new Set(withheldModelIds);
+	const preserved = new Set(staticModels.map(model => model.id));
+	for (const id of approvedDynamicModelIds ?? []) preserved.add(id);
+	return models.filter(model => !withheld.has(model.id) || preserved.has(model.id));
 }
 
 function mergeDynamicModels<TApi extends Api>(

@@ -2264,6 +2264,118 @@ describe("online-if-uncached model refresh", () => {
 		expect(result.withheldModelIds).toEqual(offset ? undefined : ["public"]);
 	});
 
+	test("filters a models.dev withdrawal from both competing calls and later reuse through its TTL", async () => {
+		const providerId = "withdrawal-models-dev-winner";
+		let clock = Date.now();
+		const options = {
+			providerId,
+			cacheTtlMs: CACHE_TTL_MS,
+			cacheDbPath,
+			now: () => clock,
+			cacheDynamicModelProvenance: "account",
+			staticModels: [model(providerId, "static")],
+			modelsDev: {
+				fetch: async () => ({}),
+				map: () => [model(providerId, "public"), model(providerId, "retained")],
+			},
+		};
+		let winnerResult: { models: Model<Api>[]; withheldModelIds?: readonly string[] } | undefined;
+		const loserResult = await resolveProviderModels<Api>(
+			{
+				...options,
+				fetchDynamicModelsWithWithdrawals: async () => {
+					winnerResult = await resolveProviderModels<Api>(
+						{
+							...options,
+							fetchDynamicModelsWithWithdrawals: async () => ({
+								models: [model(providerId, "kept")],
+								withheldModelIds: ["public"],
+							}),
+						},
+						"online",
+					);
+					return { models: [model(providerId, "loser")], withheldModelIds: [] };
+				},
+			},
+			"online",
+		);
+		expect(winnerResult?.models.map(entry => entry.id).sort()).toEqual(["kept", "retained", "static"]);
+		expect(winnerResult?.withheldModelIds).toEqual(["public"]);
+		expect(loserResult.models.map(entry => entry.id).sort()).toEqual(["kept", "retained", "static"]);
+		expect(loserResult.withheldModelIds).toEqual(["public"]);
+
+		const winnerCachedAt = readModelCache<Api>(providerId, CACHE_TTL_MS, options.now, cacheDbPath)?.updatedAt;
+		const reused = await resolveProviderModels<Api>(
+			{
+				...options,
+				fetchDynamicModelsWithWithdrawals: async () => {
+					throw new Error("fresh cache must be reused");
+				},
+			},
+			"online-if-uncached",
+		);
+		expect(reused.models.map(entry => entry.id).sort()).toEqual(["kept", "retained", "static"]);
+		expect(reused.withheldModelIds).toEqual(["public"]);
+		expect(reused.cacheFresh).toBe(true);
+		expect(readModelCache<Api>(providerId, CACHE_TTL_MS, options.now, cacheDbPath)?.updatedAt).toBe(winnerCachedAt);
+
+		clock += CACHE_TTL_MS + 1;
+		const expired = await resolveProviderModels<Api>(options, "offline");
+		expect(expired.models.map(entry => entry.id).sort()).toEqual(["kept", "public", "retained", "static"]);
+		expect(expired.withheldModelIds).toBeUndefined();
+	});
+
+	test("preserves static and same-response dynamic duplicates when a winner withdraws ids", async () => {
+		const providerId = "withdrawal-preserved-duplicates";
+		const now = 1_700_000_000_000;
+		const options = {
+			providerId,
+			cacheTtlMs: CACHE_TTL_MS,
+			cacheDbPath,
+			now: () => now,
+			cacheDynamicModelProvenance: "account",
+			staticModels: [model(providerId, "static"), model(providerId, "static-withheld")],
+			modelsDev: {
+				fetch: async () => ({}),
+				map: () => [model(providerId, "public"), model(providerId, "dynamic-duplicate")],
+			},
+		};
+		const loserResult = await resolveProviderModels<Api>(
+			{
+				...options,
+				fetchDynamicModelsWithWithdrawals: async () => {
+					await resolveProviderModels<Api>(
+						{
+							...options,
+							fetchDynamicModelsWithWithdrawals: async () => ({
+								models: [model(providerId, "kept"), model(providerId, "dynamic-duplicate")],
+								withheldModelIds: ["public", "static-withheld", "dynamic-duplicate"],
+							}),
+						},
+						"online",
+					);
+					return { models: [model(providerId, "loser")], withheldModelIds: [] };
+				},
+			},
+			"online",
+		);
+		expect(loserResult.models.map(entry => entry.id).sort()).toEqual([
+			"dynamic-duplicate",
+			"kept",
+			"static",
+			"static-withheld",
+		]);
+		expect(loserResult.withheldModelIds).toEqual(["public", "static-withheld", "dynamic-duplicate"]);
+
+		const reused = await resolveProviderModels<Api>(options, "online-if-uncached");
+		expect(reused.models.map(entry => entry.id).sort()).toEqual([
+			"dynamic-duplicate",
+			"kept",
+			"static",
+			"static-withheld",
+		]);
+	});
+
 	test.each([
 		"expired",
 		"invalid models",
