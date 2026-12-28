@@ -278,6 +278,62 @@ describe("suspend and pane resize history handoff", () => {
 		}
 	});
 
+	it("repaints the retained viewport after foreground terminal writes while suspended", async () => {
+		const { term, tui, expected, joined } = createAnchoredTui(80, 24);
+		try {
+			await startAnchored(term, tui);
+			expect(joined()).toBe(expected());
+
+			tui.suspend();
+			await term.flush();
+			// A foreground shell can overwrite the retained footer and scroll the
+			// viewport before the TUI resumes.
+			term.write("shell$ echo foreground\r\nforeground\r\n");
+			await term.flush();
+			tui.start();
+			await settleRender(term);
+			const restored = [...makeRows(80), ...FOOTER].slice(-24).map(line => line.trimEnd());
+			expect(visible(term)).toEqual(restored);
+			expect(visible(term).join("\n")).not.toContain("foreground");
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+
+			tui.requestRender();
+			await settleRender(term);
+			expect(visible(term)).toEqual(restored);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("starts retained overflow admission at the archived frontier after a shrink", async () => {
+		const { term, tui, textRows, expected, joined } = createAnchoredTui(80, 24);
+		try {
+			await startAnchored(term, tui);
+			expect(joined()).toBe(expected());
+
+			tui.suspend();
+			await term.flush();
+			for (let index = 72; index < 102; index++) {
+				textRows.push(`R${String(index).padStart(2, "0")}:`.padEnd(80, "g"));
+			}
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			term.resize(80, 22);
+			tui.start();
+			await settleRender(term);
+			expect(joined()).toBe(expected());
+			expect(visible(term)).toEqual([...textRows, ...FOOTER].slice(-22).map(line => line.trimEnd()));
+			expect(
+				term
+					.getScrollBuffer()
+					.slice(0, -22)
+					.map(line => line.trimEnd()),
+			).toEqual(["prior-shell", ...textRows.slice(0, 82)].map(line => line.trimEnd()));
+			expect(scrollbackBlankCount(term)).toBe(0);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("preserves the pending manual handoff frontier across repeated suspensions", async () => {
 		const { term, tui, replyRows, expected, joined } = createAnchoredTui(80, 24);
 		try {

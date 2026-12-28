@@ -5805,6 +5805,18 @@ export class TUI extends Container {
 		return buffer;
 	}
 
+	#appendAnchoredInPlaceRows(buffer: string, rows: string[], firstScreenRow: number, width: number): string {
+		if (rows.length === 0) return buffer;
+		buffer += `\x1b[${Math.max(1, firstScreenRow + 1)};1H`;
+		for (let index = 0; index < rows.length; index++) {
+			if (index > 0) buffer += "\r\x1b[1B";
+			const line = rows[index] ?? "";
+			buffer += line;
+			if (!TERMINAL.isImageLine(line) && visibleWidth(line) < width) buffer += "\x1b[K";
+		}
+		return buffer;
+	}
+
 	#appendAnchoredStreamedRows(buffer: string, rows: string[]): string {
 		for (let index = 0; index < rows.length; index++) {
 			if (index > 0) buffer += "\r\n";
@@ -6080,13 +6092,12 @@ export class TUI extends Container {
 		let buffer = "";
 		if (frameUnchanged) {
 			// A retained handoff lets host reflow/height changes preserve the complete
-			// frame in native history plus viewport. Only re-emit image placements in
-			// place; repainting ordinary text rows would split host soft-wrap chains.
-			const hasVisualPlacements =
-				nextKittyPlacementSpans.length > 0 ||
-				newLines.some(line => TERMINAL.isImageLine(line) || line.includes("\x1b_G"));
-			buffer += `\x1b[${Math.max(1, height)};1H`;
-			if (hasVisualPlacements) buffer = repaintViewport(buffer);
+			// frame in native history plus viewport, but foreground commands can still
+			// overwrite or scroll the retained screen. Repaint the viewport in place so
+			// resumed content is restored rather than trusting the physical screen,
+			// while leaving host wrap flags intact for the retained reflowed rows.
+			const visible = newLines.slice(viewportTop);
+			buffer = this.#appendAnchoredInPlaceRows(buffer, visible, Math.max(0, height - visible.length), width);
 		} else if (retainedReplay) {
 			// Retained resize already placed the old frame at the new geometry. The
 			// new frame advances the viewport frontier by `retainedDelta` rows: push
@@ -6130,7 +6141,17 @@ export class TUI extends Container {
 				buffer += "\n".repeat(height - this.#handoffHeight);
 			}
 			const historyRows = tail.length - height;
-			buffer = this.#appendAnchoredHistoryAdmission(buffer, tail.slice(0, historyRows), height);
+			// A retained host resize already archived old-frame rows beyond the
+			// mapped frontier (for example, rows exposed by a height shrink). Start
+			// admission at that archived frontier so those rows are not duplicated in
+			// native history.
+			const admissionRows =
+				handoff.retained && mapping.suffix === undefined
+					? newLines.slice(Math.min(viewportTop, Math.max(mapping.start, retainedFrontier)), viewportTop)
+					: tail.slice(0, historyRows);
+			if (admissionRows.length > 0) {
+				buffer = this.#appendAnchoredHistoryAdmission(buffer, admissionRows, height);
+			}
 			buffer = this.#appendAnchoredTailRows(buffer, tail.slice(historyRows), 0);
 		} else {
 			// The tail fits in the viewport. Rows above it are either already
