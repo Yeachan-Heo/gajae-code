@@ -414,6 +414,32 @@ describe("goal runtime", () => {
 		);
 	});
 
+	it("rejects creating a goal when session ownership changes during activation admission", async () => {
+		const activationEntered = Promise.withResolvers<void>();
+		const activationRelease = Promise.withResolvers<void>();
+		let owner = "session-a";
+		const harness = createHarness({
+			getOwnership: () => owner,
+			assertCanActivate: async () => {
+				activationEntered.resolve();
+				await activationRelease.promise;
+			},
+		});
+
+		const creating = harness.runtime.createGoal({
+			objective: "Ship from session A",
+			provenance: { source: "ultragoal", runId: "session-a" },
+		});
+		await activationEntered.promise;
+		owner = "session-b";
+		activationRelease.resolve();
+
+		await expect(creating).rejects.toThrow("Goal creation ownership changed");
+		expect(harness.getState()).toBeUndefined();
+		expect(harness.persists).toEqual([]);
+		expect(harness.events).toEqual([]);
+	});
+
 	it("rejects resuming a paused goal when session ownership or destination state changes during activation", async () => {
 		const activationEntered = Promise.withResolvers<void>();
 		const activationRelease = Promise.withResolvers<void>();

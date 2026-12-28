@@ -339,7 +339,11 @@ export class GoalRuntime {
 	async createGoal(input: { objective: string; provenance?: Goal["provenance"] }): Promise<GoalModeState> {
 		const objective = validateGoalObjective(input.objective, "create");
 		return await this.#withAccounting(async () => {
+			const ownership = this.#host.getOwnership?.();
 			await this.#host.assertCanActivate?.("create", input.provenance ?? { source: "user" });
+			if (ownership !== undefined && this.#host.getOwnership?.() !== ownership) {
+				throw new Error("Goal creation ownership changed before activation could be committed.");
+			}
 			const existing = this.#getStateClone();
 			if (existing?.goal && existing.goal.status !== "dropped" && existing.goal.status !== "complete") {
 				throw new Error("cannot create a new goal because this session already has a goal");
