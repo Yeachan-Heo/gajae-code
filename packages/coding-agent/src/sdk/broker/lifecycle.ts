@@ -2145,7 +2145,7 @@ export type SpawnChildHostLaunch = {
  * launches. A configured but rejected or ambiguous module fails the launch instead of letting
  * the host fall back to plaintext file storage; an unset module preserves ordinary file storage.
  */
-function brokerHostSessionStorageModule(): string | undefined {
+export function brokerHostSessionStorageModule(): string | undefined {
 	const resolution = resolveConfiguredHostSessionStorageModule();
 	if (resolution.kind === "unset") return undefined;
 	if (resolution.kind === "trusted") return resolution.specifier;

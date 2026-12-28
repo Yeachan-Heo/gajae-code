@@ -5,17 +5,21 @@
  * configured store cannot load. No transcript exists under the managed sessions directory.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { Broker } from "../src/sdk/broker/broker";
+import { Broker, lifecycleTargetForTest, normalizeBrokerInput } from "../src/sdk/broker/broker";
+import { canonicalJson } from "../src/sdk/broker/canonical-json";
 import { readBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { ensureBroker, isBrokerReusable, setBrokerLaunchEnvironment } from "../src/sdk/broker/ensure";
+import { deriveIdempotencyIdentity } from "../src/sdk/broker/identity";
 import { setLifecycleCommandResolverForTest } from "../src/sdk/broker/lifecycle";
 import { observeProcessIncarnation } from "../src/sdk/broker/process-incarnation";
 import { runTail } from "../src/sdk/cli/session-cli";
 import { SdkClient } from "../src/sdk/client";
+import { lifecycleFingerprint, lifecycleRequestIdentity } from "../src/sdk/client/lifecycle-fingerprint";
 import { HOST_SESSION_STORAGE_MODULE_ENV, resetHostSessionStorageForTests } from "../src/session/host-session-storage";
 import { CONFINE_LIFECYCLE_HOST_ERROR, SessionManager } from "../src/session/session-manager";
 import { FileSessionStorage, type SessionStorage } from "../src/session/session-storage";
@@ -101,6 +105,37 @@ async function saveWithStorage(root: string, agentDir: string, text: string, sto
 /** Write one saved session through the vault store, as the application that owns the store does. */
 async function saveThroughStore(root: string, agentDir: string, text: string) {
 	return saveWithStorage(root, agentDir, text, createSessionStorage());
+}
+
+/** Write one file-backed saved session in the managed workspace scope. */
+async function saveManagedFileSession(root: string, agentDir: string, text: string) {
+	const storage = new FileSessionStorage();
+	const saved = SessionManager.create(root, SessionManager.managedDestination(root, agentDir, storage), storage);
+	saved.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+	saved.appendMessage({
+		role: "assistant",
+		content: [{ type: "text", text: `reply to ${text}` }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: Date.now(),
+	});
+	await saved.ensureOnDisk();
+	await saved.flush();
+	const sessionId = saved.getSessionId();
+	const sessionPath = saved.getSessionFile();
+	await saved.close();
+	if (!sessionPath) throw new Error("Expected a session path");
+	return { storage, sessionId, sessionPath };
 }
 
 async function registerLiveHostRow(
@@ -1042,6 +1077,132 @@ describe("broker session.resume with a host-supplied session store", () => {
 		});
 		expect(launch).not.toHaveBeenCalled();
 	});
+});
+
+describe("broker lifecycle replay host-storage binding", () => {
+	it("refuses same-key replay of a legacy unbound resume after restart when a host store is configured", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { sessionId, sessionPath } = await saveManagedFileSession(root, agentDir, "legacy file host replay");
+		await registerLiveHostRow(broker, { root, sessionId });
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const launch = vi.fn(() => {
+			throw new Error("lifecycle replay must not launch a replacement host");
+		});
+		setLifecycleCommandResolverForTest(broker, launch);
+		const key = "legacy-unbound-replay-restart";
+		const input = { cwd: root, sessionId, sessionPath, readinessTimeoutMs: 60_000 };
+		try {
+			const first = await broker.handleRequest("session.resume", { ...input }, key);
+			expect(first).toMatchObject({
+				ok: true,
+				result: { sessionId, reused: true, endpoint: { token: "legacy-host-token" } },
+			});
+			await broker.stop();
+			process.env[HOST_SESSION_STORAGE_MODULE_ENV] = vaultModule;
+			const fresh = new Broker({ agentDir });
+			cleanups.push(async () => {
+				await fresh.stop();
+			});
+			setLifecycleCommandResolverForTest(fresh, launch);
+			await fresh.start();
+			const replayed = await fresh.handleRequest("session.resume", { ...input }, key);
+			expect(replayed).toMatchObject({ ok: false, error: { code: "live_session" } });
+			expect(JSON.stringify(replayed)).not.toContain("legacy-host-token");
+			expect(launch).not.toHaveBeenCalled();
+		} finally {
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+		}
+	}, 60_000);
+
+	it("refuses same-key replay of a provider-bound resume after restart when the provider changes", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, "bound host replay");
+		await registerLiveHostRow(broker, { root, sessionId, hostStorageModule: vaultModule });
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const launch = vi.fn(() => {
+			throw new Error("lifecycle replay must not launch a replacement host");
+		});
+		setLifecycleCommandResolverForTest(broker, launch);
+		const key = "bound-replay-restart";
+		const input = { cwd: root, sessionId, sessionPath, readinessTimeoutMs: 60_000 };
+		try {
+			const first = await broker.handleRequest("session.resume", { ...input }, key);
+			expect(first).toMatchObject({
+				ok: true,
+				result: { sessionId, reused: true, endpoint: { token: "legacy-host-token" } },
+			});
+			await broker.stop();
+			delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			const fresh = new Broker({ agentDir });
+			cleanups.push(async () => {
+				await fresh.stop();
+			});
+			setLifecycleCommandResolverForTest(fresh, launch);
+			await fresh.start();
+			const replayed = await fresh.handleRequest("session.resume", { ...input }, key);
+			expect(replayed).toMatchObject({ ok: false, error: { code: "live_session" } });
+			expect(JSON.stringify(replayed)).not.toContain("legacy-host-token");
+			expect(launch).not.toHaveBeenCalled();
+		} finally {
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+		}
+	}, 60_000);
+
+	it("refuses a successful fork replay when a host session store is configured", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { sessionId: sourceSessionId, sessionPath: sourceSessionPath } = await saveThroughStore(
+			root,
+			agentDir,
+			"fork replay source",
+		);
+		const forkSessionId = randomUUID();
+		await registerLiveHostRow(broker, { root, sessionId: forkSessionId, hostStorageModule: vaultModule });
+		const key = "fork-replay-host-store";
+		const input = { cwd: root, sourceSessionId, sourceSessionPath, readinessTimeoutMs: 60_000 };
+		const normalized = normalizeBrokerInput("session.fork", input);
+		if (!("input" in normalized)) throw new Error("Expected normalized fork input");
+		const normalizedInput = normalized.input;
+		const target = createHash("sha256")
+			.update(canonicalJson(lifecycleTargetForTest("session.fork", normalizedInput)))
+			.digest("hex");
+		const identity = await deriveIdempotencyIdentity(agentDir, "session.fork", key, target);
+		const requestHash = createHash("sha256")
+			.update(canonicalJson({ operation: "session.fork", input: lifecycleRequestIdentity(normalizedInput) }))
+			.digest("hex");
+		const response = {
+			ok: true as const,
+			result: {
+				sessionId: forkSessionId,
+				endpointGeneration: 1,
+				endpointIncarnation: "a".repeat(64),
+				pid: process.pid,
+				endpointMtimeMs: 1,
+				endpoint: { sessionId: forkSessionId, pid: process.pid, token: "legacy-host-token" },
+			},
+		};
+		await broker.ledger.begin(identity, requestHash, {
+			operationKey: `session.fork\0${key}`,
+			fingerprint: lifecycleFingerprint("session.fork", normalizedInput),
+		});
+		await broker.ledger.transition(identity, "terminal_ok", { response });
+		const launch = vi.fn(() => {
+			throw new Error("fork replay refusal must not launch a replacement host");
+		});
+		setLifecycleCommandResolverForTest(broker, launch);
+		const replayed = await broker.handleRequest("session.fork", input, key);
+		expect(replayed).toMatchObject({
+			ok: false,
+			error: {
+				code: "invalid_input",
+				message: "A host-supplied session store supports create and resume, not fork.",
+			},
+		});
+		expect(JSON.stringify(replayed)).not.toContain("legacy-host-token");
+		expect(launch).not.toHaveBeenCalled();
+	}, 60_000);
 });
 
 async function shutdownPublishedBroker(agentDir: string): Promise<void> {

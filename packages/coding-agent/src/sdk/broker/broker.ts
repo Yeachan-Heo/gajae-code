@@ -15,7 +15,10 @@ import { FileLockAcquireError, withFileLock } from "../../config/file-lock";
 import type { ModelProfileErrorDetails } from "../../config/model-profile-contract";
 import { planLaunchWorktree } from "../../gjc-runtime/launch-worktree";
 import { readExistingStateForMutation, withWorkflowStateLock } from "../../gjc-runtime/state-writer";
-import { resolveConfiguredHostSessionStorageModule } from "../../session/host-session-storage";
+import {
+	hostSessionStorageProviderBindingMatches,
+	resolveConfiguredHostSessionStorageModule,
+} from "../../session/host-session-storage";
 import { SessionManager } from "../../session/session-manager";
 import type { SessionOwnerHolderSummary } from "../../session/session-ownership";
 import type {
@@ -94,6 +97,7 @@ import {
 } from "./identity";
 import { UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL } from "./launch-environment-provenance";
 import {
+	brokerHostSessionStorageModule,
 	canonicalDeleteLocatorPath,
 	executeLifecycle,
 	hasSessionLifecycleFailureEvidence,
@@ -6597,7 +6601,10 @@ export class Broker {
 		if (!record.live) return error("resource_gone", "session endpoint record is gone");
 		return this.#readEndpoint(record, authority);
 	}
-	async #readLifecycleReplayEndpoint(sessionId: string): Promise<LifecycleReplayEndpoint | BrokerResponse> {
+	async #readLifecycleReplayEndpoint(
+		sessionId: string,
+		configuredHostStorageModule: string | undefined,
+	): Promise<LifecycleReplayEndpoint | BrokerResponse> {
 		await this.index.refresh();
 		const record = this.index.listSessions().sessions.find(session => session.sessionId === sessionId);
 		if (!record) return error("resource_gone", "session endpoint record is gone");
@@ -6605,6 +6612,11 @@ export class Broker {
 			return error("terminal_uncertain", "Session ownership is uncertain and cannot be replayed safely");
 		if (!isSessionAuthorityEligible(record) || !record.live)
 			return error("resource_gone", "session endpoint record is gone");
+		if (!hostSessionStorageProviderBindingMatches(record.hostStorageModule, configuredHostStorageModule))
+			return error(
+				"live_session",
+				"Live session host is bound to a different host session storage provider; close or relaunch it before resuming.",
+			);
 		const endpointMtimeMs = record.endpointMtimeMs;
 		if (
 			!Number.isSafeInteger(record.endpointGeneration) ||
@@ -7489,7 +7501,21 @@ export class Broker {
 									);
 						if (!replayIncarnation)
 							return error("endpoint_stale", "lifecycle replay lacks original endpoint authority");
-						const refreshed = await this.#readLifecycleReplayEndpoint(replaySessionId);
+						let configuredHostStorageModule: string | undefined;
+						try {
+							configuredHostStorageModule = brokerHostSessionStorageModule();
+						} catch (cause) {
+							return error("invalid_input", cause instanceof Error ? cause.message : String(cause));
+						}
+						if (operation === "session.fork" && configuredHostStorageModule !== undefined)
+							return error(
+								"invalid_input",
+								"A host-supplied session store supports create and resume, not fork.",
+							);
+						const refreshed = await this.#readLifecycleReplayEndpoint(
+							replaySessionId,
+							configuredHostStorageModule,
+						);
 						if (isBrokerResponse(refreshed)) return refreshed;
 						if (refreshed.endpointIncarnation !== replayIncarnation)
 							return error("endpoint_stale", "lifecycle replay target was replaced");
