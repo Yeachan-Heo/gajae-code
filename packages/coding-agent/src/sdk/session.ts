@@ -6918,8 +6918,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				guardToolForUltragoalAsk(
 					tool,
 					() => sessionManager.getCwd(),
-					() => ({ sessionId: sessionManager.getSessionId?.() ?? null }),
-					() => session?.getSessionAgentDir(),
+					// AgentSession reuses this proxy rather than installing a second ask guard.
+					() => ({
+						sessionId: sessionManager.getSessionId?.() ?? null,
+						skipProjectSettings: sessionManager.isFilesystemConfined() || settings.skipsProjectSettings,
+					}),
+					toolSession.getSessionAgentDir,
 				),
 			);
 
