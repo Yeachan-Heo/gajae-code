@@ -1314,7 +1314,7 @@ export class TUI extends Container {
 	#latestBodyRows = 0;
 	// Tool expansion and editor popups are views of the current output revision.
 	// Neither is a new turn whose rows should be appended to native history.
-	#inspectionSource: ViewportOutputSource | undefined;
+	#inspectionSource: { output: ViewportOutputSource; kind: "tools" | "suffix" } | undefined;
 	#paintedOutputSource: ViewportOutputSource | null = null;
 	#latestRenderedPlacementOwners = new Map<string, KittyPlacementOwner>();
 	#kittyPlacementSpans: KittyPlacementSpan[] = [];
@@ -4092,7 +4092,9 @@ export class TUI extends Container {
 		if (source === "tools.expansion" && this.#viewportOutputSource && this.#viewportAnchorComponent) {
 			// A queued append and Ctrl+O can share a frame. Inspect only the
 			// revision already painted, never the as-yet unseen append.
-			this.#inspectionSource = this.#paintedOutputSource ?? undefined;
+			this.#inspectionSource = this.#paintedOutputSource
+				? { output: this.#paintedOutputSource, kind: "tools" }
+				: undefined;
 		}
 		const widthSettleRequest = source.startsWith("resize.width-settled");
 		const mutationRequest = source !== "resize" && !widthSettleRequest;
@@ -5670,7 +5672,8 @@ export class TUI extends Container {
 		width: number,
 		oldHeight: number,
 		height: number,
-	): { row: number; prefix?: string; trailingRows?: number } {
+		oldCursor: number,
+	): { row: number; prefix?: string; trailingRows?: number; pulledRows?: number } {
 		const lines = this.#latestRenderedLines;
 		const top = this.#viewportTopRow;
 		const physical: { row: number; column: number }[] = [];
@@ -5681,7 +5684,7 @@ export class TUI extends Container {
 			// The pinned bottom row was cleared for the foreground command.
 			if (this.#handoffHeight && row === top + this.#handoffHeight - 1) continue;
 			if (row < this.#liveOverlapEnd || TERMINAL.isImageLine(lines[row])) continue;
-			if (this.terminal.resizeReflow !== "all" && row === this.#hardwareCursorRow) continue;
+			if (this.terminal.resizeReflow !== "all" && row === oldCursor) continue;
 			// A previous split may have already admitted the start of this row.
 			// Only the suffix actually painted can wrap on the next split.
 			const line = lines[row];
@@ -5703,10 +5706,13 @@ export class TUI extends Container {
 		if (this.#handoffHeight) {
 			for (let row = end; row < top + oldHeight; row++) physical.push({ row, column: 0 });
 		}
-		// With the editor above the border, growth appends unused rows
-		// below the masked page. Those cells do not absorb its reflow.
-		const growsBelowMask = this.#liveOverlapEnd > top && this.#hardwareCursorRow < top + oldHeight - 1;
-		const capacity = this.#handoffHeight || growsBelowMask ? Math.min(oldHeight, height) : height;
+		// Above the border the host grows below the cursor, so the added
+		// rows do not absorb reflow. At the bottom, only space left after
+		// wrapping can pull rows out of the archive.
+		const bottom = oldCursor === top + oldHeight - 1;
+		const capacity = this.#handoffHeight || !bottom ? Math.min(oldHeight, height) : height;
+		const pulledRows = Math.min(capacity, this.#ownedTerminalRows) - Math.max(oldHeight, physical.length);
+		if (pulledRows > 0) return { row: top, pulledRows };
 		const first = Math.max(0, physical.length - capacity);
 		const { row, column } = physical[first] ?? { row: top, column: 0 };
 		const prefix = column ? laneText(lines[row], column) : undefined;
@@ -7175,6 +7181,12 @@ export class TUI extends Container {
 			if (transcriptRebuildPending || transcriptIdentityReplaced) this.#archivedMask = undefined;
 			const overlap = Math.max(0, this.#liveOverlapEnd - prevViewportTop);
 			const oldBottom = prevViewportTop + frontierPreviousHeight - 1;
+			const narrowerReflow =
+				anchoredBody &&
+				!this.#mayClipOnResize() &&
+				width < frontierPreviousWidth &&
+				!reviewingHistory &&
+				!transcriptRebuildPending;
 			// A terminal growing with its cursor at the bottom restores physical
 			// history rows first. Reconcile in old coordinates before width mapping.
 			if (
@@ -7187,7 +7199,7 @@ export class TUI extends Container {
 				height > frontierPreviousHeight
 			) {
 				const growth = height - frontierPreviousHeight;
-				if (hardwareCursorRow === oldBottom) {
+				if (hardwareCursorRow === oldBottom && !narrowerReflow) {
 					// The host pulls recent body rows, then any archived blanks,
 					// then older text. Only text moves the admission boundary.
 					const mask = this.#archivedMask;
@@ -7201,7 +7213,7 @@ export class TUI extends Container {
 					}
 					this.#nativeScrollbackViewportTop = Math.max(0, this.#nativeScrollbackViewportTop - pulled);
 				} else if (
-					width > frontierPreviousWidth &&
+					(width > frontierPreviousWidth || (narrowerReflow && hardwareCursorRow < oldBottom)) &&
 					frontierPreviousHeight < this.#ownedTerminalRows &&
 					this.#nativeScrollbackViewportTop > 0 &&
 					!retainedReflow &&
@@ -7213,7 +7225,8 @@ export class TUI extends Container {
 					// move the cursor up; only masked cells are safe to overshoot.
 					// The repaint handles the remaining growth beyond our owned rows.
 					const within = Math.min(height, this.#ownedTerminalRows) - frontierPreviousHeight;
-					const masked = this.terminal.resizeReflow === "all" ? Math.min(within, overlap) : 0;
+					const masked =
+						width > frontierPreviousWidth && this.terminal.resizeReflow === "all" ? Math.min(within, overlap) : 0;
 					const down = oldBottom - hardwareCursorRow + masked;
 					const move = down > 0 ? `\x1b[${down}B` : "";
 					if (!this.#beginScrollbackFrame() || !this.#writeTerminal(move + "\r\x1bD".repeat(within))) return;
@@ -7222,6 +7235,12 @@ export class TUI extends Container {
 					this.#hardwareCursorRow = oldBottom + within;
 				}
 			}
+			// On split restore Herdr keeps the border below the IME cursor.
+			// A nested multiplexer may instead drop it and keep only the cursor.
+			const retainedBottom =
+				this.terminal.resizeKeepsBottom && width > frontierPreviousWidth && overlap > 0
+					? oldBottom
+					: hardwareCursorRow;
 			const maskBoundary = this.#nativeScrollbackViewportTop;
 			const maskPrefix = this.#partialLaneRow?.prefix;
 			let archivedBlanks = 0;
@@ -7230,12 +7249,12 @@ export class TUI extends Container {
 				(wasLiveTailActive || transcriptRebuildPending || anchoredBody) &&
 				(frontierPreviousWidth === width || anchoredBody) &&
 				frontierPreviousHeight > height &&
-				hardwareCursorRow >= prevViewportTop + height
+				retainedBottom >= prevViewportTop + height
 			) {
-				archivedBlanks = Math.min(overlap, hardwareCursorRow + 1 - height - prevViewportTop);
+				archivedBlanks = Math.min(overlap, retainedBottom + 1 - height - prevViewportTop);
 				const displacedTop = Math.min(
 					this.#livePreviewStart ?? this.#manualTranscriptLineCount - previousLeading,
-					hardwareCursorRow + 1 - height - previousLeading,
+					retainedBottom + 1 - height - previousLeading,
 				);
 				// A preview filling the screen displaces no settled rows. Its
 				// start is not evidence that the hidden body entered history.
@@ -7247,14 +7266,21 @@ export class TUI extends Container {
 			}
 			// Account for host reflow in the OLD coordinates, before either the
 			// running-card lane or the settled body maps its admitted prefix.
-			if (
-				anchoredBody &&
-				!this.#mayClipOnResize() &&
-				width < frontierPreviousWidth &&
-				!reviewingHistory &&
-				!transcriptRebuildPending
-			) {
-				const displaced = this.#displacedViewportRows(frontierPreviousWidth, width, frontierPreviousHeight, height);
+			if (narrowerReflow) {
+				const displaced = this.#displacedViewportRows(
+					frontierPreviousWidth,
+					width,
+					frontierPreviousHeight,
+					height,
+					hardwareCursorRow,
+				);
+				// A pulled physical line may be only one fragment of an archived
+				// row. Return it intact instead of subtracting a whole logical row.
+				if (
+					displaced.pulledRows &&
+					(!this.#beginScrollbackFrame() || !this.#writeTerminal("\r\x1bD".repeat(displaced.pulledRows)))
+				)
+					return;
 				archivedBlanks = Math.max(archivedBlanks, Math.min(overlap, displaced.row - prevViewportTop));
 				const limit = this.#livePreviewStart ?? oldBodyStart + this.#latestBodyRows;
 				const row = Math.min(limit, displaced.row - previousLeading);
@@ -7752,11 +7778,20 @@ export class TUI extends Container {
 			nextSuffixLineCount !== this.#manualSuffixLineCount &&
 			previousTranscriptLineCount - oldBodyStart - previousLeading === nextTranscriptLineCount - bodyStart - leading
 		) {
-			this.#inspectionSource = this.#viewportOutputSource;
+			if (this.#inspectionSource?.output !== this.#viewportOutputSource) {
+				this.#inspectionSource = { output: this.#viewportOutputSource, kind: "suffix" };
+			}
 		}
 		const inspecting =
 			this.#inspectionSource !== undefined &&
-			this.#inspectionSource === this.#viewportOutputSource &&
+			this.#inspectionSource.output === this.#viewportOutputSource &&
+			// A narrower body can push settled text past a collapsed footer's
+			// mask. Admit it now, but never archive temporary tool expansions.
+			!(
+				this.#inspectionSource.kind === "suffix" &&
+				width < frontierPreviousWidth &&
+				this.#liveOverlapEnd > prevViewportTop
+			) &&
 			!transcriptRebuildPending &&
 			!liveTailPresent &&
 			!wasLiveTailActive;
@@ -8273,9 +8308,16 @@ export class TUI extends Container {
 				this.#widthSettleRepairPending = false;
 				// Anchored conversations remap their prefix on resize. Replaying
 				// here would erase the shell history we cannot reconstruct.
-				if (anchoredBody) viewportRepaint("width settled with retained history");
-				else fullRender(true, "width settled", true);
-				return;
+				if (!anchoredBody) {
+					fullRender(true, "width settled", true);
+					return;
+				}
+				// If the timer caught the first resize frame, its newly mapped
+				// body still needs normal admission and overlap masking below.
+				if (!reflow) {
+					viewportRepaint("width settled with retained history");
+					return;
+				}
 			}
 		}
 		if (inspecting && anchoredBody && !initialRender) {

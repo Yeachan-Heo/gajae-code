@@ -149,7 +149,7 @@ When a downward movement (wheel or `PageDown`) in `scrollViewportBy` clamps to t
 
 ### PR1 semantic revision and observer safety
 
-When closing a split, a taller viewport can pull archived rows back above the editor. A masked row is blank on screen but already belongs to history. Restore the physical rows relative to the old cursor before repainting; the number pulled can exceed the mask, and a clipping host may pull none. Do not count blank rows from a previous split as new transcript.
+When closing a split, a taller viewport can pull archived rows back above the editor. A masked row is blank on screen but already belongs to history. Restore the physical rows relative to the old cursor before repainting; the number pulled can exceed the mask, and a clipping host may pull none. Do not count blank rows from a previous split as new transcript. When a split narrows and grows in the same frame, account for wrapping at the new width before returning pulled rows. `resizeKeepsBottom` distinguishes a direct Herdr pane that retains the border under the caret from a nested multiplexer that can discard it. The width-settle callback must not skip admission when it coincides with the first resize frame.
 
 The main transcript owns the full-width viewport. IRC history is rendered in Agent Hub, not alongside the transcript. Re-submitting an equal output source is a no-render operation. When the pinned suffix is constrained, the renderer selects its suffix rows without copying the full transcript-length prefix.
 

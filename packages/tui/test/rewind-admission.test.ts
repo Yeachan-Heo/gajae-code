@@ -423,6 +423,78 @@ describe("anchored conversation during normal CLI interaction", () => {
 		});
 	}
 
+	for (const [cursor, mask, size, clip] of [
+		["editor", false, 28, false],
+		["retained border", false, 28, false],
+		["bottom", false, 14, false],
+		["bottom", true, 39, false],
+		["bottom", true, 64, false],
+		["editor", true, 28, true],
+	] as const) {
+		it(`keeps a 32×12 → 20×16 split intact (${cursor}, ${size} columns, mask=${mask}, clip=${clip})`, async () => {
+			class Host extends VirtualTerminal {
+				readonly resizeKeepsBottom = cursor === "retained border";
+			}
+			const term = new Host(32, 12, { isProcessTerminal: true, windowsMode: clip });
+			const tui = new TUI(term, undefined, { widthSettleMs: 5 });
+			const chat = new Container();
+			const text = rows("row", 40).map((row, i) => row.padEnd(size, String.fromCharCode(65 + (i % 26))));
+			let busy: boolean = mask;
+			const footer = {
+				render: () => [
+					...(busy ? ["working", "cancel"] : []),
+					...(cursor === "bottom" ? ["editor", `${CURSOR_MARKER}border`] : [`${CURSOR_MARKER}editor`, "border"]),
+				],
+				invalidate() {},
+			};
+			chat.addChild({
+				render: width => text.flatMap(line => Bun.wrapAnsi(line, width, { hard: true }).split("\n")),
+				invalidate() {},
+			});
+			tui.addChild(chat);
+			tui.addChild(footer);
+			tui.setViewportAnchorComponent(chat);
+			tui.setBottomPinnedComponent(footer);
+			tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+			const check = () => {
+				// The old archive and new viewport can split a row at different cells.
+				const buffer = term.getScrollBuffer().map(row => row.trimEnd());
+				expect(buffer.join("")).toBe(["prior-shell", ...text, "editor", "border"].join(""));
+				expect(buffer.slice(-3)).toEqual([expect.stringMatching(/\S/), "editor", "border"]);
+			};
+			try {
+				term.write("prior-shell\r\n");
+				await term.flush();
+				tui.start();
+				await term.waitForRender();
+				if (busy) {
+					busy = false;
+					tui.requestRender();
+					await term.waitForRender();
+				}
+				term.resize(20, 16);
+				await term.waitForRender();
+				await term.waitForRender();
+				check();
+				text.push("follow-up");
+				tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+				await term.waitForRender();
+				check();
+				if (term.resizeKeepsBottom) {
+					// Model a pane that preserves the line under the IME caret.
+					term.write("\x1b[16;1H");
+					await term.flush();
+				}
+				term.resize(32, 12);
+				await term.waitForRender();
+				await term.waitForRender();
+				check();
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
 	for (const change of ["shorter", "taller", "wrapped", "replaced", "header"] as const) {
 		it(`preserves the body after a ${change} editor handoff and a later reply`, async () => {
 			const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });

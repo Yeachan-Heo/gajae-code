@@ -170,6 +170,8 @@ export interface Terminal {
 	// A missing profile does not mean cells were clipped. Only adapters
 	// that know their backend discards the right edge should specify clip.
 	readonly resizeReflow?: "all" | "except-cursor" | "clip";
+	// Some panes keep the entire bottom edge, not just the cursor, when shrinking.
+	readonly resizeKeepsBottom?: boolean;
 
 	// Get terminal dimensions
 	get columns(): number;
@@ -335,6 +337,7 @@ function detectResizeReflow(): Terminal["resizeReflow"] {
  */
 export class ProcessTerminal implements Terminal {
 	readonly resizeReflow: Terminal["resizeReflow"] = detectResizeReflow();
+	readonly resizeKeepsBottom = $env.TERM_PROGRAM === "herdr" && !isUnderTerminalMultiplexer();
 	#wasRaw = false;
 	#inputHandler?: (data: string) => void;
 	#resizeHandler?: () => void;
