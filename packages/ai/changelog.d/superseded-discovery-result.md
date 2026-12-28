@@ -5,4 +5,4 @@
 ### Fixed
 
 - A late model discovery that loses publication to a newer refresh no longer returns its obsolete response as current. Only compatible cached results can be reused as stale data.
-- The first online cache lookup rechecks ambiguous withdrawals left by older failed refreshes. Offline lookups keep the withdrawal until the original evidence expires or fresh discovery confirms admission. Older clients may refetch a demoted catalog with overlapping withdrawals.
+- The first online cache lookup rechecks ambiguous withdrawals left by older failed refreshes. Offline lookups honor withdrawals while the same-account cache row is fresh. As before, a failed refresh can carry still-fresh withdrawals into a new retry interval; transport repairs do not renew them. Older clients may refetch a demoted catalog with overlapping withdrawals.
