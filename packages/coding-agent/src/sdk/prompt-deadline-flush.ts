@@ -116,15 +116,20 @@ function autosaveExclusions(worktreeRoot: string, cwd: string, agentDir: string 
 async function physicalExclusions(root: string, excluded: readonly string[]): Promise<string[]> {
 	const realRoot = await fsp.realpath(root);
 	const paths = new Set<string>();
-	for (const dir of excluded) {
+	directory: for (const dir of excluded) {
 		let physical = realRoot;
 		for (const segment of dir.slice(0, -1).split("/")) {
 			physical = path.join(physical, segment);
+			let link = false;
 			try {
-				if ((await fsp.lstat(physical)).isSymbolicLink()) physical = await fsp.realpath(physical);
+				link = (await fsp.lstat(physical)).isSymbolicLink();
+				if (link) physical = await fsp.realpath(physical);
 			} catch (error) {
-				if (!(error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ENOTDIR")))
-					throw error;
+				if (!(error instanceof Error && "code" in error)) throw error;
+				// A dangling link has no traversable target. Git can still stage
+				// the link itself, but refuses a pathspec beneath it.
+				if (link && ["ENOENT", "ENOTDIR", "ELOOP"].includes(String(error.code))) continue directory;
+				if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
 			}
 		}
 		const relative = path.relative(realRoot, physical);

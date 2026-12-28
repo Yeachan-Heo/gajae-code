@@ -536,6 +536,15 @@ describe("deadline autosave index rollback (#5623)", () => {
 		expect(await run(root, ["show", "HEAD:.gjc/state"])).toBe(outside);
 	});
 
+	test.skipIf(process.platform === "win32")("a dangling chat link does not block other edits", async () => {
+		const root = await initRepo("gjc-deadline-dangling-");
+		await fsp.mkdir(path.join(root, ".gjc/state"), { recursive: true });
+		await fsp.symlink("missing", path.join(root, ".gjc/state/chat"));
+		await Bun.write(path.join(root, "work.ts"), "edit\n");
+		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeDefined();
+		expect(await run(root, ["show", "HEAD:work.ts"])).toBe("edit\n");
+	});
+
 	test.skipIf(process.platform === "win32")("protects physical SDK state behind local runtime links", async () => {
 		const root = await initRepo("gjc-deadline-local-state-");
 		await fsp.mkdir(path.join(root, "local/state"), { recursive: true });
