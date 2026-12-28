@@ -360,12 +360,31 @@ describe("SDK harness transport response validation", () => {
 			},
 		};
 		const sdkTransport = await transport();
-		await expect(sdkTransport.reconcilePrompt?.("client-ref")).resolves.toEqual({
+		expect(sdkTransport.reconcilePrompt?.("client-ref")).resolves.toEqual({
 			status: "in_flight",
 			commandId: "command-id",
 			turnId: "turn-id",
 		});
 		expect(queryCalls).toContainEqual({ query: "turn.result", input: { kind: "prompt", clientRef: "client-ref" } });
+
+		responses.turnResult = {
+			type: "query_response",
+			id: "query-id",
+			ok: true,
+			result: {
+				status: "terminal_ok",
+				commandId: "command-id",
+				turnId: "turn-id",
+				clientRef: "client-ref",
+				outcome: { kind: "stopped", reason: "cancelled", provenance: "client_cancel" },
+			},
+		};
+		await expect(sdkTransport.reconcilePrompt?.("client-ref")).resolves.toEqual({
+			status: "terminal_ok",
+			commandId: "command-id",
+			turnId: "turn-id",
+			outcome: { kind: "stopped", reason: "cancelled", provenance: "client_cancel" },
+		});
 
 		responses.turnResult = {
 			type: "query_response",
@@ -1625,51 +1644,53 @@ describe("SDK harness terminal replay recovery", () => {
 		}
 	});
 
-	it("arms terminal recovery when reconciliation discovers an in-flight command", async () => {
-		responses = validResponses();
-		responses.turnResult = {
-			type: "query_response",
-			id: "query-id",
-			ok: true,
-			result: { status: "in_flight", commandId, turnId: "turn-id", clientRef: "client-ref" },
-		};
-		let disconnect: (() => void) | undefined;
-		let reconnect: (() => void) | undefined;
-		let connects = 0;
-		const localClient = {
-			...client,
-			onDisconnect: (listener: () => void): (() => void) => {
-				disconnect = listener;
-				return () => {};
-			},
-			onReconnect: (listener: () => void): (() => void) => {
-				reconnect = listener;
-				return () => {};
-			},
-			connect: async (): Promise<void> => {
-				connects += 1;
-			},
-		};
-		const sdk = await transport(localClient);
-		const delivered: Record<string, unknown>[] = [];
-		sdk.onEventFrame?.(frame => delivered.push(frame));
-		await expect(sdk.reconcilePrompt?.("client-ref")).resolves.toEqual({
-			status: "in_flight",
-			commandId,
-			turnId: "turn-id",
-		});
+	for (const status of ["admitted", "accepted", "in_flight"] as const) {
+		it(`arms terminal recovery when reconciliation discovers an ${status} command`, async () => {
+			responses = validResponses();
+			responses.turnResult = {
+				type: "query_response",
+				id: "query-id",
+				ok: true,
+				result: { status, commandId, turnId: "turn-id", clientRef: "client-ref" },
+			};
+			let disconnect: (() => void) | undefined;
+			let reconnect: (() => void) | undefined;
+			let connects = 0;
+			const localClient = {
+				...client,
+				onDisconnect: (listener: () => void): (() => void) => {
+					disconnect = listener;
+					return () => {};
+				},
+				onReconnect: (listener: () => void): (() => void) => {
+					reconnect = listener;
+					return () => {};
+				},
+				connect: async (): Promise<void> => {
+					connects += 1;
+				},
+			};
+			const sdk = await transport(localClient);
+			const delivered: Record<string, unknown>[] = [];
+			sdk.onEventFrame?.(frame => delivered.push(frame));
+			await expect(sdk.reconcilePrompt?.("client-ref")).resolves.toEqual({
+				status,
+				commandId,
+				turnId: "turn-id",
+			});
 
-		responses.replay = replayResponse([promptStart(), terminalEnd()]);
-		disconnect?.();
-		expect(connects).toBe(1);
-		reconnect?.();
-		await tick();
-		expect(delivered).toHaveLength(1);
-		expect(delivered[0]).toMatchObject({
-			type: "event",
-			payload: { event_type: "agent_end", event: { commandId } },
+			responses.replay = replayResponse([promptStart(), terminalEnd()]);
+			disconnect?.();
+			expect(connects).toBe(1);
+			reconnect?.();
+			await tick();
+			expect(delivered).toHaveLength(1);
+			expect(delivered[0]).toMatchObject({
+				type: "event",
+				payload: { event_type: "agent_end", event: { commandId } },
+			});
 		});
-	});
+	}
 
 	it("preserves non-admission evidence in a cached startup terminal", async () => {
 		const sdk = await transport();

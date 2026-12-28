@@ -18,6 +18,14 @@ export interface PromptDispatchAck {
 	ack: boolean;
 }
 
+export interface PromptReconciliationOutcome {
+	kind?: string;
+	reason?: string;
+	code?: string;
+	provenance?: string;
+	admitted?: false;
+}
+
 export type PromptReconciliationResult =
 	| {
 			status: "admitted" | "accepted" | "in_flight" | "terminal_ok" | "failed";
@@ -25,6 +33,7 @@ export type PromptReconciliationResult =
 			turnId?: string;
 			errorCode?: string;
 			refusalNotAdmitted?: boolean;
+			outcome?: PromptReconciliationOutcome;
 	  }
 	| { status: "unknown" }
 	| { status: "unsupported" };

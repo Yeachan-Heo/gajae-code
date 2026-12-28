@@ -851,6 +851,59 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
 	});
 
+	it("treats a reconciled cancelled terminal outcome as a failed prompt", async () => {
+		await writeSessionState(root, {
+			...seedState(root),
+			pendingDispatch: pendingIntent("client-ref-cancelled"),
+		});
+		const transport = new DurableHostTransport();
+		transport.records.set("client-ref-cancelled", {
+			status: "terminal_ok",
+			commandId: "sdk-command-cancelled",
+			turnId: "turn-cancelled",
+			outcome: { kind: "stopped", reason: "cancelled", provenance: "client_cancel" },
+		});
+		owner = new RuntimeOwner({
+			root,
+			sessionId: SID,
+			transport,
+			acceptanceTimeoutMs: 200,
+			finalizeChecks: passingFinalizeChecks,
+			validationCommands: [{ name: "test", command: "true" }],
+		});
+		const info = await owner.start();
+
+		expect(transport.sendCalls).toBe(0);
+		const state = await readSessionState(root, SID);
+		expect(state?.lifecycle).toBe("blocked");
+		expect(state?.pendingDispatch).toBeUndefined();
+		expect(state?.completionEventId).toBeUndefined();
+		expect(state?.blockers).toContain("prompt-terminal-failed");
+		expect(state?.blockers).toContain("prompt-failed");
+		const events = await readEvents(root, SID, 0);
+		expect(events.map(event => event.kind)).not.toContain("rpc_agent_completed");
+		expect(events.find(event => event.kind === "dispatch_reconciled")).toMatchObject({
+			severity: "critical",
+			evidence: {
+				status: "failed",
+				hostStatus: "terminal_ok",
+				outcome: { kind: "stopped", reason: "cancelled" },
+			},
+		});
+
+		const finalized = (await callEndpoint(info.socketPath, { verb: "finalize", input: {} })) as Record<
+			string,
+			unknown
+		>;
+		expect(finalized.ok).toBe(false);
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+		const submitted = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "must stay fenced" },
+		})) as Record<string, unknown>;
+		expect(submitted.ok).toBe(false);
+	});
+
 	it("preserves reconciled terminal evidence when a delayed ACK callback runs afterward", async () => {
 		const transport = new DurableHostTransport();
 		transport.onSend = async clientRef => {

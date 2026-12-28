@@ -11,6 +11,7 @@ import {
 	type HarnessSessionTransport,
 	type PromptDispatchAck,
 	PromptNotAdmittedError,
+	type PromptReconciliationOutcome,
 	type PromptReconciliationResult,
 	type SendPromptOptions,
 	type SessionStateSnapshot,
@@ -257,6 +258,18 @@ function acceptedPrompt(value: unknown, expectedClientRef: string): { commandId:
 	return { commandId, ...(turnId === undefined ? {} : { turnId }) };
 }
 
+function promptReconciliationOutcome(value: unknown): PromptReconciliationOutcome | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const source = value as Record<string, unknown>;
+	const outcome: PromptReconciliationOutcome = {};
+	if (typeof source.kind === "string") outcome.kind = source.kind;
+	if (typeof source.reason === "string") outcome.reason = source.reason;
+	if (typeof source.code === "string") outcome.code = source.code;
+	if (typeof source.provenance === "string") outcome.provenance = source.provenance;
+	if (source.admitted === false) outcome.admitted = false;
+	return Object.keys(outcome).length === 0 ? undefined : outcome;
+}
+
 function promptReconciliation(value: unknown, expectedClientRef: string): PromptReconciliationResult {
 	const response = record(value, "SDK turn.result response was not an object.");
 	if (response.type !== "query_response" || response.ok !== true || typeof response.id !== "string")
@@ -284,12 +297,14 @@ function promptReconciliation(value: unknown, expectedClientRef: string): Prompt
 			: undefined;
 	const errorCode = typeof error?.code === "string" && error.code.length > 0 ? error.code : undefined;
 	const refusalNotAdmitted = result.status === "failed" && error?.admitted === false;
+	const outcome = promptReconciliationOutcome(result.outcome);
 	return {
 		status: result.status,
 		commandId,
 		...(turnId === undefined ? {} : { turnId }),
 		...(errorCode === undefined ? {} : { errorCode }),
 		...(refusalNotAdmitted ? { refusalNotAdmitted: true } : {}),
+		...(outcome === undefined ? {} : { outcome }),
 	};
 }
 
@@ -668,7 +683,13 @@ export async function createSdkSessionTransport(
 				await client.query("turn.result", { kind: "prompt", clientRef }),
 				clientRef,
 			);
-			if (live && (reconciled.status === "accepted" || reconciled.status === "in_flight") && !pendingTerminal) {
+			if (
+				live &&
+				(reconciled.status === "admitted" ||
+					reconciled.status === "accepted" ||
+					reconciled.status === "in_flight") &&
+				!pendingTerminal
+			) {
 				pendingTerminal = { commandId: reconciled.commandId, retryOnObservation: false };
 				if (reconnectEpoch > 0) void recoverTerminal(pendingTerminal);
 			}

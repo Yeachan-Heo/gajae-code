@@ -1018,6 +1018,45 @@ export class RuntimeOwner {
 		if (reconciled.status === "terminal_ok") {
 			this.#admissionReconcileActive = false;
 			this.#clearAdmissionRetryTimer();
+			const failedOutcome = reconciled.outcome?.kind === "failed" || reconciled.outcome?.reason === "cancelled";
+			if (failedOutcome) {
+				const refusalNotAdmitted = reconciled.outcome?.admitted === false;
+				await this.#persistPendingDispatch(pending.clientRef, current => {
+					delete current.pendingDispatch;
+					delete current.promptDispatchPending;
+					delete current.promptStartPending;
+					delete current.completionEventId;
+					current.promptCommandId = reconciled.commandId;
+					if (current.promptDigest === undefined) current.promptDigest = pending.promptDigest;
+					current.schemaVersion = SESSION_SCHEMA_VERSION;
+					current.blockers = removeDispatchBlockers(current.blockers);
+					if (refusalNotAdmitted) {
+						current.promptCommandId = null;
+						delete current.promptDigest;
+						if (
+							current.blockers.length === 0 &&
+							(current.lifecycle === "blocked" || current.lifecycle === "submitted")
+						)
+							current.lifecycle = "observing";
+					} else {
+						current.blockers = addBlockers(current.blockers, [FAILED_PROMPT, PROMPT_FAILED_BLOCKER]);
+						if (!isTerminal(current.lifecycle)) current.lifecycle = "blocked";
+					}
+				});
+				this.#recoveryFence = undefined;
+				return {
+					severity: refusalNotAdmitted ? "warn" : "critical",
+					kind: "dispatch_reconciled",
+					evidence: {
+						status: "failed",
+						clientRef: pending.clientRef,
+						commandId: reconciled.commandId,
+						hostStatus: "terminal_ok",
+						...(reconciled.outcome === undefined ? {} : { outcome: reconciled.outcome }),
+						...(refusalNotAdmitted ? { refusalNotAdmitted: true } : {}),
+					},
+				};
+			}
 			const completionEventId = await this.#ensureReconciledCompletionEvent(reconciled.commandId, reconciled.turnId);
 			await this.#persistPendingDispatch(pending.clientRef, current => {
 				delete current.pendingDispatch;
