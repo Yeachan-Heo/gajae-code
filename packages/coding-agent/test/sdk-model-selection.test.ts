@@ -1421,6 +1421,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(providerRequests).toBe(0);
 		} finally {
 			await session?.dispose();
+			await sharedRegistry.dispose();
 			sharedAuth.close();
 			await fixture.cleanup();
 		}
@@ -1754,6 +1755,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		} finally {
 			getApiKeySpy.mockRestore();
+			await modelRegistry.dispose();
 			authStorage.close();
 		}
 	});
