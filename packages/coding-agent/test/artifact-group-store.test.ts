@@ -89,6 +89,85 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact groups
 		expect(() => readCommittedArtifact(parent, binding, 1)).toThrow();
 	});
 
+	it.serial("does not acquire recovery for a hit, miss or rejected first reservation", async () => {
+		const { parent, binding } = await setup();
+		publishArtifactGroup(parent, binding, [first]);
+		const namespace = openArtifactNamespace(parent, binding);
+		try {
+			expect(namespace.reserve(Number.MAX_SAFE_INTEGER - 1)).toBe(1);
+		} finally {
+			namespace.close();
+		}
+		const recovery = path.join(parent.dir, ".gjc-recovery");
+		const snapshot = () =>
+			fs
+				.readdirSync(recovery)
+				.sort()
+				.map(name => {
+					const stat = fs.lstatSync(path.join(recovery, name), { bigint: true });
+					return [name, stat.ino, stat.size, stat.ctimeNs];
+				});
+		const before = snapshot();
+		const retain = vi.spyOn(ManagedSessionDescendantStore.prototype, "retainExistingSubtree");
+		expect(readCommittedArtifact(parent, binding, 0)?.bytes).toEqual(first.bytes);
+		expect(readCommittedArtifact(parent, binding, 64)).toBeNull();
+		expect(() => publishArtifactGroup(parent, binding, [first, second])).toThrow("artifact_id_exhausted");
+		expect(retain).not.toHaveBeenCalled();
+		expect(snapshot()).toEqual(before);
+		expect(publishArtifactGroup(parent, binding, [first]).start).toBe(Number.MAX_SAFE_INTEGER);
+	});
+
+	it("rejects unsafe existing prefixes even on misses and never repairs them", async () => {
+		const { parent, binding, shard } = await setup();
+		publishArtifactGroup(parent, binding, [first]);
+		const prefix = path.dirname(shard);
+		await fsp.chmod(prefix, 0o755);
+		expect(() => readCommittedArtifact(parent, binding, 0)).toThrow();
+		expect(() => readCommittedArtifact(parent, binding, 64)).toThrow();
+		expect(() => publishArtifactGroup(parent, binding, [second])).toThrow("artifact_group_unpublished");
+		expect((await fsp.stat(prefix)).mode & 0o777).toBe(0o755);
+		await fsp.chmod(prefix, 0o700);
+		expect(readCommittedArtifact(parent, binding, 0)?.bytes).toEqual(first.bytes);
+	});
+
+	it("leaves unrelated replacement evidence intact on both cold and warm publication", async () => {
+		const { parent, binding, shard } = await setup();
+		for (const [id, directory] of [binding.payload.canonicalPath, shard].entries()) {
+			const receipt = path.join(directory, ".gjc-replace-cleanup-unrelated");
+			await Bun.write(receipt, "peer");
+			const before = await fsp.stat(receipt, { bigint: true });
+			expect(publishArtifactGroup(parent, binding, [first]).start).toBe(id);
+			expect((await fsp.stat(receipt, { bigint: true })).ino).toBe(before.ino);
+			expect(await Bun.file(receipt).text()).toBe("peer");
+		}
+	});
+
+	for (const leaf of ["0.body", "0.ref"]) {
+		for (const afterCommit of [false, true]) {
+			it.serial(`detects same-descriptor read corruption of ${leaf} afterCommit=${afterCommit}`, async () => {
+				const { parent, binding, shard } = await setup();
+				const marker = path.join(shard, "0.commit");
+				const proto = ManagedSessionDescendantStore.prototype;
+				const read = proto.readRangeExpectedSync;
+				vi.spyOn(proto, "readRangeExpectedSync").mockImplementation(function (
+					this: ManagedSessionDescendantStore,
+					...args: Parameters<typeof read>
+				) {
+					const result = read.apply(this, args);
+					if (args[0] === leaf && result.bytes.length && fs.existsSync(marker) === afterCommit)
+						result.bytes[0] = result.bytes[0]! ^ 1;
+					return result;
+				});
+				expect(() => publishArtifactGroup(parent, binding, [first])).toThrow(
+					afterCommit ? "artifact_group_unknown" : "artifact_group_unpublished",
+				);
+				expect(fs.existsSync(marker)).toBe(afterCommit);
+				expect(await Bun.file(path.join(shard, "0.body")).text()).toBe("left");
+				expect(await Bun.file(path.join(shard, "0.intent")).exists()).toBe(true);
+			});
+		}
+	}
+
 	it("rejects a linked shard ancestor even when the selected bucket is absent", async () => {
 		const { parent, binding } = await setup();
 		const sibling = await fsp.mkdtemp(path.join(parent.dir, "peer-"));

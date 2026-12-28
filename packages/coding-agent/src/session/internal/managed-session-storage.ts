@@ -1760,6 +1760,7 @@ export class ManagedSessionDescendantStore {
 	readonly #directRecoveryRoot: boolean;
 	#ownsAuthority = false;
 	#closed = false;
+	#immutableArtifactBucket = false;
 	#reconcilingReplacementCleanup = false;
 	#remnantReapInFlight = false;
 	#lastRemnantReapAttempt = 0;
@@ -1941,22 +1942,61 @@ export class ManagedSessionDescendantStore {
 		return this.retainExistingSubtree(relativePath, child);
 	}
 
-	/** Resolve an optional descendant through the retained parent, never through a symlink. */
-	retainSubtreeIfPresent(relativePath: string): ManagedSessionDescendantStore | null {
-		this.#assertWritable();
-		this.#assertBound();
-		const canonicalPath = canonicalizeManagedPathWithinRoot(this.#baseDir, this.#resolve(relativePath));
-		const named = fs.lstatSync(canonicalPath, { bigint: true, throwIfNoEntry: false });
-		if (!named) {
-			this.#assertBound();
-			return null;
+	/** Inspect every existing prefix, even on a miss. Never open a recovery domain for lookup. */
+	inspectArtifactBucket(relativePath: string): ManagedDirectoryRoot | null {
+		if (!/^shards(?:\/[0-9a-f]{2}){6}$/.test(relativePath)) throw new Error("unsafe_artifacts");
+		this.verifyRootSecurity();
+		let current = this.#subtreeRoot;
+		for (const component of relativePath.split("/")) {
+			const canonicalPath = path.join(current.canonicalPath, component);
+			const named = fs.lstatSync(canonicalPath, { bigint: true, throwIfNoEntry: false });
+			if (!named) {
+				assertManagedDirectoryRoot(current);
+				this.#assertBound();
+				return null;
+			}
+			if (named.isSymbolicLink()) throw new Error(`Managed path contains symlink: ${canonicalPath}`);
+			if (!named.isDirectory() || canonicalFileId(named.dev) !== this.#subtreeRoot.dev)
+				throw new Error("unsafe_artifacts");
+			const fd = fs.openSync(
+				canonicalPath,
+				fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_DIRECTORY,
+			);
+			try {
+				const opened = fs.fstatSync(fd, { bigint: true });
+				if (opened.dev !== named.dev || opened.ino !== named.ino) throw new Error("artifact_bucket_changed");
+				const security = validateNativeSecurityResult(
+					nativeSessionStorage().verifyOwnerOnlyFdSecurity(canonicalPath, "directory", fd),
+					"verify",
+					"directory",
+				);
+				if (!security.ok) throw securityError(canonicalPath, security);
+				assertManagedDirectoryRoot(current);
+				current = { canonicalPath, dev: canonicalFileId(named.dev), ino: canonicalFileId(named.ino) };
+				assertManagedDirectoryRoot(current);
+			} finally {
+				fs.closeSync(fd);
+			}
 		}
-		if (!named.isDirectory() || named.isSymbolicLink()) throw new Error("unsafe_artifacts");
-		return this.retainExistingSubtree(relativePath, {
-			canonicalPath,
-			dev: canonicalFileId(named.dev),
-			ino: canonicalFileId(named.ino),
-		});
+		this.#assertBound();
+		return current;
+	}
+
+	/** Dedicated immutable buckets have no replacement protocol. Never adopt or reap peer receipts here. */
+	openArtifactBucketForPublication(relativePath: string): ManagedSessionDescendantStore {
+		this.#assertWritable();
+		if (!this.#authority) throw new Error("managed_subtree_authority_unavailable");
+		let root = this.inspectArtifactBucket(relativePath);
+		if (!root) {
+			const created = this.#authority.ensureManagedDirectory(this.#relative(this.#resolve(relativePath)));
+			if (!created.ok || !created.identity) throw new Error(created.code ?? "managed_directory_create_failed");
+			root = this.inspectArtifactBucket(relativePath);
+			if (!root || String(root.dev) !== created.identity.dev || String(root.ino) !== created.identity.ino)
+				throw new Error("artifact_bucket_changed");
+		}
+		const bucket = this.retainExistingSubtree(relativePath, root);
+		bucket.#immutableArtifactBucket = true;
+		return bucket;
 	}
 
 	/** Borrow the same recovery domain and pin an existing child without creating or repairing it. */
@@ -3314,9 +3354,10 @@ export class ManagedSessionDescendantStore {
 
 	/** Immutable group records need both an atomic visibility point and the terminal leaf identity. */
 	publishImmutableArtifact(leaf: string, bytes: Uint8Array): ManagedFileIdentity {
-		if (!leaf || /[\\/]/.test(leaf)) throw new Error("unsafe_artifacts");
-		this.#beforeMutation();
-		this.#assertBound();
+		if (!this.#immutableArtifactBucket || !/^(?:0|[1-9]\d*)\.(?:intent|body|ref|commit)$/.test(leaf))
+			throw new Error("unsafe_artifacts");
+		this.#assertWritable();
+		this.verifyRootSecurity();
 		const published = this.#publishRetainedNoReplace(this.#relative(this.#resolve(leaf)), bytes, "immutable");
 		this.#assertBound();
 		return published;

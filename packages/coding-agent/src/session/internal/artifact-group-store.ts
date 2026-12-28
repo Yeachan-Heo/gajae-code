@@ -11,7 +11,7 @@ import {
 	verifyArtifactMembership,
 } from "./artifact-group-record";
 import { type ArtifactNamespaceBinding, openArtifactNamespace } from "./artifact-namespace";
-import type { ManagedSessionDescendantStore } from "./managed-session-storage";
+import { type ManagedDirectoryRoot, ManagedSessionDescendantStore } from "./managed-session-storage";
 
 /** Offline, retained Linux only. A null slot consumes an ID without publishing a body. */
 export interface ArtifactGroupBody {
@@ -55,23 +55,46 @@ function readLeaf(store: ManagedSessionDescendantStore, name: string, limit: num
 	return Buffer.from(store.readRangeExpectedSync(name, 0, descriptor.size, descriptor).bytes);
 }
 
-/** Exact reads only retain existing buckets. Never create paths or fall back to legacy files. */
+function readOnlyChild(
+	parent: ManagedSessionDescendantStore,
+	child: ManagedDirectoryRoot,
+): ManagedSessionDescendantStore {
+	return new ManagedSessionDescendantStore(
+		parent.subtreeRootAuthority,
+		child.canonicalPath,
+		undefined,
+		parent.securityPolicy,
+		parent.profileAgentDir,
+		child,
+		"read-only",
+	);
+}
+
+function checkBucket(payload: ManagedSessionDescendantStore, key: string, bucket: ManagedSessionDescendantStore): void {
+	const current = payload.inspectArtifactBucket(key);
+	const expected = bucket.subtreeRootAuthority;
+	if (current?.dev !== expected.dev || current.ino !== expected.ino) throw new Error("artifact_bucket_changed");
+}
+
+/** Exact reads only inspect existing buckets. Never create paths or fall back to legacy files. */
 export function readCommittedArtifact(
 	parent: ManagedSessionDescendantStore,
 	binding: ArtifactNamespaceBinding,
 	id: number,
 ): { item: ArtifactGroupItem; bytes: Uint8Array } | null {
 	openArtifactNamespace(parent, binding).close();
-	const payload = parent.retainExistingSubtree("artifacts-v2/payload", binding.payload);
+	const payload = readOnlyChild(parent, binding.payload);
 	try {
-		const shard = payload.retainSubtreeIfPresent(bucketPath(id));
-		if (!shard) return null;
+		const root = payload.inspectArtifactBucket(bucketPath(id));
+		if (!root) return null;
+		const shard = readOnlyChild(payload, root);
 		try {
 			const reference = readLeaf(shard, `${id}.ref`, MAX_ARTIFACT_REFERENCE_BYTES);
 			if (!reference) return null;
 			const group = inspectArtifactReference(reference, binding.generation, id);
-			const anchor = payload.retainSubtreeIfPresent(bucketPath(group.start));
-			if (!anchor) throw new Error("artifact_group_anchor_missing");
+			const anchorRoot = payload.inspectArtifactBucket(bucketPath(group.start));
+			if (!anchorRoot) throw new Error("artifact_group_anchor_missing");
+			const anchor = readOnlyChild(payload, anchorRoot);
 			try {
 				const name = `${group.start}.commit`;
 				const commit = readLeaf(anchor, name, MAX_ARTIFACT_GROUP_COMMIT_BYTES);
@@ -93,9 +116,11 @@ export function readCommittedArtifact(
 				return { item, bytes };
 			} finally {
 				anchor.close();
+				checkBucket(payload, bucketPath(group.start), anchor);
 			}
 		} finally {
 			shard.close();
+			checkBucket(payload, bucketPath(id), shard);
 		}
 	} finally {
 		payload.close();
@@ -126,18 +151,18 @@ export function publishArtifactGroup(
 	}
 	const group = crypto.randomUUID();
 	const namespace = openArtifactNamespace(parent, binding);
-	const payload = parent.retainExistingSubtree("artifacts-v2/payload", binding.payload);
 	try {
 		const start = namespace.reserve(count);
 		const transaction = Object.freeze({ generation: binding.generation, group, start, count });
 		let committing = false;
 		try {
+			const payload = parent.retainExistingSubtree("artifacts-v2/payload", binding.payload);
 			const shards = new Map<string, ManagedSessionDescendantStore>();
 			function shard(id: number): ManagedSessionDescendantStore {
 				const key = bucketPath(id);
 				let result = shards.get(key);
 				if (!result) {
-					result = payload.retainSubtreeIfPresent(key) ?? payload.deriveSubtree(key);
+					result = payload.openArtifactBucketForPublication(key);
 					shards.set(key, result);
 				}
 				return result;
@@ -176,18 +201,24 @@ export function publishArtifactGroup(
 				function verifyWriteSet(): void {
 					for (const item of members) {
 						const store = shard(item.id);
-						const stat = store.captureArtifactDescriptor(`${item.id}.body`);
-						const reference = store.captureArtifactDescriptor(`${item.id}.ref`);
+						const body = readLeaf(store, `${item.id}.body`, item.size, item.identity);
+						const reference = readLeaf(
+							store,
+							`${item.id}.ref`,
+							MAX_ARTIFACT_REFERENCE_BYTES,
+							proofs.get(item.id),
+						);
 						if (
-							!stat ||
-							fingerprint(stat) !== item.identity ||
-							!reference ||
-							fingerprint(reference) !== proofs.get(item.id)
+							!body ||
+							body.byteLength !== item.size ||
+							hash(body) !== item.digest ||
+							!reference?.equals(references.get(item.id)!)
 						)
 							throw new Error("artifact_group_changed");
 					}
 					if (!readLeaf(anchor, `${start}.intent`, intent.length, fingerprint(journal))?.equals(intent))
 						throw new Error("artifact_group_intent_changed");
+					for (const [key, store] of shards) checkBucket(payload, key, store);
 					openArtifactNamespace(parent, binding).close();
 				}
 				verifyWriteSet();
@@ -203,12 +234,12 @@ export function publishArtifactGroup(
 				return transaction;
 			} finally {
 				for (const store of shards.values()) store.close();
+				payload.close();
 			}
 		} catch (error) {
 			throw new ArtifactGroupPublicationError(transaction, committing ? "unknown" : "unpublished", error);
 		}
 	} finally {
-		payload.close();
 		namespace.close();
 	}
 }
