@@ -30,7 +30,7 @@ export interface OpenInEditorOptions {
 export async function withExternalEditor(
 	ui: Pick<TUI, "suspend" | "start" | "requestRender">,
 	run: (stdio: NonNullable<OpenInEditorOptions["stdio"]>) => Promise<void>,
-	options: { useTty?: boolean; forceRender?: boolean },
+	options: { useTty?: boolean; forceRender?: boolean; onError?: (error: unknown) => void },
 ): Promise<void> {
 	let tty: fs.FileHandle | undefined;
 	if (process.platform === "win32") {
@@ -46,27 +46,33 @@ export async function withExternalEditor(
 	}
 
 	let suspended = false;
-	let completed = false;
+	const failures: unknown[] = [];
 	try {
 		ui.suspend();
 		suspended = true;
 		await run(tty ? [tty.fd, tty.fd, tty.fd] : ["inherit", "inherit", "inherit"]);
-		completed = true;
-	} finally {
+	} catch (error) {
+		failures.push(error);
+	}
+	try {
+		if (tty) await tty.close();
+	} catch (error) {
+		failures.push(error);
+	}
+	// Terminal recovery failures are fatal, not editor warnings. Never try
+	// to report a recoverable editor error through a still-stopped UI.
+	if (suspended) {
 		try {
-			if (completed) await tty?.close();
-			else {
-				// Preserve the original editor or suspension error for the caller.
-				await tty?.close().catch(error => {
-					logger.warn("Failed to close external editor terminal", { error: String(error) });
-				});
-			}
-		} finally {
-			if (suspended) {
-				ui.start();
-				ui.requestRender(options.forceRender);
-			}
+			ui.start();
+			ui.requestRender(options.forceRender);
+		} catch (error) {
+			if (!failures.length) throw error;
+			throw new AggregateError([...failures, error], "Failed to resume after external editing");
 		}
+	}
+	for (const error of failures) {
+		if (options.onError) options.onError(error);
+		else logger.warn("External editor handoff failed", { error: String(error) });
 	}
 }
 

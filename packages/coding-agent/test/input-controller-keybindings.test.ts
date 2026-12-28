@@ -438,6 +438,26 @@ describe("InputController keybinding setup", () => {
 		},
 	);
 
+	it("propagates a failed terminal restart instead of showing an editor warning", async () => {
+		const { ctx } = await createContext();
+		const controller = new InputController(ctx);
+		const restart = new Error("cannot restart terminal");
+		ctx.ui.suspend = vi.fn();
+		ctx.ui.start = () => {
+			throw restart;
+		};
+		ctx.showWarning = vi.fn();
+		const command = vi.spyOn(externalEditor, "getEditorCommand").mockReturnValue("test-editor");
+		const open = vi.spyOn(externalEditor, "openInEditor").mockResolvedValue(null);
+		try {
+			await expect(controller.openExternalEditor()).rejects.toBe(restart);
+			expect(ctx.showWarning).not.toHaveBeenCalled();
+		} finally {
+			open.mockRestore();
+			command.mockRestore();
+		}
+	});
+
 	it("reports model, streaming, and unfinished action availability", async () => {
 		const { InputController, ctx } = await createContext();
 		const session = ctx.session as unknown as {

@@ -7,7 +7,6 @@
  * - Prompt-style (ask): Enter submits, Shift+Enter inserts newline, legacy ask chrome
  */
 import { Container, Editor, isBareLineFeed, matchesKey, Spacer, Text, type TUI } from "@gajae-code/tui";
-import { logger } from "@gajae-code/utils";
 import { getEditorTheme, theme } from "../../modes/theme/theme";
 import { matchesAppExternalEditor, matchesAppInterrupt } from "../../modes/utils/keybinding-matchers";
 import { getEditorCommand, openInEditor, withExternalEditor } from "../../utils/external-editor";
@@ -142,17 +141,13 @@ export class HookEditorComponent extends Container {
 		if (!editorCmd) return;
 
 		const currentText = this.#editor.getExpandedText();
-		try {
-			await withExternalEditor(
-				this.#tui,
-				async () => {
-					const result = await openInEditor(editorCmd, currentText);
-					if (result !== null) this.#editor.setText(result);
-				},
-				{ forceRender: true },
-			);
-		} catch (error) {
-			logger.warn("External editor failed in hook editor", { error: String(error) });
-		}
+		await withExternalEditor(
+			this.#tui,
+			async () => {
+				const result = await openInEditor(editorCmd, currentText);
+				if (result !== null) this.#editor.setText(result);
+			},
+			{ forceRender: true },
+		);
 	}
 }

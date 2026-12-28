@@ -3650,20 +3650,20 @@ export class InputController {
 
 		const currentText = this.ctx.editor.getExpandedText?.() ?? this.ctx.editor.getText();
 
-		try {
-			await withExternalEditor(
-				this.ctx.ui,
-				async stdio => {
-					const result = await openInEditor(editorCmd, currentText, { extension: ".gjc.md", stdio });
-					if (result !== null) this.ctx.editor.setText(result);
-				},
-				{ useTty: true },
-			);
-		} catch (error) {
-			this.ctx.showWarning(
-				`Failed to open external editor: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		}
+		await withExternalEditor(
+			this.ctx.ui,
+			async stdio => {
+				const result = await openInEditor(editorCmd, currentText, { extension: ".gjc.md", stdio });
+				if (result !== null) this.ctx.editor.setText(result);
+			},
+			{
+				useTty: true,
+				onError: error =>
+					this.ctx.showWarning(
+						`External editor failed: ${error instanceof Error ? error.message : String(error)}`,
+					),
+			},
+		);
 	}
 
 	registerExtensionShortcuts(): void {

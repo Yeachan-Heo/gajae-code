@@ -19,7 +19,6 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@gajae-code/tui";
-import { logger } from "@gajae-code/utils";
 import { getEditorTheme, getMarkdownTheme, theme } from "../../modes/theme/theme";
 import {
 	matchesAppExternalEditor,
@@ -741,18 +740,14 @@ export class HookSelectorComponent extends Container {
 		if (!editorCmd || !this.#tui) return;
 
 		const currentText = editor.getExpandedText();
-		try {
-			await withExternalEditor(
-				this.#tui,
-				async () => {
-					const result = await openInEditor(editorCmd, currentText);
-					if (result !== null) editor.setText(result);
-				},
-				{ forceRender: true },
-			);
-		} catch (error) {
-			logger.warn("External editor failed in hook selector", { error: String(error) });
-		}
+		await withExternalEditor(
+			this.#tui,
+			async () => {
+				const result = await openInEditor(editorCmd, currentText);
+				if (result !== null) editor.setText(result);
+			},
+			{ forceRender: true },
+		);
 	}
 
 	dispose(): void {
