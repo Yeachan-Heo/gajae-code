@@ -7132,7 +7132,8 @@ describe("FileSessionStorage staged publication evidence", () => {
 		expect(writer.getPublicationIdentity?.()).toBeUndefined();
 	});
 
-	it("publishes through verified link fallback with nlink=1", () => {
+	// The real link fallback is POSIX-only; Windows normally publishes through native no-replace rename.
+	it.skipIf(process.platform === "win32")("publishes through verified link fallback with nlink=1", () => {
 		const root = makeTempRoot();
 		const destination = path.join(root, "fork.jsonl");
 		const storage = new FileSessionStorage();

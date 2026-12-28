@@ -22,8 +22,7 @@ import { getActiveSkills } from "../extensibility/skills";
 
 import { InternalUrlRouter } from "../internal-urls";
 import { normalizeInternalUrlInput, parseInternalUrl } from "../internal-urls/parse";
-import { authorizedArtifactsDirsFromContext } from "../internal-urls/registry-helpers";
-import type { InternalUrl, ResolveContext } from "../internal-urls/types";
+import type { InternalUrl } from "../internal-urls/types";
 import { getLanguageFromPath, type Theme } from "../modes/theme/theme";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
@@ -50,6 +49,7 @@ import { createVideoReference, videoMimeType } from "../utils/video";
 import { probeVideoReadMetadata, readVideoSelection, type VideoSelection, withVideoPreview } from "../utils/video-read";
 import { buildDirectoryTree, type DirectoryTree } from "../workspace-tree";
 import { type ArchiveReader, openArchive, parseArchivePathCandidates } from "./archive-reader";
+import { artifactReadContext } from "./artifact-read-context";
 import { confinedDirectoryTree, confinedGlob } from "./confine-walk";
 import {
 	type ConflictEntry,
@@ -3753,76 +3753,18 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			throw new ToolError("Cannot combine query extraction with line selectors");
 		}
 
-		// Do not expose the session's writable manager to protocol handlers.
-		let managedArtifactReader: ResolveContext["managedArtifactReader"];
-		let snapshotRoot: string | null = null;
-		let assertPlainManager: (() => void) | undefined;
-		let validateDelivery: (() => void) | undefined;
-		if (scheme === "artifact" && this.session.getArtifactManager) {
-			const manager = this.session.getArtifactManager();
-			if (!manager) {
-				snapshotRoot = this.session.getSnapshotArtifactsDir?.() ?? null;
-				if (!snapshotRoot || this.session.getArtifactsDir?.() !== snapshotRoot)
-					throw new ToolError("Session artifact read is not authorized");
-			} else if (manager.getManagedStore() || manager.getAttemptId() !== undefined) {
-				managedArtifactReader = {
-					root: manager.dir,
-					capture: manager.captureManagedRead.bind(manager),
-					assertAuthorized: () => {
-						if (
-							this.session.getArtifactManager?.() !== manager ||
-							!this.session.isArtifactManagerAuthorized?.(manager)
-						)
-							throw new ToolError("Session artifact read is not authorized");
-					},
-				};
-			} else {
-				assertPlainManager = () => {
-					if (
-						this.session.getArtifactManager?.() !== manager ||
-						this.session.isArtifactManagerAuthorized?.(manager) === false
-					)
-						throw new ToolError("Session artifact read is not authorized");
-				};
-				assertPlainManager();
-			}
-		}
-		const context: ResolveContext = {
+		const artifact = scheme === "artifact" ? artifactReadContext(this.session) : undefined;
+		const resource = await internalRouter.resolve(url, {
 			cwd: this.session.cwd,
-			getArtifactsDir: () => snapshotRoot ?? this.session.getArtifactsDir?.() ?? null,
-			getAuthorizedArtifactsDirs: () => (snapshotRoot ? [] : (this.session.getAuthorizedArtifactsDirs?.() ?? [])),
-			...(managedArtifactReader && { managedArtifactReader }),
-			...(scheme === "artifact" && {
-				bindArtifactDelivery: (check: () => void) => {
-					validateDelivery = check;
-				},
+			...(artifact?.context ?? {
+				getArtifactsDir: () => this.session.getArtifactsDir?.() ?? null,
+				getAuthorizedArtifactsDirs: () => this.session.getAuthorizedArtifactsDirs?.() ?? [],
 			}),
 			settings: this.session.settings,
 			signal,
 			mcpManager: this.session.getMcpManager?.(),
-		};
-		const resource = await internalRouter.resolve(url, context);
-		// The session may have released its manager or root while the router was returning the bytes.
-		if (
-			snapshotRoot &&
-			(this.session.getArtifactManager?.() !== null ||
-				this.session.getSnapshotArtifactsDir?.() !== snapshotRoot ||
-				this.session.getArtifactsDir?.() !== snapshotRoot)
-		)
-			throw new ToolError("Session artifact read is not authorized");
-		if (managedArtifactReader) {
-			if (!authorizedArtifactsDirsFromContext(context).includes(path.resolve(managedArtifactReader.root)))
-				throw new ToolError("Session artifact read is not authorized");
-			managedArtifactReader.assertAuthorized();
-		} else if (scheme === "artifact") {
-			assertPlainManager?.();
-			if (
-				!resource.sourcePath ||
-				!authorizedArtifactsDirsFromContext(context).includes(path.dirname(path.resolve(resource.sourcePath)))
-			)
-				throw new ToolError("Session artifact read is not authorized");
-		}
-		validateDelivery?.();
+		});
+		artifact?.validate(resource.sourcePath);
 		const details: ReadToolDetails = { resolvedPath: resource.sourcePath, contentType: resource.contentType };
 		// issue:// and pr:// are remote third-party text. SSH artifacts are marked
 		// by their protocol handler and wrapped after selection/truncation below.
