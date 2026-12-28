@@ -2866,7 +2866,8 @@ where
 				let _ = state.frame_tx.send((
 					connection_id.to_owned(),
 					format!(
-						"{{\"type\":\"provider_human_reply_attestation\",\"connectionId\":\"{connection_id}\"}}"
+						"{{\"type\":\"provider_human_reply_attestation\",\"connectionId\":\"\
+						 {connection_id}\"}}"
 					),
 				));
 			}
