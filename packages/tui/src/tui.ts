@@ -7197,7 +7197,7 @@ export class TUI extends Container {
 					this.#nativeScrollbackViewportTop = Math.max(0, this.#nativeScrollbackViewportTop - pulled);
 				} else if (
 					width > frontierPreviousWidth &&
-					height <= this.#ownedTerminalRows &&
+					frontierPreviousHeight < this.#ownedTerminalRows &&
 					this.#nativeScrollbackViewportTop > 0 &&
 					!retainedReflow &&
 					!this.#mayClipOnResize()
@@ -7206,10 +7206,12 @@ export class TUI extends Container {
 					// the old cursor: IND consumes unused space below the old page
 					// before scrolling any pulled rows back. Full reflow can also
 					// move the cursor up; only masked cells are safe to overshoot.
-					const masked = this.terminal.resizeReflow === "all" ? Math.min(growth, overlap) : 0;
+					// The repaint handles the remaining growth beyond our owned rows.
+					const within = Math.min(height, this.#ownedTerminalRows) - frontierPreviousHeight;
+					const masked = this.terminal.resizeReflow === "all" ? Math.min(within, overlap) : 0;
 					const down = oldBottom - hardwareCursorRow + masked;
 					const move = down > 0 ? `\x1b[${down}B` : "";
-					if (!this.#beginScrollbackFrame() || !this.#writeTerminal(move + "\r\x1bD".repeat(growth))) return;
+					if (!this.#beginScrollbackFrame() || !this.#writeTerminal(move + "\r\x1bD".repeat(within))) return;
 				}
 			}
 			const maskBoundary = this.#nativeScrollbackViewportTop;
@@ -8060,6 +8062,7 @@ export class TUI extends Container {
 						? this.#viewportTopRow
 						: Math.max(this.#nativeScrollbackViewportTop, this.#viewportTopRow);
 					if (clear && (forceScrollbackClear || !shouldPreserveScrollbackOnFullClear)) {
+						this.#archivedMask = undefined;
 						this.#scrollbackResumeViewportTop = undefined;
 					}
 					this.#previousLines = newLines;

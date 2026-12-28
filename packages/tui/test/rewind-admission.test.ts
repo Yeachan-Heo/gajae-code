@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { Container, CURSOR_MARKER, isUnderTerminalMultiplexer, ProcessTerminal, TUI } from "@gajae-code/tui";
+import { getDefaultTabWidth, setDefaultTabWidth } from "@gajae-code/utils";
 import { VirtualTerminal, visible } from "./virtual-terminal";
 
 const rows = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => `${prefix}-${index}`);
@@ -264,7 +265,8 @@ describe("anchored conversation during normal CLI interaction", () => {
 		}
 	}
 
-	for (const [profile, growth, cursor] of [
+	for (const [profile, growth, cursor, count = 40] of [
+		["all", 3, "pulled", 10],
 		["all", 2, "pulled"],
 		["all", 5, "pulled"],
 		["all", 5, "editor"],
@@ -284,7 +286,7 @@ describe("anchored conversation during normal CLI interaction", () => {
 			});
 			const tui = new TUI(term, undefined, { widthSettleMs: 5 });
 			const chat = new Container();
-			const text = rows("row", 40);
+			const text = rows("row", count);
 			let busy = true;
 			const footer = {
 				render: () => [
@@ -325,7 +327,7 @@ describe("anchored conversation during normal CLI interaction", () => {
 					await term.waitForRender();
 					await term.waitForRender();
 					check();
-					if (text.length === 40) {
+					if (text.length === count) {
 						text.push("row-follow-up");
 						tui.setViewportOutputSource({ identity: "chat", revision: 2n });
 						await term.waitForRender();
@@ -338,8 +340,8 @@ describe("anchored conversation during normal CLI interaction", () => {
 		});
 	}
 
-	for (const shape of ["short", "ordinary", "narrower"] as const) {
-		it(`does not double-scroll a ${shape} transcript when a split grows`, async () => {
+	for (const shape of ["short", "ordinary", "narrower", "tab reset"] as const) {
+		it(`does not double-scroll when a split grows (${shape})`, async () => {
 			const wrapping = shape === "narrower";
 			const term = new VirtualTerminal(wrapping ? 80 : 40, 12, { isProcessTerminal: true });
 			const tui = new TUI(term, undefined, { widthSettleMs: 5 });
@@ -347,7 +349,8 @@ describe("anchored conversation during normal CLI interaction", () => {
 			const text = rows("row", shape === "short" ? 11 : 40).map((line, i) =>
 				wrapping && i >= 32 ? line.padEnd(80, "x") : line,
 			);
-			let busy = wrapping;
+			let busy = wrapping || shape === "tab reset";
+			const originalTabWidth = getDefaultTabWidth();
 			const footer = {
 				render: () => [...(busy ? ["working", "cancel"] : []), "editor", `${CURSOR_MARKER}border`],
 				invalidate() {},
@@ -371,6 +374,16 @@ describe("anchored conversation during normal CLI interaction", () => {
 					tui.requestRender();
 					await term.waitForRender();
 				}
+				if (shape === "tab reset") {
+					term.resize(40, 10);
+					await term.waitForRender();
+					setDefaultTabWidth(originalTabWidth === 8 ? 4 : 8);
+					await term.waitForRender();
+					term.resize(40, 12);
+					await term.waitForRender();
+					expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual([...text, "editor", "border"]);
+					return;
+				}
 				const expected = ["prior-shell", ...text, "editor", "border"];
 				for (const width of wrapping ? [40] : [80, 40, 80]) {
 					term.resize(width, wrapping ? 14 : width === 80 ? 15 : 12);
@@ -382,6 +395,7 @@ describe("anchored conversation during normal CLI interaction", () => {
 				}
 			} finally {
 				tui.stop();
+				if (shape === "tab reset") setDefaultTabWidth(originalTabWidth);
 			}
 		});
 	}
