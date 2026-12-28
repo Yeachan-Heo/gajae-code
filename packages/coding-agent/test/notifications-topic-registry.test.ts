@@ -851,9 +851,13 @@ test("publishes exact durable authority generation 254 at serving epoch 88", () 
 	// Generation 247 negotiates provider human-reply provenance for human-blocked asks,
 	// combines headless notification gate bridging, and carries the human-authoritative goal force-drop seam.
 	// Generation 248 awaits predecessor reverse disposal and fences SDK runtime generation teardown,
-	// and attests provider credential provenance bound to the exact connection, replacing owners that only declare a client capability.
-	// Generation 249 combines generation 248's teardown fences with the human-authoritative goal force-drop seam.
-	// Generation 251 carries the merged provider human-reply provenance and human-authoritative goal force-drop lifecycle contracts.
+	// and attests provider credential provenance bound to the exact connection,
+	// replacing owners that only declare a client capability.
+	// Generation 249 merges hosted subsession parent lifecycle changes with current dev daemon
+	// generation and combines generation 248's teardown fences with the human-authoritative goal force-drop seam.
+	// Generation 251 carries hosted subsession parent lifecycle and notification authority changes
+	// over dev generation 250, merged provider human-reply provenance and human-authoritative
+	// goal force-drop lifecycle contracts.
 	// Generation 253 keeps notification attachments live across slow frames and idle re-attach.
 	// Generation 254 combines generation 253's notification attachment continuity with the human-authoritative goal force-drop seam.
 	expect(DAEMON_GENERATION).toBe(254);

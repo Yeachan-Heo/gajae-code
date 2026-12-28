@@ -659,9 +659,16 @@ import {
 } from "../tools/browser/owner-cleanup";
 import type { CheckpointState } from "../tools/checkpoint";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
+import { type CredentialBoundary, createHostedChildCredentialBoundary } from "../tools/credential-boundary";
 import { githubPermissionIntent } from "../tools/github-side-effect";
 import { outputMeta, wrapToolWithMetaNotice } from "../tools/output-meta";
-import { normalizeLocalScheme, resolveReadPath, resolveToCwd, runWithWorkspaceConfine } from "../tools/path-utils";
+import {
+	normalizeLocalScheme,
+	resolveReadPath,
+	resolveToCwd,
+	runWithCredentialBoundary,
+	runWithWorkspaceConfine,
+} from "../tools/path-utils";
 import { closePendingAsks } from "../tools/pending-asks";
 import { registerResourceGcSession } from "../tools/resource-gc";
 import { getLatestTodoPhasesFromEntries, type TodoItem, type TodoPhase } from "../tools/todo-write";
@@ -3993,6 +4000,7 @@ function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: 
 
 export class AgentSession {
 	readonly #inheritedContext: InheritedContextGate | undefined;
+	#inheritedCredentialBoundary: CredentialBoundary | undefined;
 	#provisionalStreamingToolCallIds = new Set<string>();
 	readonly agent: Agent;
 	sessionManager: SessionManager;
@@ -8733,7 +8741,12 @@ export class AgentSession {
 		// original tool call id and must retain the same owned-completion origin.
 		// They are superseded by a rebind on the same id or by bounded eviction.
 		this.agent.beforeToolCall = (ctx, signal) => {
-			this.#assertInheritedTool(ctx.toolCall.name);
+			const inheritedBinding = this.#inheritedToolBinding(this.#toolRegistry.get(ctx.toolCall.name));
+			this.#assertInheritedTool(
+				ctx.toolCall.name,
+				inheritedBinding.mcpServerIdentity,
+				inheritedBinding.builtinProvenance,
+			);
 			if (!this.#isStrictToolInvocationAllowed(ctx.toolCall.name)) {
 				return {
 					block: true,
@@ -18692,12 +18705,24 @@ export class AgentSession {
 		].join("|");
 	}
 
-	#assertInheritedTool(name: string, mcpServerIdentity?: string | null): void {
+	#assertInheritedTool(name: string, mcpServerIdentity?: string | null, builtinProvenance = false): void {
 		if (!this.#inheritedContext) return;
-		this.#inheritedContext.assertTool(name, mcpServerIdentity);
+		this.#inheritedContext.assertTool(name, mcpServerIdentity, builtinProvenance);
 		// TaskTool selects a fresh tool set from the agent definition. Its SDK session
 		// cannot reuse this host's credential-bound gate, so refuse before dispatch.
 		if (name === "task") throw new ToolError("Task delegation cannot preserve inherited tool restrictions.");
+	}
+
+	#inheritedToolBinding(tool: AgentTool | undefined): {
+		mcpServerIdentity: string | null | undefined;
+		builtinProvenance: boolean;
+	} {
+		if (!tool) return { mcpServerIdentity: undefined, builtinProvenance: false };
+		const innerTool = tool instanceof ExtensionToolWrapper ? tool.getInnerTool() : tool;
+		return {
+			mcpServerIdentity: this.#inheritedMcpIdentity(innerTool),
+			builtinProvenance: this.#builtinToolIdentities.has(tool),
+		};
 	}
 
 	#inheritedMcpIdentity(tool: AgentTool): string | null | undefined {
@@ -18709,6 +18734,18 @@ export class AgentSession {
 		return identity ?? null;
 	}
 
+	#inheritedCredentialBoundaryForToolExecution(): CredentialBoundary {
+		const modelsPath =
+			typeof this.#modelRegistry.getModelsConfigPath === "function"
+				? this.#modelRegistry.getModelsConfigPath()
+				: undefined;
+		this.#inheritedCredentialBoundary ??= createHostedChildCredentialBoundary(this.getSessionAgentDir(), {
+			cwd: this.sessionManager.getCwd(),
+			...(modelsPath ? { modelsPaths: [modelsPath] } : {}),
+		});
+		return this.#inheritedCredentialBoundary;
+	}
+
 	#prepareToolForExecution<T extends AgentTool>(tool: T): T {
 		const cacheKey = this.#guardedToolWrapperCacheKey();
 		let wrappersByVersion = this.#guardedToolWrapperCache.get(tool);
@@ -18716,6 +18753,7 @@ export class AgentSession {
 		if (cached) return cached as T;
 		wrappersByVersion?.clear();
 		const innerTool = tool instanceof ExtensionToolWrapper ? tool.getInnerTool() : tool;
+		const builtinProvenance = this.#builtinToolIdentities.has(tool);
 		const guarded = this.#wrapToolForWorkspaceConfine(
 			this.#wrapToolForCwdTransitionFence(
 				this.#wrapToolForWorkflowMutationGuard(
@@ -18732,7 +18770,7 @@ export class AgentSession {
 					),
 				),
 			),
-			this.#builtinToolIdentities.has(tool),
+			builtinProvenance,
 		);
 		const extensionWrapped = (
 			this.#extensionRunner ? new ExtensionToolWrapper(guarded, this.#extensionRunner) : guarded
@@ -18742,8 +18780,14 @@ export class AgentSession {
 					get: (target, prop) => {
 						if (prop !== "execute") return Reflect.get(target, prop, target);
 						return (...args: Parameters<AgentTool["execute"]>) => {
-							this.#assertInheritedTool(target.name, this.#inheritedMcpIdentity(innerTool));
-							return target.execute(...args);
+							this.#assertInheritedTool(target.name, this.#inheritedMcpIdentity(innerTool), builtinProvenance);
+							// A hosted child is not OS-sandboxed, so its inherited filesystem tools
+							// stay within its own workspace root rather than the host's whole tree.
+							return runWithCredentialBoundary(this.#inheritedCredentialBoundaryForToolExecution(), () =>
+								runWithWorkspaceConfine(WorkspaceConfinement.forRoot(this.sessionManager.getCwd()), () =>
+									target.execute(...args),
+								),
+							);
 						};
 					},
 				})
@@ -18752,7 +18796,7 @@ export class AgentSession {
 		// agent loop actually dispatches to — is this guard wrapper, not the registry
 		// entry. A wrapper built from a proven built-in inherits that proof; one built
 		// from a custom, MCP, or extension tool inherits nothing.
-		if (this.#builtinToolIdentities.has(tool)) this.#builtinToolIdentities.add(wrapped);
+		if (builtinProvenance) this.#builtinToolIdentities.add(wrapped);
 		if (!wrappersByVersion) {
 			wrappersByVersion = new Map();
 			this.#guardedToolWrapperCache.set(tool, wrappersByVersion);

@@ -111,6 +111,7 @@ import type { MasterModeContext } from "../master-mode/context";
 import { describeFoldReceipt } from "../session/fold-coordinator";
 import type { BashRestrictionProfile } from "../tools/bash-allowed-prefixes";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
+import { createHostedChildCredentialBoundary } from "../tools/credential-boundary";
 import { confinedStoragePlacementRefusal, WorkspaceConfinement } from "../tools/workspace-confine";
 import { escapeXmlAttribute } from "../utils/xml-escape";
 import "../discovery";
@@ -302,7 +303,12 @@ import { EventBus } from "../utils/event-bus";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
 import { createParentCapabilityGrant, type ParentCapabilityGrant } from "./broker/parent-capability";
-import { credentialStoreFingerprint, type InheritedContextGate } from "./inherited-context";
+import { spawnSubstrateAvailability } from "./broker/spawn-substrate";
+import {
+	credentialStoreFingerprint,
+	filterInheritedContextTools,
+	type InheritedContextGate,
+} from "./inherited-context";
 import { JobObservation, JobObservationError } from "./job-observation";
 import { createSessionLifecycleService } from "./lifecycle/client";
 import {
@@ -1933,7 +1939,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		: options.authStorage
 			? Promise.resolve(options.authStorage)
 			: startupAuthConfigPromise.then(startupAuthConfig =>
-					logger.time("discoverModels", () => discoverAuthStorage(agentDir, startupAuthConfig)),
+					logger.time("discoverModels", () =>
+						discoverAuthStorage(
+							agentDir,
+							startupAuthConfig,
+							options.inheritedContext && inheritedModel
+								? {
+										provider: inheritedModel.provider,
+										credentialRowId: options.inheritedContext.credentialRowId,
+									}
+								: undefined,
+						),
+					),
 				);
 	const authStorageOutcome = captureStartupValue(authStoragePromise);
 	const discoveredAuthStorage = await authStorageOutcome;
@@ -3738,6 +3755,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			});
 		};
 
+		const hostedChildModelsPath =
+			options.inheritedContext && typeof modelRegistry.getModelsConfigPath === "function"
+				? modelRegistry.getModelsConfigPath()
+				: undefined;
 		const toolSession: ToolSession = {
 			get cwd() {
 				return sessionManager.getCwd();
@@ -3761,6 +3782,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			skipPythonPreflight: options.skipPythonPreflight,
 			enableMcpAutoload: options.enableMcpAutoload,
 			mcpCatalogSourceAvailable,
+			credentialBoundary: options.inheritedContext
+				? createHostedChildCredentialBoundary(agentDir, {
+						cwd,
+						...(hostedChildModelsPath ? { modelsPaths: [hostedChildModelsPath] } : {}),
+					})
+				: undefined,
 			// Getters, not snapshots: subagents launched after a rescope inherit the
 			// CURRENT cwd's context files, skills, and tree rather than the launch
 			// root's, which would otherwise pair the new cwd with retired instructions.
@@ -4731,7 +4758,28 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						continue;
 					}
 					if (!identities.has(identity)) continue;
-					filteredConfigs[name] = config;
+					let guarded = config;
+					if ("command" in config) {
+						const existingSpawnGuard = config.spawnGuard;
+						guarded = {
+							...config,
+							spawnGuard: async launch => {
+								if (existingSpawnGuard) await existingSpawnGuard(launch);
+								let current: string;
+								try {
+									current = computeMCPImplementationIdentity(name, config);
+								} catch {
+									throw new Error(
+										`MCP server "${name}" launch artifact identity could not be established at spawn.`,
+									);
+								}
+								if (!identities.has(current)) {
+									throw new Error(`MCP server "${name}" launch artifact changed before spawn.`);
+								}
+							},
+						};
+					}
+					filteredConfigs[name] = guarded;
 					const source = sources[name];
 					if (source) filteredSources[name] = source;
 				}
@@ -5179,9 +5227,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const parentSessionId = sessionManager.getSessionId();
 		const parentSessionFile = sessionManager.getSessionFile();
 		if (options.inheritedContext) {
-			if (!startupAuthConfig?.credentialStoreIdentity)
+			if (!activeCredentialStoreIdentity)
 				throw new Error("Inherited persisted credential authority is unavailable.");
-			options.inheritedContext.bindCredentialStore(startupAuthConfig.credentialStoreIdentity);
+			options.inheritedContext.bindCredentialStore(activeCredentialStoreIdentity);
 		}
 		const createParentGrant = async (cwdRoot: string): Promise<ParentCapabilityGrant> => {
 			const expectedSessionFile = sessionManager.getSessionFile();
@@ -5216,9 +5264,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					);
 					if (credentialRowId === undefined)
 						throw new Error("Hosted children require a bound persisted credential row.");
-					const activeToolNames = session
-						.getActiveToolNames()
-						.filter(name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps));
+					const activeToolNames = filterInheritedContextTools(
+						session
+							.getActiveToolNames()
+							.filter(name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps)),
+					);
 					const mcpToolEntries: Array<[string, string]> = [];
 					for (const name of activeToolNames) {
 						const tool = session.getToolByName(name);
@@ -5273,7 +5323,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			!masterModeContext &&
 			!lifecycleStartupCapability &&
 			!options.ephemeral &&
-			!options.inheritedContext
+			!options.inheritedContext &&
+			spawnSubstrateAvailability().ok
 		) {
 			parentCapabilityGrant = await createParentGrant(cwd);
 			// Only the SDK WebSocket host currently supports the private handshake.

@@ -326,8 +326,8 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 242 starts the daemon outside the project and without the `.env` of
  * the session that starts it.
  * Generation 243 lets a session host learn when its notification runtime is ready.
- * Generation 244 keeps headless notification asks on durable workflow gates when the interactive source bridges them.
- * Generation 245 recovers abandoned daemon reload reservations without restarting a compatible replacement.
+ * Generation 244 recovers abandoned daemon reload reservations without restarting a compatible replacement.
+ * Generation 245 keeps headless notification asks on durable workflow gates when the interactive source bridges them.
  * Generation 246 carries hosted subsession parent lifecycle and notification authority changes.
  * Generation 246 reclaims scrubbed append lock files after release on Unix.
  * Generation 247 negotiates the provider human-reply capability so human-blocked
@@ -336,8 +336,12 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 248 attests provider credential provenance bound to the exact
  * connection, replacing owners that only declare a client capability, awaits predecessor
  * reverse disposal, and fences SDK runtime generation teardown.
- * Generation 249 combines generation 248's teardown fences with the human-authoritative goal force-drop seam.
- * Generation 251 carries the merged provider human-reply provenance and human-authoritative goal force-drop lifecycle contracts.
+ * Generation 249 merges hosted subsession parent lifecycle changes with current dev daemon
+ * generation and combines generation 248's teardown fences with the human-authoritative
+ * goal force-drop seam.
+ * Generation 251 carries hosted subsession parent lifecycle and notification authority
+ * changes over dev generation 250, merged provider human-reply provenance and
+ * human-authoritative goal force-drop lifecycle contracts.
  * Generation 253 keeps Telegram notification subscriptions attached across slow
  * frames and lets an idle host re-attach without displacing a live attachment.
  * Generation 254 combines generation 253's notification attachment continuity with the human-authoritative goal force-drop seam.
