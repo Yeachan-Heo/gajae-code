@@ -598,7 +598,7 @@ test("accepted steer stays confirmed when the child ends the run before the UI c
 	status = "terminal_ok";
 	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
 	await flush();
-	expect(f.view()).toContain("steer unavailable");
+	expect(f.view()).toContain("Finished · prompt available");
 	response.resolve("queued");
 	await flush();
 	expect(f.view()).toContain("Steer queued for alpha");
