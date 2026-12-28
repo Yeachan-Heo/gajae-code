@@ -249,7 +249,12 @@ import {
 	type ProviderSendCredentialSnapshot,
 } from "../session/provider-send-freshness";
 import { assertConfinementSupported } from "../session/session-confinement";
-import { createReadonlySessionManager, SessionManager, sessionArtifactCapability } from "../session/session-manager";
+import {
+	createReadonlySessionManager,
+	hasEffectiveThinkingLevelChange,
+	SessionManager,
+	sessionArtifactCapability,
+} from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
 import {
@@ -2532,7 +2537,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		);
 		const existingBranch = logger.time("getSessionBranch", () => sessionManager.getBranch());
 		const hasExistingSession = existingBranch.length > 0;
-		const hasThinkingEntry = existingBranch.some(entry => entry.type === "thinking_level_change");
+		const hasThinkingEntry = hasEffectiveThinkingLevelChange(existingBranch);
 		const hasServiceTierEntry = existingBranch.some(entry => entry.type === "service_tier_change");
 
 		// Apply inherited model profile ownership marker to subagent sessions when a parent provides one.
@@ -7742,7 +7747,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				}
 			}
 		}
-		if (retainedRecoveryBindingsAfterLateRestore) session.markStartupRecoveryBindingsRequired();
+		// Only a successful saved-chain restore owns the startup model. An explicit model,
+		// useCurrentDefault, or a rejected selector must not inherit the transcript marker.
+		const restoredPreservedDefault =
+			persistedDefaultChain?.preserveGlobalProfile === true &&
+			!interruptedMaterialization &&
+			restoredSavedSelector !== undefined;
+		if (retainedRecoveryBindingsAfterLateRestore || restoredPreservedDefault) {
+			session.markStartupRecoveryBindingsRequired();
+		}
 		if (recoveredSessionDefault)
 			session.installRecoveredDefaultFallbackChain(
 				recoveredSessionDefault.entries,
