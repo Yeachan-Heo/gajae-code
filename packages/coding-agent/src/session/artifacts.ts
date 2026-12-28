@@ -76,7 +76,7 @@ function assertNoPendingAttemptWrites(tree: NativeDirectoryTreeSnapshot): void {
 }
 
 function isSafeFilename(filename: string): boolean {
-	return /^[a-zA-Z0-9_.-]+$/.test(filename);
+	return typeof filename === "string" && /^[a-zA-Z0-9_.-]+$/.test(filename);
 }
 
 function isNamespaceReservedFilename(filename: string): boolean {
@@ -92,7 +92,11 @@ const MAX_ATTEMPT_ID_LENGTH = 128;
 const MAX_ID_CLAIM_ATTEMPTS = 64;
 
 function assertSafeAttemptId(attemptId: string): void {
-	if (!/^[A-Za-z0-9_-]{1,128}$/.test(attemptId) || attemptId.length > MAX_ATTEMPT_ID_LENGTH)
+	if (
+		typeof attemptId !== "string" ||
+		!/^[A-Za-z0-9_-]{1,128}$/.test(attemptId) ||
+		attemptId.length > MAX_ATTEMPT_ID_LENGTH
+	)
 		throw new Error("Unsafe artifact attempt id");
 }
 
@@ -341,7 +345,8 @@ export class ArtifactManager {
 
 	#trackNamespaceToolType(id: string, toolType: string, consumeRight = false): void {
 		if (!this.#isNamespaceScoped()) return;
-		if (!/^[a-zA-Z0-9_-]+$/.test(toolType)) throw new Error("Unsafe artifact tool type");
+		if (typeof toolType !== "string" || !/^[a-zA-Z0-9_-]+$/.test(toolType))
+			throw new Error("Unsafe artifact tool type");
 		const existing = this.#namespaceToolTypes.get(id);
 		if (existing !== undefined && existing !== toolType) throw new Error("artifact_id_tool_type_conflict");
 		if (consumeRight && !this.#namespacePublishRights.delete(id)) throw new Error("artifact_publish_right_consumed");
@@ -375,7 +380,8 @@ export class ArtifactManager {
 	}
 
 	#filename(id: string, toolType: string): string {
-		if (!/^[a-zA-Z0-9_-]+$/.test(toolType)) throw new Error("Unsafe artifact tool type");
+		if (typeof toolType !== "string" || !/^[a-zA-Z0-9_-]+$/.test(toolType))
+			throw new Error("Unsafe artifact tool type");
 		return `${id}.${toolType}.log`;
 	}
 
@@ -529,6 +535,10 @@ export class ArtifactManager {
 		const generationId = randomUUID();
 		const outputFilename = `${outputFilenamePrefix}.${generationId}.output`;
 		const metadataFilename = `${outputFilename}.meta.json`;
+		if (this.#isNamespaceScoped()) {
+			assertNamespaceNamedArtifactAllowed(outputFilename);
+			assertNamespaceNamedArtifactAllowed(metadataFilename);
+		}
 		const generation: ManagedOutputGeneration = {
 			outputFilename,
 			metadataFilename,
@@ -618,8 +628,8 @@ export class ArtifactManager {
 	 */
 	async removeNamedBestEffort(filename: string, expected?: ManagedFileSnapshot["identity"]): Promise<boolean> {
 		if (this.#retirement) return false;
-		if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) return false;
-		if (this.#isNamespaceScoped() && isNamespaceReservedFilename(filename)) return false;
+		if (!isSafeFilename(filename)) return false;
+		if (this.#isNamespaceScoped() && (expected !== undefined || isNamespaceReservedFilename(filename))) return false;
 		return this.#removeNamed(filename, expected);
 	}
 
@@ -867,6 +877,10 @@ export class ArtifactManager {
 	}
 
 	getAllocatedIds(): readonly string[] {
+		return this.#snapshotAllocatedIds();
+	}
+
+	#snapshotAllocatedIds(): readonly string[] {
 		return [...this.#allocatedIds].sort((a, b) => Number(a) - Number(b));
 	}
 
@@ -971,7 +985,16 @@ export class ArtifactManager {
 			this.#assertNamespace();
 		}
 		// Never re-resolve a mutable ancestor alias for issued writes.
-		const target = this.#store ? this.#store.deriveSubtree(stagingRelativePath) : pathRoot!.canonicalPath;
+		const target =
+			this.#store && issued && this.#namespaceReservation
+				? this.#store.retainExistingSubtree(stagingRelativePath, {
+						canonicalPath: attemptDir,
+						dev: canonicalFileId(BigInt(issued.rootDev)),
+						ino: canonicalFileId(BigInt(issued.rootIno)),
+					})
+				: this.#store
+					? this.#store.deriveSubtree(stagingRelativePath)
+					: pathRoot!.canonicalPath;
 		const staging = new ArtifactManager(target, {
 			attemptId,
 			...(this.#store ? { stagingParentStore: this.#store, stagingRelativePath } : {}),
@@ -1009,7 +1032,8 @@ export class ArtifactManager {
 	): Promise<ReadonlyMap<string, string>> {
 		using _write = this.#beginWrite();
 		this.#assertNamespace();
-		if (!this.ownsAttemptStaging(staging, attemptId)) throw new Error("Artifact staging ownership mismatch");
+		if (staging.#stagingParent !== this || staging.#attemptId !== attemptId)
+			throw new Error("Artifact staging ownership mismatch");
 		assertSafeAttemptId(attemptId);
 		if (
 			staging.#stagingReleased ||
@@ -1032,7 +1056,7 @@ export class ArtifactManager {
 		staging: ArtifactManager,
 		beforePublish?: (mapping: ReadonlyMap<string, string>) => Promise<void> | void,
 	): Promise<ReadonlyMap<string, string>> {
-		const files = await staging.listFiles();
+		const files = this.#isNamespaceScoped() ? await staging.#listAttemptFiles() : await staging.listFiles();
 		this.#assertNamespace();
 		const inventory = staging.#inventory();
 		assertNoPendingAttemptWrites(inventory);
@@ -1046,7 +1070,7 @@ export class ArtifactManager {
 			if (proof && (String(proof.size) !== entry.size || proof.digest !== entry.sha256))
 				throw new Error("artifact_staging_inventory_changed");
 		}
-		const ids = staging.getAllocatedIds();
+		const ids = staging.#snapshotAllocatedIds();
 		// Validate every source and destination before remapping references, without retaining file bodies.
 		const manifest: { id: string | undefined; source: string; name: string }[] = [];
 		const seen = new Set<string>();
@@ -1105,6 +1129,11 @@ export class ArtifactManager {
 				entry.name = mapped + entry.name.slice(entry.id.length);
 			}
 			if (hasArtifacts) await beforePublish?.(frozenMap);
+			if (
+				this.#isNamespaceScoped() &&
+				(frozenMap.size !== mapping.size || [...mapping].some(([id, mapped]) => frozenMap.get(id) !== mapped))
+			)
+				throw new Error("artifact_id_mapping_changed");
 			// Even a mapping-only commit (no manifest body) must not return after a
 			// beforePublish callback replaced the namespace generation.
 			this.#assertNamespace();
@@ -1565,6 +1594,7 @@ export class ArtifactManager {
 		this.#assertNamespace();
 		if (!artifact) throw new Error(`artifact://${id} not found`);
 		const { start, endExclusive } = normalizeByteRange(artifact.size, range);
+		this.#assertNamespace();
 		const lease =
 			"store" in artifact ? artifact.store.openReadLease(artifact.filename, artifact.expectedDescriptor) : artifact;
 		let offset = start;

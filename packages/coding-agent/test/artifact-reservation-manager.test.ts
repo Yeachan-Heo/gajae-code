@@ -377,17 +377,34 @@ describe.skipIf(process.platform !== "linux")("namespace-backed ArtifactManager"
 		await discardStaging(staged);
 	});
 
-	it("never lends publication or public deletion authority to internal reservations", async () => {
+	it.serial("never lends publication or public deletion authority to internal reservations", async () => {
 		const parent = openStore();
 		const manager = openManager(parent, await createArtifactNamespace(parent));
 		const staged = await manager.createAttemptStaging("internal");
 		try {
 			for (const owner of [manager, staged]) {
-				const pending = owner.publishExactText("internal");
-				await Promise.resolve();
-				await Promise.resolve();
-				expect(() => owner.publishAllocatedSync("0", "evicted", Buffer.from("foreign"))).toThrow();
-				const result = await pending;
+				const prototype = ManagedSessionDescendantStore.prototype;
+				const publish = prototype.publishNoReplace;
+				let observed = false;
+				const hook = vi.spyOn(prototype, "publishNoReplace").mockImplementation(function (
+					this: ManagedSessionDescendantStore,
+					...args: Parameters<typeof publish>
+				) {
+					if (args[0] === "0.evicted.log") {
+						expect(owner.getAllocatedIds()).toEqual(["0"]);
+						expect(() => owner.publishAllocatedSync("0", "evicted", Buffer.from("foreign"))).toThrow(
+							"artifact_publish_right_consumed",
+						);
+						observed = true;
+					}
+					return publish.apply(this, args);
+				});
+				const allocate = vi.spyOn(owner, "allocatePath");
+				const result = await owner.publishExactText("internal");
+				expect(allocate).not.toHaveBeenCalled();
+				allocate.mockRestore();
+				hook.mockRestore();
+				expect(observed).toBe(true);
 				if (result.outcome !== "saved") throw new Error("expected internal publication");
 				expect(await Reflect.apply(owner.removeNamedBestEffort, owner, ["0.evicted.log", null])).toBe(false);
 				expect(await owner.readRange("0")).toBe("internal");
@@ -408,6 +425,76 @@ describe.skipIf(process.platform !== "linux")("namespace-backed ArtifactManager"
 		} finally {
 			await discardStaging(staged);
 		}
+	});
+
+	it("does not coerce names or consult caller identity getters in a namespace", async () => {
+		const parent = openStore();
+		const manager = openManager(parent, await createArtifactNamespace(parent));
+		const staged = await manager.createAttemptStaging("coercion");
+		try {
+			for (const owner of [manager, staged]) {
+				const prefix = ["worker"];
+				const pending = Reflect.apply(owner.publishManagedOutputGeneration, owner, [
+					"worker.json",
+					prefix,
+					Buffer.from("out"),
+					Buffer.from("{}"),
+				]);
+				prefix[0] = "0";
+				await expect(pending).rejects.toThrow("Unsafe managed output generation");
+				expect(await owner.exists("0")).toBe(false);
+				await owner.replaceNamed("note", "owned");
+				let read = false;
+				const identity = {
+					get dev() {
+						read = true;
+						throw new Error("foreign identity");
+					},
+				};
+				expect(await Reflect.apply(owner.removeNamedBestEffort, owner, ["note", identity])).toBe(false);
+				expect(read).toBe(false);
+				expect(await Bun.file(path.join(owner.dir, "note")).text()).toBe("owned");
+			}
+		} finally {
+			await discardStaging(staged);
+		}
+	});
+
+	it("reserves using private issuance history rather than caller-replaced accessors", async () => {
+		const parent = openStore();
+		const manager = openManager(parent, await createArtifactNamespace(parent));
+		const staged = await manager.createAttemptStaging("history");
+		await staged.save("first", "bash");
+		await staged.save("second", "read");
+		const access = vi.spyOn(staged, "getAllocatedIds").mockReturnValue(["0"]);
+		const mapping = await manager.commitAttemptStaging(staged, "history");
+		expect(access).not.toHaveBeenCalled();
+		expect([...mapping]).toEqual([
+			["0", "0"],
+			["1", "1"],
+		]);
+		expect(await manager.readRange("1")).toBe("second");
+		manager.finalizeLastAttemptCommit(staged);
+		expect(manager.allocateId()).toBe(2);
+	});
+
+	it.serial("does not recreate a missing staging tree after issuance", async () => {
+		const parent = openStore();
+		const manager = openManager(parent, await createArtifactNamespace(parent));
+		const proto = ManagedSessionDescendantStore.prototype;
+		const move = proto.moveTreeAtomicNoReplaceAsync;
+		const issued = path.join(manager.dir, ".staging", "issued");
+		vi.spyOn(proto, "moveTreeAtomicNoReplaceAsync").mockImplementationOnce(async function (
+			this: ManagedSessionDescendantStore,
+			...args: Parameters<typeof move>
+		) {
+			const receipt = await move.apply(this, args);
+			fs.renameSync(issued, `${issued}.moved`);
+			return receipt;
+		});
+		await expect(manager.createAttemptStaging("issued")).rejects.toThrow();
+		expect(fs.existsSync(issued)).toBe(false);
+		expect(fs.existsSync(`${issued}.moved`)).toBe(true);
 	});
 
 	it("releases revoked children without deleting data and rejects nested staging", async () => {
@@ -707,6 +794,15 @@ describe.skipIf(process.platform !== "linux")("namespace-backed ArtifactManager"
 		const id = await manager.save("payload", "read");
 		const captured = await manager.captureManagedRead(id);
 		if (!captured) throw new Error("missing captured artifact");
+		await expect(
+			manager.openReadStream(id, {
+				get start() {
+					fs.writeFileSync(marker, "00000000-0000-0000-0000-000000000000");
+					return 0;
+				},
+			}),
+		).rejects.toThrow("artifact_namespace_mismatch");
+		fs.writeFileSync(marker, original);
 		const stream = await manager.openReadStream(id);
 
 		fs.writeFileSync(marker, "00000000-0000-0000-0000-000000000000");
