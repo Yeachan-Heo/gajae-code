@@ -11533,7 +11533,7 @@ export class AgentSession {
 					event.message.model,
 				);
 			} else if (event.message.stopReason !== "error" && event.message.stopReason !== "aborted") {
-				const rowId = this.#modelRegistry.authStorage.getSessionCredentialRowId(
+				const rowId = this.#modelRegistry.authStorage.getEffectivePersistedCredentialRowId(
 					event.message.provider,
 					this.credentialSessionId,
 				);

@@ -6134,8 +6134,42 @@ export class AuthStorage {
 	}
 
 	/**
-	 * A fresh usage report that shows quota supersedes a stale recorded
-	 * usage-limit block for the scopes the report covers.
+	 * Affirmative evidence that a limit currently has quota available. Missing
+	 * amounts with `unknown` status (disabled buckets, reset-only windows) are
+	 * not evidence of recovery.
+	 */
+	#usageLimitShowsAvailableQuota(limit: UsageLimit): boolean {
+		if (limit.disabled === true) return false;
+		if (this.#isUsageLimitExhausted(limit)) return false;
+		if (limit.status === "ok" || limit.status === "warning") return true;
+		const amount = limit.amount;
+		if (amount.usedFraction !== undefined && Number.isFinite(amount.usedFraction) && amount.usedFraction < 1)
+			return true;
+		if (
+			amount.remainingFraction !== undefined &&
+			Number.isFinite(amount.remainingFraction) &&
+			amount.remainingFraction > 0
+		)
+			return true;
+		if (
+			amount.used !== undefined &&
+			amount.limit !== undefined &&
+			Number.isFinite(amount.used) &&
+			Number.isFinite(amount.limit) &&
+			amount.limit > 0 &&
+			amount.used < amount.limit
+		)
+			return true;
+		if (amount.remaining !== undefined && Number.isFinite(amount.remaining) && amount.remaining > 0) return true;
+		if (amount.unit === "percent" && amount.used !== undefined && Number.isFinite(amount.used) && amount.used < 100)
+			return true;
+		return false;
+	}
+
+	/**
+	 * A fresh usage report that affirmatively shows quota supersedes a stale
+	 * recorded usage-limit block for the scopes the report covers. Reports with
+	 * only unknown or disabled limits leave recorded blocks intact.
 	 */
 	#clearUsageLimitBackoffForUsageReport(provider: Provider, credential: UsageCredential, report: UsageReport): void {
 		if (report.limits.length === 0) return;
@@ -6150,16 +6184,17 @@ export class AuthStorage {
 		const wideLimits = report.limits.filter(limit => !this.#isModelScopedLimit(limit));
 		const hasWideExhausted = wideLimits.some(limit => this.#isUsageLimitExhausted(limit));
 		const reportShowsWideQuota =
-			!hasWideExhausted &&
-			(wideLimits.some(limit => !this.#isUsageLimitExhausted(limit)) ||
-				!report.limits.some(limit => this.#isUsageLimitExhausted(limit)));
+			!hasWideExhausted && wideLimits.some(limit => this.#usageLimitShowsAvailableQuota(limit));
 		this.#clearCredentialBackoffEntries(providerKey, index, entry => {
 			if (entry.cause !== "usage_limit") return false;
 			if (entry.modelId === undefined) return reportShowsWideQuota;
 			const applicableLimits = report.limits.filter(limit =>
 				this.#limitAppliesToModel(limit, entry.modelId, report.limits),
 			);
-			return applicableLimits.length > 0 && !applicableLimits.some(limit => this.#isUsageLimitExhausted(limit));
+			return (
+				!applicableLimits.some(limit => this.#isUsageLimitExhausted(limit)) &&
+				applicableLimits.some(limit => this.#usageLimitShowsAvailableQuota(limit))
+			);
 		});
 	}
 
