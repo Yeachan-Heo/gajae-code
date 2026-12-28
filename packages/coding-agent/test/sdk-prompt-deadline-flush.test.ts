@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { logger } from "@gajae-code/utils";
 import { waitForCondition } from "../../utils/test/helpers/wait-for";
 import { Settings } from "../src/config/settings";
 import { autosaveWorktreeOnPromptDeadline, flushWorktreeOnPromptDeadline } from "../src/sdk/prompt-deadline-flush";
@@ -122,6 +123,46 @@ describe("flushWorktreeOnPromptDeadline", () => {
 		const sdkStatus = await run(root, ["status", "--porcelain=v1", "--untracked-files=all", "--", "agent-state/sdk"]);
 		expect(sdkStatus).toContain("agent-state/sdk/sessions/index.jsonl.lock/info");
 		expect(sdkStatus).toContain("agent-state/sdk/broker.startup.lock.removing/info");
+	});
+
+	test("excludes only session-local SDK state from a nested deadline autosave", async () => {
+		const root = await initRepo("gjc-deadline-flush-session-");
+		const cwd = path.join(root, "app[1]");
+		const state = path.join(cwd, ".gjc", "state");
+		const runtime = ["sdk/session.json", "chat/sdk/session.json", ".sdk-reconciliation/pending.tmp"];
+		for (const file of runtime) await Bun.write(path.join(state, file), "runtime\n");
+		expect(await flushWorktreeOnPromptDeadline(cwd, { explicitOptIn: true })).toBeUndefined();
+		expect(await run(root, ["rev-list", "--count", "HEAD"])).toBe("1\n");
+
+		const work = ["app[1]/work.ts", "app[1]/.gjc/state/notes.txt", "app1/.gjc/state/sdk/user.ts"];
+		for (const file of work) await Bun.write(path.join(root, file), "work\n");
+		expect(await flushWorktreeOnPromptDeadline(cwd, { explicitOptIn: true })).toBeDefined();
+		const committed = await run(root, ["ls-tree", "-r", "--name-only", "HEAD"]);
+		expect(committed.trim().split("\n").sort()).toEqual(["README.md", ...work].sort());
+		for (const file of runtime) expect(await Bun.file(path.join(state, file)).text()).toBe("runtime\n");
+	});
+
+	test.skipIf(process.platform === "win32")("autosaves a session opened through a linked directory", async () => {
+		const root = await initRepo("gjc-deadline-flush-linked-cwd-");
+		await fsp.mkdir(path.join(root, "nested"));
+		await fsp.symlink("nested", path.join(root, "alias"));
+		await run(root, ["add", "alias"]);
+		await run(root, ["commit", "-m", "link session directory"]);
+		const cwd = path.join(root, "alias");
+		const runtime = ["sdk/session.json", "chat/sdk/session.json", ".sdk-reconciliation/pending.tmp"];
+		for (const file of runtime) await Bun.write(path.join(cwd, ".gjc/state", file), "runtime\n");
+		await Bun.write(path.join(cwd, "work.ts"), "work\n");
+
+		expect(await flushWorktreeOnPromptDeadline(cwd, { explicitOptIn: true })).toBeDefined();
+		const committed = await run(root, ["ls-tree", "-r", "--name-only", "HEAD"]);
+		expect(committed.trim().split("\n").sort()).toEqual(["README.md", "alias", "nested/work.ts"]);
+
+		// State that links back onto project files still stops the autosave.
+		await fsp.rename(path.join(root, "nested/.gjc/state/sdk"), path.join(root, "nested/src"));
+		await fsp.symlink("../../src", path.join(root, "nested/.gjc/state/sdk"));
+		await Bun.write(path.join(cwd, "work.ts"), "edited\n");
+		expect(await flushWorktreeOnPromptDeadline(cwd, { explicitOptIn: true })).toBeUndefined();
+		expect(await run(root, ["show", "HEAD:nested/work.ts"])).toBe("work\n");
 	});
 
 	test("creates no commit when the worktree is already clean", async () => {
@@ -504,6 +545,157 @@ describe("deadline autosave index rollback (#5623)", () => {
 		const after = await indexState(root);
 		expect(after.cached).toEqual(before.cached);
 		expect(after.status).toEqual(before.status);
+	});
+
+	test.skipIf(process.platform === "win32")("autosaves edits when session state is a symlink", async () => {
+		const root = await initRepo("gjc-deadline-linked-state-");
+		const outside = await fsp.mkdtemp(path.join(os.tmpdir(), "gjc-deadline-outside-"));
+		tempRoots.push(outside);
+		await fsp.mkdir(path.join(root, ".gjc"));
+		await fsp.symlink(outside, path.join(root, ".gjc/state"));
+		await Bun.write(path.join(outside, "sdk/session.json"), "runtime\n");
+		await Bun.write(path.join(root, "work.ts"), "edit\n");
+		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeDefined();
+		expect(await run(root, ["show", "HEAD:work.ts"])).toBe("edit\n");
+		expect(await run(root, ["show", "HEAD:.gjc/state"])).toBe(outside);
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"saves tracked project skills shared through a definition link",
+		async () => {
+			const root = await initRepo("gjc-deadline-shared-skills-");
+			const skill = ".agents/skills/shared/SKILL.md";
+			await Bun.write(path.join(root, skill), "initial\n");
+			await fsp.mkdir(path.join(root, ".gjc"));
+			await fsp.symlink("../.agents/skills", path.join(root, ".gjc/skills"));
+			await run(root, ["add", skill, ".gjc/skills"]);
+			await run(root, ["commit", "-m", "share skills"]);
+			for (const edit of ["unstaged", "staged"]) {
+				await Bun.write(path.join(root, skill), edit);
+				if (edit === "staged") await run(root, ["add", skill]);
+				expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeDefined();
+				expect(await run(root, ["show", `HEAD:${skill}`])).toBe(edit);
+			}
+		},
+	);
+
+	test.skipIf(process.platform === "win32")("a dangling chat link does not block other edits", async () => {
+		const root = await initRepo("gjc-deadline-dangling-");
+		await fsp.mkdir(path.join(root, ".gjc/state"), { recursive: true });
+		await fsp.symlink("missing", path.join(root, ".gjc/state/chat"));
+		await Bun.write(path.join(root, "work.ts"), "edit\n");
+		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeDefined();
+		expect(await run(root, ["show", "HEAD:work.ts"])).toBe("edit\n");
+	});
+
+	test.skipIf(process.platform === "win32")("protects physical SDK state behind local runtime links", async () => {
+		const root = await initRepo("gjc-deadline-local-state-");
+		await fsp.mkdir(path.join(root, "local/state"), { recursive: true });
+		await fsp.symlink("local", path.join(root, ".gjc"));
+		await fsp.symlink("../../endpoints", path.join(root, "local/state/sdk"));
+		await Bun.write(path.join(root, "endpoints/session.json"), "endpoint\n");
+		await Bun.write(path.join(root, "local/state/.sdk-reconciliation/receipt.json"), "receipt\n");
+		await Bun.write(path.join(root, "local/state/notes.txt"), "notes\n");
+		await run(root, ["add", "endpoints/session.json"]);
+		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeUndefined();
+		expect(await run(root, ["show", ":endpoints/session.json"])).toBe("endpoint\n");
+		await run(root, ["restore", "--staged", "endpoints/session.json"]);
+		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeUndefined();
+		expect(await run(root, ["rev-list", "--count", "HEAD"])).toBe("1\n");
+		expect(await Bun.file(path.join(root, "local/state/notes.txt")).text()).toBe("notes\n");
+		expect(
+			await run(root, [
+				"ls-tree",
+				"-r",
+				"--name-only",
+				"HEAD",
+				"--",
+				"endpoints",
+				"local/state/.sdk-reconciliation",
+			]),
+		).toBe("");
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"warns instead of silently omitting a linked project directory",
+		async () => {
+			const root = await initRepo("gjc-deadline-project-link-");
+			await Bun.write(path.join(root, "src/user.ts"), "initial\n");
+			await fsp.mkdir(path.join(root, ".gjc/state"), { recursive: true });
+			await fsp.symlink("../../src", path.join(root, ".gjc/state/sdk"));
+			await run(root, ["add", "src/user.ts", ".gjc/state/sdk"]);
+			await run(root, ["commit", "-m", "link project directory"]);
+			const head = await run(root, ["rev-parse", "HEAD"]);
+			await Bun.write(path.join(root, "src/user.ts"), "edited\n");
+			const userDiff = await run(root, ["diff", "--", "src/user.ts"]);
+			expect(userDiff).toContain("+edited");
+			using warnings = spyOn(logger, "warn");
+			for (const otherEdit of [false, true]) {
+				if (otherEdit) await Bun.write(path.join(root, "unrelated.ts"), "other\n");
+				warnings.mockClear();
+				expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeUndefined();
+				expect(
+					warnings.mock.calls.some(([message]) => String(message).includes("SDK runtime link points inside")),
+				).toBe(true);
+				expect(await run(root, ["rev-parse", "HEAD"])).toBe(head);
+				expect(await run(root, ["diff", "--", "src/user.ts"])).toBe(userDiff);
+			}
+		},
+	);
+
+	test.each(["new", "tracked empty"])("preserves intent-to-add for a %s excluded file", async kind => {
+		const root = await initRepo("gjc-deadline-runtime-intent-");
+		const file = ".gjc/state/sdk/user.ts";
+		if (kind === "tracked empty") {
+			await Bun.write(path.join(root, file), "");
+			await run(root, ["add", file]);
+			await run(root, ["commit", "-m", "track empty file"]);
+			await run(root, ["rm", "--cached", file]);
+		}
+		const head = await run(root, ["rev-parse", "HEAD"]);
+		await Bun.write(path.join(root, file), "pending\n");
+		await run(root, ["add", "-N", file]);
+		await Bun.write(path.join(root, "work.ts"), "unsaved\n");
+		const before = await run(root, ["ls-files", "--debug", "--", file]);
+		expect(before).toContain(file);
+		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeUndefined();
+		expect(await run(root, ["ls-files", "--debug", "--", file])).toBe(before);
+		expect(await run(root, ["rev-parse", "HEAD"])).toBe(head);
+	});
+
+	test("protects staged gitlinks even when configured to ignore submodule changes", async () => {
+		const root = await initRepo("gjc-deadline-gitlink-");
+		const head = (await run(root, ["rev-parse", "HEAD"])).trim();
+		await run(root, ["config", "diff.ignoreSubmodules", "all"]);
+		await run(root, ["update-index", "--add", "--cacheinfo", `160000,${head},.gjc/state/sdk/nested`]);
+		await Bun.write(path.join(root, "work.ts"), "edit\n");
+		const before = await run(root, ["ls-files", "--stage"]);
+		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeUndefined();
+		expect(await run(root, ["ls-files", "--stage"])).toBe(before);
+		expect((await run(root, ["rev-parse", "HEAD"])).trim()).toBe(head);
+	});
+
+	test("keeps a same-named ordinary file eligible for autosave", async () => {
+		const root = await initRepo("gjc-deadline-runtime-file-");
+		await Bun.write(path.join(root, ".gjc/state/chat/sdk"), "ordinary file\n");
+		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeDefined();
+		expect(await run(root, ["show", "HEAD:.gjc/state/chat/sdk"])).toBe("ordinary file\n");
+	});
+
+	test.each(["staged", "unmerged"])("preserves %s index entries hidden by a runtime exclusion", async state => {
+		const root = await initRepo("gjc-deadline-runtime-index-");
+		const file = ".gjc/state/sdk/session.json";
+		await Bun.write(path.join(root, "work.ts"), "unsaved work\n");
+		await Bun.write(path.join(root, file), "on disk\n");
+		const staged = await hashBlob(root, "only in the index\n");
+		const stage = state === "staged" ? 0 : 2;
+		await gitStdin(root, ["update-index", "--index-info"], `100644 ${staged} ${stage}\t${file}\n`);
+		const before = await run(root, ["ls-files", "--stage"]);
+		expect(before).toContain(`${staged} ${stage}\t${file}`);
+		expect(await flushWorktreeOnPromptDeadline(root, { explicitOptIn: true })).toBeUndefined();
+		expect(await run(root, ["ls-files", "--stage"])).toBe(before);
+		expect(await run(root, ["rev-list", "--count", "HEAD"])).toBe("1\n");
+		expect(await Bun.file(path.join(root, "work.ts")).text()).toBe("unsaved work\n");
 	});
 
 	test("never stages an index it cannot snapshot", async () => {

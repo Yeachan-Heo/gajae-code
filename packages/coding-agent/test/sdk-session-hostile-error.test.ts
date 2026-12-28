@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, type Mock, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, type Mock, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,6 +14,19 @@ import {
 	resetTerminalAbortRegistriesForTests,
 } from "@gajae-code/coding-agent/session/terminal-abort";
 import { z } from "zod/v4";
+import { SDK_BROKER_AUTOSTART_ENV } from "../src/sdk/broker/ensure";
+
+// Sessions here start SDK hosts that register with the broker for their agent
+// dir, which autostarts a detached broker that outlives this file. Nothing here
+// uses the broker, so run in attach-only mode where registration is a logged no-op.
+const previousBrokerAutostart = process.env[SDK_BROKER_AUTOSTART_ENV];
+beforeAll(() => {
+	process.env[SDK_BROKER_AUTOSTART_ENV] = "0";
+});
+afterAll(() => {
+	if (previousBrokerAutostart === undefined) delete process.env[SDK_BROKER_AUTOSTART_ENV];
+	else process.env[SDK_BROKER_AUTOSTART_ENV] = previousBrokerAutostart;
+});
 
 describe("custom tool lifecycle error boundaries", () => {
 	const temporaryDirectories: string[] = [];

@@ -1284,3 +1284,139 @@ describe("AuthStorage usage cache durable payload", () => {
 		);
 	});
 });
+
+describe("store usage report backoff clearing", () => {
+	const MODEL_A = "claude-sonnet-4-5";
+	const MODEL_B = "claude-opus-4-1";
+
+	it("clears usage-limit backoffs from a fresh per-credential store report for the requested row", async () => {
+		const rows = [oauthRow(1, "a@example.com"), oauthRow(2, "b@example.com")];
+		const store: AuthCredentialStore = {
+			...makeStore(rows),
+			getUsageReport: async () => makeReport("a@example.com"),
+		};
+		const storage = new AuthStorage(store, {
+			rankingStrategyResolver: () => ({
+				findWindowLimits: () => ({}),
+				windowDefaults: { primaryMs: 3_600_000, secondaryMs: 86_400_000 },
+			}),
+		});
+		await storage.reload();
+		try {
+			for (const row of rows) {
+				await storage.markUsageLimitReached("anthropic", undefined, {
+					rowId: row.id,
+					retryAfterMs: 3_600_000,
+					modelId: MODEL_A,
+				});
+			}
+			expect(storage.isCredentialAvailable("anthropic", rows[0]!.id, MODEL_A)).toBe(false);
+			expect(storage.isCredentialAvailable("anthropic", rows[1]!.id, MODEL_A)).toBe(false);
+
+			// Marking row 1 for another model fetches a healthy store report and clears
+			// only row 1's stale model-scoped block.
+			await storage.markUsageLimitReached("anthropic", undefined, {
+				rowId: rows[0]!.id,
+				retryAfterMs: 60_000,
+				modelId: MODEL_B,
+			});
+
+			expect(storage.getCredentialBackoff("anthropic", rows[0]!.id, MODEL_A)).toBeUndefined();
+			expect(storage.isCredentialAvailable("anthropic", rows[0]!.id, MODEL_A)).toBe(true);
+			expect(storage.isCredentialAvailable("anthropic", rows[0]!.id, MODEL_B)).toBe(false);
+			expect(storage.isCredentialAvailable("anthropic", rows[1]!.id, MODEL_A)).toBe(false);
+		} finally {
+			storage.close();
+		}
+	});
+
+	it("does not clear a backoff from a stale per-credential store report", async () => {
+		const rows = [oauthRow(1, "a@example.com")];
+		const stale = makeReport("a@example.com");
+		stale.fetchedAt = Date.now() - 10 * 60_000;
+		const store: AuthCredentialStore = {
+			...makeStore(rows),
+			getUsageReport: async () => stale,
+		};
+		const storage = new AuthStorage(store, {
+			rankingStrategyResolver: () => ({
+				findWindowLimits: () => ({}),
+				windowDefaults: { primaryMs: 3_600_000, secondaryMs: 86_400_000 },
+			}),
+		});
+		await storage.reload();
+		try {
+			await storage.markUsageLimitReached("anthropic", undefined, {
+				rowId: rows[0]!.id,
+				retryAfterMs: 3_600_000,
+				modelId: MODEL_A,
+			});
+			await storage.markUsageLimitReached("anthropic", undefined, {
+				rowId: rows[0]!.id,
+				retryAfterMs: 60_000,
+				modelId: MODEL_B,
+			});
+
+			expect(storage.isCredentialAvailable("anthropic", rows[0]!.id, MODEL_A)).toBe(false);
+		} finally {
+			storage.close();
+		}
+	});
+
+	for (const scoped of [true, false]) {
+		it(`clears usage-limit backoffs from a fresh ${scoped ? "provider-scoped" : "aggregate"} store report`, async () => {
+			const rows = [oauthRow(1, "a@example.com"), oauthRow(2, "b@example.com")];
+			const reports = () => [makeReport("a@example.com"), makeReport("b@example.com")];
+			const store: AuthCredentialStore = scoped
+				? { ...makeStore(rows), fetchUsageReportsForProvider: async () => reports() }
+				: { ...makeStore(rows), fetchUsageReports: async () => reports() };
+			const storage = new AuthStorage(store, { rankingStrategyResolver: () => undefined });
+			await storage.reload();
+			try {
+				for (const row of rows) {
+					await storage.markUsageLimitReached("anthropic", undefined, {
+						rowId: row.id,
+						retryAfterMs: 3_600_000,
+					});
+					expect(storage.isCredentialAvailable("anthropic", row.id, MODEL_A)).toBe(false);
+				}
+
+				const fetched = await storage.fetchUsageReports(scoped ? { provider: "anthropic" } : undefined);
+				expect(fetched).toHaveLength(2);
+				expect(storage.isCredentialAvailable("anthropic", rows[0]!.id, MODEL_A)).toBe(true);
+				expect(storage.isCredentialAvailable("anthropic", rows[1]!.id, MODEL_A)).toBe(true);
+			} finally {
+				storage.close();
+			}
+		});
+	}
+
+	it("does not clear backoffs from stale or ambiguous aggregate store reports", async () => {
+		const rows = [oauthRow(1, "a@example.com"), oauthRow(2, "b@example.com")];
+		const stale = makeReport("a@example.com");
+		stale.fetchedAt = Date.now() - 10 * 60_000;
+		const anonymous = makeReport("b@example.com");
+		delete anonymous.metadata;
+		const store: AuthCredentialStore = {
+			...makeStore(rows),
+			fetchUsageReportsForProvider: async () => [stale, anonymous],
+		};
+		const storage = new AuthStorage(store, { rankingStrategyResolver: () => undefined });
+		await storage.reload();
+		try {
+			for (const row of rows) {
+				await storage.markUsageLimitReached("anthropic", undefined, {
+					rowId: row.id,
+					retryAfterMs: 3_600_000,
+				});
+			}
+
+			await storage.fetchUsageReports({ provider: "anthropic" });
+
+			expect(storage.isCredentialAvailable("anthropic", rows[0]!.id, MODEL_A)).toBe(false);
+			expect(storage.isCredentialAvailable("anthropic", rows[1]!.id, MODEL_A)).toBe(false);
+		} finally {
+			storage.close();
+		}
+	});
+});
