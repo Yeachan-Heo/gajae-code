@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { Container, isUnderTerminalMultiplexer, ProcessTerminal, TUI } from "@gajae-code/tui";
+import { Container, CURSOR_MARKER, isUnderTerminalMultiplexer, ProcessTerminal, TUI } from "@gajae-code/tui";
 import { VirtualTerminal, visible } from "./virtual-terminal";
 
 const rows = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => `${prefix}-${index}`);
@@ -204,6 +204,51 @@ describe("anchored conversation during normal CLI interaction", () => {
 			const screen = term.getViewportAnsi();
 			expect(screen).toContain("\x1b[7;31mselected    \x1b[0m");
 			expect(screen).toContain("\x1b[38;2;1;2;3;44mcard    \x1b[0m");
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("keeps a user row pulled into the masked overlap when a split closes", async () => {
+		class Host extends VirtualTerminal {
+			override readonly resizeReflow = "all";
+		}
+		const term = new Host(40, 12, { isProcessTerminal: true, reflowCursorLine: true });
+		const tui = new TUI(term);
+		const chat = new Container();
+		const text = rows("row", 40);
+		let busy = true;
+		const footer = {
+			render: () => [...(busy ? ["working", "cancel"] : []), `${CURSOR_MARKER}editor`, "border"],
+			invalidate() {},
+		};
+		chat.addChild({ render: () => text.slice(), invalidate() {} });
+		tui.addChild(chat);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(chat);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			busy = false;
+			tui.requestRender();
+			await term.waitForRender();
+			// Herdr pulls history on a wider, taller restore even with the
+			// editor cursor above the border. Induce that pull in xterm too.
+			term.write("\x1b[12;1H");
+			await term.flush();
+			term.resize(80, 14);
+			await term.waitForRender();
+			text.push("row-follow-up");
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			await term.waitForRender();
+			expect(
+				term
+					.getScrollBuffer()
+					.map(line => line.trimEnd())
+					.filter(Boolean),
+			).toEqual([...text, "editor", "border"]);
 		} finally {
 			tui.stop();
 		}

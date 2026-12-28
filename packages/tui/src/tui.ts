@@ -7169,13 +7169,18 @@ export class TUI extends Container {
 				!initialRender &&
 				!this.#handoffHeight &&
 				frontierPreviousHeight > 0 &&
-				height > frontierPreviousHeight &&
-				hardwareCursorRow === prevViewportTop + frontierPreviousHeight - 1
+				height > frontierPreviousHeight
 			) {
-				this.#nativeScrollbackViewportTop = Math.max(
-					0,
-					this.#nativeScrollbackViewportTop - (height - frontierPreviousHeight),
-				);
+				const growth = height - frontierPreviousHeight;
+				if (hardwareCursorRow === prevViewportTop + frontierPreviousHeight - 1) {
+					this.#nativeScrollbackViewportTop = Math.max(0, this.#nativeScrollbackViewportTop - growth);
+				} else if (this.terminal.resizeReflow === "all" && width > frontierPreviousWidth) {
+					// Closing a split can pull history back above the editor even
+					// with its cursor above the bottom border. Return those cells
+					// before repainting, but never scroll an uncommitted row.
+					const masked = Math.min(growth, this.#liveOverlapEnd - prevViewportTop);
+					if (masked > 0 && (!this.#beginScrollbackFrame() || !this.#scrollPhysicalRows(height, masked))) return;
+				}
 			}
 			if (
 				!reviewingHistory &&
