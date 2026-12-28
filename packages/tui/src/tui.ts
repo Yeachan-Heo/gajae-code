@@ -7966,11 +7966,14 @@ export class TUI extends Container {
 				mappedBody = true;
 			}
 		}
-		// Compare after mapping: header shrink can offset footer growth
-		// while another settled row leaves the screen. Keep tool expansions temporary.
+		// Full reflow can push the entire frame into history, including the
+		// cursor line. Admit rows hidden by a taller editor before that happens.
+		// Compare after mapping: a shrinking header can offset footer growth.
+		// Other hosts keep draft-only layout changes reversible until a split.
 		if (
 			this.#inspectionSource?.kind === "suffix" &&
-			(width < frontierPreviousWidth || naturalViewportTop > this.#nativeScrollbackViewportTop)
+			(width < frontierPreviousWidth ||
+				(this.terminal.resizeReflow === "all" && naturalViewportTop > this.#nativeScrollbackViewportTop))
 		) {
 			this.#inspectionSource = undefined;
 			inspecting = false;
