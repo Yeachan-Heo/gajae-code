@@ -499,4 +499,29 @@ describe("Agent Hub main-transcript parity", () => {
 			await fsAsync.rm(dir, { recursive: true, force: true });
 		}
 	});
+
+	test("sanitizes control sequences in persisted fileMention paths", async () => {
+		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "hub-mention-path-"));
+		try {
+			const file = path.join(dir, "session.jsonl");
+			const hostilePath = "notes-\x1b]52;c;Zm9v\x07.ts";
+			const messages = [
+				{
+					role: "fileMention",
+					files: [{ path: hostilePath, content: "hidden body", lineCount: 1 }],
+					timestamp: 1,
+				},
+			] as unknown as AgentMessage[];
+			await writeSession(file, "mention-session", messages);
+			const overlay = observerForSession(file);
+			const lines = overlay.renderEmbedded(100, 1_000).lines;
+			const raw = lines.join("\n");
+			expect(raw).not.toContain("\x07");
+			expect(raw).not.toContain("]52;c;");
+			expect(Bun.stripANSI(raw)).toContain("notes-.ts");
+			overlay.dispose();
+		} finally {
+			await fsAsync.rm(dir, { recursive: true, force: true });
+		}
+	});
 });

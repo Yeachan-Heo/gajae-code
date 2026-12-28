@@ -58,6 +58,7 @@ export interface ObserverRenderOptions {
 	editAllowFuzzy?: boolean;
 	observerShortcut?: string;
 	parentAgentId?: string;
+	getLeafId?: () => string | null;
 }
 type HubRow = {
 	key: string;
@@ -121,6 +122,7 @@ type SnapshotReadResult =
 class UnstableSnapshotError extends Error {}
 type ObserverCache = {
 	path: string;
+	leafId?: string | null;
 	identity: FileIdentity;
 	completeOffset: number;
 	prefixDigest: string;
@@ -755,6 +757,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		} else if (reason) {
 			this.#composer.setTopBorder(theme.fg("dim", sanitizeText(reason)));
 			this.#composer.setPlaceholder("Read-only · draft retained");
+		} else if (this.#rosterKey !== undefined) {
+			this.#composer.setTopBorder(theme.fg("dim", "Preview"));
+			this.#composer.setPlaceholder("Read-only · Enter to focus");
 		} else {
 			this.#composer.setTopBorder(theme.fg("accent", sanitizeText(this.composerLabel)));
 			this.#composer.setPlaceholder(this.composerMode === "prompt" ? "i: prompt" : "i: steer");
@@ -913,9 +918,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				this.#detail.dispose();
 				this.#detail = undefined;
 			} else {
+				const closedOutcome = isTerminalHubState(this.#detail.turnState) ? this.#detail.turnState : "Error";
 				this.#detail.dispose();
 				this.#detail.running = false;
-				this.#detail.turnState = "Unavailable";
+				this.#detail.turnState = closedOutcome;
 				this.#detail.status = "Child or run unavailable";
 				if (!options.preserveNotice && (this.#composing || this.#composer.getValue().length > 0))
 					this.#notice = this.#unavailableReason() || "Child or run unavailable; draft retained.";
@@ -924,7 +930,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					this.#recipient = undefined;
 					if (this.#selectedKey) this.#drafts.set(this.#selectedKey, this.#composer.getValue());
 				}
-				if (child?.hostState !== "open" || this.#sending) return;
+				if (child?.hostState !== "open" || this.#sending) {
+					this.refresh(undefined, false);
+					return;
+				}
 			}
 		}
 		if (child && "handle" in child && child.hostState === "open" && this.#service) {
@@ -964,7 +973,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			this.#trackOutput();
 			return;
 		}
-		const preserveLayoutCache = this.#load(session.sessionFile);
+		const leafId = session.kind === "main" ? this.#renderOptions.getLeafId?.() : undefined;
+		const preserveLayoutCache = this.#load(session.sessionFile, leafId);
 		this.refresh(undefined, preserveLayoutCache && !session.liveMessage && !session.liveTools?.size);
 		this.#trackOutput();
 	}
@@ -1453,7 +1463,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (progress.cost > 0) stats.push(`$${progress.cost.toFixed(2)}`);
 		return stats.length ? [theme.fg("dim", stats.join(theme.sep.dot))] : [];
 	}
-	#load(filePath: string): boolean {
+	#load(filePath: string, leafId?: string | null): boolean {
 		if (this.#cache && this.#cache.path !== filePath) {
 			this.#cache = undefined;
 			this.resetSourceState();
@@ -1473,9 +1483,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			sameIdentity(cache.identity, snapshot.identity) &&
 			snapshot.size >= cache.completeOffset &&
 			digest(snapshot.prefix) === cache.prefixDigest;
-		if (canAppend) return this.#appendStable(cache, snapshot);
+		if (canAppend) return this.#appendStable(cache, snapshot, leafId);
 
-		const candidate = cacheEntries(filePath, asFullSnapshot(snapshot));
+		const candidate = cacheEntries(filePath, asFullSnapshot(snapshot), leafId);
 		if (!candidate) {
 			this.#clearSource();
 			return false;
@@ -1484,14 +1494,20 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (cache) this.resetSourceState();
 		return false;
 	}
-	#appendStable(cache: ObserverCache, snapshot: StableSnapshot): boolean {
+	#appendStable(cache: ObserverCache, snapshot: StableSnapshot, leafId?: string | null): boolean {
 		const complete = completePrefix(snapshot.tail);
 		if (!complete) {
 			if (!isValidUtf8Prefix(snapshot.tail)) {
 				this.#clearSource();
 				return false;
 			}
-			return true;
+			if (cache.leafId === leafId) return true;
+			const entries = contextMessageEntries(cache.rawEntries, leafId);
+			const projection = isMessageEntryPrefix(cache.entries, entries)
+				? this.#appendProjection(cache, entries.slice(cache.entries.length))
+				: { state: fullProjection(entries), preserveLayoutCache: false };
+			this.#cache = { ...cache, leafId, entries, ...projection.state };
+			return projection.preserveLayoutCache;
 		}
 		const remainder = snapshot.tail.subarray(complete.bytes.length);
 		if (!isValidUtf8Prefix(remainder)) {
@@ -1504,7 +1520,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return false;
 		}
 		if (parsed.hasPatchRecords) {
-			const candidate = cacheEntries(cache.path, asFullSnapshot(snapshot));
+			const candidate = cacheEntries(cache.path, asFullSnapshot(snapshot), leafId);
 			if (!candidate) {
 				this.#clearSource();
 				return false;
@@ -1514,12 +1530,13 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}
 
 		const rawEntries = [...cache.rawEntries, ...parsed.sessionEntries];
-		const entries = contextMessageEntries(rawEntries);
+		const entries = contextMessageEntries(rawEntries, leafId);
 		const projection = isMessageEntryPrefix(cache.entries, entries)
 			? this.#appendProjection(cache, entries.slice(cache.entries.length))
 			: { state: fullProjection(entries), preserveLayoutCache: false };
 		this.#cache = {
 			...cache,
+			leafId,
 			completeOffset: cache.completeOffset + complete.bytes.length,
 			prefixDigest: crypto.createHash("sha256").update(snapshot.prefix).update(complete.bytes).digest("hex"),
 			rawEntries,
@@ -1858,9 +1875,9 @@ function normalizeLegacyParentChain(entries: readonly SessionEntry[]): SessionEn
 	return entries.map((entry, index) => (index === 0 ? entry : { ...entry, parentId: entries[index - 1]!.id }));
 }
 
-function contextMessageEntries(entries: readonly SessionEntry[]): SessionMessageEntry[] {
+function contextMessageEntries(entries: readonly SessionEntry[], leafId?: string | null): SessionMessageEntry[] {
 	if (entries.length === 0) return [];
-	const context = buildSessionContext(normalizeLegacyParentChain(entries));
+	const context = buildSessionContext(normalizeLegacyParentChain(entries), leafId);
 	return context.messages.map((message, index) => {
 		const entryId = getSessionMessageEntryId(message);
 		const timestamp = Number.isFinite(message.timestamp)
@@ -1899,12 +1916,13 @@ function isValidUtf8Prefix(bytes: Buffer): boolean {
 	}
 }
 
-function cacheEntries(filePath: string, snapshot: StableSnapshot): ObserverCache | null {
+function cacheEntries(filePath: string, snapshot: StableSnapshot, leafId?: string | null): ObserverCache | null {
 	const complete = completePrefix(snapshot.tail);
 	if (!complete) {
 		if (!isValidUtf8Prefix(snapshot.tail)) return null;
 		return {
 			path: filePath,
+			leafId,
 			identity: snapshot.identity,
 			completeOffset: 0,
 			prefixDigest: digest(Buffer.alloc(0)),
@@ -1917,9 +1935,10 @@ function cacheEntries(filePath: string, snapshot: StableSnapshot): ObserverCache
 	if (!isValidUtf8Prefix(remainder)) return null;
 	const parsed = parseCompleteEntries(complete.bytes);
 	if (!parsed) return null;
-	const entries = contextMessageEntries(parsed.sessionEntries);
+	const entries = contextMessageEntries(parsed.sessionEntries, leafId);
 	return {
 		path: filePath,
+		leafId,
 		identity: snapshot.identity,
 		completeOffset: complete.bytes.length,
 		prefixDigest: digest(complete.bytes),

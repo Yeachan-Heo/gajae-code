@@ -3745,6 +3745,7 @@ export class SelectorController {
 			render: {
 				ui: this.ctx.ui,
 				cwd: () => this.ctx.sessionManager.getCwd(),
+				getLeafId: () => this.ctx.sessionManager.getLeafId(),
 				getToolByName: name => this.ctx.session.getToolByName(name),
 				getMessageRenderer: customType => this.ctx.session.extensionRunner?.getMessageRenderer(customType),
 				hideThinkingBlock: this.ctx.hideThinkingBlock,

@@ -13,6 +13,7 @@ import {
 import { __transcriptViewerPerfCounters } from "../src/modes/components/transcript-viewer-overlay";
 import { type ObservableSession, SessionObserverRegistry } from "../src/modes/session-observer-registry";
 import { initTheme, theme } from "../src/modes/theme/theme";
+import { SessionManager } from "../src/session/session-manager";
 import {
 	type AgentProgress,
 	type SubagentLifecyclePayload,
@@ -1455,5 +1456,136 @@ test("renders the active compaction summary and excludes dropped history", async
 		}
 	} finally {
 		await fsAsync.rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("renders the main session active leaf after tree navigation without a new entry", async () => {
+	const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-leaf-"));
+	try {
+		const file = path.join(dir, "session.jsonl");
+		const records = [
+			messageRecord("root", { role: "user", content: "root shared message", timestamp: 1 }, null),
+			messageRecord("earlier", { role: "user", content: "selected earlier marker", timestamp: 2 }, "root"),
+			messageRecord("tail", { role: "user", content: "abandoned tail marker", timestamp: 3 }, "earlier"),
+		];
+		const header = JSON.stringify({
+			type: "session",
+			version: 3,
+			id: "main-session",
+			cwd: "/repo",
+			timestamp: new Date().toISOString(),
+		});
+		await Bun.write(file, `${header}\n${records.join("\n")}\n`);
+		const manager = await SessionManager.open(file);
+		try {
+			const mainRegistry = registry({
+				id: "main",
+				kind: "main",
+				label: "Main Session",
+				status: "active",
+				sessionFile: file,
+				order: 0,
+				lastUpdate: 1,
+			});
+			const overlay = new SessionObserverOverlayComponent(mainRegistry, () => {}, [], {
+				startOnRoster: true,
+				render: { cwd: "/repo", getLeafId: () => manager.getLeafId() },
+			});
+			try {
+				const view = () => Bun.stripANSI(overlay.renderHubDetail(120, 60, { previewKey: "main" }).join("\n"));
+				manager.branch("earlier");
+				expect(manager.getLeafId()).toBe("earlier");
+				const before = view();
+				expect(before).toContain("root shared message");
+				expect(before).toContain("selected earlier marker");
+				expect(before).not.toContain("abandoned tail marker");
+				manager.branch("tail");
+				expect(manager.getLeafId()).toBe("tail");
+				overlay.refreshFromRegistry();
+				const after = view();
+				expect(after).toContain("abandoned tail marker");
+			} finally {
+				overlay.dispose();
+			}
+		} finally {
+			await manager.close();
+		}
+	} finally {
+		await fsAsync.rm(dir, { recursive: true, force: true });
+	}
+});
+
+describe("SessionObserverOverlayComponent hosted close settlement", () => {
+	for (const scenario of [
+		{ name: "unfinished turn", resultStatus: "in_flight" as const, expected: "Subagent failed" },
+		{ name: "terminal turn", resultStatus: "terminal_ok" as const, expected: "Result submitted." },
+	]) {
+		test(`settles a pending yield when the hosted session closes (${scenario.name})`, async () => {
+			const registry = new SessionObserverRegistry();
+			registry.setMainSession();
+			const turn = { clientRef: "turn", commandId: "command", turnId: "turn" };
+			let hostState: "open" | "closed" = "open";
+			const service = {
+				assertFocus() {},
+				subscribeFocus() {
+					return () => {};
+				},
+				async read() {
+					return {
+						entries: [
+							{
+								id: "entry-yield",
+								text: JSON.stringify({
+									role: "assistant",
+									body: "",
+									content: [
+										{
+											type: "toolCall",
+											id: "yield-pending",
+											name: "yield",
+											arguments: { result: { data: { key: "RAW_PENDING" } } },
+										},
+									],
+									api: "openai-completions",
+									provider: "openai",
+									model: "test-model",
+									stopReason: "toolUse",
+									timestamp: 1,
+								}),
+							},
+						],
+						truncated: false,
+						retentionGap: false,
+					};
+				},
+				async result() {
+					return { status: scenario.resultStatus };
+				},
+				async steer() {
+					return "queued";
+				},
+				async prompt() {
+					return turn;
+				},
+			};
+			const overlay = new SessionObserverOverlayComponent(registry, () => {}, [], {
+				hosted: () => [{ sessionId: "child", label: "Child", cwd: "/repo", hostState, handle: "handle", turn }],
+				service: service as never,
+				requestRender: () => {},
+			});
+			for (let i = 0; i < 3; i++) await Bun.sleep(0);
+			const view = () => Bun.stripANSI(overlay.render(100).join("\n"));
+			try {
+				if (scenario.resultStatus === "in_flight") expect(view()).not.toContain(scenario.expected);
+				else expect(view()).toContain(scenario.expected);
+				hostState = "closed";
+				overlay.refreshFromRegistry();
+				const closed = view();
+				expect(closed).toContain(scenario.expected);
+				expect(closed).not.toContain("RAW_PENDING");
+			} finally {
+				overlay.dispose();
+			}
+		});
 	}
 });

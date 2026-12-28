@@ -79,6 +79,10 @@ function sanitizeAudioFileLabel(filePath: string): string {
 	return sanitizeAudioLabel(basename);
 }
 
+function sanitizeFileMentionPath(filePath: string): string {
+	return sanitizeDisplayLine(filePath).replace(/\t/g, " ");
+}
+
 function formatAudioFormatLabel(audio: AudioAttachment): string | undefined {
 	const mimeType = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+)[;,]/.exec(audio.audio_url ?? "")?.[1];
 	const raw = mimeType ?? audio.format?.type ?? audio.codec;
@@ -412,7 +416,7 @@ function createMessageComponents(
 							? "(unknown lines)"
 							: `(${file.lineCount} lines)`;
 				}
-				const displayPath = isAudio ? sanitizeAudioFileLabel(file.path) : file.path;
+				const displayPath = isAudio ? sanitizeAudioFileLabel(file.path) : sanitizeFileMentionPath(file.path);
 				const text = `${theme.fg("dim", `${theme.tree.last} `)}${theme.fg("muted", "Read")} ${theme.fg(
 					"accent",
 					displayPath,

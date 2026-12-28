@@ -360,3 +360,18 @@ test("failed subsession cards show local admission reasons without backend outpu
 		}
 	}
 });
+
+test("wide roster preview composer advertises focus instead of an ignored composer action", async () => {
+	const { bus, keys, view, hub } = fixture();
+	try {
+		bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "review", agent: "executor", status: "started", index: 0 });
+		keys("j");
+		await Bun.sleep(0);
+		const text = view(120);
+		expect(text).toContain("Read-only · Enter to focus");
+		expect(text).not.toContain("i: steer");
+		expect(text).not.toContain("i: prompt");
+	} finally {
+		hub.dispose();
+	}
+});
