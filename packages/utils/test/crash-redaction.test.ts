@@ -685,6 +685,27 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(performance.now() - startedAt).toBeLessThan(1_000);
 	});
 
+	it("masks elision containers when a closing quote is followed by a suffix", () => {
+		const input = "password:\n [\n 'tis\n ]\nlabel: secretValue'suffix\nError: diagnostic";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("secretValue");
+			expect(output).not.toContain("suffix");
+		}
+	});
+
+	it("redacts folded apostrophes before a nested container without quadratic opener scans", () => {
+		const input = `password:\n [\n${" O'Brien,\n".repeat(8_000)} [users'],\n]\n]\nError: diagnostic`;
+		const startedAt = performance.now();
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("O'Brien");
+			expect(output).not.toContain("users'");
+			expect(output).toContain("Error: diagnostic");
+		}
+		expect(performance.now() - startedAt).toBeLessThan(1_000);
+	});
+
 	it("keeps multiline definite quoted values opaque in truncated containers", () => {
 		const input = "password:\n [\n 'first\n ]\nlabel: secretValue'\nError: diagnostic";
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {

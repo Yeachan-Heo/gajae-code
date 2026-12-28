@@ -2930,6 +2930,8 @@ interface ContainerScanCache {
 	lineLastClosing: Map<string, number>;
 	/** Unescaped apostrophes that can close an elision pairing in the untruncated text. */
 	closingSingleQuotes?: number[];
+	/** Unescaped container bracket positions in the scanned text. */
+	containerBrackets?: { openers: number[]; closers: Map<string, number[]> };
 }
 
 function createContainerScanCache(): ContainerScanCache {
@@ -3221,7 +3223,8 @@ function findCredentialContainerEnd(
 						apostropheOpensAggressiveFoldedValue(index, closeChar) &&
 						!(
 							precededByWord &&
-							(closing.length > 1 || hasNestedContainerOpenerBeforeClose(text, index, closeChar, limit))
+							(closing.length > 1 ||
+								hasNestedContainerOpenerBeforeClose(text, index, closeChar, limit, scanCache))
 						);
 					if (!aggressive) {
 						if (precededByWord) {
@@ -3338,6 +3341,11 @@ function isFoldedContraction(
 		// A later closer could be the real end of an unterminated value.
 		if (closer && apostrophe + closer[0].length === lastCloser) return true;
 	}
+	return isContractionApostrophe(before, after);
+}
+
+/** Whether the text around an apostrophe matches a known contraction or fixed apostrophe word. */
+function isContractionApostrophe(before: string, after: string): boolean {
 	if (/\bo$/i.test(before) && /^clock\b/i.test(after)) return true;
 	if (/\bma$/i.test(before) && /^am\b/i.test(after)) return true;
 	if (/\by$/i.test(before) && /^all\b/i.test(after)) return true;
@@ -3345,6 +3353,18 @@ function isFoldedContraction(
 	if (/\bi$/i.test(before) && /^(?:m|d|ve|ll)\b/i.test(after)) return true;
 	if (/\bwe$/i.test(before) && /^(?:re|d|ve|ll)\b/i.test(after)) return true;
 	return /\b(?:it|he)$/i.test(before) && /^(?:s|d|ll)\b/i.test(after);
+}
+
+/**
+ * Whether an apostrophe continues a word instead of terminating a quote. Only recognized contractions
+ * and elision words are data; other letter-followed apostrophes can close a quoted value before a
+ * concatenated suffix, matching how the container scanner closes an open quote.
+ */
+function apostropheContinuesWordData(text: string, index: number, limit: number): boolean {
+	const after = text.slice(index + 1, Math.min(limit, index + 7));
+	if (/^(?:tis|twas|cause|cos|em|til)\b/i.test(after)) return true;
+	if (/^\d{2}s\b/i.test(text.slice(index + 1, Math.min(limit, index + 4)))) return true;
+	return isContractionApostrophe(text.slice(Math.max(0, index - 3), index), after);
 }
 
 interface EscapedQuoteStep {
@@ -3494,24 +3514,62 @@ function ambiguousApostropheOpensQuote(
 	return false;
 }
 
-/** Whether an unclosed nested container opens before the candidate closing bracket. */
-function hasNestedContainerOpenerBeforeClose(text: string, index: number, closing: string, limit: number): boolean {
-	for (let cursor = index + 1; cursor < limit; cursor++) {
-		const character = text[cursor];
-		if (character === "\\") {
-			cursor++;
-			continue;
-		}
-		if (character === "[" || character === "{") return true;
-		if (character === closing) return false;
+function firstPositionAfter(positions: readonly number[], index: number): number {
+	let low = 0;
+	let high = positions.length;
+	while (low < high) {
+		const middle = (low + high) >> 1;
+		if (positions[middle] > index) high = middle;
+		else low = middle + 1;
 	}
-	return false;
+	return low < positions.length ? positions[low] : -1;
+}
+
+/** Unescaped container bracket positions, cached once per container pass. */
+function containerBracketPositions(
+	text: string,
+	cache: ContainerScanCache,
+): { openers: number[]; closers: Map<string, number[]> } {
+	let positions = cache.containerBrackets;
+	if (positions === undefined) {
+		const openers: number[] = [];
+		const closers = new Map<string, number[]>([
+			["]", []],
+			["}", []],
+		]);
+		for (let cursor = 0; cursor < text.length; cursor++) {
+			const character = text[cursor];
+			if (character === "\\") {
+				cursor++;
+				continue;
+			}
+			if (character === "[" || character === "{") openers.push(cursor);
+			else if (character === "]" || character === "}") closers.get(character)?.push(cursor);
+		}
+		positions = { openers, closers };
+		cache.containerBrackets = positions;
+	}
+	return positions;
+}
+
+/** Whether an unclosed nested container opens before the candidate closing bracket. */
+function hasNestedContainerOpenerBeforeClose(
+	text: string,
+	index: number,
+	closing: string,
+	limit: number,
+	cache: ContainerScanCache,
+): boolean {
+	const { openers, closers } = containerBracketPositions(text, cache);
+	const opener = firstPositionAfter(openers, index);
+	if (opener < 0 || opener >= limit) return false;
+	const closer = firstPositionAfter(closers.get(closing) ?? [], index);
+	return closer < 0 || closer >= limit || opener < closer;
 }
 
 /**
- * Unescaped apostrophes in `text` that a contraction inside a following word does not continue.
- * Built once per container pass so repeated elision lookaheads stay logarithmic instead of
- * rescanning the remaining suffix per candidate apostrophe.
+ * Unescaped apostrophes in `text` that terminate a quoted value rather than continuing a contraction
+ * or elision word. Built once per container pass so repeated elision lookaheads stay logarithmic.
  */
 function eligibleClosingSingleQuotes(text: string, cache: ContainerScanCache): number[] {
 	let positions = cache.closingSingleQuotes;
@@ -3523,9 +3581,7 @@ function eligibleClosingSingleQuotes(text: string, cache: ContainerScanCache): n
 				cursor++;
 				continue;
 			}
-			if (character === "'" && !/^[\p{L}\p{N}_]/u.test(text.slice(cursor + 1, cursor + 3))) {
-				positions.push(cursor);
-			}
+			if (character === "'" && !apostropheContinuesWordData(text, cursor, text.length)) positions.push(cursor);
 		}
 		cache.closingSingleQuotes = positions;
 	}
@@ -3534,9 +3590,9 @@ function eligibleClosingSingleQuotes(text: string, cache: ContainerScanCache): n
 
 /**
  * Whether an elision apostrophe introducing a quoted value has a matching closing quote.
- * A contraction apostrophe inside a following word is data, not that closing quote. A matched
- * quote never fails open: when no closing bracket follows it, the container is truncated or
- * multiline and stays masked through the quote and scan limit.
+ * A contraction or elision apostrophe inside a following word is data, not that closing quote.
+ * A matched quote never fails open: when no closing bracket follows it, the container is truncated
+ * or multiline and stays masked through the quote and scan limit.
  */
 function pairedSingleQuoteBeforeContainerClose(
 	text: string,
@@ -3545,22 +3601,16 @@ function pairedSingleQuoteBeforeContainerClose(
 	cache: ContainerScanCache,
 ): boolean {
 	const closingQuotes = eligibleClosingSingleQuotes(text, cache);
-	let low = 0;
-	let high = closingQuotes.length;
-	while (low < high) {
-		const middle = (low + high) >> 1;
-		if (closingQuotes[middle] > index) high = middle;
-		else low = middle + 1;
-	}
-	if (low < closingQuotes.length && closingQuotes[low] < limit) return true;
-	// The cached list filters against the untruncated suffix. At the scan limit the final two
-	// positions see only the truncated suffix, so recheck them with the bounded slice.
-	for (let cursor = Math.max(index + 1, limit - 2); cursor < limit; cursor++) {
+	const closingQuote = firstPositionAfter(closingQuotes, index);
+	if (closingQuote >= 0 && closingQuote < limit) return true;
+	// The cached list filters against the untruncated suffix. Near the scan limit the following
+	// word is truncated, so recheck those positions against the bounded suffix.
+	for (let cursor = Math.max(index + 1, limit - 6); cursor < limit; cursor++) {
 		if (text[cursor] !== "'") continue;
 		let backslashes = 0;
 		for (let previous = cursor - 1; previous >= 0 && text[previous] === "\\"; previous--) backslashes++;
 		if (backslashes % 2 === 1) continue;
-		if (!/^[\p{L}\p{N}_]/u.test(text.slice(cursor + 1, Math.min(limit, cursor + 3)))) return true;
+		if (!apostropheContinuesWordData(text, cursor, limit)) return true;
 	}
 	return false;
 }
