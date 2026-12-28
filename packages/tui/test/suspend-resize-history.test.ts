@@ -385,6 +385,27 @@ describe("suspend and pane resize history handoff", () => {
 		}
 	});
 
+	it("repaints the full boundary row when height growth pulls a partial committed row into view", async () => {
+		const textRows = makeRows(80);
+		textRows[49] = "AB";
+		const { term, tui, joined } = createAnchoredTui(80, 24, { textRows });
+		try {
+			await startAnchored(term, tui);
+			tui.suspend();
+			await term.flush();
+			term.resize(80, 28);
+			textRows[49] = "ABX";
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			tui.start();
+			await settleRender(term);
+			expect(joined()).toBe(["prior-shell", ...textRows, ...FOOTER].join(""));
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+			expect(visible(term).some(line => line.trimEnd() === "ABX")).toBe(true);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("keeps a grown top-parked handoff tail bottom-aligned after a live resize", async () => {
 		const { term, tui, expected, joined } = createAnchoredTui(80, 24);
 		try {

@@ -5982,7 +5982,7 @@ export class TUI extends Container {
 	#findAnchoredHandoffResumeStart(
 		prefixLines: string[],
 		newLines: string[],
-	): { start: number; suffix?: string; prefix?: string } | null {
+	): { start: number; suffix?: string; prefix?: string; matchedPrefix?: boolean } | null {
 		const target = prefixLines.map(line => this.#anchoredHandoffRowText(line)).join("");
 		if (target.length === 0) return { start: 0 };
 		let consumed = 0;
@@ -6006,6 +6006,7 @@ export class TUI extends Container {
 				start: index,
 				suffix: this.#anchoredHandoffStyledSuffix(line, plain, end),
 				prefix: reflowBoundaryText(plain.slice(0, end)),
+				matchedPrefix: true,
 			};
 		}
 		return null;
@@ -6216,8 +6217,13 @@ export class TUI extends Container {
 			// The tail fits in the viewport. Rows above it are either already
 			// pulled into the viewport by a host height growth or remain in native
 			// history, so restore only the tail without scrolling blank rows into
-			// history.
-			buffer = this.#appendAnchoredTailRows(buffer, tail, height - tail.length);
+			// history. If the committed boundary is a visible partial row, repaint
+			// that complete row rather than its uncommitted suffix alone.
+			const fittedTail =
+				mapping.matchedPrefix && mapping.suffix !== undefined && mapping.start >= viewportTop
+					? newLines.slice(mapping.start)
+					: tail;
+			buffer = this.#appendAnchoredTailRows(buffer, fittedTail, height - fittedTail.length);
 		}
 		const lastRow = Math.max(0, newLines.length - 1);
 		const cursorFromRow = viewportTop + height - 1;
