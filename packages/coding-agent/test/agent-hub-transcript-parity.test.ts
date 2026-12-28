@@ -6,6 +6,7 @@ import type { AgentMessage } from "@gajae-code/agent-core";
 import { Container, visibleWidth } from "@gajae-code/tui";
 import { Settings } from "../src/config/settings";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
+import { buildTranscriptComponents, type TranscriptRenderHost } from "../src/modes/components/transcript-components";
 import { IrcObservationLedger } from "../src/modes/irc-observation-ledger";
 import type { ObservableSession, SessionObserverRegistry } from "../src/modes/session-observer-registry";
 import { initTheme } from "../src/modes/theme/theme";
@@ -226,6 +227,89 @@ describe("Agent Hub main-transcript parity", () => {
 				expect(hub.some(line => line.includes("LongSentence") && line.includes("…"))).toBe(false);
 				expect(hub.every(line => visibleWidth(line) <= width)).toBe(true);
 			}
+			overlay.dispose();
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("preserves every grouped read result in the copy payload", () => {
+		const messages = [
+			assistant("assistant-reads", [
+				{ type: "toolCall", id: "read-a", name: "read", arguments: { path: "a.ts" } },
+				{ type: "toolCall", id: "read-b", name: "read", arguments: { path: "b.ts" } },
+			]),
+			toolResult("res-read-a", "read-a", "read", "alpha result"),
+			toolResult("res-read-b", "read-b", "read", "beta result"),
+		] as unknown as AgentMessage[];
+		const host: TranscriptRenderHost = {
+			ui: { requestRender: () => {}, requestLayoutRender: () => {} },
+			cwd: "/repo",
+			hideThinkingBlock: false,
+			toolOutputExpanded: false,
+			showImages: false,
+			readToolResultPreview: false,
+			getToolByName: () => undefined,
+		};
+		const built = buildTranscriptComponents(messages, host);
+		const readBlock = built.blocks.find(block => block.kind === "tool" && block.copyText.includes("result"));
+		expect(readBlock?.copyText).toContain("alpha result");
+		expect(readBlock?.copyText).toContain("beta result");
+		expect(readBlock?.rawText).toContain("alpha result");
+		expect(readBlock?.rawText).toContain("beta result");
+	});
+
+	test("settles a pending yield call when the selected task becomes terminal without transcript changes", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-yield-transition-"));
+		try {
+			const file = path.join(dir, "session.jsonl");
+			writeSession(file, "yield-transition", [
+				assistant("yield-pending", [
+					{
+						type: "toolCall",
+						id: "yield-pending",
+						name: "yield",
+						arguments: { data: { key: "pending" }, status: "success" },
+					},
+				]),
+			]);
+			const session: ObservableSession = {
+				id: "yield-transition",
+				kind: "subagent",
+				label: "Yield Transition",
+				status: "active",
+				sessionFile: file,
+				order: 1,
+				lastUpdate: 1,
+			};
+			const registry = {
+				getSessions: () => [session],
+				onChange: () => () => {},
+				setMainSession: () => {},
+				getActiveSubagentCount: () => 1,
+			} as unknown as SessionObserverRegistry;
+			const overlay = new SessionObserverOverlayComponent(registry, () => {}, [], { render: { cwd: "/repo" } });
+			overlay.focusSession(session.id);
+			const before = Bun.stripANSI(overlay.renderEmbedded(100, 100).lines.join("\n"));
+			expect(before).toContain("yield");
+			expect(before).not.toContain("Result submitted.");
+			session.status = "completed";
+			session.progress = {
+				id: "yield-transition",
+				index: 0,
+				agent: "executor",
+				status: "completed",
+				recentTools: [],
+				recentOutput: [],
+				toolCount: 1,
+				tokens: 1,
+				cost: 0,
+				durationMs: 10,
+				extractedToolData: { yield: [{ status: "success", data: { key: "ok" } }] },
+			} as never;
+			overlay.refreshFromRegistry();
+			const after = Bun.stripANSI(overlay.renderEmbedded(100, 100).lines.join("\n"));
+			expect(after).toContain("Result submitted.");
 			overlay.dispose();
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });

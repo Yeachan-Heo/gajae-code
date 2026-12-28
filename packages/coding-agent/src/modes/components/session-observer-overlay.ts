@@ -205,6 +205,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#richLiveMessage?: AssistantMessage;
 	#richLiveMessageSig = "";
 	#richLiveSig = "";
+	#richSettlementSig = "";
 	#richEntries: TranscriptViewerEntry[] = [];
 	#richComponents: Component[] = [];
 	#expandedBlocks = new Set<string>();
@@ -1067,6 +1068,23 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				.key,
 		);
 	}
+	#entrySettlementSignature(): string {
+		const detail = this.#detail;
+		if (detail) return `detail:${isTerminalHubState(detail.turnState)}:${detail.turnState}`;
+		const session = this.#sessionForSource();
+		if (!session) return "";
+		const yieldItems = session.progress?.extractedToolData?.yield as
+			| Array<{ data?: unknown; status?: string; error?: string }>
+			| undefined;
+		const last = Array.isArray(yieldItems) ? yieldItems.at(-1) : undefined;
+		let lastSignature = "";
+		try {
+			lastSignature = JSON.stringify(last ?? null);
+		} catch {
+			lastSignature = "?";
+		}
+		return `${isTerminalHubState(taskHubState(session.status))}:${session.status}:${lastSignature}`;
+	}
 	#invalidateEntryRender(entryId: string | undefined): void {
 		if (this.#disposed) return;
 		const ids = entryId
@@ -1088,6 +1106,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#richLiveMessage = undefined;
 		this.#richLiveMessageSig = "";
 		this.#richLiveSig = "";
+		this.#richSettlementSig = "";
 	}
 	#liveMessageSignature(message: AssistantMessage | undefined): string {
 		if (!message) return "";
@@ -1278,11 +1297,16 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		const liveTools = session?.liveTools;
 		const liveMessageSig = this.#liveMessageSignature(liveMessage);
 		const liveSig = this.#liveToolsSignature(liveTools);
+		const settlementSig = this.#entrySettlementSignature();
+		if (this.#richSettlementSig !== settlementSig) {
+			this.invalidateLayoutEntries(this.#richEntries.map(entry => entry.id));
+		}
 		if (
 			this.#richSource === sourceEntries &&
 			this.#richLiveMessage === liveMessage &&
 			this.#richLiveMessageSig === liveMessageSig &&
-			this.#richLiveSig === liveSig
+			this.#richLiveSig === liveSig &&
+			this.#richSettlementSig === settlementSig
 		) {
 			return this.#richEntries;
 		}
@@ -1333,6 +1357,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#richLiveMessage = liveMessage;
 		this.#richLiveMessageSig = liveMessageSig;
 		this.#richLiveSig = liveSig;
+		this.#richSettlementSig = settlementSig;
 		this.#richComponents = result.components;
 		this.#richEntries = result.blocks.map((block, index) => this.#richEntryFromBlock(block, index));
 		return this.#richEntries;

@@ -728,7 +728,6 @@ export function buildTranscriptComponents(
 							entryId,
 							primaryEntryId: entryId ? `${entryId}:read` : `tool:${message.toolCallId}`,
 							kind: "tool",
-							copyText: rawTextForMessage(message),
 							message,
 						});
 					}
@@ -741,8 +740,8 @@ export function buildTranscriptComponents(
 				component.updateResult(message, false, message.toolCallId);
 				if (readGroupBlock) {
 					const copy = rawTextForMessage(message);
-					readGroupBlock.copyText = copy;
-					readGroupBlock.rawText = copy;
+					readGroupBlock.copyText = readGroupBlock.copyText ? `${readGroupBlock.copyText}\n${copy}` : copy;
+					readGroupBlock.rawText = readGroupBlock.copyText;
 				}
 				pendingTools.delete(message.toolCallId);
 				readToolCallArgs.delete(message.toolCallId);
