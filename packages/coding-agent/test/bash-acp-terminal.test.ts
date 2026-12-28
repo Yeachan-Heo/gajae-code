@@ -288,7 +288,8 @@ describe("BashTool ACP terminal routing", () => {
 
 	for (const saved of [true, false]) {
 		it(`keeps the initial ACP cut after redaction alone shrinks the excerpt (saved=${saved})`, async () => {
-			const secret = "private-".repeat(8);
+			// A unique final unit prevents overlapping matches across adjacent values.
+			const secret = `${"private-".repeat(7)}end-mark`;
 			const output = "x".repeat(2048) + secret.repeat(32);
 			const manager = SessionManager.inMemory();
 			const save = spyOn(manager, "saveArtifact").mockResolvedValue(saved ? "23" : undefined);
