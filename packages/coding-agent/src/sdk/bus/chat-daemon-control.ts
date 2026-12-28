@@ -160,18 +160,23 @@ export type ChatDaemonAction = "stop" | "reload";
  * Discord generation 99 / Slack generation 106 were independently assigned by the
  * opt-out lifecycle and provider human-reply lineages; generation 100 / Slack 107 is
  * the first merged fence carrying both contracts.
- * Discord generation 101 / Slack generation 108 re-fence the notification opt-out
+ * Discord generation 101 treats typed connection-failure codes as definite
+ * pre-send SDK failures so an unreachable owner endpoint is not misclassified as
+ * ambiguous delivery, while Slack generation 108 re-fences the notification opt-out
  * lifecycle declarations after the merged branch converged on generation 100 / 107.
  * Discord generation 102 / Slack generation 108 keep SessionRouter notification
- * timeout budgets monotonic across provider-wait pauses and re-attachment, and
- * carry typed connection-failure codes as definite pre-send SDK failures so an
- * unreachable owner endpoint is not misclassified as ambiguous delivery.
+ * timeout budgets monotonic across provider-wait pauses and re-attachment.
  * Discord generation 103 / Slack generation 109 re-fence the merged notification
  * opt-out lifecycle and slow-frame/idle re-attach contracts.
+ * Discord generation 104 / Slack generation 110 were assigned independently on dev
+ * while the opt-out lifecycle lineage carried generation 103 / Slack 109.
+ * Discord generation 105 / Slack generation 111 re-fence the notification opt-out
+ * lifecycle and slow-frame/idle re-attach contracts after merging dev generations
+ * 104 / 110.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 103,
-	slack: 109,
+	discord: 105,
+	slack: 111,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {

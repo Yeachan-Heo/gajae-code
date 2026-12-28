@@ -348,9 +348,13 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * frames while letting an idle host re-attach without displacing a live
  * attachment, alongside the hosted subsession and opt-out lifecycle fences.
  * Generation 254 is the first merged fence carrying both the opt-out lifecycle
- * and slow-frame/idle re-attach contracts.
+ * and slow-frame/idle re-attach contracts, and binds native file publication to
+ * the terminal generation.
+ * Generation 255 verifies the staged transcript generation before native moves.
+ * Generation 256 re-fences the notification opt-out lifecycle and slow-frame/idle
+ * re-attach contracts over the merged dev generation 255.
  */
-export const DAEMON_GENERATION = 254;
+export const DAEMON_GENERATION = 256;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

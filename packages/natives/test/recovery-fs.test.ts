@@ -331,6 +331,42 @@ describe.skipIf(process.platform !== "linux")("native recovery filesystem author
 		expect(authority.close()).toMatchObject({ ok: true });
 	});
 
+	it("pins an admitted async move across root replacement and close, without admitting later calls", async () => {
+		const parent = await temporaryDirectory();
+		const root = path.join(parent, "root");
+		const retained = path.join(parent, "retained");
+		await fs.mkdir(root, { mode: 0o700 });
+		const authority = openRecoveryFsRoot(root);
+		const { identity } = authority.createManaged("source", Buffer.from("trusted"));
+		if (!identity) throw new Error("Expected managed identity");
+		await fs.rename(root, retained);
+		await fs.mkdir(root, { mode: 0o700 });
+		await fs.writeFile(path.join(root, "source"), "replacement");
+		const move = () =>
+			authority.renameManagedFileNoReplaceAsync(
+				"source",
+				"destination",
+				identity.dev,
+				identity.ino,
+				identity.size,
+				identity.mtimeNs,
+				identity.ctimeNs,
+				createHash("sha256").update("trusted").digest("hex"),
+			);
+		let settled = false;
+		const pending = move().finally(() => {
+			settled = true;
+		});
+		expect(authority.close().ok).toBe(true);
+		await Promise.resolve();
+		expect(settled).toBe(false);
+		expect(await pending).toMatchObject({ ok: true, identity: { ino: identity.ino, nlink: "1" } });
+		expect(await move()).toMatchObject({ ok: false, code: "closed", mutationState: "not_committed" });
+		expect(await fs.readFile(path.join(retained, "destination"), "utf8")).toBe("trusted");
+		expect(await fs.readdir(root)).toEqual(["source"]);
+		expect(await fs.readFile(path.join(root, "source"), "utf8")).toBe("replacement");
+	});
+
 	it("refuses managed rename when the supplied source identity is stale", async () => {
 		const root = await temporaryDirectory();
 		const authority = openRecoveryFsRoot(root);

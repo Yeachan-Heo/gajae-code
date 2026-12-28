@@ -781,7 +781,7 @@ test("preserves a no-provenance endpoint claim before a held create can stage it
 	await creating;
 	expect(reg.endpointAuthority(binding)).toEqual({ state: "unique", sessionId: "B" });
 });
-test("publishes exact durable authority generation 254 at serving epoch 88", () => {
+test("publishes exact durable authority generation 256 at serving epoch 88", () => {
 	// Generation 58: parser-valid durable-fence promotion and rollback.
 	// Generation 152: a thrown steady heartbeat renewal in the run loop is
 	// contained instead of terminating the daemon (#4200).
@@ -854,8 +854,10 @@ test("publishes exact durable authority generation 254 at serving epoch 88", () 
 	// Generation 251 retires daemons across both the opt-out lifecycle lineage and the #8819 native process/resident-cache hot-path port.
 	// Generation 252 merges the provider human-reply and credential-attestation contract into that opt-out lifecycle lineage.
 	// Generation 253 carries the hosted subsession/opt-out lifecycle fences and keeps notification attachments live across slow frames and idle re-attach.
-	// Generation 254 is the first merged fence carrying both the opt-out lifecycle and slow-frame/idle re-attach contracts.
-	expect(DAEMON_GENERATION).toBe(254);
+	// Generation 254 is the first merged fence carrying both the opt-out lifecycle and slow-frame/idle re-attach contracts, and adds terminal publication identity to native authority.
+	// Generation 255 verifies the staged transcript generation before native moves.
+	// Generation 256 re-fences the notification opt-out lifecycle over the merged dev generation 255.
+	expect(DAEMON_GENERATION).toBe(256);
 	expect(SERVING_EPOCH).toBe(88);
 });
 test("archives pending topics into retained inactive records", async () => {

@@ -76,15 +76,23 @@ describe.skipIf(process.platform === "win32")("link-fallback no-replace publicat
 				const isStaging = (file: unknown) => typeof file === "string" && file.endsWith(".staging");
 				const isRootDirectory = (file: unknown, flags: unknown) =>
 					file === root && typeof flags === "number" && (flags & fs.constants.O_DIRECTORY) !== 0;
-				const unlinkSync = fs.unlinkSync;
-				vi.spyOn(fs, "unlinkSync").mockImplementation(file => {
-					if (isStaging(file)) events.push("unlink-staging");
-					return unlinkSync(file);
+				const retired = (file: string) => {
+					expect(isStaging(file)).toBe(true);
+					expect(fs.existsSync(file)).toBe(false);
+					expect(fs.lstatSync(destination).nlink).toBe(1);
+					events.push("unlink-staging");
+				};
+				const publish = native.publishLinkedFileNoReplace;
+				vi.spyOn(native, "publishLinkedFileNoReplace").mockImplementation((...args) => {
+					const result = publish(...args);
+					retired(args[0]);
+					return result;
 				});
-				const unlink = fsp.unlink;
-				vi.spyOn(fsp, "unlink").mockImplementation(async file => {
-					if (isStaging(file)) events.push("unlink-staging");
-					return await unlink(file);
+				const publishAsync = native.publishLinkedFileNoReplaceAsync;
+				vi.spyOn(native, "publishLinkedFileNoReplaceAsync").mockImplementation(async (...args) => {
+					const result = await publishAsync(...args);
+					retired(args[0]);
+					return result;
 				});
 				const openSync = fs.openSync;
 				vi.spyOn(fs, "openSync").mockImplementation(((file: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode) => {
