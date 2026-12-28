@@ -1448,12 +1448,13 @@ describe("host paging and initial paint regressions", () => {
 		}
 	});
 
-	for (const [bottom, growSibling] of [
-		[false, false],
-		[true, false],
-		[true, true],
+	for (const [bottom, growSibling, priorRows] of [
+		[false, false, 0],
+		[true, false, 0],
+		[true, true, 0],
+		[true, true, 3],
 	] as const)
-		it(`keeps transient errors visible without overcommitting on resize (bottom=${bottom}, sibling=${growSibling})`, async () => {
+		it(`keeps transient errors visible without overcommitting on resize (bottom=${bottom}, sibling=${growSibling}, prior=${priorRows})`, async () => {
 			class Host extends VirtualTerminal {
 				readonly resizeAnchor = bottom ? ("bottom" as const) : undefined;
 			}
@@ -1472,6 +1473,9 @@ describe("host paging and initial paint regressions", () => {
 			const footer = new Text("status\neditor", 0, 0);
 			tui.addChild(body);
 			tui.addChild(status);
+			const sibling = new Container();
+			if (priorRows) sibling.addChild(new Text("a\nb\nc", 0, 0));
+			tui.addChild(sibling);
 			tui.addChild(footer);
 			tui.setBottomPinnedComponent(footer);
 			tui.setViewportAnchorComponent(body);
@@ -1484,16 +1488,18 @@ describe("host paging and initial paint regressions", () => {
 			try {
 				tui.start();
 				await term.waitForRender();
-				expect(archived()).toEqual(initial.slice(0, 8));
+				expect(archived()).toEqual(initial.slice(0, 8 + priorRows));
 
 				prefix.setText(next.join("\n"));
-				const sibling = new Text("extra-1\nextra-2", 0, 0);
-				if (growSibling) tui.children.splice(tui.children.indexOf(footer), 0, sibling);
+				if (growSibling) {
+					sibling.clear();
+					sibling.addChild(new Text(priorRows ? "\na\nb\nc\nd" : "extra-1\nextra-2", 0, 0));
+				}
 				status.fail = true;
 				tui.setViewportOutputSource({ identity: "chat", revision: 2n });
 				tui.requestRender();
 				await term.waitForRender();
-				expect(archived()).toEqual(initial.slice(0, 8));
+				expect(archived()).toEqual(initial.slice(0, 8 + priorRows));
 				expect(visible(term).join("")).toContain("render error");
 
 				if (bottom) {

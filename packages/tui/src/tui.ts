@@ -7538,17 +7538,13 @@ export class TUI extends Container {
 						bound++;
 					const overflow = newLines.length - height - baseline;
 					if (overflow > 0 && bound > baseline) {
-						// Keep any visible diagnostics in the deferred interval. Drop
-						// ordinary siblings first, never rows from the pinned suffix.
+						// Keep transient diagnostics next to the pinned suffix, away from
+						// the top edge a bottom-retaining host archives on shrink.
 						const tail = newLines.slice(bound, newLines.length - suffixRowCount);
 						const capacity = tail.length - overflow;
-						let deferred = 0;
-						const retained = tail.filter(line => {
-							if (deferred >= overflow || line.startsWith(renderErrorPrefix)) return true;
-							deferred++;
-							return false;
-						});
-						newLines.splice(bound, tail.length, ...retained.slice(-capacity));
+						const errors = tail.filter(line => line.startsWith(renderErrorPrefix)).slice(-capacity);
+						const visible = tail.slice(overflow).filter(line => !line.startsWith(renderErrorPrefix));
+						newLines.splice(bound, tail.length, ...visible.slice(0, capacity - errors.length), ...errors);
 						sourceTranscriptLineCount -= overflow;
 						anchorFrame = null;
 						this.#viewportAnchorFrame = null;
