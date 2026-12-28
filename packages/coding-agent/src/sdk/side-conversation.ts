@@ -13,6 +13,11 @@ import {
 	truncateUtf8,
 	utf8ByteLength,
 } from "../session/btw-contract";
+import {
+	isLocalModelRefusal,
+	MODEL_UNAVAILABLE_CODE,
+	MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+} from "../setup/model-onboarding-guidance";
 
 export {
 	isSideConversationOperation,
@@ -25,6 +30,11 @@ import { collectSdkStoredSecrets, maskStoredSecrets } from "./credential-secrets
 import type { SideConversationOperation } from "./protocol/client-control-contracts";
 export const SIDE_CONVERSATION_MAX_DELTA_CHUNKS = 256;
 export const SIDE_CONVERSATION_MAX_DELTA_CHARS = 32 * 1024;
+export type SideConversationTurnErrorCode = "model_unavailable";
+export interface SideConversationTurnError {
+	code: SideConversationTurnErrorCode;
+	message: string;
+}
 export interface SideConversationTurn {
 	id: string;
 	question: string;
@@ -32,6 +42,8 @@ export interface SideConversationTurn {
 	status: "running" | "completed" | "cancelled" | "failed" | "unknown_effect";
 	/** Only the actual native owner barrier can certify provider cleanup. */
 	cleanup: "pending" | "settled" | "unknown_effect";
+	/** Allowlisted local refusal guidance; arbitrary dependency errors stay private. */
+	error?: SideConversationTurnError;
 }
 export interface SideConversationDelta {
 	turnId: string;
@@ -93,6 +105,15 @@ export class SdkSideConversationError extends Error {
 
 function fail(code: SdkSideConversationErrorCode, message: string): never {
 	throw new SdkSideConversationError(code, message);
+}
+function sideTurnModelRefusal(error: unknown): SideConversationTurnError | undefined {
+	if (!isLocalModelRefusal(error)) return undefined;
+	try {
+		if ((error as { code?: unknown }).code !== MODEL_UNAVAILABLE_CODE) return undefined;
+	} catch {
+		return undefined;
+	}
+	return { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE };
 }
 function fields(input: Record<string, unknown>, required: readonly string[], optional: readonly string[] = []): void {
 	if (Object.keys(input).some(key => !required.includes(key) && !optional.includes(key)))
@@ -299,6 +320,7 @@ export class SideConversationControls {
 	}
 	async #run(conversation: Conversation, active: ActiveTurn): Promise<void> {
 		const turn = active.turn;
+		let modelRefusal: SideConversationTurnError | undefined;
 		try {
 			const result = await this.#session.runEphemeralTurn({
 				purpose: "btw",
@@ -348,6 +370,7 @@ export class SideConversationControls {
 					typeof error === "object" && error !== null && "code" in error && error.code === "unknown_effect";
 				turn.status = unknown ? "unknown_effect" : active.abort.signal.aborted ? "cancelled" : "failed";
 				if (unknown) turn.cleanup = "unknown_effect";
+				if (turn.status === "failed") modelRefusal = sideTurnModelRefusal(error);
 				conversation.dto.revision++;
 			}
 		} finally {
@@ -368,6 +391,7 @@ export class SideConversationControls {
 			turn.cleanup = cleanupFailed ? "unknown_effect" : "settled";
 			if (cleanupFailed) turn.status = "unknown_effect";
 			else if (turn.status === "unknown_effect") turn.status = active.abort.signal.aborted ? "cancelled" : "failed";
+			if (turn.status === "failed" && modelRefusal) turn.error = modelRefusal;
 			if (!cleanupFailed && sideTurnOwners.get(this.#session) === active) sideTurnOwners.delete(this.#session);
 			const current = this.#current(conversation, active);
 			if (conversation.active === active) conversation.active = undefined;

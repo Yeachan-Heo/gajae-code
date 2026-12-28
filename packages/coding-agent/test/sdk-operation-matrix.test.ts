@@ -205,7 +205,7 @@ describe("SDK operation matrix", () => {
 		expect(findOperation("control", "btw.ask")).toMatchObject({
 			id: "C60",
 			idempotency: "fast_lane",
-			errorCodes: ["invalid_input", "busy", "unavailable"],
+			errorCodes: ["invalid_input", "busy", "unavailable", "model_unavailable"],
 		});
 	});
 	it("enables broker-backed permission operations for machine daemon CLI clients", () => {
