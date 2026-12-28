@@ -10918,6 +10918,11 @@ export class AgentSession {
 		);
 	}
 
+	#hasPendingOwnedWorkSettlement(): boolean {
+		const sessionId = this.sessionManager.getSessionId();
+		return this.#goalStopPublications.has(sessionId) || this.#unsettledHumanStopOwnedWork.has(sessionId);
+	}
+
 	/**
 	 * Turn admission only rehydrates workflow gate tools when restart cleanup changed
 	 * state or when turn-path hydration still needs its cheap checks: a failed
@@ -13157,7 +13162,7 @@ export class AgentSession {
 								// Queued follow-up and delivery continuations bypass #promptWithMessage, so
 								// they must honor the same publication and owned-work settlement fence before
 								// admitting a turn beside surviving goal-owned work.
-								await this.#assertOwnedWorkSettledForNewTurn();
+								if (this.#hasPendingOwnedWorkSettlement()) await this.#assertOwnedWorkSettledForNewTurn();
 								if (!(await canContinue())) {
 									settleLease();
 									return;
@@ -24982,7 +24987,7 @@ export class AgentSession {
 			attribution: "user" as const,
 			timestamp: Date.now(),
 		};
-		await this.#assertOwnedWorkSettledForNewTurn();
+		if (this.#hasPendingOwnedWorkSettlement()) await this.#assertOwnedWorkSettledForNewTurn();
 		if (options?.reservationSignal?.aborted) throw promptPreflightCancelledError();
 		return this.#queueFollowUpMessage(message, text || (images && images.length > 0 ? "[Image]" : ""), {
 			...options,
@@ -25167,7 +25172,7 @@ export class AgentSession {
 					this.#applyPreparedAudioToUserMessage(message, preparedAudio);
 				}
 			}
-			await this.#assertOwnedWorkSettledForNewTurn();
+			if (this.#hasPendingOwnedWorkSettlement()) await this.#assertOwnedWorkSettledForNewTurn();
 			if (reservationSignal?.aborted) throw promptPreflightCancelledError();
 			this.#assertExternalSessionIngress({
 				allowTrackedSuccessor: options?.allowDuringSessionTransition,
