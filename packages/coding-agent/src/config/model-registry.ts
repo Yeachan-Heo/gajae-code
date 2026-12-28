@@ -4605,8 +4605,15 @@ export class ModelRegistry {
 			? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
 			: this.#getProviderBaseUrlForDiscovery(provider);
 		const key = await this.getApiKeyForProvider(provider, credentialSessionId, baseUrl).catch(() => undefined);
+		const configuredEvidence = configured ? this.#configuredDiscoveryEvidence.get(provider) : undefined;
+		if (
+			configuredEvidence &&
+			configuredEvidence.configurationGeneration !==
+				this.authStorage.getProviderConfigurationGeneration(provider, this.#authStorageConfigOwner)
+		)
+			return false;
 		const descriptor = configured ? undefined : this.#descriptorDiscoveryEvidence.get(provider);
-		const evidence = configured ? this.#configuredDiscoveryEvidence.get(provider) : descriptor?.fresh && descriptor;
+		const evidence = configuredEvidence ?? (descriptor?.fresh && descriptor);
 		return (
 			!!evidence &&
 			evidence.authGeneration === this.#getProviderEvidenceGeneration(provider, key) &&

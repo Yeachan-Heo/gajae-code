@@ -11065,6 +11065,9 @@ describe("ModelRegistry", () => {
 				{ provider: "discovery-provider", connectionKind: "credential" },
 			]);
 
+			const row = registry.getCurrentModelRow("discovery-provider", "discovered-model", undefined);
+			if (!row) throw new Error("Expected a discovered model before reconfiguration");
+			expect(await registry.hasCurrentModelEvidence(row, undefined)).toBe(true);
 			const originalConfigurationGeneration = authStorage.getProviderConfigurationGeneration.bind(authStorage);
 			const configurationGenerationSpy = vi
 				.spyOn(authStorage, "getProviderConfigurationGeneration")
@@ -11074,6 +11077,7 @@ describe("ModelRegistry", () => {
 				);
 			try {
 				expect(activeRowsFor(registry, ["discovery-provider"])).toEqual([]);
+				expect(await registry.hasCurrentModelEvidence(row, undefined)).toBe(false);
 			} finally {
 				configurationGenerationSpy.mockRestore();
 			}
