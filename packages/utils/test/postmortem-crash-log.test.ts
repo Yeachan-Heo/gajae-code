@@ -2361,4 +2361,16 @@ describe("crash redaction apostrophe credential containers", () => {
 			expect(output).toContain("at main (app.ts:2:3)");
 		}
 	});
+
+	it("matches the scanner's first apostrophe termination when pairing ambiguous apostrophes", () => {
+		const input =
+			"password: [\n  O'Brien,\n  \"users']secretValue\",\n  tail']\nError: usefulDiagnostic\n    at main (app.ts:2:3)";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("secretValue");
+			expect(output).not.toContain("tail");
+			expect(output).toContain("Error: usefulDiagnostic");
+			expect(output).toContain("at main (app.ts:2:3)");
+		}
+	});
 });

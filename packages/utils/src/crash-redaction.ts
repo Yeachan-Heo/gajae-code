@@ -724,20 +724,6 @@ function skipEscapedSequence(text: string, index: number, limit: number): number
 	return backslashEnd + (backslashCount % 2 === 1 ? 2 : 1);
 }
 
-function findNextUnescapedQuote(text: string, from: number, quote: string, limit: number): number {
-	let cursor = from;
-	while (cursor < limit) {
-		const character = text[cursor];
-		if (character === "\\") {
-			cursor = skipEscapedSequence(text, cursor, limit);
-			continue;
-		}
-		if (character === quote) return cursor;
-		cursor++;
-	}
-	return -1;
-}
-
 function ambiguousApostropheOpensQuote(text: string, index: number, closing: string, limit: number): boolean {
 	const nestedClosers: string[] = [];
 	let outerClosedEarly = false;
@@ -750,13 +736,23 @@ function ambiguousApostropheOpensQuote(text: string, index: number, closing: str
 			continue;
 		}
 		if (character === '"' || character === "`") {
-			// An apostrophe or bracket inside a quoted value is data, not a pairing point.
-			const quotedEnd = findNextUnescapedQuote(text, cursor + 1, character, limit);
-			if (quotedEnd >= 0) {
-				cursor = quotedEnd + 1;
-				continue;
+			// Once a quote opens at `index`, the container scanner ends it at the next
+			// unescaped apostrophe regardless of double-quoted elements in between. If
+			// that apostrophe sits inside a quoted value, this pairing would disagree
+			// with the scanner and close the container early.
+			let quotedCursor = cursor + 1;
+			while (quotedCursor < limit) {
+				const inner = text[quotedCursor];
+				if (inner === "\\") {
+					quotedCursor = skipEscapedSequence(text, quotedCursor, limit);
+					continue;
+				}
+				if (inner === "'") return false;
+				if (inner === character) break;
+				quotedCursor++;
 			}
-			cursor++;
+			if (quotedCursor >= limit) return false;
+			cursor = quotedCursor + 1;
 			continue;
 		}
 		if (character === "'") {
