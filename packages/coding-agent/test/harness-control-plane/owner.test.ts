@@ -53,8 +53,13 @@ class FakeTransport implements HarnessSessionTransport {
 		const found = this.agentStarts.find(c => c > afterCursor);
 		return found === undefined ? null : { cursor: found };
 	}
-	onEventFrame(_listener: (frame: Record<string, unknown>) => void): () => void {
-		return () => this.unsubscribeImpl?.();
+	listener?: (frame: Record<string, unknown>) => void;
+	onEventFrame(listener: (frame: Record<string, unknown>) => void): () => void {
+		this.listener = listener;
+		return () => {
+			this.listener = undefined;
+			this.unsubscribeImpl?.();
+		};
 	}
 	async close(context?: HarnessSessionTransportCloseContext): Promise<void> {
 		this.closeCalls += 1;
@@ -64,6 +69,15 @@ class FakeTransport implements HarnessSessionTransport {
 		}
 		if (this.closeError) throw this.closeError;
 	}
+}
+
+async function finishTurn(socketPath: string, transport: FakeTransport): Promise<void> {
+	const submitted = await callEndpoint(socketPath, { verb: "submit", input: { prompt: "finish" } });
+	expect(submitted).toMatchObject({ ok: true });
+	transport.listener?.({
+		type: "event",
+		payload: { event_type: "agent_end", event: { type: "agent_end", commandId: "cmd-1" } },
+	});
 }
 
 let root: string;
@@ -77,6 +91,7 @@ function seedState(workspace: string): SessionState {
 		schemaVersion: SESSION_SCHEMA_VERSION,
 		sessionId: SID,
 		lifecycle: "started",
+		promptCommandId: null,
 		harness: "gajae-code",
 		handle,
 		retries: {},
@@ -154,7 +169,7 @@ describe("RuntimeOwner (in-process integration)", () => {
 			validationCommands: [{ name: "test", command: "bun test" }],
 		});
 		const info = await owner.start();
-		await writeSessionState(root, { ...seedState(root), lifecycle: "finalizing" });
+		await finishTurn(info.socketPath, transport);
 
 		const res = (await callEndpoint(info.socketPath, {
 			verb: "operate",
@@ -801,7 +816,7 @@ describe("RuntimeOwner (in-process integration)", () => {
 			},
 		});
 		const info = await owner.start();
-		await writeSessionState(root, { ...seedState(root), lifecycle: "finalizing" });
+		await finishTurn(info.socketPath, transport);
 		const operating = callEndpoint(info.socketPath, {
 			verb: "operate",
 			input: { goal: "finish", maxIterations: 1 },
