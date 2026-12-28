@@ -103,6 +103,7 @@ function migrateCacheSchema(db: Database): void {
 	} finally {
 		tableInfo.finalize();
 	}
+	const firstV7Migration = !columns.some(column => column.name === "refresh_order");
 	if (!columns.some(column => column.name === "static_fingerprint")) {
 		db.run("ALTER TABLE model_cache ADD COLUMN static_fingerprint TEXT NOT NULL DEFAULT ''");
 	}
@@ -115,10 +116,14 @@ function migrateCacheSchema(db: Database): void {
 	if (!columns.some(column => column.name === "discovery_user_agent")) {
 		db.run("ALTER TABLE model_cache ADD COLUMN discovery_user_agent TEXT");
 	}
-	if (!columns.some(column => column.name === "refresh_order")) {
+	if (firstV7Migration) {
+		// Promote legacy rows only once, while refresh_order is still absent. A still-running
+		// v6 process during a rolling upgrade can later replace a v7 row with version 6 and
+		// refresh_order reset to its default; promoting that row on a later initialization
+		// would re-accept a stale catalog (including models withdrawn by the newer refresh).
+		db.run("UPDATE model_cache SET version = ? WHERE version IN (2, 3, 4, 5, 6)", [MODEL_CACHE_SCHEMA_VERSION]);
 		db.run("ALTER TABLE model_cache ADD COLUMN refresh_order INTEGER NOT NULL DEFAULT 0");
 	}
-	db.run("UPDATE model_cache SET version = ? WHERE version IN (2, 3, 4, 5, 6)", [MODEL_CACHE_SCHEMA_VERSION]);
 }
 
 function nextModelCacheOrder(db: Database): number {

@@ -166,6 +166,90 @@ describe("model cache migrations", () => {
 		]);
 	});
 
+	it("keeps a late v6 write rejected after v7 migration", () => {
+		const legacyDb = new Database(dbPath, { create: true });
+		legacyDb.run(`
+			CREATE TABLE model_cache (
+				provider_id TEXT PRIMARY KEY,
+				version INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				authoritative INTEGER NOT NULL DEFAULT 0,
+				static_fingerprint TEXT NOT NULL DEFAULT '',
+				dynamic_model_ids TEXT,
+				dynamic_model_provenance TEXT,
+				discovery_user_agent TEXT,
+				models TEXT NOT NULL
+			)
+		`);
+		legacyDb.run(
+			`INSERT INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, models)
+			 VALUES (?, ?, ?, ?, ?, ?)`,
+			["ollama-cloud", 6, 1000, 1, "static-v6", JSON.stringify([createModel("legacy-v6", "Legacy V6")])],
+		);
+		legacyDb.close();
+
+		// First v7 startup promotes the pre-upgrade row.
+		expect(readModelCache("ollama-cloud", TTL_MS, () => 2000, dbPath)?.models.map(model => model.id)).toEqual([
+			"legacy-v6",
+		]);
+
+		const order = beginModelCacheRefresh(dbPath);
+		expect(order).not.toBeNull();
+		expect(
+			writeModelCacheIfNewer(
+				"ollama-cloud",
+				order!,
+				2000,
+				[createModel("fresh-v7", "Fresh V7")],
+				true,
+				"static-v7",
+				dbPath,
+			),
+		).toBe(true);
+		expect(closeModelCache(dbPath)).toBe(true);
+
+		// A still-running v6 process replaces the v7 row with stale data and schema version 6.
+		const v6Writer = new Database(dbPath);
+		v6Writer.run(
+			`INSERT OR REPLACE INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, dynamic_model_ids, dynamic_model_provenance, discovery_user_agent, models)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			[
+				"ollama-cloud",
+				6,
+				1500,
+				1,
+				"static-v6",
+				null,
+				null,
+				null,
+				JSON.stringify([createModel("withdrawn-v7", "Withdrawn V7"), createModel("legacy-v6", "Legacy V6")]),
+			],
+		);
+		v6Writer.close();
+
+		// A later v7 startup must not promote the late v6 row back to the current schema.
+		expect(readModelCache("ollama-cloud", TTL_MS, () => 2000, dbPath)).toBeNull();
+		expect(closeModelCache(dbPath)).toBe(true);
+
+		// A fresh v7 refresh recovers the cache.
+		const recoveryOrder = beginModelCacheRefresh(dbPath);
+		expect(recoveryOrder).not.toBeNull();
+		expect(
+			writeModelCacheIfNewer(
+				"ollama-cloud",
+				recoveryOrder!,
+				3000,
+				[createModel("recovered-v7", "Recovered V7")],
+				true,
+				"static-v7",
+				dbPath,
+			),
+		).toBe(true);
+		expect(readModelCache("ollama-cloud", TTL_MS, () => 3000, dbPath)?.models.map(model => model.id)).toEqual([
+			"recovered-v7",
+		]);
+	});
+
 	it("does not conditionally replace a row changed after it was observed", () => {
 		const observedAt = 1_700_000_000_000;
 		const replacementAt = observedAt + 1;
