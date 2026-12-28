@@ -4,14 +4,21 @@ import { getEditorCommand, openInEditor, withExternalEditor } from "../../utils/
 /** Keep the dialog attached while the rest of the Ctrl-G input chunk is delivered. */
 export class HookEditorHandoff {
 	#pending?: { finish?: () => void };
+	#disposed = false;
+
+	dispose(): void {
+		// A remote answer can replace the dialog while the editor owns the tty.
+		this.#disposed = true;
+	}
 
 	finish(action: () => void): void {
+		if (this.#disposed) return;
 		if (this.#pending) this.#pending.finish ??= action;
 		else action();
 	}
 
 	async open(tui: TUI, editor: Editor): Promise<void> {
-		if (this.#pending) return;
+		if (this.#disposed || this.#pending) return;
 		const command = getEditorCommand();
 		if (!command) return;
 
@@ -22,14 +29,15 @@ export class HookEditorHandoff {
 			await withExternalEditor(
 				tui,
 				async () => {
+					if (this.#disposed) return;
 					const result = await openInEditor(command, editor.getExpandedText());
-					if (result !== null) editor.setText(result);
+					if (!this.#disposed && result !== null) editor.setText(result);
 				},
 				{ forceRender: true },
 			);
 		} finally {
 			this.#pending = undefined;
 		}
-		pending.finish?.();
+		if (!this.#disposed) pending.finish?.();
 	}
 }

@@ -71,6 +71,11 @@ export class HookEditorComponent extends Container {
 		this.addChild(new DynamicBorder());
 	}
 
+	override dispose(): void {
+		this.#handoff.dispose();
+		super.dispose();
+	}
+
 	handleInput(keyData: string): void {
 		if (this.#promptStyle) {
 			this.#handlePromptStyleInput(keyData);

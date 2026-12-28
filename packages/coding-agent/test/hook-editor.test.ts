@@ -53,6 +53,7 @@ function createControllerContext(rows = 30, columns = 120) {
 	const editorContainer = {
 		children: [] as unknown[],
 		clear() {
+			for (const child of this.children) (child as { dispose?: () => void }).dispose?.();
 			this.children = [];
 		},
 		addChild(child: unknown) {
@@ -178,7 +179,9 @@ describe("same-read hook dialog controls", () => {
 					component.handleInput("\x07");
 					component.handleInput("x");
 					component.handleInput("\x07");
-					component.handleInput(action === "cancel" ? "\x1b" : mode === "editor" ? "\x1b[13;5u" : "\r");
+					const submitKey = mode === "editor" ? "\x1b[13;5u" : "\r";
+					component.handleInput(action === "cancel" ? "\x1b" : submitKey);
+					component.handleInput(action === "cancel" ? submitKey : "\x1b");
 					const beforeSuspend = events.slice();
 					await timers.setImmediate();
 					expect(beforeSuspend).toEqual([]);
@@ -429,6 +432,49 @@ describe("HookEditorComponent prompt-style mode", () => {
 });
 
 describe("ExtensionUiController hook editor abort", () => {
+	for (const mode of ["editor", "selector"]) {
+		it(`keeps the next ${mode} focused when a cancelled external edit returns`, async () => {
+			const { ctx, ui, editorContainer } = createControllerContext();
+			Object.assign(ctx.editor, { getAutocompleteProvider: () => undefined });
+			Object.assign(ui, { suspend: vi.fn(), getShowHardwareCursor: () => false });
+			const controller = new ExtensionUiController(ctx);
+			const abort = new AbortController();
+			const submitted = vi.fn();
+			const show = (signal?: AbortSignal) =>
+				mode === "selector"
+					? controller.showHookSelector("Select", ["Custom"], {
+							signal,
+							customInput: { optionLabel: "Custom", onSubmit: submitted },
+						})
+					: controller.showHookEditor("Edit", undefined, { signal }, { promptStyle: true });
+			const active = () => (mode === "selector" ? ctx.hookSelector! : ctx.hookEditor!);
+			const edit = Promise.withResolvers<string>();
+			vi.spyOn(externalEditor, "getEditorCommand").mockReturnValue("test-editor");
+			const open = vi.spyOn(externalEditor, "openInEditor").mockReturnValue(edit.promise);
+			const first = show(abort.signal);
+			if (mode === "selector") active().handleInput("\r");
+			active().handleInput("\x07");
+			active().handleInput("\r");
+			await timers.setImmediate();
+			expect(open).toHaveBeenCalledTimes(1);
+			abort.abort();
+			expect(await first).toBeUndefined();
+			const second = show();
+			const next = active();
+			edit.resolve("obsolete");
+			await timers.setImmediate();
+			expect(ui.start).toHaveBeenCalledTimes(1);
+			expect(submitted).not.toHaveBeenCalled();
+			expect(active()).toBe(next);
+			expect(editorContainer.children).toEqual([next]);
+			expect(ui.setFocus).toHaveBeenLastCalledWith(next);
+			if (mode === "selector") next.handleInput("\r");
+			next.handleInput("x");
+			next.handleInput("\r");
+			expect(await second).toBe(mode === "selector" ? "Custom" : "x");
+			if (mode === "selector") expect(submitted).toHaveBeenCalledWith("x");
+		});
+	}
 	it("hides the hook editor and resolves undefined when the caller aborts", async () => {
 		const { ctx, editor, editorContainer, ui } = createControllerContext();
 		const controller = new ExtensionUiController(ctx);

@@ -737,6 +737,7 @@ export class HookSelectorComponent extends Container {
 	}
 
 	dispose(): void {
+		this.#handoff.dispose();
 		this.#countdown?.dispose();
 	}
 }
