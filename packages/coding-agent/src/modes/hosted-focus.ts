@@ -36,6 +36,9 @@ export class HostedFocus {
 	get active(): boolean {
 		return !this.#disposed;
 	}
+	get hasContinuation(): boolean {
+		return this.#continuation !== undefined;
+	}
 	pendingSteerDraft(): string | undefined {
 		return unconfirmed.get(this.service)?.get(pendingKey(this.target))?.text;
 	}
