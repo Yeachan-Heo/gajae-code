@@ -412,6 +412,66 @@ describe("SessionManager fork transcript post-publication failures", () => {
 		}
 	});
 
+	it("rolls back an identity-less non-file adapter publication when publish throws after commit", async () => {
+		using tempDir = TempDir.createSync("@gjc-fork-nonfile-adapter-publish-throw-");
+		const root = fs.realpathSync(tempDir.path());
+		const created = await createSourceSession(root, root);
+		await created.session.close();
+		const sourceFile = created.sourceFile;
+		const adapter = createIdentityLessFileAdapter({ conditionalCleanup: true });
+		const session = await SessionManager.open(sourceFile, root, adapter);
+		const injection = injectPostPublicationReadbackFailure();
+		try {
+			let error: unknown;
+			try {
+				await session.fork();
+			} catch (caught) {
+				error = caught;
+			}
+			expect(injection.hit()).toBe(true);
+			expect(error).toBe(injection.failure);
+			expect(transcriptJsonlNames(root)).toEqual([path.basename(sourceFile)]);
+			expect(session.getSessionFile()).toBe(sourceFile);
+		} finally {
+			injection.renameSpy.mockRestore();
+			injection.openSpy.mockRestore();
+			await session.close();
+		}
+	});
+
+	it("preserves a same-byte replacement when an identity-less non-file adapter publish throws after commit", async () => {
+		using tempDir = TempDir.createSync("@gjc-fork-nonfile-adapter-publish-replaced-");
+		const root = fs.realpathSync(tempDir.path());
+		const created = await createSourceSession(root, root);
+		await created.session.close();
+		const sourceFile = created.sourceFile;
+		const adapter = createIdentityLessFileAdapter({ conditionalCleanup: true });
+		const session = await SessionManager.open(sourceFile, root, adapter);
+		const injection = injectPostPublicationReadbackFailure({ replaceWithSameBytes: true });
+		try {
+			let error: unknown;
+			try {
+				await session.fork();
+			} catch (caught) {
+				error = caught;
+			}
+			expect(injection.hit()).toBe(true);
+			expect(error).toBeInstanceOf(Error);
+			expect((error as Error).message).toContain("Failed to clean up fork publication");
+			expect((error as Error).message).toContain("fork_transcript_changed");
+			expect((error as Error).cause).toBe(injection.failure);
+			const target = injection.replacedTarget();
+			if (!target) throw new Error("Expected replaced fork transcript");
+			expect(fs.existsSync(target)).toBe(true);
+			expect(fs.readFileSync(target, "utf8")).toBe(injection.replacedBytes()!.toString("utf8"));
+			expect(session.getSessionFile()).toBe(sourceFile);
+		} finally {
+			injection.renameSpy.mockRestore();
+			injection.openSpy.mockRestore();
+			await session.close();
+		}
+	});
+
 	it("preserves a handed-off append across a failed fork and clears it on a successful fork", async () => {
 		using tempDir = TempDir.createSync("@gjc-fork-uncertain-");
 		const root = fs.realpathSync(tempDir.path());

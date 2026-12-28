@@ -410,6 +410,7 @@ import {
 	replaceSessionCommitMarkerCheckedSync,
 	SessionDeleteVerificationError,
 	SessionStorageExactReplacementCommittedError,
+	stagedPublicationOutcomeOf,
 } from "./session-storage";
 import { parseFirstJsonlLine } from "./session-transcript-header";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
@@ -4503,18 +4504,18 @@ function createForkTranscriptPublicationRecorder(input: {
 					publishedSha256: confirmation.publishedSha256,
 					publishedIdentity: confirmation.publishedIdentity,
 				};
-			} else if (input.storage instanceof MemorySessionStorage) {
-				publication = {
-					kind: "explicit-storage",
-					sessionFile,
-					publishedSha256: confirmation.publishedSha256,
-				};
 			} else if (confirmation.unlinkPublishedExactSync) {
 				publication = {
 					kind: "explicit-adapter",
 					sessionFile,
 					publishedSha256: confirmation.publishedSha256,
 					unlinkPublishedExactSync: confirmation.unlinkPublishedExactSync,
+				};
+			} else if (input.storage instanceof MemorySessionStorage) {
+				publication = {
+					kind: "explicit-storage",
+					sessionFile,
+					publishedSha256: confirmation.publishedSha256,
 				};
 			} else {
 				publication = {
@@ -4551,8 +4552,14 @@ function publishStagedForkTranscript(
 		staged.publishNoReplace();
 	} catch (error) {
 		const confirmedIdentity = staged.getConfirmedPublicationIdentity?.();
-		if (confirmedIdentity)
-			onPublished?.({ publishedSha256: confirmedIdentity.sha256, publishedIdentity: confirmedIdentity });
+		const unlinkPublishedExactSync = staged.unlinkPublishedExactSync?.bind(staged);
+		if (confirmedIdentity || (unlinkPublishedExactSync && stagedPublicationOutcomeOf(error) !== "not_published")) {
+			onPublished?.({
+				publishedSha256: confirmedIdentity ? confirmedIdentity.sha256 : publishedSha256,
+				...(confirmedIdentity ? { publishedIdentity: confirmedIdentity } : {}),
+				...(unlinkPublishedExactSync ? { unlinkPublishedExactSync } : {}),
+			});
+		}
 		throw error;
 	}
 	const publishedIdentity = staged.getPublicationIdentity?.() ?? staged.getConfirmedPublicationIdentity?.();
@@ -19956,16 +19963,16 @@ export class SessionManager {
 			} catch {
 				// Preserve the staging failure.
 			}
-			// Only remove the generated temp path when the publication still has the
-			// exact identity it was confirmed with. An ambiguous failure or a path
-			// replaced by another writer is preserved for reconciliation.
+			// Only remove the generated temp path through the writer's own
+			// identity-bound conditional deletion, which closes the check-to-unlink
+			// race. A path replaced by another writer or lacking exact deletion is
+			// preserved for reconciliation.
 			const publishedIdentity = staged.getPublicationIdentity?.() ?? staged.getConfirmedPublicationIdentity?.();
 			if (publishedIdentity) {
 				try {
-					if (samePublishedTranscriptIdentity(publishedIdentity, this.#storage.statSync(tempPath)))
-						this.#storage.unlinkSync(tempPath);
+					staged.unlinkPublishedExactSync?.(publishedIdentity.sha256);
 				} catch {
-					// The temp path is absent, unreadable, or replaced by another writer.
+					// The temp path is absent, unreadable, replaced, or not provably owned.
 				}
 			}
 			throw toError(error);

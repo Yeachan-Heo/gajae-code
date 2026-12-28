@@ -2358,8 +2358,8 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 	}
 
 	unlinkPublishedExactSync(expectedSha256: string): boolean {
-		const identity = this.#publishedIdentity;
-		if (!this.#published || !identity || identity.sha256 !== expectedSha256) return false;
+		const identity = this.#publishedIdentity ?? this.#confirmedPublicationIdentity;
+		if (!identity || identity.sha256 !== expectedSha256) return false;
 		let named: fs.BigIntStats;
 		try {
 			named = fs.lstatSync(this.#destinationPath, { bigint: true });
