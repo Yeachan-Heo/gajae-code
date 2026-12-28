@@ -277,6 +277,13 @@ export function readModelCacheFromDatabase<TApi extends Api>(
 			return null;
 		}
 		const models = JSON.parse(row.models) as Model<TApi>[];
+		if (!Array.isArray(models) || !models.every(model => typeof model?.id === "string")) return null;
+		const dynamicModelIds: unknown = row.dynamic_model_ids === null ? undefined : JSON.parse(row.dynamic_model_ids);
+		if (
+			dynamicModelIds !== undefined &&
+			(!Array.isArray(dynamicModelIds) || !dynamicModelIds.every(id => typeof id === "string"))
+		)
+			return null;
 		const ageMs = now() - row.updated_at;
 		const fresh = Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= ttlMs;
 		let withheldModelIds: string[] | undefined;
@@ -293,7 +300,7 @@ export function readModelCacheFromDatabase<TApi extends Api>(
 			authoritative: row.authoritative === 1,
 			updatedAt: row.updated_at,
 			staticFingerprint: row.static_fingerprint ?? "",
-			dynamicModelIds: row.dynamic_model_ids === null ? undefined : (JSON.parse(row.dynamic_model_ids) as string[]),
+			dynamicModelIds,
 			dynamicModelProvenance: row.dynamic_model_provenance ?? undefined,
 			discoveryUserAgent: row.discovery_user_agent ?? undefined,
 			withheldModelIds,

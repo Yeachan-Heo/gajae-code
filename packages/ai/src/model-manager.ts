@@ -466,19 +466,23 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 							? winner.dynamicModelProvenance === undefined
 							: cacheRowMatchesBoundDynamicProvenance(winner, options.cacheDynamicModelProvenance));
 					const accepted =
-						winnerMatchesCurrentContext && winner?.staticFingerprint === staticFingerprint ? winner : null;
+						winnerMatchesCurrentContext &&
+						winner?.staticFingerprint === staticFingerprint &&
+						(options.providerId !== "github-copilot" ||
+							(winner.fresh &&
+								winner.authoritative &&
+								cacheRowMatchesBoundDynamicProvenance(winner, options.cacheDynamicModelProvenance)))
+							? winner
+							: null;
 					return {
 						models: applyFinalCodexGpt56ContextCap(
-							mergeDynamicModels(
-								mergeModelSources(staticModels, modelsDevModels),
-								normalizeModelList<TApi>(accepted?.models ?? []),
-							),
+							mergeDynamicModels(staticModels, normalizeModelList<TApi>(accepted?.models ?? [])),
 						),
 						stale: true,
 						fetched: false,
 						cacheFresh: accepted?.fresh ?? false,
 						cacheAuthoritative: accepted?.authoritative ?? false,
-						dynamicModelIds: accepted?.authoritative ? accepted.dynamicModelIds : undefined,
+						dynamicModelIds: accepted?.fresh && accepted.authoritative ? accepted.dynamicModelIds : undefined,
 						withheldModelIds:
 							options.cacheDynamicModelProvenance !== undefined && accepted?.fresh
 								? accepted.withheldModelIds

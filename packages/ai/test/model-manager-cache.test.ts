@@ -2187,6 +2187,53 @@ describe("online-if-uncached model refresh", () => {
 		expect(result.stale).toBe(mode !== "write error");
 		expect(result.fetched).toBe(mode === "write error");
 		expect(result.fallbackSnapshotRejected).toBe(mode === "foreign");
+		if (mode === "same") expect(result.dynamicModelIds).toEqual(["newer"]);
+	});
+
+	test.each([
+		"expired",
+		"invalid models",
+		"invalid ids",
+	])("rejects a superseding %s subscription snapshot", async mode => {
+		const providerId = "github-copilot";
+		let clock = Date.now();
+		const options = {
+			providerId,
+			staticModels: [model(providerId, "static")],
+			cacheDbPath,
+			now: () => clock,
+			cacheDynamicModelProvenance: "account",
+		};
+		const result = await resolveProviderModels<Api>(
+			{
+				...options,
+				modelsDev: { fetch: async () => ({}), map: () => [model(providerId, "loser-only")] },
+				fetchDynamicModels: async () => {
+					await resolveProviderModels<Api>(
+						{ ...options, fetchDynamicModels: async () => [model(providerId, "subscription")] },
+						"online",
+					);
+					expect(readModelCache<Api>(providerId, CACHE_TTL_MS, options.now, cacheDbPath)?.dynamicModelIds).toEqual(
+						["subscription"],
+					);
+					if (mode === "expired") clock += CACHE_TTL_MS + 1;
+					else {
+						using db = new Database(cacheDbPath);
+						db.run(
+							mode === "invalid models"
+								? `UPDATE model_cache SET models='[null]'`
+								: `UPDATE model_cache SET dynamic_model_ids='{}'`,
+						);
+					}
+					return [model(providerId, "older")];
+				},
+			},
+			"online",
+		);
+		expect(result.models.map(entry => entry.id)).toEqual(["static"]);
+		expect(result.dynamicModelIds).toBeUndefined();
+		expect(result.fallbackSnapshotRejected).toBe(true);
+		expect(result.stale).toBe(true);
 	});
 
 	test("does not let an older refresh that finishes last overwrite a newer cache row", async () => {
@@ -2245,7 +2292,9 @@ describe("online-if-uncached model refresh", () => {
 		expect(olderResult.stale).toBe(true);
 		expect(olderResult.models.map(m => m.id)).toContain("kept");
 		expect(olderResult.models.map(m => m.id)).not.toContain("withdrawn");
-		expect(olderResult.dynamicModelIds).toEqual(["kept"]);
+		// This reader's clock is behind the winning row; it cannot attest to fresh IDs.
+		expect(olderResult.cacheFresh).toBe(false);
+		expect(olderResult.dynamicModelIds).toBeUndefined();
 		expect(olderResult.fallbackSnapshotRejected).toBe(false);
 
 		const cachedAfter = readModelCache<Api>(providerId, CACHE_TTL_MS, () => now + 2000, cacheDbPath);
