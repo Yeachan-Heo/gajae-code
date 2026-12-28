@@ -16,6 +16,13 @@ import { type SessionOwnershipMode, sessionOwnershipModeFor } from "../session/s
 import { confinedStoragePlacementRefusal } from "../tools/workspace-confine";
 import { startEmbeddedRoot } from "./agent-registration";
 import { createSdkPreferenceControls } from "./preference-controls";
+import {
+	type EmbeddedRevisionInput,
+	type EmbeddedRevisionOptions,
+	reviseSession,
+	SdkRevisionError,
+	type SdkRevisionResult,
+} from "./revision-controls";
 import { type CreateAgentSessionOptions, type CreateAgentSessionResult, createAgentSession } from "./session";
 
 export interface EmbeddedAgentSessionOptions
@@ -32,15 +39,25 @@ export interface EmbeddedAgentSessionOptions
 	agentRegistry?: AgentRegistry;
 	/** Trusted factory injection for embedding integration tests. */
 	createSession?: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>;
+	/** Control-only sessions own no transcript, extensions, MCP connections or project discovery. */
+	controlOnly?: boolean;
 	/**
 	 * Which surface controls the session first, as its SDK endpoint reports it to remote clients.
 	 * `"cli"`: the embedding's own UI does (it answers permissions and owns the session's lifetime),
 	 * so a remote client such as ACP attaches beside it and its close only detaches. Default `"sdk"`.
 	 */
 	primaryControlSurface?: PrimaryControlSurface;
+	/** A private copy awaiting a branch decision must not persist a default profile on cancellation. */
+	branchPending?: boolean;
 }
 
 export interface EmbeddedAgentSessionResult extends CreateAgentSessionResult {
+	/** Branch through the native lifecycle and bind revision authority to its settled successor. */
+	branch(entryId: string): Promise<{ selectedText: string; cancelled: boolean }>;
+	/** Called only after durable and live publication, outside the rollback window. */
+	applyPublishedForkProfile?(): Promise<string | undefined>;
+	/** Factory-bound canonical same-session edit or exact answered-branch selection. */
+	revise(input: EmbeddedRevisionInput, options?: EmbeddedRevisionOptions): Promise<SdkRevisionResult>;
 	/** Initialize once per extension runner; later contexts only rebind the UI. May await an interactive session_start. */
 	initializeUI(options: InitializeExtensionsOptions): Promise<void>;
 	/** Refresh file-command discovery through the SDK without publishing a retired identity. */
@@ -79,7 +96,14 @@ function assertSessionProject(cwd: string | undefined, expectedCwd: string): voi
 export async function createEmbeddedAgentSession(
 	options: EmbeddedAgentSessionOptions,
 ): Promise<EmbeddedAgentSessionResult> {
-	const { storage, createSession = createAgentSession, primaryControlSurface, ...sessionOptions } = options;
+	const {
+		storage,
+		createSession = createAgentSession,
+		controlOnly = false,
+		primaryControlSurface,
+		branchPending = false,
+		...sessionOptions
+	} = options;
 	const destination =
 		"manager" in storage
 			? undefined
@@ -95,6 +119,8 @@ export async function createEmbeddedAgentSession(
 		// failure still closes the transferred writer.
 		const suppliedManager = "manager" in storage ? storage.manager : undefined;
 		if (suppliedManager) preflightManager = suppliedManager;
+		if (controlOnly && (!("persist" in storage) || storage.persist !== false || suppliedManager || branchPending))
+			throw new Error("Control-only sessions require in-memory storage and cannot stage a branch");
 		// A confined root or transcript is model-writable, so its settings layer must not configure
 		// the host (task-isolation guidance, plugins, MCP); match createAgentSession's
 		// supplied-manager safeguard. File-backed confinement is persisted in the transcript header,
@@ -139,7 +165,7 @@ export async function createEmbeddedAgentSession(
 		preflightSettings = await Settings.loadForScope({
 			cwd: sessionOptions.cwd,
 			agentDir: sessionOptions.agentDir,
-			...(confinedTranscript ? { projectSettings: false } : {}),
+			...(confinedTranscript || controlOnly ? { projectSettings: false } : {}),
 		});
 		// A manager this factory builds claims its session under the embedding's `owner` surface and
 		// scoped settings mode, as one `createAgentSession` builds does; a held session throws
@@ -299,14 +325,37 @@ export async function createEmbeddedAgentSession(
 			await registry.refreshStatic();
 			const profile = registry.getModelProfiles().get(settings.get("modelProfile.default") ?? "");
 			// Online discovery belongs to the factory after it has replayed the session's pins.
-			embeddedModelSelectors = [
-				...Object.values(profile?.modelMapping ?? {}),
-				...Object.values(settings.get("modelRoles") ?? {}),
-				...Object.values(settings.get("task.agentModelOverrides") ?? {}),
-			].flatMap(normalizeModelSelectorValue);
+			embeddedModelSelectors = controlOnly
+				? []
+				: [
+						...Object.values(profile?.modelMapping ?? {}),
+						...Object.values(settings.get("modelRoles") ?? {}),
+						...Object.values(settings.get("task.agentModelOverrides") ?? {}),
+					].flatMap(normalizeModelSelectorValue);
 		}
 		const factoryOptions: CreateAgentSessionOptions = {
 			...sessionOptions,
+			...(controlOnly
+				? {
+						extensions: [],
+						disableExtensionDiscovery: true,
+						skills: [],
+						rules: [],
+						contextFiles: [],
+						promptTemplates: [],
+						slashCommands: [],
+						customTools: [],
+						enableMCP: false,
+						enableMcpAutoload: false,
+						deferModelProfileActivation: true,
+						deferOptionalModelRefresh: true,
+						enableLsp: false,
+						skipPythonPreflight: true,
+						toolNames: [],
+						notificationHostModeSupported: false,
+						sdkHostModeSupported: false,
+					}
+				: {}),
 			settings,
 			...(registry ? { modelRegistry: registry, embeddedModelSelectors } : {}),
 			agentRegistry: sessionOptions.agentRegistry ?? new AgentRegistry(),
@@ -317,7 +366,9 @@ export async function createEmbeddedAgentSession(
 		// Mirror the factory's restore inputs before it runs: a reopened transcript with a saved
 		// default model/chain keeps it (and any persisted profile) unless resume asks for the current default.
 		const savedContext =
-			settings.get("modelProfile.default") && settings.get("session.resumeModelBehavior") !== "useCurrentDefault"
+			!controlOnly &&
+			settings.get("modelProfile.default") &&
+			settings.get("session.resumeModelBehavior") !== "useCurrentDefault"
 				? manager.buildSessionContext()
 				: undefined;
 		const restoresSavedDefault = Boolean(
@@ -330,6 +381,13 @@ export async function createEmbeddedAgentSession(
 			sessionOptions.activeModelProfile !== undefined;
 		result = await startEmbeddedRoot(factoryOptions, createSession);
 		const created = result;
+		let revisionIdentity = manager.getSessionIdentityGeneration();
+		let teardownStarted = false;
+		const ownsRevisionIdentity = () =>
+			!controlOnly &&
+			!teardownStarted &&
+			created.session.sessionManager === manager &&
+			manager.getSessionIdentityGeneration() === revisionIdentity;
 		const loadSessionSlashCommands = (cwd: string) =>
 			loadSlashCommands({
 				cwd,
@@ -339,30 +397,91 @@ export async function createEmbeddedAgentSession(
 				includeProject: !manager.isFilesystemConfined(),
 			});
 		// The native factory establishes the scoped discovery context before capability reads.
-		if (sessionOptions.slashCommands === undefined)
+		if (!controlOnly && sessionOptions.slashCommands === undefined)
 			created.session.setSlashCommands(await loadSessionSlashCommands(sessionOptions.cwd));
-		let modelProfileWarning: string | undefined;
 		const defaultProfile = settings.get("modelProfile.default");
-		if (defaultProfile && !restoresSavedDefault && !startupOwnsModel) {
+		let pendingProfile = !controlOnly && !!defaultProfile && !restoresSavedDefault && !startupOwnsModel;
+		const applyDefaultProfile = async (): Promise<string | undefined> => {
+			if (!pendingProfile || !defaultProfile) return undefined;
+			pendingProfile = false;
 			const controls = createSdkPreferenceControls(created.session);
 			try {
 				const outcome = await controls.selectProfile({ name: defaultProfile, scope: "session" });
 				if (!outcome.applied)
-					modelProfileWarning = `Could not apply the default model profile (${defaultProfile}). Choose a model in settings.`;
+					return `Could not apply the default model profile (${defaultProfile}). Choose a model in settings.`;
 			} catch (error) {
-				modelProfileWarning = `Could not apply the default model profile (${defaultProfile}): ${String(error).slice(0, 300)}`;
+				return `Could not apply the default model profile (${defaultProfile}): ${String(error).slice(0, 300)}`;
 			} finally {
 				controls.dispose();
 			}
-		}
+			return undefined;
+		};
+		const modelProfileWarning = branchPending ? undefined : await applyDefaultProfile();
 		let initializedRunner: CreateAgentSessionResult["session"]["extensionRunner"];
 		let initialization: Promise<void> | undefined;
 		let releasing: Promise<void> | undefined;
-		let teardownStarted = false;
 		const pendingModelRefreshes = new Set<Promise<void>>();
 		// Extend the actual result so lazy factory resource getters retain their exact ownership.
 		return Object.assign(created, {
 			...(modelProfileWarning ? { modelProfileWarning } : {}),
+			...(branchPending && pendingProfile
+				? {
+						applyPublishedForkProfile: async (): Promise<string | undefined> => {
+							if (
+								!ownsRevisionIdentity() ||
+								created.session.sessionLifecycle.disposed ||
+								created.session.sessionLifecycle.transitioning
+							)
+								throw new SdkRevisionError("resource_gone");
+							return applyDefaultProfile();
+						},
+					}
+				: {}),
+			async branch(entryId: string): Promise<{ selectedText: string; cancelled: boolean }> {
+				const session = created.session;
+				if (!ownsRevisionIdentity() || session.sessionLifecycle.disposed)
+					throw new SdkRevisionError("resource_gone");
+				if (session.sessionLifecycle.transitioning) throw new SdkRevisionError("busy");
+				const identity = revisionIdentity;
+				const generation = session.sessionLifecycle.generation;
+				const sessionId = session.sessionId;
+				const agent = session.agent;
+				const result = await session.branch(entryId);
+				const lifecycle = session.sessionLifecycle;
+				// Native branch commits one prepared identity and one lifecycle transition;
+				// reject any intervening adoption instead of trusting its mutable current token.
+				if (
+					teardownStarted ||
+					created.session !== session ||
+					session.sessionManager !== manager ||
+					session.agent !== agent ||
+					lifecycle.disposed ||
+					lifecycle.transitioning ||
+					manager.getSessionIdentityGeneration() !== identity + (result.cancelled ? 0 : 1) ||
+					lifecycle.generation !== generation + (result.cancelled ? 0 : 1) ||
+					(result.cancelled ? session.sessionId !== sessionId : session.sessionId === sessionId)
+				)
+					throw new SdkRevisionError("resource_gone");
+				// A failure (including post-commit failure) never reaches this renewal.
+				if (!result.cancelled) revisionIdentity = identity + 1;
+				return result;
+			},
+			revise(
+				input: EmbeddedRevisionInput,
+				revisionOptions: EmbeddedRevisionOptions = {},
+			): Promise<SdkRevisionResult> {
+				const session = created.session;
+				if (!ownsRevisionIdentity()) return Promise.reject(new SdkRevisionError("resource_gone"));
+				if (Object.hasOwn(input, "sessionId")) return Promise.reject(new SdkRevisionError("invalid_input"));
+				return reviseSession(
+					session,
+					{ ...input, sessionId: session.sessionId },
+					{
+						onRunAccepted: revisionOptions.onRunAccepted,
+						onPreflightAcceptCommit: revisionOptions.onPreflightAcceptCommit,
+					},
+				);
+			},
 			initializeUI(uiOptions: InitializeExtensionsOptions): Promise<void> {
 				const lifecycle = created.session.sessionLifecycle;
 				if (lifecycle.disposed || lifecycle.transitioning || teardownStarted)
@@ -398,6 +517,7 @@ export async function createEmbeddedAgentSession(
 				return started;
 			},
 			async refreshCommands(): Promise<void> {
+				if (controlOnly) throw new Error("Command discovery is unavailable for control-only sessions");
 				const session = created.session;
 				const before = session.sessionLifecycle;
 				if (before.disposed || before.transitioning) throw new Error("Session changed before refreshing commands");
@@ -436,7 +556,9 @@ export async function createEmbeddedAgentSession(
 						throw new Error("Session changed while refreshing models");
 				};
 				assertCurrent();
-				const refresh = ownerRegistry.refresh(strategy, session.credentialSessionId);
+				const refresh = controlOnly
+					? ownerRegistry.refresh(strategy)
+					: ownerRegistry.refresh(strategy, session.credentialSessionId);
 				pendingModelRefreshes.add(refresh);
 				try {
 					await refresh;
