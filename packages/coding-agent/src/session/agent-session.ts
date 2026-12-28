@@ -20275,11 +20275,20 @@ export class AgentSession {
 		signal?: AbortSignal,
 		scope?: AttemptScope,
 	): Promise<Message[]> {
+		return (await this.#transformMessagesToLlm(messages, signal, scope)).llmMessages;
+	}
+
+	async #transformMessagesToLlm(
+		messages: AgentMessage[],
+		signal?: AbortSignal,
+		scope?: AttemptScope,
+	): Promise<{ transformedMessages: AgentMessage[]; llmMessages: Message[] }> {
 		const transformedMessages =
 			scope === undefined
 				? await this.#transformContext(messages, signal)
 				: await this.#transformContext(messages, signal, scope);
-		return await this.#convertToLlm(transformedMessages);
+		const llmMessages = await this.#convertToLlm(transformedMessages);
+		return { transformedMessages, llmMessages };
 	}
 
 	/** Apply session-level stream hooks to a direct side request. */
@@ -42472,14 +42481,19 @@ export class AgentSession {
 				? [...(rosterMessage ? [rosterMessage] : []), ...(args.prependMessages ?? [])]
 				: undefined;
 			let snapshot = this.#buildEphemeralSnapshot(args.promptText, prependMessages);
-			let llmMessages = await this.convertMessagesToLlm(snapshot.messages, args.signal, sideScope);
+			let sourceMessages = snapshot.messages.slice();
+			let prepared = await this.#transformMessagesToLlm(snapshot.messages, args.signal, sideScope);
+			let llmMessages = prepared.llmMessages;
 			// An abort releases the roster claim, so the revalidation below would
 			// otherwise rebuild the request for a call that has already settled.
 			args.signal?.throwIfAborted();
 			if (prependMessages && !prependMessagesValid()) {
 				snapshot = this.#buildEphemeralSnapshot(args.promptText);
-				llmMessages = await this.convertMessagesToLlm(snapshot.messages, args.signal, sideScope);
+				sourceMessages = snapshot.messages.slice();
+				prepared = await this.#transformMessagesToLlm(snapshot.messages, args.signal, sideScope);
+				llmMessages = prepared.llmMessages;
 			}
+			const transformedMessages = prepared.transformedMessages;
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
 			if (typeof this.#modelRegistry.reserveModelDispatch === "function") {
@@ -42504,7 +42518,7 @@ export class AgentSession {
 			this.#assertChatRoleModel(effectiveModel);
 			if (owned && !util.isDeepStrictEqual(model.input, effectiveModel.input))
 				throw new ModelUnavailableError(model);
-			if (owned && !this.#contextWindowRebindFits(model, effectiveModel, snapshot.messages))
+			if (owned && !this.#contextWindowRebindFits(model, effectiveModel, transformedMessages, sourceMessages))
 				throw new ModelUnavailableError(model);
 			const generationBeforeCredential = owned ? registry.getCatalogGeneration() : undefined;
 			if (
@@ -42544,7 +42558,7 @@ export class AgentSession {
 			// The request-local copy below is not a published row, so the send fence tracks the row itself.
 			let catalogRow = effectiveModel;
 			if (!sameModelConfiguration(registry, effectiveModel, currentModel)) {
-				if (!this.#contextWindowRebindFits(effectiveModel, currentModel, snapshot.messages)) {
+				if (!this.#contextWindowRebindFits(effectiveModel, currentModel, transformedMessages, sourceMessages)) {
 					throw new ModelUnavailableError(model);
 				}
 				catalogRow = currentModel;

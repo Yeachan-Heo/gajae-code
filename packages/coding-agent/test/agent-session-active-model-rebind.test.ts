@@ -2202,6 +2202,48 @@ describe("AgentSession active model rebind after a provider configuration change
 					if (scope) expect(scope.model.contextWindow).toBe(metadata.contextWindow);
 				}
 			});
+
+			it("validates transformed background context against a smaller refreshed contextWindow", async () => {
+				const a = endpoint();
+				const expandContext: ExtensionFactory = api => {
+					api.on("context", async event => ({
+						messages: [
+							...event.messages,
+							{ role: "user" as const, content: "x".repeat(200_000), timestamp: Date.now() },
+						],
+					}));
+				};
+				const { session, registry } = await sdkSetup(a.url, { extensions: [expandContext] });
+				const started = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				let shrunk = false;
+				const lookup = registry.getCurrentModelRow.bind(registry);
+				registry.getCurrentModelRow = (...args: Parameters<ModelRegistry["getCurrentModelRow"]>) => {
+					const row = lookup(...args);
+					return row && shrunk ? { ...row, contextWindow: 20_000 } : row;
+				};
+				const getApiKey = registry.getApiKey.bind(registry);
+				let credentialCalls = 0;
+				let gated = false;
+				registry.getApiKey = async (...args: Parameters<ModelRegistry["getApiKey"]>) => {
+					credentialCalls++;
+					if (!gated && credentialCalls === 2) {
+						gated = true;
+						started.resolve();
+						await release.promise;
+					}
+					return getApiKey(...args);
+				};
+
+				const asking = session.runEphemeralTurn({ promptText: "side?", ircRosterClaim: null });
+				await started.promise;
+				shrunk = true;
+				release.resolve();
+
+				await expect(asking).rejects.toBeInstanceOf(ModelUnavailableError);
+				expect(a.hits.count).toBe(0);
+			});
+
 			it("re-prepares the payload after metadata changes during credential lookup", async () => {
 				const bodies: string[] = [];
 				const server = Bun.serve({
