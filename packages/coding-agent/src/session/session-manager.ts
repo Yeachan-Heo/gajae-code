@@ -13372,7 +13372,7 @@ export class SessionManager {
 				expectedIdentity = this.#captureManagedPersistIdentity(stage.sessionFile);
 			const recorder = this.#preparedForks.get(stage);
 			if (recorder && stage.flushed)
-				receipt = this.#verifiedForkReceipt(recorder, stage.sessionId, expectedIdentity);
+				receipt = this.#verifiedForkReceipt(recorder, stage.sessionId, expectedIdentity, stage);
 		} catch (error) {
 			transition.dispose();
 			throw error;
@@ -21954,6 +21954,7 @@ export class SessionManager {
 		recorder: ForkTranscriptPublicationRecorder,
 		sessionId: string,
 		managed?: ManagedFileIdentity,
+		stage?: PreparedNewSessionState,
 	): ForkPublication {
 		const publication = recorder.current();
 		if (!publication || publication.kind === "explicit-storage" || !publication.publishedIdentity)
@@ -21967,7 +21968,16 @@ export class SessionManager {
 			(managed && managed.sha256 !== identity.sha256)
 		)
 			throw new Error("fork_transcript_changed");
-		if (plain) this.#rememberPlainTranscriptStat(file, plain, identity.sha256);
+		if (plain) {
+			// A prepared successor must not overwrite the still-active predecessor's baseline.
+			if (stage)
+				this.#preparedPlainBaselines.set(stage, {
+					sessionFile: path.resolve(file),
+					stat: plain,
+					sha256: identity.sha256,
+				});
+			else this.#rememberPlainTranscriptStat(file, plain, identity.sha256);
+		}
 		return { file, sessionId, identity, managed: publication.kind === "managed" };
 	}
 

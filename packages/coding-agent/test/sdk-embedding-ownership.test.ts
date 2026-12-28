@@ -191,6 +191,32 @@ test.each([
 	expect(await Bun.file(target).text()).toBe(bytes);
 });
 
+test("an explicit captured fork adopts the branch writer baseline for session-only model selection", async () => {
+	const { cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({ file, cwd, directory: cwd });
+	cleanups.push(() => fork.close());
+	const predecessor = fork.getSessionFile()!;
+	const before = await Bun.file(predecessor).text();
+	const branch = await fork.prepareBranchedSession(fork.getLeafId()!);
+	fork.commitPreparedNewSession(branch);
+	const target = branch.sessionFile!;
+	const select = () =>
+		fork.stageDefaultModelSelection("fixture/selected", undefined, {
+			appendTemporaryModelChange: false,
+			appendThinkingLevel: false,
+			configuredDefaultChain: ["fixture/selected"],
+			preserveGlobalProfile: true,
+		});
+	expect(fork.promoteDefaultModelSelection(await select())).toEqual({ kind: "promoted" });
+	const bytes = await Bun.file(target).text();
+	expect(bytes).toContain('"model":"fixture/selected"');
+	await Bun.write(`${target}.new`, bytes);
+	await fs.rename(`${target}.new`, target);
+	await expect(select()).rejects.toThrow("session_transcript_changed_before_repair");
+	expect(await Bun.file(target).text()).toBe(bytes);
+	expect(await Bun.file(predecessor).text()).toBe(before);
+});
+
 test("discard removes only the empty explicit local root created for the branch", async () => {
 	const { cwd, file } = await transcript();
 	const fork = await forkEmbeddedSession({ file, cwd, directory: cwd });
