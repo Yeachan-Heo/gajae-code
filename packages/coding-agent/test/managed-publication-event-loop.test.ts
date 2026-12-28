@@ -79,6 +79,9 @@ async function tracePublicationScans(
 	};
 	let stage: PublicationStage | undefined;
 	const realOpendirSync = fs.opendirSync;
+	// Whole-directory arrays (including recursive ones) are never part of
+	// the streaming receipt budget, even if no opendirSync calls occur.
+	const readdir = vi.spyOn(fs, "readdirSync");
 	const opendir = vi.spyOn(fs, "opendirSync").mockImplementation((target, options) => {
 		const directory = realOpendirSync(target, options);
 		const bucket = trace[stage ?? "untracked"];
@@ -96,8 +99,11 @@ async function tracePublicationScans(
 		await run(nextStage => {
 			stage = nextStage;
 		});
+		expect(readdir).not.toHaveBeenCalled();
+		for (const [, options] of opendir.mock.calls) expect(options?.recursive).not.toBe(true);
 	} finally {
 		opendir.mockRestore();
+		readdir.mockRestore();
 	}
 	return trace;
 }
@@ -776,7 +782,7 @@ const publicationModes =
 
 for (const mode of publicationModes) {
 	describe(`managed ArtifactManager receipt reconciliation (${mode.label})`, () => {
-		it("measures claim and payload publication scan scope on a warm save", async () => {
+		it.serial("measures claim and payload publication scan scope on a warm save", async () => {
 			await withTempDir("gjc-managed-warm-save-", async dir => {
 				const artifactsDir = path.join(dir, "artifacts");
 				await withForcePathBacked(mode.forcePathBacked, async () => {
@@ -868,7 +874,7 @@ for (const mode of publicationModes) {
 			});
 		});
 
-		it("fails closed when a peer inserts a malformed receipt between claim and body", async () => {
+		it.serial("fails closed when a peer inserts a malformed receipt between claim and body", async () => {
 			for (const malformed of malformedPeerReceipts) {
 				await withTempDir(`gjc-managed-peer-${malformed.kind}-`, async dir => {
 					const artifactsDir = path.join(dir, "artifacts");
