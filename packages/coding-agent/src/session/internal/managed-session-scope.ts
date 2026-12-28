@@ -106,6 +106,7 @@ import {
 	rebindTaskArtifactOwnerDeletionEvidence,
 	sameTaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerDeletionEvidence,
+	type TaskArtifactOwnerRetirementOutcome,
 	type TaskArtifactOwnerStorageContext,
 } from "../task-artifact-owner-codec";
 import { verifyTaskArtifactOwnerPhysicalRetirement } from "../task-artifact-owner-retirement";
@@ -2851,6 +2852,16 @@ function sameDeletionEvidence(
 	if (left === undefined || right === undefined) return left === right;
 	return sameTaskArtifactOwnerDeletionEvidence(left, right);
 }
+function sameRetirementOutcome(
+	left: TaskArtifactOwnerRetirementOutcome | undefined,
+	right: TaskArtifactOwnerRetirementOutcome | undefined,
+): boolean {
+	if (left === undefined || right === undefined) return left === right;
+	if (left.kind !== right.kind || !sameDeletionEvidence(left.evidence, right.evidence)) return false;
+	const { evidence: _leftEvidence, ...leftRest } = left;
+	const { evidence: _rightEvidence, ...rightRest } = right;
+	return deepSame(leftRest, rightRest);
+}
 function readManagedGcPreparedAuthority(
 	scope: ManagedScope,
 	transcriptPath: string,
@@ -4491,7 +4502,7 @@ export async function publishManagedGcSessionRetirementReceipt(
 				if (current.state === "owner_retired") {
 					const existing = current.taskArtifactOwnerRetirementOutcome;
 					const candidate = managedGcReceiptForPublication(scope, receipt, trusted.ownerContext).parsed;
-					if (!existing || !deepSame(existing, candidate.taskArtifactOwnerRetirementOutcome))
+					if (!sameRetirementOutcome(existing, candidate.taskArtifactOwnerRetirementOutcome))
 						throw new Error("task_artifact_owner_continuation_outcome_mismatch");
 					return current;
 				}
@@ -4713,7 +4724,7 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 			)
 				return undefined;
 			expectedArtifactsIdentity = {
-				dev: BigInt(artifacts.dev),
+				dev: canonicalPersistedDeviceId(BigInt(artifacts.dev), managedScopePlatform(scope)),
 				ino: BigInt(artifacts.ino),
 				size: artifacts.size,
 				mtimeNs: BigInt(artifacts.mtimeNs),
@@ -6550,7 +6561,8 @@ function cleanupCompletedRecordMatches(
 		);
 		const ownerEvidence = ownerReceipt.taskArtifactOwnerDeletionEvidence;
 		const ownerOutcome = ownerReceipt.taskArtifactOwnerRetirementOutcome;
-		const reconciled = deepSame(persistedEvidence, ownerEvidence) && deepSame(outcome, ownerOutcome);
+		const reconciled =
+			sameDeletionEvidence(persistedEvidence, ownerEvidence) && sameRetirementOutcome(outcome, ownerOutcome);
 		if (reconciled) {
 			if (record.taskArtifactOwnerRetired !== true || outcome.kind !== "completed") return false;
 		} else {
@@ -6574,7 +6586,11 @@ function cleanupCompletedRecordMatches(
 					ownerEvidence.volumeGuid,
 				);
 				const reboundOutcome = { ...outcome, evidence: reboundEvidence };
-				if (!deepSame(reboundEvidence, ownerEvidence) || !deepSame(reboundOutcome, ownerOutcome)) return false;
+				if (
+					!sameDeletionEvidence(reboundEvidence, ownerEvidence) ||
+					!sameRetirementOutcome(reboundOutcome, ownerOutcome)
+				)
+					return false;
 			} catch {
 				return false;
 			}
