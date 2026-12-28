@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { terminalAssistantFailureCodes } from "../src/sdk/bus/index";
 import { createKindAwareReconciliation } from "../src/sdk/bus/kind-aware-reconciliation";
 import { createReconciliationStore } from "../src/sdk/bus/reconciliation-store";
 import { createInvocationReconciliation } from "../src/sdk/host/session-runtime";
@@ -9,10 +10,57 @@ import { PromptDeadlineManager } from "../src/sdk/prompt-deadline-manager";
 import {
 	failedOutcomePrimaryCode,
 	hasLocalRefusalEvidence,
+	promptFailureCategory,
 	promptFailureMessage,
+	promptFailureRetryability,
 	sanitizeDurablePromptFailure,
 } from "../src/sdk/prompt-failure";
-import { MODEL_UNAVAILABLE_CODE, MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../src/setup/model-onboarding-guidance";
+import {
+	MODEL_UNAVAILABLE_CODE,
+	MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+	markLocalModelRefusal,
+} from "../src/setup/model-onboarding-guidance";
+
+describe("terminal assistant reserved provider code", () => {
+	const reserved = { stopReason: "error", errorCode: MODEL_UNAVAILABLE_CODE };
+
+	test("HTTP 5xx remains transient without a separate transport classifier", () => {
+		const codes = terminalAssistantFailureCodes({
+			stopReason: "error",
+			transportFailure: { providerCode: MODEL_UNAVAILABLE_CODE, status: 503 },
+		});
+		expect(codes).toEqual({
+			localRefusal: false,
+			modelFailureCode: "provider_rejected",
+			providerCode: "provider_http_503",
+		});
+		expect(promptFailureRetryability(promptFailureCategory(codes.providerCode, "agent_failed"))).toBe("transient");
+		for (const errorStatus of [500, 599]) {
+			const codes = terminalAssistantFailureCodes({ ...reserved, errorStatus });
+			expect(codes.providerCode).toBe(`provider_http_${errorStatus}`);
+		}
+	});
+
+	test("a client error or malformed status does not imply a retry", () => {
+		for (const errorStatus of [404, 499, 500.5, 600, "503", NaN, undefined]) {
+			expect(terminalAssistantFailureCodes({ ...reserved, errorStatus }).providerCode).toBe("provider_rejected");
+		}
+	});
+
+	test("explicit transport, local refusal and aborted assistants retain precedence", () => {
+		const failure = { ...reserved, errorStatus: 502 };
+		const transportFailure = { providerCode: "upstream_stream_interrupted" };
+		const explicit = terminalAssistantFailureCodes({ ...failure, transportFailure });
+		expect(explicit.providerCode).toBe(transportFailure.providerCode);
+		expect(terminalAssistantFailureCodes({ ...failure, stopReason: "aborted" }).providerCode).toBeUndefined();
+		markLocalModelRefusal(failure);
+		expect(terminalAssistantFailureCodes(failure)).toEqual({
+			localRefusal: true,
+			modelFailureCode: MODEL_UNAVAILABLE_CODE,
+			providerCode: MODEL_UNAVAILABLE_CODE,
+		});
+	});
+});
 
 const legacyProviderOutcome = {
 	kind: "failed",

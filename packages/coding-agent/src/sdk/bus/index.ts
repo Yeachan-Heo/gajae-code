@@ -288,6 +288,54 @@ export function notificationInboundAdmission(input: {
 	return { outcome: "accept" };
 }
 
+interface TerminalAssistantFailure {
+	stopReason?: unknown;
+	errorCode?: unknown;
+	errorStatus?: unknown;
+	transportFailure?: { providerCode?: unknown; status?: unknown };
+}
+
+function assistantHttpStatus(assistant: TerminalAssistantFailure): number | undefined {
+	for (const field of ["errorStatus", "transportFailure"] as const) {
+		try {
+			const status = field === "errorStatus" ? assistant.errorStatus : assistant.transportFailure?.status;
+			if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) return status;
+		} catch {
+			// An untrusted accessor cannot prevent terminalization or hide the other status source.
+		}
+	}
+	return undefined;
+}
+
+/** Keep the legacy error discriminator separate from the retry classifier. */
+export function terminalAssistantFailureCodes(assistant: TerminalAssistantFailure | undefined): {
+	localRefusal: boolean;
+	modelFailureCode?: string;
+	providerCode: string | undefined;
+} {
+	if (isLocalModelRefusal(assistant)) {
+		return { localRefusal: true, modelFailureCode: MODEL_UNAVAILABLE_CODE, providerCode: MODEL_UNAVAILABLE_CODE };
+	}
+	let providerCode = assistantFailureCode(assistant);
+	if (assistant?.stopReason === "error") {
+		try {
+			if (
+				assistant.errorCode === MODEL_UNAVAILABLE_CODE ||
+				assistant.transportFailure?.providerCode === MODEL_UNAVAILABLE_CODE
+			) {
+				if (promptFailureCategory(providerCode, "agent_failed") !== "provider_transport") {
+					const status = assistantHttpStatus(assistant);
+					providerCode = status !== undefined && status >= 500 ? `provider_http_${status}` : "provider_rejected";
+				}
+				return { localRefusal: false, modelFailureCode: "provider_rejected", providerCode };
+			}
+		} catch {
+			// Untrusted adapter accessors cannot prevent terminalization.
+		}
+	}
+	return { localRefusal: false, providerCode };
+}
+
 const PROMPT_SETTLEMENT_DIAGNOSTIC_ENTRY_LIMIT = 8;
 const PROMPT_SETTLEMENT_DIAGNOSTIC_MAX_AGE_MS = 86_400_000;
 /**
@@ -11449,32 +11497,9 @@ export function createNotificationsExtension(
 				// The provider/agent's own bounded classifier travels on the terminal
 				// assistant message; the phase is finalized against the durable record
 				// (startedAt) when the outcome is claimed.
-				const localRefusal = isLocalModelRefusal(terminalAssistant);
-				if (localRefusal) modelFailureCode = MODEL_UNAVAILABLE_CODE;
-				else if (terminalAssistant?.stopReason === "error") {
-					try {
-						const failure = terminalAssistant as {
-							errorCode?: unknown;
-							transportFailure?: { providerCode?: unknown };
-						};
-						if (
-							failure.errorCode === MODEL_UNAVAILABLE_CODE ||
-							failure.transportFailure?.providerCode === MODEL_UNAVAILABLE_CODE
-						)
-							modelFailureCode = "provider_rejected";
-					} catch {
-						// Untrusted adapter accessors cannot prevent terminalization.
-					}
-				}
-				// Keep the legacy error discriminator separate from the retry classifier.
-				// A provider can send the reserved token alongside a genuine transport failure.
-				let providerCode = localRefusal ? MODEL_UNAVAILABLE_CODE : assistantFailureCode(terminalAssistant);
-				if (
-					modelFailureCode === "provider_rejected" &&
-					promptFailureCategory(providerCode, "agent_failed") !== "provider_transport"
-				) {
-					providerCode = modelFailureCode;
-				}
+				const codes = terminalAssistantFailureCodes(terminalAssistant);
+				modelFailureCode = codes.modelFailureCode;
+				const { localRefusal, providerCode } = codes;
 				outcome = failedPromptOutcome({
 					code: "prompt_failed",
 					provenance: "agent_failed",
