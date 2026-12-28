@@ -79,7 +79,8 @@ export function parsePastedAudioPaths(
 ): PastedAudioPathParseResult | undefined {
 	const platform = options.platform ?? process.platform;
 	const candidates = decodePastedPathCandidates(text, options, MAX_PASTED_AUDIO_COUNT);
-	if (!candidates || candidates.length === 0) return undefined;
+	// A single text path is never proof of a file selection, even with a clipboard-style name.
+	if (!candidates || candidates.length < 2) return undefined;
 
 	const api = pathApi(platform);
 	const cwd = options.cwd ?? process.cwd();

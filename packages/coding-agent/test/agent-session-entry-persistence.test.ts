@@ -8,6 +8,7 @@ import { Settings } from "../src/config/settings";
 import { AgentSession, SessionDisposalIncompleteError } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
+import { bashExecutionToText } from "../src/session/messages";
 import { SessionManager, SessionNearLimitRewriteError } from "../src/session/session-manager";
 import * as titleGenerator from "../src/utils/title-generator";
 
@@ -340,6 +341,32 @@ describe("AgentSession entry persistence", () => {
 		await f.manager.ensureOnDisk();
 		await f.manager.flush();
 		expect(await Bun.file(f.file).text()).toContain("survives");
+	});
+
+	it("records one user Bash save failure without inventing a truncation limit", async () => {
+		const f = await fixture();
+		const persisted = Promise.withResolvers<void>();
+		const notice = "Bash output artifact save failed: artifact save rejected";
+		f.session.recordBashResult(
+			"git diff",
+			{
+				...shellResult("filtered output"),
+				output: `filtered output\n${notice}\n`,
+				artifactFailureDiagnostic: "failed: artifact save rejected",
+			},
+			{ onPersisted: () => persisted.resolve() },
+		);
+		await persisted.promise;
+		const entry = f.manager.getEntries().find(row => row.type === "message" && row.message.role === "bashExecution");
+		if (entry?.type !== "message" || entry.message.role !== "bashExecution") throw new Error("missing Bash row");
+		expect(entry.message.meta?.truncation).toMatchObject({
+			artifactFailureNoticeOwner: "body",
+			noticeOwner: "body",
+		});
+		const text = bashExecutionToText(entry.message);
+		expect(text.match(/artifact save rejected/g)).toHaveLength(1);
+		expect(text).not.toContain("Showing lines");
+		expect(text).not.toContain("Artifact storage failed");
 	});
 
 	it("keeps appendEntry, setLabel, a bash result, and a recap durable after the first message", async () => {
