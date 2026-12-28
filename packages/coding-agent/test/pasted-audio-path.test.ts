@@ -10,15 +10,17 @@ import {
 const CWD = "/workspace";
 
 describe("parsePastedAudioPaths", () => {
-	it("parses a single pasted audio path without reading the filesystem", () => {
-		expect(parsePastedAudioPaths("/workspace/missing.wav\n", { cwd: CWD })).toEqual({
-			kind: "paths",
-			paths: ["/workspace/missing.wav"],
-			requiresConfirmation: true,
-		});
+	it("leaves a single pasted audio or video path undefined", () => {
+		for (const text of [
+			"/workspace/missing.wav\n",
+			"/workspace/clip.mp4",
+			"/workspace/clipboard-2026-12-29-123456-abc-123.webm",
+		]) {
+			expect(parsePastedAudioPaths(text, { cwd: CWD })).toBeUndefined();
+		}
 	});
 
-	it("parses quoted drag paths with spaces and multiple audio files", () => {
+	it("requires confirmation for quoted drag paths with spaces and multiple audio or video files", () => {
 		expect(parsePastedAudioPaths("'/workspace/recordings/first take.wav' /workspace/clip.mp3", { cwd: CWD })).toEqual(
 			{
 				kind: "paths",
@@ -26,77 +28,120 @@ describe("parsePastedAudioPaths", () => {
 				requiresConfirmation: true,
 			},
 		);
+		expect(parsePastedAudioPaths("'/workspace/recordings/first take.mp4' /workspace/clip.mov", { cwd: CWD })).toEqual(
+			{
+				kind: "paths",
+				paths: ["/workspace/recordings/first take.mp4", "/workspace/clip.mov"],
+				requiresConfirmation: true,
+			},
+		);
 	});
 
 	it("parses every supported video extension without reading the filesystem", () => {
 		for (const extension of ["mp4", "mov", "mkv", "m4v", "avi", "wmv", "MP4"]) {
-			const filePath = `/workspace/missing.${extension}`;
-			expect(parsePastedAudioPaths(filePath, { cwd: CWD })).toEqual({
+			const paths = [`/workspace/missing.${extension}`, `/workspace/second.${extension}`];
+			expect(parsePastedAudioPaths(paths.join(" "), { cwd: CWD })).toEqual({
 				kind: "paths",
-				paths: [filePath],
+				paths,
 				requiresConfirmation: true,
 			});
 		}
 	});
 
-	it("parses quoted mixed audio and video paths with spaces", () => {
-		expect(
-			parsePastedAudioPaths("'/workspace/recordings/first take.mp4' /workspace/clip.mov", { cwd: CWD })?.paths,
-		).toEqual(["/workspace/recordings/first take.mp4", "/workspace/clip.mov"]);
+	it("decodes file URLs and escaped spaces in multi-path pastes", () => {
+		expect(parsePastedAudioPaths("file:///workspace/take.wav /workspace/second.wav", { cwd: CWD })).toEqual({
+			kind: "paths",
+			paths: ["/workspace/take.wav", "/workspace/second.wav"],
+			requiresConfirmation: true,
+		});
+		expect(parsePastedAudioPaths("file:///workspace/take%20clip.mp4 /workspace/second.mp4", { cwd: CWD })).toEqual({
+			kind: "paths",
+			paths: ["/workspace/take clip.mp4", "/workspace/second.mp4"],
+			requiresConfirmation: true,
+		});
+		expect(parsePastedAudioPaths(String.raw`/workspace/a\ b.wav /workspace/second.wav`, { cwd: CWD })).toEqual({
+			kind: "paths",
+			paths: ["/workspace/a b.wav", "/workspace/second.wav"],
+			requiresConfirmation: true,
+		});
+		expect(parsePastedAudioPaths(String.raw`/workspace/a\ b.mov /workspace/second.mov`, { cwd: CWD })).toEqual({
+			kind: "paths",
+			paths: ["/workspace/a b.mov", "/workspace/second.mov"],
+			requiresConfirmation: true,
+		});
 	});
 
-	it("decodes file URLs and escaped spaces", () => {
-		expect(parsePastedAudioPaths("file:///workspace/take.wav", { cwd: CWD })?.paths).toEqual(["/workspace/take.wav"]);
-		expect(parsePastedAudioPaths("file:///workspace/take%20clip.mp4", { cwd: CWD })?.paths).toEqual([
-			"/workspace/take clip.mp4",
-		]);
-		expect(parsePastedAudioPaths(String.raw`/workspace/a\ b.wav`, { cwd: CWD })?.paths).toEqual([
-			"/workspace/a b.wav",
-		]);
-		expect(parsePastedAudioPaths(String.raw`/workspace/a\ b.mov`, { cwd: CWD })?.paths).toEqual([
-			"/workspace/a b.mov",
-		]);
-	});
-
-	it("leaves drive-letter and UNC Windows audio and video paths literal on POSIX", () => {
+	it("leaves drive-letter and UNC Windows audio and video paths literal on POSIX in multi-path pastes", () => {
 		for (const text of [
-			String.raw`C:\Users\sam\voice.wav`,
-			String.raw`"C:\Users\Sam\My Music\voice.wav"`,
-			String.raw`'C:\Users\sam\voice.wav'`,
-			String.raw`C:\Users\sam/voice.wav`,
-			"C:/Users/sam/voice.wav",
-			"C:voice.wav",
-			'"C:/Users/Sam/My Music/voice.wav"',
-			String.raw`\\server\share\voice.wav`,
-			String.raw`"\\server\share\voice.wav"`,
-			"//server/share/voice.wav",
+			String.raw`C:\Users\sam\voice.wav /workspace/second.wav`,
+			String.raw`"C:\Users\Sam\My Music\voice.wav" /workspace/second.wav`,
+			String.raw`'C:\Users\sam\voice.wav' /workspace/second.wav`,
+			String.raw`C:\Users\sam/voice.wav /workspace/second.wav`,
+			"C:/Users/sam/voice.wav /workspace/second.wav",
+			"C:voice.wav /workspace/second.wav",
+			'"C:/Users/Sam/My Music/voice.wav" /workspace/second.wav',
+			String.raw`\\server\share\voice.wav /workspace/second.wav`,
+			String.raw`"\\server\share\voice.wav" /workspace/second.wav`,
+			"//server/share/voice.wav /workspace/second.wav",
 			String.raw`/workspace/voice.wav C:\Users\sam\clip.mp3`,
-			String.raw`C:\Users\sam\clip.mp4`,
-			"C:/Users/sam/clip.mp4",
-			String.raw`\\server\share\clip.mp4`,
-			"//server/share/clip.mp4",
-			"/workspace/clip.mp4 C:\\Users\\sam\\clip.mp4",
+			String.raw`C:\Users\sam\clip.mp4 /workspace/second.mp4`,
+			"C:/Users/sam/clip.mp4 /workspace/second.mp4",
+			String.raw`\\server\share\clip.mp4 /workspace/second.mp4`,
+			"//server/share/clip.mp4 /workspace/second.mp4",
+			"/workspace/clip.mp4 C:\\\\Users\\\\sam\\\\clip.mp4",
 		]) {
 			expect(parsePastedAudioPaths(text, { cwd: CWD, platform: "linux" })).toBeUndefined();
 		}
 	});
 
 	it("keeps quoted /mnt paths and native Windows paths parseable", () => {
-		expect(parsePastedAudioPaths('"/mnt/My Music/voice.wav"', { cwd: CWD, platform: "linux" })?.paths).toEqual([
-			"/mnt/My Music/voice.wav",
-		]);
-		expect(parsePastedAudioPaths("'/mnt/recordings/first take.wav'", { cwd: CWD, platform: "linux" })?.paths).toEqual(
-			["/mnt/recordings/first take.wav"],
-		);
-		expect(parsePastedAudioPaths('"/mnt/My Videos/first take.mp4"', { cwd: CWD, platform: "linux" })?.paths).toEqual([
-			"/mnt/My Videos/first take.mp4",
-		]);
 		expect(
-			parsePastedAudioPaths(String.raw`C:\Work\clips\take.mp3`, { cwd: "C:\\Work", platform: "win32" })?.paths,
-		).toEqual([String.raw`C:\Work\clips\take.mp3`]);
+			parsePastedAudioPaths('"/mnt/My Music/voice.wav" /workspace/second.wav', { cwd: CWD, platform: "linux" }),
+		).toEqual({
+			kind: "paths",
+			paths: ["/mnt/My Music/voice.wav", "/workspace/second.wav"],
+			requiresConfirmation: true,
+		});
 		expect(
-			parsePastedAudioPaths(String.raw`C:\Work\clips\take.mp4`, { cwd: "C:\\Work", platform: "win32" })?.paths,
-		).toEqual([String.raw`C:\Work\clips\take.mp4`]);
+			parsePastedAudioPaths("'/mnt/recordings/first take.wav' /workspace/second.wav", {
+				cwd: CWD,
+				platform: "linux",
+			}),
+		).toEqual({
+			kind: "paths",
+			paths: ["/mnt/recordings/first take.wav", "/workspace/second.wav"],
+			requiresConfirmation: true,
+		});
+		expect(
+			parsePastedAudioPaths('"/mnt/My Videos/first take.mp4" /workspace/second.mp4', {
+				cwd: CWD,
+				platform: "linux",
+			}),
+		).toEqual({
+			kind: "paths",
+			paths: ["/mnt/My Videos/first take.mp4", "/workspace/second.mp4"],
+			requiresConfirmation: true,
+		});
+		expect(
+			parsePastedAudioPaths(String.raw`C:\Work\clips\take.mp3 C:\Work\clips\second.mp3`, {
+				cwd: "C:\\Work",
+				platform: "win32",
+			}),
+		).toEqual({
+			kind: "paths",
+			paths: [String.raw`C:\Work\clips\take.mp3`, String.raw`C:\Work\clips\second.mp3`],
+			requiresConfirmation: true,
+		});
+		expect(
+			parsePastedAudioPaths(String.raw`C:\Work\clips\take.mp4 C:\Work\clips\second.mp4`, {
+				cwd: "C:\\Work",
+				platform: "win32",
+			}),
+		).toEqual({
+			kind: "paths",
+			paths: [String.raw`C:\Work\clips\take.mp4`, String.raw`C:\Work\clips\second.mp4`],
+			requiresConfirmation: true,
+		});
 	});
 
 	it("leaves non-media and mixed pastes to literal text", () => {
