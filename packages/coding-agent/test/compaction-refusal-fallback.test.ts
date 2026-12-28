@@ -559,12 +559,16 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 	it("keeps the surfaced refusal when a fallback candidate cannot resolve credentials", async () => {
 		const { currentModel, fallbackModel } = await createSession();
 
-		// Swap the fallback runtime key for a stored credential row, then put
-		// that row into quota backoff: the model stays listed as a candidate
-		// but credential resolution fails before any LLM call.
+		// Replace the fallback runtime key with a stored row whose resolver reports no
+		// key: the model stays listed as a candidate because auth exists, but
+		// credential resolution fails before any LLM call.
 		authStorage.removeRuntimeApiKey(fallbackModel.provider);
 		await authStorage.set(fallbackModel.provider, { type: "api_key", key: "anthropic-token" });
-		await authStorage.invalidateCredentialMatching(fallbackModel.provider, "anthropic-token");
+		const resolveStored = modelRegistry.getApiKeyWithCredentialRowId.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "getApiKeyWithCredentialRowId").mockImplementation(async (model, sessionId, options) => {
+			if (model.provider === fallbackModel.provider) return { apiKey: undefined, credentialRowId: undefined };
+			return resolveStored(model, sessionId, options);
+		});
 
 		const completeSpy = vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
 			if (model.provider === currentModel.provider) {
@@ -582,7 +586,9 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 		expect(error.name).toBe("SummarizationRefusedError");
 		expect((error as Error).message).toContain("Refusal (reasoning_extraction)");
 		expect((error as Error).message).toContain(`${fallbackModel.provider}/${fallbackModel.id}`);
-		expect((error as Error).message).toContain(`No available stored credential for ${fallbackModel.provider}`);
+		expect((error as Error).message).toContain(
+			`Compaction requires usable credentials for ${fallbackModel.provider}/${fallbackModel.id}`,
+		);
 		const providers = completeSpy.mock.calls.map(call => (call[0] as Model).provider);
 		expect(providers.filter(provider => provider === currentModel.provider)).toHaveLength(1);
 		expect(providers.filter(provider => provider === fallbackModel.provider)).toHaveLength(0);

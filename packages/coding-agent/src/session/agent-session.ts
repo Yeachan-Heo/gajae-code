@@ -116,6 +116,7 @@ import type {
 	AttemptScopeRef,
 	AudioAttachment,
 	Context,
+	CredentialBackoffStatus,
 	DeveloperMessage,
 	Effort,
 	ImageContent,
@@ -1173,6 +1174,8 @@ export type AgentSessionEvent =
 			abortSource?: "signal" | "hook";
 			willRetry: boolean;
 			errorMessage?: string;
+			/** The failure already surfaces as an assistant error message; do not also show it as a warning. */
+			failureSurfacedAsMessage?: boolean;
 			/** True when compaction was skipped for a benign reason (no model, no candidates, nothing to compact). */
 			skipped?: boolean;
 			continuationSkipReason?: AutoCompactionContinuationSkipReason;
@@ -11898,6 +11901,9 @@ export class AgentSession {
 					this.#providerRetryMaxAttempts = undefined;
 					this.#managedFallbackProviderAttemptCount = 0;
 					this.#resetConcurrencyWait();
+					this.#modelRegistry.authStorage.recordRequestSucceeded(assistantMsg.provider, this.credentialSessionId, {
+						modelId: assistantMsg.model,
+					});
 				}
 			}
 
@@ -32649,6 +32655,9 @@ export class AgentSession {
 				},
 				handoffSignal,
 			);
+			this.#modelRegistry.authStorage.recordRequestSucceeded(model.provider, this.credentialSessionId, {
+				modelId: model.id,
+			});
 
 			if (handoffSignal.aborted) {
 				throw new Error("Handoff cancelled");
@@ -33248,6 +33257,7 @@ export class AgentSession {
 				continueAfterMaintenance: false,
 				deferHandoffMaintenance: false,
 				signal: maintenanceSignal,
+				failureSurfacedAsMessage: true,
 			});
 			if (isAborted()) return result("aborted");
 			if (compactionStatus.kind === "compacted") return result("compacted", true);
@@ -34630,11 +34640,44 @@ export class AgentSession {
 		return undefined;
 	}
 
+	#compactionCredentialBackoff(candidate: Model, rowId: number | undefined): CredentialBackoffStatus | undefined {
+		if (rowId === undefined) return undefined;
+		const authStorage = this.#modelRegistry.authStorage;
+		const backoff = authStorage.getCredentialBackoff(candidate.provider, rowId, candidate.id);
+		if (!backoff) return undefined;
+		const row = authStorage.listCredentialInventory(candidate.provider).find(entry => entry.id === rowId);
+		if (row?.disabled) return undefined;
+		return backoff;
+	}
+
+	#buildCompactionCredentialBackoffError(candidate: Model, backoff: CredentialBackoffStatus): Error {
+		const until = new Date(backoff.untilMs).toISOString();
+		const cause = backoff.reason === "usage_limit" ? "a usage limit" : "a credential failure";
+		return new Error(
+			`The stored ${candidate.provider} account is temporarily paused after ${cause} until ${until}. ` +
+				"Wait for the pause to end, switch account, or switch model.",
+		);
+	}
+
+	#buildCompactionProviderBackoffError(
+		candidate: Model,
+		providerMessage: string,
+		backoff: CredentialBackoffStatus,
+	): Error {
+		const explanation = this.#buildCompactionCredentialBackoffError(candidate, backoff).message;
+		return new Error(`${providerMessage.replace(/\.?$/, ";")} ${explanation}`);
+	}
+
 	async #resolveCompactionCandidateCredential(
 		candidate: Model,
 		signal?: AbortSignal,
 	): Promise<
-		| { apiKey: string; credentialRowId: number | undefined; authError?: undefined }
+		| {
+				apiKey: string;
+				credentialRowId: number | undefined;
+				credentialInBackoff: boolean;
+				authError?: undefined;
+		  }
 		| { apiKey: undefined; authError: Error }
 	> {
 		const authStorage = this.#modelRegistry.authStorage;
@@ -34650,6 +34693,7 @@ export class AgentSession {
 			resolved = await resolveCurrentSelection();
 			signal?.throwIfAborted();
 		}
+		let credentialInBackoff = false;
 		if (
 			resolved.credentialRowId !== undefined &&
 			!authStorage.isCredentialAvailable(candidate.provider, resolved.credentialRowId, candidate.id)
@@ -34709,16 +34753,28 @@ export class AgentSession {
 				resolved.credentialRowId !== undefined &&
 				!authStorage.isCredentialAvailable(candidate.provider, resolved.credentialRowId, candidate.id)
 			) {
-				return {
-					apiKey: undefined,
-					authError: new Error(`No available stored credential for ${candidate.provider}.`),
-				};
+				const backoff = this.#compactionCredentialBackoff(candidate, resolved.credentialRowId);
+				if (!backoff) {
+					return {
+						apiKey: undefined,
+						authError: new Error(`No available stored credential for ${candidate.provider}.`),
+					};
+				}
+				if (this.#hasManagedFallbackCredentialPin(candidate.provider)) {
+					return { apiKey: undefined, authError: this.#buildCompactionCredentialBackoffError(candidate, backoff) };
+				}
+				// Normal requests already fall back to a blocked credential when every
+				// stored account is in backoff. Let compaction try that same credential
+				// once instead of refusing locally while turns keep working.
+				credentialInBackoff = true;
 			}
 		}
 		const apiKey = resolved.apiKey;
-		if (!apiKey) return { apiKey: undefined, authError: this.#buildCompactionAuthError(candidate) };
+		if (!apiKey) {
+			return { apiKey: undefined, authError: this.#buildCompactionCredentialResolutionError(candidate) };
+		}
 		signal?.throwIfAborted();
-		return { apiKey, credentialRowId: resolved.credentialRowId, authError: undefined };
+		return { apiKey, credentialRowId: resolved.credentialRowId, credentialInBackoff, authError: undefined };
 	}
 
 	async #resolveCompactionCandidate(
@@ -34732,6 +34788,7 @@ export class AgentSession {
 		| {
 				apiKey: string;
 				credentialRowId: number | undefined;
+				credentialInBackoff: boolean;
 				authError?: undefined;
 				credentialSnapshot?: Required<ProviderSendCredentialSnapshot>;
 		  }
@@ -34761,6 +34818,12 @@ export class AgentSession {
 			return false;
 		}
 		return /auth_unavailable|no auth available/i.test(error.message);
+	}
+
+	#buildCompactionCredentialResolutionError(candidate: Model): Error {
+		const base = this.#buildCompactionAuthError(candidate);
+		if (this.#modelRegistry.authStorage.hasAuth(candidate.provider, this.credentialSessionId)) return base;
+		return new Error(`No available stored credential for ${candidate.provider}. ${base.message}`);
 	}
 
 	#buildCompactionAuthError(candidate?: Model): Error {
@@ -35172,7 +35235,7 @@ export class AgentSession {
 			try {
 				const liveProviderContext =
 					options?.buildProviderContext ?? this.#compactionProviderContextForCandidate(candidate);
-				return await compact(preparation, candidate, apiKey, customInstructions, signal, {
+				const result = await compact(preparation, candidate, apiKey, customInstructions, signal, {
 					...options,
 					...this.#maintenanceProviderTransport(),
 					...this.#nativeCompactionRequestOptions(candidate),
@@ -35187,6 +35250,11 @@ export class AgentSession {
 					),
 					...(onProviderDispatch ? { onProviderDispatch } : {}),
 				});
+				this.#modelRegistry.authStorage.recordRequestSucceeded(candidate.provider, this.credentialSessionId, {
+					rowId: resolved.credentialRowId,
+					modelId: candidate.id,
+				});
+				return result;
 			} catch (error) {
 				if (isLocalDispatchRefusalError(error)) throw error;
 				if (error instanceof SummarizationRefusedError) {
@@ -35304,6 +35372,8 @@ export class AgentSession {
 			remoteInput?: boolean;
 			/** Suppress fresh-audit carry-forward for an unrelated incoming user root. */
 			suppressAuditContext?: boolean;
+			/** The failed maintenance run surfaces its error as a synthetic assistant message. */
+			failureSurfacedAsMessage?: boolean;
 		},
 	): Promise<AutoCompactionTerminalStatus> {
 		if (this.#isDisposed || this.#sessionAdmissionClosing) return Promise.resolve({ kind: "skipped" });
@@ -35328,6 +35398,8 @@ export class AgentSession {
 			remoteInput?: boolean;
 			/** Suppress fresh-audit carry-forward for an unrelated incoming user root. */
 			suppressAuditContext?: boolean;
+			/** The failed maintenance run surfaces its error as a synthetic assistant message. */
+			failureSurfacedAsMessage?: boolean;
 		},
 	): Promise<AutoCompactionTerminalStatus> {
 		const compactionSettings = this.settings.getGroup("compaction");
@@ -35662,7 +35734,7 @@ export class AgentSession {
 			} else {
 				// The hook was registered but did not supply a compaction, so the model
 				// path is now required and cannot proceed without usable credentials.
-				if (availableModels.length === 0) throw this.#buildCompactionAuthError(this.model);
+				if (availableModels.length === 0) throw this.#buildCompactionCredentialResolutionError(this.model);
 				// Agent-level providers refuse maintenance calls by contract, so they
 				// can only add a guaranteed refusal to the failure list — never spend a
 				// call on one while a text-model candidate exists. The pre-flight
@@ -35751,6 +35823,7 @@ export class AgentSession {
 					let apiKey = resolved.apiKey;
 					let credentialRowId = resolved.credentialRowId;
 					let credentialSnapshot = resolved.credentialSnapshot;
+					const credentialInitiallyInBackoff = resolved.credentialInBackoff;
 					// Every key this candidate was called with, withheld by value from its displayed failure.
 					const triedApiKeys = [apiKey];
 					const usageLimitedRowIds = new Set<number>();
@@ -35817,7 +35890,8 @@ export class AgentSession {
 								break;
 							}
 							const retryAfterMs = this.#parseRetryAfterMsFromError(message);
-							if (isUsageLimitError(message)) {
+							const usageLimit = isUsageLimitError(message);
+							if (usageLimit) {
 								usageLimitedApiKeys.add(apiKey);
 								const rotatedCredential = await this.#rotateCompactionCredentialAfterUsageLimit(
 									candidate,
@@ -35837,6 +35911,28 @@ export class AgentSession {
 										model: `${candidate.provider}/${candidate.id}`,
 									});
 									continue;
+								}
+								if (credentialInitiallyInBackoff) {
+									// The account was already in backoff before this attempt; trying it
+									// once is the fallback, not a new rotation, so never enter a retry loop.
+									const backoff = this.#compactionCredentialBackoff(candidate, credentialRowId);
+									const failure = backoff
+										? this.#buildCompactionProviderBackoffError(candidate, message, backoff)
+										: error;
+									lastError = failure;
+									previousCandidate = candidate;
+									previousFailure = failure;
+									recordCandidateFailure(
+										candidate,
+										failure instanceof Error ? failure.message : message,
+										error,
+										this.#classifyCompactionCandidateFailure(
+											candidate,
+											failure instanceof Error ? failure.message : message,
+										),
+										triedApiKeys,
+									);
+									break;
 								}
 							}
 							const shouldRetry =
@@ -35903,6 +35999,10 @@ export class AgentSession {
 					}
 
 					if (compactResult) {
+						this.#modelRegistry.authStorage.recordRequestSucceeded(candidate.provider, this.credentialSessionId, {
+							rowId: credentialRowId,
+							modelId: candidate.id,
+						});
 						break;
 					}
 				}
@@ -36053,6 +36153,7 @@ export class AgentSession {
 					reason === "overflow"
 						? `Context overflow recovery failed: ${errorMessage}`
 						: `Auto-compaction failed: ${errorMessage}`,
+				...(options?.failureSurfacedAsMessage ? { failureSurfacedAsMessage: true } : {}),
 			});
 			return { kind: "failed", errorMessage };
 		} finally {
@@ -39972,6 +40073,11 @@ export class AgentSession {
 			}
 			if (!assistantMessage) throw new Error("Ephemeral turn ended without a final message");
 			args.signal?.throwIfAborted();
+			if (assistantMessage.stopReason !== "error" && assistantMessage.stopReason !== "aborted") {
+				this.#modelRegistry.authStorage.recordRequestSucceeded(model.provider, this.credentialSessionId, {
+					modelId: model.id,
+				});
+			}
 			if (
 				!callerOwnsRosterClaim &&
 				rosterClaim &&
@@ -42278,6 +42384,9 @@ export class AgentSession {
 				if (result.error) {
 					throw new Error(result.error);
 				}
+				this.#modelRegistry.authStorage.recordRequestSucceeded(model.provider, this.credentialSessionId, {
+					modelId: model.id,
+				});
 				summaryText = result.summary;
 				summaryDetails = {
 					readFiles: result.readFiles || [],

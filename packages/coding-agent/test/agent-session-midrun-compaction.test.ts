@@ -1678,6 +1678,7 @@ describe("AgentSession mid-run compaction (issue #2035)", () => {
 				event.type === "auto_compaction_end" && event.errorMessage !== undefined,
 		);
 		expect(compactionFailure?.errorMessage).toContain("Summarization failed: not found");
+		expect(compactionFailure?.failureSurfacedAsMessage).toBe(true);
 		expect(
 			loop.session.messages.some(
 				message =>
