@@ -5,17 +5,21 @@ import { createHash, randomUUID } from "node:crypto";
  * Preserves Q26 admit/first-terminal/capacity semantics; indexes and caps are per-kind.
  */
 
+import { isLocalModelRefusal, markLocalModelRefusal } from "../../setup/model-onboarding-guidance";
 import { PreflightAdmissionLedger } from "../preflight-admissions";
 import {
 	failedPromptOutcome,
 	failureEvidence,
 	failureProviderDiagnostic,
+	hasLocalRefusalEvidence,
+	hasLocalRefusalProvenance,
 	isPreservedProviderFailure,
 	type PromptFailureEvidence,
 	providerDiagnosticField,
 	publicTerminalOutcome,
 	refusalNotAdmitted,
 	rephaseFailedOutcome,
+	sanitizeDurablePromptFailure,
 	sanitizePromptFailure,
 } from "../prompt-failure";
 import type {
@@ -82,6 +86,7 @@ const normalizeTerminalOutcome = (
 			code: candidate.code as SdkPromptFailureCode,
 			provenance: candidate.provenance as "agent_failed" | "deadline",
 			...(typeof candidate.providerCode === "string" ? { providerCode: candidate.providerCode } : {}),
+			localRefusal: hasLocalRefusalEvidence(candidate),
 			evidence,
 			...providerDiagnosticField(candidate.providerDiagnostic),
 		});
@@ -103,6 +108,7 @@ const failedOutcomeForError = (
 			: error.code !== "prompt_failed"
 				? { providerCode: error.code }
 				: {}),
+		localRefusal: hasLocalRefusalProvenance(error),
 		evidence,
 		...providerDiagnosticField(providerDiagnostic),
 	});
@@ -151,6 +157,23 @@ const isDeadlineOutcome = (outcome: SdkPromptTerminalOutcome | undefined): boole
 
 const isProviderFailureOutcome = (outcome: SdkPromptTerminalOutcome | undefined): boolean =>
 	outcome?.kind === "failed" && outcome.provenance === "agent_failed";
+
+/**
+ * Build a steer error record from a sanitized failure, keeping the pre-admission
+ * marker and restoring the local model refusal identity lost when the sanitized
+ * object is cloned.
+ */
+const steerErrorProjection = (
+	sanitized: { code: string; message: string },
+	source: unknown,
+): { code: string; message: string; admitted?: false } => {
+	const projection = {
+		...sanitized,
+		...(refusalNotAdmitted(source) ? { admitted: false as const } : {}),
+	};
+	if (isLocalModelRefusal(sanitized)) markLocalModelRefusal(projection);
+	return projection;
+};
 
 export type { ReconciliationKind };
 
@@ -239,6 +262,16 @@ export interface KindAwareReconciliation {
 		status: "accepted" | "rejected" | "uncertain",
 		error?: unknown,
 	): Promise<SteerReconciliationResult>;
+	/**
+	 * Record an accepted/queued steer's later execution refusal as its terminal rejection.
+	 * A refusal only settles the reservation it was issued for: an evicted clientRef or one
+	 * reused by another correlation is left untouched and yields undefined.
+	 */
+	refuseSteer(
+		clientRef: string,
+		error: unknown,
+		correlation: PromptCorrelation,
+	): Promise<SteerReconciliationResult | undefined>;
 	lookupSteer(
 		selector: string | { commandId?: string; turnId?: string; clientRef?: string },
 	): SteerReconciliationResult | { clientRef?: string; status: "unknown" };
@@ -377,12 +410,28 @@ export function createKindAwareReconciliation(
 			if (record.status !== "dispatching") return { value: steerResult(record), changed: false };
 			record.status = status;
 			record.settledAt = now();
-			if (status !== "accepted")
-				record.error = {
-					...sanitizePromptFailure(error),
-					...(refusalNotAdmitted(error) ? { admitted: false as const } : {}),
-				};
+			if (status !== "accepted") record.error = steerErrorProjection(sanitizePromptFailure(error), error);
 			if (status === "rejected") record.rejectionProvenance = STEER_PRE_SEND_REJECTION_PROVENANCE;
+			cleanupRecords(candidate);
+			return { value: steerResult(record), changed: true };
+		});
+
+	const refuseSteer = async (clientRef: string, error: unknown, correlation: PromptCorrelation) =>
+		await queueMutation(candidate => {
+			const record = candidate.get(steerKey(clientRef));
+			if (
+				record?.kind !== "steer" ||
+				record.commandId !== correlation.commandId ||
+				record.turnId !== correlation.turnId
+			)
+				return { value: undefined, changed: false };
+			if (record.status === "rejected") return { value: steerResult(record), changed: false };
+			record.status = "rejected";
+			record.settledAt = now();
+			record.error = steerErrorProjection(sanitizePromptFailure(error), error);
+			// refuseSteer records a proved run-start refusal (the promoted steer never ran),
+			// so it is a definite rejection that survives restart like a pre-send refusal.
+			record.rejectionProvenance = STEER_PRE_SEND_REJECTION_PROVENANCE;
 			cleanupRecords(candidate);
 			return { value: steerResult(record), changed: true };
 		});
@@ -1015,16 +1064,8 @@ export function createKindAwareReconciliation(
 					};
 					let hydrated: DurableReconciliationRecord;
 					if (record.kind === "steer") {
-						const sanitized = record.error === undefined ? undefined : sanitizePromptFailure(record.error);
-						const safeError =
-							sanitized === undefined
-								? undefined
-								: {
-										...sanitized,
-										...((record.error as { admitted?: unknown } | undefined)?.admitted === false
-											? { admitted: false as const }
-											: {}),
-									};
+						const sanitized = record.error === undefined ? undefined : sanitizeDurablePromptFailure(record.error);
+						const safeError = sanitized === undefined ? undefined : steerErrorProjection(sanitized, record.error);
 						if (
 							record.error !== undefined &&
 							(safeError?.code !== record.error.code ||
@@ -1059,7 +1100,7 @@ export function createKindAwareReconciliation(
 						hydrated = {
 							...rest,
 							...diagnosticField,
-							...(record.error === undefined ? {} : { error: sanitizePromptFailure(record.error) }),
+							...(record.error === undefined ? {} : { error: sanitizeDurablePromptFailure(record.error) }),
 							outcome: safeOutcome(record.outcome),
 							pendingOutcome: safeOutcome(record.pendingOutcome),
 						};
@@ -1129,6 +1170,7 @@ export function createKindAwareReconciliation(
 		hydrateFromStore,
 		reserveSteer,
 		settleSteer,
+		refuseSteer,
 		lookupSteer,
 		drain,
 	};

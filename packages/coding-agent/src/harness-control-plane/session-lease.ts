@@ -395,6 +395,16 @@ export async function readLease(root: string, sessionId: string): Promise<Sessio
 	}
 }
 
+/** Serialize offline state changes against takeover, never against an active owner. */
+export async function withNoLiveOwner(root: string, sessionId: string, write: () => Promise<void>): Promise<boolean> {
+	return withLeaseMutationLock(root, sessionId, async () => {
+		const status = classifyLeaseStatus(await readLease(root, sessionId));
+		if (status !== "missing" && status !== "dead") return false;
+		await write();
+		return true;
+	});
+}
+
 /** Publish the socket record only while this identity still holds the lease. */
 export async function publishOwnerSocketRecord(
 	root: string,
