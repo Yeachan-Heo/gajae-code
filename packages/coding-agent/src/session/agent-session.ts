@@ -209,8 +209,10 @@ import { createBtwStatusSanitizer, projectBtwVisibleText } from "./btw-projectio
 import {
 	composeProviderDispatchCallbacks,
 	createProviderSendFreshness,
+	currentCapturedModelRow,
 	type ProviderSendCredentialSnapshot,
 	resolveProviderSendCredential,
+	sameModelConfiguration,
 } from "./provider-send-freshness";
 import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHandle } from "./session-work-lease";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
@@ -29163,16 +29165,6 @@ export class AgentSession {
 		return updated;
 	}
 
-	/** Whether two rows configure the same request, ignoring a registry-generated `Authorization`. */
-	#sameModelConfiguration(left: Model, right: Model): boolean {
-		if (left === right) return true;
-		const registry = this.#modelRegistry;
-		return util.isDeepStrictEqual(
-			{ ...left, headers: registry.getRequestHeaders(left, undefined) },
-			{ ...right, headers: registry.getRequestHeaders(right, undefined) },
-		);
-	}
-
 	/**
 	 * How the current catalog stands toward `model`. Only rows this session's registry published
 	 * are checked: a handle it never published belongs to its caller and is left alone. A row that
@@ -29184,18 +29176,13 @@ export class AgentSession {
 	#catalogBinding(model: Model): Model | "current" | "unavailable" | "incompatible" {
 		const registry = this.#modelRegistry;
 		if (registry.isCatalogModel?.(model) !== true) return "current";
-		const row =
-			registry.isResolverAliasModel?.(model) === true
-				? registry.getCurrentResolverAliasRow(model, this.credentialSessionId, { allowMissingCredential: true })
-				: registry.getCurrentModelRow(model.provider, model.id, this.credentialSessionId, {
-						allowMissingCredential: true,
-					});
+		const row = currentCapturedModelRow(registry, model, this.credentialSessionId);
 		if (!row)
 			return registry.isModelBlockedBySessionPin(model, this.credentialSessionId) ? "incompatible" : "unavailable";
 		if (row === model) return "current";
 		let verdict = this.#catalogBindingVerdicts.get(model);
 		if (verdict?.row !== row) {
-			verdict = { row, same: this.#sameModelConfiguration(model, row) };
+			verdict = { row, same: sameModelConfiguration(this.#modelRegistry, model, row) };
 			this.#catalogBindingVerdicts.set(model, verdict);
 		}
 		if (verdict.same) return "current";
@@ -29389,7 +29376,7 @@ export class AgentSession {
 				registry.savedModelCommitGeneration !== commitGeneration ||
 				registry.hasPendingSavedModelCommit() ||
 				typeof currentBinding === "string" ||
-				(currentBinding !== candidate && !this.#sameModelConfiguration(currentBinding, candidate))
+				(currentBinding !== candidate && !sameModelConfiguration(this.#modelRegistry, currentBinding, candidate))
 			) {
 				retry();
 				continue;
@@ -35287,7 +35274,9 @@ export class AgentSession {
 		const registry = this.#modelRegistry;
 		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) return refusal;
 		const row = registry.getCredentialDiagnosticRow(model, this.credentialSessionId);
-		return row && this.#sameModelConfiguration(model, row) ? this.#buildCompactionAuthError(model) : refusal;
+		return row && sameModelConfiguration(this.#modelRegistry, model, row)
+			? this.#buildCompactionAuthError(model)
+			: refusal;
 	}
 
 	#buildCompactionAuthError(candidate?: Model): Error {
@@ -40485,52 +40474,40 @@ export class AgentSession {
 			// Registry rebinding and freshness checks apply only to models this registry published.
 			// Caller-owned models are authoritative as supplied and may have no catalog row (or may
 			// share a provider/id with one while keeping custom endpoint and model settings).
-			const isRegistryModel = (selected: Model): boolean => this.#modelRegistry.isCatalogModel?.(selected) === true;
-			const resolveCurrentModel = (selected: Model): Model => {
-				if (!isRegistryModel(selected)) return selected;
-				if (typeof this.#modelRegistry.find !== "function") return selected;
-				const current = this.#modelRegistry.find(selected.provider, selected.id, this.credentialSessionId);
-				if (!current) {
-					throw new Error(
-						`Model ${selected.provider}/${selected.id} is no longer available after provider configuration changed; retry this background request.`,
-					);
-				}
-				return current;
-			};
-			// Message preparation yields to extension and context transforms. Acquire the dispatch
-			// lease first, then bind the selected model and its credential to one catalog
-			// generation before dispatch so a reloaded endpoint never receives the new provider key.
-			const effectiveModel = resolveCurrentModel(model);
-			const ownsEffectiveModel = isRegistryModel(effectiveModel);
-			const generationBeforeCredential = ownsEffectiveModel
-				? this.#modelRegistry.getCatalogGeneration?.()
-				: undefined;
+			const registry = this.#modelRegistry;
+			const owned = registry.isCatalogModel?.(model) === true;
+			const scope = this.credentialSessionId;
+			// Always resolve against the original selection, never a fuzzy match or a replacement alias.
+			const resolveCaptured = () => (owned ? currentCapturedModelRow(registry, model, scope) : model);
+			const effectiveModel = resolveCaptured();
+			if (!effectiveModel || effectiveModel.api !== model.api || (owned && !registry.isCatalogModel(effectiveModel)))
+				throw new ModelUnavailableError(model);
+			const generationBeforeCredential = owned ? registry.getCatalogGeneration() : undefined;
+			if (!sameModelConfiguration(registry, model, effectiveModel)) {
+				// A discovered row can be an old cache entry rebased onto the new endpoint. Do not
+				// queue discovery under a dispatch lease: a pending save may be waiting for us.
+				const verified = await registry.hasCurrentModelEvidence(effectiveModel, scope);
+				args.signal?.throwIfAborted();
+				this.#assertSessionAdmissionOpen();
+				if (!verified || registry.getCatalogGeneration() !== generationBeforeCredential)
+					throw new ModelUnavailableError(model);
+			}
 			const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
-				this.#modelRegistry,
+				registry,
 				effectiveModel,
-				() => this.#modelRegistry.getApiKey(effectiveModel, this.credentialSessionId),
+				() => registry.getApiKey(effectiveModel, scope),
 			);
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
 			if (!apiKey) throw new Error(`No API key for ${effectiveModel.provider}/${effectiveModel.id}`);
-			const generationAfterCredential = ownsEffectiveModel
-				? this.#modelRegistry.getCatalogGeneration?.()
-				: undefined;
-			const currentModel = resolveCurrentModel(effectiveModel);
-			// Compare headers with the resolved credential normalized into both sides: a resolver alias
-			// re-resolves to a fresh clone whose headers object is not the one getApiKey() bound.
-			const currentHeaders =
-				typeof this.#modelRegistry.getRequestHeaders === "function"
-					? this.#modelRegistry.getRequestHeaders(currentModel, apiKey)
-					: currentModel.headers;
+			const currentModel = resolveCaptured();
 			if (
-				ownsEffectiveModel &&
-				((generationBeforeCredential !== undefined && generationAfterCredential !== generationBeforeCredential) ||
-					(currentModel !== effectiveModel &&
-						(currentModel.provider !== effectiveModel.provider ||
-							currentModel.api !== effectiveModel.api ||
-							currentModel.baseUrl !== effectiveModel.baseUrl ||
-							!util.isDeepStrictEqual(effectiveModel.headers, currentHeaders))))
+				!currentModel ||
+				this.credentialSessionId !== scope ||
+				!sameModelConfiguration(registry, effectiveModel, currentModel) ||
+				(owned &&
+					!util.isDeepStrictEqual(effectiveModel.headers, registry.getRequestHeaders(currentModel, apiKey))) ||
+				(owned && registry.getCatalogGeneration() !== generationBeforeCredential)
 			) {
 				throw new Error(
 					"Provider configuration changed while preparing this background request; retry the request.",

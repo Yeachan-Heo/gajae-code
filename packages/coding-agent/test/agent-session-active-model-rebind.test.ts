@@ -1688,6 +1688,41 @@ describe("AgentSession active model rebind after a provider configuration change
 			expect(b.hits.count).toBe(0);
 		});
 
+		for (const purpose of ["btw", "background"] as const) {
+			it(`admits ${purpose} across omitted optional fields but refuses a changed OAuth setting`, async () => {
+				const a = endpoint();
+				const { session, registry } = await sdkSetup(a.url);
+				const model = session.model;
+				if (!model) throw new Error("Expected a selected catalog model");
+				const ask = () =>
+					purpose === "btw"
+						? session.runEphemeralTurn({
+								purpose,
+								turn: {
+									question: "side?",
+									scope: session.createBtwConversationScope("Answer the side question."),
+								},
+							})
+						: session.runEphemeralTurn({ promptText: "side?", ircRosterClaim: null });
+				const rebuilt: Model = { ...model, longContextPricing: undefined };
+				if (Object.hasOwn(model, "longContextPricing")) delete rebuilt.longContextPricing;
+				const published = registry.isCatalogModel.bind(registry);
+				const ownership = vi
+					.spyOn(registry, "isCatalogModel")
+					.mockImplementation(row => row === rebuilt || published(row));
+				const lookup = vi.spyOn(registry, "getCurrentModelRow").mockReturnValue(rebuilt);
+				try {
+					await expect(ask()).resolves.toMatchObject({ replyText: "ok" });
+					lookup.mockReturnValue({ ...rebuilt, isOAuth: !model.isOAuth });
+					await expect(ask()).rejects.toThrow(unavailableMessage);
+					expect(a.hits.count).toBe(1);
+				} finally {
+					lookup.mockRestore();
+					ownership.mockRestore();
+				}
+			});
+		}
+
 		it("holds a /btw submitted during a save, then refuses its superseded scope model", async () => {
 			const a = endpoint();
 			const b = endpoint();
