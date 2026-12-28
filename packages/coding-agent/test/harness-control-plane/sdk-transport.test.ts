@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { createSdkSessionTransport, ownedHarnessSessionForTest } from "../../src/harness-control-plane/sdk-transport";
-import type { SdkClient } from "../../src/sdk/client";
+import { type SdkClient, SdkClientError } from "../../src/sdk/client";
 import { TURN_PROMPT_CORRELATION_CAPABILITY } from "../../src/sdk/prompt-status";
 
 type Responses = {
@@ -209,6 +209,22 @@ describe("SDK harness transport response validation", () => {
 			admitted: false,
 		});
 		expect(controlCalls).toHaveLength(0);
+	});
+
+	it("propagates a synchronous SDK send failure as an explicit no-handoff rejection", async () => {
+		const sdkTransport = await transport();
+		controlHandler = async () => {
+			throw new SdkClientError("unavailable", "SDK WebSocket send failed", new Error("EPIPE"), undefined, {
+				transport: true,
+				admitted: false,
+			});
+		};
+		await expect(sdkTransport.sendPrompt("hello", { clientRef: "client-ref" })).rejects.toMatchObject({
+			name: "SdkClientError",
+			code: "unavailable",
+			transport: true,
+			admitted: false,
+		});
 	});
 
 	it("requires the accepted commandId on a live agent_start and ignores unrelated turns", async () => {

@@ -340,6 +340,45 @@ describe("RuntimeOwner (in-process integration)", () => {
 		expect(transport.cursor).toBe(0);
 	});
 
+	it("keeps a pre-durability v2 owner-vanished state fenced through recovery and restore", async () => {
+		const transport = new FakeTransport();
+		const init = Bun.spawnSync(["git", "init"], { cwd: root, stdout: "pipe", stderr: "pipe" });
+		expect(init.exitCode).toBe(0);
+		await writeSessionState(root, {
+			...seedState(root),
+			schemaVersion: 2,
+			lifecycle: "blocked",
+			blockers: ["owner-vanished:dirty"],
+		});
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+
+		const fenced = await readSessionState(root, SID);
+		expect(fenced?.schemaVersion).toBe(SESSION_SCHEMA_VERSION);
+		expect(fenced?.lifecycle).toBe("blocked");
+		expect(fenced?.blockers).toContain("owner-vanished:dirty");
+		expect(fenced?.blockers).toContain("dispatch-outcome-unknown");
+
+		const recovered = (await callEndpoint(info.socketPath, { verb: "recover", input: {} })) as Record<
+			string,
+			unknown
+		>;
+		expect(recovered.ok).toBe(false);
+		expect(recovered.evidence).toMatchObject({ reason: "dispatch-outcome-unknown" });
+		const persisted = await readSessionState(root, SID);
+		expect(persisted?.lifecycle).toBe("blocked");
+		expect(persisted?.blockers).toContain("owner-vanished:dirty");
+		expect(persisted?.blockers).toContain("dispatch-outcome-unknown");
+
+		const refused = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "must not redispatch v2 work" },
+		})) as Record<string, unknown>;
+		expect(refused.ok).toBe(false);
+		expect(refused.evidence).toMatchObject({ accepted: false, submitted: false, reason: "dispatch-outcome-unknown" });
+		expect(transport.cursor).toBe(0);
+	});
+
 	it("retirement joins an in-flight submit before persisting retired", async () => {
 		const transport = new FakeTransport();
 		const sendStarted = Promise.withResolvers<void>();

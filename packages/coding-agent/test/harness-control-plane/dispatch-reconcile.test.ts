@@ -20,6 +20,7 @@ import {
 	type SessionHandle,
 	type SessionState,
 } from "../../src/harness-control-plane/types";
+import { SdkClientError } from "../../src/sdk/client/client";
 
 class DurableHostTransport implements HarnessSessionTransport {
 	cursor = 0;
@@ -327,6 +328,86 @@ describe("durable harness dispatch reconciliation", () => {
 		expect((retried.evidence as Record<string, unknown>).accepted).toBe(true);
 		expect(transport.hostExecutions).toBe(1);
 		expect((await readSessionState(root, SID))?.pendingDispatch?.phase).toBe("acknowledged");
+	});
+
+	it("clears a dispatch intent for a synchronous pre-handoff SDK send failure", async () => {
+		const transport = new DurableHostTransport();
+		transport.nonAdmissionError = new SdkClientError(
+			"unavailable",
+			"SDK WebSocket send failed",
+			new Error("EPIPE"),
+			undefined,
+			{ transport: true, admitted: false },
+		);
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+
+		const failed = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "retry after synchronous send failure" },
+		})) as Record<string, unknown>;
+		expect(failed.ok).toBe(false);
+		expect(failed.evidence).toMatchObject({
+			accepted: false,
+			submitted: false,
+			reason: "prompt-not-admitted",
+			errorCode: "unavailable",
+		});
+		expect(failed.nextAllowedActions).toContainEqual({ verb: "submit", available: true });
+		const cleared = await readSessionState(root, SID);
+		expect(cleared?.pendingDispatch).toBeUndefined();
+		expect(cleared?.blockers).toEqual([]);
+		expect(cleared?.lifecycle).toBe("started");
+		expect(transport.reconcileCalls).toBe(0);
+		expect(transport.hostExecutions).toBe(0);
+
+		const retried = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "retry after synchronous send failure" },
+		})) as Record<string, unknown>;
+		expect(retried.ok).toBe(true);
+		expect((retried.evidence as Record<string, unknown>).accepted).toBe(true);
+		expect(transport.hostExecutions).toBe(1);
+	});
+
+	it("keeps an uncertain-after-send SDK failure fenced as an unknown dispatch", async () => {
+		const transport = new DurableHostTransport();
+		transport.onSend = async () => {
+			throw new SdkClientError(
+				"uncertain_after_send",
+				"SDK request outcome is uncertain after the frame was sent.",
+				{ id: "request-id", operation: "turn.prompt" },
+			);
+		};
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+
+		const failed = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "uncertain send" },
+		})) as Record<string, unknown>;
+		expect(failed.ok).toBe(false);
+		expect(failed.evidence).toMatchObject({
+			accepted: false,
+			submitted: false,
+			reason: "dispatch-outcome-unknown",
+		});
+		await waitFor(async () => {
+			const current = await readSessionState(root, SID);
+			return current?.blockers.includes("dispatch-outcome-unknown") === true;
+		});
+		const state = await readSessionState(root, SID);
+		expect(state?.lifecycle).toBe("blocked");
+		expect(state?.blockers).toContain("dispatch-outcome-unknown");
+		expect(state?.pendingDispatch?.phase).toBe("intent");
+
+		const refused = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "must not redispatch uncertain send" },
+		})) as Record<string, unknown>;
+		expect(refused.ok).toBe(false);
+		expect(refused.evidence).toMatchObject({ reason: "dispatch-outcome-unknown" });
+		expect(transport.sendCalls).toBe(1);
 	});
 
 	it("keeps busy preflight zero-send and retryable", async () => {
@@ -705,6 +786,40 @@ describe("durable harness dispatch reconciliation", () => {
 			input: { prompt: "again" },
 		})) as Record<string, unknown>;
 		expect(submit.ok).toBe(false);
+		expect(transport.sendCalls).toBe(0);
+	});
+
+	it("fences a pre-durability v2 submit-ready state without an intent before dispatch", async () => {
+		await writeSessionState(root, {
+			...seedState(root),
+			schemaVersion: 2,
+			lifecycle: "observing",
+		});
+		const transport = new DurableHostTransport();
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+
+		expect(transport.sendCalls).toBe(0);
+		expect(transport.reconcileCalls).toBe(0);
+		const state = await readSessionState(root, SID);
+		expect(state?.schemaVersion).toBe(SESSION_SCHEMA_VERSION);
+		expect(state?.lifecycle).toBe("blocked");
+		expect(state?.blockers).toContain("dispatch-outcome-unknown");
+		const events = await readEvents(root, SID, 0);
+		expect(events.find(event => event.kind === "dispatch_reconcile_unresolved")).toMatchObject({
+			severity: "critical",
+			evidence: { reason: "legacy-dispatch-ambiguous", schemaVersion: 2 },
+		});
+		const refused = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "ambiguous v2 retry" },
+		})) as Record<string, unknown>;
+		expect(refused.ok).toBe(false);
+		expect(refused.evidence).toMatchObject({
+			accepted: false,
+			submitted: false,
+			reason: "dispatch-outcome-unknown",
+		});
 		expect(transport.sendCalls).toBe(0);
 	});
 

@@ -276,11 +276,13 @@ export interface EventEnvelope<E = Record<string, unknown>> {
 }
 
 /**
- * v2 marks session state written by an owner that persists dispatch intent before sending.
- * v1 state with no dispatch identity cannot distinguish a crashed pre-send from an in-flight
- * legacy prompt, so startup fences legacy submit-ready states rather than risking duplicate work.
+ * v3 marks session state written by an owner that publishes crash-durable dispatch intent
+ * (staged file and containing directory synced) before sending. v2 only renamed an unsynced
+ * intent file and v1 had no dispatch identity, so neither can distinguish a crashed pre-send
+ * from an in-flight legacy prompt; startup fences submit-ready legacy states rather than
+ * risking duplicate work.
  */
-export const SESSION_SCHEMA_VERSION = 2 as const;
+export const SESSION_SCHEMA_VERSION = 3 as const;
 
 export const DEFAULT_RETRY_BUDGET: RetryBudget = {
 	reinjectPrompt: 2,

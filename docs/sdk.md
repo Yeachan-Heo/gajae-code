@@ -718,14 +718,18 @@ The harness control plane requires the host capability `turn_prompt_correlation_
   owner can reconcile after owner loss or SDK reconnection. `admitted` carries the host-generated
   command identity for preflight-in-progress submissions.
 
-Before sending, the owner persists a dispatch intent containing only the target session, `clientRef`,
-and prompt digest (never prompt text). The host `commandId` is written durably only after the ACK.
-If the owner terminates after host execution but before that write, or the host returns an `unknown`
-result, the replacement owner refuses a second dispatch and records an unresolved
+Before sending, the owner publishes a crash-durable dispatch intent containing only the target session,
+`clientRef`, and prompt digest (never prompt text): the staged file is synced before its atomic rename, and on
+platforms with directory fsync the containing directory is synced before the prompt is sent. The host
+`commandId` is written durably only after the ACK. Session state written before the durable-intent schema
+version (v1 and v2) without an intent is treated as ambiguous and fenced at startup rather than allowing a
+duplicate dispatch. If the owner terminates after host execution but before that write, or the host returns an
+`unknown` result, the replacement owner refuses a second dispatch and records an unresolved
 `dispatch-outcome-unknown` blocker instead of retrying work whose first execution cannot be proven or
-fabricating completion. Explicit pre-admission refusals clear the invocation's own intent so the
-request remains retryable. Busy preflight rejects before intent persistence and remains retryable with
-zero sends. Hosts without the capability are rejected before dispatch when capability evidence is
+fabricating completion. Explicit pre-admission refusals clear the invocation's own intent so the request
+remains retryable. A synchronous SDK send failure before frame handoff is marked `admitted: false` and clears
+only the matching intent; failures after frame handoff remain fenced as uncertain. Busy preflight rejects before
+intent persistence and remains retryable with zero sends. Hosts without the capability are rejected before dispatch when capability evidence is
 available. Acknowledged dispatches are reconciled again after transport reconnect, while correlated
 `agent_failed` diagnostics retain the fence until the actual `agent_end` terminal boundary.
 

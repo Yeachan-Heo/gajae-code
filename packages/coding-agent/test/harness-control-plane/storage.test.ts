@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
+import * as fsp from "node:fs/promises";
 import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -98,6 +99,56 @@ describe("harness storage", () => {
 		const loaded = await readSessionState(root, id);
 		expect(loaded?.sessionId).toBe(id);
 		expect(sessionPaths(root, id).state.endsWith(path.join("sessions", id, "state.json"))).toBe(true);
+	});
+
+	it("syncs the staged state file before rename and the directory after rename", async () => {
+		const id = "h-durable-sync";
+		const events: string[] = [];
+		const probeFile = path.join(root, "sync-probe");
+		const probe = await fsp.open(probeFile, "w");
+		const proto = Object.getPrototypeOf(probe) as { sync: () => Promise<void> };
+		const realSync = proto.sync;
+		await probe.close();
+		await rm(probeFile, { force: true });
+		const originalRename = fsp.rename;
+		const syncSpy = spyOn(proto, "sync").mockImplementation(async function (this: unknown) {
+			events.push("sync");
+			await realSync.call(this);
+		});
+		const renameSpy = spyOn(fsp, "rename").mockImplementation(async (from, to) => {
+			events.push("rename");
+			await originalRename(from, to);
+		});
+		try {
+			await writeSessionState(root, state(id));
+		} finally {
+			syncSpy.mockRestore();
+			renameSpy.mockRestore();
+		}
+		expect(events).toEqual(process.platform === "win32" ? ["sync", "rename"] : ["sync", "rename", "sync"]);
+	});
+
+	it("awaits the containing-directory durability barrier before reporting persistence", async () => {
+		if (process.platform === "win32") return;
+		const id = "h-durable-fail";
+		const probeFile = path.join(root, "sync-probe-fail");
+		const probe = await fsp.open(probeFile, "w");
+		const proto = Object.getPrototypeOf(probe) as { sync: () => Promise<void> };
+		const realSync = proto.sync;
+		await probe.close();
+		await rm(probeFile, { force: true });
+		let syncCalls = 0;
+		const syncSpy = spyOn(proto, "sync").mockImplementation(async function (this: unknown) {
+			syncCalls += 1;
+			if (syncCalls === 2) throw new Error("directory sync failed");
+			await realSync.call(this);
+		});
+		try {
+			await expect(writeSessionState(root, state(id))).rejects.toThrow("directory sync failed");
+		} finally {
+			syncSpy.mockRestore();
+		}
+		expect(syncCalls).toBe(2);
 	});
 
 	it("returns null for a missing session", async () => {

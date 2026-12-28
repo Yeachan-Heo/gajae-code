@@ -38,13 +38,16 @@ export class SdkClientError extends Error {
 		message: string,
 		details?: unknown,
 		reconnect?: SdkReconnectExhaustedDetails,
-		options: { transport?: boolean } = {},
+		options: { transport?: boolean; admitted?: false } = {},
 	) {
 		super(message);
 		this.name = "SdkClientError";
 		this.code = code;
 		this.details = details;
-		if (details !== null && typeof details === "object" && (details as { admitted?: unknown }).admitted === false)
+		if (
+			options.admitted === false ||
+			(details !== null && typeof details === "object" && (details as { admitted?: unknown }).admitted === false)
+		)
 			this.admitted = false;
 		this.transport = options.transport === true;
 		if (reconnect) this.reconnect = reconnect;
@@ -128,14 +131,18 @@ function transportError(
 	message: string,
 	details?: unknown,
 	reconnect?: SdkReconnectExhaustedDetails,
+	options: { admitted?: false } = {},
 ): SdkClientError {
-	return new SdkClientError(code, message, details, reconnect, { transport: true });
+	return new SdkClientError(code, message, details, reconnect, { transport: true, ...options });
 }
 
 /** A prepared transport operation failed before any wire handoff. */
 export class SdkPreparedDispatchError extends SdkClientError {
 	constructor(error: SdkClientError) {
-		super(error.code, error.message, error.details, error.reconnect, { transport: error.transport });
+		super(error.code, error.message, error.details, error.reconnect, {
+			transport: error.transport,
+			...(error.admitted === false ? { admitted: false as const } : {}),
+		});
 		this.name = "SdkPreparedDispatchError";
 	}
 }
@@ -859,8 +866,11 @@ export class SdkClient {
 				this.#sentRecords.delete(id);
 				const sendError =
 					error instanceof SdkClientError
-						? error
-						: transportError("unavailable", "SDK WebSocket send failed", error);
+						? new SdkClientError(error.code, error.message, error.details, error.reconnect, {
+								transport: error.transport,
+								admitted: false,
+							})
+						: transportError("unavailable", "SDK WebSocket send failed", error, undefined, { admitted: false });
 				this.#settlePending(
 					id,
 					pending,
