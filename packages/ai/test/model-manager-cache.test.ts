@@ -1593,6 +1593,37 @@ describe("online-if-uncached model refresh", () => {
 		expect(result.withheldModelIds).toBeUndefined();
 	});
 
+	test("transport repair masks withdrawn public rows only until the original expiry", async () => {
+		const providerId = "repair-withdrawal";
+		const staticModels = [model(providerId, "static")];
+		const now = 1_700_000_000_000;
+		writeModelCache<Api>(
+			providerId,
+			now,
+			[{ ...staticModels[0]!, api: "anthropic-messages" }, model(providerId, "public")],
+			true,
+			fingerprint(staticModels),
+			cacheDbPath,
+			[],
+			"account",
+			undefined,
+			["public"],
+		);
+		const options = {
+			providerId,
+			staticModels,
+			cacheDbPath,
+			cacheDynamicModelProvenance: "account",
+			cacheTtlMs: CACHE_TTL_MS,
+		};
+		const repaired = await resolveProviderModels<Api>({ ...options, now: () => now + 50 }, "offline");
+		expect(repaired.models.map(entry => entry.id)).toEqual(["static"]);
+		expect(repaired.models[0]?.api).toBe("openai-completions");
+		const expired = await resolveProviderModels<Api>({ ...options, now: () => now + CACHE_TTL_MS + 1 }, "offline");
+		expect(expired.models.map(entry => entry.id)).toContain("public");
+		expect(expired.withheldModelIds).toBeUndefined();
+	});
+
 	test("does not promote a non-authoritative cache row during static transport repair", async () => {
 		const providerId = "cache-repair-non-authoritative";
 		const staticModels: Model<Api>[] = [{ ...model(providerId, "static"), api: "anthropic-messages" }];
@@ -2374,6 +2405,17 @@ describe("online-if-uncached model refresh", () => {
 			"static",
 			"static-withheld",
 		]);
+		const failed = { ...options, fetchDynamicModelsWithWithdrawals: async () => null };
+		for (const strategy of ["online", "offline", "online-if-uncached"] as const) {
+			const fallback = await resolveProviderModels<Api>(failed, strategy);
+			expect(fallback.models.map(entry => entry.id).sort()).toEqual([
+				"dynamic-duplicate",
+				"kept",
+				"static",
+				"static-withheld",
+			]);
+			if (strategy !== "online") expect(fallback.cacheAuthoritative).toBe(false);
+		}
 	});
 
 	test.each([

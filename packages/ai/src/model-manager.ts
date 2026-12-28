@@ -339,15 +339,12 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 		cache.staticFingerprint === staticFingerprint &&
 		cache.staticFingerprint.length > 0
 	) {
-		const cachedModels = excludeWithdrawnModels(
-			passModelList<TApi>(cache.models),
-			cacheWithheldModelIds,
-			staticModels,
-			cache.dynamicModelIds,
-		);
+		// Transport repair persists the full row. Withdrawals only mask the read
+		// for their original TTL; a repair must not erase the public source.
+		const cachedModels = passModelList<TApi>(cache.models);
 		if (!hasStaticTransportDrift(staticModels, cachedModels)) {
 			return {
-				models: cachedModels,
+				models: excludeWithdrawnModels(cachedModels, cacheWithheldModelIds, staticModels, cache.dynamicModelIds),
 				stale: false,
 				cacheFresh: true,
 				cacheAuthoritative: cache.authoritative,
@@ -368,7 +365,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 				cache.dynamicModelProvenance,
 				cache.models,
 				cache.discoveryUserAgent,
-				options.providerId === "github-copilot" ? cache.updatedAt : now(),
+				options.providerId === "github-copilot" || cache.withheldModelIds?.length ? cache.updatedAt : now(),
 				repairedModels,
 				cache.authoritative,
 				staticFingerprint,
@@ -381,7 +378,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			);
 		}
 		return {
-			models: repairedModels,
+			models: excludeWithdrawnModels(repairedModels, cacheWithheldModelIds, staticModels, cache.dynamicModelIds),
 			stale: false,
 			cacheFresh: true,
 			cacheAuthoritative: cache.authoritative,
@@ -675,8 +672,9 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						options.cacheDynamicModelProvenance,
 						options.discoveryUserAgent,
 						latestCache.withheldModelIds,
-						// Do not refresh the TTL of expired or unverified withdrawal evidence.
-						fallbackWithheldModelIds,
+						// Demotion clears the dynamic IDs. Do not turn a duplicate
+						// admission into a new withdrawal when that evidence is dropped.
+						fallbackWithheldModelIds?.filter(id => !fallbackApprovedDynamicModelIds?.includes(id)),
 						refreshOrder,
 					);
 					lostCacheWrite = !updated;
