@@ -16,6 +16,7 @@ import {
 	runCanaries,
 	selectAuthorityBase,
 	selectAuthorityBasePaged,
+	validateVirtualIntegration,
 	type GreenDevRun,
 	type VirtualIntegrationInputs,
 } from "./ci-virtual-integration";
@@ -28,6 +29,8 @@ function validInputs(overrides: Partial<VirtualIntegrationInputs> = {}): Virtual
 	return {
 		headSha: HEAD_SHA,
 		baseSha: BASE_SHA,
+		mergeBaseSha: BASE_SHA,
+		planBases: [BASE_SHA],
 		baseRunId: "12345",
 		baseConclusion: "success",
 		checkedOutHead: HEAD_SHA,
@@ -92,6 +95,7 @@ describe("virtual integration evidence", () => {
 			schemaVersion: evidence.schemaVersion,
 			headSha: evidence.headSha,
 			baseSha: evidence.baseSha,
+			mergeBaseSha: evidence.mergeBaseSha,
 			baseRunId: evidence.baseRunId,
 			mergeTreeSha: evidence.mergeTreeSha,
 			canaryTasks: evidence.canaryTasks,
@@ -253,15 +257,86 @@ describe("authority base selection pagination", () => {
 		expect(emptyCalls).toEqual([1]);
 	});
 
-	test("handles the filtered Actions search limit as exhausted without requesting past it", async () => {
+	test("pages beyond the 1,000-run filtered search window when needed", async () => {
+		const target = shaFor(5000);
 		const requested: number[] = [];
+		const result = await selectAuthorityBasePaged(async page => {
+			requested.push(page);
+			if (page <= SEARCH_PAGES) return pagePayload(100000 + (page - 1) * PAGE_SIZE, PAGE_SIZE);
+			if (page === SEARCH_PAGES + 1) {
+				return { total_count: 1, workflow_runs: [{ head_sha: target, id: 888, conclusion: "success" }] };
+			}
+			throw new Error(`unexpected page ${page}`);
+		}, new Set([target]));
+		expect(requested).toEqual(Array.from({ length: SEARCH_PAGES + 1 }, (_, i) => i + 1));
+		expect(result).toEqual({ baseSha: target, baseRunId: "888", baseConclusion: "success" });
+	});
+
+	test("finds a reachable green run older than 1,000 successful runs by commit lookup", async () => {
+		const target = shaFor(5000);
+		const requestedPages: number[] = [];
+		const requestedCommits: string[] = [];
+		const result = await selectAuthorityBasePaged(
+			async page => {
+				requestedPages.push(page);
+				if (page > SEARCH_PAGES) throw new Error(`unexpected page ${page}`);
+				return pagePayload(100000 + (page - 1) * PAGE_SIZE, PAGE_SIZE);
+			},
+			new Set([shaFor(4000), target, shaFor(3000)]),
+			{
+				candidateCommits: async () => [shaFor(4000), target, shaFor(3000)],
+				fetchCommitRuns: async headSha => {
+					requestedCommits.push(headSha);
+					if (headSha === target) {
+						return { workflow_runs: [{ head_sha: target, id: 999, conclusion: "success" }] };
+					}
+					return { workflow_runs: [] };
+				},
+			},
+		);
+		expect(requestedPages).toEqual(Array.from({ length: SEARCH_PAGES }, (_, i) => i + 1));
+		// Newest-first candidate order stops once the reachable green commit is found.
+		expect(requestedCommits).toEqual([shaFor(4000), target]);
+		expect(result).toEqual({ baseSha: target, baseRunId: "999", baseConclusion: "success" });
+	});
+
+	test("fails closed when commit-scoped lookup evidence is unavailable or malformed", async () => {
+		const target = shaFor(5000);
+		const fullPages = async (page: number) => pagePayload(100000 + (page - 1) * PAGE_SIZE, PAGE_SIZE);
 		await expect(
-			selectAuthorityBasePaged(async page => {
-				requested.push(page);
-				return pagePayload((page - 1) * PAGE_SIZE, PAGE_SIZE);
-			}, new Set([shaFor(100000)])),
+			selectAuthorityBasePaged(fullPages, new Set([target]), {
+				candidateCommits: async () => [target],
+				fetchCommitRuns: async () => {
+					throw new Error("virtual-integration-invalid: green dev run list unavailable");
+				},
+			}),
+		).rejects.toThrow(/green dev run list unavailable/);
+		await expect(
+			selectAuthorityBasePaged(fullPages, new Set([target]), {
+				candidateCommits: async () => [target],
+				fetchCommitRuns: async () => ({ workflow_runs: "not-an-array" }),
+			}),
+		).rejects.toThrow(/green dev run list malformed/);
+	});
+
+	test("commit-scoped lookup skips non-ancestors and mismatched evidence", async () => {
+		const unrelated = shaFor(5000);
+		const ancestor = shaFor(6000);
+		const requestedCommits: string[] = [];
+		await expect(
+			selectAuthorityBasePaged(
+				async page => pagePayload(100000 + (page - 1) * PAGE_SIZE, PAGE_SIZE),
+				new Set([ancestor]),
+				{
+					candidateCommits: async () => [unrelated, ancestor],
+					fetchCommitRuns: async headSha => {
+						requestedCommits.push(headSha);
+						return { workflow_runs: [{ head_sha: shaFor(7000), id: 10, conclusion: "success" }] };
+					},
+				},
+			),
 		).rejects.toThrow(/no reachable terminal-green/);
-		expect(requested).toEqual(Array.from({ length: SEARCH_PAGES }, (_, i) => i + 1));
+		expect(requestedCommits).toEqual([ancestor]);
 	});
 
 	test("rejects unavailable and malformed run list evidence", async () => {
@@ -310,7 +385,7 @@ describe("virtual integration orchestration (git fixtures)", () => {
 		return result.stdout.toString().trim();
 	}
 
-	async function fixture(): Promise<{ dir: string; baseSha: string; headSha: string; mergeTreeSha: string }> {
+	async function fixture(changed = "packages/coding-agent/src/session/session-manager.ts") {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vi-fixture-"));
 		roots.push(dir);
 		await git(dir, ["init", "-q", "-b", "main"]);
@@ -318,22 +393,33 @@ describe("virtual integration orchestration (git fixtures)", () => {
 		await git(dir, ["add", "-A"]);
 		await git(dir, ["commit", "-qm", "base"]);
 		const baseSha = await git(dir, ["rev-parse", "HEAD"]);
-		// A session/SDK lifecycle path so the manifest selects a real canary.
-		const changed = "packages/coding-agent/src/session/session-manager.ts";
-		await fs.mkdir(path.dirname(path.join(dir, changed)), { recursive: true });
-		await fs.writeFile(path.join(dir, changed), "export const x = 1;\n");
+		await git(dir, ["update-ref", "refs/remotes/origin/ci-virtual-base", baseSha]);
+		await git(dir, ["update-ref", "refs/remotes/origin/ci-virtual-dev", baseSha]);
+		await Bun.write(path.join(dir, changed), "export const x = 1;\n");
 		await git(dir, ["add", "-A"]);
 		await git(dir, ["commit", "-qm", "head"]);
 		const headSha = await git(dir, ["rev-parse", "HEAD"]);
 		const scratch = path.join(dir, ".probe-merge");
 		const mergeTreeSha = await createVirtualMergeWorktree(baseSha, headSha, scratch, dir);
 		await removeVirtualMergeWorktree(scratch, dir);
-		return { dir, baseSha, headSha, mergeTreeSha };
+		const env = {
+			GITHUB_EVENT_NAME: "pull_request",
+			GITHUB_OUTPUT: path.join(dir, "outputs"),
+			CI_VI_HEAD_SHA: headSha,
+			CI_VI_BASE_SHA: baseSha,
+			CI_VI_BASE_RUN_ID: "424242",
+			CI_VI_BASE_CONCLUSION: "success",
+			CI_VI_MERGE_BASE_SHA: baseSha,
+			CI_VI_PLAN_BASE_SHA: baseSha,
+			CI_VI_TARGET_BASE_SHA: baseSha,
+		};
+		return { dir, baseSha, headSha, mergeTreeSha, env };
 	}
 
 	function evidenceFor(f: { baseSha: string; headSha: string; mergeTreeSha: string }, canaryTasks: readonly string[]) {
 		return canonical({
-			schemaVersion: 1,
+			schemaVersion: 2,
+			mergeBaseSha: f.baseSha,
 			subject: "ci-virtual-integration",
 			headSha: f.headSha,
 			baseSha: f.baseSha,
@@ -342,6 +428,77 @@ describe("virtual integration orchestration (git fixtures)", () => {
 			canaryTasks: [...canaryTasks],
 		});
 	}
+
+	async function advanceDev(dir: string, base: string, file: string, content = "dev\n") {
+		await git(dir, ["checkout", "--detach", base]);
+		await Bun.write(path.join(dir, file), content);
+		await git(dir, ["add", "-A"]);
+		await git(dir, ["commit", "-qm", "advance dev"]);
+		const sha = await git(dir, ["rev-parse", "HEAD"]);
+		await git(dir, ["update-ref", "refs/remotes/origin/ci-virtual-dev", sha]);
+		await git(dir, ["checkout", "main"]);
+		return sha;
+	}
+
+	test("blocks non-risk conflicts even though the green ancestor merges cleanly", async () => {
+		const { dir, env, baseSha } = await fixture("seed.txt");
+		env.CI_VI_MERGE_BASE_SHA = await advanceDev(dir, baseSha, "seed.txt");
+		await expect(validateVirtualIntegration(dir, env)).rejects.toThrow(/merge conflicts/);
+		expect(await Bun.file(env.GITHUB_OUTPUT).exists()).toBe(false);
+	});
+
+	test("dev-only risk changes enter the tree but not the PR canaries", async () => {
+		const { dir, env, baseSha, mergeTreeSha } = await fixture("notes.txt");
+		env.CI_VI_MERGE_BASE_SHA = await advanceDev(dir, baseSha, "packages/coding-agent/src/session/dev.ts");
+		await validateVirtualIntegration(dir, env);
+		const evidence = parseCanonicalVirtualIntegrationEvidence(await Bun.file(path.join(dir, ".ci-virtual-integration.json")).text());
+		expect(evidence.baseSha).toBe(baseSha);
+		expect(evidence.mergeBaseSha).toBe(env.CI_VI_MERGE_BASE_SHA);
+		expect(evidence.mergeTreeSha).not.toBe(mergeTreeSha);
+		expect(await Bun.file(env.GITHUB_OUTPUT).text()).toBe(`has_canaries=false\nmerge_tree_sha=${evidence.mergeTreeSha}\nreuse_native=true\n`);
+		await runCanaries({ repoDir: dir, env });
+		await git(dir, ["update-ref", "refs/remotes/origin/ci-virtual-dev", baseSha]);
+		await expect(runCanaries({ repoDir: dir, env })).rejects.toThrow(/stale dev snapshot/);
+	});
+
+	test("keeps target-only risk when dev independently applied the same change, and rejects changed native inputs", async () => {
+		const { dir, env, headSha, baseSha } = await fixture();
+		const same = await advanceDev(dir, baseSha, "packages/coding-agent/src/session/session-manager.ts", "export const x = 1;\n");
+		env.CI_VI_MERGE_BASE_SHA = await advanceDev(dir, same, "crates/example/src/lib.rs");
+		env.CI_VI_PLAN_BASE_SHA = headSha;
+		await validateVirtualIntegration(dir, env);
+		const outputs = await Bun.file(env.GITHUB_OUTPUT).text();
+		expect(outputs).toContain("has_canaries=true\n");
+		expect(outputs).toContain("reuse_native=false\n");
+		await runCanaries({
+			repoDir: dir,
+			env,
+			prepare: async cwd => { expect(await Bun.file(path.join(cwd, "crates/example/src/lib.rs")).text()).toBe("dev\n"); },
+			runner: async () => 0,
+		});
+		env.CI_VI_TARGET_BASE_SHA = headSha;
+		await expect(runCanaries({ repoDir: dir, env })).rejects.toThrow(/canary task set mismatch/);
+	});
+
+	test("rejects missing snapshot and plan inputs in both phases", async () => {
+		const { dir, env } = await fixture();
+		for (const key of ["CI_VI_MERGE_BASE_SHA", "CI_VI_PLAN_BASE_SHA", "CI_VI_TARGET_BASE_SHA"]) {
+			const missing = { ...env, [key]: "" };
+			await expect(validateVirtualIntegration(dir, missing)).rejects.toThrow(`missing ${key}`);
+			await expect(runCanaries({ repoDir: dir, env: missing })).rejects.toThrow(`missing ${key}`);
+		}
+	});
+
+	test("requires green authority in both histories and dispatch merges only against green", async () => {
+		const { dir, env, headSha, baseSha } = await fixture();
+		await git(dir, ["update-ref", "refs/remotes/origin/ci-virtual-base", headSha]);
+		await expect(validateVirtualIntegration(dir, { ...env, CI_VI_BASE_SHA: headSha })).rejects.toThrow(/not an ancestor/);
+		await git(dir, ["update-ref", "refs/remotes/origin/ci-virtual-base", baseSha]);
+		env.GITHUB_EVENT_NAME = "workflow_dispatch";
+		await expect(validateVirtualIntegration(dir, { ...env, CI_VI_MERGE_BASE_SHA: headSha })).rejects.toThrow(/dispatch must merge/);
+		await validateVirtualIntegration(dir, { ...env, CI_VI_BASE_SHA_OVERRIDE: baseSha });
+		expect(await Bun.file(env.GITHUB_OUTPUT).text()).toContain("has_canaries=true\n");
+	});
 
 	test("materializes a worktree whose tree id equals the recorded merge identity", async () => {
 		const f = await fixture();
@@ -366,14 +523,14 @@ describe("virtual integration orchestration (git fixtures)", () => {
 	test("fails closed when evidence claims an empty canary set", async () => {
 		const f = await fixture();
 		await fs.writeFile(path.join(f.dir, ".ci-virtual-integration.json"), evidenceFor(f, []));
-		await expect(runCanaries({ repoDir: f.dir, runner: async () => 0 })).rejects.toThrow(/canary task set mismatch/);
+		await expect(runCanaries({ repoDir: f.dir, env: f.env, runner: async () => 0 })).rejects.toThrow(/canary task set mismatch/);
 	});
 
 	test("fails closed when evidence binds a different head", async () => {
 		const f = await fixture();
 		const wrongHead = { ...f, headSha: f.baseSha };
 		await fs.writeFile(path.join(f.dir, ".ci-virtual-integration.json"), evidenceFor(wrongHead, []));
-		await expect(runCanaries({ repoDir: f.dir, runner: async () => 0 })).rejects.toThrow(/evidence binding mismatch/);
+		await expect(runCanaries({ repoDir: f.dir, env: f.env, runner: async () => 0 })).rejects.toThrow(/evidence binding mismatch/);
 	});
 
 	test("runs the re-derived canary set inside the merged worktree", async () => {
@@ -383,6 +540,7 @@ describe("virtual integration orchestration (git fixtures)", () => {
 		const seen: Array<{ testPath: string; cwd: string }> = [];
 		await runCanaries({
 			repoDir: f.dir,
+			env: f.env,
 			prepare: async cwd => {
 				expect(cwd).not.toBe(f.dir);
 			},
@@ -392,7 +550,7 @@ describe("virtual integration orchestration (git fixtures)", () => {
 				return 0;
 			},
 		});
-		expect(seen.map(entry => entry.testPath)).toEqual(expected);
+		expect(seen.map(entry => entry.testPath)).toEqual(expected.map(name => `./${name}`));
 		// Every canary must run against the materialized merge, not the PR head.
 		for (const entry of seen) expect(entry.cwd).not.toBe(f.dir);
 	});
@@ -401,6 +559,6 @@ describe("virtual integration orchestration (git fixtures)", () => {
 		const f = await fixture();
 		const expected = ["packages/coding-agent/test/notifications-live-stream.test.ts", "packages/coding-agent/test/session-manager-resident-cache.test.ts"];
 		await fs.writeFile(path.join(f.dir, ".ci-virtual-integration.json"), evidenceFor(f, expected));
-		await expect(runCanaries({ repoDir: f.dir, prepare: async () => {}, runner: async () => 1 })).rejects.toThrow(/canary failed/);
+		await expect(runCanaries({ repoDir: f.dir, env: f.env, prepare: async () => {}, runner: async () => 1 })).rejects.toThrow(/canary failed/);
 	});
 });

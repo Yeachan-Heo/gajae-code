@@ -1897,6 +1897,8 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 		durationMs: number;
 	}> => {
 		let openedSessionManager: SessionManager | null = null;
+		let postFencePublication: Promise<void> | undefined;
+		let finishPublicationCleanup: (() => void) | undefined;
 		let liveHandleManager: AsyncJobManager | undefined;
 		const liveSubagentId = options.subagentId ?? id;
 		const sessionAbortController = new AbortController();
@@ -2755,16 +2757,18 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 			}
 			if (options.preflightProbe || options.preflightDurable) preflightOperation = "preflight_validation";
 			const runMode = options.runMode ?? "initial";
-			let postFencePublication: Promise<void> | undefined;
 			const publishPostFence = async (): Promise<void> => {
 				if (!options.preflightDurable) return;
 				if (postFencePublication) return postFencePublication;
+				checkAbort();
+				finishPublicationCleanup = manager?.beginPublicationCleanup(liveSubagentId);
 				postFencePublication = (async () => {
 					if (!openedSessionManager) throw new Error("preflight session manager unavailable");
 					try {
 						// The staged transcript and artifacts become visible only here, at
 						// the real provider acceptance fence.
 						await openedSessionManager.commitStaged({ deferArtifactFinalize: true });
+						checkAbort();
 						session.sessionManager.appendSessionInit({
 							systemPrompt: session.agent.state.systemPrompt.join("\n\n"),
 							task,
@@ -2773,11 +2777,17 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 							forkContext: options.forkContextSeed?.metadata,
 						});
 						await openedSessionManager.refreshStagedCommitSnapshot();
+						checkAbort();
 						registerLiveHandle();
 						emitLifecycleStart();
+						// Visibility is irreversible, including when a lifecycle listener cancels synchronously.
+						preflightFenceCrossed = true;
 						openedSessionManager.finalizeStagedCommit();
+						finishPublicationCleanup?.();
+						finishPublicationCleanup = undefined;
 					} catch (error) {
 						preflightCommitFailure = true;
+						if (preflightFenceCrossed) throw error;
 						try {
 							await openedSessionManager.rollbackCommittedStaged();
 						} catch (cleanupError) {
@@ -2950,18 +2960,19 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					setupFailure = createSetupFailureSummary(err instanceof AggregateError ? error : err);
 			}
 		} finally {
-			if (options.preflightDurable && !preflightFenceCrossed && openedSessionManager) {
+			// Cancellation cannot interrupt a native move. The publication callback owns rollback;
+			// keep its manager alive until it settles, without blocking the abort receipt.
+			let deferred = false;
+			if (postFencePublication && !preflightFenceCrossed) {
 				try {
-					await openedSessionManager.discardStaged();
-				} catch (cleanupError) {
-					const primary = error ?? "Autorouting preflight candidate failed before acceptance.";
-					error = `${primary}\nCleanup failure: ${formatExecutionError(cleanupError)}`;
-					setupFailure ??= createSetupFailureSummary(error);
-					// Fail closed: a failed pre-fence discard may have left candidate-owned staging
-					// residue behind, so the zero-residue guarantee no longer holds for this attempt.
-					// Downgrade any transient classification to terminal so the ledger stops here
-					// instead of advancing to the next candidate over unknown residue.
-					preflightFailure = { kind: "local", op: "preflight_validation", transient: false };
+					await awaitAbortable(postFencePublication);
+				} catch (publicationError) {
+					if (abortSignal.aborted) {
+						deferred = true;
+						preflightCommitFailure = true;
+					} else if (publicationError instanceof AggregateError) {
+						error ??= formatExecutionError(publicationError);
+					}
 				}
 			}
 			if (abortSignal.aborted) {
@@ -2981,19 +2992,53 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				}
 				unsubscribe = null;
 			}
-			if (activeSession) {
-				const session = activeSession;
-				activeSession = null;
+			const cleanup = async () => {
+				if (options.preflightDurable && !preflightFenceCrossed && openedSessionManager) {
+					try {
+						await openedSessionManager.discardStaged();
+					} catch (cleanupError) {
+						if (deferred) logger.error("Deferred subagent discard failed", { id, error: cleanupError });
+						const primary = error ?? "Autorouting preflight candidate failed before acceptance.";
+						error = `${primary}\nCleanup failure: ${formatExecutionError(cleanupError)}`;
+						setupFailure ??= createSetupFailureSummary(error);
+						// Never advance to another candidate over unknown staging residue.
+						preflightFailure = { kind: "local", op: "preflight_validation", transient: false };
+					}
+				}
+				if (activeSession) {
+					const session = activeSession;
+					activeSession = null;
+					try {
+						// Deferred cleanup already runs outside the cancellation response.
+						// Only the job manager may bound its wait; a timeout is not disposal.
+						if (deferred) await session.dispose();
+						else await untilAborted(AbortSignal.timeout(5000), () => session.dispose());
+					} catch (disposeError) {
+						if (deferred) logger.error("Deferred subagent disposal failed", { id, error: disposeError });
+					}
+				}
+				ownedModelRegistry?.dispose();
+				ownedModelRegistry = undefined;
+				ownedAuthStorage?.close();
+				ownedAuthStorage = undefined;
+			};
+			if (deferred && postFencePublication) {
+				void postFencePublication
+					.catch(error => {
+						if (!(error instanceof ToolAbortError)) {
+							logger.error("Deferred subagent publication failed", { id, error });
+						}
+					})
+					.finally(cleanup)
+					.finally(finishPublicationCleanup)
+					.catch(error => logger.error("Deferred subagent cleanup failed", { id, error }));
+			} else {
 				try {
-					await untilAborted(AbortSignal.timeout(5000), () => session.dispose());
-				} catch {
-					// Ignore cleanup errors
+					await cleanup();
+				} finally {
+					finishPublicationCleanup?.();
 				}
 			}
-			ownedModelRegistry?.dispose();
-			ownedModelRegistry = undefined;
-			ownedAuthStorage?.close();
-			ownedAuthStorage = undefined;
 		}
 
 		return {

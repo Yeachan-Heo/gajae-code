@@ -3,9 +3,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	CRASH_FINGERPRINT_VERSION,
 	computeCrashFingerprint,
 	computeCrashFingerprintV1,
 	computeCrashFingerprintV3,
+	computeCrashFingerprintV4,
 	computeHandledErrorFingerprint,
 	formatCrashRecordMarker,
 	postmortem,
@@ -115,6 +117,7 @@ describe("parseCrashRecords", () => {
 
 	it("accepts only complete current-version records bound to their own diagnostic fingerprint", () => {
 		const valid = boundRecord("0123456789abcdef", "bound crash", "    at frame (packages/coding-agent/src/x.ts:1:1)");
+		expect(valid.version).toBe(CRASH_FINGERPRINT_VERSION);
 		expect(parseRecoverableCrashRecords(valid.text).map(record => record.fingerprint)).toEqual([valid.fingerprint]);
 		expect(parseRecoverableCrashRecords(valid.text.trimEnd())).toHaveLength(0);
 	});
@@ -149,6 +152,22 @@ describe("parseCrashRecords", () => {
 		expect(
 			parseRecoverableCrashRecords(text).map(record => [record.fingerprint, record.fpv, record.recordId]),
 		).toEqual([[historical.fingerprint, 3, recordId]]);
+		expect(findRecordById(text, historical.fingerprint, recordId)?.recordId).toBe(recordId);
+	});
+
+	it("recovers a frozen fpv:4 record bound with the v4 normalizer", () => {
+		const message = 'password="first\nsecond"x\ntrace: safe';
+		const stack = `Error: ${message}\n    at frame (packages/utils/src/x.ts:1:1)`;
+		const historical = computeCrashFingerprintV4({ name: "Error", message, stack }, { installRoot: process.cwd() });
+		const recordId = "5123456789abcdef";
+		const text =
+			`2026-08-11T12:00:00.000Z pid=4242 [Uncaught Exception] Error: ${message}\n` +
+			`${stack}\n${formatCrashRecordMarker(historical.fingerprint, 4, recordId)}\n\n`;
+
+		expect(historical.version).toBe(4);
+		expect(
+			parseRecoverableCrashRecords(text).map(record => [record.fingerprint, record.fpv, record.recordId]),
+		).toEqual([[historical.fingerprint, 4, recordId]]);
 		expect(findRecordById(text, historical.fingerprint, recordId)?.recordId).toBe(recordId);
 	});
 

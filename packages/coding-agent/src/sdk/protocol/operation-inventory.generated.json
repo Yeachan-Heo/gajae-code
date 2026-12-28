@@ -4681,6 +4681,17 @@
 		}
 	},
 	{
+		"sourceId": "agent_session:canReadAudio",
+		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
+		"sourceKind": "agent_session",
+		"decision": "exclude",
+		"rationale": "model audio-input check used by local media tools and the prompt editor; not an SDK operation",
+		"exclusionMetadata": {
+			"adapterMappings": "not_applicable",
+			"testIds": "not_applicable"
+		}
+	},
+	{
 		"sourceId": "agent_session:hasCommittedMCPToolSelectionAuthority",
 		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
 		"sourceKind": "agent_session",

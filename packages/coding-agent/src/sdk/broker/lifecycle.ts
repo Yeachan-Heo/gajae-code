@@ -1960,6 +1960,12 @@ function allowHostedChildVariable(name: string): boolean {
 	);
 }
 
+/** Windows names ignore case, but a copied environment keeps the spelling it was set with. */
+function hasRestriction(env: Record<string, string | undefined>, name: string): boolean {
+	if (process.platform !== "win32") return env[name] === "1";
+	return Object.entries(env).some(([key, value]) => value === "1" && key.toUpperCase() === name);
+}
+
 export function prepareSpawnChildHostLaunch(
 	broker: Broker,
 	input: {
@@ -2006,8 +2012,19 @@ export function prepareSpawnChildHostLaunch(
 		argv: [cmd.file, ...cmd.args],
 		inheritedEnv,
 		env: {
-			// The Broker's ambient opt-ins cannot authorize delivery for a parent-backed child.
-			...(input.inheritedContext ? { GJC_NOTIFY: "off", GJC_NOTIFICATIONS: "0" } : {}),
+			// Forward only restrictions from the filtered broker environment, never ambient opt-ins.
+			...(input.inheritedContext
+				? {
+						GJC_NOTIFY: "off",
+						GJC_NOTIFICATIONS: "0",
+						...(hasRestriction(inherited, "GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN")
+							? { GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN: "1" }
+							: {}),
+						...(hasRestriction(inherited, "GJC_DISABLE_PROJECT_PLUGINS")
+							? { GJC_DISABLE_PROJECT_PLUGINS: "1" }
+							: {}),
+					}
+				: {}),
 			GJC_AGENT_DIR: broker.settings.agentDir,
 			GJC_CODING_AGENT_DIR: broker.settings.agentDir,
 			GJC_SESSION_ID: childId,
@@ -7392,8 +7409,7 @@ async function releaseIdleHost(
 		});
 	const check = (current: IndexedSession | undefined): BrokerResponse | undefined => {
 		if (
-			!current ||
-			!current.live ||
+			!current?.live ||
 			current.terminal ||
 			current.terminalUncertain ||
 			current.ephemeral ||
@@ -8983,6 +8999,13 @@ async function executeLifecycleResponse(
 						retainedArtifactNamespaceIsScrubbed(aliasPath),
 				),
 			);
+		const verifyArtifactQuarantineAliasesAreAbsent = (): void => {
+			if (!artifactQuarantineAliasesAreAbsent(false))
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Authorized artifact quarantine alias reappeared before transcript deletion",
+				);
+		};
 		const retainedArtifactReplayHasNoSideAuthority = [
 			cleanupTarget.retainedArtifactsSuccessorPath,
 			cleanupTarget.retainedArtifactsPlaceholderPath,
@@ -9184,6 +9207,8 @@ async function executeLifecycleResponse(
 				deleted = await validated.storage.deleteSessionVerified(
 					{ ...cleanupTarget, ...storageOwnerFields() },
 					validated.inspectProtocol,
+					verifyArtifactQuarantineAliasesAreAbsent,
+					retainedArtifactNamespaceIsScrubbed,
 				);
 			}
 		} catch (error) {
@@ -9358,6 +9383,8 @@ async function executeLifecycleResponse(
 						artifactsRemoved: true,
 					},
 					validated.inspectProtocol,
+					verifyArtifactQuarantineAliasesAreAbsent,
+					retainedArtifactNamespaceIsScrubbed,
 				);
 			} catch (error) {
 				if (error instanceof Error && error.message.startsWith("task_artifact_owner_"))

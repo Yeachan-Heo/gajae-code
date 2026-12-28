@@ -44,6 +44,8 @@ export interface TurnPromptImageInput {
 export type TurnPromptInput = {
 	text: string;
 	clientRef?: string;
+	/** Exact active SDK turn (`commandId:turnId`) or null to require an idle host. */
+	expectedSdkRunToken?: string | null;
 } & (
 	| { images?: TurnPromptImageInput[]; stagedImages?: never }
 	| { images?: never; stagedImages: Array<{ id: string }> }
@@ -102,6 +104,8 @@ export type SdkPromptTerminalOutcome =
 			category: SdkPromptFailureCategory;
 			/** Bounded safe provider/transport classifier when the provider supplied one. */
 			providerCode?: string;
+			/** Authenticated local model_unavailable refusal carried from the live terminal boundary. */
+			localRefusal?: true;
 			/**
 			 * Bounded provider failure family, present only when the provider adapter
 			 * classified the failure from its own structured metadata. Purely

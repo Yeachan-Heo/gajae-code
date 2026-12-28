@@ -182,6 +182,11 @@ import {
 	STREAM_FIRST_EVENT_TIMEOUT_PROVIDER_CODE,
 } from "@gajae-code/ai/utils/fallback-transport";
 import { isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
+import {
+	isLocalDispatchRefusalError,
+	isLocalDispatchRefusalMessage,
+	localDispatchRefusalErrorFromMessage,
+} from "@gajae-code/ai/utils/provider-dispatch";
 import { REPETITION_GUARD_ERROR_CODE } from "@gajae-code/ai/utils/stream-repetition-guard";
 import { GEMINI_HEADER_RUNAWAY_ERROR_CODE } from "@gajae-code/ai/utils/thinking-loop";
 import { getVideoMediaBudget, type VideoMediaBudget } from "@gajae-code/ai/video-limits";
@@ -200,6 +205,12 @@ import {
 } from "./btw-contract";
 import { type BtwMainObservation, type BtwPrefixCandidate, BtwPrefixLedger } from "./btw-prefix-ledger";
 import { createBtwStatusSanitizer, projectBtwVisibleText } from "./btw-projection";
+import {
+	composeProviderDispatchCallbacks,
+	createProviderSendFreshness,
+	type ProviderSendCredentialSnapshot,
+	resolveProviderSendCredential,
+} from "./provider-send-freshness";
 import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHandle } from "./session-work-lease";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
 import {
@@ -263,6 +274,7 @@ import {
 	hasFsCode,
 	isEacces,
 	isEnoent,
+	isLocalModelRefusal,
 	isRecord,
 	isUnexpectedSocketCloseMessage,
 	logger,
@@ -621,9 +633,16 @@ import {
 } from "../tools/browser/owner-cleanup";
 import type { CheckpointState } from "../tools/checkpoint";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
+import { type CredentialBoundary, createHostedChildCredentialBoundary } from "../tools/credential-boundary";
 import { githubPermissionIntent } from "../tools/github-side-effect";
 import { outputMeta, wrapToolWithMetaNotice } from "../tools/output-meta";
-import { normalizeLocalScheme, resolveReadPath, resolveToCwd, runWithWorkspaceConfine } from "../tools/path-utils";
+import {
+	normalizeLocalScheme,
+	resolveReadPath,
+	resolveToCwd,
+	runWithCredentialBoundary,
+	runWithWorkspaceConfine,
+} from "../tools/path-utils";
 import { closePendingAsks } from "../tools/pending-asks";
 import { registerResourceGcSession } from "../tools/resource-gc";
 import { getLatestTodoPhasesFromEntries, type TodoItem, type TodoPhase } from "../tools/todo-write";
@@ -788,6 +807,20 @@ import { TerminalIdleAdmissionError, YieldQueue } from "./yield-queue";
 
 /** Internal lifecycle capability; not a public session control. */
 export const prepareIdleRelease = Symbol("prepareIdleRelease");
+
+/** Internal capability for joining startup work before extension and registry resources are released; browser leases keep their independent expiry policy. */
+export const disposalJoinCapability: unique symbol = Symbol.for("gajae-code.agent-session.disposal-join.v1");
+
+/** Internal capability for releasing session-owned resources only after every tool session cleanup settles. */
+export const postToolSessionCleanupCapability: unique symbol = Symbol.for(
+	"gajae-code.agent-session.post-tool-session-cleanup.v1",
+);
+
+type ToolCleanupFailure = { label: string; error: unknown };
+type ToolSessionCleanup = () => Promise<void> | void;
+/** Unique registration identity so unregister/re-register of the same callback stays distinct. */
+type ToolSessionCleanupRegistration = { readonly cleanup: ToolSessionCleanup };
+type ToolSessionCleanupSet = Set<ToolSessionCleanupRegistration>;
 
 /** Internal built-in monitor ingress; public custom-message sends remain fenced. */
 export const captureMonitorNotificationDestination = Symbol("captureMonitorNotificationDestination");
@@ -1581,6 +1614,12 @@ export interface PromptOptions {
 	 * agent execution begins. SDK bus installs a closure that fsyncs acceptance.
 	 */
 	onPreflightAcceptCommit?: () => void | Promise<void>;
+	/**
+	 * @internal Side-effect-free guard re-run immediately before every core agent
+	 * attempt, including native busy-wait retries. Unlike onPreflightAcceptCommit
+	 * it may run more than once and must not persist or mutate.
+	 */
+	onAttemptPreflight?: () => void;
 	/** Ordinary model prompt's core acceptance observer, initially before agent_start, then for replacement
 	 * handles of that exact logical run until prompt settles. Observer errors are contained.
 	 * Does not fire for locally handled commands or skill invocations. Not a persistence fence. */
@@ -1638,10 +1677,14 @@ export interface TrackedSendUserMessageOptions extends SendUserMessageOptions {
 
 type SendUserMessageDispatchOptions = SendUserMessageOptions & {
 	trackSubmission?: boolean;
-	expectedSdkRunToken?: string;
+	/** Exact active turn token, or null to require an idle admission. */
+	expectedSdkRunToken?: string | null;
 };
 
-type InternalPromptOptions = PromptOptions & { sdkRunToken?: string };
+type InternalPromptOptions = PromptOptions & {
+	sdkRunToken?: string;
+	expectedSdkRunToken?: string | null;
+};
 type PromptAdmissionFence = {
 	generation: number;
 	signal: AbortSignal;
@@ -2191,7 +2234,19 @@ interface BtwPrefixScopeState {
 	instruction: string;
 }
 
-type BtwAttemptEnd = { kind: "done" } | { kind: "failed"; message: string } | { kind: "incomplete" };
+type BtwAttemptEnd =
+	| { kind: "done" }
+	| { kind: "failed"; message: string; localRefusal?: boolean; errorCode?: string }
+	| { kind: "incomplete" };
+
+function isModelUnavailableDispatchRefusal(error: unknown): boolean {
+	return (
+		isLocalDispatchRefusalError(error) &&
+		typeof error === "object" &&
+		error !== null &&
+		(error as { code?: unknown }).code === "model_unavailable"
+	);
+}
 
 /** Detached copy of a provider dispatch: fresh headers and a copied body, so a hook cannot alter the original frame. */
 function copyProviderDispatch(dispatch: ProviderDispatch): ProviderDispatch {
@@ -3865,6 +3920,7 @@ function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: 
 
 export class AgentSession {
 	readonly #inheritedContext: InheritedContextGate | undefined;
+	#inheritedCredentialBoundary: CredentialBoundary | undefined;
 	#provisionalStreamingToolCallIds = new Set<string>();
 	readonly agent: Agent;
 	sessionManager: SessionManager;
@@ -3881,6 +3937,12 @@ export class AgentSession {
 	getSessionAgentDir(): string {
 		return this.#requestedAgentDir ?? this.settings.getAgentDir();
 	}
+
+	#skipWorkflowProjectSettings(): boolean {
+		// Caller-provided settings cannot lift a session's filesystem confinement.
+		return this.sessionManager.isFilesystemConfined() || this.settings.skipsProjectSettings;
+	}
+
 	readonly memoryBackend: LazyService<MemoryBackend>;
 	readonly notificationSessionController: NotificationSessionController | undefined;
 	readonly taskDepth: number;
@@ -5405,8 +5467,17 @@ export class AgentSession {
 	#disposeDeadlineExpired: PromiseWithResolvers<void> | undefined;
 	#disposeTimeoutMs = SIGNAL_TEARDOWN_TIMEOUT_MS;
 	#disposeActiveStepLabel: string | undefined;
-	readonly #toolSessionCleanups = new Set<() => Promise<void> | void>();
-	readonly #toolSessionTransitionCleanups = new Set<() => Promise<void> | void>();
+	readonly #disposalJoins = new Set<() => Promise<void> | void>();
+	#disposalJoinDrain: Promise<void> | undefined;
+	readonly #toolSessionCleanups: ToolSessionCleanupSet = new Set();
+	readonly #toolSessionTransitionCleanups: ToolSessionCleanupSet = new Set();
+	readonly #postToolSessionCleanups: ToolSessionCleanupSet = new Set();
+	readonly #toolCleanupRuns = new Map<ToolSessionCleanupSet, Promise<void>>();
+	readonly #toolCleanupRunSnapshots = new Map<ToolSessionCleanupSet, ReadonlySet<ToolSessionCleanupRegistration>>();
+	#fullToolCleanupRun: Promise<readonly ToolCleanupFailure[]> | undefined;
+	#fullToolCleanupGracefulJoin = false;
+	#fullToolCleanupAttempts: Map<ToolSessionCleanupSet, Promise<void>> | undefined;
+	#toolCleanupRegistrationClosed = false;
 	readonly #deferredOwnerShutdownFinalizations = new Set<Promise<void>>();
 	#newSessionTransition: Promise<boolean> | undefined;
 	#assertCommittedAuditSeed?: () => void;
@@ -6871,6 +6942,21 @@ export class AgentSession {
 		}
 		return true;
 	}
+	/**
+	 * Host admission fence for prompt submissions: an exact expected SDK turn must
+	 * still be active, while `null` requires the session to be idle so a competing
+	 * turn cannot silently absorb the prompt as queued steering.
+	 */
+	#assertExpectedPromptRunFence(expectedSdkRunToken: string | null | undefined): void {
+		if (expectedSdkRunToken === undefined) return;
+		if (expectedSdkRunToken === null) {
+			if (this.#isLiveTurnBusy() || this.hasPromptAdmission)
+				throw Object.assign(new AgentBusyError("Session is not idle."), { code: "busy" });
+			return;
+		}
+		if (this.#activeSdkRunToken !== expectedSdkRunToken)
+			throw Object.assign(new Error("The expected SDK run is not active."), { code: "turn_not_active" });
+	}
 	#discardClosedTurnSuccessors(): void {
 		// Check before advancing the epoch, while the aborted turn's fence is
 		// still visible. External context and authorized job completions survive.
@@ -7998,13 +8084,7 @@ export class AgentSession {
 		>();
 		this.yieldQueue = new YieldQueue({
 			isHeld: () => this.#awaitedJobs.holding || this.#deferHeldAwaitedResults,
-			retainRejectedIdleBatch: messages =>
-				!this.#idleYieldAccepted &&
-				!this.#isDisposed &&
-				(this.#awaitedResultPending ||
-					messages.some(
-						message => message.role === "custom" && this.#monitorNotificationDestinations.has(message),
-					)),
+			retainRejectedIdleBatch: () => !this.#idleYieldAccepted && !this.#isDisposed,
 			onPermanentIdleFailure: (messages, error) => this.#surfaceUnadmittedAwaitedOutcomes(messages, error),
 			onEntriesRetained: (kind, entries) => {
 				if (kind !== "async-result") return;
@@ -8561,7 +8641,12 @@ export class AgentSession {
 		// original tool call id and must retain the same owned-completion origin.
 		// They are superseded by a rebind on the same id or by bounded eviction.
 		this.agent.beforeToolCall = (ctx, signal) => {
-			this.#assertInheritedTool(ctx.toolCall.name);
+			const inheritedBinding = this.#inheritedToolBinding(this.#toolRegistry.get(ctx.toolCall.name));
+			this.#assertInheritedTool(
+				ctx.toolCall.name,
+				inheritedBinding.mcpServerIdentity,
+				inheritedBinding.builtinProvenance,
+			);
 			if (!this.#isStrictToolInvocationAllowed(ctx.toolCall.name)) {
 				return {
 					block: true,
@@ -9898,35 +9983,52 @@ export class AgentSession {
 
 	async #surfaceUnadmittedAwaitedOutcomes(messages: readonly AgentMessage[], error: unknown): Promise<void> {
 		const settledGeneration = this.#awaitedResultGeneration;
+		const awaitedBatch = messages.some(message => this.yieldQueue.isBuiltFromAwaitedResult(message));
 		const ids: string[] = [];
 		let persistenceFailure: string | undefined;
 		for (const message of messages) {
 			if (ownedCompletionResumeAction(message) === "drop") continue;
 			this.agent.appendMessage(message);
-			if (message.role !== "custom") continue;
-			const jobs = (message.details as { jobs?: unknown } | undefined)?.jobs;
-			if (Array.isArray(jobs)) {
-				for (const job of jobs as unknown[]) {
-					if (ids.length >= 100) break;
-					const id =
-						typeof job === "string"
-							? job
-							: job && typeof job === "object" && "jobId" in job && typeof job.jobId === "string"
-								? job.jobId
-								: undefined;
-					if (id) ids.push(truncateHeadBytes(id, 128).text);
+			if (message.role === "custom") {
+				const jobs = (message.details as { jobs?: unknown } | undefined)?.jobs;
+				if (Array.isArray(jobs)) {
+					for (const job of jobs as unknown[]) {
+						if (ids.length >= 100) break;
+						const id =
+							typeof job === "string"
+								? job
+								: job && typeof job === "object" && "jobId" in job && typeof job.jobId === "string"
+									? job.jobId
+									: undefined;
+						if (id) ids.push(truncateHeadBytes(id, 128).text);
+					}
 				}
+				try {
+					await this.#appendCustomMessageEntry(
+						message.customType,
+						message.content,
+						message.display,
+						message.details,
+						message.attribution ?? "agent",
+						getSessionMessageObservationId(message),
+						this.#explicitUserSkillMessages.has(message),
+					);
+				} catch (writeError) {
+					persistenceFailure = truncateHeadBytes(operatorErrorMessage(writeError), 1024).text;
+				}
+				continue;
 			}
+			if (
+				message.role !== "user" &&
+				message.role !== "developer" &&
+				message.role !== "assistant" &&
+				message.role !== "toolResult" &&
+				message.role !== "fileMention"
+			)
+				continue;
 			try {
-				await this.#appendCustomMessageEntry(
-					message.customType,
-					message.content,
-					message.display,
-					message.details,
-					message.attribution ?? "agent",
-					getSessionMessageObservationId(message),
-					this.#explicitUserSkillMessages.has(message),
-				);
+				const appendedEntryId = this.sessionManager.appendMessage(message);
+				if (message.role === "user") this.#noteSessionRecapUserMessage(message, appendedEntryId);
 			} catch (writeError) {
 				persistenceFailure = truncateHeadBytes(operatorErrorMessage(writeError), 1024).text;
 			}
@@ -9934,71 +10036,275 @@ export class AgentSession {
 		if (this.#awaitedResultGeneration === settledGeneration) this.#awaitedResultPending = false;
 		this.#settleDeliveredOwnedRegistrations(messages);
 		const reason = truncateHeadBytes(operatorErrorMessage(error), 1024).text;
+		const subject =
+			ids.length > 0
+				? `Awaited jobs ${ids.join(", ")}`
+				: awaitedBatch
+					? "Awaited jobs (background batch)"
+					: "Background batch";
 		this.emitNotice(
 			"warning",
-			`Awaited jobs ${ids.join(", ") || "(background batch)"}: automatic result admission failed twice (${reason}). Outcomes are retained in session context; no further automatic admission retry will run.${persistenceFailure ? ` Transcript persistence also failed: ${persistenceFailure}` : ""}`,
-			"awaited-jobs",
+			`${subject}: automatic result admission failed twice (${reason}). Outcomes are retained in session context; no further automatic admission retry will run.${persistenceFailure ? ` Transcript persistence also failed: ${persistenceFailure}` : ""}`,
+			ids.length > 0 || awaitedBatch ? "awaited-jobs" : "session-ownership",
 		);
 	}
 	get isDisposed(): boolean {
 		return this.#isDisposed;
 	}
 
-	registerToolSessionCleanup(cleanup: () => Promise<void> | void): () => void {
-		if (this.#isDisposed) throw new Error("Cannot register tool cleanup after session disposal has started.");
-		this.#toolSessionCleanups.add(cleanup);
-		return () => this.#toolSessionCleanups.delete(cleanup);
+	/** Join work disposal must finish before releasing extension and registry resources; internal lifecycle seam. */
+	[disposalJoinCapability](join: () => Promise<void> | void): () => void {
+		if (this.#isDisposed) throw new Error("Cannot register a disposal join after session disposal has started.");
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register a disposal join after signal teardown has started.");
+		this.#disposalJoins.add(join);
+		return () => this.#disposalJoins.delete(join);
 	}
 
-	registerToolSessionTransitionCleanup(cleanup: () => Promise<void> | void): () => void {
+	#drainDisposalJoins(): Promise<void> | undefined {
+		if (this.#disposalJoins.size === 0) return this.#disposalJoinDrain;
+		const joins = Array.from(this.#disposalJoins);
+		this.#disposalJoins.clear();
+		this.#disposalJoinDrain = Promise.allSettled(joins.map(join => Promise.resolve().then(join))).then(results => {
+			const failures = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
+			if (failures.length > 0) throw new AggregateError(failures, "Session disposal joins failed.");
+		});
+		return this.#disposalJoinDrain;
+	}
+
+	registerToolSessionCleanup(cleanup: ToolSessionCleanup): () => void {
+		if (this.#isDisposed) throw new Error("Cannot register tool cleanup after session disposal has started.");
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register tool cleanup after signal teardown has started.");
+		const registration: ToolSessionCleanupRegistration = { cleanup };
+		this.#toolSessionCleanups.add(registration);
+		return () => this.#toolSessionCleanups.delete(registration);
+	}
+
+	registerToolSessionTransitionCleanup(cleanup: ToolSessionCleanup): () => void {
 		if (this.#isDisposed)
 			throw new Error("Cannot register tool transition cleanup after session disposal has started.");
-		this.#toolSessionTransitionCleanups.add(cleanup);
-		return () => this.#toolSessionTransitionCleanups.delete(cleanup);
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register tool transition cleanup after signal teardown has started.");
+		const registration: ToolSessionCleanupRegistration = { cleanup };
+		this.#toolSessionTransitionCleanups.add(registration);
+		return () => this.#toolSessionTransitionCleanups.delete(registration);
 	}
 
-	async #runToolSessionTransitionCleanups(): Promise<void> {
-		const cleanups = Array.from(this.#toolSessionTransitionCleanups);
-		const results = await Promise.allSettled(cleanups.map(async cleanup => await cleanup()));
-		const failures: unknown[] = [];
-		for (let index = 0; index < results.length; index++) {
-			const result = results[index]!;
-			if (result.status === "fulfilled") this.#toolSessionTransitionCleanups.delete(cleanups[index]!);
-			else failures.push(result.reason);
+	/** Register owned-resource cleanup that runs only after every tool session cleanup settles; internal lifecycle seam. */
+	[postToolSessionCleanupCapability](cleanup: ToolSessionCleanup): () => void {
+		if (this.#isDisposed) throw new Error("Cannot register post-tool cleanup after session disposal has started.");
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register post-tool cleanup after signal teardown has started.");
+		const registration: ToolSessionCleanupRegistration = { cleanup };
+		this.#postToolSessionCleanups.add(registration);
+		return () => this.#postToolSessionCleanups.delete(registration);
+	}
+
+	#runToolSessionTransitionCleanups(): Promise<void> {
+		return this.#runRegisteredToolCleanups(
+			this.#toolSessionTransitionCleanups,
+			"Tool session transition cleanup failed.",
+		);
+	}
+
+	/**
+	 * Share one full teardown run across graceful dispose and signal teardown. Both cleanup
+	 * sets run before post-tool cleanups, and a set attempted during this run stays claimed
+	 * until the whole run settles so a concurrent owner cannot retry a failed callback while
+	 * another set is still pending. A signal-only failure preserves callbacks and their
+	 * dependencies for graceful disposal, which is terminal.
+	 *
+	 * Graceful disposal preserves transition-before-direct order so transitions can
+	 * unregister direct callbacks; a signal arriving while that transition is pending
+	 * immediately starts the not-yet-started direct set once within its bounded budget.
+	 * Signal teardown closes cleanup registration after taking its snapshot so a callback
+	 * registered later cannot be skipped before owned resources close. When a normal
+	 * transition run is already in flight, shutdown immediately starts only registrations
+	 * accepted after that run's snapshot and shares both results without rerunning or
+	 * retrying the already-claimed registrations. A failed signal run keeps post-tool
+	 * cleanups and owned dependencies open for the later graceful retry; graceful disposal
+	 * is terminal, so it clears failed tool registrations before closing post-tool resources
+	 * and surfaces their failures.
+	 */
+	#runFullToolSessionCleanups(owner: "graceful" | "signal"): Promise<readonly ToolCleanupFailure[]> {
+		if (this.#fullToolCleanupRun) {
+			if (owner === "signal") {
+				this.#toolCleanupRegistrationClosed = true;
+				if (this.#fullToolCleanupAttempts) {
+					void this.#startFullRunCleanupSet(
+						this.#fullToolCleanupAttempts,
+						this.#toolSessionCleanups,
+						"Tool session cleanup failed.",
+					).catch(() => {});
+				}
+			} else {
+				// Graceful disposal is terminal even when it joins an in-flight signal run.
+				this.#fullToolCleanupGracefulJoin = true;
+			}
+			return this.#fullToolCleanupRun;
 		}
-		if (failures.length > 0) throw new AggregateError(failures, "Tool session transition cleanup failed.");
+		if (owner === "signal") this.#toolCleanupRegistrationClosed = true;
+		this.#fullToolCleanupGracefulJoin = owner === "graceful";
+		const completion = Promise.withResolvers<readonly ToolCleanupFailure[]>();
+		const run = completion.promise;
+		const attempts = new Map<ToolSessionCleanupSet, Promise<void>>();
+		this.#fullToolCleanupRun = run;
+		this.#fullToolCleanupAttempts = attempts;
+		void (async () => {
+			const failures: ToolCleanupFailure[] = [];
+			try {
+				const transitionRun = this.#startFullRunCleanupSet(
+					attempts,
+					this.#toolSessionTransitionCleanups,
+					"Tool session transition cleanup failed.",
+				);
+				// Graceful transitions can unregister direct callbacks before the direct
+				// set is snapshotted. A signal run starts both sets immediately, and a
+				// signal arriving during this wait starts the direct set from above.
+				if (owner === "graceful") await Promise.allSettled([transitionRun]);
+				const toolRun = this.#startFullRunCleanupSet(
+					attempts,
+					this.#toolSessionCleanups,
+					"Tool session cleanup failed.",
+				);
+				const results = await Promise.allSettled([transitionRun, toolRun]);
+				const transitionResult = results[0]!;
+				const toolResult = results[1]!;
+				const toolCleanupFailed = transitionResult.status === "rejected" || toolResult.status === "rejected";
+				const graceful = owner === "graceful" || this.#fullToolCleanupGracefulJoin;
+				if (transitionResult.status === "rejected") {
+					failures.push({ label: "tool session transition cleanups", error: transitionResult.reason });
+				}
+				if (toolResult.status === "rejected") {
+					failures.push({ label: "tool session cleanups", error: toolResult.reason });
+				}
+				// A failed signal run leaves callbacks retained for the later graceful owner. Keep
+				// owned post-tool dependencies open until that retry finishes so a callback never
+				// runs against resources its retry still needs. Graceful disposal is terminal:
+				// clear failed tool registrations before closing post-tool resources and surface
+				// their failures instead of leaving them retryable after closure.
+				if (graceful || !toolCleanupFailed) {
+					if (graceful && toolCleanupFailed) {
+						this.#toolSessionTransitionCleanups.clear();
+						this.#toolSessionCleanups.clear();
+					}
+					try {
+						// Signal teardown can bypass #dispose. Keep owned resources alive for
+						// startup handlers without delaying the signal's tool cleanup attempts.
+						if (owner === "signal") {
+							const drain = this.#drainDisposalJoins();
+							if (drain) {
+								await drain.catch(error => {
+									failures.push({ label: "pending disposal joins", error });
+								});
+							}
+						}
+						const postToolRun = this.#startFullRunCleanupSet(
+							attempts,
+							this.#postToolSessionCleanups,
+							"Post-tool session cleanup failed.",
+						);
+						await postToolRun;
+					} catch (error) {
+						failures.push({ label: "post-tool session cleanups", error });
+					} finally {
+						if (owner === "graceful" || this.#fullToolCleanupGracefulJoin) this.#postToolSessionCleanups.clear();
+					}
+				}
+			} catch (error) {
+				failures.push({ label: "tool session cleanups", error });
+			} finally {
+				if (this.#fullToolCleanupAttempts === attempts) this.#fullToolCleanupAttempts = undefined;
+				if (this.#fullToolCleanupRun === run) {
+					this.#fullToolCleanupRun = undefined;
+					this.#fullToolCleanupGracefulJoin = false;
+				}
+				completion.resolve(failures);
+			}
+		})();
+		return run;
 	}
 
-	async #runToolSessionCleanups(): Promise<void> {
-		const cleanups = Array.from(this.#toolSessionCleanups);
-		const results = await Promise.allSettled(cleanups.map(async cleanup => await cleanup()));
-		const failures: unknown[] = [];
-		for (let index = 0; index < results.length; index++) {
-			const result = results[index]!;
-			if (result.status === "fulfilled") this.#toolSessionCleanups.delete(cleanups[index]!);
-			else failures.push(result.reason);
-		}
-		if (failures.length > 0) throw new AggregateError(failures, "Tool session cleanup failed.");
-	}
-
-	#claimToolSessionTransitionCleanups(): Promise<void> {
-		const cleanups = Array.from(this.#toolSessionTransitionCleanups);
-		this.#toolSessionTransitionCleanups.clear();
-		return this.#settleClaimedToolSessionCleanups(cleanups, "Tool session transition cleanup failed.");
-	}
-
-	#claimToolSessionCleanups(): Promise<void> {
-		const cleanups = Array.from(this.#toolSessionCleanups);
-		this.#toolSessionCleanups.clear();
-		return this.#settleClaimedToolSessionCleanups(cleanups, "Tool session cleanup failed.");
-	}
-
-	async #settleClaimedToolSessionCleanups(
-		cleanups: readonly (() => Promise<void> | void)[],
+	#startFullRunCleanupSet(
+		attempts: Map<ToolSessionCleanupSet, Promise<void>>,
+		cleanups: ToolSessionCleanupSet,
 		message: string,
 	): Promise<void> {
-		const results = await Promise.allSettled(cleanups.map(async cleanup => await cleanup()));
-		const failures = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
+		const existing = attempts.get(cleanups);
+		if (existing) return existing;
+		const inFlight = this.#toolCleanupRuns.get(cleanups);
+		let run: Promise<void>;
+		if (!inFlight) {
+			run = this.#runRegisteredToolCleanups(cleanups, message);
+		} else {
+			// A normal transition may have snapshotted before shutdown started. Start only
+			// callbacks accepted after that snapshot and share both results without rerunning
+			// or retrying the already-claimed callbacks.
+			const claimed = this.#toolCleanupRunSnapshots.get(cleanups);
+			const remaining = claimed ? Array.from(cleanups).filter(registration => !claimed.has(registration)) : [];
+			if (remaining.length === 0) {
+				run = inFlight;
+			} else {
+				const deltaRun = this.#invokeToolCleanups(cleanups, remaining, message);
+				run = (async () => {
+					const results = await Promise.allSettled([inFlight, deltaRun]);
+					const failures = results
+						.filter((result): result is PromiseRejectedResult => result.status === "rejected")
+						.map(result => result.reason);
+					if (failures.length === 1) throw failures[0];
+					if (failures.length > 1) throw new AggregateError(failures, message);
+				})();
+			}
+		}
+		attempts.set(cleanups, run);
+		return run;
+	}
+
+	/**
+	 * Share one in-flight run per cleanup set across graceful dispose, session transitions,
+	 * and signal teardown. Callers join the same completion promise instead of observing an
+	 * emptied set as "done" or invoking callbacks twice; successful cleanups are removed,
+	 * while failed ones stay registered so a later owner can retry them after the full
+	 * teardown run settles.
+	 */
+	#runRegisteredToolCleanups(cleanups: ToolSessionCleanupSet, message: string): Promise<void> {
+		const inFlight = this.#toolCleanupRuns.get(cleanups);
+		if (inFlight) return inFlight;
+		const teardownAttempt = this.#fullToolCleanupAttempts?.get(cleanups);
+		if (teardownAttempt) return teardownAttempt;
+		const completion = Promise.withResolvers<void>();
+		const snapshot = Array.from(cleanups);
+		this.#toolCleanupRuns.set(cleanups, completion.promise);
+		this.#toolCleanupRunSnapshots.set(cleanups, new Set(snapshot));
+		void (async () => {
+			try {
+				await this.#invokeToolCleanups(cleanups, snapshot, message);
+				completion.resolve();
+			} catch (error) {
+				completion.reject(error);
+			} finally {
+				if (this.#toolCleanupRuns.get(cleanups) === completion.promise) {
+					this.#toolCleanupRuns.delete(cleanups);
+					this.#toolCleanupRunSnapshots.delete(cleanups);
+				}
+			}
+		})();
+		return completion.promise;
+	}
+
+	async #invokeToolCleanups(
+		cleanups: ToolSessionCleanupSet,
+		snapshot: readonly ToolSessionCleanupRegistration[],
+		message: string,
+	): Promise<void> {
+		const results = await Promise.allSettled(snapshot.map(async registration => await registration.cleanup()));
+		const failures: unknown[] = [];
+		for (let index = 0; index < results.length; index++) {
+			const result = results[index]!;
+			if (result.status === "fulfilled") cleanups.delete(snapshot[index]!);
+			else failures.push(result.reason);
+		}
 		if (failures.length > 0) throw new AggregateError(failures, message);
 	}
 
@@ -11095,6 +11401,9 @@ export class AgentSession {
 		// a later raw listener cannot revive a cancelled/replaced continuation.
 		const maintenanceGeneration =
 			event.type === "agent_end" && event.stopReason === "maintenance" ? this.#promptGeneration : undefined;
+		// The checkpoint's own scope was minted for a turn that never started, so nothing is bound to
+		// it. The scope this run was accepted with is what ties its continuation to the prompt.
+		const maintenanceRunScope = maintenanceGeneration !== undefined ? this.#acceptedAttemptScope : undefined;
 		// Same pre-yield capture for ordinary agent_end stops: the deep-interview
 		// continuation check reads durable stop-state asynchronously and must stay
 		// bound to the generation that produced this stop.
@@ -11754,6 +12063,7 @@ export class AgentSession {
 							resourceRunId: activePromptHandle,
 							maintenanceContinuation: true,
 							sdkOwnership: terminalSdkOwnership,
+							predecessorScope: maintenanceRunScope,
 							onSkip: () => this.#endUnresumedMaintenanceRun(logicalRunId),
 							onError: error => this.#endUnresumedMaintenanceRun(logicalRunId, error),
 						});
@@ -12386,6 +12696,8 @@ export class AgentSession {
 		deferredPredecessorAgentEnd?: AgentSessionEvent;
 		/** Internal causal SDK owner captured when this continuation was scheduled. */
 		sdkOwnership?: SdkContinuationOwnership;
+		/** Attempt this continues when neither SDK ownership nor a held `agent_end` identifies it. */
+		predecessorScope?: AttemptScope;
 		/**
 		 * The run this continues carries remote input, with or without an SDK token (a run with no
 		 * token has no `sdkOwnership` to carry it).
@@ -12597,7 +12909,9 @@ export class AgentSession {
 												const inheritedPredecessorScope =
 													options?.continueQueuedOnly || startsQueuedSuccessor
 														? undefined
-														: (inheritedSdkOwnership?.scope ?? predecessorScope);
+														: (inheritedSdkOwnership?.scope ??
+															predecessorScope ??
+															options?.predecessorScope);
 												// A maintenance continuation takes queued messages into the run in
 												// progress: a remote steer among them joins it without handing it its
 												// token, as at any other in-run consumption (`#inRunSdkToken`).
@@ -15530,7 +15844,11 @@ export class AgentSession {
 		return boundedTeardown;
 	}
 
-	/** Join the retained teardown owner without allocating another public deadline. */
+	/**
+	 * Join the retained teardown owner without allocating another public deadline.
+	 * After the public dispose deadline rejects with SessionDisposalIncompleteError, callers
+	 * that borrowed resources must wait for this completion before releasing them.
+	 */
 	awaitDisposeCompletion(): Promise<void> {
 		if (!this.#disposeRunPromise) void this.dispose().catch(() => {});
 		return this.#disposeRunPromise!;
@@ -15584,9 +15902,6 @@ export class AgentSession {
 
 	async #dispose(): Promise<void> {
 		const disposeFailures: Array<{ label: string; error: unknown; critical: boolean }> = [];
-		this.#restoreManagedFallbackGetApiKey?.();
-		this.#restoreManagedFallbackGetApiKey = undefined;
-		this.#managedFallbackNextCredentialOverride = undefined;
 		const awaitDisposeStep = async <T>(
 			label: string,
 			operation: Promise<T>,
@@ -15603,6 +15918,11 @@ export class AgentSession {
 				if (this.#disposeActiveStepLabel === label) this.#disposeActiveStepLabel = undefined;
 			}
 		};
+		const disposalJoins = this.#drainDisposalJoins();
+		if (disposalJoins) await awaitDisposeStep("pending disposal joins", disposalJoins, true);
+		this.#restoreManagedFallbackGetApiKey?.();
+		this.#restoreManagedFallbackGetApiKey = undefined;
+		this.#managedFallbackNextCredentialOverride = undefined;
 		const drainCoordinatorEventHandlers = async (): Promise<void> => {
 			while (this.#coordinatorEventHandlers.size > 0) {
 				await Promise.allSettled([...this.#coordinatorEventHandlers]);
@@ -15749,8 +16069,15 @@ export class AgentSession {
 			}
 			if (AsyncJobManager.instance() === ownedAsyncManager) AsyncJobManager.setInstance(undefined);
 		}
-		await awaitDisposeStep("tool session transition cleanups", this.#runToolSessionTransitionCleanups(), true);
-		await awaitDisposeStep("tool session cleanups", this.#runToolSessionCleanups(), true);
+		const toolCleanupFailures = await awaitDisposeStep(
+			"tool session cleanups",
+			this.#runFullToolSessionCleanups("graceful"),
+			true,
+		);
+		for (const failure of toolCleanupFailures ?? []) {
+			disposeFailures.push({ label: failure.label, error: failure.error, critical: true });
+			logger.warn("Session dispose step failed", { label: failure.label, error: String(failure.error) });
+		}
 		const releaseExtensionResources = this.#releaseExtensionResources;
 		this.#releaseExtensionResources = undefined;
 		await awaitDisposeStep(
@@ -15950,16 +16277,17 @@ export class AgentSession {
 			// BOTH cleanup sets here inside the same budget: the SDK binds a tool's
 			// `registerSessionCleanup` to registerToolSessionTransitionCleanup, so a
 			// python REPL kernel lands in the transition set while a directly-registered
-			// cleanup lands in the other. Graceful dispose drains both; draining only
-			// one here left signal exit orphaning the subprocess. Each runner clears
-			// its set, so a graceful dispose running first makes this a no-op rather
-			// than a double free.
-			this.#claimToolSessionCleanups().catch((error: unknown) =>
-				logger.warn("signal teardown: tool session cleanups failed", { error }),
-			),
-			this.#claimToolSessionTransitionCleanups().catch((error: unknown) =>
-				logger.warn("signal teardown: tool session transition cleanups failed", { error }),
-			),
+			// cleanup lands in the other. Graceful dispose and signal teardown share one
+			// full teardown run covering both sets and the post-tool cleanups that follow
+			// them, so a failed set cannot be retried while the other set is still pending
+			// and post-tool resources still close only after tool cleanup settles. The
+			// signal deadline bounds only this caller while the shared run continues, and a
+			// late signal starts any not-yet-started direct cleanups immediately.
+			this.#runFullToolSessionCleanups("signal").then(failures => {
+				for (const failure of failures) {
+					logger.warn(`signal teardown: ${failure.label} failed`, { error: failure.error });
+				}
+			}),
 		]);
 		const completed = await Promise.race([work.then(() => true), Bun.sleep(timeoutMs).then(() => false)]);
 		if (!completed) logger.warn("signal teardown: cleanup exceeded its bounded caller deadline");
@@ -18170,12 +18498,24 @@ export class AgentSession {
 		].join("|");
 	}
 
-	#assertInheritedTool(name: string, mcpServerIdentity?: string | null): void {
+	#assertInheritedTool(name: string, mcpServerIdentity?: string | null, builtinProvenance = false): void {
 		if (!this.#inheritedContext) return;
-		this.#inheritedContext.assertTool(name, mcpServerIdentity);
+		this.#inheritedContext.assertTool(name, mcpServerIdentity, builtinProvenance);
 		// TaskTool selects a fresh tool set from the agent definition. Its SDK session
 		// cannot reuse this host's credential-bound gate, so refuse before dispatch.
 		if (name === "task") throw new ToolError("Task delegation cannot preserve inherited tool restrictions.");
+	}
+
+	#inheritedToolBinding(tool: AgentTool | undefined): {
+		mcpServerIdentity: string | null | undefined;
+		builtinProvenance: boolean;
+	} {
+		if (!tool) return { mcpServerIdentity: undefined, builtinProvenance: false };
+		const innerTool = tool instanceof ExtensionToolWrapper ? tool.getInnerTool() : tool;
+		return {
+			mcpServerIdentity: this.#inheritedMcpIdentity(innerTool),
+			builtinProvenance: this.#builtinToolIdentities.has(tool),
+		};
 	}
 
 	#inheritedMcpIdentity(tool: AgentTool): string | null | undefined {
@@ -18187,6 +18527,18 @@ export class AgentSession {
 		return identity ?? null;
 	}
 
+	#inheritedCredentialBoundaryForToolExecution(): CredentialBoundary {
+		const modelsPath =
+			typeof this.#modelRegistry.getModelsConfigPath === "function"
+				? this.#modelRegistry.getModelsConfigPath()
+				: undefined;
+		this.#inheritedCredentialBoundary ??= createHostedChildCredentialBoundary(this.getSessionAgentDir(), {
+			cwd: this.sessionManager.getCwd(),
+			...(modelsPath ? { modelsPaths: [modelsPath] } : {}),
+		});
+		return this.#inheritedCredentialBoundary;
+	}
+
 	#prepareToolForExecution<T extends AgentTool>(tool: T): T {
 		const cacheKey = this.#guardedToolWrapperCacheKey();
 		let wrappersByVersion = this.#guardedToolWrapperCache.get(tool);
@@ -18194,6 +18546,7 @@ export class AgentSession {
 		if (cached) return cached as T;
 		wrappersByVersion?.clear();
 		const innerTool = tool instanceof ExtensionToolWrapper ? tool.getInnerTool() : tool;
+		const builtinProvenance = this.#builtinToolIdentities.has(tool);
 		const guarded = this.#wrapToolForWorkspaceConfine(
 			this.#wrapToolForCwdTransitionFence(
 				this.#wrapToolForWorkflowMutationGuard(
@@ -18201,13 +18554,16 @@ export class AgentSession {
 						guardToolForUltragoalAsk(
 							innerTool,
 							() => this.sessionManager.getCwd(),
-							() => ({ sessionId: this.sessionManager.getSessionId() }),
+							() => ({
+								sessionId: this.sessionManager.getSessionId(),
+								skipProjectSettings: this.#skipWorkflowProjectSettings(),
+							}),
 							() => this.getSessionAgentDir(),
 						),
 					),
 				),
 			),
-			this.#builtinToolIdentities.has(tool),
+			builtinProvenance,
 		);
 		const extensionWrapped = (
 			this.#extensionRunner ? new ExtensionToolWrapper(guarded, this.#extensionRunner) : guarded
@@ -18217,8 +18573,14 @@ export class AgentSession {
 					get: (target, prop) => {
 						if (prop !== "execute") return Reflect.get(target, prop, target);
 						return (...args: Parameters<AgentTool["execute"]>) => {
-							this.#assertInheritedTool(target.name, this.#inheritedMcpIdentity(innerTool));
-							return target.execute(...args);
+							this.#assertInheritedTool(target.name, this.#inheritedMcpIdentity(innerTool), builtinProvenance);
+							// A hosted child is not OS-sandboxed, so its inherited filesystem tools
+							// stay within its own workspace root rather than the host's whole tree.
+							return runWithCredentialBoundary(this.#inheritedCredentialBoundaryForToolExecution(), () =>
+								runWithWorkspaceConfine(WorkspaceConfinement.forRoot(this.sessionManager.getCwd()), () =>
+									target.execute(...args),
+								),
+							);
 						};
 					},
 				})
@@ -18227,7 +18589,7 @@ export class AgentSession {
 		// agent loop actually dispatches to — is this guard wrapper, not the registry
 		// entry. A wrapper built from a proven built-in inherits that proof; one built
 		// from a custom, MCP, or extension tool inherits nothing.
-		if (this.#builtinToolIdentities.has(tool)) this.#builtinToolIdentities.add(wrapped);
+		if (builtinProvenance) this.#builtinToolIdentities.add(wrapped);
 		if (!wrappersByVersion) {
 			wrappersByVersion = new Map();
 			this.#guardedToolWrapperCache.set(tool, wrappersByVersion);
@@ -19685,7 +20047,8 @@ export class AgentSession {
 		return Object.freeze({
 			generation: this.#sessionTransitionGeneration,
 			transitioning: this.#sessionTransitionKind !== undefined || this.#handoffTransitionActive,
-			disposed: this.#isDisposed,
+			// Signal teardown retires controls even before graceful disposal joins it.
+			disposed: this.#isDisposed || this.#toolCleanupRegistrationClosed,
 		});
 	}
 
@@ -21546,7 +21909,7 @@ export class AgentSession {
 
 	async #promptInternal(
 		text: string,
-		options: PromptOptions | undefined,
+		options: InternalPromptOptions | undefined,
 		releaseStartupPromptWaiter: () => void,
 		pending?: PendingSelectionSubmission,
 	): Promise<void> {
@@ -21604,6 +21967,7 @@ export class AgentSession {
 					};
 				}
 				this.#assertPromptAdmissionFence(promptAdmissionFence);
+				this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 				const promptAdmissionContended = options?.streamingBehavior !== undefined && this.hasPromptAdmission;
 				if (promptAdmissionContended)
 					promptAdmissionFence.predecessorCancellationGeneration = this.#promptPreflightCancellationGeneration;
@@ -21765,6 +22129,7 @@ export class AgentSession {
 				await awaitPromptInvocationPreflight(this.#selectionFenceTail, admissionSignal);
 			}
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
+			this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 			const queued = await this.#queueSteer(expandedText, options?.images, {
 				videoReferences,
 				audioAttachments,
@@ -21782,6 +22147,7 @@ export class AgentSession {
 		if (this.#pendingSelectionFences > 0) {
 			await awaitPromptInvocationPreflight(this.#selectionFenceTail, admissionSignal);
 		}
+		this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 
 		// If streaming, queue via steer() or followUp() based on option.
 		// Abort unwind is awaited above so a successor is not busy against leftover in-flight.
@@ -21966,6 +22332,7 @@ export class AgentSession {
 				sessionId,
 				args: skillPromptArgs(details),
 				agentDir: this.getSessionAgentDir(),
+				skipProjectSettings: this.#skipWorkflowProjectSettings(),
 			});
 			confirmedInterview =
 				skill === "deep-interview" &&
@@ -22057,6 +22424,7 @@ export class AgentSession {
 				activeSubskills: activations.length ? activations.map(toActiveSubskillEntry) : undefined,
 				args: skillPromptArgs(details),
 				agentDir: this.getSessionAgentDir(),
+				skipProjectSettings: this.#skipWorkflowProjectSettings(),
 			});
 		} catch {
 			return undefined;
@@ -22261,6 +22629,7 @@ export class AgentSession {
 			| "skipCompactionCheck"
 			| "onPreflightAccepted"
 			| "onPreflightAcceptCommit"
+			| "onAttemptPreflight"
 			| "preflightSignal"
 		> & {
 			sdkRunToken?: string;
@@ -22820,6 +23189,7 @@ export class AgentSession {
 					else options?.onPreflightAccepted?.();
 					this.#assertExternalSessionIngress({ allowCancelAndSubmit: true });
 				},
+				...(options?.onAttemptPreflight ? { onAttemptPreflight: options.onAttemptPreflight } : {}),
 				onAccepted: () => {
 					this.#assertRecoveryPublicationSafe();
 					// A new root prompt alone decides which request, if any, its turn's recap summarizes.
@@ -23225,7 +23595,7 @@ export class AgentSession {
 			 * SDK ownership over (`#ownRunOnlySdkTokenMessages`).
 			 */
 			sdkRunTokenForOwnRun?: boolean;
-			expectedSdkRunToken?: string;
+			expectedSdkRunToken?: string | null;
 			expectedPromptHandle?: string | null;
 			forceOneAtATime?: boolean;
 			allowDuringSessionTransition?: boolean;
@@ -23302,6 +23672,7 @@ export class AgentSession {
 		// prompt still in preflight, aborting) has no run to steer. Ordinary steers
 		// become a sequential follow-up owned by the next turn; SDK turn-bound
 		// steers fail closed rather than being delivered to a successor run.
+		if (options?.expectedSdkRunToken === null) this.#assertExpectedPromptRunFence(null);
 		if (options?.expectedSdkRunToken !== undefined && this.#activeSdkRunToken !== options.expectedSdkRunToken)
 			throw Object.assign(new Error("The expected SDK run is not active."), { code: "turn_not_active" });
 		const expectedPromptHandle = options?.expectedPromptHandle;
@@ -24691,6 +25062,7 @@ export class AgentSession {
 				: this.#promptPreflightAbortController.signal;
 			waitedForAbortUnwind = true;
 		}
+		this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 		// Classify and reserve follow-up order synchronously, before any await
 		// (selection fence or durable acceptance): a follow-up dispatch that is
 		// not yet durably enqueued must already count as ahead, or a later plain
@@ -24763,6 +25135,7 @@ export class AgentSession {
 				}
 			};
 			assertPreflightStillOpen();
+			this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 			if (deliverAs === "followUp") {
 				// Durable enqueue preserves reservation order: while an earlier
 				// follow-up dispatch is still between its reservation and its own
@@ -24779,6 +25152,7 @@ export class AgentSession {
 				assertPreflightStillOpen();
 				if (options?.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
 				assertPreflightStillOpen();
+				this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 				if (options?.trackSubmission === true) {
 					trackedQueuedInput = this.#createTrackedQueuedInput(deliverAs, options.queuePolicy ?? "respect-mode");
 					onTrackedQueued = (message: AgentMessage, cancelQueued: () => boolean) =>
@@ -24816,6 +25190,7 @@ export class AgentSession {
 			if (deliverAs === "steer") {
 				if (options?.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
 				assertPreflightStillOpen();
+				this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 				if (options?.trackSubmission === true) {
 					trackedQueuedInput = this.#createTrackedQueuedInput(deliverAs, options.queuePolicy ?? "respect-mode");
 					onTrackedQueued = (message: AgentMessage, cancelQueued: () => boolean) =>
@@ -24866,9 +25241,11 @@ export class AgentSession {
 			// the message in the steering queue with no turn to consume it.
 			// Abort unwind is awaited before classification so a successor is not
 			// parked in the dying turn's steer queue.
+			this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 			if (this.#isLiveTurnBusy() && !waitedForAbortUnwind) {
 				if (options?.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
 				assertPreflightStillOpen();
+				this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 				const queuedSteer = await this.#queueSteer(text, images, {
 					claimsGenuineUserIntent: true,
 					reservationSignal: options?.preflightSignal,
@@ -24876,6 +25253,7 @@ export class AgentSession {
 					onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
 					external: true,
 					sdkRunToken: internalOptions?.sdkRunToken,
+					expectedSdkRunToken: internalOptions?.expectedSdkRunToken,
 				});
 				let queuedSteerWithdrawn = false;
 				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedSteer, undefined, () => {
@@ -24913,6 +25291,7 @@ export class AgentSession {
 				holdAwaitedJobs: options?.holdAwaitedJobs,
 				images,
 				sdkRunToken: internalOptions?.sdkRunToken,
+				expectedSdkRunToken: internalOptions?.expectedSdkRunToken,
 				// This token was read from the caller's run capability: a remote client's message.
 				sdkRunRemote: internalOptions?.sdkRunToken !== undefined,
 				onRunAccepted:
@@ -32355,17 +32734,29 @@ export class AgentSession {
 			if (!model) {
 				throw new Error("No model selected for handoff");
 			}
-			const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+			const { value: apiKey, credentialSnapshot: handoffCredentialSnapshot } = await resolveProviderSendCredential(
+				this.#modelRegistry,
+				model,
+				() => this.#modelRegistry.getApiKey(model, this.credentialSessionId),
+			);
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);
 			}
 
+			const handoffFreshness = createProviderSendFreshness(
+				this.#modelRegistry,
+				model,
+				this.credentialSessionId,
+				handoffCredentialSnapshot,
+				handoffSignal,
+			);
 			const handoffText = await generateHandoff(
 				this.#withoutEphemeralCustomMessages(this.agent.state.messages),
 				model,
 				apiKey,
 				{
 					...this.#maintenanceProviderTransport(),
+					...(handoffFreshness ? { onProviderDispatch: handoffFreshness } : {}),
 					authCredentialType: this.#modelRegistry.getSessionCredentialType(
 						model.provider,
 						this.credentialSessionId,
@@ -34277,7 +34668,10 @@ export class AgentSession {
 		retryAfterMs: number | undefined,
 		failedRowIds: Set<number>,
 		signal: AbortSignal,
-	): Promise<{ apiKey: string; credentialRowId: number } | undefined> {
+	): Promise<
+		| { apiKey: string; credentialRowId: number; credentialSnapshot?: Required<ProviderSendCredentialSnapshot> }
+		| undefined
+	> {
 		if (candidate.provider !== this.model?.provider) return undefined;
 		if (this.#hasManagedFallbackCredentialPin(candidate.provider)) return undefined;
 		const authStorage = this.#modelRegistry.authStorage;
@@ -34322,10 +34716,15 @@ export class AgentSession {
 				continue;
 			}
 			let resolved: { apiKey: string | undefined; credentialRowId: number | undefined };
+			let credentialSnapshot: Required<ProviderSendCredentialSnapshot> | undefined;
 			try {
-				resolved = await this.#modelRegistry.getApiKeyWithCredentialRowId(candidate, this.credentialSessionId, {
-					credentialSelector: { kind: "id", value: String(peer.id) },
-				});
+				const resolution = await resolveProviderSendCredential(this.#modelRegistry, candidate, () =>
+					this.#modelRegistry.getApiKeyWithCredentialRowId(candidate, this.credentialSessionId, {
+						credentialSelector: { kind: "id", value: String(peer.id) },
+					}),
+				);
+				resolved = resolution.value;
+				credentialSnapshot = resolution.credentialSnapshot;
 			} catch (error) {
 				logger.warn("Failed to resolve stored credential while rotating auto-compaction", {
 					provider: candidate.provider,
@@ -34348,18 +34747,14 @@ export class AgentSession {
 				continue;
 			}
 			if (authStorage.isCredentialAvailable(candidate.provider, peer.id, candidate.id)) {
-				return { apiKey: resolved.apiKey, credentialRowId: peer.id };
+				return { apiKey: resolved.apiKey, credentialRowId: peer.id, credentialSnapshot };
 			}
 		}
 		return undefined;
 	}
 
-	async #resolveCompactionCandidate(
+	async #resolveCompactionCandidateCredential(
 		candidate: Model,
-		previousCandidate: Model | undefined,
-		previousFailure: unknown,
-		/** Keys the previous candidate was called with; withheld by value from the substitution notice. */
-		previousCredentials: readonly string[] = [],
 		signal?: AbortSignal,
 	): Promise<
 		| { apiKey: string; credentialRowId: number | undefined; authError?: undefined }
@@ -34446,6 +34841,30 @@ export class AgentSession {
 		const apiKey = resolved.apiKey;
 		if (!apiKey) return { apiKey: undefined, authError: this.#buildCompactionAuthError(candidate) };
 		signal?.throwIfAborted();
+		return { apiKey, credentialRowId: resolved.credentialRowId, authError: undefined };
+	}
+
+	async #resolveCompactionCandidate(
+		candidate: Model,
+		previousCandidate: Model | undefined,
+		previousFailure: unknown,
+		/** Keys the previous candidate was called with; withheld by value from the substitution notice. */
+		previousCredentials: readonly string[] = [],
+		signal?: AbortSignal,
+	): Promise<
+		| {
+				apiKey: string;
+				credentialRowId: number | undefined;
+				authError?: undefined;
+				credentialSnapshot?: Required<ProviderSendCredentialSnapshot>;
+		  }
+		| { apiKey: undefined; authError: Error }
+	> {
+		const resolution = await resolveProviderSendCredential(this.#modelRegistry, candidate, () =>
+			this.#resolveCompactionCandidateCredential(candidate, signal),
+		);
+		if (resolution.value.apiKey === undefined) return resolution.value;
+		signal?.throwIfAborted();
 		if (previousCandidate) {
 			await this.#emitCompactionModelSubstitution(
 				previousCandidate,
@@ -34453,7 +34872,7 @@ export class AgentSession {
 				this.#compactionFailureReason(previousFailure, previousCredentials),
 			);
 		}
-		return { apiKey, credentialRowId: resolved.credentialRowId, authError: undefined };
+		return { ...resolution.value, credentialSnapshot: resolution.credentialSnapshot };
 	}
 	#isCompactionAuthFailure(error: unknown): boolean {
 		if (!(error instanceof Error)) return false;
@@ -34833,7 +35252,7 @@ export class AgentSession {
 
 		for (const candidate of candidates) {
 			signal.throwIfAborted();
-			const { apiKey, authError } = await this.#resolveCompactionCandidate(
+			const resolved = await this.#resolveCompactionCandidate(
 				candidate,
 				previousCandidate,
 				previousFailure,
@@ -34857,13 +35276,22 @@ export class AgentSession {
 				throw error;
 			});
 			signal.throwIfAborted();
-			if (apiKey === undefined) {
+			if (resolved.apiKey === undefined) {
 				previousCandidate = candidate;
-				previousFailure = this.#mergeCompactionCandidateFailure(previousFailure, candidate, authError);
+				previousFailure = this.#mergeCompactionCandidateFailure(previousFailure, candidate, resolved.authError);
 				continue;
 			}
+			const apiKey = resolved.apiKey;
 
 			attemptedCredentials.push(apiKey);
+			const freshness = createProviderSendFreshness(
+				this.#modelRegistry,
+				candidate,
+				this.credentialSessionId,
+				resolved.credentialSnapshot,
+				signal,
+			);
+			const onProviderDispatch = composeProviderDispatchCallbacks(options?.onProviderDispatch, freshness);
 			try {
 				const liveProviderContext =
 					options?.buildProviderContext ?? this.#compactionProviderContextForCandidate(candidate);
@@ -34880,8 +35308,10 @@ export class AgentSession {
 						candidate.provider,
 						this.credentialSessionId,
 					),
+					...(onProviderDispatch ? { onProviderDispatch } : {}),
 				});
 			} catch (error) {
+				if (isLocalDispatchRefusalError(error)) throw error;
 				if (error instanceof SummarizationRefusedError) {
 					// A refused summarization call is deterministic for this history, so
 					// retrying the same candidate only re-bills the context. Walk to the
@@ -35443,6 +35873,7 @@ export class AgentSession {
 					}
 					let apiKey = resolved.apiKey;
 					let credentialRowId = resolved.credentialRowId;
+					let credentialSnapshot = resolved.credentialSnapshot;
 					// Every key this candidate was called with, withheld by value from its displayed failure.
 					const triedApiKeys = [apiKey];
 					const usageLimitedRowIds = new Set<number>();
@@ -35455,6 +35886,14 @@ export class AgentSession {
 						try {
 							if (autoCompactionSignal.aborted) return await emitAborted();
 
+							const freshness = createProviderSendFreshness(
+								this.#modelRegistry,
+								candidate,
+								this.credentialSessionId,
+								credentialSnapshot,
+								autoCompactionSignal,
+							);
+							const onProviderDispatch = composeProviderDispatchCallbacks(freshness);
 							const liveProviderContext = this.#compactionProviderContextForCandidate(candidate);
 							compactResult = await compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
 								...this.#maintenanceProviderTransport(),
@@ -35472,10 +35911,22 @@ export class AgentSession {
 									candidate.provider,
 									this.credentialSessionId,
 								),
+								...(onProviderDispatch ? { onProviderDispatch } : {}),
 							});
 							break;
 						} catch (error) {
 							if (autoCompactionSignal.aborted) {
+								throw error;
+							}
+							if (isLocalDispatchRefusalError(error)) {
+								lastError = error;
+								recordCandidateFailure(
+									candidate,
+									(error as Error).message,
+									error,
+									"provider_error",
+									triedApiKeys,
+								);
 								throw error;
 							}
 
@@ -35502,6 +35953,7 @@ export class AgentSession {
 								if (rotatedCredential !== undefined && !usageLimitedApiKeys.has(rotatedCredential.apiKey)) {
 									apiKey = rotatedCredential.apiKey;
 									credentialRowId = rotatedCredential.credentialRowId;
+									credentialSnapshot = rotatedCredential.credentialSnapshot;
 									triedApiKeys.push(apiKey);
 									logger.warn("Auto-compaction hit a usage limit, retrying on another credential", {
 										error: message,
@@ -35993,6 +36445,7 @@ export class AgentSession {
 	}
 
 	#isRetryableError(message: AssistantMessage): boolean {
+		if (message.stopReason === "error" && isLocalDispatchRefusalMessage(message)) return false;
 		if (isTerminalCodexProviderFailure(message)) return false;
 		if (this.#isTerminalProviderFirstEventTimeout(message)) return false;
 		if (message.errorMessage?.startsWith("Model fallback chain exhausted;")) return false;
@@ -36154,6 +36607,7 @@ export class AgentSession {
 	#classifyErrorForRetry(message: AssistantMessage): RetryErrorClassification {
 		if (message.errorMessage?.startsWith("Managed fallback retried the escaped non-ASCII")) return "terminal";
 		if (message.stopReason !== "error") return "none";
+		if (isLocalDispatchRefusalMessage(message)) return "terminal";
 		if (message.errorKind === "provider_safety_stop") return "terminal";
 		// A decode loop is deterministic for the submitted context: replaying the
 		// identical conversation re-trips the guard and re-bills the full context.
@@ -36925,6 +37379,7 @@ export class AgentSession {
 		// disable the terminal-403 guard in `#markFailedCredential`.
 	): FallbackTrigger | undefined {
 		if (message.errorMessage?.startsWith("Managed fallback retried the escaped non-ASCII")) return undefined;
+		if (message.stopReason === "error" && isLocalDispatchRefusalMessage(message)) return undefined;
 		if (message.stopReason === "error" && message.errorKind === "provider_safety_stop") return undefined;
 		if (classifyContextOverflow(message, transportFailure, this.model?.contextWindow ?? 0)) return undefined;
 		const transport = classifyFallbackTrigger(transportFailure ?? { status: message.errorStatus });
@@ -37582,6 +38037,9 @@ export class AgentSession {
 			this.settings.has("retry.maxRetries") ||
 			this.settings.has("retry.baseDelayMs") ||
 			this.settings.has("retry.maxDelayMs");
+		if (message.stopReason === "error" && isLocalDispatchRefusalMessage(message)) {
+			return managedOutcome ? { type: "terminal", terminal: { stopReason: "error", messages: [message] } } : false;
+		}
 		const classification = this.#classifyErrorForRetry(message);
 		const localSnapshot = classification === "local_snapshot";
 		const localBufferOverflow = classification === "local_buffer_overflow";
@@ -38380,6 +38838,7 @@ export class AgentSession {
 			signal?: AbortSignal;
 			resourceRunId?: string;
 			onPreflightAccepted?: () => void | Promise<void>;
+			onAttemptPreflight?: () => void;
 			onAccepted?: () => void | Promise<void>;
 		},
 	): Promise<void> {
@@ -38407,6 +38866,8 @@ export class AgentSession {
 					if (!preflightAccepted) {
 						await seam?.onPreflightAccepted?.();
 						if (seam?.signal?.aborted) throw promptPreflightCancelledError();
+						// Do not publish recap or workflow metadata for an edit that lost admission.
+						seam?.onAttemptPreflight?.();
 						preflightAccepted = true;
 						// Runs once after acceptance. A shared transaction may commit before a
 						// later cancellation; retain that durable record rather than retry it.
@@ -38414,6 +38875,7 @@ export class AgentSession {
 						if (acceptance !== undefined) await acceptance;
 						if (seam?.signal?.aborted) throw promptPreflightCancelledError();
 					}
+					seam?.onAttemptPreflight?.();
 					await this.agent.prompt(messages, options);
 					this.#releaseDeferredAgentEndLease(predecessorAgentEnd);
 					return;
@@ -38642,11 +39104,15 @@ export class AgentSession {
 				sandboxRoot,
 				confineNetworkMode,
 				timeout: clampTimeout("bash") * 1000,
-				env: buildGjcRuntimeSessionEnv({
-					sessionFile: null,
-					sessionId,
-					cwd,
-				}),
+				env: {
+					...buildGjcRuntimeSessionEnv({
+						sessionFile: null,
+						sessionId,
+						cwd,
+						skipProjectSettings: this.#skipWorkflowProjectSettings(),
+					}),
+					GJC_CODING_AGENT_DIR: this.getSessionAgentDir(),
+				},
 				onMinimizedSave: originalText => saveAgentBashOriginalArtifact(publishArtifact, originalText),
 			});
 
@@ -39462,11 +39928,12 @@ export class AgentSession {
 		const existing = baseOptions.onProviderDispatch;
 		const observed: SimpleStreamOptions = {
 			...baseOptions,
-			onProviderDispatch: (dispatch: ProviderDispatch) => {
+			onProviderDispatch: async (dispatch: ProviderDispatch) => {
 				const callerCopy = existing ? copyProviderDispatch(dispatch) : undefined;
 				// The observation never throws; the caller's hook may, and that veto must propagate.
 				observation.onProviderDispatch(dispatch);
-				if (existing && callerCopy) existing(callerCopy);
+				if (existing && callerCopy) return await existing(callerCopy);
+				return undefined;
 			},
 		};
 		let stream: AssistantMessageEventStream;
@@ -39557,13 +40024,16 @@ export class AgentSession {
 		const prependMessagesValid = () => rosterClaimIsCurrent() && args.prependMessagesValid?.() !== false;
 		const rosterMessage = !callerOwnsRosterClaim && rosterClaimIsCurrent() ? rosterClaim?.message : undefined;
 		let sideAttempt: { scope: AttemptScope; dispose: () => void } | undefined;
+		let releaseProviderDispatch: (() => void) | undefined;
 		try {
 			const model = args.maintenanceCall ? this.#getMaintenanceModel() : this.model;
 			if (!model) throw new Error("No active model on session");
-			const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+			const { value: initialApiKey } = await resolveProviderSendCredential(this.#modelRegistry, model, () =>
+				this.#modelRegistry.getApiKey(model, this.credentialSessionId),
+			);
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
-			if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+			if (!initialApiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
 			sideAttempt = this.agent.mintSideAttemptScope();
 			const sideScope = sideAttempt.scope;
 			this.#attemptRecordStore.register(sideScope);
@@ -39580,9 +40050,74 @@ export class AgentSession {
 				snapshot = this.#buildEphemeralSnapshot(args.promptText);
 				llmMessages = await this.convertMessagesToLlm(snapshot.messages, args.signal, sideScope);
 			}
+			args.signal?.throwIfAborted();
+			this.#assertSessionAdmissionOpen();
+			if (typeof this.#modelRegistry.reserveModelDispatch === "function") {
+				releaseProviderDispatch = this.#modelRegistry.reserveModelDispatch();
+				if (!releaseProviderDispatch) {
+					throw new Error(
+						"Provider configuration changed or is being saved; retry this background request after the active request finishes.",
+					);
+				}
+			}
+			// Registry rebinding and freshness checks apply only to models this registry published.
+			// Caller-owned models are authoritative as supplied and may have no catalog row (or may
+			// share a provider/id with one while keeping custom endpoint and model settings).
+			const isRegistryModel = (selected: Model): boolean => this.#modelRegistry.isCatalogModel?.(selected) === true;
+			const resolveCurrentModel = (selected: Model): Model => {
+				if (!isRegistryModel(selected)) return selected;
+				if (typeof this.#modelRegistry.find !== "function") return selected;
+				const current = this.#modelRegistry.find(selected.provider, selected.id, this.credentialSessionId);
+				if (!current) {
+					throw new Error(
+						`Model ${selected.provider}/${selected.id} is no longer available after provider configuration changed; retry this background request.`,
+					);
+				}
+				return current;
+			};
+			// Message preparation yields to extension and context transforms. Acquire the dispatch
+			// lease first, then bind the selected model and its credential to one catalog
+			// generation before dispatch so a reloaded endpoint never receives the new provider key.
+			const effectiveModel = resolveCurrentModel(model);
+			const ownsEffectiveModel = isRegistryModel(effectiveModel);
+			const generationBeforeCredential = ownsEffectiveModel
+				? this.#modelRegistry.getCatalogGeneration?.()
+				: undefined;
+			const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
+				this.#modelRegistry,
+				effectiveModel,
+				() => this.#modelRegistry.getApiKey(effectiveModel, this.credentialSessionId),
+			);
+			args.signal?.throwIfAborted();
+			this.#assertSessionAdmissionOpen();
+			if (!apiKey) throw new Error(`No API key for ${effectiveModel.provider}/${effectiveModel.id}`);
+			const generationAfterCredential = ownsEffectiveModel
+				? this.#modelRegistry.getCatalogGeneration?.()
+				: undefined;
+			const currentModel = resolveCurrentModel(effectiveModel);
+			// Compare headers with the resolved credential normalized into both sides: a resolver alias
+			// re-resolves to a fresh clone whose headers object is not the one getApiKey() bound.
+			const currentHeaders =
+				typeof this.#modelRegistry.getRequestHeaders === "function"
+					? this.#modelRegistry.getRequestHeaders(currentModel, apiKey)
+					: currentModel.headers;
+			if (
+				ownsEffectiveModel &&
+				((generationBeforeCredential !== undefined && generationAfterCredential !== generationBeforeCredential) ||
+					(currentModel !== effectiveModel &&
+						(currentModel.provider !== effectiveModel.provider ||
+							currentModel.api !== effectiveModel.api ||
+							currentModel.baseUrl !== effectiveModel.baseUrl ||
+							!util.isDeepStrictEqual(effectiveModel.headers, currentHeaders))))
+			) {
+				throw new Error(
+					"Provider configuration changed while preparing this background request; retry the request.",
+				);
+			}
+			// Keep effectiveModel: it carries the generated credential header bound to apiKey.
 			const context: Context = {
 				systemPrompt: this.systemPrompt,
-				messages: normalizeMessagesForProvider(llmMessages, model),
+				messages: normalizeMessagesForProvider(llmMessages, effectiveModel),
 				tools: [],
 			};
 			const ephemeralSessionId = crypto.randomUUID();
@@ -39592,10 +40127,10 @@ export class AgentSession {
 					sessionId: ephemeralSessionId,
 					metadata: buildSessionMetadata(
 						ephemeralSessionId,
-						model.provider,
+						effectiveModel.provider,
 						this.#modelRegistry.authStorage,
 						this.credentialSessionId,
-						model,
+						effectiveModel,
 						// Optional for the same reason as the main metadata resolver above.
 						this.#modelRegistry.getAuthStorageOwner?.(),
 					),
@@ -39606,17 +40141,27 @@ export class AgentSession {
 					toolChoice: "none",
 					maintenanceCall: args.maintenanceCall,
 				},
-				model.provider,
+				effectiveModel.provider,
 				sideScope,
 			);
 			args.signal?.throwIfAborted();
 			let replyText = "";
 			this.#assertSessionAdmissionOpen();
 			let assistantMessage: AssistantMessage | undefined;
+			const freshness = createProviderSendFreshness(
+				this.#modelRegistry,
+				effectiveModel,
+				this.credentialSessionId,
+				credentialSnapshot,
+				args.signal,
+				releaseProviderDispatch ? { heldDispatchLease: true } : undefined,
+			);
+			const onProviderDispatch = composeProviderDispatchCallbacks(options.onProviderDispatch, freshness);
+			const streamOptions = onProviderDispatch ? { ...options, onProviderDispatch } : options;
 			for await (const event of streamSimple(
-				model,
+				effectiveModel,
 				context,
-				withAcpWorkspace(model, options, this.sessionManager),
+				withAcpWorkspace(effectiveModel, streamOptions, this.sessionManager),
 			)) {
 				if (event.type === "text_delta") {
 					replyText += event.delta;
@@ -39625,6 +40170,13 @@ export class AgentSession {
 					assistantMessage = event.message;
 					break;
 				} else if (event.type === "error") {
+					if (
+						isLocalModelRefusal(event.error) &&
+						event.error.errorKind === "local_dispatch_refusal" &&
+						event.error.errorCode === "model_unavailable"
+					) {
+						throw localDispatchRefusalErrorFromMessage(event.error);
+					}
 					throw new Error(event.error.errorMessage || "Ephemeral turn failed");
 				}
 			}
@@ -39640,6 +40192,7 @@ export class AgentSession {
 			}
 			return { replyText: replyText.trim(), assistantMessage, snapshotClearRootId: snapshot.clearRootId };
 		} finally {
+			releaseProviderDispatch?.();
 			if (sideAttempt) {
 				sideAttempt.dispose();
 				this.#attemptRecordStore.retire(sideAttempt.scope);
@@ -39740,7 +40293,11 @@ export class AgentSession {
 			throw new RangeError(`/btw questions are limited to ${BTW_MAX_QUESTION_UTF8_BYTES} UTF-8 bytes.`);
 		}
 		// Retain the real lookup, not an abort race that loses its settlement owner.
-		const apiKey = await this.#modelRegistry.getApiKey(model, credentialSessionId);
+		const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
+			this.#modelRegistry,
+			model,
+			() => this.#modelRegistry.getApiKey(model, credentialSessionId),
+		);
 		args.signal?.throwIfAborted();
 		if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
 		if (scope.systemPrompt.length === 0) {
@@ -39815,14 +40372,34 @@ export class AgentSession {
 					if (!replyText) appendText(btwFinalText(event.message));
 					return { kind: "done" };
 				} else if (event.type === "error") {
-					return { kind: "failed", message: event.error.errorMessage || "Ephemeral turn failed" };
+					const localRefusal =
+						isLocalModelRefusal(event.error) &&
+						event.error.errorKind === "local_dispatch_refusal" &&
+						event.error.errorCode === "model_unavailable";
+					return {
+						kind: "failed",
+						message: event.error.errorMessage || "Ephemeral turn failed",
+						...(localRefusal ? { localRefusal: true, errorCode: event.error.errorCode } : {}),
+					};
 				}
 			}
 			return { kind: "incomplete" };
 		};
 		const runAttempt = (context: Context, options: SimpleStreamOptions): Promise<BtwAttemptEnd> => {
 			requestSignal.throwIfAborted();
-			const scoped = withAcpWorkspace(scope.model, options, this.sessionManager);
+			const freshness = createProviderSendFreshness(
+				this.#modelRegistry,
+				scope.model,
+				this.credentialSessionId,
+				credentialSnapshot,
+				requestSignal,
+			);
+			const onProviderDispatch = composeProviderDispatchCallbacks(options.onProviderDispatch, freshness);
+			const scoped = withAcpWorkspace(
+				scope.model,
+				{ ...options, ...(onProviderDispatch ? { onProviderDispatch } : {}) },
+				this.sessionManager,
+			);
 			const iterator = streamSimple(scope.model, context, scoped)[Symbol.asyncIterator]();
 			const consumption = consume(iterator);
 			attempts.push({ iterator, consumption });
@@ -39860,7 +40437,15 @@ export class AgentSession {
 			};
 			const end = await runAttempt(context, options);
 			requestSignal.throwIfAborted();
-			if (end.kind === "failed") throw new Error(end.message);
+			if (end.kind === "failed") {
+				if (end.localRefusal) {
+					throw localDispatchRefusalErrorFromMessage({
+						errorMessage: end.message,
+						errorCode: end.errorCode,
+					});
+				}
+				throw new Error(end.message);
+			}
 			if (end.kind !== "done") throw new Error("Ephemeral turn ended without a final message");
 		};
 		// Returns true when the prefix-preserving request produced the answer; false means no text was
@@ -39914,11 +40499,17 @@ export class AgentSession {
 				end = await runAttempt(context, options);
 			} catch (error) {
 				// Caller cancellation, timeouts and partial output keep the original error contract.
-				if (requestSignal.aborted || replyText.trim()) throw error;
+				if (requestSignal.aborted || replyText.trim() || isModelUnavailableDispatchRefusal(error)) throw error;
 				logger.debug("BTW prefix fallback", { reason: candidate.rejectionReason() ?? "provider_failure" });
 				return false;
 			}
 			requestSignal.throwIfAborted();
+			if (end.kind === "failed" && end.localRefusal) {
+				throw localDispatchRefusalErrorFromMessage({
+					errorMessage: end.message,
+					errorCode: end.errorCode,
+				});
+			}
 			if (replyText.trim()) {
 				if (end.kind === "failed") throw new Error(end.message);
 				if (end.kind === "incomplete") throw new Error("Ephemeral turn ended without a final message");
@@ -41758,7 +42349,13 @@ export class AgentSession {
 	 */
 	async navigateTree(
 		targetId: string,
-		options: { summarize?: boolean; customInstructions?: string; includeTarget?: boolean } = {},
+		options: {
+			summarize?: boolean;
+			customInstructions?: string;
+			includeTarget?: boolean;
+			/** Refuse instead of eager hydration when bounded cold activation fails. */
+			boundedOnly?: boolean;
+		} = {},
 	): Promise<{
 		editorText?: string;
 		cancelled: boolean;
@@ -41853,13 +42450,25 @@ export class AgentSession {
 			if (options.summarize && entriesToSummarize.length > 0 && !hookSummary) {
 				const model = this.#getMaintenanceModel();
 				if (!model) throw new Error("No model available for summarization");
-				const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+				const { value: apiKey, credentialSnapshot: branchCredentialSnapshot } = await resolveProviderSendCredential(
+					this.#modelRegistry,
+					model,
+					() => this.#modelRegistry.getApiKey(model, this.credentialSessionId),
+				);
 				if (!apiKey) {
 					throw new Error(`No API key for ${model.provider}`);
 				}
 				const branchSummarySettings = this.settings.getGroup("branchSummary");
+				const branchFreshness = createProviderSendFreshness(
+					this.#modelRegistry,
+					model,
+					this.credentialSessionId,
+					branchCredentialSnapshot,
+					this.#branchSummaryAbortController.signal,
+				);
 				const result = await generateBranchSummary(entriesToSummarize, {
 					...this.#maintenanceProviderTransport(),
+					...(branchFreshness ? { onProviderDispatch: branchFreshness } : {}),
 					authCredentialType: this.#modelRegistry.getSessionCredentialType(
 						model.provider,
 						this.credentialSessionId,
@@ -41948,7 +42557,7 @@ export class AgentSession {
 				this.sessionManager.resetLeaf();
 			} else {
 				// No summary, navigating to non-root
-				this.sessionManager.branch(newLeafId);
+				this.sessionManager.branch(newLeafId, options.boundedOnly ? { boundedOnly: true } : undefined);
 			}
 			this.#commitSessionTransition();
 

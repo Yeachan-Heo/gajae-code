@@ -30,6 +30,11 @@ import type {
 } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { withHttpStatus } from "../utils/http-inspector";
+import {
+	finalizeProviderDispatch,
+	invokeProviderDispatchAdmission,
+	markLocalDispatchRefusal,
+} from "../utils/provider-dispatch";
 import type { KiroCodeWhispererOptions } from "./kiro-codewhisperer";
 import {
 	encodeKiroThinkingSignature,
@@ -1176,11 +1181,21 @@ export const streamKiroApiKey: StreamFunction<"kiro-codewhisperer-stream"> = (
 			}
 			options?.onPayloadObserved?.(request, snapshotModel, options?.attemptScope, options?.signal);
 
+			const requestBody = JSON.stringify(request);
+			const requestHeaders = { ...kiroApiHeaders(apiKey, CHAT_TARGET), ...(options.headers ?? {}) };
+			const finalizeDispatch = await invokeProviderDispatchAdmission(options.onProviderDispatch, {
+				api: output.api,
+				url: endpoint,
+				method: "POST",
+				headers: new Headers(requestHeaders),
+				body: requestBody,
+			});
+			finalizeProviderDispatch(finalizeDispatch);
 			const response = await (options.fetch ?? globalThis.fetch)(endpoint, {
 				method: "POST",
-				headers: { ...kiroApiHeaders(apiKey, CHAT_TARGET), ...(options.headers ?? {}) },
-				body: JSON.stringify(request),
-				...(usesExplicitBaseUrl ? {} : { redirect: "error" as const }),
+				headers: requestHeaders,
+				body: requestBody,
+				...(usesExplicitBaseUrl && !options.onProviderDispatch ? {} : { redirect: "error" as const }),
 				signal: options.signal,
 			});
 			if (!response.ok) {
@@ -1678,6 +1693,7 @@ export const streamKiroApiKey: StreamFunction<"kiro-codewhisperer-stream"> = (
 
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
 			output.errorMessage = sanitizeKiroError(error, apiKey);
+			markLocalDispatchRefusal(output, error);
 			output.duration = Date.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 			stream.push({ type: "error", reason: output.stopReason, error: output });
