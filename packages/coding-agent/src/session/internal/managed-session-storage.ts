@@ -53,7 +53,7 @@ type NativeManagedSessionStorage = Pick<
 	| "exactUnlinkDirect"
 	| "exactUnlinkOpenFile"
 	| "publishLinkedFileNoReplace"
-	| "openRecoveryFsRoot"
+	| "openRecoveryFsRootExpected"
 	| "publishLinkedFileNoReplaceAsync"
 	| "renameNoReplacePath"
 	| "renameNoReplacePathAsync"
@@ -1469,7 +1469,11 @@ export function retainManagedDirectoryAuthority(
 	if (!named.isDirectory() || named.isSymbolicLink()) throw new Error("Managed directory authority is unavailable");
 	if (expected && (canonicalFileId(named.dev) !== expected.dev || canonicalFileId(named.ino) !== expected.ino))
 		throw new Error("Managed directory identity changed before retention");
-	const rootAuthority = nativeSessionStorage().openRecoveryFsRoot(root.canonicalPath);
+	const rootAuthority = nativeSessionStorage().openRecoveryFsRootExpected(
+		root.canonicalPath,
+		root.dev.toString(),
+		root.ino.toString(),
+	);
 	try {
 		const retainedRoot = rootAuthority.identity();
 		if (
@@ -1886,6 +1890,11 @@ export class ManagedSessionDescendantStore {
 		}
 		const subtreeStat = fs.lstatSync(this.#baseDir, { bigint: true });
 		if (
+			this.#baseDir === root.canonicalPath &&
+			(canonicalFileId(subtreeStat.dev) !== root.dev || canonicalFileId(subtreeStat.ino) !== root.ino)
+		)
+			throw new Error("Managed root authority changed");
+		if (
 			expectedSubtreeRoot &&
 			(canonicalFileId(subtreeStat.dev) !== expectedSubtreeRoot.dev ||
 				canonicalFileId(subtreeStat.ino) !== expectedSubtreeRoot.ino)
@@ -1897,19 +1906,13 @@ export class ManagedSessionDescendantStore {
 			ino: canonicalFileId(subtreeStat.ino),
 		});
 		if (process.platform === "linux" && access === "read-write" && !ManagedSessionStorageTestHooks.forcePathBacked) {
-			const before = fs.lstatSync(this.#baseDir, { bigint: true });
-			const authority = nativeSessionStorage().openRecoveryFsRoot(this.#baseDir);
-			const retained = authority.identity();
-			if (
-				!retained.ok ||
-				!retained.identity ||
-				retained.identity.dev !== canonicalFileId(before.dev).toString() ||
-				retained.identity.ino !== canonicalFileId(before.ino).toString()
-			) {
-				authority.close();
-				throw new Error("Managed descendant root identity changed");
-			}
-			this.#authority = authority;
+			// Opening a writable root can reap recovery files. Do not adopt a
+			// fresh lstat after validating the caller's subtree identity.
+			this.#authority = nativeSessionStorage().openRecoveryFsRootExpected(
+				this.#baseDir,
+				this.#subtreeRoot.dev.toString(),
+				this.#subtreeRoot.ino.toString(),
+			);
 			this.#ownsAuthority = true;
 		}
 	}

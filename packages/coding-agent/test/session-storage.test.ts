@@ -454,7 +454,7 @@ describe.skipIf(process.platform !== "linux")("managed recovery authority warnin
 			totalReapedBytes: "0",
 			totalFailures: "0",
 		} satisfies native.RecoveryFsReaperMetrics;
-		const openSpy = vi.spyOn(native, "openRecoveryFsRoot").mockReturnValue(rootAuthority);
+		const openSpy = vi.spyOn(native, "openRecoveryFsRootExpected").mockReturnValue(rootAuthority);
 		const metricsSpy = vi.spyOn(rootAuthority, "recoveryReaperMetrics").mockImplementation(() => {
 			events.push("metrics");
 			return metrics;
@@ -4310,6 +4310,45 @@ describe.skipIf(process.platform !== "linux")("managed descendant retained bindi
 			expect(constructions).toBe(20);
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("rejects a substituted descendant directory at expected native recovery open", () => {
+		const temporaryRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gjc-managed-expected-root-")));
+		const rootAuthority = managedDirectoryRoot(temporaryRoot);
+		const baseDir = path.join(temporaryRoot, "managed");
+		const displacedDir = path.join(temporaryRoot, "displaced-managed");
+		const recoveryDir = path.join(baseDir, ".gjc-recovery");
+		const realOpenExpected = native.openRecoveryFsRootExpected;
+		let replaced = false;
+		let recoveryBeforeOpen: string[] | undefined;
+		let store: ManagedSessionDescendantStore | undefined;
+		const openSpy = vi
+			.spyOn(native, "openRecoveryFsRootExpected")
+			.mockImplementation((rootPath, expectedDev, expectedIno) => {
+				if (!replaced && rootPath === baseDir) {
+					replaced = true;
+					fs.renameSync(baseDir, displacedDir);
+					fs.mkdirSync(baseDir, { mode: 0o700 });
+					fs.mkdirSync(recoveryDir, { mode: 0o700 });
+					recoveryBeforeOpen = fs.readdirSync(recoveryDir);
+				}
+				return realOpenExpected(rootPath, expectedDev, expectedIno);
+			});
+		try {
+			fs.mkdirSync(baseDir, { mode: 0o700 });
+			expect(() => {
+				store = new ManagedSessionDescendantStore(rootAuthority, baseDir);
+			}).toThrow("identity_mismatch");
+			expect(replaced).toBe(true);
+			expect(openSpy).toHaveBeenCalledTimes(1);
+			expect(recoveryBeforeOpen).toEqual([]);
+			expect(fs.readdirSync(recoveryDir)).toEqual(recoveryBeforeOpen);
+			expect(fs.readdirSync(baseDir)).toEqual([".gjc-recovery"]);
+		} finally {
+			store?.close();
+			openSpy.mockRestore();
+			fs.rmSync(temporaryRoot, { recursive: true, force: true });
 		}
 	});
 });
