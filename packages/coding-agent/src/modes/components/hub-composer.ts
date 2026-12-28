@@ -2,6 +2,7 @@ import {
 	type Component,
 	Editor,
 	type Focusable,
+	getKeybindings,
 	isBareLineFeed,
 	matchesKey,
 	truncateToWidth,
@@ -25,6 +26,11 @@ export class HubComposer implements Component, Focusable {
 	onSubmit?: (text: string) => void;
 	onEscape?: () => void;
 	onEdit?: () => void;
+
+	constructor() {
+		// Submission is owned here so the nested editor never clears drafts on its own.
+		this.#editor.disableSubmit = true;
+	}
 
 	setTopBorder(content: string | undefined): void {
 		this.#topContent = content;
@@ -55,7 +61,10 @@ export class HubComposer implements Component, Focusable {
 			this.onEscape?.();
 			return;
 		}
-		if (!isBareLineFeed(data) && (matchesKey(data, "enter") || matchesKey(data, "return"))) {
+		if (
+			!isBareLineFeed(data) &&
+			(matchesKey(data, "enter") || matchesKey(data, "return") || getKeybindings().matches(data, "tui.input.submit"))
+		) {
 			this.onSubmit?.(this.#editor.getExpandedText());
 			return;
 		}

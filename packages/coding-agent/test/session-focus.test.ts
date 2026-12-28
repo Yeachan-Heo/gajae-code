@@ -364,6 +364,40 @@ describe("focused sub-session", () => {
 			setKeybindings(previous);
 		}
 	});
+	test("routes configured submit keys through the composer and clears only after success", async () => {
+		const { registry } = setup();
+		const sent: string[] = [];
+		const previous = getKeybindings();
+		setKeybindings(KeybindingsManager.inMemory({ "tui.input.submit": "ctrl+s" }));
+		let fail = true;
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
+			intervene: async (id, text) => {
+				sent.push(`${id}:${text}`);
+				if (fail) throw new Error("Steer rejected; draft retained.");
+			},
+		});
+		try {
+			overlay.focusSession("a");
+			overlay.handleInput("i");
+			overlay.handleInput("configured draft");
+			overlay.handleInput("\x13");
+			await Promise.resolve();
+			expect(sent).toEqual(["a:configured draft"]);
+			expect(overlay.render(100).join("\n")).toContain("configured draft");
+
+			overlay.handleInput("\x1b");
+			overlay.handleInput("i");
+			fail = false;
+			overlay.handleInput("\x13");
+			await Promise.resolve();
+			expect(sent).toEqual(["a:configured draft", "a:configured draft"]);
+			overlay.handleInput("i");
+			expect(overlay.render(100).join("\n")).not.toContain("configured draft");
+		} finally {
+			overlay.dispose();
+			setKeybindings(previous);
+		}
+	});
 
 	test("streamed Task live message updates show the off-tail notice", () => {
 		const { bus, registry } = setup();
