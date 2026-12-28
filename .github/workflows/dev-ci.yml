@@ -628,7 +628,10 @@ jobs:
         with:
           repository: ${{ env.HEAD_REPOSITORY }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
+          # Shallow-fetch only the exact event head commit; the authority step
+          # below fetches the specific base/head/tip revisions it needs instead
+          # of mirroring every branch and tag history.
+          fetch-depth: 1
       - name: Verify checked-out source head
         shell: bash
         run: |
@@ -641,7 +644,19 @@ jobs:
           set -euo pipefail
           git remote add guard-head "https://github.com/${HEAD_REPOSITORY}.git"
           git remote add guard-base "https://github.com/${BASE_REPOSITORY}.git"
-          git fetch --no-tags guard-head "refs/heads/${HEAD_REF}:refs/remotes/guard-head/${HEAD_REF}"
+          # PR and dispatch authority compares the live head ref tip exactly to the
+          # event head, so depth one is sufficient. A push may prove its immutable
+          # event head is an ancestor of a live ref that advanced. Fetch that
+          # branch without a depth cap so merged side histories cannot truncate
+          # the proof. Do not mirror unrelated refs or tags.
+          case "${GUARD_EVENT_NAME}" in
+            pull_request|workflow_dispatch)
+              git fetch --no-tags --depth=1 guard-head "refs/heads/${HEAD_REF}:refs/remotes/guard-head/${HEAD_REF}"
+              ;;
+            push)
+              git fetch --no-tags guard-head "refs/heads/${HEAD_REF}:refs/remotes/guard-head/${HEAD_REF}"
+              ;;
+          esac
           head_ref_sha="$(git rev-parse --verify "refs/remotes/guard-head/${HEAD_REF}^{commit}")"
           base_ref_sha=''
           head_ref_descends_from_event_head=''
@@ -649,15 +664,15 @@ jobs:
             pull_request)
               # The immutable event base object remains authoritative while a queued
               # pull request's live base branch advances.
-              git fetch --no-tags guard-base "${GITHUB_BASE_SHA}"
+              git fetch --no-tags --depth=1 guard-base "${GITHUB_BASE_SHA}"
               ;;
             workflow_dispatch)
-              git fetch --no-tags guard-base "refs/heads/${BASE_REF}:refs/remotes/guard-base/${BASE_REF}"
+              git fetch --no-tags --depth=1 guard-base "refs/heads/${BASE_REF}:refs/remotes/guard-base/${BASE_REF}"
               base_ref_sha="$(git rev-parse --verify "refs/remotes/guard-base/${BASE_REF}^{commit}")"
               [[ "${base_ref_sha}" == "${GITHUB_BASE_SHA}" ]] || { echo "Dispatch base ref ${BASE_REF} resolves to ${base_ref_sha}, not ${GITHUB_BASE_SHA}"; exit 1; }
               ;;
             push)
-              git fetch --no-tags guard-base "${GITHUB_BASE_SHA}"
+              git fetch --no-tags --depth=1 guard-base "${GITHUB_BASE_SHA}"
               if git merge-base --is-ancestor "${GITHUB_HEAD_SHA}" "${head_ref_sha}"; then
                 head_ref_descends_from_event_head=true
               else
@@ -702,6 +717,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$PREVIOUS_TIP" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags --depth=1 guard-base "$PREVIOUS_TIP"
           GUARD_BASE_OBJECT_SHA=$(git rev-parse --verify "$PREVIOUS_TIP^{commit}")
           export GUARD_BASE_OBJECT_SHA GITHUB_BASE_SHA="$PREVIOUS_TIP"
           bun scripts/telegram-daemon-generation-guard.ts --check-authority
