@@ -5,6 +5,7 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { RecoveryFsRoot } from "@gajae-code/natives";
+import { ArtifactManager } from "../src/session/artifacts";
 import {
 	ArtifactGroupPublicationError,
 	inspectArtifactGroupState,
@@ -35,6 +36,29 @@ afterEach(async () => {
 });
 
 describe.skipIf(process.platform !== "linux")("offline committed artifact groups", () => {
+	for (const groupFirst of [false, true]) {
+		it(`reserves the shard root across flat and grouped writes (groupFirst=${groupFirst})`, async () => {
+			const { parent, binding } = await setup();
+			const manager = ArtifactManager.openNamespaceManager(parent, binding);
+			try {
+				if (groupFirst) expect(publishArtifactGroup(parent, binding, [first]).start).toBe(0);
+				await expect(manager.publishNamedNoReplace("shards", first.bytes)).rejects.toThrow(
+					"artifact_namespace_reserved_name",
+				);
+				await expect(manager.replaceNamed("SHARDS", "flat")).rejects.toThrow("artifact_namespace_reserved_name");
+				await manager.publishNamedNoReplace("shards.log", second.bytes);
+				const id = await manager.save("flat", "bash");
+				expect(id).toBe(groupFirst ? "1" : "0");
+				if (!groupFirst) expect(publishArtifactGroup(parent, binding, [first]).start).toBe(1);
+				expect(readCommittedArtifact(parent, binding, groupFirst ? 0 : 1)?.bytes).toEqual(first.bytes);
+				expect(await manager.readRange(id)).toBe("flat");
+				expect(await Bun.file(path.join(binding.payload.canonicalPath, "shards.log")).text()).toBe("right");
+			} finally {
+				manager.close();
+			}
+		});
+	}
+
 	it("rejects negative zero independently of a live ID zero", async () => {
 		const { parent, binding } = await setup();
 		expect(() => readCommittedArtifact(parent, binding, -0)).toThrow("invalid_artifact_id");
