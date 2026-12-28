@@ -449,6 +449,35 @@ For a failed transcript write, `isTranscriptBusy(error)` identifies contention b
 - `sdkEndpointAttachedClients(sessionId)` counts the clients attached to the session's endpoint, leaving out observer-only sockets (an idle chat daemon). Use it to keep a session open while a remote client is attached. `session.isSdkRunActive` tells whether the run in progress carries a remote client's message received through the endpoint, rather than only the process's own prompts, its queued messages or an extension's turns. It is true from `agent_start` for a run a remote prompt started, and from the moment a remote steer or follow-up is consumed into a running run; read it at `agent_start` and at `turn_start` to see both.
 - A process that sanitizes its own `process.env` can save a startup snapshot and pass it to `setBrokerLaunchEnvironment(env)` before changing directories. The SDK filters project `.env` values from the snapshot using the same rules as a terminal launch. The broker can outlive the process and launch hosts for sessions in other projects.
 
+## Embedded session factory
+
+`createEmbeddedAgentSession(options)` is the single embedded-session factory, implemented in `embedded-session.ts` and re-exported from the SDK (and from the legacy `embedding.ts` module path). It extends `createAgentSession()` options with required `cwd` and `agentDir`, plus `storage`:
+
+- `{ directory, file? }` opens or creates a transcript in that directory;
+- `{ managed: true, file? }` resolves the canonical managed destination inside the SDK;
+- `{ persist: false }` creates an in-memory session;
+- `{ manager }` adopts an already open/claimed `SessionManager` without opening or re-claiming it. The manager keeps its existing path, destination and claim surface (`owner` is not applied to it), and the SDK closes it on failure and through the returned session's disposal. Callers that already hold a manager (including the desktop host) pass this variant instead of nesting `manager` inside a directory/managed entry.
+
+Every storage variant refuses a transcript whose recorded directory does not match `cwd` (`Session project does not match catalog`) and runs the applicable managed `'/Users/snowy/.gjc/agent/local/01a27998-c332-747b-b811-b9b6a4ce1508'` migration barrier before constructing the session. A confined root or transcript is checked before settings, credentials or manager side effects. Managers the factory builds are opened or claimed under `owner` (default `sdk`) and the scoped `session.ownership.mode`; a supplied `file` is opened under that surface. `createSession` can be injected to replace the SDK constructor in integration tests.
+
+Embedded roots have separate IRC registries by default. To let trusted roots communicate, pass the same `agentRegistry` and a distinct `agentId` for each root; use `AgentRegistry.global()` to join the process-wide SDK registry. The ID defaults to `parentTaskPrefix` when supplied, otherwise `0-Main`. An explicitly shared registry requires distinct IDs across `createAgentSession()` and `createEmbeddedAgentSession()`, and either factory rejects a collision during startup or while registered, including an ordinary session using the implicit global registry (`Agent ID "<id>" is already in use in this registry`). A failed factory releases its reservation; teardown removes only the session's own registration, never a replacement.
+
+Task IDs are local to a root session. If two roots start a child with the same task ID, the second child gets a distinct live IRC address (for example `0-Review-2`). Use the registry roster for messaging and the original task ID for task control and artifacts.
+
+App-only options and result methods extend the shared contract in the same factory:
+
+- `controlOnly: true` owns no transcript, extensions, MCP connections or project discovery. It strips capability options before construction, skips command discovery and default profile application, answers `refreshModels(strategy)` from the global catalog without a credential session, rejects `refreshCommands`, and rejects `branch`/`revise` with `resource_gone`. Release it with the app.
+- `branchPending: true` defers applying `modelProfile.default` until the caller commits a fork, exposing `applyPublishedForkProfile()` only while a default profile is pending; a cancelled fork leaves no default profile persisted.
+- The result always exposes `branch(entryId)` and `revise(input, options?)`, bound to the factory's revision identity; a manager/session identity replacement rejects with `resource_gone`.
+
+With a supplied `authStorage`, the factory creates a scoped `ModelRegistry`, refreshes static definitions, computes credential-scoped selector targets, and lets `createAgentSession` run offline/scoped discovery after pin replay. The initial offline lookup is scoped to the target provider or pinned default when known; without a target it reads the catalog without renewing OAuth credentials. A missing OAuth `modelPattern` is discovered through its selected account, not through the workspace default; role cycling and managed fallback retry discovery in the session's credential scope when they reach that provider.
+
+`primaryControlSurface: "cli"` keeps the embedding's own UI as the session's primary control surface. Remote clients such as ACP then attach beside it without installing their own permission provider, and their close only detaches. The default stays `"sdk"`.
+
+`initializeUI(options)` binds the host UI through SDK-owned extension initialization; it runs once per extension runner and later calls only rebind the UI context. It may await an interactive `session_start`; a scheduled attempt that never starts because the session changed is not cached, so a later call after the transition settles can initialize. `refreshCommands()` and `refreshModels(strategy)` refresh discovery through the same factory owner and reject a retired session identity. `releaseResources()` joins actual session disposal, any in-flight extension initialization and any model refresh already in progress before closing the embedding's scoped registry and settings; it is idempotent and retries after a failed close. If session teardown finishes in a way that does not permit dependency release, it rejects without closing the scoped registry/settings; a cancellation acknowledgement alone is not resource-settlement proof. Dispose the session first.
+
+Initialization failures clean up before rejecting: the factory observes disposal request and completion results, closes the session manager, disposes a constructed session, and releases scoped dependencies independently, preserving the original failure and aggregating cleanup failures (deduplicating the same failure). When cleanup is incomplete, including deferred dependency release or a failed scoped close, the thrown `EmbeddedSessionInitializationError` exposes `releaseResources()` to retry joining teardown and releasing scoped dependencies. A successful `releaseResources()` does not certify transcript durability; observe session disposal separately.
+
 ## Model and auth wiring
 
 `createAgentSession()` uses `ModelRegistry` + `AuthStorage` for model selection and API key resolution.
@@ -1305,7 +1334,8 @@ Use `setToolUIContext(...)` only if your embedder provides UI capabilities that 
 import { createEmbeddedAgentSession, createSdkPreferenceControls } from "@gajae-code/coding-agent/sdk";
 
 const embedded = await createEmbeddedAgentSession({
-  cwd: projectDirectory, agentDir: configurationDirectory,
+  cwd: projectDirectory,
+  agentDir: configurationDirectory,
   storage: { persist: false },
   toolNames: ["read", "search", "find", "edit", "write"],
   enableLsp: true,
@@ -1330,7 +1360,12 @@ try {
   await session.prompt("Find all TODO comments in this repo and propose fixes.");
 } finally {
   preferences.dispose();
-  await session.dispose();
-  await embedded.releaseResources();
+  const cleanup = await Promise.allSettled([
+    (async () => session.dispose())(),
+    embedded.releaseResources(),
+  ]);
+  const failures = cleanup.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, "Embedding session cleanup failed");
 }
 ```

@@ -2704,11 +2704,12 @@ export class DesktopHost {
 			agentDir: this.agentDir,
 			profileAuthority: "custom",
 			authStorage: this.#auth,
-			storage: {
-				...(metadata.scope === "managed" ? { managed: true as const } : { directory }),
-				...(existingFile ? { file: existingFile } : {}),
-				...(manager ? { manager } : {}),
-			},
+			storage: manager
+				? { manager }
+				: {
+						...(metadata.scope === "managed" ? { managed: true as const } : { directory }),
+						...(existingFile ? { file: existingFile } : {}),
+					},
 			createSession: this.#createSession,
 			hasUI: true,
 			// Opening a workspace is not approval to contact repository-declared servers.

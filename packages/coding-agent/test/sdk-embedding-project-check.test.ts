@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathIdentityKey } from "@gajae-code/utils";
-import { createEmbeddedAgentSession } from "../src/sdk/embedding";
+import { createEmbeddedAgentSession } from "../src/sdk/embedded-session";
 import { SessionManager } from "../src/session/session-manager";
 
 const cleanups: Array<() => Promise<void>> = [];
