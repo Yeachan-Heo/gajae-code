@@ -87,6 +87,19 @@ function assertNamespaceNamedArtifactAllowed(filename: string): void {
 	if (isNamespaceReservedFilename(filename)) throw new Error("artifact_namespace_reserved_name");
 }
 
+function snapshotArtifactMapping(mapping: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+	const snapshot = new Map(mapping);
+	const reject = () => {
+		throw new Error("Artifact ID map is immutable");
+	};
+	Object.defineProperties(snapshot, {
+		set: { value: reject },
+		delete: { value: reject },
+		clear: { value: reject },
+	});
+	return Object.freeze(snapshot);
+}
+
 const MAX_ATTEMPT_ID_LENGTH = 128;
 // Allow races with other writers, but never spin indefinitely on a busy ID namespace.
 const MAX_ID_CLAIM_ATTEMPTS = 64;
@@ -339,6 +352,13 @@ export class ArtifactManager {
 		if (this.#stagingParent) this.#stagingParent.#assertNamespace();
 	}
 
+	#publicationBytes(bytes: Uint8Array): Uint8Array {
+		if (!this.#isNamespaceScoped()) return bytes;
+		if (!(bytes instanceof Uint8Array)) throw new Error("invalid_artifact_bytes");
+		// Do not pass caller-controlled getters or shared views to a retained mutation.
+		return new Uint8Array(bytes);
+	}
+
 	#grantNamespacePublishRight(id: string): void {
 		if (this.#isNamespaceScoped()) this.#namespacePublishRights.add(id);
 	}
@@ -479,7 +499,7 @@ export class ArtifactManager {
 	}
 
 	async replaceNamed(filename: string, content: string): Promise<void> {
-		if (!isSafeFilename(filename)) throw new Error("Unsafe named artifact");
+		if (typeof content !== "string" || !isSafeFilename(filename)) throw new Error("Unsafe named artifact");
 		if (this.#stagingParent) assertAttemptFilename(filename);
 		if (this.#isNamespaceScoped()) {
 			this.#assertNamespace();
@@ -493,7 +513,8 @@ export class ArtifactManager {
 		else writeExplicitOwnerOnlyTextSync(path.join(this.#dir, filename), content);
 	}
 
-	async replaceNamedBytes(filename: string, bytes: Uint8Array): Promise<void> {
+	async replaceNamedBytes(filename: string, input: Uint8Array): Promise<void> {
+		const bytes = this.#publicationBytes(input);
 		if (!isSafeFilename(filename)) throw new Error("Unsafe named artifact");
 		if (this.#stagingParent) assertAttemptFilename(filename);
 		if (this.#isNamespaceScoped()) {
@@ -511,9 +532,11 @@ export class ArtifactManager {
 	async publishManagedOutputGeneration(
 		selectorFilename: string,
 		outputFilenamePrefix: string,
-		outputBytes: Uint8Array,
-		metadataBytes: Uint8Array,
+		outputInput: Uint8Array,
+		metadataInput: Uint8Array,
 	): Promise<void> {
+		const outputBytes = this.#publicationBytes(outputInput);
+		const metadataBytes = this.#publicationBytes(metadataInput);
 		if (!isSafeFilename(selectorFilename) || !isSafeFilename(outputFilenamePrefix)) {
 			throw new Error("Unsafe managed output generation");
 		}
@@ -594,7 +617,8 @@ export class ArtifactManager {
 			}
 		}
 	}
-	async publishNamedNoReplace(filename: string, bytes: Uint8Array): Promise<void> {
+	async publishNamedNoReplace(filename: string, input: Uint8Array): Promise<void> {
+		const bytes = this.#publicationBytes(input);
 		if (!isSafeFilename(filename)) throw new Error("Unsafe named artifact");
 		if (this.#stagingParent) assertAttemptFilename(filename);
 		if (this.#isNamespaceScoped()) {
@@ -735,7 +759,8 @@ export class ArtifactManager {
 	}
 
 	/** Publish without yielding after the session's final lifecycle check. */
-	publishAllocatedSync(id: string, toolType: string, bytes: Uint8Array): void {
+	publishAllocatedSync(id: string, toolType: string, input: Uint8Array): void {
+		const bytes = this.#publicationBytes(input);
 		using _write = this.#beginWrite();
 		this.#assertNamespace();
 		if (!this.#allocatedIds.has(id)) throw new Error("unmapped_staged_artifact");
@@ -1099,25 +1124,6 @@ export class ArtifactManager {
 		this.#assertNamespace();
 		const mapping = new Map<string, string>();
 		for (let index = 0; index < ids.length; index++) mapping.set(ids[index]!, String(start + index));
-		const frozenMap = new Map(mapping) as Map<string, string> & ReadonlyMap<string, string>;
-		Object.defineProperties(frozenMap, {
-			set: {
-				value: () => {
-					throw new Error("Artifact ID map is immutable");
-				},
-			},
-			delete: {
-				value: () => {
-					throw new Error("Artifact ID map is immutable");
-				},
-			},
-			clear: {
-				value: () => {
-					throw new Error("Artifact ID map is immutable");
-				},
-			},
-		});
-		Object.freeze(frozenMap);
 		// Only metadata survives publication. Reopening a name at rollback would
 		// instead authorize the object that replaced our publication.
 		const published: AttemptPublication[] = [];
@@ -1128,12 +1134,9 @@ export class ArtifactManager {
 				if (mapped === undefined) throw new Error("unmapped_staged_artifact");
 				entry.name = mapped + entry.name.slice(entry.id.length);
 			}
-			if (hasArtifacts) await beforePublish?.(frozenMap);
-			if (
-				this.#isNamespaceScoped() &&
-				(frozenMap.size !== mapping.size || [...mapping].some(([id, mapped]) => frozenMap.get(id) !== mapped))
-			)
-				throw new Error("artifact_id_mapping_changed");
+			// Object.freeze cannot freeze a Map's internal slots. The callback must
+			// never share its map with the publication plan or the returned receipt.
+			if (hasArtifacts) await beforePublish?.(snapshotArtifactMapping(mapping));
 			// Even a mapping-only commit (no manifest body) must not return after a
 			// beforePublish callback replaced the namespace generation.
 			this.#assertNamespace();
@@ -1161,7 +1164,7 @@ export class ArtifactManager {
 			}
 			this.#assertNamespace();
 			this.#reservations.set(staging, published);
-			return frozenMap;
+			return snapshotArtifactMapping(mapping);
 		} catch (error) {
 			// Cleanup is best-effort, but a durable removal failure must never be silent: it leaves a
 			// published artifact behind under an id we are about to retire. Surface it alongside the

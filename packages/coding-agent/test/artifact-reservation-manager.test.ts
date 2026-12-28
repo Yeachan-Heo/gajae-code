@@ -445,6 +445,22 @@ describe.skipIf(process.platform !== "linux")("namespace-backed ArtifactManager"
 				expect(await owner.exists("0")).toBe(false);
 				await owner.replaceNamed("note", "owned");
 				let read = false;
+				const content = Object.defineProperty([0], "0", {
+					get() {
+						read = true;
+						fs.unlinkSync(path.join(parent.dir, "artifact-generation"));
+						return 1;
+					},
+				});
+				await expect(Reflect.apply(owner.replaceNamed, owner, ["note", content])).rejects.toThrow(
+					"Unsafe named artifact",
+				);
+				expect(read).toBe(false);
+				const bytes = Buffer.from("original");
+				const writing = owner.replaceNamedBytes("bytes", bytes);
+				bytes.fill(0);
+				await writing;
+				expect(await Bun.file(path.join(owner.dir, "bytes")).text()).toBe("original");
 				const identity = {
 					get dev() {
 						read = true;
@@ -458,6 +474,29 @@ describe.skipIf(process.platform !== "linux")("namespace-backed ArtifactManager"
 		} finally {
 			await discardStaging(staged);
 		}
+	});
+
+	it("isolates the returned mapping from delayed callback mutations", async () => {
+		const parent = openStore();
+		const manager = openManager(parent, await createArtifactNamespace(parent));
+		const staged = await manager.createAttemptStaging("map");
+		await staged.save("published", "bash");
+		const changed = Promise.withResolvers<void>();
+		const mapping = await manager.commitAttemptStaging(staged, "map", {
+			beforePublish(ids) {
+				queueMicrotask(() =>
+					queueMicrotask(() => {
+						Map.prototype.set.call(ids, "0", "999");
+						changed.resolve();
+					}),
+				);
+			},
+		});
+		await changed.promise;
+		expect(mapping.get("0")).toBe("0");
+		expect(await manager.readRange("0")).toBe("published");
+		expect(await manager.exists("999")).toBe(false);
+		manager.finalizeLastAttemptCommit(staged);
 	});
 
 	it("reserves using private issuance history rather than caller-replaced accessors", async () => {
