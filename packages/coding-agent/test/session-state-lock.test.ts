@@ -2070,11 +2070,12 @@ describe("coordinator session state lock", () => {
 					if (!identity.quarantineName) throw new Error("expected quarantine name");
 					quarantineFile = path.join(path.dirname(lockFile), identity.quarantineName);
 					// A late hard link refuses the scrub after the placeholder exchange. The
-					// native leaves the empty exchange placeholder canonical and reports the
-					// detached record instead of mutating by name.
+					// native reclaims its verified empty placeholder and reports the detached
+					// record instead of leaving the canonical lock path occupied.
 					fsSync.linkSync(lockFile, aliasFile);
 					fsSync.renameSync(lockFile, quarantineFile);
 					fsSync.writeFileSync(lockFile, "");
+					fsSync.unlinkSync(lockFile);
 					return { ok: false, code: "hard_link_unsupported", detachedPath: quarantineFile };
 				}
 				return exactIdentityNativeBindings.exactUnlink(target, identity);
@@ -2084,9 +2085,12 @@ describe("coordinator session state lock", () => {
 		await expect(reclaimStaleSessionStateLock(lockFile)).rejects.toBeInstanceOf(SessionStateLockUnavailableError);
 		expect(refused).toBe(true);
 		expect(quarantineFile).toBeDefined();
-		expect(await fs.readFile(lockFile, "utf8")).toBe("");
+		expect(fsSync.existsSync(lockFile)).toBe(false);
 		expect(await fs.readFile(quarantineFile!, "utf8")).toBe(record);
 		expect(await fs.readFile(aliasFile, "utf8")).toBe(record);
+		// The cleared canonical path lets a later acquisition recover without manual
+		// cleanup of an empty, unprovenanced owner record.
+		await expect(withSessionStateFileLock(stateFile, async () => "recovered")).resolves.toBe("recovered");
 	});
 
 	it("fails closed for an unqualified regular owner on a shared volume", async () => {

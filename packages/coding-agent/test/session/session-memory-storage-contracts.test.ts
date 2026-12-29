@@ -397,11 +397,12 @@ describe("exclusive disposable build locks", () => {
 					if (!identity.quarantineName) throw new Error("expected quarantine name");
 					quarantinePath = path.join(appendLocksDir, identity.quarantineName);
 					// A late hard link refuses the scrub after the placeholder exchange. The
-					// native leaves the empty exchange placeholder canonical and reports the
-					// detached lock record instead of mutating by name.
+					// native reclaims its verified empty placeholder and reports the detached
+					// lock record instead of leaving the canonical path occupied.
 					fs.linkSync(lockPath, aliasPath);
 					fs.renameSync(lockPath, quarantinePath);
 					fs.writeFileSync(lockPath, "");
+					fs.unlinkSync(lockPath);
 					return { ok: false, code: "hard_link_unsupported", detachedPath: quarantinePath };
 				}
 			}
@@ -412,9 +413,15 @@ describe("exclusive disposable build locks", () => {
 			expect(storage.acquireExclusiveLockSync!(lockPath)).toBeUndefined();
 			expect(reclaimFlags).toEqual([true]);
 			expect(quarantinePath).toBeDefined();
-			expect(fs.readFileSync(lockPath, "utf8")).toBe("");
+			expect(fs.existsSync(lockPath)).toBe(false);
 			expect(fs.readFileSync(quarantinePath!, "utf8")).toBe(record);
 			expect(fs.readFileSync(aliasPath, "utf8")).toBe(record);
+			// The cleared canonical path lets a later acquisition recover without
+			// manual cleanup of an empty, unprovenanced placeholder.
+			const recovered = storage.acquireExclusiveLockSync!(lockPath);
+			expect(recovered).toBeDefined();
+			recovered!.releaseSync();
+			expect(fs.existsSync(lockPath)).toBe(false);
 		} finally {
 			exactUnlink.mockRestore();
 			vi.restoreAllMocks();

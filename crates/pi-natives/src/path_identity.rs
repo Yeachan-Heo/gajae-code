@@ -6600,6 +6600,114 @@ pub(crate) mod platform {
 		}
 	}
 
+	#[allow(clippy::unnecessary_cast, reason = "libc stat field widths differ between Unix targets")]
+	const fn exchange_placeholder_stat_matches(
+		stat: &libc::stat,
+		expected: ExchangePlaceholderIdentity,
+	) -> bool {
+		let expected_kind = if expected.directory {
+			libc::S_IFDIR
+		} else {
+			libc::S_IFREG
+		};
+		stat.st_mode & libc::S_IFMT == expected_kind
+			&& stat.st_dev as u64 == expected.dev
+			&& stat.st_ino as u64 == expected.ino
+			&& (expected.directory || stat.st_size == 0)
+	}
+
+	enum ScrubPlaceholderReconciliation {
+		Cleared,
+		RetainedPlaceholder(CString),
+		RetainedUnknown(CString),
+	}
+
+	/// Reconcile only this call's verified empty exchange placeholder after a
+	/// post-exchange scrub refusal. A concurrent successor at the canonical name
+	/// is left exactly where it is; the placeholder is claimed atomically so a
+	/// later publisher can never be unlinked by name. The detached original
+	/// record stays at its quarantine path for the caller's receipt.
+	fn reconcile_scrub_refusal_placeholder(
+		parent_fd: libc::c_int,
+		name: &CString,
+		placeholder: ExchangePlaceholderIdentity,
+	) -> ScrubPlaceholderReconciliation {
+		// SAFETY: zero is a valid initialized representation for this output struct.
+		let mut current: libc::stat = unsafe { std::mem::zeroed() };
+		// SAFETY: the descriptor and CString are live; the output struct is writable.
+		if unsafe { libc::fstatat(parent_fd, name.as_ptr(), &mut current, libc::AT_SYMLINK_NOFOLLOW) }
+			!= 0
+		{
+			return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+				ScrubPlaceholderReconciliation::Cleared
+			} else {
+				ScrubPlaceholderReconciliation::RetainedUnknown(name.clone())
+			};
+		}
+		if !exchange_placeholder_stat_matches(&current, placeholder) {
+			// A successor owns the canonical name; never move or remove it.
+			return ScrubPlaceholderReconciliation::Cleared;
+		}
+		let detached_name = exchange_placeholder_quarantine_name(placeholder);
+		if rename_no_replace(parent_fd, parent_fd, name, &detached_name).is_err() {
+			// The canonical leaf changed between classification and claim, or the
+			// private cleanup name already exists. Re-inspect without mutating.
+			// SAFETY: zero is a valid initialized representation for this output struct.
+			let mut retried: libc::stat = unsafe { std::mem::zeroed() };
+			// SAFETY: the descriptor and CString are live; the output struct is writable.
+			if unsafe {
+				libc::fstatat(parent_fd, name.as_ptr(), &mut retried, libc::AT_SYMLINK_NOFOLLOW)
+			} != 0
+			{
+				return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+					ScrubPlaceholderReconciliation::Cleared
+				} else {
+					ScrubPlaceholderReconciliation::RetainedUnknown(name.clone())
+				};
+			}
+			return if exchange_placeholder_stat_matches(&retried, placeholder) {
+				ScrubPlaceholderReconciliation::RetainedPlaceholder(name.clone())
+			} else {
+				ScrubPlaceholderReconciliation::Cleared
+			};
+		}
+		// SAFETY: zero is a valid initialized representation for this output struct.
+		let mut claimed: libc::stat = unsafe { std::mem::zeroed() };
+		// SAFETY: the descriptor and CString are live; the output struct is writable.
+		if unsafe {
+			libc::fstatat(parent_fd, detached_name.as_ptr(), &mut claimed, libc::AT_SYMLINK_NOFOLLOW)
+		} != 0
+		{
+			return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+				ScrubPlaceholderReconciliation::Cleared
+			} else {
+				ScrubPlaceholderReconciliation::RetainedUnknown(detached_name)
+			};
+		}
+		if !exchange_placeholder_stat_matches(&claimed, placeholder) {
+			// The claim raced a concurrent successor into the canonical name. Restore
+			// it with no-replace; if another object now owns the canonical name, keep
+			// this one under the reported private name.
+			return if rename_no_replace(parent_fd, parent_fd, &detached_name, name).is_ok() {
+				ScrubPlaceholderReconciliation::Cleared
+			} else {
+				ScrubPlaceholderReconciliation::RetainedUnknown(detached_name)
+			};
+		}
+		let removed = if placeholder.directory {
+			// SAFETY: descriptor and name are live for the duration of the call.
+			unsafe { libc::unlinkat(parent_fd, detached_name.as_ptr(), libc::AT_REMOVEDIR) == 0 }
+		} else {
+			// SAFETY: descriptor and name are live; the empty placeholder was verified.
+			unsafe { libc::unlinkat(parent_fd, detached_name.as_ptr(), 0) == 0 }
+		};
+		if removed {
+			ScrubPlaceholderReconciliation::Cleared
+		} else {
+			ScrubPlaceholderReconciliation::RetainedPlaceholder(detached_name)
+		}
+	}
+
 	fn digest_exact_file(file: &File, size: u64) -> Result<[u8; 32], &'static str> {
 		let metadata = file.metadata().map_err(|_| "io_error")?;
 		if !metadata.is_file() || metadata.len() != size {
@@ -6636,6 +6744,80 @@ pub(crate) mod platform {
 		Retain,
 		RemovePredecessor,
 		ReclaimLock,
+	}
+
+	#[cfg(target_os = "linux")]
+	const NFS_SUPER_MAGIC: libc::c_long = 0x6969;
+
+	#[cfg(target_os = "linux")]
+	fn file_is_on_nfs(fd: libc::c_int) -> Result<bool, &'static str> {
+		// SAFETY: libc::statfs is a plain C structure fstatfs fully initializes.
+		let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+		// SAFETY: `fd` is a live descriptor owned by the caller and `info` is writable.
+		if unsafe { libc::fstatfs(fd, &mut info) } != 0 {
+			return Err("io_error");
+		}
+		Ok(info.f_type as libc::c_long == NFS_SUPER_MAGIC)
+	}
+
+	/// On Linux NFS, a post-digest `fstat` can still report an unexpired cached
+	/// `st_nlink == 1` after another client created a hard link to the inode.
+	/// Force a server-coherent attribute fetch for the link count before
+	/// in-place truncation, and refuse when that proof is unavailable.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	fn verify_post_hash_link_count_fresh(fd: libc::c_int) -> Result<(), &'static str> {
+		#[cfg(test)]
+		let is_nfs = EMULATE_NFS_ATTRIBUTE_CACHE.get() || file_is_on_nfs(fd)?;
+		#[cfg(not(test))]
+		let is_nfs = file_is_on_nfs(fd)?;
+		if !is_nfs {
+			return Ok(());
+		}
+		#[cfg(test)]
+		if let Some(emulated) = EMULATED_NFS_FRESH_NLINK.get() {
+			return match emulated {
+				-1 => Err("identity_unavailable"),
+				1 => Ok(()),
+				_ => Err("hard_link_unsupported"),
+			};
+		}
+		// SAFETY: zero is a valid initialized representation for `statx` output.
+		let mut info: libc::statx = unsafe { std::mem::zeroed() };
+		// SAFETY: `fd` is live and `info` is writable; an empty pathname with
+		// `AT_EMPTY_PATH` queries the open descriptor itself.
+		let result = unsafe {
+			libc::statx(
+				fd,
+				c"".as_ptr(),
+				libc::AT_EMPTY_PATH | libc::AT_STATX_FORCE_SYNC,
+				libc::STATX_NLINK,
+				&mut info,
+			)
+		};
+		if result != 0 || info.stx_mask & libc::STATX_NLINK == 0 {
+			return Err("identity_unavailable");
+		}
+		if info.stx_nlink != 1 {
+			return Err("hard_link_unsupported");
+		}
+		Ok(())
+	}
+
+	#[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+	fn verify_post_hash_link_count_fresh(fd: libc::c_int) -> Result<(), &'static str> {
+		#[cfg(test)]
+		let is_nfs = EMULATE_NFS_ATTRIBUTE_CACHE.get() || file_is_on_nfs(fd)?;
+		#[cfg(not(test))]
+		let is_nfs = file_is_on_nfs(fd)?;
+		if is_nfs {
+			return Err("identity_unavailable");
+		}
+		Ok(())
+	}
+
+	#[cfg(not(target_os = "linux"))]
+	fn verify_post_hash_link_count_fresh(_fd: libc::c_int) -> Result<(), &'static str> {
+		Ok(())
 	}
 
 	fn scrub_regular_file_openat(
@@ -6719,6 +6901,7 @@ pub(crate) mod platform {
 			if final_stat.st_nlink != 1 {
 				return Err("hard_link_unsupported");
 			}
+			verify_post_hash_link_count_fresh(fd)?;
 			// SAFETY: `fd` is the live, revalidated, single-link transcript
 			// descriptor.
 			if unsafe { libc::ftruncate(fd, 0) } != 0 {
@@ -7335,10 +7518,38 @@ pub(crate) mod platform {
 		// detached regular file. Durable zero-length retained entries are then
 		// reconciled as internal placeholders without preserving transcript bytes.
 		if let Err(code) = scrub_regular_file_openat(parent_fd, &quarantine, identity, disposition) {
-			// Fail closed without mutating a mutable quarantine pathname by name: a
+			// Fail closed without mutating the mutable quarantine pathname by name: a
 			// concurrent same-parent mutator can replace that leaf between any check and
-			// exchange/unlink. Report the retained detached artifact instead.
-			return NativeExactUnlinkResult::detached_failure(code, detached_path);
+			// exchange/unlink. Report the retained detached artifact instead, while
+			// reconciling only this call's verified empty exchange placeholder so a
+			// later lock acquisition is not stranded behind an unattributable empty file.
+			let retained_path = |retained: &CString| {
+				path
+					.parent()
+					.unwrap_or_else(|| Path::new("."))
+					.join(retained.to_string_lossy().as_ref())
+					.to_string_lossy()
+					.into_owned()
+			};
+			return match reconcile_scrub_refusal_placeholder(parent_fd, &name, placeholder) {
+				ScrubPlaceholderReconciliation::Cleared => {
+					NativeExactUnlinkResult::detached_failure(code, detached_path)
+				},
+				ScrubPlaceholderReconciliation::RetainedPlaceholder(retained_name) => {
+					NativeExactUnlinkResult::detached_failure_with_placeholder(
+						code,
+						detached_path,
+						retained_path(&retained_name),
+					)
+				},
+				ScrubPlaceholderReconciliation::RetainedUnknown(retained_name) => {
+					NativeExactUnlinkResult::detached_failure_with_unknown(
+						code,
+						detached_path,
+						retained_path(&retained_name),
+					)
+				},
+			};
 		}
 		match remove_exchange_placeholder(parent_fd, &name, placeholder) {
 			ExchangePlaceholderRemoval::Removed => NativeExactUnlinkResult::success(),
@@ -8706,6 +8917,14 @@ pub(crate) mod platform {
 		/// POSIX write lock rejects a read-only destination descriptor with EBADF.
 		pub(super) static EMULATE_NFS_REMOTE_FLOCK: std::cell::Cell<bool> =
 			const { std::cell::Cell::new(false) };
+		/// Emulates Linux NFS attribute caching where the local `fstat` result can
+		/// report a stale link count until a fresh server query is made.
+		pub(super) static EMULATE_NFS_ATTRIBUTE_CACHE: std::cell::Cell<bool> =
+			const { std::cell::Cell::new(false) };
+		/// Overrides the fresh NFS link-count query; `Some(-1)` simulates an
+		/// unavailable fresh query.
+		pub(super) static EMULATED_NFS_FRESH_NLINK: std::cell::Cell<Option<i64>> =
+			const { std::cell::Cell::new(None) };
 	}
 
 	/// Open and exclusively lock the destination inode of an exact replacement.
@@ -10269,6 +10488,8 @@ pub(crate) mod platform {
 								Err("identity_mismatch")
 							} else if final_stat.st_nlink != 1 {
 								Err("hard_link_unsupported")
+							} else if let Err(code) = verify_post_hash_link_count_fresh(writable) {
+								Err(code)
 							} else {
 								// SAFETY: `writable` is the live, revalidated, single-link file descriptor.
 								let truncate_result = unsafe { libc::ftruncate(writable, 0) };
@@ -19521,6 +19742,8 @@ mod exact_unlink_placeholder_tests {
 			platform::set_before_tree_child_rename_hook(None);
 			platform::set_after_tree_file_link_check_hook(None);
 			platform::set_after_file_hash_hook(None);
+			platform::EMULATE_NFS_ATTRIBUTE_CACHE.set(false);
+			platform::EMULATED_NFS_FRESH_NLINK.set(None);
 		}
 	}
 
@@ -20636,14 +20859,19 @@ mod exact_unlink_placeholder_tests {
 		assert_eq!(result.retained_placeholder_path, None);
 		assert_eq!(fs::read(&alias).expect("read external alias"), payload);
 		assert_eq!(fs::read(&detached).expect("read retained original"), payload);
-		// The canonical name still holds this call's empty exchange placeholder; the
-		// refusal leaves both names untouched instead of mutating by name.
-		assert_eq!(
-			fs::metadata(&target)
-				.expect("stat canonical placeholder")
-				.len(),
-			0
-		);
+		// The canonical name holds no placeholder after the refusal, so a later lock
+		// acquisition or retry is not stranded behind an unattributable empty file.
+		assert!(!target.exists(), "refusal must reclaim its verified placeholder");
+		let placeholder_debris: Vec<_> = fs::read_dir(&root)
+			.expect("list root")
+			.map(|entry| entry.expect("read entry").file_name())
+			.filter(|name| {
+				name
+					.to_string_lossy()
+					.starts_with(".gjc-exact-unlink-placeholder-")
+			})
+			.collect();
+		assert!(placeholder_debris.is_empty(), "{placeholder_debris:?}");
 		fs::remove_dir_all(root).expect("remove temporary directory");
 	}
 
@@ -20778,8 +21006,7 @@ mod exact_unlink_placeholder_tests {
 		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
 		assert_eq!(result.retained_successor_path, None);
 		assert_eq!(result.retained_placeholder_path, None);
-		let canonical = fs::metadata(&target).expect("stat canonical placeholder");
-		assert_eq!(canonical.len(), 0);
+		assert!(!target.exists(), "refusal must reclaim its verified placeholder");
 		let retained = fs::metadata(&detached).expect("stat substituted quarantine leaf");
 		assert_eq!((retained.dev(), retained.ino()), (replacement.dev(), replacement.ino()));
 		assert_eq!(fs::read(&detached).expect("read substituted quarantine leaf"), unrelated);
@@ -20842,12 +21069,7 @@ mod exact_unlink_placeholder_tests {
 		assert_eq!(result.retained_placeholder_path, None);
 		assert_eq!(fs::read(&alias).expect("read external alias"), payload);
 		assert_eq!(fs::read(&detached).expect("read retained lock"), payload);
-		assert_eq!(
-			fs::metadata(&target)
-				.expect("stat canonical placeholder")
-				.len(),
-			0
-		);
+		assert!(!target.exists(), "refusal must reclaim its verified placeholder");
 		fs::remove_dir_all(root).expect("remove temporary directory");
 	}
 
@@ -20969,6 +21191,129 @@ mod exact_unlink_placeholder_tests {
 			fs::read(detached.join("payload.bin")).expect("read retained artifact"),
 			b"post-hash shared payload"
 		);
+		fs::remove_dir_all(root).expect("remove temporary directory");
+	}
+
+	#[test]
+	fn single_file_scrub_requires_fresh_nfs_link_count_after_hash() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-single-nfs-link-cache-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.expect("system time")
+				.as_nanos(),
+		));
+		fs::create_dir(&root).expect("create temporary directory");
+		let target = root.join("target");
+		let payload = b"nfs stale attribute cache payload";
+		fs::write(&target, payload).expect("write target payload");
+		let metadata = fs::metadata(&target).expect("stat target");
+		let identity = ExactFileIdentity {
+			dev:               metadata.dev(),
+			ino:               metadata.ino(),
+			nlink:             Some(metadata.nlink()),
+			parent_dev:        None,
+			parent_ino:        None,
+			size:              metadata.size(),
+			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
+			directory:         false,
+			detach_only:       false,
+			quarantine_name:   Some(".quarantine".to_owned()),
+			sha256:            Some(sha256(payload)),
+			allow_hard_link:   false,
+			require_hard_link: false,
+		};
+		// The local fstat still reports nlink == 1 (attribute cache), while another
+		// NFS client has already linked the inode and a fresh server query sees 2.
+		platform::EMULATE_NFS_ATTRIBUTE_CACHE.set(true);
+		platform::EMULATED_NFS_FRESH_NLINK.set(Some(2));
+		let result = platform::exact_unlink(&target, &identity);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("hard_link_unsupported"));
+		assert!(!target.exists(), "refusal must reclaim its verified placeholder");
+		let detached = root.join(".quarantine");
+		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
+		assert_eq!(fs::read(&detached).expect("retained original"), payload);
+		fs::remove_dir_all(root).expect("remove temporary directory");
+	}
+
+	#[test]
+	fn single_file_scrub_refuses_when_nfs_fresh_link_count_is_unavailable() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-single-nfs-link-unavailable-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.expect("system time")
+				.as_nanos(),
+		));
+		fs::create_dir(&root).expect("create temporary directory");
+		let target = root.join("target");
+		let payload = b"nfs unavailable fresh proof payload";
+		fs::write(&target, payload).expect("write target payload");
+		let metadata = fs::metadata(&target).expect("stat target");
+		let identity = ExactFileIdentity {
+			dev:               metadata.dev(),
+			ino:               metadata.ino(),
+			nlink:             Some(metadata.nlink()),
+			parent_dev:        None,
+			parent_ino:        None,
+			size:              metadata.size(),
+			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
+			directory:         false,
+			detach_only:       false,
+			quarantine_name:   Some(".quarantine".to_owned()),
+			sha256:            Some(sha256(payload)),
+			allow_hard_link:   false,
+			require_hard_link: false,
+		};
+		platform::EMULATE_NFS_ATTRIBUTE_CACHE.set(true);
+		platform::EMULATED_NFS_FRESH_NLINK.set(Some(-1));
+		let result = platform::exact_unlink(&target, &identity);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("identity_unavailable"));
+		assert!(!target.exists(), "refusal must reclaim its verified placeholder");
+		let detached = root.join(".quarantine");
+		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
+		assert_eq!(fs::read(&detached).expect("retained original"), payload);
+		fs::remove_dir_all(root).expect("remove temporary directory");
+	}
+
+	#[test]
+	fn tree_scrub_requires_fresh_nfs_link_count_after_hash() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-tree-nfs-link-cache-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.expect("system time")
+				.as_nanos(),
+		));
+		fs::create_dir(&root).expect("create temporary directory");
+		let target = root.join("target");
+		fs::create_dir(&target).expect("create target");
+		let payload = b"nfs cached tree link payload";
+		fs::write(target.join("payload.bin"), payload).expect("write payload");
+		let snapshot = platform::snapshot_directory_tree(&target)
+			.snapshot
+			.expect("snapshot target");
+		platform::EMULATE_NFS_ATTRIBUTE_CACHE.set(true);
+		platform::EMULATED_NFS_FRESH_NLINK.set(Some(2));
+		let result = platform::exact_remove_directory_tree_with_mode(&target, &snapshot, None, false);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("hard_link_unsupported"));
+		let detached = fs::read_dir(&root)
+			.expect("list root")
+			.map(|entry| entry.expect("read entry").path())
+			.find(|entry| entry.is_dir() && entry.join("payload.bin").exists())
+			.expect("find detached root");
+		assert_eq!(fs::read(detached.join("payload.bin")).expect("read retained payload"), payload);
 		fs::remove_dir_all(root).expect("remove temporary directory");
 	}
 
