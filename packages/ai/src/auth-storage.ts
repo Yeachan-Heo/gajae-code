@@ -10597,6 +10597,17 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			await fs.mkdir(dir, { recursive: true, mode: 0o700 });
 		}
 
+		try {
+			const writable = await fs.open(dbPath, "r+");
+			await writable.close();
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException | undefined)?.code;
+			if (code === "EACCES" || code === "EPERM" || code === "EROFS") {
+				throw Object.assign(new Error("attempt to write a readonly database"), { code: "SQLITE_READONLY" });
+			}
+			if (code !== "ENOENT") throw error;
+		}
+
 		const db = new Database(dbPath);
 		try {
 			await fs.chmod(dbPath, 0o600);
