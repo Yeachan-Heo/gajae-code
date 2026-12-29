@@ -193,8 +193,8 @@ describe("provider onboarding commit reload barrier", () => {
 		const currentMarker = providerReloadMarker(staged)!;
 		fsSync.renameSync(staged, modelsPath);
 
-		expect(retireProviderReloadMarker(modelsPath, currentMarker)).toBe(false);
-		expect(retireProviderReloadMarker(modelsPath, otherMarker)).toBe(false);
+		expect(await retireProviderReloadMarker(modelsPath, currentMarker)).toBe(false);
+		expect(await retireProviderReloadMarker(modelsPath, otherMarker)).toBe(false);
 		expect(providerReloadPending(modelsPath)).toBe(true);
 		expect(providerReloadPending(otherModelsPath)).toBe(true);
 	});

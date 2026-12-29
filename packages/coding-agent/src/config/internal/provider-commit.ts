@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
 import { isFileLockAcquireTimeout, withFileLock } from "../file-lock";
 
@@ -58,32 +59,40 @@ export function providerReloadMarker(file: string | undefined): string | undefin
 
 /** Retire the marker of a superseded config generation under the existing config lock.
  * Current-generation markers, active reloads, other paths' markers, and non-empty evidence stay. */
-export function retireProviderReloadMarker(file: string, marker: string | undefined): boolean {
+export async function retireProviderReloadMarker(file: string, marker: string | undefined): Promise<boolean> {
 	if (!marker) return false;
 	const resolvedFile = path.resolve(file);
 	const resolvedMarker = path.resolve(marker);
 	if (path.dirname(resolvedMarker) !== path.dirname(resolvedFile)) return false;
 	if (!/^\.gjc-provider-reload--?\d+--?\d+--?\d+--?\d+$/.test(path.basename(resolvedMarker))) return false;
 	if (active.has(path.basename(resolvedMarker))) return false;
-	const current = fs.statSync(resolvedFile, { bigint: true, throwIfNoEntry: false });
+	const current = await fsPromises.stat(resolvedFile, { bigint: true, throwIfNoEntry: false });
 	if (!current?.isFile()) return false;
 	if (path.resolve(pendingPath(resolvedFile, current)) === resolvedMarker) return false;
 	const directory = path.dirname(resolvedFile);
-	for (const name of fs.readdirSync(directory)) {
+	for (const name of await fsPromises.readdir(directory)) {
 		if (name === path.basename(resolvedFile) || (!name.endsWith(".yml") && !name.endsWith(".yaml"))) continue;
 		const sibling = path.join(directory, name);
-		const siblingStat = fs.statSync(sibling, { bigint: true, throwIfNoEntry: false });
+		const siblingStat = await fsPromises.stat(sibling, { bigint: true, throwIfNoEntry: false });
 		if (siblingStat?.isFile() && path.resolve(pendingPath(sibling, siblingStat)) === resolvedMarker) return false;
 	}
-	const evidence = fs.lstatSync(resolvedMarker, { bigint: true, throwIfNoEntry: false });
+	if (active.has(path.basename(resolvedMarker))) return false;
+	const evidence = await fsPromises.lstat(resolvedMarker, { bigint: true, throwIfNoEntry: false });
 	if (!evidence?.isDirectory()) return false;
+	let contents: string[];
 	try {
-		if (fs.readdirSync(resolvedMarker).length > 0) return false;
+		contents = await fsPromises.readdir(resolvedMarker);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
 		throw error;
 	}
-	removeMarker(resolvedMarker);
+	if (contents.length > 0 || active.has(path.basename(resolvedMarker))) return false;
+	try {
+		await fsPromises.rmdir(resolvedMarker);
+	} catch (error) {
+		// A concurrent publisher of this same generation may have retired it first.
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+	}
 	return true;
 }
 

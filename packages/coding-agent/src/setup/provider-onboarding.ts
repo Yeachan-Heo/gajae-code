@@ -1315,10 +1315,10 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		// unresolved evidence under the config lock, before replacing the file.
 		const priorReloadMarker = configExistedBeforeCommit ? providerReloadMarker(modelsPath) : undefined;
 		const priorReloadPending = priorReloadMarker !== undefined;
-		const retirePriorReloadMarker = (): void => {
+		const retirePriorReloadMarker = async (): Promise<void> => {
 			if (!priorReloadMarker) return;
 			try {
-				retireProviderReloadMarker(modelsPath, priorReloadMarker);
+				await retireProviderReloadMarker(modelsPath, priorReloadMarker);
 			} catch (error) {
 				logger.warn("could not retire superseded provider reload marker", {
 					provider: validated.providerId,
@@ -1436,7 +1436,7 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 					// The config rollback is already durable; keep restart evidence rather than mask the setup error.
 					rollbackCleanupConfirmed = false;
 				}
-				if (rollbackCleanupConfirmed) retirePriorReloadMarker();
+				if (rollbackCleanupConfirmed) await retirePriorReloadMarker();
 				// A cleanup failure already explains rollback and recovery; do not
 				// replace it with the generic credential-update message.
 				if (error instanceof CredentialCleanupError) throw error;
@@ -1456,7 +1456,7 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 			}
 			throw error;
 		}
-		retirePriorReloadMarker();
+		await retirePriorReloadMarker();
 	});
 	// An env reference only supplies the key when nothing else outranks it. If
 	// cleanup did not run (the replaced entry never declared credential: store),
