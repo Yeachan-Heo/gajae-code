@@ -421,6 +421,15 @@ const standaloneOwnershipStates = new WeakMap<StandaloneRunOwnership, Standalone
 const MAX_CONSECUTIVE_MALFORMED_TURNS = 5;
 
 /**
+ * Terminal bound for dispatch admission loops: how many consecutive turns may
+ * have EVERY tool call rejected by tool admission before the run stops. The
+ * first rejection is fed back to the model so a refreshed submitted tool list
+ * or one-shot tool choice can recover; a second consecutive all-rejected batch
+ * proves the loop cannot make progress.
+ */
+const MAX_CONSECUTIVE_ADMISSION_REJECTED_TURNS = 2;
+
+/**
  * How many times a single turn may be re-requested because its tool arguments
  * arrived as `\uXXXX` escapes instead of literal UTF-8.
  *
@@ -4781,6 +4790,12 @@ async function runLoopBody(
 	// the loop could run forever. Any turn that produces a non-malformed batch
 	// resets the counter, so healthy runs are unaffected.
 	let consecutiveMalformedTurns = 0;
+	// Deterministic terminal wiring for dispatch admission loops. Counted per
+	// turn so repeated rejected batches stop instead of feeding the same
+	// rejection back to the model indefinitely. Any turn that admits at least
+	// one tool call, or produces no tool call, resets the counter.
+	let consecutiveAdmissionRejectedTurns = 0;
+	let lastAdmissionRejection: string | undefined;
 	const finishCancelled = (scope?: AttemptScope): void => {
 		publishAgentEnd(
 			stream,
@@ -5552,6 +5567,8 @@ async function runLoopBody(
 			const toolResults: ToolResultMessage[] = [];
 			let repeatedMalformedToolCall = false;
 			let sawComposerBashPolicyBlock = false;
+			let allToolCallsRejectedByAdmission = false;
+			let admissionRejectionMessage: string | undefined;
 			if (hasMoreToolCalls) {
 				if (wasMalformedToolRecoveryAttempt) {
 					for (const toolCall of toolCalls) {
@@ -5574,6 +5591,8 @@ async function runLoopBody(
 					// Effective or logical toolChoice `none` disables tools for the whole
 					// request. A provider can still return calls (including repaired native
 					// `_i` pseudo-calls); reject them before dispatch instead of executing.
+					allToolCallsRejectedByAdmission = true;
+					admissionRejectionMessage = 'Tool calls are disabled because toolChoice is "none".';
 					for (const toolCall of toolCalls) {
 						const result = createAbortedToolResult(
 							toolCall,
@@ -5592,6 +5611,7 @@ async function runLoopBody(
 					}
 				} else {
 					const admittedForDispatch: ToolCallContent[] = [];
+					let admissionRejectedCount = 0;
 					for (const toolCall of toolCalls) {
 						const admissionError = attemptAdmission
 							? toolCallAdmissionError(toolCall.name, attemptAdmission, currentContext.tools)
@@ -5600,6 +5620,8 @@ async function runLoopBody(
 							admittedForDispatch.push(toolCall);
 							continue;
 						}
+						admissionRejectedCount += 1;
+						admissionRejectionMessage ??= admissionError;
 						const result = createAbortedToolResult(toolCall, stream, "error", admissionError);
 						currentContext.messages.push(result);
 						newMessages.push(result);
@@ -5610,6 +5632,10 @@ async function runLoopBody(
 							status: "skipped",
 						});
 					}
+					allToolCallsRejectedByAdmission =
+						toolCalls.length > 0 &&
+						admittedForDispatch.length === 0 &&
+						admissionRejectedCount === toolCalls.length;
 					if (admittedForDispatch.length > 0) {
 						// The caller may have locked history during provider streaming.
 						if (stream instanceof ContinuationHistoryStream) stream.assertWritableHistory();
@@ -5654,6 +5680,14 @@ async function runLoopBody(
 						}
 					}
 				}
+			}
+
+			if (allToolCallsRejectedByAdmission) {
+				consecutiveAdmissionRejectedTurns += 1;
+				if (admissionRejectionMessage !== undefined) lastAdmissionRejection = admissionRejectionMessage;
+			} else {
+				consecutiveAdmissionRejectedTurns = 0;
+				lastAdmissionRejection = undefined;
 			}
 
 			if (recoveryAttempt) {
@@ -5748,6 +5782,22 @@ async function runLoopBody(
 				// too.
 				message.stopReason = "error";
 				const breakerMessage = `Stopping after ${consecutiveMalformedTurns} consecutive turns of malformed tool calls; the model did not produce a usable tool call or answer.`;
+				message.errorMessage = message.errorMessage
+					? `${message.errorMessage} | ${breakerMessage}`
+					: breakerMessage;
+				publishAgentEnd(
+					stream,
+					config,
+					buildAgentEndEvent(newMessages, telemetry, stepCounter.count, "completed", attemptScope),
+					attemptScope,
+				);
+				stream.end(newMessages);
+				return;
+			} else if (consecutiveAdmissionRejectedTurns >= MAX_CONSECUTIVE_ADMISSION_REJECTED_TURNS) {
+				// A provider/tool-list mismatch that rejects every call in each batch
+				// would otherwise feed the same rejection back to the model forever.
+				message.stopReason = "error";
+				const breakerMessage = `Stopping after ${consecutiveAdmissionRejectedTurns} consecutive turns where every tool call was rejected by tool admission${lastAdmissionRejection ? ` (${lastAdmissionRejection})` : ""}; the model's requested tools did not match the submitted tool list.`;
 				message.errorMessage = message.errorMessage
 					? `${message.errorMessage} | ${breakerMessage}`
 					: breakerMessage;
