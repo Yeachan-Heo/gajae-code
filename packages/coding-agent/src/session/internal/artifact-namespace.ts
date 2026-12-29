@@ -11,6 +11,67 @@ import { type ManagedDirectoryRoot, ManagedSessionDescendantStore } from "./mana
 
 const DIRECTORY = "artifacts-v2";
 const ISSUANCE = "artifact-generation";
+const ISSUING = ".issuing-artifacts-";
+
+/** Denial evidence only. Never infer a lease or a generation from these names. */
+function* legacyWriterFences(directory: string): Generator<string> {
+	yield path.join(directory, ISSUANCE);
+	if (!directory.includes(DIRECTORY) && !directory.includes(ISSUING)) return;
+	for (let current = directory; current !== path.dirname(current); current = path.dirname(current)) {
+		const name = path.basename(current);
+		if (name !== DIRECTORY && !name.startsWith(ISSUING)) continue;
+		yield path.join(path.dirname(current), ISSUANCE);
+		yield path.join(current, "generation");
+	}
+}
+
+/** A path-only manager may name an alias above a not-yet-created subtree.
+ * Check the existing ancestor before mkdir; no namespace can exist inside
+ * the missing suffix. Managed stores already pin a canonical directory. */
+export async function checkLegacyArtifactWriter(directory: string, managed: boolean): Promise<void> {
+	if (process.platform !== "linux") return;
+	if (!managed) {
+		for (;;) {
+			try {
+				directory = await fs.promises.realpath(directory);
+				break;
+			} catch (error) {
+				const parent = path.dirname(directory);
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === directory) throw error;
+				directory = parent;
+			}
+		}
+	}
+	for (const marker of legacyWriterFences(directory)) {
+		try {
+			await fs.promises.lstat(marker);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+			throw error;
+		}
+		throw new Error("artifact_namespace_present");
+	}
+}
+
+/** The synchronous publisher may recreate a missing directory on a warm manager. */
+export function checkLegacyArtifactWriterSync(directory: string, managed: boolean): void {
+	if (process.platform !== "linux") return;
+	if (!managed) {
+		for (;;) {
+			try {
+				directory = fs.realpathSync.native(directory);
+				break;
+			} catch (error) {
+				const parent = path.dirname(directory);
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === directory) throw error;
+				directory = parent;
+			}
+		}
+	}
+	for (const marker of legacyWriterFences(directory)) {
+		if (fs.lstatSync(marker, { throwIfNoEntry: false })) throw new Error("artifact_namespace_present");
+	}
+}
 
 /** Trusted issuance receipt, not a discovery record. Never derive this from a directory listing. */
 export interface ArtifactNamespaceBinding {
@@ -117,7 +178,7 @@ export async function createArtifactNamespace(
 	// point leaves an incomplete owner, never a license to start again at zero.
 	const generation = randomUUID();
 	parent.publishNoReplaceSync(ISSUANCE, Buffer.from(generation), "artifact-id-control");
-	const temporary = `.issuing-artifacts-${randomUUID()}`;
+	const temporary = `${ISSUING}${randomUUID()}`;
 	const root = parent.deriveSubtree(temporary);
 	try {
 		if (root.captureTree("").entries.some(entry => entry.relativePath !== ""))

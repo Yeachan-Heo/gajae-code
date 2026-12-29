@@ -32,6 +32,8 @@ import { findArtifactFilename, observedArtifactId } from "./artifact-filename";
 import {
 	type ArtifactNamespaceBinding,
 	type ArtifactNamespaceManagerLease,
+	checkLegacyArtifactWriter,
+	checkLegacyArtifactWriterSync,
 	openArtifactNamespaceManagerLease,
 } from "./internal/artifact-namespace";
 import { openVerifiedArtifactById } from "./internal/artifact-reader";
@@ -379,6 +381,7 @@ export class ArtifactManager {
 		if (this.#namespaceReservation) {
 			return;
 		}
+		if (!this.#isNamespaceScoped()) await checkLegacyArtifactWriter(this.#dir, !!this.#store);
 		if (!this.#dirCreated) {
 			if (this.#store) this.#store.ensureDirectory();
 			else ensureManagedDirectory(this.#dir);
@@ -666,6 +669,7 @@ export class ArtifactManager {
 	async #removeNamed(filename: string, expected?: ManagedFileSnapshot["identity"]): Promise<boolean> {
 		try {
 			using _write = this.#beginWrite();
+			if (!this.#isNamespaceScoped()) await checkLegacyArtifactWriter(this.#dir, !!this.#store);
 			this.#assertNamespace();
 			const proof = this.#savedFiles.get(filename);
 			if (this.#store) {
@@ -729,6 +733,7 @@ export class ArtifactManager {
 	 */
 	allocateId(): number {
 		using _write = this.#beginWrite();
+		if (!this.#isNamespaceScoped()) checkLegacyArtifactWriterSync(this.#dir, !!this.#store);
 		const id = this.#namespaceReservation ? this.#namespaceReservation.reserve(1) : this.#claimNextIdSync();
 		this.#assertNamespace();
 		const allotment = String(id);
@@ -763,6 +768,7 @@ export class ArtifactManager {
 		const bytes = this.#publicationBytes(input);
 		using _write = this.#beginWrite();
 		this.#assertNamespace();
+		if (!this.#isNamespaceScoped()) checkLegacyArtifactWriterSync(this.#dir, !!this.#store);
 		if (!this.#allocatedIds.has(id)) throw new Error("unmapped_staged_artifact");
 		const filename = this.#filename(id, toolType);
 		this.#trackNamespaceToolType(id, toolType, true);
@@ -916,6 +922,10 @@ export class ArtifactManager {
 		assertSafeAttemptId(attemptId);
 		const stagingRelativePath = path.posix.join(".staging", attemptId);
 		const attemptDir = path.join(this.#dir, stagingRelativePath);
+		if (!this.#isNamespaceScoped()) {
+			await checkLegacyArtifactWriter(this.#dir, !!this.#store);
+			if (!this.#store) await checkLegacyArtifactWriter(path.dirname(attemptDir), false);
+		}
 		this.assertManagedBinding();
 		const existing = fsSync.lstatSync(attemptDir, { throwIfNoEntry: false });
 		if (existing) throw new Error(existing.isDirectory() ? "unmapped_staged_artifact" : "unsafe_staged_artifact");
@@ -1139,6 +1149,7 @@ export class ArtifactManager {
 			if (hasArtifacts) await beforePublish?.(snapshotArtifactMapping(mapping));
 			// Even a mapping-only commit (no manifest body) must not return after a
 			// beforePublish callback replaced the namespace generation.
+			if (!this.#isNamespaceScoped() && beforePublish) await checkLegacyArtifactWriter(this.#dir, !!this.#store);
 			this.#assertNamespace();
 			for (const { source, name } of manifest) {
 				this.#assertNamespace();
