@@ -461,6 +461,45 @@ describe("AgentSession pre-admission artifact spill", () => {
 		return { agent, sessionManager, pendingSave, saveArtifact, peer };
 	}
 
+	it("admits both emissions of the same result without retrying a timed-out spill", async () => {
+		const { agent, peer, pendingSave, saveArtifact, sessionManager } = gatedSpill();
+		session = peer;
+		saveArtifact.mockImplementationOnce(() => pendingSave.promise).mockResolvedValue("101");
+		const message: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "shared",
+			toolName: "read",
+			content: [{ type: "text", text: "x".repeat(40_000) }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+		const distinct = structuredClone(message);
+		const original = JSON.stringify([message, message]);
+		const branch = () =>
+			sessionManager.getBranch().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+		try {
+			const event = { type: "message_end", message } as const;
+			agent.emitExternalEvent(event);
+			agent.emitExternalEvent(event);
+			await withTimeout(peer.awaitSessionSettlement(), 3_000, "Duplicate admission stalled");
+			expect(saveArtifact).toHaveBeenCalledTimes(1);
+			expect(JSON.stringify(agent.state.messages)).toBe(original);
+			expect(JSON.stringify(branch())).toBe(original);
+			pendingSave.resolve("100");
+			await Bun.sleep(0);
+			// A new object with the same tool call ID still gets its own decision.
+			agent.emitExternalEvent({ type: "message_end", message: distinct });
+			await withTimeout(peer.awaitSessionSettlement(), 3_000, "Distinct admission stalled");
+			expect(saveArtifact).toHaveBeenCalledTimes(2);
+			expect(distinct.details?.meta?.truncation?.artifactId).toBe("101");
+			expect(JSON.stringify(agent.state.messages.slice(0, 2))).toBe(original);
+			expect(JSON.stringify(branch().slice(0, 2))).toBe(original);
+		} finally {
+			pendingSave.resolve(undefined);
+			saveArtifact.mockRestore();
+		}
+	});
+
 	it("does not issue a full-output receipt for a byte-capped pre-admission save", async () => {
 		const { agent, peer, pendingSave, saveArtifact } = gatedSpill();
 		session = peer;

@@ -11431,8 +11431,13 @@ export class AgentSession {
 	// are synchronous dispatch only; their async work cannot otherwise gate the
 	// next tool-result provider request.
 	#pendingContextTransformations: Promise<void> = Promise.resolve();
+	readonly #spillDecisions = new WeakSet<ToolResultMessage>();
 
 	async #spillOversizedToolResultBeforeAdmission(message: ToolResultMessage): Promise<void> {
+		// Every emission keeps its own canonical admission, but the live history
+		// can hold the same object twice. Never rewrite it after its first decision.
+		if (this.#spillDecisions.has(message)) return;
+		this.#spillDecisions.add(message);
 		if (!this.settings.get("tools.preAdmissionArtifactSpill")) return;
 		// A failed spill already replaced the original with an excerpt. Never advertise that excerpt as the full output.
 		if (message.details?.meta?.truncation?.artifactFailureDiagnostic) return;
