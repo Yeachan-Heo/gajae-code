@@ -661,7 +661,7 @@ function isValidCompat(value: unknown): boolean {
 	return true;
 }
 
-function isValidThinking(value: unknown): boolean {
+function isValidThinking(value: unknown, allowLegacyContradictoryOffDefault = false): boolean {
 	if (!isObjectRecord(value)) return false;
 	if (!hasOnlyAllowedKeys(value, THINKING_KEYS)) return false;
 	const mode = value.mode;
@@ -675,7 +675,11 @@ function isValidThinking(value: unknown): boolean {
 	const maxRank = EFFORT_RANK[maxLevel];
 	if (minRank === undefined || maxRank === undefined || minRank > maxRank) return false;
 	const defaultLevel = value.defaultLevel;
-	if (value.defaultOff === true && (defaultLevel !== undefined || value.supportsOff === false)) return false;
+	if (
+		value.defaultOff === true &&
+		(defaultLevel !== undefined || (!allowLegacyContradictoryOffDefault && value.supportsOff === false))
+	)
+		return false;
 	let defaultRank: number | undefined;
 	if (defaultLevel !== undefined) {
 		if (typeof defaultLevel !== "string") return false;
@@ -713,7 +717,10 @@ function isValidLongContextPricing(value: unknown): boolean {
 	return hasOnlyAllowedKeys(value, LONG_CONTEXT_PRICING_KEYS);
 }
 
-function isValidRegistryPreset(value: unknown): value is RegistryPresetEntry {
+function isValidRegistryPreset(
+	value: unknown,
+	allowLegacyContradictoryOffDefault = false,
+): value is RegistryPresetEntry {
 	if (!isObjectRecord(value)) return false;
 	if (
 		!isValidPresetIdentifier(value.id) ||
@@ -730,7 +737,8 @@ function isValidRegistryPreset(value: unknown): value is RegistryPresetEntry {
 	}
 	if (value.output !== undefined && !isValidModalities(value.output)) return false;
 	if (value.compat !== undefined && !isValidCompat(value.compat)) return false;
-	if (value.thinking !== undefined && !isValidThinking(value.thinking)) return false;
+	if (value.thinking !== undefined && !isValidThinking(value.thinking, allowLegacyContradictoryOffDefault))
+		return false;
 	if (value.longContextPricing !== undefined && !isValidLongContextPricing(value.longContextPricing)) return false;
 	if (value.applyPatchToolType !== undefined && value.applyPatchToolType !== "freeform") return false;
 	if (value.preferWebsockets !== undefined && typeof value.preferWebsockets !== "boolean") return false;
@@ -758,10 +766,14 @@ function isValidRegistryPreset(value: unknown): value is RegistryPresetEntry {
  * Used on hot cache/document load paths to avoid per-row Zod object parsing over
  * thousands of presets while enforcing identical strictness and bounds.
  */
-export function validateRegistryPresetArray(value: unknown): RegistryPresetEntry[] | undefined {
+export function validateRegistryPresetArray(
+	value: unknown,
+	allowLegacyContradictoryOffDefault = false,
+): RegistryPresetEntry[] | undefined {
 	if (!Array.isArray(value) || value.length > 100_000) return undefined;
 	for (let i = 0; i < value.length; i++) {
-		if (!Object.hasOwn(value, i) || !isValidRegistryPreset(value[i])) return undefined;
+		if (!Object.hasOwn(value, i) || !isValidRegistryPreset(value[i], allowLegacyContradictoryOffDefault))
+			return undefined;
 	}
 	return value as RegistryPresetEntry[];
 }
@@ -769,7 +781,10 @@ export function validateRegistryPresetArray(value: unknown): RegistryPresetEntry
 /**
  * Exact-parity handwritten validator for `ModelPresetRegistryPresetsSchema`.
  */
-export function validateModelPresetRegistryPresets(value: unknown): ModelPresetRegistryPresets | undefined {
+export function validateModelPresetRegistryPresets(
+	value: unknown,
+	allowLegacyContradictoryOffDefault = false,
+): ModelPresetRegistryPresets | undefined {
 	if (!isObjectRecord(value)) return undefined;
 	if (value.schemaVersion !== "1.0.0") return undefined;
 	if (typeof value.revision !== "string" || !REVISION_PATTERN.test(value.revision)) return undefined;
@@ -780,7 +795,7 @@ export function validateModelPresetRegistryPresets(value: unknown): ModelPresetR
 	for (let i = 0; i < presets.length; i++) {
 		if (!Object.hasOwn(presets, i)) return undefined;
 		const preset = presets[i];
-		if (!isValidRegistryPreset(preset)) return undefined;
+		if (!isValidRegistryPreset(preset, allowLegacyContradictoryOffDefault)) return undefined;
 		const key = `${preset.provider}\u0000${preset.id}`;
 		if (seen.has(key)) return undefined;
 		seen.add(key);
@@ -818,6 +833,13 @@ type RegistryState = {
 };
 
 type RegistryControl = { version: 1; disabled: boolean; pinnedRevision?: number };
+
+/**
+ * Cached generations parsed only by the upgrade-recovery reader because a preset
+ * uses the pre-release contradictory Off default. They can contribute a verified
+ * anti-rollback checkpoint but must never be served or persisted as accepted history.
+ */
+const legacyPresetGenerations = new WeakSet<AcceptedGeneration>();
 
 export interface ModelPresetRegistryDependencies {
 	agentDir?: string;
@@ -1612,6 +1634,8 @@ function validateGenerationUncached(
 	trustedKeys: ReadonlyMap<string, ModelPresetRegistryTrustedKey>,
 	allowRevoked: boolean,
 ): void {
+	if (legacyPresetGenerations.has(generation))
+		throw new Error("Registry cached preset uses an unsupported thinking Off default.");
 	const source = generationSourceBytes.get(generation);
 	if (source !== undefined) {
 		let verifiedState = nativeStateVerificationByBytes.get(source.bytes);
@@ -1878,7 +1902,7 @@ async function readJsonBun(file: string): Promise<unknown | undefined> {
 	return bytes === undefined ? undefined : JSON.parse(bytes.toString("utf8"));
 }
 
-function parseState(value: unknown): RegistryState {
+function parseState(value: unknown, options: { allowLegacyPresetContent?: boolean } = {}): RegistryState {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Registry cache state is invalid.");
 	const state = value as Partial<RegistryState>;
 	if (state.version !== 1 || !Array.isArray(state.history))
@@ -1902,9 +1926,18 @@ function parseState(value: unknown): RegistryState {
 		const manifest = ModelPresetRegistryManifestSchema.safeParse(generation.manifest);
 		const snapshot = ModelPresetRegistrySnapshotSchema.safeParse(generation.snapshot);
 		const profiles = ModelPresetRegistryProfilesSchema.safeParse(generation.profiles);
-		const presets = validateModelPresetRegistryPresets(generation.presets);
+		let legacyPresetContent = false;
+		let presets = validateModelPresetRegistryPresets(generation.presets);
+		if (presets === undefined && options.allowLegacyPresetContent) {
+			presets = validateModelPresetRegistryPresets(generation.presets, true);
+			if (presets !== undefined) legacyPresetContent = true;
+		}
 		const retainedProfiles = z.array(RegistryProfileSchema).max(4096).safeParse(generation.retainedProfiles);
-		const retainedPresets = validateRegistryPresetArray(generation.retainedPresets);
+		let retainedPresets = validateRegistryPresetArray(generation.retainedPresets);
+		if (retainedPresets === undefined && options.allowLegacyPresetContent) {
+			retainedPresets = validateRegistryPresetArray(generation.retainedPresets, true);
+			if (retainedPresets !== undefined) legacyPresetContent = true;
+		}
 		const retainedDynamicProviders = z
 			.array(z.string().min(1).max(128).regex(PROFILE_ID_PATTERN))
 			.max(128)
@@ -1953,7 +1986,7 @@ function parseState(value: unknown): RegistryState {
 			(generation.revoked !== undefined && typeof generation.revoked !== "boolean")
 		)
 			throw new Error(`Registry cache generation ${index} is invalid.`);
-		return {
+		const parsedGeneration: AcceptedGeneration = {
 			manifest: manifest.data,
 			snapshot: snapshot.data,
 			profiles: profiles.data,
@@ -1969,6 +2002,8 @@ function parseState(value: unknown): RegistryState {
 			retainedFromRevision,
 			revoked: generation.revoked === true,
 		};
+		if (legacyPresetContent) legacyPresetGenerations.add(parsedGeneration);
+		return parsedGeneration;
 	});
 	return { ...state, version: 1, history, lastError };
 }
@@ -1983,6 +2018,8 @@ type RegistryStateEvidence = {
 	state: RegistryState;
 	fullyVerified: boolean;
 	verifiedGenerations: AcceptedGeneration[];
+	legacyCheckpointGenerations: AcceptedGeneration[];
+	unverifiedGenerations: AcceptedGeneration[];
 	allGenerationsVerified: boolean;
 	duplicateRevision: boolean;
 	maxUnverifiedRevision?: number;
@@ -2026,23 +2063,36 @@ function holdParsedStates(): () => void {
 	};
 }
 
-function readParsedStateSync(file: string): ParsedRegistryState {
+function readParsedStateSync(file: string, options: { allowLegacyPresetContent?: boolean } = {}): ParsedRegistryState {
 	try {
 		const bytes = readRegistryBytesSync(file);
 		if (bytes === undefined) return { present: false };
 		const parsed = parsedStatesThisPass?.find(entry => entry.bytes.equals(bytes));
 		if (parsed) return { present: true, state: parsed.state };
-		const state = parseState(JSON.parse(bytes.toString("utf8")));
+		const value = JSON.parse(bytes.toString("utf8"));
+		let state: RegistryState;
+		try {
+			state = parseState(value);
+		} catch (error) {
+			if (!options.allowLegacyPresetContent) throw error;
+			try {
+				state = parseState(value, { allowLegacyPresetContent: true });
+			} catch {
+				throw error;
+			}
+		}
 		for (let index = 0; index < state.history.length; index++) {
 			generationSourceBytes.set(state.history[index]!, { bytes, index });
 		}
-		if (!parsedStatesThisPass) {
-			parsedStatesThisPass = [];
-			queueMicrotask(() => {
-				if (parsedStateHolds === 0) parsedStatesThisPass = undefined;
-			});
+		if (!state.history.some(generation => legacyPresetGenerations.has(generation))) {
+			if (!parsedStatesThisPass) {
+				parsedStatesThisPass = [];
+				queueMicrotask(() => {
+					if (parsedStateHolds === 0) parsedStatesThisPass = undefined;
+				});
+			}
+			parsedStatesThisPass.push({ bytes, state });
 		}
-		parsedStatesThisPass.push({ bytes, state });
 		return { present: true, state };
 	} catch (error) {
 		return { present: true, error };
@@ -2099,6 +2149,24 @@ function inspectStateEvidence(
 	const verifiedGenerations = state.history
 		.map(generation => verifyGenerationForRecovery(generation, trustedKeys))
 		.filter((generation): generation is AcceptedGeneration => generation !== undefined);
+	const legacyCheckpointGenerations = state.history.filter(
+		generation =>
+			legacyPresetGenerations.has(generation) && verifyManifestCheckpointForRecovery(generation, trustedKeys),
+	);
+	const verifiedGenerationKeys = new Set(
+		verifiedGenerations.map(
+			generation => `${generation.manifest.signed.registryRevision}:${generation.manifestSha256}`,
+		),
+	);
+	const legacyCheckpointKeys = new Set(
+		legacyCheckpointGenerations.map(
+			generation => `${generation.manifest.signed.registryRevision}:${generation.manifestSha256}`,
+		),
+	);
+	const unverifiedGenerations = state.history.filter(generation => {
+		const key = `${generation.manifest.signed.registryRevision}:${generation.manifestSha256}`;
+		return !verifiedGenerationKeys.has(key) && !legacyCheckpointKeys.has(key);
+	});
 	const verifiedRevisionSet = new Set<number>();
 	let duplicateRevision = false;
 	for (const generation of state.history) {
@@ -2141,10 +2209,16 @@ function inspectStateEvidence(
 		const revision = generation.manifest.signed.registryRevision;
 		if (!floor || revision > floor.revision) floor = { revision, manifestSha256: generation.manifestSha256 };
 	}
+	for (const generation of legacyCheckpointGenerations) {
+		const revision = generation.manifest.signed.registryRevision;
+		if (!floor || revision > floor.revision) floor = { revision, manifestSha256: generation.manifestSha256 };
+	}
 	return {
 		state,
 		fullyVerified,
 		verifiedGenerations,
+		legacyCheckpointGenerations,
+		unverifiedGenerations,
 		allGenerationsVerified: verifiedGenerations.length === state.history.length,
 		duplicateRevision,
 		maxUnverifiedRevision,
@@ -2163,11 +2237,14 @@ function recoverStateCopiesSync(
 		allowUnreadablePrimaryFallback?: boolean;
 		/** Read-only loads may serve a fully verified backup (and its floor) when the primary cannot be read. */
 		allowVerifiedBackupForUnreadablePrimary?: boolean;
+		/** Refresh recovery may read a pre-release state whose presets newly fail strict validation. */
+		allowLegacyCheckpointRecovery?: boolean;
 	} = {},
 ): RegistryStateRecovery {
 	const paths = registryPaths(agentDir);
-	const primary = readParsedStateSync(paths.state);
-	const backup = readParsedStateSync(paths.backup);
+	const allowLegacyPresetContent = options.allowLegacyCheckpointRecovery === true;
+	const primary = readParsedStateSync(paths.state, { allowLegacyPresetContent });
+	const backup = readParsedStateSync(paths.backup, { allowLegacyPresetContent });
 	if (!primary.present && !backup.present)
 		return { state: { version: 1, history: [] }, stateIsVerified: true, hadInvalidCopy: false, firstRun: true };
 	const primaryEvidence = inspectStateEvidence(primary, trustedKeys);
@@ -2178,6 +2255,75 @@ function recoverStateCopiesSync(
 		!(options.allowVerifiedBackupForUnreadablePrimary && backupEvidence?.fullyVerified)
 	)
 		throw new Error("Registry primary cache state is unreadable.");
+	if (allowLegacyPresetContent) {
+		const evidenceCopies = [primaryEvidence, backupEvidence];
+		if (evidenceCopies.some(evidence => (evidence?.legacyCheckpointGenerations.length ?? 0) > 0)) {
+			const hasUnverified = evidenceCopies.some(evidence => (evidence?.unverifiedGenerations.length ?? 0) > 0);
+			const hasDuplicate = evidenceCopies.some(evidence => evidence?.duplicateRevision === true);
+			const legacyFloors = evidenceCopies
+				.flatMap(evidence => (evidence?.floor ? [evidence.floor] : []))
+				.sort((left, right) => right.revision - left.revision);
+			const legacyFloor = legacyFloors[0];
+			if (!hasUnverified && !hasDuplicate && legacyFloor) {
+				const byRevision = new Map<number, AcceptedGeneration>();
+				for (const evidence of evidenceCopies) {
+					if (!evidence) continue;
+					for (const generation of evidence.verifiedGenerations) {
+						const revision = generation.manifest.signed.registryRevision;
+						const existing = byRevision.get(revision);
+						if (existing && existing.manifestSha256 !== generation.manifestSha256)
+							throw new Error(`Registry cache contains conflicting verified revision ${revision}.`);
+						if (!existing || (generation.revoked && !existing.revoked)) byRevision.set(revision, generation);
+					}
+				}
+				const hadInvalidCopy =
+					(primary.present && (primary.error !== undefined || primaryEvidence?.fullyVerified !== true)) ||
+					(backup.present && (backup.error !== undefined || backupEvidence?.fullyVerified !== true));
+				const boundGeneration = byRevision.get(legacyFloor.revision);
+				if (boundGeneration?.manifestSha256 === legacyFloor.manifestSha256) {
+					const preferredEvidence =
+						primaryEvidence?.activeRevision !== undefined
+							? primaryEvidence
+							: backupEvidence?.activeRevision !== undefined
+								? backupEvidence
+								: (primaryEvidence ?? backupEvidence);
+					const activeRevision =
+						preferredEvidence?.activeRevision !== undefined && byRevision.has(preferredEvidence.activeRevision)
+							? preferredEvidence.activeRevision
+							: undefined;
+					const recovered: RegistryState = {
+						...(preferredEvidence?.state ?? {}),
+						version: 1,
+						activeRevision,
+						highestSeenRevision: legacyFloor.revision,
+						highestSeenManifestSha256: legacyFloor.manifestSha256,
+						history: [...byRevision.values()].sort(
+							(left, right) => right.manifest.signed.registryRevision - left.manifest.signed.registryRevision,
+						),
+						lastCheckedAt: preferredEvidence?.state.lastCheckedAt,
+						lastError: preferredEvidence?.state.lastError,
+					};
+					validateStateGenerations(recovered, trustedKeys);
+					return {
+						state: recovered,
+						stateIsVerified: true,
+						highestSeenRevision: legacyFloor.revision,
+						highestSeenManifestSha256: legacyFloor.manifestSha256,
+						hadInvalidCopy,
+						firstRun: false,
+					};
+				}
+				return {
+					state: { version: 1, history: [] },
+					stateIsVerified: false,
+					highestSeenRevision: legacyFloor.revision,
+					highestSeenManifestSha256: legacyFloor.manifestSha256,
+					hadInvalidCopy,
+					firstRun: false,
+				};
+			}
+		}
+	}
 	if (
 		primaryEvidence &&
 		!primaryEvidence.resetShaped &&
@@ -3400,6 +3546,7 @@ async function refreshModelPresetRegistryInner(
 					stateRecovery = recoverStateCopiesSync(agentDir, trustedKeys, {
 						allowInvalidPrimaryFallback: true,
 						allowUnreadablePrimaryFallback: true,
+						allowLegacyCheckpointRecovery: true,
 					});
 				} catch (error) {
 					ensureWritable();
@@ -3450,6 +3597,7 @@ async function refreshModelPresetRegistryInner(
 					const currentState = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir), {
 						allowInvalidPrimaryFallback: true,
 						allowUnreadablePrimaryFallback: true,
+						allowLegacyCheckpointRecovery: true,
 					}).state;
 					const currentLatest = currentState.history.reduce<AcceptedGeneration | undefined>(
 						(current, item) =>
@@ -3782,14 +3930,18 @@ export function getModelPresetRegistryStatus(
 		};
 	let control: RegistryControl = { version: 1, disabled: false };
 	let state: RegistryState = { version: 1, history: [] };
+	let recoveredHighestSeenRevision: number | undefined;
 	let cacheHealth: ModelPresetRegistryStatus["cacheHealth"] = "empty";
 	let loadError: string | undefined;
 	let failureDiagnostic: string | undefined;
 	try {
 		control = loadControlSync(agentDir);
-		state = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir), {
+		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir), {
 			allowVerifiedBackupForUnreadablePrimary: true,
-		}).state;
+			allowLegacyCheckpointRecovery: true,
+		});
+		state = recovery.state;
+		recoveredHighestSeenRevision = recovery.highestSeenRevision;
 		cacheHealth = state.history.length > 0 ? "valid" : "empty";
 		if (readParsedStateSync(registryPaths(agentDir).state).error !== undefined) {
 			// Serving the verified backup; keep the corrupt-primary diagnostic visible.
@@ -3831,7 +3983,7 @@ export function getModelPresetRegistryStatus(
 		cacheHealth,
 		activeRevision: valid?.manifest.signed.registryRevision,
 		activeRevisionId: valid?.manifest.signed.revision,
-		highestSeenRevision: state.highestSeenRevision,
+		highestSeenRevision: state.highestSeenRevision ?? recoveredHighestSeenRevision,
 		manifestSha256: valid?.manifestSha256,
 		snapshotSha256: valid?.manifest.signed.snapshot.sha256,
 		profilesSha256: valid?.manifest.signed.contents.profiles.sha256,

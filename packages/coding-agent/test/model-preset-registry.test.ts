@@ -237,6 +237,39 @@ async function accept(
 	);
 }
 
+async function writeBaseVersionRegistryState(data: RegistryFixture, registry: SignedRegistryFixture): Promise<void> {
+	const manifestSha256 = sha256(registry.manifestBody);
+	const revision = registry.manifest.signed.registryRevision;
+	const state = {
+		version: 1,
+		activeRevision: revision,
+		highestSeenRevision: revision,
+		highestSeenManifestSha256: manifestSha256,
+		history: [
+			{
+				manifest: registry.manifest,
+				snapshot: registry.snapshot,
+				profiles: registry.profiles,
+				presets: registry.presets,
+				manifestSha256,
+				acceptedAt: "2026-08-24T09:41:42.000Z",
+				etag: '"legacy-revision"',
+				manifestUrl,
+				manifestOrigin: new URL(manifestUrl).origin,
+				retainedProfiles: [],
+				retainedPresets: [],
+				retainedDynamicProviders: [],
+			},
+		],
+		lastCheckedAt: "2026-08-24T09:41:42.000Z",
+	};
+	const body = `${JSON.stringify(state)}\n`;
+	const paths = path.join(data.agentDir, "model-presets");
+	await fs.mkdir(paths, { recursive: true });
+	await Bun.write(path.join(paths, "state.json"), body);
+	await Bun.write(path.join(paths, "state.backup.json"), body);
+}
+
 afterEach(async () => {
 	for (const directory of directories) {
 		testTrustRunners.delete(directory);
@@ -1683,6 +1716,37 @@ describe("signed model preset registry", () => {
 		expect(getModelPresetRegistryStatus({ agentDir: data.agentDir })).toMatchObject({
 			activeRevision: 2,
 			highestSeenRevision: 2,
+		});
+	});
+
+	test("preserves a base-version signed floor across stricter preset validation", async () => {
+		const data = await fixture();
+		const legacyPreset = {
+			...registryPreset("remote-model"),
+			reasoning: true,
+			thinking: { mode: "effort", minLevel: "low", maxLevel: "high", defaultOff: true, supportsOff: false },
+		} as const;
+		await writeBaseVersionRegistryState(
+			data,
+			signedRegistry(data.privateKey, 3, [registryProfile("remote")], [legacyPreset]),
+		);
+		await expect(accept(data, signedRegistry(data.privateKey, 2))).rejects.toThrow(/downgrade/i);
+		const statePaths = path.join(data.agentDir, "model-presets");
+		const entries = await fs.readdir(statePaths);
+		expect(entries.some(entry => entry.includes(".unreadable-"))).toBe(false);
+		expect(getModelPresetRegistryStatus({ agentDir: data.agentDir })).toMatchObject({
+			cacheHealth: "corrupt",
+			highestSeenRevision: 3,
+		});
+		await expect(accept(data, signedRegistry(data.privateKey, 4))).resolves.toMatchObject({
+			status: "updated",
+			revision: 4,
+		});
+		expect(loadAcceptedModelPresetRegistry(data.agentDir, {}).revision).toBe(4);
+		expect(getModelPresetRegistryStatus({ agentDir: data.agentDir })).toMatchObject({
+			cacheHealth: "valid",
+			activeRevision: 4,
+			highestSeenRevision: 4,
 		});
 	});
 
