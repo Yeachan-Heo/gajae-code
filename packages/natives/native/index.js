@@ -110,6 +110,7 @@ export const matchesKittySequence = nativeBindings.matchesKittySequence;
 export const matchesLegacySequence = nativeBindings.matchesLegacySequence;
 export const nativeBuildInfo = nativeBindings.nativeBuildInfo;
 export const openRecoveryFsRoot = nativeBindings.openRecoveryFsRoot;
+export const openRecoveryFsRootExpected = nativeBindings.openRecoveryFsRootExpected;
 export const parseKey = nativeBindings.parseKey;
 export const parseKittySequence = nativeBindings.parseKittySequence;
 export const pdfToMarkdown = nativeBindings.pdfToMarkdown;
