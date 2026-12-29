@@ -7215,7 +7215,7 @@ type ValidatedHostDelete = {
 	storage: SessionStorage;
 	target: VerifiedSessionDeleteTarget;
 	metadataRoot: string;
-	hostStorageIdentity: string | undefined;
+	hostStorageIdentity: string;
 };
 function cleanupIdentity(
 	identity: BrokerCleanupEvidence["transcriptIdentity"],
@@ -7466,7 +7466,7 @@ function hostStoreDeleteReceipt(input: {
 	target: VerifiedSessionDeleteTarget;
 	transcriptIdentity?: SessionStorageFileIdentity;
 	metadataRoot: string;
-	hostStorageIdentity?: string;
+	hostStorageIdentity: string;
 	phase: "artifacts" | "transcript";
 	artifactsRemoved?: boolean;
 	artifactsAbsentAtAuthorization?: true;
@@ -7493,7 +7493,7 @@ function hostStoreDeleteReceipt(input: {
 		cleanupReceiptVersion: 1,
 		hostStorage: true,
 		...(provider !== undefined ? { hostStorageModule: provider } : {}),
-		...(input.hostStorageIdentity !== undefined ? { hostStorageIdentity: input.hostStorageIdentity } : {}),
+		hostStorageIdentity: input.hostStorageIdentity,
 		phase: input.phase,
 		sessionId: target.sessionId,
 		sessionsRoot: target.sessionsRoot,
@@ -7559,6 +7559,8 @@ function replayHostStoreDeleteTarget(
 		!cleanup.metadataRoot
 	)
 		return fail("terminal_uncertain", "Host-store cleanup replay lacks a complete ledger-bound deletion target.");
+	if (!cleanup.hostStorageIdentity || !isValidHostStorageProbeToken(cleanup.hostStorageIdentity))
+		return fail("terminal_uncertain", "Host-store cleanup replay lacks a proven effective-store identity.");
 	const parsed = cleanupIdentity(cleanup.transcriptIdentity);
 	const transcriptIdentity: SessionStorageFileIdentity | undefined =
 		parsed?.nlink !== undefined ? { ...parsed, nlink: parsed.nlink } : undefined;
@@ -7660,7 +7662,7 @@ function replayHostStoreDeleteTarget(
 function hostStoreDeleteReceiptFromResult(
 	target: VerifiedSessionDeleteTarget,
 	metadataRoot: string,
-	hostStorageIdentity: string | undefined,
+	hostStorageIdentity: string,
 	result: Extract<VerifiedSessionDeleteResult, { kind: "cleanup_pending" }>,
 ): CleanupEvidence | BrokerResponse {
 	if (
@@ -7740,10 +7742,13 @@ async function validateHostStoreDelete(
 	if (typeof storage.deleteSessionVerified !== "function")
 		return fail("invalid_input", "The configured host session store does not support verified deletion.");
 	if (cleanup) {
+		if (cleanup.hostStorageIdentity === undefined || !isValidHostStorageProbeToken(cleanup.hostStorageIdentity))
+			return fail("terminal_uncertain", "Host-store cleanup replay lacks a proven effective-store identity.");
 		const provider = hostStoreProviderIdentity();
 		const hostStorageIdentity = readHostSessionStorageIdentity(storage, broker.settings.agentDir);
 		if (
 			provider === undefined ||
+			hostStorageIdentity === undefined ||
 			!hostSessionStorageBindingsMatch(
 				{ module: cleanup.hostStorageModule, identity: cleanup.hostStorageIdentity },
 				{ module: provider, identity: hostStorageIdentity },
@@ -7817,11 +7822,17 @@ async function validateHostStoreDelete(
 		plannedArtifactsPath: path.join(path.dirname(validated.path), `.gjc-delete-${randomUUID()}-artifacts`),
 		plannedTranscriptPath: path.join(path.dirname(validated.path), `.gjc-delete-${randomUUID()}-transcript`),
 	};
+	const hostStorageIdentity = ensureHostSessionStorageIdentity(storage, broker.settings.agentDir);
+	if (hostStorageIdentity === undefined)
+		return fail(
+			"unavailable",
+			"The effective host session storage identity could not be proven for deletion; retry once the store is readable.",
+		);
 	return {
 		storage,
 		target,
 		metadataRoot: canonicalRequestedRoot,
-		hostStorageIdentity: ensureHostSessionStorageIdentity(storage, broker.settings.agentDir),
+		hostStorageIdentity,
 	};
 }
 

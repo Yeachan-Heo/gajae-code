@@ -849,6 +849,122 @@ describe("broker session.resume with a host-supplied session store", () => {
 		}
 	});
 
+	it("refuses fresh explicit-path host-store deletion before effect_started when effective-store identity is unavailable", async () => {
+		const identityFailureModule = path.join(
+			import.meta.dir,
+			"fixtures",
+			"host-session-storage-identity-failure-module.ts",
+		);
+		const previousMarker = process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER;
+		let marker = "";
+		try {
+			const { root, agentDir, broker } = await fixture(identityFailureModule, {
+				beforeBrokerStart: async ({ root: fixtureRoot }) => {
+					marker = path.join(fixtureRoot, "fail-identity");
+					await fs.writeFile(marker, "1");
+					process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER = marker;
+					resetHostSessionStorageForTests();
+				},
+			});
+			const storage = await loadHostSessionStorage(undefined, { brokerVerifiedModule: identityFailureModule });
+			if (!storage) throw new Error("Expected the configured host store to load");
+			const { sessionId, sessionPath } = await saveWithStorage(
+				root,
+				agentDir,
+				"delete without proven identity",
+				storage,
+			);
+			const transitions: string[] = [];
+			const originalTransition = broker.ledger.transition.bind(broker.ledger);
+			const transition = vi
+				.spyOn(broker.ledger, "transition")
+				.mockImplementation(async (identity, state, fields) => {
+					transitions.push(state);
+					return originalTransition(identity, state, fields);
+				});
+			const key = "vault-delete-identity-unavailable";
+			try {
+				const response = (await broker.handleRequest(
+					"session.delete",
+					{ sessionId, sessionPath, cwd: root, target: { path: root } },
+					key,
+				)) as { ok?: boolean; error?: { code?: string; cleanup?: unknown } };
+				expect(response).toMatchObject({ ok: false, error: { code: "unavailable" } });
+				expect(response.error?.cleanup).toBeUndefined();
+				expect(storage.existsSync(sessionPath)).toBe(true);
+				expect(transitions).not.toContain("effect_started");
+			} finally {
+				transition.mockRestore();
+			}
+			await fs.rm(marker, { force: true });
+			const recovered = await broker.handleRequest(
+				"session.delete",
+				{ sessionId, sessionPath, cwd: root, target: { path: root } },
+				"vault-delete-identity-recovered",
+			);
+			expect(recovered).toMatchObject({ ok: true, result: { sessionId } });
+			expect(storage.existsSync(sessionPath)).toBe(false);
+		} finally {
+			if (previousMarker === undefined) delete process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER;
+			else process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER = previousMarker;
+			resetHostSessionStorageForTests();
+		}
+	}, 60_000);
+
+	it("rejects a replayed host-store cleanup receipt that lacks a proven effective-store identity", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "receipt without identity");
+		const marker = path.join(root, "fail-delete-receipt-identity");
+		await fs.writeFile(marker, "1");
+		const previousMarker = process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
+		process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER = marker;
+		const key = "vault-delete-receipt-missing-identity";
+		let mutated = false;
+		const originalTransition = broker.ledger.transition.bind(broker.ledger);
+		const transition = vi.spyOn(broker.ledger, "transition").mockImplementation(async (identity, state, fields) => {
+			if (state === "effect_started") {
+				const response = (
+					fields as {
+						response?: {
+							error?: {
+								cleanup?: { hostStorage?: boolean; hostStorageIdentity?: string };
+							};
+						};
+					}
+				).response;
+				const cleanup = response?.error?.cleanup;
+				if (cleanup?.hostStorage === true) {
+					delete cleanup.hostStorageIdentity;
+					mutated = true;
+				}
+			}
+			return originalTransition(identity, state, fields);
+		});
+		try {
+			const pending = await broker.handleRequest(
+				"session.delete",
+				{ sessionId, sessionPath, cwd: root, target: { path: root } },
+				key,
+			);
+			expect(mutated).toBe(true);
+			expect(pending).toMatchObject({ ok: false, error: { code: "cleanup_pending" } });
+			expect(storage.existsSync(sessionPath)).toBe(true);
+			await broker.stop();
+			const fresh = new Broker({ agentDir });
+			cleanups.push(async () => {
+				await fresh.stop();
+			});
+			await fresh.start();
+			const replayed = await fresh.handleRequest("session.delete", { sessionId }, key);
+			expect(replayed).toMatchObject({ ok: false, error: { code: "terminal_uncertain" } });
+			expect(storage.existsSync(sessionPath)).toBe(true);
+		} finally {
+			transition.mockRestore();
+			if (previousMarker === undefined) delete process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
+			else process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER = previousMarker;
+		}
+	}, 60_000);
+
 	it("refuses fresh deletion of a non-live host-backed session when its provider is unset", async () => {
 		const { root, agentDir, broker } = await fixture(vaultModule);
 		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "bound host transcript");
