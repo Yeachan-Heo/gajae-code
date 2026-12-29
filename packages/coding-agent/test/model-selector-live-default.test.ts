@@ -12,6 +12,7 @@ import {
 import { ModelRegistry, type ProviderConfigInput } from "@gajae-code/coding-agent/config/model-registry";
 import { resolveAgentModelPatterns } from "@gajae-code/coding-agent/config/model-resolver";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { runExtensionSetModel } from "@gajae-code/coding-agent/extensibility/extensions/compact-handler";
 import type { ModelSelectorComponent } from "@gajae-code/coding-agent/modes/components/model-selector";
 import { EventController } from "@gajae-code/coding-agent/modes/controllers/event-controller";
 import { InputController } from "@gajae-code/coding-agent/modes/controllers/input-controller";
@@ -284,6 +285,45 @@ describe("model selector Roles live default display", () => {
 			await pressShiftTab(f.session);
 			await Bun.sleep(20);
 			expect(roleLine(selector, "DEFAULT")).toContain("openai-codex/gpt-6.3-astra (high, preset: medium)");
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	test("an open selector refreshes after an extension model change at the same effort", async () => {
+		const f = await createFixture();
+		try {
+			const ui = attachSelector(f);
+			subscribeLiveRefresh(ui);
+			const selector = ui.open();
+			await Bun.sleep(10);
+			expect(roleLine(selector, "DEFAULT")).toContain("openai-codex/gpt-6.3-astra (medium)");
+			expect(await runExtensionSetModel(f.session, f.fallback)).toBe(true);
+			await Bun.sleep(20);
+			expect(f.session.model?.id).toBe("gpt-6.2-astra");
+			expect(f.session.thinkingLevel).toBe(ThinkingLevel.Medium);
+			expect(roleLine(selector, "DEFAULT")).toContain("gpt-6.2-astra");
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	test("an open selector refreshes after a temporary control model change at the same effort", async () => {
+		const f = await createFixture();
+		try {
+			const ui = attachSelector(f);
+			subscribeLiveRefresh(ui);
+			const selector = ui.open();
+			await Bun.sleep(10);
+			expect(roleLine(selector, "DEFAULT")).toContain("openai-codex/gpt-6.3-astra (medium)");
+			const changed = await f.session.withSdkControlMutation(() =>
+				f.session.setModelTemporaryForControl(f.fallback, undefined, ThinkingLevel.Medium),
+			);
+			expect(changed).toBe(true);
+			await Bun.sleep(20);
+			expect(f.session.model?.id).toBe("gpt-6.2-astra");
+			expect(f.session.thinkingLevel).toBe(ThinkingLevel.Medium);
+			expect(roleLine(selector, "DEFAULT")).toContain("gpt-6.2-astra");
 		} finally {
 			await f.dispose();
 		}
