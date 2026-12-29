@@ -6575,7 +6575,11 @@ export class AuthStorage {
 				: undefined;
 		const requestCredentialId = request.credentialId;
 		const { credentialId: _credentialId, ...providerRequest } = request;
-		let params: UsageFetchParams & { signal?: AbortSignal } = { ...providerRequest, signal: timeoutSignal };
+		let params: UsageFetchParams = {
+			...providerRequest,
+			signal: timeoutSignal,
+			deadlineAt: timeoutSignal && timeoutMs !== undefined ? Date.now() + timeoutMs : undefined,
+		};
 
 		if (
 			request.credential.type === "oauth" &&
@@ -7642,7 +7646,7 @@ export class AuthStorage {
 		const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
 		try {
 			const report = await providerImpl.fetchUsage(
-				{ ...request, signal },
+				{ ...request, signal, deadlineAt: Date.now() + timeoutMs },
 				{
 					fetch: this.#usageFetch,
 					logger: this.#usageLogger,
@@ -7718,7 +7722,11 @@ export class AuthStorage {
 
 			const timeoutSignal = AbortSignal.timeout(timeoutMs);
 			const probeSignal = options?.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
-			let params: UsageFetchParams & { signal: AbortSignal } = { ...initialRequest, signal: probeSignal };
+			let params: UsageFetchParams & { signal: AbortSignal } = {
+				...initialRequest,
+				signal: probeSignal,
+				deadlineAt: Date.now() + timeoutMs,
+			};
 
 			// Refresh expired OAuth before probing — without this an expired access
 			// token reports as `false` when the credential is actually healthy
