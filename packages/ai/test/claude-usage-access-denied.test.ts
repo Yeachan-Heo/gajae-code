@@ -277,26 +277,128 @@ describe("Claude usage access denial", () => {
 		expect(denial("lapsed")).toEqual({ deniedAt: now });
 	});
 
-	it("passes a refusal and its end on to broker clients", async () => {
+	const sidecar = () => path.join(root, "presentations.json");
+	async function withBroker(
+		run: (
+			connect: () => Promise<{ client: AuthBrokerClient; remote: RemoteAuthCredentialStore; local: AuthStorage }>,
+			request: () => Promise<Response>,
+		) => Promise<void>,
+	): Promise<void> {
 		const token = "usage-denied-bearer";
 		const broker = startAuthBroker({ storage, bind: "127.0.0.1:0", bearerTokens: [token], disableRefresher: true });
 		const opened: AuthStorage[] = [];
-		const connect = async () => {
-			const client = new AuthBrokerClient({ url: broker.url, token });
-			const remote = new RemoteAuthCredentialStore({
-				client,
-				streamSnapshots: false,
-				presentationPath: path.join(root, "presentations.json"),
-			});
-			await remote.refreshSnapshot();
-			await remote.waitForReady();
-			const local = open(remote);
-			await local.reload();
-			opened.push(local);
-			return { client, remote, local };
-		};
-		const quota = (from: AuthStorage, name: string) => from.getCachedUsageReport("anthropic", rowId(name));
 		try {
+			await run(
+				async () => {
+					const client = new AuthBrokerClient({ url: broker.url, token });
+					const remote = new RemoteAuthCredentialStore({
+						client,
+						streamSnapshots: false,
+						presentationPath: sidecar(),
+					});
+					await remote.refreshSnapshot();
+					await remote.waitForReady();
+					const local = open(remote);
+					await local.reload();
+					opened.push(local);
+					return { client, remote, local };
+				},
+				() => fetch(`${broker.url}/v1/usage`, { headers: { authorization: `Bearer ${token}` } }),
+			);
+		} finally {
+			for (const local of opened) local.close();
+			await broker.close();
+		}
+	}
+	const checkAll = (from: AuthStorage) =>
+		from.checkCredentials({ provider: "anthropic", baseUrlResolver: () => BASE_URL });
+	const renew = () =>
+		storage.set("anthropic", [
+			{ ...credential("lapsed"), access: "access-renewed", refresh: "refresh-renewed" },
+			credential("healthy"),
+		]);
+
+	it("does not bring back quota from before a refusal at another base URL after a recovery", async () => {
+		// Selection caches under the model URL, an explicit check under the pinned one.
+		const select = (session: string) => storage.getApiKey("anthropic", session, { baseUrl: BASE_URL });
+		respond.lapsed = () => usage(7);
+		expect(await select("before")).toBe("access-lapsed");
+
+		now += 1_000;
+		respond.lapsed = () => status(403);
+		await checkAll(storage);
+		now += 1_000;
+		respond.lapsed = () => usage(95);
+		await checkAll(storage);
+		expect(denial("lapsed")).toBeUndefined();
+		expect(storage.getCachedUsageReport("anthropic", rowId("lapsed"), PINNED_URL)).toBeDefined();
+		expect(storage.getCachedUsageReport("anthropic", rowId("lapsed"), BASE_URL)).toBeUndefined();
+		expect(await select("after")).toBe("access-healthy");
+	});
+
+	it("ends a broker client's refusal when the account signs in again", async () => {
+		await withBroker(async connect => {
+			const { remote, local } = await connect();
+			await local.fetchUsageReports({ provider: "anthropic" });
+			expect(denial("lapsed", local)).toBeDefined();
+
+			await renew();
+			await remote.refreshSnapshot();
+			await local.reload();
+			expect(denial("lapsed", local)).toBeUndefined();
+		});
+	});
+
+	it("ignores a refusal received while a broker client still holds the replaced token", async () => {
+		await withBroker(async connect => {
+			const { remote, local } = await connect();
+			await renew();
+			await checkAll(local);
+			expect(requests).toContain("lapsed");
+
+			await remote.refreshSnapshot();
+			await local.reload();
+			expect(denial("lapsed", local)).toBeUndefined();
+			expect(local.getCachedCredentialHealth(rowId("lapsed")).status).toBe("unknown");
+		});
+	});
+
+	it("keeps a refusal the client received itself across restarts and older releases", async () => {
+		await withBroker(async connect => {
+			respond.lapsed = () => usage(7);
+			const first = await connect();
+			await first.local.fetchUsageReports({ provider: "anthropic" });
+			await first.remote.flushPresentationPersistence();
+			const beforeRefusal = await fs.readFile(sidecar(), "utf8");
+
+			now += 60_000;
+			const deniedAt = now;
+			respond.lapsed = () => status(403);
+			await checkAll(first.local);
+			await first.remote.flushPresentationPersistence();
+			const second = await connect();
+			expect(denial("lapsed", second.local)).toEqual({ deniedAt });
+			expect(second.local.getCachedUsageReport("anthropic", rowId("lapsed"))).toBeUndefined();
+
+			// A broker that never saw the refusal does not end it by leaving the account out.
+			now += 1_000;
+			vi.spyOn(second.client, "fetchUsage").mockResolvedValueOnce({ generatedAt: now, reports: [], denied: [] });
+			await second.local.fetchUsageReports({ provider: "anthropic" });
+			expect(denial("lapsed", second.local)).toEqual({ deniedAt });
+			await second.remote.flushPresentationPersistence();
+
+			// A release without refusals rewrites the sidecar with the quota it still holds.
+			await fs.writeFile(sidecar(), beforeRefusal);
+			const third = await connect();
+			expect(denial("lapsed", third.local)).toEqual({ deniedAt });
+			expect(third.local.getCachedUsageReport("anthropic", rowId("lapsed"))).toBeUndefined();
+			expect(third.local.getCachedUsageReport("anthropic", rowId("healthy"))).toBeDefined();
+		});
+	});
+
+	it("passes a refusal and its end on to broker clients", async () => {
+		const quota = (from: AuthStorage, name: string) => from.getCachedUsageReport("anthropic", rowId(name));
+		await withBroker(async (connect, request) => {
 			respond.lapsed = () => usage(7);
 			const { client, remote, local } = await connect();
 			await local.fetchUsageReports({ provider: "anthropic" });
@@ -348,7 +450,7 @@ describe("Claude usage access denial", () => {
 			expect(quota(restarted.local, "lapsed")).toBeUndefined();
 
 			// Older clients reject unknown response fields, so they must not receive the list.
-			const legacy = await fetch(`${broker.url}/v1/usage`, { headers: { authorization: `Bearer ${token}` } });
+			const legacy = await request();
 			expect(Object.keys((await legacy.json()) as object).sort()).toEqual(["generatedAt", "reports"]);
 
 			now += 10 * 60_000;
@@ -356,10 +458,7 @@ describe("Claude usage access denial", () => {
 			await local.fetchUsageReports({ provider: "anthropic" });
 			expect(denial("lapsed", local)).toBeUndefined();
 			expect(quota(local, "lapsed")).toBeDefined();
-		} finally {
-			for (const local of opened) local.close();
-			await broker.close();
-		}
+		});
 	});
 
 	it("still uses a refused account when it is the only one", async () => {

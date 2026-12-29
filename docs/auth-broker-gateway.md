@@ -109,7 +109,7 @@ database, because it is not transactionally raced like the built-in SQLite table
 | `GET`  | `/v1/usage` | bearer | Aggregate `UsageReport[]` across credentials |
 | `GET`  | `/v1/usage/scoped?provider=<provider>` | bearer | Provider-scoped `UsageReport[]`; unavailable on legacy brokers |
 
-Both usage routes also return `denied`, a list of `{ credentialId, deniedAt }` for accounts whose usage request the provider refused (HTTP 403), when the client sends `X-GJC-Auth-Broker-Usage-Denials: 1`. The client then drops older quota for those accounts and shows them as access denied. An account that is only missing from `reports` keeps its last known quota.
+Both usage routes also return `denied`, a list of `{ credentialId, deniedAt, token }` for accounts whose usage request the provider refused (HTTP 403), when the client sends `X-GJC-Auth-Broker-Usage-Denials: 1`. The client then drops older quota for those accounts and shows them as access denied. An account that is only missing from `reports` keeps its last known quota.
 
 Requests use `Authorization: Bearer <token>`. The server compares against an in-memory token allow-list; the gateway’s implementation uses a timing-safe comparison.
 

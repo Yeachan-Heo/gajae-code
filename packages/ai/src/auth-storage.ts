@@ -812,8 +812,10 @@ export interface AuthCredentialStore {
 	fetchUsageReportsForProvider?(provider: Provider, signal?: AbortSignal): Promise<UsageReport[] | null>;
 	/** Synchronous, zero-network usage presentation peek. */
 	peekCachedUsagePresentation?(provider: Provider, credentialId: number): CachedUsagePresentation | undefined;
-	/** Zero-network read of a refusal the broker reported for this account. */
-	peekCachedUsageAccessDenial?(provider: Provider, credentialId: number): UsageAccessDenial | undefined;
+	/** Zero-network read of the last usage refusal the store keeps for this account, including one that has ended. */
+	peekCachedUsageRefusal?(provider: Provider, credentialId: number): UsageRefusal | undefined;
+	/** Keep a refusal this process received itself, and drop usage the store saved before it. */
+	recordCredentialUsageRefusal?(provider: Provider, credentialId: number, refusal: UsageRefusal): void;
 	/** Record a safe usage observation after an explicit fetch/check. */
 	recordUsagePresentation?(observation: CachedUsagePresentation): void;
 	/** Read a safe, durable health observation for one credential row. */
@@ -1422,8 +1424,29 @@ export interface UsageAccessDenial {
 	deniedAt: number;
 }
 
+/**
+ * The record behind a denial. The account counts as denied only while `token` is its current token and the
+ * refusal has not ended. `deniedAt` outlives both: usage fetched before it is never shown again.
+ */
+export interface UsageRefusal extends UsageAccessDenial {
+	/** {@link usageRefusalToken} of the access token the provider refused. */
+	token: string;
+	/** A later usage response succeeded. */
+	ended?: boolean;
+}
+
 export interface UsageAccessDenialEntry extends UsageAccessDenial {
 	credentialId: number;
+	token: string;
+}
+
+/** One-way digest that ties a refusal to an access token without storing or sending the token. */
+export function usageRefusalToken(accessToken: string | undefined): string {
+	return crypto
+		.createHash("sha256")
+		.update(accessToken ?? "")
+		.digest("hex")
+		.slice(0, 16);
 }
 
 interface UsageCache {
@@ -6525,7 +6548,7 @@ export class AuthStorage {
 				if (!(error instanceof UsageAccessDeniedError)) throw error;
 				// A refusal of a token that a login or a peer has since replaced says nothing about the current one.
 				if (!this.#isStoredUsageCredential(params.provider, credential)) return { report: null, credential };
-				this.#recordUsageAccessDenial(request);
+				this.#recordUsageRefusal(request, credentialId);
 				throw error;
 			}
 		};
@@ -6786,14 +6809,21 @@ export class AuthStorage {
 
 	/**
 	 * A 403 is the provider's answer about this account, not a transient failure,
-	 * so remember it past the probe cool-down. Later 429s and timeouts do not clear
-	 * it; only a successful report or a credential change does.
+	 * so remember it past the probe cool-down. Later 429s and timeouts do not end
+	 * it; only a successful report or a new token does.
 	 */
-	#recordUsageAccessDenial(request: UsageRequestDescriptor): void {
-		const deniedAt = Date.now();
+	#recordUsageRefusal(request: UsageRequestDescriptor, credentialId?: number): void {
+		const refusal = { deniedAt: Date.now(), token: usageRefusalToken(request.credential.accessToken) };
+		this.#writeUsageRefusal(request, refusal);
+		const id = credentialId ?? this.#findStoredCredentialIdForUsageCredential(request.provider, request.credential);
+		if (id !== undefined)
+			this.#store.recordCredentialUsageRefusal?.(resolveOAuthStorageProvider(request.provider), id, refusal);
+	}
+
+	#writeUsageRefusal(request: UsageRequestDescriptor, refusal: UsageRefusal): void {
 		this.#usageCache.set(this.#buildUsageDenialCacheKey(request), {
-			value: { deniedAt },
-			expiresAt: deniedAt + PRESENTATION_RETENTION_MS,
+			value: refusal,
+			expiresAt: refusal.deniedAt + PRESENTATION_RETENTION_MS,
 		});
 	}
 
@@ -6811,43 +6841,61 @@ export class AuthStorage {
 	 */
 	#acceptUsageReport(request: UsageRequestDescriptor, report: UsageReport, credentialId?: number): boolean {
 		if (!this.#withoutRefusedReport(request, report, credentialId)) return false;
-		if (this.#readUsageAccessDenial(request))
-			this.#usageCache.set(this.#buildUsageDenialCacheKey(request), { value: null, expiresAt: Date.now() });
+		const refusal = this.#readUsageRefusal(request);
+		if (refusal && !refusal.ended) this.#writeUsageRefusal(request, { ...refusal, ended: true });
 		return true;
 	}
 
-	#readUsageAccessDenial(request: UsageRequestDescriptor): UsageAccessDenial | undefined {
-		const denial = this.#usageCache.get<UsageAccessDenial | null>(this.#buildUsageDenialCacheKey(request));
-		return denial?.value && denial.expiresAt > Date.now() ? denial.value : undefined;
+	#readUsageRefusal(request: UsageRequestDescriptor): UsageRefusal | undefined {
+		const cached = this.#usageCache.get<UsageRefusal>(this.#buildUsageDenialCacheKey(request));
+		return cached && cached.expiresAt > Date.now() ? cached.value : undefined;
 	}
 
 	/**
-	 * Drop a cached report the provider has since refused to renew; its quota no longer describes the account.
-	 * Pass the row id where a broker store may know of a refusal this process did not see.
+	 * Drop a report fetched before the account's last refusal, even one that has ended: reports are cached per
+	 * base URL, so a recovery seen at one URL leaves older reports behind under others.
+	 * Pass the row id where the store may know of a refusal this process did not see.
 	 */
 	#withoutRefusedReport(
 		request: UsageRequestDescriptor,
 		report: UsageReport | null,
-		credentialId?: number,
+		credentialId = request.credentialId,
 	): UsageReport | null {
 		if (!report) return null;
-		const denial =
-			(credentialId === undefined ? undefined : this.getUsageAccessDenial(request.provider, credentialId)) ??
-			this.#readUsageAccessDenial(request);
-		return denial && !(report.fetchedAt > denial.deniedAt) ? null : report;
+		const shared =
+			credentialId === undefined
+				? undefined
+				: this.#store.peekCachedUsageRefusal?.(resolveOAuthStorageProvider(request.provider), credentialId);
+		return [this.#readUsageRefusal(request), shared].some(
+			refusal => refusal && !(report.fetchedAt > refusal.deniedAt),
+		)
+			? null
+			: report;
 	}
 
 	/** Cache-only: the provider's latest answer for this stored account was to refuse usage data (HTTP 403). */
 	getUsageAccessDenial(provider: Provider, credentialId: number): UsageAccessDenial | undefined {
+		const refusal = this.#activeUsageRefusal(provider, credentialId);
+		return refusal && { deniedAt: refusal.deniedAt };
+	}
+
+	#activeUsageRefusal(provider: Provider, credentialId: number): UsageRefusal | undefined {
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		const entry = this.#getStoredCredentials(storageProvider).find(candidate => candidate.id === credentialId);
 		if (entry?.credential.type !== "oauth") return undefined;
-		const local = this.#readUsageAccessDenial(this.#buildUsageRequestForOauth(storageProvider, entry.credential));
-		const shared = this.#store.peekCachedUsageAccessDenial?.(storageProvider, credentialId);
-		const denial = local && shared ? (local.deniedAt > shared.deniedAt ? local : shared) : (local ?? shared);
+		const token = usageRefusalToken(entry.credential.access);
+		const refusals = [
+			this.#readUsageRefusal(this.#buildUsageRequestForOauth(storageProvider, entry.credential)),
+			this.#store.peekCachedUsageRefusal?.(storageProvider, credentialId),
+		].filter(refusal => refusal !== undefined);
 		// A broker store fetches its own reports, so a newer one there supersedes a refusal seen by a local check.
-		const presentation = this.#store.peekCachedUsagePresentation?.(storageProvider, credentialId);
-		return denial && presentation && presentation.fetchedAt > denial.deniedAt ? undefined : denial;
+		const answeredAt = Math.max(
+			this.#store.peekCachedUsagePresentation?.(storageProvider, credentialId)?.fetchedAt ?? 0,
+			...refusals.filter(refusal => refusal.ended).map(refusal => refusal.deniedAt),
+		);
+		return refusals
+			.filter(refusal => !refusal.ended && refusal.token === token && refusal.deniedAt > answeredAt)
+			.sort((a, b) => b.deniedAt - a.deniedAt)[0];
 	}
 
 	/** Refusals known for the stored accounts, for a broker to pass on to its clients. */
@@ -6855,8 +6903,8 @@ export class AuthStorage {
 		return this.#store
 			.listAuthCredentials(provider && resolveOAuthStorageProvider(provider))
 			.flatMap(({ id, provider: storageProvider }) => {
-				const denial = this.getUsageAccessDenial(storageProvider as Provider, id);
-				return denial ? [{ credentialId: id, deniedAt: denial.deniedAt }] : [];
+				const refusal = this.#activeUsageRefusal(storageProvider as Provider, id);
+				return refusal ? [{ credentialId: id, deniedAt: refusal.deniedAt, token: refusal.token }] : [];
 			});
 	}
 
@@ -7240,8 +7288,8 @@ export class AuthStorage {
 					provider,
 					this.#buildUsageRequestForOauth(provider, credential, options?.baseUrl).credential,
 				);
-			const denial = credentialId === undefined ? undefined : this.getUsageAccessDenial(provider, credentialId);
-			if (denial && !(report.fetchedAt > denial.deniedAt)) return null;
+			const request = this.#buildUsageRequestForOauth(provider, credential, options?.baseUrl);
+			if (!this.#withoutRefusedReport(request, report, credentialId)) return null;
 			this.#clearUsageLimitBackoffForStoreUsageReport(provider, credential, report, options?.credentialId);
 			return report;
 		}
@@ -7488,6 +7536,18 @@ export class AuthStorage {
 
 	/** Cache-only health observation; unknown means no retained explicit check. */
 	getCachedCredentialHealth(credentialId: number): CachedCredentialHealth {
+		const health = this.#readCachedCredentialHealth(credentialId);
+		if (health.status !== "failed") return health;
+		// A check that failed on a refusal says nothing once that refusal no longer applies, such as after a new login.
+		const provider = this.#store.listAuthCredentials().find(row => row.id === credentialId)?.provider as Provider;
+		return provider &&
+			health.reason === new UsageAccessDeniedError(provider).message &&
+			!this.getUsageAccessDenial(provider, credentialId)
+			? { status: "unknown", reason: null }
+			: health;
+	}
+
+	#readCachedCredentialHealth(credentialId: number): CachedCredentialHealth {
 		const inventory = this.#store.listCredentialInventory?.() ?? [];
 		const row = inventory.find(candidate => candidate.id === credentialId);
 		if (row?.disabled) return { status: "failed", reason: scrubHealthReason(row.disabledCause ?? "disabled") };
@@ -7807,8 +7867,11 @@ export class AuthStorage {
 				if (report === null) {
 					base.reason = "usage probe returned no data for this credential";
 				} else if (!this.#acceptUsageReport(params, report, row.id)) {
-					base.ok = false;
-					base.reason = new UsageAccessDeniedError(row.provider).message;
+					const denied = this.getUsageAccessDenial(row.provider as Provider, row.id) !== undefined;
+					base.ok = denied ? false : null;
+					base.reason = denied
+						? new UsageAccessDeniedError(row.provider).message
+						: "usage response was older than a refusal that has since ended";
 				} else {
 					base.ok = true;
 					this.#clearUsageLimitBackoffForUsageReport(row.provider as Provider, credential, report, row.id);

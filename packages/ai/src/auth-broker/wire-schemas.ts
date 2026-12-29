@@ -230,7 +230,11 @@ export const usageResponseSchema = z
 		generatedAt: z.number(),
 		reports: z.array(usageReportSchema),
 		denied: z
-			.array(z.object({ credentialId: z.number().int().positive(), deniedAt: z.number().finite() }).strict())
+			.array(
+				z
+					.object({ credentialId: z.number().int().positive(), deniedAt: z.number().finite(), token: z.string() })
+					.strict(),
+			)
 			.optional(),
 	})
 	.strict();
