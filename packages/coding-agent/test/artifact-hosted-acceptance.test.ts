@@ -167,7 +167,7 @@ describe.skipIf(process.platform !== "linux")("hosted artifact acceptance", () =
 		expect(stat.mode & 0o777).toBe(0o600);
 		await expect(record(writable.input, f.transaction, f.expected, signal)).rejects.toThrow("already_exists");
 		expect(fs.lstatSync(f.decision).ino).toBe(stat.ino);
-		const accepted = { status: "accepted", transaction: f.transaction };
+		const accepted = { status: "accepted", transaction: f.transaction } as const;
 		expect(await inspect(f, signal)).toEqual(accepted);
 		// A hosted decision does not grant the older witness-only reader access.
 		const { owner, transcripts, name, transcriptId } = openHosted(f, "read-only").input;
