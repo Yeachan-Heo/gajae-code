@@ -36,6 +36,7 @@ import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
 import { artifactFileId } from "../session/artifact-filename";
 import {
 	BLOB_REFERENCE_MAX_LENGTH,
+	blobReuseLeaseIsFresh,
 	type CanonicalBlobEntry,
 	collectBlobReferences,
 	listCanonicalBlobs,
@@ -1806,7 +1807,7 @@ async function runGcDiskBlobs(input: {
 	const evidence: GcDiskEvidence = { complete: discovery.complete, notes: [...discovery.notes] };
 	let blobs: CanonicalBlobEntry[];
 	try {
-		blobs = await listCanonicalBlobs(surface.root);
+		blobs = await listCanonicalBlobs(surface.root, { prune });
 	} catch (error) {
 		errors.push({ surface: "blobs", scope: surface.root, message: gcDiskErrorText(error) });
 		return;
@@ -1858,6 +1859,7 @@ async function runGcDiskBlobs(input: {
 		};
 		if (referenced.has(blob.hash)) record.reason = "referenced_by_surviving_session";
 		else if (now - blob.mtimeMs < GC_DISK_BLOB_GRACE_MS) record.reason = "within_write_grace_window";
+		else if (await blobReuseLeaseIsFresh(surface.root, blob.hash, now)) record.reason = "reused_pending_reference";
 		else if (!evidence.complete) {
 			record.reason = `withheld_evidence_incomplete: ${evidence.notes.join(", ")}`;
 			record.withheld = true;

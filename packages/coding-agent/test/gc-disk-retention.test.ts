@@ -256,6 +256,23 @@ describe("gjc gc --disk (report only)", () => {
 		}
 	});
 
+	test("report-only blob inventory leaves abandoned installer temp links untouched", async () => {
+		const fixture = await makeTestRoot();
+		try {
+			const hash = await writeBlob(fixture, "blob with abandoned temp link", 5);
+			const blobPath = path.join(fixture.blobsDir, hash);
+			const tempPath = path.join(fixture.blobsDir, `${hash}.tmp.4242.1700000000000.deadbeef`);
+			await fsp.link(blobPath, tempPath);
+			const before = await snapshotTree(fixture.root);
+
+			await runDisk(fixture, ["--disk", "--json"]);
+			expect(await snapshotTree(fixture.root)).toEqual(before);
+			expect(await Bun.file(tempPath).exists()).toBe(true);
+		} finally {
+			await fsp.rm(fixture.root, { recursive: true, force: true });
+		}
+	});
+
 	test("text output names each surface and its reclaimable total", async () => {
 		const fixture = await makeTestRoot();
 		try {
