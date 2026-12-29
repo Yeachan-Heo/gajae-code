@@ -2,8 +2,9 @@ import { isPathFreeSharingViolationRefusal } from "./passing-refusal";
 
 /**
  * Delay schedule for retrying a canonical message append refused by a path-free Windows
- * sharing violation. The native replacement already waits ~3 s synchronously; these waits
- * yield the event loop before each extra attempt so a same-process holder can close.
+ * sharing violation. The first attempt already waits ~3 s synchronously in the native
+ * replacement; each reattempt bounds that native wait to one open attempt and these
+ * async waits yield the event loop so a same-process holder can close.
  */
 export const TRANSCRIPT_APPEND_LOCK_RETRY_DELAYS_MS = [250, 750, 2_000] as const;
 

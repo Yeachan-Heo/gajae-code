@@ -5,10 +5,19 @@ import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import * as native from "@gajae-code/natives";
 import { Settings } from "../../src/config/settings";
 import { initializeLocalRoot } from "../../src/internal-urls/local-protocol";
+import { captureManagedFileNoFollow } from "../../src/sdk/session-readonly/inspection";
 import { AgentSession } from "../../src/session/agent-session";
-import { ManagedReplaceError, ManagedSessionDescendantStore } from "../../src/session/internal/managed-session-storage";
+import {
+	exactReplaceTransientRetryLimitForTests,
+	ManagedReplaceError,
+	ManagedSessionDescendantStore,
+	managedDirectoryRoot,
+	replaceManagedFileSync,
+	withExactReplaceTransientRetryLimit,
+} from "../../src/session/internal/managed-session-storage";
 import { isPathFreeSharingViolationRefusal } from "../../src/session/passing-refusal";
 import { SessionManager } from "../../src/session/session-manager";
 import {
@@ -194,6 +203,59 @@ describe("transcript append lock retry helper", () => {
 		expect(attempts).toBe(0);
 		expect(sleeps).toEqual([]);
 	});
+
+	it("passes a bounded transient retry limit only inside the synchronous context and restores it", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-lock-retry-limit-"));
+		roots.push(root);
+		await fs.chmod(root, 0o700);
+		const managedRoot = managedDirectoryRoot(root);
+		const store = new ManagedSessionDescendantStore(managedRoot, root);
+		const transcript = path.join(root, "transcript.jsonl");
+		store.publishNoReplaceSync(
+			"transcript.jsonl",
+			Buffer.from(`${JSON.stringify({ type: "session", id: "seed" })}\n`),
+		);
+		const original = native.exactReplacePath;
+		const observedLimits: Array<number | null | undefined> = [];
+		vi.spyOn(native, "exactReplacePath").mockImplementation((source, target, from, to, retryLimit) => {
+			observedLimits.push(retryLimit);
+			return original(source, target, from, to);
+		});
+		try {
+			expect(exactReplaceTransientRetryLimitForTests()).toBeUndefined();
+			withExactReplaceTransientRetryLimit(0, () => {
+				expect(exactReplaceTransientRetryLimitForTests()).toBe(0);
+				const expected = captureManagedFileNoFollow(transcript).identity;
+				replaceManagedFileSync(
+					transcript,
+					Buffer.from(`${JSON.stringify({ type: "session", id: "bounded" })}\n`),
+					managedRoot,
+					"default",
+					undefined,
+					expected,
+				);
+			});
+			expect(exactReplaceTransientRetryLimitForTests()).toBeUndefined();
+			const expected = captureManagedFileNoFollow(transcript).identity;
+			replaceManagedFileSync(
+				transcript,
+				Buffer.from(`${JSON.stringify({ type: "session", id: "default" })}\n`),
+				managedRoot,
+				"default",
+				undefined,
+				expected,
+			);
+			expect(observedLimits).toEqual([0, undefined]);
+			expect(() =>
+				withExactReplaceTransientRetryLimit(0, () => {
+					throw new Error("boom");
+				}),
+			).toThrow("boom");
+			expect(exactReplaceTransientRetryLimitForTests()).toBeUndefined();
+		} finally {
+			store.close();
+		}
+	});
 });
 
 describe("session manager transcript lock recovery", () => {
@@ -203,9 +265,11 @@ describe("session manager transcript lock recovery", () => {
 			const before = (await Bun.file(file).text()).trimEnd().split("\n");
 			const original = ManagedSessionDescendantStore.prototype.appendExpectedIdentitySync;
 			let attempts = 0;
+			const observedRetryLimits: Array<number | undefined> = [];
 			const spy = vi
 				.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedIdentitySync")
 				.mockImplementation(function (this: ManagedSessionDescendantStore, relativePath, bytes, expected, mode) {
+					observedRetryLimits.push(exactReplaceTransientRetryLimitForTests());
 					attempts++;
 					if (attempts === 1) throw sharingViolation();
 					return original.call(this, relativePath, bytes, expected, mode);
@@ -236,6 +300,7 @@ describe("session manager transcript lock recovery", () => {
 			expect(entry.message?.content?.[0]?.text).toBe(marker);
 			expect(after.join("\n").split(marker)).toHaveLength(2);
 			expect(attempts).toBe(2);
+			expect(observedRetryLimits).toEqual([undefined, 0]);
 			expect(
 				spy.mock.calls.filter(([, bytes]) => Buffer.from(bytes).toString("utf8").includes(marker)),
 			).toHaveLength(2);

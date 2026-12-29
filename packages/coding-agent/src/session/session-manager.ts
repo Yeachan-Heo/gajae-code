@@ -243,6 +243,7 @@ import {
 	removePublishedFileExpected,
 	replaceManagedFileSync,
 	retainManagedDirectoryAuthority,
+	withExactReplaceTransientRetryLimit,
 } from "./internal/managed-session-storage";
 import { withManagedSessionTransaction } from "./internal/managed-session-transaction";
 import {
@@ -24336,8 +24337,11 @@ export class SessionManager {
 	/**
 	 * Retry a canonical append refused by a path-free Windows sharing violation, once per
 	 * scheduled delay, while the transcript still matches the identity expected before the
-	 * refused attempt. Every retry forwards the same options; another writer's change or any
-	 * other refusal propagates unchanged.
+	 * refused attempt. Each reattempt bounds the native pre-mutation transient lock retries
+	 * to zero so a still-held lock fails fast instead of blocking the event loop for the
+	 * full native wait; the async delays let a same-process lock closer run. Every retry
+	 * forwards the same options; another writer's change or any other refusal propagates
+	 * unchanged.
 	 */
 	async retryAppendMessageAfterTranscriptLock(
 		message: Parameters<SessionManager["appendMessage"]>[0],
@@ -24350,7 +24354,7 @@ export class SessionManager {
 				: undefined;
 		return retryTranscriptAppendAfterSharingViolation(
 			refusal,
-			() => this.appendMessage(message, options),
+			() => withExactReplaceTransientRetryLimit(0, () => this.appendMessage(message, options)),
 			() => this.#managedTranscriptMatchesExpectedIdentity(expectedIdentity),
 		);
 	}
