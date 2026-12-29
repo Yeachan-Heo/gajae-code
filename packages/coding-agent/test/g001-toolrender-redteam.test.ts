@@ -1,7 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { beforeAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Settings } from "../src/config/settings";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
 import {
 	composeToolResult,
@@ -14,7 +15,10 @@ import type { ObservableSession, SessionObserverRegistry } from "../src/modes/se
 import { initTheme } from "../src/modes/theme/theme";
 import { TranscriptItemRegistry } from "../src/modes/transcript-item-registry";
 
-initTheme();
+beforeAll(async () => {
+	initTheme();
+	await Settings.init({ inMemory: true });
+});
 
 const call = { name: "read", args: { path: "src/file.ts" }, intent: "Inspect file" };
 
@@ -151,18 +155,19 @@ describe("G001 red-team: shared formatter and adapters", () => {
 		expect(transcriptViewerEntries(registry).every(entry => entry.getDisplayText === undefined)).toBe(true);
 	});
 
-	test("observer present-result rendering retains pre-change golden payload text", () => {
+	test("observer present-result rendering uses the main transcript read card", () => {
 		const golden = [
-			{ resultText: "success", isError: false, expected: "path: src/file.ts\nInspect file\nsuccess" },
-			{ resultText: "", isError: false, expected: "path: src/file.ts\nInspect file\n✓ done" },
-			{ resultText: "failed", isError: true, expected: "path: src/file.ts\nInspect file\n✗ failed" },
-			{ resultText: "", isError: true, expected: "path: src/file.ts\nInspect file\n✗ Error" },
+			{ resultText: "success", isError: false, expected: "✔ Read src/file.ts" },
+			{ resultText: "", isError: false, expected: "✔ Read src/file.ts" },
+			{ resultText: "failed", isError: true, expected: "✘ Read src/file.ts" },
+			{ resultText: "", isError: true, expected: "✘ Read src/file.ts" },
 		];
 		for (const fixture of golden) {
 			const rendered = observerText(fixture.resultText, fixture.isError);
 			expect(rendered).toContain(fixture.expected);
+			expect(rendered).not.toContain("Inspect file");
 		}
-		expect(observerText("ignored", false, false)).toContain("path: src/file.ts\nInspect file\n⏳ pending");
+		expect(observerText("ignored", false, false)).not.toContain("[read]");
 	});
 
 	test("sanitizes ANSI chrome while retaining CJK and line-based caps", () => {

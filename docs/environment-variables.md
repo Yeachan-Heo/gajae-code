@@ -509,6 +509,7 @@ OAuth host chain: `KIMI_CODE_OAUTH_HOST` → `KIMI_OAUTH_HOST` → `https://auth
 | `CONTEXT_DEV_API_KEY`                               | Context.dev search provider                                   |
 | `TINYFISH_API_KEY`                                  | TinyFish search provider                                      |
 | `SEARCHAPI_API_KEY`                                 | SearchApi search provider                                     |
+| `SERPAPI_API_KEY`                                   | SerpApi Google search provider                                |
 | `SEARXNG_ENDPOINT`, `SEARXNG_TOKEN`                 | SearXNG endpoint and optional bearer token                    |
 | `SEARXNG_BASIC_USERNAME`, `SEARXNG_BASIC_PASSWORD`  | SearXNG HTTP Basic Auth credentials                           |
 
