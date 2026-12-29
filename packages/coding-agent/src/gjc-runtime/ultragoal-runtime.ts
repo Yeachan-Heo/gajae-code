@@ -6112,8 +6112,13 @@ async function dispatchUltragoalCommand(
 		throw error;
 	}
 	try {
-		await reconcilePendingInlineGoalCancellations(cwd, sessionId);
 		const command = commandName(args);
+		const successionStatus = command === "succession" && args.filter(arg => !arg.startsWith("-"))[1] === "status";
+		// Read-only status must render the state observed at dispatch without taking
+		// plan ownership first; post-command reconciliation still retires markers.
+		if (command !== "status" && !successionStatus) {
+			await reconcilePendingInlineGoalCancellations(cwd, sessionId);
+		}
 		if (command === "create" || command === "create-goals" || command === "review") {
 			return await publicationFence.run(publicationGeneration(cwd, sessionId), () =>
 				dispatchResolvedUltragoalCommand(args, cwd, sessionId, agentDir, skipProjectSettings),
@@ -6509,11 +6514,13 @@ export async function reconcileUltragoalState(
 		});
 	};
 	try {
-		await reconcilePendingInlineGoalCancellations(cwd, sessionId);
 		// Hold ownership through publication: a status that read the plan before retirement
 		// must not publish an active projection after the guarded clear.
 		await withExistingUltragoalPlanOwnership(cwd, sessionId, async goalsPath => {
-			if (goalsPath !== undefined) return reconcile(goalsPath);
+			if (goalsPath !== undefined) {
+				await reconcilePendingInlineGoalCancellations(cwd, sessionId, { lockHeld: true });
+				return reconcile(goalsPath);
+			}
 			// Taking plan ownership here would create a directory the guards treat as
 			// durable state. Repair only an existing mode, rechecking absence under its lock.
 			const modeFile = Bun.file(modeStatePath(cwd, sessionId, "ultragoal"));
