@@ -176,6 +176,8 @@ export interface Terminal {
 	// A missing profile does not mean cells were clipped. Only adapters
 	// that know their backend discards the right edge should specify clip.
 	readonly resizeReflow?: "all" | "except-cursor" | "clip";
+	/** Host wraps the cursor line during resize reflow; bottom cursor pulls history. */
+	readonly reflowCursorLine?: boolean;
 	// Vertical retention is independent of wrapping. Unspecified hosts track the cursor.
 	readonly resizeAnchor?: "top" | "bottom";
 

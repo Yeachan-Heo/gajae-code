@@ -81,4 +81,52 @@ describe("height regrow scrollback history", () => {
 			}
 		}
 	});
+
+	it("keeps history pull across streaming updates and mixed width and height resizes", async () => {
+		for (const options of [
+			{ reflow: "all", anchor: "bottom", reflowCursorLine: true },
+			{ reflow: undefined, reflowCursorLine: false },
+		] satisfies HostOptions[]) {
+			const term = new Host(120, 24, options);
+			const tui = new TUI(term, undefined, { widthSettleMs: 0 });
+			const body = new Container();
+			const rows = Array.from({ length: 40 }, (_, i) => `row-${i}`);
+			let appended: string[] = [];
+			body.addChild({
+				moveToTranscriptTail() {},
+				isTranscriptSettled: () => true,
+				invalidate() {},
+				render: () => [...rows, ...appended],
+			});
+			const status = { render: () => ["[status]"], invalidate() {} };
+			const editor = {
+				height: 2,
+				render: () => ["[editor-0]", "[editor-1]"],
+				invalidate() {},
+			};
+			tui.addChild(body);
+			tui.addChild(status);
+			tui.addChild(editor);
+			tui.setViewportAnchorComponent(body);
+			tui.setBottomPinnedComponent(status);
+			tui.setViewportOutputSource({ identity: "chat", revision: 0n });
+			try {
+				tui.start();
+				await term.waitForRender();
+				term.resize(120, 18);
+				await term.waitForRender();
+				appended = ["stream-1"];
+				tui.requestRender();
+				await term.waitForRender();
+				term.resize(60, 20);
+				await term.waitForRender();
+				term.resize(120, 24);
+				await term.waitForRender();
+				const lines = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
+				expect(lines).toEqual([...rows, "stream-1", "[status]", "[editor-0]", "[editor-1]"]);
+			} finally {
+				tui.stop();
+			}
+		}
+	});
 });

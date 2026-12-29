@@ -1383,6 +1383,7 @@ export class TUI extends Container {
 	#lineTruncationCacheLimit = 0;
 	#previousWidth = 0;
 	#previousHeight = 0;
+	#cursorLeftOnBottom = false;
 	// Contiguous physical rows painted since terminal handoff, including native history.
 	#ownedTerminalRows = 0;
 	#focusedComponent: Component | null = null;
@@ -3918,6 +3919,7 @@ export class TUI extends Container {
 		this.#lineEmitWidthCache.clear();
 		this.#previousWidth = 0;
 		this.#previousHeight = 0;
+		this.#cursorLeftOnBottom = false;
 		this.#ownedTerminalRows = 0;
 		this.#cursorRow = 0;
 		this.#hardwareCursorRow = 0;
@@ -7023,23 +7025,41 @@ export class TUI extends Container {
 			cursorSeq = cursor.seq;
 			cursorToRow = cursor.toRow;
 		}
-		// A bottom-row cursor causes height changes to push/pull history.
-		// Park an invisible cursor away from that edge; leave IME anchors alone.
+		// A bottom-row cursor lets a height growth pull history back into the
+		// viewport. Hosts that wrap the cursor line keep it on the bottom edge;
+		// hosts that don't park one row up, except after a height cut where a
+		// bottom cursor arms the next regrowth pull. Leave IME anchors alone.
+		const heightShrank = this.#previousHeight > 0 && height < this.#previousHeight;
+		let cursorLeftOnBottom = this.#cursorLeftOnBottom;
 		if (parkDiagnosticPage || (cursorPage && paintManual)) {
 			cursorSeq = "\x1b[?25l\x1b[H";
 			cursorToRow = nextViewportTop;
 		} else if (
 			!cursorPos &&
-			!cursorPage &&
 			this.#viewportAnchorComponent &&
 			this.#viewportOutputSource &&
 			this.#bottomPinnedComponent &&
 			height > 1 &&
-			this.terminal.resizeReflow !== "all" &&
 			!(this.#temporaryBottomChromeIsRequested() && this.#temporaryBottomChromeBaseLineCount !== undefined)
 		) {
-			cursorSeq = "\x1b[?25l\x1b[A";
-			cursorToRow = finalPhysicalRow - 1;
+			if (this.terminal.resizeReflow !== undefined && this.terminal.reflowCursorLine !== true) {
+				cursorSeq = "\x1b[?25l\x1b[A";
+				cursorToRow = finalPhysicalRow - 1;
+				cursorLeftOnBottom = false;
+			} else if (this.terminal.resizeReflow === undefined) {
+				if (heightShrank) cursorLeftOnBottom = true;
+				if (cursorLeftOnBottom) {
+					cursorSeq = `\x1b[?25l\x1b[${height};1H`;
+					cursorToRow = finalPhysicalRow;
+				} else {
+					cursorSeq = "\x1b[?25l\x1b[H";
+					cursorToRow = nextViewportTop;
+				}
+			} else {
+				cursorSeq = `\x1b[?25l\x1b[${height};1H`;
+				cursorToRow = finalPhysicalRow;
+				cursorLeftOnBottom = true;
+			}
 		}
 		buffer += cursorSeq;
 		buffer = this.#frameSynchronizedOutput(buffer);
@@ -7055,6 +7075,7 @@ export class TUI extends Container {
 				this.#handoffHeight = 0;
 				this.#ownedTerminalRows = Math.max(this.#ownedTerminalRows, height);
 				this.#hardwareCursorRow = cursorToRow;
+				this.#cursorLeftOnBottom = cursorLeftOnBottom;
 				this.#committedTranscriptRows = committedTranscriptRows;
 				this.#manualPageCells = pageCells;
 				this.#cursorRow = Math.max(0, lines.length - 1);
@@ -7662,7 +7683,7 @@ export class TUI extends Container {
 				height > frontierPreviousHeight
 			) {
 				const growth = height - frontierPreviousHeight;
-				if (hardwareCursorRow === oldBottom && !narrowerReflow) {
+				if (hardwareCursorRow === oldBottom && (!narrowerReflow || this.terminal.reflowCursorLine === true)) {
 					// The host pulls recent body rows, then any archived blanks,
 					// then older text. Only text moves the admission boundary.
 					let remaining = growth;
@@ -7735,6 +7756,10 @@ export class TUI extends Container {
 			// Account for host reflow in the OLD coordinates, before either the
 			// running-card lane or the settled body maps its admitted prefix.
 			if (narrowerReflow) {
+				const hostPulled =
+					height > frontierPreviousHeight &&
+					hardwareCursorRow === oldBottom &&
+					this.terminal.reflowCursorLine === true;
 				const displaced = this.#displacedViewportRows(
 					frontierPreviousWidth,
 					width,
@@ -7742,10 +7767,15 @@ export class TUI extends Container {
 					height,
 					hardwareCursorRow,
 				);
+				if (hostPulled && displaced.pulledRows) {
+					displaced.row = Math.max(0, displaced.row - displaced.pulledRows);
+					displaced.pulledRows = undefined;
+				}
 				// A pulled physical line may be only one fragment of an archived
 				// row. Return it intact instead of subtracting a whole logical row.
 				if (
 					displaced.pulledRows &&
+					!hostPulled &&
 					(!this.#beginScrollbackFrame() || !this.#writeTerminal("\r\x1bD".repeat(displaced.pulledRows)))
 				)
 					return;
@@ -8676,6 +8706,7 @@ export class TUI extends Container {
 					this.#cursorRow = cursorRow;
 					this.#ownedTerminalRows = newLines.length;
 					this.#hardwareCursorRow = toRow;
+					this.#cursorLeftOnBottom = false;
 					this.#compactReplayFrontier = compactReplay;
 					this.#maxLinesRendered = clear ? newLines.length : Math.max(this.#maxLinesRendered, newLines.length);
 					this.#viewportTopRow = Math.max(0, this.#maxLinesRendered - height);

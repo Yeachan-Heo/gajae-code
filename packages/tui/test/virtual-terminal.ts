@@ -12,6 +12,7 @@ export class VirtualTerminal implements Terminal {
 	// @xterm/headless defaults to reflowCursorLine: false. Windows mode disables
 	// reflow and history pull on resize, matching a clipping host.
 	readonly resizeReflow: Terminal["resizeReflow"];
+	readonly reflowCursorLine: boolean;
 	private xterm: XtermTerminalType;
 	private inputHandler?: (data: string) => void;
 	private resizeHandler?: () => void;
@@ -29,6 +30,7 @@ export class VirtualTerminal implements Terminal {
 		const { isProcessTerminal, ...xtermOptions } = options;
 		this.#isProcessTerminal = isProcessTerminal === true;
 		this.resizeReflow = options.windowsMode === true ? "clip" : "except-cursor";
+		this.reflowCursorLine = options.reflowCursorLine === true;
 		this._columns = columns;
 		this._rows = rows;
 
