@@ -767,6 +767,64 @@ describe("owner-aware disk session retirement", () => {
 		});
 	}
 
+	for (const phase of ["prepared", "artifacts_removed"] as const) {
+		it(`stops ${phase} GC replay on namespace evidence despite a supported transcript`, async () => {
+			const fixture = makeFixture(5);
+			await backdate(fixture.transcriptPath, 90);
+			writeSession(fixture.scope, "newest-session", fixture.cwd);
+			const { receipt } =
+				phase === "prepared" ? await publishPrepared(fixture) : await publishArtifactsRemoved(fixture);
+			const marker = path.join(fixture.transcriptPath.slice(0, -6), "artifact-generation");
+			await Bun.write(marker, "issued", { mode: 0o600 });
+			await backdate(marker, 90);
+			const before = snapshotTree(fixture.root);
+			for (const prune of [false, true]) {
+				const report = await runGc(fixture, prune);
+				expect(
+					report.surfaces.sessions.records.find(record => record.path === fixture.transcriptPath),
+				).toMatchObject({
+					action: "reclaim_failed",
+					phase: "artifacts",
+					error:
+						phase === "prepared"
+							? "artifact_namespace_present: prepared_artifact_effect_unknown"
+							: "artifact_namespace_present",
+				});
+				expect(snapshotTree(fixture.root)).toEqual(before);
+				expect(await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath)).toEqual(receipt);
+			}
+		});
+	}
+
+	it.serial("rejects a namespace first observed in the final GC detach snapshot", async () => {
+		const fixture = makeFixture(5);
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const { receipt } = await publishPrepared(fixture);
+		const owner = snapshotTree(fixture.ownerPath);
+		const marker = path.join(fixture.transcriptPath.slice(0, -6), "artifact-generation");
+		const remove = FileSessionStorage.prototype.deleteSessionVerified;
+		let calls = 0;
+		vi.spyOn(FileSessionStorage.prototype, "deleteSessionVerified").mockImplementation(async function (
+			this: FileSessionStorage,
+			...args: Parameters<typeof remove>
+		) {
+			calls++;
+			await Bun.write(marker, "late issuance", { mode: 0o600 });
+			return remove.apply(this, args);
+		});
+		const report = await runGc(fixture, true);
+		expect(calls).toBe(1);
+		expect(report.surfaces.sessions.records.find(record => record.path === fixture.transcriptPath)).toMatchObject({
+			action: "reclaim_failed",
+			phase: "artifacts",
+			error: "artifact_namespace_present: prepared_artifact_effect_unknown",
+		});
+		expect(await Bun.file(marker).text()).toBe("late issuance");
+		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+		expect(await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath)).toEqual(receipt);
+	});
+
 	it("keeps dry-run read-only while projecting the owner-aware retirement decision", async () => {
 		const fixture = makeFixture();
 		await backdate(fixture.transcriptPath, 90);
@@ -1092,6 +1150,23 @@ describe("owner-aware disk session retirement", () => {
 			}
 		});
 	}
+
+	it("preserves the orphan owner if a namespace appears after artifacts_removed", async () => {
+		const fixture = makeFixture();
+		await backdate(fixture.transcriptPath, 90);
+		const { receipt } = await publishArtifactsRemoved(fixture);
+		fs.unlinkSync(fixture.transcriptPath);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const marker = path.join(fixture.transcriptPath.slice(0, -6), "next-id");
+		await Bun.write(marker, "counter", { mode: 0o600 });
+		const before = snapshotTree(fixture.root);
+		const report = await runGc(fixture, true);
+		const record = report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath);
+		expect(record?.action).toBe("reclaim_failed");
+		expect(record?.reason).toContain("artifact_namespace_present");
+		expect(snapshotTree(fixture.root)).toEqual(before);
+		expect(await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath)).toEqual(receipt);
+	});
 
 	it("preserves a replaced owner authority during actual GC pruning", async () => {
 		const fixture = makeFixture();

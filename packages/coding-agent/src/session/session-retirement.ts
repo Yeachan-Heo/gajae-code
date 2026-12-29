@@ -17,6 +17,7 @@ import {
 } from "../sdk/session-readonly/inspection";
 import type { ManagedScope } from "../sdk/session-readonly/scope";
 import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
+import { ARTIFACT_NAMESPACE_FENCES } from "./artifact-filename";
 import type {
 	ManagedGcSessionRetirementReceipt,
 	ManagedGcSessionRetirementTarget,
@@ -62,9 +63,29 @@ export interface SessionRetirementContinuation {
 const SESSION_FORMAT_HEADER_MAX_BYTES = 64 * 1024;
 
 type SessionTranscriptFormatInspection =
-	| { kind: "supported"; isCurrent: () => boolean }
+	| { kind: "supported"; recheck: () => string | undefined }
 	| { kind: "unsupported"; reason: string }
-	| { kind: "failed"; reason: "transcript_header_check_failed" };
+	| { kind: "failed"; reason: "transcript_header_check_failed" | "artifact_namespace_check_failed" };
+
+// A legacy header does not prove its sibling still contains only legacy data.
+// Never open or interpret these names: even a dangling link, malformed marker
+// or interrupted issuance is sufficient reason to withhold the entire sibling.
+function artifactNamespaceRefusal(
+	transcriptPath: string,
+): "artifact_namespace_present" | "artifact_namespace_check_failed" | undefined {
+	const directory = transcriptPath.slice(0, -".jsonl".length);
+	try {
+		const root = fs.lstatSync(directory, { throwIfNoEntry: false });
+		if (!root) return undefined;
+		if (!root.isDirectory() || root.isSymbolicLink()) return "artifact_namespace_check_failed";
+		for (const name of ARTIFACT_NAMESPACE_FENCES) {
+			if (fs.lstatSync(path.join(directory, name), { throwIfNoEntry: false })) return "artifact_namespace_present";
+		}
+	} catch {
+		return "artifact_namespace_check_failed";
+	}
+	return undefined;
+}
 
 /**
  * Why a header is outside the format this build's destructive retirement may
@@ -101,16 +122,21 @@ export function inspectSessionTranscriptFormatBounded(transcriptPath: string): S
 		return { kind: "failed", reason: "transcript_header_check_failed" };
 	const reason = unsupportedSessionFormatReason(header);
 	if (reason) return { kind: "unsupported", reason };
+	const fence = artifactNamespaceRefusal(transcriptPath);
+	if (fence === "artifact_namespace_check_failed") return { kind: "failed", reason: fence };
+	if (fence) return { kind: "unsupported", reason: fence };
 	const expected = snapshot.identity;
 	return {
 		kind: "supported",
-		isCurrent() {
+		recheck() {
 			try {
 				const current = fs.lstatSync(transcriptPath, { bigint: true });
-				return current.isFile() && !current.isSymbolicLink() && sameIdentity(expected, identity(current));
+				if (!current.isFile() || current.isSymbolicLink() || !sameIdentity(expected, identity(current)))
+					return "transcript_changed";
 			} catch {
-				return false;
+				return "transcript_changed";
 			}
+			return artifactNamespaceRefusal(transcriptPath);
 		},
 	};
 }
@@ -284,7 +310,7 @@ async function planSessionRetirement(
 	if (header?.type !== "session" || typeof header.id !== "string" || typeof header.cwd !== "string") {
 		return { kind: "kept", reason: "transcript_header_unusable" };
 	}
-	const formatReason = unsupportedSessionFormatReason(header);
+	const formatReason = unsupportedSessionFormatReason(header) ?? artifactNamespaceRefusal(transcriptPath);
 	// An older collector may already have completed a destructive phase.
 	// Report that exact journal without advancing it or validating new effects.
 	if (formatReason && !continuation) return { kind: "kept", reason: formatReason };
@@ -348,13 +374,7 @@ async function planSessionRetirement(
 			if (formatReason) {
 				// A previous collector could have crashed after deletion but before
 				// recording artifacts_removed. Never replay or infer loss from absence.
-				if (gcContinuationReceipt?.state === "prepared") {
-					return {
-						kind: "effect_unknown",
-						phase: "artifacts",
-						reason: `${formatReason}: prepared_artifact_effect_unknown`,
-					};
-				}
+				if (gcContinuationReceipt?.state === "prepared") return unknownPreparedEffect(formatReason);
 				return continuationRefusal(formatReason);
 			}
 			if (gcContinuationReceipt) {
@@ -420,6 +440,7 @@ async function planSessionRetirement(
 				mtimeNs: snapshot.stat.mtimeNs,
 				sha256: crypto.createHash("sha256").update(snapshot.bytes).digest("hex"),
 			},
+			requireLegacyArtifactLayout: true,
 			plannedArtifactsPath: path.join(directory, `.gjc-delete-gc-${crypto.randomUUID()}-artifacts`),
 			plannedTranscriptPath: path.join(directory, `.gjc-delete-gc-${crypto.randomUUID()}-transcript`),
 		},
@@ -480,6 +501,10 @@ function errorMessage(error: unknown): string {
 	return details ? `${error.message}: ${details}` : error.message;
 }
 
+function unknownPreparedEffect(reason: string): IndeterminateArtifactPhase {
+	return { kind: "effect_unknown", phase: "artifacts", reason: `${reason}: prepared_artifact_effect_unknown` };
+}
+
 type ManagedGcOwnerProgress =
 	| { kind: "owner_retired"; receipt: ManagedGcSessionRetirementReceipt; outcome: TaskArtifactOwnerRetirementOutcome }
 	| { kind: "owner_pending"; receipt: ManagedGcSessionRetirementReceipt; outcome: TaskArtifactOwnerRetirementOutcome };
@@ -507,6 +532,9 @@ async function advanceManagedGcOwnerRetirement(
 			throw new Error("task_artifact_owner_continuation_outcome_mismatch");
 		previousContinuation = verifyTaskArtifactOwnerRetirementContinuation(context, evidence, previous.continuation);
 	}
+	// Both live and orphaned journals yield while checking sibling owners.
+	const refusal = artifactNamespaceRefusal(receipt.transcriptPath);
+	if (refusal) throw new Error(refusal);
 	const outcome = retireTaskArtifactOwner(context, evidence, previousContinuation);
 	if (outcome.kind === "completed") {
 		const retired = await publishManagedGcSessionRetirementReceipt(scope, {
@@ -570,6 +598,13 @@ async function retireGcOwnerTranscript(
 				? cleanupPending("task_artifact_owner_shared_with_sibling_transcript", evidence, ownerOutcome, ownerRetired)
 				: { kind: "kept", reason: "task_artifact_owner_shared_with_sibling_transcript" };
 
+		const refusal = artifactNamespaceRefusal(target.transcriptPath);
+		if (refusal) {
+			if (receipt?.state === "prepared") return unknownPreparedEffect(refusal);
+			return artifactsRemoved
+				? cleanupPending(refusal, evidence, ownerOutcome, ownerRetired)
+				: { kind: "kept", reason: refusal };
+		}
 		if (!receipt) {
 			receipt = await publishManagedGcSessionRetirementReceipt(continuation.managedScope, {
 				...receiptTarget,
@@ -677,6 +712,12 @@ async function retireGcOwnerTranscript(
 			);
 		return cleanupPending("transcript_not_deleted", evidence, ownerOutcome, true, "transcript");
 	} catch (error) {
+		if (
+			receipt?.state === "prepared" &&
+			error instanceof SessionDeleteVerificationError &&
+			error.message === "artifact_namespace_present"
+		)
+			return unknownPreparedEffect(error.message);
 		const reason = `gc_task_artifact_owner_continuation_failed: ${errorMessage(error)}`;
 		return artifactsRemoved ? cleanupPending(reason, evidence, ownerOutcome, ownerRetired) : { kind: "kept", reason };
 	}
