@@ -7,6 +7,7 @@ import type { ToolResultMessage } from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { getAgentDir, getConfigRootDir, resetAgentDirFromEnvironment, setAgentDir, TempDir } from "@gajae-code/utils";
+import type { BunFile } from "bun";
 import { AsyncJobManager } from "../src/async/job-manager";
 import { signHostEvidence } from "../src/config/machine-identity";
 import { ModelRegistry } from "../src/config/model-registry";
@@ -3341,7 +3342,7 @@ describe("human-authoritative Ultragoal stop", () => {
 						await release.promise;
 						return raw;
 					},
-				} as ReturnType<typeof Bun.file>;
+				} as BunFile;
 			}
 			return bunFile;
 		});
