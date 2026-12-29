@@ -333,7 +333,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#recency = new Map<string, number>();
 	#recencySeq = 0;
 	#previewQueued = false;
-	readonly #startOnRoster: boolean;
+	#startOnRoster: boolean;
+	#keepOpenOnMain: boolean;
+	#onMainSelected?: () => void;
 
 	get composing(): boolean {
 		return this.#composing;
@@ -402,6 +404,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			service?: FocusService;
 			intervene?: (id: string, text: string) => Promise<void>;
 			requestRender?: () => void;
+			/** Keep the shell open when Main is selected and route focus to the live main pane. */
+			keepOpenOnMain?: boolean;
+			onMainSelected?: () => void;
 			render?: ObserverRenderOptions;
 		} = {},
 	) {
@@ -448,6 +453,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			void this.#send(text);
 		};
 		this.#startOnRoster = options.startOnRoster === true;
+		this.#keepOpenOnMain = options.keepOpenOnMain === true;
+		this.#onMainSelected = options.onMainSelected;
 		if (this.#startOnRoster) {
 			this.#rosterKey = this.#rows()[0]?.key ?? "main";
 			this.#pollHostedStates();
@@ -600,6 +607,25 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			.getSessions()
 			.find(row => row.kind === "subagent" && `Task:${row.id}` === this.#selectedKey);
 	}
+	/** Current non-preview target key (main, Task:*, or GJC:*). */
+	get selectedKey(): string | undefined {
+		return this.#selectedKey;
+	}
+	/** Return roster focus to the selected row without changing the selected target. */
+	showRoster(key?: string): void {
+		this.#rosterKey = key ?? this.#selectedKey ?? this.#rows()[0]?.key ?? "main";
+		this.#requestRender();
+	}
+	/** Adopt the current roster preview as the committed selected target. */
+	focusSelected(): void {
+		const key = this.#selectedKey ?? this.#rosterKey;
+		if (key) this.#focus(key);
+	}
+	/** Let the persistent shell keep Main selectable instead of closing on Main focus. */
+	setKeepOpenOnMain(enabled: boolean, onMainSelected?: () => void): void {
+		this.#keepOpenOnMain = enabled;
+		this.#onMainSelected = onMainSelected;
+	}
 	/** Main remains running underneath this modal; returning never retargets its editor. */
 	focusSession(id: string): void {
 		this.#focus(id === "main" ? "main" : `Task:${id}`);
@@ -642,12 +668,15 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	}
 	#focus(key: string, options: { preview?: boolean } = {}): void {
 		if (this.#composing || !this.#rows().some(row => row.key === key)) return;
-		if (key === "main" && !options.preview) {
+		if (key === "main" && !options.preview && !this.#keepOpenOnMain) {
 			this.#onDone();
 			return;
 		}
 		if (!options.preview) this.#rosterKey = undefined;
-		if (this.#selectedKey === key) return;
+		if (this.#selectedKey === key) {
+			if (key === "main" && !options.preview) this.#onMainSelected?.();
+			return;
+		}
 		if (this.#selectedKey) {
 			this.#drafts.set(this.#selectedKey, this.#composer.getValue());
 			this.#views.set(this.#selectedKey, this.captureView());
@@ -661,6 +690,11 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#notice = "";
 		this.#cache = undefined;
 		this.#clearRichEntries();
+		if (key === "main" && !options.preview) {
+			this.resetSourceState();
+			this.#onMainSelected?.();
+			return;
+		}
 		this.resetSourceState();
 		this.#refreshCurrentSource();
 		const view = this.#views.get(key);

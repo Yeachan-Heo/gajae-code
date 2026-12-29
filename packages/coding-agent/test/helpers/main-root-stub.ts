@@ -23,6 +23,10 @@ export function createMainRootStub(options: MainRootStubOptions) {
 	return {
 		editor,
 		editorContainer,
+		get transientActive(): boolean {
+			return false;
+		},
+		setTransientListener(_listener: ((active: boolean) => void) | undefined): void {},
 		focus(component: unknown): void {
 			ui.setFocus(component);
 		},

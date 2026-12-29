@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import type { AssistantMessage } from "@gajae-code/ai/core";
+import type { TuiShellHost } from "@gajae-code/tui";
 import { getKeybindings, setKeybindings } from "@gajae-code/tui";
 import type { AsyncJobManager } from "../src/async/job-manager";
 import { KeybindingsManager } from "../src/config/keybindings";
@@ -136,12 +137,13 @@ describe("focused sub-session", () => {
 		expect(view).not.toContain("Finished");
 	});
 	test("selector returns focus and subsequent input to the main editor", async () => {
-		for (const returnViaRoster of [false, true]) {
+		for (const focusMainBeforeClose of [false, true]) {
 			const { registry } = setup();
 			const received: string[] = [];
 			const editor = { handleInput: (data: string) => received.push(data) };
 			let focused: { handleInput: (data: string) => void } = editor;
 			let hidden = false;
+			let shellHost: TuiShellHost | undefined;
 			const ctx = {
 				editor,
 				settings: { getAgentDir: () => "/tmp" },
@@ -149,11 +151,16 @@ describe("focused sub-session", () => {
 				sessionManager: { getEntries: () => [] },
 				keybindings: { getKeys: () => ["ctrl+s"] },
 				ui: {
-					showOverlay: () => ({
-						hide: () => {
-							hidden = true;
-						},
-					}),
+					get shellActive() {
+						return shellHost !== undefined;
+					},
+					enterShell(host: TuiShellHost) {
+						shellHost = host;
+					},
+					exitShell() {
+						shellHost = undefined;
+						hidden = true;
+					},
 					setFocus: (component: { handleInput: (data: string) => void }) => {
 						focused = component;
 					},
@@ -174,15 +181,26 @@ describe("focused sub-session", () => {
 				getRestoreComposer: () => context.restoreComposer,
 			});
 			await new SelectorController(ctx).showSessionObserver(registry);
-			expect(focused).not.toBe(editor);
-			if (returnViaRoster) {
-				focused.handleInput("s");
-				focused.handleInput("\r");
-			} else focused.handleInput("\x1b");
+			expect(focused).toBe(editor);
+			expect(shellHost).toBeDefined();
+			if (focusMainBeforeClose) {
+				expect(shellHost!.handleInput("\x1b")).toBe(true);
+				expect(hidden).toBe(false);
+				// Main keys are routed back to the live focused component.
+				expect(shellHost!.handleInput("x")).toBe(false);
+				focused.handleInput("x");
+				expect(received).toEqual(["x"]);
+				// Observe shortcut returns to sidebar, then closes the shell.
+				expect(shellHost!.handleInput("\u0013")).toBe(true);
+				expect(hidden).toBe(false);
+				expect(shellHost!.handleInput("\u0013")).toBe(true);
+			} else {
+				expect(shellHost!.handleInput("\u0013")).toBe(true);
+			}
 			expect(hidden).toBe(true);
 			expect(focused).toBe(editor);
 			focused.handleInput("main draft");
-			expect(received).toEqual(["main draft"]);
+			expect(received).toEqual(focusMainBeforeClose ? ["x", "main draft"] : ["main draft"]);
 		}
 	});
 	test("interleaved child deltas remain separate and end clears the in-flight slot", () => {

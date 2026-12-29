@@ -1,4 +1,14 @@
-import { Container, type KeyId, type MouseEvent, matchesKey, truncateToWidth, visibleWidth } from "@gajae-code/tui";
+import {
+	Container,
+	type KeyId,
+	type MouseEvent,
+	matchesKey,
+	type PaneRect,
+	type TuiShellHit,
+	type TuiShellView,
+	truncateToWidth,
+	visibleWidth,
+} from "@gajae-code/tui";
 import type { IrcObservationLedger } from "../irc-observation-ledger";
 import { theme } from "../theme/theme";
 import { DynamicBorder } from "./dynamic-border";
@@ -9,6 +19,7 @@ import type { SessionObserverOverlayComponent } from "./session-observer-overlay
 
 const tabs = ["Sessions", "Jobs", "IRC"] as const;
 export type HubTab = (typeof tabs)[number];
+export type HubFocus = "sidebar" | "main" | "child" | "content";
 export const HUB_SPLIT_MIN_WIDTH = 100;
 
 function padToWidth(line: string, width: number): string {
@@ -30,6 +41,15 @@ function clean(text: string): string {
 	return text.replace(/[\r\n\t]/g, " ");
 }
 
+interface ShellLayoutMetrics {
+	narrow: boolean;
+	bodyTop: number;
+	bodyHeight: number;
+	sidebarWidth: number;
+	rightX: number;
+	rightWidth: number;
+}
+
 /** One focus owner. Inactive tabs retain their components, never their keyboard routes. */
 export class SessionHub extends Container {
 	#tab: HubTab = "Sessions";
@@ -39,9 +59,11 @@ export class SessionHub extends Container {
 	#ircHeight = 1;
 	#help = false;
 	#missing = false;
+	#mainAttention = false;
 	#unsubscribeJobs?: () => void;
 	#bodyTop = 0;
 	#renderWidth = 0;
+	#shellLayout?: ShellLayoutMetrics;
 	readonly #parentLabel: string;
 	readonly #formatKey: (key: KeyId) => string;
 	constructor(
@@ -57,7 +79,9 @@ export class SessionHub extends Container {
 		super();
 		this.#parentLabel = options.parentLabel ?? "Main";
 		this.#formatKey = options.formatKey ?? (key => key);
+		sessions.setKeepOpenOnMain(true, () => this.callbacks.requestRender());
 		this.#activate(initial);
+		if (initial === "Sessions") sessions.showRoster();
 		if (id) this.#missing = !(initial === "Sessions" ? sessions.focusChild(id) : this.#jobs?.focusJob(id));
 		this.#unsubscribeJobs = observer?.onChange?.(() => {
 			this.#jobs?.refresh();
@@ -82,6 +106,49 @@ export class SessionHub extends Container {
 				});
 		}
 	}
+	/** Which region currently owns keyboard input. */
+	#effectiveFocus(): HubFocus {
+		if (this.#tab !== "Sessions") return "content";
+		if (this.sessions.onRoster) return "sidebar";
+		return this.sessions.selectedKey === "main" ? "main" : "child";
+	}
+	get focus(): HubFocus {
+		return this.#effectiveFocus();
+	}
+	get currentTab(): HubTab {
+		return this.#tab;
+	}
+	get mainLive(): boolean {
+		return this.#tab === "Sessions" && this.sessions.rosterSelectionKey === "main";
+	}
+	setMainAttention(active: boolean): void {
+		if (this.#mainAttention === active) return;
+		this.#mainAttention = active;
+		this.callbacks.requestRender();
+	}
+	switchTab(tab: HubTab): void {
+		this.#activate(tab);
+		if (tab === "Sessions") this.sessions.showRoster();
+		this.callbacks.requestRender();
+	}
+	/** Open a specific tab and optional target while the shell is already active. */
+	open(tab: HubTab, id?: string): void {
+		this.#missing = false;
+		this.#activate(tab);
+		if (tab === "Sessions") this.sessions.showRoster();
+		if (id) this.#missing = !(tab === "Sessions" ? this.sessions.focusChild(id) : this.#jobs?.focusJob(id));
+		this.callbacks.requestRender();
+	}
+	enterSidebar(): void {
+		if (this.#tab !== "Sessions") this.#activate("Sessions");
+		this.sessions.showRoster();
+		this.callbacks.requestRender();
+	}
+	focusMain(): void {
+		if (this.#tab !== "Sessions") this.#activate("Sessions");
+		this.sessions.focusSession("main");
+		this.callbacks.requestRender();
+	}
 	override invalidate() {
 		this.sessions.invalidate();
 		this.#jobs?.invalidate();
@@ -96,6 +163,57 @@ export class SessionHub extends Container {
 		const localY = (event.localY ?? event.y) - this.#bodyTop;
 		if (localY < 1) return;
 		this.sessions.handleMouse({ ...event, localY });
+	}
+	/** Shell host mouse routing by pane rectangle. */
+	handleShellMouse(event: MouseEvent, hit: TuiShellHit): boolean {
+		const layout = this.#shellLayout;
+		if (!layout) return false;
+		if (hit.region === "main") {
+			if (event.kind === "click" && this.focus !== "main") {
+				if (this.#tab !== "Sessions") this.#activate("Sessions");
+				this.sessions.focusSession("main");
+				this.callbacks.requestRender();
+			}
+			// Main wheel/drag/click stays with the pane-aware TUI pipeline.
+			return false;
+		}
+		if (this.#tab === "Sessions" && layout.rightWidth > 0) {
+			const inRight =
+				event.x >= layout.rightX + 1 &&
+				event.x <= layout.rightX + layout.rightWidth &&
+				event.y >= layout.bodyTop + 1 &&
+				event.y <= layout.bodyTop + layout.bodyHeight;
+			if (inRight) {
+				if (event.kind === "wheel") {
+					if (this.sessions.selectedKey && this.sessions.selectedKey !== "main") {
+						this.sessions.handleMouse(event);
+						this.callbacks.requestRender();
+					}
+					return true;
+				}
+				if (event.kind === "click") {
+					if (this.sessions.onRoster) this.sessions.focusSelected();
+					const key = this.sessions.selectedKey;
+					if (key === "main") {
+						this.sessions.focusSession("main");
+					}
+					this.sessions.handleMouse({
+						...event,
+						localX: event.x - layout.rightX,
+						localY: event.y - layout.bodyTop,
+					});
+					this.callbacks.requestRender();
+					return true;
+				}
+			}
+		}
+		if (event.kind === "wheel" && this.#tab === "Jobs" && this.#jobs) {
+			const count = Math.max(1, Math.abs(event.direction ?? 0) * 3);
+			for (let i = 0; i < count; i++) this.#jobs.handleInput((event.direction ?? 0) < 0 ? "k" : "j");
+			this.callbacks.requestRender();
+			return true;
+		}
+		return true;
 	}
 	#hubKeyLabel(): string {
 		if (!this.observeKeys.length) return "Esc";
@@ -136,50 +254,95 @@ export class SessionHub extends Container {
 				: `Running ${running} · Failed ${failed} · Monitors ${snapshot.activeMonitorCount} · Cron ${snapshot.activeCronCount}`;
 		return { count: items.length, attention, summary, running, failed };
 	}
-	handleInput(data: string) {
+	/** Returns true when the shell consumed the key; false routes it to Main's focused component. */
+	handleInput(data: string): boolean {
 		this.#missing = false;
-		const key = this.observeKeys.some(binding => matchesKey(data, binding)) ? "\x1b" : data;
+		const observeKey = this.observeKeys.some(binding => matchesKey(data, binding));
 		if (this.#tab === "Sessions" && this.sessions.composing) {
-			this.sessions.handleInput(key);
-			return;
+			this.sessions.handleInput(observeKey ? "\x1b" : data);
+			return true;
 		}
 		if (this.#tab === "Jobs" && this.#jobs?.confirming) {
-			this.#jobs.handleInput(key);
-			return;
+			this.#jobs.handleInput(observeKey ? "\x1b" : data);
+			return true;
 		}
-		if (key === "?") {
+		const focus = this.#effectiveFocus();
+		if (focus === "main") {
+			if (observeKey) {
+				this.sessions.showRoster();
+				return true;
+			}
+			return false;
+		}
+		if (data === "?") {
 			this.#help = !this.#help;
-			return;
+			return true;
 		}
 		this.#help = false;
+		if (observeKey) {
+			this.callbacks.close();
+			return true;
+		}
 		const direction =
-			matchesKey(key, "tab") || matchesKey(key, "right")
+			matchesKey(data, "tab") || matchesKey(data, "right")
 				? 1
-				: matchesKey(key, "shift+tab") || matchesKey(key, "left")
+				: matchesKey(data, "shift+tab") || matchesKey(data, "left")
 					? -1
 					: 0;
 		if (direction) {
-			this.#activate(tabs[(tabs.indexOf(this.#tab) + direction + tabs.length) % tabs.length]);
-			return;
+			const next = tabs[(tabs.indexOf(this.#tab) + direction + tabs.length) % tabs.length]!;
+			this.#activate(next);
+			return true;
 		}
-		if (this.#tab === "Sessions") this.sessions.handleInput(key);
-		else if (this.#tab === "Jobs") {
-			if (!this.#jobs) {
-				if (matchesKey(key, "escape")) this.callbacks.close();
-			} else if (matchesKey(key, "escape")) {
-				if (this.#jobs.inDetail || this.#jobs.confirming) this.#jobs.back();
-				else this.#jobs.handleInput(key);
-			} else this.#jobs.handleInput(key);
-		} else if (matchesKey(key, "escape")) this.callbacks.close();
-		else {
-			const current = this.#ircTop ?? this.#ircEnd;
-			if (key === "g") this.#ircTop = 0;
-			else if (key === "G") this.#ircTop = undefined;
-			else if (key === "k" || matchesKey(key, "up")) this.#ircTop = Math.max(0, current - 1);
-			else if (key === "j" || matchesKey(key, "down")) this.#ircTop = Math.min(this.#ircEnd, current + 1);
-			else if (matchesKey(key, "pageUp")) this.#ircTop = Math.max(0, current - this.#ircHeight);
-			else if (matchesKey(key, "pageDown")) this.#ircTop = Math.min(this.#ircEnd, current + this.#ircHeight);
+		if (this.#tab === "Sessions") {
+			if (focus === "sidebar") {
+				if (matchesKey(data, "escape")) {
+					this.sessions.focusSession("main");
+					return true;
+				}
+				this.sessions.handleInput(data);
+				return true;
+			}
+			if (matchesKey(data, "escape")) {
+				this.sessions.showRoster();
+				return true;
+			}
+			this.sessions.handleInput(data);
+			if (this.sessions.onRoster) {
+				// Viewer-local roster escape keeps focus on the roster.
+				return true;
+			}
+			return true;
 		}
+		if (this.#tab === "Jobs") {
+			if (matchesKey(data, "escape")) {
+				if (this.#jobs?.confirming) {
+					this.#jobs.handleInput("\x1b");
+				} else if (this.#jobs?.inDetail) {
+					this.#jobs.back();
+				} else {
+					this.#activate("Sessions");
+					this.sessions.focusSession("main");
+				}
+				return true;
+			}
+			if (!this.#jobs) return true;
+			this.#jobs.handleInput(data);
+			return true;
+		}
+		if (matchesKey(data, "escape")) {
+			this.#activate("Sessions");
+			this.sessions.focusSession("main");
+			return true;
+		}
+		const current = this.#ircTop ?? this.#ircEnd;
+		if (data === "g") this.#ircTop = 0;
+		else if (data === "G") this.#ircTop = undefined;
+		else if (data === "k" || matchesKey(data, "up")) this.#ircTop = Math.max(0, current - 1);
+		else if (data === "j" || matchesKey(data, "down")) this.#ircTop = Math.min(this.#ircEnd, current + 1);
+		else if (matchesKey(data, "pageUp")) this.#ircTop = Math.max(0, current - this.#ircHeight);
+		else if (matchesKey(data, "pageDown")) this.#ircTop = Math.min(this.#ircEnd, current + this.#ircHeight);
+		return true;
 	}
 	#renderIrc(width: number, height: number): string[] {
 		const { lines } = getIrcHistorySemanticProjection(this.ledger, width);
@@ -195,28 +358,6 @@ export class SessionHub extends Container {
 			return truncateToWidth(text, width);
 		});
 		return visible;
-	}
-	#renderSessions(width: number, height: number): string[] {
-		if (width >= HUB_SPLIT_MIN_WIDTH) {
-			const rosterWidth = Math.min(34, Math.max(26, Math.floor(width * 0.27)));
-			const detailWidth = Math.max(10, width - rosterWidth - 3);
-			const focused = this.sessions.onRoster;
-			const roster = this.sessions.renderHubRoster(rosterWidth, height, { focused });
-			const detail = this.sessions.renderHubDetail(detailWidth, height, {
-				previewKey: focused ? this.sessions.rosterSelectionKey : undefined,
-				parentLabel: this.#parentLabel,
-			});
-			const separator = theme.fg("border", ` ${theme.boxSharp.vertical} `);
-			const lines: string[] = [];
-			for (let index = 0; index < height; index++) {
-				const left = padToWidth(roster[index] ?? "", rosterWidth);
-				const right = truncateToWidth(detail[index] ?? "", detailWidth);
-				lines.push(truncateToWidth(`${left}${separator}${right}`, width));
-			}
-			return lines;
-		}
-		if (this.sessions.onRoster) return this.sessions.renderHubRoster(width, height, { focused: true });
-		return this.sessions.renderHubDetail(width, height, { parentLabel: this.#parentLabel });
 	}
 	#renderJobs(width: number, height: number): string[] {
 		if (!this.observer)
@@ -254,6 +395,8 @@ export class SessionHub extends Container {
 		const sessions = this.sessions.hubSummary();
 		const jobs = this.#jobsData();
 		const title = `Agent Hub · Main${this.#parentLabel && this.#parentLabel !== "Main" ? ` ${clean(this.#parentLabel)}` : ""}`;
+		const hiddenMainAttention = this.#mainAttention && !this.mainLive;
+		const attention = hiddenMainAttention ? ` ${theme.fg("warning", "! Main needs input")}` : "";
 		const rightHint = this.sessions.composing || this.#jobs?.confirming ? "" : "Tab:tabs  ?:help";
 		const tabEntries: { name: HubTab; label: string }[] = [
 			{
@@ -276,21 +419,98 @@ export class SessionHub extends Container {
 					? jobs.summary
 					: `${this.ledger.unreadCount} unread · ${this.ledger.getHistoryRecords().length} retained`;
 		return [
-			fitLeftRight(` ${theme.bold(clean(title))}`, rightHint ? `${rightHint} ` : "", width),
+			fitLeftRight(` ${theme.bold(clean(title))}${attention}`, rightHint ? `${rightHint} ` : "", width),
 			` ${truncateToWidth(tabsLine, Math.max(1, width - 1))}`,
 			` ${truncateToWidth(theme.fg("muted", clean(summary)), Math.max(1, width - 1))}`,
 		];
 	}
-	override render(width: number) {
-		const height = Math.max(1, process.stdout.rows || 40);
+	#mainPlaceholder(width: number, height: number): string[] {
+		const lines = Array.from({ length: height }, () => "");
+		if (height > 0) {
+			lines[0] = truncateToWidth(
+				theme.fg("dim", "Live Main pane · Main session is running underneath; Esc restores the editor."),
+				width,
+			);
+		}
+		return lines;
+	}
+	#renderLayout(width: number, height: number, standalone: boolean): { lines: string[]; mainPane: PaneRect | null } {
 		const bordered = height >= 10;
-		const headerRows = bordered ? 0 : height >= 4 ? 1 : 0;
+		const headerCount = bordered ? 3 : height >= 4 ? 1 : 0;
 		const hintVisible = bordered || height >= 6;
-		const bodyHeight = bordered ? Math.max(1, height - 7) : Math.max(1, height - headerRows - (hintVisible ? 1 : 0));
-		let body: string[];
-		if (this.#tab === "Sessions") body = this.#renderSessions(width, bodyHeight);
-		else if (this.#tab === "Jobs") body = this.#renderJobs(width, bodyHeight);
-		else body = this.#renderIrc(width, bodyHeight).map(line => truncateToWidth(line, width));
+		const bodyHeight = bordered ? Math.max(1, height - 7) : Math.max(1, height - headerCount - (hintVisible ? 1 : 0));
+		const bodyTop = (bordered ? 2 : 0) + headerCount;
+		const narrow = width < HUB_SPLIT_MIN_WIDTH;
+		const focus = this.#effectiveFocus();
+		let mainPane: PaneRect | null = null;
+		let body: string[] = [];
+		let sidebarWidth = 0;
+		let rightX = 0;
+		let rightWidth = width;
+		if (this.#tab === "Sessions") {
+			if (narrow) {
+				if (focus === "sidebar") {
+					body = this.sessions.renderHubRoster(width, bodyHeight, { focused: true });
+				} else {
+					const key = this.sessions.rosterSelectionKey;
+					if (key === "main" || key === undefined) {
+						mainPane = { x: 0, y: bodyTop, width, height: bodyHeight };
+						body = standalone ? this.#mainPlaceholder(width, bodyHeight) : Array(bodyHeight).fill("");
+					} else {
+						body = this.sessions.renderHubDetail(width, bodyHeight, { parentLabel: this.#parentLabel });
+					}
+				}
+			} else {
+				sidebarWidth = Math.min(34, Math.max(26, Math.floor(width * 0.27)));
+				rightX = sidebarWidth + 3;
+				rightWidth = Math.max(1, width - rightX);
+				const roster = this.sessions.renderHubRoster(sidebarWidth, bodyHeight, { focused: focus === "sidebar" });
+				let right: string[];
+				if (focus === "sidebar") {
+					const key = this.sessions.rosterSelectionKey;
+					if (key === "main" || key === undefined) {
+						mainPane = { x: rightX, y: bodyTop, width: rightWidth, height: bodyHeight };
+						right = standalone ? this.#mainPlaceholder(rightWidth, bodyHeight) : Array(bodyHeight).fill("");
+					} else {
+						right = this.sessions.renderHubDetail(rightWidth, bodyHeight, {
+							previewKey: key,
+							parentLabel: this.#parentLabel,
+						});
+					}
+				} else {
+					const key = this.sessions.selectedKey ?? this.sessions.rosterSelectionKey;
+					if (key === "main" || key === undefined) {
+						mainPane = { x: rightX, y: bodyTop, width: rightWidth, height: bodyHeight };
+						right = standalone ? this.#mainPlaceholder(rightWidth, bodyHeight) : Array(bodyHeight).fill("");
+					} else {
+						right = this.sessions.renderHubDetail(rightWidth, bodyHeight, { parentLabel: this.#parentLabel });
+					}
+				}
+				const separator = theme.fg("border", ` ${theme.boxSharp.vertical} `);
+				body = Array.from({ length: bodyHeight }, (_, index) => {
+					const left = padToWidth(roster[index] ?? "", sidebarWidth);
+					const rightLine = truncateToWidth(right[index] ?? "", rightWidth);
+					return truncateToWidth(`${left}${separator}${rightLine}`, width);
+				});
+			}
+		} else if (narrow) {
+			body = this.#tab === "Jobs" ? this.#renderJobs(width, bodyHeight) : this.#renderIrc(width, bodyHeight);
+		} else {
+			sidebarWidth = Math.min(34, Math.max(26, Math.floor(width * 0.27)));
+			rightX = sidebarWidth + 3;
+			rightWidth = Math.max(1, width - rightX);
+			const roster = this.sessions.renderHubRoster(sidebarWidth, bodyHeight, { focused: false });
+			const right =
+				this.#tab === "Jobs"
+					? this.#renderJobs(rightWidth, bodyHeight)
+					: this.#renderIrc(rightWidth, bodyHeight).map(line => truncateToWidth(line, rightWidth));
+			const separator = theme.fg("border", ` ${theme.boxSharp.vertical} `);
+			body = Array.from({ length: bodyHeight }, (_, index) => {
+				const left = padToWidth(roster[index] ?? "", sidebarWidth);
+				const rightLine = truncateToWidth(right[index] ?? "", rightWidth);
+				return truncateToWidth(`${left}${separator}${rightLine}`, width);
+			});
+		}
 		if (this.#missing) {
 			body = [
 				truncateToWidth(theme.fg("warning", "Target unavailable or ambiguous; select a row."), width),
@@ -304,8 +524,7 @@ export class SessionHub extends Container {
 			header = this.#headerLines(width);
 			hint = truncateToWidth(theme.fg("dim", ` ${this.#hint()}`), width);
 		} else {
-			const tabsLine = this.#headerLines(width)[1] ?? "";
-			header = height >= 4 ? [tabsLine] : [];
+			header = height >= 4 ? [this.#headerLines(width)[1] ?? ""] : [];
 			hint = height >= 6 ? truncateToWidth(theme.fg("dim", ` ${this.#hint()}`), width) : undefined;
 		}
 		const lines = [
@@ -317,7 +536,24 @@ export class SessionHub extends Container {
 			...(bordered ? new DynamicBorder().render(width) : []),
 		];
 		this.#renderWidth = width;
-		this.#bodyTop = (bordered ? 2 : 0) + header.length;
-		return lines.slice(0, height).map(line => truncateToWidth(line, width));
+		this.#bodyTop = bodyTop;
+		this.#shellLayout = {
+			narrow,
+			bodyTop,
+			bodyHeight,
+			sidebarWidth,
+			rightX,
+			rightWidth,
+		};
+		return { lines: lines.slice(0, height).map(line => truncateToWidth(line, width)), mainPane };
+	}
+	/** Present the shell on the alternate screen. Main pane is filled by the live TUI host. */
+	shellView(width: number, height: number): TuiShellView {
+		const { lines, mainPane } = this.#renderLayout(width, height, false);
+		return { lines, mainPane };
+	}
+	override render(width: number): string[] {
+		const height = Math.max(1, process.stdout.rows || 40);
+		return this.#renderLayout(width, height, true).lines;
 	}
 }

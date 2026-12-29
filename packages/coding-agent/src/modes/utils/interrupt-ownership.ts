@@ -15,6 +15,7 @@ export function focusedUiOwnsInterrupt(
 	data: string,
 ): boolean {
 	const focused = ctx.ui.getFocusedComponent?.();
+	if (ctx.ui.shellPaneOwnsInput) return true;
 	if (!focused?.handleInput) return false;
 	if (focused === ctx.editor) return autocompleteOwnsCancellation(ctx.editor, data);
 	// Non-inline hook prompts deliberately retain workflow-level interruption.

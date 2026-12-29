@@ -1,5 +1,5 @@
 import { beforeAll, expect, test } from "bun:test";
-import { type MouseEvent, type TUI, visibleWidth } from "@gajae-code/tui";
+import { type MouseEvent, type TUI, type TuiShellHost, visibleWidth } from "@gajae-code/tui";
 import { Settings } from "../src/config/settings";
 import { BUILTIN_SLASH_COMMANDS } from "../src/extensibility/slash-commands";
 import { SessionHub } from "../src/modes/components/session-hub";
@@ -94,6 +94,25 @@ test("hub forwards transcript clicks to the session viewer below its header", ()
 	expect(calls).toHaveLength(1);
 	expect(calls[0]?.localY).toBe(1);
 });
+test("main attention badges only while Main is hidden and keys stay with the active pane", () => {
+	const { bus, keys, view, hub } = fixture();
+	bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "review", agent: "executor", status: "started", index: 0 });
+	keys("j", "\r");
+	expect(hub.focus).toBe("child");
+	hub.setMainAttention(true);
+	expect(view(120)).toContain("! Main needs input");
+	// Hidden Main does not receive keys while the child owns input.
+	expect(hub.handleInput("x")).toBe(true);
+	// Return to the roster, then expose Main: the real prompt owns input and the
+	// live badge clears.
+	keys(esc);
+	expect(hub.focus).toBe("sidebar");
+	keys(esc);
+	expect(hub.focus).toBe("main");
+	expect(hub.mainLive).toBe(true);
+	expect(view(120)).not.toContain("! Main needs input");
+	expect(hub.handleInput("x")).toBe(false);
+});
 test("job links resolve exact details and unavailable targets do not open another row", () => {
 	expect(fixture("Jobs", "watch").view()).toContain("compiling");
 	expect(fixture("Jobs", "lost").view()).toContain("delivery failed");
@@ -179,6 +198,7 @@ test("mounted hub returns input to the same editor after browsing other tabs", a
 		},
 	};
 	let focus = editor;
+	let shellHost: TuiShellHost | undefined;
 	let hidden = 0;
 	const controller = new SelectorController(
 		(() => {
@@ -191,11 +211,16 @@ test("mounted hub returns input to the same editor after browsing other tabs", a
 				settings: { getAgentDir: () => "/tmp" },
 				keybindings: { getKeys: () => ["ctrl+x"] },
 				ui: {
-					showOverlay: () => ({
-						hide() {
-							hidden++;
-						},
-					}),
+					get shellActive() {
+						return shellHost !== undefined;
+					},
+					enterShell(host: TuiShellHost) {
+						shellHost = host;
+					},
+					exitShell() {
+						shellHost = undefined;
+						hidden++;
+					},
 					setFocus(component: typeof editor) {
 						focus = component;
 					},
@@ -220,7 +245,11 @@ test("mounted hub returns input to the same editor after browsing other tabs", a
 	);
 	for (let i = 0; i < 2; i++) {
 		await controller.showSessionObserver(registry);
-		for (const key of ["\t", "\t", "g", back]) focus.handleInput(key);
+		expect(shellHost).toBeDefined();
+		for (const key of ["\t", "\t", "g", back]) {
+			const handled = shellHost!.handleInput(key);
+			if (!handled) focus.handleInput(key);
+		}
 		expect(focus).toBe(editor);
 		focus.handleInput("!");
 	}
@@ -240,7 +269,7 @@ test("roster survives empty startup; tab switches retain target, input owns arro
 	expect(view()).not.toContain("draft");
 	keys(esc, "[", "i");
 	expect(view()).toContain("draft");
-	keys(back, back);
+	keys(esc, esc);
 	expect(view()).toContain("> Subagent #0 [Task] [Running]");
 	expect(actions).toEqual(["ack"]);
 	keys(back);
@@ -263,6 +292,9 @@ test("Jobs retains failure evidence, confirmation is local and cancellation requ
 	keys("j", "\r");
 	expect(view()).toContain("delivery failed");
 	keys(esc, esc);
+	expect(actions).toEqual(["ack", "watch"]);
+	expect(view()).toContain("Live Main pane");
+	keys(back, back);
 	expect(actions.at(-1)).toBe("editor");
 });
 test("IRC counts only unseen retained observations and scrolls back without losing history", () => {

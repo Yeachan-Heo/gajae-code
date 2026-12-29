@@ -301,6 +301,10 @@ export class TranscriptViewerOverlay extends Container {
 	}
 
 	handleMouse(event: MouseEvent): void {
+		if (event.kind === "wheel") {
+			this.scrollByLines((event.direction ?? 0) * 3);
+			return;
+		}
 		if (event.kind !== "click" || this.#fullscreen) return;
 		// Render has a border, header, and border before the first viewport row.
 		const contentLine = this.#scrollOffset + (event.localY ?? event.y) - this.#contentOrigin;
@@ -313,6 +317,21 @@ export class TranscriptViewerOverlay extends Container {
 		this.#move(0);
 		this.#requestRender();
 	}
+	/** Scroll the embedded/viewer transcript by raw rows (wheel or pane-aware host). */
+	scrollByLines(delta: number): boolean {
+		if (!Number.isFinite(delta)) return false;
+		const step = Math.trunc(delta);
+		if (step === 0) return false;
+		const maxScroll = Math.max(0, this.#lines.length - this.#viewportHeight);
+		const next = Math.max(0, Math.min(maxScroll, this.#scrollOffset + step));
+		if (next === this.#scrollOffset) return false;
+		this.#followTailActive = false;
+		this.#followTailPending = false;
+		this.#scrollOffset = next;
+		this.#requestRender();
+		return true;
+	}
+
 	handleInput(keyData: string): void {
 		if (matchesKey(keyData, "escape")) {
 			if (this.#fullscreen) {

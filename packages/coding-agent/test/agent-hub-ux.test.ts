@@ -756,8 +756,8 @@ test("roster cursor movement previews immediately without stale fast-move render
 			};
 		}
 		const initial = f.view(120, 36);
-		expect(initial).toContain("Main session is running underneath; Esc restores the editor.");
-		expect(initial).toContain("╭");
+		expect(initial).toContain("Live Main pane · Main session is running underneath; Esc restores the editor.");
+		expect(initial).toContain("│");
 		f.keys("j");
 		await flush();
 		const betaPreview = f.view(120, 36);

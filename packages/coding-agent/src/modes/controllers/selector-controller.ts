@@ -15,9 +15,9 @@ import {
 import { checkOpenCodexStatus } from "@gajae-code/ai/providers/openai-opencodex-responses";
 import { getOAuthProviders } from "@gajae-code/ai/utils/oauth";
 import type { OAuthProvider } from "@gajae-code/ai/utils/oauth/types";
-import type { Component, OverlayHandle, SlashCommand } from "@gajae-code/tui";
+import type { Component, OverlayHandle, SlashCommand, TuiShellHost } from "@gajae-code/tui";
 import { Input, Loader, resolvePetMode, Spacer, Text } from "@gajae-code/tui";
-import { getAgentDbPath, getProjectDir, logger, resolveEquivalentPath, VERSION } from "@gajae-code/utils";
+import { getAgentDbPath, getProjectDir, logger, postmortem, resolveEquivalentPath, VERSION } from "@gajae-code/utils";
 import type { AutoroutingSetup } from "../../config/autorouting-contract";
 import type { AppKeybinding } from "../../config/keybindings";
 import {
@@ -300,6 +300,10 @@ export class SelectorController {
 	#statusLinePreviewActive = false;
 	#transcriptViewerOpen = false;
 	#transcriptViewer?: TranscriptViewerOverlay;
+	#activeHubShell?: {
+		close(options?: { sync?: boolean }): void;
+		open(tab?: HubTab, id?: string): void;
+	};
 
 	#credentialAutoImportStateStore?: CredentialAutoImportStateStore;
 
@@ -3734,6 +3738,10 @@ export class SelectorController {
 		initial?: HubTab,
 		id?: string,
 	): Promise<void> {
+		if (this.#activeHubShell) {
+			this.#activeHubShell.open(initial, id);
+			return;
+		}
 		const parent = this.ctx.session;
 		const service = sessionSubsessions(parent);
 		if (service) await service.loadRetainedChildren().catch(() => undefined);
@@ -3754,15 +3762,31 @@ export class SelectorController {
 				return fallback;
 			}
 		};
-		let cleanup: (() => void) | undefined;
-		let overlayHandle: OverlayHandle | undefined;
+		let offTask: (() => void) | undefined;
+		let offHosted: (() => void) | undefined;
+		let postmortemUnsub: (() => void) | undefined;
+		let closed = false;
+		let hub: SessionHub | undefined;
 
-		const done = () => {
-			cleanup?.();
-			overlayHandle?.hide();
-			this.ctx.mainRoot.focusComposer();
-			this.ctx.ui.requestRender();
+		const close = (options?: { sync?: boolean }) => {
+			if (closed) return;
+			closed = true;
+			if (this.#activeHubShell?.close === close) this.#activeHubShell = undefined;
+			postmortemUnsub?.();
+			postmortemUnsub = undefined;
+			this.ctx.mainRoot.setTransientListener(undefined);
+			try {
+				if (this.ctx.ui.shellActive) this.ctx.ui.exitShell(options);
+			} finally {
+				hub?.dispose();
+				hub = undefined;
+				offTask?.();
+				offHosted?.();
+				offTask = undefined;
+				offHosted = undefined;
+			}
 		};
+		const done = () => close();
 
 		const selector = new SessionObserverOverlayComponent(registry, done, [], {
 			startOnRoster: true,
@@ -3796,15 +3820,10 @@ export class SelectorController {
 			selector.refreshFromRegistry();
 			this.ctx.ui.requestRender();
 		};
-		const offTask = registry.onChange(refresh);
-		const offHosted = service?.onRosterChange(refresh);
-		cleanup = () => {
-			hub.dispose();
-			offTask();
-			offHosted?.();
-		};
+		offTask = registry.onChange(refresh);
+		offHosted = service?.onRosterChange(refresh);
 
-		const hub = new SessionHub(
+		hub = new SessionHub(
 			selector,
 			this.ctx.ircLedger,
 			jobs,
@@ -3820,14 +3839,43 @@ export class SelectorController {
 				formatKey: key => this.ctx.keybindings.formatKeyHint(key),
 			},
 		);
-		overlayHandle = this.ctx.ui.showOverlay(hub, {
-			anchor: "bottom-center",
-			width: "100%",
-			maxHeight: "100%",
-			margin: 0,
+		const activeHub = hub;
+		this.ctx.mainRoot.setTransientListener(active => {
+			activeHub.setMainAttention(active);
 		});
-		this.ctx.mainRoot.focus(hub);
+		const host: TuiShellHost = {
+			view: (width, height) => activeHub.shellView(width, height),
+			handleInput: data => activeHub.handleInput(data),
+			handleMouse: (event, hit) => activeHub.handleShellMouse(event, hit),
+			ownsInput: () => activeHub.focus !== "main",
+		};
+		this.#activeHubShell = {
+			close,
+			open: (tab, targetId) => {
+				if (tab) {
+					activeHub.open(tab, targetId);
+				} else if (targetId) {
+					activeHub.open("Sessions", targetId);
+				} else if (activeHub.focus === "main") {
+					activeHub.enterSidebar();
+				} else {
+					close();
+				}
+			},
+		};
+		postmortemUnsub = postmortem.register("agent-hub-shell", () => close({ sync: true }));
+		try {
+			this.ctx.ui.enterShell(host);
+		} catch (error) {
+			close();
+			throw error;
+		}
 		this.ctx.ui.requestRender();
+	}
+
+	/** Restore the shell, drain pending main rows, and dispose hub state before shutdown. */
+	closeActiveSessionShell(options?: { sync?: boolean }): void {
+		this.#activeHubShell?.close(options);
 	}
 
 	showTranscriptViewer(registry: TranscriptItemRegistry): void {
