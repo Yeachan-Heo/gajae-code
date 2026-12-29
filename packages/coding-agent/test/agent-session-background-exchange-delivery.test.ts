@@ -435,7 +435,7 @@ describe("background IRC exchange delivery", () => {
 				operations.push(clear);
 				await flushEntered.promise;
 				reply.release();
-				expect(await exchange).toEqual({ replyText: "confirmed pong" });
+				expect(await exchange).toMatchObject({ replyText: "confirmed pong" });
 				releaseFlush.resolve();
 
 				if (outcome === "committed before error") {
@@ -558,10 +558,10 @@ describe("background IRC exchange delivery", () => {
 				if (rollBack) await expect(clear).rejects.toThrow("clear refused before the root");
 				else expect(await clear).toBe(true);
 				releaseFirstReply.resolve();
-				expect(await first).toEqual({ replyText: oldReplyText });
+				expect(await first).toMatchObject({ replyText: oldReplyText });
 				releaseSecondCredential.resolve();
 				const secondReply = rollBack ? "second reply saw old context" : freshReplyText;
-				expect(await second).toEqual({ replyText: secondReply });
+				expect(await second).toMatchObject({ replyText: secondReply });
 				if (clearOutcome === "late reply") {
 					expect(await session.newSession()).toBe(true);
 					expect(await session.switchSession(sessionFile)).toBe(true);
@@ -721,7 +721,7 @@ describe("background IRC exchange delivery", () => {
 				if (!crossesClear) await clear();
 				expect((await session.navigateTree(clearedLeaf ?? originalLeaf)).cancelled).toBe(false);
 				releaseReply.resolve();
-				expect(await exchange).toEqual({ replyText });
+				expect(await exchange).toMatchObject({ replyText });
 				await session.awaitSessionSettlement();
 
 				const expectDelivery = async (prompt: string) => {

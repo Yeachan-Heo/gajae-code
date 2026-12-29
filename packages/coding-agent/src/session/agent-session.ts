@@ -42171,17 +42171,19 @@ export class AgentSession {
 		message: string;
 		awaitReply?: boolean;
 		signal?: AbortSignal;
-	}): Promise<{ replyText: string | null }> {
+		toolCallId?: string;
+	}): Promise<{ replyText: string | null; incomingObservationId: string; replyObservationId?: string }> {
 		this.#assertExternalSessionIngress();
 		const awaitReply = args.awaitReply !== false;
 		const incomingTimestamp = Date.now();
 		const incomingObservationId = crypto.randomUUID();
+		const toolCallDetails = args.toolCallId === undefined ? {} : { toolCallId: args.toolCallId };
 		const incomingRecord = {
 			role: "custom",
 			customType: "irc:incoming",
 			content: frameUntrustedIrcInbound(args.from, args.message),
 			display: true,
-			details: { observationId: incomingObservationId, from: args.from, message: args.message },
+			details: { observationId: incomingObservationId, from: args.from, message: args.message, ...toolCallDetails },
 			attribution: "agent",
 			timestamp: incomingTimestamp,
 		} satisfies CustomMessage;
@@ -42194,6 +42196,7 @@ export class AgentSession {
 				body: args.message,
 				kind: "message",
 				timestamp: incomingTimestamp,
+				...(args.toolCallId !== undefined ? { toolCallId: args.toolCallId } : {}),
 			});
 		};
 
@@ -42206,7 +42209,7 @@ export class AgentSession {
 				snapshotClearRootId: this.sessionManager.getContextClearRootId(),
 			});
 			announceIncoming();
-			return { replyText: null };
+			return { replyText: null, incomingObservationId };
 		}
 
 		const incomingPrompt = prompt.render(ircIncomingTemplate, {
@@ -42239,7 +42242,7 @@ export class AgentSession {
 				customType: "irc:autoreply",
 				content: `[IRC you → \`${args.from}\` (auto)]\n\n${replyText}`,
 				display: true,
-				details: { observationId: replyObservationId, to: args.from, reply: replyText },
+				details: { observationId: replyObservationId, to: args.from, reply: replyText, ...toolCallDetails },
 				attribution: "agent",
 				timestamp: Date.now(),
 			} satisfies CustomMessage;
@@ -42261,9 +42264,10 @@ export class AgentSession {
 				body: replyText,
 				kind: "reply",
 				timestamp: replyRecord.timestamp,
+				...(args.toolCallId !== undefined ? { toolCallId: args.toolCallId } : {}),
 			});
 
-			return { replyText };
+			return { replyText, incomingObservationId, replyObservationId };
 		} finally {
 			if (rosterClaim) this.#releaseIrcRosterClaim(rosterClaim.token, rosterClaim.epoch);
 		}
@@ -42282,6 +42286,7 @@ export class AgentSession {
 		body: string;
 		kind: "message" | "reply";
 		timestamp: number;
+		toolCallId?: string;
 	}): void {
 		const registry = this.#agentRegistry;
 		if (!registry) return;
@@ -42302,6 +42307,7 @@ export class AgentSession {
 				to: args.to,
 				body: args.body,
 				kind: args.kind,
+				...(args.toolCallId !== undefined ? { toolCallId: args.toolCallId } : {}),
 			},
 			attribution: "agent",
 			timestamp: args.timestamp,

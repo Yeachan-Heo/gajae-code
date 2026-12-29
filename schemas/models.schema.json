@@ -500,7 +500,37 @@
 										"maxLevel",
 										"mode"
 									],
-									"additionalProperties": false
+									"additionalProperties": false,
+									"anyOf": [
+										{
+											"not": {
+												"required": [
+													"defaultOff"
+												]
+											}
+										},
+										{
+											"properties": {
+												"defaultOff": {
+													"const": false
+												}
+											},
+											"required": [
+												"defaultOff"
+											]
+										},
+										{
+											"properties": {
+												"defaultLevel": false,
+												"supportsOff": {
+													"const": true
+												}
+											},
+											"required": [
+												"defaultOff"
+											]
+										}
+									]
 								},
 								"input": {
 									"type": "array",
@@ -922,7 +952,37 @@
 										"maxLevel",
 										"mode"
 									],
-									"additionalProperties": false
+									"additionalProperties": false,
+									"anyOf": [
+										{
+											"not": {
+												"required": [
+													"defaultOff"
+												]
+											}
+										},
+										{
+											"properties": {
+												"defaultOff": {
+													"const": false
+												}
+											},
+											"required": [
+												"defaultOff"
+											]
+										},
+										{
+											"properties": {
+												"defaultLevel": false,
+												"supportsOff": {
+													"const": true
+												}
+											},
+											"required": [
+												"defaultOff"
+											]
+										}
+									]
 								},
 								"input": {
 									"type": "array",
