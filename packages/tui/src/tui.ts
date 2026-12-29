@@ -16,6 +16,7 @@ import { LRUCache } from "lru-cache/raw";
 import { getKeybindings } from "./keybindings";
 import { isKeyRelease, matchesKey } from "./keys";
 import { renderMetrics } from "./metrics";
+import { type PaneRect, PaneViewport } from "./pane";
 import type { Terminal } from "./terminal";
 import {
 	encodeKittyPlacementDelete,
@@ -271,6 +272,38 @@ export type MouseSelectionPoint = {
 	column: number;
 };
 
+/** One full-screen shell frame rendered while the alternate screen is active. */
+export interface TuiShellView {
+	/** Full-screen base lines. The main pane rectangle is overlaid by the live TUI tree when present. */
+	lines: readonly string[];
+	/** Region where the live component tree is painted, or null to hide it. */
+	mainPane: PaneRect | null;
+	/** Optional cursor for shell-owned content, in 0-based terminal cells. */
+	cursor?: { row: number; col: number } | null;
+}
+
+/** Mouse target resolved against the current shell layout. Coordinates are 1-based terminal cells. */
+export interface TuiShellHit {
+	region: "main" | "chrome";
+	mainPane: PaneRect | null;
+	/** 0-based coordinates inside the main pane when region is "main". */
+	localX: number;
+	localY: number;
+	x: number;
+	y: number;
+}
+
+/** Host interface used by the coding-agent shell while the TUI owns the alternate screen. */
+export interface TuiShellHost {
+	view(width: number, height: number): TuiShellView;
+	/** Return true when the key was consumed; false routes it to the TUI focused component. */
+	handleInput(data: string): boolean;
+	/** Whether shell chrome currently owns ordinary input and must outrank Main's focused UI. */
+	ownsInput?(): boolean;
+	/** Return true when the mouse event was consumed. */
+	handleMouse?(event: MouseEvent, hit: TuiShellHit): boolean;
+	onResize?(width: number, height: number): void;
+}
 /** Granularity a manual selection extends by: single click, double click, triple click. */
 type MouseSelectionMode = "char" | "word" | "line";
 
@@ -1598,6 +1631,25 @@ export class TUI extends Container {
 	#rasterLifecycle = 0;
 
 	#unsubscribeTabWidthChange?: () => void;
+	#shell?: { host: TuiShellHost };
+	#shellMainViewport = new PaneViewport();
+	#shellMainRect: PaneRect | null = null;
+	#shellKittyPlacements: KittyPlacementReference[] = [];
+	#shellSelectionStart: { row: number; col: number } | null = null;
+	#shellSelectionEnd: { row: number; col: number } | null = null;
+	#shellSelectionLines: string[] = [];
+	#shellResized = false;
+	#shellDirty = false;
+	#shellExitCommit:
+		| {
+				oldLines: string[];
+				oldWidth: number;
+				committedTop: number;
+				oldHeight: number;
+				viewportTop: number;
+				cursorRow: number;
+		  }
+		| undefined;
 	static #renderCounters: TuiRenderCounterSnapshot = {
 		debugRedrawEnvReads: 0,
 		debugRedrawAppendWrites: 0,
@@ -2306,6 +2358,7 @@ export class TUI extends Container {
 			pin?: "edge" | "stable";
 		},
 	): boolean {
+		if (this.#shell) return this.#scrollShellMainViewportBy(deltaRows);
 		const height = this.terminal.rows;
 		const width = this.terminal.columns;
 		if (height <= 0 || width <= 0 || this.#previousLines.length === 0) return false;
@@ -2483,6 +2536,11 @@ export class TUI extends Container {
 	}
 
 	scrollViewportPages(direction: -1 | 1): boolean {
+		if (this.#shell) {
+			const changed = this.#shellMainViewport.scrollPages(direction);
+			if (changed) this.requestRender(false, "shell-scroll");
+			return changed;
+		}
 		const height = this.terminal.rows;
 		return this.scrollViewportBy(direction * Math.max(1, this.#manualTranscriptCapacity(height) - 1), {
 			pin: "edge",
@@ -2490,6 +2548,11 @@ export class TUI extends Container {
 	}
 
 	followLiveViewport(): boolean {
+		if (this.#shell) {
+			const changed = this.#shellMainViewport.followLive();
+			if (changed) this.requestRender(false, "shell-follow");
+			return changed;
+		}
 		if (this.#followHostHistory() && this.#manualViewportTop === undefined) return true;
 		try {
 			return this.#followLiveViewport();
@@ -2697,10 +2760,14 @@ export class TUI extends Container {
 	}
 
 	/** Check if an overlay entry is currently visible */
-	#isOverlayVisible(entry: (typeof this.overlayStack)[number]): boolean {
+	#isOverlayVisible(
+		entry: (typeof this.overlayStack)[number],
+		width = this.terminal.columns,
+		height = this.terminal.rows,
+	): boolean {
 		if (entry.hidden) return false;
 		if (entry.options?.visible) {
-			return entry.options.visible(this.terminal.columns, this.terminal.rows);
+			return entry.options.visible(width, height);
 		}
 		return true;
 	}
@@ -3158,6 +3225,417 @@ export class TUI extends Container {
 		}
 		return true;
 	}
+	get shellActive(): boolean {
+		return this.#shell !== undefined;
+	}
+
+	/** True when the active shell pane, rather than Main, owns ordinary input. */
+	get shellPaneOwnsInput(): boolean {
+		return this.#shell?.host.ownsInput?.() ?? false;
+	}
+
+	get shellMainViewport(): PaneViewport {
+		return this.#shellMainViewport;
+	}
+
+	/** Enter the application-owned alternate-screen shell. Natural-flow state is frozen until exit. */
+	enterShell(host: TuiShellHost): void {
+		if (this.#shell) return;
+		if (typeof this.terminal.setAlternateScreen !== "function") {
+			throw new Error("Terminal does not support the alternate screen buffer");
+		}
+		this.#shell = { host };
+		this.#shellMainViewport.reset();
+		this.#shellMainRect = null;
+		this.#shellKittyPlacements = [];
+		this.#clearShellSelection();
+		this.#clearMouseSelection();
+		this.terminal.setAlternateScreen(true);
+		this.#shellResized = false;
+		this.#shellDirty = false;
+		this.requestRender(true, "shell-enter");
+	}
+
+	/**
+	 * Leave the alternate screen, restoring the normal buffer with earlier
+	 * scrollback untouched, then resume natural-flow rendering from the frozen
+	 * pre-open state so main output produced while open drains once in order.
+	 */
+	exitShell(options?: { sync?: boolean }): void {
+		if (!this.#shell) return;
+		const resized = this.#shellResized;
+		const dirty = this.#shellDirty;
+		this.#shellResized = false;
+		this.#shellDirty = false;
+		if (resized && dirty) {
+			this.#shellExitCommit = {
+				oldLines: this.#previousLines.slice(),
+				oldWidth: this.#previousWidth,
+				committedTop: this.#nativeScrollbackViewportTop,
+				oldHeight: this.#previousHeight,
+				viewportTop: this.#viewportTopRow,
+				cursorRow: this.#hardwareCursorRow,
+			};
+		}
+		if (TERMINAL.imageProtocol === ImageProtocol.Kitty && this.#shellKittyPlacements.length > 0) {
+			let deletes = "";
+			for (const reference of this.#shellKittyPlacements) deletes += encodeKittyPlacementDelete(reference);
+			if (deletes) this.#writeTerminal(deletes);
+		}
+		this.#shellKittyPlacements = [];
+		this.#shell = undefined;
+		this.#shellMainRect = null;
+		this.#clearShellSelection();
+		this.#clearMouseSelection();
+		this.terminal.setAlternateScreen?.(false);
+		this.resetShellRenderFlags();
+		if (resized) {
+			this.#resizeRenderQueued = true;
+			this.#renderMutationQueued = dirty;
+			this.#resizeRenderMutationQueued = dirty;
+		}
+		if (options?.sync) {
+			if (this.#stopped || !this.terminalAvailable) return;
+			this.#lastRenderWriteSucceeded = false;
+			try {
+				this.#doRender();
+			} finally {
+				this.#finishScrollbackFrame();
+			}
+			return;
+		}
+		if (resized) {
+			if (dirty) {
+				this.requestRender(false, "shell-exit-resize");
+				return;
+			}
+			this.requestResizeRender();
+			return;
+		}
+		this.requestRender(false, "shell-exit");
+	}
+
+	resetShellRenderFlags(): void {
+		this.#resizeRenderQueued = false;
+		this.#resizeRenderMutationQueued = false;
+		this.#renderMutationQueued = false;
+		this.#widthSettleRenderQueued = false;
+		this.#forcedRenderQueued = false;
+		this.#renderScope = "full";
+	}
+
+	#scrollShellMainViewportBy(deltaRows: number): boolean {
+		if (!Number.isFinite(deltaRows)) return false;
+		const delta = Math.trunc(deltaRows);
+		if (delta === 0) return false;
+		this.#clearShellSelection();
+		const changed = this.#shellMainViewport.scrollBy(delta);
+		if (changed) this.requestRender(false, "shell-scroll");
+		return true;
+	}
+
+	#normalizeShellRect(rect: PaneRect | null | undefined, width: number, height: number): PaneRect | null {
+		if (!rect) return null;
+		const x = Math.max(0, Math.trunc(rect.x));
+		const y = Math.max(0, Math.trunc(rect.y));
+		const w = Math.min(width - x, Math.trunc(rect.width));
+		const h = Math.min(height - y, Math.trunc(rect.height));
+		if (w <= 0 || h <= 0) return null;
+		return { x, y, width: w, height: h };
+	}
+
+	#renderShellChildLines(child: Component, width: number): string[] {
+		let lines: string[];
+		try {
+			lines = renderComponentWithViewportAnchors(child, width).lines;
+		} catch (err) {
+			viewportAnchorRenderFailureCount += 1;
+			lines = renderFailureResult(child, "shell-pane", err).lines;
+		}
+		return lines.map(line => {
+			const safe = stripTerminalEraseControls(line);
+			return visibleWidth(safe) > width ? sliceByColumn(safe, 0, width, true) : safe;
+		});
+	}
+
+	#renderShellMainPane(
+		width: number,
+		height: number,
+	): { lines: string[]; cursor: { row: number; col: number } | null } {
+		const renderedChildren = new Map<Component, string[]>();
+		for (const child of this.children) {
+			renderedChildren.set(child, this.#renderShellChildLines(child, width));
+		}
+		const pinnedIndex =
+			this.#bottomPinnedComponent === null ? -1 : this.children.indexOf(this.#bottomPinnedComponent);
+		const transcriptLines: string[] = [];
+		const suffixLines: string[] = [];
+		for (let index = 0; index < this.children.length; index++) {
+			const child = this.children[index]!;
+			const target = pinnedIndex >= 0 && index >= pinnedIndex ? suffixLines : transcriptLines;
+			target.push(...(renderedChildren.get(child) ?? []));
+		}
+		let rows: string[];
+		if (pinnedIndex >= 0 && suffixLines.length > height) {
+			this.#shellMainViewport.setContent(transcriptLines.length, 0);
+			const constrained = this.#constrainPinnedSuffix(
+				[...transcriptLines, ...suffixLines],
+				height,
+				renderedChildren,
+			);
+			rows = constrained.slice(0, height);
+		} else {
+			const capacity = Math.max(0, height - suffixLines.length);
+			this.#shellMainViewport.setContent(transcriptLines.length, capacity);
+			const top = this.#shellMainViewport.top;
+			const visible = transcriptLines.slice(top, top + capacity);
+			rows = [
+				...visible,
+				...Array.from({ length: Math.max(0, capacity - visible.length) }, () => ""),
+				...suffixLines,
+			];
+		}
+		while (rows.length < height) rows.push("");
+		rows = rows.slice(0, height);
+		const placementOwners = new Map<string, KittyPlacementOwner>();
+		rows = this.#compositeOverlays(rows, width, height, placementOwners);
+		if (rows.length > height) rows = rows.slice(0, height);
+		while (rows.length < height) rows.push("");
+		let cursor: { row: number; col: number } | null = null;
+		for (let row = rows.length - 1; row >= 0; row--) {
+			const line = rows[row]!;
+			const markerIndex = line.indexOf(CURSOR_MARKER);
+			if (markerIndex === -1) continue;
+			const beforeMarker = line.slice(0, markerIndex);
+			cursor = {
+				row,
+				col: Math.max(0, Math.min(Math.max(0, width - 1), visibleWidth(beforeMarker))),
+			};
+			rows[row] = line.slice(0, markerIndex) + line.slice(markerIndex + CURSOR_MARKER.length);
+			break;
+		}
+		this.#shellSelectionLines = rows.map(line => Bun.stripANSI(line).trimEnd());
+		return { lines: rows, cursor };
+	}
+
+	#renderShellFrame(): void {
+		const shell = this.#shell;
+		if (!shell) return;
+		this.resetShellRenderFlags();
+		const width = Math.max(1, this.terminal.columns);
+		const height = Math.max(1, this.terminal.rows);
+		let view: TuiShellView;
+		try {
+			view = shell.host.view(width, height);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			view = { lines: [truncateToWidth(`Shell render failed: ${message}`, width)], mainPane: null, cursor: null };
+		}
+		let cursor: { row: number; col: number } | null = null;
+		const baseLines = Array.from({ length: height }, (_, row) => {
+			let line = stripTerminalEraseControls(view.lines[row] ?? "");
+			const markerIndex = line.indexOf(CURSOR_MARKER);
+			if (markerIndex !== -1) {
+				const before = line.slice(0, markerIndex);
+				cursor = { row, col: visibleWidth(before) };
+				line = line.replaceAll(CURSOR_MARKER, "");
+			}
+			return visibleWidth(line) > width ? sliceByColumn(line, 0, width, true) : line;
+		});
+		if (view.cursor) cursor = { row: view.cursor.row, col: view.cursor.col };
+		const rect = this.#normalizeShellRect(view.mainPane, width, height);
+		this.#shellMainRect = rect;
+		let paneLines: string[] | null = null;
+		if (rect) {
+			const pane = this.#renderShellMainPane(rect.width, rect.height);
+			paneLines = pane.lines;
+			if (pane.cursor) cursor = { row: rect.y + pane.cursor.row, col: rect.x + pane.cursor.col };
+		}
+		const nextPlacements = new Map<string, KittyPlacementReference>();
+		if (TERMINAL.imageProtocol === ImageProtocol.Kitty) {
+			const scan = (line: string | undefined) => {
+				if (!line) return;
+				for (const reference of extractKittyPlacementReferences(line)) {
+					nextPlacements.set(this.#kittyPlacementKey(reference), reference);
+				}
+			};
+			for (const line of baseLines) scan(line);
+			for (const line of paneLines ?? []) scan(line);
+		}
+		let deletes = "";
+		if (TERMINAL.imageProtocol === ImageProtocol.Kitty) {
+			for (const reference of this.#shellKittyPlacements) deletes += encodeKittyPlacementDelete(reference);
+		}
+		const out: string[] = [];
+		if (this.#synchronizedOutputBegin) out.push(this.#synchronizedOutputBegin);
+		if (deletes) out.push(deletes);
+		out.push("\x1b[?25l\x1b[H\x1b[2J");
+		for (let row = 0; row < height; row++) {
+			const base = baseLines[row] ?? "";
+			out.push(`\x1b[${row + 1};1H`);
+			if (rect && paneLines && row >= rect.y && row < rect.y + rect.height) {
+				const paneRow = paneLines[row - rect.y] ?? "";
+				const segments = extractSegments(
+					base,
+					rect.x,
+					rect.x + rect.width,
+					Math.max(0, width - (rect.x + rect.width)),
+					true,
+				);
+				if (rect.x > 0) {
+					if (segments.before) out.push(segments.before);
+					out.push(SEGMENT_RESET);
+				}
+				out.push(`\x1b[${rect.x + 1}G`);
+				out.push(visibleWidth(paneRow) > rect.width ? sliceByColumn(paneRow, 0, rect.width, true) : paneRow);
+				out.push(SEGMENT_RESET);
+				if (rect.x + rect.width < width) {
+					out.push(`\x1b[${rect.x + rect.width + 1}G`);
+					if (segments.after) out.push(segments.after);
+				}
+			} else {
+				out.push(base);
+			}
+			out.push(`${SEGMENT_RESET}\x1b]8;;\x07`);
+		}
+		if (cursor && (this.#showHardwareCursor || this.#imeCursorActive)) {
+			const row = Math.max(0, Math.min(height - 1, cursor.row));
+			const col = Math.max(0, Math.min(width - 1, cursor.col));
+			out.push(`\x1b[${row + 1};${col + 1}H`);
+			out.push(this.#cursorVisibilitySequence());
+		} else {
+			out.push("\x1b[?25l");
+		}
+		if (this.#synchronizedOutputEnd) out.push(this.#synchronizedOutputEnd);
+		const written = this.#writeTerminal(out.join(""));
+		this.#lastRenderWriteSucceeded = written;
+		this.#shellKittyPlacements = [...nextPlacements.values()];
+	}
+
+	#shellFramePhysicalRows(lines: readonly string[], width: number, oldWidth: number): number {
+		if (width >= oldWidth || width <= 0) return lines.length;
+		let rows = 0;
+		for (const line of lines) {
+			if (TERMINAL.isImageLine(line)) {
+				rows += 1;
+				continue;
+			}
+			const widthCells = visibleWidth(line);
+			rows += Math.max(1, Math.ceil(widthCells / width));
+		}
+		return rows;
+	}
+
+	#clearShellSelection(): void {
+		this.#shellSelectionStart = null;
+		this.#shellSelectionEnd = null;
+	}
+
+	#shellCopySelection(): void {
+		const start = this.#shellSelectionStart;
+		const end = this.#shellSelectionEnd;
+		if (!start || !end) return;
+		const lines = this.#shellSelectionLines;
+		const firstRow = Math.min(start.row, end.row);
+		const lastRow = Math.max(start.row, end.row);
+		const selected: string[] = [];
+		for (let row = firstRow; row <= lastRow; row++) {
+			const line = lines[row] ?? "";
+			const startCol = row === start.row ? start.col : row === end.row ? end.col : 0;
+			const endCol = row === start.row && firstRow === lastRow ? end.col : row === end.row ? end.col : line.length;
+			const a = Math.min(startCol, row === firstRow ? endCol : line.length);
+			const b = Math.max(startCol, endCol);
+			selected.push(line.slice(a, b + 1).replace(/\s+$/u, ""));
+		}
+		const text = selected.join("\n").replace(/\s+$/u, "");
+		if (text) void this.options.copySelection?.(text);
+	}
+
+	#handleShellMouse(mouse: MouseEvent): void {
+		const shell = this.#shell;
+		if (!shell) return;
+		const width = this.terminal.columns;
+		const height = this.terminal.rows;
+		if (mouse.x > width || mouse.y > height) {
+			this.#clearShellSelection();
+			return;
+		}
+		const rect = this.#shellMainRect;
+		const inMain =
+			rect !== null &&
+			mouse.x >= rect.x + 1 &&
+			mouse.x <= rect.x + rect.width &&
+			mouse.y >= rect.y + 1 &&
+			mouse.y <= rect.y + rect.height;
+		const hit: TuiShellHit = {
+			region: inMain ? "main" : "chrome",
+			mainPane: rect,
+			localX: inMain && rect ? mouse.x - rect.x - 1 : mouse.x - 1,
+			localY: inMain && rect ? mouse.y - rect.y - 1 : mouse.y - 1,
+			x: mouse.x,
+			y: mouse.y,
+		};
+		if (shell.host.handleMouse?.(mouse, hit)) {
+			this.requestRender(false, "shell-mouse");
+			return;
+		}
+		if (!inMain || !rect) {
+			this.#clearShellSelection();
+			return;
+		}
+		const localMouse: MouseEvent = { ...mouse, x: mouse.x - rect.x, y: mouse.y - rect.y };
+		if (mouse.kind === "wheel") {
+			this.#clearShellSelection();
+			this.#shellMainViewport.scrollBy((mouse.direction ?? 0) * DEFAULT_WHEEL_LINES);
+			this.requestRender(false, "shell-wheel");
+			return;
+		}
+		if (mouse.kind === "click") {
+			this.#clearShellSelection();
+			const focusedOverlay = this.overlayStack.find(entry => entry.component === this.#focusedComponent);
+			if (focusedOverlay) {
+				if (!this.#isOverlayVisible(focusedOverlay, rect.width, rect.height)) return;
+				const bounds = focusedOverlay.mouseBounds;
+				if (
+					!bounds ||
+					bounds.termWidth !== rect.width ||
+					bounds.termHeight !== rect.height ||
+					localMouse.x < bounds.col + 1 ||
+					localMouse.x > bounds.col + bounds.width ||
+					localMouse.y < bounds.row + 1 ||
+					localMouse.y > bounds.row + bounds.height
+				) {
+					return;
+				}
+				this.#focusedComponent?.handleMouse?.({
+					...localMouse,
+					localX: localMouse.x - bounds.col,
+					localY: localMouse.y - bounds.row,
+				});
+				this.requestRender(false, "shell-mouse");
+				return;
+			}
+			const point = { row: localMouse.y - 1, col: localMouse.x - 1 };
+			this.#shellSelectionStart = point;
+			this.#shellSelectionEnd = point;
+			this.#mouseButtonDown = true;
+			this.#focusedComponent?.handleMouse?.(localMouse);
+			this.requestRender(false, "shell-mouse");
+			return;
+		}
+		if (mouse.kind === "drag") {
+			if (!this.#shellSelectionStart) return;
+			this.#shellSelectionEnd = { row: localMouse.y - 1, col: localMouse.x - 1 };
+			this.requestRender(false, "shell-mouse");
+			return;
+		}
+		if (mouse.kind === "release") {
+			this.#mouseButtonDown = false;
+			if (this.#shellSelectionStart) this.#shellCopySelection();
+			return;
+		}
+	}
+
 	start(): void {
 		if (this.#preparationDisposed) return;
 		this.#stopped = false;
@@ -3586,6 +4064,7 @@ export class TUI extends Container {
 	}
 
 	#stop(temporary: boolean): void {
+		if (this.#shell) this.exitShell({ sync: true });
 		this.#hostInput = [];
 		const returningLive = this.#pendingHostOffset === 0 || this.#inFlightHostOffset === 0;
 		if (returningLive) {
@@ -3875,12 +4354,19 @@ export class TUI extends Container {
 	 */
 	requestResizeRender(): void {
 		if (this.#preparationDisposed) return;
+		const observedWidth = this.terminal.columns;
+		if (this.#shell) {
+			this.#shellResized = true;
+			this.#shell.host.onResize?.(observedWidth, this.terminal.rows);
+			this.invalidate();
+			this.requestRender(true, "shell-resize");
+			return;
+		}
 		// Width is tracked against the last OBSERVED terminal width, not against
 		// #previousWidth (the last committed frame). Those diverge whenever resize
 		// events coalesce inside one frame budget: a 100->90->100 burst would leave
 		// #previousWidth at 100 the whole time, so a commit-keyed debounce would
 		// never see the second transition and could skip the only repair frame.
-		const observedWidth = this.terminal.columns;
 		const widthChanged = observedWidth !== this.#lastObservedWidth;
 		this.#lastObservedWidth = observedWidth;
 		const heightChanged = this.#previousHeight !== this.terminal.rows;
@@ -4136,6 +4622,25 @@ export class TUI extends Container {
 			return;
 		}
 		if (renderMetrics.enabled) renderMetrics.recordRequest(source);
+		if (this.#shell) {
+			// Shell frames are isolated from natural-flow resize/force state.
+			if (!source.startsWith("shell-")) this.#shellDirty = true;
+			this.#inputRenderPending = false;
+			if (this.#renderTimer) {
+				clearTimeout(this.#renderTimer);
+				this.#renderTimer = undefined;
+				if (renderMetrics.enabled) renderMetrics.setTimerGauge("tui.renderTimer", 0);
+			}
+			this.#renderRequested = true;
+			process.nextTick(() => {
+				if (this.#stopped || !this.#renderRequested) {
+					this.#settleRenderCommitWaiters(false, generation);
+					return;
+				}
+				this.#renderPreparedFrame();
+			});
+			return;
+		}
 		if (source === "tools.expansion" && this.#viewportOutputSource && this.#viewportAnchorComponent) {
 			// A queued append and Ctrl+O can share a frame. Inspect only the
 			// revision already painted, never the as-yet unseen append.
@@ -4309,6 +4814,18 @@ export class TUI extends Container {
 			data = current;
 		}
 
+		if (this.#shell && data.charCodeAt(0) === 0x1b) {
+			const mouse = parseSgrMouseEvent(data);
+			if (mouse) {
+				this.#handleShellMouse(mouse);
+				return;
+			}
+			if (data.startsWith("\x1b[<")) {
+				this.#clearShellSelection();
+				return;
+			}
+		}
+
 		if (data.charCodeAt(0) === 0x1b) {
 			let mouse = parseSgrMouseEvent(data);
 			if (mouse) {
@@ -4415,6 +4932,11 @@ export class TUI extends Container {
 		// Global debug key handler (registry: tui.global.debug, default Shift+Ctrl+D)
 		if (this.onDebug && getKeybindings().matches(data, "tui.global.debug")) {
 			this.onDebug();
+			return;
+		}
+
+		if (this.#shell && this.#shell.host.handleInput(data)) {
+			this.requestRender(false, "shell-input");
 			return;
 		}
 
@@ -5175,7 +5697,7 @@ export class TUI extends Container {
 
 		for (const entry of this.overlayStack) {
 			// Skip invisible overlays (hidden or visible() returns false)
-			if (!this.#isOverlayVisible(entry)) continue;
+			if (!this.#isOverlayVisible(entry, termWidth, termHeight)) continue;
 
 			const { component, options } = entry;
 
@@ -6934,6 +7456,10 @@ export class TUI extends Container {
 
 	#doRender(): void {
 		if (this.#stopped || !this.terminalAvailable) return;
+		if (this.#shell) {
+			this.#renderShellFrame();
+			return;
+		}
 		const retainedReflow = this.#retainedReflowFrame === this.#previousLines;
 		if (!retainedReflow) this.#retainedReflowFrame = undefined;
 		const layoutSpareValid = this.#layoutSpareValid;
@@ -8338,6 +8864,42 @@ export class TUI extends Container {
 				failedAdmission,
 			);
 		};
+		if (this.#shellExitCommit && !initialRender) {
+			const pending = this.#shellExitCommit;
+			this.#shellExitCommit = undefined;
+			if (widthChanged || heightChanged) {
+				const finalTop = Math.max(0, newLines.length - height);
+				// A real terminal reflows or clips the hidden normal buffer during a
+				// shell resize. On height shrink the old viewport rows beyond the new
+				// height move into native scrollback; on height growth the host pulls
+				// the same count back into the viewport. Map the already-committed
+				// old prefix through that displacement so exit commits only rows that
+				// are newly admitted at the new width, exactly once.
+				const cursorScreenRow = Math.max(0, pending.cursorRow - pending.viewportTop);
+				const committedOld = Math.min(pending.oldLines.length, Math.max(pending.committedTop, pending.viewportTop));
+				let oldPrefixEnd = committedOld;
+				if (height > pending.oldHeight) {
+					oldPrefixEnd = Math.max(0, committedOld - (height - pending.oldHeight));
+				} else if (height < pending.oldHeight) {
+					const hostShift = Math.max(0, cursorScreenRow - (height - 1));
+					oldPrefixEnd = Math.min(pending.oldLines.length, committedOld + hostShift);
+				}
+				const oldPrefix = pending.oldLines.slice(0, oldPrefixEnd);
+				while (oldPrefix.length > 0 && oldPrefix[oldPrefix.length - 1]!.trim() === "") oldPrefix.pop();
+				const committedPhysical = this.#shellFramePhysicalRows(oldPrefix, width, pending.oldWidth);
+				const startTop = Math.max(0, Math.min(finalTop, committedPhysical));
+				if (finalTop > startTop) {
+					if (!this.#commitSettledRowsToScrollback(newLines, width, height, startTop, finalTop)) return;
+				}
+				if (viewportRepaint("shell exit after resize", finalTop)) {
+					this.#durableLineCount = newLines.length;
+					this.#durableRenderedLines = newLines.slice();
+					this.#durableRawLines = rawLines.slice();
+					this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, finalTop);
+				}
+				return;
+			}
+		}
 		if (transcriptIdentityReplaced && !initialRender) {
 			fullRender(true, "transcript identity replaced", true);
 			return;

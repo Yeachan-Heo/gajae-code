@@ -20,6 +20,7 @@ export class VirtualTerminal implements Terminal {
 	private _rows: number;
 
 	#isProcessTerminal = false;
+	#alternateScreenActive = false;
 
 	constructor(
 		columns = 80,
@@ -57,10 +58,30 @@ export class VirtualTerminal implements Terminal {
 	}
 
 	stop(): void {
+		if (this.#alternateScreenActive) {
+			this.#alternateScreenActive = false;
+			this.#write("\x1b[?1049l");
+		}
 		// Disable bracketed paste mode
 		this.#write("\x1b[?2004l");
 		this.inputHandler = undefined;
 		this.resizeHandler = undefined;
+	}
+
+	get alternateScreenActive(): boolean {
+		return this.#alternateScreenActive;
+	}
+
+	setAlternateScreen(enabled: boolean): void {
+		if (this.#alternateScreenActive === enabled) return;
+		this.#alternateScreenActive = enabled;
+		this.#write(enabled ? "\x1b[?1049h" : "\x1b[?1049l");
+	}
+
+	/** Cursor position in the active buffer (0-based), for pane offset assertions. */
+	getCursorPosition(): { row: number; col: number } {
+		const buffer = this.xterm.buffer.active;
+		return { row: buffer.cursorY + buffer.viewportY, col: buffer.cursorX };
 	}
 
 	#write(data: string): void {

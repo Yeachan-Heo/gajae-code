@@ -123,6 +123,7 @@ export function emergencyTerminalRestore(): void {
 					"\x1b[?1006l" + // Disable SGR extended mouse reporting
 					"\x1b[?1007l" + // Disable alternate-scroll wheel-to-cursor translation
 					"\x1b[?2031l" + // Disable Mode 2031 appearance notifications
+					"\x1b[?1049l" + // Leave the alternate screen buffer if a shell was active
 					"\x1b[<u" + // Pop kitty keyboard protocol
 					"\x1b[>4;0m" + // Disable modifyOtherKeys fallback
 					"\x1b[?25h", // Show cursor
@@ -146,6 +147,11 @@ export interface Terminal {
 	// Enable or disable opt-in SGR mouse reporting. Implementations that do not
 	// own a real terminal may ignore this.
 	setMouseEnabled?(enabled: boolean): void;
+
+	/** Enter or leave the terminal's alternate screen buffer. */
+	setAlternateScreen?(enabled: boolean): void;
+	/** True while the alternate screen buffer owns the display. */
+	readonly alternateScreenActive?: boolean;
 
 	/**
 	 * Drain stdin before exiting to prevent Kitty key release events from
@@ -384,6 +390,7 @@ export class ProcessTerminal implements Terminal {
 	#mode2031DebounceTimer?: Timer;
 	#progressTimer?: ReturnType<typeof setInterval>;
 	#mouseEnabled = false;
+	#alternateScreenActive = false;
 	#started: boolean | undefined; // undefined before the first start; false after stop().
 
 	get isProcessTerminal(): boolean {
@@ -416,6 +423,16 @@ export class ProcessTerminal implements Terminal {
 					? "\x1b[?1000l\x1b[?1002h\x1b[?1006h\x1b[?1007l"
 					: "\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[?1007l",
 			);
+	}
+
+	get alternateScreenActive(): boolean {
+		return this.#alternateScreenActive;
+	}
+
+	setAlternateScreen(enabled: boolean): void {
+		if (this.#alternateScreenActive === enabled) return;
+		this.#alternateScreenActive = enabled;
+		if (this.#started) this.#safeWrite(enabled ? "\x1b[?1049h" : "\x1b[?1049l");
 	}
 
 	start(onInput: (data: string) => void, onResize: () => void): void {
@@ -1047,6 +1064,13 @@ export class ProcessTerminal implements Terminal {
 
 		if (this.#clearProgressTimer()) {
 			this.#safeWrite(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
+		}
+
+		// Leave the alternate screen before restoring terminal modes so the normal
+		// buffer (and its native scrollback) is visible again at exit.
+		if (this.#alternateScreenActive) {
+			this.#alternateScreenActive = false;
+			this.#safeWrite("\x1b[?1049l");
 		}
 
 		// Disable bracketed paste mode
