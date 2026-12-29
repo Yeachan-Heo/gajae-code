@@ -658,10 +658,14 @@ can retire its marker. An offline refresh, a failed load or disposal alone canno
 A new configuration file does not inherit the old marker. A writer predating this
 protocol left no durable publication evidence. After an interrupted upgrade, an
 unmarked file cannot distinguish a completed legacy setup from an interrupted one.
-For a missing saved selector on a configured provider, automatic fallback to a
-different provider requires current listings even without a marker. An explicit
-credential preference is not an automatic provider switch. Standalone CLI setup,
-including `--force`, records the marker before replacing the file.
+Even without a marker, automatic recovery outside an exhausted saved chain must
+verify a current listing for every configured provider it skips and confirm the
+recovered model in the destination listing. An unavailable listing does not mean
+that a model was withdrawn. An explicit credential preference is not an automatic
+provider switch. Standalone CLI setup,
+including `--force`, records the marker before replacing the file. For custom setup
+writers, `reloadAtCommit(...).hold(stagedFile)` records the generation; `hold()`
+alone orders the in-process reload but provides no restart marker.
 While a restart marker remains unresolved, a saved dynamic model also needs listing
 evidence for the resumed credential. A fresh authoritative cache with the same
 request shape, endpoint and account can supply that evidence offline. A row discovered under another credential

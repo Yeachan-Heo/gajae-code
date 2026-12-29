@@ -1723,7 +1723,7 @@ export interface DiscoveryCatalogRefresher {
 	getProviderDiscoveryState(providerId: string): { status: string; error?: string } | undefined;
 }
 
-export type CommitReload = { hold(stagedFile: string): void; release(): void; reload(): Promise<void> };
+export type CommitReload = { hold(stagedFile?: string): void; release(): void; reload(): Promise<void> };
 
 /**
  * Commit a standalone provider setup rename with the durable restart marker. There is no
@@ -1758,19 +1758,25 @@ export function reloadAtCommit(
 	return {
 		hold: stagedFile => {
 			if (queued) return;
-			const marker = markProviderReloadPending(stagedFile);
+			// A caller without a staged file still needs the dispatch barrier, but has no
+			// generation to fence: only an explicit path earns a durable restart marker.
+			const marker = stagedFile === undefined ? undefined : markProviderReloadPending(stagedFile);
 			try {
-				queued = registry.refresh("offline", credentialSessionId, written.promise, undefined, {
-					onCommitPublished: marker.publish,
-				});
+				queued = registry.refresh(
+					"offline",
+					credentialSessionId,
+					written.promise,
+					undefined,
+					marker ? { onCommitPublished: marker.publish } : undefined,
+				);
 			} finally {
-				// Disposal can settle the reload before rename or credential publication has finished.
-				const settled = Promise.allSettled([written.promise, queued]).then(marker.settled);
-				// A follow-up targeted probe must see a settled marker, not the queued writer.
-				if (queued) {
-					queued = queued.finally(() => settled);
-					void queued.catch(() => {});
+				if (marker) {
+					// Disposal can settle the reload before rename or credential publication has finished.
+					const settled = Promise.allSettled([written.promise, queued]).then(marker.settled);
+					// A follow-up targeted probe must see a settled marker, not the queued writer.
+					if (queued) queued = queued.finally(() => settled);
 				}
+				void queued?.catch(() => {});
 			}
 		},
 		release: () => written.resolve(),
