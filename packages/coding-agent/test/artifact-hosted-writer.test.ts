@@ -8,6 +8,7 @@ import {
 	type ArtifactGroupInspection,
 	type HostedArtifactAttemptTarget,
 	inspectHostedArtifactAttempt,
+	inspectHostedWriterWork,
 } from "../src/session/internal/artifact-group-store";
 import type { HostedArtifactTarget } from "../src/session/internal/artifact-host-checkpoint";
 import {
@@ -111,6 +112,27 @@ function treeSnapshot(directory: string): string[] {
 					: "directory";
 			return `${relative}:${stat.ino}:${stat.mode}:${contents}`;
 		});
+}
+
+function writerCounters(prepared: PreparedHostedArtifactWriter) {
+	return {
+		host: hostNextId(prepared),
+		witness: counterNextId(path.join(prepared.target.witness.dir, "next-id"), "AIW3"),
+		local: counterNextId(path.join(prepared.target.parent.dir, "artifacts-v2", "control", "next-id"), "AID3"),
+	};
+}
+
+function writerSnapshot(prepared: PreparedHostedArtifactWriter): string[][] {
+	return [prepared.target.host, prepared.target.witness, prepared.target.parent].map(store => treeSnapshot(store.dir));
+}
+
+function expectWorkRecord(prepared: PreparedHostedArtifactWriter): string {
+	const file = path.join(prepared.target.host.dir, "artifact-work");
+	expect(fs.readdirSync(prepared.target.host.dir)).toContain("artifact-work");
+	const stat = fs.lstatSync(file);
+	expect(stat.isFile()).toBe(true);
+	expect(stat.size).toBe(44);
+	return file;
 }
 
 afterEach(() => {
@@ -271,6 +293,55 @@ describe.skipIf(process.platform !== "linux")("hosted artifact writer", () => {
 		}
 	});
 
+	it("locates only the latest worker request and keeps read-only work inspection after close", async () => {
+		const prepared = preparedFixture();
+		const active = await prepared.start(new AbortController().signal);
+		try {
+			const generation = active.generation;
+			const signal = new AbortController().signal;
+			expectWorkRecord(prepared);
+			expect(inspectHostedWriterWork({ ...prepared.target, generation })).toEqual({ status: "unknown" });
+
+			const firstAttempt = attemptId(1);
+			const first = await active.publish(firstAttempt, [{ tool: "bash", bytes: Buffer.from("first") }], signal);
+			expect(first).toMatchObject({ generation, start: 0, count: 1 });
+			const firstResult = committed(inspectAttempt(prepared, generation, firstAttempt));
+			expect(inspectHostedWriterWork({ ...prepared.target, generation })).toEqual({
+				status: "located",
+				attemptId: firstAttempt,
+				start: first.start,
+				count: first.count,
+				inspection: firstResult,
+			});
+
+			const secondAttempt = attemptId(2);
+			const second = await active.publish(
+				secondAttempt,
+				Array.from({ length: 64 }, () => null),
+				signal,
+			);
+			expect(second).toMatchObject({ generation, start: first.start + first.count, count: 64 });
+			const secondResult = committed(inspectAttempt(prepared, generation, secondAttempt));
+			expect(secondResult.items).toEqual([]);
+			const located = inspectHostedWriterWork({ ...prepared.target, generation });
+			expect(located).toEqual({
+				status: "located",
+				attemptId: secondAttempt,
+				start: second.start,
+				count: 64,
+				inspection: secondResult,
+			});
+			expect(inspectHostedWriterWork({ ...prepared.target, generation: `${generation}-changed` })).toEqual({
+				status: "unknown",
+			});
+			expect(inspectHostedWriterWork({ ...prepared.target, generation })).toEqual(located);
+			await active.close();
+			expect(inspectHostedWriterWork({ ...prepared.target, generation })).toEqual(located);
+		} finally {
+			await active.close();
+		}
+	});
+
 	it("treats a duplicate uuid as unknown without re-reserving ids and preserves the committed group", async () => {
 		const prepared = preparedFixture();
 		const active = await prepared.start(new AbortController().signal);
@@ -287,6 +358,13 @@ describe.skipIf(process.platform !== "linux")("hosted artifact writer", () => {
 			await expect(active.publish(attemptId(2), [null], signal)).rejects.toThrow("artifact_writer_closed");
 			await active.close();
 
+			expect(inspectHostedWriterWork({ ...prepared.target, generation })).toEqual({
+				status: "located",
+				attemptId: attempt,
+				start: first.start + first.count,
+				count: 1,
+				inspection: { status: "unknown" },
+			});
 			expect(hostNextId(prepared)).toBe(2);
 			const inspected = committed(inspectAttempt(prepared, generation, attempt));
 			expect(inspected.transaction).toEqual(first);
@@ -356,14 +434,7 @@ describe.skipIf(process.platform !== "linux")("hosted artifact writer", () => {
 
 				const control = path.join(prepared.target.parent.dir, "artifacts-v2", "control");
 				const recovery = path.join(control, ".gjc-recovery");
-				const witnessCounter = path.join(prepared.target.witness.dir, "next-id");
-				const localCounter = path.join(control, "next-id");
-				const counters = () => ({
-					host: hostNextId(prepared),
-					witness: counterNextId(witnessCounter, "AIW3"),
-					local: counterNextId(localCounter, "AID3"),
-				});
-				const countersBefore = counters();
+				const countersBefore = writerCounters(prepared);
 				expect(countersBefore).toEqual({ host: 1, witness: 1, local: 1 });
 				if (change === "chmod") fs.chmodSync(recovery, 0o755);
 				else {
@@ -372,11 +443,7 @@ describe.skipIf(process.platform !== "linux")("hosted artifact writer", () => {
 					if (change === "symlink") fs.symlinkSync(displaced, recovery);
 					else fs.mkdirSync(recovery, { mode: 0o700 });
 				}
-				const snapshot = () =>
-					[prepared.target.host, prepared.target.witness, prepared.target.parent].map(store =>
-						treeSnapshot(store.dir),
-					);
-				const before = snapshot();
+				const before = writerSnapshot(prepared);
 				const secondAttempt = attemptId(2);
 				// Bun's synchronous rejection matcher can starve the worker reply and close events.
 				const failure = await active
@@ -385,8 +452,64 @@ describe.skipIf(process.platform !== "linux")("hosted artifact writer", () => {
 				expect(failure).toEqual(new Error("artifact_writer_unknown"));
 				await active.close();
 
-				expect(counters()).toEqual(countersBefore);
-				expect(snapshot()).toEqual(before);
+				expect(writerCounters(prepared)).toEqual(countersBefore);
+				expect(writerSnapshot(prepared)).toEqual(before);
+				expect(committed(inspectAttempt(prepared, generation, firstAttempt))).toEqual(firstResult);
+				expect(inspectAttempt(prepared, generation, secondAttempt)).toEqual({ status: "unknown" });
+			} finally {
+				await active.close();
+			}
+		});
+	}
+
+	for (const change of ["replacement", "mode", "symlink", "missing", "corrupt", "linked", "oversize"]) {
+		it(`closes as unknown without advancing any counter after hosted work record ${change}`, async () => {
+			const prepared = preparedFixture();
+			const active = await prepared.start(new AbortController().signal);
+			try {
+				const generation = active.generation;
+				const signal = new AbortController().signal;
+				const firstAttempt = attemptId(1);
+				const first = await active.publish(firstAttempt, [{ tool: "bash", bytes: Buffer.from("first") }], signal);
+				expect(first).toMatchObject({ generation, start: 0, count: 1 });
+				const firstResult = committed(inspectAttempt(prepared, generation, firstAttempt));
+				expect(firstResult.transaction).toEqual(first);
+
+				const workFile = expectWorkRecord(prepared);
+				const countersBefore = writerCounters(prepared);
+				expect(countersBefore).toEqual({ host: 1, witness: 1, local: 1 });
+				if (change === "replacement") {
+					const bytes = fs.readFileSync(workFile);
+					const inode = fs.lstatSync(workFile, { bigint: true }).ino;
+					fs.renameSync(workFile, `${workFile}-displaced`);
+					fs.writeFileSync(workFile, bytes, { mode: 0o600, flag: "wx" });
+					expect(fs.lstatSync(workFile, { bigint: true }).ino).not.toBe(inode);
+					expect(fs.readFileSync(workFile).equals(bytes)).toBe(true);
+				} else if (change === "mode") fs.chmodSync(workFile, 0o644);
+				else if (change === "symlink") {
+					const displaced = `${workFile}-displaced`;
+					fs.renameSync(workFile, displaced);
+					fs.symlinkSync(displaced, workFile);
+				} else if (change === "linked") fs.linkSync(workFile, `${workFile}-alias`);
+				else if (change === "oversize") fs.appendFileSync(workFile, "x");
+				else if (change === "corrupt") {
+					const bytes = fs.readFileSync(workFile);
+					bytes[43] ^= 1;
+					fs.writeFileSync(workFile, bytes);
+				} else fs.unlinkSync(workFile);
+				const before = writerSnapshot(prepared);
+				if (change !== "replacement")
+					expect(inspectHostedWriterWork({ ...prepared.target, generation })).toEqual({ status: "unknown" });
+				const secondAttempt = attemptId(2);
+				// Bun's synchronous rejection matcher can starve the worker reply and close events.
+				const failure = await active
+					.publish(secondAttempt, [{ tool: "ssh", bytes: Buffer.from("second") }], signal)
+					.catch((reason: unknown) => reason);
+				expect(failure).toEqual(new Error("artifact_writer_unknown"));
+				await active.close();
+
+				expect(writerCounters(prepared)).toEqual(countersBefore);
+				expect(writerSnapshot(prepared)).toEqual(before);
 				expect(committed(inspectAttempt(prepared, generation, firstAttempt))).toEqual(firstResult);
 				expect(inspectAttempt(prepared, generation, secondAttempt)).toEqual({ status: "unknown" });
 			} finally {

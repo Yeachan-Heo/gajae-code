@@ -8,7 +8,9 @@ import {
 	type ArtifactGroupBody,
 	type HostedArtifactAttemptTarget,
 	inspectHostedArtifactAttempt,
+	inspectHostedWriterWork,
 	inspectPrivateArtifactAttempt,
+	openHostedWorkerPublisher,
 	publishHostedArtifactAttempt,
 } from "../src/session/internal/artifact-group-store";
 import {
@@ -268,6 +270,48 @@ describe.skipIf(process.platform !== "linux")("hosted artifact attempts", () => 
 			);
 		});
 	}
+
+	it.serial("pins the single worker slot through inspection without listing or repairing the host", async () => {
+		const fixture = await issuedFixture();
+		const target = attemptTarget(fixture);
+		const writer = openHostedWorkerPublisher(target);
+		try {
+			const work = path.join(fixture.dirs.host, "artifact-work");
+			await plantCleanupEvidence(fixture.dirs.host);
+			const open = vi.spyOn(fs, "opendirSync");
+			const list = vi.spyOn(fs, "readdirSync");
+			const reap = vi.spyOn(fsp, "readdir");
+			const transaction = writer.publish(target.attemptId, slots);
+			const view = { ...fixture.target, generation: target.generation };
+			expect(inspectHostedWriterWork(view)).toMatchObject({
+				status: "located",
+				attemptId: target.attemptId,
+				inspection: { status: "committed", transaction },
+			});
+			for (const spy of [open, list, reap]) expect(spy).not.toHaveBeenCalledWith(fixture.dirs.host);
+			const proto = ManagedSessionDescendantStore.prototype;
+			const read = proto.readRangeExpectedSync;
+			let swapped = false;
+			vi.spyOn(proto, "readRangeExpectedSync").mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof read>
+			) {
+				const result = read.apply(this, args);
+				if (!swapped && args[0] === "0.commit") {
+					fs.copyFileSync(work, `${work}.next`, fs.constants.COPYFILE_EXCL);
+					fs.chmodSync(`${work}.next`, 0o600);
+					fs.renameSync(`${work}.next`, work);
+					swapped = true;
+				}
+				return result;
+			});
+			expect(inspectHostedWriterWork(view)).toEqual({ status: "unknown" });
+			expect(swapped).toBe(true);
+			expect(inspectHostedArtifactAttempt(target).status).toBe("committed");
+		} finally {
+			writer.close();
+		}
+	});
 
 	it.serial("skips JS cleanup scans for hosted reservation exchanges after issuance", async () => {
 		const fixture = await issuedFixture();

@@ -222,6 +222,81 @@ export function captureHostedArtifactState(input: HostedArtifactTarget) {
 	return { generation, nextId, check: pin(target, current, binding) };
 }
 
+// The single-flight worker keeps just its latest dispatch in the private host.
+// AWP1 | exclusive end (8) | attempt UUID (16) | count (1) | checksum (15).
+// This fits the 44-byte AtomicControl limit. The checksum detects damage or a
+// misplaced record, not rollback. Only the external host provides custody.
+const WORK = "artifact-work";
+const WORK_PREFIX = 29;
+
+function workRecord(generation: string, end: bigint, attemptId: string, count: number): Buffer {
+	const bytes = Buffer.alloc(CONTROL_BYTES);
+	bytes.write("AWP1");
+	bytes.writeBigUInt64BE(end, 4);
+	bytes.write(attemptId.replaceAll("-", ""), 12, 16, "hex");
+	bytes[28] = count;
+	crypto
+		.createHash("sha256")
+		.update(generation)
+		.update(bytes.subarray(0, WORK_PREFIX))
+		.digest()
+		.copy(bytes, WORK_PREFIX);
+	return bytes;
+}
+
+function pinWork(host: ManagedSessionDescendantStore, snapshot: ManagedFileSnapshot): void {
+	const current = readPrivate(host, WORK, CONTROL_BYTES);
+	if (!sameIdentity(snapshot.identity, current.identity) || !snapshot.bytes.equals(current.bytes))
+		throw new Error("artifact_work_changed");
+}
+
+/** Only for a freshly issued worker. Never reset the slot to open an old session. */
+export function issueHostedWorkerSlot(host: ManagedSessionDescendantStore, generation: string) {
+	host.assertArtifactNamespaceOwner();
+	const initial = workRecord(generation, 0n, "", 0);
+	host.publishNoReplaceSync(WORK, initial, "artifact-id-control");
+	let prior = readPrivate(host, WORK, CONTROL_BYTES);
+	if (!initial.equals(prior.bytes)) throw new Error("artifact_work_changed");
+	return {
+		claim(start: bigint, attemptId: string, count: number) {
+			if (
+				prior.bytes.readBigUInt64BE(4) !== start ||
+				!Number.isSafeInteger(count) ||
+				count < 1 ||
+				count > 64 ||
+				!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(attemptId)
+			)
+				throw new Error("invalid_artifact_work");
+			const next = workRecord(generation, start + BigInt(count), attemptId, count);
+			host.replaceExpected(WORK, next, prior, "witnessed-reservation");
+			const current = readPrivate(host, WORK, CONTROL_BYTES);
+			if (!next.equals(current.bytes)) throw new Error("artifact_work_changed");
+			prior = current;
+			return () => pinWork(host, current);
+		},
+	};
+}
+
+/** Decode the last request under an independently verified host generation. */
+export function captureHostedWorkerSlot(host: ManagedSessionDescendantStore, generation: string) {
+	const snapshot = readPrivate(host, WORK, CONTROL_BYTES);
+	const { bytes } = snapshot;
+	if (bytes.length !== CONTROL_BYTES) throw new Error("invalid_artifact_work");
+	const end = bytes.readBigUInt64BE(4);
+	const count = bytes[28];
+	const hex = bytes.toString("hex", 12, 28);
+	const attemptId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+	if (
+		!count ||
+		count > 64 ||
+		end < BigInt(count) ||
+		end > BigInt(Number.MAX_SAFE_INTEGER) + 1n ||
+		!workRecord(generation, end, attemptId, count).equals(bytes)
+	)
+		throw new Error("invalid_artifact_work");
+	return { attemptId, start: Number(end - BigInt(count)), count, end, check: () => pinWork(host, snapshot) };
+}
+
 /** Exclusive offline custody. Advance the host first; a torn reservation must stay fenced. */
 export async function reserveHostedArtifactIds(input: HostedArtifactTarget, count: number): Promise<number> {
 	return prepareHostedArtifactRange(input, count).reserve().start;

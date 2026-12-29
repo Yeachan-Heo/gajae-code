@@ -3145,6 +3145,7 @@ export class ManagedSessionDescendantStore {
 				next.length !== 44 ||
 				!(
 					(relativePath === "artifact-checkpoint" && role === "AHC1") ||
+					(relativePath === "artifact-work" && role === "AWP1") ||
 					(relativePath === "next-id" && (role === "AID3" || role === "AIW3"))
 				) ||
 				next.toString("latin1", 0, 4) !== role ||

@@ -7,6 +7,7 @@ import {
 	type ArtifactGroupBody,
 	type HostedArtifactAttemptTarget,
 	inspectHostedArtifactAttempt,
+	inspectHostedWriterWork,
 	publishHostedArtifactAttempt,
 } from "../src/session/internal/artifact-group-store";
 import {
@@ -245,7 +246,7 @@ function rejectReissue(hosted: HostedRoots, generation: string, attemptId: strin
 }
 
 const crashScript = `
-import { publishHostedArtifactAttempt } from "./artifact-group-store";
+import { openHostedWorkerPublisher, publishHostedArtifactAttempt } from "./artifact-group-store";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "./managed-session-storage";
 const open = (dir) => new ManagedSessionDescendantStore(managedDirectoryRoot(dir), dir);
 const hostDir = process.env.HOST_ROOT;
@@ -290,7 +291,7 @@ proto.replaceExpected = function (...args) {
 	const result = replace.apply(this, args);
 	const lane =
 		this === host
-			? "host"
+			? args[0] === "artifact-work" ? "work" : "host"
 			: this === witness
 				? "witness"
 				: this.dir === parentDir + "/artifacts-v2/control"
@@ -299,17 +300,20 @@ proto.replaceExpected = function (...args) {
 	if (lane && stop === lane + "-replace") kill();
 	return result;
 };
-publishHostedArtifactAttempt(target, [
+const slots = [
 	{ tool: "bash", bytes: Buffer.from("left") },
 	{ tool: "ssh", bytes: Buffer.from("right") },
-]);
+];
+if (process.env.USE_WORK_SLOT === "1") openHostedWorkerPublisher(target).publish(target.attemptId, slots);
+else publishHostedArtifactAttempt(target, slots);
 `;
 
 async function crashPublish(
-	stage: CrashStage,
+	stage: CrashStage | "work-replace",
 	hosted: HostedRoots,
 	generation: string,
 	attemptId: string,
+	worker = false,
 ): Promise<void> {
 	const child = Bun.spawn([process.execPath, "--no-env-file", "-e", crashScript], {
 		cwd: path.join(import.meta.dir, "../src/session/internal"),
@@ -324,6 +328,7 @@ async function crashPublish(
 			GENERATION: generation,
 			ATTEMPT_ID: attemptId,
 			STOP_AT: stage,
+			USE_WORK_SLOT: worker ? "1" : "0",
 		},
 		timeout: 10000,
 		killSignal: "SIGTERM",
@@ -343,6 +348,46 @@ afterEach(() => {
 });
 
 describe.skipIf(process.platform !== "linux")("hosted artifact group crash recovery", () => {
+	for (const stage of ["work-replace", ...scenarios.map(s => s.stage)] as const) {
+		it.serial(
+			`locates worker work without an attempt ID after SIGKILL at ${stage}`,
+			async () => {
+				const { hosted, generation } = await setupSession();
+				const attemptId = crypto.randomUUID();
+				await crashPublish(stage, hosted, generation, attemptId, true);
+				const scenario = scenarios.find(s => s.stage === stage);
+				const expected = scenario?.counters ?? [0n, 0n, 0n];
+				expect(await counters(hosted)).toEqual(expected);
+				expect(fs.existsSync(hostedTicketPath(hosted.host, generation, attemptId))).toBe(stage !== "work-replace");
+				const file = path.join(hosted.host, "artifact-work");
+				const before = await leafEvidence(file);
+				const reader = openTarget(hosted, true);
+				try {
+					const result = inspectHostedWriterWork({ ...reader, generation });
+					if (scenario?.checkpoint === "unknown") expect(result).toEqual({ status: "unknown" });
+					else {
+						expect(result).toMatchObject({
+							status: "located",
+							attemptId,
+							start: 0,
+							count: 2,
+							inspection: { status: scenario?.status ?? "unknown" },
+						});
+						if (result.status === "located")
+							expect(result.inspection).toEqual(
+								inspectHostedArtifactAttempt({ ...reader, generation, attemptId }),
+							);
+					}
+				} finally {
+					closeTarget(reader);
+				}
+				expect(await leafEvidence(file)).toEqual(before);
+				expect(await counters(hosted)).toEqual(expected);
+			},
+			15000,
+		);
+	}
+
 	for (const scenario of scenarios) {
 		it.serial(
 			`restarts read-only as ${scenario.status} after SIGKILL at ${scenario.stage} and refuses reissue`,
