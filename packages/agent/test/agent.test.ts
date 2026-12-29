@@ -661,6 +661,72 @@ describe("Agent", () => {
 		]);
 	});
 
+	it("keeps the run's model and credential when live state switches models mid-run", async () => {
+		const runModel = createMockModel({
+			id: "run-model",
+			provider: "run-provider",
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "switch-model", arguments: {} }] },
+				{ content: ["done"] },
+			],
+		});
+		const otherModel = createMockModel({
+			id: "other-model",
+			provider: "other-provider",
+			responses: [{ content: ["other"] }],
+		});
+		const observed: Array<{
+			model: string;
+			provider: string;
+			apiKey: string | undefined;
+			reasoning: SimpleStreamOptions["reasoning"];
+		}> = [];
+		const keyProviders: string[] = [];
+		const switchSchema = z.object({});
+		type SwitchDetails = Record<string, never>;
+		const switchTool: AgentTool<typeof switchSchema, SwitchDetails> = {
+			name: "switch-model",
+			label: "Switch model",
+			description: "Switches live state to another model",
+			parameters: switchSchema,
+			async execute() {
+				agent.setModel(otherModel);
+				agent.setThinkingLevel(ThinkingLevel.High);
+				return { content: [{ type: "text", text: "switched" }], details: {} };
+			},
+		};
+		const agent = new Agent({
+			initialState: {
+				model: runModel,
+				thinkingLevel: ThinkingLevel.Low,
+				tools: [switchTool],
+				messages: [],
+			},
+			getApiKey: async providerId => {
+				keyProviders.push(providerId);
+				return `key-for-${providerId}`;
+			},
+			streamFn: (model, context, options) => {
+				observed.push({
+					model: model.id,
+					provider: model.provider,
+					apiKey: options?.apiKey,
+					reasoning: options?.reasoning,
+				});
+				return (model === runModel ? runModel : otherModel).stream(model, context, options);
+			},
+		});
+
+		await agent.prompt("run");
+
+		expect(observed.map(item => item.provider)).toEqual(["run-provider", "run-provider"]);
+		expect(observed.map(item => item.model)).toEqual(["run-model", "run-model"]);
+		expect(observed.map(item => item.apiKey)).toEqual(["key-for-run-provider", "key-for-run-provider"]);
+		expect(observed.map(item => item.reasoning)).toEqual([ThinkingLevel.Low, ThinkingLevel.High]);
+		expect(keyProviders).toEqual(["run-provider", "run-provider"]);
+		expect(agent.state.model).toBe(otherModel);
+	});
+
 	it("re-reads thinking level for each model call within a run", async () => {
 		const toolSchema = z.object({ value: z.string() });
 		type Details = { value: string };

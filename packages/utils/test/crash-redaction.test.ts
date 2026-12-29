@@ -557,6 +557,195 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(result.endsWith("  ]\nError: keep")).toBe(true);
 	});
 
+	it("keeps folded credential scope for unindented opening braces", () => {
+		const input = 'password:\n{\nlabel: "secretValue"\n}\nError: diagnostic';
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("secretValue");
+			expect(output).toContain("Error: diagnostic");
+		}
+		const preserved = redactCrashSecretsPreservingLines(input);
+		expect(preserved.split("\n")).toHaveLength(input.split("\n").length);
+	});
+
+	it("masks through a paired apostrophe value after an earlier prose bracket", () => {
+		const input = "password:\n [\n O'Brien\n ] inside\nnote: hidden-sentinel-phrase']\nError: usefulDiagnostic";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("hidden-sentinel-phrase");
+			expect(output).not.toContain("inside");
+			expect(output).toContain("Error: usefulDiagnostic");
+		}
+	});
+
+	it("preserves diagnostics after a nested credential container with word-internal apostrophes", () => {
+		const input =
+			"password:\n  [\n    O'Brien,\n    [users']\n  ]\nError: usefulDiagnostic\n    at main (app.ts:2:3)";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("O'Brien");
+			expect(output).not.toContain("users'");
+			expect(output).toContain("Error: usefulDiagnostic");
+			expect(output).toContain("at main (app.ts:2:3)");
+		}
+	});
+
+	it("keeps historical v1 redaction identical for apostrophe YAML containers", () => {
+		const input = "label: ['tis\npassword: |\n v1-secret\n]";
+		const expected = "label: ['tis\npassword: |\n «redacted»\n]";
+		expect(redactCrashSecretsV1(input)).toBe(expected);
+		expect(redactCrashSecretsV1(input)).toBe(redactCrashSecretsV1Frozen(input));
+	});
+
+	it("masks truncated folded credential containers starting with elision apostrophes", () => {
+		for (const input of [
+			"password:\n  ['tis hiddenSecret\n]\nleakedSecret'",
+			"password:\n [\n 'tis\n ]\nlabel: secretValue'",
+		]) {
+			for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+				const output = redact(input);
+				expect(output).not.toContain("hiddenSecret");
+				expect(output).not.toContain("leakedSecret");
+				expect(output).not.toContain("secretValue");
+			}
+		}
+	});
+
+	it("masks YAML block-scalar bodies under a declined apostrophe quote opener", () => {
+		const input = "label: ['tis\npassword: |\n opaque-secret-tail\n]";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("opaque-secret-tail");
+			expect(output).toContain("password: |");
+		}
+	});
+
+	it("preserves unified-diff prefixes in unindented brace folded containers", () => {
+		for (const prefix of ["+", "-"]) {
+			const input = `${prefix}password:\n${prefix}{\n${prefix}O'Brien\n${prefix}}\n${prefix}Error: usefulDiagnostic`;
+			const output = redactCrashSecrets(input);
+			expect(output).not.toContain("O'Brien");
+			expect(output).toContain(`${prefix}Error: usefulDiagnostic`);
+			expect(output.split("\n")).toHaveLength(5);
+			expect(output.split("\n").every(line => line.startsWith(prefix))).toBe(true);
+			const preserved = redactCrashSecretsPreservingLines(input);
+			expect(preserved).not.toContain("O'Brien");
+			expect(preserved).toContain(`${prefix}Error: usefulDiagnostic`);
+			expect(preserved.split("\n")).toHaveLength(5);
+			expect(preserved).toContain(`${prefix}«redacted»`);
+		}
+	});
+
+	it("preserves diagnostics after a supplementary-plane word letter before an apostrophe", () => {
+		const input = "password:\n  [\n    𝐎'Brien\n  ]\nError: can't load usefulDiagnostic\n    at main (app.ts:2:3)";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("𝐎'Brien");
+			expect(output).toContain("Error: can't load usefulDiagnostic");
+			expect(output).toContain("at main (app.ts:2:3)");
+		}
+	});
+
+	it("redacts repeated multiline credential containers without quadratic rescans", () => {
+		const input = "password: [\n 'hello',\n]\n".repeat(4000);
+		const startedAt = performance.now();
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("hello");
+		}
+		expect(performance.now() - startedAt).toBeLessThan(1_000);
+	});
+
+	it("keeps definite single-quoted values opaque in truncated containers", () => {
+		const input = "password:\n [\n 'first]\nlabel: secretValue'\nError: diagnostic";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("secretValue");
+			expect(output).not.toContain("first");
+		}
+	});
+
+	it("redacts truncated quoted containers without quadratic suffix scans", () => {
+		const input = "password:\n [\n" + " 'hello',\n".repeat(16_000);
+		const startedAt = performance.now();
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("hello");
+		}
+		expect(performance.now() - startedAt).toBeLessThan(1_000);
+	});
+
+	it("redacts truncated containers with many elision words without quadratic quote scans", () => {
+		const input = `password:\n [\n${" 'tis,\n".repeat(8_000)}`;
+		const startedAt = performance.now();
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("tis");
+		}
+		expect(performance.now() - startedAt).toBeLessThan(1_000);
+	});
+
+	it("masks elision containers when a closing quote is followed by a suffix", () => {
+		const input = "password:\n [\n 'tis\n ]\nlabel: secretValue'suffix\nError: diagnostic";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("secretValue");
+			expect(output).not.toContain("suffix");
+		}
+	});
+
+	it("redacts folded apostrophes before a nested container without quadratic opener scans", () => {
+		const input = `password:\n [\n${" O'Brien,\n".repeat(8_000)} [users'],\n]\n]\nError: diagnostic`;
+		const startedAt = performance.now();
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("O'Brien");
+			expect(output).not.toContain("users'");
+			expect(output).toContain("Error: diagnostic");
+		}
+		expect(performance.now() - startedAt).toBeLessThan(1_000);
+	});
+
+	it("keeps multiline definite quoted values opaque in truncated containers", () => {
+		const input = "password:\n [\n 'first\n ]\nlabel: secretValue'\nError: diagnostic";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("secretValue");
+			expect(output).not.toContain("first");
+		}
+	});
+
+	it("redacts single-line quoted lists without quadratic closer scans", () => {
+		const input = "password:\n [\n " + "'hello', ".repeat(64_000) + "]\nError: diagnostic";
+		const startedAt = performance.now();
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("hello");
+		}
+		expect(performance.now() - startedAt).toBeLessThan(1_000);
+	});
+
+	it("keeps ambiguous apostrophe lookahead linear across same-line closing brackets", () => {
+		const input = "password:\n [\n O'Brien\n " + "] ".repeat(32_000) + "\n]\nError: diagnostic";
+		const startedAt = performance.now();
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("O'Brien");
+			expect(output).toContain("Error: diagnostic");
+		}
+		expect(performance.now() - startedAt).toBeLessThan(1_000);
+	});
+
+	it("redacts many same-line containers without quadratic line scans", () => {
+		const input = "password: ['hello'], ".repeat(32_000);
+		const startedAt = performance.now();
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("hello");
+		}
+		expect(performance.now() - startedAt).toBeLessThan(1_000);
+	});
+
 	it("continues the enclosing header after a nested header ends at a diagnostic", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			for (const prefix of ["", "-", "+"]) {

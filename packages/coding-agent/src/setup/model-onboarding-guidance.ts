@@ -74,13 +74,14 @@ export class ModelUnavailableError extends Error {
 	readonly code = MODEL_UNAVAILABLE_CODE;
 	readonly errorKind = "local_dispatch_refusal" as const;
 
-	constructor(model: { provider: string; id: string }) {
+	constructor(model: { provider: string; id: string }, message?: string) {
 		const { provider, id } = model;
 		const unsafe = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 		super(
-			unsafe.test(provider) || unsafe.test(id)
-				? MODEL_UNAVAILABLE_RECOVERY_MESSAGE
-				: `Provider configuration changed. Model ${provider}/${id} is no longer available with the current configuration. Choose the model again.`,
+			message ??
+				(unsafe.test(provider) || unsafe.test(id)
+					? MODEL_UNAVAILABLE_RECOVERY_MESSAGE
+					: `Provider configuration changed. Model ${provider}/${id} is no longer available with the current configuration. Choose the model again.`),
 		);
 		this.name = "ModelUnavailableError";
 		markLocalDispatchRefusalError(this);
