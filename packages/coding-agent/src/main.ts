@@ -118,6 +118,7 @@ import {
 	discoverAuthStorage,
 } from "./sdk/session";
 import type { ResumeSessionIdentity } from "./sdk/session-readonly/storage";
+import type { SpawnRelationV1 } from "./sdk/subsession-relation";
 import type { AgentSession } from "./session/agent-session";
 import {
 	ManagedAppendIdentityMismatchError,
@@ -1790,6 +1791,7 @@ export async function createSessionManager(
 	surface: SessionOwnerSurface = sessionOwnerSurface(),
 	startup: SessionStartupNotices = STDERR_STARTUP_NOTICES,
 	loadSettingsForScope: typeof Settings.loadForScope = Settings.loadForScope,
+	options?: { spawnProvenance?: SpawnRelationV1 },
 ): Promise<SessionManager | undefined> {
 	// `gjc acp` never builds an agent here: its sessions run in broker-launched hosts, or in the
 	// process that owns them. A persisting manager would open, and claim, a session it never uses.
@@ -2131,6 +2133,7 @@ export async function createSessionManager(
 		undefined,
 		ownership,
 		parsed.confine === true,
+		options,
 	);
 }
 

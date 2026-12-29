@@ -2769,6 +2769,7 @@
 						"contextdev",
 						"tinyfish",
 						"searchapi",
+						"serpapi",
 						"webrouter"
 					],
 					"default": "auto"
@@ -2801,6 +2802,7 @@
 							"contextdev",
 							"tinyfish",
 							"searchapi",
+							"serpapi",
 							"webrouter"
 						]
 					},
@@ -3269,6 +3271,7 @@
 						"contextdev",
 						"tinyfish",
 						"searchapi",
+						"serpapi",
 						"webrouter"
 					],
 					"description": "Provider for web search tool",

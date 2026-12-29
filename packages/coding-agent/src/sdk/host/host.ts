@@ -3,7 +3,11 @@ import { AUTOROUTING_INACTIVE_WARNING } from "../../config/autorouting-contract"
 import { isFileLockAcquireTimeout } from "../../config/file-lock";
 import { findOperatorMessage } from "../../session/operator-error-message";
 import type { ParentCapabilityAnswer, ParentCapabilityChallenge } from "../broker/parent-capability";
-import { type InheritedContextGate, SCOPED_SEED_ABORT_OPERATION } from "../inherited-context";
+import {
+	INHERITED_CONTEXT_INSTALL_V2,
+	type InheritedContextGate,
+	SCOPED_SEED_ABORT_OPERATION,
+} from "../inherited-context";
 import {
 	EXECUTION_APPROVAL_PROOF_FIELD,
 	markVerifiedExecutionApproval,
@@ -917,6 +921,8 @@ export class SessionSdkHost {
 					break;
 				}
 				case "parent_capability_verify": {
+					const capabilities = this.#options.connectionCapabilities?.(connectionId);
+					const contextVersion = capabilities?.has(INHERITED_CONTEXT_INSTALL_V2) ? 2 : 1;
 					let result: ParentCapabilityAnswer = { ok: false, nonce: "", epoch: "" };
 					try {
 						result =
@@ -927,6 +933,7 @@ export class SessionSdkHost {
 								capability: frame.capability,
 								cwd: frame.cwd,
 								contextRequired: frame.contextRequired,
+								contextVersion,
 							})) ?? result;
 					} catch {
 						// Verification failures never expose callback or credential payloads.

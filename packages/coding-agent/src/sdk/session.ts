@@ -316,6 +316,7 @@ import {
 	credentialStoreFingerprint,
 	filterInheritedContextTools,
 	type InheritedContextGate,
+	inheritedContextProcessExecution,
 } from "./inherited-context";
 import { JobObservation, JobObservationError } from "./job-observation";
 import { createSessionLifecycleService } from "./lifecycle/client";
@@ -332,6 +333,7 @@ import {
 	type SdkStartupCapability,
 } from "./startup-capability";
 import { bindSessionSubsessions, sessionSubsessions } from "./subsession-bootstrap";
+import type { SpawnRelationV1 } from "./subsession-relation";
 
 export type { AutomationToolName, AutomationTools } from "../tools";
 
@@ -603,6 +605,8 @@ export interface CreateAgentSessionOptions {
 	inheritedContext?: InheritedContextGate;
 	/** Broker-owned temporary session; retained on runtime registration. */
 	ephemeral?: boolean;
+	/** @internal Durable hosted-child provenance written into a fresh session header. */
+	spawnProvenance?: SpawnRelationV1;
 	/** Working directory for project-local discovery. Default: getProjectDir() */
 	cwd?: string;
 	/** Global config directory. Default: ~/.gjc/agent */
@@ -2362,10 +2366,17 @@ async function createRegisteredSession(
 			(await logger.time("sessionManager", async () => {
 				// The mode comes from this session's settings, like createSessionManager's: a broker-launched
 				// host or an embedding may have no global Settings.
-				return SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir), undefined, {
-					surface: options.owner?.surface ?? sessionOwnerSurface(),
-					mode: sessionOwnershipModeFor(settings.getGlobal("session.ownership.mode")),
-				});
+				return SessionManager.create(
+					cwd,
+					SessionManager.managedDestination(cwd, agentDir),
+					undefined,
+					{
+						surface: options.owner?.surface ?? sessionOwnerSurface(),
+						mode: sessionOwnershipModeFor(settings.getGlobal("session.ownership.mode")),
+					},
+					false,
+					options.spawnProvenance === undefined ? undefined : { spawnProvenance: options.spawnProvenance },
+				);
 			}));
 		liveSessionManager = sessionManager;
 		// List the root before anything runs host git: a resumed root may already hold
@@ -5374,10 +5385,11 @@ async function createRegisteredSession(
 					);
 					if (credentialRowId === undefined)
 						throw new Error("Hosted children require a bound persisted credential row.");
+					const parentToolNames = session.getActiveToolNames();
 					const activeToolNames = filterInheritedContextTools(
-						session
-							.getActiveToolNames()
-							.filter(name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps)),
+						parentToolNames.filter(
+							name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps),
+						),
 					);
 					const mcpToolEntries: Array<[string, string]> = [];
 					for (const name of activeToolNames) {
@@ -5392,7 +5404,7 @@ async function createRegisteredSession(
 						mcpToolEntries.push([name, identity]);
 					}
 					return {
-						version: 1,
+						version: 2,
 						agentDir,
 						auth: "persisted",
 						authStore: credentialStoreFingerprint(session.credentialStoreIdentity),
@@ -5408,6 +5420,7 @@ async function createRegisteredSession(
 								session.sdkPermissionMode !== "allow",
 						),
 						plan: session.getPlanModeState()?.enabled === true,
+						processExecution: inheritedContextProcessExecution(parentToolNames),
 					};
 				},
 			);
@@ -7848,6 +7861,50 @@ async function createRegisteredSession(
 					allowPersistedChildren,
 					grant,
 					jobs,
+					renewGrant: async () => {
+						if (
+							!subsessionsActive ||
+							parentHostStopped ||
+							!hasSession ||
+							session.isDisposed ||
+							sessionManager.getSessionId() !== parentSessionId
+						)
+							return undefined;
+						try {
+							const nextGrant = await createParentGrant(sessionCwd);
+							if (
+								!subsessionsActive ||
+								parentHostStopped ||
+								!hasSession ||
+								session.isDisposed ||
+								sessionManager.getSessionId() !== parentSessionId
+							) {
+								nextGrant.revoke();
+								return undefined;
+							}
+							return nextGrant;
+						} catch (error) {
+							logger.warn("Failed to renew subsession authority after parent Broker loss", {
+								cwd: sessionCwd,
+								error: safeErrorForLog(error),
+							});
+							return undefined;
+						}
+					},
+					activateGrant: nextGrant => {
+						if (
+							!subsessionsActive ||
+							parentHostStopped ||
+							!hasSession ||
+							session.isDisposed ||
+							sessionManager.getSessionId() !== parentSessionId
+						)
+							return false;
+						const previousGrant = parentCapabilityGrant;
+						parentCapabilityGrant = nextGrant;
+						if (previousGrant && previousGrant !== nextGrant) previousGrant.revoke();
+						return true;
+					},
 				});
 			subsessionsActive = true;
 			closeSubsessions = bindSubsessions(parentCapabilityGrant, cwd);

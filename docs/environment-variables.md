@@ -164,6 +164,7 @@ These are consumed via `getEnvApiKey()` (`packages/ai/src/stream.ts`) unless not
 | `HARYAI_API_KEY`                | HaryAI auth                                      | Using the `haryai` provider preset                             | Create at https://haryai.com/en/dashboard                                                           |
 | `VOIGHT_API_KEY`                | Voight auth                                      | Using the `voight` provider preset                             | Create at https://dashboard.voight.xyz/keys                                                         |
 | `OAKLM_API_KEY`                 | OakLM auth                                       | Using the `oaklm` provider preset                              | Create in the OakLM console: https://oaklm.com/docs                                                 |
+| `TRUSTEDROUTER_API_KEY`         | TrustedRouter auth                               | Using the `trustedrouter` provider preset                      | Create at https://trustedrouter.com/console/api-keys                                                |
 | `KILO_API_KEY`                  | Kilo auth                                        | Using Kilo models                                              |                                                                                                     |
 | `OLLAMA_CLOUD_API_KEY`          | Ollama Cloud auth                                | Using `ollama-cloud` provider                                  |                                                                                                     |
 | `GITLAB_TOKEN`                  | GitLab Duo auth                                  | Using `gitlab-duo` provider                                    |                                                                                                     |
@@ -509,6 +510,7 @@ OAuth host chain: `KIMI_CODE_OAUTH_HOST` → `KIMI_OAUTH_HOST` → `https://auth
 | `CONTEXT_DEV_API_KEY`                               | Context.dev search provider                                   |
 | `TINYFISH_API_KEY`                                  | TinyFish search provider                                      |
 | `SEARCHAPI_API_KEY`                                 | SearchApi search provider                                     |
+| `SERPAPI_API_KEY`                                   | SerpApi Google search provider                                |
 | `SEARXNG_ENDPOINT`, `SEARXNG_TOKEN`                 | SearXNG endpoint and optional bearer token                    |
 | `SEARXNG_BASIC_USERNAME`, `SEARXNG_BASIC_PASSWORD`  | SearXNG HTTP Basic Auth credentials                           |
 
