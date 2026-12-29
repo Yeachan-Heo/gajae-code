@@ -70,7 +70,7 @@ import { loadCapability, reset as resetCapabilities } from "../capability";
 import { type Rule, ruleCapability, setActiveRules } from "../capability/rule";
 import type { SourceMeta } from "../capability/types";
 import { AUTOROUTING_INACTIVE_WARNING } from "../config/autorouting-contract";
-import { withFileLock } from "../config/file-lock";
+import { FileLockAcquireError, isPersistentLockFailure, withFileLock } from "../config/file-lock";
 import { providerConfigGeneration, providerReloadPending } from "../config/internal/provider-commit";
 import { isAuthenticatedOrKeyless } from "../config/model-auth";
 import {
@@ -1793,6 +1793,19 @@ function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: 
 		lookupAliasExists: modelRegistry.lookupAliasExists?.bind(modelRegistry),
 		clearCanonicalVariant: modelRegistry.clearCanonicalVariant?.bind(modelRegistry),
 	};
+}
+
+/** Provider config lock contention during saved-model restore; reported as a startup outcome, not a crash. */
+export class ModelSettingsLockedError extends Error {
+	readonly code = "model_settings_locked";
+
+	constructor(
+		message: string,
+		readonly retryable: boolean,
+	) {
+		super(message);
+		this.name = "ModelSettingsLockedError";
+	}
 }
 
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
@@ -7735,18 +7748,31 @@ async function createRegisteredSession(
 		if (restoreConfig && crossProviderFallback && model && !modelFromSavedChain && !deferredUnrelatedFallback) {
 			// Do not wait on a setup writer that may itself need the registry.
 			// Recheck after the async lock release as well as under the writer lock.
-			await withFileLock(
-				path.resolve(restoreConfig),
-				async () => {
-					if (!modelRegistry.isModelsConfigUnchanged(modelRegistry.getLoadedModelsConfigMtime())) {
-						throw new Error(
-							"Saved model provider configuration changed during startup. Retry the session restore.",
+			try {
+				await withFileLock(
+					path.resolve(restoreConfig),
+					async () => {
+						if (!modelRegistry.isModelsConfigUnchanged(modelRegistry.getLoadedModelsConfigMtime())) {
+							throw new Error(
+								"Saved model provider configuration changed during startup. Retry the session restore.",
+							);
+						}
+						assertFallbackConfigCurrent();
+					},
+					{ retries: 1 },
+				);
+			} catch (error) {
+				if (error instanceof FileLockAcquireError) {
+					if (isPersistentLockFailure(error)) {
+						throw new ModelSettingsLockedError(
+							"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
+							false,
 						);
 					}
-					assertFallbackConfigCurrent();
-				},
-				{ retries: 1 },
-			);
+					throw new ModelSettingsLockedError("Model settings are being saved; try again in a moment.", true);
+				}
+				throw error;
+			}
 			assertFallbackConfigCurrent();
 		}
 		if (deferredUnrelatedFallback && model && !modelFromSavedChain) {
