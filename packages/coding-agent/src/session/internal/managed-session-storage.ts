@@ -2968,6 +2968,7 @@ export class ManagedSessionDescendantStore {
 		relativePath: string,
 		bytes: Uint8Array,
 		modeOrOnPublished?: "artifact-id-control" | ((identity: ManagedFileSnapshot["identity"]) => void),
+		onPublicationAttempt?: () => void,
 	): void {
 		this.#beforeMutation();
 		const resolved = this.#resolve(relativePath);
@@ -2976,7 +2977,7 @@ export class ManagedSessionDescendantStore {
 			typeof modeOrOnPublished === "function" ? "capture" : modeOrOnPublished;
 		this.#assertBound();
 		if (this.#authority) {
-			const published = this.#publishRetainedNoReplace(this.#relative(resolved), bytes, mode);
+			const published = this.#publishRetainedNoReplace(this.#relative(resolved), bytes, mode, onPublicationAttempt);
 			onPublished?.(published);
 		} else {
 			const published = publishManagedFileOrReceiptSync(
@@ -2985,6 +2986,7 @@ export class ManagedSessionDescendantStore {
 				this.#root,
 				this.#policy,
 				this.#subtreeRoot,
+				onPublicationAttempt,
 			);
 			onPublished?.(published);
 		}
@@ -3455,6 +3457,7 @@ export class ManagedSessionDescendantStore {
 		relative: string,
 		bytes: Uint8Array,
 		mode?: "capture" | "artifact-id-control",
+		onPublicationAttempt?: () => void,
 	): ManagedFileSnapshot["identity"] {
 		if (!this.#authority) throw new Error("Managed descendant authority is unavailable");
 		const capturePublished = mode === "capture";
@@ -3501,6 +3504,7 @@ export class ManagedSessionDescendantStore {
 				digest,
 			);
 			if (!synced.ok) throw new Error(synced.code ?? "managed_publish_fsync_failed");
+			onPublicationAttempt?.();
 			renameAttempted = true;
 			const published = rename.call(
 				this.#authority,
@@ -5098,6 +5102,7 @@ function publishManagedFileOrReceiptSync(
 	root: ManagedDirectoryRoot | undefined,
 	policy: ManagedSessionSecurityPolicy,
 	subtree?: ManagedDirectoryRoot,
+	onPublicationAttempt?: () => void,
 ): ManagedFileSnapshot["identity"] {
 	if (bytes.byteLength > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("content_too_large");
 	const parent = typeof target === "string" ? path.dirname(target) : target.parent;
@@ -5149,6 +5154,7 @@ function publishManagedFileOrReceiptSync(
 				: replacementReceiptPath(parent, target.predecessor, publishedIdentity, "receipt-pending");
 		if (root) assertManagedDirectoryRoot(root);
 		if (subtree) assertManagedDirectoryRoot(subtree);
+		onPublicationAttempt?.();
 		outcome = classifyNativePublishOutcome(nativeSessionStorage().renameNoReplacePath(staging, destination));
 		if (renameFlagsUnsupported(outcome)) {
 			if (root) assertManagedDirectoryRoot(root);

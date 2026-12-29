@@ -1,9 +1,12 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, vi } from "bun:test";
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as natives from "@gajae-code/natives";
 import { forkEmbeddedSession } from "../src/sdk";
-import { SessionManager } from "../src/session/session-manager";
+import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
+import { SessionManager, SessionNearLimitRewriteError } from "../src/session/session-manager";
 import { probeSessionOwners } from "../src/session/session-ownership";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -273,4 +276,87 @@ test("unissued explicit first-turn branches release only their own empty tree af
 	expect((await fork.closeStrict()).kind).toBe("closed");
 	fork.discardReservedForkArtifacts();
 	await expect(fs.stat(root)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+test("failed explicit reservation cleanup preserves a file added after its empty snapshot", async () => {
+	const { cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({ file, cwd, directory: cwd });
+	cleanups.push(() => fork.close().catch(() => {}));
+	const realSnapshot = natives.snapshotDirectoryTree;
+	const realRename = natives.renameNoReplacePath;
+	let snapshots = 0;
+	let intruder: string | undefined;
+	const snapshotSpy = vi.spyOn(natives, "snapshotDirectoryTree").mockImplementation(directory => {
+		const result = realSnapshot(directory);
+		if (directory.includes(".local-")) {
+			snapshots++;
+			if (snapshots === 2) {
+				intruder = path.join(directory, "local", "intruder.txt");
+				nodeFs.writeFileSync(intruder, "preserve");
+			}
+		}
+		return result;
+	});
+	const renameSpy = vi.spyOn(natives, "renameNoReplacePath").mockImplementation((source, destination) => {
+		if (typeof source === "string" && source.includes(".local-")) throw new Error("simulated_local_root_conflict");
+		return realRename(source, destination);
+	});
+	try {
+		await expect(fork.prepareBranchedSession(fork.getLeafId()!)).rejects.toThrow("simulated_local_root_conflict");
+		expect(intruder).toBeDefined();
+		expect(nodeFs.readFileSync(intruder!, "utf8")).toBe("preserve");
+	} finally {
+		snapshotSpy.mockRestore();
+		renameSpy.mockRestore();
+	}
+});
+
+test("managed reserved first write treats a pre-install store failure as not published", async () => {
+	const { agentDir, cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({ file, cwd, agentDir, managed: true as const });
+	cleanups.push(() => fork.close().catch(() => {}));
+	const stage = await fork.prepareNewSession({ parentSession: fork.getSessionFile() });
+	fork.commitPreparedNewSession(stage);
+	fork.appendMessage({
+		role: "user",
+		content: [{ type: "text", text: "first turn after reservation" }],
+		timestamp: 2,
+	});
+	const storeSpy = vi.spyOn(ManagedSessionDescendantStore.prototype, "publishNoReplaceSync").mockImplementation(() => {
+		throw new Error("managed_staging_exhausted");
+	});
+	try {
+		await expect(fork.ensureOnDisk()).rejects.toThrow("managed_staging_exhausted");
+		expect(fork.hasUncertainTranscriptWrite()).toBe(false);
+		expect(fork.getForkPublication()).toBeUndefined();
+	} finally {
+		storeSpy.mockRestore();
+	}
+});
+
+test("managed reserved near-limit first write keeps the compaction retry contract", async () => {
+	const { agentDir, cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({ file, cwd, agentDir, managed: true as const });
+	cleanups.push(() => fork.close().catch(() => {}));
+	const stage = await fork.prepareNewSession({ parentSession: fork.getSessionFile() });
+	fork.commitPreparedNewSession(stage);
+	fork.appendMessage({
+		role: "user",
+		content: [{ type: "text", text: "first turn after reservation" }],
+		timestamp: 2,
+	});
+	const storeSpy = vi.spyOn(ManagedSessionDescendantStore.prototype, "publishNoReplaceSync").mockImplementation(() => {
+		throw new Error("content_too_large");
+	});
+	try {
+		await expect(fork.ensureOnDisk()).rejects.toBeInstanceOf(SessionNearLimitRewriteError);
+		expect(fork.hasUncertainTranscriptWrite()).toBe(false);
+		expect(fork.getLatchedPersistenceFailure()).toBeUndefined();
+		expect(fork.getForkPublication()).toBeUndefined();
+		storeSpy.mockRestore();
+		await fork.ensureOnDisk();
+		expect(fork.getForkPublication()).toBeDefined();
+	} finally {
+		storeSpy.mockRestore();
+	}
 });

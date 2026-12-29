@@ -4821,6 +4821,22 @@ function isAuthorizedPendingCleanup(cleanupError: Error): boolean {
  * Returns undefined when the root is gone or authorized-pending; otherwise returns
  * a stable cleanup code the caller wraps with the original failure as `cause`.
  */
+function removeVerifiedForkStaging(
+	stagingDir: string,
+	verifiedSnapshot: native.NativeDirectoryTreeSnapshot,
+): string | undefined {
+	const removed = nativeSessionManager().exactRemoveDirectoryTree(stagingDir, verifiedSnapshot);
+	if (removed.ok) return undefined;
+	if (removed.code === "not_found") return undefined;
+	const cleanupPending =
+		removed.code === "cleanup_pending" &&
+		(removed.detachedPath ??
+			removed.retainedSuccessorPath ??
+			removed.retainedPlaceholderPath ??
+			removed.retainedUnknownPath) !== undefined;
+	return cleanupPending ? undefined : (removed.code ?? "staging_remove_failed");
+}
+
 function removeOwnedForkStaging(stagingDir: string, ownedRoot: native.NativeDirectoryTreeSnapshot): string | undefined {
 	let current: native.NativeDirectoryTreeResult;
 	try {
@@ -4836,16 +4852,7 @@ function removeOwnedForkStaging(stagingDir: string, ownedRoot: native.NativeDire
 	// now because they live inside a root we created; the ROOT must be the one we made.
 	if (current.snapshot.rootDev !== ownedRoot.rootDev || current.snapshot.rootIno !== ownedRoot.rootIno)
 		return "staging_identity_mismatch";
-	const removed = nativeSessionManager().exactRemoveDirectoryTree(stagingDir, current.snapshot);
-	if (removed.ok) return undefined;
-	if (removed.code === "not_found") return undefined;
-	const cleanupPending =
-		removed.code === "cleanup_pending" &&
-		(removed.detachedPath ??
-			removed.retainedSuccessorPath ??
-			removed.retainedPlaceholderPath ??
-			removed.retainedUnknownPath) !== undefined;
-	return cleanupPending ? undefined : (removed.code ?? "staging_remove_failed");
+	return removeVerifiedForkStaging(stagingDir, current.snapshot);
 }
 
 function managedFileSnapshotEquals(left: ManagedFileSnapshot | null, right: ManagedFileSnapshot | null): boolean {
@@ -5978,30 +5985,53 @@ function publishManagedForkTranscript(
 	try {
 		const content = `${entries.map(entry => JSON.stringify(persist(entry))).join("\n")}\n`;
 		bytes = Buffer.from(content, "utf8");
-		if (bytes.byteLength > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("content_too_large");
+		if (bytes.byteLength > MANAGED_ARTIFACT_MAX_FILE_BYTES)
+			throw new SessionNearLimitRewriteError({
+				transcriptBytes: bytes.byteLength,
+				capBytes: MANAGED_ARTIFACT_MAX_FILE_BYTES,
+			});
 		store.assertBound();
 		store.verifyRootSecurity();
 	} catch (error) {
 		throw markStagedPublicationFailure(error, "not_published");
 	}
-	onPublicationStarted?.();
+	let publicationAttempted = false;
 	try {
-		store.publishNoReplaceSync(path.basename(sessionFile), bytes, identity => {
-			onPublished?.({
-				publishedSha256: identity.sha256,
-				publishedIdentity: {
-					dev: identity.dev,
-					ino: identity.ino,
-					nlink: identity.nlink,
-					size: identity.size,
-					mtimeNs: identity.mtimeNs,
-					sha256: identity.sha256,
-				},
-			});
-		});
+		store.publishNoReplaceSync(
+			path.basename(sessionFile),
+			bytes,
+			identity => {
+				onPublished?.({
+					publishedSha256: identity.sha256,
+					publishedIdentity: {
+						dev: identity.dev,
+						ino: identity.ino,
+						nlink: identity.nlink,
+						size: identity.size,
+						mtimeNs: identity.mtimeNs,
+						sha256: identity.sha256,
+					},
+				});
+			},
+			() => {
+				publicationAttempted = true;
+				onPublicationStarted?.();
+			},
+		);
 	} catch (error) {
-		const definiteRefusal = error instanceof ManagedPublishError && error.stagingCleanupSafe;
-		throw markStagedPublicationFailure(error, definiteRefusal ? "not_published" : "unknown");
+		let nearLimit: SessionNearLimitRewriteError | undefined;
+		if (error instanceof SessionNearLimitRewriteError) nearLimit = error;
+		else if (error instanceof Error && error.message === "content_too_large")
+			nearLimit = new SessionNearLimitRewriteError({
+				transcriptBytes: bytes.byteLength,
+				capBytes: MANAGED_ARTIFACT_MAX_FILE_BYTES,
+			});
+		const normalized = nearLimit ?? error;
+		const definiteRefusal =
+			nearLimit !== undefined ||
+			!publicationAttempted ||
+			(error instanceof ManagedPublishError && error.stagingCleanupSafe);
+		throw markStagedPublicationFailure(normalized, definiteRefusal ? "not_published" : "unknown");
 	}
 }
 
@@ -22372,7 +22402,7 @@ export class SessionManager {
 							local.dev === issuedLocal.dev &&
 							local.ino === issuedLocal.ino
 						: exactShape && entries.length === 1;
-					if (matchesIssued) removeOwnedForkStaging(staging, cleanup);
+					if (matchesIssued) removeVerifiedForkStaging(staging, cleanup);
 				}
 			}
 			throw error;
