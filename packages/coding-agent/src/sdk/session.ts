@@ -7319,7 +7319,10 @@ async function createRegisteredSession(
 			};
 			// A slash can also belong to a raw model id. The scalar persisted by the
 			// resolver disambiguates aliases and routes whose prefix isn't a provider.
-			const savedProvider = knownProvider(head?.provider) ?? knownProvider(concrete?.provider);
+			// A materialization receipt supersedes the old scalar with the settings chain.
+			const savedProvider =
+				knownProvider(head?.provider) ??
+				(interruptedMaterialization ? undefined : knownProvider(concrete?.provider));
 			if (!savedProvider) {
 				unrelatedFallbackEvidenceMissing = !head || head.provider.toLowerCase() === "pi";
 			} else if (model.provider.toLowerCase() !== savedProvider.toLowerCase()) {
