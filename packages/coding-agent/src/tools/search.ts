@@ -13,7 +13,11 @@ import { parseInternalUrl } from "../internal-urls/parse";
 import { InternalUrlRouter } from "../internal-urls/router";
 import type { Theme } from "../modes/theme/theme";
 import { searchAcceptedArtifacts } from "../session/internal/accepted-artifact-search";
-import { artifactDiscoveryFor, guardDiscoveryDelivery } from "../session/internal/artifact-discovery";
+import {
+	artifactDiscoveryFor,
+	guardDiscoveryDelivery,
+	takeDiscoveryDeliveryCheck,
+} from "../session/internal/artifact-discovery";
 import { DEFAULT_MAX_COLUMN, type TruncationResult, truncateHead } from "../session/streaming-output";
 import { Ellipsis, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
@@ -380,9 +384,10 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 					const output = toolResult<SearchToolDetails>({ displayContent: text })
 						.text(wrapUntrustedContent(text))
 						.done();
-					if (!grant.scope.isCurrent()) throw new Error("artifact_search_scope_revoked");
+					const check = "owner" in grant.scope.target ? takeDiscoveryDeliveryCheck(result) : grant.scope.isCurrent;
+					if (!check?.()) throw new Error("artifact_search_scope_revoked");
 					throwIfSearchCancelled();
-					guardDiscoveryDelivery(output, grant.scope.isCurrent);
+					guardDiscoveryDelivery(output, check);
 					return output;
 				} catch {
 					throwIfSearchCancelled();

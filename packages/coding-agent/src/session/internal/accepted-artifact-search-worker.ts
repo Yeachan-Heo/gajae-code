@@ -2,7 +2,12 @@ import { isDeepStrictEqual } from "node:util";
 import * as threads from "node:worker_threads";
 import type { AcceptedSearchRequest, AcceptedSearchResult } from "./accepted-artifact-search";
 import { ApprovedArtifactSearch } from "./approved-artifact-search";
-import { type ArtifactAcceptanceTarget, inspectAcceptedArtifactGroup } from "./artifact-acceptance";
+import {
+	type ArtifactAcceptanceTarget,
+	type HostedArtifactAcceptanceTarget,
+	inspectAcceptedArtifactGroup,
+	inspectAcceptedHostedArtifactGroup,
+} from "./artifact-acceptance";
 import { readCommittedArtifactReadOnly } from "./artifact-group-store";
 import { readArtifactSessionReceipt } from "./artifact-issuance-receipt";
 import { ARTIFACT_SEARCH_MAX_BODY_BYTES } from "./artifact-search-index";
@@ -13,10 +18,18 @@ if (!port) throw new Error("artifact_search_requires_worker");
 
 async function search(
 	request: AcceptedSearchRequest,
-	target: ArtifactAcceptanceTarget,
+	target: ArtifactAcceptanceTarget | HostedArtifactAcceptanceTarget,
 ): Promise<AcceptedSearchResult | null> {
-	const { parent, witness, sessionId, generation } = target;
-	const group = await inspectAcceptedArtifactGroup(target);
+	const { parent, witness, sessionId, generation } = "owner" in target ? target.owner : target;
+	// The caller terminates this disposable worker on revocation. The owner's
+	// local AbortSignal is not a transferable capability.
+	const lifetime = new AbortController();
+	port?.once("close", () => lifetime.abort());
+	const inspect =
+		"owner" in target
+			? () => inspectAcceptedHostedArtifactGroup(target, lifetime.signal)
+			: () => inspectAcceptedArtifactGroup(target);
+	const group = await inspect();
 	if (!group || !isDeepStrictEqual(group.transaction, request.transaction)) return null;
 	const binding = readArtifactSessionReceipt(parent, witness, sessionId);
 	if (binding.generation !== generation) return null;
@@ -36,6 +49,10 @@ async function search(
 			parent.assertBound();
 			witness.assertBound();
 			target.transcripts.assertBound();
+			if ("owner" in target) {
+				target.owner.host.assertBound();
+				target.owner.transcripts.assertBound();
+			}
 			return true;
 		},
 		readApproved: (owner, id) => {
@@ -55,7 +72,7 @@ async function search(
 			await index.drain();
 		}
 		const result = index.search(request.query);
-		return isDeepStrictEqual(group, await inspectAcceptedArtifactGroup(target)) ? result : null;
+		return isDeepStrictEqual(group, await inspect()) ? result : null;
 	} finally {
 		index.close();
 	}
@@ -78,16 +95,21 @@ port.once("message", async (request: AcceptedSearchRequest) => {
 	}
 	try {
 		const { sessionId, generation, attemptId, name, transcriptId } = request;
-		const target = {
-			parent: open(request.parent),
-			witness: open(request.witness),
-			transcripts: open(request.transcripts),
-			sessionId,
-			generation,
-			attemptId,
-			name,
-			transcriptId,
-		};
+		const owner = { parent: open(request.parent), witness: open(request.witness), sessionId, generation, attemptId };
+		const child = { transcripts: open(request.transcripts), name, transcriptId };
+		const { hosted } = request;
+		const target =
+			hosted === null
+				? { ...owner, ...child }
+				: {
+						...child,
+						owner: {
+							...owner,
+							host: open(hosted.host),
+							transcripts: open(hosted.transcripts),
+							name: hosted.name,
+						},
+					};
 		port.postMessage(await search(request, target));
 	} catch {
 		// Never forward private file names, transcript details, or raw reader errors.

@@ -38,7 +38,16 @@ export function bindArtifactDiscovery(session: ToolSession, input: AcceptedArtif
 	grants.set(session, null);
 	const epoch = session.getSessionIdentityGeneration?.();
 	const cwd = session.cwd;
-	const target = { ...input.target };
+	const source = input.target;
+	const target: AcceptedArtifactSearchScope["target"] =
+		"owner" in source
+			? {
+					owner: Object.freeze({ ...source.owner }),
+					transcripts: source.transcripts,
+					name: source.name,
+					transcriptId: source.transcriptId,
+				}
+			: { ...source };
 	const transcript = path.join(target.transcripts.dir, target.name);
 	const current = input.isCurrent;
 	const controller = new AbortController();

@@ -1,12 +1,14 @@
 import { isEmbeddedCompiledModule } from "@gajae-code/utils/env";
-import type { ArtifactAcceptanceTarget } from "./artifact-acceptance";
+import type { ArtifactAcceptanceTarget, HostedArtifactAcceptanceTarget } from "./artifact-acceptance";
+import { guardDiscoveryDelivery } from "./artifact-discovery";
 import { type ArtifactGroupIdentity, validateArtifactGroupIdentity } from "./artifact-group-record";
+import { captureHostedArtifactState } from "./artifact-host-checkpoint";
 import type { ManagedDirectoryRoot } from "./managed-session-storage";
 
 /** Trusted, separately granted search permission for one final offline transaction.
  * Revoke when the session, final mapping, approval set or masking policy changes. */
 export interface AcceptedArtifactSearchScope {
-	readonly target: ArtifactAcceptanceTarget;
+	readonly target: ArtifactAcceptanceTarget | HostedArtifactAcceptanceTarget;
 	readonly transaction: ArtifactGroupIdentity;
 	readonly approvedIds: readonly number[];
 	readonly plainSecrets: readonly string[];
@@ -14,6 +16,11 @@ export interface AcceptedArtifactSearchScope {
 }
 
 export interface AcceptedSearchRequest {
+	readonly hosted: {
+		readonly host: ManagedDirectoryRoot;
+		readonly transcripts: ManagedDirectoryRoot;
+		readonly name: string;
+	} | null;
 	readonly parent: ManagedDirectoryRoot;
 	readonly witness: ManagedDirectoryRoot;
 	readonly transcripts: ManagedDirectoryRoot;
@@ -56,7 +63,14 @@ export async function searchAcceptedArtifacts(
 	signal.throwIfAborted();
 	if (active) throw new Error("artifact_search_busy");
 	const { target, isCurrent } = scope;
-	const { parent, witness, transcripts, sessionId, generation, attemptId, name, transcriptId } = target;
+	const { transcripts, name, transcriptId } = target;
+	const authority =
+		"owner" in target
+			? { kind: "hosted" as const, source: { ...target.owner } }
+			: { kind: "private" as const, source: target };
+	const owner = authority.kind === "hosted" ? authority.source : null;
+	const { parent, witness, sessionId, generation, attemptId } = authority.source;
+	let checkpoint: (() => void) | undefined;
 	const check = () => {
 		signal.throwIfAborted();
 		try {
@@ -64,6 +78,14 @@ export async function searchAcceptedArtifacts(
 			parent.verifyRootSecurity();
 			witness.verifyRootSecurity();
 			transcripts.verifyRootSecurity();
+			if (owner) {
+				if (checkpoint) checkpoint();
+				else {
+					const state = captureHostedArtifactState(owner);
+					if (state.generation !== generation) throw new Error("artifact_search_scope_revoked");
+					checkpoint = state.check;
+				}
+			}
 		} catch {
 			throw new Error("artifact_search_scope_revoked");
 		}
@@ -81,12 +103,19 @@ export async function searchAcceptedArtifacts(
 	)
 		throw new Error("artifact_search_refused");
 	if (
-		[sessionId, generation, attemptId, name, transcriptId].some(
+		[sessionId, generation, attemptId, name, transcriptId, ...(owner ? [owner.name] : [])].some(
 			value => typeof value !== "string" || value.length > 1024,
 		)
 	)
 		throw new Error("artifact_search_refused");
 	const request: AcceptedSearchRequest = {
+		hosted: owner
+			? {
+					host: owner.host.subtreeRootAuthority,
+					transcripts: owner.transcripts.subtreeRootAuthority,
+					name: owner.name,
+				}
+			: null,
 		parent: parent.subtreeRootAuthority,
 		witness: witness.subtreeRootAuthority,
 		transcripts: transcripts.subtreeRootAuthority,
@@ -138,5 +167,16 @@ export async function searchAcceptedArtifacts(
 	if (failure) throw failure.reason;
 	if (!response) throw new Error("artifact_search_refused");
 	check();
+	if (owner) {
+		// Keep the same checkpoint through the tool wrapper, never in serialized output.
+		guardDiscoveryDelivery(response, () => {
+			try {
+				check();
+				return true;
+			} catch {
+				return false;
+			}
+		});
+	}
 	return response;
 }

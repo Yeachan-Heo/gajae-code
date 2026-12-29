@@ -217,6 +217,15 @@ export async function inspectHostedArtifactAcceptance(
 	input: HostedArtifactAcceptanceTarget,
 	signal: AbortSignal,
 ): Promise<Acceptance> {
+	const group = await inspectAcceptedHostedArtifactGroup(input, signal);
+	return group && !signal.aborted ? { status: "accepted", transaction: group.transaction } : { status: "unknown" };
+}
+
+/** A hosted reader needs its own grant; never fall back to the witness-only decision. */
+export async function inspectAcceptedHostedArtifactGroup(
+	input: HostedArtifactAcceptanceTarget,
+	signal: AbortSignal,
+): Promise<AcceptedGroup | null> {
 	try {
 		const target = hostedTarget(input, signal);
 		const identity = await fingerprintArtifactTranscript(
@@ -227,9 +236,9 @@ export async function inspectHostedArtifactAcceptance(
 		);
 		const group = inspectDecision(target, identity);
 		signal.throwIfAborted();
-		return group ? { status: "accepted", transaction: group.transaction } : { status: "unknown" };
+		return group;
 	} catch {
-		return { status: "unknown" };
+		return null;
 	}
 }
 
