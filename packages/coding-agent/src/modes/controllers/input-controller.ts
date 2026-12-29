@@ -553,7 +553,6 @@ export class InputController {
 	#shouldClearComposerDraftInsteadOfWork(): boolean {
 		if (this.ctx.isBackgrounded) return false;
 		if (this.ctx.ui.getFocusedComponent?.() !== this.ctx.editor) return false;
-		if (this.ctx.editor.isShowingAutocomplete?.() === true) return false;
 		if (!this.#composerHasDraft() || !this.#hasActiveWorkForClear()) return false;
 		return true;
 	}

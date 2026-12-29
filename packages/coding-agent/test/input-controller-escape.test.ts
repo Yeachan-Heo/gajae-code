@@ -2127,7 +2127,7 @@ describe("InputController escape behavior", () => {
 		expect(editor.getText()).toBe("hidden draft");
 	});
 
-	it("keeps autocomplete popup precedence over clearing a draft during work", () => {
+	it("clears a draft with autocomplete showing while work runs, then aborts on the next Ctrl+C", () => {
 		const { ctx, editor, inputListeners, spies } = createContext();
 		(ctx.session as { isStreaming: boolean }).isStreaming = true;
 		editor.setText("Inspect this #");
@@ -2135,10 +2135,14 @@ describe("InputController escape behavior", () => {
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
+		// Autocomplete belongs to the composer: clear wins over abort and leaves the draft empty.
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+		expect(editor.getText()).toBe("");
+		expect(spies.abort).not.toHaveBeenCalled();
+		// The next press sees an empty composer and retains the work-abort path.
 		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
 		expect(spies.abort).toHaveBeenCalledTimes(1);
-		expect(spies.clearEditor).not.toHaveBeenCalled();
-		expect(editor.getText()).toBe("Inspect this #");
 	});
 
 	it("keeps BTW and inline hook input precedence over draft clearing", () => {

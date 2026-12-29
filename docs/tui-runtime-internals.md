@@ -240,7 +240,7 @@ Primary cancellation inputs:
 - `Escape` during active stream loader: restores queued messages to editor and aborts agent.
 - `Escape` during bash/python execution: aborts running command.
 - `Escape` during auto-compaction/retry: invokes dedicated abort methods through temporary escape handlers.
-- `Ctrl+C` with a focused composer draft while work runs: clear the draft only; empty composer while work runs: abort work; idle single press: clear editor; double press within 500ms: shutdown.
+- `Ctrl+C` with a focused composer draft while work runs: clear the draft (closing autocomplete and discarding pending completion results) only; empty composer while work runs: abort work; idle single press: clear editor; double press within 500ms: shutdown.
 
 Cancellation is state-conditional; same key can mean abort, mode-exit, selector trigger, or no-op depending on runtime state.
 
@@ -257,6 +257,6 @@ Throttled/debounced paths:
 
 - TUI rendering is tick-debounced (`requestRender` coalescing).
 - Loader animation is fixed-interval (80ms), each frame requesting render.
-- Editor autocomplete updates (inside `Editor`) use debounce timers, reducing recompute churn during typing.
+- Editor autocomplete updates (inside `Editor`) use debounce timers, reducing recompute churn during typing. External `setText()`/`clear()` cancels the timer and invalidates in-flight completion requests so stale results cannot reopen the popup.
 
 The runtime therefore mixes event-driven state transitions with bounded render cadence to keep interactivity responsive without repaint storms.

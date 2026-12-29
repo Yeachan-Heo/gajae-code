@@ -2973,3 +2973,74 @@ describe("Editor component", () => {
 		});
 	});
 });
+
+describe("External composer resets and autocomplete", () => {
+	it("closes the popup on setText and discards a delayed completion result", async () => {
+		const base = new CombinedAutocompleteProvider(
+			[{ value: "model", label: "model", description: "Switch model" }],
+			process.cwd(),
+		);
+		const secondStarted = Promise.withResolvers<void>();
+		const releaseSecond = Promise.withResolvers<void>();
+		let calls = 0;
+		let applyCalls = 0;
+		const provider: AutocompleteProvider = {
+			async getSuggestions(lines, cursorLine, cursorCol) {
+				calls++;
+				if (calls === 2) {
+					secondStarted.resolve();
+					await releaseSecond.promise;
+				}
+				return base.getSuggestions(lines, cursorLine, cursorCol);
+			},
+			applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+				applyCalls++;
+				return base.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
+			},
+		};
+		const editor = new Editor(defaultEditorTheme);
+		editor.setAutocompleteProvider(provider);
+		editor.handleInput("/");
+		for (let attempt = 0; attempt < 100 && !editor.isShowingAutocomplete(); attempt++) await Bun.sleep(10);
+		expect(editor.isShowingAutocomplete()).toBe(true);
+		editor.handleInput("m");
+		await secondStarted.promise;
+		editor.setText("");
+		expect(editor.getText()).toBe("");
+		expect(editor.isShowingAutocomplete()).toBe(false);
+		releaseSecond.resolve();
+		await Bun.sleep(20);
+		expect(calls).toBe(2);
+		expect(applyCalls).toBe(0);
+		expect(editor.getText()).toBe("");
+		expect(editor.isShowingAutocomplete()).toBe(false);
+	});
+
+	it("closes the popup and cancels pending debounced completion on clear()", async () => {
+		let calls = 0;
+		const base = new CombinedAutocompleteProvider(
+			[{ value: "model", label: "model", description: "Switch model" }],
+			process.cwd(),
+		);
+		const editor = new Editor(defaultEditorTheme);
+		editor.setAutocompleteProvider({
+			async getSuggestions(lines, cursorLine, cursorCol) {
+				calls++;
+				return base.getSuggestions(lines, cursorLine, cursorCol);
+			},
+			applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+				return base.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
+			},
+		});
+		editor.handleInput("/");
+		for (let attempt = 0; attempt < 100 && !editor.isShowingAutocomplete(); attempt++) await Bun.sleep(10);
+		expect(editor.isShowingAutocomplete()).toBe(true);
+		editor.handleInput("m");
+		editor.clear();
+		expect(editor.getText()).toBe("");
+		expect(editor.isShowingAutocomplete()).toBe(false);
+		await Bun.sleep(150);
+		expect(calls).toBe(1);
+		expect(editor.isShowingAutocomplete()).toBe(false);
+	});
+});

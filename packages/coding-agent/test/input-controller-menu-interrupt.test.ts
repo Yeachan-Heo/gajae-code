@@ -12,6 +12,8 @@ import { SelectorController } from "@gajae-code/coding-agent/modes/controllers/s
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import {
+	type AutocompleteProvider,
+	CombinedAutocompleteProvider,
 	type Component,
 	Container,
 	type KeyId,
@@ -20,6 +22,7 @@ import {
 	setKittyProtocolActive,
 	TUI,
 } from "@gajae-code/tui";
+import { TempDir } from "@gajae-code/utils";
 import { defaultEditorTheme } from "../../tui/test/test-themes";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { ThemeSelectorComponent } from "../src/modes/components/theme-selector";
@@ -317,6 +320,136 @@ describe("autocomplete owns Escape before background work", () => {
 				}
 			});
 		}
+	}
+});
+
+describe("Ctrl+C clears autocomplete drafts while work runs", () => {
+	function installComposerClear(h: ReturnType<typeof createHarness>) {
+		h.ctx.clearEditor = () => {
+			h.editor.setText("");
+			h.ctx.pendingImages = [];
+		};
+		h.ctx.lastSigintTime = 0;
+	}
+
+	async function waitForAutocomplete(editor: CustomEditor, visible = true): Promise<void> {
+		for (let attempt = 0; attempt < 100 && editor.isShowingAutocomplete() !== visible; attempt++) {
+			await Bun.sleep(10);
+		}
+		expect(editor.isShowingAutocomplete()).toBe(visible);
+	}
+
+	test("clears a slash-command completion draft, closes the popup, then aborts on the next Ctrl+C", async () => {
+		const h = createHarness();
+		try {
+			installComposerClear(h);
+			h.session.isStreaming = true;
+			h.editor.setAutocompleteProvider(
+				new CombinedAutocompleteProvider([{ name: "model", description: "Switch model" }], process.cwd()),
+			);
+			h.terminal.sendInput("/mod");
+			await waitForAutocomplete(h.editor);
+			expect(h.editor.getText()).toBe("/mod");
+
+			h.terminal.sendInput("\x03");
+			expect(h.editor.getText()).toBe("");
+			expect(h.editor.isShowingAutocomplete()).toBe(false);
+			expect(h.spies.abort).not.toHaveBeenCalled();
+
+			h.terminal.sendInput("\x03");
+			expect(h.spies.abort).toHaveBeenCalledTimes(1);
+		} finally {
+			h.close();
+		}
+	});
+
+	test("clears an @ file completion draft, closes the popup, then aborts on the next Ctrl+C", async () => {
+		const temp = TempDir.createSync("@gjc-at-autocomplete-");
+		const h = createHarness();
+		try {
+			await Bun.write(temp.join("sample.txt"), "sample\n");
+			installComposerClear(h);
+			h.session.isStreaming = true;
+			h.editor.setAutocompleteProvider(new CombinedAutocompleteProvider([], temp.path()));
+			h.terminal.sendInput("@sam");
+			await waitForAutocomplete(h.editor);
+			expect(h.editor.getText()).toBe("@sam");
+
+			h.terminal.sendInput("\x03");
+			expect(h.editor.getText()).toBe("");
+			expect(h.editor.isShowingAutocomplete()).toBe(false);
+			expect(h.spies.abort).not.toHaveBeenCalled();
+
+			h.terminal.sendInput("\x03");
+			expect(h.spies.abort).toHaveBeenCalledTimes(1);
+		} finally {
+			h.close();
+			temp.removeSync();
+		}
+	});
+
+	for (const kind of ["slash", "file"] as const) {
+		test(`discards a delayed ${kind} completion result that resolves after Ctrl+C clear`, async () => {
+			const temp = TempDir.createSync("@gjc-delayed-autocomplete-");
+			const h = createHarness();
+			const secondStarted = Promise.withResolvers<void>();
+			const releaseSecond = Promise.withResolvers<void>();
+			try {
+				await Bun.write(temp.join("sample.txt"), "sample\n");
+				installComposerClear(h);
+				h.session.isStreaming = true;
+				const base =
+					kind === "slash"
+						? new CombinedAutocompleteProvider([{ name: "model", description: "Switch model" }], process.cwd())
+						: new CombinedAutocompleteProvider([], temp.path());
+				let calls = 0;
+				let applyCalls = 0;
+				const provider: AutocompleteProvider = {
+					async getSuggestions(lines, cursorLine, cursorCol) {
+						calls++;
+						if (calls === 2) {
+							secondStarted.resolve();
+							await releaseSecond.promise;
+						}
+						return base.getSuggestions(lines, cursorLine, cursorCol);
+					},
+					applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+						applyCalls++;
+						return base.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
+					},
+				};
+				h.editor.setAutocompleteProvider(provider);
+
+				const trigger = kind === "slash" ? "/" : "@";
+				const suffix = kind === "slash" ? "mod" : "sam";
+				const draft = `${trigger}${suffix}`;
+				h.terminal.sendInput(trigger);
+				await waitForAutocomplete(h.editor);
+				h.terminal.sendInput(suffix);
+				await secondStarted.promise;
+				expect(h.editor.isShowingAutocomplete()).toBe(true);
+				expect(h.editor.getText()).toBe(draft);
+
+				h.terminal.sendInput("\x03");
+				expect(h.editor.getText()).toBe("");
+				expect(h.editor.isShowingAutocomplete()).toBe(false);
+				expect(h.spies.abort).not.toHaveBeenCalled();
+
+				releaseSecond.resolve();
+				await Bun.sleep(20);
+				expect(calls).toBe(2);
+				expect(applyCalls).toBe(0);
+				expect(h.editor.getText()).toBe("");
+				expect(h.editor.isShowingAutocomplete()).toBe(false);
+
+				h.terminal.sendInput("\x03");
+				expect(h.spies.abort).toHaveBeenCalledTimes(1);
+			} finally {
+				releaseSecond.resolve();
+				h.close();
+				temp.removeSync();
+			}
+		});
 	}
 });
 
