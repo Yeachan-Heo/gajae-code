@@ -4,10 +4,10 @@ import { getTrustedHomeDir } from "@gajae-code/utils/dirs";
 import { parseShellEnvFile, projectEnvDirs } from "@gajae-code/utils/env-file";
 
 /**
- * Login-shell startup files the shared environment loader reads, in the same order. Only static
- * assignments are interpreted; shell code is never executed to discover PATH.
+ * Scan zsh files in interactive login order, then Bash files. Only static assignments are
+ * interpreted; shell code is never executed to discover PATH.
  */
-const SHELL_STARTUP_FILES = [".zshenv", ".zprofile", ".zshrc", ".bash_profile", ".bashrc"] as const;
+const SHELL_STARTUP_FILES = [".zshenv", ".zprofile", ".zshrc", ".zlogin", ".bash_profile", ".bashrc"] as const;
 
 /**
  * Standard hidden per-user install directories a Finder-launched app does not inherit. Kept to

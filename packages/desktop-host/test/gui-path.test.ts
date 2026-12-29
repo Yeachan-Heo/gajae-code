@@ -32,6 +32,18 @@ test("Finder PATH keeps the app bundle first and appends login, hidden-home, and
 	});
 });
 
+test("reads static PATH from .zlogin after .zshrc without executing it", async () => {
+	await withHomeAsync(async home => {
+		const marker = path.join(home, "marker");
+		await Bun.write(path.join(home, ".zshrc"), "export PATH=/synthetic/zshrc/bin\n");
+		await Bun.write(path.join(home, ".zlogin"), `touch "${marker}"\nexport PATH=/synthetic/zlogin/bin\n`);
+		const entries = pathEntries(resolveGuiPath({ inheritedPath: "/usr/bin:/bin", home, platform: "darwin" }));
+		expect(entries).toContain("/synthetic/zlogin/bin");
+		expect(entries).not.toContain("/synthetic/zshrc/bin");
+		expect(await Bun.file(marker).exists()).toBe(false);
+	});
+});
+
 test("parses static shell PATH assignments without executing shell configuration", async () => {
 	await withHomeAsync(async home => {
 		const marker = path.join(home, "marker");

@@ -565,6 +565,17 @@ describe("desktop session pull request", () => {
 		expect(runGh).toHaveBeenCalledTimes(2);
 	});
 
+	test("skips gh for option-shaped branch selectors", async () => {
+		const directory = await checkout();
+		await $`git init -q -b main`.cwd(directory).quiet();
+		const runGh = vi.fn<RunGh>(async () => ({ exitCode: 1, stdout: "", stderr: "unexpected lookup" }));
+		for (const branch of ["--web", "-w", "--"]) {
+			await $`git symbolic-ref HEAD ${`refs/heads/${branch}`}`.cwd(directory).quiet();
+			expect(await readDesktopPullRequest(directory, runGh)).toBeNull();
+		}
+		expect(runGh).not.toHaveBeenCalled();
+	});
+
 	test("withholds numeric selectors with unrelated heads and accepts exact numeric branch matches", async () => {
 		const directory = await checkout();
 		await $`git init -q -b 42`.cwd(directory).quiet();

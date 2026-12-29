@@ -207,6 +207,8 @@ async function runCommand(cwd: string, executable: string, args: string[], timeo
 }
 
 async function lookupPullRequest(runGh: RunGh, branch: string): Promise<DesktopSessionPullRequest | null> {
+	// A symbolic HEAD can name a ref that gh would parse as an option instead of a branch.
+	if (branch.startsWith("-")) return null;
 	const result = await runGh(["pr", "view", branch, "--json", "number,url,headRefName"], {
 		timeoutMs: PULL_REQUEST_TIMEOUT_MS,
 	});
