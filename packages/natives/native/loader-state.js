@@ -868,6 +868,11 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 			`Loaded ${candidate} but it lacks required retained rename capability \`RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync\`.`,
 		);
 	}
+	if (typeof bindings.exactUnlinkRetained !== "function") {
+		throw new Error(
+			`Loaded ${candidate} but it lacks required retained unlink capability \`exactUnlinkRetained\`.`,
+		);
+	}
 }
 
 function buildHelpMessage(ctx) {

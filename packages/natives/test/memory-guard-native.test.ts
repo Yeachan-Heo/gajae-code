@@ -118,6 +118,7 @@ describe("probeWindowsJobMemory", () => {
 				return Promise.resolve();
 			}
 		}
-		validate({ ...linked, RecoveryFsRoot });
+		expect(() => validate({ ...linked, RecoveryFsRoot })).toThrow("exactUnlinkRetained");
+		validate({ ...linked, RecoveryFsRoot, exactUnlinkRetained: () => undefined });
 	});
 });
