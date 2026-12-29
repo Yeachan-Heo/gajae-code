@@ -9,7 +9,6 @@
  * been proven not to be a `sdk diagnostics` observation. */
 
 import { APP_NAME, VERSION } from "@gajae-code/utils/cli-metadata";
-import { startTiming } from "@gajae-code/utils/logger";
 import { commands } from "./cli-commands";
 import {
 	BASH_SHELL_RUNTIME_ARG,
@@ -17,8 +16,6 @@ import {
 	BASH_SHELL_WORKER_ARG,
 	isHelperArgv,
 } from "./exec/bash-shell-worker-protocol";
-import { runBrokerHopFromArgv } from "./sdk/broker/hop";
-import { runSdkStderrDrainerFromArgv } from "./sdk/broker/stderr-drainer";
 import { CONFINE_WALK_WORKER_ARG } from "./tools/confine-walk-protocol";
 
 export { commands };
@@ -27,11 +24,7 @@ const MANAGED_OWNER_SUPERVISOR_ARG = "--internal-managed-owner-supervisor";
 const MANAGED_OWNER_CHILD_TOKEN_ENV = "GJC_MANAGED_OWNER_CHILD_TOKEN";
 const TMUX_OWNER_ISOLATION_ARG = "--internal-tmux-owner-isolation";
 
-// Anchor startup timing before the heavy CLI module graph is loaded so the
-// printed tree includes runtime/bootstrap costs as well as dispatch work.
-if (process.env.GJC_TIMING || process.env.PI_TIMING) {
-	startTiming();
-}
+let startupTimingInitialized = false;
 
 async function installRuntimeGlobals(writeNoFileWarning?: (text: string) => void): Promise<void> {
 	// fetch() deliberately stays on HTTP/1.1. Bun's HTTP/2 client (per-request
@@ -78,6 +71,13 @@ async function runDoctor(argv: string[]): Promise<void> {
 
 /** Run every non-diagnostics command with the original admission order. */
 export async function runOrdinaryCli(argv: string[]): Promise<void> {
+	// Anchor startup timing only when explicitly enabled so `--version` / `--help`
+	// never pull `@gajae-code/utils/logger` -> `dirs.ts` -> `.env` reads.
+	if (!startupTimingInitialized && (process.env.GJC_TIMING || process.env.PI_TIMING)) {
+		startupTimingInitialized = true;
+		const { startTiming } = await import("@gajae-code/utils/logger");
+		startTiming();
+	}
 	if (isHelperArgv(argv, BASH_SHELL_WORKER_ARG)) {
 		const { runBashShellGuardian } = await import("./exec/bash-shell-guardian");
 		await runBashShellGuardian();
@@ -136,7 +136,14 @@ export async function runOrdinaryCli(argv: string[]): Promise<void> {
 			return;
 		}
 	}
+	// Pure `--version` / `-v` fast exit after admission & malloc-env boundaries,
+	// avoiding the `cli-main` and root-flags import graph entirely.
+	if (argv.length === 1 && (argv[0] === "--version" || argv[0] === "-v")) {
+		process.stdout.write(`${APP_NAME}/${VERSION}\n`);
+		return;
+	}
 	if (argv.length >= 2 && argv[0] === "internal" && argv[1] === "broker-hop") {
+		const { runBrokerHopFromArgv } = await import("./sdk/broker/hop");
 		await runBrokerHopFromArgv(argv.slice(2));
 		return;
 	}
@@ -144,6 +151,7 @@ export async function runOrdinaryCli(argv: string[]): Promise<void> {
 		// Private lifecycle stderr drainer: must stay ahead of the public sdk family
 		// dispatcher, which would otherwise reject the private argv as a usage error.
 		try {
+			const { runSdkStderrDrainerFromArgv } = await import("./sdk/broker/stderr-drainer");
 			await runSdkStderrDrainerFromArgv(argv.slice(2));
 		} catch {
 			process.stderr.write("gjc sdk: invalid internal stderr drainer invocation\n");

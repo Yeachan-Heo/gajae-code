@@ -2,12 +2,25 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { exactUnlink, type NativeExactFileIdentity } from "@gajae-code/natives";
+import type { exactUnlink as exactUnlinkFn, NativeExactFileIdentity } from "@gajae-code/natives";
 import { canonicalEnvKey, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { processStartTime } from "../config/file-lock";
 import { processIncarnation } from "../sdk/broker/process-incarnation";
 import { shortenPath } from "../utils/shorten-path";
+
+interface LaunchWorktreeNativeBindings {
+	exactUnlink: typeof exactUnlinkFn;
+}
+
+let launchWorktreeNativeBindingsCache: LaunchWorktreeNativeBindings | undefined;
+
+function getLaunchWorktreeNativeBindings(): LaunchWorktreeNativeBindings {
+	if (!launchWorktreeNativeBindingsCache) {
+		launchWorktreeNativeBindingsCache = require("@gajae-code/natives") as LaunchWorktreeNativeBindings;
+	}
+	return launchWorktreeNativeBindingsCache;
+}
 
 export type GjcLaunchWorktreeMode =
 	| { enabled: false }
@@ -1208,7 +1221,7 @@ export function acquireTargetLock(worktreePath: string): () => void {
 				) {
 					throw targetLockedError(worktreePath, lockPath);
 				}
-				const removed = exactUnlink(lockPath, existing.identity);
+				const removed = getLaunchWorktreeNativeBindings().exactUnlink(lockPath, existing.identity);
 				if (!removed.ok) throw targetLockedError(worktreePath, lockPath);
 			}
 		}
@@ -1227,7 +1240,7 @@ export function acquireTargetLock(worktreePath: string): () => void {
 		try {
 			const current = readTargetLock(lockPath);
 			if (!current || current.record.lockId !== record.lockId) return;
-			exactUnlink(lockPath, current.identity);
+			getLaunchWorktreeNativeBindings().exactUnlink(lockPath, current.identity);
 		} catch {
 			// Best-effort release; a stranded dead-owner lockfile is reclaimed on the next launch.
 		}

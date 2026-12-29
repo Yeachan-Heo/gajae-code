@@ -1,7 +1,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { verifyOwnerOnlyFdSecurity } from "@gajae-code/natives";
+import type { verifyOwnerOnlyFdSecurity as verifyOwnerOnlyFdSecurityFn } from "@gajae-code/natives";
 import {
 	identity,
 	type ManagedFileSnapshot,
@@ -9,6 +9,19 @@ import {
 	validateNativeSecurityResult,
 } from "../../sdk/session-readonly/inspection";
 import type { ManagedSessionDescendantStore } from "./managed-session-storage";
+
+interface ArtifactIdControlNativeBindings {
+	verifyOwnerOnlyFdSecurity: typeof verifyOwnerOnlyFdSecurityFn;
+}
+
+let artifactIdControlNativeBindingsCache: ArtifactIdControlNativeBindings | undefined;
+
+function getArtifactIdControlNativeBindings(): ArtifactIdControlNativeBindings {
+	if (!artifactIdControlNativeBindingsCache) {
+		artifactIdControlNativeBindingsCache = require("@gajae-code/natives") as ArtifactIdControlNativeBindings;
+	}
+	return artifactIdControlNativeBindingsCache;
+}
 
 const LEAF = "next-id";
 const EXHAUSTED = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
@@ -91,7 +104,11 @@ function readCounter(
 		if (!stat.isFile() || stat.nlink !== 1n || !sameIdentity(identity(stat), current.identity)) {
 			throw new Error("artifact_id_control_changed");
 		}
-		const security = validateNativeSecurityResult(verifyOwnerOnlyFdSecurity(file, "file", fd), "verify", "file");
+		const security = validateNativeSecurityResult(
+			getArtifactIdControlNativeBindings().verifyOwnerOnlyFdSecurity(file, "file", fd),
+			"verify",
+			"file",
+		);
 		if (!security.ok) throw new Error(security.code ?? "artifact_id_control_insecure");
 	} finally {
 		fs.closeSync(fd);

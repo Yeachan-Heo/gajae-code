@@ -19,7 +19,6 @@ import {
 	searchToolDescriptionForSession,
 	taskParametersForSession,
 } from "./session-descriptions";
-import { SubsessionTool } from "./subsession";
 import { TOOL_CATALOG, type ToolCatalogEntry } from "./tool-catalog.generated";
 import { ToolAbortError, ToolError } from "./tool-errors";
 
@@ -475,7 +474,7 @@ const loaders: Record<string, Loader> = {
 	subsession: session => {
 		const getService = session.getSubsessions;
 		if (!getService?.()) return null;
-		return new SubsessionTool(getService);
+		return cached("subsession", () => import("./subsession")).then(module => new module.SubsessionTool(getService));
 	},
 	python: session =>
 		cached("python", () => import("./python")).then(module =>

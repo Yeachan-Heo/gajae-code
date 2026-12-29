@@ -45,7 +45,6 @@ import { processFileArguments } from "./cli/file-processor";
 import { fetchGithubChannelRelease } from "./cli/github-release";
 import { buildInitialMessage } from "./cli/initial-message";
 import { resolveLaunchDisposition } from "./cli/launch-disposition";
-import { promptHeldSession, selectSession } from "./cli/session-picker";
 import { FILE_LOCK_CLOUD_SYNC_HINT, FileLockAcquireError, FileLockStagingCleanupError } from "./config/file-lock";
 import { ConfigDirectoryError } from "./config/machine-identity";
 import {
@@ -161,14 +160,8 @@ import {
 } from "./session/session-ownership";
 import { dropProjectSuppliedSessionOwnershipOverride, sessionOwnershipModeFor } from "./session/session-ownership-mode";
 import { resolveStartupAuthConfig } from "./session/startup-auth-config";
-import { runStartupCredentialAutoImportIfNeeded } from "./setup/credential-auto-import";
-import {
-	readOnboardingState,
-	shouldOfferAutomaticOnboarding,
-	shouldOfferOnboarding,
-} from "./setup/frictionless-onboarding";
+import type { runStartupCredentialAutoImportIfNeeded } from "./setup/credential-auto-import";
 import { formatModelOnboardingGuidance } from "./setup/model-onboarding-guidance";
-import { executeBuiltinSlashCommand } from "./slash-commands/builtin-registry";
 import { parseSlashCommand } from "./slash-commands/helpers/parse";
 import { resolvePromptInput } from "./system-prompt";
 import { persistTaskTokenLog, resolveTaskTokenLogDir, taskTokenLogFromUsage } from "./task/token-log";
@@ -184,7 +177,6 @@ import {
 	WorkspaceConfinement,
 } from "./tools/workspace-confine";
 import type { AudioFileReference } from "./utils/audio";
-import { getDisplayChangelogEntries, getInstalledVersionChangelogEntry, getNewEntries } from "./utils/changelog";
 import type { EventBus } from "./utils/event-bus";
 import { installHerdrCoreStatusReporter } from "./utils/herdr-core-status";
 import { installHerdrReporter } from "./utils/herdr-pane";
@@ -1395,6 +1387,9 @@ export async function runInteractiveMode(
 		throw error;
 	}
 
+	const { readOnboardingState, shouldOfferAutomaticOnboarding, shouldOfferOnboarding } = await import(
+		"./setup/frictionless-onboarding"
+	);
 	if (
 		shouldOfferAutomaticOnboarding({
 			normalInteractive: true,
@@ -1555,6 +1550,7 @@ export async function runInteractiveMode(
 				let text = message;
 				const isRecovery = isRecoveryCommand(text);
 
+				const { executeBuiltinSlashCommand } = await import("./slash-commands/builtin-registry");
 				const slashResult = await executeBuiltinSlashCommand(text, {
 					ctx: mode,
 					handleBackgroundCommand: () => mode.handleBackgroundCommand(),
@@ -1628,6 +1624,7 @@ export async function runInteractiveMode(
 				const message = deferredInitialMessages.shift()!;
 				try {
 					let text = message;
+					const { executeBuiltinSlashCommand } = await import("./slash-commands/builtin-registry");
 					const slashResult = await executeBuiltinSlashCommand(text, {
 						ctx: mode,
 						handleBackgroundCommand: () => mode.handleBackgroundCommand(),
@@ -1663,6 +1660,7 @@ export async function runInteractiveMode(
 			const message = deferredInitialMessages.shift()!;
 			try {
 				let text = message;
+				const { executeBuiltinSlashCommand } = await import("./slash-commands/builtin-registry");
 				const slashResult = await executeBuiltinSlashCommand(text, {
 					ctx: mode,
 					handleBackgroundCommand: () => mode.handleBackgroundCommand(),
@@ -1705,6 +1703,9 @@ export async function getChangelogForDisplay(parsed: Args): Promise<string | und
 		return undefined;
 	}
 
+	const { getDisplayChangelogEntries, getInstalledVersionChangelogEntry, getNewEntries } = await import(
+		"./utils/changelog"
+	);
 	const entries = getDisplayChangelogEntries();
 	if (entries.length === 0) {
 		return undefined;
@@ -2866,7 +2867,7 @@ export async function runRootCommand(
 		};
 		const selection = deps.selectResumeSession
 			? await deps.selectResumeSession(sessions)
-			: await selectSession(sessions, parsedArgs.sessionDir, held);
+			: await (await import("./cli/session-picker")).selectSession(sessions, parsedArgs.sessionDir, held);
 		if (selection.kind === "cancelled") {
 			return;
 		}
@@ -3193,7 +3194,8 @@ export async function runRootCommand(
 	const credentialAutoImportNotice = isInteractive
 		? await logger.time(
 				"credentialAutoImport",
-				deps.runStartupCredentialAutoImportIfNeeded ?? runStartupCredentialAutoImportIfNeeded,
+				deps.runStartupCredentialAutoImportIfNeeded ??
+					(await import("./setup/credential-auto-import")).runStartupCredentialAutoImportIfNeeded,
 				{
 					authStorage,
 					modelRegistry,
@@ -3296,7 +3298,8 @@ export async function runRootCommand(
 							...(hasResumePickerTerminal()
 								? {
 										held: {
-											choose: promptHeldSession,
+											choose: async (error, options) =>
+												(await import("./cli/session-picker")).promptHeldSession(error, options),
 											forked: (message: string) => notifs.push({ kind: "info", message }),
 											// Before the TUI starts: a line on the terminal, above the warning.
 											waiting: () => process.stderr.write(`${SESSION_HOST_WAITING_MESSAGE}\n`),

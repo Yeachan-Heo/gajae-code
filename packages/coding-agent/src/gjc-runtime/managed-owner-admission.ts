@@ -1,7 +1,11 @@
 import { Buffer } from "node:buffer";
 import * as crypto from "node:crypto";
 import * as path from "node:path";
-import * as natives from "@gajae-code/natives";
+import type {
+	openRecoveryFsRoot as openRecoveryFsRootFn,
+	readOwnerOnlyFile as readOwnerOnlyFileFn,
+	verifyOwnerOnlyPathSecurity as verifyOwnerOnlyPathSecurityFn,
+} from "@gajae-code/natives";
 import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 // Its signal handlers must precede the cooperative-shutdown cause recorders.
 import * as postmortem from "@gajae-code/utils/postmortem";
@@ -33,6 +37,21 @@ import {
 } from "./ultragoal-owner-loss-recovery";
 
 const MANAGED_OWNER_CHILD_TOKEN_ENV = "GJC_MANAGED_OWNER_CHILD_TOKEN";
+
+interface ManagedOwnerAdmissionNativeBindings {
+	openRecoveryFsRoot: typeof openRecoveryFsRootFn;
+	readOwnerOnlyFile: typeof readOwnerOnlyFileFn;
+	verifyOwnerOnlyPathSecurity: typeof verifyOwnerOnlyPathSecurityFn;
+}
+
+let managedOwnerAdmissionNativeBindingsCache: ManagedOwnerAdmissionNativeBindings | undefined;
+
+function getManagedOwnerAdmissionNativeBindings(): ManagedOwnerAdmissionNativeBindings {
+	if (!managedOwnerAdmissionNativeBindingsCache) {
+		managedOwnerAdmissionNativeBindingsCache = require("@gajae-code/natives") as ManagedOwnerAdmissionNativeBindings;
+	}
+	return managedOwnerAdmissionNativeBindingsCache;
+}
 const MANAGED_OWNER_GENERATION_ENV = "GJC_TMUX_OWNER_GENERATION";
 const MANAGED_OWNER_INCARNATION_ENV = "GJC_MANAGED_OWNER_INCARNATION";
 const MANAGED_OWNER_LAUNCH_BASELINE_ENV = "GJC_MANAGED_OWNER_LAUNCH_BASELINE";
@@ -217,7 +236,8 @@ async function recordAdmittedChild(root: string, binding: ManagedOwnerBinding): 
 	};
 	const file = path.join(root, managedOwnerAdmittedChildFile(binding.child_token, process.pid, self.incarnation));
 	const assertSafe = () => {
-		if (!natives.verifyOwnerOnlyPathSecurity(root, "directory").ok) throw new Error("managed_owner_storage_unsafe");
+		if (!getManagedOwnerAdmissionNativeBindings().verifyOwnerOnlyPathSecurity(root, "directory").ok)
+			throw new Error("managed_owner_storage_unsafe");
 	};
 	assertSafe();
 	const bytes = Buffer.from(`${JSON.stringify(record)}\n`);
@@ -235,7 +255,7 @@ type ExactJsonRead = { values: unknown[] } | { reader: "unsupported_platform" | 
 async function readLinuxRecoveryJsons(root: string, files: readonly string[]): Promise<ExactJsonRead> {
 	if (process.platform !== "linux") return { reader: "unsupported_platform" };
 	try {
-		const authority = natives.openRecoveryFsRoot(root);
+		const authority = getManagedOwnerAdmissionNativeBindings().openRecoveryFsRoot(root);
 		try {
 			const values: unknown[] = [];
 			for (const file of files) {
@@ -287,7 +307,7 @@ async function durableHandoff(
 	process.exitCode = 75;
 	try {
 		if (process.platform !== "linux") throw new Error("handoff_not_persisted");
-		const authority = natives.openRecoveryFsRoot(root);
+		const authority = getManagedOwnerAdmissionNativeBindings().openRecoveryFsRoot(root);
 		try {
 			if (!authority.verifyOwnerOnlyDirectory().ok) throw new Error("handoff_not_persisted");
 			const file = `admission-handoff-${crypto.randomUUID()}.json`;
@@ -346,7 +366,7 @@ async function admitManagedOwner(): Promise<ManagedOwnerAdmission> {
 	const childToken = process.env[MANAGED_OWNER_CHILD_TOKEN_ENV]?.trim();
 	const predecessorToken = process.env[MANAGED_OWNER_PREDECESSOR_TOKEN_ENV]?.trim();
 	if (childToken && !predecessorKeys.some(key => process.env[key] !== undefined)) {
-		if (typeof natives.readOwnerOnlyFile !== "function") {
+		if (typeof getManagedOwnerAdmissionNativeBindings().readOwnerOnlyFile !== "function") {
 			return deny(owner, "native_owned_file_reader_unavailable");
 		}
 		if (!safeChildToken(childToken)) return deny(owner, "exact_child_binding_unavailable");
