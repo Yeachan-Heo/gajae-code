@@ -4,6 +4,7 @@ import { PROVIDER_DESCRIPTORS } from "../src/provider-models/descriptors";
 import {
 	rapidMlxModelManagerOptions,
 	sglangModelManagerOptions,
+	veniceModelManagerOptions,
 	vllmModelManagerOptions,
 } from "../src/provider-models/openai-compat";
 import {
@@ -39,6 +40,22 @@ function respondWithModels(models: unknown): void {
 		return new Response("Not found", { status: 404 });
 	}) as typeof fetch;
 }
+
+it("uses Venice supportsVision for newly discovered models", async () => {
+	respondWithModels([
+		{ id: "new-vision", model_spec: { capabilities: { supportsVision: true } } },
+		{ id: "new-text", model_spec: { capabilities: { supportsVision: false } } },
+		{ id: "new-malformed", model_spec: { capabilities: { supportsVision: "false" } } },
+		{ id: "new-unknown" },
+	]);
+	const models = await veniceModelManagerOptions().fetchDynamicModels?.();
+	expect(models?.map(model => [model.id, model.input])).toEqual([
+		["new-malformed", ["text"]],
+		["new-text", ["text"]],
+		["new-unknown", ["text"]],
+		["new-vision", ["text", "image"]],
+	]);
+});
 
 const options = {
 	api: "openai-completions" as const,

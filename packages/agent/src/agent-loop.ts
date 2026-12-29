@@ -65,6 +65,7 @@ import {
 import {
 	isLocalDispatchRefusalError,
 	isLocalDispatchRefusalMessage,
+	localDispatchRefusalErrorFromMessage,
 	markLocalDispatchRefusal,
 	safeLocalErrorCode,
 	transferLocalDispatchRefusal,
@@ -419,6 +420,15 @@ const standaloneOwnershipStates = new WeakMap<StandaloneRunOwnership, Standalone
  * bounded too.
  */
 const MAX_CONSECUTIVE_MALFORMED_TURNS = 5;
+
+/**
+ * Terminal bound for dispatch admission loops: how many consecutive turns may
+ * have EVERY tool call rejected by tool admission before the run stops. The
+ * first rejection is fed back to the model so a refreshed submitted tool list
+ * or one-shot tool choice can recover; a second consecutive all-rejected batch
+ * proves the loop cannot make progress.
+ */
+const MAX_CONSECUTIVE_ADMISSION_REJECTED_TURNS = 2;
 
 /**
  * How many times a single turn may be re-requested because its tool arguments
@@ -4781,6 +4791,12 @@ async function runLoopBody(
 	// the loop could run forever. Any turn that produces a non-malformed batch
 	// resets the counter, so healthy runs are unaffected.
 	let consecutiveMalformedTurns = 0;
+	// Deterministic terminal wiring for dispatch admission loops. Counted per
+	// turn so repeated rejected batches stop instead of feeding the same
+	// rejection back to the model indefinitely. Any turn that admits at least
+	// one tool call, or produces no tool call, resets the counter.
+	let consecutiveAdmissionRejectedTurns = 0;
+	let lastAdmissionRejection: string | undefined;
 	const finishCancelled = (scope?: AttemptScope): void => {
 		publishAgentEnd(
 			stream,
@@ -5429,6 +5445,62 @@ async function runLoopBody(
 				stream.end(newMessages);
 				return;
 			}
+
+			// One provider invocation is committed before any tool can run. The upstream
+			// outcome decides managed acceptance; a later local terminal conversion or
+			// consumer abort does not.
+			const providerAccepted = message.stopReason !== "error" && message.stopReason !== "aborted";
+
+			// Detect an all-rejected admission batch before the assistant terminal is
+			// published, so the terminal error reaches canonical message_end consumers
+			// instead of relying on a late loop-local mutation after flush.
+			let allToolCallsRejectedByAdmission = false;
+			let admissionRejectionMessage: string | undefined;
+			if (!wasMalformedToolRecoveryAttempt && message.stopReason !== "error" && message.stopReason !== "aborted") {
+				const admissionToolCalls = message.content.filter(
+					(c): c is Extract<AssistantMessage["content"][number], { type: "toolCall" }> =>
+						c.type === "toolCall" && !isProviderResolvedToolCall(c),
+				);
+				if (admissionToolCalls.length > 0) {
+					if (attemptAdmission?.rejectAll) {
+						allToolCallsRejectedByAdmission = true;
+						admissionRejectionMessage = 'Tool calls are disabled because toolChoice is "none".';
+					} else if (attemptAdmission) {
+						let admissionRejectedCount = 0;
+						for (const toolCall of admissionToolCalls) {
+							const admissionError = toolCallAdmissionError(
+								toolCall.name,
+								attemptAdmission,
+								currentContext.tools,
+							);
+							if (!admissionError) continue;
+							admissionRejectedCount += 1;
+							admissionRejectionMessage ??= admissionError;
+						}
+						allToolCallsRejectedByAdmission = admissionRejectedCount === admissionToolCalls.length;
+					}
+				}
+			}
+			if (allToolCallsRejectedByAdmission) {
+				consecutiveAdmissionRejectedTurns += 1;
+				if (admissionRejectionMessage !== undefined) lastAdmissionRejection = admissionRejectionMessage;
+			} else {
+				consecutiveAdmissionRejectedTurns = 0;
+				lastAdmissionRejection = undefined;
+			}
+			const admissionBreakerTriggered =
+				allToolCallsRejectedByAdmission &&
+				consecutiveAdmissionRejectedTurns >= MAX_CONSECUTIVE_ADMISSION_REJECTED_TURNS;
+			if (admissionBreakerTriggered) {
+				// Every call in each batch was rejected by local admission; retry or
+				// fallback would resend the same configuration and re-bill the model.
+				message.stopReason = "error";
+				const breakerMessage = `Stopping after ${consecutiveAdmissionRejectedTurns} consecutive turns where every tool call was rejected by tool admission${lastAdmissionRejection ? ` (${lastAdmissionRejection})` : ""}.`;
+				message.errorMessage = message.errorMessage
+					? `${message.errorMessage} | ${breakerMessage}`
+					: breakerMessage;
+				markLocalDispatchRefusal(message, localDispatchRefusalErrorFromMessage({ errorMessage: breakerMessage }));
+			}
 			if (attemptTransaction) {
 				message = managedAssistantShell(message, config.model, new Set<string>(), true);
 				const index = currentContext.messages.length - 1;
@@ -5438,9 +5510,6 @@ async function runLoopBody(
 				newMessages[newMessages.length - 1] = message;
 			}
 
-			// One provider invocation is committed before any tool can run.
-			// The provider outcome decides fallback acceptance; a later consumer abort does not.
-			const providerAccepted = message.stopReason !== "error" && message.stopReason !== "aborted";
 			if (escapedToolTransaction) {
 				const acceptedMessage = escapedToolTransaction.acceptedAssistantSnapshot(message);
 				const contextIndex = currentContext.messages.lastIndexOf(message);
@@ -5489,6 +5558,7 @@ async function runLoopBody(
 						});
 					}
 				}
+				if (admissionBreakerTriggered) attemptTransaction.replacePendingAssistantMessage(message);
 				attemptTransaction.flush();
 			} else {
 				transaction?.flush();
