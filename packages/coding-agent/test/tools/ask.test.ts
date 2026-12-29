@@ -48,6 +48,7 @@ import type { WorkflowGate } from "../../src/modes/shared/agent-wire/workflow-ga
 import type { InteractiveModeContext } from "../../src/modes/types";
 import { getAskAnswerSource, registerAskAnswerSource } from "../../src/tools/ask-answer-registry";
 import { answerPendingAsk, closePendingAsks, listPendingAsks } from "../../src/tools/pending-asks";
+import { createMainRootStub } from "../helpers/main-root-stub";
 import { loadTestTheme } from "../helpers/test-theme";
 
 function createAskFixture() {
@@ -197,6 +198,19 @@ describe("ordinary attended ask public bridge", () => {
 				editorContainer.addChild(editor);
 			},
 		} as unknown as InteractiveModeContext;
+		const context = ctx as unknown as {
+			editor: unknown;
+			editorContainer: { clear(): void; addChild(child: unknown): void; detachChild?(child: unknown): void };
+			ui: { setFocus(component: unknown): void; requestRender(force?: boolean): void };
+			restoreComposer?: () => void;
+			mainRoot?: unknown;
+		};
+		context.mainRoot = createMainRootStub({
+			editor: context.editor,
+			editorContainer,
+			ui: context.ui,
+			getRestoreComposer: () => context.restoreComposer,
+		});
 		const controller = new ExtensionUiController(ctx);
 		// The real controller asks the main editor for autocomplete even before inline entry.
 		Object.assign(editor, { getAutocompleteProvider: () => undefined });

@@ -5,10 +5,12 @@ import {
 	Box,
 	type Component,
 	Container,
+	copyAnnotationsEnabled,
 	getImageDimensions,
 	Image,
 	ImageProtocol,
 	imageFallback,
+	isCursorNeutralImagePermittedInFallback,
 	isTerminalGraphicsFallbackActive,
 	Markdown,
 	registerAnimationCallback,
@@ -52,7 +54,7 @@ import {
 import { toolRenderers } from "../../tools/renderers";
 import { safeSubsessionError } from "../../tools/subsession";
 import { WorkspaceConfinement } from "../../tools/workspace-confine";
-import { renderStatusLine } from "../../tui";
+import { Hasher, renderStatusLine } from "../../tui";
 import {
 	containsSixelSequence,
 	getSixelLineMask,
@@ -736,9 +738,144 @@ export function hubReceiptOptions(name: string, ctx: InteractiveModeContext): To
 	};
 }
 
+const MAX_LOGICAL_HASH_DEPTH = 32;
+const MAX_LOGICAL_HASH_NODES = 10_000;
+
+interface LogicalHashBudget {
+	remaining: number;
+}
+
+function hashLogicalValue(
+	hasher: Hasher,
+	value: unknown,
+	ancestors: Map<object, number>,
+	depth: number,
+	budget: LogicalHashBudget,
+): void {
+	if (budget.remaining <= 0) {
+		hasher.u32(18);
+		return;
+	}
+	budget.remaining -= 1;
+
+	if (value === undefined) {
+		hasher.u32(0);
+		return;
+	}
+	if (value === null) {
+		hasher.u32(1);
+		return;
+	}
+	switch (typeof value) {
+		case "boolean":
+			hasher.u32(2).bool(value);
+			return;
+		case "number":
+			hasher.u32(3).str(Object.is(value, -0) ? "-0" : String(value));
+			return;
+		case "bigint":
+			hasher.u32(4).str(value.toString());
+			return;
+		case "string":
+			hasher.u32(5).str(value);
+			return;
+		case "symbol":
+			hasher.u32(6).optional(value.description);
+			return;
+		case "function":
+			hasher.u32(7).str(value.name);
+			return;
+		case "object":
+			break;
+	}
+
+	const cycleDepth = ancestors.get(value);
+	if (cycleDepth !== undefined) {
+		hasher.u32(8).u32(cycleDepth);
+		return;
+	}
+	if (depth >= MAX_LOGICAL_HASH_DEPTH) {
+		hasher.u32(9);
+		return;
+	}
+
+	ancestors.set(value, depth);
+	try {
+		if (Array.isArray(value)) {
+			hasher.u32(10).u32(value.length);
+			for (let i = 0; i < value.length; i++) {
+				hashLogicalValue(hasher, value[i], ancestors, depth + 1, budget);
+			}
+			return;
+		}
+		if (value instanceof Date) {
+			const time = value.getTime();
+			hasher.u32(11).str(Number.isNaN(time) ? "NaN" : String(time));
+			return;
+		}
+		if (value instanceof RegExp) {
+			hasher.u32(12).str(value.source).str(value.flags);
+			return;
+		}
+		if (ArrayBuffer.isView(value)) {
+			const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+			hasher.u32(13).u32(bytes.byteLength).u64(Bun.hash.xxHash64(bytes));
+			return;
+		}
+		if (value instanceof ArrayBuffer) {
+			const bytes = new Uint8Array(value);
+			hasher.u32(14).u32(bytes.byteLength).u64(Bun.hash.xxHash64(bytes));
+			return;
+		}
+		if (value instanceof Map) {
+			hasher.u32(15).u32(value.size);
+			for (const [k, v] of value) {
+				hashLogicalValue(hasher, k, ancestors, depth + 1, budget);
+				hashLogicalValue(hasher, v, ancestors, depth + 1, budget);
+			}
+			return;
+		}
+		if (value instanceof Set) {
+			hasher.u32(16).u32(value.size);
+			for (const item of value) {
+				hashLogicalValue(hasher, item, ancestors, depth + 1, budget);
+			}
+			return;
+		}
+
+		const record = value as Record<string, unknown>;
+		const keys = Object.keys(record);
+		if (keys.length > 1) keys.sort();
+		hasher.u32(17).u32(keys.length);
+		for (let i = 0; i < keys.length; i++) {
+			const key = keys[i]!;
+			hasher.str(key);
+			hashLogicalValue(hasher, record[key], ancestors, depth + 1, budget);
+		}
+	} finally {
+		ancestors.delete(value);
+	}
+}
+
+interface CompletedRenderCache {
+	width: number;
+	logicalRevision: number;
+	theme: Theme;
+	expanded: boolean;
+	showImages: boolean;
+	graphicsFallbackActive: boolean;
+	cursorNeutralImagePermitted: boolean;
+	copyAnnotations: boolean;
+	hyperlinks: boolean;
+	imageProtocol: ImageProtocol | null;
+	sixelPassthrough: boolean;
+	lines: string[];
+}
+
 export interface ToolExecutionRenderHost {
 	requestRender(force?: boolean, source?: string): void;
 	getLiveTranscriptRowBudget?(): number;
+	readonly terminal?: { readonly columns?: number };
 }
 
 export interface ToolExecutionOptions {
@@ -867,7 +1004,9 @@ export class ToolExecutionComponent extends Container {
 	};
 	#onVisibleTranscriptMutation?: () => void;
 	#visibleTranscriptChanged = false;
-	#visibleProjection = "";
+	#visibleProjection = 0n;
+	#logicalRevision = 0;
+	#completedRenderCache?: CompletedRenderCache;
 	#disposed = false;
 
 	constructor(
@@ -1129,28 +1268,155 @@ export class ToolExecutionComponent extends Container {
 		}
 	}
 
-	#captureLogicalVisibleProjection(): string {
-		this.#suppressPreviewFloorCapture = true;
-		let rendered: string;
-		try {
-			rendered = this.render(10_000).join("\n");
-		} finally {
-			this.#suppressPreviewFloorCapture = false;
+	#hasCustomToolRenderer(): boolean {
+		return Boolean(this.#tool && (this.#tool.renderCall || this.#tool.renderResult));
+	}
+
+	#hasLiveCompletedDetails(): boolean {
+		const details = recordValue(this.#result?.details);
+		if (!details) return false;
+		if (this.#toolName === "task") {
+			const results = details.results;
+			const progress = details.progress;
+			return Array.isArray(progress) && progress.length > 0 && !(Array.isArray(results) && results.length > 0);
 		}
-		// The sticky-viewport source tracks semantic transcript output, not just
-		// the literal pixels. A result-first collapsed edit card intentionally
-		// hides in-flight diff previews, so preview resolution changes the
-		// rendered text by nothing — yet it is still semantic progress the
-		// viewport must re-anchor on (the preview becomes visible the moment the
-		// user expands, and downstream snapshot/replay keys off this revision).
-		// Fold a compact fingerprint of resolved-preview state into the logical
-		// projection so it advances independently of the sparse collapsed render.
+		if (this.#toolName === "subagent") {
+			const subagents = details.subagents;
+			if (!Array.isArray(subagents)) return false;
+			for (let i = 0; i < subagents.length; i++) {
+				const entry = recordValue(subagents[i]);
+				if (entry?.status === "running") return true;
+			}
+		}
+		return false;
+	}
+
+	#hashEditDiffPreview(hasher: Hasher): void {
 		const preview = this.#editDiffPreview;
-		if (!preview || preview.length === 0) return rendered;
-		const fingerprint = preview
-			.map(file => `${file.path}:${file.diff ? "1" : "0"}:${file.firstChangedLine ?? ""}:${file.error ? "1" : "0"}`)
-			.join("|");
-		return `${rendered}\u0000preview:${fingerprint}`;
+		if (!preview || preview.length === 0) {
+			hasher.u32(0);
+			return;
+		}
+		hasher.u32(preview.length);
+		for (let i = 0; i < preview.length; i++) {
+			const file = preview[i]!;
+			hasher.str(file.path);
+			hasher.optional(file.diff);
+			hasher.bool(file.firstChangedLine !== undefined);
+			if (file.firstChangedLine !== undefined) {
+				hasher.u32(file.firstChangedLine);
+			}
+			hasher.optional(file.error);
+		}
+	}
+
+	#captureLogicalVisibleProjection(): bigint {
+		const hasher = new Hasher();
+		if (this.#hasCustomToolRenderer()) {
+			// Custom third-party renderers can close over internal state independent of
+			// ToolExecutionComponent fields. Hash unpadded lines at the real terminal
+			// width without retaining the rendered strings.
+			const width = Math.max(1, this.#ui?.terminal?.columns || 80);
+			this.#suppressPreviewFloorCapture = true;
+			let lines: string[];
+			try {
+				lines = this.render(width);
+			} finally {
+				this.#suppressPreviewFloorCapture = false;
+			}
+			hasher.u32(lines.length);
+			for (let i = 0; i < lines.length; i++) {
+				hasher.str((lines[i] ?? "").trimEnd());
+			}
+			this.#hashEditDiffPreview(hasher);
+			return hasher.digest();
+		}
+
+		hasher
+			.str(this.#toolName)
+			.str(this.#toolLabel)
+			.bool(this.#isPartial)
+			.bool(this.#callOnly)
+			.bool(this.#expanded)
+			.bool(this.#showImages)
+			.bool(this.#spinnerFrame !== undefined)
+			.u32(this.#spinnerFrame ?? 0)
+			.optional(this.#observerShortcut)
+			.optional(this.#parentAgentId)
+			.optional(this.#editMode)
+			.bool(isTerminalGraphicsFallbackActive())
+			.optional(TERMINAL.imageProtocol);
+
+		const ancestors = new Map<object, number>();
+		const argsBudget: LogicalHashBudget = { remaining: MAX_LOGICAL_HASH_NODES };
+
+		if (this.#editMode !== undefined && this.#editMode !== "vim" && !this.#result) {
+			const editArgs = recordValue(this.#args);
+			const firstEdit =
+				editArgs && Array.isArray(editArgs.edits) && editArgs.edits.length > 0
+					? recordValue(editArgs.edits[0])
+					: undefined;
+			const inventory = getEditRequestTargetInventory(this.#args, this.#editMode, {
+				isPartial: this.#isPartial,
+			});
+			hasher.u32(inventory.paths.length);
+			for (let i = 0; i < inventory.paths.length; i++) {
+				hasher.str(inventory.paths[i]!);
+			}
+			hasher.optional(
+				typeof editArgs?.op === "string"
+					? editArgs.op
+					: typeof firstEdit?.op === "string"
+						? firstEdit.op
+						: inventory.op,
+			);
+			if (this.#expanded) {
+				const rename =
+					typeof editArgs?.rename === "string"
+						? editArgs.rename
+						: typeof firstEdit?.rename === "string"
+							? firstEdit.rename
+							: typeof firstEdit?.move === "string"
+								? firstEdit.move
+								: inventory.rename;
+				hasher.optional(rename);
+				hasher.optional(inventory.parseError);
+				const hasResolvedPreview = Boolean(this.#editDiffPreview?.some(file => Boolean(file.diff || file.error)));
+				hasher.bool(hasResolvedPreview);
+				if (!hasResolvedPreview) {
+					hashLogicalValue(hasher, this.#args, ancestors, 0, argsBudget);
+				}
+			}
+		} else {
+			hashLogicalValue(hasher, this.#args, ancestors, 0, argsBudget);
+		}
+
+		// Fold resolved edit-preview state even when collapsed so semantic progress
+		// advances independently of the sparse collapsed header.
+		this.#hashEditDiffPreview(hasher);
+
+		if (!this.#callOnly && this.#result !== undefined) {
+			hasher.bool(true);
+			const resultBudget: LogicalHashBudget = { remaining: MAX_LOGICAL_HASH_NODES };
+			hashLogicalValue(hasher, this.#result, ancestors, 0, resultBudget);
+		} else {
+			hasher.bool(false);
+		}
+
+		if (this.#convertedImages.size > 0) {
+			const indices = [...this.#convertedImages.keys()].sort((a, b) => a - b);
+			hasher.u32(indices.length);
+			for (let i = 0; i < indices.length; i++) {
+				const index = indices[i]!;
+				const converted = this.#convertedImages.get(index);
+				if (!converted) continue;
+				hasher.u32(index).str(converted.mimeType).str(converted.source).str(converted.data);
+			}
+		} else {
+			hasher.u32(0);
+		}
+
+		return hasher.digest();
 	}
 
 	#markVisibleMutationIfChanged(notify = false): void {
@@ -1222,6 +1488,7 @@ export class ToolExecutionComponent extends Container {
 	override dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
+		this.#completedRenderCache = undefined;
 		this.#imageConversionGenerations.clear();
 		this.#imageConversionsInFlight.clear();
 		this.#convertedImages.clear();
@@ -1258,8 +1525,49 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	override render(width: number): string[] {
-		if (this.#displayBuiltWithGraphicsFallback !== isTerminalGraphicsFallbackActive()) {
+		const graphicsFallbackActive = isTerminalGraphicsFallbackActive();
+		if (this.#displayBuiltWithGraphicsFallback !== graphicsFallbackActive) {
 			this.#updateDisplay();
+		}
+		if (!this.#isPartial && !this.#hasCustomToolRenderer() && !this.#hasLiveCompletedDetails()) {
+			const cursorNeutralImagePermitted = isCursorNeutralImagePermittedInFallback();
+			const copyAnnotations = copyAnnotationsEnabled();
+			const hyperlinks = TERMINAL.hyperlinks;
+			const imageProtocol = TERMINAL.imageProtocol;
+			const sixelPassthrough = isSixelPassthroughEnabled();
+			const cached = this.#completedRenderCache;
+			if (
+				cached &&
+				cached.width === width &&
+				cached.logicalRevision === this.#logicalRevision &&
+				cached.theme === theme &&
+				cached.expanded === this.#expanded &&
+				cached.showImages === this.#showImages &&
+				cached.graphicsFallbackActive === graphicsFallbackActive &&
+				cached.cursorNeutralImagePermitted === cursorNeutralImagePermitted &&
+				cached.copyAnnotations === copyAnnotations &&
+				cached.hyperlinks === hyperlinks &&
+				cached.imageProtocol === imageProtocol &&
+				cached.sixelPassthrough === sixelPassthrough
+			) {
+				return cached.lines;
+			}
+			const lines = super.render(width);
+			this.#completedRenderCache = {
+				width,
+				logicalRevision: this.#logicalRevision,
+				theme,
+				expanded: this.#expanded,
+				showImages: this.#showImages,
+				graphicsFallbackActive,
+				cursorNeutralImagePermitted,
+				copyAnnotations,
+				hyperlinks,
+				imageProtocol,
+				sixelPassthrough,
+				lines,
+			};
+			return lines;
 		}
 		const lines = super.render(width);
 		if (!this.#isPartial) return lines;
@@ -1416,6 +1724,8 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	#updateDisplay(): void {
+		this.#logicalRevision += 1;
+		this.#completedRenderCache = undefined;
 		if (this.#toolName === "subsession" && this.#args?.action === "spawn") {
 			const details: unknown = this.#result?.details;
 			const receipt = recordValue(details);

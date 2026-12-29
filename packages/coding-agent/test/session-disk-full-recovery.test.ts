@@ -973,6 +973,25 @@ describe("SessionManager disk-full recovery", () => {
 		}
 	});
 
+	it.skipIf(process.platform === "win32")(
+		"refuses a plain append when the inode lock still reports ENOLCK",
+		async () => {
+			const manager = await fileSession();
+			try {
+				const sessionFile = await onDisk(manager);
+				const before = await Bun.file(sessionFile).text();
+				using lock = vi.spyOn(native, "flockExclusiveFd").mockReturnValue("ENOLCK");
+				expect(() => manager.appendMessage({ role: "user", content: "without-lock", timestamp: 2 })).toThrow(
+					"session_transcript_inode_lock_failed:ENOLCK",
+				);
+				expect(lock).toHaveBeenCalled();
+				expect(await Bun.file(sessionFile).text()).toBe(before);
+			} finally {
+				await manager.close().catch(() => {});
+			}
+		},
+	);
+
 	it("holds the destination inode lock across a plain append in another lock namespace", async () => {
 		const manager = await fileSession();
 		const sessionFile = await onDisk(manager);

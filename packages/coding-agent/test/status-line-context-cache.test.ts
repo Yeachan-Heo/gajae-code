@@ -105,7 +105,7 @@ describe("AgentSession display context snapshot cache", () => {
 		requireContextUsage(session);
 		const materializationsAfterWarmup = sessionManager.getObservabilityStatsForTests().getBranchMaterializerCallCount;
 		const estimatesAfterWarmup = getContextUsageEstimateCount(session);
-		expect(materializationsAfterWarmup - materializationsBeforeWarmup).toBe(1);
+		expect(materializationsAfterWarmup - materializationsBeforeWarmup).toBe(0);
 		expect(estimatesAfterWarmup).toBe(estimatesBeforeWarmup + 1);
 
 		for (let index = 0; index < 20; index++) requireContextUsage(session);

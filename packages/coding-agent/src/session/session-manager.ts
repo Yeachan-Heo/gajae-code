@@ -51,7 +51,7 @@ const CWD_NOFOLLOW_OPEN_FLAGS =
 	(typeof fs.constants.O_DIRECTORY === "number" ? fs.constants.O_DIRECTORY : 0) |
 	(process.platform === "win32" ? 0 : (fs.constants.O_NOFOLLOW ?? 0));
 
-import { getTerminalId } from "@gajae-code/tui";
+import { getTerminalId } from "@gajae-code/tui/ttyid";
 import {
 	getAgentDir,
 	getBlobsDir,
@@ -233,6 +233,7 @@ import {
 	type ManagedBoundedAppendExpectation,
 	ManagedCommittedMutationError,
 	type ManagedDirectoryRoot,
+	ManagedPublishError,
 	ManagedReplaceError,
 	ManagedSessionDescendantStore,
 	type ManagedSessionSecurityPolicy,
@@ -243,6 +244,7 @@ import {
 	publicationIdentity,
 	publishManagedFileNoReplace,
 	removePublishedFileExpected,
+	renameFlagsUnsupported,
 	replaceManagedFileSync,
 	retainManagedDirectoryAuthority,
 	withExactReplaceTransientRetryLimit,
@@ -1011,6 +1013,7 @@ export interface SessionManagerObservabilityStats {
 	materializedCacheDemotedCount: number;
 	pathOnlyContextBuildCount: number;
 	modelProfileHistoryScanCount: number;
+	residentTextBufferCacheBytes: number;
 }
 
 export type SessionMemoryMode = "off" | "shadow" | "enabled" | "auto";
@@ -1600,26 +1603,39 @@ interface MetadataDeltaArtifactRuntimeState {
 	validatedDescriptor?: SessionStorageStat;
 }
 
-/** Bucket file paths for the disposable parent artifact derived from an index path. */
-function parentBucketPaths(indexPath: string, bucketCount = PARENT_CHILDREN_BUCKET_COUNT): string[] {
-	const prefix = indexPath.replace(/\.spill\.idx$/, ".spill.parent-");
-	return Array.from({ length: bucketCount }, (_, bucket) => `${prefix}${bucket.toString().padStart(4, "0")}`);
-}
-
 /** Partition file paths for the disposable dictionary artifact derived from an index path. */
 function dictionaryPartitionPaths(indexPath: string, partitionCount = DICTIONARY_PARTITION_COUNT): string[] {
 	const prefix = indexPath.replace(/\.spill\.idx$/, ".spill.dict-part-");
 	return Array.from({ length: partitionCount }, (_, partition) => `${prefix}${partition.toString().padStart(4, "0")}`);
 }
 
-/** Path of the disposable dictionary meta file derived from an index path. */
-function dictionaryMetaPathFor(indexPath: string): string {
-	return indexPath.replace(/\.spill\.idx$/, ".spill.dict-meta");
+/** True when `name` is `<prefix>NNNN` with a zero-padded index in `[0, count)`. */
+function isIndexedSidecarSuffix(name: string, prefix: string, count: number): boolean {
+	if (!name.startsWith(prefix)) return false;
+	const suffix = name.slice(prefix.length);
+	if (suffix.length !== 4) return false;
+	for (let i = 0; i < 4; i++) {
+		const code = suffix.charCodeAt(i);
+		if (code < 48 || code > 57) return false;
+	}
+	const index = Number(suffix);
+	return index >= 0 && index < count;
 }
 
-/** Path of the disposable metadata-delta section derived from an index path. */
-function metadataDeltaPathFor(indexPath: string): string {
-	return indexPath.replace(/\.spill\.idx$/, ".spill.metadata-delta");
+/** True when `name` is one of the disposable sidecar files for `<basePrefix>.spill.*`. */
+function isDisposableSidecarFileName(name: string, basePrefix: string): boolean {
+	const spillPrefix = `${basePrefix}.spill.`;
+	if (!name.startsWith(spillPrefix)) return false;
+	const rest = name.slice(spillPrefix.length);
+	return (
+		rest === "idx" ||
+		rest === "tail" ||
+		rest === "commit" ||
+		rest === "dict-meta" ||
+		rest === "metadata-delta" ||
+		isIndexedSidecarSuffix(rest, "parent-", PARENT_CHILDREN_BUCKET_COUNT) ||
+		isIndexedSidecarSuffix(rest, "dict-part-", DICTIONARY_PARTITION_COUNT)
+	);
 }
 
 /** Count one parent's records inside a verified bucket byte range. */
@@ -4817,11 +4833,81 @@ function isAuthorizedPendingCleanup(cleanupError: Error): boolean {
 	return cleanupError.message === "cleanup_pending";
 }
 
+function matchesVerifiedDirectoryIdentity(pathname: string, entry: native.NativeDirectoryTreeEntry): boolean {
+	try {
+		const stat = fs.lstatSync(pathname, { bigint: true });
+		return (
+			stat.isDirectory() &&
+			!stat.isSymbolicLink() &&
+			canonicalFileId(stat.dev).toString() === entry.dev &&
+			canonicalFileId(stat.ino).toString() === entry.ino
+		);
+	} catch {
+		return false;
+	}
+}
+
+function removeRetainedVerifiedEmptyTree(
+	detachedPath: string,
+	verifiedSnapshot: native.NativeDirectoryTreeSnapshot,
+): void {
+	// Only the empty directory skeleton this attempt created is removable here. A
+	// payload or a changed identity stays exactly where the native quarantine left it.
+	if (!verifiedSnapshot.entries.every(entry => entry.kind === "directory")) return;
+	const current = nativeSessionManager().snapshotDirectoryTree(detachedPath);
+	if (!current.ok || !current.snapshot || !retainedTreeSnapshotEqualsAfterRename(current.snapshot, verifiedSnapshot))
+		return;
+	const children = verifiedSnapshot.entries
+		.filter(entry => entry.relativePath !== "")
+		.sort((left, right) => right.relativePath.split("/").length - left.relativePath.split("/").length);
+	for (const entry of children) {
+		const target = path.join(detachedPath, entry.relativePath);
+		if (!matchesVerifiedDirectoryIdentity(target, entry)) return;
+		try {
+			fs.rmdirSync(target);
+		} catch {
+			return;
+		}
+	}
+	const root = verifiedSnapshot.entries.find(entry => entry.relativePath === "");
+	if (!root || !matchesVerifiedDirectoryIdentity(detachedPath, root)) return;
+	try {
+		fs.rmdirSync(detachedPath);
+	} catch {
+		// A concurrent writer or retained payload keeps the root in place.
+	}
+}
+
 /**
  * Remove a fork-staging root this process created, re-proving ownership first.
  * Returns undefined when the root is gone or authorized-pending; otherwise returns
  * a stable cleanup code the caller wraps with the original failure as `cause`.
  */
+function removeVerifiedForkStaging(
+	stagingDir: string,
+	verifiedSnapshot: native.NativeDirectoryTreeSnapshot,
+): string | undefined {
+	const removed = nativeSessionManager().exactRemoveDirectoryTree(stagingDir, verifiedSnapshot);
+	if (removed.ok) return undefined;
+	if (removed.code === "not_found") return undefined;
+	const cleanupPending =
+		removed.code === "cleanup_pending" &&
+		(removed.detachedPath ??
+			removed.retainedSuccessorPath ??
+			removed.retainedPlaceholderPath ??
+			removed.retainedUnknownPath) !== undefined;
+	if (
+		cleanupPending &&
+		removed.retainedSuccessorPath === undefined &&
+		removed.retainedPlaceholderPath === undefined &&
+		removed.retainedUnknownPath === undefined &&
+		(removed as typeof removed & { payloadDurable?: boolean }).payloadDurable === true &&
+		removed.detachedPath !== undefined
+	)
+		removeRetainedVerifiedEmptyTree(removed.detachedPath, verifiedSnapshot);
+	return cleanupPending ? undefined : (removed.code ?? "staging_remove_failed");
+}
+
 function removeOwnedForkStaging(stagingDir: string, ownedRoot: native.NativeDirectoryTreeSnapshot): string | undefined {
 	let current: native.NativeDirectoryTreeResult;
 	try {
@@ -4837,16 +4923,7 @@ function removeOwnedForkStaging(stagingDir: string, ownedRoot: native.NativeDire
 	// now because they live inside a root we created; the ROOT must be the one we made.
 	if (current.snapshot.rootDev !== ownedRoot.rootDev || current.snapshot.rootIno !== ownedRoot.rootIno)
 		return "staging_identity_mismatch";
-	const removed = nativeSessionManager().exactRemoveDirectoryTree(stagingDir, current.snapshot);
-	if (removed.ok) return undefined;
-	if (removed.code === "not_found") return undefined;
-	const cleanupPending =
-		removed.code === "cleanup_pending" &&
-		(removed.detachedPath ??
-			removed.retainedSuccessorPath ??
-			removed.retainedPlaceholderPath ??
-			removed.retainedUnknownPath) !== undefined;
-	return cleanupPending ? undefined : (removed.code ?? "staging_remove_failed");
+	return removeVerifiedForkStaging(stagingDir, current.snapshot);
 }
 
 function managedFileSnapshotEquals(left: ManagedFileSnapshot | null, right: ManagedFileSnapshot | null): boolean {
@@ -5443,6 +5520,7 @@ interface ResumeInspectionSnapshot {
 	entries: FileEntry[];
 	context: SessionContext;
 	migrationApplied: boolean;
+	hasPatchRecords: boolean;
 }
 
 function resumeReadFailure(error: unknown, storage: SessionStorage, path: string): ResumeTailError {
@@ -5495,11 +5573,25 @@ function inspectResumeSessionFile(
 
 	try {
 		const content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-		for (const line of content.split(/\r?\n/)) {
-			if (line.length === 0) continue;
-			JSON.parse(line);
+		const records: Array<FileEntry | HeaderPatchRecord | StoredEntryPatchRecord> = [];
+		let hasPatchRecords = false;
+		let lineStart = 0;
+		while (lineStart < content.length) {
+			const newline = content.indexOf("\n", lineStart);
+			const lineEnd = newline === -1 ? content.length : newline;
+			const end = newline !== -1 && lineEnd > lineStart && content[lineEnd - 1] === "\r" ? lineEnd - 1 : lineEnd;
+			if (end > lineStart) {
+				const parsed = JSON.parse(content.slice(lineStart, end)) as unknown;
+				if (!isRecord(parsed)) return { kind: "error", reason: "malformed" };
+				if (parsed.type === "header_patch" || parsed.type === "entry_patch") {
+					hasPatchRecords = true;
+				}
+				records.push(parsed as unknown as FileEntry | HeaderPatchRecord | StoredEntryPatchRecord);
+			}
+			if (newline === -1) break;
+			lineStart = newline + 1;
 		}
-		const entries = parseSessionEntries(content);
+		const entries = buildStoredSessionEntries<FileEntry>(records);
 		const header = entries[0] as SessionHeader | undefined;
 		if (header?.type !== "session" || typeof header.id !== "string") {
 			return { kind: "error", reason: "malformed" };
@@ -5524,7 +5616,7 @@ function inspectResumeSessionFile(
 			ctimeNs: snapshot.ctimeNs,
 			sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
 		};
-		return { identity, content: bytes, entries, context, migrationApplied };
+		return { identity, content: bytes, entries, context, migrationApplied, hasPatchRecords };
 	} catch (error) {
 		// A synchronous builder overflow is a typed, non-malformed result: the
 		// transcript parsed and migrated cleanly but its materialized context
@@ -5568,11 +5660,13 @@ interface BoundedTranscriptInspection {
  * The header of a transcript, read from its first line. `growing: true` accepts a transcript that a
  * live holder is appending to: the header line itself never changes, only the size and mtime do.
  */
-function inspectTranscriptHeaderBounded(
+const HEADER_INSPECT_INITIAL_BYTES = 4096;
+
+export function inspectTranscriptHeaderBounded(
 	filePath: string,
 	storage: SessionStorage,
 	maxBytes: number,
-	options: { readonly growing?: boolean } = {},
+	options: { readonly growing?: boolean; readonly maxLineBytes?: number } = {},
 ):
 	| {
 			ok: true;
@@ -5599,13 +5693,38 @@ function inspectTranscriptHeaderBounded(
 	if (before.size > maxBytes) return { ok: false, error: { kind: "error", reason: "oversized", size: before.size } };
 	if (before.size === 0) return { ok: false, error: { kind: "error", reason: "malformed" } };
 	try {
-		const length = Math.min(before.size, BOUNDED_FIRST_OPEN_MAX_LINE_BYTES + 1);
-		const range = storage.readRangeSync(canonicalPath, 0, length);
-		if (!stable(before, range.stat)) return { ok: false, error: { kind: "error", reason: "unstable" } };
-		const newline = range.bytes.indexOf(0x0a);
-		if (newline < 0 || newline > BOUNDED_FIRST_OPEN_MAX_LINE_BYTES)
-			return { ok: false, error: { kind: "error", reason: "malformed" } };
-		const text = new TextDecoder("utf-8", { fatal: true }).decode(range.bytes.subarray(0, newline));
+		const maxLineBytes = options.maxLineBytes ?? BOUNDED_FIRST_OPEN_MAX_LINE_BYTES;
+		const maxReadLength = Math.min(before.size, maxLineBytes + 1);
+		let offset = 0;
+		let chunkSize = Math.min(maxReadLength, HEADER_INSPECT_INITIAL_BYTES);
+		let chunks: Uint8Array[] | undefined;
+		let headerBytes: Uint8Array | undefined;
+		let stat: SessionStorageStat | undefined;
+		while (offset < maxReadLength) {
+			const readLength = Math.min(chunkSize, maxReadLength - offset);
+			const range = storage.readRangeSync(canonicalPath, offset, readLength);
+			if (!stable(before, range.stat)) return { ok: false, error: { kind: "error", reason: "unstable" } };
+			stat = range.stat;
+			const bytes = range.bytes;
+			if (bytes.byteLength === 0) break;
+			const newline = bytes.indexOf(0x0a);
+			if (newline >= 0) {
+				if (offset + newline > maxLineBytes) return { ok: false, error: { kind: "error", reason: "malformed" } };
+				if (chunks) {
+					chunks.push(bytes.subarray(0, newline));
+					headerBytes = Buffer.concat(chunks);
+				} else {
+					headerBytes = bytes.subarray(0, newline);
+				}
+				break;
+			}
+			if (!chunks) chunks = [bytes];
+			else chunks.push(bytes);
+			offset += bytes.byteLength;
+			chunkSize = Math.min(maxReadLength - offset, chunkSize * 2);
+		}
+		if (!headerBytes || !stat) return { ok: false, error: { kind: "error", reason: "malformed" } };
+		const text = new TextDecoder("utf-8", { fatal: true }).decode(headerBytes);
 		const header = JSON.parse(text) as Partial<SessionHeader>;
 		if (header.type !== "session" || typeof header.id !== "string")
 			return { ok: false, error: { kind: "error", reason: "malformed" } };
@@ -5621,13 +5740,13 @@ function inspectTranscriptHeaderBounded(
 				identity: {
 					canonicalPath,
 					sessionId: header.id,
-					dev: range.stat.dev,
-					ino: range.stat.ino,
-					nlink: range.stat.nlink,
-					size: range.stat.size,
-					mtimeMs: range.stat.mtimeMs,
-					mtimeNs: range.stat.mtimeNs,
-					ctimeNs: range.stat.ctimeNs,
+					dev: stat.dev,
+					ino: stat.ino,
+					nlink: stat.nlink,
+					size: stat.size,
+					mtimeMs: stat.mtimeMs,
+					mtimeNs: stat.mtimeNs,
+					ctimeNs: stat.ctimeNs,
 				},
 			},
 		};
@@ -5961,6 +6080,74 @@ function publishForkTranscriptStreaming(
 	return publishedSha256;
 }
 
+/**
+ * Publish a managed fork transcript through the descendant store's atomic
+ * capture no-replace publication while preserving whole-transcript
+ * serialization and the managed file-size ceiling. Capture supplies the
+ * writer-proven identity used for the fork receipt.
+ */
+function publishManagedForkTranscript(
+	store: ManagedSessionDescendantStore,
+	sessionFile: string,
+	entries: readonly FileEntry[],
+	persist: (entry: FileEntry) => FileEntry,
+	onPublished?: (confirmation: ForkTranscriptPublishConfirmation) => void,
+	onPublicationStarted?: () => void,
+): void {
+	let bytes: Buffer;
+	try {
+		const content = `${entries.map(entry => JSON.stringify(persist(entry))).join("\n")}\n`;
+		bytes = Buffer.from(content, "utf8");
+		if (bytes.byteLength > MANAGED_ARTIFACT_MAX_FILE_BYTES)
+			throw new SessionNearLimitRewriteError({
+				transcriptBytes: bytes.byteLength,
+				capBytes: MANAGED_ARTIFACT_MAX_FILE_BYTES,
+			});
+		store.assertBound();
+		store.verifyRootSecurity();
+	} catch (error) {
+		throw markStagedPublicationFailure(error, "not_published");
+	}
+	let publicationAttempted = false;
+	try {
+		store.publishNoReplaceSync(
+			path.basename(sessionFile),
+			bytes,
+			identity => {
+				onPublished?.({
+					publishedSha256: identity.sha256,
+					publishedIdentity: {
+						dev: identity.dev,
+						ino: identity.ino,
+						nlink: identity.nlink,
+						size: identity.size,
+						mtimeNs: identity.mtimeNs,
+						sha256: identity.sha256,
+					},
+				});
+			},
+			() => {
+				publicationAttempted = true;
+				onPublicationStarted?.();
+			},
+		);
+	} catch (error) {
+		let nearLimit: SessionNearLimitRewriteError | undefined;
+		if (error instanceof SessionNearLimitRewriteError) nearLimit = error;
+		else if (error instanceof Error && error.message === "content_too_large")
+			nearLimit = new SessionNearLimitRewriteError({
+				transcriptBytes: bytes.byteLength,
+				capBytes: MANAGED_ARTIFACT_MAX_FILE_BYTES,
+			});
+		const normalized = nearLimit ?? error;
+		const definiteRefusal =
+			nearLimit !== undefined ||
+			!publicationAttempted ||
+			(error instanceof ManagedPublishError && error.stagingCleanupSafe);
+		throw markStagedPublicationFailure(normalized, definiteRefusal ? "not_published" : "unknown");
+	}
+}
+
 /** Bounded read-back verification that an installed fork transcript matches the intended bytes. */
 function verifyForkTranscriptPublishedBounded(
 	storage: SessionStorage,
@@ -5987,8 +6174,17 @@ function verifyForkTranscriptPublishedBounded(
 	if (hash.digest("hex") !== expectedSha256) throw new Error("fork_transcript_changed");
 }
 
-function fsyncResumeSessionIdentity(expected: ResumeSessionIdentity): void {
-	const fd = fs.openSync(expected.canonicalPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+export function resumeSessionFsyncOpenFlags(platform: NodeJS.Platform = process.platform): number {
+	// Bun on Windows rejects fsync on a read-only descriptor with EPERM. The
+	// transcript is owner-writable, so reopen it read/write only for the durability fence.
+	return (platform === "win32" ? fs.constants.O_RDWR : fs.constants.O_RDONLY) | (fs.constants.O_NOFOLLOW ?? 0);
+}
+
+export function fsyncResumeSessionIdentity(
+	expected: ResumeSessionIdentity,
+	platform: NodeJS.Platform = process.platform,
+): void {
+	const fd = fs.openSync(expected.canonicalPath, resumeSessionFsyncOpenFlags(platform));
 	try {
 		const before = fs.fstatSync(fd, { bigint: true });
 		if (
@@ -6020,11 +6216,17 @@ function fsyncResumeSessionIdentity(expected: ResumeSessionIdentity): void {
 	} finally {
 		fs.closeSync(fd);
 	}
-	const parentFd = fs.openSync(path.dirname(expected.canonicalPath), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
-	try {
-		fs.fsyncSync(parentFd);
-	} finally {
-		fs.closeSync(parentFd);
+	// Windows rejects fsync on directory handles (EPERM), so directory durability barriers stay POSIX-only.
+	if (platform !== "win32") {
+		const parentFd = fs.openSync(
+			path.dirname(expected.canonicalPath),
+			fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0),
+		);
+		try {
+			fs.fsyncSync(parentFd);
+		} finally {
+			fs.closeSync(parentFd);
+		}
 	}
 }
 /** Revalidate previously parsed authority without another decode, parse, migration, or context build. */
@@ -6534,8 +6736,10 @@ const TRUNCATION_NOTICE = "\n\n[Session persistence truncated large content]";
  * larger ones persist as a digest receipt (#4566).
  */
 const EDIT_SNAPSHOT_INLINE_MAX_CHARS = 16 * 1024;
-/** Minimum base64 length to externalize to blob store (skip tiny inline images) */
+/** Minimum base64 length to externalize binary/image payloads to blob store (skip tiny inline images) */
 const BLOB_EXTERNALIZE_THRESHOLD = 1024;
+/** Minimum UTF-16 length to externalize resident text strings to ephemeral blob store */
+const TEXT_EXTERNALIZE_THRESHOLD = 16_384;
 const TEXT_CONTENT_KEY = "content";
 const RESIDENT_BLOB_SENTINEL_KEY = "__gjcResidentBlob";
 type ResidentBlobKind = "text" | "imageUrl" | "imageData";
@@ -6644,7 +6848,7 @@ function recoverPersistedResidentTextBuffers(
 	seen = new WeakSet<object>(),
 ): void {
 	if (typeof value === "string") {
-		if (value.length < BLOB_EXTERNALIZE_THRESHOLD || !shouldExternalizeResidentString(key)) return;
+		if (value.length < TEXT_EXTERNALIZE_THRESHOLD || !shouldExternalizeResidentString(key)) return;
 		const hash = crypto.createHash("sha256").update(value, "utf8").digest("hex");
 		if (requested.has(hash)) recovered.set(hash, Buffer.from(value, "utf8"));
 		return;
@@ -6698,60 +6902,54 @@ function truncateString(value: string, maxLength: number): string {
  * edit is bounded independently of file size. Live in-process results are
  * untouched — ACP `diff` ToolCallContent still receives full bodies.
  */
+const EDIT_SNAPSHOT_FIELD_PAIRS: ReadonlyArray<
+	readonly ["oldText", "oldTextDigest"] | readonly ["newText", "newTextDigest"]
+> = [
+	["oldText", "oldTextDigest"],
+	["newText", "newTextDigest"],
+];
+
 function boundEditSnapshotFields(value: unknown, visited: WeakSet<object>): unknown {
 	if (typeof value !== "object" || value === null) return value;
 	if (visited.has(value)) return value;
 	visited.add(value);
-
-	const boundOne = (entry: Record<string, unknown>): Record<string, unknown> => {
-		let changed = false;
-		const next: Record<string, unknown> = { ...entry };
-		const pairs: Array<["oldText", "oldTextDigest"] | ["newText", "newTextDigest"]> = [
-			["oldText", "oldTextDigest"],
-			["newText", "newTextDigest"],
-		];
-		for (const [bodyKey, digestKey] of pairs) {
-			const body = entry[bodyKey];
-			if (typeof body !== "string" || body.length <= EDIT_SNAPSHOT_INLINE_MAX_CHARS) continue;
-			const receipt = editSnapshotReceipt(body);
-			if (receipt === undefined) continue;
-			next[digestKey] = receipt;
-			next[bodyKey] = EDIT_SNAPSHOT_EXTERNALIZED_NOTICE;
-			changed = true;
-		}
-		return changed ? next : entry;
-	};
 
 	if (Array.isArray(value)) {
 		let changed = false;
 		const result: unknown[] = new Array(value.length);
 		for (let i = 0; i < value.length; i++) {
 			const item = value[i];
-			const bounded =
-				typeof item === "object" && item !== null && !Array.isArray(item)
-					? boundOne(item as Record<string, unknown>)
-					: item;
-			result[i] = bounded === item ? boundEditSnapshotFields(item, visited) : bounded;
-			if (result[i] !== item) changed = true;
+			const bounded = boundEditSnapshotFields(item, visited);
+			result[i] = bounded;
+			if (bounded !== item) changed = true;
 		}
 		return changed ? result : value;
 	}
 
-	for (const [key, child] of Object.entries(value)) {
-		if (child !== null && typeof child === "object" && !Array.isArray(child)) {
-			const boundedChild = boundOne(child as Record<string, unknown>);
-			if (boundedChild !== child) {
-				return { ...value, [key]: boundedChild };
-			}
-		}
+	const entry = value as Record<string, unknown>;
+	let next: Record<string, unknown> | undefined;
+	for (const [bodyKey, digestKey] of EDIT_SNAPSHOT_FIELD_PAIRS) {
+		const body = entry[bodyKey];
+		if (typeof body !== "string" || body.length <= EDIT_SNAPSHOT_INLINE_MAX_CHARS) continue;
+		const receipt = editSnapshotReceipt(body);
+		if (receipt === undefined) continue;
+		if (!next) next = { ...entry };
+		next[digestKey] = receipt;
+		next[bodyKey] = EDIT_SNAPSHOT_EXTERNALIZED_NOTICE;
 	}
-	for (const [key, child] of Object.entries(value)) {
+
+	for (const key in entry) {
+		if (!Object.hasOwn(entry, key)) continue;
+		const child = next ? next[key] : entry[key];
+		if (typeof child !== "object" || child === null) continue;
 		const bounded = boundEditSnapshotFields(child, visited);
 		if (bounded !== child) {
-			return { ...(value as Record<string, unknown>), [key]: bounded };
+			if (!next) next = { ...entry };
+			setOwnPlainProperty(next, key, bounded);
 		}
 	}
-	return boundOne(value as Record<string, unknown>);
+
+	return next ?? entry;
 }
 
 function isImageBlock(value: unknown): value is { type: "image"; data: string; mimeType?: string } {
@@ -6988,7 +7186,7 @@ function externalizeResidentValueSync(obj: unknown, stores: ResidentBlobStores, 
 		if (typeof obj === "string") {
 			if (isExternalizableMediaDataUrl(key, obj))
 				return residentBlobSentinel("imageUrl", externalizeImageDataUrlSync(stores.imageStore, obj));
-			if (obj.length >= BLOB_EXTERNALIZE_THRESHOLD && shouldExternalizeResidentString(key))
+			if (obj.length >= TEXT_EXTERNALIZE_THRESHOLD && shouldExternalizeResidentString(key))
 				return residentBlobSentinel("text", stores.textStore.putOwnedSync(Buffer.from(obj, "utf8")).ref);
 		}
 		return obj;
@@ -7515,8 +7713,13 @@ function coldSpillTextValue(value: string, basePath: string, writes: ColdSpillWr
 	return COLD_SPILL_NOTICE;
 }
 
-function coldSpillJsonValue(value: unknown, basePath: string, writes: ColdSpillWrite[]): Record<string, unknown> {
-	const json = JSON.stringify(value);
+function coldSpillJsonValue(
+	value: unknown,
+	basePath: string,
+	writes: ColdSpillWrite[],
+	preSerializedJson?: string,
+): Record<string, unknown> {
+	const json = preSerializedJson ?? JSON.stringify(value);
 	writes.push({ path: basePath, encoding: "json", data: Buffer.from(json, "utf8"), originalChars: json.length });
 	return {
 		[COLD_SPILL_ARGUMENTS_SENTINEL_KEY]: true,
@@ -7530,6 +7733,7 @@ function coldSpillSubtreeValue(
 	basePath: string,
 	writes: ColdSpillWrite[],
 	promotion: ColdSpillResidentPromotion,
+	preSerializedJson?: string,
 ): unknown {
 	if (isResidentBlobSentinel(value)) return coldSpillResidentValue(value, basePath, writes, promotion);
 	if (isColdSpillArgumentsSentinel(value)) return value;
@@ -7537,9 +7741,9 @@ function coldSpillSubtreeValue(
 		return value.length >= COLD_SPILL_MIN_CHARS ? coldSpillTextValue(value, basePath, writes) : value;
 	}
 	if (Array.isArray(value)) {
-		if (!containsResidentSentinel(value)) {
-			const json = JSON.stringify(value);
-			return json.length >= COLD_SPILL_MIN_CHARS ? coldSpillJsonValue(value, basePath, writes) : value;
+		if (preSerializedJson !== undefined || !containsResidentSentinel(value)) {
+			const json = preSerializedJson ?? JSON.stringify(value);
+			return json.length >= COLD_SPILL_MIN_CHARS ? coldSpillJsonValue(value, basePath, writes, json) : value;
 		}
 		let changed = false;
 		const next = value.map((child, index) => {
@@ -7550,9 +7754,9 @@ function coldSpillSubtreeValue(
 		return changed ? next : value;
 	}
 	if (!isRecord(value)) return value;
-	if (!containsResidentSentinel(value)) {
-		const json = JSON.stringify(value);
-		return json.length >= COLD_SPILL_MIN_CHARS ? coldSpillJsonValue(value, basePath, writes) : value;
+	if (preSerializedJson !== undefined || !containsResidentSentinel(value)) {
+		const json = preSerializedJson ?? JSON.stringify(value);
+		return json.length >= COLD_SPILL_MIN_CHARS ? coldSpillJsonValue(value, basePath, writes, json) : value;
 	}
 	let changed = false;
 	const entries = Object.entries(value).map(([key, child]) => {
@@ -7568,8 +7772,9 @@ function coldSpillArgumentsValue(
 	basePath: string,
 	writes: ColdSpillWrite[],
 	promotion: ColdSpillResidentPromotion,
+	preSerializedJson?: string,
 ): unknown {
-	return coldSpillSubtreeValue(value, basePath, writes, promotion);
+	return coldSpillSubtreeValue(value, basePath, writes, promotion, preSerializedJson);
 }
 
 function coldSpillContentBlock(
@@ -7619,9 +7824,24 @@ function coldSpillContentBlock(
 	if (block.type === "toolCall") {
 		const args = block.arguments;
 		if (isColdSpillArgumentsSentinel(args)) return block;
-		const json = JSON.stringify(args);
-		if (json.length < COLD_SPILL_MIN_CHARS && !containsResidentSentinel(args)) return block;
-		const nextArgs = coldSpillArgumentsValue(args, coldSpillPathJoin(basePath, "arguments"), writes, promotion);
+		if (typeof args === "string") {
+			if (args.length < COLD_SPILL_MIN_CHARS) return block;
+			const nextArgs = coldSpillTextValue(args, coldSpillPathJoin(basePath, "arguments"), writes);
+			return nextArgs === args ? block : { ...block, arguments: nextArgs };
+		}
+		const hasSentinel = containsResidentSentinel(args);
+		let preSerializedJson: string | undefined;
+		if (!hasSentinel) {
+			preSerializedJson = JSON.stringify(args);
+			if (preSerializedJson === undefined || preSerializedJson.length < COLD_SPILL_MIN_CHARS) return block;
+		}
+		const nextArgs = coldSpillArgumentsValue(
+			args,
+			coldSpillPathJoin(basePath, "arguments"),
+			writes,
+			promotion,
+			preSerializedJson,
+		);
 		return nextArgs === args ? block : { ...block, arguments: nextArgs };
 	}
 	let changed = false;
@@ -9726,6 +9946,9 @@ export class SessionManager {
 	readonly #headerPatchStates = new WeakMap<SessionHeader, HeaderPatchState>();
 	#committedIdentityGeneration = 0;
 	#forkPublication?: ForkPublication;
+	#reservedFork?: { file: string; attempted: boolean; local?: ForkArtifactPublication };
+	readonly #preparedForkLocalRoots = new WeakMap<PreparedNewSessionState, ForkArtifactPublication>();
+	readonly #preparedForks = new WeakMap<PreparedNewSessionState, ForkTranscriptPublicationRecorder>();
 	#committedIdentity: { id: string; file: string | undefined } | undefined;
 	#titleMutationRevision = 0;
 	#titleMutationTail: Promise<void> = Promise.resolve();
@@ -10584,7 +10807,11 @@ export class SessionManager {
 		}
 	}
 
-	#commitResidentTextStoreTransition(prepared: PreparedResidentStoreTransition, rebuildSidecars = true): void {
+	#commitResidentTextStoreTransition(
+		prepared: PreparedResidentStoreTransition,
+		rebuildSidecars = true,
+		knownHasPatchRecords?: boolean,
+	): void {
 		const predecessor = this.#residentTextBlobStore;
 		const successor = prepared.store;
 		this.#fileEntries = prepared.entries;
@@ -10599,7 +10826,7 @@ export class SessionManager {
 		this.#residentBlobRevision++;
 		prepared.adopt();
 		if (rebuildSidecars && this.persist && this.#sessionFile) {
-			this.#buildDisposableSidecars(this.#fileEntries);
+			this.#buildDisposableSidecars(this.#fileEntries, knownHasPatchRecords);
 			if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
 		}
 		if (predecessor !== successor) this.#disposeResidentTextStore(predecessor);
@@ -12394,6 +12621,7 @@ export class SessionManager {
 		let strictManagedFallbackEntries: FileEntry[] | undefined;
 		let strictManagedFallbackIdentity: PlainTranscriptLoadIdentity | undefined;
 		let strictManagedFallbackMigrationApplied = false;
+		let strictManagedFallbackHasPatchRecords: boolean | undefined;
 		let inspectedDigest = strictResume?.inspection.identity.sha256;
 		const resolvedSessionFile = this.#storage instanceof FileSessionStorage ? path.resolve(sessionFile) : sessionFile;
 		this.#assertExpectedOpenTranscriptFile(resolvedSessionFile);
@@ -12475,6 +12703,7 @@ export class SessionManager {
 		if (strictResume?.reuseEntries !== false) {
 			strictManagedFallbackEntries = strictResume?.inspection.entries;
 			strictManagedFallbackIdentity = strictResume?.inspection.identity;
+			strictManagedFallbackHasPatchRecords = strictResume?.inspection.hasPatchRecords;
 		}
 		if (
 			!strictResume &&
@@ -12488,6 +12717,7 @@ export class SessionManager {
 			strictManagedFallbackEntries = inspected.entries;
 			strictManagedFallbackIdentity = inspected.identity;
 			strictManagedFallbackMigrationApplied = inspected.migrationApplied;
+			strictManagedFallbackHasPatchRecords = inspected.hasPatchRecords;
 			inspectedDigest = inspected.identity.sha256;
 		}
 		const eagerStat = this.#statSync(resolvedSessionFile);
@@ -12546,7 +12776,11 @@ export class SessionManager {
 		this.filesystemScope = parseFilesystemScope(header?.filesystemScope);
 		this.#titleHistoryPolicyTrusted = false;
 		this.#needsFullRewriteOnNextPersist = migrationApplied ? "migration" : false;
-		this.#commitResidentTextStoreTransition(prepared);
+		this.#commitResidentTextStoreTransition(
+			prepared,
+			true,
+			strictManagedFallbackHasPatchRecords ?? strictResume?.inspection.hasPatchRecords,
+		);
 		if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(sessionId);
 		if (!stagedRollbackCandidate) this.#writeTerminalBreadcrumb(resolvedSessionFile);
 		this.#flushed = true;
@@ -12610,7 +12844,7 @@ export class SessionManager {
 				);
 			if (store) this.#publishCommitMarkerFromCurrentTranscriptSync();
 			if (this.#effectiveSessionMemoryMode() !== "off") {
-				this.#buildDisposableSidecars(this.#fileEntries);
+				this.#buildDisposableSidecars(this.#fileEntries, false);
 				if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
 			}
 		} else await this.#rewriteFile();
@@ -12630,6 +12864,7 @@ export class SessionManager {
 		migrationApplied: boolean,
 		identity: PlainTranscriptLoadIdentity,
 		policy: Exclude<ResidentTransitionFailurePolicy, "install-staged"> = "memory-fallback",
+		hasPatchRecords?: boolean,
 	): Promise<void> {
 		// Strict inspection creates these entries solely for this hydration path. Adopt that
 		// final, validated representation instead of cloning the complete transcript again.
@@ -12664,7 +12899,7 @@ export class SessionManager {
 		this.filesystemScope = parseFilesystemScope(header.filesystemScope);
 		this.#titleHistoryPolicyTrusted = false;
 		this.#needsFullRewriteOnNextPersist = migrationApplied ? "migration" : false;
-		this.#commitResidentTextStoreTransition(prepared);
+		this.#commitResidentTextStoreTransition(prepared, true, hasPatchRecords);
 		this.#flushed = true;
 		this.#ensuredOnDisk = true;
 		// Bind to the raw bytes that produced these entries, not a later disk read.
@@ -13201,7 +13436,16 @@ export class SessionManager {
 		};
 		this.#preparedNewSessions.add(stage);
 		this.#freezePreparedNewSessionIdentity(stage);
+		if (sessionFile && this.#forkPublication && header.parentSession === this.#sessionFile)
+			this.#preparedForks.set(stage, this.#forkRecorder(sessionFile));
 		if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(sessionId);
+		if (this.#preparedForks.has(stage)) {
+			try {
+				this.#reserveForkLocalRoot(stage);
+			} catch (error) {
+				return this.#discardFailedBranch(stage, error);
+			}
+		}
 		return stage;
 	}
 
@@ -13281,7 +13525,27 @@ export class SessionManager {
 		const entries = await Promise.all(
 			stage.fileEntries.map(entry => prepareEntryForPersistence(entry, this.#blobStore)),
 		);
-		if (this.destination.kind === "managed") {
+		const recorder = this.#preparedForks.get(stage);
+		if (recorder) {
+			if (this.destination.kind === "managed") {
+				publishManagedForkTranscript(
+					this.#managedTranscriptStore(stage.sessionFile),
+					stage.sessionFile,
+					entries,
+					entry => entry,
+					recorder.record,
+				);
+			} else {
+				publishForkTranscriptStreaming(
+					this.#storage,
+					stage.sessionFile,
+					this.destination,
+					entries,
+					entry => entry,
+					recorder.record,
+				);
+			}
+		} else if (this.destination.kind === "managed") {
 			const bytes = Buffer.from(`${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`, "utf8");
 			await this.#managedTranscriptStore(stage.sessionFile).publishNoReplace(
 				path.basename(stage.sessionFile),
@@ -13555,9 +13819,31 @@ export class SessionManager {
 		this.#preparedNewSessions.add(stage);
 		this.#freezePreparedNewSessionIdentity(stage);
 		try {
+			const recorder = sessionFile && this.#forkPublication ? this.#forkRecorder(sessionFile) : undefined;
+			if (recorder) this.#preparedForks.set(stage, recorder);
 			if (sessionFile && this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(sessionId);
 			if (sessionFile) this.#ownershipClaims.checkWrite("branch successor", stage.sessionId);
-			if (sessionFile) {
+			if (sessionFile && recorder) {
+				if (this.destination.kind === "managed") {
+					publishManagedForkTranscript(
+						this.#managedTranscriptStore(sessionFile),
+						sessionFile,
+						entries,
+						entry => prepareEntryForPersistenceSync(entry, this.#blobStore),
+						recorder.record,
+					);
+				} else {
+					publishForkTranscriptStreaming(
+						this.#storage,
+						sessionFile,
+						this.destination,
+						entries,
+						entry => prepareEntryForPersistenceSync(entry, this.#blobStore),
+						recorder.record,
+					);
+				}
+				this.#reserveForkLocalRoot(stage);
+			} else if (sessionFile) {
 				const content = `${entries.map(entry => JSON.stringify(prepareEntryForPersistenceSync(entry, this.#blobStore))).join("\n")}\n`;
 				if (this.destination.kind === "managed") {
 					this.#managedTranscriptStore(sessionFile).publishNoReplaceSync(
@@ -13570,16 +13856,18 @@ export class SessionManager {
 			}
 			return stage;
 		} catch (error) {
-			try {
-				await this.discardPreparedNewSession(stage);
-			} catch (cleanupError) {
-				throw new AggregateError(
-					[error, cleanupError],
-					"Branch preparation and staged session cleanup both failed.",
-				);
-			}
-			throw error;
+			return this.#discardFailedBranch(stage, error);
 		}
+	}
+
+	// Preparation failed before the caller received a handle it could discard.
+	async #discardFailedBranch(stage: PreparedNewSessionState, error: unknown): Promise<never> {
+		try {
+			await this.discardPreparedNewSession(stage);
+		} catch (cleanupError) {
+			throw new AggregateError([error, cleanupError], "Branch preparation and staged session cleanup both failed.");
+		}
+		throw error;
 	}
 
 	/** Publish a prepared successor synchronously after all readiness awaits succeed. @internal */
@@ -13620,9 +13908,13 @@ export class SessionManager {
 			throw error;
 		}
 		let expectedIdentity: ManagedFileIdentity | undefined;
+		let receipt: ForkPublication | undefined;
 		try {
 			if (stage.flushed && stage.sessionFile && this.destination.kind === "managed")
 				expectedIdentity = this.#captureManagedPersistIdentity(stage.sessionFile);
+			const recorder = this.#preparedForks.get(stage);
+			if (recorder && stage.flushed)
+				receipt = this.#verifiedForkReceipt(recorder, stage.sessionId, expectedIdentity, stage);
 		} catch (error) {
 			transition.dispose();
 			throw error;
@@ -13663,7 +13955,13 @@ export class SessionManager {
 		this.#clearManagedTranscriptRelocationResolver();
 		this.#retireEphemeralArtifacts();
 		stage.committed = true;
+		const emptyFork = this.#preparedForks.has(stage) && !stage.flushed;
 		this.#noteCommittedIdentityChange(previousId, previousFile);
+		this.#forkPublication = receipt;
+		this.#reservedFork =
+			emptyFork && stage.sessionFile
+				? { file: stage.sessionFile, attempted: false, local: this.#preparedForkLocalRoots.get(stage) }
+				: undefined;
 		this.#preparedNewSessions.delete(stage);
 	}
 
@@ -13675,10 +13973,39 @@ export class SessionManager {
 		let sessionCleanupError: Error | undefined;
 		if (stage.sessionFile) {
 			try {
-				await this.discardUncommittedSession(stage.sessionFile);
+				const recorder = this.#preparedForks.get(stage);
+				if (recorder) {
+					// A collision never issued a publication and grants no authority over that name.
+					const publication = recorder.current();
+					if (publication) await this.#cleanupForkTranscriptPublication(publication);
+					const local = this.#preparedForkLocalRoots.get(stage);
+					if (local) this.#discardForkLocalRoot(stage.sessionFile, local);
+				} else {
+					await this.discardUncommittedSession(stage.sessionFile);
+				}
 			} catch (error) {
 				sessionCleanupError = toError(error);
 			}
+		}
+		// Loss of fork authority is terminal. Report it once without keeping a stale
+		// claim or making strict disposal retry an operation it can never authorize.
+		const lostFork =
+			this.#preparedForks.has(stage) &&
+			sessionCleanupError &&
+			[
+				"fork_transcript_changed",
+				"fork_transcript_identity_unavailable",
+				"not_directory",
+				"reparse_point",
+				"identity_mismatch",
+				"source_changed",
+			].includes(sessionCleanupError.message);
+		if (!persistenceCleanupError && (!sessionCleanupError || lostFork)) {
+			this.#preparedNewSessions.delete(stage);
+			stage.discarded = true;
+			this.#ownershipClaims.settle();
+			if (this.#preparedNewSessions.size === 0 && this.#fileEntries.length === 0)
+				this.#releaseOwnedManagedAuthority();
 		}
 		if (persistenceCleanupError || sessionCleanupError) {
 			const errors = [persistenceCleanupError, sessionCleanupError].filter(
@@ -13686,11 +14013,6 @@ export class SessionManager {
 			);
 			throw errors.length === 1 ? errors[0] : new AggregateError(errors, "Prepared session cleanup failed.");
 		}
-		this.#preparedNewSessions.delete(stage);
-		stage.discarded = true;
-		// The target's claim goes now, or at the end of the transition this discard runs in.
-		this.#ownershipClaims.settle();
-		if (this.#preparedNewSessions.size === 0 && this.#fileEntries.length === 0) this.#releaseOwnedManagedAuthority();
 	}
 
 	async #retryPreparedNewSessionCleanups(): Promise<void> {
@@ -13952,8 +14274,7 @@ export class SessionManager {
 			);
 			if (this.destination.kind === "managed") {
 				const publication = forkTranscriptRecorder.current();
-				if (!publication || publication.kind !== "managed")
-					throw new Error("managed_fork_transcript_publish_missing");
+				if (publication?.kind !== "managed") throw new Error("managed_fork_transcript_publish_missing");
 				const snapshot = publication.store.readExpected(publication.relativePath);
 				if (!snapshot) throw new Error("managed_fork_transcript_publish_missing");
 				if (snapshot.identity.sha256 !== publication.publishedSha256)
@@ -16659,6 +16980,18 @@ export class SessionManager {
 	// Cold-sidecar runtime (P2/P3/P4 primitives integration)
 	// =========================================================================
 
+	/** List existing paths in `dir` matching `matchName` with a single directory scan. */
+	#listMatchingPathsInDirSync(dir: string, pattern: "*" | ".*", matchName: (name: string) => boolean): string[] {
+		if (!dir) return [];
+		const listed = this.#storage.listFilesSync(dir, pattern);
+		const result: string[] = [];
+		for (let i = 0; i < listed.length; i++) {
+			const candidate = listed[i];
+			if (matchName(path.basename(candidate))) result.push(candidate);
+		}
+		return result;
+	}
+
 	/** Create (or reset) the sidecar runtime for the current lifecycle. */
 	#resetSidecarRuntime(ineligible = false, preserveLegacySidecars = false): SessionMemorySidecarRuntime {
 		this.#sidecarBranchActivationDirty = false;
@@ -16670,15 +17003,12 @@ export class SessionManager {
 			this.#sessionFile &&
 			this.destination.kind !== "managed"
 		) {
-			for (const legacyPath of [
-				`${this.#sessionFile}.spill.idx`,
-				`${this.#sessionFile}.spill.tail`,
-				`${this.#sessionFile}.spill.commit`,
-				...parentBucketPaths(`${this.#sessionFile}.spill.idx`),
-				...dictionaryPartitionPaths(`${this.#sessionFile}.spill.idx`),
-				dictionaryMetaPathFor(`${this.#sessionFile}.spill.idx`),
-				metadataDeltaPathFor(`${this.#sessionFile}.spill.idx`),
-			]) {
+			const legacyDir = path.dirname(this.#sessionFile);
+			const sessionBaseName = path.basename(this.#sessionFile);
+			const legacyPattern: "*" | ".*" = sessionBaseName.startsWith(".") ? ".*" : "*";
+			for (const legacyPath of this.#listMatchingPathsInDirSync(legacyDir, legacyPattern, name =>
+				isDisposableSidecarFileName(name, sessionBaseName),
+			)) {
 				try {
 					this.#storage.unlinkSync(legacyPath);
 				} catch {
@@ -16696,14 +17026,16 @@ export class SessionManager {
 		const dictionaryMetaPath = sidecarRoot ? `${sidecarRoot}/.session-memory.spill.dict-meta` : "";
 		const metadataDeltaPath = sidecarRoot ? `${sidecarRoot}/.session-memory.spill.metadata-delta` : "";
 		if (sidecarRoot) {
-			for (const candidate of this.#storage.listFilesSync(sidecarRoot, ".*")) {
-				const name = path.basename(candidate);
-				const orphaned =
+			for (const candidate of this.#listMatchingPathsInDirSync(
+				sidecarRoot,
+				".*",
+				name =>
 					name.endsWith(".tmp") ||
 					name.includes(".spill.capture-") ||
 					name.includes(".spill.fork-") ||
-					name.includes(".spill.overlay-");
-				if (!orphaned || !isDerivedSessionMemoryFile(candidate)) continue;
+					name.includes(".spill.overlay-"),
+			)) {
+				if (!isDerivedSessionMemoryFile(candidate)) continue;
 				try {
 					this.#storage.unlinkSync(candidate);
 				} catch {
@@ -16770,9 +17102,19 @@ export class SessionManager {
 	}
 
 	/** Serialize side-effect-free candidate bytes for one header/session entry. */
-	#serializeEntryLine(entry: FileEntry): Buffer {
-		const materialized = materializeResidentEntryForPersistenceSync(entry, this.#residentBlobStores(), new Map());
+	#serializeEntryLine(
+		entry: FileEntry,
+		stores: ResidentBlobStores = this.#residentBlobStores(),
+		cache = new Map<string, string>(),
+	): Buffer {
+		const materialized = materializeResidentEntryForPersistenceSync(entry, stores, cache);
 		return Buffer.from(JSON.stringify(materialized), "utf8");
+	}
+
+	/** Serialize side-effect-free candidate bytes with trailing newline for one header/session entry. */
+	#serializeEntryLineWithNewline(entry: FileEntry, stores: ResidentBlobStores): Buffer {
+		const materialized = materializeResidentEntryForPersistenceSync(entry, stores, new Map<string, string>());
+		return Buffer.from(`${JSON.stringify(materialized)}\n`, "utf8");
 	}
 
 	#transcriptContainsPatchRecords(): boolean {
@@ -16795,7 +17137,7 @@ export class SessionManager {
 	}
 
 	/** Build a fresh disposable `.spill.idx`/`.spill.tail`/`.spill.commit` set from the transcript. */
-	#buildDisposableSidecars(entries: readonly FileEntry[]): void {
+	#buildDisposableSidecars(entries: readonly FileEntry[], knownHasPatchRecords?: boolean): void {
 		if (this.#boundedFirstOpenBuildSuppressed) {
 			this.#sidecarRuntime = undefined;
 			return;
@@ -16809,7 +17151,7 @@ export class SessionManager {
 			return;
 		}
 		try {
-			this.#buildDisposableSidecarsUnsafe(entries);
+			this.#buildDisposableSidecarsUnsafe(entries, knownHasPatchRecords);
 			const runtime = this.#sidecarRuntime;
 			if (this.#effectiveSessionMemoryMode() === "shadow" && runtime?.parentArtifact) {
 				runtime.blockCache.release(runtime.parentArtifact.chargedBytes);
@@ -16896,7 +17238,7 @@ export class SessionManager {
 		}
 	}
 
-	#buildDisposableSidecarsUnsafe(entries: readonly FileEntry[]): void {
+	#buildDisposableSidecarsUnsafe(entries: readonly FileEntry[], knownHasPatchRecords?: boolean): void {
 		const runtime = this.#resetSidecarRuntime();
 		if (
 			!this.#sessionFile ||
@@ -16910,7 +17252,7 @@ export class SessionManager {
 			runtime.sidecarIneligible = true;
 			return;
 		}
-		if (this.#transcriptContainsPatchRecords()) {
+		if (knownHasPatchRecords ?? this.#transcriptContainsPatchRecords()) {
 			runtime.sidecarIneligible = true;
 			return;
 		}
@@ -16959,30 +17301,19 @@ export class SessionManager {
 		const tailStartOrdinal = sessionEntries.findIndex(entry => entry.id === activeCompaction.firstKeptEntryId);
 		if (tailStartOrdinal < 0) return;
 		runtime.retirementFirstKeptEntryId = activeCompaction.firstKeptEntryId;
-		const header = entries.find((entry): entry is SessionHeader => entry.type === "session");
-		const headerBytes = header
-			? Buffer.concat([this.#serializeEntryLine(header), Buffer.from("\n")])
-			: Buffer.alloc(0);
-		const baseHash = crypto.createHash("sha256");
-		baseHash.update(headerBytes);
-		const fullHash = crypto.createHash("sha256");
-		fullHash.update(headerBytes);
-		let baseEndOffset = headerBytes.byteLength;
-		for (let ordinal = 0; ordinal < tailStartOrdinal; ordinal++) {
-			const persistedLine = Buffer.concat([this.#serializeEntryLine(sessionEntries[ordinal]), Buffer.from("\n")]);
-			baseHash.update(persistedLine);
-			baseEndOffset += persistedLine.byteLength;
-		}
-		const baseDigest = baseHash.digest("hex");
 		const hasDuplicateIds = sessionEntries.some(entry => this.#byId.get(entry.id) !== entry);
 		if (hasDuplicateIds) {
 			runtime.sidecarIneligible = true;
 			return;
 		}
-		const tailBuilder = new RollingTailChainBuilder(
-			{ baseDigest, baseEndOffset },
-			{ tailBufferBytes: sidecarTailBufferBytes() },
-		);
+		const residentStores = this.#residentBlobStores();
+		const header = entries.find((entry): entry is SessionHeader => entry.type === "session");
+		const headerBytes = header ? this.#serializeEntryLineWithNewline(header, residentStores) : Buffer.alloc(0);
+		const fullHash = crypto.createHash("sha256");
+		fullHash.update(headerBytes);
+		let baseDigest = "";
+		let baseEndOffset = headerBytes.byteLength;
+		let tailBuilder: RollingTailChainBuilder | undefined;
 		const fsyncWriter = (writer: SessionStorageWriter | undefined): void => {
 			if (!writer) return;
 			if (!writer.fsyncSync) throw new Error("Synchronous sidecar fsync is unavailable");
@@ -17036,8 +17367,16 @@ export class SessionManager {
 			}
 			this.#syncMetadataDeltaDescriptorBytes();
 			for (let ordinal = 0; ordinal < sessionEntries.length; ordinal++) {
+				if (ordinal === tailStartOrdinal) {
+					baseEndOffset = runningOffset;
+					baseDigest = fullHash.copy().digest("hex");
+					tailBuilder = new RollingTailChainBuilder(
+						{ baseDigest, baseEndOffset },
+						{ tailBufferBytes: sidecarTailBufferBytes() },
+					);
+				}
 				const entry = sessionEntries[ordinal];
-				const persistedLine = Buffer.concat([this.#serializeEntryLine(entry), Buffer.from("\n")]);
+				const persistedLine = this.#serializeEntryLineWithNewline(entry, residentStores);
 				fullHash.update(persistedLine);
 				const recordDigest = computeLineDigest(persistedLine);
 				const indexLine = `${JSON.stringify({
@@ -17080,7 +17419,7 @@ export class SessionManager {
 						entryType: entry.type,
 					});
 				}
-				if (ordinal >= tailStartOrdinal && !tailOverflow) {
+				if (ordinal >= tailStartOrdinal && !tailOverflow && tailBuilder) {
 					const record = tailBuilder.append({
 						seq: tailSeq,
 						kind: tailRecordKindForEntry(entry),
@@ -17100,6 +17439,14 @@ export class SessionManager {
 					}
 				}
 				runningOffset += persistedLine.byteLength;
+			}
+			if (!tailBuilder) {
+				baseEndOffset = runningOffset;
+				baseDigest = fullHash.copy().digest("hex");
+				tailBuilder = new RollingTailChainBuilder(
+					{ baseDigest, baseEndOffset },
+					{ tailBufferBytes: sidecarTailBufferBytes() },
+				);
 			}
 		} catch (error) {
 			operationError = error;
@@ -17149,13 +17496,21 @@ export class SessionManager {
 			}
 		}
 		if (buildFailed) {
-			for (const sidecarPath of [
-				runtime.indexPath,
-				runtime.tailPath,
-				runtime.dictionaryMetaPath,
-				runtime.metadataDeltaPath,
-				...dictionaryPartitionPaths(runtime.indexPath),
-			]) {
+			const dir = path.dirname(runtime.indexPath);
+			const dictPartPrefix = runtime.dictionaryPathPrefix ? path.basename(runtime.dictionaryPathPrefix) : "";
+			const fixedNames = new Set([
+				path.basename(runtime.indexPath),
+				path.basename(runtime.tailPath),
+				path.basename(runtime.dictionaryMetaPath),
+				path.basename(runtime.metadataDeltaPath),
+			]);
+			for (const sidecarPath of this.#listMatchingPathsInDirSync(
+				dir,
+				".*",
+				name =>
+					fixedNames.has(name) ||
+					(dictPartPrefix !== "" && isIndexedSidecarSuffix(name, dictPartPrefix, DICTIONARY_PARTITION_COUNT)),
+			)) {
 				try {
 					this.#storage.unlinkSync(sidecarPath);
 				} catch {
@@ -17173,7 +17528,7 @@ export class SessionManager {
 			runtime.tail = new RollingTailChainBuilder(runtime.base).build();
 		} else {
 			runtime.base = { baseDigest, baseEndOffset };
-			runtime.tail = tailBuilder.build();
+			runtime.tail = (tailBuilder ?? new RollingTailChainBuilder(runtime.base)).build();
 		}
 
 		runtime.indexDigest = runtime.indexHash.copy().digest("hex");
@@ -17186,15 +17541,13 @@ export class SessionManager {
 				}
 				this.#publishParentArtifact(parentBuilder, runtime.indexDigest);
 			} else {
-				this.#cleanupParentArtifactFiles();
-				this.#cleanupDictionaryArtifactFiles();
+				this.#cleanupSecondaryArtifactFiles();
 				runtime.parentArtifact = undefined;
 				runtime.dictionary = undefined;
 			}
 			this.#syncMetadataDeltaDescriptorBytes();
 		} else {
-			this.#cleanupParentArtifactFiles();
-			this.#cleanupDictionaryArtifactFiles();
+			this.#cleanupSecondaryArtifactFiles();
 			runtime.parentArtifact = undefined;
 			runtime.dictionary = undefined;
 			// Keep the bounded metadata delta live through the shadow parity comparison;
@@ -17221,13 +17574,43 @@ export class SessionManager {
 		return runtime ? `${runtime.parentPathPrefix}${bucket.toString().padStart(4, "0")}` : "";
 	}
 
-	/** Best-effort unlink of every derived parent bucket file. */
+	/** Best-effort unlink of existing parent bucket and dictionary artifact files in one scan. */
+	#cleanupSecondaryArtifactFiles(): void {
+		const runtime = this.#sidecarRuntime;
+		if (!runtime) return;
+		const anchor = runtime.parentPathPrefix || runtime.dictionaryMetaPath || runtime.dictionaryPathPrefix;
+		if (!anchor) return;
+		const dir = path.dirname(anchor);
+		const parentPrefix = runtime.parentPathPrefix ? path.basename(runtime.parentPathPrefix) : "";
+		const dictPrefix = runtime.dictionaryPathPrefix ? path.basename(runtime.dictionaryPathPrefix) : "";
+		const dictMetaName = runtime.dictionaryMetaPath ? path.basename(runtime.dictionaryMetaPath) : "";
+		for (const filePath of this.#listMatchingPathsInDirSync(
+			dir,
+			".*",
+			name =>
+				(dictMetaName !== "" && name === dictMetaName) ||
+				(parentPrefix !== "" && isIndexedSidecarSuffix(name, parentPrefix, PARENT_CHILDREN_BUCKET_COUNT)) ||
+				(dictPrefix !== "" && isIndexedSidecarSuffix(name, dictPrefix, DICTIONARY_PARTITION_COUNT)),
+		)) {
+			try {
+				this.#storage.unlinkSync(filePath);
+			} catch {
+				// Disposable secondary artifacts are best-effort cleanup; transcript authority is unaffected.
+			}
+		}
+	}
+
+	/** Best-effort unlink of every existing derived parent bucket file. */
 	#cleanupParentArtifactFiles(): void {
 		const runtime = this.#sidecarRuntime;
 		if (!runtime?.parentPathPrefix) return;
-		for (const path of parentBucketPaths(runtime.indexPath)) {
+		const dir = path.dirname(runtime.parentPathPrefix);
+		const prefix = path.basename(runtime.parentPathPrefix);
+		for (const filePath of this.#listMatchingPathsInDirSync(dir, ".*", name =>
+			isIndexedSidecarSuffix(name, prefix, PARENT_CHILDREN_BUCKET_COUNT),
+		)) {
 			try {
-				this.#storage.unlinkSync(path);
+				this.#storage.unlinkSync(filePath);
 			} catch {
 				// Disposable buckets are best-effort cleanup; transcript authority is unaffected.
 			}
@@ -17253,18 +17636,28 @@ export class SessionManager {
 			return;
 		}
 		const result = builder.finish(indexDigest);
+		const existingParentFiles = runtime.parentPathPrefix
+			? new Set(
+					this.#listMatchingPathsInDirSync(path.dirname(runtime.parentPathPrefix), ".*", name =>
+						isIndexedSidecarSuffix(name, path.basename(runtime.parentPathPrefix), PARENT_CHILDREN_BUCKET_COUNT),
+					).map(filePath => path.basename(filePath)),
+				)
+			: new Set<string>();
 		try {
 			for (let bucket = 0; bucket < result.buckets.length; bucket++) {
 				const records = result.buckets[bucket];
+				const bucketPath = this.#parentBucketPath(bucket);
 				if (records.length === 0) {
-					try {
-						this.#storage.unlinkSync(this.#parentBucketPath(bucket));
-					} catch {
-						// An absent bucket is fine; an unlink failure is best-effort.
+					if (existingParentFiles.has(path.basename(bucketPath))) {
+						try {
+							this.#storage.unlinkSync(bucketPath);
+						} catch {
+							// An absent bucket is fine; an unlink failure is best-effort.
+						}
 					}
 					continue;
 				}
-				const writer = this.#storage.openWriter(this.#parentBucketPath(bucket), { flags: "w" });
+				const writer = this.#storage.openWriter(bucketPath, { flags: "w" });
 				try {
 					for (const line of records) writer.writeLineSync(line);
 					if (!writer.fsyncSync) throw new Error("Synchronous parent bucket fsync is unavailable");
@@ -17381,19 +17774,6 @@ export class SessionManager {
 	#dictionaryPartitionPath(partition: number): string {
 		const runtime = this.#sidecarRuntime;
 		return runtime ? `${runtime.dictionaryPathPrefix}${partition.toString().padStart(4, "0")}` : "";
-	}
-
-	/** Best-effort unlink of every dictionary partition + meta file. */
-	#cleanupDictionaryArtifactFiles(): void {
-		const runtime = this.#sidecarRuntime;
-		if (!runtime) return;
-		for (const path of [runtime.dictionaryMetaPath, ...dictionaryPartitionPaths(runtime.indexPath)]) {
-			try {
-				this.#storage.unlinkSync(path);
-			} catch {
-				// Disposable dictionary files are best-effort cleanup; transcript authority is unaffected.
-			}
-		}
 	}
 
 	/** Truncate dictionary files for an eligible fresh secondary-artifact build. */
@@ -18334,19 +18714,16 @@ export class SessionManager {
 		}
 	}
 
-	/** Every disposable sidecar path, including persistent dictionary/metadata artifacts. */
+	/** Every existing disposable sidecar path, including persistent dictionary/metadata artifacts. */
 	#disposableSidecarPaths(): string[] {
 		const runtime = this.#sidecarRuntime;
-		if (!runtime) return [];
-		return [
-			runtime.indexPath,
-			runtime.tailPath,
-			runtime.commitPath,
-			runtime.dictionaryMetaPath,
-			runtime.metadataDeltaPath,
-			...dictionaryPartitionPaths(runtime.indexPath),
-			...parentBucketPaths(runtime.indexPath),
-		];
+		if (!runtime?.indexPath) return [];
+		const dir = path.dirname(runtime.indexPath);
+		const indexBase = path.basename(runtime.indexPath);
+		if (!indexBase.endsWith(".spill.idx")) return [];
+		const basePrefix = indexBase.slice(0, -".spill.idx".length);
+		const pattern: "*" | ".*" = basePrefix.startsWith(".") ? ".*" : "*";
+		return this.#listMatchingPathsInDirSync(dir, pattern, name => isDisposableSidecarFileName(name, basePrefix));
 	}
 	#validateColdBase(base = this.#sidecarRuntime?.base): boolean {
 		const runtime = this.#sidecarRuntime;
@@ -19906,6 +20283,56 @@ export class SessionManager {
 		if (this.destination.kind === "managed") checkManagedWriteBarrier(sessionFile);
 		this.#ownershipClaims.checkWrite("rewrite");
 		this.#withSessionPersistenceFenceSync(() => {
+			// Branching before the first user turn reserves a path without publishing it.
+			// The first materialization must not replace a file installed in the meantime.
+			if (this.#reservedFork?.file === sessionFile) {
+				const pathLock = acquireTranscriptAppendLockSync(this.#storage, sessionFile);
+				if (!pathLock) throw new SessionTranscriptRepairUnavailableError(sessionFile, "append_lock_unavailable");
+				try {
+					const recorder = this.#forkRecorder(sessionFile);
+					this.#reservedFork.attempted = true;
+					const onPublicationStarted = () => {
+						if (write) write.handedOff = true;
+					};
+					try {
+						if (this.destination.kind === "managed") {
+							publishManagedForkTranscript(
+								this.#managedTranscriptStore(sessionFile),
+								sessionFile,
+								entries,
+								entry => entry,
+								recorder.record,
+								onPublicationStarted,
+							);
+						} else {
+							publishForkTranscriptStreaming(
+								this.#storage,
+								sessionFile,
+								this.destination,
+								entries,
+								entry => entry,
+								recorder.record,
+								onPublicationStarted,
+							);
+						}
+					} catch (error) {
+						if (write && stagedPublicationOutcomeOf(error) === "not_published") write.handedOff = false;
+						throw error;
+					}
+					const managed =
+						this.destination.kind === "managed" ? this.#captureManagedPersistIdentity(sessionFile) : undefined;
+					this.#forkPublication = this.#verifiedForkReceipt(recorder, this.#sessionId, managed);
+					this.#reservedFork = undefined;
+					if (managed) {
+						this.#managedPersistExpectedIdentity = managed;
+						this.#publishCommitMarkerFromCurrentTranscriptSync();
+					}
+				} finally {
+					pathLock.releaseSync();
+				}
+
+				return;
+			}
 			if (this.destination.kind === "managed") {
 				const bytes = Buffer.from(`${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`, "utf8");
 				const store = this.#managedTranscriptStore(sessionFile);
@@ -20329,7 +20756,7 @@ export class SessionManager {
 			this.#ensuredOnDisk = true;
 			this.#invalidateModelProfileMaterializationHistory();
 			if (this.#effectiveSessionMemoryMode() !== "off") {
-				this.#buildDisposableSidecars(this.#fileEntries);
+				this.#buildDisposableSidecars(this.#fileEntries, false);
 				if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
 			}
 		} catch (error) {
@@ -20368,7 +20795,7 @@ export class SessionManager {
 		});
 		this.#invalidateModelProfileMaterializationHistory();
 		if (this.#effectiveSessionMemoryMode() !== "off") {
-			this.#buildDisposableSidecars(this.#fileEntries);
+			this.#buildDisposableSidecars(this.#fileEntries, false);
 			if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
 		}
 	}
@@ -20409,8 +20836,17 @@ export class SessionManager {
 		const sessionFile = this.#sessionFile;
 		// Do not create a replacement temporary file for a stage that cannot be promoted.
 		const publicationSettled = this.#publicationSettled();
+		// An empty reserved fork owns no published transcript yet. Even a file that
+		// appeared at the reserved path is a collision for the first write, never a
+		// baseline this selection may replace. Keep the selection in memory until the
+		// reserved publication path can install the transcript without replacing it.
+		const reservedFork = sessionFile !== undefined && this.#reservedFork?.file === sessionFile;
 		const persistsToExistingFile =
-			publicationSettled && this.persist && sessionFile !== undefined && this.#storage.existsSync(sessionFile);
+			publicationSettled &&
+			this.persist &&
+			sessionFile !== undefined &&
+			!reservedFork &&
+			this.#storage.existsSync(sessionFile);
 		const cold = this.#coldSidecarActive();
 		if (persistsToExistingFile && cold && this.#managedSelectionAppendNeedsRepair())
 			throw new Error("Managed model selection requires transcript repair");
@@ -21635,11 +22071,12 @@ export class SessionManager {
 						this.#flushed = true;
 					}
 					if (
-						(this.#needsFullRewriteOnNextPersist || this.#strictResumeMutationPending) &&
-						(!this.#readOnlyResume || this.#strictResumeMutationPending)
+						this.#strictResumeMutationPending ||
+						(this.#needsFullRewriteOnNextPersist === true && !this.#readOnlyResume)
 					) {
 						// A strictly resumed session owes this rewrite only once it has mutated, for
 						// example a write a full disk tore; repair it before releasing session state.
+						// A pending migration alone never forces publication on close (matching flush()).
 						try {
 							await this.#rewriteFileContents({ write });
 						} catch (error) {
@@ -21663,7 +22100,7 @@ export class SessionManager {
 			if (
 				closeRetryOriginError &&
 				!this.#persistWriter &&
-				!this.#needsFullRewriteOnNextPersist &&
+				this.#needsFullRewriteOnNextPersist !== true &&
 				!this.#strictResumeMutationPending &&
 				this.#persistError === closeRetryOriginError
 			) {
@@ -21870,7 +22307,10 @@ export class SessionManager {
 			this.#persistErrorReported = false;
 		}
 		const priorPersistError = this.#persistError ?? this.#abandonedPublicationError;
-		if (this.#needsFullRewriteOnNextPersist && (!this.#readOnlyResume || this.#strictResumeMutationPending)) {
+		if (
+			this.#strictResumeMutationPending ||
+			(this.#needsFullRewriteOnNextPersist === true && !this.#readOnlyResume)
+		) {
 			await this.#persistChain.catch(() => {});
 			try {
 				await this.#rewriteFileContents();
@@ -21937,8 +22377,7 @@ export class SessionManager {
 			if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
 		}
 		const lateRewriteDebt =
-			(this.#needsFullRewriteOnNextPersist || this.#strictResumeMutationPending) &&
-			(!this.#readOnlyResume || this.#strictResumeMutationPending);
+			this.#strictResumeMutationPending || (this.#needsFullRewriteOnNextPersist === true && !this.#readOnlyResume);
 		if (!observedPersistError && outcome.kind === "closed" && !this.#persistWriter && lateRewriteDebt) {
 			try {
 				await this.#rewriteFileContents();
@@ -21953,7 +22392,7 @@ export class SessionManager {
 		}
 		const unpublishedMutation =
 			this.persist &&
-			(this.#strictResumeMutationPending || (this.#needsFullRewriteOnNextPersist && !this.#readOnlyResume));
+			(this.#strictResumeMutationPending || (this.#needsFullRewriteOnNextPersist === true && !this.#readOnlyResume));
 		// Only tear down the resident blob store on a terminal outcome; a retryable
 		// close leaves the session live for a genuine retry.
 		if (
@@ -21961,7 +22400,7 @@ export class SessionManager {
 			!this.#persistWriter &&
 			(!this.persist ||
 				(this.#readOnlyResume && !this.#strictResumeMutationPending) ||
-				(!this.#needsFullRewriteOnNextPersist && !this.#strictResumeMutationPending))
+				(this.#needsFullRewriteOnNextPersist !== true && !this.#strictResumeMutationPending))
 		) {
 			const cleanupError = await this.#releaseStrictCloseResources();
 			if (cleanupError) outcome = { kind: "close_unknown", error: cleanupError };
@@ -22123,6 +22562,167 @@ export class SessionManager {
 		return this.#committedIdentityGeneration;
 	}
 
+	// Explicit local:// initialization creates these directories before adoption. Create
+	// them exclusively here so a failed prepare can remove only the empty tree we issued.
+	#reserveForkLocalRoot(stage: PreparedNewSessionState): void {
+		const root = stage.artifactsDir;
+		if (this.destination.kind !== "explicit" || !root) return;
+		const parent = path.dirname(root);
+		const staging = fs.mkdtempSync(path.join(parent, `.${path.basename(root)}.local-`));
+		const captureDirectoryIdentity = (directory: string): { dev: string; ino: string } => {
+			const fd = fs.openSync(
+				directory,
+				fs.constants.O_RDONLY |
+					(typeof fs.constants.O_DIRECTORY === "number" ? fs.constants.O_DIRECTORY : 0) |
+					(process.platform === "win32" ? 0 : (fs.constants.O_NOFOLLOW ?? 0)),
+			);
+			try {
+				const stat = fs.fstatSync(fd, { bigint: true });
+				if (!stat.isDirectory()) throw new Error("fork_artifact_root_changed");
+				return { dev: canonicalFileId(stat.dev).toString(), ino: canonicalFileId(stat.ino).toString() };
+			} finally {
+				fs.closeSync(fd);
+			}
+		};
+		let issuedRoot: { dev: string; ino: string } | undefined;
+		let issuedLocal: { dev: string; ino: string } | undefined;
+		try {
+			issuedRoot = captureDirectoryIdentity(staging);
+			const localPath = path.join(staging, "local");
+			fs.mkdirSync(localPath, { mode: 0o700 });
+			issuedLocal = captureDirectoryIdentity(localPath);
+			const stagedTree = nativeSessionManager().snapshotDirectoryTree(staging);
+			if (!stagedTree.ok || !stagedTree.snapshot) throw new Error("fork_artifact_root_changed");
+			const entries = stagedTree.snapshot.entries;
+			const localEntry = entries.find(entry => entry.relativePath === "local");
+			if (
+				stagedTree.snapshot.rootDev !== issuedRoot.dev ||
+				stagedTree.snapshot.rootIno !== issuedRoot.ino ||
+				entries.length !== 2 ||
+				!entries.every(
+					entry => entry.kind === "directory" && (entry.relativePath === "" || entry.relativePath === "local"),
+				) ||
+				!localEntry ||
+				localEntry.dev !== issuedLocal.dev ||
+				localEntry.ino !== issuedLocal.ino
+			)
+				throw new Error("fork_artifact_root_changed");
+			let published = classifyNativePublishOutcome(nativeSessionManager().renameNoReplacePath(staging, root));
+			// Mounts without rename flags (NFS) still support an exclusive mkdir claim.
+			if (renameFlagsUnsupported(published))
+				published = classifyNativePublishOutcome(
+					nativeSessionManager().renameDirectoryNoReplacePath(staging, root),
+				);
+			if (!published.ok) throw new Error(`fork_artifact_root_conflict:${published.reason}`);
+			const terminal = nativeSessionManager().snapshotDirectoryTree(root);
+			if (
+				!terminal.ok ||
+				!terminal.snapshot ||
+				!retainedTreeSnapshotEqualsAfterRename(terminal.snapshot, stagedTree.snapshot)
+			)
+				throw new Error("fork_artifact_root_changed");
+			this.#preparedForkLocalRoots.set(stage, { kind: "explicit", artifactsDir: root, snapshot: terminal.snapshot });
+		} catch (error) {
+			if (issuedRoot) {
+				const cleanupSnapshot = nativeSessionManager().snapshotDirectoryTree(staging);
+				const cleanup = cleanupSnapshot.snapshot;
+				if (
+					cleanupSnapshot.ok &&
+					cleanup &&
+					cleanup.rootDev === issuedRoot.dev &&
+					cleanup.rootIno === issuedRoot.ino
+				) {
+					const entries = cleanup.entries;
+					const exactShape = entries.every(
+						entry => entry.kind === "directory" && (entry.relativePath === "" || entry.relativePath === "local"),
+					);
+					const local = entries.find(entry => entry.relativePath === "local");
+					const matchesIssued = issuedLocal
+						? exactShape &&
+							entries.length === 2 &&
+							local !== undefined &&
+							local.dev === issuedLocal.dev &&
+							local.ino === issuedLocal.ino
+						: exactShape && entries.length === 1;
+					if (matchesIssued) removeVerifiedForkStaging(staging, cleanup);
+				}
+			}
+			throw error;
+		}
+	}
+
+	#forkRecorder(sessionFile: string): ForkTranscriptPublicationRecorder {
+		return createForkTranscriptPublicationRecorder({
+			sessionFile,
+			storage: this.#storage,
+			destination: this.destination,
+			managedStore: () => this.#managedTranscriptStore(sessionFile),
+		});
+	}
+
+	#verifiedForkReceipt(
+		recorder: ForkTranscriptPublicationRecorder,
+		sessionId: string,
+		managed?: ManagedFileIdentity,
+		stage?: PreparedNewSessionState,
+	): ForkPublication {
+		const publication = recorder.current();
+		if (
+			!publication ||
+			(publication.kind !== "managed" && publication.kind !== "explicit-file") ||
+			!publication.publishedIdentity
+		)
+			throw new Error("fork_transcript_identity_unavailable");
+		const { sessionFile: file, publishedIdentity: identity } = publication;
+		const plain = managed ? undefined : this.#bindPublishedPlainTranscript(file, identity.sha256);
+		const current = managed ?? plain;
+		if (
+			current?.nlink !== 1n ||
+			!samePublishedTranscriptIdentity(identity, current) ||
+			(managed && managed.sha256 !== identity.sha256)
+		)
+			throw new Error("fork_transcript_changed");
+		if (plain) {
+			// A prepared successor must not overwrite the still-active predecessor's baseline.
+			if (stage)
+				this.#preparedPlainBaselines.set(stage, {
+					sessionFile: path.resolve(file),
+					stat: plain,
+					sha256: identity.sha256,
+				});
+			else this.#rememberPlainTranscriptStat(file, plain, identity.sha256);
+		}
+		return { file, sessionId, identity, managed: publication.kind === "managed" };
+	}
+
+	/** Only a never-attempted empty branch may be skipped during rollback, not a failed write. */
+	hasUnpublishedForkReservation(): boolean {
+		return !!this.#reservedFork && !this.#reservedFork.attempted && this.#reservedFork.file === this.#sessionFile;
+	}
+
+	#discardForkLocalRoot(file: string, local: ForkArtifactPublication): void {
+		if (local.kind !== "explicit") return;
+		const lock = acquireTranscriptAppendLockSync(this.#storage, file);
+		if (!lock) throw new SessionTranscriptRepairUnavailableError(file, "append_lock_unavailable");
+		try {
+			if (fs.lstatSync(file, { throwIfNoEntry: false })) return;
+			try {
+				this.#cleanupForkArtifactPublication(local);
+			} catch (error) {
+				if (!(error instanceof Error) || error.message !== "not_found") throw error;
+			}
+		} finally {
+			lock.releaseSync();
+		}
+	}
+
+	/** After release, discard only the exact empty local tree, never the reserved file. */
+	discardReservedForkArtifacts(): void {
+		const reservation = this.#reservedFork;
+		if (reservation?.local && this.hasUnpublishedForkReservation())
+			this.#discardForkLocalRoot(reservation.file, reservation.local);
+	}
+
 	#recordCapturedFork(publication: ForkTranscriptPublication | undefined, sessionId: string): void {
 		if (
 			!publication ||
@@ -22152,6 +22752,7 @@ export class SessionManager {
 		if (this.#sessionId !== previous.id || this.#sessionFile !== previous.file) {
 			this.#committedIdentityGeneration++;
 			this.#forkPublication = undefined;
+			this.#reservedFork = undefined;
 		}
 		this.#committedIdentity = { id: this.#sessionId, file: this.#sessionFile };
 	}
@@ -24922,9 +25523,36 @@ export class SessionManager {
 			if (!this.evictCompactedContent(entry.firstKeptEntryId, id).evictedEntries) throw error;
 			this.#rewriteFileSync();
 		} finally {
-			if (this.#byId.has(entry.id)) invalidateSessionTitleGeneration(this);
+			if (this.#byId.has(entry.id)) {
+				invalidateSessionTitleGeneration(this);
+				this.releaseCompactionRetainedCaches();
+			}
 		}
 		return entry.id;
+	}
+
+	/**
+	 * Drop post-compaction materialized views and in-memory blob buffer caches so
+	 * steady-state heap drops immediately after compaction while on-disk blobs
+	 * remain intact for fail-closed on-demand rehydration.
+	 */
+	releaseCompactionRetainedCaches(): void {
+		this.#resetMaterializedCaches();
+		if (this.#residentTextBlobStore instanceof EphemeralBlobStore) {
+			this.#residentTextBlobStore.evictBufferCache();
+		}
+		if (this.#blobStore instanceof EphemeralBlobStore) {
+			this.#blobStore.evictBufferCache();
+		}
+		if (
+			this.#residentImageBlobStore instanceof EphemeralBlobStore &&
+			this.#residentImageBlobStore !== this.#blobStore
+		) {
+			this.#residentImageBlobStore.evictBufferCache();
+		}
+		if (this.#managedSidecarCacheStore instanceof EphemeralBlobStore) {
+			this.#managedSidecarCacheStore.evictBufferCache();
+		}
 	}
 
 	/** Append a custom entry (for extensions) as child of current leaf, then advance leaf. Returns entry id. */
@@ -25686,9 +26314,7 @@ export class SessionManager {
 				this.#bumpEntryRevision();
 				this.#replayMetadataRevision++;
 				if (titleInputChanged) invalidateSessionTitleGeneration(this);
-				this.#materializedEntriesCache = undefined;
-				this.#materializedEntriesRevision = -1;
-				this.#sessionContextCache = undefined;
+				this.releaseCompactionRetainedCaches();
 			}
 		}
 		return {
@@ -25777,6 +26403,10 @@ export class SessionManager {
 			materializedCacheDemotedCount: this.#materializedCacheDemotedCount,
 			pathOnlyContextBuildCount: this.#pathOnlyContextBuildCount,
 			modelProfileHistoryScanCount: this.#modelProfileHistoryScanCount,
+			residentTextBufferCacheBytes:
+				this.#residentTextBlobStore instanceof EphemeralBlobStore
+					? this.#residentTextBlobStore.bufferCacheBytes
+					: 0,
 		};
 	}
 
@@ -26249,6 +26879,96 @@ export class SessionManager {
 		this.#publicMaterializerCallCount++;
 		this.#getBranchMaterializerCallCount++;
 		return this.#materializeBranch(fromId ?? this.#leafId);
+	}
+
+	/**
+	 * Find the newest entry of `type` on the branch without materializing resident
+	 * blobs or deep-cloning entries. Callers must treat the returned entry as read-only.
+	 */
+	getLatestBranchEntryByType<T extends SessionEntry["type"]>(
+		type: T,
+		fromId?: string,
+	): Extract<SessionEntry, { type: T }> | null {
+		const startId = fromId ?? this.#leafId;
+		let current = startId ? this.#resolveEntry(startId) : undefined;
+		let checkpoint = current?.id;
+		let power = 1;
+		let distance = 0;
+		while (current) {
+			if (current.type === type) return current as Extract<SessionEntry, { type: T }>;
+			current = current.parentId ? this.#resolveEntry(current.parentId) : undefined;
+			distance++;
+			if (current && current.id === checkpoint) return null;
+			if (distance === power) {
+				checkpoint = current?.id;
+				power *= 2;
+				distance = 0;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Find the latest compaction entry on the branch without materializing or cloning
+	 * the branch. Callers must treat the returned entry as read-only metadata.
+	 */
+	getLatestCompactionEntry(fromId?: string): CompactionEntry | null {
+		return this.getLatestBranchEntryByType("compaction", fromId);
+	}
+
+	/**
+	 * Check whether any entry of `type` exists on the branch without materializing
+	 * resident blobs or deep-cloning entries.
+	 */
+	hasBranchEntryType(type: SessionEntry["type"], fromId?: string): boolean {
+		return this.getLatestBranchEntryByType(type, fromId) !== null;
+	}
+
+	/**
+	 * Check whether an entry with `id` lies on the branch without materializing
+	 * resident blobs or deep-cloning entries.
+	 */
+	hasBranchEntryId(id: string, fromId?: string): boolean {
+		const startId = fromId ?? this.#leafId;
+		let current = startId ? this.#resolveEntry(startId) : undefined;
+		let checkpoint = current?.id;
+		let power = 1;
+		let distance = 0;
+		while (current) {
+			if (current.id === id) return true;
+			current = current.parentId ? this.#resolveEntry(current.parentId) : undefined;
+			distance++;
+			if (current && current.id === checkpoint) return false;
+			if (distance === power) {
+				checkpoint = current?.id;
+				power *= 2;
+				distance = 0;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Walk at most `limit` entries from `fromId` (or current leaf) toward the root
+	 * without materializing resident blobs or deep-cloning entries.
+	 * Returns entries in chronological (oldest-to-newest) order for read-only inspection.
+	 */
+	getBranchTail(limit: number, fromId?: string): readonly SessionEntry[] {
+		if (!(limit > 0)) return [];
+		const maxEntries = Number.isFinite(limit) ? Math.floor(limit) : Number.MAX_SAFE_INTEGER;
+		if (maxEntries <= 0) return [];
+		const startId = fromId ?? this.#leafId;
+		const tail: SessionEntry[] = [];
+		const visited = new Set<string>();
+		let current = startId ? this.#resolveEntry(startId) : undefined;
+		while (current && tail.length < maxEntries) {
+			if (visited.has(current.id)) break;
+			visited.add(current.id);
+			tail.push(current);
+			current = current.parentId ? this.#resolveEntry(current.parentId) : undefined;
+		}
+		tail.reverse();
+		return tail;
 	}
 
 	/** Resolve every ancestor for integrity, but load resident payloads only for matching entries. */
@@ -28725,25 +29445,45 @@ export class SessionManager {
 			try {
 				const descriptor = fs.fstatSync(fd);
 				if (!descriptor.isFile()) throw new Error("Could not open session: read-failed");
-				const bytes = Buffer.alloc(Math.min(descriptor.size, BOUNDED_FIRST_OPEN_MAX_LINE_BYTES + 1));
+				const maxBytes = Math.min(descriptor.size, BOUNDED_FIRST_OPEN_MAX_LINE_BYTES + 1);
+				let windowBytes = Math.min(maxBytes, HEADER_INSPECT_INITIAL_BYTES);
+				let bytes = Buffer.allocUnsafe(windowBytes);
 				let count = 0;
-				while (count < bytes.length) {
-					const read = fs.readSync(fd, bytes, count, bytes.length - count, count);
-					if (read === 0) break;
-					count += read;
-				}
 				let start = 0;
 				let record: string | undefined;
-				while (start < count) {
-					const newline = bytes.subarray(0, count).indexOf(0x0a, start);
-					const end = newline < 0 ? count : newline;
-					if (newline < 0 && count < descriptor.size) break;
-					const line = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(start, end));
-					if (line.trim().length > 0) {
-						record = line;
-						break;
+				while (count < maxBytes) {
+					let eof = false;
+					while (count < windowBytes) {
+						const read = fs.readSync(fd, bytes, count, windowBytes - count, count);
+						if (read === 0) {
+							eof = true;
+							break;
+						}
+						count += read;
 					}
-					start = end + 1;
+					while (start < count) {
+						const newline = bytes.subarray(0, count).indexOf(0x0a, start);
+						if (newline < 0) {
+							if (eof || count >= descriptor.size) {
+								const line = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(start, count));
+								if (line.trim().length > 0) record = line;
+								start = count;
+							}
+							break;
+						}
+						const line = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(start, newline));
+						start = newline + 1;
+						if (line.trim().length > 0) {
+							record = line;
+							break;
+						}
+					}
+					if (record !== undefined || eof || count >= maxBytes) break;
+					const nextWindow = Math.min(maxBytes, windowBytes * 2);
+					const nextBytes = Buffer.allocUnsafe(nextWindow);
+					bytes.copy(nextBytes, 0, 0, count);
+					bytes = nextBytes;
+					windowBytes = nextWindow;
 				}
 				if (record === undefined) throw new Error("Could not open session: malformed");
 				const header = JSON.parse(record) as Partial<SessionHeader>;
@@ -28880,6 +29620,8 @@ export class SessionManager {
 						inspected.entries,
 						inspected.migrationApplied,
 						inspected.identity,
+						"memory-fallback",
+						inspected.hasPatchRecords,
 					);
 					await manager.#sanitizeLoadedOpenAIResponsesReplayMetadataAndPersist();
 				} catch (error) {
@@ -28887,7 +29629,6 @@ export class SessionManager {
 					manager.#ownershipClaims.releaseAll();
 					throw error;
 				}
-				manager.buildSessionContext();
 				return manager;
 			}
 			const strictHeader = strictSmallInspection?.entries[0] as SessionHeader | undefined;
@@ -29039,7 +29780,7 @@ export class SessionManager {
 						if (publishedTranscript?.bytes?.equals(Buffer.from(content, "utf8")) !== true)
 							throw new Error("Could not open session: unstable");
 						if (manager.#effectiveSessionMemoryMode() !== "off") {
-							manager.#buildDisposableSidecars(manager.#fileEntries);
+							manager.#buildDisposableSidecars(manager.#fileEntries, false);
 							if (manager.#coldSidecarActive()) manager.#retireColdEntries();
 						}
 						manager.#flushed = true;
@@ -30653,7 +31394,14 @@ export class SessionManager {
 		manager.#sessionMemoryMode = "off";
 		// The entries are already migrated in memory; reporting no migration keeps
 		// close() from rewriting the source in the current format.
-		await manager.#hydrateExistingSession(filePath, inspected.entries, false, inspected.identity);
+		await manager.#hydrateExistingSession(
+			filePath,
+			inspected.entries,
+			false,
+			inspected.identity,
+			"memory-fallback",
+			inspected.hasPatchRecords,
+		);
 		manager.#sanitizeLoadedOpenAIResponsesReplayMetadata();
 		manager.buildSessionContext();
 		manager.#readOnlySnapshot = true;
@@ -30794,6 +31542,7 @@ export class SessionManager {
 				false,
 				inspected.identity,
 				"memory-only",
+				inspected.hasPatchRecords,
 			);
 		} catch (error) {
 			// A failed open keeps no claim: the lock goes with the manager that never opened.
@@ -31078,7 +31827,14 @@ export class SessionManager {
 		pending.claim = undefined;
 		manager.#sessionMemoryMode = sessionMemoryMode;
 		try {
-			await manager.#hydrateExistingSession(sessionPath, entries, inspected.migrationApplied, inspected.identity);
+			await manager.#hydrateExistingSession(
+				sessionPath,
+				entries,
+				inspected.migrationApplied,
+				inspected.identity,
+				"memory-fallback",
+				inspected.hasPatchRecords,
+			);
 		} catch (error) {
 			// A failed open keeps no claim: the lock goes with the manager that never opened.
 			manager.#ownershipClaims.releaseAll();

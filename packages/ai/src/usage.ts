@@ -19,6 +19,18 @@ export class UsageAuthenticationError extends Error {
 	}
 }
 
+/**
+ * The provider refused usage data for this account (HTTP 403), for example after
+ * an organization's plan lapsed. A new token does not help, and it says nothing
+ * certain about model requests, so it must not disable the credential.
+ */
+export class UsageAccessDeniedError extends Error {
+	constructor(provider: Provider) {
+		super(`${provider} usage access denied (HTTP 403)`);
+		this.name = "UsageAccessDeniedError";
+	}
+}
+
 /** Time window for a limit (e.g. 5h, 7d, monthly). */
 export interface UsageWindow {
 	/** Stable identifier (e.g. "5h", "7d", "monthly"). */
@@ -200,6 +212,8 @@ export interface UsageFetchParams {
 	credential: UsageCredential;
 	baseUrl?: string;
 	signal?: AbortSignal;
+	/** Epoch ms at which `signal` times the request out; a retry that cannot start before it is pointless. */
+	deadlineAt?: number;
 }
 
 /** Shared runtime utilities for fetchers. */

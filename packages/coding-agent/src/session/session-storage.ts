@@ -187,6 +187,45 @@ function assertAppendLockTargetUnchanged(target: AppendLockTarget): void {
 	assertRuntimeLockDirectoryUnchanged(target.directories);
 }
 
+const VERIFIED_RUNTIME_LOCK_DIRS_MAX_ENTRIES = 256;
+const verifiedRuntimeLockDirs = new Map<string, { readonly dev: bigint; readonly ino: bigint }>();
+
+function tryVerifyCachedRuntimeLockDirectory(pathname: string, uid: number): DirectoryIdentity | undefined {
+	const cached = verifiedRuntimeLockDirs.get(pathname);
+	if (!cached) return undefined;
+	try {
+		const stat = fs.lstatSync(pathname, { bigint: true });
+		if (
+			!stat.isSymbolicLink() &&
+			stat.isDirectory() &&
+			(stat.mode & 0o777n) === 0o700n &&
+			Number(stat.uid) === uid &&
+			stat.dev === cached.dev &&
+			stat.ino === cached.ino
+		) {
+			// Metadata alone cannot detect every ACL mutation (notably macOS extended
+			// ACLs), so re-run native owner-only/ACL verification before trusting the cache.
+			const verified = validateNativeSecurityResult(
+				nativeSessionStorage().verifyOwnerOnlyPathSecurity(pathname, "directory"),
+				"verify",
+				"directory",
+			);
+			if (verified.ok) return { path: pathname, dev: stat.dev, ino: stat.ino };
+		}
+	} catch {
+		// Fall through to full native security verification/repair.
+	}
+	verifiedRuntimeLockDirs.delete(pathname);
+	return undefined;
+}
+
+function recordVerifiedRuntimeLockDirectory(identity: DirectoryIdentity): void {
+	if (verifiedRuntimeLockDirs.size >= VERIFIED_RUNTIME_LOCK_DIRS_MAX_ENTRIES) {
+		verifiedRuntimeLockDirs.clear();
+	}
+	verifiedRuntimeLockDirs.set(identity.path, { dev: identity.dev, ino: identity.ino });
+}
+
 /**
  * Create `<trusted home>/.gjc/runtime/<name>` for kernel or exclusive-file locks, with the
  * checks every lock namespace shares, and capture its directories' identities for
@@ -203,6 +242,46 @@ export function prepareRuntimeLockDirectory(
 	const gjcRoot = path.join(home, ".gjc");
 	const appendLockRuntimeRoot = path.join(gjcRoot, "runtime");
 	const lockRoot = path.join(appendLockRuntimeRoot, name);
+	const label = runtimeLockDirectoryLabel(name);
+	const uid = process.platform === "linux" || process.platform === "darwin" ? process.getuid?.() : undefined;
+	if (uid !== undefined) {
+		const cachedGjcRoot = tryVerifyCachedRuntimeLockDirectory(gjcRoot, uid);
+		const cachedRuntimeRoot = cachedGjcRoot
+			? tryVerifyCachedRuntimeLockDirectory(appendLockRuntimeRoot, uid)
+			: undefined;
+		const cachedLockRoot = cachedRuntimeRoot ? tryVerifyCachedRuntimeLockDirectory(lockRoot, uid) : undefined;
+		if (cachedGjcRoot && cachedRuntimeRoot && cachedLockRoot) {
+			return {
+				path: lockRoot,
+				directories: [cachedGjcRoot, cachedRuntimeRoot, cachedLockRoot],
+				label,
+			};
+		}
+		// Any component that missed or drifted falls back to full native security checks.
+		if (!cachedGjcRoot) {
+			verifiedRuntimeLockDirs.delete(appendLockRuntimeRoot);
+			verifiedRuntimeLockDirs.delete(lockRoot);
+		} else if (!cachedRuntimeRoot) {
+			verifiedRuntimeLockDirs.delete(lockRoot);
+		}
+		// No component below the trusted home may be a reparse point, including `.gjc`,
+		// which ensureManagedDirectory would otherwise create through recursively.
+		assertNoReparsePath(lockRoot);
+		if (!cachedGjcRoot) ensureManagedDirectory(gjcRoot, undefined, "default");
+		if (!cachedRuntimeRoot) ensureManagedDirectory(appendLockRuntimeRoot, undefined, "default");
+		if (!cachedLockRoot) ensureManagedDirectory(lockRoot, undefined, "default");
+		const directories = [
+			cachedGjcRoot ?? realDirectoryIdentity(gjcRoot, label),
+			cachedRuntimeRoot ?? realDirectoryIdentity(appendLockRuntimeRoot, label),
+			cachedLockRoot ?? realDirectoryIdentity(lockRoot, label),
+		];
+		for (const identity of directories) recordVerifiedRuntimeLockDirectory(identity);
+		return {
+			path: lockRoot,
+			directories,
+			label,
+		};
+	}
 	// No component below the trusted home may be a reparse point, including `.gjc`,
 	// which ensureManagedDirectory would otherwise create through recursively.
 	assertNoReparsePath(lockRoot);
@@ -214,7 +293,6 @@ export function prepareRuntimeLockDirectory(
 	ensureManagedDirectory(gjcRoot, undefined, policy);
 	ensureManagedDirectory(appendLockRuntimeRoot, undefined, policy);
 	ensureManagedDirectory(lockRoot, undefined, policy);
-	const label = runtimeLockDirectoryLabel(name);
 	return {
 		path: lockRoot,
 		directories: [gjcRoot, appendLockRuntimeRoot, lockRoot].map(directory => realDirectoryIdentity(directory, label)),
@@ -1941,8 +2019,6 @@ function secureOwnerOnlyFileDescriptor(
 				"file",
 			);
 			if (!applied.ok) throw new Error(`Owner-only security rejected ${pathname}: ${applied.code}`);
-			// A successful chmod does not prove the filesystem retained the requested mode.
-			// Verify before allowing the first write, including for real native bindings.
 		}
 		const verified = validateNativeSecurityResult(
 			native.verifyOwnerOnlyPathSecurity(pathname, "file"),
@@ -2765,11 +2841,25 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	fsyncSync(): void {
 		this.#assertOpen();
 		try {
-			this.#withAppendLockSync(() => {
+			if (this.#bufferedBytes > 0) {
+				this.#withAppendLockSync(() => {
+					this.#flushPending();
+					fs.fsyncSync(this.#fd);
+					secureOwnerOnlyFileDescriptor(this.#path, this.#fd, "verify", this.#securityContext);
+				});
+			} else {
+				// Bytes are already written to the kernel under the append lock; flush page
+				// cache directly without acquiring a second cross-process lock file while still
+				// verifying descriptor path identity and owner-only security.
+				this.#failedWriteStat = undefined;
+				this.#failedWriteBaseStat = undefined;
+				this.#failedWriteUnderLock = false;
+				this.#failedWriteSha256 = undefined;
 				this.#flushPending();
+				this.#assertDescriptorMatchesTranscriptPath();
 				fs.fsyncSync(this.#fd);
 				secureOwnerOnlyFileDescriptor(this.#path, this.#fd, "verify", this.#securityContext);
-			});
+			}
 		} catch (err) {
 			throw this.#recordError(err);
 		}
