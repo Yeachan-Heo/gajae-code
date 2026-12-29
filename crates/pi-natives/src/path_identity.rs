@@ -2423,40 +2423,70 @@ fn exact_replace_request(
 /// Waits at most `timeout_ms` for another holder. This is the inode-level fence
 /// shared by plain transcript appends and [`exact_replace_path`]'s destination
 /// lock, independent of any per-home lock namespace. Returns `""` on success,
-/// `"busy"` when the wait ran out, `"io_error"` for any other failure, or
-/// `"unsupported"` on platforms with no advisory flock.
+/// `"busy"` when the wait ran out, `"ENOLCK"` if lock resources remain
+/// unavailable after up to two short retries, `"io_error"` for other failures,
+/// or `"unsupported"` on platforms with no advisory flock.
 #[napi]
 pub fn flock_exclusive_fd(fd: i32, timeout_ms: u32) -> String {
 	#[cfg(unix)]
 	{
-		let deadline =
-			std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
-		loop {
+		flock_exclusive_with(timeout_ms, || {
 			// SAFETY: the caller owns `fd` and keeps it open until it unlocks or closes it.
 			if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-				return String::new();
+				Ok(())
+			} else {
+				Err(std::io::Error::last_os_error())
 			}
-			let errno = std::io::Error::last_os_error().raw_os_error();
-			match errno {
-				Some(libc::EINTR) => {
-					if std::time::Instant::now() >= deadline {
-						return "busy".to_owned();
-					}
-				},
-				Some(libc::EWOULDBLOCK) => {
-					if std::time::Instant::now() >= deadline {
-						return "busy".to_owned();
-					}
-					std::thread::sleep(std::time::Duration::from_millis(5));
-				},
-				_ => return "io_error".to_owned(),
-			}
-		}
+		})
 	}
 	#[cfg(not(unix))]
 	{
 		let _ = (fd, timeout_ms);
 		"unsupported".to_owned()
+	}
+}
+
+#[cfg(unix)]
+fn flock_exclusive_with(
+	timeout_ms: u32,
+	mut try_lock: impl FnMut() -> std::io::Result<()>,
+) -> String {
+	use std::time::{Duration, Instant};
+
+	let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+	let delay = Duration::from_millis(5);
+	let mut enolck_retries = 2;
+	loop {
+		let Err(error) = try_lock() else {
+			return String::new();
+		};
+		match error.raw_os_error() {
+			Some(libc::ENOLCK) => {
+				// Lock resources may be temporarily exhausted. The caller holds its append
+				// lock on the JS thread, so don't spend the whole timeout on a broken lock
+				// service. A per-home lock cannot substitute for the destination inode lock.
+				if enolck_retries == 0 || deadline.saturating_duration_since(Instant::now()) <= delay {
+					return "ENOLCK".to_owned();
+				}
+				enolck_retries -= 1;
+				std::thread::sleep(delay);
+				if Instant::now() >= deadline {
+					return "ENOLCK".to_owned();
+				}
+			},
+			Some(libc::EINTR) => {
+				if Instant::now() >= deadline {
+					return "busy".to_owned();
+				}
+			},
+			Some(libc::EWOULDBLOCK) => {
+				if Instant::now() >= deadline {
+					return "busy".to_owned();
+				}
+				std::thread::sleep(delay);
+			},
+			_ => return "io_error".to_owned(),
+		}
 	}
 }
 
@@ -3274,7 +3304,45 @@ mod publication {
 
 #[cfg(all(test, unix))]
 mod tests {
-	use super::publication::errno_name;
+	use super::{flock_exclusive_with, publication::errno_name};
+
+	#[test]
+	fn flock_exclusive_fd_retries_transient_enolck_before_reporting_success() {
+		let mut calls = 0;
+		let result = flock_exclusive_with(1_000, || {
+			calls += 1;
+			if calls == 1 {
+				Err(std::io::Error::from_raw_os_error(libc::ENOLCK))
+			} else {
+				Ok(())
+			}
+		});
+		assert_eq!(result, "");
+		assert_eq!(calls, 2);
+	}
+
+	#[test]
+	fn flock_exclusive_fd_refuses_persistent_enolck_within_budget() {
+		for (timeout_ms, expected_calls) in [(0, 1), (1_000, 3)] {
+			let mut calls = 0;
+			let result = flock_exclusive_with(timeout_ms, || {
+				calls += 1;
+				Err(std::io::Error::from_raw_os_error(libc::ENOLCK))
+			});
+			assert_eq!(result, "ENOLCK");
+			assert_eq!(calls, expected_calls);
+		}
+	}
+
+	#[test]
+	fn flock_exclusive_fd_keeps_contention_and_other_failures_distinct() {
+		for (errno, expected) in [(libc::EWOULDBLOCK, "busy"), (libc::EIO, "io_error")] {
+			assert_eq!(
+				flock_exclusive_with(0, || Err(std::io::Error::from_raw_os_error(errno))),
+				expected
+			);
+		}
+	}
 
 	#[test]
 	fn errno_name_covers_every_open_refusal_the_diagnostic_can_report() {
