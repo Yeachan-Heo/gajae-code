@@ -1413,6 +1413,42 @@ test("a workspace refresh never shrinks the open conversation's transcript", asy
 	expect(shown?.messages).toEqual(selected.messages);
 });
 
+test("restart just before the branch catalog commit discovers the child but not its private copy", async () => {
+	const h = await controlledFixture();
+	const sessionId = h.session.id;
+	await h.call("prompt", { sessionId, text: "first turn" });
+	await h.call("prompt", { sessionId, text: "second turn" });
+	const catalogPath = path.join(h.dataDir, "catalog.json");
+	const rename = fs.rename;
+	let beforeCommit: SharedCatalog | undefined;
+	const capture = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+		if (to === catalogPath && !beforeCommit) {
+			const next: SharedCatalog = await Bun.file(String(from)).json();
+			if (next.sessions.length === 2) beforeCommit = await readCatalog(h.dataDir);
+		}
+		await rename(from, to);
+	});
+	try {
+		await h.call("session.fork", { sessionId, entryId: h.lastUser() });
+	} finally {
+		capture.mockRestore();
+	}
+	const childId = h.sdk().sessionId;
+	await h.close();
+	// Recreate the exact durable catalog from before rename, with both transcripts materialized.
+	if (!beforeCommit) throw new Error("Branch publication was not observed");
+	expect(beforeCommit.sessions.map(row => row.id)).toEqual([sessionId]);
+	await Bun.write(catalogPath, JSON.stringify(beforeCommit));
+	await h.restart();
+	await h.call("bootstrap");
+	await h.refreshed();
+	const recovered = await readCatalog(h.dataDir);
+	expect(recovered.sessions.map(row => row.sessionId ?? row.id).sort()).toEqual(
+		[beforeCommit.sessions[0]!.sessionId, childId].sort(),
+	);
+	expect(h.snapshot().sessions).toHaveLength(2);
+});
+
 test("a fork made before released identities were recorded still hides its private ancestor", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;

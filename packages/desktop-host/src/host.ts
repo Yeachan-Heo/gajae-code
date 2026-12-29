@@ -3154,6 +3154,7 @@ export class DesktopHost {
 		let publication: PromiseWithResolvers<LiveSession> | undefined;
 		const ownedFiles = new Map<string, ForkPublication>();
 		let copiedGeneration: number | undefined;
+		let releasedAncestor: string | undefined;
 		const rememberOwnedFile = (writer: SessionManager) => {
 			const receipt = writer.getForkPublication();
 			if (writer !== manager || !receipt || receipt.managed !== (source.scope === "managed"))
@@ -3184,6 +3185,8 @@ export class DesktopHost {
 			// Never retry an uncertain delete from the exception path.
 			ownedFiles.delete(receipt.file);
 			await deleteEmbeddedFork(receipt, APP_OWNER);
+			// Only a proven rollback of our copy can retire its discovery exclusion.
+			if (receipt.sessionId === releasedAncestor && this.#unrelease(releasedAncestor)) await this.#save();
 		};
 		try {
 			manager = await forkEmbeddedSession({
@@ -3203,6 +3206,11 @@ export class DesktopHost {
 				const entry = candidate.sdk.sessionManager.getEntry(entryId);
 				if (entry?.type !== "message" || entry.message.role !== "user")
 					throw new Error("Invalid entry ID for branching");
+				// Persist the private copy's exclusion before the SDK can materialize a child.
+				// A restart before the child's catalog commit may discover B, but never A as well.
+				releasedAncestor = this.#releaseId(copiedId);
+				await this.#save();
+				assertSource();
 				const result = await candidate.factory.branch(entryId);
 				// The SDK may rotate identity even when later cleanup or hooks throw.
 				this.#holdTranscript(candidate.sdk.sessionManager);
@@ -3225,9 +3233,6 @@ export class DesktopHost {
 			this.#opening.set(fork.id, publication.promise);
 			this.#pendingForks.add(fork.id);
 			this.#catalog.sessions.push(fork);
-			// A branch keeps the full copy it was cut from as private lineage. Release that copy in
-			// this same save, so deleting the branch later never surfaces it as a conversation.
-			if (candidate.sdk.sessionId !== copiedId) this.#releaseId(copiedId);
 			await this.#save();
 			assertSource();
 			published = this.#publishCandidate(candidate);

@@ -1588,6 +1588,8 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 			releaseDisposal.resolve();
 			expect(await pending).toEqual({ cancelled: true });
 			expect(await h.transcriptFiles()).toEqual(files);
+			const catalog: SavedCatalog = await Bun.file(path.join(h.dataDir, "catalog.json")).json();
+			expect(catalog.released).toBeUndefined();
 			expect(h.sessions[1]!.session.sessionLifecycle.disposed).toBe(true);
 			expect(await Bun.file(h.sourceFile).text()).toBe(h.sourceBytes);
 			expect(h.frames.some(frame => frame.type === "session" && frame.session.id !== h.source.id)).toBe(false);
@@ -1868,9 +1870,13 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		});
 		const catalogPath = path.join(h.dataDir, "catalog.json");
 		const rename = fs.rename;
-		let catalogWrites = 0;
+		let childPublished = false;
 		const save = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
-			if (String(to) === catalogPath && ++catalogWrites === 2) throw new Error("catalog rollback failed");
+			if (String(to) === catalogPath) {
+				const next: SavedCatalog = await Bun.file(String(from)).json();
+				if (childPublished && next.sessions.length === 1) throw new Error("catalog rollback failed");
+				childPublished = next.sessions.length === 2;
+			}
 			return rename(from, to);
 		});
 		spies.push(save);
@@ -1878,7 +1884,7 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 			await expect(h.call("session.fork", { sessionId: h.source.id, entryId: h.entryIds[1] })).rejects.toThrow(
 				"Session fork and owned cleanup failed",
 			);
-			expect(catalogWrites).toBe(2);
+			expect(childPublished).toBe(true);
 			await bounded(h.sessions[1]!.session.awaitDisposeCompletion(), "candidate actual disposal");
 			const catalog: { sessions: Array<{ id: string; file: string; scope?: string }> } =
 				await Bun.file(catalogPath).json();
@@ -2414,9 +2420,11 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		spies.push(
 			vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
 				if (String(to) === catalogPath && !held) {
+					const catalog: SavedCatalog = await Bun.file(String(from)).json();
+					const child = catalog.sessions.find(session => session.id !== h.source.id);
+					if (!child) return rename(from, to);
 					held = true;
-					const catalog: { sessions: Array<{ id: string }> } = await Bun.file(String(from)).json();
-					saving.resolve(catalog.sessions.find(session => session.id !== h.source.id)!.id);
+					saving.resolve(child.id);
 					await release.promise;
 				}
 				return rename(from, to);
