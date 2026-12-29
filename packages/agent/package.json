@@ -62,6 +62,10 @@
 			"types": "./src/compaction/*.ts",
 			"import": "./src/compaction/*.ts"
 		},
+		"./intent": {
+			"types": "./src/intent.ts",
+			"import": "./src/intent.ts"
+		},
 		"./*": {
 			"types": "./src/*.ts",
 			"import": "./src/*.ts"

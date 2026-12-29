@@ -1972,6 +1972,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#subprocessTeardownUnsubscribe();
 		}
 		if (wasInitialized) this.ui.stop();
+		this.ui.dispose();
 		this.isInitialized = false;
 	}
 

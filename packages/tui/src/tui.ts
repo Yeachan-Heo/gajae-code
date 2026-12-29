@@ -12,7 +12,6 @@ import {
 	onDefaultTabWidthChange,
 	redactCrashSecrets,
 } from "@gajae-code/utils";
-import { LRUCache } from "lru-cache/raw";
 import { getKeybindings } from "./keybindings";
 import { isKeyRelease, matchesKey } from "./keys";
 import { renderMetrics } from "./metrics";
@@ -715,13 +714,111 @@ export interface OverlayHandle {
 }
 
 /**
+ * Monotonic version bumped whenever any Container mutates its child list.
+ * Invalidates cross-tree membership caches (e.g. TUI.#focusedInAnchorCache)
+ * in O(1) time without ancestor pointers.
+ */
+let globalContainerTreeVersion = 0;
+
+const trackContainerTreeMutation = (): void => {
+	globalContainerTreeVersion += 1;
+};
+
+class TrackedChildren extends Array<Component> {
+	readonly #notify: () => void;
+
+	static get [Symbol.species](): ArrayConstructor {
+		return Array;
+	}
+
+	constructor(notify: () => void, items: readonly Component[] = []) {
+		super();
+		this.#notify = notify;
+		for (const item of items) Array.prototype.push.call(this, item);
+	}
+
+	override push(...items: Component[]): number {
+		if (items.length === 0) return this.length;
+		const length = super.push(...items);
+		this.#notify();
+		return length;
+	}
+
+	override pop(): Component | undefined {
+		if (this.length === 0) return undefined;
+		const value = super.pop();
+		this.#notify();
+		return value;
+	}
+
+	override shift(): Component | undefined {
+		if (this.length === 0) return undefined;
+		const value = super.shift();
+		this.#notify();
+		return value;
+	}
+
+	override unshift(...items: Component[]): number {
+		if (items.length === 0) return this.length;
+		const length = super.unshift(...items);
+		this.#notify();
+		return length;
+	}
+
+	override splice(start: number, deleteCount?: number, ...items: Component[]): Component[] {
+		const before = this.length;
+		const removed = deleteCount === undefined ? super.splice(start) : super.splice(start, deleteCount, ...items);
+		if (removed.length > 0 || items.length > 0 || this.length !== before) this.#notify();
+		return removed;
+	}
+
+	override sort(compareFn?: (a: Component, b: Component) => number): this {
+		super.sort(compareFn);
+		if (this.length > 1) this.#notify();
+		return this;
+	}
+
+	override reverse(): this {
+		super.reverse();
+		if (this.length > 1) this.#notify();
+		return this;
+	}
+
+	override fill(value: Component, start?: number, end?: number): this {
+		super.fill(value, start, end);
+		if (this.length > 0) this.#notify();
+		return this;
+	}
+
+	override copyWithin(target: number, start: number, end?: number): this {
+		super.copyWithin(target, start, end);
+		if (this.length > 0) this.#notify();
+		return this;
+	}
+}
+
+/**
  * Container - a component that contains other components
  */
 export class Container implements ViewportAnchorProvider {
-	children: Component[] = [];
 	#disposed = false;
 	#viewportAnchorSources = new Map<Component, ViewportAnchorSource>();
 	#renderRevision = 0n;
+	#children: Component[] = new TrackedChildren(() => this.#markChildrenMutation());
+
+	get children(): Component[] {
+		return this.#children;
+	}
+
+	set children(value: Component[]) {
+		this.#children = new TrackedChildren(() => this.#markChildrenMutation(), value);
+		this.#markChildrenMutation();
+	}
+
+	#markChildrenMutation(): void {
+		trackContainerTreeMutation();
+		this.#advanceRenderRevision();
+	}
 
 	#advanceRenderRevision(): void {
 		this.#renderRevision += 1n;
@@ -733,6 +830,7 @@ export class Container implements ViewportAnchorProvider {
 
 	addChild(component: Component): void {
 		this.children.push(component);
+		globalContainerTreeVersion += 1;
 		this.#advanceRenderRevision();
 	}
 
@@ -742,6 +840,7 @@ export class Container implements ViewportAnchorProvider {
 			this.children.splice(index, 1);
 			this.#viewportAnchorSources.delete(component);
 			component.dispose?.();
+			globalContainerTreeVersion += 1;
 			this.#advanceRenderRevision();
 		}
 	}
@@ -752,6 +851,7 @@ export class Container implements ViewportAnchorProvider {
 		if (index !== -1) {
 			this.children.splice(index, 1);
 			this.#viewportAnchorSources.delete(component);
+			globalContainerTreeVersion += 1;
 			this.#advanceRenderRevision();
 		}
 	}
@@ -774,6 +874,7 @@ export class Container implements ViewportAnchorProvider {
 		for (const child of this.children) child.dispose?.();
 		this.children = [];
 		this.#viewportAnchorSources.clear();
+		globalContainerTreeVersion += 1;
 		this.#advanceRenderRevision();
 	}
 
@@ -781,6 +882,7 @@ export class Container implements ViewportAnchorProvider {
 	detachAll(): void {
 		this.children = [];
 		this.#viewportAnchorSources.clear();
+		globalContainerTreeVersion += 1;
 		this.#advanceRenderRevision();
 	}
 
@@ -788,6 +890,7 @@ export class Container implements ViewportAnchorProvider {
 	replaceChildren(children: Component[]): void {
 		this.children = children;
 		this.#viewportAnchorSources.clear();
+		globalContainerTreeVersion += 1;
 		this.#advanceRenderRevision();
 	}
 
@@ -904,6 +1007,7 @@ export class Container implements ViewportAnchorProvider {
 			let write = first;
 			for (const child of settled) this.children[write++] = child;
 			for (const child of live) this.children[write++] = child;
+			globalContainerTreeVersion += 1;
 			this.#advanceRenderRevision();
 			for (const child of live) {
 				try {
@@ -1011,14 +1115,226 @@ function safeRenderComponentWithViewportAnchorSource(
 	}
 }
 
+const EMPTY_NUMBER_SET: ReadonlySet<number> = new Set();
+
 // Count UTF-16 payloads independently even when strings share storage. A single
 // oversized row should bypass caching rather than displace a working viewport.
 const LINE_CACHE_ENTRY_BYTES = 256 * 1024;
+const MIN_LINE_CACHE_ENTRIES = 256;
+
+type GenerationalCacheOptions<V> = {
+	maxSize: number;
+	maxEntrySize: number;
+	sizeCalculation: (value: V, key: string) => number;
+	dispose?: (value: V, key: string) => void;
+};
+
+/**
+ * Zero-overhead 2-generation bounded Map cache (`current` / `previous`).
+ * Steady-state hits execute a single `Map.prototype.get()` with no options
+ * object, linked-list bookkeeping, or diagnostics channel overhead.
+ * Both generation halves stay `<= floor(maxSize / 2)` bytes so total retained
+ * bytes never exceed `maxSize`.
+ */
+class BoundedGenerationalCache<V> {
+	readonly maxSize: number;
+	readonly #halfMaxSize: number;
+	readonly #maxEntrySize: number;
+	readonly #sizeCalculation: (value: V, key: string) => number;
+	readonly #dispose?: (value: V, key: string) => void;
+	#current = new Map<string, V>();
+	#previous = new Map<string, V>();
+	#currentBytes = 0;
+	#previousBytes = 0;
+	#halfEntryCap = MIN_LINE_CACHE_ENTRIES >>> 1;
+
+	constructor(options: GenerationalCacheOptions<V>) {
+		this.maxSize = options.maxSize;
+		this.#halfMaxSize = Math.max(1, Math.floor(options.maxSize / 2));
+		this.#maxEntrySize = options.maxEntrySize;
+		this.#sizeCalculation = options.sizeCalculation;
+		this.#dispose = options.dispose;
+	}
+
+	get size(): number {
+		return this.#current.size + this.#previous.size;
+	}
+
+	get calculatedSize(): number {
+		return this.#currentBytes + this.#previousBytes;
+	}
+
+	has(key: string): boolean {
+		return this.#current.has(key) || this.#previous.has(key);
+	}
+
+	get(key: string): V | undefined {
+		const hit = this.#current.get(key);
+		if (hit !== undefined) return hit;
+		const prevHit = this.#previous.get(key);
+		if (prevHit === undefined) return undefined;
+		const entryBytes = this.#sizeCalculation(prevHit, key);
+		this.#previous.delete(key);
+		this.#previousBytes -= entryBytes;
+		if (
+			(this.#currentBytes + entryBytes > this.#halfMaxSize || this.#current.size >= this.#halfEntryCap) &&
+			this.#current.size > 0
+		) {
+			this.#rotate();
+		}
+		this.#current.set(key, prevHit);
+		this.#currentBytes += entryBytes;
+		return prevHit;
+	}
+
+	/** Ensure `key` is live in the current generation without rewriting on a current-gen hit. */
+	ensure(key: string, value: V): void {
+		if (this.#current.has(key)) return;
+		this.set(key, value);
+	}
+
+	set(key: string, value: V): void {
+		const entryBytes = this.#sizeCalculation(value, key);
+		if (entryBytes > this.#maxEntrySize) {
+			this.delete(key);
+			return;
+		}
+		const existingCurrent = this.#current.get(key);
+		if (existingCurrent !== undefined) {
+			const oldBytes = this.#sizeCalculation(existingCurrent, key);
+			if (this.#currentBytes - oldBytes + entryBytes > this.#halfMaxSize && this.#current.size > 1) {
+				this.#current.delete(key);
+				this.#currentBytes -= oldBytes;
+				this.#rotate();
+				this.#current.set(key, value);
+				this.#currentBytes += entryBytes;
+			} else {
+				this.#current.set(key, value);
+				this.#currentBytes += entryBytes - oldBytes;
+			}
+			if (existingCurrent !== value) {
+				this.#dispose?.(existingCurrent, key);
+			}
+			return;
+		}
+		const existingPrev = this.#previous.get(key);
+		if (existingPrev !== undefined) {
+			this.#previous.delete(key);
+			this.#previousBytes -= this.#sizeCalculation(existingPrev, key);
+		}
+		if (
+			(this.#currentBytes + entryBytes > this.#halfMaxSize || this.#current.size >= this.#halfEntryCap) &&
+			this.#current.size > 0
+		) {
+			this.#rotate();
+		}
+		this.#current.set(key, value);
+		this.#currentBytes += entryBytes;
+		if (existingPrev !== undefined && existingPrev !== value) {
+			this.#dispose?.(existingPrev, key);
+		}
+	}
+
+	delete(key: string): boolean {
+		const existingCurrent = this.#current.get(key);
+		if (existingCurrent !== undefined) {
+			this.#current.delete(key);
+			this.#currentBytes -= this.#sizeCalculation(existingCurrent, key);
+			this.#dispose?.(existingCurrent, key);
+			return true;
+		}
+		const existingPrev = this.#previous.get(key);
+		if (existingPrev !== undefined) {
+			this.#previous.delete(key);
+			this.#previousBytes -= this.#sizeCalculation(existingPrev, key);
+			this.#dispose?.(existingPrev, key);
+			return true;
+		}
+		return false;
+	}
+
+	clear(): void {
+		if (this.#dispose && (this.#previous.size > 0 || this.#current.size > 0)) {
+			const evictedPrev = this.#previous;
+			const evictedCurr = this.#current;
+			this.#current = new Map();
+			this.#previous = new Map();
+			this.#currentBytes = 0;
+			this.#previousBytes = 0;
+			for (const [k, v] of evictedPrev) this.#dispose(v, k);
+			for (const [k, v] of evictedCurr) this.#dispose(v, k);
+			return;
+		}
+		this.#current.clear();
+		this.#previous.clear();
+		this.#currentBytes = 0;
+		this.#previousBytes = 0;
+	}
+
+	ensureMinEntryLimit(minEntries: number): void {
+		const half = Math.max(1, Math.floor(minEntries / 2));
+		if (half > this.#halfEntryCap) this.#halfEntryCap = half;
+	}
+
+	trimTo(maxEntries: number): void {
+		this.#halfEntryCap = Math.max(1, Math.floor(maxEntries / 2));
+		let excess = this.#current.size + this.#previous.size - maxEntries;
+		if (excess <= 0) return;
+		if (this.#previous.size > 0) {
+			if (this.#previous.size <= excess) {
+				excess -= this.#previous.size;
+				const evicted = this.#previous;
+				this.#previous = new Map();
+				this.#previousBytes = 0;
+				if (this.#dispose) {
+					for (const [k, v] of evicted) this.#dispose(v, k);
+				}
+			} else {
+				for (const [k, v] of this.#previous) {
+					this.#previous.delete(k);
+					this.#previousBytes -= this.#sizeCalculation(v, k);
+					this.#dispose?.(v, k);
+					if (--excess <= 0) return;
+				}
+			}
+		}
+		if (excess > 0) {
+			for (const [k, v] of this.#current) {
+				this.#current.delete(k);
+				this.#currentBytes -= this.#sizeCalculation(v, k);
+				this.#dispose?.(v, k);
+				if (--excess <= 0) return;
+			}
+		}
+	}
+
+	#rotate(): void {
+		const evicted = this.#previous;
+		this.#previous = this.#current;
+		this.#previousBytes = this.#currentBytes;
+		this.#current = new Map();
+		this.#currentBytes = 0;
+		if (this.#dispose && evicted.size > 0) {
+			for (const [k, v] of evicted) this.#dispose(v, k);
+		}
+	}
+}
+
+/** @internal Exposed for unit tests. */
+export const __BoundedGenerationalCacheForTest = BoundedGenerationalCache;
+
+type RawAnchorProvenance = {
+	raw: string[];
+	anchorStart: number;
+	anchorLines: string[];
+	anchorCleanEnd: number;
+};
 
 type LineNormalizationCacheEntry = {
 	normalized: string;
 	terminated: string;
 	width: number | undefined;
+	ascii?: boolean;
 };
 
 type ViewportAnchorFrame = {
@@ -1346,6 +1662,7 @@ export class TUI extends Container {
 	#latestRenderedPlacementOwners = new Map<string, KittyPlacementOwner>();
 	#kittyPlacementSpans: KittyPlacementSpan[] = [];
 	#latestRaw: string[] = [];
+	#latestRawAnchorProvenance: RawAnchorProvenance | undefined;
 	// Spare frame for a repeated layout tick. Its off-screen prefix is the prefix of the
 	// frame that last took this path, so only the viewport window is rewritten.
 	#layoutSpareRaw: string[] | null = null;
@@ -1361,12 +1678,12 @@ export class TUI extends Container {
 	#restartDurableWidth = 0;
 	#transcriptIdentityReplaced = false;
 	#transcriptRebuildPending = false;
-	#lineEmitWidthCache = new LRUCache<string, number>({
+	#lineEmitWidthCache = new BoundedGenerationalCache<number>({
 		maxSize: 2 * 1024 * 1024,
 		maxEntrySize: LINE_CACHE_ENTRY_BYTES,
 		sizeCalculation: (_, key) => 8 + key.length * 2,
 	});
-	#lineNormalizationCache = new LRUCache<string, LineNormalizationCacheEntry>({
+	#lineNormalizationCache = new BoundedGenerationalCache<LineNormalizationCacheEntry>({
 		maxSize: 4 * 1024 * 1024,
 		maxEntrySize: LINE_CACHE_ENTRY_BYTES,
 		sizeCalculation: (entry, key) => 32 + (key.length + entry.normalized.length + entry.terminated.length) * 2,
@@ -1374,7 +1691,7 @@ export class TUI extends Container {
 			this.#lineEmitWidthCache.delete(entry.terminated);
 		},
 	});
-	#lineTruncationCache = new LRUCache<string, string>({
+	#lineTruncationCache = new BoundedGenerationalCache<string>({
 		maxSize: 2 * 1024 * 1024,
 		maxEntrySize: LINE_CACHE_ENTRY_BYTES,
 		sizeCalculation: (value, key) => 16 + (key.length + value.length) * 2,
@@ -1388,6 +1705,7 @@ export class TUI extends Container {
 	// Contiguous physical rows painted since terminal handoff, including native history.
 	#ownedTerminalRows = 0;
 	#focusedComponent: Component | null = null;
+	#focusedInAnchorCache: { anchor: Component; focused: Component; treeVersion: number; inside: boolean } | undefined;
 	#inputListeners = new Set<InputListener>();
 	#viewportAnchorRenderCache:
 		| {
@@ -1423,7 +1741,7 @@ export class TUI extends Container {
 	// Terminal failures are sorted, disjoint inclusive ranges, not per-frame exclusions.
 	#failedPreparationRanges: Array<[number, number]> = [];
 	// Captured by queued terminal writes; never consult the mutable queue at write settlement.
-	#frameCommitExclusions = new Set<number>();
+	#frameCommitExclusions: ReadonlySet<number> = EMPTY_NUMBER_SET;
 	#renderCommitWaiters = new Map<number, Set<RenderCommitWaiter>>();
 	#lastRenderWriteSucceeded = false;
 	/** Generation whose render path is currently capturing terminal output. */
@@ -1515,7 +1833,60 @@ export class TUI extends Container {
 	#reconcileMissingViewportAnchor = false;
 	#manualViewportLeaseSuspendPending = false;
 	#lastCursorPosition: { row: number; col: number } | null = null;
-	#latestViewportObservation: TuiViewportObservation | null = null;
+	#hasPaintedObservation = false;
+	#paintedObservation: {
+		viewportTop: number;
+		height: number;
+		paintManual: boolean;
+		transcriptCapacity: number;
+		transcriptLineCount: number;
+		suffixStart: number;
+		noticeRows: number;
+		pinned: boolean;
+		newOutputNoticeVisible: boolean;
+		outputRevision: bigint | null;
+		focused: boolean;
+		hasCursor: boolean;
+		cursorRowRaw: number;
+		cursorCol: number;
+		hasSelection: boolean;
+		selStartLine: number;
+		selStartCol: number;
+		selEndLine: number;
+		selEndCol: number;
+		anchorFrame: ViewportAnchorFrame | null;
+		committedRows: ReadonlyArray<number | null> | null;
+		liveSelectableStart: number;
+	} = {
+		viewportTop: 0,
+		height: 0,
+		paintManual: false,
+		transcriptCapacity: 0,
+		transcriptLineCount: 0,
+		suffixStart: 0,
+		noticeRows: 0,
+		pinned: false,
+		newOutputNoticeVisible: false,
+		outputRevision: null,
+		focused: false,
+		hasCursor: false,
+		cursorRowRaw: 0,
+		cursorCol: 0,
+		hasSelection: false,
+		selStartLine: 0,
+		selStartCol: 0,
+		selEndLine: 0,
+		selEndCol: 0,
+		anchorFrame: null,
+		committedRows: null,
+		liveSelectableStart: 0,
+	};
+	#liveCommittedRowsMeta: {
+		viewportTop: number;
+		height: number;
+		selectableStart: number;
+		transcriptLineCount: number;
+	} | null = null;
 	#sixelProbePendingDa = false;
 	#sixelProbePendingGraphics = false;
 	#sixelProbeBuffer = "";
@@ -1775,15 +2146,28 @@ export class TUI extends Container {
 			this.#multiClickIntervalMs = options.multiClickIntervalMs;
 		}
 		this.#imeCursorActive = !this.#showHardwareCursor && this.#useImeBlockCursor;
-		this.#unsubscribeTabWidthChange = onDefaultTabWidthChange(() => {
-			// Components may already have expanded tabs into their cached rows.
-			this.invalidate();
-			this.#lineTruncationCache.clear();
-			this.#lineNormalizationCache.clear();
-			this.#lineEmitWidthCache.clear();
-			this.#tabWidthRepairPending = true;
-			this.requestRender(true, "tab-width-change");
+		const weakSelf = new WeakRef(this);
+		let unsubscribeTabWidth: (() => void) | undefined;
+		unsubscribeTabWidth = onDefaultTabWidthChange(() => {
+			const self = weakSelf.deref();
+			if (!self) {
+				unsubscribeTabWidth?.();
+				unsubscribeTabWidth = undefined;
+				return;
+			}
+			self.#onTabWidthChange();
 		});
+		this.#unsubscribeTabWidthChange = unsubscribeTabWidth;
+	}
+
+	#onTabWidthChange(): void {
+		// Components may already have expanded tabs into their cached rows.
+		this.invalidate();
+		this.#lineTruncationCache.clear();
+		this.#lineNormalizationCache.clear();
+		this.#lineEmitWidthCache.clear();
+		this.#tabWidthRepairPending = true;
+		this.requestRender(true, "tab-width-change");
 	}
 
 	override dispose(): void {
@@ -1892,6 +2276,7 @@ export class TUI extends Container {
 		}
 
 		this.#focusedComponent = component;
+		this.#focusedInAnchorCache = undefined;
 
 		// Set focused flag on new component
 		if (isFocusable(component)) {
@@ -1914,18 +2299,69 @@ export class TUI extends Container {
 
 	/** Returns a defensive snapshot of renderer-owned viewport geometry. */
 	getViewportObservation(): TuiViewportObservation | null {
-		const observation = this.#latestViewportObservation;
-		return observation
+		if (!this.#hasPaintedObservation) return null;
+		const snap = this.#paintedObservation;
+		const anchorFrame = snap.anchorFrame;
+		let semanticAnchor: TuiViewportObservation["semanticAnchor"] = null;
+		if (anchorFrame !== null) {
+			if (snap.committedRows !== null) {
+				for (let screenRow = 0; screenRow < snap.committedRows.length; screenRow++) {
+					const transcriptRow = snap.committedRows[screenRow];
+					if (transcriptRow === null || transcriptRow === undefined) continue;
+					const anchor = anchorFrame.anchors[transcriptRow - anchorFrame.startRow];
+					if (anchor) {
+						semanticAnchor = { ...anchor, frameRow: screenRow };
+						break;
+					}
+				}
+			} else {
+				for (let screenRow = 0; screenRow < snap.height; screenRow++) {
+					const transcriptRow = snap.viewportTop + screenRow;
+					if (transcriptRow < snap.liveSelectableStart || transcriptRow >= snap.transcriptLineCount) continue;
+					const anchor = anchorFrame.anchors[transcriptRow - anchorFrame.startRow];
+					if (anchor) {
+						semanticAnchor = { ...anchor, frameRow: screenRow };
+						break;
+					}
+				}
+			}
+		}
+		let cursor: TuiViewportObservation["cursor"] = null;
+		if (snap.hasCursor) {
+			let cursorRow: number | null;
+			if (snap.paintManual && snap.cursorRowRaw >= snap.suffixStart) {
+				cursorRow = snap.transcriptCapacity + snap.noticeRows + (snap.cursorRowRaw - snap.suffixStart);
+			} else if (snap.paintManual && snap.cursorRowRaw >= snap.transcriptLineCount) {
+				cursorRow = null;
+			} else if (snap.paintManual) {
+				cursorRow = snap.committedRows ? snap.committedRows.indexOf(snap.cursorRowRaw) : -1;
+			} else {
+				cursorRow = snap.cursorRowRaw - snap.viewportTop;
+			}
+			const cursorVisible = cursorRow !== null && cursorRow >= 0 && cursorRow < snap.height;
+			cursor = {
+				row: cursorVisible ? cursorRow! : snap.cursorRowRaw,
+				col: snap.cursorCol,
+				visible: cursorVisible,
+			};
+		}
+		const selection = snap.hasSelection
 			? {
-					...observation,
-					pinBoundary: { ...observation.pinBoundary },
-					cursor: observation.cursor ? { ...observation.cursor } : null,
-					selection: observation.selection
-						? { start: { ...observation.selection.start }, end: { ...observation.selection.end } }
-						: null,
-					semanticAnchor: observation.semanticAnchor ? { ...observation.semanticAnchor } : null,
+					start: { line: snap.selStartLine - snap.viewportTop, column: snap.selStartCol },
+					end: { line: snap.selEndLine - snap.viewportTop, column: snap.selEndCol },
 				}
 			: null;
+		return {
+			transcriptCapacity: snap.transcriptCapacity,
+			pinBoundary: { row: snap.transcriptCapacity, pinned: snap.pinned },
+			manualHistory: snap.paintManual,
+			newOutputNoticeVisible: snap.newOutputNoticeVisible,
+			outputRevision: snap.outputRevision === null ? null : snap.outputRevision.toString(),
+			focused: snap.focused,
+			cursor,
+			selection,
+			semanticAnchor,
+		};
 	}
 
 	/** Selects a zero-based painted viewport cell range using the same renderer path as mouse dragging. */
@@ -1979,6 +2415,36 @@ export class TUI extends Container {
 	#containsComponent(root: Component, target: Component): boolean {
 		if (root === target) return true;
 		return root instanceof Container && root.children.some(child => this.#containsComponent(child, target));
+	}
+
+	#isFocusedInViewportAnchor(focused: Component): boolean {
+		const anchor = this.#viewportAnchorComponent;
+		if (anchor === null) return false;
+		if (focused === anchor) return true;
+		const cached = this.#focusedInAnchorCache;
+		if (
+			cached !== undefined &&
+			cached.anchor === anchor &&
+			cached.focused === focused &&
+			cached.treeVersion === globalContainerTreeVersion
+		) {
+			return cached.inside;
+		}
+		const inside = this.#containsComponent(anchor, focused);
+		this.#focusedInAnchorCache = { anchor, focused, treeVersion: globalContainerTreeVersion, inside };
+		return inside;
+	}
+
+	#commitLatestRaw(raw: string[], provenance?: Omit<RawAnchorProvenance, "raw">): void {
+		this.#latestRaw = raw;
+		this.#latestRawAnchorProvenance = provenance
+			? {
+					raw,
+					anchorStart: provenance.anchorStart,
+					anchorLines: provenance.anchorLines,
+					anchorCleanEnd: Math.min(provenance.anchorCleanEnd, raw.length),
+				}
+			: undefined;
 	}
 
 	setBottomPinnedComponent(component: Component | null): void {
@@ -2054,6 +2520,7 @@ export class TUI extends Container {
 		this.#viewportAnchorComponent = component;
 		this.#viewportAnchorRenderCache = undefined;
 		this.#viewportAnchorFrame = null;
+		this.#focusedInAnchorCache = undefined;
 	}
 	/** Returns the direct component registered as the semantic viewport anchor source. */
 	getViewportAnchorComponent(): Component | null {
@@ -2104,6 +2571,7 @@ export class TUI extends Container {
 		this.#manualOutputNotice = false;
 		this.#paintedManualOutputNotice = false;
 		this.#committedTranscriptRows = [];
+		this.#liveCommittedRowsMeta = null;
 		// The old transcript identity is being replaced wholesale, which supersedes
 		// any stale old-width artifact a deferred settle repair would have fixed.
 		// Cancel both the armed timer and a pending deferred repair so an unrelated
@@ -2624,6 +3092,7 @@ export class TUI extends Container {
 				this.#reconcileMissingViewportAnchor = false;
 				this.#manualOutputNotice = false;
 				this.#committedTranscriptRows = [];
+				this.#liveCommittedRowsMeta = null;
 				this.#paintedManualOutputNotice = false;
 				this.#manualResumeViewportTop = undefined;
 				this.#lastCursorPosition = liveCursorPosition;
@@ -3897,6 +4366,7 @@ export class TUI extends Container {
 		this.#latestRenderedLines = [];
 		this.#kittyPlacementSpans = [];
 		this.#latestRaw = [];
+		this.#latestRawAnchorProvenance = undefined;
 		this.#liveAdmissionRows = [];
 		this.#liveOverlapEnd = 0;
 		this.#temporaryBottomChromeBaseLineCount = undefined;
@@ -4139,47 +4609,55 @@ export class TUI extends Container {
 			return;
 		}
 		const epoch = this.#preparationEpoch;
-		const snapshot = this.#preparations;
-		this.#preparations = new Set();
-		this.#preparationSnapshot = snapshot;
-		this.#preparationDrainEpoch = epoch;
-		try {
-			for (const entry of snapshot) {
-				if (epoch !== this.#preparationEpoch || this.#stopped || !this.terminalAvailable) break;
-				const callback = entry.callback;
-				entry.callback = undefined;
-				entry.cancel = undefined;
-				if (
-					callback &&
-					this.#callPreparation(callback, "beforeRender") &&
-					epoch === this.#preparationEpoch &&
-					!this.#stopped &&
-					this.terminalAvailable
-				) {
-					this.#preparationBlocked.delete(entry.generation);
-				} else if (callback) {
-					this.#retirePreparation(entry.generation);
+		if (this.#preparations.size > 0) {
+			const snapshot = this.#preparations;
+			this.#preparations = new Set();
+			this.#preparationSnapshot = snapshot;
+			this.#preparationDrainEpoch = epoch;
+			try {
+				for (const entry of snapshot) {
+					if (epoch !== this.#preparationEpoch || this.#stopped || !this.terminalAvailable) break;
+					const callback = entry.callback;
+					entry.callback = undefined;
+					entry.cancel = undefined;
+					if (
+						callback &&
+						this.#callPreparation(callback, "beforeRender") &&
+						epoch === this.#preparationEpoch &&
+						!this.#stopped &&
+						this.terminalAvailable
+					) {
+						this.#preparationBlocked.delete(entry.generation);
+					} else if (callback) {
+						this.#retirePreparation(entry.generation);
+					}
 				}
+			} finally {
+				for (const entry of snapshot) {
+					entry.callback = undefined;
+					entry.cancel = undefined;
+				}
+				snapshot.clear();
+				this.#preparationSnapshot = undefined;
 			}
-		} finally {
-			for (const entry of snapshot) {
-				entry.callback = undefined;
-				entry.cancel = undefined;
+			if (!this.terminalAvailable && !this.#stopped) this.#markTerminalUnavailable();
+			if (
+				epoch !== this.#preparationEpoch ||
+				this.#stopped ||
+				!this.terminalAvailable ||
+				this.#preparationDisposed
+			) {
+				if (!this.#stopped && this.terminalAvailable && !this.#preparationDisposed) this.#scheduleRender();
+				return;
 			}
-			snapshot.clear();
-			this.#preparationSnapshot = undefined;
-		}
-		if (!this.terminalAvailable && !this.#stopped) this.#markTerminalUnavailable();
-		if (epoch !== this.#preparationEpoch || this.#stopped || !this.terminalAvailable || this.#preparationDisposed) {
-			if (!this.#stopped && this.terminalAvailable && !this.#preparationDisposed) this.#scheduleRender();
-			return;
 		}
 		const requestedGeneration = this.#renderRequestedGeneration;
 		this.#renderRequestedGeneration = 0;
 		this.#renderRequested = false;
 		this.#lastRenderAt = performance.now();
 		this.#lastRenderWriteSucceeded = false;
-		this.#frameCommitExclusions = new Set(this.#preparationBlocked);
+		this.#frameCommitExclusions =
+			this.#preparationBlocked.size > 0 ? new Set(this.#preparationBlocked) : EMPTY_NUMBER_SET;
 		const t0 = renderMetrics.now();
 		try {
 			this.#renderGenerationInProgress = requestedGeneration;
@@ -4192,7 +4670,7 @@ export class TUI extends Container {
 			this.#commitRenderGeneration(requestedGeneration);
 		} finally {
 			this.#renderGenerationInProgress = 0;
-			this.#frameCommitExclusions = new Set();
+			this.#frameCommitExclusions = EMPTY_NUMBER_SET;
 			if (renderMetrics.enabled) renderMetrics.recordRender(renderMetrics.now() - t0);
 			if (this.#preparations.size > 0 && epoch === this.#preparationEpoch) {
 				for (const entry of this.#preparations)
@@ -4550,17 +5028,25 @@ export class TUI extends Container {
 
 		// Pass input to focused component (including Ctrl+C)
 		// The focused component can decide how to handle Ctrl+C
-		if (this.#focusedComponent?.handleInput) {
+		const focused = this.#focusedComponent;
+		if (focused?.handleInput) {
 			// Filter out key release events unless component opts in
-			if (!this.#focusedComponent.wantsKeyRelease && isKeyRelease(data)) {
+			if (!focused.wantsKeyRelease && isKeyRelease(data)) {
 				return;
 			}
-			this.#focusedComponent.handleInput(data);
-			this.requestRender(false, "input");
+			const layoutEligible = this.#viewportAnchorComponent !== null && !this.#isFocusedInViewportAnchor(focused);
+			focused.handleInput(data);
+			if (layoutEligible) {
+				// Preserves "full" scope if handleInput() or an earlier mutation already requested a render.
+				this.requestLayoutRender("input");
+			} else {
+				this.requestRender(false, "input");
+			}
 		}
 	}
 
 	#mouseSelectionPoint(mouse: MouseEvent): MouseSelectionPoint | null {
+		this.#ensureLiveSelectionRows();
 		const line = this.#committedTranscriptRows[mouse.y - 1];
 		return line === null || line === undefined || line < 0 || line >= this.#manualTranscriptLineCount
 			? null
@@ -4598,7 +5084,19 @@ export class TUI extends Container {
 	/** Following live clears the screen-row map until the next paint; rebuild it from the live viewport. */
 	#ensureLiveSelectionRows(): void {
 		if (this.#manualViewportTop !== undefined || this.#committedTranscriptRows.length > 0) return;
+		const meta = this.#liveCommittedRowsMeta;
+		if (meta !== null) {
+			const rows = new Array<number | null>(meta.height);
+			for (let screenRow = 0; screenRow < meta.height; screenRow++) {
+				const transcriptRow = meta.viewportTop + screenRow;
+				rows[screenRow] =
+					transcriptRow >= meta.selectableStart && transcriptRow < meta.transcriptLineCount ? transcriptRow : null;
+			}
+			this.#committedTranscriptRows = rows;
+			return;
+		}
 		this.#refreshPaintedLiveViewportObservation(this.terminal.rows);
+		this.#ensureLiveSelectionRows();
 	}
 
 	#extendMouseSelectionAt(pointer: { x: number; y: number }): void {
@@ -5455,23 +5953,37 @@ export class TUI extends Container {
 	 * written to the terminal — without this, the diff cache disagrees with
 	 * emitted output and OSC 8 hyperlink state can leak across lines.
 	 */
-	#normalizeLineForRender(line: string): LineNormalizationCacheEntry {
-		const cached = this.#lineNormalizationCache.get(line);
-		if (cached !== undefined) return cached;
+	#normalizeLineForRender(line: string, hasEsc: boolean): LineNormalizationCacheEntry {
+		if (!hasEsc && isPrintableAscii(line)) {
+			const entry: LineNormalizationCacheEntry = {
+				normalized: line,
+				terminated: line + SEGMENT_RESET,
+				width: line.length,
+				ascii: true,
+			};
+			this.#lineNormalizationCache.set(line, entry);
+			return entry;
+		}
 		const normalized = normalizeTerminalOutput(line);
-		const terminated = normalized + (normalized.includes("\x1b]8;") ? LINE_TERMINATOR : SEGMENT_RESET);
-		const entry = { normalized, terminated, width: isPrintableAscii(normalized) ? normalized.length : undefined };
+		const terminated = normalized + (hasEsc && normalized.includes("\x1b]8;") ? LINE_TERMINATOR : SEGMENT_RESET);
+		const ascii = !hasEsc && isPrintableAscii(normalized);
+		const entry: LineNormalizationCacheEntry = {
+			normalized,
+			terminated,
+			width: ascii ? normalized.length : undefined,
+			...(ascii ? { ascii: true } : {}),
+		};
 		this.#lineNormalizationCache.set(line, entry);
 		return entry;
 	}
 
 	#trimLineCachesForRender(lineCount: number): void {
-		const limit = Math.max(1, lineCount * 2);
+		const limit = Math.max(MIN_LINE_CACHE_ENTRIES, lineCount * 2);
 		this.#lineNormalizationCacheLimit = limit;
 		this.#lineTruncationCacheLimit = limit;
-		while (this.#lineNormalizationCache.size > limit) this.#lineNormalizationCache.pop();
-		while (this.#lineTruncationCache.size > limit) this.#lineTruncationCache.pop();
-		while (this.#lineEmitWidthCache.size > limit * 2) this.#lineEmitWidthCache.pop();
+		this.#lineNormalizationCache.trimTo(limit);
+		this.#lineTruncationCache.trimTo(limit);
+		this.#lineEmitWidthCache.trimTo(limit * 2);
 	}
 
 	getLineRenderCacheStats(): {
@@ -5497,16 +6009,47 @@ export class TUI extends Container {
 	}
 
 	#normalizeLinesForEmit(lines: string[], width: number, start = 0): string[] {
+		const minLimit = Math.max(MIN_LINE_CACHE_ENTRIES, lines.length * 2);
+		this.#lineNormalizationCache.ensureMinEntryLimit(minLimit);
+		this.#lineTruncationCache.ensureMinEntryLimit(minLimit);
+		this.#lineEmitWidthCache.ensureMinEntryLimit(minLimit * 2);
 		const widthCheckIndexes: number[] = [];
 		let unmeasured: Set<LineNormalizationCacheEntry> | undefined;
 		const pendingEntries: LineNormalizationCacheEntry[] = [];
 		for (let i = start; i < lines.length; i++) {
 			const line = lines[i];
-			if (TERMINAL.isImageLine(line)) continue;
-			const entry = this.#normalizeLineForRender(line);
+			if (line.length === 0) {
+				lines[i] = SEGMENT_RESET;
+				this.#lineEmitWidthCache.ensure(SEGMENT_RESET, 0);
+				continue;
+			}
+			let entry = this.#lineNormalizationCache.get(line);
+			if (entry === undefined) {
+				const hasEsc = line.indexOf("\x1b") !== -1;
+				if (hasEsc && TERMINAL.isImageLine(line)) continue;
+				entry = this.#normalizeLineForRender(line, hasEsc);
+			}
 			if (entry.width !== undefined && entry.width <= width) {
-				this.#lineEmitWidthCache.set(entry.terminated, entry.width);
+				this.#lineEmitWidthCache.ensure(entry.terminated, entry.width);
 				lines[i] = entry.terminated;
+				continue;
+			}
+			if (entry.ascii) {
+				const key = `${width}\0${entry.normalized}`;
+				const cached = this.#lineTruncationCache.get(key);
+				if (cached !== undefined) {
+					const clampedWidth = Math.max(0, width);
+					if (this.#lineEmitWidthCache.get(cached) === undefined) {
+						this.#lineEmitWidthCache.set(cached, clampedWidth);
+					}
+					lines[i] = cached;
+					continue;
+				}
+				const clampedWidth = Math.max(0, width);
+				const terminated = entry.normalized.slice(0, clampedWidth) + SEGMENT_RESET;
+				this.#lineTruncationCache.set(key, terminated);
+				this.#lineEmitWidthCache.set(terminated, clampedWidth);
+				lines[i] = terminated;
 				continue;
 			}
 			widthCheckIndexes.push(i);
@@ -5532,7 +6075,7 @@ export class TUI extends Container {
 			const { normalized } = entry;
 			const measuredWidth = entry.width ?? 0;
 			if (measuredWidth <= width) {
-				this.#lineEmitWidthCache.set(entry.terminated, measuredWidth);
+				this.#lineEmitWidthCache.ensure(entry.terminated, measuredWidth);
 				lines[lineIndex] = entry.terminated;
 				continue;
 			}
@@ -5540,7 +6083,7 @@ export class TUI extends Container {
 			const key = `${width}\0${normalized}`;
 			const cached = this.#lineTruncationCache.get(key);
 			if (cached !== undefined) {
-				if (!this.#lineEmitWidthCache.has(cached)) {
+				if (this.#lineEmitWidthCache.get(cached) === undefined) {
 					this.#lineEmitWidthCache.set(cached, visibleWidth(cached));
 				}
 				lines[lineIndex] = cached;
@@ -5828,7 +6371,7 @@ export class TUI extends Container {
 		return result + line.slice(last);
 	}
 
-	#padLineToWidth(line: string, width: number): string {
+	#padLineToWidth(line: string, width: number, measuredWidth?: number): string {
 		if (TERMINAL.isImageLine(line)) return line;
 		if (this.#viewportAnchorComponent && this.#viewportOutputSource && this.#bottomPinnedComponent) {
 			// Literal right padding is rewrapped as content when a pane narrows.
@@ -5838,7 +6381,7 @@ export class TUI extends Container {
 			// pulling a history row onto the screen on the next width increase.
 			return `\x1b[2K${row}`;
 		}
-		const lineWidth = this.#visibleWidthForDifferentialGuard(line);
+		const lineWidth = measuredWidth ?? this.#visibleWidthForDifferentialGuard(line);
 		return lineWidth >= width ? line : line + " ".repeat(width - lineWidth);
 	}
 
@@ -6797,7 +7340,7 @@ export class TUI extends Container {
 				this.#durableRenderedLines = newLines.slice();
 				this.#durableRawLines = rawLines.slice();
 			}
-			if (this.#virtualViewport) this.#latestRaw = rawLines.slice();
+			if (this.#virtualViewport) this.#commitLatestRaw(rawLines.slice());
 			this.#latestRenderedLines = newLines.slice();
 			this.#kittyPlacementSpans = this.#kittyCommittedPlacementsAfterPaint(
 				[],
@@ -6997,7 +7540,8 @@ export class TUI extends Container {
 			if (cursorPage) continue;
 			const isImage = TERMINAL.isImageLine(line);
 			if (!preserveRasterLeases && avoidScrollback && isImage) buffer += "\x1b7\x1b[2K";
-			if (!isImage && this.#visibleWidthForDifferentialGuard(line) > width) {
+			const lineWidth = isImage ? 0 : this.#visibleWidthForDifferentialGuard(line);
+			if (!isImage && lineWidth > width) {
 				let truncatedLine = truncateToWidth(line, width, Ellipsis.Omit);
 				truncatedLine += truncatedLine.includes("\x1b]8;") ? LINE_TERMINATOR : SEGMENT_RESET;
 				if (preserveRasterLeases) {
@@ -7014,7 +7558,7 @@ export class TUI extends Container {
 					buffer += `${sliceByColumn(line, segment.column, segment.width, true)}${SEGMENT_RESET}`;
 				}
 			} else {
-				buffer += this.#padLineToWidth(line, width);
+				buffer += this.#padLineToWidth(line, width, lineWidth);
 			}
 			if (!preserveRasterLeases && avoidScrollback && isImage) buffer += "\x1b8";
 		}
@@ -7080,6 +7624,7 @@ export class TUI extends Container {
 				this.#hardwareCursorRow = cursorToRow;
 				this.#cursorLeftOnBottom = cursorLeftOnBottom;
 				this.#committedTranscriptRows = committedTranscriptRows;
+				this.#liveCommittedRowsMeta = null;
 				this.#manualPageCells = pageCells;
 				this.#cursorRow = Math.max(0, lines.length - 1);
 				this.#maxLinesRendered = lines.length;
@@ -7106,67 +7651,65 @@ export class TUI extends Container {
 		return writeSucceeded;
 	}
 	#recordPaintedViewportObservation(viewportTop: number, height: number, paintManual: boolean): void {
+		const snap = this.#paintedObservation;
 		const transcriptCapacity = this.#manualTranscriptCapacity(height);
 		const transcriptLineCount = this.#manualTranscriptLineCount;
-		const suffixStart = transcriptLineCount + this.#manualFrontierSpacerLineCount;
-		const noticeRows = this.#manualOutputNotice && height > this.#manualSuffixLineCount ? 1 : 0;
-		const anchorFrame = this.#viewportAnchorFrame;
-		const semanticAnchor =
-			anchorFrame === null
-				? null
-				: (this.#committedTranscriptRows
-						.map((transcriptRow, screenRow) => {
-							if (transcriptRow === null) return null;
-							const anchor = anchorFrame.anchors[transcriptRow - anchorFrame.startRow];
-							return anchor ? { ...anchor, frameRow: screenRow } : null;
-						})
-						.find(anchor => anchor !== null) ?? null);
 		const cursor = this.#lastCursorPosition;
-		let cursorRow: number | null = null;
+		snap.viewportTop = viewportTop;
+		snap.height = height;
+		snap.paintManual = paintManual;
+		snap.transcriptCapacity = transcriptCapacity;
+		snap.transcriptLineCount = transcriptLineCount;
+		snap.suffixStart = transcriptLineCount + this.#manualFrontierSpacerLineCount;
+		snap.noticeRows = this.#manualOutputNotice && height > this.#manualSuffixLineCount ? 1 : 0;
+		snap.pinned = this.#bottomPinnedComponent !== null;
+		snap.newOutputNoticeVisible = paintManual && this.#paintedManualOutputNotice;
+		snap.outputRevision = this.#viewportOutputSource?.revision ?? null;
+		snap.focused = this.#focusedComponent !== null;
 		if (cursor !== null) {
-			if (paintManual && cursor.row >= suffixStart) {
-				cursorRow = transcriptCapacity + noticeRows + (cursor.row - suffixStart);
-			} else if (paintManual && cursor.row >= transcriptLineCount) {
-				cursorRow = null;
-			} else if (paintManual) {
-				cursorRow = this.#committedTranscriptRows.indexOf(cursor.row);
-			} else {
-				cursorRow = cursor.row - viewportTop;
-			}
+			snap.hasCursor = true;
+			snap.cursorRowRaw = cursor.row;
+			snap.cursorCol = cursor.col;
+		} else {
+			snap.hasCursor = false;
+			snap.cursorRowRaw = 0;
+			snap.cursorCol = 0;
 		}
-		const cursorVisible = cursorRow !== null && cursorRow >= 0 && cursorRow < height;
-		const selectedRange = this.#mouseSelectionActive ? this.#orderedMouseSelection() : null;
-		const paintedSelection =
-			selectedRange === null
-				? null
-				: {
-						start: { line: selectedRange.start.line - viewportTop, column: selectedRange.start.column },
-						end: { line: selectedRange.end.line - viewportTop, column: selectedRange.end.column },
-					};
-		this.#latestViewportObservation = {
-			transcriptCapacity,
-			pinBoundary: { row: transcriptCapacity, pinned: this.#bottomPinnedComponent !== null },
-			manualHistory: paintManual,
-			newOutputNoticeVisible: paintManual && this.#paintedManualOutputNotice,
-			outputRevision: this.#viewportOutputSource?.revision.toString() ?? null,
-			focused: this.#focusedComponent !== null,
-			cursor: cursor
-				? { row: cursorVisible ? cursorRow! : cursor.row, col: cursor.col, visible: cursorVisible }
-				: null,
-			selection: paintedSelection,
-			semanticAnchor,
-		};
+		if (this.#mouseSelectionActive) {
+			const selectedRange = this.#orderedMouseSelection();
+			if (selectedRange !== null) {
+				snap.hasSelection = true;
+				snap.selStartLine = selectedRange.start.line;
+				snap.selStartCol = selectedRange.start.column;
+				snap.selEndLine = selectedRange.end.line;
+				snap.selEndCol = selectedRange.end.column;
+			} else {
+				snap.hasSelection = false;
+			}
+		} else {
+			snap.hasSelection = false;
+		}
+		snap.anchorFrame = this.#viewportAnchorFrame;
+		if (paintManual) {
+			snap.committedRows = this.#committedTranscriptRows;
+			snap.liveSelectableStart = 0;
+		} else {
+			snap.committedRows = null;
+			snap.liveSelectableStart = Math.max(this.#leadingToolRows, this.#liveOverlapEnd);
+		}
+		this.#hasPaintedObservation = true;
 	}
 
 	#refreshPaintedLiveViewportObservation(height: number): void {
 		this.#paintedOutputSource = this.#viewportOutputSource;
 		const selectableStart = Math.max(this.#leadingToolRows, this.#liveOverlapEnd);
-		this.#committedTranscriptRows = Array.from({ length: height }, (_, screenRow) => {
-			const transcriptRow = this.#viewportTopRow + screenRow;
-			return transcriptRow >= selectableStart && transcriptRow < this.#manualTranscriptLineCount
-				? transcriptRow
-				: null;
-		});
+		this.#liveCommittedRowsMeta = {
+			viewportTop: this.#viewportTopRow,
+			height,
+			selectableStart,
+			transcriptLineCount: this.#manualTranscriptLineCount,
+		};
+		if (this.#committedTranscriptRows.length > 0) this.#committedTranscriptRows = [];
 		this.#paintedManualOutputNotice = false;
 		this.#recordPaintedViewportObservation(this.#viewportTopRow, height, false);
 	}
@@ -7188,6 +7731,7 @@ export class TUI extends Container {
 		rawLines: string[];
 		diffStart: number;
 		cursorPos: { row: number; col: number } | null;
+		anchorProvenance: Omit<RawAnchorProvenance, "raw">;
 	} | null {
 		const total = beforeLines.length + anchorLines.length + afterLines.length;
 		if (total === 0 || this.#latestRaw.length !== total || this.#latestRenderedLines.length !== total) return null;
@@ -7214,11 +7758,30 @@ export class TUI extends Container {
 			else if (row < prefixLength) anchorOverrides.set(row - beforeLines.length, updated);
 			else afterLines[row - prefixLength] = updated;
 		}
+		const provenance = this.#latestRawAnchorProvenance;
+		const anchorProvenanceValid =
+			provenance !== undefined &&
+			provenance.raw === this.#latestRaw &&
+			provenance.anchorLines === anchorLines &&
+			provenance.anchorStart === beforeLines.length &&
+			provenance.anchorCleanEnd >= Math.min(winTop, prefixLength);
 		let stable = winTop <= this.#latestRaw.length;
 		let compared = 0;
-		for (let index = 0; stable && index < winTop; index++) {
-			compared += 1;
-			if (rawAt(index) !== this.#latestRaw[index]) stable = false;
+		if (anchorProvenanceValid) {
+			const beforeEnd = Math.min(winTop, beforeLines.length);
+			for (let index = 0; stable && index < beforeEnd; index++) {
+				compared += 1;
+				if (rawAt(index) !== this.#latestRaw[index]) stable = false;
+			}
+			for (let index = prefixLength; stable && index < winTop; index++) {
+				compared += 1;
+				if (rawAt(index) !== this.#latestRaw[index]) stable = false;
+			}
+		} else {
+			for (let index = 0; stable && index < winTop; index++) {
+				compared += 1;
+				if (rawAt(index) !== this.#latestRaw[index]) stable = false;
+			}
 		}
 		if (!stable) return null;
 		TUI.#renderCounters.layoutOffscreenPrefixCompares += compared;
@@ -7255,7 +7818,17 @@ export class TUI extends Container {
 		this.#layoutSpareRendered = this.#latestRenderedLines;
 		this.#layoutSpareValid = true;
 		const cursorPos = extracted === null ? null : { row: extracted.row + scanStart, col: extracted.col };
-		return { newLines: nextRendered, rawLines: nextRaw, diffStart: winTop, cursorPos };
+		return {
+			newLines: nextRendered,
+			rawLines: nextRaw,
+			diffStart: winTop,
+			cursorPos,
+			anchorProvenance: {
+				anchorStart: beforeLines.length,
+				anchorLines,
+				anchorCleanEnd: Math.min(prefixLength, scanStart),
+			},
+		};
 	}
 
 	/**
@@ -7292,21 +7865,24 @@ export class TUI extends Container {
 					safe[i] = prevSafe[i]!;
 				} else {
 					TUI.#renderCounters.eraseControlScanRows += 1;
-					safe[i] = stripTerminalEraseControls(line);
+					safe[i] =
+						line.indexOf("\x1b") === -1 && line.indexOf("\x9b") === -1 ? line : stripTerminalEraseControls(line);
 				}
 			}
 			for (let i = shared; i < count; i += 1) {
 				const line = lines[i]!;
 				rawSnapshot[i] = line;
 				TUI.#renderCounters.eraseControlScanRows += 1;
-				safe[i] = stripTerminalEraseControls(line);
+				safe[i] =
+					line.indexOf("\x1b") === -1 && line.indexOf("\x9b") === -1 ? line : stripTerminalEraseControls(line);
 			}
 		} else {
 			for (let i = 0; i < count; i += 1) {
 				const line = lines[i]!;
 				rawSnapshot[i] = line;
 				TUI.#renderCounters.eraseControlScanRows += 1;
-				safe[i] = stripTerminalEraseControls(line);
+				safe[i] =
+					line.indexOf("\x1b") === -1 && line.indexOf("\x9b") === -1 ? line : stripTerminalEraseControls(line);
 			}
 		}
 		this.#childSafeLinesCache.set(child, { raw: rawSnapshot, safe });
@@ -7608,6 +8184,7 @@ export class TUI extends Container {
 		let strandedContraction = false;
 		let suffixOnlyContraction = false;
 		let leading = 0;
+		let frameAnchorProvenance: Omit<RawAnchorProvenance, "raw"> | undefined;
 		if (
 			reusedAnchor !== null &&
 			layoutPrefixEligible &&
@@ -7631,6 +8208,7 @@ export class TUI extends Container {
 				diffStart = reused.diffStart;
 				usedWindowNormalize = true;
 				frontierSpacerLineCount = this.#latestRenderedFrontierSpacerLineCount;
+				frameAnchorProvenance = reused.anchorProvenance;
 			}
 		}
 		// A second split can move the entire archive to a different row count.
@@ -8051,7 +8629,9 @@ export class TUI extends Container {
 			}
 			// The first full paint scrolls every offscreen row into native history.
 			// Paint just the visible page so settlement starts at row zero.
+			let diagnosticSliced = false;
 			if (diagnosticPage && newLines.length > height) {
+				diagnosticSliced = true;
 				const hidden = newLines.length - height;
 				newLines = newLines.slice(hidden);
 				sourceTranscriptLineCount -= hidden;
@@ -8166,6 +8746,28 @@ export class TUI extends Container {
 			// path so cache comparisons stay byte-accurate.
 			// Reassigned below, never mutated in place -- a reference is the snapshot.
 			rawLines = newLines;
+			const cachedAnchor = this.#viewportAnchorRenderCache;
+			if (
+				this.#viewportAnchorComponent !== null &&
+				cachedAnchor !== undefined &&
+				renderedChildren.get(this.#viewportAnchorComponent) === cachedAnchor.safeLines &&
+				preview === undefined &&
+				!diagnosticSliced &&
+				leading === 0 &&
+				frontierSpacerLineCount === 0 &&
+				!(hasStickySuffix && suffixRowCount > height) &&
+				this.overlayStack.length === 0 &&
+				!this.#mouseSelectionActive
+			) {
+				frameAnchorProvenance = {
+					anchorStart: bodyStart,
+					anchorLines: cachedAnchor.safeLines,
+					anchorCleanEnd: Math.min(
+						bodyStart + cachedAnchor.safeLines.length,
+						Math.max(0, rawLines.length - height),
+					),
+				};
+			}
 			diffStart = 0;
 			usedWindowNormalize = false;
 			// Normalize/truncate lines for emission. The virtual viewport is default-on;
@@ -8569,7 +9171,7 @@ export class TUI extends Container {
 					);
 					if (contentPainted) {
 						this.#latestRenderedLines = newLines;
-						if (this.#virtualViewport) this.#latestRaw = rawLines;
+						if (this.#virtualViewport) this.#commitLatestRaw(rawLines, frameAnchorProvenance);
 					} else restoreManualIntent();
 					return;
 				}
@@ -8765,7 +9367,7 @@ export class TUI extends Container {
 				})
 			)
 				return;
-			if (this.#virtualViewport) this.#latestRaw = rawLines;
+			if (this.#virtualViewport) this.#commitLatestRaw(rawLines, frameAnchorProvenance);
 		};
 
 		viewportRepaint = (
@@ -8799,7 +9401,7 @@ export class TUI extends Container {
 					this.#refreshPaintedLiveViewportObservation(height);
 					this.#latestRenderedLines = newLines.slice();
 					this.#liveAdmissionRows = liveTailPresent ? rawLines : [];
-					if (this.#virtualViewport) this.#latestRaw = rawLines.slice();
+					if (this.#virtualViewport) this.#commitLatestRaw(rawLines.slice(), frameAnchorProvenance);
 				},
 				false,
 				previousKittyPlacementSpans,
@@ -9157,7 +9759,7 @@ export class TUI extends Container {
 		}
 		if (widthChanged && !initialRender && resizeRenderMutationQueued) {
 			this.#latestRenderedLines = newLines.slice(0, retainedLength);
-			if (this.#virtualViewport) this.#latestRaw = rawLines.slice(0, retainedLength);
+			if (this.#virtualViewport) this.#commitLatestRaw(rawLines.slice(0, retainedLength));
 			coalescedWidthAppend = true;
 		}
 
@@ -9549,11 +10151,11 @@ export class TUI extends Container {
 				)
 					return;
 				this.#latestRenderedLines = newLines;
-				if (this.#virtualViewport) this.#latestRaw = rawLines;
+				if (this.#virtualViewport) this.#commitLatestRaw(rawLines, frameAnchorProvenance);
 				this.#transcriptIdentityReplaced = false;
 			}
 			this.#latestRenderedLines = newLines;
-			if (this.#virtualViewport) this.#latestRaw = rawLines;
+			if (this.#virtualViewport) this.#commitLatestRaw(rawLines, frameAnchorProvenance);
 			this.#durableLineCount = Math.max(this.#durableLineCount, newLines.length);
 			this.#previousWidth = width;
 			this.#previousHeight = height;
@@ -9751,6 +10353,7 @@ export class TUI extends Container {
 			let truncatedLine = line;
 			const isImage = TERMINAL.isImageLine(line);
 			const lineWidth = isImage ? 0 : this.#visibleWidthForDifferentialGuard(line);
+			let emittedWidth: number | undefined = lineWidth;
 			if (!isImage && lineWidth > width) {
 				if (debugRedraw) {
 					const debugData = [
@@ -9771,6 +10374,7 @@ export class TUI extends Container {
 				// terminator appended by #applyLineResets. Match the conditional
 				// OSC 8 close strategy used there.
 				truncatedLine += truncatedLine.includes("\x1b]8;") ? LINE_TERMINATOR : SEGMENT_RESET;
+				emittedWidth = undefined;
 			}
 			// Non-image lines are pre-terminated/normalized by #applyLineResets;
 			// truncated lines re-append LINE_TERMINATOR above. While a raster lease
@@ -9783,7 +10387,7 @@ export class TUI extends Container {
 					buffer += `${sliceByColumn(truncatedLine, segment.column, segment.width, true)}${SEGMENT_RESET}`;
 				}
 			} else {
-				buffer += this.#padLineToWidth(truncatedLine, width);
+				buffer += this.#padLineToWidth(truncatedLine, width, emittedWidth);
 			}
 		}
 
@@ -9875,7 +10479,7 @@ export class TUI extends Container {
 		)
 			return;
 		this.#latestRenderedLines = newLines;
-		if (this.#virtualViewport) this.#latestRaw = rawLines;
+		if (this.#virtualViewport) this.#commitLatestRaw(rawLines, frameAnchorProvenance);
 		this.#durableLineCount = Math.max(this.#durableLineCount, newLines.length);
 		this.#recordDurableLines(newLines, rawLines, firstChanged, renderEnd);
 		this.#nativeScrollbackAdmissionPending = false;
