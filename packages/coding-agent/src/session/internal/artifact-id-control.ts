@@ -207,12 +207,13 @@ export function inspectWitnessedArtifactIds(
 	witness: ManagedSessionDescendantStore,
 	generation: string,
 	count?: number,
-): void {
+): bigint {
 	const { start } = readWitnessedPair(local, witness, generation);
 	if (count !== undefined) {
 		assertArtifactReservationCount(count);
 		reservationEnd(start, count);
 	}
+	return start;
 }
 
 /**
