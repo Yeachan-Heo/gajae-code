@@ -2754,14 +2754,6 @@ function buildAcceptedRegistrySnapshots(
 	};
 }
 
-function listRegistryDirEntriesSync(dir: string): Set<string> | "absent" | undefined {
-	try {
-		return new Set(fsSync.readdirSync(dir));
-	} catch (error) {
-		return isEnoent(error) ? "absent" : undefined;
-	}
-}
-
 async function listRegistryDirEntriesAsync(dir: string): Promise<Set<string> | "absent" | undefined> {
 	try {
 		return new Set(await fs.readdir(dir));
@@ -2796,19 +2788,7 @@ function readAcceptedRegistrySnapshotsSync(
 ): AcceptedRegistrySnapshots {
 	const paths = registryPaths(agentDir);
 	const trustedKeys = effectiveTrustedKeys(dependencies, agentDir);
-	const entries = listRegistryDirEntriesSync(paths.root);
-	if (entries === "absent") {
-		return buildAcceptedRegistrySnapshots(
-			trustedKeys,
-			{ status: "absent" },
-			{ status: "absent" },
-			{ status: "absent" },
-		);
-	}
-	const control: RegistryFileSnapshot =
-		entries !== undefined && !entries.has("control.json")
-			? { status: "absent" }
-			: readRegistryFileSnapshotSync(paths.control);
+	const control = readRegistryFileSnapshotSync(paths.control);
 	if (control.status === "rejected") {
 		return buildAcceptedRegistrySnapshots(trustedKeys, { status: "deferred" }, { status: "deferred" }, control);
 	}
@@ -2821,10 +2801,7 @@ function readAcceptedRegistrySnapshotsSync(
 	if (parsedControl.disabled) {
 		return buildAcceptedRegistrySnapshots(trustedKeys, { status: "deferred" }, { status: "deferred" }, control);
 	}
-	const state: RegistryFileSnapshot =
-		entries !== undefined && !entries.has("state.json")
-			? { status: "absent" }
-			: readRegistryFileSnapshotSync(paths.state);
+	const state = readRegistryFileSnapshotSync(paths.state);
 	if (state.status === "present") {
 		const deferredSnapshots = buildAcceptedRegistrySnapshots(trustedKeys, state, { status: "deferred" }, control);
 		const cached = acceptedRegistryReadCache.get(agentDir);
@@ -2835,10 +2812,7 @@ function readAcceptedRegistrySnapshotsSync(
 			return deferredSnapshots;
 		}
 	}
-	const backup: RegistryFileSnapshot =
-		entries !== undefined && !entries.has("state.backup.json")
-			? { status: "absent" }
-			: readRegistryFileSnapshotSync(paths.backup);
+	const backup = readRegistryFileSnapshotSync(paths.backup);
 	return buildAcceptedRegistrySnapshots(trustedKeys, state, backup, control);
 }
 

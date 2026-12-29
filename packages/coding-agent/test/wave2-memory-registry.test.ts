@@ -63,6 +63,7 @@ describe("Wave 2 Slice 1: memory leaks and registry/cache/sqlite hot paths", () 
 
 			const openSyncSpy = spyOn(fsSync, "openSync");
 			const lstatSyncSpy = spyOn(fsSync, "lstatSync");
+			const readdirSyncSpy = spyOn(fsSync, "readdirSync");
 			const openAsyncSpy = spyOn(fs, "open");
 			const lstatAsyncSpy = spyOn(fs, "lstat");
 			const hashUpdateSpy = spyOn(crypto.Hash.prototype, "update");
@@ -73,6 +74,7 @@ describe("Wave 2 Slice 1: memory leaks and registry/cache/sqlite hot paths", () 
 				expect(syncAccepted.error).toBeUndefined();
 				expect(syncAccepted.profiles.size).toBe(0);
 				expect(syncAccepted.presets).toEqual([]);
+				expect(readdirSyncSpy).not.toHaveBeenCalled();
 
 				const openedSyncPaths = openSyncSpy.mock.calls.map(([p]) => String(p));
 				expect(openedSyncPaths).not.toContain(statePath);
@@ -110,6 +112,7 @@ describe("Wave 2 Slice 1: memory leaks and registry/cache/sqlite hot paths", () 
 				await disposeBackground?.();
 				openSyncSpy.mockRestore();
 				lstatSyncSpy.mockRestore();
+				readdirSyncSpy.mockRestore();
 				openAsyncSpy.mockRestore();
 				lstatAsyncSpy.mockRestore();
 				hashUpdateSpy.mockRestore();
