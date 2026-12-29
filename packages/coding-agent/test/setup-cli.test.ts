@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -208,6 +209,64 @@ describe("setup CLI parsing", () => {
 			providers: Record<string, { models: Array<{ id: string }> }>;
 		};
 		expect(parsed.providers["marked-provider"]?.models.map(model => model.id)).toEqual(["replacement-model"]);
+	});
+
+	it.each([
+		true,
+		false,
+	])("preserves pending setup evidence across --force rollback (rename succeeds: %s)", async succeeds => {
+		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-setup-cli-"));
+		const root = tempRoot;
+		const modelsPath = path.join(root, "models.yml");
+		const markers = () => fsSync.readdirSync(root).filter(name => name.startsWith(".gjc-provider-reload-"));
+		vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+		vi.spyOn(process, "exit").mockImplementation((() => {
+			throw new Error("exit");
+		}) as never);
+		const setup = (model: string, force: boolean) =>
+			runSetupCommand({
+				component: "provider",
+				flags: {
+					json: true,
+					force,
+					compat: "openai",
+					provider: "rollback-provider",
+					baseUrl: "https://example.invalid/v1",
+					apiKeyEnv: "ROLLBACK_PROVIDER_KEY",
+					model: [model],
+					modelsPath,
+				},
+			});
+		await setup("first-model", false);
+		expect(providerReloadPending(modelsPath)).toBe(true);
+		const prior = markers();
+		const config = ModelsConfigFile.relocate(modelsPath);
+		vi.spyOn(ModelsConfigFile, "relocate").mockReturnValue(config);
+		let stagedPending = false;
+		let replacement: string[] = [];
+		vi.spyOn(config, "tryLoad").mockImplementation(() => {
+			replacement = markers().filter(name => !prior.includes(name));
+			const rename = fsSync.renameSync;
+			vi.spyOn(fsSync, "renameSync").mockImplementationOnce((from, to) => {
+				stagedPending = providerReloadPending(String(from));
+				if (!succeeds) throw new Error("rollback failed");
+				rename(from, to);
+			});
+			return {
+				status: "error",
+				error: new ConfigError("models", undefined, { stage: "Validate", err: new Error("loader-refused") }),
+			};
+		});
+		await expect(setup("second-model", true)).rejects.toThrow("exit");
+		expect(stagedPending).toBe(true);
+		expect(replacement).toHaveLength(1);
+		expect(await Bun.file(modelsPath).text()).toContain(succeeds ? "first-model" : "second-model");
+		expect(providerReloadPending(modelsPath)).toBe(true);
+		expect(markers()).toHaveLength(2);
+		expect(markers().includes(replacement[0]!)).toBe(!succeeds);
+		const recover = await prepareProviderReloadRecovery(modelsPath);
+		expect(recover?.(true)?.()).toBe(true);
+		expect(markers()).toEqual(prior);
 	});
 
 	it.each([

@@ -662,7 +662,11 @@ protocol left no durable publication evidence. After an interrupted upgrade, an
 unmarked file cannot distinguish a completed legacy setup from an interrupted one.
 Even without a marker, automatic recovery outside an exhausted saved chain must
 verify a current listing for every configured provider it skips and confirm the
-recovered model in the destination listing. An unavailable listing does not mean
+recovered model in the destination listing. Before accepting an automatic cross-provider
+fallback, startup checks `models.yml` under the setup lock and compares its generation
+again after releasing the lock and before publishing the session. A concurrent
+replacement can require retrying the restore, even if the writer already finished
+its own reload. An unavailable listing does not mean
 that a model was withdrawn. If the provider of a concrete saved model is no
 longer registered and the selector cannot identify a current provider, an ordinary
 resume opens the conversation without a model. `modelFallbackMessage` identifies
@@ -674,7 +678,9 @@ An explicit credential preference is not an automatic provider switch. Standalon
 including `--force`, records the marker before replacing the file. For custom setup
 writers, import `reloadAtCommit` from `@gajae-code/coding-agent/setup/provider-onboarding`.
 `reloadAtCommit(...).hold(stagedFile)` records the generation; `hold()`
-alone orders the in-process reload but provides no restart marker.
+alone orders the in-process reload but provides no restart marker. If a failed
+replacement rolls back to a configuration with a pending reload, setup marks
+the newly staged rollback file before making it visible.
 While a restart marker remains unresolved, a saved dynamic model also needs listing
 evidence for the resumed credential. A fresh authoritative cache with the same
 request shape, endpoint and account can supply that evidence offline. A row discovered under another credential

@@ -70,7 +70,8 @@ import { loadCapability, reset as resetCapabilities } from "../capability";
 import { type Rule, ruleCapability, setActiveRules } from "../capability/rule";
 import type { SourceMeta } from "../capability/types";
 import { AUTOROUTING_INACTIVE_WARNING } from "../config/autorouting-contract";
-import { providerReloadPending } from "../config/internal/provider-commit";
+import { withFileLock } from "../config/file-lock";
+import { providerConfigGeneration, providerReloadPending } from "../config/internal/provider-commit";
 import { isAuthenticatedOrKeyless } from "../config/model-auth";
 import {
 	isSessionCredentialPinBlocking,
@@ -2879,6 +2880,7 @@ async function createRegisteredSession(
 		// A process can die after the atomic rename but before the registry publishes the reload.
 		// Only the exact on-disk generation carries that interruption into a fresh registry.
 		const restoreConfig = restoresSavedChain && !pendingAtBaseline ? modelRegistry.getModelsConfigPath() : undefined;
+		const restoreFileGeneration = providerConfigGeneration(restoreConfig);
 		const markerWasPending = providerReloadPending(restoreConfig);
 		let recoveryCurrent: (() => boolean) | undefined;
 		// CLI background discovery starts only after creation succeeds. Recover before taking
@@ -7353,6 +7355,7 @@ async function createRegisteredSession(
 		// Older writers could replace models.yml without leaving a marker. An explicit
 		// credential preference is a user-directed switch, not an automatic fallback.
 		let unrelatedFallbackEvidenceMissing = false;
+		let crossProviderFallback = false;
 		if (
 			restoresSavedChain &&
 			savedDefaultWasUnresolved &&
@@ -7377,6 +7380,7 @@ async function createRegisteredSession(
 				const provider = index === 0 ? headProvider : knownProvider(parseModelString(selector)?.provider);
 				if (provider && provider.toLowerCase() !== model.provider.toLowerCase()) skippedProviders.add(provider);
 			}
+			crossProviderFallback = !headProvider || skippedProviders.size > 0;
 			for (const provider of skippedProviders) {
 				if (!(await modelRegistry.hasCurrentProviderListingEvidence(provider, credentialSessionId))) {
 					unrelatedFallbackEvidenceMissing = true;
@@ -7711,6 +7715,39 @@ async function createRegisteredSession(
 				throw new Error("Model listings changed during saved model startup. Retry the session restore.");
 			}
 			break;
+		}
+		// Another process can replace models.yml without advancing this registry's
+		// queue. It may even finish publication before our final listing wait.
+		const assertFallbackConfigCurrent = (): void => {
+			if (!restoreConfig || !crossProviderFallback || !model || modelFromSavedChain) return;
+			if (
+				markerUnresolved() ||
+				(!markerWasPending && providerReloadPending(restoreConfig)) ||
+				providerConfigGeneration(restoreConfig) !== restoreFileGeneration ||
+				savedModelCommitChanged() ||
+				savedModelCommitPending() ||
+				savedListingsCurrent?.() === false ||
+				fallbackListingsCurrent?.(model.provider) === false
+			) {
+				throw new Error("Saved model provider configuration changed during startup. Retry the session restore.");
+			}
+		};
+		if (restoreConfig && crossProviderFallback && model && !modelFromSavedChain && !deferredUnrelatedFallback) {
+			// Do not wait on a setup writer that may itself need the registry.
+			// Recheck after the async lock release as well as under the writer lock.
+			await withFileLock(
+				path.resolve(restoreConfig),
+				async () => {
+					if (!modelRegistry.isModelsConfigUnchanged(modelRegistry.getLoadedModelsConfigMtime())) {
+						throw new Error(
+							"Saved model provider configuration changed during startup. Retry the session restore.",
+						);
+					}
+					assertFallbackConfigCurrent();
+				},
+				{ retries: 1 },
+			);
+			assertFallbackConfigCurrent();
 		}
 		if (deferredUnrelatedFallback && model && !modelFromSavedChain) {
 			const rejectedSelector = defaultModelEntries[0];
@@ -9314,6 +9351,8 @@ async function createRegisteredSession(
 			eventBus,
 			gjcRuntimeSnapshot: gjcRuntimeStore,
 		};
+		// Session initialization can itself yield after the model admission check.
+		assertFallbackConfigCurrent();
 		bindSessionClientControlResources(creationResult);
 		return creationResult;
 	} catch (error) {

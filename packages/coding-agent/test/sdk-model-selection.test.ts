@@ -14,7 +14,7 @@ import {
 } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
-import { withFileLock } from "@gajae-code/coding-agent/config/file-lock";
+import { isFileLockAcquireTimeout, withFileLock } from "@gajae-code/coding-agent/config/file-lock";
 import * as modelPresetRegistryModule from "@gajae-code/coding-agent/config/model-preset-registry";
 import { materializeActiveModelProfileAssignments } from "@gajae-code/coding-agent/config/model-profile-activation";
 import type { ModelProfileDefinition } from "@gajae-code/coding-agent/config/model-profiles";
@@ -25,7 +25,12 @@ import { type CreateAgentSessionResult, createAgentSession } from "@gajae-code/c
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import { reloadAtCommit } from "@gajae-code/coding-agent/setup/provider-onboarding";
+import {
+	addApiCompatibleProvider,
+	commitProviderSetupRename,
+	type ProviderSetupRenameCleanup,
+	reloadAtCommit,
+} from "@gajae-code/coding-agent/setup/provider-onboarding";
 import { getAgentDbPath, getAgentDir, hookFetch, logger, Snowflake, setAgentDir } from "@gajae-code/utils";
 import { markProviderReloadPending, providerReloadPending } from "../src/config/internal/provider-commit";
 
@@ -593,7 +598,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 	}
 
-	test("an unresolved restart marker rejects a saved dynamic model without current credential evidence", async () => {
+	test.each([
+		false,
+		true,
+	])("an unresolved restart marker rejects a saved dynamic model without current credential evidence (rollback=%s)", async rollback => {
 		const fixture = await seedOwnedDiscoveryFixture("wrong");
 		const registry = fixture.preloadedRegistry;
 		if (!registry) throw new Error("Expected preloaded foreign-credential registry");
@@ -608,6 +616,32 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 		let outcome: CreateAgentSessionResult | Error | undefined;
 		try {
+			if (rollback) {
+				using _fail = vi
+					.spyOn(registry.authStorage, "set")
+					.mockRejectedValueOnce(new Error("fixture credential failure"));
+				let replacement: ProviderSetupRenameCleanup | undefined;
+				try {
+					await expect(
+						addApiCompatibleProvider({
+							providerId: provider,
+							compatibility: "openai",
+							baseUrl: ownedOrigin,
+							apiKey: "fixture-rollback",
+							models: ["replacement"],
+							modelsPath,
+							force: true,
+							authStorage: registry.authStorage,
+							commit: (rename, stagedFile) => {
+								replacement = commitProviderSetupRename(rename, stagedFile!);
+							},
+							onConfigRolledBack: () => replacement?.rollback(),
+						}),
+					).rejects.toThrow("previous provider settings were restored");
+				} finally {
+					replacement?.settled();
+				}
+			}
 			expect(providerReloadPending(modelsPath)).toBe(true);
 			expect(registry.find(provider, modelId)).toBeDefined();
 			outcome = await createAgentSession({
@@ -5251,6 +5285,83 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			await modelRegistry.refresh("online");
 			expect(providerReloadPending(file)).toBe(false);
 		});
+
+		for (const shared of [false, true])
+			test.each([
+				"stable",
+				"writer active",
+				"pending",
+				"published",
+			])(`unrelated profile fallback after the marker snapshot (shared=${shared}, external swap=%s)`, async mode => {
+				const swap = mode === "pending" || mode === "published";
+				const primary = "fixture-review";
+				const fallback = "fixture-fallback-review";
+				const kept = "kept.commit.example.test";
+				await seedProviders({ [primary]: OLD, [fallback]: kept });
+				using _hosts = recordHosts(host =>
+					host === OLD ? ["other-model"] : host === NEW ? ["saved-model"] : [commitModel],
+				);
+				for (const provider of [primary, fallback])
+					await modelRegistry.refreshProvider(provider, "online", commitScope);
+				expect(await modelRegistry.hasCurrentProviderListingEvidence(primary, commitScope)).toBe(true);
+				expect(modelRegistry.find(primary, "saved-model", commitScope)).toBeUndefined();
+				const candidate = modelRegistry.find(fallback, commitModel, commitScope)!;
+				expect(await modelRegistry.hasCurrentModelListingEvidence(candidate, commitScope)).toBe(true);
+
+				const profileName = "fixture-unrelated-profile";
+				const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
+				using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
+					const next = new Map(profiles());
+					next.set(profileName, {
+						name: profileName,
+						source: "user",
+						requiredProviders: [],
+						modelMapping: { default: `${fallback}/${commitModel}` },
+					});
+					return next;
+				});
+				const file = path.join(tempDir, "models.yml");
+				expect(providerReloadPending(file)).toBe(false);
+				const generation = modelRegistry.savedModelCommitGeneration;
+				const sessionOptions = shared ? sharedRegistrySessionOptions : commitSessionOptions;
+				let prompted = false;
+				const options: Parameters<typeof createAgentSession>[0] = {
+					...sessionOptions(
+						commitSession(`${primary}/saved-model`),
+						Settings.isolated({ "modelProfile.default": profileName }),
+					),
+					systemPrompt: prompt => {
+						if (swap && !prompted) {
+							// A separate setup process publishes without entering this registry's commit queue.
+							const staged = path.join(tempDir, "staged.yml");
+							fs.writeFileSync(staged, fs.readFileSync(file, "utf8").replace(OLD, NEW));
+							const marker = markProviderReloadPending(staged);
+							fs.renameSync(staged, file);
+							if (mode === "published") marker.publish();
+							marker.settled();
+						}
+						prompted = true;
+						return prompt;
+					},
+				};
+				if (mode === "writer active") {
+					const error = await withFileLock(file, () => startupError(options));
+					expect(isFileLockAcquireTimeout(error)).toBe(true);
+				} else if (swap) {
+					const error = await startupError(options);
+					expect(error.message).toMatch(/provider configuration changed/);
+				} else {
+					const { session } = await createAgentSession(options);
+					try {
+						expect(session.model).toMatchObject({ provider: fallback, id: commitModel });
+					} finally {
+						await session.dispose();
+					}
+				}
+				expect(prompted).toBe(true);
+				expect(providerReloadPending(file)).toBe(mode === "pending");
+				expect(modelRegistry.savedModelCommitGeneration).toBe(generation);
+			});
 
 		test.each([
 			"fixture-review/missing-model",

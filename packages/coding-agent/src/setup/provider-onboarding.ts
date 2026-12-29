@@ -23,7 +23,7 @@ import { YAML } from "bun";
 import { absoluteConfigPath, type LoadResult } from "../config/config-file";
 import { withFileLock } from "../config/file-lock";
 import { admitsDiscoveredEndpointTypes, fetchOpenAIModelsDiscovery } from "../config/internal/openai-models-discovery";
-import { markProviderReloadPending } from "../config/internal/provider-commit";
+import { markProviderReloadPending, providerReloadPending } from "../config/internal/provider-commit";
 import {
 	isValidProviderDisplayName,
 	type ModelOverride,
@@ -1307,6 +1307,9 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		const latest = await readModelsConfig(modelsPath);
 		assertProviderEntryUnchanged(current, latest, validated.providerId);
 		const configExistedBeforeCommit = await Bun.file(modelsPath).exists();
+		// A rollback reserializes this document into a different inode. Capture its
+		// unresolved evidence under the config lock, before replacing the file.
+		const priorReloadPending = configExistedBeforeCommit && providerReloadPending(modelsPath);
 		let configCommitted = false;
 		try {
 			let originTransition: CredentialOriginTransition | undefined;
@@ -1396,9 +1399,12 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		} catch (error) {
 			if (configCommitted) {
 				try {
-					if (configExistedBeforeCommit)
-						await writeModelsConfig(modelsPath, latest, undefined, { bypassSemanticValidation: true });
-					else await fs.rm(modelsPath, { force: true });
+					if (configExistedBeforeCommit) {
+						await writeModelsConfig(modelsPath, latest, undefined, {
+							bypassSemanticValidation: true,
+							commit: priorReloadPending ? restorePendingConfig : undefined,
+						});
+					} else await fs.rm(modelsPath, { force: true });
 				} catch {
 					// Store/config errors can contain credentials; never log or
 					// interpolate them. Log independently of the wizard, which may
@@ -1735,6 +1741,13 @@ export interface DiscoveryCatalogRefresher {
 }
 
 export type CommitReload = { hold(stagedFile?: string): void; release(): void; reload(): Promise<void> };
+
+// Fence the restored generation before it becomes visible. No catalog was
+// published for it, so release only the local guard, not the durable marker.
+const restorePendingConfig: ModelsConfigCommit = (rename, stagedFile) => {
+	if (!stagedFile) throw new Error("Provider rollback requires a staged config before rename.");
+	commitProviderSetupRename(rename, stagedFile).settled();
+};
 
 export interface ProviderSetupRenameCleanup {
 	settled(): void;

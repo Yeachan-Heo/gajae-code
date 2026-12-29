@@ -47,6 +47,13 @@ export function providerReloadPending(file: string | undefined): boolean {
 	}
 }
 
+/** Identify the file even after an external writer has already retired its marker. */
+export function providerConfigGeneration(file: string | undefined): string | undefined {
+	if (!file) return undefined;
+	const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+	return stat && `${pendingPath(file, stat)}:${stat.ctimeNs}`;
+}
+
 /** Bind the queued offline publication to the config and marker seen before discovery. */
 export function pendingProviderGeneration(file: string): string | undefined {
 	const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
