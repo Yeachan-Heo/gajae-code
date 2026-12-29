@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { exactUnlink, type NativeExactFileIdentity } from "@gajae-code/natives";
+import { INHERITED_CONTEXT_INSTALL_V1, INHERITED_CONTEXT_INSTALL_V2 } from "../inherited-context";
 import { TURN_PROMPT_CORRELATION_CAPABILITY } from "../prompt-status";
 import {
 	AWAITING_INPUT_CAPABILITY,
@@ -242,7 +243,8 @@ export async function createSdkWebSocketTransport(
 											SESSION_HOST_OBSERVER_CAPABILITY,
 											CLIENT_PING_PONG_CAPABILITY,
 											"parent_capability_verify_v1",
-											"inherited_context_install_v1",
+											INHERITED_CONTEXT_INSTALL_V1,
+											INHERITED_CONTEXT_INSTALL_V2,
 											TURN_PROMPT_CORRELATION_CAPABILITY,
 											...(supportsIdleRelease ? ["session.release_idle.v1"] : []),
 										],

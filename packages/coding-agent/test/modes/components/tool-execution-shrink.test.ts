@@ -238,6 +238,8 @@ describe("tool completion compacts the pinned TUI", () => {
 				const streamingScrollback = plain(terminal.getScrollBuffer()).slice(0, -24);
 				expect(streamingScrollback.some(line => line.includes("stream-"))).toBe(false);
 				expect(streamingScrollback.filter(line => line.startsWith("shell-history-"))).toEqual(shellRows);
+				const streamingBuffer = plain(terminal.getScrollBuffer());
+				expect(streamingBuffer.filter(line => line.startsWith("history-"))).toEqual(history);
 
 				tool.updateResult({ content: [{ type: "text", text: "finished" }] }, false);
 				tui.requestRender();
