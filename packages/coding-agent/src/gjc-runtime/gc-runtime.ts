@@ -2081,21 +2081,22 @@ async function runGcDiskArtifacts(input: {
 							? "most_recent_resumable_session"
 							: undefined;
 
-				// Only survivors that would otherwise lose artifacts get a header
-				// check. A future/unsupported format or a failed bounded no-follow
-				// check protects the whole directory, just as it protects the transcript.
-				let formatProtection: { reason: string; withheld: boolean } | undefined;
-				if (retained === undefined && entries.length > 0) {
-					const inspection = inspectSessionTranscriptFormatBounded(transcript.path);
-					if (inspection.kind !== "supported")
-						formatProtection = { reason: inspection.reason, withheld: inspection.kind === "failed" };
-				}
-
 				// Do not select a winner from a partial view or build an unbounded ID map.
 				if (entries.length > GC_DISK_MAX_WALK_ENTRIES - surface.records.length) {
 					errors.push({ surface: "artifacts", scope: directory, message: "artifact_walk_capped" });
 					continue;
 				}
+				// Only survivors that would otherwise lose artifacts get a header
+				// check. A future/unsupported format or a failed bounded no-follow
+				// check protects the whole directory, just as it protects the transcript.
+				let formatProtection: { reason: string; withheld: boolean } | undefined;
+				let transcriptCurrent: (() => boolean) | undefined;
+				if (retained === undefined && entries.length > 0) {
+					const inspection = inspectSessionTranscriptFormatBounded(transcript.path);
+					if (inspection.kind === "supported") transcriptCurrent = inspection.isCurrent;
+					else formatProtection = { reason: inspection.reason, withheld: inspection.kind === "failed" };
+				}
+
 				const keep =
 					retained === undefined && formatProtection === undefined ? artifactRetentionReasons(entries) : undefined;
 				for (const entry of entries) {
@@ -2176,11 +2177,24 @@ async function runGcDiskArtifacts(input: {
 						record.reason = reason;
 						continue;
 					}
+					if (!transcriptCurrent || (!prune && !transcriptCurrent())) {
+						formatProtection = { reason: "transcript_changed", withheld: true };
+						record.reason = formatProtection.reason;
+						record.withheld = true;
+						withheld++;
+						withheldBytes += record.bytes;
+						continue;
+					}
 					record.action = "would_reclaim";
 					record.reason = "unreferenced_by_any_live_session";
 
 					if (!prune) continue;
-					const removal = await removeGcDiskEntry(target, stat);
+					const removal = await removeGcDiskEntry(target, stat, transcriptCurrent);
+					if (!removal.removed && removal.reason === "transcript_changed") {
+						formatProtection = { reason: removal.reason, withheld: true };
+						withheld++;
+						withheldBytes += record.bytes;
+					}
 					if (removal.removed) record.action = "reclaimed";
 					else if (removal.failed) {
 						record.action = "reclaim_failed";
@@ -2329,6 +2343,7 @@ async function runGcDiskNatives(input: {
 async function removeGcDiskEntry(
 	target: string,
 	expected: Stats,
+	transcriptCurrent?: () => boolean,
 ): Promise<{ removed: true } | { removed: false; reason: string; failed?: true; withheld?: true }> {
 	let current: Stats;
 	try {
@@ -2343,6 +2358,10 @@ async function removeGcDiskEntry(
 	}
 	if (current.mtimeMs !== expected.mtimeMs) return { removed: false, reason: "entry_changed" };
 
+	// Check the session generation after the last awaited lookup, not only
+	// when entering the directory. This is not a lock across processes.
+	if (transcriptCurrent && !transcriptCurrent())
+		return { removed: false, reason: "transcript_changed", withheld: true };
 	if (!current.isDirectory()) {
 		try {
 			await fsp.rm(target, { force: false });

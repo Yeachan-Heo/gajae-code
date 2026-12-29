@@ -1,4 +1,5 @@
 import * as crypto from "node:crypto";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import * as util from "node:util";
 
@@ -8,7 +9,12 @@ import {
 	isSupportedSessionHeader,
 	isSupportedSessionVersion,
 } from "../sdk/session-readonly/format";
-import { captureManagedFilePrefixNoFollow, type ManagedFileSnapshot } from "../sdk/session-readonly/inspection";
+import {
+	captureManagedFilePrefixNoFollow,
+	identity,
+	type ManagedFileSnapshot,
+	sameIdentity,
+} from "../sdk/session-readonly/inspection";
 import type { ManagedScope } from "../sdk/session-readonly/scope";
 import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
 import type {
@@ -56,7 +62,7 @@ export interface SessionRetirementContinuation {
 const SESSION_FORMAT_HEADER_MAX_BYTES = 64 * 1024;
 
 type SessionTranscriptFormatInspection =
-	| { kind: "supported" }
+	| { kind: "supported"; isCurrent: () => boolean }
 	| { kind: "unsupported"; reason: string }
 	| { kind: "failed"; reason: "transcript_header_check_failed" };
 
@@ -94,7 +100,19 @@ export function inspectSessionTranscriptFormatBounded(transcriptPath: string): S
 	if (header?.type !== "session" || typeof header.id !== "string" || typeof header.cwd !== "string")
 		return { kind: "failed", reason: "transcript_header_check_failed" };
 	const reason = unsupportedSessionFormatReason(header);
-	return reason ? { kind: "unsupported", reason } : { kind: "supported" };
+	if (reason) return { kind: "unsupported", reason };
+	const expected = snapshot.identity;
+	return {
+		kind: "supported",
+		isCurrent() {
+			try {
+				const current = fs.lstatSync(transcriptPath, { bigint: true });
+				return current.isFile() && !current.isSymbolicLink() && sameIdentity(expected, identity(current));
+			} catch {
+				return false;
+			}
+		},
+	};
 }
 
 /**
@@ -257,7 +275,9 @@ async function planSessionRetirement(
 		return { kind: "kept", reason: "transcript_header_unusable" };
 	}
 	const formatReason = unsupportedSessionFormatReason(header);
-	if (formatReason) return { kind: "kept", reason: formatReason };
+	// An older collector may already have completed a destructive phase.
+	// Report that exact journal without advancing it or validating new effects.
+	if (formatReason && !continuation) return { kind: "kept", reason: formatReason };
 
 	// The verified delete authority only unlinks a single-link transcript, so a
 	// hard-linked one can never be retired. Refusing here keeps the dry run from
@@ -283,6 +303,7 @@ async function planSessionRetirement(
 		partialReceipt
 			? { kind: "cleanup_pending", reason, gcContinuationReceipt: partialReceipt }
 			: { kind: "kept", reason };
+	if (formatReason && !ownerLocator) return { kind: "kept", reason: formatReason };
 	if (ownerLocator) {
 		if (!continuation) return { kind: "kept", reason: "task_artifact_owner_context_missing" };
 		try {
@@ -313,6 +334,9 @@ async function planSessionRetirement(
 				if (!sameManagedGcTarget(gcContinuationReceipt, managedTarget))
 					return { kind: "kept", reason: "task_artifact_owner_continuation_transcript_replaced" };
 				if (gcContinuationReceipt.artifactsRemoved) partialReceipt = gcContinuationReceipt;
+			}
+			if (formatReason) return continuationRefusal(formatReason);
+			if (gcContinuationReceipt) {
 				ownerEvidence = gcContinuationReceipt.taskArtifactOwnerDeletionEvidence;
 				if (!ownerEvidence) return continuationRefusal("task_artifact_owner_continuation_evidence_missing");
 				if (gcContinuationReceipt.state === "prepared" || gcContinuationReceipt.state === "artifacts_removed") {

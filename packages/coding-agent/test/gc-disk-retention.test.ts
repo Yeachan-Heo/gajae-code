@@ -1075,6 +1075,79 @@ describe("gjc gc --disk (session format fence)", () => {
 			await fsp.rm(fixture.root, { recursive: true, force: true });
 		}
 	});
+
+	test("withholds all old payloads when the transcript becomes an unsupported format just before removal", async () => {
+		const fixture = await makeTestRoot();
+		try {
+			const transcript = await writeSession(fixture, "repo-a", "recent-v5", {
+				ageDays: 7,
+				header: { version: 5 },
+			});
+			const directory = await writeArtifacts(fixture, "repo-a", "recent-v5", artifactPayload, 7);
+			await writeSession(fixture, "repo-a", "newest", { ageDays: 0 });
+
+			const original = await fsp.lstat(transcript);
+			const originalLines = (await Bun.file(transcript).text()).split("\n");
+			const originalHeader = JSON.parse(originalLines[0]!) as Record<string, unknown>;
+			const v7Text = [JSON.stringify({ ...originalHeader, version: 7 }), ...originalLines.slice(1)].join("\n");
+			const oldPayloads = ["3.bash.log", "8.edit.log"] as const;
+			const payloadPaths = new Set(oldPayloads.map(name => path.resolve(directory, name)));
+			const lstatCounts = new Map<string, number>();
+			let replaced = false;
+
+			const realLstat = fsp.lstat as unknown as (target: PathLike, options?: { bigint?: false }) => Promise<Stats>;
+			const spy = spyOn(fsp, "lstat");
+			spy.mockImplementation((async (target: PathLike, options?: { bigint?: false }) => {
+				const resolved = path.resolve(String(target));
+				if (payloadPaths.has(resolved)) {
+					const count = (lstatCounts.get(resolved) ?? 0) + 1;
+					lstatCounts.set(resolved, count);
+					// 1: discovery tree walk, 2: artifact classification, 3: the final
+					// fence inside removeGcDiskEntry immediately before the unlink.
+					if (!replaced && count === 3) {
+						replaced = true;
+						const replacement = `${transcript}.replacement`;
+						await Bun.write(replacement, v7Text);
+						await fsp.utimes(replacement, original.atime, original.mtime);
+						await fsp.rename(replacement, transcript);
+					}
+				}
+				return await realLstat(target, options);
+			}) as unknown as typeof fsp.lstat);
+			try {
+				const disk = requireDisk(await runDisk(fixture, ["--disk", "--prune", "--json"]));
+
+				expect(replaced).toBe(true);
+				expect(reasonById(disk, "sessions").get("recent-v5")).toStartWith("keep:");
+				expect(disk.surfaces.artifacts.reclaimed).toBe(0);
+				expect(disk.surfaces.artifacts.failed).toBe(0);
+				expect(disk.errors).toEqual([]);
+				for (const name of oldPayloads) {
+					expect(disk.surfaces.artifacts.records.find(record => record.id === `recent-v5/${name}`)).toMatchObject({
+						action: "keep",
+						reason: "transcript_changed",
+						withheld: true,
+					});
+				}
+				expect(
+					disk.surfaces.artifacts.records.find(record => record.id === "recent-v5/.artifact-id-9"),
+				).toMatchObject({ action: "keep" });
+				const headerAfter = JSON.parse((await Bun.file(transcript).text()).split("\n")[0]!) as Record<
+					string,
+					unknown
+				>;
+				expect(headerAfter.version).toBe(7);
+				expect((await fsp.readdir(directory)).sort()).toEqual(Object.keys(artifactPayload).sort());
+				for (const [name, content] of Object.entries(artifactPayload)) {
+					expect(await Bun.file(path.join(directory, name)).text()).toBe(content);
+				}
+			} finally {
+				spy.mockRestore();
+			}
+		} finally {
+			await fsp.rm(fixture.root, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("gjc gc --disk --prune (half-completed retirement)", () => {

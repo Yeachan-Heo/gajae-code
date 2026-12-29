@@ -64,9 +64,15 @@ function managedScope(agentDir: string, sessionsRoot: string, cwd: string): Mana
 	return prepared.scope;
 }
 
-function writeSession(scope: ManagedScope, id: string, cwd: string, locator?: TaskArtifactOwnerLocator): string {
+function writeSession(
+	scope: ManagedScope,
+	id: string,
+	cwd: string,
+	locator?: TaskArtifactOwnerLocator,
+	version = 3,
+): string {
 	const transcriptPath = path.join(scope.directoryPath, `${id}.jsonl`);
-	const header = { type: "session", id, cwd, version: 3, ...(locator ? { taskArtifactOwner: locator } : {}) };
+	const header = { type: "session", id, cwd, version, ...(locator ? { taskArtifactOwner: locator } : {}) };
 	fs.writeFileSync(transcriptPath, `${JSON.stringify(header)}\n`, { mode: 0o600 });
 	return transcriptPath;
 }
@@ -85,7 +91,7 @@ function makeHistoricalExternalScope() {
 	return { root, agentDir, configuredRoot, sessionsRoot };
 }
 
-function makeFixture(): Fixture {
+function makeFixture(version = 3): Fixture {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "gc-task-owner-retirement-"));
 	roots.push(root);
 	const agentDir = path.join(root, "profile");
@@ -123,7 +129,7 @@ function makeFixture(): Fixture {
 		rootStore.close();
 	}
 	if (!locator) throw new Error("fixture_owner_locator_missing");
-	const transcriptPath = writeSession(scope, sessionId, cwd, locator);
+	const transcriptPath = writeSession(scope, sessionId, cwd, locator, version);
 	return {
 		root,
 		agentDir,
@@ -678,6 +684,68 @@ describe("owner-aware disk session retirement", () => {
 			}
 		});
 	}
+
+	it.each([
+		false,
+		true,
+	])("reports cleanup pending without advancing an existing v7 artifacts_removed journal (prune=%s)", async prune => {
+		const fixture = makeFixture(7);
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const removed = await publishArtifactsRemoved(fixture);
+		expect(removed.receipt.state).toBe("artifacts_removed");
+		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const owner = snapshotTree(fixture.ownerPath);
+		const journal = journalRecords(fixture.scope.directoryPath);
+		const before = snapshotTree(fixture.root);
+
+		const report = await runGc(fixture, prune);
+
+		expect(report.surfaces.sessions.records.find(record => record.path === fixture.transcriptPath)).toMatchObject({
+			action: "reclaim_failed",
+			phase: "artifacts",
+			reason: "retention_incomplete: transcript_unsupported_session_version",
+			error: "transcript_unsupported_session_version",
+		});
+		expect(report.totals.failed).toBeGreaterThan(0);
+		expect(snapshotTree(fixture.root)).toEqual(before);
+		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
+		expect(await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath)).toEqual(
+			removed.receipt,
+		);
+	});
+
+	it.each([
+		false,
+		true,
+	])("keeps a prepared-only v7 journal without mutating or advancing it (prune=%s)", async prune => {
+		const fixture = makeFixture(7);
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const prepared = await publishPrepared(fixture);
+		expect(prepared.receipt.state).toBe("prepared");
+		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const owner = snapshotTree(fixture.ownerPath);
+		const journal = journalRecords(fixture.scope.directoryPath);
+		const before = snapshotTree(fixture.root);
+
+		const report = await runGc(fixture, prune);
+
+		expect(report.surfaces.sessions.records.find(record => record.path === fixture.transcriptPath)).toMatchObject({
+			action: "keep",
+			reason: "retention_declined: transcript_unsupported_session_version",
+		});
+		expect(report.totals.failed).toBe(0);
+		expect(snapshotTree(fixture.root)).toEqual(before);
+		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
+		expect(await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath)).toEqual(
+			prepared.receipt,
+		);
+	});
 
 	it("keeps dry-run read-only while projecting the owner-aware retirement decision", async () => {
 		const fixture = makeFixture();
