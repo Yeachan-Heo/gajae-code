@@ -358,28 +358,47 @@ function isSubcommand(first: string | undefined): boolean {
  * tarball installs exercise it on every CI run.
  */
 async function runSmokeTest(): Promise<void> {
+	const runSyncWorkerSmoke = async (): Promise<void> => {
+		const { smokeTestSyncWorker } = await import("@gajae-code/stats");
+		await smokeTestSyncWorker();
+	};
+	const runNativeSmoke = async (): Promise<void> => {
+		const { runNativeSmokeTest } = await import("./cli/native-smoke");
+		await runNativeSmokeTest();
+	};
+	const runTabWorkerSmoke = async (): Promise<void> => {
+		const { smokeTestTabWorker } = await import("./tools/browser/tab-worker-smoke");
+		await smokeTestTabWorker();
+	};
+	const runIsolatedShellSmoke = async (): Promise<void> => {
+		const { smokeTestIsolatedShell } = await import("./exec/isolated-shell");
+		await smokeTestIsolatedShell();
+	};
+	const runBashPreflightSmoke = async (): Promise<void> => {
+		// Exercises the worker protocol only; neither command is executed.
+		const preflightOptions = { cwd: process.cwd(), env: {}, brushBash: true };
+		const [blockedPreflight, allowedPreflight] = await runBashPreflightBatch([
+			{ command: "rm -rf /", options: preflightOptions, overlay: {} },
+			{ command: "printf bash-preflight-smoke", options: preflightOptions, overlay: {} },
+		]);
+		if (blockedPreflight?.block !== true || !blockedPreflight.reason) {
+			throw new Error("smoke-test: bash preflight did not block recursive root deletion");
+		}
+		if (allowedPreflight?.block !== false || allowedPreflight.requiresFreshShell !== false) {
+			throw new Error("smoke-test: bash preflight rejected a safe command");
+		}
+	};
+	const runPublicationLivenessSmoke = async (): Promise<void> => {
+		const { smokeTestPublicationLivenessWatchdog } = await import("./sdk/broker/publication-liveness-watchdog-smoke");
+		await smokeTestPublicationLivenessWatchdog();
+	};
 	await Promise.all([
-		import("@gajae-code/stats").then(({ smokeTestSyncWorker }) => smokeTestSyncWorker()),
-		import("./cli/native-smoke").then(({ runNativeSmokeTest }) => runNativeSmokeTest()),
-		import("./tools/browser/tab-worker-smoke").then(({ smokeTestTabWorker }) => smokeTestTabWorker()),
-		import("./exec/isolated-shell").then(({ smokeTestIsolatedShell }) => smokeTestIsolatedShell()),
-		(async () => {
-			// Exercises the worker protocol only; neither command is executed.
-			const preflightOptions = { cwd: process.cwd(), env: {}, brushBash: true };
-			const [blockedPreflight, allowedPreflight] = await runBashPreflightBatch([
-				{ command: "rm -rf /", options: preflightOptions, overlay: {} },
-				{ command: "printf bash-preflight-smoke", options: preflightOptions, overlay: {} },
-			]);
-			if (blockedPreflight?.block !== true || !blockedPreflight.reason) {
-				throw new Error("smoke-test: bash preflight did not block recursive root deletion");
-			}
-			if (allowedPreflight?.block !== false || allowedPreflight.requiresFreshShell !== false) {
-				throw new Error("smoke-test: bash preflight rejected a safe command");
-			}
-		})(),
-		import("./sdk/broker/publication-liveness-watchdog-smoke").then(({ smokeTestPublicationLivenessWatchdog }) =>
-			smokeTestPublicationLivenessWatchdog(),
-		),
+		runSyncWorkerSmoke(),
+		runNativeSmoke(),
+		runTabWorkerSmoke(),
+		runIsolatedShellSmoke(),
+		runBashPreflightSmoke(),
+		runPublicationLivenessSmoke(),
 	]);
 	process.stdout.write("smoke-test: ok\n");
 }

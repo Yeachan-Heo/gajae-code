@@ -4631,6 +4631,12 @@ class ManagedAttemptTransaction {
 		//      `structuredClone` drops, so the live measurement may undercount
 		//      what the retained snapshot actually holds (same convention as
 		//      `#stage`).
+		if (
+			(event.type === "done" || event.type === "error") &&
+			(this.#unverifiedSlackBytes > 0 || this.#unverifiedEntries.length > 0)
+		) {
+			this.#verifyUnverifiedEntries();
+		}
 		const liveBudget = this.#maxStagedBytes - this.#stagedBytes;
 		const liveExcess = managedSnapshotExceedsBytes([message, event], liveBudget, this.stringByteCache);
 		if (liveExcess === "over") {
@@ -5078,6 +5084,12 @@ class ManagedAttemptTransaction {
 	#stage(event: AgentEvent): void {
 		const reusableLosslessStage = this.#lastLosslessStage;
 		this.#lastLosslessStage = undefined;
+		if (
+			(event.type === "message_end" || event.type === "turn_end") &&
+			(this.#unverifiedSlackBytes > 0 || this.#unverifiedEntries.length > 0)
+		) {
+			this.#verifyUnverifiedEntries();
+		}
 		if (this.snapshotMode === "lossless") {
 			const snapshot = this.#repairAssistantEvent(event);
 			const remaining = this.#maxStagedBytes - this.#stagedBytes;

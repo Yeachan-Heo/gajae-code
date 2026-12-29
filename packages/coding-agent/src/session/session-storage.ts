@@ -33,7 +33,6 @@ import {
 } from "../sdk/session-readonly/storage";
 import type { ManagedGcProtocolScopeInspector } from "./internal/managed-session-scope";
 import {
-	applyIncludesVerifyOnPosix,
 	assertManagedDirectoryRoot,
 	ensureManagedDirectory,
 	type ManagedDirectoryRoot,
@@ -1600,9 +1599,6 @@ function secureOwnerOnlyFileDescriptor(
 				"file",
 			);
 			if (!applied.ok) throw new Error(`Owner-only security rejected ${pathname}: ${applied.code}`);
-			// On Darwin/Linux, native apply_authority already proves the exact
-			// verify_authority postcondition before returning ok.
-			if (applyIncludesVerifyOnPosix(native)) return;
 		}
 		const verified = validateNativeSecurityResult(
 			native.verifyOwnerOnlyPathSecurity(pathname, "file"),

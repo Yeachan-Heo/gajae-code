@@ -4831,6 +4831,51 @@ function isAuthorizedPendingCleanup(cleanupError: Error): boolean {
 	return cleanupError.message === "cleanup_pending";
 }
 
+function matchesVerifiedDirectoryIdentity(pathname: string, entry: native.NativeDirectoryTreeEntry): boolean {
+	try {
+		const stat = fs.lstatSync(pathname, { bigint: true });
+		return (
+			stat.isDirectory() &&
+			!stat.isSymbolicLink() &&
+			canonicalFileId(stat.dev).toString() === entry.dev &&
+			canonicalFileId(stat.ino).toString() === entry.ino
+		);
+	} catch {
+		return false;
+	}
+}
+
+function removeRetainedVerifiedEmptyTree(
+	detachedPath: string,
+	verifiedSnapshot: native.NativeDirectoryTreeSnapshot,
+): void {
+	// Only the empty directory skeleton this attempt created is removable here. A
+	// payload or a changed identity stays exactly where the native quarantine left it.
+	if (!verifiedSnapshot.entries.every(entry => entry.kind === "directory")) return;
+	const current = nativeSessionManager().snapshotDirectoryTree(detachedPath);
+	if (!current.ok || !current.snapshot || !retainedTreeSnapshotEqualsAfterRename(current.snapshot, verifiedSnapshot))
+		return;
+	const children = verifiedSnapshot.entries
+		.filter(entry => entry.relativePath !== "")
+		.sort((left, right) => right.relativePath.split("/").length - left.relativePath.split("/").length);
+	for (const entry of children) {
+		const target = path.join(detachedPath, entry.relativePath);
+		if (!matchesVerifiedDirectoryIdentity(target, entry)) return;
+		try {
+			fs.rmdirSync(target);
+		} catch {
+			return;
+		}
+	}
+	const root = verifiedSnapshot.entries.find(entry => entry.relativePath === "");
+	if (!root || !matchesVerifiedDirectoryIdentity(detachedPath, root)) return;
+	try {
+		fs.rmdirSync(detachedPath);
+	} catch {
+		// A concurrent writer or retained payload keeps the root in place.
+	}
+}
+
 /**
  * Remove a fork-staging root this process created, re-proving ownership first.
  * Returns undefined when the root is gone or authorized-pending; otherwise returns
@@ -4849,6 +4894,15 @@ function removeVerifiedForkStaging(
 			removed.retainedSuccessorPath ??
 			removed.retainedPlaceholderPath ??
 			removed.retainedUnknownPath) !== undefined;
+	if (
+		cleanupPending &&
+		removed.retainedSuccessorPath === undefined &&
+		removed.retainedPlaceholderPath === undefined &&
+		removed.retainedUnknownPath === undefined &&
+		(removed as typeof removed & { payloadDurable?: boolean }).payloadDurable === true &&
+		removed.detachedPath !== undefined
+	)
+		removeRetainedVerifiedEmptyTree(removed.detachedPath, verifiedSnapshot);
 	return cleanupPending ? undefined : (removed.code ?? "staging_remove_failed");
 }
 
@@ -17069,8 +17123,8 @@ export class SessionManager {
 	}
 
 	/** Serialize side-effect-free candidate bytes with trailing newline for one header/session entry. */
-	#serializeEntryLineWithNewline(entry: FileEntry, stores: ResidentBlobStores, cache: Map<string, string>): Buffer {
-		const materialized = materializeResidentEntryForPersistenceSync(entry, stores, cache);
+	#serializeEntryLineWithNewline(entry: FileEntry, stores: ResidentBlobStores): Buffer {
+		const materialized = materializeResidentEntryForPersistenceSync(entry, stores, new Map<string, string>());
 		return Buffer.from(`${JSON.stringify(materialized)}\n`, "utf8");
 	}
 
@@ -17264,11 +17318,8 @@ export class SessionManager {
 			return;
 		}
 		const residentStores = this.#residentBlobStores();
-		const residentCache = new Map<string, string>();
 		const header = entries.find((entry): entry is SessionHeader => entry.type === "session");
-		const headerBytes = header
-			? this.#serializeEntryLineWithNewline(header, residentStores, residentCache)
-			: Buffer.alloc(0);
+		const headerBytes = header ? this.#serializeEntryLineWithNewline(header, residentStores) : Buffer.alloc(0);
 		const fullHash = crypto.createHash("sha256");
 		fullHash.update(headerBytes);
 		let baseDigest = "";
@@ -17336,7 +17387,7 @@ export class SessionManager {
 					);
 				}
 				const entry = sessionEntries[ordinal];
-				const persistedLine = this.#serializeEntryLineWithNewline(entry, residentStores, residentCache);
+				const persistedLine = this.#serializeEntryLineWithNewline(entry, residentStores);
 				fullHash.update(persistedLine);
 				const recordDigest = computeLineDigest(persistedLine);
 				const indexLine = `${JSON.stringify({
