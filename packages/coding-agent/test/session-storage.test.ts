@@ -4321,7 +4321,6 @@ describe.skipIf(process.platform !== "linux")("managed descendant retained bindi
 		const recoveryDir = path.join(baseDir, ".gjc-recovery");
 		const realOpenExpected = native.openRecoveryFsRootExpected;
 		let replaced = false;
-		let recoveryBeforeOpen: string[] | undefined;
 		let store: ManagedSessionDescendantStore | undefined;
 		const openSpy = vi
 			.spyOn(native, "openRecoveryFsRootExpected")
@@ -4331,7 +4330,7 @@ describe.skipIf(process.platform !== "linux")("managed descendant retained bindi
 					fs.renameSync(baseDir, displacedDir);
 					fs.mkdirSync(baseDir, { mode: 0o700 });
 					fs.mkdirSync(recoveryDir, { mode: 0o700 });
-					recoveryBeforeOpen = fs.readdirSync(recoveryDir);
+					expect(fs.readdirSync(recoveryDir)).toEqual([]);
 				}
 				return realOpenExpected(rootPath, expectedDev, expectedIno);
 			});
@@ -4342,8 +4341,7 @@ describe.skipIf(process.platform !== "linux")("managed descendant retained bindi
 			}).toThrow("identity_mismatch");
 			expect(replaced).toBe(true);
 			expect(openSpy).toHaveBeenCalledTimes(1);
-			expect(recoveryBeforeOpen).toEqual([]);
-			expect(fs.readdirSync(recoveryDir)).toEqual(recoveryBeforeOpen);
+			expect(fs.readdirSync(recoveryDir)).toEqual([]);
 			expect(fs.readdirSync(baseDir)).toEqual([".gjc-recovery"]);
 		} finally {
 			store?.close();
