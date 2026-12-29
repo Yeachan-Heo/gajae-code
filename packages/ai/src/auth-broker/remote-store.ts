@@ -53,7 +53,6 @@ import {
 	isBrokerRestrictedLocalInferenceCredential,
 } from "./local-inference-credentials";
 import { cleanReason } from "./redact";
-
 import {
 	type CredentialIfAbsentUploadResponse,
 	type CredentialMetadataRecord,
@@ -65,6 +64,7 @@ import {
 	type SnapshotStreamEvent,
 	type UsageResponse,
 } from "./types";
+import { type StoredUsageRefusal, UsageRefusalStore } from "./usage-refusal-store";
 
 export type CredentialInventoryMetadataCapability = "pending" | "supported" | "unsupported" | "mismatch" | "failed";
 
@@ -246,18 +246,6 @@ interface PersistedPresentation {
 	usage?: CachedUsagePresentation;
 }
 
-/** `direct`: this client was refused itself, so a broker that never saw the refusal cannot end it by omission. */
-type PersistedUsageRefusal = UsageRefusal & { direct?: boolean };
-
-/**
- * Refusals live beside the presentation sidecar rather than in it: releases without them drop unknown
- * fields when they rewrite that file.
- */
-interface UsageRefusalFile {
-	version: 1;
-	authorities: Record<string, Record<string, PersistedUsageRefusal>>;
-}
-
 interface PresentationSidecarFile {
 	version: 1;
 	authorities: Record<string, Record<string, PersistedPresentation>>;
@@ -327,7 +315,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	readonly #presentationPath: string;
 	readonly #presentationAuthority: string;
 	#persistedPresentations = new Map<string, PersistedPresentation>();
-	#usageRefusals = new Map<string, PersistedUsageRefusal>();
+	readonly #usageRefusals: UsageRefusalStore;
 	#sidecarAuthorities: Record<string, Record<string, PersistedPresentation>> = {};
 	#persistedSourceHealth: Record<string, Record<string, CacheEntry>> = {};
 	#persistedSourceUsage: Record<string, Record<string, CacheEntry>> = {};
@@ -352,6 +340,10 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		this.#streamSnapshots = opts.streamSnapshots ?? true;
 		this.#presentationPath = opts.presentationPath ?? defaultPresentationSidecarPath();
 		this.#presentationAuthority = createHash("sha256").update(this.#client.baseUrl).digest("hex");
+		this.#usageRefusals = new UsageRefusalStore(
+			this.#presentationPath.replace(/(\.json)?$/, "-usage-refusals.db"),
+			this.#presentationAuthority,
+		);
 		this.#applySnapshot(opts.initialSnapshot ?? emptySnapshot(), opts.initialSnapshot?.generation ?? 0, false);
 		this.#loadingInitialSnapshot = false;
 		this.#snapshotAuthoritative = opts.initialSnapshot !== undefined;
@@ -386,37 +378,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		await this.#presentationWriteChain;
 	}
 
-	get #usageRefusalPath(): string {
-		return this.#presentationPath.replace(/(\.json)?$/, "-usage-refusals.json");
-	}
-
-	async #readUsageRefusalFile(): Promise<UsageRefusalFile["authorities"]> {
-		try {
-			const stat = await fs.lstat(this.#usageRefusalPath);
-			if (!stat.isFile()) return {};
-			const parsed = JSON.parse(await fs.readFile(this.#usageRefusalPath, "utf8")) as Partial<UsageRefusalFile>;
-			return parsed.version === 1 && parsed.authorities ? parsed.authorities : {};
-		} catch (error) {
-			if (!isEnoent(error)) logger.debug("auth-broker usage refusals unavailable", { error: String(error) });
-			return {};
-		}
-	}
-
-	/** Take in refusals saved by an earlier run or another process; the later answer wins. */
-	#mergeUsageRefusals(saved: Record<string, PersistedUsageRefusal> | undefined): void {
-		for (const [key, refusal] of Object.entries(saved ?? {})) {
-			if (!Number.isFinite(refusal?.deniedAt) || typeof refusal.token !== "string") continue;
-			const known = this.#usageRefusals.get(key);
-			if (!known || refusal.deniedAt > known.deniedAt || (refusal.deniedAt === known.deniedAt && refusal.ended))
-				this.#usageRefusals.set(key, refusal);
-		}
-		for (const [key, refusal] of this.#usageRefusals) {
-			if (refusal.deniedAt + PRESENTATION_RETENTION_MS <= Date.now()) this.#usageRefusals.delete(key);
-		}
-	}
-
 	async #loadPresentationSidecar(): Promise<void> {
-		this.#mergeUsageRefusals((await this.#readUsageRefusalFile())[this.#presentationAuthority]);
 		let raw: string;
 		try {
 			const stat = await fs.lstat(this.#presentationPath);
@@ -513,32 +475,6 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		if (changed) this.#queuePresentationWrite();
 	}
 
-	async #writeSidecar(file: string, data: UsageRefusalFile | PresentationSidecarFile): Promise<void> {
-		const directory = path.dirname(file);
-		await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-		const existing = await fs.lstat(file).catch(error => {
-			if (isEnoent(error)) return undefined;
-			throw error;
-		});
-		if (existing?.isSymbolicLink() || (existing && !existing.isFile()))
-			throw new Error("Auth-broker presentation sidecar path is unsafe");
-		const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
-		try {
-			try {
-				await fs.writeFile(temporary, JSON.stringify(data), { flag: "wx", mode: 0o600 });
-			} catch (error) {
-				if (isEnoent(error)) return;
-				throw error;
-			}
-			await fs.chmod(temporary, 0o600).catch(() => {});
-			await fs.rename(temporary, file).catch(error => {
-				if (!isEnoent(error)) throw error;
-			});
-		} finally {
-			await fs.unlink(temporary).catch(() => {});
-		}
-	}
-
 	#queuePresentationWrite(): void {
 		if (this.#closed) return;
 		const next = this.#presentationWriteChain
@@ -555,7 +491,29 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 					originQuarantine: this.#persistedOriginQuarantine,
 				};
 				this.#sidecarAuthorities = parsed.authorities;
-				await this.#writeSidecar(this.#presentationPath, parsed);
+				const directory = path.dirname(this.#presentationPath);
+				await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+				const existing = await fs.lstat(this.#presentationPath).catch(error => {
+					if (isEnoent(error)) return undefined;
+					throw error;
+				});
+				if (existing?.isSymbolicLink() || (existing && !existing.isFile()))
+					throw new Error("Auth-broker presentation sidecar path is unsafe");
+				const temporary = `${this.#presentationPath}.${process.pid}.${randomUUID()}.tmp`;
+				try {
+					try {
+						await fs.writeFile(temporary, JSON.stringify(parsed), { flag: "wx", mode: 0o600 });
+					} catch (error) {
+						if (isEnoent(error)) return;
+						throw error;
+					}
+					await fs.chmod(temporary, 0o600).catch(() => {});
+					await fs.rename(temporary, this.#presentationPath).catch(error => {
+						if (!isEnoent(error)) throw error;
+					});
+				} finally {
+					await fs.unlink(temporary).catch(() => {});
+				}
 			});
 		this.#presentationWriteChain = next;
 	}
@@ -1675,7 +1633,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			cached.provider !== provider ||
 			cached.inventoryGeneration !== this.#generation ||
 			cached.identityDigest !== identityDigest ||
-			// Another process may have saved a refusal this one only merged later.
+			// Another process may have been refused since.
 			(refusal && !(cached.fetchedAt > refusal.deniedAt))
 		) {
 			this.#usagePresentations.delete(credentialId);
@@ -1688,8 +1646,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	peekCachedUsageRefusal(provider: Provider, credentialId: number): UsageRefusal | undefined {
 		const entry = this.#snapshot.credentials.find(candidate => candidate.id === credentialId);
 		if (!entry || entry.provider !== provider) return undefined;
-		const refusal = this.#usageRefusals.get(presentationRecordKey(provider, this.#identityDigestForEntry(entry)));
-		return refusal && refusal.deniedAt + PRESENTATION_RETENTION_MS > Date.now() ? refusal : undefined;
+		return this.#usageRefusals.get(presentationRecordKey(provider, this.#identityDigestForEntry(entry)));
 	}
 
 	/** Persist a refusal this client received itself, so a restart does not bring the older quota back. */
@@ -1698,10 +1655,9 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		if (entry?.provider === provider) this.#recordUsageRefusal(entry, { ...refusal, direct: true });
 	}
 
-	#recordUsageRefusal(entry: SnapshotEntry, refusal: PersistedUsageRefusal): void {
+	#recordUsageRefusal(entry: SnapshotEntry, refusal: StoredUsageRefusal): void {
 		const key = presentationRecordKey(entry.provider, this.#identityDigestForEntry(entry));
-		const known = this.#usageRefusals.get(key);
-		if (known && !(refusal.deniedAt > known.deniedAt)) return;
+		this.#usageRefusals.record(key, refusal);
 		const record = this.#persistedPresentations.get(key);
 		if (record?.usage && !(record.usage.fetchedAt > refusal.deniedAt)) {
 			delete record.usage;
@@ -1710,20 +1666,6 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		}
 		const presented = this.#usagePresentations.get(entry.id);
 		if (presented && !(presented.fetchedAt > refusal.deniedAt)) this.#usagePresentations.delete(entry.id);
-		this.#setUsageRefusal(key, refusal);
-	}
-
-	#setUsageRefusal(key: string, refusal: PersistedUsageRefusal): void {
-		this.#usageRefusals.set(key, refusal);
-		if (this.#closed) return;
-		this.#presentationWriteChain = this.#presentationWriteChain
-			.catch(() => {})
-			.then(async () => {
-				const authorities = await this.#readUsageRefusalFile();
-				this.#mergeUsageRefusals(authorities[this.#presentationAuthority]);
-				authorities[this.#presentationAuthority] = Object.fromEntries(this.#usageRefusals);
-				await this.#writeSidecar(this.#usageRefusalPath, { version: 1, authorities } satisfies UsageRefusalFile);
-			});
 	}
 
 	/** Synchronous, zero-network health presentation read backed by the redacted sidecar. */
@@ -1802,7 +1744,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		};
 		persisted.usage = stored;
 		this.#persistedPresentations.set(key, persisted);
-		if (refusal && !refusal.ended) this.#setUsageRefusal(key, { ...refusal, ended: true });
+		if (refusal && !refusal.ended) this.#usageRefusals.end(key, refusal.deniedAt);
 		this.#queuePresentationWrite();
 	}
 
@@ -1945,7 +1887,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			const key = presentationRecordKey(entry.provider, this.#identityDigestForEntry(entry));
 			const known = this.#usageRefusals.get(key);
 			if (known && !known.ended && !known.direct && generatedAt > known.deniedAt)
-				this.#setUsageRefusal(key, { ...known, ended: true });
+				this.#usageRefusals.end(key, known.deniedAt);
 		}
 	}
 
@@ -2041,12 +1983,10 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		if (this.#closed) return;
 		this.#closed = true;
 		this.#backgroundAbort.abort();
+		this.#usageRefusals.close();
 		// Keep the original rejection for flushPresentationPersistence without
 		// creating a second rejected promise via a detached finally().
-		const clear = () => {
-			this.#persistedPresentations.clear();
-			this.#usageRefusals.clear();
-		};
+		const clear = () => this.#persistedPresentations.clear();
 		void this.#presentationWriteChain.then(clear, error => {
 			clear();
 			logger.warn("auth-broker presentation sidecar write failed during close", { error: String(error) });

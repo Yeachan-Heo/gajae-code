@@ -1614,6 +1614,8 @@ const HEALTH_CACHE_PREFIX = "account_health:v1:local:row:";
 const SOURCE_HEALTH_CACHE_PREFIX = "account_health:v1:source:";
 const SOURCE_USAGE_CACHE_PREFIX = "account_usage:v1:source:";
 const PRESENTATION_RETENTION_MS = 24 * 60 * 60_000;
+/** Outlasts every report from before a refusal: those stay displayable for a day after their own TTL. */
+export const USAGE_REFUSAL_RETENTION_MS = PRESENTATION_RETENTION_MS + 2 * USAGE_REPORT_TTL_MS;
 
 function safeUsageReport(report: UsageReport): SafeUsageReport {
 	const { raw: _raw, ...safe } = report;
@@ -6801,11 +6803,11 @@ export class AuthStorage {
 	/**
 	 * Refusals are kept per account, not per report key: an explicit check pins the
 	 * adapter's destination while ranking passes the model URL, so the same account
-	 * has reports under more than one key. The shared `report:<provider>:` prefix
-	 * lets a credential change clear both.
+	 * has reports under more than one key. They stay outside the `report:` prefix
+	 * because a change to any account of the provider clears that.
 	 */
 	#buildUsageDenialCacheKey(request: UsageRequestDescriptor): string {
-		return `report:${request.provider}:denied:${this.#buildUsageCacheIdentity(request.credential)}`;
+		return `refusal:${request.provider}:${this.#buildUsageCacheIdentity(request.credential)}`;
 	}
 
 	/**
@@ -6824,8 +6826,7 @@ export class AuthStorage {
 	#writeUsageRefusal(request: UsageRequestDescriptor, refusal: UsageRefusal): void {
 		this.#usageCache.set(this.#buildUsageDenialCacheKey(request), {
 			value: refusal,
-			// Outlast every report from before the refusal: those stay displayable for this long after their own TTL.
-			expiresAt: refusal.deniedAt + PRESENTATION_RETENTION_MS + 2 * USAGE_REPORT_TTL_MS,
+			expiresAt: refusal.deniedAt + USAGE_REFUSAL_RETENTION_MS,
 		});
 	}
 
@@ -6873,6 +6874,38 @@ export class AuthStorage {
 		)
 			? null
 			: report;
+	}
+
+	/**
+	 * Drop reports the provider has since refused to renew from a list built elsewhere or before the refusal.
+	 * A report that also matches an account without such a refusal stays.
+	 */
+	#withoutRefusedReports(reports: UsageReport[] | null): UsageReport[] | null {
+		return (
+			reports?.filter(report => {
+				const provider = resolveOAuthStorageProvider(report.provider);
+				const credentials = this.#getStoredCredentials(provider).flatMap(({ id, credential }) =>
+					credential.type === "oauth" ? [{ id, credential }] : [],
+				);
+				const claimedOrganizationIds = new Set(
+					credentials.flatMap(({ credential }) => credential.organizationId?.trim().toLowerCase() || []),
+				);
+				const owners = credentials.filter(
+					({ credential }) =>
+						this.#usageReportOrganizationMatchesStoredCredential(report, credential, claimedOrganizationIds) &&
+						this.#usageReportMatchesStoredCredentialIdentity(report, credential),
+				);
+				return (
+					owners.length === 0 ||
+					owners.some(({ id, credential }) =>
+						this.#withoutRefusedReport(
+							this.#buildUsageRequestForOauth(provider, credential, undefined, id),
+							report,
+						),
+					)
+				);
+			}) ?? null
+		);
 	}
 
 	/** Cache-only: the provider's latest answer for this stored account was to refuse usage data (HTTP 403). */
@@ -7351,7 +7384,9 @@ export class AuthStorage {
 			? (this.#fetchUsageReportsForProviderOverride ?? this.#store.fetchUsageReportsForProvider?.bind(this.#store))
 			: undefined;
 		if (scopedStoreFetch && options?.provider) {
-			const reports = await raceUsageWithSignal(scopedStoreFetch(options.provider), options.signal);
+			const reports = this.#withoutRefusedReports(
+				await raceUsageWithSignal(scopedStoreFetch(options.provider), options.signal),
+			);
 			this.#clearUsageLimitBackoffsForStoreUsageReports(options.provider, reports);
 			return reports;
 		}
@@ -7376,7 +7411,7 @@ export class AuthStorage {
 				});
 				this.#usageReportsInFlight.set(OVERRIDE_KEY, shared);
 			}
-			const reports = await raceUsageWithSignal(shared, options?.signal);
+			const reports = this.#withoutRefusedReports(await raceUsageWithSignal(shared, options?.signal));
 			this.#clearUsageLimitBackoffsForStoreUsageReports(undefined, reports);
 			return reports;
 		}
@@ -7392,7 +7427,7 @@ export class AuthStorage {
 		const cacheKey = this.#buildUsageReportsCacheKey(requests);
 		const providerGenerations = this.#captureUsageProviderGenerations(requests);
 		const inFlight = this.#usageReportsInFlight.get(cacheKey);
-		if (inFlight) return raceUsageWithSignal(inFlight, options?.signal);
+		if (inFlight) return this.#withoutRefusedReports(await raceUsageWithSignal(inFlight, options?.signal));
 
 		const promise = (async () => {
 			let leaseOwned = false;
@@ -7473,7 +7508,7 @@ export class AuthStorage {
 		});
 
 		this.#usageReportsInFlight.set(cacheKey, promise);
-		return raceUsageWithSignal(promise, options?.signal);
+		return this.#withoutRefusedReports(await raceUsageWithSignal(promise, options?.signal));
 	}
 
 	/**

@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { AuthBrokerClient, RemoteAuthCredentialStore, startAuthBroker } from "../src";
+import { UsageRefusalStore } from "../src/auth-broker/usage-refusal-store";
 import {
 	type AuthCredentialStore,
 	AuthStorage,
@@ -428,6 +429,80 @@ describe("Claude usage access denial", () => {
 		expect(storage.getCachedUsageReport("anthropic", rowId("lapsed"), BASE_URL)).toBeUndefined();
 	});
 
+	it("keeps a refusal when another account of the provider signs in", async () => {
+		await poll();
+		const deniedAt = now;
+		vi.spyOn(anthropicOAuth, "loginAnthropic").mockResolvedValue(credential("added"));
+		await storage.login("anthropic", { onAuth: () => {}, onPrompt: async () => "" }, { baseUrl: BASE_URL });
+		expect(store.listAuthCredentials("anthropic")).toHaveLength(3);
+		expect(denial("lapsed")).toEqual({ deniedAt });
+	});
+
+	it("leaves a refused account out of a poll shared from before the refusal", async () => {
+		const collecting = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		respond.lapsed = () => usage(7);
+		respond.healthy = () => {
+			collecting.resolve();
+			return release.promise.then(() => usage(90));
+		};
+		const [peer, checker] = [open(store), open(store)];
+		await Promise.all([peer.reload(), checker.reload()]);
+		const owner = poll();
+		await collecting.promise;
+		await Bun.sleep(20);
+		const waiting = peer.fetchUsageReports({ provider: "anthropic", baseUrlResolver: () => BASE_URL });
+
+		now += 1_000;
+		respond.lapsed = () => status(403);
+		const checked = checkAll(checker);
+		while (!denial("lapsed")) await Bun.sleep(1);
+		release.resolve();
+		await checked;
+		const organizations = (reports: Awaited<typeof owner>) => reports?.map(report => report.metadata?.orgId);
+		expect(organizations(await owner)).toEqual(["org-healthy"]);
+		expect(organizations(await waiting)).toEqual(["org-healthy"]);
+		expect(requests.filter(name => name === "healthy")).toHaveLength(2);
+	});
+
+	it("remembers a broker's refusal for as long as an older local report can be shown", async () => {
+		await withBroker(async connect => {
+			const { remote, local } = await connect();
+			await local.fetchUsageReports({ provider: "anthropic" });
+			const deniedAt = now;
+			now += 24 * HOUR_MS + 6 * 60_000;
+			expect(denial("lapsed", local)).toBeUndefined();
+			expect(remote.peekCachedUsageRefusal("anthropic", rowId("lapsed"))).toMatchObject({ deniedAt });
+		});
+	});
+
+	it("keeps every refusal when processes save at once and die right after", async () => {
+		const file = path.join(root, "refusals.db");
+		const script = path.join(root, "writer.ts");
+		await fs.writeFile(
+			script,
+			`import { UsageRefusalStore } from ${JSON.stringify(path.resolve(import.meta.dir, "../src/auth-broker/usage-refusal-store.ts"))};
+			const [file, index] = process.argv.slice(2);
+			const store = new UsageRefusalStore(file, "broker");
+			const deniedAt = ${now} + Number(index);
+			store.record("own-" + index, { deniedAt, token: index });
+			store.record("shared", { deniedAt, token: index });
+			process.kill(process.pid, "SIGKILL");`,
+		);
+		const writers = Array.from({ length: 6 }, (_, index) =>
+			Bun.spawn([process.execPath, script, file, String(index)], { stdout: "ignore", stderr: "ignore" }),
+		);
+		await Promise.all(writers.map(writer => writer.exited));
+		const saved = new UsageRefusalStore(file, "broker");
+		try {
+			for (let index = 0; index < writers.length; index += 1)
+				expect(saved.get(`own-${index}`)).toMatchObject({ deniedAt: now + index, token: String(index) });
+			expect(saved.get("shared")).toMatchObject({ deniedAt: now + 5, token: "5" });
+		} finally {
+			saved.close();
+		}
+	}, 30_000);
+
 	it("passes a refusal and its end on to broker clients", async () => {
 		const quota = (from: AuthStorage, name: string) => from.getCachedUsageReport("anthropic", rowId(name));
 		await withBroker(async (connect, request) => {
@@ -506,7 +581,11 @@ describe("Claude usage access denial", () => {
 		expect(refused).toMatchObject({ ok: false, reason: "anthropic usage access denied (HTTP 403)" });
 		expect(denial("lapsed")).toBeDefined();
 
-		vi.spyOn(anthropicOAuth, "loginAnthropic").mockResolvedValue(credential("lapsed"));
+		vi.spyOn(anthropicOAuth, "loginAnthropic").mockResolvedValue({
+			...credential("lapsed"),
+			access: "access-renewed",
+			refresh: "refresh-renewed",
+		});
 		await storage.login(
 			"anthropic",
 			{ onAuth: () => {}, onPrompt: async () => "" },
