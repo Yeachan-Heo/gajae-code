@@ -11,7 +11,9 @@ import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { getEmbeddedPromptRevision, reviseSession } from "@gajae-code/coding-agent/sdk";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import * as native from "@gajae-code/natives";
 import { getBlobsDir, getResidentCacheRootDir, getSidecarCacheRootDir, logger, TempDir } from "@gajae-code/utils";
+import type { SessionStorageStat } from "../../src/sdk/session-readonly/storage";
 import { sweepResidentCacheRoot } from "../../src/session/blob-store";
 import {
 	ManagedSessionDescendantStore,
@@ -2935,6 +2937,329 @@ it("stages and promotes default model selection without hydrating retired histor
 		expect(reopened.getLastModelChangeRole()).toBe("default");
 	} finally {
 		await reopened.close();
+	}
+});
+
+it("fails closed when promoting a default model selection on storage without exact replacement", async () => {
+	const storage = new MemorySessionStorage();
+	// replaceExactSync is optional on SessionStorage; custom adapters may leave it out.
+	Object.defineProperty(storage, "replaceExactSync", { value: undefined });
+	const sessionFile = "/sessions/selection-without-exact-replacement.jsonl";
+	const records = [
+		{ type: "session", version: 5, id: "selection-no-exact", timestamp: "0", cwd: "/cwd" },
+		{ type: "custom", id: "cold", parentId: null, timestamp: "0", customType: "x", data: {} },
+		{ type: "custom", id: "kept", parentId: "cold", timestamp: "0", customType: "x", data: {} },
+		{
+			type: "compaction",
+			id: "compact",
+			parentId: "kept",
+			timestamp: "0",
+			summary: "summary",
+			firstKeptEntryId: "kept",
+			tokensBefore: 10,
+		},
+	];
+	storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+	const before = storage.readTextSync(sessionFile);
+	const open = () =>
+		SessionManager.open(
+			sessionFile,
+			SessionManager.explicitDestination("/sessions"),
+			storage,
+			"copy-retain",
+			"enabled",
+		);
+	const manager = await open();
+	try {
+		expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		const stage = await manager.stageDefaultModelSelection("provider/model", "high", { appendThinkingLevel: true });
+		expect(manager.promoteDefaultModelSelection(stage)).toMatchObject({ kind: "unknown" });
+		expect(storage.readTextSync(sessionFile)).toBe(before);
+		await manager.discardDefaultModelSelectionStage(stage);
+	} finally {
+		await manager.close();
+	}
+	const reopened = await open();
+	try {
+		expect(reopened.getLastModelChangeRole()).toBeUndefined();
+		expect(reopened.getEntry("cold")).toMatchObject({ id: "cold" });
+	} finally {
+		await reopened.close();
+	}
+});
+
+it("refuses to promote over a transcript changed after staging on storage without exact replacement", async () => {
+	const storage = new MemorySessionStorage();
+	Object.defineProperty(storage, "replaceExactSync", { value: undefined });
+	const sessionFile = "/sessions/selection-changed-without-exact-replacement.jsonl";
+	const custom = (id: string, parentId: string | null) => ({
+		type: "custom",
+		id,
+		parentId,
+		timestamp: "0",
+		customType: "x",
+		data: {},
+	});
+	const records = [
+		{ type: "session", version: 5, id: "selection-changed", timestamp: "0", cwd: "/cwd" },
+		custom("cold", null),
+		custom("kept", "cold"),
+		{
+			type: "compaction",
+			id: "compact",
+			parentId: "kept",
+			timestamp: "0",
+			summary: "summary",
+			firstKeptEntryId: "kept",
+			tokensBefore: 10,
+		},
+	];
+	storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+	const manager = await SessionManager.open(
+		sessionFile,
+		SessionManager.explicitDestination("/sessions"),
+		storage,
+		"copy-retain",
+		"enabled",
+	);
+	try {
+		expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		const stage = await manager.stageDefaultModelSelection("provider/model", "high", { appendThinkingLevel: true });
+		const changed = `${storage.readTextSync(sessionFile)}${JSON.stringify(custom("external", "compact"))}\n`;
+		storage.writeTextSync(sessionFile, changed);
+		expect(manager.promoteDefaultModelSelection(stage)).toEqual({ kind: "not_promoted" });
+		expect(storage.readTextSync(sessionFile)).toBe(changed);
+		await manager.discardDefaultModelSelectionStage(stage);
+	} finally {
+		await manager.close();
+	}
+	expect(storage.readTextSync(sessionFile)).toContain('"id":"external"');
+});
+
+it("fails closed when an append races the pre-promotion digest check without exact replacement", async () => {
+	const custom = (id: string, parentId: string | null) => ({
+		type: "custom",
+		id,
+		parentId,
+		timestamp: "0",
+		customType: "x",
+		data: {},
+	});
+	class RaceStorage extends MemorySessionStorage {
+		armed = false;
+		override readTextSync(path: string): string {
+			const original = super.readTextSync(path);
+			if (this.armed) {
+				this.armed = false;
+				super.writeTextSync(path, `${original}${JSON.stringify(custom("external", "compact"))}\n`);
+			}
+			return original;
+		}
+	}
+	const storage = new RaceStorage();
+	Object.defineProperty(storage, "replaceExactSync", { value: undefined });
+	const sessionFile = "/sessions/selection-race-without-exact-replacement.jsonl";
+	const records = [
+		{ type: "session", version: 5, id: "selection-race", timestamp: "0", cwd: "/cwd" },
+		custom("cold", null),
+		custom("kept", "cold"),
+		{
+			type: "compaction",
+			id: "compact",
+			parentId: "kept",
+			timestamp: "0",
+			summary: "summary",
+			firstKeptEntryId: "kept",
+			tokensBefore: 10,
+		},
+	];
+	storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+	const manager = await SessionManager.open(
+		sessionFile,
+		SessionManager.explicitDestination("/sessions"),
+		storage,
+		"copy-retain",
+		"enabled",
+	);
+	try {
+		expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		const stage = await manager.stageDefaultModelSelection("provider/model", "high", { appendThinkingLevel: true });
+		storage.armed = true;
+		expect(manager.promoteDefaultModelSelection(stage)).toMatchObject({ kind: "unknown" });
+		expect(storage.readTextSync(sessionFile)).toContain('"id":"external"');
+		await manager.discardDefaultModelSelectionStage(stage);
+	} finally {
+		await manager.close();
+	}
+});
+
+it("preserves a replaced default-selection temp path when bounded publication verification fails", async () => {
+	const tempDir = TempDir.createSync("@pi-bounded-selection-replaced-");
+	const storage = new FileSessionStorage();
+	const sessionFile = path.join(tempDir.path(), "bounded-default-selection.jsonl");
+	const records = [
+		{ type: "session", version: 5, id: "bounded-selection-replaced", timestamp: "0", cwd: "/cwd" },
+		{
+			type: "message",
+			id: "cold-old",
+			parentId: null,
+			timestamp: "0",
+			message: { role: "user", content: "x".repeat(100_000), timestamp: 1 },
+		},
+		{
+			type: "message",
+			id: "kept",
+			parentId: "cold-old",
+			timestamp: "0",
+			message: { role: "user", content: "kept", timestamp: 2 },
+		},
+		{
+			type: "compaction",
+			id: "compact",
+			parentId: "kept",
+			timestamp: "0",
+			summary: "summary",
+			firstKeptEntryId: "kept",
+			tokensBefore: 10,
+		},
+	];
+	storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+	const manager = await SessionManager.open(
+		sessionFile,
+		SessionManager.explicitDestination(tempDir.path()),
+		storage,
+		"copy-retain",
+		"enabled",
+	);
+	const replacementPath = path.join(tempDir.path(), "other-writer.tmp");
+	storage.writeTextSync(replacementPath, "another writer\n");
+	const realOpenSync = fs.openSync;
+	let replaced = false;
+	const openSpy = vi.spyOn(fs, "openSync").mockImplementation(((
+		pathname: fs.PathLike,
+		flags?: fs.OpenMode,
+		mode?: fs.Mode,
+	) => {
+		if (!replaced && typeof pathname === "string" && pathname.endsWith(".default-selection.tmp")) {
+			replaced = true;
+			fs.renameSync(replacementPath, pathname);
+		}
+		return realOpenSync(pathname, flags ?? "r", mode);
+	}) as typeof fs.openSync);
+	try {
+		expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		await expect(
+			manager.stageDefaultModelSelection("provider/model", "high", { appendThinkingLevel: true }),
+		).rejects.toThrow("staged_source_identity_changed");
+		expect(replaced).toBe(true);
+		const tempFiles = fs.readdirSync(tempDir.path()).filter(name => name.endsWith(".default-selection.tmp"));
+		expect(tempFiles).toHaveLength(1);
+		expect(fs.readFileSync(path.join(tempDir.path(), tempFiles[0]!), "utf8")).toBe("another writer\n");
+	} finally {
+		openSpy.mockRestore();
+		await manager.close();
+		tempDir.removeSync();
+	}
+});
+
+it("preserves a default-selection temp replacement installed before identity-bound unlink", async () => {
+	using tempDir = TempDir.createSync("@pi-bounded-selection-race-");
+	const sessionFile = path.join(tempDir.path(), "bounded-default-selection-race.jsonl");
+	const records = [
+		{ type: "session", version: 5, id: "bounded-selection-race", timestamp: "0", cwd: "/cwd" },
+		{
+			type: "message",
+			id: "cold-old",
+			parentId: null,
+			timestamp: "0",
+			message: { role: "user", content: "x".repeat(100_000), timestamp: 1 },
+		},
+		{
+			type: "message",
+			id: "kept",
+			parentId: "cold-old",
+			timestamp: "0",
+			message: { role: "user", content: "kept", timestamp: 2 },
+		},
+		{
+			type: "compaction",
+			id: "compact",
+			parentId: "kept",
+			timestamp: "0",
+			summary: "summary",
+			firstKeptEntryId: "kept",
+			tokensBefore: 10,
+		},
+	];
+	class PostPublishSourceFailureStorage extends FileSessionStorage {
+		targetPath: string | undefined;
+		failSourceCheck = false;
+		stagedTempPath: string | undefined;
+		override openStagedWriter(filePath: string, options?: SessionStorageWriterOpenOptions): StagedStreamingWriter {
+			const writer = super.openStagedWriter(filePath, options);
+			if (filePath.endsWith(".default-selection.tmp")) this.stagedTempPath = filePath;
+			return {
+				writeLine: bytes => writer.writeLine(bytes),
+				seekToLine: ordinal => writer.seekToLine(ordinal),
+				patchLine: (ordinal, bytes) => writer.patchLine(ordinal, bytes),
+				flush: () => writer.flush(),
+				fsync: () => writer.fsync(),
+				closeSync: () => writer.closeSync(),
+				publishNoReplace: () => {
+					writer.publishNoReplace();
+					this.failSourceCheck = true;
+				},
+				getPublicationIdentity: () => writer.getPublicationIdentity?.(),
+				getConfirmedPublicationIdentity: () => writer.getConfirmedPublicationIdentity?.(),
+				unlinkPublishedExactSync: (expectedSha256: string) =>
+					writer.unlinkPublishedExactSync?.(expectedSha256) ?? false,
+			};
+		}
+		override statSync(filePath: string): SessionStorageStat {
+			if (this.failSourceCheck && this.targetPath && path.resolve(filePath) === path.resolve(this.targetPath))
+				throw new Error("post_publish_source_check_failed");
+			return super.statSync(filePath);
+		}
+	}
+	const storage = new PostPublishSourceFailureStorage();
+	storage.targetPath = sessionFile;
+	storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+	const manager = await SessionManager.open(
+		sessionFile,
+		SessionManager.explicitDestination(tempDir.path()),
+		storage,
+		"copy-retain",
+		"enabled",
+	);
+	const replacementPath = path.join(tempDir.path(), "other-writer.tmp");
+	const realExactUnlink = native.exactUnlink;
+	let injectedReplacement = false;
+	const exactUnlinkSpy = vi.spyOn(native, "exactUnlink").mockImplementation((filePath, identity) => {
+		if (
+			!injectedReplacement &&
+			storage.stagedTempPath &&
+			path.resolve(filePath) === path.resolve(storage.stagedTempPath)
+		) {
+			injectedReplacement = true;
+			storage.writeTextSync(replacementPath, "another writer\n");
+			fs.rmSync(filePath, { force: true });
+			fs.renameSync(replacementPath, filePath);
+		}
+		return realExactUnlink(filePath, identity);
+	});
+	try {
+		expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		await expect(
+			manager.stageDefaultModelSelection("provider/model", "high", { appendThinkingLevel: true }),
+		).rejects.toThrow("bounded_default_selection_source_changed");
+		expect(injectedReplacement).toBe(true);
+		const tempFiles = fs.readdirSync(tempDir.path()).filter(name => name.endsWith(".default-selection.tmp"));
+		expect(tempFiles).toHaveLength(1);
+		expect(fs.readFileSync(path.join(tempDir.path(), tempFiles[0]!), "utf8")).toBe("another writer\n");
+	} finally {
+		exactUnlinkSpy.mockRestore();
+		await manager.close();
+		tempDir.removeSync();
 	}
 });
 

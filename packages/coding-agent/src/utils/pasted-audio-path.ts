@@ -16,6 +16,8 @@ export type PastedAudioPathParseResult = {
 	requiresConfirmation: true;
 };
 
+export type PastedMediaKind = "audio" | "video" | "webm";
+
 function pathApi(platform: NodeJS.Platform): typeof path.posix | typeof path.win32 {
 	return platform === "win32" ? path.win32 : path.posix;
 }
@@ -35,12 +37,25 @@ export function isPastedWebm(filePath: string): boolean {
 	return videoMimeType(filePath) === "video/webm";
 }
 
-function isAudioPath(filePath: string): boolean {
-	return audioMimeType(filePath) !== undefined || isPastedWebm(filePath);
+/** Any supported video container extension, including WebM. */
+export function isPastedVideo(filePath: string): boolean {
+	return videoMimeType(filePath) !== undefined;
+}
+
+/** Extension-only classification; `.webm` can be either audio or video before submission probes it. */
+export function pastedMediaKind(filePath: string): PastedMediaKind | undefined {
+	if (isPastedWebm(filePath)) return "webm";
+	if (audioMimeType(filePath) !== undefined) return "audio";
+	if (videoMimeType(filePath) !== undefined) return "video";
+	return undefined;
+}
+
+function isMediaPath(filePath: string): boolean {
+	return pastedMediaKind(filePath) !== undefined;
 }
 
 /**
- * Audio candidates among absolute paths (macOS pasteboard file list), in order.
+ * Audio and video candidates among absolute paths (macOS pasteboard file list), in order.
  * Purely extension-based: never touches the filesystem.
  */
 export function audioFilePathsFromList(
@@ -48,13 +63,13 @@ export function audioFilePathsFromList(
 	options: { platform?: NodeJS.Platform } = {},
 ): string[] {
 	const api = pathApi(options.platform ?? process.platform);
-	return paths.filter(candidate => api.isAbsolute(candidate) && isAudioPath(candidate));
+	return paths.filter(candidate => api.isAbsolute(candidate) && isMediaPath(candidate));
 }
 
 /**
- * Parse a complete pasted audio path list without filesystem access.
+ * Parse a complete pasted audio or video path list without filesystem access.
  *
- * Every token must decode to an audio candidate, so prose or non-audio path pastes
+ * Every token must decode to a media candidate, so prose or non-media path pastes
  * keep their existing literal-text behavior. Terminal pastes require explicit
  * confirmation before any mention token is inserted.
  */
@@ -64,13 +79,14 @@ export function parsePastedAudioPaths(
 ): PastedAudioPathParseResult | undefined {
 	const platform = options.platform ?? process.platform;
 	const candidates = decodePastedPathCandidates(text, options, MAX_PASTED_AUDIO_COUNT);
-	if (!candidates || candidates.length === 0) return undefined;
+	// A single text path is never proof of a file selection, even with a clipboard-style name.
+	if (!candidates || candidates.length < 2) return undefined;
 
 	const api = pathApi(platform);
 	const cwd = options.cwd ?? process.cwd();
 	const paths: string[] = [];
 	for (const candidate of candidates) {
-		if (!isAudioPath(candidate)) return undefined;
+		if (!isMediaPath(candidate)) return undefined;
 		if (hasUnsupportedUrlScheme(candidate)) return undefined;
 		if (isUnsupportedWindowsPath(candidate, platform)) return undefined;
 		paths.push(api.resolve(cwd, candidate));
@@ -88,9 +104,9 @@ function needsQuotedMention(relativePath: string): boolean {
 }
 
 /**
- * Convert a decoded audio file path into a safe `@relative` mention token.
+ * Convert a decoded audio or video file path into a safe `@relative` mention token.
  *
- * Only exact workspace-local audio paths without mention-parsing metacharacters
+ * Only exact workspace-local media paths without mention-parsing metacharacters
  * are accepted. Everything else returns undefined so the caller can keep
  * literal text. No file is opened or read.
  */
@@ -100,7 +116,7 @@ export function formatPastedAudioMention(
 ): string | undefined {
 	const platform = options.platform ?? process.platform;
 	const api = pathApi(platform);
-	if (!filePath || !isAudioPath(filePath)) return undefined;
+	if (!filePath || !isMediaPath(filePath)) return undefined;
 	if (hasUnsupportedUrlScheme(filePath)) return undefined;
 	if (isUnsupportedWindowsPath(filePath, platform)) return undefined;
 

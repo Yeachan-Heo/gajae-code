@@ -1,6 +1,4 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import * as timers from "node:timers/promises";
 import { type AgentMessage, ThinkingLevel } from "@gajae-code/agent-core";
 import type { ImageContent } from "@gajae-code/ai/core";
 import type { ClipboardImage } from "@gajae-code/natives";
@@ -46,14 +44,16 @@ import {
 	readMacFileUrlsFromClipboard,
 	readTextFromClipboard,
 } from "../../utils/clipboard";
-import { getEditorCommand, openInEditor } from "../../utils/external-editor";
+import { getEditorCommand, openInEditor, withExternalEditor } from "../../utils/external-editor";
+import { extractFileMentions } from "../../utils/file-mentions";
 import { ensureSupportedImageInput, ImageInputTooLargeError } from "../../utils/image-loading";
 import { resizeImage } from "../../utils/image-resize";
 import {
 	audioFilePathsFromList,
 	formatPastedAudioMention,
-	isPastedWebm,
+	isPastedVideo,
 	parsePastedAudioPaths,
+	pastedMediaKind,
 } from "../../utils/pasted-audio-path";
 import { loadPastedImageBatch, PastedImageBatchError } from "../../utils/pasted-image-loading";
 import {
@@ -103,6 +103,12 @@ export const AVAILABILITY_GATED_NAV_PALETTE_ACTIONS = [
 interface Expandable {
 	setExpanded(expanded: boolean): void;
 	setManuallyExpanded?(expanded: boolean): void;
+}
+
+type PastedMediaLabel = "audio" | "media";
+
+function pastedMediaLabel(mediaPaths: readonly string[]): PastedMediaLabel {
+	return mediaPaths.some(isPastedVideo) ? "media" : "audio";
 }
 
 export const INTERACTIVE_ABORT_CLEANUP_TIMEOUT_MS = 5_000;
@@ -877,7 +883,7 @@ export class InputController {
 				const now = Date.now();
 				if (now - this.ctx.lastEscapeTime < EMPTY_EDITOR_DOUBLE_ESCAPE_WINDOW_MS) {
 					if (action === "tree") {
-						this.ctx.showTreeSelector();
+						void this.ctx.showTreeSelector();
 					} else {
 						this.ctx.showUserMessageSelector();
 					}
@@ -963,6 +969,7 @@ export class InputController {
 		this.#registerCommandPaletteAction("app.clipboard.copyPrompt", copyPrompt);
 		this.#registerCommandPaletteAction("app.clipboard.copyOAuthUrl", () => this.ctx.copyOAuthUrl(), true);
 		this.ctx.editor.onPasteText = (text, context) => this.handleTextPaste(text, context);
+		this.ctx.editor.onAsyncPasteRestored = () => this.ctx.ui.requestRender();
 		this.ctx.editor.onPastePendingInputCleared = (reason, restoredInputCount) => {
 			const reasonText = reason === "timeout" ? "timed out" : "exceeded the input queue limit";
 			this.ctx.showWarning(
@@ -1033,7 +1040,7 @@ export class InputController {
 			});
 		}
 		const showTree = () => {
-			this.ctx.showTreeSelector();
+			void this.ctx.showTreeSelector();
 			return undefined;
 		};
 		this.#registerCommandPaletteAction("app.session.tree", showTree);
@@ -2644,7 +2651,7 @@ export class InputController {
 		if (this.ctx.isBashMode || this.ctx.isPythonMode) return false;
 		// Cmd+V on an image-only clipboard arrives as an empty bracketed paste in some
 		// terminals: read the image from the clipboard instead of inserting nothing.
-		if (text.length === 0) return this.handleImagePaste();
+		if (text.length === 0) return this.handleImagePaste(context);
 		const parsedImages = parsePastedImagePaths(text, { cwd: this.ctx.sessionManager.getCwd() });
 		if (parsedImages) {
 			if (parsedImages.kind === "too-many") {
@@ -2657,76 +2664,110 @@ export class InputController {
 				context,
 			);
 		}
-		const parsedAudio = parsePastedAudioPaths(text, { cwd: this.ctx.sessionManager.getCwd() });
-		if (!parsedAudio) return false;
-		return this.#attachPastedAudioPaths(parsedAudio.paths, context);
+		return this.#handlePastedMediaText(text, context);
 	}
 
-	#canAttachPastedAudio(): boolean {
-		const imagesBlocked =
+	#pastedMediaBlocked(): boolean {
+		return (
 			(isSettingsInitialized() && settings.get("images.blockImages") === true) ||
-			this.ctx.settings?.get("images.blockImages") === true;
-		return this.ctx.session?.canReadAudio?.() === true && !imagesBlocked;
+			this.ctx.settings?.get("images.blockImages") === true
+		);
 	}
 
-	#formatPastedAudioMentions(audioPaths: readonly string[]): string[] | undefined {
-		const cwd = this.ctx.sessionManager.getCwd();
+	#canReadPastedAudio(): boolean {
+		return this.ctx.session?.canReadAudio?.() === true;
+	}
+
+	#canReadPastedVideo(): boolean {
+		return this.ctx.session?.canReadVideo?.() === true;
+	}
+
+	#canAttachPastedMediaPath(mediaPath: string): boolean {
+		if (this.#pastedMediaBlocked()) return false;
+		const kind = pastedMediaKind(mediaPath);
+		if (kind === "audio") return this.#canReadPastedAudio();
+		if (kind === "video") return this.#canReadPastedVideo();
+		if (kind === "webm") return this.#canReadPastedAudio() || this.#canReadPastedVideo();
+		return false;
+	}
+
+	#canAttachPastedMediaPaths(mediaPaths: readonly string[]): boolean {
+		return mediaPaths.every(mediaPath => this.#canAttachPastedMediaPath(mediaPath));
+	}
+
+	#formatPastedMediaMention(mediaPath: string, cwd = this.ctx.sessionManager.getCwd()): string | undefined {
+		if (!this.#canAttachPastedMediaPath(mediaPath)) return undefined;
+		return formatPastedAudioMention(mediaPath, { cwd });
+	}
+
+	#formatPastedMediaMentions(
+		mediaPaths: readonly string[],
+		cwd = this.ctx.sessionManager.getCwd(),
+	): string[] | undefined {
 		const mentions: string[] = [];
-		for (const audioPath of audioPaths) {
-			const mention = formatPastedAudioMention(audioPath, { cwd });
+		for (const mediaPath of mediaPaths) {
+			const mention = this.#formatPastedMediaMention(mediaPath, cwd);
 			if (!mention) return undefined;
 			mentions.push(mention);
 		}
 		return mentions;
 	}
 
-	#showPastedAudioStatus(audioPaths: readonly string[], count: number): void {
-		const kind = audioPaths.some(isPastedWebm) ? "media" : "audio";
+	#showPastedMediaStatus(mediaPaths: readonly string[], count: number): void {
+		const kind = pastedMediaLabel(mediaPaths);
 		try {
 			this.ctx.showStatus(
 				count === 1
-					? `Added ${kind} path: ${sanitizeText(path.basename(audioPaths[0] ?? ""))}`
+					? `Added ${kind} path: ${sanitizeText(path.basename(mediaPaths[0] ?? ""))}`
 					: `Added ${count} ${kind} paths`,
 				{ dim: true },
 			);
 		} catch (error) {
-			logger.warn("Pasted audio prepared but status rendering failed", { error: String(error) });
+			logger.warn("Pasted media prepared but status rendering failed", { error: String(error) });
 		}
 		this.ctx.ui.requestRender();
 	}
 
-	async #attachPastedAudioPaths(audioPaths: readonly string[], context: PasteTextContext): Promise<boolean> {
-		if (!this.#canAttachPastedAudio()) return false;
+	#handlePastedMediaText(text: string, context: PasteTextContext): boolean | Promise<boolean> {
+		const parsed = parsePastedAudioPaths(text, { cwd: this.ctx.sessionManager.getCwd() });
+		return parsed ? this.#attachPastedMediaPaths(parsed.paths, context) : false;
+	}
+
+	async #attachPastedMediaPaths(mediaPaths: readonly string[], context: PasteTextContext): Promise<boolean> {
 		const cwd = this.ctx.sessionManager.getCwd();
-		const mentions = this.#formatPastedAudioMentions(audioPaths);
+		const sessionId = this.ctx.sessionManager.getSessionId?.();
+		const mentions = this.#formatPastedMediaMentions(mediaPaths, cwd);
 		if (!mentions) return false;
 		const editor = this.ctx.editor;
 		const editorText = editor.getText();
 		const signal = context.signal;
-		const kind = audioPaths.some(isPastedWebm) ? "media" : "audio";
+		const kind = pastedMediaLabel(mediaPaths);
 		try {
 			const action = `Attach ${kind}`;
 			const notice =
 				kind === "media"
-					? "WebM may send audio or video frames to the model."
+					? "Media may send audio or video frames to the model."
 					: "Only attach files you intend to send to the model.";
-			const selection = await this.ctx.showHookSelector(
-				`Attach ${audioPaths.length} pasted ${kind} ${audioPaths.length === 1 ? "file" : "files"}?\n${notice}`,
-				[action, "Paste paths literally"],
-				{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
+			const selection = await context.waitForChoice(() =>
+				this.ctx.showHookSelector(
+					`Attach ${mediaPaths.length} pasted ${kind} files?\n${notice}`,
+					[action, "Paste paths literally"],
+					{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
+				),
 			);
-			signal.throwIfAborted();
 			if (selection !== action) return false;
+			signal.throwIfAborted();
 			return context.commit(() => {
 				if (
 					this.ctx.editor !== editor ||
 					editor.getText() !== editorText ||
 					cwd !== this.ctx.sessionManager.getCwd() ||
-					!this.#canAttachPastedAudio()
+					this.ctx.sessionManager.getSessionId?.() !== sessionId ||
+					!this.#canAttachPastedMediaPaths(mediaPaths)
 				)
 					return false;
 				this.ctx.editor.insertText(`${editorText ? " " : ""}${mentions.join(" ")} `);
-				this.#showPastedAudioStatus(audioPaths, mentions.length);
+				this.#showPastedMediaStatus(mediaPaths, mentions.length);
 				return true;
 			});
 		} catch {
@@ -2736,15 +2777,21 @@ export class InputController {
 		}
 	}
 
-	#insertFinderAudioPaths(audioPaths: readonly string[]): boolean {
-		const mentions = this.#canAttachPastedAudio() ? this.#formatPastedAudioMentions(audioPaths) : undefined;
+	#insertFinderMediaPaths(mediaPaths: readonly string[]): boolean {
+		const mentions = this.#formatPastedMediaMentions(mediaPaths);
 		if (!mentions) {
-			this.ctx.editor.insertText(audioPaths.join(" "));
+			const literal = mediaPaths.join(" ");
+			// A file name such as `clip @.env.mp4` would read another file on submission.
+			if (extractFileMentions(literal).length > 0) {
+				this.ctx.showStatus("Path not pasted: a file name contains an @ mention. Rename the file and try again.");
+				return true;
+			}
+			this.ctx.editor.insertText(literal);
 			this.ctx.ui.requestRender();
 			return true;
 		}
 		this.ctx.editor.insertText(`${this.ctx.editor.getText() ? " " : ""}${mentions.join(" ")} `);
-		this.#showPastedAudioStatus(audioPaths, mentions.length);
+		this.#showPastedMediaStatus(mediaPaths, mentions.length);
 		return true;
 	}
 
@@ -2759,11 +2806,12 @@ export class InputController {
 		imagePaths: readonly string[],
 		access: "clipboard-temp" | "confirm" | "user-selected",
 		context: PasteTextContext,
-		finderAudio: readonly string[] = [],
+		finderMedia: readonly string[] = [],
 	): Promise<boolean> {
-		const mediaLabel = finderAudio.some(isPastedWebm) ? "Media" : "Audio";
-		const audioCwd =
-			finderAudio.length && this.#canAttachPastedAudio() ? this.ctx.sessionManager.getCwd() : undefined;
+		const mediaLabel = pastedMediaLabel(finderMedia) === "media" ? "Media" : "Audio";
+		const finderMediaCwd = finderMedia.length ? this.ctx.sessionManager.getCwd() : undefined;
+		const finderMediaEligible = finderMedia.map(file => this.#canAttachPastedMediaPath(file));
+		const sessionId = this.ctx.sessionManager.getSessionId?.();
 		const signal = context.signal;
 		const editor = this.ctx.editor;
 		const editorText = editor.getText();
@@ -2771,13 +2819,16 @@ export class InputController {
 		const pendingImageCount = pendingImages.length;
 		try {
 			if (access === "confirm") {
-				const selection = await this.ctx.showHookSelector(
-					`Attach ${imagePaths.length} pasted images?\nOnly attach files you intend to send to the model.`,
-					["Attach images", "Paste paths literally"],
-					{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
+				const selection = await context.waitForChoice(() =>
+					this.ctx.showHookSelector(
+						`Attach ${imagePaths.length} pasted images?\nOnly attach files you intend to send to the model.`,
+						["Attach images", "Paste paths literally"],
+						{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
+					),
 				);
 				signal.throwIfAborted();
 				if (selection !== "Attach images") return false;
+				if (this.ctx.sessionManager.getSessionId?.() !== sessionId) return false;
 			}
 
 			const loaded = await this.#loadPastedImageBatch({
@@ -2792,7 +2843,8 @@ export class InputController {
 					this.ctx.editor !== editor ||
 					editor.getText() !== editorText ||
 					this.ctx.pendingImages !== pendingImages ||
-					pendingImages.length !== pendingImageCount
+					pendingImages.length !== pendingImageCount ||
+					this.ctx.sessionManager.getSessionId?.() !== sessionId
 				) {
 					return false;
 				}
@@ -2802,13 +2854,14 @@ export class InputController {
 					formatPastedImageReference(`[image ${firstImageNumber + index}]`, sourcePath),
 				);
 				// Commit both subsets together, rechecking the workspace and model after image decoding.
-				let attachedAudio = 0;
-				if (audioCwd && audioCwd === this.ctx.sessionManager.getCwd() && this.#canAttachPastedAudio()) {
-					for (const file of finderAudio) {
-						const mention = formatPastedAudioMention(file, { cwd: audioCwd });
+				let attachedMedia = 0;
+				if (finderMediaCwd !== undefined && finderMediaCwd === this.ctx.sessionManager.getCwd()) {
+					for (const [index, file] of finderMedia.entries()) {
+						if (!finderMediaEligible[index]) continue;
+						const mention = this.#formatPastedMediaMention(file, finderMediaCwd);
 						if (!mention) continue;
 						references.push(mention);
-						attachedAudio++;
+						attachedMedia++;
 					}
 				}
 				try {
@@ -2830,10 +2883,10 @@ export class InputController {
 						loaded.images.length === 1
 							? `Attached image: ${path.basename(loaded.sourcePaths[0] ?? "")}`
 							: `Attached ${loaded.images.length} images`;
-					const omitted = finderAudio.length - attachedAudio;
-					const audioStatus = attachedAudio ? ` · Added ${mediaLabel.toLowerCase()} paths: ${attachedAudio}` : "";
+					const omitted = finderMedia.length - attachedMedia;
+					const mediaStatus = attachedMedia ? ` · Added ${mediaLabel.toLowerCase()} paths: ${attachedMedia}` : "";
 					const warning = omitted ? ` · ${mediaLabel} not attached: ${omitted}` : "";
-					this.ctx.showStatus(imageStatus + audioStatus + warning, { dim: !omitted });
+					this.ctx.showStatus(imageStatus + mediaStatus + warning, { dim: !omitted });
 					this.ctx.ui.requestRender();
 				} catch (error) {
 					logger.warn("Pasted images attached but status rendering failed", { error: String(error) });
@@ -2849,7 +2902,7 @@ export class InputController {
 						? "Failed to attach pasted image"
 						: "Failed to attach pasted images";
 			this.ctx.showStatus(
-				finderAudio.length ? `${reason} · ${mediaLabel} not attached: ${finderAudio.length}` : reason,
+				finderMedia.length ? `${reason} · ${mediaLabel} not attached: ${finderMedia.length}` : reason,
 			);
 			return false;
 		}
@@ -3256,22 +3309,26 @@ export class InputController {
 
 	/**
 	 * Ctrl+V / Cmd+V smart paste. Order matters: macOS pasteboard file URLs first (a Finder-copied
-	 * image also carries a generic file-icon bitmap; audio files become @mentions or literal paths),
+	 * image also carries a generic file-icon bitmap; audio and video files become @mentions or literal paths),
 	 * then the bitmap, then clipboard text, inserted verbatim.
 	 */
-	async handleImagePaste(): Promise<boolean> {
+	async handleImagePaste(context: PasteTextContext = this.#unguardedPasteContext()): Promise<boolean> {
 		try {
+			const editor = this.ctx.editor;
+			const cwd = this.ctx.sessionManager.getCwd();
+			const sessionId = this.ctx.sessionManager.getSessionId?.();
+			const current = () =>
+				!context.signal.aborted &&
+				this.ctx.editor === editor &&
+				this.ctx.sessionManager.getCwd() === cwd &&
+				this.ctx.sessionManager.getSessionId?.() === sessionId;
 			const fileUrls = await this.#clipboard.readMacFileUrls();
+			if (!current()) return false;
 			const filePaths = imageFilePathsFromList(fileUrls);
-			const audioFilePaths = audioFilePathsFromList(fileUrls);
+			const mediaFilePaths = audioFilePathsFromList(fileUrls);
 			if (filePaths.length > 0)
-				return await this.#attachPastedImagePaths(
-					filePaths,
-					"user-selected",
-					this.#unguardedPasteContext(),
-					audioFilePaths,
-				);
-			if (audioFilePaths.length > 0) return this.#insertFinderAudioPaths(audioFilePaths);
+				return await this.#attachPastedImagePaths(filePaths, "user-selected", context, mediaFilePaths);
+			if (mediaFilePaths.length > 0) return this.#insertFinderMediaPaths(mediaFilePaths);
 
 			// Start the text bridge alongside the image bridge: either can shell out, so serial awaits
 			// would stall an empty clipboard by their sum. Settle-mark it so an image-read throw that
@@ -3282,18 +3339,20 @@ export class InputController {
 				() => {},
 			);
 			const image = await this.#clipboard.readImage();
-			if (image) return await this.#attachClipboardImage(image);
+			if (!current()) return false;
+			if (image) return await this.#attachClipboardImage(image, current);
 
 			const text = await textPromise;
+			if (!current()) return false;
 			if (!text) {
 				this.ctx.showStatus("Clipboard is empty");
 				return false;
 			}
-			const parsedAudio = parsePastedAudioPaths(text, { cwd: this.ctx.sessionManager.getCwd() });
-			if (parsedAudio && (await this.#attachPastedAudioPaths(parsedAudio.paths, this.#unguardedPasteContext()))) {
+			if (await this.#handlePastedMediaText(text, context)) {
 				return true;
 			}
-			this.ctx.editor.insertText(text);
+			if (!current()) return false;
+			editor.insertText(text);
 			this.ctx.ui.requestRender();
 			return true;
 		} catch {
@@ -3304,10 +3363,10 @@ export class InputController {
 
 	/** Paste context for keybinding-driven pastes, which have no editor transaction to abort or commit. */
 	#unguardedPasteContext(): PasteTextContext {
-		return { signal: new AbortController().signal, commit: commit => commit() };
+		return { signal: new AbortController().signal, waitForChoice: choose => choose(), commit: commit => commit() };
 	}
 
-	async #attachClipboardImage(image: ClipboardImage): Promise<boolean> {
+	async #attachClipboardImage(image: ClipboardImage, current: () => boolean): Promise<boolean> {
 		let imageData = await ensureSupportedImageInput({
 			type: "image",
 			data: image.data.toBase64(),
@@ -3330,6 +3389,7 @@ export class InputController {
 			}
 		}
 
+		if (!current()) return false;
 		this.ctx.pendingImages = [
 			...this.ctx.pendingImages,
 			{
@@ -3655,28 +3715,6 @@ export class InputController {
 		this.ctx.showStatus(`Thinking blocks: ${this.ctx.hideThinkingBlock ? "hidden" : "visible"}`);
 	}
 
-	#getEditorTerminalPath(): string | null {
-		if (process.platform === "win32") {
-			return null;
-		}
-		return "/dev/tty";
-	}
-
-	async #openEditorTerminalHandle(): Promise<fs.FileHandle | null> {
-		const terminalPath = this.#getEditorTerminalPath();
-		if (!terminalPath) {
-			// Windows inherits stdin. Let Bun finish delivering the Ctrl-G read
-			// before suspend() pauses it, or resume() can stop receiving input.
-			await timers.setImmediate();
-			return null;
-		}
-		try {
-			return await fs.open(terminalPath, "r+");
-		} catch {
-			return null;
-		}
-	}
-
 	async openExternalEditor(): Promise<void> {
 		const editorCmd = getEditorCommand();
 		if (!editorCmd) {
@@ -3684,33 +3722,22 @@ export class InputController {
 			return;
 		}
 
-		const currentText = this.ctx.editor.getExpandedText?.() ?? this.ctx.editor.getText();
-
-		let ttyHandle: fs.FileHandle | null = null;
-		try {
-			ttyHandle = await this.#openEditorTerminalHandle();
-			this.ctx.ui.suspend();
-
-			const stdio: [number | "inherit", number | "inherit", number | "inherit"] = ttyHandle
-				? [ttyHandle.fd, ttyHandle.fd, ttyHandle.fd]
-				: ["inherit", "inherit", "inherit"];
-
-			const result = await openInEditor(editorCmd, currentText, { extension: ".gjc.md", stdio });
-			if (result !== null) {
-				this.ctx.editor.setText(result);
-			}
-		} catch (error) {
-			this.ctx.showWarning(
-				`Failed to open external editor: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		} finally {
-			if (ttyHandle) {
-				await ttyHandle.close();
-			}
-
-			this.ctx.ui.start();
-			this.ctx.ui.requestRender();
-		}
+		await withExternalEditor(
+			this.ctx.ui,
+			async stdio => {
+				const { editor } = this.ctx;
+				const currentText = editor.getExpandedText?.() ?? editor.getText();
+				const result = await openInEditor(editorCmd, currentText, { extension: ".gjc.md", stdio });
+				if (result !== null) editor.setText(result);
+			},
+			{
+				useTty: true,
+				onError: error =>
+					this.ctx.showWarning(
+						`External editor failed: ${error instanceof Error ? error.message : String(error)}`,
+					),
+			},
+		);
 	}
 
 	registerExtensionShortcuts(): void {

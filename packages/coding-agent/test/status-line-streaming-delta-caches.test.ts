@@ -6,6 +6,7 @@ import type { AssistantMessage } from "@gajae-code/ai";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
 import { CustomEditor } from "@gajae-code/coding-agent/modes/components/custom-editor";
+import * as statusLineGh from "@gajae-code/coding-agent/modes/components/status-line/gh";
 import { StatusLineComponent } from "@gajae-code/coding-agent/modes/components/tool-status-header";
 import { EventController } from "@gajae-code/coding-agent/modes/controllers/event-controller";
 import { InteractiveMode } from "@gajae-code/coding-agent/modes/interactive-mode";
@@ -33,6 +34,9 @@ beforeEach(async () => {
 	await initTheme(false);
 	spyOn(git.status, "summary").mockResolvedValue({ staged: 0, unstaged: 0, untracked: 0 });
 	spyOn(git.branch, "default").mockResolvedValue("main");
+	// The `pr` segment would otherwise spawn a real `gh pr view` per lookup; it
+	// outlives the test and writes gh state into the isolated HOME after cleanup.
+	spyOn(statusLineGh, "lookupCurrentPrCached").mockResolvedValue(null);
 });
 
 afterEach(async () => {

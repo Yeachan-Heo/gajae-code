@@ -8,6 +8,7 @@ import type {
 	AssistantMessage,
 	AssistantMessageEvent,
 	Context,
+	SimpleStreamOptions,
 	ToolChoice,
 	ToolResultMessage,
 	TSchema,
@@ -64,6 +65,7 @@ import {
 import {
 	isLocalDispatchRefusalError,
 	isLocalDispatchRefusalMessage,
+	localDispatchRefusalErrorFromMessage,
 	markLocalDispatchRefusal,
 	safeLocalErrorCode,
 	transferLocalDispatchRefusal,
@@ -418,6 +420,15 @@ const standaloneOwnershipStates = new WeakMap<StandaloneRunOwnership, Standalone
  * bounded too.
  */
 const MAX_CONSECUTIVE_MALFORMED_TURNS = 5;
+
+/**
+ * Terminal bound for dispatch admission loops: how many consecutive turns may
+ * have EVERY tool call rejected by tool admission before the run stops. The
+ * first rejection is fed back to the model so a refreshed submitted tool list
+ * or one-shot tool choice can recover; a second consecutive all-rejected batch
+ * proves the loop cannot make progress.
+ */
+const MAX_CONSECUTIVE_ADMISSION_REJECTED_TURNS = 2;
 
 /**
  * How many times a single turn may be re-requested because its tool arguments
@@ -1216,6 +1227,13 @@ function coerceToolResultProviderMetadata(raw: unknown): AgentToolResult["provid
 			return undefined;
 		return raw as AgentToolResult["providerMetadata"];
 	}
+	if (meta.type === "video_file") {
+		const output = meta.output;
+		if (!output || typeof output !== "object" || !("reference" in output)) return undefined;
+		const ref = output.reference;
+		if (!ref || typeof ref !== "object" || !("type" in ref) || ref.type !== "video") return undefined;
+		return raw as AgentToolResult["providerMetadata"];
+	}
 	if (meta.type !== "video_metadata" && meta.type !== "video_read") return undefined;
 	if (typeof meta.output !== "string" && (!meta.output || typeof meta.output !== "object")) return undefined;
 	return raw as AgentToolResult["providerMetadata"];
@@ -1320,6 +1338,8 @@ export function agentLoopContinue(
 
 const isAgentEndEvent = (event: AgentEvent): boolean => event.type === "agent_end";
 const agentEndMessages = (event: AgentEvent): AgentMessage[] => (event.type === "agent_end" ? event.messages : []);
+
+type LateToolUpdateEvent = Extract<AgentEvent, { type: "tool_execution_update" }>;
 
 function createAgentStream(): EventStream<AgentEvent, AgentMessage[]> {
 	return new EventStream<AgentEvent, AgentMessage[]>(isAgentEndEvent, agentEndMessages);
@@ -5944,6 +5964,12 @@ async function runLoopBody(
 	// the loop could run forever. Any turn that produces a non-malformed batch
 	// resets the counter, so healthy runs are unaffected.
 	let consecutiveMalformedTurns = 0;
+	// Deterministic terminal wiring for dispatch admission loops. Counted per
+	// turn so repeated rejected batches stop instead of feeding the same
+	// rejection back to the model indefinitely. Any turn that admits at least
+	// one tool call, or produces no tool call, resets the counter.
+	let consecutiveAdmissionRejectedTurns = 0;
+	let lastAdmissionRejection: string | undefined;
 	const finishCancelled = (scope?: AttemptScope): void => {
 		publishAgentEnd(
 			stream,
@@ -6594,6 +6620,62 @@ async function runLoopBody(
 				stream.end(newMessages);
 				return;
 			}
+
+			// One provider invocation is committed before any tool can run. The upstream
+			// outcome decides managed acceptance; a later local terminal conversion or
+			// consumer abort does not.
+			const providerAccepted = message.stopReason !== "error" && message.stopReason !== "aborted";
+
+			// Detect an all-rejected admission batch before the assistant terminal is
+			// published, so the terminal error reaches canonical message_end consumers
+			// instead of relying on a late loop-local mutation after flush.
+			let allToolCallsRejectedByAdmission = false;
+			let admissionRejectionMessage: string | undefined;
+			if (!wasMalformedToolRecoveryAttempt && message.stopReason !== "error" && message.stopReason !== "aborted") {
+				const admissionToolCalls = message.content.filter(
+					(c): c is Extract<AssistantMessage["content"][number], { type: "toolCall" }> =>
+						c.type === "toolCall" && !isProviderResolvedToolCall(c),
+				);
+				if (admissionToolCalls.length > 0) {
+					if (attemptAdmission?.rejectAll) {
+						allToolCallsRejectedByAdmission = true;
+						admissionRejectionMessage = 'Tool calls are disabled because toolChoice is "none".';
+					} else if (attemptAdmission) {
+						let admissionRejectedCount = 0;
+						for (const toolCall of admissionToolCalls) {
+							const admissionError = toolCallAdmissionError(
+								toolCall.name,
+								attemptAdmission,
+								currentContext.tools,
+							);
+							if (!admissionError) continue;
+							admissionRejectedCount += 1;
+							admissionRejectionMessage ??= admissionError;
+						}
+						allToolCallsRejectedByAdmission = admissionRejectedCount === admissionToolCalls.length;
+					}
+				}
+			}
+			if (allToolCallsRejectedByAdmission) {
+				consecutiveAdmissionRejectedTurns += 1;
+				if (admissionRejectionMessage !== undefined) lastAdmissionRejection = admissionRejectionMessage;
+			} else {
+				consecutiveAdmissionRejectedTurns = 0;
+				lastAdmissionRejection = undefined;
+			}
+			const admissionBreakerTriggered =
+				allToolCallsRejectedByAdmission &&
+				consecutiveAdmissionRejectedTurns >= MAX_CONSECUTIVE_ADMISSION_REJECTED_TURNS;
+			if (admissionBreakerTriggered) {
+				// Every call in each batch was rejected by local admission; retry or
+				// fallback would resend the same configuration and re-bill the model.
+				message.stopReason = "error";
+				const breakerMessage = `Stopping after ${consecutiveAdmissionRejectedTurns} consecutive turns where every tool call was rejected by tool admission${lastAdmissionRejection ? ` (${lastAdmissionRejection})` : ""}.`;
+				message.errorMessage = message.errorMessage
+					? `${message.errorMessage} | ${breakerMessage}`
+					: breakerMessage;
+				markLocalDispatchRefusal(message, localDispatchRefusalErrorFromMessage({ errorMessage: breakerMessage }));
+			}
 			if (attemptTransaction) {
 				message = managedAssistantShell(message, config.model, new Set<string>(), true);
 				const index = currentContext.messages.length - 1;
@@ -6603,9 +6685,6 @@ async function runLoopBody(
 				newMessages[newMessages.length - 1] = message;
 			}
 
-			// One provider invocation is committed before any tool can run.
-			// The provider outcome decides fallback acceptance; a later consumer abort does not.
-			const providerAccepted = message.stopReason !== "error" && message.stopReason !== "aborted";
 			if (escapedToolTransaction) {
 				const acceptedMessage = escapedToolTransaction.acceptedAssistantSnapshot(message);
 				const contextIndex = currentContext.messages.lastIndexOf(message);
@@ -6654,6 +6733,7 @@ async function runLoopBody(
 						});
 					}
 				}
+				if (admissionBreakerTriggered) attemptTransaction.replacePendingAssistantMessage(message);
 				attemptTransaction.flush();
 			} else {
 				transaction?.flush();
@@ -7336,7 +7416,12 @@ async function streamAssistantResponse(
 	// transaction hands them a private copy of any reusable shell at delivery.
 	const canReuseProvisionalShells = !hasProvisionalConsumer;
 	const safeForReuseScope = canReuseProvisionalShells && (scope === undefined || isDetachedPrimitiveRecord(scope));
+	// Resolve credentials before preparing the context; credential lookup can yield to a
+	// catalog refresh.
+	const apiKeyResolution = config.getApiKey ? await config.getApiKey(config.model.provider) : undefined;
+	const resolvedKey = typeof apiKeyResolution === "string" ? apiKeyResolution : apiKeyResolution?.apiKey;
 	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
+	const sourceMessages = config.resolveProviderRequestModel ? context.messages.slice() : undefined;
 	let messages = context.messages;
 	// Revoke before invoking any caller-controlled transform so it cannot retain
 	// a live authenticated object and restore its role for a later custom stream.
@@ -7353,6 +7438,14 @@ async function streamAssistantResponse(
 	// failure (#4777 review follow-up).
 	expireProviderSafetyStopAuthority(messages);
 	if (messages !== context.messages) expireProviderSafetyStopAuthority(context.messages);
+
+	// Resolve any same-destination catalog refresh after the context transform so the row
+	// actually sent is validated against the exact transformed messages before message
+	// normalization, tool schemas, and append-only prefixes are prepared.
+	if (config.resolveProviderRequestModel) {
+		const preparedContext = messages === context.messages ? context : { ...context, messages };
+		config.model = config.resolveProviderRequestModel(config.model, preparedContext, sourceMessages);
+	}
 
 	// Convert to LLM-compatible messages (AgentMessage[] → Message[]) and normalize at the LLM boundary.
 	// Cache hits are keyed by provider-visible content hashes, never message object identity.
@@ -7395,11 +7488,6 @@ async function streamAssistantResponse(
 	}
 	const streamFunction = streamFn || streamSimple;
 
-	// Resolve API key (important for expiring tokens) — do this before resolving
-	// metadata so that the session-sticky credential recorded by getApiKey is
-	// visible to metadataResolver (e.g. for the correct account_uuid in metadata.user_id).
-	const apiKeyResolution = config.getApiKey ? await config.getApiKey(config.model.provider) : undefined;
-	const resolvedKey = typeof apiKeyResolution === "string" ? apiKeyResolution : apiKeyResolution?.apiKey;
 	// The stored row id only describes the resolved key; a static `config.apiKey`
 	// fallback is an external key and carries no attribution.
 	const resolvedApiKey = resolvedKey || config.apiKey;
@@ -7492,9 +7580,13 @@ async function streamAssistantResponse(
 		});
 	};
 
+	let fallbackAttempt: SimpleStreamOptions["fallbackAttempt"];
+	let dispatchRefused = false;
+	let releaseProviderRequest: (() => void) | undefined;
+	let providerLifecycle: Promise<void> | undefined;
+	let providerLifecycleSettled = false;
 	try {
-		return await runInActiveSpan(chatSpan, async () => {
-			const fallbackAttempt = config.fallbackManaged ? config.nextFallbackAttempt?.(config.model) : undefined;
+		const result = await runInActiveSpan(chatSpan, async () => {
 			const providerReservation =
 				config.resourceLedger && config.resourceRunId
 					? config.resourceLedger.reserveProducer(
@@ -7511,6 +7603,15 @@ async function streamAssistantResponse(
 				const aborted = emitAbortedAssistantMessage(null, false, context, config, stream, scope);
 				await finishChat(aborted);
 				return aborted;
+			}
+			// Admission can refuse before a token is charged; transport can still veto it afterwards.
+			try {
+				const release = config.beforeProviderRequest?.(config.model);
+				if (typeof release === "function") releaseProviderRequest = release;
+				fallbackAttempt = config.fallbackManaged ? config.nextFallbackAttempt?.(config.model) : undefined;
+			} catch (error) {
+				providerReservation?.ok && providerReservation.lease.closeDiscovery();
+				throw error;
 			}
 			// Fingerprint the exact provider-visible request only once it is really sent.
 			const promptPrefix = config.promptPrefixTracker?.observe(config.model, llmContext, {
@@ -7549,11 +7650,15 @@ async function streamAssistantResponse(
 			let responseForResult: { result(): Promise<AssistantMessage> } | undefined;
 			const getResponseResult = (): Promise<AssistantMessage> =>
 				(responseResultPromise ??= Promise.resolve().then(() => responseForResult!.result()));
-			const providerLifecycle = responsePromise.then(async response => {
+			providerLifecycle = responsePromise.then(async response => {
 				responseForResult = response;
 				await iteratorSettled;
 				await Promise.allSettled([getResponseResult()]);
 			});
+			const markSettled = () => {
+				providerLifecycleSettled = true;
+			};
+			void providerLifecycle.then(markSettled, markSettled);
 			const closeLateFactoryResponse = (): void => {
 				void responsePromise.then(
 					response => {
@@ -7608,7 +7713,13 @@ async function streamAssistantResponse(
 			let partialMessage: AssistantMessage | null = null;
 			let addedPartial = false;
 
-			const responseIterator = response[Symbol.asyncIterator]();
+			let responseIterator: AsyncIterator<AssistantMessageEvent>;
+			try {
+				responseIterator = response[Symbol.asyncIterator]();
+			} catch (error) {
+				settleIterator();
+				throw error;
+			}
 			let iteratorClosed = false;
 			const closeIterator = (): void => {
 				if (iteratorClosed) return;
@@ -8084,7 +8195,10 @@ async function streamAssistantResponse(
 			await finishChat(trailing);
 			return trailing;
 		});
+		dispatchRefused = result.stopReason === "error" && isLocalDispatchRefusalMessage(result);
+		return result;
 	} catch (err) {
+		dispatchRefused = isLocalDispatchRefusalError(err);
 		failChatSpan(telemetry, chatSpan, {
 			stepNumber: chatStepNumber,
 			errorObject: err,
@@ -8092,6 +8206,18 @@ async function streamAssistantResponse(
 			baseUrl: config.model.baseUrl,
 		});
 		throw err;
+	} finally {
+		const release = releaseProviderRequest;
+		releaseProviderRequest = undefined;
+		if (release) {
+			// An aborted attempt returns before its late factory/iterator cleanup settles.
+			// Keep the dispatch lease held until the attempt's provider lifecycle completes.
+			if (providerLifecycle && !providerLifecycleSettled) void providerLifecycle.then(release, release);
+			else release();
+		}
+		// Managed streams disable internal retries. Only undo this invocation's charge,
+		// never a previous attempt or a provider failure with a lookalike error code.
+		if (fallbackAttempt && dispatchRefused && !capturedHeaders) config.onManagedAttemptRefused?.();
 	}
 }
 
@@ -8394,14 +8520,19 @@ async function executeToolCalls(
 		record.eventFields = eventFields;
 		bindDispatchedToolIdentity(startEvent, record.tool);
 		const onUpdate: NonNullable<Parameters<AgentTool["execute"]>[3]> = partialResult => {
-			stream.push({
+			const update: LateToolUpdateEvent = {
 				type: "tool_execution_update",
 				toolCallId: eventFields.toolCallId,
 				toolName: eventFields.toolName,
 				args: effectiveArgs,
 				partialResult: coerceToolResult(partialResult).result,
 				scope,
-			});
+			};
+			if (stream.done) {
+				config.onLateToolUpdate?.(update);
+				return;
+			}
+			stream.push(update);
 		};
 		const invocationArguments = [
 			eventFields.toolCallId,
@@ -8473,7 +8604,9 @@ async function executeToolCalls(
 					record.argumentValidationFailed = true;
 					const normalizedName = stripToolNamespace(toolCall.name);
 					const nameDetail =
-						normalizedName === INTENT_FIELD || normalizedName.length === 0
+						normalizedName === INTENT_FIELD ||
+						normalizedName === LEGACY_INTENT_FIELD ||
+						normalizedName.length === 0
 							? `Tool name missing; \`${INTENT_FIELD}\` is a parameter, not a tool.`
 							: `Tool name missing; \`${toolCall.name}\` is not a valid tool name.`;
 					throw markDesignedError(

@@ -79,7 +79,7 @@ describe("formatIrcMessageBlock", () => {
 		"incoming",
 		"autoreply",
 		"relay",
-	] as const)("renders compact inline headers and history-only %s bodies", kind => {
+	] as const)("renders inline headers and bodies together with %s history bodies", kind => {
 		const parsed = {
 			...message(kind, "first\tline\nsecond line"),
 			from: "alice\r\n[IRC] forged\u202e👩🏽‍💻",
@@ -103,7 +103,7 @@ describe("formatIrcMessageBlock", () => {
 			expect(history).toContain(content);
 		}
 		for (const content of block.bodyLines) {
-			expect(inline).not.toContain(content);
+			expect(inline).toContain(content);
 			expect(history).toContain(content);
 		}
 		expect(inline).toContain(header);

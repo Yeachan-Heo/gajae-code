@@ -6,15 +6,12 @@
  */
 
 import type { Model, ProviderSessionState, SimpleStreamOptions } from "@gajae-code/ai/types";
-import {
-	isLocalDispatchRefusalMessage,
-	localDispatchRefusalErrorFromMessage,
-} from "@gajae-code/ai/utils/provider-dispatch";
 import { assertEndpointConfiguration, type EndpointConfiguration, prompt } from "@gajae-code/utils";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import type { AgentMessage } from "../types";
 import { estimateMessageTokensHeuristic } from "./compaction";
 import type { ReadonlySessionManager, SessionEntry } from "./entries";
+import { throwIfLocalDispatchRefusal } from "./errors";
 import {
 	type ConvertToLlm,
 	convertToLlm,
@@ -369,7 +366,7 @@ export async function generateBranchSummary(
 		return { aborted: true };
 	}
 	if (response.stopReason === "error") {
-		if (isLocalDispatchRefusalMessage(response)) throw localDispatchRefusalErrorFromMessage(response);
+		throwIfLocalDispatchRefusal(response);
 		return { error: response.errorMessage || "Summarization failed" };
 	}
 

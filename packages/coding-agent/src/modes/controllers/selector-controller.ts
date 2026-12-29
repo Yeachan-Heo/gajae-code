@@ -123,6 +123,7 @@ function credentialStoreOperationError(action: "Login" | "Logout", error: unknow
 }
 
 import { sessionSubsessions } from "../../sdk/subsession-bootstrap";
+import { type RetainedSubsessionSummary, resolveRetainedTranscriptLinks } from "../../sdk/subsession-service";
 import {
 	filterAutoImportOAuthCredentials,
 	formatDiscoverySummary,
@@ -143,11 +144,9 @@ import {
 	MODEL_ONBOARDING_SETUP_COMMAND,
 } from "../../setup/model-onboarding-guidance";
 import {
-	addApiCompatibleProvider,
-	assertProviderConfigLoaded,
+	addLiveApiCompatibleProvider,
 	formatProviderSetupResult,
 	probeOpenAIModelsList,
-	reloadAndRefreshDiscoveryCatalog,
 } from "../../setup/provider-onboarding";
 import { getThinkingLevelMetadata, modelSupportsThinkingOff } from "../../thinking";
 import {
@@ -270,8 +269,18 @@ interface DefaultAssignmentRollbackSnapshot {
 	durableOwnership: DurableModelProfileOwnership;
 	modelRolesOverride: SettingValue<"modelRoles"> | undefined;
 	agentOverridesOverride: SettingValue<"task.agentModelOverrides"> | undefined;
+	modelRoleEntryRevisions: ReadonlyMap<string, symbol>;
+	agentModelOverrideEntryRevisions: ReadonlyMap<string, symbol>;
 	profileOverride: SettingValue<"modelProfile.default"> | undefined;
-	chain: { entries: readonly string[]; origin: string; identity?: string; explicitHead?: boolean } | undefined;
+	chain:
+		| {
+				entries: readonly string[];
+				origin: string;
+				identity?: string;
+				explicitHead?: boolean;
+				preserveGlobalProfile?: true;
+		  }
+		| undefined;
 	activeProfile: string | undefined;
 	profileInstalledOverrideState: AgentSessionProfileInstalledOverrideState | undefined;
 	canonicalVariant: string | undefined;
@@ -318,6 +327,8 @@ export class SelectorController {
 			durableOwnership: readDurableModelProfileOwnership(this.ctx.settings),
 			modelRolesOverride: this.ctx.settings.getOverride("modelRoles"),
 			agentOverridesOverride: this.ctx.settings.getOverride("task.agentModelOverrides"),
+			modelRoleEntryRevisions: this.ctx.settings.getOverrideEntryRevisions("modelRoles"),
+			agentModelOverrideEntryRevisions: this.ctx.settings.getOverrideEntryRevisions("task.agentModelOverrides"),
 			profileOverride: this.ctx.settings.getOverride("modelProfile.default"),
 			chain: this.ctx.session.getConfiguredModelChainState("default"),
 			activeProfile: this.ctx.session.getActiveModelProfile?.(),
@@ -382,16 +393,28 @@ export class SelectorController {
 				rollbackErrors.push(rollbackError);
 			}
 		};
-		restore(() =>
-			snapshot.modelRolesOverride === undefined
-				? this.ctx.settings.clearOverride("modelRoles")
-				: this.ctx.settings.override("modelRoles", snapshot.modelRolesOverride),
-		);
-		restore(() =>
-			snapshot.agentOverridesOverride === undefined
-				? this.ctx.settings.clearOverride("task.agentModelOverrides")
-				: this.ctx.settings.override("task.agentModelOverrides", snapshot.agentOverridesOverride),
-		);
+		restore(() => {
+			if (snapshot.modelRolesOverride === undefined) {
+				this.ctx.settings.clearOverride("modelRoles", { preserveReplacement: true });
+				return;
+			}
+			this.ctx.settings.override("modelRoles", snapshot.modelRolesOverride, undefined, {
+				claimedKeys: Object.keys(snapshot.modelRolesOverride),
+				...(snapshot.modelRoleEntryRevisions.size > 0 ? { entryRevisions: snapshot.modelRoleEntryRevisions } : {}),
+			});
+		});
+		restore(() => {
+			if (snapshot.agentOverridesOverride === undefined) {
+				this.ctx.settings.clearOverride("task.agentModelOverrides", { preserveReplacement: true });
+				return;
+			}
+			this.ctx.settings.override("task.agentModelOverrides", snapshot.agentOverridesOverride, undefined, {
+				claimedKeys: Object.keys(snapshot.agentOverridesOverride),
+				...(snapshot.agentModelOverrideEntryRevisions.size > 0
+					? { entryRevisions: snapshot.agentModelOverrideEntryRevisions }
+					: {}),
+			});
+		});
 		restore(() =>
 			snapshot.profileOverride === undefined
 				? this.ctx.settings.clearOverride("modelProfile.default")
@@ -405,6 +428,7 @@ export class SelectorController {
 					snapshot.chain?.origin ?? "rollback",
 					snapshot.chain?.identity,
 					snapshot.chain?.explicitHead ?? true,
+					snapshot.chain?.preserveGlobalProfile,
 				),
 			);
 			restore(() => this.ctx.session.restoreDefaultFallbackRuntimeState(snapshot.fallbackRuntimeState));
@@ -930,29 +954,13 @@ export class SelectorController {
 				const generation = wizard.currentSubmitGeneration();
 				const isCurrentSubmission = (): boolean => wizard.isSubmitCurrent(generation);
 				try {
-					const result = await addApiCompatibleProvider({
-						...input,
-						authStorage: this.ctx.session.modelRegistry.authStorage,
-					});
-					let recoveryHint: string | null = null;
-					if (result.discoveryEnabled && !result.preset) {
-						// A discovery-only add has no static models and no cache yet,
-						// so an offline reload alone leaves an empty catalog. Refresh
-						// only the new provider online; a hint is surfaced instead
-						// of unconditional success when it stays unavailable.
-						recoveryHint = await reloadAndRefreshDiscoveryCatalog(
-							this.ctx.session.modelRegistry,
-							result.providerId,
-							this.ctx.session.credentialSessionId,
-						);
-					} else {
-						await this.ctx.session.modelRegistry.refresh("offline", this.ctx.session.credentialSessionId);
-					}
-					assertProviderConfigLoaded(
+					const { result, recoveryHint } = await addLiveApiCompatibleProvider(
+						{
+							...input,
+							authStorage: this.ctx.session.modelRegistry.authStorage,
+						},
 						this.ctx.session.modelRegistry,
-						result.providerId,
-						result.modelsPath,
-						result.credentialSource,
+						this.ctx.session.credentialSessionId,
 					);
 					await this.ctx.notifyConfigChanged?.();
 					// A late settle after Esc-cancel or a mid-submit revision
@@ -2295,6 +2303,7 @@ export class SelectorController {
 									chainState?.origin ?? "profile-activation",
 									chainState?.identity ?? this.ctx.session.getActiveModelProfile?.(),
 									chainState?.explicitHead ?? true,
+									...(chainState?.preserveGlobalProfile ? [true as const] : []),
 								);
 							}
 						}
@@ -2559,11 +2568,43 @@ export class SelectorController {
 		});
 	}
 
-	showTreeSelector(): void {
+	async showTreeSelector(): Promise<void> {
+		const parent = this.ctx.session;
+		const service = sessionSubsessions(parent);
+		if (service) {
+			await service.loadRetainedChildren().catch(() => undefined);
+			if (this.ctx.isStopped?.() || this.ctx.session !== parent || parent.isDisposed) return;
+		}
 		const tree = getTreeForInternalRead(this.ctx.sessionManager);
 		const realLeafId = this.ctx.sessionManager.getLeafId();
+		let children = service?.knownChildLinks() ?? [];
+		const links = await resolveRetainedTranscriptLinks(
+			this.ctx.sessionManager.getEntries(),
+			this.ctx.settings.getAgentDir(),
+		);
+		if (this.ctx.isStopped?.() || this.ctx.session !== parent || parent.isDisposed) return;
+		if (!service) {
+			children = links;
+		} else {
+			const merged = new Map(children.map(child => [child.sessionId, child]));
+			for (const link of links) {
+				const existing = merged.get(link.sessionId);
+				if (!existing) {
+					merged.set(link.sessionId, link);
+					continue;
+				}
+				if (!existing.sessionFile && existing.hostState !== "open") {
+					merged.set(link.sessionId, {
+						...existing,
+						hostState: existing.hostState === "closed" ? existing.hostState : link.hostState,
+						...(link.sessionFile === undefined ? {} : { sessionFile: link.sessionFile }),
+					});
+				}
+			}
+			children = [...merged.values()];
+		}
 
-		if (tree.length === 0) {
+		if (tree.length === 0 && children.length === 0) {
 			this.ctx.showStatus("No entries in session");
 			return;
 		}
@@ -2599,7 +2640,7 @@ export class SelectorController {
 
 						if (summaryChoice === undefined) {
 							// User pressed escape - re-show tree selector
-							this.showTreeSelector();
+							await this.showTreeSelector();
 							return;
 						}
 
@@ -2650,7 +2691,7 @@ export class SelectorController {
 						if (result.aborted) {
 							// Summarization aborted - re-show tree selector
 							this.ctx.showStatus("Branch summarization cancelled");
-							this.showTreeSelector();
+							await this.showTreeSelector();
 							return;
 						}
 						if (result.cancelled) {
@@ -2689,6 +2730,13 @@ export class SelectorController {
 					this.ctx.ui.requestRender();
 				},
 				settings.get("treeFilterMode"),
+				{
+					children,
+					onSelect: sessionId => {
+						done();
+						this.ctx.showSessionObserver("Sessions", sessionId);
+					},
+				},
 			);
 			return { component: selector, focus: selector };
 		});
@@ -3704,14 +3752,32 @@ export class SelectorController {
 		});
 	}
 
-	showSessionObserver(registry: SessionObserverRegistry, jobs?: JobsObserver, initial?: HubTab, id?: string): void {
+	async showSessionObserver(
+		registry: SessionObserverRegistry,
+		jobs?: JobsObserver,
+		initial?: HubTab,
+		id?: string,
+	): Promise<void> {
 		const parent = this.ctx.session;
 		const service = sessionSubsessions(parent);
-		const hosted = () =>
-			this.ctx.session === parent && !parent.isDisposed && service === sessionSubsessions(parent)
-				? (service?.focusRoster() ?? [])
-				: [];
+		if (service) await service.loadRetainedChildren().catch(() => undefined);
+		if (this.ctx.isStopped?.() || this.ctx.session !== parent || parent.isDisposed) return;
+		const offlineLinks: readonly RetainedSubsessionSummary[] = service
+			? []
+			: await resolveRetainedTranscriptLinks(this.ctx.sessionManager.getEntries(), this.ctx.settings.getAgentDir());
+		if (this.ctx.isStopped?.() || this.ctx.session !== parent || parent.isDisposed) return;
+		const hosted = () => {
+			if (this.ctx.session !== parent || parent.isDisposed || service !== sessionSubsessions(parent)) return [];
+			return [...(service?.focusRoster() ?? []), ...(service?.retainedRoster() ?? []), ...offlineLinks];
+		};
 		const observeKeys = this.ctx.keybindings.getKeys("app.session.observe");
+		const readSetting = <T>(read: () => T, fallback: T): T => {
+			try {
+				return read();
+			} catch {
+				return fallback;
+			}
+		};
 		let cleanup: (() => void) | undefined;
 		let overlayHandle: OverlayHandle | undefined;
 
@@ -3727,6 +3793,23 @@ export class SelectorController {
 			hosted,
 			service,
 			requestRender: () => this.ctx.ui.requestRender(),
+			render: {
+				ui: this.ctx.ui,
+				cwd: () => this.ctx.sessionManager.getCwd(),
+				getLeafId: () => this.ctx.sessionManager.getLeafId(),
+				getToolByName: name => this.ctx.session.getToolByName(name),
+				getMessageRenderer: customType => this.ctx.session.extensionRunner?.getMessageRenderer(customType),
+				hideThinkingBlock: this.ctx.hideThinkingBlock,
+				toolOutputExpanded: this.ctx.toolOutputExpanded,
+				showImages: readSetting(() => settings.get("terminal.showImages"), true),
+				readToolResultPreview: readSetting(() => settings.get("read.toolResultPreview"), false),
+				editFuzzyThreshold: readSetting(() => settings.get("edit.fuzzyThreshold"), 0.95),
+				editAllowFuzzy: readSetting(() => settings.get("edit.fuzzyMatch"), true),
+				observerShortcut: (
+					this.ctx.keybindings as { getDisplayString?: (id: string) => string }
+				).getDisplayString?.("app.session.observe"),
+				parentAgentId: parent.getAgentId?.(),
+			},
 			intervene: async (id, text) => {
 				if (this.ctx.session !== parent || parent.isDisposed) throw new Error("Parent session unavailable.");
 				await steerFocusedSubagent(parent.getAsyncJobManager(), parent.getAgentId(), id, text);

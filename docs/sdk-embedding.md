@@ -335,6 +335,8 @@ a cancellation request is not proof that extension work was cleaned up.
 
 `forkEmbeddedSession({ file, cwd, directory })` copies the complete captured transcript, including inactive branches, to a new session. Use `{ file, cwd, managed: true, agentDir }` for a managed destination. The source is read without claiming it. The destination uses the caller's `owner.surface` or the current process surface. The caller must close the returned `SessionManager` or transfer it to a session that owns its lifetime. A failed capture rejects before destination setup. Destination setup, malformed schema, oversized input, and source identity revalidation failures before publication leave no destination transcript and are reported as ordinary retryable errors rather than `EmbeddedForkOutcomeUnknownError`. Even invalid entries can trigger managed scope setup or permission repair. In the same managed scope, a repair that changes the captured source identity invalidates the capture. `EmbeddedForkOutcomeUnknownError` means publication started and cannot be ruled out (including when a source identity check fails during or after publication): reconcile the destination files before retrying. `forkEmbeddedSession` uses `forkFromCaptured`'s default `shadow` session-memory mode, which skips the bounded fork path; transcripts above the 128 MiB eager hydration limit are rejected as `oversized` even though capture accepts larger transcripts. An empty inventory alone is not proof of absence, because reads can fail. The SDK does not roll back published evidence or automatically retry. A successful fork follows the session manager's normal terminal behavior, including a best-effort update of the `--continue` breadcrumb when a terminal ID exists.
 
+For a successful captured fork, `manager.getForkPublication()` returns the staged writer's original `ForkPublication` (final file, session ID, managed flag and file identity), or `undefined` without file-backed writer evidence. The result is a copy, not a fresh stat. Appends and replacements do not update it. Switching to another session discards it; reopening a transcript does not recreate it. It is not authorization to delete a transcript or its artifacts.
+
 ## Session manager behavior (persistent vs in-memory)
 
 `AgentSession` always uses a `SessionManager`; behavior depends on which factory you use.
@@ -368,6 +370,8 @@ Both previews require stable entry IDs: legacy version 1 and unversioned transcr
 `readEmbeddedTranscriptTail(session)` checks the committed tail without moving the open session's cursor. It reads one nonblocking descriptor under the eager-read size cap and returns `undefined` for an oversized, changing, or non-regular transcript, or when its persisted entry IDs are unavailable. This is a display hint, not authorization to write: a filesystem that cannot distinguish same-size rewrites by its timestamps can serve a stale result. An unavailable transcript or mismatched session identity yields `undefined`, not an empty conversation.
 
 `isEmbeddedAppendRefused(session)` reports a write refused because another writer changed the transcript before publication. `isEmbeddedWriteUncertain(session)` reports a write that may already have taken effect, including a latched write failure, a successful replacement followed by a conflicting read-back, or a disk-full append handed to storage. Disk-full uncertainty does not latch an error, so a later write can still retry, and it clears after a successful full rewrite repairs the transcript. Both predicates can be false even when further writes are blocked: relocation checks or serialization can fail before any transcript mutation. Do not automatically replay a write. Reopen and reconcile the transcript first. Neither predicate grants permission to write.
+
+Both readers reject unknown entry kinds by default. For a read-only display of a transcript from a newer writer, pass `{ unknownEntries: "topology" }` as the second argument to `readEmbeddedTranscriptTail` or the fourth to `readEmbeddedTranscriptHistory`. Unknown nodes retain their IDs and parent links but do not contribute messages. `unknownEntries: true` in the result signals an incomplete projection, even when the held and committed IDs match. This does not enable resume or writes. Malformed known entries remain subject to the same checks.
 
 ### In-memory
 
@@ -428,6 +432,35 @@ For a failed transcript write, `isTranscriptBusy(error)` identifies contention b
 - `sdkEndpointAttachedClients(sessionId)` counts the clients attached to the session's endpoint, leaving out observer-only sockets (an idle chat daemon). Use it to keep a session open while a remote client is attached. `session.isSdkRunActive` tells whether the run in progress carries a remote client's message received through the endpoint, rather than only the process's own prompts, its queued messages or an extension's turns. It is true from `agent_start` for a run a remote prompt started, and from the moment a remote steer or follow-up is consumed into a running run; read it at `agent_start` and at `turn_start` to see both.
 - A process that sanitizes its own `process.env` can save a startup snapshot and pass it to `setBrokerLaunchEnvironment(env)` before changing directories. The SDK filters project `.env` values from the snapshot using the same rules as a terminal launch. The broker can outlive the process and launch hosts for sessions in other projects.
 
+## Embedded session factory
+
+`createEmbeddedAgentSession(options)` owns a session's creation, initialization and scoped resource cleanup for applications embedding the SDK. It extends `createAgentSession()` options with required `cwd` and `agentDir`, plus `storage`:
+
+- `{ directory, file? }` opens or creates a transcript in that directory;
+- `{ managed: true, file? }` resolves the canonical managed destination inside the SDK;
+- `{ persist: false }` creates an in-memory session;
+- `{ manager }` adopts an already open/claimed `SessionManager` without opening or re-claiming it. The manager keeps its existing path, destination and claim surface (`owner` is not applied to it), and the SDK closes it on failure and through the returned session's disposal.
+
+Every storage variant refuses a transcript whose recorded directory does not match `cwd` (`Session project does not match catalog`) and runs the applicable managed `local://` migration barrier before constructing the session. Only managers the factory builds are opened or claimed under `owner` (default `sdk`); a supplied `file` is opened under that surface. `createSession` can be injected to replace the SDK constructor in integration tests.
+
+Embedded roots have separate IRC registries by default. To let trusted roots communicate, pass the same `agentRegistry` and a distinct `agentId` for each root. Use `AgentRegistry.global()` to join the process-wide SDK registry. The ID defaults to `parentTaskPrefix` when supplied, otherwise `0-Main`. An explicitly shared registry requires distinct IDs across `createAgentSession()` and `createEmbeddedAgentSession()`. Either factory rejects a collision with the other during startup or while registered, including when an ordinary session uses the implicit global registry (`Agent ID "<id>" is already in use in this registry`). A failed factory releases its reservation. Teardown removes only the session's own registration, never a replacement. After removal the ID is reusable; the host retains the registry.
+
+Task IDs are local to a root session. If two roots start a child with the same task ID, the second child gets a distinct live IRC address (for example `0-Review-2`). Use the registry roster for messaging and the original task ID for task control and artifacts.
+
+With a supplied `authStorage`, discovery runs after credential replay. The initial offline lookup is scoped to the target provider or pinned default when known. Without a target, it reads the catalog without renewing OAuth credentials. A missing OAuth `modelPattern` is discovered through its selected account, not through the workspace default. Other configured providers can supply role and fallback models using existing credentials. If renewal is needed for a missing model, role cycling and managed fallback retry discovery in the session's credential scope when they reach that provider. This includes a missing role on the pinned provider even when its startup model was already available offline.
+
+`primaryControlSurface: "cli"` keeps the embedding's own UI as the session's primary control surface. Remote clients such as ACP then attach beside it without installing their own permission provider, and their close only detaches. The default stays `"sdk"`.
+
+Use `controlOnly: true` with `storage: { persist: false }` for a settings and model-catalog owner. It skips project settings, command and extension discovery, MCP autoload, and default profile activation. `refreshModels(strategy)` refreshes the global catalog rather than a conversation's credential scope. Command refresh, branch and revision are unavailable. This is not a sandbox for untrusted callers.
+
+For a conversation, `revise(input, options)` binds the request to the factory's session. Do not supply a `sessionId`. `branch(entryId)` returns the selected text and whether branching was cancelled. Only a successful branch through this handle renews its authority for the successor. Replacing the session out of band requires a new handle.
+
+When branching a private copy, pass `branchPending: true` to defer applying the default profile. After publishing the fork durably and making it live, call `await embedded.applyPublishedForkProfile?.()` once and surface any returned warning. A full copy can be published without calling `branch`. Once branching starts, cancellation or failure discards the pending profile. The host is responsible for confirming publication and must not apply a profile on rollback.
+
+`initializeUI(options)` binds the host UI through SDK-owned extension initialization; it runs once per extension runner and later calls only rebind the UI context. It may await an interactive `session_start`. A scheduled attempt that never starts because the session changed is not cached, so a later call after the transition settles can initialize. `refreshCommands()` and `refreshModels(strategy)` refresh discovery through the same factory owner and reject a retired session identity. `releaseResources()` joins actual session disposal and any model refresh already in progress before closing the embedding's scoped registry and settings; it is idempotent and retries after a failed close. If session teardown finishes in a way that does not permit dependency release, it rejects without closing the scoped registry/settings; a cancellation acknowledgement alone is not resource-settlement proof. Dispose the session first.
+
+Initialization failures clean up before rejecting: the factory observes both the disposal request and completion results, closes the session manager, disposes a constructed session, and releases scoped dependencies independently, preserving the original failure and aggregating cleanup failures (deduplicating the same failure). When cleanup is incomplete, including deferred dependency release or a failed scoped close, the thrown `EmbeddedSessionInitializationError` exposes `releaseResources()` to retry joining teardown and releasing scoped dependencies. A successful `releaseResources()` does not certify transcript durability; observe session disposal separately.
+
 ## Model and auth wiring
 
 `createAgentSession()` uses `ModelRegistry` + `AuthStorage` for model selection and API key resolution.
@@ -448,6 +481,81 @@ error rather than an inferred profile. If publication fails after an ownership
 commit, the durable winner is retained and the requesting session closes;
 reopen and inspect the committed state instead of retrying the old mutation.
 These are in-process controls, not additional transport mutation authority.
+
+For an SDK model selection (`model.select`) with `scope: "session"`, passing
+`preserveGlobalProfile: true` keeps the durable global profile ownership,
+`modelRoles`, `task.agentModelOverrides` and `defaultThinkingLevel` unchanged.
+It also leaves shared `Settings` and model-registry role bindings untouched, so
+sessions sharing those instances and sibling sessions keep their active profile
+and effective task roles. The selected model is still recorded as the session's
+resume default, canonical variant and `model_selection` default chain, marked as
+a preserved global-profile pick so a direct SDK reopen restores the selected
+model for that session; only the requesting session's live model changes. The
+selected model and explicit `preserveGlobalProfile: true` flag are written together in that
+`model_selection` chain entry before the resume-default `model_change`, so an
+interrupted append cannot separate the flag from the chain. An older selection's
+`identity` string alone never opts into preservation. If the SDK verifies
+that a failed bounded managed append was rolled back to the previous transcript,
+`model.select` rejects with `preference_failed`. An unverified rollback instead
+reports `recovery-required` with `unknown` durability.
+
+If an exact replacement of a plain transcript is confirmed published but a later
+sync or cleanup fails, the SDK closes the stale session and reports
+`committed-unapplied` with `session` durability and no global version. Reopen the
+transcript to inspect the selection rather than retrying the write. Publication
+does not guarantee that the directory entry survived a power loss.
+
+Starting a new session in that `AgentSession`,
+including after such a reopen, restores the configured global default profile,
+its effective default selection (including any configured proxy routing) and its
+roles; if profile default candidates cannot resolve, the configured profile
+chain is retained for later managed fallback while the Settings default model
+executes the first and subsequent requests. The runtime fallback places the
+Settings default after those candidates, does not persist it into the profile
+chain, and reconsiders candidates skipped as unavailable on later turns; a
+profile validation failure such as an unavailable required proxy does not fall
+back to the profile's raw selectors, including task routes installed by a sibling
+on shared Settings. Restoration keeps the selected entry's explicit thinking
+level and rechecks a Settings default changed during resolution before publishing.
+Candidates that failed an actual request
+remain governed by the managed fallback policy and are not retried by this
+reconsideration, so `retry.fallbackRevertPolicy: "never"` keeps the fallback
+model sticky; a resolution switch event is emitted only when the active model
+actually changes. If a concurrent global profile change occurs
+while that restore is in progress, ownership is verified before and after role
+preparation and again before the default model and chain are published. Roles
+restored by an in-flight restore are temporarily visible in shared `Settings`
+until that verification completes; a stale restore then rolls back the override
+paths it still owns and publishes neither its model nor its chain, and the
+current global default is re-resolved and used. Model role writes claim only the
+keys they set, so a reset still clears untouched profile roles. A rollback restores
+only overrides still owned by its own revision, preserving a sibling's
+same-valued or newer write, and releases the stale session-local profile cache
+without clearing shared overrides. If that global profile has not yet been
+activated in the process, the new-session boundary activates its runtime role
+bindings before restoring the default. If profile ownership keeps changing
+through the bounded restore retries, or no usable model can be resolved for the
+restore, `newSession()` rejects after adopting the successor identity; the
+successor does not record the predecessor's concrete model, keeps its pending
+restore state, and rejects requests with a busy error until a later
+`newSession()` call succeeds after ownership stabilizes and a usable model
+resolves. That retry restores the configured global default profile, chain, and
+`model_change`. The pending restore state belongs to that successor: a committed
+`switchSession()` to a different session file clears it and admits input for the
+restored target, while a cancelled or failed switch that leaves the pending
+successor active keeps it blocked.
+`preserveGlobalProfile` is rejected with `scope: "global"`, and omitting it keeps
+the existing behavior where a concrete session selection supersedes and
+materializes a durable profile.
+
+This guarantee covers the SDK selection and a direct SDK reopen
+(`createAgentSession` / `SessionManager.open`) that restores the persisted
+`model_selection` chain; in both cases `newSession()` restores the configured
+global default model and profile rather than the preserved pick. Root CLI startup
+and broker `session.resume` apply their startup profile policy after restoring a
+session; that startup profile application is a separate contract and may
+re-apply the global profile default model on resume, outside this session-local
+selection scope.
 
 ### Live session task-role selections
 
@@ -1020,31 +1128,17 @@ Use `setToolUIContext(...)` only if your embedder provides UI capabilities that 
 ## Minimal controlled embed example
 
 ```ts
-import {
-  createAgentSession,
-  discoverAuthStorage,
-  ModelRegistry,
-  SessionManager,
-  Settings,
-} from "@gajae-code/coding-agent";
+import { createEmbeddedAgentSession, createSdkPreferenceControls } from "@gajae-code/coding-agent/sdk";
 
-const authStorage = await discoverAuthStorage();
-const modelRegistry = new ModelRegistry(authStorage);
-await modelRegistry.refresh();
-
-const settings = Settings.isolated({
-  "compaction.enabled": true,
-  "retry.enabled": true,
-});
-
-const { session } = await createAgentSession({
-  authStorage,
-  modelRegistry,
-  settings,
-  sessionManager: SessionManager.inMemory(),
+const embedded = await createEmbeddedAgentSession({
+  cwd: projectDirectory,
+  agentDir: configurationDirectory,
+  storage: { persist: false },
   toolNames: ["read", "search", "find", "edit", "write"],
   enableLsp: true,
 });
+const { session } = embedded;
+const preferences = createSdkPreferenceControls(session);
 
 session.subscribe((event) => {
   if (
@@ -1055,6 +1149,20 @@ session.subscribe((event) => {
   }
 });
 
-await session.prompt("Find all TODO comments in this repo and propose fixes.");
-await session.dispose();
+try {
+  await preferences.patchConfig({
+    scope: "session",
+    patch: { "compaction.enabled": true, "retry.enabled": true },
+  });
+  await session.prompt("Find all TODO comments in this repo and propose fixes.");
+} finally {
+  preferences.dispose();
+  const cleanup = await Promise.allSettled([
+    (async () => session.dispose())(),
+    embedded.releaseResources(),
+  ]);
+  const failures = cleanup.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, "Embedding session cleanup failed");
+}
 ```

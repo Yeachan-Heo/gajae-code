@@ -104,6 +104,8 @@ export interface PasteTextContext {
 	readonly signal: AbortSignal;
 	/** Run one synchronous composer mutation only while this paste transaction is current. */
 	commit(commit: () => boolean): boolean;
+	/** Wait for a user-facing choice without counting its wait against the paste watchdog. */
+	waitForChoice<T>(choose: () => Promise<T>): Promise<T>;
 }
 
 interface PendingPasteDecision {
@@ -168,6 +170,8 @@ export class CustomEditor extends Editor {
 	onPasteImage?: () => Promise<boolean>;
 	/** Called before bracketed paste content is inserted. Return true to consume it. */
 	onPasteText?: (text: string, context: PasteTextContext) => boolean | Promise<boolean>;
+	/** Redraw literal input restored after the original key event has finished. */
+	onAsyncPasteRestored?: () => void;
 	/** Called when pending paste handling is cancelled after restoring queued input. */
 	onPastePendingInputCleared?: (reason: PastePendingClearReason, restoredInputCount: number) => void;
 	/** Called when the configured dequeue shortcut is pressed. */
@@ -538,6 +542,7 @@ export class CustomEditor extends Editor {
 	}
 
 	#startPasteDecisionTimeout(token: number): void {
+		if (token !== this.#pasteDecisionToken) return;
 		this.#clearPasteDecisionTimeout();
 		this.#pasteDecisionTimeout = setTimeout(() => {
 			if (token !== this.#pasteDecisionToken) return;
@@ -576,6 +581,7 @@ export class CustomEditor extends Editor {
 		this.#pendingPasteDecision = { controller, pasteContent, remaining };
 		this.#pendingPasteInputBytes = remainingBytes;
 		let commitUsed = false;
+		let pendingChoices = 0;
 
 		const applyPasteResult = (handled: boolean | undefined) => {
 			if (token !== this.#pasteDecisionToken) return;
@@ -584,6 +590,7 @@ export class CustomEditor extends Editor {
 				super.handleInput(`\x1b[200~${pasteContent}\x1b[201~`);
 			}
 			this.#drainPendingPasteInput(remaining, queuedInput);
+			if (!handled && pasteResult instanceof Promise) this.onAsyncPasteRestored?.();
 		};
 
 		let pasteResult: boolean | Promise<boolean> | undefined;
@@ -602,6 +609,18 @@ export class CustomEditor extends Editor {
 					commitUsed = true;
 					return commit();
 				},
+				waitForChoice: async choose => {
+					controller.signal.throwIfAborted();
+					if (token !== this.#pasteDecisionToken) throw new Error("Paste already completed");
+					pendingChoices++;
+					this.#clearPasteDecisionTimeout();
+					try {
+						return await choose();
+					} finally {
+						pendingChoices--;
+						if (pendingChoices === 0) this.#startPasteDecisionTimeout(token);
+					}
+				},
 			});
 		} catch {
 			applyPasteResult(false);
@@ -609,7 +628,7 @@ export class CustomEditor extends Editor {
 		}
 
 		if (pasteResult instanceof Promise) {
-			this.#startPasteDecisionTimeout(token);
+			if (pendingChoices === 0) this.#startPasteDecisionTimeout(token);
 			void pasteResult.then(applyPasteResult, () => applyPasteResult(false));
 		} else {
 			applyPasteResult(pasteResult);

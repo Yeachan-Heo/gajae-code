@@ -894,6 +894,33 @@ test("has no tail when a record type is not recognized by the strict resume sche
 	expect(await readEmbeddedTranscriptTail(tailForFile(file, sessionId))).toBeUndefined();
 });
 
+test("a display-only unknown entry at an already held ID never poisons the strict tail cache", async () => {
+	const { cwd, destination } = await store();
+	const manager = SessionManager.create(cwd, destination);
+	cleanups.push(() => manager.close());
+	const id = manager.appendMessage(user("held"));
+	await manager.ensureOnDisk();
+	await manager.flush();
+	const file = manager.getSessionFile()!;
+	const header = (await Bun.file(file).text()).split("\n")[0];
+	const opaque = { type: "future_entry", id, parentId: null, timestamp: "0" };
+	const bytes = `${header}\n${JSON.stringify(opaque)}\n`;
+	await Bun.write(file, bytes);
+	const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5000);
+	try {
+		const session = { sessionManager: manager };
+		expect(await readEmbeddedTranscriptTail(session, { unknownEntries: "topology" })).toEqual({
+			committed: id,
+			held: id,
+			unknownEntries: true,
+		});
+		expect(await readEmbeddedTranscriptTail(session)).toBeUndefined();
+		expect(await Bun.file(file).text()).toBe(bytes);
+	} finally {
+		clock.mockRestore();
+	}
+});
+
 test("has no tail for excessive blank lines or record counts", async () => {
 	const { directory } = await store();
 	const sessionId = "bounded-tail";
@@ -1239,3 +1266,56 @@ test("a same-size rewrite after the pre-read stat is seen even when file times l
 	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: replacement, held: null });
 	expect(rewritten).toBe(true);
 });
+
+for (const change of ["append", "same-size rewrite"]) {
+	test(`a snapshot followed by a concurrent ${change} at close is not reused`, async () => {
+		const { cwd, destination } = await store();
+		const app = SessionManager.create(cwd, destination);
+		cleanups.push(() => app.close().catch(() => {}));
+		const own = app.appendMessage(user("app turn"));
+		await app.ensureOnDisk();
+		await app.flush();
+		const file = app.getSessionFile()!;
+		if (change === "same-size rewrite") await fs.utimes(file, 1_700_000_000, 1_700_000_000);
+		const before = await fs.stat(file, { bigint: true });
+		const lagging = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+		cleanups.push(async () => lagging.mockRestore());
+		const realOpen = fs.open;
+		let committed: string | undefined;
+		const open = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+			const handle = await realOpen(...args);
+			if (args[0] !== file) return handle;
+			const close = handle.close.bind(handle);
+			open.mockRestore();
+			handle.close = async () => {
+				await close();
+				if (change === "append") {
+					const terminal = await SessionManager.open(file, destination);
+					committed = terminal.appendMessage(user("terminal turn"));
+					await terminal.flush();
+					await terminal.closeStrict();
+				} else {
+					const replacement = own.replace(/./, character => (character === "0" ? "1" : "0"));
+					const text = await Bun.file(file).text();
+					await fs.writeFile(file, text.replaceAll(own, replacement), { flag: "r+" });
+					await fs.utimes(file, 1_700_000_010, 1_700_000_010);
+					committed = replacement;
+				}
+			};
+			return handle;
+		});
+		cleanups.push(async () => open.mockRestore());
+		expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: own, held: own });
+		if (committed === undefined) throw new Error("Expected a peer write when the snapshot closed");
+		if (change === "same-size rewrite") {
+			const after = await fs.stat(file, { bigint: true });
+			expect(after.ino).toBe(before.ino);
+			expect(after.size).toBe(before.size);
+			expect(after.mtimeNs).not.toBe(before.mtimeNs);
+		}
+		expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({
+			committed,
+			held: change === "append" ? own : null,
+		});
+	});
+}

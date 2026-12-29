@@ -1700,7 +1700,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.resetAssistantTextPresentation();
 		this.chatContainer.clear();
 		const context = this.session.buildDisplaySessionContext();
-		this.renderSessionContext(context);
+		this.#uiHelpers.renderSessionContext(context, {
+			preserveBackgroundTools: policy === "reconcile-same-transcript",
+		});
 	}
 
 	#sanitizeTodoText(text: string): string {
@@ -2393,7 +2395,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	renderSessionContext(
 		sessionContext: SessionContext,
-		options?: { updateFooter?: boolean; populateHistory?: boolean },
+		options?: { updateFooter?: boolean; populateHistory?: boolean; preserveBackgroundTools?: boolean },
 	): void {
 		this.#uiHelpers.renderSessionContext(sessionContext, options);
 	}
@@ -2405,7 +2407,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	): void {
 		if (!this.#initialTranscriptPainted) return;
 		prepareTranscriptRebuild(this.ui, policy);
-		this.#uiHelpers.renderInitialMessages(prebuiltContext, options);
+		this.#uiHelpers.renderInitialMessages(prebuiltContext, {
+			...options,
+			preserveBackgroundTools: policy === "reconcile-same-transcript",
+		});
 	}
 	renderInitialMessages(prebuiltContext?: SessionContext, options?: { preserveExistingChat?: boolean }): void {
 		this.#uiHelpers.renderInitialMessages(prebuiltContext, options);
@@ -2557,7 +2562,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showSessionObserver(tab?: HubTab, id?: string): void {
-		this.#selectorController.showSessionObserver(this.#observerRegistry, this.#jobsObserver, tab, id);
+		void this.#selectorController.showSessionObserver(this.#observerRegistry, this.#jobsObserver, tab, id);
 	}
 
 	isTranscriptViewerOpen(): boolean {
@@ -2784,8 +2789,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showUserMessageSelector(() => this.#prepareSessionSwitch(cleanupPreviousSessionUi));
 	}
 
-	showTreeSelector(): void {
-		this.#selectorController.showTreeSelector();
+	showTreeSelector(): Promise<void> {
+		return this.#selectorController.showTreeSelector();
 	}
 
 	showSessionSelector(): void {

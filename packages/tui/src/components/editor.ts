@@ -2018,6 +2018,12 @@ export class Editor implements Component, Focusable {
 		this.#setTextInternal(text);
 	}
 
+	/** Reset the input buffer and paste state without invoking submission handlers. */
+	clear(): void {
+		this.#resetInputState();
+		if (this.onChange) this.onChange("");
+	}
+
 	#exitHistoryForEditing(): void {
 		if (this.#historyIndex === -1) return;
 		if (this.#state.cursorLine === 0 && this.#state.cursorCol === 0) {
@@ -2292,11 +2298,8 @@ export class Editor implements Component, Focusable {
 		return this.#state.cursorCol > 0 && currentLine[this.#state.cursorCol - 1] === "\\";
 	}
 
-	#submitValue(): void {
+	#resetInputState(): void {
 		this.#resetKillSequence();
-
-		const result = this.#expandPasteMarkers(this.#state.lines.join("\n")).trim();
-
 		this.#state = { lines: [""], cursorLine: 0, cursorCol: 0 };
 		this.#bumpDocumentVersion();
 		this.#pastes.clear();
@@ -2305,7 +2308,11 @@ export class Editor implements Component, Focusable {
 		this.#scrollOffset = 0;
 		this.#undoStack.length = 0;
 		this.#wrappedLineCache.length = 0;
+	}
 
+	#submitValue(): void {
+		const result = this.#expandPasteMarkers(this.#state.lines.join("\n")).trim();
+		this.#resetInputState();
 		if (this.onSubmit) this.onSubmit(result);
 		if (this.onChange) this.onChange("");
 	}

@@ -454,7 +454,7 @@ describe.skipIf(process.platform !== "linux")("managed recovery authority warnin
 			totalReapedBytes: "0",
 			totalFailures: "0",
 		} satisfies native.RecoveryFsReaperMetrics;
-		const openSpy = vi.spyOn(native, "openRecoveryFsRoot").mockReturnValue(rootAuthority);
+		const openSpy = vi.spyOn(native, "openRecoveryFsRootExpected").mockReturnValue(rootAuthority);
 		const metricsSpy = vi.spyOn(rootAuthority, "recoveryReaperMetrics").mockImplementation(() => {
 			events.push("metrics");
 			return metrics;
@@ -4312,23 +4312,63 @@ describe.skipIf(process.platform !== "linux")("managed descendant retained bindi
 			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});
+
+	it("rejects a substituted descendant directory at expected native recovery open", () => {
+		const temporaryRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gjc-managed-expected-root-")));
+		const rootAuthority = managedDirectoryRoot(temporaryRoot);
+		const baseDir = path.join(temporaryRoot, "managed");
+		const displacedDir = path.join(temporaryRoot, "displaced-managed");
+		const recoveryDir = path.join(baseDir, ".gjc-recovery");
+		const realOpenExpected = native.openRecoveryFsRootExpected;
+		let replaced = false;
+		let store: ManagedSessionDescendantStore | undefined;
+		const openSpy = vi
+			.spyOn(native, "openRecoveryFsRootExpected")
+			.mockImplementation((rootPath, expectedDev, expectedIno) => {
+				if (!replaced && rootPath === baseDir) {
+					replaced = true;
+					fs.renameSync(baseDir, displacedDir);
+					fs.mkdirSync(baseDir, { mode: 0o700 });
+					fs.mkdirSync(recoveryDir, { mode: 0o700 });
+					expect(fs.readdirSync(recoveryDir)).toEqual([]);
+				}
+				return realOpenExpected(rootPath, expectedDev, expectedIno);
+			});
+		try {
+			fs.mkdirSync(baseDir, { mode: 0o700 });
+			expect(() => {
+				store = new ManagedSessionDescendantStore(rootAuthority, baseDir);
+			}).toThrow("identity_mismatch");
+			expect(replaced).toBe(true);
+			expect(openSpy).toHaveBeenCalledTimes(1);
+			expect(fs.readdirSync(recoveryDir)).toEqual([]);
+			expect(fs.readdirSync(baseDir)).toEqual([".gjc-recovery"]);
+		} finally {
+			store?.close();
+			openSpy.mockRestore();
+			fs.rmSync(temporaryRoot, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("FileSessionStorageWriter path security", () => {
+	let agentDir: string;
 	let tempDir: string;
 	let storage: FileSessionStorage;
 
 	beforeEach(async () => {
-		tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "gjc-writer-security-"));
+		agentDir = await fsp.mkdtemp(path.join(os.tmpdir(), "gjc-writer-security-"));
+		tempDir = path.join(agentDir, "sessions");
+		await fsp.mkdir(tempDir, { mode: 0o700 });
 		storage = new FileSessionStorage();
 	});
 
 	const managedOptions = (extra: Omit<SessionStorageWriterOpenOptions, "securityContext">) => {
-		const rootAuthority = managedDirectoryRoot(path.dirname(tempDir));
+		const rootAuthority = managedDirectoryRoot(agentDir);
 		return {
 			...extra,
 			securityContext: createManagedSessionSecurityContext({
-				agentDir: path.dirname(tempDir),
+				agentDir,
 				sessionsRoot: tempDir,
 				sessionDir: tempDir,
 				rootAuthority,
@@ -4339,8 +4379,19 @@ describe("FileSessionStorageWriter path security", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
-		await fsp.rm(tempDir, { recursive: true, force: true });
+		await fsp.rm(agentDir, { recursive: true, force: true });
 	});
+
+	it.skipIf(process.platform !== "linux")(
+		"refuses a shared recovery root even for a private session directory",
+		async () => {
+			await fsp.chmod(agentDir, 0o755);
+			const root = managedDirectoryRoot(agentDir);
+			expect(() => retainManagedDirectoryAuthority(root, tempDir)).toThrow("mode_mismatch");
+			expect((await fsp.stat(agentDir)).mode & 0o777).toBe(0o755);
+			expect(await fsp.readdir(agentDir)).toEqual(["sessions"]);
+		},
+	);
 
 	it("applies owner-only security to every independently-created writer file", async () => {
 		const first = path.join(tempDir, "first.jsonl");
@@ -6931,7 +6982,8 @@ describe("FileSessionStorage staged publication evidence", () => {
 		expect(writer.getPublicationIdentity?.()).toBeUndefined();
 	});
 
-	it("publishes through verified link fallback with nlink=1", () => {
+	// The real link fallback is POSIX-only; Windows normally publishes through native no-replace rename.
+	it.skipIf(process.platform === "win32")("publishes through verified link fallback with nlink=1", () => {
 		const root = makeTempRoot();
 		const destination = path.join(root, "fork.jsonl");
 		const storage = new FileSessionStorage();

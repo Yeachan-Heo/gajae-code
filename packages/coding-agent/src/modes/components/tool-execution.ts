@@ -19,7 +19,6 @@ import {
 	sliceByColumn,
 	TERMINAL,
 	Text,
-	type TUI,
 	visibleWidth,
 } from "@gajae-code/tui";
 import { getProjectDir, logger, sanitizeText } from "@gajae-code/utils";
@@ -28,6 +27,7 @@ import { type EditRenderContext, getPerFileEditRenderArgs, getPerFileEditRenderC
 import { getEditRequestTargetInventory, orderedDistinctPaths } from "../../edit/streaming";
 import type { Theme } from "../../modes/theme/theme";
 import { theme } from "../../modes/theme/theme";
+import { taskCardStatus } from "../../task/render";
 import { BASH_DEFAULT_PREVIEW_LINES } from "../../tools/bash";
 import { EVAL_DEFAULT_PREVIEW_LINES } from "../../tools/eval";
 import {
@@ -872,6 +872,12 @@ interface CompletedRenderCache {
 	lines: string[];
 }
 
+export interface ToolExecutionRenderHost {
+	requestRender(force?: boolean, source?: string): void;
+	getLiveTranscriptRowBudget?(): number;
+	readonly terminal?: { readonly columns?: number };
+}
+
 export interface ToolExecutionOptions {
 	showImages?: boolean; // default: true (only used if terminal supports images)
 	/** Effective app.session.observe binding, supplied by the owning UI. */
@@ -945,7 +951,7 @@ export class ToolExecutionComponent extends Container {
 	#callOnly = false;
 	#tool?: AgentTool;
 	#intentArgVisibility?: IntentArgumentVisibility;
-	#ui: TUI;
+	#ui: ToolExecutionRenderHost;
 	#cwd: string;
 	/** Set when `cwd` is beneath a confined session root; edit previews then read through its pinned walk. */
 	#confinement: WorkspaceConfinement | undefined;
@@ -989,6 +995,8 @@ export class ToolExecutionComponent extends Container {
 		spinnerFrame?: number;
 		expanded: boolean;
 		isPartial: boolean;
+		isError?: boolean;
+		resultDetails?: unknown;
 		renderContext?: Record<string, unknown>;
 	} = {
 		expanded: false,
@@ -1006,7 +1014,7 @@ export class ToolExecutionComponent extends Container {
 		args: any,
 		options: ToolExecutionOptions = {},
 		tool: AgentTool | undefined,
-		ui: TUI,
+		ui: ToolExecutionRenderHost,
 		cwd: string = getProjectDir(),
 		_toolCallId?: string,
 	) {
@@ -1580,7 +1588,7 @@ export class ToolExecutionComponent extends Container {
 
 	#liveTranscriptRowBudget(): number | undefined {
 		if (!this.#isPartial) return undefined;
-		const getBudget = (this.#ui as { getLiveTranscriptRowBudget?: () => number }).getLiveTranscriptRowBudget;
+		const getBudget = this.#ui.getLiveTranscriptRowBudget;
 		return typeof getBudget === "function" ? Math.max(1, getBudget.call(this.#ui)) : undefined;
 	}
 
@@ -1691,7 +1699,22 @@ export class ToolExecutionComponent extends Container {
 		if (this.#result) this.#updateDisplay();
 	}
 
+	/** Transfer the live snapshot, never the disposed component or its animation. */
+	restoreBackgroundProgress(previous: ToolExecutionComponent, jobId: string): boolean {
+		const result = previous.#result;
+		if (!previous.#isPartial || previous.#toolName !== this.#toolName || !result) return false;
+		const job = result.details?.async;
+		if (job?.state !== "running" || job.jobId !== jobId) return false;
+		this.updateResult(result, true);
+		return true;
+	}
+
 	isTranscriptSettled(): boolean {
+		// A background job's tool call has already returned, so its card keeps its
+		// transcript position even while progress updates keep it partial. Moving it
+		// below newer messages would hide that output behind the live tail.
+		const asyncState = (this.#result?.details as { async?: { state?: string } } | undefined)?.async?.state;
+		if (this.#isPartial && asyncState === "running") return true;
 		return !this.#isPartial && this.#result !== undefined;
 	}
 
@@ -1766,18 +1789,29 @@ export class ToolExecutionComponent extends Container {
 			this.#displayBuiltWithGraphicsFallback = isTerminalGraphicsFallbackActive();
 			return;
 		}
-		// Set background based on state
-		const bgFn = this.#isPartial
-			? (text: string) => theme.bg("toolPendingBg", text)
-			: this.#result?.isError
-				? (text: string) => theme.bg("toolErrorBg", text)
-				: (text: string) => theme.bg("toolSuccessBg", text);
 
 		// Sync shared mutable render state for component closures
 		this.#renderState.expanded = this.#expanded;
 		this.#renderState.isPartial = this.#isPartial;
+		this.#renderState.isError = this.#result?.isError;
+		this.#renderState.resultDetails = this.#result?.details;
 		this.#renderState.spinnerFrame = this.#spinnerFrame;
 
+		const status =
+			this.#toolName === "task"
+				? taskCardStatus(this.#renderState)
+				: this.#isPartial
+					? "pending"
+					: this.#result?.isError
+						? "error"
+						: "success";
+		const bgFn = (text: string) => {
+			if (status === "info") return text;
+			return theme.bg(
+				status === "pending" ? "toolPendingBg" : status === "error" ? "toolErrorBg" : "toolSuccessBg",
+				text,
+			);
+		};
 		const callOnly = this.#callOnly;
 		// A call the loop rejected carries the loop's failure envelope in place of the
 		// tool's own details. A renderer owns only its own detail shape, so handing it

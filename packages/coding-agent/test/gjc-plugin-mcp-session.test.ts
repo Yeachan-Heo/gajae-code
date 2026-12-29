@@ -708,7 +708,7 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 			expect(connect).not.toHaveBeenCalled();
 			expect(discovery).not.toHaveBeenCalled();
 			const frame = inheritedContextFrame(key, binding, {
-				version: 1,
+				version: 2,
 				agentDir,
 				auth: "persisted",
 				authStore: credentialStoreFingerprint(credentialStoreIdentity),
@@ -722,6 +722,7 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 				},
 				readOnly: false,
 				plan: false,
+				processExecution: true,
 			});
 			expect(gate.install(frame)).toBe(true);
 			await startDeferredMcpConfig!();

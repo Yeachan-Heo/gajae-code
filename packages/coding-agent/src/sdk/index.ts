@@ -49,7 +49,7 @@ export {
 	type SessionHandoverTarget,
 	type SessionHandoverWaitOptions,
 } from "../session/session-handover";
-export { getSessionMessageEntryId } from "../session/session-manager";
+export { type ForkPublication, getSessionMessageEntryId } from "../session/session-manager";
 // Session ownership (design §2.6, §3.3): who holds a session for writing, and the refusal enforce raises.
 export {
 	probeSessionOwners,
@@ -80,6 +80,7 @@ export * as bus from "./bus";
 export * from "./composer-observation";
 export * from "./diagnostics/observe-broker";
 export * from "./diff-observation";
+export * from "./embedded-session";
 export * from "./embedding";
 export * from "./extension-interaction";
 export * as host from "./host";
@@ -121,5 +122,6 @@ export * from "./session-directory";
 export * from "./settings-catalog";
 export * from "./side-conversation";
 export * from "./subsession-service";
+export * from "./transcript-delete";
 export * from "./turn-result";
 export * from "./workflow-gates";

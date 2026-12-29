@@ -2896,7 +2896,8 @@ export function convertMessages(
 	};
 	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id));
 
-	const remappedToolCallIds = new Map<string, string[]>();
+	type ToolCallReplaySlot = { kind: "mapped"; toolCallId: string } | { kind: "dropped" };
+	const remappedToolCallIds = new Map<string, ToolCallReplaySlot[]>();
 	let generatedToolCallIdCounter = 0;
 
 	const generateFallbackToolCallId = (seed: string): string => {
@@ -2905,21 +2906,21 @@ export function convertMessages(
 		return `call_${hash}`;
 	};
 
-	const rememberToolCallId = (originalId: string, normalizedId: string): void => {
+	const rememberToolCallId = (originalId: string, slot: ToolCallReplaySlot): void => {
 		const queue = remappedToolCallIds.get(originalId);
 		if (queue) {
-			queue.push(normalizedId);
+			queue.push(slot);
 			return;
 		}
-		remappedToolCallIds.set(originalId, [normalizedId]);
+		remappedToolCallIds.set(originalId, [slot]);
 	};
 
-	const consumeToolCallId = (originalId: string): string | null => {
+	const consumeToolCallId = (originalId: string): ToolCallReplaySlot | undefined => {
 		const queue = remappedToolCallIds.get(originalId);
-		if (!queue || queue.length === 0) return null;
-		const nextId = queue.shift() ?? null;
+		if (!queue || queue.length === 0) return undefined;
+		const next = queue.shift();
 		if (queue.length === 0) remappedToolCallIds.delete(originalId);
-		return nextId;
+		return next;
 	};
 
 	const ensureToolCallId = (rawId: string, seed: string): string => {
@@ -3079,7 +3080,30 @@ export function convertMessages(
 				}
 			}
 
-			const toolCalls = msg.content.filter(b => b.type === "toolCall") as ToolCall[];
+			const storedToolCalls = msg.content.filter(b => b.type === "toolCall") as ToolCall[];
+			const toolCalls: ToolCall[] = [];
+			const plannedToolCalls: Array<{ call: ToolCall; toolCallId: string | null }> = [];
+			for (const [storedIndex, tc] of storedToolCalls.entries()) {
+				if (typeof tc.name === "string" && tc.name.trim().length > 0) {
+					toolCalls.push(tc);
+					plannedToolCalls.push({
+						call: tc,
+						toolCallId: ensureToolCallId(tc.id, `${i}:${storedIndex}:${tc.name}`),
+					});
+				} else {
+					// Empty/whitespace function.name is schema-invalid on the wire; a
+					// repaired pseudo-call keeps its non-empty name, but older persisted
+					// sessions may still carry one. Reserve its ordered result slot as
+					// dropped so duplicate-ID result pairing cannot be stolen by it.
+					plannedToolCalls.push({ call: tc, toolCallId: null });
+				}
+			}
+			for (const planned of plannedToolCalls) {
+				rememberToolCallId(
+					planned.call.id,
+					planned.toolCallId === null ? { kind: "dropped" } : { kind: "mapped", toolCallId: planned.toolCallId },
+				);
+			}
 			// Replay reasoning_content on assistant turns for backends that validate
 			// thinking-mode history. DeepSeek V4 requires reasoning_content on EVERY
 			// assistant turn once any prior turn included it — not just tool-call turns.
@@ -3152,18 +3176,16 @@ export function convertMessages(
 				hasReasoningField = true;
 			}
 			if (toolCalls.length > 0) {
-				assistantMsg.tool_calls = toolCalls.map((tc, toolCallIndex) => {
-					const toolCallId = ensureToolCallId(tc.id, `${i}:${toolCallIndex}:${tc.name}`);
-					rememberToolCallId(tc.id, toolCallId);
-					return {
+				assistantMsg.tool_calls = plannedToolCalls
+					.filter((planned): planned is { call: ToolCall; toolCallId: string } => planned.toolCallId !== null)
+					.map(({ call: tc, toolCallId }) => ({
 						id: normalizeMistralToolId(toolCallId, compat.requiresMistralToolIds),
 						type: "function" as const,
 						function: {
 							name: tc.name,
 							arguments: serializeToolArguments(tc.arguments),
 						},
-					};
-				});
+					}));
 				const reasoningDetails = toolCalls
 					.filter(tc => tc.thoughtSignature)
 					.map(tc => {
@@ -3200,6 +3222,7 @@ export function convertMessages(
 		} else if (msg.role === "toolResult") {
 			// Batch consecutive tool results and collect all images
 			const imageBlocks: Array<{ type: "image_url"; image_url: { url: string } }> = [];
+			let emittedToolResult = false;
 			let j = i;
 
 			for (; j < transformedMessages.length && transformedMessages[j].role === "toolResult"; j++) {
@@ -3216,9 +3239,13 @@ export function convertMessages(
 
 				// Always send tool result with text (or placeholder if only images)
 				const hasText = textResult.length > 0;
-				const remappedToolCallId = consumeToolCallId(toolMsg.toolCallId);
+				const replaySlot = consumeToolCallId(toolMsg.toolCallId);
+				// A tool call dropped for an empty function.name must not leave an
+				// orphan role:"tool" message behind; strict backends reject both.
+				if (replaySlot?.kind === "dropped") continue;
 				const resolvedToolCallId =
-					remappedToolCallId ?? ensureToolCallId(toolMsg.toolCallId, `${j}:${toolMsg.toolName ?? "tool"}`);
+					(replaySlot?.kind === "mapped" ? replaySlot.toolCallId : undefined) ??
+					ensureToolCallId(toolMsg.toolCallId, `${j}:${toolMsg.toolName ?? "tool"}`);
 				const toolResultContent = omittedImages
 					? joinTextWithImagePlaceholder(textResult, true)
 					: hasText
@@ -3235,6 +3262,7 @@ export function convertMessages(
 					(toolResultMsg as any).name = toolMsg.toolName;
 				}
 				params.push(toolResultMsg);
+				emittedToolResult = true;
 
 				if (hasImages && supportsImages) {
 					for (const block of toolMsg.content) {
@@ -3272,7 +3300,7 @@ export function convertMessages(
 					],
 				});
 				lastRole = "user";
-			} else {
+			} else if (emittedToolResult) {
 				lastRole = "toolResult";
 			}
 			continue;

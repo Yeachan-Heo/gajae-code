@@ -46,6 +46,7 @@ class FrameTransport implements HarnessSessionTransport {
 	eventCursor(): number {
 		return this.cursor;
 	}
+	supportsPromptCorrelation?: () => boolean;
 	async sendPrompt(): Promise<{ commandId: string; ack: boolean }> {
 		return { commandId: "c", ack: true };
 	}
@@ -146,7 +147,15 @@ function seed(workspace: string): SessionState {
 		lifecycle: "observing",
 		promptCommandId: null,
 		harness: "gajae-code",
-		handle: { sessionId: SID, harness: "gajae-code", workspace, branch: "feat/test" } as SessionHandle,
+		handle: {
+			sessionId: SID,
+			harness: "gajae-code",
+			workspace,
+			branch: "feat/test",
+			processHandle: { kind: "runtime-owner", ownerId: null, pid: null },
+			ownerHandle: { leasePath: storage.sessionPaths(workspace, SID).lease, endpoint: null, heartbeatAt: null },
+			viewportHandle: { kind: "event-monitor", tmuxSessionName: null, viewOnly: true },
+		} as SessionHandle,
 		retries: {},
 		blockers: [],
 		createdAt: now,
@@ -253,6 +262,37 @@ describe("owner frame -> observability", () => {
 		});
 	}
 
+	it("reconnects through getState before rejecting an idle host capability", async () => {
+		let connected = true;
+		const transport = new FrameTransport();
+		const getState = transport.getState.bind(transport);
+		transport.getState = async () => {
+			connected = true;
+			return await getState();
+		};
+		transport.supportsPromptCorrelation = () => connected;
+		let sends = 0;
+		transport.sendPrompt = async () => {
+			sends += 1;
+			transport.emit({ type: "agent_start", commandId: "c" });
+			return { commandId: "c", ack: true };
+		};
+		transport.waitForAgentStart = async () => ({ cursor: transport.cursor });
+		owner = new RuntimeOwner({ root, sessionId: SID, transport });
+		const info = await owner.start();
+
+		connected = false;
+		const submitted = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "after disconnect" },
+		})) as PrimitiveResponse;
+		expect(submitted.ok).toBe(true);
+		expect(submitted.evidence).toMatchObject({ accepted: true });
+		expect(connected).toBe(true);
+		expect(sends).toBe(1);
+		expect((await readSessionState(root, SID))?.lifecycle).toBe("observing");
+	});
+
 	it("refuses operate while submit is waiting for completion persistence", async () => {
 		const transport = new FrameTransport();
 		const writing = Promise.withResolvers<void>();
@@ -290,6 +330,62 @@ describe("owner frame -> observability", () => {
 			await first;
 		}
 		expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
+	});
+
+	it("rejects an overlapping submit before replacing the pending terminal buffer", async () => {
+		const transport = new FrameTransport();
+		const sendStarted = Promise.withResolvers<void>();
+		const sendRelease = Promise.withResolvers<void>();
+		const secondGetStateRelease = Promise.withResolvers<void>();
+		let getStateCalls = 0;
+		transport.sendPrompt = async () => {
+			sendStarted.resolve();
+			await sendRelease.promise;
+			transport.emit({ type: "agent_start", commandId: "c" });
+			transport.emit({ type: "agent_end", commandId: "c" });
+			return { commandId: "c", ack: true };
+		};
+		transport.waitForAgentStart = async () => ({ cursor: transport.cursor });
+		owner = new RuntimeOwner({ root, sessionId: SID, transport });
+		const info = await owner.start();
+		transport.getState = async () => {
+			getStateCalls += 1;
+			if (getStateCalls === 2) await secondGetStateRelease.promise;
+			return { isStreaming: false, steeringQueueDepth: 0, followupQueueDepth: 0 };
+		};
+
+		const firstPromise = callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "first" },
+		}) as Promise<Record<string, unknown>>;
+		await sendStarted.promise;
+		const secondPromise = callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "second" },
+		}) as Promise<Record<string, unknown>>;
+		let secondResult: Record<string, unknown> | null = null;
+		try {
+			secondResult = await Promise.race([secondPromise, Bun.sleep(50).then(() => null)]);
+		} finally {
+			sendRelease.resolve();
+			await Bun.sleep(10);
+			secondGetStateRelease.resolve();
+		}
+		const firstResult = await firstPromise;
+		const resolvedSecond = secondResult ?? (await secondPromise);
+
+		expect(resolvedSecond).toMatchObject({
+			ok: false,
+			evidence: { accepted: false, submitted: false, reason: "rpc-not-idle" },
+		});
+		expect(firstResult).toMatchObject({ ok: true, evidence: { accepted: true } });
+		expect(getStateCalls).toBe(1);
+		const state = await readSessionState(root, SID);
+		expect(state).toMatchObject({ lifecycle: "finalizing", promptCommandId: "c" });
+		expect(state?.pendingDispatch).toBeUndefined();
+		const completions = (await readEvents(root, SID, 0)).filter(event => event.kind === "rpc_agent_completed");
+		expect(completions).toHaveLength(1);
+		expect(state?.completionEventId).toBe(completions[0]?.eventId);
 	});
 
 	it("maps real partial/error tool frames without persisting raw args or output", async () => {
@@ -846,10 +942,8 @@ describe("owner frame -> observability", () => {
 			const state = seed(root);
 			state.lifecycle = "started";
 			delete state.promptCommandId;
-			const { lease, events } = storage.sessionPaths(root, SID);
-			state.handle.processHandle = { kind: "runtime-owner", ownerId: null, pid: null };
-			state.handle.ownerHandle = { leasePath: lease, endpoint: null, heartbeatAt: null };
-			state.handle.viewportHandle = { kind: "event-monitor", tmuxSessionName: null, viewOnly: true };
+			const { events } = storage.sessionPaths(root, SID);
+
 			if (history === "dead lease") {
 				await acquireLease(root, SID, {
 					ownerId: "dead",
@@ -1081,6 +1175,146 @@ describe("owner frame -> observability", () => {
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
 	});
 
+	it.each([false, true])("keeps a bound completion after uncertain validation (restart=%s)", async restart => {
+		const transport = new FrameTransport();
+		const send = spyOn(transport, "sendPrompt");
+		transport.waitForAgentStart = async () => ({ cursor: 1 });
+		let uncertain = true;
+		owner = finishingOwner(transport, {
+			...passingChecks,
+			async runValidation(spec, signal) {
+				if (uncertain) throw new ValidationObservationUncertainError(spec.command, root);
+				return passingChecks.runValidation(spec, signal);
+			},
+		});
+		let info = await owner.start();
+		const input = { goal: "finish", maxIterations: 0 };
+		await callEndpoint(info.socketPath, { verb: "operate", input });
+		transport.emit({ type: "agent_end", commandId: "c" });
+		await waitForEventKind("rpc_agent_completed");
+		const completion = (await readSessionState(root, SID))?.completionEventId;
+		expect(completion).toBeTruthy();
+		expect(await callEndpoint(info.socketPath, { verb: "validate", input: {} })).toMatchObject({
+			ok: false,
+			evidence: { uncertain: true },
+		});
+		uncertain = false;
+		if (restart) {
+			await owner.stop();
+			const next = new FrameTransport();
+			next.sendPrompt = send;
+			owner = finishingOwner(next);
+			info = await owner.start();
+		}
+		const result = await callEndpoint(info.socketPath, { verb: "operate", input });
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(result).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
+		expect(await readSessionState(root, SID)).toMatchObject({ completionEventId: completion, blockers: [] });
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
+	});
+
+	it.each([
+		["blocked", "human-check-required"],
+		["blocked", "fallback-codex-exec-requested"],
+		["blocked", "invalid-vanish-receipt"],
+		["finalizing", "fallback-codex-exec-requested"],
+	] as const)("does not turn a %s %s hold into a validation retry on restore", async (lifecycle, blocker) => {
+		await bindTurn("prior");
+		const transport = new FrameTransport();
+		owner = finishingOwner(transport);
+		await owner.start();
+		transport.emit({ type: "agent_end", commandId: "prior" });
+		await owner.stop();
+		const state = await readSessionState(root, SID);
+		if (!state?.completionEventId) throw new Error("missing fixture completion");
+		await writeSessionState(root, { ...state, lifecycle, blockers: [blocker] });
+		const next = new FrameTransport();
+		const send = spyOn(next, "sendPrompt");
+		owner = finishingOwner(next);
+		const { socketPath } = await owner.start({ restore: true, tmuxSessionName: null });
+		expect(
+			await callEndpoint(socketPath, { verb: "operate", input: { goal: "finish", maxIterations: 0 } }),
+		).toMatchObject({ ok: false });
+		expect(send).not.toHaveBeenCalled();
+		expect(await readSessionState(root, SID)).toMatchObject({
+			lifecycle,
+			blockers: [blocker],
+		});
+	});
+
+	for (const proof of ["matching", "missing", "mismatched", "failed", "missing artifact"]) {
+		it(`restores a legacy validation block with ${proof} completion evidence`, async () => {
+			await bindTurn("prior");
+			const transport = new FrameTransport();
+			owner = finishingOwner(transport);
+			await owner.start();
+			transport.emit({ type: "agent_end", commandId: "prior" });
+			await owner.stop();
+			const state = await readSessionState(root, SID);
+			if (!state?.completionEventId) throw new Error("missing fixture completion");
+			state.lifecycle = "blocked";
+			state.blockers = proof === "missing artifact" ? ["missing-pr-or-issue"] : ["validation-unknown:tests"];
+			if (proof === "missing") state.completionEventId = "unwritten";
+			if (proof === "mismatched") state.promptCommandId = "other";
+			if (proof === "failed") state.blockers.push("prompt-terminal-failed");
+			await writeSessionState(root, state);
+
+			const restarted = new FrameTransport();
+			const send = spyOn(restarted, "sendPrompt");
+			owner = finishingOwner(restarted);
+			const { socketPath } = await owner.start({ restore: true, tmuxSessionName: null });
+			const input = { goal: "finish", maxIterations: 0 };
+			const submit = await callEndpoint(socketPath, { verb: "submit", input: { prompt: "finish" } });
+			expect(submit).toMatchObject({ ok: false });
+			const result = await callEndpoint(socketPath, { verb: "operate", input });
+			const verified = proof === "matching" || proof === "missing artifact";
+			if (verified) {
+				expect(result).toMatchObject({ ok: true, state: { lifecycle: "completed", blockers: [] } });
+			} else {
+				expect(result).toMatchObject({ ok: false });
+				expect(await callEndpoint(socketPath, { verb: "finalize", input: {} })).toMatchObject({ ok: false });
+			}
+			expect(send).not.toHaveBeenCalled();
+			expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(verified ? 1 : 0);
+		});
+	}
+
+	it.each([
+		["blocked", ["validation-unknown:test"]],
+		["validating", []],
+	] as const)("restores a %s completion written by an older owner without resending", async (lifecycle, blockers) => {
+		const transport = new FrameTransport();
+		const send = spyOn(transport, "sendPrompt");
+		transport.waitForAgentStart = async () => ({ cursor: 1 });
+		owner = finishingOwner(transport);
+		let info = await owner.start();
+		const input = { goal: "finish", maxIterations: 0 };
+		await callEndpoint(info.socketPath, { verb: "operate", input });
+		transport.emit({ type: "agent_end", commandId: "c" });
+		await waitForEventKind("rpc_agent_completed");
+		await owner.stop();
+		const old = await readSessionState(root, SID);
+		if (!old?.completionEventId) throw new Error("missing completion");
+		await writeSessionState(root, { ...old, lifecycle, blockers: [...blockers] });
+
+		const next = new FrameTransport();
+		next.sendPrompt = send;
+		owner = finishingOwner(next);
+		info = await owner.start();
+		expect(await readSessionState(root, SID)).toMatchObject({ lifecycle: "finalizing", blockers });
+		const other = await callEndpoint(info.socketPath, { verb: "operate", input: { ...input, goal: "other" } });
+		expect(other).toMatchObject({ ok: false });
+		const result = await callEndpoint(info.socketPath, { verb: "operate", input });
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(result).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
+		expect(await readSessionState(root, SID)).toMatchObject({
+			completionEventId: old.completionEventId,
+			blockers: [],
+		});
+		await callEndpoint(info.socketPath, { verb: "operate", input });
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
+	});
 	it("resumes a matching durable completion after restart without resubmission", async () => {
 		const transport = new FrameTransport();
 		owner = finishingOwner(transport);
@@ -1410,14 +1644,17 @@ describe("owner frame -> observability", () => {
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
 	});
 
-	it("does not credit an unrelated terminal to inherited unmarked finalizing state", async () => {
+	it.each([
+		"operate",
+		"finalize",
+	] as const)("does not credit an unrelated terminal to inherited unmarked finalizing state via %s", async verb => {
 		await writeSessionState(root, { ...seed(root), lifecycle: "finalizing" });
 		const transport = new FrameTransport();
 		owner = finishingOwner(transport);
 		const info = await owner.start();
 		transport.emit({ type: "agent_end" });
-		const input = { goal: "finish", maxIterations: 0 };
-		const result = await callEndpoint(info.socketPath, { verb: "operate", input });
+		const input = verb === "operate" ? { goal: "finish", maxIterations: 0 } : {};
+		const result = await callEndpoint(info.socketPath, { verb, input });
 		expect(result).toMatchObject({ ok: false, error: "frame-persistence-failed" });
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
 	});

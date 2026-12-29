@@ -6,11 +6,36 @@ import type {
 	VideoReadMediaWireOutput,
 	VideoReferenceContent,
 } from "../types";
-import { VIDEO_LIMIT_DIAGNOSTIC, VideoMediaBudget } from "../video-limits";
+import { MAX_VIDEO_FRAMES, VIDEO_LIMIT_DIAGNOSTIC, VideoMediaBudget } from "../video-limits";
 import { clampDecodedAudio } from "./decoded-audio-budget";
 import { filterResponsesAudio, hasResponsesAudio } from "./openai-responses-audio";
 
 type Item = Record<string, unknown>;
+
+/** A read result remains a regular function output; project its private media only on its authorized route. */
+export function readVideoFileOutput(
+	message: Message,
+): Extract<ToolResultProviderMetadata, { type: "video_file" }>["output"] | undefined {
+	if (message.role !== "toolResult" || message.toolName !== "read" || message.isError) return undefined;
+	const metadata = message.providerMetadata;
+	if (metadata?.type !== "video_file" || metadata.execution !== "client") return undefined;
+	const reference = metadata.output?.reference;
+	if (reference?.type !== "video" || typeof reference.videoId !== "string" || !reference.videoId) return undefined;
+	const frames = metadata.output.frames;
+	if (
+		frames &&
+		(!Array.isArray(frames) ||
+			frames.length > MAX_VIDEO_FRAMES ||
+			frames.some(
+				frame =>
+					typeof frame?.image_url !== "string" ||
+					!frame.image_url.startsWith("data:image/jpeg;base64,") ||
+					!Number.isFinite(frame.timestamp_seconds),
+			))
+	)
+		return undefined;
+	return metadata.output;
+}
 
 export function videoInputParts(refs: VideoReferenceContent[] | undefined): Item[] {
 	return refs?.map(({ videoId }) => ({ type: "input_video_reference", execution: "client", video_id: videoId })) ?? [];
@@ -37,7 +62,7 @@ export function videoCallItem(meta: ToolCallProviderMetadata, callId: string): I
 }
 
 export function videoResultItem(
-	meta: Exclude<ToolResultProviderMetadata, { type: "audio_read" }>,
+	meta: Extract<ToolResultProviderMetadata, { type: "video_metadata" | "video_read" }>,
 	callId: string,
 ): Item {
 	return {

@@ -116,7 +116,8 @@ describe("InteractiveMode live tool tail settlement", () => {
 	});
 
 	it("pins an unfinished bash start row ahead of growing answers and appends its result after them", async () => {
-		const terminal = new VirtualTerminal(100, 24, { isProcessTerminal: true });
+		const width = 100;
+		const terminal = new VirtualTerminal(width, 24, { isProcessTerminal: true });
 		const shellRows = Array.from({ length: 6 }, (_, i) => `shell-history-${i}`);
 		terminal.write(`${shellRows.join("\r\n")}\r\n`);
 		await terminal.flush();

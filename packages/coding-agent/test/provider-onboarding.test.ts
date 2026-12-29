@@ -1158,6 +1158,56 @@ describe("provider onboarding setup core", () => {
 		}
 	});
 
+	it("adds TrustedRouter with seeded chat models and their limits", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "trustedrouter", modelsPath });
+		const seeded = [
+			{ id: "anthropic/claude-opus-5.6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000 },
+			{ id: "anthropic/claude-sonnet-5.6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000 },
+			{ id: "anthropic/claude-haiku-5.5", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000 },
+			{ id: "openai/gpt-6.2-sol", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000 },
+			{ id: "google/gemini-4-neon", input: ["text", "image"], contextWindow: 1_048_576, maxTokens: 65_536 },
+			{ id: "deepseek/deepseek-v4.1-flash", input: ["text", "image"], contextWindow: 1_048_576, maxTokens: 131_072 },
+			{ id: "z-ai/glm-5.4", input: ["text", "image"], contextWindow: 1_048_576, maxTokens: 131_072 },
+			{ id: "moonshotai/kimi-k3.1-pro", input: ["text", "image"], contextWindow: 1_048_576, maxTokens: 131_072 },
+		];
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<string, { discovery?: unknown; disableImplicitDiscovery?: unknown; models?: unknown }>;
+		};
+		const provider = parsed.providers?.trustedrouter;
+
+		expect(result.providerId).toBe("trustedrouter");
+		expect(result.presetName).toBe("TrustedRouter");
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.trustedrouter.com/v1",
+			api: "openai-completions",
+			apiKeyEnv: "TRUSTEDROUTER_API_KEY",
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+		});
+		expect(provider?.discovery).toBeUndefined();
+		expect(provider?.disableImplicitDiscovery).toBe(true);
+		expect(result.modelIds).toEqual(seeded.map(model => model.id));
+		expect(provider?.models).toEqual(seeded);
+		expect(findProviderPreset("trusted-router")?.id).toBe("trustedrouter");
+
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey("trustedrouter", "test-key");
+		const registry = new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			expect(registry.mayDiscoverModels("trustedrouter")).toBe(false);
+			for (const model of seeded) {
+				expect(registry.find("trustedrouter", model.id)).toMatchObject({
+					...model,
+					baseUrl: "https://api.trustedrouter.com/v1",
+					api: "openai-completions",
+				});
+			}
+		} finally {
+			await registry.dispose();
+			authStorage.close();
+		}
+	});
+
 	it("rejects preset context windows for unknown models or invalid sizes", () => {
 		expect(() => validateModelContextWindow({ other: 1000 }, ["model"], "example")).toThrow("unknown model 'other'");
 		for (const value of [0, -1, 1.5, Number.NaN]) {
@@ -1646,6 +1696,59 @@ describe("provider onboarding setup core", () => {
 			compat: { supportsStore: false, maxTokensField: "max_tokens" },
 		});
 		expect(findProviderPreset("flatkey-ai")?.id).toBe("flatkey");
+	});
+
+	it("adds Voight with automatic discovery and no pinned model IDs", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({
+			preset: "voight",
+			modelsPath,
+			probeDiscovery: async () => {
+				throw new Error("preset adds must not probe live endpoints");
+			},
+		});
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as { providers?: Record<string, unknown> };
+
+		expect(result.providerId).toBe("voight");
+		expect(result.presetName).toBe("Voight");
+		expect(result.modelIds).toEqual([]);
+		expect(result.credentialSource).toBe("env");
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(parsed.providers?.voight).toEqual({
+			baseUrl: "https://gateway.voight.xyz/v1",
+			api: "openai-completions",
+			auth: "apiKey",
+			apiKeyEnv: "VOIGHT_API_KEY",
+			discovery: { type: "openai-models-list" },
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+		});
+		expect(findProviderPreset("voight-xyz")?.id).toBe("voight");
+	});
+
+	it("adds OakLM with automatic discovery and no pinned model IDs", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({
+			preset: "oaklm",
+			modelsPath,
+			probeDiscovery: async () => {
+				throw new Error("preset adds must not probe live endpoints");
+			},
+		});
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as { providers?: Record<string, unknown> };
+
+		expect(result.providerId).toBe("oaklm");
+		expect(result.presetName).toBe("OakLM");
+		expect(result.modelIds).toEqual([]);
+		expect(result.credentialSource).toBe("env");
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(parsed.providers?.oaklm).toEqual({
+			baseUrl: "https://api.oaklm.com/v1",
+			api: "openai-completions",
+			auth: "apiKey",
+			apiKeyEnv: "OAKLM_API_KEY",
+			discovery: { type: "openai-models-list" },
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+		});
 	});
 
 	it("adds GMI Cloud with automatic discovery and no pinned model IDs", async () => {

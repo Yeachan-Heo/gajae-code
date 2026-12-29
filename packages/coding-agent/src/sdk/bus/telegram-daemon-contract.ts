@@ -329,6 +329,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 244 recovers abandoned daemon reload reservations without restarting a compatible replacement.
  * Generation 245 keeps headless notification asks on durable workflow gates when the interactive source bridges them.
  * Generation 246 carries hosted subsession parent lifecycle and notification authority changes.
+ * Generation 246 reclaims scrubbed append lock files after release on Unix.
  * Generation 247 negotiates the provider human-reply capability so human-blocked
  * asks only accept provider-verified chat replies.
  * Generation 248 attests provider credential provenance bound to the exact
@@ -339,8 +340,9 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * frames and lets an idle host re-attach without displacing a live attachment.
  * Generation 254 binds native file publication to the terminal generation.
  * Generation 255 verifies the staged transcript generation before native moves.
+ * Generation 256 reports model admission refusals separately from provider failures.
  */
-export const DAEMON_GENERATION = 255;
+export const DAEMON_GENERATION = 256;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

@@ -49,7 +49,7 @@ import { emitHostStatus } from "../utils/host-status";
 import { consumeInjectedOptimisticSignature } from "../utils/injected-user-submission";
 import { parseIrcMessage } from "../utils/irc-message";
 import { ringTerminalBell } from "../utils/terminal-bell";
-import { addChatChild, argsWithPartialJson } from "../utils/ui-helpers";
+import { addChatChild, argsWithPartialJson, rememberSettledTask } from "../utils/ui-helpers";
 
 type AgentSessionEventKind = AgentSessionEvent["type"];
 
@@ -555,7 +555,13 @@ export class EventController {
 				this.#observeIrcMessage(event.message);
 				return;
 			}
-			const signature = `${event.message.role}:${event.message.customType}:${event.message.timestamp}`;
+			let signature = `${event.message.role}:${event.message.customType}:${event.message.timestamp}`;
+			// Separate delivery batches can be created in the same millisecond.
+			if (event.message.role === "custom" && event.message.customType === "async-result") {
+				const details = event.message.details as { jobs?: { jobId?: string }[]; jobId?: string } | undefined;
+				const ids = Array.isArray(details?.jobs) ? details.jobs.map(job => job?.jobId) : [details?.jobId];
+				signature += `:${JSON.stringify(ids)}`;
+			}
 			if (this.#renderedCustomMessages.has(signature)) {
 				return;
 			}
@@ -940,11 +946,9 @@ export class EventController {
 		if (component) {
 			const asyncState = (event.partialResult.details as { async?: { state?: string } } | undefined)?.async?.state;
 			const isFinalAsyncState = asyncState === "completed" || asyncState === "failed";
-			component.updateResult(
-				{ ...event.partialResult, isError: asyncState === "failed" },
-				!isFinalAsyncState,
-				event.toolCallId,
-			);
+			const result = { ...event.partialResult, isError: asyncState === "failed" };
+			component.updateResult(result, !isFinalAsyncState, event.toolCallId);
+			if (isFinalAsyncState && event.toolName === "task") rememberSettledTask(this.ctx.ui, event.toolCallId, result);
 			this.#consumeToolVisibleChange(component);
 
 			if (isFinalAsyncState) {
@@ -1134,7 +1138,7 @@ export class EventController {
 		) {
 			this.ctx.showStatus(event.errorMessage);
 		} else if (event.errorMessage) {
-			this.ctx.showWarning(event.errorMessage);
+			if (!event.suppressFailureWarning) this.ctx.showWarning(event.errorMessage);
 		} else if (isHandoffAction) {
 			// Reset BEFORE rebuild so the new session's transcript is not replayed
 			// from the old ledger.

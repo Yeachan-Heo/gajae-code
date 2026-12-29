@@ -55,7 +55,13 @@ import {
 	shouldRefreshStreamingPartialJson,
 } from "../utils/json-parse";
 import { audioInputPart } from "../utils/openai-responses-audio";
-import { isVideoCall, videoCallItem, videoResultItem } from "../utils/openai-responses-video";
+import {
+	isVideoCall,
+	readVideoFileOutput,
+	videoCallItem,
+	videoInputParts,
+	videoResultItem,
+} from "../utils/openai-responses-video";
 import { areJsonValuesEqual } from "../utils/schema";
 import { joinTextWithImagePlaceholder, NON_VISION_IMAGE_PLACEHOLDER, partitionVisionContent } from "./vision-guard";
 
@@ -399,6 +405,21 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 	return outputItems;
 }
 
+/** Inspect the serialized request: stale calls and over-budget frames may already be gone.
+ * Ordinary images precede references; only selected frames follow a reference in the same batch. */
+export function hasReadVideoFileFrames(input: readonly unknown[]): boolean {
+	return input.some(item => {
+		const { content } = item as { content?: unknown };
+		if (!Array.isArray(content)) return false;
+		let referenced = false;
+		for (const part of content) {
+			if (part?.type === "input_video_reference") referenced = true;
+			if (referenced && part?.type === "input_image") return true;
+		}
+		return false;
+	});
+}
+
 export function appendResponsesToolResultMessages<TApi extends Api>(
 	messages: ResponseInput,
 	toolResults: readonly ToolResultMessage[],
@@ -406,11 +427,14 @@ export function appendResponsesToolResultMessages<TApi extends Api>(
 	strictResponsesPairing: boolean,
 	knownCallIds: ReadonlySet<string>,
 	customCallIds?: ReadonlySet<string>,
+	options?: { videoFileEnabled?: boolean },
 ): void {
 	const supportsImages = model.input.includes("image");
 	const imageParts: ResponseInputContent[] = [];
 	const audioParts: ResponseInputContent[] = [];
+	const videoParts: ResponseInputContent[] = [];
 	const supportsAudio = modelSupportsAudioInput(model);
+	const supportsNativeVideo = options?.videoFileEnabled === true && modelSupportsVideoRead(model);
 
 	for (const toolResult of toolResults) {
 		appendResponsesToolResultOutput(
@@ -430,8 +454,36 @@ export function appendResponsesToolResultMessages<TApi extends Api>(
 				audioInputPart(toolResult.providerMetadata.output),
 			);
 		}
+		if (supportsNativeVideo) {
+			const videoFile = readVideoFileOutput(toolResult);
+			if (videoFile && videoFile.reference.codexPreview === undefined) {
+				const { callId } = normalizeResponsesToolCallId(toolResult.toolCallId);
+				if (strictResponsesPairing && !knownCallIds.has(callId)) continue;
+				videoParts.push(
+					{ type: "input_text", text: `Video from call_id=${callId}` } satisfies ResponseInputText,
+					...(videoInputParts([videoFile.reference]) as unknown as ResponseInputContent[]),
+				);
+				if (!supportsImages && videoFile.frames?.length) {
+					videoParts.push({ type: "input_text", text: NON_VISION_IMAGE_PLACEHOLDER });
+					continue;
+				}
+				for (const frame of videoFile.frames ?? []) {
+					videoParts.push(
+						{
+							type: "input_text",
+							text: `Video frame from call_id=${callId} at ${frame.timestamp_seconds.toFixed(3)}s`,
+						} satisfies ResponseInputText,
+						{
+							type: "input_image",
+							detail: "auto",
+							image_url: frame.image_url,
+						} satisfies ResponseInputImage,
+					);
+				}
+			}
+		}
 	}
-	imageParts.push(...audioParts);
+	imageParts.push(...audioParts, ...videoParts);
 
 	if (imageParts.length === 0) {
 		return;
@@ -470,7 +522,10 @@ function appendResponsesToolResultOutput(
 	const hasImages = toolResult.content.some((block): block is ImageContent => block.type === "image");
 	const omittedImages = hasImages && !supportsImages;
 	const normalized = normalizeResponsesToolCallId(toolResult.toolCallId);
-	if (toolResult.providerMetadata && toolResult.providerMetadata.type !== "audio_read") {
+	if (
+		toolResult.providerMetadata &&
+		(toolResult.providerMetadata.type === "video_metadata" || toolResult.providerMetadata.type === "video_read")
+	) {
 		messages.push(
 			videoResultItem(toolResult.providerMetadata, normalized.callId) as unknown as ResponseInput[number],
 		);

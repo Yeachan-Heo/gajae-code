@@ -1296,14 +1296,24 @@ const EXACT_REPLACE_RETRY_DELAY_MS: u64 = 100;
 /// [`EXACT_REPLACE_RETRY_LIMIT`] attempts with a bounded delay
 /// between them. This is the narrow pre-mutation syscall boundary: the caller
 /// must ensure nothing has been renamed or unlinked before the open.
-fn open_with_transient_retry<T>(mut open: impl FnMut() -> Result<T, i32>) -> Result<T, i32> {
-	for attempt in 0..EXACT_REPLACE_RETRY_LIMIT {
+fn open_with_transient_retry<T>(open: impl FnMut() -> Result<T, i32>) -> Result<T, i32> {
+	open_with_transient_retry_limit(open, EXACT_REPLACE_RETRY_LIMIT - 1)
+}
+
+#[cfg(any(windows, test))]
+/// Open a Windows handle with a caller-bounded number of retries after the
+/// first attempt. `0` performs only the single pre-mutation open. Retries are
+/// capped at the default bound so a caller can shorten, but never extend, the
+/// synchronous wait.
+fn open_with_transient_retry_limit<T>(
+	mut open: impl FnMut() -> Result<T, i32>,
+	transient_retry_limit: u32,
+) -> Result<T, i32> {
+	let attempts = transient_retry_limit.min(EXACT_REPLACE_RETRY_LIMIT - 1) + 1;
+	for attempt in 0..attempts {
 		match open() {
 			Ok(handle) => return Ok(handle),
-			Err(status)
-				if is_retryable_exact_replace_status(status)
-					&& attempt + 1 < EXACT_REPLACE_RETRY_LIMIT =>
-			{
+			Err(status) if is_retryable_exact_replace_status(status) && attempt + 1 < attempts => {
 				std::thread::sleep(std::time::Duration::from_millis(EXACT_REPLACE_RETRY_DELAY_MS));
 			},
 			Err(status) => return Err(status),
@@ -1351,8 +1361,8 @@ mod exact_replace_windows_retry_policy_tests {
 		STATUS_ACCESS_DENIED, STATUS_FILE_IS_A_DIRECTORY, STATUS_SHARING_VIOLATION,
 		is_retryable_exact_replace_rename_status, is_retryable_exact_replace_status,
 		native_windows_error_code, ntstatus_code, open_with_transient_retry,
-		owner_only_open_status_code, rename_with_transient_retry, snapshot_child_open_failure,
-		windows_error_code,
+		open_with_transient_retry_limit, owner_only_open_status_code, rename_with_transient_retry,
+		snapshot_child_open_failure, windows_error_code,
 	};
 
 	#[test]
@@ -1523,6 +1533,34 @@ mod exact_replace_windows_retry_policy_tests {
 			assert_eq!(result.retained_placeholder_path, None);
 			assert_eq!(result.retained_unknown_path, None);
 		}
+	}
+
+	#[test]
+	fn bounded_open_retry_limit_zero_performs_one_attempt() {
+		let attempts = std::cell::Cell::new(0);
+		let opened: Result<u8, i32> = open_with_transient_retry_limit(
+			|| {
+				attempts.set(attempts.get() + 1);
+				Err(STATUS_SHARING_VIOLATION)
+			},
+			0,
+		);
+		assert_eq!(opened, Err(STATUS_SHARING_VIOLATION));
+		assert_eq!(attempts.get(), 1, "retry limit 0 must not repeat the synchronous wait");
+	}
+
+	#[test]
+	fn bounded_open_retry_limit_cannot_extend_the_default_budget() {
+		let attempts = std::cell::Cell::new(0);
+		let opened: Result<u8, i32> = open_with_transient_retry_limit(
+			|| {
+				attempts.set(attempts.get() + 1);
+				Err(STATUS_SHARING_VIOLATION)
+			},
+			u32::MAX,
+		);
+		assert_eq!(opened, Err(STATUS_SHARING_VIOLATION));
+		assert_eq!(attempts.get(), EXACT_REPLACE_RETRY_LIMIT);
 	}
 
 	#[test]
@@ -2288,12 +2326,16 @@ pub fn exact_unlink_direct(
 /// Both identities must describe regular files in the same retained parent, not
 /// directories or detach-only requests. Publication uses an atomic namespace
 /// exchange so a substituted source or destination is never overwritten.
+/// `transientRetryLimit` bounds retries of the pre-mutation Windows destination
+/// open (default 29 retries). Passing `0` performs one open attempt without
+/// waiting.
 #[napi]
 pub fn exact_replace_path(
 	source_path: String,
 	destination_path: String,
 	expected_source: NativeExactFileIdentity,
 	expected_destination: NativeExactFileIdentity,
+	transient_retry_limit: Option<u32>,
 ) -> NativeExactUnlinkResult {
 	exact_replace_request(
 		source_path,
@@ -2301,6 +2343,7 @@ pub fn exact_replace_path(
 		expected_source,
 		expected_destination,
 		false,
+		transient_retry_limit,
 	)
 }
 
@@ -2314,7 +2357,14 @@ pub fn exact_replace_owner_only_path(
 	expected_source: NativeExactFileIdentity,
 	expected_destination: NativeExactFileIdentity,
 ) -> NativeExactUnlinkResult {
-	exact_replace_request(source_path, destination_path, expected_source, expected_destination, true)
+	exact_replace_request(
+		source_path,
+		destination_path,
+		expected_source,
+		expected_destination,
+		true,
+		None,
+	)
 }
 
 fn exact_replace_request(
@@ -2323,6 +2373,7 @@ fn exact_replace_request(
 	expected_source: NativeExactFileIdentity,
 	expected_destination: NativeExactFileIdentity,
 	owner_only: bool,
+	transient_retry_limit: Option<u32>,
 ) -> NativeExactUnlinkResult {
 	if owner_only && !cfg!(any(target_os = "linux", target_os = "macos")) {
 		return NativeExactUnlinkResult::failure("unsupported_platform");
@@ -2351,11 +2402,12 @@ fn exact_replace_request(
 				true,
 			);
 		}
-		platform::exact_replace_path(
+		platform::exact_replace_path_with_retry_limit(
 			Path::new(&source_path),
 			Path::new(&destination_path),
 			&expected_source,
 			&expected_destination,
+			transient_retry_limit,
 		)
 	}
 
@@ -8611,6 +8663,16 @@ pub(crate) mod platform {
 		)
 	}
 
+	pub(super) fn exact_replace_path_with_retry_limit(
+		source_path: &Path,
+		destination_path: &Path,
+		expected_source: &ExactFileIdentity,
+		expected_destination: &ExactFileIdentity,
+		_transient_retry_limit: Option<u32>,
+	) -> NativeExactUnlinkResult {
+		exact_replace_path(source_path, destination_path, expected_source, expected_destination)
+	}
+
 	#[expect(
 		clippy::undocumented_unsafe_blocks,
 		reason = "the exact transaction retains all parent and file descriptors until terminal \
@@ -13455,13 +13517,13 @@ mod platform {
 	};
 
 	use super::{
-		ExactFileIdentity, NativeCanonicalDirectoryIdentity, NativeDirectoryTreeEntry,
-		NativeDirectoryTreeResult, NativeDirectoryTreeSnapshot, NativeExactUnlinkResult,
-		NativeOwnerOnlySecurityResult, NativePermissionRepairResult, STATUS_INVALID_PARAMETER,
-		STATUS_SHARING_VIOLATION, directory_tree_transition_name, native_windows_error_code,
-		ntstatus_code, open_with_transient_retry, owner_only_open_status_code,
-		rename_with_transient_retry, sha256, snapshot_child_open_failure,
-		volume_case_sensitivity_from_flags,
+		EXACT_REPLACE_RETRY_LIMIT, ExactFileIdentity, NativeCanonicalDirectoryIdentity,
+		NativeDirectoryTreeEntry, NativeDirectoryTreeResult, NativeDirectoryTreeSnapshot,
+		NativeExactUnlinkResult, NativeOwnerOnlySecurityResult, NativePermissionRepairResult,
+		STATUS_INVALID_PARAMETER, STATUS_SHARING_VIOLATION, directory_tree_transition_name,
+		native_windows_error_code, ntstatus_code, open_with_transient_retry,
+		open_with_transient_retry_limit, owner_only_open_status_code, rename_with_transient_retry,
+		sha256, snapshot_child_open_failure, volume_case_sensitivity_from_flags,
 	};
 
 	type UvGetOsfhandle = unsafe extern "C" fn(fd: i32) -> isize;
@@ -14909,6 +14971,22 @@ mod platform {
 		expected_source: &ExactFileIdentity,
 		expected_destination: &ExactFileIdentity,
 	) -> NativeExactUnlinkResult {
+		exact_replace_path_with_retry_limit(
+			source_path,
+			destination_path,
+			expected_source,
+			expected_destination,
+			None,
+		)
+	}
+
+	pub(super) fn exact_replace_path_with_retry_limit(
+		source_path: &Path,
+		destination_path: &Path,
+		expected_source: &ExactFileIdentity,
+		expected_destination: &ExactFileIdentity,
+		transient_retry_limit: Option<u32>,
+	) -> NativeExactUnlinkResult {
 		if expected_source.directory
 			|| expected_source.detach_only
 			|| expected_destination.directory
@@ -14989,18 +15067,24 @@ mod platform {
 		// same open in a later phase would be post-mutation evidence and is
 		// deliberately NOT retried — a failure there is surfaced with its retained
 		// paths instead.
-		let destination_handle = match open_with_transient_retry(|| {
-			if take_injected_exact_replace_destination_open_sharing_violation() {
-				return Err(STATUS_SHARING_VIOLATION);
-			}
-			open_relative_with_share_status(
-				parent_handle,
-				destination_name,
-				FILE_READ_ATTRIBUTES | 0x0001_0000 | FILE_WRITE_ATTRIBUTES | FILE_READ_DATA,
-				false,
-				FILE_SHARE_READ | FILE_SHARE_DELETE,
-			)
-		}) {
+		let retry_limit = transient_retry_limit
+			.unwrap_or(EXACT_REPLACE_RETRY_LIMIT - 1)
+			.min(EXACT_REPLACE_RETRY_LIMIT - 1);
+		let destination_handle = match open_with_transient_retry_limit(
+			|| {
+				if take_injected_exact_replace_destination_open_sharing_violation() {
+					return Err(STATUS_SHARING_VIOLATION);
+				}
+				open_relative_with_share_status(
+					parent_handle,
+					destination_name,
+					FILE_READ_ATTRIBUTES | 0x0001_0000 | FILE_WRITE_ATTRIBUTES | FILE_READ_DATA,
+					false,
+					FILE_SHARE_READ | FILE_SHARE_DELETE,
+				)
+			},
+			retry_limit,
+		) {
 			Ok(handle) => handle,
 			Err(status) => {
 				return NativeExactUnlinkResult::failure(ntstatus_code(status))
