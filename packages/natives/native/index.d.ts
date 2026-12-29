@@ -1662,8 +1662,9 @@ export declare enum FileType {
  * Waits at most `timeout_ms` for another holder. This is the inode-level fence
  * shared by plain transcript appends and [`exact_replace_path`]'s destination
  * lock, independent of any per-home lock namespace. Returns `""` on success,
- * `"busy"` when the wait ran out, `"io_error"` for any other failure, or
- * `"unsupported"` on platforms with no advisory flock.
+ * `"busy"` when the wait ran out, `"ENOLCK"` if lock resources remain
+ * unavailable after up to two short retries, `"io_error"` for other failures,
+ * or `"unsupported"` on platforms with no advisory flock.
  */
 export declare function flockExclusiveFd(fd: number, timeoutMs: number): string
 
