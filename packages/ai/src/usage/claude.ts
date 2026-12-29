@@ -166,16 +166,25 @@ function retryDelayMs(attempt: number, retryAfter: string | null): number {
 	return Number.isFinite(dateDelay) ? clampRetryDelay(baseline, dateDelay) : baseline;
 }
 
+/**
+ * Delay before the next attempt, or `undefined` when there is none: attempts are
+ * used up, or the request times out before the retry could start. Credential
+ * selection awaits this fetch, so sleeping toward a retry the timeout cancels
+ * only stalls startup and turns for the rest of the budget.
+ */
+function nextRetryDelayMs(attempt: number, retryAfter: string | null, deadlineAt?: number): number | undefined {
+	if (attempt >= MAX_ATTEMPTS - 1) return undefined;
+	const delayMs = retryDelayMs(attempt, retryAfter);
+	return deadlineAt !== undefined && Date.now() + delayMs >= deadlineAt ? undefined : delayMs;
+}
+
 async function waitBeforeRetry(
-	attempt: number,
-	retryAfter: string | null,
+	delayMs: number | undefined,
 	signal?: AbortSignal,
 	retryWait?: UsageFetchContext["retryWait"],
 ): Promise<boolean> {
-	if (signal?.aborted) return false;
-	if (attempt >= MAX_ATTEMPTS - 1) return false;
+	if (delayMs === undefined || signal?.aborted) return false;
 	try {
-		const delayMs = retryDelayMs(attempt, retryAfter);
 		if (retryWait) {
 			await retryWait(delayMs, signal);
 		} else {
@@ -192,7 +201,7 @@ async function fetchUsagePayload(
 	url: string,
 	headers: Record<string, string>,
 	ctx: UsageFetchContext,
-	signal?: AbortSignal,
+	{ signal, deadlineAt }: Pick<UsageFetchParams, "signal" | "deadlineAt">,
 ): Promise<ClaudeUsagePayload | null> {
 	if (signal?.aborted) return null;
 
@@ -206,15 +215,15 @@ async function fetchUsagePayload(
 
 			if (!response.ok) {
 				const retryable = isRetryableStatus(response.status);
+				const delayMs = nextRetryDelayMs(attempt, response.headers.get("retry-after"), deadlineAt);
 				ctx.logger?.warn("Claude usage fetch failed", {
 					status: response.status,
 					statusText: response.statusText,
 					attempt,
-					willRetry: retryable && attempt < MAX_ATTEMPTS - 1,
+					willRetry: retryable && delayMs !== undefined,
 				});
 				if (!retryable) return null;
-				const retryAfter = response.headers.get("retry-after");
-				if (!(await waitBeforeRetry(attempt, retryAfter, signal, ctx.retryWait))) break;
+				if (!(await waitBeforeRetry(delayMs, signal, ctx.retryWait))) break;
 				continue;
 			}
 
@@ -225,19 +234,21 @@ async function fetchUsagePayload(
 				if (hasUsageData(payload)) return { payload, orgId };
 			}
 
+			const delayMs = nextRetryDelayMs(attempt, null, deadlineAt);
 			ctx.logger?.warn("Claude usage response missing usage data", {
 				attempt,
-				willRetry: attempt < MAX_ATTEMPTS - 1,
+				willRetry: delayMs !== undefined,
 			});
-			if (!(await waitBeforeRetry(attempt, null, signal, ctx.retryWait))) break;
+			if (!(await waitBeforeRetry(delayMs, signal, ctx.retryWait))) break;
 		} catch (error) {
 			if (isAbortError(error, signal)) return null;
+			const delayMs = nextRetryDelayMs(attempt, null, deadlineAt);
 			ctx.logger?.warn("Claude usage fetch error", {
 				error: String(error),
 				attempt,
-				willRetry: attempt < MAX_ATTEMPTS - 1,
+				willRetry: delayMs !== undefined,
 			});
-			if (!(await waitBeforeRetry(attempt, null, signal, ctx.retryWait))) break;
+			if (!(await waitBeforeRetry(delayMs, signal, ctx.retryWait))) break;
 		}
 	}
 
@@ -355,7 +366,7 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
 		authorization: `Bearer ${credential.accessToken}`,
 	};
 
-	const payloadResult = await fetchUsagePayload(url, headers, ctx, params.signal);
+	const payloadResult = await fetchUsagePayload(url, headers, ctx, params);
 	if (!payloadResult || !isRecord(payloadResult.payload)) return null;
 	const { payload } = payloadResult;
 	// Limits are per organization, and one account can sign in to several of them.
