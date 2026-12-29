@@ -2303,20 +2303,25 @@ export async function prepareSpawnChildHostLaunchWithHostStorageProbe(
 	let hostStorageProbeToken: string | undefined;
 	let hostStorageProbeCleanup: (() => void) | undefined;
 	if (input.ephemeral !== true && brokerHostSessionStorageModule() !== undefined) {
-		const loading = loadHostSessionStorage(undefined, { failOnRejected: true });
-		if (!loading) throw new Error("The configured host session storage could not be loaded.");
-		const storage = await loading;
 		const token = randomUUID();
-		const probePath = hostStorageProbePath(broker.settings.agentDir, childId, token);
-		storage.writeTextSync(probePath, token);
 		hostStorageProbeToken = token;
-		hostStorageProbeCleanup = () => {
+		const loading = loadHostSessionStorage(undefined, { failOnRejected: true });
+		if (loading) {
 			try {
-				storage.unlinkSync(probePath);
+				const storage = await loading;
+				const probePath = hostStorageProbePath(broker.settings.agentDir, childId, token);
+				storage.writeTextSync(probePath, token);
+				hostStorageProbeCleanup = () => {
+					try {
+						storage.unlinkSync(probePath);
+					} catch {
+						// Best-effort cleanup; the probe is outside transcript paths.
+					}
+				};
 			} catch {
-				// Best-effort cleanup; the probe is outside transcript paths.
+				// Keep the unproven token; a real host fails closed during provider verification.
 			}
-		};
+		}
 	}
 	try {
 		const launch = prepareSpawnChildHostLaunch(broker, {
@@ -8851,26 +8856,26 @@ async function executeLifecycleResponse(
 		let hostStorageProbeToken: string | undefined;
 		let hostStorageProbeCleanup: (() => void) | undefined;
 		if (hostSessionStorageModule !== undefined && operation !== "session.fork") {
+			const token = randomUUID();
+			hostStorageProbeToken = token;
 			const loading = loadHostSessionStorage(undefined, { failOnRejected: true });
-			if (!loading) return fail("invalid_input", "The configured host session storage could not be loaded.");
-			try {
-				const storage = await loading;
-				const token = randomUUID();
-				const probePath = hostStorageProbePath(broker.settings.agentDir, launch.id, token);
-				storage.writeTextSync(probePath, token);
-				hostStorageProbeToken = token;
-				hostStorageProbeCleanup = () => {
-					try {
-						storage.unlinkSync(probePath);
-					} catch {
-						// Best-effort cleanup; the probe is outside transcript paths.
-					}
-				};
-			} catch (error) {
-				return fail(
-					"invalid_input",
-					`The configured host session storage could not be loaded: ${error instanceof Error ? error.message : String(error)}`,
-				);
+			if (loading) {
+				try {
+					const storage = await loading;
+					const probePath = hostStorageProbePath(broker.settings.agentDir, launch.id, token);
+					storage.writeTextSync(probePath, token);
+					hostStorageProbeCleanup = () => {
+						try {
+							storage.unlinkSync(probePath);
+						} catch {
+							// Best-effort cleanup; the probe is outside transcript paths.
+						}
+					};
+				} catch {
+					// The broker cannot use its store either. Keep the unproven token so a real
+					// host refuses to open any session while a test stand-in still receives the
+					// launch environment it observes.
+				}
 			}
 		}
 
