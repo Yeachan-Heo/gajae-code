@@ -67,7 +67,8 @@ export function initializeArtifactIdControl(
 	store.publishNoReplaceSync(LEAF, encode(nextId, generation), "artifact-id-control");
 }
 
-function assertEmptyControl(store: ManagedSessionDescendantStore): void {
+/** A nonempty directory vetoes issuance. An empty one does not establish freshness. */
+export function assertEmptyControl(store: ManagedSessionDescendantStore): void {
 	store.assertArtifactCounterSupported();
 	const directory = fs.opendirSync(store.dir);
 	try {
