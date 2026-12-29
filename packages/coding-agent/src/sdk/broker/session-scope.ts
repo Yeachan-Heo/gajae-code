@@ -1,3 +1,4 @@
+import { isSpawnRelationV1, type SpawnRelationV1 } from "../subsession-relation";
 import { canonicalSessionCwd, type SessionLocatorV2, sessionWorktreeRoot } from "./session-index";
 
 export type ScopeNameV1 = "repo" | "pwd" | "global";
@@ -31,6 +32,7 @@ export type SdkSearchRowV1 = {
 	role?: "master";
 	/** Present when the Broker recorded exactly one spawning master for this session. */
 	spawnedBy?: SessionSpawnOwnerV1;
+	spawnRelation?: SpawnRelationV1;
 };
 
 /**
@@ -43,7 +45,11 @@ export type SessionSpawnOwnerV1 = { masterSessionId: string; self?: boolean };
 export const MASTER_OWNER_SESSION_ENV = "GJC_MASTER_OWNER_SESSION_ID";
 
 /** Viewer-free ownership facts projected from one Broker `session.list` entry. */
-export type SessionOwnershipV1 = { role?: "master"; spawnedBy?: { masterSessionId: string } };
+export type SessionOwnershipV1 = {
+	role?: "master";
+	spawnedBy?: { masterSessionId: string };
+	spawnRelation?: SpawnRelationV1;
+};
 
 /**
  * Projects the recorded master role and the Broker-recorded spawn owner from a
@@ -60,6 +66,7 @@ export function sessionOwnershipV1(entry: Record<string, unknown>): SessionOwner
 		Object.keys(spawnedBy!).every(key => key === "masterSessionId")
 			? { spawnedBy: { masterSessionId } }
 			: {}),
+		...(isSpawnRelationV1(entry.spawnRelation) ? { spawnRelation: entry.spawnRelation } : {}),
 	};
 }
 
@@ -194,6 +201,7 @@ export function sdkSearchRowV1(value: unknown): SdkSearchRowV1 | undefined {
 				!Number.isSafeInteger(row.endpointGeneration) ||
 				row.endpointGeneration <= 0)) ||
 		(row.role !== undefined && row.role !== "master") ||
+		(row.spawnRelation !== undefined && !isSpawnRelationV1(row.spawnRelation)) ||
 		(row.spawnedBy !== undefined &&
 			(!spawnedBy ||
 				typeof spawnedBy.masterSessionId !== "string" ||
@@ -213,7 +221,8 @@ export function sdkSearchRowV1(value: unknown): SdkSearchRowV1 | undefined {
 				key !== "probe" &&
 				key !== "endpointGeneration" &&
 				key !== "role" &&
-				key !== "spawnedBy",
+				key !== "spawnedBy" &&
+				key !== "spawnRelation",
 		)
 	)
 		return undefined;
@@ -221,6 +230,7 @@ export function sdkSearchRowV1(value: unknown): SdkSearchRowV1 | undefined {
 		id: row.id,
 		locator: { cwd: locator.cwd, worktreeRoot: locator.worktreeRoot, stateRoot: locator.stateRoot },
 		live: row.live,
+		...(row.spawnRelation === undefined ? {} : { spawnRelation: row.spawnRelation }),
 		...(row.probe === undefined ? {} : { probe: row.probe }),
 		...(row.endpointGeneration === undefined ? {} : { endpointGeneration: row.endpointGeneration }),
 		...(row.role === undefined ? {} : { role: row.role }),
@@ -361,5 +371,6 @@ export function searchRowV1(
 		...(session.endpointGeneration === undefined ? {} : { endpointGeneration: session.endpointGeneration }),
 		...(session.role === undefined ? {} : { role: session.role }),
 		...(session.spawnedBy === undefined ? {} : { spawnedBy: { masterSessionId: session.spawnedBy.masterSessionId } }),
+		...(session.spawnRelation === undefined ? {} : { spawnRelation: session.spawnRelation }),
 	};
 }

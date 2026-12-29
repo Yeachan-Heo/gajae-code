@@ -31,6 +31,17 @@ function refusalCause(error: unknown): Error | undefined {
 	return undefined;
 }
 
+function isPathFreeReplacementSharingViolation(error: ManagedReplaceError): boolean {
+	return (
+		error.stage === "replacement" &&
+		error.code === "sharing_violation" &&
+		error.detachedPath === undefined &&
+		error.retainedSuccessorPath === undefined &&
+		error.retainedPlaceholderPath === undefined &&
+		error.retainedUnknownPath === undefined
+	);
+}
+
 /**
  * The session manager's busy check for one error: the native write gave up waiting for another
  * writer's hold on the transcript, before writing anything: `transcript_busy` from the Linux
@@ -45,19 +56,22 @@ export function isTranscriptBusyRefusal(error: unknown): boolean {
 		// cleanup failure happens after the new transcript is durable, so the manager must latch it
 		// rather than retry later with its old expected identity.
 		if (error.stage !== "replacement") return false;
-		if (error.code === "sharing_violation") {
-			return (
-				error.detachedPath === undefined &&
-				error.retainedSuccessorPath === undefined &&
-				error.retainedPlaceholderPath === undefined &&
-				error.retainedUnknownPath === undefined
-			);
-		}
+		if (isPathFreeReplacementSharingViolation(error)) return true;
 	}
 	return (
 		error instanceof Error &&
 		(error.message === "transcript_busy" || error.message === "managed_replace_failed:destination_busy")
 	);
+}
+
+/**
+ * The native replacement refused a path-free Windows sharing violation before renaming anything.
+ * Unlike {@link isTranscriptBusyRefusal}, this excludes other busy codes so an asynchronous retry
+ * only advances a refusal that can be safely re-proven against the transcript's pre-append identity.
+ */
+export function isPathFreeSharingViolationRefusal(error: unknown): boolean {
+	const cause = refusalCause(error);
+	return cause instanceof ManagedReplaceError && isPathFreeReplacementSharingViolation(cause);
 }
 
 /** The manager can retry an unpublished staging cleanup without reporting lock contention to SDK callers. */

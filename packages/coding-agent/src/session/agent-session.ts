@@ -796,6 +796,7 @@ import {
 	wrapUntrustedContent,
 } from "./messages";
 import { operatorErrorMessage } from "./operator-error-message";
+import { isPathFreeSharingViolationRefusal } from "./passing-refusal";
 import { isLegacyProviderSafetyStopMessage } from "./provider-safety-stop";
 import { isHiddenUserCompanion, isUserAuthoredQueuedMessage } from "./queued-messages";
 import type { SessionRecapAppendResult, SessionRecapInput } from "./recap";
@@ -11992,10 +11993,18 @@ export class AgentSession {
 							? ("durable-v1" as const)
 							: undefined;
 					this.#requestThinkingPrefixDurable = false;
-					const appendedEntryId = this.sessionManager.appendMessage(
-						event.message,
-						thinkingPrefixProvenance ? { thinkingPrefixProvenance } : undefined,
-					);
+					const appendOptions = thinkingPrefixProvenance ? { thinkingPrefixProvenance } : undefined;
+					let appendedEntryId: string;
+					try {
+						appendedEntryId = this.sessionManager.appendMessage(event.message, appendOptions);
+					} catch (error) {
+						if (!isPathFreeSharingViolationRefusal(error)) throw error;
+						appendedEntryId = await this.sessionManager.retryAppendMessageAfterTranscriptLock(
+							event.message,
+							appendOptions,
+							error,
+						);
+					}
 					if (event.message.role === "user") this.#noteSessionRecapUserMessage(event.message, appendedEntryId);
 					if (event.message.role === "user" || event.message.role === "developer") {
 						await this.#clearStoppedHistoryFence(canonicalAdmission);
@@ -21897,8 +21906,8 @@ export class AgentSession {
 			return changed;
 		} catch {
 			logger.warn("Failed to recover pending restart-from-audit cleanup");
-			return true;
 		}
+		return changed;
 	}
 
 	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence, skipConfirmedEmpty = false): Promise<void> {
@@ -26490,6 +26499,7 @@ export class AgentSession {
 				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedSteer, undefined, () => {
 					queuedSteerWithdrawn = true;
 				});
+
 				// Dispatch-race disposition (#4668 review P1): the SDK snapshot-decided
 				// this submission starts its own turn (idle at dispatch), but the
 				// session began streaming before sendUserMessage ran, so the message
