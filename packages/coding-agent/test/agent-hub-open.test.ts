@@ -113,6 +113,24 @@ function customPadLine(id: string, parentId: string, text: string): string {
 	});
 }
 
+function longPreviewRecords(tailCount = 40): { records: string[]; lastId: string } {
+	const records = [
+		messageLine("m1", "HEAD-MARKER"),
+		customPadLine("c1", "m1", "P".repeat(300 * 1024)),
+		messageLine("m2", "MIDDLE-MARKER", "c1"),
+		customPadLine("c2", "m2", "Q".repeat(300 * 1024)),
+	];
+	let parentId = "c2";
+	for (let index = 0; index < tailCount; index++) {
+		const id = `t${index}`;
+		records.push(
+			messageLine(id, `TAIL-${index === 0 ? "FIRST" : "ROW"}-${String(index).padStart(3, "0")}`, parentId),
+		);
+		parentId = id;
+	}
+	return { records, lastId: parentId };
+}
+
 function mainRegistry(): SessionObserverRegistry {
 	const registry = new SessionObserverRegistry();
 	registry.setMainSession();
@@ -894,6 +912,225 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 				return detail().includes("HEAD-MARKER");
 			});
 			expect(detail()).toContain("HEAD-MARKER");
+		} finally {
+			openSpy?.mockRestore();
+			overlay.dispose();
+		}
+	});
+
+	test("scrolled preview append preserves older history, viewport, and tail updates", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "append-scrolled.jsonl");
+		const { records, lastId } = longPreviewRecords();
+		await Bun.write(file, transcript(records));
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		const realOpen = fs.promises.open.bind(fs.promises);
+		let openSpy: { mockRestore(): void } | undefined;
+		try {
+			const preview = () => overlay.renderHubDetail(120, 40, { previewKey: "GJC:child" }).join("\n");
+			const visibleTail = (text: string) => text.split("\n").filter(line => /TAIL-(FIRST|ROW)-\d+/.test(line));
+			await waitFor(() => preview().includes("TAIL-ROW-039"));
+			overlay.scrollByLines(-1_000_000);
+			overlay.handleInput("g");
+			await waitFor(() => overlay.captureView().scrollOffset > 0);
+			expect(overlay.followingTail).toBe(false);
+			const beforeView = overlay.captureView();
+			const beforeRows = visibleTail(preview());
+			expect(beforeRows.length).toBeGreaterThan(0);
+
+			await Bun.write(file, transcript([...records, messageLine("new-1", "NEW-AFTER-APPEND", lastId)]));
+			let reads = 0;
+			openSpy = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+				const handle = await realOpen(...args);
+				const originalRead = handle.read.bind(handle);
+				Object.defineProperty(handle, "read", {
+					configurable: true,
+					value: async (...readArgs: Parameters<typeof handle.read>) => {
+						const result = await originalRead(...readArgs);
+						if (result.bytesRead > 0) reads++;
+						return result;
+					},
+				});
+				return handle;
+			});
+			overlay.refreshFromRegistry();
+			await waitFor(() => reads > 0);
+			await Bun.sleep(5);
+			const afterView = overlay.captureView();
+			expect(overlay.followingTail).toBe(false);
+			expect(afterView.scrollOffset).toBe(beforeView.scrollOffset);
+			expect(afterView.scrollAnchorId).toBe(beforeView.scrollAnchorId);
+			const afterRows = visibleTail(preview());
+			expect(afterRows.length).toBeGreaterThan(0);
+			expect(afterRows).toEqual(beforeRows.slice(0, afterRows.length));
+
+			overlay.handleInput("g");
+			expect(preview()).toContain("MIDDLE-MARKER");
+			overlay.handleInput("G");
+			await waitFor(() => preview().includes("NEW-AFTER-APPEND"));
+			expect(overlay.followingTail).toBe(true);
+		} finally {
+			openSpy?.mockRestore();
+			overlay.dispose();
+		}
+	});
+
+	test("following tail preview keeps following after an append", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "append-follow.jsonl");
+		const { records, lastId } = longPreviewRecords(30);
+		await Bun.write(file, transcript(records));
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		try {
+			const preview = () => overlay.renderHubDetail(120, 20, { previewKey: "GJC:child" }).join("\n");
+			await waitFor(() => preview().includes("TAIL-ROW-029"));
+			expect(overlay.followingTail).toBe(true);
+			await Bun.write(file, transcript([...records, messageLine("new-follow", "NEW-FOLLOW-MARKER", lastId)]));
+			overlay.refreshFromRegistry();
+			await waitFor(() => preview().includes("NEW-FOLLOW-MARKER"), 1000);
+			expect(overlay.followingTail).toBe(true);
+		} finally {
+			overlay.dispose();
+		}
+	});
+
+	test("append during an in-flight older-history load keeps both histories", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "append-race.jsonl");
+		const { records, lastId } = longPreviewRecords();
+		await Bun.write(file, transcript(records));
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		const realOpen = fs.promises.open.bind(fs.promises);
+		const releaseOlder = Promise.withResolvers<void>();
+		let olderPaused = false;
+		let readsDone = 0;
+		let gateFirstOpen = true;
+		let openSpy: { mockRestore(): void } | undefined;
+		try {
+			const preview = () => overlay.renderHubDetail(120, 40, { previewKey: "GJC:child" }).join("\n");
+			await waitFor(() => preview().includes("TAIL-ROW-039"));
+			overlay.scrollByLines(-1_000_000);
+			openSpy = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+				const handle = await realOpen(...args);
+				const originalRead = handle.read.bind(handle);
+				Object.defineProperty(handle, "read", {
+					configurable: true,
+					value: async (...readArgs: Parameters<typeof handle.read>) => {
+						const result = await originalRead(...readArgs);
+						if (result.bytesRead > 0) readsDone++;
+						return result;
+					},
+				});
+				if (gateFirstOpen) {
+					gateFirstOpen = false;
+					const originalStat = handle.stat.bind(handle);
+					let statCalls = 0;
+					let oldStat: unknown;
+					Object.defineProperty(handle, "stat", {
+						configurable: true,
+						value: async (options: unknown) => {
+							statCalls++;
+							if (statCalls === 1) {
+								oldStat = await originalStat(options as never);
+								return oldStat;
+							}
+							if (statCalls === 2) {
+								olderPaused = true;
+								await releaseOlder.promise;
+								return oldStat;
+							}
+							return originalStat(options as never);
+						},
+					});
+				}
+				return handle;
+			});
+			overlay.handleInput("g");
+			await waitFor(() => olderPaused);
+
+			await Bun.write(file, transcript([...records, messageLine("new-race", "NEW-DURING-OLDER", lastId)]));
+			const readsBeforeAppend = readsDone;
+			overlay.refreshFromRegistry();
+			await waitFor(() => readsDone > readsBeforeAppend);
+			await Bun.sleep(5);
+			expect(overlay.followingTail).toBe(false);
+
+			releaseOlder.resolve();
+			await waitFor(() => overlay.captureView().scrollOffset > 0, 1500);
+			overlay.handleInput("g");
+			expect(preview()).toContain("MIDDLE-MARKER");
+			overlay.handleInput("G");
+			await waitFor(() => preview().includes("NEW-DURING-OLDER"));
+		} finally {
+			releaseOlder.resolve();
+			openSpy?.mockRestore();
+			overlay.dispose();
+		}
+	});
+
+	test("large append full re-read keeps loaded older range and restores scrolled view", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "append-full-reread.jsonl");
+		const { records, lastId } = longPreviewRecords(40);
+		await Bun.write(file, transcript(records));
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		const realOpen = fs.promises.open.bind(fs.promises);
+		let openSpy: { mockRestore(): void } | undefined;
+		try {
+			const preview = () => overlay.renderHubDetail(120, 40, { previewKey: "GJC:child" }).join("\n");
+			const visibleTail = (text: string) => text.split("\n").filter(line => /TAIL-(FIRST|ROW)-\d+/.test(line));
+			await waitFor(() => preview().includes("TAIL-ROW-039"));
+			overlay.scrollByLines(-1_000_000);
+			overlay.handleInput("g");
+			await waitFor(() => overlay.captureView().scrollOffset > 0);
+			const beforeView = overlay.captureView();
+			const beforeRows = visibleTail(preview());
+			expect(beforeRows.length).toBeGreaterThan(0);
+
+			await Bun.write(
+				file,
+				transcript([
+					...records,
+					customPadLine("big-append", lastId, "R".repeat(2 * 1024 * 1024 + 1)),
+					messageLine("new-large", "NEW-AFTER-LARGE-APPEND", "big-append"),
+				]),
+			);
+			let bytesRead = 0;
+			openSpy = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+				const handle = await realOpen(...args);
+				const originalRead = handle.read.bind(handle);
+				Object.defineProperty(handle, "read", {
+					configurable: true,
+					value: async (...readArgs: Parameters<typeof handle.read>) => {
+						const result = await originalRead(...readArgs);
+						bytesRead += result.bytesRead;
+						return result;
+					},
+				});
+				return handle;
+			});
+			overlay.refreshFromRegistry();
+			await waitFor(() => bytesRead > 2 * 1024 * 1024, 2000);
+			await Bun.sleep(10);
+			const afterView = overlay.captureView();
+			expect(overlay.followingTail).toBe(false);
+			expect(afterView.scrollAnchorId).toBe(beforeView.scrollAnchorId);
+			expect(afterView.scrollAnchorOffset).toBe(beforeView.scrollAnchorOffset);
+			const afterRows = visibleTail(preview());
+			expect(afterRows.length).toBeGreaterThan(0);
+			expect(afterRows).toEqual(beforeRows.slice(0, afterRows.length));
+			overlay.handleInput("g");
+			expect(preview()).toContain("HEAD-MARKER");
+			overlay.handleInput("G");
+			await waitFor(() => preview().includes("NEW-AFTER-LARGE-APPEND"));
 		} finally {
 			openSpy?.mockRestore();
 			overlay.dispose();

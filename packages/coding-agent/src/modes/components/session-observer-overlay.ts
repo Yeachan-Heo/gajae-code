@@ -2147,11 +2147,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				} else {
 					const previous = this.#cache;
 					const keepView =
-						previous &&
-						previous.path === result.cache.path &&
-						(previous.windowStartOffset ?? 0) > 0 &&
-						(result.cache.windowStartOffset ?? 0) === 0 &&
-						!this.followingTail
+						previous && previous.path === result.cache.path && !this.followingTail
 							? this.captureView()
 							: undefined;
 					this.#previewLoading = false;
@@ -2213,6 +2209,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				? this.#cache
 				: undefined;
 		const coversRequestedWindow = target.preview || (existing?.windowStartOffset ?? 0) === 0;
+		let existingStat: TranscriptStat | undefined;
 		if (
 			existing &&
 			coversRequestedWindow &&
@@ -2220,58 +2217,38 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			existing.mtimeNs !== undefined &&
 			existing.ctimeNs !== undefined
 		) {
-			const stat = await statTranscriptFile(target.filePath);
-			if (stat === "unavailable") return { status: "unavailable", reason: "Transcript file is unavailable." };
+			existingStat = await statTranscriptFile(target.filePath);
+			if (existingStat === "unavailable")
+				return { status: "unavailable", reason: "Transcript file is unavailable." };
 			if (
-				sameIdentity(existing.identity, { dev: stat.dev, ino: stat.ino }) &&
-				stat.size === existing.fileSize &&
-				stat.mtimeNs === existing.mtimeNs &&
-				stat.ctimeNs === existing.ctimeNs
+				sameIdentity(existing.identity, { dev: existingStat.dev, ino: existingStat.ino }) &&
+				existingStat.size === existing.fileSize &&
+				existingStat.mtimeNs === existing.mtimeNs &&
+				existingStat.ctimeNs === existing.ctimeNs
 			)
 				return { status: "stable", cache: existing, preserveLayoutCache: true, changed: false };
 		}
 
-		if (target.preview) {
-			let windowBytes = DEFERRED_PREVIEW_WINDOW_BYTES;
-			for (;;) {
-				const slice = await readTranscriptSlice(target.filePath, "tail", windowBytes);
-				if (slice.status === "unavailable")
-					return { status: "unavailable", reason: "Transcript file is unavailable." };
-				if (slice.status === "unstable") return { status: "unstable" };
-				const candidate = cacheWindowedEntries(target.filePath, slice, target.leafId);
-				if (slice.startOffset === 0) {
-					if (!candidate)
-						return { status: "unavailable", reason: "Transcript contains invalid or incomplete data." };
-					return { status: "stable", cache: candidate, preserveLayoutCache: false, changed: true };
-				}
-				if (candidate && previewHasUsableEntries(candidate, target.leafId))
-					return { status: "stable", cache: candidate, preserveLayoutCache: false, changed: true };
-				const next = Math.min(slice.size, Math.max(windowBytes * 2, windowBytes + 1));
-				if (next <= windowBytes) {
-					windowBytes = slice.size;
-					continue;
-				}
-				windowBytes = next;
-			}
-		}
-
 		if (
 			existing &&
-			(existing.windowStartOffset ?? 0) === 0 &&
+			(target.preview || (existing.windowStartOffset ?? 0) === 0) &&
 			existing.fileSize !== undefined &&
 			existing.mtimeNs !== undefined
 		) {
-			const stat = await statTranscriptFile(target.filePath);
-			if (stat === "unavailable") return { status: "unavailable", reason: "Transcript file is unavailable." };
+			existingStat ??= await statTranscriptFile(target.filePath);
+			if (existingStat === "unavailable")
+				return { status: "unavailable", reason: "Transcript file is unavailable." };
 			if (
-				sameIdentity(existing.identity, { dev: stat.dev, ino: stat.ino }) &&
-				stat.size > existing.fileSize &&
-				stat.size > existing.completeOffset &&
-				stat.size - existing.completeOffset <= DEFERRED_APPEND_MAX_BYTES
+				sameIdentity(existing.identity, { dev: existingStat.dev, ino: existingStat.ino }) &&
+				existingStat.size > existing.fileSize &&
+				existingStat.size > existing.completeOffset &&
+				existingStat.size - existing.completeOffset <= DEFERRED_APPEND_MAX_BYTES
 			) {
 				const slice = await readTranscriptSlice(target.filePath, "range", existing.completeOffset);
+				if (slice.status === "unavailable")
+					return { status: "unavailable", reason: "Transcript file is unavailable." };
 				if (slice.status === "unstable") return { status: "unstable" };
-				if (slice.status === "stable" && sameIdentity(existing.identity, slice.identity)) {
+				if (sameIdentity(existing.identity, slice.identity)) {
 					const complete = completePrefix(slice.bytes);
 					if (!complete) {
 						if (!isValidUtf8Prefix(slice.bytes))
@@ -2322,6 +2299,30 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			}
 		}
 
+		if (!existing && target.preview) {
+			let windowBytes = DEFERRED_PREVIEW_WINDOW_BYTES;
+			for (;;) {
+				const slice = await readTranscriptSlice(target.filePath, "tail", windowBytes);
+				if (slice.status === "unavailable")
+					return { status: "unavailable", reason: "Transcript file is unavailable." };
+				if (slice.status === "unstable") return { status: "unstable" };
+				const candidate = cacheWindowedEntries(target.filePath, slice, target.leafId);
+				if (slice.startOffset === 0) {
+					if (!candidate)
+						return { status: "unavailable", reason: "Transcript contains invalid or incomplete data." };
+					return { status: "stable", cache: candidate, preserveLayoutCache: false, changed: true };
+				}
+				if (candidate && previewHasUsableEntries(candidate, target.leafId))
+					return { status: "stable", cache: candidate, preserveLayoutCache: false, changed: true };
+				const next = Math.min(slice.size, Math.max(windowBytes * 2, windowBytes + 1));
+				if (next <= windowBytes) {
+					windowBytes = slice.size;
+					continue;
+				}
+				windowBytes = next;
+			}
+		}
+
 		const slice = await readTranscriptSlice(target.filePath, "full");
 		if (slice.status === "unavailable") return { status: "unavailable", reason: "Transcript file is unavailable." };
 		if (slice.status === "unstable") return { status: "unstable" };
@@ -2346,15 +2347,19 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#cache = undefined;
 	}
 
-	#maybeLoadOlderHistory(): void {
+	#maybeLoadOlderHistory(force = false): void {
 		if (this.#disposed || this.#detail || this.#olderLoadInFlight) return;
 		const cache = this.#cache;
 		if (!cache || (cache.windowStartOffset ?? 0) <= 0) return;
-		if (this.captureView().scrollOffset > 0) return;
+		if (!force && this.captureView().scrollOffset > 0) return;
+		if (this.#deferredLoadInFlight || this.#desiredDeferredLoad !== undefined) {
+			this.#scheduleOlderRetry();
+			return;
+		}
 		this.#olderLoadInFlight = true;
-		const generation = this.#loadGeneration;
+		const sourceKey = this.#selectedKey;
 		const endBoundary = cache.windowStartOffset!;
-		void this.#loadOlderHistory(cache.path, endBoundary, generation).finally(() => {
+		void this.#loadOlderHistory(cache.path, endBoundary, sourceKey).finally(() => {
 			this.#olderLoadInFlight = false;
 		});
 	}
@@ -2363,16 +2368,16 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (this.#disposed || this.#olderRetryTimer !== undefined) return;
 		const timer = setTimeout(() => {
 			this.#olderRetryTimer = undefined;
-			this.#maybeLoadOlderHistory();
+			this.#maybeLoadOlderHistory(true);
 		}, DEFERRED_RETRY_STEADY_MS);
 		timer.unref?.();
 		this.#olderRetryTimer = timer;
 	}
 
-	async #loadOlderHistory(filePath: string, endBoundary: number, generation: number): Promise<void> {
+	async #loadOlderHistory(filePath: string, endBoundary: number, sourceKey: string | undefined): Promise<void> {
 		let chunk = DEFERRED_PREVIEW_WINDOW_BYTES;
 		for (;;) {
-			if (this.#disposed || generation !== this.#loadGeneration) return;
+			if (this.#disposed || this.#selectedKey !== sourceKey) return;
 			const cache = this.#cache;
 			if (!cache || cache.path !== filePath || (cache.windowStartOffset ?? 0) !== endBoundary) return;
 			const desiredStart = Math.max(0, endBoundary - chunk);
@@ -2382,16 +2387,17 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				this.#scheduleOlderRetry();
 				return;
 			}
-			if (this.#disposed || generation !== this.#loadGeneration) return;
+			if (this.#disposed || this.#selectedKey !== sourceKey) return;
 			const current = this.#cache;
-			if (
-				!current ||
-				current.path !== filePath ||
-				(current.windowStartOffset ?? 0) !== endBoundary ||
-				!sameIdentity(current.identity, slice.identity) ||
-				current.fileSize !== slice.size
-			)
+			if (!current || current.path !== filePath || (current.windowStartOffset ?? 0) !== endBoundary) return;
+			if (this.#deferredLoadInFlight || this.#desiredDeferredLoad !== undefined) {
+				this.#scheduleOlderRetry();
 				return;
+			}
+			if (!sameIdentity(current.identity, slice.identity) || current.fileSize !== slice.size) {
+				this.#scheduleOlderRetry();
+				return;
+			}
 			let bytes = slice.bytes;
 			let boundary = 0;
 			if (readStart > 0) {
