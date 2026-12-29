@@ -17,7 +17,7 @@ import {
 export function createSessionStorage(): SessionStorage {
 	const vaultEnv = () => {
 		const logicalRoot = process.env.GJC_TEST_VAULT_LOGICAL_ROOT;
-		const vault = process.env.GJC_TEST_VAULT_DIR;
+		const vault = process.env.SESSION_STORE_ROOT ?? process.env.GJC_TEST_VAULT_DIR;
 		if (!logicalRoot || !vault) throw new Error("vault env is not set");
 		return { logicalRoot, vault };
 	};

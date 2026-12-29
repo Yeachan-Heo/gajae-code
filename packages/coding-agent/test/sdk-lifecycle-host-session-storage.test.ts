@@ -16,7 +16,12 @@ import {
 	type SessionLifecycleLaunchRequest,
 	type SessionLifecycleTranscriptIdentity,
 } from "../src/sdk/broker/lifecycle";
-import { HOST_SESSION_STORAGE_MODULE_ENV, resetHostSessionStorageForTests } from "../src/session/host-session-storage";
+import {
+	HOST_SESSION_STORAGE_MODULE_ENV,
+	hostStorageProbePath,
+	loadHostSessionStorage,
+	resetHostSessionStorageForTests,
+} from "../src/session/host-session-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { HOST_STORE_KEY, type RecordingStorage } from "./fixtures/host-session-storage-module";
 
@@ -274,6 +279,39 @@ describe("lifecycle host with a host-supplied session store", () => {
 		} finally {
 			loadForScope.mockRestore();
 		}
+	});
+
+	it("opens through the host store only after reading the broker's provider probe", async () => {
+		const agentDir = path.join(root, "agent");
+		const token = "broker-probe-token";
+		const probePath = hostStorageProbePath(agentDir, "host-store-fixture", token);
+		const storage = await loadHostSessionStorage(undefined, { brokerVerifiedModule: moduleFile });
+		if (!storage) throw new Error("Expected the host store to load");
+		storage.writeTextSync(probePath, token);
+		const created = await openLifecycleSessionManager(
+			request("session.create", {
+				hostSessionStorageModule: moduleFile,
+				hostStorageProbeToken: token,
+			}),
+			root,
+			agentDir,
+		);
+		expect(created.sessionManager).toBeDefined();
+		await created.sessionManager?.close();
+	});
+
+	it("refuses a host store that cannot read the broker's provider probe", async () => {
+		const agentDir = path.join(root, "agent");
+		await expect(
+			openLifecycleSessionManager(
+				request("session.create", {
+					hostSessionStorageModule: moduleFile,
+					hostStorageProbeToken: "missing-broker-probe-token",
+				}),
+				root,
+				agentDir,
+			),
+		).rejects.toThrow("does not resolve to the broker's store");
 	});
 
 	it("refuses non-ephemeral creation when a configured module was scrubbed, without selecting file storage", async () => {

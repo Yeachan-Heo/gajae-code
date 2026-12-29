@@ -15,12 +15,21 @@ import { canonicalJson } from "../src/sdk/broker/canonical-json";
 import { readBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { ensureBroker, isBrokerReusable, setBrokerLaunchEnvironment } from "../src/sdk/broker/ensure";
 import { deriveIdempotencyIdentity } from "../src/sdk/broker/identity";
-import { setLifecycleCommandResolverForTest } from "../src/sdk/broker/lifecycle";
+import {
+	prepareSpawnChildHostLaunchWithHostStorageProbe,
+	readSessionLifecycleLaunchRequest,
+	setLifecycleCommandResolverForTest,
+} from "../src/sdk/broker/lifecycle";
 import { observeProcessIncarnation } from "../src/sdk/broker/process-incarnation";
 import { runTail } from "../src/sdk/cli/session-cli";
 import { SdkClient } from "../src/sdk/client";
 import { lifecycleFingerprint, lifecycleRequestIdentity } from "../src/sdk/client/lifecycle-fingerprint";
-import { HOST_SESSION_STORAGE_MODULE_ENV, resetHostSessionStorageForTests } from "../src/session/host-session-storage";
+import {
+	HOST_SESSION_STORAGE_MODULE_ENV,
+	hostStorageProbePath,
+	loadHostSessionStorage,
+	resetHostSessionStorageForTests,
+} from "../src/session/host-session-storage";
 import { CONFINE_LIFECYCLE_HOST_ERROR, SessionManager } from "../src/session/session-manager";
 import { FileSessionStorage, type SessionStorage } from "../src/session/session-storage";
 import { createSessionStorage } from "./fixtures/host-session-vault-module";
@@ -1379,4 +1388,108 @@ describe("broker host session storage provider configuration", () => {
 		expect(unset).toMatchObject({ ok: false, error: { code: "invalid_input" } });
 		expect(spawned).toEqual([]);
 	});
+
+	it("refuses per-session env overrides on ephemeral creates with a host store", async () => {
+		const { root, broker } = await fixture(vaultModule);
+		const response = await broker.handleRequest(
+			"session.create",
+			{
+				cwd: root,
+				ephemeral: true,
+				env: { SESSION_STORE_ROOT: path.join(root, "other-store") },
+			},
+			"host-store-ephemeral-env-override",
+		);
+		expect(response).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+	});
+
+	it("attaches a provider probe to broker-owned spawn launches and cleans it up", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const prepared = await prepareSpawnChildHostLaunchWithHostStorageProbe(broker, { cwd: root });
+		const request = readSessionLifecycleLaunchRequest(prepared.launch.env.GJC_SDK_LIFECYCLE_REQUEST);
+		expect(request.hostStorageProbeToken).toBeTruthy();
+		const token = request.hostStorageProbeToken as string;
+		const probePath = hostStorageProbePath(agentDir, prepared.launch.childId, token);
+		const storage = await loadHostSessionStorage(undefined, { brokerVerifiedModule: vaultModule });
+		expect(storage?.readTextSync(probePath)).toBe(token);
+		prepared.hostStorageProbeCleanup?.();
+		expect(storage?.existsSync(probePath)).toBe(false);
+	});
+
+	it("accepts empty env and unsetEnv overlays when a host store is configured", async () => {
+		const { root, broker } = await fixture(vaultModule);
+		const spawned: string[] = [];
+		setLifecycleCommandResolverForTest(broker, () => {
+			spawned.push("spawn");
+			throw new Error("must not spawn");
+		});
+		const response = await broker.handleRequest(
+			"session.create",
+			{ cwd: root, env: {}, unsetEnv: [] },
+			"host-store-empty-overlay",
+		);
+		// The empty overlays are no-ops, so validation passes and the launch reaches spawn.
+		expect(response).toMatchObject({ ok: false, error: { code: "spawn_failed" } });
+		expect(spawned).toEqual(["spawn"]);
+	});
+
+	it("keeps the broker's store when the target project dotenv declares another root", async () => {
+		const previousRoot = process.env.SESSION_STORE_ROOT;
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const brokerVault = path.join(root, "broker-vault");
+		const targetVault = path.join(root, "target-vault");
+		await fs.mkdir(targetVault, { recursive: true });
+		process.env.SESSION_STORE_ROOT = brokerVault;
+		cleanups.push(async () => {
+			if (previousRoot === undefined) delete process.env.SESSION_STORE_ROOT;
+			else process.env.SESSION_STORE_ROOT = previousRoot;
+		});
+		await fs.writeFile(path.join(root, ".env"), `SESSION_STORE_ROOT=${targetVault}\n`);
+		const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, "broker dotenv wins");
+		setLifecycleCommandResolverForTest(broker, () => ({
+			file: process.execPath,
+			args: ["run", cli, "sdk", "session-host-internal"],
+		}));
+		const listed = await broker.handleRequest(
+			"session.list",
+			{ cwd: root, resolveSessionId: sessionId },
+			"host-store-dotenv-broker-list",
+		);
+		expect(listed).toMatchObject({ ok: true, result: { savedSession: { id: sessionId, path: sessionPath } } });
+		const resumed = await broker.handleRequest(
+			"session.resume",
+			{ cwd: root, sessionId, sessionPath, readinessTimeoutMs: 60_000 },
+			"host-store-dotenv-broker-resume",
+		);
+		expect(resumed).toMatchObject({ ok: true, result: { sessionId } });
+		expect((await broker.handleRequest("session.close", { sessionId }, "host-store-dotenv-broker-close")).ok).toBe(
+			true,
+		);
+		const targetFiles = (await fs.readdir(targetVault, { recursive: true })).filter(file => file.endsWith(".jsonl"));
+		expect(targetFiles).toEqual([]);
+	}, 120_000);
+
+	it("refuses a create whose host project dotenv points the factory at another store", async () => {
+		const { root, broker } = await fixture(vaultModule);
+		const otherVault = path.join(root, "project-selected-vault");
+		await fs.mkdir(otherVault, { recursive: true });
+		await fs.writeFile(path.join(root, ".env"), `SESSION_STORE_ROOT=${otherVault}\n`);
+		setLifecycleCommandResolverForTest(broker, () => ({
+			file: process.execPath,
+			args: ["run", cli, "sdk", "session-host-internal"],
+		}));
+		try {
+			const response = await broker.handleRequest(
+				"session.create",
+				{ cwd: root, readinessTimeoutMs: 10_000 },
+				"host-store-project-dotenv-split",
+			);
+			expect(response).toMatchObject({ ok: false, error: { code: "spawn_failed" } });
+			expect(JSON.stringify(response)).toContain("does not resolve to the broker's store");
+			const otherFiles = (await fs.readdir(otherVault, { recursive: true })).filter(file => file.endsWith(".jsonl"));
+			expect(otherFiles).toEqual([]);
+		} finally {
+			await fs.rm(path.join(root, ".env"), { force: true });
+		}
+	}, 120_000);
 });

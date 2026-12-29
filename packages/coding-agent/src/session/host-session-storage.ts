@@ -29,6 +29,22 @@ import type {
 
 export const HOST_SESSION_STORAGE_MODULE_ENV = "GJC_SESSION_STORAGE_MODULE";
 
+/** Broker-issued nonce proving the session host resolved the same store as the broker. */
+export const HOST_STORAGE_PROBE_TOKEN_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+
+export function isValidHostStorageProbeToken(value: unknown): value is string {
+	return typeof value === "string" && HOST_STORAGE_PROBE_TOKEN_PATTERN.test(value);
+}
+
+/**
+ * Logical path of the broker-written provider probe inside the shared sessions root. Both the
+ * broker and the session host derive this from the same launch id and broker-issued token, so a
+ * host whose factory points at another backend cannot read the broker's token.
+ */
+export function hostStorageProbePath(agentDir: string, sessionId: string, token: string): string {
+	return path.join(path.resolve(agentDir, "sessions"), `.gjc-host-store-probe-${sessionId}-${token}`);
+}
+
 /**
  * Host-supplied session store contract. `SessionStorageReader.readSnapshotSync` is optional for
  * general readers, but host stores are used for broker admission, resume inspection, offline

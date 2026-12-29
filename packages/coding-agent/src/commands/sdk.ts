@@ -104,6 +104,7 @@ import { runSdkServe, SdkServeError } from "../sdk/transport/serve-cli";
 import { type AgentSession, isSessionDisposalIncompleteError } from "../session/agent-session";
 import {
 	HOST_SESSION_STORAGE_MODULE_ENV,
+	hostStorageProbePath,
 	loadHostSessionStorage,
 	setBrokerLaunchHostSessionStorageEnvironment,
 } from "../session/host-session-storage";
@@ -517,7 +518,23 @@ export async function openLifecycleSessionManager(
 			...(request.hostSessionStorageModule ? { brokerVerifiedModule: request.hostSessionStorageModule } : {}),
 			failOnRejected: true,
 		});
-		return loading ? await loading : undefined;
+		const storage = loading ? await loading : undefined;
+		const probeToken = request.hostStorageProbeToken;
+		if (probeToken !== undefined) {
+			if (!storage) throw new Error("Host session storage provider probe requires a configured host session store.");
+			const probePath = hostStorageProbePath(agentDir, request.sessionId, probeToken);
+			let observed: string | undefined;
+			try {
+				observed = storage.readTextSync(probePath);
+			} catch {
+				observed = undefined;
+			}
+			if (observed !== probeToken)
+				throw new Error(
+					"Host session storage does not resolve to the broker's store; refusing to split transcript storage.",
+				);
+		}
+		return storage;
 	};
 	// Pure request validation runs before the confinement preflight so an invalid request is
 	// reported as such rather than as a confined or unreadable transcript.

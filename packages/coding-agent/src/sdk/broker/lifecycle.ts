@@ -47,7 +47,9 @@ import {
 } from "../../gjc-runtime/session-state-sidecar";
 import {
 	hostSessionStorageProviderBindingMatches,
+	hostStorageProbePath,
 	isValidHostSessionStorageModuleSpecifier,
+	isValidHostStorageProbeToken,
 	loadHostSessionStorage,
 	resolveConfiguredHostSessionStorageModule,
 } from "../../session/host-session-storage";
@@ -764,6 +766,8 @@ export interface SessionLifecycleLaunchRequestBase {
 	modelPreset?: string;
 	/** Broker-verified host session storage module carried across the host launch boundary. */
 	hostSessionStorageModule?: string;
+	/** Broker-issued probe token the host must find in its own configured store. */
+	hostStorageProbeToken?: string;
 	mcpServers?: SessionLifecycleMcpServer[];
 	worktree?: SessionLifecycleWorktreeTarget;
 	/** Absent means the stock immediate contract; `deferred` prepares the session. */
@@ -969,6 +973,9 @@ export function readSessionLifecycleLaunchRequest(
 		(request.modelPreset !== undefined && (typeof request.modelPreset !== "string" || !request.modelPreset)) ||
 		(request.hostSessionStorageModule !== undefined &&
 			!isValidHostSessionStorageModuleSpecifier(request.hostSessionStorageModule)) ||
+		(request.hostStorageProbeToken !== undefined &&
+			(!isValidHostStorageProbeToken(request.hostStorageProbeToken) ||
+				request.hostSessionStorageModule === undefined)) ||
 		(request.mcpServers !== undefined && !isSessionLifecycleMcpServers(request.mcpServers)) ||
 		!hasValidLifecycleDeadlines(
 			{
@@ -1084,7 +1091,8 @@ export function lifecycleSessionEnv(input: {
 				return null;
 			seen.add(sessionEnvKey(name));
 		}
-		env = Object.fromEntries(entries) as Record<string, string>;
+		// An empty overlay is a no-op, not a per-session override.
+		if (entries.length > 0) env = Object.fromEntries(entries) as Record<string, string>;
 	}
 	let unsetEnv: string[] | undefined;
 	if (input.unsetEnv !== undefined) {
@@ -1096,7 +1104,8 @@ export function lifecycleSessionEnv(input: {
 		}
 		// Setting and unsetting the same name is contradictory, not a precedence question.
 		if (env && Object.keys(env).some(name => keys.has(sessionEnvKey(name)))) return null;
-		unsetEnv = [...(input.unsetEnv as string[])];
+		// An empty unset list is a no-op, not a per-session override.
+		if (keys.size > 0) unsetEnv = [...(input.unsetEnv as string[])];
 	}
 	return { ...(env ? { env } : {}), ...(unsetEnv ? { unsetEnv } : {}) };
 }
@@ -2208,6 +2217,7 @@ export function prepareSpawnChildHostLaunch(
 		childId?: string;
 		receivedAt?: number;
 		ephemeral?: boolean;
+		hostStorageProbeToken?: string;
 	},
 ): SpawnChildHostLaunch {
 	const cwd = path.resolve(input.cwd);
@@ -2228,6 +2238,7 @@ export function prepareSpawnChildHostLaunch(
 		...(input.modelId === undefined ? {} : { modelId: input.modelId }),
 		...(input.modelPreset === undefined ? {} : { modelPreset: input.modelPreset }),
 		...(hostSessionStorageModule ? { hostSessionStorageModule } : {}),
+		...(input.hostStorageProbeToken ? { hostStorageProbeToken: input.hostStorageProbeToken } : {}),
 	};
 	const cmd = command(broker, input.ephemeral === true);
 	const inherited = sessionHostInheritedEnv(broker, cmd);
@@ -2270,6 +2281,54 @@ export function prepareSpawnChildHostLaunch(
 		semanticReadyDeadlineAt: deadlines.semanticReadyDeadlineAt,
 		terminationStartDeadlineAt: deadlines.terminationStartDeadlineAt,
 	};
+}
+
+/**
+ * Prepares a broker-owned host launch and, when a trusted host store is configured,
+ * writes the provider probe the host must read before it can write a transcript.
+ */
+export async function prepareSpawnChildHostLaunchWithHostStorageProbe(
+	broker: Broker,
+	input: {
+		cwd: string;
+		inheritedContext?: Omit<InheritedLaunchBinding, "childId">;
+		modelId?: string;
+		modelPreset?: string;
+		childId?: string;
+		receivedAt?: number;
+		ephemeral?: boolean;
+	},
+): Promise<{ launch: SpawnChildHostLaunch; hostStorageProbeCleanup?: () => void }> {
+	const childId = input.childId ?? randomUUID();
+	let hostStorageProbeToken: string | undefined;
+	let hostStorageProbeCleanup: (() => void) | undefined;
+	if (input.ephemeral !== true && brokerHostSessionStorageModule() !== undefined) {
+		const loading = loadHostSessionStorage(undefined, { failOnRejected: true });
+		if (!loading) throw new Error("The configured host session storage could not be loaded.");
+		const storage = await loading;
+		const token = randomUUID();
+		const probePath = hostStorageProbePath(broker.settings.agentDir, childId, token);
+		storage.writeTextSync(probePath, token);
+		hostStorageProbeToken = token;
+		hostStorageProbeCleanup = () => {
+			try {
+				storage.unlinkSync(probePath);
+			} catch {
+				// Best-effort cleanup; the probe is outside transcript paths.
+			}
+		};
+	}
+	try {
+		const launch = prepareSpawnChildHostLaunch(broker, {
+			...input,
+			childId,
+			...(hostStorageProbeToken ? { hostStorageProbeToken } : {}),
+		});
+		return { launch, ...(hostStorageProbeCleanup ? { hostStorageProbeCleanup } : {}) };
+	} catch (error) {
+		hostStorageProbeCleanup?.();
+		throw error;
+	}
 }
 
 const lifecycleMarkerPath = (root: string, id: string) => path.join(root, "sdk", `${id}.lifecycle.json`);
@@ -6871,7 +6930,6 @@ async function launchInput(
 	// instance of the same module. Refuse those overrides instead of persisting a binding whose
 	// stores disagree.
 	if (
-		!ephemeral &&
 		(sessionEnv.env !== undefined || sessionEnv.unsetEnv !== undefined) &&
 		resolveConfiguredHostSessionStorageModule().kind === "trusted"
 	)
@@ -8786,6 +8844,36 @@ async function executeLifecycleResponse(
 			);
 		const deadlines = childDeadlines as LifecycleDeadlines;
 
+		// Prove the host's configured store resolves to the broker's store before the host
+		// can write a transcript anywhere. A host-storage factory reads its backend from the
+		// process environment, and the host's project `.env` can differ from the broker's
+		// environment; a same-path module replacement can split generations the same way.
+		let hostStorageProbeToken: string | undefined;
+		let hostStorageProbeCleanup: (() => void) | undefined;
+		if (hostSessionStorageModule !== undefined && operation !== "session.fork") {
+			const loading = loadHostSessionStorage(undefined, { failOnRejected: true });
+			if (!loading) return fail("invalid_input", "The configured host session storage could not be loaded.");
+			try {
+				const storage = await loading;
+				const token = randomUUID();
+				const probePath = hostStorageProbePath(broker.settings.agentDir, launch.id, token);
+				storage.writeTextSync(probePath, token);
+				hostStorageProbeToken = token;
+				hostStorageProbeCleanup = () => {
+					try {
+						storage.unlinkSync(probePath);
+					} catch {
+						// Best-effort cleanup; the probe is outside transcript paths.
+					}
+				};
+			} catch (error) {
+				return fail(
+					"invalid_input",
+					`The configured host session storage could not be loaded: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}
+
 		const coordinatorSidecarTarget =
 			typeof launch.coordinatorStateDir === "string" && typeof launch.coordinatorSidecarKeyId === "string"
 				? {
@@ -8814,6 +8902,7 @@ async function executeLifecycleResponse(
 			...(launch.sessionIdentity ? { sessionIdentity: launch.sessionIdentity } : {}),
 			...(launch.modelPreset ? { modelPreset: launch.modelPreset } : {}),
 			...(hostSessionStorageModule ? { hostSessionStorageModule } : {}),
+			...(hostStorageProbeToken ? { hostStorageProbeToken } : {}),
 			...(launch.modelId ? { modelId: launch.modelId } : {}),
 			...(launch.mcpServers ? { mcpServers: launch.mcpServers } : {}),
 			...(launch.worktree ? { worktree: launch.worktree } : {}),
@@ -9152,6 +9241,7 @@ async function executeLifecycleResponse(
 						`Unable to complete lifecycle startup and could not prove the child dead: ${error instanceof Error ? error.message : String(error)}`,
 					);
 		} finally {
+			hostStorageProbeCleanup?.();
 			await cleanupChildStderr();
 		}
 	}

@@ -106,7 +106,7 @@ import {
 	isCanonicalSessionId,
 	type LifecycleFailureArtifact,
 	markLifecycleRequestReceived,
-	prepareSpawnChildHostLaunch,
+	prepareSpawnChildHostLaunchWithHostStorageProbe,
 	processIncarnationForBroker,
 	readSessionLifecycleFailure,
 	resolveHostStoredSavedSession,
@@ -3648,12 +3648,13 @@ export class Broker {
 		let launchedProof: SpawnSubstrateProof | undefined;
 		let pinnedRegistration: SpawnHostRegistration | undefined;
 		let contextInstallationPending = false;
+		let hostStorageProbeCleanup: (() => void) | undefined;
 		try {
 			if (current.state === "prepared") {
 				// Only an exclusively owned, pre-launch claim may create a binding.
 				if (admission.parent)
 					this.parentConnections.bindChild(admission.parent.connection, admission.parent.lease, lifecycleIdentity);
-				const prep = prepareSpawnChildHostLaunch(this, {
+				const prepared = await prepareSpawnChildHostLaunchWithHostStorageProbe(this, {
 					cwd: admission.cwd,
 					...(admission.parent
 						? {
@@ -3667,6 +3668,8 @@ export class Broker {
 					...(admission.modelId === undefined ? {} : { modelId: admission.modelId }),
 					...(admission.modelPreset === undefined ? {} : { modelPreset: admission.modelPreset }),
 				});
+				const prep = prepared.launch;
+				hostStorageProbeCleanup = prepared.hostStorageProbeCleanup;
 				if (admission.managedAttempt && admission.managedBinding && admission.managedNativeVector) {
 					try {
 						current = await withManagedNativeEffectAuthorized(
@@ -4427,6 +4430,8 @@ export class Broker {
 						current.failure?.message ?? "session.spawn state could not be advanced durably",
 					)
 				: error("spawn_failed", "session.spawn could not be advanced durably");
+		} finally {
+			hostStorageProbeCleanup?.();
 		}
 	}
 
