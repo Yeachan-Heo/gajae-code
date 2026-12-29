@@ -4588,6 +4588,20 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		const root = this.#artifactSibling(sessionPath);
 		const directory = path.dirname(sessionPath);
 		const pending = new SessionDeleteVerificationError("artifacts", "Managed session cleanup is pending");
+		// There is no append lock identity once the entire project directory has
+		// gone. Never interpret a dangling symlink or inaccessible path as absent.
+		let ancestor = directory;
+		for (;;) {
+			const stat = fs.lstatSync(ancestor, { throwIfNoEntry: false });
+			if (stat) {
+				if (!stat.isDirectory() || stat.isSymbolicLink()) throw pending;
+				if (ancestor !== directory) return;
+				break;
+			}
+			const parent = path.dirname(ancestor);
+			if (parent === ancestor) throw pending;
+			ancestor = parent;
+		}
 		const lock = acquireTranscriptAppendLockSync(this, sessionPath);
 		if (!lock) throw pending;
 		try {
@@ -4597,7 +4611,8 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					throw pending;
 				if (!name.startsWith(".gjc-delete-")) continue;
 				const entry = fs.lstatSync(path.join(directory, name));
-				if (!entry.isFile() || entry.size !== 0) throw pending;
+				// A zero-length default stream alone says nothing about NTFS named streams.
+				if (process.platform === "win32" || !entry.isFile() || entry.size !== 0) throw pending;
 			}
 			for (const candidate of [root, `${root}.removing`]) {
 				if (!derivedPathPresent(candidate)) continue;

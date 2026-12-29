@@ -5302,34 +5302,15 @@ function probePlannedCleanupDetach(target: RetiredTarget, pending: CleanupReceip
 		// For an SDK operation, reprove the original generation and all streams
 		// at its planned quarantine name before certifying an interrupted scrub.
 		if (target.verifiedDeletion) {
-			const proof = managedRetainedTranscriptProof(target);
-			const quarantine = pending.plannedTranscriptPath;
-			if (!transcriptCandidates.includes(quarantine) || transcriptCandidates.includes(target.path))
-				throw new Error("durability_failed");
-			const stat = fs.lstatSync(quarantine, { bigint: true });
+			const [quarantine] = transcriptCandidates;
+			// Windows can report the previous attempt's detached name if the final flush failed.
 			if (
-				!stat.isFile() ||
-				stat.nlink !== 1n ||
-				stat.size !== 0n ||
-				stat.dev !== target.identity.dev ||
-				stat.ino !== target.identity.ino ||
-				stat.birthtimeNs <= 0n ||
-				String(stat.birthtimeNs) !== proof.birth
+				transcriptCandidates.length !== 1 ||
+				!quarantine ||
+				(quarantine !== pending.plannedTranscriptPath && quarantine !== pending.detachedTranscriptPath)
 			)
 				throw new Error("durability_failed");
-			const observed = nativeScope().exactUnlinkRetained(quarantine, {
-				dev: stat.dev,
-				ino: stat.ino,
-				nlink: stat.nlink,
-				size: 0n,
-				mtimeNs: stat.mtimeNs,
-				ctimeNs: stat.ctimeNs,
-				sha256: createHash("sha256").update("").digest("hex"),
-				parentDev: BigInt(proof.parentDev),
-				parentIno: BigInt(proof.parentIno),
-				quarantineName: path.basename(quarantine),
-			});
-			if (!observed.ok || !observed.payloadDurable) throw new Error("durability_failed");
+			resyncScrubbedTranscript(target, pending, quarantine);
 		}
 		for (const pathname of transcriptCandidates)
 			if (!reconcileScrubbedTranscriptPlaceholder(pathname)) throw new Error("durability_failed");
@@ -5420,9 +5401,7 @@ function scrubbedRetainedTranscriptMatches(
 	return stat;
 }
 
-function resyncRetainedTranscriptUnknown(target: RetiredTarget, pending: CleanupReceipt): CleanupReceipt {
-	const unknown = pending.retainedTranscriptUnknownPath;
-	if (!unknown || !managedPathPresentNoFollow(unknown)) return pending;
+function resyncScrubbedTranscript(target: RetiredTarget, pending: CleanupReceipt, unknown: string): void {
 	if (!target.verifiedDeletion || !isPlannedTranscriptQuarantine(target, unknown, pending.attempt))
 		throw new Error("durability_failed");
 	const proof = managedRetainedTranscriptProof(target);
@@ -5441,6 +5420,12 @@ function resyncRetainedTranscriptUnknown(target: RetiredTarget, pending: Cleanup
 		quarantineName: path.basename(unknown),
 	});
 	if (!observed.ok || !observed.payloadDurable) throw new Error("durability_failed");
+}
+
+function resyncRetainedTranscriptUnknown(target: RetiredTarget, pending: CleanupReceipt): CleanupReceipt {
+	const unknown = pending.retainedTranscriptUnknownPath;
+	if (!unknown || !managedPathPresentNoFollow(unknown)) return pending;
+	resyncScrubbedTranscript(target, pending, unknown);
 	return {
 		...pending,
 		retainedTranscriptUnknownPath: undefined,
@@ -7093,7 +7078,12 @@ function findPendingManagedRetryTombstone(
 ): ManagedRetryTombstoneMatch | { kind: "foreign" } | undefined {
 	let found: ManagedRetryTombstoneMatch | undefined;
 	let foreign = false;
-	for (const directory of managedRetryScopeDirectories(sessionsRoot)) {
+	// Only legacy transcripts can have their tombstone in a sibling v2 scope.
+	const parent = path.dirname(path.resolve(file));
+	const directories = /^v2-[a-z2-7]{52}$/u.test(path.basename(parent))
+		? [parent]
+		: managedRetryScopeDirectories(sessionsRoot);
+	for (const directory of directories) {
 		const scan = scanManagedRetryTombstonesInDirectory(
 			directory,
 			file,
