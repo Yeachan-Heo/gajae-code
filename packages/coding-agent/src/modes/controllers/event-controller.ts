@@ -162,6 +162,7 @@ export class EventController {
 	#renderedCustomMessages = new Set<string>();
 	#lastIntent: string | undefined = undefined;
 	#backgroundToolCallIds = new Set<string>();
+	#liveIrcToolComponents = new Set<ToolExecutionComponent>();
 	#readToolCallArgs = new Map<string, Record<string, unknown>>();
 	#readToolCallAssistantComponents = new Map<string, AssistantMessageComponent>();
 	#lastAssistantComponent: AssistantMessageComponent | undefined = undefined;
@@ -498,6 +499,8 @@ export class EventController {
 		emitHostStatus("working");
 		this.ctx.promptSuggestion?.onAgentStart();
 		this.#lastIntent = undefined;
+		for (const component of this.#liveIrcToolComponents) component.settleIrcObservationWait();
+		this.#liveIrcToolComponents.clear();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
@@ -541,10 +544,12 @@ export class EventController {
 	#cleanupIrcObservationIds(observationIds: readonly string[]): boolean {
 		const removedComponents = new Set<Component>();
 		for (const observationId of observationIds) {
-			for (const component of this.#renderedIrcComponents.get(observationId) ?? []) {
+			const liveComponents = this.#renderedIrcComponents.get(observationId);
+			for (const component of liveComponents ?? []) {
 				removedComponents.add(component);
 			}
 			this.#renderedIrcComponents.delete(observationId);
+			if (liveComponents) this.ctx.ircObservationPresence?.markAbsent(observationId);
 			for (const component of this.ctx.removeRenderedIrcInlineComponents(observationId) ?? []) {
 				removedComponents.add(component);
 			}
@@ -670,6 +675,7 @@ export class EventController {
 		for (const signature of this.#renderedCustomMessages) {
 			if (signature.startsWith("irc:")) this.#renderedCustomMessages.delete(signature);
 		}
+		this.ctx.ircObservationPresence?.reset();
 	}
 
 	async #handleSubagentSteerMessage(
@@ -793,6 +799,8 @@ export class EventController {
 							...hubReceiptOptions(content.name, this.ctx),
 							editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 							editAllowFuzzy: settings.get("edit.fuzzyMatch"),
+							ircObservationPresence: this.ctx.ircObservationPresence,
+							ircSendLive: content.name === "irc",
 							onVisibleTranscriptMutation: () => this.#observeVisibleTranscriptMutation(),
 						},
 						tool,
@@ -802,6 +810,7 @@ export class EventController {
 					);
 					component.setExpanded(this.ctx.toolOutputExpanded);
 					this.ctx.pendingTools.set(content.id, component);
+					if (content.name === "irc") this.#liveIrcToolComponents.add(component);
 					addChatChild(this.ctx, component);
 					this.#recordVisibleTranscriptMutation();
 				} else {
@@ -929,6 +938,8 @@ export class EventController {
 					...hubReceiptOptions(event.toolName, this.ctx),
 					editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 					editAllowFuzzy: settings.get("edit.fuzzyMatch"),
+					ircObservationPresence: this.ctx.ircObservationPresence,
+					ircSendLive: event.toolName === "irc",
 					onVisibleTranscriptMutation: () => this.#observeVisibleTranscriptMutation(),
 				},
 				tool,
@@ -938,6 +949,7 @@ export class EventController {
 			);
 			component.setExpanded(this.ctx.toolOutputExpanded);
 			this.ctx.pendingTools.set(event.toolCallId, component);
+			if (event.toolName === "irc") this.#liveIrcToolComponents.add(component);
 			addChatChild(this.ctx, component);
 			this.#recordVisibleTranscriptMutation();
 
@@ -1071,6 +1083,8 @@ export class EventController {
 		this.#backgroundToolCallIds = new Set(
 			Array.from(this.#backgroundToolCallIds).filter(toolCallId => this.ctx.pendingTools.has(toolCallId)),
 		);
+		for (const component of this.#liveIrcToolComponents) component.settleIrcObservationWait();
+		this.#liveIrcToolComponents.clear();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
