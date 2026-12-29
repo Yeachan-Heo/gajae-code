@@ -47,6 +47,8 @@ export interface DiscoveryMergeInput {
 	fallbackSnapshotRejected?: boolean;
 	/** Replace the previous catalog even though this caller lost publication. */
 	supersedingCatalog?: boolean;
+	/** A verified newer catalog was adopted even though this request did not fetch or publish it. */
+	adoptedVerifiedCatalog?: boolean;
 }
 
 export interface ProviderDiscoveryCallbacks<TProvider extends DiscoveryProvider> {
@@ -336,6 +338,7 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 			result.withheldModelIds,
 			result.fallbackSnapshotRejected,
 			winner !== undefined,
+			winner !== undefined,
 		);
 	}
 
@@ -349,6 +352,7 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 		withheldModelIds?: readonly string[],
 		fallbackSnapshotRejected?: boolean,
 		supersedingCatalog?: boolean,
+		adoptedVerifiedCatalog?: boolean,
 	): DiscoveryMergeInput {
 		const current = this.isCurrent(token);
 		if (current) this.#states.set(token.provider, this.#snapshot(state));
@@ -369,6 +373,7 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 			...(withheldModelIds !== undefined ? { withheldModelIds } : {}),
 			...(fallbackSnapshotRejected !== undefined ? { fallbackSnapshotRejected } : {}),
 			...(supersedingCatalog ? { supersedingCatalog } : {}),
+			...(adoptedVerifiedCatalog ? { adoptedVerifiedCatalog } : {}),
 		});
 	}
 
