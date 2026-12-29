@@ -15,6 +15,96 @@ import { type ManagedDirectoryRoot, ManagedSessionDescendantStore } from "./mana
 
 const DIRECTORY = "artifacts-v2";
 const ISSUANCE = "artifact-generation";
+const ISSUING = ".issuing-artifacts-";
+
+/** An attempt snapshot may cover independently issued subdirectories. */
+export function assertNoArtifactIssuance(relativePath: string): void {
+	if (process.platform !== "linux") return;
+	const name = path.posix.basename(relativePath);
+	if (name === ISSUANCE) throw new Error("artifact_namespace_present");
+	if (name !== "generation") return;
+	const parent = path.posix.basename(path.posix.dirname(relativePath));
+	if (parent === DIRECTORY || parent.startsWith(ISSUING)) throw new Error("artifact_namespace_present");
+}
+
+/** Denial evidence only. Never infer a lease or a generation from these names. */
+function* legacyWriterFences(directory: string): Generator<string> {
+	yield path.join(directory, ISSUANCE);
+	if (!directory.includes(DIRECTORY) && !directory.includes(ISSUING) && !directory.includes("/.staging/")) return;
+	for (let current = directory; current !== path.dirname(current); current = path.dirname(current)) {
+		const name = path.basename(current);
+		// Retirement mutates the attempt's parent, which may have become an
+		// independent owner since the attempt was created.
+		if (name === ".staging" && current !== directory) {
+			yield path.join(current, ISSUANCE);
+			yield path.join(path.dirname(current), ISSUANCE);
+		}
+		if (name !== DIRECTORY && !name.startsWith(ISSUING)) continue;
+		yield path.join(path.dirname(current), ISSUANCE);
+		yield path.join(current, "generation");
+	}
+}
+
+/** A path-only manager may name an alias above a not-yet-created subtree.
+ * Check the existing ancestor before mkdir; no namespace can exist inside
+ * the missing suffix. Managed stores already pin a canonical directory. */
+export async function checkLegacyArtifactWriter(
+	directory: string,
+	managed: boolean,
+	names?: readonly string[],
+): Promise<void> {
+	if (process.platform !== "linux") return;
+	const requested = directory;
+	let missing = false;
+	if (!managed) {
+		for (;;) {
+			try {
+				directory = await fs.promises.realpath(directory);
+				break;
+			} catch (error) {
+				const parent = path.dirname(directory);
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === directory) throw error;
+				missing = true;
+				directory = parent;
+			}
+		}
+	}
+	// A missing directory keeps the requested basename. An existing one
+	// may be an alias for the namespace root, even for a staged commit.
+	if (names) {
+		const destination = missing ? requested : directory;
+		for (const name of names) assertNoArtifactIssuance(path.join(destination, name));
+	}
+	for (const marker of legacyWriterFences(directory)) {
+		try {
+			await fs.promises.lstat(marker);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+			throw error;
+		}
+		throw new Error("artifact_namespace_present");
+	}
+}
+
+/** The synchronous publisher may recreate a missing directory on a warm manager. */
+export function checkLegacyArtifactWriterSync(directory: string, managed: boolean): void {
+	if (process.platform !== "linux") return;
+	if (!managed) {
+		for (;;) {
+			try {
+				directory = fs.realpathSync.native(directory);
+				break;
+			} catch (error) {
+				const parent = path.dirname(directory);
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === directory) throw error;
+				directory = parent;
+			}
+		}
+	}
+	for (const marker of legacyWriterFences(directory)) {
+		if (fs.lstatSync(marker, { throwIfNoEntry: false })) throw new Error("artifact_namespace_present");
+	}
+}
 
 /** Trusted issuance receipt, not a discovery record. Never derive this from a directory listing. */
 export interface ArtifactNamespaceBinding {

@@ -12,6 +12,13 @@ const cwd = path.join(root, "work");
 const agentDir = path.join(root, "agent");
 fs.mkdirSync(cwd, { recursive: true });
 fs.mkdirSync(agentDir, { recursive: true });
+// The observer treats name visibility as readiness. Do not expose an empty
+// file between creation and writing the PID or JSON payload.
+async function signalReady(contents: string): Promise<void> {
+	const pending = path.join(root, `.ready-${lane}.tmp`);
+	await Bun.write(pending, contents);
+	fs.renameSync(pending, path.join(root, `ready-${lane}`));
+}
 if (mode === "orphan") {
 	const attemptId = randomUUID();
 	const destination = path.join(root, "transcript.jsonl");
@@ -51,7 +58,7 @@ if (mode === "orphan") {
 		}),
 		{ mode: 0o600 },
 	);
-	await Bun.write(path.join(root, `ready-${lane}`), JSON.stringify({ pending, pid: process.pid }));
+	await signalReady(JSON.stringify({ pending, pid: process.pid }));
 	const deadline = Date.now() + 20000;
 	while (!fs.existsSync(path.join(root, "exit"))) {
 		if (Date.now() > deadline) throw new Error("Fixture exit barrier timeout");
@@ -63,7 +70,7 @@ if (mode === "orphan") {
 	manager.appendMessage(makeAssistantMessage());
 	manager.setSessionMemoryMode("auto");
 	await manager.flush();
-	await Bun.write(path.join(root, `ready-${lane}`), String(process.pid));
+	await signalReady(String(process.pid));
 	const deadline = Date.now() + 20000;
 	while (!fs.existsSync(path.join(root, "start"))) {
 		if (Date.now() > deadline) throw new Error("Fixture barrier timeout");
