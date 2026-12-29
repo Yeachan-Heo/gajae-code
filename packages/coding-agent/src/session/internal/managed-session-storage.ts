@@ -1478,6 +1478,7 @@ export function retainManagedDirectoryAuthority(
 		root.canonicalPath,
 		root.dev.toString(),
 		root.ino.toString(),
+		true,
 	);
 	try {
 		const retainedRoot = rootAuthority.identity();
@@ -1911,10 +1912,16 @@ export class ManagedSessionDescendantStore {
 		if (process.platform === "linux" && access === "read-write" && !ManagedSessionStorageTestHooks.forcePathBacked) {
 			// Opening a writable root can reap recovery files. Do not adopt a
 			// fresh lstat after validating the caller's subtree identity.
+			// ensureManagedDirectory secures descendants and expectedSubtreeRoot was
+			// verified owner-only above, but a configured root itself (an explicit
+			// --session-dir, which gjc creates 0755) keeps its own mode, so only its
+			// identity is checked there.
+			const configuredRootOnly = this.#baseDir === root.canonicalPath && !expectedSubtreeRoot;
 			this.#authority = nativeSessionStorage().openRecoveryFsRootExpected(
 				this.#baseDir,
 				this.#subtreeRoot.dev.toString(),
 				this.#subtreeRoot.ino.toString(),
+				!configuredRootOnly,
 			);
 			this.#ownsAuthority = true;
 		}
