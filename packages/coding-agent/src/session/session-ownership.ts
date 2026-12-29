@@ -876,9 +876,16 @@ export async function claimSessionOwner(
 	const key = sessionOwnerKey(sessionId);
 	const current = registry();
 	if (current.unavailable !== undefined) return latchedFailOpen(current);
+	const home = trustedHome();
+	const derivedSidecar = path.join(home, SESSION_OWNERS_RELATIVE_DIR, `${key}${SIDECAR_SUFFIX}`);
+	const heldImmediately = current.entries.get(derivedSidecar);
+	if (heldImmediately) {
+		heldImmediately.holders += 1;
+		return { status: "claimed", claim: new Claim(derivedSidecar, heldImmediately, true, admission) };
+	}
 	let directory: RuntimeLockDirectory;
 	try {
-		directory = prepareRuntimeLockDirectory("session-owners", trustedHome());
+		directory = prepareRuntimeLockDirectory("session-owners", home);
 	} catch (error) {
 		throw directoryFailure(error);
 	}

@@ -1526,6 +1526,21 @@ export class EphemeralBlobStore extends BlobStore {
 		return data;
 	}
 
+	/** Current byte size of cached in-memory blob buffers. */
+	get bufferCacheBytes(): number {
+		return this.#bufferCacheBytes;
+	}
+
+	/**
+	 * Release in-memory cached blob buffers while keeping on-disk blobs intact.
+	 * Subsequent reads reopen and verify blobs from disk through the normal
+	 * fail-closed path.
+	 */
+	evictBufferCache(): void {
+		this.#bufferCache.clear();
+		this.#bufferCacheBytes = 0;
+	}
+
 	clear(): void {
 		this.#bufferCache.clear();
 		this.#bufferCacheBytes = 0;

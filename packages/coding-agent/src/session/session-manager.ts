@@ -1009,6 +1009,7 @@ export interface SessionManagerObservabilityStats {
 	materializedCacheDemotedCount: number;
 	pathOnlyContextBuildCount: number;
 	modelProfileHistoryScanCount: number;
+	residentTextBufferCacheBytes: number;
 }
 
 export type SessionMemoryMode = "off" | "shadow" | "enabled" | "auto";
@@ -5594,11 +5595,13 @@ interface BoundedTranscriptInspection {
  * The header of a transcript, read from its first line. `growing: true` accepts a transcript that a
  * live holder is appending to: the header line itself never changes, only the size and mtime do.
  */
-function inspectTranscriptHeaderBounded(
+const HEADER_INSPECT_INITIAL_BYTES = 4096;
+
+export function inspectTranscriptHeaderBounded(
 	filePath: string,
 	storage: SessionStorage,
 	maxBytes: number,
-	options: { readonly growing?: boolean } = {},
+	options: { readonly growing?: boolean; readonly maxLineBytes?: number } = {},
 ):
 	| {
 			ok: true;
@@ -5625,13 +5628,38 @@ function inspectTranscriptHeaderBounded(
 	if (before.size > maxBytes) return { ok: false, error: { kind: "error", reason: "oversized", size: before.size } };
 	if (before.size === 0) return { ok: false, error: { kind: "error", reason: "malformed" } };
 	try {
-		const length = Math.min(before.size, BOUNDED_FIRST_OPEN_MAX_LINE_BYTES + 1);
-		const range = storage.readRangeSync(canonicalPath, 0, length);
-		if (!stable(before, range.stat)) return { ok: false, error: { kind: "error", reason: "unstable" } };
-		const newline = range.bytes.indexOf(0x0a);
-		if (newline < 0 || newline > BOUNDED_FIRST_OPEN_MAX_LINE_BYTES)
-			return { ok: false, error: { kind: "error", reason: "malformed" } };
-		const text = new TextDecoder("utf-8", { fatal: true }).decode(range.bytes.subarray(0, newline));
+		const maxLineBytes = options.maxLineBytes ?? BOUNDED_FIRST_OPEN_MAX_LINE_BYTES;
+		const maxReadLength = Math.min(before.size, maxLineBytes + 1);
+		let offset = 0;
+		let chunkSize = Math.min(maxReadLength, HEADER_INSPECT_INITIAL_BYTES);
+		let chunks: Uint8Array[] | undefined;
+		let headerBytes: Uint8Array | undefined;
+		let stat: SessionStorageStat | undefined;
+		while (offset < maxReadLength) {
+			const readLength = Math.min(chunkSize, maxReadLength - offset);
+			const range = storage.readRangeSync(canonicalPath, offset, readLength);
+			if (!stable(before, range.stat)) return { ok: false, error: { kind: "error", reason: "unstable" } };
+			stat = range.stat;
+			const bytes = range.bytes;
+			if (bytes.byteLength === 0) break;
+			const newline = bytes.indexOf(0x0a);
+			if (newline >= 0) {
+				if (offset + newline > maxLineBytes) return { ok: false, error: { kind: "error", reason: "malformed" } };
+				if (chunks) {
+					chunks.push(bytes.subarray(0, newline));
+					headerBytes = Buffer.concat(chunks);
+				} else {
+					headerBytes = bytes.subarray(0, newline);
+				}
+				break;
+			}
+			if (!chunks) chunks = [bytes];
+			else chunks.push(bytes);
+			offset += bytes.byteLength;
+			chunkSize = Math.min(maxReadLength - offset, chunkSize * 2);
+		}
+		if (!headerBytes || !stat) return { ok: false, error: { kind: "error", reason: "malformed" } };
+		const text = new TextDecoder("utf-8", { fatal: true }).decode(headerBytes);
 		const header = JSON.parse(text) as Partial<SessionHeader>;
 		if (header.type !== "session" || typeof header.id !== "string")
 			return { ok: false, error: { kind: "error", reason: "malformed" } };
@@ -5647,13 +5675,13 @@ function inspectTranscriptHeaderBounded(
 				identity: {
 					canonicalPath,
 					sessionId: header.id,
-					dev: range.stat.dev,
-					ino: range.stat.ino,
-					nlink: range.stat.nlink,
-					size: range.stat.size,
-					mtimeMs: range.stat.mtimeMs,
-					mtimeNs: range.stat.mtimeNs,
-					ctimeNs: range.stat.ctimeNs,
+					dev: stat.dev,
+					ino: stat.ino,
+					nlink: stat.nlink,
+					size: stat.size,
+					mtimeMs: stat.mtimeMs,
+					mtimeNs: stat.mtimeNs,
+					ctimeNs: stat.ctimeNs,
 				},
 			},
 		};
@@ -21749,11 +21777,12 @@ export class SessionManager {
 						this.#flushed = true;
 					}
 					if (
-						(this.#needsFullRewriteOnNextPersist || this.#strictResumeMutationPending) &&
-						(!this.#readOnlyResume || this.#strictResumeMutationPending)
+						this.#strictResumeMutationPending ||
+						(this.#needsFullRewriteOnNextPersist === true && !this.#readOnlyResume)
 					) {
 						// A strictly resumed session owes this rewrite only once it has mutated, for
 						// example a write a full disk tore; repair it before releasing session state.
+						// A pending migration alone never forces publication on close (matching flush()).
 						try {
 							await this.#rewriteFileContents({ write });
 						} catch (error) {
@@ -21777,7 +21806,7 @@ export class SessionManager {
 			if (
 				closeRetryOriginError &&
 				!this.#persistWriter &&
-				!this.#needsFullRewriteOnNextPersist &&
+				this.#needsFullRewriteOnNextPersist !== true &&
 				!this.#strictResumeMutationPending &&
 				this.#persistError === closeRetryOriginError
 			) {
@@ -21984,7 +22013,10 @@ export class SessionManager {
 			this.#persistErrorReported = false;
 		}
 		const priorPersistError = this.#persistError ?? this.#abandonedPublicationError;
-		if (this.#needsFullRewriteOnNextPersist && (!this.#readOnlyResume || this.#strictResumeMutationPending)) {
+		if (
+			this.#strictResumeMutationPending ||
+			(this.#needsFullRewriteOnNextPersist === true && !this.#readOnlyResume)
+		) {
 			await this.#persistChain.catch(() => {});
 			try {
 				await this.#rewriteFileContents();
@@ -22051,8 +22083,7 @@ export class SessionManager {
 			if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
 		}
 		const lateRewriteDebt =
-			(this.#needsFullRewriteOnNextPersist || this.#strictResumeMutationPending) &&
-			(!this.#readOnlyResume || this.#strictResumeMutationPending);
+			this.#strictResumeMutationPending || (this.#needsFullRewriteOnNextPersist === true && !this.#readOnlyResume);
 		if (!observedPersistError && outcome.kind === "closed" && !this.#persistWriter && lateRewriteDebt) {
 			try {
 				await this.#rewriteFileContents();
@@ -22067,7 +22098,7 @@ export class SessionManager {
 		}
 		const unpublishedMutation =
 			this.persist &&
-			(this.#strictResumeMutationPending || (this.#needsFullRewriteOnNextPersist && !this.#readOnlyResume));
+			(this.#strictResumeMutationPending || (this.#needsFullRewriteOnNextPersist === true && !this.#readOnlyResume));
 		// Only tear down the resident blob store on a terminal outcome; a retryable
 		// close leaves the session live for a genuine retry.
 		if (
@@ -22075,7 +22106,7 @@ export class SessionManager {
 			!this.#persistWriter &&
 			(!this.persist ||
 				(this.#readOnlyResume && !this.#strictResumeMutationPending) ||
-				(!this.#needsFullRewriteOnNextPersist && !this.#strictResumeMutationPending))
+				(this.#needsFullRewriteOnNextPersist !== true && !this.#strictResumeMutationPending))
 		) {
 			const cleanupError = await this.#releaseStrictCloseResources();
 			if (cleanupError) outcome = { kind: "close_unknown", error: cleanupError };
@@ -25036,9 +25067,36 @@ export class SessionManager {
 			if (!this.evictCompactedContent(entry.firstKeptEntryId, id).evictedEntries) throw error;
 			this.#rewriteFileSync();
 		} finally {
-			if (this.#byId.has(entry.id)) invalidateSessionTitleGeneration(this);
+			if (this.#byId.has(entry.id)) {
+				invalidateSessionTitleGeneration(this);
+				this.releaseCompactionRetainedCaches();
+			}
 		}
 		return entry.id;
+	}
+
+	/**
+	 * Drop post-compaction materialized views and in-memory blob buffer caches so
+	 * steady-state heap drops immediately after compaction while on-disk blobs
+	 * remain intact for fail-closed on-demand rehydration.
+	 */
+	releaseCompactionRetainedCaches(): void {
+		this.#resetMaterializedCaches();
+		if (this.#residentTextBlobStore instanceof EphemeralBlobStore) {
+			this.#residentTextBlobStore.evictBufferCache();
+		}
+		if (this.#blobStore instanceof EphemeralBlobStore) {
+			this.#blobStore.evictBufferCache();
+		}
+		if (
+			this.#residentImageBlobStore instanceof EphemeralBlobStore &&
+			this.#residentImageBlobStore !== this.#blobStore
+		) {
+			this.#residentImageBlobStore.evictBufferCache();
+		}
+		if (this.#managedSidecarCacheStore instanceof EphemeralBlobStore) {
+			this.#managedSidecarCacheStore.evictBufferCache();
+		}
 	}
 
 	/** Append a custom entry (for extensions) as child of current leaf, then advance leaf. Returns entry id. */
@@ -25800,9 +25858,7 @@ export class SessionManager {
 				this.#bumpEntryRevision();
 				this.#replayMetadataRevision++;
 				if (titleInputChanged) invalidateSessionTitleGeneration(this);
-				this.#materializedEntriesCache = undefined;
-				this.#materializedEntriesRevision = -1;
-				this.#sessionContextCache = undefined;
+				this.releaseCompactionRetainedCaches();
 			}
 		}
 		return {
@@ -25891,6 +25947,10 @@ export class SessionManager {
 			materializedCacheDemotedCount: this.#materializedCacheDemotedCount,
 			pathOnlyContextBuildCount: this.#pathOnlyContextBuildCount,
 			modelProfileHistoryScanCount: this.#modelProfileHistoryScanCount,
+			residentTextBufferCacheBytes:
+				this.#residentTextBlobStore instanceof EphemeralBlobStore
+					? this.#residentTextBlobStore.bufferCacheBytes
+					: 0,
 		};
 	}
 
@@ -28929,25 +28989,45 @@ export class SessionManager {
 			try {
 				const descriptor = fs.fstatSync(fd);
 				if (!descriptor.isFile()) throw new Error("Could not open session: read-failed");
-				const bytes = Buffer.alloc(Math.min(descriptor.size, BOUNDED_FIRST_OPEN_MAX_LINE_BYTES + 1));
+				const maxBytes = Math.min(descriptor.size, BOUNDED_FIRST_OPEN_MAX_LINE_BYTES + 1);
+				let windowBytes = Math.min(maxBytes, HEADER_INSPECT_INITIAL_BYTES);
+				let bytes = Buffer.allocUnsafe(windowBytes);
 				let count = 0;
-				while (count < bytes.length) {
-					const read = fs.readSync(fd, bytes, count, bytes.length - count, count);
-					if (read === 0) break;
-					count += read;
-				}
 				let start = 0;
 				let record: string | undefined;
-				while (start < count) {
-					const newline = bytes.subarray(0, count).indexOf(0x0a, start);
-					const end = newline < 0 ? count : newline;
-					if (newline < 0 && count < descriptor.size) break;
-					const line = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(start, end));
-					if (line.trim().length > 0) {
-						record = line;
-						break;
+				while (count < maxBytes) {
+					let eof = false;
+					while (count < windowBytes) {
+						const read = fs.readSync(fd, bytes, count, windowBytes - count, count);
+						if (read === 0) {
+							eof = true;
+							break;
+						}
+						count += read;
 					}
-					start = end + 1;
+					while (start < count) {
+						const newline = bytes.subarray(0, count).indexOf(0x0a, start);
+						if (newline < 0) {
+							if (eof || count >= descriptor.size) {
+								const line = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(start, count));
+								if (line.trim().length > 0) record = line;
+								start = count;
+							}
+							break;
+						}
+						const line = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(start, newline));
+						start = newline + 1;
+						if (line.trim().length > 0) {
+							record = line;
+							break;
+						}
+					}
+					if (record !== undefined || eof || count >= maxBytes) break;
+					const nextWindow = Math.min(maxBytes, windowBytes * 2);
+					const nextBytes = Buffer.allocUnsafe(nextWindow);
+					bytes.copy(nextBytes, 0, 0, count);
+					bytes = nextBytes;
+					windowBytes = nextWindow;
 				}
 				if (record === undefined) throw new Error("Could not open session: malformed");
 				const header = JSON.parse(record) as Partial<SessionHeader>;
