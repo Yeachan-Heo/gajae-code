@@ -208,27 +208,40 @@ describe.skipIf(process.platform !== "linux")("hosted artifact attempts", () => 
 		expect(() => publishHostedArtifactAttempt(target, slots)).toThrow("already_exists");
 	});
 
-	for (const stage of ["before commit", "after commit"] as const) {
+	for (const stage of ["before commit", "after commit", "after final marker read"] as const) {
 		it.serial(`refuses a host checkpoint replacement ${stage}`, async () => {
 			const fixture = await issuedFixture();
 			const target = attemptTarget(fixture);
 			const checkpoint = path.join(fixture.dirs.host, "artifact-checkpoint");
 			const proto = ManagedSessionDescendantStore.prototype;
-			const publish = proto.publishImmutableArtifact;
 			let swapped = false;
-			vi.spyOn(proto, "publishImmutableArtifact").mockImplementation(function (
-				this: ManagedSessionDescendantStore,
-				...args: Parameters<typeof publish>
-			) {
-				const stat = publish.apply(this, args);
-				if (!swapped && args[0] === (stage === "before commit" ? "0.ref" : "0.commit")) {
-					fs.copyFileSync(checkpoint, `${checkpoint}.next`, fs.constants.COPYFILE_EXCL);
-					fs.chmodSync(`${checkpoint}.next`, 0o600);
-					fs.renameSync(`${checkpoint}.next`, checkpoint);
-					swapped = true;
-				}
-				return stat;
-			});
+			function swap(): void {
+				fs.copyFileSync(checkpoint, `${checkpoint}.next`, fs.constants.COPYFILE_EXCL);
+				fs.chmodSync(`${checkpoint}.next`, 0o600);
+				fs.renameSync(`${checkpoint}.next`, checkpoint);
+				swapped = true;
+			}
+			if (stage === "after final marker read") {
+				const read = proto.readRangeExpectedSync;
+				vi.spyOn(proto, "readRangeExpectedSync").mockImplementation(function (
+					this: ManagedSessionDescendantStore,
+					...args: Parameters<typeof read>
+				) {
+					const result = read.apply(this, args);
+					if (!swapped && args[0] === "0.commit") swap();
+					return result;
+				});
+			} else {
+				const publish = proto.publishImmutableArtifact;
+				vi.spyOn(proto, "publishImmutableArtifact").mockImplementation(function (
+					this: ManagedSessionDescendantStore,
+					...args: Parameters<typeof publish>
+				) {
+					const stat = publish.apply(this, args);
+					if (!swapped && args[0] === (stage === "before commit" ? "0.ref" : "0.commit")) swap();
+					return stat;
+				});
+			}
 			expect(() => publishHostedArtifactAttempt(target, [{ tool: "bash", bytes: Buffer.from("sample") }])).toThrow(
 				stage === "before commit" ? "artifact_group_unpublished" : "artifact_group_unknown",
 			);
