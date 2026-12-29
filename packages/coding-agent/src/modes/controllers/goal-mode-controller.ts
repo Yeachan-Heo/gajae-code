@@ -494,7 +494,12 @@ export class GoalModeController {
 		if (!pendingGoal) return false;
 		const pendingCancelled = await session.isGoalRunCancelled();
 		if (!this.#isSameLogicalSession(session, sessionId, cwd) || pendingCancelled) return false;
-		await this.enter({ objective: pendingGoal.objective, provenance: pendingGoal.provenance, silent: true });
+		const entered = await this.enter({
+			objective: pendingGoal.objective,
+			provenance: pendingGoal.provenance,
+			silent: true,
+		});
+		if (!entered) return false;
 		this.scheduleContinuation();
 		return true;
 	}
@@ -505,6 +510,21 @@ export class GoalModeController {
 			this.ctx.sessionManager.getSessionId() === sessionId &&
 			this.ctx.sessionManager.getCwd() === cwd
 		);
+	}
+
+	async #entryStillOwned(
+		session: AgentSession,
+		sessionId: string,
+		cwd: string,
+		goalId: string,
+		expectedOwner: string | undefined,
+	): Promise<boolean> {
+		if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
+		const current = session.getGoalModeState();
+		if (!current?.goal || current.goal.id !== goalId) return false;
+		if (this.#goalOwnerId(session) !== expectedOwner) return false;
+		if (await session.isGoalRunCancelled({ goal: current.goal })) return false;
+		return this.#isSameLogicalSession(session, sessionId, cwd) && this.#goalOwnerId(session) === expectedOwner;
 	}
 
 	#hasReplacementGoal(session: AgentSession, restorationGoalId: string): boolean {
@@ -601,9 +621,12 @@ export class GoalModeController {
 		provenance?: Goal["provenance"];
 		resume?: boolean;
 		silent?: boolean;
-	}): Promise<void> {
-		if (this.#enabled) return;
-		if (!this.ctx.modeGate.enter("goal")) return this.ctx.showWarning("Exit plan mode first.");
+	}): Promise<boolean> {
+		if (this.#enabled) return true;
+		if (!this.ctx.modeGate.enter("goal")) {
+			this.ctx.showWarning("Exit plan mode first.");
+			return false;
+		}
 		const session = this.ctx.session;
 		const sessionId = this.ctx.sessionManager.getSessionId();
 		const cwd = this.ctx.sessionManager.getCwd();
@@ -612,6 +635,7 @@ export class GoalModeController {
 		this.#previousMCPToolNames = this.ctx.session.getActiveMCPToolNames();
 		this.#paused = false;
 		let state: GoalModeState;
+		let entryOwner: string | undefined;
 		try {
 			state = options.resume
 				? await this.ctx.session.goalRuntime.resumeGoal()
@@ -619,6 +643,8 @@ export class GoalModeController {
 						objective: options.objective ?? "",
 						provenance: options.provenance,
 					});
+			entryOwner = this.#goalOwnerId(session);
+			if (!(await this.#entryStillOwned(session, sessionId, cwd, state.goal.id, entryOwner))) return false;
 			if (!this.ctx.session.isExplicitEmptyToolSelection()) {
 				await this.ctx.session.setActiveToolsByName(
 					[...new Set([...this.#restoreToolsWithCurrentMCPSelection(this.#previousTools), "goal"])],
@@ -629,6 +655,7 @@ export class GoalModeController {
 					},
 				);
 			}
+			if (!(await this.#entryStillOwned(session, sessionId, cwd, state.goal.id, entryOwner))) return false;
 		} catch (error) {
 			if (!this.#isSameLogicalSession(session, sessionId, cwd)) throw error;
 			const currentGoalState = this.ctx.session.getGoalModeState();
@@ -667,11 +694,16 @@ export class GoalModeController {
 			throw error;
 		}
 		await this.ctx.session.setGoalModeState(state);
+		if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
+		const currentState = session.getGoalModeState();
+		if (!currentState?.enabled || currentState.goal.id !== state.goal.id) return false;
+		if (!(await this.#entryStillOwned(session, sessionId, cwd, state.goal.id, entryOwner))) return false;
 		this.#enabled = true;
 		this.#resetContinuationSuppression();
 		this.#updateStatus();
 		if (this.ctx.session.isStreaming) await this.ctx.session.sendGoalModeContext({ deliverAs: "steer" });
 		if (!options.silent) this.ctx.showStatus(options.resume ? "Goal mode resumed." : "Goal mode enabled.");
+		return true;
 	}
 
 	async exit(options?: {
@@ -817,7 +849,8 @@ export class GoalModeController {
 			return this.ctx.showWarning(
 				"This goal was inherited from the Ultragoal run that created this session; a fork cannot resume it. Resume the run from the original session, or drop this goal here and create a new one.",
 			);
-		await this.enter({ resume: true, silent: true });
+		const resumed = await this.enter({ resume: true, silent: true });
+		if (!resumed) return;
 		this.ctx.showStatus("Goal mode resumed.");
 		this.scheduleContinuation();
 	}
@@ -892,7 +925,16 @@ export class GoalModeController {
 	}
 
 	async #startFromObjective(objective: string, inputRewritten?: true): Promise<void> {
-		await this.enter({ objective, silent: true });
+		const session = this.ctx.session;
+		const sessionId = this.ctx.sessionManager.getSessionId();
+		const cwd = this.ctx.sessionManager.getCwd();
+		if (!(await this.enter({ objective, silent: true }))) return;
+		const state = session.getGoalModeState();
+		if (!this.#enabled || !state?.enabled || state.goal.status !== "active") return;
+		if (!(await this.#entryStillOwned(session, sessionId, cwd, state.goal.id, this.#goalOwnerId(session)))) return;
+		const latest = session.getGoalModeState();
+		if (!this.#enabled || !latest?.enabled || latest.goal.id !== state.goal.id || latest.goal.status !== "active")
+			return;
 		this.#resetContinuationSuppression();
 		this.ctx.inputCallback?.(
 			this.ctx.startPendingSubmission({ text: objective, ...(inputRewritten ? { inputRewritten: true } : {}) }),
