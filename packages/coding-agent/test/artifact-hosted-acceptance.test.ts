@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { CURRENT_SESSION_VERSION } from "../src/sdk/session-readonly/format";
 import {
 	type HostedArtifactAcceptanceTarget,
+	inspectAcceptedArtifactGroup,
 	inspectHostedArtifactAcceptance,
 	recordHostedArtifactAcceptance as record,
 } from "../src/session/internal/artifact-acceptance";
@@ -168,6 +169,9 @@ describe.skipIf(process.platform !== "linux")("hosted artifact acceptance", () =
 		expect(fs.lstatSync(f.decision).ino).toBe(stat.ino);
 		const accepted = { status: "accepted", transaction: f.transaction };
 		expect(await inspect(f, signal)).toEqual(accepted);
+		// A hosted decision does not grant the older witness-only reader access.
+		const { owner, transcripts, name, transcriptId } = openHosted(f, "read-only").input;
+		expect(await inspectAcceptedArtifactGroup({ ...owner, transcripts, name, transcriptId })).toBeNull();
 		expect(await reserveHostedArtifactIds(openHosted(f, "read-write").target, 2)).toBe(2);
 		expect(await inspect(f, signal)).toEqual(accepted);
 		const revoked = new AbortController();

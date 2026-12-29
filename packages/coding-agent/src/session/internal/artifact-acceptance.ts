@@ -1,12 +1,17 @@
 import * as crypto from "node:crypto";
 import { type ManagedFileSnapshot, sameIdentity } from "../../sdk/session-readonly/inspection";
-import { type ArtifactGroupIdentity, validateArtifactGroupIdentity } from "./artifact-group-record";
+import {
+	type ArtifactGroupIdentity,
+	type ArtifactGroupItem,
+	validateArtifactGroupIdentity,
+} from "./artifact-group-record";
 import {
 	type HostedArtifactAttemptTarget,
 	inspectHostedArtifactEvidence,
 	inspectPrivateArtifactEvidence,
 } from "./artifact-group-store";
 import { captureHostedArtifactState } from "./artifact-host-checkpoint";
+
 import { assertDisjointArtifactRoots } from "./artifact-id-control";
 import { captureInventoryTranscript, fingerprintArtifactTranscript } from "./artifact-transcript-inventory";
 import { ManagedSessionDescendantStore } from "./managed-session-storage";
@@ -115,7 +120,7 @@ function decision(target: DecisionTarget, identity: Identity) {
 		if (target.kind === "hosted") target.check();
 	};
 	check();
-	return { key, root, decisionName, bytes, transaction, check };
+	return { key, root, decisionName, bytes, transaction, items: evidence.result.items, check };
 }
 
 /**
@@ -187,12 +192,23 @@ function recordDecision(target: DecisionTarget, group: ArtifactGroupIdentity, fi
 /** Only a matching private decision, committed group and unchanged final file
  * count. Unknown never grants permission to retry, withdraw, publish or clean up. */
 export async function inspectPrivateArtifactAcceptance(input: ArtifactAcceptanceTarget): Promise<Acceptance> {
+	const group = await inspectAcceptedArtifactGroup(input);
+	return group ? { status: "accepted", transaction: group.transaction } : { status: "unknown" };
+}
+
+interface AcceptedGroup {
+	readonly transaction: ArtifactGroupIdentity;
+	readonly items: readonly ArtifactGroupItem[];
+}
+
+/** Verified members for a separately approved offline reader. Not permission to search. */
+export async function inspectAcceptedArtifactGroup(input: ArtifactAcceptanceTarget): Promise<AcceptedGroup | null> {
 	try {
 		const target = privateTarget(input);
 		const identity = await fingerprintArtifactTranscript(target.transcripts, target.name, target.transcriptId);
 		return inspectDecision(target, identity);
 	} catch {
-		return { status: "unknown" };
+		return null;
 	}
 }
 
@@ -209,15 +225,15 @@ export async function inspectHostedArtifactAcceptance(
 			target.transcriptId,
 			signal,
 		);
-		const result = inspectDecision(target, identity);
+		const group = inspectDecision(target, identity);
 		signal.throwIfAborted();
-		return result;
+		return group ? { status: "accepted", transaction: group.transaction } : { status: "unknown" };
 	} catch {
 		return { status: "unknown" };
 	}
 }
 
-function inspectDecision(target: DecisionTarget, identity: Identity): Acceptance {
+function inspectDecision(target: DecisionTarget, identity: Identity): AcceptedGroup | null {
 	const { store } = target;
 	const proof = decision(target, identity);
 	const bucket = new ManagedSessionDescendantStore(
@@ -231,14 +247,14 @@ function inspectDecision(target: DecisionTarget, identity: Identity): Acceptance
 	);
 	try {
 		const file = bucket.captureArtifactDescriptor(proof.decisionName);
-		if (file?.nlink !== 1n || file.size !== proof.bytes.length) return { status: "unknown" };
+		if (file?.nlink !== 1n || file.size !== proof.bytes.length) return null;
 		const { bytes } = bucket.readRangeExpectedSync(proof.decisionName, 0, file.size, file);
-		if (!proof.bytes.equals(bytes)) return { status: "unknown" };
+		if (!proof.bytes.equals(bytes)) return null;
 		const after = decision(target, identity);
-		if (!after.bytes.equals(proof.bytes)) return { status: "unknown" };
+		if (!after.bytes.equals(proof.bytes)) return null;
 		bucket.readRangeExpectedSync(proof.decisionName, 0, 0, file);
 		proof.check();
-		return { status: "accepted", transaction: proof.transaction };
+		return { transaction: proof.transaction, items: after.items };
 	} finally {
 		bucket.close();
 	}
