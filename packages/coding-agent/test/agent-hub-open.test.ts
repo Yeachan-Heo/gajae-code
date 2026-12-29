@@ -3,10 +3,12 @@ import * as fs from "node:fs";
 import * as fsAsync from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { MouseEvent } from "@gajae-code/tui";
 import { Settings } from "../src/config/settings";
-import type { SessionHub } from "../src/modes/components/session-hub";
+import { SessionHub } from "../src/modes/components/session-hub";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
 import { SelectorController } from "../src/modes/controllers/selector-controller";
+import type { IrcObservationLedger } from "../src/modes/irc-observation-ledger";
 import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
 import { initTheme } from "../src/modes/theme/theme";
 import type { InteractiveModeContext } from "../src/modes/types";
@@ -98,6 +100,17 @@ function messageLine(id: string, text: string, parentId: string | null = null): 
 
 function transcript(records: readonly string[]): string {
 	return `${[sessionHeader("test-session"), ...records].join("\n")}\n`;
+}
+
+function customPadLine(id: string, parentId: string, text: string): string {
+	return JSON.stringify({
+		type: "custom",
+		id,
+		parentId,
+		timestamp: "2025-01-01T00:00:01.000Z",
+		customType: "pad",
+		data: { text },
+	});
 }
 
 function mainRegistry(): SessionObserverRegistry {
@@ -562,6 +575,284 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 			}
 			expect(sawHead).toBe(true);
 		} finally {
+			overlay.dispose();
+		}
+	});
+
+	test("tail preview grows the window when the final entry exceeds the preview window", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "large-entry.jsonl");
+		const content = `${"L".repeat(300 * 1024)}LARGE-ENTRY-MARKER`;
+		await Bun.write(file, transcript([messageLine("m1", content)]));
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		try {
+			const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "GJC:child" }).join("\n");
+			await waitFor(() => preview().includes("LARGE-ENTRY-MARKER"));
+			const text = preview();
+			expect(text).not.toContain("No transcript entries yet.");
+			expect(text).not.toContain("Transcript unavailable");
+		} finally {
+			overlay.dispose();
+		}
+	});
+
+	test("tail preview grows past a mid-character window start on an unterminated final line", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "large-partial.jsonl");
+		const prefix = transcript([messageLine("before", "STABLE-BEFORE-BIG")]);
+		let payload = "";
+		let tuned = false;
+		for (let extra = 0; extra < 8; extra++) {
+			payload = `{"type":"message","id":"huge","parentId":"before","timestamp":"2025-01-01T00:00:01.000Z","message":{"role":"user","content":"${"가".repeat(100_000)}${new Array(extra + 1).join("X")}","timestamp":1}}`;
+			const candidate = Buffer.from(`${prefix}${payload}`);
+			const start = candidate.length - 256 * 1024;
+			if (start > 0 && (candidate[start]! & 0xc0) === 0x80) {
+				tuned = true;
+				break;
+			}
+		}
+		expect(tuned).toBe(true);
+		await Bun.write(file, `${prefix}${payload}`);
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		try {
+			const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "GJC:child" }).join("\n");
+			await waitFor(() => preview().includes("STABLE-BEFORE-BIG"));
+			const text = preview();
+			expect(text).not.toContain("Transcript unavailable");
+			expect(text).not.toContain("invalid or incomplete");
+		} finally {
+			overlay.dispose();
+		}
+	});
+
+	test("main preview grows past a tail window to show the requested older leaf branch", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "main.jsonl");
+		const oldBranch = messageLine("old-leaf", "OLD-BRANCH-MARKER");
+		const newBranch = messageLine("new-big", `${"N".repeat(300 * 1024)}NEW-BRANCH-MARKER`);
+		const newTail = messageLine("new-tail", "NEW-TAIL-MARKER", "new-big");
+		await Bun.write(file, transcript([oldBranch, newBranch, newTail]));
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession(file);
+		const create = (deferTranscriptLoad: boolean) =>
+			new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
+				startOnRoster: true,
+				deferTranscriptLoad,
+				render: { getLeafId: () => "old-leaf" },
+			});
+		const syncOverlay = create(false);
+		const overlay = create(true);
+		try {
+			const syncText = syncOverlay.renderHubDetail(120, 30, { previewKey: "main" }).join("\n");
+			expect(syncText).toContain("OLD-BRANCH-MARKER");
+			expect(syncText).not.toContain("NEW-TAIL-MARKER");
+			const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "main" }).join("\n");
+			await waitFor(() => !preview().includes("Loading transcript…"));
+			const text = preview();
+			expect(text).toContain("OLD-BRANCH-MARKER");
+			expect(text).not.toContain("NEW-TAIL-MARKER");
+		} finally {
+			overlay.dispose();
+			syncOverlay.dispose();
+		}
+	});
+
+	test("roster preview wheel and scroll keys load older history back to the first entry without jumping", async () => {
+		const previousRows = process.stdout.rows;
+		Object.defineProperty(process.stdout, "rows", { value: 34, configurable: true });
+		const directory = await tempDir();
+		const file = path.join(directory, "long-history.jsonl");
+		const records = [
+			messageLine("m1", "HEAD-MARKER"),
+			customPadLine("c1", "m1", "P".repeat(300 * 1024)),
+			messageLine("m2", "MIDDLE-MARKER", "c1"),
+			customPadLine("c2", "m2", "Q".repeat(300 * 1024)),
+		];
+		let parentId = "c2";
+		for (let index = 0; index < 80; index++) {
+			const id = `t${index}`;
+			records.push(
+				messageLine(id, `TAIL-${index === 0 ? "FIRST" : "ROW"}-${String(index).padStart(3, "0")}`, parentId),
+			);
+			parentId = id;
+		}
+		await Bun.write(file, transcript(records));
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		const hub = new SessionHub(
+			overlay,
+			{ unreadCount: 0, getHistoryRecords: () => [], markPresented: () => {} } as unknown as IrcObservationLedger,
+			undefined,
+			["ctrl+s"],
+			{ close: () => {}, requestRender: () => {} },
+		);
+		const render = () => Bun.stripANSI(hub.render(120).join("\n"));
+		const firstTailRow = (text: string) => text.split("\n").find(line => /TAIL-[A-Z]+-\d+/.test(line));
+		try {
+			overlay.handleInput("j");
+			await waitFor(() => render().includes("TAIL-ROW-079"));
+			overlay.scrollByLines(-1_000_000);
+			const topView = render();
+			expect(topView).toContain("TAIL-FIRST-000");
+			const anchored = firstTailRow(topView);
+			expect(anchored).toBeDefined();
+
+			const realOpen = fs.promises.open.bind(fs.promises);
+			let opens = 0;
+			const openSpy = spyOn(fs.promises, "open").mockImplementation((...args) => {
+				opens++;
+				return realOpen(...args);
+			});
+			try {
+				hub.handleMouse({ kind: "wheel", direction: -1, x: 110, y: 10, localX: 110, localY: 10 } as MouseEvent);
+				await waitFor(() => opens > 0);
+				await Bun.sleep(10);
+				const afterOlder = render();
+				expect(firstTailRow(afterOlder)).toBe(anchored);
+				expect(overlay.followingTail).toBe(false);
+
+				let sawHead = false;
+				for (let attempt = 0; attempt < 200; attempt++) {
+					overlay.handleInput("g");
+					await Bun.sleep(2);
+					if (render().includes("HEAD-MARKER")) {
+						sawHead = true;
+						break;
+					}
+				}
+				expect(sawHead).toBe(true);
+			} finally {
+				openSpy.mockRestore();
+			}
+		} finally {
+			hub.dispose();
+			Object.defineProperty(process.stdout, "rows", { value: previousRows, configurable: true });
+		}
+	});
+
+	test("busy transcript keeps the last good preview through repeated unstable reads and recovers", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "busy.jsonl");
+		const initial = transcript([messageLine("m1", "GOOD-MARKER")]);
+		await Bun.write(file, initial);
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		const realOpen = fs.promises.open.bind(fs.promises);
+		let unstableRemaining = 4;
+		let openSpy: { mockRestore(): void } | undefined;
+		try {
+			const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "GJC:child" }).join("\n");
+			await waitFor(() => preview().includes("GOOD-MARKER"));
+			openSpy = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+				const handle = await realOpen(...args);
+				const originalStat = handle.stat.bind(handle);
+				let statCalls = 0;
+				Object.defineProperty(handle, "stat", {
+					configurable: true,
+					value: async (options: unknown) => {
+						const result = await originalStat(options as never);
+						statCalls++;
+						if (statCalls === 2 && unstableRemaining > 0) {
+							unstableRemaining--;
+							const big = result as unknown as { size: bigint; mtimeNs: bigint };
+							return { ...result, size: big.size + 1n, mtimeNs: big.mtimeNs + 1n };
+						}
+						return result;
+					},
+				});
+				return handle;
+			});
+			await Bun.write(file, `${initial}${messageLine("m2", "RECOVERED-MARKER")}\n`);
+			overlay.refreshFromRegistry();
+			await waitFor(() => unstableRemaining === 0);
+			await Bun.sleep(10);
+			expect(preview()).toContain("GOOD-MARKER");
+			expect(preview()).not.toContain("Transcript unavailable");
+			await waitFor(() => preview().includes("RECOVERED-MARKER"), 1000);
+			expect(preview()).not.toContain("Transcript unavailable");
+		} finally {
+			openSpy?.mockRestore();
+			overlay.dispose();
+		}
+	});
+
+	test("transient unavailable reads keep the same file preview and retry", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "transient.jsonl");
+		const initial = transcript([messageLine("m1", "GOOD-MARKER")]);
+		await Bun.write(file, initial);
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		const realOpen = fs.promises.open.bind(fs.promises);
+		let failuresRemaining = 1;
+		let openSpy: { mockRestore(): void } | undefined;
+		try {
+			const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "GJC:child" }).join("\n");
+			await waitFor(() => preview().includes("GOOD-MARKER"));
+			openSpy = spyOn(fs.promises, "open").mockImplementation((...args) => {
+				if (failuresRemaining > 0) {
+					failuresRemaining--;
+					return Promise.reject(new Error("transient read failure"));
+				}
+				return realOpen(...args);
+			});
+			await Bun.write(file, `${initial}${messageLine("m2", "RECOVERED-MARKER")}\n`);
+			overlay.refreshFromRegistry();
+			await waitFor(() => failuresRemaining === 0);
+			await Bun.sleep(10);
+			expect(preview()).toContain("GOOD-MARKER");
+			expect(preview()).not.toContain("Transcript unavailable");
+			await waitFor(() => preview().includes("RECOVERED-MARKER"), 1000);
+		} finally {
+			openSpy?.mockRestore();
+			overlay.dispose();
+		}
+	});
+
+	test("upgrading preview to detail keeps tail content visible until full history is ready", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "upgrade.jsonl");
+		const records = [
+			messageLine("m1", "HEAD-MARKER"),
+			customPadLine("c1", "m1", "P".repeat(300 * 1024)),
+			messageLine("m2", "TAIL-MARKER", "c1"),
+		];
+		await Bun.write(file, transcript(records));
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		const realOpen = fs.promises.open.bind(fs.promises);
+		const gate = Promise.withResolvers<fsAsync.FileHandle>();
+		let gated = false;
+		let openSpy: { mockRestore(): void } | undefined;
+		try {
+			const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "GJC:child" }).join("\n");
+			await waitFor(() => preview().includes("TAIL-MARKER"));
+			expect(preview()).not.toContain("HEAD-MARKER");
+			openSpy = spyOn(fs.promises, "open").mockImplementationOnce(() => {
+				gated = true;
+				return gate.promise;
+			});
+			expect(overlay.focusChild("child")).toBe(true);
+			await waitFor(() => gated);
+			const detail = () => overlay.renderHubDetail(120, 30).join("\n");
+			expect(detail()).toContain("TAIL-MARKER");
+			expect(detail()).not.toContain("HEAD-MARKER");
+			gate.resolve(await realOpen(file, "r"));
+			await waitFor(() => {
+				overlay.handleInput("g");
+				return detail().includes("HEAD-MARKER");
+			});
+			expect(detail()).toContain("HEAD-MARKER");
+		} finally {
+			openSpy?.mockRestore();
 			overlay.dispose();
 		}
 	});

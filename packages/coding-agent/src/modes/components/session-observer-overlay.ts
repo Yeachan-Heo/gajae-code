@@ -163,6 +163,7 @@ type DeferredLoadResult =
 const DEFERRED_PREVIEW_WINDOW_BYTES = 256 * 1024;
 const DEFERRED_APPEND_MAX_BYTES = 2 * 1024 * 1024;
 const DEFERRED_READ_RETRIES = 3;
+const DEFERRED_RETRY_STEADY_MS = 250;
 
 type ProjectionState = Pick<
 	ObserverCache,
@@ -364,6 +365,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#deferredLoadInFlight = false;
 	#revalidateAfterDeferredLoad = false;
 	#loadGeneration = 0;
+	#olderLoadInFlight = false;
+	#olderRetryTimer?: NodeJS.Timeout;
 	#previewLoading = false;
 	#previewError?: string;
 	readonly #startOnRoster: boolean;
@@ -660,6 +663,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	}
 	get onRoster(): boolean {
 		return this.#rosterKey !== undefined;
+	}
+	override scrollByLines(delta: number): void {
+		super.scrollByLines(delta);
+		if (delta < 0) this.#maybeLoadOlderHistory();
 	}
 	#sessionForSource(): ObservableSession | undefined {
 		if (this.#selectedKey === "main") return this.#registry.getSessions().find(session => session.kind === "main");
@@ -1236,7 +1243,15 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			const index = sessions.findIndex(row => row.key === this.#rosterKey);
 			if (matchesKey(keyData, "escape")) this.#onDone();
 			else if (matchesKey(keyData, "enter")) this.#focus(this.#rosterKey);
-			else if (sessions.length) {
+			else if (
+				keyData === "g" ||
+				keyData === "G" ||
+				matchesKey(keyData, "pageUp") ||
+				matchesKey(keyData, "pageDown")
+			) {
+				super.handleInput(keyData);
+				if (keyData === "g" || matchesKey(keyData, "pageUp")) this.#maybeLoadOlderHistory();
+			} else if (sessions.length) {
 				const previous = this.#rosterKey;
 				if (keyData === "j" || matchesKey(keyData, "down"))
 					this.#rosterKey = sessions[(index + 1) % sessions.length].key;
@@ -1292,6 +1307,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return;
 		}
 		super.handleInput(keyData);
+		if (keyData === "g" || matchesKey(keyData, "pageUp") || keyData === "k" || matchesKey(keyData, "up"))
+			this.#maybeLoadOlderHistory();
 	}
 	#defaultChildKey(): string | undefined {
 		const task = this.#registry.getSessions().find(session => session.kind === "subagent");
@@ -2040,6 +2057,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			clearTimeout(this.#deferredLoadTimer);
 			this.#deferredLoadTimer = undefined;
 		}
+		if (this.#olderRetryTimer !== undefined) {
+			clearTimeout(this.#olderRetryTimer);
+			this.#olderRetryTimer = undefined;
+		}
 		this.#previewLoading = false;
 		this.#previewError = undefined;
 	}
@@ -2082,6 +2103,19 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#deferredLoadTimer = timer;
 	}
 
+	#scheduleRetainedPreviewRetry(target: DeferredLoadTarget, steady: boolean): void {
+		if (this.#disposed) return;
+		const retries = target.retries + 1;
+		const delay = !steady && target.retries < DEFERRED_READ_RETRIES ? 25 : DEFERRED_RETRY_STEADY_MS;
+		this.#previewLoading = false;
+		this.#desiredDeferredLoad = {
+			...target,
+			retries,
+			generation: this.#loadGeneration,
+		};
+		this.#scheduleDeferredPump(delay);
+	}
+
 	async #pumpDeferredLoad(): Promise<void> {
 		const target = this.#desiredDeferredLoad;
 		if (this.#disposed || this.#deferredLoadInFlight || !target) return;
@@ -2093,8 +2127,11 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			const current =
 				!this.#disposed && target.generation === this.#loadGeneration && this.#selectedKey === target.sourceKey;
 			if (current) {
+				const retainedPreview = this.#cache?.path === target.filePath ? this.#cache : undefined;
 				if (result.status === "unstable") {
-					if (target.retries < DEFERRED_READ_RETRIES) {
+					if (retainedPreview) {
+						this.#scheduleRetainedPreviewRetry(target, false);
+					} else if (target.retries < DEFERRED_READ_RETRIES) {
 						this.#desiredDeferredLoad = {
 							...target,
 							retries: target.retries + 1,
@@ -2105,9 +2142,18 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 						this.#applyDeferredLoadError("Transcript is changing too quickly.");
 					}
 				} else if (result.status === "unavailable") {
-					this.#applyDeferredLoadError(result.reason);
+					if (retainedPreview) this.#scheduleRetainedPreviewRetry(target, true);
+					else this.#applyDeferredLoadError(result.reason);
 				} else {
 					const previous = this.#cache;
+					const keepView =
+						previous &&
+						previous.path === result.cache.path &&
+						(previous.windowStartOffset ?? 0) > 0 &&
+						(result.cache.windowStartOffset ?? 0) === 0 &&
+						!this.followingTail
+							? this.captureView()
+							: undefined;
 					this.#previewLoading = false;
 					this.#previewError = undefined;
 					if (result.changed || previous !== result.cache) {
@@ -2115,6 +2161,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 						if (!preserve) this.resetSourceState();
 						this.#cache = result.cache;
 						this.refresh(undefined, preserve);
+						if (keepView && this.canRestoreView(keepView)) this.restoreView(keepView);
 						this.#trackOutput();
 					}
 					this.#requestRender();
@@ -2122,9 +2169,13 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			}
 		} catch (error) {
 			if (!this.#disposed && target.generation === this.#loadGeneration && this.#selectedKey === target.sourceKey) {
-				this.#applyDeferredLoadError(
-					error instanceof Error && error.message ? error.message : "Transcript could not be loaded.",
-				);
+				if (this.#cache?.path === target.filePath) {
+					this.#scheduleRetainedPreviewRetry(target, true);
+				} else {
+					this.#applyDeferredLoadError(
+						error instanceof Error && error.message ? error.message : "Transcript could not be loaded.",
+					);
+				}
 			}
 		} finally {
 			const finished = this.#inFlightDeferredLoad;
@@ -2181,13 +2232,27 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}
 
 		if (target.preview) {
-			const slice = await readTranscriptSlice(target.filePath, "tail", DEFERRED_PREVIEW_WINDOW_BYTES);
-			if (slice.status === "unavailable")
-				return { status: "unavailable", reason: "Transcript file is unavailable." };
-			if (slice.status === "unstable") return { status: "unstable" };
-			const candidate = cacheWindowedEntries(target.filePath, slice, target.leafId);
-			if (!candidate) return { status: "unavailable", reason: "Transcript contains invalid or incomplete data." };
-			return { status: "stable", cache: candidate, preserveLayoutCache: false, changed: true };
+			let windowBytes = DEFERRED_PREVIEW_WINDOW_BYTES;
+			for (;;) {
+				const slice = await readTranscriptSlice(target.filePath, "tail", windowBytes);
+				if (slice.status === "unavailable")
+					return { status: "unavailable", reason: "Transcript file is unavailable." };
+				if (slice.status === "unstable") return { status: "unstable" };
+				const candidate = cacheWindowedEntries(target.filePath, slice, target.leafId);
+				if (slice.startOffset === 0) {
+					if (!candidate)
+						return { status: "unavailable", reason: "Transcript contains invalid or incomplete data." };
+					return { status: "stable", cache: candidate, preserveLayoutCache: false, changed: true };
+				}
+				if (candidate && previewHasUsableEntries(candidate, target.leafId, slice.startOffset > 0))
+					return { status: "stable", cache: candidate, preserveLayoutCache: false, changed: true };
+				const next = Math.min(slice.size, Math.max(windowBytes * 2, windowBytes + 1));
+				if (next <= windowBytes) {
+					windowBytes = slice.size;
+					continue;
+				}
+				windowBytes = next;
+			}
 		}
 
 		if (
@@ -2279,6 +2344,114 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#clearSource(): void {
 		if (this.#cache) this.resetSourceState();
 		this.#cache = undefined;
+	}
+
+	#maybeLoadOlderHistory(): void {
+		if (this.#disposed || this.#detail || this.#olderLoadInFlight) return;
+		const cache = this.#cache;
+		if (!cache || (cache.windowStartOffset ?? 0) <= 0) return;
+		if (this.captureView().scrollOffset > 0) return;
+		this.#olderLoadInFlight = true;
+		const generation = this.#loadGeneration;
+		const endBoundary = cache.windowStartOffset!;
+		void this.#loadOlderHistory(cache.path, endBoundary, generation).finally(() => {
+			this.#olderLoadInFlight = false;
+		});
+	}
+
+	#scheduleOlderRetry(): void {
+		if (this.#disposed || this.#olderRetryTimer !== undefined) return;
+		const timer = setTimeout(() => {
+			this.#olderRetryTimer = undefined;
+			this.#maybeLoadOlderHistory();
+		}, DEFERRED_RETRY_STEADY_MS);
+		timer.unref?.();
+		this.#olderRetryTimer = timer;
+	}
+
+	async #loadOlderHistory(filePath: string, endBoundary: number, generation: number): Promise<void> {
+		let chunk = DEFERRED_PREVIEW_WINDOW_BYTES;
+		for (;;) {
+			if (this.#disposed || generation !== this.#loadGeneration) return;
+			const cache = this.#cache;
+			if (!cache || cache.path !== filePath || (cache.windowStartOffset ?? 0) !== endBoundary) return;
+			const desiredStart = Math.max(0, endBoundary - chunk);
+			const readStart = desiredStart > 0 ? desiredStart - 1 : 0;
+			const slice = await readTranscriptSlice(filePath, "span", readStart, endBoundary);
+			if (slice.status === "unstable" || slice.status === "unavailable") {
+				this.#scheduleOlderRetry();
+				return;
+			}
+			if (this.#disposed || generation !== this.#loadGeneration) return;
+			const current = this.#cache;
+			if (
+				!current ||
+				current.path !== filePath ||
+				(current.windowStartOffset ?? 0) !== endBoundary ||
+				!sameIdentity(current.identity, slice.identity) ||
+				current.fileSize !== slice.size
+			)
+				return;
+			let bytes = slice.bytes;
+			let boundary = 0;
+			if (readStart > 0) {
+				if (bytes.length === 0) {
+					if (desiredStart === 0) return;
+					chunk = Math.max(chunk * 2, chunk + 1);
+					continue;
+				}
+				if (bytes[0] === 0x0a) {
+					bytes = bytes.subarray(1);
+					boundary = desiredStart;
+				} else {
+					const newline = bytes.indexOf(0x0a, 1);
+					if (newline < 0) {
+						if (desiredStart === 0) return;
+						chunk = Math.max(chunk * 2, chunk + 1);
+						continue;
+					}
+					bytes = bytes.subarray(newline + 1);
+					boundary = readStart + newline + 1;
+				}
+			}
+			const complete = completePrefix(bytes);
+			if (!complete) {
+				if (slice.startOffset === 0) return;
+				chunk = Math.max(chunk * 2, chunk + 1);
+				continue;
+			}
+			const remainder = bytes.subarray(complete.bytes.length);
+			if (!isValidUtf8Prefix(remainder)) return;
+			const parsed = parseCompleteEntries(complete.bytes, { migrate: true });
+			if (!parsed || boundary >= endBoundary) {
+				if (slice.startOffset === 0) return;
+				chunk = Math.max(chunk * 2, chunk + 1);
+				continue;
+			}
+			const rawEntries = [...parsed.sessionEntries, ...current.rawEntries];
+			const entries = contextMessageEntries(rawEntries, current.leafId);
+			const view = this.captureView();
+			if (this.#olderRetryTimer !== undefined) {
+				clearTimeout(this.#olderRetryTimer);
+				this.#olderRetryTimer = undefined;
+			}
+			this.#cache = {
+				...current,
+				identity: slice.identity,
+				rawEntries,
+				entries,
+				model: current.model ?? parsed.model,
+				...fullProjection(entries),
+				windowStartOffset: boundary,
+				fileSize: slice.size,
+				mtimeNs: slice.mtimeNs,
+				ctimeNs: slice.ctimeNs,
+			};
+			this.refresh(undefined, true);
+			if (this.canRestoreView(view)) this.restoreView(view);
+			this.#requestRender();
+			return;
+		}
 	}
 }
 
@@ -2527,8 +2700,9 @@ async function statTranscriptFile(filePath: string): Promise<TranscriptStat> {
 
 async function readTranscriptSlice(
 	filePath: string,
-	mode: "full" | "tail" | "range",
+	mode: "full" | "tail" | "range" | "span",
 	amount = 0,
+	end = 0,
 ): Promise<TranscriptSlice> {
 	try {
 		const handle = await fs.promises.open(filePath, "r");
@@ -2544,6 +2718,10 @@ async function readTranscriptSlice(
 			} else if (mode === "range") {
 				startOffset = Math.min(Math.max(0, amount), size);
 				length = size - startOffset;
+			} else if (mode === "span") {
+				startOffset = Math.min(Math.max(0, amount), size);
+				const endOffset = Math.min(Math.max(startOffset, end), size);
+				length = endOffset - startOffset;
 			}
 			const bytes = Buffer.allocUnsafe(length);
 			let offset = 0;
@@ -2647,6 +2825,31 @@ function cacheWindowedEntries(
 	};
 }
 
+function previewHasUsableEntries(cache: ObserverCache, leafId: string | null | undefined, partial: boolean): boolean {
+	if (leafId === null) return true;
+	if (cache.entries.length === 0) return false;
+	if (leafId !== undefined && !windowCoversLeaf(cache.rawEntries, leafId, partial)) return false;
+	return true;
+}
+
+function windowCoversLeaf(entries: readonly SessionEntry[], leafId: string, partial: boolean): boolean {
+	const byId = new Map<string, SessionEntry>();
+	for (const entry of entries) byId.set(entry.id, entry);
+	if (partial && !entries.some(entry => entry.parentId !== null)) return false;
+	let current = byId.get(leafId);
+	if (!current) return false;
+	const seen = new Set<string>();
+	while (current) {
+		if (seen.has(current.id)) break;
+		seen.add(current.id);
+		if (!current.parentId) return true;
+		const parent = byId.get(current.parentId);
+		if (!parent) return false;
+		current = parent;
+	}
+	return true;
+}
+
 function sameIdentity(left: FileIdentity, right: FileIdentity): boolean {
 	return left.dev === right.dev && left.ino === right.ino;
 }
@@ -2679,7 +2882,7 @@ function parseCompleteEntries(
 				hasPatchRecords = true;
 		}
 		const parsed = parseSessionEntries(text);
-		if (options.migrate) migrateSessionEntries(parsed);
+		if (options.migrate && parsed.some(entry => entry.type === "session")) migrateSessionEntries(parsed);
 		return {
 			sessionEntries: parsed.filter((entry): entry is SessionEntry => entry.type !== "session"),
 			model: modelFromEntries(parsed),
