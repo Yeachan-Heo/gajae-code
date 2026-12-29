@@ -291,6 +291,197 @@ test("small shell Main pane keeps a transcript row above an overflowing pinned s
 	expect(view).toContain("TRANSCRIPT-LATEST-ROW");
 });
 
+interface ResizeHostOptions {
+	reflow: "all" | "clip";
+	anchor?: "bottom";
+}
+
+class ReflowVirtualTerminal extends VirtualTerminal {
+	override readonly resizeReflow: VirtualTerminal["resizeReflow"];
+	readonly resizeAnchor: "bottom" | undefined;
+	constructor(cols: number, rows: number, options: ResizeHostOptions) {
+		super(cols, rows, { isProcessTerminal: true, reflowCursorLine: options.reflow === "all" });
+		this.resizeReflow = options.reflow;
+		this.resizeAnchor = options.anchor;
+	}
+}
+
+function paddedCardLines(id: string, body: string[], width: number): string[] {
+	const blockWidth = Math.max(1, width - 2);
+	const inner = Math.max(1, blockWidth - 3);
+	const left = "┌───";
+	const label = ` ${id} `;
+	const top = `${left}${label}${"─".repeat(Math.max(0, blockWidth - 4 - label.length - 1))}┐`;
+	const rows = [
+		top,
+		...body.map(line => `│ ${line.padEnd(inner).slice(0, inner)}│`),
+		`└${"─".repeat(Math.max(0, blockWidth - 2))}┘`,
+	];
+	return rows.map(row => ` \x1b[48;5;236m${row.padEnd(blockWidth).slice(0, blockWidth)}\x1b[49m `);
+}
+
+test("shell exit retains width-refresh trailing-padding and height-growth fills", async () => {
+	// Width refresh with styled padded cards must not wrap their trailing pad into blank rows.
+	{
+		const term = new ReflowVirtualTerminal(180, 24, { reflow: "all", anchor: "bottom" });
+		const ui = new TUI(term, true, { widthSettleMs: 0 });
+		const chat = new Container();
+		const expected: string[] = [];
+		for (let index = 0; index < 5; index++) {
+			const body = [`[card-${index}-cmd]`, `[card-${index}-a]`, `[card-${index}-b]`, `[card-${index}-more]`];
+			expected.push(`card-${index}`, ...body);
+			chat.addChild({
+				moveToTranscriptTail() {},
+				isTranscriptSettled: () => true,
+				invalidate() {},
+				render: (width: number) => paddedCardLines(`card-${index}`, body, width),
+			});
+		}
+		const footer = { render: () => ["status", "editor"], invalidate() {} };
+		ui.addChild(chat);
+		ui.addChild(footer);
+		ui.setViewportAnchorComponent(chat);
+		ui.setBottomPinnedComponent(footer);
+		ui.setViewportOutputSource({ identity: "chat", revision: 0n });
+		try {
+			ui.start();
+			await term.waitForRender();
+			ui.enterShell(makeShellHost());
+			ui.requestRender();
+			await term.waitForRender();
+			term.resize(179, 24);
+			ui.requestResizeRender();
+			await term.waitForRender();
+			ui.exitShell();
+			await term.waitForRender();
+			const narrowed = combined(term);
+			expect(narrowed.filter(line => line.length === 0)).toEqual([]);
+			const markers = narrowed
+				.map(line => /\[card-\d+-[a-z]+\]|card-\d+/.exec(line)?.[0])
+				.filter((value): value is string => value !== undefined);
+			expect(markers).toEqual(expected);
+		} finally {
+			ui.stop();
+		}
+	}
+	// Height growth while the shell is open must restore a filled viewport on exit.
+	{
+		const term = new ReflowVirtualTerminal(90, 14, { reflow: "all", anchor: "bottom" });
+		const ui = new TUI(term, true, { widthSettleMs: 0 });
+		const chat = new Container();
+		chat.addChild({
+			moveToTranscriptTail() {},
+			isTranscriptSettled: () => true,
+			invalidate() {},
+			render: () => Array.from({ length: 34 }, (_, i) => `ROW-${String(i).padStart(2, "0")}`),
+		});
+		const footer = { render: () => ["status", "editor"], invalidate() {} };
+		ui.addChild(chat);
+		ui.addChild(footer);
+		ui.setViewportAnchorComponent(chat);
+		ui.setBottomPinnedComponent(footer);
+		ui.setViewportOutputSource({ identity: "chat", revision: 0n });
+		try {
+			ui.start();
+			await term.waitForRender();
+			ui.enterShell(makeShellHost());
+			ui.requestRender();
+			await term.waitForRender();
+			term.resize(90, 22);
+			ui.requestResizeRender();
+			await term.waitForRender();
+			ui.exitShell();
+			await term.waitForRender();
+			const lines = combined(term);
+			expect(lines.filter(line => /^ROW-\d/.test(line.trim())).length).toBeGreaterThanOrEqual(20);
+			const first = lines.findIndex(line => /^ROW-/.test(line.trim()));
+			const last = lines.findLastIndex(line => /^ROW-/.test(line.trim()));
+			expect(lines.slice(first, last + 1).filter(line => line.length === 0)).toEqual([]);
+			expect(lines.slice(-term.rows).filter(line => /^ROW-\d/.test(line.trim())).length).toBeGreaterThanOrEqual(18);
+		} finally {
+			ui.stop();
+		}
+	}
+}, 60_000);
+
+test("shell exit keeps temporary selector chrome out of scrollback", async () => {
+	for (const { preOpen, resize } of [
+		{ preOpen: false, resize: null },
+		{ preOpen: false, resize: [112, 26] as [number, number] },
+		{ preOpen: false, resize: [120, 16] as [number, number] },
+		{ preOpen: true, resize: null },
+		{ preOpen: true, resize: [112, 26] as [number, number] },
+	]) {
+		const term = new ReflowVirtualTerminal(120, 24, { reflow: "all", anchor: "bottom" });
+		const ui = new TUI(term, true, { widthSettleMs: 0 });
+		const chat = new Container();
+		const expected: string[] = [];
+		for (let index = 0; index < 14; index++) {
+			const marker = `[b-${index}]`;
+			expected.push(marker);
+			chat.addChild({
+				moveToTranscriptTail() {},
+				isTranscriptSettled: () => true,
+				invalidate() {},
+				render: () => [`b-top-${index}`, marker, `b-bot-${index}`],
+			});
+		}
+		const editor = {
+			height: 2,
+			render: () => Array.from({ length: editor.height }, (_, i) => `[editor-${i}]`),
+			invalidate() {},
+		};
+		const status = { render: () => ["[status]"], invalidate() {} };
+		ui.addChild(chat);
+		ui.addChild(status);
+		ui.addChild(editor);
+		ui.setViewportAnchorComponent(chat);
+		ui.setBottomPinnedComponent(status);
+		ui.setViewportOutputSource({ identity: "chat", revision: 0n });
+		try {
+			ui.start();
+			await term.waitForRender();
+			if (preOpen) {
+				editor.height = 12;
+				ui.setTemporaryBottomChrome(true);
+				ui.requestRender();
+				await term.waitForRender();
+			}
+			ui.enterShell(makeShellHost());
+			ui.requestRender();
+			await term.waitForRender();
+			if (!preOpen) {
+				editor.height = 12;
+				ui.setTemporaryBottomChrome(true);
+				ui.requestRender();
+				await term.waitForRender();
+			}
+			if (resize) {
+				term.resize(resize[0], resize[1]);
+				ui.requestResizeRender();
+				await term.waitForRender();
+			}
+			ui.exitShell();
+			await term.waitForRender();
+			const during = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
+			const scrollback = during.slice(0, -term.rows);
+			expect(scrollback.some(line => /\[editor-(?:[2-9]|1[01])\]/.test(line))).toBe(false);
+			ui.setTemporaryBottomChrome(false);
+			editor.height = 2;
+			ui.requestRender();
+			await term.waitForRender();
+			const lines = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
+			const markers = lines
+				.map(line => /\[b-\d+\]/.exec(line)?.[0])
+				.filter((value): value is string => value !== undefined);
+			expect(markers).toEqual(expected);
+			expect(lines.some(line => /\[editor-(?:[2-9]|1[01])\]/.test(line))).toBe(false);
+		} finally {
+			ui.stop();
+		}
+	}
+}, 60_000);
+
 const tmuxAvailable = Bun.spawnSync(["tmux", "-V"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
 
 test.skipIf(!tmuxAvailable)(

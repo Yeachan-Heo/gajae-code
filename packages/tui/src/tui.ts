@@ -4197,10 +4197,11 @@ export class TUI extends Container {
 		width: number,
 		height: number,
 	): string[] {
+		const oldLines = pending.oldLines.map(line => (TERMINAL.isImageLine(line) ? line : this.#unpaddedRow(line)));
 		const oldWidth = Math.max(1, pending.oldWidth);
 		if (this.terminal.resizeReflow === "clip") {
-			const total = Math.max(pending.oldLines.length, pending.oldHeight);
-			return pending.oldLines.slice(0, Math.max(0, total - height));
+			const total = Math.max(oldLines.length, pending.oldHeight);
+			return oldLines.slice(0, Math.max(0, total - height));
 		}
 		// A shrinking host keeps the old cursor row visible and only archives the
 		// rows displaced above it. Model that frontier from the frozen old frame
@@ -4212,11 +4213,11 @@ export class TUI extends Container {
 				pending.oldHeight,
 				height,
 				pending.cursorRow,
-				pending.oldLines,
+				oldLines,
 				pending.viewportTop,
 			);
 			if (displaced.pulledRows === undefined) {
-				const committed = pending.oldLines.slice(0, displaced.row);
+				const committed = oldLines.slice(0, displaced.row);
 				if (displaced.prefix) committed.push(displaced.prefix);
 				return committed;
 			}
@@ -4224,8 +4225,8 @@ export class TUI extends Container {
 		if (width < oldWidth) {
 			const physical: string[] = [];
 			let lastRows = 1;
-			for (let index = 0; index < pending.oldLines.length; index++) {
-				const line = pending.oldLines[index]!;
+			for (let index = 0; index < oldLines.length; index++) {
+				const line = oldLines[index]!;
 				if (TERMINAL.isImageLine(line)) {
 					physical.push(line);
 					lastRows = 1;
@@ -4243,9 +4244,9 @@ export class TUI extends Container {
 			const scrollback = Math.max(0, total - height);
 			return physical.slice(0, scrollback);
 		}
-		const total = Math.max(pending.oldLines.length, pending.oldHeight);
+		const total = Math.max(oldLines.length, pending.oldHeight);
 		const scrollback = Math.max(0, total - height);
-		return pending.oldLines.slice(0, scrollback);
+		return oldLines.slice(0, scrollback);
 	}
 
 	#findShellCommittedStart(
@@ -10333,6 +10334,22 @@ export class TUI extends Container {
 			this.#shellExitCommit = undefined;
 			if (widthChanged || heightChanged) {
 				const finalTop = Math.max(0, newLines.length - height);
+				// A temporary selector bottom chrome is viewport-only. If the shell
+				// closes into its still-open tail, admit only the transcript rows above
+				// that chrome and repaint the open viewport, matching the normal
+				// temporary-chrome path.
+				let commitTop = finalTop;
+				let repaintTop = finalTop;
+				if (chromeOverlayActive) {
+					const extraTail = Math.max(1, nextTailLineCount - this.#temporaryBottomChromeBaseLineCount!);
+					this.#temporaryBottomChromeExtraLines = extraTail;
+					repaintTop = Math.max(0, newLines.length - height);
+					commitTop = Math.max(0, newLines.length - extraTail - height);
+					this.#inspectionSource = undefined;
+					this.#liveOverlapEnd = 0;
+					this.#scrollbackResumeViewportTop = undefined;
+					this.#suffixContractionFrontier = false;
+				}
 				// A real terminal reflows or clips the hidden normal buffer during a
 				// shell resize. On height shrink the old viewport rows beyond the new
 				// height move into native scrollback; on height growth the host pulls
@@ -10345,7 +10362,7 @@ export class TUI extends Container {
 						: pending.oldLines;
 				const oldScrollback = this.#shellOldScrollbackLines({ ...pending, oldLines: clippedLines }, width, height);
 				const mapped = this.#findShellCommittedStart(oldScrollback, newLines);
-				const startTop = Math.max(0, Math.min(finalTop, mapped.row));
+				const startTop = Math.max(0, Math.min(commitTop, mapped.row));
 				this.#partialLaneRow =
 					mapped.columnEnd !== undefined
 						? {
@@ -10354,14 +10371,14 @@ export class TUI extends Container {
 								columnEnd: mapped.columnEnd,
 							}
 						: undefined;
-				if (finalTop > startTop) {
-					if (!this.#commitSettledRowsToScrollback(newLines, width, height, startTop, finalTop)) return;
+				if (commitTop > startTop) {
+					if (!this.#commitSettledRowsToScrollback(newLines, width, height, startTop, commitTop)) return;
 				}
-				if (viewportRepaint("shell exit after resize", finalTop)) {
+				if (viewportRepaint("shell exit after resize", repaintTop)) {
 					this.#durableLineCount = newLines.length;
 					this.#durableRenderedLines = newLines.slice();
 					this.#durableRawLines = rawLines.slice();
-					this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, finalTop);
+					this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, commitTop);
 				}
 				return;
 			}
