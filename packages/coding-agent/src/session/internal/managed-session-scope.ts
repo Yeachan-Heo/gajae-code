@@ -7007,7 +7007,6 @@ function matchesManagedRetryExpectedIdentity(target: RetiredTarget, expected: Se
 }
 
 type ManagedRetryTombstoneMatch = {
-	kind: "matching";
 	scope: ManagedScope;
 	name: string;
 	target: RetiredTarget;
@@ -7035,18 +7034,17 @@ function scanManagedRetryTombstonesInDirectory(
 	sessionsRoot: string,
 	agentDir: string,
 	expectedIdentity?: SessionStorageFileIdentity,
-): { found?: ManagedRetryTombstoneMatch; foreign: boolean } {
+): ManagedRetryTombstoneMatch | undefined {
 	const tombstonesDirectory = managedRetryTombstoneDirectory(directory);
-	if (!tombstonesDirectory) return { foreign: false };
+	if (!tombstonesDirectory) return undefined;
 	let names: string[];
 	try {
 		names = fs.readdirSync(tombstonesDirectory);
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { foreign: false };
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 		throw error;
 	}
 	let found: ManagedRetryTombstoneMatch | undefined;
-	let foreign = false;
 	for (const name of names) {
 		if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
 		const tombstone = path.join(tombstonesDirectory, name);
@@ -7058,23 +7056,18 @@ function scanManagedRetryTombstonesInDirectory(
 		}
 		const targets = (record as { targets?: unknown } | null)?.targets;
 		if (!Array.isArray(targets)) continue;
-		const pathMatches = targets.filter(
+		const candidate = targets.find(
 			(target): target is { path: string; sessionId: string; cwd: string } =>
 				!!target &&
 				typeof target === "object" &&
 				!Array.isArray(target) &&
 				typeof (target as { path?: unknown }).path === "string" &&
 				path.resolve((target as { path: string }).path) === path.resolve(file) &&
-				typeof (target as { sessionId?: unknown }).sessionId === "string" &&
+				(target as { sessionId?: unknown }).sessionId === sessionId &&
 				typeof (target as { cwd?: unknown }).cwd === "string" &&
 				path.isAbsolute((target as { cwd: string }).cwd),
 		);
-		if (pathMatches.length === 0) continue;
-		const candidate = pathMatches.find(target => target.sessionId === sessionId);
-		if (!candidate) {
-			foreign = true;
-			continue;
-		}
+		if (!candidate) continue;
 		const resolved = resolveManagedGcScopeForRead({ cwd: candidate.cwd, agentDir, sessionsRoot });
 		if (resolved.kind !== "resolved" || path.resolve(resolved.scope.directoryPath) !== path.resolve(directory))
 			continue;
@@ -7090,9 +7083,9 @@ function scanManagedRetryTombstonesInDirectory(
 			continue;
 		if (expectedIdentity && !matchesManagedRetryExpectedIdentity(target, expectedIdentity)) continue;
 		if (found) throw new Error("durability_failed");
-		found = { kind: "matching", scope: resolved.scope, name, target };
+		found = { scope: resolved.scope, name, target };
 	}
-	return { found, foreign };
+	return found;
 }
 
 function managedRetryScopeDirectories(sessionsRoot: string): readonly string[] {
@@ -7120,9 +7113,8 @@ function findPendingManagedRetryTombstone(
 	sessionsRoot: string,
 	agentDir: string,
 	expectedIdentity?: SessionStorageFileIdentity,
-): ManagedRetryTombstoneMatch | { kind: "foreign" } | undefined {
+): ManagedRetryTombstoneMatch | undefined {
 	let found: ManagedRetryTombstoneMatch | undefined;
-	let foreign = false;
 	// Only legacy transcripts can have their tombstone in a sibling v2 scope.
 	const parent = path.dirname(path.resolve(file));
 	const directories = /^v2-[a-z2-7]{52}$/u.test(path.basename(parent))
@@ -7137,12 +7129,11 @@ function findPendingManagedRetryTombstone(
 			agentDir,
 			expectedIdentity,
 		);
-		if (scan.foreign) foreign = true;
-		if (!scan.found) continue;
+		if (!scan) continue;
 		if (found) throw new Error("durability_failed");
-		found = scan.found;
+		found = scan;
 	}
-	return found ?? (foreign ? { kind: "foreign" } : undefined);
+	return found;
 }
 
 function findPendingManagedRetryTombstoneInScope(
@@ -7158,7 +7149,7 @@ function findPendingManagedRetryTombstoneInScope(
 		scope.sessionsRoot,
 		path.dirname(scope.sessionsRoot),
 		expectedIdentity,
-	).found;
+	);
 }
 
 export async function resumeManagedSpillDeletion(
@@ -7174,8 +7165,8 @@ export async function resumeManagedSpillDeletion(
 	let target: RetiredTarget;
 	if (!pointer) {
 		const pending = findPendingManagedRetryTombstone(file, sessionId, sessionsRoot, agentDir, expectedIdentity);
+		// Another session's tombstone cannot certify that a missing path has no residual payload.
 		if (!pending) return false;
-		if (pending.kind === "foreign") return expectedIdentity ? false : !fs.lstatSync(file, { throwIfNoEntry: false });
 		({ scope, name, target } = pending);
 	} else {
 		const resolved = resolveManagedGcScopeForRead({ cwd: pointer.cwd, agentDir, sessionsRoot });

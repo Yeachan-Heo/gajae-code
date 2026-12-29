@@ -12,6 +12,7 @@ import {
 	probeSessionOwners,
 	type TranscriptDeleteIdentity,
 } from "../src/sdk";
+import { deleteEmbeddedSession } from "../src/sdk/embedding";
 import * as inspection from "../src/sdk/session-readonly/inspection";
 import {
 	bindManagedCandidateDigest,
@@ -1652,6 +1653,31 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect((error as Error).message).toContain("pending");
 		expect(await fs.exists(file)).toBe(false);
 		expect(await Bun.file(spill).text()).toBe("untracked spill payload");
+		expect(await fs.readFile(fixture.tombstonePath, "utf8")).toBe(tombstoneBefore);
+		expect(await fs.readFile(fixture.completedPath, "utf8")).toBe(completedBefore);
+	});
+
+	it.each([true, false])("checks for spills despite a foreign schema-2 tombstone (spill: %s)", async hasSpill => {
+		const { file, id, cwd } = await createManagedSession();
+		const identity = captureTranscriptDeleteIdentity(file);
+		const scope = managedScopeFor(file, cwd);
+		const fixture = await writeLegacyCompletedCleanup(scope, file, id, cwd, identity);
+		const completedBefore = await fs.readFile(fixture.completedPath, "utf8");
+		const tombstoneBefore = await fs.readFile(fixture.tombstonePath, "utf8");
+		const spill = `${file}.spill.idx`;
+		if (hasSpill) await Bun.write(spill, "untracked spill payload");
+
+		const deletion = deleteEmbeddedSession(file, { managed: true, expectedSessionId: `${id}-other` });
+		if (hasSpill) {
+			const error = await deletion.catch(value => value);
+			expect(error).toBeInstanceOf(SessionDeleteVerificationError);
+			expect((error as SessionDeleteVerificationError).kind).toBe("artifacts");
+			expect(await Bun.file(spill).text()).toBe("untracked spill payload");
+		} else {
+			await deletion;
+			expect(await fs.exists(spill)).toBe(false);
+		}
+		expect(await fs.exists(file)).toBe(false);
 		expect(await fs.readFile(fixture.tombstonePath, "utf8")).toBe(tombstoneBefore);
 		expect(await fs.readFile(fixture.completedPath, "utf8")).toBe(completedBefore);
 	});
