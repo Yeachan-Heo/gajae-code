@@ -293,7 +293,12 @@ PY
 
 function writeFailingBun(dir: string): void {
 	const bunPath = path.join(dir, "bun");
-	fs.writeFileSync(bunPath, "#!/bin/sh\necho 'bun should not run' >&2\nexit 99\n");
+	const markerPath = path.join(dir, "bun-invoked");
+	const quotedMarker = `'${markerPath.replace(/'/g, "'\\''")}'`;
+	fs.writeFileSync(
+		bunPath,
+		`#!/bin/sh\n: > ${quotedMarker}\necho 'bun should not run' >&2\nexit 99\n`,
+	);
 	fs.chmodSync(bunPath, 0o755);
 }
 
@@ -485,6 +490,28 @@ describe("install.sh binary-first contract", () => {
 		const result = await runInstaller([]);
 		expect(result.stderr).not.toContain("bun should not run");
 		expect(result.exitCode).toBe(0);
+		expect(fs.readFileSync(path.join(sandbox.installDir, "gjc"), "utf8")).toBe(payload);
+		// A fresh binary install has no installed destination runtime to probe;
+		// it must not execute a PATH-resolved bun shim while resolving one.
+		expect(fs.existsSync(path.join(sandbox.shimDir, "bun-invoked"))).toBe(false);
+	});
+
+	test("fresh binary install never executes a PATH-resolved bun shim before validating it", async () => {
+		const binaryName = hostBinaryName();
+		const payload = fakeGjcScript({ version: VERSION });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[binaryName]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${binaryName}\n`,
+			},
+		});
+		const markerPath = path.join(sandbox.shimDir, "bun-invoked");
+		fs.rmSync(markerPath, { force: true });
+
+		const result = await runInstaller(["--binary"]);
+
+		expect(result.exitCode).toBe(0);
+		expect(fs.existsSync(markerPath)).toBe(false);
 		expect(fs.readFileSync(path.join(sandbox.installDir, "gjc"), "utf8")).toBe(payload);
 	});
 

@@ -24,6 +24,7 @@ import {
 	buildReleaseBinaryUrlForTest,
 	clearDaemonRecoveryIntent,
 	compareVersionsForTest,
+	daemonRecoveryIntentPath,
 	defaultUserBinaryPathForTest,
 	formatBinaryDownloadFailureMessageForTest,
 	formatInstallationRollbackAclError,
@@ -2095,6 +2096,44 @@ describe("update-cli managed notification recovery", () => {
 		expect(calls).toEqual(["stop", "recovery"]);
 	});
 
+	it("clears the observed recovery intent but preserves a newer generation written during post-update recovery", async () => {
+		const clearRoot = await makeTempDir();
+		const clearSettings = settingsWithAgentDir(clearRoot);
+		await writeDaemonRecoveryIntent(clearSettings);
+		await runUpdateCommand(
+			{ force: false, check: false },
+			{
+				getLatestRelease: async () => release,
+				resolveUpdateTarget: async () => ({ method: "bun" }),
+				performUpdate: async () => ({ ok: true, path: "/verified/gjc" }),
+				settings: async () => clearSettings,
+				runPostUpdateRecovery: async () => {},
+				refreshInstalledDefaultSkills: async () => {},
+			},
+		);
+		expect(await hasDaemonRecoveryIntent(clearSettings)).toBe(false);
+
+		const replacedRoot = await makeTempDir();
+		const replacedSettings = settingsWithAgentDir(replacedRoot);
+		await writeDaemonRecoveryIntent(replacedSettings);
+		const initialIntent = await fs.readFile(daemonRecoveryIntentPath(replacedSettings), "utf8");
+		await runUpdateCommand(
+			{ force: false, check: false },
+			{
+				getLatestRelease: async () => release,
+				resolveUpdateTarget: async () => ({ method: "bun" }),
+				performUpdate: async () => ({ ok: true, path: "/verified/gjc" }),
+				settings: async () => replacedSettings,
+				runPostUpdateRecovery: async () => {
+					await writeDaemonRecoveryIntent(replacedSettings);
+				},
+				refreshInstalledDefaultSkills: async () => {},
+			},
+		);
+		expect(await hasDaemonRecoveryIntent(replacedSettings)).toBe(true);
+		expect(await fs.readFile(daemonRecoveryIntentPath(replacedSettings), "utf8")).not.toBe(initialIntent);
+	});
+
 	it("production stop targets every daemon kind independently of provider configuration", async () => {
 		const calls: Array<Record<string, unknown>> = [];
 		const stopSpy = vi.spyOn(daemonCli, "runDaemonCommand").mockImplementation(async cmd => {
@@ -2305,6 +2344,45 @@ describe("update-cli managed notification recovery", () => {
 		calls.length = 0;
 		expect(await recoverPendingDaemonRetirement(settings, deps)).toBe(false);
 		expect(calls).toEqual([]);
+	});
+
+	it("stale startup recovery preserves a newer updater intent written during recovery", async () => {
+		const root = await makeTempDir();
+		const settings = settingsWithAgentDir(root);
+		const calls: string[] = [];
+		let replaced = false;
+		let newerGenerationPresent = false;
+		const deps = {
+			stopDaemon: async () => {
+				calls.push("stop");
+				if (!replaced) {
+					replaced = true;
+					await writeDaemonRecoveryIntent(settings);
+					newerGenerationPresent = true;
+				}
+			},
+			restartDaemon: async () => {
+				calls.push("restart");
+			},
+			recoverNotifications: async () => {
+				calls.push("recovery");
+			},
+		};
+		await writeDaemonRecoveryIntent(settings);
+		const initialIntent = await fs.readFile(daemonRecoveryIntentPath(settings), "utf8");
+
+		expect(await recoverPendingDaemonRetirement(settings, deps)).toBe(true);
+		expect(newerGenerationPresent).toBe(true);
+		expect(calls).toEqual(["stop", "restart", "recovery"]);
+		// The updater interrupted before its own post-update recovery must still
+		// leave the newer marker for the next startup to consume.
+		expect(await hasDaemonRecoveryIntent(settings)).toBe(true);
+		expect(await fs.readFile(daemonRecoveryIntentPath(settings), "utf8")).not.toBe(initialIntent);
+
+		calls.length = 0;
+		expect(await recoverPendingDaemonRetirement(settings, deps)).toBe(true);
+		expect(calls).toEqual(["stop", "restart", "recovery"]);
+		expect(await hasDaemonRecoveryIntent(settings)).toBe(false);
 	});
 
 	it("persists and clears intent without touching daemons, and startup recovery consumes a persisted intent", async () => {

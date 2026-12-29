@@ -906,7 +906,7 @@ run_pre_publish_retirement() {
 
 resolve_installed_gjc() {
     bun_bin=""
-    if has_bun; then
+    if [ "${MODE:-binary}" != "binary" ] && has_bun; then
         bun_bin=$(bun pm bin -g 2>/dev/null || true)
     fi
     for candidate in \
@@ -1024,7 +1024,8 @@ persist_recovery_intent_without_runtime() {
     intent_tmp="${intent_file}.tmp.$$"
     old_umask=$(umask)
     umask 077
-    if ! printf '{"schema":"gjc.notification-recovery-intent.v1","version":"%s","createdAt":"%s"}\n' "${EXPECTED_VERSION:-source}" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$intent_tmp"; then
+    intent_generation="$$-$(date -u '+%Y%m%d%H%M%S')"
+    if ! printf '{"schema":"gjc.notification-recovery-intent.v1","version":"%s","generation":"%s","createdAt":"%s"}\n' "${EXPECTED_VERSION:-source}" "$intent_generation" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$intent_tmp"; then
         umask "$old_umask"
         rm -f "$intent_tmp"
         die "Failed to persist the pre-update notification recovery intent at ${intent_file}."

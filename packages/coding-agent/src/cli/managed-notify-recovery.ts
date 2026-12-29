@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger, VERSION } from "@gajae-code/utils";
+import { withFileLock } from "../config/file-lock";
 import { Settings } from "../config/settings";
 import { SessionIndex } from "../sdk/broker/session-index";
 import { getNotificationConfig, type NotificationProvider, resolveNotificationProvider } from "../sdk/bus/config";
@@ -122,6 +123,14 @@ export async function hasDaemonRecoveryIntent(settings: Pick<Settings, "getAgent
 	}
 }
 
+export async function readDaemonRecoveryIntent(settings: Pick<Settings, "getAgentDir">): Promise<string | undefined> {
+	try {
+		return await fs.readFile(daemonRecoveryIntentPath(settings), "utf8");
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * Persist the crash-recovery intent before retirement stops any daemon. The
  * marker is idempotent: a normal installed-runtime start or full update
@@ -141,6 +150,7 @@ export async function writeDaemonRecoveryIntent(settings: Pick<Settings, "getAge
 				JSON.stringify({
 					schema: DAEMON_RECOVERY_INTENT_SCHEMA,
 					version: VERSION,
+					generation: randomUUID(),
 					createdAt: new Date().toISOString(),
 				}),
 				"utf8",
@@ -171,18 +181,76 @@ export async function clearDaemonRecoveryIntent(settings: Pick<Settings, "getAge
 }
 
 /**
- * Consume a durable daemon-retirement intent from normal startup or recovery.
- * Returns true only when a full recovery completed and cleared the intent;
- * failures keep the marker so the next start retries idempotently.
+ * Atomically consume only the intent generation this recovery actually
+ * observed. A newer generation published while recovery ran is restored and
+ * left for the next startup or updater recovery instead of being deleted by
+ * stale cleanup.
  */
+export async function consumeDaemonRecoveryIntent(
+	settings: Pick<Settings, "getAgentDir">,
+	expected: string | undefined,
+): Promise<void> {
+	if (expected === undefined) return;
+	const intentPath = daemonRecoveryIntentPath(settings);
+	if ((await readDaemonRecoveryIntent(settings)) !== expected) return;
+	const quarantinePath = `${intentPath}.consume-${randomUUID()}`;
+	try {
+		await fs.rename(intentPath, quarantinePath);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw error;
+	}
+	const observed = await fs.readFile(quarantinePath, "utf8").catch(() => undefined);
+	if (observed !== expected) {
+		try {
+			await fs.link(quarantinePath, intentPath);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+				await fs.rename(quarantinePath, intentPath);
+				return;
+			}
+		}
+	}
+	await fs.rm(quarantinePath, { force: true });
+}
+
+/**
+ * Consume a durable daemon-retirement intent from normal startup or recovery.
+ * Returns true when recovery ran; the intent generation observed before
+ * recovery is consumed, while a newer generation is preserved so an
+ * interrupted updater still leaves a marker for the next start.
+ */
+const DAEMON_RECOVERY_INTENT_LOCK_TIMEOUT_MS = 60_000;
+const DAEMON_RECOVERY_INTENT_LOCK_RETRY_DELAY_MS = 100;
+
+/**
+ * Serialize recovery intent publication/retirement/recovery across processes
+ * for one agent directory, so startup recovery cannot consume an updater's
+ * marker between intent publication and daemon retirement.
+ */
+function withDaemonRecoveryIntentLock<T>(
+	settings: Pick<Settings, "getAgentDir">,
+	operation: () => Promise<T>,
+): Promise<T> {
+	const intentDir = path.dirname(daemonRecoveryIntentPath(settings));
+	return withFileLock(path.join(intentDir, "notification-recovery-intent"), operation, {
+		signal: AbortSignal.timeout(DAEMON_RECOVERY_INTENT_LOCK_TIMEOUT_MS),
+		retries: Math.ceil(DAEMON_RECOVERY_INTENT_LOCK_TIMEOUT_MS / DAEMON_RECOVERY_INTENT_LOCK_RETRY_DELAY_MS),
+		retryDelayMs: DAEMON_RECOVERY_INTENT_LOCK_RETRY_DELAY_MS,
+	});
+}
+
 export async function recoverPendingDaemonRetirement(
 	settings: Settings,
 	deps: Omit<ManagedNotifyRecoveryDependencies, "settings"> = {},
 ): Promise<boolean> {
-	if (!(await hasDaemonRecoveryIntent(settings))) return false;
 	try {
-		await runManagedNotifyRecovery({ ...deps, settings: async () => settings });
-		return true;
+		return await withDaemonRecoveryIntentLock(settings, async () => {
+			const observedIntent = await readDaemonRecoveryIntent(settings);
+			if (observedIntent === undefined) return false;
+			await executeManagedNotifyRecovery({ ...deps, settings: async () => settings }, {}, settings, observedIntent);
+			return true;
+		});
 	} catch (error) {
 		logger.warn("Pending post-update notification recovery failed; will retry on next start", {
 			error: error instanceof Error ? error.message : String(error),
@@ -202,6 +270,17 @@ export async function runManagedNotifyRecovery(
 	options: ManagedNotifyRecoveryOptions = {},
 ): Promise<void> {
 	const settings = await (deps.settings ?? (() => Settings.init()))();
+	await withDaemonRecoveryIntentLock(settings, async () =>
+		executeManagedNotifyRecovery(deps, options, settings, undefined),
+	);
+}
+
+async function executeManagedNotifyRecovery(
+	deps: ManagedNotifyRecoveryDependencies,
+	options: ManagedNotifyRecoveryOptions,
+	settings: Settings,
+	observedIntentOverride: string | undefined,
+): Promise<void> {
 	if (options.clearIntentOnly) {
 		await clearDaemonRecoveryIntent(settings);
 		return;
@@ -211,6 +290,9 @@ export async function runManagedNotifyRecovery(
 		return;
 	}
 	if (options.retireOnly) await writeDaemonRecoveryIntent(settings);
+	const observedIntent = options.retireOnly
+		? undefined
+		: (observedIntentOverride ?? (await readDaemonRecoveryIntent(settings)));
 	if (!options.retireOnly) {
 		const legacyHosts = await (deps.inspectLegacyNotificationHosts ?? inspectLiveLegacyNotificationHosts)(settings);
 		const warning = formatLiveLegacyNotificationHostWarning(legacyHosts);
@@ -239,5 +321,5 @@ export async function runManagedNotifyRecovery(
 			throw new Error(`Post-update ${name} failed: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
-	if (!options.retireOnly) await clearDaemonRecoveryIntent(settings);
+	if (!options.retireOnly) await consumeDaemonRecoveryIntent(settings, observedIntent);
 }

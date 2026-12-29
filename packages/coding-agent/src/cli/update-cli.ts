@@ -49,21 +49,24 @@ import {
 	updateActivationRecordFile,
 } from "./install-activation";
 import {
-	clearDaemonRecoveryIntent,
+	consumeDaemonRecoveryIntent,
 	type LegacyNotificationHost,
 	listLiveNotificationConsentUnsafeHosts,
 	managedNotifyDaemonKinds,
+	readDaemonRecoveryIntent,
 	writeDaemonRecoveryIntent,
 } from "./managed-notify-recovery";
 
 export {
 	clearDaemonRecoveryIntent,
+	consumeDaemonRecoveryIntent,
 	daemonRecoveryIntentPath,
 	formatLiveLegacyNotificationHostWarning,
 	hasDaemonRecoveryIntent,
 	hasManagedNotifySetup,
 	inspectLiveLegacyNotificationHosts,
 	type LegacyNotificationHost,
+	readDaemonRecoveryIntent,
 	recoverPendingDaemonRetirement,
 	runManagedNotifyRecovery,
 	writeDaemonRecoveryIntent,
@@ -2342,8 +2345,10 @@ export async function runUpdateCommand(
 	const baseRecoverPostUpdate =
 		deps.runPostUpdateRecovery ?? ((runtimePath: string) => runPostUpdateRecovery(runtimePath, loadUpdateSettings));
 	const recoverPostUpdate = async (runtimePath: string): Promise<void> => {
+		const settings = await loadUpdateSettings();
+		const observedIntent = await readDaemonRecoveryIntent(settings);
 		await baseRecoverPostUpdate(runtimePath);
-		await clearDaemonRecoveryIntent(await loadUpdateSettings());
+		await consumeDaemonRecoveryIntent(settings, observedIntent);
 	};
 	const baseRetireBeforeReplace = deps.runPreReplaceRetirement ?? runPreReplaceRetirement;
 	const retireBeforeReplace = async (runtimePath: string): Promise<void> => {

@@ -194,6 +194,45 @@ describe("install.ps1 Windows PowerShell 5.1 compatibility", () => {
 		expect(installer.slice(updateStart, updateEnd)).toContain("Assert-TrustedExistingRuntime -Path $ExePath");
 	});
 
+	test("elevated ACL trust guard includes inherited rules and every path component", async () => {
+		const installer = await Bun.file(installPs1Path).text();
+		const aclStart = installer.indexOf("function Test-PathAclTrusted");
+		const aclEnd = installer.indexOf("function Test-TrustedExistingRuntimePath", aclStart);
+		const acl = installer.slice(aclStart, aclEnd);
+		expect(acl).toContain("$acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])");
+		const trustStart = installer.indexOf("function Test-TrustedExistingRuntimePath");
+		const trustEnd = installer.indexOf("function Assert-TrustedExistingRuntime", trustStart);
+		const trust = installer.slice(trustStart, trustEnd);
+		expect(trust).toContain("[System.IO.Path]::GetDirectoryName($item.FullName)");
+		expect(trust).toContain("while ($directory)");
+		expect(trust).toContain("Test-PathAclTrusted -Path $directory -Directory $true");
+	});
+
+	test("binary install never executes PATH-resolved bun while source keeps using bun", async () => {
+		const installer = await Bun.file(installPs1Path).text();
+		const resolverStart = installer.indexOf("function Resolve-InstalledGjc");
+		const resolverEnd = installer.indexOf("function Get-RecoveryIntentPath", resolverStart);
+		const resolver = installer.slice(resolverStart, resolverEnd);
+		expect(resolver).toContain("[switch]$AllowBun");
+		const allowIndex = resolver.indexOf("if ($AllowBun)");
+		const bunIndex = resolver.indexOf("bun pm bin -g");
+		expect(allowIndex).toBeGreaterThan(-1);
+		expect(bunIndex).toBeGreaterThan(allowIndex);
+
+		const binaryStart = installer.indexOf("function Install-Binary");
+		const binaryEnd = installer.indexOf("if ($Source -and $Binary)", binaryStart);
+		expect(binaryStart).toBeGreaterThan(-1);
+		expect(binaryEnd).toBeGreaterThan(binaryStart);
+		expect(installer.slice(binaryStart, binaryEnd)).not.toContain("Resolve-InstalledGjc -AllowBun");
+
+		const preStart = installer.indexOf("function Invoke-PreReplaceRecovery");
+		const pre = installer.slice(preStart, installer.indexOf("function Invoke-FailedSourceInstallRecovery", preStart));
+		expect(pre).toContain("Resolve-InstalledGjc -AllowBun");
+		const failedStart = installer.indexOf("function Invoke-FailedSourceInstallRecovery");
+		const failed = installer.slice(failedStart, installer.indexOf("function Install-ViaBun", failedStart));
+		expect(failed).toContain("Resolve-InstalledGjc -AllowBun");
+	});
+
 	test.skipIf(!pwsh)("parses without syntax errors under PowerShell", async () => {
 		const script = [
 			"$errors = $null",

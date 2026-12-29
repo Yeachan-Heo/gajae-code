@@ -578,11 +578,28 @@ function Test-PathAclTrusted {
         }
         $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier])
         if ($trusted -notcontains $owner.Value) { return $false }
-        $rules = @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))
+        # Include inherited ACEs: a less-privileged principal can hold write or
+        # replacement rights through the parent directory's inheritable ACL.
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        $trustedRuleSids = @($trusted) + @(
+            "S-1-3-0",
+            "S-1-3-4",
+            "S-1-5-10"
+        )
+        # AddSubdirectory alone lets a principal create a sibling folder but not
+        # replace an existing path component; WriteData/AddFile and delete/DAC
+        # rights remain dangerous for directories.
+        $dangerousRights = if ($Directory) { 0x520D0152 } else { 0x520D0156 }
         foreach ($rule in $rules) {
             if ($rule.AccessControlType -ne 'Allow') { continue }
+            if ([bool]($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) {
+                continue
+            }
             $rights = [long][int]$rule.FileSystemRights
-            if (($rights -band 0x520D0156) -ne 0 -and ($trusted -notcontains $rule.IdentityReference.Value)) {
+            if (
+                ($rights -band $dangerousRights) -ne 0 -and
+                ($trustedRuleSids -notcontains $rule.IdentityReference.Value)
+            ) {
                 return $false
             }
         }
@@ -602,9 +619,20 @@ function Test-TrustedExistingRuntimePath {
             return $false
         }
         if (-not (Test-PathAclTrusted -Path $Path -Directory $false)) { return $false }
-        $parent = Split-Path -Parent $Path
-        if (-not $parent) { return $false }
-        if (-not (Test-PathAclTrusted -Path $parent -Directory $true)) { return $false }
+        # A less-privileged principal that can modify any ancestor directory can
+        # replace or rename the containing path, so check every path component.
+        $directory = [System.IO.Path]::GetDirectoryName($item.FullName)
+        while ($directory) {
+            $dirItem = Get-Item -LiteralPath $directory -Force -ErrorAction Stop
+            if ($dirItem -isnot [System.IO.DirectoryInfo]) { return $false }
+            if ([bool]($dirItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or $dirItem.LinkType) {
+                return $false
+            }
+            if (-not (Test-PathAclTrusted -Path $directory -Directory $true)) { return $false }
+            $next = [System.IO.Path]::GetDirectoryName($directory)
+            if (-not $next -or $next -eq $directory) { break }
+            $directory = $next
+        }
         return $true
     } catch {
         return $false
@@ -985,8 +1013,11 @@ function Publish-Binary {
 }
 
 function Resolve-InstalledGjc {
+    param([switch]$AllowBun)
     $bunBin = ""
-    try { $bunBin = (& bun pm bin -g 2>$null | Out-String).Trim() } catch {}
+    if ($AllowBun) {
+        try { $bunBin = (& bun pm bin -g 2>$null | Out-String).Trim() } catch {}
+    }
     $candidates = @()
     if ($bunBin) {
         $candidates += (Join-Path $bunBin "gjc.exe")
@@ -1027,6 +1058,7 @@ function Write-RecoveryIntentDirectly {
     $body = @{
         schema = "gjc.notification-recovery-intent.v1"
         version = $Version
+        generation = [System.Guid]::NewGuid().ToString("N")
         createdAt = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
     } | ConvertTo-Json -Compress
     [System.IO.File]::WriteAllText($intentPath, $body)
@@ -1119,7 +1151,7 @@ function Invoke-ClearRecoveryIntent {
 }
 
 function Invoke-PreReplaceRecovery {
-    $existingGjc = Resolve-InstalledGjc
+    $existingGjc = Resolve-InstalledGjc -AllowBun
     if (-not $existingGjc) { return }
     # Older opt-out-blind runtimes are left running here because a failed Bun
     # install must not leave the previous installation without notification
@@ -1147,7 +1179,7 @@ function Invoke-FailedSourceInstallRecovery {
     param(
         [string]$BaseMessage
     )
-    $installedGjc = Resolve-InstalledGjc
+    $installedGjc = Resolve-InstalledGjc -AllowBun
     if (-not $installedGjc) { throw $BaseMessage }
     if (Test-OptOutAwareRuntime -ExePath $installedGjc) {
         try {
@@ -1236,7 +1268,7 @@ function Install-ViaBun {
     }
 
     Write-Host ""
-    $installedGjc = Resolve-InstalledGjc
+    $installedGjc = Resolve-InstalledGjc -AllowBun
     if (-not $installedGjc) {
         throw "Installed gjc binary was not found for post-install daemon recovery."
     }

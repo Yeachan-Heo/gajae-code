@@ -109,7 +109,7 @@ describe.skipIf(!powershell)("install.ps1 binary publish", () => {
 			`$ast = [System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path}', [ref]$null, [ref]$null)`,
 			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-FailedSourceInstallRecovery' }, $true)",
 			"Invoke-Expression $fn.Extent.Text",
-			"function Resolve-InstalledGjc { return 'C:\\fake\\gjc.exe' }",
+			"function Resolve-InstalledGjc { param([switch]$AllowBun) return 'C:\\fake\\gjc.exe' }",
 			"function Invoke-PostInstallRecovery { param($ExePath, $ExpectedVersion, [switch]$RestoredPrevious) Add-Content -LiteralPath $env:GJC_TEST_RECOVERY_LOG -Value \"$ExePath|$ExpectedVersion|$RestoredPrevious\" }",
 		].join("\n");
 		const scriptFor = (aware: boolean) =>
