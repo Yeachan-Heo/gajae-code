@@ -28051,6 +28051,13 @@ export class SessionManager {
 			if (opened.code === "migration_busy") throw new SessionMigrationBusyError();
 			throw new Error(`Could not open managed session: ${opened.message}`);
 		}
+		if (opened.recovery) {
+			logger.warn("Managed session opened in recovery mode with unresolved legacy artifacts", {
+				code: opened.recovery.code,
+				receiptPath: opened.recovery.receiptPath,
+				message: opened.recovery.message,
+			});
+		}
 		assertManagedDestinationBound();
 		return opened.path;
 	}

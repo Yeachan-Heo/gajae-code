@@ -562,8 +562,20 @@ export type ManagedOpenFailure =
 	| "legacy_migration_disabled"
 	| "managed_storage_unsupported";
 
+export interface ManagedOpenRecovery {
+	readonly code: "unverified_windows_serial_rebind";
+	readonly message: string;
+	readonly receiptPath: string;
+}
+
 export type ManagedOpenCandidateResult =
-	| { kind: "opened"; path: string; candidate: ManagedCandidate; migrated: boolean }
+	| {
+			kind: "opened";
+			path: string;
+			candidate: ManagedCandidate;
+			migrated: boolean;
+			recovery?: ManagedOpenRecovery;
+	  }
 	| { kind: "error"; code: ManagedOpenFailure; message: string };
 
 export type ManagedDeleteCandidateResult =
@@ -7295,6 +7307,7 @@ interface MigrationReceiptRebinding {
 interface ResolvedMigrationReceipt {
 	readonly path: string;
 	readonly rebinding?: MigrationReceiptRebinding;
+	readonly unresolvedSerialRebind?: MigrationReceiptRebinding;
 }
 
 interface MigrationReceiptSourceRecord {
@@ -7361,31 +7374,36 @@ function canonicalMigrationReceiptDevice(value: unknown, platform: NodeJS.Platfo
 	}
 }
 
-function verifiedWindowsSerialRebinding(
+type WindowsSerialRebindingVerification = "verified" | "unverified_cold_start" | "refused";
+
+function verifyWindowsSerialRebinding(
 	scope: ManagedScope,
 	source: ManagedCandidate,
 	persistedDev: bigint,
 	platform: NodeJS.Platform,
 	persistedVolumeGuid?: string,
-): boolean {
-	if (platform !== "win32") return false;
+): WindowsSerialRebindingVerification {
+	if (platform !== "win32") return "refused";
 	const scopeIdentity = managedDirectoryIdentities.get(scope);
-	if (scopeIdentity?.volumeGuid === undefined) return false;
+	if (scopeIdentity?.volumeGuid === undefined) return "refused";
 	const liveDev = canonicalPersistedDeviceId(source.identity.dev, platform);
-	if (canonicalPersistedDeviceId(scopeIdentity.dev, platform) !== liveDev) return false;
+	if (canonicalPersistedDeviceId(scopeIdentity.dev, platform) !== liveDev) return "refused";
 	const transcriptVolumeGuid = windowsVolumeGuidForDirectory(
 		path.dirname(source.path),
 		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
 	);
-	if (transcriptVolumeGuid !== scopeIdentity.volumeGuid) return false;
-	if (persistedVolumeGuid !== undefined) return persistedVolumeGuid === scopeIdentity.volumeGuid;
+	if (transcriptVolumeGuid !== scopeIdentity.volumeGuid) return "refused";
+	if (persistedVolumeGuid !== undefined)
+		return persistedVolumeGuid === scopeIdentity.volumeGuid ? "verified" : "refused";
 	const transitions = verifiedWindowsSerialRenumberings.get(scope) ?? [];
 	return transitions.some(
 		transition =>
 			transition.volumeGuid === scopeIdentity.volumeGuid &&
 			canonicalPersistedDeviceId(transition.previousDev, platform) === persistedDev &&
 			canonicalPersistedDeviceId(transition.currentDev, platform) === liveDev,
-	);
+	)
+		? "verified"
+		: "unverified_cold_start";
 }
 
 function parseMigrationReceiptVolumeGuid(value: unknown): string | undefined {
@@ -7441,17 +7459,24 @@ function discoverReboundMigrationReceipt(
 	const persistedVolumeGuids = new Set(matches.map(match => match.persistedVolumeGuid ?? ""));
 	if (persistedVolumeGuids.size !== 1) throw new Error("durability_failed");
 	const persistedDev = matches[0]!.persistedDev;
-	if (!verifiedWindowsSerialRebinding(scope, source, persistedDev, platform, matches[0]!.persistedVolumeGuid))
-		throw new Error("durability_failed");
+	const verification = verifyWindowsSerialRebinding(
+		scope,
+		source,
+		persistedDev,
+		platform,
+		matches[0]!.persistedVolumeGuid,
+	);
+	if (verification === "refused") throw new Error("durability_failed");
 	const preferred =
 		matches.find(match => match.state === "detached") ?? matches.find(match => match.state === "prepared");
 	if (!preferred) throw new Error("durability_failed");
+	const rebinding = {
+		persistedDev,
+		liveDev: canonicalPersistedDeviceId(source.identity.dev, platform),
+	};
 	return {
 		path: preferred.pathname,
-		rebinding: {
-			persistedDev,
-			liveDev: canonicalPersistedDeviceId(source.identity.dev, platform),
-		},
+		...(verification === "verified" ? { rebinding } : { unresolvedSerialRebind: rebinding }),
 	};
 }
 
@@ -7586,9 +7611,19 @@ export function restorePreparedArtifactRoot(
 	scope: ManagedScope,
 	source: ManagedCandidate,
 	lock?: ManagedStorageLock,
-): void {
+	options?: { readonly deferUnverifiedWindowsSerialRebind?: boolean },
+): ManagedOpenRecovery | undefined {
 	const resolved = resolveMigrationReceipt(scope, source);
-	if (!resolved) return;
+	if (!resolved) return undefined;
+	if (resolved.unresolvedSerialRebind) {
+		if (!options?.deferUnverifiedWindowsSerialRebind) throw new Error("durability_failed");
+		return {
+			code: "unverified_windows_serial_rebind",
+			receiptPath: resolved.path,
+			message:
+				"The legacy artifact migration receipt could not be rebound after a Windows volume-serial change; the transcript opened without restoring the quarantined artifacts, which remain unresolved with the receipt for recovery.",
+		};
+	}
 	const receipt = resolved.path;
 	const platform = managedScopePlatform(scope);
 	const rebinding = resolved.rebinding;
@@ -7890,11 +7925,17 @@ async function removeStagedReceipts(scope: ManagedScope, candidate: ManagedCandi
 			if (names.has(name) || !/^[a-f0-9]{64}\.(prepared|detached|published)\.json$/u.test(name)) continue;
 			const record = parseMigrationReceiptSource(path.join(receiptsDirectory, name));
 			if (
-				record?.source.path === candidate.path &&
-				record.source.sessionId === candidate.sessionId &&
-				record.source.sha256 === candidate.identity.sha256
+				!record ||
+				record.source.path !== candidate.path ||
+				record.source.sessionId !== candidate.sessionId ||
+				record.source.sha256 !== candidate.identity.sha256
 			)
-				names.add(name);
+				continue;
+			const detachedPath = record.sourceArtifactQuarantine?.detachedPath;
+			// A quarantined artifact root that still exists is unresolved recovery
+			// evidence. Keep the receipt that names it across unrelated migrations.
+			if (typeof detachedPath === "string" && fs.existsSync(detachedPath)) continue;
+			names.add(name);
 		}
 	} catch (error) {
 		if (!hasFsCode(error, "ENOENT")) throw error;
@@ -9058,6 +9099,7 @@ async function openManagedCandidateForWriteInternal(
 	let destinationFence: ManagedStorageLock | undefined;
 	let detachedArtifacts: DetachedArtifactRoot | undefined;
 	let sourceArtifactCleanup: SourceArtifactCleanup | undefined;
+	let openRecovery: ManagedOpenRecovery | undefined;
 
 	try {
 		revalidatePickerConsent(scope, current, expectedIdentity);
@@ -9091,7 +9133,9 @@ async function openManagedCandidateForWriteInternal(
 
 		scopeRoot(scope);
 		revalidatePickerConsent(scope, afterLock, expectedIdentity);
-		restorePreparedArtifactRoot(scope, afterLock, heldLock);
+		openRecovery = restorePreparedArtifactRoot(scope, afterLock, heldLock, {
+			deferUnverifiedWindowsSerialRebind: true,
+		});
 		scopeRoot(scope);
 
 		let sourceSnapshot = captureManagedFileNoFollow(afterLock.path);
@@ -9344,6 +9388,7 @@ async function openManagedCandidateForWriteInternal(
 			path: migrated.path,
 			candidate: { ...migrated, migrationState: "migrated_v2" },
 			migrated: true,
+			...(openRecovery ? { recovery: openRecovery } : {}),
 		};
 	} catch (error) {
 		try {

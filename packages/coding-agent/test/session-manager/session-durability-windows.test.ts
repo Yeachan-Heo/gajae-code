@@ -2259,6 +2259,97 @@ describe("managed session Windows durability", () => {
 		}
 	});
 
+	it("opens the legacy transcript in recovery mode when a base-version detached receipt crosses an unverified serial change", async () => {
+		const volume = "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}";
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionStorageTestHooks.forcePathBacked = true;
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = syncFs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: `${volume}\\sessions`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		try {
+			const interrupted = await interruptedArtifactMigration("base-serial-open-recovery", "clean");
+			vi.restoreAllMocks();
+			const resolved = resolveManagedScope({
+				cwd: interrupted.cwd,
+				agentDir: interrupted.agentDir,
+				sessionsRoot: interrupted.sessionsRoot,
+			});
+			if (resolved.kind !== "resolved") throw new Error(resolved.message);
+			const current = bindManagedCandidateDigest(interrupted.candidate);
+			if (!current) throw new Error("Missing bound legacy candidate");
+			const currentU32 = current.identity.dev % (1n << 32n);
+			const oldDev = currentU32 === 4_294_967_295n ? 1n : currentU32 + 1n;
+			const receiptsDirectory = path.dirname(interrupted.receipt);
+			const oldReceiptPaths: string[] = [];
+			for (const name of await fs.readdir(receiptsDirectory)) {
+				const match = /^[a-f0-9]{64}\.(prepared|detached)\.json$/u.exec(name);
+				if (!match) continue;
+				const pathname = path.join(receiptsDirectory, name);
+				const record = JSON.parse(await Bun.file(pathname).text()) as {
+					source?: { path?: string; identity?: { dev?: string } };
+					sourceVolumeGuid?: string;
+					sourceArtifactQuarantine?: { identity?: { dev?: string; parentDev?: string } };
+					sourceArtifactCleanup?: { identity?: { dev?: string; parentDev?: string } };
+				};
+				if (record.source?.path !== interrupted.source) continue;
+				// Base-version receipts had no persisted Windows volume GUID.
+				delete record.sourceVolumeGuid;
+				if (record.source.identity) record.source.identity.dev = oldDev.toString();
+				for (const identity of [
+					record.sourceArtifactQuarantine?.identity,
+					record.sourceArtifactCleanup?.identity,
+				]) {
+					if (!identity) continue;
+					identity.dev = oldDev.toString();
+					identity.parentDev = oldDev.toString();
+				}
+				const oldPath = path.join(
+					receiptsDirectory,
+					`${stableOperationName({ ...current, identity: { ...current.identity, dev: oldDev } })}.${match[1] as "prepared" | "detached"}.json`,
+				);
+				await Bun.write(oldPath, `${JSON.stringify(record)}\n`);
+				await fs.rm(pathname);
+				oldReceiptPaths.push(oldPath);
+			}
+			expect(oldReceiptPaths.length).toBeGreaterThan(0);
+			const detachedRoot = (await fs.readdir(path.dirname(interrupted.source), { withFileTypes: true })).find(
+				entry => entry.isDirectory() && entry.name.startsWith(".gjc-migrate-"),
+			);
+			if (!detachedRoot) throw new Error("Missing detached artifact root");
+			const detachedArtifacts = path.join(path.dirname(interrupted.source), detachedRoot.name);
+			// The base version stopped after publishing the detached receipt, before any
+			// destination transcript or artifact root was copied.
+			const destination = path.join(resolved.scope.directoryPath, path.basename(interrupted.source));
+			await fs.rm(destination, { force: true });
+			await fs.rm(destination.slice(0, -6), { recursive: true, force: true });
+
+			const opened = await openManagedCandidateForWrite(resolved.scope, current);
+			expect(opened).toMatchObject({ kind: "opened", migrated: true });
+			if (opened.kind !== "opened") throw new Error(opened.message);
+			expect(opened.path).toBe(path.join(resolved.scope.directoryPath, path.basename(interrupted.source)));
+			expect(await Bun.file(opened.path).text()).toBe(transcript("base-serial-open-recovery", interrupted.cwd));
+			expect(opened.recovery).toMatchObject({
+				code: "unverified_windows_serial_rebind",
+				receiptPath: expect.any(String),
+			});
+			expect(opened.recovery?.message).toContain("unresolved");
+			expect(syncFs.existsSync(interrupted.artifacts)).toBe(false);
+			expect(await Bun.file(path.join(detachedArtifacts, "payload.txt")).text()).toBe("authoritative");
+			for (const oldReceipt of oldReceiptPaths) expect(syncFs.existsSync(oldReceipt)).toBe(true);
+		} finally {
+			ManagedSessionScopeTestHooks.platform = undefined;
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
+			ManagedSessionStorageTestHooks.forcePathBacked = undefined;
+		}
+	});
+
 	it("fails closed when a detached artifact root remains without any receipt", async () => {
 		const interrupted = await interruptedArtifactMigration("base-serial-orphan", "clean");
 		const resolved = resolveManagedScope({
