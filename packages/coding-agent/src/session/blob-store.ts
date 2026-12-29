@@ -1,5 +1,6 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import * as piNatives from "@gajae-code/natives";
@@ -27,6 +28,27 @@ function isCanonicalBlobHash(hash: string): boolean {
  */
 const BLOB_DIR_MODE = 0o700;
 const BLOB_FILE_MODE = 0o600;
+
+/**
+ * A reused canonical blob is not rewritten (so a read-only Windows handle shared
+ * without write access does not block session persistence), but GC must still see
+ * that the blob may have a reference about to be appended. A small sister file
+ * records the reuse; GC treats a fresh lease as a write-grace window and claims
+ * the blob before removal so a lease published during the sweep is observed
+ * before any data is deleted.
+ */
+const BLOB_REUSE_LEASE_PREFIX = ".gjc-blob-lease-";
+const BLOB_REUSE_LEASE_TTL_MS = 24 * 60 * 60 * 1000;
+const BLOB_INSTALL_TEMP_NAME = /^([0-9a-f]{64})\.tmp\.\d+\.\d+\.[0-9a-f]*$/;
+const BLOB_HARD_LINK_FALLBACK_CODES = new Set([
+	"EACCES",
+	"EISDIR",
+	"ENOSYS",
+	"ENOTSUP",
+	"EOPNOTSUPP",
+	"EPERM",
+	"EXDEV",
+]);
 
 const RESIDENT_CACHE_OWNER_RECORD = "owner.json";
 const RESIDENT_CACHE_GC_MAX_DIRECTORIES = 64;
@@ -936,26 +958,123 @@ function fsyncDirBestEffortSync(dir: string): void {
 	}
 }
 
-/**
- * Best-effort fsync of an installed blob file. Used on install paths that
- * create the destination by copy (not hard-link from an already-fsynced temp),
- * so the durable-install contract holds there too. Failures are best-effort:
- * some platforms/filesystems reject fsync on read-only handles.
- */
-function fsyncFileBestEffortSync(filePath: string): void {
-	let fd: number | null = null;
+async function fsyncDirBestEffort(dir: string): Promise<void> {
+	let handle: FileHandle | undefined;
 	try {
-		fd = fs.openSync(filePath, "r");
-		fs.fsyncSync(fd);
+		handle = await fsp.open(dir, "r");
+		await handle.sync();
 	} catch {
-		// Best-effort only.
+		// Best-effort only: some platforms/filesystems do not support fsync on directories.
 	} finally {
-		if (fd !== null) fs.closeSync(fd);
+		if (handle !== undefined) {
+			try {
+				await handle.close();
+			} catch {
+				// Best-effort only: a close failure must not replace the install result.
+			}
+		}
 	}
 }
 
 function uniqueTempBlobPath(dir: string, hash: string): string {
 	return path.join(dir, `${hash}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`);
+}
+
+function blobClaimNamePrefix(hash: string): string {
+	return `.gjc-gc-blob-claim-${hash}-`;
+}
+
+function claimedBlobPathsSync(dir: string, hash: string): string[] {
+	const prefix = blobClaimNamePrefix(hash);
+	try {
+		return fs
+			.readdirSync(dir)
+			.filter(name => name.startsWith(prefix))
+			.map(name => path.join(dir, name));
+	} catch {
+		return [];
+	}
+}
+
+async function claimedBlobPaths(dir: string, hash: string): Promise<string[]> {
+	const prefix = blobClaimNamePrefix(hash);
+	try {
+		return (await fsp.readdir(dir)).filter(name => name.startsWith(prefix)).map(name => path.join(dir, name));
+	} catch {
+		return [];
+	}
+}
+
+function blobReuseLeasePath(dir: string, hash: string): string {
+	return path.join(dir, `${BLOB_REUSE_LEASE_PREFIX}${hash}`);
+}
+
+function recordBlobReuseLeaseSync(dir: string, hash: string): void {
+	const leasePath = blobReuseLeasePath(dir, hash);
+	const now = new Date();
+	try {
+		// GC only reads the lease mtime. Refreshing an existing lease with utimes
+		// avoids opening it for write, which Windows refuses while another
+		// process holds the lease open with read-only sharing.
+		fs.utimesSync(leasePath, now, now);
+		return;
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	try {
+		fs.writeFileSync(leasePath, `${Date.now()}\n`, { flag: "wx", mode: BLOB_FILE_MODE });
+	} catch (error) {
+		if (errorCode(error) !== "EEXIST") throw error;
+		const retry = new Date();
+		fs.utimesSync(leasePath, retry, retry);
+	}
+}
+
+async function recordBlobReuseLease(dir: string, hash: string): Promise<void> {
+	const leasePath = blobReuseLeasePath(dir, hash);
+	const now = new Date();
+	try {
+		await fsp.utimes(leasePath, now, now);
+		return;
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	try {
+		await fsp.writeFile(leasePath, `${Date.now()}\n`, { flag: "wx", mode: BLOB_FILE_MODE });
+	} catch (error) {
+		if (errorCode(error) !== "EEXIST") throw error;
+		const retry = new Date();
+		await fsp.utimes(leasePath, retry, retry);
+	}
+}
+
+/**
+ * Whether a reused blob is still inside its GC-visible write-grace window.
+ * Unreadable lease state fails closed (protects the blob); only ENOENT means
+ * no lease exists.
+ */
+export async function blobReuseLeaseIsFresh(dir: string, hash: string, now: number = Date.now()): Promise<boolean> {
+	try {
+		const stat = await fsp.lstat(blobReuseLeasePath(dir, hash));
+		if (!stat.isFile() || stat.isSymbolicLink()) return true;
+		return now - stat.mtimeMs < BLOB_REUSE_LEASE_TTL_MS;
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		return true;
+	}
+}
+
+function isBlobHardLinkFallbackError(error: unknown): boolean {
+	const code = errorCode(error);
+	return code !== undefined && BLOB_HARD_LINK_FALLBACK_CODES.has(code);
+}
+
+function noReplaceFailureError(result: { reason: string; code?: string }, blobPath: string): NodeJS.ErrnoException {
+	const error = new Error(
+		`Atomic no-replace blob install failed at ${blobPath}: ${result.reason}${result.code ? ` (${result.code})` : ""}`,
+	) as NodeJS.ErrnoException;
+	if (result.code) error.code = result.code;
+	return error;
 }
 
 function verifyBlobBytesSync(hash: string, blobPath: string, data: Buffer): void {
@@ -964,6 +1083,12 @@ function verifyBlobBytesSync(hash: string, blobPath: string, data: Buffer): void
 
 function verifyBlobFileSync(hash: string, blobPath: string): Buffer {
 	const data = fs.readFileSync(blobPath);
+	verifyBlobBytesSync(hash, blobPath, data);
+	return data;
+}
+
+async function verifyBlobFile(hash: string, blobPath: string): Promise<Buffer> {
+	const data = await fsp.readFile(blobPath);
 	verifyBlobBytesSync(hash, blobPath, data);
 	return data;
 }
@@ -1119,6 +1244,154 @@ function putResidentCacheBlobSync(dir: string, data: Buffer): BlobPutResult {
 	return makeBlobPutResult(hash, blobPath);
 }
 
+function installImmutableBlobSync(dir: string, data: Buffer): CheckedBlobPutResult {
+	const hash = sha256Hex(data);
+	const blobPath = path.join(dir, hash);
+	const result = makeBlobPutResult(hash, blobPath, data.byteLength);
+	fs.mkdirSync(dir, { recursive: true, mode: BLOB_DIR_MODE });
+
+	if (fs.existsSync(blobPath)) {
+		try {
+			// Publish the GC-visible lease before verifying the file: a concurrent
+			// sweep claims the canonical path and then checks this lease, so any
+			// successful reuse is observed by GC before it can delete the blob.
+			recordBlobReuseLeaseSync(dir, hash);
+			verifyBlobFileSync(hash, blobPath);
+			return result;
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+			// GC removed the blob between the existence check and verification;
+			// fall through and install the supplied bytes exclusively.
+		}
+	}
+
+	const tempPath = uniqueTempBlobPath(dir, hash);
+	try {
+		const fd = fs.openSync(tempPath, "wx", BLOB_FILE_MODE);
+		try {
+			fs.writeFileSync(fd, data);
+			fs.fsyncSync(fd);
+		} finally {
+			fs.closeSync(fd);
+		}
+
+		try {
+			fs.linkSync(tempPath, blobPath);
+		} catch (err) {
+			if (isEnoent(err)) throw err;
+			const code = errorCode(err);
+			if (code === "EEXIST") {
+				verifyBlobFileSync(hash, blobPath);
+				return result;
+			}
+			if (!isBlobHardLinkFallbackError(err)) throw err;
+			// Hard links unsupported (e.g. FAT/Windows or some network FS). Publish
+			// the complete temporary file with an atomic no-replace rename so a
+			// competing writer can only observe complete bytes or a destination hit.
+			// The native rename opens every ancestor with O_NOFOLLOW, so resolve the
+			// store directory first to allow a symlinked ancestor (e.g. /tmp links).
+			const resolvedDir = fs.realpathSync(dir);
+			const published = piNatives.renameNoReplacePath(
+				path.join(resolvedDir, path.basename(tempPath)),
+				path.join(resolvedDir, hash),
+			);
+			if (!published.ok) {
+				if (published.reason === "destination_exists") {
+					verifyBlobFileSync(hash, blobPath);
+					return result;
+				}
+				throw noReplaceFailureError(published, blobPath);
+			}
+		}
+
+		verifyBlobFileSync(hash, blobPath);
+		fsyncDirBestEffortSync(dir);
+		return result;
+	} finally {
+		try {
+			fs.unlinkSync(tempPath);
+		} catch {
+			// Best-effort temp cleanup: never mask the primary result or throw.
+		}
+	}
+}
+
+async function installImmutableBlob(dir: string, data: Buffer): Promise<CheckedBlobPutResult> {
+	const hash = sha256Hex(data);
+	const blobPath = path.join(dir, hash);
+	const result = makeBlobPutResult(hash, blobPath, data.byteLength);
+	await fsp.mkdir(dir, { recursive: true, mode: BLOB_DIR_MODE });
+
+	let exists = true;
+	try {
+		await fsp.access(blobPath);
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+		exists = false;
+	}
+	if (exists) {
+		try {
+			await recordBlobReuseLease(dir, hash);
+			await verifyBlobFile(hash, blobPath);
+			return result;
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+			// A concurrent sweep removed the blob after the existence probe;
+			// fall through and install the supplied bytes exclusively.
+		}
+	}
+
+	const tempPath = uniqueTempBlobPath(dir, hash);
+	try {
+		const handle = await fsp.open(tempPath, "wx", BLOB_FILE_MODE);
+		try {
+			await handle.writeFile(data);
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+
+		try {
+			await fsp.link(tempPath, blobPath);
+		} catch (err) {
+			if (isEnoent(err)) throw err;
+			const code = errorCode(err);
+			if (code === "EEXIST") {
+				await verifyBlobFile(hash, blobPath);
+				return result;
+			}
+			if (!isBlobHardLinkFallbackError(err)) throw err;
+			// Hard links unsupported (e.g. FAT/Windows or some network FS). Publish
+			// the complete temporary file with an atomic no-replace rename so a
+			// competing writer can only observe complete bytes or a destination hit.
+			// The native rename opens every ancestor with O_NOFOLLOW, so resolve the
+			// store directory first to allow a symlinked ancestor (e.g. /tmp links).
+			const resolvedDir = await fsp.realpath(dir);
+			const published = await piNatives.renameNoReplacePathAsync(
+				path.join(resolvedDir, path.basename(tempPath)),
+				path.join(resolvedDir, hash),
+			);
+			if (!published.ok) {
+				if (published.reason === "destination_exists") {
+					await verifyBlobFile(hash, blobPath);
+					return result;
+				}
+				throw noReplaceFailureError(published, blobPath);
+			}
+		}
+
+		await verifyBlobFile(hash, blobPath);
+		await fsyncDirBestEffort(dir);
+		return result;
+	} finally {
+		try {
+			await fsp.unlink(tempPath);
+		} catch {
+			// Best-effort temp cleanup: never mask the primary result or throw.
+		}
+	}
+}
+
 /**
  * Content-addressed blob store for externalizing large binary data (images) from session JSONL files.
  *
@@ -1130,48 +1403,25 @@ export class BlobStore {
 	constructor(readonly dir: string) {}
 
 	/**
-	 * Write binary data to the blob store.
+	 * Write binary data to the blob store, reusing an already-verified existing blob
+	 * without opening it for writing.
 	 * @returns SHA-256 hex hash of the data
 	 */
 	async put(data: Buffer): Promise<BlobPutResult> {
-		const hash = new Bun.SHA256().update(data).digest("hex");
-		const blobPath = path.join(this.dir, hash);
-		const result = {
-			hash,
-			path: blobPath,
-			get ref() {
-				return `${BLOB_PREFIX}${hash}`;
-			},
-		};
-
-		// Create the blob directory 0700 and the file 0600 at creation, mirroring
-		// putSync/putImmutableSync. The previous Bun.write let the parent dir be
-		// created with the process umask (e.g. 0755) and the file at 0644 before a
-		// follow-up chmod, violating the owner-only contract above and leaving a
-		// group/other-readable window a managed-tree snapshot fails closed on.
-		await fsp.mkdir(this.dir, { recursive: true, mode: BLOB_DIR_MODE });
-		await fsp.writeFile(blobPath, data, { mode: BLOB_FILE_MODE });
-		return result;
+		const result = await installImmutableBlob(this.dir, data);
+		return makeBlobPutResult(result.hash, result.path);
 	}
 
 	/**
 	 * Synchronous variant of {@link put}. Use on persistence hot paths where the caller
 	 * cannot afford the microtask hops of the async version (e.g. OOM-safe session writes).
-	 * Returns once the bytes are in the kernel page cache.
+	 * Reuses an already-verified existing blob without opening it for writing, recording a
+	 * GC-visible reuse lease. New blobs are durably installed (temporary file fsync before
+	 * publication plus best-effort directory fsync), so this can block on disk sync.
 	 */
 	putSync(data: Buffer, _ownership?: typeof TAKE_BLOB_BUFFER_OWNERSHIP): BlobPutResult {
-		const hash = new Bun.SHA256().update(data).digest("hex");
-		const blobPath = path.join(this.dir, hash);
-		const result = {
-			hash,
-			path: blobPath,
-			get ref() {
-				return `${BLOB_PREFIX}${hash}`;
-			},
-		};
-		fs.mkdirSync(this.dir, { recursive: true, mode: BLOB_DIR_MODE });
-		fs.writeFileSync(blobPath, data, { mode: BLOB_FILE_MODE });
-		return result;
+		const result = installImmutableBlobSync(this.dir, data);
+		return makeBlobPutResult(result.hash, result.path);
 	}
 
 	/**
@@ -1191,95 +1441,51 @@ export class BlobStore {
 	 * {@link BlobCorruptError}; it is never silently overwritten or trusted.
 	 */
 	putImmutableSync(data: Buffer): CheckedBlobPutResult {
-		const hash = sha256Hex(data);
-		const blobPath = path.join(this.dir, hash);
-		const result = makeBlobPutResult(hash, blobPath, data.byteLength);
-		fs.mkdirSync(this.dir, { recursive: true, mode: BLOB_DIR_MODE });
-
-		if (fs.existsSync(blobPath)) {
-			verifyBlobFileSync(hash, blobPath);
-			return result;
-		}
-
-		const tempPath = uniqueTempBlobPath(this.dir, hash);
-		try {
-			const fd = fs.openSync(tempPath, "wx", BLOB_FILE_MODE);
-			try {
-				fs.writeFileSync(fd, data);
-				fs.fsyncSync(fd);
-			} finally {
-				fs.closeSync(fd);
-			}
-
-			try {
-				fs.linkSync(tempPath, blobPath);
-			} catch (err) {
-				if (isEnoent(err)) throw err;
-				const code = typeof err === "object" && err !== null && "code" in err ? err.code : undefined;
-				if (code === "EEXIST") {
-					verifyBlobFileSync(hash, blobPath);
-					return result;
-				}
-				if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP") {
-					// Hard links unsupported (e.g. cross-device / some network FS). Use an
-					// EXCLUSIVE copy so a concurrently installed winner is never overwritten;
-					// verify it by hash on EEXIST instead of clobbering it.
-					try {
-						fs.copyFileSync(tempPath, blobPath, fs.constants.COPYFILE_EXCL);
-						// The temp was fsync'd before install, but copyFileSync creates a
-						// fresh destination whose bytes are not yet durable — fsync it so the
-						// durable-install contract holds on hard-link-unsupported paths too.
-						fsyncFileBestEffortSync(blobPath);
-					} catch (copyErr) {
-						const copyCode =
-							typeof copyErr === "object" && copyErr !== null && "code" in copyErr ? copyErr.code : undefined;
-						if (copyCode === "EEXIST") {
-							verifyBlobFileSync(hash, blobPath);
-							return result;
-						}
-						throw copyErr;
-					}
-				} else {
-					throw err;
-				}
-			}
-
-			verifyBlobFileSync(hash, blobPath);
-			fsyncDirBestEffortSync(this.dir);
-			return result;
-		} finally {
-			try {
-				fs.unlinkSync(tempPath);
-			} catch {
-				// Best-effort temp cleanup: never mask the primary result or throw.
-			}
-		}
+		return installImmutableBlobSync(this.dir, data);
 	}
 
 	/** Read blob by hash, returns Buffer or null if not found. */
 	async get(hash: string): Promise<Buffer | null> {
 		if (!isCanonicalBlobHash(hash)) return null;
 		const blobPath = path.join(this.dir, hash);
-		try {
-			const file = Bun.file(blobPath);
-			const ab = await file.arrayBuffer();
-			return Buffer.from(ab);
-		} catch (err) {
-			if (isEnoent(err)) return null;
-			throw err;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			try {
+				const file = Bun.file(blobPath);
+				const ab = await file.arrayBuffer();
+				return Buffer.from(ab);
+			} catch (err) {
+				if (!isEnoent(err)) throw err;
+			}
+			for (const claimPath of await claimedBlobPaths(this.dir, hash)) {
+				try {
+					return await fsp.readFile(claimPath);
+				} catch (err) {
+					if (!isEnoent(err)) throw err;
+				}
+			}
 		}
+		return null;
 	}
 
 	/** Synchronously read blob by hash, returns Buffer or null if not found. */
 	getSync(hash: string, _readonly?: typeof READONLY_BLOB_BUFFER): Buffer | null {
 		if (!isCanonicalBlobHash(hash)) return null;
 		const blobPath = path.join(this.dir, hash);
-		try {
-			return fs.readFileSync(blobPath);
-		} catch (err) {
-			if (isEnoent(err)) return null;
-			throw err;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			try {
+				return fs.readFileSync(blobPath);
+			} catch (err) {
+				if (!isEnoent(err)) throw err;
+			}
+			for (const claimPath of claimedBlobPathsSync(this.dir, hash)) {
+				try {
+					return fs.readFileSync(claimPath);
+				} catch (err) {
+					if (!isEnoent(err)) throw err;
+				}
+			}
 		}
+		return null;
 	}
 
 	/** Read blob by hash and verify its content hash; returns null if not found. */
@@ -1291,23 +1497,37 @@ export class BlobStore {
 	getCheckedSync(hash: string): Buffer | null {
 		if (!isCanonicalBlobHash(hash)) return null;
 		const blobPath = path.join(this.dir, hash);
-		try {
-			return verifyBlobFileSync(hash, blobPath);
-		} catch (err) {
-			if (isEnoent(err)) return null;
-			throw err;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			try {
+				return verifyBlobFileSync(hash, blobPath);
+			} catch (err) {
+				if (!isEnoent(err)) throw err;
+			}
+			for (const claimPath of claimedBlobPathsSync(this.dir, hash)) {
+				try {
+					return verifyBlobFileSync(hash, claimPath);
+				} catch (err) {
+					if (!isEnoent(err)) throw err;
+				}
+			}
 		}
+		return null;
 	}
 
 	/** Check if a blob exists. */
 	async has(hash: string): Promise<boolean> {
 		if (!isCanonicalBlobHash(hash)) return false;
-		try {
-			await fsp.access(path.join(this.dir, hash));
-			return true;
-		} catch {
-			return false;
+		const blobPath = path.join(this.dir, hash);
+		for (let attempt = 0; attempt < 2; attempt++) {
+			try {
+				await fsp.access(blobPath);
+				return true;
+			} catch (err) {
+				if (!isEnoent(err)) return false;
+			}
+			if ((await claimedBlobPaths(this.dir, hash)).length > 0) return true;
 		}
+		return false;
 	}
 }
 
@@ -1898,17 +2118,117 @@ export function collectBlobReferences(text: string, into: Set<string>): void {
 }
 
 /**
+ * Recover installer temporary hard links whose writer died after publishing the
+ * canonical name but before unlinking its temporary name. A crash in that window
+ * leaves the canonical blob with link count 2; clearing the abandoned temporary
+ * alias restores the single-link invariant so the blob remains visible to GC.
+ * Only an installer temp name that shares the canonical blob's inode is removed,
+ * so a live writer's unrelated temporary file is never touched.
+ */
+async function recoverAbandonedBlobInstallTempLinks(dir: string, names: string[]): Promise<void> {
+	const canonicalNames = new Set(names.filter(isCanonicalBlobHash));
+	for (const name of names) {
+		const match = BLOB_INSTALL_TEMP_NAME.exec(name);
+		if (!match) continue;
+		const hash = match[1]!;
+		if (!canonicalNames.has(hash)) continue;
+		const tempPath = path.join(dir, name);
+		const blobPath = path.join(dir, hash);
+		let tempStat: fs.BigIntStats;
+		let blobStat: fs.BigIntStats;
+		try {
+			[tempStat, blobStat] = await Promise.all([
+				fsp.lstat(tempPath, { bigint: true }),
+				fsp.lstat(blobPath, { bigint: true }),
+			]);
+		} catch {
+			continue;
+		}
+		if (
+			!tempStat.isFile() ||
+			tempStat.isSymbolicLink() ||
+			!blobStat.isFile() ||
+			blobStat.isSymbolicLink() ||
+			tempStat.dev !== blobStat.dev ||
+			tempStat.ino !== blobStat.ino ||
+			tempStat.nlink < 2n ||
+			blobStat.nlink < 2n
+		) {
+			continue;
+		}
+		try {
+			await fsp.unlink(tempPath);
+		} catch {
+			// Another reaper or the live writer may finish cleanup first.
+		}
+	}
+}
+
+async function pruneExpiredOrphanBlobReuseLeases(
+	dir: string,
+	names: string[],
+	now: number = Date.now(),
+): Promise<void> {
+	const canonicalNames = new Set(names.filter(isCanonicalBlobHash));
+	for (const name of names) {
+		if (!name.startsWith(BLOB_REUSE_LEASE_PREFIX)) continue;
+		const hash = name.slice(BLOB_REUSE_LEASE_PREFIX.length);
+		if (!isCanonicalBlobHash(hash) || canonicalNames.has(hash)) continue;
+		const leasePath = path.join(dir, name);
+		let stat: fs.BigIntStats;
+		let content: Buffer;
+		try {
+			stat = await fsp.lstat(leasePath, { bigint: true });
+			if (!stat.isFile() || stat.isSymbolicLink()) continue;
+			if (now - Number(stat.mtimeMs) < BLOB_REUSE_LEASE_TTL_MS) continue;
+			content = await fsp.readFile(leasePath);
+		} catch {
+			continue;
+		}
+		const removed = piNatives.exactUnlink(leasePath, {
+			dev: stat.dev,
+			ino: stat.ino,
+			nlink: stat.nlink,
+			size: stat.size,
+			mtimeNs: stat.mtimeNs,
+			sha256: sha256Hex(content),
+			quarantineName: `.gjc-gc-lease-${hash}-${crypto.randomUUID()}`,
+		});
+		if (removed.ok) continue;
+		if (removed.code === "cleanup_pending" && removed.detachedPath) {
+			try {
+				await fsp.unlink(removed.detachedPath);
+			} catch {
+				// Best-effort cleanup; a later prune retries.
+			}
+		}
+	}
+}
+
+/**
  * List canonical blob files. Anything that is not a plain, owner-visible regular
  * file named after its own hash (temp files, symlinks, subdirectories) is
  * skipped: a sweep must never reason about entries it cannot classify.
+ *
+ * Inventory is read-only by default so report-only GC never mutates the store.
+ * `prune` opts into reclaiming abandoned installer temp links and expired reuse
+ * leases whose canonical blobs are gone.
  */
-export async function listCanonicalBlobs(dir: string): Promise<CanonicalBlobEntry[]> {
+export async function listCanonicalBlobs(
+	dir: string,
+	options: { prune?: boolean } = {},
+): Promise<CanonicalBlobEntry[]> {
 	let names: string[];
 	try {
 		names = await fsp.readdir(dir);
 	} catch (error) {
 		if (isEnoent(error)) return [];
 		throw error;
+	}
+
+	if (options.prune === true) {
+		await recoverAbandonedBlobInstallTempLinks(dir, names);
+		await pruneExpiredOrphanBlobReuseLeases(dir, names);
 	}
 
 	const entries: CanonicalBlobEntry[] = [];
@@ -1949,10 +2269,31 @@ export async function listCanonicalBlobs(dir: string): Promise<CanonicalBlobEntr
  * `failed` distinguishes an actual IO failure (which a caller should surface as
  * a failed reclaim) from a revalidation refusal (which is an ordinary KEEP).
  */
+async function restoreClaimedCanonicalBlob(
+	entry: CanonicalBlobEntry,
+	claimPath: string,
+): Promise<{ outcome: "restored" } | { outcome: "canonical_published" } | { outcome: "failed"; reason: string }> {
+	const restored = await piNatives.renameNoReplacePathAsync(claimPath, entry.path);
+	if (restored.ok) return { outcome: "restored" };
+	if (restored.reason === "destination_exists") {
+		// A concurrent put published a fresh blob at the canonical name. Verify it
+		// is the same content before discarding the duplicate claimed file.
+		try {
+			await verifyBlobFile(entry.hash, entry.path);
+			await fsp.unlink(claimPath);
+			return { outcome: "canonical_published" };
+		} catch (error) {
+			return { outcome: "failed", reason: errorCode(error) ?? "canonical_conflict" };
+		}
+	}
+	return { outcome: "failed", reason: restored.reason };
+}
+
 export async function removeCanonicalBlob(
 	entry: CanonicalBlobEntry,
 	options: { beforeUnlink?: () => Promise<boolean> } = {},
 ): Promise<{ removed: true } | { removed: false; reason: string; failed?: true }> {
+	const dir = path.dirname(entry.path);
 	let stat: fs.BigIntStats;
 	try {
 		stat = await fsp.lstat(entry.path, { bigint: true });
@@ -1971,27 +2312,64 @@ export async function removeCanonicalBlob(
 	) {
 		return { removed: false, reason: "blob_changed" };
 	}
+	if (await blobReuseLeaseIsFresh(dir, entry.hash)) {
+		return { removed: false, reason: "blob_reused" };
+	}
 	if (options.beforeUnlink && !(await options.beforeUnlink())) {
 		return { removed: false, reason: "blob_reference_evidence_changed" };
 	}
-	const removed = piNatives.exactUnlink(entry.path, {
-		dev: entry.dev,
-		ino: entry.ino,
-		nlink: entry.nlink,
-		size: BigInt(entry.bytes),
-		mtimeNs: entry.mtimeNs,
-		sha256: entry.hash,
-		quarantineName: `.gjc-gc-blob-${entry.hash}`,
-	});
-	if (removed.ok) return { removed: true };
-	if (removed.code === "cleanup_pending" && removed.detachedPath) {
+	// Atomically claim the canonical name before deleting anything. A concurrent
+	// put that verified the blob wrote its reuse lease before verifying, so a
+	// lease observed after the claim belongs to a live writer whose reference is
+	// still pending; restore the claim instead of destroying the payload.
+	const claimPath = path.join(dir, `${blobClaimNamePrefix(entry.hash)}${crypto.randomUUID()}`);
+	const claimed = await piNatives.renameNoReplacePathAsync(entry.path, claimPath);
+	if (!claimed.ok) {
 		try {
-			await fsp.unlink(removed.detachedPath);
-			return { removed: true };
+			await fsp.lstat(entry.path);
 		} catch (error) {
-			return { removed: false, reason: `blob_cleanup_failed: ${String(error)}`, failed: true };
+			if (isEnoent(error)) return { removed: false, reason: "blob_disappeared" };
+		}
+		return { removed: false, reason: `blob_unlink_failed: ${claimed.reason}`, failed: true };
+	}
+
+	let claimedStat: fs.BigIntStats;
+	try {
+		claimedStat = await fsp.lstat(claimPath, { bigint: true });
+	} catch (error) {
+		await restoreClaimedCanonicalBlob(entry, claimPath);
+		return { removed: false, reason: `blob_unlink_failed: ${errorCode(error) ?? "unknown"}`, failed: true };
+	}
+	const matchesClaim =
+		claimedStat.isFile() &&
+		!claimedStat.isSymbolicLink() &&
+		claimedStat.nlink === 1n &&
+		claimedStat.dev === entry.dev &&
+		claimedStat.ino === entry.ino &&
+		claimedStat.size === BigInt(entry.bytes) &&
+		claimedStat.mtimeNs === entry.mtimeNs;
+	if (!matchesClaim) {
+		const restored = await restoreClaimedCanonicalBlob(entry, claimPath);
+		return {
+			removed: false,
+			reason: `blob_unlink_failed: ${restored.outcome === "restored" ? "identity_mismatch" : restored.outcome === "failed" ? restored.reason : "identity_mismatch"}`,
+			failed: true,
+		};
+	}
+	if (await blobReuseLeaseIsFresh(dir, entry.hash)) {
+		const restored = await restoreClaimedCanonicalBlob(entry, claimPath);
+		if (restored.outcome === "failed") {
+			return { removed: false, reason: `blob_unlink_failed: ${restored.reason}`, failed: true };
+		}
+		return { removed: false, reason: "blob_reused" };
+	}
+	try {
+		await fsp.unlink(claimPath);
+	} catch (error) {
+		if (!isEnoent(error)) {
+			await restoreClaimedCanonicalBlob(entry, claimPath);
+			return { removed: false, reason: `blob_unlink_failed: ${errorCode(error) ?? "unknown"}`, failed: true };
 		}
 	}
-	if (removed.code === "not_found") return { removed: false, reason: "blob_disappeared" };
-	return { removed: false, reason: `blob_unlink_failed: ${removed.code ?? "unknown"}`, failed: true };
+	return { removed: true };
 }
