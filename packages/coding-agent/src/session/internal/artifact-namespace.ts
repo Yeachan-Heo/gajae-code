@@ -207,7 +207,7 @@ export async function createArtifactNamespace(
 	// point leaves an incomplete owner, never a license to start again at zero.
 	const generation = randomUUID();
 	parent.publishNoReplaceSync(ISSUANCE, Buffer.from(generation), "artifact-id-control");
-	const temporary = `${ISSUING}${randomUUID()}`;
+	const temporary = `.issuing-artifacts-${randomUUID()}`;
 	const root = parent.deriveSubtree(temporary);
 	try {
 		if (root.captureTree("").entries.some(entry => entry.relativePath !== ""))
