@@ -2674,10 +2674,13 @@ pub fn open_recovery_fs_root(path: String) -> napi::Result<RecoveryFsRoot> {
 	open_recovery_root(&path, None)
 }
 
-/// Open a managed root only if its descriptor matches the previously captured
-/// directory and, when `require_owner_only` is set, is owner-only. Check before
-/// touching the recovery sidecar. Callers clear `require_owner_only` only for a
-/// configured root that managed storage deliberately leaves at its own mode.
+/// Open a managed root whose descriptor matches the captured directory
+/// identity.
+///
+/// When `require_owner_only` is set, the root must also be owner-only. Check
+/// before touching the recovery sidecar. Callers clear `require_owner_only`
+/// only for a configured root that managed storage deliberately leaves at its
+/// own mode.
 #[napi]
 pub fn open_recovery_fs_root_expected(
 	path: String,
