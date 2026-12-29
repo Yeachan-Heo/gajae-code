@@ -57,6 +57,7 @@ import {
 	hasSiblingTaskArtifactOwnerTranscript,
 	taskArtifactOwnerLocatorFromTranscriptBytes,
 } from "./internal/task-artifact-owner-transcript";
+import { appendLockBasenames } from "./internal/windows-append-locks";
 import { SESSION_STAGING_DIRNAME } from "./session-staging-paths";
 import { parseFirstJsonlLine } from "./session-transcript-header";
 import {
@@ -94,23 +95,15 @@ function foldedTranscriptName(transcriptPath: string): string {
 	return (process.platform === "win32" ? nativeSessionStorage().windowsOrdinalCaseFold(name) : name).toLowerCase();
 }
 
-/**
- * Stable identity of a transcript for its append-lock key: its parent's native realpath
- * (the on-disk spelling, so directory case aliases agree) plus its basename folded to
- * lower case. Folding makes case aliases agree even while the file does not exist yet,
- * when two first openers cannot learn its on-disk spelling; on a case-sensitive volume
- * it only lets two names differing in case share a lock, which merely serializes them.
- */
+// Use the on-disk parent but cover spelling aliases even before the file exists.
 function transcriptLockNames(transcriptPath: string): string[] {
 	const resolved = path.resolve(transcriptPath);
 	const parent = fs.realpathSync.native(path.dirname(resolved));
-	const folded = foldedTranscriptName(resolved);
 	const name = (base: string) =>
 		`gjc-${createHash("sha256").update(path.join(parent, base)).digest("hex")}.append-lock`;
-	// Older writers lock the literal basename lowercased by JS. On Windows
-	// retain that lock alongside the ordinal alias lock when the keys differ.
-	const literal = path.basename(resolved).toLowerCase();
-	return literal === folded ? [name(folded)] : [name(folded), name(literal)].sort();
+	return appendLockBasenames(path.basename(resolved), value => nativeSessionStorage().windowsOrdinalCaseFold(value))
+		.map(name)
+		.sort();
 }
 
 /**
@@ -294,23 +287,29 @@ function acquirePreparedAppendLock(
 			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
 		}
 	};
-	const first = take(target.lockPaths[0]!);
-	if (!target.lockPaths[1]) return first;
+	if (target.lockPaths.length === 1) return take(target.lockPaths[0]!);
+	const held = new Map<string, SessionStorageExclusiveLock>();
+	function release(rollback: boolean): void {
+		const errors: unknown[] = [];
+		for (const [pathname, handle] of held) {
+			try {
+				if (rollback) rollbackAppendLock(pathname, handle);
+				else handle.releaseSync();
+				held.delete(pathname);
+			} catch (error) {
+				errors.push(error);
+			}
+		}
+		if (errors.length === 1) throw errors[0];
+		if (errors.length) throw new AggregateError(errors, "append_lock_release_failed");
+	}
 	try {
-		const second = take(target.lockPaths[1]);
-		return {
-			releaseSync() {
-				try {
-					second.releaseSync();
-				} finally {
-					first.releaseSync();
-				}
-			},
-		};
+		for (const pathname of target.lockPaths) held.set(pathname, take(pathname));
 	} catch (error) {
-		rollbackAppendLock(target.lockPaths[0]!, first);
+		release(true);
 		throw error;
 	}
+	return { releaseSync: () => release(false) };
 }
 
 export interface SessionStorageExactReplacementExpectation {

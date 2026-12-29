@@ -15,6 +15,7 @@ import {
 import { ArtifactManager } from "../src/session/artifacts";
 import { prepareManagedSessionScopeForWrite } from "../src/session/internal/managed-session-scope";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
+import * as appendLocks from "../src/session/internal/windows-append-locks";
 import { SessionManager } from "../src/session/session-manager";
 import { probeSessionOwners, type SessionOwnerProbe } from "../src/session/session-ownership";
 import {
@@ -407,7 +408,12 @@ test("SDK retries a managed spill journal without needing a separate scope open"
 	await fs.writeFile(spill, "original");
 	const child = crashManagedDeletionAfterTranscriptUnlink(file, sessionId);
 	expect(child.exitCode, child.stderr.toString()).toBe(86);
-	await deleteEmbeddedSession(file, { managed: true, expectedSessionId: "another-session" });
+	await expect(
+		deleteEmbeddedSession(file, { managed: true, expectedSessionId: "another-session" }),
+	).rejects.toMatchObject({
+		kind: "artifacts",
+		message: "Managed session cleanup is pending",
+	});
 	expect(await fs.readFile(spill, "utf8")).toBe("original");
 	await deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId });
 	expect(await exists(spill)).toBe(false);
@@ -1244,32 +1250,47 @@ test("publication retains the literal append lock while also covering Windows or
 	expect(existsSync(ordinal)).toBe(false);
 });
 
-test.skipIf(process.platform !== "win32").each([0, 1, 2])(
-	"an interrupted second Windows lock acquisition releases the first (release failures=%d)",
-	async failures => {
-		const { cwd } = await transcript();
-		const storage = new FileSessionStorage();
-		const acquire = storage.acquireExclusiveLockSync.bind(storage);
-		const paths: string[] = [];
-		using _lock = vi.spyOn(storage, "acquireExclusiveLockSync").mockImplementation(pathname => {
-			paths.push(pathname);
-			if (paths.length === 2) throw new Error("interrupted lock acquisition");
-			const handle = acquire(pathname);
-			if (!handle) return undefined;
-			return {
-				releaseSync() {
-					if (failures-- > 0) throw new Error("rollback failed");
-					handle.releaseSync();
-				},
-			};
-		});
-		const lock = () => storage.acquireTranscriptPublicationLockSync(path.join(cwd, "Ος.jsonl"));
-		expect(lock).toThrow(failures === 2 ? "rollback failed" : "interrupted lock acquisition");
-		expect(paths).toEqual([...paths].sort());
-		lock().releaseSync();
-		expect(paths.some(existsSync)).toBe(false);
-	},
+const ordinalNames = appendLocks.createWindowsAppendLockNames(value =>
+	value.replace(/[σς]/g, "Σ").replaceAll("ı", "I").replaceAll("i", "I"),
 );
+
+test("legacy lock names cover independent ordinal variants and reject excessive expansion", () => {
+	expect(ordinalNames("σς").sort()).toEqual(["ςς", "ςσ", "σς", "σσ"]);
+	expect(ordinalNames("i").sort()).toEqual(["i", "ı"]);
+	expect(ordinalNames("İ𐐀")).toEqual(["i̇𐐨"]);
+	expect(ordinalNames("σ".repeat(6))).toHaveLength(64);
+	expect(() => ordinalNames("σ".repeat(7))).toThrow("too_many_windows_append_lock_aliases");
+});
+
+test.each([
+	0, 1, 2,
+])("an interrupted fourth alias acquisition releases all earlier locks (release failures=%d)", async failures => {
+	let remaining = failures;
+	const { cwd } = await transcript();
+	const storage = new FileSessionStorage();
+	const acquire = storage.acquireExclusiveLockSync.bind(storage);
+	const paths: string[] = [];
+	using _names = vi.spyOn(appendLocks, "appendLockBasenames").mockImplementation(ordinalNames);
+	using _lock = vi.spyOn(storage, "acquireExclusiveLockSync").mockImplementation(pathname => {
+		paths.push(pathname);
+		if (paths.length === 4) throw new Error("interrupted lock acquisition");
+		const handle = acquire(pathname);
+		if (!handle) return undefined;
+		return {
+			releaseSync() {
+				if (pathname === paths[1] && remaining-- > 0) throw new Error("rollback failed");
+				handle.releaseSync();
+			},
+		};
+	});
+	const lock = () => storage.acquireTranscriptPublicationLockSync(path.join(cwd, "σς.jsonl"));
+	expect(lock).toThrow(failures === 2 ? "rollback failed" : "interrupted lock acquisition");
+	expect(new Set(paths).size).toBe(4);
+	expect(paths).toEqual([...paths].sort());
+	expect(paths.filter(existsSync)).toEqual(failures === 2 ? [paths[1]!] : []);
+	lock().releaseSync();
+	expect(paths.some(existsSync)).toBe(false);
+});
 
 test("absent-path artifact cleanup and managed fresh publication serialize on the canonical path lock", async () => {
 	const { agentDir, cwd, file, sessionId } = await transcript();
