@@ -181,10 +181,7 @@ function createNamespaceReservation(state: OpenedArtifactNamespace): NamespaceRe
 			// A stale handle may have been idle since open. Check its current counter
 			// before admitting recovery; reserve revalidates it under retained authority.
 			preflightArtifactReservation(state.control, count, generation);
-			const retained = state.parent.retainExistingSubtree(
-				`${DIRECTORY}/control`,
-				state.control.subtreeRootAuthority,
-			);
+			const retained = state.parent.retainArtifactNamespaceCounter(state.control.subtreeRootAuthority);
 			try {
 				if (!sameDirectoryRoot(retained.subtreeRootAuthority, state.binding.control))
 					throw new Error("artifact_namespace_mismatch");
