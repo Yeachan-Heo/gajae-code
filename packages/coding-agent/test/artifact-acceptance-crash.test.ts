@@ -148,7 +148,7 @@ describe.skipIf(process.platform !== "linux")("private artifact acceptance crash
 					transaction,
 				});
 				expect(await evidence(original)).toEqual(before);
-				if (accepted) expect(await evidence([commit])).toEqual(receipt);
+				if (receipt) expect(await evidence([commit])).toEqual(receipt);
 				else expect(fs.existsSync(commit)).toBe(false);
 			},
 			15000,
