@@ -60,26 +60,24 @@ function sameDirectoryRoot(left: ManagedDirectoryRoot, right: ManagedDirectoryRo
 interface OpenedArtifactNamespace {
 	readonly parent: ManagedSessionDescendantStore;
 	readonly binding: ArtifactNamespaceBinding;
+	readonly root: ManagedSessionDescendantStore;
 	readonly control: ManagedSessionDescendantStore;
 	readonly data: ManagedSessionDescendantStore;
 	readonly check: (includeControl?: boolean) => void;
 }
 
-function openValidatedArtifactNamespace(
+/** Shared markers, generation and counter checks. Never opens writable authority. */
+function inspectArtifactNamespaceLayout(
 	parent: ManagedSessionDescendantStore,
 	binding: ArtifactNamespaceBinding,
 ): OpenedArtifactNamespace {
-	parent.assertArtifactNamespaceOwner();
 	const owner = parent.subtreeRootAuthority;
 	if (!sameDirectoryRoot(binding.owner, owner)) throw new Error("artifact_namespace_mismatch");
-	// Opening writable Linux authority may reap old recovery files. First prove
-	// both markers and directory identities using only read-only capabilities.
 	const { generation } = binding;
 	const root = inspectDirectory(parent, DIRECTORY, binding.root);
 	const data = inspectDirectory(root, "payload", binding.payload);
 	let control: ManagedSessionDescendantStore | undefined;
 	const check = (includeControl = true): void => {
-		parent.assertArtifactNamespaceOwner();
 		if (!sameDirectoryRoot(binding.owner, parent.subtreeRootAuthority))
 			throw new Error("artifact_namespace_mismatch");
 		checkMarker(parent, ISSUANCE, generation);
@@ -95,7 +93,37 @@ function openValidatedArtifactNamespace(
 	inspectArtifactIdControl(opened, generation);
 	control = opened;
 	check();
-	return { parent, binding, control: opened, data, check };
+	return { parent, binding, root, control: opened, data, check };
+}
+
+function openValidatedArtifactNamespace(
+	parent: ManagedSessionDescendantStore,
+	binding: ArtifactNamespaceBinding,
+): OpenedArtifactNamespace {
+	parent.assertArtifactNamespaceOwner();
+	// Opening writable Linux authority may reap old recovery files. First prove
+	// both markers and directory identities using only read-only capabilities.
+	const state = inspectArtifactNamespaceLayout(parent, binding);
+	const check = (includeControl = true): void => {
+		parent.assertArtifactNamespaceOwner();
+		state.check(includeControl);
+	};
+	parent.assertArtifactNamespaceOwner();
+	return { ...state, check };
+}
+
+/**
+ * Offline worker verification only. The caller supplies a read-only store whose
+ * expected identity is binding.owner; no writable or recovery capability is opened.
+ */
+export function verifyReadOnlyArtifactNamespace(
+	parent: ManagedSessionDescendantStore,
+	binding: ArtifactNamespaceBinding,
+): void {
+	const state = inspectArtifactNamespaceLayout(parent, binding);
+	state.control.close();
+	state.data.close();
+	state.root.close();
 }
 
 /**

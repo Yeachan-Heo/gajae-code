@@ -14,7 +14,11 @@ import {
 	validateArtifactGroupIdentity,
 	verifyArtifactMembership,
 } from "./artifact-group-record";
-import { type ArtifactNamespaceBinding, openArtifactNamespace } from "./artifact-namespace";
+import {
+	type ArtifactNamespaceBinding,
+	openArtifactNamespace,
+	verifyReadOnlyArtifactNamespace,
+} from "./artifact-namespace";
 import { type ManagedDirectoryRoot, ManagedSessionDescendantStore } from "./managed-session-storage";
 
 /** Offline, retained Linux only. A null slot consumes an ID without publishing a body. */
@@ -117,13 +121,13 @@ function checkBucket(payload: ManagedSessionDescendantStore, key: string, bucket
 	if (current?.dev !== expected.dev || current.ino !== expected.ino) throw new Error("artifact_bucket_changed");
 }
 
-/** Exact reads only inspect existing buckets. Never create paths or fall back to legacy files. */
-export function readCommittedArtifact(
+function readCommittedArtifactCore(
 	parent: ManagedSessionDescendantStore,
 	binding: ArtifactNamespaceBinding,
 	id: number,
+	verifyNamespace: () => void,
 ): { item: ArtifactGroupItem; bytes: Uint8Array } | null {
-	openArtifactNamespace(parent, binding).close();
+	verifyNamespace();
 	const payload = readOnlyChild(parent, binding.payload);
 	try {
 		const root = payload.inspectArtifactBucket(bucketPath(id));
@@ -169,8 +173,29 @@ export function readCommittedArtifact(
 		}
 	} finally {
 		payload.close();
-		openArtifactNamespace(parent, binding).close();
+		verifyNamespace();
 	}
+}
+
+/** Exact reads only inspect existing buckets. Never create paths or fall back to legacy files. */
+export function readCommittedArtifact(
+	parent: ManagedSessionDescendantStore,
+	binding: ArtifactNamespaceBinding,
+	id: number,
+): { item: ArtifactGroupItem; bytes: Uint8Array } | null {
+	return readCommittedArtifactCore(parent, binding, id, () => openArtifactNamespace(parent, binding).close());
+}
+
+/**
+ * Offline worker read path. The caller holds only a trusted binding and a read-only
+ * store opened with binding.owner as the expected identity; never an owner capability.
+ */
+export function readCommittedArtifactReadOnly(
+	parent: ManagedSessionDescendantStore,
+	binding: ArtifactNamespaceBinding,
+	id: number,
+): { item: ArtifactGroupItem; bytes: Uint8Array } | null {
+	return readCommittedArtifactCore(parent, binding, id, () => verifyReadOnlyArtifactNamespace(parent, binding));
 }
 
 function inspectArtifactGroupStateVerified(
