@@ -892,18 +892,59 @@ export function listManagedCandidates(scope: ManagedScope): ManagedCandidateList
 			visible.some(candidate => candidate.provenance === "v2") &&
 			visible.some(candidate => candidate.provenance === "legacy");
 		const receiptSources = pairable ? committedReceiptSources(scope) : new Map<string, string | null>();
+		const pendingHistoricalReceipts: Array<{ listed: ListedManagedCandidate; source: ManagedCandidate }> = [];
 		for (const source of pairable ? visible : []) {
 			if (source.provenance !== "legacy") continue;
 			const sourceKey = receiptSourceKey(source);
-			if (receiptSources !== undefined && !receiptSources.has(sourceKey)) continue;
-			const indexedReceiptPath = receiptSources?.get(sourceKey);
-			if (receiptSources !== undefined && (indexedReceiptPath === undefined || indexedReceiptPath === null))
+			if (receiptSources !== undefined) {
+				if (!receiptSources.has(sourceKey)) continue;
+				const indexedReceiptPath = receiptSources.get(sourceKey);
+				if (indexedReceiptPath === undefined || indexedReceiptPath === null) continue;
+				const bound = digested(source);
+				if (!bound) continue;
+				const destinationPath = receiptDestinationPath(indexedReceiptPath);
+				if (destinationPath !== undefined) {
+					receipts.set(source, { source: bound, destinationPath, receiptPath: indexedReceiptPath });
+				}
 				continue;
+			}
 			const bound = digested(source);
 			if (!bound) continue;
-			const receiptPath = indexedReceiptPath ?? committedReceiptPath(scope, bound);
-			const destinationPath = receiptDestinationPath(receiptPath);
-			if (destinationPath !== undefined) receipts.set(source, { source: bound, destinationPath, receiptPath });
+			const directReceiptPath = committedReceiptPath(scope, bound);
+			if (directReceiptPath !== undefined) {
+				const destinationPath = receiptDestinationPath(directReceiptPath);
+				if (destinationPath !== undefined) {
+					receipts.set(source, { source: bound, destinationPath, receiptPath: directReceiptPath });
+				}
+				continue;
+			}
+			// Historical serial names are only needed when a matching v2 destination is visible.
+			if (
+				receiptDevicePlatform(scope) === "win32" &&
+				visible.some(
+					candidate =>
+						candidate.provenance === "v2" &&
+						candidate.sessionId === source.sessionId &&
+						path.resolve(candidate.path) ===
+							path.resolve(path.join(scope.directoryPath, path.basename(source.path))),
+				)
+			) {
+				pendingHistoricalReceipts.push({ listed: source, source: bound });
+			}
+		}
+		if (pendingHistoricalReceipts.length > 0) {
+			const discovered = discoverCommittedReceiptPaths(
+				scope,
+				pendingHistoricalReceipts.map(item => item.source),
+			);
+			for (const item of pendingHistoricalReceipts) {
+				const receiptPath = discovered.get(receiptSourceKey(item.source));
+				if (receiptPath === undefined || receiptPath === null) continue;
+				const destinationPath = receiptDestinationPath(receiptPath);
+				if (destinationPath !== undefined) {
+					receipts.set(item.listed, { source: item.source, destinationPath, receiptPath });
+				}
+			}
 		}
 		const migratedTo = (source: ListedManagedCandidate, destination: ListedManagedCandidate): boolean => {
 			const receipt = receipts.get(source);
@@ -1144,7 +1185,7 @@ function validatedCommittedReceiptWindowsRebinding(
 }
 
 /** Resolve a committed receipt by its current name, falling back to the base sign-extended Windows name. */
-function committedReceiptPath(scope: ManagedScope, candidate: ManagedCandidate): string {
+function committedReceiptPath(scope: ManagedScope, candidate: ManagedCandidate): string | undefined {
 	const current = receiptPathFor(scope, candidate);
 	if (fs.existsSync(current)) return current;
 	const legacyOperation = legacyStableOperationName(candidate);
@@ -1152,7 +1193,7 @@ function committedReceiptPath(scope: ManagedScope, candidate: ManagedCandidate):
 		const legacy = receiptPathFor(scope, candidate, "committed", legacyOperation);
 		if (fs.existsSync(legacy)) return legacy;
 	}
-	return current;
+	return undefined;
 }
 
 /** Destination path a readable receipt names, or `undefined` when the receipt cannot match any destination. */
@@ -1181,12 +1222,112 @@ const RECEIPT_INDEX_MAX_BYTES = 16 * 1024 * 1024;
  * entry spelled differently. Returns `undefined` when the receipts directory
  * exists but cannot be enumerated, or when it holds more than
  * {@link RECEIPT_INDEX_MAX_ENTRIES} entries or {@link RECEIPT_INDEX_MAX_BYTES}
- * of regular files; every legacy candidate then looks up its receipt by name
- * without the index having opened any receipt file first. The names are listed
- * in full first: Bun's `opendirSync` reads the whole directory on its first
- * `readSync`, so a partial listing would cost the same.
+ * of regular files; every legacy candidate then looks up its receipt by name,
+ * and a Windows serial-rebound receipt that misses that name is discovered when
+ * a matching v2 destination is visible. The names are listed in full first:
+ * Bun's `opendirSync` reads the whole directory on its first `readSync`, so a
+ * partial listing would cost the same.
  */
 type CommittedReceiptSourceIndex = ReadonlyMap<string, string | null>;
+
+function committedReceiptSourceIndexKey(
+	record: CommittedReceiptRecordShape,
+	platform: NodeJS.Platform,
+	expectedScope: string,
+): string | undefined {
+	if (
+		record.schemaVersion !== 2 ||
+		record.state !== "committed" ||
+		record.policy !== "copy-retain" ||
+		record.scope !== expectedScope
+	)
+		return undefined;
+	const provenance = parseReceiptSourceVolumeGuid(record, platform);
+	if (provenance === undefined) return undefined;
+	const source = record.source;
+	const recorded = source?.identity;
+	let dev = canonicalPersistedReceiptDevice(recorded?.dev, platform);
+	if (dev === undefined) return undefined;
+	if (provenance.present) {
+		const rebound = validatedCommittedReceiptWindowsRebinding(record, platform);
+		if (!rebound) return undefined;
+		dev = rebound.sourceDev;
+	}
+	return JSON.stringify([source?.path, dev, recorded?.ino, recorded?.size, recorded?.mtimeNs]);
+}
+
+/**
+ * Discover committed receipts under a historical Windows device serial for
+ * legacy candidates whose current-device receipt name does not exist.
+ */
+function discoverCommittedReceiptPaths(
+	scope: ManagedScope,
+	sources: readonly ManagedCandidate[],
+): ReadonlyMap<string, string | null> {
+	const discovered = new Map<string, string | null>();
+	if (sources.length === 0) return discovered;
+	const platform = receiptDevicePlatform(scope);
+	if (platform !== "win32") return discovered;
+	const expectedScope = scopeDigest(scope.platform, scope.canonicalCwd);
+	const targetsByPath = new Map<
+		string,
+		Array<{ readonly sourceKey: string; readonly ino: string; readonly size: number; readonly mtimeNs: string }>
+	>();
+	for (const source of sources) {
+		const target = {
+			sourceKey: receiptSourceKey(source),
+			ino: String(source.identity.ino),
+			size: source.identity.size,
+			mtimeNs: String(source.identity.mtimeNs),
+		};
+		const list = targetsByPath.get(source.path);
+		if (list !== undefined) list.push(target);
+		else targetsByPath.set(source.path, [target]);
+	}
+	const directory = path.join(managedInternalDirectory(scope), MANAGED_RECEIPTS_DIRECTORY);
+	let names: string[];
+	try {
+		names = fs.readdirSync(directory);
+	} catch {
+		return discovered;
+	}
+	for (const name of names) {
+		if (!/^[a-f0-9]{64}\.json$/iu.test(name)) continue;
+		const entry = path.join(directory, name);
+		let size: number;
+		try {
+			const stat = fs.lstatSync(entry);
+			if (!stat.isFile()) continue;
+			size = stat.size;
+		} catch {
+			continue;
+		}
+		if (size > RECEIPT_INDEX_MAX_BYTES) continue;
+		let record: CommittedReceiptRecordShape;
+		try {
+			const value: unknown = JSON.parse(captureManagedFileNoFollowBounded(entry, size).bytes.toString("utf8"));
+			if (!value || typeof value !== "object") continue;
+			record = value as CommittedReceiptRecordShape;
+		} catch {
+			continue;
+		}
+		const sourcePath = record.source?.path;
+		if (typeof sourcePath !== "string") continue;
+		const targetList = targetsByPath.get(sourcePath);
+		if (targetList === undefined) continue;
+		const recorded = record.source?.identity;
+		const target = targetList.find(
+			item => recorded?.ino === item.ino && recorded?.size === item.size && recorded?.mtimeNs === item.mtimeNs,
+		);
+		if (target === undefined) continue;
+		const key = committedReceiptSourceIndexKey(record, platform, expectedScope);
+		if (key === undefined || key !== target.sourceKey) continue;
+		const existing = discovered.get(target.sourceKey);
+		if (existing === undefined) discovered.set(target.sourceKey, entry);
+		else if (existing !== entry) discovered.set(target.sourceKey, null);
+	}
+	return discovered;
+}
 
 function committedReceiptSources(scope: ManagedScope): CommittedReceiptSourceIndex | undefined {
 	const keys = new Map<string, string | null>();
@@ -1220,27 +1361,8 @@ function committedReceiptSources(scope: ManagedScope): CommittedReceiptSourceInd
 		try {
 			const value: unknown = JSON.parse(captureManagedFileNoFollowBounded(entry, size).bytes.toString("utf8"));
 			if (!value || typeof value !== "object") continue;
-			const record = value as CommittedReceiptRecordShape;
-			if (
-				record.schemaVersion !== 2 ||
-				record.state !== "committed" ||
-				record.policy !== "copy-retain" ||
-				record.scope !== expectedScope
-			) {
-				continue;
-			}
-			const provenance = parseReceiptSourceVolumeGuid(record, platform);
-			if (provenance === undefined) continue;
-			const source = record.source;
-			const recorded = source?.identity;
-			let dev = canonicalPersistedReceiptDevice(recorded?.dev, platform);
-			if (dev === undefined) continue;
-			if (provenance.present) {
-				const rebound = validatedCommittedReceiptWindowsRebinding(record, platform);
-				if (!rebound) continue;
-				dev = rebound.sourceDev;
-			}
-			const key = JSON.stringify([source?.path, dev, recorded?.ino, recorded?.size, recorded?.mtimeNs]);
+			const key = committedReceiptSourceIndexKey(value as CommittedReceiptRecordShape, platform, expectedScope);
+			if (key === undefined) continue;
 			if (!keys.has(key)) keys.set(key, entry);
 			else if (keys.get(key) !== entry) keys.set(key, null);
 		} catch (error) {

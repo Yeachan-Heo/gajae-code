@@ -1804,6 +1804,95 @@ describe("managed session Windows durability", () => {
 		}
 	});
 
+	it("pairs a committed migration across a verified Windows serial change when the receipt index is disabled", async () => {
+		const { cwd, sessionsRoot, scope } = await fixture();
+		const legacy = legacyDirectory(sessionsRoot, cwd);
+		const sourcePath = path.join(legacy, "serial-index-disabled.jsonl");
+		const destinationPath = path.join(scope.directoryPath, "serial-index-disabled.jsonl");
+		await fs.mkdir(legacy, { recursive: true });
+		await fs.mkdir(scope.directoryPath, { recursive: true });
+		const bytes = transcript("serial-index-disabled", cwd);
+		await Bun.write(sourcePath, bytes);
+		await Bun.write(destinationPath, bytes);
+		const volume = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		const rawLstat = syncFs.lstatSync.bind(syncFs);
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = rawLstat(pathname, { bigint: true }) as syncFs.BigIntStats;
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: `${volume}\\sessions`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		const canonicalIdentity = native.canonicalExistingDirectoryIdentity;
+		const canonical = vi.spyOn(native, "canonicalExistingDirectoryIdentity").mockImplementation(pathname => {
+			const identity = canonicalIdentity(pathname);
+			return identity.ok ? { ...identity, platform: "win32" } : identity;
+		});
+		try {
+			const source = inspectCandidate(sourcePath, "legacy");
+			const destination = inspectCandidate(destinationPath, "v2");
+			if ("code" in source || "code" in destination) throw new Error("Expected inspected receipt candidates");
+			const winScope = { ...scope, platform: "win32" as const };
+			const oldDev = source.identity.dev - 1n;
+			const oldSource = { ...source, identity: { ...source.identity, dev: oldDev } };
+			const receipt = receiptPathFor(winScope, oldSource, "committed");
+			await fs.mkdir(path.dirname(receipt), { recursive: true });
+			await Bun.write(
+				receipt,
+				`${JSON.stringify({
+					schemaVersion: 2,
+					state: "committed",
+					policy: "copy-retain",
+					scope: scopeDigest("win32", winScope.canonicalCwd),
+					sourceVolumeGuid: volume,
+					source: {
+						path: source.path,
+						sessionId: source.sessionId,
+						header: { id: source.sessionId, cwd: source.cwd },
+						identity: {
+							dev: oldDev.toString(),
+							ino: source.identity.ino.toString(),
+							size: source.identity.size,
+							mtimeNs: source.identity.mtimeNs.toString(),
+						},
+						sha256: source.identity.sha256,
+					},
+					destination: {
+						path: destination.path,
+						sessionId: destination.sessionId,
+						header: { id: destination.sessionId, cwd: destination.cwd },
+						identity: {
+							dev: oldDev.toString(),
+							ino: destination.identity.ino.toString(),
+							size: destination.identity.size,
+							mtimeNs: destination.identity.mtimeNs.toString(),
+						},
+						sha256: destination.identity.sha256,
+					},
+					artifactManifest: [],
+				})}\n`,
+			);
+			const filler = path.join(path.dirname(receipt), "oversized-index-filler.bin");
+			await Bun.write(filler, "");
+			await fs.truncate(filler, 16 * 1024 * 1024 + 1);
+			expect(receiptMatches(receipt, source, destination, winScope)).toBe(true);
+			const listed = listManagedCandidates(winScope);
+			expect(listed.kind).toBe("complete");
+			if (listed.kind !== "complete") return;
+			expect(
+				listed.owned.map(candidate => [candidate.provenance, candidate.path, candidate.migrationState]),
+			).toEqual([["v2", destination.path, "migrated_v2"]]);
+		} finally {
+			canonical.mockRestore();
+			ManagedSessionScopeTestHooks.platform = undefined;
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
+		}
+	});
+
 	it("keeps a GUID-bearing committed migration paired after the destination appends", async () => {
 		const { cwd, sessionsRoot, scope } = await fixture();
 		const legacy = legacyDirectory(sessionsRoot, cwd);
