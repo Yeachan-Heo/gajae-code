@@ -213,6 +213,8 @@ Prompt selection:
 - short UI summary: `compaction-short-summary.md`
 - handoff document: `handoff-document.md` (used by `generateHandoff(...)`, not serialized compaction)
 
+The first-compaction and iterative prompts state the computed whole-summary token limit and a `Verified findings` limit capped at 25% of that budget. When a generated or previous summary is still over budget, the safety net keeps the newest whole findings entries within that share and drops the oldest with a single omission note instead of failing compaction; the remaining budget stays available to the other sections.
+
 The first-compaction, iterative, split-turn and handoff formats each record the user's language: a `User language:` line under `Constraints & Preferences`, or a `User Language` section in the split-turn prefix summary. A summary replaces the user's own messages, so this line is what the system prompt's `<response-language>` rule reads once no user message is left in context. It sits below `## Goal` because the display summary is the first paragraph of the stored summary.
 
 A split turn that directly follows a compaction is merged into the previous summary, whose format preserves the recorded language, so it survives when the turn prefix has no user-written message. Summaries written before this line existed record no language; the system prompt then falls back to the user's words the summary quotes, or the agent's earlier replies in view.

@@ -873,9 +873,25 @@ export function findCutPoint(
 // Summarization
 // ============================================================================
 
-const SUMMARIZATION_PROMPT = prompt.render(compactionSummaryPrompt);
+const VERIFIED_FINDINGS_TOKEN_SHARE = 0.25;
 
-const UPDATE_SUMMARIZATION_PROMPT = prompt.render(compactionUpdateSummaryPrompt);
+/**
+ * Token share reserved for `Verified findings` in a summary budget. The same number is rendered
+ * into the summary prompts and used by the safety-net trimming so prompt and code agree.
+ */
+function verifiedFindingsTokenBudget(summaryTokenBudget: number): number {
+	if (!Number.isFinite(summaryTokenBudget) || summaryTokenBudget <= 0) return 0;
+	return Math.floor(summaryTokenBudget * VERIFIED_FINDINGS_TOKEN_SHARE);
+}
+
+interface SummaryPromptLimits {
+	summaryTokens: number;
+	verifiedFindingsTokens: number;
+}
+
+function summaryPromptLimits(summaryTokens: number): SummaryPromptLimits {
+	return { summaryTokens, verifiedFindingsTokens: verifiedFindingsTokenBudget(summaryTokens) };
+}
 
 const ADDITIONAL_FOCUS_SLOT = "\uE000";
 const ADDITIONAL_CONTEXT_SLOT = "\uE001";
@@ -897,8 +913,14 @@ function baseSummaryPrompt(
 	previousSummary: string | undefined,
 	promptOverride: string | undefined,
 	customInstructions: string | undefined,
+	limits: SummaryPromptLimits,
 ): string {
-	const base = promptOverride || (previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT);
+	const base =
+		promptOverride ||
+		prompt.render(previousSummary ? compactionUpdateSummaryPrompt : compactionSummaryPrompt, {
+			summaryTokenBudget: limits.summaryTokens,
+			verifiedFindingsTokenBudget: limits.verifiedFindingsTokens,
+		});
 	if (!customInstructions) return base;
 	// Template rendering normalizes whitespace and table rows, which would rewrite the caller's
 	// focus, so the template is rendered around a slot and the focus goes in verbatim.
@@ -1175,6 +1197,26 @@ function summaryRequestBudgets(
 }
 
 /**
+ * Render the summary prompt with the token limits derived from the request budget. Prompt
+ * overhead is measured with the largest budget numbers the request could use, so the added limit
+ * text is included in the overhead calculation without a prompt-budget fixed-point loop.
+ */
+function resolveSummaryPromptAndBudgets(
+	buildPrompt: (limits: SummaryPromptLimits) => string,
+	measurePromptTokens: (basePrompt: string) => number,
+	model: Model,
+	requestedOutputTokens: number,
+): { basePrompt: string; budgets: SummaryRequestBudgets } | undefined {
+	const maxRequestedTokens = Number.isFinite(requestedOutputTokens)
+		? Math.max(1, Math.floor(requestedOutputTokens))
+		: 1;
+	const measurementPrompt = buildPrompt(summaryPromptLimits(maxRequestedTokens));
+	const budgets = summaryRequestBudgets(model, requestedOutputTokens, measurePromptTokens(measurementPrompt));
+	if (budgets === undefined) return undefined;
+	return { basePrompt: buildPrompt(summaryPromptLimits(budgets.maxTokens)), budgets };
+}
+
+/**
  * Final safety guard before dispatch: verify the fully assembled summarization request
  * (system prompt + prompt text with safety margin + output cap) fits the model context window.
  */
@@ -1441,20 +1483,127 @@ function preserveRecordedUserLanguage(summary: string, previousSummary: string |
 }
 
 const VERIFIED_FINDINGS_HEADING = /^Verified[ \t]+findings$/i;
+const VERIFIED_FINDINGS_OMISSION_NOTE = "Older Verified findings omitted to fit the summary budget.";
+const VERIFIED_FINDINGS_ENTRY_START = /^([ \t]*)(?:[-*+]|\d+[.)])[ \t]+/;
+
+interface VerifiedFindingsSection {
+	start: number;
+	end: number;
+	rawText: string;
+	headingLine: string;
+	preamble: string;
+	entries: string[];
+	hadOmissionNote: boolean;
+}
+
+interface FindingsLine {
+	start: number;
+	fullEnd: number;
+	text: string;
+}
+
+function splitFindingsBodyLines(text: string): FindingsLine[] {
+	const lines: FindingsLine[] = [];
+	let offset = 0;
+	for (const rawLine of text.split("\n")) {
+		const lineText = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		lines.push({
+			start: offset,
+			fullEnd: Math.min(offset + rawLine.length + 1, text.length),
+			text: lineText,
+		});
+		offset += rawLine.length + 1;
+	}
+	return lines;
+}
+
+function sliceFindingsLines(
+	bodyText: string,
+	lines: readonly FindingsLine[],
+	startLine: number,
+	endLine: number,
+	trim: "both" | "trailing",
+): string {
+	let out = "";
+	for (let i = startLine; i < endLine; i++) {
+		const line = lines[i];
+		if (line.text.trim() === VERIFIED_FINDINGS_OMISSION_NOTE) continue;
+		out += bodyText.slice(line.start, line.fullEnd);
+	}
+	return trim === "both" ? out.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "") : out.replace(/[ \t\r\n]+$/, "");
+}
+
+function parseVerifiedFindingsBody(bodyText: string): {
+	preamble: string;
+	entries: string[];
+	hadOmissionNote: boolean;
+} {
+	const lines = splitFindingsBodyLines(bodyText);
+	const hadOmissionNote = lines.some(line => line.text.trim() === VERIFIED_FINDINGS_OMISSION_NOTE);
+	const candidates: Array<{ line: number; indent: number }> = [];
+	let fence: { char: string; length: number } | undefined;
+	for (let i = 0; i < lines.length; i++) {
+		const lineText = lines[i].text;
+		const fenceMarker = MARKDOWN_FENCE.exec(lineText);
+		if (fence) {
+			if (
+				fenceMarker &&
+				fenceMarker[1][0] === fence.char &&
+				fenceMarker[1].length >= fence.length &&
+				fenceMarker[2].trim() === ""
+			) {
+				fence = undefined;
+			}
+			continue;
+		}
+		if (fenceMarker) {
+			fence = { char: fenceMarker[1][0], length: fenceMarker[1].length };
+			continue;
+		}
+		if (/^[ \t]*>/.test(lineText)) continue;
+		const entryMatch = VERIFIED_FINDINGS_ENTRY_START.exec(lineText);
+		if (entryMatch && entryMatch[1].length <= 3) candidates.push({ line: i, indent: entryMatch[1].length });
+	}
+	const topIndent = candidates.reduce((min, candidate) => Math.min(min, candidate.indent), Infinity);
+	const entryStarts = candidates.filter(candidate => candidate.indent === topIndent).map(candidate => candidate.line);
+	if (entryStarts.length === 0) {
+		const content = sliceFindingsLines(bodyText, lines, 0, lines.length, "both");
+		return { preamble: "", entries: content ? [content] : [], hadOmissionNote };
+	}
+	const preamble = sliceFindingsLines(bodyText, lines, 0, entryStarts[0], "both");
+	const entries: string[] = [];
+	for (let i = 0; i < entryStarts.length; i++) {
+		const start = entryStarts[i];
+		const end = i + 1 < entryStarts.length ? entryStarts[i + 1] : lines.length;
+		const entry = sliceFindingsLines(bodyText, lines, start, end, "trailing");
+		if (entry.trim()) entries.push(entry);
+	}
+	return { preamble, entries, hadOmissionNote };
+}
 
 /**
- * Every `Verified findings` section in a stored summary. The update prompt requires carrying
- * these entries forward, so clipping a previous summary must keep them intact. Headings inside
- * code fences or blockquotes are not sections.
+ * Every `Verified findings` section in a stored summary, with its list entries split out. Headings
+ * inside code fences or blockquotes are not sections; entries may span multiple lines and several
+ * findings sections may be present.
  */
-function findVerifiedFindingsSections(summary: string): string[] {
-	const sections: string[] = [];
+function parseVerifiedFindingsSections(summary: string): VerifiedFindingsSection[] {
+	const sections: VerifiedFindingsSection[] = [];
 	let fence: { char: string; length: number } | undefined;
-	let active: { start: number; headingLevel: number } | undefined;
+	let active: { start: number; bodyStart: number; headingLevel: number; headingLine: string } | undefined;
 	const closeActive = (end: number) => {
 		if (!active) return;
-		const text = summary.slice(active.start, end).replace(/[ \t\n\r]+$/, "");
-		if (text) sections.push(text);
+		const rawText = summary.slice(active.start, end).replace(/[ \t\n\r]+$/, "");
+		if (rawText) {
+			const bodyText = summary.slice(active.bodyStart, end);
+			const parsed = parseVerifiedFindingsBody(bodyText);
+			sections.push({
+				start: active.start,
+				end,
+				rawText,
+				headingLine: active.headingLine,
+				...parsed,
+			});
+		}
 		active = undefined;
 	};
 	let offset = 0;
@@ -1485,7 +1634,12 @@ function findVerifiedFindingsSections(summary: string): string[] {
 		const title = heading[2].replace(/[ \t]+#+$/, "").trim();
 		if (active && level <= active.headingLevel) closeActive(index);
 		if (!active && VERIFIED_FINDINGS_HEADING.test(title)) {
-			active = { start: index, headingLevel: level };
+			active = {
+				start: index,
+				bodyStart: Math.min(index + rawLine.length + 1, summary.length),
+				headingLevel: level,
+				headingLine: line,
+			};
 		}
 	}
 	closeActive(summary.length);
@@ -1509,38 +1663,146 @@ function summarySectionsPreserved(bounded: string, sections: readonly string[]):
 	return true;
 }
 
+function stripVerifiedFindingsSections(summary: string, sections: readonly VerifiedFindingsSection[]): string {
+	let rest = summary;
+	for (let i = sections.length - 1; i >= 0; i--) {
+		rest = `${rest.slice(0, sections[i].start)}${rest.slice(sections[i].end)}`;
+	}
+	return rest;
+}
+
+interface FittedVerifiedFindings {
+	text: string;
+	changed: boolean;
+}
+
+/**
+ * Keep the newest whole `Verified findings` entries that fit `maxTokens`, dropping the earliest
+ * entries first and truncating the newest only when it alone exceeds the budget. Findings are
+ * unverified notes, so dropping them must never fail compaction.
+ */
+function fitVerifiedFindingsToTokenBudget(
+	sections: readonly VerifiedFindingsSection[],
+	summary: string,
+	maxTokens: number,
+): FittedVerifiedFindings {
+	if (sections.length === 0) return { text: "", changed: false };
+	const eol = summary.includes("\r\n") ? "\r\n" : "\n";
+	const originalText = sections.map(section => section.rawText).join(eol + eol);
+	if (estimateTextTokensHeuristic(originalText) <= maxTokens) {
+		return { text: originalText, changed: false };
+	}
+	if (maxTokens <= 0) return { text: "", changed: true };
+
+	const flat: Array<{ sectionIndex: number; entryIndex: number }> = [];
+	for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
+		for (let entryIndex = 0; entryIndex < sections[sectionIndex].entries.length; entryIndex++) {
+			flat.push({ sectionIndex, entryIndex });
+		}
+	}
+	if (flat.length === 0) {
+		return { text: truncateTextToTokens(originalText, maxTokens), changed: true };
+	}
+	const hadOmissionNote = sections.some(section => section.hadOmissionNote);
+	const assemble = (
+		keepCount: number,
+		includeNote: boolean,
+		override?: { sectionIndex: number; entryIndex: number; text: string },
+	): string => {
+		const firstKept = flat.length - keepCount;
+		const keptBySection = sections.map(() => [] as string[]);
+		for (let i = firstKept; i < flat.length; i++) {
+			const ref = flat[i];
+			const original = sections[ref.sectionIndex].entries[ref.entryIndex];
+			const entryText =
+				override && override.sectionIndex === ref.sectionIndex && override.entryIndex === ref.entryIndex
+					? override.text
+					: original;
+			keptBySection[ref.sectionIndex].push(entryText);
+		}
+		const pieces: string[] = [];
+		let noteAdded = false;
+		for (let sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
+			const section = sections[sectionIndex];
+			const keptEntries = keptBySection[sectionIndex].filter(entry => entry.trim().length > 0);
+			if (keptEntries.length === 0 && !section.preamble) continue;
+			const parts: string[] = [];
+			if (includeNote && !noteAdded) {
+				parts.push(VERIFIED_FINDINGS_OMISSION_NOTE);
+				noteAdded = true;
+			}
+			if (section.preamble) parts.push(section.preamble);
+			for (const entry of keptEntries) parts.push(entry);
+			const body = parts.join(eol);
+			pieces.push(body ? `${section.headingLine}${eol}${body}` : section.headingLine);
+		}
+		return pieces.join(eol + eol);
+	};
+
+	const allKept = assemble(flat.length, hadOmissionNote);
+	if (estimateTextTokensHeuristic(allKept) <= maxTokens) return { text: allKept, changed: true };
+
+	let bestText: string | undefined;
+	let low = 1;
+	let high = flat.length - 1;
+	while (low <= high) {
+		const mid = Math.floor((low + high) / 2);
+		const candidate = assemble(mid, true);
+		if (estimateTextTokensHeuristic(candidate) <= maxTokens) {
+			bestText = candidate;
+			low = mid + 1;
+		} else {
+			high = mid - 1;
+		}
+	}
+	if (bestText !== undefined) return { text: bestText, changed: true };
+
+	const newestRef = flat[flat.length - 1];
+	const newestEntry = sections[newestRef.sectionIndex].entries[newestRef.entryIndex];
+	const includeNote = flat.length > 1 || hadOmissionNote;
+	let entryBudget = maxTokens;
+	let truncated = truncateTextToTokens(newestEntry, entryBudget);
+	let candidate = assemble(1, includeNote, { ...newestRef, text: truncated });
+	for (let attempt = 0; attempt < 8 && estimateTextTokensHeuristic(candidate) > maxTokens; attempt++) {
+		const overflow = estimateTextTokensHeuristic(candidate) - maxTokens;
+		entryBudget = Math.max(1, entryBudget - overflow - 1);
+		truncated = truncateTextToTokens(newestEntry, entryBudget);
+		candidate = assemble(1, includeNote, { ...newestRef, text: truncated });
+	}
+	if (estimateTextTokensHeuristic(candidate) > maxTokens || !candidate.trim()) {
+		candidate = truncateTextToTokens(candidate || originalText, maxTokens);
+	}
+	return { text: candidate, changed: true };
+}
+
 /**
  * Cut a summary to `tokenBudget` like {@link boundTextToTokens}, but keep its recorded
- * `User language:` line (or legacy `## User Language` section, normalized) and, when asked,
- * every `Verified findings` section. The update copies that line forward, and when the
- * summarized turn holds no user text it is the only record of the user's language; a middle
- * cut must not drop it. Verified findings must survive a previous-summary cut too so the update
- * prompt can require preserving them.
+ * `User language:` line (or legacy `## User Language` section, normalized) and its `Verified findings`
+ * sections. Findings are unverified notes: when they exceed their share of the budget, whole oldest
+ * entries are dropped (with one omission note) so they never fail compaction or crowd out the rest.
  */
 function boundSummaryPreservingRequiredContentToTokens(
 	summary: string,
 	tokenBudget: number,
 	what: string,
 	purpose: string,
-	options?: { preserveVerifiedFindings?: boolean; verifiedFindingsOverflowMessage?: string },
 ): string {
-	const verifiedFindingsOverflowMessage =
-		options?.verifiedFindingsOverflowMessage ??
-		"Summarization failed: model context window cannot fit the previous summary Verified findings";
 	const bounded = boundTextToTokens(summary, tokenBudget, what, purpose);
 	if (bounded === summary) return summary;
+	if (tokenBudget <= 0) return bounded;
 	const recorded = findRecordedUserLanguage(summary);
-	const verifiedSections = options?.preserveVerifiedFindings ? findVerifiedFindingsSections(summary) : [];
+	const parsedSections = parseVerifiedFindingsSections(summary);
+	const verifiedSections = parsedSections.map(section => section.rawText);
+	const fittedFindings = fitVerifiedFindingsToTokenBudget(
+		parsedSections,
+		summary,
+		verifiedFindingsTokenBudget(tokenBudget),
+	);
 	const languagePreserved = !recorded || bounded.includes(recorded.needle);
 	const findingsPreserved = summarySectionsPreserved(bounded, verifiedSections);
-	if (languagePreserved && findingsPreserved) return bounded;
-	if (tokenBudget <= 0) return bounded;
+	if (languagePreserved && findingsPreserved && !fittedFindings.changed) return bounded;
 
-	const findingsText = verifiedSections.join("\n\n");
-	const findingsTokens = findingsText ? estimateTextTokensHeuristic(findingsText) : 0;
-	if (findingsTokens > tokenBudget) {
-		throw new Error(verifiedFindingsOverflowMessage);
-	}
+	const findingsText = fittedFindings.text;
 	// A persisted summary line is unbounded text. Give it at most half the summary budget and truncate
 	// it when needed so preserving it cannot defeat the bound or crowd out the rest.
 	let languageLine = recorded ? truncateTextToTokens(recorded.line, Math.max(1, Math.floor(tokenBudget / 2))) : "";
@@ -1559,18 +1821,31 @@ function boundSummaryPreservingRequiredContentToTokens(
 		mandatory = assembleMandatory(languageLine);
 	}
 	if (estimateTextTokensHeuristic(mandatory) > tokenBudget) {
-		if (findingsText) {
-			throw new Error(verifiedFindingsOverflowMessage);
-		}
-		return truncateTextToTokens(mandatory, tokenBudget);
+		mandatory = truncateTextToTokens(mandatory, tokenBudget);
 	}
-	if (!mandatory) return bounded;
+	const restSource = stripVerifiedFindingsSections(summary, parsedSections);
+	if (!mandatory) {
+		return boundTextToTokens(restSource, tokenBudget, what, purpose);
+	}
 	const kept = `${mandatory}\n\n`;
-	const restBudgetTokens = tokenBudget - estimateTextTokensHeuristic(kept);
-	const rest = restBudgetTokens > 0 ? boundTextToTokens(summary, restBudgetTokens, what, purpose) : "";
-	const assembled = rest ? `${kept}${rest}` : mandatory;
+	let restBudgetTokens = tokenBudget - estimateTextTokensHeuristic(kept);
+	let rest = restBudgetTokens > 0 ? boundTextToTokens(restSource, restBudgetTokens, what, purpose) : "";
+	let assembled = rest ? `${kept}${rest}` : mandatory;
+	for (let attempt = 0; attempt < 4 && estimateTextTokensHeuristic(assembled) > tokenBudget; attempt++) {
+		const overflow = estimateTextTokensHeuristic(assembled) - tokenBudget;
+		restBudgetTokens -= overflow + 1;
+		if (restBudgetTokens <= 0) {
+			rest = "";
+			assembled = mandatory;
+			break;
+		}
+		rest = boundTextToTokens(restSource, restBudgetTokens, what, purpose);
+		assembled = rest ? `${kept}${rest}` : mandatory;
+	}
 	if (estimateTextTokensHeuristic(assembled) <= tokenBudget) return assembled;
-	return findingsText ? mandatory : truncateTextToTokens(assembled, tokenBudget);
+	return estimateTextTokensHeuristic(mandatory) <= tokenBudget
+		? mandatory
+		: truncateTextToTokens(mandatory, tokenBudget);
 }
 
 function boundPreviousSummaryToTokens(summary: string, inputBudgetTokens: number): string {
@@ -1579,15 +1854,14 @@ function boundPreviousSummaryToTokens(summary: string, inputBudgetTokens: number
 		inputBudgetTokens,
 		"the previous summary",
 		"so this summarization request fits within the model context window",
-		{ preserveVerifiedFindings: true },
 	);
 }
 
 /**
  * Bound a generated summary to the model output budget. Both local and generic remote endpoints can
  * return more than requested (and preserving a persisted language line can add an unbounded value),
- * so the final summary is clipped instead of persisted over budget. Verified findings are preserved
- * too; a summary whose findings cannot fit fails explicitly instead of silently dropping them.
+ * so the final summary is clipped instead of persisted over budget. Verified findings are kept within
+ * their share by dropping oldest entries, never by failing compaction.
  */
 function boundSummaryToOutputBudgetToTokens(summary: string, maxTokens: number, what: string): string {
 	const bounded = boundSummaryPreservingRequiredContentToTokens(
@@ -1595,10 +1869,6 @@ function boundSummaryToOutputBudgetToTokens(summary: string, maxTokens: number, 
 		maxTokens,
 		what,
 		"to fit within the model output budget",
-		{
-			preserveVerifiedFindings: true,
-			verifiedFindingsOverflowMessage: `Summarization failed: model output budget cannot fit the Verified findings in ${what}`,
-		},
 	);
 	if (bounded) return bounded;
 	return truncateTextToTokens(summary, maxTokens);
@@ -1676,14 +1946,18 @@ export async function generateSummary(
 	assertEndpointConfiguration(options?.endpointConfiguration);
 
 	// Use update prompt if we have a previous summary, otherwise initial prompt
-	const basePrompt = baseSummaryPrompt(previousSummary, options?.promptOverride, customInstructions);
-	const minimumPromptTokens = summaryPromptOverheadTokens(basePrompt, options?.extraContext, Boolean(previousSummary));
-	const budgets = summaryRequestBudgets(model, Math.floor(0.8 * reserveTokens), minimumPromptTokens);
-	if (budgets === undefined) {
+	const resolvedPrompt = resolveSummaryPromptAndBudgets(
+		limits => baseSummaryPrompt(previousSummary, options?.promptOverride, customInstructions, limits),
+		basePrompt => summaryPromptOverheadTokens(basePrompt, options?.extraContext, Boolean(previousSummary)),
+		model,
+		Math.floor(0.8 * reserveTokens),
+	);
+	if (resolvedPrompt === undefined) {
 		throw new Error(
 			`Summarization failed: model context window ${model.contextWindow} cannot fit the summary prompt and output`,
 		);
 	}
+	const { basePrompt, budgets } = resolvedPrompt;
 	const { maxTokens, inputBudgetTokens } = budgets;
 
 	// Serialize conversation to text so model doesn't try to continue it
@@ -2665,7 +2939,8 @@ async function tryAnthropicNativeSummary(
 		previousKeptMessages = [],
 		settings,
 	} = preparation;
-	if (!options.systemPrompt || !shouldUseAnthropicNativeCompaction(model)) return undefined;
+	const systemPrompt = options.systemPrompt;
+	if (!systemPrompt || !shouldUseAnthropicNativeCompaction(model)) return undefined;
 	if (messagesToSummarize.length === 0 && turnPrefixMessages.length === 0) return undefined;
 
 	// The conversation as the model saw it: the previous summary message exactly as the
@@ -2674,7 +2949,6 @@ async function tryAnthropicNativeSummary(
 	if (previousSummaryMessage) nativeMessages.push(previousSummaryMessage, ...previousKeptMessages);
 	nativeMessages.push(...messagesToSummarize, ...turnPrefixMessages);
 
-	const basePrompt = baseSummaryPrompt(previousSummary, options.promptOverride, customInstructions);
 	const recordedUserLanguage = previousSummary ? findRecordedUserLanguage(previousSummary) : undefined;
 	const recordedLanguageLine = recordedUserLanguage
 		? truncateTextToTokens((options.obfuscateText ?? (text => text))(recordedUserLanguage.line), 128)
@@ -2698,7 +2972,6 @@ async function tryAnthropicNativeSummary(
 			escapeRecordedUserLanguageLine(recordedLanguageLine ?? ""),
 		);
 	}
-	const instructions = `${renderedWrapper}\n\n${basePrompt}`;
 
 	try {
 		// An update prompt without the summary it updates would let the reply overwrite it.
@@ -2706,27 +2979,36 @@ async function tryAnthropicNativeSummary(
 			throw new Error("Native compaction needs the previous summary message and the preparation has none");
 		}
 		const normalizedTools = normalizeTools(options.tools, options.intentTracing === true);
-		const minimumPromptTokens = estimateTextTokensHeuristic([
-			...options.systemPrompt,
-			instructions,
-			...(normalizedTools ?? []).map(
-				tool => `${tool.name}\n${tool.description ?? ""}\n${JSON.stringify(tool.parameters ?? {})}`,
-			),
-		]);
+		const resolvedPrompt = resolveSummaryPromptAndBudgets(
+			limits => baseSummaryPrompt(previousSummary, options.promptOverride, customInstructions, limits),
+			basePrompt => {
+				const instructions = `${renderedWrapper}\n\n${basePrompt}`;
+				return estimateTextTokensHeuristic([
+					...systemPrompt,
+					instructions,
+					...(normalizedTools ?? []).map(
+						tool => `${tool.name}\n${tool.description ?? ""}\n${JSON.stringify(tool.parameters ?? {})}`,
+					),
+				]);
+			},
+			model,
+			Math.floor(0.8 * settings.reserveTokens),
+		);
 		// The native request is an ordinary provider call: a zero or missing output cap
 		// would resolve to the model default, so derive a positive, model-bounded budget
 		// like the local path and leave compaction to it when none can fit.
-		const budgets = summaryRequestBudgets(model, Math.floor(0.8 * settings.reserveTokens), minimumPromptTokens);
-		if (budgets === undefined) {
+		if (resolvedPrompt === undefined) {
 			throw new Error(
 				`Native compaction failed: model context window ${model.contextWindow} cannot fit the summary prompt and output`,
 			);
 		}
+		const { budgets } = resolvedPrompt;
+		const instructions = `${renderedWrapper}\n\n${resolvedPrompt.basePrompt}`;
 		const { maxTokens } = budgets;
 		const native = await requestAnthropicNativeCompaction(
 			model,
 			{
-				systemPrompt: options.systemPrompt,
+				systemPrompt,
 				messages: normalizeMessagesForProvider(
 					await (options.requestConvertToLlm ?? options.convertToLlm ?? convertToLlm)(nativeMessages, signal),
 					model,
