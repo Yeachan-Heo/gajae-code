@@ -1647,6 +1647,67 @@ describe("update-cli managed notification recovery", () => {
 		expect(argv).toEqual([["/older/gjc", "daemon", "stop", "--all", "--force", "--json"]]);
 	});
 
+	it("serializes recovery intent publication and legacy retirement with startup recovery", async () => {
+		const root = await makeTempDir();
+		const settings = settingsWithAgentDir(root);
+		const stopEntered = Promise.withResolvers<void>();
+		const releaseStop = Promise.withResolvers<void>();
+		const calls: string[] = [];
+		const results = (["telegram", "discord", "slack"] as const).map(kind => ({
+			kind,
+			action: "stop",
+			ok: false,
+			before: legacyStopStatus(kind),
+			after: legacyStopStatus(kind),
+		}));
+		const retirement = runPreReplaceRetirementForTest(
+			"/older/gjc",
+			async args => {
+				if (args[1] === "daemon") {
+					calls.push("legacy-stop-start");
+					stopEntered.resolve();
+					await releaseStop.promise;
+					calls.push("legacy-stop-end");
+					return legacyStopFailureEnvelope(results);
+				}
+				return 0;
+			},
+			async () => false,
+			settings,
+		);
+		try {
+			await stopEntered.promise;
+			expect(await hasDaemonRecoveryIntent(settings)).toBe(true);
+			const recovery = recoverPendingDaemonRetirement(settings, {
+				stopDaemon: async () => {
+					calls.push("recovery-stop");
+				},
+				restartDaemon: async () => {
+					calls.push("recovery-restart");
+				},
+				recoverNotifications: async () => {
+					calls.push("recovery-recovery");
+				},
+			});
+			await Bun.sleep(200);
+			expect(calls).toEqual(["legacy-stop-start"]);
+			releaseStop.resolve();
+			await retirement;
+			await recovery;
+			expect(calls).toEqual([
+				"legacy-stop-start",
+				"legacy-stop-end",
+				"recovery-stop",
+				"recovery-restart",
+				"recovery-recovery",
+			]);
+			expect(await hasDaemonRecoveryIntent(settings)).toBe(false);
+		} finally {
+			releaseStop.resolve();
+			await retirement.catch(() => undefined);
+		}
+	});
+
 	it("rejects a zero-exit legacy stop without verified stopped final health", async () => {
 		const results = [
 			{

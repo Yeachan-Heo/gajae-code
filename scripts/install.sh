@@ -868,6 +868,30 @@ run_pre_publish_retirement() {
         fi
         return 1
     fi
+    # A legacy candidate cannot serialize intent publication and its raw daemon
+    # stop against startup recovery. Route retirement through any installed
+    # opt-out-aware runtime, whose --retire-only holds the shared lock across
+    # marker publication and daemon stop.
+    optout_runtime=""
+    if [ -n "${DEST_PATH:-}" ] && [ "$DEST_PATH" != "$dest" ] && [ -x "$DEST_PATH" ]; then
+        if runtime_supports_optout_recovery "$DEST_PATH"; then
+            optout_runtime="$DEST_PATH"
+        fi
+    fi
+    if [ -z "$optout_runtime" ]; then
+        installed_runtime=$(resolve_installed_gjc 2>/dev/null || true)
+        if [ -n "$installed_runtime" ] && [ "$installed_runtime" != "$dest" ]; then
+            if runtime_supports_optout_recovery "$installed_runtime"; then
+                optout_runtime="$installed_runtime"
+            fi
+        fi
+    fi
+    if [ -n "$optout_runtime" ]; then
+        if "$optout_runtime" update update-recovery --retire-only; then
+            return 0
+        fi
+        return 1
+    fi
     if ! resolve_pre_publish_recovery_runtime >/dev/null 2>&1; then
         if ! legacy_daemon_status_is_inactive "$dest"; then
             echo "Pre-publish daemon retirement failed for ${dest}: no installed gjc runtime supports update-recovery to restore a daemon stopped by legacy retirement, and a notification daemon is active." >&2
@@ -995,22 +1019,235 @@ resolve_rollback_recovery_runtime() {
     printf '%s\n' "$installed"
 }
 
-# Resolve the same notification recovery intent path the installed runtime
-# writes, honoring the agent-directory overrides used by the CLI.
-recovery_intent_path() {
-    if [ -n "${GJC_CODING_AGENT_DIR:-}" ]; then
-        agent_dir="$GJC_CODING_AGENT_DIR"
-    elif [ -n "${PI_CODING_AGENT_DIR:-}" ]; then
-        agent_dir="$PI_CODING_AGENT_DIR"
+# Layer names follow the CLI dotenv loading modes (Bun autoload and the line
+# parser's NODE_ENV layer). Emit relative paths under the current directory.
+dotenv_layer_paths_for_node() {
+    layer_value="$1"
+    case "$layer_value" in
+        "") layer="development" ;;
+        *[!A-Za-z0-9_-]*) layer="" ;;
+        *) layer="$layer_value" ;;
+    esac
+    printf '%s\n' ".env"
+    if [ -n "$layer" ]; then printf '%s\n' ".env.${layer}"; fi
+    if [ "$layer" != "test" ]; then printf '%s\n' ".env.local"; fi
+    if [ -n "$layer" ]; then printf '%s\n' ".env.${layer}.local"; fi
+}
+
+dotenv_layer_paths() {
+    NODE_ENV_VAL="${NODE_ENV:-}"
+    dotenv_layer_paths_for_node "$NODE_ENV_VAL"
+    # Bun's autoload selects one of three modes from BUN_ENV (even when empty),
+    # falling back to NODE_ENV; any non-production/test name selects development.
+    if [ "${BUN_ENV+x}" = x ]; then
+        BUN_MODE_SOURCE="${BUN_ENV:-}"
     else
-        config_name="${GJC_CONFIG_DIR:-${PI_CONFIG_DIR:-.gjc}}"
-        trimmed_config="$(printf '%s' "$config_name" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-        config_name="$trimmed_config"
-        [ -n "$config_name" ] || config_name=".gjc"
-        case "/${config_name}/" in
-            */../*) config_name=".gjc" ;;
+        BUN_MODE_SOURCE="$NODE_ENV_VAL"
+    fi
+    case "$BUN_MODE_SOURCE" in
+        production|test) BUN_MODE_SOURCE="$BUN_MODE_SOURCE" ;;
+        *) BUN_MODE_SOURCE="development" ;;
+    esac
+    dotenv_layer_paths_for_node "$BUN_MODE_SOURCE"
+}
+
+# True when a project dotenv layer declares KEY with a dynamic value or with
+# the same literal value the process inherited. That is exactly the CLI
+# provenance rule: either declaration makes the inherited value untrusted.
+project_declaration_blocks_key() {
+    block_key="$1"
+    block_live="$2"
+    for layer_file in $(dotenv_layer_paths); do
+        [ -f "$layer_file" ] || continue
+        if GJC_DOTENV_KEY="$block_key" GJC_DOTENV_LIVE="$block_live" awk '
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+function blocked_line(line,    s, key, rest, sep, n, i, c, nx, q, out, val, opener, closer, k, ch, inner, suffix, dynamic, literal) {
+    sub(/\r$/, "", line)
+    s = trim(line)
+    if (s == "" || substr(s, 1, 1) == "#") return 0
+    sub(/^export[ \t]+/, "", s)
+    if (!match(s, /^[A-Za-z_][A-Za-z0-9_]*/)) return 0
+    key = substr(s, 1, RLENGTH)
+    rest = substr(s, RLENGTH + 1)
+    while (substr(rest, 1, 1) == " " || substr(rest, 1, 1) == "\t") rest = substr(rest, 2)
+    sep = substr(rest, 1, 1)
+    if (sep != "=" && sep != ":") return 0
+    rest = substr(rest, 2)
+    while (substr(rest, 1, 1) == " " || substr(rest, 1, 1) == "\t") rest = substr(rest, 2)
+    if (key != want) return 0
+    q = ""; out = ""; n = length(rest); i = 1
+    while (i <= n) {
+        c = substr(rest, i, 1); nx = (i < n) ? substr(rest, i + 1, 1) : ""
+        if (q == "" && c == "\\" && (nx == "\"" || nx == "\047")) { out = out c nx; i += 2; continue }
+        if (q != "") {
+            if (c == "\\") { out = out c; if (i < n) { out = out nx; i += 2 } else i++; continue }
+            if (c == q) { q = ""; out = out c; i++; continue }
+            out = out c; i++; continue
+        }
+        if (c == "\"" || c == "\047") { q = c; out = out c; i++; continue }
+        if (c == "#") break
+        out = out c; i++
+    }
+    val = trim(out)
+    # rawValueDisagreesWithLineParser: a quote/backtick/CR in an unquoted
+    # declaration is classified dynamic by the CLI snapshot.
+    rawtrim = val
+    if (substr(rawtrim, 1, 1) != "\"" && substr(rawtrim, 1, 1) != "\047") {
+        if (index(rawtrim, "\"") > 0 || index(rawtrim, "\047") > 0 || index(rawtrim, "`") > 0 || index(rawtrim, "\r") > 0) return 1
+    }
+    if (length(val) > 0 && (substr(val, 1, 1) == "\"" || substr(val, 1, 1) == "\047")) {
+        opener = substr(val, 1, 1); closer = 0
+        for (k = 2; k <= length(val); k++) {
+            ch = substr(val, k, 1)
+            if (ch == "\\") { k++; continue }
+            if (ch == opener) { closer = k; break }
+        }
+        if (closer == 0) return 1
+        inner = substr(val, 2, closer - 2); suffix = substr(val, closer + 1)
+        if (index(inner, opener) > 0 || index(inner, "`") > 0 || index(inner, "\r") > 0 || index(inner, "\n") > 0) return 1
+        if (opener == "\"" && inner ~ /\\[nr]/) return 1
+        if (inner != trim(inner)) return 1
+        val = inner
+    }
+    dynamic = 0; n = length(val); i = 1
+    while (i <= n) {
+        c = substr(val, i, 1)
+        if (c == "\\" && i < n && substr(val, i + 1, 1) == "$") { i += 2; continue }
+        if (c == "$" || c == "`") { dynamic = 1; break }
+        i++
+    }
+    if (dynamic) return 1
+    literal = ""; n = length(val); i = 1
+    while (i <= n) {
+        c = substr(val, i, 1)
+        if (c == "\\" && i < n && substr(val, i + 1, 1) == "$") { literal = literal "$"; i += 2; continue }
+        literal = literal c; i++
+    }
+    return (literal == live)
+}
+BEGIN { want = ENVIRON["GJC_DOTENV_KEY"]; live = ENVIRON["GJC_DOTENV_LIVE"]; blocked = 0 }
+{ if (blocked_line($0)) { blocked = 1; exit } }
+END { exit (blocked ? 0 : 1) }
+' "$layer_file"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+value_is_trusted() {
+    trust_name="$1"
+    trust_value="$2"
+    trust_isolated="$3"
+    [ -n "$trust_value" ] || return 1
+    if project_declaration_blocks_key "$trust_name" "$trust_value"; then
+        if [ "$trust_isolated" = "1" ] && [ "${GJC_SKIP_PROJECT_SETTINGS:-}" = "1" ]; then
+            return 0
+        fi
+        return 1
+    fi
+    return 0
+}
+
+account_home_is_usable() {
+    [ -n "$1" ] || return 1
+    case "$1" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    normalized=$(normalize_absolute_path "$1")
+    [ -n "$normalized" ] && [ "$normalized" != "/" ]
+}
+
+normalize_absolute_path() {
+    printf '%s' "$1" | awk '
+    {
+      n = split($0, parts, "/"); depth = 0
+      for (i = 1; i <= n; i++) {
+        seg = parts[i]
+        if (seg == "" || seg == ".") continue
+        if (seg == "..") { if (depth > 0) depth--; continue }
+        stack[++depth] = seg
+      }
+      out = "/"
+      for (j = 1; j <= depth; j++) out = out stack[j] (j < depth ? "/" : "")
+      print out
+    }'
+}
+
+# Lexically normalize a config directory name under home the way path.join
+# does; an escaping `..` falls back to the next source or the default.
+sanitize_config_name() {
+    raw="$1"
+    trimmed=$(printf '%s' "$raw" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    [ -n "$trimmed" ] || return 1
+    normalized=$(printf '%s' "$trimmed" | awk '
+    { n = split($0, parts, "/"); depth = 0; escape = 0
+      for (i = 1; i <= n; i++) {
+        seg = parts[i]
+        if (seg == "" || seg == ".") continue
+        if (seg == "..") { if (depth == 0) { escape = 1; break } depth--; continue }
+        stack[++depth] = seg
+      }
+      if (escape) { print "__ESCAPE__"; exit }
+      out = ""
+      for (j = 1; j <= depth; j++) out = (out == "" ? stack[j] : out "/" stack[j])
+      print out
+    }')
+    if [ "$normalized" = "__ESCAPE__" ]; then return 1; fi
+    if [ -z "$normalized" ]; then normalized="."; fi
+    printf '%s' "$normalized"
+}
+
+account_home_dir() {
+    if command -v getent >/dev/null 2>&1; then
+        candidate=$(getent passwd "$(id -u)" 2>/dev/null | awk -F: 'NR == 1 { print $6; exit }')
+        if account_home_is_usable "$candidate"; then printf '%s' "$candidate"; fi
+        return 0
+    fi
+    if command -v dscl >/dev/null 2>&1; then
+        candidate=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | awk 'NR == 1 { print $2; exit }')
+        if account_home_is_usable "$candidate"; then printf '%s' "$candidate"; fi
+        return 0
+    fi
+    return 1
+}
+
+# Resolve the same notification recovery intent path the installed runtime
+# writes, honoring the provenance-checked agent-directory overrides used by
+# CLI startup (project .env declarations shadow inherited overrides unless the
+# isolated launcher profile exception applies).
+recovery_intent_path() {
+    agent_dir=""
+    if [ -n "${GJC_CODING_AGENT_DIR:-}" ] && value_is_trusted GJC_CODING_AGENT_DIR "$GJC_CODING_AGENT_DIR" 1; then
+        agent_dir="$GJC_CODING_AGENT_DIR"
+    elif [ -n "${PI_CODING_AGENT_DIR:-}" ] && value_is_trusted PI_CODING_AGENT_DIR "$PI_CODING_AGENT_DIR" 1; then
+        agent_dir="$PI_CODING_AGENT_DIR"
+    fi
+    if [ -n "$agent_dir" ]; then
+        case "$agent_dir" in
+            /*) ;;
+            *) agent_dir="$(pwd -P)/${agent_dir}" ;;
         esac
-        agent_dir="${HOME}/${config_name}/agent"
+        agent_dir=$(normalize_absolute_path "$agent_dir")
+    else
+        config_name=""
+        if [ -n "${GJC_CONFIG_DIR:-}" ] && value_is_trusted GJC_CONFIG_DIR "$GJC_CONFIG_DIR" 0; then
+            config_name=$(sanitize_config_name "$GJC_CONFIG_DIR" 2>/dev/null || true)
+        fi
+        if [ -z "$config_name" ] && [ -n "${PI_CONFIG_DIR:-}" ] && value_is_trusted PI_CONFIG_DIR "$PI_CONFIG_DIR" 0; then
+            config_name=$(sanitize_config_name "$PI_CONFIG_DIR" 2>/dev/null || true)
+        fi
+        [ -n "$config_name" ] || config_name=".gjc"
+        home_dir="${HOME:-}"
+        if [ -z "$home_dir" ] || ! account_home_is_usable "$home_dir" || project_declaration_blocks_key HOME "$home_dir"; then
+            account_home=$(account_home_dir 2>/dev/null || true)
+            if ! account_home_is_usable "$account_home"; then
+                die "Unable to determine a trustworthy home directory for notification recovery intent."
+            fi
+            home_dir="$account_home"
+        fi
+        agent_dir=$(normalize_absolute_path "${home_dir%/}/${config_name}/agent")
     fi
     printf '%s/notifications/notification-recovery-intent.json' "$agent_dir"
 }

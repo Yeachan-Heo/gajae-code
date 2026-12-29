@@ -233,6 +233,28 @@ describe("install.ps1 Windows PowerShell 5.1 compatibility", () => {
 		expect(failed).toContain("Resolve-InstalledGjc -AllowBun");
 	});
 
+	test("aligns recovery intent path provenance and legacy retirement routing with CLI rules", async () => {
+		const installer = await Bun.file(installPs1Path).text();
+		expect(installer).toContain("function Get-DotenvLayerPaths");
+		expect(installer).toContain("function Test-ProjectDotenvBlocksKey");
+		expect(installer).toContain("function Test-TrustedOverrideValue");
+		expect(installer).toContain("function Get-SanitizedConfigName");
+		const pathStart = installer.indexOf("function Get-RecoveryIntentPath");
+		const pathEnd = installer.indexOf("function Write-RecoveryIntentDirectly", pathStart);
+		const path = installer.slice(pathStart, pathEnd);
+		expect(path).toContain('Test-TrustedOverrideValue -Name "GJC_CODING_AGENT_DIR"');
+		expect(path).toContain('Test-TrustedOverrideValue -Name "PI_CODING_AGENT_DIR"');
+		expect(path).toContain('Test-TrustedOverrideValue -Name "GJC_CONFIG_DIR"');
+		expect(path).toContain('Test-TrustedOverrideValue -Name "PI_CONFIG_DIR"');
+		expect(path).toContain("Get-TrustedHomeDirectory");
+		const preStart = installer.indexOf("function Invoke-PrePublishRetirement {");
+		const preEnd = installer.indexOf("function Invoke-PrePublishRetirementWithRecovery", preStart);
+		const prePublish = installer.slice(preStart, preEnd);
+		expect(prePublish).toContain("Test-OptOutAwareRuntime -ExePath $InstalledPath");
+		expect(prePublish).toContain("Test-OptOutAwareRuntime -ExePath $installed");
+		expect(prePublish).toContain("update update-recovery --retire-only");
+	});
+
 	test.skipIf(!pwsh)("parses without syntax errors under PowerShell", async () => {
 		const script = [
 			"$errors = $null",

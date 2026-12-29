@@ -228,7 +228,7 @@ const DAEMON_RECOVERY_INTENT_LOCK_RETRY_DELAY_MS = 100;
  * for one agent directory, so startup recovery cannot consume an updater's
  * marker between intent publication and daemon retirement.
  */
-function withDaemonRecoveryIntentLock<T>(
+export function withDaemonRecoveryIntentLock<T>(
 	settings: Pick<Settings, "getAgentDir">,
 	operation: () => Promise<T>,
 ): Promise<T> {

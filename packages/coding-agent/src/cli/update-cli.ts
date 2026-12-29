@@ -54,6 +54,7 @@ import {
 	listLiveNotificationConsentUnsafeHosts,
 	managedNotifyDaemonKinds,
 	readDaemonRecoveryIntent,
+	withDaemonRecoveryIntentLock,
 	writeDaemonRecoveryIntent,
 } from "./managed-notify-recovery";
 
@@ -2112,6 +2113,7 @@ export async function runPreReplaceRetirementForTest(
 	runtimePath: string,
 	spawn: PreReplaceRetirementSpawn = spawnPreReplaceRetirementCommand,
 	supportsRetirement: PostUpdateRecoverySupportCheck = supportsUpdateRetireOnly,
+	recoveryIntentSettings?: Pick<Settings, "getAgentDir">,
 ): Promise<void> {
 	const normalize = async (argv: string[]): Promise<PostUpdateRecoveryCommandResult> => {
 		const result = await spawn(argv);
@@ -2126,13 +2128,27 @@ export async function runPreReplaceRetirementForTest(
 	}
 	// Older candidates predate --retire-only: stop every persisted daemon owner
 	// without invoking full recovery (which could restart from this candidate).
-	const result = await normalize([runtimePath, "daemon", "stop", "--all", "--force", "--json"]);
-	if (result.exitCode === 0) {
-		if (isVerifiedLegacyStopRetirement(result.stdout, "success")) return;
-		throw new Error("pre-update daemon stop exited 0 without verified stopped final state");
+	// Publishing the recovery intent and stopping the legacy daemon must share the
+	// startup recovery lock: otherwise a starting opt-out-aware host can consume
+	// the marker and restart the daemon before this stop lands, leaving the
+	// daemon down with no marker to recover it.
+	const retireLegacyDaemon = async (): Promise<void> => {
+		const result = await normalize([runtimePath, "daemon", "stop", "--all", "--force", "--json"]);
+		if (result.exitCode === 0) {
+			if (isVerifiedLegacyStopRetirement(result.stdout, "success")) return;
+			throw new Error("pre-update daemon stop exited 0 without verified stopped final state");
+		}
+		if (isVerifiedLegacyStopRetirement(result.stdout, "failure")) return;
+		throw new Error(`pre-update daemon stop exited ${result.exitCode}`);
+	};
+	if (!recoveryIntentSettings) {
+		await retireLegacyDaemon();
+		return;
 	}
-	if (isVerifiedLegacyStopRetirement(result.stdout, "failure")) return;
-	throw new Error(`pre-update daemon stop exited ${result.exitCode}`);
+	await withDaemonRecoveryIntentLock(recoveryIntentSettings, async () => {
+		await writeDaemonRecoveryIntent(recoveryIntentSettings);
+		await retireLegacyDaemon();
+	});
 }
 
 const LEGACY_DAEMON_KINDS = ["telegram", "discord", "slack"] as const;
@@ -2206,8 +2222,14 @@ function isVerifiedLegacyStopRetirement(stdout: string, expected: "success" | "f
 	return seen.size === LEGACY_DAEMON_KINDS.length;
 }
 
-async function runPreReplaceRetirement(runtimePath: string): Promise<void> {
-	await runPreReplaceRetirementForTest(runtimePath);
+async function runPreReplaceRetirement(runtimePath: string, settings?: Pick<Settings, "getAgentDir">): Promise<void> {
+	const resolvedSettings = settings ?? (await Settings.init());
+	await runPreReplaceRetirementForTest(
+		runtimePath,
+		spawnPreReplaceRetirementCommand,
+		supportsUpdateRetireOnly,
+		resolvedSettings,
+	);
 }
 
 async function performUpdate(
@@ -2350,10 +2372,16 @@ export async function runUpdateCommand(
 		await baseRecoverPostUpdate(runtimePath);
 		await consumeDaemonRecoveryIntent(settings, observedIntent);
 	};
-	const baseRetireBeforeReplace = deps.runPreReplaceRetirement ?? runPreReplaceRetirement;
 	const retireBeforeReplace = async (runtimePath: string): Promise<void> => {
-		await writeDaemonRecoveryIntent(await loadUpdateSettings());
-		await baseRetireBeforeReplace(runtimePath);
+		const settings = await loadUpdateSettings();
+		if (deps.runPreReplaceRetirement) {
+			await withDaemonRecoveryIntentLock(settings, async () => {
+				await writeDaemonRecoveryIntent(settings);
+				await deps.runPreReplaceRetirement!(runtimePath);
+			});
+			return;
+		}
+		await runPreReplaceRetirement(runtimePath, settings);
 	};
 	const update =
 		deps.performUpdate ??

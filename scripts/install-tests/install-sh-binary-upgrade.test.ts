@@ -457,6 +457,32 @@ async function runPipedInstaller(
 	return { exitCode, stdout, stderr };
 }
 
+function writeFailingBunForSourceInstall(dir: string, sourceBinDir: string): void {
+	const bunPath = path.join(dir, "bun");
+	fs.writeFileSync(
+		bunPath,
+		`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.3.14"; exit 0; fi
+if [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then printf '%s\n' "${sourceBinDir}"; exit 0; fi
+if [ "$1" = "install" ] && [ "$2" = "-g" ]; then exit 1; fi
+exit 98
+`,
+	);
+	fs.chmodSync(bunPath, 0o755);
+}
+
+function setupSourceFallbackProject(dotenvLine: string): string {
+	const sourceBinDir = path.join(sandbox.root, ".bun", "bin");
+	fs.mkdirSync(sourceBinDir, { recursive: true });
+	const gjcPath = path.join(sourceBinDir, "gjc");
+	fs.writeFileSync(gjcPath, fakeGjcScript({ version: VERSION, supportsRetireOnly: false }));
+	fs.chmodSync(gjcPath, 0o755);
+	writeFailingBunForSourceInstall(sandbox.shimDir, sourceBinDir);
+	const projectDir = fs.mkdtempSync(path.join(sandbox.root, "project-"));
+	if (dotenvLine) fs.writeFileSync(path.join(projectDir, ".env"), `${dotenvLine}\n`);
+	return projectDir;
+}
+
 beforeEach(() => {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-install-sh-"));
 	const shimDir = path.join(root, "shim-bin");
@@ -1148,11 +1174,6 @@ exec "${realMv}" "$@"
 
 	test("legacy pre-publish stop accepts structured unconfigured-provider failures without a destination runtime", async () => {
 		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
-		const oldRuntimeDir = path.join(sandbox.root, ".bun", "bin");
-		fs.mkdirSync(oldRuntimeDir, { recursive: true });
-		const oldRuntime = path.join(oldRuntimeDir, "gjc");
-		fs.writeFileSync(oldRuntime, fakeGjcScript({ version: "0.8.1", logPrefix: "old:" }));
-		fs.chmodSync(oldRuntime, 0o755);
 		const stopJson = daemonMixedErrorEnvelope([
 			daemonResult("telegram", true, true, "running", "stopped"),
 			daemonResult("discord", false, false, "not_configured", "not_configured"),
@@ -1177,11 +1198,6 @@ exec "${realMv}" "$@"
 
 	test("legacy pre-publish zero-exit success must prove stopped final health before publication", async () => {
 		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
-		const oldRuntimeDir = path.join(sandbox.root, ".bun", "bin");
-		fs.mkdirSync(oldRuntimeDir, { recursive: true });
-		const oldRuntime = path.join(oldRuntimeDir, "gjc");
-		fs.writeFileSync(oldRuntime, fakeGjcScript({ version: "0.8.1", logPrefix: "old:" }));
-		fs.chmodSync(oldRuntime, 0o755);
 		const stopped = JSON.stringify([
 			daemonResult("telegram", true, true, "running", "stopped"),
 			daemonResult("discord", true, false, "not_configured", "not_configured"),
@@ -1209,11 +1225,6 @@ exec "${realMv}" "$@"
 
 	test("legacy pre-publish zero-exit stop rejects a final running daemon state", async () => {
 		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
-		const oldRuntimeDir = path.join(sandbox.root, ".bun", "bin");
-		fs.mkdirSync(oldRuntimeDir, { recursive: true });
-		const oldRuntime = path.join(oldRuntimeDir, "gjc");
-		fs.writeFileSync(oldRuntime, fakeGjcScript({ version: "0.8.1", logPrefix: "old:" }));
-		fs.chmodSync(oldRuntime, 0o755);
 		const stillLive = JSON.stringify([
 			daemonResult("telegram", true, true, "running", "running"),
 			daemonResult("discord", true, false, "not_configured", "not_configured"),
@@ -1264,13 +1275,8 @@ exec "${realMv}" "$@"
 		expect(calls).not.toContain("old:update --help");
 	});
 
-	test("legacy pre-publish partial failure recovers the installed runtime when the destination is absent", async () => {
+	test("legacy pre-publish partial failure fails closed before publication without a recovery runtime", async () => {
 		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
-		const oldRuntimeDir = path.join(sandbox.root, ".bun", "bin");
-		fs.mkdirSync(oldRuntimeDir, { recursive: true });
-		const oldRuntime = path.join(oldRuntimeDir, "gjc");
-		fs.writeFileSync(oldRuntime, fakeGjcScript({ version: "0.8.1", logPrefix: "old:" }));
-		fs.chmodSync(oldRuntime, 0o755);
 		const stopJson = daemonMixedErrorEnvelope([
 			daemonResult("telegram", true, true, "running", "stopped"),
 			daemonResult("discord", false, true, "running", "running"),
@@ -1290,7 +1296,113 @@ exec "${realMv}" "$@"
 		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
 		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
 		expect(calls).toContain("new:daemon stop --all --force --json");
-		expect(calls).toContain("old:update update-recovery");
+		expect(calls).not.toContain("new:update update-recovery");
+	});
+
+	test("legacy pre-publish retirement routes through an installed opt-out-aware runtime", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const oldRuntimeDir = path.join(sandbox.root, ".bun", "bin");
+		fs.mkdirSync(oldRuntimeDir, { recursive: true });
+		const oldRuntime = path.join(oldRuntimeDir, "gjc");
+		fs.writeFileSync(oldRuntime, fakeGjcScript({ version: "0.8.1", logPrefix: "old:" }));
+		fs.chmodSync(oldRuntime, 0o755);
+		const stopped = JSON.stringify([
+			daemonResult("telegram", true, true, "running", "stopped"),
+			daemonResult("discord", true, false, "not_configured", "not_configured"),
+			daemonResult("slack", true, false, "not_configured", "not_configured"),
+		]);
+		const payload = legacyCandidateScript({
+			version: VERSION,
+			logPrefix: "new:",
+			stopJson: stopped,
+			stopExit: 0,
+		});
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).toBe(0);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).toContain("old:update update-recovery --retire-only");
+		expect(calls).toContain("new:update update-recovery");
+		expect(calls).not.toContain("new:daemon stop --all --force --json");
+	});
+
+	test("source fallback ignores an inherited config dir declared by the project .env", async () => {
+		const projectDir = setupSourceFallbackProject("GJC_CONFIG_DIR=custom-gjc");
+		const result = await runInstaller(["--source"], { GJC_CONFIG_DIR: "custom-gjc", GJC_CODING_AGENT_DIR: "", PI_CODING_AGENT_DIR: "" }, { cwd: projectDir });
+		expect(result.exitCode).not.toBe(0);
+		expect(
+			fs.existsSync(path.join(sandbox.root, ".gjc", "agent", "notifications", "notification-recovery-intent.json")),
+		).toBe(true);
+		expect(
+			fs.existsSync(path.join(sandbox.root, "custom-gjc", "agent", "notifications", "notification-recovery-intent.json")),
+		).toBe(false);
+	});
+
+	test("source fallback ignores a dynamic project .env config dir declaration", async () => {
+		const projectDir = setupSourceFallbackProject("GJC_CONFIG_DIR=$GJC_PROJECT_CONFIG");
+		const result = await runInstaller(["--source"], { GJC_CONFIG_DIR: "custom-gjc", GJC_CODING_AGENT_DIR: "", PI_CODING_AGENT_DIR: "" }, { cwd: projectDir });
+		expect(result.exitCode).not.toBe(0);
+		expect(
+			fs.existsSync(path.join(sandbox.root, ".gjc", "agent", "notifications", "notification-recovery-intent.json")),
+		).toBe(true);
+		expect(
+			fs.existsSync(path.join(sandbox.root, "custom-gjc", "agent", "notifications", "notification-recovery-intent.json")),
+		).toBe(false);
+	});
+
+	test("source fallback honors an inherited config dir distinct from the project declaration", async () => {
+		const projectDir = setupSourceFallbackProject("GJC_CONFIG_DIR=project-other");
+		const result = await runInstaller(["--source"], { GJC_CONFIG_DIR: "custom-gjc", GJC_CODING_AGENT_DIR: "", PI_CODING_AGENT_DIR: "" }, { cwd: projectDir });
+		expect(result.exitCode).not.toBe(0);
+		expect(
+			fs.existsSync(path.join(sandbox.root, "custom-gjc", "agent", "notifications", "notification-recovery-intent.json")),
+		).toBe(true);
+	});
+
+	test("source fallback ignores an inherited agent dir declared by the project .env", async () => {
+		const inheritedAgentDir = path.join(sandbox.root, "inherited-agent");
+		const projectDir = setupSourceFallbackProject(`GJC_CODING_AGENT_DIR=${inheritedAgentDir}`);
+		const result = await runInstaller(
+			["--source"],
+			{
+				GJC_CONFIG_DIR: "",
+				GJC_CODING_AGENT_DIR: inheritedAgentDir,
+				PI_CODING_AGENT_DIR: "",
+			},
+			{ cwd: projectDir },
+		);
+		expect(result.exitCode).not.toBe(0);
+		expect(
+			fs.existsSync(path.join(sandbox.root, ".gjc", "agent", "notifications", "notification-recovery-intent.json")),
+		).toBe(true);
+		expect(
+			fs.existsSync(path.join(inheritedAgentDir, "notifications", "notification-recovery-intent.json")),
+		).toBe(false);
+	});
+
+	test("source fallback keeps an inherited isolated-profile agent dir even when the project declares it", async () => {
+		const inheritedAgentDir = path.join(sandbox.root, "isolated-agent");
+		const projectDir = setupSourceFallbackProject(`GJC_CODING_AGENT_DIR=${inheritedAgentDir}`);
+		const result = await runInstaller(
+			["--source"],
+			{
+				GJC_CONFIG_DIR: "",
+				GJC_CODING_AGENT_DIR: inheritedAgentDir,
+				PI_CODING_AGENT_DIR: "",
+				GJC_SKIP_PROJECT_SETTINGS: "1",
+			},
+			{ cwd: projectDir },
+		);
+		expect(result.exitCode).not.toBe(0);
+		expect(
+			fs.existsSync(path.join(inheritedAgentDir, "notifications", "notification-recovery-intent.json")),
+		).toBe(true);
 	});
 
 	test("legacy pre-publish stop refuses to stop an active daemon without a recovery runtime", async () => {

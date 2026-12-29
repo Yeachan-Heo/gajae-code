@@ -850,6 +850,25 @@ function Invoke-PrePublishRetirement {
         if ($LASTEXITCODE -eq 0) { return }
         throw "Pre-publish daemon retirement failed (exit $LASTEXITCODE). Run '$ExePath update update-recovery --retire-only' after resolving the reported problem."
     }
+    # A legacy candidate cannot serialize intent publication and its raw daemon
+    # stop against startup recovery. Route retirement through any installed
+    # opt-out-aware runtime, whose --retire-only holds the shared lock across
+    # marker publication and daemon stop.
+    $optOutRuntime = $null
+    if ($InstalledPath -and $InstalledPath -ne $ExePath -and (Test-Path -LiteralPath $InstalledPath)) {
+        if (Test-OptOutAwareRuntime -ExePath $InstalledPath) { $optOutRuntime = $InstalledPath }
+    }
+    if (-not $optOutRuntime) {
+        $installed = Resolve-InstalledGjc
+        if ($installed -and $installed -ne $ExePath -and (Test-OptOutAwareRuntime -ExePath $installed)) {
+            $optOutRuntime = $installed
+        }
+    }
+    if ($optOutRuntime) {
+        & $optOutRuntime update update-recovery --retire-only
+        if ($LASTEXITCODE -eq 0) { return }
+        throw "Pre-publish daemon retirement failed for $ExePath (exit $LASTEXITCODE). Run '$optOutRuntime update update-recovery --retire-only' after resolving the reported problem."
+    }
     $recoveryPath = Resolve-PrePublishRecoveryRuntime -InstalledPath $InstalledPath
     if (-not $recoveryPath -and -not (Test-LegacyStopSafeWithoutRecovery -ExePath $ExePath)) {
         throw "Pre-publish daemon retirement failed for $ExePath. Existing install was not changed. No installed gjc runtime supports update-recovery to restore a daemon stopped by legacy retirement, and a notification daemon is active."
@@ -1032,19 +1051,183 @@ function Resolve-InstalledGjc {
     return $null
 }
 
-function Get-RecoveryIntentPath {
-    $agentDir = $env:GJC_CODING_AGENT_DIR
-    if (-not $agentDir) { $agentDir = $env:PI_CODING_AGENT_DIR }
-    if (-not $agentDir) {
-        $configName = $env:GJC_CONFIG_DIR
-        if (-not $configName) { $configName = $env:PI_CONFIG_DIR }
-        if (-not $configName) { $configName = ".gjc" }
-        $configName = $configName.Trim()
-        if (-not $configName) { $configName = ".gjc" }
-        $parts = $configName -split '[\\/]'
-        if ($parts -contains "..") { $configName = ".gjc" }
-        $agentDir = Join-Path (Join-Path $HOME $configName) "agent"
+function Get-DotenvLayerPathsForNode {
+    param([string]$NodeEnvValue)
+    $layer = "development"
+    if ($NodeEnvValue) {
+        if ($NodeEnvValue -match '^[A-Za-z0-9_-]+$') { $layer = $NodeEnvValue } else { $layer = "" }
     }
+    $paths = @(".env")
+    if ($layer) {
+        $paths += ".env.$layer"
+        if ($layer -ne "test") { $paths += ".env.local" }
+        $paths += ".env.$layer.local"
+    } else {
+        $paths += ".env.local"
+    }
+    return $paths
+}
+
+function Get-DotenvLayerPaths {
+    $nodeEnv = if ($null -ne $env:NODE_ENV) { $env:NODE_ENV } else { "" }
+    $paths = @(Get-DotenvLayerPathsForNode -NodeEnvValue $nodeEnv)
+    $bunModeSource = if ($null -ne $env:BUN_ENV) { $env:BUN_ENV } else { $nodeEnv }
+    if ($bunModeSource -ne "production" -and $bunModeSource -ne "test") { $bunModeSource = "development" }
+    $paths += @(Get-DotenvLayerPathsForNode -NodeEnvValue $bunModeSource)
+    return ($paths | Select-Object -Unique)
+}
+
+function Test-ProjectDotenvBlocksKey {
+    param(
+        [string]$Key,
+        [string]$LiveValue
+    )
+    $canonicalKey = $Key.ToUpperInvariant()
+    foreach ($relative in (Get-DotenvLayerPaths)) {
+        if (-not (Test-Path -LiteralPath $relative -PathType Leaf)) { continue }
+        try { $content = Get-Content -LiteralPath $relative -Raw -ErrorAction Stop } catch { continue }
+        if ($null -eq $content) { continue }
+        foreach ($line in ($content -split '\r?\n')) {
+            $s = $line.Trim()
+            if (-not $s -or $s.StartsWith("#")) { continue }
+            if ($s -match '^export\s+') { $s = $s -replace '^export\s+', '' }
+            $match = [regex]::Match($s, '^([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|:)(.*)$')
+            if (-not $match.Success) { continue }
+            if ($match.Groups[1].Value.ToUpperInvariant() -ne $canonicalKey) { continue }
+            $rest = $match.Groups[2].Value
+            $out = New-Object System.Text.StringBuilder
+            $quote = [char]0
+            for ($i = 0; $i -lt $rest.Length; $i++) {
+                $c = $rest[$i]
+                $nx = if ($i + 1 -lt $rest.Length) { $rest[$i + 1] } else { [char]0 }
+                if ($quote -eq [char]0 -and $c -eq '\' -and ($nx -eq '"' -or $nx -eq "'")) {
+                    [void]$out.Append($c).Append($nx); $i++; continue
+                }
+                if ($quote -ne [char]0) {
+                    if ($c -eq '\') {
+                        [void]$out.Append($c)
+                        if ($i + 1 -lt $rest.Length) { [void]$out.Append($nx); $i++ }
+                        continue
+                    }
+                    if ($c -eq $quote) { $quote = [char]0 }
+                    [void]$out.Append($c); continue
+                }
+                if ($c -eq '"' -or $c -eq "'") { $quote = $c; [void]$out.Append($c); continue }
+                if ($c -eq '#') { break }
+                [void]$out.Append($c)
+            }
+            $val = $out.ToString().Trim()
+            if ($val.Length -gt 0 -and ($val[0] -eq '"' -or $val[0] -eq "'")) {
+                $opener = $val[0]
+                $closer = -1
+                for ($k = 1; $k -lt $val.Length; $k++) {
+                    if ($val[$k] -eq '\') { $k++; continue }
+                    if ($val[$k] -eq $opener) { $closer = $k; break }
+                }
+                if ($closer -lt 0) { return $true }
+                $inner = if ($closer -gt 1) { $val.Substring(1, $closer - 1) } else { "" }
+                if ($inner.Contains([string]$opener) -or $inner.Contains('`') -or $inner.Contains("`r") -or $inner.Contains("`n")) { return $true }
+                if ($opener -eq '"' -and $inner -match '\\[nr]') { return $true }
+                if ($inner -ne $inner.Trim()) { return $true }
+                $val = $inner
+            } elseif ($val -match '["''`\r]') {
+                return $true
+            }
+            $dynamic = $false
+            $literal = New-Object System.Text.StringBuilder
+            for ($i = 0; $i -lt $val.Length; $i++) {
+                $c = $val[$i]
+                if ($c -eq '\' -and $i + 1 -lt $val.Length -and $val[$i + 1] -eq '$') {
+                    [void]$literal.Append('$'); $i++; continue
+                }
+                if ($c -eq '$' -or $c -eq '`') { $dynamic = $true; break }
+                [void]$literal.Append($c)
+            }
+            if ($dynamic) { return $true }
+            if ($literal.ToString() -ceq $LiveValue) { return $true }
+        }
+    }
+    return $false
+}
+
+function Test-TrustedOverrideValue {
+    param(
+        [string]$Name,
+        [string]$Value,
+        [bool]$Isolated = $false
+    )
+    if (-not $Value) { return $false }
+    if (Test-ProjectDotenvBlocksKey -Key $Name -LiveValue $Value) {
+        if ($Isolated -and $env:GJC_SKIP_PROJECT_SETTINGS -eq "1") { return $true }
+        return $false
+    }
+    return $true
+}
+
+function Get-SanitizedConfigName {
+    param([string]$Value)
+    $trimmed = $Value.Trim()
+    if (-not $trimmed) { return $null }
+    $stack = New-Object System.Collections.Generic.List[string]
+    foreach ($segment in (($trimmed -replace '\\', '/') -split '/')) {
+        if (-not $segment -or $segment -eq ".") { continue }
+        if ($segment -eq "..") {
+            if ($stack.Count -eq 0) { return $null }
+            $stack.RemoveAt($stack.Count - 1)
+            continue
+        }
+        $stack.Add($segment)
+    }
+    if ($stack.Count -eq 0) { return "." }
+    return ($stack -join "/")
+}
+
+function Test-UsableHomePath {
+    param([string]$Value)
+    if (-not $Value) { return $false }
+    if (-not [System.IO.Path]::IsPathRooted($Value)) { return $false }
+    try { $resolved = [System.IO.Path]::GetFullPath($Value) } catch { return $false }
+    $root = [System.IO.Path]::GetPathRoot($resolved)
+    if ($resolved -eq $root) { return $false }
+    return ($resolved.Length -gt 0)
+}
+
+function Get-TrustedHomeDirectory {
+    $homeValue = $env:USERPROFILE
+    if (Test-UsableHomePath -Value $homeValue) {
+        if (-not (Test-ProjectDotenvBlocksKey -Key "USERPROFILE" -LiveValue $homeValue)) {
+            return $homeValue
+        }
+    }
+    $accountHome = [System.Environment]::GetFolderPath("UserProfile")
+    if (Test-UsableHomePath -Value $accountHome) { return $accountHome }
+    throw "Unable to determine a trustworthy home directory for notification recovery intent."
+}
+
+function Get-RecoveryIntentPath {
+    $agentDir = $null
+    if ($env:GJC_CODING_AGENT_DIR -and (Test-TrustedOverrideValue -Name "GJC_CODING_AGENT_DIR" -Value $env:GJC_CODING_AGENT_DIR -Isolated $true)) {
+        $agentDir = $env:GJC_CODING_AGENT_DIR
+    } elseif ($env:PI_CODING_AGENT_DIR -and (Test-TrustedOverrideValue -Name "PI_CODING_AGENT_DIR" -Value $env:PI_CODING_AGENT_DIR -Isolated $true)) {
+        $agentDir = $env:PI_CODING_AGENT_DIR
+    }
+    if ($agentDir) {
+        if (-not [System.IO.Path]::IsPathRooted($agentDir)) {
+            $agentDir = Join-Path (Get-Location).Path $agentDir
+        }
+    } else {
+        $configName = $null
+        if ($env:GJC_CONFIG_DIR -and (Test-TrustedOverrideValue -Name "GJC_CONFIG_DIR" -Value $env:GJC_CONFIG_DIR -Isolated $false)) {
+            $configName = Get-SanitizedConfigName -Value $env:GJC_CONFIG_DIR
+        }
+        if (-not $configName -and $env:PI_CONFIG_DIR -and (Test-TrustedOverrideValue -Name "PI_CONFIG_DIR" -Value $env:PI_CONFIG_DIR -Isolated $false)) {
+            $configName = Get-SanitizedConfigName -Value $env:PI_CONFIG_DIR
+        }
+        if (-not $configName) { $configName = ".gjc" }
+        $homeDir = Get-TrustedHomeDirectory
+        $agentDir = Join-Path (Join-Path $homeDir $configName) "agent"
+    }
+    $agentDir = [System.IO.Path]::GetFullPath($agentDir)
     return (Join-Path (Join-Path $agentDir "notifications") "notification-recovery-intent.json")
 }
 
