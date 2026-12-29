@@ -211,6 +211,7 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
 			for (const [marker, directory] of [
 				["artifact-checkpoint", false],
 				["artifact-binding", false],
+				["artifact-work", false],
 				["artifact-generation", false],
 				["artifacts-v2", true],
 				["next-id", false],
@@ -236,6 +237,7 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
 				"+0shards",
 				"artifact-checkpoint.log",
 				"artifact-binding.log",
+				"artifact-work.log",
 			])
 				leaf(payload, similar);
 			const before = fs.readdirSync(payload).sort();

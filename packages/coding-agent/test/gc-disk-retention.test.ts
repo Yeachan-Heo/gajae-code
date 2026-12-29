@@ -1177,6 +1177,7 @@ describe("gjc gc --disk (artifact namespace fence)", () => {
 		{ name: "+0.shards", directory: true },
 		{ name: "artifact-checkpoint", directory: false },
 		{ name: "artifact-binding", directory: false },
+		{ name: "artifact-work", directory: false },
 	] as const;
 	const payload = {
 		"3.bash.log": "older payload below the high-water mark",
@@ -1287,6 +1288,7 @@ describe("gjc gc --disk (artifact namespace fence)", () => {
 					"artifact-generation.log": "not namespace evidence",
 					"artifact-checkpoint.log": "not a slot",
 					"artifact-binding.log": "not a binding",
+					"artifact-work.log": "not a worker slot",
 					".artifact-id-9": "",
 					"3.bash.log": "older payload",
 				},

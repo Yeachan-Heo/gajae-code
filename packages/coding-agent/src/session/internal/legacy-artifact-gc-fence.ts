@@ -9,6 +9,7 @@ const namespaceNames = new Set([
 	"+0.shards",
 	"artifact-checkpoint",
 	"artifact-binding",
+	"artifact-work",
 ]);
 
 /** Denial evidence for legacy GC and migration, never proof of a valid namespace. */
