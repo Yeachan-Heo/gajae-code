@@ -699,8 +699,11 @@ async function retireGcOwnerTranscript(
 			);
 		return cleanupPending("transcript_not_deleted", evidence, ownerOutcome, true, "transcript");
 	} catch (error) {
-		if (receipt?.state === "prepared" && target.legacyArtifactGcFence.reason)
-			return unknownPreparedEffect(target.legacyArtifactGcFence.reason);
+		if (receipt?.state === "prepared" && !artifactsRemoved) {
+			// Native capture may reject a newly arrived link without returning its name.
+			const refusal = target.legacyArtifactGcFence.recheck(target.transcriptPath);
+			if (refusal) return unknownPreparedEffect(refusal);
+		}
 		const reason = `gc_task_artifact_owner_continuation_failed: ${errorMessage(error)}`;
 		return artifactsRemoved ? cleanupPending(reason, evidence, ownerOutcome, ownerRetired) : { kind: "kept", reason };
 	}

@@ -799,7 +799,7 @@ describe("owner-aware disk session retirement", () => {
 		});
 	}
 
-	for (const kind of ["regular", "dangling"] as const) {
+	for (const kind of ["regular", "dangling", "late dangling"] as const) {
 		it.serial(`rejects a ${kind} namespace marker just before GC detach`, async () => {
 			const fixture = makeFixture(5);
 			await backdate(fixture.transcriptPath, 90);
@@ -822,9 +822,10 @@ describe("owner-aware disk session retirement", () => {
 					return remove.apply(this, args);
 				});
 			} else {
-				// The direct no-follow check already passed. Only the snapshot can see this name.
+				// After the direct no-follow check, capture either reports a name or rejects a link.
 				const staged = path.join(fixture.root, "staged");
-				await Bun.write(staged, "late issuance", { mode: 0o600 });
+				if (kind === "regular") await Bun.write(staged, "late issuance", { mode: 0o600 });
+				else fs.symlinkSync("absent", staged, "file");
 				const capture = native.snapshotDirectoryTree;
 				vi.spyOn(native, "snapshotDirectoryTree").mockImplementation(target => {
 					if (target === directory) {
@@ -841,7 +842,7 @@ describe("owner-aware disk session retirement", () => {
 				phase: "artifacts",
 				error: "artifact_namespace_present: prepared_artifact_effect_unknown",
 			});
-			if (kind === "dangling") expect(fs.readlinkSync(marker)).toBe("absent");
+			if (kind !== "regular") expect(fs.readlinkSync(marker)).toBe("absent");
 			else expect(await Bun.file(marker).text()).toBe("late issuance");
 			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 			expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
