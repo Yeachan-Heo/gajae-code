@@ -264,16 +264,20 @@ describe("Wave 2 Slice 3: session load/save/lock & compaction performance regres
 			const home = makeTempDir("gjc-wave2-lock-dir-fastpath-");
 			fs.chmodSync(home, 0o700);
 			const applySpy = vi.spyOn(native, "applyOwnerOnlyPathSecurity");
+			const verifySpy = vi.spyOn(native, "verifyOwnerOnlyPathSecurity");
 
 			// First access runs full native security on .gjc, .gjc/runtime, and target dir.
 			const first = prepareRuntimeLockDirectory("session-owners", home);
 			expect(applySpy).toHaveBeenCalledTimes(3);
+			expect(verifySpy).toHaveBeenCalledTimes(3);
 
-			// Second access hits the POSIX verified fast-path with zero native apply calls.
+			// Second access avoids native apply calls but still re-verifies each cached directory's ACL.
 			applySpy.mockClear();
+			verifySpy.mockClear();
 			const second = prepareRuntimeLockDirectory("session-owners", home);
 			expect(second.path).toBe(first.path);
 			expect(applySpy).not.toHaveBeenCalled();
+			expect(verifySpy).toHaveBeenCalledTimes(3);
 
 			// Mode drift on target directory is detected and repaired via full native security.
 			fs.chmodSync(first.path, 0o755);
@@ -296,6 +300,29 @@ describe("Wave 2 Slice 3: session load/save/lock & compaction performance regres
 			fs.rmSync(first.path, { recursive: true, force: true });
 			fs.symlinkSync(attackerDir, first.path, "dir");
 			expect(() => prepareRuntimeLockDirectory("session-owners", home)).toThrow("Unsafe reparse storage path");
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"prepareRuntimeLockDirectory repairs a cached directory when native ACL verification fails",
+		() => {
+			const home = makeTempDir("gjc-wave2-lock-dir-acl-");
+			fs.chmodSync(home, 0o700);
+			const first = prepareRuntimeLockDirectory("session-owners", home);
+
+			const applySpy = vi.spyOn(native, "applyOwnerOnlyPathSecurity");
+			const originalVerify = native.verifyOwnerOnlyPathSecurity;
+			const verifySpy = vi.spyOn(native, "verifyOwnerOnlyPathSecurity");
+			verifySpy
+				.mockImplementationOnce((pathname, kind) => originalVerify(pathname, kind))
+				.mockImplementationOnce((pathname, kind) => originalVerify(pathname, kind))
+				.mockImplementationOnce(() => ({ ok: false, code: "acl_verify_failed" }) as never);
+
+			const repaired = prepareRuntimeLockDirectory("session-owners", home);
+			expect(repaired.path).toBe(first.path);
+			// The failed cache verification falls back to full security application on the target dir.
+			expect(applySpy).toHaveBeenCalledTimes(1);
+			expect(verifySpy).toHaveBeenCalledTimes(4);
 		},
 	);
 

@@ -190,7 +190,14 @@ function tryVerifyCachedRuntimeLockDirectory(pathname: string, uid: number): Dir
 			stat.dev === cached.dev &&
 			stat.ino === cached.ino
 		) {
-			return { path: pathname, dev: stat.dev, ino: stat.ino };
+			// Metadata alone cannot detect every ACL mutation (notably macOS extended
+			// ACLs), so re-run native owner-only/ACL verification before trusting the cache.
+			const verified = validateNativeSecurityResult(
+				nativeSessionStorage().verifyOwnerOnlyPathSecurity(pathname, "directory"),
+				"verify",
+				"directory",
+			);
+			if (verified.ok) return { path: pathname, dev: stat.dev, ino: stat.ino };
 		}
 	} catch {
 		// Fall through to full native security verification/repair.
