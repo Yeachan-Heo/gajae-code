@@ -6513,7 +6513,10 @@ pub(crate) mod platform {
 	/// a concurrently published successor is restored to the canonical name
 	/// rather than displaced. The original inode (including any external hard
 	/// link that caused the refusal) is never truncated or overwritten.
-	#[allow(clippy::too_many_arguments)]
+	#[allow(
+		clippy::too_many_arguments,
+		reason = "rollback needs the resolved names, identity, error code, and path strings"
+	)]
 	fn restore_detached_regular_after_scrub_refusal(
 		parent_fd: libc::c_int,
 		canonical_name: &CString,
