@@ -4553,9 +4553,9 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		const capture = (): ExplicitDeletePlan => {
 			let tree = live?.authorization.artifacts?.tree;
 			const spills: SessionDerivedFileAuthorization[] = [];
+			if (derivedPathPresent(marker))
+				throw new SessionDeleteVerificationError("identity", "Missing original deletion plan");
 			if (!live) {
-				if (derivedPathPresent(marker))
-					throw new SessionDeleteVerificationError("identity", "Missing original deletion plan");
 				if (derivedPathPresent(root)) tree = snapshotDirectoryTree(root);
 				this.assertUnstagedArtifacts(tree);
 				const directory = path.dirname(sessionPath);
@@ -4593,7 +4593,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			sessionId,
 			parent,
 			capture,
-			(plan, replay) => {
+			(plan, replay, treeComplete, recordTreeCompletion) => {
 				assertRuntimeLockDirectoryUnchanged(journal.directories);
 				if (!derivedPathPresent(marker)) {
 					const fd = fs.openSync(marker, "wx", 0o600);
@@ -4610,7 +4610,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 						"identity",
 						"Explicit transcript changed since deletion was authorized",
 					);
-				let tree = plan.tree;
+				let tree = treeComplete ? undefined : plan.tree;
 				let removalRoot = root;
 				if (tree) {
 					if (replay && !derivedPathPresent(root) && !root.endsWith(".removing")) removalRoot = `${root}.removing`;
@@ -4656,6 +4656,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 							"artifacts",
 							`Exact artifact removal rejected: ${removal.code}`,
 						);
+					recordTreeCompletion();
 				}
 				for (const spill of plan.spills) validateDerivedSpillIdentity(spill.identity);
 				const authorization = issueDerivedArtifactsAuthorization({

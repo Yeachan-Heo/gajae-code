@@ -669,7 +669,42 @@ test("explicit exact deletion rejects a replaced artifact root on the first call
 	expect(await Bun.file(file).text()).toBe(before);
 });
 
+test("a retired explicit path with a live transcript cannot recapture replacements in another home", async () => {
+	const {file,sessionId}=await transcript();
+	const directory=path.dirname(file);
+	const home=path.join(directory,"first-home");
+	await fs.mkdir(home);
+	const root=file.slice(0,-6);
+	const spill=`${file}.spill.capture-original`;
+	await fs.mkdir(root);
+	await fs.writeFile(path.join(root,"payload"),"original");
+	await fs.writeFile(spill,"original");
+	const script=`
+import * as fs from "node:fs";
+import { deleteEmbeddedSession } from ${JSON.stringify(new URL("../src/sdk/index.ts",import.meta.url).href)};
+import { vi } from "bun:test";
+const original=fs.fsyncSync;
+vi.spyOn(fs,"fsyncSync").mockImplementation(fd=>{
+ original(fd);
+ if(fs.readdirSync(${JSON.stringify(directory)}).some(name=>name.startsWith(".gjc-retired-"))) process.exit(86);
+});
+await deleteEmbeddedSession(${JSON.stringify(file)},{expectedSessionId:${JSON.stringify(sessionId)}});
+`;
+	const child=Bun.spawnSync({cmd:[process.execPath,"-e",script],env:{...process.env,HOME:home,USERPROFILE:home},cwd:path.join(import.meta.dir,".."),stdout:"pipe",stderr:"pipe"});
+	expect(child.exitCode,child.stderr.toString()).toBe(86);
+	await fs.rename(root,`${root}.original`);
+	await fs.rename(spill,`${spill}.original`);
+	await fs.mkdir(root);
+	await fs.writeFile(path.join(root,"payload"),"replacement");
+	await fs.writeFile(spill,"replacement");
+	await expect(deleteEmbeddedSession(file,{expectedSessionId:sessionId})).rejects.toThrow("Missing original deletion plan");
+	expect(await exists(file)).toBe(true);
+	expect(await fs.readFile(path.join(root,"payload"),"utf8")).toBe("replacement");
+	expect(await fs.readFile(spill,"utf8")).toBe("replacement");
+},30000);
+
 test.each([
+	"tree-receipt",
 	"detached",
 	"partial-tree",
 	"missing-entry",
@@ -692,7 +727,8 @@ const phase=${JSON.stringify(phase)};
 ManagedSessionDescendantStore.prototype.publishNoReplaceSync=function(name,bytes,...args){
 	if(phase==="before-receipt" && name.endsWith(".complete")) process.exit(86);
 	const result=original.call(this,name,bytes,...args);
-	if(name.endsWith(".plan") && phase!=="before-receipt") {
+	if(phase==="tree-receipt" && name.endsWith(".tree-complete")) process.exit(86);
+	if(name.endsWith(".plan") && phase!=="before-receipt" && phase!=="tree-receipt") {
 		const plan=JSON.parse(Buffer.from(bytes).toString());
 		const detached=path.join(path.dirname(plan.path),plan.transcript.quarantine);
 		fs.renameSync(plan.path,detached);
@@ -719,6 +755,11 @@ await deleteEmbeddedSession(${JSON.stringify(file)},{expectedSessionId:${JSON.st
 	expect(await exists(file)).toBe(false);
 	const added = `${file}.spill.capture-new`;
 	await fs.writeFile(added, "new");
+	if(phase==="tree-receipt") {
+		expect(await fs.readFile(spill,"utf8")).toBe("spill");
+		// Windows removes the tree completely; POSIX retains a scrubbed root.
+		await fs.rm(`${root}.removing`,{recursive:true,force:true});
+	}
 	if (phase === "missing-entry") {
 		const second = path.join(`${root}.removing`, "second");
 		await fs.rename(second, `${root}.moved`);

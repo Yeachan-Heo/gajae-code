@@ -46,7 +46,7 @@ export function runExplicitDelete(
 	sessionId: string,
 	parent: { dev: bigint; ino: bigint },
 	capture: () => ExplicitDeletePlan,
-	apply: (plan: ExplicitDeletePlan, replay: boolean) => void,
+	apply: (plan: ExplicitDeletePlan, replay: boolean, treeComplete: boolean, recordTreeCompletion: () => void) => void,
 	live: boolean,
 ): void {
 	const store = new ManagedSessionDescendantStore(managedDirectoryRoot(directory), directory);
@@ -67,6 +67,9 @@ export function runExplicitDelete(
 				throw new Error("Completed deletion conflicts with current session");
 			return;
 		}
+		const treeName = `${key}.tree-complete`;
+		const treeReceipt = store.readExpected(treeName);
+		if (treeReceipt && !previous) throw new Error("Missing original deletion plan");
 		const plan = previous ? decode(previous.bytes) : capture();
 		if (
 			plan.path !== pathname ||
@@ -81,8 +84,15 @@ export function runExplicitDelete(
 			const saved = store.readExpected(name);
 			if (!saved || !bytes.equals(saved.bytes)) throw new Error("Deletion plan was not durably recorded");
 		}
-		apply(plan, !!previous);
-		store.publishNoReplaceSync(receipt, createHash("sha256").update(bytes).digest());
+		// A successful Windows removal leaves no retained directory to inspect.
+		// Bind that step to the original plan before starting spill cleanup;
+		// missing paths by themselves are never proof of removal.
+		const digest = createHash("sha256").update(bytes).digest();
+		if (treeReceipt && (!plan.tree || live || !digest.equals(treeReceipt.bytes))) {
+			throw new Error("Artifact completion conflicts with the deletion plan");
+		}
+		apply(plan, !!previous, !!treeReceipt, () => store.publishNoReplaceSync(treeName, digest));
+		store.publishNoReplaceSync(receipt, digest);
 	} finally {
 		store.close();
 	}
