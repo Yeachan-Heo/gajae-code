@@ -12,42 +12,11 @@ import {
 	parseDirectXaiReasoningEffortGeneration,
 	resolveOpenAIReasoningControl,
 } from "./openai-completions-compat";
+import { Effort, STANDARD_THINKING_EFFORTS, type StandardEffort, THINKING_EFFORTS } from "./thinking-efforts";
 import type { Api, Model as ApiModel, ThinkingConfig } from "./types";
 import { isClaudeForcedToolChoiceIncapableModelId } from "./utils/tool-choice-capability";
 
-/** User-facing thinking levels, ordered least to most intensive. */
-export const enum Effort {
-	Minimal = "minimal",
-	Low = "low",
-	Medium = "medium",
-	High = "high",
-	XHigh = "xhigh",
-	Max = "max",
-	/** Opt-in long-running mode; not a reasoning depth. */
-	Persistent = "persistent",
-}
-
-export type StandardEffort = Exclude<Effort, Effort.Persistent>;
-
-export const THINKING_EFFORTS: readonly Effort[] = [
-	Effort.Minimal,
-	Effort.Low,
-	Effort.Medium,
-	Effort.High,
-	Effort.XHigh,
-	Effort.Max,
-	Effort.Persistent,
-];
-
-/** Ordered reasoning depths; excludes opt-in modes such as Persistent. */
-export const STANDARD_THINKING_EFFORTS: readonly StandardEffort[] = [
-	Effort.Minimal,
-	Effort.Low,
-	Effort.Medium,
-	Effort.High,
-	Effort.XHigh,
-	Effort.Max,
-];
+export { Effort, STANDARD_THINKING_EFFORTS, type StandardEffort, THINKING_EFFORTS };
 
 const DEFAULT_REASONING_EFFORTS: readonly Effort[] = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High];
 const DEFAULT_REASONING_EFFORTS_WITH_XHIGH: readonly Effort[] = [
@@ -1265,6 +1234,7 @@ function thinkingsEqual(left: ThinkingConfig | undefined, right: ThinkingConfig 
 		left.minLevel !== right.minLevel ||
 		left.maxLevel !== right.maxLevel ||
 		left.defaultLevel !== right.defaultLevel ||
+		left.defaultOff !== right.defaultOff ||
 		left.supportsOff !== right.supportsOff
 	)
 		return false;

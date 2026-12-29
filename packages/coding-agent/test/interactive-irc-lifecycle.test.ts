@@ -17,6 +17,7 @@ import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/type
 import { UiHelpers } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
 import * as titleGenerator from "@gajae-code/coding-agent/utils/title-generator";
 import { Container, Text, visibleWidth } from "@gajae-code/tui";
+import { createMainRootStub } from "./helpers/main-root-stub";
 import { loadTestTheme } from "./helpers/test-theme";
 
 async function dispatchAndSelectFork(ctx: InteractiveModeContext): Promise<void> {
@@ -98,6 +99,19 @@ function createForkContext(branch: () => Promise<boolean>, committedFailure = fa
 			resolvedToggleKey: "Ctrl+I",
 		}),
 	} as unknown as InteractiveModeContext;
+	const context = ctx as unknown as {
+		editor: unknown;
+		editorContainer: typeof editorContainer;
+		ui: { setFocus(component: unknown): void; requestRender(): void };
+		restoreComposer?: () => void;
+		mainRoot?: unknown;
+	};
+	context.mainRoot = createMainRootStub({
+		editor,
+		editorContainer,
+		ui: context.ui,
+		getRestoreComposer: () => context.restoreComposer,
+	});
 	const selectorController = new SelectorController(ctx);
 	ctx.showUserMessageSelector = () => selectorController.showUserMessageSelector();
 	ctx.rebuildInitialMessages = vi.fn();

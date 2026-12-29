@@ -80,7 +80,7 @@ import { commandConsumed, errorMessage, parseSlashCommand, parseSubcommand, usag
 import { renderProgressReportLines, renderProgressReportText } from "./helpers/progress-report";
 import { buildProviderAuthStatusText } from "./helpers/provider-auth-status";
 import { handleSshAcp } from "./helpers/ssh";
-import { buildUsageReportText, collectCachedUsageReports } from "./helpers/usage-report";
+import { buildUsageReportText, collectCachedUsageReports, collectUsageDeniedAccounts } from "./helpers/usage-report";
 import type {
 	BuiltinSlashCommand,
 	ParsedSlashCommand,
@@ -1837,7 +1837,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 				// the per-credential health verdict, not the bars.
 				const cached = args === "" ? collectCachedUsageReports(adapted) : [];
 				if (cached.length > 0) {
-					await runtime.ctx.handleUsageCommand(cached);
+					await runtime.ctx.handleUsageCommand(cached, collectUsageDeniedAccounts(adapted));
 				} else {
 					await adapted.output(await buildUsageReportText(adapted, { check: args === "check" }));
 				}

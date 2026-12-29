@@ -62,6 +62,8 @@ export interface AccountInventoryRow {
 	disabledCause: AccountInventoryDisabledCause | null;
 	health: AccountHealthCache;
 	usage?: AccountUsageCache;
+	/** Set while the provider refuses usage data for this account (HTTP 403). */
+	usageAccessDenied?: { deniedAt: number };
 	capabilities: AccountInventoryCapabilities;
 	routing: AccountInventoryRouting;
 }
@@ -421,6 +423,9 @@ function addStoredRows(
 	for (const record of inventory) {
 		const identityLabel = asSafeLabel(record.identityLabel);
 		const safeUsage = redactUsageCache(storedUsage(authStorage, record, baseUrlResolver?.(record.provider)));
+		const usageAccessDenied = record.disabled
+			? undefined
+			: authStorage.getUsageAccessDenial(record.provider as Provider, record.id);
 		const active =
 			typeof record.provider === "string" &&
 			authStorage.getSessionCredentialRowId(record.provider, sessionId) === record.id;
@@ -442,6 +447,7 @@ function addStoredRows(
 			disabledCause: classifyDisabledCause(record.disabledCause, record.disabled),
 			health: storedHealth(authStorage, record),
 			...(safeUsage ? { usage: safeUsage } : {}),
+			...(usageAccessDenied ? { usageAccessDenied: { deniedAt: usageAccessDenied.deniedAt } } : {}),
 			capabilities: {
 				canCheck: true,
 				canPin,
@@ -568,6 +574,7 @@ export function buildAccountInventorySnapshot(input: AccountInventoryInput): Acc
 }
 
 function applyStoredCheck(
+	authStorage: AuthStorage,
 	rows: AccountInventoryRow[],
 	results: CredentialHealthResult[],
 ): AccountInventoryCheckResult[] {
@@ -583,6 +590,15 @@ function applyStoredCheck(
 		if (result.report) {
 			row.usage = freshUsageCache(result.report);
 			row.capabilities.hasCachedUsage = true;
+			delete row.usageAccessDenied;
+		} else {
+			// The snapshot predates the check, which may have just been refused.
+			const denied = authStorage.getUsageAccessDenial(row.provider as Provider, result.id);
+			if (denied) {
+				row.usageAccessDenied = { deniedAt: denied.deniedAt };
+				delete row.usage;
+				row.capabilities.hasCachedUsage = false;
+			}
 		}
 		checked.push({
 			rowId: row.id,
@@ -613,6 +629,7 @@ export async function checkAccountInventory(input: AccountInventoryInput): Promi
 	}
 	const authStorageOwner = input.modelRegistry?.getAuthStorageOwner?.();
 	applyStoredCheck(
+		authStorage,
 		rows,
 		await authStorage.checkCredentials({
 			provider: input.provider,

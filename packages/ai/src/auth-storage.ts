@@ -21,6 +21,7 @@ import type { Provider } from "./types";
 import {
 	type CredentialRankingStrategy,
 	type UsageCredential as ProviderUsageCredential,
+	UsageAccessDeniedError,
 	UsageAuthenticationError,
 	type UsageFetchContext,
 	type UsageFetchParams,
@@ -811,6 +812,10 @@ export interface AuthCredentialStore {
 	fetchUsageReportsForProvider?(provider: Provider, signal?: AbortSignal): Promise<UsageReport[] | null>;
 	/** Synchronous, zero-network usage presentation peek. */
 	peekCachedUsagePresentation?(provider: Provider, credentialId: number): CachedUsagePresentation | undefined;
+	/** Zero-network read of the last usage refusal the store keeps for this account, including one that has ended. */
+	peekCachedUsageRefusal?(provider: Provider, credentialId: number): UsageRefusal | undefined;
+	/** Keep a refusal this process received itself, and drop usage the store saved before it. */
+	recordCredentialUsageRefusal?(provider: Provider, credentialId: number, refusal: UsageRefusal): void;
 	/** Record a safe usage observation after an explicit fetch/check. */
 	recordUsagePresentation?(observation: CachedUsagePresentation): void;
 	/** Read a safe, durable health observation for one credential row. */
@@ -1414,6 +1419,36 @@ type UsageCacheEntry<T> = {
 	expiresAt: number;
 };
 
+/** A provider's refusal to serve usage data for one stored account. */
+export interface UsageAccessDenial {
+	deniedAt: number;
+}
+
+/**
+ * The record behind a denial. The account counts as denied only while `token` is its current token and the
+ * refusal has not ended. `deniedAt` outlives both: usage fetched before it is never shown again.
+ */
+export interface UsageRefusal extends UsageAccessDenial {
+	/** {@link usageRefusalToken} of the access token the provider refused. */
+	token: string;
+	/** A later usage response succeeded. */
+	ended?: boolean;
+}
+
+export interface UsageAccessDenialEntry extends UsageAccessDenial {
+	credentialId: number;
+	token: string;
+}
+
+/** One-way digest that ties a refusal to an access token without storing or sending the token. */
+export function usageRefusalToken(accessToken: string | undefined): string {
+	return crypto
+		.createHash("sha256")
+		.update(accessToken ?? "")
+		.digest("hex")
+		.slice(0, 16);
+}
+
 interface UsageCache {
 	get<T>(key: string): UsageCacheEntry<T> | undefined;
 	getStale<T>(key: string): UsageCacheEntry<T> | undefined;
@@ -1579,6 +1614,8 @@ const HEALTH_CACHE_PREFIX = "account_health:v1:local:row:";
 const SOURCE_HEALTH_CACHE_PREFIX = "account_health:v1:source:";
 const SOURCE_USAGE_CACHE_PREFIX = "account_usage:v1:source:";
 const PRESENTATION_RETENTION_MS = 24 * 60 * 60_000;
+/** Outlasts every report from before a refusal: those stay displayable for a day after their own TTL. */
+export const USAGE_REFUSAL_RETENTION_MS = PRESENTATION_RETENTION_MS + 2 * USAGE_REPORT_TTL_MS;
 
 function safeUsageReport(report: UsageReport): SafeUsageReport {
 	const { raw: _raw, ...safe } = report;
@@ -4559,6 +4596,7 @@ export class AuthStorage {
 		provider: string,
 		sessionId?: string,
 		excludedIndices: ReadonlySet<number> = new Set(),
+		modelId?: string,
 		includeKnownUnusable = false,
 	): IndexedStoredCredential<ApiKeyCredential> | undefined {
 		const credentials = this.#getStoredCredentials(provider)
@@ -4578,7 +4616,7 @@ export class AuthStorage {
 			.filter(
 				entry => includeKnownUnusable || this.#storedApiKeyUsability(provider, entry.credential.key) !== false,
 			);
-		const unblocked = ordered.filter(entry => !this.#isCredentialBlocked(providerKey, entry.index));
+		const unblocked = ordered.filter(entry => !this.#isCredentialBlocked(providerKey, entry.index, modelId));
 		const candidates = unblocked.length > 0 ? unblocked : ordered;
 		return candidates.sort((left, right) => {
 			const usabilityRank = (credential: ApiKeyCredential): number =>
@@ -6505,8 +6543,19 @@ export class AuthStorage {
 		ctx: UsageFetchContext,
 		credentialId?: number,
 	): Promise<{ report: UsageReport | null; credential: UsageCredential }> {
+		const fetchUsage = async (credential: UsageCredential) => {
+			const request = { ...params, credential };
+			try {
+				return { report: await provider.fetchUsage(request, ctx), credential };
+			} catch (error) {
+				if (!(error instanceof UsageAccessDeniedError)) throw error;
+				// A refusal of a token that a login or a peer has since replaced says nothing about the current one.
+				if (!this.#recordUsageRefusal(request, credentialId)) return { report: null, credential };
+				throw error;
+			}
+		};
 		try {
-			return { report: await provider.fetchUsage(params, ctx), credential: params.credential };
+			return await fetchUsage(params.credential);
 		} catch (error) {
 			if (!(error instanceof UsageAuthenticationError) || params.credential.type !== "oauth") throw error;
 			params.signal?.throwIfAborted();
@@ -6542,7 +6591,7 @@ export class AuthStorage {
 			params.signal?.throwIfAborted();
 			// One retry only. A second rejection is an authentication failure,
 			// not "no usage data", and must not rotate the token again.
-			return { report: await provider.fetchUsage({ ...params, credential }, ctx), credential };
+			return await fetchUsage(credential);
 		}
 	}
 
@@ -6646,7 +6695,7 @@ export class AuthStorage {
 		const cached = this.#usageCache.get<UsageReport | null>(cacheKey);
 		// Fresh cache hit: return whatever's there (success or null fallback).
 		if (cached && cached.expiresAt > now) {
-			return cached.value;
+			return this.#withoutRefusedReport(request, cached.value);
 		}
 
 		const inFlight = this.#usageRequestInFlight.get(cacheKey);
@@ -6659,7 +6708,7 @@ export class AuthStorage {
 			const leaseClaim = this.#tryAcquireUsageFetchLease(cacheKey);
 			if (leaseClaim === false) {
 				const shared = await this.#waitForUsageReportFromPeer(cacheKey);
-				if (!shared.leaseAcquired) return shared.value;
+				if (!shared.leaseAcquired) return this.#withoutRefusedReport(request, shared.value);
 			}
 			const leaseOwned = leaseClaim !== undefined;
 			try {
@@ -6728,7 +6777,7 @@ export class AuthStorage {
 	): Promise<UsageReport | null> {
 		const report = await this.#fetchUsageUncached(request, timeoutMs, logDetails);
 		if (this.#getProviderGeneration(provider) !== credentialGeneration) return null;
-		if (report !== null) {
+		if (report !== null && this.#acceptUsageReport(request, report)) {
 			// Success: stagger per-credential cache expiry so all accounts don't
 			// refresh in the same window — Anthropic / OpenAI rate-limit `/usage`
 			// per source IP regardless of account, and synchronized 5-credential
@@ -6743,11 +6792,188 @@ export class AuthStorage {
 		// report. Without a previous value, persist the failure itself for a
 		// longer cool-down so neither this process nor its siblings re-probe a
 		// rate-limited endpoint on every credential selection.
-		const lastGood = this.#readRetainedLastGoodUsage(cacheKey);
+		const lastGood = this.#withoutRefusedReport(request, this.#readRetainedLastGoodUsage(cacheKey));
 		const backoffMs = lastGood !== null ? USAGE_FAILURE_BACKOFF_MS : USAGE_FAILURE_NEGATIVE_TTL_MS;
 		const backoffJitter = backoffMs * (Math.random() * 0.5 - 0.25);
 		this.#usageCache.set(cacheKey, { value: lastGood, expiresAt: Date.now() + backoffMs + backoffJitter });
 		return lastGood;
+	}
+
+	/**
+	 * Refusals are kept per account, not per report key: an explicit check pins the
+	 * adapter's destination while ranking passes the model URL, so the same account
+	 * has reports under more than one key. They stay outside the `report:` prefix
+	 * because a change to any account of the provider clears that.
+	 */
+	#buildUsageDenialCacheKey(request: UsageRequestDescriptor): string {
+		return `refusal:${request.provider}:${this.#buildUsageCacheIdentity(request.credential)}`;
+	}
+
+	/**
+	 * A 403 is the provider's answer about this account, not a transient failure,
+	 * so remember it past the probe cool-down. Later 429s and timeouts do not end
+	 * it; only a successful report or a new token does.
+	 */
+	#recordUsageRefusal(request: UsageRequestDescriptor, credentialId?: number): boolean {
+		const refusal = { deniedAt: Date.now(), token: usageRefusalToken(request.credential.accessToken) };
+		let current = true;
+		this.#updateUsageRefusal(request, known => {
+			current = this.#isStoredUsageCredential(request.provider, request.credential);
+			return current && !(known && known.deniedAt >= refusal.deniedAt) ? refusal : undefined;
+		});
+		const id = credentialId ?? this.#findStoredCredentialIdForUsageCredential(request.provider, request.credential);
+		if (current && id !== undefined)
+			this.#store.recordCredentialUsageRefusal?.(resolveOAuthStorageProvider(request.provider), id, refusal);
+		return current;
+	}
+
+	/** Compare and write as one step, so processes sharing the store cannot replace a later refusal. */
+	#updateUsageRefusal(
+		request: UsageRequestDescriptor,
+		update: (known: UsageRefusal | undefined) => UsageRefusal | undefined,
+	): void {
+		const apply = () => {
+			const next = update(this.#readUsageRefusal(request));
+			if (next)
+				this.#usageCache.set(this.#buildUsageDenialCacheKey(request), {
+					value: next,
+					expiresAt: next.deniedAt + USAGE_REFUSAL_RETENTION_MS,
+				});
+		};
+		try {
+			this.underCredentialWriteLock(apply);
+		} catch (error) {
+			logger.debug("AuthStorage usage refusal updated without the store lock", { error: String(error) });
+			apply();
+		}
+	}
+
+	/** Reads the store, not memory, so a login in another process counts too. */
+	#isStoredUsageCredential(provider: Provider, credential: UsageCredential): boolean {
+		if (credential.type !== "oauth") return true;
+		return this.#store
+			.listAuthCredentials(resolveOAuthStorageProvider(provider))
+			.some(row => row.credential.type === "oauth" && row.credential.access === credential.accessToken);
+	}
+
+	/**
+	 * A successful report ends a refusal only when the provider answered it later.
+	 * Concurrent requests can finish out of order, so an older success is discarded.
+	 */
+	#acceptUsageReport(request: UsageRequestDescriptor, report: UsageReport, credentialId?: number): boolean {
+		if (!this.#withoutRefusedReport(request, report, credentialId)) return false;
+		if (!this.#readUsageRefusal(request)) return true;
+		let accepted = true;
+		this.#updateUsageRefusal(request, known => {
+			accepted = !known || report.fetchedAt > known.deniedAt;
+			return known && accepted && !known.ended ? { ...known, ended: true } : undefined;
+		});
+		return accepted;
+	}
+
+	#readUsageRefusal(request: UsageRequestDescriptor): UsageRefusal | undefined {
+		const cached = this.#usageCache.get<UsageRefusal>(this.#buildUsageDenialCacheKey(request));
+		return cached && cached.expiresAt > Date.now() ? cached.value : undefined;
+	}
+
+	/**
+	 * Drop a report fetched before the account's last refusal, even one that has ended: reports are cached per
+	 * base URL, so a recovery seen at one URL leaves older reports behind under others.
+	 * Pass the row id where the store may know of a refusal this process did not see.
+	 */
+	#withoutRefusedReport(
+		request: UsageRequestDescriptor,
+		report: UsageReport | null,
+		credentialId = request.credentialId,
+	): UsageReport | null {
+		if (!report) return null;
+		const shared =
+			credentialId === undefined
+				? undefined
+				: this.#store.peekCachedUsageRefusal?.(resolveOAuthStorageProvider(request.provider), credentialId);
+		return [this.#readUsageRefusal(request), shared].some(
+			refusal => refusal && !(report.fetchedAt > refusal.deniedAt),
+		)
+			? null
+			: report;
+	}
+
+	/**
+	 * Drop reports the provider has since refused to renew from a list built elsewhere or before the refusal.
+	 * A report that also matches an account without such a refusal stays.
+	 */
+	#withoutRefusedReports(reports: UsageReport[] | null): UsageReport[] | null {
+		return (
+			reports?.filter(report => {
+				const provider = resolveOAuthStorageProvider(report.provider);
+				const credentials = this.#getStoredCredentials(provider).flatMap(({ id, credential }) =>
+					credential.type === "oauth" ? [{ id, credential }] : [],
+				);
+				const claimedOrganizationIds = new Set(
+					credentials.flatMap(({ credential }) => credential.organizationId?.trim().toLowerCase() || []),
+				);
+				const matches = credentials.filter(
+					({ credential }) =>
+						this.#usageReportOrganizationMatchesStoredCredential(report, credential, claimedOrganizationIds) &&
+						this.#usageReportMatchesStoredCredentialIdentity(report, credential),
+				);
+				// Members of one organization share its id, and Claude may report that id as the account's.
+				const email = this.#getUsageReportMetadataValue(report, "email")?.toLowerCase();
+				const emailOf = (credential: OAuthCredential) => credential.email?.trim().toLowerCase();
+				const sameEmail = matches.filter(({ credential }) => email && emailOf(credential) === email);
+				const owners =
+					sameEmail.length > 0 ? sameEmail : matches.filter(({ credential }) => !email || !emailOf(credential));
+				return (
+					owners.length === 0 ||
+					owners.some(({ id, credential }) =>
+						this.#withoutRefusedReport(
+							this.#buildUsageRequestForOauth(provider, credential, undefined, id),
+							report,
+						),
+					)
+				);
+			}) ?? null
+		);
+	}
+
+	/** Cache-only: the provider's latest answer for this stored account was to refuse usage data (HTTP 403). */
+	getUsageAccessDenial(provider: Provider, credentialId: number): UsageAccessDenial | undefined {
+		const refusal = this.#activeUsageRefusal(provider, credentialId);
+		return refusal && { deniedAt: refusal.deniedAt };
+	}
+
+	#activeUsageRefusal(provider: Provider, credentialId: number): UsageRefusal | undefined {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const entry = this.#getStoredCredentials(storageProvider).find(candidate => candidate.id === credentialId);
+		if (entry?.credential.type !== "oauth") return undefined;
+		const token = usageRefusalToken(entry.credential.access);
+		const refusals = [
+			this.#readUsageRefusal(this.#buildUsageRequestForOauth(storageProvider, entry.credential)),
+			this.#store.peekCachedUsageRefusal?.(storageProvider, credentialId),
+		].filter(refusal => refusal !== undefined);
+		// A broker store fetches its own reports, so a newer one there supersedes a refusal seen by a local check.
+		const answeredAt = Math.max(
+			this.#store.peekCachedUsagePresentation?.(storageProvider, credentialId)?.fetchedAt ?? 0,
+			...refusals.filter(refusal => refusal.ended).map(refusal => refusal.deniedAt),
+		);
+		return refusals
+			.filter(
+				refusal =>
+					!refusal.ended &&
+					refusal.token === token &&
+					refusal.deniedAt > Math.max(answeredAt, Date.now() - PRESENTATION_RETENTION_MS),
+			)
+			.sort((a, b) => b.deniedAt - a.deniedAt)[0];
+	}
+
+	/** Refusals known for the stored accounts, for a broker to pass on to its clients. */
+	listUsageAccessDenials(provider?: Provider): UsageAccessDenialEntry[] {
+		return this.#store
+			.listAuthCredentials(provider && resolveOAuthStorageProvider(provider))
+			.flatMap(({ id, provider: storageProvider }) => {
+				const refusal = this.#activeUsageRefusal(storageProvider as Provider, id);
+				return refusal ? [{ credentialId: id, deniedAt: refusal.deniedAt, token: refusal.token }] : [];
+			});
 	}
 
 	#captureUsageProviderGenerations(requests: ReadonlyArray<UsageRequestDescriptor>): Map<string, number> {
@@ -7123,9 +7349,12 @@ export class AuthStorage {
 		const storeHook = this.#store.getUsageReport?.bind(this.#store);
 		if (storeHook) {
 			const report = await storeHook(provider, credential, options?.signal);
-			if (report) {
-				this.#clearUsageLimitBackoffForStoreUsageReport(provider, credential, report, options?.credentialId);
-			}
+			if (!report) return null;
+			const request = this.#buildUsageRequestForOauth(provider, credential, options?.baseUrl);
+			const credentialId =
+				options?.credentialId ?? this.#findStoredCredentialIdForUsageCredential(provider, request.credential);
+			if (!this.#withoutRefusedReport(request, report, credentialId)) return null;
+			this.#clearUsageLimitBackoffForStoreUsageReport(provider, credential, report, options?.credentialId);
 			return report;
 		}
 		return raceUsageWithSignal(
@@ -7155,10 +7384,11 @@ export class AuthStorage {
 		if (credentialId !== undefined) {
 			const storageProvider = resolveOAuthStorageProvider(provider);
 			const presentation = this.#store.peekCachedUsagePresentation?.(storageProvider, credentialId);
-			if (presentation && presentation.freshUntil > now) return presentation.usage;
+			if (presentation && presentation.freshUntil > now && !this.getUsageAccessDenial(provider, credentialId))
+				return presentation.usage;
 		}
 		const cached = this.#usageCache.get<UsageReport | null>(this.#buildUsageReportCacheKey(request));
-		return cached && cached.expiresAt > now ? cached.value : null;
+		return cached && cached.expiresAt > now ? this.#withoutRefusedReport(request, cached.value, credentialId) : null;
 	}
 
 	async fetchUsageReports(options?: {
@@ -7182,7 +7412,9 @@ export class AuthStorage {
 			? (this.#fetchUsageReportsForProviderOverride ?? this.#store.fetchUsageReportsForProvider?.bind(this.#store))
 			: undefined;
 		if (scopedStoreFetch && options?.provider) {
-			const reports = await raceUsageWithSignal(scopedStoreFetch(options.provider), options.signal);
+			const reports = this.#withoutRefusedReports(
+				await raceUsageWithSignal(scopedStoreFetch(options.provider), options.signal),
+			);
 			this.#clearUsageLimitBackoffsForStoreUsageReports(options.provider, reports);
 			return reports;
 		}
@@ -7207,7 +7439,7 @@ export class AuthStorage {
 				});
 				this.#usageReportsInFlight.set(OVERRIDE_KEY, shared);
 			}
-			const reports = await raceUsageWithSignal(shared, options?.signal);
+			const reports = this.#withoutRefusedReports(await raceUsageWithSignal(shared, options?.signal));
 			this.#clearUsageLimitBackoffsForStoreUsageReports(undefined, reports);
 			return reports;
 		}
@@ -7223,7 +7455,7 @@ export class AuthStorage {
 		const cacheKey = this.#buildUsageReportsCacheKey(requests);
 		const providerGenerations = this.#captureUsageProviderGenerations(requests);
 		const inFlight = this.#usageReportsInFlight.get(cacheKey);
-		if (inFlight) return raceUsageWithSignal(inFlight, options?.signal);
+		if (inFlight) return this.#withoutRefusedReports(await raceUsageWithSignal(inFlight, options?.signal));
 
 		const promise = (async () => {
 			let leaseOwned = false;
@@ -7304,7 +7536,7 @@ export class AuthStorage {
 		});
 
 		this.#usageReportsInFlight.set(cacheKey, promise);
-		return raceUsageWithSignal(promise, options?.signal);
+		return this.#withoutRefusedReports(await raceUsageWithSignal(promise, options?.signal));
 	}
 
 	/**
@@ -7333,7 +7565,7 @@ export class AuthStorage {
 		const presentation = this.#store.peekCachedUsagePresentation?.(storageProvider, credentialId);
 		if (presentation) {
 			const now = Date.now();
-			if (presentation.retainUntil > now) {
+			if (presentation.retainUntil > now && !this.getUsageAccessDenial(provider, credentialId)) {
 				return {
 					report: presentation.usage,
 					fetchedAt: presentation.fetchedAt,
@@ -7358,6 +7590,7 @@ export class AuthStorage {
 		const cached = this.#usageCache.getStale<UsageReport | null>(this.#buildUsageReportCacheKey(request));
 		if (!cached || cached.value === null || cached.expiresAt + PRESENTATION_RETENTION_MS < Date.now())
 			return undefined;
+		if (!this.#withoutRefusedReport(request, cached.value, credentialId)) return undefined;
 		return {
 			report: safeUsageReport(cached.value),
 			fetchedAt: cached.value.fetchedAt,
@@ -7369,6 +7602,19 @@ export class AuthStorage {
 
 	/** Cache-only health observation; unknown means no retained explicit check. */
 	getCachedCredentialHealth(credentialId: number): CachedCredentialHealth {
+		const health = this.#readCachedCredentialHealth(credentialId);
+		if (health.status !== "failed") return health;
+		// A check that failed on a refusal says nothing once that refusal no longer applies, such as after a new login.
+		const provider = this.#store.listCredentialInventory?.().find(row => row.id === credentialId)
+			?.provider as Provider;
+		return provider &&
+			health.reason === new UsageAccessDeniedError(provider).message &&
+			!this.getUsageAccessDenial(provider, credentialId)
+			? { status: "unknown", reason: null }
+			: health;
+	}
+
+	#readCachedCredentialHealth(credentialId: number): CachedCredentialHealth {
 		const inventory = this.#store.listCredentialInventory?.() ?? [];
 		const row = inventory.find(candidate => candidate.id === credentialId);
 		if (row?.disabled) return { status: "failed", reason: scrubHealthReason(row.disabledCause ?? "disabled") };
@@ -7687,6 +7933,12 @@ export class AuthStorage {
 				params = { ...params, credential };
 				if (report === null) {
 					base.reason = "usage probe returned no data for this credential";
+				} else if (!this.#acceptUsageReport(params, report, row.id)) {
+					const denied = this.getUsageAccessDenial(row.provider as Provider, row.id) !== undefined;
+					base.ok = denied ? false : null;
+					base.reason = denied
+						? new UsageAccessDeniedError(row.provider).message
+						: "usage response was older than a refusal that has since ended";
 				} else {
 					base.ok = true;
 					this.#clearUsageLimitBackoffForUsageReport(row.provider as Provider, credential, report, row.id);
@@ -7988,6 +8240,7 @@ export class AuthStorage {
 			usageChecked: boolean;
 			blocked: boolean;
 			blockedUntil?: number;
+			usageDenied: boolean;
 			hasPriorityBoost: boolean;
 			secondaryUsed: number;
 			secondaryDrainRate: number;
@@ -8076,6 +8329,7 @@ export class AuthStorage {
 				usageChecked,
 				blocked,
 				blockedUntil,
+				usageDenied: usage === null && this.getUsageAccessDenial(args.provider, selection.id) !== undefined,
 				hasPriorityBoost: strategy.hasPriorityBoost?.(primary) ?? false,
 				secondaryUsed: this.#normalizeUsageFraction(secondaryTarget),
 				secondaryDrainRate: this.#computeWindowDrainRate(
@@ -8100,6 +8354,9 @@ export class AuthStorage {
 				if (leftBlockedUntil !== rightBlockedUntil) return leftBlockedUntil - rightBlockedUntil;
 				return left.orderPos - right.orderPos;
 			}
+			// Without a report a refused account would rank as half used and could win.
+			// It stays a candidate: the refusal may cover usage data only.
+			if (left.usageDenied !== right.usageDenied) return left.usageDenied ? 1 : -1;
 			if (left.hasPriorityBoost !== right.hasPriorityBoost) return left.hasPriorityBoost ? -1 : 1;
 			if (this.#credentialRankingMode === "earliest-reset" && left.resetAtMs !== right.resetAtMs) {
 				// Earliest-expiry-first: drain the soonest-to-reset account before
@@ -9253,11 +9510,7 @@ export class AuthStorage {
 			// Env-sourced (`apiKeyEnv`) override: same precedence as getApiKey —
 			// a stored api_key credential from `auth login` wins, stored OAuth
 			// still yields to the indirection.
-			const storedApiKey = await this.#resolveStoredApiKeyOverEnvConfig(
-				provider,
-				selectedCredential,
-				options?.baseUrl,
-			);
+			const storedApiKey = await this.#resolveStoredApiKeyOverEnvConfig(provider, selectedCredential, options);
 			return storedApiKey ?? configKey;
 		}
 		if (selectedCredential?.credential.type === "api_key") {
@@ -9293,7 +9546,12 @@ export class AuthStorage {
 
 		const attemptedApiKeyIndices = new Set<number>();
 		for (;;) {
-			const apiKeySelection = this.#selectApiKeyCredential(provider, undefined, attemptedApiKeyIndices);
+			const apiKeySelection = this.#selectApiKeyCredential(
+				provider,
+				undefined,
+				attemptedApiKeyIndices,
+				options?.modelId,
+			);
 			if (!apiKeySelection) break;
 			attemptedApiKeyIndices.add(apiKeySelection.index);
 			const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, options?.baseUrl);
@@ -9438,7 +9696,7 @@ export class AuthStorage {
 			const storedApiKey = await this.#resolveStoredApiKeyOverEnvConfig(
 				provider,
 				selectedCredential,
-				options?.baseUrl,
+				options,
 				sessionId,
 				rowId => {
 					storedRowId = rowId;
@@ -9477,7 +9735,12 @@ export class AuthStorage {
 		const attemptedApiKeyIndices = new Set<number>();
 		if (!selectedCredential) {
 			for (;;) {
-				const apiKeySelection = this.#selectApiKeyCredential(provider, sessionId, attemptedApiKeyIndices);
+				const apiKeySelection = this.#selectApiKeyCredential(
+					provider,
+					sessionId,
+					attemptedApiKeyIndices,
+					options?.modelId,
+				);
 				if (!apiKeySelection) break;
 				attemptedApiKeyIndices.add(apiKeySelection.index);
 				const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, options?.baseUrl);
@@ -9500,7 +9763,13 @@ export class AuthStorage {
 
 		if (!selectedCredential) {
 			for (;;) {
-				const apiKeySelection = this.#selectApiKeyCredential(provider, sessionId, attemptedApiKeyIndices, true);
+				const apiKeySelection = this.#selectApiKeyCredential(
+					provider,
+					sessionId,
+					attemptedApiKeyIndices,
+					options?.modelId,
+					true,
+				);
 				if (!apiKeySelection) break;
 				attemptedApiKeyIndices.add(apiKeySelection.index);
 				const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, options?.baseUrl);
@@ -9552,12 +9821,12 @@ export class AuthStorage {
 	async #resolveStoredApiKeyOverEnvConfig(
 		provider: string,
 		selectedCredential: ({ index: number } & StoredCredential) | undefined,
-		baseUrl?: string,
+		options?: Pick<AuthApiKeyOptions, "baseUrl" | "modelId">,
 		sessionId?: string,
 		onCredentialRowResolved?: (rowId: number) => void,
 	): Promise<string | undefined> {
 		if (selectedCredential?.credential.type === "api_key") {
-			const resolved = await this.#resolveStoredApiKey(provider, selectedCredential.credential, baseUrl);
+			const resolved = await this.#resolveStoredApiKey(provider, selectedCredential.credential, options?.baseUrl);
 			if (resolved) {
 				this.#recordSessionCredential(provider, sessionId, "api_key", selectedCredential.index);
 				onCredentialRowResolved?.(selectedCredential.id);
@@ -9567,10 +9836,15 @@ export class AuthStorage {
 		}
 		const attemptedApiKeyIndices = new Set<number>();
 		for (;;) {
-			const apiKeySelection = this.#selectApiKeyCredential(provider, sessionId, attemptedApiKeyIndices);
+			const apiKeySelection = this.#selectApiKeyCredential(
+				provider,
+				sessionId,
+				attemptedApiKeyIndices,
+				options?.modelId,
+			);
 			if (!apiKeySelection) return undefined;
 			attemptedApiKeyIndices.add(apiKeySelection.index);
-			const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, baseUrl);
+			const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, options?.baseUrl);
 			if (resolved) {
 				this.#recordSessionCredential(provider, sessionId, "api_key", apiKeySelection.index);
 				onCredentialRowResolved?.(apiKeySelection.id);
@@ -10614,140 +10888,219 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
+	#isSchemaCurrent(): boolean {
+		const objects = this.#withStatement(
+			"SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')",
+			statement => statement.all() as Array<{ type: string; name: string }>,
+		);
+		const present = new Set<string>();
+		for (const row of objects) {
+			present.add(`${row.type}:${row.name}`);
+		}
+		const requiredObjects = [
+			"table:auth_schema_version",
+			"table:cache",
+			"table:oauth_refresh_leases",
+			"table:auth_broker_local_providers",
+			"table:auth_broker_local_provider_scopes",
+			"table:auth_broker_incarnation",
+			"table:auth_broker_local_credentials",
+			"table:auth_broker_pending_revocations",
+			"table:auth_broker_fallback_intents",
+			"table:auth_broker_fallback_pin_reconciliations",
+			"table:oauth_rejected_refresh_attempts",
+			"table:auth_credentials",
+			"index:idx_cache_expires",
+			"index:idx_oauth_refresh_leases_expires",
+			"index:idx_auth_broker_local_credentials_provider",
+			"index:idx_auth_broker_local_credentials_identity",
+			"index:idx_auth_broker_pending_revocations_authority",
+			"index:idx_auth_broker_fallback_intents_authority",
+			"index:idx_auth_broker_fallback_pin_reconciliations_authority",
+			"index:idx_auth_provider",
+			"index:idx_auth_provider_identity",
+			"trigger:reject_indeterminate_oauth_lease_insert",
+			"trigger:reject_indeterminate_oauth_lease_update",
+			"trigger:retire_oauth_rejected_refresh_attempt_on_complete",
+			"trigger:retire_oauth_rejected_refresh_attempt_on_complete_local",
+		];
+		for (const required of requiredObjects) {
+			if (!present.has(required)) return false;
+		}
+		if (this.#readAuthSchemaVersion() !== AUTH_SCHEMA_VERSION) return false;
+		const localSeq = this.#withStatement(
+			`SELECT seq FROM sqlite_sequence WHERE name = '${BROKER_LOCAL_CREDENTIALS_TABLE}'`,
+			statement => {
+				const row = statement.get() as { seq?: number } | undefined;
+				return typeof row?.seq === "number" ? row.seq : null;
+			},
+		);
+		if (localSeq === null || localSeq < BROKER_LOCAL_CREDENTIAL_ID_BASE) return false;
+		const missingIdentityKey = this.#withStatement(
+			"SELECT 1 AS present FROM auth_credentials WHERE identity_key IS NULL LIMIT 1",
+			statement => (statement.get() as { present?: number } | undefined)?.present === 1,
+		);
+		if (missingIdentityKey) return false;
+		const missingBrokerScope = this.#withStatement(
+			`SELECT 1 AS present FROM auth_broker_local_providers p
+			 WHERE NOT EXISTS (
+				SELECT 1 FROM auth_broker_local_provider_scopes s
+				WHERE s.broker_authority = p.broker_authority AND s.provider = p.provider
+			 )
+			 LIMIT 1`,
+			statement => (statement.get() as { present?: number } | undefined)?.present === 1,
+		);
+		return !missingBrokerScope;
+	}
+
 	#initializeSchema(): void {
 		// Apply busy_timeout FIRST: `PRAGMA journal_mode=WAL` needs a brief
 		// exclusive lock, and without an active busy_timeout a concurrent writer
 		// makes it fail immediately with SQLITE_BUSY (deterministic on Windows,
 		// where file locks are mandatory).
 		this.#db.run("PRAGMA busy_timeout=5000");
-		this.#db.run(`
-			PRAGMA journal_mode=WAL;
-			PRAGMA synchronous=NORMAL;
-			CREATE TABLE IF NOT EXISTS auth_schema_version (
-				id INTEGER PRIMARY KEY CHECK (id = 1),
-				version INTEGER NOT NULL
-			);
-			CREATE TABLE IF NOT EXISTS cache (
-				key TEXT PRIMARY KEY,
-				value TEXT NOT NULL,
-				expires_at INTEGER NOT NULL
-			);
-			CREATE INDEX IF NOT EXISTS idx_cache_expires ON cache(expires_at);
-			CREATE TABLE IF NOT EXISTS oauth_refresh_leases (
-				credential_id INTEGER PRIMARY KEY,
-				owner TEXT NOT NULL,
-				token_fingerprint TEXT NOT NULL,
-				expires_at INTEGER NOT NULL
-			);
-			CREATE INDEX IF NOT EXISTS idx_oauth_refresh_leases_expires ON oauth_refresh_leases(expires_at);
-			CREATE TABLE IF NOT EXISTS auth_broker_local_providers (
-				broker_authority TEXT NOT NULL,
-				provider TEXT NOT NULL,
-				created_at INTEGER NOT NULL,
-				PRIMARY KEY (broker_authority, provider)
-			);
-			CREATE TABLE IF NOT EXISTS auth_broker_local_provider_scopes (
-				broker_authority TEXT NOT NULL,
-				provider TEXT NOT NULL,
-				created_at INTEGER NOT NULL,
-				PRIMARY KEY (broker_authority, provider)
-			);
-			CREATE TABLE IF NOT EXISTS auth_broker_incarnation (
-				id INTEGER PRIMARY KEY CHECK (id = 1),
-				incarnation TEXT NOT NULL,
-				created_at INTEGER NOT NULL
-			);
-			CREATE TABLE IF NOT EXISTS auth_broker_local_credentials (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				provider TEXT NOT NULL,
-				credential_type TEXT NOT NULL,
-				data TEXT NOT NULL,
-				disabled_cause TEXT DEFAULT NULL,
-				identity_key TEXT DEFAULT NULL,
-				revision INTEGER NOT NULL DEFAULT 1,
-				created_at INTEGER NOT NULL DEFAULT (${SQLITE_NOW_EPOCH}),
-				updated_at INTEGER NOT NULL DEFAULT (${SQLITE_NOW_EPOCH})
-			);
-			CREATE INDEX IF NOT EXISTS idx_auth_broker_local_credentials_provider ON auth_broker_local_credentials(provider);
-			CREATE INDEX IF NOT EXISTS idx_auth_broker_local_credentials_identity ON auth_broker_local_credentials(provider, identity_key) WHERE identity_key IS NOT NULL;
-			CREATE TABLE IF NOT EXISTS auth_broker_pending_revocations (
-				broker_authority TEXT NOT NULL,
-				provider TEXT NOT NULL,
-				broker_credential_id INTEGER NOT NULL,
-				created_at INTEGER NOT NULL,
-				PRIMARY KEY (broker_authority, provider, broker_credential_id)
-			);
-			CREATE INDEX IF NOT EXISTS idx_auth_broker_pending_revocations_authority ON auth_broker_pending_revocations(broker_authority);
-			CREATE TABLE IF NOT EXISTS auth_broker_fallback_intents (
-				broker_authority TEXT NOT NULL,
-				provider TEXT NOT NULL,
-				owner TEXT,
-				mode TEXT NOT NULL CHECK (mode IN ('upsert', 'replace')),
-				credentials_json TEXT NOT NULL,
-				created_at INTEGER NOT NULL,
-				PRIMARY KEY (broker_authority, provider)
-			);
-			CREATE INDEX IF NOT EXISTS idx_auth_broker_fallback_intents_authority ON auth_broker_fallback_intents(broker_authority);
-			CREATE TABLE IF NOT EXISTS auth_broker_fallback_pin_reconciliations (
-				broker_authority TEXT NOT NULL,
-				provider TEXT NOT NULL,
-				broker_credential_id INTEGER NOT NULL,
-				broker_incarnation TEXT NOT NULL,
-				selector_kind TEXT NOT NULL CHECK (selector_kind IN ('email', 'account', 'org')),
-				selector_value TEXT NOT NULL,
-				created_at INTEGER NOT NULL,
-				PRIMARY KEY (broker_authority, provider, broker_credential_id, broker_incarnation)
-			);
-			CREATE INDEX IF NOT EXISTS idx_auth_broker_fallback_pin_reconciliations_authority ON auth_broker_fallback_pin_reconciliations(broker_authority);
-			CREATE TABLE IF NOT EXISTS oauth_rejected_refresh_attempts (
-				credential_id INTEGER PRIMARY KEY,
-				token_fingerprint TEXT NOT NULL
-			);
-			-- Enforce the fence for already-running base-version SQLite claimers,
-			-- which do not read the marker. Known-outcome completion needs no lease write.
-			CREATE TRIGGER IF NOT EXISTS reject_indeterminate_oauth_lease_insert
-			BEFORE INSERT ON oauth_refresh_leases
-			WHEN EXISTS (SELECT 1 FROM oauth_rejected_refresh_attempts
-				WHERE credential_id = NEW.credential_id AND token_fingerprint = NEW.token_fingerprint)
-			BEGIN
-				SELECT RAISE(ABORT, 'OAuth refresh outcome is indeterminate; sign in again before reusing this credential');
-			END;
-			CREATE TRIGGER IF NOT EXISTS reject_indeterminate_oauth_lease_update
-			BEFORE UPDATE ON oauth_refresh_leases
-			WHEN (NEW.expires_at > OLD.expires_at OR NEW.owner != OLD.owner OR NEW.token_fingerprint != OLD.token_fingerprint)
-			AND EXISTS (SELECT 1 FROM oauth_rejected_refresh_attempts
-				WHERE credential_id = NEW.credential_id AND token_fingerprint = NEW.token_fingerprint)
-			BEGIN
-				SELECT RAISE(ABORT, 'OAuth refresh outcome is indeterminate; sign in again before reusing this credential');
-			END;
-		`);
-		this.#seedBrokerLocalCredentialSequence();
+		this.#db.run("PRAGMA journal_mode=WAL");
+		this.#db.run("PRAGMA synchronous=NORMAL");
 
-		if (!this.#authCredentialsTableExists()) {
-			this.#createAuthCredentialsTable();
-			this.#createOAuthRefreshCompletionTrigger();
-			this.#writeAuthSchemaVersion(AUTH_SCHEMA_VERSION);
+		if (this.#isSchemaCurrent()) {
+			// Verify the database file itself is writable before returning early so
+			// read-only database files fail closed on open with SQLITE_READONLY.
+			this.#db.run("UPDATE auth_schema_version SET version = version WHERE id = 1");
 			return;
 		}
 
-		const schemaVersion = this.#readAuthSchemaVersion() ?? this.#inferAuthSchemaVersion();
-		const shouldWriteSchemaVersion = schemaVersion <= AUTH_SCHEMA_VERSION;
-		if (schemaVersion > AUTH_SCHEMA_VERSION) {
-			logger.warn("SqliteAuthCredentialStore schema version mismatch", {
-				current: schemaVersion,
-				expected: AUTH_SCHEMA_VERSION,
-			});
-		} else if (schemaVersion < AUTH_SCHEMA_VERSION) {
-			this.#migrateAuthSchema(schemaVersion);
-		}
+		// Wrap all schema DDL, migrations, seeds, and backfills in a single
+		// IMMEDIATE transaction so initialization/migration performs one fsync
+		// instead of one per statement and serializes concurrent openers.
+		const initializeInTransaction = this.#db.transaction(() => {
+			this.#db.run(`
+				CREATE TABLE IF NOT EXISTS auth_schema_version (
+					id INTEGER PRIMARY KEY CHECK (id = 1),
+					version INTEGER NOT NULL
+				);
+				CREATE TABLE IF NOT EXISTS cache (
+					key TEXT PRIMARY KEY,
+					value TEXT NOT NULL,
+					expires_at INTEGER NOT NULL
+				);
+				CREATE INDEX IF NOT EXISTS idx_cache_expires ON cache(expires_at);
+				CREATE TABLE IF NOT EXISTS oauth_refresh_leases (
+					credential_id INTEGER PRIMARY KEY,
+					owner TEXT NOT NULL,
+					token_fingerprint TEXT NOT NULL,
+					expires_at INTEGER NOT NULL
+				);
+				CREATE INDEX IF NOT EXISTS idx_oauth_refresh_leases_expires ON oauth_refresh_leases(expires_at);
+				CREATE TABLE IF NOT EXISTS auth_broker_local_providers (
+					broker_authority TEXT NOT NULL,
+					provider TEXT NOT NULL,
+					created_at INTEGER NOT NULL,
+					PRIMARY KEY (broker_authority, provider)
+				);
+				CREATE TABLE IF NOT EXISTS auth_broker_local_provider_scopes (
+					broker_authority TEXT NOT NULL,
+					provider TEXT NOT NULL,
+					created_at INTEGER NOT NULL,
+					PRIMARY KEY (broker_authority, provider)
+				);
+				CREATE TABLE IF NOT EXISTS auth_broker_incarnation (
+					id INTEGER PRIMARY KEY CHECK (id = 1),
+					incarnation TEXT NOT NULL,
+					created_at INTEGER NOT NULL
+				);
+				CREATE TABLE IF NOT EXISTS auth_broker_local_credentials (
+					id INTEGER PRIMARY KEY AUTOINCREMENT,
+					provider TEXT NOT NULL,
+					credential_type TEXT NOT NULL,
+					data TEXT NOT NULL,
+					disabled_cause TEXT DEFAULT NULL,
+					identity_key TEXT DEFAULT NULL,
+					revision INTEGER NOT NULL DEFAULT 1,
+					created_at INTEGER NOT NULL DEFAULT (${SQLITE_NOW_EPOCH}),
+					updated_at INTEGER NOT NULL DEFAULT (${SQLITE_NOW_EPOCH})
+				);
+				CREATE INDEX IF NOT EXISTS idx_auth_broker_local_credentials_provider ON auth_broker_local_credentials(provider);
+				CREATE INDEX IF NOT EXISTS idx_auth_broker_local_credentials_identity ON auth_broker_local_credentials(provider, identity_key) WHERE identity_key IS NOT NULL;
+				CREATE TABLE IF NOT EXISTS auth_broker_pending_revocations (
+					broker_authority TEXT NOT NULL,
+					provider TEXT NOT NULL,
+					broker_credential_id INTEGER NOT NULL,
+					created_at INTEGER NOT NULL,
+					PRIMARY KEY (broker_authority, provider, broker_credential_id)
+				);
+				CREATE INDEX IF NOT EXISTS idx_auth_broker_pending_revocations_authority ON auth_broker_pending_revocations(broker_authority);
+				CREATE TABLE IF NOT EXISTS auth_broker_fallback_intents (
+					broker_authority TEXT NOT NULL,
+					provider TEXT NOT NULL,
+					owner TEXT,
+					mode TEXT NOT NULL CHECK (mode IN ('upsert', 'replace')),
+					credentials_json TEXT NOT NULL,
+					created_at INTEGER NOT NULL,
+					PRIMARY KEY (broker_authority, provider)
+				);
+				CREATE INDEX IF NOT EXISTS idx_auth_broker_fallback_intents_authority ON auth_broker_fallback_intents(broker_authority);
+				CREATE TABLE IF NOT EXISTS auth_broker_fallback_pin_reconciliations (
+					broker_authority TEXT NOT NULL,
+					provider TEXT NOT NULL,
+					broker_credential_id INTEGER NOT NULL,
+					broker_incarnation TEXT NOT NULL,
+					selector_kind TEXT NOT NULL CHECK (selector_kind IN ('email', 'account', 'org')),
+					selector_value TEXT NOT NULL,
+					created_at INTEGER NOT NULL,
+					PRIMARY KEY (broker_authority, provider, broker_credential_id, broker_incarnation)
+				);
+				CREATE INDEX IF NOT EXISTS idx_auth_broker_fallback_pin_reconciliations_authority ON auth_broker_fallback_pin_reconciliations(broker_authority);
+				CREATE TABLE IF NOT EXISTS oauth_rejected_refresh_attempts (
+					credential_id INTEGER PRIMARY KEY,
+					token_fingerprint TEXT NOT NULL
+				);
+				-- Enforce the fence for already-running base-version SQLite claimers,
+				-- which do not read the marker. Known-outcome completion needs no lease write.
+				CREATE TRIGGER IF NOT EXISTS reject_indeterminate_oauth_lease_insert
+				BEFORE INSERT ON oauth_refresh_leases
+				WHEN EXISTS (SELECT 1 FROM oauth_rejected_refresh_attempts
+					WHERE credential_id = NEW.credential_id AND token_fingerprint = NEW.token_fingerprint)
+				BEGIN
+					SELECT RAISE(ABORT, 'OAuth refresh outcome is indeterminate; sign in again before reusing this credential');
+				END;
+				CREATE TRIGGER IF NOT EXISTS reject_indeterminate_oauth_lease_update
+				BEFORE UPDATE ON oauth_refresh_leases
+				WHEN (NEW.expires_at > OLD.expires_at OR NEW.owner != OLD.owner OR NEW.token_fingerprint != OLD.token_fingerprint)
+				AND EXISTS (SELECT 1 FROM oauth_rejected_refresh_attempts
+					WHERE credential_id = NEW.credential_id AND token_fingerprint = NEW.token_fingerprint)
+				BEGIN
+					SELECT RAISE(ABORT, 'OAuth refresh outcome is indeterminate; sign in again before reusing this credential');
+				END;
+			`);
+			this.#seedBrokerLocalCredentialSequence();
 
-		this.#createAuthCredentialIndexes();
-		this.#createOAuthRefreshCompletionTrigger();
-		this.#backfillCredentialIdentityKeys();
-		this.#backfillBrokerLocalProviderScopes();
-		if (shouldWriteSchemaVersion) {
-			this.#writeAuthSchemaVersion(AUTH_SCHEMA_VERSION);
-		}
+			if (!this.#authCredentialsTableExists()) {
+				this.#createAuthCredentialsTable();
+				this.#createOAuthRefreshCompletionTrigger();
+				this.#writeAuthSchemaVersion(AUTH_SCHEMA_VERSION);
+				return;
+			}
+
+			const schemaVersion = this.#readAuthSchemaVersion() ?? this.#inferAuthSchemaVersion();
+			const shouldWriteSchemaVersion = schemaVersion <= AUTH_SCHEMA_VERSION;
+			if (schemaVersion > AUTH_SCHEMA_VERSION) {
+				logger.warn("SqliteAuthCredentialStore schema version mismatch", {
+					current: schemaVersion,
+					expected: AUTH_SCHEMA_VERSION,
+				});
+			} else if (schemaVersion < AUTH_SCHEMA_VERSION) {
+				this.#migrateAuthSchema(schemaVersion);
+			}
+
+			this.#createAuthCredentialIndexes();
+			this.#createOAuthRefreshCompletionTrigger();
+			this.#backfillCredentialIdentityKeys();
+			this.#backfillBrokerLocalProviderScopes();
+			if (shouldWriteSchemaVersion) {
+				this.#writeAuthSchemaVersion(AUTH_SCHEMA_VERSION);
+			}
+		});
+		initializeInTransaction.immediate();
 	}
 
 	#authCredentialsTableExists(): boolean {

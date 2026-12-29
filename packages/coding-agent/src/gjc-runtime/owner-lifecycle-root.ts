@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { verifyOwnerOnlyPathSecurity } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { prepareManagedDirectoryRoot } from "../session/internal/managed-session-storage";
 import { assertNoLinkedComponent } from "./owner-lifecycle-path";
 
@@ -20,7 +20,8 @@ export function prepareOwnerLifecycleRootSync(root: string): void {
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 	}
-	if (exists && !verifyOwnerOnlyPathSecurity(target, "directory").ok) throw new Error("owner_lifecycle_root_unsafe");
+	if (exists && !piNatives.verifyOwnerOnlyPathSecurity(target, "directory").ok)
+		throw new Error("owner_lifecycle_root_unsafe");
 	prepareManagedDirectoryRoot(target);
-	if (!verifyOwnerOnlyPathSecurity(target, "directory").ok) throw new Error("owner_lifecycle_root_unsafe");
+	if (!piNatives.verifyOwnerOnlyPathSecurity(target, "directory").ok) throw new Error("owner_lifecycle_root_unsafe");
 }

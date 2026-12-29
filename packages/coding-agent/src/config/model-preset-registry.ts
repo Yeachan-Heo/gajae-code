@@ -38,8 +38,32 @@ function verifyRegistryStateBytesNative(bytes: Buffer): NativeRegistryStateVerif
 	return nativeVerifyRegistryStateBytes(bytes);
 }
 
-const generationSourceBytes = new WeakMap<AcceptedGeneration, { bytes: Buffer; index: number }>();
-const nativeStateVerificationByBytes = new WeakMap<Buffer, NativeRegistryStateVerification>();
+const MODEL_PRESET_REGISTRY_CONTENT_CACHE_MAX = 16;
+
+function lruGet<K, V>(cache: Map<K, V>, key: K): V | undefined {
+	const value = cache.get(key);
+	if (value === undefined) return undefined;
+	cache.delete(key);
+	cache.set(key, value);
+	return value;
+}
+
+function lruSet<K, V>(cache: Map<K, V>, key: K, value: V, maxEntries = MODEL_PRESET_REGISTRY_CONTENT_CACHE_MAX): void {
+	if (cache.has(key)) {
+		cache.delete(key);
+	} else if (cache.size >= maxEntries) {
+		const oldest = cache.keys().next().value;
+		if (oldest !== undefined) cache.delete(oldest);
+	}
+	cache.set(key, value);
+}
+
+const generationSourceBytes = new WeakMap<
+	AcceptedGeneration,
+	{ bytes: Buffer; contentSha256: string; index: number }
+>();
+const nativeStateVerificationCache = new Map<string, NativeRegistryStateVerification>();
+const parsedStateCache = new Map<string, RegistryState>();
 
 function exactReplacePathNative(
 	sourcePath: string,
@@ -340,6 +364,7 @@ const ThinkingSchema = z
 		minLevel: EffortSchema.optional(),
 		maxLevel: EffortSchema.optional(),
 		defaultLevel: EffortSchema.optional(),
+		defaultOff: z.boolean().optional(),
 		supportsOff: z.boolean().optional(),
 		levels: z
 			.array(EffortSchema)
@@ -352,6 +377,12 @@ const ThinkingSchema = z
 	.superRefine((value, context) => {
 		const effortOrder = ["minimal", "low", "medium", "high", "xhigh", "max", "persistent"] as const;
 		const rank = (level: (typeof effortOrder)[number]): number => effortOrder.indexOf(level);
+		if (value.defaultLevel !== undefined && value.defaultOff === true) {
+			context.addIssue({
+				code: "custom",
+				message: "Thinking defaultLevel must be omitted when defaultOff is true.",
+			});
+		}
 		if (value.minLevel === undefined || value.maxLevel === undefined) {
 			context.addIssue({ code: "custom", message: "Thinking metadata requires minLevel and maxLevel." });
 		}
@@ -504,6 +535,7 @@ const THINKING_KEYS: ReadonlySet<string> = new Set([
 	"minLevel",
 	"maxLevel",
 	"defaultLevel",
+	"defaultOff",
 	"levels",
 	"supportsOff",
 ]);
@@ -653,6 +685,7 @@ function isValidThinking(value: unknown): boolean {
 	const mode = value.mode;
 	if (typeof mode !== "string" || !THINKING_MODES.has(mode)) return false;
 	if (value.supportsOff !== undefined && typeof value.supportsOff !== "boolean") return false;
+	if (value.defaultOff !== undefined && typeof value.defaultOff !== "boolean") return false;
 	const minLevel = value.minLevel;
 	const maxLevel = value.maxLevel;
 	if (typeof minLevel !== "string" || typeof maxLevel !== "string") return false;
@@ -660,6 +693,7 @@ function isValidThinking(value: unknown): boolean {
 	const maxRank = EFFORT_RANK[maxLevel];
 	if (minRank === undefined || maxRank === undefined || minRank > maxRank) return false;
 	const defaultLevel = value.defaultLevel;
+	if (value.defaultOff === true && defaultLevel !== undefined) return false;
 	let defaultRank: number | undefined;
 	if (defaultLevel !== undefined) {
 		if (typeof defaultLevel !== "string") return false;
@@ -818,6 +852,9 @@ export interface ModelPresetRegistryDependencies {
 	startupDelayMs?: number;
 	refreshIntervalMs?: number;
 	knownManifestSha256?: string;
+	initialAcceptedRegistry?: AcceptedModelPresetRegistry;
+	/** Optional owner object whose GC automatically cancels background refresh timers and listeners. */
+	owner?: object;
 }
 
 export interface AcceptedModelPresetRegistry {
@@ -921,8 +958,15 @@ async function writeRegistryState(
 	await writeAtomicBytes(paths.backup, bytes);
 	if (!canWrite()) return;
 	await writeAtomicBytes(paths.state, bytes);
-	// The refresh publishes what it just wrote; superseded states are not needed again.
-	if (parsedStateHolds > 0) parsedStatesThisPass = [{ bytes, state }];
+	const contentSha256 = sha256(bytes);
+	const cachedState = freezeParsedRegistryState({ ...state, history: [...state.history] });
+	for (let index = 0; index < cachedState.history.length; index++) {
+		const generation = cachedState.history[index]!;
+		if (!generationSourceBytes.has(generation)) {
+			generationSourceBytes.set(generation, { bytes, contentSha256, index });
+		}
+	}
+	lruSet(parsedStateCache, contentSha256, cachedState);
 }
 
 function safeError(error: unknown): string {
@@ -1591,6 +1635,29 @@ function assertProfilePresetReferences(
 	}
 }
 
+function trustedKeysFingerprint(trustedKeys: ReadonlyMap<string, ModelPresetRegistryTrustedKey>): string {
+	if (trustedKeys === MODEL_PRESET_REGISTRY_TRUSTED_KEYS) return "compiled";
+	const parts: string[] = [];
+	for (const [mapKey, key] of trustedKeys) {
+		parts.push(
+			`${mapKey}\u0000${key.keyId}\u0000${key.validFrom}\u0000${key.revokedAt ?? ""}\u0000${key.publicKeyPem}`,
+		);
+	}
+	parts.sort();
+	return `custom:${sha256(parts.join("\u0001"))}`;
+}
+
+function freezeParsedRegistryState(state: RegistryState): RegistryState {
+	for (const generation of state.history) {
+		Object.freeze(generation.retainedProfiles);
+		Object.freeze(generation.retainedPresets);
+		Object.freeze(generation.retainedDynamicProviders);
+		Object.freeze(generation);
+	}
+	Object.freeze(state.history);
+	return Object.freeze(state);
+}
+
 function validateGenerationUncached(
 	generation: AcceptedGeneration,
 	trustedKeys: ReadonlyMap<string, ModelPresetRegistryTrustedKey>,
@@ -1598,10 +1665,13 @@ function validateGenerationUncached(
 ): void {
 	const source = generationSourceBytes.get(generation);
 	if (source !== undefined) {
-		let verifiedState = nativeStateVerificationByBytes.get(source.bytes);
+		const cacheKey = source.contentSha256;
+		let verifiedState = lruGet(nativeStateVerificationCache, cacheKey);
 		if (verifiedState === undefined) {
 			verifiedState = verifyRegistryStateBytesNative(source.bytes);
-			nativeStateVerificationByBytes.set(source.bytes, verifiedState);
+			if (verifiedState.ok && verifiedState.generations.every(gen => gen.ok)) {
+				lruSet(nativeStateVerificationCache, cacheKey, verifiedState);
+			}
 		}
 		const verifiedGen = verifiedState.ok ? verifiedState.generations[source.index] : undefined;
 		if (verifiedGen?.ok && verifiedGen.manifestSignedCanonicalJson !== undefined) {
@@ -1668,15 +1738,40 @@ function validateGenerationUncached(
  * Signature and binding verification is a pure function of the generation, the
  * trusted key set, and the revocation allowance, and one accepted-registry read
  * verifies the same generation objects from several recovery angles. The memo
- * records both outcomes per (generation, keys, allowance) so a startup read
- * verifies each cached generation exactly once instead of once per angle.
+ * records both outcomes per (generation, keysFingerprint, allowance) for the
+ * current pass (cleared at the microtask boundary, or held across one
+ * background refresh via `holdParsedStates`) so a pass verifies each cached
+ * generation's signature once while unchanged bytes still reuse the persistent
+ * content-SHA-256 parse and native structural-verification caches across passes.
  */
 type GenerationValidationOutcome = { ok: true } | { ok: false; error: unknown };
 
-const generationValidationCache = new WeakMap<
+let generationValidationCache:
+	| WeakMap<AcceptedGeneration, Map<string, Map<boolean, GenerationValidationOutcome>>>
+	| undefined;
+let validationPassHolds = 0;
+
+/** Keeps pass-scoped generation signature results across the tasks of one background refresh. */
+function holdParsedStates(): () => void {
+	validationPassHolds++;
+	return () => {
+		validationPassHolds--;
+		if (validationPassHolds === 0) generationValidationCache = undefined;
+	};
+}
+
+function ensureGenerationValidationCache(): WeakMap<
 	AcceptedGeneration,
-	WeakMap<ReadonlyMap<string, ModelPresetRegistryTrustedKey>, Map<boolean, GenerationValidationOutcome>>
->();
+	Map<string, Map<boolean, GenerationValidationOutcome>>
+> {
+	if (!generationValidationCache) {
+		generationValidationCache = new WeakMap();
+		queueMicrotask(() => {
+			if (validationPassHolds === 0) generationValidationCache = undefined;
+		});
+	}
+	return generationValidationCache;
+}
 
 /**
  * Every caller supplies a generation whose documents were already schema-parsed
@@ -1689,15 +1784,17 @@ function validateGeneration(
 	trustedKeys: ReadonlyMap<string, ModelPresetRegistryTrustedKey>,
 	allowRevoked = false,
 ): AcceptedGeneration {
-	let byKeys = generationValidationCache.get(generation);
+	const cache = ensureGenerationValidationCache();
+	let byKeys = cache.get(generation);
 	if (!byKeys) {
-		byKeys = new WeakMap();
-		generationValidationCache.set(generation, byKeys);
+		byKeys = new Map();
+		cache.set(generation, byKeys);
 	}
-	let byAllowance = byKeys.get(trustedKeys);
+	const keysKey = trustedKeysFingerprint(trustedKeys);
+	let byAllowance = byKeys.get(keysKey);
 	if (!byAllowance) {
 		byAllowance = new Map();
-		byKeys.set(trustedKeys, byAllowance);
+		byKeys.set(keysKey, byAllowance);
 	}
 	const memoized = byAllowance.get(allowRevoked);
 	if (memoized) {
@@ -1983,51 +2080,51 @@ type RegistryStateRecovery = {
 	highestSeenManifestSha256?: string;
 	hadInvalidCopy: boolean;
 	firstRun: boolean;
+	primaryUnreadable: boolean;
 };
 
-/**
- * `generationValidationCache` keys on generation objects, so it only helps when
- * reads share them. One synchronous pass reads the primary and its byte-identical
- * backup, and a startup reads both again for the background-refresh status; each
- * fresh parse would otherwise re-verify every generation. Copies with identical
- * bytes therefore share one parsed state. Reuse requires byte equality, so
- * changed bytes are always parsed and verified anew. The memo is dropped when the
- * current task yields, so no parsed registry outlives the pass that read it. A
- * background refresh is one pass that spans several tasks: it holds the memo until
- * its result is published (`holdParsedStates`).
- * Like the validation memo, this relies on parsed states, and anything derived
- * from them by reference, never being mutated in place.
- */
-let parsedStatesThisPass: { bytes: Buffer; state: RegistryState }[] | undefined;
-let parsedStateHolds = 0;
+type RegistryFileSnapshot =
+	| { status: "present"; bytes: Buffer; sha256: string }
+	| { status: "absent" }
+	| { status: "rejected" }
+	| { status: "deferred" };
 
-/** Keeps parsed states across the tasks of one background refresh. Call the result once to release them. */
-function holdParsedStates(): () => void {
-	parsedStateHolds++;
-	return () => {
-		parsedStateHolds--;
-		if (parsedStateHolds === 0) parsedStatesThisPass = undefined;
-	};
+function parseStateFromBytes(bytes: Buffer, contentSha256 = sha256(bytes)): RegistryState {
+	const cached = lruGet(parsedStateCache, contentSha256);
+	if (cached !== undefined) return cached;
+	const state = freezeParsedRegistryState(parseState(JSON.parse(bytes.toString("utf8"))));
+	for (let index = 0; index < state.history.length; index++) {
+		generationSourceBytes.set(state.history[index]!, { bytes, contentSha256, index });
+	}
+	lruSet(parsedStateCache, contentSha256, state);
+	return state;
 }
 
+function readParsedStateFromSnapshot(snapshot: RegistryFileSnapshot): ParsedRegistryState {
+	if (snapshot.status === "absent" || snapshot.status === "deferred") return { present: false };
+	if (snapshot.status === "rejected") {
+		return { present: true, error: new Error("Registry cache state is unreadable.") };
+	}
+	try {
+		return { present: true, state: parseStateFromBytes(snapshot.bytes, snapshot.sha256) };
+	} catch (error) {
+		return { present: true, error };
+	}
+}
+
+/**
+ * Parsed registry states are pure over the raw `state.json` bytes and are cached
+ * in the bounded `parsedStateCache` keyed by `sha256(bytes)`. Any 1-bit change
+ * on disk produces a different digest and triggers a fresh parse and native
+ * verification; unchanged reads (primary + identical backup, status checks,
+ * repeated `ModelRegistry` construction) reuse the frozen parsed state without
+ * repeating `JSON.parse` or schema validation.
+ */
 function readParsedStateSync(file: string): ParsedRegistryState {
 	try {
 		const bytes = readRegistryBytesSync(file);
 		if (bytes === undefined) return { present: false };
-		const parsed = parsedStatesThisPass?.find(entry => entry.bytes.equals(bytes));
-		if (parsed) return { present: true, state: parsed.state };
-		const state = parseState(JSON.parse(bytes.toString("utf8")));
-		for (let index = 0; index < state.history.length; index++) {
-			generationSourceBytes.set(state.history[index]!, { bytes, index });
-		}
-		if (!parsedStatesThisPass) {
-			parsedStatesThisPass = [];
-			queueMicrotask(() => {
-				if (parsedStateHolds === 0) parsedStatesThisPass = undefined;
-			});
-		}
-		parsedStatesThisPass.push({ bytes, state });
-		return { present: true, state };
+		return { present: true, state: parseStateFromBytes(bytes) };
 	} catch (error) {
 		return { present: true, error };
 	}
@@ -2147,15 +2244,46 @@ function recoverStateCopiesSync(
 		allowUnreadablePrimaryFallback?: boolean;
 		/** Read-only loads may serve a fully verified backup (and its floor) when the primary cannot be read. */
 		allowVerifiedBackupForUnreadablePrimary?: boolean;
+		/** Read-only loads may skip reading state.backup.json when primary is present, non-reset-shaped, and verified. */
+		deferBackupIfPrimaryVerified?: boolean;
+		pinnedRevision?: number;
+		preReadCopies?: { state: RegistryFileSnapshot; backup: RegistryFileSnapshot };
 	} = {},
 ): RegistryStateRecovery {
 	const paths = registryPaths(agentDir);
-	const primary = readParsedStateSync(paths.state);
-	const backup = readParsedStateSync(paths.backup);
-	if (!primary.present && !backup.present)
-		return { state: { version: 1, history: [] }, stateIsVerified: true, hadInvalidCopy: false, firstRun: true };
+	const primary = options.preReadCopies
+		? readParsedStateFromSnapshot(options.preReadCopies.state)
+		: readParsedStateSync(paths.state);
+	const primaryUnreadable = primary.error !== undefined;
 	const primaryEvidence = inspectStateEvidence(primary, trustedKeys);
-	const backupEvidence = inspectStateEvidence(backup, trustedKeys);
+	const skipBackupRead =
+		options.deferBackupIfPrimaryVerified === true &&
+		primary.present &&
+		primary.error === undefined &&
+		primary.state !== undefined &&
+		primaryEvidence?.fullyVerified === true &&
+		!primaryEvidence.resetShaped &&
+		(options.pinnedRevision === undefined ||
+			primary.state.history.some(item => item.manifest.signed.registryRevision === options.pinnedRevision));
+	const backup = options.preReadCopies
+		? options.preReadCopies.backup.status === "deferred"
+			? { present: false }
+			: readParsedStateFromSnapshot(options.preReadCopies.backup)
+		: skipBackupRead
+			? { present: false }
+			: readParsedStateSync(paths.backup);
+	if (!primary.present && !backup.present)
+		return {
+			state: { version: 1, history: [] },
+			stateIsVerified: true,
+			hadInvalidCopy: false,
+			firstRun: true,
+			primaryUnreadable: false,
+		};
+	const backupEvidence =
+		backup.state !== undefined && backup.state === primary.state
+			? primaryEvidence
+			: inspectStateEvidence(backup, trustedKeys);
 	if (
 		primary.error !== undefined &&
 		!options.allowUnreadablePrimaryFallback &&
@@ -2256,6 +2384,7 @@ function recoverStateCopiesSync(
 				highestSeenManifestSha256: preferred.state.highestSeenManifestSha256,
 				hadInvalidCopy,
 				firstRun: false,
+				primaryUnreadable,
 			};
 		throw error;
 	}
@@ -2266,11 +2395,11 @@ function recoverStateCopiesSync(
 		highestSeenManifestSha256: floor?.manifestSha256,
 		hadInvalidCopy,
 		firstRun,
+		primaryUnreadable,
 	};
 }
 
-function loadControlSync(agentDir: string): RegistryControl {
-	const value = readJsonSync(registryPaths(agentDir).control);
+function parseControlValue(value: unknown): RegistryControl {
 	if (value === undefined) return { version: 1, disabled: false };
 	if (!value || typeof value !== "object" || Array.isArray(value))
 		throw new Error("Registry control state is invalid.");
@@ -2285,20 +2414,18 @@ function loadControlSync(agentDir: string): RegistryControl {
 	return { version: 1, disabled: control.disabled, pinnedRevision: control.pinnedRevision };
 }
 
+function loadControlFromSnapshot(snapshot: RegistryFileSnapshot): RegistryControl {
+	if (snapshot.status === "absent" || snapshot.status === "deferred") return { version: 1, disabled: false };
+	if (snapshot.status === "rejected") throw new Error("Registry control state is unreadable.");
+	return parseControlValue(JSON.parse(snapshot.bytes.toString("utf8")));
+}
+
+function loadControlSync(agentDir: string): RegistryControl {
+	return parseControlValue(readJsonSync(registryPaths(agentDir).control));
+}
+
 async function loadControlBun(agentDir: string): Promise<RegistryControl> {
-	const value = await readJsonBun(registryPaths(agentDir).control);
-	if (value === undefined) return { version: 1, disabled: false };
-	if (!value || typeof value !== "object" || Array.isArray(value))
-		throw new Error("Registry control state is invalid.");
-	const control = value as Partial<RegistryControl>;
-	if (control.version !== 1 || typeof control.disabled !== "boolean")
-		throw new Error("Registry control version is invalid.");
-	if (
-		control.pinnedRevision !== undefined &&
-		(!Number.isSafeInteger(control.pinnedRevision) || control.pinnedRevision <= 0)
-	)
-		throw new Error("Registry pin is invalid.");
-	return { version: 1, disabled: control.disabled, pinnedRevision: control.pinnedRevision };
+	return parseControlValue(await readJsonBun(registryPaths(agentDir).control));
 }
 
 async function syncDirectory(directory: string): Promise<void> {
@@ -2467,13 +2594,28 @@ function generationPresets(generation: AcceptedGeneration): Model<Api>[] {
 		.map(preset => ({ ...preset }) as Model<Api>);
 }
 
+type BackgroundRefreshStatusSnapshot = Pick<
+	ModelPresetRegistryStatus,
+	"disabled" | "pinnedRevision" | "activeRevision" | "manifestSha256" | "cacheHealth" | "lastCheckedAt"
+>;
+
+const acceptedRegistryStatusSnapshot = new WeakMap<AcceptedModelPresetRegistry, BackgroundRefreshStatusSnapshot>();
+
 function acceptedRegistryFromState(
 	agentDir: string,
 	dependencies: Omit<ModelPresetRegistryDependencies, "agentDir">,
 	control: RegistryControl,
 	state: RegistryState,
+	primaryUnreadable = false,
+	trustedKeysOverride?: ReadonlyMap<string, ModelPresetRegistryTrustedKey>,
 ): AcceptedModelPresetRegistry {
-	state = recoverStateForRead(state, effectiveTrustedKeys(dependencies, agentDir));
+	const trustedKeys = trustedKeysOverride ?? effectiveTrustedKeys(dependencies, agentDir);
+	state = recoverStateForRead(state, trustedKeys);
+	const cacheHealth: ModelPresetRegistryStatus["cacheHealth"] = primaryUnreadable
+		? "corrupt"
+		: state.history.length > 0
+			? "valid"
+			: "empty";
 	const pinnedGeneration =
 		control.pinnedRevision === undefined
 			? undefined
@@ -2484,19 +2626,30 @@ function acceptedRegistryFromState(
 	const generation = state.history.find(item => item.manifest.signed.registryRevision === revision);
 	if (revision !== undefined && !generation)
 		throw new Error(`Registry selected revision ${revision} is missing from accepted history.`);
-	if (!generation)
-		return {
+	const effectivePinnedRevision = staleControlPin ? undefined : control.pinnedRevision;
+	if (!generation) {
+		const result: AcceptedModelPresetRegistry = {
 			profiles: new Map(),
 			presets: [],
 			dynamicProviders: [],
 			retainedProfiles: [],
 			retainedPresets: [],
 			disabled: false,
-			pinnedRevision: staleControlPin ? undefined : control.pinnedRevision,
+			pinnedRevision: effectivePinnedRevision,
 		};
-	const valid = validateGeneration(generation, effectiveTrustedKeys(dependencies, agentDir));
+		acceptedRegistryStatusSnapshot.set(result, {
+			disabled: false,
+			pinnedRevision: effectivePinnedRevision,
+			activeRevision: undefined,
+			manifestSha256: undefined,
+			cacheHealth,
+			lastCheckedAt: state.lastCheckedAt,
+		});
+		return result;
+	}
+	const valid = validateGeneration(generation, trustedKeys);
 	const presets = generationPresets(valid);
-	return {
+	const result: AcceptedModelPresetRegistry = {
 		profiles: generationProfiles(valid, presets),
 		presets,
 		dynamicProviders: [...new Set([...valid.retainedDynamicProviders, ...valid.profiles.dynamicProviders])],
@@ -2508,8 +2661,17 @@ function acceptedRegistryFromState(
 		retainedProfiles: valid.retainedProfiles.map(profile => profile.id),
 		retainedPresets: valid.retainedPresets.map(preset => `${preset.provider}/${preset.id}`),
 		disabled: false,
-		pinnedRevision: staleControlPin ? undefined : control.pinnedRevision,
+		pinnedRevision: effectivePinnedRevision,
 	};
+	acceptedRegistryStatusSnapshot.set(result, {
+		disabled: false,
+		pinnedRevision: effectivePinnedRevision,
+		activeRevision: valid.manifest.signed.registryRevision,
+		manifestSha256: valid.manifestSha256,
+		cacheHealth,
+		lastCheckedAt: state.lastCheckedAt,
+	});
+	return result;
 }
 
 /**
@@ -2524,7 +2686,7 @@ function acceptedRegistryFromState(
 const acceptedRegistryReadCache = new Map<string, { fingerprint: string; value: AcceptedModelPresetRegistry }>();
 
 function cloneAcceptedModelPresetRegistry(value: AcceptedModelPresetRegistry): AcceptedModelPresetRegistry {
-	return {
+	const cloned: AcceptedModelPresetRegistry = {
 		...value,
 		profiles: new Map(
 			[...value.profiles].map(([id, profile]) => [id, structuredClone(profile)] as [string, ModelProfileDefinition]),
@@ -2534,46 +2696,176 @@ function cloneAcceptedModelPresetRegistry(value: AcceptedModelPresetRegistry): A
 		retainedProfiles: [...value.retainedProfiles],
 		retainedPresets: [...value.retainedPresets],
 	};
+	const statusSnapshot = acceptedRegistryStatusSnapshot.get(value);
+	if (statusSnapshot !== undefined) acceptedRegistryStatusSnapshot.set(cloned, statusSnapshot);
+	return cloned;
 }
 
-function registryFileFingerprint(file: string): string {
+type AcceptedRegistrySnapshots = {
+	trustedKeys: ReadonlyMap<string, ModelPresetRegistryTrustedKey>;
+	state: RegistryFileSnapshot;
+	backup: RegistryFileSnapshot;
+	control: RegistryFileSnapshot;
+	fingerprint: string;
+	hasRejected: boolean;
+};
+
+function readRegistryFileSnapshotSync(file: string): RegistryFileSnapshot {
 	try {
 		const bytes = readRegistryBytesSync(file);
-		return bytes === undefined ? "absent" : sha256(bytes);
+		return bytes === undefined ? { status: "absent" } : { status: "present", bytes, sha256: sha256(bytes) };
 	} catch (error) {
-		return isEnoent(error) ? "absent" : "rejected";
+		return isEnoent(error) ? { status: "absent" } : { status: "rejected" };
 	}
 }
 
-function acceptedRegistryFingerprint(
-	agentDir: string,
-	dependencies: Omit<ModelPresetRegistryDependencies, "agentDir">,
-): string {
-	const paths = registryPaths(agentDir);
-	return [
-		refreshDependencyId(effectiveTrustedKeys(dependencies, agentDir) as object),
-		...[paths.state, paths.backup, paths.control].map(registryFileFingerprint),
-	].join("|");
-}
-
-async function registryFileFingerprintAsync(file: string): Promise<string> {
+async function readRegistryFileSnapshotAsync(file: string): Promise<RegistryFileSnapshot> {
 	try {
 		const bytes = await readRegistryBytesBun(file);
-		return bytes === undefined ? "absent" : sha256(bytes);
+		return bytes === undefined ? { status: "absent" } : { status: "present", bytes, sha256: sha256(bytes) };
 	} catch (error) {
-		return isEnoent(error) ? "absent" : "rejected";
+		return isEnoent(error) ? { status: "absent" } : { status: "rejected" };
 	}
 }
 
-async function acceptedRegistryFingerprintAsync(
+function registrySnapshotFingerprint(snapshot: RegistryFileSnapshot): string {
+	return snapshot.status === "present" ? snapshot.sha256 : snapshot.status;
+}
+
+function buildAcceptedRegistrySnapshots(
+	trustedKeys: ReadonlyMap<string, ModelPresetRegistryTrustedKey>,
+	state: RegistryFileSnapshot,
+	backup: RegistryFileSnapshot,
+	control: RegistryFileSnapshot,
+): AcceptedRegistrySnapshots {
+	const fingerprint = [
+		trustedKeysFingerprint(trustedKeys),
+		registrySnapshotFingerprint(state),
+		registrySnapshotFingerprint(backup),
+		registrySnapshotFingerprint(control),
+	].join("|");
+	return {
+		trustedKeys,
+		state,
+		backup,
+		control,
+		fingerprint,
+		hasRejected: state.status === "rejected" || backup.status === "rejected" || control.status === "rejected",
+	};
+}
+
+async function listRegistryDirEntriesAsync(dir: string): Promise<Set<string> | "absent" | undefined> {
+	try {
+		return new Set(await fs.readdir(dir));
+	} catch (error) {
+		return isEnoent(error) ? "absent" : undefined;
+	}
+}
+
+function canDeferBackupForPrimary(
+	stateSnapshot: RegistryFileSnapshot,
+	control: RegistryControl,
+	trustedKeys: ReadonlyMap<string, ModelPresetRegistryTrustedKey>,
+): boolean {
+	if (stateSnapshot.status !== "present") return false;
+	const parsed = readParsedStateFromSnapshot(stateSnapshot);
+	if (!parsed.present || parsed.error !== undefined || !parsed.state) return false;
+	if (isResetShapedState(parsed.state)) return false;
+	const evidence = inspectStateEvidence(parsed, trustedKeys);
+	if (!evidence?.fullyVerified) return false;
+	if (
+		control.pinnedRevision !== undefined &&
+		!parsed.state.history.some(item => item.manifest.signed.registryRevision === control.pinnedRevision)
+	) {
+		return false;
+	}
+	return true;
+}
+
+function readAcceptedRegistrySnapshotsSync(
 	agentDir: string,
 	dependencies: Omit<ModelPresetRegistryDependencies, "agentDir">,
-): Promise<string> {
+): AcceptedRegistrySnapshots {
 	const paths = registryPaths(agentDir);
-	const files = await Promise.all(
-		[paths.state, paths.backup, paths.control].map(file => registryFileFingerprintAsync(file)),
-	);
-	return [refreshDependencyId(effectiveTrustedKeys(dependencies, agentDir) as object), ...files].join("|");
+	const trustedKeys = effectiveTrustedKeys(dependencies, agentDir);
+	const control = readRegistryFileSnapshotSync(paths.control);
+	if (control.status === "rejected") {
+		return buildAcceptedRegistrySnapshots(trustedKeys, { status: "deferred" }, { status: "deferred" }, control);
+	}
+	let parsedControl: RegistryControl;
+	try {
+		parsedControl = loadControlFromSnapshot(control);
+	} catch {
+		return buildAcceptedRegistrySnapshots(trustedKeys, { status: "deferred" }, { status: "deferred" }, control);
+	}
+	if (parsedControl.disabled) {
+		return buildAcceptedRegistrySnapshots(trustedKeys, { status: "deferred" }, { status: "deferred" }, control);
+	}
+	const state = readRegistryFileSnapshotSync(paths.state);
+	if (state.status === "present") {
+		const deferredSnapshots = buildAcceptedRegistrySnapshots(trustedKeys, state, { status: "deferred" }, control);
+		const cached = acceptedRegistryReadCache.get(agentDir);
+		if (cached && cached.fingerprint === deferredSnapshots.fingerprint) {
+			return deferredSnapshots;
+		}
+		if (canDeferBackupForPrimary(state, parsedControl, trustedKeys)) {
+			return deferredSnapshots;
+		}
+	}
+	const backup = readRegistryFileSnapshotSync(paths.backup);
+	return buildAcceptedRegistrySnapshots(trustedKeys, state, backup, control);
+}
+
+async function readAcceptedRegistrySnapshotsAsync(
+	agentDir: string,
+	dependencies: Omit<ModelPresetRegistryDependencies, "agentDir">,
+): Promise<AcceptedRegistrySnapshots> {
+	const paths = registryPaths(agentDir);
+	const trustedKeys = effectiveTrustedKeys(dependencies, agentDir);
+	const entries = await listRegistryDirEntriesAsync(paths.root);
+	if (entries === "absent") {
+		return buildAcceptedRegistrySnapshots(
+			trustedKeys,
+			{ status: "absent" },
+			{ status: "absent" },
+			{ status: "absent" },
+		);
+	}
+	const control: RegistryFileSnapshot =
+		entries !== undefined && !entries.has("control.json")
+			? { status: "absent" }
+			: await readRegistryFileSnapshotAsync(paths.control);
+	if (control.status === "rejected") {
+		return buildAcceptedRegistrySnapshots(trustedKeys, { status: "deferred" }, { status: "deferred" }, control);
+	}
+	let parsedControl: RegistryControl;
+	try {
+		parsedControl = loadControlFromSnapshot(control);
+	} catch {
+		return buildAcceptedRegistrySnapshots(trustedKeys, { status: "deferred" }, { status: "deferred" }, control);
+	}
+	if (parsedControl.disabled) {
+		return buildAcceptedRegistrySnapshots(trustedKeys, { status: "deferred" }, { status: "deferred" }, control);
+	}
+	const state: RegistryFileSnapshot =
+		entries !== undefined && !entries.has("state.json")
+			? { status: "absent" }
+			: await readRegistryFileSnapshotAsync(paths.state);
+	if (state.status === "present") {
+		const deferredSnapshots = buildAcceptedRegistrySnapshots(trustedKeys, state, { status: "deferred" }, control);
+		const cached = acceptedRegistryReadCache.get(agentDir);
+		if (cached && cached.fingerprint === deferredSnapshots.fingerprint) {
+			return deferredSnapshots;
+		}
+		if (canDeferBackupForPrimary(state, parsedControl, trustedKeys)) {
+			return deferredSnapshots;
+		}
+	}
+	const backup: RegistryFileSnapshot =
+		entries !== undefined && !entries.has("state.backup.json")
+			? { status: "absent" }
+			: await readRegistryFileSnapshotAsync(paths.backup);
+	return buildAcceptedRegistrySnapshots(trustedKeys, state, backup, control);
 }
 
 /** Only the dependency-free startup read is memoized; injected dependencies always recompute. */
@@ -2587,24 +2879,22 @@ export function loadAcceptedModelPresetRegistry(
 ): AcceptedModelPresetRegistry {
 	if (!acceptedRegistryReadIsCacheable(dependencies) || environmentDisabled())
 		return loadAcceptedModelPresetRegistryUncached(agentDir, dependencies);
-	const fingerprint = acceptedRegistryFingerprint(agentDir, dependencies);
-	if (fingerprint.split("|").includes("rejected"))
-		return loadAcceptedModelPresetRegistryUncached(agentDir, dependencies);
+	const snapshots = readAcceptedRegistrySnapshotsSync(agentDir, dependencies);
+	if (snapshots.hasRejected) return loadAcceptedModelPresetRegistryUncached(agentDir, dependencies);
 	const cached = acceptedRegistryReadCache.get(agentDir);
-	if (cached && cached.fingerprint === fingerprint) return cloneAcceptedModelPresetRegistry(cached.value);
-	const value = loadAcceptedModelPresetRegistryUncached(agentDir, dependencies);
-	const verifiedFingerprint = acceptedRegistryFingerprint(agentDir, dependencies);
-	if (verifiedFingerprint !== fingerprint) return loadAcceptedModelPresetRegistryUncached(agentDir, dependencies);
-	acceptedRegistryReadCache.set(agentDir, { fingerprint, value });
+	if (cached && cached.fingerprint === snapshots.fingerprint) return cloneAcceptedModelPresetRegistry(cached.value);
+	const value = loadAcceptedModelPresetRegistryUncached(agentDir, dependencies, snapshots);
+	acceptedRegistryReadCache.set(agentDir, { fingerprint: snapshots.fingerprint, value });
 	return cloneAcceptedModelPresetRegistry(value);
 }
 
 function loadAcceptedModelPresetRegistryUncached(
 	agentDir: string,
 	dependencies: Omit<ModelPresetRegistryDependencies, "agentDir">,
+	preReadSnapshots?: AcceptedRegistrySnapshots,
 ): AcceptedModelPresetRegistry {
-	if (environmentDisabled())
-		return {
+	if (environmentDisabled()) {
+		const result: AcceptedModelPresetRegistry = {
 			profiles: new Map(),
 			presets: [],
 			dynamicProviders: [],
@@ -2612,9 +2902,15 @@ function loadAcceptedModelPresetRegistryUncached(
 			retainedPresets: [],
 			disabled: true,
 		};
+		acceptedRegistryStatusSnapshot.set(result, {
+			disabled: true,
+			cacheHealth: "empty",
+		});
+		return result;
+	}
 	let control: RegistryControl;
 	try {
-		control = loadControlSync(agentDir);
+		control = preReadSnapshots ? loadControlFromSnapshot(preReadSnapshots.control) : loadControlSync(agentDir);
 	} catch (error) {
 		return {
 			profiles: new Map(),
@@ -2627,8 +2923,8 @@ function loadAcceptedModelPresetRegistryUncached(
 		};
 	}
 	const disabled = control.disabled || environmentDisabled();
-	if (disabled)
-		return {
+	if (disabled) {
+		const result: AcceptedModelPresetRegistry = {
 			profiles: new Map(),
 			presets: [],
 			dynamicProviders: [],
@@ -2637,11 +2933,31 @@ function loadAcceptedModelPresetRegistryUncached(
 			disabled: true,
 			pinnedRevision: control.pinnedRevision,
 		};
-	try {
-		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir), {
-			allowVerifiedBackupForUnreadablePrimary: true,
+		acceptedRegistryStatusSnapshot.set(result, {
+			disabled: true,
+			pinnedRevision: control.pinnedRevision,
+			cacheHealth: "empty",
 		});
-		return acceptedRegistryFromState(agentDir, dependencies, control, recovery.state);
+		return result;
+	}
+	try {
+		const trustedKeys = preReadSnapshots?.trustedKeys ?? effectiveTrustedKeys(dependencies, agentDir);
+		const recovery = recoverStateCopiesSync(agentDir, trustedKeys, {
+			allowVerifiedBackupForUnreadablePrimary: true,
+			deferBackupIfPrimaryVerified: true,
+			pinnedRevision: control.pinnedRevision,
+			...(preReadSnapshots
+				? { preReadCopies: { state: preReadSnapshots.state, backup: preReadSnapshots.backup } }
+				: {}),
+		});
+		return acceptedRegistryFromState(
+			agentDir,
+			dependencies,
+			control,
+			recovery.state,
+			recovery.primaryUnreadable,
+			trustedKeys,
+		);
 	} catch (error) {
 		return {
 			profiles: new Map(),
@@ -2667,15 +2983,12 @@ export async function loadAcceptedModelPresetRegistryAsync(
 ): Promise<AcceptedModelPresetRegistry> {
 	if (!acceptedRegistryReadIsCacheable(dependencies) || environmentDisabled())
 		return loadAcceptedModelPresetRegistryAsyncUncached(agentDir, dependencies);
-	const fingerprint = await acceptedRegistryFingerprintAsync(agentDir, dependencies);
-	if (fingerprint.split("|").includes("rejected"))
-		return loadAcceptedModelPresetRegistryAsyncUncached(agentDir, dependencies);
+	const snapshots = await readAcceptedRegistrySnapshotsAsync(agentDir, dependencies);
+	if (snapshots.hasRejected) return loadAcceptedModelPresetRegistryAsyncUncached(agentDir, dependencies);
 	const cached = acceptedRegistryReadCache.get(agentDir);
-	if (cached && cached.fingerprint === fingerprint) return cloneAcceptedModelPresetRegistry(cached.value);
-	const value = await loadAcceptedModelPresetRegistryAsyncUncached(agentDir, dependencies);
-	const verifiedFingerprint = await acceptedRegistryFingerprintAsync(agentDir, dependencies);
-	if (verifiedFingerprint !== fingerprint) return loadAcceptedModelPresetRegistryAsyncUncached(agentDir, dependencies);
-	acceptedRegistryReadCache.set(agentDir, { fingerprint, value });
+	if (cached && cached.fingerprint === snapshots.fingerprint) return cloneAcceptedModelPresetRegistry(cached.value);
+	const value = loadAcceptedModelPresetRegistryUncached(agentDir, dependencies, snapshots);
+	acceptedRegistryReadCache.set(agentDir, { fingerprint: snapshots.fingerprint, value });
 	return cloneAcceptedModelPresetRegistry(value);
 }
 
@@ -2683,8 +2996,8 @@ async function loadAcceptedModelPresetRegistryAsyncUncached(
 	agentDir: string,
 	dependencies: Omit<ModelPresetRegistryDependencies, "agentDir">,
 ): Promise<AcceptedModelPresetRegistry> {
-	if (environmentDisabled())
-		return {
+	if (environmentDisabled()) {
+		const result: AcceptedModelPresetRegistry = {
 			profiles: new Map(),
 			presets: [],
 			dynamicProviders: [],
@@ -2692,6 +3005,12 @@ async function loadAcceptedModelPresetRegistryAsyncUncached(
 			retainedPresets: [],
 			disabled: true,
 		};
+		acceptedRegistryStatusSnapshot.set(result, {
+			disabled: true,
+			cacheHealth: "empty",
+		});
+		return result;
+	}
 	let control: RegistryControl;
 	try {
 		control = await loadControlBun(agentDir);
@@ -2707,8 +3026,8 @@ async function loadAcceptedModelPresetRegistryAsyncUncached(
 		};
 	}
 	const disabled = control.disabled || environmentDisabled();
-	if (disabled)
-		return {
+	if (disabled) {
+		const result: AcceptedModelPresetRegistry = {
 			profiles: new Map(),
 			presets: [],
 			dynamicProviders: [],
@@ -2717,11 +3036,20 @@ async function loadAcceptedModelPresetRegistryAsyncUncached(
 			disabled: true,
 			pinnedRevision: control.pinnedRevision,
 		};
+		acceptedRegistryStatusSnapshot.set(result, {
+			disabled: true,
+			pinnedRevision: control.pinnedRevision,
+			cacheHealth: "empty",
+		});
+		return result;
+	}
 	try {
 		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir), {
 			allowVerifiedBackupForUnreadablePrimary: true,
+			deferBackupIfPrimaryVerified: true,
+			pinnedRevision: control.pinnedRevision,
 		});
-		return acceptedRegistryFromState(agentDir, dependencies, control, recovery.state);
+		return acceptedRegistryFromState(agentDir, dependencies, control, recovery.state, recovery.primaryUnreadable);
 	} catch (error) {
 		return {
 			profiles: new Map(),
@@ -3193,6 +3521,7 @@ async function recordFailure(
 						highestSeenManifestSha256: backupEvidence.floor?.manifestSha256,
 						hadInvalidCopy: true,
 						firstRun: false,
+						primaryUnreadable: false,
 					};
 				}
 			}
@@ -3393,6 +3722,7 @@ async function refreshModelPresetRegistryInner(
 						stateIsVerified: true,
 						hadInvalidCopy: false,
 						firstRun: true,
+						primaryUnreadable: false,
 					};
 				}
 				const state = stateRecovery.state;
@@ -3769,13 +4099,15 @@ export function getModelPresetRegistryStatus(
 	let cacheHealth: ModelPresetRegistryStatus["cacheHealth"] = "empty";
 	let loadError: string | undefined;
 	let failureDiagnostic: string | undefined;
+	const trustedKeys = effectiveTrustedKeys(dependencies, agentDir);
 	try {
 		control = loadControlSync(agentDir);
-		state = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir), {
+		const recovery = recoverStateCopiesSync(agentDir, trustedKeys, {
 			allowVerifiedBackupForUnreadablePrimary: true,
-		}).state;
+		});
+		state = recovery.state;
 		cacheHealth = state.history.length > 0 ? "valid" : "empty";
-		if (readParsedStateSync(registryPaths(agentDir).state).error !== undefined) {
+		if (recovery.primaryUnreadable) {
 			// Serving the verified backup; keep the corrupt-primary diagnostic visible.
 			cacheHealth = "corrupt";
 			loadError = "Registry primary cache state is unreadable.";
@@ -3803,7 +4135,7 @@ export function getModelPresetRegistryStatus(
 	}
 	if (generation && !disabled) {
 		try {
-			valid = validateGeneration(generation, effectiveTrustedKeys(dependencies, agentDir));
+			valid = validateGeneration(generation, trustedKeys);
 		} catch (error) {
 			cacheHealth = "corrupt";
 			loadError = safeError(error);
@@ -3838,43 +4170,70 @@ export function getModelPresetRegistryStatus(
 	};
 }
 
+const backgroundRefreshFinalizer = new FinalizationRegistry<() => void>(cancel => {
+	cancel();
+});
+
 export function refreshModelPresetRegistryInBackground(
 	dependencies: ModelPresetRegistryDependencies = {},
 	onAccepted?: () => void,
 ): () => Promise<void> {
 	if (dependencies.automaticRefresh === false) return async () => {};
-	const agentDir = effectiveAgentDir(dependencies);
-	let status: ModelPresetRegistryStatus;
-	try {
-		status = getModelPresetRegistryStatus({ ...dependencies, agentDir });
-	} catch {
-		status = {
-			contractVersion: MODEL_PRESET_REGISTRY_CONTRACT_VERSION,
-			source: "embedded",
-			cacheHealth: "corrupt",
-			disabled: false,
-			retainedProfiles: [],
-			retainedPresets: [],
-			historyRevisions: [],
-			profileCount: 0,
-			presetCount: 0,
-		};
+	const { initialAcceptedRegistry, owner, ...refreshDependencies } = dependencies;
+	const ownerRef = owner !== undefined ? new WeakRef(owner) : undefined;
+	const unregisterToken = owner !== undefined ? {} : undefined;
+	const agentDir = effectiveAgentDir(refreshDependencies);
+	const initialStatus = initialAcceptedRegistry
+		? acceptedRegistryStatusSnapshot.get(initialAcceptedRegistry)
+		: undefined;
+	let status: BackgroundRefreshStatusSnapshot;
+	if (initialStatus !== undefined) {
+		status = initialStatus;
+	} else {
+		try {
+			status = getModelPresetRegistryStatus({ ...refreshDependencies, agentDir });
+		} catch {
+			status = {
+				cacheHealth: "corrupt",
+				disabled: false,
+			};
+		}
 	}
 	const lastChecked = status.lastCheckedAt ? Date.parse(status.lastCheckedAt) : 0;
-	const now = (dependencies.now ?? (() => new Date()))().getTime();
-	const refreshIntervalMs = dependencies.refreshIntervalMs ?? MODEL_PRESET_REGISTRY_REFRESH_INTERVAL_MS;
+	const now = (refreshDependencies.now ?? (() => new Date()))().getTime();
+	const refreshIntervalMs = refreshDependencies.refreshIntervalMs ?? MODEL_PRESET_REGISTRY_REFRESH_INTERVAL_MS;
 	const recentAge = Number.isFinite(lastChecked) ? Math.max(0, now - lastChecked) : Number.POSITIVE_INFINITY;
 	const initialDelay = status.disabled
 		? refreshIntervalMs
 		: recentAge < refreshIntervalMs
 			? refreshIntervalMs - recentAge
-			: (dependencies.startupDelayMs ?? MODEL_PRESET_REGISTRY_STARTUP_DELAY_MS);
+			: (refreshDependencies.startupDelayMs ?? MODEL_PRESET_REGISTRY_STARTUP_DELAY_MS);
 	let cancelled = false;
 	let disposal: Promise<void> | undefined;
 	const consumer: RefreshFlightConsumer = { cancelled: false };
 	const pendingFlights = new Set<Promise<ModelPresetRegistryRefreshResult>>();
-	let knownManifestSha256 = dependencies.knownManifestSha256 ?? status.manifestSha256;
-	const publicationFingerprint = (current: ModelPresetRegistryStatus): string =>
+	let knownManifestSha256 = refreshDependencies.knownManifestSha256 ?? status.manifestSha256;
+	let timer: Timer | undefined;
+	let unsubscribe: (() => void) | undefined;
+	const cancelResources = (): void => {
+		if (cancelled) return;
+		cancelled = true;
+		consumer.cancelled = true;
+		unsubscribe?.();
+		unsubscribe = undefined;
+		if (timer) {
+			clearTimeout(timer);
+			timer = undefined;
+		}
+	};
+	const isOwnerGone = (): boolean => {
+		if (ownerRef !== undefined && ownerRef.deref() === undefined) {
+			cancelResources();
+			return true;
+		}
+		return false;
+	};
+	const publicationFingerprint = (current: BackgroundRefreshStatusSnapshot): string =>
 		JSON.stringify({
 			disabled: current.disabled,
 			pinnedRevision: current.pinnedRevision,
@@ -3884,9 +4243,9 @@ export function refreshModelPresetRegistryInBackground(
 		});
 	let publishedFingerprint = publicationFingerprint(status);
 	const publishCurrentStatus = (): void => {
-		if (cancelled) return;
+		if (cancelled || isOwnerGone()) return;
 		try {
-			const currentStatus = getModelPresetRegistryStatus({ ...dependencies, agentDir });
+			const currentStatus = getModelPresetRegistryStatus({ ...refreshDependencies, agentDir });
 			const currentFingerprint = publicationFingerprint(currentStatus);
 			if (currentFingerprint !== publishedFingerprint) {
 				publishedFingerprint = currentFingerprint;
@@ -3900,24 +4259,24 @@ export function refreshModelPresetRegistryInBackground(
 			// The origin refresh below records bounded diagnostics; local publication remains best-effort.
 		}
 	};
-	const unsubscribe = subscribeRegistryChanges(agentDir, () => queueMicrotask(publishCurrentStatus));
-	let timer: Timer | undefined;
+	unsubscribe = subscribeRegistryChanges(agentDir, () => queueMicrotask(publishCurrentStatus));
 	const schedule = (delayMs: number): void => {
-		if (cancelled) return;
+		if (cancelled || isOwnerGone()) return;
 		timer = setTimeout(() => {
-			if (cancelled) return;
+			timer = undefined;
+			if (cancelled || isOwnerGone()) return;
 			const releaseParsedStates = holdParsedStates();
 			publishCurrentStatus();
-			const flight = getRefreshFlight({ ...dependencies, agentDir, knownManifestSha256 }, consumer);
+			const flight = getRefreshFlight({ ...refreshDependencies, agentDir, knownManifestSha256 }, consumer);
 			pendingFlights.add(flight.promise);
 			void flight.promise
 				.then(result => {
 					if (result.status === "updated") knownManifestSha256 = result.manifestSha256;
-					if (!cancelled) {
+					if (!cancelled && !isOwnerGone()) {
 						let shouldPublish = false;
 						try {
 							const nextFingerprint = publicationFingerprint(
-								getModelPresetRegistryStatus({ ...dependencies, agentDir }),
+								getModelPresetRegistryStatus({ ...refreshDependencies, agentDir }),
 							);
 							shouldPublish = nextFingerprint !== publishedFingerprint;
 							publishedFingerprint = nextFingerprint;
@@ -3936,13 +4295,16 @@ export function refreshModelPresetRegistryInBackground(
 		}, delayMs);
 		timer.unref?.();
 	};
+	if (owner !== undefined && unregisterToken !== undefined) {
+		backgroundRefreshFinalizer.register(owner, cancelResources, unregisterToken);
+	}
 	schedule(initialDelay);
 	return () => {
 		if (disposal) return disposal;
-		cancelled = true;
-		consumer.cancelled = true;
-		unsubscribe();
-		if (timer) clearTimeout(timer);
+		if (unregisterToken !== undefined) {
+			backgroundRefreshFinalizer.unregister(unregisterToken);
+		}
+		cancelResources();
 		disposal = Promise.allSettled([...pendingFlights]).then(() => undefined);
 		return disposal;
 	};

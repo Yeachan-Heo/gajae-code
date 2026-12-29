@@ -2180,6 +2180,82 @@ describe("online-if-uncached model refresh", () => {
 		expect(result.models.length).toBeGreaterThanOrEqual(1);
 	});
 
+	test("serves a matching stale-fallback provenance row only as stale fallback without rewriting it", async () => {
+		const providerId = "venice-stale-fallback";
+		const staticModels = [model(providerId, "static")];
+		const now = 1_700_000_000_000;
+		const currentProvenance = "venice-current";
+		const fallbackProvenance = "venice-base";
+		const cachedModels = [...staticModels, model(providerId, "dynamic-only")];
+		writeModelCache(
+			providerId,
+			now,
+			cachedModels,
+			true,
+			fingerprint(staticModels),
+			cacheDbPath,
+			["dynamic-only"],
+			fallbackProvenance,
+		);
+
+		const result = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 1000,
+				cacheDynamicModelProvenance: currentProvenance,
+				staleFallbackCacheDynamicModelProvenance: fallbackProvenance,
+				fetchDynamicModels: async () => null,
+			},
+			"online-if-uncached",
+		);
+
+		expect(result.models.map(entry => entry.id)).toEqual(expect.arrayContaining(["static", "dynamic-only"]));
+		expect(result.stale).toBe(true);
+		expect(result.fetched).toBe(false);
+		expect(result.dynamicModelIds).toBeUndefined();
+		expect(result.fallbackSnapshotRejected).toBe(false);
+		const cachedAfter = readModelCache<Api>(providerId, CACHE_TTL_MS, () => now + 1000, cacheDbPath);
+		expect(cachedAfter?.dynamicModelProvenance).toBe(fallbackProvenance);
+		expect(cachedAfter?.dynamicModelIds).toEqual(["dynamic-only"]);
+	});
+
+	test("does not serve a stale-fallback row whose prior provenance does not match the current context", async () => {
+		const providerId = "venice-foreign-stale-fallback";
+		const staticModels = [model(providerId, "static")];
+		const now = 1_700_000_000_000;
+		const cachedModels = [...staticModels, model(providerId, "dynamic-only")];
+		writeModelCache(
+			providerId,
+			now,
+			cachedModels,
+			true,
+			fingerprint(staticModels),
+			cacheDbPath,
+			["dynamic-only"],
+			"another-context",
+		);
+
+		const result = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 1000,
+				cacheDynamicModelProvenance: "current",
+				staleFallbackCacheDynamicModelProvenance: "expected-base",
+				fetchDynamicModels: async () => null,
+			},
+			"online-if-uncached",
+		);
+
+		expect(result.models.map(entry => entry.id)).toEqual(["static"]);
+		expect(result.stale).toBe(true);
+		expect(result.dynamicModelIds).toBeUndefined();
+		expect(result.fallbackSnapshotRejected).toBe(true);
+	});
+
 	test.each(["same", "foreign", "write error"])("late successful discovery with %s cache context", async mode => {
 		const providerId = "late-success";
 		const options = {

@@ -137,6 +137,11 @@ export interface ThinkingConfig {
 	/** Optional default effort applied when this model is selected. Falls back to global default if absent. */
 	defaultLevel?: Effort;
 	/**
+	 * Whether the provider advertises off/no-reasoning as its default choice.
+	 * Session resolution honors it when no explicit user or project default exists.
+	 */
+	defaultOff?: boolean;
+	/**
 	 * Whether the model supports an explicit off/no-reasoning level. `undefined` keeps
 	 * legacy provider/API defaults; `false` hides Off and never sends a no-reasoning
 	 * effort; `true` means Off is explicitly advertised (e.g. Copilot
