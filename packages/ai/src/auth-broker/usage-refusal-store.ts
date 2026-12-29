@@ -46,9 +46,10 @@ export class UsageRefusalStore {
 		const saved = this.#db || fs.existsSync(this.#file) ? this.#onDisk(read) : undefined;
 		const unsaved = this.#unsaved && read(this.#unsaved);
 		const row = saved && unsaved ? (unsaved.denied_at > saved.denied_at ? unsaved : saved) : (saved ?? unsaved);
-		return row
-			? { deniedAt: row.denied_at, token: row.token, direct: row.direct === 1, ended: row.ended === 1 }
-			: undefined;
+		if (!row) return undefined;
+		// The same refusal can be in both when the file failed in between; it has ended if either says so.
+		const ended = [saved, unsaved].some(copy => copy?.denied_at === row.denied_at && copy.ended === 1);
+		return { deniedAt: row.denied_at, token: row.token, direct: row.direct === 1, ended };
 	}
 
 	/** Save a refusal unless a later one is known. Committed to disk on return when the file is usable. */

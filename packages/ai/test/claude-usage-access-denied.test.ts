@@ -439,10 +439,11 @@ describe("Claude usage access denial", () => {
 	});
 
 	it.each([
-		"org-healthy",
-		"org-lapsed",
-	])("leaves a refused account out of a shared older poll (peer in %s)", async org => {
-		const member = { ...credential("healthy"), organizationId: org, email: "peer@example.test" };
+		["another organization", { email: "peer@example.test" }],
+		["the same organization", { email: "peer@example.test", organizationId: "org-lapsed" }],
+		["the same organization without an email", { email: undefined, organizationId: "org-lapsed" }],
+	])("leaves a refused account out of a shared older poll (peer in %s)", async (_label, identity) => {
+		const member = { ...credential("healthy"), ...identity, accountId: "peer" };
 		await storage.set("anthropic", [credential("lapsed"), member]);
 		const collecting = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
@@ -465,8 +466,8 @@ describe("Claude usage access denial", () => {
 		release.resolve();
 		await checked;
 		const emails = (reports: Awaited<typeof owner>) => reports?.map(report => report.metadata?.email);
-		expect(emails(await owner)).toEqual(["peer@example.test"]);
-		expect(emails(await waiting)).toEqual(["peer@example.test"]);
+		expect(emails(await owner)).toEqual([identity.email]);
+		expect(emails(await waiting)).toEqual([identity.email]);
 		expect(requests.filter(name => name === "healthy")).toHaveLength(2);
 	});
 
@@ -480,6 +481,7 @@ describe("Claude usage access denial", () => {
 			await fs.rmdir(file);
 			refusals.record("second", { deniedAt: now, token: "b" });
 			refusals.end("first", now);
+			refusals.record("first", { deniedAt: now, token: "a" });
 			expect(refusals.get("first")).toMatchObject({ ended: true });
 			const other = new UsageRefusalStore(file, "broker");
 			expect(other.get("second")).toMatchObject({ deniedAt: now, token: "b" });

@@ -6862,12 +6862,13 @@ export class AuthStorage {
 	 */
 	#acceptUsageReport(request: UsageRequestDescriptor, report: UsageReport, credentialId?: number): boolean {
 		if (!this.#withoutRefusedReport(request, report, credentialId)) return false;
-		const refusal = this.#readUsageRefusal(request);
-		if (refusal && !refusal.ended)
-			this.#updateUsageRefusal(request, known =>
-				known && report.fetchedAt > known.deniedAt ? { ...known, ended: true } : undefined,
-			);
-		return true;
+		if (!this.#readUsageRefusal(request)) return true;
+		let accepted = true;
+		this.#updateUsageRefusal(request, known => {
+			accepted = !known || report.fetchedAt > known.deniedAt;
+			return known && accepted && !known.ended ? { ...known, ended: true } : undefined;
+		});
+		return accepted;
 	}
 
 	#readUsageRefusal(request: UsageRequestDescriptor): UsageRefusal | undefined {
@@ -6911,14 +6912,17 @@ export class AuthStorage {
 				const claimedOrganizationIds = new Set(
 					credentials.flatMap(({ credential }) => credential.organizationId?.trim().toLowerCase() || []),
 				);
-				const email = this.#getUsageReportMetadataValue(report, "email")?.toLowerCase();
-				const owners = credentials.filter(
+				const matches = credentials.filter(
 					({ credential }) =>
-						// Members of one organization share its id, and Claude may report that id as the account's.
-						(!email || !credential.email || credential.email.trim().toLowerCase() === email) &&
 						this.#usageReportOrganizationMatchesStoredCredential(report, credential, claimedOrganizationIds) &&
 						this.#usageReportMatchesStoredCredentialIdentity(report, credential),
 				);
+				// Members of one organization share its id, and Claude may report that id as the account's.
+				const email = this.#getUsageReportMetadataValue(report, "email")?.toLowerCase();
+				const emailOf = (credential: OAuthCredential) => credential.email?.trim().toLowerCase();
+				const sameEmail = matches.filter(({ credential }) => email && emailOf(credential) === email);
+				const owners =
+					sameEmail.length > 0 ? sameEmail : matches.filter(({ credential }) => !email || !emailOf(credential));
 				return (
 					owners.length === 0 ||
 					owners.some(({ id, credential }) =>
