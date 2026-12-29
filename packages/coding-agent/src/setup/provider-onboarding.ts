@@ -23,7 +23,11 @@ import { YAML } from "bun";
 import { absoluteConfigPath, type LoadResult } from "../config/config-file";
 import { withFileLock } from "../config/file-lock";
 import { admitsDiscoveredEndpointTypes, fetchOpenAIModelsDiscovery } from "../config/internal/openai-models-discovery";
-import { markProviderReloadPending, providerReloadPending } from "../config/internal/provider-commit";
+import {
+	markProviderReloadPending,
+	providerReloadMarker,
+	retireProviderReloadMarker,
+} from "../config/internal/provider-commit";
 import {
 	isValidProviderDisplayName,
 	type ModelOverride,
@@ -1309,7 +1313,19 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		const configExistedBeforeCommit = await Bun.file(modelsPath).exists();
 		// A rollback reserializes this document into a different inode. Capture its
 		// unresolved evidence under the config lock, before replacing the file.
-		const priorReloadPending = configExistedBeforeCommit && providerReloadPending(modelsPath);
+		const priorReloadMarker = configExistedBeforeCommit ? providerReloadMarker(modelsPath) : undefined;
+		const priorReloadPending = priorReloadMarker !== undefined;
+		const retirePriorReloadMarker = async (): Promise<void> => {
+			if (!priorReloadMarker) return;
+			try {
+				await retireProviderReloadMarker(modelsPath, priorReloadMarker);
+			} catch (error) {
+				logger.warn("could not retire superseded provider reload marker", {
+					provider: validated.providerId,
+					error: error instanceof Error ? error.name : typeof error,
+				});
+			}
+		};
 		let configCommitted = false;
 		try {
 			let originTransition: CredentialOriginTransition | undefined;
@@ -1413,11 +1429,14 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 					logger.error(message);
 					throw new Error(message, { cause: error });
 				}
+				let rollbackCleanupConfirmed = true;
 				try {
 					input.onConfigRolledBack?.();
 				} catch {
 					// The config rollback is already durable; keep restart evidence rather than mask the setup error.
+					rollbackCleanupConfirmed = false;
 				}
+				if (rollbackCleanupConfirmed) await retirePriorReloadMarker();
 				// A cleanup failure already explains rollback and recovery; do not
 				// replace it with the generic credential-update message.
 				if (error instanceof CredentialCleanupError) throw error;
@@ -1437,6 +1456,7 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 			}
 			throw error;
 		}
+		await retirePriorReloadMarker();
 	});
 	// An env reference only supplies the key when nothing else outranks it. If
 	// cleanup did not run (the replaced entry never declared credential: store),
