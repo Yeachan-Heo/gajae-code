@@ -254,7 +254,9 @@ function projectThinking(
 		minLevel: descriptor.minLevel,
 		maxLevel: descriptor.maxLevel,
 		mode: descriptor.mode,
-		...(descriptor.defaultLevel !== undefined ? { defaultLevel: descriptor.defaultLevel } : {}),
+		...(descriptor.defaultLevel !== undefined && descriptor.defaultOff !== true
+			? { defaultLevel: descriptor.defaultLevel }
+			: {}),
 		...(descriptor.defaultOff === true ? { defaultOff: true } : {}),
 		...(levels !== undefined ? { levels: [...levels] } : {}),
 	};

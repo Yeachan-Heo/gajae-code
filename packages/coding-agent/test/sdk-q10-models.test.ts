@@ -84,6 +84,16 @@ describe("Q10 model projection", () => {
 		expect(withOffOnly?.thinking.defaultOff).toBeUndefined();
 	});
 
+	it("omits defaultLevel from Q10 when defaultOff is true even with a valid effort default", () => {
+		const defaultOffWithEffort = model({
+			thinking: { ...thinking, supportsOff: true, defaultOff: true },
+		});
+
+		const row = projectQ10Models({ models: [defaultOffWithEffort] })[0];
+		expect(row?.thinking).toMatchObject({ defaultOff: true });
+		expect(row?.thinking.defaultLevel).toBeUndefined();
+	});
+
 	it("accepts an opt-in persistent level outside the standard depth bounds", () => {
 		const persistentModel = model({
 			id: "gpt-6.3-astra",
