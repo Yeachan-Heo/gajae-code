@@ -4719,6 +4719,16 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		const directory = path.dirname(sessionPath);
 		const pathMarker = `.gjc-retired-${createHash("sha256").update(foldedTranscriptName(sessionPath)).digest("hex")}`;
 		const marker = path.join(directory, `${pathMarker}-${createHash("sha256").update(sessionId).digest("hex")}`);
+		const sealRetirement = (): void => {
+			assertRuntimeLockDirectoryUnchanged(journal.directories);
+			const fd = fs.openSync(marker, "wx", 0o600);
+			try {
+				fs.fsyncSync(fd);
+			} finally {
+				fs.closeSync(fd);
+			}
+			fsyncVerifiedParentDirectorySync(directory, parent);
+		};
 		const capture = (): ExplicitDeletePlan => {
 			let tree = live?.authorization.artifacts?.tree;
 			const spills: SessionDerivedFileAuthorization[] = [];
@@ -4749,6 +4759,9 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					});
 				}
 			}
+			// Seal after validating all candidates, but before the private plan
+			// can become visible. A seal without a plan grants no deletion rights.
+			sealRetirement();
 			return {
 				version: 1,
 				path: sessionPath,
@@ -4769,15 +4782,8 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			capture,
 			(plan, replay, progress) => {
 				assertRuntimeLockDirectoryUnchanged(journal.directories);
-				if (!derivedPathPresent(marker)) {
-					const fd = fs.openSync(marker, "wx", 0o600);
-					try {
-						fs.fsyncSync(fd);
-					} finally {
-						fs.closeSync(fd);
-					}
-				}
-				fsyncVerifiedParentDirectorySync(path.dirname(sessionPath), parent);
+				if (!derivedPathPresent(marker)) sealRetirement();
+				else fsyncVerifiedParentDirectorySync(directory, parent);
 				const transcript = plan.transcript;
 				if (live && (!transcript || !sameDerivedFileIdentity(live.identity, transcript.identity)))
 					throw new SessionDeleteVerificationError(

@@ -278,6 +278,47 @@ test("managed deletion never unlinks a transcript reopened at the deleted path a
 	expect(await fs.readFile(file, "utf8")).toContain("reopened turn");
 });
 
+test("a completed managed deletion cannot consume a lifecycle successor with the same path and ID", async () => {
+	const { agentDir, cwd, file, sessionId } = await transcript();
+	const remove = () => deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId });
+	await remove();
+	const script = `
+import { SessionManager } from ${JSON.stringify(new URL("../src/session/session-manager.ts", import.meta.url).href)};
+const cwd = ${JSON.stringify(cwd)};
+const manager = await SessionManager.open(${JSON.stringify(file)}, SessionManager.managedDestination(cwd, ${JSON.stringify(agentDir)}));
+try {
+	if (manager.getSessionId() !== process.env.GJC_SESSION_ID) throw new Error("Expected lifecycle ID");
+	manager.appendMessage({ role: "user", content: "successor generation", timestamp: 2 });
+	await manager.flush();
+} finally {
+	await manager.close();
+}`;
+	const child = Bun.spawnSync({
+		cmd: [process.execPath, "-e", script],
+		env: {
+			...process.env,
+			HOME: getTrustedHomeDir(),
+			USERPROFILE: getTrustedHomeDir(),
+			GJC_LIFECYCLE_REQUEST_ID: "reopen",
+			GJC_SESSION_ID: sessionId,
+		},
+		cwd: path.join(import.meta.dir, ".."),
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	expect(child.exitCode, child.stderr.toString()).toBe(0);
+	const successor = await Bun.file(file).text();
+	expect(successor).toContain("successor generation");
+	const payload = path.join(file.slice(0, -6), "next");
+	const spill = `${file}.spill.capture-next`;
+	await Bun.write(payload, "new artifact");
+	await Bun.write(spill, "new spill");
+	await expect(remove()).rejects.toThrow("Managed transcript path is occupied after retirement");
+	expect(await Bun.file(file).text()).toBe(successor);
+	expect(await Bun.file(payload).text()).toBe("new artifact");
+	expect(await Bun.file(spill).text()).toBe("new spill");
+}, 30_000);
+
 test("managed deletion removes derived spill sidecars without touching unrelated siblings", async () => {
 	const { file, sessionId } = await transcript();
 	const sidecar = `${file}.spill.capture-test`;
@@ -952,7 +993,11 @@ test("a reused explicit path permits deletion of a verified new session but not 
 	expect(await exists(spill)).toBe(false);
 });
 
-test("a retired explicit path with a live transcript cannot recapture replacements in another home", async () => {
+test.each([
+	"live-marker",
+	"live-plan",
+	"absent-plan",
+])("a retired explicit path cannot recapture replacements in another home (%s)", async phase => {
 	const { file, sessionId } = await transcript();
 	const directory = path.dirname(file);
 	const home = path.join(directory, "first-home");
@@ -962,14 +1007,22 @@ test("a retired explicit path with a live transcript cannot recapture replacemen
 	await fs.mkdir(root);
 	await fs.writeFile(path.join(root, "payload"), "original");
 	await fs.writeFile(spill, "original");
+	if (phase === "absent-plan") await fs.unlink(file);
 	const script = `
 import * as fs from "node:fs";
 import { deleteEmbeddedSession } from ${JSON.stringify(new URL("../src/sdk/index.ts", import.meta.url).href)};
+import { ManagedSessionDescendantStore } from ${JSON.stringify(new URL("../src/session/internal/managed-session-storage.ts", import.meta.url).href)};
 import { vi } from "bun:test";
+const publish=ManagedSessionDescendantStore.prototype.publishNoReplaceSync;
+ManagedSessionDescendantStore.prototype.publishNoReplaceSync=function(name,...args){
+ const result=publish.call(this,name,...args);
+ if(${phase !== "live-marker"} && name.endsWith(".plan")) process.exit(87);
+ return result;
+};
 const original=fs.fsyncSync;
 vi.spyOn(fs,"fsyncSync").mockImplementation(fd=>{
  original(fd);
- if(fs.readdirSync(${JSON.stringify(directory)}).some(name=>name.startsWith(".gjc-retired-"))) process.exit(86);
+ if(${phase === "live-marker"} && fs.readdirSync(${JSON.stringify(directory)}).some(name=>name.startsWith(".gjc-retired-"))) process.exit(86);
 });
 await deleteEmbeddedSession(${JSON.stringify(file)},{expectedSessionId:${JSON.stringify(sessionId)}});
 `;
@@ -980,7 +1033,7 @@ await deleteEmbeddedSession(${JSON.stringify(file)},{expectedSessionId:${JSON.st
 		stdout: "pipe",
 		stderr: "pipe",
 	});
-	expect(child.exitCode, child.stderr.toString()).toBe(86);
+	expect(child.exitCode, child.stderr.toString()).toBe(phase === "live-marker" ? 86 : 87);
 	await fs.rename(root, `${root}.original`);
 	await fs.rename(spill, `${spill}.original`);
 	await fs.mkdir(root);
@@ -989,7 +1042,7 @@ await deleteEmbeddedSession(${JSON.stringify(file)},{expectedSessionId:${JSON.st
 	await expect(deleteEmbeddedSession(file, { expectedSessionId: sessionId })).rejects.toThrow(
 		"Missing original deletion plan",
 	);
-	expect(await exists(file)).toBe(true);
+	expect(await exists(file)).toBe(phase !== "absent-plan");
 	expect(await fs.readFile(path.join(root, "payload"), "utf8")).toBe("replacement");
 	expect(await fs.readFile(spill, "utf8")).toBe("replacement");
 }, 30000);
