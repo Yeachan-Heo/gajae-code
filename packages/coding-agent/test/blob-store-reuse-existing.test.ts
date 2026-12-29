@@ -336,6 +336,44 @@ describe("BlobStore still creates new blobs", () => {
 		expect(store.getCheckedSync(hash)?.equals(data)).toBe(true);
 	});
 
+	it("concurrent readers resolve a reused blob while GC holds it under claim", async () => {
+		const dir = makeTempDir();
+		const store = new BlobStore(dir);
+		const data = Buffer.from("readable during claim bytes", "utf8");
+		const hash = sha256Hex(data);
+		const blobPath = precreateBlob(dir, data);
+		const entry = (await listCanonicalBlobs(dir)).find(candidate => candidate.hash === hash);
+		if (!entry) throw new Error("expected canonical blob entry");
+		let sawClaim = false;
+		const realLstat = fsp.lstat;
+		const lstatSpy = spyOn(fsp, "lstat").mockImplementation((async (
+			target: Parameters<typeof fsp.lstat>[0],
+			...rest: unknown[]
+		) => {
+			if (!sawClaim && String(target).includes(".gjc-gc-blob-claim-")) {
+				sawClaim = true;
+				expect(store.getSync(hash)?.equals(data)).toBe(true);
+				expect(store.getCheckedSync(hash)?.equals(data)).toBe(true);
+				expect((await store.get(hash))?.equals(data)).toBe(true);
+				expect(await store.has(hash)).toBe(true);
+			}
+			return await (realLstat as (...args: unknown[]) => Promise<fs.Stats | fs.BigIntStats>)(target, ...rest);
+		}) as typeof fsp.lstat);
+		try {
+			const removal = await removeCanonicalBlob(entry, {
+				beforeUnlink: async () => {
+					store.putSync(Buffer.from(data));
+					return true;
+				},
+			});
+			expect(sawClaim).toBe(true);
+			expect(removal).toEqual({ removed: false, reason: "blob_reused" });
+			expect(fs.readFileSync(blobPath).equals(data)).toBe(true);
+		} finally {
+			lstatSpy.mockRestore();
+		}
+	});
+
 	it("listCanonicalBlobs recovers an abandoned installer temp hard link before GC inventory", async () => {
 		const dir = makeTempDir();
 		const store = new BlobStore(dir);

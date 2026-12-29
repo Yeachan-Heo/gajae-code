@@ -933,6 +933,31 @@ function uniqueTempBlobPath(dir: string, hash: string): string {
 	return path.join(dir, `${hash}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`);
 }
 
+function blobClaimNamePrefix(hash: string): string {
+	return `.gjc-gc-blob-claim-${hash}-`;
+}
+
+function claimedBlobPathsSync(dir: string, hash: string): string[] {
+	const prefix = blobClaimNamePrefix(hash);
+	try {
+		return fs
+			.readdirSync(dir)
+			.filter(name => name.startsWith(prefix))
+			.map(name => path.join(dir, name));
+	} catch {
+		return [];
+	}
+}
+
+async function claimedBlobPaths(dir: string, hash: string): Promise<string[]> {
+	const prefix = blobClaimNamePrefix(hash);
+	try {
+		return (await fsp.readdir(dir)).filter(name => name.startsWith(prefix)).map(name => path.join(dir, name));
+	} catch {
+		return [];
+	}
+}
+
 function blobReuseLeasePath(dir: string, hash: string): string {
 	return path.join(dir, `${BLOB_REUSE_LEASE_PREFIX}${hash}`);
 }
@@ -1364,26 +1389,44 @@ export class BlobStore {
 	async get(hash: string): Promise<Buffer | null> {
 		if (!isCanonicalBlobHash(hash)) return null;
 		const blobPath = path.join(this.dir, hash);
-		try {
-			const file = Bun.file(blobPath);
-			const ab = await file.arrayBuffer();
-			return Buffer.from(ab);
-		} catch (err) {
-			if (isEnoent(err)) return null;
-			throw err;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			try {
+				const file = Bun.file(blobPath);
+				const ab = await file.arrayBuffer();
+				return Buffer.from(ab);
+			} catch (err) {
+				if (!isEnoent(err)) throw err;
+			}
+			for (const claimPath of await claimedBlobPaths(this.dir, hash)) {
+				try {
+					return await fsp.readFile(claimPath);
+				} catch (err) {
+					if (!isEnoent(err)) throw err;
+				}
+			}
 		}
+		return null;
 	}
 
 	/** Synchronously read blob by hash, returns Buffer or null if not found. */
 	getSync(hash: string): Buffer | null {
 		if (!isCanonicalBlobHash(hash)) return null;
 		const blobPath = path.join(this.dir, hash);
-		try {
-			return fs.readFileSync(blobPath);
-		} catch (err) {
-			if (isEnoent(err)) return null;
-			throw err;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			try {
+				return fs.readFileSync(blobPath);
+			} catch (err) {
+				if (!isEnoent(err)) throw err;
+			}
+			for (const claimPath of claimedBlobPathsSync(this.dir, hash)) {
+				try {
+					return fs.readFileSync(claimPath);
+				} catch (err) {
+					if (!isEnoent(err)) throw err;
+				}
+			}
 		}
+		return null;
 	}
 
 	/** Read blob by hash and verify its content hash; returns null if not found. */
@@ -1395,23 +1438,37 @@ export class BlobStore {
 	getCheckedSync(hash: string): Buffer | null {
 		if (!isCanonicalBlobHash(hash)) return null;
 		const blobPath = path.join(this.dir, hash);
-		try {
-			return verifyBlobFileSync(hash, blobPath);
-		} catch (err) {
-			if (isEnoent(err)) return null;
-			throw err;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			try {
+				return verifyBlobFileSync(hash, blobPath);
+			} catch (err) {
+				if (!isEnoent(err)) throw err;
+			}
+			for (const claimPath of claimedBlobPathsSync(this.dir, hash)) {
+				try {
+					return verifyBlobFileSync(hash, claimPath);
+				} catch (err) {
+					if (!isEnoent(err)) throw err;
+				}
+			}
 		}
+		return null;
 	}
 
 	/** Check if a blob exists. */
 	async has(hash: string): Promise<boolean> {
 		if (!isCanonicalBlobHash(hash)) return false;
-		try {
-			await fsp.access(path.join(this.dir, hash));
-			return true;
-		} catch {
-			return false;
+		const blobPath = path.join(this.dir, hash);
+		for (let attempt = 0; attempt < 2; attempt++) {
+			try {
+				await fsp.access(blobPath);
+				return true;
+			} catch (err) {
+				if (!isEnoent(err)) return false;
+			}
+			if ((await claimedBlobPaths(this.dir, hash)).length > 0) return true;
 		}
+		return false;
 	}
 }
 
@@ -2184,7 +2241,7 @@ export async function removeCanonicalBlob(
 	// put that verified the blob wrote its reuse lease before verifying, so a
 	// lease observed after the claim belongs to a live writer whose reference is
 	// still pending; restore the claim instead of destroying the payload.
-	const claimPath = path.join(dir, `.gjc-gc-blob-claim-${entry.hash}-${crypto.randomUUID()}`);
+	const claimPath = path.join(dir, `${blobClaimNamePrefix(entry.hash)}${crypto.randomUUID()}`);
 	const claimed = await renameNoReplacePathAsync(entry.path, claimPath);
 	if (!claimed.ok) {
 		try {
