@@ -177,6 +177,19 @@ describe("isUnlaunchedSession", () => {
 
 		expect(isUnlaunchedSession(state)).toBe(true);
 		expect(isUnlaunchedSession({ ...state, updatedAt: new Date(Date.parse(now) + 1_000).toISOString() })).toBe(false);
+		expect(
+			isUnlaunchedSession({
+				...state,
+				pendingDispatch: {
+					clientRef: "launched-ref",
+					targetSessionId: SID,
+					promptDigest: "digest",
+					phase: "intent",
+					createdAt: now,
+					updatedAt: now,
+				},
+			}),
+		).toBe(false);
 	});
 });
 

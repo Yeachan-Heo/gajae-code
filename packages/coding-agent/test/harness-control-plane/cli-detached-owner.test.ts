@@ -894,6 +894,37 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		const ret = await runHarness(["retire", "--session", SID]);
 		expect((ret.json?.evidence as Record<string, unknown>).retired).toBe(true);
 	}, 60_000);
+	it("does not bootstrap a rolled-back legacy launched state as never-started", async () => {
+		gitInit(workspace);
+		const started = await runHarness([
+			"start",
+			"--input",
+			JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
+		]);
+		expect(started.code).toBe(0);
+		const state = await readSessionState(root, SID);
+		if (!state) throw new Error("Missing manual session");
+		const launchedAt = new Date(Date.parse(state.updatedAt) + 1_000).toISOString();
+		// Legacy owner launch persisted handle evidence before dispatch. A power-loss
+		// rollback may keep this earlier state while losing later lease/event/intent writes.
+		state.schemaVersion = 1;
+		state.updatedAt = launchedAt;
+		state.handle.processHandle = { kind: "runtime-owner", ownerId: "owner-launched", pid: 4_242 };
+		state.handle.ownerHandle.endpoint = path.join(root, "launched.sock");
+		state.handle.ownerHandle.heartbeatAt = launchedAt;
+		state.handle.viewportHandle.tmuxSessionName = `gajae_code_harness_${SID}`;
+		await writeSessionState(root, state);
+
+		const recovered = await runHarness(["recover", "--session", SID]);
+		expect(recovered.code).toBe(1);
+		const evidence = (recovered.json?.evidence ?? {}) as Record<string, unknown>;
+		expect(evidence.bootstrappedOwner).toBeUndefined();
+		expect(evidence.restoredOwner).toBeUndefined();
+		const after = await readSessionState(root, SID);
+		expect(after?.ownerNeverStarted).toBeUndefined();
+		expect(after?.schemaVersion).toBe(1);
+		expect((await resolveOwner(root, SID)).live).toBe(false);
+	}, 60_000);
 	it("clears a durable dispatch intent after a host pre-admission busy refusal", async () => {
 		gitInit(workspace);
 		const started = await runHarness([
@@ -1048,7 +1079,8 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		const recovered = await runHarness(["recover", "--session", SID]);
 		expect(recovered.code).toBe(0);
 		const evidence = recovered.json?.evidence as Record<string, unknown>;
-		expect(evidence.bootstrappedOwner).toBe(true);
+		expect(evidence.bootstrappedOwner).toBeUndefined();
+		expect(evidence.restoredOwner).toBe(true);
 		expect((recovered.json?.state as Record<string, unknown>).lifecycle).toBe("finalizing");
 		const reconciled = await readSessionState(root, SID);
 		expect(reconciled?.pendingDispatch).toBeUndefined();

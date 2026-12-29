@@ -254,6 +254,7 @@ export function isUnlaunchedSession(state: SessionState): boolean {
 		state.blockers.length === 0 &&
 		Object.keys(state.retries).length === 0 &&
 		state.promptCommandId == null &&
+		state.pendingDispatch === undefined &&
 		state.promptDispatchPending === undefined &&
 		state.promptStartPending === undefined &&
 		state.promptDigest === undefined &&

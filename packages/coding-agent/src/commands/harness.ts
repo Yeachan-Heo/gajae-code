@@ -54,7 +54,13 @@ import {
 	OWNER_STARTUP_BLOCKER,
 	reconcileOwnerLifecycle,
 } from "../harness-control-plane/lifecycle-reconciliation";
-import { type ResolvedOwner, RuntimeOwner, resolveOwner, resolveOwnerLive } from "../harness-control-plane/owner";
+import {
+	isUnlaunchedSession,
+	type ResolvedOwner,
+	RuntimeOwner,
+	resolveOwner,
+	resolveOwnerLive,
+} from "../harness-control-plane/owner";
 import {
 	type OwnerWatchdogExitReason,
 	persistOwnerWatchdogExit,
@@ -1863,11 +1869,8 @@ export default class Harness extends Command {
 		// an owner. Bootstrap a fresh owner instead of deadlocking on the missing
 		// prior endpoint (which `start` without `--detach` never records).
 		const ownerNeverStarted =
-			state.lifecycle === "started" &&
+			isUnlaunchedSession(state) &&
 			beforeExit.leaseStatus === "missing" &&
-			!beforeExit.endpointPresent &&
-			!beforeExit.promptAcceptedSeen &&
-			!beforeExit.completedSeen &&
 			beforeExit.lastEventKind === null &&
 			observation.risk !== "deleted-worktree";
 		const ownerNeverStartedProof =
@@ -1890,8 +1893,12 @@ export default class Harness extends Command {
 		// depend on the vanish classifier's `ownerRequired` verdict — that gate exists to protect a
 		// vanished owner's worktree. Without this, a session started in a non-git workspace (git
 		// delta `unknown` → classifier `human-check` with `ownerRequired: false`) would stay stuck.
+		// A durable pending dispatch is a distinct current-schema state that must be
+		// reconciled by a replacement owner even when the vanished-lease proof is gone.
 		const restoredOwner =
-			ownerNeverStarted || (decision.ownerRequired && beforeExit.endpointPresent)
+			ownerNeverStarted ||
+			state.pendingDispatch !== undefined ||
+			(decision.ownerRequired && beforeExit.endpointPresent)
 				? await this.#spawnDetachedOwner(root, sessionId, state.handle.workspace, true)
 				: null;
 		if (restoredOwner?.live) {
