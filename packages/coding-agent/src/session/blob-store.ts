@@ -1,5 +1,6 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -929,6 +930,24 @@ function fsyncDirBestEffortSync(dir: string): void {
 	}
 }
 
+async function fsyncDirBestEffort(dir: string): Promise<void> {
+	let handle: FileHandle | undefined;
+	try {
+		handle = await fsp.open(dir, "r");
+		await handle.sync();
+	} catch {
+		// Best-effort only: some platforms/filesystems do not support fsync on directories.
+	} finally {
+		if (handle !== undefined) {
+			try {
+				await handle.close();
+			} catch {
+				// Best-effort only: a close failure must not replace the install result.
+			}
+		}
+	}
+}
+
 function uniqueTempBlobPath(dir: string, hash: string): string {
 	return path.join(dir, `${hash}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`);
 }
@@ -1334,7 +1353,7 @@ async function installImmutableBlob(dir: string, data: Buffer): Promise<CheckedB
 		}
 
 		await verifyBlobFile(hash, blobPath);
-		fsyncDirBestEffortSync(dir);
+		await fsyncDirBestEffort(dir);
 		return result;
 	} finally {
 		try {

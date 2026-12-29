@@ -241,6 +241,22 @@ describe("BlobStore immutable checked blobs", () => {
 			}
 		},
 	);
+
+	it("uses an awaited directory sync rather than blocking the event loop on async install", async () => {
+		const dir = makeTempDir();
+		const store = new BlobStore(dir);
+		const data = Buffer.from("async durable finalization", "utf8");
+		const fsyncSyncSpy = spyOn(fs, "fsyncSync");
+
+		try {
+			const result = await store.put(data);
+			expect(result.hash).toBe(sha256Hex(data));
+			expect(fs.readFileSync(path.join(dir, result.hash)).equals(data)).toBe(true);
+			expect(fsyncSyncSpy).not.toHaveBeenCalled();
+		} finally {
+			fsyncSyncSpy.mockRestore();
+		}
+	});
 });
 
 describe("checked blob store variants", () => {
