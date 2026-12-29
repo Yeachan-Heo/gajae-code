@@ -1833,7 +1833,9 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		} finally {
 			restoreDisposal?.();
 		}
-		const compensationWrites = ownership === "failed session load" ? 1 : 2;
+		// A fork saves the ancestor exclusion, the child, then the rollback. Unproven disposal
+		// must leave the private ancestor excluded through the cleanup retry.
+		const compensationWrites = ownership === "failed session load" ? 1 : 3;
 		expect(catalogWrites).toBe(compensationWrites);
 		const candidate = h.sessions[1]!.session;
 		expect(candidate.sessionLifecycle.disposed).toBe(false);
@@ -1853,8 +1855,9 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect(candidate.sessionLifecycle.disposed).toBe(true);
 		expect(h.dependencies[1]!.registry.dispose).toHaveBeenCalledTimes(1);
 		expect(h.dependencies[1]!.settings.close).toHaveBeenCalledTimes(1);
-		const catalog: { sessions: Array<{ id: string }> } = await Bun.file(catalogPath).json();
+		const catalog: SavedCatalog = await Bun.file(catalogPath).json();
 		expect(catalog.sessions.map(session => session.id)).toEqual([h.source.id]);
+		if (ownership === "rolled-back fork") expect(catalog.released).toHaveLength(1);
 		expect(await Bun.file(h.sourceFile).text()).toBe(h.sourceBytes);
 	});
 
