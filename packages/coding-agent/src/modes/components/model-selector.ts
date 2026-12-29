@@ -1061,6 +1061,27 @@ export class ModelSelectorComponent extends Container {
 		});
 	}
 
+	/**
+	 * Re-resolve the stored default-role view against the current model catalog.
+	 * The view is a resolution snapshot too: a catalog change can make a saved
+	 * default model available or unavailable, and keeping the old snapshot would
+	 * leave the DEFAULT row stale while other role bindings refresh.
+	 */
+	#refreshDefaultRoleView(): void {
+		const view = this.#defaultRoleView;
+		if (!view) return;
+		this.#defaultRoleView = resolveDefaultModelRoleView({
+			savedChain: view.savedChain,
+			settings: this.#settings,
+			modelRegistry: this.#modelRegistry,
+			credentialSessionId: this.#authSessionId,
+			activeModelProfile: this.#activeModelProfile,
+			liveModel: this.#currentModel,
+			liveThinkingLevel: this.#currentThinkingLevel,
+			fallbackActive: view.relation === "fallback",
+		});
+	}
+
 	#effectiveRoleChain(role: ModelRoleTarget): string[] {
 		if (role.path === "modelRoles" && role.name === "default") {
 			const saved = this.#savedDefaultChain();
@@ -1121,6 +1142,7 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#loadRoleModels(): RoleAssignments {
+		this.#refreshDefaultRoleView();
 		const roles: RoleAssignments = {};
 		const allModels = this.#modelRegistry.getAll(this.#authSessionId);
 		const matchPreferences = { usageOrder: this.#settings.getStorage()?.getModelUsageOrder() };

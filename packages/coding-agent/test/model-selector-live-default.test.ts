@@ -9,7 +9,7 @@ import {
 	activateModelProfile,
 	materializeActiveModelProfileAssignments,
 } from "@gajae-code/coding-agent/config/model-profile-activation";
-import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import { ModelRegistry, type ProviderConfigInput } from "@gajae-code/coding-agent/config/model-registry";
 import { resolveAgentModelPatterns } from "@gajae-code/coding-agent/config/model-resolver";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import type { ModelSelectorComponent } from "@gajae-code/coding-agent/modes/components/model-selector";
@@ -82,7 +82,19 @@ interface FixtureOptions {
 	persistent?: boolean;
 }
 
-async function createFixture(options: FixtureOptions = {}) {
+interface Fixture {
+	dir: TempDir;
+	agentDir: string;
+	auth: AuthStorage;
+	settings: Settings;
+	registry: ModelRegistry;
+	session: AgentSession;
+	primary: Model;
+	fallback: Model;
+	dispose: () => Promise<void>;
+}
+
+async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
 	const dir = TempDir.createSync("@model-selector-live-");
 	const agentDir = dir.path();
 	await Bun.write(
@@ -151,9 +163,13 @@ async function createFixture(options: FixtureOptions = {}) {
 	return { dir, agentDir, auth, settings, registry, session, primary, fallback, dispose };
 }
 
-type Fixture = Awaited<ReturnType<typeof createFixture>>;
+interface SelectorHarness {
+	ctx: Record<string, unknown>;
+	controller: SelectorController;
+	open: () => ModelSelectorComponent;
+}
 
-function attachSelector(f: Fixture) {
+function attachSelector(f: Fixture): SelectorHarness {
 	const added: ModelSelectorComponent[] = [];
 	const ctx: Record<string, unknown> = {
 		ui: {
@@ -218,7 +234,7 @@ async function pressShiftTab(session: AgentSession): Promise<void> {
 	await controller.cycleThinkingLevel();
 }
 
-function subscribeLiveRefresh(ui: ReturnType<typeof attachSelector>): EventController {
+function subscribeLiveRefresh(ui: SelectorHarness): EventController {
 	const eventController = new EventController(ui.ctx as never);
 	eventController.subscribeToAgent();
 	return eventController;
@@ -833,6 +849,39 @@ describe("model selector Roles live default display", () => {
 			expect(roleLine(selector, "EXECUTOR")).toContain("gpt-6.3-astra (low)");
 			expect(roleLine(selector, "reviewer")).toContain("gpt-6.2-astra (medium)");
 			expect(roleLine(selector, "IMAGE")).toContain("Auto · inherits default");
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	test("catalog refresh resolves a previously unavailable saved default model", async () => {
+		const f = await createFixture({ activate: false });
+		try {
+			f.settings.set("modelRoles", { default: "late-provider/late-model:medium" });
+			const selector = attachSelector(f).open();
+			await Bun.sleep(10);
+			const unavailableRow = roleLine(selector, "DEFAULT");
+			expect(unavailableRow).toContain("saved: late-provider/late-model:medium (unavailable)");
+
+			const lateModel: NonNullable<ProviderConfigInput["models"]>[number] = {
+				id: "late-model",
+				name: "Late Model",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128_000,
+				maxTokens: 16_384,
+			};
+			f.registry.registerProvider("late-provider", {
+				baseUrl: "https://example.invalid/v1",
+				api: "openai-completions",
+				apiKey: "sk-late-test",
+				models: [lateModel],
+			});
+			await Bun.sleep(10);
+			const resolvedRow = roleLine(selector, "DEFAULT");
+			expect(resolvedRow).toContain("saved: late-provider/late-model (medium)");
+			expect(resolvedRow).not.toContain("unavailable");
 		} finally {
 			await f.dispose();
 		}
