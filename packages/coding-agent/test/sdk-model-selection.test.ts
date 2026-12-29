@@ -5293,6 +5293,39 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(error.message).toContain("is no longer available after its provider configuration changed");
 		});
 
+		test.each([false, true])("markerless recovery checks the later saved provider (listed=%s)", async listed => {
+			const first = "fixture-first";
+			const second = "fixture-second";
+			const fallback = "fixture-third";
+			await seedProviders({ [first]: OLD, [second]: OLD, [fallback]: OLD });
+			writeProviders({ [first]: OLD, [second]: NEW, [fallback]: OLD });
+			await modelRegistry.refresh("offline", commitScope);
+			using _listing = hookFetch(input => {
+				const url = new URL(input instanceof Request ? input.url : String(input));
+				if (!listed && url.hostname === NEW) return new Response(null, { status: 404 });
+				return Response.json({ data: [{ id: commitModel }] });
+			});
+			for (const provider of [first, second, fallback])
+				await modelRegistry.refreshProvider(provider, "online", commitScope);
+			expect(await modelRegistry.hasCurrentProviderListingEvidence(first, commitScope)).toBe(true);
+			expect(await modelRegistry.hasCurrentProviderListingEvidence(second, commitScope)).toBe(listed);
+			const options = sharedRegistrySessionOptions(
+				commitSession(`${first}/removed`, `${second}/missing`),
+				Settings.isolated({ modelRoles: { default: `${fallback}/${commitModel}` } }),
+			);
+			if (!listed) {
+				const error = await startupError(options);
+				expect(error.message).toContain("is no longer available after its provider configuration changed");
+				return;
+			}
+			const { session } = await createAgentSession(options);
+			try {
+				expect(session.model).toMatchObject({ provider: fallback, id: commitModel });
+			} finally {
+				await session.dispose();
+			}
+		});
+
 		test("a settings fallback taken while the saved id is missing is rebound after a commit", async () => {
 			await seedProviders({ "fixture-commit": OLD });
 			using hosts = recordHosts(() => ["fallback-model"]);

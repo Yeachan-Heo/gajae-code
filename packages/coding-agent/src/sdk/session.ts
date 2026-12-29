@@ -7320,15 +7320,28 @@ async function createRegisteredSession(
 			// A slash can also belong to a raw model id. The scalar persisted by the
 			// resolver disambiguates aliases and routes whose prefix isn't a provider.
 			// A materialization receipt supersedes the old scalar with the settings chain.
-			const savedProvider =
+			const headProvider =
 				knownProvider(head?.provider) ??
 				(interruptedMaterialization ? undefined : knownProvider(concrete?.provider));
-			if (!savedProvider) {
-				unrelatedFallbackEvidenceMissing = !head || head.provider.toLowerCase() === "pi";
-			} else if (model.provider.toLowerCase() !== savedProvider.toLowerCase()) {
-				unrelatedFallbackEvidenceMissing =
-					!(await modelRegistry.hasCurrentProviderListingEvidence(savedProvider, credentialSessionId)) ||
-					!(await modelRegistry.hasCurrentModelListingEvidence(model, credentialSessionId));
+			unrelatedFallbackEvidenceMissing = !headProvider && (!head || head.provider.toLowerCase() === "pi");
+			// A missing listing is not evidence that a later chain entry was withdrawn.
+			// The destination's model listing also proves its own provider listing.
+			const skippedProviders = new Set<string>();
+			for (const [index, selector] of defaultModelEntries.entries()) {
+				const provider = index === 0 ? headProvider : knownProvider(parseModelString(selector)?.provider);
+				if (provider && provider.toLowerCase() !== model.provider.toLowerCase()) skippedProviders.add(provider);
+			}
+			for (const provider of skippedProviders) {
+				if (!(await modelRegistry.hasCurrentProviderListingEvidence(provider, credentialSessionId))) {
+					unrelatedFallbackEvidenceMissing = true;
+					break;
+				}
+			}
+			if (!unrelatedFallbackEvidenceMissing && skippedProviders.size > 0) {
+				unrelatedFallbackEvidenceMissing = !(await modelRegistry.hasCurrentModelListingEvidence(
+					model,
+					credentialSessionId,
+				));
 			}
 		}
 		const deferredUnrelatedFallback =
