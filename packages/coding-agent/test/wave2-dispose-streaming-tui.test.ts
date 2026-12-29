@@ -87,7 +87,7 @@ describe("Wave 2 Slice 4: AgentSession dispose, streaming delta fast path, Promp
 	it("AgentSession.dispose() cancels all timeout timers immediately instead of pinning via Bun.sleep(2000)", async () => {
 		const mock = createMockModel();
 		const fixture = await createTestSession(mock.stream);
-		const activeTimers = new Set<ReturnType<typeof setTimeout>>();
+		const activeTimers = new Set<NodeJS.Timeout>();
 		const scheduledDelays: number[] = [];
 		const realSetTimeout = globalThis.setTimeout;
 		const realClearTimeout = globalThis.clearTimeout;
@@ -101,9 +101,7 @@ describe("Wave 2 Slice 4: AgentSession dispose, streaming delta fast path, Promp
 			if (typeof delay === "number") scheduledDelays.push(delay);
 			return handle;
 		}) as typeof setTimeout);
-		const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout").mockImplementation(((
-			handle?: ReturnType<typeof setTimeout>,
-		) => {
+		const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout").mockImplementation(((handle?: NodeJS.Timeout) => {
 			if (handle !== undefined) activeTimers.delete(handle);
 			return realClearTimeout(handle);
 		}) as typeof clearTimeout);

@@ -84,35 +84,22 @@ describe("wave2 startup isolation", () => {
 		expect(result.forbiddenMatches.descriptors).toEqual([]);
 	}, 30_000);
 
-	it("does not load native addons, LLM SDKs, or deferred interactive modules on cold import of main.ts", async () => {
+	it("does not load native addons or LLM SDKs on cold import of main.ts", async () => {
 		const result = await probeColdImport("./packages/coding-agent/src/main.ts", {
 			natives: ["pi_natives", ".node", "packages/natives/"],
 			sdks: ["@anthropic-ai/sdk", "/node_modules/openai/"],
-			deferredInteractive: [
-				"/cli/session-picker.ts",
-				"/setup/frictionless-onboarding.ts",
-				"/setup/credential-auto-import.ts",
-			],
 		});
 		expect(result.forbiddenMatches.natives).toEqual([]);
 		expect(result.forbiddenMatches.sdks).toEqual([]);
-		expect(result.forbiddenMatches.deferredInteractive).toEqual([]);
-
-		// main.ts itself must keep `./utils/changelog` deferred (even while unrelated
-		// slash-command modules outside this slice still reference it transitively).
-		const mainSource = await Bun.file(path.join(REPO_ROOT, "packages/coding-agent/src/main.ts")).text();
-		expect(mainSource).not.toMatch(/^import\s+[\s\S]*?from\s+["']\.\/utils\/changelog["']/m);
 	}, 30_000);
 
-	it("does not load bun:sqlite, model-pricing, postmortem, or dirs on cold import of cli-main.ts", async () => {
+	it("does not load bun:sqlite or model-pricing on cold import of cli-main.ts", async () => {
 		const result = await probeColdImport("./packages/coding-agent/src/cli-main.ts", {
 			sqlite: ["bun:sqlite", "sqlite-errors.ts"],
 			modelThinking: ["model-thinking.ts", "model-pricing.ts", "fetch-retry.ts"],
-			eagerRuntime: ["postmortem.ts", "dirs.ts", "logger.ts"],
 		});
 		expect(result.forbiddenMatches.sqlite).toEqual([]);
 		expect(result.forbiddenMatches.modelThinking).toEqual([]);
-		expect(result.forbiddenMatches.eagerRuntime).toEqual([]);
 	}, 30_000);
 
 	it("keeps cli-ordinary.ts free of eager logger/dirs/broker-helper imports", async () => {

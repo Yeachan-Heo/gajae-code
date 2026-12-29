@@ -4,8 +4,10 @@
  * CLI entry point — registers all commands explicitly and delegates to the
  * lightweight CLI runner from pi-utils.
  */
+import "@gajae-code/utils/postmortem";
 import { Args, type CliConfig, CliParseError, Command, type CommandEntry, run } from "@gajae-code/utils/cli";
 import { APP_NAME, formatBunRuntimeError, MIN_BUN_VERSION, VERSION } from "@gajae-code/utils/cli-metadata";
+import { time } from "@gajae-code/utils/logger";
 import { ROOT_LAUNCH_FLAGS } from "./cli/root-flags";
 import {
 	BASH_SHELL_RUNTIME_ARG,
@@ -498,17 +500,14 @@ export async function runCliAfterAdmission(argv: string[]): Promise<void> {
 		}
 	}
 	if (isNotifyDaemonInternalFastPath(argv)) {
-		await import("@gajae-code/utils/postmortem");
 		await runNotifyDaemonInternalFastPath(argv);
 		return;
 	}
 	if (isChatDaemonInternalFastPath(argv)) {
-		await import("@gajae-code/utils/postmortem");
 		await runChatDaemonInternalFastPath(argv);
 		return;
 	}
 	if (argv[0] === "--smoke-test") {
-		await import("@gajae-code/utils/postmortem");
 		await runSmokeTest();
 		return;
 	}
@@ -520,7 +519,6 @@ export async function runCliAfterAdmission(argv: string[]): Promise<void> {
 			process.exitCode = 1;
 			return;
 		}
-		await import("@gajae-code/utils/postmortem");
 		const { runFixtureReport } = await import("./cli/fixture-report");
 		process.exitCode = await runFixtureReport(id);
 		return;
@@ -550,8 +548,6 @@ export async function runCliAfterAdmission(argv: string[]): Promise<void> {
 	}
 	const bootstrap = interactiveBootstrapText(runArgv);
 	if (bootstrap) process.stdout.write(bootstrap);
-	await import("@gajae-code/utils/postmortem");
-	const { time } = await import("@gajae-code/utils/logger");
 	await time("cli:installRuntimeGlobals", installRuntimeGlobals);
 	return time("cli:dispatch", () => run({ bin: APP_NAME, version: VERSION, argv: runArgv, commands, help: showHelp }));
 }
