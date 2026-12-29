@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { createHash } from "node:crypto";
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AssistantMessage } from "@gajae-code/ai";
@@ -26,8 +26,8 @@ const originalAgentDirOverride = process.env.GJC_CODING_AGENT_DIR;
 const temporaryDirectories: string[] = [];
 const openedInstanceDirs: string[] = [];
 
-function makeTempDir(prefix = "gjc-g002-hotpath-"): string {
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+async function makeTempDir(prefix = "gjc-g002-hotpath-"): Promise<string> {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
 	temporaryDirectories.push(dir);
 	return dir;
 }
@@ -65,23 +65,32 @@ function evictEphemeralBufferCache(store: EphemeralBlobStore): void {
 	}
 }
 
-async function waitForCondition(predicate: () => boolean, timeoutMs = 2_000): Promise<boolean> {
+async function waitForCondition(predicate: () => boolean | Promise<boolean>, timeoutMs = 2_000): Promise<boolean> {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
-		if (predicate()) return true;
+		if (await predicate()) return true;
 		await Bun.sleep(10);
 	}
 	return predicate();
 }
 
-function plantStaleInstanceDir(cacheRoot: string, nonce: string): string {
-	fs.mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
-	fs.chmodSync(cacheRoot, 0o700);
+async function pathExists(target: string): Promise<boolean> {
+	try {
+		await fs.access(target);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function plantStaleInstanceDir(cacheRoot: string, nonce: string): Promise<string> {
+	await fs.mkdir(cacheRoot, { recursive: true, mode: 0o700 });
+	await fs.chmod(cacheRoot, 0o700);
 	const staleDir = path.join(cacheRoot, `i-${nonce}`);
-	fs.mkdirSync(staleDir, { mode: 0o700 });
-	fs.chmodSync(staleDir, 0o700);
+	await fs.mkdir(staleDir, { mode: 0o700 });
+	await fs.chmod(staleDir, 0o700);
 	const ownerPath = path.join(staleDir, "owner.json");
-	fs.writeFileSync(
+	await Bun.write(
 		ownerPath,
 		JSON.stringify({
 			pid: 999_999_999,
@@ -89,9 +98,8 @@ function plantStaleInstanceDir(cacheRoot: string, nonce: string): string {
 			nonce,
 			createdAt: Date.now() - 60_000,
 		}),
-		{ mode: 0o600 },
 	);
-	fs.chmodSync(ownerPath, 0o600);
+	await fs.chmod(ownerPath, 0o600);
 	return staleDir;
 }
 
@@ -99,8 +107,8 @@ function pad4(value: number): string {
 	return String(value).padStart(4, "0");
 }
 
-beforeEach(() => {
-	setAgentDir(path.join(makeTempDir("gjc-g002-agent-"), "agent"));
+beforeEach(async () => {
+	setAgentDir(path.join(await makeTempDir("gjc-g002-agent-"), "agent"));
 	resetResidentCacheRootSweepCooldownForTests();
 });
 
@@ -117,7 +125,7 @@ afterEach(async () => {
 	setAgentDir(originalAgentDir);
 	if (originalAgentDirOverride === undefined) delete process.env.GJC_CODING_AGENT_DIR;
 	else process.env.GJC_CODING_AGENT_DIR = originalAgentDirOverride;
-	await Promise.all(temporaryDirectories.splice(0).map(dir => fs.promises.rm(dir, { recursive: true, force: true })));
+	await Promise.all(temporaryDirectories.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
 });
 
 describe.skipIf(process.platform === "win32")("EphemeralBlobStore repeat-put trust & durability", () => {
@@ -130,24 +138,24 @@ describe.skipIf(process.platform === "win32")("EphemeralBlobStore repeat-put tru
 
 	for (const [sizeLabel, byteLength] of payloadSizes) {
 		for (const method of putMethods) {
-			it(`recreates externally unlinked ${sizeLabel} blob on repeat ${method} and survives LRU eviction`, () => {
-				const root = makeTempDir();
+			it(`recreates externally unlinked ${sizeLabel} blob on repeat ${method} and survives LRU eviction`, async () => {
+				const root = await makeTempDir();
 				const instanceDir = openVerifiedResidentCacheInstanceDir(path.join(root, "resident-cache"));
 				const store = EphemeralBlobStore.adoptVerifiedDir(instanceDir);
 				try {
 					const payload = Buffer.alloc(byteLength, 0x41);
 					payload.write(`unlink-${method}-${byteLength}`, 0, "utf8");
 					const first = store[method](payload);
-					expect(fs.existsSync(first.path)).toBe(true);
+					expect(await Bun.file(first.path).exists()).toBe(true);
 
 					// Externally unlink the blob on disk.
-					fs.unlinkSync(first.path);
-					expect(fs.existsSync(first.path)).toBe(false);
+					await fs.unlink(first.path);
+					expect(await Bun.file(first.path).exists()).toBe(false);
 
 					// Repeat put MUST NOT skip disk write via stale hash memoization.
 					const second = store[method](payload);
 					expect(second.hash).toBe(first.hash);
-					expect(fs.existsSync(second.path)).toBe(true);
+					expect(await Bun.file(second.path).exists()).toBe(true);
 
 					// Evict the 8 MiB in-memory LRU buffer cache; disk read must still succeed.
 					evictEphemeralBufferCache(store);
@@ -160,8 +168,8 @@ describe.skipIf(process.platform === "win32")("EphemeralBlobStore repeat-put tru
 				}
 			});
 
-			it(`fails closed with ResidentCacheTrustError on repeat ${method} after symlink replacement (${sizeLabel})`, () => {
-				const root = makeTempDir();
+			it(`fails closed with ResidentCacheTrustError on repeat ${method} after symlink replacement (${sizeLabel})`, async () => {
+				const root = await makeTempDir();
 				const instanceDir = openVerifiedResidentCacheInstanceDir(path.join(root, "resident-cache"));
 				const store = EphemeralBlobStore.adoptVerifiedDir(instanceDir);
 				try {
@@ -170,20 +178,20 @@ describe.skipIf(process.platform === "win32")("EphemeralBlobStore repeat-put tru
 					const first = store[method](payload);
 
 					const attackerFile = path.join(root, "attacker-target.bin");
-					fs.writeFileSync(attackerFile, "attacker-original-bytes");
-					fs.unlinkSync(first.path);
-					fs.symlinkSync(attackerFile, first.path);
+					await Bun.write(attackerFile, "attacker-original-bytes");
+					await fs.unlink(first.path);
+					await fs.symlink(attackerFile, first.path);
 
 					expect(() => store[method](payload)).toThrow(ResidentCacheTrustError);
-					expect(fs.lstatSync(first.path).isSymbolicLink()).toBe(true);
-					expect(fs.readFileSync(attackerFile, "utf8")).toBe("attacker-original-bytes");
+					expect((await fs.lstat(first.path)).isSymbolicLink()).toBe(true);
+					expect(await Bun.file(attackerFile).text()).toBe("attacker-original-bytes");
 				} finally {
 					store.dispose();
 				}
 			});
 
-			it(`fails closed with ResidentCacheTrustError on repeat ${method} after same-size or different-size corruption (${sizeLabel})`, () => {
-				const root = makeTempDir();
+			it(`fails closed with ResidentCacheTrustError on repeat ${method} after same-size or different-size corruption (${sizeLabel})`, async () => {
+				const root = await makeTempDir();
 				const instanceDir = openVerifiedResidentCacheInstanceDir(path.join(root, "resident-cache"));
 				const store = EphemeralBlobStore.adoptVerifiedDir(instanceDir);
 				try {
@@ -194,13 +202,13 @@ describe.skipIf(process.platform === "win32")("EphemeralBlobStore repeat-put tru
 					// Same-size corruption (1-bit flip).
 					const sameSizeCorrupt = Buffer.from(payload);
 					sameSizeCorrupt[0] ^= 0xff;
-					fs.writeFileSync(first.path, sameSizeCorrupt, { mode: 0o600 });
-					fs.chmodSync(first.path, 0o600);
+					await Bun.write(first.path, sameSizeCorrupt);
+					await fs.chmod(first.path, 0o600);
 					expect(() => store[method](payload)).toThrow(ResidentCacheTrustError);
 
 					// Different-size corruption.
-					fs.writeFileSync(first.path, Buffer.from("truncated"), { mode: 0o600 });
-					fs.chmodSync(first.path, 0o600);
+					await Bun.write(first.path, Buffer.from("truncated"));
+					await fs.chmod(first.path, 0o600);
 					expect(() => store[method](payload)).toThrow(ResidentCacheTrustError);
 				} finally {
 					store.dispose();
@@ -209,22 +217,23 @@ describe.skipIf(process.platform === "win32")("EphemeralBlobStore repeat-put tru
 		}
 	}
 
-	it("preserves non-adopted EphemeralBlobStore unlink recreation and putImmutableSync corruption detection", () => {
-		const root = makeTempDir();
+	it("preserves non-adopted EphemeralBlobStore unlink recreation and putImmutableSync corruption detection", async () => {
+		const root = await makeTempDir();
 		const store = new EphemeralBlobStore(path.join(root, "ephemeral"));
 		try {
 			const payload = Buffer.alloc(32 * 1024, 0x55);
 			const first = store.putSync(payload);
-			fs.unlinkSync(first.path);
-			expect(fs.existsSync(first.path)).toBe(false);
+			await fs.unlink(first.path);
+			expect(await Bun.file(first.path).exists()).toBe(false);
 
 			store.putSync(payload);
-			expect(fs.existsSync(first.path)).toBe(true);
+			expect(await Bun.file(first.path).exists()).toBe(true);
 			evictEphemeralBufferCache(store);
 			expect(store.getSync(first.hash)?.equals(payload)).toBe(true);
 
 			// Corrupt the file on disk; putImmutableSync must throw BlobCorruptError rather than trusting it.
-			fs.writeFileSync(first.path, Buffer.alloc(payload.byteLength, 0x99), { mode: 0o600 });
+			await Bun.write(first.path, Buffer.alloc(payload.byteLength, 0x99));
+			await fs.chmod(first.path, 0o600);
 			expect(() => store.putImmutableSync(payload)).toThrow(BlobCorruptError);
 		} finally {
 			store.dispose();
@@ -235,7 +244,7 @@ describe.skipIf(process.platform === "win32")("EphemeralBlobStore repeat-put tru
 		"symlink",
 		"corrupt",
 	] as const)("demotes SessionManager resident store on repeat identical large text after %s tampering", async mode => {
-		const root = makeTempDir();
+		const root = await makeTempDir();
 		const sm = SessionManager.create(root, path.join(root, "sessions"));
 		try {
 			const largeText = `repeat-demotion-${mode}-${"x".repeat(16_384)}`;
@@ -244,18 +253,18 @@ describe.skipIf(process.platform === "win32")("EphemeralBlobStore repeat-put tru
 			expect(cacheDir).toBeDefined();
 			const hash = sha256(Buffer.from(largeText, "utf8"));
 			const blobPath = path.join(cacheDir!, hash);
-			expect(fs.existsSync(blobPath)).toBe(true);
+			expect(await Bun.file(blobPath).exists()).toBe(true);
 
 			if (mode === "symlink") {
 				const decoy = path.join(root, "decoy.txt");
-				fs.writeFileSync(decoy, "decoy-bytes");
-				fs.unlinkSync(blobPath);
-				fs.symlinkSync(decoy, blobPath);
+				await Bun.write(decoy, "decoy-bytes");
+				await fs.unlink(blobPath);
+				await fs.symlink(decoy, blobPath);
 			} else {
 				const tampered = Buffer.from(largeText, "utf8");
 				tampered[0] ^= 0xff;
-				fs.writeFileSync(blobPath, tampered, { mode: 0o600 });
-				fs.chmodSync(blobPath, 0o600);
+				await Bun.write(blobPath, tampered);
+				await fs.chmod(blobPath, 0o600);
 			}
 
 			// Appending the exact same text must re-verify disk, hit ResidentCacheTrustError,
@@ -272,37 +281,37 @@ describe.skipIf(process.platform === "win32")("EphemeralBlobStore repeat-put tru
 
 	it("throttles scheduled root sweeps with cooldown and honors resetResidentCacheRootSweepCooldownForTests", async () => {
 		const cacheRoot = getResidentCacheRootDir(getAgentDir());
-		const stale1 = plantStaleInstanceDir(cacheRoot, "stale-one");
+		const stale1 = await plantStaleInstanceDir(cacheRoot, "stale-one");
 
 		// First open schedules a sweep immediately and reaps stale-one.
 		const inst1 = openVerifiedResidentCacheInstanceDir(cacheRoot);
 		openedInstanceDirs.push(inst1);
-		expect(await waitForCondition(() => !fs.existsSync(stale1))).toBe(true);
+		expect(await waitForCondition(async () => !(await pathExists(stale1)))).toBe(true);
 
 		// Second open within the cooldown window must NOT reap a newly planted stale directory.
-		const stale2 = plantStaleInstanceDir(cacheRoot, "stale-two");
+		const stale2 = await plantStaleInstanceDir(cacheRoot, "stale-two");
 		const inst2 = openVerifiedResidentCacheInstanceDir(cacheRoot);
 		openedInstanceDirs.push(inst2);
 		await Bun.sleep(75);
-		expect(fs.existsSync(stale2)).toBe(true);
+		expect(await pathExists(stale2)).toBe(true);
 
 		// Per-root reset lifts the cooldown for this root.
 		resetResidentCacheRootSweepCooldownForTests(cacheRoot);
 		const inst3 = openVerifiedResidentCacheInstanceDir(cacheRoot);
 		openedInstanceDirs.push(inst3);
-		expect(await waitForCondition(() => !fs.existsSync(stale2))).toBe(true);
+		expect(await waitForCondition(async () => !(await pathExists(stale2)))).toBe(true);
 
 		// Global reset (no argument) also lifts cooldown.
-		const stale3 = plantStaleInstanceDir(cacheRoot, "stale-three");
+		const stale3 = await plantStaleInstanceDir(cacheRoot, "stale-three");
 		const inst4 = openVerifiedResidentCacheInstanceDir(cacheRoot);
 		openedInstanceDirs.push(inst4);
 		await Bun.sleep(75);
-		expect(fs.existsSync(stale3)).toBe(true);
+		expect(await pathExists(stale3)).toBe(true);
 
 		resetResidentCacheRootSweepCooldownForTests();
 		const inst5 = openVerifiedResidentCacheInstanceDir(cacheRoot);
 		openedInstanceDirs.push(inst5);
-		expect(await waitForCondition(() => !fs.existsSync(stale3))).toBe(true);
+		expect(await waitForCondition(async () => !(await pathExists(stale3)))).toBe(true);
 	});
 });
 
@@ -354,7 +363,7 @@ describe("SessionManager fast branch queries and disposable sidecar cleanup", ()
 	});
 
 	it("terminates cleanly on cyclic parentId graphs in getLatestBranchEntryByType, hasBranchEntryId, and getBranchTail", async () => {
-		const root = makeTempDir();
+		const root = await makeTempDir();
 		const sessionFile = path.join(root, "cyclic-session.jsonl");
 		const header = {
 			type: "session",
@@ -384,7 +393,7 @@ describe("SessionManager fast branch queries and disposable sidecar cleanup", ()
 			timestamp: new Date().toISOString(),
 			message: { role: "user", content: "tail-3", timestamp: Date.now() },
 		};
-		fs.writeFileSync(sessionFile, `${[header, e1, e2, e3].map(entry => JSON.stringify(entry)).join("\n")}\n`, "utf8");
+		await Bun.write(sessionFile, `${[header, e1, e2, e3].map(entry => JSON.stringify(entry)).join("\n")}\n`);
 
 		const sm = await SessionManager.open(sessionFile);
 		try {
@@ -403,7 +412,7 @@ describe("SessionManager fast branch queries and disposable sidecar cleanup", ()
 	});
 
 	it("removes only valid disposable sidecar files and preserves non-sidecar or out-of-range siblings on legacy open", async () => {
-		const root = makeTempDir();
+		const root = await makeTempDir();
 		const sessionsDir = path.join(root, "sessions");
 		const created = SessionManager.create(root, sessionsDir);
 		created.appendMessage({ role: "user", content: "hello sidecars", timestamp: Date.now() });
@@ -444,20 +453,22 @@ describe("SessionManager fast branch queries and disposable sidecar cleanup", ()
 		];
 
 		for (const name of [...disposableNames, ...preservedNames]) {
-			fs.writeFileSync(path.join(legacyDir, name), "fixture", "utf8");
+			await Bun.write(path.join(legacyDir, name), "fixture");
 		}
 
 		const reopened = await SessionManager.open(sessionFile!);
 		try {
 			for (const name of disposableNames) {
-				expect(fs.existsSync(path.join(legacyDir, name)), `expected disposable sidecar ${name} to be removed`).toBe(
-					false,
-				);
+				expect(
+					await Bun.file(path.join(legacyDir, name)).exists(),
+					`expected disposable sidecar ${name} to be removed`,
+				).toBe(false);
 			}
 			for (const name of preservedNames) {
-				expect(fs.existsSync(path.join(legacyDir, name)), `expected non-sidecar ${name} to be preserved`).toBe(
-					true,
-				);
+				expect(
+					await Bun.file(path.join(legacyDir, name)).exists(),
+					`expected non-sidecar ${name} to be preserved`,
+				).toBe(true);
 			}
 		} finally {
 			await reopened.close();

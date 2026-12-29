@@ -16,6 +16,7 @@ import {
 	isHelperArgv,
 } from "./exec/bash-shell-worker-protocol";
 import { requireDaemonInternalOwnerId } from "./sdk/bus/daemon-internal-cli-args";
+import { runBashPreflightBatch } from "./tools/bash-preflight";
 import { CONFINE_WALK_WORKER_ARG } from "./tools/confine-walk-protocol";
 
 if (Bun.semver.order(Bun.version, MIN_BUN_VERSION) < 0) {
@@ -362,7 +363,7 @@ async function runSmokeTest(): Promise<void> {
 		import("./cli/native-smoke").then(({ runNativeSmokeTest }) => runNativeSmokeTest()),
 		import("./tools/browser/tab-worker-smoke").then(({ smokeTestTabWorker }) => smokeTestTabWorker()),
 		import("./exec/isolated-shell").then(({ smokeTestIsolatedShell }) => smokeTestIsolatedShell()),
-		import("./tools/bash-preflight").then(async ({ runBashPreflightBatch }) => {
+		(async () => {
 			// Exercises the worker protocol only; neither command is executed.
 			const preflightOptions = { cwd: process.cwd(), env: {}, brushBash: true };
 			const [blockedPreflight, allowedPreflight] = await runBashPreflightBatch([
@@ -375,7 +376,7 @@ async function runSmokeTest(): Promise<void> {
 			if (allowedPreflight?.block !== false || allowedPreflight.requiresFreshShell !== false) {
 				throw new Error("smoke-test: bash preflight rejected a safe command");
 			}
-		}),
+		})(),
 		import("./sdk/broker/publication-liveness-watchdog-smoke").then(({ smokeTestPublicationLivenessWatchdog }) =>
 			smokeTestPublicationLivenessWatchdog(),
 		),
