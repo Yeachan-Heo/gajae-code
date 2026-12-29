@@ -108,7 +108,7 @@ async function fileDoesNotContainBlobRef(filePath: string): Promise<void> {
 
 describe("resident text cache missing-blob and reference hygiene", () => {
 	it("uses a public-safe placeholder from read/context APIs when a resident text blob is missing", async () => {
-		const sentinel = `missing resident text ${"x".repeat(2048)}`;
+		const sentinel = `missing resident text ${"x".repeat(16_384)}`;
 		const { sm, sessionFile, cacheDir, entryId } = await createPersistedLargeTextSession(sentinel);
 		await sm.close();
 		expect(fs.existsSync(cacheDir)).toBe(false);
@@ -133,7 +133,7 @@ describe("resident text cache missing-blob and reference hygiene", () => {
 	});
 
 	it("does not leak resident blob refs through healthy public reads, exports, or rewritten JSONL", async () => {
-		const sentinel = `healthy resident text ${"y".repeat(2048)}`;
+		const sentinel = `healthy resident text ${"y".repeat(16_384)}`;
 		const { sm, sessionFile } = await createPersistedLargeTextSession(sentinel);
 		expect(JSON.stringify(sm.buildSessionContext().messages)).not.toContain("blob:sha256:");
 		expect(JSON.stringify(sm.getEntries())).not.toContain("blob:sha256:");
@@ -156,7 +156,7 @@ describe("resident text cache missing-blob and reference hygiene", () => {
 	});
 
 	it("exports and rewrites a public-safe placeholder after disk cache deletion", async () => {
-		const sentinel = `corrupt resident text ${"z".repeat(2048)}`;
+		const sentinel = `corrupt resident text ${"z".repeat(16_384)}`;
 		const { sm, sessionFile } = await createPersistedLargeTextSession(sentinel);
 		const liveCacheDir = residentTextCacheDir(sm);
 		await fs.promises.rm(liveCacheDir, { recursive: true, force: true });
@@ -207,7 +207,7 @@ describe("resident text cache missing-blob and reference hygiene", () => {
 		// Data that predates corruption remains readable from the warm in-memory view,
 		// equivalent to a caller-held array. The next rematerialization degrades to a
 		// public-safe placeholder instead of throwing an unhandled rejection.
-		const sentinel = `warm sabotage resident text ${"w".repeat(2048)}`;
+		const sentinel = `warm sabotage resident text ${"w".repeat(16_384)}`;
 		const { sm } = await createPersistedLargeTextSession(sentinel);
 		const warmEntries = sm.getEntries();
 		expect(JSON.stringify(warmEntries)).toContain(sentinel);
@@ -224,7 +224,7 @@ describe("resident text cache missing-blob and reference hygiene", () => {
 		for (const replayKey of ["encrypted_content", "reasoning_encrypted_content"] as const) {
 			const root = makeTempDir();
 			const sm = SessionManager.create(root, path.join(root, "sessions"));
-			const encryptedContent = `enc_${replayKey}_${"r".repeat(2048)}`;
+			const encryptedContent = `enc_${replayKey}_${"r".repeat(16_384)}`;
 			sm.appendMessage({
 				...assistantMessage(`codex reasoning replay ${replayKey}`),
 				providerPayload: {

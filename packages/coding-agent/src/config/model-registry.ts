@@ -3186,6 +3186,7 @@ export class ModelRegistry {
 					...this.#modelPresetRegistryDependencies,
 					agentDir: this.#modelPresetRegistryAgentDir,
 					knownManifestSha256: this.#loadedModelPresetRegistryManifestSha256,
+					initialAcceptedRegistry: this.#acceptedPresets,
 				},
 				() =>
 					this.#afterSavedModelRestores(() => {

@@ -71,7 +71,9 @@ function isUnmockedNativeFn(fn: unknown): boolean {
 	return typeof fn === "function" && !("mock" in fn) && Function.prototype.toString.call(fn).includes("[native code]");
 }
 
-function applyIncludesVerifyOnPosix(native: NativeManagedSessionStorage): boolean {
+export function applyIncludesVerifyOnPosix(
+	native: Pick<NativeManagedSessionStorage, "applyOwnerOnlyPathSecurity" | "verifyOwnerOnlyPathSecurity">,
+): boolean {
 	if (process.platform !== "darwin" && process.platform !== "linux") return false;
 	const applyFn = native.applyOwnerOnlyPathSecurity;
 	const verifyFn = native.verifyOwnerOnlyPathSecurity;
@@ -4391,7 +4393,7 @@ function secureFileDescriptor(
 	operation: "apply" | "verify",
 	allowLinuxIdentityFallback = false,
 ): void {
-	if (process.platform !== "linux") {
+	if (process.platform !== "linux" && process.platform !== "darwin") {
 		if (operation === "apply") secure(pathname, "file");
 		else {
 			const verified = validateNativeSecurityResult(
@@ -4410,7 +4412,13 @@ function secureFileDescriptor(
 		operation,
 		"file",
 	);
-	if (result.ok || operation !== "verify" || !allowLinuxIdentityFallback || result.code !== "identity_mismatch") {
+	if (
+		result.ok ||
+		operation !== "verify" ||
+		!allowLinuxIdentityFallback ||
+		process.platform !== "linux" ||
+		result.code !== "identity_mismatch"
+	) {
 		if (!result.ok) throw securityError(pathname, result);
 		return;
 	}
