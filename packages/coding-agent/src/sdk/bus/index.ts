@@ -78,7 +78,7 @@ import type { ClientBridge } from "../../session/client-bridge";
 import { attestHostAskAnswerSource } from "../../session/internal/ask-source-attestation";
 import { isQueuedSubmissionUncertainError } from "../../session/internal/prompt-ingress-refusal";
 import {
-	hostStorageIdentityForSessionManager,
+	establishHostStorageIdentityForSessionManager,
 	hostStorageModuleForSessionManager,
 } from "../../session/session-manager";
 import {
@@ -10407,6 +10407,8 @@ export function createNotificationsExtension(
 					const endpointMtimeMs = Number(endpointIdentity.mtimeNs) / 1_000_000;
 					const endpointFileId = `${endpointIdentity.dev}:${endpointIdentity.ino}`;
 					const hostProcessIncarnation = processIncarnation(process.pid);
+					const hostStorageModule = hostStorageModuleForSessionManager(ctx.sessionManager);
+					const hostStorageIdentity = establishHostStorageIdentityForSessionManager(ctx.sessionManager);
 					const direct = await reattestMasterSessionIdentity({
 						index,
 						locator,
@@ -10417,8 +10419,8 @@ export function createNotificationsExtension(
 						sessionId: id,
 						pid: process.pid,
 						processIncarnation: hostProcessIncarnation,
-						hostStorageModule: hostStorageModuleForSessionManager(ctx.sessionManager),
-						hostStorageIdentity: hostStorageIdentityForSessionManager(ctx.sessionManager),
+						hostStorageModule,
+						hostStorageIdentity,
 					});
 					throwIfLifecycleStopped();
 					await host.registerWithBroker({
@@ -10446,12 +10448,8 @@ export function createNotificationsExtension(
 								...(hostProcessIncarnation ? { processIncarnation: hostProcessIncarnation } : {}),
 								endpointMtimeMs,
 								endpointFileId,
-								...(hostStorageModuleForSessionManager(ctx.sessionManager) === undefined
-									? {}
-									: { hostStorageModule: hostStorageModuleForSessionManager(ctx.sessionManager) }),
-								...(hostStorageIdentityForSessionManager(ctx.sessionManager) === undefined
-									? {}
-									: { hostStorageIdentity: hostStorageIdentityForSessionManager(ctx.sessionManager) }),
+								...(hostStorageModule === undefined ? {} : { hostStorageModule }),
+								...(hostStorageIdentity === undefined ? {} : { hostStorageIdentity }),
 								...(masterRole ? { masterRole } : {}),
 								...(options.ephemeral ? { ephemeral: true } : {}),
 								...(lifecycleRequestId ? { lifecycleRequestId } : {}),
