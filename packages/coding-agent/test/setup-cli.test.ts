@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { YAML } from "bun";
 import { parseSetupArgs, printSetupHelp, runSetupCommand } from "../src/cli/setup-cli";
 import Setup from "../src/commands/setup";
+import { prepareProviderReloadRecovery, providerReloadPending } from "../src/config/internal/provider-commit";
 import { buildHermesSetupSpec, runHermesSetup } from "../src/setup/hermes-setup";
 import { addApiCompatibleProvider, PROVIDER_PRESETS } from "../src/setup/provider-onboarding";
 
@@ -165,6 +166,47 @@ describe("setup CLI parsing", () => {
 		expect(parsed.providers["custom-minimax"]?.models.map(model => model.id)).toEqual(["custom-model"]);
 	});
 
+	it("persists the restart marker for CLI provider setup, --force replacement, and validation failures", async () => {
+		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-setup-cli-"));
+		const modelsPath = path.join(tempRoot, "models.yml");
+		vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+		vi.spyOn(process, "exit").mockImplementation((() => {
+			throw new Error("exit");
+		}) as never);
+		const setup = (model: string, force = false) =>
+			runSetupCommand({
+				component: "provider",
+				flags: {
+					json: true,
+					force,
+					compat: "openai",
+					provider: "marked-provider",
+					baseUrl: "https://example.invalid/v1",
+					apiKeyEnv: "MARKED_PROVIDER_KEY",
+					model: [model],
+					modelsPath,
+				},
+			});
+
+		await setup("first-model");
+		expect(providerReloadPending(modelsPath)).toBe(true);
+		const recover = await prepareProviderReloadRecovery(modelsPath);
+		if (!recover) throw new Error("expected pending provider reload recovery");
+		const current = recover(true);
+		expect(current?.()).toBe(true);
+		expect(providerReloadPending(modelsPath)).toBe(false);
+
+		await expect(setup("duplicate-model")).rejects.toThrow("exit");
+		expect(providerReloadPending(modelsPath)).toBe(false);
+
+		await setup("replacement-model", true);
+		expect(providerReloadPending(modelsPath)).toBe(true);
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers: Record<string, { models: Array<{ id: string }> }>;
+		};
+		expect(parsed.providers["marked-provider"]?.models.map(model => model.id)).toEqual(["replacement-model"]);
+	});
+
 	it("reports failure instead of JSON success when the merged models config cannot load", async () => {
 		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-setup-cli-"));
 		const modelsPath = path.join(tempRoot, "models.yml");
@@ -206,6 +248,7 @@ describe("setup CLI parsing", () => {
 		expect(output).not.toContain('"providerId"');
 		// The atomic rename never ran, so the pre-existing broken file is untouched.
 		expect(await Bun.file(modelsPath).text()).toBe(broken);
+		expect(providerReloadPending(modelsPath)).toBe(false);
 	});
 
 	describe("Hermes setup", () => {

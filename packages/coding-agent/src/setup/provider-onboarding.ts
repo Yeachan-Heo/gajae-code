@@ -1726,6 +1726,25 @@ export interface DiscoveryCatalogRefresher {
 export type CommitReload = { hold(stagedFile: string): void; release(): void; reload(): Promise<void> };
 
 /**
+ * Commit a standalone provider setup rename with the durable restart marker. There is no
+ * catalog queue in this process to publish the new file, so a successful rename leaves the
+ * marker for a restarted reader's matching catalog publication to retire. A rename that
+ * throws wrote no new generation, so its marker is removed instead. The returned callback
+ * settles the process-local writer guard after setup finishes without retiring the marker.
+ */
+export function commitProviderSetupRename(rename: () => void, stagedFile: string): () => void {
+	const marker = markProviderReloadPending(stagedFile);
+	try {
+		rename();
+	} catch (error) {
+		marker.publish();
+		marker.settled();
+		throw error;
+	}
+	return () => marker.settled();
+}
+
+/**
  * Take the catalog queue slot synchronously before rename, closing dispatch admission.
  * The registry waits for earlier leases and for release after credential publication or
  * rollback. Observe failures even when a failed write skips the caller's reload().
