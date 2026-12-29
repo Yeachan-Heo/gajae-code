@@ -178,20 +178,41 @@ describe.skipIf(process.platform !== "linux")("legacy artifact writer fence", ()
 	});
 
 	for (const mode of ["path", "store"] as const) {
-		it(`refuses attempt commit and discard after namespace issuance at the attempt dir by ${mode}`, async () => {
+		it(`does not let ordinary ${mode} names create issuance markers`, async () => {
 			const root = tempRoot();
 			const parent = new ArtifactManager(mode === "store" ? openStore(root) : root);
-			const staging = await parent.createAttemptStaging("attempt");
-			expect(await staging.save("staged", "bash")).toBe("0");
-			const binding = await createArtifactNamespace(openStore(staging.dir));
-			expect(await Bun.file(path.join(staging.dir, "artifact-generation")).text()).toBe(binding.generation);
 			const before = await snapshot(root);
-			await expect(parent.commitAttemptStaging(staging, "attempt")).rejects.toThrow(refusal);
+			await expect(parent.replaceNamed("artifact-generation", "marker")).rejects.toThrow(refusal);
+			await expect(parent.createAttemptStaging("artifact-generation")).rejects.toThrow(refusal);
 			expect(await snapshot(root)).toBe(before);
-			await expect(staging.discardAttemptStaging()).rejects.toThrow(refusal);
-			expect(await snapshot(root)).toBe(before);
-			expect(await Bun.file(path.join(staging.dir, "0.bash.log")).text()).toBe("staged");
+			const child = await parent.createAttemptStaging("ordinary");
+			try {
+				await child.discardAttemptStaging();
+			} catch (error) {
+				// POSIX can retain the exact detached directory for separate cleanup.
+				if (!(error instanceof Error && error.message === "cleanup_pending")) throw error;
+			}
+			expect(fs.existsSync(child.dir)).toBe(false);
 		});
+
+		for (const location of ["attempt", "staging parent", "manager root"]) {
+			it(`refuses commit and discard after issuance at the ${location} by ${mode}`, async () => {
+				const root = tempRoot();
+				const parent = new ArtifactManager(mode === "store" ? openStore(root) : root);
+				const staging = await parent.createAttemptStaging("attempt");
+				expect(await staging.save("staged", "bash")).toBe("0");
+				const owner =
+					location === "attempt" ? staging.dir : location === "manager root" ? root : path.dirname(staging.dir);
+				const binding = await createArtifactNamespace(openStore(owner));
+				expect(await Bun.file(path.join(owner, "artifact-generation")).text()).toBe(binding.generation);
+				const before = await snapshot(root);
+				await expect(parent.commitAttemptStaging(staging, "attempt")).rejects.toThrow(refusal);
+				expect(await snapshot(root)).toBe(before);
+				await expect(staging.discardAttemptStaging()).rejects.toThrow(refusal);
+				expect(await snapshot(root)).toBe(before);
+				expect(await Bun.file(path.join(staging.dir, "0.bash.log")).text()).toBe("staged");
+			});
+		}
 	}
 
 	it("keeps a nested issued tree when discarding an ordinary attempt", async () => {

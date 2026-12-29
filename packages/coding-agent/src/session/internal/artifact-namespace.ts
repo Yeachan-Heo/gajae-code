@@ -26,9 +26,15 @@ export function assertNoArtifactIssuance(relativePath: string): void {
 /** Denial evidence only. Never infer a lease or a generation from these names. */
 function* legacyWriterFences(directory: string): Generator<string> {
 	yield path.join(directory, ISSUANCE);
-	if (!directory.includes(DIRECTORY) && !directory.includes(ISSUING)) return;
+	if (!directory.includes(DIRECTORY) && !directory.includes(ISSUING) && !directory.includes("/.staging/")) return;
 	for (let current = directory; current !== path.dirname(current); current = path.dirname(current)) {
 		const name = path.basename(current);
+		// Retirement mutates the attempt's parent, which may have become an
+		// independent owner since the attempt was created.
+		if (name === ".staging" && current !== directory) {
+			yield path.join(current, ISSUANCE);
+			yield path.join(path.dirname(current), ISSUANCE);
+		}
 		if (name !== DIRECTORY && !name.startsWith(ISSUING)) continue;
 		yield path.join(path.dirname(current), ISSUANCE);
 		yield path.join(current, "generation");

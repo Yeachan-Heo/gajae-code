@@ -365,6 +365,11 @@ export class ArtifactManager {
 		if (this.#stagingParent) this.#stagingParent.#assertNamespace();
 	}
 
+	#assertWriteName(filename: string): void {
+		if (this.#stagingParent) assertAttemptFilename(filename);
+		if (!this.#isNamespaceScoped()) assertNoArtifactIssuance(path.join(this.#dir, filename));
+	}
+
 	#publicationBytes(bytes: Uint8Array): Uint8Array {
 		if (!this.#isNamespaceScoped()) return bytes;
 		if (!(bytes instanceof Uint8Array)) throw new Error("invalid_artifact_bytes");
@@ -514,7 +519,7 @@ export class ArtifactManager {
 
 	async replaceNamed(filename: string, content: string): Promise<void> {
 		if (typeof content !== "string" || !isSafeFilename(filename)) throw new Error("Unsafe named artifact");
-		if (this.#stagingParent) assertAttemptFilename(filename);
+		this.#assertWriteName(filename);
 		if (this.#isNamespaceScoped()) {
 			this.#assertNamespace();
 			assertNamespaceNamedArtifactAllowed(filename);
@@ -534,7 +539,7 @@ export class ArtifactManager {
 	async replaceNamedBytes(filename: string, input: Uint8Array): Promise<void> {
 		const bytes = this.#publicationBytes(input);
 		if (!isSafeFilename(filename)) throw new Error("Unsafe named artifact");
-		if (this.#stagingParent) assertAttemptFilename(filename);
+		this.#assertWriteName(filename);
 		if (this.#isNamespaceScoped()) {
 			this.#assertNamespace();
 			assertNamespaceNamedArtifactAllowed(filename);
@@ -577,7 +582,7 @@ export class ArtifactManager {
 		if (!isSafeFilename(selectorFilename) || !isSafeFilename(outputFilenamePrefix)) {
 			throw new Error("Unsafe managed output generation");
 		}
-		if (this.#stagingParent) assertAttemptFilename(selectorFilename);
+		this.#assertWriteName(selectorFilename);
 		if (this.#isNamespaceScoped()) {
 			this.#assertNamespace();
 			assertNamespaceNamedArtifactAllowed(selectorFilename);
@@ -657,7 +662,7 @@ export class ArtifactManager {
 	async publishNamedNoReplace(filename: string, input: Uint8Array): Promise<void> {
 		const bytes = this.#publicationBytes(input);
 		if (!isSafeFilename(filename)) throw new Error("Unsafe named artifact");
-		if (this.#stagingParent) assertAttemptFilename(filename);
+		this.#assertWriteName(filename);
 		if (this.#isNamespaceScoped()) {
 			this.#assertNamespace();
 			assertNamespaceNamedArtifactAllowed(filename);
@@ -957,6 +962,7 @@ export class ArtifactManager {
 		const stagingRelativePath = path.posix.join(".staging", attemptId);
 		const attemptDir = path.join(this.#dir, stagingRelativePath);
 		if (!this.#isNamespaceScoped()) {
+			assertNoArtifactIssuance(attemptId);
 			await checkLegacyArtifactWriter(this.#dir, !!this.#store);
 			await checkLegacyArtifactWriter(path.dirname(attemptDir), !!this.#store);
 		}
