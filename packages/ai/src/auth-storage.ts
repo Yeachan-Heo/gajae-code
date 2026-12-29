@@ -6550,8 +6550,7 @@ export class AuthStorage {
 			} catch (error) {
 				if (!(error instanceof UsageAccessDeniedError)) throw error;
 				// A refusal of a token that a login or a peer has since replaced says nothing about the current one.
-				if (!this.#isStoredUsageCredential(params.provider, credential)) return { report: null, credential };
-				this.#recordUsageRefusal(request, credentialId);
+				if (!this.#recordUsageRefusal(request, credentialId)) return { report: null, credential };
 				throw error;
 			}
 		};
@@ -6815,19 +6814,38 @@ export class AuthStorage {
 	 * so remember it past the probe cool-down. Later 429s and timeouts do not end
 	 * it; only a successful report or a new token does.
 	 */
-	#recordUsageRefusal(request: UsageRequestDescriptor, credentialId?: number): void {
+	#recordUsageRefusal(request: UsageRequestDescriptor, credentialId?: number): boolean {
 		const refusal = { deniedAt: Date.now(), token: usageRefusalToken(request.credential.accessToken) };
-		this.#writeUsageRefusal(request, refusal);
+		let current = true;
+		this.#updateUsageRefusal(request, known => {
+			current = this.#isStoredUsageCredential(request.provider, request.credential);
+			return current && !(known && known.deniedAt >= refusal.deniedAt) ? refusal : undefined;
+		});
 		const id = credentialId ?? this.#findStoredCredentialIdForUsageCredential(request.provider, request.credential);
-		if (id !== undefined)
+		if (current && id !== undefined)
 			this.#store.recordCredentialUsageRefusal?.(resolveOAuthStorageProvider(request.provider), id, refusal);
+		return current;
 	}
 
-	#writeUsageRefusal(request: UsageRequestDescriptor, refusal: UsageRefusal): void {
-		this.#usageCache.set(this.#buildUsageDenialCacheKey(request), {
-			value: refusal,
-			expiresAt: refusal.deniedAt + USAGE_REFUSAL_RETENTION_MS,
-		});
+	/** Compare and write as one step, so processes sharing the store cannot replace a later refusal. */
+	#updateUsageRefusal(
+		request: UsageRequestDescriptor,
+		update: (known: UsageRefusal | undefined) => UsageRefusal | undefined,
+	): void {
+		const apply = () => {
+			const next = update(this.#readUsageRefusal(request));
+			if (next)
+				this.#usageCache.set(this.#buildUsageDenialCacheKey(request), {
+					value: next,
+					expiresAt: next.deniedAt + USAGE_REFUSAL_RETENTION_MS,
+				});
+		};
+		try {
+			this.underCredentialWriteLock(apply);
+		} catch (error) {
+			logger.debug("AuthStorage usage refusal updated without the store lock", { error: String(error) });
+			apply();
+		}
 	}
 
 	/** Reads the store, not memory, so a login in another process counts too. */
@@ -6845,7 +6863,10 @@ export class AuthStorage {
 	#acceptUsageReport(request: UsageRequestDescriptor, report: UsageReport, credentialId?: number): boolean {
 		if (!this.#withoutRefusedReport(request, report, credentialId)) return false;
 		const refusal = this.#readUsageRefusal(request);
-		if (refusal && !refusal.ended) this.#writeUsageRefusal(request, { ...refusal, ended: true });
+		if (refusal && !refusal.ended)
+			this.#updateUsageRefusal(request, known =>
+				known && report.fetchedAt > known.deniedAt ? { ...known, ended: true } : undefined,
+			);
 		return true;
 	}
 
@@ -6890,8 +6911,11 @@ export class AuthStorage {
 				const claimedOrganizationIds = new Set(
 					credentials.flatMap(({ credential }) => credential.organizationId?.trim().toLowerCase() || []),
 				);
+				const email = this.#getUsageReportMetadataValue(report, "email")?.toLowerCase();
 				const owners = credentials.filter(
 					({ credential }) =>
+						// Members of one organization share its id, and Claude may report that id as the account's.
+						(!email || !credential.email || credential.email.trim().toLowerCase() === email) &&
 						this.#usageReportOrganizationMatchesStoredCredential(report, credential, claimedOrganizationIds) &&
 						this.#usageReportMatchesStoredCredentialIdentity(report, credential),
 				);

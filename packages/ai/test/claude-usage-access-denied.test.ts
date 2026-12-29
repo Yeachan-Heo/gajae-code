@@ -438,7 +438,12 @@ describe("Claude usage access denial", () => {
 		expect(denial("lapsed")).toEqual({ deniedAt });
 	});
 
-	it("leaves a refused account out of a poll shared from before the refusal", async () => {
+	it.each([
+		"org-healthy",
+		"org-lapsed",
+	])("leaves a refused account out of a shared older poll (peer in %s)", async org => {
+		const member = { ...credential("healthy"), organizationId: org, email: "peer@example.test" };
+		await storage.set("anthropic", [credential("lapsed"), member]);
 		const collecting = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		respond.lapsed = () => usage(7);
@@ -459,10 +464,29 @@ describe("Claude usage access denial", () => {
 		while (!denial("lapsed")) await Bun.sleep(1);
 		release.resolve();
 		await checked;
-		const organizations = (reports: Awaited<typeof owner>) => reports?.map(report => report.metadata?.orgId);
-		expect(organizations(await owner)).toEqual(["org-healthy"]);
-		expect(organizations(await waiting)).toEqual(["org-healthy"]);
+		const emails = (reports: Awaited<typeof owner>) => reports?.map(report => report.metadata?.email);
+		expect(emails(await owner)).toEqual(["peer@example.test"]);
+		expect(emails(await waiting)).toEqual(["peer@example.test"]);
 		expect(requests.filter(name => name === "healthy")).toHaveLength(2);
+	});
+
+	it("keeps refusals in memory while the file is unusable and returns to it afterwards", async () => {
+		const file = path.join(root, "refusals.db");
+		await fs.mkdir(file);
+		const refusals = new UsageRefusalStore(file, "broker");
+		try {
+			refusals.record("first", { deniedAt: now, token: "a" });
+			expect(refusals.get("first")).toMatchObject({ deniedAt: now, ended: false });
+			await fs.rmdir(file);
+			refusals.record("second", { deniedAt: now, token: "b" });
+			refusals.end("first", now);
+			expect(refusals.get("first")).toMatchObject({ ended: true });
+			const other = new UsageRefusalStore(file, "broker");
+			expect(other.get("second")).toMatchObject({ deniedAt: now, token: "b" });
+			other.close();
+		} finally {
+			refusals.close();
+		}
 	});
 
 	it("remembers a broker's refusal for as long as an older local report can be shown", async () => {

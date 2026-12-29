@@ -25,6 +25,8 @@ export class UsageRefusalStore {
 	readonly #file: string;
 	readonly #authority: string;
 	#db?: Database;
+	#unsaved?: Database;
+	#failed = false;
 	#closed = false;
 
 	constructor(file: string, authority: string) {
@@ -34,23 +36,25 @@ export class UsageRefusalStore {
 
 	/** The last refusal for `key`, including one that has ended. */
 	get(key: string): StoredUsageRefusal | undefined {
-		if (this.#closed || (!this.#db && !fs.existsSync(this.#file))) return undefined;
-		const row = this.#run(db =>
+		if (this.#closed) return undefined;
+		const read = (db: Database) =>
 			db
 				.query<RefusalRow, [string, string, number]>(
 					"SELECT denied_at, token, direct, ended FROM usage_refusals WHERE authority = ? AND key = ? AND denied_at > ?",
 				)
-				.get(this.#authority, key, Date.now() - USAGE_REFUSAL_RETENTION_MS),
-		);
+				.get(this.#authority, key, Date.now() - USAGE_REFUSAL_RETENTION_MS);
+		const saved = this.#db || fs.existsSync(this.#file) ? this.#onDisk(read) : undefined;
+		const unsaved = this.#unsaved && read(this.#unsaved);
+		const row = saved && unsaved ? (unsaved.denied_at > saved.denied_at ? unsaved : saved) : (saved ?? unsaved);
 		return row
 			? { deniedAt: row.denied_at, token: row.token, direct: row.direct === 1, ended: row.ended === 1 }
 			: undefined;
 	}
 
-	/** Save a refusal unless a later one is known. Committed to disk on return. */
+	/** Save a refusal unless a later one is known. Committed to disk on return when the file is usable. */
 	record(key: string, refusal: StoredUsageRefusal): void {
 		if (this.#closed) return;
-		this.#run(db => {
+		this.#write(db => {
 			db.run("DELETE FROM usage_refusals WHERE denied_at <= ?", [Date.now() - USAGE_REFUSAL_RETENTION_MS]);
 			db.run(
 				`INSERT INTO usage_refusals (authority, key, denied_at, token, direct, ended) VALUES (?, ?, ?, ?, ?, 0)
@@ -65,31 +69,45 @@ export class UsageRefusalStore {
 	/** Mark the refusal from `deniedAt` as ended; a later one stays active. */
 	end(key: string, deniedAt: number): void {
 		if (this.#closed) return;
-		this.#run(db =>
+		const mark = (db: Database) => {
 			db.run("UPDATE usage_refusals SET ended = 1 WHERE authority = ? AND key = ? AND denied_at = ?", [
 				this.#authority,
 				key,
 				deniedAt,
-			]),
-		);
+			]);
+		};
+		this.#write(mark);
+		if (this.#unsaved) mark(this.#unsaved);
 	}
 
 	close(): void {
 		this.#closed = true;
 		this.#db?.close();
 		this.#db = undefined;
+		this.#unsaved?.close();
+		this.#unsaved = undefined;
 	}
 
-	/** Without a usable file, such as in a read-only directory, refusals last for this process only. */
-	#run<T>(operation: (db: Database) => T): T {
+	/**
+	 * Write to the file, or to memory when the file is busy or cannot be written. Each call tries the file
+	 * again, so a passing failure neither hides saved refusals nor keeps later ones off the disk.
+	 */
+	#write(operation: (db: Database) => void): void {
+		if (this.#onDisk(db => (operation(db), true))) return;
+		this.#unsaved ??= initialize(new Database(":memory:"));
+		operation(this.#unsaved);
+	}
+
+	#onDisk<T>(operation: (db: Database) => T): T | undefined {
 		try {
 			this.#db ??= this.#open();
 			return operation(this.#db);
 		} catch (error) {
-			logger.warn("auth-broker usage refusals are not saved to disk", { error: String(error) });
+			if (!this.#failed) logger.warn("auth-broker usage refusal file unavailable", { error: String(error) });
+			this.#failed = true;
 			this.#db?.close();
-			this.#db = initialize(new Database(":memory:"));
-			return operation(this.#db);
+			this.#db = undefined;
+			return undefined;
 		}
 	}
 
@@ -109,7 +127,7 @@ export class UsageRefusalStore {
 }
 
 function initialize(db: Database): Database {
-	db.run("PRAGMA busy_timeout = 5000");
+	db.run("PRAGMA busy_timeout = 1000");
 	db.run(`CREATE TABLE IF NOT EXISTS usage_refusals (
 		authority TEXT NOT NULL,
 		key TEXT NOT NULL,
