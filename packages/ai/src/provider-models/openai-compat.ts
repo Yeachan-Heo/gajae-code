@@ -1844,7 +1844,7 @@ function veniceThinking(spec: unknown): ThinkingConfig | undefined {
 		levels,
 		defaultLevel: levels.find(level => level === defaultReasoningEffort),
 		supportsOff,
-		...(defaultReasoningEffort === "none" ? { defaultOff: true } : {}),
+		...(defaultReasoningEffort === "none" && supportsOff ? { defaultOff: true } : {}),
 	};
 }
 

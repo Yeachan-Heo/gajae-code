@@ -462,6 +462,96 @@ describe("ModelRegistry", () => {
 		await registry.dispose();
 	});
 
+	test("preserves same-context base-version Venice cache as stale fallback when the upgrade refresh fails", async () => {
+		const modelId = "venice-dynamic-only";
+		const endpoint = "https://api.venice.ai/api/v1";
+		const apiKey = "venice-stale-fallback-key";
+		authStorage.setRuntimeApiKey("venice", apiKey);
+		const authEvidence = authStorage.getProviderEvidenceGeneration("venice", apiKey);
+		const baseProvenance = descriptorDiscoveryProvenance(authEvidence, endpoint);
+		const cachedModel: Model<"openai-completions"> = {
+			id: modelId,
+			name: modelId,
+			api: "openai-completions",
+			provider: "venice",
+			baseUrl: endpoint,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 8192,
+			compat: { supportsUsageInStreaming: false },
+		};
+		writeModelCache("venice", Date.now(), [cachedModel], true, "", cacheDbPath, [modelId], baseProvenance);
+		let fetches = 0;
+		using _hook = hookFetch(input => {
+			const url = String(input);
+			if (url !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${url}`);
+			fetches++;
+			throw new Error("venice unavailable");
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+			automaticRefresh: false,
+		});
+		expect(registry.find("venice", modelId)).toBeUndefined();
+
+		await registry.refreshProvider("venice", "online-if-uncached");
+
+		expect(fetches).toBe(1);
+		expect(registry.find("venice", modelId)).toMatchObject({
+			provider: "venice",
+			id: modelId,
+			reasoning: false,
+			maxTokens: 8192,
+			contextWindow: 128000,
+		});
+		expect(registry.getDescriptorDiscoveryResult("venice")).toEqual({ fetched: false, modelCount: 0 });
+		const cache = readModelCache<Api>("venice", 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+		expect(cache?.dynamicModelProvenance).toBe(baseProvenance);
+		expect(cache?.dynamicModelIds).toEqual([modelId]);
+		await registry.dispose();
+	});
+
+	test("does not serve base-version Venice cache from a different auth context when the upgrade refresh fails", async () => {
+		const modelId = "venice-other-context-model";
+		const endpoint = "https://api.venice.ai/api/v1";
+		const baseApiKey = "venice-old-context-key";
+		authStorage.setRuntimeApiKey("venice", baseApiKey);
+		const baseAuthEvidence = authStorage.getProviderEvidenceGeneration("venice", baseApiKey);
+		const baseProvenance = descriptorDiscoveryProvenance(baseAuthEvidence, endpoint);
+		const cachedModel: Model<"openai-completions"> = {
+			id: modelId,
+			name: modelId,
+			api: "openai-completions",
+			provider: "venice",
+			baseUrl: endpoint,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 8192,
+			compat: { supportsUsageInStreaming: false },
+		};
+		writeModelCache("venice", Date.now(), [cachedModel], true, "", cacheDbPath, [modelId], baseProvenance);
+		authStorage.setRuntimeApiKey("venice", "venice-new-context-key");
+		let fetches = 0;
+		using _hook = hookFetch(input => {
+			const url = String(input);
+			if (url !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${url}`);
+			fetches++;
+			throw new Error("venice unavailable");
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+			automaticRefresh: false,
+		});
+
+		await registry.refreshProvider("venice", "online-if-uncached");
+
+		expect(fetches).toBe(1);
+		expect(registry.find("venice", modelId)).toBeUndefined();
+		await registry.dispose();
+	});
+
 	function mockOllamaDiscovery(modelNames: string[]) {
 		return hookFetch(input => {
 			const url = String(input);

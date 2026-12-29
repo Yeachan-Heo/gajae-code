@@ -62,6 +62,17 @@ it("does not invent off or an unsupported default on mandatory reasoning models"
 	expect(model.thinking?.defaultLevel).toBeUndefined();
 });
 
+it("does not apply an advertised none default when none is not an allowed option", async () => {
+	const model = await discover({
+		...reasoning,
+		reasoningEffortOptions: ["low", "high", "max"],
+		defaultReasoningEffort: "none",
+	});
+	expect(model.thinking).toMatchObject({ supportsOff: false });
+	expect(model.thinking?.defaultOff).toBeUndefined();
+	expect(model.thinking?.defaultLevel).toBeUndefined();
+});
+
 it("retains generic fallbacks for invalid limits and missing or unsupported effort metadata", async () => {
 	for (const [caps, limit] of [
 		[undefined, -1],

@@ -63,6 +63,27 @@ describe("Q10 model projection", () => {
 		expect(rows[1]?.thinking.validLevels).toEqual([ThinkingLevel.Off, Effort.Low, Effort.Medium, Effort.High]);
 	});
 
+	it("projects an advertised default-Off state without inventing an effort defaultLevel", () => {
+		const defaultOff = model({
+			thinking: {
+				mode: "effort",
+				minLevel: Effort.Low,
+				maxLevel: Effort.High,
+				levels: [Effort.Low, Effort.Medium, Effort.High],
+				supportsOff: true,
+				defaultOff: true,
+			},
+		});
+
+		const row = projectQ10Models({ models: [defaultOff] })[0];
+		expect(row?.thinking).toMatchObject({ defaultOff: true });
+		expect(row?.thinking.defaultLevel).toBeUndefined();
+		const withOffOnly = projectQ10Models({
+			models: [model({ thinking: { ...thinking, supportsOff: true } })],
+		})[0];
+		expect(withOffOnly?.thinking.defaultOff).toBeUndefined();
+	});
+
 	it("accepts an opt-in persistent level outside the standard depth bounds", () => {
 		const persistentModel = model({
 			id: "gpt-6.3-astra",
@@ -179,6 +200,8 @@ describe("Q10 model projection", () => {
 		["upper_bound_mismatch", { ...thinking, levels: [Effort.Low, Effort.Medium] }],
 		["unknown_default_level", { ...thinking, defaultLevel: "invalid" }],
 		["default_not_supported", { ...thinking, defaultLevel: Effort.Minimal }],
+		["unknown_default_off", { ...thinking, defaultOff: "true" }],
+		["default_off_not_supported", { ...thinking, supportsOff: false, defaultOff: true }],
 	] as const)("returns a safe internal error for %s", (reason, descriptor) => {
 		expect(() => projectQ10Models({ models: [invalid(reason, descriptor)] })).toThrow(
 			`Invalid thinking metadata for test/reasoning: ${reason}`,

@@ -93,6 +93,18 @@ describe("Off on always-on models", () => {
 				thinking: { ...model.thinking, defaultOff: undefined, defaultLevel: Effort.High },
 			}),
 		).toBe(Effort.High);
+		expect(
+			getModelDefaultThinkingLevel({
+				...model,
+				thinking: { ...model.thinking, supportsOff: false, defaultOff: true },
+			}),
+		).toBeUndefined();
+		expect(
+			getModelDefaultThinkingLevel({
+				...model,
+				thinking: { ...model.thinking, supportsOff: false, defaultOff: true, defaultLevel: Effort.High },
+			}),
+		).toBe(Effort.High);
 	});
 
 	it("still preserves an explicit Off where the model can disable thinking", () => {
