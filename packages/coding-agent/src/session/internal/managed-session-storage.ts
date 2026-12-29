@@ -3146,9 +3146,30 @@ export class ManagedSessionDescendantStore {
 		relativePath: string,
 		bytes: Uint8Array,
 		expected: ManagedFileSnapshot,
-		control?: "artifact-id-control",
+		control?: "artifact-id-control" | "witnessed-reservation",
 	): void {
-		if (
+		if (control === "witnessed-reservation") {
+			// The caller has verified the issued pair or active host. Dedicated Linux
+			// owners stage exchanges in native recovery, never via path-based receipts.
+			this.assertArtifactNamespaceOwner();
+			const prior = expected.bytes;
+			const role = prior.toString("latin1", 0, 4);
+			const next = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+			if (
+				prior.length !== 44 ||
+				expected.identity.size !== 44 ||
+				next.length !== 44 ||
+				!(
+					(relativePath === "artifact-checkpoint" && role === "AHC1") ||
+					(relativePath === "next-id" && (role === "AID3" || role === "AIW3"))
+				) ||
+				next.toString("latin1", 0, 4) !== role ||
+				next.readBigUInt64BE(4) <= prior.readBigUInt64BE(4) ||
+				next.readBigUInt64BE(4) > BigInt(Number.MAX_SAFE_INTEGER) + 1n ||
+				createHash("sha256").update(prior).digest("hex") !== expected.identity.sha256
+			)
+				throw new Error("invalid_artifact_reservation_exchange");
+		} else if (
 			this.#namespaceCounter &&
 			this.#authority &&
 			control === "artifact-id-control" &&
@@ -3164,6 +3185,7 @@ export class ManagedSessionDescendantStore {
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority) {
+			if (control === "witnessed-reservation") throw new Error("artifact_namespace_requires_retained_owner");
 			const current = control
 				? captureManagedFileNoFollowBounded(resolved, expected.identity.size)
 				: captureManagedFileNoFollow(resolved);

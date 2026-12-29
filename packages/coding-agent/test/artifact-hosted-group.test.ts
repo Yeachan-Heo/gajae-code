@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -94,6 +95,20 @@ async function hostDigest(fixture: Fixture): Promise<string> {
 		if (stat.isFile()) hash.update(await Bun.file(file).bytes());
 	}
 	return hash.digest("hex");
+}
+
+async function plantCleanupEvidence(directory: string) {
+	const cleanup = path.join(directory, ".gjc-replace-cleanup-unrelated");
+	const remnant = path.join(directory, ".gjc-exact-unlink-placeholder-1-1");
+	await Bun.write(cleanup, "peer", { mode: 0o600 });
+	await Bun.write(remnant, "", { mode: 0o600 });
+	const old = new Date(Date.now() - 60 * 60 * 1000);
+	fs.utimesSync(remnant, old, old);
+	return [cleanup, remnant].map(file => ({
+		file,
+		bytes: fs.readFileSync(file),
+		ino: fs.statSync(file, { bigint: true }).ino,
+	}));
 }
 
 afterEach(() => {
@@ -253,4 +268,67 @@ describe.skipIf(process.platform !== "linux")("hosted artifact attempts", () => 
 			);
 		});
 	}
+
+	it.serial("skips JS cleanup scans for hosted reservation exchanges after issuance", async () => {
+		const fixture = await issuedFixture();
+		const roots = [fixture.dirs.host, fixture.dirs.witness, path.dirname(fixture.local)];
+		for (const key of ["host", "parent", "witness", "transcripts"] as const) fixture.target[key].close();
+		const evidence = (await Promise.all(roots.map(plantCleanupEvidence))).flat();
+		const open = vi.spyOn(fs, "opendirSync");
+		const list = vi.spyOn(fs, "readdirSync");
+		const reap = vi.spyOn(fsp, "readdir");
+		const scans = () =>
+			[...open.mock.calls, ...list.mock.calls, ...reap.mock.calls]
+				.map(([target]) => path.resolve(String(target)))
+				.filter(target => roots.some(root => target === root || target.startsWith(`${root}${path.sep}`)));
+
+		const reopened: Fixture = {
+			...fixture,
+			target: {
+				host: openStore(fixture.dirs.host),
+				parent: openStore(fixture.dirs.parent),
+				witness: openStore(fixture.dirs.witness),
+				transcripts: openStore(fixture.dirs.transcripts),
+				sessionId: fixture.target.sessionId,
+				name: fixture.target.name,
+			},
+		};
+		const target = attemptTarget(reopened);
+		const transaction = publishHostedArtifactAttempt(target, slots);
+		expect(transaction.generation).toBe(fixture.generation);
+		expect(transaction.start).toBe(0);
+		expect(transaction.count).toBe(2);
+		expect(hostCount(reopened)).toBe(2);
+		expect(counters(reopened)).toEqual([2, 2]);
+		expect(await inspectHostedArtifactSession(reopened.target)).toBe("verified");
+		const committed = inspectHostedArtifactAttempt(target);
+		expect(committed.status).toBe("committed");
+		if (committed.status !== "committed") throw new Error("expected_commit");
+		expect(committed.transaction).toEqual(transaction);
+		expect(await reserveHostedArtifactIds(reopened.target, 2)).toBe(2);
+		expect(hostCount(reopened)).toBe(4);
+		expect(counters(reopened)).toEqual([4, 4]);
+		expect(await inspectHostedArtifactSession(reopened.target)).toBe("verified");
+		expect(inspectHostedArtifactAttempt(target)).toEqual(committed);
+		expect(scans()).toEqual([]);
+		for (const item of evidence) {
+			expect(fs.readFileSync(item.file)).toEqual(item.bytes);
+			expect(fs.statSync(item.file, { bigint: true }).ino).toBe(item.ino);
+		}
+
+		const checkpoint = reopened.target.host.readExpectedBounded("artifact-checkpoint", 128);
+		if (!checkpoint) throw new Error("Missing host checkpoint");
+		expect(() =>
+			reopened.target.host.replaceExpected(
+				"artifact-checkpoint",
+				checkpoint.bytes,
+				checkpoint,
+				"artifact-id-control",
+			),
+		).toThrow("managed_replace_cleanup_receipt_invalid");
+		expect(hostCount(reopened)).toBe(4);
+		expect(counters(reopened)).toEqual([4, 4]);
+		expect(open).toHaveBeenCalledWith(fixture.dirs.host);
+		expect(reap).toHaveBeenCalledWith(fixture.dirs.host);
+	});
 });

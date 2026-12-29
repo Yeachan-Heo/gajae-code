@@ -160,6 +160,54 @@ afterEach(() => {
 });
 
 describe.skipIf(process.platform !== "linux")("hosted artifact checkpoint", () => {
+	it("rejects reservation exchanges outside the active record, role and direct owner", async () => {
+		const fixture = await issuedFixture();
+		const { host, parent } = fixture.target;
+		const leaf = "artifact-checkpoint";
+		const prior = host.readExpected(leaf)!;
+		const next = Buffer.from(prior.bytes);
+		next.writeBigUInt64BE(1n, 4);
+		const wrongRole = Buffer.from(next);
+		wrongRole.write("AIW3");
+		const beyond = Buffer.from(next);
+		beyond.writeBigUInt64BE(BigInt(Number.MAX_SAFE_INTEGER) + 2n, 4);
+		const root = host.subtreeRootAuthority;
+		const reader = new ManagedSessionDescendantStore(
+			root,
+			host.dir,
+			undefined,
+			undefined,
+			undefined,
+			root,
+			"read-only",
+		);
+		const binding = readArtifactSessionReceipt(parent, fixture.target.witness, fixture.sessionId);
+		const derived = parent.retainExistingSubtree("artifacts-v2/control", binding.control);
+		stores.push(reader, derived);
+		const before = await fixtureDigest(fixture);
+		const mode = "witnessed-reservation";
+		const invalid = "invalid_artifact_reservation_exchange";
+		for (const bytes of [
+			next.subarray(0, 43),
+			Buffer.concat([next, Buffer.alloc(1)]),
+			wrongRole,
+			prior.bytes,
+			beyond,
+		])
+			expect(() => host.replaceExpected(leaf, bytes, prior, mode)).toThrow(invalid);
+		expect(() => host.replaceExpected("next-id", next, prior, mode)).toThrow(invalid);
+		const altered = Buffer.from(prior.bytes);
+		altered[43] ^= 1;
+		expect(() => host.replaceExpected(leaf, next, { ...prior, bytes: altered }, mode)).toThrow(invalid);
+		expect(() => reader.replaceExpected(leaf, next, prior, mode)).toThrow("managed_store_read_only");
+		expect(() => derived.replaceExpected(leaf, next, prior, mode)).toThrow(
+			"artifact_namespace_requires_retained_owner",
+		);
+		host.close();
+		expect(() => host.replaceExpected(leaf, next, prior, mode)).toThrow("Managed descendant root binding changed");
+		expect(await fixtureDigest(fixture)).toBe(before);
+	});
+
 	it("issues a v7 transcript and verifies after reopening", async () => {
 		const fixture = await issuedFixture();
 		expect(await inspectHostedArtifactSession(fixture.target)).toBe("verified");

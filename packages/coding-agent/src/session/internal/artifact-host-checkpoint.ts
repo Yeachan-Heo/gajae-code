@@ -233,7 +233,7 @@ export function prepareHostedArtifactRange(input: HostedArtifactTarget, count: n
 			try {
 				const end = nextId + BigInt(count);
 				check();
-				host.replaceExpected(CHECKPOINT, activeRecord(binding, end), current, "artifact-id-control");
+				host.replaceExpected(CHECKPOINT, activeRecord(binding, end), current, "witnessed-reservation");
 				const start = namespace.reserve(count);
 				const after = verifyTarget(target);
 				if (
