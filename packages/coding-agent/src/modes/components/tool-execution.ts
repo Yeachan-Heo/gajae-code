@@ -61,9 +61,15 @@ import {
 	isSixelPassthroughEnabled,
 	sanitizeWithOptionalSixelPassthrough,
 } from "../../utils/sixel";
+import type { IrcObservationPresence } from "../irc-observation-presence";
 import { sanitizeStatusText } from "../shared";
 import type { InteractiveModeContext } from "../types";
 import { renderDiff } from "./diff";
+import {
+	type IrcToolCardPresentation,
+	ircSendAwaitsObservation,
+	resolveIrcToolCardPresentation,
+} from "./irc-send-card";
 
 const SGR_FINAL = 0x6d;
 
@@ -887,6 +893,10 @@ export interface ToolExecutionOptions {
 	editAllowFuzzy?: boolean;
 	/** Internal observer for visible asynchronous renderer mutations. */
 	onVisibleTranscriptMutation?: () => void;
+	/** Per-transcript IRC observation presence used to link send cards to blocks. */
+	ircObservationPresence?: IrcObservationPresence;
+	/** True for live-session sends whose relay observations may arrive after the tool result. */
+	ircSendLive?: boolean;
 }
 
 export function providerToolDisplayResult(acp: unknown, interrupted: boolean) {
@@ -940,6 +950,13 @@ export class ToolExecutionComponent extends Container {
 	#toolName: string;
 	#toolLabel: string;
 	#args: any;
+	#toolCallId?: string;
+	#ircObservationPresence?: IrcObservationPresence;
+	#ircObservationUnsubscribe?: () => void;
+	#ircCardMode: IrcToolCardPresentation["kind"] = "full";
+	#ircSendLive = false;
+	#ircObservationWaitReleased = false;
+	#ircAwaitsObservation = false;
 	#expanded = false;
 	#manuallyExpanded: boolean | undefined;
 	#showImages: boolean;
@@ -1016,10 +1033,11 @@ export class ToolExecutionComponent extends Container {
 		tool: AgentTool | undefined,
 		ui: ToolExecutionRenderHost,
 		cwd: string = getProjectDir(),
-		_toolCallId?: string,
+		toolCallId?: string,
 	) {
 		super();
 		this.#toolName = toolName;
+		this.#toolCallId = toolCallId;
 		this.#toolLabel = tool?.label ?? toolName;
 		this.#showImages = options.showImages ?? true;
 		this.#observerShortcut = options.observerShortcut;
@@ -1027,6 +1045,16 @@ export class ToolExecutionComponent extends Container {
 		this.#editFuzzyThreshold = options.editFuzzyThreshold;
 		this.#editAllowFuzzy = options.editAllowFuzzy;
 		this.#onVisibleTranscriptMutation = options.onVisibleTranscriptMutation;
+		this.#ircObservationPresence = options.ircObservationPresence;
+		this.#ircSendLive = options.ircSendLive ?? false;
+		if (toolName === "irc" && this.#ircObservationPresence) {
+			this.#ircObservationUnsubscribe = this.#ircObservationPresence.subscribe(() => {
+				if (this.#disposed) return;
+				this.#updateDisplay();
+				this.#markVisibleMutationIfChanged(true);
+				this.#ui.requestRender();
+			});
+		}
 
 		this.#tool = tool;
 		this.#intentArgVisibility = intentArgumentVisibilityForParameters(tool?.parameters);
@@ -1067,7 +1095,8 @@ export class ToolExecutionComponent extends Container {
 		void this.#runPreviewDiff();
 	}
 
-	updateArgs(args: any, _toolCallId?: string): void {
+	updateArgs(args: any, toolCallId?: string): void {
+		if (toolCallId !== undefined) this.#toolCallId = toolCallId;
 		const argsChanged = !Bun.deepEquals(this.#args, args);
 		if (!argsChanged && !this.#editMode) return;
 
@@ -1168,8 +1197,9 @@ export class ToolExecutionComponent extends Container {
 			isError?: boolean;
 		},
 		isPartial = false,
-		_toolCallId?: string,
+		toolCallId?: string,
 	): void {
+		if (toolCallId !== undefined) this.#toolCallId = toolCallId;
 		if (this.#isPartial === isPartial && Bun.deepEquals(this.#result, result)) return;
 		this.#textOutputCache = undefined;
 		this.#result = result;
@@ -1335,6 +1365,8 @@ export class ToolExecutionComponent extends Container {
 		hasher
 			.str(this.#toolName)
 			.str(this.#toolLabel)
+			.str(this.#ircCardMode)
+			.bool(this.#ircAwaitsObservation)
 			.bool(this.#isPartial)
 			.bool(this.#callOnly)
 			.bool(this.#expanded)
@@ -1488,6 +1520,8 @@ export class ToolExecutionComponent extends Container {
 	override dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
+		this.#ircObservationUnsubscribe?.();
+		this.#ircObservationUnsubscribe = undefined;
 		this.#completedRenderCache = undefined;
 		this.#imageConversionGenerations.clear();
 		this.#imageConversionsInFlight.clear();
@@ -1525,6 +1559,10 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	override render(width: number): string[] {
+		if (this.#ircCardMode === "hidden") return [];
+		if (this.#ircCardMode === "compact") {
+			return this.#usesContentBox ? this.#contentBox.render(width) : this.#contentText.render(width);
+		}
 		const graphicsFallbackActive = isTerminalGraphicsFallbackActive();
 		if (this.#displayBuiltWithGraphicsFallback !== graphicsFallbackActive) {
 			this.#updateDisplay();
@@ -1675,6 +1713,7 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	renderTranscriptStatus(width: number, rendered: readonly string[] = []): string[] {
+		if (this.#ircCardMode === "hidden") return [];
 		const lines = rendered.length > 0 ? [...rendered] : this.render(width);
 		if (this.#isCustomToolRenderer()) {
 			const firstNonEmpty = lines.find(line => Bun.stripANSI(line).trim().length > 0);
@@ -1710,12 +1749,31 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	isTranscriptSettled(): boolean {
+		if (this.#ircAwaitsObservation) return false;
 		// A background job's tool call has already returned, so its card keeps its
 		// transcript position even while progress updates keep it partial. Moving it
 		// below newer messages would hide that output behind the live tail.
 		const asyncState = (this.#result?.details as { async?: { state?: string } } | undefined)?.async?.state;
 		if (this.#isPartial && asyncState === "running") return true;
 		return !this.#isPartial && this.#result !== undefined;
+	}
+
+	/** Keep a live send card in place until late relay observations either arrive or are released. */
+	retainsTranscriptPosition(): boolean {
+		return this.#ircAwaitsObservation;
+	}
+
+	previewMayDisappear(): boolean {
+		if (this.#toolName !== "irc" || this.#ircCardMode === "hidden") return false;
+		const args = this.#args as Record<string, unknown> | undefined;
+		return args?.op === "send" && (this.#result === undefined || this.#isPartial || this.#ircAwaitsObservation);
+	}
+
+	settleIrcObservationWait(): void {
+		if (this.#disposed || !this.#ircAwaitsObservation) return;
+		this.#ircObservationWaitReleased = true;
+		this.#updateDisplay();
+		this.#markVisibleMutationIfChanged(true);
 	}
 
 	#hubHint(handle?: string): string {
@@ -1726,6 +1784,58 @@ export class ToolExecutionComponent extends Container {
 	#updateDisplay(): void {
 		this.#logicalRevision += 1;
 		this.#completedRenderCache = undefined;
+		if (this.#toolName === "irc") {
+			const presentation = resolveIrcToolCardPresentation({
+				toolCallId: this.#toolCallId,
+				args: this.#args,
+				result: this.#result,
+				isPartial: this.#isPartial,
+				presence: this.#ircObservationPresence,
+			});
+			this.#ircCardMode = presentation.kind;
+			this.#ircAwaitsObservation =
+				this.#ircSendLive &&
+				!this.#ircObservationWaitReleased &&
+				ircSendAwaitsObservation({
+					args: this.#args,
+					result: this.#result,
+					isPartial: this.#isPartial,
+					presence: this.#ircObservationPresence,
+				});
+			if (presentation.kind === "hidden") {
+				this.#contentBox.clear();
+				this.#contentText.setText("");
+				this.#contentText.setCustomBgFn(undefined);
+				this.#displayBuiltWithGraphicsFallback = isTerminalGraphicsFallbackActive();
+				return;
+			}
+			if (presentation.kind === "compact") {
+				const phaseLabel =
+					presentation.phase === "awaiting-reply"
+						? "awaiting reply"
+						: presentation.phase === "broadcasting"
+							? "broadcasting"
+							: "sending";
+				const line = renderStatusLine(
+					{ icon: "pending", title: `IRC → ${presentation.recipient}`, meta: [phaseLabel] },
+					theme,
+				);
+				const bg = (text: string) => theme.bg("toolPendingBg", text);
+				if (this.#usesContentBox) {
+					this.#contentBox.setBgFn(bg);
+					this.#contentBox.clear();
+					this.#contentBox.addChild(new Text(line, 0, 0));
+				} else {
+					this.#contentText.setCustomBgFn(bg);
+					this.#contentText.setText(line);
+				}
+				this.#displayBuiltWithGraphicsFallback = isTerminalGraphicsFallbackActive();
+				return;
+			}
+		} else {
+			this.#ircCardMode = "full";
+			this.#ircAwaitsObservation = false;
+		}
 		if (this.#toolName === "subsession" && this.#args?.action === "spawn") {
 			const details: unknown = this.#result?.details;
 			const receipt = recordValue(details);
