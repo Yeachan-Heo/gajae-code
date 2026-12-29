@@ -111,6 +111,28 @@ export class SelectList implements Component {
 		}
 	}
 
+	/** Move the selection by wheel rows without wrapping past the first or last enabled item. */
+	moveSelectionClamped(steps: number): void {
+		if (!Number.isFinite(steps)) return;
+		const count = Math.trunc(Math.abs(steps));
+		if (count === 0 || this.#filteredItems.length === 0) return;
+		if (this.#selectedIndex < 0) {
+			if (this.#firstEnabledIndex() < 0) this.#moveViewport((steps < 0 ? -1 : 1) * count, false);
+			return;
+		}
+		const direction: 1 | -1 = steps < 0 ? -1 : 1;
+		let next = this.#selectedIndex;
+		for (let moved = 0; moved < count; moved++) {
+			const candidate = this.#findEnabledIndex(next + direction, direction, false);
+			if (candidate === undefined) break;
+			next = candidate;
+		}
+		if (next === this.#selectedIndex) return;
+		this.#selectedIndex = next;
+		this.#syncViewportToIndex(next);
+		this.#notifySelectionChange();
+	}
+
 	invalidate(): void {
 		// No cached state to invalidate currently
 	}
