@@ -1123,6 +1123,46 @@ test.each([
 	expect(await exists(root)).toBe(false);
 });
 
+test("absent-path artifact cleanup removes a permanent empty artifact staging directory", async () => {
+	const { cwd, file: original, sessionId } = await transcript();
+	const file = path.join(cwd, "new.jsonl");
+	const artifactsDir = file.slice(0, -6);
+	await fs.copyFile(original, file);
+	await fs.mkdir(path.join(artifactsDir, ".staging"), { recursive: true });
+	await fs.writeFile(path.join(artifactsDir, "stale.txt"), "stale");
+	await fs.unlink(file);
+	await deleteEmbeddedSession(file, { expectedSessionId: sessionId });
+	expect(await exists(file)).toBe(false);
+	expect(await exists(artifactsDir)).toBe(false);
+});
+
+test("published artifact cleanup ignores another staged session in the same parent", async () => {
+	const { cwd, file: original, sessionId } = await transcript();
+	const file = path.join(cwd, "new.jsonl");
+	const artifactsDir = file.slice(0, -6);
+	await fs.copyFile(original, file);
+	await fs.mkdir(path.join(artifactsDir, ".staging"), { recursive: true });
+	await fs.writeFile(path.join(artifactsDir, "own.txt"), "own");
+	const otherFile = path.join(cwd, "other.jsonl");
+	const other = await SessionManager.openStaged(otherFile, new FileSessionStorage(), undefined, undefined, cwd);
+	cleanups.push(async () => {
+		await other.discardStaged().catch(() => {});
+		await other.close();
+	});
+	const otherArtifacts = other.getArtifactManager();
+	if (!otherArtifacts) throw new Error("Expected staged artifacts");
+	await otherArtifacts.save("other staged payload", "read");
+	const stagingDir = path.join(cwd, ".staging");
+	const stagedEntries = await fs.readdir(stagingDir);
+	expect(stagedEntries.length).toBeGreaterThan(0);
+	await deleteEmbeddedSession(file, { expectedSessionId: sessionId });
+	expect(await exists(file)).toBe(false);
+	expect(await exists(artifactsDir)).toBe(false);
+	expect(await exists(otherFile)).toBe(false);
+	expect(await fs.readdir(stagingDir)).toEqual(stagedEntries);
+	expect(await exists(otherFile.slice(0, -6))).toBe(true);
+});
+
 test("an explicit writer publishes under the cleanup lock and bracketed names are literal", async () => {
 	const { cwd } = await transcript();
 	const file = path.join(cwd, "chat[1].jsonl");

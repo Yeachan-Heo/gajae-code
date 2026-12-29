@@ -4566,27 +4566,58 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		}
 	}
 	/** A staged successor can own artifacts before its final transcript becomes visible. */
-	assertUnstagedArtifacts(tree: NativeDirectoryTreeSnapshot | undefined, publishedTranscript?: string): void {
+	assertUnstagedArtifacts(tree: NativeDirectoryTreeSnapshot | undefined, sessionPath?: string): void {
 		if (!tree) return;
 		let emptyStaging = false;
 		for (const entry of tree.entries) {
 			const parts = entry.relativePath.toLowerCase().split(/[\\/]/);
 			const staging = parts.indexOf(SESSION_STAGING_DIRNAME);
 			if (staging < 0) continue;
-			if (staging !== parts.length - 1 || entry.kind !== "directory" || !publishedTranscript)
+			if (staging !== parts.length - 1 || entry.kind !== "directory" || !sessionPath)
 				throw new SessionDeleteVerificationError(
 					"artifacts",
 					"Staged artifact ownership requires explicit cleanup",
 				);
 			emptyStaging = true;
 		}
-		if (!emptyStaging || !publishedTranscript) return;
-		// Artifact publication retires its attempt before the transcript moves.
-		// Until that move the empty parent can still belong to a successor.
-		const stagingDir = path.join(path.dirname(publishedTranscript), SESSION_STAGING_DIRNAME);
+		if (!emptyStaging || !sessionPath) return;
+		// Artifact publication retires its attempt before the transcript moves. A
+		// retired empty directory is permanent residue, but a successor can still
+		// hold a staged transcript in the parent. Refuse unless every staged
+		// transcript is provably bound to another artifact root.
+		const stagingDir = path.join(path.dirname(sessionPath), SESSION_STAGING_DIRNAME);
 		const stat = fs.lstatSync(stagingDir, { throwIfNoEntry: false });
-		if (stat && (!stat.isDirectory() || fs.readdirSync(stagingDir).length !== 0))
+		if (!stat) return;
+		if (!stat.isDirectory())
 			throw new SessionDeleteVerificationError("artifacts", "Staged artifact ownership requires explicit cleanup");
+		for (const name of fs.readdirSync(stagingDir)) {
+			if (!this.#stagedAttemptBelongsToOtherRoot(name, sessionPath))
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Staged artifact ownership requires explicit cleanup",
+				);
+		}
+	}
+	/** True only when a staged transcript attempt is bound to a sibling artifact root. */
+	#stagedAttemptBelongsToOtherRoot(name: string, sessionPath: string): boolean {
+		const match = /^([A-Za-z0-9_-]{1,128})\.jsonl$/.exec(name);
+		if (!match) return false;
+		const attemptId = match[1]!;
+		const parent = path.dirname(sessionPath);
+		const ownRootName = path.basename(sessionPath).slice(0, -6);
+		const ownAttempt = path.join(parent, ownRootName, SESSION_STAGING_DIRNAME, attemptId);
+		if (fs.lstatSync(ownAttempt, { throwIfNoEntry: false })) return false;
+		for (const siblingName of fs.readdirSync(parent)) {
+			if (siblingName === SESSION_STAGING_DIRNAME || siblingName === ownRootName) continue;
+			const sibling = path.join(parent, siblingName);
+			const siblingStat = fs.lstatSync(sibling, { throwIfNoEntry: false });
+			if (!siblingStat?.isDirectory()) continue;
+			const attemptStat = fs.lstatSync(path.join(sibling, SESSION_STAGING_DIRNAME, attemptId), {
+				throwIfNoEntry: false,
+			});
+			if (attemptStat?.isDirectory()) return true;
+		}
+		return false;
 	}
 	/** Missing managed names confer no cleanup authority. A catalog-only removal
 	 * can finish without a journal only if no payload remains to be removed. */
@@ -4682,7 +4713,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				throw new SessionDeleteVerificationError("identity", "Missing original deletion plan");
 			if (!live) {
 				if (derivedPathPresent(root)) tree = snapshotDirectoryTree(root);
-				this.assertUnstagedArtifacts(tree);
+				this.assertUnstagedArtifacts(tree, sessionPath);
 				const directory = path.dirname(sessionPath);
 				const prefix = `${path.basename(sessionPath)}.spill.`;
 				const fold = process.platform === "win32" ? nativeSessionStorage().windowsOrdinalCaseFold : undefined;
