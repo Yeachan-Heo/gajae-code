@@ -88,6 +88,12 @@ export function canonicalPathSync(value: string): string {
 // The home directory itself is trusted and may be a symlink; only the components
 // below it must be real directories, which assertNoReparsePath checks.
 
+function foldedTranscriptName(transcriptPath: string): string {
+	const name = path.basename(transcriptPath);
+	// Fold Windows aliases first (e.g. Greek final sigma); retain lowercase ASCII lock keys.
+	return (process.platform === "win32" ? nativeSessionStorage().windowsOrdinalCaseFold(name) : name).toLowerCase();
+}
+
 /**
  * Stable identity of a transcript for its append-lock key: its parent's native realpath
  * (the on-disk spelling, so directory case aliases agree) plus its basename folded to
@@ -97,7 +103,7 @@ export function canonicalPathSync(value: string): string {
  */
 function transcriptLockIdentity(transcriptPath: string): string {
 	const resolved = path.resolve(transcriptPath);
-	return path.join(fs.realpathSync.native(path.dirname(resolved)), path.basename(resolved).toLowerCase());
+	return path.join(fs.realpathSync.native(path.dirname(resolved)), foldedTranscriptName(resolved));
 }
 
 /**
@@ -4667,7 +4673,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		// replacements. This marker can only deny cleanup, never authorize it.
 		const marker = path.join(
 			path.dirname(sessionPath),
-			`.gjc-retired-${createHash("sha256").update(path.basename(sessionPath).toLowerCase()).digest("hex")}`,
+			`.gjc-retired-${createHash("sha256").update(foldedTranscriptName(sessionPath)).digest("hex")}`,
 		);
 		const capture = (): ExplicitDeletePlan => {
 			let tree = live?.authorization.artifacts?.tree;
@@ -4678,20 +4684,31 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				if (derivedPathPresent(root)) tree = snapshotDirectoryTree(root);
 				this.assertUnstagedArtifacts(tree);
 				const directory = path.dirname(sessionPath);
+				const prefix = `${path.basename(sessionPath)}.spill.`;
+				const fold = process.platform === "win32" ? nativeSessionStorage().windowsOrdinalCaseFold : undefined;
+				const foldedPrefix = fold?.(prefix);
 				for (const name of fs.readdirSync(directory)) {
+					if (!name.startsWith(prefix) && (!fold || fold(name.slice(0, prefix.length)) !== foldedPrefix)) continue;
 					const candidate = path.join(directory, name);
+					const requested = path.join(directory, prefix + name.slice(prefix.length));
 					if (
-						!candidate.startsWith(`${sessionPath}.spill.`) ||
-						!isDerivedSessionMemoryFile(candidate, sessionPath)
+						!isDerivedSessionMemoryFile(requested, sessionPath) ||
+						isLiveNeighborTranscriptArtifactsDirectory(candidate)
 					)
 						continue;
-					const identity = captureRegularFileIdentity(candidate);
-					if (identity)
-						spills.push({
-							path: candidate,
-							identity,
-							plannedQuarantinePath: path.join(directory, `.gjc-delete-spill-${randomUUID()}`),
-						});
+					// Windows directories can opt into case sensitivity. Without the
+					// transcript, prove the alias against the spill itself instead.
+					const identity = captureRegularFileIdentity(requested);
+					if (!identity) continue;
+					if (requested !== candidate) {
+						const listed = fs.lstatSync(candidate, { bigint: true });
+						if (listed.dev !== identity.dev || listed.ino !== identity.ino) continue;
+					}
+					spills.push({
+						path: requested,
+						identity,
+						plannedQuarantinePath: path.join(directory, `.gjc-delete-spill-${randomUUID()}`),
+					});
 				}
 			}
 			return {

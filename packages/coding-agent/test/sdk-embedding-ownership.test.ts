@@ -631,6 +631,28 @@ test("explicit absent-path deletion still removes stale artifacts and sidecars w
 	expect(await fs.readFile(unrelated, "utf8")).toBe("keep");
 });
 
+test.each([
+	["Session", "session"],
+	["ΟΣ", "οσ"],
+])("absent-path deletion accepts a folded spill only for a Windows file alias (%s, %s)", async (requested, stored) => {
+	const { cwd, sessionId } = await transcript();
+	const file = path.join(cwd, `${requested}.jsonl`);
+	const spill = path.join(cwd, `${stored}.jsonl.spill.capture-alias`);
+	await fs.writeFile(spill, "sidecar");
+	const requestedSpill = `${file}.spill.capture-alias`;
+	const sameFile = await exists(requestedSpill);
+	const alias = process.platform === "win32" && sameFile;
+	if (!sameFile) await fs.writeFile(requestedSpill, "owned");
+	const remove = () => deleteEmbeddedSession(file, { expectedSessionId: sessionId, owner: { surface: "app" } });
+	await remove();
+	if (!sameFile) expect(await exists(requestedSpill)).toBe(false);
+	if (alias) expect(await exists(spill)).toBe(false);
+	else expect(await fs.readFile(spill, "utf8")).toBe("sidecar");
+	await fs.writeFile(spill, "successor");
+	await remove();
+	expect(await fs.readFile(spill, "utf8")).toBe("successor");
+});
+
 test("explicit absent-path deletion preserves a transcript republished after the absence check", async () => {
 	const { file, sessionId } = await transcript();
 	const artifactsDir = file.slice(0, -6);
