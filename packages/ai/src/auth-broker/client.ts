@@ -42,6 +42,8 @@ import {
 	AUTH_BROKER_REPLACE_RECEIPT_VERSION,
 	AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER,
 	AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION,
+	AUTH_BROKER_USAGE_DENIALS_HEADER,
+	AUTH_BROKER_USAGE_DENIALS_VERSION,
 } from "./types";
 import {
 	credentialBindOriginResponseSchema,
@@ -379,7 +381,11 @@ export class AuthBrokerClient {
 		// the broker can ship new shapes ahead of the client. `raw` is accepted
 		// but normally stripped by the broker before send.
 		const path = provider ? `/v1/usage/scoped?provider=${encodeURIComponent(provider)}` : "/v1/usage";
-		return this.#request("GET", path, { schema: usageResponseSchema, signal }) as Promise<UsageResponse>;
+		return this.#request("GET", path, {
+			schema: usageResponseSchema,
+			headers: { [AUTH_BROKER_USAGE_DENIALS_HEADER]: AUTH_BROKER_USAGE_DENIALS_VERSION },
+			signal,
+		}) as Promise<UsageResponse>;
 	}
 
 	async refreshCredential(

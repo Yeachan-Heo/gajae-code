@@ -13,6 +13,7 @@ import { SelectorController } from "@gajae-code/coding-agent/modes/controllers/s
 import { setThemeInstance, theme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { PreparedProfileModelSelection } from "@gajae-code/coding-agent/session/agent-session";
 import type { TUI } from "@gajae-code/tui";
+import { createMainRootStub } from "./helpers/main-root-stub";
 import { loadTestTheme } from "./helpers/test-theme";
 
 const model = (provider: string, id: string): Model =>
@@ -279,6 +280,12 @@ function createControllerContext(options: { missingCredentials?: boolean } = {})
 		showError: vi.fn(),
 		restoreComposer: vi.fn(),
 	};
+	(ctx as unknown as { mainRoot: unknown }).mainRoot = createMainRootStub({
+		editor: ctx.editor,
+		editorContainer: ctx.editorContainer,
+		ui: ctx.ui,
+		getRestoreComposer: () => ctx.restoreComposer,
+	});
 	return { ctx, settings, session, flush, setCalls, committedWrites, durableCommits };
 }
 

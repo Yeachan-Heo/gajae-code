@@ -163,8 +163,8 @@ export type ChatDaemonAction = "stop" | "reload";
  * timeout budgets monotonic across provider-wait pauses and re-attachment.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 104,
-	slack: 110,
+	discord: 105,
+	slack: 111,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {
