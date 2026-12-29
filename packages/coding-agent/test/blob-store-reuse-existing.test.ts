@@ -351,13 +351,105 @@ describe("BlobStore still creates new blobs", () => {
 		expect(inventoryOnly).toEqual([]);
 		expect(fs.existsSync(tempPath)).toBe(true);
 
-		const entries = await listCanonicalBlobs(dir, { recoverAbandonedInstallTempLinks: true });
+		const entries = await listCanonicalBlobs(dir, { prune: true });
 		expect(entries.map(entry => entry.hash)).toEqual([hash]);
 		expect(fs.existsSync(tempPath)).toBe(false);
 		expect(fs.lstatSync(blobPath).nlink).toBe(1);
 		expect((await removeCanonicalBlob(entries[0]!)).removed).toBe(true);
 		expect(fs.existsSync(blobPath)).toBe(false);
 		expect(store.getSync(hash)).toBeNull();
+	});
+
+	it("refreshing an existing reuse lease never opens it for writing", async () => {
+		const dir = makeTempDir();
+		const store = new BlobStore(dir);
+		const data = Buffer.from("lease refresh bytes", "utf8");
+		precreateBlob(dir, data);
+		store.putSync(Buffer.from(data));
+		const leasePath = path.join(dir, `.gjc-blob-lease-${sha256Hex(data)}`);
+		expect(fs.existsSync(leasePath)).toBe(true);
+
+		const realWriteFileSync = fs.writeFileSync;
+		const realWriteFile = fsp.writeFile;
+		const writeSyncSpy = spyOn(fs, "writeFileSync").mockImplementation(((
+			...args: Parameters<typeof fs.writeFileSync>
+		) => {
+			if (String(args[0]) === leasePath) throw ebusyError();
+			return realWriteFileSync(...args);
+		}) as typeof fs.writeFileSync);
+		const writeAsyncSpy = spyOn(fsp, "writeFile").mockImplementation((async (
+			...args: Parameters<typeof fsp.writeFile>
+		) => {
+			if (String(args[0]) === leasePath) throw ebusyError();
+			return await realWriteFile(...args);
+		}) as typeof fsp.writeFile);
+		try {
+			expect(store.putSync(Buffer.from(data)).hash).toBe(sha256Hex(data));
+			expect((await store.put(Buffer.from(data))).hash).toBe(sha256Hex(data));
+			expect(fs.existsSync(leasePath)).toBe(true);
+		} finally {
+			writeSyncSpy.mockRestore();
+			writeAsyncSpy.mockRestore();
+		}
+	});
+
+	it("removing a blob restores the canonical name if claim cleanup fails", async () => {
+		const dir = makeTempDir();
+		const data = Buffer.from("claim cleanup failure bytes", "utf8");
+		const hash = sha256Hex(data);
+		const blobPath = precreateBlob(dir, data);
+		const entry = (await listCanonicalBlobs(dir)).find(candidate => candidate.hash === hash);
+		if (!entry) throw new Error("expected canonical blob entry");
+		const realUnlink = fsp.unlink;
+		const unlinkSpy = spyOn(fsp, "unlink").mockImplementation((async (
+			target: Parameters<typeof fsp.unlink>[0],
+			...rest: unknown[]
+		) => {
+			if (String(target).includes(".gjc-gc-blob-claim-")) {
+				const error = new Error("EBUSY: resource busy or locked") as NodeJS.ErrnoException;
+				error.code = "EBUSY";
+				throw error;
+			}
+			return await (realUnlink as (...args: unknown[]) => Promise<void>)(target, ...rest);
+		}) as typeof fsp.unlink);
+		try {
+			const removal = await removeCanonicalBlob(entry);
+			expect(removal).toEqual({
+				removed: false,
+				reason: "blob_unlink_failed: EBUSY",
+				failed: true,
+			});
+			expect(fs.readFileSync(blobPath).equals(data)).toBe(true);
+			expect(fs.readdirSync(dir).filter(name => name.includes(".gjc-gc-blob-claim-"))).toEqual([]);
+			const retried = await listCanonicalBlobs(dir);
+			expect(retried.map(candidate => candidate.hash)).toEqual([hash]);
+		} finally {
+			unlinkSpy.mockRestore();
+		}
+	});
+
+	it("pruning inventory removes expired reuse leases once their blob is gone", async () => {
+		const dir = makeTempDir();
+		const store = new BlobStore(dir);
+		const data = Buffer.from("expired lease bytes", "utf8");
+		const hash = sha256Hex(data);
+		const blobPath = precreateBlob(dir, data);
+		store.putSync(Buffer.from(data));
+		const leasePath = path.join(dir, `.gjc-blob-lease-${hash}`);
+		const oldTime = new Date(1_000_000);
+		fs.utimesSync(leasePath, oldTime, oldTime);
+
+		// An existing canonical blob keeps its expired lease.
+		await listCanonicalBlobs(dir, { prune: true });
+		expect(fs.existsSync(leasePath)).toBe(true);
+
+		fs.unlinkSync(blobPath);
+		await listCanonicalBlobs(dir);
+		expect(fs.existsSync(leasePath)).toBe(true);
+
+		const entries = await listCanonicalBlobs(dir, { prune: true });
+		expect(entries).toEqual([]);
+		expect(fs.existsSync(leasePath)).toBe(false);
 	});
 
 	it("putSync and put reuse the same existing blob on repeated calls", async () => {

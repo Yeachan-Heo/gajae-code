@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import {
+	exactUnlink,
 	Process,
 	putResidentCacheBlob,
 	removeTreeNoFollow,
@@ -937,17 +938,42 @@ function blobReuseLeasePath(dir: string, hash: string): string {
 }
 
 function recordBlobReuseLeaseSync(dir: string, hash: string): void {
-	fs.writeFileSync(blobReuseLeasePath(dir, hash), `${Date.now()}\n`, {
-		flag: "w",
-		mode: BLOB_FILE_MODE,
-	});
+	const leasePath = blobReuseLeasePath(dir, hash);
+	const now = new Date();
+	try {
+		// GC only reads the lease mtime. Refreshing an existing lease with utimes
+		// avoids opening it for write, which Windows refuses while another
+		// process holds the lease open with read-only sharing.
+		fs.utimesSync(leasePath, now, now);
+		return;
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	try {
+		fs.writeFileSync(leasePath, `${Date.now()}\n`, { flag: "wx", mode: BLOB_FILE_MODE });
+	} catch (error) {
+		if (errorCode(error) !== "EEXIST") throw error;
+		const retry = new Date();
+		fs.utimesSync(leasePath, retry, retry);
+	}
 }
 
 async function recordBlobReuseLease(dir: string, hash: string): Promise<void> {
-	await fsp.writeFile(blobReuseLeasePath(dir, hash), `${Date.now()}\n`, {
-		flag: "w",
-		mode: BLOB_FILE_MODE,
-	});
+	const leasePath = blobReuseLeasePath(dir, hash);
+	const now = new Date();
+	try {
+		await fsp.utimes(leasePath, now, now);
+		return;
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	try {
+		await fsp.writeFile(leasePath, `${Date.now()}\n`, { flag: "wx", mode: BLOB_FILE_MODE });
+	} catch (error) {
+		if (errorCode(error) !== "EEXIST") throw error;
+		const retry = new Date();
+		await fsp.utimes(leasePath, retry, retry);
+	}
 }
 
 /**
@@ -1999,17 +2025,59 @@ async function recoverAbandonedBlobInstallTempLinks(dir: string, names: string[]
 	}
 }
 
+async function pruneExpiredOrphanBlobReuseLeases(
+	dir: string,
+	names: string[],
+	now: number = Date.now(),
+): Promise<void> {
+	const canonicalNames = new Set(names.filter(isCanonicalBlobHash));
+	for (const name of names) {
+		if (!name.startsWith(BLOB_REUSE_LEASE_PREFIX)) continue;
+		const hash = name.slice(BLOB_REUSE_LEASE_PREFIX.length);
+		if (!isCanonicalBlobHash(hash) || canonicalNames.has(hash)) continue;
+		const leasePath = path.join(dir, name);
+		let stat: fs.BigIntStats;
+		let content: Buffer;
+		try {
+			stat = await fsp.lstat(leasePath, { bigint: true });
+			if (!stat.isFile() || stat.isSymbolicLink()) continue;
+			if (now - Number(stat.mtimeMs) < BLOB_REUSE_LEASE_TTL_MS) continue;
+			content = await fsp.readFile(leasePath);
+		} catch {
+			continue;
+		}
+		const removed = exactUnlink(leasePath, {
+			dev: stat.dev,
+			ino: stat.ino,
+			nlink: stat.nlink,
+			size: stat.size,
+			mtimeNs: stat.mtimeNs,
+			sha256: sha256Hex(content),
+			quarantineName: `.gjc-gc-lease-${hash}-${crypto.randomUUID()}`,
+		});
+		if (removed.ok) continue;
+		if (removed.code === "cleanup_pending" && removed.detachedPath) {
+			try {
+				await fsp.unlink(removed.detachedPath);
+			} catch {
+				// Best-effort cleanup; a later prune retries.
+			}
+		}
+	}
+}
+
 /**
  * List canonical blob files. Anything that is not a plain, owner-visible regular
  * file named after its own hash (temp files, symlinks, subdirectories) is
  * skipped: a sweep must never reason about entries it cannot classify.
  *
  * Inventory is read-only by default so report-only GC never mutates the store.
- * `recoverAbandonedInstallTempLinks` is opted into by pruning sweeps only.
+ * `prune` opts into reclaiming abandoned installer temp links and expired reuse
+ * leases whose canonical blobs are gone.
  */
 export async function listCanonicalBlobs(
 	dir: string,
-	options: { recoverAbandonedInstallTempLinks?: boolean } = {},
+	options: { prune?: boolean } = {},
 ): Promise<CanonicalBlobEntry[]> {
 	let names: string[];
 	try {
@@ -2019,8 +2087,9 @@ export async function listCanonicalBlobs(
 		throw error;
 	}
 
-	if (options.recoverAbandonedInstallTempLinks === true) {
+	if (options.prune === true) {
 		await recoverAbandonedBlobInstallTempLinks(dir, names);
+		await pruneExpiredOrphanBlobReuseLeases(dir, names);
 	}
 
 	const entries: CanonicalBlobEntry[] = [];
@@ -2130,6 +2199,7 @@ export async function removeCanonicalBlob(
 	try {
 		claimedStat = await fsp.lstat(claimPath, { bigint: true });
 	} catch (error) {
+		await restoreClaimedCanonicalBlob(entry, claimPath);
 		return { removed: false, reason: `blob_unlink_failed: ${errorCode(error) ?? "unknown"}`, failed: true };
 	}
 	const matchesClaim =
@@ -2159,6 +2229,7 @@ export async function removeCanonicalBlob(
 		await fsp.unlink(claimPath);
 	} catch (error) {
 		if (!isEnoent(error)) {
+			await restoreClaimedCanonicalBlob(entry, claimPath);
 			return { removed: false, reason: `blob_unlink_failed: ${errorCode(error) ?? "unknown"}`, failed: true };
 		}
 	}
