@@ -434,4 +434,82 @@ describe("AgentSession pre-admission artifact spill", () => {
 			.flatMap(entry => (entry.type === "message" ? [entry.message.role] : []));
 		expect(rolesAfter).toEqual(["toolResult", "assistant"]);
 	});
+
+	for (const lateOutcome of ["resolve", "reject"] as const) {
+		it(`admits queued results before a stalled spill settles (late ${lateOutcome})`, async () => {
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected bundled Anthropic model");
+			const agent = new Agent({
+				initialState: {
+					model: { ...model, contextWindow: 200_000, maxTokens: 128_000 },
+					systemPrompt: ["Test"],
+					tools: [],
+					messages: [],
+				},
+			});
+			const sessionManager = SessionManager.inMemory();
+			const pendingSave = Promise.withResolvers<string | undefined>();
+			const saveArtifact = vi.spyOn(sessionManager, "saveArtifact").mockImplementation(() => pendingSave.promise);
+			try {
+				session = new AgentSession({
+					agent,
+					sessionManager,
+					settings: Settings.isolated({ "tools.preAdmissionArtifactSpill": true }),
+					modelRegistry: {
+						withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
+					} as never,
+				});
+
+				const toolResult: ToolResultMessage = {
+					role: "toolResult",
+					toolCallId: "bounded-spill-pending",
+					toolName: "read",
+					content: [{ type: "text", text: "x".repeat(40_000) }],
+					isError: lateOutcome === "reject",
+					timestamp: Date.now(),
+				};
+				const followUp: ToolResultMessage = {
+					...toolResult,
+					toolCallId: "short-follow-up",
+					content: [{ type: "text", text: "short follow-up" }],
+					isError: false,
+				};
+				const expected = JSON.stringify([toolResult, followUp]);
+				agent.emitExternalEvent({ type: "message_end", message: toolResult });
+				agent.emitExternalEvent({ type: "message_end", message: followUp });
+				await withTimeout(
+					session.awaitPendingContextTransformations(),
+					3_000,
+					`Pending ${lateOutcome} spill blocked context transformations`,
+				);
+
+				await withTimeout(
+					session.awaitSessionSettlement(),
+					3_000,
+					`Pending ${lateOutcome} spill blocked session settlement`,
+				);
+
+				const persistedMessages = sessionManager
+					.getBranch()
+					.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+				expect(JSON.stringify(persistedMessages)).toBe(expected);
+				expect(JSON.stringify(sessionManager.getBranch())).not.toContain("artifact://");
+				expect(saveArtifact).toHaveBeenCalledTimes(1);
+
+				const settledBranchBytes = Buffer.from(JSON.stringify(sessionManager.getBranch()));
+				if (lateOutcome === "resolve") pendingSave.resolve("100");
+				else pendingSave.reject(new Error("late artifact save rejection"));
+				await Bun.sleep(0);
+				await withTimeout(session.awaitSessionSettlement(), 3_000, `Late ${lateOutcome} did not settle session`);
+
+				expect(saveArtifact).toHaveBeenCalledTimes(1);
+				expect(Buffer.from(JSON.stringify(sessionManager.getBranch()))).toEqual(settledBranchBytes);
+				expect(JSON.stringify([toolResult, followUp])).toBe(expected);
+				expect(JSON.stringify(sessionManager.getBranch())).not.toContain("artifact://");
+			} finally {
+				pendingSave.resolve(undefined);
+				saveArtifact.mockRestore();
+			}
+		});
+	}
 });

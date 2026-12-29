@@ -220,7 +220,12 @@ import {
 	sameModelDispatchConfiguration,
 } from "./provider-send-freshness";
 import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHandle } from "./session-work-lease";
-import { boundArtifactSaveDiagnostic, DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
+import {
+	awaitBoundedArtifactOperation,
+	boundArtifactSaveDiagnostic,
+	DEFAULT_ARTIFACT_MAX_BYTES,
+	truncateHeadBytes,
+} from "./streaming-output";
 import {
 	fenceClippedCompactionText,
 	RECOVERY_GOAL_ID_MAX,
@@ -11444,8 +11449,17 @@ export class AgentSession {
 
 		try {
 			this.#assertRecoveryPublicationSafe();
-			const artifactId = await this.sessionManager.saveArtifact(fullText, "tool-result");
-			if (!artifactId) return;
+			const publish = this.sessionManager.captureArtifactPublication();
+			// Bound only storage. A late writer must never edit a message already
+			// admitted to the transcript or handed to the provider.
+			const saved = await awaitBoundedArtifactOperation(() => {
+				this.#assertRecoveryPublicationSafe();
+				return publish(fullText, "tool-result");
+			});
+			if (saved.status === "failed") throw saved.error;
+			if (saved.status !== "settled" || !saved.value) return;
+			this.#assertRecoveryPublicationSafe();
+			const artifactId = saved.value;
 			const digest = crypto.createHash("sha256").update(fullText).digest("hex");
 			// Cut the preview from redacted text. The artifact stores fullText.
 			const obfuscator = this.#obfuscator;

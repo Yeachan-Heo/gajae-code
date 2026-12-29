@@ -160,6 +160,10 @@ Practical effect:
 
 If file sink creation fails (I/O error, missing path, etc.), sink silently falls back to in-memory truncation only; full output is not persisted.
 
+### Optional pre-admission spill
+
+`tools.preAdmissionArtifactSpill` is off by default. When enabled, the session can replace an oversized text result with a preview and receipt before building provider context. This is separate from the tool's own truncation. If storage fails, is saturated or has not settled within the shared one-second wait, admission keeps the original message unchanged. A late save may still write data but cannot rewrite the admitted message. The limit applies per save, not to the entire provider request, and cannot preempt synchronous I/O.
+
 ## URL access model
 
 ## `blob:` references
