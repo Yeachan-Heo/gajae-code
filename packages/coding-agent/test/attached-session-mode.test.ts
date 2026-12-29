@@ -2,13 +2,17 @@ import { beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { visibleWidth } from "@gajae-code/tui";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { formatAttachTerminalError } from "../src/commands/attach";
+import { Settings } from "../src/config/settings";
 import { AttachTerminalComponent, runAttachedSessionTerminal } from "../src/modes/attached-session-mode";
 import { initTheme } from "../src/modes/theme/theme";
 import { AttachedSession, AttachedSessionError, type AttachedSessionTransport } from "../src/sdk/attached-session";
 import { SdkClientError } from "../src/sdk/client";
 import { SessionRouterError } from "../src/sdk/router";
 
-beforeAll(() => initTheme());
+beforeAll(async () => {
+	initTheme();
+	await Settings.init({ inMemory: true });
+});
 
 const flush = async (rounds = 10) => {
 	for (let i = 0; i < rounds; i += 1) await Bun.sleep(0);
@@ -299,7 +303,7 @@ describe("attached session terminal mode", () => {
 			7,
 			true,
 		);
-		await waitFor(() => ctx.view().includes("bash"));
+		await waitFor(() => ctx.view().includes("bun test"));
 		ctx.transport.transcriptItems = [
 			...ctx.transport.transcriptItems,
 			{ id: "e3", type: "message", role: "assistant", body: "final live answer", ts: "2025-01-01T00:00:02.000Z" },
