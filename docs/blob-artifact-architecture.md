@@ -74,6 +74,10 @@ The flat-file `ArtifactManager` scans names starting with a decimal ID and a dot
 
 For a surviving session, `gjc gc --disk --prune` retains the highest numeric claim. If the highest payload ID exceeds all claims, GC also keeps the payload at that ID until a claim covers it. This can retain legacy output bytes. GC does not pick a winner among duplicate payloads with the same ID spelling or remove out-of-range ID evidence. These rules preserve the observed floor only: they cannot reconstruct names lost to an earlier cleanup or establish a safe migration counter.
 
+**Offline reservation experiment (Linux only).** `initializeWitnessedArtifactIds` requires an independently issued, fresh pair of private control roots and a unique generation. The two `next-id` records bind the generation, both directory identities and distinct roles (`AID3` local, `AIW3` witness). Existing single-counter readers and writers cannot use either record. `reserveWitnessedArtifactIds` compares the counters, advances the witness first, then advances the local file against its original identity. It returns a range only after both exchanges succeed. A crash between them leaves a mismatch: stop and retain both records, never reseed from surviving payloads or retry an uncertain reservation.
+
+The issuer must keep the witness outside the local backup and restore domain. Restoring both records together can roll back both; checksums and separate path names cannot detect that. This primitive neither provisions an independent backup domain nor enables a session writer. Existing live allocation is unchanged.
+
 Allocation behavior:
 
 - file format: `{id}.{toolType}.log`
