@@ -1,15 +1,16 @@
 import { scheduler } from "node:timers/promises";
 import { getClaudeCodeVersion } from "../providers/claude-code-version";
-import type {
-	CredentialRankingStrategy,
-	UsageAmount,
-	UsageFetchContext,
-	UsageFetchParams,
-	UsageLimit,
-	UsageProvider,
-	UsageReport,
-	UsageStatus,
-	UsageWindow,
+import {
+	type CredentialRankingStrategy,
+	UsageAccessDeniedError,
+	type UsageAmount,
+	type UsageFetchContext,
+	type UsageFetchParams,
+	type UsageLimit,
+	type UsageProvider,
+	type UsageReport,
+	type UsageStatus,
+	type UsageWindow,
 } from "../usage";
 import { isRecord, toNumber } from "../utils";
 
@@ -212,6 +213,7 @@ async function fetchUsagePayload(
 					attempt,
 					willRetry: retryable && attempt < MAX_ATTEMPTS - 1,
 				});
+				if (response.status === 403) throw new UsageAccessDeniedError("anthropic");
 				if (!retryable) return null;
 				const retryAfter = response.headers.get("retry-after");
 				if (!(await waitBeforeRetry(attempt, retryAfter, signal, ctx.retryWait))) break;
@@ -231,6 +233,7 @@ async function fetchUsagePayload(
 			});
 			if (!(await waitBeforeRetry(attempt, null, signal, ctx.retryWait))) break;
 		} catch (error) {
+			if (error instanceof UsageAccessDeniedError) throw error;
 			if (isAbortError(error, signal)) return null;
 			ctx.logger?.warn("Claude usage fetch error", {
 				error: String(error),

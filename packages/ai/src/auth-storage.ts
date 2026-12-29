@@ -21,6 +21,7 @@ import type { Provider } from "./types";
 import {
 	type CredentialRankingStrategy,
 	type UsageCredential as ProviderUsageCredential,
+	UsageAccessDeniedError,
 	UsageAuthenticationError,
 	type UsageFetchContext,
 	type UsageFetchParams,
@@ -1413,6 +1414,11 @@ type UsageCacheEntry<T> = {
 	value: T;
 	expiresAt: number;
 };
+
+/** A provider's refusal to serve usage data for one stored account. */
+export interface UsageAccessDenial {
+	deniedAt: number;
+}
 
 interface UsageCache {
 	get<T>(key: string): UsageCacheEntry<T> | undefined;
@@ -6550,7 +6556,7 @@ export class AuthStorage {
 		request: UsageRequestDescriptor,
 		timeoutMs?: number,
 		logDetails: boolean = true,
-	): Promise<UsageReport | null> {
+	): Promise<UsageReport | "denied" | null> {
 		const resolver = this.#usageProviderResolver;
 		if (!resolver) return null;
 
@@ -6626,7 +6632,7 @@ export class AuthStorage {
 					error: String(error),
 				});
 			}
-			return null;
+			return error instanceof UsageAccessDeniedError ? "denied" : null;
 		}
 	}
 
@@ -6642,7 +6648,7 @@ export class AuthStorage {
 		const cached = this.#usageCache.get<UsageReport | null>(cacheKey);
 		// Fresh cache hit: return whatever's there (success or null fallback).
 		if (cached && cached.expiresAt > now) {
-			return cached.value;
+			return this.#withoutRefusedReport(request, cached.value);
 		}
 
 		const inFlight = this.#usageRequestInFlight.get(cacheKey);
@@ -6655,7 +6661,7 @@ export class AuthStorage {
 			const leaseClaim = this.#tryAcquireUsageFetchLease(cacheKey);
 			if (leaseClaim === false) {
 				const shared = await this.#waitForUsageReportFromPeer(cacheKey);
-				if (!shared.leaseAcquired) return shared.value;
+				if (!shared.leaseAcquired) return this.#withoutRefusedReport(request, shared.value);
 			}
 			const leaseOwned = leaseClaim !== undefined;
 			try {
@@ -6724,7 +6730,9 @@ export class AuthStorage {
 	): Promise<UsageReport | null> {
 		const report = await this.#fetchUsageUncached(request, timeoutMs, logDetails);
 		if (this.#getProviderGeneration(provider) !== credentialGeneration) return null;
-		if (report !== null) {
+		if (report === "denied") this.#recordUsageAccessDenial(request);
+		if (report !== null && report !== "denied") {
+			this.#clearUsageAccessDenial(request);
 			// Success: stagger per-credential cache expiry so all accounts don't
 			// refresh in the same window — Anthropic / OpenAI rate-limit `/usage`
 			// per source IP regardless of account, and synchronized 5-credential
@@ -6739,11 +6747,62 @@ export class AuthStorage {
 		// report. Without a previous value, persist the failure itself for a
 		// longer cool-down so neither this process nor its siblings re-probe a
 		// rate-limited endpoint on every credential selection.
-		const lastGood = this.#readRetainedLastGoodUsage(cacheKey);
+		const lastGood = this.#withoutRefusedReport(request, this.#readRetainedLastGoodUsage(cacheKey));
 		const backoffMs = lastGood !== null ? USAGE_FAILURE_BACKOFF_MS : USAGE_FAILURE_NEGATIVE_TTL_MS;
 		const backoffJitter = backoffMs * (Math.random() * 0.5 - 0.25);
 		this.#usageCache.set(cacheKey, { value: lastGood, expiresAt: Date.now() + backoffMs + backoffJitter });
 		return lastGood;
+	}
+
+	/**
+	 * Refusals are kept per account, not per report key: an explicit check pins the
+	 * adapter's destination while ranking passes the model URL, so the same account
+	 * has reports under more than one key. The shared `report:<provider>:` prefix
+	 * lets a credential change clear both.
+	 */
+	#buildUsageDenialCacheKey(request: UsageRequestDescriptor): string {
+		return `report:${request.provider}:denied:${this.#buildUsageCacheIdentity(request.credential)}`;
+	}
+
+	/**
+	 * A 403 is the provider's answer about this account, not a transient failure,
+	 * so remember it past the probe cool-down. Later 429s and timeouts do not clear
+	 * it; only a successful report or a credential change does.
+	 */
+	#recordUsageAccessDenial(request: UsageRequestDescriptor): void {
+		const deniedAt = Date.now();
+		this.#usageCache.set(this.#buildUsageDenialCacheKey(request), {
+			value: { deniedAt },
+			expiresAt: deniedAt + PRESENTATION_RETENTION_MS,
+		});
+	}
+
+	#clearUsageAccessDenial(request: UsageRequestDescriptor): void {
+		if (!this.#readUsageAccessDenial(request)) return;
+		this.#usageCache.set(this.#buildUsageDenialCacheKey(request), { value: null, expiresAt: Date.now() });
+	}
+
+	#readUsageAccessDenial(request: UsageRequestDescriptor): UsageAccessDenial | undefined {
+		const denial = this.#usageCache.get<UsageAccessDenial | null>(this.#buildUsageDenialCacheKey(request));
+		return denial?.value && denial.expiresAt > Date.now() ? denial.value : undefined;
+	}
+
+	/** Drop a cached report the provider has since refused to renew; its quota no longer describes the account. */
+	#withoutRefusedReport(request: UsageRequestDescriptor, report: UsageReport | null): UsageReport | null {
+		if (!report) return null;
+		const denial = this.#readUsageAccessDenial(request);
+		return denial && !(report.fetchedAt > denial.deniedAt) ? null : report;
+	}
+
+	/** Cache-only: the provider's latest answer for this stored account was to refuse usage data (HTTP 403). */
+	getUsageAccessDenial(provider: Provider, credentialId: number): UsageAccessDenial | undefined {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const entry = this.#getStoredCredentials(storageProvider).find(candidate => candidate.id === credentialId);
+		if (entry?.credential.type !== "oauth") return undefined;
+		const denial = this.#readUsageAccessDenial(this.#buildUsageRequestForOauth(storageProvider, entry.credential));
+		// A broker store fetches its own reports, so a newer one there supersedes a refusal seen by a local check.
+		const presentation = this.#store.peekCachedUsagePresentation?.(storageProvider, credentialId);
+		return denial && presentation && presentation.fetchedAt > denial.deniedAt ? undefined : denial;
 	}
 
 	#captureUsageProviderGenerations(requests: ReadonlyArray<UsageRequestDescriptor>): Map<string, number> {
@@ -7151,10 +7210,11 @@ export class AuthStorage {
 		if (credentialId !== undefined) {
 			const storageProvider = resolveOAuthStorageProvider(provider);
 			const presentation = this.#store.peekCachedUsagePresentation?.(storageProvider, credentialId);
-			if (presentation && presentation.freshUntil > now) return presentation.usage;
+			if (presentation && presentation.freshUntil > now && !this.getUsageAccessDenial(provider, credentialId))
+				return presentation.usage;
 		}
 		const cached = this.#usageCache.get<UsageReport | null>(this.#buildUsageReportCacheKey(request));
-		return cached && cached.expiresAt > now ? cached.value : null;
+		return cached && cached.expiresAt > now ? this.#withoutRefusedReport(request, cached.value) : null;
 	}
 
 	async fetchUsageReports(options?: {
@@ -7329,7 +7389,7 @@ export class AuthStorage {
 		const presentation = this.#store.peekCachedUsagePresentation?.(storageProvider, credentialId);
 		if (presentation) {
 			const now = Date.now();
-			if (presentation.retainUntil > now) {
+			if (presentation.retainUntil > now && !this.getUsageAccessDenial(provider, credentialId)) {
 				return {
 					report: presentation.usage,
 					fetchedAt: presentation.fetchedAt,
@@ -7354,6 +7414,7 @@ export class AuthStorage {
 		const cached = this.#usageCache.getStale<UsageReport | null>(this.#buildUsageReportCacheKey(request));
 		if (!cached || cached.value === null || cached.expiresAt + PRESENTATION_RETENTION_MS < Date.now())
 			return undefined;
+		if (!this.#withoutRefusedReport(request, cached.value)) return undefined;
 		return {
 			report: safeUsageReport(cached.value),
 			fetchedAt: cached.value.fetchedAt,
@@ -7688,6 +7749,7 @@ export class AuthStorage {
 					if (email) base.email = email;
 					const { raw: _raw, ...trimmed } = report;
 					base.report = trimmed;
+					this.#clearUsageAccessDenial(params);
 					this.#usageCache.set(this.#buildUsageReportCacheKey(params), {
 						value: report,
 						expiresAt: Date.now() + USAGE_REPORT_TTL_MS,
@@ -7696,6 +7758,9 @@ export class AuthStorage {
 				}
 			} catch (error) {
 				if (options?.signal?.aborted) options.signal.throwIfAborted();
+				if (error instanceof UsageAccessDeniedError) {
+					this.#recordUsageAccessDenial(params);
+				}
 				base.ok = false;
 				base.reason = scrubHealthReason(
 					error,
@@ -7980,6 +8045,7 @@ export class AuthStorage {
 			usageChecked: boolean;
 			blocked: boolean;
 			blockedUntil?: number;
+			usageDenied: boolean;
 			hasPriorityBoost: boolean;
 			secondaryUsed: number;
 			secondaryDrainRate: number;
@@ -8068,6 +8134,7 @@ export class AuthStorage {
 				usageChecked,
 				blocked,
 				blockedUntil,
+				usageDenied: usage === null && this.getUsageAccessDenial(args.provider, selection.id) !== undefined,
 				hasPriorityBoost: strategy.hasPriorityBoost?.(primary) ?? false,
 				secondaryUsed: this.#normalizeUsageFraction(secondaryTarget),
 				secondaryDrainRate: this.#computeWindowDrainRate(
@@ -8092,6 +8159,9 @@ export class AuthStorage {
 				if (leftBlockedUntil !== rightBlockedUntil) return leftBlockedUntil - rightBlockedUntil;
 				return left.orderPos - right.orderPos;
 			}
+			// Without a report a refused account would rank as half used and could win.
+			// It stays a candidate: the refusal may cover usage data only.
+			if (left.usageDenied !== right.usageDenied) return left.usageDenied ? 1 : -1;
 			if (left.hasPriorityBoost !== right.hasPriorityBoost) return left.hasPriorityBoost ? -1 : 1;
 			if (this.#credentialRankingMode === "earliest-reset" && left.resetAtMs !== right.resetAtMs) {
 				// Earliest-expiry-first: drain the soonest-to-reset account before
