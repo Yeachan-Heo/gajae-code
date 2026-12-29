@@ -473,6 +473,9 @@
 												"persistent"
 											]
 										},
+										"defaultOff": {
+											"type": "boolean"
+										},
 										"levels": {
 											"type": "array",
 											"items": {
@@ -891,6 +894,9 @@
 												"max",
 												"persistent"
 											]
+										},
+										"defaultOff": {
+											"type": "boolean"
 										},
 										"levels": {
 											"type": "array",
