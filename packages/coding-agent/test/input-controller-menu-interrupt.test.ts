@@ -45,7 +45,7 @@ function createHarness(interrupt: KeyId | KeyId[] = "escape", clear: KeyId | Key
 	const abortCompaction = vi.fn();
 	const abortHandoff = vi.fn();
 	const retryNow = vi.fn();
-	const abortRetry = vi.fn();
+	const abortRetry = vi.fn(() => true);
 	const abort = vi.fn(async () => {});
 	const abortBash = vi.fn();
 	const abortEval = vi.fn();

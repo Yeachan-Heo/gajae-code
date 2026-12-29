@@ -648,13 +648,22 @@ export class InputController {
 		if (this.ctx.retryLoader || (this.ctx.session.isRetrying && !this.ctx.session.isStreaming)) {
 			// The retry loader can outlive the backoff: a managed continuation may
 			// already be waiting on the provider without emitting another agent_start.
-			// abortRetry alone cannot interrupt that request.
-			if (this.ctx.session.isStreaming && !this.ctx.session.isBashRunning && !this.ctx.session.isEvalRunning) {
-				this.restoreQueuedMessagesToEditor({ abort: true });
-			} else {
-				this.ctx.session.abortRetry();
+			// A live request needs a session interrupt; abortRetry only cancels the
+			// backoff timer and cannot stop the provider stream.
+			if (this.ctx.session.isStreaming) {
+				this.restoreQueuedMessagesToEditor({ abort: true, preserveProcesses: true });
+				return true;
 			}
-			return true;
+			if (this.ctx.session.abortRetry()) return true;
+			if (this.ctx.session.isRetrying) {
+				// The backoff controller was cleared before a retry continuation
+				// started; cancel that continuation without taking over Bash/Eval.
+				this.restoreQueuedMessagesToEditor({ abort: true, preserveProcesses: true });
+				return true;
+			}
+			// A stale retry loader with no retry controller left cannot cancel
+			// anything; let the remaining interrupt paths handle the key.
+			return false;
 		}
 		if (
 			options.streaming &&
@@ -769,7 +778,7 @@ export class InputController {
 		return this.#interruptCounts.get(sessionId) ?? 0;
 	}
 
-	#abortInteractive(options?: { silent?: boolean }): Promise<void> {
+	#abortInteractive(options?: { silent?: boolean; preserveProcesses?: boolean }): Promise<void> {
 		this.ctx.goalModeController?.onUserInterrupt();
 		const sessionId = this.ctx.sessionManager.getSessionId();
 		this.#interruptCounts.set(sessionId, this.#interruptCountFor(sessionId) + 1);
@@ -778,6 +787,7 @@ export class InputController {
 			timeoutMs: INTERACTIVE_ABORT_CLEANUP_TIMEOUT_MS,
 			cause: "user_interrupt",
 			silent: options?.silent,
+			...(options?.preserveProcesses ? { preserveProcesses: true } : {}),
 		});
 	}
 	/** An explicit composer clear discards a follow-up still waiting on input extensions. */
@@ -2473,7 +2483,11 @@ export class InputController {
 		return 1;
 	}
 
-	restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
+	restoreQueuedMessagesToEditor(options?: {
+		abort?: boolean;
+		preserveProcesses?: boolean;
+		currentText?: string;
+	}): number {
 		this.ctx.locallySubmittedUserSignatures.clear();
 		// Keep attachments keyed by queue position: two rows can have identical text.
 		const attachments: Record<"steer" | "followUp", (readonly ImageContent[])[]> = { steer: [], followUp: [] };
@@ -2486,7 +2500,7 @@ export class InputController {
 		if (allQueued.length === 0) {
 			this.ctx.updatePendingMessagesDisplay();
 			if (options?.abort) {
-				void this.#abortInteractive();
+				void this.#abortInteractive({ preserveProcesses: options.preserveProcesses });
 			}
 			return 0;
 		}
@@ -2516,7 +2530,7 @@ export class InputController {
 		this.ctx.updatePendingMessagesDisplay();
 		if (options?.abort) {
 			this.ctx.showStatus("Restored unsent queued messages to the editor");
-			void this.#abortInteractive();
+			void this.#abortInteractive({ preserveProcesses: options.preserveProcesses });
 		}
 		return allQueued.length;
 	}

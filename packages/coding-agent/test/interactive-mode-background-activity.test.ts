@@ -291,6 +291,35 @@ describe("interactive background activity indicator", () => {
 		}
 	});
 
+	it("one Esc stops a live retry request while independent Bash and Eval keep running", async () => {
+		const response = Promise.withResolvers<void>();
+		const { requests, run, firstTool, continuedTool, terminal } = await startContinuingRun("retry", response.promise);
+		const bashRun = session.executeBash("sleep 30", undefined, { excludeFromContext: true });
+		const evalGate = Promise.withResolvers<string>();
+		const evalController = new AbortController();
+		const evalRun = session.trackEvalExecution(evalGate.promise, evalController);
+		try {
+			firstTool.resolve("first tool complete");
+			await waitFor(() => requests.length === 3 && session.isAwaitingIdle);
+			await waitFor(() => session.isBashRunning && session.isEvalRunning);
+			terminal.sendInput("\x1b");
+			await waitFor(() => !session.isAwaitingIdle);
+			expect(mode.retryLoader).toBeUndefined();
+			expect(requests).toHaveLength(3);
+			expect(session.isBashRunning).toBe(true);
+			expect(session.isEvalRunning).toBe(true);
+		} finally {
+			response.resolve();
+			session.abortBash();
+			session.abortEval();
+			evalGate.resolve("cleanup");
+			continuedTool.resolve("cleanup");
+			await bashRun;
+			await evalRun;
+			await run;
+		}
+	});
+
 	it.each([
 		"compaction",
 		"hook-veto",

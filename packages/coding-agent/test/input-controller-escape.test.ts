@@ -157,7 +157,7 @@ function createContext(options: { interruptKeys?: string[]; clearKeys?: string[]
 	const abortEval = vi.fn();
 	const abortCompaction = vi.fn();
 	const abortHandoff = vi.fn();
-	const abortRetry = vi.fn();
+	const abortRetry = vi.fn(() => true);
 	const retryNow = vi.fn();
 	const addMessageToChat = vi.fn();
 	const cancelPendingSubmission = vi.fn(() => false);
@@ -1772,6 +1772,46 @@ describe("InputController escape behavior", () => {
 		expect(spies.abortRetry).toHaveBeenCalledTimes(1);
 		expect(spies.clearEditor).not.toHaveBeenCalled();
 		expect(editor.getText()).toBe("draft during retry");
+	});
+
+	for (const processFlag of ["isBashRunning", "isEvalRunning"] as const) {
+		it(`cancels a live retry request on Esc without taking over an independent ${processFlag}`, () => {
+			const { ctx, editor, spies } = createContext();
+			Object.assign(ctx.session, {
+				isRetrying: true,
+				isStreaming: true,
+				[processFlag]: true,
+			});
+			ctx.retryLoader = {} as InteractiveModeContext["retryLoader"];
+			const controller = new InputController(ctx);
+
+			controller.setupKeyHandlers();
+			editor.setText("draft during live retry");
+			editor.onEscape?.();
+
+			expect(spies.abort).toHaveBeenCalledTimes(1);
+			expect(spies.abort).toHaveBeenCalledWith(
+				expect.objectContaining({ cause: "user_interrupt", preserveProcesses: true }),
+			);
+			expect(spies.abortRetry).not.toHaveBeenCalled();
+			expect(spies.abortBash).not.toHaveBeenCalled();
+			expect(spies.abortEval).not.toHaveBeenCalled();
+			expect(editor.getText()).toBe("draft during live retry");
+		});
+	}
+
+	it("does not consume Esc when a stale retry loader has no retry controller", () => {
+		const { ctx, inputListeners, spies } = createContext();
+		ctx.retryLoader = {} as InteractiveModeContext["retryLoader"];
+		spies.abortRetry.mockReturnValue(false);
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		const result = inputListeners[0]?.("\x1b");
+
+		expect(result).toBeUndefined();
+		expect(spies.abortRetry).toHaveBeenCalledTimes(1);
+		expect(spies.abort).not.toHaveBeenCalled();
 	});
 
 	it("globally aborts a workflow stream while a hook dialog has focus", () => {
