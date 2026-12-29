@@ -326,7 +326,12 @@ type UncertainPromptRecoveryResult =
 	| { kind: "ownership_lost" };
 type PromptPhaseOwner = PromptWaiter | "background" | undefined;
 
-type BrokerConnection = { adapter: AcpSdkAdapter; client: SdkClient; hostSessionStorageModule?: string };
+type BrokerConnection = {
+	adapter: AcpSdkAdapter;
+	client: SdkClient;
+	hostSessionStorageModule?: string;
+	hostSessionStorageIdentity?: string;
+};
 type PendingAttachment = { epoch: number; task: Promise<void> };
 
 type PromptAdmissionSettlement = { kind: "cancelled" } | { kind: "rejected"; error: AcpSdkAdapterError };
@@ -2428,10 +2433,15 @@ export class AcpAgent implements AcpAgentHandlers {
 				canonicalCwd,
 				await this.#sessionHistory(connection, params.cwd, canonicalCwd),
 				connection.hostSessionStorageModule,
+				connection.hostSessionStorageIdentity,
 			);
 		}
 		return {
-			sessions: await acpSessionInfos(page.rows, this.#knownSessionMetadata, page.hostSessionStorageModule),
+			sessions: await acpSessionInfos(page.rows, this.#knownSessionMetadata, {
+				agentDir: this.#agentDir,
+				...(page.hostSessionStorageModule ? { brokerVerifiedModule: page.hostSessionStorageModule } : {}),
+				...(page.hostSessionStorageIdentity ? { brokerVerifiedIdentity: page.hostSessionStorageIdentity } : {}),
+			}),
 			...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
 		};
 	}
@@ -2478,6 +2488,9 @@ export class AcpAgent implements AcpAgentHandlers {
 			agentDir: this.#agentDir,
 			...(cwd ? { cwd, canonicalCwd } : {}),
 			...(connection.hostSessionStorageModule ? { brokerVerifiedModule: connection.hostSessionStorageModule } : {}),
+			...(connection.hostSessionStorageIdentity
+				? { brokerVerifiedIdentity: connection.hostSessionStorageIdentity }
+				: {}),
 		});
 		const visibleScoped = scoped.filter(session => {
 			const candidate = object(session) as BrokerSession | undefined;
@@ -5476,6 +5489,9 @@ export class AcpAgent implements AcpAgentHandlers {
 					client,
 					...(discovery.hostSessionStorageModule
 						? { hostSessionStorageModule: discovery.hostSessionStorageModule }
+						: {}),
+					...(discovery.hostSessionStorageIdentity
+						? { hostSessionStorageIdentity: discovery.hostSessionStorageIdentity }
 						: {}),
 				};
 			})();

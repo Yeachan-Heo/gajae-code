@@ -25,7 +25,7 @@ import {
 import { readSessionMetadata } from "../../sdk/session-readonly/metadata";
 import { identityFor } from "../../sdk/session-readonly/scope";
 import type { SessionStorageStat } from "../../sdk/session-readonly/storage";
-import { loadHostSessionStorage } from "../../session/host-session-storage";
+import { loadHostSessionStorage, readHostSessionStorageIdentity } from "../../session/host-session-storage";
 import { isConfinedScope } from "../../session/session-confinement";
 import type { SessionStorage } from "../../session/session-storage";
 
@@ -112,20 +112,39 @@ async function scanScope(
 const HOST_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const ACP_HOST_TRANSCRIPT_HEADER_MAX_BYTES = 64 * 1024;
 
-async function loadAcpHostSessionStorage(brokerVerifiedModule?: string): Promise<SessionStorage | undefined> {
+async function loadAcpHostSessionStorage(
+	agentDir: string | undefined,
+	brokerVerifiedModule?: string,
+	brokerVerifiedIdentity?: string,
+): Promise<SessionStorage | undefined> {
+	if (brokerVerifiedModule !== undefined && agentDir === undefined)
+		throw new AcpSdkAdapterError(
+			"unavailable",
+			"Saved ACP sessions could not be listed: the broker's host session store cannot be verified without an agent directory.",
+		);
 	const loading = loadHostSessionStorage(undefined, {
 		...(brokerVerifiedModule !== undefined ? { brokerVerifiedModule } : {}),
 		failOnRejected: true,
 	});
 	if (!loading) return undefined;
+	let storage: SessionStorage;
 	try {
-		return await loading;
+		storage = await loading;
 	} catch (error) {
 		throw new AcpSdkAdapterError(
 			"unavailable",
 			`Saved ACP sessions could not be listed: ${error instanceof Error ? error.message : String(error)}`,
 		);
 	}
+	if (brokerVerifiedModule !== undefined) {
+		const observed = readHostSessionStorageIdentity(storage, agentDir!);
+		if (brokerVerifiedIdentity === undefined || observed === undefined || observed !== brokerVerifiedIdentity)
+			throw new AcpSdkAdapterError(
+				"unavailable",
+				"Saved ACP sessions could not be listed: this process does not resolve the broker's effective host session store.",
+			);
+	}
+	return storage;
 }
 
 /** Bounded header read; full transcript snapshots are never used for enumeration. */
@@ -276,8 +295,14 @@ export async function listAcpSavedTranscripts(input: {
 	canonicalCwd?: string;
 	/** Broker-verified module the connected broker published; trusted across dotenv rejection. */
 	brokerVerifiedModule?: string;
+	/** Effective-store identity the broker published for that module. */
+	brokerVerifiedIdentity?: string;
 }): Promise<AcpSavedTranscriptListing> {
-	const hostStorage = await loadAcpHostSessionStorage(input.brokerVerifiedModule);
+	const hostStorage = await loadAcpHostSessionStorage(
+		input.agentDir,
+		input.brokerVerifiedModule,
+		input.brokerVerifiedIdentity,
+	);
 	// A configured host store is authoritative: managed plaintext files are not candidates.
 	if (hostStorage)
 		return {
@@ -404,12 +429,20 @@ function oneLineTitle(text: string): string | undefined {
 export async function acpSessionInfos(
 	rows: readonly AcpSessionHistoryRow[],
 	liveMetadata: ReadonlyMap<string, { title?: string }>,
-	brokerVerifiedModule?: string,
+	options: {
+		agentDir?: string;
+		brokerVerifiedModule?: string;
+		brokerVerifiedIdentity?: string;
+	} = {},
 ): Promise<SessionInfo[]> {
 	const unnamed = rows.filter(row => !liveMetadata.get(row.sessionId)?.title && !row.title && row.transcriptPath);
 	const transcriptTitles = new Map<string, string>();
 	if (unnamed.length > 0) {
-		const hostStorage = await loadAcpHostSessionStorage(brokerVerifiedModule);
+		const hostStorage = await loadAcpHostSessionStorage(
+			options.agentDir,
+			options.brokerVerifiedModule,
+			options.brokerVerifiedIdentity,
+		);
 		for (const info of await readSessionMetadata(
 			unnamed.map(row => row.transcriptPath!),
 			hostStorage,
@@ -436,6 +469,7 @@ interface AcpSessionListSnapshot {
 	cwd: string | undefined;
 	rows: readonly AcpSessionHistoryRow[];
 	hostSessionStorageModule?: string;
+	hostSessionStorageIdentity?: string;
 	expiresAt: number;
 }
 
@@ -443,6 +477,7 @@ export interface AcpSessionListPage {
 	rows: readonly AcpSessionHistoryRow[];
 	nextCursor?: string;
 	hostSessionStorageModule?: string;
+	hostSessionStorageIdentity?: string;
 }
 
 /**
@@ -462,15 +497,21 @@ export class AcpSessionListCursors {
 		cwd: string | undefined,
 		rows: readonly AcpSessionHistoryRow[],
 		hostSessionStorageModule?: string,
+		hostSessionStorageIdentity?: string,
 	): AcpSessionListPage {
 		if (rows.length <= ACP_SESSION_PAGE_SIZE)
-			return { rows, ...(hostSessionStorageModule ? { hostSessionStorageModule } : {}) };
+			return {
+				rows,
+				...(hostSessionStorageModule ? { hostSessionStorageModule } : {}),
+				...(hostSessionStorageIdentity ? { hostSessionStorageIdentity } : {}),
+			};
 		this.#prune();
 		const token = randomUUID();
 		const snapshot: AcpSessionListSnapshot = {
 			cwd,
 			rows,
 			...(hostSessionStorageModule ? { hostSessionStorageModule } : {}),
+			...(hostSessionStorageIdentity ? { hostSessionStorageIdentity } : {}),
 			expiresAt: this.#now() + ACP_SESSION_LIST_CURSOR_TTL_MS,
 		};
 		this.#snapshots.set(token, snapshot);
@@ -510,6 +551,9 @@ export class AcpSessionListCursors {
 			rows: snapshot.rows.slice(offset, end),
 			...(end < snapshot.rows.length ? { nextCursor: `${token}.${end}` } : {}),
 			...(snapshot.hostSessionStorageModule ? { hostSessionStorageModule: snapshot.hostSessionStorageModule } : {}),
+			...(snapshot.hostSessionStorageIdentity
+				? { hostSessionStorageIdentity: snapshot.hostSessionStorageIdentity }
+				: {}),
 		};
 	}
 

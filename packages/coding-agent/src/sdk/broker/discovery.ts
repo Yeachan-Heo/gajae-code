@@ -443,6 +443,12 @@ export interface BrokerDiscovery {
 	 */
 	hostSessionStorageModule?: string;
 	/**
+	 * Effective-store identity marker read through the broker's configured host store. Absent when
+	 * no host store is configured or its backend could not be read; a caller must not reuse a
+	 * broker that cannot prove the same effective store.
+	 */
+	hostSessionStorageIdentity?: string;
+	/**
 	 * The broker was launched with host session storage configuration that was rejected or whose
 	 * provenance could not be established. Absent when unset or trusted.
 	 */

@@ -13,6 +13,7 @@ import packageJson from "../package.json" with { type: "json" };
 import { registerDirectSession } from "../src/main";
 import { AcpAgent } from "../src/modes/acp/acp-agent";
 import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
+import { listAcpSavedTranscripts } from "../src/modes/acp/session-history";
 import { brokerDiscoveryPath, writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { brokerOwnerForTest, setBrokerLaunchEnvironment } from "../src/sdk/broker/ensure";
 import {
@@ -20,7 +21,12 @@ import {
 	DEFAULT_SESSION_RETENTION_MAX_AGE_MS,
 	SessionIndex,
 } from "../src/sdk/broker/session-index";
-import { HOST_SESSION_STORAGE_MODULE_ENV, resetHostSessionStorageForTests } from "../src/session/host-session-storage";
+import {
+	ensureHostSessionStorageIdentity,
+	HOST_SESSION_STORAGE_MODULE_ENV,
+	loadHostSessionStorage,
+	resetHostSessionStorageForTests,
+} from "../src/session/host-session-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { createSessionStorage as createHostStorage } from "./fixtures/host-session-storage-module";
 import { createSessionStorage } from "./fixtures/host-session-vault-module";
@@ -162,8 +168,13 @@ type FakeBroker = { agentDir: string; requests: Array<Record<string, unknown>>; 
 async function fakeIndexBroker(
 	agentDir: string,
 	sessions: unknown[],
-	options: { hostSessionStorageModule?: string } = {},
+	options: { hostSessionStorageModule?: string; hostSessionStorageIdentity?: string } = {},
 ): Promise<FakeBroker> {
+	let hostSessionStorageIdentity = options.hostSessionStorageIdentity;
+	if (options.hostSessionStorageModule !== undefined && hostSessionStorageIdentity === undefined) {
+		const loading = loadHostSessionStorage(undefined, { brokerVerifiedModule: options.hostSessionStorageModule });
+		if (loading) hostSessionStorageIdentity = ensureHostSessionStorageIdentity(await loading, agentDir);
+	}
 	const token = "acp-history-token";
 	const fixture: FakeBroker = { agentDir, requests: [], sessions };
 	let server!: { port: number | undefined; upgrade(request: Request): boolean; stop(closeActive?: boolean): void };
@@ -201,6 +212,7 @@ async function fakeIndexBroker(
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		...(options.hostSessionStorageModule ? { hostSessionStorageModule: options.hostSessionStorageModule } : {}),
+		...(hostSessionStorageIdentity ? { hostSessionStorageIdentity } : {}),
 		exitReceipts: 1,
 		subsessions: 1,
 		ownerId: "test-owner",
@@ -270,6 +282,51 @@ test("session/list includes validated host-store transcripts for their workspace
 	const global = await acp.listSessions({});
 	expect(global.sessions.some(session => session.sessionId === sessionId)).toBe(true);
 	expect(global.sessions.some(session => session.sessionId === oversizedId)).toBe(false);
+});
+
+test("session/list refuses a broker-verified module that resolves to another effective store", async () => {
+	const { root, agentDir, cwd } = await tempRoot("gjc-acp-history-host-identity-");
+	const vaultA = path.join(root, "vault-a");
+	const vaultB = path.join(root, "vault-b");
+	await fs.mkdir(vaultA, { recursive: true });
+	await fs.mkdir(vaultB, { recursive: true });
+	const logicalRoot = path.join(agentDir, "sessions");
+	const vaultModule = path.join(import.meta.dir, "fixtures", "host-session-vault-module.ts");
+	const envNames = [HOST_SESSION_STORAGE_MODULE_ENV, "GJC_TEST_VAULT_DIR", "GJC_TEST_VAULT_LOGICAL_ROOT"] as const;
+	const previous = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
+	process.env[HOST_SESSION_STORAGE_MODULE_ENV] = vaultModule;
+	process.env.GJC_TEST_VAULT_DIR = vaultA;
+	process.env.GJC_TEST_VAULT_LOGICAL_ROOT = logicalRoot;
+	restoreEnv.push(() => {
+		for (const name of envNames) {
+			const value = previous[name];
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		resetHostSessionStorageForTests();
+	});
+	resetHostSessionStorageForTests();
+	const storage = createSessionStorage();
+	const manager = SessionManager.create(cwd, SessionManager.explicitDestination(logicalRoot), storage);
+	manager.appendMessage({ role: "user", content: "other backend history", timestamp: Date.now() });
+	await manager.ensureOnDisk();
+	await manager.flush();
+	await manager.close();
+	const loadingA = loadHostSessionStorage(undefined, { brokerVerifiedModule: vaultModule });
+	if (!loadingA) throw new Error("Expected the vault module to load");
+	const brokerIdentityA = ensureHostSessionStorageIdentity(await loadingA, agentDir);
+	if (!brokerIdentityA) throw new Error("Expected the broker store identity marker");
+	// This process now resolves the same verified module to backend B.
+	process.env.GJC_TEST_VAULT_DIR = vaultB;
+	resetHostSessionStorageForTests();
+	await expect(
+		listAcpSavedTranscripts({
+			agentDir,
+			cwd,
+			brokerVerifiedModule: vaultModule,
+			brokerVerifiedIdentity: brokerIdentityA,
+		}),
+	).rejects.toThrow("broker's effective host session store");
 });
 
 test("session/list loads a host store configured only in the broker launch environment", async () => {

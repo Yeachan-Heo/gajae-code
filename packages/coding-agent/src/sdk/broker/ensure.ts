@@ -26,8 +26,10 @@ import {
 } from "../../config/file-lock";
 import { trustedCoordinatorEnv } from "../../gjc-runtime/sidecar-bootstrap-env";
 import {
+	ensureHostSessionStorageIdentity,
 	HOST_SESSION_STORAGE_MODULE_ENV,
-	hostSessionStorageModuleSpecifiersMatch,
+	hostSessionStorageBindingsMatch,
+	loadHostSessionStorage,
 	normalizeHostSessionStorageModuleSpecifier,
 	resolveConfiguredHostSessionStorageModule,
 	setBrokerLaunchHostSessionStorageEnvironment,
@@ -757,6 +759,8 @@ export function isBrokerGenerationCompatible(discovery: BrokerDiscovery | null):
 /** Host storage configuration a caller requires the reused broker to have been launched with. */
 export interface BrokerHostSessionStorageExpectation {
 	specifier?: string;
+	/** Effective-store identity marker resolved through the caller's configured store. */
+	identity?: string;
 	rejected: boolean;
 }
 
@@ -769,9 +773,16 @@ function brokerMatchesHostStorageExpectation(
 	// bound to a trusted provider must never serve a caller whose own selection was refused.
 	if (expected.rejected) return discovery.hostSessionStorageRejected === 1;
 	if (expected.specifier === undefined)
-		return discovery.hostSessionStorageModule === undefined && discovery.hostSessionStorageRejected !== 1;
+		return (
+			discovery.hostSessionStorageModule === undefined &&
+			discovery.hostSessionStorageIdentity === undefined &&
+			discovery.hostSessionStorageRejected !== 1
+		);
 	if (discovery.hostSessionStorageModule === undefined || discovery.hostSessionStorageRejected === 1) return false;
-	return hostSessionStorageModuleSpecifiersMatch(discovery.hostSessionStorageModule, expected.specifier);
+	return hostSessionStorageBindingsMatch(
+		{ module: discovery.hostSessionStorageModule, identity: discovery.hostSessionStorageIdentity },
+		{ module: expected.specifier, identity: expected.identity },
+	);
 }
 
 /**
@@ -1020,20 +1031,38 @@ function brokerSpawnBaseEnvironment(command: SdkInternalSpawnCommand, override?:
 	);
 }
 
-function hostSessionStorageExpectation(settings: EnsureBrokerSettings): BrokerHostSessionStorageExpectation {
+async function expectedHostSessionStorageIdentity(agentDir: string, specifier: string): Promise<string | undefined> {
+	try {
+		const loading = loadHostSessionStorage(undefined, { brokerVerifiedModule: specifier });
+		if (!loading) return undefined;
+		return ensureHostSessionStorageIdentity(await loading, agentDir);
+	} catch {
+		return undefined;
+	}
+}
+
+async function hostSessionStorageExpectation(
+	settings: EnsureBrokerSettings,
+): Promise<BrokerHostSessionStorageExpectation> {
+	let expected: BrokerHostSessionStorageExpectation | undefined;
 	if (settings.verifiedHostSessionStorageModule !== undefined)
-		return { specifier: settings.verifiedHostSessionStorageModule, rejected: false };
-	if (settings.env === undefined) {
+		expected = { specifier: settings.verifiedHostSessionStorageModule, rejected: false };
+	else if (settings.env === undefined) {
 		// In-process readers resolve the store through `brokerLaunchEnvironment` first, so a
 		// launch environment set by the application demands the same store from a reused broker
 		// even when the broker spawn filter later drops the module.
 		const configured = resolveConfiguredHostSessionStorageModule();
-		if (configured.kind === "trusted") return { specifier: configured.specifier, rejected: false };
-		if (configured.kind === "rejected") return { rejected: true };
-		if (configured.kind === "unset") return { rejected: false };
+		if (configured.kind === "trusted") expected = { specifier: configured.specifier, rejected: false };
+		else if (configured.kind === "rejected") expected = { rejected: true };
+		else if (configured.kind === "unset") expected = { rejected: false };
 	}
-	const command = resolveSdkInternalSpawnCommand("broker-internal");
-	return hostSessionStorageModuleLaunchState(brokerSpawnBaseEnvironment(command, settings.env));
+	if (expected === undefined) {
+		const command = resolveSdkInternalSpawnCommand("broker-internal");
+		expected = hostSessionStorageModuleLaunchState(brokerSpawnBaseEnvironment(command, settings.env));
+	}
+	if (expected.rejected || expected.specifier === undefined) return expected;
+	const identity = await expectedHostSessionStorageIdentity(settings.agentDir, expected.specifier);
+	return { ...expected, ...(identity === undefined ? {} : { identity }) };
 }
 
 /** Drop a project-dotenv signal directory. Keep a trusted directory as the value that was accepted. */
@@ -1872,7 +1901,7 @@ export async function reconcileBrokerGenerationForStartup(
 	settings: EnsureBrokerSettings,
 	deadline = Number.POSITIVE_INFINITY,
 ): Promise<BrokerDiscovery | undefined> {
-	const expectedHostStorage = hostSessionStorageExpectation(settings);
+	const expectedHostStorage = await hostSessionStorageExpectation(settings);
 	const current = await readBrokerDiscoveryBeforeDeadline(settings.agentDir, settings.heartbeatTtlMs, deadline);
 	if (!current) return undefined;
 	if (await isBrokerReusable(current, expectedHostStorage)) return current;
@@ -1948,7 +1977,7 @@ async function ensureBrokerOnce(
 	)
 		throw new Error("broker_restart_in_progress");
 	if (initiator === "fixture-lease" && (priorOwner || existing)) throw fixtureLeaseUnavailable();
-	const expectedHostStorage = hostSessionStorageExpectation(settings);
+	const expectedHostStorage = await hostSessionStorageExpectation(settings);
 	if (priorOwner) {
 		// A retained cleanup failure fences every discovery record. Only a ready
 		// record bound to this exact child incarnation may be reused.
@@ -2356,7 +2385,7 @@ export function isBrokerAttachOnly(env: NodeJS.ProcessEnv = process.env): boolea
 }
 
 async function attachExistingBroker(settings: EnsureBrokerSettings): Promise<BrokerDiscovery> {
-	const expectedHostStorage = hostSessionStorageExpectation(settings);
+	const expectedHostStorage = await hostSessionStorageExpectation(settings);
 	const discovery = await readBrokerDiscovery(settings.agentDir, settings.heartbeatTtlMs);
 	if (discovery && (await isBrokerReusable(discovery, expectedHostStorage))) return discovery;
 	throw new SdkClientError(

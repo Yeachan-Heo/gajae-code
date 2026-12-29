@@ -2187,6 +2187,43 @@ export function brokerHostSessionStorageModule(): string | undefined {
 	);
 }
 
+/**
+ * Refuses a session operation when an indexed session holds a host-store binding that the
+ * currently configured provider or effective store cannot match. Keeps a managed filesystem
+ * duplicate from substituting for a host-store-bound transcript.
+ */
+async function retainedHostStorageBindingRefusal(
+	broker: Broker,
+	sessionId: string,
+	action: "resume" | "fork",
+): Promise<BrokerResponse | undefined> {
+	let configuredHostStorageModule: string | undefined;
+	try {
+		configuredHostStorageModule = brokerHostSessionStorageModule();
+	} catch (error) {
+		return fail("invalid_input", error instanceof Error ? error.message : String(error));
+	}
+	const configuredHostStorageIdentity =
+		configuredHostStorageModule === undefined
+			? undefined
+			: await resolveCurrentHostSessionStorageIdentity(broker.settings.agentDir);
+	const retained = broker.index.listSessions().sessions.filter(session => session.sessionId === sessionId);
+	if (
+		retained.some(
+			session =>
+				!hostSessionStorageBindingsMatch(
+					{ module: session.hostStorageModule, identity: session.hostStorageIdentity },
+					{ module: configuredHostStorageModule, identity: configuredHostStorageIdentity },
+				),
+		)
+	)
+		return fail(
+			"unavailable",
+			`Saved session is bound to a host session storage provider that does not match the configured provider or effective store; restore the bound provider to ${action}.`,
+		);
+	return undefined;
+}
+
 const hostedChildEnvironment = new Set([
 	"PATH",
 	"PATHEXT",
@@ -7109,6 +7146,8 @@ async function launchInput(
 		input.sourceSessionIdentity,
 	);
 	if ("ok" in source) return source;
+	const retainedSourceRefusal = await retainedHostStorageBindingRefusal(broker, source.id, "fork");
+	if (retainedSourceRefusal) return retainedSourceRefusal;
 	// Same read-only, bounded peek as the resume path above: refuses a confined fork source
 	// before a host is spawned with its cwd in the confined root.
 	const sourceConfined = await SessionManager.isConfinedTranscriptHeader(source.path).catch(() => true);
@@ -8628,25 +8667,8 @@ async function executeLifecycleResponse(
 				};
 			}
 			if (requestedSessionId) {
-				let configuredHostStorageModule: string | undefined;
-				try {
-					configuredHostStorageModule = brokerHostSessionStorageModule();
-				} catch (error) {
-					return fail("invalid_input", error instanceof Error ? error.message : String(error));
-				}
-				const retainedBinding = broker.index
-					.listSessions()
-					.sessions.filter(session => session.sessionId === requestedSessionId);
-				if (
-					retainedBinding.some(
-						session =>
-							!hostSessionStorageProviderBindingMatches(session.hostStorageModule, configuredHostStorageModule),
-					)
-				)
-					return fail(
-						"unavailable",
-						"Saved session is bound to a host session storage provider that does not match the configured provider; restore the bound provider to resume.",
-					);
+				const retainedRefusal = await retainedHostStorageBindingRefusal(broker, requestedSessionId, "resume");
+				if (retainedRefusal) return retainedRefusal;
 			}
 		}
 		const timing = lifecycleTiming(broker);
@@ -9692,10 +9714,19 @@ async function executeLifecycleResponse(
 			} catch (error) {
 				return fail("invalid_input", error instanceof Error ? error.message : String(error));
 			}
-			if (!hostSessionStorageProviderBindingMatches(record.hostStorageModule, configuredHostStorageModule))
+			const configuredHostStorageIdentity =
+				configuredHostStorageModule === undefined
+					? undefined
+					: await resolveCurrentHostSessionStorageIdentity(broker.settings.agentDir);
+			if (
+				!hostSessionStorageBindingsMatch(
+					{ module: record.hostStorageModule, identity: record.hostStorageIdentity },
+					{ module: configuredHostStorageModule, identity: configuredHostStorageIdentity },
+				)
+			)
 				return fail(
 					"unavailable",
-					"Saved session is bound to a host session storage provider that does not match the configured provider; restore the bound provider to finish the deletion.",
+					"Saved session is bound to a host session storage provider that does not match the configured provider or effective store; restore the bound provider to finish the deletion.",
 				);
 		}
 		const hostReceiptReplay = cleanup?.hostStorage === true;

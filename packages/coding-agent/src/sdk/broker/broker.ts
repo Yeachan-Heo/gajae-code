@@ -6357,11 +6357,12 @@ export class Broker {
 			const port = await this.#transport.start();
 			this.#throwIfStartupAborted();
 			const hostSessionStorage = resolveConfiguredHostSessionStorageModule();
+			let hostSessionStorageIdentity: string | undefined;
 			if (hostSessionStorage.kind === "trusted") {
 				const loading = loadHostSessionStorage(undefined, { failOnRejected: true });
 				if (loading) {
 					try {
-						ensureHostSessionStorageIdentity(await loading, this.settings.agentDir);
+						hostSessionStorageIdentity = ensureHostSessionStorageIdentity(await loading, this.settings.agentDir);
 					} catch {
 						// The store may be unavailable at startup; launches fail closed when it is required.
 					}
@@ -6385,7 +6386,10 @@ export class Broker {
 				filtersSessionEnv: 1,
 				...(this.settings.embeddedLaunchEnvVerified ? { filtersEmbeddedLaunchEnv: 1 as const } : {}),
 				...(hostSessionStorage.kind === "trusted"
-					? { hostSessionStorageModule: hostSessionStorage.specifier }
+					? {
+							hostSessionStorageModule: hostSessionStorage.specifier,
+							...(hostSessionStorageIdentity === undefined ? {} : { hostSessionStorageIdentity }),
+						}
 					: hostSessionStorage.kind === "unset"
 						? {}
 						: { hostSessionStorageRejected: 1 as const }),

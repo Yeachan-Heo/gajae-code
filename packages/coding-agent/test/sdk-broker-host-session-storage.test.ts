@@ -55,7 +55,12 @@ const vaultModule = path.join(import.meta.dir, "fixtures", "host-session-vault-m
 const cli = path.resolve(import.meta.dir, "../src/cli.ts");
 const ABSENT_ID = "00000000-0000-4000-8000-000000000000";
 
-async function fixture(moduleFile: string) {
+async function fixture(
+	moduleFile: string,
+	options: {
+		beforeBrokerStart?: (paths: { root: string; agentDir: string; vault: string }) => void | Promise<void>;
+	} = {},
+) {
 	const created = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-broker-host-store-"));
 	const root = await fs.realpath(created);
 	const agentDir = path.join(root, "agent");
@@ -65,6 +70,7 @@ async function fixture(moduleFile: string) {
 	process.env[HOST_SESSION_STORAGE_MODULE_ENV] = moduleFile;
 	process.env.GJC_TEST_VAULT_DIR = vault;
 	process.env.GJC_TEST_VAULT_LOGICAL_ROOT = path.join(agentDir, "sessions");
+	await options.beforeBrokerStart?.({ root, agentDir, vault });
 	const broker = new Broker({ agentDir });
 	await broker.start();
 	cleanups.push(async () => {
@@ -201,7 +207,13 @@ async function registerLiveHostRow(
 
 async function registerStaleHostRow(
 	broker: Broker,
-	input: { root: string; sessionId: string; hostStorageModule?: string; hostIncarnation?: string },
+	input: {
+		root: string;
+		sessionId: string;
+		hostStorageModule?: string;
+		hostStorageIdentity?: string;
+		hostIncarnation?: string;
+	},
 ): Promise<void> {
 	const stateRoot = path.join(input.root, ".gjc", "state");
 	const endpointPath = path.join(stateRoot, "sdk", `${input.sessionId}.json`);
@@ -225,6 +237,7 @@ async function registerStaleHostRow(
 		ts: 1,
 		...(input.hostIncarnation === undefined ? {} : { hostIncarnation: input.hostIncarnation }),
 		...(input.hostStorageModule === undefined ? {} : { hostStorageModule: input.hostStorageModule }),
+		...(input.hostStorageIdentity === undefined ? {} : { hostStorageIdentity: input.hostStorageIdentity }),
 	});
 }
 
@@ -787,6 +800,57 @@ describe("broker session.resume with a host-supplied session store", () => {
 		expect(storage.existsSync(sessionPath)).toBe(true);
 	});
 
+	it("refuses fresh deletion when the same module resolves to another effective store", async () => {
+		const { root, agentDir, vault, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(
+			root,
+			agentDir,
+			"identity-bound host transcript",
+		);
+		const identityA = await resolveCurrentHostSessionStorageIdentity(agentDir);
+		if (!identityA) throw new Error("Expected the configured store identity marker");
+		// Backend B behind the same module path carries a matching transcript copy. Without
+		// effective-store binding, a fresh delete would remove B and strand the A transcript.
+		const sessionsRoot = path.join(agentDir, "sessions");
+		const relativeTranscript = path.relative(sessionsRoot, sessionPath);
+		const backendBVault = path.join(root, "vault-b");
+		await fs.mkdir(path.dirname(path.join(backendBVault, relativeTranscript)), { recursive: true });
+		await fs.copyFile(path.join(vault, relativeTranscript), path.join(backendBVault, relativeTranscript));
+		const previousVault = process.env.GJC_TEST_VAULT_DIR;
+		await broker.stop();
+		const fresh = new Broker({ agentDir });
+		cleanups.push(async () => {
+			await fresh.stop();
+		});
+		try {
+			process.env.GJC_TEST_VAULT_DIR = backendBVault;
+			resetHostSessionStorageForTests();
+			await fresh.start();
+			const identityB = await resolveCurrentHostSessionStorageIdentity(agentDir);
+			if (!identityB) throw new Error("Expected backend B identity marker");
+			expect(identityB).not.toBe(identityA);
+			await registerStaleHostRow(fresh, {
+				root,
+				sessionId,
+				hostStorageModule: vaultModule,
+				hostStorageIdentity: identityA,
+			});
+			const response = await fresh.handleRequest(
+				"session.delete",
+				{ sessionId, sessionPath, cwd: root, target: { path: root } },
+				"bound-host-delete-other-effective-store",
+			);
+			expect(response).toMatchObject({ ok: false, error: { code: "unavailable" } });
+			expect(storage.existsSync(sessionPath)).toBe(true);
+			expect(await fs.stat(path.join(backendBVault, relativeTranscript)).catch(() => null)).not.toBeNull();
+			expect(fresh.index.listSessions().sessions.some(row => row.sessionId === sessionId)).toBe(true);
+		} finally {
+			if (previousVault === undefined) delete process.env.GJC_TEST_VAULT_DIR;
+			else process.env.GJC_TEST_VAULT_DIR = previousVault;
+			resetHostSessionStorageForTests();
+		}
+	});
+
 	it("refuses non-live resume of a host-backed session when its provider is unset", async () => {
 		const { root, agentDir, broker } = await fixture(vaultModule);
 		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "bound host resume");
@@ -816,6 +880,53 @@ describe("broker session.resume with a host-supplied session store", () => {
 			expect(launch).not.toHaveBeenCalled();
 			expect(storage.readTextSync(sessionPath)).toContain("bound host resume");
 			expect(await fs.stat(sessionPath).catch(() => null)).not.toBeNull();
+		} finally {
+			setLifecycleCommandResolverForTest(broker, undefined);
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+		}
+	});
+
+	it("refuses non-live fork of a host-backed source when its provider is unset", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { sessionId } = await saveThroughStore(root, agentDir, "bound fork source");
+		// A valid same-id/cwd managed duplicate must not substitute for the host-store source.
+		const duplicate = await saveManagedFileSession(root, agentDir, "managed fork duplicate");
+		const duplicateText = await fs.readFile(duplicate.sessionPath, "utf8");
+		const [firstLine = "", ...rest] = duplicateText.split("\n");
+		const duplicateHeader = JSON.parse(firstLine) as Record<string, unknown>;
+		duplicateHeader.id = sessionId;
+		await fs.writeFile(duplicate.sessionPath, `${JSON.stringify(duplicateHeader)}\n${rest.join("\n")}`, {
+			mode: 0o600,
+		});
+		const identity = await resolveCurrentHostSessionStorageIdentity(agentDir);
+		await registerStaleHostRow(broker, {
+			root,
+			sessionId,
+			hostStorageModule: vaultModule,
+			...(identity === undefined ? {} : { hostStorageIdentity: identity }),
+			hostIncarnation: "stale-fork-host-incarnation",
+		});
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const launch = vi.fn(() => {
+			throw new Error("provider-bound fork-source refusal must not launch a host");
+		});
+		setLifecycleCommandResolverForTest(broker, launch);
+		try {
+			const response = await broker.handleRequest(
+				"session.fork",
+				{
+					cwd: root,
+					sourceSessionId: sessionId,
+					sourceSessionPath: duplicate.sessionPath,
+					readinessTimeoutMs: 60_000,
+				},
+				"bound-host-fork-unset",
+			);
+			expect(response).toMatchObject({ ok: false, error: { code: "unavailable" } });
+			expect(launch).not.toHaveBeenCalled();
+			expect(await fs.stat(duplicate.sessionPath).catch(() => null)).not.toBeNull();
 		} finally {
 			setLifecycleCommandResolverForTest(broker, undefined);
 			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
@@ -1321,10 +1432,17 @@ describe("broker host session storage configuration reuse", () => {
 	it("replaces a compatible broker launched without the caller's configured module", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-broker-host-store-reuse-"));
 		const agentDir = path.join(root, "agent");
+		const vault = path.join(root, "vault");
+		await fs.mkdir(vault, { recursive: true });
 		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
 		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		const previousVault = process.env.GJC_TEST_VAULT_DIR;
+		const previousVaultRoot = process.env.GJC_TEST_VAULT_LOGICAL_ROOT;
 		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
 		delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		process.env.GJC_TEST_VAULT_DIR = vault;
+		process.env.GJC_TEST_VAULT_LOGICAL_ROOT = path.join(agentDir, "sessions");
+		resetHostSessionStorageForTests();
 		const incumbent = new Broker({ agentDir });
 		try {
 			const old = await incumbent.start();
@@ -1338,14 +1456,18 @@ describe("broker host session storage configuration reuse", () => {
 			const fresh = await ensureBroker({ agentDir, env });
 			expect(fresh.ownerId).not.toBe(old.ownerId);
 			expect(fresh.hostSessionStorageModule).toBe(vaultModule);
+			expect(fresh.hostSessionStorageIdentity).toBeString();
 			expect(fresh.hostSessionStorageRejected).toBeUndefined();
+			const identity = fresh.hostSessionStorageIdentity;
 			const reused = await ensureBroker({ agentDir, env });
 			expect(reused.ownerId).toBe(fresh.ownerId);
 			expect(reused.pid).toBe(fresh.pid);
-			expect(await isBrokerReusable(fresh, { specifier: vaultModule, rejected: false })).toBe(true);
+			expect(await isBrokerReusable(fresh, { specifier: vaultModule, identity, rejected: false })).toBe(true);
 			// A caller whose own selection was rejected must not reuse a broker bound to a trusted provider.
 			expect(await isBrokerReusable(fresh, { rejected: true })).toBe(false);
-			expect(await isBrokerReusable(fresh, { specifier: `${vaultModule}.other`, rejected: false })).toBe(false);
+			expect(await isBrokerReusable(fresh, { specifier: `${vaultModule}.other`, identity, rejected: false })).toBe(
+				false,
+			);
 			expect(await isBrokerReusable(old, { rejected: true })).toBe(false);
 			// An unset caller has no store to read a host-stored transcript with, so it must not
 			// attach to a broker launched with one; an unconfigured incumbent stays reusable.
@@ -1358,6 +1480,10 @@ describe("broker host session storage configuration reuse", () => {
 			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
 			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
 			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+			if (previousVault === undefined) delete process.env.GJC_TEST_VAULT_DIR;
+			else process.env.GJC_TEST_VAULT_DIR = previousVault;
+			if (previousVaultRoot === undefined) delete process.env.GJC_TEST_VAULT_LOGICAL_ROOT;
+			else process.env.GJC_TEST_VAULT_LOGICAL_ROOT = previousVaultRoot;
 			resetHostSessionStorageForTests();
 			await fs.rm(root, { recursive: true, force: true, maxRetries: 40, retryDelay: 250 });
 		}
@@ -1366,10 +1492,17 @@ describe("broker host session storage configuration reuse", () => {
 	it("reuses a broker across equivalent file URL and absolute path host-store spellings", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-broker-host-store-spelling-"));
 		const agentDir = path.join(root, "agent");
+		const vault = path.join(root, "vault");
+		await fs.mkdir(vault, { recursive: true });
 		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
 		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		const previousVault = process.env.GJC_TEST_VAULT_DIR;
+		const previousVaultRoot = process.env.GJC_TEST_VAULT_LOGICAL_ROOT;
 		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
 		delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		process.env.GJC_TEST_VAULT_DIR = vault;
+		process.env.GJC_TEST_VAULT_LOGICAL_ROOT = path.join(agentDir, "sessions");
+		resetHostSessionStorageForTests();
 		const incumbent = new Broker({ agentDir });
 		try {
 			const old = await incumbent.start();
@@ -1379,13 +1512,15 @@ describe("broker host session storage configuration reuse", () => {
 			const fresh = await ensureBroker({ agentDir, env: byUrl });
 			expect(fresh.ownerId).not.toBe(old.ownerId);
 			expect(fresh.hostSessionStorageModule).toBe(vaultModule);
+			expect(fresh.hostSessionStorageIdentity).toBeString();
+			const identity = fresh.hostSessionStorageIdentity;
 			const byPath: NodeJS.ProcessEnv = { ...process.env, [HOST_SESSION_STORAGE_MODULE_ENV]: vaultModule };
 			delete byPath.GJC_SESSION_STORAGE_MODULE_REJECTED;
 			const reused = await ensureBroker({ agentDir, env: byPath });
 			expect(reused.ownerId).toBe(fresh.ownerId);
 			expect(reused.pid).toBe(fresh.pid);
-			expect(await isBrokerReusable(fresh, { specifier: fileUrl, rejected: false })).toBe(true);
-			expect(await isBrokerReusable(fresh, { specifier: vaultModule, rejected: false })).toBe(true);
+			expect(await isBrokerReusable(fresh, { specifier: fileUrl, identity, rejected: false })).toBe(true);
+			expect(await isBrokerReusable(fresh, { specifier: vaultModule, identity, rejected: false })).toBe(true);
 		} finally {
 			await incumbent.stop().catch(() => {});
 			await shutdownPublishedBroker(agentDir).catch(() => {});
@@ -1393,6 +1528,68 @@ describe("broker host session storage configuration reuse", () => {
 			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
 			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
 			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+			if (previousVault === undefined) delete process.env.GJC_TEST_VAULT_DIR;
+			else process.env.GJC_TEST_VAULT_DIR = previousVault;
+			if (previousVaultRoot === undefined) delete process.env.GJC_TEST_VAULT_LOGICAL_ROOT;
+			else process.env.GJC_TEST_VAULT_LOGICAL_ROOT = previousVaultRoot;
+			resetHostSessionStorageForTests();
+			await fs.rm(root, { recursive: true, force: true, maxRetries: 40, retryDelay: 250 });
+		}
+	}, 60_000);
+
+	it("replaces a broker whose module resolves to another effective store", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-broker-host-store-identity-"));
+		const agentDir = path.join(root, "agent");
+		const vaultA = path.join(root, "vault-a");
+		const vaultB = path.join(root, "vault-b");
+		await fs.mkdir(vaultA, { recursive: true });
+		await fs.mkdir(vaultB, { recursive: true });
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		const previousVault = process.env.GJC_TEST_VAULT_DIR;
+		const previousVaultRoot = process.env.GJC_TEST_VAULT_LOGICAL_ROOT;
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		process.env[HOST_SESSION_STORAGE_MODULE_ENV] = vaultModule;
+		process.env.GJC_TEST_VAULT_DIR = vaultA;
+		process.env.GJC_TEST_VAULT_LOGICAL_ROOT = path.join(agentDir, "sessions");
+		resetHostSessionStorageForTests();
+		const incumbent = new Broker({ agentDir });
+		try {
+			const first = await incumbent.start();
+			expect(first.hostSessionStorageModule).toBe(vaultModule);
+			expect(first.hostSessionStorageIdentity).toBeString();
+			const identityA = first.hostSessionStorageIdentity;
+			process.env.GJC_TEST_VAULT_DIR = vaultB;
+			resetHostSessionStorageForTests();
+			const envB: NodeJS.ProcessEnv = { ...process.env, [HOST_SESSION_STORAGE_MODULE_ENV]: vaultModule };
+			delete envB.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			const fresh = await ensureBroker({ agentDir, env: envB });
+			expect(fresh.ownerId).not.toBe(first.ownerId);
+			expect(fresh.hostSessionStorageModule).toBe(vaultModule);
+			expect(fresh.hostSessionStorageIdentity).toBeString();
+			expect(fresh.hostSessionStorageIdentity).not.toBe(identityA);
+			expect(await isBrokerReusable(fresh, { specifier: vaultModule, identity: identityA, rejected: false })).toBe(
+				false,
+			);
+			expect(
+				await isBrokerReusable(fresh, {
+					specifier: vaultModule,
+					identity: fresh.hostSessionStorageIdentity,
+					rejected: false,
+				}),
+			).toBe(true);
+		} finally {
+			await incumbent.stop().catch(() => {});
+			await shutdownPublishedBroker(agentDir).catch(() => {});
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+			if (previousVault === undefined) delete process.env.GJC_TEST_VAULT_DIR;
+			else process.env.GJC_TEST_VAULT_DIR = previousVault;
+			if (previousVaultRoot === undefined) delete process.env.GJC_TEST_VAULT_LOGICAL_ROOT;
+			else process.env.GJC_TEST_VAULT_LOGICAL_ROOT = previousVaultRoot;
 			resetHostSessionStorageForTests();
 			await fs.rm(root, { recursive: true, force: true, maxRetries: 40, retryDelay: 250 });
 		}
@@ -1499,11 +1696,14 @@ describe("broker host session storage provider configuration", () => {
 
 	it("keeps the broker's store when the target project dotenv declares another root", async () => {
 		const previousRoot = process.env.SESSION_STORE_ROOT;
-		const { root, agentDir, broker } = await fixture(vaultModule);
-		const brokerVault = path.join(root, "broker-vault");
+		const { root, agentDir, broker } = await fixture(vaultModule, {
+			async beforeBrokerStart({ root: fixtureRoot }) {
+				await fs.mkdir(path.join(fixtureRoot, "broker-vault"), { recursive: true });
+				process.env.SESSION_STORE_ROOT = path.join(fixtureRoot, "broker-vault");
+			},
+		});
 		const targetVault = path.join(root, "target-vault");
 		await fs.mkdir(targetVault, { recursive: true });
-		process.env.SESSION_STORE_ROOT = brokerVault;
 		cleanups.push(async () => {
 			if (previousRoot === undefined) delete process.env.SESSION_STORE_ROOT;
 			else process.env.SESSION_STORE_ROOT = previousRoot;
