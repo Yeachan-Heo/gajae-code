@@ -153,6 +153,43 @@ describe("claudeUsageProvider retry contract", () => {
 		expect(retryWait.mock.calls[0]?.[0]).toBe(60_000);
 	});
 
+	it("gives up at once when Retry-After outlasts the request deadline", async () => {
+		let attempt = 0;
+		const retryWait = vi.fn(async (_delayMs: number, _signal?: AbortSignal) => {});
+		const fetchMock = (async () => {
+			attempt += 1;
+			return jsonResponse(429, { error: "rate_limited" }, { "retry-after": "60" });
+		}) as unknown as typeof fetch;
+
+		const warn = vi.fn();
+		const report = await claudeUsageProvider.fetchUsage(
+			{ ...baseParams(), deadlineAt: Date.now() + 10_000 },
+			{ ...makeContext(fetchMock, retryWait), logger: { debug: vi.fn(), warn } },
+		);
+		expect(report).toBeNull();
+		expect(warn).toHaveBeenCalledWith("Claude usage fetch failed", expect.objectContaining({ willRetry: false }));
+		expect(retryWait).not.toHaveBeenCalled();
+		expect(attempt).toBe(1);
+	});
+
+	it("still retries when Retry-After fits before the request deadline", async () => {
+		let attempt = 0;
+		const retryWait = vi.fn(async (_delayMs: number, _signal?: AbortSignal) => {});
+		const fetchMock = (async () => {
+			attempt += 1;
+			if (attempt === 1) return jsonResponse(429, { error: "rate_limited" }, { "retry-after": "1" });
+			return jsonResponse(200, VALID_PAYLOAD);
+		}) as unknown as typeof fetch;
+
+		const report = await claudeUsageProvider.fetchUsage(
+			{ ...baseParams(), deadlineAt: Date.now() + 10_000 },
+			makeContext(fetchMock, retryWait),
+		);
+		expect(report?.limits[0]?.amount.used).toBe(42);
+		expect(retryWait).toHaveBeenCalledTimes(1);
+		expect(attempt).toBe(2);
+	});
+
 	it("ignores a negative Retry-After and never sleeps negatively", async () => {
 		let attempt = 0;
 		const retryWait = vi.fn(async (_delayMs: number, _signal?: AbortSignal) => {});
