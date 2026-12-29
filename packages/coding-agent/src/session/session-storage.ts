@@ -1065,6 +1065,18 @@ function isLiveNeighborTranscriptArtifactsDirectory(pathname: string): boolean {
 	return !neighbor.isSymbolicLink() && neighbor.isFile();
 }
 
+// Persist the requested owner spelling so journal and cleanup checks remain
+// literal. A folded directory entry alone is not file authority on Windows.
+function captureSpillAlias(candidate: string, requested: string): SessionDerivedFileIdentity | undefined {
+	if (isLiveNeighborTranscriptArtifactsDirectory(candidate)) return undefined;
+	const identity = captureRegularFileIdentity(requested);
+	if (identity && requested !== candidate) {
+		const listed = fs.lstatSync(candidate, { bigint: true });
+		if (listed.dev !== identity.dev || listed.ino !== identity.ino) return undefined;
+	}
+	return identity;
+}
+
 function spillBirthtime(stat: fs.BigIntStats): bigint | undefined {
 	return typeof stat.birthtimeNs === "bigint" && stat.birthtimeNs > 0n ? stat.birthtimeNs : undefined;
 }
@@ -4055,22 +4067,20 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			};
 		}
 		const transcriptBase = path.basename(resolved);
-		const spillBasePrefix = `${transcriptBase}.spill.`;
-		const caseInsensitiveSpillPaths = process.platform === "win32";
+		const isSpill = deletionPrefixMatcher(`${transcriptBase}.spill.`);
 		let listed: string[];
 		try {
 			// Unlike transcript inventory, capture must see non-files and hidden names.
 			// Match literally, even when the transcript name contains glob syntax.
 			listed = fs
 				.readdirSync(directory)
-				.filter(name => spillNamespaceStartsWith(name, spillBasePrefix, caseInsensitiveSpillPaths))
+				.filter(isSpill)
 				.map(name => path.join(directory, name));
 		} catch (error) {
 			throw new SessionDeleteVerificationError("stat", "Derived artifact listing failed", {
 				cause: toError(error),
 			});
 		}
-		const spillPrefix = `${resolved}.spill.`;
 		const reserved = new Set<string>([resolved, artifactsDir]);
 		const allocatePlannedQuarantinePath = (): string => {
 			for (;;) {
@@ -4088,13 +4098,8 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					"containment",
 					"Derived artifact listing escaped the transcript parent",
 				);
-			if (
-				!spillNamespaceStartsWith(resolvedCandidate, spillPrefix, caseInsensitiveSpillPaths) ||
-				!isDerivedSessionMemoryFile(resolvedCandidate, transcriptBase, {
-					caseInsensitive: caseInsensitiveSpillPaths,
-				})
-			)
-				continue;
+			const requested = resolved + resolvedCandidate.slice(resolved.length);
+			if (!isDerivedSessionMemoryFile(requested, transcriptBase)) continue;
 			// Windows directories can be case-sensitive. A folded match is only a
 			// candidate until its transcript spelling names the same live file.
 			const ownerPath = resolvedCandidate.slice(0, resolved.length);
@@ -4111,14 +4116,11 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				if (!owner.isFile() || owner.dev !== transcriptIdentity.dev || owner.ino !== transcriptIdentity.ino)
 					continue;
 			}
-			// A neighboring transcript's artifact directory (`<other>.jsonl` stripped)
-			// can share our spill prefix; it belongs to that live transcript.
-			if (isLiveNeighborTranscriptArtifactsDirectory(resolvedCandidate)) continue;
-			const identity = captureRegularFileIdentity(resolvedCandidate);
+			const identity = captureSpillAlias(resolvedCandidate, requested);
 			if (!identity) continue;
 			const plannedQuarantinePath = allocatePlannedQuarantinePath();
-			reserved.add(resolvedCandidate);
-			spillFiles.push({ path: resolvedCandidate, identity, plannedQuarantinePath });
+			reserved.add(requested);
+			spillFiles.push({ path: requested, identity, plannedQuarantinePath });
 		}
 		let parentAfter: fs.BigIntStats;
 		try {
@@ -4737,19 +4739,9 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					if (!isSpill(name)) continue;
 					const candidate = path.join(directory, name);
 					const requested = path.join(directory, prefix + name.slice(prefix.length));
-					if (
-						!isDerivedSessionMemoryFile(requested, sessionPath) ||
-						isLiveNeighborTranscriptArtifactsDirectory(candidate)
-					)
-						continue;
-					// Windows directories can opt into case sensitivity. Without the
-					// transcript, prove the alias against the spill itself instead.
-					const identity = captureRegularFileIdentity(requested);
+					if (!isDerivedSessionMemoryFile(requested, sessionPath)) continue;
+					const identity = captureSpillAlias(candidate, requested);
 					if (!identity) continue;
-					if (requested !== candidate) {
-						const listed = fs.lstatSync(candidate, { bigint: true });
-						if (listed.dev !== identity.dev || listed.ino !== identity.ino) continue;
-					}
 					spills.push({
 						path: requested,
 						identity,

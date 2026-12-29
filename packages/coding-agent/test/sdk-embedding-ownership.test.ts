@@ -295,6 +295,31 @@ test("managed deletion removes derived spill sidecars without touching unrelated
 	expect(await fs.readFile(unrelated, "utf8")).toBe("keep");
 });
 
+test.each([
+	["Session", "session"],
+	// Final sigma and ordinary sigma stay distinct under JS lowercase.
+	["Ος", "οσ"],
+])("managed deletion recognizes a live Windows ordinal spill alias (%s, %s)", async (owner, spelling) => {
+	const { file: original, sessionId } = await transcript();
+	const directory = path.dirname(original);
+	const file = path.join(directory, `${owner}.jsonl`);
+	await fs.rename(original, file);
+	const listed = path.join(directory, `${spelling}.jsonl.spill.capture-alias`);
+	const requested = `${file}.spill.capture-alias`;
+	await Bun.write(listed, "listed");
+	const alias = await exists(requested);
+	if (!alias) await Bun.write(requested, "owned");
+	const remove = () => deleteEmbeddedSession(file, { expectedSessionId: sessionId, managed: true });
+	await remove();
+	expect(await exists(file)).toBe(false);
+	if (!alias) expect(await exists(requested)).toBe(false);
+	if (process.platform === "win32" && alias) expect(await exists(listed)).toBe(false);
+	else expect(await Bun.file(listed).text()).toBe("listed");
+	await Bun.write(listed, "successor");
+	await remove();
+	expect(await Bun.file(listed).text()).toBe("successor");
+});
+
 test.each([false, true])("rejects a dangling transcript link without cleaning siblings (managed=%s)", async managed => {
 	const { file, sessionId } = await transcript();
 	await fs.unlink(file);
@@ -642,7 +667,8 @@ test("explicit absent-path deletion still removes stale artifacts and sidecars w
 
 test.each([
 	["Session", "session"],
-	["ΟΣ", "οσ"],
+	// Final sigma and ordinary sigma stay distinct under JS lowercase.
+	["Ος", "οσ"],
 ])("absent-path deletion accepts a folded spill only for a Windows file alias (%s, %s)", async (requested, stored) => {
 	const { cwd, sessionId } = await transcript();
 	const file = path.join(cwd, `${requested}.jsonl`);
