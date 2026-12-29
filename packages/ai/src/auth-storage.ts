@@ -10606,140 +10606,222 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
+	#isSchemaCurrent(): boolean {
+		const objects = this.#withStatement(
+			"SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')",
+			statement => statement.all() as Array<{ type: string; name: string }>,
+		);
+		const present = new Set<string>();
+		for (const row of objects) {
+			present.add(`${row.type}:${row.name}`);
+		}
+		const requiredObjects = [
+			"table:auth_schema_version",
+			"table:cache",
+			"table:oauth_refresh_leases",
+			"table:auth_broker_local_providers",
+			"table:auth_broker_local_provider_scopes",
+			"table:auth_broker_incarnation",
+			"table:auth_broker_local_credentials",
+			"table:auth_broker_pending_revocations",
+			"table:auth_broker_fallback_intents",
+			"table:auth_broker_fallback_pin_reconciliations",
+			"table:oauth_rejected_refresh_attempts",
+			"table:auth_credentials",
+			"index:idx_cache_expires",
+			"index:idx_oauth_refresh_leases_expires",
+			"index:idx_auth_broker_local_credentials_provider",
+			"index:idx_auth_broker_local_credentials_identity",
+			"index:idx_auth_broker_pending_revocations_authority",
+			"index:idx_auth_broker_fallback_intents_authority",
+			"index:idx_auth_broker_fallback_pin_reconciliations_authority",
+			"index:idx_auth_provider",
+			"index:idx_auth_provider_identity",
+			"trigger:reject_indeterminate_oauth_lease_insert",
+			"trigger:reject_indeterminate_oauth_lease_update",
+			"trigger:retire_oauth_rejected_refresh_attempt_on_complete",
+			"trigger:retire_oauth_rejected_refresh_attempt_on_complete_local",
+		];
+		for (const required of requiredObjects) {
+			if (!present.has(required)) return false;
+		}
+		if (this.#readAuthSchemaVersion() !== AUTH_SCHEMA_VERSION) return false;
+		const localSeq = this.#withStatement(
+			`SELECT seq FROM sqlite_sequence WHERE name = '${BROKER_LOCAL_CREDENTIALS_TABLE}'`,
+			statement => {
+				const row = statement.get() as { seq?: number } | undefined;
+				return typeof row?.seq === "number" ? row.seq : null;
+			},
+		);
+		if (localSeq === null || localSeq < BROKER_LOCAL_CREDENTIAL_ID_BASE) return false;
+		const missingIdentityKey = this.#withStatement(
+			"SELECT 1 AS present FROM auth_credentials WHERE identity_key IS NULL LIMIT 1",
+			statement => (statement.get() as { present?: number } | undefined)?.present === 1,
+		);
+		if (missingIdentityKey) return false;
+		const missingBrokerScope = this.#withStatement(
+			`SELECT 1 AS present FROM auth_broker_local_providers p
+			 WHERE NOT EXISTS (
+				SELECT 1 FROM auth_broker_local_provider_scopes s
+				WHERE s.broker_authority = p.broker_authority AND s.provider = p.provider
+			 )
+			 LIMIT 1`,
+			statement => (statement.get() as { present?: number } | undefined)?.present === 1,
+		);
+		return !missingBrokerScope;
+	}
+
 	#initializeSchema(): void {
 		// Apply busy_timeout FIRST: `PRAGMA journal_mode=WAL` needs a brief
 		// exclusive lock, and without an active busy_timeout a concurrent writer
 		// makes it fail immediately with SQLITE_BUSY (deterministic on Windows,
 		// where file locks are mandatory).
 		this.#db.run("PRAGMA busy_timeout=5000");
-		this.#db.run(`
-			PRAGMA journal_mode=WAL;
-			PRAGMA synchronous=NORMAL;
-			CREATE TABLE IF NOT EXISTS auth_schema_version (
-				id INTEGER PRIMARY KEY CHECK (id = 1),
-				version INTEGER NOT NULL
-			);
-			CREATE TABLE IF NOT EXISTS cache (
-				key TEXT PRIMARY KEY,
-				value TEXT NOT NULL,
-				expires_at INTEGER NOT NULL
-			);
-			CREATE INDEX IF NOT EXISTS idx_cache_expires ON cache(expires_at);
-			CREATE TABLE IF NOT EXISTS oauth_refresh_leases (
-				credential_id INTEGER PRIMARY KEY,
-				owner TEXT NOT NULL,
-				token_fingerprint TEXT NOT NULL,
-				expires_at INTEGER NOT NULL
-			);
-			CREATE INDEX IF NOT EXISTS idx_oauth_refresh_leases_expires ON oauth_refresh_leases(expires_at);
-			CREATE TABLE IF NOT EXISTS auth_broker_local_providers (
-				broker_authority TEXT NOT NULL,
-				provider TEXT NOT NULL,
-				created_at INTEGER NOT NULL,
-				PRIMARY KEY (broker_authority, provider)
-			);
-			CREATE TABLE IF NOT EXISTS auth_broker_local_provider_scopes (
-				broker_authority TEXT NOT NULL,
-				provider TEXT NOT NULL,
-				created_at INTEGER NOT NULL,
-				PRIMARY KEY (broker_authority, provider)
-			);
-			CREATE TABLE IF NOT EXISTS auth_broker_incarnation (
-				id INTEGER PRIMARY KEY CHECK (id = 1),
-				incarnation TEXT NOT NULL,
-				created_at INTEGER NOT NULL
-			);
-			CREATE TABLE IF NOT EXISTS auth_broker_local_credentials (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				provider TEXT NOT NULL,
-				credential_type TEXT NOT NULL,
-				data TEXT NOT NULL,
-				disabled_cause TEXT DEFAULT NULL,
-				identity_key TEXT DEFAULT NULL,
-				revision INTEGER NOT NULL DEFAULT 1,
-				created_at INTEGER NOT NULL DEFAULT (${SQLITE_NOW_EPOCH}),
-				updated_at INTEGER NOT NULL DEFAULT (${SQLITE_NOW_EPOCH})
-			);
-			CREATE INDEX IF NOT EXISTS idx_auth_broker_local_credentials_provider ON auth_broker_local_credentials(provider);
-			CREATE INDEX IF NOT EXISTS idx_auth_broker_local_credentials_identity ON auth_broker_local_credentials(provider, identity_key) WHERE identity_key IS NOT NULL;
-			CREATE TABLE IF NOT EXISTS auth_broker_pending_revocations (
-				broker_authority TEXT NOT NULL,
-				provider TEXT NOT NULL,
-				broker_credential_id INTEGER NOT NULL,
-				created_at INTEGER NOT NULL,
-				PRIMARY KEY (broker_authority, provider, broker_credential_id)
-			);
-			CREATE INDEX IF NOT EXISTS idx_auth_broker_pending_revocations_authority ON auth_broker_pending_revocations(broker_authority);
-			CREATE TABLE IF NOT EXISTS auth_broker_fallback_intents (
-				broker_authority TEXT NOT NULL,
-				provider TEXT NOT NULL,
-				owner TEXT,
-				mode TEXT NOT NULL CHECK (mode IN ('upsert', 'replace')),
-				credentials_json TEXT NOT NULL,
-				created_at INTEGER NOT NULL,
-				PRIMARY KEY (broker_authority, provider)
-			);
-			CREATE INDEX IF NOT EXISTS idx_auth_broker_fallback_intents_authority ON auth_broker_fallback_intents(broker_authority);
-			CREATE TABLE IF NOT EXISTS auth_broker_fallback_pin_reconciliations (
-				broker_authority TEXT NOT NULL,
-				provider TEXT NOT NULL,
-				broker_credential_id INTEGER NOT NULL,
-				broker_incarnation TEXT NOT NULL,
-				selector_kind TEXT NOT NULL CHECK (selector_kind IN ('email', 'account', 'org')),
-				selector_value TEXT NOT NULL,
-				created_at INTEGER NOT NULL,
-				PRIMARY KEY (broker_authority, provider, broker_credential_id, broker_incarnation)
-			);
-			CREATE INDEX IF NOT EXISTS idx_auth_broker_fallback_pin_reconciliations_authority ON auth_broker_fallback_pin_reconciliations(broker_authority);
-			CREATE TABLE IF NOT EXISTS oauth_rejected_refresh_attempts (
-				credential_id INTEGER PRIMARY KEY,
-				token_fingerprint TEXT NOT NULL
-			);
-			-- Enforce the fence for already-running base-version SQLite claimers,
-			-- which do not read the marker. Known-outcome completion needs no lease write.
-			CREATE TRIGGER IF NOT EXISTS reject_indeterminate_oauth_lease_insert
-			BEFORE INSERT ON oauth_refresh_leases
-			WHEN EXISTS (SELECT 1 FROM oauth_rejected_refresh_attempts
-				WHERE credential_id = NEW.credential_id AND token_fingerprint = NEW.token_fingerprint)
-			BEGIN
-				SELECT RAISE(ABORT, 'OAuth refresh outcome is indeterminate; sign in again before reusing this credential');
-			END;
-			CREATE TRIGGER IF NOT EXISTS reject_indeterminate_oauth_lease_update
-			BEFORE UPDATE ON oauth_refresh_leases
-			WHEN (NEW.expires_at > OLD.expires_at OR NEW.owner != OLD.owner OR NEW.token_fingerprint != OLD.token_fingerprint)
-			AND EXISTS (SELECT 1 FROM oauth_rejected_refresh_attempts
-				WHERE credential_id = NEW.credential_id AND token_fingerprint = NEW.token_fingerprint)
-			BEGIN
-				SELECT RAISE(ABORT, 'OAuth refresh outcome is indeterminate; sign in again before reusing this credential');
-			END;
-		`);
-		this.#seedBrokerLocalCredentialSequence();
+		const journalMode = this.#withStatement("PRAGMA journal_mode", statement => {
+			const row = statement.get() as { journal_mode?: string } | undefined;
+			return row?.journal_mode?.toLowerCase();
+		});
+		if (journalMode !== "wal") {
+			this.#db.run("PRAGMA journal_mode=WAL");
+		}
+		this.#db.run("PRAGMA synchronous=NORMAL");
 
-		if (!this.#authCredentialsTableExists()) {
-			this.#createAuthCredentialsTable();
-			this.#createOAuthRefreshCompletionTrigger();
-			this.#writeAuthSchemaVersion(AUTH_SCHEMA_VERSION);
+		if (this.#isSchemaCurrent()) {
 			return;
 		}
 
-		const schemaVersion = this.#readAuthSchemaVersion() ?? this.#inferAuthSchemaVersion();
-		const shouldWriteSchemaVersion = schemaVersion <= AUTH_SCHEMA_VERSION;
-		if (schemaVersion > AUTH_SCHEMA_VERSION) {
-			logger.warn("SqliteAuthCredentialStore schema version mismatch", {
-				current: schemaVersion,
-				expected: AUTH_SCHEMA_VERSION,
-			});
-		} else if (schemaVersion < AUTH_SCHEMA_VERSION) {
-			this.#migrateAuthSchema(schemaVersion);
-		}
+		// Wrap all schema DDL, migrations, seeds, and backfills in a single
+		// IMMEDIATE transaction so initialization/migration performs one fsync
+		// instead of one per statement and serializes concurrent openers.
+		const initializeInTransaction = this.#db.transaction(() => {
+			this.#db.run(`
+				CREATE TABLE IF NOT EXISTS auth_schema_version (
+					id INTEGER PRIMARY KEY CHECK (id = 1),
+					version INTEGER NOT NULL
+				);
+				CREATE TABLE IF NOT EXISTS cache (
+					key TEXT PRIMARY KEY,
+					value TEXT NOT NULL,
+					expires_at INTEGER NOT NULL
+				);
+				CREATE INDEX IF NOT EXISTS idx_cache_expires ON cache(expires_at);
+				CREATE TABLE IF NOT EXISTS oauth_refresh_leases (
+					credential_id INTEGER PRIMARY KEY,
+					owner TEXT NOT NULL,
+					token_fingerprint TEXT NOT NULL,
+					expires_at INTEGER NOT NULL
+				);
+				CREATE INDEX IF NOT EXISTS idx_oauth_refresh_leases_expires ON oauth_refresh_leases(expires_at);
+				CREATE TABLE IF NOT EXISTS auth_broker_local_providers (
+					broker_authority TEXT NOT NULL,
+					provider TEXT NOT NULL,
+					created_at INTEGER NOT NULL,
+					PRIMARY KEY (broker_authority, provider)
+				);
+				CREATE TABLE IF NOT EXISTS auth_broker_local_provider_scopes (
+					broker_authority TEXT NOT NULL,
+					provider TEXT NOT NULL,
+					created_at INTEGER NOT NULL,
+					PRIMARY KEY (broker_authority, provider)
+				);
+				CREATE TABLE IF NOT EXISTS auth_broker_incarnation (
+					id INTEGER PRIMARY KEY CHECK (id = 1),
+					incarnation TEXT NOT NULL,
+					created_at INTEGER NOT NULL
+				);
+				CREATE TABLE IF NOT EXISTS auth_broker_local_credentials (
+					id INTEGER PRIMARY KEY AUTOINCREMENT,
+					provider TEXT NOT NULL,
+					credential_type TEXT NOT NULL,
+					data TEXT NOT NULL,
+					disabled_cause TEXT DEFAULT NULL,
+					identity_key TEXT DEFAULT NULL,
+					revision INTEGER NOT NULL DEFAULT 1,
+					created_at INTEGER NOT NULL DEFAULT (${SQLITE_NOW_EPOCH}),
+					updated_at INTEGER NOT NULL DEFAULT (${SQLITE_NOW_EPOCH})
+				);
+				CREATE INDEX IF NOT EXISTS idx_auth_broker_local_credentials_provider ON auth_broker_local_credentials(provider);
+				CREATE INDEX IF NOT EXISTS idx_auth_broker_local_credentials_identity ON auth_broker_local_credentials(provider, identity_key) WHERE identity_key IS NOT NULL;
+				CREATE TABLE IF NOT EXISTS auth_broker_pending_revocations (
+					broker_authority TEXT NOT NULL,
+					provider TEXT NOT NULL,
+					broker_credential_id INTEGER NOT NULL,
+					created_at INTEGER NOT NULL,
+					PRIMARY KEY (broker_authority, provider, broker_credential_id)
+				);
+				CREATE INDEX IF NOT EXISTS idx_auth_broker_pending_revocations_authority ON auth_broker_pending_revocations(broker_authority);
+				CREATE TABLE IF NOT EXISTS auth_broker_fallback_intents (
+					broker_authority TEXT NOT NULL,
+					provider TEXT NOT NULL,
+					owner TEXT,
+					mode TEXT NOT NULL CHECK (mode IN ('upsert', 'replace')),
+					credentials_json TEXT NOT NULL,
+					created_at INTEGER NOT NULL,
+					PRIMARY KEY (broker_authority, provider)
+				);
+				CREATE INDEX IF NOT EXISTS idx_auth_broker_fallback_intents_authority ON auth_broker_fallback_intents(broker_authority);
+				CREATE TABLE IF NOT EXISTS auth_broker_fallback_pin_reconciliations (
+					broker_authority TEXT NOT NULL,
+					provider TEXT NOT NULL,
+					broker_credential_id INTEGER NOT NULL,
+					broker_incarnation TEXT NOT NULL,
+					selector_kind TEXT NOT NULL CHECK (selector_kind IN ('email', 'account', 'org')),
+					selector_value TEXT NOT NULL,
+					created_at INTEGER NOT NULL,
+					PRIMARY KEY (broker_authority, provider, broker_credential_id, broker_incarnation)
+				);
+				CREATE INDEX IF NOT EXISTS idx_auth_broker_fallback_pin_reconciliations_authority ON auth_broker_fallback_pin_reconciliations(broker_authority);
+				CREATE TABLE IF NOT EXISTS oauth_rejected_refresh_attempts (
+					credential_id INTEGER PRIMARY KEY,
+					token_fingerprint TEXT NOT NULL
+				);
+				-- Enforce the fence for already-running base-version SQLite claimers,
+				-- which do not read the marker. Known-outcome completion needs no lease write.
+				CREATE TRIGGER IF NOT EXISTS reject_indeterminate_oauth_lease_insert
+				BEFORE INSERT ON oauth_refresh_leases
+				WHEN EXISTS (SELECT 1 FROM oauth_rejected_refresh_attempts
+					WHERE credential_id = NEW.credential_id AND token_fingerprint = NEW.token_fingerprint)
+				BEGIN
+					SELECT RAISE(ABORT, 'OAuth refresh outcome is indeterminate; sign in again before reusing this credential');
+				END;
+				CREATE TRIGGER IF NOT EXISTS reject_indeterminate_oauth_lease_update
+				BEFORE UPDATE ON oauth_refresh_leases
+				WHEN (NEW.expires_at > OLD.expires_at OR NEW.owner != OLD.owner OR NEW.token_fingerprint != OLD.token_fingerprint)
+				AND EXISTS (SELECT 1 FROM oauth_rejected_refresh_attempts
+					WHERE credential_id = NEW.credential_id AND token_fingerprint = NEW.token_fingerprint)
+				BEGIN
+					SELECT RAISE(ABORT, 'OAuth refresh outcome is indeterminate; sign in again before reusing this credential');
+				END;
+			`);
+			this.#seedBrokerLocalCredentialSequence();
 
-		this.#createAuthCredentialIndexes();
-		this.#createOAuthRefreshCompletionTrigger();
-		this.#backfillCredentialIdentityKeys();
-		this.#backfillBrokerLocalProviderScopes();
-		if (shouldWriteSchemaVersion) {
-			this.#writeAuthSchemaVersion(AUTH_SCHEMA_VERSION);
-		}
+			if (!this.#authCredentialsTableExists()) {
+				this.#createAuthCredentialsTable();
+				this.#createOAuthRefreshCompletionTrigger();
+				this.#writeAuthSchemaVersion(AUTH_SCHEMA_VERSION);
+				return;
+			}
+
+			const schemaVersion = this.#readAuthSchemaVersion() ?? this.#inferAuthSchemaVersion();
+			const shouldWriteSchemaVersion = schemaVersion <= AUTH_SCHEMA_VERSION;
+			if (schemaVersion > AUTH_SCHEMA_VERSION) {
+				logger.warn("SqliteAuthCredentialStore schema version mismatch", {
+					current: schemaVersion,
+					expected: AUTH_SCHEMA_VERSION,
+				});
+			} else if (schemaVersion < AUTH_SCHEMA_VERSION) {
+				this.#migrateAuthSchema(schemaVersion);
+			}
+
+			this.#createAuthCredentialIndexes();
+			this.#createOAuthRefreshCompletionTrigger();
+			this.#backfillCredentialIdentityKeys();
+			this.#backfillBrokerLocalProviderScopes();
+			if (shouldWriteSchemaVersion) {
+				this.#writeAuthSchemaVersion(AUTH_SCHEMA_VERSION);
+			}
+		});
+		initializeInTransaction.immediate();
 	}
 
 	#authCredentialsTableExists(): boolean {
