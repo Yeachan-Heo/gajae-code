@@ -632,6 +632,80 @@ describe("AgentSession managed fallback attempt transaction", () => {
 		expect(isLocalDispatchRefusalMessage(assistants[0])).toBe(true);
 	});
 
+	it("stops repeated admission-rejected tool batches without retrying or switching models", async () => {
+		const calls: string[] = [];
+		const executed: string[] = [];
+		const tool: AgentTool = {
+			name: "read",
+			label: "Read",
+			description: "Reads a fixture",
+			parameters: z.object({}),
+			execute: async () => {
+				executed.push("read");
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		};
+		const { primary } = createSession(
+			(model, context, options) => {
+				calls.push(selector(model));
+				// Keep the test bounded if the breaker regresses and the session retries.
+				if (calls.length > 8) {
+					return createMockModel({ responses: [{ content: ["runaway guard"] }] }).stream(model, context, options);
+				}
+				options?.onPayloadObserved?.({
+					tools: [{ type: "function", function: { name: "proxy_read" } }],
+				});
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					const message: AssistantMessage = {
+						role: "assistant",
+						content: [
+							{
+								type: "toolCall",
+								id: `call-${calls.length}`,
+								name: "read",
+								arguments: {},
+							},
+						],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "toolUse",
+						timestamp: Date.now(),
+					};
+					stream.push({ type: "start", partial: message });
+					stream.push({ type: "done", reason: "toolUse", message });
+				});
+				return stream;
+			},
+			3,
+			{ tools: [tool] },
+		);
+
+		await session!.prompt("stop on repeated rejected tool calls");
+		await session!.waitForIdle();
+
+		expect(calls).toEqual([selector(primary), selector(primary)]);
+		expect(executed).toEqual([]);
+		const assistants = session!.messages.filter(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		const terminal = assistants.at(-1);
+		expect(terminal).toMatchObject({
+			stopReason: "error",
+			errorMessage: expect.stringContaining("rejected by tool admission"),
+		});
+		expect(isLocalDispatchRefusalMessage(terminal)).toBe(true);
+	});
+
 	it("treats an unauthenticated local_dispatch_refusal label as an ordinary provider failure", async () => {
 		const calls: string[] = [];
 		createSession((model, context, options) => {

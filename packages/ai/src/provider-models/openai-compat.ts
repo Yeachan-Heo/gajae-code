@@ -1891,8 +1891,12 @@ export function veniceModelManagerOptions(
 				mapModel: (entry, defaults) => {
 					const reference = veniceModelReference(entry, defaults, references.get(defaults.id));
 					const model = mapWithBundledReference(entry, defaults, reference);
+					const spec = entry.model_spec;
+					const capabilities = isRecord(spec) ? spec.capabilities : undefined;
+					const supportsVision = isRecord(capabilities) && capabilities.supportsVision === true;
 					return {
 						...model,
+						input: supportsVision ? ["text", "image"] : model.input,
 						compat: { ...model.compat, supportsUsageInStreaming: false },
 					};
 				},
