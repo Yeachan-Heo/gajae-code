@@ -464,6 +464,32 @@ async function writeLegacyVerifiedPendingCleanup(
 	return { tombstones, tombstonePath, plannedTranscriptPath, completedPath };
 }
 
+async function writeLegacyCompletedCleanup(
+	scope: ManagedScope,
+	file: string,
+	id: string,
+	cwd: string,
+	identity: SessionStorageFileIdentity,
+) {
+	const fixture = await writeLegacyVerifiedPendingCleanup(scope, file, id, cwd, identity);
+	const entry = retiredTargetEntry(file, id, cwd, identity);
+	const target = { path: file, sessionId: id, cwd, identity: { ...entry.identity, sessionId: id } };
+	await fs.unlink(file);
+	await fs.writeFile(
+		fixture.completedPath,
+		`${JSON.stringify({
+			schemaVersion: 1,
+			state: "cleanup_completed",
+			scope: scopeDigest(scope.platform, scope.canonicalCwd),
+			tombstone: fixture.tombstonePath,
+			attempt: 1,
+			target,
+		})}\n`,
+		{ mode: 0o600 },
+	);
+	return { ...fixture, target };
+}
+
 async function createMigrationSource() {
 	const cwd = path.join(root, "paired-workspace");
 	const agentDir = path.join(root, "paired-agent");
@@ -1609,6 +1635,38 @@ describe("deleteSessionTranscript managed contract", () => {
 			expect(await fs.readFile(fixture.completedPath, "utf8")).toBe(completedBefore);
 		},
 	);
+
+	it("keeps a legacy schema-2 completed cleanup pending when an untracked spill remains", async () => {
+		const { file, id, cwd } = await createManagedSession();
+		const identity = captureTranscriptDeleteIdentity(file);
+		const scope = managedScopeFor(file, cwd);
+		const fixture = await writeLegacyCompletedCleanup(scope, file, id, cwd, identity);
+		const spill = `${file}.spill.idx`;
+		await Bun.write(spill, "untracked spill payload");
+		const completedBefore = await fs.readFile(fixture.completedPath, "utf8");
+		const tombstoneBefore = await fs.readFile(fixture.tombstonePath, "utf8");
+
+		const error = await managedSessionScope.resumeManagedSpillDeletion(file, id).catch(value => value);
+		expect(error).toBeInstanceOf(SessionDeleteVerificationError);
+		expect((error as SessionDeleteVerificationError).kind).toBe("artifacts");
+		expect((error as Error).message).toContain("pending");
+		expect(await fs.exists(file)).toBe(false);
+		expect(await Bun.file(spill).text()).toBe("untracked spill payload");
+		expect(await fs.readFile(fixture.tombstonePath, "utf8")).toBe(tombstoneBefore);
+		expect(await fs.readFile(fixture.completedPath, "utf8")).toBe(completedBefore);
+	});
+
+	it("accepts a legacy schema-2 completed cleanup once no managed payload remains", async () => {
+		const { file, id, cwd } = await createManagedSession();
+		const identity = captureTranscriptDeleteIdentity(file);
+		const scope = managedScopeFor(file, cwd);
+		const fixture = await writeLegacyCompletedCleanup(scope, file, id, cwd, identity);
+		const completedBefore = await fs.readFile(fixture.completedPath, "utf8");
+
+		expect(await managedSessionScope.resumeManagedSpillDeletion(file, id)).toBe(true);
+		expect(await fs.exists(file)).toBe(false);
+		expect(await fs.readFile(fixture.completedPath, "utf8")).toBe(completedBefore);
+	});
 
 	it.each([
 		"same ID",

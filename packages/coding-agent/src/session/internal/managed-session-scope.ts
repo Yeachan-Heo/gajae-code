@@ -7217,6 +7217,11 @@ export async function resumeManagedSpillDeletion(
 	}
 	if (fs.lstatSync(file, { throwIfNoEntry: false }))
 		throw new SessionDeleteVerificationError("identity", "Managed transcript path is occupied after retirement");
+	// A schema-2 legacy completion predates the spill journal and retry pointer, so
+	// its receipt only proves transcript/artifact retirement. Current retry pointers
+	// and journaled retries still preserve successor spills and replay idempotently.
+	if (target.verifiedDeletion === true && target.spillCleanup === undefined && target.spillRetry === undefined)
+		new FileSessionStorage().assertMissingManagedSessionEmpty(file);
 	return true;
 }
 
