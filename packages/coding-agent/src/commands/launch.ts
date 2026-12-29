@@ -8,6 +8,7 @@ import { assertLocalLaunchArgs, type Args as LaunchArgs, parseArgs } from "../cl
 import { ROOT_LAUNCH_FLAGS } from "../cli/root-flags";
 import { asConfigDirectoryError, ConfigDirectoryError } from "../config/machine-identity";
 import { writeCoordinatorAtomic } from "../coordinator-mcp/durability";
+import { launchDefaultTmuxIfNeeded } from "../gjc-runtime/launch-tmux";
 import {
 	type GjcLaunchWorktreePlan,
 	LaunchWorktreeRefusal,
@@ -234,7 +235,6 @@ export default class Index extends Command {
 			if (launchParsed.mode !== "acp") assertLocalLaunchArgs(launchParsed);
 			assertMasterLaunchArgs(launchParsed);
 			if (shouldConsiderDefaultTmuxLaunch(launchParsed)) {
-				const { launchDefaultTmuxIfNeeded } = await import("../gjc-runtime/launch-tmux");
 				if (
 					launchDefaultTmuxIfNeeded({
 						parsed: launchParsed,

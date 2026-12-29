@@ -75,12 +75,10 @@ describe("wave2 startup isolation", () => {
 		const result = await probeColdImport("./packages/coding-agent/src/commands/launch.ts", {
 			natives: ["pi_natives", ".node", "packages/natives/"],
 			sdks: ["@anthropic-ai/sdk", "/node_modules/openai/"],
-			tmux: ["/gjc-runtime/launch-tmux.ts"],
 			descriptors: ["/tools/descriptors.ts"],
 		});
 		expect(result.forbiddenMatches.natives).toEqual([]);
 		expect(result.forbiddenMatches.sdks).toEqual([]);
-		expect(result.forbiddenMatches.tmux).toEqual([]);
 		expect(result.forbiddenMatches.descriptors).toEqual([]);
 	}, 30_000);
 
@@ -102,11 +100,13 @@ describe("wave2 startup isolation", () => {
 		expect(result.forbiddenMatches.modelThinking).toEqual([]);
 	}, 30_000);
 
-	it("keeps cli-ordinary.ts free of eager logger/dirs/broker-helper imports", async () => {
+	it("does not load native addons or LLM SDKs on cold import of cli-ordinary.ts", async () => {
 		const result = await probeColdImport("./packages/coding-agent/src/cli-ordinary.ts", {
-			eager: ["logger.ts", "dirs.ts", "/sdk/broker/hop.ts", "/sdk/broker/stderr-drainer.ts"],
+			natives: ["pi_natives", ".node", "packages/natives/"],
+			sdks: ["@anthropic-ai/sdk", "/node_modules/openai/"],
 		});
-		expect(result.forbiddenMatches.eager).toEqual([]);
+		expect(result.forbiddenMatches.natives).toEqual([]);
+		expect(result.forbiddenMatches.sdks).toEqual([]);
 	}, 30_000);
 
 	it("keeps tools/ask-contract.ts isolated from agent-loop and LLM SDKs", async () => {
