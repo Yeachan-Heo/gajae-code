@@ -987,99 +987,107 @@ describe("GoalModeController", () => {
 		expect(warnings).toEqual([]);
 	});
 
-	for (const clearsState of [true, false]) {
-		test(`a concurrent force drop rejects goal entry awaiting tool selection (state cleared: ${clearsState})`, async () => {
-			let state: GoalModeState | undefined;
-			let stopped = false;
-			let submissions = 0;
-			const toolSelectionEntered = Promise.withResolvers<void>();
-			const toolSelectionRelease = Promise.withResolvers<void>();
-			const manager = {
-				getSessionId: () => "force-drop-session",
-				getCwd: () => "/repo",
-			} as SessionManager;
-			const session = {
-				sessionManager: manager,
-				settings: {
-					get: (key: string) => {
-						if (key === "goal.enabled") return true;
-						if (key === "goal.continuationModes") return ["interactive"];
-						return undefined;
+	for (const pauseAt of ["toolSelection", "modeStateCommit"] as const) {
+		for (const clearsState of [true, false]) {
+			test(`a concurrent force drop rejects goal entry awaiting ${pauseAt} (state cleared: ${clearsState})`, async () => {
+				let state: GoalModeState | undefined;
+				let stopped = false;
+				let submissions = 0;
+				let entryStateCommitPaused = false;
+				const entryEntered = Promise.withResolvers<void>();
+				const entryRelease = Promise.withResolvers<void>();
+				const manager = {
+					getSessionId: () => "force-drop-session",
+					getCwd: () => "/repo",
+				} as SessionManager;
+				const session = {
+					sessionManager: manager,
+					settings: {
+						get: (key: string) => {
+							if (key === "goal.enabled") return true;
+							if (key === "goal.continuationModes") return ["interactive"];
+							return undefined;
+						},
 					},
-				},
-				getGoalModeState: () => state,
-				setGoalModeState: async (next: GoalModeState | undefined) => {
-					state = next;
-				},
-				isGoalRunCancelled: async () => stopped,
-				getActiveToolNames: () => ["read"],
-				getActiveMCPToolNames: () => [],
-				isExplicitEmptyToolSelection: () => false,
-				setActiveToolsByName: async () => {
-					if (stopped) return;
-					toolSelectionEntered.resolve();
-					await toolSelectionRelease.promise;
-				},
-				goalRuntime: {
-					createGoal: async ({ objective }: { objective: string }) => {
-						state = {
-							enabled: true,
-							mode: "active",
-							goal: {
-								id: "stale-goal",
-								objective,
-								status: "active",
-								tokensUsed: 0,
-								timeUsedSeconds: 0,
-								createdAt: 1,
-								updatedAt: 1,
-							},
-						};
-						return state;
+					getGoalModeState: () => state,
+					setGoalModeState: async (next: GoalModeState | undefined) => {
+						state = next;
+						if (pauseAt === "modeStateCommit" && !entryStateCommitPaused) {
+							entryStateCommitPaused = true;
+							entryEntered.resolve();
+							await entryRelease.promise;
+						}
 					},
-				},
-			} as unknown as AgentSession;
-			bindInteractiveGoalStop(session, () => async onValidated => {
-				onValidated?.();
-				stopped = true;
-				if (clearsState) state = undefined;
-				return { execution: { turn: "stopped", ownedWork: "stopped" } };
-			});
-			const controller = new GoalModeController({
-				session,
-				sessionManager: manager,
-				modeGate: new ModeGate(),
-				planModeActive: false,
-				inputCallback: () => {
-					submissions++;
-				},
-				hasPendingSubmission: false,
-				hasPendingImages: false,
-				editorText: "",
-				startPendingSubmission: input => ({ ...input, cancelled: false, started: false }),
-				showStatus: () => {},
-				showWarning: () => {},
-				showError: message => {
-					throw new Error(message);
-				},
-				showHookConfirm: async () => true,
-				showHookSelector: async () => undefined,
-				showHookEditor: async () => undefined,
-				updateGoalModeStatus: () => {},
-			});
+					isGoalRunCancelled: async () => stopped,
+					getActiveToolNames: () => ["read"],
+					getActiveMCPToolNames: () => [],
+					isExplicitEmptyToolSelection: () => false,
+					setActiveToolsByName: async () => {
+						if (pauseAt !== "toolSelection" || stopped) return;
+						entryEntered.resolve();
+						await entryRelease.promise;
+					},
+					goalRuntime: {
+						createGoal: async ({ objective }: { objective: string }) => {
+							state = {
+								enabled: true,
+								mode: "active",
+								goal: {
+									id: "stale-goal",
+									objective,
+									status: "active",
+									tokensUsed: 0,
+									timeUsedSeconds: 0,
+									createdAt: 1,
+									updatedAt: 1,
+								},
+							};
+							return state;
+						},
+					},
+				} as unknown as AgentSession;
+				bindInteractiveGoalStop(session, () => async onValidated => {
+					onValidated?.();
+					stopped = true;
+					if (clearsState) state = undefined;
+					return { execution: { turn: "stopped", ownedWork: "stopped" } };
+				});
+				const controller = new GoalModeController({
+					session,
+					sessionManager: manager,
+					modeGate: new ModeGate(),
+					planModeActive: false,
+					inputCallback: () => {
+						submissions++;
+					},
+					hasPendingSubmission: false,
+					hasPendingImages: false,
+					editorText: "",
+					startPendingSubmission: input => ({ ...input, cancelled: false, started: false }),
+					showStatus: () => {},
+					showWarning: () => {},
+					showError: message => {
+						throw new Error(message);
+					},
+					showHookConfirm: async () => true,
+					showHookSelector: async () => undefined,
+					showHookEditor: async () => undefined,
+					updateGoalModeStatus: () => {},
+				});
 
-			const setting = controller.handleCommand("Ship the release");
-			await toolSelectionEntered.promise;
-			expect(state?.goal.objective).toBe("Ship the release");
-			await controller.handleCommand("drop --force");
-			expect(controller.enabled).toBe(false);
-			expect(state?.goal.id).toBe(clearsState ? undefined : "stale-goal");
-			toolSelectionRelease.resolve();
-			await setting;
+				const setting = controller.handleCommand("Ship the release");
+				await entryEntered.promise;
+				expect(state?.goal.objective).toBe("Ship the release");
+				await controller.handleCommand("drop --force");
+				expect(controller.enabled).toBe(false);
+				expect(state?.goal.id).toBe(clearsState ? undefined : "stale-goal");
+				entryRelease.resolve();
+				await setting;
 
-			expect(submissions).toBe(0);
-			expect(state?.goal.id).toBe(clearsState ? undefined : "stale-goal");
-			expect(controller.enabled).toBe(false);
-		});
+				expect(submissions).toBe(0);
+				expect(state?.goal.id).toBe(clearsState ? undefined : "stale-goal");
+				expect(controller.enabled).toBe(false);
+			});
+		}
 	}
 });
