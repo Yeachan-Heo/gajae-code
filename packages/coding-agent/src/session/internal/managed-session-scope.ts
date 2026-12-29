@@ -5222,7 +5222,47 @@ function assertRetainedArtifactsAuthority(pending: CleanupReceipt): void {
 		throw new Error("binding_invalid");
 }
 
-function probePlannedCleanupDetach(target: RetiredTarget, pending: CleanupReceipt): CleanupReceipt {
+// Before spillRetry, POSIX exact_unlink left the original inode scrubbed at the
+// planned name. The inode must already have existed when retirement was issued:
+// a post-retirement reuse of dev/ino is not evidence. Only sync the empty file;
+// never truncate, unlink or infer any spill authority from this legacy state.
+function resyncLegacyQuarantine(tombstone: string, target: RetiredTarget, pending: CleanupReceipt): void {
+	const pathname = pending.plannedTranscriptPath;
+	if (
+		process.platform === "win32" ||
+		target.spillRetry ||
+		target.spillCleanup ||
+		pending.retainedTranscriptUnknownPath ||
+		pending.retainedTranscriptSuccessorPath ||
+		!isPlannedTranscriptQuarantine(target, pathname, pending.attempt) ||
+		fs.realpathSync.native(pathname) !== pathname
+	)
+		throw new Error("durability_failed");
+	const retired = fs.lstatSync(tombstone, { bigint: true });
+	const verify = (): fs.BigIntStats => {
+		const stat = fs.lstatSync(pathname, { bigint: true });
+		if (
+			!stat.isFile() ||
+			stat.nlink !== 1n ||
+			stat.size !== 0n ||
+			stat.dev !== target.identity.dev ||
+			stat.ino !== target.identity.ino ||
+			stat.birthtimeNs <= 0n ||
+			stat.birthtimeNs >= retired.birthtimeNs ||
+			stat.mtimeNs < retired.birthtimeNs ||
+			managedPathPresentNoFollow(target.path)
+		)
+			throw new Error("durability_failed");
+		return stat;
+	};
+	const before = verify();
+	fsyncCanonicalBinding(pathname, "");
+	const after = verify();
+	if (before.birthtimeNs !== after.birthtimeNs || before.ctimeNs !== after.ctimeNs)
+		throw new Error("durability_failed");
+}
+
+function probePlannedCleanupDetach(tombstone: string, target: RetiredTarget, pending: CleanupReceipt): CleanupReceipt {
 	assertRetainedArtifactsAuthority(pending);
 	pending = resyncRetainedTranscriptUnknown(target, pending);
 
@@ -5310,7 +5350,12 @@ function probePlannedCleanupDetach(target: RetiredTarget, pending: CleanupReceip
 				(quarantine !== pending.plannedTranscriptPath && quarantine !== pending.detachedTranscriptPath)
 			)
 				throw new Error("durability_failed");
-			resyncScrubbedTranscript(target, pending, quarantine);
+			if (!target.spillRetry && !target.spillCleanup && !spillRetryPointer(target.path, target.sessionId)) {
+				if (quarantine !== pending.plannedTranscriptPath) throw new Error("durability_failed");
+				resyncLegacyQuarantine(tombstone, target, pending);
+			} else {
+				resyncScrubbedTranscript(target, pending, quarantine);
+			}
 		}
 		for (const pathname of transcriptCandidates)
 			if (!reconcileScrubbedTranscriptPlaceholder(pathname)) throw new Error("durability_failed");
@@ -6149,7 +6194,7 @@ async function publishCleanupCompleted(
 					(cleanupArtifactsRemoved(scope, tombstone, target, pending.attempt) ? pending.attempt : undefined);
 				// Keep any exact detach observed after a crash bound to the new
 				// attempt before rotating the planned quarantine names.
-				const retry = nextCleanupReceipt(target, probePlannedCleanupDetach(target, pending));
+				const retry = nextCleanupReceipt(target, probePlannedCleanupDetach(tombstone, target, pending));
 				await publishCleanupPending(
 					scope,
 					tombstone,
@@ -7255,7 +7300,7 @@ async function reconcileTombstones(
 				if (hasLiveManagedTranscriptOwner(target.sessionId, target.path)) continue;
 				try {
 					const pending = pendingCleanupReceipt(scope, tombstone, target);
-					const observedPending = pending ? probePlannedCleanupDetach(target, pending) : undefined;
+					const observedPending = pending ? probePlannedCleanupDetach(tombstone, target, pending) : undefined;
 					try {
 						fs.lstatSync(target.path);
 					} catch (error) {
@@ -8333,7 +8378,7 @@ async function deleteManagedSessionCandidateInternal(
 		for (const target of targets) {
 			lock.assertOwned();
 			const pending = expected ? undefined : pendingCleanupReceipt(scope, tombstone, target);
-			const observedPending = pending ? probePlannedCleanupDetach(target, pending) : undefined;
+			const observedPending = pending ? probePlannedCleanupDetach(tombstone, target, pending) : undefined;
 			try {
 				fs.lstatSync(target.path);
 			} catch (error) {

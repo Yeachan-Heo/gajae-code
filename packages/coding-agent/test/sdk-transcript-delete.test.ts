@@ -421,6 +421,49 @@ function expectedTombstonePath(scope: ManagedScope, file: string): string {
 	);
 }
 
+async function writeLegacyVerifiedPendingCleanup(
+	scope: ManagedScope,
+	file: string,
+	id: string,
+	cwd: string,
+	identity: SessionStorageFileIdentity,
+) {
+	const operation = operationForManagedFile(scope, file);
+	const tombstones = path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
+	const tombstonePath = path.join(tombstones, `${operation}.json`);
+	const plannedArtifactsPath = path.join(path.dirname(file), `.gjc-delete-${operation}-artifacts-1`);
+	const plannedTranscriptPath = path.join(path.dirname(file), `.gjc-delete-${operation}-transcript-1`);
+	const completedPath = path.join(tombstones, `${operation}.${operation}.cleanup-completed-1.json`);
+	const entry = retiredTargetEntry(file, id, cwd, identity);
+	const target = { path: file, sessionId: id, cwd, identity: { ...entry.identity, sessionId: id } };
+	const receipt = {
+		schemaVersion: 3,
+		scope: scopeDigest(scope.platform, scope.canonicalCwd),
+		tombstone: tombstonePath,
+		attempt: 1,
+		target,
+		artifactsAbsentAtAuthorization: true,
+		plannedArtifactsPath,
+		plannedTranscriptPath,
+	};
+	await fs.mkdir(tombstones, { recursive: true, mode: 0o700 });
+	const retired = { ...entry, provenance: "verified-v2", artifactsAbsentAtAuthorization: true };
+	await fs.writeFile(tombstonePath, `${JSON.stringify(retiredTombstoneRecord(scope, [retired], 2))}\n`, {
+		mode: 0o600,
+	});
+	await fs.writeFile(
+		path.join(tombstones, `${operation}.${operation}.cleanup-pending-1.json`),
+		`${JSON.stringify({ ...receipt, state: "cleanup_pending" })}\n`,
+		{ mode: 0o600 },
+	);
+	await fs.writeFile(
+		path.join(tombstones, `${operation}.${operation}.cleanup-artifacts_removed-1.json`),
+		`${JSON.stringify({ ...receipt, state: "artifacts_removed" })}\n`,
+		{ mode: 0o600 },
+	);
+	return { tombstones, tombstonePath, plannedTranscriptPath, completedPath };
+}
+
 async function createMigrationSource() {
 	const cwd = path.join(root, "paired-workspace");
 	const agentDir = path.join(root, "paired-agent");
@@ -1517,6 +1560,78 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(await Bun.file(pendingPath).text()).toBe(pendingRecord);
 		expect((await fs.readdir(tombstones)).some(name => name.includes(".cleanup-completed-"))).toBe(false);
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"completes legacy verified transcript cleanup after POSIX exactUnlink but before the completion receipt",
+		async () => {
+			const { file, id, cwd } = await createManagedSession();
+			// A restored transcript can retain an mtime older than the inode.
+			await fs.utimes(file, 1_700_000_000, 1_700_000_000);
+			const identity = captureTranscriptDeleteIdentity(file);
+			const scope = managedScopeFor(file, cwd);
+			const fixture = await writeLegacyVerifiedPendingCleanup(scope, file, id, cwd, identity);
+			const parent = await fs.lstat(path.dirname(file), { bigint: true });
+			const result = native.exactUnlink(file, {
+				dev: identity.dev,
+				ino: identity.ino,
+				size: BigInt(identity.size),
+				nlink: 1n,
+				mtimeNs: identity.mtimeNs,
+				sha256: identity.sha256,
+				parentDev: parent.dev,
+				parentIno: parent.ino,
+				quarantineName: path.basename(fixture.plannedTranscriptPath),
+			});
+			expect(result.ok).toBe(true);
+			expect(await fs.exists(file)).toBe(false);
+			const quarantine = syncFs.lstatSync(fixture.plannedTranscriptPath, { bigint: true });
+			expect(quarantine.isFile()).toBe(true);
+			expect(quarantine.dev).toBe(identity.dev);
+			expect(quarantine.ino).toBe(identity.ino);
+			expect(quarantine.nlink).toBe(1n);
+			expect(quarantine.size).toBe(0n);
+
+			await managedSessionScope.reconcileManagedTombstones(scope);
+			expect(JSON.parse(await fs.readFile(fixture.completedPath, "utf8"))).toMatchObject({
+				schemaVersion: 1,
+				state: "cleanup_completed",
+				tombstone: fixture.tombstonePath,
+				target: { path: file, sessionId: id, cwd },
+			});
+			const namesBefore = (await fs.readdir(fixture.tombstones)).sort();
+			const completedBefore = await fs.readFile(fixture.completedPath, "utf8");
+			expect(namesBefore.filter(name => name.includes(".cleanup-completed-"))).toEqual([
+				path.basename(fixture.completedPath),
+			]);
+
+			await managedSessionScope.reconcileManagedTombstones(scope);
+			expect((await fs.readdir(fixture.tombstones)).sort()).toEqual(namesBefore);
+			expect(await fs.readFile(fixture.completedPath, "utf8")).toBe(completedBefore);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"refuses a different zero-length inode at the planned transcript quarantine",
+		async () => {
+			const { file, id, cwd } = await createManagedSession();
+			const identity = captureTranscriptDeleteIdentity(file);
+			const transcriptBytes = await Bun.file(file).text();
+			const scope = managedScopeFor(file, cwd);
+			const fixture = await writeLegacyVerifiedPendingCleanup(scope, file, id, cwd, identity);
+			const preserved = path.join(root, "preserved-transcript.jsonl");
+			await fs.rename(file, preserved);
+			await fs.writeFile(fixture.plannedTranscriptPath, "");
+			const replacement = syncFs.lstatSync(fixture.plannedTranscriptPath, { bigint: true });
+			expect(replacement.size).toBe(0n);
+			expect(replacement.ino).not.toBe(identity.ino);
+
+			await expect(managedSessionScope.reconcileManagedTombstones(scope)).rejects.toThrow("durability_failed");
+			expect((await fs.readdir(fixture.tombstones)).some(name => name.includes(".cleanup-completed-"))).toBe(false);
+			expect(identityOf(preserved)).toEqual(transcriptOnly(identity));
+			expect(await Bun.file(preserved).text()).toBe(transcriptBytes);
+			expect(syncFs.lstatSync(fixture.plannedTranscriptPath, { bigint: true }).ino).toBe(replacement.ino);
+		},
+	);
 
 	it.each([
 		"replaced",
