@@ -1957,7 +1957,8 @@ export class ManagedSessionDescendantStore {
 		const subtreePlatform = managedStoragePlatform();
 		if (
 			this.#baseDir === root.canonicalPath &&
-			(canonicalFileId(subtreeStat.dev) !== root.dev || canonicalFileId(subtreeStat.ino) !== root.ino)
+			(canonicalDeviceId(subtreeStat.dev, subtreePlatform) !== root.dev ||
+				canonicalFileId(subtreeStat.ino) !== root.ino)
 		)
 			throw new Error("Managed root authority changed");
 		if (

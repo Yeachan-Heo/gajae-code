@@ -2985,6 +2985,46 @@ describe("managed session Windows durability", () => {
 			Object.defineProperty(process, "platform", platform!);
 		}
 	});
+
+	it("normalizes a signed Windows root device in root-equals-subtree store construction", () => {
+		const parent = temporaryDirectory("gjc-managed-store-signed-");
+		temporaryDirectories.push(parent);
+		const raw = syncFs.lstatSync(parent, { bigint: true });
+		const rawLstat = syncFs.lstatSync.bind(syncFs);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = rawLstat(pathname, { bigint: true }) as syncFs.BigIntStats;
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: `\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\root`,
+				dev: "-1",
+				ino: stat.ino.toString(),
+			};
+		};
+		const lstat = vi.spyOn(syncFs, "lstatSync").mockImplementation(((
+			target: syncFs.PathLike,
+			options?: syncFs.StatSyncOptions,
+		) => {
+			const stat = rawLstat(target, options) as syncFs.BigIntStats;
+			if (typeof stat.dev !== "bigint" || path.resolve(String(target)) !== path.resolve(parent)) return stat;
+			return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: -1n }) as syncFs.BigIntStats;
+		}) as typeof syncFs.lstatSync);
+		try {
+			const root = managedDirectoryRoot(parent);
+			expect(root.dev).toBe(4294967295n);
+			const store = new ManagedSessionDescendantStore(root, parent);
+			expect(store.subtreeRootAuthority.dev).toBe(4294967295n);
+			expect(store.subtreeRootAuthority.ino).toBe(BigInt.asUintN(64, raw.ino));
+		} finally {
+			lstat.mockRestore();
+			Object.defineProperty(process, "platform", platform!);
+			ManagedSessionScopeTestHooks.platform = undefined;
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
+		}
+	});
 });
 
 async function sessionRecoveryIdentity() {
