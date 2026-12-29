@@ -1467,6 +1467,10 @@ export class TUI extends Container {
 	// The resume frontier came from a pinned-suffix contraction, so the rows below it are
 	// still the committed transcript rows and must not be admitted a second time.
 	#suffixContractionFrontier = false;
+	// Baseline non-body line count while temporary bottom chrome (selector,
+	// multi-line composer, todo/status rows) is expanded. Rows displaced by
+	// temporary chrome stay in the logical transcript instead of native history.
+	#chromeOverlayBaseLineCount: number | undefined;
 	#compactReplayFrontier = false;
 	#nativeScrollbackAdmissionPending = false;
 	#transcriptIdentityResetPending = false;
@@ -2031,6 +2035,7 @@ export class TUI extends Container {
 		this.#viewportAnchorFrame = null;
 		this.#scrollbackResumeViewportTop = undefined;
 		this.#suffixContractionFrontier = false;
+		this.#chromeOverlayBaseLineCount = undefined;
 		this.#nativeScrollbackViewportTop = 0;
 		this.#compactReplayFrontier = false;
 		this.#nativeScrollbackAdmissionPending = false;
@@ -3812,6 +3817,7 @@ export class TUI extends Container {
 		this.#latestRaw = [];
 		this.#liveAdmissionRows = [];
 		this.#liveOverlapEnd = 0;
+		this.#chromeOverlayBaseLineCount = undefined;
 		this.#archivedMasks = [];
 		this.#layoutSpareRaw = null;
 		this.#layoutSpareRendered = null;
@@ -5516,7 +5522,15 @@ export class TUI extends Container {
 						} else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
 							// Foreground color does not make a space cell visually distinct.
 						} else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) background = true;
-						else if (code === 1 || code === 2 || code === 3 || code === 22 || code === 23 || code === 39 || code === 59) {
+						else if (
+							code === 1 ||
+							code === 2 ||
+							code === 3 ||
+							code === 22 ||
+							code === 23 ||
+							code === 39 ||
+							code === 59
+						) {
 							// Weight, italic, foreground, and underline-color transitions do
 							// not make a space cell visually distinct.
 						} else unknown = true;
@@ -7898,6 +7912,60 @@ export class TUI extends Container {
 		const nextKittyPlacementSpans = this.#kittyPlacementSpansForLines(newLines, placementOwners);
 		// Reassigned, never mutated in place -- a reference is the snapshot.
 		const previousLogicalFrame = this.#latestRenderedLines;
+		const previousTailLineCount = Math.max(
+			0,
+			previousLogicalFrame.length -
+				(oldBodyStart + previousLeading + this.#latestBodyRows) -
+				this.#latestRenderedFrontierSpacerLineCount,
+		);
+		const nextTailLineCount = Math.max(
+			0,
+			newLines.length - (bodyStart + leading + (anchoredBody?.length ?? 0)) - frontierSpacerLineCount,
+		);
+		const hasBottomChrome = hasStickySuffix && pinnedChildIndex < this.children.length - 1;
+		const chromeGeometryStable =
+			hasBottomChrome &&
+			!initialRender &&
+			!widthChanged &&
+			!heightChanged &&
+			!transcriptIdentityReplaced &&
+			!transcriptRebuildPending &&
+			!tabWidthRepairPending &&
+			!ambiguousHeightGrowth &&
+			!liveTailPresent &&
+			!wasLiveTailActive &&
+			this.overlayStack.length === 0 &&
+			this.#manualViewportTop === undefined;
+		let chromeOverlayActive = false;
+		let chromeOverlayExited = false;
+		if (this.#chromeOverlayBaseLineCount !== undefined) {
+			if (!chromeGeometryStable) {
+				this.#chromeOverlayBaseLineCount = undefined;
+			} else if (nextTailLineCount > this.#chromeOverlayBaseLineCount) {
+				chromeOverlayActive = true;
+			} else {
+				this.#chromeOverlayBaseLineCount = undefined;
+				chromeOverlayExited = true;
+			}
+		} else if (
+			chromeGeometryStable &&
+			anchoredBody !== undefined &&
+			this.#viewportOutputSource !== undefined &&
+			this.#paintedOutputSource === this.#viewportOutputSource &&
+			anchoredBody.length === this.#latestBodyRows &&
+			nextTailLineCount > previousTailLineCount
+		) {
+			this.#chromeOverlayBaseLineCount = previousTailLineCount;
+			chromeOverlayActive = true;
+		}
+		if (chromeOverlayActive || chromeOverlayExited) {
+			this.#inspectionSource = undefined;
+			this.#liveOverlapEnd = 0;
+			if (chromeOverlayExited) {
+				this.#scrollbackResumeViewportTop = undefined;
+				this.#suffixContractionFrontier = false;
+			}
+		}
 		const previousRawFrame = this.#latestRaw;
 		const previousRenderedLength = previousLogicalFrame.length;
 		this.#latestRenderedLines = newLines;
@@ -7931,6 +7999,8 @@ export class TUI extends Container {
 		if (this.#transcriptIdentityResetPending) {
 			this.#transcriptIdentityResetPending = false;
 		} else if (
+			!chromeOverlayActive &&
+			!chromeOverlayExited &&
 			newLines.length < priorLogicalLineCount &&
 			(naturalViewportTop < prevViewportTop || this.#manualViewportTop !== undefined)
 		) {
@@ -7982,6 +8052,8 @@ export class TUI extends Container {
 		// boundary relative to the conversation rather than to that header.
 		const sameWidth = frontierPreviousWidth === width;
 		if (
+			!chromeOverlayActive &&
+			!chromeOverlayExited &&
 			anchoredBody &&
 			this.#viewportOutputSource &&
 			this.#paintedOutputSource === this.#viewportOutputSource &&
@@ -8006,6 +8078,8 @@ export class TUI extends Container {
 		const reflow =
 			!sameWidth && frontierPreviousWidth > 0 && (!wasLiveTailActive || this.#manualViewportTop !== undefined);
 		if (
+			!chromeOverlayActive &&
+			!chromeOverlayExited &&
 			anchoredBody &&
 			!initialRender &&
 			!transcriptRebuildPending &&
@@ -8427,6 +8501,11 @@ export class TUI extends Container {
 			fullRender(true, "terminal height changed with bottom cursor", true);
 			return;
 		}
+		if (chromeOverlayActive) {
+			const top = Math.max(0, newLines.length - height);
+			viewportRepaint("temporary bottom chrome", top);
+			return;
+		}
 		// A width change may only use the durable append path when the current raw
 		// frame proves that the previous raw frame is an unchanged prefix. Otherwise
 		// component reflow (including row-count growth) is indistinguishable from an
@@ -8581,7 +8660,8 @@ export class TUI extends Container {
 				(bodyStart !== oldBodyStart || frontierPreviousHeight !== height)) ||
 				(anchoredBody &&
 					!liveTailPresent &&
-					(resumeAnchored ||
+					(chromeOverlayExited ||
+						resumeAnchored ||
 						reflow ||
 						this.#needsCursorPage() ||
 						frontierPreviousHeight !== height ||
