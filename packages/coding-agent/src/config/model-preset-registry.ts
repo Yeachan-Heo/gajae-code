@@ -340,6 +340,7 @@ const ThinkingSchema = z
 		minLevel: EffortSchema.optional(),
 		maxLevel: EffortSchema.optional(),
 		defaultLevel: EffortSchema.optional(),
+		defaultOff: z.boolean().optional(),
 		supportsOff: z.boolean().optional(),
 		levels: z
 			.array(EffortSchema)
@@ -352,6 +353,12 @@ const ThinkingSchema = z
 	.superRefine((value, context) => {
 		const effortOrder = ["minimal", "low", "medium", "high", "xhigh", "max", "persistent"] as const;
 		const rank = (level: (typeof effortOrder)[number]): number => effortOrder.indexOf(level);
+		if (value.defaultLevel !== undefined && value.defaultOff === true) {
+			context.addIssue({
+				code: "custom",
+				message: "Thinking defaultLevel must be omitted when defaultOff is true.",
+			});
+		}
 		if (value.minLevel === undefined || value.maxLevel === undefined) {
 			context.addIssue({ code: "custom", message: "Thinking metadata requires minLevel and maxLevel." });
 		}
@@ -504,6 +511,7 @@ const THINKING_KEYS: ReadonlySet<string> = new Set([
 	"minLevel",
 	"maxLevel",
 	"defaultLevel",
+	"defaultOff",
 	"levels",
 	"supportsOff",
 ]);
@@ -653,6 +661,7 @@ function isValidThinking(value: unknown): boolean {
 	const mode = value.mode;
 	if (typeof mode !== "string" || !THINKING_MODES.has(mode)) return false;
 	if (value.supportsOff !== undefined && typeof value.supportsOff !== "boolean") return false;
+	if (value.defaultOff !== undefined && typeof value.defaultOff !== "boolean") return false;
 	const minLevel = value.minLevel;
 	const maxLevel = value.maxLevel;
 	if (typeof minLevel !== "string" || typeof maxLevel !== "string") return false;
@@ -660,6 +669,7 @@ function isValidThinking(value: unknown): boolean {
 	const maxRank = EFFORT_RANK[maxLevel];
 	if (minRank === undefined || maxRank === undefined || minRank > maxRank) return false;
 	const defaultLevel = value.defaultLevel;
+	if (value.defaultOff === true && defaultLevel !== undefined) return false;
 	let defaultRank: number | undefined;
 	if (defaultLevel !== undefined) {
 		if (typeof defaultLevel !== "string") return false;
