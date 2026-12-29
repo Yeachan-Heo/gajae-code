@@ -877,6 +877,37 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 		}
 	});
 
+	test("retained preview retries wait for the steady retry delay", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "retry-delay.jsonl");
+		await Bun.write(file, transcript([messageLine("m1", "GOOD-MARKER")]));
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "GJC:child" }).join("\n");
+		try {
+			await waitFor(() => preview().includes("GOOD-MARKER"));
+			await fsAsync.rm(file);
+			let attempts = 0;
+			const openSpy = spyOn(fs.promises, "open").mockImplementation(() => {
+				attempts++;
+				return Promise.reject(new Error("transcript unavailable"));
+			});
+			try {
+				overlay.refreshFromRegistry();
+				await waitFor(() => attempts > 0);
+				await Bun.sleep(100);
+				expect(attempts).toBe(1);
+				expect(preview()).toContain("GOOD-MARKER");
+				await waitFor(() => attempts > 1, 1000);
+			} finally {
+				openSpy.mockRestore();
+			}
+		} finally {
+			overlay.dispose();
+		}
+	});
+
 	test("upgrading preview to detail keeps tail content visible until full history is ready", async () => {
 		const directory = await tempDir();
 		const file = path.join(directory, "upgrade.jsonl");
@@ -1528,6 +1559,37 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 			}
 		} finally {
 			openSpy?.mockRestore();
+		}
+	});
+
+	test("returning to a source invalidates an in-flight read and still loads the preview", async () => {
+		const directory = await tempDir();
+		const fileA = path.join(directory, "a.jsonl");
+		const fileB = path.join(directory, "b.jsonl");
+		await Bun.write(fileA, transcript([messageLine("a1", "A-MARKER")]));
+		await Bun.write(fileB, transcript([messageLine("b1", "B-MARKER")]));
+		const registry = mainRegistry();
+		const rows = [retainedRow("a", { sessionFile: fileA }), retainedRow("b", { sessionFile: fileB })];
+		const overlay = hostedOverlay(registry, () => rows);
+		const realOpen = fs.promises.open.bind(fs.promises);
+		const gate = Promise.withResolvers<fsAsync.FileHandle>();
+		let gated = false;
+		let openSpy: { mockRestore(): void } | undefined;
+		try {
+			openSpy = spyOn(fs.promises, "open").mockImplementationOnce(() => {
+				gated = true;
+				return gate.promise;
+			});
+			const preview = (key: string) => overlay.renderHubDetail(120, 30, { previewKey: key }).join("\n");
+			preview("GJC:a");
+			await waitFor(() => gated);
+			preview("GJC:b");
+			preview("GJC:a");
+			gate.resolve(await realOpen(fileA, "r"));
+			await waitFor(() => preview("GJC:a").includes("A-MARKER"), 1000);
+		} finally {
+			openSpy?.mockRestore();
+			overlay.dispose();
 		}
 	});
 

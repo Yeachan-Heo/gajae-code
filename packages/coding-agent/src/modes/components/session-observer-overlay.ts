@@ -368,6 +368,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#desiredDeferredLoad?: DeferredLoadTarget;
 	#inFlightDeferredLoad?: DeferredLoadTarget;
 	#deferredLoadTimer?: NodeJS.Timeout;
+	#deferredLoadPendingDelay?: number;
 	#deferredLoadInFlight = false;
 	#revalidateAfterDeferredLoad = false;
 	#loadGeneration = 0;
@@ -2060,6 +2061,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#invalidateDeferredLoad(): void {
 		this.#loadGeneration++;
 		this.#desiredDeferredLoad = undefined;
+		this.#deferredLoadPendingDelay = undefined;
 		this.#revalidateAfterDeferredLoad = false;
 		if (this.#deferredLoadTimer !== undefined) {
 			clearTimeout(this.#deferredLoadTimer);
@@ -2078,6 +2080,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		const active = this.#inFlightDeferredLoad ?? this.#desiredDeferredLoad;
 		if (
 			active &&
+			active.generation === this.#loadGeneration &&
 			active.filePath === filePath &&
 			(active.leafId ?? null) === (leafId ?? null) &&
 			active.sourceKey === sourceKey &&
@@ -2101,12 +2104,18 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	}
 
 	#scheduleDeferredPump(delay = 0): void {
-		if (this.#disposed || this.#deferredLoadInFlight || this.#desiredDeferredLoad === undefined) return;
+		if (this.#disposed || this.#desiredDeferredLoad === undefined) return;
+		if (this.#deferredLoadInFlight) {
+			this.#deferredLoadPendingDelay = Math.max(this.#deferredLoadPendingDelay ?? 0, delay);
+			return;
+		}
 		if (this.#deferredLoadTimer !== undefined) return;
+		const scheduledDelay = Math.max(delay, this.#deferredLoadPendingDelay ?? 0);
+		this.#deferredLoadPendingDelay = undefined;
 		const timer = setTimeout(() => {
 			this.#deferredLoadTimer = undefined;
 			void this.#pumpDeferredLoad();
-		}, delay);
+		}, scheduledDelay);
 		timer.unref?.();
 		this.#deferredLoadTimer = timer;
 	}
