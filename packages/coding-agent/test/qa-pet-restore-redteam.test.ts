@@ -5,6 +5,7 @@ import { setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import type { Component, TUI } from "@gajae-code/tui";
 import { setKeybindings } from "@gajae-code/tui";
+import { createMainRootStub } from "./helpers/main-root-stub";
 import { loadTestTheme } from "./helpers/test-theme";
 
 type TestEditor = {
@@ -93,7 +94,7 @@ function createControllerContext(initialText = "draft"): TestContext {
 		terminal: { columns: 120, rows: 30, write: vi.fn() },
 	} as unknown as TestUi;
 
-	return {
+	const ctx = {
 		editor,
 		editorContainer,
 		ui,
@@ -104,7 +105,14 @@ function createControllerContext(initialText = "draft"): TestContext {
 			editorContainer.clear();
 			editorContainer.addChild(editor);
 		},
-	};
+	} as TestContext;
+	(ctx as unknown as { mainRoot: unknown }).mainRoot = createMainRootStub({
+		editor,
+		editorContainer,
+		ui,
+		getRestoreComposer: () => ctx.restoreComposer,
+	});
+	return ctx;
 }
 
 function createController(ctx: TestContext): ExtensionUiController {

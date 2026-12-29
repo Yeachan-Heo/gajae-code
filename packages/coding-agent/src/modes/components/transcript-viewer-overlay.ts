@@ -140,6 +140,21 @@ export class TranscriptViewerOverlay extends Container {
 	get followingTail(): boolean {
 		return this.#followTailActive;
 	}
+	/** Scroll the embedded or full-screen transcript by rows, suspending follow on upward motion. */
+	scrollByLines(delta: number): void {
+		if (!Number.isFinite(delta)) return;
+		const lines = Math.trunc(delta);
+		if (lines === 0) return;
+		if (lines < 0) {
+			this.#followTailActive = false;
+			this.#followTailPending = false;
+		}
+		const maxScroll = Math.max(0, this.#lines.length - this.#viewportHeight);
+		const next = Math.max(0, Math.min(this.#scrollOffset + lines, maxScroll));
+		if (next === this.#scrollOffset) return;
+		this.#scrollOffset = next;
+		this.#requestRender();
+	}
 	captureView(): TranscriptViewState {
 		const anchorIndex = this.#renderedEntries.findIndex(
 			entry => this.#scrollOffset >= entry.lineStart && this.#scrollOffset < entry.lineStart + entry.lineCount,

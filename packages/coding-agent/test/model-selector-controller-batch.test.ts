@@ -27,6 +27,7 @@ import type {
 	AgentSessionProfileInstalledOverrideState,
 	ModelSelectionRollbackDurableState,
 } from "../src/session/agent-session";
+import { createMainRootStub } from "./helpers/main-root-stub";
 import { loadTestTheme } from "./helpers/test-theme";
 
 let testTheme = await loadTestTheme();
@@ -242,6 +243,12 @@ function createControllerContext(options: { settings?: Settings } = {}) {
 		notifyConfigChanged: vi.fn(async () => {}),
 		restoreComposer: vi.fn(),
 	};
+	(ctx as unknown as { mainRoot: unknown }).mainRoot = createMainRootStub({
+		editor: ctx.editor,
+		editorContainer: ctx.editorContainer,
+		ui: ctx.ui,
+		getRestoreComposer: () => ctx.restoreComposer,
+	});
 	return {
 		ctx,
 		settings,

@@ -1,4 +1,12 @@
-import { Container, type KeyId, type MouseEvent, matchesKey, truncateToWidth, visibleWidth } from "@gajae-code/tui";
+import {
+	Container,
+	DEFAULT_WHEEL_LINES,
+	type KeyId,
+	type MouseEvent,
+	matchesKey,
+	truncateToWidth,
+	visibleWidth,
+} from "@gajae-code/tui";
 import type { IrcObservationLedger } from "../irc-observation-ledger";
 import { theme } from "../theme/theme";
 import { DynamicBorder } from "./dynamic-border";
@@ -42,6 +50,7 @@ export class SessionHub extends Container {
 	#unsubscribeJobs?: () => void;
 	#bodyTop = 0;
 	#renderWidth = 0;
+	#bodyHeight = 0;
 	readonly #parentLabel: string;
 	readonly #formatKey: (key: KeyId) => string;
 	constructor(
@@ -87,15 +96,45 @@ export class SessionHub extends Container {
 		this.#jobs?.invalidate();
 	}
 	handleMouse(event: MouseEvent): void {
+		if (event.kind === "wheel") {
+			this.#handleWheel(event);
+			return;
+		}
 		if (event.kind !== "click" || this.#tab !== "Sessions" || this.sessions.onRoster) return;
 		if (this.#renderWidth >= HUB_SPLIT_MIN_WIDTH) {
-			const rosterWidth = Math.min(34, Math.max(26, Math.floor(this.#renderWidth * 0.27)));
 			const localX = event.localX ?? event.x;
-			if (localX < rosterWidth + 4) return;
+			if (localX < this.#rosterWidth() + 4) return;
 		}
 		const localY = (event.localY ?? event.y) - this.#bodyTop;
 		if (localY < 1) return;
 		this.sessions.handleMouse({ ...event, localY });
+	}
+	handleWheel(event: MouseEvent): void {
+		this.#handleWheel(event);
+	}
+	#rosterWidth(width = this.#renderWidth): number {
+		return Math.min(34, Math.max(26, Math.floor(width * 0.27)));
+	}
+	#handleWheel(event: MouseEvent): void {
+		const direction = event.direction ?? 0;
+		if (direction === 0) return;
+		const localY = (event.localY ?? event.y) - this.#bodyTop;
+		if (localY < 1 || localY > this.#bodyHeight) return;
+		if (this.#tab === "Sessions") {
+			if (this.#renderWidth >= HUB_SPLIT_MIN_WIDTH) {
+				const localX = event.localX ?? event.x;
+				if (localX < this.#rosterWidth() + 4) return;
+			} else if (this.sessions.onRoster) return;
+			this.sessions.scrollByLines(direction * DEFAULT_WHEEL_LINES);
+			return;
+		}
+		if (this.#tab === "Jobs") {
+			this.#jobs?.scrollBy(direction * DEFAULT_WHEEL_LINES);
+			return;
+		}
+		const delta = direction * DEFAULT_WHEEL_LINES;
+		const current = this.#ircTop ?? this.#ircEnd;
+		this.#ircTop = Math.max(0, Math.min(this.#ircEnd, current + delta));
 	}
 	#hubKeyLabel(): string {
 		if (!this.observeKeys.length) return "Esc";
@@ -198,7 +237,7 @@ export class SessionHub extends Container {
 	}
 	#renderSessions(width: number, height: number): string[] {
 		if (width >= HUB_SPLIT_MIN_WIDTH) {
-			const rosterWidth = Math.min(34, Math.max(26, Math.floor(width * 0.27)));
+			const rosterWidth = this.#rosterWidth(width);
 			const detailWidth = Math.max(10, width - rosterWidth - 3);
 			const focused = this.sessions.onRoster;
 			const roster = this.sessions.renderHubRoster(rosterWidth, height, { focused });
@@ -318,6 +357,7 @@ export class SessionHub extends Container {
 		];
 		this.#renderWidth = width;
 		this.#bodyTop = (bordered ? 2 : 0) + header.length;
+		this.#bodyHeight = bodyHeight;
 		return lines.slice(0, height).map(line => truncateToWidth(line, width));
 	}
 }

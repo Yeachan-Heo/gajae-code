@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import type { AssistantMessage } from "@gajae-code/ai";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
+import { DEFAULT_WHEEL_LINES } from "@gajae-code/tui";
 import { TempDir } from "@gajae-code/utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { createToolTranscriptRenderDescriptor } from "../src/modes/components/tool-transcript-format";
@@ -20,6 +21,7 @@ import { TranscriptItemRegistry } from "../src/modes/transcript-item-registry";
 import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { associateSessionMessageEntryId, SessionManager } from "../src/session/session-manager";
+import { createMainRootStub } from "./helpers/main-root-stub";
 
 initTheme();
 
@@ -117,7 +119,21 @@ test("SelectorController injects clipboard and restores the editor once when the
 	};
 	const editor = {};
 	const copied = vi.fn();
-	const controller = new SelectorController({ ui, editor } as never, undefined, copied);
+	const ctx = { ui, editor } as never;
+	const context = ctx as unknown as {
+		editor: unknown;
+		editorContainer: { clear(): void; addChild(child: unknown): void; detachChild?(child: unknown): void };
+		ui: { setFocus(component: unknown): void; requestRender(force?: boolean): void };
+		restoreComposer?: () => void;
+		mainRoot?: unknown;
+	};
+	context.mainRoot = createMainRootStub({
+		editor,
+		editorContainer: { clear() {}, addChild() {} },
+		ui,
+		getRestoreComposer: () => context.restoreComposer,
+	});
+	const controller = new SelectorController(ctx, undefined, copied);
 	controller.showTranscriptViewer(registry);
 	controller.showTranscriptViewer(registry);
 	expect(ui.showOverlay).toHaveBeenCalledTimes(1);
@@ -650,6 +666,30 @@ describe("PR2a: render/refresh separation and layout cache", () => {
 		expect(__transcriptViewerPerfCounters.snapshot().rebuildRuns).toBe(2);
 		const normal = viewer.render(80).join("\n");
 		expect(normal).not.toStrictEqual(fullscreen);
+	});
+
+	test("scrollByLines moves the embedded viewport without changing selection and suspends follow", () => {
+		const entries = Array.from({ length: 20 }, (_, index) =>
+			entryForOverlay(`e${index}`, `payload-${index}`, { defaultExpanded: true }),
+		);
+		const viewer = buildViewer(entries, { followTail: true, initialSelection: "latest" });
+		viewer.renderEmbedded(60, 6);
+		const before = viewer.captureView();
+		expect(viewer.followingTail).toBe(true);
+		expect(before.scrollOffset).toBeGreaterThan(DEFAULT_WHEEL_LINES);
+		const selected = viewer.selectedEntryId;
+
+		viewer.scrollByLines(-DEFAULT_WHEEL_LINES);
+		expect(viewer.captureView().scrollOffset).toBe(before.scrollOffset - DEFAULT_WHEEL_LINES);
+		expect(viewer.followingTail).toBe(false);
+		expect(viewer.selectedEntryId).toBe(selected);
+
+		viewer.scrollByLines(-1_000_000);
+		expect(viewer.captureView().scrollOffset).toBe(0);
+		expect(viewer.selectedEntryId).toBe(selected);
+		viewer.scrollByLines(1_000_000);
+		expect(viewer.captureView().scrollOffset).toBe(before.scrollOffset);
+		expect(viewer.followingTail).toBe(false);
 	});
 
 	test("fullscreen scrolling does not rebuild or refresh (viewport slice only)", () => {

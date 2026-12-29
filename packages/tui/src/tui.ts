@@ -332,6 +332,9 @@ export interface Component {
 	/** Optional handler for terminal mouse events when component has focus. */
 	handleMouse?(event: MouseEvent): void;
 
+	/** Optional handler for mouse-wheel events when this focused overlay owns the cell. */
+	handleWheel?(event: MouseEvent): void;
+
 	/**
 	 * If true, component receives key release events (Kitty protocol).
 	 * Default is false - release events are filtered out.
@@ -4396,7 +4399,30 @@ export class TUI extends Container {
 				} else if (mouse.kind === "wheel") {
 					this.#clearMouseSelection();
 					this.#resetClickCount();
-					this.scrollViewportBy(mouse.direction! * DEFAULT_WHEEL_LINES, { pin: "stable" });
+					const focusedOverlay = this.overlayStack.find(o => o.component === this.#focusedComponent);
+					let wheelHandled = false;
+					if (focusedOverlay && this.#isOverlayVisible(focusedOverlay) && this.#focusedComponent?.handleWheel) {
+						const bounds = focusedOverlay.mouseBounds;
+						if (
+							bounds &&
+							bounds.termWidth === this.terminal.columns &&
+							bounds.termHeight === this.terminal.rows &&
+							mouse.x >= bounds.col + 1 &&
+							mouse.x <= bounds.col + bounds.width &&
+							mouse.y >= bounds.row + 1 &&
+							mouse.y <= bounds.row + bounds.height
+						) {
+							this.#focusedComponent.handleWheel({
+								...mouse,
+								localX: mouse.x - bounds.col,
+								localY: mouse.y - bounds.row,
+							});
+							wheelHandled = true;
+						}
+					}
+					if (!wheelHandled) {
+						this.scrollViewportBy(mouse.direction! * DEFAULT_WHEEL_LINES, { pin: "stable" });
+					}
 				} else if (mouse.kind === "click") {
 					if (hostPaging) return; // A listener may have translated a key into a click.
 					const focusedOverlay = this.overlayStack.find(o => o.component === this.#focusedComponent);
