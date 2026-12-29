@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as timers from "node:timers/promises";
 import { canonicalFileId } from "../../sdk/session-readonly/inspection";
 import { observedArtifactId } from "../artifact-filename";
+import { isArtifactNamespaceMarker } from "./legacy-artifact-gc-fence";
 import type { ManagedSessionDescendantStore } from "./managed-session-storage";
 
 const BATCH_SIZE = 64;
@@ -60,6 +61,7 @@ export async function inventoryArtifactIds(
 			const name = entry.name;
 			// A lossy directory decode could otherwise redirect validation to a different leaf.
 			if (name.includes("�") || !name.isWellFormed()) throw new Error("artifact_inventory_invalid_name");
+			if (isArtifactNamespaceMarker(name)) throw new Error("artifact_namespace_present");
 			const claim = name.startsWith(".artifact-id-");
 			const id = observedArtifactId(name);
 			if (id < 0) {

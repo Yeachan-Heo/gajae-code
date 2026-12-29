@@ -42,6 +42,7 @@ import {
 	listCanonicalBlobs,
 	removeCanonicalBlob,
 } from "../session/blob-store";
+import { LegacyArtifactGcFence } from "../session/internal/legacy-artifact-gc-fence";
 import type { ManagedGcSessionRetirementReceipt } from "../session/internal/managed-gc-retirement-codec";
 import {
 	discoverManagedGcSessionRetirementReceipts,
@@ -1030,7 +1031,10 @@ function summarizeGcDiskSurface(report: GcDiskSurfaceReport): void {
  * directories, so a huge but perfectly readable tree stays reclaimable instead
  * of being reported as unreadable.
  */
-async function measureGcDiskTree(root: string): Promise<{ bytes: number; partial: boolean; unreadable: boolean }> {
+async function measureGcDiskTree(
+	root: string,
+	fence?: LegacyArtifactGcFence,
+): Promise<{ bytes: number; partial: boolean; unreadable: boolean }> {
 	let bytes = 0;
 	let visited = 0;
 	let partial = false;
@@ -1049,6 +1053,7 @@ async function measureGcDiskTree(root: string): Promise<{ bytes: number; partial
 			continue;
 		}
 		for (const entry of entries) {
+			if (dir === root) fence?.observe(entry.name);
 			visited++;
 			const child = path.join(dir, entry.name);
 			if (entry.isSymbolicLink()) {
@@ -1192,6 +1197,7 @@ function markGcDiskEvidenceIncomplete(evidence: GcDiskEvidence, note: string): v
 
 /** One managed session transcript plus its sibling artifact directory. */
 interface GcDiskTranscript {
+	fence: LegacyArtifactGcFence;
 	sessionId: string;
 	path: string;
 	directory: string;
@@ -1276,8 +1282,10 @@ async function discoverGcDiskTranscripts(sessionsRoot: string, errors: GcDiskErr
 		evidence,
 		errors,
 		visit: async (transcriptPath, directory, stat) => {
-			const artifacts = await measureGcDiskTree(transcriptPath.slice(0, -".jsonl".length));
+			const fence = new LegacyArtifactGcFence();
+			const artifacts = await measureGcDiskTree(transcriptPath.slice(0, -".jsonl".length), fence);
 			transcripts.push({
+				fence,
 				sessionId: path.basename(transcriptPath, ".jsonl"),
 				path: transcriptPath,
 				directory,
@@ -1459,7 +1467,13 @@ async function runGcDiskSessions(input: {
 			if (item.record.action !== "would_reclaim") continue;
 			try {
 				const continuation = sessionRetirementContinuation(storage, surface.root, item.transcript.path, agentDir);
-				const probe = await probeSessionRetirement(storage, surface.root, item.transcript.path, continuation);
+				const probe = await probeSessionRetirement(
+					storage,
+					surface.root,
+					item.transcript.path,
+					item.transcript.fence,
+					continuation,
+				);
 				if (probe.kind === "retirable") {
 					if (probe.taskArtifactOwnerRetired) item.record.task_artifact_owner_retired = true;
 					if (probe.taskArtifactOwnerPayloadRetired) item.record.task_artifact_owner_payload_retired = true;
@@ -1515,7 +1529,13 @@ async function runGcDiskSessions(input: {
 		let outcome: SessionRetirementOutcome;
 		try {
 			const continuation = sessionRetirementContinuation(storage, surface.root, item.transcript.path, agentDir);
-			outcome = await retireSessionTranscript(storage, surface.root, item.transcript.path, continuation);
+			outcome = await retireSessionTranscript(
+				storage,
+				surface.root,
+				item.transcript.path,
+				item.transcript.fence,
+				continuation,
+			);
 		} catch (error) {
 			const message = gcDiskErrorText(error);
 			item.record.action = "reclaim_failed";
@@ -2091,10 +2111,11 @@ async function runGcDiskArtifacts(input: {
 				// check. A future/unsupported format or a failed bounded no-follow
 				// check protects the whole directory, just as it protects the transcript.
 				let formatProtection: { reason: string; withheld: boolean } | undefined;
-				let transcriptCurrent: (() => boolean) | undefined;
+				let recheckRetention: (() => string | undefined) | undefined;
 				if (retained === undefined && entries.length > 0) {
-					const inspection = inspectSessionTranscriptFormatBounded(transcript.path);
-					if (inspection.kind === "supported") transcriptCurrent = inspection.isCurrent;
+					for (const entry of entries) transcript.fence.observe(entry.name);
+					const inspection = inspectSessionTranscriptFormatBounded(transcript.path, transcript.fence);
+					if (inspection.kind === "supported") recheckRetention = inspection.recheck;
 					else formatProtection = { reason: inspection.reason, withheld: inspection.kind === "failed" };
 				}
 
@@ -2178,8 +2199,9 @@ async function runGcDiskArtifacts(input: {
 						record.reason = reason;
 						continue;
 					}
-					if (!transcriptCurrent || (!prune && !transcriptCurrent())) {
-						formatProtection = { reason: "transcript_changed", withheld: true };
+					const refusal = !recheckRetention ? "transcript_changed" : !prune ? recheckRetention() : undefined;
+					if (refusal) {
+						formatProtection = { reason: refusal, withheld: true };
 						record.reason = formatProtection.reason;
 						record.withheld = true;
 						withheld++;
@@ -2190,8 +2212,8 @@ async function runGcDiskArtifacts(input: {
 					record.reason = "unreferenced_by_any_live_session";
 
 					if (!prune) continue;
-					const removal = await removeGcDiskEntry(target, stat, transcriptCurrent);
-					if (!removal.removed && removal.reason === "transcript_changed") {
+					const removal = await removeGcDiskEntry(target, stat, recheckRetention);
+					if (!removal.removed && removal.withheld) {
 						formatProtection = { reason: removal.reason, withheld: true };
 						withheld++;
 						withheldBytes += record.bytes;
@@ -2344,7 +2366,7 @@ async function runGcDiskNatives(input: {
 async function removeGcDiskEntry(
 	target: string,
 	expected: Stats,
-	transcriptCurrent?: () => boolean,
+	recheckRetention?: () => string | undefined,
 ): Promise<{ removed: true } | { removed: false; reason: string; failed?: true; withheld?: true }> {
 	let current: Stats;
 	try {
@@ -2359,10 +2381,10 @@ async function removeGcDiskEntry(
 	}
 	if (current.mtimeMs !== expected.mtimeMs) return { removed: false, reason: "entry_changed" };
 
-	// Check the session generation after the last awaited lookup, not only
-	// when entering the directory. This is not a lock across processes.
-	if (transcriptCurrent && !transcriptCurrent())
-		return { removed: false, reason: "transcript_changed", withheld: true };
+	// Check the transcript and sibling format after the last awaited lookup.
+	// This is not a lock across processes.
+	const refusal = recheckRetention?.();
+	if (refusal) return { removed: false, reason: refusal, withheld: true };
 	if (!current.isDirectory()) {
 		try {
 			await fsp.rm(target, { force: false });

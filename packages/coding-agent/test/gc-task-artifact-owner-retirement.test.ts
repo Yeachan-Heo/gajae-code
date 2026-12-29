@@ -15,6 +15,7 @@ import {
 	prepareManagedSessionScopeForWriteSync,
 	publishManagedGcSessionRetirementReceipt,
 	readManagedGcSessionRetirementReceipt,
+	readManagedGcSessionRetirementReceiptReadOnly,
 	resolveManagedScopeForWrite,
 	taskArtifactOwnerStorageContextForScope,
 } from "../src/session/internal/managed-session-scope";
@@ -767,6 +768,89 @@ describe("owner-aware disk session retirement", () => {
 		});
 	}
 
+	for (const phase of ["prepared", "artifacts_removed"] as const) {
+		it(`stops ${phase} GC replay on namespace evidence despite a supported transcript`, async () => {
+			const fixture = makeFixture(5);
+			await backdate(fixture.transcriptPath, 90);
+			writeSession(fixture.scope, "newest-session", fixture.cwd);
+			const { receipt } =
+				phase === "prepared" ? await publishPrepared(fixture) : await publishArtifactsRemoved(fixture);
+			const marker = path.join(fixture.transcriptPath.slice(0, -6), "artifact-generation");
+			await Bun.write(marker, "issued", { mode: 0o600 });
+			await backdate(marker, 90);
+			const before = snapshotTree(fixture.root);
+			for (const prune of [false, true]) {
+				const report = await runGc(fixture, prune);
+				expect(
+					report.surfaces.sessions.records.find(record => record.path === fixture.transcriptPath),
+				).toMatchObject({
+					action: "reclaim_failed",
+					phase: "artifacts",
+					error:
+						phase === "prepared"
+							? "artifact_namespace_present: prepared_artifact_effect_unknown"
+							: "artifact_namespace_present",
+				});
+				expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
+					receipt,
+				);
+				expect(snapshotTree(fixture.root)).toEqual(before);
+			}
+		});
+	}
+
+	for (const kind of ["regular", "dangling", "late dangling"] as const) {
+		it.serial(`rejects a ${kind} namespace marker just before GC detach`, async () => {
+			const fixture = makeFixture(5);
+			await backdate(fixture.transcriptPath, 90);
+			writeSession(fixture.scope, "newest-session", fixture.cwd);
+			const { receipt } = await publishPrepared(fixture);
+			const owner = snapshotTree(fixture.ownerPath);
+			const marker = path.join(fixture.transcriptPath.slice(0, -6), "artifact-generation");
+			const directory = path.dirname(marker);
+			fs.mkdirSync(directory, { mode: 0o700 });
+			let calls = 0;
+			if (kind === "dangling") {
+				// Native tree capture rejects links before returning any entry names.
+				const remove = FileSessionStorage.prototype.deleteSessionVerified;
+				vi.spyOn(FileSessionStorage.prototype, "deleteSessionVerified").mockImplementation(function (
+					this: FileSessionStorage,
+					...args: Parameters<typeof remove>
+				) {
+					calls++;
+					fs.symlinkSync("absent", marker, "file");
+					return remove.apply(this, args);
+				});
+			} else {
+				// After the direct no-follow check, capture either reports a name or rejects a link.
+				const staged = path.join(fixture.root, "staged");
+				if (kind === "regular") await Bun.write(staged, "late issuance", { mode: 0o600 });
+				else fs.symlinkSync("absent", staged, "file");
+				const capture = native.snapshotDirectoryTree;
+				vi.spyOn(native, "snapshotDirectoryTree").mockImplementation(target => {
+					if (target === directory) {
+						calls++;
+						fs.renameSync(staged, marker);
+					}
+					return capture(target);
+				});
+			}
+			const report = await runGc(fixture, true);
+			expect(calls).toBe(1);
+			expect(report.surfaces.sessions.records.find(record => record.path === fixture.transcriptPath)).toMatchObject({
+				action: "reclaim_failed",
+				phase: "artifacts",
+				error: "artifact_namespace_present: prepared_artifact_effect_unknown",
+			});
+			if (kind !== "regular") expect(fs.readlinkSync(marker)).toBe("absent");
+			else expect(await Bun.file(marker).text()).toBe("late issuance");
+			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+			expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
+				receipt,
+			);
+		});
+	}
+
 	it("keeps dry-run read-only while projecting the owner-aware retirement decision", async () => {
 		const fixture = makeFixture();
 		await backdate(fixture.transcriptPath, 90);
@@ -1092,6 +1176,23 @@ describe("owner-aware disk session retirement", () => {
 			}
 		});
 	}
+
+	it("preserves the orphan owner if a namespace appears after artifacts_removed", async () => {
+		const fixture = makeFixture();
+		await backdate(fixture.transcriptPath, 90);
+		const { receipt } = await publishArtifactsRemoved(fixture);
+		fs.unlinkSync(fixture.transcriptPath);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const marker = path.join(fixture.transcriptPath.slice(0, -6), "next-id");
+		await Bun.write(marker, "counter", { mode: 0o600 });
+		const before = snapshotTree(fixture.root);
+		const report = await runGc(fixture, true);
+		const record = report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath);
+		expect(record?.action).toBe("reclaim_failed");
+		expect(record?.reason).toContain("artifact_namespace_present");
+		expect(snapshotTree(fixture.root)).toEqual(before);
+		expect(await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath)).toEqual(receipt);
+	});
 
 	it("preserves a replaced owner authority during actual GC pruning", async () => {
 		const fixture = makeFixture();
