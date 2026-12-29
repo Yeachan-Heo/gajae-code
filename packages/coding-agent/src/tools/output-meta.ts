@@ -15,6 +15,7 @@ import type { ImageContent, TextContent } from "@gajae-code/ai/core";
 import { getDefault, type Settings } from "../config/settings";
 import { formatGroupedDiagnosticMessages } from "../lsp/utils";
 import type { Theme } from "../modes/theme/theme";
+import { takeDiscoveryDeliveryCheck } from "../session/internal/artifact-discovery";
 import { maskExcerptSecrets } from "../session/internal/mask-excerpt-secrets";
 import { sessionArtifactCapability } from "../session/session-manager";
 import {
@@ -1472,6 +1473,7 @@ async function wrappedExecute(
 		}
 		const run = () => originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
 		let result = plainSecrets ? await runWithOutputRedaction(plainSecrets, run) : await run();
+		const checkDiscovery = this.name === "search" ? takeDiscoveryDeliveryCheck(result) : undefined;
 
 		// Spill large results to artifact, truncate to tail
 		result = await spillLargeResultToArtifact(result, this.name, context, plainSecrets);
@@ -1479,6 +1481,11 @@ async function wrappedExecute(
 		// Absolute inline-size backstop: catches oversized text the threshold spill
 		// skipped (read exemption, tools with pre-existing partial artifact meta).
 		result = await enforceInlineResultBackstop(result, this.name, context, plainSecrets);
+
+		if (checkDiscovery) {
+			if (!checkDiscovery()) throw new ToolError("Approved artifact discovery is no longer available");
+			throwIfAborted(signal);
+		}
 
 		// Append notices from meta
 		const meta: OutputMeta | undefined = result.details?.meta;

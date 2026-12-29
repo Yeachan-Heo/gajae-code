@@ -4,6 +4,9 @@ Searches files using powerful regex matching.
 - Supports Rust regex syntax (RE2-style — no lookaround or backreferences). Use line anchors or post-filters instead of (?!…)/(?<!…)
 - `paths` accepts an array of files, directories, globs, or internal URLs; when omitted, the whole working directory is searched
 - `paths` is an array; do not embed commas or spaces inside a single entry. Pass `["src", "tests"]` not `["src,tests"]`.
+{{#if ARTIFACT_DISCOVERY}}
+- For approved offline artifacts only, use `paths: ["artifact://approved"]` alone. Pass literal words in `pattern` for ranked excerpts or a numeric ID for an exact excerpt. Only `timeout` is supported alongside these fields. This is not regex search. IDs belong to this approved group, not to ordinary file URLs. No matches does not prove absence.
+{{/if}}
 - Cross-line patterns are detected from literal `\n` or escaped `\\n` in `pattern`
 - `timeout` is in seconds (default 5, range 0.5–60). Increase it only for intentionally broad searches; narrow `paths` first
 </instruction>

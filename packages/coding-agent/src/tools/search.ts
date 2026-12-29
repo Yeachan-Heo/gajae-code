@@ -5,12 +5,15 @@ import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallb
 import type { GrepMatch, GrepResult, grep as grepFn } from "@gajae-code/natives";
 import type { Component } from "@gajae-code/tui";
 import { Text } from "@gajae-code/tui";
+import { sanitizeDisplayLine } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { ArtifactProtocolHandler } from "../internal-urls/artifact-protocol";
 import { parseInternalUrl } from "../internal-urls/parse";
 import { InternalUrlRouter } from "../internal-urls/router";
 import type { Theme } from "../modes/theme/theme";
+import { searchAcceptedArtifacts } from "../session/internal/accepted-artifact-search";
+import { artifactDiscoveryFor, guardDiscoveryDelivery } from "../session/internal/artifact-discovery";
 import { DEFAULT_MAX_COLUMN, type TruncationResult, truncateHead } from "../session/streaming-output";
 import { Ellipsis, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
@@ -320,6 +323,23 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 		// Recurring real-world failure mode: models omit `paths` for repo-wide
 		// searches. Default to the working directory instead of failing the call.
 		const paths = params.paths ?? ["."];
+		const discovery = paths.includes("artifact://approved");
+		const grant = discovery ? artifactDiscoveryFor(this.session) : undefined;
+		if (
+			discovery &&
+			(!grant ||
+				_toolContext !== undefined ||
+				paths.length !== 1 ||
+				i != null ||
+				gitignore != null ||
+				skip != null ||
+				getActiveWorkspaceConfinement() ||
+				getActiveCredentialBoundary())
+		) {
+			throw new ToolError(
+				"Use artifact discovery only in an approved session with a single selector, pattern and optional timeout",
+			);
+		}
 		const fetchEnabled = this.session.settings.get("fetch.enabled");
 		assertLocalOnlyReadPaths(paths, fetchEnabled);
 		await assertLocalOnlyReadPathsResolved(paths, this.session.cwd, fetchEnabled);
@@ -340,6 +360,34 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 			const normalizedPattern = pattern.trim();
 			if (!normalizedPattern) {
 				throw new ToolError("Pattern must not be empty");
+			}
+
+			if (grant) {
+				// This is a search selector, never an artifact URL or filesystem path.
+				try {
+					const result = await searchAcceptedArtifacts(
+						grant.scope,
+						pattern,
+						AbortSignal.any([combinedSignal, grant.signal]),
+					);
+					const lines = result.hits.map(({ id, snippet }) => {
+						const line = sanitizeDisplayLine(snippet.replace(/[\t\u2028\u2029]+/gu, " "));
+						// Removing terminal formatting can join previously separated text.
+						const withheld = grant.scope.plainSecrets.some(secret => secret && line.includes(secret));
+						return `ID ${id}: ${withheld ? "[REDACTED]" : line}`;
+					});
+					const text = lines.join("\n") || "No approved artifact matches";
+					const output = toolResult<SearchToolDetails>({ displayContent: text })
+						.text(wrapUntrustedContent(text))
+						.done();
+					if (!grant.scope.isCurrent()) throw new Error("artifact_search_scope_revoked");
+					throwIfSearchCancelled();
+					guardDiscoveryDelivery(output, grant.scope.isCurrent);
+					return output;
+				} catch {
+					throwIfSearchCancelled();
+					throw new ToolError("Approved artifact discovery is unavailable for this query");
+				}
 			}
 
 			const normalizedSkip = skip === undefined ? 0 : Number.isFinite(skip) ? Math.floor(skip) : Number.NaN;
