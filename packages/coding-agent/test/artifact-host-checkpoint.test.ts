@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -11,6 +11,7 @@ import {
 	inspectHostedArtifactSession,
 	reserveHostedArtifactIds,
 } from "../src/session/internal/artifact-host-checkpoint";
+import { readArtifactSessionReceipt } from "../src/session/internal/artifact-issuance-receipt";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
 import { inspectSessionTranscriptFormatBounded } from "../src/session/session-retirement";
 
@@ -153,6 +154,7 @@ function headerOf(fixture: Fixture): Record<string, unknown> {
 }
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	for (const store of stores.splice(0).reverse()) store.close();
 	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
@@ -162,16 +164,18 @@ describe.skipIf(process.platform !== "linux")("hosted artifact checkpoint", () =
 		const fixture = await issuedFixture();
 		expect(await inspectHostedArtifactSession(fixture.target)).toBe("verified");
 		const header = headerOf(fixture);
+		const { parent, witness, sessionId } = fixture.target;
+		const receipt = readArtifactSessionReceipt(parent, witness, sessionId);
 		expect(header).toMatchObject({
 			type: "session",
 			id: fixture.sessionId,
 			version: 7,
 			cwd: fixture.cwd,
-			artifactGeneration: expect.any(String),
+			artifactGeneration: receipt.generation,
 		});
 		expect(typeof header.timestamp).toBe("string");
 		expect((header.timestamp as string).length).toBeGreaterThan(0);
-		expect((header.artifactGeneration as string).length).toBeGreaterThan(0);
+		expect(header.artifactGeneration).toHaveLength(36);
 		expect(header.filesystemScope).toBeUndefined();
 
 		reopen(fixture);
@@ -208,22 +212,22 @@ describe.skipIf(process.platform !== "linux")("hosted artifact checkpoint", () =
 		const cwd = temporaryRoot("artifact-host-checkpoint-race-cwd-");
 		const a = makeFixture({ dirs: dirsA, sessionId: "host-race-a", name: "time_host-race-a.jsonl", cwd });
 		const b = makeFixture({ dirs: dirsB, sessionId: "host-race-b", name: "time_host-race-b.jsonl", cwd });
-		const results = await Promise.allSettled([
-			createHostedArtifactSession(a.target, a.cwd),
-			createHostedArtifactSession(b.target, b.cwd),
-		]);
-		expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
-		expect(results.filter(result => result.status === "rejected")).toHaveLength(1);
-		const winnerIndex = results.findIndex(result => result.status === "fulfilled");
-		if (winnerIndex < 0) throw new Error("missing host issuance winner");
-		const [winner, loser] = winnerIndex === 0 ? [a, b] : [b, a];
-
-		expect(await inspectHostedArtifactSession(winner.target)).toBe("verified");
-		expect(await inspectHostedArtifactSession(loser.target)).toBe("unknown");
+		// Both contenders must pass the empty-directory checks before either publishes.
+		const publish = a.target.host.publishNoReplaceSync.bind(a.target.host);
+		let contender: Promise<void> | undefined;
+		vi.spyOn(a.target.host, "publishNoReplaceSync").mockImplementationOnce((...args) => {
+			contender = createHostedArtifactSession(b.target, b.cwd);
+			publish(...args);
+		});
+		const first = createHostedArtifactSession(a.target, a.cwd);
+		if (!contender) throw new Error("host claim publication not reached");
+		const results = await Promise.allSettled([first, contender]);
+		expect(results.map(result => result.status)).toEqual(["rejected", "fulfilled"]);
+		expect(await inspectHostedArtifactSession(b.target)).toBe("verified");
+		expect(await inspectHostedArtifactSession(a.target)).toBe("unknown");
 		expect(fs.existsSync(path.join(dirsA.host, "artifact-checkpoint"))).toBe(true);
-		expect(fs.existsSync(transcriptsFile(winner))).toBe(true);
-		for (const key of ["parent", "witness", "transcripts"] as const)
-			expect(fs.readdirSync(loser.dirs[key])).toEqual([]);
+		expect(fs.existsSync(transcriptsFile(b))).toBe(true);
+		for (const key of ["parent", "witness", "transcripts"] as const) expect(fs.readdirSync(a.dirs[key])).toEqual([]);
 	});
 
 	it("rejects both counters restored to older bytes while the host stays current", async () => {
