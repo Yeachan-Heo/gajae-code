@@ -16,6 +16,7 @@ import { acquireDaemonOwnership, type BotApi, TelegramNotificationDaemon } from 
 import {
 	CLIENT_PING_PONG_CAPABILITY,
 	NOTIFICATION_ROUTER_CAPABILITY,
+	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
 	SESSION_HOST_OBSERVER_CAPABILITY,
 	SUBSESSION_ROUTER_CAPABILITY,
 	TOOL_ACTIVITY_CAPABILITY,
@@ -721,6 +722,180 @@ describe("notification opt-out suppression (#8383)", () => {
 					expect(reattachedLegacyRouter.frames.filter(leaksForbiddenFrame)).toEqual([]);
 				} finally {
 					appendSpy.mockRestore();
+					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
+					await cleanupFixtureRoot(cleanup).catch(() => undefined);
+				}
+			},
+		);
+	}, 30_000);
+
+	test("consent revocation fences correlated prompt frames to a legacy notification adapter", async () => {
+		await withNotificationEnv(
+			{ GJC_NOTIFICATIONS: "0", GJC_NOTIFY: undefined, GJC_NOTIFICATIONS_TOKEN: undefined },
+			async () => {
+				const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-correlated-legacy-"));
+				tempDirs.push(cwd);
+				const agentDir = path.join(cwd, ".gjc", "agent");
+				const cleanup = await createNotificationFixtureRoot(cwd, agentDir);
+				const settings = isolatedNotificationSettings(agentDir, {
+					"notifications.enabled": true,
+					"notifications.telegram.enabled": true,
+					"notifications.telegram.botToken": BOT_TOKEN,
+					"notifications.telegram.chatId": "42",
+				});
+				const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
+				const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+				const api = {
+					on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) => {
+						handlers.set(event, handler);
+					},
+					registerCommand: (name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) => {
+						commands.set(name, command);
+					},
+					sendUserMessage: async (
+						_content: unknown,
+						options?: { onPreflightAccepted?: () => void; onPreflightAcceptCommit?: () => void | Promise<void> },
+					) => {
+						if (options?.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
+						else options?.onPreflightAccepted?.();
+					},
+				} as unknown as ExtensionAPI;
+				const controller = new NotificationSessionController({
+					eligible: true,
+					getConfig: () => getNotificationConfig(settings),
+				});
+				createNotificationsExtension(api, {
+					settings,
+					notificationsOptOut: false,
+					controller,
+					ensureTelegramDaemon: async () => "attached",
+				});
+
+				const sessionId = `optout-correlated-legacy-${Date.now()}`;
+				const ctx = {
+					cwd,
+					getActivePromptHandle: () => undefined,
+					sessionManager: {
+						getSessionId: () => sessionId,
+						getSessionName: () => "Correlated legacy adapter",
+						getArtifactsDir: () => cwd,
+						getCwd: () => cwd,
+					},
+					ui: { notify: () => {} },
+				} as unknown as ExtensionContext;
+				const endpointPath = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+
+				try {
+					await handlers.get("session_start")!({ type: "session_start" }, ctx);
+					await waitFor(() => fs.existsSync(endpointPath), 8_000, "lifecycle endpoint file");
+					await commands.get("notify")!.handler("on", ctx);
+					await waitFor(() => controller.query(ctx).running, 4_000, "notifications runtime after opt-in");
+
+					const { url, token } = readTestSdkEndpoint(endpointPath);
+					const frames: Array<Record<string, unknown>> = [];
+					const ws = new WebSocket(`${url}/?token=${encodeURIComponent(token)}`);
+					openSockets.push(ws);
+					ws.addEventListener("message", event => frames.push(JSON.parse(String((event as MessageEvent).data))));
+					await new Promise<void>((resolve, reject) => {
+						ws.addEventListener("open", () => resolve());
+						ws.addEventListener("error", () => reject(new Error("ws error")));
+					});
+					// Base-version ChatDaemonRuntime negotiates the observer +
+					// turn-stream pair and positioned notification effects, identifying
+					// it as a notification adapter without the newer router capability.
+					ws.send(
+						JSON.stringify({
+							type: "hello",
+							protocolVersion: 3,
+							capabilities: [
+								SESSION_HOST_OBSERVER_CAPABILITY,
+								TURN_STREAM_CAPABILITY,
+								POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
+							],
+						}),
+					);
+					await waitFor(() => frames.some(frame => frame.type === "hello"), 4_000, "server hello");
+
+					ws.send(
+						JSON.stringify({
+							type: "control_request",
+							id: "legacy-prompt-before-revoke",
+							operation: "turn.prompt",
+							input: { text: "accepted before revocation" },
+						}),
+					);
+					await waitFor(
+						() =>
+							frames.some(
+								frame => frame.type === "control_response" && frame.id === "legacy-prompt-before-revoke",
+							),
+						4_000,
+						"accepted legacy prompt response",
+					);
+					const acknowledgement = frames.find(
+						frame => frame.type === "control_response" && frame.id === "legacy-prompt-before-revoke",
+					) as { ok?: boolean; result?: { accepted?: boolean; commandId?: string; turnId?: string } } | undefined;
+					expect(acknowledgement).toMatchObject({ ok: true, result: { accepted: true } });
+					if (
+						typeof acknowledgement?.result?.commandId !== "string" ||
+						typeof acknowledgement.result.turnId !== "string"
+					)
+						throw new Error("missing accepted prompt correlation");
+
+					await handlers.get("agent_start")!({ type: "agent_start" }, ctx);
+					await handlers.get("message_update")!(
+						{
+							type: "message_update",
+							message: { role: "assistant", content: [{ type: "text", text: "pre-revocation" }] },
+							assistantMessageEvent: { type: "text_delta", delta: "pre-revocation-secret" },
+						},
+						ctx,
+					);
+					await waitFor(
+						() =>
+							frames.some(
+								frame =>
+									frame.type === "event" &&
+									frame.kind === "message_update" &&
+									JSON.stringify(frame).includes("pre-revocation-secret"),
+							),
+						4_000,
+						"pre-revocation correlated message_update",
+					);
+
+					await commands.get("notify")!.handler("off", ctx);
+					await waitFor(
+						() => frames.some(frame => frame.type === "notifications_revoked"),
+						4_000,
+						"revocation notice",
+					);
+					const boundary = frames.length;
+
+					await handlers.get("message_update")!(
+						{
+							type: "message_update",
+							message: { role: "assistant", content: [{ type: "text", text: "post-revocation" }] },
+							assistantMessageEvent: { type: "text_delta", delta: "post-revocation-secret" },
+						},
+						ctx,
+					);
+					await handlers.get("message_end")!(
+						{
+							type: "message_end",
+							message: { role: "assistant", content: "post-revocation-final-secret" },
+						},
+						ctx,
+					);
+					await handlers.get("agent_end")!({ type: "agent_end", stopReason: "complete", messages: [] }, ctx);
+					await sleep(200);
+
+					const leaked = frames.slice(boundary);
+					expect(JSON.stringify(leaked)).not.toContain("post-revocation-secret");
+					expect(JSON.stringify(leaked)).not.toContain("post-revocation-final-secret");
+					expect(leaked.some(frame => frame.kind === "message_update" || frame.kind === "message_end")).toBe(
+						false,
+					);
+				} finally {
 					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
 					await cleanupFixtureRoot(cleanup).catch(() => undefined);
 				}

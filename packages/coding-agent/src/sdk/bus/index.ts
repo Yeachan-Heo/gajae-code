@@ -6457,6 +6457,13 @@ export function createNotificationsExtension(
 			if (submission.abandoned) return;
 			const activeRuntime = runtime;
 			if (!activeRuntime) return;
+			// Consent revocation fences correlated delivery too: a notification adapter
+			// that had a prompt accepted before revocation must not keep receiving its
+			// subsequent streamed content or terminal frames.
+			if (notificationRouterDeliveryBlocked(submission.connectionId)) {
+				abandonPrompt(submission);
+				return;
+			}
 			const fail = (cause: string, frameBytes: number, failedJson = JSON.stringify(frame)) => {
 				// A non-terminal frame only reports progress from a still-running
 				// prompt, so its failure never publishes a synthetic terminal that
@@ -6487,6 +6494,10 @@ export function createNotificationsExtension(
 						const deadline = Date.now() + 3_000;
 						while (Date.now() < deadline) {
 							await Bun.sleep(50);
+							if (notificationRouterDeliveryBlocked(submission.connectionId)) {
+								abandonPrompt(submission);
+								return;
+							}
 							try {
 								activeRuntime.server.sendTo(submission.connectionId, failedJson);
 								return;
@@ -6507,6 +6518,10 @@ export function createNotificationsExtension(
 				terminalDeliveryFailure(cause, frameBytes);
 			};
 			const terminalDeliveryFailure = (cause: string, frameBytes: number) => {
+				if (notificationRouterDeliveryBlocked(submission.connectionId)) {
+					abandonPrompt(submission);
+					return;
+				}
 				const safeCause = isSafePromptFailureCode(cause) ? cause : "unknown";
 				const correlation = { commandId: String(frame.commandId), turnId: String(frame.turnId) };
 				const outcome = failedPromptOutcome({
@@ -6562,8 +6577,13 @@ export function createNotificationsExtension(
 						const bounded = boundedCorrelatedFrames(frame);
 						if (bounded) {
 							try {
-								for (const retryFrame of bounded)
+								for (const retryFrame of bounded) {
+									if (notificationRouterDeliveryBlocked(submission.connectionId)) {
+										abandonPrompt(submission);
+										return;
+									}
 									activeRuntime.server.sendTo(submission.connectionId, JSON.stringify(retryFrame));
+								}
 								return;
 							} catch (retryError) {
 								logger.warn(`sdk: bounded correlated delivery failed: ${String(retryError)}`);
@@ -7131,7 +7151,7 @@ export function createNotificationsExtension(
 				// durable claim stays authoritative for Q26 and restart recovery.
 				// Delivered regardless of acknowledgement: a pre-ack fatal failure must still
 				// settle the waiting request instead of leaving it pending forever.
-				if (runtime)
+				if (runtime && !notificationRouterDeliveryBlocked(submission.connectionId))
 					try {
 						runtime.server.sendTo(
 							submission.connectionId,
@@ -9731,6 +9751,9 @@ export function createNotificationsExtension(
 			const wasRevoked = initializedRuntime.notificationDeliveryRevoked;
 			initializedRuntime.notificationDeliveryRevoked = true;
 			abortPendingNotificationInboundPreflights(initializedRuntime);
+			for (const [, submission] of promptSubmissions) {
+				if (notificationAdapterConnection(submission.connectionId)) abandonPrompt(submission);
+			}
 			if (wasRevoked) return;
 			const notice = JSON.stringify({ type: "notifications_revoked", sessionId: id });
 			for (const connectionId of initializedRuntime.notificationRouterConnections()) {
