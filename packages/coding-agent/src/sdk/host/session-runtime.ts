@@ -45,7 +45,7 @@ import { isQueuedSubmissionUncertainError } from "../../session/internal/prompt-
 import { RESPONSE_LANGUAGE_REMINDER_TYPE } from "../../session/response-language";
 import type { SdkRunCapability } from "../../session/sdk-run-capability";
 import {
-	hostStorageIdentityForSessionManager,
+	establishHostStorageIdentityForSessionManager,
 	hostStorageModuleForSessionManager,
 } from "../../session/session-manager";
 import {
@@ -5683,6 +5683,8 @@ export async function reattestMasterSessionIdentity(input: {
 		);
 	});
 	if (!directExists) {
+		if (input.hostStorageModule !== undefined && input.hostStorageIdentity === undefined)
+			throw new Error("Host session storage identity is required to publish a host-store registration.");
 		await input.index.append({
 			type: "host_registered",
 			sessionId: input.sessionId,
@@ -9100,6 +9102,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					if (brokerRecoveryStopped) return;
 					const locator = await resolveSessionLocator(ctx.cwd, stateRoot);
 					const effectiveIncarnation = processIncarnation(process.pid);
+					const hostStorageModule = hostStorageModuleForSessionManager(ctx.sessionManager);
+					const hostStorageIdentity = establishHostStorageIdentityForSessionManager(ctx.sessionManager);
 					const direct = await reattestMasterSessionIdentity({
 						index,
 						locator,
@@ -9110,8 +9114,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 						sessionId,
 						pid: process.pid,
 						processIncarnation: effectiveIncarnation,
-						hostStorageModule: hostStorageModuleForSessionManager(ctx.sessionManager),
-						hostStorageIdentity: hostStorageIdentityForSessionManager(ctx.sessionManager),
+						hostStorageModule,
+						hostStorageIdentity,
 					});
 					if (brokerRecoveryStopped) return;
 					let brokerRegistrationEvent: SessionIndexEvent | undefined;
@@ -9149,12 +9153,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								pid: process.pid,
 								endpointMtimeMs,
 								endpointFileId,
-								...(hostStorageModuleForSessionManager(ctx.sessionManager) === undefined
-									? {}
-									: { hostStorageModule: hostStorageModuleForSessionManager(ctx.sessionManager) }),
-								...(hostStorageIdentityForSessionManager(ctx.sessionManager) === undefined
-									? {}
-									: { hostStorageIdentity: hostStorageIdentityForSessionManager(ctx.sessionManager) }),
+								...(hostStorageModule === undefined ? {} : { hostStorageModule }),
+								...(hostStorageIdentity === undefined ? {} : { hostStorageIdentity }),
 								...(ctx.sessionManager.isFilesystemConfined?.() === true
 									? { filesystemScope: "cwd" as const }
 									: {}),

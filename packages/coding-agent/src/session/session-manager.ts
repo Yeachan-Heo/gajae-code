@@ -3525,15 +3525,20 @@ function cloneAndFreezeSnapshot<T>(value: T): T {
 	return cloned;
 }
 
-const sessionHostStorageModules = new WeakMap<object, string>();
-const sessionHostStorageIdentities = new WeakMap<object, string>();
+type HostStorageBindingState = {
+	module: string;
+	identity: string | undefined;
+	establish: () => string | undefined;
+};
+
+const sessionHostStorageBindings = new WeakMap<object, HostStorageBindingState>();
 
 /**
  * Module identity of the host-supplied store owning a manager's transcripts, if any.
  * Works for both the concrete manager and its immutable read-only facade.
  */
 export function hostStorageModuleForSessionManager(value: unknown): string | undefined {
-	return value !== null && typeof value === "object" ? sessionHostStorageModules.get(value) : undefined;
+	return value !== null && typeof value === "object" ? sessionHostStorageBindings.get(value)?.module : undefined;
 }
 
 /**
@@ -3541,7 +3546,25 @@ export function hostStorageModuleForSessionManager(value: unknown): string | und
  * Works for both the concrete manager and its immutable read-only facade.
  */
 export function hostStorageIdentityForSessionManager(value: unknown): string | undefined {
-	return value !== null && typeof value === "object" ? sessionHostStorageIdentities.get(value) : undefined;
+	return value !== null && typeof value === "object" ? sessionHostStorageBindings.get(value)?.identity : undefined;
+}
+
+/**
+ * Re-prove the manager's effective host-store identity through its configured store before
+ * registration publishes a binding. Returns undefined for the ordinary file store; throws when
+ * a configured host store cannot prove its identity instead of appending an incomplete row.
+ */
+export function establishHostStorageIdentityForSessionManager(value: unknown): string | undefined {
+	if (value === null || typeof value !== "object") return undefined;
+	const binding = sessionHostStorageBindings.get(value);
+	if (binding === undefined) return undefined;
+	const identity = binding.establish();
+	if (identity === undefined)
+		throw new Error(
+			"Host session storage identity could not be proven before registration; refusing to publish an incomplete store binding.",
+		);
+	binding.identity = identity;
+	return identity;
 }
 
 /** Creates an immutable facade that never exposes SessionManager mutation authority. */
@@ -3575,10 +3598,8 @@ export function createReadonlySessionManager(manager: SessionManager): ReadonlyS
 		isFilesystemConfined: () => manager.isFilesystemConfined(),
 	});
 	readonlySessionArtifactCapabilities.set(facade, sessionArtifactCapability(manager)!);
-	const hostStorageModule = sessionHostStorageModules.get(manager);
-	if (hostStorageModule !== undefined) sessionHostStorageModules.set(facade, hostStorageModule);
-	const hostStorageIdentity = sessionHostStorageIdentities.get(manager);
-	if (hostStorageIdentity !== undefined) sessionHostStorageIdentities.set(facade, hostStorageIdentity);
+	const hostStorageBinding = sessionHostStorageBindings.get(manager);
+	if (hostStorageBinding !== undefined) sessionHostStorageBindings.set(facade, hostStorageBinding);
 	return facade;
 }
 
@@ -10258,9 +10279,12 @@ export class SessionManager {
 		this.#expectedConfinedRoot = expectedConfinedRoot;
 		const hostStorageModule = hostSessionStorageModuleIdentityFor(storage);
 		if (hostStorageModule !== undefined) {
-			sessionHostStorageModules.set(this, hostStorageModule);
-			const hostStorageIdentity = ensureHostSessionStorageIdentityForSessionsDir(storage, sessionDir);
-			if (hostStorageIdentity !== undefined) sessionHostStorageIdentities.set(this, hostStorageIdentity);
+			const establish = () => ensureHostSessionStorageIdentityForSessionsDir(storage, sessionDir);
+			sessionHostStorageBindings.set(this, {
+				module: hostStorageModule,
+				identity: establish(),
+				establish,
+			});
 		}
 		this.#ownershipClaims = new SessionClaimSet(persist ? ownership : "exempt", sessionId =>
 			sessionId === this.#sessionId ? this.#sessionFile : undefined,
