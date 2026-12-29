@@ -873,6 +873,11 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 			`Loaded ${candidate} but it lacks required retained unlink capability \`exactUnlinkRetained\`.`,
 		);
 	}
+	if (typeof bindings.windowsPayloadAbsent !== "function") {
+		throw new Error(
+			`Loaded ${candidate} but it lacks required Windows payload absence capability \`windowsPayloadAbsent\`.`,
+		);
+	}
 }
 
 function buildHelpMessage(ctx) {

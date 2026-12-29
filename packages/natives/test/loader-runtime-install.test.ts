@@ -62,8 +62,10 @@ describe("native runtime installation", () => {
 				}
 			},
 			exactUnlinkRetained: () => undefined,
+			windowsPayloadAbsent: () => false,
 		};
 		const { exactUnlinkRetained: _exactUnlinkRetained, ...stale } = currentBindings;
+		const { windowsPayloadAbsent: _windowsPayloadAbsent, ...stalePayloadAbsence } = currentBindings;
 
 		expect(() =>
 			validateLoadedBindings(
@@ -72,6 +74,13 @@ describe("native runtime installation", () => {
 				"stale-same-version.node",
 			),
 		).toThrow("exactUnlinkRetained");
+		expect(() =>
+			validateLoadedBindings(
+				{ versionSentinelExport: "__piNativesVCurrent", packageVersion: "current" },
+				stalePayloadAbsence,
+				"stale-payload-absence.node",
+			),
+		).toThrow("windowsPayloadAbsent");
 		expect(() =>
 			validateLoadedBindings(
 				{ versionSentinelExport: "__piNativesVCurrent", packageVersion: "current" },
