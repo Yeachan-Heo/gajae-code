@@ -23,6 +23,7 @@ import { YAML } from "bun";
 import { absoluteConfigPath, type LoadResult } from "../config/config-file";
 import { withFileLock } from "../config/file-lock";
 import { admitsDiscoveredEndpointTypes, fetchOpenAIModelsDiscovery } from "../config/internal/openai-models-discovery";
+import { markProviderReloadPending, providerReloadPending } from "../config/internal/provider-commit";
 import {
 	isValidProviderDisplayName,
 	type ModelOverride,
@@ -179,6 +180,11 @@ export interface ProviderSetupInput {
 	/** Performs the models.yml rename inside the caller's fence; see {@link ModelsConfigCommit}. */
 	commit?: ModelsConfigCommit;
 	/**
+	 * Runs only after a post-rename setup failure confirmed that the previous models config was
+	 * restored or removed. Successful setup and failed/uncertain rollbacks keep restart evidence.
+	 */
+	onConfigRolledBack?: () => void;
+	/**
 	 * SDK setup resolves the effective prior endpoint from the locked models config (including a
 	 * registry or provider default when the replaced entry has no explicit baseUrl); the origin
 	 * transition uses that same value instead of only the replaced entry's field.
@@ -190,9 +196,10 @@ export interface ProviderSetupInput {
  * The commit of a models.yml write, handed to the caller: it re-asserts its decision and calls
  * `rename` synchronously, inside its own fence (for example the credential store's write lock), so
  * nothing it checked can change before the new file is in place. Throwing instead of renaming leaves
- * models.yml unchanged. The rename must happen before this returns.
+ * models.yml unchanged. The rename must happen before this returns. The config writer supplies
+ * its staged path for generation tracking; a rename-only caller need not provide one.
  */
-export type ModelsConfigCommit = (rename: () => void) => void;
+export type ModelsConfigCommit = (rename: () => void, stagedFile?: string) => void;
 
 export interface ProviderSetupResult {
 	providerId: string;
@@ -1025,7 +1032,7 @@ async function writeModelsConfig(
 			options.commit(() => {
 				fsSync.renameSync(tempPath, modelsPath);
 				renamed = true;
-			});
+			}, tempPath);
 			if (!renamed) throw new Error("Provider setup did not commit the models config.");
 		} else await fs.rename(tempPath, modelsPath);
 		try {
@@ -1300,6 +1307,9 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		const latest = await readModelsConfig(modelsPath);
 		assertProviderEntryUnchanged(current, latest, validated.providerId);
 		const configExistedBeforeCommit = await Bun.file(modelsPath).exists();
+		// A rollback reserializes this document into a different inode. Capture its
+		// unresolved evidence under the config lock, before replacing the file.
+		const priorReloadPending = configExistedBeforeCommit && providerReloadPending(modelsPath);
 		let configCommitted = false;
 		try {
 			let originTransition: CredentialOriginTransition | undefined;
@@ -1335,11 +1345,11 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 			try {
 				if (needsFence(replacedEntry) || (!replacedEntry && !sdkFenced)) {
 					await withCredentialStore(async store => {
-						await publish(rename => {
+						await publish((rename, stagedFile) => {
 							const commit = (): void => {
 								if (replacedEntry) assertNoInheritedCredential(store, replacedEntry);
 								else assertBoundCredentials(store);
-								if (input.commit) input.commit(rename);
+								if (input.commit) input.commit(rename, stagedFile);
 								else rename();
 							};
 							if (store.underCredentialWriteLock) store.underCredentialWriteLock(commit);
@@ -1389,9 +1399,12 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		} catch (error) {
 			if (configCommitted) {
 				try {
-					if (configExistedBeforeCommit)
-						await writeModelsConfig(modelsPath, latest, undefined, { bypassSemanticValidation: true });
-					else await fs.rm(modelsPath, { force: true });
+					if (configExistedBeforeCommit) {
+						await writeModelsConfig(modelsPath, latest, undefined, {
+							bypassSemanticValidation: true,
+							commit: priorReloadPending ? restorePendingConfig : undefined,
+						});
+					} else await fs.rm(modelsPath, { force: true });
 				} catch {
 					// Store/config errors can contain credentials; never log or
 					// interpolate them. Log independently of the wizard, which may
@@ -1399,6 +1412,11 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 					const message = `Provider '${validated.providerId}' setup failed while updating credentials and could not restore the previous provider settings; credential recovery is required.`;
 					logger.error(message);
 					throw new Error(message, { cause: error });
+				}
+				try {
+					input.onConfigRolledBack?.();
+				} catch {
+					// The config rollback is already durable; keep restart evidence rather than mask the setup error.
 				}
 				// A cleanup failure already explains rollback and recovery; do not
 				// replace it with the generic credential-update message.
@@ -1711,6 +1729,8 @@ export interface DiscoveryCatalogRefresher {
 		mode: "offline" | "online" | "online-if-uncached",
 		credentialSessionId?: string,
 		after?: Promise<unknown>,
+		signal?: AbortSignal,
+		options?: { onCommitPublished?: () => void },
 	): Promise<void>;
 	refreshProvider(
 		providerId: string,
@@ -1720,7 +1740,42 @@ export interface DiscoveryCatalogRefresher {
 	getProviderDiscoveryState(providerId: string): { status: string; error?: string } | undefined;
 }
 
-export type CommitReload = { hold(): void; release(): void; reload(): Promise<void> };
+export type CommitReload = { hold(stagedFile?: string): void; release(): void; reload(): Promise<void> };
+
+// Fence the restored generation before it becomes visible. No catalog was
+// published for it, so release only the local guard, not the durable marker.
+const restorePendingConfig: ModelsConfigCommit = (rename, stagedFile) => {
+	if (!stagedFile) throw new Error("Provider rollback requires a staged config before rename.");
+	commitProviderSetupRename(rename, stagedFile).settled();
+};
+
+export interface ProviderSetupRenameCleanup {
+	settled(): void;
+	/** Retire the exact restart marker after a confirmed post-rename config rollback. */
+	rollback(): void;
+}
+
+/**
+ * Commit a standalone provider setup rename with the durable restart marker. There is no
+ * catalog queue in this process to publish the new file, so a successful rename leaves the
+ * marker for a restarted reader's matching catalog publication to retire. A rename that
+ * throws wrote no new generation, so its marker is removed instead. Always settle the
+ * process-local guard after setup; retire the marker only on confirmed rollback.
+ */
+export function commitProviderSetupRename(rename: () => void, stagedFile: string): ProviderSetupRenameCleanup {
+	const marker = markProviderReloadPending(stagedFile);
+	try {
+		rename();
+	} catch (error) {
+		try {
+			marker.publish();
+		} finally {
+			marker.settled();
+		}
+		throw error;
+	}
+	return { settled: marker.settled, rollback: marker.publish };
+}
 
 /**
  * Take the catalog queue slot synchronously before rename, closing dispatch admission.
@@ -1734,10 +1789,28 @@ export function reloadAtCommit(
 	const written = Promise.withResolvers<void>();
 	let queued: Promise<void> | undefined;
 	return {
-		hold: () => {
+		hold: stagedFile => {
 			if (queued) return;
-			queued = registry.refresh("offline", credentialSessionId, written.promise);
-			queued.catch(() => undefined);
+			// A caller without a staged file still needs the dispatch barrier, but has no
+			// generation to fence: only an explicit path earns a durable restart marker.
+			const marker = stagedFile === undefined ? undefined : markProviderReloadPending(stagedFile);
+			try {
+				queued = registry.refresh(
+					"offline",
+					credentialSessionId,
+					written.promise,
+					undefined,
+					marker ? { onCommitPublished: marker.publish } : undefined,
+				);
+			} finally {
+				if (marker) {
+					// Disposal can settle the reload before rename or credential publication has finished.
+					const settled = Promise.allSettled([written.promise, queued]).then(marker.settled);
+					// A follow-up targeted probe must see a settled marker, not the queued writer.
+					if (queued) queued = queued.finally(() => settled);
+				}
+				void queued?.catch(() => {});
+			}
 		},
 		release: () => written.resolve(),
 		reload: () => queued ?? registry.refresh("offline", credentialSessionId),
@@ -1752,8 +1825,8 @@ export async function addLiveApiCompatibleProvider(
 	const commit = reloadAtCommit(registry, credentialSessionId);
 	const result = await addApiCompatibleProvider({
 		...input,
-		commit: rename => {
-			commit.hold();
+		commit: (rename, stagedFile) => {
+			commit.hold(stagedFile);
 			rename();
 		},
 	}).finally(commit.release);

@@ -13,16 +13,34 @@ import {
 } from "../config/update-channel";
 import { initTheme } from "../modes/theme/theme";
 
+export interface UpdateRecoveryCommandOptions {
+	retireOnly?: boolean;
+	persistIntentOnly?: boolean;
+	clearIntentOnly?: boolean;
+}
+
 export async function runUpdateRecoveryCommand(
-	recover: () => Promise<void> = () => runManagedNotifyRecovery({}),
+	recover?: (options: UpdateRecoveryCommandOptions) => Promise<void>,
+	options: UpdateRecoveryCommandOptions = {},
 ): Promise<void> {
+	const retireOnly = options.retireOnly === true;
+	const clearIntentOnly = options.clearIntentOnly === true;
+	const persistIntentOnly = !clearIntentOnly && options.persistIntentOnly === true;
 	try {
-		await recover();
+		await (
+			recover ?? ((recoveryOptions: UpdateRecoveryCommandOptions) => runManagedNotifyRecovery({}, recoveryOptions))
+		)({ retireOnly, persistIntentOnly, clearIntentOnly });
 	} catch (error) {
 		const reason = error instanceof Error ? error.message : String(error);
-		process.stderr.write(
-			`Post-update recovery failed: ${reason}. For each configured notification daemon (telegram, discord, or slack), manually run 'gjc daemon stop <kind> --force' and then 'gjc daemon reload <kind>', then run 'gjc notify recovery'.\n`,
-		);
+		if (persistIntentOnly || clearIntentOnly) {
+			process.stderr.write(
+				`${persistIntentOnly ? "Recovery intent persistence" : "Recovery intent cleanup"} failed: ${reason}.\n`,
+			);
+		} else {
+			process.stderr.write(
+				`${retireOnly ? "Pre-update daemon retirement" : "Post-update recovery"} failed: ${reason}. For each configured notification daemon (telegram, discord, or slack), manually run 'gjc daemon stop <kind> --force' and then 'gjc daemon reload <kind>', then run 'gjc notify recovery'.\n`,
+			);
+		}
 		process.exitCode = 1;
 	}
 }
@@ -33,6 +51,18 @@ export default class Update extends Command {
 	static flags = {
 		force: Flags.boolean({ char: "f", description: "Force update", default: false }),
 		check: Flags.boolean({ char: "c", description: "Check for updates without installing", default: false }),
+		"retire-only": Flags.boolean({
+			description: "Internal pre-update retirement only (update-recovery)",
+			default: false,
+		}),
+		"persist-intent-only": Flags.boolean({
+			description: "Internal pre-publication recovery intent only (update-recovery)",
+			default: false,
+		}),
+		"clear-intent-only": Flags.boolean({
+			description: "Internal rollback recovery intent cleanup only (update-recovery)",
+			default: false,
+		}),
 		channel: Flags.string({
 			description: `Release channel to update from (${UPDATE_CHANNELS.join(" or ")}); defaults to the startup.updateChannel setting`,
 		}),
@@ -49,7 +79,11 @@ export default class Update extends Command {
 	async run(): Promise<void> {
 		const { args, flags } = await this.parse(Update);
 		if (args.action === "update-recovery") {
-			await runUpdateRecoveryCommand();
+			await runUpdateRecoveryCommand(undefined, {
+				retireOnly: Boolean(flags["retire-only"]),
+				persistIntentOnly: Boolean(flags["persist-intent-only"]),
+				clearIntentOnly: Boolean(flags["clear-intent-only"]),
+			});
 			return;
 		}
 		let channel: UpdateChannel | undefined;

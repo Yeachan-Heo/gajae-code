@@ -749,6 +749,7 @@ describe("ChatDaemonController ownership safety", () => {
 
 		test.each([
 			["lower", chatDaemonGeneration(kind) - 1, "owner_spawned", "stale"],
+			["pre-opt-out", kind === "discord" ? 94 : 101, "owner_spawned", "stale"],
 			["equal", chatDaemonGeneration(kind), "attached", "running"],
 			["legacy", undefined, "owner_spawned", "stale"],
 			["newer", chatDaemonGeneration(kind) + 1, "attached", "running"],
