@@ -1604,7 +1604,7 @@ test("an existing private transcript keeps opening in place after the store chan
 	expect(await Bun.file(legacyFile).exists()).toBe(true);
 });
 
-test("a legacy private transcript without a trusted identity is preserved across replay and deletion", async () => {
+test("a legacy private transcript keeps its data on unverifiable replay and resolves its identity when loaded", async () => {
 	const h = await fixture();
 	const privateDirectory = path.join(h.dataDir, "sessions");
 	const project = await h.call<DesktopProject>("project.open", { path: h.projectDir });
@@ -1622,6 +1622,7 @@ test("a legacy private transcript without a trusted identity is preserved across
 	await legacy.flush();
 	const legacyFile = legacy.getSessionFile();
 	if (!legacyFile) throw new Error("Legacy transcript was not persisted");
+	const legacySessionId = legacy.getSessionId();
 	await legacy.closeStrict();
 	const bytes = await Bun.file(legacyFile).text();
 	const legacyId = crypto.randomUUID();
@@ -1662,17 +1663,25 @@ test("a legacy private transcript without a trusted identity is preserved across
 	expect(replayed.sessions.some(row => row.id === legacyId)).toBe(true);
 	expect(replayed.pendingDeletes ?? []).toEqual([]);
 	expect(await Bun.file(legacyFile).text()).toBe(bytes);
-	await expect(h.call("session.delete", { sessionId: legacyId })).rejects.toThrow(
-		"Cannot verify this conversation's transcript identity",
-	);
-	const refused = (await Bun.file(catalogPath).json()) as {
+	expect(deletion).not.toHaveBeenCalled();
+	// Opening the legacy row records the transcript identity it actually loaded, so the
+	// normal exact-delete contract applies once the conversation is opened.
+	await h.call("session.select", { sessionId: legacyId });
+	const loaded = (await Bun.file(catalogPath).json()) as {
+		sessions: Array<{ id: string; scope?: string; sessionId?: string }>;
+	};
+	expect(loaded.sessions.find(row => row.id === legacyId)).toMatchObject({
+		scope: "desktop",
+		sessionId: legacySessionId,
+	});
+	await h.call("session.delete", { sessionId: legacyId });
+	expect(await Bun.file(legacyFile).exists()).toBe(false);
+	const deleted = (await Bun.file(catalogPath).json()) as {
 		sessions: Array<{ id: string }>;
 		pendingDeletes?: Array<{ id: string }>;
 	};
-	expect(refused.sessions.some(row => row.id === legacyId)).toBe(true);
-	expect(refused.pendingDeletes ?? []).toEqual([]);
-	expect(await Bun.file(legacyFile).text()).toBe(bytes);
-	expect(deletion).not.toHaveBeenCalled();
+	expect(deleted.sessions.some(row => row.id === legacyId)).toBe(false);
+	expect(deleted.pendingDeletes ?? []).toEqual([]);
 });
 
 test("a missing private transcript cannot authorize cleanup or a replacement on retry", async () => {
@@ -2172,31 +2181,50 @@ test("a row whose transcript another surface removed can still be deleted", asyn
 	expect(after.sessions).toEqual([]);
 });
 
-test("a missing transcript keeps its pending row until managed artifact cleanup succeeds", async () => {
+test("an approved managed deletion interrupted after transcript removal resumes cleanup at startup", async () => {
 	const h = await fixture();
 	const project = await h.call<DesktopProject>("project.open", { path: h.projectDir });
 	const session = await h.call<DesktopSession>("session.create", { projectId: project.id });
 	const manager = h.created[0]!.session.sessionManager;
 	const transcript = manager.getSessionFile();
-	const artifacts = manager.getArtifactsDir();
-	if (!transcript || !artifacts) throw new Error("Expected managed transcript and artifact scope");
-	const retained = path.join(artifacts, "retained-output.txt");
-	await Bun.write(retained, "owned derived artifact");
+	if (!transcript) throw new Error("Expected managed transcript");
+	const spill = `${transcript}.spill.capture-owned`;
+	await Bun.write(spill, "owned derived spill");
+	const deleteVerified = FileSessionStorage.prototype.deleteSessionVerified;
+	const interrupted = vi
+		.spyOn(FileSessionStorage.prototype, "deleteSessionVerified")
+		.mockImplementation(async function (this: FileSessionStorage, ...args: Parameters<typeof deleteVerified>) {
+			const result = await deleteVerified.apply(this, args);
+			if (result.kind === "deleted") throw new Error("simulated interruption after transcript removal");
+			return result;
+		});
+	try {
+		await expect(h.call("session.delete", { sessionId: session.id })).rejects.toThrow(
+			"simulated interruption after transcript removal",
+		);
+	} finally {
+		interrupted.mockRestore();
+	}
+	expect(await Bun.file(transcript).exists()).toBe(false);
+	expect(await Bun.file(spill).text()).toBe("owned derived spill");
+	const pending = (await Bun.file(path.join(h.dataDir, "catalog.json")).json()) as {
+		sessions: Array<{ id: string }>;
+		pendingDeletes?: Array<{ id: string }>;
+	};
+	expect(pending.sessions.some(row => row.id === session.id)).toBe(true);
+	expect(pending.pendingDeletes?.map(item => item.id)).toEqual([session.id]);
 	await h.restart();
-	await fs.rm(transcript);
-	await fs.rename(artifacts, `${artifacts}.held`);
-	await Bun.write(artifacts, "not a directory");
-	await expect(h.call("session.delete", { sessionId: session.id })).rejects.toThrow("not a directory");
-	expect(h.snapshot().sessions.some(row => row.id === session.id)).toBe(true);
-	expect(await Bun.file(artifacts).text()).toBe("not a directory");
-	await fs.unlink(artifacts);
-	await fs.rename(`${artifacts}.held`, artifacts);
-	await h.call("session.delete", { sessionId: session.id });
-	expect(await Bun.file(retained).exists()).toBe(false);
+	expect(await Bun.file(spill).exists()).toBe(false);
 	expect(h.snapshot().sessions).toEqual([]);
+	const after = (await Bun.file(path.join(h.dataDir, "catalog.json")).json()) as {
+		sessions: Array<{ id: string }>;
+		pendingDeletes?: Array<{ id: string }>;
+	};
+	expect(after.sessions).toEqual([]);
+	expect(after.pendingDeletes ?? []).toEqual([]);
 });
 
-test("deleting an unopened missing transcript also removes its SDK artifact directory", async () => {
+test("an unapproved artifact payload beside a missing managed transcript is preserved and reported", async () => {
 	const h = await fixture();
 	const project = await h.call<DesktopProject>("project.open", { path: h.projectDir });
 	const session = await h.call<DesktopSession>("session.create", { projectId: project.id });
@@ -2208,13 +2236,16 @@ test("deleting an unopened missing transcript also removes its SDK artifact dire
 	await Bun.write(retained, "owned derived artifact");
 	await h.restart();
 	await fs.rm(transcript);
-	expect(await Bun.file(retained).exists()).toBe(true);
-	await h.call("session.delete", { sessionId: session.id });
-	expect(await Bun.file(retained).exists()).toBe(false);
-	await expect(fs.stat(artifacts)).rejects.toMatchObject({ code: "ENOENT" });
-	expect(h.snapshot().sessions).toEqual([]);
-	const after: { sessions: unknown[] } = await Bun.file(path.join(h.dataDir, "catalog.json")).json();
-	expect(after.sessions).toEqual([]);
+	await expect(h.call("session.delete", { sessionId: session.id })).rejects.toThrow();
+	expect(await Bun.file(retained).text()).toBe("owned derived artifact");
+	expect((await fs.stat(artifacts)).isDirectory()).toBe(true);
+	expect(h.snapshot().sessions.some(row => row.id === session.id)).toBe(true);
+	const after = (await Bun.file(path.join(h.dataDir, "catalog.json")).json()) as {
+		sessions: Array<{ id: string }>;
+		pendingDeletes?: Array<{ id: string }>;
+	};
+	expect(after.sessions.some(row => row.id === session.id)).toBe(true);
+	expect(after.pendingDeletes?.map(item => item.id)).toEqual([session.id]);
 });
 
 test("deleting a live conversation whose transcript vanished disposes the session it still owns", async () => {

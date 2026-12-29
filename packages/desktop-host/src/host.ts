@@ -2502,8 +2502,11 @@ export class DesktopHost {
 			}
 			let deletionError: unknown;
 			try {
-				if (currentFingerprint !== undefined)
-					await this.#deleteTranscript(deletion.file, deletion.scope, expectedSessionId);
+				// An absent private transcript retains its former no-authority behavior. An absent
+				// managed transcript still asks the SDK to confirm cleanup, including resuming an
+				// approved deletion recorded before an interruption.
+				const needsDelete = currentFingerprint !== undefined || deletion.scope === "managed";
+				if (needsDelete) await this.#deleteTranscript(deletion.file, deletion.scope, expectedSessionId);
 			} catch (error) {
 				deletionError = error;
 			}
@@ -2581,12 +2584,17 @@ export class DesktopHost {
 			(current !== undefined && current !== deletion.transcriptFingerprint)
 		)
 			throw new Error("Transcript changed since deletion was requested");
-		const needsDelete = current !== undefined || deletion.transcriptFingerprint === undefined;
+		// Losing an observed original during the initial request never grants new deletion
+		// authority. A retried managed deletion still asks the SDK to confirm cleanup when
+		// the transcript is absent; the SDK decides whether approved evidence allows it.
+		const needsDelete =
+			current !== undefined ||
+			deletion.transcriptFingerprint === undefined ||
+			(!added && deletion.scope === "managed");
 		let deletionError: unknown;
 		try {
-			// Losing an observed original during persistence or retry never grants new
-			// deletion authority. A request that began absent keeps its managed cleanup
-			// contract across retries, but only while the path remains absent.
+			// A request that began absent keeps its managed cleanup contract across retries,
+			// but only while the path remains absent.
 			if (current === undefined && deletion.transcriptFingerprint === undefined && deletion.scope !== "managed")
 				throw new Error("Cannot verify cleanup of a missing private transcript. Its catalog entry was retained.");
 			if (needsDelete) {
