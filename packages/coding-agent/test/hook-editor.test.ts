@@ -8,6 +8,7 @@ import { setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import * as externalEditor from "@gajae-code/coding-agent/utils/external-editor";
 import { setKeybindings, type TUI } from "@gajae-code/tui";
+import { createMainRootStub } from "./helpers/main-root-stub";
 import { loadTestTheme } from "./helpers/test-theme";
 
 beforeAll(async () => {
@@ -86,6 +87,12 @@ function createControllerContext(rows = 30, columns = 120) {
 		},
 		hookEditor: undefined,
 	} as unknown as TestContext;
+	(ctx as unknown as { mainRoot: unknown }).mainRoot = createMainRootStub({
+		editor,
+		editorContainer,
+		ui,
+		getRestoreComposer: () => ctx.restoreComposer,
+	});
 
 	return { ctx, editor, editorContainer, ui };
 }

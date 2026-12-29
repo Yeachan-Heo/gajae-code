@@ -237,30 +237,49 @@ async function accept(
 	);
 }
 
-async function writeBaseVersionRegistryState(data: RegistryFixture, registry: SignedRegistryFixture): Promise<void> {
-	const manifestSha256 = sha256(registry.manifestBody);
-	const revision = registry.manifest.signed.registryRevision;
+async function writeBaseVersionRegistryState(
+	data: RegistryFixture,
+	registry: SignedRegistryFixture | SignedRegistryFixture[],
+	options: {
+		activeRevision?: number;
+		highestSeenRevision?: number;
+		highestSeenManifestSha256?: string;
+		pinnedRevision?: number;
+	} = {},
+): Promise<void> {
+	const entries = (Array.isArray(registry) ? registry : [registry])
+		.map(entry => {
+			const manifestSha256 = sha256(entry.manifestBody);
+			const revision = entry.manifest.signed.registryRevision;
+			return {
+				revision,
+				generation: {
+					manifest: entry.manifest,
+					snapshot: entry.snapshot,
+					profiles: entry.profiles,
+					presets: entry.presets,
+					manifestSha256,
+					acceptedAt: "2026-08-24T09:41:42.000Z",
+					etag: '"legacy-revision"',
+					manifestUrl,
+					manifestOrigin: new URL(manifestUrl).origin,
+					retainedProfiles: [],
+					retainedPresets: [],
+					retainedDynamicProviders: [],
+				},
+			};
+		})
+		.sort((left, right) => right.revision - left.revision);
+	const highest = entries[0]!;
+	const highestSeenRevision = options.highestSeenRevision ?? highest.revision;
 	const state = {
 		version: 1,
-		activeRevision: revision,
-		highestSeenRevision: revision,
-		highestSeenManifestSha256: manifestSha256,
-		history: [
-			{
-				manifest: registry.manifest,
-				snapshot: registry.snapshot,
-				profiles: registry.profiles,
-				presets: registry.presets,
-				manifestSha256,
-				acceptedAt: "2026-08-24T09:41:42.000Z",
-				etag: '"legacy-revision"',
-				manifestUrl,
-				manifestOrigin: new URL(manifestUrl).origin,
-				retainedProfiles: [],
-				retainedPresets: [],
-				retainedDynamicProviders: [],
-			},
-		],
+		activeRevision: options.activeRevision ?? highest.revision,
+		highestSeenRevision,
+		highestSeenManifestSha256:
+			options.highestSeenManifestSha256 ??
+			(entries.find(entry => entry.revision === highestSeenRevision) ?? highest).generation.manifestSha256,
+		history: entries.map(entry => entry.generation),
 		lastCheckedAt: "2026-08-24T09:41:42.000Z",
 	};
 	const body = `${JSON.stringify(state)}\n`;
@@ -268,6 +287,11 @@ async function writeBaseVersionRegistryState(data: RegistryFixture, registry: Si
 	await fs.mkdir(paths, { recursive: true });
 	await Bun.write(path.join(paths, "state.json"), body);
 	await Bun.write(path.join(paths, "state.backup.json"), body);
+	if (options.pinnedRevision !== undefined)
+		await Bun.write(
+			path.join(paths, "control.json"),
+			`${JSON.stringify({ version: 1, disabled: false, pinnedRevision: options.pinnedRevision })}\n`,
+		);
 }
 
 afterEach(async () => {
@@ -1748,6 +1772,49 @@ describe("signed model preset registry", () => {
 			activeRevision: 4,
 			highestSeenRevision: 4,
 		});
+	});
+
+	test("preserves a pinned older verified generation when legacy floor recovery fails to refresh", async () => {
+		const data = await fixture();
+		const legacyPreset = {
+			...registryPreset("remote-model"),
+			reasoning: true,
+			thinking: { mode: "effort", minLevel: "low", maxLevel: "high", defaultOff: true, supportsOff: false },
+		} as const;
+		const legacy = signedRegistry(data.privateKey, 3, [registryProfile("remote")], [legacyPreset]);
+		const verified = signedRegistry(data.privateKey, 2);
+		await writeBaseVersionRegistryState(data, [legacy, verified], {
+			activeRevision: 3,
+			highestSeenRevision: 3,
+			pinnedRevision: 2,
+		});
+		const controlPath = path.join(data.agentDir, "model-presets", "control.json");
+		const offline = (async () => {
+			throw new Error("offline");
+		}) as unknown as typeof fetch;
+		await expect(accept(data, signedRegistry(data.privateKey, 4), offline)).rejects.toThrow(
+			"Registry refresh failed.",
+		);
+		expect(await Bun.file(controlPath).json()).toMatchObject({ pinnedRevision: 2 });
+		expect(getModelPresetRegistryStatus({ agentDir: data.agentDir })).toMatchObject({
+			activeRevision: 2,
+			pinnedRevision: 2,
+			highestSeenRevision: 3,
+		});
+		expect(loadAcceptedModelPresetRegistry(data.agentDir, {}).revision).toBe(2);
+		await expect(accept(data, signedRegistry(data.privateKey, 2))).rejects.toThrow(/downgrade/i);
+		await expect(accept(data, signedRegistry(data.privateKey, 4))).resolves.toMatchObject({
+			status: "updated",
+			revision: 4,
+		});
+		expect(await Bun.file(controlPath).json()).toMatchObject({ pinnedRevision: 2 });
+		expect(getModelPresetRegistryStatus({ agentDir: data.agentDir })).toMatchObject({
+			cacheHealth: "valid",
+			activeRevision: 2,
+			pinnedRevision: 2,
+			highestSeenRevision: 4,
+		});
+		expect(loadAcceptedModelPresetRegistry(data.agentDir, {}).revision).toBe(2);
 	});
 
 	test("keeps a rollback active intent while taking the maximum floor from a stale backup", async () => {

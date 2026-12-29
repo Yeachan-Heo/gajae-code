@@ -222,6 +222,7 @@ export class KeybindingsManager {
 	#conflicts: KeybindingConflict[] = [];
 	#bindingsByCanonicalKey = new Map<string, Set<Keybinding>>();
 	#bindingsByShiftedSymbol = new Map<string, Set<Keybinding>>();
+	#printableAsciiBound = new Uint8Array(128);
 	#lastMatchData: string | undefined;
 	#lastMatchKittyActive = false;
 	#lastMatchUseFallback = false;
@@ -239,6 +240,7 @@ export class KeybindingsManager {
 		this.#conflicts = [];
 		this.#bindingsByCanonicalKey.clear();
 		this.#bindingsByShiftedSymbol.clear();
+		this.#printableAsciiBound.fill(0);
 		this.#lastMatchData = undefined;
 		this.#lastMatchUseFallback = false;
 		this.#lastPrimaryMatches = undefined;
@@ -275,6 +277,19 @@ export class KeybindingsManager {
 						this.#bindingsByCanonicalKey.set(canonical, set);
 					}
 					set.add(bindingId);
+					if (canonical === "space") {
+						this.#printableAsciiBound[0x20] = 1;
+					} else if (canonical.length === 1) {
+						const code = canonical.charCodeAt(0);
+						if (code >= 0x21 && code <= 0x7e) {
+							this.#printableAsciiBound[code] = 1;
+						}
+					} else if (canonical.length === 7 && canonical.startsWith("shift+")) {
+						const code = canonical.charCodeAt(6);
+						if (code >= 0x61 && code <= 0x7a) {
+							this.#printableAsciiBound[code - 32] = 1;
+						}
+					}
 				}
 				if (SHIFTED_SYMBOL_KEYS.has(key)) {
 					let shiftedSet = this.#bindingsByShiftedSymbol.get(key);
@@ -288,11 +303,89 @@ export class KeybindingsManager {
 		}
 	}
 
+	#resolveEscapeMatchCache(data: string): void {
+		const kittyActive = isKittyProtocolActive();
+		if (this.#lastMatchData === data && this.#lastMatchKittyActive === kittyActive) {
+			return;
+		}
+		this.#lastMatchData = data;
+		this.#lastMatchKittyActive = kittyActive;
+		const resolved = resolveKeyMatchCandidates(data);
+		this.#lastMatchUseFallback = resolved.useFallback;
+		if (resolved.useFallback) {
+			this.#lastPrimaryMatches = undefined;
+			this.#lastSecondaryMatches = undefined;
+		} else {
+			this.#lastPrimaryMatches =
+				resolved.primary !== undefined ? this.#bindingsByCanonicalKey.get(resolved.primary) : undefined;
+			if (resolved.primary?.startsWith("shift+")) {
+				const keyName = resolved.primary.slice("shift+".length);
+				this.#lastSecondaryMatches = SHIFTED_SYMBOL_KEYS.has(keyName)
+					? this.#bindingsByShiftedSymbol.get(keyName)
+					: undefined;
+			} else if (resolved.secondary !== undefined) {
+				this.#lastSecondaryMatches = this.#bindingsByCanonicalKey.get(resolved.secondary);
+			} else {
+				this.#lastSecondaryMatches = undefined;
+			}
+		}
+	}
+
+	#matchesFallback(data: string, keybinding: Keybinding): boolean {
+		const keys = this.#keysById.get(keybinding) ?? [];
+		for (const key of keys) {
+			if (matchesKey(data, key)) return true;
+		}
+
+		// Handle shifted symbol keys (e.g., shift+- produces _ on US layout)
+		const parsed = parseKey(data);
+		if (!parsed?.startsWith("shift+")) return false;
+		const keyName = parsed.slice("shift+".length);
+		if (!SHIFTED_SYMBOL_KEYS.has(keyName)) return false;
+		return keys.includes(keyName as KeyId);
+	}
+
+	/**
+	 * Returns true if `data` matches at least one registered keybinding.
+	 * Single-byte printable ASCII characters are checked in O(1) via a precomputed table.
+	 */
+	hasAnyMatch(data: string): boolean {
+		const len = data.length;
+		if (len === 1) {
+			const code = data.charCodeAt(0);
+			if (code >= 0x20 && code <= 0x7e) {
+				return this.#printableAsciiBound[code] !== 0;
+			}
+			if (code > 0x7f) return false;
+			if (code === 0x08) {
+				const resolved = isWindowsTerminalSession() ? "ctrl+backspace" : "backspace";
+				return this.#bindingsByCanonicalKey.has(resolved);
+			}
+			const resolved = resolveKeyMatchCandidates(data);
+			return (
+				(resolved.primary !== undefined && this.#bindingsByCanonicalKey.has(resolved.primary)) ||
+				(resolved.secondary !== undefined && this.#bindingsByCanonicalKey.has(resolved.secondary))
+			);
+		}
+		if (len === 0 || data.charCodeAt(0) !== 0x1b) {
+			return false;
+		}
+		this.#resolveEscapeMatchCache(data);
+		if (this.#lastMatchUseFallback) {
+			for (const keybinding of this.#keysById.keys()) {
+				if (this.#matchesFallback(data, keybinding)) return true;
+			}
+			return false;
+		}
+		return this.#lastPrimaryMatches !== undefined || this.#lastSecondaryMatches !== undefined;
+	}
+
 	matches(data: string, keybinding: Keybinding): boolean {
 		const len = data.length;
 		if (len === 1) {
 			const code = data.charCodeAt(0);
 			if (code >= 0x20 && code <= 0x7e) {
+				if (this.#printableAsciiBound[code] === 0) return false;
 				const canonical =
 					code === 0x20 ? "space" : code >= 0x41 && code <= 0x5a ? SHIFTED_ASCII_LETTERS[code - 0x41]! : data;
 				return this.#bindingsByCanonicalKey.get(canonical)?.has(keybinding) === true;
@@ -315,43 +408,9 @@ export class KeybindingsManager {
 			return false;
 		}
 
-		const kittyActive = isKittyProtocolActive();
-		if (this.#lastMatchData !== data || this.#lastMatchKittyActive !== kittyActive) {
-			this.#lastMatchData = data;
-			this.#lastMatchKittyActive = kittyActive;
-			const resolved = resolveKeyMatchCandidates(data);
-			this.#lastMatchUseFallback = resolved.useFallback;
-			if (resolved.useFallback) {
-				this.#lastPrimaryMatches = undefined;
-				this.#lastSecondaryMatches = undefined;
-			} else {
-				this.#lastPrimaryMatches =
-					resolved.primary !== undefined ? this.#bindingsByCanonicalKey.get(resolved.primary) : undefined;
-				if (resolved.primary?.startsWith("shift+")) {
-					const keyName = resolved.primary.slice("shift+".length);
-					this.#lastSecondaryMatches = SHIFTED_SYMBOL_KEYS.has(keyName)
-						? this.#bindingsByShiftedSymbol.get(keyName)
-						: undefined;
-				} else if (resolved.secondary !== undefined) {
-					this.#lastSecondaryMatches = this.#bindingsByCanonicalKey.get(resolved.secondary);
-				} else {
-					this.#lastSecondaryMatches = undefined;
-				}
-			}
-		}
-
+		this.#resolveEscapeMatchCache(data);
 		if (this.#lastMatchUseFallback) {
-			const keys = this.#keysById.get(keybinding) ?? [];
-			for (const key of keys) {
-				if (matchesKey(data, key)) return true;
-			}
-
-			// Handle shifted symbol keys (e.g., shift+- produces _ on US layout)
-			const parsed = parseKey(data);
-			if (!parsed?.startsWith("shift+")) return false;
-			const keyName = parsed.slice("shift+".length);
-			if (!SHIFTED_SYMBOL_KEYS.has(keyName)) return false;
-			return keys.includes(keyName as KeyId);
+			return this.#matchesFallback(data, keybinding);
 		}
 
 		return this.#lastPrimaryMatches?.has(keybinding) === true || this.#lastSecondaryMatches?.has(keybinding) === true;

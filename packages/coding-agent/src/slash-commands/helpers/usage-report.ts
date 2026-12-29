@@ -73,6 +73,12 @@ export function formatLimitDetail(limit: UsageLimit, nowMs: number): string {
 	return `${formatUsageAmount(limit)}${formatLimitReset(limit, nowMs)}`;
 }
 
+/** An account to list as refused in the `/usage` panel. */
+export interface UsageDeniedAccount {
+	provider: string;
+	label: string;
+}
+
 /**
  * Cache-only usage reports for the interactive panel. Mirrors the plain
  * `/usage` contract exactly — reads the account inventory snapshot, never
@@ -80,20 +86,30 @@ export function formatLimitDetail(limit: UsageLimit, nowMs: number): string {
  * reintroducing the network call that motivated replacing it.
  */
 export function collectCachedUsageReports(runtime: SlashCommandRuntime): UsageReport[] {
-	const session = runtime.session;
-	const modelRegistry = session.modelRegistry;
-	const snapshot = buildAccountInventorySnapshot({
-		authStorage: modelRegistry.authStorage,
-		modelRegistry,
-		sessionId: session.credentialSessionId ?? session.sessionId,
-	});
-	return snapshot.rows.flatMap(row => {
+	return cachedAccountRows(runtime).flatMap(row => {
 		if (!row.usage) return [];
 		const report = row.usage.report;
 		const identity = row.identityLabel ?? row.oauthIdentity?.label;
 		if (!identity || report.metadata?.email || report.metadata?.accountId) return [report];
 		return [{ ...report, metadata: { ...report.metadata, email: identity } }];
 	});
+}
+
+/** Accounts whose provider refuses usage data; they have no report, so the panel lists them separately. */
+export function collectUsageDeniedAccounts(runtime: SlashCommandRuntime): UsageDeniedAccount[] {
+	return cachedAccountRows(runtime).flatMap(row =>
+		row.usageAccessDenied ? [{ provider: row.provider, label: row.identityLabel ?? row.id }] : [],
+	);
+}
+
+function cachedAccountRows(runtime: SlashCommandRuntime): AccountInventoryRow[] {
+	const session = runtime.session;
+	const modelRegistry = session.modelRegistry;
+	return buildAccountInventorySnapshot({
+		authStorage: modelRegistry.authStorage,
+		modelRegistry,
+		sessionId: session.credentialSessionId ?? session.sessionId,
+	}).rows;
 }
 
 function renderAccountRows(rows: AccountInventoryRow[], nowMs: number, checked: boolean): string {
@@ -109,8 +125,13 @@ function renderAccountRows(rows: AccountInventoryRow[], nowMs: number, checked: 
 		const cache = row.usage
 			? `, usage ${row.usage.freshness}${formatDuration(Math.max(0, nowMs - row.usage.fetchedAt)) ? ` ${formatDuration(Math.max(0, nowMs - row.usage.fetchedAt))} ago` : ""}`
 			: "";
+		// A check that was refused already carries this as its health reason.
+		const denied =
+			row.usageAccessDenied && !row.health.reason?.includes("usage access denied")
+				? ", usage access denied (HTTP 403)"
+				: "";
 		lines.push(
-			`- ${row.id}: ${row.provider}/${row.credentialKind} (${row.sourceLabel})${identity}${marker} — ${healthLabel(row)}${cache}`,
+			`- ${row.id}: ${row.provider}/${row.credentialKind} (${row.sourceLabel})${identity}${marker} — ${healthLabel(row)}${cache}${denied}`,
 		);
 		if (row.usage?.report.limits.length) {
 			for (const limit of collapseUsageLimitsForDisplay(row.usage.report.limits).slice(0, 8)) {
