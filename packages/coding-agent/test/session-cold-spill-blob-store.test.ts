@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -20,6 +21,22 @@ function makeTempDir(): string {
 function sha256Hex(data: Buffer): string {
 	return new Bun.SHA256().update(data).digest("hex");
 }
+
+function symlinkAllowed(): boolean {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-blob-store-symlink-"));
+	try {
+		fs.symlinkSync(dir, path.join(dir, "link"), "dir");
+		return true;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "EPERM" || code === "EACCES") return false;
+		throw error;
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+const canSymlink = symlinkAllowed();
 
 function expectRehydrationAvailable(store: BlobStore, hash: string): Buffer {
 	const data = store.getCheckedSync(hash);
@@ -149,13 +166,13 @@ describe("BlobStore immutable checked blobs", () => {
 		fs.writeFileSync(path.join(dir, hash), Buffer.from("wrong bytes", "utf8"));
 		expect(() => expectRehydrationAvailable(store, hash)).toThrow(BlobCorruptError);
 	});
-	it("falls back to an exclusive copy when hard links are unsupported and fsyncs the destination", () => {
+	it("falls back to an atomic no-replace rename when hard links are unsupported", () => {
 		const dir = makeTempDir();
 		const store = new BlobStore(dir);
 		const data = Buffer.from("fallback durable bytes", "utf8");
 		const hash = sha256Hex(data);
 
-		// Force the hard-link install to fail so the exclusive-copy fallback runs.
+		// Force the hard-link install to fail so the atomic rename fallback runs.
 		const linkSpy = spyOn(fs, "linkSync").mockImplementation(() => {
 			const err = new Error("operation not supported") as NodeJS.ErrnoException;
 			err.code = "ENOTSUP";
@@ -166,17 +183,78 @@ describe("BlobStore immutable checked blobs", () => {
 		try {
 			const result = store.putImmutableSync(data);
 			expect(result.hash).toBe(hash);
-			// Destination installed by exclusive copy, content correct, rehydrate works.
+			// Destination installed atomically, content correct, rehydrate works.
 			expect(fs.readFileSync(path.join(dir, hash))).toEqual(data);
 			expect(expectRehydrationAvailable(store, hash)).toEqual(data);
-			// The fallback copy MUST use COPYFILE_EXCL (no-clobber), never a bare copy.
-			expect(copySpy.mock.calls.length).toBeGreaterThan(0);
-			for (const call of copySpy.mock.calls) {
-				expect(call[2]).toBe(fs.constants.COPYFILE_EXCL);
-			}
+			expect(fs.readdirSync(dir)).toEqual([hash]);
+			// Publication is never an in-place partial copy.
+			expect(copySpy).not.toHaveBeenCalled();
 		} finally {
 			copySpy.mockRestore();
 			linkSpy.mockRestore();
+		}
+	});
+
+	it.skipIf(!canSymlink)(
+		"publishes a new blob through a symlinked ancestor when hard links are unsupported",
+		async () => {
+			const base = makeTempDir();
+			const realRoot = path.join(base, "real");
+			const realBlobDir = path.join(realRoot, "blobs");
+			fs.mkdirSync(realRoot);
+			const alias = path.join(base, "alias");
+			fs.symlinkSync(realRoot, alias, "dir");
+			const store = new BlobStore(path.join(alias, "blobs"));
+
+			const syncData = Buffer.from("sync fallback through symlinked ancestor", "utf8");
+			const asyncData = Buffer.from("async fallback through symlinked ancestor", "utf8");
+			const syncHash = sha256Hex(syncData);
+			const asyncHash = sha256Hex(asyncData);
+
+			const linkError = () => {
+				const err = new Error("operation not supported") as NodeJS.ErrnoException;
+				err.code = "ENOTSUP";
+				return err;
+			};
+			const linkSyncSpy = spyOn(fs, "linkSync").mockImplementation(() => {
+				throw linkError();
+			});
+			const linkAsyncSpy = spyOn(fsp, "link").mockImplementation(async () => {
+				throw linkError();
+			});
+
+			try {
+				const syncResult = store.putImmutableSync(syncData);
+				expect(syncResult.hash).toBe(syncHash);
+				expect(syncResult.path).toBe(path.join(alias, "blobs", syncHash));
+				expect(fs.readFileSync(path.join(realBlobDir, syncHash)).equals(syncData)).toBe(true);
+
+				const asyncResult = await store.put(asyncData);
+				expect(asyncResult.hash).toBe(asyncHash);
+				expect(asyncResult.path).toBe(path.join(alias, "blobs", asyncHash));
+				expect(fs.readFileSync(path.join(realBlobDir, asyncHash)).equals(asyncData)).toBe(true);
+
+				expect(fs.readdirSync(realBlobDir).sort()).toEqual([asyncHash, syncHash].sort());
+			} finally {
+				linkAsyncSpy.mockRestore();
+				linkSyncSpy.mockRestore();
+			}
+		},
+	);
+
+	it("uses an awaited directory sync rather than blocking the event loop on async install", async () => {
+		const dir = makeTempDir();
+		const store = new BlobStore(dir);
+		const data = Buffer.from("async durable finalization", "utf8");
+		const fsyncSyncSpy = spyOn(fs, "fsyncSync");
+
+		try {
+			const result = await store.put(data);
+			expect(result.hash).toBe(sha256Hex(data));
+			expect(fs.readFileSync(path.join(dir, result.hash)).equals(data)).toBe(true);
+			expect(fsyncSyncSpy).not.toHaveBeenCalled();
+		} finally {
+			fsyncSyncSpy.mockRestore();
 		}
 	});
 });
