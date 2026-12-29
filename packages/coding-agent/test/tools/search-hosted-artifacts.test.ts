@@ -254,7 +254,7 @@ describe.skipIf(process.platform !== "linux")("hosted artifact search", () => {
 				await expect(
 					acceptedSearch.searchAcceptedArtifacts(scope(wrong, f.transaction, [approvedId]), "needle", signal()),
 				).rejects.toThrow();
-			for (const change of ["owner-close", "host-change"] as const) {
+			for (const change of ["host-close", "owner-transcript-close", "host-change"] as const) {
 				const current = await setup([{ tool: "bash", bytes: Buffer.from("needle accepted") }]);
 				await acceptance.recordHostedArtifactAcceptance(
 					current.target,
@@ -268,10 +268,9 @@ describe.skipIf(process.platform !== "linux")("hosted artifact search", () => {
 				const run = async () =>
 					resultText(await tool.execute("search", { pattern: "needle", paths: ["artifact://approved"] }));
 				expect(await run()).toContain("needle accepted");
-				if (change === "owner-close") {
-					current.target.owner.host.close();
-					current.target.owner.transcripts.close();
-				} else fs.writeFileSync(path.join(current.dirs.host, "artifact-checkpoint"), Buffer.alloc(44));
+				if (change === "host-close") current.target.owner.host.close();
+				else if (change === "owner-transcript-close") current.target.owner.transcripts.close();
+				else fs.writeFileSync(path.join(current.dirs.host, "artifact-checkpoint"), Buffer.alloc(44));
 				await expectRefusal(run());
 			}
 		},
