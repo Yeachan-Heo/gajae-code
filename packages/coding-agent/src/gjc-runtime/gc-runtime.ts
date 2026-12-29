@@ -1807,7 +1807,7 @@ async function runGcDiskBlobs(input: {
 	const evidence: GcDiskEvidence = { complete: discovery.complete, notes: [...discovery.notes] };
 	let blobs: CanonicalBlobEntry[];
 	try {
-		blobs = await listCanonicalBlobs(surface.root);
+		blobs = await listCanonicalBlobs(surface.root, { recoverAbandonedInstallTempLinks: prune });
 	} catch (error) {
 		errors.push({ surface: "blobs", scope: surface.root, message: gcDiskErrorText(error) });
 		return;

@@ -346,7 +346,12 @@ describe("BlobStore still creates new blobs", () => {
 		fs.linkSync(blobPath, tempPath);
 		expect(fs.lstatSync(blobPath).nlink).toBe(2);
 
-		const entries = await listCanonicalBlobs(dir);
+		// Inventory is read-only unless a pruning sweep opts into recovery.
+		const inventoryOnly = await listCanonicalBlobs(dir);
+		expect(inventoryOnly).toEqual([]);
+		expect(fs.existsSync(tempPath)).toBe(true);
+
+		const entries = await listCanonicalBlobs(dir, { recoverAbandonedInstallTempLinks: true });
 		expect(entries.map(entry => entry.hash)).toEqual([hash]);
 		expect(fs.existsSync(tempPath)).toBe(false);
 		expect(fs.lstatSync(blobPath).nlink).toBe(1);

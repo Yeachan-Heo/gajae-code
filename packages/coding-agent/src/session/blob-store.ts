@@ -2003,8 +2003,14 @@ async function recoverAbandonedBlobInstallTempLinks(dir: string, names: string[]
  * List canonical blob files. Anything that is not a plain, owner-visible regular
  * file named after its own hash (temp files, symlinks, subdirectories) is
  * skipped: a sweep must never reason about entries it cannot classify.
+ *
+ * Inventory is read-only by default so report-only GC never mutates the store.
+ * `recoverAbandonedInstallTempLinks` is opted into by pruning sweeps only.
  */
-export async function listCanonicalBlobs(dir: string): Promise<CanonicalBlobEntry[]> {
+export async function listCanonicalBlobs(
+	dir: string,
+	options: { recoverAbandonedInstallTempLinks?: boolean } = {},
+): Promise<CanonicalBlobEntry[]> {
 	let names: string[];
 	try {
 		names = await fsp.readdir(dir);
@@ -2013,7 +2019,9 @@ export async function listCanonicalBlobs(dir: string): Promise<CanonicalBlobEntr
 		throw error;
 	}
 
-	await recoverAbandonedBlobInstallTempLinks(dir, names);
+	if (options.recoverAbandonedInstallTempLinks === true) {
+		await recoverAbandonedBlobInstallTempLinks(dir, names);
+	}
 
 	const entries: CanonicalBlobEntry[] = [];
 	for (const name of names) {
