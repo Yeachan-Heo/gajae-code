@@ -5251,7 +5251,12 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(providerReloadPending(file)).toBe(false);
 		});
 
-		test("a markerless unrelated fallback requires a current listing from the changed endpoint", async () => {
+		test.each([
+			"fixture-review/missing-model",
+			"vendor/missing-model:route",
+			"FIXTURE-REVIEW/missing-model",
+			"missing-alias",
+		])("a markerless unrelated fallback requires a current listing from the changed endpoint (%s)", async selector => {
 			const savedProvider = "fixture-review";
 			const fallbackProvider = "fixture-fallback-review";
 			await seedProviders({ [savedProvider]: OLD, [fallbackProvider]: OLD });
@@ -5275,11 +5280,15 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				});
 				return next;
 			});
+			const saved = commitSession(`${savedProvider}/missing-model`);
+			saved.appendConfiguredModelChain({
+				role: "default",
+				entries: [selector],
+				origin: "model_selection",
+				explicitHead: true,
+			});
 			const error = await startupError({
-				...commitSessionOptions(
-					commitSession(`${savedProvider}/missing-model`),
-					Settings.isolated({ "modelProfile.default": profileName }),
-				),
+				...commitSessionOptions(saved, Settings.isolated({ "modelProfile.default": profileName })),
 			});
 			expect(error.message).toContain("is no longer available after its provider configuration changed");
 		});

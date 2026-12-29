@@ -4887,6 +4887,13 @@ export class ModelRegistry {
 		key: string | undefined,
 	): { modelIds: readonly string[]; withheldModelIds: readonly string[] } | undefined {
 		try {
+			// A cold registry may rebuild evidence. A registry that observed a
+			// configuration change must not revive its invalidated listing from disk.
+			if (
+				this.#configuredDiscoveryEvidence.has(configured.provider) &&
+				!this.#currentConfiguredEvidence(configured.provider)
+			)
+				return undefined;
 			const effective = this.#effectiveDiscoveryProviderConfig(configured);
 			const expectedAuthGeneration = this.#getProviderEvidenceGeneration(effective.provider, key);
 			const expectedEndpoint = this.#normalizeDiscoveryEvidenceEndpoint(effective.baseUrl ?? "");

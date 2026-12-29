@@ -7308,18 +7308,24 @@ async function createRegisteredSession(
 		) {
 			const head = parseModelString(defaultModelEntries[0]);
 			const concrete = existingSession.models.default ? parseModelString(existingSession.models.default) : undefined;
-			const savedProvider = !head || head.provider === "pi" ? concrete?.provider : head.provider;
-			if (!savedProvider || savedProvider === "pi") {
-				unrelatedFallbackEvidenceMissing = true;
+			const providers = new Set([
+				...modelRegistry.getConfiguredProviderIds(),
+				...modelRegistry.getRefreshableProviders(),
+			]);
+			const knownProvider = (provider?: string): string | undefined => {
+				if (!provider || provider.toLowerCase() === "pi") return undefined;
+				if (providers.has(provider) || modelRegistry.isRuntimeRegisteredProvider(provider)) return provider;
+				return [...providers].find(id => id.toLowerCase() === provider.toLowerCase());
+			};
+			// A slash can also belong to a raw model id. The scalar persisted by the
+			// resolver disambiguates aliases and routes whose prefix isn't a provider.
+			const savedProvider = knownProvider(head?.provider) ?? knownProvider(concrete?.provider);
+			if (!savedProvider) {
+				unrelatedFallbackEvidenceMissing = !head || head.provider.toLowerCase() === "pi";
 			} else if (model.provider.toLowerCase() !== savedProvider.toLowerCase()) {
-				const known =
-					modelRegistry.getConfiguredProviderIds().some(id => id.toLowerCase() === savedProvider.toLowerCase()) ||
-					modelRegistry.getRefreshableProviders().some(id => id.toLowerCase() === savedProvider.toLowerCase()) ||
-					modelRegistry.isRuntimeRegisteredProvider(savedProvider);
 				unrelatedFallbackEvidenceMissing =
-					known &&
-					(!(await modelRegistry.hasCurrentProviderListingEvidence(savedProvider, credentialSessionId)) ||
-						!(await modelRegistry.hasCurrentModelListingEvidence(model, credentialSessionId)));
+					!(await modelRegistry.hasCurrentProviderListingEvidence(savedProvider, credentialSessionId)) ||
+					!(await modelRegistry.hasCurrentModelListingEvidence(model, credentialSessionId));
 			}
 		}
 		const deferredUnrelatedFallback =
