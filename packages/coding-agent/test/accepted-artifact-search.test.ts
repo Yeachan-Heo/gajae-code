@@ -46,18 +46,18 @@ function transcriptBytes(id: string): Buffer {
 	return Buffer.from(`${lines.map(line => JSON.stringify(line)).join("\n")}\n`);
 }
 
-async function setup(slots: readonly (ArtifactGroupBody | null)[]) {
+async function setup(slots: readonly (ArtifactGroupBody | null)[], ownerId = sessionId) {
 	const parent = open(),
 		witness = open(),
 		transcripts = open();
-	const { generation, payload } = await issueArtifactSession(parent, witness, sessionId);
+	const { generation, payload } = await issueArtifactSession(parent, witness, ownerId);
 	const attemptId = crypto.randomUUID();
-	const transaction = publishPrivateArtifactAttempt(parent, witness, sessionId, generation, attemptId, slots);
+	const transaction = publishPrivateArtifactAttempt(parent, witness, ownerId, generation, attemptId, slots);
 	transcripts.publishNoReplaceSync(name, transcriptBytes(transcriptId));
 	const target: ArtifactAcceptanceTarget = {
 		parent,
 		witness,
-		sessionId,
+		sessionId: ownerId,
 		generation,
 		attemptId,
 		transcripts,
@@ -155,6 +155,60 @@ describe.skipIf(process.platform !== "linux")("accepted artifact search", () => 
 	);
 
 	it.serial(
+		"isolates equal numeric IDs across independently issued sessions",
+		async () => {
+			const left = await setup([{ tool: "bash", bytes: Buffer.from("needle left") }], "left-owner");
+			const right = await setup([{ tool: "bash", bytes: Buffer.from("needle right") }], "right-owner");
+			for (const { target, transaction, expected } of [left, right])
+				await recordPrivateArtifactAcceptance(target, transaction, expected);
+			for (const [source, text] of [
+				[left, "needle left"],
+				[right, "needle right"],
+			] as const) {
+				const result = await searchAcceptedArtifacts(
+					scope(source.target, source.transaction, [0]),
+					"needle",
+					signal(),
+				);
+				expect(result.hits).toEqual([{ id: "0", snippet: text }]);
+			}
+			const mixed = scope({ ...left.target, witness: right.target.witness }, left.transaction, [0]);
+			await expect(searchAcceptedArtifacts(mixed, "0", signal())).rejects.toThrow("artifact_search_refused");
+			await expect(
+				searchAcceptedArtifacts(scope(left.target, right.transaction, [0]), "needle", signal()),
+			).rejects.toThrow("artifact_search_refused");
+		},
+		20_000,
+	);
+
+	it.serial(
+		"refuses an unrelated decision or over-budget grant and skips non-text and oversized items",
+		async () => {
+			const { target, transaction, expected } = await setup([
+				{ tool: "bash", bytes: Buffer.from("needle accepted") },
+				{ tool: "bash", bytes: Buffer.from("needle\0binary") },
+				{ tool: "bash", bytes: Buffer.concat([Buffer.from("needle"), Buffer.of(255)]) },
+				{ tool: "bash", bytes: Buffer.from(`needle ${"x".repeat(256 * 1024)}`) },
+			]);
+			await recordPrivateArtifactAcceptance(target, transaction, expected);
+			const grant = scope(target, transaction, [0, 1, 2, 3]);
+			for (const invalid of [
+				{ ...grant, transaction: { ...transaction, group: crypto.randomUUID() } },
+				{ ...grant, approvedIds: Array.from({ length: 65 }, (_, index) => index) },
+				{ ...grant, plainSecrets: ["x".repeat(16385)] },
+			]) {
+				await expect(searchAcceptedArtifacts(invalid, "needle", signal())).rejects.toThrow(
+					"artifact_search_refused",
+				);
+			}
+			expect((await searchAcceptedArtifacts(grant, "needle", signal())).hits).toEqual([
+				{ id: "0", snippet: "needle accepted" },
+			]);
+		},
+		20_000,
+	);
+
+	it.serial(
 		"keeps plain secrets unsearchable and masks snippets",
 		async () => {
 			const { target, transaction, expected } = await setup([
@@ -239,6 +293,8 @@ describe.skipIf(process.platform !== "linux")("accepted artifact search", () => 
 			);
 			controller.abort(reason);
 			await expect(pending).rejects.toBe(reason);
+			const next = scope(target, transaction, [transaction.start]);
+			expect(await searchAcceptedArtifacts(next, "needle", signal())).toEqual(shown);
 		},
 		20_000,
 	);

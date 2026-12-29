@@ -108,19 +108,18 @@ export async function searchAcceptedArtifacts(
 			})
 		: new Worker(new URL("./accepted-artifact-search-worker.ts", import.meta.url).href, { type: "module" });
 	active = true;
-	const { promise, resolve, reject } = Promise.withResolvers<AcceptedSearchResult>();
+	// The caller can release exclusive custody as soon as its await settles.
+	// Termination requests alone do not stop a native read already in progress.
+	const closed = Promise.withResolvers<void>();
 	let response: AcceptedSearchResult | null = null;
-	const fail = () => reject(new Error("artifact_search_refused"));
-	const abort = () => reject(signal.reason);
-	worker.addEventListener(
-		"close",
-		() => {
-			active = false;
-			if (response) resolve(response);
-			else fail();
-		},
-		{ once: true },
-	);
+	let failure: { reason: unknown } | undefined;
+	const stop = (reason: unknown) => {
+		failure ??= { reason };
+		worker.terminate();
+	};
+	const fail = () => stop(new Error("artifact_search_refused"));
+	const abort = () => stop(signal.reason);
+	worker.addEventListener("close", () => closed.resolve(), { once: true });
 	try {
 		worker.onerror = fail;
 		worker.onmessageerror = fail;
@@ -130,11 +129,14 @@ export async function searchAcceptedArtifacts(
 		};
 		signal.addEventListener("abort", abort, { once: true });
 		worker.postMessage(request);
-		const result = await promise;
-		check();
-		return result;
-	} finally {
-		signal.removeEventListener("abort", abort);
-		if (!response) worker.terminate();
+	} catch {
+		fail();
 	}
+	await closed.promise;
+	active = false;
+	signal.removeEventListener("abort", abort);
+	if (failure) throw failure.reason;
+	if (!response) throw new Error("artifact_search_refused");
+	check();
+	return response;
 }
