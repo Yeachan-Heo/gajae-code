@@ -357,7 +357,8 @@ describe("gjc gc --disk --prune (sessions)", () => {
 			);
 			const temporaryRoot = fixture.env.TMPDIR ?? fixture.env.TEMP ?? fixture.env.TMP ?? os.tmpdir();
 			const legacyRoot = path.join(temporaryRoot, "gjc-local", sessionId);
-			await fsp.mkdir(legacyRoot, { recursive: true });
+			// The legacy parent must not be group-writable, even under umask 0002.
+			await fsp.mkdir(legacyRoot, { recursive: true, mode: 0o700 });
 			await Bun.write(path.join(legacyRoot, "handoff.json"), "unmigrated local data");
 
 			const beforeMigration = requireDisk(await runDisk(fixture, ["--disk", "--prune", "--json"]));
