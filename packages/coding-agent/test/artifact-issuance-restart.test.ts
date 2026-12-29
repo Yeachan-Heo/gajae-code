@@ -142,15 +142,21 @@ describe.skipIf(process.platform !== "linux")("artifact issuance receipt restart
 
 		const readerParent = openStore(localRoot, true);
 		const readerWitness = openStore(witnessRoot, true);
-		const parent = openStore(localRoot);
-		const witness = openStore(witnessRoot);
 		expect(() => readArtifactSessionReceipt(readerParent, readerWitness, sessionId)).toThrow(
 			"artifact_issuance_missing",
 		);
-		expect(() => resumeArtifactSession(parent, witness, sessionId)).toThrow("artifact_issuance_missing");
-		await expect(issueArtifactSession(parent, witness, sessionId)).rejects.toThrow("artifact_id_control_not_empty");
 		expect(await treeDigest(localRoot)).toBe(localBefore);
 		expect(await treeDigest(witnessRoot)).toBe(witnessBefore);
+
+		// Opening a writable owner can advance the native reaper cursor independently of issuance.
+		const parent = openStore(localRoot);
+		const witness = openStore(witnessRoot);
+		const openedLocal = await treeDigest(localRoot);
+		const openedWitness = await treeDigest(witnessRoot);
+		expect(() => resumeArtifactSession(parent, witness, sessionId)).toThrow("artifact_issuance_missing");
+		await expect(issueArtifactSession(parent, witness, sessionId)).rejects.toThrow("artifact_id_control_not_empty");
+		expect(await treeDigest(localRoot)).toBe(openedLocal);
+		expect(await treeDigest(witnessRoot)).toBe(openedWitness);
 	}, 15000);
 
 	it("allows only explicit resume after a post-receipt crash and preserves files on reissue", async () => {
@@ -165,12 +171,17 @@ describe.skipIf(process.platform !== "linux")("artifact issuance receipt restart
 		const readerParent = openStore(localRoot, true);
 		const readerWitness = openStore(witnessRoot, true);
 		const receipt = readArtifactSessionReceipt(readerParent, readerWitness, sessionId);
-		const parent = openStore(localRoot);
-		const witness = openStore(witnessRoot);
-		expect(() => reserve(parent, receipt)).toThrow("artifact_namespace_witness_required");
-		await expect(issueArtifactSession(parent, witness, sessionId)).rejects.toThrow("artifact_id_control_not_empty");
 		expect(await treeDigest(localRoot)).toBe(localBefore);
 		expect(await treeDigest(witnessRoot)).toBe(witnessBefore);
+
+		const parent = openStore(localRoot);
+		const witness = openStore(witnessRoot);
+		const openedLocal = await treeDigest(localRoot);
+		const openedWitness = await treeDigest(witnessRoot);
+		expect(() => reserve(parent, receipt)).toThrow("artifact_namespace_witness_required");
+		await expect(issueArtifactSession(parent, witness, sessionId)).rejects.toThrow("artifact_id_control_not_empty");
+		expect(await treeDigest(localRoot)).toBe(openedLocal);
+		expect(await treeDigest(witnessRoot)).toBe(openedWitness);
 
 		const resumed = resumeArtifactSession(parent, witness, sessionId);
 		expect(reserve(parent, resumed)).toBe(0);

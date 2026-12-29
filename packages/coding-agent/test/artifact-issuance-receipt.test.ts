@@ -76,7 +76,8 @@ describe.skipIf(process.platform !== "linux")("artifact issuance receipt", () =>
 			const proof = openStore();
 			const target = occupied === "parent" ? local : proof;
 			const claim = path.join(target.dir, "claim");
-			await Bun.write(claim, "existing claim", { mode: 0o600 });
+			await Bun.write(claim, "existing claim");
+			fs.chmodSync(claim, 0o600);
 			const claimBefore = await fileState(claim);
 			const before = await evidence(local.dir, proof.dir);
 			await expect(issueArtifactSession(local, proof, "valid-session")).rejects.toThrow(
@@ -100,7 +101,9 @@ describe.skipIf(process.platform !== "linux")("artifact issuance receipt", () =>
 		await rejectsRead(parentB, witnessA, SESSION);
 		await rejectsRead(parentA, witnessB, SESSION);
 		const copiedWitness = openStore();
-		await Bun.write(path.join(copiedWitness.dir, "artifact-issuance"), bytes, { mode: 0o600 });
+		const copy = path.join(copiedWitness.dir, "artifact-issuance");
+		await Bun.write(copy, bytes);
+		fs.chmodSync(copy, 0o600);
 		await rejectsRead(parentA, copiedWitness, SESSION);
 	});
 
@@ -137,7 +140,8 @@ describe.skipIf(process.platform !== "linux")("artifact issuance receipt", () =>
 		await issueArtifactSession(parent, witness, SESSION);
 		const receipt = path.join(witness.dir, "artifact-issuance");
 		const replacement = path.join(witness.dir, ".receipt-swap");
-		await Bun.write(replacement, await Bun.file(receipt).bytes(), { mode: 0o600 });
+		await Bun.write(replacement, await Bun.file(receipt).bytes());
+		fs.chmodSync(replacement, 0o600);
 		const original = await evidence(parent.dir, witness.dir);
 		const originalReceipt = original.receipt;
 		if (!originalReceipt) throw new Error("receipt_not_issued");
