@@ -9,6 +9,7 @@ import { StatusLineComponent } from "../src/modes/components/tool-status-header"
 import { buildStatusLineSettings, SelectorController } from "../src/modes/controllers/selector-controller";
 import { initTheme } from "../src/modes/theme/theme";
 import type { InteractiveModeContext } from "../src/modes/types";
+import { createMainRootStub } from "./helpers/main-root-stub";
 
 const originalProjectDir = getProjectDir();
 
@@ -170,6 +171,19 @@ describe("status line preview/cancel restore (statusLine.maxRows)", () => {
 			updateEditorTopBorder: () => {},
 			showError: () => {},
 		} as unknown as InteractiveModeContext;
+		const contextInternal = context as unknown as {
+			editor: unknown;
+			editorContainer: { clear(): void; addChild(child: unknown): void; detachChild?(child: unknown): void };
+			ui: { setFocus(component: unknown): void; requestRender(): void };
+			restoreComposer?: () => void;
+			mainRoot?: unknown;
+		};
+		contextInternal.mainRoot = createMainRootStub({
+			editor: contextInternal.editor,
+			editorContainer,
+			ui: contextInternal.ui,
+			getRestoreComposer: () => contextInternal.restoreComposer,
+		});
 		const controller = new SelectorController(context);
 		let selector: SettingsSelectorComponent | undefined;
 		const timeout = setTimeout(() => selectorReady.reject(new Error("Settings selector did not open")), 5_000);

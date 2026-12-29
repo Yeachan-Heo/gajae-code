@@ -160,6 +160,10 @@ export async function prepareManagedGcOwnerTarget<T extends ManagedGcOwnerCleanu
 		)
 			throw new Error("source_changed");
 	}
+	// A native exchange placeholder at the retired pathname carries no transcript
+	// bytes; recovery proves the payload through the detached transcript instead.
+	if (!freshApproval && snapshot.bytes.byteLength === 0 && snapshot.stat.size === 0 && snapshot.stat.nlink === 1n)
+		return target;
 	const locator = taskArtifactOwnerLocatorFromTranscriptBytes(snapshot.bytes, target.sessionId);
 	if (!locator) return target;
 	// A transcript fingerprint grants no authority over a separately journaled

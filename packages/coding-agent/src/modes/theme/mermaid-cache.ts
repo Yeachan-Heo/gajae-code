@@ -1,5 +1,6 @@
 import { renderMermaidAsciiSafe } from "@gajae-code/utils";
 
+const MAX_MERMAID_CACHE_ENTRIES = 128;
 const cache = new Map<string, string | null>();
 
 function normalizeMermaidSource(source: string): string {
@@ -17,6 +18,12 @@ export function resolveMermaidAscii(source: string): string | null {
 	}
 
 	const ascii = normalizedSource ? renderMermaidAsciiSafe(normalizedSource) : null;
+	if (cache.size >= MAX_MERMAID_CACHE_ENTRIES) {
+		const oldestKey = cache.keys().next().value;
+		if (oldestKey !== undefined) {
+			cache.delete(oldestKey);
+		}
+	}
 	cache.set(normalizedSource, ascii);
 	return ascii;
 }

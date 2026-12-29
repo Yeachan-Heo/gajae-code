@@ -354,8 +354,11 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 256 reports model admission refusals separately from provider failures.
  * Generation 257 re-fences the notification opt-out lifecycle and slow-frame/idle
  * re-attach contracts over the merged dev generation 256.
+ * Generation 258 was assigned independently on dev.
+ * Generation 259 re-fences the notification opt-out lifecycle and slow-frame/idle
+ * re-attach contracts over the merged dev generation 258.
  */
-export const DAEMON_GENERATION = 257;
+export const DAEMON_GENERATION = 259;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

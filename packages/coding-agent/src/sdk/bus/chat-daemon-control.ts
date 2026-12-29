@@ -174,10 +174,15 @@ export type ChatDaemonAction = "stop" | "reload";
  * Discord generation 105 / Slack generation 111 re-fence the notification opt-out
  * lifecycle and slow-frame/idle re-attach contracts after merging dev generations
  * 104 / 110.
+ * Discord generation 106 / Slack generation 112 were assigned independently on dev
+ * while the opt-out lifecycle lineage carried generation 105 / Slack 111.
+ * Discord generation 107 / Slack generation 113 re-fence the notification opt-out
+ * lifecycle and slow-frame/idle re-attach contracts after merging dev generations
+ * 106 / 112.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 105,
-	slack: 111,
+	discord: 107,
+	slack: 113,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {

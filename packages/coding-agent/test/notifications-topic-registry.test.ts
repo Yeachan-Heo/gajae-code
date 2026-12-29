@@ -781,7 +781,7 @@ test("preserves a no-provenance endpoint claim before a held create can stage it
 	await creating;
 	expect(reg.endpointAuthority(binding)).toEqual({ state: "unique", sessionId: "B" });
 });
-test("publishes exact durable authority generation 257 at serving epoch 88", () => {
+test("publishes exact durable authority generation 259 at serving epoch 88", () => {
 	// Generation 58: parser-valid durable-fence promotion and rollback.
 	// Generation 152: a thrown steady heartbeat renewal in the run loop is
 	// contained instead of terminating the daemon (#4200).
@@ -858,7 +858,9 @@ test("publishes exact durable authority generation 257 at serving epoch 88", () 
 	// Generation 255 verifies the staged transcript generation before native moves.
 	// Generation 256 keeps model admission refusals distinct from provider failures.
 	// Generation 257 re-fences the notification opt-out lifecycle over the merged dev generation 256.
-	expect(DAEMON_GENERATION).toBe(257);
+	// Generation 258 was assigned independently on dev.
+	// Generation 259 re-fences the notification opt-out lifecycle over the merged dev generation 258.
+	expect(DAEMON_GENERATION).toBe(259);
 	expect(SERVING_EPOCH).toBe(88);
 });
 test("archives pending topics into retained inactive records", async () => {
