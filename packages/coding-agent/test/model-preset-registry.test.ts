@@ -1020,6 +1020,24 @@ describe("signed model preset registry", () => {
 		);
 	});
 
+	test("rejects thinking metadata that sets both defaultOff and defaultLevel", async () => {
+		const data = await fixture();
+		const contradictory = {
+			...registryPreset("default-off-and-level"),
+			thinking: {
+				mode: "effort" as const,
+				minLevel: "low" as const,
+				maxLevel: "high" as const,
+				defaultLevel: "medium" as const,
+				defaultOff: true,
+				supportsOff: true,
+			},
+		} as ModelPresetRegistryPresets["presets"][number];
+		await expect(accept(data, signedRegistry(data.privateKey, 1, [], [contradictory]))).rejects.toThrow(
+			/defaultLevel must be omitted when defaultOff is true/i,
+		);
+	});
+
 	test("rejects invalid signature, digest, compatibility, snapshot binding, and unknown fields without replacing LKG", async () => {
 		const data = await fixture();
 		await accept(data, signedRegistry(data.privateKey, 1, [registryProfile("stable")]));

@@ -2423,40 +2423,70 @@ fn exact_replace_request(
 /// Waits at most `timeout_ms` for another holder. This is the inode-level fence
 /// shared by plain transcript appends and [`exact_replace_path`]'s destination
 /// lock, independent of any per-home lock namespace. Returns `""` on success,
-/// `"busy"` when the wait ran out, `"io_error"` for any other failure, or
-/// `"unsupported"` on platforms with no advisory flock.
+/// `"busy"` when the wait ran out, `"ENOLCK"` if lock resources remain
+/// unavailable after up to two short retries, `"io_error"` for other failures,
+/// or `"unsupported"` on platforms with no advisory flock.
 #[napi]
 pub fn flock_exclusive_fd(fd: i32, timeout_ms: u32) -> String {
 	#[cfg(unix)]
 	{
-		let deadline =
-			std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
-		loop {
+		flock_exclusive_with(timeout_ms, || {
 			// SAFETY: the caller owns `fd` and keeps it open until it unlocks or closes it.
 			if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-				return String::new();
+				Ok(())
+			} else {
+				Err(std::io::Error::last_os_error())
 			}
-			let errno = std::io::Error::last_os_error().raw_os_error();
-			match errno {
-				Some(libc::EINTR) => {
-					if std::time::Instant::now() >= deadline {
-						return "busy".to_owned();
-					}
-				},
-				Some(libc::EWOULDBLOCK) => {
-					if std::time::Instant::now() >= deadline {
-						return "busy".to_owned();
-					}
-					std::thread::sleep(std::time::Duration::from_millis(5));
-				},
-				_ => return "io_error".to_owned(),
-			}
-		}
+		})
 	}
 	#[cfg(not(unix))]
 	{
 		let _ = (fd, timeout_ms);
 		"unsupported".to_owned()
+	}
+}
+
+#[cfg(unix)]
+fn flock_exclusive_with(
+	timeout_ms: u32,
+	mut try_lock: impl FnMut() -> std::io::Result<()>,
+) -> String {
+	use std::time::{Duration, Instant};
+
+	let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+	let delay = Duration::from_millis(5);
+	let mut enolck_retries = 2;
+	loop {
+		let Err(error) = try_lock() else {
+			return String::new();
+		};
+		match error.raw_os_error() {
+			Some(libc::ENOLCK) => {
+				// Lock resources may be temporarily exhausted. The caller holds its append
+				// lock on the JS thread, so don't spend the whole timeout on a broken lock
+				// service. A per-home lock cannot substitute for the destination inode lock.
+				if enolck_retries == 0 || deadline.saturating_duration_since(Instant::now()) <= delay {
+					return "ENOLCK".to_owned();
+				}
+				enolck_retries -= 1;
+				std::thread::sleep(delay);
+				if Instant::now() >= deadline {
+					return "ENOLCK".to_owned();
+				}
+			},
+			Some(libc::EINTR) => {
+				if Instant::now() >= deadline {
+					return "busy".to_owned();
+				}
+			},
+			Some(libc::EWOULDBLOCK) => {
+				if Instant::now() >= deadline {
+					return "busy".to_owned();
+				}
+				std::thread::sleep(delay);
+			},
+			_ => return "io_error".to_owned(),
+		}
 	}
 }
 
@@ -3274,7 +3304,45 @@ mod publication {
 
 #[cfg(all(test, unix))]
 mod tests {
-	use super::publication::errno_name;
+	use super::{flock_exclusive_with, publication::errno_name};
+
+	#[test]
+	fn flock_exclusive_fd_retries_transient_enolck_before_reporting_success() {
+		let mut calls = 0;
+		let result = flock_exclusive_with(1_000, || {
+			calls += 1;
+			if calls == 1 {
+				Err(std::io::Error::from_raw_os_error(libc::ENOLCK))
+			} else {
+				Ok(())
+			}
+		});
+		assert_eq!(result, "");
+		assert_eq!(calls, 2);
+	}
+
+	#[test]
+	fn flock_exclusive_fd_refuses_persistent_enolck_within_budget() {
+		for (timeout_ms, expected_calls) in [(0, 1), (1_000, 3)] {
+			let mut calls = 0;
+			let result = flock_exclusive_with(timeout_ms, || {
+				calls += 1;
+				Err(std::io::Error::from_raw_os_error(libc::ENOLCK))
+			});
+			assert_eq!(result, "ENOLCK");
+			assert_eq!(calls, expected_calls);
+		}
+	}
+
+	#[test]
+	fn flock_exclusive_fd_keeps_contention_and_other_failures_distinct() {
+		for (errno, expected) in [(libc::EWOULDBLOCK, "busy"), (libc::EIO, "io_error")] {
+			assert_eq!(
+				flock_exclusive_with(0, || Err(std::io::Error::from_raw_os_error(errno))),
+				expected
+			);
+		}
+	}
 
 	#[test]
 	fn errno_name_covers_every_open_refusal_the_diagnostic_can_report() {
@@ -3822,8 +3890,6 @@ pub(crate) mod platform {
 		parent:         File,
 		parent_initial: libc::stat,
 		name:           CString,
-		child:          File,
-		child_initial:  libc::stat,
 	}
 
 	struct CheckedPathAuthority {
@@ -3857,6 +3923,7 @@ pub(crate) mod platform {
 		Ok(stat)
 	}
 
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
 	#[allow(clippy::result_large_err, reason = "preserves structured native security evidence")]
 	fn duplicate_cloexec(fd: libc::c_int) -> Result<File, NativeOwnerOnlySecurityResult> {
 		// SAFETY: fcntl duplicates the descriptor or rejects an invalid fd without
@@ -3970,6 +4037,7 @@ pub(crate) mod platform {
 		}
 		// SAFETY: fd is a newly owned successful open result.
 		let mut current = unsafe { File::from_raw_fd(fd) };
+		let mut current_initial = fstat(current.as_raw_fd())?;
 		let mut edges = Vec::new();
 		let mut segments = Vec::new();
 		for component in walk_path.components() {
@@ -3989,9 +4057,9 @@ pub(crate) mod platform {
 		for segment in parent_segments {
 			let name = CString::new(segment.as_slice())
 				.map_err(|_| NativeOwnerOnlySecurityResult::failure("io_error"))?;
-			let named = statat(&current, &name)?;
 			// SAFETY: current is a live directory descriptor and name is a validated
-			// NUL-terminated component.
+			// NUL-terminated component. `O_DIRECTORY | O_NOFOLLOW` atomically rejects
+			// symlinks and non-directories without a separate pre-open `fstatat`.
 			let next_fd = unsafe {
 				libc::openat(
 					current.as_raw_fd(),
@@ -4000,48 +4068,64 @@ pub(crate) mod platform {
 				)
 			};
 			if next_fd < 0 {
-				return Err(NativeOwnerOnlySecurityResult::failure(security_code(
-					&std::io::Error::last_os_error(),
-				)));
+				let error = std::io::Error::last_os_error();
+				if error.raw_os_error() == Some(libc::ENOTDIR) {
+					// On some POSIX kernels `O_DIRECTORY | O_NOFOLLOW` may surface
+					// ENOTDIR for a symlink; probe with AT_SYMLINK_NOFOLLOW so
+					// symlinks consistently report `reparse_point`.
+					let _ = statat(&current, &name)?;
+				}
+				return Err(NativeOwnerOnlySecurityResult::failure(security_code(&error)));
 			}
 			// SAFETY: next_fd is a newly owned successful openat result.
 			let child = unsafe { File::from_raw_fd(next_fd) };
 			let child_initial = fstat(child.as_raw_fd())?;
-			if !stat_same_object(&named, &child_initial) {
-				return Err(NativeOwnerOnlySecurityResult::failure("identity_mismatch"));
-			}
-			let next = duplicate_cloexec(child.as_raw_fd())?;
-			let parent_initial = fstat(current.as_raw_fd())?;
-			edges.push(AuthorityEdge { parent: current, parent_initial, name, child, child_initial });
-			current = next;
+			edges.push(AuthorityEdge { parent: current, parent_initial: current_initial, name });
+			current = child;
+			current_initial = child_initial;
 		}
 		let name = CString::new(final_name)
 			.map_err(|_| NativeOwnerOnlySecurityResult::failure("io_error"))?;
-		let named = statat(&current, &name)?;
-		let expected_kind = if kind == "directory" {
+		let is_directory = kind == "directory";
+		let expected_kind = if is_directory {
 			libc::S_IFDIR
 		} else {
 			libc::S_IFREG
 		};
-		let is_directory = named.st_mode & libc::S_IFMT == libc::S_IFDIR;
-		if named.st_mode & libc::S_IFMT != expected_kind {
-			return Err(NativeOwnerOnlySecurityResult::failure("not_directory"));
-		}
 		let mut flags = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_RDONLY;
 		if is_directory {
 			flags |= libc::O_DIRECTORY;
 		} else {
 			flags |= libc::O_NONBLOCK;
 		}
+		#[cfg_attr(
+			not(target_os = "macos"),
+			allow(unused_mut, reason = "mutated only inside macOS ACL retry block below")
+		)]
 		// SAFETY: current is retained, name is validated and NUL-terminated, and
 		// O_NOFOLLOW rejects symlinks.
-		let target_fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
-		#[cfg(target_os = "macos")]
-		let target_fd = if target_fd < 0 && !is_directory {
-			let read_error = std::io::Error::last_os_error();
-			if read_error.raw_os_error() == Some(libc::EACCES)
+		let mut target_fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
+		if target_fd < 0 {
+			#[cfg_attr(
+				not(target_os = "macos"),
+				allow(unused_mut, reason = "mutated only inside macOS ACL retry block below")
+			)]
+			let mut open_error = std::io::Error::last_os_error();
+			#[cfg_attr(
+				not(target_os = "macos"),
+				allow(unused_mut, reason = "mutated only inside macOS ACL retry block below")
+			)]
+			let mut probed = false;
+			#[cfg(target_os = "macos")]
+			if !is_directory
+				&& open_error.raw_os_error() == Some(libc::EACCES)
 				&& policy == AcquisitionPolicy::RepairableWrite
 			{
+				let named = statat(&current, &name)?;
+				probed = true;
+				if named.st_mode & libc::S_IFMT != expected_kind {
+					return Err(NativeOwnerOnlySecurityResult::failure("not_directory"));
+				}
 				// A hostile macOS ACL may deny reads while leaving owner writes
 				// available. Retry only that denial with write authority so ACLs can
 				// be inspected and repaired without changing file contents. A read-only
@@ -4050,43 +4134,57 @@ pub(crate) mod platform {
 				#[cfg(test)]
 				WRITE_FALLBACK_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				// SAFETY: this retries the same retained parent and validated final component.
-				unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags | libc::O_WRONLY) }
-			} else {
-				return Err(NativeOwnerOnlySecurityResult::failure(security_code(&read_error)));
+				target_fd =
+					unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags | libc::O_WRONLY) };
+				if target_fd < 0 {
+					open_error = std::io::Error::last_os_error();
+				}
 			}
-		} else {
-			target_fd
-		};
-		if target_fd < 0 {
-			return Err(NativeOwnerOnlySecurityResult::failure(security_code(
-				&std::io::Error::last_os_error(),
-			)));
+			if target_fd < 0 {
+				if !probed
+					&& matches!(
+						open_error.raw_os_error(),
+						Some(libc::ENOTDIR | libc::ENXIO | libc::EOPNOTSUPP | libc::EACCES)
+					) {
+					let named = statat(&current, &name)?;
+					if named.st_mode & libc::S_IFMT != expected_kind {
+						return Err(NativeOwnerOnlySecurityResult::failure("not_directory"));
+					}
+				}
+				return Err(NativeOwnerOnlySecurityResult::failure(security_code(&open_error)));
+			}
 		}
 		// SAFETY: target_fd is a newly owned successful openat result.
 		let file = unsafe { File::from_raw_fd(target_fd) };
 		let initial = fstat(file.as_raw_fd())?;
-		if !stat_same_object(&named, &initial) {
-			return Err(NativeOwnerOnlySecurityResult::failure("identity_mismatch"));
-		}
 		if initial.st_mode & libc::S_IFMT != expected_kind {
 			return Err(NativeOwnerOnlySecurityResult::failure("not_directory"));
 		}
-		let parent_initial = fstat(current.as_raw_fd())?;
-		Ok(CheckedPathAuthority { file, parent: current, parent_initial, name, initial, edges })
+		Ok(CheckedPathAuthority {
+			file,
+			parent: current,
+			parent_initial: current_initial,
+			name,
+			initial,
+			edges,
+		})
 	}
 
 	#[allow(clippy::result_large_err, reason = "preserves structured native security evidence")]
 	fn revalidate_authority(
 		authority: &CheckedPathAuthority,
 	) -> Result<libc::stat, NativeOwnerOnlySecurityResult> {
-		for edge in &authority.edges {
+		for (index, edge) in authority.edges.iter().enumerate() {
 			let parent = fstat(edge.parent.as_raw_fd())?;
-			let child = fstat(edge.child.as_raw_fd())?;
+			if !stat_same_object(&edge.parent_initial, &parent) {
+				return Err(NativeOwnerOnlySecurityResult::failure("identity_mismatch"));
+			}
+			let child_initial = authority
+				.edges
+				.get(index + 1)
+				.map_or(&authority.parent_initial, |next| &next.parent_initial);
 			let named = statat(&edge.parent, &edge.name)?;
-			if !stat_same_object(&edge.parent_initial, &parent)
-				|| !stat_same_object(&edge.child_initial, &child)
-				|| !stat_same_object(&edge.child_initial, &named)
-			{
+			if !stat_same_object(child_initial, &named) {
 				return Err(NativeOwnerOnlySecurityResult::failure("identity_mismatch"));
 			}
 		}
@@ -4457,7 +4555,7 @@ pub(crate) mod platform {
 							let mut fds = captured.borrow_mut();
 							fds.extend([authority.file.as_raw_fd(), authority.parent.as_raw_fd()]);
 							for edge in &authority.edges {
-								fds.extend([edge.parent.as_raw_fd(), edge.child.as_raw_fd()]);
+								fds.push(edge.parent.as_raw_fd());
 							}
 						}
 						if (failure_stage == "read_denied" && stage == "before_read")
@@ -5476,20 +5574,32 @@ pub(crate) mod platform {
 		authority: &CheckedPathAuthority,
 		kind: &str,
 	) -> NativeOwnerOnlySecurityResult {
-		let metadata = match revalidate_authority(authority) {
+		let metadata = match fstat(authority.file.as_raw_fd()) {
 			Ok(value) => value,
 			Err(result) => return result,
 		};
 		let result = verify_file_security(&authority.file, &metadata, kind);
+		#[cfg(all(test, target_os = "macos"))]
+		if result.ok {
+			pause_after_owner_only_acl_query_for_test();
+		}
+		let after = match revalidate_authority(authority) {
+			Ok(value) => value,
+			Err(result) => return result,
+		};
 		if !result.ok {
 			return result;
 		}
-		#[cfg(all(test, target_os = "macos"))]
-		pause_after_owner_only_acl_query_for_test();
-		match revalidate_authority(authority) {
-			Ok(_) => result,
-			Err(result) => result,
+		let expected = if kind == "directory" { 0o700 } else { 0o600 };
+		// SAFETY: geteuid has no preconditions and only reads the process effective
+		// user identity.
+		if after.st_uid != unsafe { libc::geteuid() } {
+			return NativeOwnerOnlySecurityResult::failure("owner_mismatch");
 		}
+		if after.st_mode & 0o777 != expected {
+			return NativeOwnerOnlySecurityResult::failure("mode_mismatch");
+		}
+		result
 	}
 
 	fn verify_file_security(
@@ -5660,15 +5770,30 @@ pub(crate) mod platform {
 		verify_retained_owner_only_directory(file)
 	}
 
+	#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 	fn apply_authority(
 		authority: CheckedPathAuthority,
 		kind: &str,
 	) -> NativeOwnerOnlySecurityResult {
-		// The retained path/name chain and the selected descriptor must agree before
-		// any mutation.
-		let metadata = match revalidate_authority(&authority) {
-			Ok(metadata) => metadata,
-			Err(result) => return result,
+		apply_authority_inner(authority, kind, true)
+	}
+
+	fn apply_authority_inner(
+		authority: CheckedPathAuthority,
+		kind: &str,
+		revalidate_before_mutation: bool,
+	) -> NativeOwnerOnlySecurityResult {
+		let metadata = if revalidate_before_mutation {
+			// A caller holding a previously-acquired authority across time must
+			// revalidate the retained path/name chain before any mutation.
+			match revalidate_authority(&authority) {
+				Ok(metadata) => metadata,
+				Err(result) => return result,
+			}
+		} else {
+			// Freshly walked `checked_file` / already-revalidated `checked_caller_file`
+			// authorities rely on the post-mutation `revalidate_authority` below.
+			authority.initial
 		};
 		// SAFETY: geteuid has no preconditions and only reads the process effective
 		// user identity.
@@ -5733,7 +5858,22 @@ pub(crate) mod platform {
 			},
 			Ok(false) => {
 				if !mode_changed {
-					return NativeOwnerOnlySecurityResult::success();
+					#[cfg(test)]
+					pause_after_owner_only_acl_query_for_test();
+					return match revalidate_authority(&authority) {
+						Ok(after) => {
+							// SAFETY: geteuid has no preconditions and only reads the process
+							// effective user identity.
+							if after.st_uid != unsafe { libc::geteuid() } {
+								NativeOwnerOnlySecurityResult::failure("owner_mismatch")
+							} else if after.st_mode & 0o777 != mode {
+								NativeOwnerOnlySecurityResult::failure("mode_mismatch")
+							} else {
+								NativeOwnerOnlySecurityResult::success()
+							}
+						},
+						Err(result) => result,
+					};
 				}
 			},
 			Err(result) => return result,
@@ -5768,7 +5908,7 @@ pub(crate) mod platform {
 		kind: &str,
 	) -> NativeOwnerOnlySecurityResult {
 		match checked_file(path, kind) {
-			Ok(authority) => apply_authority(authority, kind),
+			Ok(authority) => apply_authority_inner(authority, kind, false),
 			Err(result) => result,
 		}
 	}
@@ -6018,7 +6158,7 @@ pub(crate) mod platform {
 		caller_fd: libc::c_int,
 	) -> NativeOwnerOnlySecurityResult {
 		match checked_caller_file(path, kind, caller_fd) {
-			Ok(authority) => apply_authority(authority, kind),
+			Ok(authority) => apply_authority_inner(authority, kind, false),
 			Err(result) => result,
 		}
 	}
@@ -9747,13 +9887,60 @@ pub(crate) mod platform {
 		}
 	}
 
-	fn expected_tree_entry<'a>(
-		expected: &'a [NativeDirectoryTreeEntry],
-		relative: &str,
-	) -> Option<&'a NativeDirectoryTreeEntry> {
-		expected
-			.iter()
-			.find(|entry| entry.relative_path == relative)
+	type ParentQuarantineMap<'a> =
+		std::collections::HashMap<(&'a str, Vec<u8>), Option<&'a NativeDirectoryTreeEntry>>;
+
+	struct TreeExpectedIndex<'a> {
+		entries:              &'a [NativeDirectoryTreeEntry],
+		by_relative:          std::collections::HashMap<&'a str, &'a NativeDirectoryTreeEntry>,
+		by_parent_quarantine: std::cell::OnceCell<ParentQuarantineMap<'a>>,
+	}
+
+	impl<'a> TreeExpectedIndex<'a> {
+		fn new(entries: &'a [NativeDirectoryTreeEntry]) -> Self {
+			let mut by_relative = std::collections::HashMap::with_capacity(entries.len());
+			for entry in entries {
+				by_relative
+					.entry(entry.relative_path.as_str())
+					.or_insert(entry);
+			}
+			Self { entries, by_relative, by_parent_quarantine: std::cell::OnceCell::new() }
+		}
+
+		fn get_direct(&self, relative: &str) -> Option<&'a NativeDirectoryTreeEntry> {
+			self.by_relative.get(relative).copied()
+		}
+
+		fn get_quarantined(
+			&self,
+			relative: &str,
+			name: &[u8],
+		) -> Option<&'a NativeDirectoryTreeEntry> {
+			if !name.starts_with(b".pi-tree-detached-") {
+				return None;
+			}
+			let index = self.by_parent_quarantine.get_or_init(|| {
+				let mut map: std::collections::HashMap<
+					(&'a str, Vec<u8>),
+					Option<&'a NativeDirectoryTreeEntry>,
+				> = std::collections::HashMap::with_capacity(self.entries.len());
+				for entry in self.entries {
+					if entry.relative_path.is_empty() {
+						continue;
+					}
+					let parent = entry
+						.relative_path
+						.rsplit_once('/')
+						.map_or("", |(parent, _)| parent);
+					let key = (parent, tree_quarantine_name(entry).into_bytes());
+					map.entry(key)
+						.and_modify(|slot| *slot = None)
+						.or_insert(Some(entry));
+				}
+				map
+			});
+			index.get(&(relative, name.to_vec())).copied().flatten()
+		}
 	}
 
 	fn digest_fd(fd: libc::c_int) -> Result<[u8; 32], &'static str> {
@@ -9772,7 +9959,7 @@ pub(crate) mod platform {
 		name: &CString,
 		expected: &NativeDirectoryTreeEntry,
 		allow_scrubbed: bool,
-	) -> Result<libc::c_int, &'static str> {
+	) -> Result<(libc::c_int, libc::stat, bool), &'static str> {
 		let directory = expected.kind == "directory";
 		let flags = libc::O_RDONLY
 			| libc::O_CLOEXEC
@@ -9804,8 +9991,8 @@ pub(crate) mod platform {
 		let identity_matches = stat.st_mode & libc::S_IFMT == expected_kind
 			&& stat.st_dev as u64 == expected.dev.parse().ok().unwrap_or(u64::MAX)
 			&& stat.st_ino as u64 == expected.ino.parse().ok().unwrap_or(u64::MAX);
-		let content_matches = if directory {
-			expected.sha256.is_none()
+		let (content_matches, already_scrubbed) = if directory {
+			(expected.sha256.is_none(), false)
 		} else {
 			let digest = match digest_fd(fd) {
 				Ok(digest) => digest,
@@ -9818,15 +10005,16 @@ pub(crate) mod platform {
 			let original = stat.st_size as u64 == expected.size.parse().ok().unwrap_or(u64::MAX)
 				&& stat_mtime_ns(&stat).to_string() == expected.mtime_ns
 				&& expected.sha256.as_deref() == Some(hex_digest(digest).as_str());
-			let scrubbed = allow_scrubbed && stat.st_size == 0 && digest == sha256(b"");
-			original || scrubbed
+			let is_empty_digest = stat.st_size == 0 && digest == sha256(b"");
+			let scrubbed = allow_scrubbed && is_empty_digest;
+			(original || scrubbed, is_empty_digest)
 		};
 		if !identity_matches || !content_matches {
 			// SAFETY: this branch owns `fd` exactly once.
 			unsafe { libc::close(fd) };
 			return Err("identity_mismatch");
 		}
-		Ok(fd)
+		Ok((fd, stat, already_scrubbed))
 	}
 
 	fn open_tree_entry_unverified(
@@ -9860,31 +10048,15 @@ pub(crate) mod platform {
 			.expect("literal prefix and hexadecimal digest contain no NUL")
 	}
 
-	fn expected_quarantined_tree_entry<'a>(
-		expected: &'a [NativeDirectoryTreeEntry],
-		relative: &str,
-		name: &[u8],
-	) -> Option<&'a NativeDirectoryTreeEntry> {
-		let mut matching = expected.iter().filter(|entry| {
-			let parent_matches = entry
-				.relative_path
-				.rsplit_once('/')
-				.map_or(relative.is_empty(), |(parent, _)| parent == relative);
-			!entry.relative_path.is_empty()
-				&& parent_matches
-				&& tree_quarantine_name(entry).as_bytes() == name
-		});
-		let entry = matching.next()?;
-		matching.next().is_none().then_some(entry)
-	}
-
 	fn scrub_tree_fd(
 		fd: libc::c_int,
 		relative: &str,
-		expected: &[NativeDirectoryTreeEntry],
+		expected: &TreeExpectedIndex<'_>,
 	) -> Result<(), &'static str> {
 		let mut names = directory_names(fd)?;
 		names.sort();
+		let mut seen = std::collections::HashSet::with_capacity(names.len());
+		let mut resolved = Vec::with_capacity(names.len());
 		for name_bytes in names {
 			let physical = CString::new(name_bytes.clone()).map_err(|_| "io_error")?;
 			let direct_name = std::str::from_utf8(&name_bytes).ok();
@@ -9897,19 +10069,25 @@ pub(crate) mod platform {
 			});
 			let expected_direct = direct_relative
 				.as_deref()
-				.and_then(|candidate| expected_tree_entry(expected, candidate));
-			let expected_quarantined =
-				expected_quarantined_tree_entry(expected, relative, &name_bytes);
+				.and_then(|candidate| expected.get_direct(candidate));
+			let expected_quarantined = expected.get_quarantined(relative, &name_bytes);
 			let (expected_child, already_quarantined) = match (expected_direct, expected_quarantined) {
 				(Some(entry), None) => (entry, false),
 				(None, Some(entry)) => (entry, true),
 				_ => return Err("identity_mismatch"),
 			};
-			let child = open_tree_entry(fd, &physical, expected_child, true)?;
+			if !seen.insert(expected_child.relative_path.as_str()) {
+				return Err("identity_mismatch");
+			}
+			resolved.push((physical, expected_child, already_quarantined));
+		}
+		for (physical, expected_child, already_quarantined) in resolved {
+			let (child, child_stat, already_scrubbed) =
+				open_tree_entry(fd, &physical, expected_child, true)?;
 			let retained_name = if already_quarantined {
 				tree_quarantine_name(expected_child)
 			} else {
-				physical.clone()
+				physical
 			};
 			#[cfg(test)]
 			if !already_quarantined {
@@ -9931,13 +10109,10 @@ pub(crate) mod platform {
 					return Err(code);
 				},
 			};
-			// SAFETY: zero is a valid initialized representation for these output structs.
-			let mut child_stat: libc::stat = unsafe { std::mem::zeroed() };
 			// SAFETY: zero is a valid initialized representation for this output struct.
 			let mut retained_stat: libc::stat = unsafe { std::mem::zeroed() };
-			// SAFETY: both descriptors are live and both output structs are writable.
-			let same_object = unsafe { libc::fstat(child, &mut child_stat) } == 0
-				&& unsafe { libc::fstat(retained, &mut retained_stat) } == 0
+			// SAFETY: `retained` is live and `retained_stat` is writable.
+			let same_object = unsafe { libc::fstat(retained, &mut retained_stat) } == 0
 				&& child_stat.st_dev == retained_stat.st_dev
 				&& child_stat.st_ino == retained_stat.st_ino;
 			// SAFETY: this branch owns `retained` exactly once.
@@ -9949,9 +10124,7 @@ pub(crate) mod platform {
 			}
 			let result = if expected_child.kind == "directory" {
 				scrub_tree_fd(child, &expected_child.relative_path, expected)
-			} else if child_stat.st_size == 0
-				&& digest_fd(child).is_ok_and(|digest| digest == sha256(b""))
-			{
+			} else if already_scrubbed {
 				// SAFETY: `child` is a live descriptor authorized by the tree snapshot.
 				if unsafe { libc::fsync(child) } != 0 {
 					Err(security_code(&std::io::Error::last_os_error()))
@@ -9959,9 +10132,9 @@ pub(crate) mod platform {
 					Ok(())
 				}
 			} else {
-				// Reopen writable, then revalidate identity and link count immediately
-				// before any permission or payload mutation. A hard link created after
-				// snapshot/open must preserve every alias unchanged.
+				// Reopen writable, then revalidate identity, link count, and content
+				// digest immediately before payload truncation. A hard link created
+				// after snapshot/open must preserve every alias unchanged.
 				// SAFETY: `fd` is a live directory descriptor and `retained_name` is a
 				// NUL-terminated child name retained beneath it.
 				let writable = unsafe {
@@ -9974,67 +10147,65 @@ pub(crate) mod platform {
 				if writable < 0 {
 					Err(security_code(&std::io::Error::last_os_error()))
 				} else {
-					// SAFETY: zero is a valid initialized representation for this output struct.
-					let mut writable_stat: libc::stat = unsafe { std::mem::zeroed() };
-					// SAFETY: `writable` is live and `writable_stat` is writable.
-					let writable_matches = unsafe { libc::fstat(writable, &mut writable_stat) } == 0
-						&& writable_stat.st_dev == child_stat.st_dev
-						&& writable_stat.st_ino == child_stat.st_ino;
-					let outcome = if !writable_matches {
-						Err("identity_mismatch")
-					} else if writable_stat.st_nlink != 1 {
-						Err("hard_link_unsupported")
-					} else {
-						// SAFETY: zero is a valid initialized representation for this output struct.
-						let mut truncate_stat: libc::stat = unsafe { std::mem::zeroed() };
-						// SAFETY: `writable` is live and `truncate_stat` is writable.
-						let truncate_matches = unsafe { libc::fstat(writable, &mut truncate_stat) } == 0
-							&& truncate_stat.st_dev == child_stat.st_dev
-							&& truncate_stat.st_ino == child_stat.st_ino;
-						if !truncate_matches {
-							Err("identity_mismatch")
-						} else if truncate_stat.st_nlink != 1 {
-							Err("hard_link_unsupported")
-						} else {
-							#[cfg(test)]
-							pause_after_tree_file_link_check_for_test();
-							// Recheck after the final test/race seam immediately before mutation.
+					let pre_pause_outcome: Result<(), &'static str> = {
+						#[cfg(test)]
+						{
 							// SAFETY: zero is a valid initialized representation for this output struct.
-							let mut commit_stat: libc::stat = unsafe { std::mem::zeroed() };
-							// SAFETY: `writable` is live and `commit_stat` is writable.
-							let commit_matches = unsafe { libc::fstat(writable, &mut commit_stat) } == 0
-								&& commit_stat.st_dev == child_stat.st_dev
-								&& commit_stat.st_ino == child_stat.st_ino
-								&& commit_stat.st_size as u64
-									== expected_child.size.parse().ok().unwrap_or(u64::MAX)
-								&& stat_mtime_ns(&commit_stat)
-									== expected_child.mtime_ns.parse().ok().unwrap_or(i128::MIN)
-								&& digest_fd(writable).is_ok_and(|digest| {
-									expected_child
-										.sha256
-										.as_deref()
-										.is_some_and(|expected| hex_digest(digest) == expected)
-								});
-							if !commit_matches {
+							let mut writable_stat: libc::stat = unsafe { std::mem::zeroed() };
+							// SAFETY: `writable` is live and `writable_stat` is writable.
+							let writable_matches = unsafe { libc::fstat(writable, &mut writable_stat) }
+								== 0 && writable_stat.st_dev == child_stat.st_dev
+								&& writable_stat.st_ino == child_stat.st_ino;
+							if !writable_matches {
 								Err("identity_mismatch")
-							} else if commit_stat.st_nlink != 1 {
+							} else if writable_stat.st_nlink != 1 {
 								Err("hard_link_unsupported")
 							} else {
-								// SAFETY: `writable` is the live, revalidated, single-link file descriptor.
-								let truncate_result = unsafe { libc::ftruncate(writable, 0) };
-								if truncate_result != 0 {
+								pause_after_tree_file_link_check_for_test();
+								Ok(())
+							}
+						}
+						#[cfg(not(test))]
+						{
+							Ok(())
+						}
+					};
+					let outcome = pre_pause_outcome.and_then(|()| {
+						// SAFETY: zero is a valid initialized representation for this output struct.
+						let mut commit_stat: libc::stat = unsafe { std::mem::zeroed() };
+						// SAFETY: `writable` is live and `commit_stat` is writable.
+						let commit_matches = unsafe { libc::fstat(writable, &mut commit_stat) } == 0
+							&& commit_stat.st_dev == child_stat.st_dev
+							&& commit_stat.st_ino == child_stat.st_ino
+							&& commit_stat.st_size as u64
+								== expected_child.size.parse().ok().unwrap_or(u64::MAX)
+							&& stat_mtime_ns(&commit_stat)
+								== expected_child.mtime_ns.parse().ok().unwrap_or(i128::MIN)
+							&& digest_fd(writable).is_ok_and(|digest| {
+								expected_child
+									.sha256
+									.as_deref()
+									.is_some_and(|expected| hex_digest(digest) == expected)
+							});
+						if !commit_matches {
+							Err("identity_mismatch")
+						} else if commit_stat.st_nlink != 1 {
+							Err("hard_link_unsupported")
+						} else {
+							// SAFETY: `writable` is the live, revalidated, single-link file descriptor.
+							let truncate_result = unsafe { libc::ftruncate(writable, 0) };
+							if truncate_result != 0 {
+								Err(security_code(&std::io::Error::last_os_error()))
+							} else {
+								// SAFETY: `writable` remains live after successful truncation.
+								if unsafe { libc::fsync(writable) } != 0 {
 									Err(security_code(&std::io::Error::last_os_error()))
 								} else {
-									// SAFETY: `writable` remains live after successful truncation.
-									if unsafe { libc::fsync(writable) } != 0 {
-										Err(security_code(&std::io::Error::last_os_error()))
-									} else {
-										Ok(())
-									}
+									Ok(())
 								}
 							}
 						}
-					};
+					});
 					// SAFETY: this branch owns `writable` exactly once.
 					unsafe { libc::close(writable) };
 					outcome
@@ -10057,7 +10228,7 @@ pub(crate) mod platform {
 	fn validate_tree_fd(
 		fd: libc::c_int,
 		relative: &str,
-		expected: &[NativeDirectoryTreeEntry],
+		expected: &TreeExpectedIndex<'_>,
 	) -> Result<(), &'static str> {
 		let mut names = directory_names(fd)?;
 		names.sort();
@@ -10074,9 +10245,8 @@ pub(crate) mod platform {
 			});
 			let expected_direct = direct_relative
 				.as_deref()
-				.and_then(|candidate| expected_tree_entry(expected, candidate));
-			let expected_quarantined =
-				expected_quarantined_tree_entry(expected, relative, &name_bytes);
+				.and_then(|candidate| expected.get_direct(candidate));
+			let expected_quarantined = expected.get_quarantined(relative, &name_bytes);
 			let (logical_bytes, expected_child, _quarantined) =
 				match (expected_direct, expected_quarantined) {
 					(Some(entry), None) => (name_bytes.clone(), entry, false),
@@ -10097,11 +10267,11 @@ pub(crate) mod platform {
 				format!("{relative}/{logical_name}")
 			};
 			if !seen.insert(child_relative.clone())
-				|| expected_tree_entry(expected, &child_relative) != Some(expected_child)
+				|| expected.get_direct(&child_relative) != Some(expected_child)
 			{
 				return Err("identity_mismatch");
 			}
-			let child = open_tree_entry(fd, &physical, expected_child, true)?;
+			let (child, ..) = open_tree_entry(fd, &physical, expected_child, true)?;
 			let result = if expected_child.kind == "directory" {
 				validate_tree_fd(child, &child_relative, expected)
 			} else {
@@ -10211,7 +10381,8 @@ pub(crate) mod platform {
 			}
 			return NativeExactUnlinkResult::detached_failure("identity_mismatch", retained_path);
 		}
-		if let Err(code) = validate_tree_fd(fd, "", &expected.entries) {
+		let expected_index = TreeExpectedIndex::new(&expected.entries);
+		if let Err(code) = validate_tree_fd(fd, "", &expected_index) {
 			// SAFETY: this branch owns the live descriptor and closes it exactly once.
 			unsafe {
 				libc::close(fd);
@@ -10219,7 +10390,7 @@ pub(crate) mod platform {
 			}
 			return NativeExactUnlinkResult::detached_failure(code, retained_path);
 		}
-		if expected_tree_entry(&expected.entries, "").is_none() {
+		if expected_index.get_direct("").is_none() {
 			// SAFETY: this branch owns the live descriptors and closes each exactly once.
 			unsafe {
 				libc::close(fd);
@@ -10383,9 +10554,9 @@ pub(crate) mod platform {
 				detached_retained_path,
 			);
 		}
-		if let Err(code) = validate_tree_fd(detached_fd, "", &expected.entries)
-			.and_then(|()| scrub_tree_fd(detached_fd, "", &expected.entries))
-			.and_then(|()| validate_tree_fd(detached_fd, "", &expected.entries))
+		if let Err(code) = validate_tree_fd(detached_fd, "", &expected_index)
+			.and_then(|()| scrub_tree_fd(detached_fd, "", &expected_index))
+			.and_then(|()| validate_tree_fd(detached_fd, "", &expected_index))
 		{
 			// SAFETY: this branch owns the live descriptors and closes each exactly once.
 			unsafe {
@@ -11336,11 +11507,11 @@ pub(crate) mod platform {
 		authority: &CheckedPathAuthority,
 	) -> Vec<&File> {
 		let mut directories: Vec<&File> = Vec::new();
-		if let Some(first) = authority.edges.first() {
-			directories.push(&first.parent);
-		}
-		for edge in &authority.edges {
-			directories.push(&edge.child);
+		if !authority.edges.is_empty() {
+			for edge in &authority.edges {
+				directories.push(&edge.parent);
+			}
+			directories.push(&authority.parent);
 		}
 		directories
 	}
@@ -18097,6 +18268,9 @@ mod platform {
 		relative: &str,
 		name: &str,
 	) -> Option<&'a NativeDirectoryTreeEntry> {
+		if !name.starts_with(".pi-tree-detached-") {
+			return None;
+		}
 		let mut matching = expected.iter().filter(|entry| {
 			let parent_matches = entry
 				.relative_path

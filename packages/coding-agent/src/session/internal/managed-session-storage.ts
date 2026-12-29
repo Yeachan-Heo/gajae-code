@@ -53,7 +53,7 @@ type NativeManagedSessionStorage = Pick<
 	| "exactUnlinkDirect"
 	| "exactUnlinkOpenFile"
 	| "publishLinkedFileNoReplace"
-	| "openRecoveryFsRoot"
+	| "openRecoveryFsRootExpected"
 	| "publishLinkedFileNoReplaceAsync"
 	| "renameNoReplacePath"
 	| "renameNoReplacePathAsync"
@@ -63,26 +63,6 @@ type NativeManagedSessionStorage = Pick<
 	| "verifyOwnerOnlyPathSecurity"
 	| "verifyOwnerOnlyPathSecurityExpected"
 >;
-
-let realApplyOwnerOnlyPathSecurity: unknown;
-let realVerifyOwnerOnlyPathSecurity: unknown;
-
-function isUnmockedNativeFn(fn: unknown): boolean {
-	return typeof fn === "function" && !("mock" in fn) && Function.prototype.toString.call(fn).includes("[native code]");
-}
-
-function applyIncludesVerifyOnPosix(native: NativeManagedSessionStorage): boolean {
-	if (process.platform !== "darwin" && process.platform !== "linux") return false;
-	const applyFn = native.applyOwnerOnlyPathSecurity;
-	const verifyFn = native.verifyOwnerOnlyPathSecurity;
-	if (applyFn === realApplyOwnerOnlyPathSecurity && verifyFn === realVerifyOwnerOnlyPathSecurity) return true;
-	if (isUnmockedNativeFn(applyFn) && isUnmockedNativeFn(verifyFn)) {
-		realApplyOwnerOnlyPathSecurity = applyFn;
-		realVerifyOwnerOnlyPathSecurity = verifyFn;
-		return true;
-	}
-	return false;
-}
 
 function nativeSessionStorage(): NativeManagedSessionStorage {
 	return require("@gajae-code/natives") as NativeManagedSessionStorage;
@@ -1494,7 +1474,12 @@ export function retainManagedDirectoryAuthority(
 	if (!named.isDirectory() || named.isSymbolicLink()) throw new Error("Managed directory authority is unavailable");
 	if (expected && (canonicalFileId(named.dev) !== expected.dev || canonicalFileId(named.ino) !== expected.ino))
 		throw new Error("Managed directory identity changed before retention");
-	const rootAuthority = nativeSessionStorage().openRecoveryFsRoot(root.canonicalPath);
+	const rootAuthority = nativeSessionStorage().openRecoveryFsRootExpected(
+		root.canonicalPath,
+		root.dev.toString(),
+		root.ino.toString(),
+		true,
+	);
 	try {
 		const retainedRoot = rootAuthority.identity();
 		if (
@@ -1678,9 +1663,6 @@ function secure(pathname: string, kind: "directory" | "file"): void {
 	const native = nativeSessionStorage();
 	const applied = validateNativeSecurityResult(native.applyOwnerOnlyPathSecurity(pathname, kind), "apply", kind);
 	if (!applied.ok) throw securityError(pathname, applied);
-	// On Darwin/Linux, native apply_authority already proves the exact
-	// verify_authority postcondition before returning ok.
-	if (applyIncludesVerifyOnPosix(native)) return;
 	const verified = validateNativeSecurityResult(native.verifyOwnerOnlyPathSecurity(pathname, kind), "verify", kind);
 	if (!verified.ok) throw securityError(pathname, verified);
 }
@@ -1912,6 +1894,11 @@ export class ManagedSessionDescendantStore {
 		}
 		const subtreeStat = fs.lstatSync(this.#baseDir, { bigint: true });
 		if (
+			this.#baseDir === root.canonicalPath &&
+			(canonicalFileId(subtreeStat.dev) !== root.dev || canonicalFileId(subtreeStat.ino) !== root.ino)
+		)
+			throw new Error("Managed root authority changed");
+		if (
 			expectedSubtreeRoot &&
 			(canonicalFileId(subtreeStat.dev) !== expectedSubtreeRoot.dev ||
 				canonicalFileId(subtreeStat.ino) !== expectedSubtreeRoot.ino)
@@ -1923,19 +1910,19 @@ export class ManagedSessionDescendantStore {
 			ino: canonicalFileId(subtreeStat.ino),
 		});
 		if (process.platform === "linux" && access === "read-write" && !ManagedSessionStorageTestHooks.forcePathBacked) {
-			const before = fs.lstatSync(this.#baseDir, { bigint: true });
-			const authority = nativeSessionStorage().openRecoveryFsRoot(this.#baseDir);
-			const retained = authority.identity();
-			if (
-				!retained.ok ||
-				!retained.identity ||
-				retained.identity.dev !== canonicalFileId(before.dev).toString() ||
-				retained.identity.ino !== canonicalFileId(before.ino).toString()
-			) {
-				authority.close();
-				throw new Error("Managed descendant root identity changed");
-			}
-			this.#authority = authority;
+			// Opening a writable root can reap recovery files. Do not adopt a
+			// fresh lstat after validating the caller's subtree identity.
+			// ensureManagedDirectory secures descendants and expectedSubtreeRoot was
+			// verified owner-only above, but a configured root itself (an explicit
+			// --session-dir, which gjc creates 0755) keeps its own mode, so only its
+			// identity is checked there.
+			const configuredRootOnly = this.#baseDir === root.canonicalPath && !expectedSubtreeRoot;
+			this.#authority = nativeSessionStorage().openRecoveryFsRootExpected(
+				this.#baseDir,
+				this.#subtreeRoot.dev.toString(),
+				this.#subtreeRoot.ino.toString(),
+				!configuredRootOnly,
+			);
 			this.#ownsAuthority = true;
 		}
 	}
@@ -2964,12 +2951,32 @@ export class ManagedSessionDescendantStore {
 		this.#assertBound();
 	}
 
-	publishNoReplaceSync(relativePath: string, bytes: Uint8Array, mode?: "artifact-id-control"): void {
+	publishNoReplaceSync(
+		relativePath: string,
+		bytes: Uint8Array,
+		modeOrOnPublished?: "artifact-id-control" | ((identity: ManagedFileSnapshot["identity"]) => void),
+		onPublicationAttempt?: () => void,
+	): void {
 		this.#beforeMutation();
 		const resolved = this.#resolve(relativePath);
+		const onPublished = typeof modeOrOnPublished === "function" ? modeOrOnPublished : undefined;
+		const mode: "artifact-id-control" | "capture" | undefined =
+			typeof modeOrOnPublished === "function" ? "capture" : modeOrOnPublished;
 		this.#assertBound();
-		if (this.#authority) this.#publishRetainedNoReplace(this.#relative(resolved), bytes, mode);
-		else publishManagedFileOrReceiptSync(resolved, bytes, this.#root, this.#policy, this.#subtreeRoot);
+		if (this.#authority) {
+			const published = this.#publishRetainedNoReplace(this.#relative(resolved), bytes, mode, onPublicationAttempt);
+			onPublished?.(published);
+		} else {
+			const published = publishManagedFileOrReceiptSync(
+				resolved,
+				bytes,
+				this.#root,
+				this.#policy,
+				this.#subtreeRoot,
+				onPublicationAttempt,
+			);
+			onPublished?.(published);
+		}
 		this.#assertBound();
 	}
 	/**
@@ -3437,6 +3444,7 @@ export class ManagedSessionDescendantStore {
 		relative: string,
 		bytes: Uint8Array,
 		mode?: "capture" | "artifact-id-control",
+		onPublicationAttempt?: () => void,
 	): ManagedFileSnapshot["identity"] {
 		if (!this.#authority) throw new Error("Managed descendant authority is unavailable");
 		const capturePublished = mode === "capture";
@@ -3483,6 +3491,7 @@ export class ManagedSessionDescendantStore {
 				digest,
 			);
 			if (!synced.ok) throw new Error(synced.code ?? "managed_publish_fsync_failed");
+			onPublicationAttempt?.();
 			renameAttempted = true;
 			const published = rename.call(
 				this.#authority,
@@ -4574,7 +4583,7 @@ function secureFileDescriptor(
 	operation: "apply" | "verify",
 	allowLinuxIdentityFallback = false,
 ): void {
-	if (process.platform !== "linux") {
+	if (process.platform !== "linux" && process.platform !== "darwin") {
 		if (operation === "apply") secure(pathname, "file");
 		else {
 			const verified = validateNativeSecurityResult(
@@ -4593,7 +4602,13 @@ function secureFileDescriptor(
 		operation,
 		"file",
 	);
-	if (result.ok || operation !== "verify" || !allowLinuxIdentityFallback || result.code !== "identity_mismatch") {
+	if (
+		result.ok ||
+		operation !== "verify" ||
+		!allowLinuxIdentityFallback ||
+		process.platform !== "linux" ||
+		result.code !== "identity_mismatch"
+	) {
 		if (!result.ok) throw securityError(pathname, result);
 		return;
 	}
@@ -5080,6 +5095,7 @@ function publishManagedFileOrReceiptSync(
 	root: ManagedDirectoryRoot | undefined,
 	policy: ManagedSessionSecurityPolicy,
 	subtree?: ManagedDirectoryRoot,
+	onPublicationAttempt?: () => void,
 ): ManagedFileSnapshot["identity"] {
 	if (bytes.byteLength > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("content_too_large");
 	const parent = typeof target === "string" ? path.dirname(target) : target.parent;
@@ -5131,6 +5147,7 @@ function publishManagedFileOrReceiptSync(
 				: replacementReceiptPath(parent, target.predecessor, publishedIdentity, "receipt-pending");
 		if (root) assertManagedDirectoryRoot(root);
 		if (subtree) assertManagedDirectoryRoot(subtree);
+		onPublicationAttempt?.();
 		outcome = classifyNativePublishOutcome(nativeSessionStorage().renameNoReplacePath(staging, destination));
 		if (renameFlagsUnsupported(outcome)) {
 			if (root) assertManagedDirectoryRoot(root);
@@ -5176,6 +5193,19 @@ function publishManagedFileOrReceiptSync(
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") failure ??= error;
 		}
+	}
+	// A rejected rename still proves non-publication if revalidating the
+	// parent failed before link fallback. The outcome is cleared at link handoff.
+	if (
+		failure !== undefined &&
+		onPublicationAttempt &&
+		outcome &&
+		renameFlagsUnsupported(outcome) &&
+		!(failure instanceof ManagedPublishError)
+	) {
+		const refusal = publishFailure(outcome);
+		refusal.cause = failure;
+		throw refusal;
 	}
 	if (failure !== undefined) throw failure;
 	if (!publishedIdentity) throw new Error("managed_publish_identity_unavailable");

@@ -64,9 +64,15 @@ function managedScope(agentDir: string, sessionsRoot: string, cwd: string): Mana
 	return prepared.scope;
 }
 
-function writeSession(scope: ManagedScope, id: string, cwd: string, locator?: TaskArtifactOwnerLocator): string {
+function writeSession(
+	scope: ManagedScope,
+	id: string,
+	cwd: string,
+	locator?: TaskArtifactOwnerLocator,
+	version = 3,
+): string {
 	const transcriptPath = path.join(scope.directoryPath, `${id}.jsonl`);
-	const header = { type: "session", id, cwd, version: 3, ...(locator ? { taskArtifactOwner: locator } : {}) };
+	const header = { type: "session", id, cwd, version, ...(locator ? { taskArtifactOwner: locator } : {}) };
 	fs.writeFileSync(transcriptPath, `${JSON.stringify(header)}\n`, { mode: 0o600 });
 	return transcriptPath;
 }
@@ -85,7 +91,7 @@ function makeHistoricalExternalScope() {
 	return { root, agentDir, configuredRoot, sessionsRoot };
 }
 
-function makeFixture(): Fixture {
+function makeFixture(version = 3): Fixture {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "gc-task-owner-retirement-"));
 	roots.push(root);
 	const agentDir = path.join(root, "profile");
@@ -123,7 +129,7 @@ function makeFixture(): Fixture {
 		rootStore.close();
 	}
 	if (!locator) throw new Error("fixture_owner_locator_missing");
-	const transcriptPath = writeSession(scope, sessionId, cwd, locator);
+	const transcriptPath = writeSession(scope, sessionId, cwd, locator, version);
 	return {
 		root,
 		agentDir,
@@ -224,7 +230,7 @@ async function publishPrepared(fixture: Fixture) {
 	return { target, context, evidence, receipt };
 }
 
-async function publishArtifactsRemoved(fixture: Fixture) {
+async function runArtifactPhase(fixture: Fixture) {
 	const prepared = await publishPrepared(fixture);
 	const directory = path.dirname(fixture.transcriptPath);
 	const artifactPhase = await new FileSessionStorage().deleteSessionVerified(
@@ -244,6 +250,11 @@ async function publishArtifactsRemoved(fixture: Fixture) {
 	);
 	if (artifactPhase.kind !== "artifacts_removed")
 		throw new Error(`fixture_artifact_phase_failed:${artifactPhase.kind}`);
+	return prepared;
+}
+
+async function publishArtifactsRemoved(fixture: Fixture) {
+	const prepared = await runArtifactPhase(fixture);
 	const receipt = await publishManagedGcSessionRetirementReceipt(fixture.scope, {
 		...prepared.target,
 		state: "artifacts_removed",
@@ -676,6 +687,83 @@ describe("owner-aware disk session retirement", () => {
 			} finally {
 				await broker.stop();
 			}
+		});
+	}
+
+	it.each([
+		false,
+		true,
+	])("reports cleanup pending without advancing an existing v7 artifacts_removed journal (prune=%s)", async prune => {
+		const fixture = makeFixture(7);
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const removed = await publishArtifactsRemoved(fixture);
+		expect(removed.receipt.state).toBe("artifacts_removed");
+		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const owner = snapshotTree(fixture.ownerPath);
+		const journal = journalRecords(fixture.scope.directoryPath);
+		const before = snapshotTree(fixture.root);
+
+		const report = await runGc(fixture, prune);
+
+		expect(report.surfaces.sessions.records.find(record => record.path === fixture.transcriptPath)).toMatchObject({
+			action: "reclaim_failed",
+			phase: "artifacts",
+			reason: "retention_incomplete: transcript_unsupported_session_version",
+			error: "transcript_unsupported_session_version",
+		});
+		expect(report.totals.failed).toBeGreaterThan(0);
+		expect(snapshotTree(fixture.root)).toEqual(before);
+		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
+		expect(await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath)).toEqual(
+			removed.receipt,
+		);
+	});
+
+	for (const completed of [false, true]) {
+		it.each([
+			false,
+			true,
+		])(`reports prepared artifact effect unknown before artifacts_removed publication (phase completed=${completed}, prune=%s)`, async prune => {
+			const fixture = makeFixture(7);
+			await backdate(fixture.transcriptPath, 90);
+			writeSession(fixture.scope, "newest-session", fixture.cwd);
+			const sibling = fixture.transcriptPath.slice(0, -".jsonl".length);
+			const log = path.join(sibling, "2.bash.log");
+			if (!completed) {
+				fs.mkdirSync(sibling, { mode: 0o700 });
+				await Bun.write(log, "surviving output", { mode: 0o600 });
+				await Bun.write(path.join(sibling, ".artifact-id-9"), "", { mode: 0o600 });
+				await backdate(log, 90);
+			}
+			const prepared = completed ? await runArtifactPhase(fixture) : await publishPrepared(fixture);
+			expect(fs.existsSync(log)).toBe(!completed);
+			expect(prepared.receipt.state).toBe("prepared");
+			expect(journalRecords(fixture.scope.directoryPath).map(entry => entry.record.state)).toEqual(["prepared"]);
+			const transcript = fs.readFileSync(fixture.transcriptPath);
+			const owner = snapshotTree(fixture.ownerPath);
+			const journal = journalRecords(fixture.scope.directoryPath);
+			const before = snapshotTree(fixture.root);
+
+			const report = await runGc(fixture, prune);
+
+			expect(report.surfaces.sessions.records.find(record => record.path === fixture.transcriptPath)).toMatchObject({
+				action: "reclaim_failed",
+				phase: "artifacts",
+				reason: "retention_incomplete: transcript_unsupported_session_version: prepared_artifact_effect_unknown",
+				error: "transcript_unsupported_session_version: prepared_artifact_effect_unknown",
+			});
+			expect(report.totals.failed).toBeGreaterThan(0);
+			if (!completed) expect(await Bun.file(log).text()).toBe("surviving output");
+			expect(snapshotTree(fixture.root)).toEqual(before);
+			expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+			expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
+			expect(await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath)).toEqual(
+				prepared.receipt,
+			);
 		});
 	}
 

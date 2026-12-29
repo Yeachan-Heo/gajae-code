@@ -86,6 +86,20 @@ describe("agent-wire event observation", () => {
 			expect(observation?.signal).toBe("tool-call");
 		});
 
+		it("preserves admitted:false on failed agent_end outcome frames", () => {
+			const observation = observeAgentWireFrame({
+				type: "event",
+				payload: toAgentWireEventPayload({
+					type: "agent_end",
+					sessionId: "session-1",
+					commandId: "cmd-1",
+					turnId: "turn-1",
+					outcome: { kind: "failed", admitted: false },
+				} as never),
+			});
+			expect(observation?.evidence).toMatchObject({ outcomeKind: "failed", outcomeAdmitted: false });
+		});
+
 		it("observes extension, host-tool, host-uri, and workflow-gate frames", () => {
 			expect(observeAgentWireFrame({ type: "extension_ui_request", id: "u1", method: "confirm" })?.kind).toBe(
 				"rpc_extension_request",

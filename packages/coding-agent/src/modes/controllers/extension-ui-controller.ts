@@ -494,7 +494,7 @@ export class ExtensionUiController {
 
 	/** Re-mount the pet-aware composer after a transient hook UI closes. */
 	#restoreComposerEditor(): void {
-		this.ctx.restoreComposer();
+		this.ctx.mainRoot.restoreComposer();
 	}
 	#removeHookSelectorResizeHandler(): void {
 		if (!this.#hookSelectorResizeHandler) return;
@@ -1302,13 +1302,7 @@ export class ExtensionUiController {
 					: undefined,
 			},
 		);
-		// Detach (not dispose) the reusable editor before mounting the transient hook UI, so the
-		// disposing clear() only tears down a prior transient — the editor is re-added intact on close.
-		this.ctx.editorContainer.detachChild(this.ctx.editor);
-		this.ctx.editorContainer.clear();
-		this.ctx.editorContainer.addChild(this.ctx.hookSelector);
-		this.ctx.ui.setFocus(this.ctx.hookSelector);
-		this.ctx.ui.requestRender();
+		this.ctx.mainRoot.mountTransient(this.ctx.hookSelector, this.ctx.hookSelector);
 		if (requestedTitleRows !== undefined) {
 			this.#removeHookSelectorResizeHandler();
 			const resizeHandler = () => {
@@ -1340,8 +1334,8 @@ export class ExtensionUiController {
 		this.ctx.hookSelector = undefined;
 		if (this.#isStopped()) return;
 		this.#restoreComposerEditor();
-		this.ctx.ui.setFocus(this.ctx.editor);
-		this.ctx.ui.requestRender();
+		this.ctx.mainRoot.focusComposer();
+		this.ctx.mainRoot.requestRender();
 	}
 
 	/**
@@ -1384,13 +1378,7 @@ export class ExtensionUiController {
 				tui: this.ctx.ui,
 			},
 		);
-		// Detach (not dispose) the reusable editor before mounting the transient hook UI, so the
-		// disposing clear() only tears down a prior transient — the editor is re-added intact on close.
-		this.ctx.editorContainer.detachChild(this.ctx.editor);
-		this.ctx.editorContainer.clear();
-		this.ctx.editorContainer.addChild(this.ctx.hookInput);
-		this.ctx.ui.setFocus(this.ctx.hookInput);
-		this.ctx.ui.requestRender();
+		this.ctx.mainRoot.mountTransient(this.ctx.hookInput, this.ctx.hookInput);
 		attachAbort();
 		return promise;
 	}
@@ -1403,8 +1391,8 @@ export class ExtensionUiController {
 		this.ctx.hookInput = undefined;
 		if (this.#isStopped()) return;
 		this.#restoreComposerEditor();
-		this.ctx.ui.setFocus(this.ctx.editor);
-		this.ctx.ui.requestRender();
+		this.ctx.mainRoot.focusComposer();
+		this.ctx.mainRoot.requestRender();
 	}
 
 	/**
@@ -1436,13 +1424,7 @@ export class ExtensionUiController {
 			editorOptions,
 		);
 
-		// Detach (not dispose) the reusable editor before mounting the transient hook UI, so the
-		// disposing clear() only tears down a prior transient — the editor is re-added intact on close.
-		this.ctx.editorContainer.detachChild(this.ctx.editor);
-		this.ctx.editorContainer.clear();
-		this.ctx.editorContainer.addChild(this.ctx.hookEditor);
-		this.ctx.ui.setFocus(this.ctx.hookEditor);
-		this.ctx.ui.requestRender();
+		this.ctx.mainRoot.mountTransient(this.ctx.hookEditor, this.ctx.hookEditor);
 		attachAbort();
 		return promise;
 	}
@@ -1458,8 +1440,8 @@ export class ExtensionUiController {
 		}
 		this.#restoreComposerEditor();
 		this.ctx.hookEditor = undefined;
-		this.ctx.ui.setFocus(this.ctx.editor);
-		this.ctx.ui.requestRender();
+		this.ctx.mainRoot.focusComposer();
+		this.ctx.mainRoot.requestRender();
 	}
 
 	/**
@@ -1509,8 +1491,8 @@ export class ExtensionUiController {
 				this.#restoreComposerEditor();
 				this.ctx.editor.setText(savedText);
 			}
-			this.ctx.ui.setFocus(this.ctx.editor);
-			this.ctx.ui.requestRender();
+			this.ctx.mainRoot.focusComposer();
+			this.ctx.mainRoot.requestRender();
 			resolve(result);
 		};
 
@@ -1539,11 +1521,7 @@ export class ExtensionUiController {
 			}
 			// Detach (not dispose) the reusable editor before mounting the transient hook UI, so the
 			// disposing clear() only tears down a prior transient — the editor is re-added intact on close.
-			this.ctx.editorContainer.detachChild(this.ctx.editor);
-			this.ctx.editorContainer.clear();
-			this.ctx.editorContainer.addChild(component);
-			this.ctx.ui.setFocus(component);
-			this.ctx.ui.requestRender();
+			this.ctx.mainRoot.mountTransient(component, component);
 		});
 		return promise;
 	}
