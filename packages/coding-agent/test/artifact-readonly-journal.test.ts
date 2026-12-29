@@ -26,7 +26,7 @@ function newOwner(): ManagedSessionDescendantStore {
 // Include the recovery cursor and directory metadata without printing private file contents.
 async function snapshot(root: string): Promise<string> {
 	const hash = crypto.createHash("sha256");
-	for (const name of fs.readdirSync(root, { recursive: true }).sort()) {
+	for (const name of fs.readdirSync(root, { recursive: true, encoding: "utf8", withFileTypes: false }).sort()) {
 		const file = path.join(root, name);
 		const stat = fs.lstatSync(file, { bigint: true });
 		hash.update([name, stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(":"));
@@ -121,6 +121,39 @@ describe.skipIf(process.platform !== "linux")("read-only artifact journal inspec
 			expect(await fixture.snapshotBoth()).toEqual(before);
 		},
 	);
+
+	it.serial("refuses a witness rewind after the final journal read", async () => {
+		const fixture = await setup();
+		const recovery = vi.spyOn(native, "openRecoveryFsRootExpected");
+		const { parent, inspect, close } = fixture.open();
+		try {
+			const before = await snapshot(parent.dir);
+			const replacement = `${fixture.counter}.previous`;
+			await Bun.write(replacement, fixture.previous);
+			fs.chmodSync(replacement, 0o600);
+			const previousInode = fs.statSync(replacement, { bigint: true }).ino;
+			const journal = `${BigInt(`0x${fixture.ticket.group.replaceAll("-", "")}`)}.intent`;
+			const proto = ManagedSessionDescendantStore.prototype;
+			const read = proto.readRangeExpectedSync;
+			let reads = 0;
+			vi.spyOn(proto, "readRangeExpectedSync").mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof read>
+			) {
+				const result = read.apply(this, args);
+				if (args[0] === journal && ++reads === 2) fs.renameSync(replacement, fixture.counter);
+				return result;
+			});
+			expect(inspect().status).toBe("unknown");
+			expect(reads).toBe(2);
+			expect(recovery).not.toHaveBeenCalled();
+			expect(fs.statSync(fixture.counter, { bigint: true }).ino).toBe(previousInode);
+			expect(await Bun.file(fixture.counter).bytes()).toEqual(fixture.previous);
+			expect(await snapshot(parent.dir)).toBe(before);
+		} finally {
+			close();
+		}
+	});
 
 	for (const cause of ["missing commit", "occupied gap", "changed body", "rewound witness"] as const) {
 		it(`preserves the observed evidence after ${cause}`, async () => {
