@@ -6,7 +6,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
 import { HOST_SESSION_STORAGE_MODULE_REJECTED_ENV } from "@gajae-code/utils/env";
-import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
+import {
+	canonicalEnvKey,
+	type ProjectEnvSnapshot,
+	projectEnvSnapshot,
+	savedEnvValue,
+} from "@gajae-code/utils/env-file";
+import { exportedEnvValue } from "@gajae-code/utils/exported-env";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import {
 	gjcChildInheritedEnv,
@@ -1641,6 +1647,28 @@ interface BrokerLaunchEnvironmentConfig extends BrokerSpawnLaunchEnvironment {
 let defaultBrokerLaunchEnvironment: BrokerLaunchEnvironmentConfig | undefined;
 
 /**
+ * Whether a removed host-store module setting is positively attributable to the project dotenv
+ * rather than an operator export or ambiguous provenance. An embedding may pass a process.env
+ * snapshot taken after Bun loaded project dotenv; a non-dynamic declaration whose value matches
+ * that snapshot, with no launching-shell export, is project-only and must not poison the launch
+ * with a rejection marker.
+ */
+function hostStorageModuleRemovalWasProjectOnly(
+	environment: NodeJS.ProcessEnv,
+	provenance: ProjectEnvLaunchProvenance,
+): boolean {
+	if (provenance.kind !== "filtered") return false;
+	const declarations = provenance.declarations;
+	if (!declarations || declarations.incomplete) return false;
+	const key = canonicalEnvKey(HOST_SESSION_STORAGE_MODULE_ENV);
+	if (declarations.dynamic.some(name => canonicalEnvKey(name) === key)) return false;
+	const configured = savedEnvValue(environment, HOST_SESSION_STORAGE_MODULE_ENV);
+	const declared = savedEnvValue(declarations.values, HOST_SESSION_STORAGE_MODULE_ENV);
+	if (!configured || declared !== configured) return false;
+	return exportedEnvValue(HOST_SESSION_STORAGE_MODULE_ENV) === undefined;
+}
+
+/**
  * Sets the environment a broker this process launches starts from, for a process whose own
  * `process.env` is not the user's: an application that sanitizes its environment for itself. The
  * broker outlives that process and launches hosts for other sessions, which must see the user's
@@ -1668,11 +1696,14 @@ export function setBrokerLaunchEnvironment(environment: NodeJS.ProcessEnv | unde
 				}
 			: undefined,
 	);
-	// A nonempty host-store module the embedding snapshot configured must not silently
-	// disappear when project dotenv filtering removes it; preserve it as a trusted rejection
-	// so the broker and session hosts fail closed instead of falling back to file storage.
+	// A nonempty host-store module the embedding snapshot configured from project dotenv must not
+	// silently disappear into file storage, but a positively project-only value should simply be
+	// filtered. Preserve operator-originated and ambiguous removals as a trusted rejection so the
+	// broker and session hosts fail closed instead of falling back.
 	const hostStorageModuleRejected =
-		hasConfiguredHostSessionStorageModule(environment) && !hasConfiguredHostSessionStorageModule(filtered);
+		hasConfiguredHostSessionStorageModule(environment) &&
+		!hasConfiguredHostSessionStorageModule(filtered) &&
+		!hostStorageModuleRemovalWasProjectOnly(environment, provenance);
 	if (hostStorageModuleRejected) filtered[HOST_SESSION_STORAGE_MODULE_REJECTED_ENV] = "1";
 	defaultBrokerLaunchEnvironment = { environment: filtered, provenance, hostStorageModuleRejected };
 	setBrokerLaunchHostSessionStorageEnvironment(filtered, { rejected: hostStorageModuleRejected });
