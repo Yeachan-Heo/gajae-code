@@ -661,6 +661,49 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 		}
 	});
 
+	test("main preview keeps a bounded tail when the requested leaf is already present", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "main-tail-leaf.jsonl");
+		const records = [
+			messageLine("m1", "HEAD-MARKER"),
+			customPadLine("c1", "m1", "P".repeat(300 * 1024)),
+			messageLine("m2", "MIDDLE-MARKER", "c1"),
+			customPadLine("c2", "m2", "Q".repeat(300 * 1024)),
+			messageLine("leaf", "LEAF-TAIL-MARKER", "c2"),
+		];
+		await Bun.write(file, transcript(records));
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession(file);
+		const realOpen = fs.promises.open.bind(fs.promises);
+		let totalRead = 0;
+		const openSpy = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+			const handle = await realOpen(...args);
+			const originalRead = handle.read.bind(handle);
+			Object.defineProperty(handle, "read", {
+				configurable: true,
+				value: async (...readArgs: Parameters<typeof handle.read>) => {
+					const result = await originalRead(...readArgs);
+					totalRead += result.bytesRead;
+					return result;
+				},
+			});
+			return handle;
+		});
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
+			startOnRoster: true,
+			deferTranscriptLoad: true,
+			render: { getLeafId: () => "leaf" },
+		});
+		try {
+			const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "main" }).join("\n");
+			await waitFor(() => preview().includes("LEAF-TAIL-MARKER"));
+			expect(totalRead).toBeLessThanOrEqual(256 * 1024);
+		} finally {
+			openSpy.mockRestore();
+			overlay.dispose();
+		}
+	});
+
 	test("roster preview wheel and scroll keys load older history back to the first entry without jumping", async () => {
 		const previousRows = process.stdout.rows;
 		Object.defineProperty(process.stdout, "rows", { value: 34, configurable: true });

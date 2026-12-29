@@ -2244,7 +2244,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 						return { status: "unavailable", reason: "Transcript contains invalid or incomplete data." };
 					return { status: "stable", cache: candidate, preserveLayoutCache: false, changed: true };
 				}
-				if (candidate && previewHasUsableEntries(candidate, target.leafId, slice.startOffset > 0))
+				if (candidate && previewHasUsableEntries(candidate, target.leafId))
 					return { status: "stable", cache: candidate, preserveLayoutCache: false, changed: true };
 				const next = Math.min(slice.size, Math.max(windowBytes * 2, windowBytes + 1));
 				if (next <= windowBytes) {
@@ -2825,28 +2825,10 @@ function cacheWindowedEntries(
 	};
 }
 
-function previewHasUsableEntries(cache: ObserverCache, leafId: string | null | undefined, partial: boolean): boolean {
+function previewHasUsableEntries(cache: ObserverCache, leafId: string | null | undefined): boolean {
 	if (leafId === null) return true;
 	if (cache.entries.length === 0) return false;
-	if (leafId !== undefined && !windowCoversLeaf(cache.rawEntries, leafId, partial)) return false;
-	return true;
-}
-
-function windowCoversLeaf(entries: readonly SessionEntry[], leafId: string, partial: boolean): boolean {
-	const byId = new Map<string, SessionEntry>();
-	for (const entry of entries) byId.set(entry.id, entry);
-	if (partial && !entries.some(entry => entry.parentId !== null)) return false;
-	let current = byId.get(leafId);
-	if (!current) return false;
-	const seen = new Set<string>();
-	while (current) {
-		if (seen.has(current.id)) break;
-		seen.add(current.id);
-		if (!current.parentId) return true;
-		const parent = byId.get(current.parentId);
-		if (!parent) return false;
-		current = parent;
-	}
+	if (leafId !== undefined && !cache.rawEntries.some(entry => entry.id === leafId)) return false;
 	return true;
 }
 
