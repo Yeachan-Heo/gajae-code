@@ -3,6 +3,7 @@ import type {
 	NativeDirectoryTreeSnapshot,
 	SessionDerivedFileAuthorization,
 	SessionDerivedFileIdentity,
+	SessionStorageFileIdentity,
 } from "../session-storage";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "./managed-session-storage";
 
@@ -37,6 +38,13 @@ function decode(bytes: Uint8Array): ExplicitDeletePlan {
 	return plan;
 }
 
+interface TreeRemovalProgress {
+	readonly started: boolean;
+	readonly completed: boolean;
+	begin(): void;
+	complete(): void;
+}
+
 /** Called only under the transcript lock. The journal is private to the runtime,
  * never loaded from files an explicit session directory supplies. A terminal
  * receipt prevents an absent-path retry from claiming a newer generation. */
@@ -46,8 +54,9 @@ export function runExplicitDelete(
 	sessionId: string,
 	parent: { dev: bigint; ino: bigint },
 	capture: () => ExplicitDeletePlan,
-	apply: (plan: ExplicitDeletePlan, replay: boolean, treeComplete: boolean, recordTreeCompletion: () => void) => void,
+	apply: (plan: ExplicitDeletePlan, replay: boolean, tree: TreeRemovalProgress) => void,
 	live: boolean,
+	forkIdentity?: SessionStorageFileIdentity,
 ): void {
 	const store = new ManagedSessionDescendantStore(managedDirectoryRoot(directory), directory);
 	try {
@@ -57,6 +66,19 @@ export function runExplicitDelete(
 		const name = `${key}.plan`;
 		const receipt = `${key}.complete`;
 		const previous = store.readExpected(name);
+		const existing = previous ? decode(previous.bytes) : undefined;
+		if (forkIdentity) {
+			const identity = existing?.transcript?.identity;
+			if (
+				!identity ||
+				identity.dev !== forkIdentity.dev ||
+				identity.ino !== forkIdentity.ino ||
+				identity.size !== forkIdentity.size ||
+				identity.mtimeNs !== forkIdentity.mtimeNs ||
+				identity.sha256 !== forkIdentity.sha256
+			)
+				throw new Error("Missing matching fork deletion plan");
+		}
 		const completed = store.readExpected(receipt);
 		if (completed) {
 			if (
@@ -69,8 +91,10 @@ export function runExplicitDelete(
 		}
 		const treeName = `${key}.tree-complete`;
 		const treeReceipt = store.readExpected(treeName);
-		if (treeReceipt && !previous) throw new Error("Missing original deletion plan");
-		const plan = previous ? decode(previous.bytes) : capture();
+		const startedName = `${key}.tree-started`;
+		const started = process.platform === "win32" ? store.readExpected(startedName) : undefined;
+		if ((started || treeReceipt) && !previous) throw new Error("Missing original deletion plan");
+		const plan = existing ?? capture();
 		if (
 			plan.path !== pathname ||
 			plan.sessionId !== sessionId ||
@@ -88,10 +112,25 @@ export function runExplicitDelete(
 		// Bind that step to the original plan before starting spill cleanup;
 		// missing paths by themselves are never proof of removal.
 		const digest = createHash("sha256").update(bytes).digest();
-		if (treeReceipt && (!plan.tree || live || !digest.equals(treeReceipt.bytes))) {
+		if (
+			(started || treeReceipt) &&
+			(!plan.tree ||
+				live ||
+				(started && !digest.equals(started.bytes)) ||
+				(treeReceipt && !digest.equals(treeReceipt.bytes)))
+		) {
 			throw new Error("Artifact completion conflicts with the deletion plan");
 		}
-		apply(plan, !!previous, !!treeReceipt, () => store.publishNoReplaceSync(treeName, digest));
+		apply(plan, !!previous, {
+			started: !!started,
+			completed: !!treeReceipt,
+			begin() {
+				if (process.platform === "win32" && !started) store.publishNoReplaceSync(startedName, digest);
+			},
+			complete() {
+				store.publishNoReplaceSync(treeName, digest);
+			},
+		});
 		store.publishNoReplaceSync(receipt, digest);
 	} finally {
 		store.close();

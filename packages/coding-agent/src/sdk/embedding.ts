@@ -477,9 +477,13 @@ export async function deleteEmbeddedFork(
 	owner: { readonly surface: SessionOwnerSurface },
 ): Promise<void> {
 	const { file, sessionId, identity } = publication;
-	if (!sessionId || !identity) throw new SessionDeleteVerificationError("identity", "Missing fork publication evidence");
+	if (!sessionId || !identity)
+		throw new SessionDeleteVerificationError("identity", "Missing fork publication evidence");
 	const ownership = embeddedOwnership(owner);
-	if (publication.managed) return SessionManager.deleteManagedCandidate(file, ownership, sessionId, { ...identity });
+	if (publication.managed) {
+		if (await resumeManagedSpillDeletion(file, sessionId, identity)) return;
+		return SessionManager.deleteManagedCandidate(file, ownership, sessionId, { ...identity });
+	}
 	return SessionManager.deleteExplicitCandidate(file, ownership, sessionId, { ...identity });
 }
 
@@ -509,7 +513,8 @@ export async function deleteEmbeddedSession(
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		if (options.managed) {
-			await resumeManagedSpillDeletion(file, options.expectedSessionId);
+			if (!(await resumeManagedSpillDeletion(file, options.expectedSessionId)))
+				throw new SessionDeleteVerificationError("artifacts", "Managed session cleanup is pending");
 			return;
 		}
 	}

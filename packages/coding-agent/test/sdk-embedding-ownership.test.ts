@@ -1,17 +1,25 @@
 import { afterEach, expect, test, vi } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getTrustedHomeDir } from "@gajae-code/utils";
 import { deleteEmbeddedSession } from "../src/sdk";
-import { resolveManagedScope } from "../src/sdk/session-readonly/scope";
+import {
+	bindManagedCandidateDigest,
+	listManagedCandidates,
+	resolveManagedScope,
+	stableOperationName,
+} from "../src/sdk/session-readonly/scope";
 import { ArtifactManager } from "../src/session/artifacts";
 import { prepareManagedSessionScopeForWrite } from "../src/session/internal/managed-session-scope";
+import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { probeSessionOwners, type SessionOwnerProbe } from "../src/session/session-ownership";
 import {
 	FileSessionStorage,
+	prepareRuntimeLockDirectory,
 	SessionDeleteVerificationError,
 	type SessionDerivedTranscriptIdentity,
 	type SessionStorageSecurityContext,
@@ -86,6 +94,7 @@ function crashManagedDeletionAfterTranscriptUnlink(
 	sessionId: string,
 	afterSpills = false,
 	beforeTranscript = false,
+	home = getTrustedHomeDir(),
 ) {
 	const storageUrl = new URL("../src/session/session-storage.ts", import.meta.url).href;
 	const sdkUrl = new URL("../src/sdk/index.ts", import.meta.url).href;
@@ -106,6 +115,42 @@ import { deleteEmbeddedSession } from ${JSON.stringify(sdkUrl)};
 			process.exit(86);
 		}
 		return result;
+	};
+	await deleteEmbeddedSession(${JSON.stringify(file)}, {
+		managed: true,
+		owner: { surface: "app" },
+		expectedSessionId: ${JSON.stringify(sessionId)},
+	});
+	process.exit(2);
+})().catch(error => {
+	process.stderr.write(String(error));
+	process.exit(1);
+});
+`;
+	return Bun.spawnSync({
+		cmd: [process.execPath, "-e", script],
+		env: { ...process.env, HOME: home, USERPROFILE: home },
+		cwd: path.join(import.meta.dir, ".."),
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+}
+
+function crashManagedDeletionAtTranscriptExchange(file: string, sessionId: string, afterExchange: boolean) {
+	const storageUrl = new URL("../src/session/session-storage.ts", import.meta.url).href;
+	const sdkUrl = new URL("../src/sdk/index.ts", import.meta.url).href;
+	const script = `
+import { renameSync } from "node:fs";
+import { FileSessionStorage } from ${JSON.stringify(storageUrl)};
+import { deleteEmbeddedSession } from ${JSON.stringify(sdkUrl)};
+(async () => {
+	const now = Date.now;
+	Date.now = () => now() - 120_000;
+	const original = FileSessionStorage.prototype.deleteSessionVerified;
+	FileSessionStorage.prototype.deleteSessionVerified = async function (target, ...rest) {
+		if (!target?.plannedTranscriptPath) return original.call(this, target, ...rest);
+		if(${JSON.stringify(afterExchange)}) renameSync(target.transcriptPath, target.plannedTranscriptPath);
+		process.exit(86);
 	};
 	await deleteEmbeddedSession(${JSON.stringify(file)}, {
 		managed: true,
@@ -420,6 +465,106 @@ test("managed deletion recovery preserves the captured spill set when one is rep
 	expect(tombstoneNames(recoveredAgain.scope).some(name => name.includes(".cleanup-completed-"))).toBe(false);
 }, 30_000);
 
+test("SDK replaces a stale managed spill pointer when the transcript was appended after publication", async () => {
+	const { agentDir, cwd, file, sessionId } = await transcript();
+	const spill = `${file}.spill.capture-first`;
+	await fs.writeFile(spill, "keep");
+	const resolved = resolveManagedScope({ cwd, agentDir, sessionsRoot: path.resolve(file, "../..") });
+	if (resolved.kind !== "resolved") throw new Error(resolved.message);
+	const listing = listManagedCandidates(resolved.scope);
+	if (listing.kind !== "complete") throw new Error(listing.message);
+	const listed = listing.owned.find(item => path.resolve(item.path) === path.resolve(file));
+	const candidate = listed ? bindManagedCandidateDigest(listed, resolved.scope) : undefined;
+	if (!candidate) throw new Error("Missing managed candidate");
+	const stat = await fs.lstat(file, { bigint: true });
+	const parent = await fs.lstat(path.dirname(file), { bigint: true });
+	const runtime = prepareRuntimeLockDirectory("managed-spill-retries");
+	const store = new ManagedSessionDescendantStore(managedDirectoryRoot(runtime.path), runtime.path);
+	try {
+		const key = createHash("sha256")
+			.update(JSON.stringify([path.resolve(file), sessionId]))
+			.digest("hex");
+		store.publishNoReplaceSync(
+			key,
+			Buffer.from(
+				JSON.stringify({
+					cwd: resolved.scope.canonicalCwd,
+					operation: stableOperationName(candidate),
+					birth: String(stat.birthtimeNs),
+					parentDev: String(parent.dev),
+					parentIno: String(parent.ino),
+				}),
+			),
+		);
+	} finally {
+		store.close();
+	}
+	const reopened = await openManaged(file, cwd, agentDir);
+	try {
+		reopened.appendMessage({ role: "user", content: [{ type: "text", text: "appended turn" }], timestamp: 2 });
+		await reopened.ensureOnDisk();
+		await reopened.flush();
+	} finally {
+		await reopened.close();
+	}
+	for (let attempt = 0; (await probe(sessionId))?.state !== "free"; attempt++) {
+		if (attempt > 200) throw new Error("The reopened writer's claim was never released");
+		await Bun.sleep(10);
+	}
+	await deleteEmbeddedSession(file, { managed: true, owner: { surface: "app" }, expectedSessionId: sessionId });
+	expect(await exists(file)).toBe(false);
+	expect(await exists(spill)).toBe(false);
+}, 30_000);
+
+test("SDK resumes managed spill cleanup from the tombstone when HOME changes", async () => {
+	const { file, sessionId } = await transcript();
+	const spill = `${file}.spill.capture-original`;
+	await fs.writeFile(spill, "original");
+	const home = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-lost-home-"));
+	cleanups.push(() => fs.rm(home, { recursive: true, force: true }));
+	const crashed = crashManagedDeletionAfterTranscriptUnlink(file, sessionId, false, false, home);
+	expect(crashed.exitCode, crashed.stderr.toString()).toBe(86);
+	expect(path.resolve(home)).not.toBe(path.resolve(getTrustedHomeDir()));
+	expect(await exists(file)).toBe(false);
+	await deleteEmbeddedSession(file, { managed: true, owner: { surface: "app" }, expectedSessionId: sessionId });
+	expect(await exists(spill)).toBe(false);
+}, 30_000);
+
+test.each([
+	false,
+	true,
+])("SDK resumes an interrupted managed transcript move (afterExchange=%s)", async afterExchange => {
+	const { file, sessionId } = await transcript();
+	const spill = `${file}.spill.capture-first`;
+	await fs.writeFile(spill, "keep");
+	const crashed = crashManagedDeletionAtTranscriptExchange(file, sessionId, afterExchange);
+	expect(crashed.exitCode, crashed.stderr.toString()).toBe(86);
+	if (afterExchange) expect(await exists(file)).toBe(false);
+	else expect(await fs.readFile(file, "utf8")).toContain("earlier turn");
+	await deleteEmbeddedSession(file, { managed: true, owner: { surface: "app" }, expectedSessionId: sessionId });
+	expect(await exists(file)).toBe(false);
+	expect(await exists(spill)).toBe(false);
+	for (const name of (await fs.readdir(path.dirname(file))).filter(entry => entry.startsWith(".gjc-delete-"))) {
+		const retainedPath = path.join(path.dirname(file), name);
+		const stat = await fs.lstat(retainedPath);
+		if (stat.isDirectory()) expect(await fs.readdir(retainedPath)).toEqual([]);
+		else expect(stat.size).toBe(0);
+	}
+}, 30_000);
+
+test("managed replay never adopts an empty replacement at the original transcript name", async () => {
+	const { file, sessionId } = await transcript();
+	const spill = `${file}.spill.capture-first`;
+	await fs.writeFile(spill, "keep");
+	const crashed = crashManagedDeletionAtTranscriptExchange(file, sessionId, true);
+	expect(crashed.exitCode, crashed.stderr.toString()).toBe(86);
+	await fs.writeFile(file, "", { flag: "wx" });
+	const replacement = await fs.lstat(file, { bigint: true });
+	await expect(deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId })).rejects.toThrow();
+	expect((await fs.lstat(file, { bigint: true })).ino).toBe(replacement.ino);
+	expect(await fs.readFile(spill, "utf8")).toBe("keep");
+}, 30000);
+
 test("explicit absent-path deletion still removes stale artifacts and sidecars without touching unrelated siblings", async () => {
 	const { file, sessionId } = await transcript();
 	const artifactsDir = file.slice(0, -6);
@@ -670,18 +815,18 @@ test("explicit exact deletion rejects a replaced artifact root on the first call
 });
 
 test("a retired explicit path with a live transcript cannot recapture replacements in another home", async () => {
-	const {file,sessionId}=await transcript();
-	const directory=path.dirname(file);
-	const home=path.join(directory,"first-home");
+	const { file, sessionId } = await transcript();
+	const directory = path.dirname(file);
+	const home = path.join(directory, "first-home");
 	await fs.mkdir(home);
-	const root=file.slice(0,-6);
-	const spill=`${file}.spill.capture-original`;
+	const root = file.slice(0, -6);
+	const spill = `${file}.spill.capture-original`;
 	await fs.mkdir(root);
-	await fs.writeFile(path.join(root,"payload"),"original");
-	await fs.writeFile(spill,"original");
-	const script=`
+	await fs.writeFile(path.join(root, "payload"), "original");
+	await fs.writeFile(spill, "original");
+	const script = `
 import * as fs from "node:fs";
-import { deleteEmbeddedSession } from ${JSON.stringify(new URL("../src/sdk/index.ts",import.meta.url).href)};
+import { deleteEmbeddedSession } from ${JSON.stringify(new URL("../src/sdk/index.ts", import.meta.url).href)};
 import { vi } from "bun:test";
 const original=fs.fsyncSync;
 vi.spyOn(fs,"fsyncSync").mockImplementation(fd=>{
@@ -690,20 +835,29 @@ vi.spyOn(fs,"fsyncSync").mockImplementation(fd=>{
 });
 await deleteEmbeddedSession(${JSON.stringify(file)},{expectedSessionId:${JSON.stringify(sessionId)}});
 `;
-	const child=Bun.spawnSync({cmd:[process.execPath,"-e",script],env:{...process.env,HOME:home,USERPROFILE:home},cwd:path.join(import.meta.dir,".."),stdout:"pipe",stderr:"pipe"});
-	expect(child.exitCode,child.stderr.toString()).toBe(86);
-	await fs.rename(root,`${root}.original`);
-	await fs.rename(spill,`${spill}.original`);
+	const child = Bun.spawnSync({
+		cmd: [process.execPath, "-e", script],
+		env: { ...process.env, HOME: home, USERPROFILE: home },
+		cwd: path.join(import.meta.dir, ".."),
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	expect(child.exitCode, child.stderr.toString()).toBe(86);
+	await fs.rename(root, `${root}.original`);
+	await fs.rename(spill, `${spill}.original`);
 	await fs.mkdir(root);
-	await fs.writeFile(path.join(root,"payload"),"replacement");
-	await fs.writeFile(spill,"replacement");
-	await expect(deleteEmbeddedSession(file,{expectedSessionId:sessionId})).rejects.toThrow("Missing original deletion plan");
+	await fs.writeFile(path.join(root, "payload"), "replacement");
+	await fs.writeFile(spill, "replacement");
+	await expect(deleteEmbeddedSession(file, { expectedSessionId: sessionId })).rejects.toThrow(
+		"Missing original deletion plan",
+	);
 	expect(await exists(file)).toBe(true);
-	expect(await fs.readFile(path.join(root,"payload"),"utf8")).toBe("replacement");
-	expect(await fs.readFile(spill,"utf8")).toBe("replacement");
-},30000);
+	expect(await fs.readFile(path.join(root, "payload"), "utf8")).toBe("replacement");
+	expect(await fs.readFile(spill, "utf8")).toBe("replacement");
+}, 30000);
 
 test.each([
+	"before-tree-receipt",
 	"tree-receipt",
 	"detached",
 	"partial-tree",
@@ -726,9 +880,10 @@ const original=ManagedSessionDescendantStore.prototype.publishNoReplaceSync;
 const phase=${JSON.stringify(phase)};
 ManagedSessionDescendantStore.prototype.publishNoReplaceSync=function(name,bytes,...args){
 	if(phase==="before-receipt" && name.endsWith(".complete")) process.exit(86);
+	if(phase==="before-tree-receipt" && name.endsWith(".tree-complete")) process.exit(86);
 	const result=original.call(this,name,bytes,...args);
 	if(phase==="tree-receipt" && name.endsWith(".tree-complete")) process.exit(86);
-	if(name.endsWith(".plan") && phase!=="before-receipt" && phase!=="tree-receipt") {
+	if(name.endsWith(".plan") && !phase.endsWith("receipt")) {
 		const plan=JSON.parse(Buffer.from(bytes).toString());
 		const detached=path.join(path.dirname(plan.path),plan.transcript.quarantine);
 		fs.renameSync(plan.path,detached);
@@ -755,10 +910,15 @@ await deleteEmbeddedSession(${JSON.stringify(file)},{expectedSessionId:${JSON.st
 	expect(await exists(file)).toBe(false);
 	const added = `${file}.spill.capture-new`;
 	await fs.writeFile(added, "new");
-	if(phase==="tree-receipt") {
-		expect(await fs.readFile(spill,"utf8")).toBe("spill");
+	if (phase === "before-tree-receipt") {
+		expect(await exists(root)).toBe(false);
+		expect(await fs.readFile(spill, "utf8")).toBe("spill");
+		if (process.platform === "win32") expect(await exists(`${root}.removing`)).toBe(false);
+	}
+	if (phase === "tree-receipt") {
+		expect(await fs.readFile(spill, "utf8")).toBe("spill");
 		// Windows removes the tree completely; POSIX retains a scrubbed root.
-		await fs.rm(`${root}.removing`,{recursive:true,force:true});
+		await fs.rm(`${root}.removing`, { recursive: true, force: true });
 	}
 	if (phase === "missing-entry") {
 		const second = path.join(`${root}.removing`, "second");

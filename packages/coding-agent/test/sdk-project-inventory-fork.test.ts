@@ -247,6 +247,14 @@ describe("forkEmbeddedSession", () => {
 				await deleteEmbeddedFork(receipt, { surface: "app" });
 				expect(await Bun.file(receipt.file).exists()).toBe(false);
 				expect(await Bun.file(artifact).exists()).toBe(false);
+				const successor = `${receipt.file}.spill.capture-successor`;
+				await Bun.write(successor, "successor");
+				const other = { ...receipt, identity: { ...receipt.identity, ino: receipt.identity.ino + 1n } };
+				await expect(deleteEmbeddedFork(other, { surface: "app" })).rejects.toThrow(
+					managed ? "Transcript header is missing or unreadable" : "Missing matching fork deletion plan",
+				);
+				await deleteEmbeddedFork(receipt, { surface: "app" });
+				expect(await Bun.file(successor).text()).toBe("successor");
 			}
 			expect(await Bun.file(source.file).text()).toBe(original);
 		}

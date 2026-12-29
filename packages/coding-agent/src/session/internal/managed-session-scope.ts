@@ -547,6 +547,7 @@ function matchesVerifiedManagedDeleteRecord(recorded: RetiredTarget, prepared: R
 		deepSame(recorded.expectedArtifactsIdentity, prepared.expectedArtifactsIdentity) &&
 		deepSame(recorded.expectedArtifactsTree, prepared.expectedArtifactsTree) &&
 		deepSame(recorded.spillCleanup, prepared.spillCleanup) &&
+		deepSame(recorded.spillRetry, prepared.spillRetry) &&
 		deepSame(recorded.taskArtifactOwnerDeletionEvidence, prepared.taskArtifactOwnerDeletionEvidence)
 	);
 }
@@ -624,7 +625,11 @@ async function deleteSessionVerifiedWithFence(
 	lock.assertOwned();
 	verifyAuthority?.();
 	return new FileSessionStorage().deleteSessionVerified(
-		{ ...target, ...ownerFields },
+		{
+			...target,
+			...ownerFields,
+			...(retiredTarget.verifiedDeletion === true ? { retainTranscriptProof: true as const } : {}),
+		},
 		managedGcProtocolInspectorForLock(scope, lock),
 		verifyTranscriptDeletionAuthority ?? verifyAuthority,
 		isScrubbedNamespace,
@@ -1622,6 +1627,7 @@ type RetiredTarget = ManagedCandidate & {
 	readonly expectedArtifactsIdentity?: SessionStorageFileIdentity;
 	readonly expectedArtifactsTree?: NativeDirectoryTreeSnapshot;
 	readonly spillCleanup?: SessionDerivedSpillJournal;
+	readonly spillRetry?: ManagedRetryPointer;
 };
 
 const MANAGED_GC_RETIREMENT_PREFIX = "gc-retirement-";
@@ -4231,6 +4237,11 @@ function assertOwnerTranscriptLocator(
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 		throw error;
 	}
+	if (snapshot.bytes.byteLength === 0 && snapshot.stat.size === 0 && snapshot.stat.nlink === 1n) {
+		// A native exchange placeholder carries no transcript bytes and grants no owner evidence.
+		if (evidence) throw new Error("task_artifact_owner_locator_missing");
+		return;
+	}
 	// Descriptor-bound owner classification is data, not authorization; storage retains its exact identity fence.
 	const locator = taskArtifactOwnerLocatorFromTranscriptBytes(snapshot.bytes, target.sessionId);
 	if ((locator && !evidence) || (evidence && !locator)) throw new Error("task_artifact_owner_locator_missing");
@@ -4372,6 +4383,11 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 					},
 				})
 			: undefined;
+		let spillRetry: ManagedRetryPointer | undefined;
+		if (item.spillRetry !== undefined) {
+			if (!verified || !validManagedRetryPointer(item.spillRetry)) return undefined;
+			spillRetry = item.spillRetry;
+		}
 		targets.push({
 			...(verified ? { verifiedDeletion: true as const } : {}),
 			...(taskArtifactOwnerDeletionEvidence ? { taskArtifactOwnerDeletionEvidence } : {}),
@@ -4379,6 +4395,7 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 			...(expectedArtifactsIdentity ? { expectedArtifactsIdentity } : {}),
 			...(expectedArtifactsTree ? { expectedArtifactsTree } : {}),
 			...(spillCleanup ? { spillCleanup } : {}),
+			...(spillRetry ? { spillRetry } : {}),
 			path: item.path,
 			sessionId: item.sessionId,
 			cwd: item.cwd,
@@ -5268,14 +5285,22 @@ function probePlannedCleanupDetach(target: RetiredTarget, pending: CleanupReceip
 	const boundCandidates = transcriptCandidates.filter(pathname => transcriptRootMatchesTarget(pathname, target));
 	if (boundCandidates.length > 1) throw new Error("durability_failed");
 	if (boundCandidates.length === 1) {
-		detachedTranscriptPath = boundCandidates[0] === target.path ? undefined : boundCandidates[0];
+		const bound = boundCandidates[0]!;
+		for (const pathname of [target.path, pending.plannedTranscriptPath]) {
+			if (typeof pathname !== "string" || pathname === bound || !transcriptCandidates.includes(pathname)) continue;
+			if (isScrubbedTranscriptPlaceholder(pathname)) throw new Error("durability_failed");
+		}
+		detachedTranscriptPath = bound === target.path ? undefined : bound;
 	} else if (transcriptCandidates.length > 0) {
 		if (!transcriptCandidates.every(isScrubbedTranscriptPlaceholder)) throw new Error("durability_failed");
 		// An empty exchange placeholder alone proves nothing about the payload.
 		// For an SDK operation, reprove the original generation and all streams
 		// at its planned quarantine name before certifying an interrupted scrub.
 		if (target.verifiedDeletion) {
-			const proof = spillRetryPointer(target.path, target.sessionId);
+			const pointer = spillRetryPointer(target.path, target.sessionId);
+			if (pointer && target.spillRetry && !deepSame(pointer, target.spillRetry))
+				throw new Error("durability_failed");
+			const proof = pointer ?? target.spillRetry;
 			if (!proof || proof.operation !== stableOperationName(target)) throw new Error("durability_failed");
 			const quarantine = pending.plannedTranscriptPath;
 			if (!transcriptCandidates.includes(quarantine) || transcriptCandidates.includes(target.path))
@@ -5784,7 +5809,13 @@ async function continueDetachedArtifactCleanup(
 			transcriptPath: target.path,
 			sessionId: target.sessionId,
 			cwd: target.cwd,
-			transcriptIdentity: target.identity,
+			transcriptIdentity: {
+				...target.identity,
+				nlink: fs.lstatSync(
+					pendingEvidence.detachedTranscriptPath ?? fallbackDetachedTranscriptPath ?? target.path,
+					{ bigint: true },
+				).nlink,
+			},
 			transcriptParentIdentity: (() => {
 				const parent = fs.lstatSync(path.dirname(target.path), { bigint: true });
 				return { dev: parent.dev, ino: parent.ino };
@@ -6746,6 +6777,17 @@ interface ManagedRetryPointer {
 	parentDev: string;
 	parentIno: string;
 }
+function validManagedRetryPointer(value: unknown): value is ManagedRetryPointer {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const record = value as Record<string, unknown>;
+	return (
+		typeof record.cwd === "string" &&
+		path.isAbsolute(record.cwd) &&
+		typeof record.operation === "string" &&
+		/^[a-f0-9]{64}$/.test(record.operation) &&
+		[record.birth, record.parentDev, record.parentIno].every(v => typeof v === "string" && /^\d+$/.test(v))
+	);
+}
 function spillRetryPointer(
 	file: string,
 	sessionId: string,
@@ -6759,53 +6801,171 @@ function spillRetryPointer(
 			.digest("hex");
 		const previous = store.readExpected(name);
 		if (!previous) {
-			if (record) store.publishNoReplaceSync(name, Buffer.from(JSON.stringify(record)));
+			if (record) {
+				if (!validManagedRetryPointer(record)) throw new Error("durability_failed");
+				store.publishNoReplaceSync(name, Buffer.from(JSON.stringify(record)));
+			}
 			return record;
 		}
-		const value = JSON.parse(Buffer.from(previous.bytes).toString("utf8"));
-		if (
-			typeof value?.cwd !== "string" ||
-			!path.isAbsolute(value.cwd) ||
-			typeof value.operation !== "string" ||
-			!/^[a-f0-9]{64}$/.test(value.operation) ||
-			(record && !deepSame(record, value))
-		)
-			throw new Error("durability_failed");
-		if (![value.birth, value.parentDev, value.parentIno].every(v => typeof v === "string" && /^\d+$/.test(v)))
-			throw new Error("durability_failed");
+		const value: unknown = JSON.parse(Buffer.from(previous.bytes).toString("utf8"));
+		if (!validManagedRetryPointer(value)) throw new Error("durability_failed");
+		if (record && !deepSame(record, value)) {
+			if (!validManagedRetryPointer(record)) throw new Error("durability_failed");
+			// A crash after pointer publication but before tombstone publication
+			// leaves no retirement proof. Only a still-live, current transcript
+			// with no published tombstone may replace that stale pointer.
+			const previousTombstone = path.join(
+				path.dirname(file),
+				MANAGED_INTERNAL_DIRECTORY,
+				MANAGED_TOMBSTONES_DIRECTORY,
+				`${value.operation}.json`,
+			);
+			if (fs.lstatSync(previousTombstone, { throwIfNoEntry: false })) throw new Error("durability_failed");
+			try {
+				const stat = fs.lstatSync(file, { bigint: true });
+				const parent = fs.lstatSync(path.dirname(file), { bigint: true });
+				if (
+					!stat.isFile() ||
+					stat.isSymbolicLink() ||
+					stat.nlink !== 1n ||
+					!parent.isDirectory() ||
+					String(parent.dev) !== record.parentDev ||
+					String(parent.ino) !== record.parentIno ||
+					String(stat.birthtimeNs) !== record.birth
+				)
+					throw new Error("durability_failed");
+			} catch (error) {
+				if ((error as Error).message === "durability_failed") throw error;
+				throw new Error("durability_failed");
+			}
+			store.replaceExpected(name, Buffer.from(JSON.stringify(record)), previous);
+			return record;
+		}
 		return value;
 	} finally {
 		store.close();
 	}
 }
 
-export async function resumeManagedSpillDeletion(file: string, sessionId: string): Promise<boolean> {
+function matchesManagedRetryExpectedIdentity(target: RetiredTarget, expected: SessionStorageFileIdentity): boolean {
+	return (
+		target.identity.dev === expected.dev &&
+		target.identity.ino === expected.ino &&
+		target.identity.size === expected.size &&
+		target.identity.mtimeNs === expected.mtimeNs &&
+		target.identity.sha256 === expected.sha256 &&
+		(expected.nlink === undefined || target.identity.nlink === undefined || target.identity.nlink === expected.nlink)
+	);
+}
+
+function findPendingManagedRetryTombstone(
+	file: string,
+	sessionId: string,
+	sessionsRoot: string,
+	agentDir: string,
+	expectedIdentity?: SessionStorageFileIdentity,
+): { kind: "matching"; scope: ManagedScope; name: string; target: RetiredTarget } | { kind: "foreign" } | undefined {
+	const directory = path.dirname(file);
+	const tombstonesDirectory = path.join(directory, MANAGED_INTERNAL_DIRECTORY, MANAGED_TOMBSTONES_DIRECTORY);
+	let names: string[];
+	try {
+		names = fs.readdirSync(tombstonesDirectory);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw error;
+	}
+	let found: { kind: "matching"; scope: ManagedScope; name: string; target: RetiredTarget } | undefined;
+	let foreign = false;
+	for (const name of names) {
+		if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+		const tombstone = path.join(tombstonesDirectory, name);
+		let record: unknown;
+		try {
+			record = JSON.parse(Buffer.from(captureManagedFileNoFollow(tombstone).bytes).toString("utf8"));
+		} catch {
+			continue;
+		}
+		const targets = (record as { targets?: unknown } | null)?.targets;
+		if (!Array.isArray(targets)) continue;
+		const pathMatches = targets.filter(
+			(target): target is { path: string; sessionId: string; cwd: string } =>
+				!!target &&
+				typeof target === "object" &&
+				!Array.isArray(target) &&
+				typeof (target as { path?: unknown }).path === "string" &&
+				path.resolve((target as { path: string }).path) === path.resolve(file) &&
+				typeof (target as { sessionId?: unknown }).sessionId === "string" &&
+				typeof (target as { cwd?: unknown }).cwd === "string" &&
+				path.isAbsolute((target as { cwd: string }).cwd),
+		);
+		if (pathMatches.length === 0) continue;
+		const candidate = pathMatches.find(target => target.sessionId === sessionId);
+		if (!candidate) {
+			foreign = true;
+			continue;
+		}
+		const resolved = resolveManagedGcScopeForRead({ cwd: candidate.cwd, agentDir, sessionsRoot });
+		if (resolved.kind !== "resolved" || path.resolve(resolved.scope.directoryPath) !== path.resolve(directory))
+			continue;
+		const retired = retiredTargets(resolved.scope, tombstone);
+		const target = retired?.[0];
+		if (
+			retired?.length !== 1 ||
+			!target?.verifiedDeletion ||
+			target.sessionId !== sessionId ||
+			path.resolve(file) !== target.path ||
+			stableOperationName(target) !== name.slice(0, -5)
+		)
+			continue;
+		if (expectedIdentity && !matchesManagedRetryExpectedIdentity(target, expectedIdentity)) continue;
+		if (found) throw new Error("durability_failed");
+		found = { kind: "matching", scope: resolved.scope, name, target };
+	}
+	return found ?? (foreign ? { kind: "foreign" } : undefined);
+}
+
+export async function resumeManagedSpillDeletion(
+	file: string,
+	sessionId: string,
+	expectedIdentity?: SessionStorageFileIdentity,
+): Promise<boolean> {
 	const pointer = spillRetryPointer(file, sessionId);
-	if (!pointer) return false;
 	const sessionsRoot = path.resolve(file, "../..");
-	const resolved = resolveManagedGcScopeForRead({
-		cwd: pointer.cwd,
-		agentDir: path.dirname(sessionsRoot),
-		sessionsRoot,
-	});
-	if (resolved.kind !== "resolved") throw new Error(resolved.message);
-	const scope = resolved.scope;
-	const name = `${pointer.operation}.json`;
+	const agentDir = path.dirname(sessionsRoot);
+	let scope: ManagedScope;
+	let name: string;
+	let target: RetiredTarget;
+	if (!pointer) {
+		const pending = findPendingManagedRetryTombstone(file, sessionId, sessionsRoot, agentDir, expectedIdentity);
+		if (!pending) return false;
+		if (pending.kind === "foreign") return expectedIdentity ? false : !fs.lstatSync(file, { throwIfNoEntry: false });
+		({ scope, name, target } = pending);
+	} else {
+		const resolved = resolveManagedGcScopeForRead({ cwd: pointer.cwd, agentDir, sessionsRoot });
+		if (resolved.kind !== "resolved") throw new Error(resolved.message);
+		scope = resolved.scope;
+		name = `${pointer.operation}.json`;
+		const tombstone = path.join(managedInternalDirectory(scope), MANAGED_TOMBSTONES_DIRECTORY, name);
+		// The pointer is installed before publishing retirement. No mutation was
+		// authorized if publication never happened and the transcript is still live.
+		if (
+			!fs.lstatSync(tombstone, { throwIfNoEntry: false }) &&
+			fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()
+		)
+			return false;
+		const targets = retiredTargets(scope, tombstone);
+		if (targets?.length !== 1) throw new Error("durability_failed");
+		target = targets[0];
+		if (
+			!target.verifiedDeletion ||
+			target.sessionId !== sessionId ||
+			path.resolve(file) !== target.path ||
+			stableOperationName(target) !== pointer.operation
+		)
+			throw new Error("durability_failed");
+		if (expectedIdentity && !matchesManagedRetryExpectedIdentity(target, expectedIdentity)) return false;
+	}
 	const tombstone = path.join(managedInternalDirectory(scope), MANAGED_TOMBSTONES_DIRECTORY, name);
-	// The pointer is installed before publishing retirement. No mutation was
-	// authorized if publication never happened and the transcript is still live.
-	if (!fs.lstatSync(tombstone, { throwIfNoEntry: false }) && fs.lstatSync(file, { throwIfNoEntry: false })?.isFile())
-		return false;
-	const targets = retiredTargets(scope, tombstone);
-	const target = targets?.[0];
-	if (
-		targets?.length !== 1 ||
-		!target?.verifiedDeletion ||
-		target.sessionId !== sessionId ||
-		path.resolve(file) !== target.path ||
-		stableOperationName(target) !== pointer.operation
-	)
-		throw new Error("durability_failed");
 	if (!(await cleanupCompleted(scope, tombstone, target))) {
 		await reconcileTombstones(scope, undefined, { name, target });
 		if (!(await cleanupCompleted(scope, tombstone, target)))
@@ -7079,7 +7239,8 @@ async function reconcileTombstones(
 							...(retainedProof ? { detachedArtifactsPath: retainedProof.path } : {}),
 						};
 						const retainedArtifactsAbsent = retainedArtifactsAbsentEvidence(retainedProof);
-						const refreshedTarget = validateCandidateForScope(scope, target);
+						const detachedRefreshPath = observedPending?.detachedTranscriptPath ?? active.detachedTranscriptPath;
+						const refreshedTarget = detachedRefreshPath ? target : validateCandidateForScope(scope, target);
 						if (!refreshedTarget) throw new Error("source_changed");
 						deletion = await deleteSessionVerifiedWithFence(
 							"reconcile",
@@ -7090,7 +7251,10 @@ async function reconcileTombstones(
 								transcriptPath: target.path,
 								sessionId: target.sessionId,
 								cwd: target.cwd,
-								transcriptIdentity: refreshedTarget.identity,
+								transcriptIdentity: {
+									...refreshedTarget.identity,
+									nlink: fs.lstatSync(detachedRefreshPath ?? target.path, { bigint: true }).nlink,
+								},
 								plannedArtifactsPath: active.plannedArtifactsPath,
 								plannedTranscriptPath: active.plannedTranscriptPath,
 								...(active.artifactsAbsentAtAuthorization
@@ -7201,7 +7365,12 @@ async function reconcileTombstones(
 									cwd: target.cwd,
 									transcriptIdentity: {
 										...target.identity,
-										nlink: fs.lstatSync(target.path, { bigint: true }).nlink,
+										nlink: fs.lstatSync(
+											pendingEvidence.detachedTranscriptPath ??
+												observedPending?.detachedTranscriptPath ??
+												target.path,
+											{ bigint: true },
+										).nlink,
 									},
 									plannedArtifactsPath: pendingEvidence.plannedArtifactsPath,
 									plannedTranscriptPath: pendingEvidence.plannedTranscriptPath,
@@ -7809,6 +7978,7 @@ async function deleteManagedSessionCandidateInternal(
 	let lock: ManagedStorageLock | undefined;
 	let destinationFence: ManagedStorageLock | undefined;
 	let transcriptUnlinked = false;
+	let spillRetry: ManagedRetryPointer | undefined;
 	const cleanupPending = (phase: "artifacts" | "transcript", message: string): ManagedDeleteCandidateResult => ({
 		kind: "cleanup_pending",
 		tombstonePath: tombstone,
@@ -7887,13 +8057,14 @@ async function deleteManagedSessionCandidateInternal(
 					generation.ino !== expected.identity.ino
 				)
 					throw new Error("source_changed");
-				spillRetryPointer(file, expected.sessionId, {
+				const retry = {
 					cwd: scope.canonicalCwd,
 					operation,
 					birth: String(generation.birthtimeNs),
 					parentDev: String(parent.dev),
 					parentIno: String(parent.ino),
-				});
+				};
+				spillRetry = spillRetryPointer(file, expected.sessionId, retry) ?? retry;
 			}
 			const publishedTargets: RetiredTarget[] = expected
 				? [
@@ -7901,6 +8072,7 @@ async function deleteManagedSessionCandidateInternal(
 							...preparedTargets[0]!,
 							...verifiedDeleteArtifactPolicy(preparedTargets[0]!, expected.identity),
 							...(spillCleanup ? { spillCleanup } : {}),
+							...(spillRetry ? { spillRetry } : {}),
 						},
 					]
 				: preparedTargets;
@@ -7928,6 +8100,7 @@ async function deleteManagedSessionCandidateInternal(
 								? { taskArtifactOwnerDeletionEvidence: target.taskArtifactOwnerDeletionEvidence }
 								: {}),
 							...(target.spillCleanup ? { spillCleanup: target.spillCleanup } : {}),
+							...(target.spillRetry ? { spillRetry: target.spillRetry } : {}),
 						})),
 					},
 					lock.assertOwned,
@@ -8060,7 +8233,9 @@ async function deleteManagedSessionCandidateInternal(
 				};
 			if (!observedPending || discoveredDetach || requiresFreshCleanupPlan(observedPending))
 				await publishCleanupPending(scope, tombstone, active, lock, expected !== undefined);
-			const initialTarget = validateCandidateForScope(scope, target);
+			const initialTarget = observedPending?.detachedTranscriptPath
+				? target
+				: validateCandidateForScope(scope, target);
 			if (!initialTarget) throw new Error("source_changed");
 			if (expected) {
 				if (!matchesVerifiedManagedDelete(initialTarget, expected)) throw new Error("source_changed");
@@ -8097,7 +8272,10 @@ async function deleteManagedSessionCandidateInternal(
 					transcriptPath: target.path,
 					sessionId: target.sessionId,
 					cwd: target.cwd,
-					transcriptIdentity: initialTarget.identity,
+					transcriptIdentity: {
+						...initialTarget.identity,
+						nlink: fs.lstatSync(observedPending?.detachedTranscriptPath ?? target.path, { bigint: true }).nlink,
+					},
 					transcriptParentIdentity: (() => {
 						const parent = fs.lstatSync(path.dirname(target.path), { bigint: true });
 						return { dev: parent.dev, ino: parent.ino };
@@ -8149,9 +8327,11 @@ async function deleteManagedSessionCandidateInternal(
 					...(retainedProof ? { detachedArtifactsPath: retainedProof.path } : {}),
 				};
 				const retainedArtifactsAbsent = retainedArtifactsAbsentEvidence(retainedProof);
-				const refreshedTarget = validateCandidateForScope(scope, target);
+				const detachedTranscriptPath = active.detachedTranscriptPath ?? observedPending?.detachedTranscriptPath;
+				const refreshedTarget = detachedTranscriptPath ? target : validateCandidateForScope(scope, target);
 				if (!refreshedTarget) throw new Error("source_changed");
-				if (expected && !matchesVerifiedManagedDelete(refreshedTarget, expected)) throw new Error("source_changed");
+				if (expected && !detachedTranscriptPath && !matchesVerifiedManagedDelete(refreshedTarget, expected))
+					throw new Error("source_changed");
 				deletion = await deleteSessionVerifiedWithFence(
 					"direct",
 					"transcript-after-artifacts-removed",
@@ -8161,7 +8341,10 @@ async function deleteManagedSessionCandidateInternal(
 						transcriptPath: target.path,
 						sessionId: target.sessionId,
 						cwd: target.cwd,
-						transcriptIdentity: refreshedTarget.identity,
+						transcriptIdentity: {
+							...refreshedTarget.identity,
+							nlink: fs.lstatSync(detachedTranscriptPath ?? target.path, { bigint: true }).nlink,
+						},
 						plannedArtifactsPath: active.plannedArtifactsPath,
 						plannedTranscriptPath: active.plannedTranscriptPath,
 						...(active.artifactsAbsentAtAuthorization ? { artifactsAbsentAtAuthorization: true as const } : {}),
@@ -8276,7 +8459,12 @@ async function deleteManagedSessionCandidateInternal(
 							cwd: target.cwd,
 							transcriptIdentity: {
 								...target.identity,
-								nlink: fs.lstatSync(target.path, { bigint: true }).nlink,
+								nlink: fs.lstatSync(
+									pendingEvidence.detachedTranscriptPath ??
+										observedPending?.detachedTranscriptPath ??
+										target.path,
+									{ bigint: true },
+								).nlink,
 							},
 							plannedArtifactsPath: pendingEvidence.plannedArtifactsPath,
 							plannedTranscriptPath: pendingEvidence.plannedTranscriptPath,

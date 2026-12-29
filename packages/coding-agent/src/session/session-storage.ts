@@ -748,6 +748,8 @@ export interface VerifiedSessionDeleteTarget {
 	plannedArtifactsPath?: string;
 	/** Caller-published, no-replace quarantine pathname for the next transcript detach. */
 	plannedTranscriptPath?: string;
+	/** Verified retirement replays the same payload at its planned name, without an exchange placeholder. */
+	retainTranscriptProof?: true;
 	/** Set only after a durable caller receipt records successful artifact removal. */
 	artifactsRemoved?: true;
 }
@@ -4480,19 +4482,30 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 	 * pathname. When the transcript is absent, a concurrent opener may publish a replacement there;
 	 * this leaves that transcript and its holder untouched.
 	 */
-	async deleteSessionArtifacts(sessionPath: string, expectedSessionId: string): Promise<void> {
+	async deleteSessionArtifacts(
+		sessionPath: string,
+		expectedSessionId: string,
+		forkIdentity?: SessionStorageFileIdentity,
+	): Promise<void> {
 		this.#artifactSibling(sessionPath);
 		if (!expectedSessionId) throw new SessionDeleteVerificationError("identity", "Missing session id");
 		// Serialize with managed publication of a fresh transcript at the same canonical path.
 		// The lock is held through every removal and the removals stay synchronous, so no opener
 		// can publish between the absence checks and the cleanup effects.
-		if (!fs.lstatSync(path.dirname(sessionPath), { throwIfNoEntry: false })) return;
+		if (!fs.lstatSync(path.dirname(sessionPath), { throwIfNoEntry: false })) {
+			if (forkIdentity) throw new SessionDeleteVerificationError("identity", "Missing fork deletion directory");
+			return;
+		}
 		const lock = acquireTranscriptAppendLockSync(this, sessionPath);
 		if (!lock) throw new SessionDeleteVerificationError("artifacts", "Artifact cleanup lock is unavailable");
 		try {
-			if (fs.lstatSync(sessionPath, { throwIfNoEntry: false })) return;
+			if (fs.lstatSync(sessionPath, { throwIfNoEntry: false })) {
+				if (forkIdentity)
+					throw new SessionDeleteVerificationError("identity", "Fork transcript changed before cleanup");
+				return;
+			}
 			const parent = this.#directoryIdentity(path.dirname(sessionPath));
-			this.#runExplicitDeletion(sessionPath, expectedSessionId, parent);
+			this.#runExplicitDeletion(sessionPath, expectedSessionId, parent, undefined, forkIdentity);
 		} finally {
 			lock.releaseSync();
 		}
@@ -4541,6 +4554,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		sessionId: string,
 		parent: { dev: bigint; ino: bigint },
 		live?: { identity: SessionDerivedFileIdentity; authorization: SessionDerivedArtifactsAuthorization },
+		forkIdentity?: SessionStorageFileIdentity,
 	): void {
 		const root = this.#artifactSibling(sessionPath);
 		const journal = prepareRuntimeLockDirectory("explicit-deletions");
@@ -4593,7 +4607,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			sessionId,
 			parent,
 			capture,
-			(plan, replay, treeComplete, recordTreeCompletion) => {
+			(plan, replay, progress) => {
 				assertRuntimeLockDirectoryUnchanged(journal.directories);
 				if (!derivedPathPresent(marker)) {
 					const fd = fs.openSync(marker, "wx", 0o600);
@@ -4610,10 +4624,15 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 						"identity",
 						"Explicit transcript changed since deletion was authorized",
 					);
-				let tree = treeComplete ? undefined : plan.tree;
+				let tree = progress.completed ? undefined : plan.tree;
 				let removalRoot = root;
 				if (tree) {
 					if (replay && !derivedPathPresent(root) && !root.endsWith(".removing")) removalRoot = `${root}.removing`;
+					// Windows deletes the root in the native call. Only a bound,
+					// already-started removal can leave both planned names absent.
+					if (progress.started && !derivedPathPresent(root) && !derivedPathPresent(removalRoot)) tree = undefined;
+				}
+				if (tree) {
 					const current = snapshotDirectoryTree(removalRoot);
 					if (
 						current.entries.length !== tree.entries.length ||
@@ -4650,14 +4669,15 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				if (derivedPathPresent(sessionPath))
 					throw new SessionDeleteVerificationError("identity", "Transcript republished during cleanup");
 				if (tree) {
+					progress.begin();
 					const removal = removeDirectoryTreeExact(removalRoot, tree, parent);
 					if (!removal.ok && !transcriptDeletionTerminal(removal))
 						throw new SessionDeleteVerificationError(
 							"artifacts",
 							`Exact artifact removal rejected: ${removal.code}`,
 						);
-					recordTreeCompletion();
 				}
+				if (plan.tree && !progress.completed) progress.complete();
 				for (const spill of plan.spills) validateDerivedSpillIdentity(spill.identity);
 				const authorization = issueDerivedArtifactsAuthorization({
 					transcriptPath: sessionPath,
@@ -4669,6 +4689,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				if (result.kind !== "cleaned") throw result.error;
 			},
 			!!live,
+			forkIdentity,
 		);
 	}
 
@@ -4688,10 +4709,10 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			snapshot = this.readSnapshotSync(sessionPath);
 		} catch (err) {
 			const code = (err as NodeJS.ErrnoException)?.code;
-			if (code === "ENOENT" && !expectedIdentity) {
+			if (code === "ENOENT") {
 				// The snapshot is absent, but a concurrent opener may already have republished a
 				// transcript and derived files; acquire the path lock before rechecking absence.
-				await this.deleteSessionArtifacts(sessionPath, expectedSessionId);
+				await this.deleteSessionArtifacts(sessionPath, expectedSessionId, expectedIdentity);
 				return;
 			}
 			throw new SessionDeleteVerificationError(
@@ -5481,8 +5502,15 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			}
 		}
 		if (ownerTranscriptDeleted) return { kind: "deleted", ...ownerResultFields() };
+		const unlinkTranscript: NativeExactUnlink = (file, identity) => {
+			if (!target.retainTranscriptProof) return nativeExactUnlink(file, identity);
+			// Rename can advance ctime. Pin the generation observed at the live or
+			// detached name; the native call also checks the original inode and digest.
+			const { ctimeNs } = fs.lstatSync(file, { bigint: true });
+			return retainedUnlink(file, { ...identity, ctimeNs });
+		};
 		if (hasDetachedTranscript) {
-			const deletion = nativeExactUnlink(cleanupTranscriptPath, {
+			const deletion = unlinkTranscript(cleanupTranscriptPath, {
 				dev: transcriptIdentity.dev,
 				ino: transcriptIdentity.ino,
 				nlink: transcriptIdentity.nlink,
@@ -5556,7 +5584,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		if (!Number.isSafeInteger(revalidateStat.size) || revalidateStat.size < 0) {
 			throw new SessionDeleteVerificationError("identity", "Transcript size cannot be bound exactly for deletion");
 		}
-		const deletion = nativeExactUnlink(transcriptPath, {
+		const deletion = unlinkTranscript(transcriptPath, {
 			dev: initialStat.dev,
 			ino: initialStat.ino,
 			nlink: initialStat.nlink,
