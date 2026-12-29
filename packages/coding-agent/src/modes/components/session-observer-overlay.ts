@@ -139,7 +139,30 @@ type ObserverCache = {
 	projectedOutput: TranscriptViewerEntry[];
 	toolCallOutputIndex: Map<string, number>;
 	projectionSafe: boolean;
+	/** Absolute file offset of the first retained byte; > 0 marks a bounded tail window. */
+	windowStartOffset?: number;
+	fileSize?: number;
+	mtimeNs?: bigint;
+	ctimeNs?: bigint;
 };
+
+type DeferredLoadTarget = {
+	filePath: string;
+	leafId?: string | null;
+	sourceKey: string;
+	preview: boolean;
+	generation: number;
+	retries: number;
+};
+
+type DeferredLoadResult =
+	| { status: "stable"; cache: ObserverCache; preserveLayoutCache: boolean; changed: boolean }
+	| { status: "unavailable"; reason: string }
+	| { status: "unstable" };
+
+const DEFERRED_PREVIEW_WINDOW_BYTES = 256 * 1024;
+const DEFERRED_APPEND_MAX_BYTES = 2 * 1024 * 1024;
+const DEFERRED_READ_RETRIES = 3;
 
 type ProjectionState = Pick<
 	ObserverCache,
@@ -333,6 +356,16 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#recency = new Map<string, number>();
 	#recencySeq = 0;
 	#previewQueued = false;
+	#deferTranscriptLoad = false;
+	#hostedStatus?: () => { loading?: boolean; error?: string };
+	#desiredDeferredLoad?: DeferredLoadTarget;
+	#inFlightDeferredLoad?: DeferredLoadTarget;
+	#deferredLoadTimer?: ReturnType<typeof setTimeout>;
+	#deferredLoadInFlight = false;
+	#revalidateAfterDeferredLoad = false;
+	#loadGeneration = 0;
+	#previewLoading = false;
+	#previewError?: string;
 	readonly #startOnRoster: boolean;
 
 	get composing(): boolean {
@@ -402,6 +435,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			service?: FocusService;
 			intervene?: (id: string, text: string) => Promise<void>;
 			requestRender?: () => void;
+			/** Render Hub chrome immediately and fill transcript sources asynchronously. */
+			deferTranscriptLoad?: boolean;
+			/** Roster-level retained-child loader state. */
+			hostedStatus?: () => { loading?: boolean; error?: string };
 			render?: ObserverRenderOptions;
 		} = {},
 	) {
@@ -420,6 +457,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			maxExpandedLines: 100,
 			getHeaderLines: () => (box.component ? box.component.#headerLines() : []),
 			getFooterLines: () => (box.component ? box.component.#footerLines() : []),
+			getEmptyText: () =>
+				box.component
+					? box.component.#emptyTranscriptText()
+					: theme.fg("dim", "No transcript entries yet."),
 			get footerControls() {
 				const detail = box.component ? box.component.#detail : undefined;
 				if (detail)
@@ -448,6 +489,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			void this.#send(text);
 		};
 		this.#startOnRoster = options.startOnRoster === true;
+		this.#deferTranscriptLoad = options.deferTranscriptLoad === true;
+		this.#hostedStatus = options.hostedStatus;
 		if (this.#startOnRoster) {
 			this.#rosterKey = this.#rows()[0]?.key ?? "main";
 			this.#pollHostedStates();
@@ -647,7 +690,18 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return;
 		}
 		if (!options.preview) this.#rosterKey = undefined;
-		if (this.#selectedKey === key) return;
+		if (this.#selectedKey === key) {
+			if (
+				!options.preview &&
+				this.#deferTranscriptLoad &&
+				(this.#desiredDeferredLoad?.preview === true ||
+					this.#inFlightDeferredLoad?.preview === true ||
+					(this.#cache?.windowStartOffset ?? 0) > 0)
+			) {
+				this.#refreshCurrentSource();
+			}
+			return;
+		}
 		if (this.#selectedKey) {
 			this.#drafts.set(this.#selectedKey, this.#composer.getValue());
 			this.#views.set(this.#selectedKey, this.captureView());
@@ -659,6 +713,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#composer.setValue(this.#drafts.get(key) ?? "");
 
 		this.#notice = "";
+		this.#invalidateDeferredLoad();
 		this.#cache = undefined;
 		this.#clearRichEntries();
 		this.resetSourceState();
@@ -668,6 +723,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	}
 	dispose() {
 		this.#disposed = true;
+		this.#invalidateDeferredLoad();
 		if (this.#hostedPollTimer !== undefined) {
 			clearTimeout(this.#hostedPollTimer);
 			this.#hostedPollTimer = undefined;
@@ -868,10 +924,19 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		];
 		const taskCount = children.filter(row => row.kind === "Task").length;
 		const gjcCount = children.filter(row => row.kind === "GJC").length;
+		const baseFooter = `${children.length} children · Task ${taskCount} / GJC ${gjcCount}`;
+		const hosted = this.#hostedStatus?.();
+		const retainedNotice = hosted?.error
+			? `Retained sessions unavailable: ${singleLine(hosted.error)}`
+			: hosted?.loading
+				? "Loading retained sessions…"
+				: "";
 		const footer =
 			children.length === 0
-				? "No child sessions yet"
-				: `${children.length} children · Task ${taskCount} / GJC ${gjcCount}`;
+				? retainedNotice || "No child sessions yet"
+				: retainedNotice
+					? `${children.length} children · ${retainedNotice}`
+					: baseFooter;
 		while (lines.length < Math.max(1, height - 1)) lines.push("");
 		lines.push(truncateToWidth(theme.fg("dim", footer), width));
 		return lines.slice(0, Math.max(1, height)).map(line => truncateToWidth(line, width));
@@ -1075,11 +1140,18 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (child && !("handle" in child) && this.#selectedKey?.startsWith("GJC:")) {
 			const sessionFile = "sessionFile" in child ? child.sessionFile : undefined;
 			if (sessionFile) {
+				if (this.#deferTranscriptLoad) {
+					this.#requestDeferredLoad(sessionFile, undefined, this.#selectedKey ?? "");
+					this.refresh(undefined, true);
+					this.#trackOutput();
+					return;
+				}
 				const preserve = this.#load(sessionFile);
 				this.refresh(undefined, preserve);
 				this.#trackOutput();
 				return;
 			}
+			this.#invalidateDeferredLoad();
 			this.#clearSource();
 			this.refresh(undefined, false);
 			this.#trackOutput();
@@ -1115,6 +1187,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return;
 		}
 		if (this.#selectedKey?.startsWith("GJC:")) {
+			this.#invalidateDeferredLoad();
 			this.#clearSource();
 			this.refresh(undefined, false);
 			this.#trackOutput();
@@ -1123,12 +1196,19 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 
 		const session = this.#sessionForSource();
 		if (!session?.sessionFile) {
+			this.#invalidateDeferredLoad();
 			this.#clearSource();
 			this.refresh(undefined, false);
 			this.#trackOutput();
 			return;
 		}
 		const leafId = session.kind === "main" ? this.#renderOptions.getLeafId?.() : undefined;
+		if (this.#deferTranscriptLoad) {
+			this.#requestDeferredLoad(session.sessionFile, leafId, this.#selectedKey ?? "main");
+			this.refresh(undefined, true);
+			this.#trackOutput();
+			return;
+		}
 		const preserveLayoutCache = this.#load(session.sessionFile, leafId);
 		// Rich entries key layout variants by content version, so live updates can keep
 		// cached history layouts while only changed live entries miss the cache.
@@ -1797,6 +1877,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (progress.cost > 0) stats.push(`$${progress.cost.toFixed(2)}`);
 		return stats.length ? [theme.fg("dim", stats.join(theme.sep.dot))] : [];
 	}
+	#emptyTranscriptText(): string {
+		if (this.#previewError)
+			return theme.fg("error", `Transcript unavailable: ${sanitizeText(this.#previewError)}`);
+		if (this.#previewLoading) return theme.fg("dim", "Loading transcript…");
+		return theme.fg("dim", "No transcript entries yet.");
+	}
 	#load(filePath: string, leafId?: string | null): boolean {
 		if (this.#cache && this.#cache.path !== filePath) {
 			this.#cache = undefined;
@@ -1949,6 +2035,240 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			preserveLayoutCache: true,
 		};
 	}
+	#invalidateDeferredLoad(): void {
+		this.#loadGeneration++;
+		this.#desiredDeferredLoad = undefined;
+		this.#revalidateAfterDeferredLoad = false;
+		if (this.#deferredLoadTimer !== undefined) {
+			clearTimeout(this.#deferredLoadTimer);
+			this.#deferredLoadTimer = undefined;
+		}
+		this.#previewLoading = false;
+		this.#previewError = undefined;
+	}
+
+	#requestDeferredLoad(filePath: string, leafId: string | null | undefined, sourceKey: string): void {
+		const preview = this.#rosterKey !== undefined;
+		const active = this.#inFlightDeferredLoad ?? this.#desiredDeferredLoad;
+		if (
+			active &&
+			active.filePath === filePath &&
+			(active.leafId ?? null) === (leafId ?? null) &&
+			active.sourceKey === sourceKey &&
+			active.preview === preview
+		) {
+			if (this.#inFlightDeferredLoad) this.#revalidateAfterDeferredLoad = true;
+			else this.#scheduleDeferredPump(0);
+			return;
+		}
+		this.#desiredDeferredLoad = {
+			filePath,
+			leafId,
+			sourceKey,
+			preview,
+			generation: ++this.#loadGeneration,
+			retries: 0,
+		};
+		this.#previewLoading = true;
+		this.#previewError = undefined;
+		this.#scheduleDeferredPump(0);
+	}
+
+	#scheduleDeferredPump(delay = 0): void {
+		if (this.#disposed || this.#deferredLoadInFlight || this.#desiredDeferredLoad === undefined) return;
+		if (this.#deferredLoadTimer !== undefined) return;
+		const timer = setTimeout(() => {
+			this.#deferredLoadTimer = undefined;
+			void this.#pumpDeferredLoad();
+		}, delay);
+		timer.unref?.();
+		this.#deferredLoadTimer = timer;
+	}
+
+	async #pumpDeferredLoad(): Promise<void> {
+		const target = this.#desiredDeferredLoad;
+		if (this.#disposed || this.#deferredLoadInFlight || !target) return;
+		this.#desiredDeferredLoad = undefined;
+		this.#deferredLoadInFlight = true;
+		this.#inFlightDeferredLoad = target;
+		try {
+			const result = await this.#loadDeferredTarget(target);
+			const current =
+				!this.#disposed && target.generation === this.#loadGeneration && this.#selectedKey === target.sourceKey;
+			if (current) {
+				if (result.status === "unstable") {
+					if (target.retries < DEFERRED_READ_RETRIES) {
+						this.#desiredDeferredLoad = {
+							...target,
+							retries: target.retries + 1,
+							generation: this.#loadGeneration,
+						};
+						this.#scheduleDeferredPump(25);
+					} else {
+						this.#applyDeferredLoadError("Transcript is changing too quickly.");
+					}
+				} else if (result.status === "unavailable") {
+					this.#applyDeferredLoadError(result.reason);
+				} else {
+					const previous = this.#cache;
+					this.#previewLoading = false;
+					this.#previewError = undefined;
+					if (result.changed || previous !== result.cache) {
+						const preserve = result.preserveLayoutCache && previous?.path === result.cache.path;
+						if (!preserve) this.resetSourceState();
+						this.#cache = result.cache;
+						this.refresh(undefined, preserve);
+						this.#trackOutput();
+					}
+					this.#requestRender();
+				}
+			}
+		} catch (error) {
+			if (
+				!this.#disposed &&
+				target.generation === this.#loadGeneration &&
+				this.#selectedKey === target.sourceKey
+			) {
+				this.#applyDeferredLoadError(
+					error instanceof Error && error.message ? error.message : "Transcript could not be loaded.",
+				);
+			}
+		} finally {
+			const finished = this.#inFlightDeferredLoad;
+			this.#deferredLoadInFlight = false;
+			this.#inFlightDeferredLoad = undefined;
+			const recheck = this.#revalidateAfterDeferredLoad;
+			this.#revalidateAfterDeferredLoad = false;
+			if (
+				recheck &&
+				!this.#disposed &&
+				finished &&
+				finished.generation === this.#loadGeneration &&
+				this.#selectedKey === finished.sourceKey &&
+				!this.#desiredDeferredLoad
+			) {
+				this.#desiredDeferredLoad = { ...finished, retries: 0 };
+			}
+			if (this.#desiredDeferredLoad && !this.#disposed) this.#scheduleDeferredPump(0);
+		}
+	}
+
+	#applyDeferredLoadError(reason: string): void {
+		if (this.#cache) this.resetSourceState();
+		this.#cache = undefined;
+		this.#previewLoading = false;
+		this.#previewError = reason || "Transcript could not be loaded.";
+		this.refresh(undefined, false);
+		this.#trackOutput();
+		this.#requestRender();
+	}
+
+	async #loadDeferredTarget(target: DeferredLoadTarget): Promise<DeferredLoadResult> {
+		const existing =
+			this.#cache &&
+			this.#cache.path === target.filePath &&
+			(this.#cache.leafId ?? null) === (target.leafId ?? null)
+				? this.#cache
+				: undefined;
+		if (existing?.fileSize !== undefined && existing.mtimeNs !== undefined && existing.ctimeNs !== undefined) {
+			const stat = await statTranscriptFile(target.filePath);
+			if (stat === "unavailable") return { status: "unavailable", reason: "Transcript file is unavailable." };
+			if (stat === "unstable") return { status: "unstable" };
+			if (
+				sameIdentity(existing.identity, { dev: stat.dev, ino: stat.ino }) &&
+				stat.size === existing.fileSize &&
+				stat.mtimeNs === existing.mtimeNs &&
+				stat.ctimeNs === existing.ctimeNs
+			)
+				return { status: "stable", cache: existing, preserveLayoutCache: true, changed: false };
+		}
+
+		if (target.preview) {
+			const slice = await readTranscriptSlice(target.filePath, "tail", DEFERRED_PREVIEW_WINDOW_BYTES);
+			if (slice.status === "unavailable")
+				return { status: "unavailable", reason: "Transcript file is unavailable." };
+			if (slice.status === "unstable") return { status: "unstable" };
+			const candidate = cacheWindowedEntries(target.filePath, slice, target.leafId);
+			if (!candidate) return { status: "unavailable", reason: "Transcript contains invalid or incomplete data." };
+			return { status: "stable", cache: candidate, preserveLayoutCache: false, changed: true };
+		}
+
+		if (
+			existing &&
+			(existing.windowStartOffset ?? 0) === 0 &&
+			existing.fileSize !== undefined &&
+			existing.mtimeNs !== undefined
+		) {
+			const stat = await statTranscriptFile(target.filePath);
+			if (stat === "unavailable") return { status: "unavailable", reason: "Transcript file is unavailable." };
+			if (stat === "unstable") return { status: "unstable" };
+			if (
+				sameIdentity(existing.identity, { dev: stat.dev, ino: stat.ino }) &&
+				stat.size > existing.fileSize &&
+				stat.size > existing.completeOffset &&
+				stat.size - existing.completeOffset <= DEFERRED_APPEND_MAX_BYTES
+			) {
+				const slice = await readTranscriptSlice(target.filePath, "range", existing.completeOffset);
+				if (slice.status === "unstable") return { status: "unstable" };
+				if (slice.status === "stable") {
+					const complete = completePrefix(slice.bytes);
+					if (complete) {
+						const remainder = slice.bytes.subarray(complete.bytes.length);
+						if (!isValidUtf8Prefix(remainder))
+							return { status: "unavailable", reason: "Transcript contains invalid UTF-8." };
+						const parsed = parseCompleteEntries(complete.bytes);
+						if (!parsed)
+							return { status: "unavailable", reason: "Transcript contains malformed JSONL." };
+						if (!parsed.hasPatchRecords) {
+							const rawEntries = [...existing.rawEntries, ...parsed.sessionEntries];
+							const entries = contextMessageEntries(rawEntries, target.leafId);
+							const projection = isMessageEntryPrefix(existing.entries, entries)
+								? this.#appendProjection(existing, entries.slice(existing.entries.length))
+								: { state: fullProjection(entries), preserveLayoutCache: false };
+							const cache: ObserverCache = {
+								...existing,
+								leafId: target.leafId,
+								completeOffset: existing.completeOffset + complete.bytes.length,
+								rawEntries,
+								entries,
+								model: parsed.model ?? existing.model,
+								...projection.state,
+								fileSize: slice.size,
+								mtimeNs: slice.mtimeNs,
+								ctimeNs: slice.ctimeNs,
+							};
+							return {
+								status: "stable",
+								cache,
+								preserveLayoutCache: projection.preserveLayoutCache,
+								changed: true,
+							};
+						}
+					}
+				}
+			}
+		}
+
+		const slice = await readTranscriptSlice(target.filePath, "full");
+		if (slice.status === "unavailable")
+			return { status: "unavailable", reason: "Transcript file is unavailable." };
+		if (slice.status === "unstable") return { status: "unstable" };
+		const snapshot: StableSnapshot = {
+			identity: slice.identity,
+			size: slice.size,
+			prefix: Buffer.alloc(0),
+			tail: slice.bytes,
+			offsetReset: true,
+		};
+		const candidate = cacheEntries(target.filePath, snapshot, target.leafId);
+		if (!candidate) return { status: "unavailable", reason: "Transcript contains invalid or incomplete data." };
+		candidate.windowStartOffset = 0;
+		candidate.fileSize = slice.size;
+		candidate.mtimeNs = slice.mtimeNs;
+		candidate.ctimeNs = slice.ctimeNs;
+		return { status: "stable", cache: candidate, preserveLayoutCache: false, changed: true };
+	}
+
 	#clearSource(): void {
 		if (this.#cache) this.resetSourceState();
 		this.#cache = undefined;
@@ -2161,6 +2481,166 @@ function readExactly(fd: number, position: number, length: number): Buffer {
 		offset += bytesRead;
 	}
 	return buffer;
+}
+
+type StableTranscriptSlice = {
+	status: "stable";
+	identity: FileIdentity;
+	size: number;
+	startOffset: number;
+	bytes: Buffer;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+};
+
+type TranscriptSlice = StableTranscriptSlice | { status: "unavailable" } | { status: "unstable" };
+
+type TranscriptStat =
+	| { dev: bigint; ino: bigint; size: number; mtimeNs: bigint; ctimeNs: bigint }
+	| "unavailable"
+	| "unstable";
+
+async function statTranscriptFile(filePath: string): Promise<TranscriptStat> {
+	try {
+		const handle = await fs.promises.open(filePath, "r");
+		try {
+			const stat = await handle.stat({ bigint: true });
+			if (!stat.isFile() || stat.size > BigInt(Number.MAX_SAFE_INTEGER)) return "unavailable";
+			return {
+				dev: stat.dev,
+				ino: stat.ino,
+				size: Number(stat.size),
+				mtimeNs: stat.mtimeNs,
+				ctimeNs: stat.ctimeNs,
+			};
+		} finally {
+			await handle.close();
+		}
+	} catch {
+		return "unavailable";
+	}
+}
+
+async function readTranscriptSlice(
+	filePath: string,
+	mode: "full" | "tail" | "range",
+	amount = 0,
+): Promise<TranscriptSlice> {
+	try {
+		const handle = await fs.promises.open(filePath, "r");
+		try {
+			const before = await handle.stat({ bigint: true });
+			if (!before.isFile() || before.size > BigInt(Number.MAX_SAFE_INTEGER)) return { status: "unavailable" };
+			const size = Number(before.size);
+			let startOffset = 0;
+			let length = size;
+			if (mode === "tail") {
+				startOffset = Math.max(0, size - amount);
+				length = size - startOffset;
+			} else if (mode === "range") {
+				startOffset = Math.min(Math.max(0, amount), size);
+				length = size - startOffset;
+			}
+			const bytes = Buffer.allocUnsafe(length);
+			let offset = 0;
+			while (offset < length) {
+				const { bytesRead } = await handle.read(bytes, offset, length - offset, startOffset + offset);
+				if (bytesRead === 0) throw new UnstableSnapshotError("Short session file read");
+				offset += bytesRead;
+			}
+			const after = await handle.stat({ bigint: true });
+			if (
+				before.dev !== after.dev ||
+				before.ino !== after.ino ||
+				before.size !== after.size ||
+				before.mtimeNs !== after.mtimeNs ||
+				before.ctimeNs !== after.ctimeNs
+			)
+				return { status: "unstable" };
+			return {
+				status: "stable",
+				identity: { dev: before.dev, ino: before.ino },
+				size,
+				startOffset,
+				bytes,
+				mtimeNs: before.mtimeNs,
+				ctimeNs: before.ctimeNs,
+			};
+		} finally {
+			await handle.close();
+		}
+	} catch (error) {
+		return error instanceof UnstableSnapshotError ? { status: "unstable" } : { status: "unavailable" };
+	}
+}
+
+function cacheWindowedEntries(
+	filePath: string,
+	slice: StableTranscriptSlice,
+	leafId?: string | null,
+): ObserverCache | null {
+	let bytes = slice.bytes;
+	let windowStartOffset = slice.startOffset;
+	if (windowStartOffset > 0) {
+		const newline = bytes.indexOf(0x0a);
+		if (newline < 0) {
+			if (!isValidUtf8Prefix(bytes)) return null;
+			return {
+				path: filePath,
+				leafId,
+				identity: slice.identity,
+				completeOffset: slice.size,
+				prefixDigest: digest(Buffer.alloc(0)),
+				rawEntries: [],
+				entries: [],
+				...fullProjection([]),
+				windowStartOffset: slice.size,
+				fileSize: slice.size,
+				mtimeNs: slice.mtimeNs,
+				ctimeNs: slice.ctimeNs,
+			};
+		}
+		bytes = bytes.subarray(newline + 1);
+		windowStartOffset += newline + 1;
+	}
+	const complete = completePrefix(bytes);
+	if (!complete) {
+		if (!isValidUtf8Prefix(bytes)) return null;
+		return {
+			path: filePath,
+			leafId,
+			identity: slice.identity,
+			completeOffset: windowStartOffset,
+			prefixDigest: digest(Buffer.alloc(0)),
+			rawEntries: [],
+			entries: [],
+			...fullProjection([]),
+			windowStartOffset,
+			fileSize: slice.size,
+			mtimeNs: slice.mtimeNs,
+			ctimeNs: slice.ctimeNs,
+		};
+	}
+	const remainder = bytes.subarray(complete.bytes.length);
+	if (!isValidUtf8Prefix(remainder)) return null;
+	const parsed = parseCompleteEntries(complete.bytes, { migrate: true });
+	if (!parsed) return null;
+	const entries = contextMessageEntries(parsed.sessionEntries, leafId);
+	return {
+		path: filePath,
+		leafId,
+		identity: slice.identity,
+		completeOffset: windowStartOffset + complete.bytes.length,
+		prefixDigest: digest(Buffer.alloc(0)),
+		rawEntries: parsed.sessionEntries,
+		entries,
+		model: parsed.model,
+		...fullProjection(entries),
+		windowStartOffset,
+		fileSize: slice.size,
+		mtimeNs: slice.mtimeNs,
+		ctimeNs: slice.ctimeNs,
+	};
 }
 
 function sameIdentity(left: FileIdentity, right: FileIdentity): boolean {

@@ -666,13 +666,31 @@ export class SubsessionService {
 			.sort((left, right) => right.relation.createdAt - left.relation.createdAt)
 			.slice(0, MAX_RETAINED_SPAWN_RELATIONS)
 			.sort((left, right) => left.relation.createdAt - right.relation.createdAt);
+		const scopedInventories = new Map<string, Promise<readonly SessionInfo[]>>();
+		const scopedInventory = (cwd: string): Promise<readonly SessionInfo[]> => {
+			const key = normalizePathForComparison(cwd);
+			let inventory = scopedInventories.get(key);
+			if (!inventory) {
+				inventory = SessionManager.listManagedForResumePickerReadOnly(cwd, this.#agentDir, undefined, [], {
+					retainedHeadersOnly: true,
+				}).catch(() => []);
+				scopedInventories.set(key, inventory);
+			}
+			return inventory;
+		};
+		for (const { relation } of selected) scopedInventory(relation.workspace.cwd);
 		let agentInventory: Promise<readonly SessionInfo[]> | undefined;
 		const findRetainedSessionFile = async (relation: SpawnRelationV1): Promise<string | undefined> => {
-			const scoped = await this.#findRetainedSessionFile(relation);
+			const scoped = selectRetainedTranscriptPath(
+				await scopedInventory(relation.workspace.cwd),
+				relation,
+			);
 			if (scoped) return scoped;
 			// Worktree children keep their transcript in the agent-scoped managed root even
 			// after the worktree directory is moved or removed, so resolve by stable ID.
-			agentInventory ??= SessionManager.listAll(undefined, this.#agentDir).catch(() => []);
+			agentInventory ??= SessionManager.listAll(undefined, this.#agentDir, {
+				retainedHeadersOnly: true,
+			}).catch(() => []);
 			return selectRetainedTranscriptPath(await agentInventory, relation);
 		};
 		const next = new Map<string, RetainedSubsessionSummary>();
@@ -722,17 +740,6 @@ export class SubsessionService {
 		}
 	}
 
-	async #findRetainedSessionFile(relation: SpawnRelationV1): Promise<string | undefined> {
-		try {
-			const sessions = await SessionManager.listManagedForResumePickerReadOnly(
-				relation.workspace.cwd,
-				this.#agentDir,
-			);
-			return selectRetainedTranscriptPath(sessions, relation);
-		} catch {
-			return undefined;
-		}
-	}
 
 	/** Internal observer view. Never resolve controls by a display label or a session id. */
 	focusRoster(): HostedFocusTarget[] {
@@ -923,7 +930,9 @@ export async function resolveRetainedTranscriptLinks(
 ): Promise<readonly RetainedSubsessionSummary[]> {
 	const links = readSubsessionLinks(entries);
 	if (links.length === 0) return [];
-	const inventory = await SessionManager.listAll(undefined, agentDir).catch(() => []);
+	const inventory = await SessionManager.listAll(undefined, agentDir, {
+		retainedHeadersOnly: true,
+	}).catch(() => []);
 	return links.map(relation => {
 		const sessionFile = selectRetainedTranscriptPath(inventory, relation);
 		return {
