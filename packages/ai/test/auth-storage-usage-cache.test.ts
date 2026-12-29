@@ -426,6 +426,30 @@ describe("AuthStorage usage cache: last-good failure fallback", () => {
 		expect(second?.[0]?.limits[0]?.amount.used).toBe(42);
 	});
 
+	it("serves last-good at once when a 429 asks to wait past the request timeout", async () => {
+		storage.close();
+		let calls = 0;
+		storage = new AuthStorage(store, {
+			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
+			usageRequestTimeoutMs: 3_000,
+			usageFetch: (async (input: string | URL | Request) => {
+				if (!String(input).endsWith("/usage")) return new Response("{}", { status: 404 });
+				calls += 1;
+				if (calls > 1) return new Response("{}", { status: 429, headers: { "retry-after": "60" } });
+				return Response.json({ five_hour: { utilization: 42 } });
+			}) as unknown as typeof fetch,
+		});
+		await storage.reload();
+		expect(anthropicReports(await storage.fetchUsageReports())).toHaveLength(1);
+		expireCachePayloads(store);
+
+		const startedAt = performance.now();
+		const reports = anthropicReports(await storage.fetchUsageReports());
+		expect(performance.now() - startedAt).toBeLessThan(1_500);
+		expect(calls).toBe(2);
+		expect(reports[0]?.limits[0]?.amount.used).toBe(42);
+	});
+
 	it("does not resurrect a last-good report older than the retention window on failure", async () => {
 		let calls = 0;
 		const goldReport = makeReport("a@example.com");
