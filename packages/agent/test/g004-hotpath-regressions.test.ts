@@ -746,7 +746,6 @@ describe("G004 incremental streaming shell state machine & slack verification", 
 		expect(Object.hasOwn(nested, "__proto__")).toBe(true);
 		expect(Object.getOwnPropertyDescriptor(nested, "__proto__")?.value).toBe(9);
 	});
-
 	it("catches adversarial prefix rewrites via slack re-verification (#verifyUnverifiedEntries) and enforces staging byte cap", async () => {
 		const prevCap = process.env.GJC_FALLBACK_MAX_STAGED_BYTES;
 		// Cap fits the initial 2,200-byte ASCII frame comfortably (~10 KB staged),
