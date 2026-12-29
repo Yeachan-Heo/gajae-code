@@ -47,6 +47,46 @@ export function providerReloadPending(file: string | undefined): boolean {
 	}
 }
 
+/** Exact marker path for the config file's current generation, when it exists. */
+export function providerReloadMarker(file: string | undefined): string | undefined {
+	if (!file) return undefined;
+	const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+	if (!stat?.isFile()) return undefined;
+	const marker = pendingPath(file, stat);
+	return fs.lstatSync(marker, { bigint: true, throwIfNoEntry: false }) ? marker : undefined;
+}
+
+/** Retire the marker of a superseded config generation under the existing config lock.
+ * Current-generation markers, active reloads, other paths' markers, and non-empty evidence stay. */
+export function retireProviderReloadMarker(file: string, marker: string | undefined): boolean {
+	if (!marker) return false;
+	const resolvedFile = path.resolve(file);
+	const resolvedMarker = path.resolve(marker);
+	if (path.dirname(resolvedMarker) !== path.dirname(resolvedFile)) return false;
+	if (!/^\.gjc-provider-reload--?\d+--?\d+--?\d+--?\d+$/.test(path.basename(resolvedMarker))) return false;
+	if (active.has(path.basename(resolvedMarker))) return false;
+	const current = fs.statSync(resolvedFile, { bigint: true, throwIfNoEntry: false });
+	if (!current?.isFile()) return false;
+	if (path.resolve(pendingPath(resolvedFile, current)) === resolvedMarker) return false;
+	const directory = path.dirname(resolvedFile);
+	for (const name of fs.readdirSync(directory)) {
+		if (name === path.basename(resolvedFile) || (!name.endsWith(".yml") && !name.endsWith(".yaml"))) continue;
+		const sibling = path.join(directory, name);
+		const siblingStat = fs.statSync(sibling, { bigint: true, throwIfNoEntry: false });
+		if (siblingStat?.isFile() && path.resolve(pendingPath(sibling, siblingStat)) === resolvedMarker) return false;
+	}
+	const evidence = fs.lstatSync(resolvedMarker, { bigint: true, throwIfNoEntry: false });
+	if (!evidence?.isDirectory()) return false;
+	try {
+		if (fs.readdirSync(resolvedMarker).length > 0) return false;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+		throw error;
+	}
+	removeMarker(resolvedMarker);
+	return true;
+}
+
 /** Identify the file even after an external writer has already retired its marker. */
 export function providerConfigGeneration(file: string | undefined): string | undefined {
 	if (!file) return undefined;
