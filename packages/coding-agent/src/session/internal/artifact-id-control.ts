@@ -136,8 +136,25 @@ export function reserveArtifactIds(store: ManagedSessionDescendantStore, count: 
 	return Number(start);
 }
 
-// Dedicated direct Linux stores only. Reject obvious aliases and nesting; only
-// the issuer can establish that the witness is outside the backup domain.
+// Reject obvious aliases and nesting; only the issuer can establish that the
+// witness is outside the backup domain.
+export function assertDisjointArtifactRoots(
+	local: ManagedSessionDescendantStore,
+	witness: ManagedSessionDescendantStore,
+): void {
+	const a = local.subtreeRootAuthority;
+	const b = witness.subtreeRootAuthority;
+	if (
+		(a.dev === b.dev && a.ino === b.ino) ||
+		a.canonicalPath === b.canonicalPath ||
+		a.canonicalPath === path.parse(a.canonicalPath).root ||
+		b.canonicalPath === path.parse(b.canonicalPath).root ||
+		a.canonicalPath.startsWith(`${b.canonicalPath}/`) ||
+		b.canonicalPath.startsWith(`${a.canonicalPath}/`)
+	)
+		throw new Error("artifact_id_witness_overlap");
+}
+
 function witnessContexts(
 	local: ManagedSessionDescendantStore,
 	witness: ManagedSessionDescendantStore,
@@ -145,16 +162,9 @@ function witnessContexts(
 ): { local: WitnessContext; witness: WitnessContext } {
 	if (generation === undefined) throw new RangeError("invalid_artifact_id_generation");
 	assertGeneration(generation);
-	local.assertArtifactNamespaceOwner();
-	witness.assertArtifactNamespaceOwner();
+	assertDisjointArtifactRoots(local, witness);
 	const a = local.subtreeRootAuthority;
 	const b = witness.subtreeRootAuthority;
-	if (
-		(a.dev === b.dev && a.ino === b.ino) ||
-		a.canonicalPath.startsWith(`${b.canonicalPath}/`) ||
-		b.canonicalPath.startsWith(`${a.canonicalPath}/`)
-	)
-		throw new Error("artifact_id_witness_overlap");
 	const binding = [generation, a.dev, a.ino, b.dev, b.ino].join(":");
 	return { local: { magic: "AID3", binding }, witness: { magic: "AIW3", binding } };
 }
@@ -169,11 +179,39 @@ export function initializeWitnessedArtifactIds(
 	witness: ManagedSessionDescendantStore,
 	generation: string,
 ): void {
+	local.assertArtifactNamespaceOwner();
+	witness.assertArtifactNamespaceOwner();
 	const contexts = witnessContexts(local, witness, generation);
 	assertEmptyControl(local);
 	assertEmptyControl(witness);
 	witness.publishNoReplaceSync(LEAF, encode(0n, contexts.witness), "artifact-id-control");
 	local.publishNoReplaceSync(LEAF, encode(0n, contexts.local), "artifact-id-control");
+}
+
+function readWitnessedPair(
+	local: ManagedSessionDescendantStore,
+	witness: ManagedSessionDescendantStore,
+	generation: string,
+) {
+	const contexts = witnessContexts(local, witness, generation);
+	const { current, start } = readCounter(local, contexts.local);
+	const proof = readCounter(witness, contexts.witness);
+	if (proof.start !== start) throw new Error("artifact_id_witness_mismatch");
+	return { contexts, current, start, proof };
+}
+
+/** Read-only verification for namespace open, worker reads and reservation admission. */
+export function inspectWitnessedArtifactIds(
+	local: ManagedSessionDescendantStore,
+	witness: ManagedSessionDescendantStore,
+	generation: string,
+	count?: number,
+): void {
+	const { start } = readWitnessedPair(local, witness, generation);
+	if (count !== undefined) {
+		assertArtifactReservationCount(count);
+		reservationEnd(start, count);
+	}
 }
 
 /**
@@ -188,10 +226,9 @@ export function reserveWitnessedArtifactIds(
 	count: number,
 ): number {
 	assertArtifactReservationCount(count);
-	const contexts = witnessContexts(local, witness, generation);
-	const { current, start } = readCounter(local, contexts.local);
-	const proof = readCounter(witness, contexts.witness);
-	if (proof.start !== start) throw new Error("artifact_id_witness_mismatch");
+	local.assertArtifactNamespaceOwner();
+	witness.assertArtifactNamespaceOwner();
+	const { contexts, current, start, proof } = readWitnessedPair(local, witness, generation);
 	const end = reservationEnd(start, count);
 	// Both CAS operations must use the original snapshots. A concurrent loser
 	// cannot follow the winner to a new offset or undo an uncertain exchange.
