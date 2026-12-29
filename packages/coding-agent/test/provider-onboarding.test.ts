@@ -20,6 +20,7 @@ import { streamOpenAIResponses } from "@gajae-code/ai/providers/openai-responses
 import { getAgentDbPath, getAgentDir, hookFetch, logger, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { parseSetupArgs } from "../src/cli/setup-cli";
+import { providerReloadPending } from "../src/config/internal/provider-commit";
 import { ModelDiscoveryManager, type ProviderDiscoveryCallbacks } from "../src/config/model-discovery-manager";
 import { prepareModelProfileActivation } from "../src/config/model-profile-activation";
 import { ModelRegistry } from "../src/config/model-registry";
@@ -44,6 +45,7 @@ import {
 	probeOpenAIModelsList,
 	redactSecret,
 	reloadAndRefreshDiscoveryCatalog,
+	reloadAtCommit,
 	validateModelApi,
 	validateModelContextWindow,
 	validateModelInput,
@@ -134,6 +136,83 @@ describe("provider onboarding recovery guidance", () => {
 		};
 
 		expect(await reloadAndRefreshDiscoveryCatalog(registry, "gateway")).toContain("Live catalog unavailable");
+	});
+});
+
+describe("provider onboarding commit reload barrier", () => {
+	it("keeps the zero-argument hold barrier without fabricating generation evidence", async () => {
+		const calls: Array<readonly [string, string | undefined]> = [];
+		let completed = false;
+		const registry: Pick<DiscoveryCatalogRefresher, "refresh"> = {
+			refresh: async (mode, credentialSessionId, after, _signal, options) => {
+				calls.push([mode, credentialSessionId]);
+				expect(after).toBeInstanceOf(Promise);
+				expect(options).toBeUndefined();
+				await after;
+				completed = true;
+			},
+		};
+		const commit = reloadAtCommit(registry, "credential-session");
+		commit.hold();
+
+		expect(calls).toEqual([["offline", "credential-session"]]);
+		expect(completed).toBe(false);
+
+		let reloadCompleted = false;
+		const reload = commit.reload().then(() => {
+			reloadCompleted = true;
+		});
+		await Promise.resolve();
+		expect(reloadCompleted).toBe(false);
+
+		commit.release();
+		await reload;
+		expect(completed).toBe(true);
+		expect(reloadCompleted).toBe(true);
+		expect(calls).toHaveLength(1);
+	});
+
+	it("rejects an explicit invalid staged file instead of falling back to the barrier-only hold", async () => {
+		const modelsPath = await tempModelsPath();
+		const missingStaged = path.join(path.dirname(modelsPath), "missing-staged.yml");
+		let refreshed = 0;
+		const registry: Pick<DiscoveryCatalogRefresher, "refresh"> = {
+			refresh: async () => {
+				refreshed++;
+			},
+		};
+		const commit = reloadAtCommit(registry);
+
+		expect(() => commit.hold(missingStaged)).toThrow();
+		expect(refreshed).toBe(0);
+	});
+
+	it("keeps the durable marker for staged-file holds until the queued publication commits", async () => {
+		const modelsPath = await tempModelsPath();
+		const staged = path.join(path.dirname(modelsPath), "models.yml.staged");
+		await Bun.write(staged, "providers: {}\n");
+		let publish: (() => void) | undefined;
+		let sawMarker = false;
+		const registry: Pick<DiscoveryCatalogRefresher, "refresh"> = {
+			refresh: async (_mode, _credentialSessionId, after, _signal, options) => {
+				sawMarker = providerReloadPending(staged);
+				publish = options?.onCommitPublished;
+				await after;
+			},
+		};
+		const commit = reloadAtCommit(registry);
+		commit.hold(staged);
+
+		expect(sawMarker).toBe(true);
+		expect(providerReloadPending(staged)).toBe(true);
+		expect(publish).toBeTypeOf("function");
+
+		publish?.();
+		expect(providerReloadPending(staged)).toBe(false);
+
+		commit.release();
+		await commit.reload();
+		expect(providerReloadPending(staged)).toBe(false);
 	});
 });
 

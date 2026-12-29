@@ -187,6 +187,13 @@
 			"argv": [
 				"bun",
 				"test",
+				"packages/coding-agent/test/notifications-optout-suppression.test.ts"
+			]
+		},
+		{
+			"argv": [
+				"bun",
+				"test",
 				"packages/coding-agent/test/notifications-postmortem-close.test.ts"
 			]
 		},
@@ -355,6 +362,13 @@
 			"argv": [
 				"bun",
 				"test",
+				"packages/coding-agent/test/notifications-ultragoal-ask.test.ts"
+			]
+		},
+		{
+			"argv": [
+				"bun",
+				"test",
 				"packages/coding-agent/test/sdk-lifecycle-telegram-integration.test.ts"
 			]
 		},
@@ -405,6 +419,13 @@
 				"bun",
 				"test",
 				"packages/coding-agent/test/telegram-send-tool.test.ts"
+			]
+		},
+		{
+			"argv": [
+				"bun",
+				"test",
+				"packages/coding-agent/test/telegram-setup-lease-dir.test.ts"
 			]
 		},
 		{
