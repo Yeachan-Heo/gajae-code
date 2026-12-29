@@ -78,6 +78,19 @@ it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 			expect(ambiguous.stderr.toString()).not.toContain(cwd);
 			await fs.unlink(path.join(scope.directoryPath, "other.jsonl"));
 
+			for (const directory of [scope.directoryPath, payload]) {
+				const receipt = path.join(directory, ".gjc-replace-receipt-pending-1-2-receipt-3-4.json");
+				await Bun.write(receipt, "private receipt");
+				await fs.chmod(receipt, 0o600);
+				const blocked = await inspect();
+				expect(blocked.exitCode).toBe(1);
+				expect(blocked.text()).toBe("");
+				expect(blocked.stderr.toString()).toBe(ambiguous.stderr.toString());
+				expect(await Bun.file(receipt).text()).toBe("private receipt");
+				expect(await fs.readdir(recovery)).toEqual([]);
+				await fs.unlink(receipt);
+			}
+
 			if (process.platform === "linux") {
 				// Invalid bytes must not disappear when their decoded spelling is
 				// deduplicated against the known path for this workspace.

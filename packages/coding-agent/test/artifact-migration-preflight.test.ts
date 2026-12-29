@@ -57,6 +57,78 @@ afterEach(() => {
 describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
 	"legacy artifact migration preflight",
 	() => {
+		it("rejects unresolved path-backed replacement receipts in transcript and payload directories", async () => {
+			const store = openStore();
+			seedTranscript(store, lines(header));
+			const payload = createPayload(store);
+			const uuid = "00000000-0000-4000-8000-000000000000";
+			const receiptEntries = [
+				{ kind: "leaf", name: ".gjc-replace-cleanup-1-2.json" },
+				{ kind: "leaf", name: ".gjc-replace-cleanup-1-2-receipt-3-4.json" },
+				{ kind: "leaf", name: ".gjc-replace-receipt-pending-1-2-receipt-3-4.json" },
+				{ kind: "link", name: ".gjc-replace-cleanup-malformed" },
+				{ kind: "link", name: ".gjc-replace-receipt-pending-malformed" },
+				{ kind: "leaf", name: "..gjc-replace-cleanup-1-2.json.interrupted.staging" },
+				{ kind: "leaf", name: `..gjc-replace-receipt-pending.${uuid}.staging` },
+				{ kind: "leaf", name: `..gjc-replace-receipt-pending-${uuid}.json.${uuid}.staging` },
+			] as const;
+			for (const dir of [store.dir, payload]) {
+				for (const { kind, name: entryName } of receiptEntries) {
+					const entry = path.join(dir, entryName);
+					if (kind === "leaf") leaf(dir, entryName);
+					else fs.symlinkSync("missing-receipt-target", entry);
+					const original = fs.lstatSync(entry, { bigint: true });
+					const storeBefore = fs.readdirSync(store.dir).sort();
+					const payloadBefore = fs.readdirSync(payload).sort();
+
+					await expect(inspectLegacyArtifactMigration(store, name, "s")).rejects.toThrow(
+						"artifact_replacement_receipt_present",
+					);
+					expect(fs.readdirSync(store.dir).sort()).toEqual(storeBefore);
+					expect(fs.readdirSync(payload).sort()).toEqual(payloadBefore);
+					const after = fs.lstatSync(entry, { bigint: true });
+					expect(after.ino).toBe(original.ino);
+					expect(after.ctimeNs).toBe(original.ctimeNs);
+					if (kind === "link") expect(fs.readlinkSync(entry)).toBe("missing-receipt-target");
+					fs.unlinkSync(entry);
+				}
+			}
+		});
+
+		it("rejects a transcript-directory receipt when the payload directory is absent", async () => {
+			const store = openStore();
+			seedTranscript(store, lines(header));
+			const receipt = ".gjc-replace-receipt-pending-1-2-receipt-3-4.json";
+			leaf(store.dir, receipt);
+			const before = fs.readdirSync(store.dir).sort();
+
+			await expect(inspectLegacyArtifactMigration(store, name, "s")).rejects.toThrow(
+				"artifact_replacement_receipt_present",
+			);
+			expect(fs.readdirSync(store.dir).sort()).toEqual(before);
+			expect(fs.lstatSync(path.join(store.dir, receipt)).isFile()).toBe(true);
+			expect(fs.lstatSync(path.join(store.dir, payloadName), { throwIfNoEntry: false })).toBeUndefined();
+		});
+
+		it("keeps the existing report when only names resemble replacement receipts", async () => {
+			const store = openStore();
+			seedTranscript(store, lines(header));
+			const payload = createPayload(store);
+			const baseline = await inspectLegacyArtifactMigration(store, name, "s");
+			for (const entry of [
+				".gjc-replace-cleanup",
+				"..gjc-replace-cleanup",
+				".gjc-replace-receipt-pending",
+				"..gjc-replace-receipt-pending",
+				".gjc-replace-receipt-pending.staging",
+				"gjc-replace-cleanup-1-2.json",
+			]) {
+				leaf(store.dir, entry);
+				leaf(payload, entry);
+			}
+			expect(await inspectLegacyArtifactMigration(store, name, "s")).toEqual(baseline);
+		});
+
 		it("reports a higher transcript reference over lower surviving artifact files without changing either input", async () => {
 			const store = openStore();
 			seedTranscript(store, lines(header, message));
