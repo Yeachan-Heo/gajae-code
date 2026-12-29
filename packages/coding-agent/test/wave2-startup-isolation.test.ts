@@ -71,23 +71,19 @@ describe("wave2 startup isolation", () => {
 		expect(AGENT_LEGACY_INTENT_FIELD).toBe(AI_LEGACY_INTENT_FIELD);
 	});
 
-	it("does not load native addons or LLM SDKs on cold import of commands/launch.ts", async () => {
+	it("does not load LLM SDKs or tool descriptors on cold import of commands/launch.ts", async () => {
 		const result = await probeColdImport("./packages/coding-agent/src/commands/launch.ts", {
-			natives: ["pi_natives", ".node", "packages/natives/"],
 			sdks: ["@anthropic-ai/sdk", "/node_modules/openai/"],
 			descriptors: ["/tools/descriptors.ts"],
 		});
-		expect(result.forbiddenMatches.natives).toEqual([]);
 		expect(result.forbiddenMatches.sdks).toEqual([]);
 		expect(result.forbiddenMatches.descriptors).toEqual([]);
 	}, 30_000);
 
-	it("does not load native addons or LLM SDKs on cold import of main.ts", async () => {
+	it("does not load LLM SDKs on cold import of main.ts", async () => {
 		const result = await probeColdImport("./packages/coding-agent/src/main.ts", {
-			natives: ["pi_natives", ".node", "packages/natives/"],
 			sdks: ["@anthropic-ai/sdk", "/node_modules/openai/"],
 		});
-		expect(result.forbiddenMatches.natives).toEqual([]);
 		expect(result.forbiddenMatches.sdks).toEqual([]);
 	}, 30_000);
 

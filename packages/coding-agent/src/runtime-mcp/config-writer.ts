@@ -7,7 +7,8 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { exactReplacePath as exactReplacePathFn, NativeExactFileIdentity } from "@gajae-code/natives";
+import type { NativeExactFileIdentity } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { isEnoent } from "@gajae-code/utils";
 import { invalidate as invalidateFsCache } from "../capability/fs";
 import { withFileLock } from "../config/file-lock";
@@ -15,19 +16,6 @@ import { withFileLock } from "../config/file-lock";
 import { validateServerConfig } from "./config";
 import { readMcpBooleanField, restoreMcpBooleanField, writeMcpBooleanField } from "./policy-json-edit";
 import { MCP_CONFIG_SCHEMA_URL, type MCPConfigFile, type MCPServerConfig } from "./types";
-
-interface ConfigWriterNativeBindings {
-	exactReplacePath: typeof exactReplacePathFn;
-}
-
-let configWriterNativeBindingsCache: ConfigWriterNativeBindings | undefined;
-
-function getConfigWriterNativeBindings(): ConfigWriterNativeBindings {
-	if (!configWriterNativeBindingsCache) {
-		configWriterNativeBindingsCache = require("@gajae-code/natives") as ConfigWriterNativeBindings;
-	}
-	return configWriterNativeBindingsCache;
-}
 
 function withSchema(config: MCPConfigFile): MCPConfigFile {
 	return {
@@ -445,7 +433,7 @@ export async function updateMCPBooleanExact(
 		}
 		const source = await exactIdentity(tmpPath);
 		if (!source) throw new Error("MCP config identity unavailable");
-		const replaced = getConfigWriterNativeBindings().exactReplacePath(tmpPath, filePath, source, expected.identity);
+		const replaced = piNatives.exactReplacePath(tmpPath, filePath, source, expected.identity);
 		if (!replaced.ok) throw new Error(`MCP config replacement failed: ${replaced.code ?? "unknown"}`);
 		const parentHandle = await fs.promises.open(path.dirname(filePath), "r");
 		try {
@@ -522,7 +510,7 @@ export async function restoreMCPBooleanExact(
 		}
 		const source = await exactIdentity(tmpPath);
 		if (!source) return { status: "failed", reason: "restore identity unavailable" };
-		const replaced = getConfigWriterNativeBindings().exactReplacePath(tmpPath, filePath, source, current.identity);
+		const replaced = piNatives.exactReplacePath(tmpPath, filePath, source, current.identity);
 		if (!replaced.ok) return { status: "failed", reason: "restore_publication_unverified" };
 		const verified = await exactSnapshot(filePath);
 		if (!verified) return { status: "failed", reason: "post-restore verification unavailable" };

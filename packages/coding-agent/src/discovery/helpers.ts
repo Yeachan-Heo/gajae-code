@@ -2,11 +2,8 @@ import * as fs from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as path from "node:path";
 import type { ThinkingLevel } from "@gajae-code/agent-core";
-import type {
-	directoryCaseSensitive as directoryCaseSensitiveFn,
-	FileType as FileTypeEnum,
-	glob as globFn,
-} from "@gajae-code/natives";
+import type { FileType as FileTypeEnum } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import {
 	CONFIG_DIR_NAME,
 	getConfigDirName,
@@ -37,21 +34,6 @@ import { resolveRefuseInstallLoadersPolicy } from "../config/skill-settings-defa
 import type { ForkContextPolicy, UrlReadsPolicy } from "../task/types";
 import { parseThinkingLevel } from "../thinking";
 import { recoveryProjectReader } from "./recovery-project-files";
-
-interface DiscoveryNativeBindings {
-	directoryCaseSensitive: typeof directoryCaseSensitiveFn;
-	FileType: typeof FileTypeEnum;
-	glob: typeof globFn;
-}
-
-let discoveryNativeBindingsCache: DiscoveryNativeBindings | undefined;
-
-function getDiscoveryNativeBindings(): DiscoveryNativeBindings {
-	if (!discoveryNativeBindingsCache) {
-		discoveryNativeBindingsCache = require("@gajae-code/natives") as DiscoveryNativeBindings;
-	}
-	return discoveryNativeBindingsCache;
-}
 
 /**
  * Standard paths for each config source.
@@ -478,7 +460,7 @@ async function globIf(
 	fileType: FileTypeEnum,
 	recursive: boolean = true,
 ): Promise<Array<{ path: string }>> {
-	const { glob } = getDiscoveryNativeBindings();
+	const { glob } = piNatives;
 	try {
 		const result = await glob({ pattern, path: dir, gitignore: true, hidden: false, fileType, recursive });
 		return result.matches;
@@ -1492,7 +1474,7 @@ export async function loadFilesFromDir<T>(
 	// Use native glob for fast scanning with gitignore support
 	let matches: Array<{ path: string }>;
 	try {
-		const { glob, FileType } = getDiscoveryNativeBindings();
+		const { glob, FileType } = piNatives;
 		const result = await glob({
 			pattern,
 			path: scanDir,
@@ -1598,7 +1580,7 @@ export async function discoverExtensionModulePaths(
 	const readOptions = getReadOptions(ctx, scope);
 	const discoveryDir = await canonicalizePathWithinHome(ctx, dir, undefined, scope);
 	if (!discoveryDir) return [];
-	const { FileType } = getDiscoveryNativeBindings();
+	const { FileType } = piNatives;
 	// Find all candidate files in parallel using glob
 	const [directFiles, indexFiles, packageJsonFiles] = await Promise.all([
 		// 1. Direct *.ts or *.js files
@@ -2029,7 +2011,7 @@ function windowsDirectoryIsCaseSensitive(directory: string): boolean {
 	while (true) {
 		try {
 			fs.statSync(current);
-			return getDiscoveryNativeBindings().directoryCaseSensitive(current) === true;
+			return piNatives.directoryCaseSensitive(current) === true;
 		} catch {
 			const parent = path.win32.dirname(current);
 			if (parent === current) return false;

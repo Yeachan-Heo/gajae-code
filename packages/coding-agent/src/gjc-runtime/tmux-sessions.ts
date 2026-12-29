@@ -3,7 +3,8 @@ import * as crypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { Process, verifyOwnerOnlyPathSecurity as verifyOwnerOnlyPathSecurityFn } from "@gajae-code/natives";
+import type { Process } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
@@ -108,19 +109,6 @@ import {
 	listGjcTmuxProviderAuthoritiesSync,
 } from "./tmux-provider-context";
 import { buildWindowsPowerShellInnerCommand } from "./windows-powershell-command";
-
-interface TmuxSessionsNativeBindings {
-	verifyOwnerOnlyPathSecurity: typeof verifyOwnerOnlyPathSecurityFn;
-}
-
-let tmuxSessionsNativeBindingsCache: TmuxSessionsNativeBindings | undefined;
-
-function getTmuxSessionsNativeBindings(): TmuxSessionsNativeBindings {
-	if (!tmuxSessionsNativeBindingsCache) {
-		tmuxSessionsNativeBindingsCache = require("@gajae-code/natives") as TmuxSessionsNativeBindings;
-	}
-	return tmuxSessionsNativeBindingsCache;
-}
 
 export interface ManagedTmuxLaunchSpec {
 	childSessionId: string;
@@ -2154,7 +2142,7 @@ function proveCooperativeSupervisorBinding(identity: ExactOwnerIdentity): Manage
 	// The generation's own index names its one binding, so retained history of
 	// earlier generations in the shared lifecycle root never bounds discovery.
 	const paths = lifecyclePaths(identity.stateDir, identity.sessionId, identity.generation);
-	if (!getTmuxSessionsNativeBindings().verifyOwnerOnlyPathSecurity(paths.root, "directory").ok)
+	if (!piNatives.verifyOwnerOnlyPathSecurity(paths.root, "directory").ok)
 		throw new Error("managed_owner_binding_untrusted");
 	try {
 		fsSync.lstatSync(paths.supervisorIndexFile);

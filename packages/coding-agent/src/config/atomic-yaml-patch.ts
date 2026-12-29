@@ -3,31 +3,12 @@ import * as nodeCrypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type {
-	exactReplacePath as exactReplacePathFn,
-	exactUnlink as exactUnlinkFn,
-	NativeExactFileIdentity,
-	NativeExactUnlinkResult,
-	NativeNoReplaceResult,
-} from "@gajae-code/natives";
+import type { NativeExactFileIdentity, NativeExactUnlinkResult, NativeNoReplaceResult } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { isCompiledBinary } from "@gajae-code/utils/env";
 import { YAML } from "bun";
 import type { AtomicYamlNativeWorkerRequest, AtomicYamlNativeWorkerResponse } from "./atomic-yaml-patch-worker";
 import { withFileLock } from "./file-lock";
-
-interface AtomicYamlNativeBindings {
-	exactReplacePath: typeof exactReplacePathFn;
-	exactUnlink: typeof exactUnlinkFn;
-}
-
-let atomicYamlNativeBindingsCache: AtomicYamlNativeBindings | undefined;
-
-function getAtomicYamlNativeBindings(): AtomicYamlNativeBindings {
-	if (!atomicYamlNativeBindingsCache) {
-		atomicYamlNativeBindingsCache = require("@gajae-code/natives") as AtomicYamlNativeBindings;
-	}
-	return atomicYamlNativeBindingsCache;
-}
 
 export interface AtomicYamlExpectedPrecondition {
 	path: string;
@@ -1022,7 +1003,7 @@ async function writeAtomicYaml(
 						// single-component quarantine destination (authority survives
 						// a post-detach crash); the placeholder is exchanged into it
 						// and cleaned up within the same protocol.
-						const removed = getAtomicYamlNativeBindings().exactUnlink(configPath, {
+						const removed = piNatives.exactUnlink(configPath, {
 							...publishedIdentity,
 							quarantineName: `.${path.basename(configPath)}.${process.pid}.${nodeCrypto.randomUUID()}.quarantine`,
 						});
@@ -1076,7 +1057,7 @@ async function writeAtomicYaml(
 							if (restoreIdentity === null) {
 								throw new Error("staged restore disappeared");
 							}
-							const replaced = getAtomicYamlNativeBindings().exactReplacePath(
+							const replaced = piNatives.exactReplacePath(
 								restoreTemp,
 								configPath,
 								restoreIdentity,

@@ -1,4 +1,4 @@
-import type * as BunFfi from "bun:ffi";
+import * as BunFfi from "bun:ffi";
 import { readFileSync } from "node:fs";
 
 interface DarwinLibSystemHandle {
@@ -7,17 +7,11 @@ interface DarwinLibSystemHandle {
 	};
 }
 
-let bunFfiModule: typeof BunFfi | undefined;
 let darwinLibSystem: DarwinLibSystemHandle | undefined;
-
-function getBunFfi(): typeof BunFfi {
-	bunFfiModule ??= require("bun:ffi") as typeof BunFfi;
-	return bunFfiModule;
-}
 
 function getDarwinLibSystem(): DarwinLibSystemHandle {
 	if (!darwinLibSystem) {
-		const { dlopen, FFIType } = getBunFfi();
+		const { dlopen, FFIType } = BunFfi;
 		darwinLibSystem = dlopen("/usr/lib/libSystem.B.dylib", {
 			getenv: { args: [FFIType.cstring], returns: FFIType.cstring },
 		}) as DarwinLibSystemHandle;
@@ -84,7 +78,7 @@ export function exportedEnvValue(name: string): string | undefined | null {
  */
 function windowsStartupEnvValue(name: string): string | undefined | null {
 	try {
-		const { dlopen, ptr } = getBunFfi();
+		const { dlopen, ptr } = BunFfi;
 		const kernel32 = dlopen("kernel32.dll", {
 			GetEnvironmentVariableW: { args: ["ptr", "ptr", "u32"], returns: "u32" },
 			GetLastError: { args: [], returns: "u32" },

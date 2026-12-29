@@ -2,32 +2,12 @@ import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type {
-	exactUnlink as exactUnlinkFn,
-	linkNoReplacePath as linkNoReplacePathFn,
-	NativeExactFileIdentity,
-	NativeNoReplaceResult,
-	renameNoReplacePath as renameNoReplacePathFn,
-} from "@gajae-code/natives";
+import type { NativeExactFileIdentity, NativeNoReplaceResult } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { compileGjcPluginBundle } from "./compiler";
 import { migrateGjcPluginEntries } from "./migration";
 import { gjcPluginProjectRoot, gjcPluginUserRoot } from "./paths";
 import { GjcPluginLoadError, type GjcPluginRegistry, type GjcPluginRegistryEntry, type GjcPluginScope } from "./types";
-
-interface GjcPluginRegistryNativeBindings {
-	exactUnlink: typeof exactUnlinkFn;
-	linkNoReplacePath: typeof linkNoReplacePathFn;
-	renameNoReplacePath: typeof renameNoReplacePathFn;
-}
-
-let gjcPluginRegistryNativeBindingsCache: GjcPluginRegistryNativeBindings | undefined;
-
-function getGjcPluginRegistryNativeBindings(): GjcPluginRegistryNativeBindings {
-	if (!gjcPluginRegistryNativeBindingsCache) {
-		gjcPluginRegistryNativeBindingsCache = require("@gajae-code/natives") as GjcPluginRegistryNativeBindings;
-	}
-	return gjcPluginRegistryNativeBindingsCache;
-}
 
 const REGISTRY_FILENAME = "registry.json";
 const LOCK_FILENAME = "registry.lock";
@@ -487,7 +467,7 @@ async function evictRegistryLock(lockPath: string, raw: string): Promise<boolean
 	const expectedHash = createHash("sha256").update(raw).digest("hex");
 	if (identity.sha256 !== expectedHash) return false;
 	await RegistryLockTestHooks.beforeEviction?.(lockPath, raw);
-	const result = getGjcPluginRegistryNativeBindings().exactUnlink(lockPath, {
+	const result = piNatives.exactUnlink(lockPath, {
 		...identity,
 		quarantineName: `${LOCK_FILENAME}.evict-${process.pid}-${randomBytes(4).toString("hex")}`,
 	});
@@ -495,7 +475,7 @@ async function evictRegistryLock(lockPath: string, raw: string): Promise<boolean
 }
 
 function publishRegistryLock(stagingPath: string, lockPath: string): NativeNoReplaceResult {
-	const nativeBindings = getGjcPluginRegistryNativeBindings();
+	const nativeBindings = piNatives;
 	let result = nativeBindings.renameNoReplacePath(stagingPath, lockPath);
 	if (
 		!result.ok &&

@@ -1,24 +1,11 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
+import * as piNatives from "@gajae-code/natives";
 
-import type { currentExecutablePath as currentExecutablePathFn } from "@gajae-code/natives";
 import { canonicalEnvKey } from "@gajae-code/utils/env-file";
 
 import internalSourceMarker from "./internal-source-marker-2178.txt" with { type: "file" };
-
-interface BrokerRuntimeNativeBindings {
-	currentExecutablePath: typeof currentExecutablePathFn;
-}
-
-let brokerRuntimeNativeBindingsCache: BrokerRuntimeNativeBindings | undefined;
-
-function getBrokerRuntimeNativeBindings(): BrokerRuntimeNativeBindings {
-	if (!brokerRuntimeNativeBindingsCache) {
-		brokerRuntimeNativeBindingsCache = require("@gajae-code/natives") as BrokerRuntimeNativeBindings;
-	}
-	return brokerRuntimeNativeBindingsCache;
-}
 
 export type SdkInternalAction =
 	| "broker-internal"
@@ -116,7 +103,7 @@ function compiledExecutable(options: SdkInternalRuntimeDescriptorTestOptions): s
 		return regularExecutablePath(path.resolve(execPath), "compiled executable");
 	} catch (error) {
 		if (!isBunVirtualExecutablePath(execPath)) throw error;
-		const currentExecutable = getBrokerRuntimeNativeBindings().currentExecutablePath();
+		const currentExecutable = piNatives.currentExecutablePath();
 		if (!currentExecutable) throw error;
 		return regularExecutablePath(currentExecutable, "compiled executable");
 	}
@@ -206,7 +193,7 @@ function classifiedRuntimeImage(options: SdkInternalRuntimeDescriptorTestOptions
 		return isBunVirtualExecutablePath(execPath) ? undefined : path.resolve(execPath);
 	}
 	if (!isBunVirtualExecutablePath(execPath)) return path.resolve(execPath);
-	const currentExecutable = getBrokerRuntimeNativeBindings().currentExecutablePath();
+	const currentExecutable = piNatives.currentExecutablePath();
 	if (!currentExecutable || isBunVirtualExecutablePath(currentExecutable)) return undefined;
 	return path.resolve(currentExecutable);
 }

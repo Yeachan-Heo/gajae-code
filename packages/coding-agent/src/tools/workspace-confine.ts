@@ -3,12 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
 import { setAgentCliCwdGuard, setCredentialHelperCwd } from "@gajae-code/ai/agent-cli-cwd";
-import type {
-	confinedMkdirAll as confinedMkdirAllFn,
-	confinedOpenRead as confinedOpenReadFn,
-	confinedUnlink as confinedUnlinkFn,
-	confinedWriteFileAtomic as confinedWriteFileAtomicFn,
-} from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import {
 	getAgentDir,
 	getConfigRootDir,
@@ -19,22 +14,6 @@ import {
 } from "@gajae-code/utils";
 import { selectsSpawnedCode } from "@gajae-code/utils/shell-config";
 import { GJC_DIR } from "../gjc-runtime/session-layout";
-
-interface WorkspaceConfineNativeBindings {
-	confinedMkdirAll: typeof confinedMkdirAllFn;
-	confinedOpenRead: typeof confinedOpenReadFn;
-	confinedUnlink: typeof confinedUnlinkFn;
-	confinedWriteFileAtomic: typeof confinedWriteFileAtomicFn;
-}
-
-let workspaceConfineNativeBindingsCache: WorkspaceConfineNativeBindings | undefined;
-
-function getWorkspaceConfineNativeBindings(): WorkspaceConfineNativeBindings {
-	if (!workspaceConfineNativeBindingsCache) {
-		workspaceConfineNativeBindingsCache = require("@gajae-code/natives") as WorkspaceConfineNativeBindings;
-	}
-	return workspaceConfineNativeBindingsCache;
-}
 
 /**
  * Host directories a confined shell may read: the OS, developer tools, and system-wide
@@ -297,7 +276,7 @@ export class WorkspaceConfinement {
 			);
 		}
 		const fd = this.#native(candidate, () =>
-			getWorkspaceConfineNativeBindings().confinedOpenRead(target.root.realPath, target.root.id, target.relative),
+			piNatives.confinedOpenRead(target.root.realPath, target.root.id, target.relative),
 		);
 		try {
 			// Opening /dev/fd/N duplicates the already-open file; it does not walk
@@ -331,30 +310,20 @@ export class WorkspaceConfinement {
 		const target = await this.#requireWritable(candidate, true);
 		const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : Buffer.from(content);
 		this.#native(candidate, () =>
-			getWorkspaceConfineNativeBindings().confinedWriteFileAtomic(
-				target.root.realPath,
-				target.root.id,
-				target.relative,
-				bytes,
-				true,
-			),
+			piNatives.confinedWriteFileAtomic(target.root.realPath, target.root.id, target.relative, bytes, true),
 		);
 	}
 
 	/** Remove a file. A final symlink is removed itself; its target is untouched. */
 	async unlink(candidate: string): Promise<void> {
 		const target = await this.#requireWritable(candidate, false);
-		this.#native(candidate, () =>
-			getWorkspaceConfineNativeBindings().confinedUnlink(target.root.realPath, target.root.id, target.relative),
-		);
+		this.#native(candidate, () => piNatives.confinedUnlink(target.root.realPath, target.root.id, target.relative));
 	}
 
 	/** Create a directory and any missing ancestors. */
 	async mkdir(candidate: string): Promise<void> {
 		const target = await this.#requireWritable(candidate, true);
-		this.#native(candidate, () =>
-			getWorkspaceConfineNativeBindings().confinedMkdirAll(target.root.realPath, target.root.id, target.relative),
-		);
+		this.#native(candidate, () => piNatives.confinedMkdirAll(target.root.realPath, target.root.id, target.relative));
 	}
 
 	/**

@@ -8,25 +8,12 @@
  * Rules may also carry `astCondition` ast-grep patterns, which are evaluated
  * against the source a write/edit tool call introduces, before it executes.
  */
+
 import * as path from "node:path";
-import type { AstMatchStrictness as AstMatchStrictnessEnum, astMatch as astMatchFn } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
 import type { Rule } from "../capability/rule";
 import type { TtsrSettings } from "../config/settings";
-
-interface TtsrNativeBindings {
-	AstMatchStrictness: typeof AstMatchStrictnessEnum;
-	astMatch: typeof astMatchFn;
-}
-
-let ttsrNativeBindingsCache: TtsrNativeBindings | undefined;
-
-function getTtsrNativeBindings(): TtsrNativeBindings {
-	if (!ttsrNativeBindingsCache) {
-		ttsrNativeBindingsCache = require("@gajae-code/natives") as TtsrNativeBindings;
-	}
-	return ttsrNativeBindingsCache;
-}
 
 export type TtsrMatchSource = "text" | "thinking" | "tool";
 
@@ -698,7 +685,7 @@ export class TtsrManager {
 		signal?: AbortSignal,
 	): Promise<boolean> {
 		try {
-			const { AstMatchStrictness, astMatch } = getTtsrNativeBindings();
+			const { AstMatchStrictness, astMatch } = piNatives;
 			const result = await astMatch({
 				patterns,
 				source,

@@ -2,34 +2,11 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import type {
-	exactUnlink as exactUnlinkFn,
-	Process as NativeProcess,
-	putResidentCacheBlob as putResidentCacheBlobFn,
-	removeTreeNoFollow as removeTreeNoFollowFn,
-	sweepResidentCacheRoot as sweepResidentCacheRootFn,
-} from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { isEnoent, logger, postmortem } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { readLinuxProcStartTimeSync } from "../gjc-runtime/linux-proc";
 import { PS_COMMAND } from "../utils/ps-command";
-
-interface BlobStoreNativeBindings {
-	exactUnlink: typeof exactUnlinkFn;
-	Process: typeof NativeProcess;
-	putResidentCacheBlob: typeof putResidentCacheBlobFn;
-	removeTreeNoFollow: typeof removeTreeNoFollowFn;
-	sweepResidentCacheRoot: typeof sweepResidentCacheRootFn;
-}
-
-let blobStoreNativeBindingsCache: BlobStoreNativeBindings | undefined;
-
-function getBlobStoreNativeBindings(): BlobStoreNativeBindings {
-	if (!blobStoreNativeBindingsCache) {
-		blobStoreNativeBindingsCache = require("@gajae-code/natives") as BlobStoreNativeBindings;
-	}
-	return blobStoreNativeBindingsCache;
-}
 
 const BLOB_PREFIX = "blob:sha256:";
 const CANONICAL_BLOB_NAME = /^[0-9a-f]{64}$/;
@@ -323,7 +300,7 @@ function residentCacheUtcProcessStart(pid: number): ResidentCacheProcessStart {
 	if (process.platform === "darwin") {
 		let startTimeMs: number | null = null;
 		try {
-			startTimeMs = getBlobStoreNativeBindings().Process.startTimeUtcMs(pid);
+			startTimeMs = piNatives.Process.startTimeUtcMs(pid);
 		} catch {
 			// An unavailable process-start source cannot prove PID reuse.
 		}
@@ -539,7 +516,7 @@ function removeResidentCacheTreeNoFollow(pathname: string): void {
 		fs.unlinkSync === unmockedUnlinkSync &&
 		fs.rmdirSync === unmockedRmdirSync
 	) {
-		const removed = getBlobStoreNativeBindings().removeTreeNoFollow(pathname);
+		const removed = piNatives.removeTreeNoFollow(pathname);
 		if (removed.ok) return;
 		if (removed.code !== "unsupported_platform") {
 			throw new Error(removed.message ?? removed.code ?? "remove_tree_no_follow failed");
@@ -800,13 +777,7 @@ export async function sweepResidentCacheRoot(root: string, options: ResidentCach
 					if (rel.length > 0 && !rel.includes(path.sep)) ownedNames.push(rel);
 				}
 			}
-			const swept = getBlobStoreNativeBindings().sweepResidentCacheRoot(
-				root,
-				uid,
-				ownedNames,
-				maxDirectories,
-				maxDurationMs,
-			);
+			const swept = piNatives.sweepResidentCacheRoot(root, uid, ownedNames, maxDirectories, maxDurationMs);
 			if (swept.ok) return;
 			if (swept.code !== "unsupported_platform") {
 				logger.debug("Resident cache GC sweep skipped", { root, code: swept.code, error: swept.message });
@@ -1087,7 +1058,7 @@ function removeNewResidentCacheBlob(blobPath: string, expected: fs.Stats): void 
 function putResidentCacheBlobSync(dir: string, data: Buffer): BlobPutResult {
 	if (process.platform !== "win32" && fs.openSync === unmockedOpenSync) {
 		const uid = residentCacheOwnerUid(dir);
-		const result = getBlobStoreNativeBindings().putResidentCacheBlob(dir, data, uid);
+		const result = piNatives.putResidentCacheBlob(dir, data, uid);
 		if (result.ok && result.hash) {
 			return makeBlobPutResult(result.hash, path.join(dir, result.hash));
 		}
@@ -2003,7 +1974,7 @@ export async function removeCanonicalBlob(
 	if (options.beforeUnlink && !(await options.beforeUnlink())) {
 		return { removed: false, reason: "blob_reference_evidence_changed" };
 	}
-	const removed = getBlobStoreNativeBindings().exactUnlink(entry.path, {
+	const removed = piNatives.exactUnlink(entry.path, {
 		dev: entry.dev,
 		ino: entry.ino,
 		nlink: entry.nlink,

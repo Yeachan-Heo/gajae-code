@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { exactUnlink as exactUnlinkFn, NativeExactFileIdentity } from "@gajae-code/natives";
+import type { NativeExactFileIdentity } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { INHERITED_CONTEXT_INSTALL_V1, INHERITED_CONTEXT_INSTALL_V2 } from "../inherited-context";
 import { TURN_PROMPT_CORRELATION_CAPABILITY } from "../prompt-status";
 import {
@@ -15,19 +16,6 @@ import {
 } from "./host";
 import type { SessionSdkTransport } from "./session-runtime";
 import type { SdkFrame } from "./types";
-
-interface WebSocketTransportNativeBindings {
-	exactUnlink: typeof exactUnlinkFn;
-}
-
-let webSocketTransportNativeBindingsCache: WebSocketTransportNativeBindings | undefined;
-
-function getWebSocketTransportNativeBindings(): WebSocketTransportNativeBindings {
-	if (!webSocketTransportNativeBindingsCache) {
-		webSocketTransportNativeBindingsCache = require("@gajae-code/natives") as WebSocketTransportNativeBindings;
-	}
-	return webSocketTransportNativeBindingsCache;
-}
 
 /** The attachment reader of every endpoint this process serves through this transport, by session id. */
 const servingEndpoints = new Map<string, () => number>();
@@ -147,7 +135,7 @@ export async function createSdkWebSocketTransport(
 	const removeEndpoint = async (): Promise<void> => {
 		if (!endpointIdentity) return;
 		try {
-			const removal = getWebSocketTransportNativeBindings().exactUnlink(endpointFile, endpointIdentity);
+			const removal = piNatives.exactUnlink(endpointFile, endpointIdentity);
 			if (removal.ok) {
 				endpointIdentity = undefined;
 				return;
