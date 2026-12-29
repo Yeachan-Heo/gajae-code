@@ -117,6 +117,7 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact worker
 	it.serial("bounds in-flight reads without queuing and delivers both admitted results", async () => {
 		const { parent, binding } = await setup();
 		const signal = AbortSignal.timeout(5000);
+		expect(await readCommittedArtifactAsync(parent, binding, 1, signal)).toBeNull();
 		const left = readCommittedArtifactAsync(parent, binding, 0, signal);
 		const right = readCommittedArtifactAsync(parent, binding, 2, signal);
 		const extra = readCommittedArtifactAsync(parent, binding, 1, signal);
@@ -143,11 +144,31 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact worker
 		await replaceLeaf(path.join(shard, "0.ref"), encoded.references.get(0)!);
 		await replaceLeaf(path.join(shard, "0.commit"), encoded.commit);
 		const before = snapshotOwnerRecovery(parent.dir);
-		await expect(readCommittedArtifactAsync(parent, binding, 0, new AbortController().signal)).rejects.toBeInstanceOf(
-			Error,
+		await expect(readCommittedArtifactAsync(parent, binding, 0, new AbortController().signal)).rejects.toThrow(
+			"artifact_group_read_refused",
 		);
 		expect(snapshotOwnerRecovery(parent.dir)).toEqual(before);
 	});
+
+	it.serial(
+		"selects the source worker outside the checkout despite PI_COMPILED",
+		async () => {
+			const { parent } = await setup();
+			const child = Bun.spawn(
+				[process.execPath, "--no-env-file", path.join(import.meta.dir, "fixtures/artifact-group-read-source.ts")],
+				{
+					cwd: parent.dir,
+					env: { ...process.env, PI_COMPILED: "true" },
+					stdout: "ignore",
+					stderr: "pipe",
+					timeout: 10000,
+				},
+			);
+			const [exit, stderr] = await Promise.all([child.exited, child.stderr.text()]);
+			expect(exit, stderr).toBe(0);
+		},
+		15000,
+	);
 
 	for (const preAborted of [false, true]) {
 		it.serial(`propagates the caller abort reason (preAborted=${preAborted})`, async () => {
@@ -170,7 +191,7 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact worker
 		// parent must revalidate its authority after the first await.
 		const pending = readCommittedArtifactAsync(parent, binding, 0, new AbortController().signal);
 		parent.close();
-		await expect(pending).rejects.toBeInstanceOf(Error);
+		await expect(pending).rejects.toThrow("artifact_read_authority_changed");
 		expect(snapshotOwnerRecovery(parent.dir)).toEqual(before);
 	});
 
@@ -188,7 +209,7 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact worker
 			// Replace the marker at the first post-dispatch point, before any await.
 			const pending = readCommittedArtifactAsync(parent, binding, 0, new AbortController().signal);
 			fs.writeFileSync(marker(parent, binding), OTHER_GENERATION);
-			await expect(pending).rejects.toBeInstanceOf(Error);
+			await expect(pending).rejects.toThrow(/artifact_group_read_refused|artifact_read_authority_changed/);
 			expect(snapshotOwnerRecovery(parent.dir)).toEqual(before);
 		});
 	}
