@@ -628,18 +628,31 @@ export function inspectPrivateArtifactAttempt(
 	generation: string,
 	attemptId: string,
 ): ArtifactGroupInspection | { readonly status: "unknown" } {
+	return (
+		inspectPrivateArtifactEvidence(parent, witness, sessionId, generation, attemptId)?.result ?? { status: "unknown" }
+	);
+}
+
+/** Keep the verified ticket generation for a separate transcript decision. No ticket bytes escape. */
+export function inspectPrivateArtifactEvidence(
+	parent: ManagedSessionDescendantStore,
+	witness: ManagedSessionDescendantStore,
+	sessionId: string,
+	generation: string,
+	attemptId: string,
+) {
 	try {
 		const scope = privateAttemptScope(sessionId, generation, attemptId);
 		const issuance = issuanceIdentity(witness);
 		const binding = readArtifactSessionReceipt(parent, witness, sessionId);
-		if (binding.generation !== generation || issuanceIdentity(witness) !== issuance) return { status: "unknown" };
+		if (binding.generation !== generation || issuanceIdentity(witness) !== issuance) return;
 		const { key, name } = intentAddress(scope);
 		const root = witness.inspectArtifactBucket(key);
-		if (!root) return { status: "unknown" };
+		if (!root) return;
 		const bucket = readOnlyChild(witness, root);
 		try {
 			const proof = readLeafState(bucket, name, TICKET_BYTES);
-			if (!proof || proof.bytes.length !== TICKET_BYTES) return { status: "unknown" };
+			if (!proof || proof.bytes.length !== TICKET_BYTES) return;
 			const { bytes } = proof;
 			const ticket = {
 				generation,
@@ -647,16 +660,24 @@ export function inspectPrivateArtifactAttempt(
 				manifestSha256: bytes.toString("hex", GROUP_END, MANIFEST_END),
 				journalKey: bytes.toString("hex", MANIFEST_END, KEY_END),
 			};
-			if (!crypto.timingSafeEqual(encodePrivateTicket(scope, issuance, ticket), bytes)) return { status: "unknown" };
+			if (!crypto.timingSafeEqual(encodePrivateTicket(scope, issuance, ticket), bytes)) return;
 			const result = inspectJournaledArtifactGroupReadOnly(parent, binding, ticket);
 			verifyPrivateTicket(witness, bucket, scope, issuance, proof);
 			verifyReadOnlyArtifactNamespace(parent, binding);
-			return result;
+			return {
+				result,
+				scope,
+				issuance,
+				ticketFingerprint: proof.fingerprint,
+				key,
+				root,
+				decisionName: name.replace(/\.intent$/, ".commit"),
+			};
 		} finally {
 			bucket.close();
 		}
 	} catch {
-		return { status: "unknown" };
+		return;
 	}
 }
 
