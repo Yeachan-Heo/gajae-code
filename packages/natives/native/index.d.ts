@@ -3726,7 +3726,7 @@ export declare function windowsOrdinalCaseFold(value: string): string
  * Read-only proof for a retained Windows file or directory. A zero-length
  * default stream alone cannot establish that there is no remaining payload.
  */
-export declare function windowsPayloadAbsent(path: string, directory: boolean): boolean
+export declare function windowsPayloadAbsentExpected(path: string, dev: bigint, ino: bigint, directory: boolean): boolean
 
 /** Profiling results returned to JavaScript. */
 export interface WorkProfile {

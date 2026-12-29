@@ -1,6 +1,6 @@
 import { afterEach, expect, test, vi } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -687,6 +687,26 @@ test("managed replay never adopts an empty replacement at the original transcrip
 	expect(await fs.readFile(spill, "utf8")).toBe("keep");
 }, 30000);
 
+test.skipIf(process.platform !== "win32").each(["", "nested"])(
+	"explicit deletion refuses untracked directory streams before retirement (%s)",
+	async relative => {
+		const { file, sessionId } = await transcript();
+		const root = file.slice(0, -6);
+		const directory = path.join(root, relative);
+		await fs.mkdir(directory, { recursive: true });
+		const stream = `${directory}:retained`;
+		await fs.writeFile(stream, "keep");
+		const original = await Bun.file(file).text();
+		const remove = () => deleteEmbeddedSession(file, { expectedSessionId: sessionId });
+		await expect(remove()).rejects.toThrow("named_stream_unsupported");
+		expect(await fs.readFile(stream, "utf8")).toBe("keep");
+		expect(await Bun.file(file).text()).toBe(original);
+		await fs.unlink(stream);
+		await remove();
+		expect(await exists(file)).toBe(false);
+	},
+);
+
 test("explicit absent-path deletion still removes stale artifacts and sidecars without touching unrelated siblings", async () => {
 	const { file, sessionId } = await transcript();
 	const artifactsDir = file.slice(0, -6);
@@ -1167,6 +1187,89 @@ test("explicit exact deletion retry after success is an idempotent no-op for rec
 	expect(await fs.readFile(artifact, "utf8")).toBe("successor artifact");
 	expect(await fs.readFile(sidecar, "utf8")).toBe("successor sidecar");
 });
+
+test.each([false, true])("a failed member release cannot authorize another append (buffered=%s)", async buffered => {
+	const { cwd } = await transcript();
+	const storage = new FileSessionStorage();
+	const file = path.join(cwd, "Ος.jsonl");
+	let blockRelease = true;
+	const acquired: string[] = [];
+	const open = buffered ? storage.openBufferedWriter.bind(storage) : storage.openWriter.bind(storage);
+	const writer = open(file, {
+		appendLock: pathname => {
+			const handle = storage.acquireExclusiveLockSync(pathname);
+			if (!handle) return undefined;
+			acquired.push(pathname);
+			return {
+				releaseSync() {
+					if (pathname === acquired[0] && blockRelease) throw new Error("member release failed");
+					handle.releaseSync();
+				},
+			};
+		},
+	});
+	try {
+		writer.writeLineSync("first");
+		if (buffered) await writer.fsync();
+		expect(acquired).toHaveLength(process.platform === "win32" ? 2 : 1);
+		expect(acquired.filter(existsSync)).toEqual([acquired[0]!]);
+		expect(() => writer.writeLineSync("second")).toThrow("append_lock_release_pending");
+		expect(await Bun.file(file).text()).toBe("first");
+	} finally {
+		blockRelease = false;
+		writer.closeSync();
+	}
+	expect(acquired.some(existsSync)).toBe(false);
+});
+
+test("publication retains the literal append lock while also covering Windows ordinal aliases", async () => {
+	const { cwd } = await transcript();
+	const storage = new FileSessionStorage();
+	const name = "Ος.jsonl";
+	const file = path.join(cwd, name);
+	const parent = realpathSync.native(cwd);
+	const directory = prepareRuntimeLockDirectory("append-locks").path;
+	const key = (base: string) =>
+		path.join(directory, `gjc-${createHash("sha256").update(path.join(parent, base)).digest("hex")}.append-lock`);
+	const literal = key(name.toLowerCase());
+	const ordinal = key("οσ.jsonl");
+	const lock = storage.acquireTranscriptPublicationLockSync(file);
+	try {
+		expect(existsSync(literal)).toBe(true);
+		expect(existsSync(ordinal)).toBe(process.platform === "win32");
+	} finally {
+		lock.releaseSync();
+	}
+	expect(existsSync(literal)).toBe(false);
+	expect(existsSync(ordinal)).toBe(false);
+});
+
+test.skipIf(process.platform !== "win32").each([0, 1, 2])(
+	"an interrupted second Windows lock acquisition releases the first (release failures=%d)",
+	async failures => {
+		const { cwd } = await transcript();
+		const storage = new FileSessionStorage();
+		const acquire = storage.acquireExclusiveLockSync.bind(storage);
+		const paths: string[] = [];
+		using _lock = vi.spyOn(storage, "acquireExclusiveLockSync").mockImplementation(pathname => {
+			paths.push(pathname);
+			if (paths.length === 2) throw new Error("interrupted lock acquisition");
+			const handle = acquire(pathname);
+			if (!handle) return undefined;
+			return {
+				releaseSync() {
+					if (failures-- > 0) throw new Error("rollback failed");
+					handle.releaseSync();
+				},
+			};
+		});
+		const lock = () => storage.acquireTranscriptPublicationLockSync(path.join(cwd, "Ος.jsonl"));
+		expect(lock).toThrow(failures === 2 ? "rollback failed" : "interrupted lock acquisition");
+		expect(paths).toEqual([...paths].sort());
+		lock().releaseSync();
+		expect(paths.some(existsSync)).toBe(false);
+	},
+);
 
 test("absent-path artifact cleanup and managed fresh publication serialize on the canonical path lock", async () => {
 	const { agentDir, cwd, file, sessionId } = await transcript();

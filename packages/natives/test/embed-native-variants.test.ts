@@ -62,7 +62,7 @@ describe("embed native variant selection", () => {
 			publishLinkedFileNoReplace: () => ({}),
 			publishLinkedFileNoReplaceAsync: () => ({}),
 			exactUnlinkRetained: () => ({}),
-			windowsPayloadAbsent: () => false,
+			windowsPayloadAbsentExpected: () => false,
 			RecoveryFsRoot: class {
 				renameManagedFileNoReplaceAsync() {
 					return Promise.resolve();
@@ -74,9 +74,13 @@ describe("embed native variant selection", () => {
 		expect(missingRequiredAddonExports({ ...addon, exactUnlinkRetained: undefined })).toEqual([
 			"exactUnlinkRetained",
 		]);
-		expect(missingRequiredAddonExports({ ...addon, windowsPayloadAbsent: undefined })).toEqual([
-			"windowsPayloadAbsent",
-		]);
+		expect(
+			missingRequiredAddonExports({
+				...addon,
+				windowsPayloadAbsentExpected: undefined,
+				windowsPayloadAbsent: () => false,
+			}),
+		).toEqual(["windowsPayloadAbsentExpected"]);
 	});
 
 	it("selects only the rebuilt variant for implicit embedding after a version bump", async () => {

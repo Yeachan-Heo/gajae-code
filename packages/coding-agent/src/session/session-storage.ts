@@ -101,9 +101,16 @@ function foldedTranscriptName(transcriptPath: string): string {
  * when two first openers cannot learn its on-disk spelling; on a case-sensitive volume
  * it only lets two names differing in case share a lock, which merely serializes them.
  */
-function transcriptLockIdentity(transcriptPath: string): string {
+function transcriptLockNames(transcriptPath: string): string[] {
 	const resolved = path.resolve(transcriptPath);
-	return path.join(fs.realpathSync.native(path.dirname(resolved)), foldedTranscriptName(resolved));
+	const parent = fs.realpathSync.native(path.dirname(resolved));
+	const folded = foldedTranscriptName(resolved);
+	const name = (base: string) =>
+		`gjc-${createHash("sha256").update(path.join(parent, base)).digest("hex")}.append-lock`;
+	// Older writers lock the literal basename lowercased by JS. On Windows
+	// retain that lock alongside the ordinal alias lock when the keys differ.
+	const literal = path.basename(resolved).toLowerCase();
+	return literal === folded ? [name(folded)] : [name(folded), name(literal)].sort();
 }
 
 /**
@@ -142,7 +149,7 @@ export interface RuntimeLockDirectory {
 
 /** A prepared append-lock path plus the identities of `.gjc`, `runtime`, and `append-locks`. */
 interface AppendLockTarget {
-	readonly lockPath: string;
+	readonly lockPaths: readonly string[];
 	readonly directories: readonly DirectoryIdentity[];
 }
 
@@ -225,10 +232,7 @@ export function prepareRuntimeLockDirectory(
 function prepareAppendLockTarget(transcriptPath: string): AppendLockTarget {
 	const directory = prepareRuntimeLockDirectory("append-locks");
 	return {
-		lockPath: path.join(
-			directory.path,
-			`gjc-${createHash("sha256").update(transcriptLockIdentity(transcriptPath)).digest("hex")}.append-lock`,
-		),
+		lockPaths: transcriptLockNames(transcriptPath).map(name => path.join(directory.path, name)),
 		directories: directory.directories,
 	};
 }
@@ -243,22 +247,69 @@ export function acquireTranscriptAppendLockSync(
 	transcriptPath: string,
 ): SessionStorageExclusiveLock | undefined {
 	if (!storage.acquireExclusiveLockSync) return undefined;
-	const target = prepareAppendLockTarget(transcriptPath);
+	return acquirePreparedAppendLock(
+		prepareAppendLockTarget(transcriptPath),
+		storage.acquireExclusiveLockSync.bind(storage),
+	);
+}
+
+// Acquisition can fail before a writer receives a handle to close. Keep only
+// failed rollbacks so the next acquisition can release this process's own lock.
+const pendingAppendLockRollbacks = new Map<string, SessionStorageExclusiveLock>();
+
+function rollbackAppendLock(pathname: string, handle: SessionStorageExclusiveLock): void {
+	try {
+		handle.releaseSync();
+	} catch {
+		pendingAppendLockRollbacks.set(pathname, handle);
+		handle.releaseSync();
+		pendingAppendLockRollbacks.delete(pathname);
+	}
+}
+
+function acquirePreparedAppendLock(
+	target: AppendLockTarget,
+	acquire: (pathname: string) => SessionStorageExclusiveLock | undefined,
+): SessionStorageExclusiveLock {
 	assertAppendLockTargetUnchanged(target);
 	const deadline = Date.now() + 5_000;
-	for (;;) {
-		const handle = storage.acquireExclusiveLockSync(target.lockPath);
-		if (handle) {
-			try {
-				assertAppendLockTargetUnchanged(target);
-			} catch (error) {
-				handle.releaseSync();
-				throw error;
-			}
-			return handle;
+	const take = (pathname: string): SessionStorageExclusiveLock => {
+		const pending = pendingAppendLockRollbacks.get(pathname);
+		if (pending) {
+			pending.releaseSync();
+			pendingAppendLockRollbacks.delete(pathname);
 		}
-		if (Date.now() >= deadline) throw new Error("exclusive_lock_acquire_timeout");
-		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+		for (;;) {
+			const handle = acquire(pathname);
+			if (handle) {
+				try {
+					assertAppendLockTargetUnchanged(target);
+					return handle;
+				} catch (error) {
+					rollbackAppendLock(pathname, handle);
+					throw error;
+				}
+			}
+			if (Date.now() >= deadline) throw new Error("exclusive_lock_acquire_timeout");
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+		}
+	};
+	const first = take(target.lockPaths[0]!);
+	if (!target.lockPaths[1]) return first;
+	try {
+		const second = take(target.lockPaths[1]);
+		return {
+			releaseSync() {
+				try {
+					second.releaseSync();
+				} finally {
+					first.releaseSync();
+				}
+			},
+		};
+	} catch (error) {
+		rollbackAppendLock(target.lockPaths[0]!, first);
+		throw error;
 	}
 }
 
@@ -1721,11 +1772,33 @@ function retainedTreeDoesNotExpandAuthority(
 	return normalizeRetainedArtifactTree(expected, retained) !== undefined;
 }
 
-function retainedTreeHasNoPayload(snapshot: NativeDirectoryTreeSnapshot): boolean {
+// The tree snapshot has no authority over named directory streams. Do not
+// detach such a tree or certify it empty merely because the files were scrubbed.
+function assertDirectoryStreamsAbsent(root: string, tree: NativeDirectoryTreeSnapshot): void {
+	if (process.platform !== "win32") return;
+	for (const entry of tree.entries) {
+		if (entry.kind !== "directory") continue;
+		const directory = path.join(root, entry.relativePath);
+		if (!nativeSessionStorage().windowsPayloadAbsentExpected(directory, BigInt(entry.dev), BigInt(entry.ino), true))
+			throw new SessionDeleteVerificationError("artifacts", "Artifact directory streams are not proven empty");
+	}
+}
+
+function retainedTreeHasNoPayload(root: string, snapshot: NativeDirectoryTreeSnapshot): boolean {
+	assertDirectoryStreamsAbsent(root, snapshot);
 	return snapshot.entries.every(
 		entry =>
 			entry.kind === "directory" ||
-			(entry.kind === "file" && entry.size === "0" && entry.sha256 === EMPTY_PAYLOAD_SHA256),
+			(entry.kind === "file" &&
+				entry.size === "0" &&
+				entry.sha256 === EMPTY_PAYLOAD_SHA256 &&
+				(process.platform !== "win32" ||
+					nativeSessionStorage().windowsPayloadAbsentExpected(
+						path.join(root, entry.relativePath),
+						BigInt(entry.dev),
+						BigInt(entry.ino),
+						false,
+					))),
 	);
 }
 
@@ -1780,7 +1853,7 @@ function scrubExplicitWindowsTree(
 	if (
 		proof.entries.length !== tree.entries.length ||
 		!artifactTreeReplayCompatible(proof, tree) ||
-		!retainedTreeHasNoPayload(proof)
+		!retainedTreeHasNoPayload(detached, proof)
 	)
 		throw new SessionDeleteVerificationError("artifacts", "Missing retained artifact tree proof");
 }
@@ -2368,6 +2441,7 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	#expectedAppend: ManagedFileSnapshot["identity"] | undefined;
 	#appendLockTarget: AppendLockTarget | undefined;
 	#appendLockHandle: SessionStorageExclusiveLock | undefined;
+	#insideAppendOperation = false;
 	#descriptorLockHeld = false;
 	#failedWriteStat: SessionStorageStat | undefined;
 	#failedWriteBaseStat: SessionStorageStat | undefined;
@@ -2449,6 +2523,7 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	#assertOpen(): void {
 		if (this.#closeState !== "open") throw this.#nonOpenWriteError();
 		if (this.#error) throw this.#error;
+		if (this.#appendLockHandle && !this.#insideAppendOperation) throw new Error("append_lock_release_pending");
 	}
 
 	#asBuffer(bytes: Uint8Array): Buffer {
@@ -2496,7 +2571,7 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	 * itself failed before the transcript was touched.
 	 */
 	#withAppendLockSync<T>(operation: () => T): T {
-		if (this.#appendLockHandle || this.#descriptorLockHeld) return operation();
+		if (this.#insideAppendOperation) return operation();
 		this.#failedWriteStat = undefined;
 		this.#failedWriteBaseStat = undefined;
 		this.#failedWriteUnderLock = false;
@@ -2513,27 +2588,10 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 		const target = appendLock && this.#appendLockTarget ? this.#appendLockTarget : undefined;
 		let lockReady = false;
 		try {
-			if (target && appendLock) {
-				assertAppendLockTargetUnchanged(target);
-				const deadline = Date.now() + 5_000;
-				for (;;) {
-					const handle = appendLock(target.lockPath);
-					if (handle) {
-						// A swap between the check above and acquisition would leave this lock in a
-						// namespace other writers no longer see; release it and fail closed.
-						try {
-							assertAppendLockTargetUnchanged(target);
-						} catch (error) {
-							handle.releaseSync();
-							throw error;
-						}
-						this.#appendLockHandle = handle;
-						break;
-					}
-					if (Date.now() >= deadline) throw new Error("exclusive_lock_acquire_timeout");
-					Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
-				}
-			}
+			// A failed release can leave only part of the lock set held. It is
+			// cleanup state for closeSync, never authority for a subsequent write.
+			if (this.#appendLockHandle) throw new Error("append_lock_release_pending");
+			if (target && appendLock) this.#appendLockHandle = acquirePreparedAppendLock(target, appendLock);
 			// A cross-runtime writer may use another lock namespace (for example a
 			// different trusted home) or none at all. Native replacement holds an
 			// exclusive flock on the destination inode through validation and exchange;
@@ -2555,6 +2613,7 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 			}
 			this.#lastWriteBaseStat = operationBaseStat;
 			lockReady = true;
+			this.#insideAppendOperation = true;
 			try {
 				const result = operation();
 				// Still under the lock: no serialized writer has appended since this operation, so
@@ -2591,6 +2650,7 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 			}
 			throw error;
 		} finally {
+			this.#insideAppendOperation = false;
 			if (this.#appendLockHandle) {
 				const appendLockHandle = this.#appendLockHandle;
 				for (let attempt = 0; attempt < 2; attempt++) {
@@ -4661,26 +4721,37 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			for (const name of fs.readdirSync(directory)) {
 				if (isSpill(name)) throw pending;
 				if (!isQuarantine(name)) continue;
-				const entry = fs.lstatSync(path.join(directory, name));
+				const entry = fs.lstatSync(path.join(directory, name), { bigint: true });
 				// A zero-length default stream alone says nothing about NTFS named streams.
 				if (
 					!entry.isFile() ||
-					entry.size !== 0 ||
+					entry.size !== 0n ||
 					(process.platform === "win32" &&
-						!nativeSessionStorage().windowsPayloadAbsent(path.join(directory, name), false))
+						!nativeSessionStorage().windowsPayloadAbsentExpected(
+							path.join(directory, name),
+							entry.dev,
+							entry.ino,
+							false,
+						))
 				)
 					throw pending;
 			}
 			for (const candidate of [root, `${root}.removing`]) {
 				if (!derivedPathPresent(candidate)) continue;
 				if (!fs.lstatSync(candidate).isDirectory()) throw pending;
-				const tree = snapshotDirectoryTree(candidate);
+				const result = nativeDirectoryTreeApi().snapshotDirectoryTree(candidate);
+				if (!result.ok || !result.snapshot) throw pending;
 				if (
-					tree.entries.some(
+					result.snapshot.entries.some(
 						entry =>
 							entry.kind !== "directory" ||
 							(process.platform === "win32" &&
-								!nativeSessionStorage().windowsPayloadAbsent(path.join(candidate, entry.relativePath), true)),
+								!nativeSessionStorage().windowsPayloadAbsentExpected(
+									path.join(candidate, entry.relativePath),
+									BigInt(entry.dev),
+									BigInt(entry.ino),
+									true,
+								)),
 					)
 				)
 					throw pending;
@@ -4759,6 +4830,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					});
 				}
 			}
+			if (tree) assertDirectoryStreamsAbsent(root, tree);
 			// Seal after validating all candidates, but before the private plan
 			// can become visible. A seal without a plan grants no deletion rights.
 			sealRetirement();
@@ -4806,6 +4878,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 							"artifacts",
 							"Explicit artifact tree changed since deletion was authorized",
 						);
+					assertDirectoryStreamsAbsent(removalRoot, current);
 					tree = current;
 				}
 				if (transcript) {
@@ -5085,7 +5158,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					"artifacts",
 					"Partial artifact cleanup expanded retained tree authority",
 				);
-			if (!retainedTreeHasNoPayload(retainedTree))
+			if (!retainedTreeHasNoPayload(detachedArtifactsPath, retainedTree))
 				throw new SessionDeleteVerificationError(
 					"artifacts",
 					"Retained artifact tree still contains payload before transcript cleanup",

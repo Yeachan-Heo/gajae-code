@@ -120,13 +120,13 @@ describe("probeWindowsJobMemory", () => {
 		}
 		expect(() => validate({ ...linked, RecoveryFsRoot })).toThrow("exactUnlinkRetained");
 		expect(() => validate({ ...linked, RecoveryFsRoot, exactUnlinkRetained: () => undefined })).toThrow(
-			"windowsPayloadAbsent",
+			"windowsPayloadAbsentExpected",
 		);
 		validate({
 			...linked,
 			RecoveryFsRoot,
 			exactUnlinkRetained: () => undefined,
-			windowsPayloadAbsent: () => false,
+			windowsPayloadAbsentExpected: () => false,
 		});
 	});
 });

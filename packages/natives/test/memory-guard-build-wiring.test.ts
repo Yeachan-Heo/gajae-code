@@ -7,7 +7,7 @@ const publication = {
 	publishLinkedFileNoReplace: () => undefined,
 	publishLinkedFileNoReplaceAsync: () => undefined,
 	exactUnlinkRetained: () => undefined,
-	windowsPayloadAbsent: () => false,
+	windowsPayloadAbsentExpected: () => false,
 	RecoveryFsRoot: class {
 		renameManagedFileNoReplaceAsync() {
 			return Promise.resolve();
@@ -83,7 +83,7 @@ describe("memory-guard native build wiring", () => {
 			"publishLinkedFileNoReplace",
 			"publishLinkedFileNoReplaceAsync",
 			"exactUnlinkRetained",
-			"windowsPayloadAbsent",
+			"windowsPayloadAbsentExpected",
 			"RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync",
 		]);
 	});

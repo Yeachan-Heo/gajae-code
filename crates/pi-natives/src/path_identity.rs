@@ -2367,14 +2367,26 @@ pub fn exact_unlink_direct(
 /// Read-only proof for a retained Windows file or directory. A zero-length
 /// default stream alone cannot establish that there is no remaining payload.
 #[napi]
-pub fn windows_payload_absent(path: String, directory: bool) -> bool {
+pub fn windows_payload_absent_expected(
+	path: String,
+	dev: BigInt,
+	ino: BigInt,
+	directory: bool,
+) -> bool {
 	#[cfg(windows)]
 	{
-		!path.contains('\0') && platform::windows_payload_absent(Path::new(&path), directory)
+		let (false, dev, true) = dev.get_u64() else {
+			return false;
+		};
+		let (false, ino, true) = ino.get_u64() else {
+			return false;
+		};
+		!path.contains('\0')
+			&& platform::windows_payload_absent(Path::new(&path), dev, ino, directory)
 	}
 	#[cfg(not(windows))]
 	{
-		let _ = (path, directory);
+		let _ = (path, dev, ino, directory);
 		false
 	}
 }
@@ -16390,7 +16402,7 @@ mod platform {
 		})
 	}
 
-	pub(super) fn windows_payload_absent(path: &Path, directory: bool) -> bool {
+	pub(super) fn windows_payload_absent(path: &Path, dev: u64, ino: u64, directory: bool) -> bool {
 		if windows_path_names_named_stream(path) {
 			return false;
 		}
@@ -16401,13 +16413,20 @@ mod platform {
 		let Ok(info) = retained_windows_info(handle.target) else {
 			return false;
 		};
-		if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+		let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+		if u64::from(info.dwVolumeSerialNumber) != dev
+			|| file_index != ino
+			|| info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
 			|| (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
 			|| (!directory && retained_windows_size(&info) != 0)
 		{
 			return false;
 		}
-		match list_handle_streams(handle.target) {
+		windows_handle_streams_empty(handle.target, directory)
+	}
+
+	fn windows_handle_streams_empty(handle: HANDLE, directory: bool) -> bool {
+		match list_handle_streams(handle) {
 			Ok(streams) => streams
 				.iter()
 				.all(|(name, size)| is_default_stream_name(name) && *size == 0),
@@ -18728,8 +18747,17 @@ mod platform {
 		if (kind == "directory") != is_directory {
 			return Err("unsupported_entry");
 		}
-		if !is_directory && information.nNumberOfLinks != 1 {
-			return Err("hard_link_unsupported");
+		// Tree snapshots represent only default data. Reject other streams on
+		// the very handle whose identity we record or revalidate before detach.
+		if is_directory {
+			if !windows_handle_streams_empty(handle, true) {
+				return Err("named_stream_unsupported");
+			}
+		} else {
+			if information.nNumberOfLinks != 1 {
+				return Err("hard_link_unsupported");
+			}
+			windows_reject_handle_named_streams(handle)?;
 		}
 		let ino =
 			(u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow);

@@ -62,10 +62,10 @@ describe("native runtime installation", () => {
 				}
 			},
 			exactUnlinkRetained: () => undefined,
-			windowsPayloadAbsent: () => false,
+			windowsPayloadAbsentExpected: () => false,
 		};
 		const { exactUnlinkRetained: _exactUnlinkRetained, ...stale } = currentBindings;
-		const { windowsPayloadAbsent: _windowsPayloadAbsent, ...stalePayloadAbsence } = currentBindings;
+		const { windowsPayloadAbsentExpected: _windowsPayloadAbsentExpected, ...stalePayloadAbsence } = currentBindings;
 
 		expect(() =>
 			validateLoadedBindings(
@@ -77,10 +77,10 @@ describe("native runtime installation", () => {
 		expect(() =>
 			validateLoadedBindings(
 				{ versionSentinelExport: "__piNativesVCurrent", packageVersion: "current" },
-				stalePayloadAbsence,
+				{ ...stalePayloadAbsence, windowsPayloadAbsent: () => false },
 				"stale-payload-absence.node",
 			),
-		).toThrow("windowsPayloadAbsent");
+		).toThrow("windowsPayloadAbsentExpected");
 		expect(() =>
 			validateLoadedBindings(
 				{ versionSentinelExport: "__piNativesVCurrent", packageVersion: "current" },

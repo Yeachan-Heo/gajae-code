@@ -55,7 +55,7 @@ const requiredAddonExports = [
 	"publishLinkedFileNoReplace",
 	"publishLinkedFileNoReplaceAsync",
 	"exactUnlinkRetained",
-	"windowsPayloadAbsent",
+	"windowsPayloadAbsentExpected",
 ] as const;
 
 export function missingRequiredAddonExports(bindings: Record<string, unknown>): string[] {
