@@ -21,6 +21,7 @@ import {
 	DEFAULT_SESSION_RETENTION_MAX_AGE_MS,
 	SessionIndex,
 } from "../src/sdk/broker/session-index";
+import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 import {
 	ensureHostSessionStorageIdentity,
 	HOST_SESSION_STORAGE_MODULE_ENV,
@@ -209,6 +210,7 @@ async function fakeIndexBroker(
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		...(options.hostSessionStorageModule ? { hostSessionStorageModule: options.hostSessionStorageModule } : {}),

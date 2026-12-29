@@ -73,6 +73,7 @@ import {
 	clearBrokerStartupFailureMarker,
 	readBrokerStartupFailureMarker,
 } from "./startup-failure";
+import { SESSION_INDEX_EVENT_VERSION } from "./state-version";
 
 /** Result of launching a broker through a hop/trampoline or as an exact fixture child. */
 export interface BrokerSpawnResult {
@@ -759,7 +760,10 @@ export function isBrokerGenerationCompatible(discovery: BrokerDiscovery | null):
 	if (discovery.filtersEmbeddedLaunchEnv !== 1) return false;
 	if (discovery.exitReceipts !== 1) return false;
 	if (discovery.subsessions !== 1) return false;
-	return discovery.packageGeneration === resolveExpectedBrokerGeneration();
+	return (
+		discovery.packageGeneration === resolveExpectedBrokerGeneration() &&
+		discovery.sessionIndexVersion === SESSION_INDEX_EVENT_VERSION
+	);
 }
 
 /** Host storage configuration a caller requires the reused broker to have been launched with. */

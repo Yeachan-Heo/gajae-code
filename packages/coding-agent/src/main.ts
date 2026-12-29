@@ -110,6 +110,7 @@ import {
 	SessionIndex,
 	type SessionLocatorV2,
 } from "./sdk/broker/session-index";
+import { daemonPaths } from "./sdk/bus/daemon-paths";
 import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
@@ -194,6 +195,19 @@ import { installHerdrReporter } from "./utils/herdr-pane";
 const MANAGED_OWNER_SUPERVISOR_ARG = "--internal-managed-owner-supervisor";
 const MANAGED_OWNER_CHILD_TOKEN_ENV = "GJC_MANAGED_OWNER_CHILD_TOKEN";
 const TMUX_OWNER_ISOLATION_ARG = "--internal-tmux-owner-isolation";
+
+async function recoverPendingNotificationDaemonRetirement(settingsInstance: Settings): Promise<void> {
+	const intentPath = daemonPaths(settingsInstance.getAgentDir()).recoveryIntent;
+	if (!(await Bun.file(intentPath).exists())) return;
+	try {
+		const { recoverPendingDaemonRetirement } = await import("./cli/managed-notify-recovery");
+		await recoverPendingDaemonRetirement(settingsInstance);
+	} catch (error) {
+		logger.warn("Pending post-update notification recovery unavailable", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
 
 async function checkForNewVersion(
 	currentVersion: string,
@@ -3165,6 +3179,9 @@ export async function runRootCommand(
 
 	// Initialize discovery system with settings for provider persistence
 	logger.time("initializeWithSettings", initializeWithSettings, settingsInstance);
+	// A prior updater may have been interrupted after retiring notification
+	// daemons but before recovering them from the installed runtime.
+	await recoverPendingNotificationDaemonRetirement(settingsInstance);
 
 	// Plan mode switches to the `plan` model role; --plan / GJC_PLAN_MODEL override it
 	// for this run only (ephemeral, not persisted).

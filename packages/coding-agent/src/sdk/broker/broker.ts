@@ -228,6 +228,7 @@ import {
 	type SpawnWorktreeIntentV1,
 } from "./spawn-authority";
 import { createSpawnSubstrateProvider } from "./spawn-substrate";
+import { SESSION_INDEX_EVENT_VERSION } from "./state-version";
 import type { BrokerTaskArtifactOwnerRetirementDisposition } from "./task-artifact-owner-validation";
 import { BrokerTransport } from "./transport";
 import { worktreeOccupant } from "./worktree-occupancy";
@@ -6374,6 +6375,7 @@ export class Broker {
 				version: 1,
 				protocolVersion: 3,
 				packageGeneration: this.settings.packageGeneration,
+				sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 				runtime: this.settings.runtime ?? sdkInternalRuntimeImage(),
 				ownerId: this.#owner,
 				pid: process.pid,
@@ -7383,6 +7385,7 @@ export class Broker {
 				closeCapability: _closeCapability,
 				hostStorageModule: _hostStorageModule,
 				hostStorageIdentity: _hostStorageIdentity,
+				notificationsOptOut: _notificationsOptOut,
 				...publicSession
 			} = session;
 			const incarnation = endpointIncarnation(session, session.sessionId);

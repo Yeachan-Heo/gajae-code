@@ -2856,11 +2856,22 @@ where
 				.get("connectionId")
 				.and_then(serde_json::Value::as_str);
 			let proof = frame.get("proof").and_then(serde_json::Value::as_str);
-			if claimed_connection == Some(connection_id)
-				&& let Some(proof) = proof
-				&& let Some(verified) = state.verify_provider_proof(connection_id, proof)
-			{
-				state.install_provider_attestation(connection_id, &verified);
+			if claimed_connection == Some(connection_id) {
+				if let Some(proof) = proof
+					&& let Some(verified) = state.verify_provider_proof(connection_id, proof)
+				{
+					state.install_provider_attestation(connection_id, &verified);
+				}
+				// Publish a proof-free role marker on the ordered frame channel so the
+				// host classifies legacy provider-attested adapters before any later
+				// v3 request or delivery on this connection.
+				let _ = state.frame_tx.send((
+					connection_id.to_owned(),
+					format!(
+						"{{\"type\":\"provider_human_reply_attestation\",\"connectionId\":\"\
+						 {connection_id}\"}}"
+					),
+				));
 			}
 			return true;
 		}
