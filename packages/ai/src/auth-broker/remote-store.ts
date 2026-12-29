@@ -35,9 +35,11 @@ import {
 	type SafeUsageReport,
 	type SnapshotCredential,
 	type StoredAuthCredential,
+	type UsageRefusal,
 } from "../auth-storage";
 import type { Provider } from "../types";
 import type { UsageReport } from "../usage";
+import { resolveOAuthStorageProvider } from "../utils/oauth";
 import type { OAuthCredentials } from "../utils/oauth/types";
 import {
 	type AuthBrokerClient,
@@ -51,7 +53,6 @@ import {
 	isBrokerRestrictedLocalInferenceCredential,
 } from "./local-inference-credentials";
 import { cleanReason } from "./redact";
-
 import {
 	type CredentialIfAbsentUploadResponse,
 	type CredentialMetadataRecord,
@@ -61,7 +62,9 @@ import {
 	type SnapshotEntry,
 	type SnapshotResponse,
 	type SnapshotStreamEvent,
+	type UsageResponse,
 } from "./types";
+import { type StoredUsageRefusal, UsageRefusalStore } from "./usage-refusal-store";
 
 export type CredentialInventoryMetadataCapability = "pending" | "supported" | "unsupported" | "mismatch" | "failed";
 
@@ -312,6 +315,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	readonly #presentationPath: string;
 	readonly #presentationAuthority: string;
 	#persistedPresentations = new Map<string, PersistedPresentation>();
+	readonly #usageRefusals: UsageRefusalStore;
 	#sidecarAuthorities: Record<string, Record<string, PersistedPresentation>> = {};
 	#persistedSourceHealth: Record<string, Record<string, CacheEntry>> = {};
 	#persistedSourceUsage: Record<string, Record<string, CacheEntry>> = {};
@@ -336,6 +340,10 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		this.#streamSnapshots = opts.streamSnapshots ?? true;
 		this.#presentationPath = opts.presentationPath ?? defaultPresentationSidecarPath();
 		this.#presentationAuthority = createHash("sha256").update(this.#client.baseUrl).digest("hex");
+		this.#usageRefusals = new UsageRefusalStore(
+			this.#presentationPath.replace(/(\.json)?$/, "-usage-refusals.db"),
+			this.#presentationAuthority,
+		);
 		this.#applySnapshot(opts.initialSnapshot ?? emptySnapshot(), opts.initialSnapshot?.generation ?? 0, false);
 		this.#loadingInitialSnapshot = false;
 		this.#snapshotAuthoritative = opts.initialSnapshot !== undefined;
@@ -410,6 +418,9 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				if (record.usage && (!Number.isFinite(record.usage.retainUntil) || record.usage.retainUntil <= now)) {
 					delete record.usage;
 				}
+				// A process that did not see the refusal may have written older usage back.
+				const refusal = this.#usageRefusals.get(key);
+				if (record.usage && refusal && !(record.usage.fetchedAt > refusal.deniedAt)) delete record.usage;
 				if (!record.health && !record.usage) continue;
 				this.#persistedPresentations.set(key, record);
 			}
@@ -1617,15 +1628,44 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			return undefined;
 		}
 		const identityDigest = this.#identityDigestForEntry(entry);
+		const refusal = this.#usageRefusals.get(presentationRecordKey(provider, identityDigest));
 		if (
 			cached.provider !== provider ||
 			cached.inventoryGeneration !== this.#generation ||
-			cached.identityDigest !== identityDigest
+			cached.identityDigest !== identityDigest ||
+			// Another process may have been refused since.
+			(refusal && !(cached.fetchedAt > refusal.deniedAt))
 		) {
 			this.#usagePresentations.delete(credentialId);
 			return undefined;
 		}
 		return cloneUsagePresentation(cached);
+	}
+
+	/** Synchronous, zero-network read of the last refusal seen for this account by the broker or this client. */
+	peekCachedUsageRefusal(provider: Provider, credentialId: number): UsageRefusal | undefined {
+		const entry = this.#snapshot.credentials.find(candidate => candidate.id === credentialId);
+		if (!entry || entry.provider !== provider) return undefined;
+		return this.#usageRefusals.get(presentationRecordKey(provider, this.#identityDigestForEntry(entry)));
+	}
+
+	/** Persist a refusal this client received itself, so a restart does not bring the older quota back. */
+	recordCredentialUsageRefusal(provider: Provider, credentialId: number, refusal: UsageRefusal): void {
+		const entry = this.#snapshot.credentials.find(candidate => candidate.id === credentialId);
+		if (entry?.provider === provider) this.#recordUsageRefusal(entry, { ...refusal, direct: true });
+	}
+
+	#recordUsageRefusal(entry: SnapshotEntry, refusal: StoredUsageRefusal): void {
+		const key = presentationRecordKey(entry.provider, this.#identityDigestForEntry(entry));
+		this.#usageRefusals.record(key, refusal);
+		const record = this.#persistedPresentations.get(key);
+		if (record?.usage && !(record.usage.fetchedAt > refusal.deniedAt)) {
+			delete record.usage;
+			if (!record.health) this.#persistedPresentations.delete(key);
+			this.#queuePresentationWrite();
+		}
+		const presented = this.#usagePresentations.get(entry.id);
+		if (presented && !(presented.fetchedAt > refusal.deniedAt)) this.#usagePresentations.delete(entry.id);
 	}
 
 	/** Synchronous, zero-network health presentation read backed by the redacted sidecar. */
@@ -1682,6 +1722,9 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		const entry = this.#snapshot.credentials.find(candidate => candidate.id === observation.credentialId);
 		if (!entry || entry.provider !== observation.provider) return;
 		if (this.#identityDigestForEntry(entry) !== observation.identityDigest) return;
+		const key = presentationRecordKey(observation.provider, observation.identityDigest);
+		const refusal = this.#usageRefusals.get(key);
+		if (refusal && !(observation.fetchedAt > refusal.deniedAt)) return;
 		const usage = safePresentationUsageReport(observation.usage);
 		const stored = cloneUsagePresentation({
 			credentialId: observation.credentialId,
@@ -1694,7 +1737,6 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			retainUntil: Math.min(observation.retainUntil, observation.fetchedAt + PRESENTATION_RETENTION_MS),
 		});
 		this.#usagePresentations.set(observation.credentialId, stored);
-		const key = presentationRecordKey(observation.provider, observation.identityDigest);
 		const persisted = this.#persistedPresentations.get(key) ?? {
 			credentialId: observation.credentialId,
 			provider: observation.provider,
@@ -1702,6 +1744,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		};
 		persisted.usage = stored;
 		this.#persistedPresentations.set(key, persisted);
+		if (refusal && !refusal.ended) this.#usageRefusals.end(key, refusal.deniedAt);
 		this.#queuePresentationWrite();
 	}
 
@@ -1823,6 +1866,31 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
+	/**
+	 * Apply the broker's refusals for the providers this response covers. A report
+	 * missing from the response says nothing by itself, so only a listed account
+	 * loses its older quota, and a broker that sends no list changes nothing.
+	 * Aggregate and scoped responses can arrive out of order, so one generated
+	 * before a known refusal cannot end it.
+	 */
+	#recordUsageDenials({ denied, generatedAt }: UsageResponse, provider: Provider | undefined): void {
+		if (!denied) return;
+		const deniedById = new Map(denied.map(entry => [entry.credentialId, entry]));
+		const scope = provider && resolveOAuthStorageProvider(provider);
+		for (const entry of this.#snapshot.credentials) {
+			if (scope && entry.provider !== scope) continue;
+			const listed = deniedById.get(entry.id);
+			if (listed) {
+				this.#recordUsageRefusal(entry, { deniedAt: listed.deniedAt, token: listed.token });
+				continue;
+			}
+			const key = presentationRecordKey(entry.provider, this.#identityDigestForEntry(entry));
+			const known = this.#usageRefusals.get(key);
+			if (known && !known.ended && !known.direct && generatedAt > known.deniedAt)
+				this.#usageRefusals.end(key, known.deniedAt);
+		}
+	}
+
 	#recordUsageReports(reports: UsageReport[], epoch: number): void {
 		if (this.#usageCacheEpoch !== epoch) return;
 		for (const entry of this.#snapshot.credentials) {
@@ -1863,6 +1931,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 					if (this.#usageCacheEpoch === epoch) {
 						this.#scopedUsageCache.set(provider, { reports: body.reports, fetchedAt: Date.now() });
 						this.#scopedUsageFailures.delete(provider);
+						this.#recordUsageDenials(body, provider);
 						this.#recordUsageReports(body.reports, epoch);
 					}
 					return body.reports;
@@ -1894,6 +1963,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			.then(body => {
 				if (this.#usageCacheEpoch === epoch) {
 					this.#usageCache = { reports: body.reports, fetchedAt: Date.now() };
+					this.#recordUsageDenials(body, undefined);
 					this.#recordUsageReports(body.reports, epoch);
 				}
 				return body.reports;
@@ -1913,6 +1983,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		if (this.#closed) return;
 		this.#closed = true;
 		this.#backgroundAbort.abort();
+		this.#usageRefusals.close();
 		// Keep the original rejection for flushPresentationPersistence without
 		// creating a second rejected promise via a detached finally().
 		const clear = () => this.#persistedPresentations.clear();

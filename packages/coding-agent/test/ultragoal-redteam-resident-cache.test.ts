@@ -219,12 +219,12 @@ async function forceCollection(): Promise<void> {
 }
 
 describe.skipIf(process.platform === "win32")("ultragoal resident-cache adversarial QA", () => {
-	it("C1 externalizes the 1 KiB boundary for managed and explicit sessions without export or JSONL leaks", async () => {
+	it("C1 externalizes the 16 KiB text boundary for managed and explicit sessions without export or JSONL leaks", async () => {
 		for (const destination of ["managed", "explicit"] as const) {
 			const { root, manager } = createManager(`c1-${destination}`, destination);
-			const below = `C1-${destination}-below-${"a".repeat(1023 - `C1-${destination}-below-`.length)}`;
-			const at = `C1-${destination}-at-${"b".repeat(1024 - `C1-${destination}-at-`.length)}`;
-			const above = `C1-${destination}-above-${"c".repeat(1025 - `C1-${destination}-above-`.length)}`;
+			const below = `C1-${destination}-below-${"a".repeat(16_383 - `C1-${destination}-below-`.length)}`;
+			const at = `C1-${destination}-at-${"b".repeat(16_384 - `C1-${destination}-at-`.length)}`;
+			const above = `C1-${destination}-above-${"c".repeat(16_385 - `C1-${destination}-above-`.length)}`;
 			try {
 				const belowId = appendUserText(manager, below);
 				const atId = appendUserText(manager, at);
