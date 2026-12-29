@@ -771,7 +771,6 @@ import {
 	buildSessionContext,
 	createReadonlySessionManager,
 	GraphSuccessorUnavailableError,
-	getLatestCompactionEntry,
 	getSessionMessageEntryId,
 	getSessionMessageObservationId,
 	isFreshAuditRestartRecoveryWarningMessage,
@@ -11048,6 +11047,9 @@ export class AgentSession {
 			return this.#coordinatorRuntimeStateFileOverrideForTests;
 		}
 		const pinned = process.env[GJC_COORDINATOR_SESSION_STATE_FILE_ENV]?.trim();
+		if (!this.sessionManager.isPersisted() && !pinned && !process.env.GJC_COORDINATOR_SESSION_ID?.trim()) {
+			return null;
+		}
 		if (this.taskDepth > 0) return sessionRuntimeStatePath(input.cwd, input.sessionId);
 		return pinned || sessionRuntimeStatePath(input.cwd, input.sessionId);
 	}
@@ -22934,7 +22936,7 @@ export class AgentSession {
 						// of the full body.
 						const RECENT_MENTION_WINDOW = 40;
 						const recentlyShownPaths = new Set<string>();
-						for (const entry of this.sessionManager.getBranch().slice(-RECENT_MENTION_WINDOW)) {
+						for (const entry of this.sessionManager.getBranchTail(RECENT_MENTION_WINDOW)) {
 							if (entry.type !== "message") continue;
 							const msg = entry.message;
 							if (msg.role === "fileMention") {
@@ -27679,7 +27681,7 @@ export class AgentSession {
 		const assertSeedCurrent = () => {
 			if (!auditSuccessor || !seed) return;
 			auditSuccessor.assertCurrent();
-			if (!auditSuccessor.manager.getBranch().some(entry => entry.id === seed.id)) {
+			if (!auditSuccessor.manager.hasBranchEntryId(seed.id)) {
 				// A same-session branch change removes the projected seed, but does not displace ownership.
 				this.#assertCommittedAuditSeed = undefined;
 				this.agent.reset();
@@ -31471,10 +31473,7 @@ export class AgentSession {
 	}
 
 	getThinkingScopeForControl(): "session" | "global config" {
-		const latest = this.sessionManager
-			.getBranch()
-			.toReversed()
-			.find(entry => entry.type === "thinking_level_change");
+		const latest = this.sessionManager.getLatestBranchEntryByType("thinking_level_change");
 		return latest && latest.thinkingLevel !== ThinkingLevel.Inherit && latest.operatorIntent === true
 			? "session"
 			: "global config";
@@ -33017,7 +33016,7 @@ export class AgentSession {
 		// The error shouldn't trigger another compaction since we already compacted.
 		// Example: opus fails -> switch to OpenAI code backend -> compact -> switch back to opus -> opus error
 		// is still in context but shouldn't trigger compaction again.
-		const compactionEntry = getLatestCompactionEntry(this.sessionManager.getBranch());
+		const compactionEntry = this.sessionManager.getLatestCompactionEntry();
 		const errorIsFromBeforeCompaction =
 			compactionEntry !== null && assistantMessage.timestamp < new Date(compactionEntry.timestamp).getTime();
 		// A successful empty stop with nonzero usage is not overflow evidence by usage
@@ -41247,12 +41246,8 @@ export class AgentSession {
 				// actual role routing diverge.
 				if (!targetProfileRuntimeInstalled) this.setActiveModelProfile(undefined);
 
-				const hasThinkingEntry = this.sessionManager
-					.getBranch()
-					.some(entry => entry.type === "thinking_level_change");
-				const hasServiceTierEntry = this.sessionManager
-					.getBranch()
-					.some(entry => entry.type === "service_tier_change");
+				const hasThinkingEntry = this.sessionManager.hasBranchEntryType("thinking_level_change");
+				const hasServiceTierEntry = this.sessionManager.hasBranchEntryType("service_tier_change");
 				const defaultThinkingLevel = this.settings.get("defaultThinkingLevel");
 				const hasExplicitDefaultThinkingLevel = this.settings.has("defaultThinkingLevel");
 				const configuredServiceTier = this.settings.get("serviceTier");
@@ -42706,8 +42701,7 @@ export class AgentSession {
 		// After compaction, the last assistant usage reflects pre-compaction context size.
 		// We can only trust usage from an assistant that responded after the latest compaction.
 		// If no such assistant exists, context token count is unknown until the next LLM response.
-		const branchEntries = this.sessionManager.getBranch();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
+		const latestCompaction = this.sessionManager.getLatestCompactionEntry();
 		const boundaryTs = latestCompaction ? new Date(latestCompaction.timestamp).getTime() : 0;
 		const anchor = this.#findAnchorableUsageIndex(this.agent.state.messages, boundaryTs);
 		let value: ContextUsage;
@@ -42934,7 +42928,7 @@ export class AgentSession {
 		const messages = this.agent.state.messages;
 		let anchor = knownAnchor;
 		if (boundaryTs === undefined) {
-			const latestCompaction = getLatestCompactionEntry(this.sessionManager.getBranch());
+			const latestCompaction = this.sessionManager.getLatestCompactionEntry();
 			boundaryTs = latestCompaction ? new Date(latestCompaction.timestamp).getTime() : 0;
 			anchor = this.#findAnchorableUsageIndex(messages, boundaryTs);
 		}
@@ -42976,10 +42970,10 @@ export class AgentSession {
 		return tokens;
 	}
 
-	#displayTokenCache = new WeakMap<AgentMessage, { fingerprint: string; tokens: number }>();
+	#displayTokenCache = new WeakMap<AgentMessage, { fingerprint: bigint; tokens: number }>();
 
 	#estimateMessageDisplayTokens(message: AgentMessage): number {
-		const fingerprint = JSON.stringify(message);
+		const fingerprint = hashDisplayTokenMessage(message);
 		const cached = this.#displayTokenCache.get(message);
 		if (cached?.fingerprint === fingerprint) return cached.tokens;
 		let tokens = 0;
@@ -43300,4 +43294,186 @@ async function awaitEphemeralAbort<T>(pending: Promise<T>, signal?: AbortSignal)
 }
 function cloneJsonValueForForkSeed<T>(value: T): T {
 	return structuredClone(value);
+}
+
+const displayTokenHashBuf = new ArrayBuffer(8);
+const displayTokenHashView = new DataView(displayTokenHashBuf);
+const displayTokenHashU8 = new Uint8Array(displayTokenHashBuf, 0, 1);
+const displayTokenHashU32 = new Uint8Array(displayTokenHashBuf, 0, 4);
+const displayTokenHashF64 = new Uint8Array(displayTokenHashBuf, 0, 8);
+
+function feedDisplayHashU8(seed: bigint, value: number): bigint {
+	displayTokenHashView.setUint8(0, value);
+	return Bun.hash.xxHash64(displayTokenHashU8, seed);
+}
+
+function feedDisplayHashU32(seed: bigint, value: number): bigint {
+	displayTokenHashView.setUint32(0, value >>> 0);
+	return Bun.hash.xxHash64(displayTokenHashU32, seed);
+}
+
+function feedDisplayHashF64(seed: bigint, value: number): bigint {
+	displayTokenHashView.setFloat64(0, value);
+	return Bun.hash.xxHash64(displayTokenHashF64, seed);
+}
+
+function feedDisplayHashStr(seed: bigint, value: string): bigint {
+	displayTokenHashView.setUint32(0, value.length >>> 0);
+	const seeded = Bun.hash.xxHash64(displayTokenHashU32, seed);
+	return Bun.hash.xxHash64(value, seeded);
+}
+
+function feedDisplayHashOptStr(seed: bigint, value: unknown): bigint {
+	if (typeof value !== "string") return feedDisplayHashU8(seed, 0);
+	return feedDisplayHashStr(feedDisplayHashU8(seed, 1), value);
+}
+
+function feedDisplayHashOptNum(seed: bigint, value: unknown): bigint {
+	if (typeof value !== "number") return feedDisplayHashU8(seed, 0);
+	return feedDisplayHashF64(feedDisplayHashU8(seed, 1), value);
+}
+
+function feedDisplayHashUnknown(seed: bigint, value: unknown, seen?: Set<object>, depth = 0): bigint {
+	if (value === null) return feedDisplayHashU8(seed, 1);
+	switch (typeof value) {
+		case "undefined":
+			return feedDisplayHashU8(seed, 0);
+		case "boolean":
+			return feedDisplayHashU8(seed, value ? 3 : 2);
+		case "number":
+			return feedDisplayHashF64(feedDisplayHashU8(seed, 4), value);
+		case "string":
+			return feedDisplayHashStr(feedDisplayHashU8(seed, 5), value);
+		case "bigint":
+			return feedDisplayHashStr(feedDisplayHashU8(seed, 6), value.toString());
+		case "object": {
+			if (depth >= 16) return feedDisplayHashU8(seed, 9);
+			const obj = value as object;
+			const visited = seen ?? new Set<object>();
+			if (visited.has(obj)) return feedDisplayHashU8(seed, 10);
+			visited.add(obj);
+			let h: bigint;
+			if (Array.isArray(obj)) {
+				h = feedDisplayHashU32(feedDisplayHashU8(seed, 7), obj.length);
+				for (let i = 0; i < obj.length; i++) {
+					h = feedDisplayHashUnknown(h, obj[i], visited, depth + 1);
+				}
+			} else {
+				const record = obj as Record<string, unknown>;
+				const keys = Object.keys(record);
+				h = feedDisplayHashU32(feedDisplayHashU8(seed, 8), keys.length);
+				for (let i = 0; i < keys.length; i++) {
+					const key = keys[i]!;
+					h = feedDisplayHashStr(h, key);
+					h = feedDisplayHashUnknown(h, record[key], visited, depth + 1);
+				}
+			}
+			visited.delete(obj);
+			return h;
+		}
+		default:
+			return feedDisplayHashU8(seed, 11);
+	}
+}
+
+function feedDisplayHashContent(seed: bigint, content: unknown): bigint {
+	if (typeof content === "string") {
+		return feedDisplayHashStr(feedDisplayHashU8(seed, 1), content);
+	}
+	if (!Array.isArray(content)) {
+		return feedDisplayHashU8(seed, 0);
+	}
+	let h = feedDisplayHashU32(feedDisplayHashU8(seed, 2), content.length);
+	for (let i = 0; i < content.length; i++) {
+		const block = content[i];
+		if (!block || typeof block !== "object") {
+			h = feedDisplayHashU8(h, 0);
+			continue;
+		}
+		const b = block as {
+			type?: unknown;
+			text?: unknown;
+			thinking?: unknown;
+			name?: unknown;
+			arguments?: unknown;
+			mimeType?: unknown;
+			data?: unknown;
+		};
+		h = feedDisplayHashOptStr(feedDisplayHashU8(h, 1), b.type);
+		if (typeof b.text === "string") h = feedDisplayHashStr(feedDisplayHashU8(h, 2), b.text);
+		if (typeof b.thinking === "string") h = feedDisplayHashStr(feedDisplayHashU8(h, 3), b.thinking);
+		if (b.type === "toolCall") {
+			h = feedDisplayHashOptStr(feedDisplayHashU8(h, 4), b.name);
+			h = feedDisplayHashUnknown(h, b.arguments);
+		} else if (b.type === "image") {
+			h = feedDisplayHashOptStr(feedDisplayHashU8(h, 5), b.mimeType);
+			h = feedDisplayHashU32(h, typeof b.data === "string" ? b.data.length : 0);
+		}
+	}
+	return h;
+}
+
+/**
+ * Compact 64-bit structural digest for `#displayTokenCache`.
+ * Covers every field that affects `convertToLlm` + `estimateMessageTokensHeuristic`
+ * without calling `JSON.stringify(message)` or retaining serialized strings,
+ * and skips `toolResult.details` and base64 image payloads.
+ */
+function hashDisplayTokenMessage(message: AgentMessage): bigint {
+	let h = feedDisplayHashOptStr(0n, message.role);
+	h = feedDisplayHashOptNum(h, message.timestamp);
+	switch (message.role) {
+		case "user":
+		case "developer":
+			return feedDisplayHashContent(h, message.content);
+		case "assistant":
+			h = feedDisplayHashOptStr(h, message.stopReason);
+			return feedDisplayHashContent(h, message.content);
+		case "toolResult":
+			h = feedDisplayHashOptStr(h, message.toolName);
+			h = feedDisplayHashU8(h, message.isError ? 1 : 0);
+			h = feedDisplayHashOptNum(h, message.prunedAt);
+			return feedDisplayHashContent(h, message.content);
+		case "bashExecution":
+			h = feedDisplayHashU8(h, message.excludeFromContext ? 1 : 0);
+			h = feedDisplayHashOptStr(h, message.command);
+			h = feedDisplayHashOptStr(h, message.output);
+			h = feedDisplayHashOptNum(h, message.exitCode);
+			h = feedDisplayHashOptStr(h, message.signal);
+			h = feedDisplayHashU8(h, (message.cancelled ? 1 : 0) | (message.truncated ? 2 : 0));
+			return feedDisplayHashUnknown(h, message.meta);
+		case "pythonExecution":
+			h = feedDisplayHashU8(h, message.excludeFromContext ? 1 : 0);
+			h = feedDisplayHashOptStr(h, message.code);
+			h = feedDisplayHashOptStr(h, message.output);
+			h = feedDisplayHashOptNum(h, message.exitCode);
+			h = feedDisplayHashU8(h, (message.cancelled ? 1 : 0) | (message.truncated ? 2 : 0));
+			return feedDisplayHashUnknown(h, message.meta);
+		case "custom":
+			h = feedDisplayHashOptStr(h, message.customType);
+			h = feedDisplayHashU8(h, isTranscriptOnlyIrcMessage(message) ? 1 : 0);
+			return feedDisplayHashContent(h, message.content);
+		case "hookMessage":
+			h = feedDisplayHashOptStr(h, message.customType);
+			return feedDisplayHashContent(h, message.content);
+		case "branchSummary":
+		case "compactionSummary":
+			return feedDisplayHashOptStr(h, message.summary);
+		case "fileMention": {
+			const files = Array.isArray(message.files) ? message.files : [];
+			h = feedDisplayHashU32(h, files.length);
+			for (let i = 0; i < files.length; i++) {
+				const file = files[i]!;
+				h = feedDisplayHashOptStr(h, file.path);
+				h = feedDisplayHashOptStr(h, file.content);
+				h = feedDisplayHashU8(h, file.image ? 1 : 0);
+			}
+			return h;
+		}
+		default: {
+			const record = message as { content?: unknown; summary?: unknown };
+			h = feedDisplayHashContent(h, record.content);
+			return feedDisplayHashOptStr(h, record.summary);
+		}
+	}
 }
