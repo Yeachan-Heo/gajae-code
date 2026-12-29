@@ -1,15 +1,17 @@
 import { afterEach, expect, it } from "bun:test";
 import { Effort, getSupportedEfforts, refreshModelThinking } from "../src/model-thinking";
 import { veniceModelManagerOptions } from "../src/provider-models/openai-compat";
+import { streamOpenAICompletions } from "../src/providers/openai-completions";
+import { createSseResponse, testContext } from "./openai-tool-choice-test-helpers";
 
 const originalFetch = global.fetch;
 afterEach(() => {
 	global.fetch = originalFetch;
 });
 
-async function discover(capabilities: unknown, maxCompletionTokens: unknown = 131072) {
+async function discover(capabilities: unknown, maxCompletionTokens: unknown = 131072, id = "new-venice-model") {
 	const entry = {
-		id: "new-venice-model",
+		id,
 		context_length: 1000000,
 		max_tokens: 8192,
 		model_spec: { capabilities, maxCompletionTokens },
@@ -61,4 +63,48 @@ it("retains generic fallbacks for invalid limits and missing or unsupported effo
 		expect(model.reasoning).toBe(false);
 		expect(model.maxTokens).toBe(8192);
 	}
+});
+
+it("preserves advertised Venice DeepSeek efforts on the wire and honors explicit overrides", async () => {
+	const model = await discover(
+		{ ...reasoning, reasoningEffortOptions: ["none", "low", "high", "max"] },
+		131072,
+		"deepseek-v4-1-flash-1214-unrestricted",
+	);
+	const efforts: unknown[] = [];
+	global.fetch = Object.assign(
+		async (_input: string | URL | Request, init?: RequestInit) => {
+			const body = JSON.parse(String(init?.body));
+			efforts.push(body.reasoning_effort);
+			return createSseResponse([
+				{
+					id: "chatcmpl-venice",
+					object: "chat.completion.chunk",
+					created: 0,
+					model: model.id,
+					choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
+				},
+				"[DONE]",
+			]);
+		},
+		{ preconnect: originalFetch.preconnect },
+	);
+	for (const effort of [Effort.Low, Effort.High, Effort.Max] as const) {
+		const result = await streamOpenAICompletions(model, testContext, {
+			apiKey: "test-key",
+			reasoning: effort,
+		}).result();
+		expect(result.stopReason).toBe("stop");
+	}
+	const override = {
+		...model,
+		compat: { ...model.compat, disableReasoningOnToolChoice: false, reasoningEffortMap: { low: "high" } },
+	};
+	const result = await streamOpenAICompletions(override, testContext, {
+		apiKey: "test-key",
+		reasoning: Effort.Low,
+		toolChoice: "auto",
+	}).result();
+	expect(result.stopReason).toBe("stop");
+	expect(efforts).toEqual(["low", "high", "max", "high"]);
 });

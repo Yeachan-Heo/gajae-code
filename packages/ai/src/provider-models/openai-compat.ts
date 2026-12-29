@@ -1862,7 +1862,12 @@ function veniceModelReference(
 		...(thinking && {
 			reasoning: true,
 			thinking,
-			compat: { ...model.compat, supportsReasoningEffort: true },
+			compat: {
+				...model.compat,
+				supportsReasoningEffort: true,
+				// Advertised wire values take precedence over family defaults (e.g. DeepSeek low -> high).
+				reasoningEffortMap: Object.fromEntries((thinking.levels ?? []).map(level => [level, level])),
+			},
 		}),
 	};
 }
