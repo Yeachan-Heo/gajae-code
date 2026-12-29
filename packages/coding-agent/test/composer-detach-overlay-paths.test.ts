@@ -75,6 +75,8 @@ function makeComposerHarness() {
 		editorContainer,
 		chatContainer,
 		session: {},
+		sessionManager: { getEntries: () => [] },
+		settings: { getAgentDir: () => "/tmp" },
 		keybindings: { getKeys: () => [] },
 		ircLedger: new IrcObservationLedger(),
 		showWarning: () => {},
@@ -270,7 +272,7 @@ describe("reusable composer lifecycle across remaining overlay open paths (#4657
 			const cursor = harness.editor.getCursor();
 			let previous = 0;
 			for (let cycle = 0; cycle < 4; cycle += 1) {
-				controller.showSessionObserver(new SessionObserverRegistry(), observer, "Jobs");
+				await controller.showSessionObserver(new SessionObserverRegistry(), observer, "Jobs");
 				const overlay = harness.overlays[0];
 				expect(overlay).toBeInstanceOf(SessionHub);
 				expect(overlay.render(100).join("\n")).toContain("[Jobs 0]");

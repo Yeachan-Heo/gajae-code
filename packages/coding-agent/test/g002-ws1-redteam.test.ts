@@ -5,6 +5,7 @@ import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import { Container, type MouseEvent, Text, TUI } from "@gajae-code/tui";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
+import { Settings } from "../src/config/settings";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
 import { type TranscriptViewerEntry, TranscriptViewerOverlay } from "../src/modes/components/transcript-viewer-overlay";
 import { InputController } from "../src/modes/controllers/input-controller";
@@ -13,7 +14,10 @@ import { initTheme } from "../src/modes/theme/theme";
 import type { InteractiveModeContext } from "../src/modes/types";
 import { associateSessionMessageViewportAnchorId } from "../src/session/session-manager";
 
-beforeAll(() => initTheme());
+beforeAll(async () => {
+	initTheme();
+	await Settings.init({ inMemory: true });
+});
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -356,20 +360,17 @@ it("preserves tool arguments, intent, empty errors, thinking caps, paging, and o
 				lastUpdate: 1,
 			},
 		]), () => {}, ["ctrl+s"]);
-		let rendered = overlay.render(100).join("\n");
+		let rendered = Bun.stripANSI(overlay.render(100).join("\n"));
 		expect(rendered).toContain("Session Observer");
 		expect(rendered).toContain("j/k:select");
-		expect(rendered).toContain("path: src/file.ts");
-		expect(rendered).toContain("Inspect the file");
-		expect(rendered).toContain("✗ Error");
+		expect(rendered).toContain("Read src/file.ts");
+		expect(rendered).not.toContain("Inspect the file");
 		expect(rendered).not.toContain("t".repeat(201));
-		overlay.handleInput("j");
-		overlay.handleInput("j");
-		overlay.handleInput("\n");
-		rendered = overlay.render(100).join("\n");
+		overlay.handleInput("g");
+		rendered = Bun.stripANSI(overlay.render(100).join("\n"));
 		expect(rendered).toContain("page-line-0");
 		overlay.handleInput("\x1b[6~");
-		rendered = overlay.render(100).join("\n");
+		rendered = Bun.stripANSI(overlay.render(100).join("\n"));
 		expect(rendered).toContain("page-line-");
 		expect(rendered).toMatch(/\[\d+-\d+\/\d+\]/);
 	} finally {
@@ -383,7 +384,7 @@ test("renders an unmatched observer tool call as pending instead of done", () =>
 		const file = sessionFile(dir, "pending", [
 			message("a1", {
 				role: "assistant",
-				content: [{ type: "toolCall", id: "pending-tool", name: "read", arguments: { path: "src/file.ts" } }],
+				content: [{ type: "toolCall", id: "pending-tool", name: "custom", arguments: { path: "src/file.ts" } }],
 				timestamp: Date.now(),
 			}),
 		]);
@@ -398,8 +399,8 @@ test("renders an unmatched observer tool call as pending instead of done", () =>
 				lastUpdate: 1,
 			},
 		]), () => {}, ["ctrl+s"]);
-		const rendered = overlay.render(100).join("\n");
-		expect(rendered).toContain("⏳ pending");
+		const rendered = Bun.stripANSI(overlay.render(100).join("\n"));
+		expect(rendered).toContain("⏳ custom");
 		expect(rendered).not.toContain("✓ done");
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });

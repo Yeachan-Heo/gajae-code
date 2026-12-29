@@ -88,6 +88,31 @@ function nativeSessionStorage(): NativeManagedSessionStorage {
 	return require("@gajae-code/natives") as NativeManagedSessionStorage;
 }
 
+let activeExactReplaceTransientRetryLimit: number | undefined;
+
+/**
+ * Bound the pre-mutation Windows destination-open retries inside the synchronous
+ * `operation` (a number of retries after the first open attempt). Retry paths use this
+ * so each reattempt fails fast and yields to the event loop instead of repeating the
+ * multi-second native lock wait. The override is restored on every exit.
+ */
+export function withExactReplaceTransientRetryLimit<T>(retryLimit: number, operation: () => T): T {
+	if (!Number.isSafeInteger(retryLimit) || retryLimit < 0)
+		throw new Error("invalid_exact_replace_transient_retry_limit");
+	const previous = activeExactReplaceTransientRetryLimit;
+	activeExactReplaceTransientRetryLimit = retryLimit;
+	try {
+		return operation();
+	} finally {
+		activeExactReplaceTransientRetryLimit = previous;
+	}
+}
+
+/** Current transient retry bound, for tests asserting the sync context is restored. */
+export function exactReplaceTransientRetryLimitForTests(): number | undefined {
+	return activeExactReplaceTransientRetryLimit;
+}
+
 const REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES = 64 * 1024;
 const REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT = MANAGED_ARTIFACT_MAX_FILES;
 export const MANAGED_ARTIFACT_COPY_BATCH_SIZE = 256;
@@ -1761,6 +1786,7 @@ export class ManagedSessionDescendantStore {
 	#ownsAuthority = false;
 	#closed = false;
 	#immutableArtifactBucket = false;
+	#namespaceCounter = false;
 	#reconcilingReplacementCleanup = false;
 	#remnantReapInFlight = false;
 	#lastRemnantReapAttempt = 0;
@@ -1997,6 +2023,15 @@ export class ManagedSessionDescendantStore {
 		const bucket = this.retainExistingSubtree(relativePath, root);
 		bucket.#immutableArtifactBucket = true;
 		return bucket;
+	}
+
+	/** Only for a validated issuance binding. The control subtree was issued with
+	 * next-id alone and its atomic exchanges stage in the owner's recovery area. */
+	retainArtifactNamespaceCounter(control: ManagedDirectoryRoot): ManagedSessionDescendantStore {
+		this.assertArtifactNamespaceOwner();
+		const counter = this.retainExistingSubtree("artifacts-v2/control", control);
+		counter.#namespaceCounter = true;
+		return counter;
 	}
 
 	/** Borrow the same recovery domain and pin an existing child without creating or repairing it. */
@@ -3090,7 +3125,19 @@ export class ManagedSessionDescendantStore {
 		expected: ManagedFileSnapshot,
 		control?: "artifact-id-control",
 	): void {
-		this.#beforeMutation();
+		if (
+			this.#namespaceCounter &&
+			this.#authority &&
+			control === "artifact-id-control" &&
+			relativePath === "next-id"
+		) {
+			// Like prepareArtifactCounterRead, do not interpret path-backed receipts
+			// here. The native exchange locks and verifies the exact predecessor;
+			// neither its staging nor displaced evidence lives in this directory.
+			this.assertArtifactCounterSupported();
+		} else {
+			this.#beforeMutation();
+		}
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority) {
@@ -5332,32 +5379,41 @@ function replaceManagedFileGeneratedSync(
 			// Windows exact replacement checks ChangeTime on the retained handle. Unix
 			// needs the owner-only variant to recheck ctime immediately before exchange.
 			const ownerOnly = control === "artifact-id-control" || (control === "staged" && process.platform !== "win32");
-			const replace = ownerOnly ? native.exactReplaceOwnerOnlyPath : native.exactReplacePath;
-			const replaced = replace(
-				staging,
-				destination,
-				{
-					dev: successor.dev,
-					ino: successor.ino,
-					nlink: successor.nlink,
-					parentDev: canonicalFileId(parentIdentity.dev),
-					parentIno: canonicalFileId(parentIdentity.ino),
-					size: BigInt(successor.size),
-					mtimeNs: successor.mtimeNs,
-					sha256: successor.sha256,
-				},
-				{
-					dev: expectedDestination.dev,
-					ino: expectedDestination.ino,
-					nlink: expectedDestination.nlink,
-					parentDev: canonicalFileId(parentIdentity.dev),
-					parentIno: canonicalFileId(parentIdentity.ino),
-					size: BigInt(expectedDestination.size),
-					mtimeNs: expectedDestination.mtimeNs,
-					...(control && { ctimeNs: expectedDestination.ctimeNs }),
-					sha256: expectedDestination.sha256,
-				},
-			);
+			const successorIdentity = {
+				dev: successor.dev,
+				ino: successor.ino,
+				nlink: successor.nlink,
+				parentDev: canonicalFileId(parentIdentity.dev),
+				parentIno: canonicalFileId(parentIdentity.ino),
+				size: BigInt(successor.size),
+				mtimeNs: successor.mtimeNs,
+				sha256: successor.sha256,
+			};
+			const predecessorIdentity = {
+				dev: expectedDestination.dev,
+				ino: expectedDestination.ino,
+				nlink: expectedDestination.nlink,
+				parentDev: canonicalFileId(parentIdentity.dev),
+				parentIno: canonicalFileId(parentIdentity.ino),
+				size: BigInt(expectedDestination.size),
+				mtimeNs: expectedDestination.mtimeNs,
+				...(control && { ctimeNs: expectedDestination.ctimeNs }),
+				sha256: expectedDestination.sha256,
+			};
+			// Bounded transcript retries keep the native wait out of the event loop; the
+			// default (undefined) keeps the full pre-mutation transient retry budget.
+			const transientRetryLimit = activeExactReplaceTransientRetryLimit;
+			const replaced = ownerOnly
+				? native.exactReplaceOwnerOnlyPath(staging, destination, successorIdentity, predecessorIdentity)
+				: transientRetryLimit === undefined
+					? native.exactReplacePath(staging, destination, successorIdentity, predecessorIdentity)
+					: native.exactReplacePath(
+							staging,
+							destination,
+							successorIdentity,
+							predecessorIdentity,
+							transientRetryLimit,
+						);
 			if (!replaced.ok) {
 				publicationCommitted =
 					replaced.code === "cleanup_pending" ||
