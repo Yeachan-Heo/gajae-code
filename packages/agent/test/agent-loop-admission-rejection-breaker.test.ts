@@ -1,6 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import { agentLoop } from "@gajae-code/agent-core/agent-loop";
-import type { AgentContext, AgentLoopConfig, AgentMessage, AgentTool, StreamFn } from "@gajae-code/agent-core/types";
+import type {
+	AgentContext,
+	AgentEvent,
+	AgentLoopConfig,
+	AgentMessage,
+	AgentTool,
+	StreamFn,
+} from "@gajae-code/agent-core/types";
 import type { AssistantMessage } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
@@ -77,16 +84,20 @@ function assertToolPairing(messages: readonly AgentMessage[]): void {
 	for (const id of calledIds) expect(resultIds.has(id)).toBe(true);
 }
 
-async function run(steps: ScriptStep[], contextTools?: string[]) {
+async function run(steps: ScriptStep[], options?: { fallbackManaged?: boolean }) {
 	const executions: string[] = [];
 	const context: AgentContext = {
 		systemPrompt: [""],
 		messages: [],
-		tools: (contextTools ?? ["read", "bash"]).map(name => countingTool(name, executions)),
+		tools: ["read", "bash"].map(name => countingTool(name, executions)),
 	};
 	const mock = createMockModel();
 	let requests = 0;
-	const config: AgentLoopConfig = { model: mock, convertToLlm: identityConverter };
+	const config: AgentLoopConfig = {
+		model: mock,
+		convertToLlm: identityConverter,
+		...(options?.fallbackManaged ? { fallbackManaged: true } : {}),
+	};
 	const stream = agentLoop(
 		[createUserMessage("inspect the repository")],
 		context,
@@ -120,6 +131,28 @@ describe("tool admission rejection loop guard", () => {
 		expect(last.stopReason).toBe("error");
 		expect(last.errorMessage).toContain("admission");
 		expect(last.errorMessage).toContain('Tool call "read" was not admitted by the submitted tool list.');
+		assertToolPairing(messages);
+	}, 30_000);
+
+	it("publishes the terminal admission error to managed message_end consumers", async () => {
+		const batch = toolCalls(["tool-1", "tool-2"]);
+		const step: ScriptStep = { submittedTools: ["proxy_read", "proxy_bash"], content: batch };
+		const repeated = Array.from({ length: 30 }, () => step);
+		const { executions, requests, events, messages } = await run(repeated, { fallbackManaged: true });
+
+		expect(requests).toBe(2);
+		expect(executions).toEqual([]);
+		const assistantEnds = events.filter(
+			(event): event is Extract<AgentEvent, { type: "message_end" }> =>
+				event.type === "message_end" && event.message.role === "assistant",
+		);
+		const terminal = assistantEnds.at(-1);
+		if (terminal?.type !== "message_end" || terminal.message.role !== "assistant") {
+			throw new Error("expected a terminal assistant message_end");
+		}
+		expect(terminal.message.stopReason).toBe("error");
+		expect(terminal.message.errorMessage).toContain("admission");
+		expect(terminal.message.errorMessage).toContain('Tool call "read" was not admitted by the submitted tool list.');
 		assertToolPairing(messages);
 	}, 30_000);
 
