@@ -343,6 +343,7 @@ describe("/provider preset CLI surface", () => {
 			"standardcompute",
 			"straitly",
 			"teamorouter",
+			"trustedrouter",
 			"voight",
 			"worldrouter",
 			"xindu",
