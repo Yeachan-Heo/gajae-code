@@ -1972,6 +1972,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#subprocessTeardownUnsubscribe();
 		}
 		if (wasInitialized) this.ui.stop();
+		this.ui.dispose();
 		this.isInitialized = false;
 	}
 
@@ -2765,6 +2766,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	showModelSelector(options?: { temporaryOnly?: boolean; smartRoutingOnly?: boolean }): void {
 		this.#selectorController.showModelSelector(options);
+	}
+
+	refreshModelSelectorConfiguration(): void {
+		this.#selectorController.refreshConfiguration();
 	}
 
 	setAutoroutingEnabled(enabled: boolean): Promise<void> {

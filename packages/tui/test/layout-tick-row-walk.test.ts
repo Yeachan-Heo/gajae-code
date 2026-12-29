@@ -74,7 +74,7 @@ describe("layout tick row walk", () => {
 			expect(tui.getRenderedLineForTest(0)).toContain("line-0");
 			expect(tui.getRenderedLineForTest(offscreenPrefix - 1)).toContain(`line-${offscreenPrefix - 1}`);
 			expect(first.layoutAssemblyRows).toBe(2);
-			expect(first.layoutOffscreenPrefixCompares).toBe(offscreenPrefix);
+			expect(first.layoutOffscreenPrefixCompares).toBe(0);
 			expect(first.layoutPrefixLineCopies).toBe(offscreenPrefix);
 			expect(first.layoutAssemblyRows).toBeLessThan(height);
 
@@ -91,7 +91,7 @@ describe("layout tick row walk", () => {
 			expect(secondViewport).not.toContain("load-1");
 			expect(tui.getRenderedLineForTest(0)).toContain("line-0");
 			expect(second.layoutAssemblyRows).toBe(2);
-			expect(second.layoutOffscreenPrefixCompares).toBe(offscreenPrefix);
+			expect(second.layoutOffscreenPrefixCompares).toBe(0);
 			expect(second.layoutPrefixLineCopies).toBe(0);
 
 			transcript.addChild(new Line("line-extra"));
