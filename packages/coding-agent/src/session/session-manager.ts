@@ -16983,19 +16983,6 @@ export class SessionManager {
 	/** List existing paths in `dir` matching `matchName` with a single directory scan. */
 	#listMatchingPathsInDirSync(dir: string, pattern: "*" | ".*", matchName: (name: string) => boolean): string[] {
 		if (!dir) return [];
-		if (this.#storage.constructor === FileSessionStorage) {
-			try {
-				const entries = fs.readdirSync(dir);
-				const result: string[] = [];
-				for (let i = 0; i < entries.length; i++) {
-					const name = entries[i];
-					if (matchName(name)) result.push(path.join(dir, name));
-				}
-				return result;
-			} catch {
-				return [];
-			}
-		}
 		const listed = this.#storage.listFilesSync(dir, pattern);
 		const result: string[] = [];
 		for (let i = 0; i < listed.length; i++) {
