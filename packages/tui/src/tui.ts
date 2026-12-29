@@ -6759,15 +6759,17 @@ export class TUI extends Container {
 		}
 		// A bottom-row cursor causes height changes to push/pull history.
 		// Park an invisible cursor away from that edge; leave IME anchors alone.
-		if (parkDiagnosticPage || (cursorPage && (paintManual || !cursorPos))) {
+		if (parkDiagnosticPage || (cursorPage && paintManual)) {
 			cursorSeq = "\x1b[?25l\x1b[H";
 			cursorToRow = nextViewportTop;
 		} else if (
 			!cursorPos &&
+			!cursorPage &&
 			this.#viewportAnchorComponent &&
 			this.#viewportOutputSource &&
 			this.#bottomPinnedComponent &&
-			height > 1
+			height > 1 &&
+			this.terminal.resizeReflow !== "all"
 		) {
 			cursorSeq = "\x1b[?25l\x1b[A";
 			cursorToRow = finalPhysicalRow - 1;
