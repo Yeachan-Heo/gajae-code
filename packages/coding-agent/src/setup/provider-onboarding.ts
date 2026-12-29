@@ -180,6 +180,11 @@ export interface ProviderSetupInput {
 	/** Performs the models.yml rename inside the caller's fence; see {@link ModelsConfigCommit}. */
 	commit?: ModelsConfigCommit;
 	/**
+	 * Runs only after a post-rename setup failure confirmed that the previous models config was
+	 * restored or removed. Successful setup and failed/uncertain rollbacks keep restart evidence.
+	 */
+	onConfigRolledBack?: () => void;
+	/**
 	 * SDK setup resolves the effective prior endpoint from the locked models config (including a
 	 * registry or provider default when the replaced entry has no explicit baseUrl); the origin
 	 * transition uses that same value instead of only the replaced entry's field.
@@ -1401,6 +1406,11 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 					logger.error(message);
 					throw new Error(message, { cause: error });
 				}
+				try {
+					input.onConfigRolledBack?.();
+				} catch {
+					// The config rollback is already durable; keep restart evidence rather than mask the setup error.
+				}
 				// A cleanup failure already explains rollback and recovery; do not
 				// replace it with the generic credential-update message.
 				if (error instanceof CredentialCleanupError) throw error;
@@ -1725,23 +1735,32 @@ export interface DiscoveryCatalogRefresher {
 
 export type CommitReload = { hold(stagedFile?: string): void; release(): void; reload(): Promise<void> };
 
+export interface ProviderSetupRenameCleanup {
+	settled(): void;
+	/** Retire the exact restart marker after a confirmed post-rename config rollback. */
+	rollback(): void;
+}
+
 /**
  * Commit a standalone provider setup rename with the durable restart marker. There is no
  * catalog queue in this process to publish the new file, so a successful rename leaves the
  * marker for a restarted reader's matching catalog publication to retire. A rename that
- * throws wrote no new generation, so its marker is removed instead. The returned callback
- * settles the process-local writer guard after setup finishes without retiring the marker.
+ * throws wrote no new generation, so its marker is removed instead. Always settle the
+ * process-local guard after setup; retire the marker only on confirmed rollback.
  */
-export function commitProviderSetupRename(rename: () => void, stagedFile: string): () => void {
+export function commitProviderSetupRename(rename: () => void, stagedFile: string): ProviderSetupRenameCleanup {
 	const marker = markProviderReloadPending(stagedFile);
 	try {
 		rename();
 	} catch (error) {
-		marker.publish();
-		marker.settled();
+		try {
+			marker.publish();
+		} finally {
+			marker.settled();
+		}
 		throw error;
 	}
-	return () => marker.settled();
+	return { settled: marker.settled, rollback: marker.publish };
 }
 
 /**

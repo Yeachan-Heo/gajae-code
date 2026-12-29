@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { YAML } from "bun";
 import { parseSetupArgs, printSetupHelp, runSetupCommand } from "../src/cli/setup-cli";
 import Setup from "../src/commands/setup";
+import { ConfigError } from "../src/config/config-file";
 import { prepareProviderReloadRecovery, providerReloadPending } from "../src/config/internal/provider-commit";
+import { ModelsConfigFile } from "../src/config/model-registry";
 import { buildHermesSetupSpec, runHermesSetup } from "../src/setup/hermes-setup";
 import { addApiCompatibleProvider, PROVIDER_PRESETS } from "../src/setup/provider-onboarding";
 
@@ -205,6 +208,63 @@ describe("setup CLI parsing", () => {
 			providers: Record<string, { models: Array<{ id: string }> }>;
 		};
 		expect(parsed.providers["marked-provider"]?.models.map(model => model.id)).toEqual(["replacement-model"]);
+	});
+
+	it.each([
+		"remove",
+		"restore",
+		"failed",
+	])("retains the provider marker only for an unconfirmed rollback (%s)", async rollback => {
+		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-setup-cli-"));
+		const root = tempRoot;
+		const modelsPath = path.join(root, "models.yml");
+		const unrelatedMarker = ".gjc-provider-reload-unrelated";
+		await fs.mkdir(path.join(root, unrelatedMarker));
+		const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+		vi.spyOn(process, "exit").mockImplementation((() => {
+			throw new Error("exit");
+		}) as never);
+		if (rollback !== "remove") await Bun.write(modelsPath, "providers: {}\n");
+		const config = ModelsConfigFile.relocate(modelsPath);
+		let pendingAtValidation = false;
+		vi.spyOn(ModelsConfigFile, "relocate").mockReturnValue(config);
+		vi.spyOn(config, "tryLoad").mockImplementation(() => {
+			pendingAtValidation = providerReloadPending(modelsPath);
+			if (rollback === "failed") vi.spyOn(fs, "rename").mockRejectedValueOnce(new Error("rollback failed"));
+			return {
+				status: "error",
+				error: new ConfigError("models", undefined, { stage: "Validate", err: new Error("loader-refused") }),
+			};
+		});
+
+		await expect(
+			runSetupCommand({
+				component: "provider",
+				flags: {
+					json: true,
+					compat: "openai",
+					provider: "rollback-provider",
+					baseUrl: "https://example.invalid/v1",
+					apiKeyEnv: "ROLLBACK_PROVIDER_KEY",
+					model: ["rollback-model"],
+					modelsPath,
+				},
+			}),
+		).rejects.toThrow("exit");
+
+		expect(pendingAtValidation).toBe(true);
+		const output = stdout.mock.calls.map(call => String(call[0])).join("");
+		const markers = (await fs.readdir(root)).filter(name => name.startsWith(".gjc-provider-reload-"));
+		if (rollback === "failed") {
+			expect(output).toContain("could not restore the previous provider settings");
+			expect(providerReloadPending(modelsPath)).toBe(true);
+			expect(markers).toContain(unrelatedMarker);
+		} else {
+			expect(output).toContain("restored the previous provider settings");
+			expect(markers).toEqual([unrelatedMarker]);
+			if (rollback === "restore") expect(YAML.parse(await Bun.file(modelsPath).text())).toEqual({ providers: {} });
+			else expect(await Bun.file(modelsPath).exists()).toBe(false);
+		}
 	});
 
 	it("reports failure instead of JSON success when the merged models config cannot load", async () => {

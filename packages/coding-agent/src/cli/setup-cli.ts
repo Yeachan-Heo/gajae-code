@@ -42,6 +42,7 @@ import {
 	commitProviderSetupRename,
 	formatProviderPresetList,
 	formatProviderSetupResult,
+	type ProviderSetupRenameCleanup,
 	parseProviderCompatibility,
 	resolveAnthropicCredentialBaseUrlForSetup,
 } from "../setup/provider-onboarding";
@@ -446,7 +447,7 @@ async function handleProviderSetup(flags: {
 				`Missing required provider setup option(s): ${missing.join(", ")}. Or use --preset <preset>.\nAvailable presets:\n${formatProviderPresetList()}`,
 			);
 		}
-		let settleReloadMarker: (() => void) | undefined;
+		let reloadMarker: ProviderSetupRenameCleanup | undefined;
 		try {
 			const result = await addApiCompatibleProvider({
 				compatibility: flags.compat ? parseProviderCompatibility(flags.compat) : undefined,
@@ -458,8 +459,11 @@ async function handleProviderSetup(flags: {
 				modelsPath: flags.modelsPath,
 				force: flags.force,
 				discover: flags.discover,
+				onConfigRolledBack: () => {
+					reloadMarker?.rollback();
+				},
 				commit: (rename, stagedFile) => {
-					settleReloadMarker = commitProviderSetupRename(rename, stagedFile);
+					reloadMarker = commitProviderSetupRename(rename, stagedFile);
 				},
 			});
 			if (flags.json) {
@@ -469,7 +473,7 @@ async function handleProviderSetup(flags: {
 			process.stdout.write(`${chalk.green(`${theme.status.success} Provider configured`)}\n`);
 			process.stdout.write(`${chalk.dim(formatProviderSetupResult(result))}\n`);
 		} finally {
-			settleReloadMarker?.();
+			reloadMarker?.settled();
 		}
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
