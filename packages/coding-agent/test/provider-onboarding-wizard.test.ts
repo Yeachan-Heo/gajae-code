@@ -16,6 +16,7 @@ import { SelectorController } from "@gajae-code/coding-agent/modes/controllers/s
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
+import { createMainRootStub } from "./helpers/main-root-stub";
 
 const originalAgentDir = getAgentDir();
 let tempAgentDir: string | undefined;
@@ -299,7 +300,7 @@ function createControllerContext(
 	const children: unknown[] = [];
 	const editor = {};
 	const statuses: string[] = [];
-	return {
+	const ctx = {
 		ui: {
 			focused: undefined as unknown,
 			requestRender: () => undefined,
@@ -329,4 +330,18 @@ function createControllerContext(
 		statuses: string[];
 		ui: { focused?: unknown; requestRender: () => void; setFocus: (component: unknown) => void };
 	};
+	const context = ctx as unknown as {
+		editor: unknown;
+		editorContainer: { clear(): void; addChild(child: unknown): void; detachChild?(child: unknown): void };
+		ui: { setFocus(component: unknown): void; requestRender(): void };
+		restoreComposer?: () => void;
+		mainRoot?: unknown;
+	};
+	context.mainRoot = createMainRootStub({
+		editor: context.editor,
+		editorContainer: context.editorContainer,
+		ui: context.ui,
+		getRestoreComposer: () => context.restoreComposer,
+	});
+	return ctx;
 }
