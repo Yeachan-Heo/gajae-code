@@ -33,6 +33,8 @@ const SLASH_COMMAND_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
 	maxPrimaryColumnWidth: 32,
 };
 
+const MAX_UNDO_STACK_SIZE = 200;
+
 const NON_ASCII_PATTERN = /[^\x00-\x7f]/;
 
 function isAsciiText(str: string): boolean {
@@ -1290,6 +1292,17 @@ export class Editor implements Component, Focusable {
 			this.#jumpMode = null;
 		}
 
+		// Fast path for ordinary single-byte printable ASCII characters:
+		// when not buffering a bracketed paste and no keybinding claims this key,
+		// skip all sequential shortcut checks and insert directly.
+		if (data.length === 1 && !this.#pasteHandler.hasPendingFrame) {
+			const code = data.charCodeAt(0);
+			if (code >= 0x20 && code <= 0x7e && !kb.hasAnyMatch(data)) {
+				this.#insertCharacter(data);
+				return;
+			}
+		}
+
 		// Handle bracketed paste mode
 		const paste =
 			data === "\x1b" && !this.#pasteHandler.hasPendingFrame
@@ -2487,6 +2500,9 @@ export class Editor implements Component, Focusable {
 
 	#recordUndoState(): void {
 		if (this.#suspendUndo) return;
+		if (this.#undoStack.length >= MAX_UNDO_STACK_SIZE) {
+			this.#undoStack.shift();
+		}
 		this.#undoStack.push({
 			lines: [...this.#state.lines],
 			cursorLine: this.#state.cursorLine,

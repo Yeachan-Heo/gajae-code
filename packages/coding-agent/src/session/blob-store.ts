@@ -3,15 +3,7 @@ import * as fs from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import {
-	exactUnlink,
-	Process,
-	putResidentCacheBlob,
-	removeTreeNoFollow,
-	renameNoReplacePath,
-	renameNoReplacePathAsync,
-	sweepResidentCacheRoot as sweepResidentCacheRootNative,
-} from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { isEnoent, logger, postmortem } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { readLinuxProcStartTimeSync } from "../gjc-runtime/linux-proc";
@@ -20,6 +12,7 @@ import { PS_COMMAND } from "../utils/ps-command";
 const BLOB_PREFIX = "blob:sha256:";
 const CANONICAL_BLOB_NAME = /^[0-9a-f]{64}$/;
 const TAKE_BLOB_BUFFER_OWNERSHIP = Symbol("takeBlobBufferOwnership");
+const READONLY_BLOB_BUFFER = Symbol("readonlyBlobBuffer");
 
 function isCanonicalBlobHash(hash: string): boolean {
 	return hash.length === 64 && CANONICAL_BLOB_NAME.test(hash);
@@ -60,6 +53,8 @@ const BLOB_HARD_LINK_FALLBACK_CODES = new Set([
 const RESIDENT_CACHE_OWNER_RECORD = "owner.json";
 const RESIDENT_CACHE_GC_MAX_DIRECTORIES = 64;
 const RESIDENT_CACHE_GC_MAX_DURATION_MS = 250;
+const RESIDENT_CACHE_SWEEP_COOLDOWN_MS = 60_000;
+const RESIDENT_CACHE_SWEEP_COOLDOWN_MAX_ROOTS = 64;
 const RESIDENT_CACHE_SWEEP_EXPECTED_IO_CODES = new Set([
 	"EACCES",
 	"EBUSY",
@@ -79,6 +74,8 @@ const RESIDENT_CACHE_SWEEP_EXPECTED_IO_CODES = new Set([
 ]);
 const ownedResidentCacheInstanceDirs = new Set<string>();
 const activeResidentCacheRootSweeps = new Set<string>();
+const scheduledResidentCacheRootSweeps = new Map<string, number>();
+const pendingResidentCacheSweepTimers = new Set<string>();
 let ownResidentCacheProcessStart: ResidentCacheProcessStart | undefined;
 
 /** Marks `startTimeMs` as an absolute instant parsed from a UTC-pinned `ps` render (non-Linux). */
@@ -325,7 +322,7 @@ function residentCacheUtcProcessStart(pid: number): ResidentCacheProcessStart {
 	if (process.platform === "darwin") {
 		let startTimeMs: number | null = null;
 		try {
-			startTimeMs = Process.startTimeUtcMs(pid);
+			startTimeMs = piNatives.Process.startTimeUtcMs(pid);
 		} catch {
 			// An unavailable process-start source cannot prove PID reuse.
 		}
@@ -541,7 +538,7 @@ function removeResidentCacheTreeNoFollow(pathname: string): void {
 		fs.unlinkSync === unmockedUnlinkSync &&
 		fs.rmdirSync === unmockedRmdirSync
 	) {
-		const removed = removeTreeNoFollow(pathname);
+		const removed = piNatives.removeTreeNoFollow(pathname);
 		if (removed.ok) return;
 		if (removed.code !== "unsupported_platform") {
 			throw new Error(removed.message ?? removed.code ?? "remove_tree_no_follow failed");
@@ -802,7 +799,7 @@ export async function sweepResidentCacheRoot(root: string, options: ResidentCach
 					if (rel.length > 0 && !rel.includes(path.sep)) ownedNames.push(rel);
 				}
 			}
-			const swept = sweepResidentCacheRootNative(root, uid, ownedNames, maxDirectories, maxDurationMs);
+			const swept = piNatives.sweepResidentCacheRoot(root, uid, ownedNames, maxDirectories, maxDurationMs);
 			if (swept.ok) return;
 			if (swept.code !== "unsupported_platform") {
 				logger.debug("Resident cache GC sweep skipped", { root, code: swept.code, error: swept.message });
@@ -844,10 +841,41 @@ export async function sweepResidentCacheRoot(root: string, options: ResidentCach
 	}
 }
 
+/** @internal Reset per-root scheduled sweep cooldown state — test-only. */
+export function resetResidentCacheRootSweepCooldownForTests(root?: string): void {
+	if (root === undefined) {
+		scheduledResidentCacheRootSweeps.clear();
+		return;
+	}
+	scheduledResidentCacheRootSweeps.delete(path.resolve(root));
+}
+
 function scheduleResidentCacheRootSweep(root: string): void {
-	void sweepResidentCacheRoot(root).catch(error => {
-		logger.debug("Resident cache GC sweep failed", { root, error: String(error) });
-	});
+	const rootKey = path.resolve(root);
+	if (activeResidentCacheRootSweeps.has(rootKey) || pendingResidentCacheSweepTimers.has(rootKey)) return;
+	const now = Date.now();
+	const lastScheduled = scheduledResidentCacheRootSweeps.get(rootKey);
+	if (lastScheduled !== undefined && now - lastScheduled < RESIDENT_CACHE_SWEEP_COOLDOWN_MS) return;
+	if (scheduledResidentCacheRootSweeps.size >= RESIDENT_CACHE_SWEEP_COOLDOWN_MAX_ROOTS) {
+		for (const [key, timestamp] of scheduledResidentCacheRootSweeps) {
+			if (now - timestamp >= RESIDENT_CACHE_SWEEP_COOLDOWN_MS) {
+				scheduledResidentCacheRootSweeps.delete(key);
+			}
+		}
+		if (scheduledResidentCacheRootSweeps.size >= RESIDENT_CACHE_SWEEP_COOLDOWN_MAX_ROOTS) {
+			const oldest = scheduledResidentCacheRootSweeps.keys().next().value;
+			if (oldest !== undefined) scheduledResidentCacheRootSweeps.delete(oldest);
+		}
+	}
+	scheduledResidentCacheRootSweeps.set(rootKey, now);
+	pendingResidentCacheSweepTimers.add(rootKey);
+	const timer = setTimeout(() => {
+		pendingResidentCacheSweepTimers.delete(rootKey);
+		void sweepResidentCacheRoot(root).catch(error => {
+			logger.debug("Resident cache GC sweep failed", { root, error: String(error) });
+		});
+	}, 0);
+	timer.unref?.();
 }
 
 /**
@@ -1155,7 +1183,7 @@ function removeNewResidentCacheBlob(blobPath: string, expected: fs.Stats): void 
 function putResidentCacheBlobSync(dir: string, data: Buffer): BlobPutResult {
 	if (process.platform !== "win32" && fs.openSync === unmockedOpenSync) {
 		const uid = residentCacheOwnerUid(dir);
-		const result = putResidentCacheBlob(dir, data, uid);
+		const result = piNatives.putResidentCacheBlob(dir, data, uid);
 		if (result.ok && result.hash) {
 			return makeBlobPutResult(result.hash, path.join(dir, result.hash));
 		}
@@ -1263,7 +1291,7 @@ function installImmutableBlobSync(dir: string, data: Buffer): CheckedBlobPutResu
 			// The native rename opens every ancestor with O_NOFOLLOW, so resolve the
 			// store directory first to allow a symlinked ancestor (e.g. /tmp links).
 			const resolvedDir = fs.realpathSync(dir);
-			const published = renameNoReplacePath(
+			const published = piNatives.renameNoReplacePath(
 				path.join(resolvedDir, path.basename(tempPath)),
 				path.join(resolvedDir, hash),
 			);
@@ -1339,7 +1367,7 @@ async function installImmutableBlob(dir: string, data: Buffer): Promise<CheckedB
 			// The native rename opens every ancestor with O_NOFOLLOW, so resolve the
 			// store directory first to allow a symlinked ancestor (e.g. /tmp links).
 			const resolvedDir = await fsp.realpath(dir);
-			const published = await renameNoReplacePathAsync(
+			const published = await piNatives.renameNoReplacePathAsync(
 				path.join(resolvedDir, path.basename(tempPath)),
 				path.join(resolvedDir, hash),
 			);
@@ -1440,7 +1468,7 @@ export class BlobStore {
 	}
 
 	/** Synchronously read blob by hash, returns Buffer or null if not found. */
-	getSync(hash: string): Buffer | null {
+	getSync(hash: string, _readonly?: typeof READONLY_BLOB_BUFFER): Buffer | null {
 		if (!isCanonicalBlobHash(hash)) return null;
 		const blobPath = path.join(this.dir, hash);
 		for (let attempt = 0; attempt < 2; attempt++) {
@@ -1629,8 +1657,7 @@ export class EphemeralBlobStore extends BlobStore {
 
 	putImmutableSync(data: Buffer): CheckedBlobPutResult {
 		if (this.#adoptedVerifiedDir) {
-			const result = putResidentCacheBlobSync(this.dir, data);
-			this.#cachePut(result.hash, data);
+			const result = this.putSync(data);
 			return makeBlobPutResult(result.hash, result.path, data.byteLength);
 		}
 		const result = super.putImmutableSync(data);
@@ -1643,7 +1670,7 @@ export class EphemeralBlobStore extends BlobStore {
 		return super.get(hash);
 	}
 
-	getSync(hash: string): Buffer | null {
+	getSync(hash: string, readonly?: typeof READONLY_BLOB_BUFFER): Buffer | null {
 		if (!isCanonicalBlobHash(hash)) return null;
 		const cached = this.#bufferCache.get(hash);
 		if (cached) {
@@ -1652,7 +1679,7 @@ export class EphemeralBlobStore extends BlobStore {
 				// Refresh LRU recency on hit.
 				this.#bufferCache.delete(hash);
 				this.#bufferCache.set(hash, cached);
-				return Buffer.from(cached);
+				return readonly === READONLY_BLOB_BUFFER ? cached : Buffer.from(cached);
 			}
 			this.#bufferCache.delete(hash);
 			this.#bufferCacheBytes -= cached.byteLength;
@@ -1661,8 +1688,15 @@ export class EphemeralBlobStore extends BlobStore {
 		const data = this.#adoptedVerifiedDir
 			? readVerifiedResidentCacheBlobSync(hash, path.join(this.dir, hash))
 			: super.getSync(hash);
-		if (data) this.#cachePut(hash, data);
-		return data;
+		if (data) {
+			if (readonly === READONLY_BLOB_BUFFER) {
+				this.#cachePut(hash, data, TAKE_BLOB_BUFFER_OWNERSHIP);
+				return data;
+			}
+			this.#cachePut(hash, data);
+			return data;
+		}
+		return null;
 	}
 
 	/** Return a trusted in-memory copy without reopening an invalidated cache path. */
@@ -1677,8 +1711,25 @@ export class EphemeralBlobStore extends BlobStore {
 	getCheckedSync(hash: string): Buffer | null {
 		if (this.#adoptedVerifiedDir) return this.getSync(hash);
 		const data = super.getCheckedSync(hash);
-		if (data) this.#cachePut(hash, data);
+		if (data) {
+			this.#cachePut(hash, data);
+		}
 		return data;
+	}
+
+	/** Current byte size of cached in-memory blob buffers. */
+	get bufferCacheBytes(): number {
+		return this.#bufferCacheBytes;
+	}
+
+	/**
+	 * Release in-memory cached blob buffers while keeping on-disk blobs intact.
+	 * Subsequent reads reopen and verify blobs from disk through the normal
+	 * fail-closed path.
+	 */
+	evictBufferCache(): void {
+		this.#bufferCache.clear();
+		this.#bufferCacheBytes = 0;
 	}
 
 	clear(): void {
@@ -1808,7 +1859,7 @@ export class MemoryBlobStore extends BlobStore {
 		return this.getSync(hash);
 	}
 
-	getSync(hash: string): Buffer | null {
+	getSync(hash: string, readonly?: typeof READONLY_BLOB_BUFFER): Buffer | null {
 		const data = this.#blobs.get(hash);
 		if (!data) return null;
 		if (!this.#canonical) {
@@ -1816,7 +1867,7 @@ export class MemoryBlobStore extends BlobStore {
 			this.#blobs.delete(hash);
 			this.#blobs.set(hash, data);
 		}
-		return Buffer.from(data);
+		return readonly === READONLY_BLOB_BUFFER ? data : Buffer.from(data);
 	}
 
 	async getChecked(hash: string): Promise<Buffer | null> {
@@ -1954,7 +2005,7 @@ export async function resolveImageData(blobStore: BlobStore, data: string): Prom
 export function resolveImageDataUrlSync(blobStore: BlobStore, data: string): string {
 	const hash = parseBlobRef(data);
 	if (!hash) return data;
-	const buffer = blobStore.getSync(hash);
+	const buffer = blobStore.getSync(hash, READONLY_BLOB_BUFFER);
 	if (!buffer) {
 		logger.warn("Blob not found for persisted image data URL", { hash });
 		return data;
@@ -1966,7 +2017,7 @@ export function resolveImageDataUrlSync(blobStore: BlobStore, data: string): str
 export function resolveImageDataSync(blobStore: BlobStore, data: string): string {
 	const hash = parseBlobRef(data);
 	if (!hash) return data;
-	const buffer = blobStore.getSync(hash);
+	const buffer = blobStore.getSync(hash, READONLY_BLOB_BUFFER);
 	if (!buffer) {
 		logger.warn("Blob not found for image reference", { hash });
 		return data;
@@ -1989,7 +2040,7 @@ export function resolveTextBlobSync(
 ): string {
 	const hash = parseBlobRef(data);
 	if (!hash) return data;
-	const buffer = blobStore.getSync(hash);
+	const buffer = blobStore.getSync(hash, READONLY_BLOB_BUFFER);
 	if (!buffer) {
 		throw new ResidentBlobMissingError(hash, context?.kind ?? "text", context?.sessionId, context?.sessionFile);
 	}
@@ -2010,7 +2061,7 @@ export function resolveResidentImageDataUrlSync(
 ): string {
 	const hash = parseBlobRef(data);
 	if (!hash) return data;
-	const buffer = blobStore.getSync(hash);
+	const buffer = blobStore.getSync(hash, READONLY_BLOB_BUFFER);
 	if (!buffer) {
 		throw new ResidentBlobMissingError(hash, "imageUrl", context?.sessionId, context?.sessionFile);
 	}
@@ -2028,7 +2079,7 @@ export function resolveResidentImageDataSync(
 ): string {
 	const hash = parseBlobRef(data);
 	if (!hash) return data;
-	const buffer = blobStore.getSync(hash);
+	const buffer = blobStore.getSync(hash, READONLY_BLOB_BUFFER);
 	if (!buffer) {
 		throw new ResidentBlobMissingError(hash, "imageData", context?.sessionId, context?.sessionFile);
 	}
@@ -2134,7 +2185,7 @@ async function pruneExpiredOrphanBlobReuseLeases(
 		} catch {
 			continue;
 		}
-		const removed = exactUnlink(leasePath, {
+		const removed = piNatives.exactUnlink(leasePath, {
 			dev: stat.dev,
 			ino: stat.ino,
 			nlink: stat.nlink,
@@ -2222,7 +2273,7 @@ async function restoreClaimedCanonicalBlob(
 	entry: CanonicalBlobEntry,
 	claimPath: string,
 ): Promise<{ outcome: "restored" } | { outcome: "canonical_published" } | { outcome: "failed"; reason: string }> {
-	const restored = await renameNoReplacePathAsync(claimPath, entry.path);
+	const restored = await piNatives.renameNoReplacePathAsync(claimPath, entry.path);
 	if (restored.ok) return { outcome: "restored" };
 	if (restored.reason === "destination_exists") {
 		// A concurrent put published a fresh blob at the canonical name. Verify it
@@ -2267,13 +2318,12 @@ export async function removeCanonicalBlob(
 	if (options.beforeUnlink && !(await options.beforeUnlink())) {
 		return { removed: false, reason: "blob_reference_evidence_changed" };
 	}
-
 	// Atomically claim the canonical name before deleting anything. A concurrent
 	// put that verified the blob wrote its reuse lease before verifying, so a
 	// lease observed after the claim belongs to a live writer whose reference is
 	// still pending; restore the claim instead of destroying the payload.
 	const claimPath = path.join(dir, `${blobClaimNamePrefix(entry.hash)}${crypto.randomUUID()}`);
-	const claimed = await renameNoReplacePathAsync(entry.path, claimPath);
+	const claimed = await piNatives.renameNoReplacePathAsync(entry.path, claimPath);
 	if (!claimed.ok) {
 		try {
 			await fsp.lstat(entry.path);
