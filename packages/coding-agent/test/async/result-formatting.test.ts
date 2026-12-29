@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { logger, TempDir } from "@gajae-code/utils";
+import { AsyncJobManager } from "../../src/async/job-manager";
 import { formatAsyncResultForFollowUp } from "../../src/async/result-formatting";
 import { SessionManager } from "../../src/session/session-manager";
 import { DEFAULT_ARTIFACT_MAX_BYTES } from "../../src/session/streaming-output";
@@ -90,5 +91,71 @@ describe("async completion result formatting", () => {
 		const saved = await Bun.file(artifactPath).text();
 		expect(saved).toContain("omitted at least 6 bytes");
 		expect(saved).not.toContain("�");
+	});
+
+	test("serializes manager completions and preserves fallback after delayed storage rejection", async () => {
+		const sessionManager = createManager();
+		const saveStarted = Promise.withResolvers<void>();
+		const saveGate = Promise.withResolvers<string | undefined>();
+		const secretError = "private delayed storage refusal /secret/path";
+		const save = vi.spyOn(sessionManager, "saveArtifact").mockImplementation(() => {
+			saveStarted.resolve();
+			return saveGate.promise;
+		});
+		const callbackOrder: string[] = [];
+		const delivered: { jobId: string; formatted: string }[] = [];
+		const longResult = "L".repeat(12_001);
+		const shortResult = "short completion";
+		const jobManager = new AsyncJobManager({
+			onJobComplete: async (jobId, result) => {
+				callbackOrder.push(jobId);
+				delivered.push({ jobId, formatted: await formatAsyncResultForFollowUp(sessionManager, result) });
+			},
+		});
+		try {
+			const longJobId = jobManager.register("bash", "long output", async () => longResult);
+			await saveStarted.promise;
+			expect(save).toHaveBeenCalledWith(longResult, "async");
+			expect(callbackOrder).toEqual([longJobId]);
+			expect(delivered).toEqual([]);
+
+			const shortJobId = jobManager.register("bash", "short output", async () => shortResult);
+			const shortJob = jobManager.getJob(shortJobId);
+			if (!shortJob) throw new Error("expected short job");
+			await shortJob.promise;
+			expect(shortJob.status).toBe("completed");
+			// The short runner ended while the first completion still held the serialized delivery loop.
+			expect(callbackOrder).toEqual([longJobId]);
+			expect(delivered).toEqual([]);
+
+			// The pending save exceeds the one-second artifact finalization bound and the manager
+			// still drains both serialized completions through the second short delivery.
+			expect(await jobManager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+			expect(callbackOrder).toEqual([longJobId, shortJobId]);
+			expect(delivered).toHaveLength(2);
+			const [longDelivery, shortDelivery] = delivered;
+			if (!longDelivery || !shortDelivery) throw new Error("expected ordered deliveries");
+			expect(longDelivery.jobId).toBe(longJobId);
+			const preview = `${"L".repeat(4_000)}\n\n[Output truncated. Showing first ${(4_000).toLocaleString()} characters.]`;
+			expect(longDelivery.formatted).toBe(
+				`${preview}\n[Completion output storage unavailable; only the preview is available here.]`,
+			);
+			expect(longDelivery.formatted).not.toContain("artifact://");
+			expect(longDelivery.formatted).not.toContain(secretError);
+			expect(longDelivery.formatted).not.toContain("/secret/path");
+			expect(shortDelivery).toEqual({ jobId: shortJobId, formatted: shortResult });
+			expect(save.mock.calls).toEqual([[longResult, "async"]]);
+
+			// Reject only after both deliveries settled: no stale reference or retry may appear.
+			saveGate.reject(new Error(secretError));
+			await Bun.sleep(0);
+			expect(callbackOrder).toEqual([longJobId, shortJobId]);
+			expect(delivered).toEqual([longDelivery, shortDelivery]);
+			expect(save.mock.calls).toEqual([[longResult, "async"]]);
+			expect(jobManager.getDeliveryState()).toMatchObject({ queued: 0, deadLettered: 0 });
+		} finally {
+			saveGate.resolve(undefined);
+			await jobManager.dispose({ timeoutMs: 1_000 });
+		}
 	});
 });

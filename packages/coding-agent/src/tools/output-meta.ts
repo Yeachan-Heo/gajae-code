@@ -16,8 +16,10 @@ import { getDefault, type Settings } from "../config/settings";
 import { formatGroupedDiagnosticMessages } from "../lsp/utils";
 import type { Theme } from "../modes/theme/theme";
 import { maskExcerptSecrets } from "../session/internal/mask-excerpt-secrets";
-import { sessionArtifactCapability } from "../session/session-manager";
+import { type SessionArtifactCapability, sessionArtifactCapability } from "../session/session-manager";
 import {
+	awaitBoundedArtifactOperation,
+	DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS,
 	formatMiddleElisionMarker,
 	type OutputSummary,
 	type ReadWindow,
@@ -1037,6 +1039,27 @@ export function resolveOutputMaxColumns(s: Settings | undefined): number {
 	return s?.get("tools.outputMaxColumns") ?? getDefault("tools.outputMaxColumns");
 }
 
+function artifactCapabilityForContext(context: AgentToolContext | undefined) {
+	return sessionArtifactCapability(context?.sessionManager);
+}
+
+/** Never let a deferred save follow the session manager into a different session. */
+async function saveToolOutput(capability: SessionArtifactCapability, text: string, toolName: string) {
+	try {
+		const publish = capability.captureArtifactPublication();
+		const outcome = await awaitBoundedArtifactOperation(() => publish(text, toolName));
+		if (outcome.status === "settled") return { id: outcome.value };
+		if (outcome.status === "timed-out")
+			return {
+				failure: `save timed out after ${DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS}ms; no artifact reference is available`,
+			};
+		if (outcome.status === "busy") return { failure: "save capacity exhausted; no artifact reference is available" };
+	} catch {
+		// Do not expose private paths or other publisher errors in the result.
+	}
+	return { failure: "no artifact reference is available" };
+}
+
 /**
  * If the tool result text exceeds the spill threshold, save the full output
  * as a session artifact and replace the content with a head+tail (middle
@@ -1044,10 +1067,6 @@ export function resolveOutputMaxColumns(s: Settings | undefined): number {
  * is 0, falls back to tail-only truncation. Skips when the tool already
  * saved its own artifact (e.g. bash/python via OutputSink).
  */
-function artifactCapabilityForContext(context: AgentToolContext | undefined) {
-	return sessionArtifactCapability(context?.sessionManager);
-}
-
 async function spillLargeResultToArtifact(
 	result: AgentToolResult,
 	toolName: string,
@@ -1085,13 +1104,8 @@ async function spillLargeResultToArtifact(
 	const totalBytes = Buffer.byteLength(fullText, "utf-8");
 	if (totalBytes <= effectiveThreshold) return result;
 
-	// Save full output as artifact
-	let artifactId: string | undefined;
-	try {
-		artifactId = await artifactCapability.saveArtifact(fullText, toolName);
-	} catch {
-		return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets);
-	}
+	const { id: artifactId, failure } = await saveToolOutput(artifactCapability, fullText, toolName);
+	if (failure) return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets, failure);
 	if (!artifactId) return result;
 
 	// Truncate: middle elision when a head budget is configured, otherwise tail-only.
@@ -1234,11 +1248,10 @@ async function enforceInlineResultBackstop(
 		return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets);
 	}
 	if (!artifactId && artifactCapability) {
-		try {
-			artifactId = await artifactCapability.saveArtifact(fullText, toolName);
-		} catch {
-			return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets);
-		}
+		const saved = await saveToolOutput(artifactCapability, fullText, toolName);
+		if (saved.failure)
+			return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets, saved.failure);
+		artifactId = saved.id;
 	}
 	// Without an artifact the elided text would be unrecoverable (e.g. standalone
 	// `gjc read` has no session store), so an uncapped result beats silent loss.
@@ -1268,6 +1281,7 @@ function inlineExcerpt(
 	settings: Settings | undefined,
 	artifactId: string | undefined,
 	plainSecrets?: readonly string[],
+	failure?: string,
 ): AgentToolResult {
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	const { maxInlineBytes: cap, tailLines } = getSpillConfig(settings);
@@ -1347,7 +1361,7 @@ function inlineExcerpt(
 
 	const nextOffsetProp =
 		isToolOwnedWindow && priorTruncation?.nextOffset !== undefined ? { nextOffset: priorTruncation.nextOffset } : {};
-	const diagnostic = priorTruncation?.artifactFailureDiagnostic;
+	const diagnostic = priorTruncation?.artifactFailureDiagnostic ?? failure;
 	const priorArtifactFailureDiagnostic =
 		diagnostic && plainSecrets ? maskExcerptSecrets(diagnostic, plainSecrets) : diagnostic;
 	// A second truncation can drop a notice that was originally in the body.

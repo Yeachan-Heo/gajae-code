@@ -1,6 +1,10 @@
 import { logger } from "@gajae-code/utils";
 import type { SessionManager } from "../session/session-manager";
-import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "../session/streaming-output";
+import {
+	awaitBoundedArtifactOperation,
+	DEFAULT_ARTIFACT_MAX_BYTES,
+	truncateHeadBytes,
+} from "../session/streaming-output";
 
 const ASYNC_INLINE_RESULT_MAX_CHARS = 12_000;
 const ASYNC_PREVIEW_MAX_CHARS = 4_000;
@@ -15,7 +19,12 @@ export async function formatAsyncResultForFollowUp(
 	// Denied owned deliveries must not leave unreferenced output artifacts.
 	if (!allowArtifact) return preview;
 	try {
-		const artifactId = await sessionManager.saveArtifact(result, "async");
+		// Capture before the deferred save so a session switch cannot redirect it.
+		// Only bound storage, never retry the delivery callback or the command.
+		const publish = sessionManager.captureArtifactPublication();
+		const saved = await awaitBoundedArtifactOperation(() => publish(result, "async"));
+		if (saved.status === "failed") throw saved.error;
+		const artifactId = saved.status === "settled" ? saved.value : undefined;
 		if (artifactId) {
 			const bytes = Buffer.byteLength(result, "utf8");
 			const omittedBytes =

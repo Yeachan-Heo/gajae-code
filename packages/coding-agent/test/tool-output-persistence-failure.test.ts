@@ -7,6 +7,7 @@ import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { wrapUntrustedContent } from "@gajae-code/coding-agent/session/messages";
 import { createReadonlySessionManager, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { formatTruncationFooter, wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
+import { withTimeout } from "@gajae-code/utils";
 
 const secret = "persistence-test-secret-value";
 const full = wrapUntrustedContent(`HEAD\n${"payload 한글\n".repeat(2000)}${secret}-sensitive-suffix-private-end TAIL`);
@@ -119,11 +120,22 @@ for (const [path, name, cap] of [
 	["threshold and backstop", "probe", 1],
 ] as const) {
 	describe(`tool output persistence: ${path}`, () => {
-		for (const outcome of ["throw", "reject", "saved", "undefined", "standalone"] as const) {
+		for (const outcome of [
+			"throw",
+			"reject",
+			"saved",
+			"undefined",
+			"standalone",
+			"pending-resolve",
+			"pending-reject",
+		] as const) {
 			test(outcome, async () => {
+				const pending = outcome === "pending-resolve" || outcome === "pending-reject";
+				const deferred = Promise.withResolvers<string | undefined>();
+				let run: Promise<AgentToolResult> | undefined;
 				const original: AgentToolResult = {
 					content: [image, { type: "text", text: full }],
-					isError: outcome === "reject",
+					isError: outcome === "reject" || outcome === "pending-reject",
 					details: { exitCode: 42, meta: { source: { type: "path", value: "probe.txt" } } },
 				};
 				const execute = vi.fn(async () => original);
@@ -135,6 +147,7 @@ for (const [path, name, cap] of [
 				} as unknown as AgentTool);
 				const manager = SessionManager.inMemory();
 				const save = vi.spyOn(manager, "saveArtifact").mockImplementation(() => {
+					if (pending) return deferred.promise;
 					const error = new Error("/private/session artifact://bogus");
 					if (outcome === "throw") throw error;
 					if (outcome === "reject") return Promise.reject(error);
@@ -147,7 +160,7 @@ for (const [path, name, cap] of [
 					process.env.GJC_PERSISTENCE_TEST_SECRET = secret;
 					process.env.GJC_PERSISTENCE_LONG_SECRET = `${secret}-sensitive-suffix`;
 					process.env.GJC_PERSISTENCE_CROSS_SECRET = "sensitive-suffix-private-end";
-					const result = await tool.execute("call", {}, undefined, undefined, {
+					run = tool.execute("call", {}, undefined, undefined, {
 						settings: Settings.isolated({
 							"tools.artifactSpillThreshold": 1,
 							"tools.artifactTailBytes": 2,
@@ -157,6 +170,7 @@ for (const [path, name, cap] of [
 						}),
 						sessionManager: outcome === "standalone" ? undefined : createReadonlySessionManager(manager),
 					} as AgentToolContext);
+					const result = await withTimeout(run, 3_000, "tool blocked by artifact save");
 					expect(execute).toHaveBeenCalledTimes(1);
 					expect(result.isError).toBe(original.isError);
 					expect(result.details).toMatchObject(original.details);
@@ -185,8 +199,24 @@ for (const [path, name, cap] of [
 						expect(JSON.stringify(result)).not.toMatch(
 							/artifact:\/\/|private\/session|persistence-test-secret-value|sensitive-suffix/,
 						);
+						if (pending) {
+							expect(block.text).toContain("save timed out after 1000ms");
+							expect(result.details?.meta.truncation.artifactFailureDiagnostic).toBe(
+								"save timed out after 1000ms; no artifact reference is available",
+							);
+							const snapshot = structuredClone(result);
+							if (outcome === "pending-reject") deferred.reject(new Error("late artifact save rejection"));
+							else deferred.resolve("late-artifact-id");
+							await Bun.sleep(0);
+							expect(save).toHaveBeenCalledTimes(1);
+							expect(result).toEqual(snapshot);
+							expect(result.details?.meta.truncation.artifactId).toBeUndefined();
+							expect(JSON.stringify(result)).not.toContain("late-artifact-id");
+						}
 					}
 				} finally {
+					deferred.resolve(undefined);
+					await run?.catch(() => undefined);
 					save.mockRestore();
 					if (previous === undefined) delete process.env.GJC_PERSISTENCE_TEST_SECRET;
 					else process.env.GJC_PERSISTENCE_TEST_SECRET = previous;
@@ -310,6 +340,68 @@ test("re-truncation masks plain secrets in a failed-save diagnostic and the mode
 		else process.env.GJC_PERSISTENCE_LONG_SECRET = previousLong;
 		if (previousCross === undefined) delete process.env.GJC_PERSISTENCE_CROSS_SECRET;
 		else process.env.GJC_PERSISTENCE_CROSS_SECRET = previousCross;
+		await manager.close();
+	}
+});
+
+test("all eight pending artifact saves make the next save busy until late settlement", async () => {
+	const original: AgentToolResult = {
+		content: [image, { type: "text", text: full }],
+		isError: false,
+		details: { exitCode: 42, meta: { source: { type: "path", value: "probe.txt" } } },
+	};
+	const tool = wrapToolWithMetaNotice({
+		name: "probe",
+		description: "",
+		parameters: {},
+		execute: async () => original,
+	} as unknown as AgentTool);
+	const manager = SessionManager.inMemory();
+	const slots = Promise.withResolvers<string | undefined>();
+	const save = vi.spyOn(manager, "saveArtifact").mockImplementation(() => slots.promise);
+	const context = {
+		settings: Settings.isolated({
+			"tools.artifactSpillThreshold": 1,
+			"tools.artifactTailBytes": 2,
+			"tools.artifactHeadBytes": 0,
+			"tools.maxInlineResultBytes": 0,
+		}),
+		sessionManager: createReadonlySessionManager(manager),
+	} as AgentToolContext;
+	const attempts: Promise<AgentToolResult>[] = Array.from({ length: 8 }, () =>
+		tool.execute("call", {}, undefined, undefined, context),
+	);
+	try {
+		// The callers have timed out; all eight saves are still physically pending.
+		const results = await withTimeout(Promise.all(attempts), 3_000, "blocked artifact callers");
+		for (const result of results)
+			expect(result.details?.meta.truncation.artifactFailureDiagnostic).toContain("timed out");
+		const busy = await tool.execute("call", {}, undefined, undefined, context);
+		expect(save).toHaveBeenCalledTimes(8);
+		expect(busy.details).toMatchObject(original.details);
+		expect(busy.content[0]).toEqual(image);
+		const block = busy.content[1];
+		if (block.type !== "text") throw new Error("Missing capacity excerpt");
+		expect(block.text).toContain(
+			"Artifact storage failed: save capacity exhausted; no artifact reference is available",
+		);
+		expect(block.text).not.toContain("artifact://");
+		expect(Buffer.byteLength(block.text)).toBeLessThanOrEqual(2 * 1024);
+		expect(busy.details?.meta.truncation.artifactId).toBeUndefined();
+
+		slots.resolve("late-artifact-id");
+		await Bun.sleep(0);
+		save.mockResolvedValue("recovered-id");
+		const recovered = await tool.execute("call", {}, undefined, undefined, context);
+		expect(save.mock.calls.length).toBe(9);
+		expect(recovered.details?.meta.truncation.artifactId).toBe("recovered-id");
+		const recoveredBlock = recovered.content[1];
+		if (recoveredBlock.type !== "text") throw new Error("Missing recovered excerpt");
+		expect(recoveredBlock.text).toContain("artifact://recovered-id");
+	} finally {
+		slots.resolve("late-artifact-id");
+		await Promise.allSettled(attempts);
+		save.mockRestore();
 		await manager.close();
 	}
 });
