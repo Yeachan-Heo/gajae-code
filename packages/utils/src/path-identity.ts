@@ -1,12 +1,29 @@
-// Keep this native-backed helper out of the utils root barrel: only callers
-// that need stable path identity should load the native package.
+// Keep this native-backed helper lazy: only Windows path-identity callers
+// actually invoke the native package.
 import * as fs from "node:fs";
 import * as path from "node:path";
-import * as nativeBindings from "@gajae-code/natives";
+import type {
+	directoryCaseSensitive as directoryCaseSensitiveFn,
+	windowsOrdinalCaseFold as windowsOrdinalCaseFoldFn,
+} from "@gajae-code/natives";
+
+interface PathIdentityNativeBindings {
+	readonly directoryCaseSensitive: typeof directoryCaseSensitiveFn;
+	readonly windowsOrdinalCaseFold: typeof windowsOrdinalCaseFoldFn;
+}
+
+let cachedNativeBindings: PathIdentityNativeBindings | undefined;
+
+function getNativeBindings(): PathIdentityNativeBindings {
+	if (!cachedNativeBindings) {
+		cachedNativeBindings = require("@gajae-code/natives") as PathIdentityNativeBindings;
+	}
+	return cachedNativeBindings;
+}
 
 function windowsDirectoryCaseSensitivity(directoryPath: string): boolean | undefined {
 	try {
-		return nativeBindings.directoryCaseSensitive(directoryPath) ?? undefined;
+		return getNativeBindings().directoryCaseSensitive(directoryPath) ?? undefined;
 	} catch {
 		return undefined;
 	}
@@ -30,7 +47,7 @@ function isWellFormedUtf16(value: string): boolean {
 function windowsOrdinalCaseFold(value: string): string | undefined {
 	if (!isWellFormedUtf16(value)) return undefined;
 	try {
-		return nativeBindings.windowsOrdinalCaseFold(value);
+		return getNativeBindings().windowsOrdinalCaseFold(value);
 	} catch {
 		return undefined;
 	}

@@ -12,12 +12,12 @@ import * as fs from "node:fs/promises";
 
 import * as path from "node:path";
 
-import {
-	type NativeOwnerOnlyFileReadResult,
-	openRecoveryFsRoot,
-	type RecoveryFsRoot,
-	readOwnerOnlyFile,
-	verifyOwnerOnlyPathSecurity,
+import type {
+	NativeOwnerOnlyFileReadResult,
+	openRecoveryFsRoot as openRecoveryFsRootFn,
+	RecoveryFsRoot,
+	readOwnerOnlyFile as readOwnerOnlyFileFn,
+	verifyOwnerOnlyPathSecurity as verifyOwnerOnlyPathSecurityFn,
 } from "@gajae-code/natives";
 import { isRecord } from "@gajae-code/utils";
 import { isCompiledBinary } from "@gajae-code/utils/env";
@@ -41,6 +41,21 @@ import {
 	managedOwnerAdmittedChildPid,
 } from "./managed-owner-binding";
 import { ensureOwnerLifecycleDirectorySync, isPlainOwnerLifecycleFile } from "./owner-lifecycle-path";
+
+interface TmuxOwnerIsolationNativeBindings {
+	openRecoveryFsRoot: typeof openRecoveryFsRootFn;
+	readOwnerOnlyFile: typeof readOwnerOnlyFileFn;
+	verifyOwnerOnlyPathSecurity: typeof verifyOwnerOnlyPathSecurityFn;
+}
+
+let tmuxOwnerIsolationNativeBindingsCache: TmuxOwnerIsolationNativeBindings | undefined;
+
+function getTmuxOwnerIsolationNativeBindings(): TmuxOwnerIsolationNativeBindings {
+	if (!tmuxOwnerIsolationNativeBindingsCache) {
+		tmuxOwnerIsolationNativeBindingsCache = require("@gajae-code/natives") as TmuxOwnerIsolationNativeBindings;
+	}
+	return tmuxOwnerIsolationNativeBindingsCache;
+}
 
 export const TMUX_OWNER_ISOLATION_SCHEMA_VERSION = 1;
 export const TMUX_OWNER_ISOLATION_MAX_LINE_BYTES = 16 * 1024;
@@ -1269,7 +1284,7 @@ function scanManagedOwnerPredecessor(
 	const predecessorToken = tokens[0]!;
 	if (!/^[A-Za-z0-9._-]+$/.test(predecessorToken)) throw new Error("managed_owner_replacement_evidence_untrusted");
 	if (process.platform !== "linux") throw new Error("managed_owner_replacement_evidence_unavailable");
-	const authority = openRecoveryFsRoot(root);
+	const authority = getTmuxOwnerIsolationNativeBindings().openRecoveryFsRoot(root);
 	try {
 		const binding = exactManagedOwnerJson(authority, `child-${predecessorToken}.binding.json`);
 		const receipt = exactManagedOwnerJson(authority, `sigabrt-${predecessorToken}.receipt.json`);
@@ -1677,7 +1692,8 @@ function holdCloserLock(paths: LifecyclePaths): Database | null {
 			const { O_CREAT, O_EXCL, O_NOFOLLOW, O_RDWR } = fsSync.constants;
 			fsSync.closeSync(fsSync.openSync(paths.closerLockFile, O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR, 0o600));
 		}
-		if (!verifyOwnerOnlyPathSecurity(paths.closerLockFile, "file").ok) return null;
+		if (!getTmuxOwnerIsolationNativeBindings().verifyOwnerOnlyPathSecurity(paths.closerLockFile, "file").ok)
+			return null;
 		const database = new Database(paths.closerLockFile, { readwrite: true, create: false });
 		try {
 			configureLockDatabase(database, 0);
@@ -1703,7 +1719,8 @@ function releaseCloserLock(database: Database): void {
 
 /** Darwin: whether the closer that published this generation's intent is still waiting. */
 function closerWaiting(paths: LifecyclePaths): boolean {
-	if (!verifyOwnerOnlyPathSecurity(paths.closerLockFile, "file").ok) return false;
+	if (!getTmuxOwnerIsolationNativeBindings().verifyOwnerOnlyPathSecurity(paths.closerLockFile, "file").ok)
+		return false;
 	let database: Database;
 	try {
 		database = new Database(paths.closerLockFile, { readwrite: true, create: false });
@@ -1725,6 +1742,7 @@ function closerWaiting(paths: LifecyclePaths): boolean {
 function acquireSqliteLockSync(paths: LifecyclePaths, waitMs: number, existingOnly = false): Database | null {
 	try {
 		if (existingOnly) {
+			const { verifyOwnerOnlyPathSecurity } = getTmuxOwnerIsolationNativeBindings();
 			if (
 				!verifyOwnerOnlyPathSecurity(paths.root, "directory").ok ||
 				!verifyOwnerOnlyPathSecurity(paths.lockDatabaseFile, "file").ok
@@ -2237,6 +2255,7 @@ const OWNER_READ_SETTLE_DELAY_MS = 2;
  * still fail closed on the first observation.
  */
 export function readOwnerOnlyFileSettled(file: string, maxBytes: number): NativeOwnerOnlyFileReadResult {
+	const { readOwnerOnlyFile } = getTmuxOwnerIsolationNativeBindings();
 	let result = readOwnerOnlyFile(file, maxBytes);
 	for (
 		let attempt = 1;
@@ -2296,7 +2315,7 @@ function assertNoIntentHistory(paths: LifecyclePaths, includeCanonical: boolean)
  * failure, including an existing record, publishes nothing new.
  */
 function createOwnerOnlyRecordSync(root: string, file: string, value: unknown): boolean {
-	if (!verifyOwnerOnlyPathSecurity(root, "directory").ok) return false;
+	if (!getTmuxOwnerIsolationNativeBindings().verifyOwnerOnlyPathSecurity(root, "directory").ok) return false;
 	const { O_CREAT, O_EXCL, O_NOFOLLOW, O_WRONLY } = fsSync.constants;
 	let descriptor: number;
 	try {
@@ -2440,7 +2459,8 @@ export async function recordManagedOwnerChildExit(stateDir: string, record: Mana
 	if (!isManagedOwnerChildExit(record)) throw new Error("managed_owner_child_exit_invalid");
 	const paths = lifecyclePaths(stateDir, record.session_id, record.generation);
 	// The incident below is written by pathname, so the root is verified first.
-	if (!verifyOwnerOnlyPathSecurity(paths.root, "directory").ok) throw new Error("managed_owner_child_exit_unrecorded");
+	if (!getTmuxOwnerIsolationNativeBindings().verifyOwnerOnlyPathSecurity(paths.root, "directory").ok)
+		throw new Error("managed_owner_child_exit_unrecorded");
 	if (!record.explained) {
 		// The incident is durable before the record that ends reconciliation, so a
 		// supervisor killed in between never leaves an unexplained exit without it.

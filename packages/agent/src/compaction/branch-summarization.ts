@@ -5,13 +5,11 @@
  * a summary of the branch being left so context isn't lost.
  */
 
+import type { Model, ProviderSessionState, SimpleStreamOptions } from "@gajae-code/ai/types";
 import {
 	isLocalDispatchRefusalMessage,
 	localDispatchRefusalErrorFromMessage,
-	type Model,
-	type ProviderSessionState,
-	type SimpleStreamOptions,
-} from "@gajae-code/ai";
+} from "@gajae-code/ai/utils/provider-dispatch";
 import { assertEndpointConfiguration, type EndpointConfiguration, prompt } from "@gajae-code/utils";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import type { AgentMessage } from "../types";

@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent, TextContent } from "@gajae-code/ai/core";
-import { flushDirectoryEntryPath } from "@gajae-code/natives";
+import type { flushDirectoryEntryPath as flushDirectoryEntryPathFn } from "@gajae-code/natives";
 import { getBlobsDir } from "@gajae-code/utils";
 import { canonicalJson } from "../sdk/broker/canonical-json";
 import { buildStoredSessionEntries } from "../sdk/session-readonly/format";
@@ -18,6 +18,19 @@ import { checkedRedactor, extractEveryUserRequest, FRESH_AUDIT_RESTART_MESSAGE_T
 const SEED_DIR = "fresh-audit-restart-seeds";
 const SEED_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const MAX_RECORD_BYTES = 4_096;
+
+interface SeedProvenanceNativeBindings {
+	flushDirectoryEntryPath: typeof flushDirectoryEntryPathFn;
+}
+
+let seedProvenanceNativeBindingsCache: SeedProvenanceNativeBindings | undefined;
+
+function getSeedProvenanceNativeBindings(): SeedProvenanceNativeBindings {
+	if (!seedProvenanceNativeBindingsCache) {
+		seedProvenanceNativeBindingsCache = require("@gajae-code/natives") as SeedProvenanceNativeBindings;
+	}
+	return seedProvenanceNativeBindingsCache;
+}
 
 interface RestartSeedIdentity {
 	seedId: string;
@@ -153,7 +166,8 @@ function cleanupProof(record: RestartSeedProvenance, intentDigest: string): stri
 async function syncSuccessorDirectory(sessionFile: string): Promise<void> {
 	const parent = path.dirname(sessionFile);
 	if (process.platform === "win32") {
-		if (!flushDirectoryEntryPath(parent).ok) throw new Error("Could not sync restart transcript directory.");
+		if (!getSeedProvenanceNativeBindings().flushDirectoryEntryPath(parent).ok)
+			throw new Error("Could not sync restart transcript directory.");
 		return;
 	}
 	const handle = await fsPromises.open(parent, "r");

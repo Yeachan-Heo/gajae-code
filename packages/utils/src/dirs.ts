@@ -590,11 +590,46 @@ class DirResolver {
 	}
 }
 
-const INITIAL_PROJECT_SNAPSHOT = projectEnvSnapshot();
+const INITIAL_PROJECT_SNAPSHOT_CWD = process.cwd();
+const INITIAL_PROJECT_SNAPSHOT_NODE_ENV = process.env.NODE_ENV;
+const INITIAL_PROJECT_SNAPSHOT_BUN_ENV = Bun.env.BUN_ENV;
+const INITIAL_PROJECT_SNAPSHOT = projectEnvSnapshot(INITIAL_PROJECT_SNAPSHOT_CWD);
+const INITIAL_PROJECT_SNAPSHOT_LIVE_ENV: Record<string, string | undefined> = {};
+for (const key of Object.keys(INITIAL_PROJECT_SNAPSHOT.values)) {
+	INITIAL_PROJECT_SNAPSHOT_LIVE_ENV[key] = process.env[key];
+}
 const trustedAgentOverride =
 	trustedValue("GJC_CODING_AGENT_DIR", INITIAL_PROJECT_SNAPSHOT) ??
 	trustedValue("PI_CODING_AGENT_DIR", INITIAL_PROJECT_SNAPSHOT);
 let dirs = new DirResolver(trustedAgentOverride, INITIAL_PROJECT_SNAPSHOT);
+
+/**
+ * Return the module-load project dotenv snapshot when `cwd` and the mode/declared
+ * environment inputs still match what `dirs.ts` observed at load time. Allows
+ * `env.ts` to reuse the snapshot without re-reading the same dotenv layers.
+ */
+export function initialProjectEnvSnapshotFor(cwd: string): ProjectEnvSnapshot | undefined {
+	if (
+		cwd !== INITIAL_PROJECT_SNAPSHOT_CWD ||
+		process.env.NODE_ENV !== INITIAL_PROJECT_SNAPSHOT_NODE_ENV ||
+		Bun.env.BUN_ENV !== INITIAL_PROJECT_SNAPSHOT_BUN_ENV
+	) {
+		return undefined;
+	}
+	for (const key of Object.keys(INITIAL_PROJECT_SNAPSHOT_LIVE_ENV)) {
+		if (process.env[key] !== INITIAL_PROJECT_SNAPSHOT_LIVE_ENV[key]) return undefined;
+	}
+	return INITIAL_PROJECT_SNAPSHOT.incomplete
+		? {
+				values: { ...INITIAL_PROJECT_SNAPSHOT.values },
+				dynamic: new Set(INITIAL_PROJECT_SNAPSHOT.dynamic),
+				incomplete: true,
+			}
+		: {
+				values: { ...INITIAL_PROJECT_SNAPSHOT.values },
+				dynamic: new Set(INITIAL_PROJECT_SNAPSHOT.dynamic),
+			};
+}
 
 /**
  * Project dotenv as captured when this module loaded.

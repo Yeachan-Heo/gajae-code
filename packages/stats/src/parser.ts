@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getPriorityPremiumRequests, type ServiceTier } from "@gajae-code/ai";
+import { getPriorityPremiumRequests, type ServiceTier } from "@gajae-code/ai/types";
 import { getSessionsDir, isEnoent } from "@gajae-code/utils";
 import type {
 	AgentRole,

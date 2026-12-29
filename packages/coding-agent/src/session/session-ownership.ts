@@ -13,18 +13,18 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import {
-	type FileLock,
-	type FileLockAcquireResult,
-	FileLockAcquireStatus,
-	FileLockFailure,
-	type FileLockProbeResult,
-	FileLockProbeState,
-	type FileLockPruneResult,
-	FileLockPruneStatus,
-	probeFileLock,
-	pruneFileLock,
-	tryAcquireFileLock,
+import type {
+	FileLock,
+	FileLockAcquireResult,
+	FileLockAcquireStatus as FileLockAcquireStatusEnum,
+	FileLockFailure as FileLockFailureEnum,
+	FileLockProbeResult,
+	FileLockProbeState as FileLockProbeStateEnum,
+	FileLockPruneResult,
+	FileLockPruneStatus as FileLockPruneStatusEnum,
+	probeFileLock as probeFileLockFn,
+	pruneFileLock as pruneFileLockFn,
+	tryAcquireFileLock as tryAcquireFileLockFn,
 } from "@gajae-code/natives";
 import { recordSessionOwnershipCounts } from "@gajae-code/stats/session-ownership";
 import { getStatsDbPath, getTrustedHomeDir, isEnoent, logger, postmortem } from "@gajae-code/utils";
@@ -68,6 +68,25 @@ export {
 	sessionOwnerHolderPhrase,
 	sessionOwnerHolderSummary,
 } from "./session-owner-holder";
+
+interface SessionOwnershipNativeBindings {
+	FileLockAcquireStatus: typeof FileLockAcquireStatusEnum;
+	FileLockFailure: typeof FileLockFailureEnum;
+	FileLockProbeState: typeof FileLockProbeStateEnum;
+	FileLockPruneStatus: typeof FileLockPruneStatusEnum;
+	probeFileLock: typeof probeFileLockFn;
+	pruneFileLock: typeof pruneFileLockFn;
+	tryAcquireFileLock: typeof tryAcquireFileLockFn;
+}
+
+let sessionOwnershipNativeBindingsCache: SessionOwnershipNativeBindings | undefined;
+
+function getSessionOwnershipNativeBindings(): SessionOwnershipNativeBindings {
+	if (!sessionOwnershipNativeBindingsCache) {
+		sessionOwnershipNativeBindingsCache = require("@gajae-code/natives") as SessionOwnershipNativeBindings;
+	}
+	return sessionOwnershipNativeBindingsCache;
+}
 
 const SIDECAR_SUFFIX = SESSION_OWNER_SIDECAR_SUFFIX;
 const RECORD_SUFFIX = SESSION_OWNER_RECORD_SUFFIX;
@@ -117,11 +136,19 @@ const PRUNE_START_DELAY_MS = 60_000;
 const PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 /** Sidecars one sweep looks at, from a random place in the listing, so each is reached in time. */
 const PRUNE_SWEEP_LIMIT = 64;
-const PRUNE_FAILURES = new Set<string>([
-	FileLockPruneStatus.Unavailable,
-	FileLockPruneStatus.TimedOut,
-	FileLockPruneStatus.Failed,
-]);
+let pruneFailuresCache: Set<string> | undefined;
+
+function getPruneFailures(): Set<string> {
+	if (!pruneFailuresCache) {
+		const { FileLockPruneStatus } = getSessionOwnershipNativeBindings();
+		pruneFailuresCache = new Set<string>([
+			FileLockPruneStatus.Unavailable,
+			FileLockPruneStatus.TimedOut,
+			FileLockPruneStatus.Failed,
+		]);
+	}
+	return pruneFailuresCache;
+}
 /** Keys must not differ only in case: macOS volumes are case-insensitive by default. */
 const PLAIN_KEY = /^[a-z0-9_-]{1,128}$/;
 const SAFE_VERSION = /^[0-9A-Za-z.+-]{1,64}$/;
@@ -182,10 +209,11 @@ export const SessionOwnershipTestHooks: SessionOwnershipTestHookSlot & {
 } = sessionOwnershipTestHookSlot();
 
 const nativeBackend: SessionOwnerLockBackend = {
-	tryAcquire: (sidecar, timeoutMs, record) => tryAcquireFileLock(sidecar, timeoutMs, record),
-	probe: (sidecar, timeoutMs) => probeFileLock(sidecar, timeoutMs),
+	tryAcquire: (sidecar, timeoutMs, record) =>
+		getSessionOwnershipNativeBindings().tryAcquireFileLock(sidecar, timeoutMs, record),
+	probe: (sidecar, timeoutMs) => getSessionOwnershipNativeBindings().probeFileLock(sidecar, timeoutMs),
 	prune: (sidecar, minAgeMs, record, timeoutMs, markGraceMs) =>
-		pruneFileLock(sidecar, minAgeMs, record, timeoutMs, markGraceMs),
+		getSessionOwnershipNativeBindings().pruneFileLock(sidecar, minAgeMs, record, timeoutMs, markGraceMs),
 };
 
 function backend(): SessionOwnerLockBackend {
@@ -875,6 +903,7 @@ export async function claimSessionOwner(
 		assertOwnerProtocolAllowed(owners);
 		const recordPath = path.join(owners, `${key}${RECORD_SUFFIX}`);
 		const result = await backend().tryAcquire(sidecar, NATIVE_BUDGET_MS, recordPath);
+		const { FileLockAcquireStatus } = getSessionOwnershipNativeBindings();
 		switch (result.status) {
 			case FileLockAcquireStatus.Acquired: {
 				if (!result.lock) throw new SessionOwnershipError("acquired_without_lock");
@@ -1006,6 +1035,7 @@ async function probeOne(owners: string, state: OwnersDirectoryState, sessionId: 
 	if (typeof state === "object") return { state: "unknown", reason: "failed", code: state.failed };
 	if (current.unavailable !== undefined) return { state: "unknown", reason: "unavailable", code: current.unavailable };
 	const result = await backend().probe(sidecar, NATIVE_BUDGET_MS);
+	const { FileLockFailure, FileLockProbeState } = getSessionOwnershipNativeBindings();
 	switch (result.state) {
 		case FileLockProbeState.Free:
 			return { state: "free" };
@@ -1177,6 +1207,8 @@ export async function pruneSessionOwnerSidecars(
 		for (let index = first; index < Math.min(count, first + PRUNE_BATCH); index++)
 			batch.push(keys[(start + index) % keys.length]);
 		const results = await Promise.all(batch.map(pruneOne));
+		const { FileLockPruneStatus } = getSessionOwnershipNativeBindings();
+		const pruneFailures = getPruneFailures();
 		removed += results.filter(result => result?.status === FileLockPruneStatus.Removed).length;
 		const inUse = results.find(result => result?.status === FileLockPruneStatus.InUse);
 		if (inUse) logger.debug("Session owner sidecar kept while it may be open", { code: inUse.code });
@@ -1188,7 +1220,7 @@ export async function pruneSessionOwnerSidecars(
 			current.pruneBlind = true;
 			break;
 		}
-		const failure = results.find(result => result !== undefined && PRUNE_FAILURES.has(result.status));
+		const failure = results.find(result => result !== undefined && pruneFailures.has(result.status));
 		if (failure) {
 			logger.debug("Session owner sidecar sweep stopped", { status: failure.status, code: failure.code });
 			break;
@@ -1325,6 +1357,7 @@ export async function inspectSessionOwners(
 		let state: SessionOwnerSidecar["state"] = "unknown";
 		if (current.unavailable === undefined) {
 			const probe = await backend().probe(path.join(directory, `${key}${SIDECAR_SUFFIX}`), NATIVE_BUDGET_MS);
+			const { FileLockProbeState } = getSessionOwnershipNativeBindings();
 			if (probe.state === FileLockProbeState.Free) return undefined;
 			if (probe.state === FileLockProbeState.Held) state = "held";
 		}
