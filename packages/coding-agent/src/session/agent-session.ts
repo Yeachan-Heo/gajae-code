@@ -4041,6 +4041,13 @@ export class AgentSession {
 	#provisionalStreamingToolCallIds = new Set<string>();
 	readonly agent: Agent;
 	sessionManager: SessionManager;
+	#toolSessionManager: SessionManager;
+
+	/** @internal Cold forks install a provisional manager for MCP before tools may use it. */
+	get toolSessionManager(): SessionManager {
+		return this.#toolSessionManager;
+	}
+
 	readonly settings: Settings;
 	/** The confined shell's network reach; see {@link AgentSessionConfig.confineNetworkMode}. */
 	readonly #confineNetworkMode: ConfineNetworkMode | undefined;
@@ -7922,6 +7929,7 @@ export class AgentSession {
 		});
 		this.agent.bindRunCancellationDomainBridge(this.#runCancellationDomains, this.#agentSessionClaimKey);
 		this.sessionManager = config.sessionManager;
+		this.#toolSessionManager = config.sessionManager;
 		this.sessionManager.bindAgentSession();
 		this.#installPersistErrorObserver();
 		this.#confineNetworkMode = config.confineNetworkMode;
@@ -19586,7 +19594,7 @@ export class AgentSession {
 		}
 
 		const getCustomToolContext = (): CustomToolContext => ({
-			sessionManager: createReadonlySessionManager(this.sessionManager),
+			sessionManager: createReadonlySessionManager(this.#toolSessionManager),
 			modelRegistry: this.#modelRegistry,
 			settings: createCustomToolSettings(this.settings),
 			credentialSessionId: this.credentialSessionId,
@@ -19885,7 +19893,7 @@ export class AgentSession {
 
 	#getCustomToolContext(): CustomToolContext {
 		return {
-			sessionManager: createReadonlySessionManager(this.sessionManager),
+			sessionManager: createReadonlySessionManager(this.#toolSessionManager),
 			modelRegistry: this.#modelRegistry,
 			settings: createCustomToolSettings(this.settings),
 			credentialSessionId: this.credentialSessionId,
@@ -29158,6 +29166,7 @@ export class AgentSession {
 					this.retireSessionAgentModelOverrides();
 					this.#commitSessionTransition();
 					this.#dropCopiedRestartSeedMessages();
+					this.#toolSessionManager = forkedManager;
 				} catch (error) {
 					try {
 						await exactRetirement?.abort();

@@ -3553,6 +3553,8 @@ async function createRegisteredSession(
 		let liveWorkspaceTree: WorkspaceTree | undefined = resolvedWorkspaceTree;
 		const discoveredContextFileWarnings = contextFilesResult.warnings;
 
+		// Tools outlive a cold fork. Capture the committed owner per operation, not at SDK startup.
+		const getToolSessionManager = () => session?.toolSessionManager ?? sessionManager;
 		const backgroundJobsEnabled = isBackgroundJobSupportEnabled(settings);
 		const asyncMaxJobs = Math.min(100, Math.max(1, settings.get("async.maxJobs") ?? 100));
 		// Only top-level sessions own an AsyncJobManager. Subagents reach the
@@ -3613,7 +3615,7 @@ async function createRegisteredSession(
 								return;
 							}
 							const formattedResult = await formatAsyncResultForFollowUp(
-								sessionManager,
+								getToolSessionManager(),
 								result,
 								!deniedOwnedDelivery,
 							);
@@ -3989,14 +3991,14 @@ async function createRegisteredSession(
 			}
 		};
 
-		const getArtifactsDir = () => sessionManager.getArtifactsDir();
+		const getArtifactsDir = () => getToolSessionManager().getArtifactsDir();
 		const getLocalProtocolOptions = (): LocalProtocolOptions =>
 			options.localProtocolOptions ?? {
 				getAgentDir: () => session?.getSessionAgentDir() ?? options.agentDir ?? settings.getAgentDir(),
 				getArtifactsDir,
-				isManagedDestination: () => sessionManager.isManagedDestination(),
-				getManagedLegacyLocalMigrationSource: () => sessionManager.getManagedLegacyLocalMigrationSource(),
-				getSessionId: () => sessionManager.getSessionId(),
+				isManagedDestination: () => getToolSessionManager().isManagedDestination(),
+				getManagedLegacyLocalMigrationSource: () => getToolSessionManager().getManagedLegacyLocalMigrationSource(),
+				getSessionId: () => getToolSessionManager().getSessionId(),
 				getCredentialSessionId: () => credentialSessionId,
 			};
 
@@ -4395,7 +4397,7 @@ async function createRegisteredSession(
 						})(),
 					}
 				: {}),
-			getSessionFile: () => sessionManager.getSessionFile() ?? null,
+			getSessionFile: () => getToolSessionManager().getSessionFile() ?? null,
 			getSessionAgentDir: () => session?.getSessionAgentDir() ?? options.agentDir ?? settings.getAgentDir(),
 			getEvalKernelOwnerId: () => evalKernelOwnerId,
 			assertEvalExecutionAllowed: () => {
@@ -4425,8 +4427,8 @@ async function createRegisteredSession(
 				else signal.addEventListener("abort", () => resolve(), { once: true });
 				return promise;
 			},
-			getSessionId: () => (session?.sessionManager ?? sessionManager).getSessionId(),
-			getSessionIdentityGeneration: () => (session?.sessionManager ?? sessionManager).getSessionIdentityGeneration(),
+			getSessionId: () => getToolSessionManager().getSessionId(),
+			getSessionIdentityGeneration: () => getToolSessionManager().getSessionIdentityGeneration(),
 			// Subagents inherit the parent's manager; its registered endpoint is
 			// authoritative for owned-registration keying and endpoint-first
 			// manager lookup (the child's own id is never registered), so tools
@@ -4442,7 +4444,7 @@ async function createRegisteredSession(
 
 			getCredentialSessionId: () => session?.credentialSessionId ?? credentialSessionId,
 			getMcpManager: () => mcpManager ?? parentMcpManager,
-			isManagedSessionDestination: () => sessionManager.isManagedDestination(),
+			isManagedSessionDestination: () => getToolSessionManager().isManagedDestination(),
 			getActiveSkillState: () => session?.getActiveSkillState(),
 			getActiveSkillPhase: () => session?.getActiveSkillPhase(),
 			getDeepInterviewAskStage: () => session?.getDeepInterviewAskStage(),
@@ -4525,18 +4527,18 @@ async function createRegisteredSession(
 			peekQueueInvoker: () => session.peekQueueInvoker(),
 			peekStandingResolveHandler: () => session.peekStandingResolveHandler(),
 			setStandingResolveHandler: handler => session.setStandingResolveHandler(handler),
-			allocateOutputArtifact: toolType => sessionManager.allocateArtifactPath(toolType),
+			allocateOutputArtifact: toolType => getToolSessionManager().allocateArtifactPath(toolType),
 			captureArtifactPublication: () => {
-				const capability = sessionArtifactCapability(sessionManager);
+				const capability = sessionArtifactCapability(getToolSessionManager());
 				if (!capability) throw new Error("Session artifact publication authority is unavailable.");
 				return capability.captureArtifactPublication();
 			},
-			getArtifactManager: () => sessionManager.getArtifactManager(),
-			getSnapshotArtifactsDir: () => sessionManager.getSnapshotArtifactsDir(),
-			isArtifactManagerAuthorized: manager => sessionManager.isArtifactManagerAuthorized(manager),
-			adoptArtifactManager: manager => sessionManager.adoptArtifactManager(manager),
-			releaseArtifactManager: manager => sessionManager.releaseArtifactManager(manager),
-			ensureArtifactManager: () => sessionManager.ensureArtifactManager(),
+			getArtifactManager: () => getToolSessionManager().getArtifactManager(),
+			getSnapshotArtifactsDir: () => getToolSessionManager().getSnapshotArtifactsDir(),
+			isArtifactManagerAuthorized: manager => getToolSessionManager().isArtifactManagerAuthorized(manager),
+			adoptArtifactManager: manager => getToolSessionManager().adoptArtifactManager(manager),
+			releaseArtifactManager: manager => getToolSessionManager().releaseArtifactManager(manager),
+			ensureArtifactManager: () => getToolSessionManager().ensureArtifactManager(),
 			registerSessionCleanup: cleanup => {
 				if (!session) throw new Error("Cannot register session cleanup before session initialization completes");
 				return session.registerToolSessionTransitionCleanup(cleanup);
@@ -4609,7 +4611,7 @@ async function createRegisteredSession(
 		(toolSession as ToolSession & { getActiveModelProfile?: () => string | undefined }).getActiveModelProfile = () =>
 			session?.getActiveModelProfile();
 		toolSession.getAuthorizedArtifactsDirs = () => {
-			const manager = sessionManager.getArtifactManager();
+			const manager = getToolSessionManager().getArtifactManager();
 			return manager ? [manager.dir] : [];
 		};
 		toolSession.agentOutputManager = new AgentOutputManager(
@@ -6543,7 +6545,7 @@ async function createRegisteredSession(
 		}
 
 		const getSessionContext = () => ({
-			sessionManager: createReadonlySessionManager(sessionManager),
+			sessionManager: createReadonlySessionManager(getToolSessionManager()),
 			modelRegistry,
 			get credentialSessionId() {
 				return session.credentialSessionId;
@@ -6574,7 +6576,7 @@ async function createRegisteredSession(
 			// Without extension runner: wrap CustomTools directly with CustomToolAdapter
 			// ToolDefinition items require ExtensionContext and cannot be used without a runner
 			const customToolContext = (): CustomToolContext => ({
-				sessionManager: createReadonlySessionManager(sessionManager),
+				sessionManager: createReadonlySessionManager(getToolSessionManager()),
 				modelRegistry,
 				get credentialSessionId() {
 					return session?.credentialSessionId ?? credentialSessionId;
