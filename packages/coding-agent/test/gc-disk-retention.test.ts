@@ -87,14 +87,23 @@ async function writeSession(
 	fixture: TestRoot,
 	project: string,
 	id: string,
-	options: { ageDays: number; blobRefs?: string[]; brokenHeader?: boolean },
+	options: { ageDays: number; blobRefs?: string[]; brokenHeader?: boolean; header?: Record<string, unknown> },
 ): Promise<string> {
 	const directory = path.join(fixture.sessionsRoot, project);
 	await fsp.mkdir(directory, { recursive: true });
 	const file = path.join(directory, `${id}.jsonl`);
 	const lines = options.brokenHeader
 		? [JSON.stringify({ type: "message", role: "user", content: "no session header here" })]
-		: [JSON.stringify({ type: "session", version: 3, id, timestamp: "2025-01-01T00:00:00Z", cwd: fixture.root })];
+		: [
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id,
+					timestamp: "2025-01-01T00:00:00Z",
+					cwd: fixture.root,
+					...(options.header ?? {}),
+				}),
+			];
 	for (const ref of options.blobRefs ?? []) {
 		lines.push(JSON.stringify({ type: "message", role: "user", content: `blob:sha256:${ref}` }));
 	}
@@ -943,6 +952,127 @@ describe("gjc gc --disk dry-run parity", () => {
 		} finally {
 			await fsp.rm(dry.root, { recursive: true, force: true });
 			await fsp.rm(wet.root, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("gjc gc --disk (session format fence)", () => {
+	const artifactPayload = {
+		".artifact-id-9": "",
+		"3.bash.log": "older payload below the high-water mark",
+		"8.edit.log": "another payload below the high-water mark",
+	};
+
+	test("keeps unsupported transcript formats with their artifacts and referenced blobs", async () => {
+		const fixture = await makeTestRoot();
+		try {
+			const formatCases: Array<{ id: string; header: Record<string, unknown> }> = [
+				{ id: "future-version", header: { version: 7 } },
+				{ id: "v6-without-scope", header: { version: 6 } },
+				{ id: "v5-with-scope", header: { version: 5, filesystemScope: "cwd" } },
+				{ id: "missing-cwd", header: { version: 6, filesystemScope: "cwd", cwd: undefined } },
+				{ id: "unknown-scope", header: { version: 5, filesystemScope: "elsewhere" } },
+			];
+			const targets: Array<{
+				id: string;
+				blob: string;
+				blobContent: string;
+				transcript: string;
+				directory: string;
+			}> = [];
+			for (const item of formatCases) {
+				const blobContent = `blob referenced only by ${item.id}`;
+				const blob = await writeBlob(fixture, blobContent, 90);
+				const transcript = await writeSession(fixture, "repo-a", item.id, {
+					ageDays: 90,
+					blobRefs: [blob],
+					header: item.header,
+				});
+				const directory = await writeArtifacts(fixture, "repo-a", item.id, artifactPayload, 90);
+				targets.push({ id: item.id, blob, blobContent, transcript, directory });
+			}
+			await writeSession(fixture, "repo-a", "newest", { ageDays: 0 });
+
+			const before = await snapshotTree(fixture.root);
+			const dry = requireDisk(await runDisk(fixture, ["--disk", "--json"]));
+			expect(await snapshotTree(fixture.root)).toEqual(before);
+			const pruned = requireDisk(await runDisk(fixture, ["--disk", "--prune", "--json"]));
+
+			for (const target of targets) {
+				for (const report of [dry, pruned]) {
+					expect(reasonById(report, "sessions").get(target.id)).toStartWith("keep:");
+					expect(reasonById(report, "blobs").get(target.blob)).toStartWith("keep:");
+					for (const name of Object.keys(artifactPayload)) {
+						expect(reasonById(report, "artifacts").get(`${target.id}/${name}`)).toStartWith("keep:");
+					}
+				}
+				expect(await Bun.file(target.transcript).exists()).toBe(true);
+				expect((await fsp.readdir(target.directory)).sort()).toEqual(Object.keys(artifactPayload).sort());
+				for (const [name, bytes] of Object.entries(artifactPayload)) {
+					expect(await Bun.file(path.join(target.directory, name)).text()).toBe(bytes);
+				}
+				expect(await Bun.file(path.join(fixture.blobsDir, target.blob)).text()).toBe(target.blobContent);
+			}
+			expect(dry.surfaces.sessions.reclaimable).toBe(0);
+			expect(dry.surfaces.artifacts.reclaimable).toBe(0);
+			expect(dry.surfaces.blobs.reclaimable).toBe(0);
+			expect(pruned.surfaces.sessions.reclaimed).toBe(0);
+			expect(pruned.surfaces.artifacts.reclaimed).toBe(0);
+			expect(pruned.surfaces.blobs.reclaimed).toBe(0);
+		} finally {
+			await fsp.rm(fixture.root, { recursive: true, force: true });
+		}
+	});
+
+	test("reclaims legacy v3/v5 and confined v6 transcripts normally", async () => {
+		const fixture = await makeTestRoot();
+		try {
+			const supportedCases: Array<{ id: string; header: Record<string, unknown> }> = [
+				{ id: "legacy-v3", header: { version: 3 } },
+				{ id: "legacy-v5", header: { version: 5 } },
+				{ id: "confined-v6", header: { version: 6, filesystemScope: "cwd" } },
+			];
+			const targets: Array<{ id: string; blob: string; transcript: string; directory: string }> = [];
+			for (const item of supportedCases) {
+				const blobContent = `blob referenced only by ${item.id}`;
+				const blob = await writeBlob(fixture, blobContent, 90);
+				const transcript = await writeSession(fixture, "repo-a", item.id, {
+					ageDays: 90,
+					blobRefs: [blob],
+					header: item.header,
+				});
+				// Exercise retirement and survivor pruning separately. Exact tree
+				// retirement on POSIX can intentionally retain a detached namespace.
+				const survivor = `recent-${item.id}`;
+				await writeSession(fixture, "repo-a", survivor, { ageDays: 7, header: item.header });
+				const directory = await writeArtifacts(fixture, "repo-a", survivor, artifactPayload, 90);
+				targets.push({ id: item.id, blob, transcript, directory });
+			}
+			await writeSession(fixture, "repo-a", "newest", { ageDays: 0 });
+
+			const before = await snapshotTree(fixture.root);
+			const dry = requireDisk(await runDisk(fixture, ["--disk", "--json"]));
+			expect(await snapshotTree(fixture.root)).toEqual(before);
+			expect(dry.surfaces.sessions.reclaimable).toBe(3);
+			expect(dry.surfaces.blobs.reclaimable).toBe(3);
+			for (const target of targets) {
+				expect(reasonById(dry, "sessions").get(target.id)).toStartWith("would_reclaim:");
+				expect(reasonById(dry, "blobs").get(target.blob)).toStartWith("would_reclaim:");
+			}
+
+			const pruned = requireDisk(await runDisk(fixture, ["--disk", "--prune", "--json"]));
+			expect(pruned.surfaces.sessions.reclaimed).toBe(3);
+			expect(pruned.surfaces.blobs.reclaimed).toBe(3);
+			for (const target of targets) {
+				expect(reasonById(pruned, "sessions").get(target.id)).toStartWith("reclaimed:");
+				expect(reasonById(pruned, "blobs").get(target.blob)).toStartWith("reclaimed:");
+				expect(await Bun.file(target.transcript).exists()).toBe(false);
+				expect(await fsp.readdir(target.directory)).toEqual([".artifact-id-9"]);
+				expect(reasonById(pruned, "artifacts").get(`recent-${target.id}/3.bash.log`)).toStartWith("reclaimed:");
+				expect(await Bun.file(path.join(fixture.blobsDir, target.blob)).exists()).toBe(false);
+			}
+		} finally {
+			await fsp.rm(fixture.root, { recursive: true, force: true });
 		}
 	});
 });

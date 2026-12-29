@@ -48,6 +48,7 @@ import {
 } from "../session/internal/managed-session-scope";
 import { taskArtifactOwnerLocatorFromTranscriptBytes } from "../session/internal/task-artifact-owner-transcript";
 import {
+	inspectSessionTranscriptFormatBounded,
 	probeSessionRetirement,
 	retireOrphanSessionTranscript,
 	retireSessionTranscript,
@@ -2080,12 +2081,23 @@ async function runGcDiskArtifacts(input: {
 							? "most_recent_resumable_session"
 							: undefined;
 
+				// Only survivors that would otherwise lose artifacts get a header
+				// check. A future/unsupported format or a failed bounded no-follow
+				// check protects the whole directory, just as it protects the transcript.
+				let formatProtection: { reason: string; withheld: boolean } | undefined;
+				if (retained === undefined && entries.length > 0) {
+					const inspection = inspectSessionTranscriptFormatBounded(transcript.path);
+					if (inspection.kind !== "supported")
+						formatProtection = { reason: inspection.reason, withheld: inspection.kind === "failed" };
+				}
+
 				// Do not select a winner from a partial view or build an unbounded ID map.
 				if (entries.length > GC_DISK_MAX_WALK_ENTRIES - surface.records.length) {
 					errors.push({ surface: "artifacts", scope: directory, message: "artifact_walk_capped" });
 					continue;
 				}
-				const keep = retained === undefined ? artifactRetentionReasons(entries) : undefined;
+				const keep =
+					retained === undefined && formatProtection === undefined ? artifactRetentionReasons(entries) : undefined;
 				for (const entry of entries) {
 					const target = path.join(directory, entry.name);
 					const record: GcDiskRecord = {
@@ -2131,6 +2143,16 @@ async function runGcDiskArtifacts(input: {
 					record.age_days = gcDiskAgeDays(now, stat.mtimeMs);
 					surface.records.push(record);
 					countGcDiskArtifactFamily(families, entry.name, stat.size);
+
+					if (formatProtection) {
+						record.reason = formatProtection.reason;
+						if (formatProtection.withheld) {
+							record.withheld = true;
+							withheld++;
+							withheldBytes += record.bytes;
+						}
+						continue;
+					}
 
 					if (retained !== undefined) {
 						record.reason = retained;

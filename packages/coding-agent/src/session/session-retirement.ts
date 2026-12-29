@@ -3,6 +3,12 @@ import * as path from "node:path";
 import * as util from "node:util";
 
 import { toError } from "@gajae-code/utils";
+import {
+	CONFINED_SESSION_VERSION,
+	isSupportedSessionHeader,
+	isSupportedSessionVersion,
+} from "../sdk/session-readonly/format";
+import { captureManagedFilePrefixNoFollow, type ManagedFileSnapshot } from "../sdk/session-readonly/inspection";
 import type { ManagedScope } from "../sdk/session-readonly/scope";
 import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
 import type {
@@ -21,6 +27,7 @@ import {
 	hasSiblingTaskArtifactOwnerTranscript,
 	taskArtifactOwnerLocatorFromTranscriptBytes,
 } from "./internal/task-artifact-owner-transcript";
+import { parseFilesystemScope } from "./session-confinement";
 import {
 	type FileSessionStorage,
 	SessionDeleteVerificationError,
@@ -43,6 +50,51 @@ import {
 
 export interface SessionRetirementContinuation {
 	readonly managedScope: ManagedScope;
+}
+
+/** Bounded header prefix for destructive-GC format checks; mirrors the read-only list cap. */
+const SESSION_FORMAT_HEADER_MAX_BYTES = 64 * 1024;
+
+type SessionTranscriptFormatInspection =
+	| { kind: "supported" }
+	| { kind: "unsupported"; reason: string }
+	| { kind: "failed"; reason: "transcript_header_check_failed" };
+
+/**
+ * Why a header is outside the format this build's destructive retirement may
+ * touch, or undefined when it is supported. Legacy v3/v5 and confined v6
+ * headers pass; future versions, version/scope contradictions and malformed
+ * scope fields fail closed with a stable reason.
+ */
+function unsupportedSessionFormatReason(header: Record<string, unknown>): string | undefined {
+	const scope = header.filesystemScope;
+	if (scope !== undefined && parseFilesystemScope(scope) === undefined) return "transcript_invalid_filesystem_scope";
+	if (header.version !== undefined && !isSupportedSessionVersion(header.version))
+		return "transcript_unsupported_session_version";
+	if (!isSupportedSessionHeader(header)) return "transcript_filesystem_scope_mismatch";
+	if (scope === "cwd" && header.version !== CONFINED_SESSION_VERSION) return "transcript_filesystem_scope_mismatch";
+	return undefined;
+}
+
+/**
+ * Bounded, no-follow header check for artifacts GC is otherwise about to
+ * reclaim. Only the first line of the bounded prefix is parsed; any open, parse
+ * or short-line failure is reported as failed so the caller keeps artifacts.
+ */
+export function inspectSessionTranscriptFormatBounded(transcriptPath: string): SessionTranscriptFormatInspection {
+	let snapshot: ManagedFileSnapshot;
+	try {
+		snapshot = captureManagedFilePrefixNoFollow(transcriptPath, SESSION_FORMAT_HEADER_MAX_BYTES);
+	} catch {
+		return { kind: "failed", reason: "transcript_header_check_failed" };
+	}
+	const lineEnd = snapshot.bytes.indexOf(0x0a);
+	if (lineEnd < 0) return { kind: "failed", reason: "transcript_header_check_failed" };
+	const header = parseFirstJsonlLine(snapshot.bytes.subarray(0, lineEnd));
+	if (header?.type !== "session" || typeof header.id !== "string" || typeof header.cwd !== "string")
+		return { kind: "failed", reason: "transcript_header_check_failed" };
+	const reason = unsupportedSessionFormatReason(header);
+	return reason ? { kind: "unsupported", reason } : { kind: "supported" };
 }
 
 /**
@@ -204,6 +256,8 @@ async function planSessionRetirement(
 	if (header?.type !== "session" || typeof header.id !== "string" || typeof header.cwd !== "string") {
 		return { kind: "kept", reason: "transcript_header_unusable" };
 	}
+	const formatReason = unsupportedSessionFormatReason(header);
+	if (formatReason) return { kind: "kept", reason: formatReason };
 
 	// The verified delete authority only unlinks a single-link transcript, so a
 	// hard-linked one can never be retired. Refusing here keeps the dry run from
