@@ -40,6 +40,17 @@ it("keeps Venice's discrete efforts and output limit through thinking normalizat
 	expect(model.contextWindow).toBe(1000000);
 });
 
+it("preserves an advertised none default separately from positive effort levels", async () => {
+	const model = await discover({
+		...reasoning,
+		reasoningEffortOptions: ["none", "low", "high", "max"],
+		defaultReasoningEffort: "none",
+	});
+	expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.High, Effort.Max]);
+	expect(model.thinking).toMatchObject({ supportsOff: true, defaultOff: true });
+	expect(model.thinking?.defaultLevel).toBeUndefined();
+});
+
 it("does not invent off or an unsupported default on mandatory reasoning models", async () => {
 	const model = await discover({
 		...reasoning,

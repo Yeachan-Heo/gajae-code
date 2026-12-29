@@ -87,6 +87,7 @@ const ModelThinkingSchema = z.object({
 	maxLevel: EffortSchema,
 	mode: ThinkingControlModeSchema,
 	defaultLevel: EffortSchema.optional(),
+	defaultOff: z.boolean().optional(),
 	levels: z.array(EffortSchema).optional(),
 	supportsOff: z.boolean().optional(),
 });

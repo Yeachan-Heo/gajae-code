@@ -2574,8 +2574,7 @@ function buildParams(
 	if (
 		supportsReasoningParams &&
 		options?.disableReasoning &&
-		(model.provider === "github-copilot" ||
-			(model.provider === "venice" && model.thinking?.supportsOff !== undefined))
+		(model.provider === "github-copilot" || (model.provider === "venice" && model.thinking?.supportsOff === true))
 	) {
 		if (model.thinking?.supportsOff) params.reasoning_effort = "none";
 	} else if (supportsReasoningParams && getMiniMaxThinkingMode(model, resolvedBaseUrl) === "toggle") {

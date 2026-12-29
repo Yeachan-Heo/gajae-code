@@ -94,6 +94,12 @@ function alwaysOnFloor(model: Model): Effort | undefined {
  * Resolves a selector against the current model while preserving explicit "off" where the
  * model can honor it; on always-on models Off resolves to the lowest supported effort.
  */
+/** Default thinking level advertised by model metadata, including an advertised off default. */
+export function getModelDefaultThinkingLevel(model: Model | undefined): ThinkingLevel | undefined {
+	if (model?.thinking?.defaultOff === true) return ThinkingLevel.Off;
+	return model?.thinking?.defaultLevel;
+}
+
 export function resolveThinkingLevelForModel(
 	model: Model | undefined,
 	level: ThinkingLevel | undefined,

@@ -1836,13 +1836,15 @@ function veniceThinking(spec: unknown): ThinkingConfig | undefined {
 	// Venice lists discrete depths (e.g. low/high/max). "none" is a switch, not a depth.
 	const levels = STANDARD_THINKING_EFFORTS.filter(level => reasoningEffortOptions.includes(level));
 	if (!levels.length) return undefined;
+	const supportsOff = reasoningEffortOptions.includes("none");
 	return {
 		mode: "effort",
 		minLevel: levels[0]!,
 		maxLevel: levels[levels.length - 1]!,
 		levels,
 		defaultLevel: levels.find(level => level === defaultReasoningEffort),
-		supportsOff: reasoningEffortOptions.includes("none"),
+		supportsOff,
+		...(defaultReasoningEffort === "none" ? { defaultOff: true } : {}),
 	};
 }
 

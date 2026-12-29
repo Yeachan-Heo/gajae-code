@@ -340,6 +340,7 @@ const ThinkingSchema = z
 		minLevel: EffortSchema.optional(),
 		maxLevel: EffortSchema.optional(),
 		defaultLevel: EffortSchema.optional(),
+		defaultOff: z.boolean().optional(),
 		supportsOff: z.boolean().optional(),
 		levels: z
 			.array(EffortSchema)
@@ -504,6 +505,7 @@ const THINKING_KEYS: ReadonlySet<string> = new Set([
 	"minLevel",
 	"maxLevel",
 	"defaultLevel",
+	"defaultOff",
 	"levels",
 	"supportsOff",
 ]);
@@ -653,6 +655,7 @@ function isValidThinking(value: unknown): boolean {
 	const mode = value.mode;
 	if (typeof mode !== "string" || !THINKING_MODES.has(mode)) return false;
 	if (value.supportsOff !== undefined && typeof value.supportsOff !== "boolean") return false;
+	if (value.defaultOff !== undefined && typeof value.defaultOff !== "boolean") return false;
 	const minLevel = value.minLevel;
 	const maxLevel = value.maxLevel;
 	if (typeof minLevel !== "string" || typeof maxLevel !== "string") return false;
