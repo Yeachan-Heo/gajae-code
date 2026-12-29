@@ -74,7 +74,7 @@ function fileState(file: string) {
 
 function expectUnchanged(
 	file: string,
-	before: { bytes: Buffer; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint },
+	before: { bytes: Buffer<ArrayBuffer>; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint },
 ): void {
 	expect(fileState(file)).toEqual(before);
 }
