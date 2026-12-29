@@ -5312,6 +5312,37 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(error.message).toContain("is no longer available after its provider configuration changed");
 		});
 
+		test.each([
+			false,
+			true,
+		])("a removed provider permits the saved successor but not an unrelated default (available=%s)", async available => {
+			const removed = "fixture-removed";
+			const next = "fixture-next";
+			const fallback = "fixture-unrelated";
+			await seedProviders({ [removed]: OLD, [next]: NEW, [fallback]: OLD });
+			const saved = commitSession(`${removed}/first`, `${next}/${available ? commitModel : "missing"}`);
+			writeProviders({ [next]: NEW, [fallback]: OLD });
+			await modelRegistry.refresh("offline", commitScope);
+			using _hosts = recordHosts();
+			for (const provider of [next, fallback]) await modelRegistry.refreshProvider(provider, "online", commitScope);
+			const options = sharedRegistrySessionOptions(
+				saved,
+				Settings.isolated({ modelRoles: { default: `${fallback}/${commitModel}` } }),
+			);
+			if (!available) {
+				expect((await startupError(options)).message).toContain(
+					"is no longer available after its provider configuration changed",
+				);
+				return;
+			}
+			const { session } = await createAgentSession(options);
+			try {
+				expect(session.model).toMatchObject({ provider: next, id: commitModel });
+			} finally {
+				await session.dispose();
+			}
+		});
+
 		test.each([false, true])("markerless recovery checks the later saved provider (listed=%s)", async listed => {
 			const first = "fixture-first";
 			const second = "fixture-second";
