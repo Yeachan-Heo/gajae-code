@@ -1047,7 +1047,7 @@ function artifactCapabilityForContext(context: AgentToolContext | undefined) {
 async function saveToolOutput(capability: SessionArtifactCapability, text: string, toolName: string) {
 	try {
 		const publish = capability.captureArtifactPublication();
-		const outcome = await awaitBoundedArtifactOperation(() => publish(text, toolName));
+		const outcome = await awaitBoundedArtifactOperation(() => publish(text, toolName), "tool-result");
 		if (outcome.status === "settled") return { id: outcome.value };
 		if (outcome.status === "timed-out")
 			return {

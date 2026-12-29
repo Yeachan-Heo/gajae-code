@@ -173,7 +173,7 @@ On PTY startup/runtime error, sink receives `PTY error: ...` line and command fi
 
 Both PTY and non-PTY paths use `OutputSink`.
 
-The shared tool-result spill, inline-size backstop and large async completion formatter use the same artifact wait budget as terminal publication: one second per save and eight unsettled operations per module. On timeout or saturation the wrapper returns an excerpt with a storage diagnostic; async delivery keeps the first 4,000 characters and continues to the next completion. A late save can still write data, but cannot update the returned result or supply a link. Its slot remains occupied until settlement. This is not a command timeout or a hard deadline for synchronous I/O. No command is rerun.
+The shared tool-result spill, inline-size backstop and large async completion formatter use the same artifact wait budget as terminal publication: one second per save and eight unsettled operations per module. These saves and optional pre-admission spills stop starting new work once six operations are pending. Only original-output publishers can take the last two slots. On timeout or saturation the wrapper returns an excerpt with a storage diagnostic; async delivery keeps the first 4,000 characters and continues to the next completion. A late save can still write data, but cannot update the returned result or supply a link. Its slot remains occupied until settlement. This is not a command timeout or a hard deadline for synchronous I/O. No command is rerun.
 
 ## OutputSink semantics
 

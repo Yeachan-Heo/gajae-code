@@ -21,7 +21,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { AsyncJobManager, type JobFoldEvent } from "@gajae-code/coding-agent/async";
 import { BashTool, STEER_FOLD_GRACE_MS, steerFoldReasonLine } from "@gajae-code/coding-agent/tools/bash";
-import { Snowflake } from "@gajae-code/utils";
+import { Snowflake, withTimeout } from "@gajae-code/utils";
 import {
 	createSteerHarness,
 	ptyTurnContext,
@@ -259,6 +259,15 @@ describe("steer-triggered bash fold", () => {
 	it("PTY surface: a post-grace steer folds the PTY wait with the reason line, foldReason=steer, and output-only continuation", async () => {
 		harness = createSteerHarness(cwd);
 		const tool = new BashTool(harness.session);
+		// PTY setup precedes the grace window and can itself take over 100 ms.
+		const registered = Promise.withResolvers<void>();
+		const waitForSteer = harness.session.waitForUserSteering;
+		if (!waitForSteer) throw new Error("Missing steering waiter");
+		harness.session.waitForUserSteering = signal => {
+			const wait = waitForSteer(signal);
+			registered.resolve();
+			return wait;
+		};
 		const marker = path.join(cwd, "pty-after-fold.txt");
 		const resultPromise = tool.execute(
 			"pty-steer-fold",
@@ -267,6 +276,7 @@ describe("steer-triggered bash fold", () => {
 			undefined,
 			ptyTurnContext(),
 		);
+		await withTimeout(registered.promise, 3_000, "PTY steering waiter did not register");
 		await Bun.sleep(STEER_FOLD_GRACE_MS + 100);
 		harness.steer();
 		const result = await resultPromise;

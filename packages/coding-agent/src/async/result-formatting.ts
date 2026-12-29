@@ -22,7 +22,7 @@ export async function formatAsyncResultForFollowUp(
 		// Capture before the deferred save so a session switch cannot redirect it.
 		// Only bound storage, never retry the delivery callback or the command.
 		const publish = sessionManager.captureArtifactPublication();
-		const saved = await awaitBoundedArtifactOperation(() => publish(result, "async"));
+		const saved = await awaitBoundedArtifactOperation(() => publish(result, "async"), "tool-result");
 		if (saved.status === "failed") throw saved.error;
 		const artifactId = saved.status === "settled" ? saved.value : undefined;
 		if (artifactId) {

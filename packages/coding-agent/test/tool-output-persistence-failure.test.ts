@@ -3,9 +3,11 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
+import { formatAsyncResultForFollowUp } from "@gajae-code/coding-agent/async/result-formatting";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { wrapUntrustedContent } from "@gajae-code/coding-agent/session/messages";
 import { createReadonlySessionManager, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { OutputSink, type TerminalArtifactPublishResult } from "@gajae-code/coding-agent/session/streaming-output";
 import { formatTruncationFooter, wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
 import { withTimeout } from "@gajae-code/utils";
 
@@ -344,7 +346,39 @@ test("re-truncation masks plain secrets in a failed-save diagnostic and the mode
 	}
 });
 
-test("all eight pending artifact saves make the next save busy until late settlement", async () => {
+async function expectTwoTerminalPublicationsAccepted() {
+	const slots = [
+		Promise.withResolvers<TerminalArtifactPublishResult>(),
+		Promise.withResolvers<TerminalArtifactPublishResult>(),
+	];
+	let slotIndex = 0;
+	const publish = vi.fn((_content: string, _info: { totalBytes: number; omittedBytes: number }) => {
+		const slot = slots[slotIndex++];
+		if (!slot) throw new Error("unexpected terminal publication");
+		return slot.promise;
+	});
+	const dump = () => {
+		const sink = new OutputSink({ spillThreshold: 4, artifactPublisher: publish });
+		sink.push("HEAD-TAIL");
+		return sink.dump();
+	};
+	const dumps = [dump(), dump()];
+	try {
+		await Bun.sleep(0);
+		expect(publish).toHaveBeenCalledTimes(2);
+		slots[0].resolve({ status: "published", artifactId: "terminal-0" });
+		slots[1].resolve({ status: "published", artifactId: "terminal-1" });
+		const summaries = await withTimeout(Promise.all(dumps), 3_000, "terminal publications");
+		expect(summaries.map(summary => summary.artifactId)).toEqual(["terminal-0", "terminal-1"]);
+		for (const summary of summaries) expect(summary.artifactFailureDiagnostic).toBeUndefined();
+	} finally {
+		for (const [index, slot] of slots.entries())
+			slot.resolve({ status: "published", artifactId: `terminal-${index}` });
+		await Promise.allSettled(dumps);
+	}
+}
+
+test("six of eight pending artifact saves time out, two exhaust capacity, and terminal publication keeps its reserve", async () => {
 	const original: AgentToolResult = {
 		content: [image, { type: "text", text: full }],
 		isError: false,
@@ -372,12 +406,27 @@ test("all eight pending artifact saves make the next save busy until late settle
 		tool.execute("call", {}, undefined, undefined, context),
 	);
 	try {
-		// The callers have timed out; all eight saves are still physically pending.
+		// Six callers have timed out while their saves remain physically pending; two were refused at admission.
 		const results = await withTimeout(Promise.all(attempts), 3_000, "blocked artifact callers");
-		for (const result of results)
-			expect(result.details?.meta.truncation.artifactFailureDiagnostic).toContain("timed out");
-		const busy = await tool.execute("call", {}, undefined, undefined, context);
-		expect(save).toHaveBeenCalledTimes(8);
+		const diagnostics = results.map(result => result.details?.meta.truncation.artifactFailureDiagnostic);
+		expect(
+			diagnostics.filter(
+				diagnostic => diagnostic === "save timed out after 1000ms; no artifact reference is available",
+			),
+		).toHaveLength(6);
+		expect(
+			diagnostics.filter(diagnostic => diagnostic === "save capacity exhausted; no artifact reference is available"),
+		).toHaveLength(2);
+		expect(save).toHaveBeenCalledTimes(6);
+
+		await expectTwoTerminalPublicationsAccepted();
+
+		const busy = await withTimeout(
+			tool.execute("call", {}, undefined, undefined, context),
+			3_000,
+			"busy artifact caller",
+		);
+		expect(save).toHaveBeenCalledTimes(6);
 		expect(busy.details).toMatchObject(original.details);
 		expect(busy.content[0]).toEqual(image);
 		const block = busy.content[1];
@@ -391,15 +440,61 @@ test("all eight pending artifact saves make the next save busy until late settle
 
 		slots.resolve("late-artifact-id");
 		await Bun.sleep(0);
+		expect(save).toHaveBeenCalledTimes(6);
 		save.mockResolvedValue("recovered-id");
-		const recovered = await tool.execute("call", {}, undefined, undefined, context);
-		expect(save.mock.calls.length).toBe(9);
+		const recovered = await withTimeout(
+			tool.execute("call", {}, undefined, undefined, context),
+			3_000,
+			"recovered artifact caller",
+		);
+		expect(save.mock.calls.length).toBe(7);
 		expect(recovered.details?.meta.truncation.artifactId).toBe("recovered-id");
 		const recoveredBlock = recovered.content[1];
 		if (recoveredBlock.type !== "text") throw new Error("Missing recovered excerpt");
 		expect(recoveredBlock.text).toContain("artifact://recovered-id");
 	} finally {
 		slots.resolve("late-artifact-id");
+		await Bun.sleep(0);
+		await Promise.allSettled(attempts);
+		save.mockRestore();
+		await manager.close();
+	}
+});
+
+test("eight pending async follow-up saves keep six actual saves and accept reserved terminal publication", async () => {
+	const manager = SessionManager.inMemory();
+	const slots = Promise.withResolvers<string | undefined>();
+	const save = vi.spyOn(manager, "saveArtifact").mockImplementation(() => slots.promise);
+	const text = "async-output ".repeat(1000);
+	const attempts = Array.from({ length: 8 }, () => formatAsyncResultForFollowUp(manager, text));
+	try {
+		await Bun.sleep(0);
+		expect(save).toHaveBeenCalledTimes(6);
+
+		await expectTwoTerminalPublicationsAccepted();
+
+		const results = await withTimeout(Promise.all(attempts), 3_000, "blocked async follow-up formatters");
+		for (const result of results) {
+			expect(result).toStartWith(text.slice(0, 4_000));
+			expect(result).toContain("[Completion output storage unavailable; only the preview is available here.]");
+			expect(result).not.toContain("artifact://");
+		}
+		expect(save).toHaveBeenCalledTimes(6);
+
+		slots.resolve("late-async-artifact-id");
+		await Bun.sleep(0);
+		expect(save).toHaveBeenCalledTimes(6);
+		save.mockResolvedValue("async-recovered-id");
+		const recovered = await withTimeout(
+			formatAsyncResultForFollowUp(manager, text),
+			3_000,
+			"recovered async follow-up formatter",
+		);
+		expect(save.mock.calls.length).toBe(7);
+		expect(recovered).toContain("Saved completion output: artifact://async-recovered-id");
+	} finally {
+		slots.resolve("late-async-artifact-id");
+		await Bun.sleep(0);
 		await Promise.allSettled(attempts);
 		save.mockRestore();
 		await manager.close();
