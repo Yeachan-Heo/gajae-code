@@ -2667,6 +2667,12 @@ if (marker !== "absent\\n") throw new Error("marker " + JSON.stringify(marker));
 `;
 
 describe("local migration marker rename contention retries", () => {
+	const RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000] as const;
+
+	function retrySleeps(sleeps: number[]): number[] {
+		return sleeps.filter(ms => (RETRY_DELAYS_MS as readonly number[]).includes(ms));
+	}
+
 	function isolatedManagedOptions(agentDir: string, sessionId: string) {
 		return {
 			getAgentDir: () => agentDir,
@@ -2726,42 +2732,7 @@ describe("local migration marker rename contention retries", () => {
 			}
 
 			expect(attempts).toHaveLength(3);
-			expect(sleeps).toHaveLength(2);
-			const marker = path.join(resolveLocalRoot(options), ".gjc-local-legacy-migrated-v1");
-			expect(await fs.readFile(marker, "utf8")).toBe("absent\n");
-		});
-	});
-
-	it("retries an uncommitted access_denied then publishes the sync marker", async () => {
-		await withTempDir(async agentDir => {
-			const sessionId = `marker-contention-sync-${crypto.randomUUID()}`;
-			const options = isolatedManagedOptions(agentDir, sessionId);
-			const originalRename = natives.renameNoReplacePath;
-			const attempts: string[] = [];
-			const sleeps: number[] = [];
-			const sleepSpy = vi.spyOn(Bun, "sleepSync").mockImplementation((ms?: number) => {
-				sleeps.push(ms ?? 0);
-			});
-			const renameSpy = vi
-				.spyOn(natives, "renameNoReplacePath")
-				.mockImplementation((sourcePath, destinationPath) => {
-					if (isMarkerTemp(sourcePath)) {
-						attempts.push(sourcePath);
-						if (attempts.length <= 2) return refusal("access_denied");
-					}
-					return originalRename(sourcePath, destinationPath);
-				});
-			try {
-				expect(resolveLocalUrlToPath("local://memo.txt", options)).toBe(
-					path.join(resolveLocalRoot(options), "memo.txt"),
-				);
-			} finally {
-				renameSpy.mockRestore();
-				sleepSpy.mockRestore();
-			}
-
-			expect(attempts).toHaveLength(3);
-			expect(sleeps).toHaveLength(2);
+			expect(retrySleeps(sleeps)).toEqual([100, 250]);
 			const marker = path.join(resolveLocalRoot(options), ".gjc-local-legacy-migrated-v1");
 			expect(await fs.readFile(marker, "utf8")).toBe("absent\n");
 		});
@@ -2799,42 +2770,8 @@ describe("local migration marker rename contention retries", () => {
 			}
 
 			expect(attempts).toHaveLength(6);
-			expect(sleeps).toHaveLength(5);
-			expect(sleeps.reduce((total, delay) => total + delay, 0)).toBeLessThanOrEqual(4_000);
-		});
-	});
-
-	it("bounds sync retries and fails once contention persists", async () => {
-		await withTempDir(async agentDir => {
-			const sessionId = `marker-exhausted-sync-${crypto.randomUUID()}`;
-			const options = isolatedManagedOptions(agentDir, sessionId);
-			const originalRename = natives.renameNoReplacePath;
-			const attempts: string[] = [];
-			const sleeps: number[] = [];
-			const sleepSpy = vi.spyOn(Bun, "sleepSync").mockImplementation((ms?: number) => {
-				sleeps.push(ms ?? 0);
-			});
-			const renameSpy = vi
-				.spyOn(natives, "renameNoReplacePath")
-				.mockImplementation((sourcePath, destinationPath) => {
-					if (isMarkerTemp(sourcePath)) {
-						attempts.push(sourcePath);
-						return refusal("access_denied");
-					}
-					return originalRename(sourcePath, destinationPath);
-				});
-			try {
-				expect(() => resolveLocalUrlToPath("local://memo.txt", options)).toThrow(
-					"Unsafe local:// migration marker: access_denied",
-				);
-			} finally {
-				renameSpy.mockRestore();
-				sleepSpy.mockRestore();
-			}
-
-			expect(attempts).toHaveLength(6);
-			expect(sleeps).toHaveLength(5);
-			expect(sleeps.reduce((total, delay) => total + delay, 0)).toBeLessThanOrEqual(4_000);
+			expect(retrySleeps(sleeps)).toEqual([...RETRY_DELAYS_MS]);
+			expect(retrySleeps(sleeps).reduce((total, delay) => total + delay, 0)).toBeLessThanOrEqual(4_000);
 		});
 	});
 
@@ -2842,6 +2779,7 @@ describe("local migration marker rename contention retries", () => {
 		await withTempDir(async agentDir => {
 			const cases = [
 				{ code: "io_failure", mutationState: "not_committed" as const },
+				{ code: "access_denied", mutationState: "not_committed" as const },
 				{ code: "sharing_violation", mutationState: "unknown" as const },
 			];
 			for (const testCase of cases) {
@@ -2875,9 +2813,11 @@ describe("local migration marker rename contention retries", () => {
 		});
 	});
 
-	it("fails sync markers immediately on non-contention or post-mutation refusals", async () => {
+	it("fails sync markers immediately without synchronous retry sleeps", async () => {
 		await withTempDir(async agentDir => {
 			const cases = [
+				{ code: "sharing_violation", mutationState: "not_committed" as const },
+				{ code: "access_denied", mutationState: "not_committed" as const },
 				{ code: "io_failure", mutationState: "not_committed" as const },
 				{ code: "sharing_violation", mutationState: "unknown" as const },
 			];
@@ -2886,7 +2826,10 @@ describe("local migration marker rename contention retries", () => {
 				const options = isolatedManagedOptions(agentDir, sessionId);
 				const originalRename = natives.renameNoReplacePath;
 				const attempts: string[] = [];
-				const sleepSpy = vi.spyOn(Bun, "sleepSync").mockImplementation(() => {});
+				const sleeps: number[] = [];
+				const sleepSpy = vi.spyOn(Bun, "sleepSync").mockImplementation((ms?: number) => {
+					sleeps.push(ms ?? 0);
+				});
 				const renameSpy = vi
 					.spyOn(natives, "renameNoReplacePath")
 					.mockImplementation((sourcePath, destinationPath) => {
@@ -2905,6 +2848,7 @@ describe("local migration marker rename contention retries", () => {
 					sleepSpy.mockRestore();
 				}
 				expect(attempts).toHaveLength(1);
+				expect(sleeps).toHaveLength(0);
 			}
 		});
 	});
