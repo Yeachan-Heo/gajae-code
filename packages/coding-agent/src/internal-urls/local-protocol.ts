@@ -4,9 +4,9 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import type { NativeDirectoryTreeSnapshot } from "@gajae-code/natives";
+import type { NativeDirectoryTreeSnapshot, NativeNoReplaceResult } from "@gajae-code/natives";
 import { getLocalRootsDir, hasFsCode, isEacces, isEnoent } from "@gajae-code/utils";
-import { withFileLock } from "../config/file-lock";
+import { isNativeLockContentionCode, withFileLock } from "../config/file-lock";
 import { AgentRegistry } from "../registry/agent-registry";
 import { parseInternalUrl } from "./parse";
 import { validateRelativePath } from "./skill-protocol";
@@ -1263,11 +1263,55 @@ function migrationMarkerTempPath(marker: string): string {
 	);
 }
 
+const LOCAL_MIGRATION_MARKER_RENAME_RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000] as const;
+
+/**
+ * Windows refuses a no-replace rename with `sharing_violation` or `access_denied`
+ * while another process briefly holds the staged marker open without delete
+ * sharing. Only a pre-mutation refusal is safe to retry; every other refusal
+ * propagates immediately.
+ */
+function isRetryableMigrationMarkerRename(result: NativeNoReplaceResult): boolean {
+	return !result.ok && result.mutationState === "not_committed" && isNativeLockContentionCode(result.code);
+}
+
+async function renameMigrationMarkerWithRetryAsync(
+	rename: (sourcePath: string, destinationPath: string) => Promise<NativeNoReplaceResult>,
+	sourcePath: string,
+	destinationPath: string,
+): Promise<NativeNoReplaceResult> {
+	let result = await rename(sourcePath, destinationPath);
+	for (const delayMs of LOCAL_MIGRATION_MARKER_RENAME_RETRY_DELAYS_MS) {
+		if (!isRetryableMigrationMarkerRename(result)) return result;
+		await Bun.sleep(delayMs);
+		result = await rename(sourcePath, destinationPath);
+	}
+	return result;
+}
+
+function renameMigrationMarkerWithRetrySync(
+	rename: (sourcePath: string, destinationPath: string) => NativeNoReplaceResult,
+	sourcePath: string,
+	destinationPath: string,
+): NativeNoReplaceResult {
+	let result = rename(sourcePath, destinationPath);
+	for (const delayMs of LOCAL_MIGRATION_MARKER_RENAME_RETRY_DELAYS_MS) {
+		if (!isRetryableMigrationMarkerRename(result)) return result;
+		Bun.sleepSync(delayMs);
+		result = rename(sourcePath, destinationPath);
+	}
+	return result;
+}
+
 async function writeMigrationMarker(marker: string, value: string): Promise<void> {
 	const temp = migrationMarkerTempPath(marker);
 	try {
 		await fs.writeFile(temp, value, { mode: 0o600, flag: "wx" });
-		const published = await nativeLocal().renameNoReplacePathAsync(temp, marker);
+		const published = await renameMigrationMarkerWithRetryAsync(
+			(sourcePath, destinationPath) => nativeLocal().renameNoReplacePathAsync(sourcePath, destinationPath),
+			temp,
+			marker,
+		);
 		if (!published.ok) {
 			if (published.code !== "destination_exists" && published.reason !== "destination_exists") {
 				throw new Error(`Unsafe local:// migration marker: ${published.code ?? published.reason}`);
@@ -1285,7 +1329,11 @@ function writeMigrationMarkerSync(marker: string, value: string): void {
 	const temp = migrationMarkerTempPath(marker);
 	try {
 		fsSync.writeFileSync(temp, value, { mode: 0o600, flag: "wx" });
-		const published = nativeLocal().renameNoReplacePath(temp, marker);
+		const published = renameMigrationMarkerWithRetrySync(
+			(sourcePath, destinationPath) => nativeLocal().renameNoReplacePath(sourcePath, destinationPath),
+			temp,
+			marker,
+		);
 		if (!published.ok) {
 			if (published.code !== "destination_exists" && published.reason !== "destination_exists") {
 				throw new Error(`Unsafe local:// migration marker: ${published.code ?? published.reason}`);
