@@ -2874,9 +2874,11 @@ export declare function openRecoveryFsRoot(path: string): RecoveryFsRoot
 
 /**
  * Open a managed root only if its descriptor matches the previously captured
- * directory and is owner-only. Check before touching the recovery sidecar.
+ * directory and, when `require_owner_only` is set, is owner-only. Check before
+ * touching the recovery sidecar. Callers clear `require_owner_only` only for a
+ * configured root that managed storage deliberately leaves at its own mode.
  */
-export declare function openRecoveryFsRootExpected(path: string, expectedDev: string, expectedIno: string): RecoveryFsRoot
+export declare function openRecoveryFsRootExpected(path: string, expectedDev: string, expectedIno: string, requireOwnerOnly: boolean): RecoveryFsRoot
 
 /** Parsed Kitty keyboard protocol sequence result for a Kitty input sequence. */
 export interface ParsedKittyResult {
