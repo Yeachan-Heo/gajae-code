@@ -13,7 +13,7 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir, withTimeout } from "@gajae-code/utils";
-import { OutputSink } from "../src/session/streaming-output";
+import { DEFAULT_ARTIFACT_MAX_BYTES, OutputSink } from "../src/session/streaming-output";
 
 const SPILL_URI = /artifact:\/\/(\d+)/;
 
@@ -460,6 +460,30 @@ describe("AgentSession pre-admission artifact spill", () => {
 		});
 		return { agent, sessionManager, pendingSave, saveArtifact, peer };
 	}
+
+	it("does not issue a full-output receipt for a byte-capped pre-admission save", async () => {
+		const { agent, peer, pendingSave, saveArtifact } = gatedSpill();
+		session = peer;
+		pendingSave.resolve("100");
+		const text = `${"x".repeat(DEFAULT_ARTIFACT_MAX_BYTES - 2)}界`;
+		const message: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "over-cap",
+			toolName: "read",
+			content: [{ type: "text", text }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+		try {
+			agent.emitExternalEvent({ type: "message_end", message });
+			await withTimeout(peer.awaitSessionSettlement(), 3_000, "Oversized result blocked admission");
+			expect(saveArtifact.mock.calls.length).toBe(0);
+			expect(message.details).toBeUndefined();
+			expect(message.content).toEqual([{ type: "text", text }]);
+		} finally {
+			saveArtifact.mockRestore();
+		}
+	});
 
 	for (const lateOutcome of ["resolve", "reject"] as const) {
 		it(`admits queued results before a stalled spill settles (late ${lateOutcome})`, async () => {

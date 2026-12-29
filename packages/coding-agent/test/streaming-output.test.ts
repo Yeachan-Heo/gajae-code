@@ -555,6 +555,17 @@ describe("OutputSink", () => {
 		expect(notice).not.toContain("full output");
 	});
 
+	test("a capped artifact stays a prefix when a later chunk fits the UTF-8 remainder", async () => {
+		const artifactPath = path.join(await createTempDir(), "prefix.log");
+		const sink = new OutputSink({ artifactPath, artifactMaxBytes: 4, spillThreshold: 2 });
+		sink.push("界界");
+		sink.push("A");
+		expect((await sink.dump()).artifactTruncatedBytes).toBe(4);
+		expect(await Bun.file(artifactPath).text()).toBe(
+			"界\n[artifact truncated after 3 bytes; omitted at least 4 bytes]\n",
+		);
+	});
+
 	test("artifact mirror keeps raw ANSI controls and sixel bytes while metadata stays stable", async () => {
 		const dir = await createTempDir();
 		const artifactPath = path.join(dir, "raw-output.log");
@@ -777,13 +788,20 @@ describe("OutputSink", () => {
 			expect(second.artifactFailureDiagnostic).toBe(first.artifactFailureDiagnostic);
 
 			const accepted: { content: string; totalBytes: number; omittedBytes: number }[] = [];
-			const next = new OutputSink({
-				spillThreshold: 4,
-				artifactPublisher: async (content, info) => {
-					accepted.push({ content, ...info });
-					return { status: "published", artifactId: "42" };
-				},
-			});
+			const createSink = (artifactId: string, artifactMaxBytes?: number) =>
+				new OutputSink({
+					spillThreshold: 4,
+					artifactMaxBytes,
+					artifactPublisher: async (content, info) => {
+						accepted.push({ content, ...info });
+						return { status: "published", artifactId };
+					},
+				});
+			const next = createSink("42");
+			const capped = createSink("43", 4);
+			capped.push("界界");
+			expect((await capped.dump()).artifactFailureDiagnostic).toContain("pending artifact operation limit");
+			capped.push("A");
 			next.push("HEAD-원문-TAIL");
 			const busy = await next.dump();
 			expect(busy.artifactFailureDiagnostic).toContain("pending artifact operation limit");
@@ -798,7 +816,13 @@ describe("OutputSink", () => {
 			expect(retried.artifactId).toBe("42");
 			expect(retried.artifactFailureDiagnostic).toBeUndefined();
 			expect((await next.dump()).artifactId).toBe("42");
-			expect(accepted).toEqual([{ content: "HEAD-원문-TAIL-MORE", totalBytes: 21, omittedBytes: 0 }]);
+			const prefix = await capped.dump();
+			expect(prefix.artifactId).toBe("43");
+			expect(prefix.artifactTruncatedBytes).toBe(4);
+			expect(accepted).toEqual([
+				{ content: "HEAD-원문-TAIL-MORE", totalBytes: 21, omittedBytes: 0 },
+				{ content: "界", totalBytes: 7, omittedBytes: 4 },
+			]);
 
 			const third = await sink.dump();
 			expect(publishes).toBe(1);

@@ -11446,6 +11446,10 @@ export class AgentSession {
 			contextWindow && contextWindow > 0 ? Math.floor(contextWindow * 0.05) : 8_000,
 		);
 		if (thresholdTokens <= 0 || estimateTextTokensHeuristic(fullText) <= thresholdTokens) return;
+		// A pre-admission receipt promises the complete text and its digest.
+		// saveArtifact would instead publish a prefix and a truncation notice.
+		const totalBytes = Buffer.byteLength(fullText, "utf-8");
+		if (totalBytes > DEFAULT_ARTIFACT_MAX_BYTES) return;
 
 		try {
 			this.#assertRecoveryPublicationSafe();
@@ -11473,7 +11477,7 @@ export class AgentSession {
 				.truncationFromText(preview, {
 					direction: "middle",
 					totalLines: fullText.split("\n").length,
-					totalBytes: Buffer.byteLength(fullText, "utf-8"),
+					totalBytes,
 					artifactId,
 				})
 				.get();

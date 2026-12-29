@@ -2125,7 +2125,9 @@ export class OutputSink {
 
 	#capArtifactChunk(chunk: string, bytes: number): { chunk: string; bytes: number } | null {
 		if (bytes === 0) return null;
-		if (this.#artifactMaxBytes <= 0 || this.#artifactBytes >= this.#artifactMaxBytes) {
+		// A split UTF-8 code point can leave space after the first omission.
+		// Never fill that gap with bytes from a later chunk.
+		if (this.#artifactTruncatedBytes > 0 || this.#artifactBytes >= this.#artifactMaxBytes) {
 			this.#artifactTruncatedBytes += bytes;
 			return null;
 		}
@@ -2377,6 +2379,7 @@ export class OutputSink {
 			);
 	}
 
+	/** Await each dump before pushing more data or requesting another summary. */
 	async dump(notice?: string): Promise<OutputSummary> {
 		this.#flushCoalesced();
 		this.#flushPendingChunks();
