@@ -232,6 +232,7 @@ import {
 	type ManagedBoundedAppendExpectation,
 	ManagedCommittedMutationError,
 	type ManagedDirectoryRoot,
+	ManagedPublishError,
 	ManagedReplaceError,
 	ManagedSessionDescendantStore,
 	type ManagedSessionSecurityPolicy,
@@ -5957,6 +5958,51 @@ function publishForkTranscriptStreaming(
 		throw error;
 	}
 	return publishedSha256;
+}
+
+/**
+ * Publish a managed fork transcript through the descendant store's atomic
+ * capture no-replace publication while preserving whole-transcript
+ * serialization and the managed file-size ceiling. Capture supplies the
+ * writer-proven identity used for the fork receipt.
+ */
+function publishManagedForkTranscript(
+	store: ManagedSessionDescendantStore,
+	sessionFile: string,
+	entries: readonly FileEntry[],
+	persist: (entry: FileEntry) => FileEntry,
+	onPublished?: (confirmation: ForkTranscriptPublishConfirmation) => void,
+	onPublicationStarted?: () => void,
+): void {
+	let bytes: Buffer;
+	try {
+		const content = `${entries.map(entry => JSON.stringify(persist(entry))).join("\n")}\n`;
+		bytes = Buffer.from(content, "utf8");
+		if (bytes.byteLength > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("content_too_large");
+		store.assertBound();
+		store.verifyRootSecurity();
+	} catch (error) {
+		throw markStagedPublicationFailure(error, "not_published");
+	}
+	onPublicationStarted?.();
+	try {
+		store.publishNoReplaceSync(path.basename(sessionFile), bytes, identity => {
+			onPublished?.({
+				publishedSha256: identity.sha256,
+				publishedIdentity: {
+					dev: identity.dev,
+					ino: identity.ino,
+					nlink: identity.nlink,
+					size: identity.size,
+					mtimeNs: identity.mtimeNs,
+					sha256: identity.sha256,
+				},
+			});
+		});
+	} catch (error) {
+		const definiteRefusal = error instanceof ManagedPublishError && error.stagingCleanupSafe;
+		throw markStagedPublicationFailure(error, definiteRefusal ? "not_published" : "unknown");
+	}
 }
 
 /** Bounded read-back verification that an installed fork transcript matches the intended bytes. */
@@ -13287,14 +13333,24 @@ export class SessionManager {
 		);
 		const recorder = this.#preparedForks.get(stage);
 		if (recorder) {
-			publishForkTranscriptStreaming(
-				this.#storage,
-				stage.sessionFile,
-				this.destination,
-				entries,
-				entry => entry,
-				recorder.record,
-			);
+			if (this.destination.kind === "managed") {
+				publishManagedForkTranscript(
+					this.#managedTranscriptStore(stage.sessionFile),
+					stage.sessionFile,
+					entries,
+					entry => entry,
+					recorder.record,
+				);
+			} else {
+				publishForkTranscriptStreaming(
+					this.#storage,
+					stage.sessionFile,
+					this.destination,
+					entries,
+					entry => entry,
+					recorder.record,
+				);
+			}
 		} else if (this.destination.kind === "managed") {
 			const bytes = Buffer.from(`${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`, "utf8");
 			await this.#managedTranscriptStore(stage.sessionFile).publishNoReplace(
@@ -13574,14 +13630,24 @@ export class SessionManager {
 			if (sessionFile && this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(sessionId);
 			if (sessionFile) this.#ownershipClaims.checkWrite("branch successor", stage.sessionId);
 			if (sessionFile && recorder) {
-				publishForkTranscriptStreaming(
-					this.#storage,
-					sessionFile,
-					this.destination,
-					entries,
-					entry => prepareEntryForPersistenceSync(entry, this.#blobStore),
-					recorder.record,
-				);
+				if (this.destination.kind === "managed") {
+					publishManagedForkTranscript(
+						this.#managedTranscriptStore(sessionFile),
+						sessionFile,
+						entries,
+						entry => prepareEntryForPersistenceSync(entry, this.#blobStore),
+						recorder.record,
+					);
+				} else {
+					publishForkTranscriptStreaming(
+						this.#storage,
+						sessionFile,
+						this.destination,
+						entries,
+						entry => prepareEntryForPersistenceSync(entry, this.#blobStore),
+						recorder.record,
+					);
+				}
 				this.#reserveForkLocalRoot(stage);
 			} else if (sessionFile) {
 				const content = `${entries.map(entry => JSON.stringify(prepareEntryForPersistenceSync(entry, this.#blobStore))).join("\n")}\n`;
@@ -19974,15 +20040,34 @@ export class SessionManager {
 				try {
 					const recorder = this.#forkRecorder(sessionFile);
 					this.#reservedFork.attempted = true;
-					if (write) write.handedOff = true;
-					publishForkTranscriptStreaming(
-						this.#storage,
-						sessionFile,
-						this.destination,
-						entries,
-						entry => entry,
-						recorder.record,
-					);
+					const onPublicationStarted = () => {
+						if (write) write.handedOff = true;
+					};
+					try {
+						if (this.destination.kind === "managed") {
+							publishManagedForkTranscript(
+								this.#managedTranscriptStore(sessionFile),
+								sessionFile,
+								entries,
+								entry => entry,
+								recorder.record,
+								onPublicationStarted,
+							);
+						} else {
+							publishForkTranscriptStreaming(
+								this.#storage,
+								sessionFile,
+								this.destination,
+								entries,
+								entry => entry,
+								recorder.record,
+								onPublicationStarted,
+							);
+						}
+					} catch (error) {
+						if (write && stagedPublicationOutcomeOf(error) === "not_published") write.handedOff = false;
+						throw error;
+					}
 					const managed =
 						this.destination.kind === "managed" ? this.#captureManagedPersistIdentity(sessionFile) : undefined;
 					this.#forkPublication = this.#verifiedForkReceipt(recorder, this.#sessionId, managed);
@@ -20487,8 +20572,17 @@ export class SessionManager {
 		const sessionFile = this.#sessionFile;
 		// Do not create a replacement temporary file for a stage that cannot be promoted.
 		const publicationSettled = this.#publicationSettled();
+		// An empty reserved fork owns no published transcript yet. Even a file that
+		// appeared at the reserved path is a collision for the first write, never a
+		// baseline this selection may replace. Keep the selection in memory until the
+		// reserved publication path can install the transcript without replacing it.
+		const reservedFork = sessionFile !== undefined && this.#reservedFork?.file === sessionFile;
 		const persistsToExistingFile =
-			publicationSettled && this.persist && sessionFile !== undefined && this.#storage.existsSync(sessionFile);
+			publicationSettled &&
+			this.persist &&
+			sessionFile !== undefined &&
+			!reservedFork &&
+			this.#storage.existsSync(sessionFile);
 		const cold = this.#coldSidecarActive();
 		if (persistsToExistingFile && cold && this.#managedSelectionAppendNeedsRepair())
 			throw new Error("Managed model selection requires transcript repair");
@@ -22206,19 +22300,83 @@ export class SessionManager {
 	#reserveForkLocalRoot(stage: PreparedNewSessionState): void {
 		const root = stage.artifactsDir;
 		if (this.destination.kind !== "explicit" || !root) return;
-		fs.mkdirSync(root, { mode: 0o700 });
-		fs.mkdirSync(path.join(root, "local"), { mode: 0o700 });
-		const tree = nativeSessionManager().snapshotDirectoryTree(root);
-		if (
-			!tree.ok ||
-			!tree.snapshot ||
-			tree.snapshot.entries.length !== 2 ||
-			!tree.snapshot.entries.every(
-				entry => entry.kind === "directory" && (entry.relativePath === "" || entry.relativePath === "local"),
+		const parent = path.dirname(root);
+		const staging = fs.mkdtempSync(path.join(parent, `.${path.basename(root)}.local-`));
+		const captureDirectoryIdentity = (directory: string): { dev: string; ino: string } => {
+			const fd = fs.openSync(
+				directory,
+				fs.constants.O_RDONLY |
+					(typeof fs.constants.O_DIRECTORY === "number" ? fs.constants.O_DIRECTORY : 0) |
+					(process.platform === "win32" ? 0 : (fs.constants.O_NOFOLLOW ?? 0)),
+			);
+			try {
+				const stat = fs.fstatSync(fd, { bigint: true });
+				if (!stat.isDirectory()) throw new Error("fork_artifact_root_changed");
+				return { dev: canonicalFileId(stat.dev).toString(), ino: canonicalFileId(stat.ino).toString() };
+			} finally {
+				fs.closeSync(fd);
+			}
+		};
+		let issuedRoot: { dev: string; ino: string } | undefined;
+		let issuedLocal: { dev: string; ino: string } | undefined;
+		try {
+			issuedRoot = captureDirectoryIdentity(staging);
+			const localPath = path.join(staging, "local");
+			fs.mkdirSync(localPath, { mode: 0o700 });
+			issuedLocal = captureDirectoryIdentity(localPath);
+			const stagedTree = nativeSessionManager().snapshotDirectoryTree(staging);
+			if (!stagedTree.ok || !stagedTree.snapshot) throw new Error("fork_artifact_root_changed");
+			const entries = stagedTree.snapshot.entries;
+			const localEntry = entries.find(entry => entry.relativePath === "local");
+			if (
+				stagedTree.snapshot.rootDev !== issuedRoot.dev ||
+				stagedTree.snapshot.rootIno !== issuedRoot.ino ||
+				entries.length !== 2 ||
+				!entries.every(
+					entry => entry.kind === "directory" && (entry.relativePath === "" || entry.relativePath === "local"),
+				) ||
+				!localEntry ||
+				localEntry.dev !== issuedLocal.dev ||
+				localEntry.ino !== issuedLocal.ino
 			)
-		)
-			throw new Error("fork_artifact_root_changed");
-		this.#preparedForkLocalRoots.set(stage, { kind: "explicit", artifactsDir: root, snapshot: tree.snapshot });
+				throw new Error("fork_artifact_root_changed");
+			const published = classifyNativePublishOutcome(nativeSessionManager().renameNoReplacePath(staging, root));
+			if (!published.ok) throw new Error(`fork_artifact_root_conflict:${published.reason}`);
+			const terminal = nativeSessionManager().snapshotDirectoryTree(root);
+			if (
+				!terminal.ok ||
+				!terminal.snapshot ||
+				!retainedTreeSnapshotEqualsAfterRename(terminal.snapshot, stagedTree.snapshot)
+			)
+				throw new Error("fork_artifact_root_changed");
+			this.#preparedForkLocalRoots.set(stage, { kind: "explicit", artifactsDir: root, snapshot: terminal.snapshot });
+		} catch (error) {
+			if (issuedRoot) {
+				const cleanupSnapshot = nativeSessionManager().snapshotDirectoryTree(staging);
+				const cleanup = cleanupSnapshot.snapshot;
+				if (
+					cleanupSnapshot.ok &&
+					cleanup &&
+					cleanup.rootDev === issuedRoot.dev &&
+					cleanup.rootIno === issuedRoot.ino
+				) {
+					const entries = cleanup.entries;
+					const exactShape = entries.every(
+						entry => entry.kind === "directory" && (entry.relativePath === "" || entry.relativePath === "local"),
+					);
+					const local = entries.find(entry => entry.relativePath === "local");
+					const matchesIssued = issuedLocal
+						? exactShape &&
+							entries.length === 2 &&
+							local !== undefined &&
+							local.dev === issuedLocal.dev &&
+							local.ino === issuedLocal.ino
+						: exactShape && entries.length === 1;
+					if (matchesIssued) removeOwnedForkStaging(staging, cleanup);
+				}
+			}
+			throw error;
+		}
 	}
 
 	#forkRecorder(sessionFile: string): ForkTranscriptPublicationRecorder {

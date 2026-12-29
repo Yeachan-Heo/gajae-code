@@ -60,9 +60,101 @@ test.each([
 	if (!prepared.sessionFile) throw new Error("Missing reservation");
 	const occupant = `${JSON.stringify({ type: "session", id: prepared.sessionId, cwd })}\n`;
 	await Bun.write(prepared.sessionFile, occupant);
-	await expect(fork.ensurePreparedNewSessionOnDisk(prepared)).rejects.toThrow("staged_publish_rejected");
+	await expect(fork.ensurePreparedNewSessionOnDisk(prepared)).rejects.toThrow(
+		managed ? "destination_conflict" : "staged_publish_rejected",
+	);
 	await fork.discardPreparedNewSession(prepared);
 	expect(await Bun.file(prepared.sessionFile).text()).toBe(occupant);
+});
+
+test.each([
+	true,
+	false,
+])("committed empty branch first write records a publication receipt (managed=%s)", async managed => {
+	const { agentDir, cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({
+		file,
+		cwd,
+		...(managed ? { agentDir, managed: true as const } : { directory: cwd }),
+	});
+	cleanups.push(() => fork.close());
+	const stage = await fork.prepareNewSession({ parentSession: fork.getSessionFile() });
+	fork.commitPreparedNewSession(stage);
+	expect(fork.hasUnpublishedForkReservation()).toBe(true);
+	fork.appendMessage({
+		role: "user",
+		content: [{ type: "text", text: "first turn after reservation" }],
+		timestamp: 2,
+	});
+	await fork.ensureOnDisk();
+	const receipt = fork.getForkPublication();
+	if (!receipt) throw new Error("Missing first-write publication receipt");
+	const stat = await fs.stat(stage.sessionFile!, { bigint: true });
+	expect(receipt).toMatchObject({
+		file: stage.sessionFile,
+		managed,
+		sessionId: stage.sessionId,
+		identity: { ino: stat.ino },
+	});
+	expect(fork.hasUnpublishedForkReservation()).toBe(false);
+});
+
+test.each([
+	true,
+	false,
+])("committed empty branch first-write collision is a definite refusal and preserves the occupant (managed=%s)", async managed => {
+	const { agentDir, cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({
+		file,
+		cwd,
+		...(managed ? { agentDir, managed: true as const } : { directory: cwd }),
+	});
+	cleanups.push(() => fork.close().catch(() => {}));
+	const stage = await fork.prepareNewSession({ parentSession: fork.getSessionFile() });
+	fork.commitPreparedNewSession(stage);
+	const target = stage.sessionFile!;
+	const occupant = `${JSON.stringify({ type: "session", id: stage.sessionId, cwd })}\n`;
+	await Bun.write(target, occupant);
+	const before = await fs.stat(target, { bigint: true });
+	fork.appendMessage({
+		role: "user",
+		content: [{ type: "text", text: "first turn after collision" }],
+		timestamp: 2,
+	});
+	await expect(fork.ensureOnDisk()).rejects.toThrow(managed ? "destination_conflict" : "staged_publish_rejected");
+	expect(fork.hasUncertainTranscriptWrite()).toBe(false);
+	expect(fork.getForkPublication()).toBeUndefined();
+	expect(await Bun.file(target).text()).toBe(occupant);
+	const after = await fs.stat(target, { bigint: true });
+	expect(after.ino).toBe(before.ino);
+});
+
+test.each([
+	true,
+	false,
+])("model selection on a reserved branch never replaces a collision at its reserved path (managed=%s)", async managed => {
+	const { agentDir, cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({
+		file,
+		cwd,
+		...(managed ? { agentDir, managed: true as const } : { directory: cwd }),
+	});
+	cleanups.push(() => fork.close());
+	const stage = await fork.prepareNewSession({ parentSession: fork.getSessionFile() });
+	fork.commitPreparedNewSession(stage);
+	const target = stage.sessionFile!;
+	const occupant = `${JSON.stringify({ type: "session", id: stage.sessionId, cwd })}\n`;
+	await Bun.write(target, occupant);
+	const before = await fs.stat(target, { bigint: true });
+	const selection = await fork.stageDefaultModelSelection("fixture/selected", undefined, {
+		appendTemporaryModelChange: false,
+		appendThinkingLevel: false,
+		configuredDefaultChain: ["fixture/selected"],
+	});
+	expect(fork.promoteDefaultModelSelection(selection)).toEqual({ kind: "promoted" });
+	expect(await Bun.file(target).text()).toBe(occupant);
+	const after = await fs.stat(target, { bigint: true });
+	expect(after.ino).toBe(before.ino);
 });
 
 test.each([
@@ -104,6 +196,9 @@ test.each([
 	const bytes = await replaceWithSameBytes(target);
 	expect(() => fork.commitPreparedNewSession(stage)).toThrow("fork_transcript_changed");
 	await expect(fork.discardPreparedNewSession(stage)).rejects.toThrow("fork_transcript_changed");
+	// Terminal loss releases only the discarded target claim before strict close.
+	expect((await probe(stage.sessionId))?.state).toBe("free");
+	expect((await probe(fork.getSessionId()))?.state).toBe("held");
 	expect((await fork.closeStrict()).kind).toBe("closed");
 	expect(await Bun.file(target).text()).toBe(bytes);
 });

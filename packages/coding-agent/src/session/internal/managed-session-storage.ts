@@ -2964,12 +2964,30 @@ export class ManagedSessionDescendantStore {
 		this.#assertBound();
 	}
 
-	publishNoReplaceSync(relativePath: string, bytes: Uint8Array, mode?: "artifact-id-control"): void {
+	publishNoReplaceSync(
+		relativePath: string,
+		bytes: Uint8Array,
+		modeOrOnPublished?: "artifact-id-control" | ((identity: ManagedFileSnapshot["identity"]) => void),
+	): void {
 		this.#beforeMutation();
 		const resolved = this.#resolve(relativePath);
+		const onPublished = typeof modeOrOnPublished === "function" ? modeOrOnPublished : undefined;
+		const mode: "artifact-id-control" | "capture" | undefined =
+			typeof modeOrOnPublished === "function" ? "capture" : modeOrOnPublished;
 		this.#assertBound();
-		if (this.#authority) this.#publishRetainedNoReplace(this.#relative(resolved), bytes, mode);
-		else publishManagedFileOrReceiptSync(resolved, bytes, this.#root, this.#policy, this.#subtreeRoot);
+		if (this.#authority) {
+			const published = this.#publishRetainedNoReplace(this.#relative(resolved), bytes, mode);
+			onPublished?.(published);
+		} else {
+			const published = publishManagedFileOrReceiptSync(
+				resolved,
+				bytes,
+				this.#root,
+				this.#policy,
+				this.#subtreeRoot,
+			);
+			onPublished?.(published);
+		}
 		this.#assertBound();
 	}
 	/**
