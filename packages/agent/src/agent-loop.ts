@@ -5618,7 +5618,12 @@ function stableCacheString(value: unknown): string | undefined {
 }
 
 function compactHashDigest(text: string): string {
-	return `${text.length}:${Bun.hash.xxHash64(text).toString(16)}`;
+	if (text.isWellFormed()) {
+		return `${text.length}:${Bun.hash.xxHash64(text).toString(16)}`;
+	}
+	// UTF-8 hashing collapses lone surrogates to U+FFFD, so hash UTF-16 code units instead.
+	const utf16le = Buffer.from(text, "utf16le");
+	return `${text.length}:u:${Bun.hash.xxHash64(utf16le).toString(16)}`;
 }
 
 function compactStableCacheHash(value: unknown): string | undefined {
