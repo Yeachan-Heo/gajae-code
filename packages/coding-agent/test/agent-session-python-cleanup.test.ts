@@ -100,14 +100,16 @@ const emptyWorkspaceTree = (cwd: string): WorkspaceTree => ({
 const PYTHON_DISPOSE_WAIT_MS = 3_000;
 const isPythonDisposeWaitDuration = (duration: unknown): duration is number =>
 	typeof duration === "number" && duration >= PYTHON_DISPOSE_WAIT_MS - 1 && duration <= PYTHON_DISPOSE_WAIT_MS;
-const mockLongPythonDisposeSleepsImmediate = () => {
-	const realSleep = Bun.sleep.bind(Bun);
-	return vi.spyOn(Bun, "sleep").mockImplementation((duration?: number | Date) => {
-		if (isPythonDisposeWaitDuration(duration)) {
-			return Promise.resolve();
-		}
-		return realSleep(duration ?? 0);
-	});
+const mockLongPythonDisposeTimersImmediate = () => {
+	const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+	return vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+		callback: (...args: unknown[]) => void,
+		delay?: number,
+		...args: unknown[]
+	) => {
+		if (isPythonDisposeWaitDuration(delay)) return realSetTimeout(callback, 0, ...args);
+		return realSetTimeout(callback, delay, ...args);
+	}) as typeof setTimeout);
 };
 const createSession = async (
 	tempDir: string,
@@ -649,7 +651,7 @@ describe("AgentSession python cleanup", () => {
 				toolExecutionSettled = true;
 			});
 		await blockedExecuteStarted.promise;
-		const sleepSpy = mockLongPythonDisposeSleepsImmediate();
+		const timerSpy = mockLongPythonDisposeTimersImmediate();
 
 		let disposed = false;
 		const disposeSession = session.dispose().then(() => {
@@ -658,7 +660,7 @@ describe("AgentSession python cleanup", () => {
 
 		const [toolResult] = await Promise.all([toolExecution, disposeSession]);
 
-		expect(sleepSpy.mock.calls.some(([duration]) => isPythonDisposeWaitDuration(duration))).toBe(true);
+		expect(timerSpy.mock.calls.some(([, duration]) => isPythonDisposeWaitDuration(duration))).toBe(true);
 
 		expect(disposed).toBe(true);
 		expect(toolExecutionSettled).toBe(true);
@@ -681,7 +683,7 @@ describe("AgentSession python cleanup", () => {
 		kernel.abortBlockedExecution = false;
 
 		vi.spyOn(pythonKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: true });
-		const sleepSpy = mockLongPythonDisposeSleepsImmediate();
+		const timerSpy = mockLongPythonDisposeTimersImmediate();
 
 		let kernelStarts = 0;
 		vi.spyOn(pythonKernel.PythonKernel, "start").mockImplementation(async () => {
@@ -718,7 +720,7 @@ describe("AgentSession python cleanup", () => {
 				disposeRejectedAsIncomplete = true;
 			});
 			await firstDisposeCaller;
-			expect(sleepSpy.mock.calls.some(([duration]) => isPythonDisposeWaitDuration(duration))).toBe(true);
+			expect(timerSpy.mock.calls.some(([, duration]) => isPythonDisposeWaitDuration(duration))).toBe(true);
 			expect(disposeRejectedAsIncomplete).toBe(true);
 			expect(firstExecutionSettled).toBe(false);
 			expect(kernel.shutdownCalls).toBe(0);
