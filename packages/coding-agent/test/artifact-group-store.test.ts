@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
@@ -7,6 +8,7 @@ import { RecoveryFsRoot } from "@gajae-code/natives";
 import { ArtifactManager } from "../src/session/artifacts";
 import {
 	ArtifactGroupPublicationError,
+	inspectArtifactGroupState,
 	publishArtifactGroup,
 	readCommittedArtifact,
 } from "../src/session/internal/artifact-group-store";
@@ -194,6 +196,37 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact groups
 		expect(() => readCommittedArtifact(parent, binding, 1)).toThrow();
 	});
 
+	for (const leaf of ["0.ref", "0.commit", "0.body"]) {
+		it.serial(`rejects replacing ${leaf} with identical bytes after reading the original 0.body`, async () => {
+			const { parent, binding, shard } = await setup();
+			publishArtifactGroup(parent, binding, [first]);
+			const target = path.join(shard, leaf);
+			const replacement = `${target}.replacement`;
+			const originalBytes = await Bun.file(target).bytes();
+			const originalStat = await fsp.stat(target, { bigint: true });
+			await fsp.copyFile(target, replacement);
+			await fsp.chmod(replacement, 0o600);
+			let mutated = false;
+			const proto = ManagedSessionDescendantStore.prototype;
+			const originalRead = proto.readRangeExpectedSync;
+			vi.spyOn(proto, "readRangeExpectedSync").mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof originalRead>
+			) {
+				const result = originalRead.apply(this, args);
+				if (!mutated && args[0] === "0.body" && first.bytes.equals(result.bytes)) {
+					fs.renameSync(replacement, target);
+					mutated = true;
+				}
+				return result;
+			});
+			expect(() => readCommittedArtifact(parent, binding, 0)).toThrow("artifact_group_identity_changed");
+			expect(mutated).toBe(true);
+			expect(await Bun.file(target).bytes()).toEqual(originalBytes);
+			expect((await fsp.stat(target, { bigint: true })).ino).not.toBe(originalStat.ino);
+		});
+	}
+
 	it.serial("does not acquire recovery for a hit, miss or rejected first reservation", async () => {
 		const { parent, binding } = await setup();
 		publishArtifactGroup(parent, binding, [first]);
@@ -328,7 +361,7 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact groups
 		expect(publishArtifactGroup(parent, binding, [first]).start).toBe(2);
 	});
 
-	for (const leaf of ["0.intent", "0.body", "1.body", "0.ref", "1.ref", "0.commit"]) {
+	for (const leaf of ["handoff", "0.intent", "0.body", "1.body", "0.ref", "1.ref", "0.commit"]) {
 		it(`recovers visibility and monotonic allocation after SIGKILL following ${leaf}`, async () => {
 			const { parent, binding, shard } = await setup();
 			const child = Bun.spawnSync(
@@ -337,6 +370,7 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact groups
 					"--no-env-file",
 					"-e",
 					`
+				import * as fs from "node:fs";
 				import {publishArtifactGroup} from "./artifact-group-store";
 				import {ManagedSessionDescendantStore,managedDirectoryRoot} from "./managed-session-storage";
 				const dir = process.env.OWNER;
@@ -349,7 +383,12 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact groups
 					if (name === process.env.STOP_AT) process.kill(process.pid, "SIGKILL");
 					return receipt;
 				};
-				publishArtifactGroup(owner, binding, [{tool:"bash",bytes:Buffer.from("left")},{tool:"ssh",bytes:Buffer.from("right")}]);
+				publishArtifactGroup(owner, binding, [{tool:"bash",bytes:Buffer.from("left")},{tool:"ssh",bytes:Buffer.from("right")}], expectation => {
+					const bytes = Buffer.from(JSON.stringify(expectation));
+					if (fs.writeSync(1, bytes) !== bytes.length) return false;
+					if (process.env.STOP_AT === "handoff") process.kill(process.pid, "SIGKILL");
+					return true;
+				});
 			`,
 				],
 				{
@@ -365,7 +404,21 @@ describe.skipIf(process.platform !== "linux")("offline committed artifact groups
 			);
 			if (child.signalCode !== "SIGKILL")
 				throw new Error(`unexpected child exit ${child.exitCode}: ${child.stderr.toString()}`);
-			expect(await Bun.file(path.join(shard, leaf)).exists()).toBe(true);
+			if (leaf === "handoff") expect(await Bun.file(path.join(shard, "0.intent")).exists()).toBe(false);
+			else expect(await Bun.file(path.join(shard, leaf)).exists()).toBe(true);
+			// Only the supported handoff supplies the expectation. The monkeypatch
+			// above injects the signal; it never reads the intent or returns data.
+			const expectation = JSON.parse(child.stdout.toString());
+			expect(expectation.slots).toEqual(
+				[first, second].map(({ tool, bytes }) => ({
+					tool,
+					size: bytes.length,
+					digest: createHash("sha256").update(bytes).digest("hex"),
+				})),
+			);
+			const inspection = inspectArtifactGroupState(parent, binding, expectation);
+			expect(inspection.status).toBe(leaf === "0.commit" ? "committed" : "uncommitted");
+			if (inspection.status === "committed") expect(inspection.items.map(item => item.id)).toEqual([0, 1]);
 			for (const [id, body] of [first, second].entries()) {
 				const found = readCommittedArtifact(parent, binding, id);
 				if (leaf === "0.commit") expect(found?.bytes).toEqual(body.bytes);
