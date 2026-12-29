@@ -10244,9 +10244,7 @@ pub(crate) mod platform {
 									.as_deref()
 									.is_some_and(|expected| hex_digest(digest) == expected)
 							});
-						if !digest_matches {
-							Err("identity_mismatch")
-						} else {
+						if digest_matches {
 							#[cfg(test)]
 							pause_after_file_hash_for_test();
 							// Recheck identity and link count after the last digest pass and
@@ -10285,6 +10283,8 @@ pub(crate) mod platform {
 									}
 								}
 							}
+						} else {
+							Err("identity_mismatch")
 						}
 					});
 					// SAFETY: this branch owns `writable` exactly once.
