@@ -13,6 +13,8 @@ import {
 } from "@gajae-code/coding-agent/internal-urls";
 import { AgentRegistry } from "@gajae-code/coding-agent/registry/agent-registry";
 import type { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
+import type { NativeNoReplaceResult } from "@gajae-code/natives";
+import * as natives from "@gajae-code/natives";
 import { getLocalRootsDir } from "@gajae-code/utils";
 
 async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
@@ -2663,6 +2665,194 @@ if (parentMode !== 0o700) throw new Error("parent mode " + parentMode.toString(8
 const marker = await fs.readFile(path.join(root, ".gjc-local-legacy-migrated-v1"), "utf8");
 if (marker !== "absent\\n") throw new Error("marker " + JSON.stringify(marker));
 `;
+
+describe("local migration marker rename contention retries", () => {
+	const RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000] as const;
+
+	function retrySleeps(sleeps: number[]): number[] {
+		return sleeps.filter(ms => (RETRY_DELAYS_MS as readonly number[]).includes(ms));
+	}
+
+	function isolatedManagedOptions(agentDir: string, sessionId: string) {
+		return {
+			getAgentDir: () => agentDir,
+			getArtifactsDir: () => null,
+			isManagedDestination: () => true,
+			getSessionId: () => sessionId,
+		};
+	}
+
+	function isMarkerTemp(sourcePath: string): boolean {
+		return path.basename(sourcePath).startsWith(".gjc-local-migration-marker-");
+	}
+
+	function refusal(
+		code: string,
+		mutationState: "not_committed" | "committed" | "unknown" = "not_committed",
+	): NativeNoReplaceResult {
+		return {
+			ok: false,
+			code,
+			mutationState,
+			durabilityState: "not_attempted",
+			reason: code,
+			primitive: "windows_rename_noreplace",
+			phase: "rename",
+			diagnostic: { schemaVersion: 1, collectionState: "complete" },
+		};
+	}
+
+	it("retries an uncommitted sharing_violation then publishes the async marker", async () => {
+		await withTempDir(async agentDir => {
+			const sessionId = `marker-contention-async-${crypto.randomUUID()}`;
+			const options = isolatedManagedOptions(agentDir, sessionId);
+			const originalRename = natives.renameNoReplacePathAsync;
+			const attempts: string[] = [];
+			const sleeps: number[] = [];
+			const sleepSpy = vi.spyOn(Bun, "sleep").mockImplementation(async (ms: number | Date) => {
+				sleeps.push(typeof ms === "number" ? ms : 0);
+			});
+			const renameSpy = vi.spyOn(natives, "renameNoReplacePathAsync").mockImplementation((async (
+				sourcePath,
+				destinationPath,
+				captureIdentity,
+				expectedSource,
+			) => {
+				if (isMarkerTemp(sourcePath)) {
+					attempts.push(sourcePath);
+					if (attempts.length <= 2) return refusal("sharing_violation");
+				}
+				return await originalRename(sourcePath, destinationPath, captureIdentity, expectedSource);
+			}) as typeof natives.renameNoReplacePathAsync);
+			try {
+				await initializeLocalRoot(options);
+			} finally {
+				renameSpy.mockRestore();
+				sleepSpy.mockRestore();
+			}
+
+			expect(attempts).toHaveLength(3);
+			expect(retrySleeps(sleeps)).toEqual([100, 250]);
+			const marker = path.join(resolveLocalRoot(options), ".gjc-local-legacy-migrated-v1");
+			expect(await fs.readFile(marker, "utf8")).toBe("absent\n");
+		});
+	});
+
+	it("bounds async retries and fails once contention persists", async () => {
+		await withTempDir(async agentDir => {
+			const sessionId = `marker-exhausted-async-${crypto.randomUUID()}`;
+			const options = isolatedManagedOptions(agentDir, sessionId);
+			const originalRename = natives.renameNoReplacePathAsync;
+			const attempts: string[] = [];
+			const sleeps: number[] = [];
+			const sleepSpy = vi.spyOn(Bun, "sleep").mockImplementation(async (ms: number | Date) => {
+				sleeps.push(typeof ms === "number" ? ms : 0);
+			});
+			const renameSpy = vi.spyOn(natives, "renameNoReplacePathAsync").mockImplementation((async (
+				sourcePath,
+				destinationPath,
+				captureIdentity,
+				expectedSource,
+			) => {
+				if (isMarkerTemp(sourcePath)) {
+					attempts.push(sourcePath);
+					return refusal("sharing_violation");
+				}
+				return await originalRename(sourcePath, destinationPath, captureIdentity, expectedSource);
+			}) as typeof natives.renameNoReplacePathAsync);
+			try {
+				await expect(initializeLocalRoot(options)).rejects.toThrow(
+					"Unsafe local:// migration marker: sharing_violation",
+				);
+			} finally {
+				renameSpy.mockRestore();
+				sleepSpy.mockRestore();
+			}
+
+			expect(attempts).toHaveLength(6);
+			expect(retrySleeps(sleeps)).toEqual([...RETRY_DELAYS_MS]);
+			expect(retrySleeps(sleeps).reduce((total, delay) => total + delay, 0)).toBeLessThanOrEqual(4_000);
+		});
+	});
+
+	it("fails async markers immediately on non-contention or post-mutation refusals", async () => {
+		await withTempDir(async agentDir => {
+			const cases = [
+				{ code: "io_failure", mutationState: "not_committed" as const },
+				{ code: "access_denied", mutationState: "not_committed" as const },
+				{ code: "sharing_violation", mutationState: "unknown" as const },
+			];
+			for (const testCase of cases) {
+				const sessionId = `marker-terminal-async-${crypto.randomUUID()}`;
+				const options = isolatedManagedOptions(agentDir, sessionId);
+				const originalRename = natives.renameNoReplacePathAsync;
+				const attempts: string[] = [];
+				const sleepSpy = vi.spyOn(Bun, "sleep").mockImplementation(async () => {});
+				const renameSpy = vi.spyOn(natives, "renameNoReplacePathAsync").mockImplementation((async (
+					sourcePath,
+					destinationPath,
+					captureIdentity,
+					expectedSource,
+				) => {
+					if (isMarkerTemp(sourcePath)) {
+						attempts.push(sourcePath);
+						return refusal(testCase.code, testCase.mutationState);
+					}
+					return await originalRename(sourcePath, destinationPath, captureIdentity, expectedSource);
+				}) as typeof natives.renameNoReplacePathAsync);
+				try {
+					await expect(initializeLocalRoot(options)).rejects.toThrow(
+						`Unsafe local:// migration marker: ${testCase.code}`,
+					);
+				} finally {
+					renameSpy.mockRestore();
+					sleepSpy.mockRestore();
+				}
+				expect(attempts).toHaveLength(1);
+			}
+		});
+	});
+
+	it("fails sync markers immediately without synchronous retry sleeps", async () => {
+		await withTempDir(async agentDir => {
+			const cases = [
+				{ code: "sharing_violation", mutationState: "not_committed" as const },
+				{ code: "access_denied", mutationState: "not_committed" as const },
+				{ code: "io_failure", mutationState: "not_committed" as const },
+				{ code: "sharing_violation", mutationState: "unknown" as const },
+			];
+			for (const testCase of cases) {
+				const sessionId = `marker-terminal-sync-${crypto.randomUUID()}`;
+				const options = isolatedManagedOptions(agentDir, sessionId);
+				const originalRename = natives.renameNoReplacePath;
+				const attempts: string[] = [];
+				const sleeps: number[] = [];
+				const sleepSpy = vi.spyOn(Bun, "sleepSync").mockImplementation((ms?: number) => {
+					sleeps.push(ms ?? 0);
+				});
+				const renameSpy = vi
+					.spyOn(natives, "renameNoReplacePath")
+					.mockImplementation((sourcePath, destinationPath) => {
+						if (isMarkerTemp(sourcePath)) {
+							attempts.push(sourcePath);
+							return refusal(testCase.code, testCase.mutationState);
+						}
+						return originalRename(sourcePath, destinationPath);
+					});
+				try {
+					expect(() => resolveLocalUrlToPath("local://memo.txt", options)).toThrow(
+						`Unsafe local:// migration marker: ${testCase.code}`,
+					);
+				} finally {
+					renameSpy.mockRestore();
+					sleepSpy.mockRestore();
+				}
+				expect(attempts).toHaveLength(1);
+				expect(sleeps).toHaveLength(0);
+			}
+		});
+	});
+});
 
 const PARENT_WRITABLE_SCRIPT = `
 import { LocalProtocolHandler, resolveLocalUrlToPath } from "./src/internal-urls/local-protocol.ts";
