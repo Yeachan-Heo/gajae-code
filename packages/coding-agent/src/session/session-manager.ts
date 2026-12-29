@@ -5985,8 +5985,17 @@ function verifyForkTranscriptPublishedBounded(
 	if (hash.digest("hex") !== expectedSha256) throw new Error("fork_transcript_changed");
 }
 
-function fsyncResumeSessionIdentity(expected: ResumeSessionIdentity): void {
-	const fd = fs.openSync(expected.canonicalPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+export function resumeSessionFsyncOpenFlags(platform: NodeJS.Platform = process.platform): number {
+	// Bun on Windows rejects fsync on a read-only descriptor with EPERM. The
+	// transcript is owner-writable, so reopen it read/write only for the durability fence.
+	return (platform === "win32" ? fs.constants.O_RDWR : fs.constants.O_RDONLY) | (fs.constants.O_NOFOLLOW ?? 0);
+}
+
+export function fsyncResumeSessionIdentity(
+	expected: ResumeSessionIdentity,
+	platform: NodeJS.Platform = process.platform,
+): void {
+	const fd = fs.openSync(expected.canonicalPath, resumeSessionFsyncOpenFlags(platform));
 	try {
 		const before = fs.fstatSync(fd, { bigint: true });
 		if (
@@ -6018,11 +6027,17 @@ function fsyncResumeSessionIdentity(expected: ResumeSessionIdentity): void {
 	} finally {
 		fs.closeSync(fd);
 	}
-	const parentFd = fs.openSync(path.dirname(expected.canonicalPath), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
-	try {
-		fs.fsyncSync(parentFd);
-	} finally {
-		fs.closeSync(parentFd);
+	// Windows rejects fsync on directory handles (EPERM), so directory durability barriers stay POSIX-only.
+	if (platform !== "win32") {
+		const parentFd = fs.openSync(
+			path.dirname(expected.canonicalPath),
+			fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0),
+		);
+		try {
+			fs.fsyncSync(parentFd);
+		} finally {
+			fs.closeSync(parentFd);
+		}
 	}
 }
 /** Revalidate previously parsed authority without another decode, parse, migration, or context build. */
