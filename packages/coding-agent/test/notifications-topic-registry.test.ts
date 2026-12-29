@@ -781,7 +781,7 @@ test("preserves a no-provenance endpoint claim before a held create can stage it
 	await creating;
 	expect(reg.endpointAuthority(binding)).toEqual({ state: "unique", sessionId: "B" });
 });
-test("publishes exact durable authority generation 257 at serving epoch 88", () => {
+test("publishes exact durable authority generation 259 at serving epoch 88", () => {
 	// Generation 58: parser-valid durable-fence promotion and rollback.
 	// Generation 152: a thrown steady heartbeat renewal in the run loop is
 	// contained instead of terminating the daemon (#4200).
@@ -867,7 +867,10 @@ test("publishes exact durable authority generation 257 at serving epoch 88", () 
 	// distinct from provider failures.
 	// Generation 257 combines generation 256's Telegram lifecycle changes with the
 	// human-authoritative goal force-drop seam.
-	expect(DAEMON_GENERATION).toBe(257);
+	// Generation 258 binds embedded session deletion to the recorded ID and inspected artifacts.
+	// Generation 259 combines generation 258's embedded-session deletion binding with the
+	// human-authoritative goal force-drop seam.
+	expect(DAEMON_GENERATION).toBe(259);
 	expect(SERVING_EPOCH).toBe(88);
 });
 test("archives pending topics into retained inactive records", async () => {

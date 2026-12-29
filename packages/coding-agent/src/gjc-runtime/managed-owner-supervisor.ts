@@ -1,7 +1,7 @@
 import * as crypto from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
-import { verifyOwnerOnlyPathSecurity } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { sameProjectChildEnv } from "@gajae-code/utils/env";
 import { launchProjectDir, tmuxLaunchProjectEnv } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
@@ -120,7 +120,7 @@ async function managedOwnerProcessProvenance(pid: number): Promise<string | null
 async function writeDurableExclusive(file: string, value: object): Promise<void> {
 	const root = path.dirname(file);
 	const assertSafe = () => {
-		if (!verifyOwnerOnlyPathSecurity(root, "directory").ok) throw new Error("managed_owner_storage_unsafe");
+		if (!piNatives.verifyOwnerOnlyPathSecurity(root, "directory").ok) throw new Error("managed_owner_storage_unsafe");
 	};
 	assertSafe();
 	const authority = prepareManagedDirectoryRoot(root);
@@ -182,7 +182,7 @@ async function superviseManagedOwner(command: string[]): Promise<void> {
 	process.on("SIGTERM", captureEarlySigterm);
 	const supervisorStartTime = await managedOwnerProcessProvenance(process.pid);
 	if (!supervisorStartTime) throw new Error("managed_owner_supervisor_start_time_unavailable");
-	if (!verifyOwnerOnlyPathSecurity(root, "directory").ok) throw new Error("managed_owner_storage_unsafe");
+	if (!piNatives.verifyOwnerOnlyPathSecurity(root, "directory").ok) throw new Error("managed_owner_storage_unsafe");
 	const childToken = crypto.randomUUID();
 	const redactCommand = process.env[MANAGED_OWNER_REDACT_COMMAND_ENV] === "1";
 	const binding: ManagedOwnerBinding = {

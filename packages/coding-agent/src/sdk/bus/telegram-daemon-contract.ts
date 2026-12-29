@@ -354,8 +354,11 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * provider failures.
  * Generation 257 combines generation 256's Telegram lifecycle changes with the
  * human-authoritative goal force-drop seam.
+ * Generation 258 binds embedded session deletion to the recorded ID and inspected artifacts.
+ * Generation 259 combines generation 258's embedded-session deletion binding with the
+ * human-authoritative goal force-drop seam.
  */
-export const DAEMON_GENERATION = 257;
+export const DAEMON_GENERATION = 259;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

@@ -660,6 +660,7 @@ import { buildVolatileProjectContext } from "../system-prompt";
 import { DelegationHintController } from "../task/delegation-hint";
 import { SessionTaskPool } from "../task/task-pool";
 import {
+	getModelDefaultThinkingLevel,
 	modelSupportsThinkingOff,
 	resolveThinkingLevelForModel,
 	toReasoningEffort,
@@ -833,7 +834,6 @@ import {
 	buildSessionContext,
 	createReadonlySessionManager,
 	GraphSuccessorUnavailableError,
-	getLatestCompactionEntry,
 	getSessionMessageEntryId,
 	getSessionMessageObservationId,
 	hasEffectiveThinkingLevelChange,
@@ -3310,13 +3310,36 @@ export function getStreamingEditToolCallForEvent(
 	return parsed;
 }
 
+/**
+ * Race a promise against a cancellable timeout whose timer is unref'd and cleared
+ * as soon as the promise settles, so completed disposal/abort steps never keep a
+ * strong timer pinning the disposed AgentSession graph in memory.
+ */
+function raceWithCancellableTimeout<T, U = T>(
+	promise: Promise<T>,
+	timeoutMs: number,
+	onTimeout: () => U,
+): Promise<T | U> {
+	const delayMs = Math.max(0, timeoutMs);
+	const { promise: timeoutPromise, resolve } = Promise.withResolvers<U>();
+	const timer = setTimeout(() => {
+		resolve(onTimeout());
+	}, delayMs);
+	timer.unref?.();
+	return Promise.race([promise, timeoutPromise]).finally(() => {
+		clearTimeout(timer);
+	});
+}
+
 /** Test-only counters for AgentSession event fan-out hot-path assertions. */
 export const __agentSessionPerfCounters = {
 	listenerSnapshotRebuilds: 0,
 	messageUpdateExtensionQueues: 0,
+	messageUpdateSyncFastPaths: 0,
 	reset(): void {
 		this.listenerSnapshotRebuilds = 0;
 		this.messageUpdateExtensionQueues = 0;
+		this.messageUpdateSyncFastPaths = 0;
 	},
 };
 
@@ -10807,8 +10830,18 @@ export class AgentSession {
 	 * compaction is refused as same-session reentrancy and stranded.
 	 */
 	#emit(event: AgentSessionEvent): void {
+		const listeners = this.#eventListenerSnapshot;
+		if (listeners.length === 0) return;
+		if (this.#sessionAdmissionContext.getStore() === undefined) {
+			for (const listener of listeners) {
+				deliverSessionEvent(listener, event, error => {
+					logger.warn("Agent session event subscriber failed", { event: event.type, error: String(error) });
+				});
+			}
+			return;
+		}
 		this.#sessionAdmissionContext.exit(() => {
-			for (const listener of this.#eventListenerSnapshot) {
+			for (const listener of listeners) {
 				deliverSessionEvent(listener, event, error => {
 					logger.warn("Agent session event subscriber failed", { event: event.type, error: String(error) });
 				});
@@ -11161,7 +11194,67 @@ export class AgentSession {
 		return admission;
 	}
 
+	#handleMessageUpdateSync(event: Extract<AgentEvent, { type: "message_update" }>): void {
+		__agentSessionPerfCounters.messageUpdateSyncFastPaths += 1;
+		if (this.#ttsrManager) this.#assistantStreamByUpdate.set(event, this.#assistantStreamSequence);
+		const update = event.assistantMessageEvent;
+		if (
+			update.type === "toolcall_start" ||
+			update.type === "toolcall_delta" ||
+			update.type === "toolcall_end" ||
+			((update.type === "text_delta" ||
+				update.type === "thinking_delta" ||
+				update.type === "reasoning_summary_delta") &&
+				update.delta.length > 0) ||
+			((update.type === "text_end" || update.type === "thinking_end" || update.type === "reasoning_summary_end") &&
+				update.content.length > 0)
+		) {
+			this.#markRetryReplayUnsafe();
+		}
+		this.#agentEventHandlersInFlight++;
+		try {
+			this.#emit(event);
+			if (this.#hasStreamingExtensionHandlers()) {
+				__agentSessionPerfCounters.messageUpdateExtensionQueues += 1;
+				const attemptScope = (event as AgentSessionEvent & { scope?: AttemptScope }).scope;
+				void this.#queueExtensionEvent(event, this.#extensionTurnGeneration, false, attemptScope);
+			}
+			if (
+				(update.type === "toolcall_start" || update.type === "toolcall_delta" || update.type === "toolcall_end") &&
+				!this.#isProvisionalStreamingToolEvent(event)
+			) {
+				void this.#preCacheStreamingEditFile(event);
+				if (update.type === "toolcall_end" || update.type === "toolcall_delta") {
+					this.#maybeAbortStreamingEdit(event, this.#promptGeneration);
+				}
+			}
+		} catch (error) {
+			logger.warn("Agent event handler failed", { event: event.type, error: String(error) });
+		} finally {
+			this.#agentEventHandlersInFlight = Math.max(0, this.#agentEventHandlersInFlight - 1);
+			if (this.#pendingAgentEndEmit !== undefined || this.#pendingSdkAgentEnds.size > 0) {
+				this.#flushPendingAgentEnd();
+			}
+			if (this.#sessionSettlementResolve || this.#scopedSettlementWaiters.size > 0) {
+				this.#resolveSessionSettlement();
+			}
+		}
+	}
+
 	#trackAgentEvent = (event: AgentEvent): Promise<void> | undefined => {
+		// Synchronous fast path for streaming message_update deltas when no async
+		// extension handlers, TTSR rules, or pending background exchanges require
+		// per-event producer leases or async scheduling.
+		if (
+			event.type === "message_update" &&
+			!this.#hasStreamingExtensionHandlers() &&
+			!this.#ttsrManager?.hasRules() &&
+			this.#pendingBackgroundExchanges.length === 0 &&
+			this.#admittedBackgroundExchanges.length === 0
+		) {
+			this.#handleMessageUpdateSync(event);
+			return undefined;
+		}
 		const eventScope = (event as AgentEvent & { scope?: AttemptScope }).scope;
 		const lateToolUpdate = event.type === "tool_execution_update" && isLateToolUpdateEvent(event);
 		if ((event.type === "agent_start" || event.type === "turn_start") && eventScope !== undefined) {
@@ -16547,13 +16640,14 @@ export class AgentSession {
 		// invalidate its run id so an abort-ignoring provider/tool cannot emit a late
 		// message_end after teardown. Mirrors AgentSession.abort({ timeoutMs }).
 		const idleBudgetMs = Math.max(0, Math.min(2_000, this.#disposeDeadline - Date.now()));
-		const disposeIdleSettled = await Promise.race([
+		const disposeIdleSettled = await raceWithCancellableTimeout(
 			this.agent.waitForIdle().then(
 				() => true,
 				() => true,
 			),
-			Bun.sleep(idleBudgetMs).then(() => false),
-		]);
+			idleBudgetMs,
+			() => false,
+		);
 		if (!disposeIdleSettled) {
 			this.#forceSessionRecovery();
 		}
@@ -16869,7 +16963,11 @@ export class AgentSession {
 				}
 			}),
 		]);
-		const completed = await Promise.race([work.then(() => true), Bun.sleep(timeoutMs).then(() => false)]);
+		const completed = await raceWithCancellableTimeout(
+			work.then(() => true),
+			timeoutMs,
+			() => false,
+		);
 		if (!completed) logger.warn("signal teardown: cleanup exceeded its bounded caller deadline");
 	}
 
@@ -17124,13 +17222,14 @@ export class AgentSession {
 		// the aborted run settles. Join that continuation before observing the
 		// sidecar queue; otherwise teardown can race a rearmed run and wait on its
 		// persistence while the test's manager is already being disposed.
-		const idleStatus = await Promise.race([
+		const idleStatus = await raceWithCancellableTimeout(
 			this.waitForIdle().then(
 				() => ({ status: "settled" as const }),
 				error => ({ status: "error" as const, error }),
 			),
-			Bun.sleep(COORDINATOR_PERSISTENCE_TEST_IDLE_TIMEOUT_MS).then(() => ({ status: "timed_out" as const })),
-		]);
+			COORDINATOR_PERSISTENCE_TEST_IDLE_TIMEOUT_MS,
+			() => ({ status: "timed_out" as const }),
+		);
 		if (idleStatus.status === "error") throw idleStatus.error;
 		if (idleStatus.status === "timed_out") {
 			logger.warn("Coordinator persistence test seam timed out waiting for session idle", {
@@ -24193,7 +24292,7 @@ export class AgentSession {
 						// of the full body.
 						const RECENT_MENTION_WINDOW = 40;
 						const recentlyShownPaths = new Set<string>();
-						for (const entry of this.sessionManager.getBranch().slice(-RECENT_MENTION_WINDOW)) {
+						for (const entry of this.sessionManager.getBranchTail(RECENT_MENTION_WINDOW)) {
 							if (entry.type !== "message") continue;
 							const msg = entry.message;
 							if (msg.role === "fileMention") {
@@ -27553,18 +27652,20 @@ export class AgentSession {
 				// or a bounded user abort queued behind a wedged unbounded abort blocks
 				// forever — and with it every future prompt admission, which waits on
 				// the same unwind.
-				const shared = await Promise.race([
+				const shared = await raceWithCancellableTimeout(
 					sharedUnwind.then(() => "settled" as const),
-					Bun.sleep(timeoutMs).then(() => "timeout" as const),
-				]);
+					timeoutMs,
+					() => "timeout" as const,
+				);
 				if (shared === "settled") return { kind: "settled" };
 				this.#forceSessionRecovery();
 				const remainingMs = Math.max(0, deadline - Date.now());
 				if (remainingMs === 0) return { kind: "timeout" };
-				const forced = await Promise.race([
+				const forced = await raceWithCancellableTimeout(
 					sharedUnwind.then(() => "settled" as const),
-					Bun.sleep(remainingMs).then(() => "timeout" as const),
-				]);
+					remainingMs,
+					() => "timeout" as const,
+				);
 				return { kind: forced === "settled" ? "settled" : "timeout" };
 			}
 			await sharedUnwind;
@@ -27597,10 +27698,9 @@ export class AgentSession {
 			cleanup.catch(() => {});
 			let outcome: AbortOutcome;
 			if (options?.timeoutMs !== undefined) {
-				outcome = await Promise.race([
-					cleanup,
-					Bun.sleep(Math.max(0, options.timeoutMs)).then(() => ({ kind: "timeout" as const })),
-				]);
+				outcome = await raceWithCancellableTimeout(cleanup, options.timeoutMs, () => ({
+					kind: "timeout" as const,
+				}));
 				if (outcome.kind === "timeout") {
 					this.#forceSessionRecovery();
 				}
@@ -29560,7 +29660,7 @@ export class AgentSession {
 		const assertSeedCurrent = () => {
 			if (!auditSuccessor || !seed) return;
 			auditSuccessor.assertCurrent();
-			if (!auditSuccessor.manager.getBranch().some(entry => entry.id === seed.id)) {
+			if (!auditSuccessor.manager.hasBranchEntryId(seed.id)) {
 				// A same-session branch change removes the projected seed, but does not displace ownership.
 				this.#assertCommittedAuditSeed = undefined;
 				this.agent.reset();
@@ -30184,7 +30284,7 @@ export class AgentSession {
 			}
 			await this.setDefaultModelSelection(
 				model,
-				thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel,
+				thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel,
 				{
 					onBeforeMutation: options?.onMutationStarted,
 					onAfterMutation: options?.onMutationCompleted,
@@ -30249,7 +30349,7 @@ export class AgentSession {
 
 		// Apply the explicitly selected thinking level when the selector supplies one;
 		// otherwise prefer the model's configured defaultLevel, then preserve the current level.
-		this.setThinkingLevel(options?.thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel);
+		this.setThinkingLevel(options?.thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel);
 		options?.onMutationCompleted?.();
 		await this.#syncEditToolModeAfterModelChange(previousEditMode);
 	}
@@ -33084,7 +33184,7 @@ export class AgentSession {
 			assertCurrent();
 			const level = resolveThinkingLevelForModel(
 				model,
-				thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel,
+				thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel,
 			);
 			const durableRoleBaseline = this.#captureDurableModelRoleBaseline();
 			const materializationWritesChain =
@@ -33166,7 +33266,10 @@ export class AgentSession {
 		const preservesGlobalProfileDefault =
 			preserveGlobalProfile && options?.persistAsSessionDefault === true && options.cause !== "profile-activation";
 		const preservedThinkingLevel = preservesGlobalProfileDefault
-			? resolveThinkingLevelForModel(model, thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel)
+			? resolveThinkingLevelForModel(
+					model,
+					thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel,
+				)
 			: undefined;
 		try {
 			if (preservesGlobalProfileDefault) {
@@ -33270,7 +33373,7 @@ export class AgentSession {
 				// The staged publication already recorded the thinking change.
 				this.#applyThinkingLevel(preservedThinkingLevel, false, false, undefined, false);
 			} else {
-				this.setThinkingLevel(thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel);
+				this.setThinkingLevel(thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel);
 			}
 			if (options?.persistAsSessionDefault === true && options.cause !== "profile-activation") {
 				if (preserveGlobalProfile) {
@@ -33281,7 +33384,7 @@ export class AgentSession {
 					if (clearsProfile) this.#publishConcreteDefaultProfileState(materialized);
 					else this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true });
 					const origin = options.cause === "startup-override" ? "startup-override" : "model_selection";
-					const effectiveLevel = thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;
+					const effectiveLevel = thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel;
 					this.setConfiguredModelChain(
 						"default",
 						[formatModelSelectorValue(`${model.provider}/${model.id}`, effectiveLevel)],
@@ -33337,7 +33440,7 @@ export class AgentSession {
 		}
 		const committedThinkingLevel = resolveThinkingLevelForModel(
 			model,
-			thinkingLevel ?? model.thinking?.defaultLevel ?? previousThinkingLevel,
+			thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? previousThinkingLevel,
 		);
 		if (this.sessionId !== sessionId) throw new Error("Session changed while preparing profile model selection");
 		return {
@@ -33792,7 +33895,7 @@ export class AgentSession {
 			this.#setModelAuthoritatively(model, "startup-override");
 			committed = true;
 			const requestedLevel = thinkingLevel === ThinkingLevel.Inherit ? undefined : thinkingLevel;
-			const effectiveLevel = requestedLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;
+			const effectiveLevel = requestedLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel;
 			if (effectiveLevel !== undefined) {
 				this.#applyThinkingLevel(effectiveLevel, false, false, undefined, false);
 			}
@@ -33887,7 +33990,7 @@ export class AgentSession {
 					return {
 						effectiveLevel:
 							resolvedLevel ??
-							resolveThinkingLevelForModel(model, model.thinking?.defaultLevel ?? this.thinkingLevel) ??
+							resolveThinkingLevelForModel(model, getModelDefaultThinkingLevel(model) ?? this.thinkingLevel) ??
 							ThinkingLevel.Off,
 					};
 				},
@@ -34315,7 +34418,9 @@ export class AgentSession {
 		} else {
 			await this.setDefaultModelSelection(
 				next.model,
-				next.explicitThinkingLevel ? next.thinkingLevel : (next.model.thinking?.defaultLevel ?? this.thinkingLevel),
+				next.explicitThinkingLevel
+					? next.thinkingLevel
+					: (getModelDefaultThinkingLevel(next.model) ?? this.thinkingLevel),
 				{
 					roleCycle: {
 						role: next.role,
@@ -34376,7 +34481,7 @@ export class AgentSession {
 		const nextIndex = direction === "forward" ? (currentIndex + 1) % len : (currentIndex - 1 + len) % len;
 		const nextModel = availableModels[nextIndex];
 
-		await this.setDefaultModelSelection(nextModel, nextModel.thinking?.defaultLevel ?? this.thinkingLevel);
+		await this.setDefaultModelSelection(nextModel, getModelDefaultThinkingLevel(nextModel) ?? this.thinkingLevel);
 
 		return { model: nextModel, thinkingLevel: this.thinkingLevel, isScoped: false };
 	}
@@ -34394,7 +34499,7 @@ export class AgentSession {
 
 	#getInheritedThinkingLevel(): ThinkingLevel | undefined {
 		if (this.settings.has("defaultThinkingLevel")) return this.settings.get("defaultThinkingLevel");
-		return this.model?.thinking?.defaultLevel ?? this.settings.get("defaultThinkingLevel");
+		return getModelDefaultThinkingLevel(this.model) ?? this.settings.get("defaultThinkingLevel");
 	}
 
 	/**
@@ -36161,7 +36266,7 @@ export class AgentSession {
 		// The error shouldn't trigger another compaction since we already compacted.
 		// Example: opus fails -> switch to OpenAI code backend -> compact -> switch back to opus -> opus error
 		// is still in context but shouldn't trigger compaction again.
-		const compactionEntry = getLatestCompactionEntry(this.sessionManager.getBranch());
+		const compactionEntry = this.sessionManager.getLatestCompactionEntry();
 		const errorIsFromBeforeCompaction =
 			compactionEntry !== null && assistantMessage.timestamp < new Date(compactionEntry.timestamp).getTime();
 		// A successful empty stop with nonzero usage is not overflow evidence by usage
@@ -44889,16 +44994,14 @@ export class AgentSession {
 				if (!targetProfileRuntimeInstalled) this.setActiveModelProfile(undefined);
 
 				const hasThinkingEntry = hasEffectiveThinkingLevelChange(this.sessionManager.getBranch());
-				const hasServiceTierEntry = this.sessionManager
-					.getBranch()
-					.some(entry => entry.type === "service_tier_change");
+				const hasServiceTierEntry = this.sessionManager.hasBranchEntryType("service_tier_change");
 				const defaultThinkingLevel = this.settings.get("defaultThinkingLevel");
 				const hasExplicitDefaultThinkingLevel = this.settings.has("defaultThinkingLevel");
 				const configuredServiceTier = this.settings.get("serviceTier");
 				const sessionThinkingLevel = sessionContext.thinkingLevel as ThinkingLevel | undefined;
 				const recoveredModelThinkingLevel =
 					recoveredDefaultChainMessage && !hasExplicitDefaultThinkingLevel
-						? this.model?.thinking?.defaultLevel
+						? getModelDefaultThinkingLevel(this.model)
 						: undefined;
 				const persistedThinkingLevel =
 					hasThinkingEntry && sessionThinkingLevel !== ThinkingLevel.Inherit
@@ -46454,8 +46557,7 @@ export class AgentSession {
 		// After compaction, the last assistant usage reflects pre-compaction context size.
 		// We can only trust usage from an assistant that responded after the latest compaction.
 		// If no such assistant exists, context token count is unknown until the next LLM response.
-		const branchEntries = this.sessionManager.getBranch();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
+		const latestCompaction = this.sessionManager.getLatestCompactionEntry();
 		const boundaryTs = latestCompaction ? new Date(latestCompaction.timestamp).getTime() : 0;
 		const anchor = this.#findAnchorableUsageIndex(this.agent.state.messages, boundaryTs);
 		let value: ContextUsage;
@@ -46729,7 +46831,7 @@ export class AgentSession {
 		const messages = messageList ?? this.agent.state.messages;
 		let anchor = knownAnchor;
 		if (boundaryTs === undefined) {
-			const latestCompaction = getLatestCompactionEntry(this.sessionManager.getBranch());
+			const latestCompaction = this.sessionManager.getLatestCompactionEntry();
 			boundaryTs = latestCompaction ? new Date(latestCompaction.timestamp).getTime() : 0;
 			anchor = this.#findAnchorableUsageIndex(messages, boundaryTs);
 		}
@@ -46774,10 +46876,10 @@ export class AgentSession {
 		return tokens;
 	}
 
-	#displayTokenCache = new WeakMap<AgentMessage, { fingerprint: string; tokens: number }>();
+	#displayTokenCache = new WeakMap<AgentMessage, { fingerprint: bigint; tokens: number }>();
 
 	#estimateMessageDisplayTokens(message: AgentMessage): number {
-		const fingerprint = JSON.stringify(message);
+		const fingerprint = hashDisplayTokenMessage(message);
 		const cached = this.#displayTokenCache.get(message);
 		if (cached?.fingerprint === fingerprint) return cached.tokens;
 		let tokens = 0;
@@ -47098,4 +47200,186 @@ async function awaitEphemeralAbort<T>(pending: Promise<T>, signal?: AbortSignal)
 }
 function cloneJsonValueForForkSeed<T>(value: T): T {
 	return structuredClone(value);
+}
+
+const displayTokenHashBuf = new ArrayBuffer(8);
+const displayTokenHashView = new DataView(displayTokenHashBuf);
+const displayTokenHashU8 = new Uint8Array(displayTokenHashBuf, 0, 1);
+const displayTokenHashU32 = new Uint8Array(displayTokenHashBuf, 0, 4);
+const displayTokenHashF64 = new Uint8Array(displayTokenHashBuf, 0, 8);
+
+function feedDisplayHashU8(seed: bigint, value: number): bigint {
+	displayTokenHashView.setUint8(0, value);
+	return Bun.hash.xxHash64(displayTokenHashU8, seed);
+}
+
+function feedDisplayHashU32(seed: bigint, value: number): bigint {
+	displayTokenHashView.setUint32(0, value >>> 0);
+	return Bun.hash.xxHash64(displayTokenHashU32, seed);
+}
+
+function feedDisplayHashF64(seed: bigint, value: number): bigint {
+	displayTokenHashView.setFloat64(0, value);
+	return Bun.hash.xxHash64(displayTokenHashF64, seed);
+}
+
+function feedDisplayHashStr(seed: bigint, value: string): bigint {
+	displayTokenHashView.setUint32(0, value.length >>> 0);
+	const seeded = Bun.hash.xxHash64(displayTokenHashU32, seed);
+	return Bun.hash.xxHash64(value, seeded);
+}
+
+function feedDisplayHashOptStr(seed: bigint, value: unknown): bigint {
+	if (typeof value !== "string") return feedDisplayHashU8(seed, 0);
+	return feedDisplayHashStr(feedDisplayHashU8(seed, 1), value);
+}
+
+function feedDisplayHashOptNum(seed: bigint, value: unknown): bigint {
+	if (typeof value !== "number") return feedDisplayHashU8(seed, 0);
+	return feedDisplayHashF64(feedDisplayHashU8(seed, 1), value);
+}
+
+function feedDisplayHashUnknown(seed: bigint, value: unknown, seen?: Set<object>, depth = 0): bigint {
+	if (value === null) return feedDisplayHashU8(seed, 1);
+	switch (typeof value) {
+		case "undefined":
+			return feedDisplayHashU8(seed, 0);
+		case "boolean":
+			return feedDisplayHashU8(seed, value ? 3 : 2);
+		case "number":
+			return feedDisplayHashF64(feedDisplayHashU8(seed, 4), value);
+		case "string":
+			return feedDisplayHashStr(feedDisplayHashU8(seed, 5), value);
+		case "bigint":
+			return feedDisplayHashStr(feedDisplayHashU8(seed, 6), value.toString());
+		case "object": {
+			if (depth >= 16) return feedDisplayHashU8(seed, 9);
+			const obj = value as object;
+			const visited = seen ?? new Set<object>();
+			if (visited.has(obj)) return feedDisplayHashU8(seed, 10);
+			visited.add(obj);
+			let h: bigint;
+			if (Array.isArray(obj)) {
+				h = feedDisplayHashU32(feedDisplayHashU8(seed, 7), obj.length);
+				for (let i = 0; i < obj.length; i++) {
+					h = feedDisplayHashUnknown(h, obj[i], visited, depth + 1);
+				}
+			} else {
+				const record = obj as Record<string, unknown>;
+				const keys = Object.keys(record);
+				h = feedDisplayHashU32(feedDisplayHashU8(seed, 8), keys.length);
+				for (let i = 0; i < keys.length; i++) {
+					const key = keys[i]!;
+					h = feedDisplayHashStr(h, key);
+					h = feedDisplayHashUnknown(h, record[key], visited, depth + 1);
+				}
+			}
+			visited.delete(obj);
+			return h;
+		}
+		default:
+			return feedDisplayHashU8(seed, 11);
+	}
+}
+
+function feedDisplayHashContent(seed: bigint, content: unknown): bigint {
+	if (typeof content === "string") {
+		return feedDisplayHashStr(feedDisplayHashU8(seed, 1), content);
+	}
+	if (!Array.isArray(content)) {
+		return feedDisplayHashU8(seed, 0);
+	}
+	let h = feedDisplayHashU32(feedDisplayHashU8(seed, 2), content.length);
+	for (let i = 0; i < content.length; i++) {
+		const block = content[i];
+		if (!block || typeof block !== "object") {
+			h = feedDisplayHashU8(h, 0);
+			continue;
+		}
+		const b = block as {
+			type?: unknown;
+			text?: unknown;
+			thinking?: unknown;
+			name?: unknown;
+			arguments?: unknown;
+			mimeType?: unknown;
+			data?: unknown;
+		};
+		h = feedDisplayHashOptStr(feedDisplayHashU8(h, 1), b.type);
+		if (typeof b.text === "string") h = feedDisplayHashStr(feedDisplayHashU8(h, 2), b.text);
+		if (typeof b.thinking === "string") h = feedDisplayHashStr(feedDisplayHashU8(h, 3), b.thinking);
+		if (b.type === "toolCall") {
+			h = feedDisplayHashOptStr(feedDisplayHashU8(h, 4), b.name);
+			h = feedDisplayHashUnknown(h, b.arguments);
+		} else if (b.type === "image") {
+			h = feedDisplayHashOptStr(feedDisplayHashU8(h, 5), b.mimeType);
+			h = feedDisplayHashU32(h, typeof b.data === "string" ? b.data.length : 0);
+		}
+	}
+	return h;
+}
+
+/**
+ * Compact 64-bit structural digest for `#displayTokenCache`.
+ * Covers every field that affects `convertToLlm` + `estimateMessageTokensHeuristic`
+ * without calling `JSON.stringify(message)` or retaining serialized strings,
+ * and skips `toolResult.details` and base64 image payloads.
+ */
+function hashDisplayTokenMessage(message: AgentMessage): bigint {
+	let h = feedDisplayHashOptStr(0n, message.role);
+	h = feedDisplayHashOptNum(h, message.timestamp);
+	switch (message.role) {
+		case "user":
+		case "developer":
+			return feedDisplayHashContent(h, message.content);
+		case "assistant":
+			h = feedDisplayHashOptStr(h, message.stopReason);
+			return feedDisplayHashContent(h, message.content);
+		case "toolResult":
+			h = feedDisplayHashOptStr(h, message.toolName);
+			h = feedDisplayHashU8(h, message.isError ? 1 : 0);
+			h = feedDisplayHashOptNum(h, message.prunedAt);
+			return feedDisplayHashContent(h, message.content);
+		case "bashExecution":
+			h = feedDisplayHashU8(h, message.excludeFromContext ? 1 : 0);
+			h = feedDisplayHashOptStr(h, message.command);
+			h = feedDisplayHashOptStr(h, message.output);
+			h = feedDisplayHashOptNum(h, message.exitCode);
+			h = feedDisplayHashOptStr(h, message.signal);
+			h = feedDisplayHashU8(h, (message.cancelled ? 1 : 0) | (message.truncated ? 2 : 0));
+			return feedDisplayHashUnknown(h, message.meta);
+		case "pythonExecution":
+			h = feedDisplayHashU8(h, message.excludeFromContext ? 1 : 0);
+			h = feedDisplayHashOptStr(h, message.code);
+			h = feedDisplayHashOptStr(h, message.output);
+			h = feedDisplayHashOptNum(h, message.exitCode);
+			h = feedDisplayHashU8(h, (message.cancelled ? 1 : 0) | (message.truncated ? 2 : 0));
+			return feedDisplayHashUnknown(h, message.meta);
+		case "custom":
+			h = feedDisplayHashOptStr(h, message.customType);
+			h = feedDisplayHashU8(h, isTranscriptOnlyIrcMessage(message) ? 1 : 0);
+			return feedDisplayHashContent(h, message.content);
+		case "hookMessage":
+			h = feedDisplayHashOptStr(h, message.customType);
+			return feedDisplayHashContent(h, message.content);
+		case "branchSummary":
+		case "compactionSummary":
+			return feedDisplayHashOptStr(h, message.summary);
+		case "fileMention": {
+			const files = Array.isArray(message.files) ? message.files : [];
+			h = feedDisplayHashU32(h, files.length);
+			for (let i = 0; i < files.length; i++) {
+				const file = files[i]!;
+				h = feedDisplayHashOptStr(h, file.path);
+				h = feedDisplayHashOptStr(h, file.content);
+				h = feedDisplayHashU8(h, file.image ? 1 : 0);
+			}
+			return h;
+		}
+		default: {
+			const record = message as { content?: unknown; summary?: unknown };
+			h = feedDisplayHashContent(h, record.content);
+			return feedDisplayHashOptStr(h, record.summary);
+		}
+	}
 }

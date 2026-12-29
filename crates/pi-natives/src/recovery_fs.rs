@@ -2671,9 +2671,43 @@ impl RecoveryFsRoot {
 /// other platform returns a durable unsupported-platform result.
 #[napi]
 pub fn open_recovery_fs_root(path: String) -> napi::Result<RecoveryFsRoot> {
+	open_recovery_root(&path, None)
+}
+
+/// Open a managed root whose descriptor matches the captured directory
+/// identity.
+///
+/// When `require_owner_only` is set, the root must also be owner-only. Check
+/// before touching the recovery sidecar. Callers clear `require_owner_only`
+/// only for a configured root that managed storage deliberately leaves at its
+/// own mode.
+#[napi]
+pub fn open_recovery_fs_root_expected(
+	path: String,
+	expected_dev: String,
+	expected_ino: String,
+	require_owner_only: bool,
+) -> napi::Result<RecoveryFsRoot> {
+	open_recovery_root(&path, Some((&expected_dev, &expected_ino, require_owner_only)))
+}
+
+fn open_recovery_root(
+	path: &str,
+	expected: Option<(&str, &str, bool)>,
+) -> napi::Result<RecoveryFsRoot> {
 	#[cfg(target_os = "linux")]
 	{
-		let root = open_root(Path::new(&path)).map_err(napi::Error::from_reason)?;
+		let root = open_root(Path::new(path)).map_err(napi::Error::from_reason)?;
+		if let Some((dev, ino, require_owner_only)) = expected {
+			let retained = identity(&root).map_err(napi::Error::from_reason)?;
+			if retained.dev != dev || retained.ino != ino {
+				return Err(napi::Error::from_reason("identity_mismatch"));
+			}
+			if require_owner_only {
+				crate::path_identity::platform::verify_retained_owner_only_directory(&root)
+					.map_err(napi::Error::from_reason)?;
+			}
+		}
 		let reaper = Arc::new(Mutex::new(RecoveryReaperState::default()));
 		let mut recovery_error = None;
 		let recovery = match open_existing_directory(&root, ".gjc-recovery") {
@@ -2703,7 +2737,7 @@ pub fn open_recovery_fs_root(path: String) -> napi::Result<RecoveryFsRoot> {
 	}
 	#[cfg(not(target_os = "linux"))]
 	{
-		let _ = path;
+		let _ = (path, expected);
 		Err(napi::Error::from_reason("unsupported_platform"))
 	}
 }

@@ -283,7 +283,12 @@ import {
 } from "../system-prompt";
 import { AgentOutputManager } from "../task/output-manager";
 import { SessionTaskPool } from "../task/task-pool";
-import { parseThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort } from "../thinking";
+import {
+	getModelDefaultThinkingLevel,
+	parseThinkingLevel,
+	resolveThinkingLevelForModel,
+	toReasoningEffort,
+} from "../thinking";
 import {
 	isMCPBridgeTool,
 	isMCPToolName,
@@ -3232,8 +3237,8 @@ async function createRegisteredSession(
 			thinkingLevel = settings.get("defaultThinkingLevel");
 		}
 
-		if (thinkingLevel === undefined && model?.thinking?.defaultLevel !== undefined) {
-			thinkingLevel = model.thinking.defaultLevel;
+		if (thinkingLevel === undefined) {
+			thinkingLevel = getModelDefaultThinkingLevel(model);
 		}
 
 		if (thinkingLevel === undefined) {
@@ -5915,8 +5920,7 @@ async function createRegisteredSession(
 						thinkingLevel = defaultRoleSpec.thinkingLevel;
 					if (thinkingLevel === undefined && hasExplicitDefaultThinkingLevel)
 						thinkingLevel = settings.get("defaultThinkingLevel");
-					if (thinkingLevel === undefined && model.thinking?.defaultLevel !== undefined)
-						thinkingLevel = model.thinking.defaultLevel;
+					if (thinkingLevel === undefined) thinkingLevel = getModelDefaultThinkingLevel(model);
 					if (thinkingLevel === undefined) thinkingLevel = settings.get("defaultThinkingLevel");
 					thinkingLevel = resolveThinkingLevelForModel(model, thinkingLevel);
 				}
@@ -5957,7 +5961,7 @@ async function createRegisteredSession(
 									? defaultRoleSpec.thinkingLevel
 									: hasExplicitDefaultThinkingLevel
 										? settings.get("defaultThinkingLevel")
-										: (model.thinking?.defaultLevel ?? settings.get("defaultThinkingLevel"));
+										: (getModelDefaultThinkingLevel(model) ?? settings.get("defaultThinkingLevel"));
 							thinkingLevel = resolveThinkingLevelForModel(model, recoveredLevel);
 						}
 						recoveredSessionDefault = recovery;
@@ -6068,7 +6072,7 @@ async function createRegisteredSession(
 						? reconciled.thinkingLevel
 						: hasExplicitDefaultThinkingLevel
 							? settings.get("defaultThinkingLevel")
-							: (model.thinking?.defaultLevel ?? settings.get("defaultThinkingLevel")),
+							: (getModelDefaultThinkingLevel(model) ?? settings.get("defaultThinkingLevel")),
 				);
 			}
 		}
@@ -6139,9 +6143,12 @@ async function createRegisteredSession(
 					thinkingLevel = resolvedThinkingLevel;
 					thinkingLevelFromSchemaDefault = false;
 				}
-				if (thinkingLevelFromSchemaDefault && resolved.thinking?.defaultLevel !== undefined) {
-					thinkingLevel = resolved.thinking.defaultLevel;
-					thinkingLevelFromSchemaDefault = false;
+				if (thinkingLevelFromSchemaDefault) {
+					const modelDefaultThinkingLevel = getModelDefaultThinkingLevel(resolved);
+					if (modelDefaultThinkingLevel !== undefined) {
+						thinkingLevel = modelDefaultThinkingLevel;
+						thinkingLevelFromSchemaDefault = false;
+					}
 				}
 				thinkingLevel = resolveThinkingLevelForModel(resolved, thinkingLevel);
 			} else {

@@ -3,17 +3,27 @@ import * as fs from "node:fs/promises";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import { isRecord } from "@gajae-code/utils";
 import { inspectSessionSchema } from "../session/internal/bounded-transcript";
+import { resumeManagedSpillDeletion } from "../session/internal/managed-session-scope";
 import {
 	buildSessionContext,
 	type FileEntry,
+	type ForkPublication,
 	migrateSessionEntries,
 	RESUME_TRANSCRIPT_MAX_BYTES,
 	type RestartSeedProjectionPolicy,
 	type SessionEntry,
-	type SessionManager,
+	SessionManager,
 } from "../session/session-manager";
+import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
+import { FileSessionStorage, SessionDeleteVerificationError } from "../session/session-storage";
 import type { CreateAgentSessionResult } from "./session";
 import { parseStoredSessionEntriesStrict } from "./session-readonly/format";
+
+function embeddedOwnership(owner: { readonly surface: SessionOwnerSurface } | undefined): {
+	surface: SessionOwnerSurface;
+} {
+	return { surface: owner?.surface ?? sessionOwnerSurface() };
+}
 
 /** Read-only previews may traverse unknown entry kinds without displaying their contents. */
 export interface EmbeddedTranscriptReadOptions {
@@ -459,4 +469,56 @@ export function isEmbeddedWriteUncertain(
 	session: Pick<CreateAgentSessionResult["session"], "sessionManager">,
 ): boolean {
 	return session.sessionManager.hasUncertainTranscriptWrite();
+}
+
+/** Roll back an unpublished fork only after releasing its writer and undoing its catalog entry. */
+export async function deleteEmbeddedFork(
+	publication: ForkPublication,
+	owner: { readonly surface: SessionOwnerSurface },
+): Promise<void> {
+	const { file, sessionId, identity } = publication;
+	if (!sessionId || !identity)
+		throw new SessionDeleteVerificationError("identity", "Missing fork publication evidence");
+	const ownership = embeddedOwnership(owner);
+	if (publication.managed) {
+		if (await resumeManagedSpillDeletion(file, sessionId, identity)) return;
+		return SessionManager.deleteManagedCandidate(file, ownership, sessionId, { ...identity });
+	}
+	return SessionManager.deleteExplicitCandidate(file, ownership, sessionId, { ...identity });
+}
+
+/**
+ * The embedding must first release its writer and remove the durable catalog reference. The
+ * deletion uses the configured ownership policy. Only enforce mode rejects a competing
+ * holder; observe and off modes are not exclusive.
+ */
+export async function deleteEmbeddedSession(
+	file: string,
+	options: {
+		managed?: true;
+		owner?: { readonly surface: SessionOwnerSurface };
+		/** Refuse to unlink unless the transcript header still names this SDK session id. */
+		expectedSessionId: string;
+	},
+): Promise<void> {
+	if (!file.endsWith(".jsonl"))
+		throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
+	if (!options?.expectedSessionId)
+		throw new SessionDeleteVerificationError("identity", "Expected session id is required");
+	const ownership = embeddedOwnership(options.owner);
+	// A dangling link is an occupied name, not authority to clean siblings.
+	try {
+		if (!(await fs.lstat(file)).isFile())
+			throw new SessionDeleteVerificationError("identity", "Transcript is not a regular file");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		if (options.managed) {
+			if (!(await resumeManagedSpillDeletion(file, options.expectedSessionId)))
+				new FileSessionStorage().assertMissingManagedSessionEmpty(file);
+			return;
+		}
+	}
+	if (!options.managed) return SessionManager.deleteExplicitCandidate(file, ownership, options.expectedSessionId);
+	if (await resumeManagedSpillDeletion(file, options.expectedSessionId)) return;
+	await SessionManager.deleteManagedCandidate(file, ownership, options.expectedSessionId);
 }

@@ -1511,6 +1511,21 @@ export declare function exactUnlinkDirectDetached(path: string, identity: Native
 export declare function exactUnlinkOpenFile(path: string, callerFd: number, quarantineName: string): NativeExactUnlinkResult
 
 /**
+ * Quarantine and scrub one regular, single-link payload in its original
+ * parent, preserving the original inode as durable zero-byte proof.
+ *
+ * This never uses the exchange placeholder protocol. The caller must bind the
+ * parent, link count, byte hash and ctime; aliases, missing parent evidence,
+ * unbound metadata or filesystems without no-replace rename fail closed. When
+ * `path` already names the quarantine entry (same basename), the caller must
+ * supply a newly captured exact identity including the detached file's ctime;
+ * that generation and hash are revalidated before an authorized zero-byte
+ * payload may complete or any nonempty payload is scrubbed. Named Windows data
+ * streams and stream-specifying paths fail closed before mutation.
+ */
+export declare function exactUnlinkRetained(path: string, identity: NativeExactFileIdentity): NativeExactUnlinkResult
+
+/**
  * Execute a brush shell command.
  *
  * Creates a fresh session for each call. The `on_chunk` callback receives
@@ -1662,8 +1677,9 @@ export declare enum FileType {
  * Waits at most `timeout_ms` for another holder. This is the inode-level fence
  * shared by plain transcript appends and [`exact_replace_path`]'s destination
  * lock, independent of any per-home lock namespace. Returns `""` on success,
- * `"busy"` when the wait ran out, `"io_error"` for any other failure, or
- * `"unsupported"` on platforms with no advisory flock.
+ * `"busy"` when the wait ran out, `"ENOLCK"` if lock resources remain
+ * unavailable after up to two short retries, `"io_error"` for other failures,
+ * or `"unsupported"` on platforms with no advisory flock.
  */
 export declare function flockExclusiveFd(fd: number, timeoutMs: number): string
 
@@ -2601,8 +2617,10 @@ export interface NativeExactUnlinkResult {
   ok: boolean
   code?: string
   /**
-   * True only when retained directory payloads were descriptor-scrubbed and
-   * every file plus containing directory namespace was fsynced before return.
+   * True only when every retained directory payload or retained regular-file
+   * payload was descriptor-scrubbed to zero bytes (or already matched an
+   * authorized zero-byte identity) and every retained file plus containing
+   * directory namespace was fsynced before return.
    */
   payloadDurable?: boolean
   /**
@@ -2871,6 +2889,17 @@ export interface NotificationEndpoint {
  * other platform returns a durable unsupported-platform result.
  */
 export declare function openRecoveryFsRoot(path: string): RecoveryFsRoot
+
+/**
+ * Open a managed root whose descriptor matches the captured directory
+ * identity.
+ *
+ * When `require_owner_only` is set, the root must also be owner-only. Check
+ * before touching the recovery sidecar. Callers clear `require_owner_only`
+ * only for a configured root that managed storage deliberately leaves at its
+ * own mode.
+ */
+export declare function openRecoveryFsRootExpected(path: string, expectedDev: string, expectedIno: string, requireOwnerOnly: boolean): RecoveryFsRoot
 
 /** Parsed Kitty keyboard protocol sequence result for a Kitty input sequence. */
 export interface ParsedKittyResult {
@@ -3698,6 +3727,12 @@ export interface WindowsJobMemoryProbeResult {
  * expansions.
  */
 export declare function windowsOrdinalCaseFold(value: string): string
+
+/**
+ * Read-only proof for a retained Windows file or directory. A zero-length
+ * default stream alone cannot establish that there is no remaining payload.
+ */
+export declare function windowsPayloadAbsentExpected(path: string, dev: bigint, ino: bigint, directory: boolean): boolean
 
 /** Profiling results returned to JavaScript. */
 export interface WorkProfile {

@@ -1803,6 +1803,35 @@ function localIdentityGuardVersion(providerId: string, endpoint: string): string
 	return RAPID_MLX_IDENTITY_GUARD_VERSION;
 }
 
+/**
+ * Base-version Venice provenance (before `venice-discovery-metadata-v1`).
+ * This is only used to admit a same-context prior cache row as stale fallback
+ * when the upgrade refresh fails; it is never written or treated as current.
+ */
+function fingerprintLegacyVeniceDiscoveryProvenance(
+	authEvidence: string,
+	endpoint: string,
+	projectId?: string,
+): string | undefined {
+	try {
+		const parsed = new URL(endpoint);
+		if (parsed.username || parsed.password || parsed.search) return undefined;
+	} catch {
+		return undefined;
+	}
+	return crypto
+		.createHash("sha256")
+		.update("gajae:model-discovery-provenance\0")
+		.update(
+			JSON.stringify({
+				authEvidence,
+				endpoint,
+				...(projectId !== undefined ? { projectId } : {}),
+			}),
+		)
+		.digest("hex");
+}
+
 function fingerprintDescriptorDiscoveryProvenance(
 	providerId: string,
 	authEvidence: string,
@@ -1817,7 +1846,13 @@ function fingerprintDescriptorDiscoveryProvenance(
 		return undefined;
 	}
 	// Previous Copilot snapshots may contain non-chat rows and inherited efforts.
-	const discoveryIdentity = providerId === "github-copilot" ? "copilot-chat-inventory-v1" : undefined;
+	// Base Venice snapshots predate model_spec reasoning and completion-limit mapping.
+	const discoveryIdentity =
+		providerId === "github-copilot"
+			? "copilot-chat-inventory-v1"
+			: providerId === "venice"
+				? "venice-discovery-metadata-v1"
+				: undefined;
 	const localIdentityGuard = localIdentityGuardVersion(providerId, endpoint);
 	return crypto
 		.createHash("sha256")
@@ -2849,6 +2884,8 @@ interface RegistryLeaseWaiter {
 	abort?: () => void;
 }
 
+const sharedFinalizedModels = new WeakMap<Model<Api>, Model<Api>>();
+
 /**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
@@ -3196,21 +3233,34 @@ export class ModelRegistry {
 					...this.#modelPresetRegistryDependencies,
 					agentDir: this.#modelPresetRegistryAgentDir,
 					knownManifestSha256: this.#loadedModelPresetRegistryManifestSha256,
+					initialAcceptedRegistry: this.#acceptedPresets,
+					owner: this,
 				},
-				() =>
-					this.#afterSavedModelRestores(() => {
-						void this.#enqueueCatalogMutation(async () => {
-							const drain = this.#pendingCommitDispatchDrain();
-							if (drain) await drain;
-							if (this.#disposed) return;
-							this.#catalogRefreshGeneration++;
-							this.#reloadStaticModels();
-							this.#modelBindingsApplier.apply();
-							this.#notifyCatalogChanged();
-						}).catch(() => undefined);
-					}),
+				ModelRegistry.#createModelPresetRefreshCallback(new WeakRef(this)),
 			);
 		}
+	}
+
+	static #createModelPresetRefreshCallback(registryRef: WeakRef<ModelRegistry>): () => void {
+		return () => {
+			const registry = registryRef.deref();
+			if (!registry || registry.#disposed) return;
+			registry.#afterSavedModelRestores(() => {
+				const current = registryRef.deref();
+				if (!current || current.#disposed) return;
+				void current
+					.#enqueueCatalogMutation(async () => {
+						const drain = current.#pendingCommitDispatchDrain();
+						if (drain) await drain;
+						if (current.#disposed) return;
+						current.#catalogRefreshGeneration++;
+						current.#reloadStaticModels();
+						current.#modelBindingsApplier.apply();
+						current.#notifyCatalogChanged();
+					})
+					.catch(() => undefined);
+			});
+		};
 	}
 
 	#copyRuntimeStateFrom(source: ModelRegistry): void {
@@ -5040,19 +5090,23 @@ export class ModelRegistry {
 	/** Load built-in models, applying provider-level overrides only.
 	 *  Per-model overrides are applied later by #applyModelOverrides. */
 	#loadBuiltInModels(overrides: Map<string, ProviderOverride>): Model<Api>[] {
-		return getBundledProviders().flatMap(provider => {
+		const result: Model<Api>[] = [];
+		for (const provider of getBundledProviders()) {
 			const models = getBundledModels(provider as Parameters<typeof getBundledModels>[0]) as Model<Api>[];
 			const providerOverride = this.#resolveProviderOverride(provider, overrides);
-
-			return models.map(m => {
-				if (!providerOverride) return m;
+			if (!providerOverride) {
+				for (const m of models) result.push(m);
+				continue;
+			}
+			for (const m of models) {
 				const withTransportOverride = this.#applyProviderTransportOverride(m, providerOverride);
-				return {
+				result.push({
 					...withTransportOverride,
 					cacheRetention: m.cacheRetention ?? providerOverride.cacheRetention,
-				};
-			});
-		});
+				});
+			}
+		}
+		return result;
 	}
 
 	/**
@@ -5207,6 +5261,7 @@ export class ModelRegistry {
 
 	/** Merge custom models with built-in, replacing by provider+id match */
 	#mergeCustomModels(builtInModels: Model<Api>[], customModels: CustomModelOverlay[]): Model<Api>[] {
+		if (customModels.length === 0) return builtInModels;
 		const merged = [...builtInModels];
 		const discoveryProviders = new Set(this.#discoveryManager.providers.map(provider => provider.provider));
 		const indexByKey = new Map<string, number>();
@@ -5288,23 +5343,23 @@ export class ModelRegistry {
 			if (configuredDiscoveryProviders.has(descriptor.providerId)) {
 				continue;
 			}
-			const cache = this.#readModelCache<Api>(
-				descriptor.providerId,
-				24 * 60 * 60 * 1000,
-				Date.now,
-				this.#cacheDbPath,
-			);
 			const expectedProvenance = fingerprintDescriptorDiscoveryProvenance(
 				descriptor.providerId,
 				authEvidence ?? this.#getProviderEvidenceGeneration(descriptor.providerId),
 				this.#normalizeDiscoveryEvidenceEndpoint(this.#getProviderBaseUrlForDiscovery(descriptor.providerId) ?? ""),
 			);
-			if (
-				expectedProvenance === undefined ||
-				!cache ||
-				cache.dynamicModelIds === undefined ||
-				cache.dynamicModelProvenance !== expectedProvenance
-			) {
+			if (expectedProvenance === undefined) {
+				continue;
+			}
+			const cache = this.#readModelCache<Api>(
+				descriptor.providerId,
+				24 * 60 * 60 * 1000,
+				Date.now,
+				this.#cacheDbPath,
+				undefined,
+				expectedProvenance,
+			);
+			if (!cache || cache.dynamicModelIds === undefined || cache.dynamicModelProvenance !== expectedProvenance) {
 				continue;
 			}
 			const models = cache.models.map(model =>
@@ -5359,12 +5414,14 @@ export class ModelRegistry {
 				: this.#readCachedDiscoverableModels(providerConfig, expectedProvenance);
 			if (publishDiscoveryState) {
 				const cache =
-					effectiveConfig !== undefined
+					effectiveConfig !== undefined && expectedProvenance !== undefined
 						? this.#readModelCache<Api>(
 								effectiveConfig.provider,
 								24 * 60 * 60 * 1000,
 								Date.now,
 								this.#cacheDbPath,
+								undefined,
+								expectedProvenance,
 							)
 						: null;
 				if (
@@ -5416,16 +5473,20 @@ export class ModelRegistry {
 		providerConfig: DiscoveryProviderConfig,
 		expectedProvenance: string | undefined,
 	): Model<Api>[] {
+		if (expectedProvenance === undefined) {
+			return [];
+		}
 		const cache = this.#readModelCache<Api>(
 			providerConfig.provider,
 			24 * 60 * 60 * 1000,
 			Date.now,
 			this.#cacheDbPath,
+			undefined,
+			expectedProvenance,
 		);
 		if (
 			cache === null ||
 			cache.dynamicModelIds === undefined ||
-			expectedProvenance === undefined ||
 			cache.dynamicModelProvenance !== expectedProvenance
 		) {
 			return [];
@@ -7535,6 +7596,10 @@ export class ModelRegistry {
 				providerRefresh?.refreshOAuth !== false &&
 				strategy === "online-if-uncached" &&
 				this.authStorage.hasOAuth(options.providerId);
+			const staleFallbackCacheDynamicModelProvenance =
+				options.providerId === "venice" && reusableCacheProvenance !== undefined
+					? fingerprintLegacyVeniceDiscoveryProvenance(authGeneration, endpoint, projectId)
+					: undefined;
 			const manager = createModelManager({
 				...options,
 				copilotSubscriptionAuth,
@@ -7542,6 +7607,9 @@ export class ModelRegistry {
 				get cacheDynamicModelProvenance() {
 					return reusableCacheProvenance === undefined ? cacheDynamicModelProvenance : currentProvenance();
 				},
+				...(staleFallbackCacheDynamicModelProvenance !== undefined
+					? { staleFallbackCacheDynamicModelProvenance }
+					: {}),
 				canPublishCache,
 				...(options.fetchDynamicModels || refreshOnCacheMiss
 					? {
@@ -8778,8 +8846,38 @@ export class ModelRegistry {
 	}
 	#finalizeModels(models: Model<Api>[]): Model<Api>[] {
 		const declaredThinking = this.#buildDeclaredThinkingIndex();
-		const finalized = models.map(model => {
-			let restored = this.#restoreDeclaredThinking(model, declaredThinking);
+		const hasModelOverrides = this.#modelOverrides.size > 0;
+		const hasDeclaredThinking = declaredThinking.size > 0;
+		const hasCodexOverrides = this.#codexContextWindowOverrides.size > 0;
+		const result = new Array<Model<Api>>(models.length);
+		const uncachedIndices: number[] = [];
+		const uncachedFinalized: Model<Api>[] = [];
+		const uncachedShareable: boolean[] = [];
+
+		for (let index = 0; index < models.length; index++) {
+			const original = models[index]!;
+			const hasGeneratedMarker = Boolean(
+				(original.headers as (Record<string, string> & { [GENERATED_AUTH_HEADER]?: string }) | undefined)?.[
+					GENERATED_AUTH_HEADER
+				],
+			);
+			const shareable =
+				!hasGeneratedMarker &&
+				!this.#generatedAuthHeaders.has(original) &&
+				(!hasModelOverrides ||
+					!this.#modelOverrides.get(original.provider.toLowerCase())?.has(original.id.toLowerCase())) &&
+				(!hasDeclaredThinking || !declaredThinking.get(original.provider)?.has(original.id)) &&
+				(!hasCodexOverrides ||
+					!this.#codexContextWindowOverrides.has(codexContextOverrideKey(original.provider, original.id)));
+			if (shareable) {
+				const cached = sharedFinalizedModels.get(original);
+				if (cached !== undefined) {
+					result[index] = cached;
+					continue;
+				}
+			}
+
+			let restored = this.#restoreDeclaredThinking(original, declaredThinking);
 			const sanitizedThinking = sanitizeThinkingConfigForModel(restored, restored.thinking);
 			if (sanitizedThinking !== restored.thinking) {
 				restored = { ...restored, thinking: sanitizedThinking };
@@ -8794,86 +8892,101 @@ export class ModelRegistry {
 				Object.keys(restored.compat.reasoningEffortMap as Record<string, unknown>).length > 0;
 			const explicitReasoningEffortOptOut =
 				isRecord(restored.compat) && restored.compat.supportsReasoningEffort === false;
+			let finalizedModel: Model<Api>;
 			if (!hasEndpointReasoningMap || explicitReasoningEffortOptOut) {
-				return enrichModelThinking(restored);
-			}
-			// An endpoint-advertised effort map proves the transport accepts
-			// reasoning effort control only when the model has not explicitly opted out.
-			const endpointCompat = mergeCompat(restored.compat, { supportsReasoningEffort: true });
-			// For models with endpoint reasoning efforts, if thinking is not set,
-			// reconstruct it from the endpoint-provided reasoning effort map.
-			if (restored.thinking === undefined && restored.reasoning) {
-				// `hasEndpointReasoningMap` narrows at runtime only; `compat` is still the
-				// provider-compat union here, and only OpenAICompat declares the map.
-				const reasoningEffortMap = (restored.compat as { reasoningEffortMap?: Record<string, string> } | undefined)
-					?.reasoningEffortMap;
-				if (reasoningEffortMap) {
-					const effortOrder = [
-						Effort.Minimal,
-						Effort.Low,
-						Effort.Medium,
-						Effort.High,
-						Effort.XHigh,
-						Effort.Max,
-						Effort.Persistent,
-					];
-					const supportsPersistent = modelSupportsPersistentReasoning(restored);
-					const supportedEfforts = Object.keys(reasoningEffortMap)
-						.filter(effort => effort !== "undefined" && effort !== "null")
-						.filter(effort => effort !== Effort.Persistent || supportsPersistent)
-						.sort((a, b) => effortOrder.indexOf(a as Effort) - effortOrder.indexOf(b as Effort));
-					if (supportedEfforts.length > 0) {
-						const minLevel = supportedEfforts[0] as Effort;
-						const maxLevel = supportedEfforts[supportedEfforts.length - 1] as Effort;
-						// A persistent-only mapping is an explicit opt-in, not a default:
-						// leaving the default unset keeps startup on the ordinary path.
-						const defaultLevel = resolveImplicitDefaultEffort(supportedEfforts as Effort[]);
-						return {
-							...restored,
-							compat: endpointCompat,
-							thinking: {
-								mode: "effort" as const,
-								minLevel,
-								maxLevel,
-								...(defaultLevel !== undefined ? { defaultLevel } : {}),
-								levels: supportedEfforts as Effort[],
-							},
-						};
+				finalizedModel = enrichModelThinking(restored);
+			} else {
+				// An endpoint-advertised effort map proves the transport accepts
+				// reasoning effort control only when the model has not explicitly opted out.
+				const endpointCompat = mergeCompat(restored.compat, { supportsReasoningEffort: true });
+				// For models with endpoint reasoning efforts, if thinking is not set,
+				// reconstruct it from the endpoint-provided reasoning effort map.
+				let reconstructed: Model<Api> | undefined;
+				if (restored.thinking === undefined && restored.reasoning) {
+					// `hasEndpointReasoningMap` narrows at runtime only; `compat` is still the
+					// provider-compat union here, and only OpenAICompat declares the map.
+					const reasoningEffortMap = (
+						restored.compat as { reasoningEffortMap?: Record<string, string> } | undefined
+					)?.reasoningEffortMap;
+					if (reasoningEffortMap) {
+						const effortOrder = [
+							Effort.Minimal,
+							Effort.Low,
+							Effort.Medium,
+							Effort.High,
+							Effort.XHigh,
+							Effort.Max,
+							Effort.Persistent,
+						];
+						const supportsPersistent = modelSupportsPersistentReasoning(restored);
+						const supportedEfforts = Object.keys(reasoningEffortMap)
+							.filter(effort => effort !== "undefined" && effort !== "null")
+							.filter(effort => effort !== Effort.Persistent || supportsPersistent)
+							.sort((a, b) => effortOrder.indexOf(a as Effort) - effortOrder.indexOf(b as Effort));
+						if (supportedEfforts.length > 0) {
+							const minLevel = supportedEfforts[0] as Effort;
+							const maxLevel = supportedEfforts[supportedEfforts.length - 1] as Effort;
+							// A persistent-only mapping is an explicit opt-in, not a default:
+							// leaving the default unset keeps startup on the ordinary path.
+							const defaultLevel = resolveImplicitDefaultEffort(supportedEfforts as Effort[]);
+							reconstructed = {
+								...restored,
+								compat: endpointCompat,
+								thinking: {
+									mode: "effort" as const,
+									minLevel,
+									maxLevel,
+									...(defaultLevel !== undefined ? { defaultLevel } : {}),
+									levels: supportedEfforts as Effort[],
+								},
+							};
+						}
 					}
 				}
+				finalizedModel = reconstructed ?? { ...restored, compat: endpointCompat };
 			}
-			return { ...restored, compat: endpointCompat };
-		});
-		const result = applyFinalCodexGpt56ContextCap(finalized, undefined, this.#codexContextWindowOverrides);
-		for (let index = 0; index < result.length; index++) {
-			if (
-				(result[index]?.headers as (Record<string, string> & { [GENERATED_AUTH_HEADER]?: string }) | undefined)?.[
-					GENERATED_AUTH_HEADER
-				]
-			) {
-				const authorization = result[index]?.headers?.Authorization;
-				const marker = (result[index]?.headers as Record<string, string> & { [GENERATED_AUTH_HEADER]?: string })[
-					GENERATED_AUTH_HEADER
-				];
-				if (authorization && marker === authorization)
-					this.#generatedAuthHeaders.set(result[index]!, { authorization });
-				else
-					delete (result[index]?.headers as Record<string, string> & { [GENERATED_AUTH_HEADER]?: string })[
+			uncachedIndices.push(index);
+			uncachedFinalized.push(finalizedModel);
+			uncachedShareable.push(shareable);
+		}
+
+		if (uncachedFinalized.length > 0) {
+			const capped = applyFinalCodexGpt56ContextCap(uncachedFinalized, undefined, this.#codexContextWindowOverrides);
+			for (let i = 0; i < capped.length; i++) {
+				const index = uncachedIndices[i]!;
+				const original = models[index]!;
+				let finalizedModel = capped[i]!;
+				if (
+					(
+						finalizedModel.headers as (Record<string, string> & { [GENERATED_AUTH_HEADER]?: string }) | undefined
+					)?.[GENERATED_AUTH_HEADER]
+				) {
+					const authorization = finalizedModel.headers?.Authorization;
+					const marker = (finalizedModel.headers as Record<string, string> & { [GENERATED_AUTH_HEADER]?: string })[
 						GENERATED_AUTH_HEADER
 					];
-			}
-			const original = models[index]!;
-			const finalizedModel = result[index];
-			const generated = this.#generatedAuthHeaders.get(original);
-			if (generated && finalizedModel && finalizedModel !== original) {
-				this.#generatedAuthHeaders.set(finalizedModel, generated);
-			}
-			// Register finalized clone as trusted if the original is trusted and was cloned.
-			// When finalizedModel === original, identity is unchanged and already registered if trusted.
-			if (finalizedModel && finalizedModel !== original) {
-				const registeredClone = registerFinalizedModelClone(original, finalizedModel);
-				if (registeredClone) {
-					result[index] = registeredClone;
+					if (authorization && marker === authorization)
+						this.#generatedAuthHeaders.set(finalizedModel, { authorization });
+					else
+						delete (finalizedModel.headers as Record<string, string> & { [GENERATED_AUTH_HEADER]?: string })[
+							GENERATED_AUTH_HEADER
+						];
+				}
+				const generated = this.#generatedAuthHeaders.get(original);
+				if (generated && finalizedModel !== original) {
+					this.#generatedAuthHeaders.set(finalizedModel, generated);
+				}
+				// Register finalized clone as trusted if the original is trusted and was cloned.
+				// When finalizedModel === original, identity is unchanged and already registered if trusted.
+				if (finalizedModel !== original) {
+					const registeredClone = registerFinalizedModelClone(original, finalizedModel);
+					if (registeredClone) {
+						finalizedModel = registeredClone;
+					}
+				}
+				result[index] = finalizedModel;
+				if (uncachedShareable[i]) {
+					sharedFinalizedModels.set(original, finalizedModel);
 				}
 			}
 		}
@@ -8972,22 +9085,29 @@ export class ModelRegistry {
 	}
 	#applyHardcodedModelPolicies(models: Model<Api>[]): Model<Api>[] {
 		if (models.length === 0) return models;
-		return models.map(model => {
+		let result: Model<Api>[] | undefined;
+		for (let index = 0; index < models.length; index++) {
+			const model = models[index]!;
 			// `github-copilot` and `jetbrains-junie` both serve GPT-5.4 through their own
 			// gateway, which enforces a smaller prompt budget than the first-party 1M
 			// figure (Junie's is a probed 922K). Their bundled values are measured.
 			if (model.id !== "gpt-5.4" || model.provider === "github-copilot" || model.provider === "jetbrains-junie") {
-				return model;
+				if (result) result[index] = model;
+				continue;
 			}
 			const overrides = this.#modelOverrides.get(model.provider.toLowerCase())?.get(model.id.toLowerCase());
-			if (!overrides) {
-				return applyModelOverride(model, { contextWindow: 1_000_000 });
+			const updated = !overrides
+				? applyModelOverride(model, { contextWindow: 1_000_000 })
+				: applyModelOverride(model, {
+						contextWindow: overrides.contextWindow ?? 1_000_000,
+						...overrides,
+					});
+			if (!result) {
+				result = models.slice();
 			}
-			return applyModelOverride(model, {
-				contextWindow: overrides.contextWindow ?? 1_000_000,
-				...overrides,
-			});
-		});
+			result[index] = updated;
+		}
+		return result ?? models;
 	}
 
 	#getCanonicalIndex(): CanonicalModelIndex {
@@ -9363,18 +9483,25 @@ export class ModelRegistry {
 		credentialSessionId?: string,
 		passiveEnvironment = false,
 		copilotIds?: ReadonlySet<string> | null,
+		providerAuthCache?: Map<string, boolean>,
 	): boolean {
 		const disabled = disabledProviders ?? getDisabledProviderIdsFromSettings(this.#settings);
 		if (disabled.has(model.provider)) return false;
 		if (this.#keylessProviders.has(model.provider)) return true;
 		if (!this.#matchesSubscription(model, copilotIds)) return false;
+		if (providerAuthCache) {
+			const cachedAuth = providerAuthCache.get(model.provider);
+			if (cachedAuth !== undefined) return cachedAuth;
+		}
 		const configOverridePresent = passiveEnvironment
 			? this.#passiveConfigOverridePresence(model.provider)
 			: undefined;
-		return this.authStorage.hasAuth(model.provider, credentialSessionId, {
+		const hasAuth = this.authStorage.hasAuth(model.provider, credentialSessionId, {
 			owner: this.#authStorageConfigOwner,
 			...(configOverridePresent !== undefined ? { configOverridePresent } : {}),
 		});
+		providerAuthCache?.set(model.provider, hasAuth);
+		return hasAuth;
 	}
 	/** Per-query precomputed variant filter inputs; plan fields are authoritative when provided. */
 	#buildCanonicalVariantFilterPlan(options: CanonicalModelQueryOptions | undefined): {
@@ -9847,8 +9974,9 @@ export class ModelRegistry {
 			return cached.models;
 		}
 		const catalog = this.#getCredentialScopedCatalog(credentialSessionId, copilotIds);
+		const providerAuthCache = new Map<string, boolean>();
 		const models = catalog.filter(model =>
-			this.#isModelAvailable(model, disabledProviders, credentialSessionId, passive, copilotIds),
+			this.#isModelAvailable(model, disabledProviders, credentialSessionId, passive, copilotIds, providerAuthCache),
 		);
 		this.#availableModelsCache.set(cacheKey, {
 			models,
@@ -10028,8 +10156,9 @@ export class ModelRegistry {
 			const descriptors: ActiveProviderDescriptor[] = [];
 			const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
 			const copilotIds = this.#copilotAvailableIds();
+			const providerAuthCache = new Map<string, boolean>();
 			const available = this.#models.filter(model =>
-				this.#isModelAvailable(model, disabledProviders, undefined, false, copilotIds),
+				this.#isModelAvailable(model, disabledProviders, undefined, false, copilotIds, providerAuthCache),
 			);
 			for (const model of available) {
 				const connectionKind = this.#activeConnectionKind(model);

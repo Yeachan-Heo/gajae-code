@@ -75,6 +75,7 @@ export const exactUnlink = nativeBindings.exactUnlink;
 export const exactUnlinkDirect = nativeBindings.exactUnlinkDirect;
 export const exactUnlinkDirectDetached = nativeBindings.exactUnlinkDirectDetached;
 export const exactUnlinkOpenFile = nativeBindings.exactUnlinkOpenFile;
+export const exactUnlinkRetained = nativeBindings.exactUnlinkRetained;
 export const executeShell = nativeBindings.executeShell;
 export const extractSegments = nativeBindings.extractSegments;
 export const flockExclusiveFd = nativeBindings.flockExclusiveFd;
@@ -109,6 +110,7 @@ export const matchesKittySequence = nativeBindings.matchesKittySequence;
 export const matchesLegacySequence = nativeBindings.matchesLegacySequence;
 export const nativeBuildInfo = nativeBindings.nativeBuildInfo;
 export const openRecoveryFsRoot = nativeBindings.openRecoveryFsRoot;
+export const openRecoveryFsRootExpected = nativeBindings.openRecoveryFsRootExpected;
 export const parseKey = nativeBindings.parseKey;
 export const parseKittySequence = nativeBindings.parseKittySequence;
 export const pdfToMarkdown = nativeBindings.pdfToMarkdown;
@@ -154,6 +156,7 @@ export const visibleWidth = nativeBindings.visibleWidth;
 export const visibleWidths = nativeBindings.visibleWidths;
 export const walkerPoolStatus = nativeBindings.walkerPoolStatus;
 export const windowsOrdinalCaseFold = nativeBindings.windowsOrdinalCaseFold;
+export const windowsPayloadAbsentExpected = nativeBindings.windowsPayloadAbsentExpected;
 export const wrapTextWithAnsi = nativeBindings.wrapTextWithAnsi;
 
 // string/numeric enums (napi-rs string_enum produces TS-only const enum)

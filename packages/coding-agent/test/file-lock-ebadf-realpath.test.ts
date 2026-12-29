@@ -1,3 +1,4 @@
+import "@gajae-code/natives";
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
