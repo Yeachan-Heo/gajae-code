@@ -3373,7 +3373,7 @@ function sdkControlSurface(
 			);
 		} catch (error) {
 			submissionSettled.resolve();
-			admission.abandon();
+			if (!isQueuedSubmissionUncertainError(error)) admission.abandon();
 			if (accepted && !queuedRunRefused && !preflightController.signal.aborted)
 				trackReconciliationProducer?.(Promise.resolve(onPromptFailed(correlation, error)));
 			else settlePreflight({ status: "rejected", error });
@@ -3395,7 +3395,7 @@ function sdkControlSurface(
 					submissionSettled.resolve();
 				},
 				error => {
-					admission.abandon();
+					if (!isQueuedSubmissionUncertainError(error)) admission.abandon();
 					if (accepted && !queuedRunRefused && !preflightController.signal.aborted)
 						trackReconciliationProducer?.(Promise.resolve(onPromptFailed(correlation, error)));
 					else settlePreflight({ status: "rejected", error });
@@ -3408,9 +3408,13 @@ function sdkControlSurface(
 			if (result.status === "rejected") throw result.error;
 			return { commandId, turnId, accepted: true, ...(trimmedClientRef ? { clientRef: trimmedClientRef } : {}) };
 		} catch (caught) {
-			const error = accepted ? caught : markRefusalNotAdmitted(caught);
-			admission.abandon();
-			if (trackReconciliation) releasePromptAdmission(trimmedClientRef, { cause: error });
+			const uncertainQueued = isQueuedSubmissionUncertainError(caught);
+			const error = accepted || uncertainQueued ? caught : markRefusalNotAdmitted(caught);
+			if (!uncertainQueued) admission.abandon();
+			// An uncertain queued submission may still be delivered: preserve its
+			// admission and correlation so reconciliation does not report a definite
+			// non-admission that would clear the harness intent and allow a retry.
+			if (trackReconciliation && !uncertainQueued) releasePromptAdmission(trimmedClientRef, { cause: error });
 			throw error;
 		} finally {
 			pendingPreflightCancellations.delete(key);

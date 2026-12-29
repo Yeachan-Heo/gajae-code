@@ -125,6 +125,7 @@ import type {
 	ClientBridgePermissionOutcome,
 	ClientBridgePermissionToolCall,
 } from "../src/session/client-bridge";
+import { QueuedSubmissionUncertainError } from "../src/session/internal/prompt-ingress-refusal";
 import * as sessionSdkRunCapability from "../src/session/sdk-run-capability";
 import { readSdkRunCapability } from "../src/session/sdk-run-capability";
 import { SessionManager } from "../src/session/session-manager";
@@ -13562,6 +13563,68 @@ test("clientRef admission reservation is released when a submission is rejected 
 	);
 	const status = frames.find(frame => frame.type === "query_response" && frame.id === "release-status")!;
 	expect(status).toMatchObject({ ok: true, result: { status: "accepted" } });
+	await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, sessionContext);
+});
+
+test("native notifications host preserves an uncertain queued prompt admission for reconciliation", async () => {
+	const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-prompt-queued-uncertain-"));
+	dirs.push(cwd);
+	const sessionId = `sdk-prompt-queued-uncertain-${Date.now()}`;
+	const sessionContext = context(cwd, sessionId);
+	const handlers = start(
+		sessionContext,
+		undefined,
+		async () => {
+			throw new QueuedSubmissionUncertainError(new Error("post-enqueue refusal"));
+		},
+		true,
+	);
+	const endpointFile = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+	await waitFor(() => fs.existsSync(endpointFile), "SDK endpoint");
+	const endpoint = JSON.parse(fs.readFileSync(endpointFile, "utf8")) as { url: string; token: string };
+	const frames: Record<string, unknown>[] = [];
+	const socket = new WebSocket(`${endpoint.url}/?token=${encodeURIComponent(endpoint.token)}`);
+	sockets.push(socket);
+	socket.addEventListener("message", event => frames.push(JSON.parse(String(event.data))));
+	await new Promise<void>((resolve, reject) => {
+		socket.addEventListener("open", () => resolve(), { once: true });
+		socket.addEventListener("error", () => reject(new Error("WS error")), { once: true });
+	});
+
+	socket.send(
+		JSON.stringify({
+			type: "control_request",
+			id: "queued-uncertain",
+			operation: "turn.prompt",
+			input: { text: "queued uncertain prompt", clientRef: "queued-uncertain-ref" },
+		}),
+	);
+	await waitFor(
+		() => frames.some(frame => frame.type === "control_response" && frame.id === "queued-uncertain"),
+		"queued uncertain control response",
+	);
+	const refused = frames.find(frame => frame.type === "control_response" && frame.id === "queued-uncertain")!;
+	expect(refused).toMatchObject({ ok: false, error: { code: "delivery_uncertain" } });
+	expect(refused.error).not.toHaveProperty("admitted");
+
+	socket.send(
+		JSON.stringify({
+			type: "query_request",
+			id: "queued-uncertain-result",
+			query: "turn.result",
+			input: { kind: "prompt", clientRef: "queued-uncertain-ref" },
+		}),
+	);
+	await waitFor(
+		() => frames.some(frame => frame.type === "query_response" && frame.id === "queued-uncertain-result"),
+		"queued uncertain result response",
+	);
+	const result = frames.find(frame => frame.type === "query_response" && frame.id === "queued-uncertain-result")!;
+	expect(result).toMatchObject({
+		ok: true,
+		result: { status: "admitted", kind: "prompt", clientRef: "queued-uncertain-ref", receiptState: "absent" },
+	});
+	expect(result).not.toMatchObject({ result: { status: "failed" } });
 	await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, sessionContext);
 });
 
