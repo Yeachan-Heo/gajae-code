@@ -368,6 +368,32 @@ export function refusalNotAdmitted(error: unknown): boolean {
 	}
 }
 
+/**
+ * Marks a known pre-acceptance host rejection with the explicit non-admission
+ * marker without changing its code, message, or class where the error object
+ * permits it. Only call this at a host boundary that proves acceptance never
+ * committed (for example before the preflight accept callback ran).
+ */
+export function markRefusalNotAdmitted<T>(error: T): T {
+	if (error === null || typeof error !== "object") return error;
+	if (refusalNotAdmitted(error)) return error;
+	const candidate = error as { code?: unknown; message?: unknown; admitted?: unknown };
+	try {
+		Object.defineProperty(error, "admitted", {
+			value: false,
+			enumerable: true,
+			configurable: true,
+			writable: true,
+		});
+	} catch {
+		// Non-extensible/frozen errors use the wrapper below.
+	}
+	if (refusalNotAdmitted(error)) return error;
+	const message = typeof candidate.message === "string" ? candidate.message : "Prompt submission failed.";
+	const code = typeof candidate.code === "string" ? { code: candidate.code } : {};
+	return Object.assign(new Error(message, { cause: error }), { ...code, admitted: false as const }) as T;
+}
+
 /** Safe-token code capped at 64; arbitrary failure text is never retained. */
 export function sanitizePromptFailure(error: unknown): { code: string; message: string } {
 	let rawCode = "";
@@ -394,6 +420,20 @@ export function sanitizePromptFailure(error: unknown): { code: string; message: 
 	}
 	const code = rawCode.length <= PROMPT_FAILURE_CODE_MAX && /^[A-Za-z0-9._-]+$/.test(rawCode) ? rawCode : "internal";
 	return { code, message: "Prompt submission failed." };
+}
+
+/**
+ * Durable record projection of a failure cause: the bounded `code`/`message`
+ * plus the refusal marker when the failure explicitly proved the submission
+ * was never admitted.
+ */
+export function sanitizePromptFailureRecord(error: unknown): {
+	code: string;
+	message: string;
+	admitted?: false;
+} {
+	const failure = sanitizeDurablePromptFailure(error);
+	return refusalNotAdmitted(error) ? { ...failure, admitted: false } : failure;
 }
 
 /**
