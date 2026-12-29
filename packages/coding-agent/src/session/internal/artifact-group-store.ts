@@ -15,6 +15,11 @@ import {
 	validateArtifactGroupIdentity,
 	verifyArtifactMembership,
 } from "./artifact-group-record";
+import {
+	captureHostedArtifactState,
+	type HostedArtifactTarget,
+	prepareHostedArtifactRange,
+} from "./artifact-host-checkpoint";
 import { readArtifactSessionReceipt, resumeArtifactSession } from "./artifact-issuance-receipt";
 import {
 	type ArtifactNamespaceBinding,
@@ -434,6 +439,7 @@ function publishPreparedAttempt(
 	{ generation, group, manifestSha256, journalKey, key, name }: ArtifactAttemptTicket & { key: string; name: string },
 	prepared: PreparedGroup,
 	verifyTicket?: () => void,
+	reservedStart?: number,
 ): ArtifactGroupIdentity {
 	if (
 		manifestDigest(generation, group, prepared.manifest, journalKey) !== manifestSha256 ||
@@ -463,6 +469,7 @@ function publishPreparedAttempt(
 				return true;
 			},
 			verifyAttempt,
+			reservedStart,
 		);
 	} finally {
 		journal?.close();
@@ -542,7 +549,7 @@ const MANIFEST_END = GROUP_END + 32;
 const KEY_END = MANIFEST_END + 32;
 const TICKET_BYTES = KEY_END + 32;
 
-function privateAttemptScope(sessionId: string, generation: string, attemptId: string) {
+function privateAttemptScope(sessionId: string, generation: string, attemptId: string, hosted: boolean) {
 	if (
 		typeof sessionId !== "string" ||
 		!SAFE_SESSION_ID.test(sessionId) ||
@@ -552,7 +559,8 @@ function privateAttemptScope(sessionId: string, generation: string, attemptId: s
 		!UUID.test(attemptId)
 	)
 		throw new Error("invalid_private_artifact_attempt");
-	return hash(JSON.stringify(["artifact-private-attempt:v1", sessionId, generation, attemptId]));
+	const domain = hosted ? "artifact-hosted-attempt:v1" : "artifact-private-attempt:v1";
+	return hash(JSON.stringify([domain, sessionId, generation, attemptId]));
 }
 
 function encodePrivateTicket(scope: string, issuance: string, ticket: ArtifactAttemptTicket): Buffer {
@@ -575,6 +583,7 @@ function issuanceIdentity(witness: ManagedSessionDescendantStore): string {
 
 function verifyPrivateTicket(
 	witness: ManagedSessionDescendantStore,
+	tickets: ManagedSessionDescendantStore,
 	bucket: ManagedSessionDescendantStore,
 	scope: string,
 	issuance: string,
@@ -583,7 +592,7 @@ function verifyPrivateTicket(
 	const { key, name } = intentAddress(scope);
 	const bytes = readLeaf(bucket, name, TICKET_BYTES, proof.fingerprint);
 	if (!bytes?.equals(proof.bytes)) throw new Error("artifact_private_ticket_changed");
-	checkBucket(witness, key, bucket);
+	checkBucket(tickets, key, bucket);
 	if (issuanceIdentity(witness) !== issuance) throw new Error("artifact_issuance_changed");
 }
 
@@ -597,23 +606,74 @@ export function publishPrivateArtifactAttempt(
 	attemptId: string,
 	slots: readonly (ArtifactGroupBody | null)[],
 ): ArtifactGroupIdentity {
-	const scope = privateAttemptScope(sessionId, generation, attemptId);
+	return publishPrivateAttempt({ parent, witness, sessionId, generation, attemptId }, slots);
+}
+
+export interface HostedArtifactAttemptTarget extends HostedArtifactTarget {
+	readonly generation: string;
+	readonly attemptId: string;
+}
+
+type PrivateAttempt = Pick<
+	HostedArtifactAttemptTarget,
+	"parent" | "witness" | "sessionId" | "generation" | "attemptId"
+>;
+
+/** A hosted attempt keeps its one-shot ticket in the non-rollback slot, not in the paired backup. */
+export function publishHostedArtifactAttempt(
+	input: HostedArtifactAttemptTarget,
+	slots: readonly (ArtifactGroupBody | null)[],
+): ArtifactGroupIdentity {
+	const target = { ...input };
+	return publishPrivateAttempt(target, slots, target);
+}
+
+function publishPrivateAttempt(
+	{ parent, witness, sessionId, generation, attemptId }: PrivateAttempt,
+	slots: readonly (ArtifactGroupBody | null)[],
+	hosted?: HostedArtifactTarget,
+): ArtifactGroupIdentity {
+	const scope = privateAttemptScope(sessionId, generation, attemptId, !!hosted);
 	const prepared = prepareGroup(slots);
+	const range = hosted && prepareHostedArtifactRange(hosted, prepared.manifest.length);
+	if (range && range.generation !== generation) throw new Error("artifact_issuance_changed");
+	const tickets = hosted ? hosted.host : witness;
 	const issuance = issuanceIdentity(witness);
 	const binding = resumeArtifactSession(parent, witness, sessionId);
 	if (binding.generation !== generation || issuanceIdentity(witness) !== issuance)
 		throw new Error("artifact_issuance_changed");
 	parent.assertImmutableArtifactPublicationSupported();
-	witness.assertImmutableArtifactPublicationSupported();
+	tickets.assertImmutableArtifactPublicationSupported();
 	const ticket = issueTicket(generation, prepared.manifest);
 	const bytes = encodePrivateTicket(scope, issuance, ticket);
 	const { key, name } = intentAddress(scope);
-	const bucket = witness.openArtifactBucketForPublication(key);
+	const bucket = tickets.openArtifactBucketForPublication(key);
 	try {
 		const proof = { bytes, fingerprint: fingerprint(bucket.publishImmutableArtifact(name, bytes)) };
-		const check = () => verifyPrivateTicket(witness, bucket, scope, issuance, proof);
+		const check = () => verifyPrivateTicket(witness, tickets, bucket, scope, issuance, proof);
 		check();
-		return publishPreparedAttempt(parent, binding, attemptLocation(binding, ticket), prepared, check);
+		const reserved = range?.reserve();
+		const verify = () => {
+			check();
+			reserved?.check();
+		};
+		const transaction = publishPreparedAttempt(
+			parent,
+			binding,
+			attemptLocation(binding, ticket),
+			prepared,
+			verify,
+			reserved?.start,
+		);
+		// The final marker read and closing the journal happen after the write-set checks.
+		if (reserved) {
+			try {
+				verify();
+			} catch (error) {
+				throw new ArtifactGroupPublicationError(transaction, "unknown", error);
+			}
+		}
+		return transaction;
 	} finally {
 		bucket.close();
 	}
@@ -641,15 +701,42 @@ export function inspectPrivateArtifactEvidence(
 	generation: string,
 	attemptId: string,
 ) {
+	return inspectAttemptEvidence({ parent, witness, sessionId, generation, attemptId });
+}
+
+/** Group status only, never a transcript acceptance or a right to republish. */
+export function inspectHostedArtifactAttempt(
+	input: HostedArtifactAttemptTarget,
+): ArtifactGroupInspection | { readonly status: "unknown" } {
 	try {
-		const scope = privateAttemptScope(sessionId, generation, attemptId);
+		const target = { ...input };
+		const state = captureHostedArtifactState(target);
+		if (state.generation !== target.generation) return { status: "unknown" };
+		const result = inspectAttemptEvidence(target, target.host)?.result;
+		if (!result || result.status === "unknown") return { status: "unknown" };
+		const { start, count } = result.transaction;
+		if (BigInt(start) + BigInt(count) > state.nextId) return { status: "unknown" };
+		state.check();
+		return result;
+	} catch {
+		return { status: "unknown" };
+	}
+}
+
+function inspectAttemptEvidence(
+	{ parent, witness, sessionId, generation, attemptId }: PrivateAttempt,
+	host?: ManagedSessionDescendantStore,
+) {
+	try {
+		const tickets = host ?? witness;
+		const scope = privateAttemptScope(sessionId, generation, attemptId, !!host);
 		const issuance = issuanceIdentity(witness);
 		const binding = readArtifactSessionReceipt(parent, witness, sessionId);
 		if (binding.generation !== generation || issuanceIdentity(witness) !== issuance) return;
 		const { key, name } = intentAddress(scope);
-		const root = witness.inspectArtifactBucket(key);
+		const root = tickets.inspectArtifactBucket(key);
 		if (!root) return;
-		const bucket = readOnlyChild(witness, root);
+		const bucket = readOnlyChild(tickets, root);
 		try {
 			const proof = readLeafState(bucket, name, TICKET_BYTES);
 			if (!proof || proof.bytes.length !== TICKET_BYTES) return;
@@ -662,7 +749,7 @@ export function inspectPrivateArtifactEvidence(
 			};
 			if (!crypto.timingSafeEqual(encodePrivateTicket(scope, issuance, ticket), bytes)) return;
 			const result = inspectJournaledArtifactGroupReadOnly(parent, binding, ticket);
-			verifyPrivateTicket(witness, bucket, scope, issuance, proof);
+			verifyPrivateTicket(witness, tickets, bucket, scope, issuance, proof);
 			verifyReadOnlyArtifactNamespace(parent, binding);
 			return {
 				result,
@@ -716,12 +803,13 @@ function publishPreparedGroup(
 	group: string,
 	retainExpectation?: (expectation: ArtifactGroupExpectation) => boolean,
 	verifyAttempt?: () => void,
+	reservedStart?: number,
 ): ArtifactGroupIdentity {
 	const count = manifest.length;
 	const namespace = openArtifactNamespace(parent, binding);
 	try {
 		parent.assertImmutableArtifactPublicationSupported();
-		const start = namespace.reserve(count);
+		const start = reservedStart ?? namespace.reserve(count);
 		const transaction = Object.freeze({ generation: binding.generation, group, start, count });
 		let committing = false;
 		try {

@@ -193,25 +193,59 @@ export async function inspectHostedArtifactSession(input: HostedArtifactTarget):
 	}
 }
 
+function pin(target: HostedArtifactTarget, current: ManagedFileSnapshot, binding: ManagedFileSnapshot) {
+	return (): void => {
+		const after = verifyTarget(target);
+		if (
+			!sameIdentity(current.identity, after.current.identity) ||
+			!sameIdentity(binding.identity, after.binding.identity)
+		)
+			throw new Error("artifact_host_changed");
+	};
+}
+
+/** Pin one host generation across a synchronous group operation. No write authority escapes. */
+export function captureHostedArtifactState(input: HostedArtifactTarget) {
+	const target = captureTarget(input);
+	const { current, binding, nextId, generation } = verifyTarget(target);
+	return { generation, nextId, check: pin(target, current, binding) };
+}
+
 /** Exclusive offline custody. Advance the host first; a torn reservation must stay fenced. */
 export async function reserveHostedArtifactIds(input: HostedArtifactTarget, count: number): Promise<number> {
+	return prepareHostedArtifactRange(input, count).reserve().start;
+}
+
+/** Capture before ticket publication. Never follow a competing exchange to another range. */
+export function prepareHostedArtifactRange(input: HostedArtifactTarget, count: number) {
 	if (!Number.isSafeInteger(count) || count <= 0) throw new RangeError("invalid_artifact_id_count");
 	const target = captureTarget(input);
 	const { host, parent, witness, sessionId } = target;
 	host.assertArtifactNamespaceOwner();
 	const { current, binding, nextId, generation } = verifyTarget(target, count);
-	const receipt = resumeArtifactSession(parent, witness, sessionId);
-	if (receipt.generation !== generation) throw new Error("artifact_host_changed");
-	const namespace = openArtifactNamespace(parent, receipt);
-	try {
-		const end = nextId + BigInt(count);
-		host.replaceExpected(CHECKPOINT, activeRecord(binding, end), current, "artifact-id-control");
-		const start = namespace.reserve(count);
-		const after = verifyTarget(target);
-		if (BigInt(start) !== nextId || after.nextId !== end || !sameIdentity(binding.identity, after.binding.identity))
-			throw new Error("artifact_host_changed");
-		return start;
-	} finally {
-		namespace.close();
-	}
+	const check = pin(target, current, binding);
+	return {
+		generation,
+		reserve() {
+			const receipt = resumeArtifactSession(parent, witness, sessionId);
+			if (receipt.generation !== generation) throw new Error("artifact_host_changed");
+			const namespace = openArtifactNamespace(parent, receipt);
+			try {
+				const end = nextId + BigInt(count);
+				check();
+				host.replaceExpected(CHECKPOINT, activeRecord(binding, end), current, "artifact-id-control");
+				const start = namespace.reserve(count);
+				const after = verifyTarget(target);
+				if (
+					BigInt(start) !== nextId ||
+					after.nextId !== end ||
+					!sameIdentity(binding.identity, after.binding.identity)
+				)
+					throw new Error("artifact_host_changed");
+				return { start, check: pin(target, after.current, binding) };
+			} finally {
+				namespace.close();
+			}
+		},
+	};
 }
