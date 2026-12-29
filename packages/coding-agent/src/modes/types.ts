@@ -39,6 +39,7 @@ import type { ToolExecutionHandle } from "./components/tool-execution";
 import type { StatusLineComponent } from "./components/tool-status-header";
 import type { EventController } from "./controllers/event-controller";
 import type { IrcObservationLedger } from "./irc-observation-ledger";
+import type { MainRoot } from "./main-root";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { PromptSuggestionController } from "./prompt-suggestion-controller";
 import type { Theme } from "./theme/theme";
@@ -209,6 +210,7 @@ export type IrcArrivalSnapshot = Readonly<{
 export interface InteractiveModeContext {
 	// UI access
 	ui: TUI;
+	mainRoot: MainRoot;
 	chatContainer: Container;
 	pendingMessagesContainer: Container;
 	statusContainer: Container;

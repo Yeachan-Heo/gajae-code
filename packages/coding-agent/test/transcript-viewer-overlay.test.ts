@@ -20,6 +20,7 @@ import { TranscriptItemRegistry } from "../src/modes/transcript-item-registry";
 import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { associateSessionMessageEntryId, SessionManager } from "../src/session/session-manager";
+import { createMainRootStub } from "./helpers/main-root-stub";
 
 initTheme();
 
@@ -117,7 +118,21 @@ test("SelectorController injects clipboard and restores the editor once when the
 	};
 	const editor = {};
 	const copied = vi.fn();
-	const controller = new SelectorController({ ui, editor } as never, undefined, copied);
+	const ctx = { ui, editor } as never;
+	const context = ctx as unknown as {
+		editor: unknown;
+		editorContainer: { clear(): void; addChild(child: unknown): void; detachChild?(child: unknown): void };
+		ui: { setFocus(component: unknown): void; requestRender(force?: boolean): void };
+		restoreComposer?: () => void;
+		mainRoot?: unknown;
+	};
+	context.mainRoot = createMainRootStub({
+		editor,
+		editorContainer: { clear() {}, addChild() {} },
+		ui,
+		getRestoreComposer: () => context.restoreComposer,
+	});
+	const controller = new SelectorController(ctx, undefined, copied);
 	controller.showTranscriptViewer(registry);
 	controller.showTranscriptViewer(registry);
 	expect(ui.showOverlay).toHaveBeenCalledTimes(1);
