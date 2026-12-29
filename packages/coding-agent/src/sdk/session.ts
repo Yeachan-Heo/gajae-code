@@ -1806,6 +1806,21 @@ export class ModelSettingsLockedError extends Error {
 		super(message);
 		this.name = "ModelSettingsLockedError";
 	}
+
+	static fromFileLockError(error: FileLockAcquireError): ModelSettingsLockedError {
+		// Persistent access denial is not evidence of an abandoned lock; keep the
+		// cloud-sync/permission diagnostic instead of suggesting lock cleanup.
+		if (error.publicationFailureCode === "access_denied" && !error.holderIsLive) {
+			return new ModelSettingsLockedError(error.message, false);
+		}
+		if (isPersistentLockFailure(error)) {
+			return new ModelSettingsLockedError(
+				"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
+				false,
+			);
+		}
+		return new ModelSettingsLockedError("Model settings are being saved; try again in a moment.", true);
+	}
 }
 
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
@@ -7763,13 +7778,7 @@ async function createRegisteredSession(
 				);
 			} catch (error) {
 				if (error instanceof FileLockAcquireError) {
-					if (isPersistentLockFailure(error)) {
-						throw new ModelSettingsLockedError(
-							"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
-							false,
-						);
-					}
-					throw new ModelSettingsLockedError("Model settings are being saved; try again in a moment.", true);
+					throw ModelSettingsLockedError.fromFileLockError(error);
 				}
 				throw error;
 			}

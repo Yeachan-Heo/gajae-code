@@ -6,7 +6,9 @@ import * as path from "node:path";
 import { closeModelCache } from "@gajae-code/ai";
 import { hookFetch } from "@gajae-code/utils";
 import { YAML } from "bun";
+import { FILE_LOCK_CLOUD_SYNC_HINT, FileLockAcquireError } from "../src/config/file-lock";
 import { ModelRegistry } from "../src/config/model-registry";
+import { ModelSettingsLockedError } from "../src/sdk/session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
 
@@ -40,6 +42,47 @@ async function waitForLine(stream: ReadableStream<Uint8Array>, expected: string)
 	}
 	reader.releaseLock();
 }
+
+describe("saved-model restore lock failure classification", () => {
+	test("keeps access-denial guidance instead of claiming an abandoned lock", () => {
+		const error = new FileLockAcquireError(
+			"/tmp/models.yml",
+			"/tmp/models.yml.lock",
+			2,
+			"unknown",
+			"acquire_timeout",
+			undefined,
+			undefined,
+			"access_denied",
+			false,
+		);
+		const mapped = ModelSettingsLockedError.fromFileLockError(error);
+
+		expect(mapped.retryable).toBe(false);
+		expect(mapped.message).toContain(FILE_LOCK_CLOUD_SYNC_HINT.trim());
+		expect(mapped.message).toContain("access_denied");
+		expect(mapped.message).not.toContain("didn't finish");
+		expect(mapped.message).not.toContain("cleaned up");
+	});
+
+	test("reports ordinary live-writer contention as retryable", () => {
+		const error = new FileLockAcquireError(
+			"/tmp/models.yml",
+			"/tmp/models.yml.lock",
+			50,
+			"peer",
+			"acquire_timeout",
+			undefined,
+			undefined,
+			undefined,
+			true,
+		);
+		const mapped = ModelSettingsLockedError.fromFileLockError(error);
+
+		expect(mapped.retryable).toBe(true);
+		expect(mapped.message).toBe("Model settings are being saved; try again in a moment.");
+	});
+});
 
 describe("saved-model restore during provider config lock contention", () => {
 	test("gjc --continue -p reports a retryable startup error without crashing or recording a crash", async () => {
