@@ -6458,6 +6458,65 @@ pub(crate) mod platform {
 		}
 	}
 
+	/// Restore an exchanged regular file to its original name after a scrub
+	/// refusal when the original inode is still intact and the canonical name
+	/// still holds this call's empty exchange placeholder. The placeholder
+	/// exchange is undone atomically, then the placeholder is removed; the
+	/// original inode (including any external hard link that caused the
+	/// refusal) is never truncated or overwritten.
+	fn restore_detached_regular_after_scrub_refusal(
+		parent_fd: libc::c_int,
+		canonical_name: &CString,
+		detached_name: &CString,
+		placeholder: ExchangePlaceholderIdentity,
+		identity: &ExactFileIdentity,
+	) -> Option<ExchangePlaceholderRemoval> {
+		if placeholder.directory {
+			return None;
+		}
+		// SAFETY: zero is a valid initialized representation for this output struct.
+		let mut canonical: libc::stat = unsafe { std::mem::zeroed() };
+		// SAFETY: parent_fd and canonical_name are live; canonical is writable.
+		let canonical_is_placeholder = unsafe {
+			libc::fstatat(
+				parent_fd,
+				canonical_name.as_ptr(),
+				&mut canonical,
+				libc::AT_SYMLINK_NOFOLLOW,
+			)
+		} == 0 && canonical.st_mode & libc::S_IFMT == libc::S_IFREG
+			&& canonical.st_dev as u64 == placeholder.dev
+			&& canonical.st_ino as u64 == placeholder.ino
+			&& canonical.st_size == 0;
+		if !canonical_is_placeholder {
+			return None;
+		}
+		// SAFETY: zero is a valid initialized representation for this output struct.
+		let mut detached: libc::stat = unsafe { std::mem::zeroed() };
+		// SAFETY: parent_fd and detached_name are live; detached is writable.
+		let detached_is_original = unsafe {
+			libc::fstatat(parent_fd, detached_name.as_ptr(), &mut detached, libc::AT_SYMLINK_NOFOLLOW)
+		} == 0 && detached.st_mode & libc::S_IFMT == libc::S_IFREG
+			&& detached.st_dev as u64 == identity.dev
+			&& detached.st_ino as u64 == identity.ino
+			&& detached.st_size as u64 == identity.size
+			&& stat_mtime_ns(&detached) == i128::from(identity.mtime_ns)
+			&& digest_openat(parent_fd, detached_name, identity.size)
+				.ok()
+				.as_ref()
+				== identity.sha256.as_ref();
+		if !detached_is_original {
+			return None;
+		}
+		// Exchange the original inode back over the proven placeholder. Both names stay
+		// occupied by this call's objects throughout; a concurrent successor at the
+		// canonical name already failed the placeholder proof above.
+		if rename_exchange(parent_fd, parent_fd, detached_name, canonical_name).is_err() {
+			return None;
+		}
+		Some(remove_exchange_placeholder(parent_fd, detached_name, placeholder))
+	}
+
 	fn digest_exact_file(file: &File, size: u64) -> Result<[u8; 32], &'static str> {
 		let metadata = file.metadata().map_err(|_| "io_error")?;
 		if !metadata.is_file() || metadata.len() != size {
@@ -6489,6 +6548,7 @@ pub(crate) mod platform {
 		digest_exact_file(&file, size)
 	}
 
+	#[derive(Clone, Copy)]
 	enum ScrubDisposition {
 		Retain,
 		RemovePredecessor,
@@ -7192,6 +7252,40 @@ pub(crate) mod platform {
 		// detached regular file. Durable zero-length retained entries are then
 		// reconciled as internal placeholders without preserving transcript bytes.
 		if let Err(code) = scrub_regular_file_openat(parent_fd, &quarantine, identity, disposition) {
+			if matches!(disposition, ScrubDisposition::Retain)
+				&& let Some(cleanup) = restore_detached_regular_after_scrub_refusal(
+					parent_fd,
+					&name,
+					&quarantine,
+					placeholder,
+					identity,
+				) {
+				let parent = path.parent().unwrap_or_else(|| Path::new("."));
+				return match cleanup {
+					ExchangePlaceholderRemoval::Removed => NativeExactUnlinkResult::failure(code),
+					ExchangePlaceholderRemoval::Failed => {
+						NativeExactUnlinkResult::retained_placeholder_failure(code, detached_path)
+					},
+					ExchangePlaceholderRemoval::RetainedMismatch(retained_name) => {
+						NativeExactUnlinkResult::retained_unknown_failure(
+							code,
+							parent
+								.join(retained_name.to_string_lossy().as_ref())
+								.to_string_lossy()
+								.into_owned(),
+						)
+					},
+					ExchangePlaceholderRemoval::RetainedFailure(retained_name, _) => {
+						NativeExactUnlinkResult::retained_placeholder_failure(
+							code,
+							parent
+								.join(retained_name.to_string_lossy().as_ref())
+								.to_string_lossy()
+								.into_owned(),
+						)
+					},
+				};
+			}
 			return NativeExactUnlinkResult::detached_failure(code, detached_path);
 		}
 		match remove_exchange_placeholder(parent_fd, &name, placeholder) {
@@ -20441,7 +20535,9 @@ mod exact_unlink_placeholder_tests {
 		let (resume_tx, resume_rx) = mpsc::channel();
 		platform::set_after_file_hash_hook(Some((entered_tx, resume_rx)));
 		let target_for_unlink = target.clone();
-		let unlink = thread::spawn(move || platform::exact_unlink(&target_for_unlink, &identity));
+		let identity_for_unlink = identity.clone();
+		let unlink =
+			thread::spawn(move || platform::exact_unlink(&target_for_unlink, &identity_for_unlink));
 		entered_rx.recv().expect("wait for post-hash boundary");
 		let detached = root.join(".quarantine");
 		let alias = root.join("late-alias.bin");
@@ -20451,8 +20547,16 @@ mod exact_unlink_placeholder_tests {
 		platform::set_after_file_hash_hook(None);
 		assert!(!result.ok);
 		assert_eq!(result.code.as_deref(), Some("hard_link_unsupported"));
-		assert_eq!(fs::read(&alias).expect("read external alias"), payload,);
-		assert_eq!(fs::read(&detached).expect("read retained artifact"), payload,);
+		assert_eq!(result.detached_path, None);
+		assert_eq!(result.retained_placeholder_path, None);
+		assert_eq!(fs::read(&alias).expect("read external alias"), payload);
+		assert_eq!(fs::read(&target).expect("read restored target"), payload);
+		assert_eq!(fs::metadata(&target).expect("stat restored target").nlink(), 2);
+		assert!(!detached.exists());
+		fs::remove_file(&alias).expect("remove external alias");
+		let retry = platform::exact_unlink(&target, &identity);
+		assert!(retry.ok, "{:?}", retry.code);
+		assert!(!target.exists());
 		fs::remove_dir_all(root).expect("remove temporary directory");
 	}
 

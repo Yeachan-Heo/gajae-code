@@ -2053,6 +2053,38 @@ describe("coordinator session state lock", () => {
 		expect(fsSync.existsSync(lockFile)).toBe(false);
 	});
 
+	it("keeps a stale owner record recoverable after an exact-unlink hard-link refusal", async () => {
+		const { stateFile } = await seededRunningSession("lock-hard-link-recovery");
+		const lockFile = `${stateFile}.lock`;
+		const aliasFile = `${lockFile}.alias`;
+		const record = JSON.stringify({ pid: DEAD_PID, start_time: "unknown", token: "dead-owner-token" });
+		await fs.writeFile(lockFile, record);
+
+		let refused = false;
+		setSessionStateLockNativeBindings(() => ({
+			...exactIdentityNativeBindings,
+			exactUnlink(target, identity) {
+				if (!refused && target === lockFile) {
+					refused = true;
+					// Native restores the detached owner over the proven exchange placeholder
+					// before refusing, so the canonical record survives alongside the alias.
+					fsSync.linkSync(lockFile, aliasFile);
+					return { ok: false, code: "hard_link_unsupported" };
+				}
+				return exactIdentityNativeBindings.exactUnlink(target, identity);
+			},
+		}));
+
+		await expect(reclaimStaleSessionStateLock(lockFile)).rejects.toBeInstanceOf(SessionStateLockUnavailableError);
+		expect(refused).toBe(true);
+		expect(await fs.readFile(lockFile, "utf8")).toBe(record);
+		expect(await fs.readFile(aliasFile, "utf8")).toBe(record);
+
+		await fs.rm(aliasFile);
+		await reclaimStaleSessionStateLock(lockFile);
+		expect(fsSync.existsSync(lockFile)).toBe(false);
+	});
+
 	it("fails closed for an unqualified regular owner on a shared volume", async () => {
 		const { stateFile } = await seededRunningSession("lock-unqualified-owner");
 		const lockFile = `${stateFile}.lock`;
