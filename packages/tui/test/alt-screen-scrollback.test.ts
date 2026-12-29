@@ -254,7 +254,7 @@ describe("TUI shell pane rendering and scrollback", () => {
 	test("main pane renders at pane width, offsets the cursor, keeps overlays inside the pane and scrolls per-pane", async () => {
 		const { term, ui, chat, host, state } = makeHarness({ columns: 50, rows: 10 });
 		const editorContainer = new Container();
-		editorContainer.addChild(fixed([`editor-${"e".repeat(60)}` + CURSOR_MARKER]));
+		editorContainer.addChild(fixed([`editor-${"e".repeat(60)}${CURSOR_MARKER}`]));
 		const status = fixed([`status-${"y".repeat(60)}`]);
 		ui.removeChild(ui.children[0]!);
 		ui.removeChild(ui.children[1]!);

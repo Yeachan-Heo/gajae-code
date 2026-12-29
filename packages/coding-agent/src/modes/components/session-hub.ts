@@ -215,18 +215,29 @@ export class SessionHub extends Container {
 		}
 		return true;
 	}
+	#isEscapeKey(key: KeyId): boolean {
+		const lower = key.toLowerCase();
+		return lower === "esc" || lower === "escape";
+	}
+	#observeKeyLabel(key: KeyId): string {
+		return this.#isEscapeKey(key) ? "Esc" : clean(this.#formatKey(key));
+	}
 	#hubKeyLabel(): string {
 		if (!this.observeKeys.length) return "Esc";
-		const shortcuts = this.observeKeys
-			.filter(key => {
-				const lower = key.toLowerCase();
-				return lower !== "esc" && lower !== "escape";
-			})
-			.map(key => clean(this.#formatKey(key)));
+		const shortcuts = this.observeKeys.filter(key => !this.#isEscapeKey(key)).map(key => clean(this.#formatKey(key)));
 		return ["Esc", ...shortcuts].join("/");
 	}
+	#closeHint(): string {
+		const labels = [...new Set(this.observeKeys.map(key => this.#observeKeyLabel(key)))];
+		return labels.length ? `${labels.join("/")}:close` : "";
+	}
 	#backHint(destination: string): string {
-		return `${this.#hubKeyLabel()}:${destination}`;
+		const escapeCloses = this.observeKeys.some(key => this.#isEscapeKey(key));
+		const parts: string[] = [];
+		if (!escapeCloses) parts.push(`Esc:${destination}`);
+		const close = this.#closeHint();
+		if (close) parts.push(close);
+		return parts.join("  ");
 	}
 	#jobsData() {
 		const snapshot = this.observer?.getSnapshot();
@@ -369,10 +380,25 @@ export class SessionHub extends Container {
 	}
 	#hint(): string {
 		if (this.#tab === "Sessions") {
-			const sessionHint = this.sessions.hubHint().replace("Esc:", `${this.#hubKeyLabel()}:`);
-			if (this.sessions.composing) return this.#help ? this.sessions.hubHelp() : sessionHint;
+			const focus = this.#effectiveFocus();
+			const formatSessionHint = (text: string): string => {
+				if (this.sessions.composing) {
+					return text.replace("Esc:", `${this.#hubKeyLabel()}:`);
+				}
+				if (this.sessions.onRoster) {
+					return text.replace("Esc:main", this.#backHint("main"));
+				}
+				if (focus === "main") {
+					// Only observe shortcuts are handled by the Hub while Main owns input.
+					const labels = this.observeKeys.map(key => this.#observeKeyLabel(key));
+					return labels.length ? `${labels.join("/")}:roster` : "";
+				}
+				return text.replace("Esc:roster", this.#backHint("roster"));
+			};
+			const sessionHint = formatSessionHint(this.sessions.hubHint());
+			if (this.sessions.composing) return this.#help ? formatSessionHint(this.sessions.hubHelp()) : sessionHint;
 			return this.#help
-				? `${this.sessions.hubHelp().replace("Esc:", `${this.#hubKeyLabel()}:`)}  Tab:tabs  ?:close`
+				? `${formatSessionHint(this.sessions.hubHelp())}  Tab:tabs  ?:close`
 				: `${sessionHint}  Tab:tabs  ?:help`;
 		}
 		if (this.#tab === "Jobs") {

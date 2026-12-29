@@ -339,7 +339,7 @@ test("hub hints list every configured observe shortcut with one Esc presentation
 		{ formatKey: key => (key === "ctrl+s" ? "Ctrl+S" : key === "ctrl+o" ? "Ctrl+O" : key) },
 	);
 	const view = Bun.stripANSI(hub.render(120).join("\n"));
-	expect(view).toContain("Esc/Ctrl+S/Ctrl+O:main");
+	expect(view).toContain("Esc:main  Ctrl+S/Ctrl+O:close");
 	hub.dispose();
 	const escapedRegistry = new SessionObserverRegistry();
 	escapedRegistry.setMainSession();
@@ -354,8 +354,20 @@ test("hub hints list every configured observe shortcut with one Esc presentation
 		undefined,
 		{ formatKey: key => (key === "ctrl+s" ? "Ctrl+S" : key) },
 	);
-	expect(Bun.stripANSI(escapedHub.render(120).join("\n"))).toContain("Esc/Ctrl+S:main");
+	expect(Bun.stripANSI(escapedHub.render(120).join("\n"))).toContain("Esc/Ctrl+S:close");
 	escapedHub.dispose();
+});
+test("Sessions footer separates Esc destination from the observe-key close action", () => {
+	const { bus, keys, view, actions } = fixture();
+	bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "review", agent: "executor", status: "started", index: 0 });
+	const rosterHint = view(120);
+	expect(rosterHint).toContain("Esc:main  ctrl+x:close");
+	expect(rosterHint).not.toContain("Esc/Ctrl+X:main");
+	keys("j", "\r");
+	expect(view(120)).toContain("Esc:roster  ctrl+x:close");
+	expect(view(120)).not.toContain("Esc/Ctrl+X:roster");
+	keys(back);
+	expect(actions).toContain("editor");
 });
 test("failed subsession cards show local admission reasons without backend output or a Hub target", async () => {
 	for (const [code, message] of [

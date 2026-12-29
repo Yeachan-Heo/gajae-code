@@ -1641,6 +1641,8 @@ export class TUI extends Container {
 	#shellSelectionLines: string[] = [];
 	#shellResized = false;
 	#shellDirty = false;
+	#shellMinHeight = 0;
+	#shellExitRenderPending = false;
 	#shellLastFrameRows: string[] | null = null;
 	#shellLastWidth = 0;
 	#shellLastHeight = 0;
@@ -1651,6 +1653,7 @@ export class TUI extends Container {
 				oldLines: string[];
 				oldWidth: number;
 				oldHeight: number;
+				minHeight: number;
 				viewportTop: number;
 				cursorRow: number;
 		  }
@@ -3263,6 +3266,8 @@ export class TUI extends Container {
 		this.#shellLastCursorKey = "";
 		this.#shellResized = false;
 		this.#shellDirty = false;
+		this.#shellMinHeight = Math.max(1, this.terminal.rows);
+		this.#shellExitRenderPending = false;
 		this.#renderShellNow();
 	}
 
@@ -3304,6 +3309,7 @@ export class TUI extends Container {
 				oldLines: this.#previousLines.slice(),
 				oldWidth: this.#previousWidth,
 				oldHeight: this.#previousHeight,
+				minHeight: this.#shellMinHeight || this.#previousHeight,
 				viewportTop: this.#viewportTopRow,
 				cursorRow: this.#hardwareCursorRow,
 			};
@@ -3321,6 +3327,7 @@ export class TUI extends Container {
 		this.#shellLastHeight = 0;
 		this.#shellLastCursorKey = "";
 		this.#shellPendingEnterEscape = false;
+		this.#shellExitRenderPending = true;
 		this.#clearShellSelection();
 		this.#clearMouseSelection();
 		this.terminal.setAlternateScreen?.(false);
@@ -3426,7 +3433,28 @@ export class TUI extends Container {
 		const transcriptLines = joinParts(transcriptParts);
 		const suffixLines = joinParts(suffixParts);
 		let rows: string[];
-		if (pinnedIndex >= 0 && suffixLines.length > height) {
+		const reserveTranscriptRow = pinnedIndex >= 0 && transcriptLines.length > 0 && height > 1 ? 1 : 0;
+		if (pinnedIndex >= 0 && suffixLines.length >= height && reserveTranscriptRow > 0) {
+			// Small Main panes must keep the live transcript addressable: reserve at
+			// least one row before constraining the pinned suffix (composer/status).
+			const constrained = this.#constrainPinnedSuffix(
+				[...transcriptLines, ...suffixLines],
+				height,
+				renderedChildren,
+				height - reserveTranscriptRow,
+			);
+			const selectedSuffix = constrained.slice(transcriptLines.length);
+			const capacity = Math.max(reserveTranscriptRow, height - selectedSuffix.length);
+			this.#shellMainViewport.setContent(transcriptLines.length, capacity);
+			const top = this.#shellMainViewport.top;
+			rows = new Array<string>(height);
+			const visibleCount = Math.min(capacity, Math.max(0, transcriptLines.length - top));
+			for (let i = 0; i < visibleCount; i++) rows[i] = transcriptLines[top + i] ?? "";
+			for (let i = visibleCount; i < capacity; i++) rows[i] = "";
+			for (let i = 0; i < selectedSuffix.length && capacity + i < height; i++) {
+				rows[capacity + i] = selectedSuffix[i]!;
+			}
+		} else if (pinnedIndex >= 0 && suffixLines.length > height) {
 			this.#shellMainViewport.setContent(transcriptLines.length, 0);
 			const constrained = this.#constrainPinnedSuffix(
 				[...transcriptLines, ...suffixLines],
@@ -3472,6 +3500,7 @@ export class TUI extends Container {
 		this.resetShellRenderFlags();
 		const width = Math.max(1, this.terminal.columns);
 		const height = Math.max(1, this.terminal.rows);
+		this.#shellMinHeight = Math.min(this.#shellMinHeight || height, height);
 		let view: TuiShellView;
 		try {
 			view = shell.host.view(width, height);
@@ -3625,6 +3654,20 @@ export class TUI extends Container {
 		return visibleWidth(plain.slice(0, end));
 	}
 
+	#shellClippedBelowCursor(pending: {
+		oldLines: string[];
+		oldHeight: number;
+		minHeight: number;
+		viewportTop: number;
+		cursorRow: number;
+	}): number {
+		// A height shrink while the shell hides the normal buffer keeps the frozen
+		// cursor visible and discards rows below it instead of archiving them.
+		if (pending.minHeight >= pending.oldHeight) return 0;
+		const bottom = Math.min(pending.oldLines.length - 1, pending.viewportTop + pending.oldHeight - 1);
+		return Math.max(0, bottom - pending.cursorRow);
+	}
+
 	#shellOldScrollbackLines(
 		pending: {
 			oldLines: string[];
@@ -3693,25 +3736,113 @@ export class TUI extends Container {
 	): { row: number; prefix?: string; columnEnd?: number } {
 		const target = oldPrefix.map(line => this.#shellMappingText(line)).join("");
 		if (target.length === 0) return { row: 0 };
-		let matched = 0;
+		return this.#mapShellCommittedPrefix(oldPrefix, newLines, target);
+	}
+	#mapShellCommittedPrefix(
+		oldPrefix: string[],
+		newLines: string[],
+		target: string,
+	): { row: number; prefix?: string; columnEnd?: number } {
+		const rowTexts = newLines.map(line => this.#shellMappingText(line));
+		let matchedPrefix = 0;
+		let prefixBoundary: { row: number; prefix?: string; columnEnd?: number } = { row: newLines.length };
+		let prefixComplete = false;
 		for (let row = 0; row < newLines.length; row++) {
 			const line = newLines[row]!;
-			const text = this.#shellMappingText(line);
-			const remaining = target.slice(matched);
-			if (remaining.length === 0) return { row };
-			if (text.length === 0) continue;
-			if (remaining.startsWith(text)) {
-				matched += text.length;
+			const rowText = rowTexts[row]!;
+			const remaining = target.slice(matchedPrefix);
+			if (remaining.length === 0) {
+				prefixBoundary = { row };
+				prefixComplete = true;
+				break;
+			}
+			if (rowText.length === 0) continue;
+			if (remaining.startsWith(rowText)) {
+				matchedPrefix += rowText.length;
 				continue;
 			}
-			if (text.startsWith(remaining)) {
-				return {
+			if (rowText.startsWith(remaining)) {
+				prefixBoundary = {
 					row,
 					prefix: remaining,
 					columnEnd: this.#shellCommittedColumn(line, remaining.length),
 				};
+				prefixComplete = true;
+				break;
 			}
-			return { row };
+			prefixBoundary = { row };
+			break;
+		}
+		if (!prefixComplete && prefixBoundary.row === newLines.length) {
+			const consumed = rowTexts.reduce((sum, text) => sum + text.length, 0);
+			if (consumed === target.length) prefixBoundary = { row: newLines.length };
+		}
+		// A completely replaced transcript has no shared leading committed rows;
+		// coincidental generic text later in the new frame must not skip its start.
+		if (matchedPrefix === 0) return prefixBoundary;
+		// The committed prefix can be rewritten above the frontier while the shell is
+		// open (a tool card grows or contracts), so an exact prefix match from row zero
+		// stops inside the mutated block and would recommit the unchanged rows after it.
+		// Align the longest suffix of the old committed text into the new frame instead:
+		// the suffix after any mutation still appears contiguously in the new transcript.
+		const rowTexts2 = rowTexts;
+		const text = rowTexts2.join("");
+		if (text.length === 0) return { row: newLines.length };
+		const n = target.length;
+		const m = text.length;
+		const reversedTarget = new Array<number>(n);
+		for (let i = 0; i < n; i++) reversedTarget[i] = target.charCodeAt(n - 1 - i);
+		const reversedText = new Array<number>(m);
+		for (let i = 0; i < m; i++) reversedText[i] = text.charCodeAt(m - 1 - i);
+		const combined = new Array<number>(n + 1 + m);
+		for (let i = 0; i < n; i++) combined[i] = reversedTarget[i]!;
+		combined[n] = -1;
+		for (let i = 0; i < m; i++) combined[n + 1 + i] = reversedText[i]!;
+		const z = new Array<number>(combined.length).fill(0);
+		let left = 0;
+		let right = 0;
+		for (let i = 1; i < combined.length; i++) {
+			if (i < right) z[i] = Math.min(right - i, z[i - left]!);
+			while (i + z[i]! < combined.length && combined[z[i]!] === combined[i + z[i]!]) z[i] = z[i]! + 1;
+			if (i + z[i]! > right) {
+				left = i;
+				right = i + z[i]!;
+			}
+		}
+		let bestLength = 0;
+		let bestEnd = 0; // consumed characters in `text`
+		for (let pos = 0; pos < m; pos++) {
+			const length = Math.min(z[n + 1 + pos] ?? 0, n, m - pos);
+			const end = m - pos;
+			if (length > bestLength || (length === bestLength && length > 0 && end < bestEnd)) {
+				bestLength = length;
+				bestEnd = end;
+			}
+		}
+		let lastRowLength = 0;
+		for (let row = oldPrefix.length - 1; row >= 0; row--) {
+			const rowTokens = this.#shellMappingText(oldPrefix[row]!);
+			if (rowTokens.length > 0) {
+				lastRowLength = rowTokens.length;
+				break;
+			}
+		}
+		if (bestLength === 0 || bestLength < lastRowLength) return prefixBoundary;
+		let consumed = 0;
+		for (let row = 0; row < newLines.length; row++) {
+			const rowText = rowTexts2[row]!;
+			if (rowText.length === 0) continue;
+			const end = consumed + rowText.length;
+			if (bestEnd > consumed && bestEnd < end) {
+				const matchedInRow = bestEnd - consumed;
+				return {
+					row,
+					prefix: rowText.slice(0, matchedInRow),
+					columnEnd: this.#shellCommittedColumn(newLines[row]!, matchedInRow),
+				};
+			}
+			if (bestEnd === end) return { row: row + 1 };
+			consumed = end;
 		}
 		return { row: newLines.length };
 	}
@@ -6315,9 +6446,14 @@ export class TUI extends Container {
 		return root instanceof Container && root.children.some(child => this.#componentContains(child, target));
 	}
 
-	#constrainPinnedSuffix(lines: string[], height: number, renderedChildren: Map<Component, string[]>): string[] {
+	#constrainPinnedSuffix(
+		lines: string[],
+		height: number,
+		renderedChildren: Map<Component, string[]>,
+		maxSuffixRows = height,
+	): string[] {
 		const component = this.#bottomPinnedComponent;
-		if (component === null || height <= 0) return lines;
+		if (component === null || height <= 0 || maxSuffixRows <= 0) return lines;
 		const pinnedStart = this.children.indexOf(component);
 		if (pinnedStart < 0) return lines;
 
@@ -6325,7 +6461,7 @@ export class TUI extends Container {
 		for (let index = pinnedStart; index < this.children.length; index++) {
 			suffixRowCount += this.#pinnedChildLines(this.children[index], renderedChildren).length;
 		}
-		if (suffixRowCount <= height) return lines;
+		if (suffixRowCount <= maxSuffixRows) return lines;
 
 		renderMetrics.recordStructuralCounter("pinnedSuffixOverflowFrames");
 		let focusedChild: Component | null = null;
@@ -6337,7 +6473,7 @@ export class TUI extends Container {
 			}
 		}
 		const selectedRowCounts = new Map<Component, number>();
-		let remaining = height;
+		let remaining = maxSuffixRows;
 		const allocate = (child: Component, maximumRows?: number): void => {
 			if (remaining === 0) return;
 			const rows = this.#pinnedChildLines(child, renderedChildren);
@@ -7646,12 +7782,65 @@ export class TUI extends Container {
 		return safe;
 	}
 
+	#findOffscreenTranscriptShift(
+		previousLines: string[],
+		newLines: string[],
+		prevViewportTop: number,
+		previousTranscriptLineCount: number,
+		nextTranscriptLineCount: number,
+	): { offset: number; score: number } | null {
+		const oldTranscriptEnd = Math.min(previousTranscriptLineCount, previousLines.length);
+		const newTranscriptEnd = Math.min(nextTranscriptLineCount, newLines.length);
+		const oldVisibleStart = Math.max(0, prevViewportTop);
+		const visibleTranscriptRows = oldTranscriptEnd - oldVisibleStart;
+		if (prevViewportTop <= 0 || visibleTranscriptRows <= 1 || newTranscriptEnd <= oldVisibleStart) return null;
+		if (previousLines[oldVisibleStart] === newLines[oldVisibleStart]) return null;
+		const occurrences = new Map<string, number[]>();
+		for (let row = 0; row < newTranscriptEnd; row++) {
+			const line = newLines[row]!;
+			let positions = occurrences.get(line);
+			if (!positions) {
+				positions = [];
+				occurrences.set(line, positions);
+			}
+			if (positions.length < 65) positions.push(row);
+		}
+		let baseScore = 0;
+		const scores = new Map<number, number>();
+		const minOffset = -oldVisibleStart;
+		const maxOffset = newTranscriptEnd - 1 - oldVisibleStart;
+		for (let row = oldVisibleStart; row < oldTranscriptEnd; row++) {
+			const oldLine = previousLines[row]!;
+			if (row < newTranscriptEnd && newLines[row] === oldLine) baseScore += 1;
+			const positions = occurrences.get(oldLine);
+			if (!positions) continue;
+			for (const position of positions) {
+				const offset = position - row;
+				if (offset === 0 || offset < minOffset || offset > maxOffset) continue;
+				scores.set(offset, (scores.get(offset) ?? 0) + 1);
+			}
+		}
+		const threshold = Math.max(2, Math.ceil(visibleTranscriptRows * 0.6));
+		let bestOffset = 0;
+		let bestScore = baseScore;
+		for (const [offset, score] of scores) {
+			if (score < threshold || score <= baseScore) continue;
+			if (score > bestScore || (score === bestScore && Math.abs(offset) < Math.abs(bestOffset))) {
+				bestScore = score;
+				bestOffset = offset;
+			}
+		}
+		return bestOffset === 0 ? null : { offset: bestOffset, score: bestScore };
+	}
+
 	#doRender(): void {
 		if (this.#stopped || !this.terminalAvailable) return;
 		if (this.#shell) {
 			this.#renderShellFrame();
 			return;
 		}
+		const shellExitRender = this.#shellExitRenderPending;
+		this.#shellExitRenderPending = false;
 		const retainedReflow = this.#retainedReflowFrame === this.#previousLines;
 		if (!retainedReflow) this.#retainedReflowFrame = undefined;
 		const layoutSpareValid = this.#layoutSpareValid;
@@ -9056,6 +9245,13 @@ export class TUI extends Container {
 				failedAdmission,
 			);
 		};
+		let shellExitClipLoss = 0;
+		if (this.#shellExitCommit && !initialRender && !isUnderTmux()) {
+			shellExitClipLoss = this.#shellClippedBelowCursor(this.#shellExitCommit);
+			if (!widthChanged && !heightChanged && shellExitClipLoss > 0) {
+				this.#nativeScrollbackViewportTop = Math.max(0, this.#nativeScrollbackViewportTop - shellExitClipLoss);
+			}
+		}
 		// tmux owns normal-buffer reflow on resize and its cursor anchoring differs
 		// from the virtual reflow model below, so let the regular anchored resize
 		// path reconstruct and commit rows on exit there.
@@ -9070,7 +9266,11 @@ export class TUI extends Container {
 				// the same count back into the viewport. Map the already-committed
 				// old prefix through that displacement so exit commits only rows that
 				// are newly admitted at the new width, exactly once.
-				const oldScrollback = this.#shellOldScrollbackLines(pending, width, height);
+				const clippedLines =
+					shellExitClipLoss > 0 && pending.oldLines.length >= shellExitClipLoss
+						? pending.oldLines.slice(0, pending.oldLines.length - shellExitClipLoss)
+						: pending.oldLines;
+				const oldScrollback = this.#shellOldScrollbackLines({ ...pending, oldLines: clippedLines }, width, height);
 				const mapped = this.#findShellCommittedStart(oldScrollback, newLines);
 				const startTop = Math.max(0, Math.min(finalTop, mapped.row));
 				this.#partialLaneRow =
@@ -9319,6 +9519,15 @@ export class TUI extends Container {
 			viewportRepaint("live transcript tail", top);
 			return;
 		}
+		const offscreenTranscriptShift = shellExitRender
+			? this.#findOffscreenTranscriptShift(
+					this.#previousLines,
+					newLines,
+					prevViewportTop,
+					previousTranscriptLineCount,
+					nextTranscriptLineCount,
+				)
+			: null;
 		// Commit only previously unseen settled rows. When the transcript shrinks,
 		// retain the admission boundary independently of the displayed tail.
 		// This runs before width/height full-render branches so a resize coinciding
@@ -9330,7 +9539,35 @@ export class TUI extends Container {
 			const baselineTop = rebuiltViewport ? this.#nativeScrollbackViewportTop : this.#liveTailBaselineViewportTop;
 			const finalTop = naturalViewportTop;
 			if (anchoredBody) this.#liveOverlapEnd = overlapEnd(baselineTop);
-			if (finalTop > baselineTop) {
+			if (rebuiltViewport && offscreenTranscriptShift && this.#liveOverlapEnd > 0) {
+				this.#liveOverlapEnd = Math.max(0, this.#liveOverlapEnd + offscreenTranscriptShift.offset);
+			}
+			const shiftedTranscriptCommit =
+				rebuiltViewport && offscreenTranscriptShift
+					? {
+							start: Math.max(
+								0,
+								Math.min(
+									this.#nativeScrollbackViewportTop,
+									Math.min(previousTranscriptLineCount, this.#previousLines.length),
+								) + offscreenTranscriptShift.offset,
+							),
+							end: Math.min(finalTop, Math.min(nextTranscriptLineCount, newLines.length)),
+						}
+					: null;
+			if (shiftedTranscriptCommit) {
+				if (
+					shiftedTranscriptCommit.end > shiftedTranscriptCommit.start &&
+					!this.#commitSettledRowsToScrollback(
+						newLines,
+						width,
+						height,
+						shiftedTranscriptCommit.start,
+						shiftedTranscriptCommit.end,
+					)
+				)
+					return;
+			} else if (finalTop > baselineTop) {
 				if (!this.#commitSettledRowsToScrollback(newLines, width, height, baselineTop, finalTop)) return;
 			}
 			if (
@@ -9340,14 +9577,20 @@ export class TUI extends Container {
 				)
 			) {
 				this.#liveTailActive = false;
-				this.#scrollbackResumeViewportTop = baselineTop > finalTop ? baselineTop : undefined;
+				this.#scrollbackResumeViewportTop = shiftedTranscriptCommit
+					? undefined
+					: baselineTop > finalTop
+						? baselineTop
+						: undefined;
 				this.#foldedHistory = undefined;
 				// A reflowed snapshot is measured at the new width. Keeping
 				// its old length would misclassify the next reply as regrowth.
 				this.#durableLineCount = reflow ? newLines.length : Math.max(this.#durableLineCount, newLines.length);
 				this.#durableRenderedLines = newLines.slice();
 				this.#durableRawLines = rawLines.slice();
-				this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, finalTop);
+				this.#nativeScrollbackViewportTop = shiftedTranscriptCommit
+					? finalTop
+					: Math.max(this.#nativeScrollbackViewportTop, finalTop);
 				this.#nativeScrollbackAdmissionPending = false;
 				if (restartViewportRepaintPending) {
 					this.#restartDurableLineCount = 0;
@@ -9638,6 +9881,20 @@ export class TUI extends Container {
 		if (newLines.length < this.#previousLines.length && nextLiveViewportTop !== prevViewportTop) {
 			// Capture the previous frame before viewportRepaint commits the new frame.
 			const contractionPreviousLines = this.#previousLines;
+			if (offscreenTranscriptShift) {
+				const oldTranscriptEnd = Math.min(previousTranscriptLineCount, contractionPreviousLines.length);
+				const newTranscriptEnd = Math.min(nextTranscriptLineCount, newLines.length);
+				const commitStart = Math.max(
+					0,
+					Math.min(this.#nativeScrollbackViewportTop, oldTranscriptEnd) + offscreenTranscriptShift.offset,
+				);
+				const commitEnd = Math.min(nextLiveViewportTop, newTranscriptEnd);
+				if (
+					commitEnd > commitStart &&
+					!this.#commitSettledRowsToScrollback(newLines, width, height, commitStart, commitEnd)
+				)
+					return;
+			}
 			const repainted = viewportRepaint(
 				`content contraction changed viewport top (${prevViewportTop} -> ${nextLiveViewportTop})`,
 			);
@@ -9802,6 +10059,31 @@ export class TUI extends Container {
 		// the mutated off-screen prefix; the latest frame is updated below so each
 		// appended row is emitted exactly once.
 		if (firstChanged < prevViewportTop && appendedLines) {
+			if (offscreenTranscriptShift) {
+				const oldTranscriptEnd = Math.min(previousTranscriptLineCount, this.#previousLines.length);
+				const newTranscriptEnd = Math.min(nextTranscriptLineCount, newLines.length);
+				const oldNative = Math.min(this.#nativeScrollbackViewportTop, oldTranscriptEnd);
+				const finalTop = Math.max(0, newLines.length - height);
+				const commitStart = Math.max(0, oldNative + offscreenTranscriptShift.offset);
+				const commitEnd = Math.min(finalTop, newTranscriptEnd);
+				const reason = `offscreen transcript shifted (offset=${offscreenTranscriptShift.offset}, score=${offscreenTranscriptShift.score})`;
+				logRedraw(reason);
+				if (useViewportRepaintPath || retainedFrontierContraction) {
+					if (
+						commitEnd > commitStart &&
+						!this.#commitSettledRowsToScrollback(newLines, width, height, commitStart, commitEnd)
+					)
+						return;
+					if (!viewportRepaint(reason, finalTop)) return;
+					this.#durableLineCount = newLines.length;
+					this.#durableRenderedLines = newLines.slice();
+					this.#durableRawLines = rawLines.slice();
+					this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, finalTop);
+					return;
+				}
+				fullRender(true, reason);
+				return;
+			}
 			// A substitution above the viewport (a streaming status line, say) leaves
 			// every later row at its original index, so the visible suffix can still be
 			// committed. An insertion *inside* the off-screen prefix instead displaces
@@ -9881,6 +10163,33 @@ export class TUI extends Container {
 		}
 
 		if (firstChanged < prevViewportTop && !durableAppend) {
+			if (offscreenTranscriptShift) {
+				const oldTranscriptEnd = Math.min(previousTranscriptLineCount, this.#previousLines.length);
+				const newTranscriptEnd = Math.min(nextTranscriptLineCount, newLines.length);
+				const oldNative = Math.min(this.#nativeScrollbackViewportTop, oldTranscriptEnd);
+				const commitStart = Math.max(0, oldNative + offscreenTranscriptShift.offset);
+				const commitEnd = Math.min(naturalViewportTop, newTranscriptEnd);
+				const reason = `offscreen transcript shifted (offset=${offscreenTranscriptShift.offset}, score=${offscreenTranscriptShift.score})`;
+				logRedraw(reason);
+				if (this.#liveOverlapEnd > 0) {
+					this.#liveOverlapEnd = Math.max(0, this.#liveOverlapEnd + offscreenTranscriptShift.offset);
+				}
+				if (useViewportRepaintPath || retainedFrontierContraction) {
+					if (
+						commitEnd > commitStart &&
+						!this.#commitSettledRowsToScrollback(newLines, width, height, commitStart, commitEnd)
+					)
+						return;
+					if (!viewportRepaint(reason, naturalViewportTop)) return;
+					this.#durableLineCount = newLines.length;
+					this.#durableRenderedLines = newLines.slice();
+					this.#durableRawLines = rawLines.slice();
+					this.#nativeScrollbackViewportTop = naturalViewportTop;
+					return;
+				}
+				fullRender(true, reason);
+				return;
+			}
 			logRedraw(`firstChanged < viewportTop (${firstChanged} < ${prevViewportTop})`);
 			if (useViewportRepaintPath || retainedFrontierContraction) {
 				viewportRepaint(`firstChanged < viewportTop (${firstChanged} < ${prevViewportTop})`);
