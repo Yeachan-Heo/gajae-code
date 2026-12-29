@@ -113,6 +113,17 @@ async function plantCleanupEvidence(directory: string) {
 	}));
 }
 
+function watchDirectoryScans(roots: readonly string[]) {
+	const open = vi.spyOn(fs, "opendirSync");
+	const list = vi.spyOn(fs, "readdirSync");
+	const reap = vi.spyOn(fsp, "readdir");
+	const scans = () =>
+		[...open.mock.calls, ...list.mock.calls, ...reap.mock.calls]
+			.map(([target]) => path.resolve(String(target)))
+			.filter(target => roots.some(root => target === root || target.startsWith(`${root}${path.sep}`)));
+	return { scans, open, reap };
+}
+
 afterEach(() => {
 	vi.restoreAllMocks();
 	for (const store of stores.splice(0).reverse()) store.close();
@@ -304,9 +315,7 @@ describe.skipIf(process.platform !== "linux")("hosted artifact attempts", () => 
 		try {
 			const work = path.join(fixture.dirs.host, "artifact-work");
 			await plantCleanupEvidence(fixture.dirs.host);
-			const open = vi.spyOn(fs, "opendirSync");
-			const list = vi.spyOn(fs, "readdirSync");
-			const reap = vi.spyOn(fsp, "readdir");
+			const { scans } = watchDirectoryScans([fixture.dirs.host]);
 			const transaction = writer.publish(target.attemptId, slots);
 			const view = { ...fixture.target, generation: target.generation };
 			expect(inspectHostedWriterWork(view)).toMatchObject({
@@ -314,7 +323,7 @@ describe.skipIf(process.platform !== "linux")("hosted artifact attempts", () => 
 				attemptId: target.attemptId,
 				inspection: { status: "committed", transaction },
 			});
-			for (const spy of [open, list, reap]) expect(spy).not.toHaveBeenCalledWith(fixture.dirs.host);
+			expect(scans()).toEqual([]);
 			const proto = ManagedSessionDescendantStore.prototype;
 			const read = proto.readRangeExpectedSync;
 			let swapped = false;
@@ -344,13 +353,7 @@ describe.skipIf(process.platform !== "linux")("hosted artifact attempts", () => 
 		const roots = [fixture.dirs.host, fixture.dirs.witness, path.dirname(fixture.local)];
 		for (const key of ["host", "parent", "witness", "transcripts"] as const) fixture.target[key].close();
 		const evidence = (await Promise.all(roots.map(plantCleanupEvidence))).flat();
-		const open = vi.spyOn(fs, "opendirSync");
-		const list = vi.spyOn(fs, "readdirSync");
-		const reap = vi.spyOn(fsp, "readdir");
-		const scans = () =>
-			[...open.mock.calls, ...list.mock.calls, ...reap.mock.calls]
-				.map(([target]) => path.resolve(String(target)))
-				.filter(target => roots.some(root => target === root || target.startsWith(`${root}${path.sep}`)));
+		const { scans, open, reap } = watchDirectoryScans(roots);
 
 		const reopened: Fixture = {
 			...fixture,
