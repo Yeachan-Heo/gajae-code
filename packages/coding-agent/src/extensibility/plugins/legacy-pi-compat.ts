@@ -2,10 +2,10 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as url from "node:url";
-import type {
-	applyOwnerOnlyPathSecurity as applyOwnerOnlyPathSecurityFn,
-	verifyOwnerOnlyPathSecurityExpected as verifyOwnerOnlyPathSecurityExpectedFn,
-	verifyOwnerOnlyPathSecurity as verifyOwnerOnlyPathSecurityFn,
+import {
+	applyOwnerOnlyPathSecurity,
+	verifyOwnerOnlyPathSecurity,
+	verifyOwnerOnlyPathSecurityExpected,
 } from "@gajae-code/natives";
 import { isEnoent, postmortem } from "@gajae-code/utils";
 import {
@@ -13,21 +13,6 @@ import {
 	ownedTempRootTemplate,
 	resolveTempRoot,
 } from "../../gjc-runtime/owned-temp-root";
-
-interface LegacyPiCompatNativeBindings {
-	applyOwnerOnlyPathSecurity: typeof applyOwnerOnlyPathSecurityFn;
-	verifyOwnerOnlyPathSecurity: typeof verifyOwnerOnlyPathSecurityFn;
-	verifyOwnerOnlyPathSecurityExpected: typeof verifyOwnerOnlyPathSecurityExpectedFn;
-}
-
-let legacyPiCompatNativeBindingsCache: LegacyPiCompatNativeBindings | undefined;
-
-function getLegacyPiCompatNativeBindings(): LegacyPiCompatNativeBindings {
-	if (!legacyPiCompatNativeBindingsCache) {
-		legacyPiCompatNativeBindingsCache = require("@gajae-code/natives") as LegacyPiCompatNativeBindings;
-	}
-	return legacyPiCompatNativeBindingsCache;
-}
 
 // Canonical scope for in-process pi packages. Plugins published against any of
 // the aliased scopes below (mariozechner's original publish, earendil-works'
@@ -356,12 +341,7 @@ function retainMirrorRoot(root: PrivateMirrorRoot): void {
 }
 
 function assertPrivateMirrorRootWindows(root: PrivateMirrorRoot): void {
-	const verified = getLegacyPiCompatNativeBindings().verifyOwnerOnlyPathSecurityExpected(
-		root.path,
-		"directory",
-		root.dev,
-		root.ino,
-	);
+	const verified = verifyOwnerOnlyPathSecurityExpected(root.path, "directory", root.dev, root.ino);
 	if (verified?.ok !== true) throw new Error("Legacy extension mirror root changed or is no longer owner-private");
 }
 
@@ -376,7 +356,7 @@ async function assertPrivateMirrorRoot(root: PrivateMirrorRoot): Promise<void> {
 		throw new Error("Legacy extension mirror root changed or is no longer owner-private");
 	}
 	if (process.platform === "darwin") {
-		const verified = getLegacyPiCompatNativeBindings().verifyOwnerOnlyPathSecurity(root.path, "directory");
+		const verified = verifyOwnerOnlyPathSecurity(root.path, "directory");
 		if (verified?.ok !== true) {
 			throw new Error("Legacy extension mirror root changed or is no longer owner-private");
 		}
@@ -476,7 +456,7 @@ async function createPrivateMirrorRoot(): Promise<PrivateMirrorRoot> {
 	const rootPath = await fs.mkdtemp(ownedTempRootTemplate(tempRoot, "legacy_pi_mirrors"));
 	try {
 		if (process.platform === "win32") {
-			const applied = getLegacyPiCompatNativeBindings().applyOwnerOnlyPathSecurity(rootPath, "directory");
+			const applied = applyOwnerOnlyPathSecurity(rootPath, "directory");
 			if (applied?.ok !== true) throw new Error("Legacy extension mirror root is not owner-private");
 			const stat = await fs.lstat(rootPath, { bigint: true });
 			if (!stat.isDirectory() || stat.isSymbolicLink())
@@ -487,7 +467,7 @@ async function createPrivateMirrorRoot(): Promise<PrivateMirrorRoot> {
 		}
 		if (process.platform === "darwin") {
 			// Clear and verify any inherited extended ACLs before mirroring files under the root.
-			const applied = getLegacyPiCompatNativeBindings().applyOwnerOnlyPathSecurity(rootPath, "directory");
+			const applied = applyOwnerOnlyPathSecurity(rootPath, "directory");
 			if (applied?.ok !== true) throw new Error("Legacy extension mirror root is not owner-private");
 		} else {
 			await fs.chmod(rootPath, 0o700);
@@ -497,7 +477,7 @@ async function createPrivateMirrorRoot(): Promise<PrivateMirrorRoot> {
 		if (!stat.isDirectory() || stat.isSymbolicLink() || !ownedByCurrentUser || (stat.mode & 0o777n) !== 0o700n)
 			throw new Error("Legacy extension mirror root is not owner-private");
 		if (process.platform === "darwin") {
-			const verified = getLegacyPiCompatNativeBindings().verifyOwnerOnlyPathSecurity(rootPath, "directory");
+			const verified = verifyOwnerOnlyPathSecurity(rootPath, "directory");
 			if (verified?.ok !== true) throw new Error("Legacy extension mirror root is not owner-private");
 		}
 		return { path: rootPath, dev: stat.dev, ino: stat.ino };

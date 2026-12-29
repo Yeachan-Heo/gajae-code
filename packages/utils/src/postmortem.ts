@@ -8,7 +8,7 @@
 
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
-import type * as NodeInspector from "node:inspector";
+import inspector from "node:inspector";
 import * as path from "node:path";
 import { isMainThread } from "node:worker_threads";
 import {
@@ -471,12 +471,6 @@ function fatalErrorForLog(fatal: FatalDiagnostic): Error {
 // Main thread: full signal handling (SIGINT, SIGTERM, SIGHUP) + exceptions + exit
 // Worker thread: exit only (workers use self.addEventListener for exceptions)
 let inspectorOpened = false;
-let nodeInspectorModule: typeof NodeInspector | undefined;
-
-function getNodeInspector(): typeof NodeInspector {
-	nodeInspectorModule ??= require("node:inspector") as typeof NodeInspector;
-	return nodeInspectorModule;
-}
 
 /**
  * Operator-facing guidance carried by a typed error. A fatal record keeps the
@@ -1017,7 +1011,6 @@ if (isMainThread) {
 		.on("SIGUSR1", () => {
 			if (inspectorOpened) return;
 			inspectorOpened = true;
-			const inspector = getNodeInspector();
 			inspector.open(undefined, undefined, false);
 			const url = inspector.url();
 			safeStderrWrite(`Inspector opened: ${url}\n`);

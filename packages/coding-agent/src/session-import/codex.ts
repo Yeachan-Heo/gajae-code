@@ -3,25 +3,12 @@ import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type {
-	openRecoveryFsRoot as openRecoveryFsRootFn,
-	RecoveryFsFile,
-	RecoveryFsIdentity,
-	RecoveryFsRoot,
+import {
+	openRecoveryFsRoot,
+	type RecoveryFsFile,
+	type RecoveryFsIdentity,
+	type RecoveryFsRoot,
 } from "@gajae-code/natives";
-
-interface CodexImportNativeBindings {
-	openRecoveryFsRoot: typeof openRecoveryFsRootFn;
-}
-
-let codexImportNativeBindingsCache: CodexImportNativeBindings | undefined;
-
-function getCodexImportNativeBindings(): CodexImportNativeBindings {
-	if (!codexImportNativeBindingsCache) {
-		codexImportNativeBindingsCache = require("@gajae-code/natives") as CodexImportNativeBindings;
-	}
-	return codexImportNativeBindingsCache;
-}
 
 export const CODEX_PROVIDER_ID = "openai-codex";
 export const CODEX_CONVERTER_VERSION = 1;
@@ -409,7 +396,7 @@ function readCodexSessionTitles(codexHome: string): Map<string, string> {
 	let root: RecoveryFsRoot | undefined;
 	let file: RecoveryFsFile | undefined;
 	try {
-		root = getCodexImportNativeBindings().openRecoveryFsRoot(codexHome);
+		root = openRecoveryFsRoot(codexHome);
 		file = root.openFile("session_index.jsonl");
 		const initial = file.identity();
 		if (!initial.ok || !initial.identity) return new Map();
@@ -607,7 +594,7 @@ export async function discoverCodexSessions(
 				"Descriptor-relative Codex source authority is unavailable on this platform.",
 			);
 		try {
-			rootAuthority = getCodexImportNativeBindings().openRecoveryFsRoot(sessionsRoot);
+			rootAuthority = openRecoveryFsRoot(sessionsRoot);
 		} catch {
 			throw new CodexImportError("source_not_found", "discovery", "Codex sessions directory was not found.");
 		}

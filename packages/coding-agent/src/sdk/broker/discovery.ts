@@ -6,25 +6,12 @@ import type {
 	NativeBrokerRestartIntent,
 	NativeBrokerRestartIntentIdentity,
 	NativeRetainedBrokerPublication,
-	retainBrokerPublication as retainBrokerPublicationFn,
 } from "@gajae-code/natives";
+import { retainBrokerPublication as retainBrokerPublicationFn } from "@gajae-code/natives";
 import { BROKER_ARTIFACT_PATHS, canonicalServiceRootDigest } from "../service-artifact-paths";
 
 import { processIncarnation } from "./process-incarnation";
 import { assertSupportedStateVersion, SDK_STATE_VERSION } from "./state-version";
-
-interface BrokerDiscoveryNativeBindings {
-	retainBrokerPublication: typeof retainBrokerPublicationFn;
-}
-
-let brokerDiscoveryNativeBindingsCache: BrokerDiscoveryNativeBindings | undefined;
-
-function getBrokerDiscoveryNativeBindings(): BrokerDiscoveryNativeBindings {
-	if (!brokerDiscoveryNativeBindingsCache) {
-		brokerDiscoveryNativeBindingsCache = require("@gajae-code/natives") as BrokerDiscoveryNativeBindings;
-	}
-	return brokerDiscoveryNativeBindingsCache;
-}
 
 export type BrokerPublicationObservation = "owned" | "absent" | "replaced" | "ambiguous";
 export interface RetainedBrokerDiscovery {
@@ -234,7 +221,7 @@ function describeWithheldPublicationAuthority(agentDir: string): string | undefi
 
 function requireRetainedBrokerPublication(agentDir: string): NativeRetainedBrokerPublication {
 	try {
-		return getBrokerDiscoveryNativeBindings().retainBrokerPublication(agentDir);
+		return retainBrokerPublicationFn(agentDir);
 	} catch (error) {
 		// Fail closed exactly as before; only name the condition on the way out.
 		const obstruction = nativeRetainedObstruction(error);

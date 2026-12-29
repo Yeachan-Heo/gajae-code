@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { confinedSandboxKill as confinedSandboxKillFn } from "@gajae-code/natives";
+import { confinedSandboxKill } from "@gajae-code/natives";
 import { logger, postmortem } from "@gajae-code/utils";
 import { isProcessIncarnation, processIncarnation } from "../sdk/broker/process-incarnation";
 import {
@@ -13,19 +13,6 @@ import {
 	SYSTEM_READ_SUBPATHS,
 	WorkspaceConfinement,
 } from "./workspace-confine";
-
-interface ConfineSandboxNativeBindings {
-	confinedSandboxKill: typeof confinedSandboxKillFn;
-}
-
-let confineSandboxNativeBindingsCache: ConfineSandboxNativeBindings | undefined;
-
-function getConfineSandboxNativeBindings(): ConfineSandboxNativeBindings {
-	if (!confineSandboxNativeBindingsCache) {
-		confineSandboxNativeBindingsCache = require("@gajae-code/natives") as ConfineSandboxNativeBindings;
-	}
-	return confineSandboxNativeBindingsCache;
-}
 
 const UNSAFE_PROFILE_PATH = /[\u0000-\u001f"()#]/;
 
@@ -66,7 +53,7 @@ export function endConfinedContainerProcesses(dir: string): boolean {
 	const home = path.join(dir, "home");
 	if (!fs.existsSync(home)) return true;
 	try {
-		getConfineSandboxNativeBindings().confinedSandboxKill(home, dir);
+		confinedSandboxKill(home, dir);
 		return true;
 	} catch (error) {
 		logger.warn("Could not end the processes of a confined shell container", { dir, error: String(error) });

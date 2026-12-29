@@ -2,32 +2,17 @@ import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type {
-	exactUnlink as exactUnlinkFn,
-	linkNoReplacePath as linkNoReplacePathFn,
-	NativeExactFileIdentity,
-	NativeNoReplaceResult,
-	renameNoReplacePath as renameNoReplacePathFn,
+import {
+	exactUnlink,
+	linkNoReplacePath,
+	type NativeExactFileIdentity,
+	type NativeNoReplaceResult,
+	renameNoReplacePath,
 } from "@gajae-code/natives";
 import { compileGjcPluginBundle } from "./compiler";
 import { migrateGjcPluginEntries } from "./migration";
 import { gjcPluginProjectRoot, gjcPluginUserRoot } from "./paths";
 import { GjcPluginLoadError, type GjcPluginRegistry, type GjcPluginRegistryEntry, type GjcPluginScope } from "./types";
-
-interface GjcPluginRegistryNativeBindings {
-	exactUnlink: typeof exactUnlinkFn;
-	linkNoReplacePath: typeof linkNoReplacePathFn;
-	renameNoReplacePath: typeof renameNoReplacePathFn;
-}
-
-let gjcPluginRegistryNativeBindingsCache: GjcPluginRegistryNativeBindings | undefined;
-
-function getGjcPluginRegistryNativeBindings(): GjcPluginRegistryNativeBindings {
-	if (!gjcPluginRegistryNativeBindingsCache) {
-		gjcPluginRegistryNativeBindingsCache = require("@gajae-code/natives") as GjcPluginRegistryNativeBindings;
-	}
-	return gjcPluginRegistryNativeBindingsCache;
-}
 
 const REGISTRY_FILENAME = "registry.json";
 const LOCK_FILENAME = "registry.lock";
@@ -487,7 +472,7 @@ async function evictRegistryLock(lockPath: string, raw: string): Promise<boolean
 	const expectedHash = createHash("sha256").update(raw).digest("hex");
 	if (identity.sha256 !== expectedHash) return false;
 	await RegistryLockTestHooks.beforeEviction?.(lockPath, raw);
-	const result = getGjcPluginRegistryNativeBindings().exactUnlink(lockPath, {
+	const result = exactUnlink(lockPath, {
 		...identity,
 		quarantineName: `${LOCK_FILENAME}.evict-${process.pid}-${randomBytes(4).toString("hex")}`,
 	});
@@ -495,8 +480,7 @@ async function evictRegistryLock(lockPath: string, raw: string): Promise<boolean
 }
 
 function publishRegistryLock(stagingPath: string, lockPath: string): NativeNoReplaceResult {
-	const nativeBindings = getGjcPluginRegistryNativeBindings();
-	let result = nativeBindings.renameNoReplacePath(stagingPath, lockPath);
+	let result = renameNoReplacePath(stagingPath, lockPath);
 	if (
 		!result.ok &&
 		result.mutationState === "not_committed" &&
@@ -505,7 +489,7 @@ function publishRegistryLock(stagingPath: string, lockPath: string): NativeNoRep
 		// linkat is the no-overwrite fallback on filesystems without a
 		// no-replace rename. Both paths expose the complete token only after the
 		// atomic claim, so a crash cannot publish an empty or partial lock.
-		result = nativeBindings.linkNoReplacePath(stagingPath, lockPath);
+		result = linkNoReplacePath(stagingPath, lockPath);
 	}
 	return result;
 }

@@ -10,15 +10,15 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import type {
-	exactRemoveDirectoryTree as exactRemoveDirectoryTreeFn,
-	exactUnlinkDirect as exactUnlinkDirectFn,
-	exactUnlink as exactUnlinkFn,
-	NativeDirectoryTreeEntry,
-	NativeDirectoryTreeSnapshot,
-	renameNoReplacePathAsync as renameNoReplacePathAsyncFn,
-	renameNoReplacePath as renameNoReplacePathFn,
-	snapshotDirectoryTree as snapshotDirectoryTreeFn,
+import {
+	exactRemoveDirectoryTree,
+	exactUnlink,
+	exactUnlinkDirect,
+	type NativeDirectoryTreeEntry,
+	type NativeDirectoryTreeSnapshot,
+	renameNoReplacePath,
+	renameNoReplacePathAsync,
+	snapshotDirectoryTree,
 } from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
 import {
@@ -50,24 +50,6 @@ import {
 import { classifyNativePublishOutcome, mayCleanCurrentStaging } from "./internal/native-publish-outcome";
 import { writeExplicitOwnerOnlyTextSync } from "./session-storage";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
-
-interface ArtifactsNativeBindings {
-	exactRemoveDirectoryTree: typeof exactRemoveDirectoryTreeFn;
-	exactUnlink: typeof exactUnlinkFn;
-	exactUnlinkDirect: typeof exactUnlinkDirectFn;
-	renameNoReplacePath: typeof renameNoReplacePathFn;
-	renameNoReplacePathAsync: typeof renameNoReplacePathAsyncFn;
-	snapshotDirectoryTree: typeof snapshotDirectoryTreeFn;
-}
-
-let artifactsNativeBindingsCache: ArtifactsNativeBindings | undefined;
-
-function getArtifactsNativeBindings(): ArtifactsNativeBindings {
-	if (!artifactsNativeBindingsCache) {
-		artifactsNativeBindingsCache = require("@gajae-code/natives") as ArtifactsNativeBindings;
-	}
-	return artifactsNativeBindingsCache;
-}
 
 export interface ManagedOutputGeneration {
 	outputFilename: string;
@@ -872,7 +854,7 @@ export class ArtifactManager {
 
 	#inventory(directory = this.#dir): NativeDirectoryTreeSnapshot {
 		if (this.#store) return this.#store.captureTree("");
-		const result = getArtifactsNativeBindings().snapshotDirectoryTree(directory);
+		const result = snapshotDirectoryTree(directory);
 		if (!result.ok || !result.snapshot) throw new Error(result.code ?? "unsafe_staged_artifact");
 		const tree = result.snapshot;
 		if (tree.rootDev !== String(this.#issuedPathRoot?.dev) || tree.rootIno !== String(this.#issuedPathRoot?.ino))
@@ -989,12 +971,12 @@ export class ArtifactManager {
 				ino: canonicalFileId(initial.ino),
 			};
 			const outcome = classifyNativePublishOutcome(
-				await getArtifactsNativeBindings().renameNoReplacePathAsync(temporary, pathRoot.canonicalPath),
+				await renameNoReplacePathAsync(temporary, pathRoot.canonicalPath),
 			);
 			if (mayCleanCurrentStaging(outcome)) {
 				// Never remove a reused or populated name. A filesystem without
 				// exact detach support must retain the private directory instead.
-				const { snapshot, ok } = getArtifactsNativeBindings().snapshotDirectoryTree(temporary);
+				const { snapshot, ok } = snapshotDirectoryTree(temporary);
 				if (
 					ok &&
 					snapshot &&
@@ -1002,7 +984,7 @@ export class ArtifactManager {
 					snapshot.rootIno === String(pathRoot.ino) &&
 					snapshot.entries.every(entry => !entry.relativePath)
 				) {
-					const cleanup = getArtifactsNativeBindings().exactRemoveDirectoryTree(temporary, snapshot, {
+					const cleanup = exactRemoveDirectoryTree(temporary, snapshot, {
 						dev: parentRoot.dev,
 						ino: parentRoot.ino,
 					});
@@ -1294,7 +1276,7 @@ export class ArtifactManager {
 			if (!root) throw new Error("unsafe_staged_artifact");
 			const parent = fsSync.lstatSync(path.dirname(this.#dir), { bigint: true });
 			const quarantineName = `.retiring-${randomUUID()}`;
-			const result = getArtifactsNativeBindings().exactUnlink(this.#dir, {
+			const result = exactUnlink(this.#dir, {
 				directory: true,
 				dev: BigInt(root.dev),
 				ino: BigInt(root.ino),
@@ -1316,7 +1298,7 @@ export class ArtifactManager {
 					if (
 						current?.isDirectory() &&
 						(String(current.dev) !== root.dev || String(current.ino) !== root.ino) &&
-						getArtifactsNativeBindings().renameNoReplacePath(recovery, this.#dir).ok
+						renameNoReplacePath(recovery, this.#dir).ok
 					)
 						recovery = undefined;
 				}
@@ -1381,7 +1363,7 @@ export class ArtifactManager {
 				if (!held.isFile() || held.dev !== BigInt(file.dev) || held.ino !== BigInt(file.ino))
 					throw new Error("artifact_staging_inventory_changed");
 			}
-			const removed = getArtifactsNativeBindings().exactUnlinkDirect(pathname, {
+			const removed = exactUnlinkDirect(pathname, {
 				dev: BigInt(file.dev),
 				ino: BigInt(file.ino),
 				nlink: 1n,
@@ -1434,7 +1416,7 @@ export class ArtifactManager {
 					} finally {
 						fsSync.closeSync(recovery);
 					}
-					const restored = getArtifactsNativeBindings().renameNoReplacePath(retained, pathname);
+					const restored = renameNoReplacePath(retained, pathname);
 					if (!restored.ok)
 						throw new Error(`artifact_staging_inventory_changed; recovery: ${retained}`, { cause: restored });
 					throw new Error("artifact_staging_inventory_changed");

@@ -1,7 +1,7 @@
 import * as crypto from "node:crypto";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { verifyOwnerOnlyPathSecurity as verifyOwnerOnlyPathSecurityFn } from "@gajae-code/natives";
+import { verifyOwnerOnlyPathSecurity } from "@gajae-code/natives";
 import { sameProjectChildEnv } from "@gajae-code/utils/env";
 import { launchProjectDir, tmuxLaunchProjectEnv } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
@@ -36,20 +36,6 @@ import {
 	recordManagedOwnerChildExit,
 	type TerminalSignal,
 } from "./tmux-owner-isolation";
-
-interface ManagedOwnerSupervisorNativeBindings {
-	verifyOwnerOnlyPathSecurity: typeof verifyOwnerOnlyPathSecurityFn;
-}
-
-let managedOwnerSupervisorNativeBindingsCache: ManagedOwnerSupervisorNativeBindings | undefined;
-
-function getManagedOwnerSupervisorNativeBindings(): ManagedOwnerSupervisorNativeBindings {
-	if (!managedOwnerSupervisorNativeBindingsCache) {
-		managedOwnerSupervisorNativeBindingsCache =
-			require("@gajae-code/natives") as ManagedOwnerSupervisorNativeBindings;
-	}
-	return managedOwnerSupervisorNativeBindingsCache;
-}
 
 export const MANAGED_OWNER_SUPERVISOR_ARG = "--internal-managed-owner-supervisor";
 export const MANAGED_OWNER_CHILD_TOKEN_ENV = "GJC_MANAGED_OWNER_CHILD_TOKEN";
@@ -134,8 +120,7 @@ async function managedOwnerProcessProvenance(pid: number): Promise<string | null
 async function writeDurableExclusive(file: string, value: object): Promise<void> {
 	const root = path.dirname(file);
 	const assertSafe = () => {
-		if (!getManagedOwnerSupervisorNativeBindings().verifyOwnerOnlyPathSecurity(root, "directory").ok)
-			throw new Error("managed_owner_storage_unsafe");
+		if (!verifyOwnerOnlyPathSecurity(root, "directory").ok) throw new Error("managed_owner_storage_unsafe");
 	};
 	assertSafe();
 	const authority = prepareManagedDirectoryRoot(root);
@@ -197,8 +182,7 @@ async function superviseManagedOwner(command: string[]): Promise<void> {
 	process.on("SIGTERM", captureEarlySigterm);
 	const supervisorStartTime = await managedOwnerProcessProvenance(process.pid);
 	if (!supervisorStartTime) throw new Error("managed_owner_supervisor_start_time_unavailable");
-	if (!getManagedOwnerSupervisorNativeBindings().verifyOwnerOnlyPathSecurity(root, "directory").ok)
-		throw new Error("managed_owner_storage_unsafe");
+	if (!verifyOwnerOnlyPathSecurity(root, "directory").ok) throw new Error("managed_owner_storage_unsafe");
 	const childToken = crypto.randomUUID();
 	const redactCommand = process.env[MANAGED_OWNER_REDACT_COMMAND_ENV] === "1";
 	const binding: ManagedOwnerBinding = {

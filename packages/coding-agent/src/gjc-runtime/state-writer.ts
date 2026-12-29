@@ -4,7 +4,7 @@ import { constants as fsConstants, type Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { flushDirectoryEntryPath as flushDirectoryEntryPathFn } from "@gajae-code/natives";
+import { flushDirectoryEntryPath } from "@gajae-code/natives";
 import { sanitizeDisplayLine } from "@gajae-code/utils/sanitize-text";
 import { type FileLockOptions, withFileLock } from "../config/file-lock";
 import { captureManagedFileNoFollowBounded } from "../sdk/session-readonly/inspection";
@@ -24,19 +24,6 @@ import {
 	transactionJournalPath as layoutTransactionJournalPath,
 } from "./session-layout";
 import { RequiredOnWriteEnvelopeSchema } from "./state-schema";
-
-interface StateWriterNativeBindings {
-	flushDirectoryEntryPath: typeof flushDirectoryEntryPathFn;
-}
-
-let stateWriterNativeBindingsCache: StateWriterNativeBindings | undefined;
-
-function getStateWriterNativeBindings(): StateWriterNativeBindings {
-	if (!stateWriterNativeBindingsCache) {
-		stateWriterNativeBindingsCache = require("@gajae-code/natives") as StateWriterNativeBindings;
-	}
-	return stateWriterNativeBindingsCache;
-}
 
 /**
  * Sole sanctioned project `.gjc/**` writer module (gate G1).
@@ -928,7 +915,7 @@ async function flushWindowsPublicationDirectory(directoryPath: string): Promise<
 		await hook(directoryPath);
 		return;
 	}
-	const result = getStateWriterNativeBindings().flushDirectoryEntryPath(directoryPath);
+	const result = flushDirectoryEntryPath(directoryPath);
 	if (!result.ok) {
 		throw new Error(`durable publication directory barrier failed: ${result.code ?? "io_error"}`);
 	}
