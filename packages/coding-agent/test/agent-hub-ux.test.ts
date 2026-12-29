@@ -1,6 +1,6 @@
 import { beforeAll, expect, test } from "bun:test";
 import type { AgentEvent } from "@gajae-code/agent-core";
-import { type MouseEvent, visibleWidth } from "@gajae-code/tui";
+import { DEFAULT_WHEEL_LINES, type MouseEvent, visibleWidth } from "@gajae-code/tui";
 import { Settings } from "../src/config/settings";
 import type { JobsOverlayController } from "../src/modes/components/jobs-overlay";
 import { SessionHub } from "../src/modes/components/session-hub";
@@ -932,5 +932,194 @@ test("session view keeps the main-style composer field visible with read-only st
 		expect(finished).not.toContain("Steer done · Task");
 	} finally {
 		await f.dispose();
+	}
+});
+
+test("wheel scrolls the wide Sessions preview transcript without moving roster focus or selection", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		f.children.get("beta")!.read = async () => ({
+			entries: Array.from({ length: 40 }, (_, i) => ({
+				id: `beta-${i}`,
+				text: JSON.stringify({ role: "assistant", body: `beta line ${i}` }),
+			})),
+			truncated: false,
+			retentionGap: false,
+		});
+		f.keys("j");
+		await flush();
+		const before = f.view(120, 36);
+		expect(before).toContain("beta line 39");
+		expect(before).toContain("FOLLOW");
+		expect(f.sessions.onRoster).toBe(true);
+		const offset = f.sessions.captureView().scrollOffset;
+		const selectedEntry = f.sessions.selectedEntryId;
+		const rosterKey = f.sessions.rosterSelectionKey;
+		f.hub.handleMouse({
+			kind: "wheel",
+			direction: -1,
+			x: 100,
+			y: 10,
+			localX: 100,
+			localY: 10,
+		} as MouseEvent);
+		expect(f.sessions.onRoster).toBe(true);
+		expect(f.sessions.rosterSelectionKey).toBe(rosterKey);
+		expect(f.sessions.selectedEntryId).toBe(selectedEntry);
+		expect(f.sessions.followingTail).toBe(false);
+		expect(f.sessions.captureView().scrollOffset).toBe(offset - DEFAULT_WHEEL_LINES);
+		const after = f.view(120, 36);
+		expect(after).not.toContain("FOLLOW");
+		expect(after).not.toBe(before);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("wheel scrolls a focused Sessions transcript in wide and narrow layouts", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		f.children.get("alpha")!.read = async () => ({
+			entries: Array.from({ length: 40 }, (_, i) => ({
+				id: `alpha-${i}`,
+				text: JSON.stringify({ role: "assistant", body: `alpha line ${i}` }),
+			})),
+			truncated: false,
+			retentionGap: false,
+		});
+		f.focus(f.alpha.handle);
+		await flush();
+		expect(f.view(120, 36)).toContain("alpha line 39");
+		const selectedEntry = f.sessions.selectedEntryId;
+		const wideOffset = f.sessions.captureView().scrollOffset;
+		f.hub.handleMouse({
+			kind: "wheel",
+			direction: -1,
+			x: 100,
+			y: 10,
+			localX: 100,
+			localY: 10,
+		} as MouseEvent);
+		expect(f.sessions.captureView().scrollOffset).toBe(wideOffset - DEFAULT_WHEEL_LINES);
+		expect(f.sessions.selectedEntryId).toBe(selectedEntry);
+		f.view(80, 24);
+		const narrowOffset = f.sessions.captureView().scrollOffset;
+		f.hub.handleMouse({
+			kind: "wheel",
+			direction: -1,
+			x: 40,
+			y: 10,
+			localX: 40,
+			localY: 10,
+		} as MouseEvent);
+		expect(f.sessions.captureView().scrollOffset).toBe(Math.max(0, narrowOffset - DEFAULT_WHEEL_LINES));
+		expect(f.sessions.selectedEntryId).toBe(selectedEntry);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("wheel over the Sessions roster never scrolls the preview", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		f.children.get("beta")!.read = async () => ({
+			entries: Array.from({ length: 40 }, (_, i) => ({
+				id: `beta-${i}`,
+				text: JSON.stringify({ role: "assistant", body: `beta line ${i}` }),
+			})),
+			truncated: false,
+			retentionGap: false,
+		});
+		f.keys("j");
+		await flush();
+		const before = f.view(120, 36);
+		expect(before).toContain("beta line 39");
+		const offset = f.sessions.captureView().scrollOffset;
+		f.hub.handleMouse({
+			kind: "wheel",
+			direction: -1,
+			x: 5,
+			y: 10,
+			localX: 5,
+			localY: 10,
+		} as MouseEvent);
+		expect(f.sessions.captureView().scrollOffset).toBe(offset);
+		expect(f.sessions.followingTail).toBe(true);
+		expect(f.view(120, 36)).toBe(before);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("wheel scrolls the Jobs list and IRC history", async () => {
+	const jobs = {
+		...EMPTY_JOBS_SNAPSHOT,
+		foldedJobs: Array.from({ length: 16 }, (_, i) => ({
+			id: `j${i}`,
+			kind: "bash",
+			label: `Job ${String(i).padStart(2, "0")}`,
+			generation: "g",
+			status: "completed",
+			backgrounded: true,
+			deliveryState: "delivered",
+		})),
+	};
+	const jobsFixture = await fixture({ withTasks: false, initial: "Jobs", jobs });
+	try {
+		const before = jobsFixture.view(120, 36).split("\n");
+		const firstJob = before.find(line => line.includes("Job 00"))!;
+		const marker = firstJob.slice(0, firstJob.indexOf("bash"));
+		expect(marker.trim().length).toBeGreaterThan(0);
+		jobsFixture.hub.handleMouse({
+			kind: "wheel",
+			direction: 1,
+			x: 50,
+			y: 10,
+			localX: 50,
+			localY: 10,
+		} as MouseEvent);
+		const after = jobsFixture.view(120, 36).split("\n");
+		const moved = after.find(line => line.includes("Job 03"))!;
+		expect(moved.slice(0, moved.indexOf("bash"))).toBe(marker);
+		expect(after.find(line => line.includes("Job 00"))!.slice(0, firstJob.indexOf("bash"))).not.toBe(
+			marker,
+		);
+	} finally {
+		await jobsFixture.dispose();
+	}
+	const ircFixture = await fixture({ withTasks: false, initial: "IRC" });
+	try {
+		for (let i = 0; i < 40; i++)
+			ircFixture.ledger.observe({
+				observationId: String(i),
+				text: `검토 ${i}`,
+				timestamp: 1,
+				from: "alpha",
+				to: "beta",
+				kind: "incoming",
+			});
+		expect(ircFixture.view(80, 24)).toContain("검토 39");
+		ircFixture.hub.handleMouse({
+			kind: "wheel",
+			direction: -1,
+			x: 40,
+			y: 10,
+			localX: 40,
+			localY: 10,
+		} as MouseEvent);
+		const scrolled = ircFixture.view(80, 24);
+		expect(scrolled).toContain("검토 30");
+		expect(scrolled).not.toContain("검토 39");
+		ircFixture.hub.handleMouse({
+			kind: "wheel",
+			direction: 1,
+			x: 40,
+			y: 10,
+			localX: 40,
+			localY: 10,
+		} as MouseEvent);
+		expect(ircFixture.view(80, 24)).toContain("검토 39");
+	} finally {
+		await ircFixture.dispose();
 	}
 });
