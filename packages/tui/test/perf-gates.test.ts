@@ -51,7 +51,10 @@ describe("performance gates (structural, always on)", () => {
 		expect(r.metrics.rss.heapReturnBytes).not.toBeNull();
 		expect(r.metrics.rss.returnWithinBaselineFraction).not.toBeNull();
 		expect(r.metrics.helperStats.renderTree?.count ?? 0).toBeGreaterThan(0);
-		expect(r.metrics.helperStats["text.visibleWidth"]?.count ?? 0).toBeGreaterThan(0);
+		expect(
+			(r.metrics.helperStats["text.visibleWidth"]?.count ?? 0) +
+				(r.metrics.helperStats["text.visibleWidths"]?.count ?? 0),
+		).toBeGreaterThan(0);
 		expect(r.metrics.repaintStorms).toBe(PERF_GATES.repaintStormsMax);
 	}, 60000);
 
