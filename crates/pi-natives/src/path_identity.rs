@@ -4030,14 +4030,23 @@ pub(crate) mod platform {
 		} else {
 			flags |= libc::O_NONBLOCK;
 		}
+		#[cfg_attr(
+			not(target_os = "macos"),
+			allow(unused_mut, reason = "mutated only inside macOS ACL retry block below")
+		)]
 		// SAFETY: current is retained, name is validated and NUL-terminated, and
 		// O_NOFOLLOW rejects symlinks.
-		#[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
 		let mut target_fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
 		if target_fd < 0 {
-			#[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+			#[cfg_attr(
+				not(target_os = "macos"),
+				allow(unused_mut, reason = "mutated only inside macOS ACL retry block below")
+			)]
 			let mut open_error = std::io::Error::last_os_error();
-			#[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+			#[cfg_attr(
+				not(target_os = "macos"),
+				allow(unused_mut, reason = "mutated only inside macOS ACL retry block below")
+			)]
 			let mut probed = false;
 			#[cfg(target_os = "macos")]
 			if !is_directory
