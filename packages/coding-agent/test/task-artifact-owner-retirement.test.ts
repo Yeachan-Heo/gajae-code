@@ -14,6 +14,7 @@ import {
 	captureOwnerTreeIfPresent,
 	captureTaskArtifactOwnerDeletionEvidence,
 	newSessionRootReaderStore,
+	TaskArtifactOwnerAccessTestHooks,
 } from "../src/session/internal/task-artifact-owner-access";
 import {
 	immutableDeletionEvidence,
@@ -511,6 +512,39 @@ describe("task artifact owner native retirement", () => {
 		expect(() => verifyTaskArtifactOwnerPhysicalRetirement(fixture.context, fixture.evidence, uncertain)).toThrow(
 			"task_artifact_owner_physical_retirement_unverified",
 		);
+	});
+
+	it("refuses native retirement when persisted evidence volume provenance differs from the live volume", async () => {
+		const fixture = await makeOwnerFixture();
+		const evidence = immutableDeletionEvidence(
+			fixture.evidence.sessionId,
+			fixture.evidence.locator,
+			fixture.evidence.parentIdentity,
+			fixture.evidence.treeSnapshot,
+			"\\\\?\\volume{11111111-2222-3333-4444-555555555555}",
+		);
+		const liveVolume = "\\\\?\\volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}";
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = fs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: `${liveVolume}\\owner`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		try {
+			const outcome = retireTaskArtifactOwner(fixture.context, evidence);
+			expect(outcome.kind).toBe("uncertain");
+			if (outcome.kind !== "uncertain") return;
+			expect(outcome.reason).toBe("task_artifact_owner_volume_identity_changed");
+			expect(fs.existsSync(fixture.ownerPath)).toBe(true);
+		} finally {
+			TaskArtifactOwnerAccessTestHooks.platform = undefined;
+			TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = undefined;
+		}
 	});
 
 	it("does not treat canonical absence or historical payloadDurable as physical or fresh payload proof", async () => {

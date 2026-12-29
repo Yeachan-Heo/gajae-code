@@ -60,6 +60,7 @@ export function canonicalDeviceId(value: bigint, platform: NodeJS.Platform = pro
  */
 export function canonicalPersistedDeviceId(value: bigint, platform: NodeJS.Platform = process.platform): bigint {
 	if (platform !== "win32") return canonicalFileId(value);
+	if (value > U64_MAX || value < -I64_ABS_MIN) throw new Error("file_identity_out_of_range");
 	if (value >= 0n && value < 1n << 32n) return value;
 	if (value >= (1n << 64n) - (1n << 31n)) return BigInt.asUintN(32, value);
 	return canonicalDeviceId(value, platform);

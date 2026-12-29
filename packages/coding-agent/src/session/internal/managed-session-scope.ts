@@ -164,7 +164,10 @@ import {
 	taskArtifactOwnerTranscriptResult as taskArtifactOwnerTranscriptResultInternal,
 } from "./managed-task-owner-cleanup";
 import { attemptSessionClaim, claimRefusal, resolveSessionOwnership } from "./session-claim-set";
-import { captureTaskArtifactOwnerDeletionEvidence } from "./task-artifact-owner-access";
+import {
+	captureTaskArtifactOwnerDeletionEvidence,
+	verifiedLegacyWindowsOwnerEvidenceRebind,
+} from "./task-artifact-owner-access";
 import { taskArtifactOwnerLocatorFromTranscriptBytes } from "./task-artifact-owner-transcript";
 
 export interface ManagedGcProtocolPathIdentity {
@@ -2519,9 +2522,40 @@ function sameWindowsOwnerLocatorRebind(
 	}
 	return directoryIdentity.dev === evidenceDev;
 }
+function rebindWindowsOwnerEvidence(
+	ownerContext: TaskArtifactOwnerStorageContext,
+	sessionId: string,
+	persistedEvidence: TaskArtifactOwnerDeletionEvidence,
+	persistedDevice: bigint,
+	liveDevice: bigint,
+	verifiedVolumeGuid: string,
+	platform: NodeJS.Platform,
+): TaskArtifactOwnerDeletionEvidence {
+	if (persistedEvidence.volumeGuid === undefined) {
+		const legacy = verifiedLegacyWindowsOwnerEvidenceRebind(
+			ownerContext,
+			sessionId,
+			persistedEvidence,
+			persistedDevice,
+			liveDevice,
+			verifiedVolumeGuid,
+		);
+		if (!legacy) throw new Error("task_artifact_owner_evidence_volume_mismatch");
+		return legacy;
+	}
+	return rebindTaskArtifactOwnerDeletionEvidence(
+		persistedEvidence,
+		persistedDevice,
+		liveDevice,
+		platform,
+		verifiedVolumeGuid,
+	);
+}
+
 function rebindWindowsRetirementTarget(
 	scope: ManagedScope,
 	target: ManagedGcSessionRetirementReceipt,
+	ownerContext: TaskArtifactOwnerStorageContext,
 ): ManagedGcSessionRetirementReceipt {
 	if (managedScopePlatform(scope) !== "win32") return target;
 	let live: ManagedGcSessionRetirementTarget;
@@ -2534,9 +2568,9 @@ function rebindWindowsRetirementTarget(
 			persistedEvidence.volumeGuid === undefined
 				? undefined
 				: windowsVolumeGuidFromCanonicalPath(persistedEvidence.volumeGuid);
-		if (persistedVolumeGuid === undefined) return target;
 		const scopeIdentity = managedDirectoryIdentityForScope(scope);
-		if (scopeIdentity.volumeGuid !== persistedVolumeGuid) return target;
+		if (scopeIdentity.volumeGuid === undefined) return target;
+		if (persistedVolumeGuid !== undefined && scopeIdentity.volumeGuid !== persistedVolumeGuid) return target;
 		const transcriptDirectory = path.dirname(target.transcriptPath);
 		let directoryStat: fs.BigIntStats;
 		try {
@@ -2551,21 +2585,26 @@ function rebindWindowsRetirementTarget(
 			managedScopePlatform(scope),
 			ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
 		);
-		if (directoryIdentity.volumeGuid !== persistedVolumeGuid) return target;
-		const persistedDevice = canonicalPersistedDeviceId(
-			BigInt(persistedEvidence.locator.directoryDev),
-			managedScopePlatform(scope),
-		);
-		const liveDevice = canonicalPersistedDeviceId(directoryIdentity.dev, managedScopePlatform(scope));
+		if (directoryIdentity.volumeGuid !== scopeIdentity.volumeGuid) return target;
+		const platform = managedScopePlatform(scope);
+		let persistedDevice: bigint;
+		try {
+			persistedDevice = canonicalPersistedDeviceId(BigInt(persistedEvidence.locator.directoryDev), platform);
+		} catch {
+			return target;
+		}
+		const liveDevice = canonicalPersistedDeviceId(directoryIdentity.dev, platform);
 		if (persistedDevice === liveDevice) return target;
 		let evidence: TaskArtifactOwnerDeletionEvidence;
 		try {
-			evidence = rebindTaskArtifactOwnerDeletionEvidence(
+			evidence = rebindWindowsOwnerEvidence(
+				ownerContext,
+				target.sessionId,
 				persistedEvidence,
 				persistedDevice,
 				liveDevice,
-				managedScopePlatform(scope),
 				scopeIdentity.volumeGuid,
+				platform,
 			);
 		} catch {
 			throw new Error("task_artifact_owner_continuation_evidence_mismatch");
@@ -2606,12 +2645,14 @@ function rebindWindowsRetirementTarget(
 	let evidence = persistedEvidence;
 	if (persistedDevice !== liveDevice) {
 		try {
-			evidence = rebindTaskArtifactOwnerDeletionEvidence(
+			evidence = rebindWindowsOwnerEvidence(
+				ownerContext,
+				target.sessionId,
 				persistedEvidence,
 				persistedDevice,
 				liveDevice,
-				managedScopePlatform(scope),
 				scopeIdentity.volumeGuid,
+				managedScopePlatform(scope),
 			);
 		} catch {
 			throw new Error("task_artifact_owner_continuation_evidence_mismatch");
@@ -2813,13 +2854,36 @@ function parseManagedGcReceiptFile(
 		path.dirname(target.transcriptPath),
 		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
 	);
+	const platform = managedScopePlatform(scope);
+	const verifiedVolumeGuid =
+		platform === "win32" &&
+		scopeIdentity.volumeGuid !== undefined &&
+		transcriptVolumeGuid === scopeIdentity.volumeGuid
+			? scopeIdentity.volumeGuid
+			: undefined;
 	return parseManagedGcRetirementReceipt(
 		value,
 		scopeDigest(scope.platform, scope.canonicalCwd),
 		ownerContext,
 		target,
-		managedScopePlatform(scope),
-		{ scopeVolumeGuid: scopeIdentity.volumeGuid, transcriptVolumeGuid },
+		platform,
+		{
+			scopeVolumeGuid: scopeIdentity.volumeGuid,
+			transcriptVolumeGuid,
+			...(verifiedVolumeGuid === undefined
+				? {}
+				: {
+						rebindLegacyEvidence: (evidence, oldDevice, newDevice) =>
+							verifiedLegacyWindowsOwnerEvidenceRebind(
+								ownerContext,
+								target.sessionId,
+								evidence,
+								oldDevice,
+								newDevice,
+								verifiedVolumeGuid,
+							),
+					}),
+		},
 	);
 }
 function targetFromPreparedRecord(value: unknown, transcriptPath: string): ManagedGcSessionRetirementTarget {
@@ -2903,7 +2967,7 @@ function readManagedGcPreparedAuthority(
 		managedScopePlatform(scope),
 	);
 	if (prepared.state !== "prepared") throw new Error("task_artifact_owner_continuation_state_missing");
-	return rebindWindowsRetirementTarget(scope, prepared);
+	return rebindWindowsRetirementTarget(scope, prepared, ownerContext);
 }
 function assertSameManagedGcImmutableAuthority(
 	prepared: ManagedGcSessionRetirementReceipt,

@@ -270,7 +270,7 @@ function installWindowsOwnerHooks(): void {
 }
 
 async function serialRenumberedFixture(
-	mode: "missing" | "prepared" | "legacy",
+	mode: "missing" | "prepared" | "legacy" | "legacy-artifacts-removed",
 ): Promise<Fixture & { readonly oldLocator: TaskArtifactOwnerLocator }> {
 	installWindowsOwnerHooks();
 	const fixture = makeFixture();
@@ -309,16 +309,15 @@ async function serialRenumberedFixture(
 			}),
 		},
 	});
-	if (mode === "legacy") {
+	if (mode === "legacy" || mode === "legacy-artifacts-removed") {
 		const { volumeGuid: _volumeGuid, ...legacyFields } = oldEvidence;
 		oldEvidence = parseTaskArtifactOwnerDeletionEvidence(legacyFields);
 	}
 	if (mode !== "missing") {
 		const stat = fs.lstatSync(fixture.transcriptPath, { bigint: true });
 		const bytes = Buffer.from(await Bun.file(fixture.transcriptPath).arrayBuffer());
-		const record = {
+		const common = {
 			schemaVersion: 1,
-			state: "prepared",
 			scope: scopeDigest(fixture.scope.platform, fixture.scope.canonicalCwd),
 			transcriptPath: fixture.transcriptPath,
 			sessionId: fixture.sessionId,
@@ -337,14 +336,25 @@ async function serialRenumberedFixture(
 			.createHash("sha256")
 			.update(path.resolve(fixture.transcriptPath), "utf8")
 			.digest("hex");
-		const recordPath = path.join(
+		const receiptsDirectory = path.join(
 			managedInternalDirectory(fixture.scope),
 			MANAGED_RECEIPTS_DIRECTORY,
 			MANAGED_SESSION_BINDING_FILE,
-			`gc-retirement-${transcriptKey}-prepared.json`,
 		);
-		await Bun.write(recordPath, `${JSON.stringify(record)}\n`);
+		const recordPath = path.join(receiptsDirectory, `gc-retirement-${transcriptKey}-prepared.json`);
+		await Bun.write(recordPath, `${JSON.stringify({ ...common, state: "prepared" })}\n`);
 		fs.chmodSync(recordPath, 0o600);
+		if (mode === "legacy-artifacts-removed") {
+			const artifactsRemovedPath = path.join(
+				receiptsDirectory,
+				`gc-retirement-${transcriptKey}-artifacts_removed.json`,
+			);
+			await Bun.write(
+				artifactsRemovedPath,
+				`${JSON.stringify({ ...common, state: "artifacts_removed", artifactsRemoved: true })}\n`,
+			);
+			fs.chmodSync(artifactsRemovedPath, 0o600);
+		}
 	}
 	return { ...fixture, oldLocator };
 }
@@ -831,16 +841,21 @@ describe("managed task-artifact owner cleanup", () => {
 		expect(result.kind).not.toBe("error");
 	});
 
-	it("refuses a legacy Windows receipt without volume provenance across a serial renumber", async () => {
-		const fixture = await serialRenumberedFixture("legacy");
+	it.each([
+		"legacy",
+		"legacy-artifacts-removed",
+	] as const)("reauthorizes a legacy Windows receipt with live volume provenance across a serial renumber (receipt=%s)", async mode => {
+		const fixture = await serialRenumberedFixture(mode);
 		const result = await deleteManagedSessionCandidate(
 			fixture.scope,
 			candidateFor(fixture.scope, fixture.transcriptPath),
 		);
-		expect(result.kind).not.toBe("deleted");
-		expect(result.kind).not.toBe("already_deleted");
-		expect(fs.existsSync(fixture.transcriptPath)).toBe(true);
-		expect(fs.existsSync(fixture.ownerPath)).toBe(true);
+		expect(result.kind).not.toBe("error");
+		const receipt = await ownerReceipt(fixture);
+		if (!receipt) throw new Error("legacy_receipt_missing");
+		expect(receipt.taskArtifactOwnerLocator.directoryDev).toBe(fixture.locator.directoryDev);
+		expect(receipt.taskArtifactOwnerDeletionEvidence.locator.directoryDev).toBe(fixture.locator.directoryDev);
+		expect(receipt.taskArtifactOwnerDeletionEvidence.volumeGuid).toBe(WINDOWS_VOLUME_GUID.toLowerCase());
 	});
 
 	it("reconciles a legacy Windows receipt with the live capture volume GUID on the same volume", async () => {

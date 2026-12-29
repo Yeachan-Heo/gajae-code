@@ -146,6 +146,15 @@ function validateTarget(
 export interface ManagedGcWindowsVolumeIdentity {
 	readonly scopeVolumeGuid: string | undefined;
 	readonly transcriptVolumeGuid: string | undefined;
+	/**
+	 * Controlled legacy-evidence rebind supplied by a caller that has verified
+	 * same-volume continuity and live owner-tree lineage.
+	 */
+	readonly rebindLegacyEvidence?: (
+		evidence: TaskArtifactOwnerDeletionEvidence,
+		oldDevice: bigint,
+		newDevice: bigint,
+	) => TaskArtifactOwnerDeletionEvidence | undefined;
 }
 
 export function parseManagedGcRetirementReceipt(
@@ -244,18 +253,30 @@ export function parseManagedGcRetirementReceipt(
 		throw new Error("task_artifact_owner_continuation_evidence_corrupt");
 	}
 	const persistedEvidence = evidence;
-	const evidenceRebound = reboundWindowsDev && persistedEvidence.volumeGuid !== undefined;
-	if (evidenceRebound) {
-		try {
-			evidence = rebindTaskArtifactOwnerDeletionEvidence(
+	let evidenceRebound = false;
+	if (reboundWindowsDev) {
+		if (persistedEvidence.volumeGuid !== undefined) {
+			try {
+				evidence = rebindTaskArtifactOwnerDeletionEvidence(
+					persistedEvidence,
+					identity.dev,
+					normalizedTargetIdentity.dev,
+					platform,
+					verifiedScopeVolumeGuid!,
+				);
+				evidenceRebound = true;
+			} catch {
+				throw new Error("task_artifact_owner_continuation_evidence_corrupt");
+			}
+		} else if (windowsVolumeIdentity?.rebindLegacyEvidence) {
+			const legacyRebound = windowsVolumeIdentity.rebindLegacyEvidence(
 				persistedEvidence,
 				identity.dev,
 				normalizedTargetIdentity.dev,
-				platform,
-				verifiedScopeVolumeGuid!,
 			);
-		} catch {
-			throw new Error("task_artifact_owner_continuation_evidence_corrupt");
+			if (!legacyRebound) throw new Error("task_artifact_owner_continuation_evidence_corrupt");
+			evidence = legacyRebound;
+			evidenceRebound = true;
 		}
 	}
 	if (evidence.sessionId !== target.sessionId || JSON.stringify(evidence.locator) !== JSON.stringify(targetLocator))

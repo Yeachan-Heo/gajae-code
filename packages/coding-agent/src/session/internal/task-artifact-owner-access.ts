@@ -21,7 +21,9 @@ import {
 	ownerIdForSession,
 	ownerRelativePath,
 	parseTaskArtifactOwnerLocator,
+	rebindLegacyTaskArtifactOwnerDeletionEvidence,
 	sameOwnerParentIdentity,
+	sameTaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerLocator,
 	type TaskArtifactOwnerParentIdentity,
@@ -204,17 +206,22 @@ function resolveOwnerLocatorManifest(
 	const platform = ownerPlatform();
 	const locatorMatchesLive = persistedOwnerDeviceMatchesSerial(captured.dev, locator.directoryDev, platform);
 	const manifestMatchesLive = persistedOwnerDeviceMatchesSerial(captured.dev, manifest.directoryDev, platform);
-	if (!locatorMatchesLive || !manifestMatchesLive) {
-		if (platform !== "win32") throw new Error("task_artifact_owner_manifest_mismatch");
+	if (platform === "win32" && manifest.directoryVolumeGuid !== undefined) {
+		// A persisted volume GUID is authoritative even when the numeric serial and
+		// file ID still match: a restored or cloned volume can collide numerically.
 		const observed = observeOwnerVolumeIdentity(context, ownerPath);
 		if (
 			!observed ||
 			observed.dev.toString() !== captured.dev ||
 			observed.ino.toString() !== captured.ino ||
-			manifest.directoryVolumeGuid === undefined ||
 			manifest.directoryVolumeGuid !== observed.volumeGuid
 		)
 			throw new Error("task_artifact_owner_identity_mismatch");
+	} else if (!locatorMatchesLive || !manifestMatchesLive) {
+		if (platform !== "win32") throw new Error("task_artifact_owner_manifest_mismatch");
+		// Legacy manifests without a persisted volume GUID may only be read when the
+		// live numeric identity still matches; serial rebinding requires provenance.
+		throw new Error("task_artifact_owner_identity_mismatch");
 	}
 	return {
 		locator: { ...locator, directoryDev: captured.dev },
@@ -508,6 +515,95 @@ export function ownerTreeHasPendingManagedPublication(snapshot: NativeDirectoryT
 }
 
 /** Capture exact owner evidence without repairing its security, timestamps, or namespace. */
+/** Revalidate persisted owner evidence volume provenance before native retirement. */
+export function validateWindowsOwnerDeletionEvidenceVolume(
+	context: TaskArtifactOwnerStorageContext,
+	evidence: Pick<TaskArtifactOwnerDeletionEvidence, "locator" | "volumeGuid">,
+): boolean {
+	if (ownerPlatform() !== "win32" || evidence.volumeGuid === undefined) return true;
+	const normalizedEvidence = windowsVolumeGuidFromCanonicalPath(evidence.volumeGuid);
+	if (normalizedEvidence === undefined || normalizedEvidence.length !== evidence.volumeGuid.length) return false;
+	const ownerPath = path.join(context.sessionsRoot, ownerRelativePath(evidence.locator.ownerId));
+	const targetPath = fs.existsSync(ownerPath) ? ownerPath : path.dirname(ownerPath);
+	const observed = observeOwnerVolumeIdentity(context, targetPath);
+	return observed !== undefined && observed.volumeGuid === normalizedEvidence;
+}
+
+/**
+ * Reauthorize a legacy (GUID-less) Windows owner deletion evidence record across
+ * a verified serial renumber. The persisted manifest GUID and the unchanged live
+ * owner tree must bind the old evidence to the current volume before a
+ * GUID-bearing rebound record is produced.
+ */
+export function verifiedLegacyWindowsOwnerEvidenceRebind(
+	context: TaskArtifactOwnerStorageContext,
+	sessionId: string,
+	evidence: TaskArtifactOwnerDeletionEvidence,
+	oldDevice: bigint,
+	newDevice: bigint,
+	verifiedVolumeGuid: string,
+): TaskArtifactOwnerDeletionEvidence | undefined {
+	const platform = ownerPlatform();
+	if (platform !== "win32" || evidence.volumeGuid !== undefined) return undefined;
+	if (evidence.sessionId !== sessionId || evidence.locator.ownerId !== ownerIdForSession(sessionId)) return undefined;
+	const normalizedGuid = windowsVolumeGuidFromCanonicalPath(verifiedVolumeGuid);
+	if (normalizedGuid === undefined || normalizedGuid.length !== verifiedVolumeGuid.length) return undefined;
+	let oldCanonical: bigint;
+	let newCanonical: bigint;
+	try {
+		oldCanonical = canonicalPersistedDeviceId(oldDevice, platform);
+		newCanonical = canonicalPersistedDeviceId(newDevice, platform);
+	} catch {
+		return undefined;
+	}
+	if (oldCanonical === newCanonical) return undefined;
+	const ownerPath = path.join(context.sessionsRoot, ownerRelativePath(evidence.locator.ownerId));
+	let rootStore: ManagedSessionDescendantStore | undefined;
+	try {
+		rootStore = newSessionRootReaderStore(context);
+		rootStore.verifyRootSecurity();
+		const manifest = readOwnerManifestUnchecked(rootStore, evidence.locator.ownerId);
+		if (
+			manifest.ownerId !== evidence.locator.ownerId ||
+			manifest.sessionId !== sessionId ||
+			manifest.directoryIno !== evidence.locator.directoryIno ||
+			manifest.directoryVolumeGuid === undefined ||
+			manifest.directoryVolumeGuid !== normalizedGuid
+		)
+			return undefined;
+		let manifestDev: bigint;
+		try {
+			manifestDev = canonicalPersistedDeviceId(BigInt(manifest.directoryDev), platform);
+		} catch {
+			return undefined;
+		}
+		if (manifestDev !== oldCanonical) return undefined;
+		const observed = observeOwnerVolumeIdentity(context, ownerPath);
+		if (
+			!observed ||
+			observed.volumeGuid !== normalizedGuid ||
+			observed.dev !== newCanonical ||
+			observed.ino !== BigInt(evidence.locator.directoryIno)
+		)
+			return undefined;
+		const rebound = rebindLegacyTaskArtifactOwnerDeletionEvidence(
+			evidence,
+			oldCanonical,
+			newCanonical,
+			platform,
+			normalizedGuid,
+		);
+		if (rebound.parentIdentity.dev !== newCanonical.toString()) return undefined;
+		const liveEvidence = captureTaskArtifactOwnerDeletionEvidence(context, sessionId, rebound.locator);
+		if (!liveEvidence || !sameTaskArtifactOwnerDeletionEvidence(rebound, liveEvidence)) return undefined;
+		return rebound;
+	} catch {
+		return undefined;
+	} finally {
+		rootStore?.close();
+	}
+}
+
 export function captureTaskArtifactOwnerDeletionEvidence(
 	context: TaskArtifactOwnerStorageContext,
 	sessionId: string,

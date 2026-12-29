@@ -419,18 +419,12 @@ export function immutableDeletionEvidence(
 	});
 }
 
-/** Rebind persisted owner-directory device IDs after a verified same-volume Windows serial renumber. */
-export function rebindTaskArtifactOwnerDeletionEvidence(
+function rebindOwnerEvidenceDevices(
 	evidence: TaskArtifactOwnerDeletionEvidence,
 	oldDevice: bigint,
 	newDevice: bigint,
 	platform: NodeJS.Platform,
-	verifiedVolumeGuid: string,
-): TaskArtifactOwnerDeletionEvidence {
-	const volumeGuid =
-		evidence.volumeGuid === undefined ? undefined : windowsVolumeGuidFromCanonicalPath(evidence.volumeGuid);
-	if (volumeGuid === undefined || volumeGuid !== verifiedVolumeGuid)
-		throw new Error("task_artifact_owner_evidence_volume_mismatch");
+): Pick<TaskArtifactOwnerDeletionEvidence, "locator" | "parentIdentity" | "treeSnapshot"> {
 	const oldCanonical = canonicalPersistedDeviceId(oldDevice, platform);
 	const newValue = canonicalPersistedDeviceId(newDevice, platform).toString();
 	const rebind = (value: string): string => {
@@ -467,11 +461,51 @@ export function rebindTaskArtifactOwnerDeletionEvidence(
 			),
 		) as unknown as NativeDirectoryTreeSnapshot["entries"],
 	});
-	return Object.freeze({
-		...evidence,
+	return {
 		locator,
 		parentIdentity,
 		treeSnapshot: treeSnapshot as NativeDirectoryTreeSnapshot,
+	};
+}
+
+/** Rebind persisted owner-directory device IDs after a verified same-volume Windows serial renumber. */
+export function rebindTaskArtifactOwnerDeletionEvidence(
+	evidence: TaskArtifactOwnerDeletionEvidence,
+	oldDevice: bigint,
+	newDevice: bigint,
+	platform: NodeJS.Platform,
+	verifiedVolumeGuid: string,
+): TaskArtifactOwnerDeletionEvidence {
+	const volumeGuid =
+		evidence.volumeGuid === undefined ? undefined : windowsVolumeGuidFromCanonicalPath(evidence.volumeGuid);
+	if (volumeGuid === undefined || volumeGuid !== verifiedVolumeGuid)
+		throw new Error("task_artifact_owner_evidence_volume_mismatch");
+	return Object.freeze({
+		...evidence,
+		...rebindOwnerEvidenceDevices(evidence, oldDevice, newDevice, platform),
+	});
+}
+
+/**
+ * Rebind a legacy owner deletion evidence record that predates persisted volume
+ * GUIDs. The caller must have verified same-volume continuity and current owner
+ * tree lineage before this writes GUID-bearing evidence.
+ */
+export function rebindLegacyTaskArtifactOwnerDeletionEvidence(
+	evidence: TaskArtifactOwnerDeletionEvidence,
+	oldDevice: bigint,
+	newDevice: bigint,
+	platform: NodeJS.Platform,
+	verifiedVolumeGuid: string,
+): TaskArtifactOwnerDeletionEvidence {
+	if (evidence.volumeGuid !== undefined) throw new Error("task_artifact_owner_evidence_volume_mismatch");
+	const normalizedGuid = windowsVolumeGuidFromCanonicalPath(verifiedVolumeGuid);
+	if (normalizedGuid === undefined || normalizedGuid.length !== verifiedVolumeGuid.length)
+		throw new Error("task_artifact_owner_evidence_volume_mismatch");
+	return Object.freeze({
+		...evidence,
+		...rebindOwnerEvidenceDevices(evidence, oldDevice, newDevice, platform),
+		volumeGuid: normalizedGuid,
 	});
 }
 

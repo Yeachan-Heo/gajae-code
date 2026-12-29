@@ -1305,6 +1305,135 @@ describe("managed session Windows durability", () => {
 		expect(isRetiredIn(retired, candidate)).toBe(true);
 	});
 
+	it("rejects out-of-range Windows tombstone device IDs instead of narrowing them", async () => {
+		const { cwd, scope } = await fixture();
+		const winScope = { ...scope, platform: "win32" as const };
+		const tombstoneDirectory = path.join(managedInternalDirectory(winScope), MANAGED_TOMBSTONES_DIRECTORY);
+		await fs.mkdir(tombstoneDirectory, { recursive: true });
+		const transcriptPath = path.join(cwd, "over-range-tombstone.jsonl");
+		const identity = {
+			canonicalPath: transcriptPath,
+			sessionId: "over-range-tombstone",
+			dev: 2222n,
+			ino: 9n,
+			nlink: 1n,
+			size: 12,
+			mtimeMs: 1,
+			mtimeNs: 5n,
+			ctimeNs: 6n,
+			sha256: "d".repeat(64),
+		};
+		const candidate = {
+			sessionId: "over-range-tombstone",
+			path: transcriptPath,
+			cwd,
+			provenance: "legacy" as const,
+			identity,
+			migrationState: "legacy_unmigrated" as const,
+		};
+		await Bun.write(
+			path.join(tombstoneDirectory, "over-range-tombstone.json"),
+			JSON.stringify({
+				schemaVersion: 2,
+				state: "retired",
+				scope: scopeDigest("win32", winScope.canonicalCwd),
+				targets: [
+					{
+						path: candidate.path,
+						sessionId: candidate.sessionId,
+						cwd,
+						identity: {
+							canonicalPath: identity.canonicalPath,
+							sessionId: identity.sessionId,
+							dev: ((1n << 64n) + 2222n).toString(),
+							ino: identity.ino.toString(),
+							size: identity.size,
+							mtimeNs: identity.mtimeNs.toString(),
+							sha256: identity.sha256,
+						},
+					},
+				],
+			}),
+		);
+		const retired = retiredTargetKeys(winScope);
+		expect(mayBeRetiredIn(retired, candidate)).toBe(false);
+		expect(isRetiredIn(retired, candidate)).toBe(false);
+	});
+
+	it("does not hide a colliding candidate from a GUID-mismatched Windows tombstone when listing", async () => {
+		const { cwd, sessionsRoot, scope } = await fixture();
+		const legacy = legacyDirectory(sessionsRoot, cwd);
+		const transcriptPath = path.join(legacy, "guid-mismatched-listing.jsonl");
+		await fs.mkdir(legacy, { recursive: true });
+		await Bun.write(transcriptPath, transcript("guid-mismatched-listing", cwd));
+		const listed = listManagedCandidates(scope);
+		if (listed.kind !== "complete") throw new Error("Missing initial listing");
+		const candidate = listed.owned.find(entry => entry.path === transcriptPath);
+		if (!candidate) throw new Error("Missing candidate");
+		const bound = bindManagedCandidateDigest(candidate);
+		if (!bound) throw new Error("Missing bound candidate");
+		await fs.mkdir(scope.directoryPath, { recursive: true });
+		const tombstoneDirectory = path.join(managedInternalDirectory(scope), MANAGED_TOMBSTONES_DIRECTORY);
+		await fs.mkdir(tombstoneDirectory, { recursive: true });
+		const volumeA = "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}";
+		const volumeB = "\\\\?\\Volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}";
+		await Bun.write(
+			path.join(tombstoneDirectory, "guid-mismatched-listing.json"),
+			JSON.stringify({
+				schemaVersion: 2,
+				state: "retired",
+				scope: scopeDigest("win32", scope.canonicalCwd),
+				targets: [
+					{
+						path: bound.path,
+						sessionId: bound.sessionId,
+						cwd,
+						volumeGuid: volumeA,
+						identity: {
+							canonicalPath: bound.identity.canonicalPath,
+							sessionId: bound.identity.sessionId,
+							dev: bound.identity.dev.toString(),
+							ino: bound.identity.ino.toString(),
+							size: bound.identity.size,
+							mtimeNs: bound.identity.mtimeNs.toString(),
+							sha256: bound.identity.sha256,
+						},
+					},
+				],
+			}),
+		);
+		const rawLstat = syncFs.lstatSync.bind(syncFs);
+		const resolveVolume = (pathname: string) => {
+			const stat = rawLstat(pathname, { bigint: true }) as syncFs.BigIntStats;
+			return {
+				ok: true as const,
+				platform: "win32" as const,
+				canonicalPath: `${volumeB}\\sessions`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		const winScope = { ...scope, platform: "win32" as const };
+		const canonicalIdentity = native.canonicalExistingDirectoryIdentity;
+		const canonical = vi.spyOn(native, "canonicalExistingDirectoryIdentity").mockImplementation(pathname => {
+			const identity = canonicalIdentity(pathname);
+			return identity.ok ? { ...identity, platform: "win32" } : identity;
+		});
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = resolveVolume;
+		try {
+			const restarted = listManagedCandidates(winScope);
+			expect(restarted.kind).toBe("complete");
+			if (restarted.kind !== "complete") return;
+			expect(restarted.owned.some(entry => entry.path === bound.path)).toBe(true);
+			expect(restarted.invalid.some(entry => entry.code === "source_changed")).toBe(false);
+		} finally {
+			ManagedSessionScopeTestHooks.platform = undefined;
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
+			canonical.mockRestore();
+		}
+	});
+
 	it("keeps a base-version Windows tombstone unresolved across a serial renumber", async () => {
 		const { cwd, scope } = await fixture();
 		const winScope = { ...scope, platform: "win32" as const };
@@ -1571,6 +1700,107 @@ describe("managed session Windows durability", () => {
 			lstat.mockRestore();
 			fstat.mockRestore();
 			if (platform) Object.defineProperty(process, "platform", platform);
+		}
+	});
+
+	it("pairs a committed migration across a verified Windows serial change", async () => {
+		const { cwd, sessionsRoot, scope } = await fixture();
+		const legacy = legacyDirectory(sessionsRoot, cwd);
+		const sourcePath = path.join(legacy, "serial-changed-committed.jsonl");
+		const destinationPath = path.join(scope.directoryPath, "serial-changed-committed.jsonl");
+		await fs.mkdir(legacy, { recursive: true });
+		await fs.mkdir(scope.directoryPath, { recursive: true });
+		const bytes = transcript("serial-changed-committed", cwd);
+		await Bun.write(sourcePath, bytes);
+		await Bun.write(destinationPath, bytes);
+		const volume = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		const rawLstat = syncFs.lstatSync.bind(syncFs);
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = rawLstat(pathname, { bigint: true }) as syncFs.BigIntStats;
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: `${volume}\\sessions`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		const canonicalIdentity = native.canonicalExistingDirectoryIdentity;
+		const canonical = vi.spyOn(native, "canonicalExistingDirectoryIdentity").mockImplementation(pathname => {
+			const identity = canonicalIdentity(pathname);
+			return identity.ok ? { ...identity, platform: "win32" } : identity;
+		});
+		try {
+			const source = inspectCandidate(sourcePath, "legacy");
+			const destination = inspectCandidate(destinationPath, "v2");
+			if ("code" in source || "code" in destination) throw new Error("Expected inspected receipt candidates");
+			const winScope = { ...scope, platform: "win32" as const };
+			const oldDev = source.identity.dev - 1n;
+			const oldSource = { ...source, identity: { ...source.identity, dev: oldDev } };
+			const receipt = receiptPathFor(winScope, oldSource, "committed");
+			await fs.mkdir(path.dirname(receipt), { recursive: true });
+			await Bun.write(
+				receipt,
+				`${JSON.stringify({
+					schemaVersion: 2,
+					state: "committed",
+					policy: "copy-retain",
+					scope: scopeDigest("win32", winScope.canonicalCwd),
+					sourceVolumeGuid: volume,
+					source: {
+						path: source.path,
+						sessionId: source.sessionId,
+						header: { id: source.sessionId, cwd: source.cwd },
+						identity: {
+							dev: oldDev.toString(),
+							ino: source.identity.ino.toString(),
+							size: source.identity.size,
+							mtimeNs: source.identity.mtimeNs.toString(),
+						},
+						sha256: source.identity.sha256,
+					},
+					destination: {
+						path: destination.path,
+						sessionId: destination.sessionId,
+						header: { id: destination.sessionId, cwd: destination.cwd },
+						identity: {
+							dev: oldDev.toString(),
+							ino: destination.identity.ino.toString(),
+							size: destination.identity.size,
+							mtimeNs: destination.identity.mtimeNs.toString(),
+						},
+						sha256: destination.identity.sha256,
+					},
+					artifactManifest: [],
+				})}\n`,
+			);
+			expect(receiptMatches(receipt, source, destination, winScope)).toBe(true);
+			const listed = listManagedCandidates(winScope);
+			expect(listed.kind).toBe("complete");
+			if (listed.kind !== "complete") return;
+			expect(
+				listed.owned.map(candidate => [candidate.provenance, candidate.path, candidate.migrationState]),
+			).toEqual([["v2", destination.path, "migrated_v2"]]);
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+				const stat = rawLstat(pathname, { bigint: true }) as syncFs.BigIntStats;
+				return {
+					ok: true,
+					platform: "win32",
+					canonicalPath: "\\\\?\\volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}\\sessions",
+					dev: stat.dev.toString(),
+					ino: stat.ino.toString(),
+				};
+			};
+			expect(receiptMatches(receipt, source, destination, winScope)).toBe(false);
+			const mismatched = listManagedCandidates(winScope);
+			expect(mismatched.kind).toBe("complete");
+			if (mismatched.kind !== "complete") return;
+			expect(mismatched.owned.map(candidate => candidate.provenance).sort()).toEqual(["legacy", "v2"]);
+		} finally {
+			canonical.mockRestore();
+			ManagedSessionScopeTestHooks.platform = undefined;
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
 		}
 	});
 

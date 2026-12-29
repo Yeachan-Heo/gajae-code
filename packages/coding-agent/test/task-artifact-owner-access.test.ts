@@ -994,6 +994,46 @@ describe("task artifact owner read-only access", () => {
 		}
 	});
 
+	it("rejects owner restoration when the persisted volume GUID differs even if numeric identity matches", async () => {
+		const fixture = await makeOwnerFixture();
+		const manifestGuid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		const liveGuid = "\\\\?\\volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}";
+		await replaceManifest(
+			fixture,
+			Buffer.from(
+				`${JSON.stringify({
+					...fixture.locator,
+					sessionId: fixture.sessionId,
+					directoryVolumeGuid: manifestGuid,
+				})}\n`,
+				"utf8",
+			),
+		);
+		const manifestBefore = await Bun.file(path.join(fixture.ownerPath, OWNER_MANIFEST)).bytes();
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = fs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: `${liveGuid}\\owner`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		const rootStore = newSessionRootStore(fixture.context);
+		try {
+			expect(() =>
+				openOwnerStoreWithLocator(fixture.context, rootStore, fixture.locator, fixture.sessionId),
+			).toThrow("task_artifact_owner_identity_mismatch");
+			expect(await Bun.file(path.join(fixture.ownerPath, OWNER_MANIFEST)).bytes()).toEqual(manifestBefore);
+		} finally {
+			rootStore.close();
+			TaskArtifactOwnerAccessTestHooks.platform = undefined;
+			TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = undefined;
+		}
+	});
+
 	it("opens a complete owner only after validating its locator and manifest", async () => {
 		const fixture = await makeOwnerFixture();
 		const rootStore = newSessionRootStore(fixture.context);
