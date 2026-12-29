@@ -1,0 +1,321 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+	type ArtifactGroupBody,
+	type ArtifactGroupInspection,
+	type HostedArtifactAttemptTarget,
+	inspectHostedArtifactAttempt,
+} from "../src/session/internal/artifact-group-store";
+import type { HostedArtifactTarget } from "../src/session/internal/artifact-host-checkpoint";
+import {
+	type PreparedHostedArtifactWriter,
+	prepareHostedArtifactWriter,
+} from "../src/session/internal/artifact-hosted-writer";
+import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
+
+const sessionId = "writer-session";
+const transcriptName = `time_${sessionId}.jsonl`;
+const roots: string[] = [];
+const stores: ManagedSessionDescendantStore[] = [];
+type Inspection = ArtifactGroupInspection | { readonly status: "unknown" };
+
+function temporaryRoot(prefix: string): string {
+	const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), prefix));
+	fs.chmodSync(dir, 0o700);
+	roots.push(dir);
+	return dir;
+}
+
+function openStore(dir: string): ManagedSessionDescendantStore {
+	const store = new ManagedSessionDescendantStore(managedDirectoryRoot(dir), dir);
+	stores.push(store);
+	return store;
+}
+
+function preparedFixture(filesystemScope?: "cwd"): PreparedHostedArtifactWriter {
+	const dirs = {
+		host: temporaryRoot("artifact-hosted-writer-host-"),
+		parent: temporaryRoot("artifact-hosted-writer-parent-"),
+		witness: temporaryRoot("artifact-hosted-writer-witness-"),
+		transcripts: temporaryRoot("artifact-hosted-writer-transcripts-"),
+	};
+	expect(Object.values(dirs).map(dir => fs.statSync(dir).mode & 0o777)).toEqual([0o700, 0o700, 0o700, 0o700]);
+	const containers: HostedArtifactTarget = {
+		host: openStore(dirs.host),
+		parent: openStore(dirs.parent),
+		witness: openStore(dirs.witness),
+		transcripts: openStore(dirs.transcripts),
+		sessionId,
+		name: transcriptName,
+	};
+	const prepared = prepareHostedArtifactWriter(
+		containers,
+		temporaryRoot("artifact-hosted-writer-cwd-"),
+		filesystemScope,
+	);
+	for (const store of [
+		prepared.target.host,
+		prepared.target.parent,
+		prepared.target.witness,
+		prepared.target.transcripts,
+	])
+		stores.push(store);
+	return prepared;
+}
+
+function attemptId(sequence: number): string {
+	return `00000000-0000-4000-8000-${sequence.toString(16).padStart(12, "0")}`;
+}
+
+function sha256(value: string): string {
+	return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+function inspectAttempt(prepared: PreparedHostedArtifactWriter, generation: string, attempt: string): Inspection {
+	const input: HostedArtifactAttemptTarget = { ...prepared.target, generation, attemptId: attempt };
+	return inspectHostedArtifactAttempt(input);
+}
+
+function committed(result: Inspection) {
+	expect(result.status).toBe("committed");
+	if (result.status !== "committed") throw new Error("expected_commit");
+	return result;
+}
+
+function hostNextId(prepared: PreparedHostedArtifactWriter): number {
+	const bytes = fs.readFileSync(path.join(prepared.target.host.dir, "artifact-checkpoint"));
+	expect(bytes.subarray(0, 4).toString()).toBe("AHC1");
+	return Number(bytes.readBigUInt64BE(4));
+}
+
+afterEach(() => {
+	for (const store of stores.splice(0).reverse()) store.close();
+	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+});
+
+describe.skipIf(process.platform !== "linux")("hosted artifact writer", () => {
+	it("publishes monotonic groups through one worker, drains on close and keeps read-only inspection", async () => {
+		const prepared = preparedFixture("cwd");
+		const lifetime = new AbortController();
+		const active = await prepared.start(lifetime.signal);
+		try {
+			const generation = active.generation;
+			const transcript = fs.readFileSync(path.join(prepared.target.transcripts.dir, transcriptName), "utf8");
+			const newline = transcript.indexOf("\n");
+			expect(newline).toBeGreaterThan(0);
+			const header = JSON.parse(transcript.slice(0, newline)) as Record<string, unknown>;
+			expect(header).toMatchObject({
+				type: "session",
+				version: 7,
+				id: sessionId,
+				artifactGeneration: generation,
+				filesystemScope: "cwd",
+			});
+
+			const firstBody = Buffer.from("first-body");
+			const firstSlots: (ArtifactGroupBody | null)[] = [
+				{ tool: "bash", bytes: firstBody },
+				null,
+				{ tool: "ssh", bytes: Buffer.from("third-body") },
+			];
+			const firstAttempt = attemptId(1);
+			const firstPending = active.publish(firstAttempt, firstSlots, new AbortController().signal);
+			firstBody.fill(0x58);
+			firstSlots[0] = { tool: "ssh", bytes: Buffer.from("mutated-slot") };
+			firstSlots[1] = { tool: "bash", bytes: Buffer.from("mutated-gap") };
+			const first = await firstPending;
+			expect(first).toMatchObject({ generation, start: 0, count: 3 });
+			const firstResult = committed(inspectAttempt(prepared, generation, firstAttempt));
+			expect(firstResult.transaction).toEqual(first);
+			expect(firstResult.items.map(item => [item.id, item.tool, item.size, item.digest])).toEqual([
+				[0, "bash", 10, sha256("first-body")],
+				[2, "ssh", 10, sha256("third-body")],
+			]);
+
+			const secondAttempt = attemptId(2);
+			const second = active.publish(
+				secondAttempt,
+				[{ tool: "read", bytes: Buffer.from("second-body") }, null],
+				new AbortController().signal,
+			);
+			const busyAttempt = attemptId(3);
+			const busy = expect(active.publish(busyAttempt, [null], new AbortController().signal)).rejects.toThrow(
+				"artifact_writer_busy",
+			);
+			const closing = active.close();
+			const secondTransaction = await second;
+			await closing;
+			await busy;
+			expect(secondTransaction).toMatchObject({
+				generation,
+				start: first.start + first.count,
+				count: 2,
+			});
+
+			const closedAttempt = attemptId(4);
+			await expect(active.publish(closedAttempt, [null], new AbortController().signal)).rejects.toThrow(
+				"artifact_writer_closed",
+			);
+			const secondResult = committed(inspectAttempt(prepared, generation, secondAttempt));
+			expect(secondResult.transaction).toEqual(secondTransaction);
+			expect(secondResult.items.map(item => [item.id, item.tool])).toEqual([[3, "read"]]);
+			expect(inspectAttempt(prepared, generation, busyAttempt)).toEqual({ status: "unknown" });
+			expect(inspectAttempt(prepared, generation, closedAttempt)).toEqual({ status: "unknown" });
+			expect(committed(inspectAttempt(prepared, generation, firstAttempt))).toEqual(firstResult);
+		} finally {
+			await active.close();
+		}
+	});
+
+	it("holds the worker slot through lifetime revocation and physical close", async () => {
+		const lifetime = new AbortController();
+		const prepared = preparedFixture();
+		const waiting = preparedFixture();
+		const signal = new AbortController().signal;
+		const active = await prepared.start(lifetime.signal);
+		try {
+			const pending = active.publish(attemptId(1), [{ tool: "bash", bytes: Buffer.alloc(1024 * 1024) }], signal);
+			lifetime.abort();
+			await expect(waiting.start(signal)).rejects.toThrow("artifact_writer_busy");
+			expect(await pending.catch((reason: unknown) => reason)).toEqual(new Error("artifact_writer_unknown"));
+			expect(hostNextId(prepared)).toBe(1);
+			const replacement = await preparedFixture().start(signal);
+			await replacement.close();
+		} finally {
+			await active.close();
+		}
+	});
+
+	it("keeps ids untouched on pre-dispatch abort and rejects slots over 64 or one MiB", async () => {
+		const prepared = preparedFixture();
+		const lifetime = new AbortController();
+		const active = await prepared.start(lifetime.signal);
+		try {
+			const generation = active.generation;
+			const signal = new AbortController().signal;
+
+			const preAbortAttempt = attemptId(1);
+			const preAbort = new AbortController();
+			const reason = new Error("writer_pre_abort");
+			preAbort.abort(reason);
+			await expect(
+				active.publish(preAbortAttempt, [{ tool: "bash", bytes: Buffer.from("never") }], preAbort.signal),
+			).rejects.toBe(reason);
+
+			const maxAttempt = attemptId(2);
+			const max = await active.publish(
+				maxAttempt,
+				Array.from({ length: 64 }, () => null),
+				signal,
+			);
+			expect(max).toMatchObject({ generation, start: 0, count: 64 });
+			const maxResult = committed(inspectAttempt(prepared, generation, maxAttempt));
+			expect(maxResult.transaction).toEqual(max);
+			expect(maxResult.items).toEqual([]);
+
+			const manyAttempt = attemptId(3);
+			await expect(
+				active.publish(
+					manyAttempt,
+					Array.from({ length: 65 }, () => null),
+					signal,
+				),
+			).rejects.toThrow("invalid_artifact_id_count");
+			const largeAttempt = attemptId(4);
+			const largeSlots: readonly (ArtifactGroupBody | null)[] = [
+				{ tool: "bash", bytes: Buffer.alloc(600_000) },
+				{ tool: "ssh", bytes: Buffer.alloc(500_000) },
+			];
+			await expect(active.publish(largeAttempt, largeSlots, signal)).rejects.toThrow(
+				"artifact_group_capacity_exceeded",
+			);
+
+			const validAttempt = attemptId(5);
+			const valid = await active.publish(validAttempt, [{ tool: "read", bytes: Buffer.from("valid") }], signal);
+			expect(valid).toMatchObject({ generation, start: max.start + max.count, count: 1 });
+			const validResult = committed(inspectAttempt(prepared, generation, validAttempt));
+			expect(validResult.transaction).toEqual(valid);
+			expect(validResult.items.map(item => [item.id, item.tool, item.size, item.digest])).toEqual([
+				[64, "read", 5, sha256("valid")],
+			]);
+			for (const rejected of [preAbortAttempt, manyAttempt, largeAttempt]) {
+				expect(inspectAttempt(prepared, generation, rejected)).toEqual({ status: "unknown" });
+			}
+		} finally {
+			await active.close();
+		}
+	});
+
+	it("treats a duplicate uuid as unknown without re-reserving ids and preserves the committed group", async () => {
+		const prepared = preparedFixture();
+		const active = await prepared.start(new AbortController().signal);
+		try {
+			const generation = active.generation;
+			const signal = new AbortController().signal;
+			const attempt = attemptId(1);
+			const first = await active.publish(attempt, [{ tool: "bash", bytes: Buffer.from("once") }, null], signal);
+			expect(first).toMatchObject({ generation, start: 0, count: 2 });
+			expect(hostNextId(prepared)).toBe(2);
+
+			const duplicate = active.publish(attempt, [{ tool: "ssh", bytes: Buffer.from("twice") }], signal);
+			expect(await duplicate.catch((reason: unknown) => reason)).toEqual(new Error("artifact_writer_unknown"));
+			await expect(active.publish(attemptId(2), [null], signal)).rejects.toThrow("artifact_writer_closed");
+			await active.close();
+
+			expect(hostNextId(prepared)).toBe(2);
+			const inspected = committed(inspectAttempt(prepared, generation, attempt));
+			expect(inspected.transaction).toEqual(first);
+			expect(inspected.items.map(item => [item.id, item.tool, item.size, item.digest])).toEqual([
+				[0, "bash", 4, sha256("once")],
+			]);
+			expect(inspectAttempt(prepared, generation, attemptId(2))).toEqual({ status: "unknown" });
+		} finally {
+			await active.close();
+		}
+	});
+
+	it("closes as unknown after an immediate post-dispatch abort while the dispatched group commits", async () => {
+		const prepared = preparedFixture();
+		const active = await prepared.start(new AbortController().signal);
+		try {
+			const generation = active.generation;
+			const signal = new AbortController().signal;
+			const priorAttempt = attemptId(1);
+			const prior = await active.publish(
+				priorAttempt,
+				[{ tool: "bash", bytes: Buffer.from("prior") }, null],
+				signal,
+			);
+			expect(prior).toMatchObject({ generation, start: 0, count: 2 });
+
+			const attempt = attemptId(2);
+			const controller = new AbortController();
+			const pending = active.publish(
+				attempt,
+				[{ tool: "ssh", bytes: Buffer.from("dispatched") }, null],
+				controller.signal,
+			);
+			controller.abort(new Error("writer_post_dispatch_abort"));
+			// Bun's synchronous rejection matcher can starve the worker reply and close events.
+			const error = await pending.catch((reason: unknown) => reason);
+			expect(error).toEqual(new Error("artifact_writer_unknown"));
+			await expect(active.publish(attemptId(3), [null], signal)).rejects.toThrow("artifact_writer_closed");
+			await active.close();
+
+			const result = committed(inspectAttempt(prepared, generation, attempt));
+			expect(result.transaction).toMatchObject({
+				generation,
+				start: prior.start + prior.count,
+				count: 2,
+			});
+			expect(result.items.map(item => [item.id, item.tool])).toEqual([[2, "ssh"]]);
+			expect(committed(inspectAttempt(prepared, generation, priorAttempt)).transaction).toEqual(prior);
+			expect(inspectAttempt(prepared, generation, attemptId(3))).toEqual({ status: "unknown" });
+		} finally {
+			await active.close();
+		}
+	});
+});

@@ -135,14 +135,13 @@ function verifyTarget(target: HostedArtifactTarget, count?: number) {
 	return { current, binding, nextId, generation: receipt.generation };
 }
 
-/** Offline only. All roots must be fresh, not just empty. Never retry an uncertain issue. */
-export async function createHostedArtifactSession(
+/** Validate metadata and disjoint roots without opening a writable recovery domain. */
+export function captureHostedArtifactCreation(
 	input: HostedArtifactTarget,
 	cwd: string,
 	filesystemScope?: "cwd",
-): Promise<void> {
+): HostedArtifactTarget {
 	const target = captureTarget(input);
-	const { host, parent, witness, transcripts, sessionId, name } = target;
 	if (
 		typeof cwd !== "string" ||
 		!path.isAbsolute(cwd) ||
@@ -152,6 +151,17 @@ export async function createHostedArtifactSession(
 		(filesystemScope !== undefined && filesystemScope !== "cwd")
 	)
 		throw new Error("invalid_artifact_host_header");
+	return target;
+}
+
+/** Offline only. All roots must be fresh, not just empty. Never retry an uncertain issue. */
+export async function createHostedArtifactSession(
+	input: HostedArtifactTarget,
+	cwd: string,
+	filesystemScope?: "cwd",
+): Promise<void> {
+	const target = captureHostedArtifactCreation(input, cwd, filesystemScope);
+	const { host, parent, witness, transcripts, sessionId, name } = target;
 	for (const store of [host, parent, witness, transcripts]) {
 		store.assertArtifactNamespaceOwner();
 		assertEmptyControl(store);
