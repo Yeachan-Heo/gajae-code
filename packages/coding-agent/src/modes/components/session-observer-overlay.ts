@@ -170,6 +170,12 @@ type ProjectionState = Pick<
 	"projectedCount" | "projectedOutput" | "toolCallOutputIndex" | "projectionSafe"
 >;
 type ProjectionUpdate = { state: ProjectionState; preserveLayoutCache: boolean };
+type LeafCacheUpdate = {
+	leafId: string | null | undefined;
+	entries: ObserverCache["entries"];
+	projectionState: ProjectionState;
+	preserveLayoutCache: boolean;
+};
 
 export const __sessionObserverProjectionCounters = {
 	enabled: false,
@@ -434,6 +440,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		observeKeys: KeyId[],
 		options: {
 			startOnRoster?: boolean;
+			/** Initial transcript source when opening directly instead of on the roster. */
+			initialKey?: string;
 			hosted?: () => readonly HostedRow[];
 			service?: FocusService;
 			intervene?: (id: string, text: string) => Promise<void>;
@@ -498,7 +506,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return;
 		}
 		const recent = this.#mostRecent();
-		this.#selectedKey = recent ? `Task:${recent.id}` : this.#defaultChildKey();
+		this.#selectedKey = options.initialKey ?? (recent ? `Task:${recent.id}` : this.#defaultChildKey());
 		if (!this.#selectedKey) queueMicrotask(onDone);
 		this.#refreshCurrentSource();
 		this.#pollHostedStates();
@@ -2203,11 +2211,30 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#requestRender();
 	}
 
+	#projectionForEntries(cache: ObserverCache, entries: ObserverCache["entries"]): ProjectionUpdate {
+		return isMessageEntryPrefix(cache.entries, entries)
+			? this.#appendProjection(cache, entries.slice(cache.entries.length))
+			: { state: fullProjection(entries), preserveLayoutCache: false };
+	}
+
+	#leafUpdate(
+		cache: ObserverCache,
+		rawEntries: readonly SessionEntry[],
+		leafId: string | null | undefined,
+	): LeafCacheUpdate | undefined {
+		if (hasRequestedLeaf(leafId) && !rawEntries.some(entry => entry.id === leafId)) return undefined;
+		const entries = contextMessageEntries(rawEntries, leafId);
+		const projection = this.#projectionForEntries(cache, entries);
+		return {
+			leafId,
+			entries,
+			projectionState: projection.state,
+			preserveLayoutCache: projection.preserveLayoutCache,
+		};
+	}
+
 	async #loadDeferredTarget(target: DeferredLoadTarget): Promise<DeferredLoadResult> {
-		const existing =
-			this.#cache && this.#cache.path === target.filePath && (this.#cache.leafId ?? null) === (target.leafId ?? null)
-				? this.#cache
-				: undefined;
+		const existing = this.#cache && this.#cache.path === target.filePath ? this.#cache : undefined;
 		const coversRequestedWindow = target.preview || (existing?.windowStartOffset ?? 0) === 0;
 		let existingStat: TranscriptStat | undefined;
 		if (
@@ -2225,8 +2252,27 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				existingStat.size === existing.fileSize &&
 				existingStat.mtimeNs === existing.mtimeNs &&
 				existingStat.ctimeNs === existing.ctimeNs
-			)
-				return { status: "stable", cache: existing, preserveLayoutCache: true, changed: false };
+			) {
+				if ((existing.leafId ?? null) === (target.leafId ?? null))
+					return { status: "stable", cache: existing, preserveLayoutCache: true, changed: false };
+				const updated = this.#leafUpdate(existing, existing.rawEntries, target.leafId);
+				if (updated) {
+					const cache: ObserverCache = {
+						...existing,
+						leafId: updated.leafId,
+						entries: updated.entries,
+						...updated.projectionState,
+					};
+					return {
+						status: "stable",
+						cache,
+						preserveLayoutCache: updated.preserveLayoutCache,
+						changed: true,
+					};
+				}
+				if ((existing.windowStartOffset ?? 0) === 0)
+					return { status: "stable", cache: existing, preserveLayoutCache: true, changed: false };
+			}
 		}
 
 		if (
@@ -2253,16 +2299,28 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					if (!complete) {
 						if (!isValidUtf8Prefix(slice.bytes))
 							return { status: "unavailable", reason: "Transcript contains invalid UTF-8." };
+						const updated =
+							(existing.leafId ?? null) === (target.leafId ?? null)
+								? undefined
+								: this.#leafUpdate(existing, existing.rawEntries, target.leafId);
+						const cache: ObserverCache = {
+							...existing,
+							...(updated
+								? {
+										leafId: updated.leafId,
+										entries: updated.entries,
+										...updated.projectionState,
+									}
+								: {}),
+							fileSize: slice.size,
+							mtimeNs: slice.mtimeNs,
+							ctimeNs: slice.ctimeNs,
+						};
 						return {
 							status: "stable",
-							cache: {
-								...existing,
-								fileSize: slice.size,
-								mtimeNs: slice.mtimeNs,
-								ctimeNs: slice.ctimeNs,
-							},
-							preserveLayoutCache: true,
-							changed: false,
+							cache,
+							preserveLayoutCache: updated ? updated.preserveLayoutCache : true,
+							changed: updated !== undefined,
 						};
 					}
 					const remainder = slice.bytes.subarray(complete.bytes.length);
@@ -2272,28 +2330,44 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					if (!parsed) return { status: "unavailable", reason: "Transcript contains malformed JSONL." };
 					if (!parsed.hasPatchRecords) {
 						const rawEntries = [...existing.rawEntries, ...parsed.sessionEntries];
-						const entries = contextMessageEntries(rawEntries, target.leafId);
-						const projection = isMessageEntryPrefix(existing.entries, entries)
-							? this.#appendProjection(existing, entries.slice(existing.entries.length))
-							: { state: fullProjection(entries), preserveLayoutCache: false };
-						const cache: ObserverCache = {
-							...existing,
-							leafId: target.leafId,
-							completeOffset: existing.completeOffset + complete.bytes.length,
-							rawEntries,
-							entries,
-							model: parsed.model ?? existing.model,
-							...projection.state,
-							fileSize: slice.size,
-							mtimeNs: slice.mtimeNs,
-							ctimeNs: slice.ctimeNs,
-						};
-						return {
-							status: "stable",
-							cache,
-							preserveLayoutCache: projection.preserveLayoutCache,
-							changed: true,
-						};
+						const updated = this.#leafUpdate(existing, rawEntries, target.leafId);
+						if (updated) {
+							const cache: ObserverCache = {
+								...existing,
+								leafId: updated.leafId,
+								completeOffset: existing.completeOffset + complete.bytes.length,
+								rawEntries,
+								entries: updated.entries,
+								model: parsed.model ?? existing.model,
+								...updated.projectionState,
+								fileSize: slice.size,
+								mtimeNs: slice.mtimeNs,
+								ctimeNs: slice.ctimeNs,
+							};
+							return {
+								status: "stable",
+								cache,
+								preserveLayoutCache: updated.preserveLayoutCache,
+								changed: true,
+							};
+						}
+						if ((existing.windowStartOffset ?? 0) === 0) {
+							const cache: ObserverCache = {
+								...existing,
+								completeOffset: existing.completeOffset + complete.bytes.length,
+								rawEntries,
+								model: parsed.model ?? existing.model,
+								fileSize: slice.size,
+								mtimeNs: slice.mtimeNs,
+								ctimeNs: slice.ctimeNs,
+							};
+							return {
+								status: "stable",
+								cache,
+								preserveLayoutCache: true,
+								changed: true,
+							};
+						}
 					}
 				}
 			}
@@ -2339,6 +2413,22 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		candidate.fileSize = slice.size;
 		candidate.mtimeNs = slice.mtimeNs;
 		candidate.ctimeNs = slice.ctimeNs;
+		if (
+			hasRequestedLeaf(target.leafId) &&
+			!candidate.rawEntries.some(entry => entry.id === target.leafId) &&
+			existing
+		) {
+			const cache: ObserverCache = {
+				...candidate,
+				leafId: existing.leafId,
+				entries: existing.entries,
+				projectedCount: existing.projectedCount,
+				projectedOutput: existing.projectedOutput,
+				toolCallOutputIndex: existing.toolCallOutputIndex,
+				projectionSafe: existing.projectionSafe,
+			};
+			return { status: "stable", cache, preserveLayoutCache: true, changed: true };
+		}
 		return { status: "stable", cache: candidate, preserveLayoutCache: false, changed: true };
 	}
 
@@ -2829,6 +2919,10 @@ function cacheWindowedEntries(
 		mtimeNs: slice.mtimeNs,
 		ctimeNs: slice.ctimeNs,
 	};
+}
+
+function hasRequestedLeaf(leafId: string | null | undefined): leafId is string {
+	return typeof leafId === "string";
 }
 
 function previewHasUsableEntries(cache: ObserverCache, leafId: string | null | undefined): boolean {

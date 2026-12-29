@@ -1137,6 +1137,400 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 		}
 	});
 
+	test("moving Main leaf keeps scrolled preview history and viewport across append", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "main-moving-scrolled.jsonl");
+		const { records, lastId } = longPreviewRecords();
+		await Bun.write(file, transcript(records));
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession(file);
+		let leafId = lastId;
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
+			startOnRoster: true,
+			deferTranscriptLoad: true,
+			render: { getLeafId: () => leafId },
+		});
+		const realOpen = fs.promises.open.bind(fs.promises);
+		let openSpy: { mockRestore(): void } | undefined;
+		try {
+			const preview = () => overlay.renderHubDetail(120, 40, { previewKey: "main" }).join("\n");
+			const visibleTail = (text: string) => text.split("\n").filter(line => /TAIL-(FIRST|ROW)-\d+/.test(line));
+			await waitFor(() => preview().includes("TAIL-ROW-039"));
+			overlay.scrollByLines(-1_000_000);
+			overlay.handleInput("g");
+			await waitFor(() => overlay.captureView().scrollOffset > 0);
+			expect(overlay.followingTail).toBe(false);
+			const beforeView = overlay.captureView();
+			const beforeRows = visibleTail(preview());
+			expect(beforeRows.length).toBeGreaterThan(0);
+
+			const nextId = "new-moving-scrolled";
+			leafId = nextId;
+			await Bun.write(file, transcript([...records, messageLine(nextId, "NEW-MOVING-SCROLLED", lastId)]));
+			let reads = 0;
+			openSpy = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+				const handle = await realOpen(...args);
+				const originalRead = handle.read.bind(handle);
+				Object.defineProperty(handle, "read", {
+					configurable: true,
+					value: async (...readArgs: Parameters<typeof handle.read>) => {
+						const result = await originalRead(...readArgs);
+						if (result.bytesRead > 0) reads++;
+						return result;
+					},
+				});
+				return handle;
+			});
+			overlay.refreshFromRegistry();
+			await waitFor(() => reads > 0);
+			await Bun.sleep(5);
+			const afterView = overlay.captureView();
+			expect(overlay.followingTail).toBe(false);
+			expect(afterView.scrollOffset).toBe(beforeView.scrollOffset);
+			expect(afterView.scrollAnchorId).toBe(beforeView.scrollAnchorId);
+			const afterRows = visibleTail(preview());
+			expect(afterRows.length).toBeGreaterThan(0);
+			expect(afterRows).toEqual(beforeRows.slice(0, afterRows.length));
+
+			overlay.handleInput("g");
+			expect(preview()).toContain("MIDDLE-MARKER");
+			overlay.handleInput("G");
+			await waitFor(() => preview().includes("NEW-MOVING-SCROLLED"));
+			expect(overlay.followingTail).toBe(true);
+		} finally {
+			openSpy?.mockRestore();
+			overlay.dispose();
+		}
+	});
+
+	test("moving Main leaf while following tail reads only the appended bytes", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "main-moving-follow.jsonl");
+		const { records, lastId } = longPreviewRecords(30);
+		await Bun.write(file, transcript(records));
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession(file);
+		let leafId = lastId;
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
+			startOnRoster: true,
+			deferTranscriptLoad: true,
+			render: { getLeafId: () => leafId },
+		});
+		const realOpen = fs.promises.open.bind(fs.promises);
+		let openSpy: { mockRestore(): void } | undefined;
+		try {
+			const preview = () => overlay.renderHubDetail(120, 20, { previewKey: "main" }).join("\n");
+			await waitFor(() => preview().includes("TAIL-ROW-029"));
+			expect(overlay.followingTail).toBe(true);
+			const nextId = "new-moving-follow";
+			leafId = nextId;
+			await Bun.write(file, transcript([...records, messageLine(nextId, "NEW-MOVING-FOLLOW", lastId)]));
+			let bytesRead = 0;
+			openSpy = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+				const handle = await realOpen(...args);
+				const originalRead = handle.read.bind(handle);
+				Object.defineProperty(handle, "read", {
+					configurable: true,
+					value: async (...readArgs: Parameters<typeof handle.read>) => {
+						const result = await originalRead(...readArgs);
+						bytesRead += result.bytesRead;
+						return result;
+					},
+				});
+				return handle;
+			});
+			overlay.refreshFromRegistry();
+			await waitFor(() => preview().includes("NEW-MOVING-FOLLOW"), 1000);
+			expect(overlay.followingTail).toBe(true);
+			expect(bytesRead).toBeGreaterThan(0);
+			expect(bytesRead).toBeLessThan(64 * 1024);
+		} finally {
+			openSpy?.mockRestore();
+			overlay.dispose();
+		}
+	});
+
+	test("long Main detail append with a moving leaf avoids a full re-read", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "main-detail-moving.jsonl");
+		const { records, lastId } = longPreviewRecords(40);
+		await Bun.write(file, transcript(records));
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession(file);
+		let leafId = lastId;
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
+			initialKey: "main",
+			deferTranscriptLoad: true,
+			render: { getLeafId: () => leafId },
+		});
+		const realOpen = fs.promises.open.bind(fs.promises);
+		let openSpy: { mockRestore(): void } | undefined;
+		try {
+			const detail = () => overlay.renderHubDetail(120, 40).join("\n");
+			await waitFor(() => detail().includes("TAIL-ROW-039"));
+			const nextId = "new-detail-moving";
+			leafId = nextId;
+			await Bun.write(file, transcript([...records, messageLine(nextId, "NEW-DETAIL-MOVING", lastId)]));
+			let bytesRead = 0;
+			openSpy = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+				const handle = await realOpen(...args);
+				const originalRead = handle.read.bind(handle);
+				Object.defineProperty(handle, "read", {
+					configurable: true,
+					value: async (...readArgs: Parameters<typeof handle.read>) => {
+						const result = await originalRead(...readArgs);
+						bytesRead += result.bytesRead;
+						return result;
+					},
+				});
+				return handle;
+			});
+			overlay.refreshFromRegistry();
+			await waitFor(() => detail().includes("NEW-DETAIL-MOVING"), 1000);
+			expect(bytesRead).toBeGreaterThan(0);
+			expect(bytesRead).toBeLessThan(64 * 1024);
+			overlay.scrollByLines(-1_000_000);
+			expect(detail()).toContain("HEAD-MARKER");
+		} finally {
+			openSpy?.mockRestore();
+			overlay.dispose();
+		}
+	});
+
+	test("moving Main leaf during an older-history load preserves both histories", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "main-moving-race.jsonl");
+		const { records, lastId } = longPreviewRecords();
+		await Bun.write(file, transcript(records));
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession(file);
+		let leafId = lastId;
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
+			startOnRoster: true,
+			deferTranscriptLoad: true,
+			render: { getLeafId: () => leafId },
+		});
+		const realOpen = fs.promises.open.bind(fs.promises);
+		const releaseOlder = Promise.withResolvers<void>();
+		let olderPaused = false;
+		let readsDone = 0;
+		let bytesRead = 0;
+		let gateFirstOpen = true;
+		let openSpy: { mockRestore(): void } | undefined;
+		try {
+			const preview = () => overlay.renderHubDetail(120, 40, { previewKey: "main" }).join("\n");
+			await waitFor(() => preview().includes("TAIL-ROW-039"));
+			overlay.scrollByLines(-1_000_000);
+			openSpy = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+				const handle = await realOpen(...args);
+				const originalRead = handle.read.bind(handle);
+				Object.defineProperty(handle, "read", {
+					configurable: true,
+					value: async (...readArgs: Parameters<typeof handle.read>) => {
+						const result = await originalRead(...readArgs);
+						bytesRead += result.bytesRead;
+						if (result.bytesRead > 0) readsDone++;
+						return result;
+					},
+				});
+				if (gateFirstOpen) {
+					gateFirstOpen = false;
+					const originalStat = handle.stat.bind(handle);
+					let statCalls = 0;
+					let oldStat: unknown;
+					Object.defineProperty(handle, "stat", {
+						configurable: true,
+						value: async (options: unknown) => {
+							statCalls++;
+							if (statCalls === 1) {
+								oldStat = await originalStat(options as never);
+								return oldStat;
+							}
+							if (statCalls === 2) {
+								olderPaused = true;
+								await releaseOlder.promise;
+								return oldStat;
+							}
+							return originalStat(options as never);
+						},
+					});
+				}
+				return handle;
+			});
+			overlay.handleInput("g");
+			await waitFor(() => olderPaused);
+
+			const nextId = "new-moving-race";
+			leafId = nextId;
+			await Bun.write(file, transcript([...records, messageLine(nextId, "NEW-MOVING-RACE", lastId)]));
+			const readsBeforeAppend = readsDone;
+			const bytesBeforeAppend = bytesRead;
+			overlay.refreshFromRegistry();
+			await waitFor(() => readsDone > readsBeforeAppend);
+			await Bun.sleep(5);
+			expect(overlay.followingTail).toBe(false);
+			expect(bytesRead - bytesBeforeAppend).toBeLessThan(64 * 1024);
+
+			releaseOlder.resolve();
+			await waitFor(() => overlay.captureView().scrollOffset > 0, 1500);
+			overlay.handleInput("g");
+			expect(preview()).toContain("MIDDLE-MARKER");
+			overlay.handleInput("G");
+			await waitFor(() => preview().includes("NEW-MOVING-RACE"));
+		} finally {
+			releaseOlder.resolve();
+			openSpy?.mockRestore();
+			overlay.dispose();
+		}
+	});
+
+	test("unchanged-file leaf move recomputes from raw entries without rereading", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "main-leaf-switch.jsonl");
+		const records = [
+			messageLine("root", "ROOT-MARKER"),
+			messageLine("branch-a", "BRANCH-A-MARKER", "root"),
+			messageLine("branch-b", "BRANCH-B-MARKER", "root"),
+		];
+		await Bun.write(file, transcript(records));
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession(file);
+		let leafId = "branch-b";
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
+			initialKey: "main",
+			deferTranscriptLoad: true,
+			render: { getLeafId: () => leafId },
+		});
+		const realOpen = fs.promises.open.bind(fs.promises);
+		let openSpy: { mockRestore(): void } | undefined;
+		try {
+			const detail = () => overlay.renderHubDetail(120, 30).join("\n");
+			await waitFor(() => detail().includes("BRANCH-B-MARKER"));
+			expect(detail()).not.toContain("BRANCH-A-MARKER");
+			let bytesRead = 0;
+			openSpy = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+				const handle = await realOpen(...args);
+				const originalRead = handle.read.bind(handle);
+				Object.defineProperty(handle, "read", {
+					configurable: true,
+					value: async (...readArgs: Parameters<typeof handle.read>) => {
+						const result = await originalRead(...readArgs);
+						bytesRead += result.bytesRead;
+						return result;
+					},
+				});
+				return handle;
+			});
+			leafId = "branch-a";
+			overlay.refreshFromRegistry();
+			await waitFor(() => detail().includes("BRANCH-A-MARKER"));
+			expect(detail()).not.toContain("BRANCH-B-MARKER");
+			expect(bytesRead).toBe(0);
+		} finally {
+			openSpy?.mockRestore();
+			overlay.dispose();
+		}
+	});
+
+	test("moving Main leaf ahead of disk keeps last good content and picks it up without a read loop", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "main-leaf-ahead.jsonl");
+		const { records, lastId } = longPreviewRecords(30);
+		await Bun.write(file, transcript(records));
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession(file);
+		let leafId = lastId;
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
+			startOnRoster: true,
+			deferTranscriptLoad: true,
+			render: { getLeafId: () => leafId },
+		});
+		const realOpen = fs.promises.open.bind(fs.promises);
+		let bytesRead = 0;
+		let openSpy: { mockRestore(): void } | undefined;
+		try {
+			const preview = () => overlay.renderHubDetail(120, 20, { previewKey: "main" }).join("\n");
+			await waitFor(() => preview().includes("TAIL-ROW-029"));
+			openSpy = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+				const handle = await realOpen(...args);
+				const originalRead = handle.read.bind(handle);
+				Object.defineProperty(handle, "read", {
+					configurable: true,
+					value: async (...readArgs: Parameters<typeof handle.read>) => {
+						const result = await originalRead(...readArgs);
+						bytesRead += result.bytesRead;
+						return result;
+					},
+				});
+				return handle;
+			});
+			leafId = "future-leaf";
+			overlay.refreshFromRegistry();
+			await waitFor(() => bytesRead > 0, 1000);
+			await Bun.sleep(20);
+			expect(preview()).toContain("TAIL-ROW-029");
+			expect(preview()).not.toContain("Transcript unavailable");
+			const settledBytes = bytesRead;
+			overlay.refreshFromRegistry();
+			await Bun.sleep(20);
+			expect(bytesRead).toBe(settledBytes);
+
+			bytesRead = 0;
+			await Bun.write(file, transcript([...records, messageLine("future-leaf", "FUTURE-LEAF-MARKER", lastId)]));
+			overlay.refreshFromRegistry();
+			await waitFor(() => preview().includes("FUTURE-LEAF-MARKER"), 1000);
+			expect(bytesRead).toBeGreaterThan(0);
+			expect(bytesRead).toBeLessThan(64 * 1024);
+		} finally {
+			openSpy?.mockRestore();
+			overlay.dispose();
+		}
+	});
+
+	test("moving Main leaf while a load is in flight is not treated as a duplicate request", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "main-leaf-in-flight.jsonl");
+		await Bun.write(
+			file,
+			transcript([
+				messageLine("root", "ROOT-MARKER"),
+				messageLine("old-leaf", "OLD-BRANCH-MARKER", "root"),
+				messageLine("new-leaf", "NEW-BRANCH-MARKER", "root"),
+			]),
+		);
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession(file);
+		let leafId = "old-leaf";
+		const realOpen = fs.promises.open.bind(fs.promises);
+		const gate = Promise.withResolvers<fsAsync.FileHandle>();
+		let gated = false;
+		let openSpy: { mockRestore(): void } | undefined;
+		try {
+			openSpy = spyOn(fs.promises, "open").mockImplementationOnce(() => {
+				gated = true;
+				return gate.promise;
+			});
+			const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
+				initialKey: "main",
+				deferTranscriptLoad: true,
+				render: { getLeafId: () => leafId },
+			});
+			try {
+				const detail = () => overlay.renderHubDetail(120, 30).join("\n");
+				await waitFor(() => gated);
+				leafId = "new-leaf";
+				overlay.refreshFromRegistry();
+				gate.resolve(await realOpen(file, "r"));
+				await waitFor(() => detail().includes("NEW-BRANCH-MARKER"), 1000);
+				expect(detail()).not.toContain("OLD-BRANCH-MARKER");
+			} finally {
+				overlay.dispose();
+			}
+		} finally {
+			openSpy?.mockRestore();
+		}
+	});
+
 	test("rows arriving asynchronously keep the selected roster row visible", async () => {
 		const { registry } = taskRegistry(["a", "b"]);
 		let rows: RetainedSubsessionSummary[] = [];
