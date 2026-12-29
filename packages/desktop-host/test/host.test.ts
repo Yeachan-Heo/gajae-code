@@ -1457,7 +1457,7 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 				id: warningId,
 				role: "system",
 				isError: true,
-				text: expect.stringContaining("Could not restore model fixture/fixture"),
+				text: "Saved model fixture/fixture is no longer registered. Select a model with /model before sending a message.",
 			},
 		]);
 		expect(selected.messages.filter(message => message.id !== warningId)).toEqual(history.messages);
