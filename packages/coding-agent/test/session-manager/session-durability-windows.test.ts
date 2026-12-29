@@ -11,6 +11,7 @@ import {
 	listManagedCandidates,
 	resolveManagedScope,
 } from "../../src/sdk/session-readonly/scope";
+import type { ResumeSessionIdentity } from "../../src/sdk/session-readonly/storage";
 import {
 	canonicalBindingOpenFlags,
 	detachArtifactRootForMigration,
@@ -19,6 +20,7 @@ import {
 	openManagedCandidateForWrite,
 	restorePreparedArtifactRoot,
 } from "../../src/session/internal/managed-session-scope";
+import { fsyncResumeSessionIdentity, resumeSessionFsyncOpenFlags } from "../../src/session/session-manager";
 
 const temporaryDirectories: string[] = [];
 
@@ -546,5 +548,125 @@ describe("managed session Windows durability", () => {
 		const legacy = listed && bindManagedCandidateDigest(listed);
 		if (!legacy) throw new Error("Missing restarted legacy candidate");
 		expect(() => restorePreparedArtifactRoot(resolved.scope, legacy)).toThrow("durability_failed");
+	});
+});
+
+async function sessionRecoveryIdentity() {
+	const root = temporaryDirectory("gjc-recovery-fsync-");
+	temporaryDirectories.push(root);
+	const sessionFile = path.join(root, "session.jsonl");
+	await fs.writeFile(
+		sessionFile,
+		`${JSON.stringify({ type: "session", id: "recovery-fsync", timestamp: "2026-01-01T00:00:00.000Z", cwd: root })}\n`,
+	);
+	const stat = await fs.lstat(sessionFile, { bigint: true });
+	const identity: ResumeSessionIdentity = {
+		canonicalPath: sessionFile,
+		sessionId: "recovery-fsync",
+		dev: stat.dev,
+		ino: stat.ino,
+		nlink: stat.nlink,
+		size: Number(stat.size),
+		mtimeMs: Number(stat.mtimeMs),
+		mtimeNs: stat.mtimeNs,
+		ctimeNs: stat.ctimeNs,
+		sha256: "0".repeat(64),
+	};
+	return { sessionFile, identity };
+}
+
+describe("session persistence recovery fsync", () => {
+	it("selects writable no-follow transcript flags only on win32", () => {
+		const noFollow = syncFs.constants.O_NOFOLLOW ?? 0;
+		expect(resumeSessionFsyncOpenFlags("win32")).toBe(syncFs.constants.O_RDWR | noFollow);
+		for (const platform of ["darwin", "linux", "freebsd"] as const)
+			expect(resumeSessionFsyncOpenFlags(platform)).toBe(syncFs.constants.O_RDONLY | noFollow);
+	});
+
+	it("fsyncs a Windows transcript through a writable handle without directory fsync", async () => {
+		const { sessionFile, identity } = await sessionRecoveryIdentity();
+		const parentDirectory = path.dirname(sessionFile);
+		const noFollow = syncFs.constants.O_NOFOLLOW ?? 0;
+		const opened: Array<{ pathname: string; flags: number }> = [];
+		const descriptors = new Map<number, { pathname: string; flags: number }>();
+		const fsyncs: Array<{ pathname: string; flags: number; directory: boolean }> = [];
+		const openSync = syncFs.openSync.bind(syncFs);
+		const fsyncSync = syncFs.fsyncSync.bind(syncFs);
+		vi.spyOn(syncFs, "openSync").mockImplementation((pathname, flag, mode) => {
+			const flags = flag as number;
+			const fd = openSync(pathname, flags, mode);
+			if (typeof pathname === "string" && typeof flags === "number") {
+				opened.push({ pathname, flags });
+				descriptors.set(fd, { pathname, flags });
+			}
+			return fd;
+		});
+		vi.spyOn(syncFs, "fsyncSync").mockImplementation(fd => {
+			const info = descriptors.get(fd);
+			const directory = syncFs.fstatSync(fd).isDirectory();
+			if (info) fsyncs.push({ ...info, directory });
+			if (directory || info?.flags === (syncFs.constants.O_RDONLY | noFollow)) {
+				throw Object.assign(new Error("EPERM: operation not permitted, fsync"), { code: "EPERM" });
+			}
+			return fsyncSync(fd);
+		});
+
+		expect(() => fsyncResumeSessionIdentity(identity, "win32")).not.toThrow();
+		const transcriptOpens = opened.filter(entry => entry.pathname === sessionFile).map(entry => entry.flags);
+		expect(transcriptOpens).toContain(syncFs.constants.O_RDWR | noFollow);
+		expect(transcriptOpens).not.toContain(syncFs.constants.O_RDONLY | noFollow);
+		expect(opened.filter(entry => entry.pathname === parentDirectory)).toEqual([]);
+		expect(fsyncs.filter(entry => entry.directory || entry.pathname === parentDirectory)).toEqual([]);
+		expect(
+			fsyncs.some(entry => entry.pathname === sessionFile && entry.flags === (syncFs.constants.O_RDWR | noFollow)),
+		).toBe(true);
+	});
+
+	it("rejects a stale transcript identity before flushing on Windows", async () => {
+		const { sessionFile, identity } = await sessionRecoveryIdentity();
+		await fs.appendFile(sessionFile, "changed size\n");
+		const fsyncSync = vi.spyOn(syncFs, "fsyncSync");
+		expect(() => fsyncResumeSessionIdentity(identity, "win32")).toThrow(
+			"session_persistence_recovery_identity_mismatch",
+		);
+		expect(fsyncSync).not.toHaveBeenCalled();
+	});
+
+	it("keeps read-only transcript and directory fsync behavior on POSIX", async () => {
+		const { sessionFile, identity } = await sessionRecoveryIdentity();
+		const parentDirectory = path.dirname(sessionFile);
+		const noFollow = syncFs.constants.O_NOFOLLOW ?? 0;
+		const directoryFlags = (syncFs.constants.O_DIRECTORY ?? 0) | syncFs.constants.O_RDONLY;
+		const opened: Array<{ pathname: string; flags: number }> = [];
+		const descriptors = new Map<number, { pathname: string; flags: number }>();
+		const fsyncs: Array<{ pathname: string; flags: number; directory: boolean }> = [];
+		const openSync = syncFs.openSync.bind(syncFs);
+		const fsyncSync = syncFs.fsyncSync.bind(syncFs);
+		vi.spyOn(syncFs, "openSync").mockImplementation((pathname, flag, mode) => {
+			const flags = flag as number;
+			const fd = openSync(pathname, flags, mode);
+			if (typeof pathname === "string" && typeof flags === "number") {
+				opened.push({ pathname, flags });
+				descriptors.set(fd, { pathname, flags });
+			}
+			return fd;
+		});
+		vi.spyOn(syncFs, "fsyncSync").mockImplementation(fd => {
+			const info = descriptors.get(fd);
+			const directory = syncFs.fstatSync(fd).isDirectory();
+			if (info) fsyncs.push({ ...info, directory });
+			// Simulated POSIX behavior must not depend on the host platform supporting read-only fsync.
+			if (directory || process.platform === "win32") return;
+			return fsyncSync(fd);
+		});
+
+		expect(() => fsyncResumeSessionIdentity(identity, "linux")).not.toThrow();
+		const transcriptOpens = opened.filter(entry => entry.pathname === sessionFile).map(entry => entry.flags);
+		expect(transcriptOpens).toContain(syncFs.constants.O_RDONLY | noFollow);
+		expect(opened).toContainEqual({ pathname: parentDirectory, flags: directoryFlags });
+		expect(
+			fsyncs.some(entry => entry.pathname === sessionFile && entry.flags === (syncFs.constants.O_RDONLY | noFollow)),
+		).toBe(true);
+		expect(fsyncs.some(entry => entry.directory && entry.pathname === parentDirectory)).toBe(true);
 	});
 });
