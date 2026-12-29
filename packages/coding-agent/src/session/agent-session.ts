@@ -23089,6 +23089,9 @@ export class AgentSession {
 					allowInputCapabilityRebind: true,
 				}),
 			);
+			// A model-less saved-provider recovery needs an explicit choice. Resolving
+			// the default chain here could silently adopt a different account.
+			if (!this.model && this.#startupRecoveryBindingsRequired) throw new NoModelSelectedError();
 			if (userTurn) {
 				if (userSkillPrompt) this.#userTurnFallbackResetMessages.add(message);
 				await this.#resetDefaultFallbackForNewTurn();

@@ -924,7 +924,7 @@ export interface CreateAgentSessionResult {
 	startDeferredMcpConfig?: () => Promise<DeferredMcpConfigStartupResult>;
 	/** Starts a deferred memory backend. Present only when deferMemoryBackendStartup was requested. */
 	startDeferredMemoryBackend?: () => Promise<void>;
-	/** Warning if session was restored with a different model than saved */
+	/** Warning if the saved model changed or requires an explicit replacement */
 	modelFallbackMessage?: string;
 	/** LSP servers configured for lazy startup in interactive mode */
 	lspServers?: LspStartupServerInfo[];
@@ -6430,6 +6430,53 @@ async function createRegisteredSession(
 						: formatNoModelsAvailableFallback();
 			}
 		}
+		// Extensions have registered their providers. A removed concrete provider is
+		// not consent to adopt a settings default or a provisional recovery profile.
+		// Decide before credential binding, tool selection and prompt construction.
+		const savedConcrete =
+			restoresSavedChain && !interruptedMaterialization && existingSession.models.default
+				? parseModelString(existingSession.models.default)
+				: undefined;
+		const savedProviderLookup = () => {
+			const providers = new Set([
+				...modelRegistry.getConfiguredProviderIds(),
+				...modelRegistry.getRefreshableProviders(),
+			]);
+			return (provider?: string): string | undefined => {
+				if (!provider || provider.toLowerCase() === "pi") return undefined;
+				if (providers.has(provider) || modelRegistry.isRuntimeRegisteredProvider(provider)) return provider;
+				return [...providers].find(id => id.toLowerCase() === provider.toLowerCase());
+			};
+		};
+		let needsModelSelection = false;
+		if (
+			savedConcrete &&
+			savedDefaultWasUnresolved &&
+			!modelFromSavedChain &&
+			!preferredCredentialProvider &&
+			!savedDefaultCredentialUnavailable &&
+			!markerUnresolved() &&
+			!savedModelCommitChanged() &&
+			!savedModelCommitPending() &&
+			!postCommitFallbackSelected
+		) {
+			const knownProvider = savedProviderLookup();
+			if (
+				!knownProvider(parseModelString(defaultModelEntries[0])?.provider) &&
+				!knownProvider(savedConcrete.provider) &&
+				// Disabled built-ins are absent from discovery, but still registered.
+				!modelRegistry.isKnownProvider(savedConcrete.provider.toLowerCase())
+			) {
+				needsModelSelection = true;
+				model = undefined;
+				modelSelectedApi = undefined;
+				modelSelectedCommitGeneration = undefined;
+				recoveredSessionDefault = undefined;
+				startupActiveModelProfile = undefined;
+				const label = sanitizeDisplayLine(`${savedConcrete.provider}/${savedConcrete.id}`);
+				modelFallbackMessage = `Saved model ${label} is no longer registered. Select a model with /model before sending a message.`;
+			}
+		}
 		if (options.credentialSelector && !options.credentialSelector.provider && model) {
 			applyCredentialSelector(credentialSessionId, model.provider, options.credentialSelector.selector);
 		}
@@ -7307,27 +7354,15 @@ async function createRegisteredSession(
 			!preferredCredentialProvider
 		) {
 			const head = parseModelString(defaultModelEntries[0]);
-			const concrete =
-				!interruptedMaterialization && existingSession.models.default
-					? parseModelString(existingSession.models.default)
-					: undefined;
-			const providers = new Set([
-				...modelRegistry.getConfiguredProviderIds(),
-				...modelRegistry.getRefreshableProviders(),
-			]);
-			const knownProvider = (provider?: string): string | undefined => {
-				if (!provider || provider.toLowerCase() === "pi") return undefined;
-				if (providers.has(provider) || modelRegistry.isRuntimeRegisteredProvider(provider)) return provider;
-				return [...providers].find(id => id.toLowerCase() === provider.toLowerCase());
-			};
+			const knownProvider = savedProviderLookup();
 			// A slash can also belong to a raw model id. The scalar persisted by the
 			// resolver disambiguates aliases and routes whose prefix isn't a provider.
 			// A materialization receipt supersedes the old scalar with the settings chain.
-			const headProvider = knownProvider(head?.provider) ?? knownProvider(concrete?.provider);
+			const headProvider = knownProvider(head?.provider) ?? knownProvider(savedConcrete?.provider);
 			// An exhausted selector-only chain need not have ever resolved. A concrete
 			// saved model, however, cannot lose its provider and silently switch accounts.
 			unrelatedFallbackEvidenceMissing =
-				!headProvider && (concrete !== undefined || !head || head.provider.toLowerCase() === "pi");
+				!headProvider && (savedConcrete !== undefined || !head || head.provider.toLowerCase() === "pi");
 			// A missing listing is not evidence that a later chain entry was withdrawn.
 			// The destination's model listing also proves its own provider listing.
 			const skippedProviders = new Set<string>();
@@ -8434,7 +8469,7 @@ async function createRegisteredSession(
 			persistedDefaultChain?.preserveGlobalProfile === true &&
 			!interruptedMaterialization &&
 			restoredSavedSelector !== undefined;
-		if (retainedRecoveryBindingsAfterLateRestore || restoredPreservedDefault) {
+		if (needsModelSelection || retainedRecoveryBindingsAfterLateRestore || restoredPreservedDefault) {
 			session.markStartupRecoveryBindingsRequired();
 		}
 		if (recoveredSessionDefault)
@@ -8710,6 +8745,9 @@ async function createRegisteredSession(
 		// triggers it. `deferMemoryBackendStartup` keeps the caller-driven timing.
 		const startMemoryBackend = (): Promise<void> => {
 			if (memoryStartupTask) return memoryStartupTask;
+			// Consolidation can send prior rollouts through a settings default
+			// independently of prompt admission. Leave deferred startup retryable.
+			if (needsModelSelection && !session.model) return Promise.resolve();
 			memoryStartupTask = logger.time("startMemoryStartupTask", async () => {
 				// The legacy startup call is the sole activation boundary. `prewarm()` records
 				// that trigger while retaining the service's typed diagnostic on initialization

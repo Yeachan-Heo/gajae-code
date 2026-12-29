@@ -662,13 +662,16 @@ Even without a marker, automatic recovery outside an exhausted saved chain must
 verify a current listing for every configured provider it skips and confirm the
 recovered model in the destination listing. An unavailable listing does not mean
 that a model was withdrawn. If the provider of a concrete saved model is no
-longer registered and the selector cannot identify a current provider, select a
-replacement explicitly. A chain of unresolved selectors without a concrete saved
+longer registered and the selector cannot identify a current provider, an ordinary
+resume opens the conversation without a model. `modelFallbackMessage` identifies
+the missing model. Select a replacement with `/model` or `session.setModel(...)`
+before sending a prompt. An available successor in the saved chain still takes priority. A chain of unresolved selectors without a concrete saved
 model can still use the configured default. This cross-provider check does not
 require a new listing for an ordinary fallback inside the same provider.
 An explicit credential preference is not an automatic provider switch. Standalone CLI setup,
 including `--force`, records the marker before replacing the file. For custom setup
-writers, `reloadAtCommit(...).hold(stagedFile)` records the generation; `hold()`
+writers, import `reloadAtCommit` from `@gajae-code/coding-agent/setup/provider-onboarding`.
+`reloadAtCommit(...).hold(stagedFile)` records the generation; `hold()`
 alone orders the in-process reload but provides no restart marker.
 While a restart marker remains unresolved, a saved dynamic model also needs listing
 evidence for the resumed credential. A fresh authoritative cache with the same

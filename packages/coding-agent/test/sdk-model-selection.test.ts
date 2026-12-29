@@ -20,6 +20,7 @@ import { materializeActiveModelProfileAssignments } from "@gajae-code/coding-age
 import type { ModelProfileDefinition } from "@gajae-code/coding-agent/config/model-profiles";
 import { ModelRegistry, ModelsConfigFile } from "@gajae-code/coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
+import { localBackend } from "@gajae-code/coding-agent/memory-backend/local-backend";
 import { type CreateAgentSessionResult, createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
@@ -5293,22 +5294,76 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(error.message).toContain("is no longer available after its provider configuration changed");
 		});
 
-		test.each([
-			false,
-			true,
-		])("markerless recovery cannot switch away from a removed concrete provider (chain=%s)", async chain => {
-			const removed = "fixture-removed";
+		for (const shared of [false, true])
+			test.each([
+				false,
+				true,
+			])(`markerless recovery opens without a removed concrete provider (shared=${shared}, chain=%s)`, async chain => {
+				const removed = "fixture-removed";
+				const fallback = "fixture-fallback";
+				await seedProviders({ [removed]: OLD, [fallback]: NEW }, { pin: chain, keyless: false });
+				const first = `${removed}/${commitModel}`;
+				const saved = chain ? commitSession(first, `${removed}/second`) : commitSession(first);
+				writeProviders({ [fallback]: NEW });
+				await modelRegistry.refresh("offline", commitScope);
+				using hosts = recordHosts();
+				await modelRegistry.refreshProvider(fallback, "online", commitScope);
+				expect(modelRegistry.getConfiguredProviderIds()).not.toContain(removed);
+				const settings = Settings.isolated({
+					"memory.backend": "local",
+					modelRoles: {
+						default: chain ? `${fallback}/${commitModel}` : [`${fallback}/${commitModel}`, `${fallback}/second`],
+					},
+				});
+				using memoryStart = vi.spyOn(localBackend, "start").mockImplementation(() => {});
+				const options = shared
+					? sharedRegistrySessionOptions(saved, settings)
+					: commitSessionOptions(saved, settings);
+				const { session, modelFallbackMessage, startDeferredMemoryBackend } = await createAgentSession({
+					...options,
+					deferMemoryBackendStartup: shared,
+				});
+				try {
+					await startDeferredMemoryBackend?.();
+					expect(memoryStart).not.toHaveBeenCalled();
+					expect(session.model).toBeUndefined();
+					expect(modelFallbackMessage).toContain(first);
+					expect(modelFallbackMessage).toContain("Select a model");
+					const mock = createMockModel({ handler: { content: ["done"] } });
+					session.agent.streamFn = mock.stream;
+					hosts.held = true;
+					await expect(session.prompt("Not yet")).rejects.toMatchObject({
+						code: "model_not_selected",
+						admitted: false,
+					});
+					expect(mock.calls).toHaveLength(0);
+					expect(hosts.afterHold).toEqual([]);
+					await session.setModel(modelRegistry.find(fallback, commitModel, commitScope)!);
+					if (shared) {
+						await startDeferredMemoryBackend?.();
+						expect(memoryStart).toHaveBeenCalledTimes(1);
+					}
+					await session.prompt("Ready");
+					expect(mock.calls).toHaveLength(1);
+				} finally {
+					await session.dispose();
+				}
+			});
+
+		test("disabling a built-in provider is not removal of its registration", async () => {
 			const fallback = "fixture-fallback";
-			await seedProviders({ [removed]: OLD, [fallback]: NEW }, { pin: chain, keyless: false });
-			const first = `${removed}/${commitModel}`;
-			const saved = chain ? commitSession(first, `${removed}/second`) : commitSession(first);
-			writeProviders({ [fallback]: NEW });
-			await modelRegistry.refresh("offline", commitScope);
+			await seedProviders({ [fallback]: NEW });
 			using _hosts = recordHosts();
 			await modelRegistry.refreshProvider(fallback, "online", commitScope);
-			expect(modelRegistry.getConfiguredProviderIds()).not.toContain(removed);
-			const settings = Settings.isolated({ modelRoles: { default: `${fallback}/${commitModel}` } });
-			const error = await startupError(sharedRegistrySessionOptions(saved, settings));
+			const settings = Settings.isolated({
+				disabledProviders: ["openai"],
+				modelRoles: { default: `${fallback}/${commitModel}` },
+			});
+			modelRegistry.setScopedSettings(settings);
+			expect(modelRegistry.getRefreshableProviders()).not.toContain("openai");
+			const error = await startupError(
+				sharedRegistrySessionOptions(commitSession("openai/missing-model"), settings),
+			);
 			expect(error.message).toContain("is no longer available after its provider configuration changed");
 		});
 
@@ -5329,15 +5384,13 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				saved,
 				Settings.isolated({ modelRoles: { default: `${fallback}/${commitModel}` } }),
 			);
-			if (!available) {
-				expect((await startupError(options)).message).toContain(
-					"is no longer available after its provider configuration changed",
-				);
-				return;
-			}
-			const { session } = await createAgentSession(options);
+			const { session, modelFallbackMessage } = await createAgentSession(options);
 			try {
-				expect(session.model).toMatchObject({ provider: next, id: commitModel });
+				if (available) expect(session.model).toMatchObject({ provider: next, id: commitModel });
+				else {
+					expect(session.model).toBeUndefined();
+					expect(modelFallbackMessage).toContain(`${removed}/first`);
+				}
 			} finally {
 				await session.dispose();
 			}
