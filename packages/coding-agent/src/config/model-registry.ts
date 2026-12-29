@@ -1817,7 +1817,13 @@ function fingerprintDescriptorDiscoveryProvenance(
 		return undefined;
 	}
 	// Previous Copilot snapshots may contain non-chat rows and inherited efforts.
-	const discoveryIdentity = providerId === "github-copilot" ? "copilot-chat-inventory-v1" : undefined;
+	// Base Venice snapshots predate model_spec reasoning and completion-limit mapping.
+	const discoveryIdentity =
+		providerId === "github-copilot"
+			? "copilot-chat-inventory-v1"
+			: providerId === "venice"
+				? "venice-discovery-metadata-v1"
+				: undefined;
 	const localIdentityGuard = localIdentityGuardVersion(providerId, endpoint);
 	return crypto
 		.createHash("sha256")

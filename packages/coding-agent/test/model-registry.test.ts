@@ -13,7 +13,9 @@ import {
 	type Model,
 	type OpenAICompat,
 	readModelCache,
+	resolveProviderModels,
 	type ThinkingConfig,
+	veniceModelManagerOptions,
 	writeModelCache,
 } from "@gajae-code/ai";
 
@@ -364,6 +366,101 @@ describe("ModelRegistry", () => {
 		});
 		return crypto.createHash("sha256").update("gajae:model-discovery-provenance\0").update(context).digest("hex");
 	}
+
+	function descriptorDiscoveryProvenance(authEvidence: string, endpoint: string, discoveryIdentity?: string) {
+		const context = JSON.stringify({
+			authEvidence,
+			endpoint,
+			...(discoveryIdentity !== undefined ? { discoveryIdentity } : {}),
+		});
+		return crypto.createHash("sha256").update("gajae:model-discovery-provenance\0").update(context).digest("hex");
+	}
+
+	test("refetches fresh base-version Venice discovery cache for model_spec metadata", async () => {
+		const modelId = "venice-cross-version-reasoner";
+		const endpoint = "https://api.venice.ai/api/v1";
+		const apiKey = "venice-base-cache-key";
+		authStorage.setRuntimeApiKey("venice", apiKey);
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+			automaticRefresh: false,
+		});
+		const authEvidence = authStorage.getProviderEvidenceGeneration("venice", apiKey, registry.getAuthStorageOwner());
+		const baseProvenance = descriptorDiscoveryProvenance(authEvidence, endpoint);
+		const cachedModel: Model<"openai-completions"> = {
+			id: modelId,
+			name: modelId,
+			api: "openai-completions",
+			provider: "venice",
+			baseUrl: endpoint,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 8192,
+			compat: { supportsUsageInStreaming: false },
+		};
+		await resolveProviderModels<Api>(
+			{
+				...veniceModelManagerOptions({ apiKey }),
+				cacheDbPath,
+				cacheDynamicModelProvenance: baseProvenance,
+				fetchDynamicModels: async () => [cachedModel],
+			},
+			"online",
+		);
+		const seededCache = readModelCache<Api>("venice", 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+		expect(seededCache?.dynamicModelProvenance).toBe(baseProvenance);
+		expect(seededCache?.models.find(model => model.id === modelId)).toMatchObject({
+			reasoning: false,
+			maxTokens: 8192,
+		});
+		expect(registry.find("venice", modelId)).toBeUndefined();
+
+		let fetches = 0;
+		using _hook = hookFetch(input => {
+			const url = String(input);
+			if (url !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${url}`);
+			fetches++;
+			return new Response(
+				JSON.stringify({
+					data: [
+						{
+							id: modelId,
+							context_length: 1_000_000,
+							max_tokens: 8192,
+							model_spec: {
+								capabilities: {
+									supportsReasoning: true,
+									supportsReasoningEffort: true,
+									reasoningEffortOptions: ["none", "low", "high", "max"],
+									defaultReasoningEffort: "high",
+								},
+								maxCompletionTokens: 131072,
+							},
+						},
+					],
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			);
+		});
+
+		await registry.refreshProvider("venice", "online-if-uncached");
+
+		expect(fetches).toBe(1);
+		expect(registry.find("venice", modelId)).toMatchObject({
+			reasoning: true,
+			maxTokens: 131072,
+			maxTokensSource: "discovered",
+			thinking: {
+				minLevel: "low",
+				maxLevel: "max",
+				levels: ["low", "high", "max"],
+				defaultLevel: "high",
+				supportsOff: true,
+			},
+		});
+		await registry.dispose();
+	});
 
 	function mockOllamaDiscovery(modelNames: string[]) {
 		return hookFetch(input => {
