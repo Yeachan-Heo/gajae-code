@@ -1,7 +1,53 @@
+import * as crypto from "node:crypto";
+
 export interface SessionStateSnapshot {
 	isStreaming: boolean;
 	steeringQueueDepth: number;
 	followupQueueDepth: number;
+}
+
+export interface SendPromptOptions {
+	/** Durable caller-chosen correlation identity sent as turn.prompt clientRef. */
+	clientRef?: string;
+}
+
+export interface PromptDispatchAck {
+	commandId: string;
+	turnId?: string;
+	clientRef?: string;
+	ack: boolean;
+}
+
+export interface PromptReconciliationOutcome {
+	kind?: string;
+	reason?: string;
+	code?: string;
+	provenance?: string;
+	admitted?: false;
+}
+
+export type PromptReconciliationResult =
+	| {
+			status: "admitted" | "accepted" | "in_flight" | "terminal_ok" | "failed";
+			commandId: string;
+			turnId?: string;
+			errorCode?: string;
+			refusalNotAdmitted?: boolean;
+			outcome?: PromptReconciliationOutcome;
+	  }
+	| { status: "unknown" }
+	| { status: "unsupported" };
+
+export interface SingleFlightAcceptHooks {
+	/** Persist durable dispatch intent after idle preflight and before sendPrompt. */
+	beforeDispatch?: (dispatch: { clientRef: string; promptDigest: string }) => Promise<void>;
+	/** Persist the host acknowledgement before waiting for a correlated agent_start. */
+	onAcknowledged?: (ack: {
+		clientRef: string;
+		commandId: string;
+		turnId?: string;
+		preSubmitCursor: number;
+	}) => Promise<void>;
 }
 
 export interface HarnessSessionTransportCloseContext {
@@ -34,13 +80,19 @@ export interface AgentStartResult {
 export interface HarnessSessionTransport {
 	getState(): Promise<SessionStateSnapshot>;
 	/** Throws PromptNotAdmittedError only with proof that the prompt did not run; any other error leaves it unknown. */
-	sendPrompt(prompt: string): Promise<{ commandId: string; ack: boolean }>;
+	sendPrompt(prompt: string, options?: SendPromptOptions): Promise<PromptDispatchAck>;
 	eventCursor(): number;
 	/**
 	 * Require a live start strictly after the cursor and, when supplied, an exact command ID match.
 	 * A live start without a commandId resolves `{ commandIdMissing: true }` instead of waiting for timeout.
 	 */
 	waitForAgentStart(afterCursor: number, timeoutMs: number, commandId?: string): Promise<AgentStartResult | null>;
+	/** Host capability evidence; false rejects dispatch before sending. */
+	supportsPromptCorrelation?(): boolean;
+	/** Durable host lookup for a previously dispatched clientRef after owner loss. */
+	reconcilePrompt?(clientRef: string): Promise<PromptReconciliationResult>;
+	/** Notify when the transport reconnects so the owner can reconcile an in-flight dispatch. */
+	onReconnect?(listener: () => void): () => void;
 	/**
 	 * Await every transport-owned cleanup step. close() MUST NOT call public
 	 * RuntimeOwner.stop(), which would circularly await this close and hang. A transport
@@ -78,8 +130,7 @@ export async function singleFlightAccept(
 	transport: HarnessSessionTransport,
 	prompt: string,
 	timeoutMs: number,
-	beforeDispatch?: () => Promise<void>,
-	onAcknowledged?: (commandId: string, preSubmitCursor: number) => Promise<void>,
+	hooks: SingleFlightAcceptHooks = {},
 ): Promise<AcceptanceResult> {
 	const busy = accepting.has(transport);
 	if (!busy) accepting.add(transport);
@@ -95,24 +146,50 @@ export async function singleFlightAccept(
 				preSubmitState: pre,
 			};
 		}
+		if (transport.supportsPromptCorrelation?.() === false) {
+			return {
+				accepted: false,
+				reason: "unsupported-host:turn-prompt-correlation",
+				commandId: null,
+				preSubmitCursor: transport.eventCursor(),
+				agentStartCursor: null,
+				preSubmitState: pre,
+			};
+		}
+		const clientRef = crypto.randomUUID();
+		const promptDigest = crypto.createHash("sha256").update(prompt).digest("hex");
 		// The owner must commit its uncertainty marker before the SDK can have an effect.
 		// Frames arriving during that write cannot belong to this request.
-		if (beforeDispatch) await beforeDispatch();
+		if (hooks.beforeDispatch) await hooks.beforeDispatch({ clientRef, promptDigest });
 		const preSubmitCursor = transport.eventCursor();
-		const { commandId, ack } = await transport.sendPrompt(prompt);
+		const {
+			commandId,
+			turnId,
+			clientRef: acknowledgedClientRef,
+			ack,
+		} = await transport.sendPrompt(prompt, {
+			clientRef,
+		});
 		if (ack === false) {
 			return {
 				accepted: false,
 				reason: "no-ack",
-				commandId,
+				commandId: commandId ?? null,
 				preSubmitCursor,
 				agentStartCursor: null,
 				preSubmitState: pre,
 			};
 		}
-		if (ack !== true || typeof commandId !== "string" || !commandId.trim()) throw new Error("invalid-prompt-ack");
-		// The SDK owns this command even when provider preflight never starts a turn.
-		if (onAcknowledged) await onAcknowledged(commandId, preSubmitCursor);
+		if (
+			ack !== true ||
+			typeof commandId !== "string" ||
+			!commandId.trim() ||
+			(acknowledgedClientRef !== undefined && acknowledgedClientRef !== clientRef)
+		)
+			throw new Error("invalid-prompt-ack");
+		if (hooks.onAcknowledged) {
+			await hooks.onAcknowledged({ clientRef, commandId, turnId, preSubmitCursor });
+		}
 		const started = await transport.waitForAgentStart(preSubmitCursor, timeoutMs, commandId);
 		if (!started || started.commandIdMissing) {
 			return {

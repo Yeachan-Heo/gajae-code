@@ -12,6 +12,8 @@ import {
 	sessionPaths,
 	writeSessionState,
 } from "../../src/harness-control-plane/storage";
+import { SESSION_SCHEMA_VERSION } from "../../src/harness-control-plane/types";
+import { TURN_PROMPT_CORRELATION_CAPABILITY } from "../../src/sdk/prompt-status";
 import { trackTempDirs } from "../helpers/tracked-temp-dirs";
 import { createHarnessCliEnvWithFixtureBroker, type HarnessCliBrokerFixture } from "./cli-workspace-env";
 
@@ -40,7 +42,9 @@ let cliEnv: HarnessCliBrokerFixture;
 
 let sdkServer: ReturnType<typeof Bun.serve>;
 let disableSdkHost = false;
+let fixtureTurnResult: Record<string, unknown> | null = null;
 let completeBeforeAck = false;
+let busyBeforePromptAck = false;
 let holdAck: (() => void) | undefined;
 let replayEvents: Record<string, unknown>[] = [];
 let controlRequests = 0;
@@ -48,6 +52,7 @@ let completeTurn: (() => void) | undefined;
 let disconnectTurn: (() => void) | undefined;
 
 async function startSdkFixture(): Promise<void> {
+	fixtureTurnResult = null;
 	let connection = 0;
 	sdkServer = Bun.serve<{ token: string }>({
 		port: 0,
@@ -57,12 +62,29 @@ async function startSdkFixture(): Promise<void> {
 		},
 		websocket: {
 			open(ws) {
-				ws.send(JSON.stringify({ type: "hello", connectionId: `fixture-${++connection}` }));
+				ws.send(
+					JSON.stringify({
+						type: "hello",
+						connectionId: `fixture-${++connection}`,
+						capabilities: [TURN_PROMPT_CORRELATION_CAPABILITY],
+					}),
+				);
 			},
 			message(ws, message) {
 				const frame = JSON.parse(String(message)) as Record<string, unknown>;
 				const id = frame.id as string;
 				if (frame.type === "query_request") {
+					if (frame.query === "turn.result") {
+						ws.send(
+							JSON.stringify({
+								type: "query_response",
+								id,
+								ok: true,
+								result: fixtureTurnResult ?? { status: "unknown" },
+							}),
+						);
+						return;
+					}
 					const item =
 						frame.query === "session.metadata"
 							? { sessionId: SID, name: "Fixture", cwd: workspace, kind: "main" }
@@ -94,8 +116,32 @@ async function startSdkFixture(): Promise<void> {
 				}
 				if (frame.type === "control_request") {
 					controlRequests++;
+					const input = (frame.input ?? {}) as Record<string, unknown>;
+					const clientRef = typeof input.clientRef === "string" ? input.clientRef : undefined;
+					if (busyBeforePromptAck && frame.operation === "turn.prompt") {
+						busyBeforePromptAck = false;
+						ws.send(
+							JSON.stringify({
+								type: "control_response",
+								id,
+								ok: false,
+								error: { code: "busy", message: "Session is not idle.", admitted: false },
+							}),
+						);
+						return;
+					}
 					const emit = (type: string) =>
-						ws.send(JSON.stringify({ type: "event", payload: { type, commandId: "fixture-command" } }));
+						ws.send(
+							JSON.stringify({
+								type: "event",
+								payload: {
+									type,
+									sessionId: SID,
+									commandId: "fixture-command",
+									turnId: "fixture-turn",
+								},
+							}),
+						);
 					if (completeBeforeAck) {
 						emit("agent_start");
 						emit("tool_execution_start");
@@ -107,7 +153,12 @@ async function startSdkFixture(): Promise<void> {
 							type: "control_response",
 							id,
 							ok: true,
-							result: { commandId: "fixture-command", accepted: true },
+							result: {
+								commandId: "fixture-command",
+								turnId: "fixture-turn",
+								accepted: true,
+								...(clientRef === undefined ? {} : { clientRef }),
+							},
 						}),
 					);
 					if (!completeBeforeAck) {
@@ -279,6 +330,7 @@ beforeEach(async () => {
 
 	disableSdkHost = false;
 	completeBeforeAck = false;
+	busyBeforePromptAck = false;
 	completeTurn = undefined;
 	disconnectTurn = undefined;
 	replayEvents = [];
@@ -472,14 +524,14 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		},
 		60_000,
 	);
-	async function expectUnknownPromptAfterRecovery(expectedRequests = 0) {
+	async function expectUnknownPromptAfterRecovery(expectedRequests = 0, expectedReason = "prompt-identity-unknown") {
 		const recovered = await runHarness(["recover", "--session", SID]);
 		expect(recovered.json?.evidence).toMatchObject({ restoredOwner: true });
 		for (const verb of ["submit", "validate", "finalize", "recover"]) {
 			expect(recovered.json?.nextAllowedActions).toContainEqual({
 				verb,
 				available: false,
-				reason: "prompt-identity-unknown",
+				reason: expectedReason,
 			});
 		}
 		const attempt = await runHarness([
@@ -490,12 +542,12 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 			JSON.stringify({ goal: "again", maxIterations: 0 }),
 		]);
 		expect(attempt.code).toBe(1);
-		expect(attempt.json?.evidence).toMatchObject({ reason: "prompt-identity-unknown" });
+		expect(attempt.json?.evidence).toMatchObject({ reason: expectedReason });
 		const submit = await runHarness(["submit", "--session", SID, "--input", JSON.stringify({ prompt: "again" })]);
 		expect(submit.json?.evidence).toMatchObject({
 			accepted: false,
 			submitted: false,
-			reason: "prompt-identity-unknown",
+			reason: expectedReason,
 		});
 		expect(controlRequests).toBe(expectedRequests);
 	}
@@ -560,7 +612,7 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 				replayEvents = [
 					{ type: "event", payload: { type: "agent_end", sessionId: SID, commandId: "fixture-command" } },
 				];
-			await expectUnknownPromptAfterRecovery(1);
+			await expectUnknownPromptAfterRecovery(1, "dispatch-outcome-unknown");
 			expect((await readEvents(root, SID, 0)).some(event => event.kind === "rpc_agent_completed")).toBe(false);
 		}, 60_000);
 	}
@@ -809,6 +861,108 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		const ret = await runHarness(["retire", "--session", SID]);
 		expect((ret.json?.evidence as Record<string, unknown>).retired).toBe(true);
 	}, 60_000);
+	it("recover bootstraps a legacy schema-v1 never-started session without legacy dispatch fencing", async () => {
+		gitInit(workspace);
+		const started = await runHarness([
+			"start",
+			"--input",
+			JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
+		]);
+		expect(started.code).toBe(0);
+		const legacy = await readSessionState(root, SID);
+		if (!legacy) throw new Error("Missing manual session");
+		legacy.schemaVersion = 1;
+		await writeSessionState(root, legacy);
+
+		const recovered = await runHarness(["recover", "--session", SID]);
+		expect(recovered.code).toBe(0);
+		expect(recovered.json?.evidence).toMatchObject({ bootstrappedOwner: true });
+		const state = await readSessionState(root, SID);
+		expect(state?.schemaVersion).toBe(SESSION_SCHEMA_VERSION);
+		expect(state?.ownerNeverStarted).toBeUndefined();
+		expect(state?.blockers).not.toContain("dispatch-outcome-unknown");
+		expect((recovered.json?.state as Record<string, unknown>).ownerLive).toBe(true);
+
+		const submitted = await runHarness([
+			"submit",
+			"--session",
+			SID,
+			"--input",
+			JSON.stringify({ prompt: "first prompt after schema-v1 recovery" }),
+		]);
+		expect(submitted.json?.evidence).toMatchObject({ accepted: true });
+		const ret = await runHarness(["retire", "--session", SID]);
+		expect((ret.json?.evidence as Record<string, unknown>).retired).toBe(true);
+	}, 60_000);
+	it("does not bootstrap a rolled-back legacy launched state as never-started", async () => {
+		gitInit(workspace);
+		const started = await runHarness([
+			"start",
+			"--input",
+			JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
+		]);
+		expect(started.code).toBe(0);
+		const state = await readSessionState(root, SID);
+		if (!state) throw new Error("Missing manual session");
+		const launchedAt = new Date(Date.parse(state.updatedAt) + 1_000).toISOString();
+		// Legacy owner launch persisted handle evidence before dispatch. A power-loss
+		// rollback may keep this earlier state while losing later lease/event/intent writes.
+		state.schemaVersion = 1;
+		state.updatedAt = launchedAt;
+		state.handle.processHandle = { kind: "runtime-owner", ownerId: "owner-launched", pid: 4_242 };
+		state.handle.ownerHandle.endpoint = path.join(root, "launched.sock");
+		state.handle.ownerHandle.heartbeatAt = launchedAt;
+		state.handle.viewportHandle.tmuxSessionName = `gajae_code_harness_${SID}`;
+		await writeSessionState(root, state);
+
+		const recovered = await runHarness(["recover", "--session", SID]);
+		expect(recovered.code).toBe(1);
+		const evidence = (recovered.json?.evidence ?? {}) as Record<string, unknown>;
+		expect(evidence.bootstrappedOwner).toBeUndefined();
+		expect(evidence.restoredOwner).toBeUndefined();
+		const after = await readSessionState(root, SID);
+		expect(after?.ownerNeverStarted).toBeUndefined();
+		expect(after?.schemaVersion).toBe(1);
+		expect((await resolveOwner(root, SID)).live).toBe(false);
+	}, 60_000);
+	it("clears a durable dispatch intent after a host pre-admission busy refusal", async () => {
+		gitInit(workspace);
+		const started = await runHarness([
+			"start",
+			"--input",
+			JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID, detach: true }),
+		]);
+		expect(started.code).toBe(0);
+		busyBeforePromptAck = true;
+		const refused = await runHarness([
+			"submit",
+			"--session",
+			SID,
+			"--input",
+			JSON.stringify({ prompt: "retry after host busy refusal" }),
+		]);
+		expect(refused.json?.evidence).toMatchObject({
+			accepted: false,
+			submitted: false,
+			reason: "prompt-not-admitted",
+			errorCode: "busy",
+		});
+		expect(refused.json?.nextAllowedActions).toContainEqual({ verb: "submit", available: true });
+		const cleared = await readSessionState(root, SID);
+		expect(cleared?.pendingDispatch).toBeUndefined();
+		expect(cleared?.blockers).not.toContain("dispatch-outcome-unknown");
+
+		const retried = await runHarness([
+			"submit",
+			"--session",
+			SID,
+			"--input",
+			JSON.stringify({ prompt: "retry after host busy refusal" }),
+		]);
+		expect(retried.json?.evidence).toMatchObject({ accepted: true });
+		const ret = await runHarness(["retire", "--session", SID]);
+		expect((ret.json?.evidence as Record<string, unknown>).retired).toBe(true);
+	}, 60_000);
 	it("recover does not bootstrap an unlaunched session when a prior lease exists", async () => {
 		gitInit(workspace);
 		const started = await runHarness([
@@ -892,6 +1046,48 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		// retire routes to the live owner, which stops cleanly without mutating the worktree.
 		expect((ret.json?.evidence as Record<string, unknown>).retired).toBe(true);
 		expect(await readFile(dirtyFile, "utf8")).toBe("user-work");
+	}, 60_000);
+
+	it("recover preserves replacement-owner startup reconciliation for a pending dispatch", async () => {
+		gitInit(workspace);
+		const started = await runHarness([
+			"start",
+			"--input",
+			JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
+		]);
+		expect(started.code).toBe(0);
+		const state = await readSessionState(root, SID);
+		if (!state) throw new Error("missing seeded session state");
+		const now = new Date().toISOString();
+		state.pendingDispatch = {
+			clientRef: "recover-pending-ref",
+			targetSessionId: SID,
+			promptDigest: "digest",
+			phase: "intent",
+			createdAt: now,
+			updatedAt: now,
+		};
+		state.updatedAt = now;
+		await writeSessionState(root, state);
+		fixtureTurnResult = {
+			status: "terminal_ok",
+			clientRef: "recover-pending-ref",
+			commandId: "fixture-command",
+			turnId: "fixture-turn",
+		};
+
+		const recovered = await runHarness(["recover", "--session", SID]);
+		expect(recovered.code).toBe(0);
+		const evidence = recovered.json?.evidence as Record<string, unknown>;
+		expect(evidence.bootstrappedOwner).toBeUndefined();
+		expect(evidence.restoredOwner).toBe(true);
+		expect((recovered.json?.state as Record<string, unknown>).lifecycle).toBe("finalizing");
+		const reconciled = await readSessionState(root, SID);
+		expect(reconciled?.pendingDispatch).toBeUndefined();
+		expect(reconciled?.lifecycle).toBe("finalizing");
+
+		const ret = await runHarness(["retire", "--session", SID]);
+		expect((ret.json?.evidence as Record<string, unknown>).retired).toBe(true);
 	}, 60_000);
 });
 

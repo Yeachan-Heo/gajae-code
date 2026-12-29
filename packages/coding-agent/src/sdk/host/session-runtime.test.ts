@@ -53,6 +53,10 @@ import {
 	resetHostSessionStorageForTests,
 	setBrokerLaunchHostSessionStorageEnvironment,
 } from "../../session/host-session-storage";
+import {
+	PromptPreflightCancelledError,
+	QueuedSubmissionUncertainError,
+} from "../../session/internal/prompt-ingress-refusal";
 import { SessionManager } from "../../session/session-manager";
 import { SessionHeldError } from "../../session/session-owner-holder";
 import {
@@ -12097,11 +12101,12 @@ describe("post-acceptance invocation terminalization", () => {
 				error: {
 					code: "live_session",
 					message: refusal.operatorMessage,
+					admitted: false,
 					holder: { surface: "terminal", pid: 4242 },
 				},
 			});
 			const rejected = await harness.control("turn.prompt", { text: "again", clientRef: "held-ref-2" });
-			expect(Object.keys(rejected.error as object).sort()).toEqual(["code", "holder", "message"]);
+			expect(Object.keys(rejected.error as object).sort()).toEqual(["admitted", "code", "holder", "message"]);
 			expect((rejected.error as { holder?: object }).holder).toEqual({ surface: "terminal", pid: 4242 });
 			// The submission status agrees with the response.
 			const status = await harness.query("turn.prompt_status", { clientRef: "held-ref" });
@@ -16327,6 +16332,249 @@ test("SDK-only host keeps pending preflights on a stale conditional abort in the
 		await Bun.sleep(30);
 		expect(signalB?.aborted).toBe(true);
 		expect(signalA?.aborted).toBe(false);
+	} finally {
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SDK-only host propagates admitted:false for a cancelled preflight control error and turn.result", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-preflight-cancel-"));
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	let promptStarted = false;
+	let preflightSignal: AbortSignal | undefined;
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: (_content: unknown, options: PreflightHooks | undefined) => {
+			promptStarted = true;
+			preflightSignal = options?.preflightSignal;
+			return Promise.withResolvers<void>().promise;
+		},
+	} as unknown as ExtensionAPI;
+	const transport = memoryTransport();
+	const store = createReconciliationStore({
+		sessionFile: path.join(cwd, "session.json"),
+		sessionId: transport.sessionId,
+	});
+	createTestRuntimeExtension(api, {
+		agentDir: cwd,
+		createTransport: async () => transport,
+		terminalAbortSeams: {
+			getReconciliationStore: () => store,
+			getTerminalTurnEpoch: () => 7,
+			getActivePromptHandle: () => "unrelated-handle",
+			cancelPendingPreflightForTerminalAbort: () => {},
+			abortPromptAndWaitWithTerminal: async () => ({ status: "settled", terminalScope: {} }),
+		},
+	});
+	const ctx = { ...extensionContext(transport.sessionId, cwd), isIdle: () => true } as unknown as ExtensionContext;
+	const waitFor = async (predicate: () => boolean, label: string): Promise<void> => {
+		const deadline = Date.now() + 15_000;
+		while (!predicate()) {
+			if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+			await Bun.sleep(10);
+		}
+	};
+	let requestId = 0;
+	const request = async (frame: Record<string, unknown>): Promise<ResponseFrame> => {
+		const id = `preflight-cancel-${++requestId}`;
+		transport.feed("client", { ...frame, id } as SdkFrame);
+		await waitFor(() => transport.sent.some(candidate => candidate.id === id), id);
+		return transport.sent.find(candidate => candidate.id === id) as ResponseFrame;
+	};
+	try {
+		await handlers.get("session_start")?.({}, ctx);
+		const promptResponse = request({
+			type: "control_request",
+			operation: "turn.prompt",
+			input: { text: "cancel me", clientRef: "preflight-cancel-ref" },
+		});
+		await waitFor(() => promptStarted && preflightSignal !== undefined, "prompt preflight");
+		const abortResponse = await request({ type: "control_request", operation: "turn.abort", input: {} });
+		expect(abortResponse).toMatchObject({ ok: true, result: { aborted: true } });
+		expect(await promptResponse).toMatchObject({ ok: false, error: { code: "busy", admitted: false } });
+		expect(preflightSignal?.aborted).toBe(true);
+		const result = await request({
+			type: "query_request",
+			query: "turn.result",
+			input: { kind: "prompt", clientRef: "preflight-cancel-ref" },
+		});
+		expect(result).toMatchObject({
+			ok: true,
+			result: { status: "failed", error: { code: "busy", admitted: false } },
+		});
+	} finally {
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SDK-only host preserves admitted:false on an accepted preflight cancellation durable record", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-preflight-cancel-accepted-"));
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	let preflightSignal: AbortSignal | undefined;
+	const release = Promise.withResolvers<void>();
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: async (_content: unknown, options: PreflightHooks | undefined) => {
+			await options?.onPreflightAcceptCommit?.();
+			preflightSignal = options?.preflightSignal;
+			await release.promise;
+			throw new PromptPreflightCancelledError();
+		},
+	} as unknown as ExtensionAPI;
+	const transport = memoryTransport();
+	const store = createReconciliationStore({
+		sessionFile: path.join(cwd, "session.json"),
+		sessionId: transport.sessionId,
+	});
+	createTestRuntimeExtension(api, {
+		agentDir: cwd,
+		createTransport: async () => transport,
+		terminalAbortSeams: {
+			getReconciliationStore: () => store,
+			getTerminalTurnEpoch: () => 7,
+			getActivePromptHandle: () => "unrelated-handle",
+			cancelPendingPreflightForTerminalAbort: () => {},
+			abortPromptAndWaitWithTerminal: async () => ({ status: "settled", terminalScope: {} }),
+		},
+	});
+	const ctx = { ...extensionContext(transport.sessionId, cwd), isIdle: () => true } as unknown as ExtensionContext;
+	const waitFor = async (predicate: () => boolean, label: string): Promise<void> => {
+		const deadline = Date.now() + 15_000;
+		while (!predicate()) {
+			if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+			await Bun.sleep(10);
+		}
+	};
+	let requestId = 0;
+	const request = async (frame: Record<string, unknown>): Promise<ResponseFrame> => {
+		const id = `preflight-cancel-accepted-${++requestId}`;
+		transport.feed("client", { ...frame, id } as SdkFrame);
+		await waitFor(() => transport.sent.some(candidate => candidate.id === id), id);
+		return transport.sent.find(candidate => candidate.id === id) as ResponseFrame;
+	};
+	try {
+		await handlers.get("session_start")?.({}, ctx);
+		const accepted = await request({
+			type: "control_request",
+			operation: "turn.prompt",
+			input: { text: "cancel accepted preflight", clientRef: "preflight-accepted-cancel" },
+		});
+		expect(accepted.ok).toBe(true);
+		let preflightSignalSeen = false;
+		await waitFor(() => {
+			if (preflightSignal) preflightSignalSeen = true;
+			return preflightSignalSeen;
+		}, "accepted preflight signal");
+		const abortResponse = await request({ type: "control_request", operation: "turn.abort", input: {} });
+		expect(abortResponse).toMatchObject({ ok: true, result: { aborted: true } });
+		expect(preflightSignal?.aborted).toBe(true);
+		release.resolve();
+		let result: ResponseFrame | undefined;
+		const deadline = Date.now() + 15_000;
+		while (Date.now() < deadline) {
+			result = await request({
+				type: "query_request",
+				query: "turn.result",
+				input: { kind: "prompt", clientRef: "preflight-accepted-cancel" },
+			});
+			if (result.result?.status === "failed") break;
+			await Bun.sleep(20);
+		}
+		expect(result).toMatchObject({
+			ok: true,
+			result: { status: "failed", error: { code: "busy", admitted: false } },
+		});
+		await waitFor(() => transport.broadcasts.some(frame => frame.kind === "agent_end"), "agent_end broadcast");
+		expect(transport.broadcasts.find(frame => frame.kind === "agent_failed")).toMatchObject({
+			payload: { error: { code: "busy", admitted: false } },
+		});
+		expect(transport.broadcasts.find(frame => frame.kind === "agent_end")).toMatchObject({
+			payload: { outcome: { kind: "failed", admitted: false } },
+		});
+		const durable = (await Bun.file(
+			reconciliationStorePath(path.join(cwd, "session.json"), transport.sessionId),
+		).json()) as ReconciliationStoreDocument;
+		expect(
+			durable.records.find(record => record.kind === "prompt" && record.clientRef === "preflight-accepted-cancel")
+				?.error,
+		).toMatchObject({ code: "busy", admitted: false });
+	} finally {
+		release.resolve();
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SDK-only host keeps an uncertain queued prompt non-admitted for reconciliation", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-queued-uncertain-"));
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: async () => {
+			throw new QueuedSubmissionUncertainError(new Error("post-enqueue refusal"));
+		},
+	} as unknown as ExtensionAPI;
+	const transport = memoryTransport();
+	const store = createReconciliationStore({
+		sessionFile: path.join(cwd, "session.json"),
+		sessionId: transport.sessionId,
+	});
+	createTestRuntimeExtension(api, {
+		agentDir: cwd,
+		createTransport: async () => transport,
+		terminalAbortSeams: {
+			getReconciliationStore: () => store,
+			getTerminalTurnEpoch: () => 7,
+			getActivePromptHandle: () => "unrelated-handle",
+			cancelPendingPreflightForTerminalAbort: () => {},
+			abortPromptAndWaitWithTerminal: async () => ({ status: "settled", terminalScope: {} }),
+		},
+	});
+	const ctx = { ...extensionContext(transport.sessionId, cwd), isIdle: () => true } as unknown as ExtensionContext;
+	const waitFor = async (predicate: () => boolean, label: string): Promise<void> => {
+		const deadline = Date.now() + 15_000;
+		while (!predicate()) {
+			if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+			await Bun.sleep(10);
+		}
+	};
+	let requestId = 0;
+	const request = async (frame: Record<string, unknown>): Promise<ResponseFrame> => {
+		const id = `queued-uncertain-${++requestId}`;
+		transport.feed("client", { ...frame, id } as SdkFrame);
+		await waitFor(() => transport.sent.some(candidate => candidate.id === id), id);
+		return transport.sent.find(candidate => candidate.id === id) as ResponseFrame;
+	};
+	try {
+		await handlers.get("session_start")?.({}, ctx);
+		const promptResponse = await request({
+			type: "control_request",
+			operation: "turn.prompt",
+			input: { text: "queued uncertain prompt", clientRef: "queued-uncertain-ref" },
+		});
+		expect(promptResponse).toMatchObject({
+			ok: false,
+			error: { code: "delivery_uncertain" },
+		});
+		expect((promptResponse as { error?: Record<string, unknown> }).error).not.toHaveProperty("admitted");
+		const result = await request({
+			type: "query_request",
+			query: "turn.result",
+			input: { kind: "prompt", clientRef: "queued-uncertain-ref" },
+		});
+		expect(result).toMatchObject({
+			ok: true,
+			result: { status: "admitted", clientRef: "queued-uncertain-ref" },
+		});
+		expect((result as { result?: Record<string, unknown> }).result).not.toMatchObject({ status: "failed" });
 	} finally {
 		await handlers.get("session_shutdown")?.({}, ctx);
 		await rm(cwd, { recursive: true, force: true });

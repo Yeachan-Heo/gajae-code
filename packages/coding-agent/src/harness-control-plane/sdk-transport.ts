@@ -4,11 +4,16 @@ import { logger } from "@gajae-code/utils";
 import { readSdkSessionEndpoint, SdkClient } from "../sdk/client";
 import { SdkClientError, SdkPreparedDispatchError } from "../sdk/client/client";
 import { classifyEndpoint } from "../sdk/client/liveness";
+import { PROMPT_CLIENT_REF_MAX_LENGTH, TURN_PROMPT_CORRELATION_CAPABILITY } from "../sdk/prompt-status";
 import { isHarnessLoopbackEndpointUrl } from "./harness-endpoint-url";
 import {
 	type AgentStartResult,
 	type HarnessSessionTransport,
+	type PromptDispatchAck,
 	PromptNotAdmittedError,
+	type PromptReconciliationOutcome,
+	type PromptReconciliationResult,
+	type SendPromptOptions,
 	type SessionStateSnapshot,
 } from "./session-transport";
 
@@ -19,13 +24,21 @@ const KILL_VERIFY_MS = 1_000;
 
 export class HarnessSdkTransportError extends Error {
 	constructor(
-		readonly code: "endpoint_unavailable" | "invalid_response",
+		readonly code: "endpoint_unavailable" | "invalid_response" | "unsupported_host",
 		message: string,
 		readonly cause?: unknown,
+		readonly admitted?: false,
 	) {
 		super(message);
 		this.name = "HarnessSdkTransportError";
 	}
+}
+
+function preSendTransportError(
+	code: "invalid_response" | "unsupported_host",
+	message: string,
+): HarnessSdkTransportError {
+	return new HarnessSdkTransportError(code, message, undefined, false);
 }
 
 export interface SpawnedHarnessSession {
@@ -227,7 +240,7 @@ function soleCompletedCommand(replay: ReplayHistory, sessionId: string): string 
 	return completed ? commandId : undefined;
 }
 
-function acceptedPrompt(value: unknown): string {
+function acceptedPrompt(value: unknown, expectedClientRef: string): { commandId: string; turnId?: string } {
 	const response = record(value, "SDK control response was not an object.");
 	if (response.type !== "control_response" || response.ok !== true || typeof response.id !== "string")
 		invalidResponse("SDK control response had an invalid envelope.");
@@ -235,7 +248,94 @@ function acceptedPrompt(value: unknown): string {
 	// Only a literal accepted:true acknowledges the prompt; false, missing, or
 	// any non-boolean value is a contract violation, never a silent acceptance.
 	if (result.accepted !== true) invalidResponse("SDK control response did not accept the prompt.");
-	return stringAt(result, "commandId", "SDK control response was missing commandId.");
+	const commandId = stringAt(result, "commandId", "SDK control response was missing commandId.");
+	if (result.clientRef !== expectedClientRef)
+		invalidResponse("SDK control response did not echo the submitted clientRef.");
+	const turnId =
+		result.turnId === undefined
+			? undefined
+			: stringAt(result, "turnId", "SDK control response had an invalid turnId.");
+	return { commandId, ...(turnId === undefined ? {} : { turnId }) };
+}
+
+function promptReconciliationOutcome(value: unknown): PromptReconciliationOutcome | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const source = value as Record<string, unknown>;
+	const outcome: PromptReconciliationOutcome = {};
+	if (typeof source.kind === "string") outcome.kind = source.kind;
+	if (typeof source.reason === "string") outcome.reason = source.reason;
+	if (typeof source.code === "string") outcome.code = source.code;
+	if (typeof source.provenance === "string") outcome.provenance = source.provenance;
+	if (source.admitted === false) outcome.admitted = false;
+	return Object.keys(outcome).length === 0 ? undefined : outcome;
+}
+
+function promptReconciliation(value: unknown, expectedClientRef: string): PromptReconciliationResult {
+	const response = record(value, "SDK turn.result response was not an object.");
+	if (response.type !== "query_response" || response.ok !== true || typeof response.id !== "string")
+		invalidResponse("SDK turn.result response had an invalid envelope.");
+	const result = record(response.result, "SDK turn.result response was missing a result.");
+	if (result.status === "unknown") return { status: "unknown" };
+	if (
+		result.status !== "admitted" &&
+		result.status !== "accepted" &&
+		result.status !== "in_flight" &&
+		result.status !== "terminal_ok" &&
+		result.status !== "failed"
+	)
+		invalidResponse("SDK turn.result response had an invalid status.");
+	if (result.clientRef !== undefined && result.clientRef !== expectedClientRef)
+		invalidResponse("SDK turn.result response returned a different clientRef.");
+	const commandId = stringAt(result, "commandId", "SDK turn.result response was missing commandId.");
+	const turnId =
+		result.turnId === undefined
+			? undefined
+			: stringAt(result, "turnId", "SDK turn.result response had an invalid turnId.");
+	const error =
+		result.error && typeof result.error === "object" && !Array.isArray(result.error)
+			? (result.error as Record<string, unknown>)
+			: undefined;
+	const errorCode = typeof error?.code === "string" && error.code.length > 0 ? error.code : undefined;
+	const refusalNotAdmitted = result.status === "failed" && error?.admitted === false;
+	const outcome = promptReconciliationOutcome(result.outcome);
+	return {
+		status: result.status,
+		commandId,
+		...(turnId === undefined ? {} : { turnId }),
+		...(errorCode === undefined ? {} : { errorCode }),
+		...(refusalNotAdmitted ? { refusalNotAdmitted: true } : {}),
+		...(outcome === undefined ? {} : { outcome }),
+	};
+}
+
+function wireEventInfo(frame: Record<string, unknown>): { eventType?: string; commandId?: string } {
+	const payload = frame.payload;
+	if (!payload || typeof payload !== "object" || Array.isArray(payload)) return {};
+	const recordPayload = payload as Record<string, unknown>;
+	const nested =
+		recordPayload.event && typeof recordPayload.event === "object" && !Array.isArray(recordPayload.event)
+			? (recordPayload.event as Record<string, unknown>)
+			: undefined;
+	const event = nested ?? recordPayload;
+	const eventType =
+		typeof recordPayload.event_type === "string"
+			? recordPayload.event_type
+			: typeof event.type === "string"
+				? event.type
+				: typeof recordPayload.kind === "string"
+					? recordPayload.kind
+					: typeof frame.kind === "string"
+						? frame.kind
+						: undefined;
+	const commandId =
+		typeof event.commandId === "string"
+			? event.commandId
+			: typeof recordPayload.commandId === "string"
+				? recordPayload.commandId
+				: typeof frame.commandId === "string"
+					? frame.commandId
+					: undefined;
+	return { eventType, commandId };
 }
 
 function sdkEventToAgentWire(frame: Record<string, unknown>): Record<string, unknown> {
@@ -323,17 +423,25 @@ export async function createSdkSessionTransport(
 	let earlyStarts: Map<string, number> | undefined;
 	let earlyEnds: Set<string> | undefined;
 	let awaitingCommand: string | undefined;
+	let lastLiveStart: { cursor: number; commandId: string | undefined } | undefined;
 	// Unlike start evidence, a terminal is still needed after the start wait ends.
 	type PendingTerminal = { commandId: string; retryOnObservation: boolean };
 	let pendingTerminal: PendingTerminal | undefined;
 	let reconnectEpoch = 0;
-	let lastLiveStart: { cursor: number; commandId: string | undefined } | undefined;
 	let lastCommandlessStart: number | undefined;
 	let acknowledgedAtCursor = 0;
 	let lastFrameAt: string | null = null;
 	let live = true;
 	let closed = false;
 	const frames = new Set<(frame: Record<string, unknown>) => void>();
+	let correlationUnsupportedReason: string | null = null;
+	const supportsPromptCorrelation = (): boolean => {
+		const candidate = client as unknown as { hasHostCapability?: unknown };
+		return (
+			typeof candidate.hasHostCapability === "function" &&
+			candidate.hasHostCapability(TURN_PROMPT_CORRELATION_CAPABILITY) === true
+		);
+	};
 	// Initial replay and live traffic can both precede owner attachment. Retain
 	// only the terminal fields needed to settle a persisted command, never text.
 	let missedEnds: Map<string, Record<string, unknown>> | undefined = new Map();
@@ -347,34 +455,34 @@ export async function createSdkSessionTransport(
 				if (id === pendingTerminal?.commandId) pendingTerminal = undefined;
 			}
 			if (terminal && missedEnds && !missedEnds.has(id)) {
-				const outcome = event.outcome as { kind?: unknown; reason?: unknown } | undefined;
+				const outcome = event.outcome as { kind?: unknown; reason?: unknown; admitted?: unknown } | undefined;
 				missedEnds.set(id, {
 					type: "agent_end",
 					commandId: id,
-					outcome: { kind: outcome?.kind, reason: outcome?.reason },
+					outcome: {
+						kind: outcome?.kind,
+						reason: outcome?.reason,
+						...(outcome?.admitted === false ? { admitted: false } : {}),
+					},
 				});
 			}
 		}
 		for (const listener of frames) listener(normalized);
 	}
 	client.onFrame(frame => {
-		if (frame.type === "hello" || frame.type === "server_hello") return;
+		if (frame.type === "hello" || frame.type === "server_hello") {
+			if (!supportsPromptCorrelation()) correlationUnsupportedReason = "hello-capability-absent";
+			return;
+		}
 		if (frame.type === "event") uninterrupted = false;
 		cursor += 1;
 		lastFrameAt = new Date().toISOString();
 		const normalized = sdkEventToAgentWire(frame);
+		const info = wireEventInfo(frame);
 		// The complete turn can arrive before the prompt ACK resumes its caller.
 		// Retain only live start evidence, never the replay or a later frame's cursor.
-		const payload = normalized.payload;
-		if (
-			normalized.type === "event" &&
-			payload &&
-			typeof payload === "object" &&
-			"event_type" in payload &&
-			payload.event_type === "agent_start"
-		) {
-			const raw = frame.payload;
-			const commandId = raw && typeof raw === "object" && "commandId" in raw ? raw.commandId : frame.commandId;
+		if (info.eventType === "agent_start") {
+			const commandId = info.commandId;
 			if (commandId === undefined || typeof commandId === "string") {
 				// Host-originated runs can start without owning the submitted prompt.
 				if (commandId === undefined) lastCommandlessStart = cursor;
@@ -388,6 +496,7 @@ export async function createSdkSessionTransport(
 		}
 		deliver(frame, normalized);
 	});
+	const reconnectListeners = new Set<() => void>();
 	client.onReconnectFailed(() => {
 		uninterrupted = false;
 		live = false;
@@ -439,19 +548,29 @@ export async function createSdkSessionTransport(
 		live = true;
 		reconnectEpoch++;
 		if (pendingTerminal) void recoverTerminal(pendingTerminal);
+		for (const listener of [...reconnectListeners]) {
+			try {
+				listener();
+			} catch {
+				// A reconnect observer cannot break other observers or transport state.
+			}
+		}
 	});
 	// The SDK normally reconnects on the next request. A pending command can
 	// block every such request, so start its bounded reconnect without sending a turn.
-	const unsubscribeDisconnect = client.onDisconnect(() => {
-		uninterrupted = false;
-		if (!live || (!pendingTerminal && !earlyStarts && !missedEnds)) return;
-		void client.connect().catch(error => {
-			if (live)
-				logger.warn("Harness SDK reconnect did not complete", {
-					error: error instanceof Error ? error.name : "unknown",
-				});
-		});
-	});
+	const unsubscribeDisconnect =
+		typeof client.onDisconnect === "function"
+			? client.onDisconnect(() => {
+					uninterrupted = false;
+					if (!live || (!pendingTerminal && !earlyStarts && !missedEnds)) return;
+					void client.connect().catch(error => {
+						if (live)
+							logger.warn("Harness SDK reconnect did not complete", {
+								error: error instanceof Error ? error.name : "unknown",
+							});
+					});
+				})
+			: () => {};
 	let initialReplay: "complete" | "gap";
 	let legacyReplayGeneration: number | undefined;
 	try {
@@ -489,13 +608,32 @@ export async function createSdkSessionTransport(
 		get legacyCompletedCommandId() {
 			return uninterrupted && !closed ? legacyCompletedCommandId : undefined;
 		},
+		supportsPromptCorrelation,
+		onReconnect(listener) {
+			reconnectListeners.add(listener);
+			return () => reconnectListeners.delete(listener);
+		},
 		async getState(): Promise<SessionStateSnapshot> {
 			if (live && pendingTerminal?.retryOnObservation) void recoverTerminal(pendingTerminal);
 			const [metadata, context] = await Promise.all([client.query("session.metadata"), client.query("context.get")]);
 			metadataItem(metadata);
 			return contextItem(context);
 		},
-		async sendPrompt(prompt: string): Promise<{ commandId: string; ack: boolean }> {
+		async sendPrompt(prompt: string, options?: SendPromptOptions): Promise<PromptDispatchAck> {
+			if (!supportsPromptCorrelation()) {
+				throw preSendTransportError(
+					"unsupported_host",
+					`SDK host does not advertise ${TURN_PROMPT_CORRELATION_CAPABILITY}` +
+						(correlationUnsupportedReason === null ? "." : ` (${correlationUnsupportedReason}).`),
+				);
+			}
+			const clientRef = options?.clientRef ?? randomUUID();
+			if (clientRef.length === 0 || clientRef.length > PROMPT_CLIENT_REF_MAX_LENGTH) {
+				throw preSendTransportError(
+					"invalid_response",
+					"Harness prompt clientRef must be a non-empty string of at most 128 characters.",
+				);
+			}
 			uninterrupted = false;
 			const sentEpoch = reconnectEpoch;
 			earlyStarts = new Map();
@@ -503,14 +641,16 @@ export async function createSdkSessionTransport(
 			awaitingCommand = undefined;
 			lastLiveStart = undefined;
 			try {
-				const commandId = acceptedPrompt(
+				const accepted = acceptedPrompt(
 					// Fail before sending rather than reconnect, so an unsent prompt is never mistaken for a lost reply.
 					await client.control(
 						"turn.prompt",
-						{ text: prompt },
+						{ text: prompt, clientRef },
 						{ idempotencyKey: randomUUID(), connectedOnly: true },
 					),
+					clientRef,
 				);
+				const commandId = accepted.commandId;
 				awaitingCommand = commandId;
 				acknowledgedAtCursor = cursor;
 				pendingTerminal = earlyEnds.has(commandId) ? undefined : { commandId, retryOnObservation: false };
@@ -519,7 +659,12 @@ export async function createSdkSessionTransport(
 				// Keep an agent_start observed before the SDK ACK for callers that do not
 				// correlate a commandId; correlated waits still ignore unmatched starts.
 				if (start !== undefined) lastLiveStart = { cursor: start, commandId };
-				return { commandId, ack: true };
+				return {
+					commandId,
+					...(accepted.turnId === undefined ? {} : { turnId: accepted.turnId }),
+					clientRef,
+					ack: true,
+				};
 			} catch (error) {
 				if (
 					error instanceof SdkPreparedDispatchError ||
@@ -532,12 +677,31 @@ export async function createSdkSessionTransport(
 				earlyEnds = undefined;
 			}
 		},
+		async reconcilePrompt(clientRef: string): Promise<PromptReconciliationResult> {
+			if (!supportsPromptCorrelation()) return { status: "unsupported" };
+			const reconciled = promptReconciliation(
+				await client.query("turn.result", { kind: "prompt", clientRef }),
+				clientRef,
+			);
+			if (
+				live &&
+				(reconciled.status === "admitted" ||
+					reconciled.status === "accepted" ||
+					reconciled.status === "in_flight") &&
+				!pendingTerminal
+			) {
+				pendingTerminal = { commandId: reconciled.commandId, retryOnObservation: false };
+				if (reconnectEpoch > 0) void recoverTerminal(pendingTerminal);
+			}
+			return reconciled;
+		},
 		eventCursor: () => cursor,
 		async waitForAgentStart(
 			afterCursor: number,
 			timeout: number,
 			commandId?: string,
 		): Promise<AgentStartResult | null> {
+			if (commandId !== undefined && (typeof commandId !== "string" || commandId.length === 0)) return null;
 			const matchingStart = (): AgentStartResult | null => {
 				if (lastLiveStart && lastLiveStart.cursor > afterCursor) {
 					if (commandId === undefined || lastLiveStart.commandId === commandId)

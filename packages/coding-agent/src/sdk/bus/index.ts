@@ -181,6 +181,7 @@ import {
 	formatPromptFailureForLocalLog,
 	hasLocalRefusalEvidence,
 	isSafePromptFailureCode,
+	markRefusalNotAdmitted,
 	PROMPT_FAILURE_MESSAGE_DEADLINE,
 	promptFailureCategory,
 	providerDiagnosticField,
@@ -3190,9 +3191,11 @@ function sdkControlSurface(
 	) => {
 		const trimmedClientRef = typeof clientRef === "string" ? clientRef.trim() : undefined;
 		if (clientRef !== undefined && (!trimmedClientRef || trimmedClientRef.length > PROMPT_CLIENT_REF_MAX_LENGTH))
-			throw Object.assign(new Error("clientRef must be a non-empty string of at most 128 characters."), {
-				code: "invalid_input",
-			});
+			throw markRefusalNotAdmitted(
+				Object.assign(new Error("clientRef must be a non-empty string of at most 128 characters."), {
+					code: "invalid_input",
+				}),
+			);
 		// An explicit steer/follow-up is queued and settles at its promotion
 		// boundary; a fresh prompt settles when its run resolves. A plain prompt
 		// that finds the loop busy at dispatch is queued as steering (below), and
@@ -3214,9 +3217,13 @@ function sdkControlSurface(
 				bindAdmission = admitPrompt(trimmedClientRef);
 			} catch (error) {
 				admission.abandon();
-				throw error;
+				throw markRefusalNotAdmitted(error);
 			}
 		}
+		const commandId = crypto.randomUUID();
+		const turnId = crypto.randomUUID();
+		const correlation = { commandId, turnId };
+		bindAdmission?.(correlation);
 		try {
 			if (forceFresh && isSessionBusy()) {
 				throw Object.assign(
@@ -3235,9 +3242,10 @@ function sdkControlSurface(
 				);
 			// Staged bytes are one-shot: reserve reconciliation before consuming them.
 			if (resolveImages) images = resolveImages();
-		} catch (error) {
+		} catch (caught) {
+			const error = markRefusalNotAdmitted(caught);
 			admission.abandon();
-			if (trackReconciliation) releasePromptAdmission(trimmedClientRef);
+			if (trackReconciliation) releasePromptAdmission(trimmedClientRef, { cause: error });
 			throw error;
 		}
 		const promptImages = Array.isArray(images) ? (images as { data: string; mimeType?: string }[]) : [];
@@ -3250,25 +3258,21 @@ function sdkControlSurface(
 						),
 					]
 				: text;
-		const commandId = crypto.randomUUID();
-		const turnId = crypto.randomUUID();
 		const sdkRunToken = deliverAs === "followUp" ? crypto.randomUUID() : undefined;
 		type PreflightTerminalResult = { status: "accepted" } | { status: "rejected"; error: unknown };
 		const preflight = Promise.withResolvers<PreflightTerminalResult>();
 		const preflightController = new AbortController();
-		const cancellationError = Object.assign(new Error("Prompt preflight was cancelled before execution."), {
-			code: "busy",
-		});
+		const cancellationError = markRefusalNotAdmitted(
+			Object.assign(new Error("Prompt preflight was cancelled before execution."), {
+				code: "busy",
+			}),
+		);
 		let preflightSettled = false;
 		let accepting = false;
 		let accepted = false;
 		let submission: Promise<void> | undefined;
 		const submissionSettled = Promise.withResolvers<void>();
 		let cancellation: Promise<void> | undefined;
-		const correlation = { commandId, turnId };
-		// Preflight (a pre-prompt compaction, for example) can outlast the client's
-		// acknowledgement budget; make the admission observable until it settles.
-		bindAdmission?.(correlation);
 		let queuedRunRefused = false;
 		const imageLifecycle = onCorrelation?.(correlation, preflightController.signal, submissionSettled.promise);
 		const key = preflightKey(requesterConnectionId, correlation);
@@ -3373,7 +3377,7 @@ function sdkControlSurface(
 			);
 		} catch (error) {
 			submissionSettled.resolve();
-			admission.abandon();
+			if (!isQueuedSubmissionUncertainError(error)) admission.abandon();
 			if (accepted && !queuedRunRefused && !preflightController.signal.aborted)
 				trackReconciliationProducer?.(Promise.resolve(onPromptFailed(correlation, error)));
 			else settlePreflight({ status: "rejected", error });
@@ -3395,7 +3399,7 @@ function sdkControlSurface(
 					submissionSettled.resolve();
 				},
 				error => {
-					admission.abandon();
+					if (!isQueuedSubmissionUncertainError(error)) admission.abandon();
 					if (accepted && !queuedRunRefused && !preflightController.signal.aborted)
 						trackReconciliationProducer?.(Promise.resolve(onPromptFailed(correlation, error)));
 					else settlePreflight({ status: "rejected", error });
@@ -3407,9 +3411,14 @@ function sdkControlSurface(
 			const result = await preflight.promise;
 			if (result.status === "rejected") throw result.error;
 			return { commandId, turnId, accepted: true, ...(trimmedClientRef ? { clientRef: trimmedClientRef } : {}) };
-		} catch (error) {
-			admission.abandon();
-			if (trackReconciliation) releasePromptAdmission(trimmedClientRef, { cause: error });
+		} catch (caught) {
+			const uncertainQueued = isQueuedSubmissionUncertainError(caught);
+			const error = accepted || uncertainQueued ? caught : markRefusalNotAdmitted(caught);
+			if (!uncertainQueued) admission.abandon();
+			// An uncertain queued submission may still be delivered: preserve its
+			// admission and correlation so reconciliation does not report a definite
+			// non-admission that would clear the harness intent and allow a retry.
+			if (trackReconciliation && !uncertainQueued) releasePromptAdmission(trimmedClientRef, { cause: error });
 			throw error;
 		} finally {
 			pendingPreflightCancellations.delete(key);

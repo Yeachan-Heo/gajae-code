@@ -13,6 +13,7 @@ import { readSessionState, writeSessionState } from "../src/harness-control-plan
 import { SESSION_SCHEMA_VERSION, type SessionHandle } from "../src/harness-control-plane/types";
 import { createSdkSessionRuntimeExtension } from "../src/sdk/host/session-runtime";
 import type { SdkFrame } from "../src/sdk/host/types";
+import { TURN_PROMPT_CORRELATION_CAPABILITY } from "../src/sdk/prompt-status";
 import { AgentSession } from "../src/session/agent-session";
 import { SessionManager } from "../src/session/session-manager";
 import { testBrokerDiscovery } from "./sdk-test-broker-discovery";
@@ -36,7 +37,7 @@ const EXPECTED_MESSAGE = "No model is selected for this session. Select a model 
 
 interface ControlResponse {
 	ok?: boolean;
-	error?: { code?: string; message?: string };
+	error?: { code?: string; message?: string; admitted?: boolean };
 	result?: Record<string, unknown>;
 }
 
@@ -190,14 +191,20 @@ test("the SDK runtime refuses a no-model prompt and releases the clientRef admis
 	expect(first.result).toBeUndefined();
 	expect(JSON.stringify(first)).not.toContain("commandId");
 
-	// No accepted record exists for the refused submission...
+	// The refusal is retained as a reconciliation-visible non-admission for this clientRef...
 	const status = await harness.query("turn.prompt_status", { clientRef: "runtime-ref" });
-	expect(status).toMatchObject({ ok: true, result: { status: "unknown" } });
+	expect(status).toMatchObject({
+		ok: true,
+		result: {
+			status: "failed",
+			clientRef: "runtime-ref",
+			error: { code: EXPECTED_CODE, admitted: false },
+		},
+	});
 
-	// ...and `unknown` alone cannot tell a released reservation from a retained
-	// one, so re-drive the SAME clientRef on a FRESH request. The reservation was
-	// released iff this reaches the live producer again and fails the same way
-	// instead of answering `client_ref_conflict`.
+	// ...without retaining a reservation, so re-drive the SAME clientRef on a FRESH
+	// request. This reaches the live producer again and fails the same way instead of
+	// answering `client_ref_conflict`.
 	const second = await harness.control("turn.prompt", { text: "second attempt", clientRef: "runtime-ref" });
 	expect(second).toMatchObject({
 		ok: false,
@@ -234,7 +241,13 @@ test("an owner can retry after a missing provider credential is configured and t
 		},
 		websocket: {
 			open(ws) {
-				ws.send(JSON.stringify({ type: "hello", connectionId: "fixture" }));
+				ws.send(
+					JSON.stringify({
+						type: "hello",
+						connectionId: "fixture",
+						capabilities: [TURN_PROMPT_CORRELATION_CAPABILITY],
+					}),
+				);
 			},
 			async message(ws, raw) {
 				const { type, id, query, operation, input } = JSON.parse(String(raw));
