@@ -21609,7 +21609,20 @@ export class AgentSession {
 	}
 
 	async #vetoHeldGoalModeState(goal: Goal): Promise<void> {
+		const sessionManager = this.sessionManager;
+		const sessionId = sessionManager.getSessionId();
+		const cwd = sessionManager.getCwd();
+		const identityGeneration = sessionManager.getSessionIdentityGeneration();
+		const expectedState = this.#goalModeState;
 		if (!(await this.#isGoalHeld(goal))) return;
+		if (
+			this.sessionManager !== sessionManager ||
+			sessionManager.getSessionIdentityGeneration() !== identityGeneration ||
+			sessionManager.getSessionId() !== sessionId ||
+			sessionManager.getCwd() !== cwd ||
+			this.#goalModeState !== expectedState
+		)
+			return;
 		const current = this.#goalModeState;
 		if (!current?.enabled || current.goal.id !== goal.id) return;
 		this.#applyGoalModeState({ ...current, enabled: false });

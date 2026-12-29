@@ -527,6 +527,22 @@ export class GoalModeController {
 		return this.#isSameLogicalSession(session, sessionId, cwd) && this.#goalOwnerId(session) === expectedOwner;
 	}
 
+	async #canSubmitOwnedObjective(
+		session: AgentSession,
+		sessionId: string,
+		cwd: string,
+		goalId: string,
+		expectedOwner: string | undefined,
+	): Promise<boolean> {
+		if (!this.#enabled) return false;
+		const current = session.getGoalModeState();
+		if (!current?.enabled || current.goal.id !== goalId || current.goal.status !== "active") return false;
+		if (!(await this.#entryStillOwned(session, sessionId, cwd, goalId, expectedOwner))) return false;
+		if (!this.#enabled) return false;
+		const latest = session.getGoalModeState();
+		return latest?.enabled === true && latest.goal.id === goalId && latest.goal.status === "active";
+	}
+
 	#hasReplacementGoal(session: AgentSession, restorationGoalId: string): boolean {
 		const current = session.getGoalModeState()?.goal;
 		return current !== undefined && current.id !== restorationGoalId;
@@ -930,10 +946,8 @@ export class GoalModeController {
 		const cwd = this.ctx.sessionManager.getCwd();
 		if (!(await this.enter({ objective, silent: true }))) return;
 		const state = session.getGoalModeState();
-		if (!this.#enabled || !state?.enabled || state.goal.status !== "active") return;
-		if (!(await this.#entryStillOwned(session, sessionId, cwd, state.goal.id, this.#goalOwnerId(session)))) return;
-		const latest = session.getGoalModeState();
-		if (!this.#enabled || !latest?.enabled || latest.goal.id !== state.goal.id || latest.goal.status !== "active")
+		if (!state) return;
+		if (!(await this.#canSubmitOwnedObjective(session, sessionId, cwd, state.goal.id, this.#goalOwnerId(session))))
 			return;
 		this.#resetContinuationSuppression();
 		this.ctx.inputCallback?.(
@@ -942,13 +956,24 @@ export class GoalModeController {
 	}
 
 	async #replaceFromObjective(objective: string, inputRewritten?: true): Promise<void> {
-		const state = await this.ctx.session.goalRuntime.replaceGoal({ objective });
-		await this.ctx.session.setGoalModeState(state);
+		const session = this.ctx.session;
+		const sessionId = this.ctx.sessionManager.getSessionId();
+		const cwd = this.ctx.sessionManager.getCwd();
+		const state = await session.goalRuntime.replaceGoal({ objective });
+		if (!this.#isSameLogicalSession(session, sessionId, cwd)) return;
+		const entryOwner = this.#goalOwnerId(session);
+		if (!(await this.#entryStillOwned(session, sessionId, cwd, state.goal.id, entryOwner))) return;
+		await session.setGoalModeState(state);
+		if (!this.#isSameLogicalSession(session, sessionId, cwd)) return;
+		const current = session.getGoalModeState();
+		if (!current?.enabled || current.goal.id !== state.goal.id) return;
+		if (!(await this.#entryStillOwned(session, sessionId, cwd, state.goal.id, entryOwner))) return;
 		this.#enabled = true;
 		this.#paused = false;
 		this.#resetContinuationSuppression();
 		this.#updateStatus();
-		if (this.ctx.session.isStreaming) await this.ctx.session.sendGoalModeContext({ deliverAs: "steer" });
+		if (session.isStreaming) await session.sendGoalModeContext({ deliverAs: "steer" });
+		if (!(await this.#canSubmitOwnedObjective(session, sessionId, cwd, state.goal.id, entryOwner))) return;
 		this.ctx.inputCallback?.(
 			this.ctx.startPendingSubmission({ text: objective, ...(inputRewritten ? { inputRewritten: true } : {}) }),
 		);

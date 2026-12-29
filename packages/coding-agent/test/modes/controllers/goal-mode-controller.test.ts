@@ -1090,4 +1090,106 @@ describe("GoalModeController", () => {
 			});
 		}
 	}
+
+	test("a concurrent force drop rejects replacement goal submission during state publication", async () => {
+		let state: GoalModeState | undefined = {
+			enabled: true,
+			mode: "active",
+			goal: {
+				id: "original-goal",
+				objective: "Original objective",
+				status: "active",
+				tokensUsed: 0,
+				timeUsedSeconds: 0,
+				createdAt: 1,
+				updatedAt: 1,
+			},
+		};
+		let stopped = false;
+		let submissions = 0;
+		let statePublishPaused = false;
+		const statePublishEntered = Promise.withResolvers<void>();
+		const statePublishRelease = Promise.withResolvers<void>();
+		const manager = {
+			getSessionId: () => "force-drop-session",
+			getCwd: () => "/repo",
+		} as SessionManager;
+		const session = {
+			sessionManager: manager,
+			settings: {
+				get: (key: string) => (key === "goal.enabled" ? true : undefined),
+			},
+			getGoalModeState: () => state,
+			setGoalModeState: async (next: GoalModeState | undefined) => {
+				state = next;
+				if (!statePublishPaused) {
+					statePublishPaused = true;
+					statePublishEntered.resolve();
+					await statePublishRelease.promise;
+				}
+			},
+			isGoalRunCancelled: async () => stopped,
+			isStreaming: false,
+			goalRuntime: {
+				replaceGoal: async ({ objective }: { objective: string }) => {
+					state = {
+						enabled: true,
+						mode: "active",
+						goal: {
+							id: "replacement-goal",
+							objective,
+							status: "active",
+							tokensUsed: 0,
+							timeUsedSeconds: 0,
+							createdAt: 2,
+							updatedAt: 2,
+						},
+					};
+					return state;
+				},
+			},
+		} as unknown as AgentSession;
+		bindInteractiveGoalStop(session, () => async onValidated => {
+			onValidated?.();
+			stopped = true;
+			state = undefined;
+			return { execution: { turn: "stopped", ownedWork: "stopped" } };
+		});
+		const controller = new GoalModeController({
+			session,
+			sessionManager: manager,
+			modeGate: new ModeGate(),
+			planModeActive: false,
+			inputCallback: () => {
+				submissions++;
+			},
+			hasPendingSubmission: false,
+			hasPendingImages: false,
+			editorText: "",
+			startPendingSubmission: input => ({ ...input, cancelled: false, started: false }),
+			showStatus: () => {},
+			showWarning: () => {},
+			showError: message => {
+				throw new Error(message);
+			},
+			showHookConfirm: async () => true,
+			showHookSelector: async () => undefined,
+			showHookEditor: async () => undefined,
+			updateGoalModeStatus: () => {},
+		});
+		controller.setEnabledForCompatibility(true);
+
+		const replacing = controller.handleCommand("set Replacement objective");
+		await statePublishEntered.promise;
+		expect(state?.goal.objective).toBe("Replacement objective");
+		await controller.handleCommand("drop --force");
+		expect(controller.enabled).toBe(false);
+		expect(state).toBeUndefined();
+		statePublishRelease.resolve();
+		await replacing;
+
+		expect(submissions).toBe(0);
+		expect(state).toBeUndefined();
+		expect(controller.enabled).toBe(false);
+	});
 });
