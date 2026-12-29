@@ -2,7 +2,13 @@ import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@gajae-code/agent-core";
 import type { ImageContent } from "@gajae-code/ai/core";
 import type { ClipboardImage } from "@gajae-code/natives";
-import { type AutocompleteProvider, getKeybindings, matchesKey, type SlashCommand } from "@gajae-code/tui";
+import {
+	type AutocompleteProvider,
+	getKeybindings,
+	type Keybinding,
+	matchesKey,
+	type SlashCommand,
+} from "@gajae-code/tui";
 import { $pickenv, logger, sanitizeText } from "@gajae-code/utils";
 import { type AppKeybinding, KEYBINDINGS } from "../../config/keybindings";
 import { isSettingsInitialized, settings } from "../../config/settings";
@@ -461,7 +467,7 @@ export class InputController {
 			// Focused overlays own cancellation. In particular, a user remap of
 			// copyOAuthUrl to Ctrl+C/Escape must not steal the wizard's interrupt.
 			if (data === "\x03" || matchesAppInterrupt(data)) return;
-			if (this.ctx.keybindings.getKeys("app.clipboard.copyOAuthUrl").some(key => matchesKey(data, key))) {
+			if (this.#matchesKeybinding(data, "app.clipboard.copyOAuthUrl")) {
 				this.#executeAction("app.clipboard.copyOAuthUrl");
 				return { consume: true };
 			}
@@ -484,12 +490,20 @@ export class InputController {
 		this.ctx.lastEscapeTime = 0;
 	}
 
+	#matchesKeybinding(data: string, keybinding: Keybinding): boolean {
+		const kb = this.ctx.keybindings;
+		if (typeof kb.matches === "function") {
+			return kb.matches(data, keybinding);
+		}
+		return kb.getKeys(keybinding).some(key => matchesKey(data, key));
+	}
+
 	#matchesInterruptKey(data: string): boolean {
-		return this.ctx.keybindings.getKeys("app.interrupt").some(key => matchesKey(data, key));
+		return this.#matchesKeybinding(data, "app.interrupt");
 	}
 
 	#matchesClearKey(data: string): boolean {
-		return this.ctx.keybindings.getKeys("app.clear").some(key => matchesKey(data, key));
+		return this.#matchesKeybinding(data, "app.clear");
 	}
 
 	#hasHookDialog(): boolean {
@@ -677,6 +691,10 @@ export class InputController {
 		}
 		this.#globalInterruptUnsubscribe?.();
 		this.#globalInterruptUnsubscribe = this.ctx.ui.addInputListener(data => {
+			const kb = this.ctx.keybindings;
+			if (typeof kb.hasAnyMatch === "function" && !kb.hasAnyMatch(data)) {
+				return undefined;
+			}
 			const isInterruptKey = this.#matchesInterruptKey(data);
 			const isClearKey = this.#matchesClearKey(data);
 			if (!isInterruptKey && !isClearKey) {
@@ -1608,12 +1626,9 @@ export class InputController {
 			},
 			formatKeyHint: key => this.ctx.keybindings.formatKeyHint(key),
 			formatSelectAction: action => this.ctx.keybindings.getDisplayString(action),
-			matchesSelectAction: (keyData, action) =>
-				this.ctx.keybindings.getKeys(action).some(key => matchesKey(keyData, key)),
+			matchesSelectAction: (keyData, action) => this.#matchesKeybinding(keyData, action),
 			resolveSelectNavigation: keyData =>
-				QUEUE_SELECTOR_NAVIGATION_ACTIONS.find(action =>
-					this.ctx.keybindings.getKeys(action).some(key => matchesKey(keyData, key)),
-				),
+				QUEUE_SELECTOR_NAVIGATION_ACTIONS.find(action => this.#matchesKeybinding(keyData, action)),
 			onSelect: entry => {
 				const restored = this.#restoreQueuedMessageToEditor(entry);
 				close();
@@ -1826,12 +1841,9 @@ export class InputController {
 				},
 				formatKeyHint: key => this.ctx.keybindings.formatKeyHint(key),
 				formatSelectAction: action => this.ctx.keybindings.getDisplayString(action),
-				matchesSelectAction: (keyData, action) =>
-					this.ctx.keybindings.getKeys(action).some(key => matchesKey(keyData, key)),
+				matchesSelectAction: (keyData, action) => this.#matchesKeybinding(keyData, action),
 				resolveSelectNavigation: keyData =>
-					QUEUE_SELECTOR_NAVIGATION_ACTIONS.find(action =>
-						this.ctx.keybindings.getKeys(action).some(key => matchesKey(keyData, key)),
-					),
+					QUEUE_SELECTOR_NAVIGATION_ACTIONS.find(action => this.#matchesKeybinding(keyData, action)),
 			},
 		);
 		// The composer is reusable across overlays; detach it before clearing so

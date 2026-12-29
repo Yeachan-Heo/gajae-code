@@ -34,7 +34,7 @@
 	},
 	"overrides": [
 		{
-			"includes": ["packages/coding-agent/src/**"],
+			"includes": ["packages/coding-agent/src/**", "packages/tui/src/**"],
 			"linter": {
 				"rules": {
 					"style": {

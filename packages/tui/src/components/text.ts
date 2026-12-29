@@ -8,7 +8,7 @@ import {
 	replaceTabs,
 	sliceByColumn,
 	type ViewportAnchorSpan,
-	visibleWidth,
+	visibleWidths,
 	wrapTextWithAnsi,
 } from "../utils";
 
@@ -99,12 +99,15 @@ export class Text implements Component {
 
 		const leftMargin = padding(this.#paddingX);
 		const rightMargin = padding(this.#paddingX);
+		const marginWidth = leftMargin.length + rightMargin.length;
+		const lineWidths = wrappedLines.length > 0 ? visibleWidths(wrappedLines) : [];
 		const contentLines: string[] = [];
-		for (const line of wrappedLines) {
+		for (let i = 0; i < wrappedLines.length; i++) {
+			const line = wrappedLines[i]!;
 			const lineWithMargins = leftMargin + line + rightMargin;
 			// A wrapped grapheme can still be wider than the viewport. Measure once,
 			// then slice instead of padding. Background functions do not change width.
-			const measured = visibleWidth(lineWithMargins);
+			const measured = (lineWidths[i] ?? 0) + marginWidth;
 			const fitted =
 				measured > width
 					? sliceByColumn(lineWithMargins, 0, width, true)
