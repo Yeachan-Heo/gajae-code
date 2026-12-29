@@ -243,6 +243,7 @@ import {
 	publicationIdentity,
 	publishManagedFileNoReplace,
 	removePublishedFileExpected,
+	renameFlagsUnsupported,
 	replaceManagedFileSync,
 	retainManagedDirectoryAuthority,
 	withExactReplaceTransientRetryLimit,
@@ -22378,7 +22379,12 @@ export class SessionManager {
 				localEntry.ino !== issuedLocal.ino
 			)
 				throw new Error("fork_artifact_root_changed");
-			const published = classifyNativePublishOutcome(nativeSessionManager().renameNoReplacePath(staging, root));
+			let published = classifyNativePublishOutcome(nativeSessionManager().renameNoReplacePath(staging, root));
+			// Mounts without rename flags (NFS) still support an exclusive mkdir claim.
+			if (renameFlagsUnsupported(published))
+				published = classifyNativePublishOutcome(
+					nativeSessionManager().renameDirectoryNoReplacePath(staging, root),
+				);
 			if (!published.ok) throw new Error(`fork_artifact_root_conflict:${published.reason}`);
 			const terminal = nativeSessionManager().snapshotDirectoryTree(root);
 			if (

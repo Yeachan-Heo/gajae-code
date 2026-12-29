@@ -345,6 +345,50 @@ test("failed explicit new-session root reservation releases only the new claim a
 	expect(await Bun.file(predecessor).text()).toBe(before);
 });
 
+test.skipIf(process.platform !== "linux").each([false, true])(
+	"explicit new-session root reservation works without rename flags (occupied=%s)",
+	async occupied => {
+		const { cwd, file } = await transcript();
+		const fork = await forkEmbeddedSession({ file, cwd, directory: cwd });
+		cleanups.push(() => fork.close().catch(() => {}));
+		const realRename = natives.renameNoReplacePath;
+		let reservedRoot: string | undefined;
+		const renameSpy = vi.spyOn(natives, "renameNoReplacePath").mockImplementation((source, destination) => {
+			if (!source.includes(".local-")) return realRename(source, destination);
+			reservedRoot = destination;
+			if (occupied) {
+				nodeFs.mkdirSync(destination);
+				nodeFs.writeFileSync(path.join(destination, "keep"), "other writer");
+			}
+			return {
+				ok: false,
+				code: "invalid_request",
+				mutationState: "not_committed",
+				durabilityState: "not_attempted",
+				reason: "invalid_request",
+				primitive: "renameat2_noreplace",
+				phase: "preflight",
+				diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+			} as ReturnType<typeof natives.renameNoReplacePath>;
+		});
+		try {
+			const prepared = fork.prepareNewSession({ parentSession: fork.getSessionFile() });
+			if (occupied) {
+				await expect(prepared).rejects.toThrow("fork_artifact_root_conflict:destination_exists");
+				expect(nodeFs.readdirSync(reservedRoot!)).toEqual(["keep"]);
+			} else {
+				const stage = await prepared;
+				expect(nodeFs.readdirSync(reservedRoot!)).toEqual(["local"]);
+				await fork.discardPreparedNewSession(stage);
+				expect(nodeFs.existsSync(reservedRoot!)).toBe(false);
+			}
+			expect(nodeFs.readdirSync(cwd).filter(name => /\.local-[^.]+$/.test(name))).toEqual([]);
+		} finally {
+			renameSpy.mockRestore();
+		}
+	},
+);
+
 test("managed reserved first write treats a pre-install store failure as not published", async () => {
 	const { agentDir, cwd, file } = await transcript();
 	const fork = await forkEmbeddedSession({ file, cwd, agentDir, managed: true as const });
