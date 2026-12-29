@@ -1791,4 +1791,50 @@ describe("SessionObserverOverlayComponent hosted close settlement", () => {
 			}
 		});
 	}
+
+	test("renders a loading placeholder instead of a blank transcript while a hosted focus loads", async () => {
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession();
+		const turn = { clientRef: "loading-turn", commandId: "command", turnId: "loading-turn" };
+		const service = {
+			assertFocus() {},
+			subscribeFocus() {
+				return () => {};
+			},
+			read() {
+				return new Promise(() => {});
+			},
+			async result() {
+				return { status: "terminal_ok" as const };
+			},
+			async steer() {
+				return "queued";
+			},
+			async prompt() {
+				return turn;
+			},
+		};
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, [], {
+			hosted: () => [
+				{
+					sessionId: "loading-child",
+					label: "Loading child",
+					cwd: "/repo",
+					hostState: "open",
+					handle: "loading-handle",
+					turn,
+				},
+			],
+			service: service as never,
+			requestRender: () => {},
+		});
+		try {
+			expect(overlay.focusChild("loading-handle")).toBe(true);
+			for (let i = 0; i < 3; i++) await Bun.sleep(0);
+			const view = Bun.stripANSI(overlay.render(100).join("\n"));
+			expect(view).toContain("Loading transcript…");
+		} finally {
+			overlay.dispose();
+		}
+	});
 });

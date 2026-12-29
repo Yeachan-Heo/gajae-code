@@ -1043,9 +1043,17 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		const fixedRows = header.length + noticeLines.length + footerLines.length + composerLines.length + 1;
 		const transcriptHeight = Math.max(1, height - fixedRows);
 		const transcript = this.renderEmbedded(width, transcriptHeight, header.length + 1);
+		const hasTranscript = transcript.lines.some(line => line.replace(/\s+/g, "").length > 0);
+		const loadingTranscript =
+			!isMain &&
+			!hasTranscript &&
+			(this.#detail === undefined || this.#detail.status === "Loading transcript…" || !this.#detail.loaded);
+		const transcriptRows = loadingTranscript
+			? [truncateToWidth(theme.fg("dim", "Loading transcript…"), width)]
+			: transcript.lines;
 		const paddedTranscript = [
-			...transcript.lines,
-			...Array(Math.max(0, transcriptHeight - transcript.lines.length)).fill(""),
+			...transcriptRows,
+			...Array(Math.max(0, transcriptHeight - transcriptRows.length)).fill(""),
 		];
 		const rangeLine = transcript.range ? [theme.fg("dim", transcript.range)] : [];
 		const lines = [...header, ...paddedTranscript, ...rangeLine, ...noticeLines, ...footerLines, ...composerLines];
