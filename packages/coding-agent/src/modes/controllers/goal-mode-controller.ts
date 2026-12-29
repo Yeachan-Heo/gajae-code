@@ -548,7 +548,7 @@ export class GoalModeController {
 		return current !== undefined && current.id !== restorationGoalId;
 	}
 
-	/** State fingerprint used to reject stale restoration after awaited cancellation checks. */
+	/** Cancellation-relevant ownership fingerprint; routine usage accounting must not invalidate a pending command. */
 	#goalOwnerId(session: AgentSession): string | undefined {
 		const state = session.getGoalModeState();
 		if (!state) return undefined;
@@ -557,10 +557,7 @@ export class GoalModeController {
 			goal.id,
 			goal.objective,
 			goal.status,
-			goal.tokensUsed,
-			goal.timeUsedSeconds,
 			goal.createdAt,
-			goal.updatedAt,
 			goal.provenance?.source ?? null,
 			goal.provenance?.source === "ultragoal" ? goal.provenance.runId : null,
 			goal.provenance?.source === "ultragoal" ? goal.provenance.goalId : null,

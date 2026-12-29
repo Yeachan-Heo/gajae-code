@@ -1192,4 +1192,97 @@ describe("GoalModeController", () => {
 		expect(state).toBeUndefined();
 		expect(controller.enabled).toBe(false);
 	});
+
+	test("routine usage accounting during context delivery does not suppress replacement objective submission", async () => {
+		let state: GoalModeState | undefined = {
+			enabled: true,
+			mode: "active",
+			goal: {
+				id: "original-goal",
+				objective: "Original objective",
+				status: "active",
+				tokensUsed: 5,
+				timeUsedSeconds: 2,
+				createdAt: 1,
+				updatedAt: 1,
+			},
+		};
+		const submissions: string[] = [];
+		const contextEntered = Promise.withResolvers<void>();
+		const contextRelease = Promise.withResolvers<void>();
+		const manager = {
+			getSessionId: () => "replace-accounting-session",
+			getCwd: () => "/repo",
+		} as SessionManager;
+		const session = {
+			sessionManager: manager,
+			settings: {
+				get: (key: string) => (key === "goal.enabled" ? true : undefined),
+			},
+			getGoalModeState: () => state,
+			setGoalModeState: async (next: GoalModeState | undefined) => {
+				state = next;
+			},
+			isGoalRunCancelled: async () => false,
+			isStreaming: true,
+			sendGoalModeContext: async () => {
+				contextEntered.resolve();
+				await contextRelease.promise;
+			},
+			goalRuntime: {
+				replaceGoal: async ({ objective }: { objective: string }) => {
+					state = {
+						enabled: true,
+						mode: "active",
+						goal: {
+							id: "replacement-goal",
+							objective,
+							status: "active",
+							tokensUsed: 0,
+							timeUsedSeconds: 0,
+							createdAt: 2,
+							updatedAt: 2,
+						},
+					};
+					return state;
+				},
+			},
+		} as unknown as AgentSession;
+		const controller = new GoalModeController({
+			session,
+			sessionManager: manager,
+			modeGate: new ModeGate(),
+			planModeActive: false,
+			inputCallback: input => {
+				submissions.push(input.text);
+			},
+			hasPendingSubmission: false,
+			hasPendingImages: false,
+			editorText: "",
+			startPendingSubmission: input => ({ ...input, cancelled: false, started: false }),
+			showStatus: () => {},
+			showWarning: () => {},
+			showError: message => {
+				throw new Error(message);
+			},
+			showHookConfirm: async () => true,
+			showHookSelector: async () => undefined,
+			showHookEditor: async () => undefined,
+			updateGoalModeStatus: () => {},
+		});
+		controller.setEnabledForCompatibility(true);
+
+		const replacing = controller.handleCommand("set Replacement objective");
+		await contextEntered.promise;
+		// A tool completion flushes routine usage while goal-mode context delivery awaits.
+		state = {
+			...state!,
+			goal: { ...state!.goal, tokensUsed: 17, timeUsedSeconds: 4, updatedAt: 3 },
+		};
+		contextRelease.resolve();
+		await replacing;
+
+		expect(submissions).toEqual(["Replacement objective"]);
+		expect(state?.goal.objective).toBe("Replacement objective");
+	});
 });
