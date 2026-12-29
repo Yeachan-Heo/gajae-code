@@ -1,6 +1,6 @@
 import { $credentialEnv } from "@gajae-code/utils";
 import type { ModelManagerOptions } from "../model-manager";
-import { Effort, getAnthropicModelFamily, THINKING_EFFORTS } from "../model-thinking";
+import { Effort, getAnthropicModelFamily, STANDARD_THINKING_EFFORTS, THINKING_EFFORTS } from "../model-thinking";
 import { getBundledModels } from "../models";
 import type { Api, FetchImpl, Model, Provider, ThinkingConfig } from "../types";
 import { isAnthropicOAuthToken, isRecord, toBoolean, toNumber, toPositiveNumber } from "../utils";
@@ -1827,6 +1827,46 @@ export interface VeniceModelManagerConfig {
 	baseUrl?: string;
 }
 
+function veniceThinking(spec: unknown): ThinkingConfig | undefined {
+	if (!isRecord(spec) || !isRecord(spec.capabilities)) return undefined;
+	const { supportsReasoning, supportsReasoningEffort, reasoningEffortOptions, defaultReasoningEffort } =
+		spec.capabilities;
+	if (supportsReasoning !== true || supportsReasoningEffort !== true || !Array.isArray(reasoningEffortOptions))
+		return undefined;
+	// Venice lists discrete depths (e.g. low/high/max). "none" is a switch, not a depth.
+	const levels = STANDARD_THINKING_EFFORTS.filter(level => reasoningEffortOptions.includes(level));
+	if (!levels.length) return undefined;
+	return {
+		mode: "effort",
+		minLevel: levels[0]!,
+		maxLevel: levels[levels.length - 1]!,
+		levels,
+		defaultLevel: levels.find(level => level === defaultReasoningEffort),
+		supportsOff: reasoningEffortOptions.includes("none"),
+	};
+}
+
+function veniceModelReference(
+	entry: OpenAICompatibleModelRecord,
+	defaults: Model<"openai-completions">,
+	bundled: Model<"openai-completions"> | undefined,
+): Model<"openai-completions"> | undefined {
+	const thinking = veniceThinking(entry.model_spec);
+	const limit = getNestedModelValue(entry, ["model_spec", "maxCompletionTokens"]);
+	const hasLimit = typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0;
+	if (!thinking && !hasLimit) return bundled;
+	const model = bundled ?? defaults;
+	return {
+		...model,
+		...(hasLimit && { maxTokens: limit, maxTokensSource: "discovered" as const }),
+		...(thinking && {
+			reasoning: true,
+			thinking,
+			compat: { ...model.compat, supportsReasoningEffort: true },
+		}),
+	};
+}
+
 export function veniceModelManagerOptions(
 	config?: VeniceModelManagerConfig,
 ): ModelManagerOptions<"openai-completions"> {
@@ -1842,7 +1882,7 @@ export function veniceModelManagerOptions(
 				baseUrl,
 				apiKey,
 				mapModel: (entry, defaults) => {
-					const reference = references.get(defaults.id);
+					const reference = veniceModelReference(entry, defaults, references.get(defaults.id));
 					const model = mapWithBundledReference(entry, defaults, reference);
 					return {
 						...model,
