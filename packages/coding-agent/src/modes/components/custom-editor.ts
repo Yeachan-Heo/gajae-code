@@ -85,7 +85,7 @@ interface PendingPasteDecision {
  */
 export class CustomEditor extends Editor {
 	isTemporaryBottomChromeActive(): boolean {
-		return this.isShowingAutocomplete() || this.getText().includes("\n");
+		return this.isShowingAutocomplete();
 	}
 
 	rememberImageDraft(

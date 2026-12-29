@@ -322,7 +322,7 @@ export interface Component {
 	/**
 	 * Whether this component is showing temporary bottom chrome that must stay
 	 * viewport-only and restore cleanly when it closes (for example an autocomplete
-	 * popup or a multi-line composer draft).
+	 * popup or a transient dialog).
 	 */
 	isTemporaryBottomChromeActive?(): boolean;
 
@@ -1384,6 +1384,7 @@ export class TUI extends Container {
 	#previousWidth = 0;
 	#previousHeight = 0;
 	#cursorLeftOnBottom = false;
+	#archivedViewportFill = false;
 	// Contiguous physical rows painted since terminal handoff, including native history.
 	#ownedTerminalRows = 0;
 	#focusedComponent: Component | null = null;
@@ -2085,6 +2086,7 @@ export class TUI extends Container {
 		this.#latestHasLiveTail = false;
 		this.#liveTailBaselineViewportTop = 0;
 		this.#liveOverlapEnd = 0;
+		this.#archivedViewportFill = false;
 		this.#archivedMasks = [];
 		this.#livePreviewStart = undefined;
 		this.#liveAdmissionRows = [];
@@ -3920,6 +3922,7 @@ export class TUI extends Container {
 		this.#previousWidth = 0;
 		this.#previousHeight = 0;
 		this.#cursorLeftOnBottom = false;
+		this.#archivedViewportFill = false;
 		this.#ownedTerminalRows = 0;
 		this.#cursorRow = 0;
 		this.#hardwareCursorRow = 0;
@@ -7337,6 +7340,17 @@ export class TUI extends Container {
 		let viewportTop = Math.max(0, this.#maxLinesRendered - height);
 		let prevViewportTop = this.#viewportTopRow;
 		let hardwareCursorRow = this.#hardwareCursorRow;
+		const hostPulledOnHeightGrowth =
+			frontierPreviousHeight > 0 &&
+			height > frontierPreviousHeight &&
+			hardwareCursorRow === prevViewportTop + frontierPreviousHeight - 1 &&
+			this.terminal.resizeReflow !== "clip" &&
+			this.terminal.resizeAnchor !== "top";
+		const heightGrewWithoutHostPull =
+			frontierPreviousHeight > 0 &&
+			height > frontierPreviousHeight &&
+			this.#handoffHeight === 0 &&
+			!hostPulledOnHeightGrowth;
 		const computeLineDiff = (targetRow: number): number => {
 			const currentScreenRow = hardwareCursorRow - prevViewportTop;
 			const targetScreenRow = targetRow - viewportTop;
@@ -7585,6 +7599,7 @@ export class TUI extends Container {
 		let newLines = renderedLines;
 		let rawLines = renderedLines;
 		let cursorPos: { row: number; col: number } | null = null;
+		const visibleHardwareCursor = () => cursorPos !== null && (this.#showHardwareCursor || this.#imeCursorActive);
 		let diffStart = 0;
 		let usedWindowNormalize = false;
 		let stitched = false;
@@ -9019,7 +9034,15 @@ export class TUI extends Container {
 				naturalViewportTop < baseline &&
 				baseline < nextTranscriptLineCount &&
 				(prevViewportTop >= baseline || this.#liveOverlapEnd > 0 || lanePadding > 0);
-			this.#liveOverlapEnd = overlap ? baseline : 0;
+			const mayFillArchived =
+				visibleHardwareCursor() &&
+				!initialRender &&
+				!restartViewportRepaintPending &&
+				this.#handoffHeight === 0 &&
+				((heightGrewWithoutHostPull && baseline - naturalViewportTop <= height - frontierPreviousHeight) ||
+					(this.#archivedViewportFill && height < frontierPreviousHeight));
+			if (mayFillArchived) this.#archivedViewportFill = true;
+			this.#liveOverlapEnd = overlap && !mayFillArchived ? baseline : 0;
 		} else if (naturalViewportTop >= this.#liveOverlapEnd || liveTailPresent || transcriptRebuildPending) {
 			this.#liveOverlapEnd = 0;
 		}
@@ -9070,7 +9093,17 @@ export class TUI extends Container {
 		) {
 			const baselineTop = rebuiltViewport ? this.#nativeScrollbackViewportTop : this.#liveTailBaselineViewportTop;
 			const finalTop = naturalViewportTop;
-			if (anchoredBody && !chromeOverlayExited) this.#liveOverlapEnd = overlapEnd(baselineTop);
+			if (anchoredBody && !chromeOverlayExited) {
+				const mayFillArchived =
+					visibleHardwareCursor() &&
+					!initialRender &&
+					!restartViewportRepaintPending &&
+					this.#handoffHeight === 0 &&
+					((heightGrewWithoutHostPull && baselineTop - finalTop <= height - frontierPreviousHeight) ||
+						(this.#archivedViewportFill && height < frontierPreviousHeight));
+				if (mayFillArchived) this.#archivedViewportFill = true;
+				this.#liveOverlapEnd = mayFillArchived ? 0 : overlapEnd(baselineTop);
+			}
 			if (finalTop > baselineTop) {
 				if (!this.#commitSettledRowsToScrollback(newLines, width, height, baselineTop, finalTop)) return;
 			}
