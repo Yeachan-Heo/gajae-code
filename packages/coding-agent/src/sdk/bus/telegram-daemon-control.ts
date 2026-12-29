@@ -540,17 +540,29 @@ export class TelegramDaemonController implements BuiltInDaemonController {
 		const before = await this.status();
 		const warnings: string[] = [];
 		if (before.runtime.warning) warnings.push(before.runtime.warning);
-		if (!before.configured) {
+		const cfg = getNotificationConfig(this.settings);
+		const configured = isTelegramComplete(cfg);
+		const configlessStop = !configured && action === "stop";
+		if (!configured && !configlessStop) {
 			return this.result(action, false, "telegram notifications are not configured", before, before, warnings);
 		}
-		const cfg = getNotificationConfig(this.settings);
-		const fp = tokenFingerprint(cfg.botToken as string);
-		const chatId = cfg.chatId as string;
+		const configuredFp = configured ? tokenFingerprint(cfg.botToken) : undefined;
+		const configuredChatId = configured ? cfg.chatId : undefined;
 		const gracefulTimeoutMs = opts.gracefulTimeoutMs ?? DEFAULT_GRACEFUL_TIMEOUT_MS;
 		const killTimeoutMs = opts.killTimeoutMs ?? DEFAULT_KILL_TIMEOUT_MS;
 
 		const ownerSnapshot = await readOwnerFreshnessSnapshot({ settings: this.settings, fs: this.fsImpl });
 		const state = ownerSnapshot.state;
+		const persistedFp =
+			state && typeof (state as { tokenFingerprint?: unknown }).tokenFingerprint === "string"
+				? (state as { tokenFingerprint: string }).tokenFingerprint
+				: "";
+		const persistedChatId =
+			state && typeof (state as { chatId?: unknown }).chatId === "string"
+				? (state as { chatId: string }).chatId
+				: "";
+		const fp = configlessStop ? persistedFp : configuredFp!;
+		const chatId = configlessStop ? persistedChatId : configuredChatId!;
 		const attestedLegacyOwner = attestedLegacyUpgrade
 			? await readAttestedLegacyDaemonOwner({
 					settings: this.settings,

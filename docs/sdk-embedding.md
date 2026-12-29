@@ -637,14 +637,89 @@ keeps its queue slot during this window and runs once the restore releases. A re
 that sees such a commit releases, waits for the reload, and repeats cleanup and
 discovery against the committed config. If the latest commit's reload failed or left a
 models.yml config error, the restore fails startup instead of using the previous configuration,
-until a later commit or full reload succeeds without one. If any commit was pending when the
-restore started, was queued after the model was selected, or interrupted its
-selection (including a settings fallback or a late recovery after extensions load), the SDK rebinds the exact
-selected provider/model to the committed catalog before building the agent. It never
-reselects another model there. A discovered model must also be listed by the provider's
-current endpoint; if it was not, the SDK fetches that provider's catalog once. Startup
-fails if the model is missing, has no current-endpoint listing, is no longer
-authenticated, or changed API.
+until a later commit or full reload succeeds without one. A commit pending when the
+restore is acquired, or queued after its cleanup and discovery but before a model is
+selected, is treated as an interrupted saved-chain selection: only a model resolved from
+the saved chain may survive, and the SDK rebinds that exact provider/model to the
+committed catalog before building the agent. A fallback chosen outside the saved chain
+after such a commit (settings fallback, recovery, or first-available fallback) fails
+startup instead. If no model is selected at all, such as when an unavailable saved
+credential pin leaves the session model-less with its re-pin diagnostic, startup still
+returns that model-less session instead of failing. A commit queued after the model was
+already selected — for example during extension loading after a settings fallback —
+rebinds the exact selected provider/model to the committed catalog, and if that model
+came from the saved chain and the commit removed it, may use a still-valid persisted
+successor from that chain. A successor must match its saved selector, keep an available
+credential pin, authenticate, and keep the selected model's API. Static catalog entries
+need no endpoint listing. Discovered successors require a current listing for the
+session's credential. The SDK rebuilds model-dependent prompt guidance before the
+first turn when the model selector or intent-field support changes.
+
+Provider setup creates an empty private `.gjc-provider-reload-*` directory beside
+the staged configuration before rename. Its name identifies the file, not the
+credential. A new registry that sees that pending generation cannot silently
+substitute an unrelated default for a missing saved model. A completed reload
+removes its own marker. If the offline setup reload lacks only the configured listing
+for the provider being added, its successful online setup probe can finish publication
+for the same registry, credential scope and file generation. A targeted probe cannot
+clear another provider's incomplete listing. CLI resume without an explicit credential selector attempts one
+`online-if-uncached` reload before saved-model selection if setup was interrupted.
+Failed discovery for an enabled, configured provider keeps the marker in place.
+A credential-scoped publication (including a targeted setup probe) can establish
+its own listing, but cannot retire a file-wide marker for other readers. Incomplete
+recovery, including disabled configured providers, does not authorize fallback.
+An adopted, verified newer listing counts as publication, not as a second live fetch.
+The SDK's saved-chain discovery opt-in does not authorize this full reload. A caller managing its own registry
+can explicitly run `await registry.refresh("online")` or `online-if-uncached`.
+Once the setup lock is available, a complete unscoped reload of that same file generation
+can retire its marker. An offline refresh, a failed load or disposal alone cannot recover it.
+A new configuration file does not inherit the old marker. A writer predating this
+protocol left no durable publication evidence. After an interrupted upgrade, an
+unmarked file cannot distinguish a completed legacy setup from an interrupted one.
+Even without a marker, automatic recovery outside an exhausted saved chain must
+verify a current listing for every configured provider it skips and confirm the
+recovered model in the destination listing. Before accepting an automatic cross-provider
+fallback, startup checks `models.yml` under the setup lock and compares its generation
+again after releasing the lock and before publishing the session. A concurrent
+replacement can require retrying the restore, even if the writer already finished
+its own reload. An unavailable listing does not mean
+that a model was withdrawn. If the provider of a concrete saved model is no
+longer registered and the selector cannot identify a current provider, an ordinary
+resume opens the conversation without a model. `modelFallbackMessage` identifies
+the missing model. Select a replacement with `/model` or `session.setModel(...)`
+before sending a prompt. An available successor in the saved chain still takes priority. A chain of unresolved selectors without a concrete saved
+model can still use the configured default. This cross-provider check does not
+require a new listing for an ordinary fallback inside the same provider.
+An explicit credential preference is not an automatic provider switch. Standalone CLI setup,
+including `--force`, records the marker before replacing the file. For custom setup
+writers, import `reloadAtCommit` from `@gajae-code/coding-agent/setup/provider-onboarding`.
+`reloadAtCommit(...).hold(stagedFile)` records the generation; `hold()`
+alone orders the in-process reload but provides no restart marker. If a failed
+replacement rolls back to a configuration with a pending reload, setup marks
+the newly staged rollback file before making it visible.
+While a restart marker remains unresolved, a saved dynamic model also needs listing
+evidence for the resumed credential. A fresh authoritative cache with the same
+request shape, endpoint and account can supply that evidence offline. A row discovered under another credential
+cannot authorize it, even when the model ID matches and both keys are usable.
+Shared restores also detect offline and static catalog reloads. Checking a saved
+model's listing or credential does not attach that credential to shared catalog rows.
+
+A provider configuration change may evict cached models before discovery finishes.
+For a still-registered provider, even an absent row does not prove
+removal: a current listing must exclude the selected model. A failed or missing listing
+blocks startup instead of authorizing a successor. On a caller-owned registry
+without `refreshSavedModelProviders: true`, saved-model restore and its commit checks
+never trigger cleanup, discovery, provider refresh, or a restore reservation themselves;
+a provider-setup control sharing that registry may still perform its own post-commit
+refresh. The SDK still waits for the pending commit reload to
+finish and rejects a failed reload before considering the catalog; only a saved-chain
+model or a removed saved model's valid successor already listed there is kept. A
+discovered model must also be listed by the provider's current endpoint; if it was not,
+the SDK fetches that provider's catalog once only when mutation is allowed. Startup fails
+if no eligible candidate remains, including when a discovered model lacks a required
+listing, authentication is lost, or the selected model changes API. A late recovery
+that re-resolves the same provider/id with a different API also fails instead of
+masking the change.
 Extensions that hold a restore reservation (`reserveSavedModelRestore`) must not await a
 same-scope refresh queued after a commit while they hold it: the commit waits for the
 holder and the refresh waits for the commit.

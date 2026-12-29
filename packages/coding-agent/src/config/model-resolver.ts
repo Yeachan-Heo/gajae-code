@@ -1203,7 +1203,10 @@ async function resolveModelChainEntries(
 			}
 			let key: string | undefined;
 			try {
-				key = await modelRegistry.getApiKey(candidate.model, credentialSessionId, { signal: options?.signal });
+				key = await modelRegistry.getApiKey(candidate.model, credentialSessionId, {
+					signal: options?.signal,
+					applyAuthHeaders: false,
+				});
 			} catch (error) {
 				// OAuth selection can invalidate a pin after the preflight check.
 				if (!options?.isCredentialUnavailable?.(candidate.model.provider)) throw error;
