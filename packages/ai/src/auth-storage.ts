@@ -4594,6 +4594,7 @@ export class AuthStorage {
 		provider: string,
 		sessionId?: string,
 		excludedIndices: ReadonlySet<number> = new Set(),
+		modelId?: string,
 		includeKnownUnusable = false,
 	): IndexedStoredCredential<ApiKeyCredential> | undefined {
 		const credentials = this.#getStoredCredentials(provider)
@@ -4613,7 +4614,7 @@ export class AuthStorage {
 			.filter(
 				entry => includeKnownUnusable || this.#storedApiKeyUsability(provider, entry.credential.key) !== false,
 			);
-		const unblocked = ordered.filter(entry => !this.#isCredentialBlocked(providerKey, entry.index));
+		const unblocked = ordered.filter(entry => !this.#isCredentialBlocked(providerKey, entry.index, modelId));
 		const candidates = unblocked.length > 0 ? unblocked : ordered;
 		return candidates.sort((left, right) => {
 			const usabilityRank = (credential: ApiKeyCredential): number =>
@@ -9446,11 +9447,7 @@ export class AuthStorage {
 			// Env-sourced (`apiKeyEnv`) override: same precedence as getApiKey —
 			// a stored api_key credential from `auth login` wins, stored OAuth
 			// still yields to the indirection.
-			const storedApiKey = await this.#resolveStoredApiKeyOverEnvConfig(
-				provider,
-				selectedCredential,
-				options?.baseUrl,
-			);
+			const storedApiKey = await this.#resolveStoredApiKeyOverEnvConfig(provider, selectedCredential, options);
 			return storedApiKey ?? configKey;
 		}
 		if (selectedCredential?.credential.type === "api_key") {
@@ -9486,7 +9483,12 @@ export class AuthStorage {
 
 		const attemptedApiKeyIndices = new Set<number>();
 		for (;;) {
-			const apiKeySelection = this.#selectApiKeyCredential(provider, undefined, attemptedApiKeyIndices);
+			const apiKeySelection = this.#selectApiKeyCredential(
+				provider,
+				undefined,
+				attemptedApiKeyIndices,
+				options?.modelId,
+			);
 			if (!apiKeySelection) break;
 			attemptedApiKeyIndices.add(apiKeySelection.index);
 			const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, options?.baseUrl);
@@ -9631,7 +9633,7 @@ export class AuthStorage {
 			const storedApiKey = await this.#resolveStoredApiKeyOverEnvConfig(
 				provider,
 				selectedCredential,
-				options?.baseUrl,
+				options,
 				sessionId,
 				rowId => {
 					storedRowId = rowId;
@@ -9670,7 +9672,12 @@ export class AuthStorage {
 		const attemptedApiKeyIndices = new Set<number>();
 		if (!selectedCredential) {
 			for (;;) {
-				const apiKeySelection = this.#selectApiKeyCredential(provider, sessionId, attemptedApiKeyIndices);
+				const apiKeySelection = this.#selectApiKeyCredential(
+					provider,
+					sessionId,
+					attemptedApiKeyIndices,
+					options?.modelId,
+				);
 				if (!apiKeySelection) break;
 				attemptedApiKeyIndices.add(apiKeySelection.index);
 				const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, options?.baseUrl);
@@ -9693,7 +9700,13 @@ export class AuthStorage {
 
 		if (!selectedCredential) {
 			for (;;) {
-				const apiKeySelection = this.#selectApiKeyCredential(provider, sessionId, attemptedApiKeyIndices, true);
+				const apiKeySelection = this.#selectApiKeyCredential(
+					provider,
+					sessionId,
+					attemptedApiKeyIndices,
+					options?.modelId,
+					true,
+				);
 				if (!apiKeySelection) break;
 				attemptedApiKeyIndices.add(apiKeySelection.index);
 				const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, options?.baseUrl);
@@ -9745,12 +9758,12 @@ export class AuthStorage {
 	async #resolveStoredApiKeyOverEnvConfig(
 		provider: string,
 		selectedCredential: ({ index: number } & StoredCredential) | undefined,
-		baseUrl?: string,
+		options?: Pick<AuthApiKeyOptions, "baseUrl" | "modelId">,
 		sessionId?: string,
 		onCredentialRowResolved?: (rowId: number) => void,
 	): Promise<string | undefined> {
 		if (selectedCredential?.credential.type === "api_key") {
-			const resolved = await this.#resolveStoredApiKey(provider, selectedCredential.credential, baseUrl);
+			const resolved = await this.#resolveStoredApiKey(provider, selectedCredential.credential, options?.baseUrl);
 			if (resolved) {
 				this.#recordSessionCredential(provider, sessionId, "api_key", selectedCredential.index);
 				onCredentialRowResolved?.(selectedCredential.id);
@@ -9760,10 +9773,15 @@ export class AuthStorage {
 		}
 		const attemptedApiKeyIndices = new Set<number>();
 		for (;;) {
-			const apiKeySelection = this.#selectApiKeyCredential(provider, sessionId, attemptedApiKeyIndices);
+			const apiKeySelection = this.#selectApiKeyCredential(
+				provider,
+				sessionId,
+				attemptedApiKeyIndices,
+				options?.modelId,
+			);
 			if (!apiKeySelection) return undefined;
 			attemptedApiKeyIndices.add(apiKeySelection.index);
-			const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, baseUrl);
+			const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, options?.baseUrl);
 			if (resolved) {
 				this.#recordSessionCredential(provider, sessionId, "api_key", apiKeySelection.index);
 				onCredentialRowResolved?.(apiKeySelection.id);
