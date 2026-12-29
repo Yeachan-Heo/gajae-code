@@ -17,8 +17,10 @@ function cardLines(id: string, body: string[], width: number): string[] {
 
 describe("host-owned width reflow limit", () => {
 	it("host reflow archives wrapped full-width card rows before GJC can repaint", async () => {
-		const term = new VirtualTerminal(180, 24, { isProcessTerminal: true, reflowCursorLine: true });
-		term.resizeReflow = "all";
+		class Host extends VirtualTerminal {
+			override readonly resizeReflow = "all" as const;
+		}
+		const term = new Host(180, 24, { isProcessTerminal: true, reflowCursorLine: true });
 		const tui = new TUI(term, undefined, { widthSettleMs: 0 });
 		const chat = new Container();
 		const expected: string[] = [];
