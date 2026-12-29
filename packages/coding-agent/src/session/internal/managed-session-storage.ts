@@ -5201,6 +5201,19 @@ function publishManagedFileOrReceiptSync(
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") failure ??= error;
 		}
 	}
+	// A rejected rename still proves non-publication if revalidating the
+	// parent failed before link fallback. The outcome is cleared at link handoff.
+	if (
+		failure !== undefined &&
+		onPublicationAttempt &&
+		outcome &&
+		renameFlagsUnsupported(outcome) &&
+		!(failure instanceof ManagedPublishError)
+	) {
+		const refusal = publishFailure(outcome);
+		refusal.cause = failure;
+		throw refusal;
+	}
 	if (failure !== undefined) throw failure;
 	if (!publishedIdentity) throw new Error("managed_publish_identity_unavailable");
 	return publishedIdentity;
