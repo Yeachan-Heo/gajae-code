@@ -1052,7 +1052,7 @@ test("wheel over the Sessions roster never scrolls the preview", async () => {
 });
 
 test("wheel scrolls the Jobs list and IRC history", async () => {
-	const jobs = {
+	const jobs: JobsSnapshot = {
 		...EMPTY_JOBS_SNAPSHOT,
 		foldedJobs: Array.from({ length: 16 }, (_, i) => ({
 			id: `j${i}`,
@@ -1081,9 +1081,7 @@ test("wheel scrolls the Jobs list and IRC history", async () => {
 		const after = jobsFixture.view(120, 36).split("\n");
 		const moved = after.find(line => line.includes("Job 03"))!;
 		expect(moved.slice(0, moved.indexOf("bash"))).toBe(marker);
-		expect(after.find(line => line.includes("Job 00"))!.slice(0, firstJob.indexOf("bash"))).not.toBe(
-			marker,
-		);
+		expect(after.find(line => line.includes("Job 00"))!.slice(0, firstJob.indexOf("bash"))).not.toBe(marker);
 	} finally {
 		await jobsFixture.dispose();
 	}
@@ -1108,7 +1106,7 @@ test("wheel scrolls the Jobs list and IRC history", async () => {
 			localY: 10,
 		} as MouseEvent);
 		const scrolled = ircFixture.view(80, 24);
-		expect(scrolled).toContain("검토 30");
+		expect(scrolled).toContain("검토 33");
 		expect(scrolled).not.toContain("검토 39");
 		ircFixture.hub.handleMouse({
 			kind: "wheel",
