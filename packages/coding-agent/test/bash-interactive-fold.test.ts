@@ -407,6 +407,42 @@ describe("interactive PTY fold ownership", () => {
 		}
 	});
 
+	it("keeps Escape available after an xterm write throws while the command awaits input", async () => {
+		const dir = await tempDir();
+		const captured: CapturedHost = { doneResults: [] };
+		let controls: InteractivePtyControls | undefined;
+		const write = vi.spyOn(xterm.Terminal.prototype, "write").mockImplementation(() => {
+			throw new Error("display failed");
+		});
+		try {
+			await Settings.init({ inMemory: true, cwd: dir });
+			const foreground = runInteractiveBashPty(createTestUi(captured), {
+				command: "printf 'WAITING\\n'; read -r line",
+				cwd: dir,
+				timeoutMs: 15_000,
+				onControls: next => {
+					controls = next;
+				},
+			});
+			await waitFor(() => write.mock.calls.length > 0);
+			if (!controls || !captured.component?.handleInput) throw new Error("Expected a focused PTY");
+			captured.component.handleInput("\x1b");
+			const result = await withTimeout(foreground, 3_000, "Escape did not cancel the PTY");
+			expect(result.cancelled).toBe(true);
+			expect(result.timedOut).toBe(false);
+			expect(result.output).toContain("WAITING");
+			expect(await controls.terminalCompletion).toEqual(result);
+		} finally {
+			write.mockRestore();
+			if (controls) {
+				if (!captured.doneResults?.length) controls.kill();
+				await controls.terminalCompletion;
+			}
+			resetSettingsForTest();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	}, 20_000);
+
 	const livenessModes: Array<{
 		id: string;
 		name: string;
@@ -423,11 +459,9 @@ describe("interactive PTY fold ownership", () => {
 			const dir = await tempDir();
 			const gate = path.join(dir, `release-${mode.id}`);
 			const captured: CapturedHost = { doneResults: [] };
-			let finishWrite: (() => void) | undefined;
+			// Accept writes but never invoke a parser completion callback.
 			const write = mode.pendingFlush
-				? vi.spyOn(xterm.Terminal.prototype, "write").mockImplementation((_data, callback) => {
-						finishWrite = callback;
-					})
+				? vi.spyOn(xterm.Terminal.prototype, "write").mockImplementation(() => {})
 				: undefined;
 			let controls: InteractivePtyControls | undefined;
 			let foregroundSettled = false;
@@ -463,7 +497,7 @@ describe("interactive PTY fold ownership", () => {
 					() => output.includes("PTY-BEFORE") && captured.component !== undefined && controls !== undefined,
 				);
 				if (!controls) throw new Error("Expected live PTY controls");
-				if (write) expect(finishWrite).toBeFunction();
+				if (write) expect(write).toHaveBeenCalled();
 
 				// Lifecycle stays pinned to the real PTY: no overlay signal may settle it
 				// while the command is still gated.
@@ -486,10 +520,10 @@ describe("interactive PTY fold ownership", () => {
 					expect(outcome.output).not.toContain("premature overlay result");
 				}
 				expect(captured.doneResults).toEqual([outcomes[0]]);
+				expect(captured.doneResults?.[0]).not.toBe(outcomes[0]);
 			} finally {
 				write?.mockRestore();
 				try {
-					finishWrite?.();
 					if (controls && !terminalSettled) {
 						controls.kill();
 						await withTimeout(controls.terminalCompletion, 5_000, "PTY cleanup did not settle");

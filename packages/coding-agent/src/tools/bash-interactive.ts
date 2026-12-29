@@ -113,9 +113,6 @@ class BashInteractiveOverlayComponent implements Component {
 	#session: PtySession | null = null;
 	#lastCols = 0;
 	#lastRows = 0;
-	#writeQueue: string[] = [];
-	#writeOffset = 0;
-	#writing = false;
 	#onFoldKey: () => boolean = () => false;
 
 	constructor(
@@ -146,23 +143,9 @@ class BashInteractiveOverlayComponent implements Component {
 	}
 
 	appendOutput(chunk: string): void {
-		this.#writeQueue.push(chunk);
-		this.#drainQueue();
-	}
-
-	#drainQueue(): void {
-		if (this.#writing || this.#writeOffset >= this.#writeQueue.length) return;
-		this.#writing = true;
-		const data = this.#writeQueue[this.#writeOffset]!;
-		this.#terminal.write(data, () => {
-			this.#writing = false;
-			this.#writeOffset += 1;
-			if (this.#writeOffset >= this.#writeQueue.length) {
-				this.#writeQueue = [];
-				this.#writeOffset = 0;
-			}
-			this.#drainQueue();
-		});
+		// xterm queues writes itself. Never start another write from a delayed
+		// parser callback outside the runner's display-error boundary.
+		this.#terminal.write(chunk);
 	}
 
 	setSession(session: PtySession): void {
@@ -276,7 +259,6 @@ class BashInteractiveOverlayComponent implements Component {
 
 	dispose(): void {
 		this.#onDispose();
-		this.#writeQueue = [];
 		this.#terminal.dispose();
 	}
 }
@@ -370,13 +352,19 @@ export async function runInteractiveBashPty(
 		inputAttached = false;
 		observer = undefined;
 	};
-	const viewFailed = () => {
-		detachView();
+	const displayFailed = () => {
+		// A focused view can still forward stdin, Escape and fold keys when
+		// rendering fails. Only host teardown or settlement detaches input.
+		observer = undefined;
 		try {
 			logger.warn("Interactive PTY overlay unavailable; continuing without the view");
 		} catch {
 			// Neither display nor diagnostics own the process result.
 		}
+	};
+	const viewFailed = () => {
+		detachView();
+		displayFailed();
 	};
 	const settle = (result: BashInteractiveResult): "resolved" | "already-settled" => {
 		if (settled) return "already-settled";
@@ -390,6 +378,7 @@ export async function runInteractiveBashPty(
 	const finalize = (run: PtyRunResult): void => {
 		if (finished) return;
 		finished = true;
+		inputAttached = false;
 		try {
 			observer?.setComplete({ exitCode: run.exitCode, cancelled: run.cancelled, timedOut: run.timedOut });
 		} catch {
@@ -441,7 +430,7 @@ export async function runInteractiveBashPty(
 				try {
 					observer?.appendOutput(chunk);
 				} catch {
-					viewFailed();
+					displayFailed();
 				}
 			},
 		)
@@ -475,7 +464,7 @@ export async function runInteractiveBashPty(
 		void ui
 			.custom<BashInteractiveResult>(
 				(tui, uiTheme, _keybindings, done) => {
-					void foreground.promise.then(done).catch(viewFailed);
+					void foreground.promise.then(result => done({ ...result })).catch(viewFailed);
 					const component = new BashInteractiveOverlayComponent(
 						options.command,
 						uiTheme,
