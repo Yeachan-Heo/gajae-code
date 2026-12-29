@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import * as util from "node:util";
 import { canonicalFileId } from "../src/sdk/session-readonly/inspection";
-import { bindManagedCandidateDigest, listManagedCandidates } from "../src/sdk/session-readonly/scope";
+import { bindArtifactInventoryCandidate } from "../src/sdk/session-readonly/scope";
 import { inspectLegacyArtifactMigration } from "../src/session/internal/artifact-migration-preflight";
 import {
 	managedDirectoryIdentityForScope,
@@ -16,15 +16,13 @@ function resolveSource(agentDir: string, cwd: string, sessionId: string) {
 	const resolved = resolveManagedGcScopeForRead({ agentDir, cwd, sessionsRoot: path.join(agentDir, "sessions") });
 	if (resolved.kind !== "resolved") throw new Error("invalid_scope");
 	const { scope } = resolved;
-	const listing = listManagedCandidates(scope);
-	if (listing.kind !== "complete" || listing.invalid.length) throw new Error("incomplete_listing");
-	const matches = listing.owned.filter(candidate => candidate.sessionId === sessionId);
-	const candidate = matches[0];
-	// A v2 managed *scope* may still use the legacy flat artifact layout.
-	if (matches.length !== 1 || candidate.provenance !== "v2" || path.dirname(candidate.path) !== scope.directoryPath)
-		throw new Error("ambiguous_or_missing_session");
-	const bound = bindManagedCandidateDigest(candidate, scope);
-	if (bound?.identity.nlink !== 1n || bound.identity.ctimeNs === undefined) throw new Error("source_changed");
+	const bound = bindArtifactInventoryCandidate(scope, sessionId);
+	if (
+		path.dirname(bound.path) !== scope.directoryPath ||
+		bound.identity.nlink !== 1n ||
+		bound.identity.ctimeNs === undefined
+	)
+		throw new Error("source_changed");
 	const directory = managedDirectoryIdentityForScope(scope);
 	return {
 		root: managedRootForScope(scope),

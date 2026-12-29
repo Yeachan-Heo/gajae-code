@@ -3,7 +3,11 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { CURRENT_SESSION_VERSION } from "../src/sdk/session-readonly/format";
-import { resolveManagedScope } from "../src/sdk/session-readonly/scope";
+import {
+	MANAGED_TOMBSTONES_DIRECTORY,
+	managedInternalDirectory,
+	resolveManagedScope,
+} from "../src/sdk/session-readonly/scope";
 import {
 	managedDirectoryAuthorityForScope,
 	prepareManagedSessionScopeForWriteSync,
@@ -59,6 +63,27 @@ it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 			expect(ambiguous.exitCode).toBe(1);
 			expect(ambiguous.text()).toBe("");
 			expect(ambiguous.stderr.toString()).not.toContain(cwd);
+			await fs.unlink(path.join(scope.directoryPath, "other.jsonl"));
+
+			// The ordinary picker may truncate legacy discovery. A diagnostic cannot
+			// claim uniqueness when the matching legacy copy sorts past its cap.
+			for (let index = 0; index < 256; index++) {
+				await fs.mkdir(path.join(sessionsRoot, `-legacy-${index}`), { mode: 0o700 });
+			}
+			expect((await inspect()).exitCode).toBe(0);
+			const last = path.join(sessionsRoot, "-legacy-z");
+			await fs.mkdir(last, { mode: 0o700 });
+			await fs.copyFile(transcript, path.join(last, "copy.jsonl"));
+			const truncated = await inspect();
+			expect(truncated.exitCode).toBe(1);
+			expect(truncated.text()).toBe("");
+			await fs.rmdir(path.join(sessionsRoot, "-legacy-0"));
+			expect((await inspect()).exitCode).toBe(1);
+			await fs.unlink(path.join(last, "copy.jsonl"));
+			const retired = path.join(managedInternalDirectory(scope), MANAGED_TOMBSTONES_DIRECTORY);
+			await fs.mkdir(retired, { recursive: true, mode: 0o700 });
+			await fs.writeFile(path.join(retired, "unparsed"), "unknown");
+			expect((await inspect()).exitCode).toBe(1);
 		} finally {
 			await fs.rm(cwd, { recursive: true, force: true });
 		}

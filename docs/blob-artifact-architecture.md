@@ -91,7 +91,7 @@ Stop writers and GC first. From a source checkout with a matching native build, 
 bun packages/coding-agent/scripts/inspect-artifact-migration.ts --offline <agent-dir> <workspace-cwd> <session-id>
 ```
 
-The script does not acquire an exclusive lock. It resolves the owned session, checks its transcript and sibling directory, and reports counts without logging paths or bodies. `artifacts: null` means the directory is absent, not a new session. `observedNextIdLowerBound` is a decimal string derived from surviving filenames. Transcript mentions may be untrusted and are reported separately. Even a successful check returns `allocation: "historical_bound_unproven"`: it cannot restore lost history, initialize a counter, or authorize migration. Invalid or ambiguous evidence produces no report and a nonzero exit.
+The script does not acquire an exclusive lock. It resolves the owned session, checks its transcript and sibling directory, and reports counts without logging paths or bodies. `artifacts: null` means the directory is absent, not a new session. `observedNextIdLowerBound` is a decimal string derived from surviving filenames. Transcript mentions may be untrusted and are reported separately. Even a successful check returns `allocation: "historical_bound_unproven"`: it cannot restore lost history, initialize a counter, or authorize migration. Invalid or ambiguous evidence produces no report and a nonzero exit. The diagnostic also refuses a matching legacy copy (even after copy-retain), a scope with tombstones, or more than 256 additional discovered legacy directories. It does not open migration receipts to infer which copy to trust.
 
 ## Agent output IDs (`agent://`)
 
