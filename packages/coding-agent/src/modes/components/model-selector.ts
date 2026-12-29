@@ -3461,8 +3461,8 @@ export class ModelSelectorComponent extends Container {
 		maxWidth = ROLE_BINDING_MAX_WIDTH,
 		color?: ThemeColor,
 	): string {
-		const provider = sanitizeText(model.provider).replace(/\s+/g, " ").trim();
-		const id = sanitizeText(model.id).replace(/\s+/g, " ").trim();
+		const provider = sanitizeDisplayLine(model.provider).replace(/\s+/g, " ").trim();
+		const id = sanitizeDisplayLine(model.id).replace(/\s+/g, " ").trim();
 		let label = color ? theme.fg("dim", `${provider}/`) + theme.fg(color, id) : `${provider}/${id}`;
 		if (thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit) {
 			const effort = `(${getThinkingLevelMetadata(thinkingLevel, model).label})`;
@@ -3480,7 +3480,7 @@ export class ModelSelectorComponent extends Container {
 				const savedLevel = view.savedThinkingLevel ?? ThinkingLevel.Inherit;
 				return `${prefix}: ${getThinkingLevelMetadata(savedLevel, view.savedModel).label}`;
 			}
-			const savedSelector = `${sanitizeText(view.savedModel.provider)}/${sanitizeText(view.savedModel.id)}`;
+			const savedSelector = `${sanitizeDisplayLine(view.savedModel.provider)}/${sanitizeDisplayLine(view.savedModel.id)}`;
 			if (view.savedThinkingLevel !== undefined) {
 				return `${prefix}: ${savedSelector} (${getThinkingLevelMetadata(view.savedThinkingLevel, view.savedModel).label})`;
 			}
@@ -3494,8 +3494,8 @@ export class ModelSelectorComponent extends Container {
 	#formatDefaultRoleLabel(view: DefaultModelRoleView, maxWidth: number, color?: ThemeColor): string | undefined {
 		const model = view.displayModel;
 		if (!model) return undefined;
-		const provider = sanitizeText(model.provider).replace(/\s+/g, " ").trim();
-		const id = sanitizeText(model.id).replace(/\s+/g, " ").trim();
+		const provider = sanitizeDisplayLine(model.provider).replace(/\s+/g, " ").trim();
+		const id = sanitizeDisplayLine(model.id).replace(/\s+/g, " ").trim();
 		let label = color ? theme.fg("dim", `${provider}/`) + theme.fg(color, id) : `${provider}/${id}`;
 		const details: string[] = [];
 		const thinkingLevel = view.displayThinkingLevel;
