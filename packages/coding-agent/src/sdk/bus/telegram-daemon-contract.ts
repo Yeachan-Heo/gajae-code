@@ -358,7 +358,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 259 re-fences the notification opt-out lifecycle and slow-frame/idle
  * re-attach contracts over the merged dev generation 258.
  */
-export const DAEMON_GENERATION = 259;
+export const DAEMON_GENERATION = 260;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
