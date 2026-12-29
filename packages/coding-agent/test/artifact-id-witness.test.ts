@@ -369,4 +369,37 @@ describe.skipIf(process.platform !== "linux")("witnessed artifact ID control", (
 		expectUnchanged(localFile, beforeLocal);
 		expectUnchanged(witnessFile, beforeWitness);
 	});
+
+	it("ignores path-backed cleanup only for witnessed pair reservation exchanges", async () => {
+		const generation = crypto.randomUUID();
+		const pair = openPair();
+		initializeWitnessedArtifactIds(pair.local, pair.witness, generation);
+		pair.local.close();
+		pair.witness.close();
+		const evidence = [];
+		for (const dir of [pair.localRoot, pair.witnessRoot]) {
+			const file = path.join(dir, ".gjc-replace-cleanup-unrelated");
+			await Bun.write(file, "peer", { mode: 0o600 });
+			evidence.push({ file, before: fileState(file) });
+		}
+
+		const reopened = openPair(pair.localRoot, pair.witnessRoot);
+		expect(reserveWitnessedArtifactIds(reopened.local, reopened.witness, generation, 2)).toBe(0);
+		const localFile = path.join(pair.localRoot, "next-id");
+		const witnessFile = path.join(pair.witnessRoot, "next-id");
+		expect(nextIdOf(localFile)).toBe(2n);
+		expect(nextIdOf(witnessFile)).toBe(2n);
+		expect(reserveWitnessedArtifactIds(reopened.local, reopened.witness, generation, 3)).toBe(2);
+		expect(nextIdOf(localFile)).toBe(5n);
+		expect(nextIdOf(witnessFile)).toBe(5n);
+		for (const { file, before } of evidence) expectUnchanged(file, before);
+
+		const current = reopened.local.readExpectedBounded("next-id", 128);
+		if (!current) throw new Error("Missing witnessed control");
+		expect(() => reopened.local.replaceExpected("next-id", current.bytes, current, "artifact-id-control")).toThrow(
+			"managed_replace_cleanup_receipt_invalid",
+		);
+		expect(nextIdOf(localFile)).toBe(5n);
+		expect(nextIdOf(witnessFile)).toBe(5n);
+	});
 });

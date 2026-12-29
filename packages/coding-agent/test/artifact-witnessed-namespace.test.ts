@@ -146,4 +146,50 @@ describe.skipIf(process.platform !== "linux")("witnessed artifact namespace", ()
 		expect(fs.readdirSync(witness.dir)).toEqual([]);
 		expect(reserve(parent, normal)).toBe(0);
 	});
+
+	for (const target of ["control", "witness"] as const) {
+		it(`keeps an unrelated replacement receipt beside the witnessed ${target} counter intact across reservations`, async () => {
+			const parent = openStore();
+			const witness = openStore();
+			const binding = await createWitnessedArtifactNamespace(parent, witness);
+			const directory = target === "control" ? binding.control.canonicalPath : witness.dir;
+			const receipt = path.join(directory, ".gjc-replace-cleanup-unrelated");
+			await Bun.write(receipt, "peer", { mode: 0o600 });
+			const receiptState = async () => {
+				const stat = fs.statSync(receipt, { bigint: true });
+				return {
+					ino: stat.ino,
+					size: stat.size,
+					ctimeNs: stat.ctimeNs,
+					bytes: Buffer.from(await Bun.file(receipt).bytes()),
+				};
+			};
+			const before = await receiptState();
+			const expectReceiptIntact = async () => {
+				expect(await receiptState()).toEqual(before);
+			};
+			const checkNext = async (next: bigint) => {
+				expect(await counter(binding.control.canonicalPath)).toMatchObject({ magic: "AID3", next });
+				expect(await counter(witness.dir)).toMatchObject({ magic: "AIW3", next });
+			};
+			await checkNext(0n);
+			expect(reserve(parent, binding)).toBe(0);
+			await checkNext(1n);
+			await expectReceiptIntact();
+			expect(reserve(parent, binding, 2)).toBe(1);
+			await checkNext(3n);
+			await expectReceiptIntact();
+			parent.close();
+			witness.close();
+			const resumed = openStore(parent.dir);
+			const authorized = authorizeWitnessedArtifactNamespace(
+				resumed,
+				structuredClone(binding),
+				openStore(witness.dir),
+			);
+			expect(reserve(resumed, authorized)).toBe(3);
+			await checkNext(4n);
+			await expectReceiptIntact();
+		});
+	}
 });
