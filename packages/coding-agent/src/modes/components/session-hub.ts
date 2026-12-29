@@ -86,7 +86,9 @@ export class SessionHub extends Container {
 		const pending = this.#pendingTarget;
 		if (!pending || pending.tab === "IRC") return;
 		const focused =
-			pending.tab === "Sessions" ? this.sessions.focusChild(pending.id) : (this.#jobs?.focusJob(pending.id) ?? false);
+			pending.tab === "Sessions"
+				? this.sessions.focusChild(pending.id)
+				: (this.#jobs?.focusJob(pending.id) ?? false);
 		if (!focused) return;
 		this.#pendingTarget = undefined;
 		this.#missing = false;

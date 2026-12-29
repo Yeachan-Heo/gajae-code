@@ -3,7 +3,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { CURRENT_SESSION_VERSION } from "../src/sdk/session-readonly/format";
-import { readSessionMetadata, SESSION_LIST_PREFIX_BYTES } from "../src/sdk/session-readonly/metadata";
+import {
+	readRetainedSessionMetadata,
+	readSessionMetadata,
+	SESSION_LIST_HEADER_MAX_BYTES,
+	SESSION_LIST_PREFIX_BYTES,
+} from "../src/sdk/session-readonly/metadata";
+import { FileSessionReader, type SessionStorageReader } from "../src/sdk/session-readonly/storage";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -103,6 +109,67 @@ describe("readonly session metadata", () => {
 			cwd: directoryPath,
 			spawnProvenance: provenance,
 		});
+	});
+
+	it("retained roster metadata reads only the validated header and ignores body and trailing patches", async () => {
+		const directoryPath = await directory();
+		const provenance = {
+			version: 1 as const,
+			relationId: "retained-relation",
+			parentSessionId: "parent-session",
+			rootSessionId: "parent-session",
+			childSessionId: "retained-child",
+			createdAt: 123,
+			workspace: { cwd: "/original", worktreeRoot: null },
+		};
+		const records = [
+			{
+				type: "session",
+				version: CURRENT_SESSION_VERSION,
+				id: "retained-child",
+				cwd: "/original",
+				timestamp: "2026-01-02T03:04:05.000Z",
+				title: "Header title",
+				spawnProvenance: provenance,
+			},
+			{ type: "message", id: "large", message: { role: "assistant", content: "x".repeat(80_000) } },
+			{ type: "header_patch", patch: { cwd: "/patched", title: "Patched title", starred: true } },
+		];
+		const file = path.join(directoryPath, "retained.jsonl");
+		await Bun.write(file, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+		const reader = new FileSessionReader();
+		const prefixRequests: number[] = [];
+		const storage = new Proxy(reader, {
+			get(target, prop) {
+				if (prop === "readTextPrefix")
+					return (path: string, maxBytes: number) => {
+						prefixRequests.push(maxBytes);
+						return target.readTextPrefix(path, maxBytes);
+					};
+				if (prop === "readText" || prop === "readTextSync" || prop === "readSnapshotSync" || prop === "readRange")
+					return () => {
+						throw new Error(`retained metadata must not read full transcript via ${String(prop)}`);
+					};
+				const value = Reflect.get(target, prop, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		}) as SessionStorageReader;
+		const rows = await readRetainedSessionMetadata([file], storage);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({
+			id: "retained-child",
+			cwd: "/original",
+			title: "Header title",
+			starred: false,
+			spawnProvenance: provenance,
+			messageCount: 0,
+			messageCountIsEstimate: true,
+			firstMessage: "",
+			allMessagesText: "",
+		});
+		expect(rows[0]!.created.toISOString()).toBe("2026-01-02T03:04:05.000Z");
+		expect(prefixRequests.length).toBeGreaterThan(0);
+		expect(prefixRequests.every(maxBytes => maxBytes <= SESSION_LIST_HEADER_MAX_BYTES)).toBe(true);
 	});
 
 	it("omits unreadable selected paths without creating their parent directory", async () => {

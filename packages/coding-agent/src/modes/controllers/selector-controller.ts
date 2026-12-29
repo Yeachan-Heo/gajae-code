@@ -3763,7 +3763,7 @@ export class SelectorController {
 		let hostedLoading = true;
 		let hostedError: string | undefined;
 		let cleaned = false;
-		let loadTimer: ReturnType<typeof setTimeout> | undefined;
+		let loadTimer: NodeJS.Timeout | undefined;
 		let selector: SessionObserverOverlayComponent | undefined;
 		let hub: SessionHub | undefined;
 		let overlayHandle: OverlayHandle | undefined;
@@ -3893,17 +3893,14 @@ export class SelectorController {
 			} catch (error) {
 				if (stillCurrent()) {
 					hostedError =
-						error instanceof Error && error.message
-							? error.message
-							: "Could not load retained sessions.";
+						error instanceof Error && error.message ? error.message : "Could not load retained sessions.";
 				}
-			} finally {
-				if (!stillCurrent()) return;
-				hostedLoading = false;
-				selector?.refreshFromRegistry();
-				hub?.retryInitialTarget();
-				this.ctx.ui.requestRender();
 			}
+			if (!stillCurrent()) return;
+			hostedLoading = false;
+			selector?.refreshFromRegistry();
+			hub?.retryInitialTarget();
+			this.ctx.ui.requestRender();
 		};
 		loadTimer = setTimeout(() => {
 			void runLoad();

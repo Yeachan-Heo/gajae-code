@@ -360,7 +360,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#hostedStatus?: () => { loading?: boolean; error?: string };
 	#desiredDeferredLoad?: DeferredLoadTarget;
 	#inFlightDeferredLoad?: DeferredLoadTarget;
-	#deferredLoadTimer?: ReturnType<typeof setTimeout>;
+	#deferredLoadTimer?: NodeJS.Timeout;
 	#deferredLoadInFlight = false;
 	#revalidateAfterDeferredLoad = false;
 	#loadGeneration = 0;
@@ -458,9 +458,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			getHeaderLines: () => (box.component ? box.component.#headerLines() : []),
 			getFooterLines: () => (box.component ? box.component.#footerLines() : []),
 			getEmptyText: () =>
-				box.component
-					? box.component.#emptyTranscriptText()
-					: theme.fg("dim", "No transcript entries yet."),
+				box.component ? box.component.#emptyTranscriptText() : theme.fg("dim", "No transcript entries yet."),
 			get footerControls() {
 				const detail = box.component ? box.component.#detail : undefined;
 				if (detail)
@@ -1878,8 +1876,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		return stats.length ? [theme.fg("dim", stats.join(theme.sep.dot))] : [];
 	}
 	#emptyTranscriptText(): string {
-		if (this.#previewError)
-			return theme.fg("error", `Transcript unavailable: ${sanitizeText(this.#previewError)}`);
+		if (this.#previewError) return theme.fg("error", `Transcript unavailable: ${sanitizeText(this.#previewError)}`);
 		if (this.#previewLoading) return theme.fg("dim", "Loading transcript…");
 		return theme.fg("dim", "No transcript entries yet.");
 	}
@@ -2069,7 +2066,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			generation: ++this.#loadGeneration,
 			retries: 0,
 		};
-		this.#previewLoading = true;
+		this.#previewLoading = !this.#cache || this.#cache.path !== filePath;
 		this.#previewError = undefined;
 		this.#scheduleDeferredPump(0);
 	}
@@ -2124,11 +2121,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				}
 			}
 		} catch (error) {
-			if (
-				!this.#disposed &&
-				target.generation === this.#loadGeneration &&
-				this.#selectedKey === target.sourceKey
-			) {
+			if (!this.#disposed && target.generation === this.#loadGeneration && this.#selectedKey === target.sourceKey) {
 				this.#applyDeferredLoadError(
 					error instanceof Error && error.message ? error.message : "Transcript could not be loaded.",
 				);
@@ -2165,15 +2158,19 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 
 	async #loadDeferredTarget(target: DeferredLoadTarget): Promise<DeferredLoadResult> {
 		const existing =
-			this.#cache &&
-			this.#cache.path === target.filePath &&
-			(this.#cache.leafId ?? null) === (target.leafId ?? null)
+			this.#cache && this.#cache.path === target.filePath && (this.#cache.leafId ?? null) === (target.leafId ?? null)
 				? this.#cache
 				: undefined;
-		if (existing?.fileSize !== undefined && existing.mtimeNs !== undefined && existing.ctimeNs !== undefined) {
+		const coversRequestedWindow = target.preview || (existing?.windowStartOffset ?? 0) === 0;
+		if (
+			existing &&
+			coversRequestedWindow &&
+			existing.fileSize !== undefined &&
+			existing.mtimeNs !== undefined &&
+			existing.ctimeNs !== undefined
+		) {
 			const stat = await statTranscriptFile(target.filePath);
 			if (stat === "unavailable") return { status: "unavailable", reason: "Transcript file is unavailable." };
-			if (stat === "unstable") return { status: "unstable" };
 			if (
 				sameIdentity(existing.identity, { dev: stat.dev, ino: stat.ino }) &&
 				stat.size === existing.fileSize &&
@@ -2201,7 +2198,6 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		) {
 			const stat = await statTranscriptFile(target.filePath);
 			if (stat === "unavailable") return { status: "unavailable", reason: "Transcript file is unavailable." };
-			if (stat === "unstable") return { status: "unstable" };
 			if (
 				sameIdentity(existing.identity, { dev: stat.dev, ino: stat.ino }) &&
 				stat.size > existing.fileSize &&
@@ -2210,48 +2206,59 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			) {
 				const slice = await readTranscriptSlice(target.filePath, "range", existing.completeOffset);
 				if (slice.status === "unstable") return { status: "unstable" };
-				if (slice.status === "stable") {
+				if (slice.status === "stable" && sameIdentity(existing.identity, slice.identity)) {
 					const complete = completePrefix(slice.bytes);
-					if (complete) {
-						const remainder = slice.bytes.subarray(complete.bytes.length);
-						if (!isValidUtf8Prefix(remainder))
+					if (!complete) {
+						if (!isValidUtf8Prefix(slice.bytes))
 							return { status: "unavailable", reason: "Transcript contains invalid UTF-8." };
-						const parsed = parseCompleteEntries(complete.bytes);
-						if (!parsed)
-							return { status: "unavailable", reason: "Transcript contains malformed JSONL." };
-						if (!parsed.hasPatchRecords) {
-							const rawEntries = [...existing.rawEntries, ...parsed.sessionEntries];
-							const entries = contextMessageEntries(rawEntries, target.leafId);
-							const projection = isMessageEntryPrefix(existing.entries, entries)
-								? this.#appendProjection(existing, entries.slice(existing.entries.length))
-								: { state: fullProjection(entries), preserveLayoutCache: false };
-							const cache: ObserverCache = {
+						return {
+							status: "stable",
+							cache: {
 								...existing,
-								leafId: target.leafId,
-								completeOffset: existing.completeOffset + complete.bytes.length,
-								rawEntries,
-								entries,
-								model: parsed.model ?? existing.model,
-								...projection.state,
 								fileSize: slice.size,
 								mtimeNs: slice.mtimeNs,
 								ctimeNs: slice.ctimeNs,
-							};
-							return {
-								status: "stable",
-								cache,
-								preserveLayoutCache: projection.preserveLayoutCache,
-								changed: true,
-							};
-						}
+							},
+							preserveLayoutCache: true,
+							changed: false,
+						};
+					}
+					const remainder = slice.bytes.subarray(complete.bytes.length);
+					if (!isValidUtf8Prefix(remainder))
+						return { status: "unavailable", reason: "Transcript contains invalid UTF-8." };
+					const parsed = parseCompleteEntries(complete.bytes);
+					if (!parsed) return { status: "unavailable", reason: "Transcript contains malformed JSONL." };
+					if (!parsed.hasPatchRecords) {
+						const rawEntries = [...existing.rawEntries, ...parsed.sessionEntries];
+						const entries = contextMessageEntries(rawEntries, target.leafId);
+						const projection = isMessageEntryPrefix(existing.entries, entries)
+							? this.#appendProjection(existing, entries.slice(existing.entries.length))
+							: { state: fullProjection(entries), preserveLayoutCache: false };
+						const cache: ObserverCache = {
+							...existing,
+							leafId: target.leafId,
+							completeOffset: existing.completeOffset + complete.bytes.length,
+							rawEntries,
+							entries,
+							model: parsed.model ?? existing.model,
+							...projection.state,
+							fileSize: slice.size,
+							mtimeNs: slice.mtimeNs,
+							ctimeNs: slice.ctimeNs,
+						};
+						return {
+							status: "stable",
+							cache,
+							preserveLayoutCache: projection.preserveLayoutCache,
+							changed: true,
+						};
 					}
 				}
 			}
 		}
 
 		const slice = await readTranscriptSlice(target.filePath, "full");
-		if (slice.status === "unavailable")
-			return { status: "unavailable", reason: "Transcript file is unavailable." };
+		if (slice.status === "unavailable") return { status: "unavailable", reason: "Transcript file is unavailable." };
 		if (slice.status === "unstable") return { status: "unstable" };
 		const snapshot: StableSnapshot = {
 			identity: slice.identity,
@@ -2495,10 +2502,7 @@ type StableTranscriptSlice = {
 
 type TranscriptSlice = StableTranscriptSlice | { status: "unavailable" } | { status: "unstable" };
 
-type TranscriptStat =
-	| { dev: bigint; ino: bigint; size: number; mtimeNs: bigint; ctimeNs: bigint }
-	| "unavailable"
-	| "unstable";
+type TranscriptStat = { dev: bigint; ino: bigint; size: number; mtimeNs: bigint; ctimeNs: bigint } | "unavailable";
 
 async function statTranscriptFile(filePath: string): Promise<TranscriptStat> {
 	try {

@@ -681,10 +681,7 @@ export class SubsessionService {
 		for (const { relation } of selected) scopedInventory(relation.workspace.cwd);
 		let agentInventory: Promise<readonly SessionInfo[]> | undefined;
 		const findRetainedSessionFile = async (relation: SpawnRelationV1): Promise<string | undefined> => {
-			const scoped = selectRetainedTranscriptPath(
-				await scopedInventory(relation.workspace.cwd),
-				relation,
-			);
+			const scoped = selectRetainedTranscriptPath(await scopedInventory(relation.workspace.cwd), relation);
 			if (scoped) return scoped;
 			// Worktree children keep their transcript in the agent-scoped managed root even
 			// after the worktree directory is moved or removed, so resolve by stable ID.
@@ -739,7 +736,6 @@ export class SubsessionService {
 			// Reconciliation remains retryable when a transient append is unavailable.
 		}
 	}
-
 
 	/** Internal observer view. Never resolve controls by a display label or a session id. */
 	focusRoster(): HostedFocusTarget[] {
