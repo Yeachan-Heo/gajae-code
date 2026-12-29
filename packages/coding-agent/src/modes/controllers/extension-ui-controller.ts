@@ -494,6 +494,7 @@ export class ExtensionUiController {
 
 	/** Re-mount the pet-aware composer after a transient hook UI closes. */
 	#restoreComposerEditor(): void {
+		this.ctx.ui.setTemporaryBottomChrome?.(false);
 		this.ctx.mainRoot.restoreComposer();
 	}
 	#removeHookSelectorResizeHandler(): void {
@@ -1302,6 +1303,7 @@ export class ExtensionUiController {
 					: undefined,
 			},
 		);
+		this.ctx.ui.setTemporaryBottomChrome?.(true);
 		this.ctx.mainRoot.mountTransient(this.ctx.hookSelector, this.ctx.hookSelector);
 		if (requestedTitleRows !== undefined) {
 			this.#removeHookSelectorResizeHandler();
@@ -1378,6 +1380,7 @@ export class ExtensionUiController {
 				tui: this.ctx.ui,
 			},
 		);
+		this.ctx.ui.setTemporaryBottomChrome?.(true);
 		this.ctx.mainRoot.mountTransient(this.ctx.hookInput, this.ctx.hookInput);
 		attachAbort();
 		return promise;
@@ -1424,6 +1427,7 @@ export class ExtensionUiController {
 			editorOptions,
 		);
 
+		this.ctx.ui.setTemporaryBottomChrome?.(true);
 		this.ctx.mainRoot.mountTransient(this.ctx.hookEditor, this.ctx.hookEditor);
 		attachAbort();
 		return promise;
@@ -1521,6 +1525,7 @@ export class ExtensionUiController {
 			}
 			// Detach (not dispose) the reusable editor before mounting the transient hook UI, so the
 			// disposing clear() only tears down a prior transient — the editor is re-added intact on close.
+			this.ctx.ui.setTemporaryBottomChrome?.(true);
 			this.ctx.mainRoot.mountTransient(component, component);
 		});
 		return promise;
