@@ -730,7 +730,16 @@ describe("owner-aware disk session retirement", () => {
 			const fixture = makeFixture(7);
 			await backdate(fixture.transcriptPath, 90);
 			writeSession(fixture.scope, "newest-session", fixture.cwd);
+			const sibling = fixture.transcriptPath.slice(0, -".jsonl".length);
+			const log = path.join(sibling, "2.bash.log");
+			if (!completed) {
+				fs.mkdirSync(sibling, { mode: 0o700 });
+				await Bun.write(log, "surviving output", { mode: 0o600 });
+				await Bun.write(path.join(sibling, ".artifact-id-9"), "", { mode: 0o600 });
+				await backdate(log, 90);
+			}
 			const prepared = completed ? await runArtifactPhase(fixture) : await publishPrepared(fixture);
+			expect(fs.existsSync(log)).toBe(!completed);
 			expect(prepared.receipt.state).toBe("prepared");
 			expect(journalRecords(fixture.scope.directoryPath).map(entry => entry.record.state)).toEqual(["prepared"]);
 			const transcript = fs.readFileSync(fixture.transcriptPath);
@@ -747,6 +756,7 @@ describe("owner-aware disk session retirement", () => {
 				error: "transcript_unsupported_session_version: prepared_artifact_effect_unknown",
 			});
 			expect(report.totals.failed).toBeGreaterThan(0);
+			if (!completed) expect(await Bun.file(log).text()).toBe("surviving output");
 			expect(snapshotTree(fixture.root)).toEqual(before);
 			expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
 			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
