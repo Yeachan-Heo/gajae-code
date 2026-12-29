@@ -10,6 +10,7 @@ import type { AgentSession } from "@gajae-code/coding-agent/session/agent-sessio
 import { type ReadonlySessionManager, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { Snowflake, withTimeout } from "@gajae-code/utils";
 import { z } from "zod/v4";
+import { attachExactMcpControls, getExactMcpControls } from "../src/runtime-mcp/redaction";
 
 type ArtifactAllocation = { id?: string; path?: string };
 const tempDirs: string[] = [];
@@ -225,26 +226,36 @@ describe("SDK output artifact allocation", () => {
 			const generation = session.sessionLifecycle.generation;
 			let pendingOwner: string | undefined;
 			let candidate: SessionManager | undefined;
-			const rekey = AsyncJobManager.rekeyForEndpoint;
-			// Claim the successor after admission but before the actual registration.
-			vi.spyOn(AsyncJobManager, "rekeyForEndpoint").mockImplementationOnce((from, to, manager) => {
+			attachExactMcpControls(session, {
+				grantSource: "root-interactive-exact-config",
+				configPath: path.join(original.getCwd(), "mcp.json"),
+			});
+			const grant = getExactMcpControls(session);
+			expect(grant).toBeDefined();
+			// Race the pending endpoint after provisional adoption but before retiring MCP controls.
+			const failure = new Error("observer setup refused");
+			vi.spyOn(SessionManager.prototype, "setPersistErrorObserver").mockImplementationOnce(() => {
 				candidate = session.sessionManager;
 				pendingOwner = session.toolSessionManager.getSessionId();
-				expect(AsyncJobManager.registerForEndpoint(to, foreign)).toBe(true);
-				return rekey(from, to, manager);
+				expect(AsyncJobManager.forEndpoint(candidate.getSessionId())).toBeUndefined();
+				expect(AsyncJobManager.registerForEndpoint(candidate.getSessionId(), foreign)).toBe(false);
+				throw failure;
 			});
-			await expect(session.fork()).rejects.toThrow("owned by another live session");
+			await expect(session.fork()).rejects.toBe(failure);
+			expect(getExactMcpControls(session)).toBe(grant);
 			expect(pendingOwner).toBe(original.getSessionId());
 			expect(session.sessionManager).toBe(original);
 			expect(session.sessionLifecycle.generation).toBe(generation);
 			if (!candidate || candidate === original) throw new Error("Expected a provisional fork");
 			expect(candidate.getArtifactManager()).toBeNull();
-			expect(AsyncJobManager.forEndpoint(candidate.getSessionId())).toBe(foreign);
+			expect(AsyncJobManager.registerForEndpoint(candidate.getSessionId(), foreign)).toBe(true);
 			expect(AsyncJobManager.forEndpoint(original.getSessionId())).toBe(session.getAsyncJobManager());
 			const publish = session.toolSessionManager.captureArtifactPublication();
 			expect(await publish("still authorized", "note")).toBeDefined();
 			expect(await session.fork()).toBe(true);
 			expect(session.toolSessionManager).not.toBe(original);
+			expect(getExactMcpControls(session)).toBeUndefined();
+			expect(AsyncJobManager.forEndpoint(session.sessionId)).toBe(session.getAsyncJobManager());
 			await expect(publish("stale", "note")).rejects.toThrow("Session manager is closing");
 		} finally {
 			AsyncJobManager.unregisterManager(foreign);
@@ -253,9 +264,46 @@ describe("SDK output artifact allocation", () => {
 		}
 	});
 
+	it("restores pending output rights without reviving control handles after a failed switch", async () => {
+		const { session, sessionManager: original } = await createFixture("explicit", { asyncJobs: true });
+		const release = Promise.withResolvers<string>();
+		try {
+			const other = SessionManager.create(
+				original.getCwd(),
+				SessionManager.explicitDestination(original.getSessionDir()),
+			);
+			other.appendMessage({ role: "user", content: "other", timestamp: 1 });
+			await other.ensureOnDisk();
+			await other.flush();
+			const file = other.getSessionFile();
+			await other.close();
+			const jobs = session.getAsyncJobManager();
+			if (!jobs || !file) throw new Error("Expected a second session and job manager");
+			const endpoint = original.getSessionId();
+			const control = jobs.getSubagentControlScope();
+			const id = jobs.register("bash", "prior", () => release.promise);
+			const job = jobs.getJob(id);
+			if (!job) throw new Error("Expected pending job");
+			vi.spyOn(original, "stageAdoptedArtifactManagerForTransition").mockImplementationOnce(() => {
+				expect(jobs.isCurrentEndpointJob(job)).toBe(false);
+				throw new Error("reject switch after registration");
+			});
+			await expect(session.switchSession(file)).rejects.toThrow("reject switch after registration");
+			expect(AsyncJobManager.forEndpoint(endpoint)).toBe(jobs);
+			expect(jobs.getSubagentControlScope()).not.toBe(control);
+			expect(jobs.isCurrentEndpointJob(job)).toBe(true);
+			jobs.cancel(id);
+		} finally {
+			release.resolve("closing");
+			await session.dispose();
+		}
+	});
+
 	it("only stores unowned async completions registered on the current side of a cold fork", async () => {
 		const { session } = await createFixture("explicit", { asyncJobs: true });
 		const release = Promise.withResolvers<string>();
+		const saved = Promise.withResolvers<string>();
+		const started = Promise.withResolvers<void>();
 		try {
 			const jobs = session.getAsyncJobManager();
 			if (!jobs) throw new Error("Expected an SDK job manager");
@@ -267,16 +315,25 @@ describe("SDK output artifact allocation", () => {
 				// This test consumes the receipt instead of waking a model turn.
 				queueMicrotask(() => jobs.releaseDeliveryClaim(generation));
 				results.set(jobId, result);
-				if (results.size === 2) delivered.resolve();
+				if (results.size === 3) delivered.resolve();
 			});
 			await enableColdRetirement(session);
 			const prior = jobs.register("bash", "predecessor", () => release.promise);
+			vi.spyOn(session.sessionManager, "saveArtifact").mockImplementationOnce(() => {
+				started.resolve();
+				return saved.promise;
+			});
+			const inFlight = jobs.register("bash", "saving", async () => "saving output\n".repeat(1_200));
+			await withTimeout(started.promise, 3_000, "Missing predecessor save");
 			expect(await session.fork()).toBe(true);
+			saved.resolve("12345");
 			const save = vi.spyOn(session.sessionManager, "saveArtifact");
 			const output = "fresh output\n".repeat(1_200);
 			const fresh = jobs.register("bash", "successor", async () => output);
 			release.resolve("earlier output\n".repeat(1_200));
 			await withTimeout(delivered.promise, 3_000, "Missing async completion");
+			expect(results.get(inFlight)).toContain("saving output");
+			expect(results.get(inFlight)).not.toContain("artifact://");
 			expect(results.get(prior)).toContain("earlier output");
 			expect(results.get(prior)).not.toContain("artifact://");
 			expect(save).toHaveBeenCalledTimes(1);
@@ -285,6 +342,7 @@ describe("SDK output artifact allocation", () => {
 			if (!id) throw new Error("Expected async artifact");
 			expect(await session.sessionManager.getArtifactManager()?.readRange(id)).toBe(output);
 		} finally {
+			saved.resolve("12345");
 			release.resolve("closing");
 			await session.dispose();
 		}

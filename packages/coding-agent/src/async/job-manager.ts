@@ -297,7 +297,7 @@ export interface SubagentRecord {
 /** Retains one exact job object until its runner and deferred eviction cleanup settle. */
 interface AsyncJobExecution {
 	readonly job: AsyncJob;
-	readonly endpointScope: string;
+	readonly artifactScope: symbol;
 	readonly physicalCompletion: Promise<void>;
 	physicallySettled: boolean;
 	/** An evicted row's lifecycle cleanup must not race its still-running runner. */
@@ -668,6 +668,24 @@ export class AsyncJobManager {
 	}
 
 	static readonly #byEndpoint = new Map<string, AsyncJobManager>();
+	static readonly #pendingEndpoints = new Map<string, AsyncJobManager>();
+
+	/** Keep the successor private until a cold fork finishes retiring MCP controls. */
+	reserveSuccessorEndpoint(endpointId: string): Disposable {
+		const pending = AsyncJobManager.#pendingEndpoints;
+		const owner = AsyncJobManager.forEndpoint(endpointId);
+		if (this.#disposed || this.#registrationClosed || pending.has(endpointId) || (owner && owner !== this)) {
+			throw new Error(`Session identity transition rejected: endpoint "${endpointId}" is unavailable.`);
+		}
+		pending.set(endpointId, this);
+		let released = false;
+		return {
+			[Symbol.dispose]: () => {
+				if (!released) pending.delete(endpointId);
+				released = true;
+			},
+		};
+	}
 
 	/** Register a manager for a top-level session endpoint so concurrent
 	 *  sessions' owned work can be settled in the ABORTING endpoint's manager
@@ -681,6 +699,7 @@ export class AsyncJobManager {
 	 *  same-id jobs be queried, registered, or cancelled across sessions
 	 *  (review thread P1). */
 	static registerForEndpoint(endpointId: string, manager: AsyncJobManager): boolean {
+		if (AsyncJobManager.#pendingEndpoints.has(endpointId)) return false;
 		const holder = AsyncJobManager.#byEndpoint.get(endpointId);
 		if (manager.#disposed || manager.#registrationClosed) return false;
 		if (holder !== undefined && holder !== manager) {
@@ -738,6 +757,8 @@ export class AsyncJobManager {
 		if (!manager || predecessorEndpointId === successorEndpointId) return true;
 		if (manager.#disposed || manager.#registrationClosed) return false;
 		if (AsyncJobManager.#byEndpoint.get(predecessorEndpointId) !== manager) return true;
+		const reservation = AsyncJobManager.#pendingEndpoints.get(successorEndpointId);
+		if (reservation && reservation !== manager) return false;
 		const successorOwner = AsyncJobManager.#byEndpoint.get(successorEndpointId);
 		if (successorOwner !== undefined && successorOwner !== manager) {
 			if (!successorOwner.#disposed || !successorOwner.#disposalSettled) return false;
@@ -778,6 +799,7 @@ export class AsyncJobManager {
 		AsyncJobManager.#instance = undefined;
 		for (const manager of new Set(AsyncJobManager.#byEndpoint.values())) manager.#invalidateSubagentControlScope();
 		AsyncJobManager.#byEndpoint.clear();
+		AsyncJobManager.#pendingEndpoints.clear();
 	}
 
 	readonly #jobs = new Map<string, AsyncJob>();
@@ -818,6 +840,7 @@ export class AsyncJobManager {
 	readonly #subagentControlsInFlight = new Set<SubagentRecord>();
 	readonly #subagentControlIdentity = crypto.randomUUID();
 	#subagentControlSeq = 0;
+	#artifactScope = Symbol("artifact-endpoint");
 	#subagentControlScopeSeq = 0;
 	#subagentControlScope = `${this.#subagentControlIdentity}:scope:0`;
 	readonly #terminalEvents = new Map<string, TerminalEvent>();
@@ -1257,7 +1280,7 @@ export class AsyncJobManager {
 		if (options?.lifecycle) this.#lifecycles.set(job, options.lifecycle);
 		const execution: AsyncJobExecution = {
 			job,
-			endpointScope: this.#subagentControlScope,
+			artifactScope: this.#artifactScope,
 			physicalCompletion: completion.promise,
 			physicallySettled: false,
 			pendingEvictionCleanup: false,
@@ -1532,6 +1555,7 @@ export class AsyncJobManager {
 	// ── Subagent control plane (pause / resume / steer support) ──────────
 
 	#invalidateSubagentControlScope(): void {
+		this.#artifactScope = Symbol("artifact-endpoint");
 		this.#subagentControlScope = `${this.#subagentControlIdentity}:scope:${++this.#subagentControlScopeSeq}`;
 	}
 
@@ -1544,9 +1568,26 @@ export class AsyncJobManager {
 		return this.#subagentControlScope;
 	}
 
+	/** @internal Restore output rights only after one provisional rekey and its inverse.
+	 * The old control facade stays retired even when the transcript is restored. */
+	captureArtifactScopeRollback(endpointId: string): () => void {
+		const scope = this.#artifactScope;
+		const sequence = this.#subagentControlScopeSeq;
+		return () => {
+			if (
+				!this.#registrationClosed &&
+				!this.#disposed &&
+				this.#subagentControlScopeSeq === sequence + 2 &&
+				AsyncJobManager.forEndpoint(endpointId) === this
+			) {
+				this.#artifactScope = scope;
+			}
+		};
+	}
+
 	/** A pending delivery can outlive the endpoint that registered its job. */
 	isCurrentEndpointJob(job: AsyncJob): boolean {
-		return this.#executionsByJob.get(job)?.endpointScope === this.#subagentControlScope;
+		return this.#executionsByJob.get(job)?.artifactScope === this.#artifactScope;
 	}
 
 	#subagentControlFailure(

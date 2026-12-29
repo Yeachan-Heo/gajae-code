@@ -29152,7 +29152,12 @@ export class AgentSession {
 						getSessionId: () => forkedManager.getSessionId(),
 					});
 					await this.#settleOwnAsyncJobsBeforeArtifactRetirement();
-					this.#assertJobManagerEndpointAdmission(forkedManager.getSessionId(), forkedManager.getSessionFile());
+					const jobs = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
+					// A check alone would let a second manager take the key while MCP
+					// retirement is committing, after its controls can no longer roll back.
+					using _endpoint = jobs?.reserveSuccessorEndpoint(
+						this.#asyncJobEndpointId(forkedManager.getSessionId(), forkedManager.getSessionFile()),
+					);
 					exactRetirement = await this.#prepareExactMcpControlRetirement(previousManager.getSessionId(), true);
 					if (exactRetirement && !exactRetirement.canCommit())
 						throw new Error("Exact MCP control retirement changed before session adoption");
@@ -29163,8 +29168,6 @@ export class AgentSession {
 					if (!exactRetirement) revokeExactMcpControls(this);
 					await exactRetirement?.commit();
 					revokeExactMcpControls(this);
-					// Admission is not a reservation. Another job manager can claim the
-					// endpoint during MCP retirement; a refusal must still roll back.
 					this.#rekeyJobManagerForSessionIdentity(previousSessionIdentity, previousSessionFile);
 				} catch (error) {
 					try {
@@ -43651,6 +43654,7 @@ export class AgentSession {
 			let pendingRecoveredDefaultChain: { entries: readonly string[]; model: Model<Api> } | undefined;
 			let transitionCleanupCommitted = false;
 			let sessionIdentityRekeyed = false;
+			let restoreArtifactScope: (() => void) | undefined;
 			let exactRetirement: PreparedExactMcpRetirement | undefined = conventionalRetirement;
 			let exactOwnershipChanged = switchingToDifferentSession;
 
@@ -43692,6 +43696,14 @@ export class AgentSession {
 				// re-register the manager under it so post-transition lineage
 				// bindings resolve and owned aborts classify in the successor
 				// session (review thread P1).
+				const previousEndpoint = this.#asyncJobEndpointId(
+					previousSessionState.sessionId,
+					previousSessionState.sessionFile,
+				);
+				const jobs = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
+				if (jobs && AsyncJobManager.forEndpoint(previousEndpoint) === jobs) {
+					restoreArtifactScope = jobs.captureArtifactScopeRollback(previousEndpoint);
+				}
 				this.#rekeyJobManagerForSessionIdentity(previousSessionState.sessionId, previousSessionState.sessionFile, {
 					retirePredecessorRegistrations: false,
 				});
@@ -44419,6 +44431,7 @@ export class AgentSession {
 				) {
 					revokeExactMcpControls(this);
 				} else {
+					if (sessionIdentityRekeyed) restoreArtifactScope?.();
 					// A fallback can leave retry intent only in memory, without a chain marker.
 					this.#sessionLocalModelSelection = previousSessionLocalModelSelection;
 					if (stagedSessionAgentModelRevision !== undefined) {
