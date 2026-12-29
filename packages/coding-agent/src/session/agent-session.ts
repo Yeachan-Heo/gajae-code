@@ -630,6 +630,7 @@ import { buildVolatileProjectContext } from "../system-prompt";
 import { DelegationHintController } from "../task/delegation-hint";
 import { SessionTaskPool } from "../task/task-pool";
 import {
+	getModelDefaultThinkingLevel,
 	modelSupportsThinkingOff,
 	resolveThinkingLevelForModel,
 	toReasoningEffort,
@@ -29225,7 +29226,7 @@ export class AgentSession {
 			}
 			await this.setDefaultModelSelection(
 				model,
-				thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel,
+				thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel,
 				{
 					onBeforeMutation: options?.onMutationStarted,
 					onAfterMutation: options?.onMutationCompleted,
@@ -29290,7 +29291,7 @@ export class AgentSession {
 
 		// Apply the explicitly selected thinking level when the selector supplies one;
 		// otherwise prefer the model's configured defaultLevel, then preserve the current level.
-		this.setThinkingLevel(options?.thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel);
+		this.setThinkingLevel(options?.thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel);
 		options?.onMutationCompleted?.();
 		await this.#syncEditToolModeAfterModelChange(previousEditMode);
 	}
@@ -32125,7 +32126,7 @@ export class AgentSession {
 			assertCurrent();
 			const level = resolveThinkingLevelForModel(
 				model,
-				thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel,
+				thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel,
 			);
 			const durableRoleBaseline = this.#captureDurableModelRoleBaseline();
 			const materializationWritesChain =
@@ -32207,7 +32208,10 @@ export class AgentSession {
 		const preservesGlobalProfileDefault =
 			preserveGlobalProfile && options?.persistAsSessionDefault === true && options.cause !== "profile-activation";
 		const preservedThinkingLevel = preservesGlobalProfileDefault
-			? resolveThinkingLevelForModel(model, thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel)
+			? resolveThinkingLevelForModel(
+					model,
+					thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel,
+				)
 			: undefined;
 		try {
 			if (preservesGlobalProfileDefault) {
@@ -32311,7 +32315,7 @@ export class AgentSession {
 				// The staged publication already recorded the thinking change.
 				this.#applyThinkingLevel(preservedThinkingLevel, false, false, undefined, false);
 			} else {
-				this.setThinkingLevel(thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel);
+				this.setThinkingLevel(thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel);
 			}
 			if (options?.persistAsSessionDefault === true && options.cause !== "profile-activation") {
 				if (preserveGlobalProfile) {
@@ -32322,7 +32326,7 @@ export class AgentSession {
 					if (clearsProfile) this.#publishConcreteDefaultProfileState(materialized);
 					else this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true });
 					const origin = options.cause === "startup-override" ? "startup-override" : "model_selection";
-					const effectiveLevel = thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;
+					const effectiveLevel = thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel;
 					this.setConfiguredModelChain(
 						"default",
 						[formatModelSelectorValue(`${model.provider}/${model.id}`, effectiveLevel)],
@@ -32378,7 +32382,7 @@ export class AgentSession {
 		}
 		const committedThinkingLevel = resolveThinkingLevelForModel(
 			model,
-			thinkingLevel ?? model.thinking?.defaultLevel ?? previousThinkingLevel,
+			thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? previousThinkingLevel,
 		);
 		if (this.sessionId !== sessionId) throw new Error("Session changed while preparing profile model selection");
 		return {
@@ -32833,7 +32837,7 @@ export class AgentSession {
 			this.#setModelAuthoritatively(model, "startup-override");
 			committed = true;
 			const requestedLevel = thinkingLevel === ThinkingLevel.Inherit ? undefined : thinkingLevel;
-			const effectiveLevel = requestedLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;
+			const effectiveLevel = requestedLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel;
 			if (effectiveLevel !== undefined) {
 				this.#applyThinkingLevel(effectiveLevel, false, false, undefined, false);
 			}
@@ -32928,7 +32932,7 @@ export class AgentSession {
 					return {
 						effectiveLevel:
 							resolvedLevel ??
-							resolveThinkingLevelForModel(model, model.thinking?.defaultLevel ?? this.thinkingLevel) ??
+							resolveThinkingLevelForModel(model, getModelDefaultThinkingLevel(model) ?? this.thinkingLevel) ??
 							ThinkingLevel.Off,
 					};
 				},
@@ -33356,7 +33360,9 @@ export class AgentSession {
 		} else {
 			await this.setDefaultModelSelection(
 				next.model,
-				next.explicitThinkingLevel ? next.thinkingLevel : (next.model.thinking?.defaultLevel ?? this.thinkingLevel),
+				next.explicitThinkingLevel
+					? next.thinkingLevel
+					: (getModelDefaultThinkingLevel(next.model) ?? this.thinkingLevel),
 				{
 					roleCycle: {
 						role: next.role,
@@ -33417,7 +33423,7 @@ export class AgentSession {
 		const nextIndex = direction === "forward" ? (currentIndex + 1) % len : (currentIndex - 1 + len) % len;
 		const nextModel = availableModels[nextIndex];
 
-		await this.setDefaultModelSelection(nextModel, nextModel.thinking?.defaultLevel ?? this.thinkingLevel);
+		await this.setDefaultModelSelection(nextModel, getModelDefaultThinkingLevel(nextModel) ?? this.thinkingLevel);
 
 		return { model: nextModel, thinkingLevel: this.thinkingLevel, isScoped: false };
 	}
@@ -33435,7 +33441,7 @@ export class AgentSession {
 
 	#getInheritedThinkingLevel(): ThinkingLevel | undefined {
 		if (this.settings.has("defaultThinkingLevel")) return this.settings.get("defaultThinkingLevel");
-		return this.model?.thinking?.defaultLevel ?? this.settings.get("defaultThinkingLevel");
+		return getModelDefaultThinkingLevel(this.model) ?? this.settings.get("defaultThinkingLevel");
 	}
 
 	/**
@@ -43899,7 +43905,7 @@ export class AgentSession {
 				const sessionThinkingLevel = sessionContext.thinkingLevel as ThinkingLevel | undefined;
 				const recoveredModelThinkingLevel =
 					recoveredDefaultChainMessage && !hasExplicitDefaultThinkingLevel
-						? this.model?.thinking?.defaultLevel
+						? getModelDefaultThinkingLevel(this.model)
 						: undefined;
 				const persistedThinkingLevel =
 					hasThinkingEntry && sessionThinkingLevel !== ThinkingLevel.Inherit

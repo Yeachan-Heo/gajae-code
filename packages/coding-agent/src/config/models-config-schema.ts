@@ -82,14 +82,24 @@ const ThinkingControlModeSchema = z.enum([
 	"anthropic-budget-effort",
 ]);
 
-const ModelThinkingSchema = z.object({
-	minLevel: EffortSchema,
-	maxLevel: EffortSchema,
-	mode: ThinkingControlModeSchema,
-	defaultLevel: EffortSchema.optional(),
-	levels: z.array(EffortSchema).optional(),
-	supportsOff: z.boolean().optional(),
-});
+const ModelThinkingSchema = z
+	.object({
+		minLevel: EffortSchema,
+		maxLevel: EffortSchema,
+		mode: ThinkingControlModeSchema,
+		defaultLevel: EffortSchema.optional(),
+		defaultOff: z.boolean().optional(),
+		levels: z.array(EffortSchema).optional(),
+		supportsOff: z.boolean().optional(),
+	})
+	.superRefine((value, context) => {
+		if (value.defaultOff === true && value.defaultLevel !== undefined) {
+			context.addIssue({
+				code: "custom",
+				message: "Thinking defaultLevel must be omitted when defaultOff is true.",
+			});
+		}
+	});
 
 const RequestTransformSchema = z
 	.object({
