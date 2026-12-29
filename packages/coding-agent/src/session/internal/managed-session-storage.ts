@@ -1765,6 +1765,7 @@ export class ManagedSessionDescendantStore {
 	#ownsAuthority = false;
 	#closed = false;
 	#immutableArtifactBucket = false;
+	#namespaceCounter = false;
 	#reconcilingReplacementCleanup = false;
 	#remnantReapInFlight = false;
 	#lastRemnantReapAttempt = 0;
@@ -2000,6 +2001,15 @@ export class ManagedSessionDescendantStore {
 		const bucket = this.retainExistingSubtree(relativePath, root);
 		bucket.#immutableArtifactBucket = true;
 		return bucket;
+	}
+
+	/** Only for a validated issuance binding. The control subtree was issued with
+	 * next-id alone and its atomic exchanges stage in the owner's recovery area. */
+	retainArtifactNamespaceCounter(control: ManagedDirectoryRoot): ManagedSessionDescendantStore {
+		this.assertArtifactNamespaceOwner();
+		const counter = this.retainExistingSubtree("artifacts-v2/control", control);
+		counter.#namespaceCounter = true;
+		return counter;
 	}
 
 	/** Borrow the same recovery domain and pin an existing child without creating or repairing it. */
@@ -3093,7 +3103,19 @@ export class ManagedSessionDescendantStore {
 		expected: ManagedFileSnapshot,
 		control?: "artifact-id-control",
 	): void {
-		this.#beforeMutation();
+		if (
+			this.#namespaceCounter &&
+			this.#authority &&
+			control === "artifact-id-control" &&
+			relativePath === "next-id"
+		) {
+			// Like prepareArtifactCounterRead, do not interpret path-backed receipts
+			// here. The native exchange locks and verifies the exact predecessor;
+			// neither its staging nor displaced evidence lives in this directory.
+			this.assertArtifactCounterSupported();
+		} else {
+			this.#beforeMutation();
+		}
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority) {

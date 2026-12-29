@@ -446,6 +446,24 @@ describe("executeSearch fallback", () => {
 		expect(text).not.toContain("sapi_live_test");
 	});
 
+	it("keeps the SerpApi request URL out of fallback warnings", async () => {
+		using _hook = hookFetch(input => {
+			throw new Error(`Connection to ${input} failed`);
+		});
+		vi.spyOn(provider, "resolveProviderChain").mockResolvedValue([
+			await provider.getSearchProvider("serpapi"),
+			fakeProvider("exa", async () => ({ provider: "exa", sources: [] })),
+		]);
+		const result = await runSearchQuery(
+			{ query: "anything" },
+			{ authStorage: { getApiKey: async () => "mock-credential" } as unknown as AuthStorage },
+		);
+		expect(result.details.response.provider).toBe("exa");
+		expect(result.details.warning).toContain("SerpApi");
+		expect(JSON.stringify(result)).not.toContain("mock-credential");
+		expect(JSON.stringify(result)).not.toContain("api_key=");
+	});
+
 	it("falls through after Perplexity repeats a structural-empty response", async () => {
 		process.env.PERPLEXITY_API_KEY = "test-key";
 		let calls = 0;

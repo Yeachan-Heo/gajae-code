@@ -9,6 +9,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Settings } from "../src/config/settings";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
 import type { ObservableSession } from "../src/modes/session-observer-registry";
 import { initTheme } from "../src/modes/theme/theme";
@@ -35,8 +36,9 @@ function makeSubagentRegistry(sessions: ObservableSession[]) {
 describe("Observer overlay silent-abort regression", () => {
 	let tmpDir: string;
 
-	beforeAll(() => {
+	beforeAll(async () => {
 		initTheme();
+		await Settings.init({ inMemory: true });
 	});
 
 	beforeEach(() => {
@@ -104,11 +106,11 @@ describe("Observer overlay silent-abort regression", () => {
 
 		// The sentinel MUST NOT appear verbatim in any rendered line
 		expect(renderedText).not.toContain(SILENT_ABORT_MARKER);
-		// The error prefix MUST NOT appear for a silent-abort message
-		expect(renderedText).not.toContain("✗ Error:");
+		// No rendered error prefix may appear for a silent-abort message
+		expect(renderedText).not.toContain("Error:");
 	});
 
-	it("renders normal error messages with ✗ Error: prefix", () => {
+	it("renders normal error messages with the main transcript Error prefix", () => {
 		const sessionFile = makeJsonlSessionFile(tmpDir, [
 			{ type: "session", version: 3, id: SESSION_ID, timestamp: new Date().toISOString() },
 			{
@@ -161,8 +163,7 @@ describe("Observer overlay silent-abort regression", () => {
 		const rendered = overlay.render(120);
 		const renderedText = rendered.join("\n");
 
-		// A real error message SHOULD be rendered with the ✗ Error: prefix
-		expect(renderedText).toContain("✗ Error:");
-		expect(renderedText).toContain("Connection timed out");
+		// A real error message renders through the shared main transcript component.
+		expect(renderedText).toContain("Error: Connection timed out");
 	});
 });

@@ -8,9 +8,9 @@ import {
 	ImageProtocol,
 	isTerminalGraphicsFallbackActive,
 	type Loader,
+	type LoaderHost,
 	TERMINAL,
 	Text,
-	type TUI,
 	truncateToWidth,
 	visibleWidth,
 } from "@gajae-code/tui";
@@ -56,7 +56,7 @@ export class BashExecutionComponent extends Container {
 
 	constructor(
 		private readonly command: string,
-		ui: TUI,
+		ui: LoaderHost,
 		excludeFromContext = false,
 	) {
 		super();

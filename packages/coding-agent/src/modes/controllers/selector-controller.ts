@@ -3720,6 +3720,13 @@ export class SelectorController {
 				? (service?.focusRoster() ?? [])
 				: [];
 		const observeKeys = this.ctx.keybindings.getKeys("app.session.observe");
+		const readSetting = <T>(read: () => T, fallback: T): T => {
+			try {
+				return read();
+			} catch {
+				return fallback;
+			}
+		};
 		let cleanup: (() => void) | undefined;
 		let overlayHandle: OverlayHandle | undefined;
 
@@ -3735,6 +3742,23 @@ export class SelectorController {
 			hosted,
 			service,
 			requestRender: () => this.ctx.ui.requestRender(),
+			render: {
+				ui: this.ctx.ui,
+				cwd: () => this.ctx.sessionManager.getCwd(),
+				getLeafId: () => this.ctx.sessionManager.getLeafId(),
+				getToolByName: name => this.ctx.session.getToolByName(name),
+				getMessageRenderer: customType => this.ctx.session.extensionRunner?.getMessageRenderer(customType),
+				hideThinkingBlock: this.ctx.hideThinkingBlock,
+				toolOutputExpanded: this.ctx.toolOutputExpanded,
+				showImages: readSetting(() => settings.get("terminal.showImages"), true),
+				readToolResultPreview: readSetting(() => settings.get("read.toolResultPreview"), false),
+				editFuzzyThreshold: readSetting(() => settings.get("edit.fuzzyThreshold"), 0.95),
+				editAllowFuzzy: readSetting(() => settings.get("edit.fuzzyMatch"), true),
+				observerShortcut: (
+					this.ctx.keybindings as { getDisplayString?: (id: string) => string }
+				).getDisplayString?.("app.session.observe"),
+				parentAgentId: parent.getAgentId?.(),
+			},
 			intervene: async (id, text) => {
 				if (this.ctx.session !== parent || parent.isDisposed) throw new Error("Parent session unavailable.");
 				await steerFocusedSubagent(parent.getAsyncJobManager(), parent.getAgentId(), id, text);
