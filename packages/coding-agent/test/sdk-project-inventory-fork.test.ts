@@ -5,10 +5,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { getTerminalSessionsDir } from "@gajae-code/utils";
 import {
+	deleteEmbeddedFork,
 	EmbeddedForkOutcomeUnknownError,
 	forkEmbeddedSession,
 	listEmbeddedProjectSessions,
 	probeSessionOwners,
+	SessionDeleteVerificationError,
+	safeManagedCandidateSessionId,
 } from "../src/sdk";
 import { type SessionDestination, SessionManager } from "../src/session/session-manager";
 import { FileSessionStorage, type SessionStorageWriterOpenOptions } from "../src/session/session-storage";
@@ -212,6 +215,48 @@ describe("forkEmbeddedSession", () => {
 			expect(fork.getForkPublication()).toBeUndefined();
 		} finally {
 			await closeManagerStrict(fork);
+		}
+	});
+
+	it.each([true, false])("rolls back only the original fork generation (managed=%s)", async managed => {
+		const { root, cwd, agentDir } = await makeSyntheticProject("gjc-sdk-rollback-");
+		const source = await createBranchedSource(cwd, path.join(root, "source"));
+		const original = await Bun.file(source.file).text();
+		for (const replace of [false, true]) {
+			const fork = await forkEmbeddedSession({
+				file: source.file,
+				cwd,
+				...(managed ? { managed: true as const, agentDir } : { directory: path.join(root, "forks") }),
+			});
+			const receipt = fork.getForkPublication();
+			await closeManagerStrict(fork);
+			if (!receipt) throw new Error("Missing fork receipt");
+			expect(safeManagedCandidateSessionId(receipt.sessionId)).toBe(receipt.sessionId);
+			const contents = await Bun.file(receipt.file).text();
+			const artifact = path.join(receipt.file.slice(0, -6), "keep");
+			await Bun.write(artifact, "payload");
+			if (replace) {
+				await Bun.write(`${receipt.file}.new`, contents);
+				await fs.rename(`${receipt.file}.new`, receipt.file);
+				const refusal = await deleteEmbeddedFork(receipt, { surface: "app" }).catch((error: unknown) => error);
+				expect(refusal).toBeInstanceOf(SessionDeleteVerificationError);
+				expect(refusal).toMatchObject({ kind: "identity" });
+				expect(await Bun.file(receipt.file).text()).toBe(contents);
+				expect(await Bun.file(artifact).text()).toBe("payload");
+			} else {
+				await deleteEmbeddedFork(receipt, { surface: "app" });
+				expect(await Bun.file(receipt.file).exists()).toBe(false);
+				expect(await Bun.file(artifact).exists()).toBe(false);
+				const successor = `${receipt.file}.spill.capture-successor`;
+				await Bun.write(successor, "successor");
+				const other = { ...receipt, identity: { ...receipt.identity, ino: receipt.identity.ino + 1n } };
+				await expect(deleteEmbeddedFork(other, { surface: "app" })).rejects.toThrow(
+					managed ? "Transcript header is missing or unreadable" : "Missing matching fork deletion plan",
+				);
+				await deleteEmbeddedFork(receipt, { surface: "app" });
+				expect(await Bun.file(successor).text()).toBe("successor");
+			}
+			expect(await Bun.file(source.file).text()).toBe(original);
 		}
 	});
 

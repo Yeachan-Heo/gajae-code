@@ -1622,8 +1622,8 @@ describe("model selector profiles", () => {
 			.render(220)
 			.map(line => normalizeRenderedText(line))
 			.find(line => line.includes("DEFAULT"));
-		expect(defaultRow).toContain("provider-a/default");
-		expect(defaultRow).not.toContain("(high)");
+		expect(defaultRow).toContain("provider-a/default (high, saved: inherit)");
+		expect(defaultRow).not.toContain("provider-a/default (high)");
 	});
 
 	test("old bare startup-override head falls back to the same-base global suffix after a temporary switch", async () => {
@@ -1676,7 +1676,7 @@ describe("model selector profiles", () => {
 		expect(defaultRow).not.toContain("(high)");
 	});
 
-	test("temporary live model does not replace the saved session default in /model roles", async () => {
+	test("temporary live model is labelled temporary alongside the saved session default", async () => {
 		setThemeInstance(testTheme);
 		const { ctx, settings, session } = createControllerContext();
 		settings.set("modelRoles", { default: "provider-a/alternate:low" });
@@ -1697,8 +1697,8 @@ describe("model selector profiles", () => {
 			.render(220)
 			.map(line => normalizeRenderedText(line))
 			.find(line => line.includes("DEFAULT"));
-		expect(defaultRow).toContain("provider-a/default (high)");
-		expect(defaultRow).not.toContain("provider-a/alternate");
+		expect(defaultRow).toContain("provider-a/alternate (low, temporary, saved: provider-a/default (high))");
+		expect(session.configuredChains.default).toEqual(["provider-a/default:high"]);
 	});
 
 	test("unavailable profile DEFAULT does not borrow the retry model label", async () => {
@@ -1732,7 +1732,7 @@ describe("model selector profiles", () => {
 		});
 	}
 
-	test("temporary model matching a saved fallback tail does not replace the saved DEFAULT head", async () => {
+	test("temporary model matching a saved fallback tail is labelled temporary rather than fallback", async () => {
 		setThemeInstance(testTheme);
 		const { ctx, settings, session } = createControllerContext();
 		settings.set("modelRoles", { default: "provider-a/alternate:low" });
@@ -1752,8 +1752,9 @@ describe("model selector profiles", () => {
 		const lines = selector.render(220).map(line => normalizeRenderedText(line));
 		const defaultRow = lines.find(line => line.includes("DEFAULT"));
 		const retryRow = lines.find(line => line.includes("retry 1"));
-		expect(defaultRow).toContain("provider-a/default (high)");
-		expect(defaultRow).not.toContain("provider-a/alternate");
+		expect(defaultRow).toContain("provider-a/alternate (low, temporary, saved: provider-a/default (high))");
+		expect(defaultRow).not.toContain("fallback");
+		expect(session.configuredChains.default).toEqual(["provider-a/default:high", "provider-a/alternate:low"]);
 		expect(retryRow).toContain("provider-a/alternate (low)");
 	});
 

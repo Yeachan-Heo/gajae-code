@@ -34,7 +34,12 @@ import {
 } from "../../config/model-profile-ownership";
 import { formatModelProfileDisplayLabel, recommendModelProfileForProvider } from "../../config/model-profiles";
 import { GJC_MODEL_ASSIGNMENT_TARGETS, type GjcModelAssignmentTargetId } from "../../config/model-registry";
-import { formatModelSelectorValue, splitSelectorThinkingSuffix } from "../../config/model-resolver";
+import { formatModelSelectorValue } from "../../config/model-resolver";
+import {
+	type DefaultModelRoleView,
+	normalizeSavedDefaultModelChain,
+	resolveDefaultModelRoleView,
+} from "../../config/model-role-view";
 import { type ModelSelectorValue, normalizeModelSelectorValue, selectorHead } from "../../config/model-selector-value";
 import type { ModelProfileConfig } from "../../config/models-config-schema";
 import { type Settings, settings } from "../../config/settings";
@@ -525,14 +530,7 @@ export class SelectorController {
 	refreshConfiguration(): void {
 		if (this.ctx.isStopped?.()) return;
 		this.#applyStatusLineSettings();
-		const activeModelProfile = this.ctx.session.getActiveModelProfile?.();
-		this.#modelSelector?.refreshRoleAssignments({
-			currentModel: this.ctx.session.model,
-			currentThinkingLevel: this.ctx.session.thinkingLevel,
-			activeModelProfile,
-			configuredDefaultChain: activeModelProfile ? this.ctx.session.getConfiguredModelChain?.("default") : undefined,
-			sessionDefaultChain: this.#sessionSavedDefaultChain(),
-		});
+		this.#modelSelector?.refreshRoleAssignments(this.#modelSelectorRoleState());
 		this.#modelSelector?.refreshPresetProfiles();
 		this.#settingsSelector?.refreshFromConfiguration([...this.ctx.session.modelRegistry.getModelProfiles().keys()]);
 		this.ctx.updateEditorTopBorder();
@@ -889,14 +887,7 @@ export class SelectorController {
 		const activeProfile = this.ctx.session.getActiveModelProfile?.();
 		let deletedProfile: ModelProfileConfig | undefined;
 		const refreshSelectorState = (refreshedProfileName?: string): void => {
-			const activeProfile = this.ctx.session.getActiveModelProfile?.();
-			modelSelector.refreshRoleAssignments({
-				currentModel: this.ctx.session.model,
-				currentThinkingLevel: this.ctx.session.thinkingLevel,
-				activeModelProfile: activeProfile,
-				configuredDefaultChain: activeProfile ? this.ctx.session.getConfiguredModelChain?.("default") : undefined,
-				sessionDefaultChain: this.#sessionSavedDefaultChain(),
-			});
+			modelSelector.refreshRoleAssignments(this.#modelSelectorRoleState());
 			modelSelector.refreshPresetProfiles(refreshedProfileName);
 		};
 		try {
@@ -1717,73 +1708,67 @@ export class SelectorController {
 		return new Set(models.map(model => `${model.provider}/${model.id}`));
 	}
 
-	#chainSelectorHasThinkingSuffix(selector: string, exactSelectors: ReadonlySet<string>): boolean {
-		if (exactSelectors.has(selector)) return false;
-		return splitSelectorThinkingSuffix(selector).thinkingLevel !== undefined;
-	}
-
-	#chainSelectorBase(selector: string, exactSelectors: ReadonlySet<string>): string {
-		if (exactSelectors.has(selector)) return selector;
-		const split = splitSelectorThinkingSuffix(selector);
-		return split.thinkingLevel !== undefined ? split.selector : selector;
-	}
-
-	#sessionSavedDefaultChain(): readonly string[] | undefined {
-		const configured = this.ctx.session.getConfiguredModelChain?.("default");
-		const savedSelector = this.ctx.session.getSessionDefaultModelSelector?.();
-		const baseChain =
-			configured && configured.length > 0 ? [...configured] : savedSelector ? [savedSelector] : undefined;
-		if (!baseChain) return undefined;
+	#defaultModelRoleView(): DefaultModelRoleView {
+		const session = this.ctx.session;
+		const configuredChain = session.getConfiguredModelChain?.("default");
+		const savedSelector = session.getSessionDefaultModelSelector?.();
 		const exactSelectors = this.#exactDefaultSelectors();
-		const chainState = this.ctx.session.getConfiguredModelChainState?.("default");
-		const settingsDefault = normalizeModelSelectorValue(this.ctx.settings.getGlobal("modelRoles")?.default);
-		const baseHead = baseChain[0];
-		const settingsHead = settingsDefault[0];
-		const sameHeadBase =
-			baseHead !== undefined &&
-			settingsHead !== undefined &&
-			this.#chainSelectorBase(baseHead, exactSelectors) === this.#chainSelectorBase(settingsHead, exactSelectors);
-		// Session logs persist model_change heads without a thinking suffix. Recover
-		// the live thinking level first when the live model is still that head, so a
-		// temporary model's level cannot leak into the saved default display.
-		const recoverLiveThinking =
-			chainState === undefined || chainState.origin === "legacy_session" || chainState.origin === "startup-override";
-		const liveModel = this.ctx.session.model;
-		if (
-			recoverLiveThinking &&
-			baseHead !== undefined &&
-			!this.#chainSelectorHasThinkingSuffix(baseHead, exactSelectors) &&
-			liveModel !== undefined &&
-			baseHead === `${liveModel.provider}/${liveModel.id}` &&
-			this.ctx.session.thinkingLevel !== undefined
-		) {
-			baseChain[0] = formatModelSelectorValue(baseHead, this.ctx.session.thinkingLevel);
-		}
-		// Legacy session chains record only the resolved head. Preserve the durable
-		// global thinking suffix and fallback tail when the saved model still
-		// matches that global default. Project/runtime layers are intentionally
-		// excluded because the selector edits global role bindings.
-		if (sameHeadBase && (chainState?.origin === "legacy_session" || chainState === undefined)) {
-			if (!this.#chainSelectorHasThinkingSuffix(baseChain[0]!, exactSelectors) && settingsHead) {
-				baseChain[0] = settingsHead;
-			}
-			if (settingsDefault.length > baseChain.length) {
-				baseChain.push(...settingsDefault.slice(baseChain.length));
-			}
-		}
-		// Startup overrides also persist a bare head; fall back to the global
-		// suffix only when the live model no longer matches the saved head.
-		if (
-			chainState?.origin === "startup-override" &&
-			baseHead !== undefined &&
-			sameHeadBase &&
-			!this.#chainSelectorHasThinkingSuffix(baseChain[0]!, exactSelectors) &&
-			settingsHead !== undefined &&
-			this.#chainSelectorHasThinkingSuffix(settingsHead, exactSelectors)
-		) {
-			baseChain[0] = settingsHead;
-		}
-		return baseChain;
+		const chainState = session.getConfiguredModelChainState?.("default");
+		const hasSessionBase = (configuredChain?.length ?? 0) > 0 || savedSelector !== undefined;
+		const settingsDefault = normalizeModelSelectorValue(
+			hasSessionBase
+				? this.ctx.settings.getGlobal("modelRoles")?.default
+				: (this.ctx.settings.getModelRole?.("default") ?? this.ctx.settings.getGlobal("modelRoles")?.default),
+		);
+		const savedChain = normalizeSavedDefaultModelChain({
+			configuredChain,
+			sessionDefaultSelector: savedSelector,
+			settingsDefaultChain: settingsDefault,
+			chainState: chainState
+				? {
+						origin: chainState.origin,
+						identity: chainState.identity,
+						explicitHead: chainState.explicitHead,
+						...(chainState.preserveGlobalProfile ? { preserveGlobalProfile: true as const } : {}),
+					}
+				: undefined,
+			exactSelectors,
+			liveModel: session.model,
+			liveThinkingLevel: session.thinkingLevel,
+		});
+		const fallbackState = session.getDefaultFallbackRuntimeState?.();
+		const fallbackEntries = fallbackState?.chain.entries;
+		const fallbackIndex = fallbackState?.controller.activeIndex;
+		const fallbackActive =
+			fallbackEntries !== undefined &&
+			fallbackEntries.length > 1 &&
+			fallbackIndex !== undefined &&
+			fallbackIndex > 0 &&
+			fallbackIndex < fallbackEntries.length;
+		return resolveDefaultModelRoleView({
+			savedChain,
+			settings: this.ctx.settings,
+			modelRegistry: session.modelRegistry,
+			credentialSessionId: session.credentialSessionId,
+			activeModelProfile: session.getActiveModelProfile?.(),
+			liveModel: session.model,
+			liveThinkingLevel: session.thinkingLevel,
+			fallbackActive,
+		});
+	}
+
+	#modelSelectorRoleState() {
+		const session = this.ctx.session;
+		const activeModelProfile = session.getActiveModelProfile?.();
+		const defaultRoleView = this.#defaultModelRoleView();
+		return {
+			currentModel: session.model,
+			currentThinkingLevel: session.thinkingLevel,
+			activeModelProfile,
+			configuredDefaultChain: activeModelProfile ? session.getConfiguredModelChain?.("default") : undefined,
+			sessionDefaultChain: defaultRoleView.savedChain.length > 0 ? defaultRoleView.savedChain : undefined,
+			defaultRoleView,
+		};
 	}
 
 	#shouldRefreshDefaultModelChain(chain: readonly string[]): boolean {
@@ -1801,16 +1786,7 @@ export class SelectorController {
 		this.showSelector(done => {
 			let modelSelector: ModelSelectorComponent;
 			const refreshRoleAssignments = () => {
-				const activeProfile = this.ctx.session.getActiveModelProfile?.();
-				modelSelector.refreshRoleAssignments({
-					currentModel: this.ctx.session.model,
-					currentThinkingLevel: this.ctx.session.thinkingLevel,
-					activeModelProfile: activeProfile,
-					configuredDefaultChain: activeProfile
-						? this.ctx.session.getConfiguredModelChain?.("default")
-						: undefined,
-					sessionDefaultChain: this.#sessionSavedDefaultChain(),
-				});
+				modelSelector.refreshRoleAssignments(this.#modelSelectorRoleState());
 			};
 			modelSelector = new ModelSelectorComponent(
 				this.ctx.ui,
@@ -2012,16 +1988,7 @@ export class SelectorController {
 									this.#defaultModelChangePending = false;
 								}
 							}
-							const activeProfile = this.ctx.session.getActiveModelProfile?.();
-							modelSelector.refreshRoleAssignments({
-								currentModel: this.ctx.session.model,
-								currentThinkingLevel: this.ctx.session.thinkingLevel,
-								activeModelProfile: activeProfile,
-								configuredDefaultChain: activeProfile
-									? this.ctx.session.getConfiguredModelChain?.("default")
-									: undefined,
-								sessionDefaultChain: this.#sessionSavedDefaultChain(),
-							});
+							modelSelector.refreshRoleAssignments(this.#modelSelectorRoleState());
 							// A DEFAULT pick awaited setModel: a newer recorded choice keeps the MRU head.
 							if (defaultUsageSequence !== undefined)
 								this.ctx.session.recordModelSelectionUsage(model, defaultUsageSequence);
@@ -2154,12 +2121,7 @@ export class SelectorController {
 					// The selector replaces the composer, outside the anchored transcript.
 					renderScope: "layout",
 					sessionId: this.ctx.session.credentialSessionId,
-					currentThinkingLevel: this.ctx.session.thinkingLevel,
-					activeModelProfile: this.ctx.session.getActiveModelProfile?.(),
-					configuredDefaultChain: this.ctx.session.getActiveModelProfile?.()
-						? this.ctx.session.getConfiguredModelChain?.("default")
-						: undefined,
-					sessionDefaultChain: this.#sessionSavedDefaultChain(),
+					...this.#modelSelectorRoleState(),
 					roleRate: model => {
 						const last = this.ctx.session.messages.findLast(
 							message =>
