@@ -515,25 +515,10 @@ export class SelectorController {
 			this.#statusLinePreview = undefined;
 			this.#statusLinePreviewActive = false;
 			if (this.ctx.isStopped?.()) return;
-			// Prefer the pet-aware composer restore (InteractiveMode.restoreComposer); fall back
-			// to a plain editor swap for contexts that predate it (e.g. lightweight test doubles).
-			if (typeof this.ctx.restoreComposer === "function") {
-				this.ctx.restoreComposer();
-			} else {
-				this.ctx.editorContainer.clear();
-				this.ctx.editorContainer.addChild(this.ctx.editor);
-				this.ctx.ui.setFocus(this.ctx.editor);
-			}
+			this.ctx.mainRoot.restoreComposer();
 		};
 		const { component, focus } = create(done);
-		// The composer is reusable across overlays; detach it before clearing so
-		// clear() disposes only the transient overlay, not the editor's
-		// tab-width listener / paste state (disposal is terminal).
-		this.ctx.editorContainer.detachChild(this.ctx.editor);
-		this.ctx.editorContainer.clear();
-		this.ctx.editorContainer.addChild(component);
-		this.ctx.ui.setFocus(focus);
-		this.ctx.ui.requestRender();
+		this.ctx.mainRoot.mountTransient(component, focus);
 	}
 
 	/** Refresh accepted disk configuration without discarding an open preview. */
@@ -3345,19 +3330,10 @@ export class SelectorController {
 						const codeInput = new Input();
 						codeInput.onSubmit = () => {
 							const code = codeInput.getValue();
-							this.ctx.editorContainer.clear();
-							this.ctx.editorContainer.addChild(this.ctx.editor);
-							this.ctx.ui.setFocus(this.ctx.editor);
+							this.ctx.mainRoot.restoreEditorSlot();
 							resolve(code);
 						};
-						// The composer is reusable across overlays; detach it before
-						// clearing so clear() disposes only the transient code input,
-						// not the editor's tab-width listener (disposal is terminal).
-						this.ctx.editorContainer.detachChild(this.ctx.editor);
-						this.ctx.editorContainer.clear();
-						this.ctx.editorContainer.addChild(codeInput);
-						this.ctx.ui.setFocus(codeInput);
-						this.ctx.ui.requestRender();
+						this.ctx.mainRoot.mountTransient(codeInput, codeInput);
 						return promise;
 					},
 					onProgress: (message: string) => {
@@ -3784,7 +3760,7 @@ export class SelectorController {
 		const done = () => {
 			cleanup?.();
 			overlayHandle?.hide();
-			this.ctx.ui.setFocus(this.ctx.editor);
+			this.ctx.mainRoot.focusComposer();
 			this.ctx.ui.requestRender();
 		};
 
@@ -3850,7 +3826,7 @@ export class SelectorController {
 			maxHeight: "100%",
 			margin: 0,
 		});
-		this.ctx.ui.setFocus(hub);
+		this.ctx.mainRoot.focus(hub);
 		this.ctx.ui.requestRender();
 	}
 
@@ -3865,7 +3841,7 @@ export class SelectorController {
 				this.#transcriptViewerOpen = false;
 				this.#transcriptViewer = undefined;
 				overlayHandle?.hide();
-				this.ctx.ui.setFocus(this.ctx.editor);
+				this.ctx.mainRoot.focusComposer();
 				this.ctx.ui.requestRender(true);
 			},
 			requestRender: () => this.ctx.ui.requestRender(),
@@ -3878,7 +3854,7 @@ export class SelectorController {
 			maxHeight: "100%",
 			margin: 0,
 		});
-		this.ctx.ui.setFocus(viewer);
+		this.ctx.mainRoot.focus(viewer);
 		this.ctx.ui.requestRender();
 	}
 
@@ -3889,7 +3865,7 @@ export class SelectorController {
 				content,
 				result => {
 					overlayHandle?.hide();
-					this.ctx.ui.setFocus(this.ctx.editor);
+					this.ctx.mainRoot.focusComposer();
 					this.ctx.ui.requestRender(true);
 					resolve(result);
 				},
@@ -3902,7 +3878,7 @@ export class SelectorController {
 				maxHeight: "100%",
 				margin: 0,
 			});
-			this.ctx.ui.setFocus(overlay);
+			this.ctx.mainRoot.focus(overlay);
 			this.ctx.ui.requestRender();
 		});
 	}
