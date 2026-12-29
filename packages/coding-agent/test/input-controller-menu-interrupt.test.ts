@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, type Mock, test, vi } from "bun:test";
 import { Effort, getBundledModel } from "@gajae-code/ai";
 import { KeybindingsManager } from "@gajae-code/coding-agent/config/keybindings";
 import type { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
@@ -44,7 +44,48 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-function createHarness(interrupt: KeyId | KeyId[] = "escape", clear: KeyId | KeyId[] = "ctrl+c") {
+type Harness = {
+	terminal: VirtualTerminal;
+	ui: TUI;
+	editor: CustomEditor;
+	ctx: InteractiveModeContext;
+	session: {
+		isCompacting: boolean;
+		isGeneratingHandoff: boolean;
+		isRetrying: boolean;
+		isStreaming: boolean;
+		isBashRunning: boolean;
+		isEvalRunning: boolean;
+		drainableQueuedMessageCount: number;
+		hasQueuedSteering: boolean;
+		clearQueue: Mock<() => { steering: unknown[]; followUp: unknown[] }>;
+		abortCompaction: Mock<() => void>;
+		abortHandoff: Mock<() => void>;
+		retryNow: Mock<() => void>;
+		abortRetry: Mock<() => void>;
+		abort: Mock<() => Promise<void>>;
+		abortBash: Mock<() => void>;
+		abortEval: Mock<() => void>;
+		modelRegistry: { authStorage: { set: () => Promise<void> } };
+	};
+	input: InputController;
+	events: EventController;
+	selectors: SelectorController;
+	spies: {
+		abortCompaction: Mock<() => void>;
+		abortHandoff: Mock<() => void>;
+		retryNow: Mock<() => void>;
+		abortRetry: Mock<() => void>;
+		abort: Mock<() => Promise<void>>;
+		abortBash: Mock<() => void>;
+		abortEval: Mock<() => void>;
+		handleBtwEscape: Mock<() => boolean>;
+		hasActiveBtw: Mock<() => boolean>;
+	};
+	close: () => void;
+};
+
+function createHarness(interrupt: KeyId | KeyId[] = "escape", clear: KeyId | KeyId[] = "ctrl+c"): Harness {
 	const terminal = new VirtualTerminal(100, 40);
 	const ui = new TUI(terminal);
 	const keybindings = KeybindingsManager.inMemory({ "app.interrupt": interrupt, "app.clear": clear });
@@ -146,20 +187,20 @@ function createHarness(interrupt: KeyId | KeyId[] = "escape", clear: KeyId | Key
 	};
 }
 
-function expectNoInterrupt(h: ReturnType<typeof createHarness>) {
+function expectNoInterrupt(h: Harness) {
 	expect(h.session.clearQueue).not.toHaveBeenCalled();
 	expect(h.spies.abort).not.toHaveBeenCalled();
 	expect(h.spies.abortCompaction).not.toHaveBeenCalled();
 }
 
-function expectUserInterrupt(h: ReturnType<typeof createHarness>) {
+function expectUserInterrupt(h: Harness) {
 	expect(h.spies.abort).toHaveBeenCalledTimes(1);
 	expect(h.spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
 	expect(h.spies.abortCompaction).not.toHaveBeenCalled();
 	expect(h.spies.abortHandoff).not.toHaveBeenCalled();
 }
 
-function expectCompactionInterrupt(h: ReturnType<typeof createHarness>) {
+function expectCompactionInterrupt(h: Harness) {
 	expectUserInterrupt(h);
 	expect(h.session.clearQueue).toHaveBeenCalledTimes(1);
 }
@@ -324,7 +365,7 @@ describe("autocomplete owns Escape before background work", () => {
 });
 
 describe("Ctrl+C clears autocomplete drafts while work runs", () => {
-	function installComposerClear(h: ReturnType<typeof createHarness>) {
+	function installComposerClear(h: Harness) {
 		h.ctx.clearEditor = () => {
 			h.editor.setText("");
 			h.ctx.pendingImages = [];
@@ -1030,7 +1071,8 @@ describe("Kitty Ctrl+C draft clearing through the TUI", () => {
 				h.ctx.pendingImages = [];
 			});
 			h.ctx.clearEditor = clearEditor;
-			h.ctx.shutdown = vi.fn(() => Promise.resolve());
+			const shutdown = vi.fn(() => Promise.resolve());
+			h.ctx.shutdown = shutdown;
 			h.ctx.lastSigintTime = 0;
 			h.editor.setText("draft message");
 
@@ -1038,7 +1080,6 @@ describe("Kitty Ctrl+C draft clearing through the TUI", () => {
 			await Bun.sleep(0);
 			expect(h.editor.getText()).toBe("");
 			expect(clearEditor).toHaveBeenCalledTimes(1);
-			const shutdown = h.ctx.shutdown as ReturnType<typeof vi.fn>;
 			expect(shutdown).not.toHaveBeenCalled();
 
 			h.terminal.sendInput("\x1b[99;5:2u");
