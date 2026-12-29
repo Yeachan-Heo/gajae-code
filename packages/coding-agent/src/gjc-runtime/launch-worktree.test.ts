@@ -9,7 +9,9 @@ import {
 	ensureLaunchWorktree,
 	evacuatePreWorktreeTarget,
 	isReplaceableWorktreeTarget,
+	prepareLaunchWorktree,
 	reconcileInterruptedLaunchWorktree,
+	recordClaimDependencyOutput,
 	removeOwnedLaunchWorktree,
 	restorePreWorktreeGjc,
 	setInterruptedWorktreeCleanupHookForTest,
@@ -305,6 +307,68 @@ describe("reconcileInterruptedLaunchWorktree", () => {
 			setInterruptedWorktreeCleanupHookForTest(undefined);
 		}
 	});
+
+	test("removes nested pnpm workspace dependency output recorded before install", () => {
+		const repo = initRepo("gjc-reconcile-pnpm-repo-");
+		fs.writeFileSync(path.join(repo, ".gitignore"), "/.worktrees/\nnode_modules/\n");
+		fs.writeFileSync(path.join(repo, "pnpm-workspace.yaml"), "packages:\n  - packages/*\n");
+		fs.mkdirSync(path.join(repo, "packages", "a"), { recursive: true });
+		fs.writeFileSync(path.join(repo, "packages", "a", "package.json"), '{"name":"@scope/a"}\n');
+		git(repo, ["add", ".gitignore", "pnpm-workspace.yaml", "packages/a/package.json"]);
+		git(repo, ["commit", "-q", "-m", "pnpm workspace"]);
+		const bucket = makeTempDir("gjc-reconcile-pnpm-bucket-");
+		const worktreePath = path.join(bucket, "wt");
+		const baseRef = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: repo }).stdout.toString().trim();
+		const plan: GjcLaunchWorktreePlan = {
+			...detachedPlan(repo, worktreePath),
+			baseRef,
+			ownershipProof: "reconcile-pnpm-proof",
+		};
+
+		ensureLaunchWorktree(plan);
+		recordClaimDependencyOutput(plan);
+		const nested = path.join(worktreePath, "packages", "a", "node_modules", "y");
+		fs.mkdirSync(nested, { recursive: true });
+		fs.writeFileSync(path.join(nested, "i"), "nested dependency\n");
+
+		const result = reconcileInterruptedLaunchWorktree(plan, {
+			existedBefore: false,
+			branchExistedBefore: false,
+		});
+		expect(result).toBe("removed");
+		expect(fs.existsSync(worktreePath)).toBe(false);
+		expect(countRegisteredWorktrees(repo)).toBe(1);
+	});
+
+	test("preserves checkout-materialized node_modules during interrupted recovery", () => {
+		const repo = initRepo("gjc-reconcile-tracked-node-modules-repo-");
+		fs.mkdirSync(path.join(repo, "node_modules"), { recursive: true });
+		fs.writeFileSync(path.join(repo, "node_modules", "tracked.txt"), "tracked dependency\n");
+		fs.writeFileSync(path.join(repo, ".gitignore"), "/.worktrees/\nlocal.env\n");
+		git(repo, ["add", "-f", ".gitignore", "node_modules/tracked.txt"]);
+		git(repo, ["commit", "-q", "-m", "track node_modules"]);
+		const bucket = makeTempDir("gjc-reconcile-tracked-bucket-");
+		const worktreePath = path.join(bucket, "wt");
+		const baseRef = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: repo }).stdout.toString().trim();
+		const plan: GjcLaunchWorktreePlan = {
+			...detachedPlan(repo, worktreePath),
+			baseRef,
+			ownershipProof: "reconcile-tracked-node-modules-proof",
+		};
+
+		ensureLaunchWorktree(plan);
+		recordClaimDependencyOutput(plan);
+		fs.writeFileSync(path.join(worktreePath, "local.env"), "USER_DATA=keep\n");
+
+		const result = reconcileInterruptedLaunchWorktree(plan, {
+			existedBefore: false,
+			branchExistedBefore: false,
+		});
+		expect(result).toBe("retained");
+		expect(fs.readFileSync(path.join(worktreePath, "node_modules", "tracked.txt"), "utf8")).toBe(
+			"tracked dependency\n",
+		);
+	});
 });
 
 describe("removeOwnedLaunchWorktree", () => {
@@ -426,5 +490,28 @@ describe("commitPreWorktreeRestore symlink rollback", () => {
 		expect(message).toMatch(/worktree_gjc_restore_failed/);
 		expect(fs.readFileSync(path.join(forge, "needle.txt"), "utf8")).toBe("KEEP-NEEDLE\n");
 		expect(fs.existsSync(path.join(stashPath, "launcher.txt"))).toBe(true);
+	});
+});
+
+describe("prepareLaunchWorktree user-started filters", () => {
+	test.skipIf(process.platform === "win32")("keeps configured Git filters for a user-started worktree", () => {
+		const repo = initRepo("gjc-user-filter-repo-");
+		fs.writeFileSync(path.join(repo, ".gitignore"), "/.worktrees/\n");
+		fs.writeFileSync(path.join(repo, ".gitattributes"), "*.dat filter=gjcupper\n");
+		fs.writeFileSync(path.join(repo, "a.dat"), "lower\n");
+		git(repo, ["add", ".gitignore", ".gitattributes", "a.dat"]);
+		git(repo, ["commit", "-q", "-m", "filtered fixture"]);
+		git(repo, ["config", "filter.gjcupper.smudge", "tr a-z A-Z"]);
+		git(repo, ["config", "filter.gjcupper.clean", "tr A-Z a-z"]);
+
+		const prepared = prepareLaunchWorktree(repo, ["--worktree"]);
+		if (!prepared.worktree.enabled) throw new Error("expected an enabled worktree");
+		expect(fs.readFileSync(path.join(prepared.cwd, "a.dat"), "utf8")).toBe("LOWER\n");
+
+		const reused = prepareLaunchWorktree(repo, ["--worktree"]);
+		if (!reused.worktree.enabled) throw new Error("expected a reused worktree");
+		expect(reused.cwd).toBe(prepared.cwd);
+		expect(reused.worktree.reused).toBe(true);
+		expect(reused.worktree.dirty).toBeUndefined();
 	});
 });

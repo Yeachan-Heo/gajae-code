@@ -6,8 +6,14 @@ import { Agent } from "@gajae-code/agent-core";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { Settings } from "../src/config/settings";
 import type { ExtensionAPI, ExtensionContext } from "../src/extensibility/extensions";
+import { callEndpoint } from "../src/harness-control-plane/control-endpoint";
+import { RuntimeOwner } from "../src/harness-control-plane/owner";
+import { createSdkSessionTransport } from "../src/harness-control-plane/sdk-transport";
+import { readSessionState, writeSessionState } from "../src/harness-control-plane/storage";
+import { SESSION_SCHEMA_VERSION, type SessionHandle } from "../src/harness-control-plane/types";
 import { createSdkSessionRuntimeExtension } from "../src/sdk/host/session-runtime";
 import type { SdkFrame } from "../src/sdk/host/types";
+import { TURN_PROMPT_CORRELATION_CAPABILITY } from "../src/sdk/prompt-status";
 import { AgentSession } from "../src/session/agent-session";
 import { SessionManager } from "../src/session/session-manager";
 import { testBrokerDiscovery } from "./sdk-test-broker-discovery";
@@ -31,7 +37,7 @@ const EXPECTED_MESSAGE = "No model is selected for this session. Select a model 
 
 interface ControlResponse {
 	ok?: boolean;
-	error?: { code?: string; message?: string };
+	error?: { code?: string; message?: string; admitted?: boolean };
 	result?: Record<string, unknown>;
 }
 
@@ -53,7 +59,9 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0)) await cleanup();
 });
 
-async function startRuntimeHarness(): Promise<RuntimeHarness> {
+async function startRuntimeHarness(
+	getApiKey = async (): Promise<string | undefined> => "registry-api-key",
+): Promise<RuntimeHarness> {
 	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-missing-model-runtime-"));
 	const sessionId = `missing-model-runtime-${Date.now()}`;
 	let streamCalls = 0;
@@ -74,7 +82,7 @@ async function startRuntimeHarness(): Promise<RuntimeHarness> {
 		sessionManager,
 		settings: Settings.isolated({ "compaction.enabled": false }),
 		modelRegistry: {
-			getApiKey: async () => "registry-api-key",
+			getApiKey,
 			getAvailable: () => [],
 			withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
 		} as never,
@@ -175,21 +183,33 @@ test("the SDK runtime refuses a no-model prompt and releases the clientRef admis
 	const harness = await startRuntimeHarness();
 
 	const first = await harness.control("turn.prompt", { text: "first attempt", clientRef: "runtime-ref" });
-	expect(first).toMatchObject({ ok: false, error: { code: EXPECTED_CODE, message: EXPECTED_MESSAGE } });
+	expect(first).toMatchObject({
+		ok: false,
+		error: { code: EXPECTED_CODE, message: EXPECTED_MESSAGE, admitted: false },
+	});
 	// Pre-acceptance refusal: no result, so no commandId/turnId/clientRef is published.
 	expect(first.result).toBeUndefined();
 	expect(JSON.stringify(first)).not.toContain("commandId");
 
-	// No accepted record exists for the refused submission...
+	// The refusal is retained as a reconciliation-visible non-admission for this clientRef...
 	const status = await harness.query("turn.prompt_status", { clientRef: "runtime-ref" });
-	expect(status).toMatchObject({ ok: true, result: { status: "unknown" } });
+	expect(status).toMatchObject({
+		ok: true,
+		result: {
+			status: "failed",
+			clientRef: "runtime-ref",
+			error: { code: EXPECTED_CODE, admitted: false },
+		},
+	});
 
-	// ...and `unknown` alone cannot tell a released reservation from a retained
-	// one, so re-drive the SAME clientRef on a FRESH request. The reservation was
-	// released iff this reaches the live producer again and fails the same way
-	// instead of answering `client_ref_conflict`.
+	// ...without retaining a reservation, so re-drive the SAME clientRef on a FRESH
+	// request. This reaches the live producer again and fails the same way instead of
+	// answering `client_ref_conflict`.
 	const second = await harness.control("turn.prompt", { text: "second attempt", clientRef: "runtime-ref" });
-	expect(second).toMatchObject({ ok: false, error: { code: EXPECTED_CODE, message: EXPECTED_MESSAGE } });
+	expect(second).toMatchObject({
+		ok: false,
+		error: { code: EXPECTED_CODE, message: EXPECTED_MESSAGE, admitted: false },
+	});
 	expect(second.result).toBeUndefined();
 	expect(harness.produced()).toEqual(["first attempt", "second attempt"]);
 	expectNothingAdmitted(harness);
@@ -205,13 +225,114 @@ test("the SDK runtime refuses a no-model prompt and releases the clientRef admis
 	});
 });
 
+test("an owner can retry after a missing provider credential is configured and the owner restarts", async () => {
+	let configured = false;
+	const harness = await startRuntimeHarness(async () => (configured ? "registry-api-key" : undefined));
+	harness.restoreModel();
+	const root = await mkdtemp(path.join(os.tmpdir(), "hc"));
+	const sessionId = "key";
+	const now = new Date().toISOString();
+	const server = Bun.serve({
+		port: 0,
+		hostname: "127.0.0.1",
+		fetch(req, server) {
+			if (server.upgrade(req)) return;
+			return new Response(null, { status: 404 });
+		},
+		websocket: {
+			open(ws) {
+				ws.send(
+					JSON.stringify({
+						type: "hello",
+						connectionId: "fixture",
+						capabilities: [TURN_PROMPT_CORRELATION_CAPABILITY],
+					}),
+				);
+			},
+			async message(ws, raw) {
+				const { type, id, query, operation, input } = JSON.parse(String(raw));
+				if (type === "event_replay") {
+					ws.send(
+						JSON.stringify({ type: "event_replay_result", id, ok: true, events: [], generation: 0, lastSeq: 0 }),
+					);
+				} else if (type === "query_request") {
+					const item =
+						query === "session.metadata"
+							? { sessionId, name: "Test", cwd: root, kind: "main" }
+							: { isStreaming: false, steeringQueueDepth: 0, followupQueueDepth: 0 };
+					ws.send(
+						JSON.stringify({
+							type: "query_response",
+							id,
+							ok: true,
+							page: { items: [item], complete: true, revision: "1" },
+						}),
+					);
+				} else if (type === "control_request") {
+					const response = await harness.control(operation, input);
+					ws.send(JSON.stringify({ ...response, id }));
+					if (response.result?.accepted)
+						ws.send(
+							JSON.stringify({
+								type: "event",
+								payload: { type: "agent_start", commandId: response.result.commandId },
+							}),
+						);
+				}
+			},
+		},
+	});
+	let owner: RuntimeOwner | undefined;
+	const start = async () => {
+		const transport = await createSdkSessionTransport({
+			repo: root,
+			sessionId,
+			readEndpoint: async () => ({ url: `ws://127.0.0.1:${server.port}`, token: "fixture", pid: process.pid }),
+		});
+		owner = new RuntimeOwner({ root, sessionId, transport, acceptanceTimeoutMs: 1000 });
+		return owner.start();
+	};
+	try {
+		await writeSessionState(root, {
+			schemaVersion: SESSION_SCHEMA_VERSION,
+			sessionId,
+			lifecycle: "observing",
+			promptCommandId: null,
+			harness: "gajae-code",
+			handle: { sessionId, harness: "gajae-code", workspace: root } as SessionHandle,
+			retries: {},
+			blockers: [],
+			createdAt: now,
+			updatedAt: now,
+		});
+		const submit = { verb: "submit", input: { prompt: "retry" } };
+		const first = await start();
+		expect(await callEndpoint(first.socketPath, submit)).toMatchObject({ ok: false });
+		expect(harness.produced()).toEqual(["retry"]);
+		expectNothingAdmitted(harness);
+		expect((await readSessionState(root, sessionId))?.promptDispatchPending).toBeUndefined();
+		await owner?.stop();
+		configured = true;
+		const second = await start();
+		expect(await callEndpoint(second.socketPath, submit)).toMatchObject({ ok: true, evidence: { accepted: true } });
+		expect(harness.produced()).toEqual(["retry", "retry"]);
+	} finally {
+		await owner?.stop();
+		await server.stop(true);
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
 test("the SDK runtime classifies turn.abort_and_prompt identically after its real abort prelude", async () => {
 	const harness = await startRuntimeHarness();
 
 	// The production input schema carries no clientRef for this operation, so the
 	// admission it reserves is anonymous and is not observable from the wire.
 	const response = await harness.control("turn.abort_and_prompt", { text: "abort then prompt" });
-	expect(response).toMatchObject({ ok: false, error: { code: EXPECTED_CODE, message: EXPECTED_MESSAGE } });
+	expect(response).toMatchObject({
+		ok: false,
+		error: { code: EXPECTED_CODE, message: EXPECTED_MESSAGE, admitted: false },
+	});
 	expect(response.result).toBeUndefined();
 	// The real abort prelude ran before the refused submission.
 	expect(harness.aborts()).toBe(1);

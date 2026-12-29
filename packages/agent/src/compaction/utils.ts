@@ -8,6 +8,12 @@ import type { AgentMessage } from "../types";
 import fileOperationsTemplate from "./prompts/file-operations.md" with { type: "text" };
 import summarizationSystemPrompt from "./prompts/summarization-system.md" with { type: "text" };
 
+/**
+ * Image content has no tokenizer representation; charge a fixed estimate
+ * matching what providers typically bill for inline images.
+ */
+export const IMAGE_TOKEN_ESTIMATE = 1200;
+
 // ============================================================================
 // File Operation Tracking
 // ============================================================================
@@ -149,13 +155,11 @@ function providerReasoningSummary(block: ThinkingContent, api: AssistantMessage[
 }
 
 /**
- * Serialize LLM messages to text for summarization.
- * This prevents the model from treating it as a conversation to continue.
- * Call convertToLlm() first to handle custom message types.
+ * Stream serialized conversation parts one message at a time so callers with an
+ * input budget can keep only the bounded head/tail windows instead of materializing
+ * an entire multi-megabyte transcript string.
  */
-export function serializeConversation(messages: Message[]): string {
-	const parts: string[] = [];
-
+export function forEachSerializedConversationPart(messages: Message[], onPart: (part: string) => void): void {
 	for (const msg of messages) {
 		if (msg.role === "user") {
 			const content =
@@ -165,7 +169,7 @@ export function serializeConversation(messages: Message[]): string {
 							.filter((c): c is { type: "text"; text: string } => c.type === "text")
 							.map(c => c.text)
 							.join("");
-			if (content) parts.push(`[User]: ${content}`);
+			if (content) onPart(`[User]: ${content}`);
 		} else if (msg.role === "assistant") {
 			const reasoningSummaryParts: string[] = [];
 			const textParts: string[] = [];
@@ -204,13 +208,13 @@ export function serializeConversation(messages: Message[]): string {
 			}
 
 			if (reasoningSummaryParts.length > 0) {
-				parts.push(`[Assistant reasoning summary]: ${reasoningSummaryParts.join("\n")}`);
+				onPart(`[Assistant reasoning summary]: ${reasoningSummaryParts.join("\n")}`);
 			}
 			if (textParts.length > 0) {
-				parts.push(`[Assistant]: ${textParts.join("\n")}`);
+				onPart(`[Assistant]: ${textParts.join("\n")}`);
 			}
 			if (toolCalls.length > 0) {
-				parts.push(`[Assistant tool calls]: ${toolCalls.join("; ")}`);
+				onPart(`[Assistant tool calls]: ${toolCalls.join("; ")}`);
 			}
 		} else if (msg.role === "toolResult") {
 			const content = msg.content
@@ -218,11 +222,22 @@ export function serializeConversation(messages: Message[]): string {
 				.map(c => c.text)
 				.join("");
 			if (content) {
-				parts.push(`[Tool result]: ${truncateForSummary(content, TOOL_RESULT_MAX_CHARS)}`);
+				onPart(`[Tool result]: ${truncateForSummary(content, TOOL_RESULT_MAX_CHARS)}`);
 			}
 		}
 	}
+}
 
+/**
+ * Serialize LLM messages to text for summarization.
+ * This prevents the model from treating it as a conversation to continue.
+ * Call convertToLlm() first to handle custom message types.
+ */
+export function serializeConversation(messages: Message[]): string {
+	const parts: string[] = [];
+	forEachSerializedConversationPart(messages, part => {
+		parts.push(part);
+	});
 	return parts.join("\n\n");
 }
 

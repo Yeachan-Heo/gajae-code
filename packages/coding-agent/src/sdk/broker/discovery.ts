@@ -7,7 +7,7 @@ import type {
 	NativeBrokerRestartIntentIdentity,
 	NativeRetainedBrokerPublication,
 } from "@gajae-code/natives";
-import { retainBrokerPublication as retainBrokerPublicationFn } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { BROKER_ARTIFACT_PATHS, canonicalServiceRootDigest } from "../service-artifact-paths";
 
 import { processIncarnation } from "./process-incarnation";
@@ -221,7 +221,7 @@ function describeWithheldPublicationAuthority(agentDir: string): string | undefi
 
 function requireRetainedBrokerPublication(agentDir: string): NativeRetainedBrokerPublication {
 	try {
-		return retainBrokerPublicationFn(agentDir);
+		return piNatives.retainBrokerPublication(agentDir);
 	} catch (error) {
 		// Fail closed exactly as before; only name the condition on the way out.
 		const obstruction = nativeRetainedObstruction(error);
@@ -393,6 +393,8 @@ export interface BrokerDiscovery {
 	version: typeof SDK_STATE_VERSION;
 	protocolVersion: 3;
 	packageGeneration: string;
+	/** Absent on pre-v5 brokers, which cannot replay new host registrations. */
+	sessionIndexVersion?: number;
 	/**
 	 * The runtime image this broker launches internal SDK processes with. Present
 	 * whenever the publisher could classify its own runtime, including when that

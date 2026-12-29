@@ -411,3 +411,98 @@ describe("ReadTool artifact:// / agent:// tree authorization (tool boundary)", (
 		await expect(readInternalUrl(childSession, "agent://0-Tampered")).rejects.toThrow();
 	});
 });
+
+describe("ReadTool explicit snapshot artifact authority", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("rejects a snapshot artifact URL when snapshot authority is revoked while resolving", async () => {
+		const file = path.join(tempDir, "snapshot-revoke.jsonl");
+		const header = {
+			type: "session",
+			version: 5,
+			id: "snapshot-revoke",
+			timestamp: new Date().toISOString(),
+			cwd: tempDir,
+		};
+		await Bun.write(file, `${JSON.stringify(header)}\n`);
+		await Bun.write(path.join(tempDir, "snapshot-revoke", "7.note.log"), "snapshot bytes");
+		const snapshot = await SessionManager.openReadOnlySnapshot(file);
+		try {
+			const reader = toolSessionFor(snapshot, tempDir);
+			expect(snapshot.getSnapshotArtifactsDir()).not.toBeNull();
+			const router = InternalUrlRouter.instance();
+			const resolve = router.resolve.bind(router);
+			spyOn(router, "resolve").mockImplementationOnce(async (...args) => {
+				const resource = await resolve(...args);
+				await snapshot.close();
+				expect(snapshot.getSnapshotArtifactsDir()).toBeNull();
+				return resource;
+			});
+			await expect(readInternalUrl(reader, "artifact://7")).rejects.toThrow("not authorized");
+		} finally {
+			await snapshot.close();
+		}
+	});
+
+	it("frames snapshot SSH URL ranges as untrusted without wrapping ordinary artifact ranges", async () => {
+		const file = path.join(tempDir, "snapshot-range.jsonl");
+		const header = {
+			type: "session",
+			version: 5,
+			id: "snapshot-range",
+			timestamp: new Date().toISOString(),
+			cwd: tempDir,
+		};
+		await Bun.write(file, `${JSON.stringify(header)}\n`);
+		await Bun.write(path.join(tempDir, "snapshot-range", "0.ssh.log"), "abcREMOTEdef");
+		await Bun.write(path.join(tempDir, "snapshot-range", "1.note.log"), "abcREMOTEdef");
+		const snapshot = await SessionManager.openReadOnlySnapshot(file);
+		try {
+			const reader = toolSessionFor(snapshot, tempDir);
+			const remote = textOf(await readInternalUrl(reader, "artifact://0?range=3-8"));
+			expect(remote.startsWith("<untrusted-content>\n")).toBe(true);
+			expect(remote.endsWith("\n</untrusted-content>")).toBe(true);
+			expect(remote).toContain("REMOTE");
+			expect(remote).not.toContain("abc");
+			expect(remote).not.toContain("def");
+
+			const ordinary = textOf(await readInternalUrl(reader, "artifact://1?range=3-8"));
+			expect(ordinary).toContain("REMOTE");
+			expect(ordinary).not.toContain("<untrusted-content>");
+		} finally {
+			await snapshot.close();
+		}
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"rejects snapshot artifact symlinks and hard links instead of reopening by path",
+		async () => {
+			const file = path.join(tempDir, "snapshot-links.jsonl");
+			const header = {
+				type: "session",
+				version: 5,
+				id: "snapshot-links",
+				timestamp: new Date().toISOString(),
+				cwd: tempDir,
+			};
+			await Bun.write(file, `${JSON.stringify(header)}\n`);
+			const snapshotDir = path.join(tempDir, "snapshot-links");
+			fs.mkdirSync(snapshotDir, { recursive: true });
+			const outside = path.join(tempDir, "snapshot-outside");
+			await Bun.write(outside, "outside snapshot secret");
+			fs.symlinkSync(outside, path.join(snapshotDir, "81.note.log"));
+			fs.linkSync(outside, path.join(snapshotDir, "82.note.log"));
+			const snapshot = await SessionManager.openReadOnlySnapshot(file);
+			try {
+				const reader = toolSessionFor(snapshot, tempDir);
+				await expect(readInternalUrl(reader, "artifact://81")).rejects.toThrow();
+				await expect(readInternalUrl(reader, "artifact://82")).rejects.toThrow();
+				expect(await Bun.file(outside).text()).toBe("outside snapshot secret");
+			} finally {
+				await snapshot.close();
+			}
+		},
+	);
+});

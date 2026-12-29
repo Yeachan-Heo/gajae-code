@@ -3,7 +3,6 @@ import * as path from "node:path";
 import {
 	AGENT_HUB_FIXED_NOW_MS,
 	AGENT_HUB_SHOWCASE_ENTRIES,
-	AGENT_HUB_SHOWCASE_SOURCE_PATHS,
 	AGENT_HUB_SHOWCASE_STATE_IDS,
 	AGENT_HUB_SHOWCASE_VIEWPORTS,
 	type AgentHubShowcaseEntry,
@@ -42,7 +41,15 @@ async function main(): Promise<void> {
 	const sourceHashes: Record<string, string> = {
 		fixture: sha256(fixtureSource),
 	};
-	for (const file of AGENT_HUB_SHOWCASE_SOURCE_PATHS) {
+	for (const file of [
+		"packages/coding-agent/src/modes/components/session-hub.ts",
+		"packages/coding-agent/src/modes/components/session-observer-overlay.ts",
+		"packages/coding-agent/src/modes/components/jobs-overlay.ts",
+		"packages/coding-agent/src/modes/hosted-focus.ts",
+		"packages/coding-agent/src/modes/attached-session-mode.ts",
+		"packages/coding-agent/src/modes/attach-pending.ts",
+		"packages/coding-agent/src/sdk/attached-session.ts",
+	]) {
 		sourceHashes[file] = sha256(await fs.readFile(path.resolve(file), "utf8"));
 	}
 	const entries: Array<Record<string, unknown>> = [];

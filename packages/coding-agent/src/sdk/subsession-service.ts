@@ -707,7 +707,10 @@ export class SubsessionService {
 	#recordParentLink(relation: SpawnRelationV1): void {
 		const manager = this.#sessionManager;
 		if (!manager) return;
-		if (this.#linkIds.size === 0) {
+		if (!this.#linkIds.has(relation.relationId)) {
+			// A near-limit append can retain its entry in memory while throwing before the
+			// relation reaches #linkIds. Rescanning whenever the relation is unknown keeps a
+			// retry from appending the same subsession_link twice.
 			for (const known of readSubsessionLinks(manager.getEntries())) this.#linkIds.add(known.relationId);
 		}
 		if (this.#linkIds.has(relation.relationId)) return;
@@ -901,9 +904,10 @@ function selectRetainedTranscriptPath(sessions: readonly SessionInfo[], relation
 	if (candidates.length === 0) return undefined;
 	if (candidates.length === 1) {
 		const only = candidates[0]!;
-		if (only.spawnProvenance !== undefined && !relationProvenanceMatches(only.spawnProvenance, relation))
-			return undefined;
-		return only.path;
+		if (only.spawnProvenance !== undefined) {
+			return relationProvenanceMatches(only.spawnProvenance, relation) ? only.path : undefined;
+		}
+		return relationWorkspaceMatches(only.cwd, relation) ? only.path : undefined;
 	}
 	const proven = candidates.filter(session => relationProvenanceMatches(session.spawnProvenance, relation));
 	if (proven.length > 0) return proven.length === 1 ? proven[0]!.path : undefined;

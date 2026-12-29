@@ -3011,17 +3011,6 @@
 		]
 	},
 	{
-		"sourceId": "slash_command:modelpreset",
-		"sourceFile": "packages/coding-agent/src/slash-commands/builtin-registry.ts",
-		"sourceKind": "slash_command",
-		"decision": "exclude",
-		"rationale": "interactive saved-profile selector; terminal-only handleTui surface is not dispatched through ACP or the public SDK",
-		"exclusionMetadata": {
-			"adapterMappings": "not_applicable",
-			"testIds": "not_applicable"
-		}
-	},
-	{
 		"sourceId": "slash_command:effort",
 		"sourceFile": "packages/coding-agent/src/slash-commands/builtin-registry.ts",
 		"sourceKind": "slash_command",
@@ -4668,6 +4657,28 @@
 		"sourceKind": "agent_session",
 		"decision": "exclude",
 		"rationale": "internal session-local exact-config MCP suspend/resume/reconnect mutation used only by the terminal-only /mcp command; runtime suppression is not persistent user authority or a public SDK control",
+		"exclusionMetadata": {
+			"adapterMappings": "not_applicable",
+			"testIds": "not_applicable"
+		}
+	},
+	{
+		"sourceId": "agent_session:canReadVideo",
+		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
+		"sourceKind": "agent_session",
+		"decision": "exclude",
+		"rationale": "local workspace video capability check for the built-in video tool and prompt editor; not an SDK operation",
+		"exclusionMetadata": {
+			"adapterMappings": "not_applicable",
+			"testIds": "not_applicable"
+		}
+	},
+	{
+		"sourceId": "agent_session:canReadAudio",
+		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
+		"sourceKind": "agent_session",
+		"decision": "exclude",
+		"rationale": "model audio-input check used by local media tools and the prompt editor; not an SDK operation",
 		"exclusionMetadata": {
 			"adapterMappings": "not_applicable",
 			"testIds": "not_applicable"

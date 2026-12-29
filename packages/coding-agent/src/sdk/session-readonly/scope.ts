@@ -134,6 +134,14 @@ export const ManagedSessionScopeTestHooks: {
 	beforeVerifiedDelete?: (event: ManagedVerifiedDeleteTestEvent) => void | Promise<void>;
 	beforeManagedLockRelease?: (event: ManagedLockReleaseTestEvent) => void | Promise<void>;
 	afterCandidatePreflight?: (event: { readonly sessionId?: string }) => void;
+	afterMigrationDestinationPublished?: (event: {
+		readonly sourcePath: string;
+		readonly destinationPath: string;
+	}) => void | Promise<void>;
+	afterMigrationCommitted?: (event: {
+		readonly sourcePath: string;
+		readonly destinationPath: string;
+	}) => void | Promise<void>;
 } = {};
 
 type NativeIdentity =
@@ -733,7 +741,7 @@ export function inspectCandidate(
 
 const MAX_DISCOVERED_LEGACY_DIRECTORIES = 256;
 
-function discoveredLegacyDirectoryNames(scope: ManagedScope): readonly string[] {
+function discoveredLegacyDirectoryNames(scope: ManagedScope, requireComplete = false): readonly string[] {
 	const known = new Set(legacyDirectoryNames(scope.platform, scope.canonicalCwd, scope.legacyLexicalCwd));
 	const discovered = fs
 		.readdirSync(scope.sessionsRoot, { withFileTypes: true })
@@ -744,11 +752,16 @@ function discoveredLegacyDirectoryNames(scope: ManagedScope): readonly string[] 
 				!entry.name.startsWith("v2-") &&
 				entry.name !== MANAGED_INTERNAL_DIRECTORY,
 		)
-		.map(entry => entry.name)
+		.map(entry => {
+			// A lossy decode could alias even a known, well-formed legacy path.
+			if (requireComplete && (!entry.name.isWellFormed() || entry.name.includes("�")))
+				throw new Error("incomplete_listing");
+			return entry.name;
+		})
 		.sort()
-		.filter(name => !known.has(name))
-		.slice(0, MAX_DISCOVERED_LEGACY_DIRECTORIES);
-	return [...known, ...discovered];
+		.filter(name => !known.has(name));
+	if (requireComplete && discovered.length > MAX_DISCOVERED_LEGACY_DIRECTORIES) throw new Error("incomplete_listing");
+	return [...known, ...discovered.slice(0, MAX_DISCOVERED_LEGACY_DIRECTORIES)];
 }
 
 type CandidateInspection = ListedManagedCandidate | { code: string; sessionId?: string } | { foreign: true };
@@ -757,13 +770,16 @@ function listDirectoryCandidates(
 	directory: string,
 	provenance: "v2" | "legacy",
 	scope: ManagedScope,
+	requireComplete = false,
 ): readonly CandidateInspection[] {
 	let directoryStat: fs.Stats;
 	try {
 		directoryStat = fs.lstatSync(directory);
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
-		if (code === "ENOENT" || (provenance === "legacy" && code === "ENAMETOOLONG")) return [];
+		// A discovered child can exceed PATH_MAX even when its component is
+		// legal. Only the best-effort picker may treat that as an empty listing.
+		if (code === "ENOENT" || (!requireComplete && provenance === "legacy" && code === "ENAMETOOLONG")) return [];
 		throw error;
 	}
 	if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) throw new Error("unsafe directory");
@@ -771,6 +787,8 @@ function listDirectoryCandidates(
 		.readdirSync(directory, { withFileTypes: true })
 		.filter(entry => isSessionTranscriptFileName(entry.name))
 		.map(entry => {
+			if (requireComplete && (!entry.name.isWellFormed() || entry.name.includes("�")))
+				throw new Error("incomplete_listing");
 			const filePath = path.join(directory, entry.name);
 			const preflight = preflightCandidate(filePath, scope);
 			if (preflight.kind === "invalid")
@@ -790,6 +808,35 @@ function listDirectoryCandidates(
 				};
 			return candidate;
 		});
+}
+
+/**
+ * Offline evidence only. Do not interpret copy-retain receipts or buffer their
+ * source trees. Refuse unresolved duplicates and scopes with retirement history
+ * rather than treating an incomplete listing as proof of uniqueness.
+ */
+export function bindArtifactInventoryCandidate(scope: ManagedScope, sessionId: string): ManagedCandidate {
+	const internal = managedInternalDirectory(scope);
+	const parent = fs.lstatSync(internal, { throwIfNoEntry: false });
+	if (parent && (!parent.isDirectory() || parent.isSymbolicLink())) throw new Error("unsafe_internal_directory");
+	const tombstones = path.join(internal, MANAGED_TOMBSTONES_DIRECTORY);
+	const directory = fs.lstatSync(tombstones, { throwIfNoEntry: false });
+	if (directory && (!directory.isDirectory() || directory.isSymbolicLink() || fs.readdirSync(tombstones).length))
+		throw new Error("retirement_history_unverified");
+	const legacy = discoveredLegacyDirectoryNames(scope, true);
+	let match: ListedManagedCandidate | undefined;
+	for (const name of [scope.directoryName, ...legacy]) {
+		const provenance = name === scope.directoryName ? "v2" : "legacy";
+		for (const candidate of listDirectoryCandidates(path.join(scope.sessionsRoot, name), provenance, scope, true)) {
+			if ("code" in candidate) throw new Error("incomplete_listing");
+			if ("foreign" in candidate || candidate.sessionId !== sessionId) continue;
+			if (match || provenance !== "v2") throw new Error("ambiguous_or_legacy_session");
+			match = candidate;
+		}
+	}
+	const bound = match && bindManagedCandidateDigest(match, scope);
+	if (!bound) throw new Error("missing_or_changed_session");
+	return bound;
 }
 
 export function listManagedCandidates(scope: ManagedScope): ManagedCandidateListing {
@@ -1405,7 +1452,7 @@ export function retiredTargetKeys(scope: ManagedScope): RetiredTargets {
 			if (!value || typeof value !== "object") continue;
 			const record = value as { schemaVersion?: unknown; state?: unknown; scope?: unknown; targets?: unknown };
 			if (
-				record.schemaVersion !== 2 ||
+				(record.schemaVersion !== 2 && record.schemaVersion !== 3) ||
 				record.state !== "retired" ||
 				record.scope !== digest ||
 				!Array.isArray(record.targets)

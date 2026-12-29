@@ -50,7 +50,7 @@ describe("probeWindowsJobMemory", () => {
 		const bindings = {
 			__piNativesVCurrent: () => undefined,
 			__gjcInstallTokioRuntime: () => undefined,
-			__piNativesPublishOutcomeV1: () => undefined,
+			__piNativesPublishOutcomeV3: () => undefined,
 			renameNoReplacePath: () => undefined,
 		};
 		expect(() =>
@@ -66,7 +66,7 @@ describe("probeWindowsJobMemory", () => {
 		const bindings = {
 			__piNativesVCurrent: () => undefined,
 			__gjcInstallTokioRuntime: () => undefined,
-			__piNativesPublishOutcomeV1: () => undefined,
+			__piNativesPublishOutcomeV3: () => undefined,
 			renameNoReplacePath: () => undefined,
 			probeWindowsJobMemory: () => undefined,
 		};
@@ -83,7 +83,7 @@ describe("probeWindowsJobMemory", () => {
 		const bindings = {
 			__piNativesVCurrent: () => undefined,
 			__gjcInstallTokioRuntime: () => undefined,
-			__piNativesPublishOutcomeV1: () => undefined,
+			__piNativesPublishOutcomeV3: () => undefined,
 			renameNoReplacePath: () => undefined,
 			probeWindowsJobMemory: () => undefined,
 			currentExecutablePath: () => undefined,
@@ -106,6 +106,27 @@ describe("probeWindowsJobMemory", () => {
 		expect(() => validate({ ...twoPass, pruneFileLock: undefined })).toThrow("two-pass");
 		expect(() => validate(twoPass)).toThrow("confined filesystem");
 		const current = { ...twoPass, __piNativesConfinedFsV1: () => undefined };
-		validate(current);
+		expect(() => validate(current)).toThrow("publishLinkedFileNoReplace");
+		const sync = { ...current, publishLinkedFileNoReplace: () => undefined };
+		expect(() => validate(sync)).toThrow("publishLinkedFileNoReplaceAsync");
+		const linked = { ...sync, publishLinkedFileNoReplaceAsync: () => undefined };
+		expect(() => validate(linked)).toThrow("RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync");
+		const StaticOnly = Object.assign(class {}, { renameManagedFileNoReplaceAsync: () => Promise.resolve() });
+		expect(() => validate({ ...linked, RecoveryFsRoot: StaticOnly })).toThrow("renameManagedFileNoReplaceAsync");
+		class RecoveryFsRoot {
+			renameManagedFileNoReplaceAsync() {
+				return Promise.resolve();
+			}
+		}
+		expect(() => validate({ ...linked, RecoveryFsRoot })).toThrow("exactUnlinkRetained");
+		expect(() => validate({ ...linked, RecoveryFsRoot, exactUnlinkRetained: () => undefined })).toThrow(
+			"windowsPayloadAbsentExpected",
+		);
+		validate({
+			...linked,
+			RecoveryFsRoot,
+			exactUnlinkRetained: () => undefined,
+			windowsPayloadAbsentExpected: () => false,
+		});
 	});
 });

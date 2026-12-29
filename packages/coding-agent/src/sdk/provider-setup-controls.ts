@@ -21,6 +21,7 @@ import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
 import {
 	addApiCompatibleProvider,
+	type CommitReload,
 	endpointOrigin,
 	findProviderPreset,
 	ModelsConfigChangedError,
@@ -35,6 +36,7 @@ import {
 	ProviderSignedInError,
 	probeOpenAIModelsList,
 	readModelsConfigProviders,
+	reloadAtCommit,
 	updateModelsConfigProvider,
 } from "../setup/provider-onboarding";
 import type { ProviderSetupOperation } from "./protocol/client-control-contracts";
@@ -109,9 +111,6 @@ export interface ProviderSetupSaved {
 export type ProviderCatalogStatus = "unreachable" | "unauthenticated" | "empty" | "stale" | "config_error";
 
 type CatalogOutcome = { catalogRefreshed: true } | { catalogRefreshed: false; catalogStatus: ProviderCatalogStatus };
-
-/** The config reload that follows a models.yml write, queued at its rename (see `#reloadAtCommit`). */
-type CommitReload = { hold(): void; release(): void; reload(): Promise<void> };
 
 const DISCOVERY_CATALOG_STATUS: Readonly<Record<ProviderDiscoveryStatus, ProviderCatalogStatus | undefined>> = {
 	ok: undefined,
@@ -609,13 +608,13 @@ export class ProviderSetupControls {
 		commit: CommitReload,
 		originPin?: () => { provider: string; baseUrl: string } | undefined,
 	): ModelsConfigCommit {
-		return rename => {
+		return (rename, stagedFile) => {
 			try {
 				const auth = this.#session.modelRegistry.authStorage;
 				const pin = originPin?.();
 				const run = (): void => {
 					validate();
-					commit.hold();
+					commit.hold(stagedFile);
 					rename();
 				};
 				if (pin) auth.underCredentialWriteLockWithOriginPin(pin.provider, pin.baseUrl, run);
@@ -761,27 +760,6 @@ export class ProviderSetupControls {
 		return listed ? "stale" : "unreachable";
 	}
 
-	/**
-	 * The reload of a models.yml write. `hold()`, right before the rename, takes its place in the
-	 * registry's catalog queue; it runs after `release()`, once the write is done. A provider refresh
-	 * started in between (a key stored meanwhile) then waits for it and resolves the committed endpoint,
-	 * not the one the registry still holds.
-	 */
-	#reloadAtCommit(): CommitReload {
-		const registry = this.#session.modelRegistry;
-		const written = Promise.withResolvers<void>();
-		let queued: Promise<void> | undefined;
-		return {
-			hold: () => {
-				if (queued) return;
-				queued = registry.refresh("offline", this.#credentialSessionId, written.promise);
-				queued.catch(() => undefined);
-			},
-			release: () => written.resolve(),
-			reload: () => queued ?? registry.refresh("offline", this.#credentialSessionId),
-		};
-	}
-
 	/** An extension owns this id; its own registration decides the provider, so models.yml must not compete. */
 	#refuseExtensionProvider(provider: string): void {
 		if (this.#session.modelRegistry.isRuntimeRegisteredProvider(provider))
@@ -873,7 +851,7 @@ export class ProviderSetupControls {
 		let refuseMove: (() => void) | undefined;
 		let originPin: { provider: string; baseUrl: string } | undefined;
 		let replacementOriginBaseUrl: string | undefined;
-		const commit = this.#reloadAtCommit();
+		const commit = reloadAtCommit(this.#session.modelRegistry, this.#credentialSessionId);
 		const result = await addApiCompatibleProvider({
 			...setup,
 			modelsPath,
@@ -1053,7 +1031,7 @@ export class ProviderSetupControls {
 		let originTransition: CredentialOriginTransition | undefined;
 		let originPin: { provider: string; baseUrl: string } | undefined;
 		let needsKey = false;
-		const commit = this.#reloadAtCommit();
+		const commit = reloadAtCommit(this.#session.modelRegistry, this.#credentialSessionId);
 		// The service signal aborts on retirement: nothing is written once the lock is held after that.
 		try {
 			await updateModelsConfigProvider(

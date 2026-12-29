@@ -49,7 +49,7 @@ import { emitHostStatus } from "../utils/host-status";
 import { consumeInjectedOptimisticSignature } from "../utils/injected-user-submission";
 import { parseIrcMessage } from "../utils/irc-message";
 import { ringTerminalBell } from "../utils/terminal-bell";
-import { addChatChild, argsWithPartialJson } from "../utils/ui-helpers";
+import { addChatChild, argsWithPartialJson, rememberSettledTask } from "../utils/ui-helpers";
 
 type AgentSessionEventKind = AgentSessionEvent["type"];
 
@@ -162,6 +162,7 @@ export class EventController {
 	#renderedCustomMessages = new Set<string>();
 	#lastIntent: string | undefined = undefined;
 	#backgroundToolCallIds = new Set<string>();
+	#liveIrcToolComponents = new Set<ToolExecutionComponent>();
 	#readToolCallArgs = new Map<string, Record<string, unknown>>();
 	#readToolCallAssistantComponents = new Map<string, AssistantMessageComponent>();
 	#lastAssistantComponent: AssistantMessageComponent | undefined = undefined;
@@ -210,7 +211,12 @@ export class EventController {
 			subagent_steer_message: e => this.#handleSubagentSteerMessage(e),
 			notice: e => this.#handleNotice(e),
 			model_fallback_switched: e => this.#handleModelFallbackSwitched(e),
-			thinking_level_changed: async () => {},
+			thinking_level_changed: async () => {
+				this.ctx.statusLine.invalidate();
+				this.ctx.updateEditorBorderColor();
+				this.ctx.refreshModelSelectorConfiguration?.();
+				this.ctx.ui.requestRender();
+			},
 			goal_updated: async () => {},
 		} satisfies AgentSessionEventHandlers;
 	}
@@ -493,6 +499,8 @@ export class EventController {
 		emitHostStatus("working");
 		this.ctx.promptSuggestion?.onAgentStart();
 		this.#lastIntent = undefined;
+		for (const component of this.#liveIrcToolComponents) component.settleIrcObservationWait();
+		this.#liveIrcToolComponents.clear();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
@@ -536,10 +544,12 @@ export class EventController {
 	#cleanupIrcObservationIds(observationIds: readonly string[]): boolean {
 		const removedComponents = new Set<Component>();
 		for (const observationId of observationIds) {
-			for (const component of this.#renderedIrcComponents.get(observationId) ?? []) {
+			const liveComponents = this.#renderedIrcComponents.get(observationId);
+			for (const component of liveComponents ?? []) {
 				removedComponents.add(component);
 			}
 			this.#renderedIrcComponents.delete(observationId);
+			if (liveComponents) this.ctx.ircObservationPresence?.markAbsent(observationId);
 			for (const component of this.ctx.removeRenderedIrcInlineComponents(observationId) ?? []) {
 				removedComponents.add(component);
 			}
@@ -555,7 +565,13 @@ export class EventController {
 				this.#observeIrcMessage(event.message);
 				return;
 			}
-			const signature = `${event.message.role}:${event.message.customType}:${event.message.timestamp}`;
+			let signature = `${event.message.role}:${event.message.customType}:${event.message.timestamp}`;
+			// Separate delivery batches can be created in the same millisecond.
+			if (event.message.role === "custom" && event.message.customType === "async-result") {
+				const details = event.message.details as { jobs?: { jobId?: string }[]; jobId?: string } | undefined;
+				const ids = Array.isArray(details?.jobs) ? details.jobs.map(job => job?.jobId) : [details?.jobId];
+				signature += `:${JSON.stringify(ids)}`;
+			}
 			if (this.#renderedCustomMessages.has(signature)) {
 				return;
 			}
@@ -659,6 +675,7 @@ export class EventController {
 		for (const signature of this.#renderedCustomMessages) {
 			if (signature.startsWith("irc:")) this.#renderedCustomMessages.delete(signature);
 		}
+		this.ctx.ircObservationPresence?.reset();
 	}
 
 	async #handleSubagentSteerMessage(
@@ -685,6 +702,7 @@ export class EventController {
 		this.ctx.showStatus(`Fallback model: ${event.from} → ${event.to}`);
 		this.ctx.statusLine.invalidate();
 		this.ctx.updateEditorBorderColor();
+		this.ctx.refreshModelSelectorConfiguration?.();
 	}
 
 	async #handleNotice(event: Extract<AgentSessionEvent, { type: "notice" }>): Promise<void> {
@@ -781,6 +799,8 @@ export class EventController {
 							...hubReceiptOptions(content.name, this.ctx),
 							editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 							editAllowFuzzy: settings.get("edit.fuzzyMatch"),
+							ircObservationPresence: this.ctx.ircObservationPresence,
+							ircSendLive: content.name === "irc",
 							onVisibleTranscriptMutation: () => this.#observeVisibleTranscriptMutation(),
 						},
 						tool,
@@ -790,6 +810,7 @@ export class EventController {
 					);
 					component.setExpanded(this.ctx.toolOutputExpanded);
 					this.ctx.pendingTools.set(content.id, component);
+					if (content.name === "irc") this.#liveIrcToolComponents.add(component);
 					addChatChild(this.ctx, component);
 					this.#recordVisibleTranscriptMutation();
 				} else {
@@ -917,6 +938,8 @@ export class EventController {
 					...hubReceiptOptions(event.toolName, this.ctx),
 					editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 					editAllowFuzzy: settings.get("edit.fuzzyMatch"),
+					ircObservationPresence: this.ctx.ircObservationPresence,
+					ircSendLive: event.toolName === "irc",
 					onVisibleTranscriptMutation: () => this.#observeVisibleTranscriptMutation(),
 				},
 				tool,
@@ -926,6 +949,7 @@ export class EventController {
 			);
 			component.setExpanded(this.ctx.toolOutputExpanded);
 			this.ctx.pendingTools.set(event.toolCallId, component);
+			if (event.toolName === "irc") this.#liveIrcToolComponents.add(component);
 			addChatChild(this.ctx, component);
 			this.#recordVisibleTranscriptMutation();
 
@@ -940,11 +964,9 @@ export class EventController {
 		if (component) {
 			const asyncState = (event.partialResult.details as { async?: { state?: string } } | undefined)?.async?.state;
 			const isFinalAsyncState = asyncState === "completed" || asyncState === "failed";
-			component.updateResult(
-				{ ...event.partialResult, isError: asyncState === "failed" },
-				!isFinalAsyncState,
-				event.toolCallId,
-			);
+			const result = { ...event.partialResult, isError: asyncState === "failed" };
+			component.updateResult(result, !isFinalAsyncState, event.toolCallId);
+			if (isFinalAsyncState && event.toolName === "task") rememberSettledTask(this.ctx.ui, event.toolCallId, result);
 			this.#consumeToolVisibleChange(component);
 
 			if (isFinalAsyncState) {
@@ -1061,6 +1083,8 @@ export class EventController {
 		this.#backgroundToolCallIds = new Set(
 			Array.from(this.#backgroundToolCallIds).filter(toolCallId => this.ctx.pendingTools.has(toolCallId)),
 		);
+		for (const component of this.#liveIrcToolComponents) component.settleIrcObservationWait();
+		this.#liveIrcToolComponents.clear();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
@@ -1134,7 +1158,7 @@ export class EventController {
 		) {
 			this.ctx.showStatus(event.errorMessage);
 		} else if (event.errorMessage) {
-			this.ctx.showWarning(event.errorMessage);
+			if (!event.suppressFailureWarning) this.ctx.showWarning(event.errorMessage);
 		} else if (isHandoffAction) {
 			// Reset BEFORE rebuild so the new session's transcript is not replayed
 			// from the old ledger.

@@ -2,7 +2,7 @@
  * JSON tree rendering utilities shared across tool renderers.
  */
 import { INTENT_FIELD, LEGACY_INTENT_FIELD, toolParametersOwnIntentField } from "@gajae-code/agent-core";
-import { isRecord } from "@gajae-code/utils";
+import { isRecord, sanitizeDisplayLine } from "@gajae-code/utils";
 import type { Theme } from "../modes/theme/theme";
 import { truncateToWidth } from "./render-utils";
 
@@ -42,6 +42,12 @@ const ARGS_INLINE_PAIR_SEP_WIDTH = Bun.stringWidth(ARGS_INLINE_PAIR_SEP);
 const ARGS_INLINE_MORE = "…";
 const ARGS_INLINE_MORE_WIDTH = Bun.stringWidth(ARGS_INLINE_MORE);
 
+// Keys and scalar values can come from reconstructed tool calls or parsed
+// results. Strip terminal controls before measuring, splitting or styling.
+function displayString(text: string): string {
+	return sanitizeDisplayLine(text.replace(/\n/g, "\\n").replace(/\t/g, "\\t"));
+}
+
 /**
  * Format a scalar value for inline display.
  */
@@ -51,7 +57,7 @@ export function formatScalar(value: unknown, maxLen: number): string {
 	if (typeof value === "boolean") return String(value);
 	if (typeof value === "number") return String(value);
 	if (typeof value === "string") {
-		const escaped = value.replace(/\n/g, "\\n").replace(/\t/g, "\\t");
+		const escaped = displayString(value);
 		const truncated = truncateToWidth(escaped, maxLen);
 		return `"${truncated}"`;
 	}
@@ -60,7 +66,7 @@ export function formatScalar(value: unknown, maxLen: number): string {
 		const keys = Object.keys(value);
 		return `{${keys.length} keys}`;
 	}
-	return String(value);
+	return displayString(String(value));
 }
 
 /**
@@ -85,7 +91,7 @@ export function formatArgsInline(
 		}
 		const valueMaxLen = Math.min(maxWidth - current, 24);
 		const valueStr = formatScalar(value, valueMaxLen);
-		const piece = `${key}=${valueStr}`;
+		const piece = `${displayString(key)}=${valueStr}`;
 		const pieceW = Bun.stringWidth(piece);
 		if (pieceW > cap) {
 			return `${result}${sep}${truncateToWidth(piece, cap)}`;
@@ -162,9 +168,9 @@ export function renderJsonTreeLines(
 		try {
 			// Handle scalars
 			if (val === null || val === undefined || typeof val !== "object") {
-				const label = key ? theme.fg("muted", key) : theme.fg("muted", "value");
+				const label = key ? theme.fg("muted", displayString(key)) : theme.fg("muted", "value");
 				if (typeof val === "string") {
-					const escaped = val.replace(/\n/g, "\\n").replace(/\t/g, "\\t");
+					const escaped = displayString(val);
 					const marker = "…";
 					const firstFragmentWidth = Math.max(1, maxScalarLen - 2);
 					const continuationWidth = Math.max(1, maxScalarLen - Bun.stringWidth(marker) - 1);
@@ -199,7 +205,7 @@ export function renderJsonTreeLines(
 
 			// Handle arrays
 			if (Array.isArray(val)) {
-				const header = key ? theme.fg("muted", key) : theme.fg("muted", "array");
+				const header = key ? theme.fg("muted", displayString(key)) : theme.fg("muted", "array");
 				pushLine(`${prefix}${iconArray} ${header}`);
 				if (val.length === 0) {
 					pushLine(
@@ -226,7 +232,7 @@ export function renderJsonTreeLines(
 			// Handle objects
 			if (!isRecord(val)) return;
 
-			const header = key ? theme.fg("muted", key) : theme.fg("muted", "object");
+			const header = key ? theme.fg("muted", displayString(key)) : theme.fg("muted", "object");
 			pushLine(`${prefix}${iconObject} ${header}`);
 			if (depth >= maxDepth) {
 				pushLine(`${buildTreePrefix(theme, ancestors)}${theme.fg("dim", theme.tree.last)} ${theme.fg("dim", "…")}`);

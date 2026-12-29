@@ -35,6 +35,8 @@ import {
 	ensureReusableNodeModulesCancellable,
 	type GjcLaunchWorktreePlan,
 	planLaunchWorktree,
+	reconcileInterruptedLaunchWorktree,
+	recordClaimDependencyOutput,
 	removeOwnedLaunchWorktree,
 	WorktreePreparationTimeoutError,
 } from "../../gjc-runtime/launch-worktree";
@@ -1967,6 +1969,12 @@ function allowHostedChildVariable(name: string): boolean {
 	);
 }
 
+/** Windows names ignore case, but a copied environment keeps the spelling it was set with. */
+function hasRestriction(env: Record<string, string | undefined>, name: string): boolean {
+	if (process.platform !== "win32") return env[name] === "1";
+	return Object.entries(env).some(([key, value]) => value === "1" && key.toUpperCase() === name);
+}
+
 export function prepareSpawnChildHostLaunch(
 	broker: Broker,
 	input: {
@@ -2015,8 +2023,19 @@ export function prepareSpawnChildHostLaunch(
 		argv: [cmd.file, ...cmd.args],
 		inheritedEnv,
 		env: {
-			// The Broker's ambient opt-ins cannot authorize delivery for a parent-backed child.
-			...(input.inheritedContext ? { GJC_NOTIFY: "off", GJC_NOTIFICATIONS: "0" } : {}),
+			// Forward only restrictions from the filtered broker environment, never ambient opt-ins.
+			...(input.inheritedContext
+				? {
+						GJC_NOTIFY: "off",
+						GJC_NOTIFICATIONS: "0",
+						...(hasRestriction(inherited, "GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN")
+							? { GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN: "1" }
+							: {}),
+						...(hasRestriction(inherited, "GJC_DISABLE_PROJECT_PLUGINS")
+							? { GJC_DISABLE_PROJECT_PLUGINS: "1" }
+							: {}),
+					}
+				: {}),
 			GJC_AGENT_DIR: broker.settings.agentDir,
 			GJC_CODING_AGENT_DIR: broker.settings.agentDir,
 			GJC_SESSION_ID: childId,
@@ -6462,8 +6481,10 @@ export async function prepareBrokerLaunchWorktree(
 		signal,
 		deadlineAt: opts.deadlineAt,
 		now: Date.now,
+		suppressGitFilters: true,
 	});
 	try {
+		if (receipt.created && !receipt.reused) recordClaimDependencyOutput(plan, { suppressGitFilters: true });
 		const dependencyDeadlineAt = Date.now() + DEFAULT_DEPENDENCY_PREPARATION_TIMEOUT_MS;
 		const depHook = ensureReusableNodeModulesForTest;
 		if (depHook) {
@@ -6476,7 +6497,16 @@ export async function prepareBrokerLaunchWorktree(
 			});
 		}
 	} catch (error) {
-		if (receipt.created && !receipt.reused) removeOwnedLaunchWorktree(plan, receipt);
+		if (receipt.created && !receipt.reused) {
+			reconcileInterruptedLaunchWorktree(
+				plan,
+				{
+					existedBefore: false,
+					branchExistedBefore: plan.branchName !== null && !receipt.createdBranch,
+				},
+				{ suppressGitFilters: true },
+			);
+		}
 		throw error;
 	}
 	return receipt;
@@ -6484,7 +6514,7 @@ export async function prepareBrokerLaunchWorktree(
 
 async function preparePlannedWorktree(
 	plan: GjcLaunchWorktreePlan,
-	opts: { signal: AbortSignal; deadlineAt: number; now: () => number },
+	opts: { signal: AbortSignal; deadlineAt: number; now: () => number; suppressGitFilters?: boolean },
 ): Promise<SessionLifecycleWorktreeReceipt> {
 	const hooked = ensureLaunchWorktreeForTest;
 	if (hooked) {
@@ -6497,6 +6527,7 @@ async function preparePlannedWorktree(
 		signal: opts.signal,
 		deadlineAt: opts.deadlineAt,
 		now: opts.now,
+		...(opts.suppressGitFilters ? { suppressGitFilters: true } : {}),
 	});
 	if (!prepared.enabled || path.resolve(prepared.worktreePath) !== path.resolve(plan.worktreePath))
 		throw new Error("Lifecycle worktree preparation did not preserve the durable worktree identity.");
@@ -7431,8 +7462,7 @@ async function releaseIdleHost(
 		});
 	const check = (current: IndexedSession | undefined): BrokerResponse | undefined => {
 		if (
-			!current ||
-			!current.live ||
+			!current?.live ||
 			current.terminal ||
 			current.terminalUncertain ||
 			current.ephemeral ||
@@ -9049,6 +9079,13 @@ async function executeLifecycleResponse(
 						retainedArtifactNamespaceIsScrubbed(aliasPath),
 				),
 			);
+		const verifyArtifactQuarantineAliasesAreAbsent = (): void => {
+			if (!artifactQuarantineAliasesAreAbsent(false))
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Authorized artifact quarantine alias reappeared before transcript deletion",
+				);
+		};
 		const retainedArtifactReplayHasNoSideAuthority = [
 			cleanupTarget.retainedArtifactsSuccessorPath,
 			cleanupTarget.retainedArtifactsPlaceholderPath,
@@ -9250,6 +9287,8 @@ async function executeLifecycleResponse(
 				deleted = await validated.storage.deleteSessionVerified(
 					{ ...cleanupTarget, ...storageOwnerFields() },
 					validated.inspectProtocol,
+					verifyArtifactQuarantineAliasesAreAbsent,
+					retainedArtifactNamespaceIsScrubbed,
 				);
 			}
 		} catch (error) {
@@ -9424,6 +9463,8 @@ async function executeLifecycleResponse(
 						artifactsRemoved: true,
 					},
 					validated.inspectProtocol,
+					verifyArtifactQuarantineAliasesAreAbsent,
+					retainedArtifactNamespaceIsScrubbed,
 				);
 			} catch (error) {
 				if (error instanceof Error && error.message.startsWith("task_artifact_owner_"))

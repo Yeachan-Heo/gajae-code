@@ -696,6 +696,7 @@ async function markManagedGatewayCredentialFailure(
 			await storage.markUsageLimitReachedMatching(model.provider, apiKey, {
 				retryAfterMs: trigger.retryAfterMs,
 				modelId: model.id,
+				cause: "credential_rejection",
 			});
 		} else {
 			return;
@@ -745,6 +746,7 @@ async function markUnmanagedGatewayCredentialModelFailure(
 		await storage.markUsageLimitReachedMatching(model.provider, apiKey, {
 			retryAfterMs: trigger.retryAfterMs,
 			modelId: model.id,
+			cause: "credential_rejection",
 		});
 		logger.debug("auth-gateway recorded credential model rejection", {
 			format,

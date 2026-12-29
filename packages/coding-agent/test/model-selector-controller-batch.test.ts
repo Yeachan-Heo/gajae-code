@@ -27,6 +27,7 @@ import type {
 	AgentSessionProfileInstalledOverrideState,
 	ModelSelectionRollbackDurableState,
 } from "../src/session/agent-session";
+import { createMainRootStub } from "./helpers/main-root-stub";
 import { loadTestTheme } from "./helpers/test-theme";
 
 let testTheme = await loadTestTheme();
@@ -237,6 +238,12 @@ function createControllerContext(options: { settings?: Settings } = {}) {
 		notifyConfigChanged: vi.fn(async () => {}),
 		restoreComposer: vi.fn(),
 	};
+	(ctx as unknown as { mainRoot: unknown }).mainRoot = createMainRootStub({
+		editor: ctx.editor,
+		editorContainer: ctx.editorContainer,
+		ui: ctx.ui,
+		getRestoreComposer: () => ctx.restoreComposer,
+	});
 	return {
 		ctx,
 		settings,
@@ -602,6 +609,56 @@ describe("SelectorController model batch assignments", () => {
 		expect(settings.get("task.agentModelOverrides")).toEqual({
 			executor: "provider-a/original-executor:low",
 		});
+	});
+
+	test("assignment failure rollback preserves sibling role tokens and replacement ownership", async () => {
+		const settings = Settings.isolated();
+		const defaultToken = Symbol("default");
+		const imageToken = Symbol("sibling-image");
+		const executorToken = Symbol("executor");
+		const architectToken = Symbol("sibling-architect");
+		settings.override(
+			"modelRoles",
+			{ default: "provider-a/original-default:medium", image: "provider-a/original-image" },
+			Symbol("roles"),
+			{
+				claimedKeys: ["default", "image"],
+				claimOmissions: true,
+				entryRevisions: new Map([
+					["default", defaultToken],
+					["image", imageToken],
+				]),
+			},
+		);
+		settings.override(
+			"task.agentModelOverrides",
+			{ executor: "provider-a/original-executor:low", architect: "provider-a/original-architect" },
+			Symbol("agent-roles"),
+			{
+				claimedKeys: ["executor", "architect"],
+				claimOmissions: true,
+				entryRevisions: new Map([
+					["executor", executorToken],
+					["architect", architectToken],
+				]),
+			},
+		);
+		const rolesReplacement = settings.getOverrideReplacementRevision("modelRoles");
+		const agentsReplacement = settings.getOverrideReplacementRevision("task.agentModelOverrides");
+		const { ctx } = createControllerContext({ settings });
+		vi.spyOn(settings, "commitAtomicBatchWithCurrent").mockRejectedValueOnce(new Error("role write failed"));
+		const selector = await openReadySelector(ctx);
+
+		selectMenuAction(selector, 7);
+		await settleSelectorInput();
+
+		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("role write failed"));
+		expect(settings.getOverrideEntryRevision("modelRoles", "default")).toBe(defaultToken);
+		expect(settings.getOverrideEntryRevision("modelRoles", "image")).toBe(imageToken);
+		expect(settings.getOverrideEntryRevision("task.agentModelOverrides", "executor")).toBe(executorToken);
+		expect(settings.getOverrideEntryRevision("task.agentModelOverrides", "architect")).toBe(architectToken);
+		expect(settings.getOverrideReplacementRevision("modelRoles")).toBe(rolesReplacement);
+		expect(settings.getOverrideReplacementRevision("task.agentModelOverrides")).toBe(agentsReplacement);
 	});
 
 	test("restores a model-less session when all-target assignment fails", async () => {

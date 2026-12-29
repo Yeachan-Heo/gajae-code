@@ -33,6 +33,7 @@ import {
 	validateAutoroutingSetup,
 } from "../../config/autorouting-contract";
 import type { BillingPath } from "../../config/billing-path";
+import { isImageRoleCapableModel } from "../../config/image-model-capability";
 import {
 	getProxyRoutableProviders,
 	inspectProxyProviderId,
@@ -67,11 +68,17 @@ import {
 	resolveModelRoleValue,
 	type ScopedModelSelection,
 } from "../../config/model-resolver";
+import { type DefaultModelRoleView, resolveDefaultModelRoleView } from "../../config/model-role-view";
 import { type ModelSelectorValue, normalizeModelSelectorValue, selectorHead } from "../../config/model-selector-value";
 import type { ModelProfileConfig } from "../../config/models-config-schema";
 import { getProviderAuthHealth } from "../../config/provider-auth-health";
 import { compareRankedProviders, type ProviderAuthState } from "../../config/provider-ranking";
-import type { RawSettings, Settings, SettingsAtomicPatch } from "../../config/settings";
+import {
+	publishRoleOverrideMap,
+	type RawSettings,
+	type Settings,
+	type SettingsAtomicPatch,
+} from "../../config/settings";
 import { type ThemeColor, theme } from "../../modes/theme/theme";
 import type { RoutingSettingsPreview } from "../../sdk/routing-settings";
 import { formatModelOnboardingInlineHint } from "../../setup/model-onboarding-guidance";
@@ -647,6 +654,8 @@ export class ModelSelectorComponent extends Container {
 	#configuredDefaultChain?: readonly string[];
 	/** Saved session default chain shown and edited as the non-profile /model default. */
 	#sessionDefaultChain?: readonly string[];
+	/** Effective-vs-saved default-role view computed by the session owner. */
+	#defaultRoleView?: DefaultModelRoleView;
 	#isFastForProvider: (provider?: string, supportsServiceTier?: boolean) => boolean = () => false;
 	#isFastForSubagentProvider: (provider?: string, supportsServiceTier?: boolean) => boolean = () => false;
 	#isCurrentModelFastModeActive: () => boolean = () => false;
@@ -753,6 +762,8 @@ export class ModelSelectorComponent extends Container {
 			configuredDefaultChain?: readonly string[];
 			/** Saved session default model chain shown by /model. */
 			sessionDefaultChain?: readonly string[];
+			/** Effective-vs-saved default-role view; takes precedence over raw chains. */
+			defaultRoleView?: DefaultModelRoleView;
 			smartRoutingPreview?: (draft: AutoroutingSetup) => RoutingSettingsPreview;
 			smartRoutingDiscardPreview?: (preview: RoutingSettingsPreview) => void;
 			smartRoutingStateUnknown?: () => boolean;
@@ -801,6 +812,7 @@ export class ModelSelectorComponent extends Container {
 		this.#activeModelProfile = options?.activeModelProfile;
 		this.#configuredDefaultChain = options?.configuredDefaultChain;
 		this.#sessionDefaultChain = options?.sessionDefaultChain;
+		this.#defaultRoleView = options?.defaultRoleView;
 		this.#isFastForProvider = options?.isFastForProvider ?? (() => false);
 		this.#isFastForSubagentProvider = options?.isFastForSubagentProvider ?? (() => false);
 		this.#isUltrafastForProvider = options?.isUltrafastForProvider ?? (() => false);
@@ -1029,8 +1041,45 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#savedDefaultChain(): readonly string[] | undefined {
+		if (this.#defaultRoleView) {
+			return this.#defaultRoleView.savedChain.length > 0 ? this.#defaultRoleView.savedChain : undefined;
+		}
 		const chain = this.#activeModelProfile ? this.#configuredDefaultChain : this.#sessionDefaultChain;
 		return chain?.length ? chain : undefined;
+	}
+
+	#currentDefaultRoleView(): DefaultModelRoleView {
+		if (this.#defaultRoleView) return this.#defaultRoleView;
+		return resolveDefaultModelRoleView({
+			savedChain: this.#savedDefaultChain(),
+			settings: this.#settings,
+			modelRegistry: this.#modelRegistry,
+			credentialSessionId: this.#authSessionId,
+			activeModelProfile: this.#activeModelProfile,
+			liveModel: this.#currentModel,
+			liveThinkingLevel: this.#currentThinkingLevel,
+		});
+	}
+
+	/**
+	 * Re-resolve the stored default-role view against the current model catalog.
+	 * The view is a resolution snapshot too: a catalog change can make a saved
+	 * default model available or unavailable, and keeping the old snapshot would
+	 * leave the DEFAULT row stale while other role bindings refresh.
+	 */
+	#refreshDefaultRoleView(): void {
+		const view = this.#defaultRoleView;
+		if (!view) return;
+		this.#defaultRoleView = resolveDefaultModelRoleView({
+			savedChain: view.savedChain,
+			settings: this.#settings,
+			modelRegistry: this.#modelRegistry,
+			credentialSessionId: this.#authSessionId,
+			activeModelProfile: this.#activeModelProfile,
+			liveModel: this.#currentModel,
+			liveThinkingLevel: this.#currentThinkingLevel,
+			fallbackActive: view.relation === "fallback",
+		});
 	}
 
 	#effectiveRoleChain(role: ModelRoleTarget): string[] {
@@ -1081,9 +1130,7 @@ export class ModelSelectorComponent extends Container {
 				? this.#scopedModels.map(scoped => scoped.model)
 				: this.#modelRegistry.getAvailable(this.#authSessionId);
 		return models.filter(model =>
-			role.name === "image"
-				? (model.output?.includes("image") ?? false)
-				: !model.output || model.output.includes("text"),
+			role.name === "image" ? isImageRoleCapableModel(model) : !model.output || model.output.includes("text"),
 		);
 	}
 
@@ -1095,6 +1142,7 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#loadRoleModels(): RoleAssignments {
+		this.#refreshDefaultRoleView();
 		const roles: RoleAssignments = {};
 		const allModels = this.#modelRegistry.getAll(this.#authSessionId);
 		const matchPreferences = { usageOrder: this.#settings.getStorage()?.getModelUsageOrder() };
@@ -1168,6 +1216,7 @@ export class ModelSelectorComponent extends Container {
 			activeModelProfile?: string;
 			configuredDefaultChain?: readonly string[];
 			sessionDefaultChain?: readonly string[];
+			defaultRoleView?: DefaultModelRoleView;
 		} = {},
 	): void {
 		if ("currentModel" in options) this.#currentModel = options.currentModel;
@@ -1175,6 +1224,7 @@ export class ModelSelectorComponent extends Container {
 		if ("activeModelProfile" in options) this.#activeModelProfile = options.activeModelProfile;
 		if ("configuredDefaultChain" in options) this.#configuredDefaultChain = options.configuredDefaultChain;
 		if ("sessionDefaultChain" in options) this.#sessionDefaultChain = options.sessionDefaultChain;
+		if ("defaultRoleView" in options) this.#defaultRoleView = options.defaultRoleView;
 		this.#refreshCatalogView();
 	}
 
@@ -1534,13 +1584,16 @@ export class ModelSelectorComponent extends Container {
 			invalidate() {},
 			render: width => {
 				const pickingRole =
-					this.#getActiveTabId() === ROLES_TAB
+					this.#viewMode === "models" && this.#getActiveTabId() === ROLES_TAB
 						? undefined
 						: (this.#assigningRole ?? this.#roleEditRequest?.role.name);
 				const displayedPickingRole = pickingRole ? cleanRoleText(pickingRole) : undefined;
 				const title = this.#temporaryOnly ? "Session model" : "Models";
 				const presetLabel = this.#getActivePresetLabel();
 				const preset = presetLabel ? ` · Preset: ${presetLabel}` : "";
+				const categoryLabel = this.#headerCategoryLabel();
+				const styledCategoryLabel =
+					this.#rolesFirst && !this.#wideBrowser ? theme.bold(theme.fg("accent", categoryLabel)) : categoryLabel;
 				if (displayedPickingRole) {
 					const target = GJC_MODEL_ASSIGNMENT_TARGET_IDS.find(id => id === pickingRole);
 					const badge = target ? roleBadge(target) : makeInvertedBadge(displayedPickingRole, "muted");
@@ -1555,12 +1608,12 @@ export class ModelSelectorComponent extends Container {
 						index === 0 ? "primary model" : `${pickingRole === "image" ? "alternative" : "retry"} ${index}`;
 					return [
 						truncateToWidth(`${assignment}${slot}`, width),
-						truncateToWidth(`${this.#getActiveTab().label}${theme.fg("dim", preset)}`, width),
+						truncateToWidth(`${styledCategoryLabel}${theme.fg("dim", preset)}`, width),
 					];
 				}
 				return [
 					truncateToWidth(
-						`${theme.fg("accent", title)} · ${this.#getActiveTab().label}${theme.fg("dim", preset)}`,
+						`${theme.fg("accent", title)} · ${styledCategoryLabel}${theme.fg("dim", preset)}`,
 						width,
 					),
 				];
@@ -1655,10 +1708,14 @@ export class ModelSelectorComponent extends Container {
 		let body: string[];
 
 		if (this.#viewMode === "presets") {
+			const headerLines = wide
+				? []
+				: this.#headerContainer.render(bodyWidth).map(line => truncateToWidth(line, bodyWidth));
+			if (!wide && headerLines.length === 0) headerLines.push("");
 			const frameFooter = [...scopeLines, ...browseHintLines];
-			const paneHeight = Math.max(0, bodyHeight - frameFooter.length);
+			const paneHeight = Math.max(0, bodyHeight - frameFooter.length - headerLines.length);
 			const paneLines = this.#renderPresetPane(bodyWidth, paneHeight);
-			body = [...scopeLines, ...paneLines, ...browseHintLines];
+			body = [...headerLines, ...scopeLines, ...paneLines, ...browseHintLines];
 		} else {
 			const headerLines = this.#headerContainer.render(bodyWidth).map(line => truncateToWidth(line, bodyWidth));
 			if (headerLines.length === 0) headerLines.push("");
@@ -1719,7 +1776,8 @@ export class ModelSelectorComponent extends Container {
 	#renderModelHintLines(width: number): string[] {
 		const picking = this.#assigningRole || this.#roleEditRequest;
 		const tokens = [
-			...(this.#wideBrowser ? ["← Browse", "Tab/Shift+Tab next/prev"] : ["←/→ category", "Tab next category"]),
+			...(this.#wideBrowser ? ["← Browse"] : ["←/→ category"]),
+			"Tab/Shift+Tab next/prev",
 			"↑↓ move",
 			"Enter assign",
 			`Esc ${picking ? "back" : "cancel"}`,
@@ -1745,7 +1803,7 @@ export class ModelSelectorComponent extends Container {
 		const entries: Array<
 			{ kind: "header"; label: string } | { kind: "item"; index: number; label: string; available: boolean }
 		> = [
-			{ kind: "header", label: "Browse" },
+			{ kind: "header", label: "Scopes" },
 			...categories.map(({ item, index }) => ({
 				kind: "item" as const,
 				index,
@@ -1888,8 +1946,13 @@ export class ModelSelectorComponent extends Container {
 				theme.fg("dim", truncateToWidth("Image: skip unavailable models only; no retry on request failure", width)),
 			);
 		}
-		const hintLines = this.#browseFocused ? [] : this.#renderRoleHintLines(width, image);
-		const hintReserve = Math.min(hintLines.length, Math.max(0, paneHeight - 1 - tail.length - 3));
+		const hintSections = this.#browseFocused
+			? { advanced: [], primary: [] }
+			: this.#renderRoleHintLines(width, image);
+		const hintCount = hintSections.advanced.length + hintSections.primary.length;
+		const maxHintLines = Math.max(0, paneHeight - 1 - tail.length - 1);
+		const preferredHintReserve = Math.min(hintCount, Math.max(0, paneHeight - 1 - tail.length - 3));
+		const hintReserve = Math.max(preferredHintReserve, Math.min(hintSections.primary.length, maxHintLines));
 		const rowsBudget = Math.max(1, paneHeight - 1 - tail.length - hintReserve);
 		let visibleRows = Math.min(rows.length, rowsBudget);
 		let indicator = "";
@@ -1909,7 +1972,20 @@ export class ModelSelectorComponent extends Container {
 		}
 		if (indicator) lines.push(indicator);
 		lines.push(...tail);
-		return this.#padPaneLines(lines, paneHeight, width, hintLines);
+		// Keep the entire primary keymap visible before any advanced hints; only
+		// clip it when the pane cannot even hold the primary keymap with one row.
+		const availableHintLines = Math.max(0, paneHeight - lines.length);
+		let visibleHintLines: string[];
+		if (availableHintLines >= hintSections.primary.length) {
+			const advancedBudget = availableHintLines - hintSections.primary.length;
+			visibleHintLines = [
+				...hintSections.advanced.slice(Math.max(0, hintSections.advanced.length - advancedBudget)),
+				...hintSections.primary,
+			];
+		} else {
+			visibleHintLines = hintSections.primary.slice(0, availableHintLines);
+		}
+		return this.#padPaneLines(lines, paneHeight, width, visibleHintLines);
 	}
 
 	#renderRoleRow({ role, index }: ModelRoleRow, selected: boolean, width: number): string {
@@ -1934,11 +2010,10 @@ export class ModelSelectorComponent extends Container {
 		return truncateToWidth(`${gutter}${badge}${pad}${label}`, width);
 	}
 
-	#renderRoleHintLines(width: number, image: boolean): string[] {
-		const tokens = [
-			...(this.#wideBrowser ? ["← Browse", "Tab/Shift+Tab next/prev"] : ["←/→ category", "Tab next category"]),
-			"↑↓ move",
-			"Enter pick",
+	#renderRoleHintLines(width: number, image: boolean): { advanced: string[]; primary: string[] } {
+		const advanced = [
+			...(this.#wideBrowser ? ["← Browse"] : ["←/→ category"]),
+			"Tab/Shift+Tab next/prev",
 			image ? "f add alternative" : "f add retry",
 			"t thinking",
 			"x clear",
@@ -1946,11 +2021,12 @@ export class ModelSelectorComponent extends Container {
 			"c cycle membership",
 			"l compaction limit",
 			"n new role",
-			"F2 presets",
-			"Esc cancel",
-			"Type to search all",
 		];
-		return this.#wrapHintText(tokens.join(" · "), width);
+		const primary = ["Enter pick", "F2 presets", "Esc cancel", "↑↓ move", "Type to search all"];
+		return {
+			advanced: this.#wrapHintText(advanced.join(" · "), width),
+			primary: this.#wrapHintText(primary.join(" · "), width),
+		};
 	}
 
 	#wrapHintText(text: string, width: number): string[] {
@@ -2180,11 +2256,11 @@ export class ModelSelectorComponent extends Container {
 	#syncRoleRuntimeOverride(role: ModelRoleTarget, value: ModelSelectorValue | undefined): void {
 		const overrides = this.#settings.getOverride(role.path);
 		if (!overrides || typeof overrides !== "object" || Array.isArray(overrides)) return;
-		if (role.path === "modelRoles" && !Object.hasOwn(overrides, role.name)) return;
+		if (value !== undefined && role.path === "modelRoles" && !Object.hasOwn(overrides, role.name)) return;
 		const next: Record<string, ModelSelectorValue> = { ...(overrides as Record<string, ModelSelectorValue>) };
 		if (value !== undefined) next[role.name] = value;
 		else delete next[role.name];
-		this.#settings.override(role.path, next);
+		publishRoleOverrideMap(this.#settings, role.path, next, [role.name]);
 	}
 
 	#commitRoleChain(
@@ -2510,8 +2586,8 @@ export class ModelSelectorComponent extends Container {
 		let baseModels = this.#allModels;
 		let baseCanonicalModels = this.#canonicalModels;
 		if (this.#imageRoleFilter) {
-			baseModels = baseModels.filter(m => m.model.output?.includes("image") ?? false);
-			baseCanonicalModels = baseCanonicalModels.filter(m => m.model.output?.includes("image") ?? false);
+			baseModels = baseModels.filter(m => isImageRoleCapableModel(m.model));
+			baseCanonicalModels = baseCanonicalModels.filter(m => isImageRoleCapableModel(m.model));
 		} else {
 			// When not filtering for image role, exclude image-only models from chat selection.
 			// Image-only models have output: ["image"] and should not appear in ordinary chat.
@@ -3308,6 +3384,16 @@ export class ModelSelectorComponent extends Container {
 		this.#requestRender();
 	}
 
+	#headerCategoryLabel(): string {
+		if (this.#rolesFirst && (this.#viewMode === "presets" || !this.#wideBrowser)) {
+			const items = this.#browseItems();
+			const active = items[this.#browseIndex(items)];
+			if (active) return active.label;
+			if (this.#viewMode === "presets") return "Presets";
+		}
+		return this.#getActiveTab().label;
+	}
+
 	#getActivePresetLabel(): string | undefined {
 		if (this.#activeModelProfile) {
 			const profile = this.#getProfileByName(this.#activeModelProfile);
@@ -3339,9 +3425,19 @@ export class ModelSelectorComponent extends Container {
 		}
 		if (parts.length > 0) lines.push(theme.fg("muted", `Current: ${parts.join(" · ")}`));
 		for (const role of PROFILE_ROLE_PREVIEW_ORDER) {
+			const label = GJC_MODEL_ASSIGNMENT_TARGETS[role].tag ?? role.toUpperCase();
+			if (role === "default") {
+				const view = this.#currentDefaultRoleView();
+				if (view.savedHead !== undefined) {
+					const formatted = this.#formatDefaultRoleLabel(view, 200);
+					if (formatted) {
+						lines.push(theme.fg("dim", `  ${label}: ${formatted}`));
+						continue;
+					}
+				}
+			}
 			const assigned = this.#roles[role];
 			if (!assigned) continue;
-			const label = GJC_MODEL_ASSIGNMENT_TARGETS[role].tag ?? role.toUpperCase();
 			lines.push(
 				theme.fg("dim", `  ${label}: ${this.#formatAssignedModelLabel(assigned.model, assigned.thinkingLevel)}`),
 			);
@@ -3371,6 +3467,51 @@ export class ModelSelectorComponent extends Container {
 		if (thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit) {
 			const effort = `(${getThinkingLevelMetadata(thinkingLevel, model).label})`;
 			label += ` ${color ? theme.fg("dim", effort) : effort}`;
+		}
+		const billing = this.#billingPathForModel(model)?.label;
+		if (billing) label += ` ${color ? theme.fg("warning", `[${billing}]`) : `[${billing}]`}`;
+		return truncateToWidth(label, maxWidth);
+	}
+
+	#formatSavedDefaultValue(view: DefaultModelRoleView): string | undefined {
+		const prefix = this.#activeModelProfile ? "preset" : "saved";
+		if (view.savedModel) {
+			if (view.relation === "thinking") {
+				const savedLevel = view.savedThinkingLevel ?? ThinkingLevel.Inherit;
+				return `${prefix}: ${getThinkingLevelMetadata(savedLevel, view.savedModel).label}`;
+			}
+			const savedSelector = `${sanitizeText(view.savedModel.provider)}/${sanitizeText(view.savedModel.id)}`;
+			if (view.savedThinkingLevel !== undefined) {
+				return `${prefix}: ${savedSelector} (${getThinkingLevelMetadata(view.savedThinkingLevel, view.savedModel).label})`;
+			}
+			return `${prefix}: ${savedSelector}`;
+		}
+		if (!view.savedHead) return undefined;
+		const raw = cleanRoleText(view.savedHead).replace(/\s+/g, " ").trim();
+		return `${prefix}: ${raw} (unavailable)`;
+	}
+
+	#formatDefaultRoleLabel(view: DefaultModelRoleView, maxWidth: number, color?: ThemeColor): string | undefined {
+		const model = view.displayModel;
+		if (!model) return undefined;
+		const provider = sanitizeText(model.provider).replace(/\s+/g, " ").trim();
+		const id = sanitizeText(model.id).replace(/\s+/g, " ").trim();
+		let label = color ? theme.fg("dim", `${provider}/`) + theme.fg(color, id) : `${provider}/${id}`;
+		const details: string[] = [];
+		const thinkingLevel = view.displayThinkingLevel;
+		if (thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit) {
+			details.push(getThinkingLevelMetadata(thinkingLevel, model).label);
+		}
+		if (view.relation === "fallback" || view.relation === "temporary") {
+			details.push(view.relation);
+		}
+		if (view.relation === "thinking" || view.relation === "fallback" || view.relation === "temporary") {
+			const savedValue = this.#formatSavedDefaultValue(view);
+			if (savedValue) details.push(savedValue);
+		}
+		if (details.length > 0) {
+			const detail = `(${details.join(", ")})`;
+			label += ` ${color ? theme.fg("dim", detail) : detail}`;
 		}
 		const billing = this.#billingPathForModel(model)?.label;
 		if (billing) label += ` ${color ? theme.fg("warning", `[${billing}]`) : `[${billing}]`}`;
@@ -3792,7 +3933,7 @@ export class ModelSelectorComponent extends Container {
 		}
 		tokens.push("↑↓ move");
 		if (this.#rolesFirst && this.#wideBrowser && row?.kind !== "group") tokens.push("← Browse");
-		tokens.push(this.#wideBrowser ? "Tab/Shift+Tab next/prev" : "Tab browse", "Type to search", "Esc back");
+		tokens.push("Tab/Shift+Tab next/prev", "Type to search", "Esc back");
 		return this.#wrapHintText(tokens.join(" · "), width);
 	}
 
@@ -4234,6 +4375,19 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#formatRoleBindingFor(role: ModelRoleTarget, maxWidth = ROLE_BINDING_MAX_WIDTH, color?: ThemeColor): string {
+		if (role.path === "modelRoles" && role.name === "default") {
+			const view = this.#currentDefaultRoleView();
+			if (this.#defaultRoleView !== undefined || view.savedHead !== undefined) {
+				if (view.displayModel !== undefined) {
+					const formatted = this.#formatDefaultRoleLabel(view, maxWidth, color);
+					if (formatted) return formatted;
+				}
+				if (view.savedHead !== undefined) {
+					const displayed = truncateToWidth(cleanRoleText(view.savedHead).replace(/\s+/g, " ").trim(), maxWidth);
+					return `${displayed} (unavailable)`;
+				}
+			}
+		}
 		const savedSessionDefault =
 			role.path === "modelRoles" && role.name === "default" ? this.#savedDefaultChain() : undefined;
 		const configured =
@@ -4363,6 +4517,7 @@ export class ModelSelectorComponent extends Container {
 		this.#smartRoutingPanel = undefined;
 		const wasPresets = this.#viewMode === "presets";
 		this.#viewMode = "presets";
+		if (this.#rolesFirst) this.#updateTabBar();
 		this.#clampPresetCursor();
 		if (focusContent) this.#browseFocused = false;
 		this.#renderPresetLanding();
@@ -4527,6 +4682,26 @@ export class ModelSelectorComponent extends Container {
 			return;
 		}
 		if (!canBrowse) this.#browseFocused = false;
+		if (
+			this.#rolesFirst &&
+			!this.#wideBrowser &&
+			!this.#temporaryOnly &&
+			!this.#smartRoutingOnly &&
+			this.#newRoleName === undefined &&
+			!this.#presetScopeMenuOpen
+		) {
+			const tabCycle = matchesKey(keyData, "tab") || matchesKey(keyData, "shift+tab");
+			const arrowCycle =
+				this.#viewMode === "models" && (matchesKey(keyData, "left") || matchesKey(keyData, "right"));
+			if (tabCycle || arrowCycle) {
+				const forward = matchesKey(keyData, "tab") || matchesKey(keyData, "right");
+				this.#previewBrowseItem(this.#browseIndex() + (forward ? 1 : -1));
+				if (this.#viewMode === "models" && this.#getActiveProviderId()) {
+					this.#refreshSelectedProviderInBackground();
+				}
+				return;
+			}
+		}
 		if (
 			canBrowse &&
 			this.#newRoleName === undefined &&

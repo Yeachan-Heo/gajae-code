@@ -5,10 +5,12 @@ import {
 	Box,
 	type Component,
 	Container,
+	copyAnnotationsEnabled,
 	getImageDimensions,
 	Image,
 	ImageProtocol,
 	imageFallback,
+	isCursorNeutralImagePermittedInFallback,
 	isTerminalGraphicsFallbackActive,
 	Markdown,
 	registerAnimationCallback,
@@ -17,7 +19,6 @@ import {
 	sliceByColumn,
 	TERMINAL,
 	Text,
-	type TUI,
 	visibleWidth,
 } from "@gajae-code/tui";
 import { getProjectDir, logger, sanitizeText } from "@gajae-code/utils";
@@ -26,6 +27,7 @@ import { type EditRenderContext, getPerFileEditRenderArgs, getPerFileEditRenderC
 import { getEditRequestTargetInventory, orderedDistinctPaths } from "../../edit/streaming";
 import type { Theme } from "../../modes/theme/theme";
 import { theme } from "../../modes/theme/theme";
+import { taskCardStatus } from "../../task/render";
 import { BASH_DEFAULT_PREVIEW_LINES } from "../../tools/bash";
 import { EVAL_DEFAULT_PREVIEW_LINES } from "../../tools/eval";
 import {
@@ -52,16 +54,22 @@ import {
 import { toolRenderers } from "../../tools/renderers";
 import { safeSubsessionError } from "../../tools/subsession";
 import { WorkspaceConfinement } from "../../tools/workspace-confine";
-import { renderStatusLine, sanitizeStatusLineText } from "../../tui";
+import { Hasher, renderStatusLine } from "../../tui";
 import {
 	containsSixelSequence,
 	getSixelLineMask,
 	isSixelPassthroughEnabled,
 	sanitizeWithOptionalSixelPassthrough,
 } from "../../utils/sixel";
+import type { IrcObservationPresence } from "../irc-observation-presence";
 import { sanitizeStatusText } from "../shared";
 import type { InteractiveModeContext } from "../types";
 import { renderDiff } from "./diff";
+import {
+	type IrcToolCardPresentation,
+	ircSendAwaitsObservation,
+	resolveIrcToolCardPresentation,
+} from "./irc-send-card";
 
 const SGR_FINAL = 0x6d;
 
@@ -736,6 +744,146 @@ export function hubReceiptOptions(name: string, ctx: InteractiveModeContext): To
 	};
 }
 
+const MAX_LOGICAL_HASH_DEPTH = 32;
+const MAX_LOGICAL_HASH_NODES = 10_000;
+
+interface LogicalHashBudget {
+	remaining: number;
+}
+
+function hashLogicalValue(
+	hasher: Hasher,
+	value: unknown,
+	ancestors: Map<object, number>,
+	depth: number,
+	budget: LogicalHashBudget,
+): void {
+	if (budget.remaining <= 0) {
+		hasher.u32(18);
+		return;
+	}
+	budget.remaining -= 1;
+
+	if (value === undefined) {
+		hasher.u32(0);
+		return;
+	}
+	if (value === null) {
+		hasher.u32(1);
+		return;
+	}
+	switch (typeof value) {
+		case "boolean":
+			hasher.u32(2).bool(value);
+			return;
+		case "number":
+			hasher.u32(3).str(Object.is(value, -0) ? "-0" : String(value));
+			return;
+		case "bigint":
+			hasher.u32(4).str(value.toString());
+			return;
+		case "string":
+			hasher.u32(5).str(value);
+			return;
+		case "symbol":
+			hasher.u32(6).optional(value.description);
+			return;
+		case "function":
+			hasher.u32(7).str(value.name);
+			return;
+		case "object":
+			break;
+	}
+
+	const cycleDepth = ancestors.get(value);
+	if (cycleDepth !== undefined) {
+		hasher.u32(8).u32(cycleDepth);
+		return;
+	}
+	if (depth >= MAX_LOGICAL_HASH_DEPTH) {
+		hasher.u32(9);
+		return;
+	}
+
+	ancestors.set(value, depth);
+	try {
+		if (Array.isArray(value)) {
+			hasher.u32(10).u32(value.length);
+			for (let i = 0; i < value.length; i++) {
+				hashLogicalValue(hasher, value[i], ancestors, depth + 1, budget);
+			}
+			return;
+		}
+		if (value instanceof Date) {
+			const time = value.getTime();
+			hasher.u32(11).str(Number.isNaN(time) ? "NaN" : String(time));
+			return;
+		}
+		if (value instanceof RegExp) {
+			hasher.u32(12).str(value.source).str(value.flags);
+			return;
+		}
+		if (ArrayBuffer.isView(value)) {
+			const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+			hasher.u32(13).u32(bytes.byteLength).u64(Bun.hash.xxHash64(bytes));
+			return;
+		}
+		if (value instanceof ArrayBuffer) {
+			const bytes = new Uint8Array(value);
+			hasher.u32(14).u32(bytes.byteLength).u64(Bun.hash.xxHash64(bytes));
+			return;
+		}
+		if (value instanceof Map) {
+			hasher.u32(15).u32(value.size);
+			for (const [k, v] of value) {
+				hashLogicalValue(hasher, k, ancestors, depth + 1, budget);
+				hashLogicalValue(hasher, v, ancestors, depth + 1, budget);
+			}
+			return;
+		}
+		if (value instanceof Set) {
+			hasher.u32(16).u32(value.size);
+			for (const item of value) {
+				hashLogicalValue(hasher, item, ancestors, depth + 1, budget);
+			}
+			return;
+		}
+
+		const record = value as Record<string, unknown>;
+		const keys = Object.keys(record);
+		if (keys.length > 1) keys.sort();
+		hasher.u32(17).u32(keys.length);
+		for (let i = 0; i < keys.length; i++) {
+			const key = keys[i]!;
+			hasher.str(key);
+			hashLogicalValue(hasher, record[key], ancestors, depth + 1, budget);
+		}
+	} finally {
+		ancestors.delete(value);
+	}
+}
+
+interface CompletedRenderCache {
+	width: number;
+	logicalRevision: number;
+	theme: Theme;
+	expanded: boolean;
+	showImages: boolean;
+	graphicsFallbackActive: boolean;
+	cursorNeutralImagePermitted: boolean;
+	copyAnnotations: boolean;
+	hyperlinks: boolean;
+	imageProtocol: ImageProtocol | null;
+	sixelPassthrough: boolean;
+	lines: string[];
+}
+
+export interface ToolExecutionRenderHost {
+	requestRender(force?: boolean, source?: string): void;
+	getLiveTranscriptRowBudget?(): number;
+	readonly terminal?: { readonly columns?: number };
+}
+
 export interface ToolExecutionOptions {
 	showImages?: boolean; // default: true (only used if terminal supports images)
 	/** Effective app.session.observe binding, supplied by the owning UI. */
@@ -745,6 +893,10 @@ export interface ToolExecutionOptions {
 	editAllowFuzzy?: boolean;
 	/** Internal observer for visible asynchronous renderer mutations. */
 	onVisibleTranscriptMutation?: () => void;
+	/** Per-transcript IRC observation presence used to link send cards to blocks. */
+	ircObservationPresence?: IrcObservationPresence;
+	/** True for live-session sends whose relay observations may arrive after the tool result. */
+	ircSendLive?: boolean;
 }
 
 export function providerToolDisplayResult(acp: unknown, interrupted: boolean) {
@@ -798,6 +950,13 @@ export class ToolExecutionComponent extends Container {
 	#toolName: string;
 	#toolLabel: string;
 	#args: any;
+	#toolCallId?: string;
+	#ircObservationPresence?: IrcObservationPresence;
+	#ircObservationUnsubscribe?: () => void;
+	#ircCardMode: IrcToolCardPresentation["kind"] = "full";
+	#ircSendLive = false;
+	#ircObservationWaitReleased = false;
+	#ircAwaitsObservation = false;
 	#expanded = false;
 	#manuallyExpanded: boolean | undefined;
 	#showImages: boolean;
@@ -806,10 +965,10 @@ export class ToolExecutionComponent extends Container {
 	#editFuzzyThreshold: number | undefined;
 	#editAllowFuzzy: boolean | undefined;
 	#isPartial = true;
-	#deferredResult?: { start: Component; append: (start: Component) => void };
+	#callOnly = false;
 	#tool?: AgentTool;
 	#intentArgVisibility?: IntentArgumentVisibility;
-	#ui: TUI;
+	#ui: ToolExecutionRenderHost;
 	#cwd: string;
 	/** Set when `cwd` is beneath a confined session root; edit previews then read through its pinned walk. */
 	#confinement: WorkspaceConfinement | undefined;
@@ -853,6 +1012,8 @@ export class ToolExecutionComponent extends Container {
 		spinnerFrame?: number;
 		expanded: boolean;
 		isPartial: boolean;
+		isError?: boolean;
+		resultDetails?: unknown;
 		renderContext?: Record<string, unknown>;
 	} = {
 		expanded: false,
@@ -860,7 +1021,9 @@ export class ToolExecutionComponent extends Container {
 	};
 	#onVisibleTranscriptMutation?: () => void;
 	#visibleTranscriptChanged = false;
-	#visibleProjection = "";
+	#visibleProjection = 0n;
+	#logicalRevision = 0;
+	#completedRenderCache?: CompletedRenderCache;
 	#disposed = false;
 
 	constructor(
@@ -868,12 +1031,13 @@ export class ToolExecutionComponent extends Container {
 		args: any,
 		options: ToolExecutionOptions = {},
 		tool: AgentTool | undefined,
-		ui: TUI,
+		ui: ToolExecutionRenderHost,
 		cwd: string = getProjectDir(),
-		_toolCallId?: string,
+		toolCallId?: string,
 	) {
 		super();
 		this.#toolName = toolName;
+		this.#toolCallId = toolCallId;
 		this.#toolLabel = tool?.label ?? toolName;
 		this.#showImages = options.showImages ?? true;
 		this.#observerShortcut = options.observerShortcut;
@@ -881,6 +1045,16 @@ export class ToolExecutionComponent extends Container {
 		this.#editFuzzyThreshold = options.editFuzzyThreshold;
 		this.#editAllowFuzzy = options.editAllowFuzzy;
 		this.#onVisibleTranscriptMutation = options.onVisibleTranscriptMutation;
+		this.#ircObservationPresence = options.ircObservationPresence;
+		this.#ircSendLive = options.ircSendLive ?? false;
+		if (toolName === "irc" && this.#ircObservationPresence) {
+			this.#ircObservationUnsubscribe = this.#ircObservationPresence.subscribe(() => {
+				if (this.#disposed) return;
+				this.#updateDisplay();
+				this.#markVisibleMutationIfChanged(true);
+				this.#ui.requestRender();
+			});
+		}
 
 		this.#tool = tool;
 		this.#intentArgVisibility = intentArgumentVisibilityForParameters(tool?.parameters);
@@ -921,7 +1095,8 @@ export class ToolExecutionComponent extends Container {
 		void this.#runPreviewDiff();
 	}
 
-	updateArgs(args: any, _toolCallId?: string): void {
+	updateArgs(args: any, toolCallId?: string): void {
+		if (toolCallId !== undefined) this.#toolCallId = toolCallId;
 		const argsChanged = !Bun.deepEquals(this.#args, args);
 		if (!argsChanged && !this.#editMode) return;
 
@@ -1022,20 +1197,17 @@ export class ToolExecutionComponent extends Container {
 			isError?: boolean;
 		},
 		isPartial = false,
-		_toolCallId?: string,
+		toolCallId?: string,
 	): void {
+		if (toolCallId !== undefined) this.#toolCallId = toolCallId;
 		if (this.#isPartial === isPartial && Bun.deepEquals(this.#result, result)) return;
 		this.#textOutputCache = undefined;
 		this.#result = result;
 		this.#invalidateStaleKittyConversions();
 		this.#isPartial = isPartial;
-		if (!isPartial && this.#deferredResult) {
-			const { start, append } = this.#deferredResult;
-			this.#deferredResult = undefined;
-			append(start);
-		}
 		// When tool is complete, ensure args are marked complete so spinner stops
 		if (!isPartial) {
+			this.#callOnly = false;
 			this.#argsComplete = true;
 		}
 		this.#updateSpinnerAnimation();
@@ -1126,28 +1298,157 @@ export class ToolExecutionComponent extends Container {
 		}
 	}
 
-	#captureLogicalVisibleProjection(): string {
-		this.#suppressPreviewFloorCapture = true;
-		let rendered: string;
-		try {
-			rendered = this.render(10_000).join("\n");
-		} finally {
-			this.#suppressPreviewFloorCapture = false;
+	#hasCustomToolRenderer(): boolean {
+		return Boolean(this.#tool && (this.#tool.renderCall || this.#tool.renderResult));
+	}
+
+	#hasLiveCompletedDetails(): boolean {
+		const details = recordValue(this.#result?.details);
+		if (!details) return false;
+		if (this.#toolName === "task") {
+			const results = details.results;
+			const progress = details.progress;
+			return Array.isArray(progress) && progress.length > 0 && !(Array.isArray(results) && results.length > 0);
 		}
-		// The sticky-viewport source tracks semantic transcript output, not just
-		// the literal pixels. A result-first collapsed edit card intentionally
-		// hides in-flight diff previews, so preview resolution changes the
-		// rendered text by nothing — yet it is still semantic progress the
-		// viewport must re-anchor on (the preview becomes visible the moment the
-		// user expands, and downstream snapshot/replay keys off this revision).
-		// Fold a compact fingerprint of resolved-preview state into the logical
-		// projection so it advances independently of the sparse collapsed render.
+		if (this.#toolName === "subagent") {
+			const subagents = details.subagents;
+			if (!Array.isArray(subagents)) return false;
+			for (let i = 0; i < subagents.length; i++) {
+				const entry = recordValue(subagents[i]);
+				if (entry?.status === "running") return true;
+			}
+		}
+		return false;
+	}
+
+	#hashEditDiffPreview(hasher: Hasher): void {
 		const preview = this.#editDiffPreview;
-		if (!preview || preview.length === 0) return rendered;
-		const fingerprint = preview
-			.map(file => `${file.path}:${file.diff ? "1" : "0"}:${file.firstChangedLine ?? ""}:${file.error ? "1" : "0"}`)
-			.join("|");
-		return `${rendered}\u0000preview:${fingerprint}`;
+		if (!preview || preview.length === 0) {
+			hasher.u32(0);
+			return;
+		}
+		hasher.u32(preview.length);
+		for (let i = 0; i < preview.length; i++) {
+			const file = preview[i]!;
+			hasher.str(file.path);
+			hasher.optional(file.diff);
+			hasher.bool(file.firstChangedLine !== undefined);
+			if (file.firstChangedLine !== undefined) {
+				hasher.u32(file.firstChangedLine);
+			}
+			hasher.optional(file.error);
+		}
+	}
+
+	#captureLogicalVisibleProjection(): bigint {
+		const hasher = new Hasher();
+		if (this.#hasCustomToolRenderer()) {
+			// Custom third-party renderers can close over internal state independent of
+			// ToolExecutionComponent fields. Hash unpadded lines at the real terminal
+			// width without retaining the rendered strings.
+			const width = Math.max(1, this.#ui?.terminal?.columns || 80);
+			this.#suppressPreviewFloorCapture = true;
+			let lines: string[];
+			try {
+				lines = this.render(width);
+			} finally {
+				this.#suppressPreviewFloorCapture = false;
+			}
+			hasher.u32(lines.length);
+			for (let i = 0; i < lines.length; i++) {
+				hasher.str((lines[i] ?? "").trimEnd());
+			}
+			this.#hashEditDiffPreview(hasher);
+			return hasher.digest();
+		}
+
+		hasher
+			.str(this.#toolName)
+			.str(this.#toolLabel)
+			.str(this.#ircCardMode)
+			.bool(this.#ircAwaitsObservation)
+			.bool(this.#isPartial)
+			.bool(this.#callOnly)
+			.bool(this.#expanded)
+			.bool(this.#showImages)
+			.bool(this.#spinnerFrame !== undefined)
+			.u32(this.#spinnerFrame ?? 0)
+			.optional(this.#observerShortcut)
+			.optional(this.#parentAgentId)
+			.optional(this.#editMode)
+			.bool(isTerminalGraphicsFallbackActive())
+			.optional(TERMINAL.imageProtocol);
+
+		const ancestors = new Map<object, number>();
+		const argsBudget: LogicalHashBudget = { remaining: MAX_LOGICAL_HASH_NODES };
+
+		if (this.#editMode !== undefined && this.#editMode !== "vim" && !this.#result) {
+			const editArgs = recordValue(this.#args);
+			const firstEdit =
+				editArgs && Array.isArray(editArgs.edits) && editArgs.edits.length > 0
+					? recordValue(editArgs.edits[0])
+					: undefined;
+			const inventory = getEditRequestTargetInventory(this.#args, this.#editMode, {
+				isPartial: this.#isPartial,
+			});
+			hasher.u32(inventory.paths.length);
+			for (let i = 0; i < inventory.paths.length; i++) {
+				hasher.str(inventory.paths[i]!);
+			}
+			hasher.optional(
+				typeof editArgs?.op === "string"
+					? editArgs.op
+					: typeof firstEdit?.op === "string"
+						? firstEdit.op
+						: inventory.op,
+			);
+			if (this.#expanded) {
+				const rename =
+					typeof editArgs?.rename === "string"
+						? editArgs.rename
+						: typeof firstEdit?.rename === "string"
+							? firstEdit.rename
+							: typeof firstEdit?.move === "string"
+								? firstEdit.move
+								: inventory.rename;
+				hasher.optional(rename);
+				hasher.optional(inventory.parseError);
+				const hasResolvedPreview = Boolean(this.#editDiffPreview?.some(file => Boolean(file.diff || file.error)));
+				hasher.bool(hasResolvedPreview);
+				if (!hasResolvedPreview) {
+					hashLogicalValue(hasher, this.#args, ancestors, 0, argsBudget);
+				}
+			}
+		} else {
+			hashLogicalValue(hasher, this.#args, ancestors, 0, argsBudget);
+		}
+
+		// Fold resolved edit-preview state even when collapsed so semantic progress
+		// advances independently of the sparse collapsed header.
+		this.#hashEditDiffPreview(hasher);
+
+		if (!this.#callOnly && this.#result !== undefined) {
+			hasher.bool(true);
+			const resultBudget: LogicalHashBudget = { remaining: MAX_LOGICAL_HASH_NODES };
+			hashLogicalValue(hasher, this.#result, ancestors, 0, resultBudget);
+		} else {
+			hasher.bool(false);
+		}
+
+		if (this.#convertedImages.size > 0) {
+			const indices = [...this.#convertedImages.keys()].sort((a, b) => a - b);
+			hasher.u32(indices.length);
+			for (let i = 0; i < indices.length; i++) {
+				const index = indices[i]!;
+				const converted = this.#convertedImages.get(index);
+				if (!converted) continue;
+				hasher.u32(index).str(converted.mimeType).str(converted.source).str(converted.data);
+			}
+		} else {
+			hasher.u32(0);
+		}
+
+		return hasher.digest();
 	}
 
 	#markVisibleMutationIfChanged(notify = false): void {
@@ -1181,7 +1482,7 @@ export class ToolExecutionComponent extends Container {
 			this.#toolName === "task" &&
 			(this.#result?.details as { async?: { state?: string } } | undefined)?.async?.state === "running";
 		const isPartialTask = this.#isPartial && this.#toolName === "task" && !isBackgroundAsyncTask;
-		const needsSpinner = !this.#deferredResult && (isStreamingArgs || isPartialTask);
+		const needsSpinner = isStreamingArgs || isPartialTask;
 		if (needsSpinner && !this.#spinnerAnimation) {
 			this.#spinnerAnimation = registerAnimationCallback(() => {
 				if (this.#disposed) return;
@@ -1219,7 +1520,9 @@ export class ToolExecutionComponent extends Container {
 	override dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
-		this.#deferredResult = undefined;
+		this.#ircObservationUnsubscribe?.();
+		this.#ircObservationUnsubscribe = undefined;
+		this.#completedRenderCache = undefined;
 		this.#imageConversionGenerations.clear();
 		this.#imageConversionsInFlight.clear();
 		this.#convertedImages.clear();
@@ -1256,9 +1559,53 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	override render(width: number): string[] {
-		if (this.#deferredResult) return this.#deferredResult.start.render(width);
-		if (this.#displayBuiltWithGraphicsFallback !== isTerminalGraphicsFallbackActive()) {
+		if (this.#ircCardMode === "hidden") return [];
+		if (this.#ircCardMode === "compact") {
+			return this.#usesContentBox ? this.#contentBox.render(width) : this.#contentText.render(width);
+		}
+		const graphicsFallbackActive = isTerminalGraphicsFallbackActive();
+		if (this.#displayBuiltWithGraphicsFallback !== graphicsFallbackActive) {
 			this.#updateDisplay();
+		}
+		if (!this.#isPartial && !this.#hasCustomToolRenderer() && !this.#hasLiveCompletedDetails()) {
+			const cursorNeutralImagePermitted = isCursorNeutralImagePermittedInFallback();
+			const copyAnnotations = copyAnnotationsEnabled();
+			const hyperlinks = TERMINAL.hyperlinks;
+			const imageProtocol = TERMINAL.imageProtocol;
+			const sixelPassthrough = isSixelPassthroughEnabled();
+			const cached = this.#completedRenderCache;
+			if (
+				cached &&
+				cached.width === width &&
+				cached.logicalRevision === this.#logicalRevision &&
+				cached.theme === theme &&
+				cached.expanded === this.#expanded &&
+				cached.showImages === this.#showImages &&
+				cached.graphicsFallbackActive === graphicsFallbackActive &&
+				cached.cursorNeutralImagePermitted === cursorNeutralImagePermitted &&
+				cached.copyAnnotations === copyAnnotations &&
+				cached.hyperlinks === hyperlinks &&
+				cached.imageProtocol === imageProtocol &&
+				cached.sixelPassthrough === sixelPassthrough
+			) {
+				return cached.lines;
+			}
+			const lines = super.render(width);
+			this.#completedRenderCache = {
+				width,
+				logicalRevision: this.#logicalRevision,
+				theme,
+				expanded: this.#expanded,
+				showImages: this.#showImages,
+				graphicsFallbackActive,
+				cursorNeutralImagePermitted,
+				copyAnnotations,
+				hyperlinks,
+				imageProtocol,
+				sixelPassthrough,
+				lines,
+			};
+			return lines;
 		}
 		const lines = super.render(width);
 		if (!this.#isPartial) return lines;
@@ -1270,7 +1617,7 @@ export class ToolExecutionComponent extends Container {
 			budget === undefined || lines.length <= budget
 				? lines
 				: clipPartialToolLines(lines, budget, theme.fg("dim", " … "));
-		if (this.#result === undefined && !this.#deferredResult && !this.#suppressPreviewFloorCapture) {
+		if (this.#result === undefined && !this.#suppressPreviewFloorCapture) {
 			const key = this.#previewKey(width);
 			this.#previewFloorByWidth.set(key, rendered.length);
 		}
@@ -1279,12 +1626,8 @@ export class ToolExecutionComponent extends Container {
 
 	#liveTranscriptRowBudget(): number | undefined {
 		if (!this.#isPartial) return undefined;
-		const getBudget = (this.#ui as { getLiveTranscriptRowBudget?: () => number }).getLiveTranscriptRowBudget;
+		const getBudget = this.#ui.getLiveTranscriptRowBudget;
 		return typeof getBudget === "function" ? Math.max(1, getBudget.call(this.#ui)) : undefined;
-	}
-
-	#transcriptLabel(): string {
-		return sanitizeStatusLineText(this.#toolLabel);
 	}
 
 	#isCustomToolRenderer(): boolean {
@@ -1370,12 +1713,13 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	renderTranscriptStatus(width: number, rendered: readonly string[] = []): string[] {
+		if (this.#ircCardMode === "hidden") return [];
 		const lines = rendered.length > 0 ? [...rendered] : this.render(width);
 		if (this.#isCustomToolRenderer()) {
 			const firstNonEmpty = lines.find(line => Bun.stripANSI(line).trim().length > 0);
 			return [firstNonEmpty ?? lines[0] ?? ""];
 		}
-		if (this.#result === undefined) {
+		if (this.#result === undefined || this.#callOnly) {
 			this.#previewFloorByWidth.set(this.#previewKey(width), lines.length);
 			return lines;
 		}
@@ -1386,18 +1730,50 @@ export class ToolExecutionComponent extends Container {
 		return [...padding, ...clipped];
 	}
 
-	deferTranscriptResult(append: (start: Component) => void): void {
-		const label = this.#transcriptLabel();
-		const start: Component = {
-			render: width => [theme.fg("dim", truncateToWidth(`${label} started`, width))],
-			invalidate() {},
-		};
-		this.#deferredResult = { start, append };
-		this.stopAnimation();
+	moveToTranscriptTail(): void {
+		// Intervening output supersedes the old stream preview. Keep the
+		// command card until the result arrives; other cards retain their own progress.
+		if (this.#callOnly || !this.#isPartial || (this.#toolName !== "bash" && this.#toolName !== "eval")) return;
+		this.#callOnly = true;
+		if (this.#result) this.#updateDisplay();
+	}
+
+	/** Transfer the live snapshot, never the disposed component or its animation. */
+	restoreBackgroundProgress(previous: ToolExecutionComponent, jobId: string): boolean {
+		const result = previous.#result;
+		if (!previous.#isPartial || previous.#toolName !== this.#toolName || !result) return false;
+		const job = result.details?.async;
+		if (job?.state !== "running" || job.jobId !== jobId) return false;
+		this.updateResult(result, true);
+		return true;
 	}
 
 	isTranscriptSettled(): boolean {
-		return this.#deferredResult !== undefined || (!this.#isPartial && this.#result !== undefined);
+		if (this.#ircAwaitsObservation) return false;
+		// A background job's tool call has already returned, so its card keeps its
+		// transcript position even while progress updates keep it partial. Moving it
+		// below newer messages would hide that output behind the live tail.
+		const asyncState = (this.#result?.details as { async?: { state?: string } } | undefined)?.async?.state;
+		if (this.#isPartial && asyncState === "running") return true;
+		return !this.#isPartial && this.#result !== undefined;
+	}
+
+	/** Keep a live send card in place until late relay observations either arrive or are released. */
+	retainsTranscriptPosition(): boolean {
+		return this.#ircAwaitsObservation;
+	}
+
+	previewMayDisappear(): boolean {
+		if (this.#toolName !== "irc" || this.#ircCardMode === "hidden") return false;
+		const args = this.#args as Record<string, unknown> | undefined;
+		return args?.op === "send" && (this.#result === undefined || this.#isPartial || this.#ircAwaitsObservation);
+	}
+
+	settleIrcObservationWait(): void {
+		if (this.#disposed || !this.#ircAwaitsObservation) return;
+		this.#ircObservationWaitReleased = true;
+		this.#updateDisplay();
+		this.#markVisibleMutationIfChanged(true);
 	}
 
 	#hubHint(handle?: string): string {
@@ -1406,6 +1782,60 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	#updateDisplay(): void {
+		this.#logicalRevision += 1;
+		this.#completedRenderCache = undefined;
+		if (this.#toolName === "irc") {
+			const presentation = resolveIrcToolCardPresentation({
+				toolCallId: this.#toolCallId,
+				args: this.#args,
+				result: this.#result,
+				isPartial: this.#isPartial,
+				presence: this.#ircObservationPresence,
+			});
+			this.#ircCardMode = presentation.kind;
+			this.#ircAwaitsObservation =
+				this.#ircSendLive &&
+				!this.#ircObservationWaitReleased &&
+				ircSendAwaitsObservation({
+					args: this.#args,
+					result: this.#result,
+					isPartial: this.#isPartial,
+					presence: this.#ircObservationPresence,
+				});
+			if (presentation.kind === "hidden") {
+				this.#contentBox.clear();
+				this.#contentText.setText("");
+				this.#contentText.setCustomBgFn(undefined);
+				this.#displayBuiltWithGraphicsFallback = isTerminalGraphicsFallbackActive();
+				return;
+			}
+			if (presentation.kind === "compact") {
+				const phaseLabel =
+					presentation.phase === "awaiting-reply"
+						? "awaiting reply"
+						: presentation.phase === "broadcasting"
+							? "broadcasting"
+							: "sending";
+				const line = renderStatusLine(
+					{ icon: "pending", title: `IRC → ${presentation.recipient}`, meta: [phaseLabel] },
+					theme,
+				);
+				const bg = (text: string) => theme.bg("toolPendingBg", text);
+				if (this.#usesContentBox) {
+					this.#contentBox.setBgFn(bg);
+					this.#contentBox.clear();
+					this.#contentBox.addChild(new Text(line, 0, 0));
+				} else {
+					this.#contentText.setCustomBgFn(bg);
+					this.#contentText.setText(line);
+				}
+				this.#displayBuiltWithGraphicsFallback = isTerminalGraphicsFallbackActive();
+				return;
+			}
+		} else {
+			this.#ircCardMode = "full";
+			this.#ircAwaitsObservation = false;
+		}
 		if (this.#toolName === "subsession" && this.#args?.action === "spawn") {
 			const details: unknown = this.#result?.details;
 			const receipt = recordValue(details);
@@ -1469,18 +1899,30 @@ export class ToolExecutionComponent extends Container {
 			this.#displayBuiltWithGraphicsFallback = isTerminalGraphicsFallbackActive();
 			return;
 		}
-		// Set background based on state
-		const bgFn = this.#isPartial
-			? (text: string) => theme.bg("toolPendingBg", text)
-			: this.#result?.isError
-				? (text: string) => theme.bg("toolErrorBg", text)
-				: (text: string) => theme.bg("toolSuccessBg", text);
 
 		// Sync shared mutable render state for component closures
 		this.#renderState.expanded = this.#expanded;
 		this.#renderState.isPartial = this.#isPartial;
+		this.#renderState.isError = this.#result?.isError;
+		this.#renderState.resultDetails = this.#result?.details;
 		this.#renderState.spinnerFrame = this.#spinnerFrame;
 
+		const status =
+			this.#toolName === "task"
+				? taskCardStatus(this.#renderState)
+				: this.#isPartial
+					? "pending"
+					: this.#result?.isError
+						? "error"
+						: "success";
+		const bgFn = (text: string) => {
+			if (status === "info") return text;
+			return theme.bg(
+				status === "pending" ? "toolPendingBg" : status === "error" ? "toolErrorBg" : "toolSuccessBg",
+				text,
+			);
+		};
+		const callOnly = this.#callOnly;
 		// A call the loop rejected carries the loop's failure envelope in place of the
 		// tool's own details. A renderer owns only its own detail shape, so handing it
 		// the envelope either throws — leaving the TUI's bare `[render error: Box]`
@@ -1509,7 +1951,7 @@ export class ToolExecutionComponent extends Container {
 			this.#contentBox.clear();
 
 			// Render call component
-			const shouldRenderCall = !this.#result || !mergeCallAndResult;
+			const shouldRenderCall = callOnly || !this.#result || !mergeCallAndResult;
 			if (shouldRenderCall && tool.renderCall) {
 				try {
 					const callComponent = tool.renderCall(this.#getCallArgsForRender(), this.#renderState, theme);
@@ -1527,7 +1969,7 @@ export class ToolExecutionComponent extends Container {
 			}
 
 			// Render result component if we have a result
-			if (this.#result && tool.renderResult) {
+			if (!callOnly && this.#result && tool.renderResult) {
 				try {
 					const renderResult = tool.renderResult as (
 						result: { content: Array<{ type: string; text?: string }>; details?: unknown; isError?: boolean },
@@ -1556,7 +1998,7 @@ export class ToolExecutionComponent extends Container {
 						this.#contentBox.addChild(new Text(theme.fg("toolOutput", replaceTabs(output)), 0, 0));
 					}
 				}
-			} else if (this.#result) {
+			} else if (!callOnly && this.#result) {
 				// Has result but no custom renderResult
 				const output = this.#getTextOutput();
 				if (output) {
@@ -1655,7 +2097,7 @@ export class ToolExecutionComponent extends Container {
 				const renderContext = this.#buildRenderContext();
 				this.#renderState.renderContext = renderContext;
 
-				const shouldRenderCall = !this.#result || !renderer.mergeCallAndResult;
+				const shouldRenderCall = callOnly || !this.#result || !renderer.mergeCallAndResult;
 				if (shouldRenderCall) {
 					// Render call component
 					try {
@@ -1671,7 +2113,7 @@ export class ToolExecutionComponent extends Container {
 				}
 
 				// Render result component if we have a result
-				if (this.#result) {
+				if (!callOnly && this.#result) {
 					try {
 						const resultComponent = renderer.renderResult(
 							{
@@ -1712,7 +2154,7 @@ export class ToolExecutionComponent extends Container {
 		}
 		this.#imageSpacers = [];
 
-		if (this.#result) {
+		if (!callOnly && this.#result) {
 			const imageBlocks = this.#getAllImageBlocks();
 
 			for (let i = 0; i < imageBlocks.length; i++) {
@@ -1775,7 +2217,7 @@ export class ToolExecutionComponent extends Container {
 		if (this.#toolName === "bash") {
 			// Bash needs render context even before a result exists. The renderer uses the pending-call args
 			// plus this context to keep the inline command preview visible while tool-call JSON is still streaming.
-			if (this.#result) {
+			if (this.#result && !this.#callOnly) {
 				// Pass raw output and expanded state - renderer handles width-aware truncation
 				const output = this.#getTextOutput().trimEnd();
 				context.output = output;
@@ -1787,7 +2229,7 @@ export class ToolExecutionComponent extends Container {
 					? BASH_DEFAULT_PREVIEW_LINES
 					: Math.max(1, Math.min(BASH_DEFAULT_PREVIEW_LINES, liveBudget - 6));
 			context.timeout = normalizeTimeoutSeconds(this.#args?.timeout, 3600);
-		} else if (this.#toolName === "eval" && this.#result) {
+		} else if (this.#toolName === "eval" && this.#result && !this.#callOnly) {
 			const output = this.#getTextOutput().trimEnd();
 			context.output = output;
 			context.expanded = this.#expanded;

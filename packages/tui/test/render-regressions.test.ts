@@ -402,6 +402,7 @@ describe("TUI terminal-state regressions", () => {
 		"TERM_PROGRAM",
 		"TMUX",
 		"TMUX_PANE",
+		"PSMUX_SESSION",
 		"STY",
 		"ZELLIJ",
 		"GJC_TMUX_LAUNCHED",
@@ -1634,8 +1635,8 @@ describe("TUI terminal-state regressions", () => {
 				const stats = tui.getLineRenderCacheStats();
 				expect(stats.normalizationSize).toBeLessThanOrEqual(stats.normalizationLimit);
 				expect(stats.truncationSize).toBeLessThanOrEqual(stats.truncationLimit);
-				expect(stats.normalizationLimit).toBe(2);
-				expect(stats.truncationLimit).toBe(2);
+				expect(stats.normalizationLimit).toBe(256);
+				expect(stats.truncationLimit).toBe(256);
 			} finally {
 				tui.stop();
 			}

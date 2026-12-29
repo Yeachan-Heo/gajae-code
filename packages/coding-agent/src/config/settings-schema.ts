@@ -462,6 +462,10 @@ export const SETTINGS_SCHEMA = {
 	// General settings (no UI)
 	// ────────────────────────────────────────────────────────────────────────
 	lastChangelogVersion: { type: "string", default: undefined },
+	// Internal migration provenance: role -> legacy retry.fallbackChains selectors
+	// persisted into modelRoles. Hidden from the UI; maintained by Settings only.
+	// Excluded from SettingPath: public Settings mutation is rejected.
+	legacyFallbackTails: { type: "record", default: {} as Record<string, string[]> },
 
 	// Auth broker — credentials proxied through a remote `gjc auth-broker serve`
 	// host. Hidden from the UI; populate via env vars or hand-edited config.yml.
@@ -4218,6 +4222,7 @@ export const SETTINGS_SCHEMA = {
 			"contextdev",
 			"tinyfish",
 			"searchapi",
+			"serpapi",
 			"webrouter",
 		] as const,
 		default: "auto",
@@ -4286,6 +4291,7 @@ export const SETTINGS_SCHEMA = {
 				{ value: "contextdev", label: "Context.dev", description: "Requires CONTEXT_DEV_API_KEY" },
 				{ value: "tinyfish", label: "TinyFish", description: "Requires TINYFISH_API_KEY" },
 				{ value: "searchapi", label: "SearchApi", description: "Requires SEARCHAPI_API_KEY" },
+				{ value: "serpapi", label: "SerpApi", description: "Google results; requires SERPAPI_API_KEY" },
 				{
 					value: "webrouter",
 					label: "WebRouter",
@@ -4443,8 +4449,8 @@ export const SETTINGS_SCHEMA = {
 
 type Schema = typeof SETTINGS_SCHEMA;
 
-/** All valid setting paths */
-export type SettingPath = keyof Schema;
+/** All valid public setting paths */
+export type SettingPath = Exclude<keyof Schema, "legacyFallbackTails">;
 
 /** Infer the value type for a setting path */
 export type SettingValue<P extends SettingPath> = Schema[P] extends { type: "boolean"; default: boolean }
@@ -4630,6 +4636,14 @@ export function validateSettingPatch(patch: Record<string, unknown>): Array<{ pa
 	const issues: Array<{ path: string; detail: string }> = [];
 	const knownPaths = new Set(Object.keys(SETTINGS_SCHEMA));
 	for (const [path, value] of Object.entries(patch)) {
+		if (path === "legacyFallbackTails" || path.startsWith("legacyFallbackTails.")) {
+			issues.push({
+				path,
+				detail:
+					"Legacy fallback-tail provenance is internal to settings migration and cannot be patched generically.",
+			});
+			continue;
+		}
 		if (path === "modelProfile.default") {
 			issues.push({
 				path,

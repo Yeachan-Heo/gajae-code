@@ -12,7 +12,7 @@ import type {
 	Tool,
 } from "@gajae-code/ai/core";
 import { toolWireSchema } from "@gajae-code/ai/core";
-import { convertAnthropicMessages } from "@gajae-code/ai/providers/anthropic";
+import type * as AnthropicProvider from "@gajae-code/ai/providers/anthropic";
 import { isRecord } from "@gajae-code/utils";
 
 /** Upper bound for one (decompressed) request body the ledger will parse. */
@@ -505,6 +505,8 @@ function toolPairsComplete(messages: readonly Message[]): boolean {
  */
 function expectedFinalWire(contextMessages: Message[], model: Model<Api>): string | undefined {
 	try {
+		// Lazy-load Anthropic message serialization only when /btw inspects an Anthropic turn.
+		const { convertAnthropicMessages } = require("@gajae-code/ai/providers/anthropic") as typeof AnthropicProvider;
 		const anthropicModel = model as Model<"anthropic-messages">;
 		const withFinal = convertAnthropicMessages(structuredClone(contextMessages), anthropicModel, false);
 		const base = convertAnthropicMessages(structuredClone(contextMessages.slice(0, -1)), anthropicModel, false);

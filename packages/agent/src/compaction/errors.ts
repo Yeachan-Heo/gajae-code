@@ -11,8 +11,30 @@
  * maintenance-only hook veto from an interruption that also cancels user work.
  */
 
-import { type AssistantMessage, type ProviderDiagnostic, sanitizeProviderDiagnostic } from "@gajae-code/ai";
 import { isProviderSafetyStopAuthenticated } from "@gajae-code/ai/agent-runtime";
+import { type AssistantMessage, type ProviderDiagnostic, sanitizeProviderDiagnostic } from "@gajae-code/ai/core";
+import {
+	isLocalDispatchRefusalMessage,
+	localDispatchRefusalErrorFromMessage,
+	markLocalDispatchRefusalError,
+} from "@gajae-code/ai/utils/provider-dispatch";
+import { isLocalModelRefusal, MODEL_UNAVAILABLE_CODE, markLocalModelRefusal } from "@gajae-code/utils";
+
+// Dispatch provenance alone does not authenticate a provider-supplied model code.
+function dispatchErrorCode(response: Pick<AssistantMessage, "errorCode">): string | undefined {
+	const code = response.errorCode;
+	return code === MODEL_UNAVAILABLE_CODE && !isLocalModelRefusal(response) ? undefined : code;
+}
+
+export function throwIfLocalDispatchRefusal(response: AssistantMessage): void {
+	if (!isLocalDispatchRefusalMessage(response)) return;
+	const error = localDispatchRefusalErrorFromMessage({
+		errorMessage: response.errorMessage,
+		errorCode: dispatchErrorCode(response),
+	});
+	if (error.code === MODEL_UNAVAILABLE_CODE) markLocalModelRefusal(error);
+	throw error;
+}
 
 export class CompactionCancelledError extends Error {
 	readonly name = "CompactionCancelledError" as const;
@@ -40,14 +62,36 @@ export class SummarizationProviderError extends Error {
 	readonly errorStatus: number | undefined;
 	/** Revalidated closed-vocabulary provider diagnostic, when the adapter minted one. */
 	readonly providerDiagnostic: ProviderDiagnostic | undefined;
+	/** Local dispatch refusal provenance, when the rollout never reached the provider. */
+	readonly errorKind: AssistantMessage["errorKind"];
+	/** Closed local error code carried with a dispatch refusal. */
+	readonly errorCode: string | undefined;
+	/** SDK control code, only for an authenticated local model refusal. */
+	readonly code?: typeof MODEL_UNAVAILABLE_CODE;
 
-	constructor(stage: string, response: Pick<AssistantMessage, "errorMessage" | "errorStatus" | "providerDiagnostic">) {
+	constructor(
+		stage: string,
+		response: Pick<
+			AssistantMessage,
+			"errorMessage" | "errorStatus" | "providerDiagnostic" | "errorKind" | "errorCode"
+		>,
+	) {
 		super(`${stage} failed: ${response.errorMessage || "Unknown error"}`);
 		this.errorStatus =
 			typeof response.errorStatus === "number" && Number.isInteger(response.errorStatus)
 				? response.errorStatus
 				: undefined;
 		this.providerDiagnostic = sanitizeProviderDiagnostic(response.providerDiagnostic);
+		const localDispatchRefusal = isLocalDispatchRefusalMessage(response);
+		this.errorKind = localDispatchRefusal ? response.errorKind : undefined;
+		this.errorCode = localDispatchRefusal ? dispatchErrorCode(response) : undefined;
+		if (localDispatchRefusal) {
+			markLocalDispatchRefusalError(this);
+			if (this.errorCode === MODEL_UNAVAILABLE_CODE) {
+				this.code = MODEL_UNAVAILABLE_CODE;
+				markLocalModelRefusal(this);
+			}
+		}
 	}
 }
 

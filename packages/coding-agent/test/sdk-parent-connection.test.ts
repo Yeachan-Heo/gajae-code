@@ -15,9 +15,14 @@ import { SdkClient, SdkClientError } from "../src/sdk/client/client";
 import * as discovery from "../src/sdk/client/discovery";
 import { PersistentParentBrokerConnection } from "../src/sdk/lifecycle/parent-connection";
 import { bindSessionSubsessions, sessionSubsessions } from "../src/sdk/subsession-bootstrap";
-import { readSubsessionLinks, SPAWN_RELATION_VERSION, type SpawnRelationV1 } from "../src/sdk/subsession-relation";
+import {
+	readSubsessionLinks,
+	SPAWN_RELATION_VERSION,
+	type SpawnRelationV1,
+	SUBSESSION_LINK_CUSTOM_TYPE,
+} from "../src/sdk/subsession-relation";
 import { type SubsessionChild, SubsessionService } from "../src/sdk/subsession-service";
-import { SessionManager } from "../src/session/session-manager";
+import { SessionManager, SessionNearLimitAppendError } from "../src/session/session-manager";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
 const temporary = trackTempDirs();
@@ -594,6 +599,114 @@ describe("persistent parent Broker connection", () => {
 			inventory.mockRestore();
 			parentId.mockRestore();
 			revoke.mockRestore();
+			await f.dispose();
+		}
+	});
+
+	it("does not append a retained subsession_link twice on reconciliation retry", async () => {
+		const f = await fixture();
+		const parent = SessionManager.create(
+			f.root,
+			SessionManager.explicitDestination(path.join(f.root, "parent-sessions")),
+		);
+		const parentId = spyOn(parent, "getSessionId").mockReturnValue("parent");
+		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([]);
+		const inventory = spyOn(SessionManager, "listAll").mockResolvedValue([]);
+		const first: SpawnRelationV1 = {
+			version: SPAWN_RELATION_VERSION,
+			relationId: "relation-retained-first",
+			childSessionId: "first-child",
+			parentSessionId: "parent",
+			rootSessionId: "parent",
+			label: "First child",
+			createdAt: 1_000,
+			workspace: { cwd: path.join(f.cwd, "child"), worktreeRoot: null },
+		};
+		const retained: SpawnRelationV1 = {
+			version: SPAWN_RELATION_VERSION,
+			relationId: "relation-retained-second",
+			childSessionId: "second-child",
+			parentSessionId: "parent",
+			rootSessionId: "parent",
+			label: "Second child",
+			createdAt: 2_000,
+			workspace: { cwd: path.join(f.cwd, "child"), worktreeRoot: null },
+		};
+		let brokerRelations: { ok: true; result: { relations: { relation: SpawnRelationV1; closeState: string }[] } } = {
+			ok: true,
+			result: { relations: [{ relation: first, closeState: "closed" }] },
+		};
+		const relations = spyOn(PersistentParentBrokerConnection.prototype, "relations").mockImplementation(
+			async () => brokerRelations,
+		);
+		const fakeSession = {
+			isDisposed: false,
+			registerToolSessionTransitionCleanup: () => () => {},
+		};
+		const cleanup = bindSessionSubsessions(fakeSession as never, {
+			agentDir: f.root,
+			cwd: f.cwd,
+			sessionManager: parent,
+			allowPersistedChildren: true,
+			grant: f.grant,
+			jobs: { manager: {} as never, ownerId: "retained-link-retry" },
+			renewGrant: async () => await createParentCapabilityGrant("parent", f.cwd),
+		});
+		try {
+			const bound = sessionSubsessions(fakeSession as never);
+			expect(bound).toBeDefined();
+			await bound!.loadRetainedChildren();
+			expect(readSubsessionLinks(parent.getEntries()).map(link => link.relationId)).toEqual([first.relationId]);
+
+			brokerRelations = {
+				ok: true,
+				result: {
+					relations: [
+						{ relation: first, closeState: "closed" },
+						{ relation: retained, closeState: "closed" },
+					],
+				},
+			};
+			const originalAppend = parent.appendCustomEntry.bind(parent);
+			let retainedFailures = 0;
+			const appendSpy = spyOn(parent, "appendCustomEntry").mockImplementation((customType, data) => {
+				const id = originalAppend(customType, data);
+				if ((data as { relationId?: string } | undefined)?.relationId === retained.relationId) {
+					retainedFailures += 1;
+					if (retainedFailures === 1) {
+						throw new SessionNearLimitAppendError({
+							entryBytes: 1,
+							liveBytes: 1,
+							capBytes: 1,
+							entryRetained: true,
+						});
+					}
+				}
+				return id;
+			});
+			try {
+				await bound!.loadRetainedChildren();
+				await bound!.loadRetainedChildren();
+			} finally {
+				appendSpy.mockRestore();
+			}
+
+			expect(retainedFailures).toBe(1);
+			const retainedEntries = parent
+				.getEntries()
+				.filter(
+					entry =>
+						entry.type === "custom" &&
+						entry.customType === SUBSESSION_LINK_CUSTOM_TYPE &&
+						(entry.data as { relationId?: string } | undefined)?.relationId === retained.relationId,
+				);
+			expect(retainedEntries).toHaveLength(1);
+		} finally {
+			await cleanup();
+			relations.mockRestore();
+			scoped.mockRestore();
+			inventory.mockRestore();
+			parentId.mockRestore();
 			await f.dispose();
 		}
 	});

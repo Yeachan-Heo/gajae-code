@@ -403,6 +403,6 @@ export const DEFAULT_MODEL_PER_PROVIDER: Record<KnownProvider, string> = {
 	minimax: "MiniMax-M3",
 	"minimax-code": "MiniMax-M3",
 	"minimax-code-cn": "MiniMax-M3",
-	"openai-codex": "gpt-5.5",
+	"openai-codex": "gpt-6.2-sol",
 	"gitlab-duo": "duo-chat-sonnet-4-5",
 } as Record<KnownProvider, string>;

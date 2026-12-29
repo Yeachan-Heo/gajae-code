@@ -51,10 +51,20 @@ const requiredAddonExports = [
 	"currentExecutablePath",
 	"readOwnerOnlyFile",
 	"__piNativesConfinedFsV1",
+	"__piNativesPublishOutcomeV3",
+	"publishLinkedFileNoReplace",
+	"publishLinkedFileNoReplaceAsync",
+	"exactUnlinkRetained",
+	"windowsPayloadAbsentExpected",
 ] as const;
 
 export function missingRequiredAddonExports(bindings: Record<string, unknown>): string[] {
-	return missingRequiredFunctions(bindings, requiredAddonExports);
+	const missing = missingRequiredFunctions(bindings, requiredAddonExports);
+	const root = bindings.RecoveryFsRoot;
+	if (typeof root !== "function" || typeof root.prototype?.renameManagedFileNoReplaceAsync !== "function") {
+		missing.push("RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync");
+	}
+	return missing;
 }
 
 export function parseEmbedVariants(value: string | undefined): Set<EmbeddedAddonVariant> | null {

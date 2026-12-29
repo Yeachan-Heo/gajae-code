@@ -8,6 +8,7 @@ import { Agent } from "@gajae-code/agent-core";
 import { AuthBrokerError, startAuthBroker } from "@gajae-code/ai";
 import { getProviderAuthDescriptor, listProviderAuthDescriptors } from "@gajae-code/ai/core";
 import { readModelCache } from "@gajae-code/ai/model-cache";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
 import * as transport from "@gajae-code/ai/utils/loopback-transport";
 import type { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
 import * as fileLock from "@gajae-code/coding-agent/config/file-lock";
@@ -1160,6 +1161,53 @@ describe("SDK secure-local provider setup controls", () => {
 		await closing;
 		await pending;
 		expect(refreshModes).toEqual(["offline"]);
+	});
+
+	it("publishes a durable save after retirement while the commit reload is gated", async () => {
+		useRealRefresh();
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({
+				providers: {
+					ollama: {
+						baseUrl: "http://127.0.0.1:11434",
+						api: "openai-responses",
+						auth: "none",
+						models: [{ id: "old-model" }],
+					},
+				},
+			}),
+		);
+		await registry.refresh("offline");
+		const renamed = Promise.withResolvers<void>();
+		const rename = fsSync.renameSync;
+		const renameSpy = spyOn(fsSync, "renameSync").mockImplementation((from, to) => {
+			const result = rename(from, to);
+			if (String(to) === modelsPath) renamed.resolve();
+			return result;
+		});
+		restore.push(() => renameSpy.mockRestore());
+		const releaseHolder = await registry.reserveSavedModelRestore("provider-setup-close");
+		const baseUrl = "http://127.0.0.1:39991/v1";
+		const pending = controls
+			.execute("provider.endpoint.set", { provider: "ollama", values: { baseUrl } })
+			.catch((error: unknown) => error);
+		try {
+			await renamed.promise;
+			const closing = controls.close();
+			releaseHolder();
+			await closing;
+			expect(await pending).toMatchObject({ provider: "ollama", saved: true });
+		} finally {
+			releaseHolder();
+		}
+		await registry.pendingSavedModelCommit();
+		expect(registry.hasPendingSavedModelCommit()).toBe(false);
+		expect(registry.hasFailedSavedModelCommit()).toBe(false);
+		expect(registry.find("ollama", "old-model")?.baseUrl).toBe(baseUrl);
+		const releaseDispatch = registry.reserveModelDispatch();
+		expect(releaseDispatch).toBeDefined();
+		releaseDispatch?.();
 	});
 
 	it("asks to confirm any origin change and refuses a pasted key on a broker-backed store", async () => {
@@ -3033,6 +3081,44 @@ describe("SDK secure-local provider setup controls", () => {
 				// Both refreshes ran on the committed entry; the previous address was never contacted.
 				expect(previous.seen).toEqual([]);
 				expect(next.seen.filter(line => line.startsWith("/api/tags"))).toHaveLength(2);
+			} finally {
+				previous.server.stop(true);
+				next.server.stop(true);
+			}
+		});
+
+		it("sends the live session's next request to the endpoint an endpoint move committed (#8597)", async () => {
+			useRealRefresh();
+			const previous = modelsServer(["shared-model"]);
+			const next = modelsServer(["shared-model"]);
+			try {
+				process.env.OLLAMA_BASE_URL = previous.origin;
+				await registry.refresh("offline");
+				const scope = session.credentialSessionId;
+				await registry.refreshProvider("ollama", "online", scope);
+				const selected = registry
+					.getAvailable(scope)
+					.find(model => model.provider === "ollama" && model.id === "shared-model");
+				if (!selected) throw new Error("Expected the discovered Ollama model");
+				await session.setModel(selected, "default");
+				const requested: (string | undefined)[] = [];
+				const mock = createMockModel({ responses: [{ content: ["ok"] }] });
+				session.agent.streamFn = (model, context, options) => {
+					requested.push(model.baseUrl);
+					return mock.stream(model, context, options);
+				};
+
+				expect(
+					await controls.execute("provider.endpoint.set", {
+						provider: "ollama",
+						values: { baseUrl: next.origin },
+					}),
+				).toMatchObject({ saved: true });
+				await session.prompt("hello");
+
+				expect(requested).toHaveLength(1);
+				expect(requested[0]?.startsWith(next.origin)).toBe(true);
+				expect(session.model?.id).toBe("shared-model");
 			} finally {
 				previous.server.stop(true);
 				next.server.stop(true);

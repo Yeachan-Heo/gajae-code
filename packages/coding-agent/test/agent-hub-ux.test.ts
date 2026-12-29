@@ -1,6 +1,7 @@
 import { beforeAll, expect, test } from "bun:test";
 import type { AgentEvent } from "@gajae-code/agent-core";
-import { type MouseEvent, visibleWidth } from "@gajae-code/tui";
+import { DEFAULT_WHEEL_LINES, type MouseEvent, type Terminal, TUI, visibleWidth } from "@gajae-code/tui";
+import { Settings } from "../src/config/settings";
 import {
 	formatAttachCommand,
 	formatAttachCommandAffordance,
@@ -24,7 +25,10 @@ import type { TurnResultPage } from "../src/sdk/turn-result";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../src/task/types";
 import { EventBus } from "../src/utils/event-bus";
 
-beforeAll(() => initTheme());
+beforeAll(async () => {
+	initTheme();
+	await Settings.init({ inMemory: true });
+});
 const flush = async (rounds = 4) => {
 	for (let i = 0; i < rounds; i++) await Bun.sleep(0);
 };
@@ -916,5 +920,531 @@ test("IRC header acknowledges visible bodies before computing unread counts", as
 		expect(frame).not.toContain("3 unread");
 	} finally {
 		await f.dispose();
+	}
+});
+
+test("roster cursor movement previews immediately without stale fast-move renders or unbounded reads", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		const reads = { alpha: 0, beta: 0 };
+		for (const id of ["alpha", "beta"] as const) {
+			const child = f.children.get(id)!;
+			const original = child.read.bind(child);
+			child.read = async options => {
+				reads[id]++;
+				return original(options);
+			};
+		}
+		const initial = f.view(120, 36);
+		expect(initial).toContain("Main session is running underneath; Esc restores the editor.");
+		expect(initial).toContain("╭");
+		f.keys("j");
+		await flush();
+		const betaPreview = f.view(120, 36);
+		expect(betaPreview).toContain("beta line 11");
+		expect(betaPreview).not.toContain("alpha line 11");
+
+		// Two cursor moves in one input burst coalesce into the latest preview target.
+		f.keys("j");
+		f.keys("k");
+		await flush();
+		const afterBounce = f.view(120, 36);
+		expect(afterBounce).toContain("beta line 11");
+		expect(afterBounce).not.toContain("alpha line 11");
+		expect(reads.alpha).toBe(0);
+
+		f.keys("j");
+		await flush();
+		const alphaPreview = f.view(120, 36);
+		expect(alphaPreview).toContain("alpha line 11");
+		expect(alphaPreview).not.toContain("beta line 11");
+		expect(reads.beta).toBeLessThanOrEqual(2);
+		expect(reads.alpha).toBeLessThanOrEqual(2);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("roster lists newest sessions first under pinned Main and keeps the cursor on the selected row", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		const rowLines = () => f.view(60, 36).split("\n");
+		let rows = rowLines();
+		const mainRow = rows.findIndex(line => line.includes("Main Session"));
+		const docsRow = rows.findIndex(line => line.includes("Docs [GJC]"));
+		const reviewRow = rows.findIndex(line => line.includes("Review [GJC]"));
+		expect(mainRow).toBeGreaterThan(0);
+		expect(docsRow).toBeGreaterThan(mainRow);
+		expect(reviewRow).toBeGreaterThan(docsRow);
+
+		f.keys("j", "j");
+		const selected = rowLines().find(line => line.trimStart().startsWith(">"));
+		expect(selected).toContain("Review");
+
+		f.bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+			id: "fresh",
+			description: "Fresh task",
+			agent: "executor",
+			status: "started",
+			index: 0,
+		});
+		f.sessions.refreshFromRegistry();
+		await flush();
+		rows = rowLines();
+		const freshRow = rows.findIndex(line => line.includes("Fresh task"));
+		const docsAfter = rows.findIndex(line => line.includes("Docs [GJC]"));
+		expect(rows.findIndex(line => line.includes("Main Session"))).toBeLessThan(freshRow);
+		expect(freshRow).toBeLessThan(docsAfter);
+		const selectedAfter = rows.find(line => line.trimStart().startsWith(">"));
+		expect(selectedAfter).toContain("Review");
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("submits expanded large paste content from the Hub composer", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		f.focus(f.beta.handle);
+		await flush();
+		f.keys("i");
+		const pastedText = Array.from({ length: 12 }, (_, index) => `pasted line ${index + 1}`).join("\n");
+		f.keys(`\x1b[200~${pastedText}\x1b[201~`);
+		expect(f.view(120, 36)).toContain("[paste #1 +12 lines]");
+		expect(f.promptCalls).toHaveLength(0);
+		f.keys("\r");
+		await flush();
+		expect(f.promptCalls).toHaveLength(1);
+		expect(f.promptCalls[0]).toMatchObject({ id: "beta", text: pastedText });
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("clears sent Hub paste expansions before the next composer submission", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		f.focus(f.beta.handle);
+		await flush();
+		f.keys("i");
+		const pastedText = Array.from({ length: 12 }, (_, index) => `pasted line ${index + 1}`).join("\n");
+		f.keys(`\x1b[200~${pastedText}\x1b[201~`);
+		expect(f.view(120, 36)).toContain("[paste #1 +12 lines]");
+		f.keys("\r");
+		await flush();
+		expect(f.promptCalls).toHaveLength(1);
+		expect(f.promptCalls[0]).toMatchObject({ id: "beta", text: pastedText });
+
+		f.keys("i");
+		f.keys("[paste #1 +12 lines]");
+		expect(f.view(120, 36)).toContain("[paste #1 +12 lines]");
+		f.keys("\r");
+		await flush();
+		expect(f.promptCalls).toHaveLength(2);
+		expect(f.promptCalls[1]).toMatchObject({ id: "beta", text: "[paste #1 +12 lines]" });
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("keeps the Hub draft open for a bare LF newline", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		f.focus(f.beta.handle);
+		await flush();
+		f.keys("i");
+		f.keys("first line");
+		f.keys("\n");
+		expect(f.promptCalls).toHaveLength(0);
+		expect(f.view(120, 36)).toContain("first line");
+		f.keys("second line");
+		f.keys("\r");
+		await flush();
+		expect(f.promptCalls).toHaveLength(1);
+		expect(f.promptCalls[0]).toMatchObject({ id: "beta", text: "first line\nsecond line" });
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("keeps the Hub draft open for a legacy Shift+Enter newline", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		f.focus(f.beta.handle);
+		await flush();
+		f.keys("i");
+		f.keys("first line");
+		f.keys("\x1b[13;2~");
+		expect(f.promptCalls).toHaveLength(0);
+		f.keys("second line");
+		f.keys("\r");
+		await flush();
+		expect(f.promptCalls).toHaveLength(1);
+		expect(f.promptCalls[0]).toMatchObject({ id: "beta", text: "first line\nsecond line" });
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("session view keeps the main-style composer field visible with read-only state and draft retention", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		f.bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+			id: "done",
+			description: "Done task",
+			agent: "executor",
+			status: "started",
+			index: 0,
+		});
+		f.sessions.refreshFromRegistry();
+		f.focus("done");
+		f.keys("i");
+		for (const char of "retain me") f.keys(char);
+		const editing = f.view(120, 36);
+		expect(editing).toContain("╭");
+		expect(editing).toContain("retain me");
+		f.bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "done", status: "completed" });
+		f.sessions.refreshFromRegistry();
+		const finished = f.view(120, 36);
+		expect(finished).toContain("Finished Task is read-only; draft retained.");
+		expect(finished).toContain("╭");
+		expect(finished).toContain("retain me");
+		expect(finished).not.toContain("Steer done · Task");
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("wheel scrolls the wide Sessions preview transcript without moving roster focus or selection", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		f.children.get("beta")!.read = async () => ({
+			entries: Array.from({ length: 40 }, (_, i) => ({
+				id: `beta-${i}`,
+				text: JSON.stringify({ role: "assistant", body: `beta line ${i}` }),
+			})),
+			truncated: false,
+			retentionGap: false,
+		});
+		f.keys("j");
+		await flush();
+		const before = f.view(120, 36);
+		expect(before).toContain("beta line 39");
+		expect(before).toContain("FOLLOW");
+		expect(f.sessions.onRoster).toBe(true);
+		const offset = f.sessions.captureView().scrollOffset;
+		const selectedEntry = f.sessions.selectedEntryId;
+		const rosterKey = f.sessions.rosterSelectionKey;
+		f.hub.handleMouse({
+			kind: "wheel",
+			direction: -1,
+			x: 100,
+			y: 10,
+			localX: 100,
+			localY: 10,
+		} as MouseEvent);
+		expect(f.sessions.onRoster).toBe(true);
+		expect(f.sessions.rosterSelectionKey).toBe(rosterKey);
+		expect(f.sessions.selectedEntryId).toBe(selectedEntry);
+		expect(f.sessions.followingTail).toBe(false);
+		expect(f.sessions.captureView().scrollOffset).toBe(offset - DEFAULT_WHEEL_LINES);
+		const after = f.view(120, 36);
+		expect(after).not.toContain("FOLLOW");
+		expect(after).not.toBe(before);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("wheel scrolls a focused Sessions transcript in wide and narrow layouts", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		f.children.get("alpha")!.read = async () => ({
+			entries: Array.from({ length: 40 }, (_, i) => ({
+				id: `alpha-${i}`,
+				text: JSON.stringify({ role: "assistant", body: `alpha line ${i}` }),
+			})),
+			truncated: false,
+			retentionGap: false,
+		});
+		f.focus(f.alpha.handle);
+		await flush();
+		expect(f.view(120, 36)).toContain("alpha line 39");
+		const selectedEntry = f.sessions.selectedEntryId;
+		const wideOffset = f.sessions.captureView().scrollOffset;
+		f.hub.handleMouse({
+			kind: "wheel",
+			direction: -1,
+			x: 100,
+			y: 10,
+			localX: 100,
+			localY: 10,
+		} as MouseEvent);
+		expect(f.sessions.captureView().scrollOffset).toBe(wideOffset - DEFAULT_WHEEL_LINES);
+		expect(f.sessions.selectedEntryId).toBe(selectedEntry);
+		f.view(80, 24);
+		const narrowOffset = f.sessions.captureView().scrollOffset;
+		f.hub.handleMouse({
+			kind: "wheel",
+			direction: -1,
+			x: 40,
+			y: 10,
+			localX: 40,
+			localY: 10,
+		} as MouseEvent);
+		expect(f.sessions.captureView().scrollOffset).toBe(Math.max(0, narrowOffset - DEFAULT_WHEEL_LINES));
+		expect(f.sessions.selectedEntryId).toBe(selectedEntry);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("wheel over the Sessions roster never scrolls the preview", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		f.children.get("beta")!.read = async () => ({
+			entries: Array.from({ length: 40 }, (_, i) => ({
+				id: `beta-${i}`,
+				text: JSON.stringify({ role: "assistant", body: `beta line ${i}` }),
+			})),
+			truncated: false,
+			retentionGap: false,
+		});
+		f.keys("j");
+		await flush();
+		const before = f.view(120, 36);
+		expect(before).toContain("beta line 39");
+		const offset = f.sessions.captureView().scrollOffset;
+		f.hub.handleMouse({
+			kind: "wheel",
+			direction: -1,
+			x: 5,
+			y: 10,
+			localX: 5,
+			localY: 10,
+		} as MouseEvent);
+		expect(f.sessions.captureView().scrollOffset).toBe(offset);
+		expect(f.sessions.followingTail).toBe(true);
+		expect(f.view(120, 36)).toBe(before);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("wheel scrolls the Jobs list and IRC history", async () => {
+	const jobs: JobsSnapshot = {
+		...EMPTY_JOBS_SNAPSHOT,
+		foldedJobs: Array.from({ length: 16 }, (_, i) => ({
+			id: `j${i}`,
+			kind: "bash",
+			label: `Job ${String(i).padStart(2, "0")}`,
+			generation: "g",
+			status: "completed",
+			backgrounded: true,
+			deliveryState: "delivered",
+		})),
+	};
+	const jobsFixture = await fixture({ withTasks: false, initial: "Jobs", jobs });
+	try {
+		const before = jobsFixture.view(120, 36).split("\n");
+		const firstJob = before.find(line => line.includes("Job 00"))!;
+		const marker = firstJob.slice(0, firstJob.indexOf("bash"));
+		expect(marker.trim().length).toBeGreaterThan(0);
+		jobsFixture.hub.handleMouse({
+			kind: "wheel",
+			direction: 1,
+			x: 50,
+			y: 10,
+			localX: 50,
+			localY: 10,
+		} as MouseEvent);
+		const after = jobsFixture.view(120, 36).split("\n");
+		const moved = after.find(line => line.includes("Job 03"))!;
+		expect(moved.slice(0, moved.indexOf("bash"))).toBe(marker);
+		expect(after.find(line => line.includes("Job 00"))!.slice(0, firstJob.indexOf("bash"))).not.toBe(marker);
+	} finally {
+		await jobsFixture.dispose();
+	}
+	const ircFixture = await fixture({ withTasks: false, initial: "IRC" });
+	try {
+		for (let i = 0; i < 40; i++)
+			ircFixture.ledger.observe({
+				observationId: String(i),
+				text: `검토 ${i}`,
+				timestamp: 1,
+				from: "alpha",
+				to: "beta",
+				kind: "incoming",
+			});
+		expect(ircFixture.view(80, 24)).toContain("검토 39");
+		ircFixture.hub.handleMouse({
+			kind: "wheel",
+			direction: -1,
+			x: 40,
+			y: 10,
+			localX: 40,
+			localY: 10,
+		} as MouseEvent);
+		const scrolled = ircFixture.view(80, 24);
+		expect(scrolled).toContain("검토 33");
+		expect(scrolled).not.toContain("검토 39");
+		ircFixture.hub.handleMouse({
+			kind: "wheel",
+			direction: 1,
+			x: 40,
+			y: 10,
+			localX: 40,
+			localY: 10,
+		} as MouseEvent);
+		expect(ircFixture.view(80, 24)).toContain("검토 39");
+	} finally {
+		await ircFixture.dispose();
+	}
+});
+
+function foldedJobsSnapshot(count: number): JobsSnapshot {
+	return {
+		...EMPTY_JOBS_SNAPSHOT,
+		foldedJobs: Array.from({ length: count }, (_, i) => ({
+			id: `j${i}`,
+			kind: "bash",
+			label: `Job ${String(i).padStart(2, "0")}`,
+			generation: "g",
+			status: "completed",
+			backgrounded: true,
+			deliveryState: "delivered",
+		})),
+	};
+}
+
+function wheelEvent(direction: -1 | 1): MouseEvent {
+	return { kind: "wheel", direction, x: 50, y: 10, localX: 50, localY: 10 } as MouseEvent;
+}
+
+function selectedRow(view: string, pattern: RegExp): string | undefined {
+	return view
+		.split("\n")
+		.find(line => /^\S/.test(line) && pattern.test(line))
+		?.match(pattern)?.[1];
+}
+
+test("wheel clamps the Jobs list at both ends and never wraps a short list", async () => {
+	const jobs = await fixture({ withTasks: false, initial: "Jobs", jobs: foldedJobsSnapshot(16) });
+	try {
+		const view = () => jobs.view(120, 36);
+		const selectedJob = (text: string) => selectedRow(text, /Job (\d\d)/);
+		expect(selectedJob(view())).toBe("00");
+		jobs.hub.handleWheel(wheelEvent(-1));
+		expect(selectedJob(view())).toBe("00");
+		for (let i = 0; i < 5; i++) jobs.hub.handleWheel(wheelEvent(1));
+		expect(selectedJob(view())).toBe("15");
+		jobs.hub.handleWheel(wheelEvent(1));
+		expect(selectedJob(view())).toBe("15");
+		jobs.keys("j");
+		expect(selectedJob(view())).toBe("00");
+		jobs.keys("k");
+		expect(selectedJob(view())).toBe("15");
+	} finally {
+		await jobs.dispose();
+	}
+
+	const short = await fixture({ withTasks: false, initial: "Jobs", jobs: foldedJobsSnapshot(3) });
+	try {
+		const view = () => short.view(120, 36);
+		const selectedJob = (text: string) => selectedRow(text, /Job (\d\d)/);
+		expect(selectedJob(view())).toBe("00");
+		short.hub.handleWheel(wheelEvent(1));
+		expect(selectedJob(view())).toBe("02");
+		short.hub.handleWheel(wheelEvent(1));
+		expect(selectedJob(view())).toBe("02");
+		short.hub.handleWheel(wheelEvent(-1));
+		expect(selectedJob(view())).toBe("00");
+		short.hub.handleWheel(wheelEvent(-1));
+		expect(selectedJob(view())).toBe("00");
+	} finally {
+		await short.dispose();
+	}
+});
+
+test("wheel clamps the Jobs detail action list at both ends", async () => {
+	const detail = await fixture({
+		withTasks: false,
+		initial: "Jobs",
+		jobs: {
+			...EMPTY_JOBS_SNAPSHOT,
+			monitors: [{ id: "m1", label: "live monitor", status: "running", startTime: 1 }],
+		},
+	});
+	try {
+		const view = () => detail.view(120, 36);
+		const selectedLabel = (text: string) => selectedRow(text, /(Status|Output|Back|Started)/);
+		detail.keys("\r");
+		expect(selectedLabel(view())).toContain("Status");
+		detail.hub.handleWheel(wheelEvent(1));
+		expect(selectedLabel(view())).toContain("Output");
+		detail.hub.handleWheel(wheelEvent(1));
+		expect(selectedLabel(view())).toContain("Back");
+		detail.hub.handleWheel(wheelEvent(1));
+		expect(selectedLabel(view())).toContain("Back");
+		detail.hub.handleWheel(wheelEvent(-1));
+		expect(selectedLabel(view())).toContain("Started");
+		detail.hub.handleWheel(wheelEvent(-1));
+		expect(selectedLabel(view())).toContain("Status");
+		detail.hub.handleWheel(wheelEvent(-1));
+		expect(selectedLabel(view())).toContain("Status");
+	} finally {
+		await detail.dispose();
+	}
+});
+
+test("TUI routes SGR wheel events through SessionHub.handleWheel", async () => {
+	const jobs = await fixture({ withTasks: false, initial: "Jobs", jobs: foldedJobsSnapshot(16) });
+	try {
+		jobs.view(120, 36);
+		let input: ((data: string) => void) | undefined;
+		const terminal = {
+			columns: 120,
+			rows: 36,
+			available: true,
+			kittyProtocolActive: false,
+			start(handler: (data: string) => void) {
+				input = handler;
+			},
+			stop() {},
+			drainInput: async () => {},
+			write() {},
+			moveBy() {},
+			hideCursor() {},
+			showCursor() {},
+			clearLine() {},
+			clearFromCursor() {},
+			clearScreen() {},
+			setTitle() {},
+			setProgress() {},
+		} as unknown as Terminal;
+		const tui = new TUI(terminal, undefined, { enableMouse: true });
+		const wheels: MouseEvent[] = [];
+		const handleWheel = jobs.hub.handleWheel.bind(jobs.hub);
+		jobs.hub.handleWheel = event => {
+			wheels.push(event);
+			handleWheel(event);
+		};
+		tui.showOverlay(jobs.hub, { anchor: "bottom-center", width: "100%", maxHeight: "100%", margin: 0 });
+		tui.setFocus(jobs.hub);
+		tui.start();
+		await Bun.sleep(1);
+		try {
+			const view = () => jobs.view(120, 36);
+			expect(selectedRow(view(), /Job (\d\d)/)).toBe("00");
+			input!("\x1b[<65;60;10M");
+			await Bun.sleep(1);
+			expect(wheels).toHaveLength(1);
+			expect(wheels[0]).toMatchObject({ kind: "wheel", direction: 1, x: 60, y: 10, localX: 60, localY: 10 });
+			expect(selectedRow(view(), /Job (\d\d)/)).toBe("03");
+		} finally {
+			tui.stop();
+		}
+	} finally {
+		await jobs.dispose();
 	}
 });

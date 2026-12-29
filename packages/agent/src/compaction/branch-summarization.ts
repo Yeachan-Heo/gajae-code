@@ -5,12 +5,13 @@
  * a summary of the branch being left so context isn't lost.
  */
 
-import type { Model, ProviderSessionState } from "@gajae-code/ai";
+import type { Model, ProviderSessionState, SimpleStreamOptions } from "@gajae-code/ai/types";
 import { assertEndpointConfiguration, type EndpointConfiguration, prompt } from "@gajae-code/utils";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import type { AgentMessage } from "../types";
 import { estimateMessageTokensHeuristic } from "./compaction";
 import type { ReadonlySessionManager, SessionEntry } from "./entries";
+import { throwIfLocalDispatchRefusal } from "./errors";
 import {
 	type ConvertToLlm,
 	convertToLlm,
@@ -107,6 +108,8 @@ export interface GenerateBranchSummaryOptions {
 	providerSessionState?: Map<string, ProviderSessionState>;
 	/** Hint that websocket transport should be preferred when supported by the provider implementation. */
 	preferWebsockets?: boolean;
+	/** Neutral per-send dispatch hook for the branch-summary request. */
+	onProviderDispatch?: SimpleStreamOptions["onProviderDispatch"];
 }
 
 // ============================================================================
@@ -353,6 +356,7 @@ export async function generateBranchSummary(
 			preferWebsockets,
 			endpointConfiguration: options.endpointConfiguration,
 			authCredentialType: options.authCredentialType,
+			onProviderDispatch: options.onProviderDispatch,
 		},
 		{ telemetry: options.telemetry, oneshotKind: "branch_summary" },
 	);
@@ -362,6 +366,7 @@ export async function generateBranchSummary(
 		return { aborted: true };
 	}
 	if (response.stopReason === "error") {
+		throwIfLocalDispatchRefusal(response);
 		return { error: response.errorMessage || "Summarization failed" };
 	}
 

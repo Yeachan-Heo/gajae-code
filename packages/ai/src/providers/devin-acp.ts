@@ -55,6 +55,12 @@ import { kProviderResolvedToolCall, type ProviderResolvedCarrier } from "../util
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import {
+	acpProviderDispatch,
+	finalizeProviderDispatch,
+	invokeProviderDispatch,
+	markLocalDispatchRefusal,
+} from "../utils/provider-dispatch";
+import {
 	type AcpAgentPeer,
 	type AcpClientHandlers,
 	acpChildExited,
@@ -847,6 +853,14 @@ class DevinAcpBridge implements ProviderSessionState {
 			}
 			arm(idleTimeoutMs, "agent-update");
 			turn.rearmIdle = () => arm(idleTimeoutMs, "agent-update");
+			const dispatchAdmission = invokeProviderDispatch(
+				options?.onProviderDispatch,
+				acpProviderDispatch(model.api, model.baseUrl),
+			);
+			void dispatchAdmission.catch(() => undefined);
+			const finalizeDispatch = await Promise.race([dispatchAdmission, turn.cancellation.then(() => null)]);
+			if (finalizeDispatch === null || turn.settled) return;
+			finalizeProviderDispatch(finalizeDispatch);
 			const promptCall = this.#connection.prompt({ sessionId: session.id, prompt: blocks });
 			// A child that never answers `session/prompt` must not park `#runTurn` forever,
 			// or a disposable bridge could never be reaped.
@@ -887,6 +901,7 @@ class DevinAcpBridge implements ProviderSessionState {
 			if (!turn.settled) {
 				output.stopReason = options?.signal?.aborted ? "aborted" : "error";
 				output.errorMessage = errorMessage(mapped);
+				markLocalDispatchRefusal(output, mapped);
 				settleTurn(turn, output.stopReason === "aborted" ? "aborted" : "error");
 			}
 		} finally {

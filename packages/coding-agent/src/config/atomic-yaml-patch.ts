@@ -4,7 +4,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { NativeExactFileIdentity, NativeExactUnlinkResult, NativeNoReplaceResult } from "@gajae-code/natives";
-import { exactReplacePath, exactUnlink } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { isCompiledBinary } from "@gajae-code/utils/env";
 import { YAML } from "bun";
 import type { AtomicYamlNativeWorkerRequest, AtomicYamlNativeWorkerResponse } from "./atomic-yaml-patch-worker";
@@ -191,7 +191,7 @@ const WINDOWS_SHARING_VIOLATION_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 /** Asks that outlast the moment a save keeps a second name on the file it publishes. */
 const REALPATH_CONFIRMATION_BUDGET = 128;
 
-function canonicalConfigPath(configPath: string): string {
+export function canonicalConfigPath(configPath: string): string {
 	const resolved = path.normalize(path.resolve(configPath));
 	// Follow a symlinked config (e.g. `.gjc/config.yml` -> `../shared/config.yml`)
 	// so read, identity capture, and the native exact exchange all operate on the
@@ -605,7 +605,15 @@ type YamlReadResult = YamlFileState & {
 
 async function readYamlFileState(configPath: string): Promise<YamlFileState> {
 	try {
-		return { exists: true, raw: await Bun.file(configPath).text() };
+		// A pathname probe alone cannot exclude a FIFO swapped in before open.
+		const flags = fsSync.constants.O_RDONLY | (process.platform === "win32" ? 0 : fsSync.constants.O_NONBLOCK);
+		const handle = await fs.open(configPath, flags);
+		try {
+			if (!(await handle.stat()).isFile()) throw new Error(`Expected a regular YAML file: ${configPath}`);
+			return { exists: true, raw: await handle.readFile("utf8") };
+		} finally {
+			await handle.close();
+		}
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { exists: false, raw: "" };
 		throw error;
@@ -892,6 +900,24 @@ async function replaceWithRetry(
 	}
 }
 
+// A recovery that observed an absent .gjc cannot take config.yml.lock
+// without creating the project directory. Once our file lock exists, any
+// later recovery sees the directory or fails its locked absence check.
+function withYamlWriterLock<T>(target: string, operation: () => Promise<T>): Promise<T> {
+	return withFileLock(target, async () => {
+		const directory = path.dirname(target);
+		if (
+			path.basename(target) === "config.yml" &&
+			path.basename(directory) === ".gjc" &&
+			fsSync.lstatSync(`${directory}.lock`, { throwIfNoEntry: false })
+		) {
+			const expectedParent = fsSync.lstatSync(path.dirname(directory), { bigint: true });
+			return withFileLock(directory, operation, { expectedParent });
+		}
+		return operation();
+	});
+}
+
 async function writeAtomicYaml(
 	configPath: string,
 	value: Record<string, unknown>,
@@ -977,7 +1003,7 @@ async function writeAtomicYaml(
 						// single-component quarantine destination (authority survives
 						// a post-detach crash); the placeholder is exchanged into it
 						// and cleaned up within the same protocol.
-						const removed = exactUnlink(configPath, {
+						const removed = piNatives.exactUnlink(configPath, {
 							...publishedIdentity,
 							quarantineName: `.${path.basename(configPath)}.${process.pid}.${nodeCrypto.randomUUID()}.quarantine`,
 						});
@@ -1031,7 +1057,12 @@ async function writeAtomicYaml(
 							if (restoreIdentity === null) {
 								throw new Error("staged restore disappeared");
 							}
-							const replaced = exactReplacePath(restoreTemp, configPath, restoreIdentity, publishedIdentity);
+							const replaced = piNatives.exactReplacePath(
+								restoreTemp,
+								configPath,
+								restoreIdentity,
+								publishedIdentity,
+							);
 							if (!replaced.ok) {
 								throw new Error(
 									"the canonical target was replaced by another writer; the old content was not restored",
@@ -1080,7 +1111,7 @@ function createReceipt(
 			if (discarded) return { status: "discarded" };
 			return await enqueueAtomicYamlOperation(configPath, async (canonicalPath, lexicalPath) => {
 				if (discarded) return { status: "discarded" };
-				return await withFileLock(canonicalPath, async () => {
+				return await withYamlWriterLock(canonicalPath, async () => {
 					const state = await readYaml(canonicalPath);
 					const { current, root } = state;
 					const conflicts = [
@@ -1202,7 +1233,7 @@ export function applyAtomicYamlPatchesWithCurrent(
 ): Promise<CasReceipt> {
 	return enqueueAtomicYamlOperation(configPath, async (canonicalPath, lexicalPath) => {
 		await fs.mkdir(path.dirname(canonicalPath), { recursive: true, mode: 0o700 });
-		return await withFileLock(canonicalPath, async () => {
+		return await withYamlWriterLock(canonicalPath, async () => {
 			const state = await readYaml(canonicalPath);
 			const { current, root } = state;
 			const patches = snapshotPatches(await buildPatches(structuredClone(current)));
@@ -1258,7 +1289,7 @@ export function withAtomicYamlConfigTransaction<T>(
 ): Promise<T> {
 	return enqueueAtomicYamlOperation(configPath, async (canonicalPath, lexicalPath) => {
 		await fs.mkdir(path.dirname(canonicalPath), { recursive: true, mode: 0o700 });
-		return await withFileLock(canonicalPath, async () => {
+		return await withYamlWriterLock(canonicalPath, async () => {
 			const state = await readYaml(canonicalPath);
 			let { current } = state;
 			const { root, raw, exists } = state;
@@ -1553,7 +1584,7 @@ export function reserveAtomicYamlPatchSlot(
 	return enqueueAtomicYamlOperation(configPath, async (canonicalPath, lexicalPath) => {
 		const nextPatches = snapshotPatches(await patches());
 		await fs.mkdir(path.dirname(canonicalPath), { recursive: true, mode: 0o700 });
-		return await withFileLock(canonicalPath, async () => {
+		return await withYamlWriterLock(canonicalPath, async () => {
 			const state = await readYaml(canonicalPath);
 			const { current, root } = state;
 			await options.validateRoot?.(structuredClone(root), structuredClone(nextPatches));
@@ -1586,7 +1617,7 @@ export function reserveAtomicYamlUpdateSlot<T>(
 	return enqueueAtomicYamlOperation(configPath, async (canonicalPath, lexicalPath) => {
 		const atomicUpdate = await update();
 		await fs.mkdir(path.dirname(canonicalPath), { recursive: true, mode: 0o700 });
-		return await withFileLock(canonicalPath, async () => {
+		return await withYamlWriterLock(canonicalPath, async () => {
 			const state = await readYaml(canonicalPath);
 			const { current } = state;
 			const result = await atomicUpdate.apply(current);

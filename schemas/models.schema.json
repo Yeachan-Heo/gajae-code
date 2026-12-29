@@ -302,6 +302,7 @@
 									"type": "string",
 									"enum": [
 										"openai-completions",
+										"openai-responses",
 										"anthropic-messages"
 									]
 								}
@@ -339,6 +340,9 @@
 							"type"
 						],
 						"additionalProperties": false
+					},
+					"disableImplicitDiscovery": {
+						"type": "boolean"
 					},
 					"requestTransform": {
 						"type": "object",
@@ -469,6 +473,9 @@
 												"persistent"
 											]
 										},
+										"defaultOff": {
+											"type": "boolean"
+										},
 										"levels": {
 											"type": "array",
 											"items": {
@@ -493,7 +500,37 @@
 										"maxLevel",
 										"mode"
 									],
-									"additionalProperties": false
+									"additionalProperties": false,
+									"anyOf": [
+										{
+											"not": {
+												"required": [
+													"defaultOff"
+												]
+											}
+										},
+										{
+											"properties": {
+												"defaultOff": {
+													"const": false
+												}
+											},
+											"required": [
+												"defaultOff"
+											]
+										},
+										{
+											"properties": {
+												"defaultLevel": false,
+												"supportsOff": {
+													"const": true
+												}
+											},
+											"required": [
+												"defaultOff"
+											]
+										}
+									]
 								},
 								"input": {
 									"type": "array",
@@ -501,7 +538,8 @@
 										"type": "string",
 										"enum": [
 											"text",
-											"image"
+											"image",
+											"audio"
 										]
 									}
 								},
@@ -887,6 +925,9 @@
 												"persistent"
 											]
 										},
+										"defaultOff": {
+											"type": "boolean"
+										},
 										"levels": {
 											"type": "array",
 											"items": {
@@ -911,7 +952,37 @@
 										"maxLevel",
 										"mode"
 									],
-									"additionalProperties": false
+									"additionalProperties": false,
+									"anyOf": [
+										{
+											"not": {
+												"required": [
+													"defaultOff"
+												]
+											}
+										},
+										{
+											"properties": {
+												"defaultOff": {
+													"const": false
+												}
+											},
+											"required": [
+												"defaultOff"
+											]
+										},
+										{
+											"properties": {
+												"defaultLevel": false,
+												"supportsOff": {
+													"const": true
+												}
+											},
+											"required": [
+												"defaultOff"
+											]
+										}
+									]
 								},
 								"input": {
 									"type": "array",
@@ -919,7 +990,8 @@
 										"type": "string",
 										"enum": [
 											"text",
-											"image"
+											"image",
+											"audio"
 										]
 									}
 								},

@@ -8,8 +8,9 @@
  * Rules may also carry `astCondition` ast-grep patterns, which are evaluated
  * against the source a write/edit tool call introduces, before it executes.
  */
+
 import * as path from "node:path";
-import { AstMatchStrictness, astMatch } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
 import type { Rule } from "../capability/rule";
 import type { TtsrSettings } from "../config/settings";
@@ -684,6 +685,7 @@ export class TtsrManager {
 		signal?: AbortSignal,
 	): Promise<boolean> {
 		try {
+			const { AstMatchStrictness, astMatch } = piNatives;
 			const result = await astMatch({
 				patterns,
 				source,

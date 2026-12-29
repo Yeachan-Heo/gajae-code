@@ -63,7 +63,7 @@ const assistant: AssistantMessage = {
 	},
 };
 const image_url = "data:image/jpeg;base64,YQ==";
-const result: ToolResultMessage = {
+const result = {
 	role: "toolResult",
 	toolCallId: "call_1|vrc_1",
 	toolName: "video_read",
@@ -75,9 +75,9 @@ const result: ToolResultMessage = {
 		execution: "client",
 		output: { frames: [{ image_url, timestamp_seconds: 0 }] },
 	},
-};
+} satisfies ToolResultMessage;
 const call = videoCallItem({ ...meta, modalities: ["frames"] }, "call_1");
-const output = videoResultItem(result.providerMetadata!, "call_1");
+const output = videoResultItem(result.providerMetadata, "call_1");
 function params(messages: Message[], target = model, endpoint?: string) {
 	return buildParams(target, { messages }, undefined, undefined, "none", endpoint).params;
 }

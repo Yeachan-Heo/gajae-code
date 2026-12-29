@@ -90,6 +90,12 @@ function alwaysOnFloor(model: Model): Effort | undefined {
 	return depths.length > 0 ? clampThinkingLevelForModel(model, depths[0]) : undefined;
 }
 
+/** Default thinking level advertised by model metadata, including an advertised off default. */
+export function getModelDefaultThinkingLevel(model: Model | undefined): ThinkingLevel | undefined {
+	if (model?.thinking?.defaultOff === true && modelSupportsThinkingOff(model)) return ThinkingLevel.Off;
+	return model?.thinking?.defaultLevel;
+}
+
 /**
  * Resolves a selector against the current model while preserving explicit "off" where the
  * model can honor it; on always-on models Off resolves to the lowest supported effort.

@@ -420,7 +420,11 @@ export interface ToolSession {
 	 * media budget. Empty outside permitted video sessions.
 	 */
 	getVideoMessages?: () => readonly AgentMessage[];
-	/** Official Codex Astra uses a local frames-only function instead of a native tool. */
+	/** The session permits reading a workspace video on this transport. */
+	canReadVideo?: () => boolean;
+	/** Active provider accepts audio and this session permits local media. */
+	canReadAudio?: () => boolean;
+	/** Official Codex Astra uses a local function instead of a native tool. */
 	useCodexVideoFrames?: () => boolean;
 	/** Auth storage for passing to subagents (avoids re-discovery) */
 	authStorage?: import("../session/auth-storage").AuthStorage;

@@ -37,6 +37,11 @@ export * from "./rate-limit-utils";
 export * from "./stream";
 export * from "./types";
 export * from "./usage";
+export {
+	ANTHROPIC_COMPACTION_INSTRUCTIONS_MAX_CHARS,
+	isAnthropicThinkingSignatureInvalidError,
+} from "./utils/anthropic-compaction-helpers";
+export * from "./utils/credential-id";
 export * from "./utils/event-stream";
 export * from "./utils/fallback-transport";
 export * from "./utils/intent-field";
@@ -50,6 +55,8 @@ export type {
 	OAuthProviderInfo,
 } from "./utils/oauth/types";
 export * from "./utils/overflow";
+export * from "./utils/provider-dispatch";
+export * from "./utils/provider-session-helpers";
 export * from "./utils/retry";
 export * from "./utils/schema";
 export * from "./utils/sqlite-errors";

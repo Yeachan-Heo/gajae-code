@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import type { AssistantMessage } from "@gajae-code/ai";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
+import { DEFAULT_WHEEL_LINES } from "@gajae-code/tui";
 import { TempDir } from "@gajae-code/utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { createToolTranscriptRenderDescriptor } from "../src/modes/components/tool-transcript-format";
@@ -20,6 +21,7 @@ import { TranscriptItemRegistry } from "../src/modes/transcript-item-registry";
 import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { associateSessionMessageEntryId, SessionManager } from "../src/session/session-manager";
+import { createMainRootStub } from "./helpers/main-root-stub";
 
 initTheme();
 
@@ -117,7 +119,21 @@ test("SelectorController injects clipboard and restores the editor once when the
 	};
 	const editor = {};
 	const copied = vi.fn();
-	const controller = new SelectorController({ ui, editor } as never, undefined, copied);
+	const ctx = { ui, editor } as never;
+	const context = ctx as unknown as {
+		editor: unknown;
+		editorContainer: { clear(): void; addChild(child: unknown): void; detachChild?(child: unknown): void };
+		ui: { setFocus(component: unknown): void; requestRender(force?: boolean): void };
+		restoreComposer?: () => void;
+		mainRoot?: unknown;
+	};
+	context.mainRoot = createMainRootStub({
+		editor,
+		editorContainer: { clear() {}, addChild() {} },
+		ui,
+		getRestoreComposer: () => context.restoreComposer,
+	});
+	const controller = new SelectorController(ctx, undefined, copied);
 	controller.showTranscriptViewer(registry);
 	controller.showTranscriptViewer(registry);
 	expect(ui.showOverlay).toHaveBeenCalledTimes(1);
@@ -263,6 +279,31 @@ test("reconciles missing IDs by position and keeps followed tail content visible
 	entries = [entryForOverlay("first", "first"), entryForOverlay("replacement", "replacement")];
 	positioned.refresh();
 	expect(positioned.selectedEntryId).toBe("replacement");
+});
+
+test("refresh keeps the reconciled selection visible when earlier history shortens", () => {
+	const longEntry = (id: string, marker: string, lineCount: number) =>
+		entryForOverlay(id, Array.from({ length: lineCount }, (_, index) => `${marker} line ${index}`).join("\n"), {
+			defaultExpanded: true,
+		});
+	let entries = [
+		longEntry("old-a", "old-a", 20),
+		longEntry("old-b", "old-b", 20),
+		longEntry("kept", "KEPT_MARKER", 10),
+		longEntry("after-a", "after-a", 20),
+		longEntry("after-b", "after-b", 40),
+	];
+	const viewer = new TranscriptViewerOverlay({ getEntries: () => entries, onClose: () => {} });
+	viewer.render(100);
+	viewer.handleInput("j");
+	viewer.handleInput("j");
+	expect(viewer.selectedEntryId).toBe("kept");
+	expect(viewer.render(100).join("\n")).toContain("KEPT_MARKER");
+
+	entries = [longEntry("summary", "summary", 2), entries[2]!, entries[3]!, entries[4]!];
+	viewer.refresh();
+	expect(viewer.selectedEntryId).toBe("kept");
+	expect(viewer.render(100).join("\n")).toContain("KEPT_MARKER");
 });
 
 test("renders tool names, state-aware folded display, and preserves neighboring tool folds", () => {
@@ -531,6 +572,47 @@ describe("PR2a: render/refresh separation and layout cache", () => {
 		expect(viewer.render(80).join("\n")).toContain("entry-5");
 	});
 
+	test("refresh preserves a manually paged viewport", () => {
+		const entries = Array.from({ length: 15 }, (_, index) =>
+			entryForOverlay(`e${index}`, Array.from({ length: 12 }, (_, line) => `payload-${index}-${line}`).join("\n"), {
+				defaultExpanded: true,
+			}),
+		);
+		const viewer = new TranscriptViewerOverlay({
+			getEntries: () => entries,
+			onClose: () => {},
+			initialSelection: "first",
+		});
+		viewer.renderEmbedded(60, 6);
+		viewer.handleInput("\x1b[6~"); // pageDown
+		expect(viewer.selectedEntryId).toBe("e5");
+		const paged = Bun.stripANSI(viewer.renderEmbedded(60, 6).lines.join("\n"));
+		expect(paged).not.toContain("payload-5-0");
+
+		viewer.refresh();
+		expect(viewer.selectedEntryId).toBe("e5");
+		expect(Bun.stripANSI(viewer.renderEmbedded(60, 6).lines.join("\n"))).toBe(paged);
+	});
+
+	test("refresh keeps the selected entry visible when compaction shortens the transcript", () => {
+		let entries = Array.from({ length: 20 }, (_, index) => entryForOverlay(`e${index}`, `payload-${index}`));
+		const viewer = new TranscriptViewerOverlay({
+			getEntries: () => entries,
+			onClose: () => {},
+			initialSelection: "first",
+		});
+		viewer.renderEmbedded(60, 6);
+		for (let index = 0; index < 15; index++) viewer.handleInput("j");
+		expect(viewer.selectedEntryId).toBe("e15");
+
+		entries = entries.slice(11);
+		viewer.refresh();
+		expect(viewer.selectedEntryId).toBe("e15");
+		const view = Bun.stripANSI(viewer.renderEmbedded(60, 6).lines.join("\n"));
+		expect(view).toContain("▶");
+		expect(view).toContain("payload-15");
+	});
+
 	test("page up/down moves selection and keeps repeated paints stable", () => {
 		const entries = Array.from({ length: 20 }, (_, index) => entryForOverlay(`e${index}`, `entry-${index}`));
 		const viewer = buildViewer(entries);
@@ -584,6 +666,30 @@ describe("PR2a: render/refresh separation and layout cache", () => {
 		expect(__transcriptViewerPerfCounters.snapshot().rebuildRuns).toBe(2);
 		const normal = viewer.render(80).join("\n");
 		expect(normal).not.toStrictEqual(fullscreen);
+	});
+
+	test("scrollByLines moves the embedded viewport without changing selection and suspends follow", () => {
+		const entries = Array.from({ length: 20 }, (_, index) =>
+			entryForOverlay(`e${index}`, `payload-${index}`, { defaultExpanded: true }),
+		);
+		const viewer = buildViewer(entries, { followTail: true, initialSelection: "latest" });
+		viewer.renderEmbedded(60, 6);
+		const before = viewer.captureView();
+		expect(viewer.followingTail).toBe(true);
+		expect(before.scrollOffset).toBeGreaterThan(DEFAULT_WHEEL_LINES);
+		const selected = viewer.selectedEntryId;
+
+		viewer.scrollByLines(-DEFAULT_WHEEL_LINES);
+		expect(viewer.captureView().scrollOffset).toBe(before.scrollOffset - DEFAULT_WHEEL_LINES);
+		expect(viewer.followingTail).toBe(false);
+		expect(viewer.selectedEntryId).toBe(selected);
+
+		viewer.scrollByLines(-1_000_000);
+		expect(viewer.captureView().scrollOffset).toBe(0);
+		expect(viewer.selectedEntryId).toBe(selected);
+		viewer.scrollByLines(1_000_000);
+		expect(viewer.captureView().scrollOffset).toBe(before.scrollOffset);
+		expect(viewer.followingTail).toBe(false);
 	});
 
 	test("fullscreen scrolling does not rebuild or refresh (viewport slice only)", () => {

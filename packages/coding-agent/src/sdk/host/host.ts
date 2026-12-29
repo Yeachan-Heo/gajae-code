@@ -3,7 +3,11 @@ import { AUTOROUTING_INACTIVE_WARNING } from "../../config/autorouting-contract"
 import { isFileLockAcquireTimeout } from "../../config/file-lock";
 import { findOperatorMessage } from "../../session/operator-error-message";
 import type { ParentCapabilityAnswer, ParentCapabilityChallenge } from "../broker/parent-capability";
-import { type InheritedContextGate, SCOPED_SEED_ABORT_OPERATION } from "../inherited-context";
+import {
+	INHERITED_CONTEXT_INSTALL_V2,
+	type InheritedContextGate,
+	SCOPED_SEED_ABORT_OPERATION,
+} from "../inherited-context";
 import {
 	EXECUTION_APPROVAL_PROOF_FIELD,
 	markVerifiedExecutionApproval,
@@ -108,6 +112,14 @@ export interface SessionSdkHostOptions extends HostEndpointAdapters {
 	onReverseCancel?: (requestId: string, reason: "provider_disconnected" | "lease_released") => void;
 	/** Best-effort capabilities mirrored from the native transport for out-of-band consumers. */
 	connectionCapabilities?: (connectionId: string) => ReadonlySet<string> | undefined;
+	/** Replay-delivery gate for connections whose host-local notification consent is revoked. */
+	connectionEventBlocked?: (connectionId: string, kind: string) => boolean;
+	/**
+	 * Post-handler directed query-response gate. Re-checked after an admitted
+	 * query resolves so a notification adapter whose consent is revoked in flight
+	 * receives a rejection instead of the stale result.
+	 */
+	connectionQueryResponseBlocked?: (connectionId: string) => boolean;
 	/** Readiness publication mode; defaults to the stock immediate contract. */
 	readiness?: SessionReadinessMode;
 	/**
@@ -178,7 +190,60 @@ export const EXECUTION_APPROVAL_RESPONDER_CAPABILITY = "execution_approval_respo
  * of every frame its positioned envelope already reached.
  */
 export const POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY = "positioned_notification_effects_v1";
+/**
+ * Explicit notification-adapter role that must honor opt-out consent. A host
+ * withholds live and replayed session frames from this connection while its
+ * local opt-out is revoked, independently of a stale persisted index row.
+ */
+export const NOTIFICATION_ROUTER_CAPABILITY = "notification_router_v1";
 export const CLIENT_PING_PONG_CAPABILITY = "client_ping_pong";
+/**
+ * Explicit notification-adapter markers that classify a connection on their
+ * own: the current router role, the notification-specific positioned-effects
+ * capability, and a provider-attested legacy adapter (which sends
+ * `provider_human_reply_attestation` before any v3 request). Shared feature
+ * capabilities negotiable by ordinary SDK clients (tool activity, ping/pong,
+ * ask controls, ephemeral turns, turn streaming) never classify a client as a
+ * notification adapter on their own.
+ */
+export const NOTIFICATION_ADAPTER_CAPABILITIES: readonly string[] = [
+	NOTIFICATION_ROUTER_CAPABILITY,
+	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
+];
+/**
+ * Shared observer and turn-stream pair negotiated by both legacy notification
+ * daemons and legacy hosted-subsession routers. It is ambiguous by itself: a
+ * base-version parent router connecting to a new opted-out child must remain
+ * admitted, while a legacy notification adapter is recognized separately by
+ * its provider attestation or its explicit notification marker.
+ */
+export const LEGACY_NOTIFICATION_ADAPTER_CAPABILITIES: readonly string[] = [
+	SESSION_HOST_OBSERVER_CAPABILITY,
+	TURN_STREAM_CAPABILITY,
+];
+/**
+ * Explicit role for the internal parent-side subsession router. It shares the
+ * non-demanding observer and turn-stream capabilities with legacy notification
+ * daemons, so it must be excluded from the ambiguous legacy signature to keep
+ * hosted child control/query RPCs admitted on an opted-out host.
+ */
+export const SUBSESSION_ROUTER_CAPABILITY = "subsession_router_v1";
+
+/** True when negotiated capabilities identify a notification-adapter connection. */
+export function isNotificationAdapterCapabilities(capabilities: ReadonlySet<string> | undefined): boolean {
+	if (capabilities === undefined) return false;
+	return NOTIFICATION_ADAPTER_CAPABILITIES.some(capability => capabilities.has(capability));
+}
+
+/** True when capabilities match the shared legacy pair and nothing explicitly resolves the role. */
+export function isAmbiguousLegacyNotificationAdapterCapabilities(
+	capabilities: ReadonlySet<string> | undefined,
+): boolean {
+	if (capabilities === undefined) return false;
+	if (NOTIFICATION_ADAPTER_CAPABILITIES.some(capability => capabilities.has(capability))) return false;
+	if (capabilities.has(SUBSESSION_ROUTER_CAPABILITY)) return false;
+	return LEGACY_NOTIFICATION_ADAPTER_CAPABILITIES.every(capability => capabilities.has(capability));
+}
 export const CAP_GATED_FRAME_KINDS: ReadonlyMap<string, string> = new Map([
 	["tool_activity", TOOL_ACTIVITY_CAPABILITY],
 	["reasoning_summary", TOOL_ACTIVITY_CAPABILITY],
@@ -862,6 +927,8 @@ export class SessionSdkHost {
 					break;
 				}
 				case "parent_capability_verify": {
+					const capabilities = this.#options.connectionCapabilities?.(connectionId);
+					const contextVersion = capabilities?.has(INHERITED_CONTEXT_INSTALL_V2) ? 2 : 1;
 					let result: ParentCapabilityAnswer = { ok: false, nonce: "", epoch: "" };
 					try {
 						result =
@@ -872,6 +939,7 @@ export class SessionSdkHost {
 								capability: frame.capability,
 								cwd: frame.cwd,
 								contextRequired: frame.contextRequired,
+								contextVersion,
 							})) ?? result;
 					} catch {
 						// Verification failures never expose callback or credential payloads.
@@ -1051,7 +1119,11 @@ export class SessionSdkHost {
 					const sinceSeq = rawSeq;
 					const replay = this.events.replay(sinceSeq, sinceGeneration);
 					const capabilities = this.#options.connectionCapabilities?.(connectionId) ?? EMPTY_CAPABILITIES;
-					const events = replay.events.filter(event => canDeliverSdkEvent(String(event.kind), capabilities));
+					const events = replay.events.filter(
+						event =>
+							canDeliverSdkEvent(String(event.kind), capabilities) &&
+							this.#options.connectionEventBlocked?.(connectionId, String(event.kind)) !== true,
+					);
 					const result: EventReplayResult = {
 						type: "event_replay_result",
 						id,
@@ -1078,8 +1150,21 @@ export class SessionSdkHost {
 				case "query_request": {
 					if (!sensitive) this.#observeRequest("query", connectionId, frame);
 					const result = await this.#options.query?.(connectionId, frame);
-					if (result !== undefined)
-						await this.#send(connectionId, { type: "query_response", ...(result as SdkFrame) });
+					if (result !== undefined) {
+						if (this.#options.connectionQueryResponseBlocked?.(connectionId) === true) {
+							await this.#send(connectionId, {
+								type: "query_response",
+								id: typeof frame.id === "string" ? frame.id : "",
+								ok: false,
+								error: {
+									code: "operation_prohibited",
+									message: "Notification adapters cannot receive query results after consent revocation.",
+								},
+							});
+						} else {
+							await this.#send(connectionId, { type: "query_response", ...(result as SdkFrame) });
+						}
+					}
 					break;
 				}
 				case "register_provider": {

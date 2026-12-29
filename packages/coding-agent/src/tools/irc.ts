@@ -41,6 +41,12 @@ interface IrcReply {
 	text: string;
 }
 
+export interface IrcObservationLink {
+	target: string;
+	incomingObservationId: string;
+	replyObservationId?: string;
+}
+
 export interface IrcDetails {
 	op: "send" | "list";
 	from?: string;
@@ -51,6 +57,7 @@ export interface IrcDetails {
 	notFound?: string[];
 	peers?: Array<{ id: string; displayName: string; kind: string; status: string; parentId?: string }>;
 	channels?: string[];
+	observations?: IrcObservationLink[];
 }
 
 export class IrcTool implements AgentTool<typeof ircSchema, IrcDetails> {
@@ -72,7 +79,7 @@ export class IrcTool implements AgentTool<typeof ircSchema, IrcDetails> {
 	}
 
 	async execute(
-		_toolCallId: string,
+		toolCallId: string,
 		params: IrcParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<IrcDetails>,
@@ -91,7 +98,7 @@ export class IrcTool implements AgentTool<typeof ircSchema, IrcDetails> {
 			return this.#executeList(registry, senderId);
 		}
 		if (params.op === "send") {
-			return this.#executeSend(registry, senderId, params, signal);
+			return this.#executeSend(registry, senderId, params, signal, toolCallId);
 		}
 		return errorResult("Unknown irc op.", { op: params.op as "send" | "list" });
 	}
@@ -130,6 +137,7 @@ export class IrcTool implements AgentTool<typeof ircSchema, IrcDetails> {
 		senderId: string,
 		params: IrcParams,
 		signal?: AbortSignal,
+		toolCallId?: string,
 	): Promise<AgentToolResult<IrcDetails>> {
 		const to = params.to?.trim();
 		const message = params.message?.trim();
@@ -164,6 +172,7 @@ export class IrcTool implements AgentTool<typeof ircSchema, IrcDetails> {
 		const delivered: string[] = [];
 		const replies: IrcReply[] = [];
 		const failed: Array<{ id: string; error: string }> = [];
+		const observations: IrcObservationLink[] = [];
 
 		// Dispatch to each target in parallel via the recipient's ephemeral
 		// side-channel. Independent calls so a slow recipient cannot stall the
@@ -181,10 +190,24 @@ export class IrcTool implements AgentTool<typeof ircSchema, IrcDetails> {
 					message,
 					awaitReply,
 					signal,
+					toolCallId,
 				});
 				delivered.push(target.id);
 				if (awaitReply && result.replyText) {
 					replies.push({ from: target.id, text: result.replyText });
+				}
+				const incomingObservationId =
+					typeof result.incomingObservationId === "string" ? result.incomingObservationId : "";
+				const replyObservationId =
+					typeof result.replyObservationId === "string" && result.replyObservationId
+						? result.replyObservationId
+						: undefined;
+				if (incomingObservationId) {
+					observations.push({
+						target: target.id,
+						incomingObservationId,
+						...(replyObservationId ? { replyObservationId } : {}),
+					});
 				}
 			} catch (err) {
 				failed.push({ id: target.id, error: err instanceof Error ? err.message : String(err) });
@@ -228,6 +251,7 @@ export class IrcTool implements AgentTool<typeof ircSchema, IrcDetails> {
 				...(replies.length > 0 ? { replies } : {}),
 				...(failed.length > 0 ? { failed } : {}),
 				...(notFound.length > 0 ? { notFound } : {}),
+				...(observations.length > 0 ? { observations } : {}),
 			},
 		};
 	}

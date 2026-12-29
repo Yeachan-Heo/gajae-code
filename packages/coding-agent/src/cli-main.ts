@@ -6,7 +6,7 @@
  */
 import "@gajae-code/utils/postmortem";
 import { Args, type CliConfig, CliParseError, Command, type CommandEntry, run } from "@gajae-code/utils/cli";
-import { APP_NAME, formatBunRuntimeError, MIN_BUN_VERSION, VERSION } from "@gajae-code/utils/dirs";
+import { APP_NAME, formatBunRuntimeError, MIN_BUN_VERSION, VERSION } from "@gajae-code/utils/cli-metadata";
 import { time } from "@gajae-code/utils/logger";
 import { ROOT_LAUNCH_FLAGS } from "./cli/root-flags";
 import {
@@ -16,7 +16,7 @@ import {
 	isHelperArgv,
 } from "./exec/bash-shell-worker-protocol";
 import { requireDaemonInternalOwnerId } from "./sdk/bus/daemon-internal-cli-args";
-import { runBashPreflight } from "./tools/bash-preflight";
+import { runBashPreflightBatch } from "./tools/bash-preflight";
 import { CONFINE_WALK_WORKER_ARG } from "./tools/confine-walk-protocol";
 
 if (Bun.semver.order(Bun.version, MIN_BUN_VERSION) < 0) {
@@ -359,30 +359,48 @@ function isSubcommand(first: string | undefined): boolean {
  * tarball installs exercise it on every CI run.
  */
 async function runSmokeTest(): Promise<void> {
-	const { smokeTestSyncWorker } = await import("@gajae-code/stats");
-	await smokeTestSyncWorker();
-	const { runNativeSmokeTest } = await import("./cli/native-smoke");
-	await runNativeSmokeTest();
-	const { smokeTestTabWorker } = await import("./tools/browser/tab-worker-smoke");
-	const { smokeTestIsolatedShell } = await import("./exec/isolated-shell");
-	const { smokeTestPublicationLivenessWatchdog } = await import("./sdk/broker/publication-liveness-watchdog-smoke");
-	await smokeTestTabWorker();
-	await smokeTestIsolatedShell();
-	// Exercises the worker protocol only; neither command is executed.
-	const preflightOptions = { cwd: process.cwd(), env: {}, brushBash: true };
-	const blockedPreflight = await runBashPreflight({ command: "rm -rf /", options: preflightOptions, overlay: {} });
-	if (blockedPreflight.block !== true || !blockedPreflight.reason) {
-		throw new Error("smoke-test: bash preflight did not block recursive root deletion");
-	}
-	const allowedPreflight = await runBashPreflight({
-		command: "printf bash-preflight-smoke",
-		options: preflightOptions,
-		overlay: {},
-	});
-	if (allowedPreflight.block !== false || allowedPreflight.requiresFreshShell !== false) {
-		throw new Error("smoke-test: bash preflight rejected a safe command");
-	}
-	await smokeTestPublicationLivenessWatchdog();
+	const runSyncWorkerSmoke = async (): Promise<void> => {
+		const { smokeTestSyncWorker } = await import("@gajae-code/stats");
+		await smokeTestSyncWorker();
+	};
+	const runNativeSmoke = async (): Promise<void> => {
+		const { runNativeSmokeTest } = await import("./cli/native-smoke");
+		await runNativeSmokeTest();
+	};
+	const runTabWorkerSmoke = async (): Promise<void> => {
+		const { smokeTestTabWorker } = await import("./tools/browser/tab-worker-smoke");
+		await smokeTestTabWorker();
+	};
+	const runIsolatedShellSmoke = async (): Promise<void> => {
+		const { smokeTestIsolatedShell } = await import("./exec/isolated-shell");
+		await smokeTestIsolatedShell();
+	};
+	const runBashPreflightSmoke = async (): Promise<void> => {
+		// Exercises the worker protocol only; neither command is executed.
+		const preflightOptions = { cwd: process.cwd(), env: {}, brushBash: true };
+		const [blockedPreflight, allowedPreflight] = await runBashPreflightBatch([
+			{ command: "rm -rf /", options: preflightOptions, overlay: {} },
+			{ command: "printf bash-preflight-smoke", options: preflightOptions, overlay: {} },
+		]);
+		if (blockedPreflight?.block !== true || !blockedPreflight.reason) {
+			throw new Error("smoke-test: bash preflight did not block recursive root deletion");
+		}
+		if (allowedPreflight?.block !== false || allowedPreflight.requiresFreshShell !== false) {
+			throw new Error("smoke-test: bash preflight rejected a safe command");
+		}
+	};
+	const runPublicationLivenessSmoke = async (): Promise<void> => {
+		const { smokeTestPublicationLivenessWatchdog } = await import("./sdk/broker/publication-liveness-watchdog-smoke");
+		await smokeTestPublicationLivenessWatchdog();
+	};
+	await Promise.all([
+		runSyncWorkerSmoke(),
+		runNativeSmoke(),
+		runTabWorkerSmoke(),
+		runIsolatedShellSmoke(),
+		runBashPreflightSmoke(),
+		runPublicationLivenessSmoke(),
+	]);
 	process.stdout.write("smoke-test: ok\n");
 }
 

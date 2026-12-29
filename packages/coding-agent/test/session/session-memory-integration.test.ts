@@ -3,7 +3,17 @@ import * as crypto from "node:crypto";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { Agent } from "@gajae-code/agent-core";
+import { getBundledModel } from "@gajae-code/ai";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
+import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { getEmbeddedPromptRevision, reviseSession } from "@gajae-code/coding-agent/sdk";
+import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
+import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import * as native from "@gajae-code/natives";
 import { getBlobsDir, getResidentCacheRootDir, getSidecarCacheRootDir, logger, TempDir } from "@gajae-code/utils";
+import type { SessionStorageStat } from "../../src/sdk/session-readonly/storage";
 import { sweepResidentCacheRoot } from "../../src/session/blob-store";
 import {
 	ManagedSessionDescendantStore,
@@ -2930,6 +2940,329 @@ it("stages and promotes default model selection without hydrating retired histor
 	}
 });
 
+it("fails closed when promoting a default model selection on storage without exact replacement", async () => {
+	const storage = new MemorySessionStorage();
+	// replaceExactSync is optional on SessionStorage; custom adapters may leave it out.
+	Object.defineProperty(storage, "replaceExactSync", { value: undefined });
+	const sessionFile = "/sessions/selection-without-exact-replacement.jsonl";
+	const records = [
+		{ type: "session", version: 5, id: "selection-no-exact", timestamp: "0", cwd: "/cwd" },
+		{ type: "custom", id: "cold", parentId: null, timestamp: "0", customType: "x", data: {} },
+		{ type: "custom", id: "kept", parentId: "cold", timestamp: "0", customType: "x", data: {} },
+		{
+			type: "compaction",
+			id: "compact",
+			parentId: "kept",
+			timestamp: "0",
+			summary: "summary",
+			firstKeptEntryId: "kept",
+			tokensBefore: 10,
+		},
+	];
+	storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+	const before = storage.readTextSync(sessionFile);
+	const open = () =>
+		SessionManager.open(
+			sessionFile,
+			SessionManager.explicitDestination("/sessions"),
+			storage,
+			"copy-retain",
+			"enabled",
+		);
+	const manager = await open();
+	try {
+		expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		const stage = await manager.stageDefaultModelSelection("provider/model", "high", { appendThinkingLevel: true });
+		expect(manager.promoteDefaultModelSelection(stage)).toMatchObject({ kind: "unknown" });
+		expect(storage.readTextSync(sessionFile)).toBe(before);
+		await manager.discardDefaultModelSelectionStage(stage);
+	} finally {
+		await manager.close();
+	}
+	const reopened = await open();
+	try {
+		expect(reopened.getLastModelChangeRole()).toBeUndefined();
+		expect(reopened.getEntry("cold")).toMatchObject({ id: "cold" });
+	} finally {
+		await reopened.close();
+	}
+});
+
+it("refuses to promote over a transcript changed after staging on storage without exact replacement", async () => {
+	const storage = new MemorySessionStorage();
+	Object.defineProperty(storage, "replaceExactSync", { value: undefined });
+	const sessionFile = "/sessions/selection-changed-without-exact-replacement.jsonl";
+	const custom = (id: string, parentId: string | null) => ({
+		type: "custom",
+		id,
+		parentId,
+		timestamp: "0",
+		customType: "x",
+		data: {},
+	});
+	const records = [
+		{ type: "session", version: 5, id: "selection-changed", timestamp: "0", cwd: "/cwd" },
+		custom("cold", null),
+		custom("kept", "cold"),
+		{
+			type: "compaction",
+			id: "compact",
+			parentId: "kept",
+			timestamp: "0",
+			summary: "summary",
+			firstKeptEntryId: "kept",
+			tokensBefore: 10,
+		},
+	];
+	storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+	const manager = await SessionManager.open(
+		sessionFile,
+		SessionManager.explicitDestination("/sessions"),
+		storage,
+		"copy-retain",
+		"enabled",
+	);
+	try {
+		expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		const stage = await manager.stageDefaultModelSelection("provider/model", "high", { appendThinkingLevel: true });
+		const changed = `${storage.readTextSync(sessionFile)}${JSON.stringify(custom("external", "compact"))}\n`;
+		storage.writeTextSync(sessionFile, changed);
+		expect(manager.promoteDefaultModelSelection(stage)).toEqual({ kind: "not_promoted" });
+		expect(storage.readTextSync(sessionFile)).toBe(changed);
+		await manager.discardDefaultModelSelectionStage(stage);
+	} finally {
+		await manager.close();
+	}
+	expect(storage.readTextSync(sessionFile)).toContain('"id":"external"');
+});
+
+it("fails closed when an append races the pre-promotion digest check without exact replacement", async () => {
+	const custom = (id: string, parentId: string | null) => ({
+		type: "custom",
+		id,
+		parentId,
+		timestamp: "0",
+		customType: "x",
+		data: {},
+	});
+	class RaceStorage extends MemorySessionStorage {
+		armed = false;
+		override readTextSync(path: string): string {
+			const original = super.readTextSync(path);
+			if (this.armed) {
+				this.armed = false;
+				super.writeTextSync(path, `${original}${JSON.stringify(custom("external", "compact"))}\n`);
+			}
+			return original;
+		}
+	}
+	const storage = new RaceStorage();
+	Object.defineProperty(storage, "replaceExactSync", { value: undefined });
+	const sessionFile = "/sessions/selection-race-without-exact-replacement.jsonl";
+	const records = [
+		{ type: "session", version: 5, id: "selection-race", timestamp: "0", cwd: "/cwd" },
+		custom("cold", null),
+		custom("kept", "cold"),
+		{
+			type: "compaction",
+			id: "compact",
+			parentId: "kept",
+			timestamp: "0",
+			summary: "summary",
+			firstKeptEntryId: "kept",
+			tokensBefore: 10,
+		},
+	];
+	storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+	const manager = await SessionManager.open(
+		sessionFile,
+		SessionManager.explicitDestination("/sessions"),
+		storage,
+		"copy-retain",
+		"enabled",
+	);
+	try {
+		expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		const stage = await manager.stageDefaultModelSelection("provider/model", "high", { appendThinkingLevel: true });
+		storage.armed = true;
+		expect(manager.promoteDefaultModelSelection(stage)).toMatchObject({ kind: "unknown" });
+		expect(storage.readTextSync(sessionFile)).toContain('"id":"external"');
+		await manager.discardDefaultModelSelectionStage(stage);
+	} finally {
+		await manager.close();
+	}
+});
+
+it("preserves a replaced default-selection temp path when bounded publication verification fails", async () => {
+	const tempDir = TempDir.createSync("@pi-bounded-selection-replaced-");
+	const storage = new FileSessionStorage();
+	const sessionFile = path.join(tempDir.path(), "bounded-default-selection.jsonl");
+	const records = [
+		{ type: "session", version: 5, id: "bounded-selection-replaced", timestamp: "0", cwd: "/cwd" },
+		{
+			type: "message",
+			id: "cold-old",
+			parentId: null,
+			timestamp: "0",
+			message: { role: "user", content: "x".repeat(100_000), timestamp: 1 },
+		},
+		{
+			type: "message",
+			id: "kept",
+			parentId: "cold-old",
+			timestamp: "0",
+			message: { role: "user", content: "kept", timestamp: 2 },
+		},
+		{
+			type: "compaction",
+			id: "compact",
+			parentId: "kept",
+			timestamp: "0",
+			summary: "summary",
+			firstKeptEntryId: "kept",
+			tokensBefore: 10,
+		},
+	];
+	storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+	const manager = await SessionManager.open(
+		sessionFile,
+		SessionManager.explicitDestination(tempDir.path()),
+		storage,
+		"copy-retain",
+		"enabled",
+	);
+	const replacementPath = path.join(tempDir.path(), "other-writer.tmp");
+	storage.writeTextSync(replacementPath, "another writer\n");
+	const realOpenSync = fs.openSync;
+	let replaced = false;
+	const openSpy = vi.spyOn(fs, "openSync").mockImplementation(((
+		pathname: fs.PathLike,
+		flags?: fs.OpenMode,
+		mode?: fs.Mode,
+	) => {
+		if (!replaced && typeof pathname === "string" && pathname.endsWith(".default-selection.tmp")) {
+			replaced = true;
+			fs.renameSync(replacementPath, pathname);
+		}
+		return realOpenSync(pathname, flags ?? "r", mode);
+	}) as typeof fs.openSync);
+	try {
+		expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		await expect(
+			manager.stageDefaultModelSelection("provider/model", "high", { appendThinkingLevel: true }),
+		).rejects.toThrow("staged_source_identity_changed");
+		expect(replaced).toBe(true);
+		const tempFiles = fs.readdirSync(tempDir.path()).filter(name => name.endsWith(".default-selection.tmp"));
+		expect(tempFiles).toHaveLength(1);
+		expect(fs.readFileSync(path.join(tempDir.path(), tempFiles[0]!), "utf8")).toBe("another writer\n");
+	} finally {
+		openSpy.mockRestore();
+		await manager.close();
+		tempDir.removeSync();
+	}
+});
+
+it("preserves a default-selection temp replacement installed before identity-bound unlink", async () => {
+	using tempDir = TempDir.createSync("@pi-bounded-selection-race-");
+	const sessionFile = path.join(tempDir.path(), "bounded-default-selection-race.jsonl");
+	const records = [
+		{ type: "session", version: 5, id: "bounded-selection-race", timestamp: "0", cwd: "/cwd" },
+		{
+			type: "message",
+			id: "cold-old",
+			parentId: null,
+			timestamp: "0",
+			message: { role: "user", content: "x".repeat(100_000), timestamp: 1 },
+		},
+		{
+			type: "message",
+			id: "kept",
+			parentId: "cold-old",
+			timestamp: "0",
+			message: { role: "user", content: "kept", timestamp: 2 },
+		},
+		{
+			type: "compaction",
+			id: "compact",
+			parentId: "kept",
+			timestamp: "0",
+			summary: "summary",
+			firstKeptEntryId: "kept",
+			tokensBefore: 10,
+		},
+	];
+	class PostPublishSourceFailureStorage extends FileSessionStorage {
+		targetPath: string | undefined;
+		failSourceCheck = false;
+		stagedTempPath: string | undefined;
+		override openStagedWriter(filePath: string, options?: SessionStorageWriterOpenOptions): StagedStreamingWriter {
+			const writer = super.openStagedWriter(filePath, options);
+			if (filePath.endsWith(".default-selection.tmp")) this.stagedTempPath = filePath;
+			return {
+				writeLine: bytes => writer.writeLine(bytes),
+				seekToLine: ordinal => writer.seekToLine(ordinal),
+				patchLine: (ordinal, bytes) => writer.patchLine(ordinal, bytes),
+				flush: () => writer.flush(),
+				fsync: () => writer.fsync(),
+				closeSync: () => writer.closeSync(),
+				publishNoReplace: () => {
+					writer.publishNoReplace();
+					this.failSourceCheck = true;
+				},
+				getPublicationIdentity: () => writer.getPublicationIdentity?.(),
+				getConfirmedPublicationIdentity: () => writer.getConfirmedPublicationIdentity?.(),
+				unlinkPublishedExactSync: (expectedSha256: string) =>
+					writer.unlinkPublishedExactSync?.(expectedSha256) ?? false,
+			};
+		}
+		override statSync(filePath: string): SessionStorageStat {
+			if (this.failSourceCheck && this.targetPath && path.resolve(filePath) === path.resolve(this.targetPath))
+				throw new Error("post_publish_source_check_failed");
+			return super.statSync(filePath);
+		}
+	}
+	const storage = new PostPublishSourceFailureStorage();
+	storage.targetPath = sessionFile;
+	storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+	const manager = await SessionManager.open(
+		sessionFile,
+		SessionManager.explicitDestination(tempDir.path()),
+		storage,
+		"copy-retain",
+		"enabled",
+	);
+	const replacementPath = path.join(tempDir.path(), "other-writer.tmp");
+	const realExactUnlink = native.exactUnlink;
+	let injectedReplacement = false;
+	const exactUnlinkSpy = vi.spyOn(native, "exactUnlink").mockImplementation((filePath, identity) => {
+		if (
+			!injectedReplacement &&
+			storage.stagedTempPath &&
+			path.resolve(filePath) === path.resolve(storage.stagedTempPath)
+		) {
+			injectedReplacement = true;
+			storage.writeTextSync(replacementPath, "another writer\n");
+			fs.rmSync(filePath, { force: true });
+			fs.renameSync(replacementPath, filePath);
+		}
+		return realExactUnlink(filePath, identity);
+	});
+	try {
+		expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		await expect(
+			manager.stageDefaultModelSelection("provider/model", "high", { appendThinkingLevel: true }),
+		).rejects.toThrow("bounded_default_selection_source_changed");
+		expect(injectedReplacement).toBe(true);
+		const tempFiles = fs.readdirSync(tempDir.path()).filter(name => name.endsWith(".default-selection.tmp"));
+		expect(tempFiles).toHaveLength(1);
+		expect(fs.readFileSync(path.join(tempDir.path(), tempFiles[0]!), "utf8")).toBe("another writer\n");
+	} finally {
+		exactUnlinkSpy.mockRestore();
+		await manager.close();
+		tempDir.removeSync();
+	}
+});
+
 it("recovers eagerly when staged selection publication outlives marker publication", async () => {
 	class MarkerFailureStorage extends MemorySessionStorage {
 		failMarkers = false;
@@ -4518,6 +4851,282 @@ describe("sidecar I/O fallback", () => {
 			expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(false);
 		} finally {
 			await manager.close();
+		}
+	});
+	it("projects cold prompt revisions without public materializer calls", async () => {
+		const storage = new MemorySessionStorage();
+		const sessionFile = "/sessions/cold-revision-projection.jsonl";
+		const at = (second: number) => `2026-01-01T00:00:0${second}.000Z`;
+		const user = (id: string, parentId: string, timestamp: string) => ({
+			type: "message",
+			id,
+			parentId,
+			timestamp,
+			message: { role: "user", content: id, timestamp: 0 },
+		});
+		const usage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const assistant = (id: string, parentId: string, timestamp: string) => ({
+			type: "message",
+			id,
+			parentId,
+			timestamp,
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text: id }],
+				api: "x",
+				provider: "x",
+				model: "x",
+				usage,
+				stopReason: "stop",
+				timestamp: 0,
+			},
+		});
+		const node = (id: string, parentId: string | null) => ({
+			type: "custom",
+			id,
+			parentId,
+			timestamp: "0",
+			customType: "node",
+			data: {},
+		});
+		const records = [
+			{ type: "session", version: 5, id: "cold-revision", timestamp: "0", cwd: "/cwd" },
+			node("root", null),
+			user("prompt-a", "root", at(1)),
+			assistant("answer-a", "prompt-a", at(2)),
+			user("prompt-b", "root", at(3)),
+			assistant("answer-b", "prompt-b", at(4)),
+			{
+				type: "compaction",
+				id: "compact-b",
+				parentId: "answer-b",
+				timestamp: at(4),
+				summary: "summary",
+				firstKeptEntryId: "answer-b",
+				tokensBefore: 1,
+			},
+			node("nested", "root"),
+			user("nested-prompt", "nested", at(5)),
+			assistant("nested-answer", "nested-prompt", at(6)),
+			{
+				type: "compaction",
+				id: "compact",
+				parentId: "nested-answer",
+				timestamp: at(7),
+				summary: "summary",
+				firstKeptEntryId: "nested-answer",
+				tokensBefore: 1,
+			},
+		];
+		storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+		const dir = TempDir.createSync("cold-revision-");
+		const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
+		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+		let manager: SessionManager | undefined;
+		let session: AgentSession | undefined;
+		try {
+			manager = await SessionManager.open(
+				sessionFile,
+				SessionManager.explicitDestination("/sessions"),
+				storage,
+				"copy-retain",
+				"enabled",
+			);
+			const model = createMockModel({ handler: { content: ["unexpected provider request"] } });
+			session = new AgentSession({
+				agent: new Agent({
+					initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5"), tools: [], messages: [] },
+					streamFn: model.stream,
+				}),
+				sessionManager: manager,
+				settings: Settings.isolated(),
+				modelRegistry: new ModelRegistry(auth),
+			});
+			await session.awaitSessionSettlement();
+			expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+			const leaf = manager.getLeafId();
+			const revisions = manager.revisionSnapshot();
+			const materializers = [
+				vi.spyOn(manager, "getTree"),
+				vi.spyOn(manager, "getEntries"),
+				vi.spyOn(manager, "getBranch"),
+			];
+			// The unbounded first branch has no usable compaction boundary.
+			expect(getEmbeddedPromptRevision(session, "prompt-a")).toBeUndefined();
+			expect(getEmbeddedPromptRevision(session, "prompt-b")).toEqual({
+				index: 0,
+				count: 2,
+				next: "nested-prompt",
+			});
+			expect(getEmbeddedPromptRevision(session, "nested-prompt")).toEqual({
+				index: 1,
+				count: 2,
+				previous: "prompt-b",
+			});
+			expect(materializers.map(spy => spy.mock.calls.length)).toEqual([0, 0, 0]);
+			expect(manager.getLeafId()).toBe(leaf);
+			expect(manager.revisionSnapshot()).toEqual(revisions);
+			expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+			const originalTranscript = storage.readTextSync(sessionFile);
+			// Even when eager hydration would fit under the default limit, do not
+			// offer or select a branch that cannot use bounded cold activation.
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = undefined;
+			expect(getEmbeddedPromptRevision(session, "prompt-a")).toBeUndefined();
+			await expect(
+				reviseSession(session, { sessionId: session.sessionId, action: "select", entryId: "prompt-a" }),
+			).rejects.toMatchObject({ code: "invalid_input" });
+			expect(manager.getLeafId()).toBe(leaf);
+			expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+			expect(storage.readTextSync(sessionFile)).toBe(originalTranscript);
+			expect(materializers.map(spy => spy.mock.calls.length)).toEqual([0, 0, 0]);
+			const entryId = getEmbeddedPromptRevision(session, "nested-prompt")?.previous;
+			const selected = await reviseSession(session, { sessionId: session.sessionId, action: "select", entryId });
+			expect(selected).toMatchObject({ selected: true, leafEntryId: "compact-b" });
+			expect(manager.getLeafId()).toBe("compact-b");
+			expect(storage.readTextSync(sessionFile)).toBe(originalTranscript);
+			expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+			expect(model.calls).toHaveLength(0);
+		} finally {
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = undefined;
+			await session?.dispose();
+			await manager?.close();
+			auth.close();
+			dir.removeSync();
+		}
+	});
+	it("refuses cold selection whose bounded activation cannot resolve a resident blob without eager fallback", async () => {
+		const storage = new MemorySessionStorage();
+		const sessionFile = "/sessions/cold-revision-missing-blob.jsonl";
+		const at = (second: number) => `2026-01-01T00:00:0${second}.000Z`;
+		const user = (id: string, parentId: string, timestamp: string) => ({
+			type: "message",
+			id,
+			parentId,
+			timestamp,
+			message: { role: "user", content: id, timestamp: 0 },
+		});
+		const usage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const assistant = (id: string, parentId: string, timestamp: string, content?: unknown[]) => ({
+			type: "message",
+			id,
+			parentId,
+			timestamp,
+			message: {
+				role: "assistant",
+				content: content ?? [{ type: "text", text: id }],
+				api: "x",
+				provider: "x",
+				model: "x",
+				usage,
+				stopReason: "stop",
+				timestamp: 0,
+			},
+		});
+		const missingImageRef = `blob:sha256:${"b".repeat(64)}`;
+		const node = (id: string, parentId: string | null) => ({
+			type: "custom",
+			id,
+			parentId,
+			timestamp: "0",
+			customType: "node",
+			data: {},
+		});
+		const records = [
+			{ type: "session", version: 5, id: "cold-revision-missing-blob", timestamp: "0", cwd: "/cwd" },
+			node("root", null),
+			node("active", "root"),
+			node("active-kept", "active"),
+			{
+				type: "compaction",
+				id: "active-compact",
+				parentId: "active-kept",
+				timestamp: at(7),
+				summary: "summary",
+				firstKeptEntryId: "active-kept",
+				tokensBefore: 1,
+			},
+			// The target branch must stay in the sidecar tail so its unresolved blob
+			// does not invalidate the cold base digest.
+			user("prompt-a", "root", at(1)),
+			assistant("answer-a", "prompt-a", at(2)),
+			user("prompt-b", "root", at(3)),
+			assistant("answer-b", "prompt-b", at(4), [
+				{ type: "text", text: "answer-b" },
+				{ type: "image", data: missingImageRef, mimeType: "image/png" },
+			]),
+			{
+				type: "compaction",
+				id: "compact-b",
+				parentId: "answer-b",
+				timestamp: at(4),
+				summary: "summary",
+				firstKeptEntryId: "answer-b",
+				tokensBefore: 1,
+			},
+			node("active-leaf", "active-compact"),
+		];
+		storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+		const dir = TempDir.createSync("cold-revision-missing-blob-");
+		const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
+		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+		let manager: SessionManager | undefined;
+		let session: AgentSession | undefined;
+		try {
+			manager = await SessionManager.open(
+				sessionFile,
+				SessionManager.explicitDestination("/sessions"),
+				storage,
+				"copy-retain",
+				"enabled",
+			);
+			const model = createMockModel({ handler: { content: ["unexpected provider request"] } });
+			session = new AgentSession({
+				agent: new Agent({
+					initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5"), tools: [], messages: [] },
+					streamFn: model.stream,
+				}),
+				sessionManager: manager,
+				settings: Settings.isolated(),
+				modelRegistry: new ModelRegistry(auth),
+			});
+			await session.awaitSessionSettlement();
+			expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+			const leaf = manager.getLeafId();
+			expect(leaf).not.toBe("compact-b");
+			const originalTranscript = storage.readTextSync(sessionFile);
+			const materializers = [
+				vi.spyOn(manager, "getTree"),
+				vi.spyOn(manager, "getEntries"),
+				vi.spyOn(manager, "getBranch"),
+			];
+			await expect(
+				reviseSession(session, { sessionId: session.sessionId, action: "select", entryId: "prompt-b" }),
+			).rejects.toMatchObject({ code: "invalid_input" });
+			expect(manager.getLeafId()).toBe(leaf);
+			expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+			expect(storage.readTextSync(sessionFile)).toBe(originalTranscript);
+			expect(materializers.map(spy => spy.mock.calls.length)).toEqual([0, 0, 0]);
+			expect(model.calls).toHaveLength(0);
+		} finally {
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = undefined;
+			await session?.dispose();
+			await manager?.close();
+			auth.close();
+			dir.removeSync();
 		}
 	});
 	it("hydrates the authoritative transcript when an authenticated flat index omits a prefix", async () => {

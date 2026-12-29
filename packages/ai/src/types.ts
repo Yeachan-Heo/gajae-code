@@ -137,6 +137,11 @@ export interface ThinkingConfig {
 	/** Optional default effort applied when this model is selected. Falls back to global default if absent. */
 	defaultLevel?: Effort;
 	/**
+	 * Whether the provider advertises off/no-reasoning as its default choice.
+	 * Session resolution honors it when no explicit user or project default exists.
+	 */
+	defaultOff?: boolean;
+	/**
 	 * Whether the model supports an explicit off/no-reasoning level. `undefined` keeps
 	 * legacy provider/API defaults; `false` hides Off and never sends a no-reasoning
 	 * effort; `true` means Off is explicitly advertised (e.g. Copilot
@@ -409,8 +414,11 @@ export type FetchImpl = ((input: string | URL | Request, init?: RequestInit) => 
 };
 
 /**
- * Detached snapshot of one outbound provider HTTP request, handed to
+ * Detached snapshot of one outbound provider request, handed to
  * {@link StreamOptions.onProviderDispatch} immediately before it is sent.
+ * HTTP dispatches carry the wire method, headers, and body; ACP `session/prompt`
+ * dispatches use the provider's ACP base URL, method `PROMPT`, empty headers,
+ * and an omitted body.
  *
  * SENSITIVE: `url` (query included), `headers` (credentials) and `body`
  * (conversation content) must never be logged or persisted. `headers` and
@@ -436,6 +444,11 @@ export interface ProviderDispatch {
 export interface ResolvedApiKey {
 	apiKey: string;
 	credentialId?: number;
+	/**
+	 * Auth configuration generation observed when this key was resolved. A request that
+	 * reaches dispatch under a different generation holds a superseded credential.
+	 */
+	credentialGeneration?: number;
 }
 
 /**
@@ -482,6 +495,8 @@ export interface StreamOptions {
 	 * unset for external, env, or otherwise unknown keys.
 	 */
 	credentialId?: number;
+	/** Auth configuration generation captured alongside `apiKey`, if known. */
+	credentialGeneration?: number;
 	/** Disables all transport-level replay; the fallback controller owns retries. */
 	fallbackManaged?: boolean;
 	/** Opaque token returned by beginAttempt for a managed transport invocation. */
@@ -597,27 +612,29 @@ export interface StreamOptions {
 	 */
 	onStreamCreated?: () => void;
 	/**
-	 * Synchronous observe/reject hook invoked immediately before each actual HTTP
-	 * send of a provider request, after every request transform (payload hooks,
-	 * compression). Every network attempt, including SDK and provider retries, is
-	 * observed.
+	 * Observe/reject hook invoked immediately before each actual provider dispatch:
+	 * an HTTP send after every request transform (payload hooks, compression) and
+	 * provider-local wait such as a mutation lock, or an ACP `session/prompt`
+	 * submission after ACP setup awaits. Every network attempt, including SDK and
+	 * provider retries and adapter-internal corrective resends, is observed and
+	 * awaited.
 	 *
 	 * The hook has no authority to replace the request or the response: the
 	 * dispatch it receives is a detached copy, and mutating it does not change the
-	 * wire request. Throwing rejects that dispatch with zero network I/O; the
-	 * rejection is not retried and the thrown error is the stream failure.
+	 * wire request. Throwing or rejecting rejects that dispatch with zero network
+	 * I/O; the refusal is terminal, not retried, and the thrown error is the
+	 * stream failure.
 	 *
 	 * SENSITIVE: the URL (including query), headers (credentials) and body
 	 * (conversation content) must never be logged or persisted.
 	 *
-	 * Currently honoured only by the built-in Anthropic Messages transport. A
-	 * caller-supplied `client` owns its own HTTP stack, so observation there
+	 * A caller-supplied `client` owns its own HTTP stack, so observation there
 	 * cannot be guaranteed and the hook is not invoked. With a caller-supplied
 	 * `fetch`, the hook observes the handoff to that function, not any additional
 	 * transformations or network requests it performs. Cache-prefix validation
 	 * must exclude those custom transports.
 	 */
-	onProviderDispatch?: (dispatch: ProviderDispatch) => void;
+	onProviderDispatch?: (dispatch: ProviderDispatch) => unknown;
 	/** Internal authority policy: disable provider-owned retries and corrective replays. */
 	disableProviderRetries?: boolean;
 	/**
@@ -787,6 +804,17 @@ export interface ImageContent {
 	mimeType: string; // e.g., "image/jpeg", "image/png"
 }
 
+/** Private audio. The URL is externalized to a session blob; never render or serialize the metadata wholesale. */
+export interface AudioAttachment {
+	audio_url: string;
+	durationSeconds?: number;
+	format?: { type: "audio/pcm"; sample_rate: number };
+	codec?: string;
+	sampleRate?: number;
+	channels?: number;
+	waveform?: number[];
+}
+
 /** Local attachment. Only videoId is part of the Responses request. */
 export interface VideoReferenceContent {
 	type: "video";
@@ -848,6 +876,13 @@ export interface VideoReadMediaWireOutput {
 }
 
 export type ToolResultProviderMetadata = (
+	| { type: "audio_read"; execution: "client"; output: AudioAttachment }
+	/** Ordinary read result. Keep its local reference and selected images out of generic tool content. */
+	| {
+			type: "video_file";
+			execution: "client";
+			output: { reference: VideoReferenceContent; frames?: NonNullable<VideoReadMediaWireOutput["frames"]> };
+	  }
 	| { type: "video_metadata"; execution: "client"; output: VideoMetadataWireOutput | string }
 	| { type: "video_read"; execution: "client"; output: VideoReadMediaWireOutput | string }
 ) & {
@@ -966,7 +1001,8 @@ export type AssistantErrorKind =
 	| "provider_safety_stop"
 	| "local_empty_response"
 	| "local_snapshot_failure"
-	| "local_buffer_overflow";
+	| "local_buffer_overflow"
+	| "local_dispatch_refusal";
 /**
  * Structured, shape-only staging-buffer overflow diagnostic carried on the
  * terminal `AssistantMessage`. Attached only by the agent runtime from its own
@@ -1016,6 +1052,7 @@ export type ProviderPayload = OpenAIResponsesHistoryPayload | AnthropicCompactio
 export interface UserMessage {
 	role: "user";
 	videoReferences?: VideoReferenceContent[];
+	audioAttachments?: AudioAttachment[];
 	content: string | (TextContent | ImageContent)[];
 	/** True if the message was injected by the system (e.g., auto-continue). */
 	synthetic?: boolean;
@@ -1605,7 +1642,7 @@ export interface Model<TApi extends Api = any> {
 	provider: Provider;
 	baseUrl: string;
 	reasoning: boolean;
-	input: ("text" | "image")[];
+	input: ("text" | "image" | "audio")[];
 	/**
 	 * Output modalities the model can produce. Defaults to text-only when
 	 * unset. A model that lists `"image"` advertises image-generation support

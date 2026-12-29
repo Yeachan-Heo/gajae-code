@@ -16,9 +16,11 @@ import {
 	writeModelCache,
 } from "@gajae-code/ai";
 import { streamOpenAICompletions } from "@gajae-code/ai/providers/openai-completions";
+import { streamOpenAIResponses } from "@gajae-code/ai/providers/openai-responses";
 import { getAgentDbPath, getAgentDir, hookFetch, logger, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { parseSetupArgs } from "../src/cli/setup-cli";
+import { providerReloadPending } from "../src/config/internal/provider-commit";
 import { ModelDiscoveryManager, type ProviderDiscoveryCallbacks } from "../src/config/model-discovery-manager";
 import { prepareModelProfileActivation } from "../src/config/model-profile-activation";
 import { ModelRegistry } from "../src/config/model-registry";
@@ -43,6 +45,7 @@ import {
 	probeOpenAIModelsList,
 	redactSecret,
 	reloadAndRefreshDiscoveryCatalog,
+	reloadAtCommit,
 	validateModelApi,
 	validateModelContextWindow,
 	validateModelInput,
@@ -133,6 +136,83 @@ describe("provider onboarding recovery guidance", () => {
 		};
 
 		expect(await reloadAndRefreshDiscoveryCatalog(registry, "gateway")).toContain("Live catalog unavailable");
+	});
+});
+
+describe("provider onboarding commit reload barrier", () => {
+	it("keeps the zero-argument hold barrier without fabricating generation evidence", async () => {
+		const calls: Array<readonly [string, string | undefined]> = [];
+		let completed = false;
+		const registry: Pick<DiscoveryCatalogRefresher, "refresh"> = {
+			refresh: async (mode, credentialSessionId, after, _signal, options) => {
+				calls.push([mode, credentialSessionId]);
+				expect(after).toBeInstanceOf(Promise);
+				expect(options).toBeUndefined();
+				await after;
+				completed = true;
+			},
+		};
+		const commit = reloadAtCommit(registry, "credential-session");
+		commit.hold();
+
+		expect(calls).toEqual([["offline", "credential-session"]]);
+		expect(completed).toBe(false);
+
+		let reloadCompleted = false;
+		const reload = commit.reload().then(() => {
+			reloadCompleted = true;
+		});
+		await Promise.resolve();
+		expect(reloadCompleted).toBe(false);
+
+		commit.release();
+		await reload;
+		expect(completed).toBe(true);
+		expect(reloadCompleted).toBe(true);
+		expect(calls).toHaveLength(1);
+	});
+
+	it("rejects an explicit invalid staged file instead of falling back to the barrier-only hold", async () => {
+		const modelsPath = await tempModelsPath();
+		const missingStaged = path.join(path.dirname(modelsPath), "missing-staged.yml");
+		let refreshed = 0;
+		const registry: Pick<DiscoveryCatalogRefresher, "refresh"> = {
+			refresh: async () => {
+				refreshed++;
+			},
+		};
+		const commit = reloadAtCommit(registry);
+
+		expect(() => commit.hold(missingStaged)).toThrow();
+		expect(refreshed).toBe(0);
+	});
+
+	it("keeps the durable marker for staged-file holds until the queued publication commits", async () => {
+		const modelsPath = await tempModelsPath();
+		const staged = path.join(path.dirname(modelsPath), "models.yml.staged");
+		await Bun.write(staged, "providers: {}\n");
+		let publish: (() => void) | undefined;
+		let sawMarker = false;
+		const registry: Pick<DiscoveryCatalogRefresher, "refresh"> = {
+			refresh: async (_mode, _credentialSessionId, after, _signal, options) => {
+				sawMarker = providerReloadPending(staged);
+				publish = options?.onCommitPublished;
+				await after;
+			},
+		};
+		const commit = reloadAtCommit(registry);
+		commit.hold(staged);
+
+		expect(sawMarker).toBe(true);
+		expect(providerReloadPending(staged)).toBe(true);
+		expect(publish).toBeTypeOf("function");
+
+		publish?.();
+		expect(providerReloadPending(staged)).toBe(false);
+
+		commit.release();
+		await commit.reload();
+		expect(providerReloadPending(staged)).toBe(false);
 	});
 });
 
@@ -1105,6 +1185,108 @@ describe("provider onboarding setup core", () => {
 		}
 	});
 
+	it("adds HaryAI with seeded chat models, their limits and per-model API routing", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "haryai", modelsPath });
+		const seeded = [
+			{ id: "deepseek-flash", input: ["text", "image"], contextWindow: 1_048_576, maxTokens: 384_000 },
+			{ id: "deepseek-v4-pro", input: ["text"], contextWindow: 1_048_576, maxTokens: 384_000 },
+			{ id: "claude-opus-5-6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000 },
+			{ id: "claude-sonnet-5-6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000 },
+			{ id: "claude-haiku-5-5", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000 },
+			{ id: "gpt-6.2-sol", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000 },
+		];
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<string, { discovery?: unknown; disableImplicitDiscovery?: unknown; models?: unknown }>;
+		};
+		const provider = parsed.providers?.haryai;
+
+		expect(result.providerId).toBe("haryai");
+		expect(result.presetName).toBe("HaryAI");
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.haryai.com/v1",
+			api: "openai-completions",
+			apiKeyEnv: "HARYAI_API_KEY",
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+		});
+		expect(provider?.discovery).toBeUndefined();
+		expect(provider?.disableImplicitDiscovery).toBe(true);
+		expect(result.modelIds).toEqual(seeded.map(model => model.id));
+		expect(provider?.models).toEqual(
+			seeded.map(model => ({
+				...model,
+				api: model.id === "gpt-6.2-sol" ? "openai-responses" : "openai-completions",
+			})),
+		);
+
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey("haryai", "test-key");
+		const registry = new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			expect(registry.mayDiscoverModels("haryai")).toBe(false);
+			for (const model of seeded) {
+				expect(registry.find("haryai", model.id)).toMatchObject({
+					...model,
+					baseUrl: "https://api.haryai.com/v1",
+					api: model.id === "gpt-6.2-sol" ? "openai-responses" : "openai-completions",
+				});
+			}
+		} finally {
+			await registry.dispose();
+			authStorage.close();
+		}
+	});
+
+	it("adds TrustedRouter with seeded chat models and their limits", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "trustedrouter", modelsPath });
+		const seeded = [
+			{ id: "anthropic/claude-opus-5.6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000 },
+			{ id: "anthropic/claude-sonnet-5.6", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000 },
+			{ id: "anthropic/claude-haiku-5.5", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 128_000 },
+			{ id: "openai/gpt-6.2-sol", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000 },
+			{ id: "google/gemini-4-neon", input: ["text", "image"], contextWindow: 1_048_576, maxTokens: 65_536 },
+			{ id: "deepseek/deepseek-v4.1-flash", input: ["text", "image"], contextWindow: 1_048_576, maxTokens: 131_072 },
+			{ id: "z-ai/glm-5.4", input: ["text", "image"], contextWindow: 1_048_576, maxTokens: 131_072 },
+			{ id: "moonshotai/kimi-k3.1-pro", input: ["text", "image"], contextWindow: 1_048_576, maxTokens: 131_072 },
+		];
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<string, { discovery?: unknown; disableImplicitDiscovery?: unknown; models?: unknown }>;
+		};
+		const provider = parsed.providers?.trustedrouter;
+
+		expect(result.providerId).toBe("trustedrouter");
+		expect(result.presetName).toBe("TrustedRouter");
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.trustedrouter.com/v1",
+			api: "openai-completions",
+			apiKeyEnv: "TRUSTEDROUTER_API_KEY",
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+		});
+		expect(provider?.discovery).toBeUndefined();
+		expect(provider?.disableImplicitDiscovery).toBe(true);
+		expect(result.modelIds).toEqual(seeded.map(model => model.id));
+		expect(provider?.models).toEqual(seeded);
+		expect(findProviderPreset("trusted-router")?.id).toBe("trustedrouter");
+
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey("trustedrouter", "test-key");
+		const registry = new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			expect(registry.mayDiscoverModels("trustedrouter")).toBe(false);
+			for (const model of seeded) {
+				expect(registry.find("trustedrouter", model.id)).toMatchObject({
+					...model,
+					baseUrl: "https://api.trustedrouter.com/v1",
+					api: "openai-completions",
+				});
+			}
+		} finally {
+			await registry.dispose();
+			authStorage.close();
+		}
+	});
+
 	it("rejects preset context windows for unknown models or invalid sizes", () => {
 		expect(() => validateModelContextWindow({ other: 1000 }, ["model"], "example")).toThrow("unknown model 'other'");
 		for (const value of [0, -1, 1.5, Number.NaN]) {
@@ -1593,6 +1775,351 @@ describe("provider onboarding setup core", () => {
 			compat: { supportsStore: false, maxTokensField: "max_tokens" },
 		});
 		expect(findProviderPreset("flatkey-ai")?.id).toBe("flatkey");
+	});
+
+	it("adds Voight with automatic discovery and no pinned model IDs", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({
+			preset: "voight",
+			modelsPath,
+			probeDiscovery: async () => {
+				throw new Error("preset adds must not probe live endpoints");
+			},
+		});
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as { providers?: Record<string, unknown> };
+
+		expect(result.providerId).toBe("voight");
+		expect(result.presetName).toBe("Voight");
+		expect(result.modelIds).toEqual([]);
+		expect(result.credentialSource).toBe("env");
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(parsed.providers?.voight).toEqual({
+			baseUrl: "https://gateway.voight.xyz/v1",
+			api: "openai-completions",
+			auth: "apiKey",
+			apiKeyEnv: "VOIGHT_API_KEY",
+			discovery: { type: "openai-models-list" },
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+		});
+		expect(findProviderPreset("voight-xyz")?.id).toBe("voight");
+	});
+
+	it("adds OakLM with automatic discovery and no pinned model IDs", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({
+			preset: "oaklm",
+			modelsPath,
+			probeDiscovery: async () => {
+				throw new Error("preset adds must not probe live endpoints");
+			},
+		});
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as { providers?: Record<string, unknown> };
+
+		expect(result.providerId).toBe("oaklm");
+		expect(result.presetName).toBe("OakLM");
+		expect(result.modelIds).toEqual([]);
+		expect(result.credentialSource).toBe("env");
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(parsed.providers?.oaklm).toEqual({
+			baseUrl: "https://api.oaklm.com/v1",
+			api: "openai-completions",
+			auth: "apiKey",
+			apiKeyEnv: "OAKLM_API_KEY",
+			discovery: { type: "openai-models-list" },
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+		});
+	});
+
+	it("adds GMI Cloud with automatic discovery and no pinned model IDs", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({
+			preset: "gmicloud",
+			modelsPath,
+			probeDiscovery: async () => {
+				throw new Error("preset adds must not probe live endpoints");
+			},
+		});
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as { providers?: Record<string, unknown> };
+
+		expect(result.providerId).toBe("gmicloud");
+		expect(result.presetName).toBe("GMI Cloud");
+		expect(result.modelIds).toEqual([]);
+		expect(result.credentialSource).toBe("env");
+		const provider = parsed.providers?.gmicloud as {
+			compat?: Record<string, unknown>;
+			modelOverrides?: Record<string, unknown>;
+		};
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.gmi-serving.com/v1",
+			api: "openai-completions",
+			auth: "apiKey",
+			apiKeyEnv: "GMI_API_KEY",
+			discovery: {
+				type: "openai-models-list",
+				apiByModelPrefix: {
+					claude: "openai-completions",
+					"anthropic/claude": "openai-completions",
+					"openai/gpt-6.2": "openai-responses",
+					"openai/gpt-6.3": "openai-responses",
+				},
+			},
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+			modelOverrides: {
+				"openai/gpt-5.5": {
+					compat: { supportsDeveloperRole: true, maxTokensField: "max_completion_tokens" },
+				},
+				"stepfun-ai/Step-5": {
+					reasoning: true,
+					compat: {
+						supportsReasoningEffort: true,
+						reasoningEffortMap: { low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" },
+					},
+				},
+			},
+		});
+		expect(provider.compat).toEqual({ supportsStore: false, maxTokensField: "max_tokens" });
+		expect(provider.modelOverrides?.["Qwen/Qwen4-Max"]).toEqual({
+			compat: { maxTokensField: "max_completion_tokens" },
+		});
+		expect(provider.modelOverrides?.["deepseek-ai/DeepSeek-V4.1-Flash"]).not.toMatchObject({
+			compat: { maxTokensField: "max_completion_tokens" },
+		});
+		expect(findProviderPreset("gmi")?.id).toBe("gmicloud");
+		expect(findProviderPreset("gmi-cloud")?.id).toBe("gmicloud");
+	});
+
+	it("discovers GMI Cloud models and sends authenticated streaming tool calls and errors", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "gmicloud", modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey("gmicloud", "test-key");
+		const requests: { url: string; authorization: string | null; body?: Record<string, unknown> }[] = [];
+		let rejectChat = false;
+		using _hook = hookFetch(async (input, init) => {
+			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+			const authorization = request.headers.get("authorization");
+			if (request.url === "https://api.gmi-serving.com/v1/models") {
+				requests.push({ url: request.url, authorization });
+				return Response.json({
+					object: "list",
+					data: [
+						{ id: "deepseek-ai/DeepSeek-R1", object: "model" },
+						{ id: "meta-llama/Llama-3.3-70B-Instruct", object: "model" },
+						{ id: "anthropic/claude-sonnet-4.6", object: "model" },
+						{ id: "openai/gpt-5.5", object: "model" },
+						{ id: "stepfun-ai/Step-5", object: "model" },
+						{ id: "Qwen/Qwen4-Max", object: "model" },
+					],
+				});
+			}
+			if (request.url !== "https://api.gmi-serving.com/v1/chat/completions") {
+				throw new Error(`Unexpected URL: ${request.url}`);
+			}
+			requests.push({ url: request.url, authorization, body: (await request.json()) as Record<string, unknown> });
+			if (rejectChat) {
+				return Response.json({ error: { message: "Invalid API key" } }, { status: 401 });
+			}
+			return new Response(
+				'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\\"path\\":"}}]},"finish_reason":null}]}\n\n' +
+					'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"a.txt\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n' +
+					"data: [DONE]\n\n",
+				{ headers: { "Content-Type": "text/event-stream" } },
+			);
+		});
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			await registry.refreshProvider("gmicloud", "online");
+			const context = {
+				systemPrompt: ["Be brief."],
+				messages: [
+					{ role: "developer" as const, content: "Follow the workspace rules.", timestamp: Date.now() },
+					{ role: "user" as const, content: "Read a.txt", timestamp: Date.now() },
+				],
+				tools: [
+					{
+						name: "read",
+						description: "Read a file",
+						parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+					},
+				],
+			};
+			const options = { apiKey: "test-key", reasoning: Effort.High, maxTokens: 512 };
+
+			for (const id of [
+				"deepseek-ai/DeepSeek-R1",
+				"meta-llama/Llama-3.3-70B-Instruct",
+				"anthropic/claude-sonnet-4.6",
+				"openai/gpt-5.5",
+				"stepfun-ai/Step-5",
+				"Qwen/Qwen4-Max",
+			]) {
+				const model = registry.find("gmicloud", id) as Model<"openai-completions">;
+				expect(model.api).toBe("openai-completions");
+				const response = await streamOpenAICompletions(model, context, options).result();
+				expect(response.stopReason).toBe("toolUse");
+				expect(response.content).toMatchObject([
+					{ type: "toolCall", id: "call_1", name: "read", arguments: { path: "a.txt" } },
+				]);
+				const body = requests.at(-1)!.body!;
+				const usesMaxCompletionTokens =
+					id === "anthropic/claude-sonnet-4.6" || id === "openai/gpt-5.5" || id === "Qwen/Qwen4-Max";
+				expect(body).toMatchObject(
+					usesMaxCompletionTokens
+						? { model: id, stream: true, max_completion_tokens: 512 }
+						: { model: id, stream: true, max_tokens: 512 },
+				);
+				expect(body).not.toHaveProperty(usesMaxCompletionTokens ? "max_tokens" : "max_completion_tokens");
+				expect(body.tools).toMatchObject([{ type: "function", function: { name: "read" } }]);
+				const messages = body.messages as { role: string; content: unknown }[];
+				expect(body).not.toHaveProperty("store");
+				if (id === "openai/gpt-5.5") {
+					expect(messages[0]?.role).toBe("developer");
+					expect(messages).toContainEqual({
+						role: "developer",
+						content: "Follow the workspace rules.",
+					});
+					expect(body).not.toHaveProperty("reasoning_effort");
+				} else if (id === "stepfun-ai/Step-5") {
+					expect(messages[0]?.role).toBe("system");
+					expect(messages).toContainEqual({ role: "user", content: "Follow the workspace rules." });
+					expect(body.reasoning_effort).toBe("high");
+				} else {
+					expect(messages[0]?.role).toBe("system");
+					expect(messages).toContainEqual({ role: "user", content: "Follow the workspace rules." });
+					expect(body).not.toHaveProperty("reasoning_effort");
+				}
+			}
+
+			rejectChat = true;
+			const model = registry.find("gmicloud", "deepseek-ai/DeepSeek-R1") as Model<"openai-completions">;
+			const failed = await streamOpenAICompletions(model, context, options).result();
+			expect(failed.stopReason).toBe("error");
+			expect(failed.errorMessage).toContain("Invalid API key");
+			expect(requests.map(request => request.authorization)).toEqual(requests.map(() => "Bearer test-key"));
+		} finally {
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
+	it("routes GMI Cloud GPT-6.2 and GPT-6.3 tool calls through the Responses API", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "gmicloud", modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey("gmicloud", "test-key");
+		const ids = ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra", "openai/gpt-6.3-astra"];
+		const requests: { url: string; body: Record<string, unknown> }[] = [];
+		const events = [
+			{
+				type: "response.output_item.added",
+				output_index: 0,
+				item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "read", arguments: "" },
+			},
+			{
+				type: "response.function_call_arguments.delta",
+				output_index: 0,
+				item_id: "fc_1",
+				delta: '{"path":"a.txt"}',
+			},
+			{
+				type: "response.output_item.done",
+				output_index: 0,
+				item: {
+					type: "function_call",
+					id: "fc_1",
+					call_id: "call_1",
+					name: "read",
+					arguments: '{"path":"a.txt"}',
+				},
+			},
+			{ type: "response.completed", response: { id: "resp_1", status: "completed" } },
+		];
+		using _hook = hookFetch(async (input, init) => {
+			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+			if (request.url === "https://api.gmi-serving.com/v1/models") {
+				return Response.json({ object: "list", data: ids.map(id => ({ id, object: "model" })) });
+			}
+			requests.push({ url: request.url, body: (await request.json()) as Record<string, unknown> });
+			return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+				headers: { "Content-Type": "text/event-stream" },
+			});
+		});
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			await registry.refreshProvider("gmicloud", "online");
+			for (const id of ids) {
+				const model = registry.find("gmicloud", id) as Model<"openai-responses">;
+				expect(model.api).toBe("openai-responses");
+				const response = await streamOpenAIResponses(
+					model,
+					{
+						messages: [{ role: "user", content: "Read a.txt", timestamp: Date.now() }],
+						tools: [
+							{
+								name: "read",
+								description: "Read a file",
+								parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+							},
+						],
+					},
+					{ apiKey: "test-key", reasoning: Effort.High, maxTokens: 512 },
+				).result();
+				expect(response.stopReason).toBe("toolUse");
+				expect(response.content).toMatchObject([{ type: "toolCall", name: "read", arguments: { path: "a.txt" } }]);
+				expect(requests.at(-1)!.url).toBe("https://api.gmi-serving.com/v1/responses");
+				expect(requests.at(-1)!.body).toMatchObject({
+					model: id,
+					max_output_tokens: 512,
+					reasoning: { effort: "high" },
+					tools: [{ type: "function", name: "read" }],
+				});
+			}
+		} finally {
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
+	it("applies documented GMI Cloud model limits and effort levels", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "gmicloud", modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey("gmicloud", "test-key");
+		const claudeIds = [
+			"anthropic/claude-haiku-4.5",
+			"anthropic/claude-opus-4.1",
+			"anthropic/claude-opus-4.5",
+			"anthropic/claude-opus-4.6",
+			"anthropic/claude-opus-4.7",
+			"anthropic/claude-sonnet-4",
+			"anthropic/claude-sonnet-4.5",
+			"anthropic/claude-sonnet-4.6",
+		];
+		using _hook = hookFetch(async () =>
+			Response.json({
+				object: "list",
+				data: [...claudeIds, "MiniMaxAI/MiniMax-M4"].map(id => ({ id, object: "model" })),
+			}),
+		);
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			await registry.refreshProvider("gmicloud", "online");
+			for (const id of claudeIds) {
+				const model = registry.find("gmicloud", id) as Model<"openai-completions">;
+				expect(model.api).toBe("openai-completions");
+				expect(model.compat?.maxTokensField).toBe("max_completion_tokens");
+			}
+			expect(getSupportedEfforts(registry.find("gmicloud", "MiniMaxAI/MiniMax-M4")!)).toEqual([
+				Effort.Low,
+				Effort.Medium,
+				Effort.High,
+				Effort.XHigh,
+				Effort.Max,
+			]);
+		} finally {
+			await registry.dispose();
+			auth.close();
+		}
 	});
 
 	it.each([

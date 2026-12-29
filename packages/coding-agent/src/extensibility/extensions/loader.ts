@@ -15,6 +15,7 @@ import { loadCapability } from "../../discovery";
 import { getExtensionNameFromPath } from "../../discovery/helpers";
 import type { ExecOptions } from "../../exec/exec";
 import { execCommand } from "../../exec/exec";
+import type * as CodingAgentPackage from "../../index";
 import type { QueuedRunStartFailure } from "../../session/agent-session";
 import type { CustomMessage } from "../../session/messages";
 import { EventBus } from "../../utils/event-bus";
@@ -276,16 +277,26 @@ class ConcreteExtensionAPI implements ExtensionAPI {
 	readonly logger = logger;
 	readonly typebox = TypeBox;
 	readonly zod = Zod;
+	readonly #pi: typeof CodingAgentPackage | undefined;
 
 	constructor(
-		public readonly pi: typeof import("@gajae-code/coding-agent"),
+		pi: typeof CodingAgentPackage | undefined,
 		private readonly extension: Extension,
 		private readonly runtime: IExtensionRuntime,
 		private readonly activation: ExtensionActivationScope,
 		private readonly cwd: string,
 		public readonly events: EventBus,
-	) {}
+	) {
+		this.#pi = pi;
+	}
 	#handlerRegistrationOrder = 0;
+
+	get pi(): typeof CodingAgentPackage {
+		if (!this.#pi) {
+			throw new Error("ExtensionAPI.pi is unavailable when loaded with provideCodingAgentModule=false");
+		}
+		return this.#pi;
+	}
 
 	on<F extends HandlerFn>(event: string, handler: F): void {
 		const list = this.extension.handlers.get(event) ?? [];
@@ -582,17 +593,12 @@ export async function loadExtensionFromFactory(
 	eventBus: EventBus,
 	runtime: IExtensionRuntime,
 	name = "<inline>",
+	options?: { provideCodingAgentModule?: boolean },
 ): Promise<Extension> {
 	const extension = createExtension(name, name);
 	const activation = new ExtensionActivationScope(runtime);
-	const api = new ConcreteExtensionAPI(
-		await import("@gajae-code/coding-agent"),
-		extension,
-		runtime,
-		activation,
-		cwd,
-		eventBus,
-	);
+	const pi = options?.provideCodingAgentModule === false ? undefined : await import("@gajae-code/coding-agent");
+	const api = new ConcreteExtensionAPI(pi, extension, runtime, activation, cwd, eventBus);
 	try {
 		await factory(api);
 	} catch (err) {

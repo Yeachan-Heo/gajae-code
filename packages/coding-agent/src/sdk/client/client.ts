@@ -42,13 +42,16 @@ export class SdkClientError extends Error {
 		message: string,
 		details?: unknown,
 		reconnect?: SdkReconnectExhaustedDetails,
-		options: { transport?: boolean } = {},
+		options: { transport?: boolean; admitted?: false } = {},
 	) {
 		super(message);
 		this.name = "SdkClientError";
 		this.code = code;
 		this.details = details;
-		if (details !== null && typeof details === "object" && (details as { admitted?: unknown }).admitted === false)
+		if (
+			options.admitted === false ||
+			(details !== null && typeof details === "object" && (details as { admitted?: unknown }).admitted === false)
+		)
 			this.admitted = false;
 		this.transport = options.transport === true;
 		if (reconnect) this.reconnect = reconnect;
@@ -132,14 +135,18 @@ function transportError(
 	message: string,
 	details?: unknown,
 	reconnect?: SdkReconnectExhaustedDetails,
+	options: { admitted?: false } = {},
 ): SdkClientError {
-	return new SdkClientError(code, message, details, reconnect, { transport: true });
+	return new SdkClientError(code, message, details, reconnect, { transport: true, ...options });
 }
 
 /** A prepared transport operation failed before any wire handoff. */
 export class SdkPreparedDispatchError extends SdkClientError {
 	constructor(error: SdkClientError) {
-		super(error.code, error.message, error.details, error.reconnect, { transport: error.transport });
+		super(error.code, error.message, error.details, error.reconnect, {
+			transport: error.transport,
+			...(error.admitted === false ? { admitted: false as const } : {}),
+		});
 		this.name = "SdkPreparedDispatchError";
 	}
 }
@@ -404,7 +411,9 @@ export class SdkClient {
 	#disconnectHandlers = new Set<() => void>();
 	#closePromise: Promise<void> | undefined;
 	#deferredSettlements: Array<() => void> = [];
+	#deferredFrameEvents: Array<{ correlated: boolean; settle?: () => void; observe?: () => void }> = [];
 	#settlementFlushScheduled = false;
+	#frameObserverFlushScheduled = false;
 
 	#closed = false;
 	connectionId?: string;
@@ -527,6 +536,11 @@ export class SdkClient {
 	supportsCapability(capability: string): boolean {
 		const current = this.#currentSocketRecord;
 		return this.#isActive(current) && current?.capabilities?.has(capability) === true;
+	}
+
+	/** Whether the current authenticated host hello advertised a capability. */
+	hasHostCapability(capability: string): boolean {
+		return this.supportsCapability(capability);
 	}
 
 	async control(
@@ -866,8 +880,11 @@ export class SdkClient {
 				this.#sentRecords.delete(id);
 				const sendError =
 					error instanceof SdkClientError
-						? error
-						: transportError("unavailable", "SDK WebSocket send failed", error);
+						? new SdkClientError(error.code, error.message, error.details, error.reconnect, {
+								transport: error.transport,
+								admitted: false,
+							})
+						: transportError("unavailable", "SDK WebSocket send failed", error, undefined, { admitted: false });
 				this.#settlePending(
 					id,
 					pending,
@@ -1236,6 +1253,7 @@ export class SdkClient {
 			typeof frame.id === "string" ? frame.id : typeof frame.requestId === "string" ? frame.requestId : undefined;
 		let sensitive = false;
 		let correlated = false;
+		let deferredResponseSettlement: (() => void) | undefined;
 		if (id) {
 			const pending = this.#pending.get(id);
 			if (pending?.incarnation === incarnation) {
@@ -1247,12 +1265,23 @@ export class SdkClient {
 					frame.ok === false || frame.status === "error" ? errorFrom(frame) : frame,
 					false,
 					true,
-					true,
+					run => {
+						deferredResponseSettlement = run;
+					},
 				);
 			}
 		}
-		if (sensitive || (!correlated && (frame.type === "control_response" || frame.type === "query_response"))) return;
-		this.#notifyFrameHandlers(frame);
+		if (correlated) {
+			const observe = sensitive ? undefined : () => this.#notifyFrameHandlers(frame);
+			this.#enqueueDeferredFrameEvent({
+				correlated: true,
+				settle: deferredResponseSettlement,
+				observe,
+			});
+			return;
+		}
+		if (sensitive || frame.type === "control_response" || frame.type === "query_response") return;
+		this.#enqueueDeferredFrameEvent({ correlated: false, observe: () => this.#notifyFrameHandlers(frame) });
 	}
 
 	/**
@@ -1268,6 +1297,42 @@ export class SdkClient {
 		void Bun.sleep(0).then(() => {
 			this.#settlementFlushScheduled = false;
 			for (const run of this.#deferredSettlements.splice(0)) run();
+			this.#scheduleDeferredFrameEvents();
+		});
+	}
+
+	#enqueueDeferredFrameEvent(event: { correlated: boolean; settle?: () => void; observe?: () => void }): void {
+		const deferred =
+			this.#settlementFlushScheduled ||
+			this.#deferredSettlements.length > 0 ||
+			this.#frameObserverFlushScheduled ||
+			this.#deferredFrameEvents.length > 0;
+		if (deferred || event.correlated) {
+			this.#deferredFrameEvents.push(event);
+			this.#scheduleDeferredFrameEvents();
+			return;
+		}
+		event.observe?.();
+	}
+
+	#scheduleDeferredFrameEvents(): void {
+		if (this.#frameObserverFlushScheduled || this.#deferredFrameEvents.length === 0) return;
+		this.#frameObserverFlushScheduled = true;
+		void Bun.sleep(0).then(() => {
+			this.#frameObserverFlushScheduled = false;
+			if (this.#settlementFlushScheduled) return;
+			// Process one FIFO slice: ordinary frames flush together, while each correlated
+			// response settles and notifies in its own macrotask so its promise continuations
+			// run after the response observer but before later frame observers.
+			while (this.#deferredFrameEvents.length > 0) {
+				const event = this.#deferredFrameEvents.shift()!;
+				event.settle?.();
+				event.observe?.();
+				if (event.correlated) {
+					this.#scheduleDeferredFrameEvents();
+					return;
+				}
+			}
 		});
 	}
 
@@ -1325,11 +1390,13 @@ export class SdkClient {
 			typeof frame.connectionId === "string" && frame.connectionId.length > 0 ? frame.connectionId : undefined;
 		const reconnecting = this.connectionId !== undefined && this.connectionId !== connectionId;
 		incarnation.connectionId = connectionId;
-		const capabilities = Array.isArray(frame.capabilities)
-			? frame.capabilities.filter((value): value is string => typeof value === "string")
-			: [];
-		incarnation.capabilities = new Set(capabilities);
-		incarnation.idleReleaseV1 = capabilities.includes("session.release_idle.v1");
+		const capabilities = new Set(
+			Array.isArray(frame.capabilities)
+				? frame.capabilities.filter((value): value is string => typeof value === "string")
+				: [],
+		);
+		incarnation.capabilities = capabilities;
+		incarnation.idleReleaseV1 = capabilities.has("session.release_idle.v1");
 		this.connectionId = connectionId;
 		incarnation.phase = "active";
 		this.#currentSocketRecord = incarnation;
@@ -1339,12 +1406,11 @@ export class SdkClient {
 		const resolveHello = incarnation.resolveHello;
 		incarnation.resolveHello = undefined;
 		incarnation.rejectHello = undefined;
-		const settleHello = (): void => {
-			resolveHello?.();
-			if (reconnecting) this.#notifyReconnectHandlers();
-		};
-		if (deferSettlement) this.#deferMessageSettlement(settleHello);
-		else settleHello();
+		if (deferSettlement && resolveHello) this.#deferMessageSettlement(resolveHello);
+		else resolveHello?.();
+		// Replay consumers must hold live frames immediately, even when the hello
+		// promise settles on a later task to avoid re-entering Bun's receiver.
+		if (reconnecting) this.#notifyReconnectHandlers();
 	}
 
 	#settlePending(
@@ -1353,7 +1419,7 @@ export class SdkClient {
 		result: unknown,
 		transportFailure = false,
 		responseReceived = false,
-		deferSettlement = false,
+		deferSettlement: boolean | ((run: () => void) => void) = false,
 	): void {
 		if (this.#pending.get(id) !== pending) return;
 		this.#pending.delete(id);
@@ -1361,7 +1427,8 @@ export class SdkClient {
 		clearTimeout(pending.timer);
 		if (responseReceived) pending.onResponse?.();
 		const settle = (run: () => void): void => {
-			if (deferSettlement) this.#deferMessageSettlement(run);
+			if (typeof deferSettlement === "function") deferSettlement(run);
+			else if (deferSettlement) this.#deferMessageSettlement(run);
 			else run();
 		};
 		if (result instanceof Error) {

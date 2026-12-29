@@ -8,6 +8,11 @@
 		"lastChangelogVersion": {
 			"type": "string"
 		},
+		"legacyFallbackTails": {
+			"type": "object",
+			"additionalProperties": true,
+			"default": {}
+		},
 		"auth": {
 			"type": "object",
 			"properties": {
@@ -2764,6 +2769,7 @@
 						"contextdev",
 						"tinyfish",
 						"searchapi",
+						"serpapi",
 						"webrouter"
 					],
 					"default": "auto"
@@ -2796,6 +2802,7 @@
 							"contextdev",
 							"tinyfish",
 							"searchapi",
+							"serpapi",
 							"webrouter"
 						]
 					},
@@ -3264,6 +3271,7 @@
 						"contextdev",
 						"tinyfish",
 						"searchapi",
+						"serpapi",
 						"webrouter"
 					],
 					"description": "Provider for web search tool",

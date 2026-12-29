@@ -279,8 +279,8 @@ describe.skipIf(process.platform === "win32")("resident cache root trust boundar
 	] as const)("demotes the whole resident store after %s, preserves old content, and retries the triggering append once", async (injection, expectedReason, expectedCauseCode) => {
 		const root = makeTempDir();
 		const manager = createManager(root);
-		const preDemotionText = `pre-demotion ${"a".repeat(4096)}`;
-		const triggeringText = `triggering append ${"b".repeat(4096)}`;
+		const preDemotionText = `pre-demotion ${"a".repeat(16_384)}`;
+		const triggeringText = `triggering append ${"b".repeat(16_384)}`;
 		const triggeringBytes = Buffer.from(triggeringText, "utf8");
 		try {
 			const preDemotionId = appendLargeUserText(manager, preDemotionText);
@@ -387,9 +387,9 @@ describe.skipIf(process.platform === "win32")("resident demotion salvages an unr
 	it("keeps the session usable and substitutes a placeholder instead of throwing", () => {
 		const root = makeTempDir();
 		const manager = createManager(root);
-		const lostText = `lost body ${"L".repeat(8192)}`;
-		const keptText = `kept body ${"K".repeat(8192)}`;
-		const triggerText = `trigger ${"T".repeat(8192)}`;
+		const lostText = `lost body ${"L".repeat(16_384)}`;
+		const keptText = `kept body ${"K".repeat(16_384)}`;
+		const triggerText = `trigger ${"T".repeat(16_384)}`;
 		try {
 			const lostId = appendLargeUserText(manager, lostText);
 			const keptId = appendLargeUserText(manager, keptText);
