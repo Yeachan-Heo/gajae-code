@@ -24,14 +24,39 @@ export const INHERITED_CONTEXT_DENIED_TOOLS: ReadonlySet<string> = new Set([
 	"task",
 ]);
 
+/**
+ * Parent tools that grant local process-execution authority for Broker-side
+ * worktree preparation. Only tools that execute local processes or code belong
+ * here: remote-command tools such as `ssh` and orchestration tools such as
+ * `subsession`, `subagent`, or `task` do not authorize local package
+ * installation or repository-controlled lifecycle scripts.
+ */
+export const INHERITED_CONTEXT_EXECUTION_TOOLS: ReadonlySet<string> = new Set([
+	"bash",
+	"bisect",
+	"computer",
+	"debug",
+	"eval",
+	"lsp",
+	"monitor",
+	"python",
+	"recipe",
+]);
+
+/** Derive local process-execution authority from the parent's pre-filter active tools. */
+export function inheritedContextProcessExecution(activeToolNames: readonly string[]): boolean {
+	return activeToolNames.some(name => INHERITED_CONTEXT_EXECUTION_TOOLS.has(name));
+}
+
+export const INHERITED_CONTEXT_INSTALL_V1 = "inherited_context_install_v1";
+export const INHERITED_CONTEXT_INSTALL_V2 = "inherited_context_install_v2";
+
 /** Remove tools a hosted child must never be authorized to execute. */
 export function filterInheritedContextTools(activeToolNames: readonly string[]): string[] {
 	return activeToolNames.filter(name => !INHERITED_CONTEXT_DENIED_TOOLS.has(name));
 }
 
-/** Credential-free, process-private snapshot; never part of a public spawn receipt. */
-export interface InheritedContext {
-	version: 1;
+interface InheritedContextBase {
 	agentDir: string;
 	auth: "persisted";
 	authStore: string;
@@ -44,6 +69,33 @@ export interface InheritedContext {
 	mcpTools: Record<string, string>;
 	readOnly: boolean;
 	plan: boolean;
+}
+
+/** The original V1 wire contract; it carries no explicit process-execution bit. */
+export interface InheritedContextV1 extends InheritedContextBase {
+	version: 1;
+}
+
+/** V2 adds an explicit, signed local process-execution authority bit. */
+export interface InheritedContextV2 extends InheritedContextBase {
+	version: 2;
+	processExecution: boolean;
+}
+
+/** Credential-free, process-private snapshot; never part of a public spawn receipt. */
+export type InheritedContext = InheritedContextV1 | InheritedContextV2;
+
+/** V1 contexts carry no explicit local execution authority, so they fail closed. */
+export function inheritedContextGrantsProcessExecution(context: InheritedContext): boolean {
+	return context.version === 2 && context.processExecution === true;
+}
+
+/** Project a context onto the wire version a negotiated peer supports. */
+export function inheritedContextForVersion(context: InheritedContext, version: 1 | 2): InheritedContext {
+	if (version === 2) return context;
+	if (context.version === 1) return context;
+	const { processExecution: _processExecution, ...common } = context;
+	return { ...common, version: 1 };
 }
 
 export interface InheritedContextBinding {
@@ -82,27 +134,23 @@ export function isInheritedLaunchBinding(value: unknown): value is InheritedLaun
 	);
 }
 
-export function isInheritedContext(value: unknown): value is InheritedContext {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-	const item = value as Record<string, unknown>;
+const INHERITED_CONTEXT_COMMON_KEYS = [
+	"version",
+	"agentDir",
+	"auth",
+	"authStore",
+	"credentialRowId",
+	"enableMcpAutoload",
+	"requireProjectMcpOptIn",
+	"modelId",
+	"tools",
+	"mcpTools",
+	"readOnly",
+	"plan",
+] as const;
+
+function isInheritedContextCommon(item: Record<string, unknown>): boolean {
 	return (
-		Object.keys(item).every(key =>
-			[
-				"version",
-				"agentDir",
-				"auth",
-				"authStore",
-				"credentialRowId",
-				"enableMcpAutoload",
-				"requireProjectMcpOptIn",
-				"modelId",
-				"tools",
-				"mcpTools",
-				"readOnly",
-				"plan",
-			].includes(key),
-		) &&
-		item.version === 1 &&
 		item.auth === "persisted" &&
 		typeof item.enableMcpAutoload === "boolean" &&
 		(item.requireProjectMcpOptIn === undefined || item.requireProjectMcpOptIn === true) &&
@@ -121,6 +169,33 @@ export function isInheritedContext(value: unknown): value is InheritedContext {
 		item.tools.every(tool => typeof tool === "string" && /^[A-Za-z0-9_.:-]{1,256}$/.test(tool)) &&
 		isInheritedMcpToolBindings(item.mcpTools)
 	);
+}
+
+export function isInheritedContextV1(value: unknown): value is InheritedContextV1 {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const item = value as Record<string, unknown>;
+	return (
+		item.version === 1 &&
+		Object.keys(item).every(key => (INHERITED_CONTEXT_COMMON_KEYS as readonly string[]).includes(key)) &&
+		isInheritedContextCommon(item)
+	);
+}
+
+export function isInheritedContextV2(value: unknown): value is InheritedContextV2 {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const item = value as Record<string, unknown>;
+	return (
+		item.version === 2 &&
+		Object.keys(item).every(
+			key => key === "processExecution" || (INHERITED_CONTEXT_COMMON_KEYS as readonly string[]).includes(key),
+		) &&
+		typeof item.processExecution === "boolean" &&
+		isInheritedContextCommon(item)
+	);
+}
+
+export function isInheritedContext(value: unknown): value is InheritedContext {
+	return isInheritedContextV1(value) || isInheritedContextV2(value);
 }
 
 function isInheritedMcpToolBindings(value: unknown): value is Record<string, string> {
@@ -151,28 +226,32 @@ export function isInheritedContextBinding(value: unknown): value is InheritedCon
 }
 
 function signature(key: string, binding: InheritedContextBinding, context: InheritedContext): string {
-	return createHmac("sha256", Buffer.from(key, "hex"))
-		.update(
-			JSON.stringify([
-				"inherited-context-v1",
-				binding.childId,
-				binding.leaseId,
-				binding.grantEpoch,
-				context.version,
-				context.agentDir,
-				context.auth,
-				context.authStore,
-				context.credentialRowId,
-				context.enableMcpAutoload,
-				context.modelId,
-				context.tools,
-				canonicalMcpToolBindings(context.mcpTools),
-				context.readOnly,
-				context.plan,
-				...(context.requireProjectMcpOptIn ? ["requireProjectMcpOptIn"] : []),
-			]),
-		)
-		.digest("hex");
+	const common = [
+		binding.childId,
+		binding.leaseId,
+		binding.grantEpoch,
+		context.version,
+		context.agentDir,
+		context.auth,
+		context.authStore,
+		context.credentialRowId,
+		context.enableMcpAutoload,
+		context.modelId,
+		context.tools,
+		canonicalMcpToolBindings(context.mcpTools),
+		context.readOnly,
+		context.plan,
+	];
+	const payload =
+		context.version === 1
+			? ["inherited-context-v1", ...common, ...(context.requireProjectMcpOptIn ? ["requireProjectMcpOptIn"] : [])]
+			: [
+					"inherited-context-v2",
+					...common,
+					context.processExecution,
+					...(context.requireProjectMcpOptIn ? ["requireProjectMcpOptIn"] : []),
+				];
+	return createHmac("sha256", Buffer.from(key, "hex")).update(JSON.stringify(payload)).digest("hex");
 }
 
 export function inheritedContextFrame(
