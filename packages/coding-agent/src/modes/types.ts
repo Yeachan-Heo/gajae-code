@@ -24,6 +24,7 @@ import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext, SessionManager } from "../session/session-manager";
 import type { CredentialAutoImportOptions } from "../setup/credential-auto-import";
+import type { UsageDeniedAccount } from "../slash-commands/helpers/usage-report";
 import type { LspStartupServerInfo } from "../tools";
 import type { AssistantMessageComponent } from "./components/assistant-message";
 import type { BashExecutionComponent } from "./components/bash-execution";
@@ -39,6 +40,7 @@ import type { ToolExecutionHandle } from "./components/tool-execution";
 import type { StatusLineComponent } from "./components/tool-status-header";
 import type { EventController } from "./controllers/event-controller";
 import type { IrcObservationLedger } from "./irc-observation-ledger";
+import type { MainRoot } from "./main-root";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { PromptSuggestionController } from "./prompt-suggestion-controller";
 import type { Theme } from "./theme/theme";
@@ -209,6 +211,7 @@ export type IrcArrivalSnapshot = Readonly<{
 export interface InteractiveModeContext {
 	// UI access
 	ui: TUI;
+	mainRoot: MainRoot;
 	chatContainer: Container;
 	pendingMessagesContainer: Container;
 	statusContainer: Container;
@@ -409,7 +412,7 @@ export interface InteractiveModeContext {
 	handleTodoCommand(args: string): Promise<void>;
 	handleSessionCommand(): Promise<void>;
 
-	handleUsageCommand(reports?: UsageReport[] | null): Promise<void>;
+	handleUsageCommand(reports?: UsageReport[] | null, denied?: UsageDeniedAccount[]): Promise<void>;
 	handleChangelogCommand(showFull?: boolean): Promise<void>;
 	handleHotkeysCommand(): void;
 	handleHelpCommand(): void;
