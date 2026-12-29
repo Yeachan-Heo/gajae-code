@@ -204,8 +204,9 @@ function inspectArtifactGroupStateVerified(
 	transaction: ArtifactGroupIdentity,
 	intent: Buffer,
 	slots: ArtifactGroupExpectation["slots"],
+	verifyNamespace: () => void,
 ): ArtifactGroupInspection {
-	openArtifactNamespace(parent, binding).close();
+	verifyNamespace();
 	const payload = readOnlyChild(parent, binding.payload);
 	const buckets = new Map<string, ManagedSessionDescendantStore | null>();
 	function bucket(id: number) {
@@ -276,7 +277,7 @@ function inspectArtifactGroupStateVerified(
 			if (store) checkBucket(payload, key, store);
 			else if (payload.inspectArtifactBucket(key)) throw new Error("artifact_bucket_changed");
 		}
-		openArtifactNamespace(parent, binding).close();
+		verifyNamespace();
 		if (commit) return Object.freeze({ status: "committed", transaction, items: Object.freeze(items) });
 		return Object.freeze({ status: "uncommitted", transaction });
 	} finally {
@@ -299,6 +300,15 @@ export function inspectArtifactGroupState(
 	binding: ArtifactNamespaceBinding,
 	expectation: ArtifactGroupExpectation,
 ): ArtifactGroupInspection {
+	return inspectArtifactGroupCore(parent, binding, expectation, () => openArtifactNamespace(parent, binding).close());
+}
+
+function inspectArtifactGroupCore(
+	parent: ManagedSessionDescendantStore,
+	binding: ArtifactNamespaceBinding,
+	expectation: ArtifactGroupExpectation,
+	verifyNamespace: () => void,
+): ArtifactGroupInspection {
 	const transaction = validateArtifactGroupIdentity(expectation.transaction);
 	if (transaction.generation !== binding.generation) throw new Error("artifact_group_generation_mismatch");
 	const { bytes: intent, slots: rawSlots } = encodeArtifactGroupIntent(transaction, expectation.slots);
@@ -309,7 +319,7 @@ export function inspectArtifactGroupState(
 		if (total > MANAGED_SESSION_READ_RANGE_MAX_BYTES) throw new RangeError("artifact_group_capacity_exceeded");
 	}
 	try {
-		return inspectArtifactGroupStateVerified(parent, binding, transaction, intent, rawSlots);
+		return inspectArtifactGroupStateVerified(parent, binding, transaction, intent, rawSlots, verifyNamespace);
 	} catch {
 		return Object.freeze({ status: "unknown", transaction });
 	}
@@ -446,9 +456,32 @@ export function inspectJournaledArtifactGroup(
 	binding: ArtifactNamespaceBinding,
 	ticket: ArtifactAttemptTicket,
 ): ArtifactGroupInspection | { readonly status: "unknown" } {
+	return inspectJournaledArtifactGroupCore(parent, binding, ticket, () =>
+		openArtifactNamespace(parent, binding).close(),
+	);
+}
+
+/** Offline inspection with a trusted issuance binding and a private, independently
+ * retained ticket. Never acquire recovery authority, even for nested group checks. */
+export function inspectJournaledArtifactGroupReadOnly(
+	parent: ManagedSessionDescendantStore,
+	binding: ArtifactNamespaceBinding,
+	ticket: ArtifactAttemptTicket,
+): ArtifactGroupInspection | { readonly status: "unknown" } {
+	return inspectJournaledArtifactGroupCore(parent, binding, ticket, () =>
+		verifyReadOnlyArtifactNamespace(parent, binding),
+	);
+}
+
+function inspectJournaledArtifactGroupCore(
+	parent: ManagedSessionDescendantStore,
+	binding: ArtifactNamespaceBinding,
+	ticket: ArtifactAttemptTicket,
+	verifyNamespace: () => void,
+): ArtifactGroupInspection | { readonly status: "unknown" } {
 	try {
 		const { generation, group, manifestSha256, journalKey, key, name } = attemptLocation(binding, ticket);
-		openArtifactNamespace(parent, binding).close();
+		verifyNamespace();
 		const root = parent.inspectArtifactBucket(key);
 		if (!root) return { status: "unknown" };
 		const journal = readOnlyChild(parent, root);
@@ -467,11 +500,11 @@ export function inspectJournaledArtifactGroup(
 				manifestDigest(generation, group, slots, journalKey) !== manifestSha256
 			)
 				return { status: "unknown" };
-			const result = inspectArtifactGroupState(parent, binding, expectation);
+			const result = inspectArtifactGroupCore(parent, binding, expectation, verifyNamespace);
 			if (!readLeaf(journal, name, MAX_ATTEMPT_BYTES, leaf.fingerprint)?.equals(leaf.bytes))
 				return { status: "unknown" };
 			checkBucket(parent, key, journal);
-			openArtifactNamespace(parent, binding).close();
+			verifyNamespace();
 			return result;
 		} finally {
 			journal.close();
