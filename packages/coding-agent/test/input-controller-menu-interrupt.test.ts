@@ -1090,6 +1090,42 @@ describe("Legacy Ctrl+C repeat handling through the TUI", () => {
 			h.close();
 		}
 	});
+
+	test("ends the legacy hold when an unbound character is typed", () => {
+		const h = createHarness();
+		try {
+			const clearEditor = vi.fn(() => {
+				h.editor.setText("");
+				h.ctx.pendingImages = [];
+			});
+			h.ctx.clearEditor = clearEditor;
+			h.ctx.lastSigintTime = 0;
+			const shutdown = vi.fn(() => Promise.resolve());
+			h.ctx.shutdown = shutdown;
+			h.session.isStreaming = true;
+			h.editor.setText("draft message");
+
+			h.terminal.sendInput("\x03");
+			expect(h.editor.getText()).toBe("");
+			expect(clearEditor).toHaveBeenCalledTimes(1);
+			expect(h.spies.abort).not.toHaveBeenCalled();
+
+			h.terminal.sendInput("x");
+			expect(h.editor.getText()).toBe("x");
+			h.clock.advance(20);
+			h.terminal.sendInput("\x03");
+			expect(h.editor.getText()).toBe("");
+			expect(clearEditor).toHaveBeenCalledTimes(2);
+			expect(h.spies.abort).not.toHaveBeenCalled();
+			expect(shutdown).not.toHaveBeenCalled();
+
+			h.clock.advance(750);
+			h.terminal.sendInput("\x03");
+			expect(h.spies.abort).toHaveBeenCalledTimes(1);
+		} finally {
+			h.close();
+		}
+	});
 });
 
 describe("Kitty Ctrl+C draft clearing through the TUI", () => {

@@ -30,7 +30,7 @@ import {
 } from "@gajae-code/coding-agent/session/session-manager";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { SubagentTool } from "@gajae-code/coding-agent/tools/implementations";
-import { Container, type SlashCommand, setKittyProtocolActive } from "@gajae-code/tui";
+import { Container, type KeyId, matchesKey, type SlashCommand, setKittyProtocolActive } from "@gajae-code/tui";
 import { TempDir } from "@gajae-code/utils";
 import { ExtensionRuntime } from "../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../src/extensibility/extensions/runner";
@@ -283,6 +283,10 @@ function createContext(options: { interruptKeys?: string[]; clearKeys?: string[]
 						? (options.clearKeys ?? ["ctrl+c"])
 						: [],
 			getDisplayString: () => "",
+			hasAnyMatch: (data: string) => {
+				const keys = [...(options.interruptKeys ?? ["escape"]), ...(options.clearKeys ?? ["ctrl+c"])] as KeyId[];
+				return keys.some(key => matchesKey(data, key));
+			},
 		} as unknown as InteractiveModeContext["keybindings"],
 		pendingImages: [],
 		lastEscapeTime: 0,
@@ -2200,6 +2204,21 @@ describe("InputController escape behavior", () => {
 			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
 			expect(spies.abort).not.toHaveBeenCalled();
 			expect(spies.shutdown).not.toHaveBeenCalled();
+		});
+
+		it("ends the hold when an unbound key is typed so the next press clears the new draft", () => {
+			const { clock, editor, inputListeners, spies } = setup();
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			// `x` is not bound to any default action, so hasAnyMatch returns false
+			// and the earlier fast path must not keep the legacy hold armed.
+			expect(inputListeners[0]?.("x")).toBeUndefined();
+			editor.setText("x");
+			clock.advance(20);
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(editor.getText()).toBe("");
+			expect(spies.clearEditor).toHaveBeenCalledTimes(2);
+			expect(spies.abort).not.toHaveBeenCalled();
 		});
 
 		it("ends the hold when new text is typed or a different key is pressed", () => {

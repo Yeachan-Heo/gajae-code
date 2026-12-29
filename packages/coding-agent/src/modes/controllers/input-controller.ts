@@ -782,15 +782,16 @@ export class InputController {
 		this.#globalInterruptUnsubscribe?.();
 		this.#globalInterruptUnsubscribe = this.ctx.ui.addInputListener(data => {
 			const kb = this.ctx.keybindings;
+			const isClearKey = this.#matchesClearKey(data);
+			// Typing or any other key ends a legacy clear hold, even when it is not
+			// a registered keybinding and the fast path below skips it.
+			if (!isClearKey) {
+				this.#legacyClearRepeat = undefined;
+			}
 			if (typeof kb.hasAnyMatch === "function" && !kb.hasAnyMatch(data)) {
 				return undefined;
 			}
 			const isInterruptKey = this.#matchesInterruptKey(data);
-			const isClearKey = this.#matchesClearKey(data);
-			// Typing or any other key ends a legacy clear hold.
-			if (!isClearKey) {
-				this.#legacyClearRepeat = undefined;
-			}
 			if (!isInterruptKey && !isClearKey) {
 				return undefined;
 			}
