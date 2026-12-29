@@ -396,6 +396,38 @@ describe("Claude usage access denial", () => {
 		});
 	});
 
+	it("hides older quota held in memory once another client's refusal is merged", async () => {
+		await withBroker(async connect => {
+			respond.lapsed = () => usage(7);
+			const first = await connect();
+			await first.local.fetchUsageReports({ provider: "anthropic" });
+			const second = await connect();
+			now += 1_000;
+			respond.lapsed = () => status(403);
+			await checkAll(second.local);
+			await second.remote.flushPresentationPersistence();
+
+			first.remote.recordCredentialUsageRefusal("anthropic", rowId("healthy"), { deniedAt: now, token: "other" });
+			await first.remote.flushPresentationPersistence();
+			await renew();
+			await first.remote.refreshSnapshot();
+			await first.local.reload();
+			expect(denial("lapsed", first.local)).toBeUndefined();
+			expect(first.local.getCachedUsageReport("anthropic", rowId("lapsed"))).toBeUndefined();
+		});
+	});
+
+	it("stops reporting a refusal after 24 hours without showing the quota from before it", async () => {
+		respond.lapsed = () => usage(7);
+		await storage.getApiKey("anthropic", "before", { baseUrl: BASE_URL });
+		now += 1_000;
+		respond.lapsed = () => status(403);
+		await checkAll(storage);
+		now += 24 * HOUR_MS + 1_000;
+		expect(denial("lapsed")).toBeUndefined();
+		expect(storage.getCachedUsageReport("anthropic", rowId("lapsed"), BASE_URL)).toBeUndefined();
+	});
+
 	it("passes a refusal and its end on to broker clients", async () => {
 		const quota = (from: AuthStorage, name: string) => from.getCachedUsageReport("anthropic", rowId(name));
 		await withBroker(async (connect, request) => {

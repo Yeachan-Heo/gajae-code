@@ -1670,10 +1670,13 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			return undefined;
 		}
 		const identityDigest = this.#identityDigestForEntry(entry);
+		const refusal = this.#usageRefusals.get(presentationRecordKey(provider, identityDigest));
 		if (
 			cached.provider !== provider ||
 			cached.inventoryGeneration !== this.#generation ||
-			cached.identityDigest !== identityDigest
+			cached.identityDigest !== identityDigest ||
+			// Another process may have saved a refusal this one only merged later.
+			(refusal && !(cached.fetchedAt > refusal.deniedAt))
 		) {
 			this.#usagePresentations.delete(credentialId);
 			return undefined;

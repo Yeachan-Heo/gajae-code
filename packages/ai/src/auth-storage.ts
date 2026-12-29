@@ -6823,7 +6823,8 @@ export class AuthStorage {
 	#writeUsageRefusal(request: UsageRequestDescriptor, refusal: UsageRefusal): void {
 		this.#usageCache.set(this.#buildUsageDenialCacheKey(request), {
 			value: refusal,
-			expiresAt: refusal.deniedAt + PRESENTATION_RETENTION_MS,
+			// Outlast every report from before the refusal: those stay displayable for this long after their own TTL.
+			expiresAt: refusal.deniedAt + PRESENTATION_RETENTION_MS + 2 * USAGE_REPORT_TTL_MS,
 		});
 	}
 
@@ -6894,7 +6895,12 @@ export class AuthStorage {
 			...refusals.filter(refusal => refusal.ended).map(refusal => refusal.deniedAt),
 		);
 		return refusals
-			.filter(refusal => !refusal.ended && refusal.token === token && refusal.deniedAt > answeredAt)
+			.filter(
+				refusal =>
+					!refusal.ended &&
+					refusal.token === token &&
+					refusal.deniedAt > Math.max(answeredAt, Date.now() - PRESENTATION_RETENTION_MS),
+			)
 			.sort((a, b) => b.deniedAt - a.deniedAt)[0];
 	}
 
@@ -7282,13 +7288,9 @@ export class AuthStorage {
 		if (storeHook) {
 			const report = await storeHook(provider, credential, options?.signal);
 			if (!report) return null;
-			const credentialId =
-				options?.credentialId ??
-				this.#findStoredCredentialIdForUsageCredential(
-					provider,
-					this.#buildUsageRequestForOauth(provider, credential, options?.baseUrl).credential,
-				);
 			const request = this.#buildUsageRequestForOauth(provider, credential, options?.baseUrl);
+			const credentialId =
+				options?.credentialId ?? this.#findStoredCredentialIdForUsageCredential(provider, request.credential);
 			if (!this.#withoutRefusedReport(request, report, credentialId)) return null;
 			this.#clearUsageLimitBackoffForStoreUsageReport(provider, credential, report, options?.credentialId);
 			return report;
@@ -7539,7 +7541,8 @@ export class AuthStorage {
 		const health = this.#readCachedCredentialHealth(credentialId);
 		if (health.status !== "failed") return health;
 		// A check that failed on a refusal says nothing once that refusal no longer applies, such as after a new login.
-		const provider = this.#store.listAuthCredentials().find(row => row.id === credentialId)?.provider as Provider;
+		const provider = this.#store.listCredentialInventory?.().find(row => row.id === credentialId)
+			?.provider as Provider;
 		return provider &&
 			health.reason === new UsageAccessDeniedError(provider).message &&
 			!this.getUsageAccessDenial(provider, credentialId)
