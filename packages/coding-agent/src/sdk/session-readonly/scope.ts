@@ -1074,13 +1074,16 @@ function liveCommittedReceiptFileDev(
 	filePath: string,
 	recorded: { readonly ino?: unknown; readonly size?: unknown; readonly mtimeNs?: unknown },
 	platform: NodeJS.Platform,
+	lineage: "exact" | "appendable",
 ): string | undefined {
 	try {
 		const stat = fs.lstatSync(filePath, { bigint: true });
 		if (!stat.isFile() || stat.isSymbolicLink()) return undefined;
 		if (recorded.ino !== String(canonicalFileId(stat.ino))) return undefined;
-		if (typeof recorded.size !== "number" || recorded.size !== Number(stat.size)) return undefined;
-		if (recorded.mtimeNs !== String(stat.mtimeNs)) return undefined;
+		if (lineage === "exact") {
+			if (typeof recorded.size !== "number" || recorded.size !== Number(stat.size)) return undefined;
+			if (recorded.mtimeNs !== String(stat.mtimeNs)) return undefined;
+		}
 		return canonicalDeviceId(stat.dev, platform).toString();
 	} catch {
 		return undefined;
@@ -1127,8 +1130,15 @@ function validatedCommittedReceiptWindowsRebinding(
 		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
 	);
 	if (destinationDirectoryGuid !== provenance.guid) return undefined;
-	const sourceDev = liveCommittedReceiptFileDev(sourcePath, record.source?.identity ?? {}, platform);
-	const destinationDev = liveCommittedReceiptFileDev(destinationPath, record.destination?.identity ?? {}, platform);
+	const sourceDev = liveCommittedReceiptFileDev(sourcePath, record.source?.identity ?? {}, platform, "exact");
+	// A migrated destination may append after commit; `receiptMatches` verifies
+	// the source-byte prefix while this layer only reconciles inode and volume.
+	const destinationDev = liveCommittedReceiptFileDev(
+		destinationPath,
+		record.destination?.identity ?? {},
+		platform,
+		"appendable",
+	);
 	if (sourceDev === undefined || destinationDev === undefined) return undefined;
 	return { sourceDev, destinationDev, volumeGuid: provenance.guid };
 }

@@ -1804,6 +1804,98 @@ describe("managed session Windows durability", () => {
 		}
 	});
 
+	it("keeps a GUID-bearing committed migration paired after the destination appends", async () => {
+		const { cwd, sessionsRoot, scope } = await fixture();
+		const legacy = legacyDirectory(sessionsRoot, cwd);
+		const sourcePath = path.join(legacy, "appended-committed.jsonl");
+		const destinationPath = path.join(scope.directoryPath, "appended-committed.jsonl");
+		await fs.mkdir(legacy, { recursive: true });
+		await fs.mkdir(scope.directoryPath, { recursive: true });
+		const bytes = transcript("appended-committed", cwd);
+		await Bun.write(sourcePath, bytes);
+		await Bun.write(destinationPath, bytes);
+		const volume = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		const rawLstat = syncFs.lstatSync.bind(syncFs);
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = rawLstat(pathname, { bigint: true }) as syncFs.BigIntStats;
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: `${volume}\\sessions`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		const canonicalIdentity = native.canonicalExistingDirectoryIdentity;
+		const canonical = vi.spyOn(native, "canonicalExistingDirectoryIdentity").mockImplementation(pathname => {
+			const identity = canonicalIdentity(pathname);
+			return identity.ok ? { ...identity, platform: "win32" } : identity;
+		});
+		try {
+			const source = inspectCandidate(sourcePath, "legacy");
+			const destinationAtMigration = inspectCandidate(destinationPath, "v2");
+			if ("code" in source || "code" in destinationAtMigration)
+				throw new Error("Expected inspected receipt candidates");
+			const winScope = { ...scope, platform: "win32" as const };
+			const receipt = receiptPathFor(winScope, source, "committed");
+			await fs.mkdir(path.dirname(receipt), { recursive: true });
+			await Bun.write(
+				receipt,
+				`${JSON.stringify({
+					schemaVersion: 2,
+					state: "committed",
+					policy: "copy-retain",
+					scope: scopeDigest("win32", winScope.canonicalCwd),
+					sourceVolumeGuid: volume,
+					source: {
+						path: source.path,
+						sessionId: source.sessionId,
+						header: { id: source.sessionId, cwd: source.cwd },
+						identity: {
+							dev: source.identity.dev.toString(),
+							ino: source.identity.ino.toString(),
+							size: source.identity.size,
+							mtimeNs: source.identity.mtimeNs.toString(),
+						},
+						sha256: source.identity.sha256,
+					},
+					destination: {
+						path: destinationAtMigration.path,
+						sessionId: destinationAtMigration.sessionId,
+						header: { id: destinationAtMigration.sessionId, cwd: destinationAtMigration.cwd },
+						identity: {
+							dev: destinationAtMigration.identity.dev.toString(),
+							ino: destinationAtMigration.identity.ino.toString(),
+							size: destinationAtMigration.identity.size,
+							mtimeNs: destinationAtMigration.identity.mtimeNs.toString(),
+						},
+						sha256: destinationAtMigration.identity.sha256,
+					},
+					artifactManifest: [],
+				})}\n`,
+			);
+			await Bun.write(
+				destinationPath,
+				`${bytes}${JSON.stringify({ type: "message", id: "append-after-migration" })}\n`,
+			);
+			const destination = inspectCandidate(destinationPath, "v2");
+			if ("code" in destination) throw new Error("Expected appended destination candidate");
+			expect(destination.identity.size).toBeGreaterThan(destinationAtMigration.identity.size);
+			expect(receiptMatches(receipt, source, destination, winScope)).toBe(true);
+			const listed = listManagedCandidates(winScope);
+			expect(listed.kind).toBe("complete");
+			if (listed.kind !== "complete") return;
+			expect(
+				listed.owned.map(candidate => [candidate.provenance, candidate.path, candidate.migrationState]),
+			).toEqual([["v2", destination.path, "migrated_v2"]]);
+		} finally {
+			canonical.mockRestore();
+			ManagedSessionScopeTestHooks.platform = undefined;
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
+		}
+	});
+
 	it("protects a renamed committed migration endpoint with a legacy Windows device", async () => {
 		const { cwd, sessionsRoot, scope } = await fixture();
 		const legacy = legacyDirectory(sessionsRoot, cwd);
