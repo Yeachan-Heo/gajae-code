@@ -79,13 +79,12 @@ export class JobsOverlayComponent extends Container {
 		else this.handleInput("\x1b");
 	}
 
-	/** Move the active list selection and viewport by terminal wheel rows. */
+	/** Move the active list selection and viewport by terminal wheel rows, clamped at the list ends. */
 	scrollBy(delta: number): void {
 		if (this.#view === "confirm" || !Number.isFinite(delta)) return;
 		const steps = Math.trunc(delta);
 		if (steps === 0) return;
-		const key = steps < 0 ? "k" : "j";
-		for (let i = 0; i < Math.abs(steps); i++) this.handleInput(key);
+		this.#selectList?.moveSelectionClamped(steps);
 	}
 
 	resume(): void {

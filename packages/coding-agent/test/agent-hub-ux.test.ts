@@ -1,6 +1,6 @@
 import { beforeAll, expect, test } from "bun:test";
 import type { AgentEvent } from "@gajae-code/agent-core";
-import { DEFAULT_WHEEL_LINES, type MouseEvent, visibleWidth } from "@gajae-code/tui";
+import { DEFAULT_WHEEL_LINES, type MouseEvent, type Terminal, TUI, visibleWidth } from "@gajae-code/tui";
 import { Settings } from "../src/config/settings";
 import type { JobsOverlayController } from "../src/modes/components/jobs-overlay";
 import { SessionHub } from "../src/modes/components/session-hub";
@@ -1119,5 +1119,152 @@ test("wheel scrolls the Jobs list and IRC history", async () => {
 		expect(ircFixture.view(80, 24)).toContain("검토 39");
 	} finally {
 		await ircFixture.dispose();
+	}
+});
+
+function foldedJobsSnapshot(count: number): JobsSnapshot {
+	return {
+		...EMPTY_JOBS_SNAPSHOT,
+		foldedJobs: Array.from({ length: count }, (_, i) => ({
+			id: `j${i}`,
+			kind: "bash",
+			label: `Job ${String(i).padStart(2, "0")}`,
+			generation: "g",
+			status: "completed",
+			backgrounded: true,
+			deliveryState: "delivered",
+		})),
+	};
+}
+
+function wheelEvent(direction: -1 | 1): MouseEvent {
+	return { kind: "wheel", direction, x: 50, y: 10, localX: 50, localY: 10 } as MouseEvent;
+}
+
+function selectedRow(view: string, pattern: RegExp): string | undefined {
+	return view
+		.split("\n")
+		.find(line => /^\S/.test(line) && pattern.test(line))
+		?.match(pattern)?.[1];
+}
+
+test("wheel clamps the Jobs list at both ends and never wraps a short list", async () => {
+	const jobs = await fixture({ withTasks: false, initial: "Jobs", jobs: foldedJobsSnapshot(16) });
+	try {
+		const view = () => jobs.view(120, 36);
+		const selectedJob = (text: string) => selectedRow(text, /Job (\d\d)/);
+		expect(selectedJob(view())).toBe("00");
+		jobs.hub.handleWheel(wheelEvent(-1));
+		expect(selectedJob(view())).toBe("00");
+		for (let i = 0; i < 5; i++) jobs.hub.handleWheel(wheelEvent(1));
+		expect(selectedJob(view())).toBe("15");
+		jobs.hub.handleWheel(wheelEvent(1));
+		expect(selectedJob(view())).toBe("15");
+		jobs.keys("j");
+		expect(selectedJob(view())).toBe("00");
+		jobs.keys("k");
+		expect(selectedJob(view())).toBe("15");
+	} finally {
+		await jobs.dispose();
+	}
+
+	const short = await fixture({ withTasks: false, initial: "Jobs", jobs: foldedJobsSnapshot(3) });
+	try {
+		const view = () => short.view(120, 36);
+		const selectedJob = (text: string) => selectedRow(text, /Job (\d\d)/);
+		expect(selectedJob(view())).toBe("00");
+		short.hub.handleWheel(wheelEvent(1));
+		expect(selectedJob(view())).toBe("02");
+		short.hub.handleWheel(wheelEvent(1));
+		expect(selectedJob(view())).toBe("02");
+		short.hub.handleWheel(wheelEvent(-1));
+		expect(selectedJob(view())).toBe("00");
+		short.hub.handleWheel(wheelEvent(-1));
+		expect(selectedJob(view())).toBe("00");
+	} finally {
+		await short.dispose();
+	}
+});
+
+test("wheel clamps the Jobs detail action list at both ends", async () => {
+	const detail = await fixture({
+		withTasks: false,
+		initial: "Jobs",
+		jobs: {
+			...EMPTY_JOBS_SNAPSHOT,
+			monitors: [{ id: "m1", label: "live monitor", status: "running", startTime: 1 }],
+		},
+	});
+	try {
+		const view = () => detail.view(120, 36);
+		const selectedLabel = (text: string) => selectedRow(text, /(Status|Output|Back|Started)/);
+		detail.keys("\r");
+		expect(selectedLabel(view())).toContain("Status");
+		detail.hub.handleWheel(wheelEvent(1));
+		expect(selectedLabel(view())).toContain("Output");
+		detail.hub.handleWheel(wheelEvent(1));
+		expect(selectedLabel(view())).toContain("Back");
+		detail.hub.handleWheel(wheelEvent(1));
+		expect(selectedLabel(view())).toContain("Back");
+		detail.hub.handleWheel(wheelEvent(-1));
+		expect(selectedLabel(view())).toContain("Started");
+		detail.hub.handleWheel(wheelEvent(-1));
+		expect(selectedLabel(view())).toContain("Status");
+		detail.hub.handleWheel(wheelEvent(-1));
+		expect(selectedLabel(view())).toContain("Status");
+	} finally {
+		await detail.dispose();
+	}
+});
+
+test("TUI routes SGR wheel events through SessionHub.handleWheel", async () => {
+	const jobs = await fixture({ withTasks: false, initial: "Jobs", jobs: foldedJobsSnapshot(16) });
+	try {
+		jobs.view(120, 36);
+		let input: ((data: string) => void) | undefined;
+		const terminal = {
+			columns: 120,
+			rows: 36,
+			available: true,
+			kittyProtocolActive: false,
+			start(handler: (data: string) => void) {
+				input = handler;
+			},
+			stop() {},
+			drainInput: async () => {},
+			write() {},
+			moveBy() {},
+			hideCursor() {},
+			showCursor() {},
+			clearLine() {},
+			clearFromCursor() {},
+			clearScreen() {},
+			setTitle() {},
+			setProgress() {},
+		} as unknown as Terminal;
+		const tui = new TUI(terminal, undefined, { enableMouse: true });
+		const wheels: MouseEvent[] = [];
+		const handleWheel = jobs.hub.handleWheel.bind(jobs.hub);
+		jobs.hub.handleWheel = event => {
+			wheels.push(event);
+			handleWheel(event);
+		};
+		tui.showOverlay(jobs.hub, { anchor: "bottom-center", width: "100%", maxHeight: "100%", margin: 0 });
+		tui.setFocus(jobs.hub);
+		tui.start();
+		await Bun.sleep(1);
+		try {
+			const view = () => jobs.view(120, 36);
+			expect(selectedRow(view(), /Job (\d\d)/)).toBe("00");
+			input!("\x1b[<65;60;10M");
+			await Bun.sleep(1);
+			expect(wheels).toHaveLength(1);
+			expect(wheels[0]).toMatchObject({ kind: "wheel", direction: 1, x: 60, y: 10, localX: 60, localY: 10 });
+			expect(selectedRow(view(), /Job (\d\d)/)).toBe("03");
+		} finally {
+			tui.stop();
+		}
+	} finally {
+		await jobs.dispose();
 	}
 });
