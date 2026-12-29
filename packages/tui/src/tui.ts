@@ -916,6 +916,7 @@ export class Container implements ViewportAnchorProvider {
 }
 
 const MAX_REPORTED_RENDER_ERRORS = 200;
+const renderErrorPrefix = "[render error: ";
 const reportedRenderErrors = new Set<string>();
 
 /**
@@ -942,7 +943,7 @@ function renderFailure(component: Component, where: string, err: unknown): strin
 			stack: err instanceof Error ? err.stack : undefined,
 		});
 	}
-	return [`[render error: ${name}]`];
+	return [`${renderErrorPrefix}${name}]`];
 }
 
 let viewportAnchorRenderFailureCount = 0;
@@ -5740,12 +5741,13 @@ export class TUI extends Container {
 				: top;
 		// The whole old viewport can wrap, including the border below an IME cursor.
 		const end = Math.min(lines.length, top + oldHeight);
+		let lowerRowsWrapped = false;
 		for (let row = start; row < end; row++) {
+			const rowStart = physical.length;
 			physical.push({ row, column: 0 });
 			// The pinned bottom row was cleared for the foreground command.
 			if (this.#handoffHeight && row === top + this.#handoffHeight - 1) continue;
 			if (row < this.#liveOverlapEnd || TERMINAL.isImageLine(lines[row])) continue;
-			if (this.terminal.resizeReflow !== "all" && row === oldCursor) continue;
 			// A previous split may have already admitted the start of this row.
 			// Only the suffix actually painted can wrap on the next split.
 			const line = lines[row];
@@ -5759,6 +5761,17 @@ export class TUI extends Container {
 				column += part.width;
 				physical.push({ row, column });
 			}
+			if (row > oldCursor && physical.length > rowStart + 1) lowerRowsWrapped = true;
+		}
+		// A host that preserves the cursor line only keeps that exception while
+		// no row below the cursor wraps. Once a lower row inserts a physical
+		// line, the cursor row wraps too. Match that reflow before choosing the
+		// displaced frontier from the bottom or cursor anchor.
+		if (this.terminal.resizeReflow !== "all" && !lowerRowsWrapped) {
+			for (let index = physical.length - 1; index >= 0; index--) {
+				const entry = physical[index]!;
+				if (entry.row === oldCursor && entry.column > 0) physical.splice(index, 1);
+			}
 		}
 		// On resume the repaint scrolls any added screen rows back into
 		// history. Don't count that extra capacity a second time here.
@@ -5769,7 +5782,23 @@ export class TUI extends Container {
 		}
 		const pulledRows = Math.min(capacity, this.#ownedTerminalRows) - Math.max(oldHeight, physical.length);
 		if (start === top && pulledRows > 0) return { row: top, pulledRows };
-		const first = Math.max(0, physical.length - capacity);
+		// A shorter page keeps the cursor visible at the new bottom and clips rows
+		// that were below it instead of moving them into history. Anchor the
+		// displaced frontier to the cursor's physical row so rows still on screen
+		// above it are not mistaken for already archived rows.
+		let cursorIndex = -1;
+		if (!bottom && height < oldHeight) {
+			const cursorPos = this.#lastCursorPosition;
+			const cursorColumn = cursorPos && cursorPos.row === oldCursor ? cursorPos.col : 0;
+			for (let index = 0; index < physical.length; index++) {
+				const entry = physical[index]!;
+				if (entry.row !== oldCursor) continue;
+				if (entry.column <= cursorColumn || cursorIndex < 0) cursorIndex = index;
+				if (entry.column > cursorColumn) break;
+			}
+		}
+		const first =
+			cursorIndex >= 0 ? Math.max(0, cursorIndex - (height - 1)) : Math.max(0, physical.length - capacity);
 		const { row, column } = physical[first] ?? { row: top, column: 0 };
 		const prefix = column ? laneText(lines[row], column) : undefined;
 		// A background can wrap after the last glyph of a user message. The
@@ -6972,6 +7001,8 @@ export class TUI extends Container {
 		let unsettledLiveTailStart: number | null = null;
 		let preview: ViewportAnchorRender["preview"];
 		let previewEnd = 0;
+		let transcriptPreviewStart: number | undefined;
+		let transcriptPreviewBacked = true;
 		let alignTail = false;
 		let laneOffset = this.#liveLaneOffset - this.#liveLanePadding;
 		let lanePadding = 0;
@@ -7053,6 +7084,10 @@ export class TUI extends Container {
 			if (rendered.preview && (!hasStickySuffix || childIndex < pinnedChildIndex)) {
 				const offset = childStart + (reusedAnchor?.lines.length ?? 0);
 				if (!preview) laneOffset = offset + (rendered.lanePadding ?? 0);
+				if (child === this.#viewportAnchorComponent) {
+					transcriptPreviewStart = offset + rendered.preview.start;
+					transcriptPreviewBacked = rendered.preview.backed !== false;
+				}
 				previewEnd = offset + safeLines.length;
 				const previousPreview = preview;
 				const childPreviewRows =
@@ -7118,6 +7153,8 @@ export class TUI extends Container {
 		if (failedAdmission) {
 			this.#viewportAnchorRenderCache = undefined;
 			preview = undefined;
+			transcriptPreviewStart = undefined;
+			transcriptPreviewBacked = true;
 		}
 		const liveTailPresent = unsettledLiveTailStart !== null || failedAdmission;
 		this.#latestHasLiveTail = liveTailPresent;
@@ -7517,7 +7554,34 @@ export class TUI extends Container {
 					this.#nativeScrollbackViewportTop = this.#liveTailBaselineViewportTop;
 				}
 			}
-			this.#livePreviewStart = preview?.start;
+			if (failedAdmission) {
+				// Bottom-retaining hosts can archive the top rows even with the cursor
+				// parked at home. Keep the last proven visible prefix at the frontier,
+				// deferring inserted rows until recovery instead of painting over it.
+				const baseline = this.#liveTailBaselineViewportTop;
+				let bound = baseline;
+				if (this.terminal.resizeAnchor === "bottom" && !diagnosticPage && this.#manualViewportTop === undefined) {
+					const limit = Math.min(this.#livePreviewStart ?? baseline, baseline + height - suffixRowCount - 1);
+					while (bound < limit && bound < newLines.length && this.#liveAdmissionRows[bound] === newLines[bound])
+						bound++;
+					const overflow = newLines.length - height - baseline;
+					if (overflow > 0 && bound > baseline) {
+						// Keep transient diagnostics next to the pinned suffix, away from
+						// the top edge a bottom-retaining host archives on shrink.
+						const tail = newLines.slice(bound, newLines.length - suffixRowCount);
+						const capacity = tail.length - overflow;
+						const errors = tail.filter(line => line.startsWith(renderErrorPrefix)).slice(-capacity);
+						const visible = tail.slice(overflow).filter(line => !line.startsWith(renderErrorPrefix));
+						newLines.splice(bound, tail.length, ...visible.slice(0, capacity - errors.length), ...errors);
+						sourceTranscriptLineCount -= overflow;
+						anchorFrame = null;
+						this.#viewportAnchorFrame = null;
+					}
+				}
+				this.#livePreviewStart = bound;
+			} else {
+				this.#livePreviewStart = preview?.start ?? transcriptPreviewStart;
+			}
 			this.#liveLaneWidth = laneWidth;
 			this.#liveLaneOffset = laneOffset;
 			this.#liveLanePadding = lanePadding;
@@ -7689,7 +7753,7 @@ export class TUI extends Container {
 			}
 			// Extract cursor position (marker must be found before diff comparison)
 			cursorPos = this.#extractCursorPosition(newLines, height);
-			if (diagnosticPage) cursorPos = null;
+			if (failedAdmission) cursorPos = null;
 			newLines = this.#applyMouseSelection(newLines);
 			// Terminate every non-image line so the latest frame mirrors emitted bytes
 			// (closes SGR + OSC 8 hyperlink state). Must run after cursor extraction
@@ -8271,7 +8335,7 @@ export class TUI extends Container {
 				nextKittyPlacementSpans,
 				nextFrameGeometry,
 				true,
-				diagnosticPage,
+				failedAdmission,
 			);
 		};
 		if (transcriptIdentityReplaced && !initialRender) {
@@ -8476,18 +8540,20 @@ export class TUI extends Container {
 				this.#liveTailBaselineViewportTop = committedFrontier;
 			}
 			const top = Math.max(0, newLines.length - height);
+			const livePreviewStart = preview?.start ?? transcriptPreviewStart;
+			const livePreviewBacked = preview ? preview.backed !== false : transcriptPreviewBacked;
 			if (
-				preview &&
+				livePreviewStart !== undefined &&
 				// If settled rows are still visible above an unsummarized preview,
 				// admit the preceding body before a resize can scroll that visible
 				// range into history out of order. Never admit the preview itself.
-				(preview.backed !== false || top < preview.start) &&
+				(livePreviewBacked || top < livePreviewStart) &&
 				!widthChanged &&
 				!heightChanged &&
 				!this.overlayStack.length &&
 				this.#manualViewportTop === undefined
 			) {
-				const end = Math.min(top, preview.start);
+				const end = Math.min(top, livePreviewStart);
 				if (
 					end > this.#liveTailBaselineViewportTop &&
 					!this.#commitSettledRowsToScrollback(newLines, width, height, this.#liveTailBaselineViewportTop, end)

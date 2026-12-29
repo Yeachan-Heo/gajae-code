@@ -33,6 +33,12 @@ class ThrowingSettlementCard extends BrokenRenderCard {
 	}
 }
 
+class PreviewCard extends OutputCard {
+	renderTranscriptStatus(_width: number, _rendered: readonly string[]): string[] {
+		return ["running"];
+	}
+}
+
 const rows = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => `${prefix}-${i}`);
 
 describe("native history after following a manual viewport", () => {
@@ -1340,4 +1346,186 @@ describe("host paging and initial paint regressions", () => {
 			tui.stop();
 		}
 	});
+
+	it("keeps a nonzero-baseline transient render error from admitting rows through the retained anchor preview", async () => {
+		const term = new VirtualTerminal(48, 8, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		const body = new Container();
+		const initial = rows("message", 12);
+		const next = rows("message", 14);
+		const prefix = new Text(initial.join("\n"), 0, 0);
+		const card = new PreviewCard("pending", 0, 0);
+		body.addChild(prefix);
+		body.addChild(card);
+		const status = new BrokenRenderCard("note", 0, 0);
+		status.fail = false;
+		status.settled = true;
+		const footer = new Text("status\neditor", 0, 0);
+		tui.addChild(body);
+		tui.addChild(status);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		const archived = () =>
+			term
+				.getScrollBuffer()
+				.slice(0, -term.rows)
+				.map(line => line.trimEnd());
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(archived()).toEqual(initial.slice(0, 8));
+
+			prefix.setText(next.join("\n"));
+			status.fail = true;
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			tui.requestRender();
+			await term.waitForRender();
+			expect(archived()).toEqual(initial.slice(0, 8));
+			expect(visible(term).join("")).toContain("render error");
+
+			status.fail = false;
+			status.setText("note");
+			tui.setViewportOutputSource({ identity: "chat", revision: 3n });
+			tui.requestRender();
+			await term.waitForRender();
+			expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual([
+				...next,
+				"pending",
+				"note",
+				"status",
+				"editor",
+			]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("retains the anchor preview start across a resize when a status sibling clears the combined preview", async () => {
+		const term = new VirtualTerminal(48, 8, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		const body = new Container();
+		const initial = rows("message", 2);
+		body.addChild(new Text(initial.join("\n"), 0, 0));
+		const card = new PreviewCard("pending", 0, 0);
+		body.addChild(card);
+		const statusRows = rows("note", 5);
+		const status = new Text(statusRows.join("\n"), 0, 0);
+		const footer = new Text("status\neditor", 0, 0);
+		tui.addChild(body);
+		tui.addChild(status);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			term.resize(48, 6);
+			await term.waitForRender();
+
+			card.settled = true;
+			card.setText("done");
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			tui.requestRender();
+			await term.waitForRender();
+			// A height shrink physically archives the preview row and first status
+			// row ("pending", "note-0"). Settling the preview must still emit the
+			// updated card row and its first sibling instead of losing them.
+			expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual([
+				...initial,
+				"pending",
+				"note-0",
+				"done",
+				"note-0",
+				...statusRows.slice(1),
+				"status",
+				"editor",
+			]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	for (const [bottom, growSibling, priorRows] of [
+		[false, false, 0],
+		[true, false, 0],
+		[true, true, 0],
+		[true, true, 3],
+	] as const)
+		it(`keeps transient errors visible without overcommitting on resize (bottom=${bottom}, sibling=${growSibling}, prior=${priorRows})`, async () => {
+			class Host extends VirtualTerminal {
+				readonly resizeAnchor = bottom ? ("bottom" as const) : undefined;
+			}
+			const term = new Host(48, 8, { isProcessTerminal: true });
+			const tui = new TUI(term);
+			const body = new Container();
+			const initial = rows("message", 12);
+			const next = growSibling ? initial : rows("message", 14);
+			const prefix = new Text(initial.join("\n"), 0, 0);
+			const card = new PreviewCard("pending", 0, 0);
+			body.addChild(prefix);
+			body.addChild(card);
+			const status = new BrokenRenderCard("note", 0, 0);
+			status.fail = false;
+			status.settled = true;
+			const footer = new Text("status\neditor", 0, 0);
+			tui.addChild(body);
+			tui.addChild(status);
+			const sibling = new Container();
+			if (priorRows) sibling.addChild(new Text("a\nb\nc", 0, 0));
+			tui.addChild(sibling);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			tui.setViewportAnchorComponent(body);
+			tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+			const archived = () =>
+				term
+					.getScrollBuffer()
+					.slice(0, -term.rows)
+					.map(line => line.trimEnd());
+			try {
+				tui.start();
+				await term.waitForRender();
+				expect(archived()).toEqual(initial.slice(0, 8 + priorRows));
+
+				prefix.setText(next.join("\n"));
+				if (growSibling) {
+					sibling.clear();
+					sibling.addChild(new Text(priorRows ? "\na\nb\nc\nd" : "extra-1\nextra-2", 0, 0));
+				}
+				status.fail = true;
+				tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+				tui.requestRender();
+				await term.waitForRender();
+				expect(archived()).toEqual(initial.slice(0, 8 + priorRows));
+				expect(visible(term).join("")).toContain("render error");
+
+				if (bottom) {
+					term.write("\x1b[8;1H");
+					await term.flush();
+				}
+				term.resize(48, 6);
+				await term.waitForRender();
+
+				if (growSibling) tui.removeChild(sibling);
+				status.fail = false;
+				status.setText("note");
+				card.settled = true;
+				card.setText("done");
+				tui.setViewportOutputSource({ identity: "chat", revision: 3n });
+				tui.requestRender();
+				await term.waitForRender();
+				// The failed frame must not displace its first visible row ahead of the missing prefix.
+				expect(
+					term
+						.getScrollBuffer()
+						.map(line => line.trimEnd())
+						.filter(Boolean),
+				).toEqual([...next, "done", "note", "status", "editor"]);
+			} finally {
+				tui.stop();
+			}
+		});
 });

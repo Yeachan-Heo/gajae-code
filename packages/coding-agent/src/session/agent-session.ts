@@ -46,11 +46,13 @@ import {
 	getAgentTerminalOwnerContext,
 	getPersistedContinuationTail,
 	isContinuingMidRunMaintenanceOutcome,
+	isLateToolUpdateEvent,
 	isNonDispatchedToolEvent,
 	type ManagedAttemptContinuationOwnership,
 	type ManagedAttemptDecision,
 	type ManagedAttemptOutcome,
 	type MidRunMaintenanceOutcome,
+	markLateToolUpdateEvent,
 	markNonDispatchedToolEvent,
 	type RunCancellationDomain,
 	type RunCancellationDomainBridge,
@@ -146,6 +148,7 @@ import {
 	codexToolCanonicalName,
 	codexToolWireName,
 	getSupportedEfforts,
+	IMAGE_ONLY_CHAT_MESSAGE,
 	isContextOverflow,
 	isExplicitCodexTerminalVeto,
 	isFastModeEffectiveForProvider,
@@ -213,6 +216,8 @@ import {
 	type ProviderSendCredentialSnapshot,
 	resolveProviderSendCredential,
 	sameModelConfiguration,
+	sameModelDefinition,
+	sameModelDispatchConfiguration,
 } from "./provider-send-freshness";
 import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHandle } from "./session-work-lease";
 import { boundArtifactSaveDiagnostic, DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
@@ -762,6 +767,7 @@ import {
 	wrapUntrustedContent,
 } from "./messages";
 import { operatorErrorMessage } from "./operator-error-message";
+import { isPathFreeSharingViolationRefusal } from "./passing-refusal";
 import { isLegacyProviderSafetyStopMessage } from "./provider-safety-stop";
 import { isHiddenUserCompanion, isUserAuthoredQueuedMessage } from "./queued-messages";
 import type { SessionRecapAppendResult, SessionRecapInput } from "./recap";
@@ -5696,8 +5702,11 @@ export class AgentSession {
 	// Model registry for API key resolution
 	#modelRegistry: ModelRegistry;
 	readonly #deferredModelProviders?: ReadonlySet<string>;
-	// Per active model: the current row it was last compared with, and whether both configure the same request.
+	// Per active model: the current row it was last compared with, and whether both publish the same definition.
 	#catalogBindingVerdicts = new WeakMap<Model, { row: Model; same: boolean }>();
+	// Rows whose smaller context window was adopted before context transformation; validate once
+	// against the transformed provider context so an appended context cannot bypass the fit guard.
+	#pendingTransformedWindowValidation = new WeakSet<Model>();
 
 	// Tool registry and prompt builder for extensions
 	#toolRegistry: Map<string, AgentTool>;
@@ -8639,6 +8648,12 @@ export class AgentSession {
 				message => this.#requestScopedType(message) !== undefined,
 			);
 		});
+		this.agent.setProviderRequestModelResolver((model, context, sourceMessages) =>
+			this.#resolveProviderRequestModel(model, context.messages, {
+				validateTransformedContext: true,
+				sourceMessages,
+			}),
+		);
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.#rebuildSystemPrompt = config.rebuildSystemPrompt;
 		this.#getMcpServerInstructions = config.getMcpServerInstructions;
@@ -10953,6 +10968,7 @@ export class AgentSession {
 
 	#trackAgentEvent = (event: AgentEvent): Promise<void> | undefined => {
 		const eventScope = (event as AgentEvent & { scope?: AttemptScope }).scope;
+		const lateToolUpdate = event.type === "tool_execution_update" && isLateToolUpdateEvent(event);
 		if ((event.type === "agent_start" || event.type === "turn_start") && eventScope !== undefined) {
 			this.#bindAttemptScopeToActiveRun(eventScope);
 		}
@@ -10972,8 +10988,8 @@ export class AgentSession {
 		if (event.type === "message_start" && event.message.role === "assistant") this.#assistantStreamSequence++;
 		else if (event.type === "message_update") this.#assistantStreamByUpdate.set(event, this.#assistantStreamSequence);
 		this.#agentEventAdmission.set(event, {
-			scope: this.#activeAttemptScope,
-			sdkRunToken: this.#activeSdkRunToken,
+			scope: lateToolUpdate ? eventScope : this.#activeAttemptScope,
+			sdkRunToken: lateToolUpdate ? undefined : this.#activeSdkRunToken,
 			persistGeneration: this.#coordinatorPersistGeneration,
 			persistBarrier: this.#coordinatorRescopeBarrier,
 		});
@@ -11025,11 +11041,13 @@ export class AgentSession {
 		// logical handle synchronously, then reserve its producer before this listener
 		// creates any async work. True terminals must never fall back to this mutable
 		// session state: their owner context is the only authority.
-		const activePromptHandle = maintenanceCheckpoint
-			? this.activePromptHandle
-			: event.type === "agent_end"
-				? terminalOwner?.resourceRunId
-				: this.activePromptHandle;
+		const activePromptHandle = lateToolUpdate
+			? undefined
+			: maintenanceCheckpoint
+				? this.activePromptHandle
+				: event.type === "agent_end"
+					? terminalOwner?.resourceRunId
+					: this.activePromptHandle;
 		const domain = activePromptHandle ? this.#runCancellationDomains.lookup(activePromptHandle) : undefined;
 		const eventReservation = terminalClaim?.ok
 			? terminalClaim
@@ -11487,6 +11505,7 @@ export class AgentSession {
 		eventLease?: RunResourceProducerLease,
 	): Promise<void> => {
 		const attemptScope = (event as AgentEvent & { scope?: AttemptScope }).scope;
+		const lateToolUpdate = event.type === "tool_execution_update" && isLateToolUpdateEvent(event);
 		const terminalSdkOwnership =
 			event.type === "agent_end" ? this.#captureSdkContinuationOwnership(attemptScope) : undefined;
 		// The ended attempt's remote input, with or without an SDK token, for a continuation to keep.
@@ -11509,9 +11528,10 @@ export class AgentSession {
 		}
 
 		if (
-			event.type === "tool_execution_start" ||
-			event.type === "tool_execution_update" ||
-			event.type === "tool_execution_end"
+			!lateToolUpdate &&
+			(event.type === "tool_execution_start" ||
+				event.type === "tool_execution_update" ||
+				event.type === "tool_execution_end")
 		) {
 			this.#markRetryReplayUnsafe();
 		} else if (event.type === "message_end") {
@@ -11776,10 +11796,18 @@ export class AgentSession {
 							? ("durable-v1" as const)
 							: undefined;
 					this.#requestThinkingPrefixDurable = false;
-					const appendedEntryId = this.sessionManager.appendMessage(
-						event.message,
-						thinkingPrefixProvenance ? { thinkingPrefixProvenance } : undefined,
-					);
+					const appendOptions = thinkingPrefixProvenance ? { thinkingPrefixProvenance } : undefined;
+					let appendedEntryId: string;
+					try {
+						appendedEntryId = this.sessionManager.appendMessage(event.message, appendOptions);
+					} catch (error) {
+						if (!isPathFreeSharingViolationRefusal(error)) throw error;
+						appendedEntryId = await this.sessionManager.retryAppendMessageAfterTranscriptLock(
+							event.message,
+							appendOptions,
+							error,
+						);
+					}
 					if (event.message.role === "user") this.#noteSessionRecapUserMessage(event.message, appendedEntryId);
 				} catch (error) {
 					canonicalAdmission?.fail(error);
@@ -15684,6 +15712,7 @@ export class AgentSession {
 					args: event.args,
 					partialResult: event.partialResult,
 				};
+				if (isLateToolUpdateEvent(event)) markLateToolUpdateEvent(extensionEvent);
 				await this.#extensionRunner.emit(extensionEvent, undefined, deliveryScope);
 			} else if (event.type === "tool_execution_end") {
 				const extensionEvent: ToolExecutionEndEvent = {
@@ -16276,6 +16305,7 @@ export class AgentSession {
 		this.agent.setOnBeforeYield(undefined);
 		this.agent.setStepBoundaryMessageProvider(undefined);
 		this.agent.setBeforeModelRequest(undefined);
+		this.agent.setProviderRequestModelResolver(undefined);
 		try {
 			if (this.#extensionRunner?.hasHandlers("session_shutdown")) {
 				await awaitDisposeStep(
@@ -20262,11 +20292,20 @@ export class AgentSession {
 		signal?: AbortSignal,
 		scope?: AttemptScope,
 	): Promise<Message[]> {
+		return (await this.#transformMessagesToLlm(messages, signal, scope)).llmMessages;
+	}
+
+	async #transformMessagesToLlm(
+		messages: AgentMessage[],
+		signal?: AbortSignal,
+		scope?: AttemptScope,
+	): Promise<{ transformedMessages: AgentMessage[]; llmMessages: Message[] }> {
 		const transformedMessages =
 			scope === undefined
 				? await this.#transformContext(messages, signal)
 				: await this.#transformContext(messages, signal, scope);
-		return await this.#convertToLlm(transformedMessages);
+		const llmMessages = await this.#convertToLlm(transformedMessages);
+		return { transformedMessages, llmMessages };
 	}
 
 	/** Apply session-level stream hooks to a direct side request. */
@@ -21032,8 +21071,8 @@ export class AgentSession {
 			return changed;
 		} catch {
 			logger.warn("Failed to recover pending restart-from-audit cleanup");
-			return true;
 		}
+		return changed;
 	}
 
 	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence, skipConfirmedEmpty = false): Promise<void> {
@@ -23045,7 +23084,10 @@ export class AgentSession {
 			await this.#awaitPromptPreflight(
 				generation,
 				preflightSignal,
-				this.#revalidateActiveModelBinding(preflightSignal, { fallbackResolves: userTurn }),
+				this.#revalidateActiveModelBinding(preflightSignal, {
+					fallbackResolves: userTurn,
+					allowInputCapabilityRebind: true,
+				}),
 			);
 			if (userTurn) {
 				if (userSkillPrompt) this.#userTurnFallbackResetMessages.add(message);
@@ -25603,6 +25645,7 @@ export class AgentSession {
 				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedSteer, undefined, () => {
 					queuedSteerWithdrawn = true;
 				});
+
 				// Dispatch-race disposition (#4668 review P1): the SDK snapshot-decided
 				// this submission starts its own turn (idle at dispatch), but the
 				// session began streaming before sendUserMessage ran, so the message
@@ -29924,7 +29967,9 @@ export class AgentSession {
 	 * merely lacks a credential counts as current, so the ordinary sign-in error reports it. Returns
 	 * the replacement row when a configuration change put a compatible row in `model`'s place;
 	 * `"unavailable"` when no listed row remains (removed, disabled), `"incompatible"` when a listed
-	 * row cannot take its place (changed API, retained credential pin).
+	 * row cannot take its place (changed API, retained credential pin). A replacement row is
+	 * returned even when only ignored metadata changed, so new requests can adopt it; callers
+	 * deciding prepared-request freshness compare it with {@link sameModelConfiguration}.
 	 */
 	#catalogBinding(model: Model): Model | "current" | "unavailable" | "incompatible" {
 		const registry = this.#modelRegistry;
@@ -29935,7 +29980,7 @@ export class AgentSession {
 		if (row === model) return "current";
 		let verdict = this.#catalogBindingVerdicts.get(model);
 		if (verdict?.row !== row) {
-			verdict = { row, same: sameModelConfiguration(this.#modelRegistry, model, row) };
+			verdict = { row, same: sameModelDefinition(this.#modelRegistry, model, row) };
 			this.#catalogBindingVerdicts.set(model, verdict);
 		}
 		if (verdict.same) return "current";
@@ -29958,15 +30003,139 @@ export class AgentSession {
 	}
 
 	/**
+	 * Resolve the current catalog row when a captured model still has the same strict dispatch
+	 * configuration and differs only in locally rebindable request/context metadata. Returns
+	 * `model` when already current, the current row when rebindable, or `undefined` otherwise.
+	 */
+	#localMetadataRebindRow(model: Model): Model | undefined {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) return model;
+		const binding = this.#catalogBinding(model);
+		if (binding === "current") {
+			this.#assertChatRoleModel(model);
+			return model;
+		}
+		if (typeof binding === "string") return undefined;
+		if (!sameModelDispatchConfiguration(registry, model, binding)) return undefined;
+		this.#assertChatRoleModel(binding);
+		if (!util.isDeepStrictEqual(model.input, binding.input)) return undefined;
+		if (!this.#contextWindowRebindFits(model, binding)) return undefined;
+		return binding;
+	}
+
+	/** AgentSession provider requests are chat-role requests; image-only rows belong to the image role. */
+	#assertChatRoleModel(row: Model): void {
+		if (isImageOnlyModel(row)) throw new ModelUnavailableError(row, IMAGE_ONLY_CHAT_MESSAGE);
+	}
+
+	/**
+	 * Whether adopting a replacement row's context window keeps an already prepared request valid.
+	 * Increases always fit. A shrink (or a newly published window replacing an unknown one) must
+	 * still satisfy the same size and compaction rules the pre-prompt checks apply.
+	 */
+	#contextWindowRebindFits(
+		captured: Model,
+		replacement: Model,
+		preparedMessages?: readonly AgentMessage[],
+		sourceMessages?: readonly AgentMessage[],
+	): boolean {
+		const capturedWindow = captured.contextWindow ?? 0;
+		const replacementWindow = replacement.contextWindow ?? 0;
+		if (replacementWindow <= 0) return true;
+		if (capturedWindow > 0 && replacementWindow >= capturedWindow) return true;
+		if (preparedMessages === undefined) return false;
+		return this.#preparedContextFitsWindow(preparedMessages, replacementWindow, sourceMessages);
+	}
+
+	/** Record a smaller-window replacement adopted before context transformation for final validation. */
+	#trackTransformedWindowValidation(captured: Model, replacement: Model): void {
+		const capturedWindow = captured.contextWindow ?? 0;
+		const replacementWindow = replacement.contextWindow ?? 0;
+		if (replacementWindow <= 0) return;
+		if (capturedWindow <= 0 || replacementWindow < capturedWindow) {
+			this.#pendingTransformedWindowValidation.add(replacement);
+		}
+	}
+
+	/**
+	 * Adopt current locally rebindable metadata for a same-destination catalog row immediately
+	 * before a provider request. Removed, pin-blocked, or dispatch-changed rows are left untouched
+	 * so the normal admission/freshness guards still refuse them.
+	 */
+	#resolveProviderRequestModel(
+		model: Model,
+		preparedMessages?: readonly AgentMessage[],
+		options?: { validateTransformedContext?: boolean; sourceMessages?: readonly AgentMessage[] },
+	): Model {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) return model;
+		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) return model;
+		const binding = this.#catalogBinding(model);
+		if (binding === "current") {
+			this.#assertChatRoleModel(model);
+			if (options?.validateTransformedContext && this.#pendingTransformedWindowValidation.has(model)) {
+				this.#pendingTransformedWindowValidation.delete(model);
+				if (
+					preparedMessages !== undefined &&
+					!this.#preparedContextFitsWindow(preparedMessages, model.contextWindow ?? 0, options.sourceMessages)
+				) {
+					throw new ModelUnavailableError(model);
+				}
+			}
+			return model;
+		}
+		if (typeof binding === "string" || !sameModelDispatchConfiguration(registry, model, binding)) return model;
+		this.#assertChatRoleModel(binding);
+		// Never adopt a changed input capability for an already prepared request: media preflight
+		// may have discarded audio/images under the captured row. Leave the captured model so the
+		// dispatch freshness guard refuses the stale request instead of silently dropping content.
+		if (!util.isDeepStrictEqual(model.input, binding.input)) return model;
+		// A smaller context window must still fit the prepared context; otherwise leave the captured
+		// row so dispatch refuses rather than sending unchecked against the refreshed window.
+		if (!this.#contextWindowRebindFits(model, binding, preparedMessages, options?.sourceMessages)) return model;
+		if (options?.validateTransformedContext) this.#pendingTransformedWindowValidation.delete(binding);
+		else this.#trackTransformedWindowValidation(model, binding);
+		// A model-scoped tool change needs prompt preparation and prefix resynchronization
+		// through admission; decline the mid-run rebind so dispatch fails closed on the old row.
+		if (this.#videoToolChangesFor(binding)) return model;
+		// Only the active session selection may update session state. A run whose model differs
+		// from the live selection adopts the refreshed row for that run only.
+		if (model === this.model && binding !== this.model) {
+			this.#setAgentModelWithReasoningContext(binding);
+			this.#thinkingLevel = resolveThinkingLevelForModel(binding, this.#thinkingLevel);
+			this.agent.setThinkingLevel(toReasoningEffort(this.#thinkingLevel));
+		}
+		return binding;
+	}
+
+	/**
 	 * Admission for a request that keeps its own captured model (a `/btw` side turn, an ephemeral
-	 * turn): validated against the settled catalog and refused, never rebound, when superseded.
+	 * turn): validated against the settled catalog and refused when superseded. With
+	 * `allowLocalMetadataRebind`, a same-destination row whose only difference is locally
+	 * rebindable request/context metadata is admitted for the caller to adopt.
 	 * Synchronous unless a commit is pending, so a settled admission adds no await before credentials.
 	 */
-	#assertCapturedModelAdmissible(model: Model, signal: AbortSignal | undefined): Promise<void> | undefined {
+	#assertCapturedModelAdmissible(
+		model: Model,
+		signal: AbortSignal | undefined,
+		allowLocalMetadataRebind = false,
+	): Promise<void> | undefined {
 		const registry = this.#modelRegistry;
 		if (registry.isCatalogModel?.(model) !== true) return undefined;
 		const decide = (): Promise<void> | undefined => {
-			const current = this.#catalogBinding(model) === "current";
+			const binding = this.#catalogBinding(model);
+			let current = binding === "current";
+			if (current) this.#assertChatRoleModel(model);
+			if (!current && typeof binding !== "string") {
+				if (allowLocalMetadataRebind) {
+					current =
+						sameModelDispatchConfiguration(registry, model, binding) &&
+						util.isDeepStrictEqual(model.input, binding.input);
+					if (current) this.#assertChatRoleModel(binding);
+				} else {
+					current = sameModelConfiguration(this.#modelRegistry, model, binding);
+				}
+			}
 			const pending = this.#unsettledCatalog(model);
 			if (!pending && !current) throw new ModelUnavailableError(model);
 			return pending;
@@ -29989,11 +30158,10 @@ export class AgentSession {
 	#assertCapturedModelCurrent(model: Model): void {
 		const registry = this.#modelRegistry;
 		if (registry.isCatalogModel?.(model) !== true) return;
-		if (
-			registry.hasPendingSavedModelCommit() ||
-			registry.hasFailedSavedModelCommit() ||
-			this.#catalogBinding(model) !== "current"
-		) {
+		const binding = this.#catalogBinding(model);
+		const current =
+			binding === "current" || (typeof binding !== "string" && sameModelConfiguration(registry, model, binding));
+		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit() || !current) {
 			throw new ModelUnavailableError(model);
 		}
 	}
@@ -30026,10 +30194,16 @@ export class AgentSession {
 		}
 	}
 
-	/** Synchronous active-model admission at the root provider-dispatch boundary. */
-	#assertActiveModelCurrent(): void {
+	/**
+	 * Synchronous active-model admission at the root provider-dispatch boundary. Adopt current
+	 * locally rebindable metadata for the same destination; protocol/pin/endpoint changes still
+	 * fail closed through the captured-model assertion.
+	 */
+	#assertActiveModelCurrent(pendingMessages?: readonly AgentMessage[]): void {
 		const model = this.model;
-		if (model) this.#assertCapturedModelCurrent(model);
+		if (!model) return;
+		const preparedMessages = pendingMessages ? [...this.agent.state.messages, ...pendingMessages] : undefined;
+		this.#assertCapturedModelCurrent(this.#resolveProviderRequestModel(model, preparedMessages));
 	}
 
 	/**
@@ -30040,7 +30214,12 @@ export class AgentSession {
 	 */
 	async #revalidateActiveModelBinding(
 		signal: AbortSignal,
-		options: { fallbackResolves?: boolean; streamingSummary?: boolean } = {},
+		options: {
+			fallbackResolves?: boolean;
+			streamingSummary?: boolean;
+			/** Safe only before prompt media preparation: prepared/queued inputs already ran modality preflight. */
+			allowInputCapabilityRebind?: boolean;
+		} = {},
 	): Promise<void> {
 		const registry = this.#modelRegistry;
 		const throwIfCancelled = () => {
@@ -30079,14 +30258,22 @@ export class AgentSession {
 				}
 				continue;
 			}
-			if (candidate === "current") return;
+			if (candidate === "current") {
+				this.#assertChatRoleModel(current);
+				return;
+			}
 			if (candidate === "unavailable") return refuseUnavailable(current);
 			if (candidate === "incompatible") throw new ModelUnavailableError(current);
 			const scope = this.credentialSessionId;
 			let row: Model | undefined = candidate;
 			try {
-				// A discovered row may be a previous endpoint's cache entry, rebased onto the current one.
-				if (!(await cancellable(registry.hasCurrentModelEvidence(row, scope)))) {
+				// A discovered row may be a previous endpoint's cache entry, rebased onto the current
+				// one. A row that differs only in locally rebindable request/context metadata keeps the
+				// captured destination, so using the current catalog row does not need new endpoint evidence.
+				if (
+					!sameModelDispatchConfiguration(registry, current, row) &&
+					!(await cancellable(registry.hasCurrentModelEvidence(row, scope)))
+				) {
 					throwIfCancelled();
 					// Refresh may wait for a restore and then enqueue behind a save blocked by
 					// this stream. Pre-teardown navigation can only use already verified rows.
@@ -30097,7 +30284,12 @@ export class AgentSession {
 						throwIfCancelled();
 						candidate = this.#catalogBinding(current);
 						row = typeof candidate === "string" ? undefined : candidate;
-						if (row && !(await cancellable(registry.hasCurrentModelEvidence(row, scope)))) row = undefined;
+						if (
+							row &&
+							!sameModelDispatchConfiguration(registry, current, row) &&
+							!(await cancellable(registry.hasCurrentModelEvidence(row, scope)))
+						)
+							row = undefined;
 					}
 				}
 				throwIfCancelled();
@@ -30135,6 +30327,11 @@ export class AgentSession {
 				continue;
 			}
 			if (!row) throw new ModelUnavailableError(current);
+			this.#assertChatRoleModel(row);
+			if (!options.allowInputCapabilityRebind && !util.isDeepStrictEqual(current.input, row.input)) {
+				throw new ModelUnavailableError(current);
+			}
+			this.#trackTransformedWindowValidation(current, row);
 			this.#setModelAuthoritatively(row, "temporary-operation");
 			this.#applyPreparedDefaultModelSelectionPrompt(prepared);
 			this.#thinkingLevel = resolveThinkingLevelForModel(row, this.#thinkingLevel);
@@ -41130,7 +41327,7 @@ export class AgentSession {
 						if (seam?.signal?.aborted) throw promptPreflightCancelledError();
 					}
 					seam?.onAttemptPreflight?.();
-					this.#assertActiveModelCurrent();
+					this.#assertActiveModelCurrent(messages);
 					await this.agent.prompt(messages, options);
 					this.#releaseDeferredAgentEndLease(predecessorAgentEnd);
 					return;
@@ -42283,13 +42480,13 @@ export class AgentSession {
 		try {
 			const model = args.maintenanceCall ? this.#getMaintenanceModel() : this.model;
 			if (!model) throw new Error("No active model on session");
-			const admission = this.#assertCapturedModelAdmissible(model, args.signal);
+			const admission = this.#assertCapturedModelAdmissible(model, args.signal, true);
 			if (admission) await admission;
 			const { value: initialApiKey } = await resolveProviderSendCredential(this.#modelRegistry, model, () =>
 				this.#modelRegistry.getApiKey(model, this.credentialSessionId),
 			);
 			args.signal?.throwIfAborted();
-			const postCredentialAdmission = this.#assertCapturedModelAdmissible(model, args.signal);
+			const postCredentialAdmission = this.#assertCapturedModelAdmissible(model, args.signal, true);
 			if (postCredentialAdmission) await postCredentialAdmission;
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
@@ -42302,14 +42499,19 @@ export class AgentSession {
 				? [...(rosterMessage ? [rosterMessage] : []), ...(args.prependMessages ?? [])]
 				: undefined;
 			let snapshot = this.#buildEphemeralSnapshot(args.promptText, prependMessages);
-			let llmMessages = await this.convertMessagesToLlm(snapshot.messages, args.signal, sideScope);
+			let sourceMessages = snapshot.messages.slice();
+			let prepared = await this.#transformMessagesToLlm(snapshot.messages, args.signal, sideScope);
+			let llmMessages = prepared.llmMessages;
 			// An abort releases the roster claim, so the revalidation below would
 			// otherwise rebuild the request for a call that has already settled.
 			args.signal?.throwIfAborted();
 			if (prependMessages && !prependMessagesValid()) {
 				snapshot = this.#buildEphemeralSnapshot(args.promptText);
-				llmMessages = await this.convertMessagesToLlm(snapshot.messages, args.signal, sideScope);
+				sourceMessages = snapshot.messages.slice();
+				prepared = await this.#transformMessagesToLlm(snapshot.messages, args.signal, sideScope);
+				llmMessages = prepared.llmMessages;
 			}
+			const transformedMessages = prepared.transformedMessages;
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
 			if (typeof this.#modelRegistry.reserveModelDispatch === "function") {
@@ -42328,11 +42530,19 @@ export class AgentSession {
 			const scope = this.credentialSessionId;
 			// Always resolve against the original selection, never a fuzzy match or a replacement alias.
 			const resolveCaptured = () => (owned ? currentCapturedModelRow(registry, model, scope) : model);
-			const effectiveModel = resolveCaptured();
+			let effectiveModel = resolveCaptured();
 			if (!effectiveModel || effectiveModel.api !== model.api || (owned && !registry.isCatalogModel(effectiveModel)))
 				throw new ModelUnavailableError(model);
+			this.#assertChatRoleModel(effectiveModel);
+			if (owned && !util.isDeepStrictEqual(model.input, effectiveModel.input))
+				throw new ModelUnavailableError(model);
+			if (owned && !this.#contextWindowRebindFits(model, effectiveModel, transformedMessages, sourceMessages))
+				throw new ModelUnavailableError(model);
 			const generationBeforeCredential = owned ? registry.getCatalogGeneration() : undefined;
-			if (!sameModelConfiguration(registry, model, effectiveModel)) {
+			if (
+				!sameModelConfiguration(registry, model, effectiveModel) &&
+				!sameModelDispatchConfiguration(registry, model, effectiveModel)
+			) {
 				// A discovered row can be an old cache entry rebased onto the new endpoint. Do not
 				// queue discovery under a dispatch lease: a pending save may be waiting for us.
 				const verified = await registry.hasCurrentModelEvidence(effectiveModel, scope);
@@ -42341,23 +42551,44 @@ export class AgentSession {
 				if (!verified || registry.getCatalogGeneration() !== generationBeforeCredential)
 					throw new ModelUnavailableError(model);
 			}
+			const selectedModel = effectiveModel;
 			const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
 				registry,
-				effectiveModel,
-				() => registry.getApiKey(effectiveModel, scope),
+				selectedModel,
+				() => registry.getApiKey(selectedModel, scope),
 			);
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
 			if (!apiKey) throw new Error(`No API key for ${effectiveModel.provider}/${effectiveModel.id}`);
 			const currentModel = resolveCaptured();
+			if (currentModel) this.#assertChatRoleModel(currentModel);
 			if (
 				!currentModel ||
 				this.credentialSessionId !== scope ||
-				!sameModelConfiguration(registry, effectiveModel, currentModel) ||
-				(owned &&
-					!util.isDeepStrictEqual(effectiveModel.headers, registry.getRequestHeaders(currentModel, apiKey))) ||
-				(owned && registry.getCatalogGeneration() !== generationBeforeCredential)
+				!sameModelDispatchConfiguration(registry, effectiveModel, currentModel) ||
+				(owned && !util.isDeepStrictEqual(effectiveModel.input, currentModel.input)) ||
+				(owned && !util.isDeepStrictEqual(effectiveModel.headers, registry.getRequestHeaders(currentModel, apiKey)))
 			) {
+				throw new Error(
+					"Provider configuration changed while preparing this background request; retry the request.",
+				);
+			}
+			// The request-local copy below is not a published row, so the send fence tracks the row itself.
+			let catalogRow = effectiveModel;
+			if (!sameModelConfiguration(registry, effectiveModel, currentModel)) {
+				if (!this.#contextWindowRebindFits(effectiveModel, currentModel, transformedMessages, sourceMessages)) {
+					throw new ModelUnavailableError(model);
+				}
+				catalogRow = currentModel;
+				// Locally rebindable metadata changed while credentials resolved: re-prepare on the current
+				// row while keeping the request-local headers materialized for the resolved credential.
+				// The dispatch equality, exact row and header check above prove the destination did not
+				// change despite the catalog generation advancing for this metadata republication.
+				effectiveModel = {
+					...currentModel,
+					headers: registry.getRequestHeaders(currentModel, apiKey),
+				};
+			} else if (owned && registry.getCatalogGeneration() !== generationBeforeCredential) {
 				throw new Error(
 					"Provider configuration changed while preparing this background request; retry the request.",
 				);
@@ -42398,7 +42629,7 @@ export class AgentSession {
 			let assistantMessage: AssistantMessage | undefined;
 			const freshness = createProviderSendFreshness(
 				this.#modelRegistry,
-				effectiveModel,
+				catalogRow,
 				this.credentialSessionId,
 				credentialSnapshot,
 				args.signal,
@@ -42536,20 +42767,37 @@ export class AgentSession {
 		if (utf8ByteLength(args.turn.question) > BTW_MAX_QUESTION_UTF8_BYTES) {
 			throw new RangeError(`/btw questions are limited to ${BTW_MAX_QUESTION_UTF8_BYTES} UTF-8 bytes.`);
 		}
-		// A scope keeps the model it opened with: a superseded row is refused, never moved; reopen it.
-		const admission = this.#assertCapturedModelAdmissible(model, args.signal);
+		// A scope keeps the destination it opened with: only same-destination metadata is adopted, and any
+		// other superseded row is refused, never moved; reopen it.
+		let activeModel = model;
+		const adoptLocalMetadata = (): Model => {
+			const resolved = this.#localMetadataRebindRow(activeModel);
+			if (!resolved) throw new ModelUnavailableError(model);
+			if (resolved !== activeModel) {
+				activeModel = resolved;
+				if (scope.model !== resolved) {
+					scope.model = resolved;
+					this.#btwPrefixScopes.delete(scope);
+					scope.thinkingLevel = resolveThinkingLevelForModel(resolved, scope.thinkingLevel) ?? scope.thinkingLevel;
+				}
+			}
+			return activeModel;
+		};
+		const admission = this.#assertCapturedModelAdmissible(model, args.signal, true);
 		if (admission) await admission;
+		adoptLocalMetadata();
 		// Retain the real lookup, not an abort race that loses its settlement owner.
 		const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
 			this.#modelRegistry,
-			model,
-			() => this.#modelRegistry.getApiKey(model, credentialSessionId),
+			activeModel,
+			() => this.#modelRegistry.getApiKey(activeModel, credentialSessionId),
 		);
 		args.signal?.throwIfAborted();
-		const postCredentialAdmission = this.#assertCapturedModelAdmissible(model, args.signal);
+		const postCredentialAdmission = this.#assertCapturedModelAdmissible(activeModel, args.signal, true);
 		if (postCredentialAdmission) await postCredentialAdmission;
 		args.signal?.throwIfAborted();
-		if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+		adoptLocalMetadata();
+		if (!apiKey) throw new Error(`No API key for ${activeModel.provider}/${activeModel.id}`);
 		if (scope.systemPrompt.length === 0) {
 			this.#btwPrefixScopes.delete(scope);
 			throw new Error("The /btw conversation scope was scrubbed.");
@@ -42559,9 +42807,10 @@ export class AgentSession {
 		if (args.onProviderCredential) await args.onProviderCredential(apiKey);
 		// Binding can fail, abort, or reenter retirement. None admits a late provider.
 		args.signal?.throwIfAborted();
-		const postCredentialBindingAdmission = this.#assertCapturedModelAdmissible(model, args.signal);
+		const postCredentialBindingAdmission = this.#assertCapturedModelAdmissible(activeModel, args.signal, true);
 		if (postCredentialBindingAdmission) await postCredentialBindingAdmission;
 		args.signal?.throwIfAborted();
+		adoptLocalMetadata();
 		if (scope.systemPrompt.length === 0) {
 			this.#btwPrefixScopes.delete(scope);
 			throw new Error("The /btw conversation scope was scrubbed.");
@@ -42639,11 +42888,11 @@ export class AgentSession {
 			// Hold the registry dispatch lease from admission through adapter setup and the actual
 			// request attempt. The optional onProviderDispatch callback is not invoked by every
 			// supported adapter, so it cannot be the only boundary guarding a superseded endpoint.
-			const releaseProviderDispatch = this.#beginProviderDispatch(model);
+			const releaseProviderDispatch = this.#beginProviderDispatch(activeModel);
 			try {
 				const freshness = createProviderSendFreshness(
 					this.#modelRegistry,
-					model,
+					activeModel,
 					credentialSessionId,
 					credentialSnapshot,
 					requestSignal,
@@ -42692,7 +42941,7 @@ export class AgentSession {
 				streamMaxRetries: 0,
 				streamFirstEventTimeoutMs: 0,
 				attemptScope: sideAttempt.scope,
-				onProviderDispatch: () => this.#assertCapturedModelCurrent(model),
+				onProviderDispatch: () => this.#assertCapturedModelCurrent(activeModel),
 			};
 			const end = await runAttempt(context, options);
 			requestSignal.throwIfAborted();
@@ -42744,7 +42993,7 @@ export class AgentSession {
 				attemptScope: sideAttempt.scope,
 				providerSessionState,
 				onProviderDispatch: dispatch => {
-					this.#assertCapturedModelCurrent(model);
+					this.#assertCapturedModelCurrent(activeModel);
 					candidate.validateDispatch(dispatch);
 					logger.debug("BTW prefix dispatch accepted");
 				},
@@ -44809,30 +45058,47 @@ export class AgentSession {
 			if (needsBuiltInSummary) {
 				// The provider configuration can change while the previous prompt settles: decide on
 				// the current row again before the summary request is sent.
-				if (await revalidateSummaryBinding()) return { cancelled: true, aborted: true };
-				const model = this.#getMaintenanceModel();
-				if (!model) throw new Error("No model available for summarization");
 				const registry = this.#modelRegistry;
-				const savedModelCommitGeneration = registry.savedModelCommitGeneration;
-				const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(registry, model, () =>
-					registry.getApiKey(model, this.credentialSessionId),
-				);
-				// A provider-setup commit can republish or queue the catalog while credentials resolve.
-				// Compare the captured row and saved state synchronously so the superseded endpoint
-				// never receives the summary request.
-				const catalogOwned = registry.isCatalogModel?.(model) === true;
-				if (
-					this.model !== model ||
-					this.#getMaintenanceModel() !== model ||
-					(catalogOwned &&
-						(registry.savedModelCommitGeneration !== savedModelCommitGeneration ||
-							registry.hasPendingSavedModelCommit() ||
-							registry.hasFailedSavedModelCommit() ||
-							this.#catalogBinding(model) !== "current"))
-				) {
-					if (summarySignal.aborted) return { cancelled: true, aborted: true };
-					throw new ModelUnavailableError(model);
+				let model: Model | undefined;
+				let apiKey: string | undefined;
+				let credentialSnapshot: Required<ProviderSendCredentialSnapshot> | undefined;
+				for (let attempt = 0; ; attempt++) {
+					if (await revalidateSummaryBinding()) return { cancelled: true, aborted: true };
+					model = this.#getMaintenanceModel();
+					if (!model) throw new Error("No model available for summarization");
+					const candidate = model;
+					const savedModelCommitGeneration = registry.savedModelCommitGeneration;
+					const resolved = await resolveProviderSendCredential(registry, candidate, () =>
+						registry.getApiKey(candidate, this.credentialSessionId),
+					);
+					// A provider-setup commit can republish or queue the catalog while credentials resolve.
+					// Compare the captured row and saved state synchronously so the superseded endpoint
+					// never receives the summary request; locally rebindable metadata is re-admitted.
+					const catalogOwned = registry.isCatalogModel?.(candidate) === true;
+					const binding = catalogOwned ? this.#catalogBinding(candidate) : undefined;
+					const mismatched =
+						this.model !== candidate ||
+						this.#getMaintenanceModel() !== candidate ||
+						(catalogOwned &&
+							(registry.savedModelCommitGeneration !== savedModelCommitGeneration ||
+								registry.hasPendingSavedModelCommit() ||
+								registry.hasFailedSavedModelCommit() ||
+								binding !== "current"));
+					if (mismatched) {
+						if (summarySignal.aborted) return { cancelled: true, aborted: true };
+						const localMetadataOnly =
+							catalogOwned &&
+							binding !== undefined &&
+							typeof binding !== "string" &&
+							sameModelDispatchConfiguration(registry, candidate, binding);
+						if (!localMetadataOnly || attempt === 3) throw new ModelUnavailableError(candidate);
+						continue;
+					}
+					apiKey = resolved.value;
+					credentialSnapshot = resolved.credentialSnapshot;
+					break;
 				}
+				if (!model) throw new Error("No model available for summarization");
 				if (!apiKey) {
 					throw new Error(`No API key for ${model.provider}`);
 				}
@@ -45406,20 +45672,70 @@ export class AgentSession {
 		};
 	}
 
+	/** Estimate the exact prepared provider context against the compaction heuristic. */
+	#estimatePreparedContextTokens(messages: readonly AgentMessage[], sourceMessages?: readonly AgentMessage[]): number {
+		return this.#estimateContextTokensWith(
+			message => this.#estimateMessageCompactionDeltaTokens(message),
+			undefined,
+			undefined,
+			messages,
+			sourceMessages,
+		).tokens;
+	}
+
+	/** Whether a transformed message list keeps the measured-usage prefix unchanged. */
+	#anchorPrefixMatchesSource(
+		messages: readonly AgentMessage[],
+		anchorIndex: number,
+		sourceMessages: readonly AgentMessage[],
+	): boolean {
+		if (sourceMessages.length <= anchorIndex) return false;
+		for (let i = 0; i <= anchorIndex; i++) {
+			if (messages[i] === sourceMessages[i]) continue;
+			if (!util.isDeepStrictEqual(messages[i], sourceMessages[i])) return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Whether an already prepared request still fits a replacement model's smaller context window
+	 * under the same size and compaction rules the pre-prompt checks apply.
+	 */
+	#preparedContextFitsWindow(
+		messages: readonly AgentMessage[],
+		contextWindow: number,
+		sourceMessages?: readonly AgentMessage[],
+	): boolean {
+		if (contextWindow <= 0) return true;
+		const contextTokens = this.#estimatePreparedContextTokens(messages, sourceMessages);
+		if (contextTokens > contextWindow) return false;
+		const compactionSettings = this.settings.getGroup("compaction");
+		if (!compactionSettings.enabled || compactionSettings.strategy === "off") return true;
+		const adaptiveCompactionSettings = this.#compactionSettingsWithAdaptiveState(compactionSettings);
+		// This boundary cannot perform pruning before dispatch, so only the actual prepared
+		// context counts; requiring maintenance (prune or compaction) refuses the rebind.
+		return !shouldCompact(contextTokens, contextWindow, adaptiveCompactionSettings, 0);
+	}
+
 	#estimateContextTokensWith(
 		estimateMessage: (message: AgentMessage) => number,
 		boundaryTs?: number,
 		knownAnchor?: { index: number; usage: Usage } | undefined,
+		messageList?: readonly AgentMessage[],
+		sourceMessages?: readonly AgentMessage[],
 	): {
 		tokens: number;
 		anchored: boolean;
 	} {
-		const messages = this.agent.state.messages;
+		const messages = messageList ?? this.agent.state.messages;
 		let anchor = knownAnchor;
 		if (boundaryTs === undefined) {
 			const latestCompaction = getLatestCompactionEntry(this.sessionManager.getBranch());
 			boundaryTs = latestCompaction ? new Date(latestCompaction.timestamp).getTime() : 0;
 			anchor = this.#findAnchorableUsageIndex(messages, boundaryTs);
+		}
+		if (anchor && sourceMessages && !this.#anchorPrefixMatchesSource(messages, anchor.index, sourceMessages)) {
+			anchor = undefined;
 		}
 
 		if (!anchor) {

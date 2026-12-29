@@ -154,6 +154,16 @@ thread_local! {
 }
 
 #[cfg(all(test, target_os = "linux"))]
+thread_local! {
+	/// Test-only failure injected after an immutable artifact's anonymous inode has
+	/// been written, synced, and verified, before the link that first exposes it.
+	static BEFORE_IMMUTABLE_ARTIFACT_LINK: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+	/// Test-only hook run after the immutable artifact parent directory sync and
+	/// before the post-sync identity re-check.
+	static AFTER_IMMUTABLE_ARTIFACT_PARENT_SYNC: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
 fn set_retained_publish_faults(faults: impl IntoIterator<Item = RetainedPublishFault>) {
 	RETAINED_PUBLISH_FAULTS
 		.with(|configured| *configured.borrow_mut() = faults.into_iter().collect());
@@ -2002,6 +2012,25 @@ impl RecoveryFsRoot {
 		#[cfg(not(target_os = "linux"))]
 		{
 			let _ = (relative_path, data);
+			RecoveryFsResult::failure("unsupported_platform")
+		}
+	}
+
+	/// Publish one immutable artifact leaf directly beneath this retained root.
+	/// The bytes are written and synced in an anonymous `O_TMPFILE` inode and
+	/// then linked no-replace through a pinned procfs fd, so an interrupted
+	/// write never leaves a named staging file behind.
+	#[napi]
+	pub fn publish_immutable_artifact(&self, name: String, data: Uint8Array) -> RecoveryFsResult {
+		#[cfg(target_os = "linux")]
+		{
+			with_root(&self.root, |root| {
+				publish_immutable_artifact(root, &name, data.as_ref()).map(RecoveryFsResult::success)
+			})
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			let _ = (name, data);
 			RecoveryFsResult::failure("unsupported_platform")
 		}
 	}
@@ -5690,6 +5719,259 @@ fn install_inner(
 }
 
 #[cfg(target_os = "linux")]
+/// Validate the immutable artifact leaf grammar shared with the TypeScript
+/// publisher: one canonical decimal id (`0` or a nonzero digit followed by
+/// digits) plus `.intent`, `.body`, `.ref`, or `.commit`. The accepted set is a
+/// single path component, so the retained root never needs traversal and no
+/// accepted name can denote another directory.
+fn immutable_artifact_name(name: &str) -> Result<CString, &'static str> {
+	let Some((number, suffix)) = name.split_once('.') else {
+		return Err("invalid_path");
+	};
+	if !matches!(suffix, "intent" | "body" | "ref" | "commit")
+		|| number.is_empty()
+		|| number.as_bytes().iter().any(|byte| !byte.is_ascii_digit())
+		|| (number.len() > 1 && number.starts_with('0'))
+	{
+		return Err("invalid_path");
+	}
+	CString::new(name).map_err(|_| "invalid_path")
+}
+
+#[cfg(target_os = "linux")]
+/// Map an `O_TMPFILE` open failure to a durable fail-closed result code. A
+/// filesystem that does not implement anonymous temporary inodes has no safe
+/// fallback: a named staging file would reintroduce the unbounded residue this
+/// publication path exists to remove.
+fn immutable_artifact_open_error(error: &std::io::Error) -> &'static str {
+	match error.raw_os_error() {
+		Some(libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS) => "unsupported_filesystem",
+		Some(libc::EACCES | libc::EPERM) => "permission_denied",
+		Some(libc::ENOSPC | libc::EDQUOT) => "no_space",
+		_ => "io_error",
+	}
+}
+
+#[cfg(target_os = "linux")]
+/// Do not require `CAP_DAC_READ_SEARCH` for `linkat(AT_EMPTY_PATH)`. Start at
+/// the kernel procfs root, not an arbitrary fd directory or a proc subtree.
+/// Resolve the current thread's fd directory without crossing a mount or
+/// following a magic link. Linux `proc_thread_self_get_link` returns the
+/// relative string `<tgid>/task/<tid>` in the proc mount's PID namespace.
+/// Unlike the numeric fd entries, it does not jump via `nd_jump_link`.
+/// Keep `RESOLVE_NO_MAGICLINKS` here, but not `RESOLVE_NO_SYMLINKS`.
+fn artifact_fd_directory(proc_root: &File) -> Result<File, &'static str> {
+	let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+	// SAFETY: proc_root remains open and stat is writable for the syscall.
+	if unsafe { libc::fstatfs(proc_root.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+		return Err("unsupported_filesystem");
+	}
+	// SAFETY: fstatfs succeeded above.
+	let stat = unsafe { stat.assume_init() };
+	if stat.f_type != libc::PROC_SUPER_MAGIC
+		|| proc_root.metadata().map_err(|_| "io_error")?.ino() != 1
+	{
+		return Err("unsupported_filesystem");
+	}
+	// SAFETY: open_how is the kernel integer-only ABI, initialized to zero
+	// as required for all unused and future fields.
+	let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+	how.flags = (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
+	how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_MAGICLINKS;
+	// SAFETY: retained root, static relative name and a live open_how of the
+	// supplied size.
+	let fd = unsafe {
+		libc::syscall(
+			libc::SYS_openat2,
+			proc_root.as_raw_fd(),
+			c"thread-self/fd".as_ptr(),
+			&how,
+			std::mem::size_of_val(&how),
+		)
+	};
+	if fd < 0 {
+		return Err("unsupported_filesystem");
+	}
+	// SAFETY: successful openat2 returned a new owned descriptor.
+	Ok(unsafe { File::from_raw_fd(fd as libc::c_int) })
+}
+
+#[cfg(target_os = "linux")]
+fn immutable_artifact_link_error(error: &std::io::Error) -> &'static str {
+	match error.raw_os_error() {
+		Some(libc::EEXIST) => "already_exists",
+		Some(libc::EACCES | libc::EPERM) => "permission_denied",
+		Some(libc::ENOSPC | libc::EDQUOT) => "no_space",
+		Some(libc::ENOENT | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL) => {
+			"unsupported_filesystem"
+		},
+		_ => "io_error",
+	}
+}
+
+#[cfg(target_os = "linux")]
+/// Verify the anonymous inode itself before anything is linked: regular,
+/// still single-unlinked (`st_nlink == 0`), owner-only, exact size, and the
+/// exact digest the caller supplied.
+fn verify_anonymous_immutable_inode(
+	inode: &File,
+	expected_size: u64,
+	expected_digest: &str,
+) -> Result<(), &'static str> {
+	crate::path_identity::platform::verify_created_owner_only_file(inode)?;
+	let stat = inode.metadata().map_err(|_| "io_error")?;
+	if stat.nlink() != 0
+		|| stat.size() != expected_size
+		|| stat.mode() & 0o7777 != 0o600
+		|| digest_hex(inode)? != expected_digest
+	{
+		return Err("identity_mismatch");
+	}
+	Ok(())
+}
+
+#[cfg(target_os = "linux")]
+/// Compare the retained inode descriptor with the directory entry that first
+/// made it visible. Both observations must agree on dev/ino, size, single-link
+/// state, owner-only mode/owner security, and digest; the ACL and content
+/// checks use the original descriptor. Never reopen or remove a substitute.
+fn verify_published_immutable_artifact(
+	root: &File,
+	name: &CString,
+	inode: &File,
+	expected_size: u64,
+	expected_digest: &str,
+) -> Result<RecoveryFsIdentity, &'static str> {
+	let mut identity = regular_identity(inode).map_err(|_| "identity_mismatch")?;
+	crate::path_identity::platform::verify_retained_owner_only_directory(root)?;
+	crate::path_identity::platform::verify_created_owner_only_file(inode)?;
+	if identity.size != expected_size.to_string()
+		|| digest_hex(inode)? != expected_digest
+		|| regular_identity(inode)? != identity
+	{
+		return Err("identity_mismatch");
+	}
+	let named = statat(root, name).map_err(|_| "identity_mismatch")?;
+	if named.st_mode & 0o7777 != 0o600 || !stat_matches_regular_identity(&named, &identity) {
+		return Err("identity_mismatch");
+	}
+	identity.sha256 = Some(expected_digest.to_owned());
+	Ok(identity)
+}
+
+#[cfg(target_os = "linux")]
+/// Publish one immutable artifact leaf beneath the retained root without
+/// creating any named staging file. An `O_TMPFILE` inode is written, synced,
+/// and verified anonymously, then revealed by one no-replace `linkat`.
+///
+/// Safety rationale:
+/// - `O_TMPFILE` has no directory entry, so a failure during write, sync, or
+///   anonymous verification leaves no `.gjc-publish-*` residue behind.
+/// - `O_TMPFILE` is deliberately opened without `O_EXCL`: the kernel marks an
+///   `O_TMPFILE` inode as linkable only when `O_EXCL` was not supplied.
+/// - `linkat` without replacement semantics fails with `EEXIST` when the leaf
+///   already exists; no existing artifact is ever overwritten.
+/// - Everything after the link is committed-but-maybe-uncertain. Failures are
+///   reported without unlinking or retrying, because deleting a name after the
+///   link could remove another publisher's artifact and a retry could create a
+///   second visibility point.
+/// - The numeric source is resolved from a retained kernel fd directory. The
+///   owned anonymous file stays live; no path fallback or retry is allowed.
+fn publish_immutable_artifact(
+	root: &File,
+	name: &str,
+	data: &[u8],
+) -> Result<RecoveryFsIdentity, &'static str> {
+	if data.len() as u64 > MAX_MANAGED_CONTENT_BYTES {
+		return Err("content_too_large");
+	}
+	let leaf = immutable_artifact_name(name)?;
+	crate::path_identity::platform::verify_retained_owner_only_directory(root)?;
+	let expected_digest = hex_digest(Sha256::digest(data).into());
+	let expected_size = data.len() as u64;
+	// O_TMPFILE allocates an unnamed inode in the retained root's filesystem.
+	// O_CLOEXEC keeps the descriptor from leaking into child processes, and no
+	// O_EXCL keeps the inode linkable by this owner.
+	// SAFETY: the retained root fd is live, the `.` pathname is a static directory
+	// name, and the fixed flags and mode form a valid O_TMPFILE request.
+	let fd = unsafe {
+		libc::openat(
+			root.as_raw_fd(),
+			c".".as_ptr(),
+			libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+			0o600,
+		)
+	};
+	if fd < 0 {
+		return Err(immutable_artifact_open_error(&std::io::Error::last_os_error()));
+	}
+	// SAFETY: successful openat transferred a uniquely owned descriptor.
+	let mut anonymous = unsafe { File::from_raw_fd(fd) };
+	crate::path_identity::platform::secure_created_owner_only_file(&anonymous)?;
+	anonymous
+		.write_all(data)
+		.map_err(|error| io_error_code(&error, "io_error"))?;
+	anonymous
+		.sync_all()
+		.map_err(|error| io_error_code(&error, "fsync_failed"))?;
+	verify_anonymous_immutable_inode(&anonymous, expected_size, &expected_digest)?;
+	crate::path_identity::platform::verify_retained_owner_only_directory(root)?;
+	#[cfg(test)]
+	if let Some(code) = BEFORE_IMMUTABLE_ARTIFACT_LINK.with(|fault| fault.take()) {
+		// Test-only boundary: the anonymous inode is fully written, synced, and
+		// verified, but no directory entry has been created yet.
+		return Err(code);
+	}
+	use std::os::unix::fs::OpenOptionsExt;
+	let proc_root = File::options()
+		.read(true)
+		.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_PATH)
+		.open("/proc")
+		.map_err(|_| "unsupported_filesystem")?;
+	let sources = artifact_fd_directory(&proc_root)?;
+	let source = CString::new(anonymous.as_raw_fd().to_string()).map_err(|_| "invalid_path")?;
+	// SAFETY: both directory fds and the anonymous file are live. Only the
+	// source fd magic link is followed, never a destination entry.
+	let linked = unsafe {
+		libc::linkat(
+			sources.as_raw_fd(),
+			source.as_ptr(),
+			root.as_raw_fd(),
+			leaf.as_ptr(),
+			libc::AT_SYMLINK_FOLLOW,
+		)
+	};
+	if linked != 0 {
+		return Err(immutable_artifact_link_error(&std::io::Error::last_os_error()));
+	}
+	// The link is the first visibility point; from here every failure is
+	// reported without cleanup or retry.
+	let published = verify_published_immutable_artifact(
+		root,
+		&leaf,
+		&anonymous,
+		expected_size,
+		&expected_digest,
+	)?;
+	sync_parent(root).map_err(|error| io_error_code(&error, "fsync_failed"))?;
+	#[cfg(test)]
+	if let Some(hook) = AFTER_IMMUTABLE_ARTIFACT_PARENT_SYNC.with(|hook| hook.borrow_mut().take()) {
+		hook();
+	}
+	let identity = verify_published_immutable_artifact(
+		root,
+		&leaf,
+		&anonymous,
+		expected_size,
+		&expected_digest,
+	)?;
+	if identity != published {
+		return Err("identity_mismatch");
+	}
+	Ok(identity)
+}
+
+#[cfg(target_os = "linux")]
 fn tree_digest_file(file: &File) -> Result<String, &'static str> {
 	use std::fmt::Write as _;
 	let mut reader = file.try_clone().map_err(|_| "io_error")?;
@@ -9202,5 +9484,176 @@ mod tests {
 					.starts_with(".gjc-managed-exchange-")),
 			"a failed replacement must not leave its rollback link behind"
 		);
+	}
+
+	fn immutable_root(temporary: &TempDir) -> RecoveryFsRoot {
+		fs::set_permissions(&temporary.0, fs::Permissions::from_mode(0o700))
+			.expect("owner-only immutable root");
+		open_recovery_fs_root(temporary.0.to_string_lossy().into_owned())
+			.expect("open immutable root")
+	}
+
+	fn publish_immutable(root: &RecoveryFsRoot, name: &str, data: &[u8]) -> RecoveryFsResult {
+		root.publish_immutable_artifact(name.to_owned(), Uint8Array::from(data.to_vec()))
+	}
+
+	#[test]
+	fn immutable_artifact_resolves_thread_self_with_magic_links_disabled() {
+		let root = File::open("/proc").expect("proc root");
+		let relative = fs::read_link("/proc/thread-self").expect("thread link");
+		assert!(relative.is_relative());
+		let expected = fs::metadata(Path::new("/proc").join(relative).join("fd")).expect("thread fd");
+		let directory = artifact_fd_directory(&root).expect("resolve thread-self/fd");
+		let actual = directory.metadata().expect("retained fd directory");
+		assert_eq!((actual.dev(), actual.ino()), (expected.dev(), expected.ino()));
+	}
+
+	#[test]
+	fn immutable_artifact_refuses_imitation_and_subtree_proc_roots() {
+		let fake = TempDir::new();
+		for root in [fake.root(), File::open("/proc/thread-self").expect("proc thread")] {
+			assert_eq!(artifact_fd_directory(&root).unwrap_err(), "unsupported_filesystem");
+		}
+	}
+
+	#[test]
+	fn immutable_artifact_rejects_noncanonical_names() {
+		for invalid in [
+			"",
+			"0",
+			"0.txt",
+			"00.body",
+			"01.body",
+			".body",
+			"1.",
+			"1.intent.body",
+			"1.body/extra",
+			"./1.body",
+			"/1.body",
+			"1.Body",
+			" 1.body",
+			"1.body ",
+			"1.body\0",
+		] {
+			let temporary = TempDir::new();
+			let root = immutable_root(&temporary);
+			let result = publish_immutable(&root, invalid, b"payload");
+			assert!(!result.ok, "{invalid:?} must be rejected");
+			assert_eq!(
+				fs::read_dir(&temporary.0).expect("root entries").count(),
+				0,
+				"{invalid:?} must not create a directory entry"
+			);
+		}
+	}
+
+	#[test]
+	fn immutable_artifact_rejects_non_owner_only_root_before_publishing() {
+		let temporary = TempDir::new();
+		fs::set_permissions(&temporary.0, fs::Permissions::from_mode(0o755))
+			.expect("group-readable root");
+		let root = open_recovery_fs_root(temporary.0.to_string_lossy().into_owned())
+			.expect("open immutable root");
+		let result = publish_immutable(&root, "0.body", b"payload");
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("mode_mismatch"));
+		assert_eq!(fs::read_dir(&temporary.0).expect("root entries").count(), 0);
+	}
+
+	#[test]
+	fn immutable_artifact_failure_after_anonymous_writing_never_links_or_cleans() {
+		let temporary = TempDir::new();
+		let root = immutable_root(&temporary);
+		BEFORE_IMMUTABLE_ARTIFACT_LINK.with(|fault| fault.set(Some("io_error")));
+
+		let result = publish_immutable(&root, "7.intent", b"journal bytes");
+
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("io_error"));
+		assert_eq!(
+			fs::read_dir(&temporary.0).expect("root entries").count(),
+			0,
+			"an anonymous inode must vanish without a named staging file"
+		);
+	}
+
+	#[test]
+	fn immutable_artifact_collision_preserves_the_existing_entry() {
+		let temporary = TempDir::new();
+		let root = immutable_root(&temporary);
+		let existing = temporary.0.join("0.body");
+		fs::write(&existing, b"existing").expect("seed existing artifact");
+		let before = fs::metadata(&existing).expect("existing metadata");
+
+		let result = publish_immutable(&root, "0.body", b"replacement body");
+
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("already_exists"));
+		assert_eq!(fs::read(&existing).expect("existing contents"), b"existing");
+		let after = fs::metadata(&existing).expect("existing metadata after");
+		assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+		assert_eq!(fs::read_dir(&temporary.0).expect("root entries").count(), 1);
+	}
+
+	#[test]
+	fn immutable_artifact_publishes_verified_identity_with_digest() {
+		let temporary = TempDir::new();
+		let root = immutable_root(&temporary);
+		let payload = b"immutable body bytes";
+
+		let result = publish_immutable(&root, "12.body", payload);
+
+		assert!(result.ok, "publish failed: {:?}", result.code);
+		let identity = result.identity.expect("published identity");
+		let metadata = fs::metadata(temporary.0.join("12.body")).expect("published metadata");
+		assert_eq!(fs::read(temporary.0.join("12.body")).expect("published contents"), payload);
+		assert_eq!(identity.dev, metadata.dev().to_string());
+		assert_eq!(identity.ino, metadata.ino().to_string());
+		assert_eq!(identity.nlink, "1");
+		assert_eq!(identity.size, payload.len().to_string());
+		assert_eq!(identity.sha256.as_deref(), Some(file_digest(payload).as_str()));
+		assert_eq!(metadata.nlink(), 1);
+		assert!(metadata.is_file());
+		assert_eq!(metadata.mode() & 0o7777, 0o600);
+		// SAFETY: geteuid has no preconditions and only reads the effective user ID.
+		assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+		assert_eq!(fs::read_dir(&temporary.0).expect("root entries").count(), 1);
+	}
+
+	#[test]
+	fn immutable_artifact_parent_sync_failure_keeps_the_published_entry() {
+		let temporary = TempDir::new();
+		let root = immutable_root(&temporary);
+		set_retained_publish_faults([RetainedPublishFault::Sync(Some(libc::EIO))]);
+
+		let result = publish_immutable(&root, "1.ref", b"proof bytes");
+
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("fsync_failed"));
+		assert_eq!(fs::read(temporary.0.join("1.ref")).expect("published entry"), b"proof bytes");
+		assert_eq!(fs::read_dir(&temporary.0).expect("root entries").count(), 1);
+	}
+
+	#[test]
+	fn immutable_artifact_replacement_after_parent_sync_fails_post_sync_check() {
+		let temporary = TempDir::new();
+		let root = immutable_root(&temporary);
+		let target = temporary.0.join("0.body");
+		let hook_target = target.clone();
+		let replacement = temporary.0.join("replacement");
+		let hook_replacement = replacement.clone();
+		AFTER_IMMUTABLE_ARTIFACT_PARENT_SYNC.with(|hook| {
+			*hook.borrow_mut() = Some(Box::new(move || {
+				fs::write(&hook_replacement, b"replaced").expect("write replacement");
+				fs::rename(&hook_replacement, &hook_target).expect("replace published entry");
+			}));
+		});
+
+		let result = publish_immutable(&root, "0.body", b"original body");
+
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("identity_mismatch"));
+		assert_eq!(fs::read(&target).expect("replacement remains"), b"replaced");
+		assert_eq!(fs::read_dir(&temporary.0).expect("root entries").count(), 1);
 	}
 }

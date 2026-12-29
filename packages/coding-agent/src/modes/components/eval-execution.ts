@@ -3,7 +3,7 @@
  * Shares the same kernel session as the agent's eval tool.
  */
 
-import { Container, type Loader, padding, Text, type TUI, visibleWidth } from "@gajae-code/tui";
+import { Container, type Loader, type LoaderHost, padding, Text, visibleWidth } from "@gajae-code/tui";
 import { sanitizeText } from "@gajae-code/utils";
 import { highlightCode, theme } from "../../modes/theme/theme";
 import type { TruncationMeta } from "../../tools/output-meta";
@@ -53,7 +53,7 @@ export class EvalExecutionComponent extends Container {
 
 	constructor(
 		private readonly code: string,
-		ui: TUI,
+		ui: LoaderHost,
 		private readonly excludeFromContext = false,
 		private readonly language: EvalExecutionLanguage = "python",
 	) {

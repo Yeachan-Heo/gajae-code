@@ -556,6 +556,15 @@ export interface StagedStreamingWriter {
 	 * caller can reconcile or remove only that exact file.
 	 */
 	getConfirmedPublicationIdentity?(): SessionStorageFileIdentity | undefined;
+	/**
+	 * Conditionally remove the exact object this writer published, bound to its
+	 * writer-proven publication identity and expected digest. Returns true when the
+	 * published object is gone (including already absent), false when a replacement
+	 * now occupies the destination path. Writers without writer-proven identity or
+	 * atomic conditional deletion must omit this method so cleanup fails closed
+	 * instead of falling back to path-based unlink.
+	 */
+	unlinkPublishedExactSync?(expectedSha256: string): boolean;
 }
 
 export type StagedPublicationOutcome = "not_published" | "unknown";
@@ -2853,6 +2862,59 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 		this.#published = true;
 	}
 
+	retargetPublishedDestinationSync(previousDestinationPath: string, nextDestinationPath: string): boolean {
+		if (this.#destinationPath !== previousDestinationPath) return false;
+		if (!this.#published && !this.#confirmedPublicationIdentity) return false;
+		this.#destinationPath = nextDestinationPath;
+		return true;
+	}
+
+	unlinkPublishedExactSync(expectedSha256: string): boolean {
+		const identity = this.#publishedIdentity ?? this.#confirmedPublicationIdentity;
+		if (!identity || identity.sha256 !== expectedSha256) return false;
+		let named: fs.BigIntStats;
+		try {
+			named = fs.lstatSync(this.#destinationPath, { bigint: true });
+		} catch (error) {
+			if (isEnoent(error)) return true;
+			throw toError(error);
+		}
+		if (
+			!named.isFile() ||
+			named.isSymbolicLink() ||
+			named.dev !== identity.dev ||
+			named.ino !== identity.ino ||
+			(identity.nlink !== undefined && named.nlink !== identity.nlink) ||
+			Number(named.size) !== identity.size ||
+			named.mtimeNs !== identity.mtimeNs
+		)
+			return false;
+		const removed = nativeExactUnlink(this.#destinationPath, {
+			dev: identity.dev,
+			ino: identity.ino,
+			size: BigInt(identity.size),
+			mtimeNs: identity.mtimeNs,
+			sha256: expectedSha256,
+			quarantineName: `.gjc-fork-${process.pid}-${crypto.randomUUID()}`,
+		});
+		if (removed.ok) return true;
+		if (
+			removed.code === "cleanup_pending" &&
+			(removed.detachedPath ??
+				removed.retainedSuccessorPath ??
+				removed.retainedPlaceholderPath ??
+				removed.retainedUnknownPath) !== undefined
+		)
+			return true;
+		if (
+			removed.code === "identity_mismatch" ||
+			removed.code === "reparse_point" ||
+			removed.code === "not_regular_file"
+		)
+			return false;
+		throw new Error(removed.code ?? "fork_transcript_cleanup_failed");
+	}
+
 	#pinnedSource(): MaterializedStagedCopy {
 		const descriptor = this.#pinnedDescriptor;
 		const sha256 = this.#pinnedSha256;
@@ -3190,6 +3252,8 @@ function reclaimStaleSessionStorageLockSync(lockPath: string): boolean {
 }
 
 export class FileSessionStorage extends FileSessionReader implements SessionStorage {
+	#stagedWriters = new Set<WeakRef<FileStagedStreamingWriter>>();
+
 	acquireExclusiveLockSync(
 		lockPath: string,
 		options?: { securityContext?: SessionStorageSecurityContext },
@@ -3552,7 +3616,30 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 	}
 
 	openStagedWriter(path: string, options?: SessionStorageWriterOpenOptions): StagedStreamingWriter {
-		return new FileStagedStreamingWriter(path, options);
+		for (const ref of this.#stagedWriters) {
+			if (ref.deref() === undefined) this.#stagedWriters.delete(ref);
+		}
+		const writer = new FileStagedStreamingWriter(path, options);
+		this.#stagedWriters.add(new WeakRef(writer));
+		return writer;
+	}
+
+	/**
+	 * Rebind staged writers this storage opened when their published directory was
+	 * atomically renamed, so exact destination cleanup follows the final path even
+	 * when an adapter wrapper hides the writer identity getters.
+	 */
+	retargetStagedWriterDestinationSync(previousPath: string, nextPath: string): boolean {
+		let retargeted = false;
+		for (const ref of this.#stagedWriters) {
+			const writer = ref.deref();
+			if (!writer) {
+				this.#stagedWriters.delete(ref);
+				continue;
+			}
+			if (writer.retargetPublishedDestinationSync(previousPath, nextPath)) retargeted = true;
+		}
+		return retargeted;
 	}
 
 	/**

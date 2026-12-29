@@ -101,6 +101,31 @@ function managedStorageIdentityResolver(): DirectoryIdentityResolver | undefined
 	return ManagedSessionScopeTestHooks.resolveDirectoryIdentity as DirectoryIdentityResolver | undefined;
 }
 
+let activeExactReplaceTransientRetryLimit: number | undefined;
+
+/**
+ * Bound the pre-mutation Windows destination-open retries inside the synchronous
+ * `operation` (a number of retries after the first open attempt). Retry paths use this
+ * so each reattempt fails fast and yields to the event loop instead of repeating the
+ * multi-second native lock wait. The override is restored on every exit.
+ */
+export function withExactReplaceTransientRetryLimit<T>(retryLimit: number, operation: () => T): T {
+	if (!Number.isSafeInteger(retryLimit) || retryLimit < 0)
+		throw new Error("invalid_exact_replace_transient_retry_limit");
+	const previous = activeExactReplaceTransientRetryLimit;
+	activeExactReplaceTransientRetryLimit = retryLimit;
+	try {
+		return operation();
+	} finally {
+		activeExactReplaceTransientRetryLimit = previous;
+	}
+}
+
+/** Current transient retry bound, for tests asserting the sync context is restored. */
+export function exactReplaceTransientRetryLimitForTests(): number | undefined {
+	return activeExactReplaceTransientRetryLimit;
+}
+
 const REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES = 64 * 1024;
 const REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT = MANAGED_ARTIFACT_MAX_FILES;
 export const MANAGED_ARTIFACT_COPY_BATCH_SIZE = 256;
@@ -1798,6 +1823,8 @@ export class ManagedSessionDescendantStore {
 	readonly #directRecoveryRoot: boolean;
 	#ownsAuthority = false;
 	#closed = false;
+	#immutableArtifactBucket = false;
+	#namespaceCounter = false;
 	#reconcilingReplacementCleanup = false;
 	#remnantReapInFlight = false;
 	#lastRemnantReapAttempt = 0;
@@ -2007,6 +2034,72 @@ export class ManagedSessionDescendantStore {
 		if (!this.#authority)
 			return new ManagedSessionDescendantStore(this.#root, resolved, undefined, this.#policy, this.#profileAgentDir);
 		return this.retainExistingSubtree(relativePath, child);
+	}
+
+	/** Inspect every existing prefix, even on a miss. Never open a recovery domain for lookup. */
+	inspectArtifactBucket(relativePath: string): ManagedDirectoryRoot | null {
+		if (!/^\+0\.shards(?:\/[0-9a-f]{2}){6}$/.test(relativePath)) throw new Error("unsafe_artifacts");
+		this.verifyRootSecurity();
+		let current = this.#subtreeRoot;
+		for (const component of relativePath.split("/")) {
+			const canonicalPath = path.join(current.canonicalPath, component);
+			const named = fs.lstatSync(canonicalPath, { bigint: true, throwIfNoEntry: false });
+			if (!named) {
+				assertManagedDirectoryRoot(current);
+				this.#assertBound();
+				return null;
+			}
+			if (named.isSymbolicLink()) throw new Error(`Managed path contains symlink: ${canonicalPath}`);
+			if (!named.isDirectory() || canonicalFileId(named.dev) !== this.#subtreeRoot.dev)
+				throw new Error("unsafe_artifacts");
+			const fd = fs.openSync(
+				canonicalPath,
+				fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_DIRECTORY,
+			);
+			try {
+				const opened = fs.fstatSync(fd, { bigint: true });
+				if (opened.dev !== named.dev || opened.ino !== named.ino) throw new Error("artifact_bucket_changed");
+				const security = validateNativeSecurityResult(
+					nativeSessionStorage().verifyOwnerOnlyFdSecurity(canonicalPath, "directory", fd),
+					"verify",
+					"directory",
+				);
+				if (!security.ok) throw securityError(canonicalPath, security);
+				assertManagedDirectoryRoot(current);
+				current = { canonicalPath, dev: canonicalFileId(named.dev), ino: canonicalFileId(named.ino) };
+				assertManagedDirectoryRoot(current);
+			} finally {
+				fs.closeSync(fd);
+			}
+		}
+		this.#assertBound();
+		return current;
+	}
+
+	/** Dedicated immutable buckets have no replacement protocol. Never adopt or reap peer receipts here. */
+	openArtifactBucketForPublication(relativePath: string): ManagedSessionDescendantStore {
+		this.#assertWritable();
+		if (!this.#authority) throw new Error("managed_subtree_authority_unavailable");
+		let root = this.inspectArtifactBucket(relativePath);
+		if (!root) {
+			const created = this.#authority.ensureManagedDirectory(this.#relative(this.#resolve(relativePath)));
+			if (!created.ok || !created.identity) throw new Error(created.code ?? "managed_directory_create_failed");
+			root = this.inspectArtifactBucket(relativePath);
+			if (!root || String(root.dev) !== created.identity.dev || String(root.ino) !== created.identity.ino)
+				throw new Error("artifact_bucket_changed");
+		}
+		const bucket = this.retainExistingSubtree(relativePath, root);
+		bucket.#immutableArtifactBucket = true;
+		return bucket;
+	}
+
+	/** Only for a validated issuance binding. The control subtree was issued with
+	 * next-id alone and its atomic exchanges stage in the owner's recovery area. */
+	retainArtifactNamespaceCounter(control: ManagedDirectoryRoot): ManagedSessionDescendantStore {
+		this.assertArtifactNamespaceOwner();
+		const counter = this.retainExistingSubtree("artifacts-v2/control", control);
+		counter.#namespaceCounter = true;
+		return counter;
 	}
 
 	/** Borrow the same recovery domain and pin an existing child without creating or repairing it. */
@@ -3125,7 +3218,19 @@ export class ManagedSessionDescendantStore {
 		expected: ManagedFileSnapshot,
 		control?: "artifact-id-control",
 	): void {
-		this.#beforeMutation();
+		if (
+			this.#namespaceCounter &&
+			this.#authority &&
+			control === "artifact-id-control" &&
+			relativePath === "next-id"
+		) {
+			// Like prepareArtifactCounterRead, do not interpret path-backed receipts
+			// here. The native exchange locks and verifies the exact predecessor;
+			// neither its staging nor displaced evidence lives in this directory.
+			this.assertArtifactCounterSupported();
+		} else {
+			this.#beforeMutation();
+		}
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority) {
@@ -3385,6 +3490,40 @@ export class ManagedSessionDescendantStore {
 
 	#relative(resolved: string): string {
 		return path.relative(this.#authorityBaseDir, resolved).split(path.sep).join("/");
+	}
+
+	/** Reject a stale addon before reserving a range, not after consuming the IDs. */
+	assertImmutableArtifactPublicationSupported(): void {
+		if (typeof this.#authority?.publishImmutableArtifact !== "function")
+			throw new Error("artifact_anonymous_publication_unavailable");
+	}
+
+	/** Immutable group records need both an atomic visibility point and the terminal leaf identity. */
+	publishImmutableArtifact(leaf: string, bytes: Uint8Array): ManagedFileIdentity {
+		if (
+			!this.#immutableArtifactBucket ||
+			typeof leaf !== "string" ||
+			!/^(?:0|[1-9]\d*)\.(?:intent|body|ref|commit)$/.test(leaf)
+		)
+			throw new Error("unsafe_artifacts");
+		this.#assertWritable();
+		this.verifyRootSecurity();
+		// An interrupted named staging write would leave unbounded private files
+		// across buckets. Never fall back when anonymous publication is unavailable.
+		if (!this.#authority || typeof this.#authority.publishImmutableArtifact !== "function")
+			throw new Error("artifact_anonymous_publication_unavailable");
+		const digest = createHash("sha256").update(bytes).digest("hex");
+		const result = this.#authority.publishImmutableArtifact(leaf, bytes);
+		if (!result.ok) throw new Error(result.code ?? "artifact_immutable_publication_failed");
+		if (
+			!result.identity ||
+			result.identity.sha256 !== digest ||
+			result.identity.nlink !== "1" ||
+			result.identity.size !== String(bytes.byteLength)
+		)
+			throw new Error("managed_publish_identity_mismatch");
+		this.#assertBound();
+		return managedFileIdentityFromNative(result.identity);
 	}
 
 	#publishRetainedNoReplace(
@@ -5333,32 +5472,41 @@ function replaceManagedFileGeneratedSync(
 			// Windows exact replacement checks ChangeTime on the retained handle. Unix
 			// needs the owner-only variant to recheck ctime immediately before exchange.
 			const ownerOnly = control === "artifact-id-control" || (control === "staged" && process.platform !== "win32");
-			const replace = ownerOnly ? native.exactReplaceOwnerOnlyPath : native.exactReplacePath;
-			const replaced = replace(
-				staging,
-				destination,
-				{
-					dev: successor.dev,
-					ino: successor.ino,
-					nlink: successor.nlink,
-					parentDev: canonicalDeviceId(parentIdentity.dev),
-					parentIno: canonicalFileId(parentIdentity.ino),
-					size: BigInt(successor.size),
-					mtimeNs: successor.mtimeNs,
-					sha256: successor.sha256,
-				},
-				{
-					dev: expectedDestination.dev,
-					ino: expectedDestination.ino,
-					nlink: expectedDestination.nlink,
-					parentDev: canonicalDeviceId(parentIdentity.dev),
-					parentIno: canonicalFileId(parentIdentity.ino),
-					size: BigInt(expectedDestination.size),
-					mtimeNs: expectedDestination.mtimeNs,
-					...(control && { ctimeNs: expectedDestination.ctimeNs }),
-					sha256: expectedDestination.sha256,
-				},
-			);
+			const successorIdentity = {
+				dev: successor.dev,
+				ino: successor.ino,
+				nlink: successor.nlink,
+				parentDev: canonicalDeviceId(parentIdentity.dev),
+				parentIno: canonicalFileId(parentIdentity.ino),
+				size: BigInt(successor.size),
+				mtimeNs: successor.mtimeNs,
+				sha256: successor.sha256,
+			};
+			const predecessorIdentity = {
+				dev: expectedDestination.dev,
+				ino: expectedDestination.ino,
+				nlink: expectedDestination.nlink,
+				parentDev: canonicalDeviceId(parentIdentity.dev),
+				parentIno: canonicalFileId(parentIdentity.ino),
+				size: BigInt(expectedDestination.size),
+				mtimeNs: expectedDestination.mtimeNs,
+				...(control && { ctimeNs: expectedDestination.ctimeNs }),
+				sha256: expectedDestination.sha256,
+			};
+			// Bounded transcript retries keep the native wait out of the event loop; the
+			// default (undefined) keeps the full pre-mutation transient retry budget.
+			const transientRetryLimit = activeExactReplaceTransientRetryLimit;
+			const replaced = ownerOnly
+				? native.exactReplaceOwnerOnlyPath(staging, destination, successorIdentity, predecessorIdentity)
+				: transientRetryLimit === undefined
+					? native.exactReplacePath(staging, destination, successorIdentity, predecessorIdentity)
+					: native.exactReplacePath(
+							staging,
+							destination,
+							successorIdentity,
+							predecessorIdentity,
+							transientRetryLimit,
+						);
 			if (!replaced.ok) {
 				publicationCommitted =
 					replaced.code === "cleanup_pending" ||

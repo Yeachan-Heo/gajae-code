@@ -562,6 +562,13 @@ export declare class RecoveryFsRoot {
   /** Create one managed artifact with the managed-storage size bound. */
   createManaged(relativePath: string, data: Uint8Array): RecoveryFsResult
   /**
+   * Publish one immutable artifact leaf directly beneath this retained root.
+   * The bytes are written and synced in an anonymous `O_TMPFILE` inode and
+   * then linked no-replace through a pinned procfs fd, so an interrupted
+   * write never leaves a named staging file behind.
+   */
+  publishImmutableArtifact(name: string, data: Uint8Array): RecoveryFsResult
+  /**
    * Atomically replace one exact regular file with a newly written managed
    * artifact. The destination must retain the supplied identity throughout
    * authorization.
@@ -1397,8 +1404,11 @@ export declare function exactReplaceOwnerOnlyPath(sourcePath: string, destinatio
  * Both identities must describe regular files in the same retained parent, not
  * directories or detach-only requests. Publication uses an atomic namespace
  * exchange so a substituted source or destination is never overwritten.
+ * `transientRetryLimit` bounds retries of the pre-mutation Windows destination
+ * open (default 29 retries). Passing `0` performs one open attempt without
+ * waiting.
  */
-export declare function exactReplacePath(sourcePath: string, destinationPath: string, expectedSource: NativeExactFileIdentity, expectedDestination: NativeExactFileIdentity): NativeExactUnlinkResult
+export declare function exactReplacePath(sourcePath: string, destinationPath: string, expectedSource: NativeExactFileIdentity, expectedDestination: NativeExactFileIdentity, transientRetryLimit?: number | undefined | null): NativeExactUnlinkResult
 
 /**
  * Atomically replace an in-place executable (or other running-process

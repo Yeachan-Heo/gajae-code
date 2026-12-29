@@ -70,11 +70,12 @@ describe("compaction summary prompts record verified findings", () => {
 		expect(prompt).toContain("path:lines ->");
 		expect(prompt).toContain("checked, no problem");
 		expect(prompt).toContain("Record an entry only when its source evidence appears in this conversation");
+		expect(prompt).toContain("Order entries least useful first and most useful or newest last");
 		expect(prompt).toMatch(/unverified notes.*re-check.*checked, no problem/is);
 		expect(prompt).not.toMatch(/Do NOT re-read lines listed under Verified findings/i);
 	});
 
-	it("asks the update summary to preserve and extend Verified findings", async () => {
+	it("asks the update summary to keep, merge, and prune Verified findings", async () => {
 		const captured = spyCompleteSimple();
 
 		await generateSummary([message], MODEL, 4096, "k", undefined, undefined, "## Goal\nInspect the app");
@@ -84,9 +85,36 @@ describe("compaction summary prompts record verified findings", () => {
 		expect(prompt).toContain("## Verified findings");
 		expect(prompt).toContain("path:lines ->");
 		expect(prompt).toContain("checked, no problem");
-		expect(prompt).toContain("MUST carry forward previous Verified findings as unverified notes to re-check");
+		expect(prompt).toContain("MUST preserve all information from previous summary except Verified findings");
+		expect(prompt).toContain("keep only entries that still matter for the remaining work");
+		expect(prompt).toContain("merge entries about the same file or conclusion");
+		expect(prompt).toContain(
+			"drop entries that are superseded, whose lines were edited later in this conversation, or that belong to finished work",
+		);
+		expect(prompt).toContain("Order entries least useful first and most useful or newest last");
 		expect(prompt).toContain("Record an entry only when its source evidence appears in this conversation");
+		expect(prompt).not.toContain("MUST carry forward previous Verified findings");
 		expect(prompt).toMatch(/unverified notes.*re-check.*checked, no problem/is);
 		expect(prompt).not.toMatch(/Do NOT re-read lines listed under Verified findings/i);
+	});
+
+	it("states the computed summary and Verified findings token limits in both prompts", async () => {
+		const captured = spyCompleteSimple();
+		const reserves = [16_384, 32_768];
+
+		for (const reserve of reserves) {
+			await generateSummary([message], MODEL, reserve, "k");
+			await generateSummary([message], MODEL, reserve, "k", undefined, undefined, "## Goal\nInspect the app");
+		}
+
+		expect(captured).toHaveLength(reserves.length * 2);
+		reserves.forEach((reserve, index) => {
+			const summaryBudget = Math.min(Math.floor(0.8 * reserve), MODEL.maxTokens);
+			const findingsBudget = Math.floor(summaryBudget * 0.25);
+			for (const prompt of captured.slice(index * 2, index * 2 + 2)) {
+				expect(prompt).toContain(`The whole summary MUST stay within ${summaryBudget} tokens.`);
+				expect(prompt).toContain(`The Verified findings section MUST stay within ${findingsBudget} tokens.`);
+			}
+		});
 	});
 });

@@ -32,6 +32,7 @@
   - `packages/coding-agent/src/web/search/providers/contextdev.ts` — Context.dev search API adapter.
   - `packages/coding-agent/src/web/search/providers/tinyfish.ts` — TinyFish search API adapter.
   - `packages/coding-agent/src/web/search/providers/searchapi.ts` — SearchApi search API adapter.
+  - `packages/coding-agent/src/web/search/providers/serpapi.ts` — SerpApi Google organic search adapter.
   - `packages/coding-agent/src/web/search/providers/webrouter.ts` — WebRouter CLI adapter (keyless, runs through `uvx`).
   - `packages/coding-agent/src/web/search/providers/synthetic.ts` — Synthetic search adapter.
   - `packages/coding-agent/src/web/search/providers/tavily.ts` — Tavily search adapter.
@@ -120,6 +121,7 @@ Streaming: none. `WebSearchTool.execute()` forwards its abort signal to the prov
   - **Context.dev selection**: set `providers.webSearch` to `contextdev` (or list it in `web_search.fallback`) and provide `CONTEXT_DEV_API_KEY`. Keys are created at https://www.context.dev/dashboard/api-keys. Like other standalone providers it is never picked in `auto`, and keyless trial access is not used.
   - **TinyFish selection**: set `providers.webSearch` to `tinyfish` (or list it in `web_search.fallback`) and provide `TINYFISH_API_KEY`. Keys are created at https://agent.tinyfish.ai/api-keys. Like other standalone providers it is never picked in `auto`.
   - **SearchApi selection**: set `providers.webSearch` to `searchapi` (or list it in `web_search.fallback`) and provide `SEARCHAPI_API_KEY`. Keys are created at https://www.searchapi.io. Like other standalone providers it is never picked in `auto`.
+  - **SerpApi selection**: set `providers.webSearch` to `serpapi` (or list it in `web_search.fallback`) and set `SERPAPI_API_KEY` in your shell or store a `serpapi` credential. Get a [SerpApi key](https://serpapi.com/manage-api-key). This is a different service from SearchApi. It is never selected automatically, and without credentials the chain skips it.
   - **WebRouter selection**: set `providers.webSearch` to `webrouter` (or list it in `web_search.fallback`). It needs no key, only [uv](https://docs.astral.sh/uv/) with `uvx` on `PATH`. Like other standalone providers it is never picked in `auto`, and without `uvx` the search falls through with an install hint.
   - **Active-model-gated auto**: in `auto` mode, resolution first maps the active model's provider to its own native search via `MODEL_PROVIDER_TO_SEARCH` (`openai|openai-codex→codex`, `anthropic→anthropic`, `google|gemini→gemini`, `moonshot|kimi-code|kimi→kimi`, `zai`, `perplexity`, `synthetic`) and `inferNativeProviderFromModel()`, used when that provider's canonical creds exist. When no canonical native is selected, `activeContextNativeId()` drives native search through the active model's OWN credential + `baseUrl` (native-over-proxy), dispatched by wire `api`: `anthropic-messages`+`claude-*`→`anthropic` (reuses `ctx` key/baseUrl via `searchAnthropic`), `openai-responses`/`openai-completions`→`openai-compatible`, `google-generative-ai`+`gemini-*`→`gemini` (Generative Language `generateContent`). The native provider fails closed (and the chain falls through to DuckDuckGo) if the endpoint does not actually support web search. `SEARCH_PROVIDER_ORDER` no longer drives auto credential scanning — it is retained for explicit selection, labels, and CLI option lists.
 - **Provider adapters**
@@ -253,6 +255,10 @@ Streaming: none. `WebSearchTool.execute()` forwards its abort signal to the prov
     - `limit` and `num_search_results` are collapsed together, clamped to `1..10`, default `10`, and applied after the response.
     - Output: `sources` only (`publishedDate`/`ageSeconds` from absolute or relative Google dates when present); `authMode: "api_key"`. Google serves many links as opaque `google.com/goto` redirects; these are kept and the title becomes `Title (site)`.
     - Failures: a search without hits returns no sources. With `recency` the engine can report no results for a query that has them, so an empty answer is requested once more and then becomes a `502` provider error. A body without an `organic_results` array, without a usable row, or with another `error` is a `502` provider error so the fallback chain runs.
+  - **SerpApi** — `packages/coding-agent/src/web/search/providers/serpapi.ts`
+    - Sends one [Google search](https://serpapi.com/search-api) to `https://serpapi.com/search.json`. SerpApi requires the key as a query parameter, so keep request tracing off. The adapter refuses redirects and omits remote error bodies and request URLs from diagnostics.
+    - `recency` maps to the Google `tbs` filter (`qdr:d`, `qdr:w`, `qdr:m`, `qdr:y`). `num_search_results` takes precedence over `limit`; the adapter keeps the first 1–10 usable organic results in response order. No pagination, generated answer or ads.
+    - Output: `sources` with title, HTTP(S) URL, optional snippet and date; `authMode: "api_key"`. [Successful empty searches](https://serpapi.com/api-status-and-error-codes) return no sources. Failed searches, invalid responses, bodies over 1 MiB and nonempty lists with no usable links trigger fallback.
   - **WebRouter** — `packages/coding-agent/src/web/search/providers/webrouter.ts`
     - Availability: always available once selected; no API key. A missing `uvx` is reported by the search, so the fallback chain runs. Only user/global config can select it: a project `.gjc/settings.json` or `.gjc/config.yml` cannot set it as the primary provider or add it to the fallback list.
     - Querying: runs `uvx --python ">=3.11" --from webrouter==0.19.0 python -c <runner> search -n <count> --no-data-apis --timeout 30 [--recency <window>]` without a shell, from the directory that holds `uvx`; the runner reads `<query>` from stdin and runs the CLI in-process, so the query never appears in child argv (including Linux `/proc/<pid>/cmdline`). The first search downloads the package (and a Python 3.11+ if uv has none). The query is cut to 2000 characters.
@@ -276,7 +282,7 @@ Streaming: none. `WebSearchTool.execute()` forwards its abort signal to the prov
   - `WebSearchTool.execute()` passes its abort signal into `executeSearch()`, and many provider adapters accept it. Internal callers can pass `signal` to `runSearchQuery()`.
 
 ## Limits & Caps
-- Provider registry size: 24 providers (`SEARCH_PROVIDER_ORDER` in `packages/coding-agent/src/web/search/provider.ts`), including the keyless `duckduckgo` default/fallback and selectable `insane` safe-public-route provider. `SEARCH_PROVIDER_ORDER` no longer drives auto selection — see "Active-model-gated auto" above.
+- Provider registry size: 25 providers (`SEARCH_PROVIDER_ORDER` in `packages/coding-agent/src/web/search/provider.ts`), including the keyless `duckduckgo` default/fallback and selectable `insane` safe-public-route provider. `SEARCH_PROVIDER_ORDER` no longer drives auto selection — see "Active-model-gated auto" above.
 - Insane result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/insane.ts`).
 - Insane public-route response bodies are limited to 1 MiB after transfer/content decoding; oversized declared or streamed bodies are cancelled and that route fails closed (`packages/coding-agent/src/web/search/providers/insane.ts`).
 - `formatSearchResponseForLlm()` truncates source snippets and citation text to 240 chars (`packages/coding-agent/src/web/search/index.ts`).
@@ -291,6 +297,7 @@ Streaming: none. `WebSearchTool.execute()` forwards its abort signal to the prov
 - Context.dev result count: default `10`, max `100` (`packages/coding-agent/src/web/search/providers/contextdev.ts`).
 - TinyFish result count: default `10`, max `10` (`packages/coding-agent/src/web/search/providers/tinyfish.ts`).
 - SearchApi result count: default and max `10`, one Google page (`packages/coding-agent/src/web/search/providers/searchapi.ts`).
+- SerpApi result count: default and max `10`, one Google page (`packages/coding-agent/src/web/search/providers/serpapi.ts`).
 - WebRouter result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/webrouter.ts`).
 - SpecStream result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/specstream.ts`).
 - Sofya result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/sofya.ts`).
