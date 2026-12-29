@@ -76,6 +76,7 @@ import * as git from "../utils/git";
 import { loadBundledAgents } from "./agents";
 import { discoverAgents, filterVisibleAgents, getAgent } from "./discovery";
 import {
+	assertTaskArtifactAuthority,
 	buildBoundedRoutingSkips,
 	createManagedTaskPersistence,
 	renderSubagentUserPrompt,
@@ -801,6 +802,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 */
 	#sharedArtifactStore(): { dir: string; manager: ArtifactManager } | null {
 		const manager = this.session.getArtifactManager?.() ?? null;
+		assertTaskArtifactAuthority(manager);
 		if (!manager || this.session.isArtifactManagerAuthorized?.(manager) !== true) return null;
 		return { dir: path.resolve(manager.dir), manager };
 	}
@@ -815,6 +817,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (state.authorized && state.dir && state.manager) return { dir: state.dir, manager: state.manager };
 		if (this.session.ensureArtifactManager) {
 			const manager = await this.session.ensureArtifactManager();
+			assertTaskArtifactAuthority(manager);
 			if (manager && this.session.isArtifactManagerAuthorized?.(manager) === true) {
 				const dir = path.resolve(manager.dir);
 				state.dir = dir;
@@ -1012,6 +1015,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	}
 
 	#resolveAdmittedArtifactPersistence(admitted: TaskArtifactPersistence): TaskArtifactPersistence {
+		assertTaskArtifactAuthority(admitted.parentArtifactManager);
 		if (!admitted.parentArtifactManager?.getManagedStore()) return admitted;
 		const admittedOwnerId = this.session.getSessionId?.();
 		const currentOwnerId = this.#ownerSession.getSessionId?.();

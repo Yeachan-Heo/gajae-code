@@ -14,6 +14,7 @@ import type { CreateAgentSessionResult } from "../../src/sdk";
 import * as sdkModule from "../../src/sdk";
 import type { AgentSession, AgentSessionEvent } from "../../src/session/agent-session";
 import { ArtifactManager } from "../../src/session/artifacts";
+import { createArtifactNamespace } from "../../src/session/internal/artifact-namespace";
 import {
 	ManagedSessionDescendantStore,
 	managedDirectoryRoot,
@@ -276,6 +277,58 @@ afterEach(async () => {
 	if (manager) await manager.dispose({ timeoutMs: 100 });
 	AsyncJobManager.setInstance(undefined);
 	await Promise.all(roots.splice(0).map(root => fs.rm(root, { recursive: true, force: true })));
+});
+
+describe.skipIf(process.platform !== "linux")("task namespace persistence", () => {
+	const unavailable = "Managed task persistence authority is unavailable";
+	let root: string;
+	let parent: ManagedSessionDescendantStore;
+	let manager: ArtifactManager;
+
+	beforeEach(async () => {
+		root = await fs.realpath(await tempRoot());
+		parent = new ManagedSessionDescendantStore(managedDirectoryRoot(root), root);
+		manager = ArtifactManager.openNamespaceManager(parent, await createArtifactNamespace(parent));
+	});
+
+	afterEach(() => {
+		manager.close();
+		parent.close();
+	});
+
+	for (const mode of ["initial", "resume", "routed"] as const) {
+		it(`rejects ${mode} execution before opening a child or writing through a private manager path`, async () => {
+			const create = vi
+				.spyOn(sdkModule, "createAgentSession")
+				.mockResolvedValue(createSessionResult(createReviewSession([finding(0)])));
+			await expect(
+				runSubprocess({
+					...baseOptions("0-Namespace", root),
+					parentArtifactManager: manager,
+					artifactsDir: manager.dir,
+					...(mode === "routed"
+						? { autoroutingPreflight: true, autoroutingCandidates: ["test/model"] }
+						: { runMode: mode }),
+				}),
+			).rejects.toThrow(unavailable);
+			expect(create).not.toHaveBeenCalled();
+			expect(await fs.readdir(manager.dir)).toEqual([]);
+			expect(await manager.save("ordinary", "read")).toBe("0");
+		});
+	}
+
+	it("refuses a private store at construction and after task output relocation", async () => {
+		const legacyRoot = await fs.realpath(await tempRoot());
+		const legacy = new ManagedSessionDescendantStore(managedDirectoryRoot(legacyRoot), legacyRoot);
+		try {
+			expect(() => createManagedTaskPersistence(manager, "0-Private")).toThrow(unavailable);
+			const persistence = createManagedTaskPersistence(new ArtifactManager(legacy), "0-Private", () => manager);
+			await expect(persistence.publishOutput("task output", Buffer.from("{}"))).rejects.toThrow(unavailable);
+			expect(await fs.readdir(manager.dir)).toEqual([]);
+		} finally {
+			legacy.close();
+		}
+	});
 });
 
 describe("review findings evidence separation", () => {
