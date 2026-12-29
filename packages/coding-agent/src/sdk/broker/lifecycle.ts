@@ -2099,6 +2099,27 @@ class EphemeralHostUnsupportedError extends Error {
 	readonly code = "ephemeral_unsupported";
 }
 
+class HostStorageOverrideUnsupportedError extends Error {
+	readonly code = "invalid_input";
+}
+
+const HOST_STORAGE_HOST_OVERRIDE_REFUSAL =
+	"A session-host command override is unsupported while a host session storage module is configured; the built-in session host is required to prove the configured store.";
+
+/**
+ * A permanent session-host override cannot attest that it consumes the broker's store probe,
+ * so configuring both leaves transcript storage outside the configured store's guarantees.
+ */
+function hostStorageCommandOverrideRefusal(hasOverride: boolean): string | undefined {
+	if (!hasOverride) return undefined;
+	try {
+		if (brokerHostSessionStorageModule() === undefined) return undefined;
+	} catch (error) {
+		return error instanceof Error ? error.message : String(error);
+	}
+	return HOST_STORAGE_HOST_OVERRIDE_REFUSAL;
+}
+
 function command(broker: Broker, ephemeral = false): LifecycleCommand {
 	const configured = sdkSessionCommandOverride();
 	const override = lifecycleCommandResolversForTest.get(broker);
@@ -2108,7 +2129,11 @@ function command(broker: Broker, ephemeral = false): LifecycleCommand {
 		throw new EphemeralHostUnsupportedError(
 			"Temporary sessions require the built-in session host; launch overrides are unsupported.",
 		);
-	if (configured) return configured;
+	if (configured) {
+		const refusal = hostStorageCommandOverrideRefusal(true);
+		if (refusal !== undefined) throw new HostStorageOverrideUnsupportedError(refusal);
+		return configured;
+	}
 	return override?.() ?? resolveSdkInternalSpawnCommand("session-host-internal");
 }
 
@@ -2356,6 +2381,10 @@ export async function prepareSpawnChildHostLaunchWithHostStorageProbe(
 	const childId = input.childId ?? randomUUID();
 	let hostStorageProbeToken: string | undefined;
 	let hostStorageProbeCleanup: (() => void) | undefined;
+	if (input.ephemeral !== true) {
+		const refusal = hostStorageCommandOverrideRefusal(sdkSessionCommandOverride() !== undefined);
+		if (refusal !== undefined) throw new HostStorageOverrideUnsupportedError(refusal);
+	}
 	if (input.ephemeral !== true && brokerHostSessionStorageModule() !== undefined) {
 		const token = randomUUID();
 		hostStorageProbeToken = token;
@@ -8756,6 +8785,8 @@ async function executeLifecycleResponse(
 			} catch (error) {
 				return fail("invalid_input", error instanceof Error ? error.message : String(error));
 			}
+			if (hostSessionStorageModule !== undefined && sdkSessionCommandOverride() !== undefined)
+				return fail("invalid_input", HOST_STORAGE_HOST_OVERRIDE_REFUSAL);
 		}
 		if (launch.worktreePlan && deadlineFieldsPresent(input) && input.admittedAt === undefined) {
 			return fail(

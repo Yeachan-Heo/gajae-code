@@ -1827,6 +1827,36 @@ describe("broker host session storage provider configuration", () => {
 		expect(response).toMatchObject({ ok: false, error: { code: "invalid_input" } });
 	});
 
+	it("refuses a permanent session-host command override while a host store is configured", async () => {
+		const { root, broker } = await fixture(vaultModule);
+		const previousCommand = process.env.GJC_SDK_SESSION_COMMAND;
+		const marker = path.join(root, "override-host-spawned");
+		const fixtureHost = path.join(root, "override-host.js");
+		await fs.writeFile(fixtureHost, `require("fs").writeFileSync(${JSON.stringify(marker)}, "spawned");`);
+		process.env.GJC_SDK_SESSION_COMMAND = `${process.execPath} ${fixtureHost}`;
+		try {
+			const created = await broker.handleRequest(
+				"session.create",
+				{ cwd: root, readinessTimeoutMs: 10_000 },
+				"host-store-command-override-create",
+			);
+			expect(created).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+			expect(JSON.stringify(created)).toContain("session-host command override is unsupported");
+			expect(await fs.stat(marker).catch(() => null)).toBeNull();
+			await expect(prepareSpawnChildHostLaunchWithHostStorageProbe(broker, { cwd: root })).rejects.toThrow(
+				"session-host command override is unsupported",
+			);
+			expect(await fs.stat(marker).catch(() => null)).toBeNull();
+			const transcripts = (await fs.readdir(root, { recursive: true }))
+				.map(file => file.replaceAll("\\", "/"))
+				.filter(file => file.endsWith(".jsonl") && !file.startsWith("agent/sdk/"));
+			expect(transcripts).toEqual([]);
+		} finally {
+			if (previousCommand === undefined) delete process.env.GJC_SDK_SESSION_COMMAND;
+			else process.env.GJC_SDK_SESSION_COMMAND = previousCommand;
+		}
+	});
+
 	it("attaches a provider probe to broker-owned spawn launches and cleans it up", async () => {
 		const { root, agentDir, broker } = await fixture(vaultModule);
 		const prepared = await prepareSpawnChildHostLaunchWithHostStorageProbe(broker, { cwd: root });
