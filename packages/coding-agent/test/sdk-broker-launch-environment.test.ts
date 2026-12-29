@@ -233,7 +233,7 @@ test("an embedding application's pre-import snapshot drops a project-declared ho
 	}
 });
 
-test("an embedding application's filtered snapshot keeps a removed host-storage module rejected", async () => {
+test("an embedding application's filtered snapshot keeps a shell-exported host-storage module rejected", async () => {
 	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "broker-embedding-storage-module-"));
 	try {
 		const modulePath = path.join(cwd, "operator-module.ts");
@@ -261,7 +261,11 @@ test("an embedding application's filtered snapshot keeps a removed host-storage 
 		`;
 		const result = Bun.spawnSync([process.execPath, "-e", script], {
 			cwd,
-			env: { HOME: cwd, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+			env: {
+				HOME: cwd,
+				PATH: process.env.PATH ?? "/usr/bin:/bin",
+				GJC_SESSION_STORAGE_MODULE: modulePath,
+			},
 		});
 		expect(result.exitCode, result.stderr.toString()).toBe(0);
 		expect(JSON.parse(result.stdout.toString())).toEqual({
