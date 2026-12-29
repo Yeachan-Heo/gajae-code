@@ -374,7 +374,7 @@ describe("exclusive disposable build locks", () => {
 		expect(storage.existsSync(lockPath)).toBe(false);
 	});
 
-	it("recovers a canonical append lock after a reclaim-lock hard-link refusal", async () => {
+	it("reports the detached canonical append lock after a reclaim-lock hard-link refusal", async () => {
 		if (process.platform === "win32") return;
 		const home = fs.realpathSync(await makeTempDir("gjc-append-lock-reclaim-home-"));
 		const appendLocksDir = path.join(home, ".gjc", "runtime", "append-locks");
@@ -386,6 +386,7 @@ describe("exclusive disposable build locks", () => {
 		vi.spyOn(os, "homedir").mockReturnValue(home);
 
 		let refused = false;
+		let quarantinePath: string | undefined;
 		const reclaimFlags: Array<boolean | undefined> = [];
 		const realExactUnlink = native.exactUnlink;
 		const exactUnlink = vi.spyOn(native, "exactUnlink").mockImplementation((target, identity) => {
@@ -393,10 +394,15 @@ describe("exclusive disposable build locks", () => {
 				reclaimFlags.push(identity.reclaimLock);
 				if (!refused) {
 					refused = true;
-					// Native restores the verified detached original over the exchange
-					// placeholder before refusing, preserving the external alias.
+					if (!identity.quarantineName) throw new Error("expected quarantine name");
+					quarantinePath = path.join(appendLocksDir, identity.quarantineName);
+					// A late hard link refuses the scrub after the placeholder exchange. The
+					// native leaves the empty exchange placeholder canonical and reports the
+					// detached lock record instead of mutating by name.
 					fs.linkSync(lockPath, aliasPath);
-					return { ok: false, code: "hard_link_unsupported" };
+					fs.renameSync(lockPath, quarantinePath);
+					fs.writeFileSync(lockPath, "");
+					return { ok: false, code: "hard_link_unsupported", detachedPath: quarantinePath };
 				}
 			}
 			return realExactUnlink(target, identity);
@@ -405,13 +411,10 @@ describe("exclusive disposable build locks", () => {
 			const storage = new FileSessionStorage();
 			expect(storage.acquireExclusiveLockSync!(lockPath)).toBeUndefined();
 			expect(reclaimFlags).toEqual([true]);
-			expect(fs.readFileSync(lockPath, "utf8")).toBe(record);
+			expect(quarantinePath).toBeDefined();
+			expect(fs.readFileSync(lockPath, "utf8")).toBe("");
+			expect(fs.readFileSync(quarantinePath!, "utf8")).toBe(record);
 			expect(fs.readFileSync(aliasPath, "utf8")).toBe(record);
-			fs.rmSync(aliasPath);
-			const lock = storage.acquireExclusiveLockSync!(lockPath);
-			expect(lock).toBeDefined();
-			lock!.releaseSync();
-			expect(fs.existsSync(lockPath)).toBe(false);
 		} finally {
 			exactUnlink.mockRestore();
 			vi.restoreAllMocks();

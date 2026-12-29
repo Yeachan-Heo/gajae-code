@@ -2053,7 +2053,7 @@ describe("coordinator session state lock", () => {
 		expect(fsSync.existsSync(lockFile)).toBe(false);
 	});
 
-	it("keeps a stale owner record recoverable after an exact-unlink hard-link refusal", async () => {
+	it("reports the detached stale owner record after an exact-unlink hard-link refusal", async () => {
 		const { stateFile } = await seededRunningSession("lock-hard-link-recovery");
 		const lockFile = `${stateFile}.lock`;
 		const aliasFile = `${lockFile}.alias`;
@@ -2061,15 +2061,21 @@ describe("coordinator session state lock", () => {
 		await fs.writeFile(lockFile, record);
 
 		let refused = false;
+		let quarantineFile: string | undefined;
 		setSessionStateLockNativeBindings(() => ({
 			...exactIdentityNativeBindings,
 			exactUnlink(target, identity) {
 				if (!refused && target === lockFile) {
 					refused = true;
-					// Native restores the detached owner over the proven exchange placeholder
-					// before refusing, so the canonical record survives alongside the alias.
+					if (!identity.quarantineName) throw new Error("expected quarantine name");
+					quarantineFile = path.join(path.dirname(lockFile), identity.quarantineName);
+					// A late hard link refuses the scrub after the placeholder exchange. The
+					// native leaves the empty exchange placeholder canonical and reports the
+					// detached record instead of mutating by name.
 					fsSync.linkSync(lockFile, aliasFile);
-					return { ok: false, code: "hard_link_unsupported" };
+					fsSync.renameSync(lockFile, quarantineFile);
+					fsSync.writeFileSync(lockFile, "");
+					return { ok: false, code: "hard_link_unsupported", detachedPath: quarantineFile };
 				}
 				return exactIdentityNativeBindings.exactUnlink(target, identity);
 			},
@@ -2077,12 +2083,10 @@ describe("coordinator session state lock", () => {
 
 		await expect(reclaimStaleSessionStateLock(lockFile)).rejects.toBeInstanceOf(SessionStateLockUnavailableError);
 		expect(refused).toBe(true);
-		expect(await fs.readFile(lockFile, "utf8")).toBe(record);
+		expect(quarantineFile).toBeDefined();
+		expect(await fs.readFile(lockFile, "utf8")).toBe("");
+		expect(await fs.readFile(quarantineFile!, "utf8")).toBe(record);
 		expect(await fs.readFile(aliasFile, "utf8")).toBe(record);
-
-		await fs.rm(aliasFile);
-		await reclaimStaleSessionStateLock(lockFile);
-		expect(fsSync.existsSync(lockFile)).toBe(false);
 	});
 
 	it("fails closed for an unqualified regular owner on a shared volume", async () => {
