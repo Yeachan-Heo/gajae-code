@@ -420,6 +420,26 @@ describe("ssh remote output trust boundary", () => {
 		}
 	});
 
+	it("keeps the command result without allocating a fallback in a successor session", async () => {
+		let generation = 1;
+		const allocateOutputArtifact = vi.fn(async () => ({}));
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+			getSessionIdentityGeneration: () => generation,
+			allocateOutputArtifact,
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => {
+			generation++;
+			return sshResult(overlongRemote("HEADMARKER", "TAILMARKER"), 0);
+		};
+		const result = await settle(tool(session).execute("fork", { host: "box", command: "cat", timeout: 1 }));
+		expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+		expect(textOf(result)).toContain("HEADMARKER");
+		expect(textOf(result)).toContain("TAILMARKER");
+		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+	});
+
 	it("ssh execute publishes raw output for pathless session artifacts before the generic backstop", async () => {
 		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
 		const published: Array<{ content: string; toolType: string }> = [];

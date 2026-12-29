@@ -27,6 +27,7 @@ import { executeSSH, type SSHResult } from "../ssh/ssh-executor";
 import { renderStatusLine } from "../tui";
 import { CachedOutputBlock } from "../tui/output-block";
 import type { ToolSession } from ".";
+import { captureToolArtifactOwner } from "./artifact-owner";
 import { wrapUntrustedContent } from "./fetch";
 import {
 	formatArtifactReference,
@@ -216,10 +217,13 @@ async function storeFullRemoteOutput(
 	session: ToolSession,
 	output: string,
 	artifactPublication: SessionArtifactPublication | undefined,
+	assertOwner: () => void,
 ): Promise<string | undefined> {
 	let allocated: { id?: string; path?: string } | undefined;
 	try {
+		assertOwner();
 		allocated = await session.allocateOutputArtifact?.("ssh");
+		assertOwner();
 	} catch {
 		allocated = undefined;
 	}
@@ -351,7 +355,9 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 			throw new ToolError(`SSH host not loaded: ${host}`);
 		}
 
+		const assertOwner = captureToolArtifactOwner(this.session);
 		const hostInfo = await ensureHostInfo(hostConfig);
+		assertOwner();
 		const remoteCommand = buildRemoteCommand(command, cwd, hostInfo);
 
 		// Clamp to reasonable range: 1s - 3600s (1 hour)
@@ -362,6 +368,7 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 
 		const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES);
 		const { path: artifactPath, id: artifactId } = (await this.session.allocateOutputArtifact?.("ssh")) ?? {};
+		assertOwner();
 
 		const result = await executeSSH(hostConfig, remoteCommand, {
 			settings: this.session.settings,
@@ -383,7 +390,7 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 			framed = frameFullRemoteOutput(remote);
 		} else {
 			if (!storedArtifactId && hasCompleteRemoteOutput(result, remote)) {
-				storedArtifactId = await storeFullRemoteOutput(this.session, remote, artifactPublication);
+				storedArtifactId = await storeFullRemoteOutput(this.session, remote, artifactPublication, assertOwner);
 			}
 			framed = storedArtifactId ? frameShrunkRemoteOutput(remote, outputSettings) : frameFullRemoteOutput(remote);
 		}

@@ -12,6 +12,7 @@ import { getMarkdownTheme, type Theme } from "../modes/theme/theme";
 import { DEFAULT_MAX_BYTES, OutputSink, type OutputSummary, TailBuffer } from "../session/streaming-output";
 import { getTreeBranch, getTreeContinuePrefix, renderCodeCell } from "../tui";
 import { type NestedToolScope, resolveEvalBackends, type ToolSession } from ".";
+import { captureToolArtifactOwner } from "./artifact-owner";
 import {
 	formatStyledTruncationWarning,
 	resolveOutputMaxColumns,
@@ -255,17 +256,12 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const cwd = session.cwd;
 		const settings = session.settings;
 		const sessionFile = session.getSessionFile?.() ?? null;
-		const ownerSessionId = session.getSessionId?.();
-		const ownerIdentityGeneration = session.getSessionIdentityGeneration?.();
+		const assertArtifactOwner = captureToolArtifactOwner(session);
 		const kernelOwnerId = session.getEvalKernelOwnerId?.() ?? null;
 		const sessionId = sessionFile ? `session:${sessionFile}:cwd:${cwd}` : `cwd:${cwd}`;
 		const assertSessionOwnerUnchanged = (): void => {
-			if (
-				(session.getSessionFile?.() ?? null) !== sessionFile ||
-				session.getSessionId?.() !== ownerSessionId ||
-				session.getSessionIdentityGeneration?.() !== ownerIdentityGeneration ||
-				(session.getEvalKernelOwnerId?.() ?? null) !== kernelOwnerId
-			) {
+			assertArtifactOwner();
+			if ((session.getEvalKernelOwnerId?.() ?? null) !== kernelOwnerId) {
 				throw new ToolError("Eval session owner changed. Cells already started may have run.");
 			}
 		};

@@ -136,4 +136,44 @@ describe("read-URL cache bound", () => {
 		expect(loadPageSpy).toHaveBeenCalledTimes(2);
 		expect(first.output).not.toBe(second.output);
 	});
+
+	it("does not allocate or cache a response that resolves after the session owner changes", async () => {
+		const session = createSession();
+		let sessionFile = path.join(testDir, "original.jsonl");
+		let identityGeneration = 0;
+		session.getSessionFile = () => sessionFile;
+		session.getSessionId = () => "original";
+		session.getSessionIdentityGeneration = () => identityGeneration;
+		const allocations: string[] = [];
+		session.allocateOutputArtifact = async toolType => {
+			allocations.push(sessionFile);
+			return { id: "0", path: path.join(testDir, `0.${toolType}.log`) };
+		};
+
+		const responseStarted = Promise.withResolvers<void>();
+		const releaseResponse = Promise.withResolvers<void>();
+		vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => {
+			responseStarted.resolve();
+			await releaseResponse.promise;
+			return {
+				ok: true,
+				status: 200,
+				contentType: "text/plain",
+				finalUrl: requestedUrl,
+				content: `content for ${requestedUrl}`,
+			};
+		});
+
+		const pending = loadReadUrlCacheEntry(session, { path: "https://example.com/owner-fence" }, undefined, {
+			preferCached: true,
+			ensureArtifact: true,
+		});
+		await responseStarted.promise;
+		sessionFile = path.join(testDir, "successor.jsonl");
+		identityGeneration += 1;
+		releaseResponse.resolve();
+		await expect(pending).rejects.toThrow(/Tool session owner changed/);
+		expect(allocations).toEqual([]);
+		expect(readUrlCacheTestHooks.size).toBe(0);
+	});
 });

@@ -30,6 +30,7 @@ import {
 	type SpecialHandler,
 } from "../web/scrapers/types";
 import { convertWithMarkit, fetchBinary } from "../web/scrapers/utils";
+import { captureToolArtifactOwner } from "./artifact-owner";
 import { applyListLimit } from "./list-limit";
 import { formatStyledArtifactReference, type OutputMeta } from "./output-meta";
 import { formatExpandHint, getDomain, replaceTabs } from "./render-utils";
@@ -1471,16 +1472,26 @@ export async function publishExplicitArtifactText(destination: string, text: str
 	}
 }
 
-async function persistReadUrlArtifact(session: ToolSession, output: string): Promise<string | undefined> {
+async function persistReadUrlArtifact(
+	session: ToolSession,
+	output: string,
+	assertOwner: () => void,
+): Promise<string | undefined> {
+	assertOwner();
 	const { path: artifactPath, id } = (await session.allocateOutputArtifact?.("read")) ?? {};
+	assertOwner();
 	if (!artifactPath) return undefined;
 	await publishExplicitArtifactText(artifactPath, wrapUntrustedContent(output));
 	return id;
 }
 
-async function ensureReadUrlCacheArtifact(session: ToolSession, entry: ReadUrlCacheEntry): Promise<ReadUrlCacheEntry> {
+async function ensureReadUrlCacheArtifact(
+	session: ToolSession,
+	entry: ReadUrlCacheEntry,
+	assertOwner: () => void,
+): Promise<ReadUrlCacheEntry> {
 	if (entry.artifactId) return entry;
-	const artifactId = await persistReadUrlArtifact(session, entry.output);
+	const artifactId = await persistReadUrlArtifact(session, entry.output, assertOwner);
 	return artifactId ? { ...entry, artifactId } : entry;
 }
 
@@ -1497,8 +1508,8 @@ function cacheReadUrlEntry(session: ToolSession, requestedUrl: string, raw: bool
 async function buildReadUrlCacheEntry(
 	session: ToolSession,
 	params: { path: string; raw?: boolean },
-	signal?: AbortSignal,
-	options?: { ensureArtifact?: boolean },
+	signal: AbortSignal | undefined,
+	options: { ensureArtifact?: boolean; assertOwner: () => void },
 ): Promise<ReadUrlCacheEntry> {
 	const { path: url, raw = false } = params;
 
@@ -1510,8 +1521,11 @@ async function buildReadUrlCacheEntry(
 
 	const storage = session.settings.getStorage();
 	const result = await renderUrl(url, effectiveTimeout, raw, session.settings, signal, storage);
+	options.assertOwner();
 	const built = buildUrlReadOutput(result, result.content);
-	const artifactId = options?.ensureArtifact ? await persistReadUrlArtifact(session, built.output) : undefined;
+	const artifactId = options.ensureArtifact
+		? await persistReadUrlArtifact(session, built.output, options.assertOwner)
+		: undefined;
 
 	return {
 		artifactId,
@@ -1537,11 +1551,14 @@ export async function loadReadUrlCacheEntry(
 	signal?: AbortSignal,
 	options?: { ensureArtifact?: boolean; preferCached?: boolean },
 ): Promise<ReadUrlCacheEntry> {
+	const assertOwner = captureToolArtifactOwner(session);
 	const raw = params.raw ?? false;
 	const cached = readUrlCache.get(getReadUrlCacheKey(session, params.path, raw));
 	if (options?.preferCached && cached) {
-		const prepared = options.ensureArtifact ? await ensureReadUrlCacheArtifact(session, cached) : cached;
+		const prepared = options.ensureArtifact ? await ensureReadUrlCacheArtifact(session, cached, assertOwner) : cached;
+		assertOwner();
 		const materialized = await materializeReadUrlCacheEntry(session, prepared);
+		assertOwner();
 		if (materialized) {
 			cacheReadUrlEntry(session, params.path, raw, materialized);
 			return materialized;
@@ -1550,7 +1567,9 @@ export async function loadReadUrlCacheEntry(
 
 	const fresh = await buildReadUrlCacheEntry(session, params, signal, {
 		ensureArtifact: options?.ensureArtifact,
+		assertOwner,
 	});
+	assertOwner();
 	cacheReadUrlEntry(session, params.path, raw, fresh);
 	return fresh;
 }
@@ -1619,7 +1638,9 @@ export async function executeReadUrl(
 	signal?: AbortSignal,
 	direction: TruncationDirection = "head",
 ): Promise<AgentToolResult<ReadUrlToolDetails>> {
+	const assertOwner = captureToolArtifactOwner(session);
 	let cacheEntry = await loadReadUrlCacheEntry(session, params, signal, { preferCached: true });
+	assertOwner();
 	// `head` intentionally retains the historical whole-output accounting so the
 	// existing URL golden remains byte-identical. Non-head directions account for
 	// and truncate only the body; preamble bytes/chars are never part of that cap.
@@ -1647,7 +1668,8 @@ export async function executeReadUrl(
 	});
 	const needsArtifact = truncation.truncated;
 	if (needsArtifact && !cacheEntry.artifactId) {
-		cacheEntry = await ensureReadUrlCacheArtifact(session, cacheEntry);
+		cacheEntry = await ensureReadUrlCacheArtifact(session, cacheEntry, assertOwner);
+		assertOwner();
 		cacheReadUrlEntry(session, params.path, params.raw ?? false, cacheEntry);
 	}
 	const output =
