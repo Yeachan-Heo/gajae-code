@@ -13,6 +13,16 @@ const DIRECTORY = "artifacts-v2";
 const ISSUANCE = "artifact-generation";
 const ISSUING = ".issuing-artifacts-";
 
+/** An attempt snapshot may cover independently issued subdirectories. */
+export function assertNoArtifactIssuance(relativePath: string): void {
+	if (process.platform !== "linux") return;
+	const name = path.posix.basename(relativePath);
+	if (name === ISSUANCE) throw new Error("artifact_namespace_present");
+	if (name !== "generation") return;
+	const parent = path.posix.basename(path.posix.dirname(relativePath));
+	if (parent === DIRECTORY || parent.startsWith(ISSUING)) throw new Error("artifact_namespace_present");
+}
+
 /** Denial evidence only. Never infer a lease or a generation from these names. */
 function* legacyWriterFences(directory: string): Generator<string> {
 	yield path.join(directory, ISSUANCE);

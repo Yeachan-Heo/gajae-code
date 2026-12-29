@@ -10,6 +10,7 @@ import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/sess
 const roots: string[] = [];
 const stores: ManagedSessionDescendantStore[] = [];
 const refusal = "artifact_namespace_present";
+const unsafeLink = "unsafe_artifact_link";
 
 function tempRoot() {
 	const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "artifact-legacy-fence-"));
@@ -145,6 +146,77 @@ describe.skipIf(process.platform !== "linux")("legacy artifact writer fence", ()
 			child.close();
 			verified.close();
 		}
+	});
+
+	it("refuses replacing links to an issued artifact-generation marker", async () => {
+		const { parent, binding } = await issue();
+		const marker = path.join(parent.dir, "artifact-generation");
+		expect(await Bun.file(marker).text()).toBe(binding.generation);
+		for (const kind of ["symlink", "hardlink"] as const) {
+			const directory = tempRoot();
+			const link = path.join(directory, "marker-link");
+			if (kind === "symlink") fs.symlinkSync(marker, link);
+			else fs.linkSync(marker, link);
+			const manager = new ArtifactManager(directory);
+			const beforeDirectory = await snapshot(directory);
+			const beforeOwner = await snapshot(parent.dir);
+			const links = fs.lstatSync(marker).nlink;
+			await expect(manager.replaceNamed("marker-link", "named")).rejects.toThrow(unsafeLink);
+			await expect(manager.replaceNamedBytes("marker-link", Buffer.from("bytes"))).rejects.toThrow(unsafeLink);
+			expect(fs.lstatSync(marker).nlink).toBe(links);
+			expect(await Bun.file(link).text()).toBe(binding.generation);
+			if (kind === "symlink") expect(fs.readlinkSync(link)).toBe(marker);
+			expect(await snapshot(directory)).toBe(beforeDirectory);
+			expect(await snapshot(parent.dir)).toBe(beforeOwner);
+		}
+		const controlDir = tempRoot();
+		const control = path.join(controlDir, "ordinary.log");
+		const manager = new ArtifactManager(controlDir);
+		await manager.replaceNamedBytes("ordinary.log", Buffer.from("before"));
+		await expect(manager.replaceNamedBytes("ordinary.log", Buffer.from("after"))).resolves.toBeUndefined();
+		expect(await Bun.file(control).text()).toBe("after");
+	});
+
+	for (const mode of ["path", "store"] as const) {
+		it(`refuses attempt commit and discard after namespace issuance at the attempt dir by ${mode}`, async () => {
+			const root = tempRoot();
+			const parent = new ArtifactManager(mode === "store" ? openStore(root) : root);
+			const staging = await parent.createAttemptStaging("attempt");
+			expect(await staging.save("staged", "bash")).toBe("0");
+			const binding = await createArtifactNamespace(openStore(staging.dir));
+			expect(await Bun.file(path.join(staging.dir, "artifact-generation")).text()).toBe(binding.generation);
+			const before = await snapshot(root);
+			await expect(parent.commitAttemptStaging(staging, "attempt")).rejects.toThrow(refusal);
+			expect(await snapshot(root)).toBe(before);
+			await expect(staging.discardAttemptStaging()).rejects.toThrow(refusal);
+			expect(await snapshot(root)).toBe(before);
+			expect(await Bun.file(path.join(staging.dir, "0.bash.log")).text()).toBe("staged");
+		});
+	}
+
+	it("keeps a nested issued tree when discarding an ordinary attempt", async () => {
+		const root = tempRoot();
+		const staging = await new ArtifactManager(openStore(root)).createAttemptStaging("attempt");
+		await expect(staging.replaceNamed("artifact-generation", "marker")).rejects.toThrow(refusal);
+		const nested = path.join(staging.dir, "nested");
+		fs.mkdirSync(nested, { mode: 0o700 });
+		await createArtifactNamespace(openStore(nested));
+		const before = await snapshot(root);
+		await expect(staging.discardAttemptStaging()).rejects.toThrow(refusal);
+		expect(await snapshot(root)).toBe(before);
+	});
+
+	it("refuses attempt staging when the managed parent .staging itself is issued", async () => {
+		const root = tempRoot();
+		const stagingRoot = path.join(root, ".staging");
+		fs.mkdirSync(stagingRoot, { mode: 0o700 });
+		const binding = await createArtifactNamespace(openStore(stagingRoot));
+		expect(await Bun.file(path.join(stagingRoot, "artifact-generation")).text()).toBe(binding.generation);
+		const parent = new ArtifactManager(openStore(root));
+		const before = await snapshot(root);
+		await expect(parent.createAttemptStaging("attempt")).rejects.toThrow(refusal);
+		expect(await snapshot(root)).toBe(before);
+		expect(fs.existsSync(path.join(stagingRoot, "attempt"))).toBe(false);
 	});
 
 	it("keeps ordinary names and unissued lookalikes writable", async () => {
