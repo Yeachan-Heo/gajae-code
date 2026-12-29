@@ -5700,6 +5700,7 @@ async function createRegisteredSession(
 						createNotificationsExtension(api, {
 							onRuntimeReady,
 							ephemeral: options.ephemeral,
+							notificationsOptOut: !notificationHostEligible,
 							settings,
 							primaryControlSurface,
 							parentCapabilityVerify,
@@ -5791,6 +5792,7 @@ async function createRegisteredSession(
 							onRuntimeReady,
 							agentDir,
 							ephemeral: options.ephemeral,
+							notificationsOptOut: !notificationHostEligible,
 							brokerRegistrationRequired: lifecycleStartupCapability !== undefined,
 							...(lifecycleStartupCapability?.lifecycleRequestId
 								? { lifecycleRequestId: lifecycleStartupCapability.lifecycleRequestId }
