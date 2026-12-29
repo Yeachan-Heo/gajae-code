@@ -1,0 +1,181 @@
+import { afterEach, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { forkEmbeddedSession } from "../src/sdk";
+import { SessionManager } from "../src/session/session-manager";
+import { probeSessionOwners } from "../src/session/session-ownership";
+
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => {
+	while (cleanups.length) await cleanups.pop()?.();
+});
+
+const probe = async (sessionId: string) => (await probeSessionOwners([sessionId])).get(sessionId);
+
+/** A persisted managed transcript that no process holds. */
+async function transcript() {
+	const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-prepared-fork-")));
+	cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
+	const agentDir = path.join(root, "agent");
+	const cwd = path.join(root, "project");
+	await Promise.all([agentDir, cwd].map(directory => fs.mkdir(directory, { recursive: true })));
+	const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir));
+	manager.appendMessage({ role: "user", content: [{ type: "text", text: "earlier turn" }], timestamp: 1 });
+	await manager.ensureOnDisk();
+	await manager.flush();
+	const file = manager.getSessionFile();
+	const sessionId = manager.getSessionId();
+	if (!file) throw new Error("Missing transcript");
+	await manager.close();
+	// `create` claims its fresh id in the background, so that claim can land just after the close
+	// and is released when it does.
+	for (let attempt = 0; (await probe(sessionId))?.state !== "free"; attempt++) {
+		if (attempt > 200) throw new Error("The writer's claim was never released");
+		await Bun.sleep(10);
+	}
+	return { agentDir, cwd, file, sessionId };
+}
+
+async function replaceWithSameBytes(target: string): Promise<string> {
+	const bytes = await Bun.file(target).text();
+	const replacement = `${target}.new`;
+	await Bun.write(replacement, bytes);
+	await fs.rename(replacement, target);
+	return bytes;
+}
+
+test.each([
+	true,
+	false,
+])("unpublished branch never adopts a collision at its reserved path (managed=%s)", async managed => {
+	const { agentDir, cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({
+		file,
+		cwd,
+		...(managed ? { agentDir, managed: true as const } : { directory: cwd }),
+	});
+	cleanups.push(() => fork.close());
+	const prepared = await fork.prepareNewSession({ parentSession: fork.getSessionFile() });
+	if (!prepared.sessionFile) throw new Error("Missing reservation");
+	const occupant = `${JSON.stringify({ type: "session", id: prepared.sessionId, cwd })}\n`;
+	await Bun.write(prepared.sessionFile, occupant);
+	await expect(fork.ensurePreparedNewSessionOnDisk(prepared)).rejects.toThrow("staged_publish_rejected");
+	await fork.discardPreparedNewSession(prepared);
+	expect(await Bun.file(prepared.sessionFile).text()).toBe(occupant);
+});
+
+test.each([
+	true,
+	false,
+])("prepared branch publication records the committed branch receipt (managed=%s)", async managed => {
+	const { agentDir, cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({
+		file,
+		cwd,
+		...(managed ? { agentDir, managed: true as const } : { directory: cwd }),
+	});
+	cleanups.push(() => fork.close());
+	const stage = await fork.prepareBranchedSession(fork.getLeafId()!);
+	fork.commitPreparedNewSession(stage);
+	const receipt = fork.getForkPublication();
+	if (!receipt) throw new Error("Missing branch publication receipt");
+	const stat = await fs.stat(stage.sessionFile!, { bigint: true });
+	expect(receipt).toMatchObject({
+		file: stage.sessionFile,
+		managed,
+		sessionId: stage.sessionId,
+		identity: { ino: stat.ino },
+	});
+});
+
+test.each([
+	true,
+	false,
+])("pre-commit replacement ends discarded fork ownership instead of retrying close (managed=%s)", async managed => {
+	const { agentDir, cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({
+		file,
+		cwd,
+		...(managed ? { agentDir, managed: true as const } : { directory: cwd }),
+	});
+	const stage = await fork.prepareBranchedSession(fork.getLeafId()!);
+	const target = stage.sessionFile!;
+	const bytes = await replaceWithSameBytes(target);
+	expect(() => fork.commitPreparedNewSession(stage)).toThrow("fork_transcript_changed");
+	await expect(fork.discardPreparedNewSession(stage)).rejects.toThrow("fork_transcript_changed");
+	expect((await fork.closeStrict()).kind).toBe("closed");
+	expect(await Bun.file(target).text()).toBe(bytes);
+});
+
+test("an explicit captured fork adopts the branch writer baseline for session-only model selection", async () => {
+	const { cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({ file, cwd, directory: cwd });
+	cleanups.push(() => fork.close());
+	const predecessor = fork.getSessionFile()!;
+	const before = await Bun.file(predecessor).text();
+	const branch = await fork.prepareBranchedSession(fork.getLeafId()!);
+	fork.commitPreparedNewSession(branch);
+	const target = branch.sessionFile!;
+	const select = () =>
+		fork.stageDefaultModelSelection("fixture/selected", undefined, {
+			appendTemporaryModelChange: false,
+			appendThinkingLevel: false,
+			configuredDefaultChain: ["fixture/selected"],
+			preserveGlobalProfile: true,
+		});
+	expect(fork.promoteDefaultModelSelection(await select())).toEqual({ kind: "promoted" });
+	const bytes = await Bun.file(target).text();
+	expect(bytes).toContain('"model":"fixture/selected"');
+	await replaceWithSameBytes(target);
+	await expect(select()).rejects.toThrow("session_transcript_changed_before_repair");
+	expect(await Bun.file(target).text()).toBe(bytes);
+	expect(await Bun.file(predecessor).text()).toBe(before);
+});
+
+test("discard removes only the empty explicit local root created for the branch", async () => {
+	const { cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({ file, cwd, directory: cwd });
+	cleanups.push(() => fork.close());
+	const stage = await fork.prepareBranchedSession(fork.getLeafId()!);
+	const root = stage.sessionFile!.slice(0, -6);
+	expect(await fs.readdir(root)).toEqual(["local"]);
+	await fork.discardPreparedNewSession(stage);
+	await expect(fs.stat(root)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+test("an already removed explicit branch root does not block strict close", async () => {
+	const { cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({ file, cwd, directory: cwd });
+	const stage = await fork.prepareBranchedSession(fork.getLeafId()!);
+	const root = stage.sessionFile!.slice(0, -6);
+	await fs.rmdir(path.join(root, "local"));
+	await fs.rmdir(root);
+	await fork.discardPreparedNewSession(stage);
+	expect((await fork.closeStrict()).kind).toBe("closed");
+});
+
+test("a regular file replacing a prepared local tree is preserved without blocking strict close", async () => {
+	const { cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({ file, cwd, directory: cwd });
+	const stage = await fork.prepareBranchedSession(fork.getLeafId()!);
+	const root = stage.sessionFile!.slice(0, -6);
+	await fs.rename(root, `${root}.previous`);
+	await Bun.write(root, "replacement");
+	await expect(fork.discardPreparedNewSession(stage)).rejects.toThrow(/not_directory|identity_mismatch|reparse_point/);
+	expect((await fork.closeStrict()).kind).toBe("closed");
+	expect(await Bun.file(root).text()).toBe("replacement");
+});
+
+test("unissued explicit first-turn branches release only their own empty tree after close", async () => {
+	const { cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({ file, cwd, directory: cwd });
+	const stage = await fork.prepareNewSession({ parentSession: fork.getSessionFile() });
+	fork.commitPreparedNewSession(stage);
+	const root = stage.sessionFile!.slice(0, -6);
+	expect(await fs.readdir(root)).toEqual(["local"]);
+	expect(fork.hasUnpublishedForkReservation()).toBe(true);
+	expect((await fork.closeStrict()).kind).toBe("closed");
+	fork.discardReservedForkArtifacts();
+	await expect(fs.stat(root)).rejects.toMatchObject({ code: "ENOENT" });
+});
