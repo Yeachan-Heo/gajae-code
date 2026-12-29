@@ -15,7 +15,7 @@ import {
 	SessionManager,
 } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
-import { SessionDeleteVerificationError } from "../session/session-storage";
+import { FileSessionStorage, SessionDeleteVerificationError } from "../session/session-storage";
 import type { CreateAgentSessionResult } from "./session";
 import { parseStoredSessionEntriesStrict } from "./session-readonly/format";
 
@@ -514,7 +514,7 @@ export async function deleteEmbeddedSession(
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		if (options.managed) {
 			if (!(await resumeManagedSpillDeletion(file, options.expectedSessionId)))
-				throw new SessionDeleteVerificationError("artifacts", "Managed session cleanup is pending");
+				new FileSessionStorage().assertMissingManagedSessionEmpty(file);
 			return;
 		}
 	}

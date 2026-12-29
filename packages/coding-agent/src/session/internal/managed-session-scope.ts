@@ -5112,11 +5112,15 @@ function cleanupRootsAbsent(
 			if (!reconcileScrubbedTranscriptPlaceholder(record.retainedArtifactsPlaceholderPath))
 				roots.add(record.retainedArtifactsPlaceholderPath);
 		}
-		for (const pathname of [record.retainedTranscriptSuccessorPath, record.retainedTranscriptUnknownPath]) {
-			if (isRetainedNativePath(target, pathname)) roots.add(pathname);
-		}
+		if (isRetainedNativePath(target, record.retainedTranscriptSuccessorPath))
+			roots.add(record.retainedTranscriptSuccessorPath);
+		if (
+			isRetainedNativePath(target, record.retainedTranscriptUnknownPath) &&
+			!resolvedRetainedTranscriptUnknown(target, pending, record.retainedTranscriptUnknownPath)
+		)
+			roots.add(record.retainedTranscriptUnknownPath);
 		if (isRetainedNativePath(target, record.retainedTranscriptPlaceholderPath)) {
-			if (historicalTranscriptDurable) {
+			if (historicalTranscriptDurable || pending.transcriptPayloadDurable === true) {
 				if (!reconcileScrubbedTranscriptPlaceholder(record.retainedTranscriptPlaceholderPath)) return false;
 				roots.delete(record.retainedTranscriptPlaceholderPath);
 			} else roots.add(record.retainedTranscriptPlaceholderPath);
@@ -5220,6 +5224,7 @@ function assertRetainedArtifactsAuthority(pending: CleanupReceipt): void {
 
 function probePlannedCleanupDetach(target: RetiredTarget, pending: CleanupReceipt): CleanupReceipt {
 	assertRetainedArtifactsAuthority(pending);
+	pending = resyncRetainedTranscriptUnknown(target, pending);
 
 	let detachedArtifactsPath = pending.detachedArtifactsPath;
 	let detachedTranscriptPath = pending.detachedTranscriptPath;
@@ -5297,11 +5302,7 @@ function probePlannedCleanupDetach(target: RetiredTarget, pending: CleanupReceip
 		// For an SDK operation, reprove the original generation and all streams
 		// at its planned quarantine name before certifying an interrupted scrub.
 		if (target.verifiedDeletion) {
-			const pointer = spillRetryPointer(target.path, target.sessionId);
-			if (pointer && target.spillRetry && !deepSame(pointer, target.spillRetry))
-				throw new Error("durability_failed");
-			const proof = pointer ?? target.spillRetry;
-			if (!proof || proof.operation !== stableOperationName(target)) throw new Error("durability_failed");
+			const proof = managedRetainedTranscriptProof(target);
 			const quarantine = pending.plannedTranscriptPath;
 			if (!transcriptCandidates.includes(quarantine) || transcriptCandidates.includes(target.path))
 				throw new Error("durability_failed");
@@ -5340,6 +5341,123 @@ function probePlannedCleanupDetach(target: RetiredTarget, pending: CleanupReceip
 		};
 	}
 	return { ...pending, detachedArtifactsPath, detachedTranscriptPath };
+}
+
+function managedRetainedTranscriptProof(target: RetiredTarget): ManagedRetryPointer {
+	const pointer = spillRetryPointer(target.path, target.sessionId);
+	if (pointer && target.spillRetry && !deepSame(pointer, target.spillRetry)) {
+		// A stale runtime pointer from an earlier generation (for example after a
+		// same-id append in another HOME) must not mask the durable retirement proof.
+		if (pointer.operation === target.spillRetry.operation) throw new Error("durability_failed");
+	}
+	const proof = target.spillRetry ?? pointer;
+	if (!proof || proof.operation !== stableOperationName(target)) throw new Error("durability_failed");
+	const journal = target.spillCleanup;
+	if (journal) {
+		if (
+			journal.parentIdentity.dev !== BigInt(proof.parentDev) ||
+			journal.parentIdentity.ino !== BigInt(proof.parentIno) ||
+			journal.targetIdentity.canonicalPath !== target.identity.canonicalPath ||
+			journal.targetIdentity.sessionId !== target.sessionId ||
+			journal.targetIdentity.dev !== target.identity.dev ||
+			journal.targetIdentity.ino !== target.identity.ino ||
+			journal.targetIdentity.size !== target.identity.size ||
+			journal.targetIdentity.mtimeNs !== target.identity.mtimeNs ||
+			journal.targetIdentity.sha256 !== target.identity.sha256
+		)
+			throw new Error("durability_failed");
+	}
+	return proof;
+}
+
+function isPlannedTranscriptQuarantine(
+	target: RetiredTarget,
+	pathname: unknown,
+	maxAttempt?: number,
+): pathname is string {
+	if (!isQuarantinePath(target, pathname)) return false;
+	const prefix = `.gjc-delete-${stableOperationName(target)}-transcript-`;
+	const basename = path.basename(pathname);
+	if (!basename.startsWith(prefix)) return false;
+	const suffix = basename.slice(prefix.length);
+	if (!/^[1-9][0-9]*$/u.test(suffix)) return false;
+	if (maxAttempt === undefined) return true;
+	const attempt = Number(suffix);
+	return Number.isSafeInteger(attempt) && attempt >= 1 && attempt <= maxAttempt;
+}
+
+function scrubbedRetainedTranscriptMatches(
+	target: RetiredTarget,
+	pathname: string,
+	proof: ManagedRetryPointer,
+): fs.BigIntStats | undefined {
+	let stat: fs.BigIntStats;
+	try {
+		stat = fs.lstatSync(pathname, { bigint: true });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw new Error("durability_failed");
+	}
+	if (
+		stat.isSymbolicLink() ||
+		!stat.isFile() ||
+		stat.nlink !== 1n ||
+		stat.size !== 0n ||
+		stat.dev !== target.identity.dev ||
+		stat.ino !== target.identity.ino ||
+		stat.birthtimeNs <= 0n ||
+		String(stat.birthtimeNs) !== proof.birth
+	)
+		return undefined;
+	const parent = fs.lstatSync(path.dirname(pathname), { bigint: true });
+	if (
+		parent.isSymbolicLink() ||
+		!parent.isDirectory() ||
+		parent.dev !== BigInt(proof.parentDev) ||
+		parent.ino !== BigInt(proof.parentIno)
+	)
+		return undefined;
+	return stat;
+}
+
+function resyncRetainedTranscriptUnknown(target: RetiredTarget, pending: CleanupReceipt): CleanupReceipt {
+	const unknown = pending.retainedTranscriptUnknownPath;
+	if (!unknown || !managedPathPresentNoFollow(unknown)) return pending;
+	if (!target.verifiedDeletion || !isPlannedTranscriptQuarantine(target, unknown, pending.attempt))
+		throw new Error("durability_failed");
+	const proof = managedRetainedTranscriptProof(target);
+	const stat = scrubbedRetainedTranscriptMatches(target, unknown, proof);
+	if (!stat) throw new Error("durability_failed");
+	const observed = nativeScope().exactUnlinkRetained(unknown, {
+		dev: stat.dev,
+		ino: stat.ino,
+		nlink: stat.nlink,
+		size: 0n,
+		mtimeNs: stat.mtimeNs,
+		ctimeNs: stat.ctimeNs,
+		sha256: createHash("sha256").update("").digest("hex"),
+		parentDev: BigInt(proof.parentDev),
+		parentIno: BigInt(proof.parentIno),
+		quarantineName: path.basename(unknown),
+	});
+	if (!observed.ok || !observed.payloadDurable) throw new Error("durability_failed");
+	return {
+		...pending,
+		retainedTranscriptUnknownPath: undefined,
+		detachedTranscriptPath: undefined,
+		transcriptPayloadDurable: true,
+	};
+}
+
+function resolvedRetainedTranscriptUnknown(target: RetiredTarget, pending: CleanupReceipt, pathname: unknown): boolean {
+	if (
+		!target.verifiedDeletion ||
+		pending.transcriptPayloadDurable !== true ||
+		!isPlannedTranscriptQuarantine(target, pathname, pending.attempt) ||
+		!managedPathPresentNoFollow(pathname)
+	)
+		return false;
+	return !!scrubbedRetainedTranscriptMatches(target, pathname, managedRetainedTranscriptProof(target));
 }
 
 function artifactIdentityAt(pathname: string): SessionStorageFileIdentity | undefined {
@@ -6858,23 +6976,46 @@ function matchesManagedRetryExpectedIdentity(target: RetiredTarget, expected: Se
 	);
 }
 
-function findPendingManagedRetryTombstone(
+type ManagedRetryTombstoneMatch = {
+	kind: "matching";
+	scope: ManagedScope;
+	name: string;
+	target: RetiredTarget;
+};
+
+function managedRetryTombstoneDirectory(directory: string): string | undefined {
+	const internalDirectory = path.join(directory, MANAGED_INTERNAL_DIRECTORY);
+	const tombstonesDirectory = path.join(internalDirectory, MANAGED_TOMBSTONES_DIRECTORY);
+	try {
+		for (const pathname of [directory, internalDirectory, tombstonesDirectory]) {
+			const stat = fs.lstatSync(pathname);
+			if (!stat.isDirectory() || stat.isSymbolicLink()) return undefined;
+		}
+		return tombstonesDirectory;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw error;
+	}
+}
+
+function scanManagedRetryTombstonesInDirectory(
+	directory: string,
 	file: string,
 	sessionId: string,
 	sessionsRoot: string,
 	agentDir: string,
 	expectedIdentity?: SessionStorageFileIdentity,
-): { kind: "matching"; scope: ManagedScope; name: string; target: RetiredTarget } | { kind: "foreign" } | undefined {
-	const directory = path.dirname(file);
-	const tombstonesDirectory = path.join(directory, MANAGED_INTERNAL_DIRECTORY, MANAGED_TOMBSTONES_DIRECTORY);
+): { found?: ManagedRetryTombstoneMatch; foreign: boolean } {
+	const tombstonesDirectory = managedRetryTombstoneDirectory(directory);
+	if (!tombstonesDirectory) return { foreign: false };
 	let names: string[];
 	try {
 		names = fs.readdirSync(tombstonesDirectory);
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { foreign: false };
 		throw error;
 	}
-	let found: { kind: "matching"; scope: ManagedScope; name: string; target: RetiredTarget } | undefined;
+	let found: ManagedRetryTombstoneMatch | undefined;
 	let foreign = false;
 	for (const name of names) {
 		if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
@@ -6921,7 +7062,68 @@ function findPendingManagedRetryTombstone(
 		if (found) throw new Error("durability_failed");
 		found = { kind: "matching", scope: resolved.scope, name, target };
 	}
+	return { found, foreign };
+}
+
+function managedRetryScopeDirectories(sessionsRoot: string): readonly string[] {
+	let root: fs.Stats;
+	try {
+		root = fs.lstatSync(sessionsRoot);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw error;
+	}
+	if (!root.isDirectory() || root.isSymbolicLink()) return [];
+	const entries = fs.readdirSync(sessionsRoot, { withFileTypes: true });
+	const directories: string[] = [];
+	for (const entry of entries) {
+		if (!entry.isDirectory() || entry.isSymbolicLink() || !/^v2-[a-z2-7]{52}$/u.test(entry.name)) continue;
+		const directory = path.join(sessionsRoot, entry.name);
+		if (managedRetryTombstoneDirectory(directory)) directories.push(directory);
+	}
+	return directories;
+}
+
+function findPendingManagedRetryTombstone(
+	file: string,
+	sessionId: string,
+	sessionsRoot: string,
+	agentDir: string,
+	expectedIdentity?: SessionStorageFileIdentity,
+): ManagedRetryTombstoneMatch | { kind: "foreign" } | undefined {
+	let found: ManagedRetryTombstoneMatch | undefined;
+	let foreign = false;
+	for (const directory of managedRetryScopeDirectories(sessionsRoot)) {
+		const scan = scanManagedRetryTombstonesInDirectory(
+			directory,
+			file,
+			sessionId,
+			sessionsRoot,
+			agentDir,
+			expectedIdentity,
+		);
+		if (scan.foreign) foreign = true;
+		if (!scan.found) continue;
+		if (found) throw new Error("durability_failed");
+		found = scan.found;
+	}
 	return found ?? (foreign ? { kind: "foreign" } : undefined);
+}
+
+function findPendingManagedRetryTombstoneInScope(
+	scope: ManagedScope,
+	file: string,
+	sessionId: string,
+	expectedIdentity?: SessionStorageFileIdentity,
+): ManagedRetryTombstoneMatch | undefined {
+	return scanManagedRetryTombstonesInDirectory(
+		scope.directoryPath,
+		file,
+		sessionId,
+		scope.sessionsRoot,
+		path.dirname(scope.sessionsRoot),
+		expectedIdentity,
+	).found;
 }
 
 export async function resumeManagedSpillDeletion(
@@ -6944,26 +7146,33 @@ export async function resumeManagedSpillDeletion(
 		const resolved = resolveManagedGcScopeForRead({ cwd: pointer.cwd, agentDir, sessionsRoot });
 		if (resolved.kind !== "resolved") throw new Error(resolved.message);
 		scope = resolved.scope;
-		name = `${pointer.operation}.json`;
-		const tombstone = path.join(managedInternalDirectory(scope), MANAGED_TOMBSTONES_DIRECTORY, name);
-		// The pointer is installed before publishing retirement. No mutation was
-		// authorized if publication never happened and the transcript is still live.
-		if (
-			!fs.lstatSync(tombstone, { throwIfNoEntry: false }) &&
-			fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()
-		)
-			return false;
-		const targets = retiredTargets(scope, tombstone);
-		if (targets?.length !== 1) throw new Error("durability_failed");
-		target = targets[0];
-		if (
-			!target.verifiedDeletion ||
-			target.sessionId !== sessionId ||
-			path.resolve(file) !== target.path ||
-			stableOperationName(target) !== pointer.operation
-		)
-			throw new Error("durability_failed");
-		if (expectedIdentity && !matchesManagedRetryExpectedIdentity(target, expectedIdentity)) return false;
+		const pointerName = `${pointer.operation}.json`;
+		const pointerTombstone = path.join(managedInternalDirectory(scope), MANAGED_TOMBSTONES_DIRECTORY, pointerName);
+		if (!fs.lstatSync(pointerTombstone, { throwIfNoEntry: false })) {
+			const fallback = findPendingManagedRetryTombstoneInScope(scope, file, sessionId, expectedIdentity);
+			if (!fallback) {
+				// The pointer is installed before publishing retirement. No mutation was
+				// authorized if publication never happened and the transcript is still live.
+				if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return false;
+				throw new Error("durability_failed");
+			}
+			scope = fallback.scope;
+			name = fallback.name;
+			target = fallback.target;
+		} else {
+			name = pointerName;
+			const targets = retiredTargets(scope, pointerTombstone);
+			if (targets?.length !== 1) throw new Error("durability_failed");
+			target = targets[0];
+			if (
+				!target.verifiedDeletion ||
+				target.sessionId !== sessionId ||
+				path.resolve(file) !== target.path ||
+				stableOperationName(target) !== pointer.operation
+			)
+				throw new Error("durability_failed");
+			if (expectedIdentity && !matchesManagedRetryExpectedIdentity(target, expectedIdentity)) return false;
+		}
 	}
 	const tombstone = path.join(managedInternalDirectory(scope), MANAGED_TOMBSTONES_DIRECTORY, name);
 	if (!(await cleanupCompleted(scope, tombstone, target))) {

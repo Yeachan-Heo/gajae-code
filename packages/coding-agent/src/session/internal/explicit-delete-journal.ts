@@ -39,9 +39,7 @@ function decode(bytes: Uint8Array): ExplicitDeletePlan {
 }
 
 interface TreeRemovalProgress {
-	readonly started: boolean;
 	readonly completed: boolean;
-	begin(): void;
 	complete(): void;
 }
 
@@ -91,9 +89,7 @@ export function runExplicitDelete(
 		}
 		const treeName = `${key}.tree-complete`;
 		const treeReceipt = store.readExpected(treeName);
-		const startedName = `${key}.tree-started`;
-		const started = process.platform === "win32" ? store.readExpected(startedName) : undefined;
-		if ((started || treeReceipt) && !previous) throw new Error("Missing original deletion plan");
+		if (treeReceipt && !previous) throw new Error("Missing original deletion plan");
 		const plan = existing ?? capture();
 		if (
 			plan.path !== pathname ||
@@ -108,25 +104,14 @@ export function runExplicitDelete(
 			const saved = store.readExpected(name);
 			if (!saved || !bytes.equals(saved.bytes)) throw new Error("Deletion plan was not durably recorded");
 		}
-		// A successful Windows removal leaves no retained directory to inspect.
-		// Bind that step to the original plan before starting spill cleanup;
+		// Bind tree completion to the original plan before starting spill cleanup;
 		// missing paths by themselves are never proof of removal.
 		const digest = createHash("sha256").update(bytes).digest();
-		if (
-			(started || treeReceipt) &&
-			(!plan.tree ||
-				live ||
-				(started && !digest.equals(started.bytes)) ||
-				(treeReceipt && !digest.equals(treeReceipt.bytes)))
-		) {
+		if (treeReceipt && (!plan.tree || live || !digest.equals(treeReceipt.bytes))) {
 			throw new Error("Artifact completion conflicts with the deletion plan");
 		}
 		apply(plan, !!previous, {
-			started: !!started,
 			completed: !!treeReceipt,
-			begin() {
-				if (process.platform === "win32" && !started) store.publishNoReplaceSync(startedName, digest);
-			},
 			complete() {
 				store.publishNoReplaceSync(treeName, digest);
 			},

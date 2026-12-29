@@ -465,7 +465,10 @@ test("managed deletion recovery preserves the captured spill set when one is rep
 	expect(tombstoneNames(recoveredAgain.scope).some(name => name.includes(".cleanup-completed-"))).toBe(false);
 }, 30_000);
 
-test("SDK replaces a stale managed spill pointer when the transcript was appended after publication", async () => {
+test.each([
+	false,
+	true,
+])("SDK resumes after a pointer-only crash and same-id append (second HOME=%s)", async secondHome => {
 	const { agentDir, cwd, file, sessionId } = await transcript();
 	const spill = `${file}.spill.capture-first`;
 	await fs.writeFile(spill, "keep");
@@ -511,10 +514,35 @@ test("SDK replaces a stale managed spill pointer when the transcript was appende
 		if (attempt > 200) throw new Error("The reopened writer's claim was never released");
 		await Bun.sleep(10);
 	}
+	if (secondHome) {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-second-home-"));
+		cleanups.push(() => fs.rm(home, { recursive: true, force: true }));
+		const crash = crashManagedDeletionAfterTranscriptUnlink(file, sessionId, false, false, home);
+		expect(crash.exitCode, crash.stderr.toString()).toBe(86);
+		expect(await exists(file)).toBe(false);
+		expect(await fs.readFile(spill, "utf8")).toBe("keep");
+	}
 	await deleteEmbeddedSession(file, { managed: true, owner: { surface: "app" }, expectedSessionId: sessionId });
 	expect(await exists(file)).toBe(false);
 	expect(await exists(spill)).toBe(false);
 }, 30_000);
+
+test("a missing managed session cannot authorize cleanup or hide unproven payloads", async () => {
+	const { file, sessionId } = await transcript();
+	await fs.unlink(file);
+	const deletion = () => deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId });
+	for (const payload of [
+		path.join(file.slice(0, -6), "output"),
+		`${file}.spill.capture-first`,
+		path.join(path.dirname(file), ".gjc-delete-spill-unknown"),
+	]) {
+		await Bun.write(payload, "keep");
+		await expect(deletion()).rejects.toThrow("Managed session cleanup is pending");
+		expect(await Bun.file(payload).text()).toBe("keep");
+		await fs.unlink(payload);
+	}
+	await deletion();
+});
 
 test("SDK resumes managed spill cleanup from the tombstone when HOME changes", async () => {
 	const { file, sessionId } = await transcript();
@@ -913,11 +941,18 @@ await deleteEmbeddedSession(${JSON.stringify(file)},{expectedSessionId:${JSON.st
 	if (phase === "before-tree-receipt") {
 		expect(await exists(root)).toBe(false);
 		expect(await fs.readFile(spill, "utf8")).toBe("spill");
-		if (process.platform === "win32") expect(await exists(`${root}.removing`)).toBe(false);
+		for (const entry of ["first", "second"])
+			expect((await fs.stat(path.join(`${root}.removing`, entry))).size).toBe(0);
+		await fs.rename(`${root}.removing`, `${root}.displaced`);
+		await expect(deleteEmbeddedSession(file, { expectedSessionId: sessionId })).rejects.toThrow(
+			"Native artifact snapshot rejected",
+		);
+		expect(await fs.readFile(spill, "utf8")).toBe("spill");
+		await fs.rename(`${root}.displaced`, `${root}.removing`);
 	}
 	if (phase === "tree-receipt") {
 		expect(await fs.readFile(spill, "utf8")).toBe("spill");
-		// Windows removes the tree completely; POSIX retains a scrubbed root.
+		// After a durable completion receipt the scrubbed root is no longer needed.
 		await fs.rm(`${root}.removing`, { recursive: true, force: true });
 	}
 	if (phase === "missing-entry") {

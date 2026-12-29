@@ -993,6 +993,7 @@ type NativeDirectoryTreeApi = {
 		pathname: string,
 		snapshot: NativeDirectoryTreeSnapshot,
 		parentIdentity: { dev: bigint; ino: bigint },
+		detachOnly?: boolean,
 	): NativeExactUnlinkResult;
 };
 function nativeDirectoryTreeApi(): NativeDirectoryTreeApi {
@@ -1707,6 +1708,54 @@ function removeDirectoryTreeExact(
 	parentIdentity: { dev: bigint; ino: bigint },
 ): NativeExactUnlinkResult {
 	return nativeDirectoryTreeApi().exactRemoveDirectoryTree(pathname, snapshot, parentIdentity);
+}
+
+/** Generic Windows removal drops children one by one. Instead park the entire
+ * tree and scrub in place, so a crash leaves every authorized identity available
+ * for the same replay checks as POSIX. Never infer completion from ENOENT. */
+function scrubExplicitWindowsTree(
+	root: string,
+	current: string,
+	tree: NativeDirectoryTreeSnapshot,
+	parent: { dev: bigint; ino: bigint },
+): void {
+	const detached = root.endsWith(".removing") ? root : `${root}.removing`;
+	if (current !== detached) {
+		const move = nativeDirectoryTreeApi().exactRemoveDirectoryTree(root, tree, parent, true);
+		if (!move.ok || move.detachedPath !== detached)
+			throw new SessionDeleteVerificationError("artifacts", "Explicit artifact tree detach failed");
+	}
+	const directories = new Map(
+		tree.entries.filter(entry => entry.kind === "directory").map(entry => [entry.relativePath, entry]),
+	);
+	for (const entry of tree.entries) {
+		if (entry.kind === "directory") continue;
+		const separator = entry.relativePath.lastIndexOf("/");
+		const directory = directories.get(separator < 0 ? "" : entry.relativePath.slice(0, separator));
+		if (!directory || entry.kind !== "file" || entry.nlink !== "1" || !entry.sha256)
+			throw new SessionDeleteVerificationError("artifacts", "Invalid artifact tree entry");
+		const file = path.join(detached, entry.relativePath);
+		const result = retainedUnlink(file, {
+			dev: BigInt(entry.dev),
+			ino: BigInt(entry.ino),
+			nlink: 1n,
+			size: BigInt(entry.size),
+			mtimeNs: BigInt(entry.mtimeNs),
+			ctimeNs: fs.lstatSync(file, { bigint: true }).ctimeNs,
+			sha256: entry.sha256,
+			parentDev: BigInt(directory.dev),
+			parentIno: BigInt(directory.ino),
+			quarantineName: path.basename(file),
+		});
+		if (!result.ok) throw exactUnlinkFailure(result);
+	}
+	const proof = snapshotDirectoryTree(detached);
+	if (
+		proof.entries.length !== tree.entries.length ||
+		!artifactTreeReplayCompatible(proof, tree) ||
+		!retainedTreeHasNoPayload(proof)
+	)
+		throw new SessionDeleteVerificationError("artifacts", "Missing retained artifact tree proof");
 }
 
 function exactUnlinkFailure(result: NativeExactUnlinkResult): SessionDeleteVerificationError {
@@ -4533,6 +4582,33 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		if (stat && (!stat.isDirectory() || fs.readdirSync(stagingDir).length !== 0))
 			throw new SessionDeleteVerificationError("artifacts", "Staged artifact ownership requires explicit cleanup");
 	}
+	/** Missing managed names confer no cleanup authority. A catalog-only removal
+	 * can finish without a journal only if no payload remains to be removed. */
+	assertMissingManagedSessionEmpty(sessionPath: string): void {
+		const root = this.#artifactSibling(sessionPath);
+		const directory = path.dirname(sessionPath);
+		const pending = new SessionDeleteVerificationError("artifacts", "Managed session cleanup is pending");
+		const lock = acquireTranscriptAppendLockSync(this, sessionPath);
+		if (!lock) throw pending;
+		try {
+			if (derivedPathPresent(sessionPath)) throw pending;
+			for (const name of fs.readdirSync(directory)) {
+				if (spillNamespaceStartsWith(name, `${path.basename(sessionPath)}.spill.`, process.platform === "win32"))
+					throw pending;
+				if (!name.startsWith(".gjc-delete-")) continue;
+				const entry = fs.lstatSync(path.join(directory, name));
+				if (!entry.isFile() || entry.size !== 0) throw pending;
+			}
+			for (const candidate of [root, `${root}.removing`]) {
+				if (!derivedPathPresent(candidate)) continue;
+				if (!fs.lstatSync(candidate).isDirectory()) throw pending;
+				const tree = snapshotDirectoryTree(candidate);
+				if (tree.entries.some(entry => entry.kind !== "directory")) throw pending;
+			}
+		} finally {
+			lock.releaseSync();
+		}
+	}
 	#artifactSibling(sessionPath: string): string {
 		const name = path.basename(sessionPath);
 		const sibling = name.slice(0, -6);
@@ -4628,16 +4704,13 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				let removalRoot = root;
 				if (tree) {
 					if (replay && !derivedPathPresent(root) && !root.endsWith(".removing")) removalRoot = `${root}.removing`;
-					// Windows deletes the root in the native call. Only a bound,
-					// already-started removal can leave both planned names absent.
-					if (progress.started && !derivedPathPresent(root) && !derivedPathPresent(removalRoot)) tree = undefined;
-				}
-				if (tree) {
 					const current = snapshotDirectoryTree(removalRoot);
 					if (
 						current.entries.length !== tree.entries.length ||
 						!artifactTreeReplayCompatible(current, tree) ||
-						(removalRoot === root && JSON.stringify(current) !== JSON.stringify(tree))
+						(removalRoot === root &&
+							!(replay && root.endsWith(".removing")) &&
+							JSON.stringify(current) !== JSON.stringify(tree))
 					)
 						throw new SessionDeleteVerificationError(
 							"artifacts",
@@ -4668,8 +4741,9 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				}
 				if (derivedPathPresent(sessionPath))
 					throw new SessionDeleteVerificationError("identity", "Transcript republished during cleanup");
-				if (tree) {
-					progress.begin();
+				if (tree && process.platform === "win32") {
+					scrubExplicitWindowsTree(root, removalRoot, tree, parent);
+				} else if (tree) {
 					const removal = removeDirectoryTreeExact(removalRoot, tree, parent);
 					if (!removal.ok && !transcriptDeletionTerminal(removal))
 						throw new SessionDeleteVerificationError(
