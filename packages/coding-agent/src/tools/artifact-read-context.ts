@@ -11,7 +11,8 @@ export function artifactReadContext(session: ToolSession) {
 	const denied = () => new ToolError("Session artifact read is not authorized");
 	if (session.getArtifactManager && !manager && (!snapshotRoot || session.getArtifactsDir?.() !== snapshotRoot))
 		throw denied();
-	const managed = manager && (manager.getManagedStore() || manager.getAttemptId() !== undefined);
+	// Namespace managers retain read authority but deliberately hide their writable store.
+	const managed = manager && (manager.getManagedRootAuthority() || manager.getAttemptId() !== undefined);
 	function assertManager() {
 		if (session.getArtifactManager?.() !== manager) throw denied();
 		if (manager) {

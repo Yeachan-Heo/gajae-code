@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { ArtifactProtocolHandler } from "../src/internal-urls/artifact-protocol";
+import { parseInternalUrl } from "../src/internal-urls/parse";
 import { ArtifactManager } from "../src/session/artifacts";
 import { type ArtifactNamespaceBinding, createArtifactNamespace } from "../src/session/internal/artifact-namespace";
 import {
@@ -9,6 +11,8 @@ import {
 	ManagedTreeMoveOutcomeError,
 	managedDirectoryRoot,
 } from "../src/session/internal/managed-session-storage";
+import type { ToolSession } from "../src/tools";
+import { artifactReadContext } from "../src/tools/artifact-read-context";
 
 const roots: string[] = [];
 const stores: ManagedSessionDescendantStore[] = [];
@@ -32,6 +36,27 @@ function openManager(parent: ManagedSessionDescendantStore, binding: ArtifactNam
 
 function payloadDirectory(binding: ArtifactNamespaceBinding): string {
 	return binding.payload.canonicalPath;
+}
+
+function namespaceReadSession(
+	manager: ArtifactManager,
+	isArtifactManagerAuthorized?: (candidate: ArtifactManager) => boolean,
+): ToolSession {
+	return {
+		cwd: manager.dir,
+		hasUI: false,
+		hasEditTool: false,
+		getArtifactsDir: () => manager.dir,
+		getAuthorizedArtifactsDirs: () => [],
+		getArtifactManager: () => manager,
+		...(isArtifactManagerAuthorized ? { isArtifactManagerAuthorized } : {}),
+	} as unknown as ToolSession;
+}
+
+async function resolveNamespaceArtifact(session: ToolSession, url: string) {
+	const authority = artifactReadContext(session);
+	const resource = await new ArtifactProtocolHandler().resolve(parseInternalUrl(url), authority.context);
+	return { authority, resource };
 }
 
 async function discardStaging(staged: ArtifactManager): Promise<void> {
@@ -856,6 +881,64 @@ describe.skipIf(process.platform !== "linux")("namespace-backed ArtifactManager"
 		await expect(pending).rejects.toThrow("artifact_namespace_mismatch");
 		fs.writeFileSync(marker, original);
 		expect(await manager.readRange(id)).toBe("payload");
+	});
+
+	it("requires explicit authorization for namespace URL reads, ranges, and untrusted SSH output", async () => {
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		const manager = openManager(parent, binding);
+		const ordinaryId = await manager.save("abcREMOTEdef", "read");
+		const sshId = await manager.save("abcREMOTEdef", "ssh");
+		expect(manager.getManagedStore()).toBeUndefined();
+
+		const missingAuthorization = namespaceReadSession(manager);
+		await expect(
+			resolveNamespaceArtifact(missingAuthorization, `artifact://${ordinaryId}?range=3-8`),
+		).rejects.toThrow("Session artifact read is not authorized");
+
+		const authorized = namespaceReadSession(manager, candidate => candidate === manager);
+		const ordinary = await resolveNamespaceArtifact(authorized, `artifact://${ordinaryId}?range=3-8`);
+		ordinary.authority.validate(ordinary.resource.sourcePath);
+		expect(ordinary.resource.content).toBe("REMOTE");
+		expect(ordinary.resource.untrusted).toBe(false);
+
+		const ssh = await resolveNamespaceArtifact(authorized, `artifact://${sshId}?range=3-8`);
+		ssh.authority.validate(ssh.resource.sourcePath);
+		expect(ssh.resource.content).toBe("REMOTE");
+		expect(ssh.resource.untrusted).toBe(true);
+	});
+
+	it("rejects final URL delivery after namespace close or issuance marker replacement", async () => {
+		for (const revoked of ["close", "marker"] as const) {
+			const parent = openStore();
+			const binding = await createArtifactNamespace(parent);
+			const manager = openManager(parent, binding);
+			const id = await manager.save("payload", "read");
+			const session = namespaceReadSession(manager, candidate => candidate === manager);
+			const { authority, resource } = await resolveNamespaceArtifact(session, `artifact://${id}`);
+
+			if (revoked === "close") manager.close();
+			else fs.writeFileSync(path.join(parent.dir, "artifact-generation"), "00000000-0000-0000-0000-000000000000");
+
+			expect(resource.content).toBe("payload");
+			expect(() => authority.validate(resource.sourcePath)).toThrow(
+				revoked === "close" ? "artifact_namespace_closed" : "artifact_namespace_mismatch",
+			);
+		}
+	});
+
+	it("rejects URL reads for an initially closed namespace instead of path fallback", async () => {
+		const parent = openStore();
+		const binding = await createArtifactNamespace(parent);
+		const manager = openManager(parent, binding);
+		const id = await manager.save("retained", "read");
+		const payloadFile = path.join(payloadDirectory(binding), `${id}.read.log`);
+		manager.close();
+		expect(manager.getManagedStore()).toBeUndefined();
+		expect(fs.readFileSync(payloadFile, "utf8")).toBe("retained");
+
+		const session = namespaceReadSession(manager, candidate => candidate === manager);
+		await expect(resolveNamespaceArtifact(session, `artifact://${id}`)).rejects.toThrow("artifact_namespace_closed");
 	});
 
 	it("ignores namespace reservation options on the public constructor", async () => {
