@@ -545,6 +545,7 @@ import {
 	UNPROVEN_TOOL_LABEL,
 } from "../gjc-runtime/session-state-sidecar";
 import {
+	committedInlineGoalCancellationExists,
 	humanCancellationHoldsGoal,
 	inlineGoalCancellationEvidenceExists,
 	readStoppedHistoryState,
@@ -13621,7 +13622,11 @@ export class AgentSession {
 		const history = await this.#stoppedHistoryState();
 		if (history === "stopped") return true;
 		if (history === "resumed") return false;
-		return (await this.#goalSessionHeld()) || (await this.#goalContinuationHeld());
+		return (
+			(await this.#goalSessionHeld()) ||
+			(await this.#goalContinuationHeld()) ||
+			(await committedInlineGoalCancellationExists(this.sessionManager.getCwd(), this.sessionManager.getSessionId()))
+		);
 	}
 
 	async #clearStoppedHistoryFence(admission?: CanonicalMessageAdmission): Promise<void> {
@@ -21116,7 +21121,10 @@ export class AgentSession {
 			const goal = this.#goalModeState?.goal;
 			return goal !== undefined && (await this.#isGoalHeld(goal));
 		}
-		return this.#goalContinuationHeld();
+		return (
+			(await this.#goalContinuationHeld()) ||
+			(await committedInlineGoalCancellationExists(this.sessionManager.getCwd(), this.sessionManager.getSessionId()))
+		);
 	}
 
 	#persistedRestorableGoal(): Goal | undefined {

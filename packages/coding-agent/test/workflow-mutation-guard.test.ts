@@ -1332,6 +1332,78 @@ describe("workflow mutation guard", () => {
 		}
 	});
 
+	it("blocks curl and wget output destinations into runtime-owned .gjc state, including detached writers", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "ultragoal", "active");
+		const marker = ".gjc/_session-session-a/ultragoal/stopped-history.json";
+		const inline = ".gjc/_session-session-a/ultragoal/inline-cancellation-goal.json";
+		for (const command of [
+			`curl -o ${marker} https://example.com/x`,
+			`curl --output ${marker} https://example.com/x`,
+			`curl --output=${marker} https://example.com/x`,
+			`curl -sSo ${marker} https://example.com/x`,
+			`curl -H "X-Test: value" -o ${inline} https://example.com/x`,
+			`env curl -o ${marker} https://example.com/x`,
+			`wget -O ${marker} https://example.com/x`,
+			`wget --output-document ${marker} https://example.com/x`,
+			`wget --output-document=${inline} https://example.com/x`,
+			`(sleep 5; curl -o ${marker} https://example.com/x) &`,
+			`nohup sh -c 'sleep 5; curl --output ${marker} https://example.com/x' >/dev/null 2>&1 &`,
+			`setsid bash -c 'sleep 5; wget -O ${inline} https://example.com/x' >/dev/null 2>&1 &`,
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+			expect(decision.message, command).toContain("runtime-owned");
+		}
+		for (const command of [`curl -o "$OUT" https://example.com/x`, `wget -O "$OUT" https://example.com/x`]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "unresolved-target",
+			});
+		}
+		for (const command of [`curl -o`, `wget --output-document`]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "unknown-target",
+			});
+		}
+		for (const command of [
+			`curl -o /dev/null https://example.com/x`,
+			`curl --output - https://example.com/x`,
+			`curl -H "X-Test: value" https://example.com/x`,
+			`curl -o /tmp/gjc-download https://example.com/x`,
+			`wget -O - https://example.com/x`,
+			`wget -O /tmp/gjc-download https://example.com/x`,
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+	});
+
 	it("preserves device-sink exemptions after directory changes outside planning", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "ultragoal", "active");

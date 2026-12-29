@@ -457,6 +457,16 @@ export async function inlineGoalCancellationEvidenceExists(
 	return (await readAuthenticatedInlineMarker(cwd, sessionId, file)).state === "trusted";
 }
 
+/**
+ * A committed goal-scoped inline stop remains authoritative session-level recovery
+ * evidence when the stopped-history fence is missing, even after the goal is cleared.
+ */
+export async function committedInlineGoalCancellationExists(cwd: string, sessionId: string): Promise<boolean> {
+	const { entries, unreadable } = await scanAuthenticatedInlineMarkers(cwd, sessionId);
+	if (unreadable) return true;
+	return entries.some(entry => entry.marker.publicationPending !== true);
+}
+
 export async function cancellationEvidenceExists(file: string): Promise<boolean> {
 	try {
 		await fs.lstat(file);

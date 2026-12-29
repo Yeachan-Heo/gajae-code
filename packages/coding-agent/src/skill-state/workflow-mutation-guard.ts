@@ -157,6 +157,13 @@ const BASH_ARCHIVE_COMMAND_RE = new RegExp(
 	`(?:^|[;&|(\\n])\\s*(?:(?:if|then|else|elif|do|in|while|until)\\s+)*(?:!\\s+)?(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(tar|bsdtar|gtar|unzip|7z|7za|7zz|7zr|unrar|cpio)\\b((?:'[^']*'|"(?:\\\\.|[^"\\\\])*"|\\\\.|[^'";&|()\\n\\\\])*)`,
 	"gi",
 );
+const BASH_DOWNLOADER_COMMAND_RE = new RegExp(
+	`(?:^|[;&|(\\n])\\s*(?:(?:if|then|else|elif|do|in|while|until)\\s+)*(?:!\\s+)?(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(curl|wget)\\b((?:'[^']*'|"(?:\\\\.|[^"\\\\])*"|\\\\.|[^'";&|()\\n\\\\])*)`,
+	"gi",
+);
+/** Short options that consume an argument, so an attached `o`/`O` inside their value is not the output option. */
+const CURL_ARG_SHORT_OPTIONS = new Set("AbcCdDeEFHmKPQrTuUwxXyYz".split(""));
+const WGET_ARG_SHORT_OPTIONS = new Set("ABDeIiloPQRtTUwX".split(""));
 /** A directory change retargets every later relative path in the same shell command. */
 const BASH_CWD_CHANGE_COMMAND_RE = new RegExp(
 	`(?:^|[;&|(\\n])\\s*(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(?:cd|pushd|popd)\\b`,
@@ -1262,6 +1269,87 @@ function collectArchiveExtractionWrites(command: string, targets: ExtractedTarge
 		const matchIndex = match.index ?? 0;
 		if (!shellSyntaxPosition(command, matchIndex)) continue;
 		extractArchiveExtractionTargets((match[1] ?? "").toLowerCase(), match[2] ?? "", targets);
+	}
+}
+
+function extractDownloaderTargets(executable: string, argsText: string, targets: ExtractedTargets): void {
+	const tokens = shellWords(argsText);
+	const destinations: string[] = [];
+	const outputShort = executable === "curl" ? "o" : "O";
+	const outputLong = executable === "curl" ? "output" : "output-document";
+	const argShortOptions = executable === "curl" ? CURL_ARG_SHORT_OPTIONS : WGET_ARG_SHORT_OPTIONS;
+	let malformed = false;
+	let optionsEnded = false;
+	for (let index = 0; index < tokens.length; index++) {
+		const rawToken = tokens[index] ?? "";
+		const cleanedToken = cleanShellWord(rawToken);
+		if (!cleanedToken) continue;
+		if (!optionsEnded && cleanedToken === "--") {
+			optionsEnded = true;
+			continue;
+		}
+		if (!optionsEnded && cleanedToken.startsWith("--")) {
+			const equalsIndex = cleanedToken.indexOf("=");
+			const name = equalsIndex === -1 ? cleanedToken.slice(2) : cleanedToken.slice(2, equalsIndex);
+			if (name !== outputLong) continue;
+			if (equalsIndex !== -1) {
+				const value = cleanedToken.slice(equalsIndex + 1);
+				if (!value) malformed = true;
+				else destinations.push(value);
+			} else if (index + 1 < tokens.length) {
+				index++;
+				destinations.push(tokens[index] ?? "");
+			} else malformed = true;
+			continue;
+		}
+		if (!optionsEnded && cleanedToken.startsWith("-") && cleanedToken !== "-") {
+			const chars = cleanedToken.slice(1);
+			for (let offset = 0; offset < chars.length; offset++) {
+				const letter = chars[offset] as string;
+				if (letter === outputShort) {
+					const rest = chars.slice(offset + 1);
+					if (rest.length > 0) destinations.push(rest);
+					else if (index + 1 < tokens.length) {
+						index++;
+						destinations.push(tokens[index] ?? "");
+					} else malformed = true;
+					break;
+				}
+				if (argShortOptions.has(letter)) {
+					// The rest of this cluster belongs to the other option's argument.
+					if (offset + 1 >= chars.length && index + 1 < tokens.length) index++;
+					break;
+				}
+			}
+		}
+	}
+	if (malformed) {
+		targets.explicitMutation = true;
+		targets.unknown = true;
+	}
+	for (const rawDestination of destinations) {
+		if (hasUnresolvedShellExpansion(rawDestination)) {
+			targets.explicitMutation = true;
+			targets.unresolved = true;
+			continue;
+		}
+		const cleaned = cleanShellWord(rawDestination);
+		if (!cleaned) {
+			targets.explicitMutation = true;
+			targets.unknown = true;
+			continue;
+		}
+		if (cleaned === "-" || isDeviceSinkPath(cleaned)) continue;
+		targets.explicitMutation = true;
+		addPath(targets, cleaned);
+	}
+}
+
+function collectDownloaderWrites(command: string, targets: ExtractedTargets): void {
+	for (const match of command.matchAll(BASH_DOWNLOADER_COMMAND_RE)) {
+		const matchIndex = match.index ?? 0;
+		if (!shellSyntaxPosition(command, matchIndex)) continue;
+		extractDownloaderTargets((match[1] ?? "").toLowerCase(), match[2] ?? "", targets);
 	}
 }
 
@@ -5152,6 +5240,7 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 	}
 	collectFindMutationWrites(heredoc.masked, targets, depth, perlStartupConfigured);
 	collectArchiveExtractionWrites(heredoc.masked, targets);
+	collectDownloaderWrites(heredoc.masked, targets);
 	// `sed w file` and `s///w file` write without `-i`. `awk 'print > "file"'`
 	// writes inside the program, which is not a shell redirection.
 	collectInterpreterOneLinerWrites(heredoc.masked, targets, depth, perlStartupConfigured);

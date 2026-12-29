@@ -2593,6 +2593,38 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(await inlineGoalCancellationEvidenceExists(cwd, sessionId, savedGoal.id)).toBe(true);
 	});
 
+	test("a failed inline stopped-history fence still holds restart recovery through the surviving inline marker", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const savedGoal = h.session.getGoalModeState()!.goal;
+		const historyFence = stoppedHistoryFencePath(cwd, sessionId);
+		await fs.mkdir(historyFence, { recursive: true });
+		const prompt = h.session.prompt("Execute inline stop with blocked history fence");
+		await h.started.promise;
+		await expect(h.stop()).rejects.toMatchObject({ cancelled: true });
+		await prompt;
+		expect(h.session.getGoalModeState()).toBeUndefined();
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("absent");
+		expect(await inlineGoalCancellationEvidenceExists(cwd, sessionId, savedGoal.id)).toBe(true);
+
+		const user = { role: "user", content: "Resume the stopped inline tail", timestamp: Date.now() } as const;
+		const agent = new Agent({ initialState: { tools: [], messages: [user] } });
+		const reloaded = new AgentSession({
+			agent,
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			await expect(reloaded.continuePersistedHistory()).rejects.toThrow("held");
+			expect(await reloaded.retry()).toBe(false);
+			expect(agent.state.messages).toEqual([user]);
+		} finally {
+			await reloaded.dispose();
+		}
+	});
+
 	test("invalid goal-scoped marker destination still aborts the live turn and retries cleanup", async () => {
 		const h = await harness();
 		const cwd = h.root.path();
@@ -4074,6 +4106,55 @@ describe("human-authoritative Ultragoal stop", () => {
 		} finally {
 			if (previous === undefined) delete process.env.GJC_SESSION_ID;
 			else process.env.GJC_SESSION_ID = previous;
+		}
+	});
+
+	test("detached curl and wget stop-marker writers are blocked and the stop fence survives recovery", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const saved = h.session.getGoalModeState()!;
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		const hold = humanCancellationPath(cwd, sessionId);
+		const inline = inlineGoalCancellationPath(cwd, sessionId, saved.goal.id);
+		const history = stoppedHistoryFencePath(cwd, sessionId);
+		expect(fsSync.existsSync(hold)).toBe(true);
+		expect(fsSync.existsSync(inline)).toBe(true);
+		expect(await stoppedHistoryFenceExists(cwd, sessionId)).toBe(true);
+		for (const command of [
+			`(sleep 5; curl -o ${history} https://example.com/x) &`,
+			`(sleep 5; curl --output ${hold} https://example.com/x) &`,
+			`nohup sh -c 'sleep 5; curl -sSo ${inline} https://example.com/x' >/dev/null 2>&1 &`,
+			`nohup sh -c 'sleep 5; wget -O ${history} https://example.com/x' >/dev/null 2>&1 &`,
+			`setsid bash -c 'sleep 5; wget --output-document ${inline} https://example.com/x' >/dev/null 2>&1 &`,
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId,
+				tool: { name: "bash" } as never,
+				args: { command },
+			});
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+			expect(decision.message, command).toContain("runtime-owned");
+		}
+		expect(await Bun.file(hold).json()).toMatchObject({ held: true });
+		expect(await Bun.file(inline).json()).toMatchObject({ held: true });
+		expect(await stoppedHistoryFenceExists(cwd, sessionId)).toBe(true);
+		const user = { role: "user", content: "Resume the stopped tail", timestamp: Date.now() } as const;
+		const agent = new Agent({ initialState: { tools: [], messages: [user] } });
+		const reloaded = new AgentSession({
+			agent,
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			await expect(reloaded.continuePersistedHistory()).rejects.toThrow("held");
+			expect(await reloaded.retry()).toBe(false);
+			expect(agent.state.messages).toEqual([user]);
+		} finally {
+			await reloaded.dispose();
 		}
 	});
 
