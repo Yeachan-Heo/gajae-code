@@ -5293,6 +5293,25 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(error.message).toContain("is no longer available after its provider configuration changed");
 		});
 
+		test.each([
+			false,
+			true,
+		])("markerless recovery cannot switch away from a removed concrete provider (chain=%s)", async chain => {
+			const removed = "fixture-removed";
+			const fallback = "fixture-fallback";
+			await seedProviders({ [removed]: OLD, [fallback]: NEW }, { pin: chain, keyless: false });
+			const first = `${removed}/${commitModel}`;
+			const saved = chain ? commitSession(first, `${removed}/second`) : commitSession(first);
+			writeProviders({ [fallback]: NEW });
+			await modelRegistry.refresh("offline", commitScope);
+			using _hosts = recordHosts();
+			await modelRegistry.refreshProvider(fallback, "online", commitScope);
+			expect(modelRegistry.getConfiguredProviderIds()).not.toContain(removed);
+			const settings = Settings.isolated({ modelRoles: { default: `${fallback}/${commitModel}` } });
+			const error = await startupError(sharedRegistrySessionOptions(saved, settings));
+			expect(error.message).toContain("is no longer available after its provider configuration changed");
+		});
+
 		test.each([false, true])("markerless recovery checks the later saved provider (listed=%s)", async listed => {
 			const first = "fixture-first";
 			const second = "fixture-second";

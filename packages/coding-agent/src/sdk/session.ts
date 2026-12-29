@@ -7307,7 +7307,10 @@ async function createRegisteredSession(
 			!preferredCredentialProvider
 		) {
 			const head = parseModelString(defaultModelEntries[0]);
-			const concrete = existingSession.models.default ? parseModelString(existingSession.models.default) : undefined;
+			const concrete =
+				!interruptedMaterialization && existingSession.models.default
+					? parseModelString(existingSession.models.default)
+					: undefined;
 			const providers = new Set([
 				...modelRegistry.getConfiguredProviderIds(),
 				...modelRegistry.getRefreshableProviders(),
@@ -7320,10 +7323,11 @@ async function createRegisteredSession(
 			// A slash can also belong to a raw model id. The scalar persisted by the
 			// resolver disambiguates aliases and routes whose prefix isn't a provider.
 			// A materialization receipt supersedes the old scalar with the settings chain.
-			const headProvider =
-				knownProvider(head?.provider) ??
-				(interruptedMaterialization ? undefined : knownProvider(concrete?.provider));
-			unrelatedFallbackEvidenceMissing = !headProvider && (!head || head.provider.toLowerCase() === "pi");
+			const headProvider = knownProvider(head?.provider) ?? knownProvider(concrete?.provider);
+			// An exhausted selector-only chain need not have ever resolved. A concrete
+			// saved model, however, cannot lose its provider and silently switch accounts.
+			unrelatedFallbackEvidenceMissing =
+				!headProvider && (concrete !== undefined || !head || head.provider.toLowerCase() === "pi");
 			// A missing listing is not evidence that a later chain entry was withdrawn.
 			// The destination's model listing also proves its own provider listing.
 			const skippedProviders = new Set<string>();

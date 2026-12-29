@@ -661,8 +661,12 @@ unmarked file cannot distinguish a completed legacy setup from an interrupted on
 Even without a marker, automatic recovery outside an exhausted saved chain must
 verify a current listing for every configured provider it skips and confirm the
 recovered model in the destination listing. An unavailable listing does not mean
-that a model was withdrawn. An explicit credential preference is not an automatic
-provider switch. Standalone CLI setup,
+that a model was withdrawn. If the provider of a concrete saved model is no
+longer registered and the selector cannot identify a current provider, select a
+replacement explicitly. A chain of unresolved selectors without a concrete saved
+model can still use the configured default. This cross-provider check does not
+require a new listing for an ordinary fallback inside the same provider.
+An explicit credential preference is not an automatic provider switch. Standalone CLI setup,
 including `--force`, records the marker before replacing the file. For custom setup
 writers, `reloadAtCommit(...).hold(stagedFile)` records the generation; `hold()`
 alone orders the in-process reload but provides no restart marker.
