@@ -20,9 +20,15 @@ function makeFakeSession(): FakeSession {
 	let nextReply = "auto-reply";
 	let nextError: Error | null = null;
 	let gate: { promise: Promise<void>; release: () => void } | null = null;
+	let nextObservation = 0;
 	const calls: Array<{ from: string; message: string; awaitReply: boolean }> = [];
 	const session = {
-		respondAsBackground: async (args: { from: string; message: string; awaitReply?: boolean }) => {
+		respondAsBackground: async (args: {
+			from: string;
+			message: string;
+			awaitReply?: boolean;
+			signal?: AbortSignal;
+		}) => {
 			const awaitReply = args.awaitReply !== false;
 			calls.push({ from: args.from, message: args.message, awaitReply });
 			if (gate) {
@@ -35,7 +41,14 @@ function makeFakeSession(): FakeSession {
 				nextError = null;
 				throw err;
 			}
-			return { replyText: awaitReply ? nextReply : null };
+			args.signal?.throwIfAborted();
+			const sequence = ++nextObservation;
+			const incomingObservationId = `obs-in-${sequence}`;
+			return {
+				replyText: awaitReply ? nextReply : null,
+				incomingObservationId,
+				...(awaitReply ? { replyObservationId: `obs-reply-${sequence}` } : {}),
+			};
 		},
 	};
 	return {
@@ -200,6 +213,56 @@ describe("IrcTool", () => {
 		const result = await tool.execute("call-5", { op: "send", to: "0-Ghost", message: "hi" });
 		expect(result.details?.delivered ?? []).toEqual([]);
 		expect(result.details?.notFound).toEqual(["0-Ghost"]);
+	});
+
+	it("op=send links delivery observations without changing model-facing content", async () => {
+		const main = makeFakeSession();
+		const sub = makeFakeSession();
+		sub.setReply("pong");
+		registry.register({ id: "0-Main", displayName: "main", kind: "main", session: main.session });
+		registry.register({
+			id: "0-AuthLoader",
+			displayName: "task",
+			kind: "sub",
+			parentId: "0-Main",
+			session: sub.session,
+		});
+
+		const tool = new IrcTool(makeToolSession(registry, "0-Main"));
+		const result = await tool.execute("call-link", { op: "send", to: "0-AuthLoader", message: "ping" });
+		expect(result.content).toEqual([
+			{ type: "text", text: "Delivered to 1 peer(s): 0-AuthLoader\n\n## Replies\n### 0-AuthLoader\npong" },
+		]);
+		expect(result.details?.observations).toEqual([
+			{
+				target: "0-AuthLoader",
+				incomingObservationId: "obs-in-1",
+				replyObservationId: "obs-reply-1",
+			},
+		]);
+	});
+
+	it("op=send records an abort as a failed delivery", async () => {
+		const main = makeFakeSession();
+		const sub = makeFakeSession();
+		registry.register({ id: "0-Main", displayName: "main", kind: "main", session: main.session });
+		registry.register({
+			id: "0-AuthLoader",
+			displayName: "task",
+			kind: "sub",
+			parentId: "0-Main",
+			session: sub.session,
+		});
+		const controller = new AbortController();
+		controller.abort(new Error("user cancelled"));
+		const tool = new IrcTool(makeToolSession(registry, "0-Main"));
+		const result = await tool.execute(
+			"call-abort",
+			{ op: "send", to: "0-AuthLoader", message: "ping" },
+			controller.signal,
+		);
+		expect(result.details?.delivered ?? []).toEqual([]);
+		expect(result.details?.failed).toHaveLength(1);
 	});
 
 	it("op=send surfaces recipient errors as failed", async () => {

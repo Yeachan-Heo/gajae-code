@@ -358,11 +358,15 @@ export interface Component {
 	 * popup or a transient dialog).
 	 */
 	isTemporaryBottomChromeActive?(): boolean;
+	/** Keep this unsettled component in transcript order instead of moving it to the live tail. */
+	retainsTranscriptPosition?(): boolean;
 
 	/** Opt into moving the original preview after intervening settled output. */
 	moveToTranscriptTail?(): void;
 	/** Component-owned substitute rows when a live preview would obscure durable history. */
 	renderTranscriptStatus?(width: number, rendered: readonly string[]): string | readonly string[];
+	/** True when settling this live component can remove its preview rows entirely. */
+	previewMayDisappear?(): boolean;
 
 	/**
 	 * Optional handler for keyboard input when component has focus
@@ -465,6 +469,8 @@ export interface ViewportAnchorRender {
 		paddingDelta?: number;
 		/** False when any component uses its full, transient rows instead of a stable summary. */
 		backed?: boolean;
+		/** True when settlement may remove the preview rows entirely. */
+		mayDisappear?: boolean;
 	};
 	/** Rows above a bottom-aligned transcript when the adjacent pane is taller. */
 	lanePadding?: number;
@@ -529,6 +535,7 @@ export function renderComponentWithViewportAnchors(component: Component, width: 
 			start: 0,
 			compact: status === undefined ? [] : typeof status === "string" ? [status] : status.slice(),
 			backed: status !== undefined,
+			...(component.previewMayDisappear?.() === true ? { mayDisappear: true } : {}),
 		};
 	}
 	return result;
@@ -990,6 +997,9 @@ export class Container implements ViewportAnchorProvider {
 					rewind: previousPreview?.rewind ?? rendered.preview.rewind,
 					paddingDelta: previousPreview?.paddingDelta ?? rendered.preview.paddingDelta,
 					backed: previousPreview?.backed !== false && rendered.preview.backed !== false,
+					...(previousPreview?.mayDisappear === true || rendered.preview.mayDisappear === true
+						? { mayDisappear: true }
+						: {}),
 				};
 			} else if (preview && rendered.lines.length > 0) {
 				preview = undefined;
@@ -1010,6 +1020,9 @@ export class Container implements ViewportAnchorProvider {
 	prepareTranscriptTail(width: number, pinned: Component | null): Map<Component, ViewportAnchorRender> | undefined {
 		const boundary = pinned === null ? -1 : this.children.indexOf(pinned);
 		const end = boundary < 0 ? this.children.length : boundary;
+		for (let index = 0; index < end; index++) {
+			if (this.children[index]?.retainsTranscriptPosition?.()) return;
+		}
 		let first = 0;
 		while (first < end - 1) {
 			const child = this.children[first];
@@ -8877,6 +8890,7 @@ export class TUI extends Container {
 		let unsettledLiveTailStart: number | null = null;
 		let preview: ViewportAnchorRender["preview"];
 		let previewEnd = 0;
+		let previewSettlementLineCount: number | null = null;
 		let transcriptPreviewStart: number | undefined;
 		let transcriptPreviewBacked = true;
 		let alignTail = false;
@@ -8974,6 +8988,9 @@ export class TUI extends Container {
 					rewind: previousPreview?.rewind ?? rendered.preview.rewind,
 					paddingDelta: previousPreview?.paddingDelta ?? rendered.preview.paddingDelta,
 					backed: previousPreview?.backed !== false && rendered.preview.backed !== false,
+					...(previousPreview?.mayDisappear === true || rendered.preview.mayDisappear === true
+						? { mayDisappear: true }
+						: {}),
 				};
 			} else if (preview && safeLines.length > 0 && (!hasStickySuffix || childIndex < pinnedChildIndex)) {
 				preview = undefined;
@@ -9505,7 +9522,9 @@ export class TUI extends Container {
 				// Compact rows are separate from the sanitized child lines and may
 				// include recomposed historical output from the adjacent pane.
 				TUI.#renderCounters.eraseControlScanRows += compactRows.length;
+				const rowsAfterPreview = Math.max(0, newLines.length - previewEnd);
 				newLines.splice(start, count, ...compactRows.map(stripTerminalEraseControls));
+				if (preview.mayDisappear) previewSettlementLineCount = preview.start + rowsAfterPreview;
 				sourceTranscriptLineCount -= count - compactRows.length;
 				// Bottom alignment can add padding when the live card shrinks.
 				// Keep the admitted prefix in the coordinates of the actual frame.
@@ -9534,6 +9553,9 @@ export class TUI extends Container {
 						if (this.#partialLaneRow) this.#partialLaneRow.row += delta;
 					}
 				}
+			}
+			if (preview?.mayDisappear && previewSettlementLineCount === null && previewEnd > preview.start) {
+				previewSettlementLineCount = preview.start + Math.max(0, newLines.length - previewEnd);
 			}
 			// The first full paint scrolls every offscreen row into native history.
 			// Paint just the visible page so settlement starts at row zero.
@@ -10646,7 +10668,12 @@ export class TUI extends Container {
 				!this.overlayStack.length &&
 				this.#manualViewportTop === undefined
 			) {
-				const end = Math.min(top, livePreviewStart);
+				// Do not commit settled rows that would be needed again if the live
+				// preview contracts or disappears: once rows enter native scrollback,
+				// the viewport cannot reclaim them without a blank gap or a duplicate.
+				const settlementSafeTop =
+					previewSettlementLineCount === null ? top : Math.max(0, previewSettlementLineCount - height);
+				const end = Math.min(top, livePreviewStart, settlementSafeTop);
 				if (
 					end > this.#liveTailBaselineViewportTop &&
 					!this.#commitSettledRowsToScrollback(newLines, width, height, this.#liveTailBaselineViewportTop, end)

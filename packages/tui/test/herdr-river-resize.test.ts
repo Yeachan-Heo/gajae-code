@@ -53,7 +53,7 @@ function riverStats(term: VirtualTerminal) {
 	};
 }
 
-async function runRiverResize(name: string, options: HostOptions, duplicateBaseline: number): Promise<void> {
+async function runRiverResize(options: HostOptions, duplicateBaseline: number): Promise<void> {
 	const term = new Host(117, 41, options);
 	const tui = new TUI(term, true, { widthSettleMs: 0 });
 	const body = new Container();
@@ -125,7 +125,6 @@ async function runRiverResize(name: string, options: HostOptions, duplicateBasel
 		expect(after.missing).toBe(0);
 		expect(after.duplicates).toBeLessThanOrEqual(duplicateBaseline);
 		expect(after.viewportBlanks).toBe(0);
-		expect(name).toBeTruthy();
 	} finally {
 		tui.stop();
 		await term.flush();
@@ -135,7 +134,7 @@ async function runRiverResize(name: string, options: HostOptions, duplicateBasel
 describe("long streaming rows across Herdr resize sequence", () => {
 	for (const [name, options, duplicateBaseline] of HOSTS) {
 		it(`keeps markers present and viewport full while host reflow duplicates stay at the dev baseline (${name})`, async () => {
-			await runRiverResize(name, options, duplicateBaseline);
+			await runRiverResize(options, duplicateBaseline);
 		});
 	}
 });

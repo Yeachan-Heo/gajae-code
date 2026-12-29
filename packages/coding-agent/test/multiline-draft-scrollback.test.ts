@@ -40,7 +40,7 @@ function streamMarkers(term: VirtualTerminal): number[] {
 		.map(Number);
 }
 
-async function setup(hostName: string, options: HostOptions) {
+async function setup(options: HostOptions) {
 	const term = new Host(100, 24, options);
 	const tui = new TUI(term, true, { widthSettleMs: 0 });
 	const chat = new Container();
@@ -86,14 +86,13 @@ async function setup(hostName: string, options: HostOptions) {
 			revision += 1n;
 			tui.setViewportOutputSource({ identity: "chat", revision });
 		},
-		hostName,
 	};
 }
 
 describe("multi-line draft scrollback", () => {
 	for (const [hostName, options] of HOSTS) {
 		it(`keeps 130 streamed rows once in order across multiline draft submit, clear, resize and exit (${hostName})`, async () => {
-			const { term, tui, editor, append, getSubmitted } = await setup(hostName, options);
+			const { term, tui, editor, append, getSubmitted } = await setup(options);
 			try {
 				tui.start();
 				await term.waitForRender();
@@ -128,7 +127,7 @@ describe("multi-line draft scrollback", () => {
 		});
 
 		it(`keeps 130 streamed rows once in order when exiting with the multiline draft still open (${hostName})`, async () => {
-			const { term, tui, append } = await setup(hostName, options);
+			const { term, tui, append } = await setup(options);
 			tui.start();
 			await term.waitForRender();
 			await append(130);
@@ -138,7 +137,6 @@ describe("multi-line draft scrollback", () => {
 			tui.stop();
 			await term.flush();
 			expect(streamMarkers(term)).toEqual(Array.from({ length: 130 }, (_, index) => index));
-			expect(hostName).toBeTruthy();
 		});
 	}
 });
