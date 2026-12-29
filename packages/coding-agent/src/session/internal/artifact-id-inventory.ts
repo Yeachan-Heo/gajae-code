@@ -61,6 +61,8 @@ async function scanLegacyDirectory(
 			if (
 				name.startsWith(".gjc-replace-cleanup-") ||
 				name.startsWith(".gjc-replace-receipt-pending-") ||
+				// Staging prepends a dot. Older pending basenames already contained a UUID.
+				name.startsWith("..gjc-replace-receipt-pending-") ||
 				name.startsWith("..gjc-replace-receipt-pending.") ||
 				name.startsWith("..gjc-replace-cleanup-")
 			)

@@ -61,6 +61,7 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
 			const store = openStore();
 			seedTranscript(store, lines(header));
 			const payload = createPayload(store);
+			const uuid = "00000000-0000-4000-8000-000000000000";
 			const receiptEntries = [
 				{ kind: "leaf", name: ".gjc-replace-cleanup-1-2.json" },
 				{ kind: "leaf", name: ".gjc-replace-cleanup-1-2-receipt-3-4.json" },
@@ -68,10 +69,8 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
 				{ kind: "link", name: ".gjc-replace-cleanup-malformed" },
 				{ kind: "link", name: ".gjc-replace-receipt-pending-malformed" },
 				{ kind: "leaf", name: "..gjc-replace-cleanup-1-2.json.interrupted.staging" },
-				{
-					kind: "leaf",
-					name: "..gjc-replace-receipt-pending.00000000-0000-4000-8000-000000000000.staging",
-				},
+				{ kind: "leaf", name: `..gjc-replace-receipt-pending.${uuid}.staging` },
+				{ kind: "leaf", name: `..gjc-replace-receipt-pending-${uuid}.json.${uuid}.staging` },
 			] as const;
 			for (const dir of [store.dir, payload]) {
 				for (const { kind, name: entryName } of receiptEntries) {
