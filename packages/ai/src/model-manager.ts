@@ -85,6 +85,12 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	/** Credential-and-endpoint identity required to reuse dynamic catalog IDs. */
 	cacheDynamicModelProvenance?: string;
 	/**
+	 * Prior discovery identity that may serve its same-context cache row only as a
+	 * stale fallback when a refresh fails. It is never admitted as current or
+	 * persisted under the new provenance.
+	 */
+	staleFallbackCacheDynamicModelProvenance?: string;
+	/**
 	 * Whether GitHub Copilot discovery is using an OAuth subscription credential.
 	 * Subscription inventories require a fresh bound snapshot on offline reads;
 	 * API-key credentials may serve an expired cache from the same credential.
@@ -590,6 +596,9 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 				(options.cacheDynamicModelProvenance === undefined
 					? latestCache !== null && latestCache.dynamicModelIds === undefined
 					: cacheRowMatchesBoundDynamicProvenance(latestCache, options.cacheDynamicModelProvenance));
+			const latestCacheMatchesStaleFallback =
+				cacheRowHasWithdrawalEvidence(latestCache) &&
+				cacheRowMatchesBoundDynamicProvenance(latestCache, options.staleFallbackCacheDynamicModelProvenance);
 			const latestCacheIsLegacy =
 				cache?.dynamicModelIds === undefined && latestCache !== null && latestCache.dynamicModelIds === undefined;
 			// An unbound context (the provider supplies no dynamic provenance) has no
@@ -622,7 +631,8 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			const fallbackCacheRetainsWithdrawals =
 				options.cacheDynamicModelProvenance !== undefined && latestCacheMatchesCurrentContext && latestCache?.fresh;
 			const fallbackCacheModels =
-				(latestCacheMatchesCurrentContext || latestCacheServesLegacyRow) && latestCache !== null
+				(latestCacheMatchesCurrentContext || latestCacheServesLegacyRow || latestCacheMatchesStaleFallback) &&
+				latestCache !== null
 					? normalizeModelList<TApi>(latestCache.models)
 					: [];
 			// A failed explicit online refresh may still apply withdrawals retained by
@@ -638,7 +648,8 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 				fallbackApprovedDynamicModelIds,
 			);
 			fallbackSnapshotRejected =
-				latestCache === null || (!latestCacheMatchesCurrentContext && !latestCacheServesLegacyRow);
+				latestCache === null ||
+				(!latestCacheMatchesCurrentContext && !latestCacheServesLegacyRow && !latestCacheMatchesStaleFallback);
 			// A concurrent writer can win the conditional cache update after our
 			// reread. Re-read the winner and apply its model list and withdrawal
 			// evidence together; if the winner cannot be verified, fail closed.
@@ -649,13 +660,19 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 					(options.cacheDynamicModelProvenance === undefined
 						? winner !== null && winner.dynamicModelIds === undefined
 						: cacheRowMatchesBoundDynamicProvenance(winner, options.cacheDynamicModelProvenance));
+				const winnerMatchesStaleFallback =
+					cacheRowHasWithdrawalEvidence(winner) &&
+					cacheRowMatchesBoundDynamicProvenance(winner, options.staleFallbackCacheDynamicModelProvenance);
 				const winnerIsLegacy =
 					cache?.dynamicModelIds === undefined && winner !== null && winner.dynamicModelIds === undefined;
 				const winnerServesLegacyRow =
 					winnerIsLegacy &&
 					options.cacheDynamicModelProvenance === undefined &&
 					cacheRowHasWithdrawalEvidence(winner);
-				if (winner !== null && (winnerMatchesCurrentContext || winnerServesLegacyRow)) {
+				if (
+					winner !== null &&
+					(winnerMatchesCurrentContext || winnerServesLegacyRow || winnerMatchesStaleFallback)
+				) {
 					fallbackWithheldModelIds =
 						options.cacheDynamicModelProvenance !== undefined && winnerMatchesCurrentContext && winner.fresh
 							? winner.withheldModelIds
