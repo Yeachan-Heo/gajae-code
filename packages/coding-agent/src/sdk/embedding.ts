@@ -7,6 +7,7 @@ import { resumeManagedSpillDeletion } from "../session/internal/managed-session-
 import {
 	buildSessionContext,
 	type FileEntry,
+	type ForkPublication,
 	migrateSessionEntries,
 	RESUME_TRANSCRIPT_MAX_BYTES,
 	type RestartSeedProjectionPolicy,
@@ -468,6 +469,18 @@ export function isEmbeddedWriteUncertain(
 	session: Pick<CreateAgentSessionResult["session"], "sessionManager">,
 ): boolean {
 	return session.sessionManager.hasUncertainTranscriptWrite();
+}
+
+/** Roll back an unpublished fork only after releasing its writer and undoing its catalog entry. */
+export async function deleteEmbeddedFork(
+	publication: ForkPublication,
+	owner: { readonly surface: SessionOwnerSurface },
+): Promise<void> {
+	const { file, sessionId, identity } = publication;
+	if (!sessionId || !identity) throw new SessionDeleteVerificationError("identity", "Missing fork publication evidence");
+	const ownership = embeddedOwnership(owner);
+	if (publication.managed) return SessionManager.deleteManagedCandidate(file, ownership, sessionId, { ...identity });
+	return SessionManager.deleteExplicitCandidate(file, ownership, sessionId, { ...identity });
 }
 
 /**
