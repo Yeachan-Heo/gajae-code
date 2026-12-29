@@ -831,6 +831,7 @@ export class Markdown implements Component {
 		this.#disposed = true;
 		this.#clearStaleThrottleTimer();
 		this.#currentParse = undefined;
+		this.#originalParse = undefined;
 		this.#streamPrefix = undefined;
 		this.#rejectedParseKey = undefined;
 		this.#disposeDynamicFiguresFrom(0);
@@ -999,6 +1000,7 @@ export class Markdown implements Component {
 		// Don't render anything if there's no actual text
 		if (!this.#text || this.#text.trim() === "") {
 			this.#currentParse = undefined;
+			this.#originalParse = undefined;
 			this.#streamPrefix = undefined;
 			this.#mayHaveDynamicSvgFigures = false;
 			this.#svgFenceDetectionPending = false;
@@ -1059,6 +1061,7 @@ export class Markdown implements Component {
 			this.#cachedImageProtocol = TERMINAL.imageProtocol;
 			this.#cachedLinkContextKey = linkContextKey;
 			if (!this.#streaming || this.#currentParse?.source !== normalizedText) this.#currentParse = undefined;
+			if (!this.#streaming || this.#originalParse?.source !== renderedText) this.#originalParse = undefined;
 			this.#streamPrefix = undefined;
 			return { lines, spans: cached.anchorSpans };
 		}
@@ -1115,6 +1118,7 @@ export class Markdown implements Component {
 				if (this.#streaming && this.#text === renderedText) {
 					this.#currentParse = { source: normalizedText, tokens };
 				}
+				this.#originalParse = undefined;
 				const originalCode = new Map<Token, string>();
 				if (copyEnabled) pairOriginalCode(tailTokens, tailTokens, originalCode);
 				this.#nextDynamicFigureIndex = 0;
@@ -1180,12 +1184,20 @@ export class Markdown implements Component {
 			// render tokens. It is used only as local row source or a one-row token copy.
 			let originalTokens = tokens;
 			if (copyEnabled && renderedText !== normalizedText) {
-				if (this.#originalParse?.source !== renderedText) {
+				if (this.#originalParse?.source === renderedText) {
+					originalTokens = this.#originalParse.tokens;
+					if (!this.#streaming) this.#originalParse = undefined;
+				} else {
 					__markdownPerfCounters.lexerInvocations += 1;
 					__markdownPerfCounters.lexedBytes += renderedText.length;
-					this.#originalParse = { source: renderedText, tokens: markdownParser.lexer(renderedText) };
+					originalTokens = markdownParser.lexer(renderedText);
+					this.#originalParse =
+						this.#streaming && this.#text === renderedText
+							? { source: renderedText, tokens: originalTokens }
+							: undefined;
 				}
-				originalTokens = this.#originalParse.tokens;
+			} else {
+				this.#originalParse = undefined;
 			}
 			// Original code text for code blocks at any depth (inside quotes and lists too).
 			const originalCode = new Map<Token, string>();
@@ -1242,6 +1254,7 @@ export class Markdown implements Component {
 		}
 		if (!this.#streaming || this.#text !== renderedText) {
 			this.#currentParse = undefined;
+			this.#originalParse = undefined;
 			this.#streamPrefix = undefined;
 		} else if (
 			this.#mayHaveDynamicSvgFigures ||
@@ -1624,8 +1637,10 @@ export class Markdown implements Component {
 		// Add margins and background to each wrapped line
 		const leftMargin = padding(this.#paddingX);
 		const rightMargin = padding(this.#paddingX);
+		const marginWidth = leftMargin.length + rightMargin.length;
 		const bgFn = this.#defaultTextStyle?.bgColor;
 		const contentLines: string[] = [];
+		let quoteBorderWidth: number | undefined;
 
 		for (let index = 0; index < wrappedLines.length; index++) {
 			const line = wrappedLines[index]!;
@@ -1638,7 +1653,11 @@ export class Markdown implements Component {
 			// Renderer hints never leave the component; the row annotation sits
 			// before the right margin/padding so callers' trimEnd() still trims it.
 			const content = stripCopyHints(line);
+			const measured = visibleWidth(content);
 			const copy = wrappedCopyRows[index];
+			if (copy && copy.quoteDepth > 0 && quoteBorderWidth === undefined) {
+				quoteBorderWidth = visibleWidth(`${this.#theme.symbols.quoteBorder} `);
+			}
 			const annotated = copy
 				? annotateCopyRow(annotateCopyOrigin(content), CACHED_COPY_SOURCE_ID, {
 						token: copy.token,
@@ -1650,12 +1669,14 @@ export class Markdown implements Component {
 						...(copy.originalCode ? { originalCode: true } : {}),
 						joinGap: copy.joinGap,
 						contentStart: 0,
-						contentEnd: visibleWidth(content),
+						contentEnd: measured,
 						continuation: copy.continuation,
 						prefixColumns:
 							copy.codeRow === "content" && !copy.continuation
 								? copy.rowStart + this.#codeBlockIndent
-								: copy.quoteDepth * visibleWidth(`${this.#theme.symbols.quoteBorder} `),
+								: copy.quoteDepth > 0
+									? copy.quoteDepth * (quoteBorderWidth ?? 0)
+									: 0,
 						fence: copy.codeRow === "open" || copy.codeRow === "close",
 						quoteDepth: copy.quoteDepth,
 						...(copy.ranges === undefined ? {} : { ranges: copy.ranges }),
@@ -1663,11 +1684,8 @@ export class Markdown implements Component {
 					})
 				: content;
 			const lineWithMargins = leftMargin + annotated + rightMargin;
-			contentLines.push(
-				bgFn
-					? applyBackgroundToLine(lineWithMargins, width, bgFn)
-					: lineWithMargins + padding(Math.max(0, width - visibleWidth(lineWithMargins))),
-			);
+			const paddedLine = lineWithMargins + padding(Math.max(0, width - (measured + marginWidth)));
+			contentLines.push(bgFn ? bgFn(paddedLine) : paddedLine);
 		}
 
 		return { contentLines, wrappedSpans, tokenEndLine, tokenEndSrcOffset };

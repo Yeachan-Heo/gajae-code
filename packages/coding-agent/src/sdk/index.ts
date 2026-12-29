@@ -69,6 +69,7 @@ export {
 	 */
 	setSessionOwnershipNoticeSink,
 } from "../session/session-ownership";
+export { SessionDeleteVerificationError } from "../session/session-storage";
 export { ACP_BUILTIN_SLASH_COMMANDS, executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 export type { SlashCommandResult, SlashCommandRuntime } from "../slash-commands/types";
 export * from "./activity-controls";
@@ -119,6 +120,7 @@ export * as router from "./router";
 export * from "./routing-settings";
 export * from "./session";
 export * from "./session-directory";
+export { safeManagedCandidateSessionId } from "./session-readonly/scope";
 export * from "./settings-catalog";
 export * from "./side-conversation";
 export * from "./subsession-service";
