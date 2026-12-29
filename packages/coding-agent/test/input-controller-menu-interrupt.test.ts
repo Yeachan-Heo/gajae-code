@@ -72,6 +72,7 @@ type Harness = {
 	input: InputController;
 	events: EventController;
 	selectors: SelectorController;
+	clock: { now: () => number; advance: (ms: number) => void };
 	spies: {
 		abortCompaction: Mock<() => void>;
 		abortHandoff: Mock<() => void>;
@@ -166,7 +167,14 @@ function createHarness(interrupt: KeyId | KeyId[] = "escape", clear: KeyId | Key
 		ui: context.ui,
 		getRestoreComposer: () => context.restoreComposer,
 	});
-	const input = new InputController(ctx);
+	let clockNow = 1_000_000;
+	const clock = {
+		now: () => clockNow,
+		advance: (ms: number) => {
+			clockNow += ms;
+		},
+	};
+	const input = new InputController(ctx, { now: clock.now });
 	input.setupKeyHandlers();
 	const events = new EventController(ctx);
 	const selectors = new SelectorController(ctx);
@@ -182,6 +190,7 @@ function createHarness(interrupt: KeyId | KeyId[] = "escape", clear: KeyId | Key
 		input,
 		events,
 		selectors,
+		clock,
 		spies: {
 			abortCompaction,
 			abortHandoff,
@@ -411,6 +420,7 @@ describe("Ctrl+C clears autocomplete drafts while work runs", () => {
 			expect(h.editor.isShowingAutocomplete()).toBe(false);
 			expect(h.spies.abort).not.toHaveBeenCalled();
 
+			h.clock.advance(750);
 			h.terminal.sendInput("\x03");
 			expect(h.spies.abort).toHaveBeenCalledTimes(1);
 		} finally {
@@ -435,6 +445,7 @@ describe("Ctrl+C clears autocomplete drafts while work runs", () => {
 			expect(h.editor.isShowingAutocomplete()).toBe(false);
 			expect(h.spies.abort).not.toHaveBeenCalled();
 
+			h.clock.advance(750);
 			h.terminal.sendInput("\x03");
 			expect(h.spies.abort).toHaveBeenCalledTimes(1);
 		} finally {
@@ -497,6 +508,7 @@ describe("Ctrl+C clears autocomplete drafts while work runs", () => {
 				expect(h.editor.getText()).toBe("");
 				expect(h.editor.isShowingAutocomplete()).toBe(false);
 
+				h.clock.advance(750);
 				h.terminal.sendInput("\x03");
 				expect(h.spies.abort).toHaveBeenCalledTimes(1);
 			} finally {
@@ -1044,6 +1056,40 @@ describe("focused menus own interrupt before background work", () => {
 			}
 		});
 	}
+});
+
+describe("Legacy Ctrl+C repeat handling through the TUI", () => {
+	test("swallows legacy repeats after a draft clear and aborts after the onset window", () => {
+		const h = createHarness();
+		try {
+			h.ctx.clearEditor = () => {
+				h.editor.setText("");
+				h.ctx.pendingImages = [];
+			};
+			h.ctx.lastSigintTime = 0;
+			const shutdown = vi.fn(() => Promise.resolve());
+			h.ctx.shutdown = shutdown;
+			h.session.isStreaming = true;
+			h.editor.setText("draft message");
+
+			h.terminal.sendInput("\x03");
+			expect(h.editor.getText()).toBe("");
+			expect(h.spies.abort).not.toHaveBeenCalled();
+
+			h.clock.advance(40);
+			h.terminal.sendInput("\x03");
+			h.clock.advance(40);
+			h.terminal.sendInput("\x03");
+			expect(h.spies.abort).not.toHaveBeenCalled();
+			expect(shutdown).not.toHaveBeenCalled();
+
+			h.clock.advance(750);
+			h.terminal.sendInput("\x03");
+			expect(h.spies.abort).toHaveBeenCalledTimes(1);
+		} finally {
+			h.close();
+		}
+	});
 });
 
 describe("Kitty Ctrl+C draft clearing through the TUI", () => {

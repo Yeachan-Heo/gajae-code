@@ -240,7 +240,7 @@ Primary cancellation inputs:
 - `Escape` during active stream loader: restores queued messages to editor and aborts agent.
 - `Escape` during bash/python execution: aborts running command.
 - `Escape` during auto-compaction/retry: invokes dedicated abort methods through temporary escape handlers.
-- `Ctrl+C` with a focused composer draft while work runs: clear the draft (closing autocomplete and discarding pending completion results) only; empty composer while work runs: abort work; idle single press: clear editor; double press within 500ms: shutdown.
+- `Ctrl+C` with a focused composer draft while work runs: clear the draft (closing autocomplete and discarding pending completion results) only; empty composer while work runs: abort work; idle single press: clear editor; double press within 500ms: shutdown. Legacy input without Kitty repeat metadata (including Windows Terminal) treats follow-up events within 700ms of a draft-clearing press, then 150ms continuation gaps, as the same hold; a longer gap is a new press and aborts. Typing or another key ends the hold.
 
 Cancellation is state-conditional; same key can mean abort, mode-exit, selector trigger, or no-op depending on runtime state.
 

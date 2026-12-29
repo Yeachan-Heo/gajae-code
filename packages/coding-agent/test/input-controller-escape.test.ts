@@ -353,6 +353,16 @@ function createContext(options: { interruptKeys?: string[]; clearKeys?: string[]
 	};
 }
 
+function createFakeClock(start = 10_000) {
+	let now = start;
+	return {
+		now: () => now,
+		advance: (ms: number) => {
+			now += ms;
+		},
+	};
+}
+
 describe("pending model switch submissions (#8340)", () => {
 	const sentinel = "pending-switch-sentinel";
 	let cleanup: (() => Promise<void>) | undefined;
@@ -1976,11 +1986,12 @@ describe("InputController escape behavior", () => {
 		});
 	}
 
-	it("clears the draft on the first quick Ctrl+C and aborts running work on the second without exiting", () => {
+	it("clears the draft on a Ctrl+C press and aborts running work on a deliberate second press without exiting", () => {
+		const clock = createFakeClock();
 		const { ctx, editor, inputListeners, spies } = createContext();
 		(ctx.session as { isStreaming: boolean }).isStreaming = true;
 		editor.setText("draft message");
-		const controller = new InputController(ctx);
+		const controller = new InputController(ctx, { now: clock.now });
 
 		controller.setupKeyHandlers();
 		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
@@ -1988,6 +1999,7 @@ describe("InputController escape behavior", () => {
 		expect(spies.abort).not.toHaveBeenCalled();
 		expect(spies.shutdown).not.toHaveBeenCalled();
 
+		clock.advance(750);
 		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
 		expect(spies.abort).toHaveBeenCalledTimes(1);
 		expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
@@ -1995,10 +2007,11 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("does not exit when work ends between a draft-clearing press and the next Ctrl+C", async () => {
+		const clock = createFakeClock();
 		const { ctx, editor, inputListeners, spies } = createContext();
 		(ctx.session as { isStreaming: boolean }).isStreaming = true;
 		editor.setText("draft message");
-		const controller = new InputController(ctx);
+		const controller = new InputController(ctx, { now: clock.now });
 
 		controller.setupKeyHandlers();
 		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
@@ -2006,6 +2019,7 @@ describe("InputController escape behavior", () => {
 		expect(ctx.lastSigintTime).toBe(0);
 
 		(ctx.session as { isStreaming: boolean }).isStreaming = false;
+		clock.advance(750);
 		const second = inputListeners[0]?.("\x03");
 		if (!second?.consume) editor.onClear?.();
 		await Bun.sleep(0);
@@ -2078,11 +2092,187 @@ describe("InputController escape behavior", () => {
 		}
 	});
 
+	describe("legacy Ctrl+C repeat handling", () => {
+		function setup(options?: { interruptKeys?: string[]; clearKeys?: string[] }) {
+			const clock = createFakeClock();
+			const harness = createContext(options);
+			(harness.ctx.session as { isStreaming: boolean }).isStreaming = true;
+			harness.editor.setText("draft message");
+			const controller = new InputController(harness.ctx, { now: clock.now });
+			controller.setupKeyHandlers();
+			return { ...harness, clock };
+		}
+
+		it("swallows a fast OS repeat burst and only aborts after a longer gap", () => {
+			const { clock, editor, inputListeners, spies } = setup();
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			for (let index = 0; index < 20; index++) {
+				clock.advance(30);
+				expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			}
+			expect(editor.getText()).toBe("");
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			expect(spies.abort).not.toHaveBeenCalled();
+			expect(spies.shutdown).not.toHaveBeenCalled();
+
+			clock.advance(151);
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.abort).toHaveBeenCalledTimes(1);
+			expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
+		});
+
+		it("accepts a slow OS initial repeat delay and slow repeat interval as one hold", () => {
+			const { clock, inputListeners, spies } = setup();
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+
+			clock.advance(650);
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			for (let index = 0; index < 3; index++) {
+				clock.advance(140);
+				expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			}
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			expect(spies.abort).not.toHaveBeenCalled();
+			expect(spies.shutdown).not.toHaveBeenCalled();
+		});
+
+		it("treats the onset and continuation bounds as exclusive new-press thresholds", () => {
+			const onset = setup();
+			expect(onset.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			onset.clock.advance(699);
+			expect(onset.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			onset.clock.advance(149);
+			expect(onset.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(onset.spies.abort).not.toHaveBeenCalled();
+
+			const onsetAtBoundary = setup();
+			expect(onsetAtBoundary.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			onsetAtBoundary.clock.advance(700);
+			expect(onsetAtBoundary.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(onsetAtBoundary.spies.abort).toHaveBeenCalledTimes(1);
+
+			const continuationAtBoundary = setup();
+			expect(continuationAtBoundary.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			continuationAtBoundary.clock.advance(30);
+			expect(continuationAtBoundary.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			continuationAtBoundary.clock.advance(150);
+			expect(continuationAtBoundary.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(continuationAtBoundary.spies.abort).toHaveBeenCalledTimes(1);
+		});
+
+		it("aborts on a deliberate second press after the onset window", () => {
+			const { clock, inputListeners, spies } = setup();
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			expect(spies.abort).not.toHaveBeenCalled();
+
+			clock.advance(750);
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			expect(spies.abort).toHaveBeenCalledTimes(1);
+			expect(spies.shutdown).not.toHaveBeenCalled();
+		});
+
+		it("does not roll the onset window so repeated deliberate presses reach the abort", () => {
+			const { clock, inputListeners, spies } = setup();
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+
+			clock.advance(400);
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.abort).not.toHaveBeenCalled();
+
+			clock.advance(400);
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.abort).toHaveBeenCalledTimes(1);
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+		});
+
+		it("swallows a hammered legacy hold without aborting", () => {
+			const { clock, inputListeners, spies } = setup();
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			for (let index = 0; index < 200; index++) {
+				clock.advance(10);
+				expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			}
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			expect(spies.abort).not.toHaveBeenCalled();
+			expect(spies.shutdown).not.toHaveBeenCalled();
+		});
+
+		it("ends the hold when new text is typed or a different key is pressed", () => {
+			const typing = setup();
+			expect(typing.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(typing.inputListeners[0]?.("x")).toBeUndefined();
+			typing.editor.setText("x");
+			typing.clock.advance(20);
+			// A new press clears the newly typed draft instead of being swallowed as repeat.
+			expect(typing.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(typing.spies.clearEditor).toHaveBeenCalledTimes(2);
+			expect(typing.spies.abort).not.toHaveBeenCalled();
+
+			const otherKey = setup();
+			expect(otherKey.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(otherKey.inputListeners[0]?.("\t")).toBeUndefined();
+			otherKey.clock.advance(20);
+			expect(otherKey.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(otherKey.spies.abort).toHaveBeenCalledTimes(1);
+			expect(otherKey.spies.clearEditor).toHaveBeenCalledTimes(1);
+		});
+
+		it("does not arm the legacy hold when Kitty key metadata is active", () => {
+			setKittyProtocolActive(true);
+			try {
+				const { inputListeners, spies } = setup();
+				const press = "\x1b[99;5u";
+				expect(inputListeners[0]?.(press)).toEqual({ consume: true });
+				expect(inputListeners[0]?.(press)).toEqual({ consume: true });
+				expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+				expect(spies.abort).toHaveBeenCalledTimes(1);
+			} finally {
+				setKittyProtocolActive(false);
+			}
+		});
+
+		it("keeps the legacy hold policy under Windows Terminal style input", () => {
+			const saved = {
+				WT_SESSION: process.env.WT_SESSION,
+				SSH_CONNECTION: process.env.SSH_CONNECTION,
+				SSH_CLIENT: process.env.SSH_CLIENT,
+				SSH_TTY: process.env.SSH_TTY,
+			};
+			process.env.WT_SESSION = "gjc-test";
+			delete process.env.SSH_CONNECTION;
+			delete process.env.SSH_CLIENT;
+			delete process.env.SSH_TTY;
+			try {
+				const { clock, inputListeners, spies } = setup();
+				expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+				clock.advance(45);
+				expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+				clock.advance(45);
+				expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+				expect(spies.abort).not.toHaveBeenCalled();
+				clock.advance(750);
+				expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+				expect(spies.abort).toHaveBeenCalledTimes(1);
+			} finally {
+				for (const [key, value] of Object.entries(saved)) {
+					if (value === undefined) delete process.env[key];
+					else process.env[key] = value;
+				}
+			}
+		});
+	});
+
 	it("clears a draft on remapped and multiple clear bindings while work runs", () => {
+		const clock = createFakeClock();
 		const { ctx, editor, inputListeners, spies } = createContext({ clearKeys: ["ctrl+x", "ctrl+c"] });
 		(ctx.session as { isStreaming: boolean }).isStreaming = true;
 		editor.setText("draft message");
-		const controller = new InputController(ctx);
+		const controller = new InputController(ctx, { now: clock.now });
 
 		controller.setupKeyHandlers();
 		expect(inputListeners[0]?.("\x18")).toEqual({ consume: true });
@@ -2092,23 +2282,26 @@ describe("InputController escape behavior", () => {
 		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
 		expect(spies.clearEditor).toHaveBeenCalledTimes(2);
 		expect(spies.abort).not.toHaveBeenCalled();
+		clock.advance(750);
 		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
 		expect(spies.abort).toHaveBeenCalledTimes(1);
 	});
 
 	it("gives a key bound to both app.clear and app.interrupt clear precedence over the draft and work", () => {
+		const clock = createFakeClock();
 		const { ctx, editor, inputListeners, spies } = createContext({
 			interruptKeys: ["escape", "ctrl+c"],
 			clearKeys: ["ctrl+c"],
 		});
 		(ctx.session as { isStreaming: boolean }).isStreaming = true;
 		editor.setText("draft message");
-		const controller = new InputController(ctx);
+		const controller = new InputController(ctx, { now: clock.now });
 
 		controller.setupKeyHandlers();
 		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
 		expect(spies.clearEditor).toHaveBeenCalledTimes(1);
 		expect(spies.abort).not.toHaveBeenCalled();
+		clock.advance(750);
 		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
 		expect(spies.abort).toHaveBeenCalledTimes(1);
 	});
@@ -2128,11 +2321,12 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("clears a draft with autocomplete showing while work runs, then aborts on the next Ctrl+C", () => {
+		const clock = createFakeClock();
 		const { ctx, editor, inputListeners, spies } = createContext();
 		(ctx.session as { isStreaming: boolean }).isStreaming = true;
 		editor.setText("Inspect this #");
 		editor.isShowingAutocomplete.mockReturnValue(true);
-		const controller = new InputController(ctx);
+		const controller = new InputController(ctx, { now: clock.now });
 
 		controller.setupKeyHandlers();
 		// Autocomplete belongs to the composer: clear wins over abort and leaves the draft empty.
@@ -2141,6 +2335,7 @@ describe("InputController escape behavior", () => {
 		expect(editor.getText()).toBe("");
 		expect(spies.abort).not.toHaveBeenCalled();
 		// The next press sees an empty composer and retains the work-abort path.
+		clock.advance(750);
 		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
 		expect(spies.abort).toHaveBeenCalledTimes(1);
 	});
