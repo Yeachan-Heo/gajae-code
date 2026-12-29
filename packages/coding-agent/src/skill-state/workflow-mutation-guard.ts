@@ -144,6 +144,10 @@ const BASH_FIND_MUTATING_EXECUTABLES = new Set([
 	"touch",
 	"ln",
 ]);
+const BASH_ARCHIVE_COMMAND_RE = new RegExp(
+	`(?:^|[;&|(\\n])\\s*(?:(?:if|then|else|elif|do|in|while|until)\\s+)*(?:!\\s+)?(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(tar|bsdtar|gtar|unzip|7z|7za|7zz|7zr|unrar|cpio)\\b((?:'[^']*'|"(?:\\\\.|[^"\\\\])*"|\\\\.|[^'";&|()\\n\\\\])*)`,
+	"gi",
+);
 /** A directory change retargets every later relative path in the same shell command. */
 const BASH_CWD_CHANGE_COMMAND_RE = new RegExp(
 	`(?:^|[;&|(\\n])\\s*(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(?:cd|pushd|popd)\\b`,
@@ -817,6 +821,11 @@ function extractFindMutationTargets(
 			targets.unknown = true;
 			mutating = true;
 		} else if (BASH_FIND_MUTATING_EXECUTABLES.has(executable)) {
+			// A recognized mutator action can carry its own explicit destination
+			// (`find /usr -exec rm -rf .gjc/...`). Scan its operands instead of
+			// trusting only the find traversal roots.
+			const nested = extractBashTargets({ command: execLine }, depth + 1, perlStartupConfigured);
+			mergeExtractedTargets(targets, nested);
 			mutating = true;
 		} else if (depth >= 2) {
 			targets.explicitMutation = true;
@@ -867,6 +876,383 @@ function extractFindMutationTargets(
 	for (const root of roots) {
 		addPath(targets, root);
 		addRecursivePath(targets, root);
+	}
+}
+
+interface ArchiveDestination {
+	raw: string;
+	value: string;
+}
+
+function recordArchiveExtractionTargets(
+	targets: ExtractedTargets,
+	destinations: readonly ArchiveDestination[],
+	malformed: boolean,
+): void {
+	targets.explicitMutation = true;
+	if (malformed) targets.unknown = true;
+	if (destinations.length === 0) {
+		addPath(targets, ".");
+		addRecursivePath(targets, ".");
+		return;
+	}
+	for (const destination of destinations) {
+		if (hasUnresolvedShellExpansion(destination.raw)) targets.unresolved = true;
+		const value = cleanShellWord(destination.value);
+		if (!value) {
+			targets.unknown = true;
+			continue;
+		}
+		addPath(targets, value);
+		addRecursivePath(targets, value);
+	}
+}
+
+function extractTarArchiveTargets(argsText: string, targets: ExtractedTargets): void {
+	const tokens = shellWords(argsText);
+	const destinations: ArchiveDestination[] = [];
+	const shortArgOptions = new Set(["b", "C", "f", "F", "g", "H", "I", "K", "L", "N", "T", "V", "X"]);
+	const longArgOptions = new Set([
+		"blocking-factor",
+		"directory",
+		"file",
+		"files-from",
+		"exclude-from",
+		"format",
+		"info-script",
+		"new-volume-script",
+		"listed-incremental",
+		"use-compress-program",
+		"starting-file",
+		"tape-length",
+		"newer",
+		"after-date",
+		"label",
+		"warning",
+	]);
+	let extracting = false;
+	let listing = false;
+	let comparing = false;
+	let toStdout = false;
+	let toCommand = false;
+	let malformed = false;
+	let optionsEnded = false;
+	let index = 0;
+	while (index < tokens.length) {
+		const rawToken = tokens[index] ?? "";
+		const cleanedToken = cleanShellWord(rawToken);
+		index++;
+		if (!cleanedToken) continue;
+		if (!optionsEnded && cleanedToken === "--") {
+			optionsEnded = true;
+			continue;
+		}
+		const oldStyle = !optionsEnded && index === 1 && !rawToken.startsWith("-") && /^[A-Za-z]+$/.test(cleanedToken);
+		if (optionsEnded || (!oldStyle && !cleanedToken.startsWith("-"))) continue;
+		if (!oldStyle && cleanedToken.startsWith("--")) {
+			const equalsIndex = cleanedToken.indexOf("=");
+			const name = equalsIndex === -1 ? cleanedToken.slice(2) : cleanedToken.slice(2, equalsIndex);
+			const inlineValue = equalsIndex === -1 ? undefined : cleanedToken.slice(equalsIndex + 1);
+			if (name === "extract" || name === "get") extracting = true;
+			else if (name === "list" || name === "test-label") listing = true;
+			else if (name === "diff" || name === "compare") comparing = true;
+			else if (name === "to-stdout") toStdout = true;
+			else if (name === "to-command") toCommand = true;
+			else if (name === "checkpoint-action" && inlineValue?.includes("exec")) toCommand = true;
+			else if (name === "directory") {
+				if (inlineValue !== undefined) {
+					destinations.push({ raw: rawToken, value: cleanShellWord(inlineValue) });
+				} else if (index < tokens.length) {
+					const valueToken = tokens[index] ?? "";
+					index++;
+					destinations.push({ raw: valueToken, value: cleanShellWord(valueToken) });
+				} else malformed = true;
+			} else if (longArgOptions.has(name) && inlineValue === undefined && index < tokens.length) {
+				index++;
+			}
+			continue;
+		}
+		const chars = oldStyle ? cleanedToken : cleanedToken.slice(1);
+		for (let offset = 0; offset < chars.length; offset++) {
+			const letter = chars[offset] as string;
+			if (letter === "x") {
+				extracting = true;
+				continue;
+			}
+			if (letter === "t") {
+				listing = true;
+				continue;
+			}
+			if (letter === "d") {
+				comparing = true;
+				continue;
+			}
+			if (letter === "O") {
+				toStdout = true;
+				continue;
+			}
+			if (!shortArgOptions.has(letter)) continue;
+			const rest = chars.slice(offset + 1);
+			let valueRaw: string;
+			if (rest.length > 0) valueRaw = rest;
+			else if (index < tokens.length) {
+				valueRaw = tokens[index] ?? "";
+				index++;
+			} else {
+				malformed = true;
+				break;
+			}
+			if (letter === "C") destinations.push({ raw: valueRaw, value: cleanShellWord(valueRaw) });
+			break;
+		}
+	}
+	if (!extracting || listing || comparing) return;
+	if (toCommand) {
+		targets.explicitMutation = true;
+		targets.unknown = true;
+		return;
+	}
+	if (toStdout) return;
+	recordArchiveExtractionTargets(targets, destinations, malformed);
+}
+
+function extractUnzipArchiveTargets(argsText: string, targets: ExtractedTargets): void {
+	const tokens = shellWords(argsText);
+	const destinations: ArchiveDestination[] = [];
+	let readOnly = false;
+	let malformed = false;
+	let optionsEnded = false;
+	let operandCount = 0;
+	for (let index = 0; index < tokens.length; index++) {
+		const rawToken = tokens[index] ?? "";
+		const cleanedToken = cleanShellWord(rawToken);
+		if (!cleanedToken) continue;
+		if (!optionsEnded && cleanedToken === "--") {
+			optionsEnded = true;
+			continue;
+		}
+		if (optionsEnded || !cleanedToken.startsWith("-") || cleanedToken === "-") {
+			operandCount++;
+			continue;
+		}
+		const chars = cleanedToken.slice(1);
+		for (let offset = 0; offset < chars.length; offset++) {
+			const letter = chars[offset] as string;
+			if (letter === "d") {
+				const rest = chars.slice(offset + 1);
+				let valueRaw: string;
+				if (rest.length > 0) valueRaw = rest;
+				else if (index + 1 < tokens.length) {
+					index++;
+					valueRaw = tokens[index] ?? "";
+				} else {
+					malformed = true;
+					break;
+				}
+				const normalizedRaw = valueRaw.replace(/^=/, "");
+				const value = cleanShellWord(normalizedRaw);
+				if (!value) {
+					malformed = true;
+					break;
+				}
+				destinations.push({ raw: normalizedRaw, value });
+				break;
+			}
+			if (letter === "P") {
+				if (offset + 1 >= chars.length) {
+					if (index + 1 < tokens.length) index++;
+					else malformed = true;
+				}
+				break;
+			}
+			if (letter === "x") {
+				optionsEnded = true;
+				break;
+			}
+			if (letter === "l" || letter === "t" || letter === "p" || letter === "c" || letter === "v" || letter === "Z") {
+				readOnly = true;
+			}
+		}
+	}
+	if (readOnly || operandCount === 0) return;
+	recordArchiveExtractionTargets(targets, destinations, malformed);
+}
+
+function extract7zArchiveTargets(argsText: string, targets: ExtractedTargets): void {
+	const tokens = shellWords(argsText);
+	const destinations: ArchiveDestination[] = [];
+	let command: string | undefined;
+	let operandCount = 0;
+	let toStdout = false;
+	let malformed = false;
+	let optionsEnded = false;
+	for (const rawToken of tokens) {
+		const cleanedToken = cleanShellWord(rawToken);
+		if (!cleanedToken) continue;
+		if (!optionsEnded && cleanedToken === "--") {
+			optionsEnded = true;
+			continue;
+		}
+		if (!optionsEnded && cleanedToken.startsWith("-") && cleanedToken !== "-") {
+			const switchName = cleanedToken.toLowerCase();
+			if (switchName === "-so") {
+				toStdout = true;
+				continue;
+			}
+			if (switchName === "-o") {
+				malformed = true;
+				continue;
+			}
+			if (switchName.startsWith("-o")) {
+				const value = cleanShellWord(cleanedToken.slice(2).replace(/^=/, ""));
+				if (!value) malformed = true;
+				else destinations.push({ raw: rawToken, value });
+			}
+			continue;
+		}
+		if (command === undefined) {
+			command = cleanedToken.toLowerCase();
+			continue;
+		}
+		operandCount++;
+	}
+	if (command !== "x" && command !== "e") return;
+	if (toStdout || operandCount === 0) return;
+	recordArchiveExtractionTargets(targets, destinations, malformed);
+}
+
+function extractUnrarArchiveTargets(argsText: string, targets: ExtractedTargets): void {
+	const tokens = shellWords(argsText);
+	let command: string | undefined;
+	const operands: ArchiveDestination[] = [];
+	let optionsEnded = false;
+	for (const rawToken of tokens) {
+		const cleanedToken = cleanShellWord(rawToken);
+		if (!cleanedToken) continue;
+		if (!optionsEnded && cleanedToken === "--") {
+			optionsEnded = true;
+			continue;
+		}
+		if (!optionsEnded && cleanedToken.startsWith("-") && cleanedToken !== "-") continue;
+		if (command === undefined) {
+			command = cleanedToken.toLowerCase();
+			continue;
+		}
+		operands.push({ raw: rawToken, value: cleanedToken });
+	}
+	if (command !== "x" && command !== "e") return;
+	if (operands.length === 0) return;
+	const destination = operands.at(-1);
+	if (destination && (destination.value.endsWith("/") || destination.value.endsWith("\\"))) {
+		recordArchiveExtractionTargets(targets, [destination], false);
+		return;
+	}
+	recordArchiveExtractionTargets(targets, [], false);
+}
+
+function extractCpioArchiveTargets(argsText: string, targets: ExtractedTargets): void {
+	const tokens = shellWords(argsText);
+	const destinations: ArchiveDestination[] = [];
+	const operands: ArchiveDestination[] = [];
+	let extracting = false;
+	let listing = false;
+	let passing = false;
+	let toStdout = false;
+	let malformed = false;
+	let optionsEnded = false;
+	for (let index = 0; index < tokens.length; index++) {
+		const rawToken = tokens[index] ?? "";
+		const cleanedToken = cleanShellWord(rawToken);
+		if (!cleanedToken) continue;
+		if (!optionsEnded && cleanedToken === "--") {
+			optionsEnded = true;
+			continue;
+		}
+		if (!optionsEnded && cleanedToken.startsWith("--")) {
+			const equalsIndex = cleanedToken.indexOf("=");
+			const name = equalsIndex === -1 ? cleanedToken.slice(2) : cleanedToken.slice(2, equalsIndex);
+			const inlineValue = equalsIndex === -1 ? undefined : cleanedToken.slice(equalsIndex + 1);
+			if (name === "extract") extracting = true;
+			else if (name === "list") listing = true;
+			else if (name === "to-stdout") toStdout = true;
+			else if (name === "pass-through") passing = true;
+			else if (name === "directory") {
+				if (inlineValue !== undefined) destinations.push({ raw: rawToken, value: cleanShellWord(inlineValue) });
+				else if (index + 1 < tokens.length) {
+					index++;
+					const valueToken = tokens[index] ?? "";
+					destinations.push({ raw: valueToken, value: cleanShellWord(valueToken) });
+				} else malformed = true;
+			}
+			continue;
+		}
+		if (!optionsEnded && cleanedToken.startsWith("-") && cleanedToken !== "-") {
+			const chars = cleanedToken.slice(1);
+			for (let offset = 0; offset < chars.length; offset++) {
+				const letter = chars[offset] as string;
+				if (letter === "i") extracting = true;
+				else if (letter === "t") listing = true;
+				else if (letter === "p") passing = true;
+				else if (letter === "D") {
+					const rest = chars.slice(offset + 1);
+					let valueRaw: string;
+					if (rest.length > 0) valueRaw = rest;
+					else if (index + 1 < tokens.length) {
+						index++;
+						valueRaw = tokens[index] ?? "";
+					} else {
+						malformed = true;
+						break;
+					}
+					const value = cleanShellWord(valueRaw);
+					if (!value) malformed = true;
+					else destinations.push({ raw: valueRaw, value });
+					break;
+				}
+			}
+			continue;
+		}
+		operands.push({ raw: rawToken, value: cleanedToken });
+	}
+	if (listing || toStdout || (!extracting && !passing)) return;
+	if (extracting) {
+		recordArchiveExtractionTargets(targets, destinations, malformed);
+		return;
+	}
+	if (operands.length === 0) return;
+	recordArchiveExtractionTargets(targets, operands, malformed);
+}
+
+function extractArchiveExtractionTargets(executable: string, argsText: string, targets: ExtractedTargets): void {
+	switch (executable) {
+		case "tar":
+		case "bsdtar":
+		case "gtar":
+			extractTarArchiveTargets(argsText, targets);
+			return;
+		case "unzip":
+			extractUnzipArchiveTargets(argsText, targets);
+			return;
+		case "7z":
+		case "7za":
+		case "7zz":
+		case "7zr":
+			extract7zArchiveTargets(argsText, targets);
+			return;
+		case "unrar":
+			extractUnrarArchiveTargets(argsText, targets);
+			return;
+		case "cpio":
+			extractCpioArchiveTargets(argsText, targets);
+			return;
+	}
+}
+
+function collectArchiveExtractionWrites(command: string, targets: ExtractedTargets): void {
+	for (const match of command.matchAll(BASH_ARCHIVE_COMMAND_RE)) {
+		const matchIndex = match.index ?? 0;
+		if (!shellSyntaxPosition(command, matchIndex)) continue;
+		extractArchiveExtractionTargets((match[1] ?? "").toLowerCase(), match[2] ?? "", targets);
 	}
 }
 
@@ -4756,6 +5142,7 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		if (!extractedTarget) targets.unknown = true;
 	}
 	collectFindMutationWrites(heredoc.masked, targets, depth, perlStartupConfigured);
+	collectArchiveExtractionWrites(heredoc.masked, targets);
 	// `sed w file` and `s///w file` write without `-i`. `awk 'print > "file"'`
 	// writes inside the program, which is not a shell redirection.
 	collectInterpreterOneLinerWrites(heredoc.masked, targets, depth, perlStartupConfigured);
