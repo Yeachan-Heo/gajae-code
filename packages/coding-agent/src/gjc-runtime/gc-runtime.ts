@@ -41,6 +41,7 @@ import {
 	listCanonicalBlobs,
 	removeCanonicalBlob,
 } from "../session/blob-store";
+import { LegacyArtifactGcFence } from "../session/internal/legacy-artifact-gc-fence";
 import type { ManagedGcSessionRetirementReceipt } from "../session/internal/managed-gc-retirement-codec";
 import {
 	discoverManagedGcSessionRetirementReceipts,
@@ -1029,7 +1030,10 @@ function summarizeGcDiskSurface(report: GcDiskSurfaceReport): void {
  * directories, so a huge but perfectly readable tree stays reclaimable instead
  * of being reported as unreadable.
  */
-async function measureGcDiskTree(root: string): Promise<{ bytes: number; partial: boolean; unreadable: boolean }> {
+async function measureGcDiskTree(
+	root: string,
+	fence?: LegacyArtifactGcFence,
+): Promise<{ bytes: number; partial: boolean; unreadable: boolean }> {
 	let bytes = 0;
 	let visited = 0;
 	let partial = false;
@@ -1048,6 +1052,7 @@ async function measureGcDiskTree(root: string): Promise<{ bytes: number; partial
 			continue;
 		}
 		for (const entry of entries) {
+			if (dir === root) fence?.observe(entry.name);
 			visited++;
 			const child = path.join(dir, entry.name);
 			if (entry.isSymbolicLink()) {
@@ -1191,6 +1196,7 @@ function markGcDiskEvidenceIncomplete(evidence: GcDiskEvidence, note: string): v
 
 /** One managed session transcript plus its sibling artifact directory. */
 interface GcDiskTranscript {
+	fence: LegacyArtifactGcFence;
 	sessionId: string;
 	path: string;
 	directory: string;
@@ -1275,8 +1281,10 @@ async function discoverGcDiskTranscripts(sessionsRoot: string, errors: GcDiskErr
 		evidence,
 		errors,
 		visit: async (transcriptPath, directory, stat) => {
-			const artifacts = await measureGcDiskTree(transcriptPath.slice(0, -".jsonl".length));
+			const fence = new LegacyArtifactGcFence();
+			const artifacts = await measureGcDiskTree(transcriptPath.slice(0, -".jsonl".length), fence);
 			transcripts.push({
+				fence,
 				sessionId: path.basename(transcriptPath, ".jsonl"),
 				path: transcriptPath,
 				directory,
@@ -1458,7 +1466,13 @@ async function runGcDiskSessions(input: {
 			if (item.record.action !== "would_reclaim") continue;
 			try {
 				const continuation = sessionRetirementContinuation(storage, surface.root, item.transcript.path, agentDir);
-				const probe = await probeSessionRetirement(storage, surface.root, item.transcript.path, continuation);
+				const probe = await probeSessionRetirement(
+					storage,
+					surface.root,
+					item.transcript.path,
+					item.transcript.fence,
+					continuation,
+				);
 				if (probe.kind === "retirable") {
 					if (probe.taskArtifactOwnerRetired) item.record.task_artifact_owner_retired = true;
 					if (probe.taskArtifactOwnerPayloadRetired) item.record.task_artifact_owner_payload_retired = true;
@@ -1514,7 +1528,13 @@ async function runGcDiskSessions(input: {
 		let outcome: SessionRetirementOutcome;
 		try {
 			const continuation = sessionRetirementContinuation(storage, surface.root, item.transcript.path, agentDir);
-			outcome = await retireSessionTranscript(storage, surface.root, item.transcript.path, continuation);
+			outcome = await retireSessionTranscript(
+				storage,
+				surface.root,
+				item.transcript.path,
+				item.transcript.fence,
+				continuation,
+			);
 		} catch (error) {
 			const message = gcDiskErrorText(error);
 			item.record.action = "reclaim_failed";
@@ -2091,7 +2111,8 @@ async function runGcDiskArtifacts(input: {
 				let formatProtection: { reason: string; withheld: boolean } | undefined;
 				let recheckRetention: (() => string | undefined) | undefined;
 				if (retained === undefined && entries.length > 0) {
-					const inspection = inspectSessionTranscriptFormatBounded(transcript.path);
+					for (const entry of entries) transcript.fence.observe(entry.name);
+					const inspection = inspectSessionTranscriptFormatBounded(transcript.path, transcript.fence);
 					if (inspection.kind === "supported") recheckRetention = inspection.recheck;
 					else formatProtection = { reason: inspection.reason, withheld: inspection.kind === "failed" };
 				}

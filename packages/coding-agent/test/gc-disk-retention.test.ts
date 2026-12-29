@@ -1282,6 +1282,85 @@ describe("gjc gc --disk (artifact namespace fence)", () => {
 			await fsp.rm(fixture.root, { recursive: true, force: true });
 		}
 	});
+
+	async function expectReaddirRace(mode: "initial" | "second" | "retirement", prune: boolean): Promise<void> {
+		const fixture = await makeTestRoot();
+		const realReaddir = fsp.readdir as unknown as (
+			dir: PathLike,
+			options?: { withFileTypes?: true },
+		) => Promise<Array<string | Dirent>>;
+		try {
+			const id = "shared-session";
+			const transcript = await writeSession(fixture, "repo-a", id, {
+				ageDays: mode === "second" ? 7 : 90,
+			});
+			const directory = await writeArtifacts(fixture, "repo-a", id, payload, 90);
+			const marker = path.join(directory, "artifact-generation");
+			if (mode === "initial") await Bun.write(marker, "initial issuance");
+			await writeSession(fixture, "repo-a", "newest", { ageDays: 0 });
+			const otherTranscript = await writeSession(fixture, "repo-b", id, { ageDays: 7 });
+			const otherDirectory = await writeArtifacts(fixture, "repo-b", id, payload, 90);
+			await writeSession(fixture, "repo-b", "newest", { ageDays: 0 });
+
+			const spy = spyOn(fsp, "readdir");
+			try {
+				let calls = 0;
+				spy.mockImplementation((async (dir: PathLike, options?: { withFileTypes?: true }) => {
+					if (path.resolve(String(dir)) !== directory) return await realReaddir(dir, options);
+					calls++;
+					if (mode === "second" && calls === 2) await Bun.write(marker, "late issuance");
+					if (mode === "retirement" && calls === 2) await fsp.rm(marker, { force: true });
+					const entries = await realReaddir(dir, options);
+					if (mode === "initial" && calls === 1) await fsp.rm(marker, { force: true });
+					if (mode === "second" && calls === 2) await fsp.rm(marker, { force: true });
+					if (mode === "retirement" && calls === 1) await Bun.write(marker, "late issuance");
+					return entries;
+				}) as unknown as typeof fsp.readdir);
+				const report = requireDisk(
+					await runDisk(fixture, prune ? ["--disk", "--prune", "--json"] : ["--disk", "--json"]),
+				);
+				const artifact = (file: string) => report.surfaces.artifacts.records.find(record => record.path === file);
+				const session = (transcriptPath: string) =>
+					report.surfaces.sessions.records.find(record => record.path === transcriptPath);
+
+				expect(calls).toBe(2);
+				expect(await Bun.file(marker).exists()).toBe(false);
+				expect(session(transcript)?.action).toBe("keep");
+				expect(artifact(path.join(directory, "3.bash.log"))).toMatchObject({
+					action: "keep",
+					reason: "artifact_namespace_present",
+				});
+				expect(await Bun.file(transcript).exists()).toBe(true);
+				expect(await Bun.file(path.join(directory, ".artifact-id-9")).exists()).toBe(true);
+				expect(await Bun.file(path.join(directory, "3.bash.log")).text()).toBe(payload["3.bash.log"]);
+
+				// A fence observed for one sibling must not protect the same session id in another project.
+				expect(session(otherTranscript)?.action).toBe("keep");
+				expect(artifact(path.join(otherDirectory, "3.bash.log"))?.action).toBe(
+					prune ? "reclaimed" : "would_reclaim",
+				);
+				expect(await Bun.file(otherTranscript).exists()).toBe(true);
+				expect(await Bun.file(path.join(otherDirectory, ".artifact-id-9")).exists()).toBe(true);
+				expect(await Bun.file(path.join(otherDirectory, "3.bash.log")).exists()).toBe(!prune);
+			} finally {
+				spy.mockRestore();
+			}
+		} finally {
+			await fsp.rm(fixture.root, { recursive: true, force: true });
+		}
+	}
+
+	test.serial("keeps the session when the marker is only observed in the initial measurement", async () => {
+		for (const prune of [false, true]) await expectReaddirRace("initial", prune);
+	});
+
+	test.serial("keeps surviving artifacts when the marker is only observed in the second listing", async () => {
+		for (const prune of [false, true]) await expectReaddirRace("second", prune);
+	});
+
+	test.serial("keeps the session when issuance vanishes before the second listing", async () => {
+		for (const prune of [false, true]) await expectReaddirRace("retirement", prune);
+	});
 });
 
 describe("gjc gc --disk --prune (half-completed retirement)", () => {

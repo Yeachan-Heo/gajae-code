@@ -1,14 +1,5 @@
 import type { Dir } from "node:fs";
 
-/** Direct names that rule out legacy GC. Their presence never grants namespace authority. */
-export const ARTIFACT_NAMESPACE_FENCES = Object.freeze([
-	"artifact-generation",
-	"artifacts-v2",
-	"next-id",
-	"artifact-issuance",
-	"+0.shards",
-]);
-
 /** Lookup preserves the spelling of the ID; only allocation interprets it as a number. */
 export function artifactFileId(file: string): string | undefined {
 	return file.endsWith(".meta.json") ? undefined : /^(\d+)\./.exec(file)?.[1];

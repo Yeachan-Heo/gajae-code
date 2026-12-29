@@ -15,6 +15,7 @@ import {
 	prepareManagedSessionScopeForWriteSync,
 	publishManagedGcSessionRetirementReceipt,
 	readManagedGcSessionRetirementReceipt,
+	readManagedGcSessionRetirementReceiptReadOnly,
 	resolveManagedScopeForWrite,
 	taskArtifactOwnerStorageContextForScope,
 } from "../src/session/internal/managed-session-scope";
@@ -790,40 +791,64 @@ describe("owner-aware disk session retirement", () => {
 							? "artifact_namespace_present: prepared_artifact_effect_unknown"
 							: "artifact_namespace_present",
 				});
+				expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
+					receipt,
+				);
 				expect(snapshotTree(fixture.root)).toEqual(before);
-				expect(await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath)).toEqual(receipt);
 			}
 		});
 	}
 
-	it.serial("rejects a namespace first observed in the final GC detach snapshot", async () => {
-		const fixture = makeFixture(5);
-		await backdate(fixture.transcriptPath, 90);
-		writeSession(fixture.scope, "newest-session", fixture.cwd);
-		const { receipt } = await publishPrepared(fixture);
-		const owner = snapshotTree(fixture.ownerPath);
-		const marker = path.join(fixture.transcriptPath.slice(0, -6), "artifact-generation");
-		const remove = FileSessionStorage.prototype.deleteSessionVerified;
-		let calls = 0;
-		vi.spyOn(FileSessionStorage.prototype, "deleteSessionVerified").mockImplementation(async function (
-			this: FileSessionStorage,
-			...args: Parameters<typeof remove>
-		) {
-			calls++;
-			await Bun.write(marker, "late issuance", { mode: 0o600 });
-			return remove.apply(this, args);
+	for (const kind of ["regular", "dangling"] as const) {
+		it.serial(`rejects a ${kind} namespace marker just before GC detach`, async () => {
+			const fixture = makeFixture(5);
+			await backdate(fixture.transcriptPath, 90);
+			writeSession(fixture.scope, "newest-session", fixture.cwd);
+			const { receipt } = await publishPrepared(fixture);
+			const owner = snapshotTree(fixture.ownerPath);
+			const marker = path.join(fixture.transcriptPath.slice(0, -6), "artifact-generation");
+			const directory = path.dirname(marker);
+			fs.mkdirSync(directory, { mode: 0o700 });
+			let calls = 0;
+			if (kind === "dangling") {
+				// Native tree capture rejects links before returning any entry names.
+				const remove = FileSessionStorage.prototype.deleteSessionVerified;
+				vi.spyOn(FileSessionStorage.prototype, "deleteSessionVerified").mockImplementation(function (
+					this: FileSessionStorage,
+					...args: Parameters<typeof remove>
+				) {
+					calls++;
+					fs.symlinkSync("absent", marker, "file");
+					return remove.apply(this, args);
+				});
+			} else {
+				// The direct no-follow check already passed. Only the snapshot can see this name.
+				const staged = path.join(fixture.root, "staged");
+				await Bun.write(staged, "late issuance", { mode: 0o600 });
+				const capture = native.snapshotDirectoryTree;
+				vi.spyOn(native, "snapshotDirectoryTree").mockImplementation(target => {
+					if (target === directory) {
+						calls++;
+						fs.renameSync(staged, marker);
+					}
+					return capture(target);
+				});
+			}
+			const report = await runGc(fixture, true);
+			expect(calls).toBe(1);
+			expect(report.surfaces.sessions.records.find(record => record.path === fixture.transcriptPath)).toMatchObject({
+				action: "reclaim_failed",
+				phase: "artifacts",
+				error: "artifact_namespace_present: prepared_artifact_effect_unknown",
+			});
+			if (kind === "dangling") expect(fs.readlinkSync(marker)).toBe("absent");
+			else expect(await Bun.file(marker).text()).toBe("late issuance");
+			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+			expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
+				receipt,
+			);
 		});
-		const report = await runGc(fixture, true);
-		expect(calls).toBe(1);
-		expect(report.surfaces.sessions.records.find(record => record.path === fixture.transcriptPath)).toMatchObject({
-			action: "reclaim_failed",
-			phase: "artifacts",
-			error: "artifact_namespace_present: prepared_artifact_effect_unknown",
-		});
-		expect(await Bun.file(marker).text()).toBe("late issuance");
-		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
-		expect(await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath)).toEqual(receipt);
-	});
+	}
 
 	it("keeps dry-run read-only while projecting the owner-aware retirement decision", async () => {
 		const fixture = makeFixture();

@@ -31,7 +31,7 @@ import {
 	statFromNode,
 	validateRangeReadBounds,
 } from "../sdk/session-readonly/storage";
-import { ARTIFACT_NAMESPACE_FENCES } from "./artifact-filename";
+import type { LegacyArtifactGcFence } from "./internal/legacy-artifact-gc-fence";
 import type { ManagedGcProtocolScopeInspector } from "./internal/managed-session-scope";
 import {
 	assertManagedDirectoryRoot,
@@ -700,7 +700,7 @@ export interface VerifiedSessionDeleteTarget {
 	expectedArtifactsIdentity?: SessionStorageFileIdentity;
 	artifactsAbsentAtAuthorization?: true;
 	/** Legacy retention must never adopt a namespace that appeared after planning. */
-	requireLegacyArtifactLayout?: true;
+	legacyArtifactGcFence?: LegacyArtifactGcFence;
 	/** Stable native recursive-tree evidence captured before artifact detachment. */
 	expectedArtifactsTree?: NativeDirectoryTreeSnapshot;
 	/** Identity-bound quarantine path retained when recursive artifact cleanup failed. */
@@ -4678,6 +4678,9 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		}
 
 		const artifactsDir = transcriptPath.slice(0, -6);
+		const fence = target.legacyArtifactGcFence;
+		const refusal = fence?.recheck(transcriptPath);
+		if (refusal) throw new SessionDeleteVerificationError("artifacts", refusal);
 		const artifactsIdentity = this.#optionalDirectoryIdentity(artifactsDir);
 		if (artifactsAbsentAtAuthorization && artifactsIdentity)
 			throw new SessionDeleteVerificationError(
@@ -4726,11 +4729,10 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				throw new SessionDeleteVerificationError("artifacts", "Artifact directory changed before deletion");
 			}
 			const observedArtifactsTree = snapshotDirectoryTree(artifactsDir);
-			if (
-				target.requireLegacyArtifactLayout &&
-				observedArtifactsTree.entries.some(entry => ARTIFACT_NAMESPACE_FENCES.includes(entry.relativePath))
-			)
-				throw new SessionDeleteVerificationError("artifacts", "artifact_namespace_present");
+			if (fence) {
+				for (const entry of observedArtifactsTree.entries) fence.observe(entry.relativePath);
+				if (fence.reason) throw new SessionDeleteVerificationError("artifacts", fence.reason);
+			}
 			if (expectedArtifactsTree && JSON.stringify(observedArtifactsTree) !== JSON.stringify(expectedArtifactsTree))
 				throw new SessionDeleteVerificationError("artifacts", "Artifact tree changed before root detach");
 			const artifactsTree = expectedArtifactsTree ?? observedArtifactsTree;
