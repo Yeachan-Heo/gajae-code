@@ -1555,7 +1555,7 @@ export class AsyncJobManager {
 	// ── Subagent control plane (pause / resume / steer support) ──────────
 
 	#invalidateSubagentControlScope(): void {
-		this.#artifactScope = Symbol("artifact-endpoint");
+		this.rotateArtifactScope();
 		this.#subagentControlScope = `${this.#subagentControlIdentity}:scope:${++this.#subagentControlScopeSeq}`;
 	}
 
@@ -1568,16 +1568,21 @@ export class AsyncJobManager {
 		return this.#subagentControlScope;
 	}
 
-	/** @internal Restore output rights only after one provisional rekey and its inverse.
-	 * The old control facade stays retired even when the transcript is restored. */
-	captureArtifactScopeRollback(endpointId: string): () => void {
+	/** @internal A different transcript may share the routing key and retain its control facade. */
+	rotateArtifactScope(): void {
+		this.#artifactScope = Symbol("artifact-endpoint");
+	}
+
+	/** @internal Restore output rights after a verified transcript rollback. Any
+	 * control facade invalidated by rekeying stays retired. */
+	captureArtifactScopeRollback(endpointId: string, rekeys: boolean): () => void {
 		const scope = this.#artifactScope;
 		const sequence = this.#subagentControlScopeSeq;
 		return () => {
 			if (
 				!this.#registrationClosed &&
 				!this.#disposed &&
-				this.#subagentControlScopeSeq === sequence + 2 &&
+				this.#subagentControlScopeSeq === sequence + (rekeys ? 2 : 0) &&
 				AsyncJobManager.forEndpoint(endpointId) === this
 			) {
 				this.#artifactScope = scope;

@@ -3555,6 +3555,16 @@ async function createRegisteredSession(
 
 		// Tools outlive a cold fork. Capture the committed owner per operation, not at SDK startup.
 		const getToolSessionManager = () => session?.toolSessionManager ?? sessionManager;
+		const artifactOwners = new WeakMap<SessionManager, symbol>();
+		const getArtifactOwnerToken = () => {
+			const owner = getToolSessionManager();
+			let token = artifactOwners.get(owner);
+			if (!token) {
+				token = Symbol("tool-artifact-owner");
+				artifactOwners.set(owner, token);
+			}
+			return token;
+		};
 		const backgroundJobsEnabled = isBackgroundJobSupportEnabled(settings);
 		const asyncMaxJobs = Math.min(100, Math.max(1, settings.get("async.maxJobs") ?? 100));
 		// Only top-level sessions own an AsyncJobManager. Subagents reach the
@@ -3617,7 +3627,10 @@ async function createRegisteredSession(
 							// An unowned job may survive a fork. Keep its ordinary preview, but
 							// never write it into the successor or attach a predecessor reference.
 							const owner = getToolSessionManager();
-							const canPublish = () => job !== undefined && asyncJobManager!.isCurrentEndpointJob(job);
+							const canPublish = () =>
+								job !== undefined &&
+								asyncJobManager!.isCurrentEndpointJob(job) &&
+								!session.isArtifactOwnerChanging;
 							const allowArtifact = !deniedOwnedDelivery && canPublish();
 							let formattedResult = await formatAsyncResultForFollowUp(owner, result, allowArtifact);
 							if (allowArtifact && (!canPublish() || owner !== getToolSessionManager())) {
@@ -4433,6 +4446,7 @@ async function createRegisteredSession(
 			},
 			getSessionId: () => getToolSessionManager().getSessionId(),
 			getSessionIdentityGeneration: () => getToolSessionManager().getSessionIdentityGeneration(),
+			getArtifactOwnerToken,
 			// Subagents inherit the parent's manager; its registered endpoint is
 			// authoritative for owned-registration keying and endpoint-first
 			// manager lookup (the child's own id is never registered), so tools

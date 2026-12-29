@@ -71,6 +71,7 @@ import { CachedOutputBlock, getOutputBlockContentWidth } from "../tui/output-blo
 import { truncateToWidth } from "../tui/utils";
 import { getSixelLineMask } from "../utils/sixel";
 import type { ToolSession } from ".";
+import { captureToolArtifactOwner } from "./artifact-owner";
 import { AwaitingInputDetector, type AwaitingInputSignal } from "./awaiting-input";
 import {
 	checkBashAllowedPrefixes,
@@ -1896,6 +1897,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (!manager.hasCapacity()) {
 			throw new ToolError("Background job limit reached. Wait for running jobs to finish or cancel one.");
 		}
+		const assertOwner = captureToolArtifactOwner(this.session);
 		const artifactPublication = this.session.captureArtifactPublication?.();
 		const prepared = await this.#prepareBashExecution(input, opts.ctx, opts.signal);
 		const label =
@@ -1940,6 +1942,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		};
 
 		const ownerId = opts.ownerId ?? this.session.getAgentId?.() ?? undefined;
+		assertOwner();
 		const jobId = manager.register(
 			"bash",
 			label,
@@ -2048,6 +2051,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			throw new ToolError("Background job limit reached. Wait for running jobs to finish or cancel one.");
 		}
 
+		const assertOwner = captureToolArtifactOwner(this.session);
 		const artifactPublication = this.session.captureArtifactPublication?.();
 		const ptyUi = !asyncRequested && canUseInteractiveBashPty(pty, ctx) ? ctx?.ui : undefined;
 		const prepared = await this.#prepareBashExecution(
@@ -2057,6 +2061,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			Boolean(ptyUi),
 			!asyncRequested && !pty,
 		);
+		assertOwner();
 		const {
 			command,
 			commandCwd,
@@ -2734,6 +2739,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const bridgeForeground = new BashForeground();
 
 			try {
+				assertOwner();
 				bridgeJobId = bridgeManager.register(
 					"bash",
 					bridgeLabel,
@@ -2974,6 +2980,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						// The job's runner simply awaits the run that is ALREADY executing,
 						// so registering never re-executes the command.
 						try {
+							assertOwner();
 							ptyJobId = ptyManager.register(
 								"bash",
 								ptyLabel,

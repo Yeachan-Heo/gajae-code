@@ -11,6 +11,8 @@ import { type ReadonlySessionManager, SessionManager } from "@gajae-code/coding-
 import { Snowflake, withTimeout } from "@gajae-code/utils";
 import { z } from "zod/v4";
 import { attachExactMcpControls, getExactMcpControls } from "../src/runtime-mcp/redaction";
+import * as bashUrls from "../src/tools/bash-skill-urls";
+import * as scrapers from "../src/web/scrapers/types";
 
 type ArtifactAllocation = { id?: string; path?: string };
 const tempDirs: string[] = [];
@@ -344,6 +346,126 @@ describe("SDK output artifact allocation", () => {
 		} finally {
 			saved.resolve("12345");
 			release.resolve("closing");
+			await session.dispose();
+		}
+	});
+
+	it("rejects a delayed Bash request before registration on a cold fork", async () => {
+		const { session } = await createFixture("explicit", { asyncJobs: true, toolNames: ["bash"] });
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		try {
+			const jobs = session.getAsyncJobManager();
+			const bash = session.getToolByName("bash");
+			if (!jobs || !bash) throw new Error("Expected async Bash");
+			await enableColdRetirement(session);
+			const register = vi.spyOn(jobs, "register");
+			vi.spyOn(bashUrls, "expandInternalUrls").mockImplementationOnce(async command => {
+				started.resolve();
+				await release.promise;
+				return command;
+			});
+			const pending = bash.execute("delayed", { command: "printf test", async: true });
+			await withTimeout(started.promise, 3_000, "Missing Bash preparation");
+			expect(await session.fork()).toBe(true);
+			release.resolve();
+			await expect(pending).rejects.toThrow("Tool session owner changed");
+			expect(register).not.toHaveBeenCalled();
+		} finally {
+			release.resolve();
+			await session.dispose();
+		}
+	});
+
+	it("keeps prior async output out of a same-ID transcript after a cold fork", async () => {
+		const { session } = await createFixture("explicit", { asyncJobs: true });
+		const release = Promise.withResolvers<string>();
+		try {
+			const jobs = session.getAsyncJobManager();
+			if (!jobs) throw new Error("Expected async jobs");
+			await enableColdRetirement(session);
+			expect(await session.fork()).toBe(true);
+			const owner = session.sessionManager;
+			const file = owner.getSessionFile();
+			if (!file) throw new Error("Expected persisted fork");
+			const model = session.model;
+			if (!model) throw new Error("Expected the fixture model");
+			session.modelRegistry.authStorage.setRuntimeApiKey(model.provider, "test-key");
+			const copy = path.join(owner.getSessionDir(), "copy.jsonl");
+			await Bun.write(copy, Bun.file(file));
+			const id = owner.getSessionId();
+			jobs.register("bash", "prior", () => release.promise);
+			expect(await session.switchSession(copy)).toBe(true);
+			expect(owner.getSessionId()).toBe(id);
+			expect(owner.getSessionFile()).toBe(copy);
+			const save = vi.spyOn(owner, "saveArtifact");
+			const fresh = "current transcript\n".repeat(1_000);
+			const deliveries: string[] = [];
+			const delivered = Promise.withResolvers<void>();
+			vi.spyOn(session.yieldQueue, "enqueue").mockImplementation((kind, entry) => {
+				if (kind !== "async-result") return;
+				const { generation, result } = entry as { generation: string; result: string };
+				queueMicrotask(() => jobs.releaseDeliveryClaim(generation));
+				deliveries.push(result);
+				if (deliveries.length === 2) delivered.resolve();
+			});
+			release.resolve("prior transcript\n".repeat(1_000));
+			jobs.register("bash", "fresh", async () => fresh);
+			await withTimeout(delivered.promise, 3_000, "Missing async results");
+			expect(save).toHaveBeenCalledTimes(1);
+			expect(save).toHaveBeenCalledWith(fresh, "async");
+			expect(deliveries.find(text => text.startsWith("prior transcript"))).not.toContain("artifact://");
+		} finally {
+			release.resolve("closing");
+			await session.dispose();
+		}
+	});
+
+	it("rejects a delayed URL response after a cold fork returns to the same file and generation", async () => {
+		const { session, sessionManager: original } = await createFixture("explicit", { toolNames: ["read"] });
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		try {
+			const read = session.getToolByName("read");
+			if (!read) throw new Error("Expected read tool");
+			const other = SessionManager.create(
+				original.getCwd(),
+				SessionManager.explicitDestination(original.getSessionDir()),
+			);
+			other.appendMessage({ role: "user", content: "before fork", timestamp: 1 });
+			await other.ensureOnDisk();
+			await other.flush();
+			const file = other.getSessionFile();
+			await other.close();
+			if (!file) throw new Error("Expected a second transcript");
+			expect(await session.switchSession(file)).toBe(true);
+			await enableColdRetirement(session);
+			const generation = original.getSessionIdentityGeneration();
+			vi.spyOn(scrapers, "loadPage").mockImplementationOnce(async url => {
+				started.resolve();
+				await release.promise;
+				return {
+					ok: true,
+					status: 200,
+					contentType: "text/plain",
+					finalUrl: url,
+					content: "prior output\n".repeat(6000),
+				};
+			});
+			const pending = read.execute("url", { path: "https://example.com/owner-return", limit: 1 });
+			await withTimeout(started.promise, 3_000, "Missing URL request");
+			expect(await session.fork()).toBe(true);
+			expect(await session.switchSession(file)).toBe(true);
+			const owner = session.sessionManager;
+			expect(owner).not.toBe(original);
+			expect(owner.getSessionIdentityGeneration()).toBe(generation);
+			expect(owner.getSessionId()).toBe(original.getSessionId());
+			const allocate = vi.spyOn(owner, "allocateArtifactPath");
+			release.resolve();
+			await expect(pending).rejects.toThrow("Tool session owner changed");
+			expect(allocate).not.toHaveBeenCalled();
+		} finally {
+			release.resolve();
 			await session.dispose();
 		}
 	});

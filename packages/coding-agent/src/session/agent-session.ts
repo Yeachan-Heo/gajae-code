@@ -16097,6 +16097,13 @@ export class AgentSession {
 		const ownManager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
 		if (predecessorOwner !== undefined && predecessorOwner !== ownManager) return;
 		if (predecessorOwner !== undefined) {
+			if (
+				previousEndpointId === currentEndpointId &&
+				(previousSessionFile !== this.sessionManager.getSessionFile() ||
+					previousSessionId !== this.sessionManager.getSessionId())
+			) {
+				predecessorOwner.rotateArtifactScope();
+			}
 			const rekeyed = AsyncJobManager.rekeyForEndpoint(previousEndpointId, currentEndpointId, predecessorOwner);
 			if (!rekeyed) {
 				// The successor endpoint is owned by a FOREIGN live manager. A
@@ -20511,6 +20518,24 @@ export class AgentSession {
 			// Signal teardown retires controls even before graceful disposal joins it.
 			disposed: this.#isDisposed || this.#toolCleanupRegistrationClosed,
 		});
+	}
+
+	/** @internal In-place identity changes can precede the job endpoint rekey.
+	 * History-only work (including compaction) does not change artifact ownership. */
+	get isArtifactOwnerChanging(): boolean {
+		if (this.#sessionTransitionCommitted) return false;
+		switch (this.#sessionTransitionKind) {
+			case "new-session":
+			case "restart-from-audit":
+			case "switch-session":
+			case "fresh-audit-recovery":
+			case "handoff":
+			case "branch":
+			case "fork":
+				return true;
+			default:
+				return false;
+		}
 	}
 
 	/** MCP control admission fences mutations but does not replace the session's read identity. */
@@ -43708,7 +43733,8 @@ export class AgentSession {
 				);
 				const jobs = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
 				if (jobs && AsyncJobManager.forEndpoint(previousEndpoint) === jobs) {
-					restoreArtifactScope = jobs.captureArtifactScopeRollback(previousEndpoint);
+					const target = this.#asyncJobEndpointId(this.sessionManager.getSessionId(), loadedSessionFile);
+					restoreArtifactScope = jobs.captureArtifactScopeRollback(previousEndpoint, previousEndpoint !== target);
 				}
 				this.#rekeyJobManagerForSessionIdentity(previousSessionState.sessionId, previousSessionState.sessionFile, {
 					retirePredecessorRegistrations: false,
