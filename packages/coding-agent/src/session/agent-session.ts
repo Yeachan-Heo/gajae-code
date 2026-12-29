@@ -11318,9 +11318,6 @@ export class AgentSession {
 			return this.#coordinatorRuntimeStateFileOverrideForTests;
 		}
 		const pinned = process.env[GJC_COORDINATOR_SESSION_STATE_FILE_ENV]?.trim();
-		if (!this.sessionManager.isPersisted() && !pinned && !process.env.GJC_COORDINATOR_SESSION_ID?.trim()) {
-			return null;
-		}
 		if (this.taskDepth > 0) return sessionRuntimeStatePath(input.cwd, input.sessionId);
 		return pinned || sessionRuntimeStatePath(input.cwd, input.sessionId);
 	}
