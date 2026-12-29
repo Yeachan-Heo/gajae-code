@@ -123,9 +123,11 @@ export function inspectSessionTranscriptFormatBounded(transcriptPath: string): S
  * `cleanup_pending` means the delete authority already detached or removed the
  * session's artifact tree (or quarantined the transcript) before it stopped:
  * the record survives, the session does not, and a caller must NOT report that
- * as an ordinary keep.
+ * as an ordinary keep. `effect_unknown` means a prepared receipt cannot tell
+ * us whether artifact deletion took effect. It is not evidence of loss.
  */
 export type SessionRetirementOutcome =
+	| IndeterminateArtifactPhase
 	| { kind: "retired"; taskArtifactOwnerRetired?: true }
 	| { kind: "kept"; reason: string }
 	| {
@@ -140,8 +142,15 @@ export type SessionRetirementOutcome =
 			taskArtifactOwnerRetired?: true;
 	  };
 
+type IndeterminateArtifactPhase = {
+	kind: "effect_unknown";
+	phase: "artifacts";
+	reason: string;
+} & OwnerRetirementFields;
+
 /** A retirement that cleared every precondition the retention pass itself owns. */
 type SessionRetirementPlan =
+	| IndeterminateArtifactPhase
 	| {
 			kind: "retirable";
 			target: VerifiedSessionDeleteTarget;
@@ -163,6 +172,7 @@ type OwnerRetirementFields = {
 };
 
 export type SessionRetirementProbeOutcome =
+	| IndeterminateArtifactPhase
 	| Extract<SessionRetirementOutcome, { kind: "cleanup_pending" }>
 	| {
 			kind: "retirable";
@@ -335,7 +345,18 @@ async function planSessionRetirement(
 					return { kind: "kept", reason: "task_artifact_owner_continuation_transcript_replaced" };
 				if (gcContinuationReceipt.artifactsRemoved) partialReceipt = gcContinuationReceipt;
 			}
-			if (formatReason) return continuationRefusal(formatReason);
+			if (formatReason) {
+				// A previous collector could have crashed after deletion but before
+				// recording artifacts_removed. Never replay or infer loss from absence.
+				if (gcContinuationReceipt?.state === "prepared") {
+					return {
+						kind: "effect_unknown",
+						phase: "artifacts",
+						reason: `${formatReason}: prepared_artifact_effect_unknown`,
+					};
+				}
+				return continuationRefusal(formatReason);
+			}
 			if (gcContinuationReceipt) {
 				ownerEvidence = gcContinuationReceipt.taskArtifactOwnerDeletionEvidence;
 				if (!ownerEvidence) return continuationRefusal("task_artifact_owner_continuation_evidence_missing");
@@ -421,7 +442,7 @@ export async function probeSessionRetirement(
 	continuation?: SessionRetirementContinuation,
 ): Promise<SessionRetirementProbeOutcome> {
 	const plan = await planSessionRetirement(storage, sessionsRoot, transcriptPath, continuation);
-	if (plan.kind === "kept") return plan;
+	if (plan.kind === "kept" || plan.kind === "effect_unknown") return plan;
 	if (plan.kind === "owner_shared" || plan.kind === "cleanup_pending") {
 		const receipt = plan.gcContinuationReceipt;
 		if (!receipt?.artifactsRemoved) return { kind: "kept", reason: plan.reason };
@@ -755,7 +776,7 @@ export async function retireSessionTranscript(
 	continuation?: SessionRetirementContinuation,
 ): Promise<SessionRetirementOutcome> {
 	const plan = await planSessionRetirement(storage, sessionsRoot, transcriptPath, continuation);
-	if (plan.kind === "kept") return plan;
+	if (plan.kind === "kept" || plan.kind === "effect_unknown") return plan;
 	if (plan.kind === "owner_shared" || plan.kind === "cleanup_pending") {
 		const receipt = plan.gcContinuationReceipt;
 		if (!receipt?.artifactsRemoved) return { kind: "kept", reason: plan.reason };

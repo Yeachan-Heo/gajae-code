@@ -1465,7 +1465,7 @@ async function runGcDiskSessions(input: {
 					if (probe.taskArtifactOwnerNamespaceRetained) item.record.task_artifact_owner_namespace_retained = true;
 					continue;
 				}
-				if (probe.kind === "cleanup_pending") {
+				if (probe.kind === "cleanup_pending" || probe.kind === "effect_unknown") {
 					item.record.action = "reclaim_failed";
 					item.record.reason = `retention_incomplete: ${probe.reason}`;
 					item.record.error = probe.reason;
@@ -1528,10 +1528,9 @@ async function runGcDiskSessions(input: {
 			if (outcome.taskArtifactOwnerRetired) item.record.task_artifact_owner_retired = true;
 			continue;
 		}
-		if (outcome.kind === "cleanup_pending") {
-			// The transcript survives but its artifact tree was already detached or
-			// partially removed. Reporting that as a plain keep would hide a
-			// destructive partial failure behind a green exit code.
+		if (outcome.kind === "cleanup_pending" || outcome.kind === "effect_unknown") {
+			// The transcript survives, but removal was partial or the collector
+			// stopped before recording its effect. Neither is an ordinary keep.
 			item.record.action = "reclaim_failed";
 			item.record.reason = `retention_incomplete: ${outcome.reason}`;
 			item.record.error = outcome.reason;
@@ -1564,7 +1563,7 @@ async function runGcDiskSessions(input: {
 		}
 		try {
 			const outcome = await retireOrphanSessionTranscript(storage, surface.root, { managedScope: scope }, receipt);
-			if (outcome.kind === "cleanup_pending") {
+			if (outcome.kind === "cleanup_pending" || outcome.kind === "effect_unknown") {
 				record.action = "reclaim_failed";
 				record.reason = `retention_incomplete: ${outcome.reason}`;
 				record.error = outcome.reason;
