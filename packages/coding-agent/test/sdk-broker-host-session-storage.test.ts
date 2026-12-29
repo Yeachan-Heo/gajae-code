@@ -241,6 +241,103 @@ async function registerStaleHostRow(
 	});
 }
 
+describe("host session storage identity initialization", () => {
+	it("serializes concurrent marker writers to one winning identity across processes", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-host-store-identity-race-"));
+		cleanups.push(async () => {
+			await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+		});
+		const agentDir = path.join(root, "agent");
+		const home = path.join(root, "home");
+		await fs.mkdir(agentDir, { recursive: true });
+		await fs.mkdir(home, { recursive: true });
+		const script = path.join(root, "init-identity.ts");
+		const hostStorageUrl = pathToFileURL(path.join(import.meta.dir, "../src/session/host-session-storage.ts")).href;
+		const sessionStorageUrl = pathToFileURL(path.join(import.meta.dir, "../src/session/session-storage.ts")).href;
+		await fs.writeFile(
+			script,
+			`import * as fs from "node:fs";
+import * as path from "node:path";
+import { ensureHostSessionStorageIdentity, hostStorageIdentityPath } from ${JSON.stringify(hostStorageUrl)};
+import { FileSessionStorage } from ${JSON.stringify(sessionStorageUrl)};
+
+const root = process.env.GJC_TEST_IDENTITY_ROOT;
+const agentDir = process.env.GJC_TEST_IDENTITY_AGENT_DIR;
+const role = process.env.GJC_TEST_IDENTITY_ROLE;
+if (!root || !agentDir) throw new Error("missing identity race env");
+if (role === "b") fs.writeFileSync(path.join(root, "b-ready"), "1");
+class DelayedStorage extends FileSessionStorage {
+	#delayed = false;
+	override writeTextSync(filePath: string, content: string): void {
+		if (role === "a" && !this.#delayed && filePath === hostStorageIdentityPath(agentDir)) {
+			this.#delayed = true;
+			fs.writeFileSync(path.join(root, "a-writing"), "1");
+			const readyPath = path.join(root, "b-ready");
+			const deadline = Date.now() + 10_000;
+			while (!fs.existsSync(readyPath) && Date.now() < deadline) {
+				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+			}
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+		}
+		super.writeTextSync(filePath, content);
+	}
+}
+const identity = ensureHostSessionStorageIdentity(new DelayedStorage(), agentDir);
+console.log(JSON.stringify({ identity }));
+`,
+		);
+		const env: NodeJS.ProcessEnv = {
+			...process.env,
+			HOME: home,
+			USERPROFILE: home,
+			GJC_CODING_AGENT_DIR: agentDir,
+			GJC_TEST_IDENTITY_ROOT: root,
+			GJC_TEST_IDENTITY_AGENT_DIR: agentDir,
+		};
+		delete env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const first = Bun.spawn([process.execPath, script], {
+			cwd: root,
+			env: { ...env, GJC_TEST_IDENTITY_ROLE: "a" },
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const signalPath = path.join(root, "a-writing");
+		const deadline = Date.now() + 10_000;
+		while (
+			!(await fs.stat(signalPath).then(
+				() => true,
+				() => false,
+			))
+		) {
+			if (Date.now() >= deadline) {
+				first.kill();
+				throw new Error("first identity initializer did not reach the marker write");
+			}
+			await Bun.sleep(10);
+		}
+		const second = Bun.spawn([process.execPath, script], {
+			cwd: root,
+			env: { ...env, GJC_TEST_IDENTITY_ROLE: "b" },
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [firstStdout, firstStderr, firstCode, secondStdout, secondStderr, secondCode] = await Promise.all([
+			new Response(first.stdout).text(),
+			new Response(first.stderr).text(),
+			first.exited,
+			new Response(second.stdout).text(),
+			new Response(second.stderr).text(),
+			second.exited,
+		]);
+		if (firstCode !== 0) throw new Error(`first initializer exited ${firstCode}: ${firstStderr}`);
+		if (secondCode !== 0) throw new Error(`second initializer exited ${secondCode}: ${secondStderr}`);
+		const firstIdentity = (JSON.parse(firstStdout.trim()) as { identity?: string }).identity;
+		const secondIdentity = (JSON.parse(secondStdout.trim()) as { identity?: string }).identity;
+		expect(firstIdentity).toBeString();
+		expect(secondIdentity).toBe(firstIdentity);
+	}, 30_000);
+});
+
 describe("broker session.resume with a host-supplied session store", () => {
 	it("admits and resumes a transcript that exists only in the store", async () => {
 		const { root, agentDir, vault, broker } = await fixture(vaultModule);
@@ -850,6 +947,72 @@ describe("broker session.resume with a host-supplied session store", () => {
 			resetHostSessionStorageForTests();
 		}
 	});
+
+	it("keeps a host-store cleanup receipt pending when the module later resolves to another effective store", async () => {
+		const { root, agentDir, vault, broker } = await fixture(vaultModule);
+		const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, "cleanup receipt backend switch");
+		const identityA = await resolveCurrentHostSessionStorageIdentity(agentDir);
+		if (!identityA) throw new Error("Expected the configured store identity marker");
+		const sessionsRoot = path.join(agentDir, "sessions");
+		const relativeTranscript = path.relative(sessionsRoot, sessionPath);
+		const physicalTranscriptA = path.join(vault, relativeTranscript);
+		const marker = path.join(root, "fail-delete-receipt");
+		await fs.writeFile(marker, "1");
+		const previousMarker = process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
+		process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER = marker;
+		const key = "vault-cleanup-receipt-backend-switch";
+		let pending: { ok: false; error: { code: string; cleanup?: Record<string, unknown> } };
+		try {
+			pending = (await broker.handleRequest(
+				"session.delete",
+				{ sessionId, sessionPath, cwd: root, target: { path: root } },
+				key,
+			)) as typeof pending;
+		} finally {
+			if (previousMarker === undefined) delete process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
+			else process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER = previousMarker;
+		}
+		expect(pending).toMatchObject({
+			ok: false,
+			error: {
+				code: "cleanup_pending",
+				cleanup: { hostStorage: true, artifactsRemoved: true, hostStorageIdentity: identityA },
+			},
+		});
+		expect(await fs.stat(physicalTranscriptA).catch(() => null)).not.toBeNull();
+		// The unchanged module path now resolves to backend B, which lacks the transcript. A replay
+		// that trusted the receipt's artifactsRemoved flag would report completion and strand A.
+		const backendBVault = path.join(root, "vault-b");
+		await fs.mkdir(backendBVault, { recursive: true });
+		const previousVault = process.env.GJC_TEST_VAULT_DIR;
+		await broker.stop();
+		const fresh = new Broker({ agentDir });
+		cleanups.push(async () => {
+			await fresh.stop();
+		});
+		try {
+			process.env.GJC_TEST_VAULT_DIR = backendBVault;
+			resetHostSessionStorageForTests();
+			await fresh.start();
+			const identityB = await resolveCurrentHostSessionStorageIdentity(agentDir);
+			if (!identityB) throw new Error("Expected backend B identity marker");
+			expect(identityB).not.toBe(identityA);
+			const replayed = await fresh.handleRequest("session.delete", { sessionId }, key);
+			expect(replayed).toMatchObject({
+				ok: false,
+				error: {
+					code: "cleanup_pending",
+					cleanup: { hostStorage: true, hostStorageIdentity: identityA },
+				},
+			});
+			expect(await fs.stat(physicalTranscriptA).catch(() => null)).not.toBeNull();
+			expect(await fs.stat(path.join(backendBVault, relativeTranscript)).catch(() => null)).toBeNull();
+		} finally {
+			if (previousVault === undefined) delete process.env.GJC_TEST_VAULT_DIR;
+			else process.env.GJC_TEST_VAULT_DIR = previousVault;
+			resetHostSessionStorageForTests();
+		}
+	}, 60_000);
 
 	it("refuses non-live resume of a host-backed session when its provider is unset", async () => {
 		const { root, agentDir, broker } = await fixture(vaultModule);

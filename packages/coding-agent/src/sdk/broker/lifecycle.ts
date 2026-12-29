@@ -52,11 +52,11 @@ import {
 import {
 	ensureHostSessionStorageIdentity,
 	hostSessionStorageBindingsMatch,
-	hostSessionStorageProviderBindingMatches,
 	hostStorageProbePath,
 	isValidHostSessionStorageModuleSpecifier,
 	isValidHostStorageProbeToken,
 	loadHostSessionStorage,
+	readHostSessionStorageIdentity,
 	resolveConfiguredHostSessionStorageModule,
 	resolveCurrentHostSessionStorageIdentity,
 } from "../../session/host-session-storage";
@@ -7186,6 +7186,7 @@ type ValidatedHostDelete = {
 	storage: SessionStorage;
 	target: VerifiedSessionDeleteTarget;
 	metadataRoot: string;
+	hostStorageIdentity: string | undefined;
 };
 function cleanupIdentity(
 	identity: BrokerCleanupEvidence["transcriptIdentity"],
@@ -7436,6 +7437,7 @@ function hostStoreDeleteReceipt(input: {
 	target: VerifiedSessionDeleteTarget;
 	transcriptIdentity?: SessionStorageFileIdentity;
 	metadataRoot: string;
+	hostStorageIdentity?: string;
 	phase: "artifacts" | "transcript";
 	artifactsRemoved?: boolean;
 	artifactsAbsentAtAuthorization?: true;
@@ -7462,6 +7464,7 @@ function hostStoreDeleteReceipt(input: {
 		cleanupReceiptVersion: 1,
 		hostStorage: true,
 		...(provider !== undefined ? { hostStorageModule: provider } : {}),
+		...(input.hostStorageIdentity !== undefined ? { hostStorageIdentity: input.hostStorageIdentity } : {}),
 		phase: input.phase,
 		sessionId: target.sessionId,
 		sessionsRoot: target.sessionsRoot,
@@ -7628,6 +7631,7 @@ function replayHostStoreDeleteTarget(
 function hostStoreDeleteReceiptFromResult(
 	target: VerifiedSessionDeleteTarget,
 	metadataRoot: string,
+	hostStorageIdentity: string | undefined,
 	result: Extract<VerifiedSessionDeleteResult, { kind: "cleanup_pending" }>,
 ): CleanupEvidence | BrokerResponse {
 	if (
@@ -7645,6 +7649,7 @@ function hostStoreDeleteReceiptFromResult(
 		return hostStoreDeleteReceipt({
 			target: resultTarget,
 			metadataRoot,
+			hostStorageIdentity,
 			phase: "transcript",
 			artifactsRemoved: true,
 			...(target.expectedArtifactsIdentity ? { artifactsIdentity: target.expectedArtifactsIdentity } : {}),
@@ -7659,6 +7664,7 @@ function hostStoreDeleteReceiptFromResult(
 		return hostStoreDeleteReceipt({
 			target: resultTarget,
 			metadataRoot,
+			hostStorageIdentity,
 			phase: "artifacts",
 			artifactsRemoved: target.artifactsRemoved === true ? true : undefined,
 			artifactsIdentity: result.artifactsIdentity,
@@ -7706,10 +7712,17 @@ async function validateHostStoreDelete(
 		return fail("invalid_input", "The configured host session store does not support verified deletion.");
 	if (cleanup) {
 		const provider = hostStoreProviderIdentity();
-		if (provider === undefined || !hostSessionStorageProviderBindingMatches(cleanup.hostStorageModule, provider))
+		const hostStorageIdentity = readHostSessionStorageIdentity(storage, broker.settings.agentDir);
+		if (
+			provider === undefined ||
+			!hostSessionStorageBindingsMatch(
+				{ module: cleanup.hostStorageModule, identity: cleanup.hostStorageIdentity },
+				{ module: provider, identity: hostStorageIdentity },
+			)
+		)
 			return fail(
 				"cleanup_pending",
-				"Host-store cleanup receipt belongs to a different host session store provider; restore that provider to finish the deletion.",
+				"Host-store cleanup receipt belongs to a different host session store provider or effective store; restore that provider to finish the deletion.",
 				cleanup,
 			);
 		const replay = replayHostStoreDeleteTarget(cleanup);
@@ -7726,7 +7739,7 @@ async function validateHostStoreDelete(
 				path.dirname(replay.target.transcriptPath),
 				`.gjc-delete-${randomUUID()}-artifacts`,
 			);
-		return { storage, target: replay.target, metadataRoot: canonicalRequestedRoot };
+		return { storage, target: replay.target, metadataRoot: canonicalRequestedRoot, hostStorageIdentity };
 	}
 	const validated = await validateHostStoredTranscript(
 		broker,
@@ -7775,7 +7788,12 @@ async function validateHostStoreDelete(
 		plannedArtifactsPath: path.join(path.dirname(validated.path), `.gjc-delete-${randomUUID()}-artifacts`),
 		plannedTranscriptPath: path.join(path.dirname(validated.path), `.gjc-delete-${randomUUID()}-transcript`),
 	};
-	return { storage, target, metadataRoot: canonicalRequestedRoot };
+	return {
+		storage,
+		target,
+		metadataRoot: canonicalRequestedRoot,
+		hostStorageIdentity: ensureHostSessionStorageIdentity(storage, broker.settings.agentDir),
+	};
 }
 
 async function hostStoreTranscriptAbsent(
@@ -7840,6 +7858,7 @@ async function executeHostStoreDelete(
 	const preauthorized = hostStoreDeleteReceipt({
 		target,
 		metadataRoot: validated.metadataRoot,
+		hostStorageIdentity: validated.hostStorageIdentity,
 		phase: target.artifactsRemoved === true ? "transcript" : "artifacts",
 		artifactsRemoved: target.artifactsRemoved === true ? true : undefined,
 		artifactsAbsentAtAuthorization: target.artifactsAbsentAtAuthorization,
@@ -7892,6 +7911,7 @@ async function executeHostStoreDelete(
 					const receipt = hostStoreDeleteReceipt({
 						target,
 						metadataRoot: validated.metadataRoot,
+						hostStorageIdentity: validated.hostStorageIdentity,
 						phase: "artifacts",
 						artifactsAbsentAtAuthorization: target.artifactsAbsentAtAuthorization,
 						artifactsIdentity: target.expectedArtifactsIdentity,
@@ -7918,6 +7938,7 @@ async function executeHostStoreDelete(
 					const receipt = hostStoreDeleteReceipt({
 						target,
 						metadataRoot: validated.metadataRoot,
+						hostStorageIdentity: validated.hostStorageIdentity,
 						phase: "transcript",
 						artifactsRemoved: true,
 						...(target.expectedArtifactsIdentity ? { artifactsIdentity: target.expectedArtifactsIdentity } : {}),
@@ -7988,6 +8009,7 @@ async function executeHostStoreDelete(
 			const receipt = hostStoreDeleteReceipt({
 				target: { ...target, transcriptIdentity: result.transcriptIdentity },
 				metadataRoot: validated.metadataRoot,
+				hostStorageIdentity: validated.hostStorageIdentity,
 				phase: "transcript",
 				artifactsRemoved: true,
 				...(target.expectedArtifactsIdentity ? { artifactsIdentity: target.expectedArtifactsIdentity } : {}),
@@ -8013,7 +8035,12 @@ async function executeHostStoreDelete(
 			};
 			continue;
 		}
-		const receipt = hostStoreDeleteReceiptFromResult(target, validated.metadataRoot, result);
+		const receipt = hostStoreDeleteReceiptFromResult(
+			target,
+			validated.metadataRoot,
+			validated.hostStorageIdentity,
+			result,
+		);
 		if ("ok" in receipt) return receipt;
 		const pending = fail(
 			"cleanup_pending",

@@ -24,6 +24,8 @@ import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
 import type {
 	SessionArtifactsDeletionAuthority,
 	SessionStorage,
+	SessionStorageExclusiveLock,
+	SessionStorageSecurityContext,
 	VerifiedSessionDeleteResult,
 	VerifiedSessionDeleteTarget,
 } from "./session-storage";
@@ -91,32 +93,68 @@ function readHostSessionStorageIdentityForPath(
 	}
 }
 
+type HostStorageIdentityStorage = Pick<
+	SessionStorage,
+	"readTextSync" | "writeTextSync" | "ensureDirSync" | "acquireExclusiveLockSync"
+>;
+
+const HOST_STORAGE_IDENTITY_LOCK_TIMEOUT_MS = 5_000;
+
 export function ensureHostSessionStorageIdentity(
-	storage: Pick<SessionStorage, "readTextSync" | "writeTextSync">,
+	storage: HostStorageIdentityStorage,
 	agentDir: string,
 ): string | undefined {
 	return ensureHostSessionStorageIdentityForPath(storage, hostStorageIdentityPath(agentDir));
 }
 
 export function ensureHostSessionStorageIdentityForSessionsDir(
-	storage: Pick<SessionStorage, "readTextSync" | "writeTextSync">,
+	storage: HostStorageIdentityStorage,
 	sessionsDir: string,
 ): string | undefined {
 	return ensureHostSessionStorageIdentityForPath(storage, hostStorageIdentityPathForSessionsDir(sessionsDir));
 }
 
 function ensureHostSessionStorageIdentityForPath(
-	storage: Pick<SessionStorage, "readTextSync" | "writeTextSync">,
+	storage: HostStorageIdentityStorage,
 	identityPath: string,
 ): string | undefined {
 	const existing = readHostSessionStorageIdentityForPath(storage, identityPath);
 	if (existing !== undefined) return existing;
+	if (typeof storage.acquireExclusiveLockSync !== "function") return undefined;
 	try {
-		storage.writeTextSync(identityPath, randomUUID());
+		storage.ensureDirSync(path.dirname(identityPath));
 	} catch {
 		return undefined;
 	}
-	return readHostSessionStorageIdentityForPath(storage, identityPath);
+	const waitCell = new Int32Array(new SharedArrayBuffer(4));
+	const deadline = Date.now() + HOST_STORAGE_IDENTITY_LOCK_TIMEOUT_MS;
+	let handle: SessionStorageExclusiveLock | undefined;
+	for (;;) {
+		try {
+			handle = storage.acquireExclusiveLockSync(`${identityPath}.lock`);
+		} catch {
+			return readHostSessionStorageIdentityForPath(storage, identityPath);
+		}
+		if (handle) break;
+		if (Date.now() >= deadline) return readHostSessionStorageIdentityForPath(storage, identityPath);
+		Atomics.wait(waitCell, 0, 0, 1);
+	}
+	try {
+		const raced = readHostSessionStorageIdentityForPath(storage, identityPath);
+		if (raced !== undefined) return raced;
+		try {
+			storage.writeTextSync(identityPath, randomUUID());
+		} catch {
+			return undefined;
+		}
+		return readHostSessionStorageIdentityForPath(storage, identityPath);
+	} finally {
+		try {
+			handle.releaseSync();
+		} catch {
+			// Best-effort release; a retained lock is reclaimed by its storage backend.
+		}
+	}
 }
 
 /**
@@ -131,6 +169,11 @@ export interface HostSessionStorage extends SessionStorage {
 	readSnapshotSync(path: string): SessionStorageSnapshot;
 	deleteSessionVerified(target: VerifiedSessionDeleteTarget): Promise<VerifiedSessionDeleteResult>;
 	captureVerifiedDeleteArtifactsSync(transcriptPath: string): SessionArtifactsDeletionAuthority;
+	/** Required so first-use effective-store identity creation is atomic across processes. */
+	acquireExclusiveLockSync(
+		path: string,
+		options?: { securityContext?: SessionStorageSecurityContext },
+	): SessionStorageExclusiveLock | undefined;
 }
 
 /** Factory exported by a host session storage module as `createSessionStorage` or its default. */
@@ -159,6 +202,7 @@ const REQUIRED_METHODS = [
 	"unlinkSync",
 	"deleteSessionWithArtifacts",
 	"openWriter",
+	"acquireExclusiveLockSync",
 ] as const satisfies readonly (keyof HostSessionStorage)[];
 
 const cache = new Map<string, Promise<HostSessionStorage>>();

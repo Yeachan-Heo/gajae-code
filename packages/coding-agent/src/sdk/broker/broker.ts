@@ -402,6 +402,8 @@ export type BrokerCleanupEvidence = {
 	hostStorage?: true;
 	/** Trusted module specifier of the host store that owns this receipt; replay refuses any other provider. */
 	hostStorageModule?: string;
+	/** Effective-store identity persisted with the receipt; replay refuses a different backend behind the module. */
+	hostStorageIdentity?: string;
 	/** Ledger-bound deletion target; never reconstructed from a retry request. */
 	sessionsRoot?: string;
 	transcriptPath?: string;
