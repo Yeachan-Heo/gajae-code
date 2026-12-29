@@ -71,6 +71,8 @@ async function runGrowth(
 		else term.resize(100, 20);
 		await term.waitForRender();
 		await term.waitForRender();
+		tui.requestRender();
+		await term.waitForRender();
 		const all = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
 		const viewport = term.getViewport().map(line => Bun.stripANSI(line).trimEnd());
 		const found = markers(all);

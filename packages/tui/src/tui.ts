@@ -9642,7 +9642,7 @@ export class TUI extends Container {
 				!restartViewportRepaintPending &&
 				this.#handoffHeight === 0 &&
 				((heightGrewWithoutHostPull && baseline - naturalViewportTop <= height - frontierPreviousHeight) ||
-					(this.#archivedViewportFill && height < frontierPreviousHeight));
+					(this.#archivedViewportFill && !hostPulledOnHeightGrowth));
 			if (mayFillArchived) this.#archivedViewportFill = true;
 			this.#liveOverlapEnd = overlap && !mayFillArchived ? baseline : 0;
 		} else if (naturalViewportTop >= this.#liveOverlapEnd || liveTailPresent || transcriptRebuildPending) {
@@ -9702,7 +9702,7 @@ export class TUI extends Container {
 					!restartViewportRepaintPending &&
 					this.#handoffHeight === 0 &&
 					((heightGrewWithoutHostPull && baselineTop - finalTop <= height - frontierPreviousHeight) ||
-						(this.#archivedViewportFill && height < frontierPreviousHeight));
+						(this.#archivedViewportFill && !hostPulledOnHeightGrowth));
 				if (mayFillArchived) this.#archivedViewportFill = true;
 				this.#liveOverlapEnd = mayFillArchived ? 0 : overlapEnd(baselineTop);
 			}
