@@ -9,13 +9,14 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { WITHHOLD_PROJECT_DOTENV_ARG } from "@gajae-code/utils/withhold-dotenv-arg";
 
 const root = path.resolve(import.meta.dir, "../../..");
 const entry = path.join(root, "packages/desktop-host/src/entry.ts");
 
 async function handshake(mode: string) {
 	const token = crypto.randomUUID();
-	const child = Bun.spawn([process.execPath, entry, mode], {
+	const child = Bun.spawn([process.execPath, entry, mode, WITHHOLD_PROJECT_DOTENV_ARG], {
 		cwd: root,
 		stdin: "pipe",
 		stdout: "pipe",
@@ -221,6 +222,20 @@ postmortem.register("desktop-dead-channel-fixture", async () => {
 		expect(record.token).toBe(token);
 		expect(record.type === "ready" || record.type === "retiring").toBe(true);
 	}, 90_000);
+
+	test("routes the confined walk worker to its own protocol", async () => {
+		const child = Bun.spawn(
+			[process.execPath, entry, "--internal-confine-walk-worker", WITHHOLD_PROJECT_DOTENV_ARG],
+			{
+				cwd: root,
+				stdin: new Blob(["not-json\n"]),
+				stdout: "pipe",
+				stderr: "pipe",
+			},
+		);
+		const [output] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+		expect(JSON.parse(output)).toMatchObject({ type: "error", message: expect.stringMatching(/JSON/i) });
+	}, 30_000);
 
 	test("answers the runtime handshake with an authenticated record", async () => {
 		const { record, token } = await handshake("--internal-bash-shell-runtime");

@@ -12,14 +12,12 @@ const sdkImports = new Set([
 	"@gajae-code/coding-agent/sdk/workflow-gates",
 ]);
 // Process reentry only, never app control: the compiled SDK launches its own
-// guardian/supervisor/runtime and broker using process.execPath (the host image).
+// shell and confined walk helpers and broker using process.execPath (the host image).
 // These exact imports are confined to entry.ts and exercised by worker-dispatch.
 const bootstrapImports = new Set([
 	"@gajae-code/coding-agent/cli",
 	"@gajae-code/coding-agent/exec/bash-shell-worker-protocol",
-	"@gajae-code/coding-agent/exec/bash-shell-guardian",
-	"@gajae-code/coding-agent/exec/bash-shell-supervisor",
-	"@gajae-code/coding-agent/exec/bash-shell-worker",
+	"@gajae-code/coding-agent/tools/confine-walk-protocol",
 ]);
 
 function violations(source: string, file: string): string[] {

@@ -10,24 +10,17 @@ import {
 	BASH_SHELL_RUNTIME_ARG,
 	BASH_SHELL_SUPERVISOR_ARG,
 	BASH_SHELL_WORKER_ARG,
+	isHelperArgv,
 } from "@gajae-code/coding-agent/exec/bash-shell-worker-protocol";
+import { CONFINE_WALK_WORKER_ARG } from "@gajae-code/coding-agent/tools/confine-walk-protocol";
 
-const internal = process.argv.length === 3 ? process.argv[2] : undefined;
+const argv = process.argv.slice(2);
+const helpers = [BASH_SHELL_WORKER_ARG, BASH_SHELL_SUPERVISOR_ARG, BASH_SHELL_RUNTIME_ARG, CONFINE_WALK_WORKER_ARG];
 
-if (internal === BASH_SHELL_WORKER_ARG) {
-	const { runBashShellGuardian } = await import("@gajae-code/coding-agent/exec/bash-shell-guardian");
-	await runBashShellGuardian();
-} else if (internal === BASH_SHELL_SUPERVISOR_ARG) {
-	const { runBashShellSupervisor } = await import("@gajae-code/coding-agent/exec/bash-shell-supervisor");
-	await runBashShellSupervisor();
-} else if (internal === BASH_SHELL_RUNTIME_ARG) {
-	const { runBashShellWorker } = await import("@gajae-code/coding-agent/exec/bash-shell-worker");
-	await runBashShellWorker();
-} else if (process.argv[2] === "sdk") {
-	// SDK broker/session-host launches use process.execPath, not PATH. The same
-	// compiled image must serve those owned CLI modes without starting a second
-	// desktop protocol host or stripping the SDK's child admission environment.
-	await runCli(process.argv.slice(2));
+// Preserve the entire SDK invocation, including the project dotenv guard. The
+// CLI already dispatches these helpers before ordinary startup and admission.
+if (argv[0] === "sdk" || helpers.some(mode => isHelperArgv(argv, mode))) {
+	await runCli(argv);
 } else {
 	// Imported here so the desktop environment policy runs only for a real host
 	// launch, never inside an internal worker process.
