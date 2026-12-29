@@ -545,6 +545,15 @@ test("a missing managed session cannot authorize cleanup or hide unproven payloa
 	await fs.writeFile(proof, "");
 	await deletion();
 	expect(await exists(proof)).toBe(true);
+	const caseVariedQuarantine = path.join(path.dirname(file), ".GJC-DELETE-spill-case");
+	await Bun.write(caseVariedQuarantine, "keep");
+	if (process.platform === "win32") {
+		await expect(deletion()).rejects.toThrow("Managed session cleanup is pending");
+	} else {
+		await deletion();
+	}
+	expect(await Bun.file(caseVariedQuarantine).text()).toBe("keep");
+	await fs.unlink(caseVariedQuarantine);
 	if (process.platform === "win32") {
 		for (const entry of [file.slice(0, -6), proof]) {
 			const stream = `${entry}:retained`;
@@ -881,6 +890,40 @@ test("explicit exact deletion rejects a replaced artifact root on the first call
 	expect(await fs.readFile(path.join(displacedRoots[1]!, "replacement-0.txt"), "utf8")).toBe("replacement artifact 0");
 	expect(await fs.readFile(path.join(artifactsDir, "replacement-1.txt"), "utf8")).toBe("replacement artifact 1");
 	expect(await Bun.file(file).text()).toBe(before);
+});
+
+test("a reused explicit path permits deletion of a verified new session but not replay against it", async () => {
+	const { cwd, file: original, sessionId } = await transcript();
+	const file = path.join(cwd, "reused.jsonl");
+	await fs.copyFile(original, file);
+	await deleteEmbeddedSession(file, { expectedSessionId: sessionId });
+	const successor = await SessionManager.open(
+		file,
+		cwd,
+		new FileSessionStorage(),
+		"copy-retain",
+		"off",
+		{ surface: "app" },
+		"none",
+		cwd,
+	);
+	const nextId = successor.getSessionId();
+	try {
+		await successor.ensureOnDisk();
+		await successor.flush();
+	} finally {
+		await successor.close();
+	}
+	expect(nextId).not.toBe(sessionId);
+	const spill = `${file}.spill.capture-next`;
+	await Bun.write(spill, "new session");
+	await expect(deleteEmbeddedSession(file, { expectedSessionId: sessionId })).rejects.toThrow(
+		"does not match authorization",
+	);
+	expect(await Bun.file(spill).text()).toBe("new session");
+	await deleteEmbeddedSession(file, { expectedSessionId: nextId });
+	expect(await exists(file)).toBe(false);
+	expect(await exists(spill)).toBe(false);
 });
 
 test("a retired explicit path with a live transcript cannot recapture replacements in another home", async () => {

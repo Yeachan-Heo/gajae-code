@@ -1017,6 +1017,15 @@ function snapshotDirectoryTree(pathname: string): NativeDirectoryTreeSnapshot {
 }
 const EMPTY_DERIVED_SHA256 = createHash("sha256").update("").digest("hex");
 
+// Windows directory listings preserve spelling. Ordinal folding keeps UTF-16
+// offsets stable when comparing only the reserved prefix of an entry.
+function deletionPrefixMatcher(prefix: string): (name: string) => boolean {
+	if (process.platform !== "win32") return name => name.startsWith(prefix);
+	const fold = nativeSessionStorage().windowsOrdinalCaseFold;
+	const folded = fold(prefix);
+	return name => name.startsWith(prefix) || fold(name.slice(0, prefix.length)) === folded;
+}
+
 function spillNamespaceStartsWith(candidate: string, prefix: string, caseInsensitive: boolean): boolean {
 	return caseInsensitive ? candidate.toLowerCase().startsWith(prefix.toLowerCase()) : candidate.startsWith(prefix);
 }
@@ -4645,10 +4654,11 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		if (!lock) throw pending;
 		try {
 			if (derivedPathPresent(sessionPath)) throw pending;
+			const isSpill = deletionPrefixMatcher(`${path.basename(sessionPath)}.spill.`);
+			const isQuarantine = deletionPrefixMatcher(".gjc-delete-");
 			for (const name of fs.readdirSync(directory)) {
-				if (spillNamespaceStartsWith(name, `${path.basename(sessionPath)}.spill.`, process.platform === "win32"))
-					throw pending;
-				if (!name.startsWith(".gjc-delete-")) continue;
+				if (isSpill(name)) throw pending;
+				if (!isQuarantine(name)) continue;
 				const entry = fs.lstatSync(path.join(directory, name));
 				// A zero-length default stream alone says nothing about NTFS named streams.
 				if (
@@ -4704,24 +4714,27 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		const journal = prepareRuntimeLockDirectory("explicit-deletions");
 		// A different home (or a lost private journal) must never recapture
 		// replacements. This marker can only deny cleanup, never authorize it.
-		const marker = path.join(
-			path.dirname(sessionPath),
-			`.gjc-retired-${createHash("sha256").update(foldedTranscriptName(sessionPath)).digest("hex")}`,
-		);
+		const directory = path.dirname(sessionPath);
+		const pathMarker = `.gjc-retired-${createHash("sha256").update(foldedTranscriptName(sessionPath)).digest("hex")}`;
+		const marker = path.join(directory, `${pathMarker}-${createHash("sha256").update(sessionId).digest("hex")}`);
 		const capture = (): ExplicitDeletePlan => {
 			let tree = live?.authorization.artifacts?.tree;
 			const spills: SessionDerivedFileAuthorization[] = [];
-			if (derivedPathPresent(marker))
+			// A live transcript has a separately verified header and file identity. A
+			// missing transcript cannot prove a new ID, so any retirement here blocks it.
+			// Older path-only markers cannot distinguish IDs and remain fail-closed.
+			if (derivedPathPresent(path.join(directory, pathMarker)) || derivedPathPresent(marker))
 				throw new SessionDeleteVerificationError("identity", "Missing original deletion plan");
 			if (!live) {
+				const names = fs.readdirSync(directory);
+				if (names.some(deletionPrefixMatcher(`${pathMarker}-`)))
+					throw new SessionDeleteVerificationError("identity", "Missing original deletion plan");
 				if (derivedPathPresent(root)) tree = snapshotDirectoryTree(root);
 				this.assertUnstagedArtifacts(tree, sessionPath);
-				const directory = path.dirname(sessionPath);
 				const prefix = `${path.basename(sessionPath)}.spill.`;
-				const fold = process.platform === "win32" ? nativeSessionStorage().windowsOrdinalCaseFold : undefined;
-				const foldedPrefix = fold?.(prefix);
-				for (const name of fs.readdirSync(directory)) {
-					if (!name.startsWith(prefix) && (!fold || fold(name.slice(0, prefix.length)) !== foldedPrefix)) continue;
+				const isSpill = deletionPrefixMatcher(prefix);
+				for (const name of names) {
+					if (!isSpill(name)) continue;
 					const candidate = path.join(directory, name);
 					const requested = path.join(directory, prefix + name.slice(prefix.length));
 					if (
