@@ -25,6 +25,7 @@ import { JobsObserver } from "../src/modes/jobs-observer";
 import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
 import { getCurrentThemeName, initTheme, setTheme, setThemeInstance } from "../src/modes/theme/theme";
 import type { InteractiveModeContext } from "../src/modes/types";
+import { createMainRootStub } from "./helpers/main-root-stub";
 import { loadTestTheme } from "./helpers/test-theme";
 
 const testTheme = await loadTestTheme();
@@ -94,6 +95,12 @@ function makeComposerHarness() {
 			terminal: { rows: 30, columns: 80 },
 		},
 	} as unknown as InteractiveModeContext;
+	(ctx as unknown as { mainRoot: unknown }).mainRoot = createMainRootStub({
+		editor,
+		editorContainer,
+		ui: (ctx as unknown as { ui: { setFocus: (component: unknown) => void; requestRender: () => void } }).ui,
+		getRestoreComposer: () => (ctx as unknown as { restoreComposer?: () => void }).restoreComposer,
+	});
 	return { editor, editorContainer, chatContainer, ctx, overlays };
 }
 
@@ -493,6 +500,12 @@ describe("reusable composer lifecycle across remaining overlay open paths (#4657
 					harness.editorContainer.addChild(framed);
 				},
 			} as unknown as InteractiveModeContext;
+			(petCtx as unknown as { mainRoot: unknown }).mainRoot = createMainRootStub({
+				editor: harness.editor,
+				editorContainer: harness.editorContainer,
+				ui: (petCtx as unknown as { ui: { setFocus: (component: unknown) => void; requestRender: () => void } }).ui,
+				getRestoreComposer: () => (petCtx as unknown as { restoreComposer?: () => void }).restoreComposer,
+			});
 			const controller = new SelectorController(petCtx);
 			const debugCtx = {
 				...petCtx,
