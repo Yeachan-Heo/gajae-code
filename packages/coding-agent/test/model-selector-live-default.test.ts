@@ -24,6 +24,7 @@ import { SessionManager } from "@gajae-code/coding-agent/session/session-manager
 import { runSubprocessOnce } from "@gajae-code/coding-agent/task/executor";
 import { TempDir } from "@gajae-code/utils";
 import { YAML } from "bun";
+import { createMainRootStub } from "./helpers/main-root-stub";
 import { loadTestTheme } from "./helpers/test-theme";
 
 const PRIMARY = "openai-codex/gpt-6.3-astra";
@@ -171,22 +172,26 @@ interface SelectorHarness {
 
 function attachSelector(f: Fixture): SelectorHarness {
 	const added: ModelSelectorComponent[] = [];
+	const editor = {};
+	const restoreComposer = () => {};
+	const ui = {
+		terminal: { columns: 140, rows: 40 },
+		setFocus: () => {},
+		requestRender: () => {},
+		requestLayoutRender: () => {},
+	};
+	const editorContainer = {
+		clear: () => {},
+		detachChild: () => {},
+		addChild: (child: unknown) => {
+			added.push(child as ModelSelectorComponent);
+			return child;
+		},
+	};
 	const ctx: Record<string, unknown> = {
-		ui: {
-			terminal: { columns: 140, rows: 40 },
-			setFocus: () => {},
-			requestRender: () => {},
-			requestLayoutRender: () => {},
-		},
-		editorContainer: {
-			clear: () => {},
-			detachChild: () => {},
-			addChild: (child: ModelSelectorComponent) => {
-				added.push(child);
-				return child;
-			},
-		},
-		editor: {},
+		ui,
+		editorContainer,
+		editor,
 		settings: f.settings,
 		session: f.session,
 		isInitialized: true,
@@ -195,9 +200,15 @@ function attachSelector(f: Fixture): SelectorHarness {
 		updateEditorTopBorder: () => {},
 		showStatus: () => {},
 		showError: () => {},
-		restoreComposer: () => {},
+		restoreComposer,
 		notifyConfigChanged: async () => {},
 		showWarning: () => {},
+		mainRoot: createMainRootStub({
+			editor,
+			editorContainer,
+			ui,
+			getRestoreComposer: () => restoreComposer,
+		}),
 	};
 	const controller = new SelectorController(ctx as never);
 	ctx.refreshModelSelectorConfiguration = () => controller.refreshConfiguration();
