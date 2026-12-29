@@ -8,7 +8,7 @@ import type { AsyncJobManager } from "../../async/job-manager";
 import type { KeyId } from "../../config/keybindings";
 import { settings } from "../../config/settings";
 import type { MessageRenderer } from "../../extensibility/extensions/types";
-import type { HostedFocusTarget, HostedSessionSummary } from "../../sdk/subsession-service";
+import type { HostedFocusTarget, HostedSessionSummary, RetainedSubsessionSummary } from "../../sdk/subsession-service";
 import { isSilentAbort } from "../../session/messages";
 import type { FileEntry, SessionEntry, SessionMessageEntry } from "../../session/session-manager";
 import {
@@ -49,7 +49,7 @@ import {
 	type TranscriptViewState,
 } from "./transcript-viewer-overlay";
 
-type HostedRow = HostedSessionSummary | HostedFocusTarget;
+type HostedRow = HostedSessionSummary | HostedFocusTarget | RetainedSubsessionSummary;
 
 export interface ObserverRenderOptions {
 	ui?: TranscriptRenderUi;
@@ -605,9 +605,16 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#focus(id === "main" ? "main" : `Task:${id}`);
 	}
 	focusChild(id: string): boolean {
-		const matches = this.#rows().filter(row => row.key === `Task:${id}` || row.key === `GJC:${id}`);
+		const hosted = (this.#hosted?.() ?? [])
+			.filter(row => ("handle" in row ? row.handle === id || row.sessionId === id : row.sessionId === id))
+			.map(row => hostedKey(row));
+		const tasks = this.#registry
+			.getSessions()
+			.filter(row => row.kind === "subagent" && row.id === id)
+			.map(row => `Task:${row.id}`);
+		const matches = [...hosted, ...tasks];
 		if (matches.length !== 1) return false;
-		this.#focus(matches[0].key);
+		this.#focus(matches[0]!);
 		return true;
 	}
 	get onRoster(): boolean {
@@ -694,7 +701,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (this.#selectedKey?.startsWith("GJC:")) {
 			const child = this.#child();
 			if (!child) return "Session target is unavailable; draft retained.";
-			if (!("handle" in child)) return "Missing owned handle; controls are unavailable.";
+			if (!("handle" in child)) {
+				if (child.hostState === "offline") return "Host offline; read-only transcript retained.";
+				if (child.hostState === "unavailable") return "Child history unavailable; controls are unavailable.";
+				if (child.hostState === "closed") return "Host closed; transcript retained.";
+				return "Missing owned handle; controls are unavailable.";
+			}
 			if (child.hostState === "closed") return "Host closed; transcript retained.";
 			if (child.hostState === "closing") return "Host is closing; controls are unavailable.";
 			if (child.hostState === "uncertain") return "Host state is uncertain; controls are unavailable.";
@@ -770,7 +782,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}
 	}
 	override render(width: number): string[] {
-		const line = (text: string) => truncateToWidth(singleLine(text), width);
+		const line = (text: string) => truncateToWidth(singleLine(Bun.stripANSI(text)), width);
 		if (this.#rosterKey !== undefined) {
 			const sessions = this.#rows();
 			const selected = sessions.findIndex(row => row.key === this.#rosterKey);
@@ -785,15 +797,18 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}
 		if (this.#selectedKey?.startsWith("GJC:") && !this.#detail) {
 			const child = this.#child();
-			return [
-				child
-					? `[GJC] [${child.hostState}] ${child.label} (${child.sessionId})`
-					: `Session unavailable: ${this.#selectedKey}`,
-				...(child
-					? [`cwd: ${child.cwd}`, "Last recorded host state only. Transcript and controls unavailable."]
-					: []),
-				...(this.#composing ? this.#renderComposer(width) : []),
-			].map(line);
+			const hasOfflineTranscript = child && "sessionFile" in child && typeof child.sessionFile === "string";
+			if (!hasOfflineTranscript)
+				return [
+					child
+						? `[GJC] [${child.hostState}] ${child.label} (${child.sessionId})`
+						: `Session unavailable: ${this.#selectedKey}`,
+					...(child
+						? [`cwd: ${child.cwd}`, "Last recorded host state only. Transcript and controls unavailable."]
+						: []),
+					...(this.#composing ? this.#renderComposer(width) : []),
+					"[/]:cycle  s:sessions  Esc:roster",
+				].map(line);
 		}
 		const lines = super.render(width);
 		const footer: string[] = [];
@@ -920,7 +935,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		const isGjc = key.startsWith("GJC:");
 		const isMain = row.kind === "Main";
 		const parentLabel = options.parentLabel ?? this.mainLabel;
-		if (isGjc && !this.#detail) {
+		if (isGjc && !this.#detail && !("sessionFile" in (this.#child() ?? {}))) {
 			const child = this.#child();
 			const composerLines = this.#renderComposer(width);
 			if (!child) {
@@ -977,6 +992,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			);
 			if (this.#detail?.status && this.#detail.status !== "Loading transcript…")
 				header.push(truncateToWidth(theme.fg("dim", sanitizeText(this.#detail.status)), width));
+			else if (!this.#detail)
+				header.push(
+					truncateToWidth(theme.fg("dim", "Read-only retained transcript · controls unavailable"), width),
+				);
 		} else {
 			const task = this.#task();
 			const info = [task?.agent, row.activity].filter(Boolean).join(" · ");
@@ -1053,6 +1072,19 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				}
 			}
 		}
+		if (child && !("handle" in child) && this.#selectedKey?.startsWith("GJC:")) {
+			const sessionFile = "sessionFile" in child ? child.sessionFile : undefined;
+			if (sessionFile) {
+				const preserve = this.#load(sessionFile);
+				this.refresh(undefined, preserve);
+				this.#trackOutput();
+				return;
+			}
+			this.#clearSource();
+			this.refresh(undefined, false);
+			this.#trackOutput();
+			return;
+		}
 		if (child && "handle" in child && child.hostState === "open" && this.#service) {
 			const view = this.#views.get(hostedKey(child));
 			const previousRecipient = this.#recipient;
@@ -1080,6 +1112,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			if (pendingPrompt && this.#composer.getValue() === pendingPrompt.text)
 				this.#notice = "Delivery unconfirmed; retry the same draft.";
 			detail.start();
+			return;
+		}
+		if (this.#selectedKey?.startsWith("GJC:")) {
+			this.#clearSource();
+			this.refresh(undefined, false);
+			this.#trackOutput();
 			return;
 		}
 
@@ -1713,6 +1751,16 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				`[GJC] [${this.#child()?.hostState ?? "unavailable"}] ${child.label} (${child.sessionId})`,
 				`${this.#detail.status} · cwd: ${child.cwd}`,
 			].map(text => sanitizeDisplayLine(text).replace(/\t/g, " "));
+		}
+		if (this.#selectedKey?.startsWith("GJC:")) {
+			const child = this.#child();
+			if (child && !("handle" in child)) {
+				const hasTranscript = "sessionFile" in child && typeof child.sessionFile === "string";
+				return [
+					`[GJC] [${child.hostState}] ${child.label} (${child.sessionId})`,
+					`${hasTranscript ? "Read-only retained transcript" : "Child history unavailable"} · cwd: ${child.cwd}`,
+				].map(text => Bun.stripANSI(text).replace(/[\r\n\t]/g, " "));
+			}
 		}
 
 		const session = this.#sessionForSource();
