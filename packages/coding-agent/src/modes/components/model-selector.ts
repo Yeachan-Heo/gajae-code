@@ -68,6 +68,7 @@ import {
 	resolveModelRoleValue,
 	type ScopedModelSelection,
 } from "../../config/model-resolver";
+import { type DefaultModelRoleView, resolveDefaultModelRoleView } from "../../config/model-role-view";
 import { type ModelSelectorValue, normalizeModelSelectorValue, selectorHead } from "../../config/model-selector-value";
 import type { ModelProfileConfig } from "../../config/models-config-schema";
 import { getProviderAuthHealth } from "../../config/provider-auth-health";
@@ -653,6 +654,8 @@ export class ModelSelectorComponent extends Container {
 	#configuredDefaultChain?: readonly string[];
 	/** Saved session default chain shown and edited as the non-profile /model default. */
 	#sessionDefaultChain?: readonly string[];
+	/** Effective-vs-saved default-role view computed by the session owner. */
+	#defaultRoleView?: DefaultModelRoleView;
 	#isFastForProvider: (provider?: string, supportsServiceTier?: boolean) => boolean = () => false;
 	#isFastForSubagentProvider: (provider?: string, supportsServiceTier?: boolean) => boolean = () => false;
 	#isCurrentModelFastModeActive: () => boolean = () => false;
@@ -759,6 +762,8 @@ export class ModelSelectorComponent extends Container {
 			configuredDefaultChain?: readonly string[];
 			/** Saved session default model chain shown by /model. */
 			sessionDefaultChain?: readonly string[];
+			/** Effective-vs-saved default-role view; takes precedence over raw chains. */
+			defaultRoleView?: DefaultModelRoleView;
 			smartRoutingPreview?: (draft: AutoroutingSetup) => RoutingSettingsPreview;
 			smartRoutingDiscardPreview?: (preview: RoutingSettingsPreview) => void;
 			smartRoutingStateUnknown?: () => boolean;
@@ -807,6 +812,7 @@ export class ModelSelectorComponent extends Container {
 		this.#activeModelProfile = options?.activeModelProfile;
 		this.#configuredDefaultChain = options?.configuredDefaultChain;
 		this.#sessionDefaultChain = options?.sessionDefaultChain;
+		this.#defaultRoleView = options?.defaultRoleView;
 		this.#isFastForProvider = options?.isFastForProvider ?? (() => false);
 		this.#isFastForSubagentProvider = options?.isFastForSubagentProvider ?? (() => false);
 		this.#isUltrafastForProvider = options?.isUltrafastForProvider ?? (() => false);
@@ -1035,8 +1041,45 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#savedDefaultChain(): readonly string[] | undefined {
+		if (this.#defaultRoleView) {
+			return this.#defaultRoleView.savedChain.length > 0 ? this.#defaultRoleView.savedChain : undefined;
+		}
 		const chain = this.#activeModelProfile ? this.#configuredDefaultChain : this.#sessionDefaultChain;
 		return chain?.length ? chain : undefined;
+	}
+
+	#currentDefaultRoleView(): DefaultModelRoleView {
+		if (this.#defaultRoleView) return this.#defaultRoleView;
+		return resolveDefaultModelRoleView({
+			savedChain: this.#savedDefaultChain(),
+			settings: this.#settings,
+			modelRegistry: this.#modelRegistry,
+			credentialSessionId: this.#authSessionId,
+			activeModelProfile: this.#activeModelProfile,
+			liveModel: this.#currentModel,
+			liveThinkingLevel: this.#currentThinkingLevel,
+		});
+	}
+
+	/**
+	 * Re-resolve the stored default-role view against the current model catalog.
+	 * The view is a resolution snapshot too: a catalog change can make a saved
+	 * default model available or unavailable, and keeping the old snapshot would
+	 * leave the DEFAULT row stale while other role bindings refresh.
+	 */
+	#refreshDefaultRoleView(): void {
+		const view = this.#defaultRoleView;
+		if (!view) return;
+		this.#defaultRoleView = resolveDefaultModelRoleView({
+			savedChain: view.savedChain,
+			settings: this.#settings,
+			modelRegistry: this.#modelRegistry,
+			credentialSessionId: this.#authSessionId,
+			activeModelProfile: this.#activeModelProfile,
+			liveModel: this.#currentModel,
+			liveThinkingLevel: this.#currentThinkingLevel,
+			fallbackActive: view.relation === "fallback",
+		});
 	}
 
 	#effectiveRoleChain(role: ModelRoleTarget): string[] {
@@ -1099,6 +1142,7 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#loadRoleModels(): RoleAssignments {
+		this.#refreshDefaultRoleView();
 		const roles: RoleAssignments = {};
 		const allModels = this.#modelRegistry.getAll(this.#authSessionId);
 		const matchPreferences = { usageOrder: this.#settings.getStorage()?.getModelUsageOrder() };
@@ -1172,6 +1216,7 @@ export class ModelSelectorComponent extends Container {
 			activeModelProfile?: string;
 			configuredDefaultChain?: readonly string[];
 			sessionDefaultChain?: readonly string[];
+			defaultRoleView?: DefaultModelRoleView;
 		} = {},
 	): void {
 		if ("currentModel" in options) this.#currentModel = options.currentModel;
@@ -1179,6 +1224,7 @@ export class ModelSelectorComponent extends Container {
 		if ("activeModelProfile" in options) this.#activeModelProfile = options.activeModelProfile;
 		if ("configuredDefaultChain" in options) this.#configuredDefaultChain = options.configuredDefaultChain;
 		if ("sessionDefaultChain" in options) this.#sessionDefaultChain = options.sessionDefaultChain;
+		if ("defaultRoleView" in options) this.#defaultRoleView = options.defaultRoleView;
 		this.#refreshCatalogView();
 	}
 
@@ -3379,9 +3425,19 @@ export class ModelSelectorComponent extends Container {
 		}
 		if (parts.length > 0) lines.push(theme.fg("muted", `Current: ${parts.join(" · ")}`));
 		for (const role of PROFILE_ROLE_PREVIEW_ORDER) {
+			const label = GJC_MODEL_ASSIGNMENT_TARGETS[role].tag ?? role.toUpperCase();
+			if (role === "default") {
+				const view = this.#currentDefaultRoleView();
+				if (view.savedHead !== undefined) {
+					const formatted = this.#formatDefaultRoleLabel(view, 200);
+					if (formatted) {
+						lines.push(theme.fg("dim", `  ${label}: ${formatted}`));
+						continue;
+					}
+				}
+			}
 			const assigned = this.#roles[role];
 			if (!assigned) continue;
-			const label = GJC_MODEL_ASSIGNMENT_TARGETS[role].tag ?? role.toUpperCase();
 			lines.push(
 				theme.fg("dim", `  ${label}: ${this.#formatAssignedModelLabel(assigned.model, assigned.thinkingLevel)}`),
 			);
@@ -3411,6 +3467,51 @@ export class ModelSelectorComponent extends Container {
 		if (thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit) {
 			const effort = `(${getThinkingLevelMetadata(thinkingLevel, model).label})`;
 			label += ` ${color ? theme.fg("dim", effort) : effort}`;
+		}
+		const billing = this.#billingPathForModel(model)?.label;
+		if (billing) label += ` ${color ? theme.fg("warning", `[${billing}]`) : `[${billing}]`}`;
+		return truncateToWidth(label, maxWidth);
+	}
+
+	#formatSavedDefaultValue(view: DefaultModelRoleView): string | undefined {
+		const prefix = this.#activeModelProfile ? "preset" : "saved";
+		if (view.savedModel) {
+			if (view.relation === "thinking") {
+				const savedLevel = view.savedThinkingLevel ?? ThinkingLevel.Inherit;
+				return `${prefix}: ${getThinkingLevelMetadata(savedLevel, view.savedModel).label}`;
+			}
+			const savedSelector = `${sanitizeText(view.savedModel.provider)}/${sanitizeText(view.savedModel.id)}`;
+			if (view.savedThinkingLevel !== undefined) {
+				return `${prefix}: ${savedSelector} (${getThinkingLevelMetadata(view.savedThinkingLevel, view.savedModel).label})`;
+			}
+			return `${prefix}: ${savedSelector}`;
+		}
+		if (!view.savedHead) return undefined;
+		const raw = cleanRoleText(view.savedHead).replace(/\s+/g, " ").trim();
+		return `${prefix}: ${raw} (unavailable)`;
+	}
+
+	#formatDefaultRoleLabel(view: DefaultModelRoleView, maxWidth: number, color?: ThemeColor): string | undefined {
+		const model = view.displayModel;
+		if (!model) return undefined;
+		const provider = sanitizeText(model.provider).replace(/\s+/g, " ").trim();
+		const id = sanitizeText(model.id).replace(/\s+/g, " ").trim();
+		let label = color ? theme.fg("dim", `${provider}/`) + theme.fg(color, id) : `${provider}/${id}`;
+		const details: string[] = [];
+		const thinkingLevel = view.displayThinkingLevel;
+		if (thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit) {
+			details.push(getThinkingLevelMetadata(thinkingLevel, model).label);
+		}
+		if (view.relation === "fallback" || view.relation === "temporary") {
+			details.push(view.relation);
+		}
+		if (view.relation === "thinking" || view.relation === "fallback" || view.relation === "temporary") {
+			const savedValue = this.#formatSavedDefaultValue(view);
+			if (savedValue) details.push(savedValue);
+		}
+		if (details.length > 0) {
+			const detail = `(${details.join(", ")})`;
+			label += ` ${color ? theme.fg("dim", detail) : detail}`;
 		}
 		const billing = this.#billingPathForModel(model)?.label;
 		if (billing) label += ` ${color ? theme.fg("warning", `[${billing}]`) : `[${billing}]`}`;
@@ -4274,6 +4375,19 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#formatRoleBindingFor(role: ModelRoleTarget, maxWidth = ROLE_BINDING_MAX_WIDTH, color?: ThemeColor): string {
+		if (role.path === "modelRoles" && role.name === "default") {
+			const view = this.#currentDefaultRoleView();
+			if (this.#defaultRoleView !== undefined || view.savedHead !== undefined) {
+				if (view.displayModel !== undefined) {
+					const formatted = this.#formatDefaultRoleLabel(view, maxWidth, color);
+					if (formatted) return formatted;
+				}
+				if (view.savedHead !== undefined) {
+					const displayed = truncateToWidth(cleanRoleText(view.savedHead).replace(/\s+/g, " ").trim(), maxWidth);
+					return `${displayed} (unavailable)`;
+				}
+			}
+		}
 		const savedSessionDefault =
 			role.path === "modelRoles" && role.name === "default" ? this.#savedDefaultChain() : undefined;
 		const configured =
