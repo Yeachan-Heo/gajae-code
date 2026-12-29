@@ -648,6 +648,7 @@ describe("independent authenticated protocol inventories", () => {
 			context.securityPolicy,
 		);
 		const open = spyOn(native, "openRecoveryFsRoot");
+		const openExpected = spyOn(native, "openRecoveryFsRootExpected");
 		const retain = spyOn(native.RecoveryFsRoot.prototype, "retainManagedDirectory");
 		try {
 			const inspect = managedGcProtocolInspectorForLock(fixture.scope, lock);
@@ -666,9 +667,11 @@ describe("independent authenticated protocol inventories", () => {
 			).toBe(true);
 			expect(protocolFilesystemSnapshot(fixture.temporaryRoot)).toEqual(before);
 			expect(open).not.toHaveBeenCalled();
+			expect(openExpected).not.toHaveBeenCalled();
 			expect(retain).not.toHaveBeenCalled();
 		} finally {
 			open.mockRestore();
+			openExpected.mockRestore();
 			retain.mockRestore();
 			await lock.release();
 		}
@@ -3851,6 +3854,9 @@ describe("managed GC retirement journal", () => {
 			const openRecoveryFsRoot = spyOn(native, "openRecoveryFsRoot").mockImplementation(() => {
 				throw new Error("readonly_recovery_open_called");
 			});
+			const openRecoveryFsRootExpected = spyOn(native, "openRecoveryFsRootExpected").mockImplementation(() => {
+				throw new Error("readonly_recovery_open_called");
+			});
 			try {
 				verifyTaskArtifactOwnerPhysicalRetirement(
 					taskArtifactOwnerStorageContextForScope(fixture.scope),
@@ -3858,8 +3864,10 @@ describe("managed GC retirement journal", () => {
 					outcome,
 				);
 				expect(openRecoveryFsRoot).not.toHaveBeenCalled();
+				expect(openRecoveryFsRootExpected).not.toHaveBeenCalled();
 			} finally {
 				openRecoveryFsRoot.mockRestore();
+				openRecoveryFsRootExpected.mockRestore();
 			}
 		}
 		if (outcome.kind === "payload_retired") {
@@ -3976,6 +3984,9 @@ describe("managed GC retirement journal", () => {
 		const openRecoveryFsRoot = spyOn(native, "openRecoveryFsRoot").mockImplementation(() => {
 			throw new Error("readonly_recovery_open_called");
 		});
+		const openRecoveryFsRootExpected = spyOn(native, "openRecoveryFsRootExpected").mockImplementation(() => {
+			throw new Error("readonly_recovery_open_called");
+		});
 		const retainedAuthority = managedDirectoryAuthorityForScope(fixture.scope);
 		const retainManagedDirectory = retainedAuthority
 			? spyOn(retainedAuthority, "retainManagedDirectory").mockImplementation(() => {
@@ -4045,11 +4056,13 @@ describe("managed GC retirement journal", () => {
 				reader.close();
 			}
 			expect(openRecoveryFsRoot).not.toHaveBeenCalled();
+			expect(openRecoveryFsRootExpected).not.toHaveBeenCalled();
 			if (retainManagedDirectory) expect(retainManagedDirectory).not.toHaveBeenCalled();
 			expect(snapshotTree(fixture.temporaryRoot)).toEqual(before);
 		} finally {
 			retainManagedDirectory?.mockRestore();
 			openRecoveryFsRoot.mockRestore();
+			openRecoveryFsRootExpected.mockRestore();
 		}
 	});
 
