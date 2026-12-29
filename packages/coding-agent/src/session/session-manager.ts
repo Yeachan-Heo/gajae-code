@@ -152,6 +152,7 @@ import {
 	type SessionStorageStat,
 } from "../sdk/session-readonly/storage";
 import type { SessionRecapRecord } from "../sdk/session-recap";
+import type { SpawnRelationV1 } from "../sdk/subsession-relation";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { EvictedToolOutputHandle } from "../tools/output-meta";
 import {
@@ -243,6 +244,7 @@ import {
 	removePublishedFileExpected,
 	replaceManagedFileSync,
 	retainManagedDirectoryAuthority,
+	withExactReplaceTransientRetryLimit,
 } from "./internal/managed-session-storage";
 import { withManagedSessionTransaction } from "./internal/managed-session-transaction";
 import {
@@ -417,6 +419,7 @@ import {
 } from "./session-storage";
 import { parseFirstJsonlLine } from "./session-transcript-header";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
+import { retryTranscriptAppendAfterSharingViolation } from "./transcript-append-lock-retry";
 
 function isUnderProjectGjc(cwd: string, targetPath: string): boolean {
 	const relative = path.relative(path.join(path.resolve(cwd), ".gjc"), path.resolve(targetPath));
@@ -431,6 +434,8 @@ export interface SessionHeader extends MutableSessionHeaderFields {
 	timestamp: string;
 	cwd: string;
 	parentSession?: string;
+	/** Durable hosted-child provenance; independent of fork lineage (`parentSession`). */
+	spawnProvenance?: SpawnRelationV1;
 	/**
 	 * `"cwd"` confines tool and shell paths to this session's cwd and its
 	 * descendants. Absent on ordinary sessions. The marker is durable: a confined
@@ -589,6 +594,7 @@ function assertExpectedTranscriptInspection(
 
 export interface NewSessionOptions {
 	parentSession?: string;
+	spawnProvenance?: SpawnRelationV1;
 	/** Skip flushing the current session and delete it instead of saving. */
 	drop?: boolean;
 }
@@ -11228,6 +11234,7 @@ export class SessionManager {
 				cwd: this.cwd,
 				...(this.filesystemScope ? { filesystemScope: this.filesystemScope } : {}),
 				parentSession: options?.parentSession,
+				...(options?.spawnProvenance === undefined ? {} : { spawnProvenance: options.spawnProvenance }),
 			},
 			adoptsLifecycleId: preallocated !== undefined,
 		};
@@ -12691,8 +12698,8 @@ export class SessionManager {
 	}
 
 	/** Initialize with a new session (used by factory methods). */
-	#initNewSession(): void {
-		this.#newSessionSync();
+	#initNewSession(options?: NewSessionOptions): void {
+		this.#newSessionSync(options);
 	}
 
 	/**
@@ -24521,6 +24528,31 @@ export class SessionManager {
 		return this.#appendMessageWithId(message, this.#generateEntryId(), options);
 	}
 
+	/**
+	 * Retry a canonical append refused by a path-free Windows sharing violation, once per
+	 * scheduled delay, while the transcript still matches the identity expected before the
+	 * refused attempt. Each reattempt bounds the native pre-mutation transient lock retries
+	 * to zero so a still-held lock fails fast instead of blocking the event loop for the
+	 * full native wait; the async delays let a same-process lock closer run. Every retry
+	 * forwards the same options; another writer's change or any other refusal propagates
+	 * unchanged.
+	 */
+	async retryAppendMessageAfterTranscriptLock(
+		message: Parameters<SessionManager["appendMessage"]>[0],
+		options: Pick<SessionMessageEntry, "thinkingPrefixProvenance"> | undefined,
+		refusal: unknown,
+	): Promise<string> {
+		const expectedIdentity =
+			this.destination.kind === "managed" && this.#managedPersistExpectedIdentity
+				? { ...this.#managedPersistExpectedIdentity }
+				: undefined;
+		return retryTranscriptAppendAfterSharingViolation(
+			refusal,
+			() => withExactReplaceTransientRetryLimit(0, () => this.appendMessage(message, options)),
+			() => this.#managedTranscriptMatchesExpectedIdentity(expectedIdentity),
+		);
+	}
+
 	#appendMessageWithId(
 		message: Parameters<SessionManager["appendMessage"]>[0],
 		id: string,
@@ -24576,6 +24608,24 @@ export class SessionManager {
 			}
 		}
 		return entry.id;
+	}
+
+	#managedTranscriptMatchesExpectedIdentity(expected: ManagedFileIdentity | undefined): boolean {
+		if (this.destination.kind !== "managed" || !this.#sessionFile || !expected?.sha256) return false;
+		try {
+			const store = this.#managedTranscriptStore(this.#sessionFile);
+			const bounded = store.captureBoundedAppendExpectation(path.basename(this.#sessionFile));
+			return (
+				bounded !== undefined &&
+				bounded.dev === expected.dev.toString() &&
+				bounded.ino === expected.ino.toString() &&
+				bounded.nlink === expected.nlink.toString() &&
+				bounded.size === String(expected.size) &&
+				bounded.sha256 === expected.sha256
+			);
+		} catch {
+			return false;
+		}
 	}
 
 	/**
@@ -27231,6 +27281,7 @@ export class SessionManager {
 		storage: SessionStorage = new FileSessionStorage(),
 		ownership?: SessionOwnershipDecision,
 		confined = false,
+		options?: Pick<NewSessionOptions, "spawnProvenance">,
 	): SessionManager {
 		const destination = destinationFor(cwd, destinationInput, storage);
 		if (confined) {
@@ -27248,7 +27299,7 @@ export class SessionManager {
 			false,
 			confined ? "cwd" : undefined,
 		);
-		manager.#initNewSession();
+		manager.#initNewSession(options);
 		// Sync factory: the fresh id is claimed in the background; nothing is written before a turn.
 		manager.#ownershipClaims.claimInBackground(manager.#sessionId);
 		return manager;

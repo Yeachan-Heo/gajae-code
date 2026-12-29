@@ -4222,6 +4222,7 @@ export const SETTINGS_SCHEMA = {
 			"contextdev",
 			"tinyfish",
 			"searchapi",
+			"serpapi",
 			"webrouter",
 		] as const,
 		default: "auto",
@@ -4290,6 +4291,7 @@ export const SETTINGS_SCHEMA = {
 				{ value: "contextdev", label: "Context.dev", description: "Requires CONTEXT_DEV_API_KEY" },
 				{ value: "tinyfish", label: "TinyFish", description: "Requires TINYFISH_API_KEY" },
 				{ value: "searchapi", label: "SearchApi", description: "Requires SEARCHAPI_API_KEY" },
+				{ value: "serpapi", label: "SerpApi", description: "Google results; requires SERPAPI_API_KEY" },
 				{
 					value: "webrouter",
 					label: "WebRouter",
