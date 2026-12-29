@@ -99,6 +99,19 @@ const ModelThinkingSchema = z
 				message: "Thinking defaultLevel must be omitted when defaultOff is true.",
 			});
 		}
+		if (value.defaultOff === true && value.supportsOff === false) {
+			context.addIssue({
+				code: "custom",
+				message: "Thinking defaultOff must not be true when supportsOff is false.",
+			});
+		}
+	})
+	// JSON Schema generation cannot infer the cross-field checks in superRefine.
+	.meta({
+		anyOf: [
+			{ properties: { defaultOff: { const: false } } },
+			{ properties: { defaultLevel: false, supportsOff: { const: true } } },
+		],
 	});
 
 const RequestTransformSchema = z

@@ -500,7 +500,24 @@
 										"maxLevel",
 										"mode"
 									],
-									"additionalProperties": false
+									"additionalProperties": false,
+									"anyOf": [
+										{
+											"properties": {
+												"defaultOff": {
+													"const": false
+												}
+											}
+										},
+										{
+											"properties": {
+												"defaultLevel": false,
+												"supportsOff": {
+													"const": true
+												}
+											}
+										}
+									]
 								},
 								"input": {
 									"type": "array",
@@ -922,7 +939,24 @@
 										"maxLevel",
 										"mode"
 									],
-									"additionalProperties": false
+									"additionalProperties": false,
+									"anyOf": [
+										{
+											"properties": {
+												"defaultOff": {
+													"const": false
+												}
+											}
+										},
+										{
+											"properties": {
+												"defaultLevel": false,
+												"supportsOff": {
+													"const": true
+												}
+											}
+										}
+									]
 								},
 								"input": {
 									"type": "array",

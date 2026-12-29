@@ -1020,6 +1020,18 @@ describe("signed model preset registry", () => {
 		);
 	});
 
+	test("rejects a signed preset that defaults to unsupported Off", async () => {
+		const data = await fixture();
+		const preset = {
+			...registryPreset("unsupported-default-off"),
+			reasoning: true,
+			thinking: { mode: "effort", minLevel: "low", maxLevel: "high", defaultOff: true, supportsOff: false },
+		} as const;
+		await expect(accept(data, signedRegistry(data.privateKey, 1, [], [preset]))).rejects.toThrow(
+			/defaultOff must not be true when supportsOff is false/i,
+		);
+	});
+
 	test("rejects thinking metadata that sets both defaultOff and defaultLevel", async () => {
 		const data = await fixture();
 		const contradictory = {

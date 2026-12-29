@@ -359,6 +359,12 @@ const ThinkingSchema = z
 				message: "Thinking defaultLevel must be omitted when defaultOff is true.",
 			});
 		}
+		if (value.defaultOff === true && value.supportsOff === false) {
+			context.addIssue({
+				code: "custom",
+				message: "Thinking defaultOff must not be true when supportsOff is false.",
+			});
+		}
 		if (value.minLevel === undefined || value.maxLevel === undefined) {
 			context.addIssue({ code: "custom", message: "Thinking metadata requires minLevel and maxLevel." });
 		}
@@ -669,7 +675,7 @@ function isValidThinking(value: unknown): boolean {
 	const maxRank = EFFORT_RANK[maxLevel];
 	if (minRank === undefined || maxRank === undefined || minRank > maxRank) return false;
 	const defaultLevel = value.defaultLevel;
-	if (value.defaultOff === true && defaultLevel !== undefined) return false;
+	if (value.defaultOff === true && (defaultLevel !== undefined || value.supportsOff === false)) return false;
 	let defaultRank: number | undefined;
 	if (defaultLevel !== undefined) {
 		if (typeof defaultLevel !== "string") return false;

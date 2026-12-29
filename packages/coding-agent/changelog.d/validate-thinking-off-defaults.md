@@ -1,0 +1,3 @@
+### Fixed
+
+- Reject a default of Off when a model, override, or registry preset explicitly disallows turning thinking off. The models.yml editor schema now also rejects a simultaneous default effort and default Off.
