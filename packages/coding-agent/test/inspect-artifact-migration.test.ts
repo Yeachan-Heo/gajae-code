@@ -4,6 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { CURRENT_SESSION_VERSION } from "../src/sdk/session-readonly/format";
 import {
+	bindArtifactInventoryCandidate,
+	listManagedCandidates,
 	MANAGED_TOMBSTONES_DIRECTORY,
 	managedInternalDirectory,
 	resolveManagedScope,
@@ -113,3 +115,40 @@ it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 	},
 	30000,
 );
+
+it.skipIf(process.platform !== "linux")("refuses ENAMETOOLONG only in strict legacy discovery", async () => {
+	const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "preflight-length-"));
+	const cwd = path.join(root, "x".repeat(240), "workspace");
+	const agentDir = path.join(root, "agent");
+	const sessionsRoot = path.join(agentDir, "sessions");
+	try {
+		await fs.mkdir(cwd, { recursive: true, mode: 0o700 });
+		await fs.mkdir(sessionsRoot, { recursive: true, mode: 0o700 });
+		const resolved = resolveManagedScope({ cwd, agentDir, sessionsRoot });
+		if (resolved.kind !== "resolved") throw new Error(resolved.code);
+		const { scope } = resolved;
+		const prepared = prepareManagedSessionScopeForWriteSync(scope);
+		if (prepared.kind !== "resolved") throw new Error(prepared.code);
+		managedDirectoryAuthorityForScope(scope)?.close();
+		const id = "long-path";
+		const header = { type: "session", version: CURRENT_SESSION_VERSION, id, cwd, timestamp: "2026-06-01" };
+		await fs.writeFile(path.join(scope.directoryPath, "time_s.jsonl"), `${JSON.stringify(header)}\n`, {
+			mode: 0o600,
+		});
+		// Use NAME_MAX to exercise the same filesystem error as an overlong
+		// full pathname, without relying on a particular temporary root length.
+		const listing = listManagedCandidates(scope);
+		expect(listing.kind).toBe("complete");
+		if (listing.kind === "complete") expect(listing.owned).toHaveLength(1);
+		expect(() => bindArtifactInventoryCandidate(scope, id)).toThrow(/ENAMETOOLONG/);
+		const result =
+			await Bun.$`${process.execPath} ${path.join(import.meta.dir, "../scripts/inspect-artifact-migration.ts")} --offline ${agentDir} ${cwd} ${id}`
+				.quiet()
+				.nothrow();
+		expect(result.exitCode).toBe(1);
+		expect(result.text()).toBe("");
+		expect(result.stderr.toString()).not.toContain(cwd);
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});

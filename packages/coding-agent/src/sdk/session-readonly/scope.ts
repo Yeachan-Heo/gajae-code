@@ -777,7 +777,9 @@ function listDirectoryCandidates(
 		directoryStat = fs.lstatSync(directory);
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
-		if (code === "ENOENT" || (provenance === "legacy" && code === "ENAMETOOLONG")) return [];
+		// A discovered child can exceed PATH_MAX even when its component is
+		// legal. Only the best-effort picker may treat that as an empty listing.
+		if (code === "ENOENT" || (!requireComplete && provenance === "legacy" && code === "ENAMETOOLONG")) return [];
 		throw error;
 	}
 	if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) throw new Error("unsafe directory");
