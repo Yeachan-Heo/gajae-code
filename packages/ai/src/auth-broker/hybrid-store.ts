@@ -34,6 +34,7 @@ import type {
 	SafeUsageReport,
 	SnapshotCredential,
 	StoredAuthCredential,
+	UsageAccessDenial,
 } from "../auth-storage";
 import { SqliteAuthCredentialStore, selectOrganizationMatches } from "../auth-storage";
 import type { Provider } from "../types";
@@ -781,6 +782,10 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 
 	peekCachedUsagePresentation(provider: Provider, id: number): CachedUsagePresentation | undefined {
 		return isLocalId(id) ? undefined : this.#broker.peekCachedUsagePresentation(provider, id);
+	}
+
+	peekCachedUsageAccessDenial(provider: Provider, id: number): UsageAccessDenial | undefined {
+		return isLocalId(id) ? undefined : this.#broker.peekCachedUsageAccessDenial(provider, id);
 	}
 
 	recordUsagePresentation(observation: CachedUsagePresentation): void {

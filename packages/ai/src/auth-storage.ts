@@ -812,6 +812,8 @@ export interface AuthCredentialStore {
 	fetchUsageReportsForProvider?(provider: Provider, signal?: AbortSignal): Promise<UsageReport[] | null>;
 	/** Synchronous, zero-network usage presentation peek. */
 	peekCachedUsagePresentation?(provider: Provider, credentialId: number): CachedUsagePresentation | undefined;
+	/** Zero-network read of a refusal the broker reported for this account. */
+	peekCachedUsageAccessDenial?(provider: Provider, credentialId: number): UsageAccessDenial | undefined;
 	/** Record a safe usage observation after an explicit fetch/check. */
 	recordUsagePresentation?(observation: CachedUsagePresentation): void;
 	/** Read a safe, durable health observation for one credential row. */
@@ -1418,6 +1420,10 @@ type UsageCacheEntry<T> = {
 /** A provider's refusal to serve usage data for one stored account. */
 export interface UsageAccessDenial {
 	deniedAt: number;
+}
+
+export interface UsageAccessDenialEntry extends UsageAccessDenial {
+	credentialId: number;
 }
 
 interface UsageCache {
@@ -6731,8 +6737,7 @@ export class AuthStorage {
 		const report = await this.#fetchUsageUncached(request, timeoutMs, logDetails);
 		if (this.#getProviderGeneration(provider) !== credentialGeneration) return null;
 		if (report === "denied") this.#recordUsageAccessDenial(request);
-		if (report !== null && report !== "denied") {
-			this.#clearUsageAccessDenial(request);
+		else if (report !== null && this.#acceptUsageReport(request, report)) {
 			// Success: stagger per-credential cache expiry so all accounts don't
 			// refresh in the same window — Anthropic / OpenAI rate-limit `/usage`
 			// per source IP regardless of account, and synchronized 5-credential
@@ -6777,9 +6782,15 @@ export class AuthStorage {
 		});
 	}
 
-	#clearUsageAccessDenial(request: UsageRequestDescriptor): void {
-		if (!this.#readUsageAccessDenial(request)) return;
-		this.#usageCache.set(this.#buildUsageDenialCacheKey(request), { value: null, expiresAt: Date.now() });
+	/**
+	 * A successful report ends a refusal only when the provider answered it later.
+	 * Concurrent requests can finish out of order, so an older success is discarded.
+	 */
+	#acceptUsageReport(request: UsageRequestDescriptor, report: UsageReport): boolean {
+		if (!this.#withoutRefusedReport(request, report)) return false;
+		if (this.#readUsageAccessDenial(request))
+			this.#usageCache.set(this.#buildUsageDenialCacheKey(request), { value: null, expiresAt: Date.now() });
+		return true;
 	}
 
 	#readUsageAccessDenial(request: UsageRequestDescriptor): UsageAccessDenial | undefined {
@@ -6799,10 +6810,22 @@ export class AuthStorage {
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		const entry = this.#getStoredCredentials(storageProvider).find(candidate => candidate.id === credentialId);
 		if (entry?.credential.type !== "oauth") return undefined;
-		const denial = this.#readUsageAccessDenial(this.#buildUsageRequestForOauth(storageProvider, entry.credential));
+		const local = this.#readUsageAccessDenial(this.#buildUsageRequestForOauth(storageProvider, entry.credential));
+		const shared = this.#store.peekCachedUsageAccessDenial?.(storageProvider, credentialId);
+		const denial = local && shared ? (local.deniedAt > shared.deniedAt ? local : shared) : (local ?? shared);
 		// A broker store fetches its own reports, so a newer one there supersedes a refusal seen by a local check.
 		const presentation = this.#store.peekCachedUsagePresentation?.(storageProvider, credentialId);
 		return denial && presentation && presentation.fetchedAt > denial.deniedAt ? undefined : denial;
+	}
+
+	/** Refusals known for the stored accounts, for a broker to pass on to its clients. */
+	listUsageAccessDenials(provider?: Provider): UsageAccessDenialEntry[] {
+		return this.#store
+			.listAuthCredentials(provider && resolveOAuthStorageProvider(provider))
+			.flatMap(({ id, provider: storageProvider }) => {
+				const denial = this.getUsageAccessDenial(storageProvider as Provider, id);
+				return denial ? [{ credentialId: id, deniedAt: denial.deniedAt }] : [];
+			});
 	}
 
 	#captureUsageProviderGenerations(requests: ReadonlyArray<UsageRequestDescriptor>): Map<string, number> {
@@ -7178,9 +7201,16 @@ export class AuthStorage {
 		const storeHook = this.#store.getUsageReport?.bind(this.#store);
 		if (storeHook) {
 			const report = await storeHook(provider, credential, options?.signal);
-			if (report) {
-				this.#clearUsageLimitBackoffForStoreUsageReport(provider, credential, report, options?.credentialId);
-			}
+			if (!report) return null;
+			const credentialId =
+				options?.credentialId ??
+				this.#findStoredCredentialIdForUsageCredential(
+					provider,
+					this.#buildUsageRequestForOauth(provider, credential, options?.baseUrl).credential,
+				);
+			const denial = credentialId === undefined ? undefined : this.getUsageAccessDenial(provider, credentialId);
+			if (denial && !(report.fetchedAt > denial.deniedAt)) return null;
+			this.#clearUsageLimitBackoffForStoreUsageReport(provider, credential, report, options?.credentialId);
 			return report;
 		}
 		return raceUsageWithSignal(
@@ -7740,6 +7770,9 @@ export class AuthStorage {
 				params = { ...params, credential };
 				if (report === null) {
 					base.reason = "usage probe returned no data for this credential";
+				} else if (!this.#acceptUsageReport(params, report)) {
+					base.ok = false;
+					base.reason = new UsageAccessDeniedError(row.provider).message;
 				} else {
 					base.ok = true;
 					this.#clearUsageLimitBackoffForUsageReport(row.provider as Provider, credential, report, row.id);
@@ -7749,7 +7782,6 @@ export class AuthStorage {
 					if (email) base.email = email;
 					const { raw: _raw, ...trimmed } = report;
 					base.report = trimmed;
-					this.#clearUsageAccessDenial(params);
 					this.#usageCache.set(this.#buildUsageReportCacheKey(params), {
 						value: report,
 						expiresAt: Date.now() + USAGE_REPORT_TTL_MS,

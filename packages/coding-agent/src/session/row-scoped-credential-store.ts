@@ -222,6 +222,14 @@ export function createRowScopedAuthCredentialStore(
 			return peekUsagePresentation.call(store, providerName, credentialId);
 		};
 	}
+	const peekUsageAccessDenial = store.peekCachedUsageAccessDenial;
+	if (peekUsageAccessDenial) {
+		methods.peekCachedUsageAccessDenial = (providerName, credentialId) => {
+			assertProvider(providerName, "read usage for");
+			rejectRow(credentialId, "read usage for");
+			return peekUsageAccessDenial.call(store, providerName, credentialId);
+		};
+	}
 	const recordUsagePresentation = store.recordUsagePresentation;
 	if (recordUsagePresentation) {
 		methods.recordUsagePresentation = observation => {

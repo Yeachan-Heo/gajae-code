@@ -229,6 +229,9 @@ export const usageResponseSchema = z
 	.object({
 		generatedAt: z.number(),
 		reports: z.array(usageReportSchema),
+		denied: z
+			.array(z.object({ credentialId: z.number().int().positive(), deniedAt: z.number().finite() }).strict())
+			.optional(),
 	})
 	.strict();
 

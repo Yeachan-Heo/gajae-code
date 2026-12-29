@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
+import { AuthBrokerClient, RemoteAuthCredentialStore, startAuthBroker } from "../src";
 import {
 	type AuthCredentialStore,
 	AuthStorage,
@@ -44,12 +45,14 @@ describe("Claude usage access denial", () => {
 	let storage: AuthStorage;
 	let respond: Record<string, () => Response>;
 	let requests: string[];
+	let profile: () => Promise<Response>;
 	let now: number;
 
 	const open = (backing: SqliteAuthCredentialStore) =>
 		new AuthStorage(backing, {
 			usageFetch: Object.assign(
-				async (_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+				async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+					if (String(url).endsWith("/profile")) return profile();
 					const name = (new Headers(init?.headers).get("authorization") ?? "").replace("Bearer access-", "");
 					requests.push(name);
 					return respond[name]!();
@@ -70,6 +73,7 @@ describe("Claude usage access denial", () => {
 		root = await fs.mkdtemp(path.join(os.tmpdir(), "usage-access-denied-"));
 		store = await SqliteAuthCredentialStore.open(path.join(root, "agent.db"));
 		requests = [];
+		profile = async () => status(404);
 		respond = { lapsed: () => status(403), healthy: () => usage(90) };
 		now = Date.now();
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
@@ -184,6 +188,118 @@ describe("Claude usage access denial", () => {
 		fetchedAt = now + 1_000;
 		expect(denial("lapsed")).toBeUndefined();
 		expect(storage.getCachedUsageReport("anthropic", id)?.fetchedAt).toBe(fetchedAt);
+	});
+
+	it.each(["poll", "check"] as const)("ignores a %s answered before a refusal but finished after it", async stale => {
+		const { email: _email, ...unidentified } = credential("lapsed");
+		await storage.set("anthropic", [unidentified, credential("healthy")]);
+		const check = () => storage.checkCredentials({ provider: "anthropic", baseUrlResolver: () => BASE_URL });
+		const profileRequested = Promise.withResolvers<void>();
+		const profileAnswer = Promise.withResolvers<Response>();
+		profile = () => {
+			profileRequested.resolve();
+			return profileAnswer.promise;
+		};
+		respond.lapsed = () => usage(7);
+		const early = stale === "poll" ? poll() : check();
+		await profileRequested.promise;
+
+		now += 1_000;
+		const deniedAt = now;
+		respond.lapsed = () => status(403);
+		await check();
+		expect(denial("lapsed")).toEqual({ deniedAt });
+
+		now += 1_000;
+		profileAnswer.resolve(Response.json({ email: "user@example.test" }));
+		const id = rowId("lapsed");
+		const outcome = await early;
+		if (stale === "check") {
+			expect(outcome?.find(result => "id" in result && result.id === id)).toMatchObject({ ok: false });
+			expect(storage.getCachedCredentialHealth(id)).toMatchObject({ status: "failed" });
+		}
+		expect(denial("lapsed")).toEqual({ deniedAt });
+		expect(storage.getCachedUsageReport("anthropic", rowId("lapsed"), PINNED_URL)).toBeUndefined();
+		expect(await storage.getApiKey("anthropic", "after", { baseUrl: BASE_URL })).toBe("access-healthy");
+	});
+
+	it("passes a refusal and its end on to broker clients", async () => {
+		const token = "usage-denied-bearer";
+		const broker = startAuthBroker({ storage, bind: "127.0.0.1:0", bearerTokens: [token], disableRefresher: true });
+		const opened: AuthStorage[] = [];
+		const connect = async () => {
+			const client = new AuthBrokerClient({ url: broker.url, token });
+			const remote = new RemoteAuthCredentialStore({
+				client,
+				streamSnapshots: false,
+				presentationPath: path.join(root, "presentations.json"),
+			});
+			await remote.refreshSnapshot();
+			await remote.waitForReady();
+			const local = new AuthStorage(remote);
+			await local.reload();
+			opened.push(local);
+			return { client, remote, local };
+		};
+		const quota = (from: AuthStorage, name: string) => from.getCachedUsageReport("anthropic", rowId(name));
+		try {
+			respond.lapsed = () => usage(7);
+			const { client, remote, local } = await connect();
+			await local.fetchUsageReports({ provider: "anthropic" });
+			expect(quota(local, "lapsed")).toBeDefined();
+
+			// A response that only omits the account, as from an older broker, is not a refusal.
+			now += 60_000;
+			vi.spyOn(client, "fetchUsage").mockResolvedValueOnce({ generatedAt: now, reports: [] });
+			await local.fetchUsageReports({ provider: "anthropic" });
+			expect(quota(local, "lapsed")).toBeDefined();
+			expect(denial("lapsed", local)).toBeUndefined();
+
+			now += 10 * 60_000;
+			const deniedAt = now;
+			respond.lapsed = () => status(403);
+			await local.fetchUsageReports({ provider: "anthropic" });
+			expect(quota(local, "lapsed")).toBeUndefined();
+			expect(denial("lapsed", local)).toEqual({ deniedAt });
+			expect(quota(local, "healthy")).toBeDefined();
+			expect(denial("healthy", local)).toBeUndefined();
+			expect(await local.getApiKey("anthropic", "session-1", { baseUrl: BASE_URL })).toBe("access-healthy");
+
+			// An aggregate response built before the refusal arrives last.
+			vi.spyOn(client, "fetchUsage").mockResolvedValueOnce({
+				generatedAt: deniedAt - 1,
+				denied: [],
+				reports: [
+					{
+						provider: "anthropic",
+						fetchedAt: deniedAt - 2,
+						limits: [],
+						metadata: { orgId: "org-lapsed", accountId: "account" },
+					},
+				],
+			});
+			await local.fetchUsageReports();
+			expect(denial("lapsed", local)).toEqual({ deniedAt });
+			expect(quota(local, "lapsed")).toBeUndefined();
+
+			await remote.flushPresentationPersistence();
+			const restarted = await connect();
+			expect(denial("lapsed", restarted.local)).toEqual({ deniedAt });
+			expect(quota(restarted.local, "lapsed")).toBeUndefined();
+
+			// Older clients reject unknown response fields, so they must not receive the list.
+			const legacy = await fetch(`${broker.url}/v1/usage`, { headers: { authorization: `Bearer ${token}` } });
+			expect(Object.keys((await legacy.json()) as object).sort()).toEqual(["generatedAt", "reports"]);
+
+			now += 10 * 60_000;
+			respond.lapsed = () => usage(7);
+			await local.fetchUsageReports({ provider: "anthropic" });
+			expect(denial("lapsed", local)).toBeUndefined();
+			expect(quota(local, "lapsed")).toBeDefined();
+		} finally {
+			for (const local of opened) local.close();
+			await broker.close();
+		}
 	});
 
 	it("still uses a refused account when it is the only one", async () => {
