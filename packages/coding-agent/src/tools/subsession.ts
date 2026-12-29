@@ -23,6 +23,10 @@ const subsessionSchema = z.strictObject({
 		.refine(value => value.trim().length > 0)
 		.optional(),
 	label: referenceSchema.optional(),
+	worktree: z
+		.union([z.boolean(), z.strictObject({ name: referenceSchema.optional() })])
+		.optional()
+		.describe("Explicit worktree launch choice for spawn; optional name selects a named branch worktree"),
 	turn: z
 		.strictObject({
 			clientRef: referenceSchema,
@@ -47,7 +51,7 @@ type SubsessionParams = z.infer<typeof subsessionSchema>;
 type Receipt = Record<string, unknown>;
 
 const allowedFields: Record<SubsessionParams["action"], readonly (keyof SubsessionParams)[]> = {
-	spawn: ["prompt", "label"],
+	spawn: ["prompt", "label", "worktree"],
 	reconcile: ["reference"],
 	prompt: ["handle", "prompt"],
 	steer: ["handle", "turn", "prompt"],
@@ -153,6 +157,8 @@ export class SubsessionTool implements AgentTool<typeof subsessionSchema, Receip
 							requestKey: spawnKey,
 							prompt: required(input.prompt),
 							...(input.label === undefined ? {} : { label: input.label }),
+							...(input.worktree === undefined ? {} : { worktree: input.worktree }),
+							spawningToolCallId: toolCallId,
 						},
 						signal,
 					);

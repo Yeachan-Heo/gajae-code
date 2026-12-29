@@ -587,15 +587,27 @@ export async function openLifecycleSessionManager(
 				sessionManager = SessionManager.inMemory(cwd);
 			} else {
 				const hostStorage = await loadHostStorage();
+				const spawnOptions =
+					request.spawnProvenance === undefined ? undefined : { spawnProvenance: request.spawnProvenance };
 				if (hostStorage) {
 					sessionManager = SessionManager.create(
 						cwd,
 						SessionManager.explicitDestination(path.join(agentDir, "sessions")),
 						hostStorage,
 						ownership,
+						false,
+						spawnOptions,
 					);
 				} else {
-					sessionManager = await createSessionManager(parsed, cwd, lifecycleSettings, ownership.surface);
+					sessionManager = await createSessionManager(
+						parsed,
+						cwd,
+						lifecycleSettings,
+						ownership.surface,
+						undefined,
+						undefined,
+						spawnOptions,
+					);
 				}
 			}
 		} else {
@@ -1412,6 +1424,7 @@ export async function runSessionHost(
 					agentDir,
 					ephemeral: request.ephemeral,
 					sessionManager: opened?.sessionManager,
+					...(request.spawnProvenance === undefined ? {} : { spawnProvenance: request.spawnProvenance }),
 					// Either the parent or Desktop can require opt-in; neither can relax the other.
 					...(inheritedContext?.requireProjectMcpOptIn ||
 					process.env.GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN === "1"

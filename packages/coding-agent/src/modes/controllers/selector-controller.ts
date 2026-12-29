@@ -123,6 +123,7 @@ function credentialStoreOperationError(action: "Login" | "Logout", error: unknow
 }
 
 import { sessionSubsessions } from "../../sdk/subsession-bootstrap";
+import { type RetainedSubsessionSummary, resolveRetainedTranscriptLinks } from "../../sdk/subsession-service";
 import {
 	filterAutoImportOAuthCredentials,
 	formatDiscoverySummary,
@@ -2567,11 +2568,43 @@ export class SelectorController {
 		});
 	}
 
-	showTreeSelector(): void {
+	async showTreeSelector(): Promise<void> {
+		const parent = this.ctx.session;
+		const service = sessionSubsessions(parent);
+		if (service) {
+			await service.loadRetainedChildren().catch(() => undefined);
+			if (this.ctx.isStopped?.() || this.ctx.session !== parent || parent.isDisposed) return;
+		}
 		const tree = getTreeForInternalRead(this.ctx.sessionManager);
 		const realLeafId = this.ctx.sessionManager.getLeafId();
+		let children = service?.knownChildLinks() ?? [];
+		const links = await resolveRetainedTranscriptLinks(
+			this.ctx.sessionManager.getEntries(),
+			this.ctx.settings.getAgentDir(),
+		);
+		if (this.ctx.isStopped?.() || this.ctx.session !== parent || parent.isDisposed) return;
+		if (!service) {
+			children = links;
+		} else {
+			const merged = new Map(children.map(child => [child.sessionId, child]));
+			for (const link of links) {
+				const existing = merged.get(link.sessionId);
+				if (!existing) {
+					merged.set(link.sessionId, link);
+					continue;
+				}
+				if (!existing.sessionFile && existing.hostState !== "open") {
+					merged.set(link.sessionId, {
+						...existing,
+						hostState: existing.hostState === "closed" ? existing.hostState : link.hostState,
+						...(link.sessionFile === undefined ? {} : { sessionFile: link.sessionFile }),
+					});
+				}
+			}
+			children = [...merged.values()];
+		}
 
-		if (tree.length === 0) {
+		if (tree.length === 0 && children.length === 0) {
 			this.ctx.showStatus("No entries in session");
 			return;
 		}
@@ -2607,7 +2640,7 @@ export class SelectorController {
 
 						if (summaryChoice === undefined) {
 							// User pressed escape - re-show tree selector
-							this.showTreeSelector();
+							await this.showTreeSelector();
 							return;
 						}
 
@@ -2658,7 +2691,7 @@ export class SelectorController {
 						if (result.aborted) {
 							// Summarization aborted - re-show tree selector
 							this.ctx.showStatus("Branch summarization cancelled");
-							this.showTreeSelector();
+							await this.showTreeSelector();
 							return;
 						}
 						if (result.cancelled) {
@@ -2697,6 +2730,13 @@ export class SelectorController {
 					this.ctx.ui.requestRender();
 				},
 				settings.get("treeFilterMode"),
+				{
+					children,
+					onSelect: sessionId => {
+						done();
+						this.ctx.showSessionObserver("Sessions", sessionId);
+					},
+				},
 			);
 			return { component: selector, focus: selector };
 		});
@@ -3712,13 +3752,24 @@ export class SelectorController {
 		});
 	}
 
-	showSessionObserver(registry: SessionObserverRegistry, jobs?: JobsObserver, initial?: HubTab, id?: string): void {
+	async showSessionObserver(
+		registry: SessionObserverRegistry,
+		jobs?: JobsObserver,
+		initial?: HubTab,
+		id?: string,
+	): Promise<void> {
 		const parent = this.ctx.session;
 		const service = sessionSubsessions(parent);
-		const hosted = () =>
-			this.ctx.session === parent && !parent.isDisposed && service === sessionSubsessions(parent)
-				? (service?.focusRoster() ?? [])
-				: [];
+		if (service) await service.loadRetainedChildren().catch(() => undefined);
+		if (this.ctx.isStopped?.() || this.ctx.session !== parent || parent.isDisposed) return;
+		const offlineLinks: readonly RetainedSubsessionSummary[] = service
+			? []
+			: await resolveRetainedTranscriptLinks(this.ctx.sessionManager.getEntries(), this.ctx.settings.getAgentDir());
+		if (this.ctx.isStopped?.() || this.ctx.session !== parent || parent.isDisposed) return;
+		const hosted = () => {
+			if (this.ctx.session !== parent || parent.isDisposed || service !== sessionSubsessions(parent)) return [];
+			return [...(service?.focusRoster() ?? []), ...(service?.retainedRoster() ?? []), ...offlineLinks];
+		};
 		const observeKeys = this.ctx.keybindings.getKeys("app.session.observe");
 		const readSetting = <T>(read: () => T, fallback: T): T => {
 			try {
