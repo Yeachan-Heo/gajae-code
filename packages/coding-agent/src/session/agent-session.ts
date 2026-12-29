@@ -21071,8 +21071,8 @@ export class AgentSession {
 			return changed;
 		} catch {
 			logger.warn("Failed to recover pending restart-from-audit cleanup");
-			return true;
 		}
+		return changed;
 	}
 
 	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence, skipConfirmedEmpty = false): Promise<void> {
@@ -25645,6 +25645,7 @@ export class AgentSession {
 				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedSteer, undefined, () => {
 					queuedSteerWithdrawn = true;
 				});
+
 				// Dispatch-race disposition (#4668 review P1): the SDK snapshot-decided
 				// this submission starts its own turn (idle at dispatch), but the
 				// session began streaming before sendUserMessage ran, so the message

@@ -1281,6 +1281,10 @@ pub mod capabilities {
 	/// Private, credential-free inherited context installation on the owning
 	/// connection. Advertised only with a live raw frame consumer.
 	pub const INHERITED_CONTEXT_INSTALL_V1: &str = "inherited_context_install_v1";
+	/// Versioned inherited context installation carrying explicit
+	/// process-execution authority. Advertised only with a live raw frame
+	/// consumer.
+	pub const INHERITED_CONTEXT_INSTALL_V2: &str = "inherited_context_install_v2";
 }
 
 #[cfg(test)]
