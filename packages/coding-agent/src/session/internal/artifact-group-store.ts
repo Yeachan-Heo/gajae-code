@@ -708,18 +708,23 @@ export function inspectPrivateArtifactEvidence(
 export function inspectHostedArtifactAttempt(
 	input: HostedArtifactAttemptTarget,
 ): ArtifactGroupInspection | { readonly status: "unknown" } {
+	return inspectHostedArtifactEvidence(input)?.result ?? { status: "unknown" };
+}
+
+/** Like private evidence, expose only the ticket fingerprint, never its secret. */
+export function inspectHostedArtifactEvidence(input: HostedArtifactAttemptTarget) {
 	try {
 		const target = { ...input };
 		const state = captureHostedArtifactState(target);
-		if (state.generation !== target.generation) return { status: "unknown" };
-		const result = inspectAttemptEvidence(target, target.host)?.result;
-		if (!result || result.status === "unknown") return { status: "unknown" };
-		const { start, count } = result.transaction;
-		if (BigInt(start) + BigInt(count) > state.nextId) return { status: "unknown" };
+		if (state.generation !== target.generation) return;
+		const evidence = inspectAttemptEvidence(target, target.host);
+		if (!evidence || evidence.result.status === "unknown") return;
+		const { start, count } = evidence.result.transaction;
+		if (BigInt(start) + BigInt(count) > state.nextId) return;
 		state.check();
-		return result;
+		return evidence;
 	} catch {
-		return { status: "unknown" };
+		return;
 	}
 }
 

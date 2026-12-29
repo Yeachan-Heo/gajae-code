@@ -1,7 +1,12 @@
 import * as crypto from "node:crypto";
 import { type ManagedFileSnapshot, sameIdentity } from "../../sdk/session-readonly/inspection";
 import { type ArtifactGroupIdentity, validateArtifactGroupIdentity } from "./artifact-group-record";
-import { inspectPrivateArtifactEvidence } from "./artifact-group-store";
+import {
+	type HostedArtifactAttemptTarget,
+	inspectHostedArtifactEvidence,
+	inspectPrivateArtifactEvidence,
+} from "./artifact-group-store";
+import { captureHostedArtifactState } from "./artifact-host-checkpoint";
 import { assertDisjointArtifactRoots } from "./artifact-id-control";
 import { captureInventoryTranscript, fingerprintArtifactTranscript } from "./artifact-transcript-inventory";
 import { ManagedSessionDescendantStore } from "./managed-session-storage";
@@ -18,13 +23,59 @@ export interface ArtifactAcceptanceTarget {
 	readonly transcriptId: string;
 }
 
-type Identity = ManagedFileSnapshot["identity"];
+/** An independently authorized final child transcript. Never the owner's v7 issue header. */
+export interface HostedArtifactAcceptanceTarget {
+	readonly owner: HostedArtifactAttemptTarget;
+	readonly transcripts: ManagedSessionDescendantStore;
+	readonly name: string;
+	readonly transcriptId: string;
+}
 
-function decision(target: ArtifactAcceptanceTarget, identity: Identity) {
-	const { parent, witness, sessionId, generation, attemptId, transcripts, name, transcriptId } = target;
-	assertDisjointArtifactRoots(parent, transcripts);
-	assertDisjointArtifactRoots(witness, transcripts);
-	const evidence = inspectPrivateArtifactEvidence(parent, witness, sessionId, generation, attemptId);
+type Identity = ManagedFileSnapshot["identity"];
+type Acceptance = { status: "accepted"; transaction: ArtifactGroupIdentity } | { status: "unknown" };
+
+type DecisionTarget = Pick<ArtifactAcceptanceTarget, "transcripts" | "name" | "transcriptId"> & {
+	readonly store: ManagedSessionDescendantStore;
+} & (
+		| { readonly kind: "private"; readonly owner: ArtifactAcceptanceTarget }
+		| { readonly kind: "hosted"; readonly owner: HostedArtifactAttemptTarget; readonly check: () => void }
+	);
+
+function privateTarget(input: ArtifactAcceptanceTarget): DecisionTarget {
+	const owner = { ...input };
+	const { transcripts, name, transcriptId, witness } = owner;
+	return { kind: "private", store: witness, owner, transcripts, name, transcriptId };
+}
+
+function hostedTarget(input: HostedArtifactAcceptanceTarget, signal: AbortSignal): DecisionTarget {
+	signal.throwIfAborted();
+	const owner = { ...input.owner };
+	const { transcripts, name, transcriptId } = input;
+	if (transcriptId === owner.sessionId) throw new Error("artifact_child_transcript_required");
+	const state = captureHostedArtifactState(owner);
+	if (owner.generation !== state.generation) throw new Error("artifact_issuance_changed");
+	for (const root of [owner.host, owner.parent, owner.witness, owner.transcripts])
+		assertDisjointArtifactRoots(root, transcripts);
+	const check = () => {
+		signal.throwIfAborted();
+		state.check();
+		signal.throwIfAborted();
+	};
+	return { kind: "hosted", store: owner.host, owner, transcripts, name, transcriptId, check };
+}
+
+function decision(target: DecisionTarget, identity: Identity) {
+	const { store, transcripts, name, transcriptId } = target;
+	const { parent, witness, sessionId, generation, attemptId } = target.owner;
+	if (target.kind === "hosted") target.check();
+	else {
+		assertDisjointArtifactRoots(parent, transcripts);
+		assertDisjointArtifactRoots(witness, transcripts);
+	}
+	const evidence =
+		target.kind === "hosted"
+			? inspectHostedArtifactEvidence(target.owner)
+			: inspectPrivateArtifactEvidence(parent, witness, sessionId, generation, attemptId);
 	if (evidence?.result.status !== "committed") throw new Error("artifact_attempt_unverified");
 	const { transaction } = evidence.result;
 	const { scope, issuance, ticketFingerprint, key, root, decisionName } = evidence;
@@ -33,7 +84,7 @@ function decision(target: ArtifactAcceptanceTarget, identity: Identity) {
 		.createHash("sha256")
 		.update(
 			JSON.stringify([
-				"artifact-acceptance:v1",
+				target.kind === "hosted" ? "artifact-hosted-child-acceptance:v1" : "artifact-acceptance:v1",
 				scope,
 				issuance,
 				ticketFingerprint,
@@ -59,8 +110,9 @@ function decision(target: ArtifactAcceptanceTarget, identity: Identity) {
 	const check = () => {
 		captureInventoryTranscript(transcripts, name, transcriptId);
 		transcripts.readRangeExpectedSync(name, 0, 0, identity);
-		const observed = witness.inspectArtifactBucket(key);
+		const observed = store.inspectArtifactBucket(key);
 		if (observed?.dev !== root.dev || observed.ino !== root.ino) throw new Error("artifact_bucket_changed");
+		if (target.kind === "hosted") target.check();
 	};
 	check();
 	return { key, root, decisionName, bytes, transaction, check };
@@ -76,13 +128,37 @@ export async function recordPrivateArtifactAcceptance(
 	transaction: ArtifactGroupIdentity,
 	expected: Identity,
 ): Promise<void> {
-	const target = { ...input };
+	const target = privateTarget(input);
 	const group = validateArtifactGroupIdentity(transaction);
 	const final = { ...expected };
-	const { witness, transcripts, name, transcriptId } = target;
-	witness.assertArtifactNamespaceOwner();
-	witness.assertImmutableArtifactPublicationSupported();
-	const identity = await fingerprintArtifactTranscript(transcripts, name, transcriptId);
+	const identity = await finalIdentity(target);
+	recordDecision(target, group, final, identity);
+}
+
+/** Only after irrevocable child approval. Revocation stops delivery, not a link already made. */
+export async function recordHostedArtifactAcceptance(
+	input: HostedArtifactAcceptanceTarget,
+	transaction: ArtifactGroupIdentity,
+	expected: Identity,
+	signal: AbortSignal,
+): Promise<void> {
+	const target = hostedTarget(input, signal);
+	const group = validateArtifactGroupIdentity(transaction);
+	const final = { ...expected };
+	const identity = await finalIdentity(target, signal);
+	signal.throwIfAborted();
+	recordDecision(target, group, final, identity);
+	signal.throwIfAborted();
+}
+
+function finalIdentity(target: DecisionTarget, signal?: AbortSignal): Promise<Identity> {
+	const { store, transcripts, name, transcriptId } = target;
+	store.assertArtifactNamespaceOwner();
+	store.assertImmutableArtifactPublicationSupported();
+	return fingerprintArtifactTranscript(transcripts, name, transcriptId, signal);
+}
+
+function recordDecision(target: DecisionTarget, group: ArtifactGroupIdentity, final: Identity, identity: Identity) {
 	if (!sameIdentity(identity, final) || identity.sha256 !== final.sha256)
 		throw new Error("artifact_transcript_changed");
 	const proof = decision(target, identity);
@@ -94,7 +170,7 @@ export async function recordPrivateArtifactAcceptance(
 		group.count !== observed.count
 	)
 		throw new Error("artifact_acceptance_group_mismatch");
-	const bucket = witness.openArtifactBucketForPublication(proof.key);
+	const bucket = target.store.openArtifactBucketForPublication(proof.key);
 	try {
 		proof.check();
 		const published = bucket.publishImmutableArtifact(proof.decisionName, proof.bytes);
@@ -110,37 +186,60 @@ export async function recordPrivateArtifactAcceptance(
 
 /** Only a matching private decision, committed group and unchanged final file
  * count. Unknown never grants permission to retry, withdraw, publish or clean up. */
-export async function inspectPrivateArtifactAcceptance(
-	input: ArtifactAcceptanceTarget,
-): Promise<{ status: "accepted"; transaction: ArtifactGroupIdentity } | { status: "unknown" }> {
+export async function inspectPrivateArtifactAcceptance(input: ArtifactAcceptanceTarget): Promise<Acceptance> {
 	try {
-		const target = { ...input };
-		const { witness, transcripts, name, transcriptId } = target;
-		const identity = await fingerprintArtifactTranscript(transcripts, name, transcriptId);
-		const proof = decision(target, identity);
-		const bucket = new ManagedSessionDescendantStore(
-			witness.subtreeRootAuthority,
-			proof.root.canonicalPath,
-			undefined,
-			witness.securityPolicy,
-			witness.profileAgentDir,
-			proof.root,
-			"read-only",
-		);
-		try {
-			const file = bucket.captureArtifactDescriptor(proof.decisionName);
-			if (file?.nlink !== 1n || file.size !== proof.bytes.length) return { status: "unknown" };
-			const { bytes } = bucket.readRangeExpectedSync(proof.decisionName, 0, file.size, file);
-			if (!proof.bytes.equals(bytes)) return { status: "unknown" };
-			const after = decision(target, identity);
-			if (!after.bytes.equals(proof.bytes)) return { status: "unknown" };
-			bucket.readRangeExpectedSync(proof.decisionName, 0, 0, file);
-			proof.check();
-			return { status: "accepted", transaction: proof.transaction };
-		} finally {
-			bucket.close();
-		}
+		const target = privateTarget(input);
+		const identity = await fingerprintArtifactTranscript(target.transcripts, target.name, target.transcriptId);
+		return inspectDecision(target, identity);
 	} catch {
 		return { status: "unknown" };
+	}
+}
+
+/** Read-only observation under a current grant. No decision can reactivate a revoked grant. */
+export async function inspectHostedArtifactAcceptance(
+	input: HostedArtifactAcceptanceTarget,
+	signal: AbortSignal,
+): Promise<Acceptance> {
+	try {
+		const target = hostedTarget(input, signal);
+		const identity = await fingerprintArtifactTranscript(
+			target.transcripts,
+			target.name,
+			target.transcriptId,
+			signal,
+		);
+		const result = inspectDecision(target, identity);
+		signal.throwIfAborted();
+		return result;
+	} catch {
+		return { status: "unknown" };
+	}
+}
+
+function inspectDecision(target: DecisionTarget, identity: Identity): Acceptance {
+	const { store } = target;
+	const proof = decision(target, identity);
+	const bucket = new ManagedSessionDescendantStore(
+		store.subtreeRootAuthority,
+		proof.root.canonicalPath,
+		undefined,
+		store.securityPolicy,
+		store.profileAgentDir,
+		proof.root,
+		"read-only",
+	);
+	try {
+		const file = bucket.captureArtifactDescriptor(proof.decisionName);
+		if (file?.nlink !== 1n || file.size !== proof.bytes.length) return { status: "unknown" };
+		const { bytes } = bucket.readRangeExpectedSync(proof.decisionName, 0, file.size, file);
+		if (!proof.bytes.equals(bytes)) return { status: "unknown" };
+		const after = decision(target, identity);
+		if (!after.bytes.equals(proof.bytes)) return { status: "unknown" };
+		bucket.readRangeExpectedSync(proof.decisionName, 0, 0, file);
+		proof.check();
+		return { status: "accepted", transaction: proof.transaction };
+	} finally {
+		bucket.close();
 	}
 }

@@ -101,9 +101,10 @@ export async function fingerprintArtifactTranscript(
 	store: ManagedSessionDescendantStore,
 	name: string,
 	sessionId: string,
+	signal?: AbortSignal,
 ): Promise<ManagedFileSnapshot["identity"]> {
 	const hash = crypto.createHash("sha256");
-	const { dev, ino, size, mtimeNs, ctimeNs } = await scanTranscript(store, name, sessionId, { hash });
+	const { dev, ino, size, mtimeNs, ctimeNs } = await scanTranscript(store, name, sessionId, { hash, signal });
 	return { dev, ino, nlink: 1n, size, mtimeNs, ctimeNs, sha256: hash.digest("hex") };
 }
 
@@ -111,9 +112,9 @@ async function scanTranscript(
 	store: ManagedSessionDescendantStore,
 	name: string,
 	sessionId: string,
-	options: { inventory: ArtifactTranscriptInventory; signal?: AbortSignal } | { hash: crypto.Hash },
+	options: ({ inventory: ArtifactTranscriptInventory } | { hash: crypto.Hash }) & { signal?: AbortSignal },
 ) {
-	const signal = "inventory" in options ? options.signal : undefined;
+	const { signal } = options;
 	signal?.throwIfAborted();
 	const descriptor = captureInventoryTranscript(store, name, sessionId);
 	const consumer = createBoundedLineChunkConsumer((start, line) => {
