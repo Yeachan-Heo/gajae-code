@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -16,6 +16,7 @@ import { SESSION_SCHEMA_VERSION, type SessionHandle } from "../../src/harness-co
 import type { SdkClient } from "../../src/sdk/client";
 import { SdkClientError, SdkPreparedDispatchError } from "../../src/sdk/client/client";
 import { SessionEventStream } from "../../src/sdk/host/events";
+import { TURN_PROMPT_CORRELATION_CAPABILITY } from "../../src/sdk/prompt-status";
 import { MODEL_NOT_SELECTED_CODE, MODEL_NOT_SELECTED_PUBLIC_MESSAGE } from "../../src/setup/model-onboarding-guidance";
 
 type Responses = {
@@ -23,6 +24,7 @@ type Responses = {
 	context: unknown;
 	replay: unknown;
 	control: unknown;
+	turnResult: unknown;
 };
 
 const page = (item: Record<string, unknown>): Record<string, unknown> => ({
@@ -40,26 +42,80 @@ const validResponses = (): Responses => ({
 		type: "control_response",
 		id: "control-id",
 		ok: true,
-		result: { commandId: "command-id", accepted: true },
+		result: { commandId: "command-id", turnId: "turn-id", accepted: true, clientRef: "client-ref" },
+	},
+	turnResult: {
+		type: "query_response",
+		id: "query-id",
+		ok: true,
+		result: { status: "unknown", clientRef: "client-ref" },
 	},
 });
 
+const withEchoedClientRef = (response: unknown, input: Record<string, unknown>): unknown => {
+	if (!response || typeof response !== "object" || Array.isArray(response)) return response;
+	const record = response as Record<string, unknown>;
+	if (!record.result || typeof record.result !== "object" || Array.isArray(record.result)) return response;
+	return { ...record, result: { ...(record.result as Record<string, unknown>), clientRef: input.clientRef } };
+};
+
 let responses = validResponses();
+let frameListener: ((frame: Record<string, unknown>) => void) | null = null;
+let hostCapabilities = new Set<string>([TURN_PROMPT_CORRELATION_CAPABILITY]);
+let controlCalls: Array<{ operation: string; input: Record<string, unknown>; options?: unknown }> = [];
+let queryCalls: Array<{ query: string; input: unknown }> = [];
+let controlHandler: (() => Promise<unknown>) | null = null;
+let reconnectHandlers = new Set<() => void>();
 const client = {
-	onFrame: (_listener: (frame: Record<string, unknown>) => void): void => {},
-	onReconnect:
-		(_listener: () => void): (() => void) =>
-		() => {},
+	onFrame: (listener: (frame: Record<string, unknown>) => void): void => {
+		frameListener = listener;
+	},
+	onReconnect: (listener: () => void): (() => void) => {
+		reconnectHandlers.add(listener);
+		return () => reconnectHandlers.delete(listener);
+	},
 	onDisconnect:
 		(_listener: () => void): (() => void) =>
 		() => {},
 	onReconnectFailed: (_listener: () => void): void => {},
+	hasHostCapability: (capability: string): boolean => hostCapabilities.has(capability),
 	request: async (): Promise<unknown> => responses.replay,
-	query: async (query: string): Promise<unknown> =>
-		query === "session.metadata" ? responses.metadata : responses.context,
-	control: async (): Promise<unknown> => responses.control,
+	query: async (query: string, input?: unknown): Promise<unknown> => {
+		queryCalls.push({ query, input });
+		if (query === "session.metadata") return responses.metadata;
+		if (query === "context.get") return responses.context;
+		if (query === "turn.result") return responses.turnResult;
+		throw new Error(`unexpected query ${query}`);
+	},
+	control: async (operation: string, input: Record<string, unknown>, options?: unknown): Promise<unknown> => {
+		controlCalls.push({ operation, input, options });
+		return controlHandler ? await controlHandler() : withEchoedClientRef(responses.control, input);
+	},
 	close: async (): Promise<void> => {},
 };
+const emitFrame = (frame: Record<string, unknown>): void => {
+	frameListener?.(frame);
+};
+const triggerReconnect = (): void => {
+	for (const listener of [...reconnectHandlers]) listener();
+};
+
+beforeEach(() => {
+	responses = validResponses();
+	frameListener = null;
+	hostCapabilities = new Set<string>([TURN_PROMPT_CORRELATION_CAPABILITY]);
+	controlCalls = [];
+	queryCalls = [];
+	controlHandler = null;
+	reconnectHandlers = new Set();
+});
+
+afterEach(() => {
+	frameListener = null;
+	hostCapabilities = new Set<string>();
+	controlHandler = null;
+	reconnectHandlers = new Set();
+});
 
 async function transport(sdk = client) {
 	return await createSdkSessionTransport({
@@ -105,10 +161,10 @@ describe("SDK harness transport response validation", () => {
 			ok: "true",
 			result: { commandId: "command-id" },
 		};
-		await expectInvalidResponse(() => sdkTransport.sendPrompt("hello"));
+		await expectInvalidResponse(() => sdkTransport.sendPrompt("hello", { clientRef: "client-ref" }));
 
 		responses.control = { type: "control_response", id: "control-id", ok: true, result: {} };
-		await expectInvalidResponse(() => sdkTransport.sendPrompt("hello"));
+		await expectInvalidResponse(() => sdkTransport.sendPrompt("hello", { clientRef: "client-ref" }));
 	});
 
 	it("rejects a control result whose accepted field is false, missing, or non-boolean", async () => {
@@ -120,10 +176,10 @@ describe("SDK harness transport response validation", () => {
 			ok: true,
 			result: { commandId: "command-id", accepted: false },
 		};
-		await expectInvalidResponse(() => sdkTransport.sendPrompt("hello"));
+		await expectInvalidResponse(() => sdkTransport.sendPrompt("hello", { clientRef: "client-ref" }));
 
 		responses.control = { type: "control_response", id: "control-id", ok: true, result: { commandId: "command-id" } };
-		await expectInvalidResponse(() => sdkTransport.sendPrompt("hello"));
+		await expectInvalidResponse(() => sdkTransport.sendPrompt("hello", { clientRef: "client-ref" }));
 
 		responses.control = {
 			type: "control_response",
@@ -131,7 +187,7 @@ describe("SDK harness transport response validation", () => {
 			ok: true,
 			result: { commandId: "command-id", accepted: "true" },
 		};
-		await expectInvalidResponse(() => sdkTransport.sendPrompt("hello"));
+		await expectInvalidResponse(() => sdkTransport.sendPrompt("hello", { clientRef: "client-ref" }));
 	});
 
 	it("reports a prompt as not admitted only when the SDK proves it did not run", async () => {
@@ -179,7 +235,212 @@ describe("SDK harness transport response validation", () => {
 			steeringQueueDepth: 0,
 			followupQueueDepth: 0,
 		});
-		await expect(sdkTransport.sendPrompt("hello")).resolves.toEqual({ commandId: "command-id", ack: true });
+		await expect(sdkTransport.sendPrompt("hello", { clientRef: "client-ref" })).resolves.toEqual({
+			commandId: "command-id",
+			turnId: "turn-id",
+			clientRef: "client-ref",
+			ack: true,
+		});
+		const control = controlCalls[0];
+		expect(control.operation).toBe("turn.prompt");
+		expect(control.input).toEqual({ text: "hello", clientRef: "client-ref" });
+		expect(control.options).toMatchObject({ connectedOnly: true });
+		expect(typeof (control.options as { idempotencyKey?: unknown }).idempotencyKey).toBe("string");
+	});
+
+	it("rejects a host without the prompt-correlation capability before dispatch", async () => {
+		hostCapabilities = new Set();
+		const sdkTransport = await transport();
+		expect(sdkTransport.supportsPromptCorrelation?.()).toBe(false);
+		await expect(sdkTransport.sendPrompt("hello", { clientRef: "client-ref" })).rejects.toMatchObject({
+			name: "HarnessSdkTransportError",
+			code: "unsupported_host",
+			admitted: false,
+		});
+		expect(controlCalls).toHaveLength(0);
+		await expect(sdkTransport.reconcilePrompt?.("client-ref")).resolves.toEqual({ status: "unsupported" });
+	});
+
+	it("marks capability loss before control dispatch as non-admitted", async () => {
+		const sdkTransport = await transport();
+		hostCapabilities = new Set();
+		await expect(sdkTransport.sendPrompt("hello", { clientRef: "client-ref" })).rejects.toMatchObject({
+			name: "HarnessSdkTransportError",
+			code: "unsupported_host",
+			admitted: false,
+		});
+		expect(controlCalls).toHaveLength(0);
+	});
+
+	it("propagates a synchronous SDK send failure as an explicit no-handoff rejection", async () => {
+		const sdkTransport = await transport();
+		controlHandler = async () => {
+			throw new SdkClientError("unavailable", "SDK WebSocket send failed", new Error("EPIPE"), undefined, {
+				transport: true,
+				admitted: false,
+			});
+		};
+		await expect(sdkTransport.sendPrompt("hello", { clientRef: "client-ref" })).rejects.toMatchObject({
+			name: "PromptNotAdmittedError",
+			cause: {
+				name: "SdkClientError",
+				code: "unavailable",
+				transport: true,
+				admitted: false,
+			},
+		});
+	});
+
+	it("requires the accepted commandId on a live agent_start and ignores unrelated turns", async () => {
+		const sdkTransport = await transport();
+		await sdkTransport.sendPrompt("hello", { clientRef: "client-ref" });
+		const afterCursor = sdkTransport.eventCursor();
+		emitFrame({ type: "event", payload: { type: "agent_start", sessionId: "session" } });
+		emitFrame({
+			type: "event",
+			payload: { type: "agent_start", sessionId: "session", commandId: "other-command" },
+		});
+		// clientRef is never inferred to equal the SDK commandId.
+		emitFrame({
+			type: "event",
+			payload: { type: "agent_start", sessionId: "session", commandId: "client-ref" },
+		});
+		await expect(sdkTransport.waitForAgentStart(afterCursor, 20, "command-id")).resolves.toEqual({
+			cursor: afterCursor + 1,
+			commandIdMissing: true,
+		});
+
+		emitFrame({
+			type: "event",
+			payload: { type: "agent_start", sessionId: "session", commandId: "command-id" },
+		});
+		await expect(sdkTransport.waitForAgentStart(afterCursor, 20, "command-id")).resolves.toEqual({
+			cursor: afterCursor + 4,
+		});
+	});
+
+	it("does not accept a mixed-version uncorrelated start after a valid ACK", async () => {
+		const sdkTransport = await transport();
+		await sdkTransport.sendPrompt("hello", { clientRef: "client-ref" });
+		const afterCursor = sdkTransport.eventCursor();
+		emitFrame({ type: "event", payload: { type: "agent_start", sessionId: "session" } });
+		emitFrame({ type: "event", payload: { type: "agent_end", sessionId: "session" } });
+		await expect(sdkTransport.waitForAgentStart(afterCursor, 20, "command-id")).resolves.toEqual({
+			cursor: afterCursor + 1,
+			commandIdMissing: true,
+		});
+	});
+
+	it("captures a correlated start that arrives before waitForAgentStart is called", async () => {
+		const sdkTransport = await transport();
+		controlHandler = async () => {
+			emitFrame({
+				type: "event",
+				payload: { type: "agent_start", sessionId: "session", commandId: "command-id" },
+			});
+			return responses.control;
+		};
+		const afterCursor = sdkTransport.eventCursor();
+		await sdkTransport.sendPrompt("hello", { clientRef: "client-ref" });
+		await expect(sdkTransport.waitForAgentStart(afterCursor, 20, "command-id")).resolves.toEqual({
+			cursor: afterCursor + 1,
+		});
+	});
+
+	it("reconciles a durable prompt record through turn.result by clientRef", async () => {
+		responses.turnResult = {
+			type: "query_response",
+			id: "query-id",
+			ok: true,
+			result: {
+				status: "in_flight",
+				commandId: "command-id",
+				turnId: "turn-id",
+				clientRef: "client-ref",
+			},
+		};
+		const sdkTransport = await transport();
+		expect(sdkTransport.reconcilePrompt?.("client-ref")).resolves.toEqual({
+			status: "in_flight",
+			commandId: "command-id",
+			turnId: "turn-id",
+		});
+		expect(queryCalls).toContainEqual({ query: "turn.result", input: { kind: "prompt", clientRef: "client-ref" } });
+
+		responses.turnResult = {
+			type: "query_response",
+			id: "query-id",
+			ok: true,
+			result: {
+				status: "terminal_ok",
+				commandId: "command-id",
+				turnId: "turn-id",
+				clientRef: "client-ref",
+				outcome: { kind: "stopped", reason: "cancelled", provenance: "client_cancel" },
+			},
+		};
+		await expect(sdkTransport.reconcilePrompt?.("client-ref")).resolves.toEqual({
+			status: "terminal_ok",
+			commandId: "command-id",
+			turnId: "turn-id",
+			outcome: { kind: "stopped", reason: "cancelled", provenance: "client_cancel" },
+		});
+
+		responses.turnResult = {
+			type: "query_response",
+			id: "query-id",
+			ok: true,
+			result: {
+				status: "admitted",
+				commandId: "command-id",
+				turnId: "turn-id",
+				clientRef: "client-ref",
+			},
+		};
+		await expect(sdkTransport.reconcilePrompt?.("client-ref")).resolves.toEqual({
+			status: "admitted",
+			commandId: "command-id",
+			turnId: "turn-id",
+		});
+
+		responses.turnResult = {
+			type: "query_response",
+			id: "query-id",
+			ok: true,
+			result: {
+				status: "failed",
+				commandId: "command-id",
+				clientRef: "client-ref",
+				error: { code: "busy", admitted: false },
+			},
+		};
+		await expect(sdkTransport.reconcilePrompt?.("client-ref")).resolves.toEqual({
+			status: "failed",
+			commandId: "command-id",
+			errorCode: "busy",
+			refusalNotAdmitted: true,
+		});
+
+		responses.turnResult = {
+			type: "query_response",
+			id: "query-id",
+			ok: true,
+			result: { status: "unknown", clientRef: "client-ref" },
+		};
+		await expect(sdkTransport.reconcilePrompt?.("client-ref")).resolves.toEqual({ status: "unknown" });
+	});
+
+	it("forwards host reconnects to transport subscribers", async () => {
+		const sdkTransport = await transport();
+		let reconnects = 0;
+		const unsubscribe = sdkTransport.onReconnect?.(() => {
+			reconnects += 1;
+		});
+		triggerReconnect();
+		expect(reconnects).toBe(1);
+		unsubscribe?.();
+		triggerReconnect();
+		expect(reconnects).toBe(1);
 	});
 
 	it("returns an agent_start observed while sendPrompt was awaiting its deferred control response", async () => {
@@ -198,14 +459,21 @@ describe("SDK harness transport response validation", () => {
 				(_listener: () => void): (() => void) =>
 				() => {},
 			onReconnectFailed: (_listener: () => void): void => {},
+			hasHostCapability: (capability: string): boolean => capability === TURN_PROMPT_CORRELATION_CAPABILITY,
 			request: async (): Promise<unknown> => baseline.replay,
 			query: async (query: string): Promise<unknown> =>
 				query === "session.metadata" ? baseline.metadata : baseline.context,
-			control: async (): Promise<unknown> => {
+			control: async (_operation: string, input: Record<string, unknown>): Promise<unknown> => {
 				// SdkClient settles requests on a macrotask, so frames delivered in the same
 				// tick as the control response reach onFrame before sendPrompt resolves.
-				frameListener?.({ type: "event", payload: { type: "agent_start", commandId: "command-id" } });
-				return baseline.control;
+				const frame = {
+					type: "event",
+					payload: { type: "agent_start", commandId: "command-id" },
+				};
+				frameListener?.(frame);
+				const response = baseline.control as Record<string, unknown>;
+				const result = response.result as Record<string, unknown>;
+				return { ...response, result: { ...result, clientRef: input.clientRef } };
 			},
 			close: async (): Promise<void> => {},
 		};
@@ -216,7 +484,10 @@ describe("SDK harness transport response validation", () => {
 			readEndpoint: async () => ({ url: "ws://127.0.0.1:9", token: "token", pid: process.pid }),
 		});
 		const preSubmitCursor = sdkTransport.eventCursor();
-		await expect(sdkTransport.sendPrompt("hello")).resolves.toEqual({ commandId: "command-id", ack: true });
+		await expect(sdkTransport.sendPrompt("hello")).resolves.toMatchObject({
+			commandId: "command-id",
+			ack: true,
+		});
 		await expect(sdkTransport.waitForAgentStart(preSubmitCursor, 50, "command-id")).resolves.toEqual({
 			cursor: preSubmitCursor + 1,
 		});
@@ -360,10 +631,10 @@ describe("SDK harness prompt acceptance", () => {
 				requests++;
 				return responses.replay;
 			},
-			control: async () => {
+			control: async (_operation: string, input: Record<string, unknown>) => {
 				emit(promptStart());
 				emit({ type: "event", payload: { type: "agent_end", commandId: "command-id" } });
-				return responses.control;
+				return withEchoedClientRef(responses.control, input);
 			},
 		});
 		try {
@@ -434,10 +705,10 @@ describe("SDK harness prompt acceptance", () => {
 						if (retry && requests === 3) await retryGate.promise;
 						return responses.replay;
 					},
-					control: async () => {
+					control: async (_operation: string, input: Record<string, unknown>) => {
 						sends++;
 						emit(promptStart());
-						return responses.control;
+						return withEchoedClientRef(responses.control, input);
 					},
 				});
 				owner = new RuntimeOwner({ root, sessionId, transport: sdk, acceptanceTimeoutMs: 100 });
@@ -583,9 +854,9 @@ describe("SDK harness prompt acceptance", () => {
 					onFrame: listener => {
 						emit = listener;
 					},
-					control: async () => {
+					control: async (_operation: string, input: Record<string, unknown>) => {
 						sends++;
-						return responses.control;
+						return withEchoedClientRef(responses.control, input);
 					},
 				});
 				owner = new RuntimeOwner({ root, sessionId, transport: sdk, acceptanceTimeoutMs: 5 });
@@ -643,9 +914,9 @@ describe("SDK harness prompt acceptance", () => {
 					onFrame: listener => {
 						emit = listener;
 					},
-					control: async () => {
+					control: async (_operation: string, input: Record<string, unknown>) => {
 						sends++;
-						return responses.control;
+						return withEchoedClientRef(responses.control, input);
 					},
 				});
 				owner = new RuntimeOwner({
@@ -810,9 +1081,9 @@ describe("SDK harness prompt acceptance", () => {
 					onFrame: listener => {
 						emit = listener;
 					},
-					control: async () => {
+					control: async (_operation: string, input: Record<string, unknown>) => {
 						sends++;
-						return responses.control;
+						return withEchoedClientRef(responses.control, input);
 					},
 				});
 				if (scenario === "early live completion") emit(end);
@@ -883,13 +1154,13 @@ describe("SDK harness prompt acceptance", () => {
 			onFrame: listener => {
 				emit = listener;
 			},
-			control: async () => {
+			control: async (_operation: string, input: Record<string, unknown>) => {
 				emit(promptStart());
 				emit(event("agent_start"));
 				emit({ type: "event", payload: { type: "agent_start", commandId: "other-command" } });
 				emit(event("tool_execution_start"));
 				emit(event("agent_end"));
-				return responses.control;
+				return withEchoedClientRef(responses.control, input);
 			},
 		});
 		await expect(singleFlightAccept(sdk, "hello", 50)).resolves.toMatchObject({
@@ -912,14 +1183,14 @@ describe("SDK harness prompt acceptance", () => {
 			onFrame: listener => {
 				emit = listener;
 			},
-			control: async () => {
+			control: async (_operation: string, input: Record<string, unknown>) => {
 				calls++;
 				if (calls === 1) {
 					sent.resolve();
 					await ack.promise;
 				} else if (calls === 2) throw new Error("control failed");
 				else if (calls === 4) emit(promptStart());
-				return responses.control;
+				return withEchoedClientRef(responses.control, input);
 			},
 		});
 		const first = singleFlightAccept(sdk, "first", 100);
@@ -954,9 +1225,9 @@ describe("SDK harness prompt acceptance", () => {
 			onFrame: listener => {
 				emit = listener;
 			},
-			control: async () => {
+			control: async (_operation: string, input: Record<string, unknown>) => {
 				emit(event("agent_start"));
-				return responses.control;
+				return withEchoedClientRef(responses.control, input);
 			},
 		});
 		await expect(singleFlightAccept(sdk, "queued", 5)).resolves.toMatchObject({
@@ -999,9 +1270,9 @@ describe("SDK harness prompt acceptance", () => {
 			onFrame: listener => {
 				emit = listener;
 			},
-			control: async () => {
+			control: async (_operation: string, input: Record<string, unknown>) => {
 				setTimeout(() => emit(event("agent_start")), 0);
-				return responses.control;
+				return withEchoedClientRef(responses.control, input);
 			},
 		});
 		const startedAt = Date.now();
@@ -1022,10 +1293,10 @@ describe("SDK harness prompt acceptance", () => {
 			onFrame: listener => {
 				emit = listener;
 			},
-			control: async () => {
+			control: async (_operation: string, input: Record<string, unknown>) => {
 				emit({ ...event("agent_start"), commandId: "another-command" });
 				emit({ type: "event", payload: { type: "agent_start", commandId: "another-command" } });
-				return responses.control;
+				return withEchoedClientRef(responses.control, input);
 			},
 		});
 		await expect(singleFlightAccept(sdk, "hello", 5)).resolves.toMatchObject({
@@ -1050,9 +1321,9 @@ describe("SDK harness prompt acceptance", () => {
 			onFrame: listener => {
 				emit = listener;
 			},
-			control: async () => {
+			control: async (_operation: string, input: Record<string, unknown>) => {
 				emit(event("agent_end"));
-				return responses.control;
+				return withEchoedClientRef(responses.control, input);
 			},
 		});
 		await expect(sdk.waitForAgentStart(0, 5)).resolves.toBeNull();
@@ -1371,6 +1642,81 @@ describe("SDK harness terminal replay recovery", () => {
 				await fs.rm(root, { recursive: true, force: true });
 			}
 		}
+	});
+
+	for (const status of ["admitted", "accepted", "in_flight"] as const) {
+		it(`arms terminal recovery when reconciliation discovers an ${status} command`, async () => {
+			responses = validResponses();
+			responses.turnResult = {
+				type: "query_response",
+				id: "query-id",
+				ok: true,
+				result: { status, commandId, turnId: "turn-id", clientRef: "client-ref" },
+			};
+			let disconnect: (() => void) | undefined;
+			let reconnect: (() => void) | undefined;
+			let connects = 0;
+			const localClient = {
+				...client,
+				onDisconnect: (listener: () => void): (() => void) => {
+					disconnect = listener;
+					return () => {};
+				},
+				onReconnect: (listener: () => void): (() => void) => {
+					reconnect = listener;
+					return () => {};
+				},
+				connect: async (): Promise<void> => {
+					connects += 1;
+				},
+			};
+			const sdk = await transport(localClient);
+			const delivered: Record<string, unknown>[] = [];
+			sdk.onEventFrame?.(frame => delivered.push(frame));
+			await expect(sdk.reconcilePrompt?.("client-ref")).resolves.toEqual({
+				status,
+				commandId,
+				turnId: "turn-id",
+			});
+
+			responses.replay = replayResponse([promptStart(), terminalEnd()]);
+			disconnect?.();
+			expect(connects).toBe(1);
+			reconnect?.();
+			await tick();
+			expect(delivered).toHaveLength(1);
+			expect(delivered[0]).toMatchObject({
+				type: "event",
+				payload: { event_type: "agent_end", event: { commandId } },
+			});
+		});
+	}
+
+	it("preserves non-admission evidence in a cached startup terminal", async () => {
+		const sdk = await transport();
+		emitFrame({
+			type: "event",
+			payload: {
+				type: "agent_end",
+				sessionId,
+				commandId,
+				outcome: { kind: "failed", reason: "cancelled", admitted: false },
+			},
+		});
+		const delivered: Record<string, unknown>[] = [];
+		const unsubscribe = sdk.onEventFrame?.(frame => delivered.push(frame), commandId);
+		expect(typeof unsubscribe).toBe("function");
+		expect(delivered).toHaveLength(1);
+		expect(delivered[0]).toMatchObject({
+			type: "event",
+			payload: {
+				event_type: "agent_end",
+				event: {
+					commandId,
+					outcome: { kind: "failed", reason: "cancelled", admitted: false },
+				},
+			},
+		});
 	});
 
 	it("drops a replay that resolves after close", async () => {
