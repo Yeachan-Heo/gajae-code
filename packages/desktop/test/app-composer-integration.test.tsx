@@ -2381,11 +2381,15 @@ suite("mounted composer autocomplete", () => {
 			await page.waitForFunction(() => document.querySelector(".review-card")?.textContent?.includes("No changes"));
 			expect(await page.$("dialog[open], .review-drawer, .review-pane")).toBeNull();
 			expect(await page.$('.review-card-header button')).toBeNull();
+			// Compare settled pressed and idle fills, with neither affected by hover.
+			await page.mouse.move(0, 0);
+			await waitForUiSettled(page);
 			const activeColor = await page.$eval(toggle, el => getComputedStyle(el).backgroundColor);
 			expect(await page.$eval(toggle, el => el.getAttribute("aria-pressed"))).toBe("true");
 			await page.click(toggle);
 			await page.mouse.move(0, 0);
 			expect(await page.$eval(toggle, el => el.getAttribute("aria-pressed"))).toBe("false");
+			await waitForUiSettled(page);
 			expect(await page.$eval(toggle, el => getComputedStyle(el).backgroundColor)).not.toBe(activeColor);
 			expect(await page.evaluate(() => document.activeElement?.getAttribute("aria-label"))).toBe("Review changes");
 			await page.evaluate(() => window.fixture.setDiff({ files: [{ path: "src/검토.ts", status: "modified", patch: "--- old\n+++ new\n-old value\n+new value", withheld: false, truncated: false }], omittedFiles: 0 }));

@@ -100,6 +100,32 @@ suite("Session work visuals", () => {
 		}
 	}, 30000);
 
+	test("unavailable preset families keep names and model assignments readable in every palette", async () => {
+		const context = await browser.createBrowserContext();
+		try {
+			const page = await context.newPage();
+			await page.setViewport({ width: 390, height: 844 });
+			await page.goto(`${origin}/?showcase`);
+			const group = ".preset-group.preset-unavailable";
+			for (const theme of THEME_IDS) {
+				await showcase(page, theme);
+				await page.waitForSelector("#showcase-models .model-trigger:enabled");
+				await page.click("#showcase-models .model-trigger:enabled");
+				await page.click('.model-tab[id$="-presets-tab"]');
+				await page.click(`${group} button.preset-group-head`);
+				await page.waitForSelector(`${group} .preset-role-model`);
+				const selectors = [".preset-group-head strong", ".model-option-hit strong", ".model-role-tag", ".preset-role-model"].map(part => `${group} ${part}`);
+				// measureContrast composites backgrounds, not opacity applied to a whole subtree.
+				expect(await page.$$eval(`${group}, ${group} *`, nodes => nodes.every(node => getComputedStyle(node).opacity === "1"))).toBe(true);
+				for (const sample of await page.evaluate(measureContrast, selectors)) {
+					expect(sample.ratio, `${theme} ${sample.selector}`).toBeGreaterThanOrEqual(4.5);
+				}
+			}
+		} finally {
+			await context.close();
+		}
+	}, 30000);
+
 	test("the Session work showcase has a heading, an index link and a visibly selected state", async () => {
 		const context = await browser.createBrowserContext();
 		try {

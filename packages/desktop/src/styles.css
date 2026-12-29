@@ -235,7 +235,7 @@ p, h1, h2, h3, button, label, small, summary, .message-text { word-break: keep-a
 .toolbar { padding: 12px 20px; border-bottom: 1px solid var(--border-soft); flex-wrap: wrap; flex-shrink: 0; background: var(--bg); }
 .toolbar-title { flex: 1; min-width: 120px; max-height: 25dvh; overflow-y: auto; overflow-wrap: anywhere; }
 .toolbar-title small { display: block; margin-bottom: 2px; }
-.toolbar-title h1 { margin: 0; }
+.toolbar-title h1 { margin: 0; text-wrap: balance; }
 .conversation { flex: 1; overflow: auto; min-height: 80px; overscroll-behavior: contain; padding: 8px max(24px, calc((100% - 800px)/2)); overflow-anchor: none; scrollbar-gutter: stable; }
 .message { padding: 20px 0; min-width: 0; }
 .role-label { font-size: 0.75rem; font-weight: 600; display: block; margin-bottom: 8px; color: var(--muted); }
@@ -327,8 +327,8 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 @media (max-height: 640px) {
 	.composer-area { position: sticky; bottom: 0; z-index: 1; background: var(--bg); }
 }
-.composer { position: relative; border: 1px solid var(--border-soft); border-radius: var(--radius-lg); background: var(--card); padding: 12px; max-width: 800px; min-width: 0; margin: 0 auto; box-shadow: var(--shadow-rest); transition: border-color var(--dur) var(--ease); }
-.composer:focus-within { border-color: color-mix(in srgb, var(--accent) 55%, var(--border-soft)); }
+.composer { position: relative; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); padding: 12px; max-width: 800px; min-width: 0; margin: 0 auto; box-shadow: var(--shadow-rest); transition: border-color var(--dur) var(--ease); }
+.composer:focus-within { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
 .composer:has(textarea:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
 .composer[data-disabled] { border-color: var(--border); background: var(--surface); }
 .app-shell[data-file-dragging] .composer { border-color: var(--accent); box-shadow: var(--ring); }
@@ -576,15 +576,11 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
    answers "where is my current preset?" without expanding every group. */
 .preset-group[data-active] { border-color: color-mix(in srgb, var(--accent) 45%, var(--border-soft)); }
 .preset-group[data-active] .preset-group-head strong { color: var(--accent-text); }
-/* An unregistered provider's presets stay listed but read as unavailable: dimmed text, border
-   and surface instead of prose that would take a row from every entry. */
-.preset-unavailable { opacity: 0.5; }
-.preset-unavailable .model-option { border-color: var(--border-soft); background: transparent; }
-/* A family with no selectable preset dims from its header down, and the header keeps its surface
-   so the group still reads as a group rather than a floating label. */
+/* A family remains expandable. Mute unavailable labels without compounding group and row opacity. */
 .preset-group.preset-unavailable { background: transparent; }
-.preset-group.preset-unavailable .preset-group-head { cursor: not-allowed; }
-.preset-unavailable .model-option-hit:disabled, .preset-unavailable .model-favorite:disabled { cursor: not-allowed; opacity: 1; }
+.preset-unavailable .model-option { border: 1px dashed var(--border); background: transparent; }
+.preset-unavailable .preset-group-head, .preset-unavailable .model-role-tag { color: var(--muted); background: transparent; }
+.preset-unavailable .model-option-hit:disabled, .preset-unavailable .model-favorite:disabled { cursor: not-allowed; color: var(--muted); opacity: 1; }
 .select-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 /* The tab bar stays pinned while only the active panel scrolls. */
 .modal-content:has(> .settings-dialog) { display: flex; flex-direction: column; overflow: hidden; }
@@ -736,11 +732,15 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 @media (max-width: 759px) {
 	.toolbar { padding: 8px 12px; }
-	.conversation { padding: 8px 16px; }
+	.conversation { padding: 8px 12px; }
 	.composer-area { padding: 8px 12px 16px; }
 	.modal { padding: 16px; }
 }
 @media (max-width: 480px) {
+	/* Keep the command cluster together beside a wrapping title at enlarged text sizes. */
+	.toolbar { gap: 4px; }
+	.toolbar > .button { padding-inline: 6px; min-width: 34px; }
+	.toolbar-title { min-width: 6em; }
 	.model-controls > .model-trigger { width: 100%; }
 }
 @keyframes desktop-loader-turn {
@@ -780,6 +780,7 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .tool-call-meta { display: inline-flex; min-width: 0; max-width: 100%; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-left: auto; color: var(--muted); font-size: 0.75rem; }
 .tool-call-facts { min-width: 0; font-variant-numeric: tabular-nums; }
 .tool-call-facts > span { display: inline-block; max-width: 100%; }
+.tool-call-facts > span + span { margin-inline-start: 0.25em; }
 .tool-fact-added { color: var(--status-done); }
 .tool-fact-removed { color: var(--tool-error-text); }
 .tool-call-status { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; }
