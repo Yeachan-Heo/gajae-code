@@ -1234,6 +1234,7 @@ function thinkingsEqual(left: ThinkingConfig | undefined, right: ThinkingConfig 
 		left.minLevel !== right.minLevel ||
 		left.maxLevel !== right.maxLevel ||
 		left.defaultLevel !== right.defaultLevel ||
+		left.defaultOff !== right.defaultOff ||
 		left.supportsOff !== right.supportsOff
 	)
 		return false;

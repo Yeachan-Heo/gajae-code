@@ -3,6 +3,7 @@ import { ThinkingLevel } from "@gajae-code/agent-core/thinking";
 import { Effort, getBundledModel } from "@gajae-code/ai";
 import {
 	clampExplicitThinkingLevelForModel,
+	getModelDefaultThinkingLevel,
 	modelSupportsThinkingOff,
 	resolveThinkingLevelForModel,
 	toReasoningEffort,
@@ -68,6 +69,42 @@ describe("Off on always-on models", () => {
 	it("still allows Off for Sonnet 5.5 and other models that support between_tools", () => {
 		expect(modelSupportsThinkingOff(sonnet55)).toBe(true);
 		expect(resolveThinkingLevelForModel(sonnet55, ThinkingLevel.Off)).toBe(ThinkingLevel.Off);
+	});
+
+	it("maps an advertised off default to Off while preserving positive default levels", () => {
+		const model = {
+			...fable51,
+			thinking: {
+				mode: "effort" as const,
+				minLevel: Effort.Low,
+				maxLevel: Effort.Max,
+				levels: [Effort.Low, Effort.High, Effort.Max],
+				supportsOff: true,
+				defaultOff: true,
+			},
+		};
+		expect(getModelDefaultThinkingLevel(model)).toBe(ThinkingLevel.Off);
+		expect(getModelDefaultThinkingLevel({ ...model, thinking: { ...model.thinking, defaultOff: undefined } })).toBe(
+			undefined,
+		);
+		expect(
+			getModelDefaultThinkingLevel({
+				...model,
+				thinking: { ...model.thinking, defaultOff: undefined, defaultLevel: Effort.High },
+			}),
+		).toBe(Effort.High);
+		expect(
+			getModelDefaultThinkingLevel({
+				...model,
+				thinking: { ...model.thinking, supportsOff: false, defaultOff: true },
+			}),
+		).toBeUndefined();
+		expect(
+			getModelDefaultThinkingLevel({
+				...model,
+				thinking: { ...model.thinking, supportsOff: false, defaultOff: true, defaultLevel: Effort.High },
+			}),
+		).toBe(Effort.High);
 	});
 
 	it("still preserves an explicit Off where the model can disable thinking", () => {

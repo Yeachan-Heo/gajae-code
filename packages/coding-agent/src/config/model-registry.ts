@@ -1803,6 +1803,35 @@ function localIdentityGuardVersion(providerId: string, endpoint: string): string
 	return RAPID_MLX_IDENTITY_GUARD_VERSION;
 }
 
+/**
+ * Base-version Venice provenance (before `venice-discovery-metadata-v1`).
+ * This is only used to admit a same-context prior cache row as stale fallback
+ * when the upgrade refresh fails; it is never written or treated as current.
+ */
+function fingerprintLegacyVeniceDiscoveryProvenance(
+	authEvidence: string,
+	endpoint: string,
+	projectId?: string,
+): string | undefined {
+	try {
+		const parsed = new URL(endpoint);
+		if (parsed.username || parsed.password || parsed.search) return undefined;
+	} catch {
+		return undefined;
+	}
+	return crypto
+		.createHash("sha256")
+		.update("gajae:model-discovery-provenance\0")
+		.update(
+			JSON.stringify({
+				authEvidence,
+				endpoint,
+				...(projectId !== undefined ? { projectId } : {}),
+			}),
+		)
+		.digest("hex");
+}
+
 function fingerprintDescriptorDiscoveryProvenance(
 	providerId: string,
 	authEvidence: string,
@@ -1817,7 +1846,13 @@ function fingerprintDescriptorDiscoveryProvenance(
 		return undefined;
 	}
 	// Previous Copilot snapshots may contain non-chat rows and inherited efforts.
-	const discoveryIdentity = providerId === "github-copilot" ? "copilot-chat-inventory-v1" : undefined;
+	// Base Venice snapshots predate model_spec reasoning and completion-limit mapping.
+	const discoveryIdentity =
+		providerId === "github-copilot"
+			? "copilot-chat-inventory-v1"
+			: providerId === "venice"
+				? "venice-discovery-metadata-v1"
+				: undefined;
 	const localIdentityGuard = localIdentityGuardVersion(providerId, endpoint);
 	return crypto
 		.createHash("sha256")
@@ -7561,6 +7596,10 @@ export class ModelRegistry {
 				providerRefresh?.refreshOAuth !== false &&
 				strategy === "online-if-uncached" &&
 				this.authStorage.hasOAuth(options.providerId);
+			const staleFallbackCacheDynamicModelProvenance =
+				options.providerId === "venice" && reusableCacheProvenance !== undefined
+					? fingerprintLegacyVeniceDiscoveryProvenance(authGeneration, endpoint, projectId)
+					: undefined;
 			const manager = createModelManager({
 				...options,
 				copilotSubscriptionAuth,
@@ -7568,6 +7607,9 @@ export class ModelRegistry {
 				get cacheDynamicModelProvenance() {
 					return reusableCacheProvenance === undefined ? cacheDynamicModelProvenance : currentProvenance();
 				},
+				...(staleFallbackCacheDynamicModelProvenance !== undefined
+					? { staleFallbackCacheDynamicModelProvenance }
+					: {}),
 				canPublishCache,
 				...(options.fetchDynamicModels || refreshOnCacheMiss
 					? {

@@ -2600,7 +2600,11 @@ function buildParams(
 		delete params.tool_choice;
 	}
 
-	if (supportsReasoningParams && model.provider === "github-copilot" && options?.disableReasoning) {
+	if (
+		supportsReasoningParams &&
+		options?.disableReasoning &&
+		(model.provider === "github-copilot" || (model.provider === "venice" && model.thinking?.supportsOff === true))
+	) {
 		if (model.thinking?.supportsOff) params.reasoning_effort = "none";
 	} else if (supportsReasoningParams && getMiniMaxThinkingMode(model, resolvedBaseUrl) === "toggle") {
 		// MiniMax-M3 accepts an on/off switch, not reasoning_effort. Omitting
