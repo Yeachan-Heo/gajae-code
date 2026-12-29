@@ -450,6 +450,8 @@ export interface InteractiveModeContext {
 	showCustomizationDashboard(): void;
 	showAgentsDashboard(): void;
 	showModelSelector(options?: { temporaryOnly?: boolean; smartRoutingOnly?: boolean }): void;
+	/** Refresh an open model selector after live session state changes. */
+	refreshModelSelectorConfiguration?(): void;
 	setAutoroutingEnabled(enabled: boolean): Promise<void>;
 	showEffortSelector(): void;
 	showProviderOnboarding(): void;
