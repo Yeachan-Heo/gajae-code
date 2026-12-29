@@ -415,6 +415,13 @@ export interface SessionSdkRuntimeOptions
 	configOverrides?: Map<string, unknown>;
 	/** Stable master lineage identity retained across session switches/branches. */
 	masterOwnerSessionId?: string;
+	/**
+	 * Live-event delivery boundary for `connectionEventBlocked`: while active,
+	 * publication avoids transport-wide broadcast and targets only positively
+	 * classified eligible connections, so an authenticated socket that has not
+	 * yet sent an inbound frame cannot bypass the filter.
+	 */
+	connectionEventFenceActive?: () => boolean;
 }
 
 export interface SdkOnlyInvocationRecord extends InvocationCorrelation {
@@ -608,6 +615,7 @@ export class SessionSdkSessionRuntime {
 	#btwStopping = false;
 	readonly #connectionCapabilitiesProvider: (connectionId: string) => ReadonlySet<string> | undefined;
 	readonly #connectionEventBlocked?: (connectionId: string, kind: string) => boolean;
+	readonly #connectionEventFenceActive?: () => boolean;
 	readonly #connectionDisposer?: () => void;
 	readonly #malformedDisposer?: () => void;
 	readonly #capabilitiesDisposer?: () => void;
@@ -619,6 +627,7 @@ export class SessionSdkSessionRuntime {
 		if (options.parentCapabilityVerify) this.#closeParent = parentCleanups.get(options.parentCapabilityVerify);
 		this.transport = options.transport;
 		this.#connectionEventBlocked = options.connectionEventBlocked;
+		this.#connectionEventFenceActive = options.connectionEventFenceActive;
 		this.#connectionCapabilitiesProvider =
 			options.connectionCapabilities ?? (connectionId => this.#connectionCapabilities.get(connectionId));
 		this.host = new SessionSdkHost({
@@ -724,19 +733,18 @@ export class SessionSdkSessionRuntime {
 				: { kind: typeof frame.type === "string" ? frame.type : "event", payload: frame };
 		const event = this.host.emitEvent(eventInput);
 		const kind = String(event.kind);
-		if (
-			!this.#connectionEventBlocked ||
-			![...this.#connectionIds].some(connectionId => this.#connectionEventBlocked!(connectionId, kind))
-		) {
+		const connectionEventBlocked = this.#connectionEventBlocked;
+		if (connectionEventBlocked === undefined || this.#connectionEventFenceActive?.() === false) {
 			this.transport.broadcastFrame?.(event);
 			return;
 		}
 		// Live delivery and replay must share the same per-connection fence: a
-		// blocked notification adapter must not receive this frame through the
-		// transport-wide broadcast while ordinary SDK clients continue to.
+		// blocked notification adapter -- and any authenticated socket the host
+		// has not positively classified yet -- must not receive this frame through
+		// the transport-wide broadcast while ordinary SDK clients continue to.
 		const recipients = [...this.#connectionIds].filter(
 			connectionId =>
-				this.#connectionEventBlocked!(connectionId, kind) !== true &&
+				connectionEventBlocked(connectionId, kind) !== true &&
 				canDeliverSdkEvent(kind, this.#connectionCapabilitiesProvider(connectionId)),
 		);
 		this.sendFrameToConnections(recipients, event);
@@ -8869,6 +8877,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			transport,
 			connectionEventBlocked: connectionId =>
 				notificationsOptedOut() && isNotificationAdapterConnection(runtime, connectionId),
+			connectionEventFenceActive: notificationsOptedOut,
 			onBrokerRegistered: options.onBrokerRegistered,
 			allocateEventGeneration: (sessionId, floor) =>
 				allocateSessionEventGeneration(options.agentDir, sessionId, floor),

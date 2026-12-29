@@ -1951,6 +1951,123 @@ describe("notification opt-out suppression (#8383)", () => {
 		);
 	}, 30_000);
 
+	test("SDK-only opted-out host withholds un-gated events from an unclassified authenticated socket", async () => {
+		await withNotificationEnv(
+			{ GJC_NOTIFY: "off", GJC_NOTIFICATIONS: undefined, GJC_NOTIFICATIONS_TOKEN: undefined },
+			async () => {
+				const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-unclassified-socket-"));
+				const agentDir = path.join(cwd, ".gjc", "agent");
+				const cleanup = await createNotificationFixtureRoot(cwd, agentDir);
+				const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
+				const api = {
+					on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) => {
+						handlers.set(event, handler);
+					},
+					registerCommand: () => {},
+					sendUserMessage: () => {},
+				} as unknown as ExtensionAPI;
+
+				// broker-seam-opt-out: uses the fixture broker started above and stopped in finally.
+				createSdkSessionRuntimeExtension(api, {
+					agentDir,
+					createTransport: input => createSdkWebSocketTransport(input),
+				});
+
+				const sessionId = `optout-unclassified-socket-${Date.now()}`;
+				const ctx = {
+					cwd,
+					sessionManager: {
+						getSessionId: () => sessionId,
+						getSessionName: () => "Unclassified authenticated socket",
+						getArtifactsDir: () => cwd,
+						getCwd: () => cwd,
+					},
+				} as unknown as ExtensionContext;
+				const endpointPath = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+				const sdkFrames: Array<Record<string, unknown>> = [];
+				const legacyFrames: Array<Record<string, unknown>> = [];
+
+				try {
+					await handlers.get("session_start")!({ type: "session_start" }, ctx);
+					await waitFor(() => fs.existsSync(endpointPath), 8_000, "sdk-only endpoint file");
+					const index = await new SessionIndex(agentDir).open();
+					await waitFor(
+						() => {
+							void index.refresh();
+							return index.listSessions().sessions.some(session => session.sessionId === sessionId);
+						},
+						8_000,
+						"sdk-only broker registration in SessionIndex",
+					);
+
+					const { url, token } = readTestSdkEndpoint(endpointPath);
+					// Positive classification as an ordinary SDK client keeps the live event lane observable.
+					const sdk = new WebSocket(`${url}/?token=${encodeURIComponent(token)}`);
+					openSockets.push(sdk);
+					sdk.addEventListener("message", ev => sdkFrames.push(JSON.parse(String((ev as MessageEvent).data))));
+					await new Promise<void>((resolve, reject) => {
+						sdk.addEventListener("open", () => resolve(), { once: true });
+						sdk.addEventListener("error", () => reject(new Error("ws error")), { once: true });
+					});
+					sdk.send(JSON.stringify({ type: "hello", protocolVersion: 3, capabilities: [] }));
+					sdk.send(JSON.stringify({ type: "event_replay", id: "classified-sdk-replay", fromSeq: 0 }));
+					await waitFor(
+						() =>
+							sdkFrames.some(
+								frame => frame.type === "event_replay_result" && frame.id === "classified-sdk-replay",
+							),
+						4_000,
+						"ordinary SDK replay",
+					);
+
+					// A base-version legacy adapter can authenticate with the endpoint token
+					// and wait for events before sending any inbound frame that would let the
+					// host classify and withhold delivery from it.
+					const legacy = new WebSocket(`${url}/?token=${encodeURIComponent(token)}`);
+					openSockets.push(legacy);
+					legacy.addEventListener("message", ev =>
+						legacyFrames.push(JSON.parse(String((ev as MessageEvent).data))),
+					);
+					await new Promise<void>((resolve, reject) => {
+						legacy.addEventListener("open", () => resolve(), { once: true });
+						legacy.addEventListener("error", () => reject(new Error("ws error")), { once: true });
+					});
+					await waitFor(
+						() => legacyFrames.some(frame => frame.type === "hello"),
+						4_000,
+						"unclassified socket server hello",
+					);
+
+					await handlers.get("agent_start")!({ type: "agent_start" }, ctx);
+					await handlers.get("turn_start")!({ type: "turn_start" }, ctx);
+					await waitFor(
+						() =>
+							sdkFrames.some(
+								frame =>
+									frame.kind === "turn_start" ||
+									(frame.payload as { type?: string } | undefined)?.type === "turn_start",
+							),
+						4_000,
+						"ordinary SDK live turn_start",
+					);
+					await sleep(100);
+
+					expect(
+						legacyFrames.some(
+							frame =>
+								frame.kind === "turn_start" ||
+								(frame.payload as { type?: string } | undefined)?.type === "turn_start",
+						),
+					).toBe(false);
+				} finally {
+					for (const ws of openSockets.splice(0)) ws.close();
+					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
+					await cleanupFixtureRoot(cleanup).catch(() => undefined);
+				}
+			},
+		);
+	}, 30_000);
+
 	test("observer-only non-notification SDK client retains replay and live events when opted out", async () => {
 		await withNotificationEnv(
 			{ GJC_NOTIFICATIONS: "0", GJC_NOTIFY: undefined, GJC_NOTIFICATIONS_TOKEN: undefined },
