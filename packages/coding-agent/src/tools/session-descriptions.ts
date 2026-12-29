@@ -92,7 +92,7 @@ export function evalToolDescriptionForSession(session: DescriptionSession | null
 export function searchToolDescriptionForSession(session: DescriptionSession): string {
 	const displayMode = resolveFileDisplayMode(session);
 	return prompt.render(searchDescription, {
-		ARTIFACT_DISCOVERY: Boolean(artifactDiscoveryFor(session)),
+		ARTIFACT_DISCOVERY: artifactDiscoveryFor(session)?.scope.isCurrent() === true,
 		IS_LINE_NUMBER_MODE: displayMode.lineNumbers,
 	});
 }

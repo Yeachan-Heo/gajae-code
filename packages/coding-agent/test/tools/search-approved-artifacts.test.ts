@@ -210,6 +210,11 @@ describe.skipIf(process.platform !== "linux")("search artifact discovery opt-in"
 			] as const)
 				await expectRefusal(tool.execute(callId, { pattern: "needle", paths: ["artifact://approved"], ...extra }));
 			state.generation += 1;
+			expect(tool.description).not.toContain("artifact://approved");
+			state.generation -= 1;
+			expect(() => bindArtifactDiscovery(session, scope(target, transaction, [approvedId]))).toThrow(
+				"artifact discovery",
+			);
 			await expectRefusal(tool.execute("transition", { pattern: "needle", paths: ["artifact://approved"] }));
 			expect(tool.description).not.toContain("artifact://approved");
 		},
@@ -254,9 +259,26 @@ describe.skipIf(process.platform !== "linux")("search artifact discovery opt-in"
 			const session = sessionFor(target);
 			const revoke = bindArtifactDiscovery(session, scope(target, transaction, [transaction.start]));
 			const tool = await searchTool(session);
-			const pending = tool.execute("in-flight", { pattern: "needle", paths: ["artifact://approved"] });
-			revoke();
-			await expectRefusal(pending);
+			const events: string[] = [];
+			const post = Worker.prototype.postMessage;
+			const terminate = vi.spyOn(Worker.prototype, "terminate");
+			const posted = vi.spyOn(Worker.prototype, "postMessage").mockImplementationOnce(function (
+				this: Worker,
+				message: unknown,
+			) {
+				this.addEventListener("close", () => events.push("closed"), { once: true });
+				post.call(this, message);
+				events.push("posted");
+				revoke();
+				if (terminate.mock.calls.length === 1) events.push("terminated during revoke");
+			});
+			try {
+				await expectRefusal(tool.execute("in-flight", { pattern: "needle", paths: ["artifact://approved"] }));
+				expect(events).toEqual(["posted", "terminated during revoke", "closed"]);
+			} finally {
+				posted.mockRestore();
+				terminate.mockRestore();
+			}
 			await expectRefusal(tool.execute("after-revoke", { pattern: "needle", paths: ["artifact://approved"] }));
 			expect(tool.description).not.toContain("artifact://approved");
 		},
