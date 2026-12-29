@@ -1394,13 +1394,15 @@ describe("session derived artifact cleanup", () => {
 		const aliasTranscript = path.join(fixture.sessionsDir, "session.jsonl");
 		const requestedSpill = `${aliasTranscript}.spill.idx`;
 		const listedSpill = `${fixture.transcriptPath}.spill.idx`;
-		if (process.platform === "win32") {
+		if (process.platform !== "win32") {
+			vi.spyOn(natives, "windowsOrdinalCaseFold").mockImplementation(value => value.toUpperCase());
+		}
+		if (pathExists(aliasTranscript)) {
 			writeSpill(fixture, "idx", "index\n");
 		} else {
-			// The native POSIX unlink uses the authorized spelling. Model the case-preserving listing
-			// and ASCII ordinal comparison, while leaving the real payload at the requested path.
+			// Case sensitivity belongs to the directory, including on Windows. Model the listing
+			// and alias lookups only when needed; native unlink always uses a real requested path.
 			fs.writeFileSync(requestedSpill, "index\n");
-			vi.spyOn(natives, "windowsOrdinalCaseFold").mockImplementation(value => value.toUpperCase());
 			const readdir = fs.readdirSync.bind(fs);
 			vi.spyOn(fs, "readdirSync").mockImplementation(((directory: fs.PathLike, options?: unknown) => {
 				if (directory !== fixture.sessionsDir || options !== undefined) return readdir(directory, options as never);
