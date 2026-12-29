@@ -1,3 +1,3 @@
 ### Fixed
 
-- The `/model` Roles tab strips bidi formatting controls from provider and model identities in the DEFAULT status details and shared role binding labels, so a discovered model ID cannot visually reorder the status text.
+- The `/model` selector strips bidi formatting controls from all displayed provider and model labels, including the Roles DEFAULT status details, provider sidebar/tabs and display names, model rows and name details, pinned comparisons, action headings, and unavailable role bindings. Raw provider and model IDs remain unchanged for lookup and selection.
