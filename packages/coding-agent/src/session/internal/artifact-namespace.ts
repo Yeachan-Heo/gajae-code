@@ -44,8 +44,14 @@ function* legacyWriterFences(directory: string): Generator<string> {
 /** A path-only manager may name an alias above a not-yet-created subtree.
  * Check the existing ancestor before mkdir; no namespace can exist inside
  * the missing suffix. Managed stores already pin a canonical directory. */
-export async function checkLegacyArtifactWriter(directory: string, managed: boolean): Promise<void> {
+export async function checkLegacyArtifactWriter(
+	directory: string,
+	managed: boolean,
+	names?: readonly string[],
+): Promise<void> {
 	if (process.platform !== "linux") return;
+	const requested = directory;
+	let missing = false;
 	if (!managed) {
 		for (;;) {
 			try {
@@ -54,9 +60,16 @@ export async function checkLegacyArtifactWriter(directory: string, managed: bool
 			} catch (error) {
 				const parent = path.dirname(directory);
 				if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === directory) throw error;
+				missing = true;
 				directory = parent;
 			}
 		}
+	}
+	// A missing directory keeps the requested basename. An existing one
+	// may be an alias for the namespace root, even for a staged commit.
+	if (names) {
+		const destination = missing ? requested : directory;
+		for (const name of names) assertNoArtifactIssuance(path.join(destination, name));
 	}
 	for (const marker of legacyWriterFences(directory)) {
 		try {

@@ -195,6 +195,33 @@ describe.skipIf(process.platform !== "linux")("legacy artifact writer fence", ()
 			expect(fs.existsSync(child.dir)).toBe(false);
 		});
 
+		it(`checks the ${mode} commit destination before reserving or remapping`, async () => {
+			const root = path.join(tempRoot(), "artifacts-v2");
+			fs.mkdirSync(root, { mode: 0o700 });
+			const parent = new ArtifactManager(mode === "store" ? openStore(root) : root);
+			const child = await parent.createAttemptStaging("ordinary");
+			expect(await child.save("private", "bash")).toBe("0");
+			await child.replaceNamed("generation", "not a marker here");
+			const before = await snapshot(root);
+			let called = false;
+			await expect(
+				parent.commitAttemptStaging(child, "ordinary", {
+					beforePublish() {
+						called = true;
+					},
+				}),
+			).rejects.toThrow(refusal);
+			expect(called).toBe(false);
+			expect(await snapshot(root)).toBe(before);
+			expect(await parent.save("ordinary", "bash")).toBe("0");
+			try {
+				await child.discardAttemptStaging();
+			} catch (error) {
+				if (!(error instanceof Error && error.message === "cleanup_pending")) throw error;
+			}
+			expect(fs.existsSync(child.dir)).toBe(false);
+		});
+
 		for (const location of ["attempt", "staging parent", "manager root"]) {
 			it(`refuses commit and discard after issuance at the ${location} by ${mode}`, async () => {
 				const root = tempRoot();
@@ -238,6 +265,20 @@ describe.skipIf(process.platform !== "linux")("legacy artifact writer fence", ()
 		await expect(parent.createAttemptStaging("attempt")).rejects.toThrow(refusal);
 		expect(await snapshot(root)).toBe(before);
 		expect(fs.existsSync(path.join(stagingRoot, "attempt"))).toBe(false);
+	});
+
+	it("rejects creation of a generation marker through an opaque alias", async () => {
+		const root = tempRoot();
+		const directory = path.join(root, "artifacts-v2");
+		const alias = path.join(root, "alias");
+		fs.mkdirSync(directory, { mode: 0o700 });
+		fs.symlinkSync(directory, alias, "dir");
+		const before = await snapshot(root);
+		await expect(new ArtifactManager(alias).replaceNamedBytes("generation", Buffer.from("fake"))).rejects.toThrow(
+			refusal,
+		);
+		expect(await snapshot(root)).toBe(before);
+		expect(await new ArtifactManager(directory).save("normal", "bash")).toBe("0");
 	});
 
 	it("keeps ordinary names and unissued lookalikes writable", async () => {

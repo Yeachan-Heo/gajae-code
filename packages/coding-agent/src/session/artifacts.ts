@@ -365,11 +365,6 @@ export class ArtifactManager {
 		if (this.#stagingParent) this.#stagingParent.#assertNamespace();
 	}
 
-	#assertWriteName(filename: string): void {
-		if (this.#stagingParent) assertAttemptFilename(filename);
-		if (!this.#isNamespaceScoped()) assertNoArtifactIssuance(path.join(this.#dir, filename));
-	}
-
 	#publicationBytes(bytes: Uint8Array): Uint8Array {
 		if (!this.#isNamespaceScoped()) return bytes;
 		if (!(bytes instanceof Uint8Array)) throw new Error("invalid_artifact_bytes");
@@ -391,13 +386,13 @@ export class ArtifactManager {
 		this.#namespaceToolTypes.set(id, toolType);
 	}
 
-	async #ensureDir(): Promise<void> {
+	async #ensureDir(names?: readonly string[]): Promise<void> {
 		if (this.#retirement) throw new Error("artifact_attempt_retired");
 		this.#assertNamespace();
 		if (this.#namespaceReservation) {
 			return;
 		}
-		if (!this.#isNamespaceScoped()) await checkLegacyArtifactWriter(this.#dir, !!this.#store);
+		if (!this.#isNamespaceScoped()) await checkLegacyArtifactWriter(this.#dir, !!this.#store, names);
 		if (!this.#dirCreated) {
 			if (this.#store) this.#store.ensureDirectory();
 			else ensureManagedDirectory(this.#dir);
@@ -519,13 +514,13 @@ export class ArtifactManager {
 
 	async replaceNamed(filename: string, content: string): Promise<void> {
 		if (typeof content !== "string" || !isSafeFilename(filename)) throw new Error("Unsafe named artifact");
-		this.#assertWriteName(filename);
+		if (this.#stagingParent) assertAttemptFilename(filename);
 		if (this.#isNamespaceScoped()) {
 			this.#assertNamespace();
 			assertNamespaceNamedArtifactAllowed(filename);
 		}
 		using _write = this.#beginWrite();
-		await this.#ensureDir();
+		await this.#ensureDir([filename]);
 		this.#assertNamespace();
 		if (this.#store) await this.#store.replace(filename, Buffer.from(content, "utf8"));
 		else if (this.#issuedPathRoot) this.#replaceAttemptBytes(filename, Buffer.from(content, "utf8"));
@@ -539,13 +534,13 @@ export class ArtifactManager {
 	async replaceNamedBytes(filename: string, input: Uint8Array): Promise<void> {
 		const bytes = this.#publicationBytes(input);
 		if (!isSafeFilename(filename)) throw new Error("Unsafe named artifact");
-		this.#assertWriteName(filename);
+		if (this.#stagingParent) assertAttemptFilename(filename);
 		if (this.#isNamespaceScoped()) {
 			this.#assertNamespace();
 			assertNamespaceNamedArtifactAllowed(filename);
 		}
 		using _write = this.#beginWrite();
-		await this.#ensureDir();
+		await this.#ensureDir([filename]);
 		this.#assertNamespace();
 		if (this.#store) await this.#store.replace(filename, bytes);
 		else if (this.#issuedPathRoot) this.#replaceAttemptBytes(filename, bytes);
@@ -582,14 +577,14 @@ export class ArtifactManager {
 		if (!isSafeFilename(selectorFilename) || !isSafeFilename(outputFilenamePrefix)) {
 			throw new Error("Unsafe managed output generation");
 		}
-		this.#assertWriteName(selectorFilename);
+		if (this.#stagingParent) assertAttemptFilename(selectorFilename);
 		if (this.#isNamespaceScoped()) {
 			this.#assertNamespace();
 			assertNamespaceNamedArtifactAllowed(selectorFilename);
 			assertNamespaceNamedArtifactAllowed(outputFilenamePrefix);
 		}
 		using _write = this.#beginWrite();
-		await this.#ensureDir();
+		await this.#ensureDir([selectorFilename]);
 		this.#assertNamespace();
 		if (!this.#store) throw new Error("Managed output generation requires retained authority");
 
@@ -662,13 +657,13 @@ export class ArtifactManager {
 	async publishNamedNoReplace(filename: string, input: Uint8Array): Promise<void> {
 		const bytes = this.#publicationBytes(input);
 		if (!isSafeFilename(filename)) throw new Error("Unsafe named artifact");
-		this.#assertWriteName(filename);
+		if (this.#stagingParent) assertAttemptFilename(filename);
 		if (this.#isNamespaceScoped()) {
 			this.#assertNamespace();
 			assertNamespaceNamedArtifactAllowed(filename);
 		}
 		using _write = this.#beginWrite();
-		await this.#ensureDir();
+		await this.#ensureDir([filename]);
 		this.#assertNamespace();
 		const id = /^(\d+)\.[a-zA-Z0-9_-]+\.log$/.exec(filename)?.[1];
 		const proof =
@@ -1169,7 +1164,7 @@ export class ArtifactManager {
 				throw new Error("unmapped_staged_artifact");
 		}
 		const hasArtifacts = manifest.length > 0 || ids.length > 0;
-		if (hasArtifacts) await this.#ensureDir();
+		if (hasArtifacts) await this.#ensureDir(files);
 		this.#assertNamespace();
 		const start = ids.length > 0 ? await this.#claimIdBlock(ids.length) : 0;
 		this.#assertNamespace();
@@ -1191,7 +1186,7 @@ export class ArtifactManager {
 			// Even a mapping-only commit (no manifest body) must not return after a
 			// beforePublish callback replaced the namespace generation.
 			if (!this.#isNamespaceScoped() && beforePublish) {
-				await checkLegacyArtifactWriter(this.#dir, !!this.#store);
+				await checkLegacyArtifactWriter(this.#dir, !!this.#store, files);
 				await checkLegacyArtifactWriter(staging.#dir, !!staging.#store);
 			}
 			this.#assertNamespace();
