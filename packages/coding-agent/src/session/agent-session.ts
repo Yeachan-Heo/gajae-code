@@ -41965,11 +41965,10 @@ export class AgentSession {
 			if (remainingMs <= 0) {
 				return false;
 			}
-			const settled = await raceWithCancellableTimeout(
+			const settled = await Promise.race([
 				Promise.allSettled(Array.from(this.#activeEvalExecutions)).then(() => true),
-				remainingMs,
-				() => false,
-			);
+				Bun.sleep(remainingMs).then(() => false),
+			]);
 			if (!settled && this.#activeEvalExecutions.size > 0) {
 				return false;
 			}

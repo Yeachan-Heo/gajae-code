@@ -10597,17 +10597,6 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			await fs.mkdir(dir, { recursive: true, mode: 0o700 });
 		}
 
-		try {
-			const writable = await fs.open(dbPath, "r+");
-			await writable.close();
-		} catch (error) {
-			const code = (error as NodeJS.ErrnoException | undefined)?.code;
-			if (code === "EACCES" || code === "EPERM" || code === "EROFS") {
-				throw Object.assign(new Error("attempt to write a readonly database"), { code: "SQLITE_READONLY" });
-			}
-			if (code !== "ENOENT") throw error;
-		}
-
 		const db = new Database(dbPath);
 		try {
 			await fs.chmod(dbPath, 0o600);
@@ -10696,16 +10685,13 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		// makes it fail immediately with SQLITE_BUSY (deterministic on Windows,
 		// where file locks are mandatory).
 		this.#db.run("PRAGMA busy_timeout=5000");
-		const journalMode = this.#withStatement("PRAGMA journal_mode", statement => {
-			const row = statement.get() as { journal_mode?: string } | undefined;
-			return row?.journal_mode?.toLowerCase();
-		});
-		if (journalMode !== "wal") {
-			this.#db.run("PRAGMA journal_mode=WAL");
-		}
+		this.#db.run("PRAGMA journal_mode=WAL");
 		this.#db.run("PRAGMA synchronous=NORMAL");
 
 		if (this.#isSchemaCurrent()) {
+			// Verify the database file itself is writable before returning early so
+			// read-only database files fail closed on open with SQLITE_READONLY.
+			this.#db.run("UPDATE auth_schema_version SET version = version WHERE id = 1");
 			return;
 		}
 

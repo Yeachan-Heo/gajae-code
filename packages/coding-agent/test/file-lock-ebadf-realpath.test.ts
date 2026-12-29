@@ -1,9 +1,8 @@
+import "@gajae-code/natives";
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-// Warm the lazy native binding on the real platform before tests spoof process.platform.
-import "@gajae-code/natives";
 import { acquireFileLock } from "../src/config/file-lock";
 
 const tempDirs: { path: string; forget: () => void }[] = [];

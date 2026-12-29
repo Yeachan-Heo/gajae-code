@@ -710,14 +710,105 @@ export interface OverlayHandle {
  */
 let globalContainerTreeVersion = 0;
 
+const trackContainerTreeMutation = (): void => {
+	globalContainerTreeVersion += 1;
+};
+
+class TrackedChildren extends Array<Component> {
+	readonly #notify: () => void;
+
+	static get [Symbol.species](): ArrayConstructor {
+		return Array;
+	}
+
+	constructor(notify: () => void, items: readonly Component[] = []) {
+		super();
+		this.#notify = notify;
+		for (const item of items) Array.prototype.push.call(this, item);
+	}
+
+	override push(...items: Component[]): number {
+		if (items.length === 0) return this.length;
+		const length = super.push(...items);
+		this.#notify();
+		return length;
+	}
+
+	override pop(): Component | undefined {
+		if (this.length === 0) return undefined;
+		const value = super.pop();
+		this.#notify();
+		return value;
+	}
+
+	override shift(): Component | undefined {
+		if (this.length === 0) return undefined;
+		const value = super.shift();
+		this.#notify();
+		return value;
+	}
+
+	override unshift(...items: Component[]): number {
+		if (items.length === 0) return this.length;
+		const length = super.unshift(...items);
+		this.#notify();
+		return length;
+	}
+
+	override splice(start: number, deleteCount?: number, ...items: Component[]): Component[] {
+		const before = this.length;
+		const removed = deleteCount === undefined ? super.splice(start) : super.splice(start, deleteCount, ...items);
+		if (removed.length > 0 || items.length > 0 || this.length !== before) this.#notify();
+		return removed;
+	}
+
+	override sort(compareFn?: (a: Component, b: Component) => number): this {
+		super.sort(compareFn);
+		if (this.length > 1) this.#notify();
+		return this;
+	}
+
+	override reverse(): this {
+		super.reverse();
+		if (this.length > 1) this.#notify();
+		return this;
+	}
+
+	override fill(value: Component, start?: number, end?: number): this {
+		super.fill(value, start, end);
+		if (this.length > 0) this.#notify();
+		return this;
+	}
+
+	override copyWithin(target: number, start: number, end?: number): this {
+		super.copyWithin(target, start, end);
+		if (this.length > 0) this.#notify();
+		return this;
+	}
+}
+
 /**
  * Container - a component that contains other components
  */
 export class Container implements ViewportAnchorProvider {
-	children: Component[] = [];
 	#disposed = false;
 	#viewportAnchorSources = new Map<Component, ViewportAnchorSource>();
 	#renderRevision = 0n;
+	#children: Component[] = new TrackedChildren(() => this.#markChildrenMutation());
+
+	get children(): Component[] {
+		return this.#children;
+	}
+
+	set children(value: Component[]) {
+		this.#children = new TrackedChildren(() => this.#markChildrenMutation(), value);
+		this.#markChildrenMutation();
+	}
+
+	#markChildrenMutation(): void {
+		trackContainerTreeMutation();
+		this.#advanceRenderRevision();
+	}
 
 	#advanceRenderRevision(): void {
 		this.#renderRevision += 1n;
@@ -906,6 +997,7 @@ export class Container implements ViewportAnchorProvider {
 			let write = first;
 			for (const child of settled) this.children[write++] = child;
 			for (const child of live) this.children[write++] = child;
+			globalContainerTreeVersion += 1;
 			this.#advanceRenderRevision();
 			for (const child of live) {
 				try {

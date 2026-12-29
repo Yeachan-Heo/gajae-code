@@ -23,7 +23,8 @@ beforeEach(async () => {
 	cwd = path.join(root, "workspace");
 	directory = path.join(root, "explicit");
 	await fs.mkdir(cwd);
-	await fs.mkdir(directory, { mode: 0o700 });
+	await fs.mkdir(directory);
+	await fs.chmod(directory, 0o700);
 	setAgentDir(root);
 });
 

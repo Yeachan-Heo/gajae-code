@@ -813,6 +813,57 @@ describe("G004 incremental streaming shell state machine & slack verification", 
 		}
 	});
 
+	it("verifies outstanding incremental slack before admitting an immediate terminal snapshot", async () => {
+		const prevCap = process.env.GJC_FALLBACK_MAX_STAGED_BYTES;
+		process.env.GJC_FALLBACK_MAX_STAGED_BYTES = "60000";
+		try {
+			const model = createMockModel();
+			(model as { provider: string; id: string }).provider = "venice";
+			(model as { provider: string; id: string }).id = "deepseek-r1";
+
+			const prefixLen = 2200;
+			const livePartial = createMutableStreamingAssistant(model, [{ type: "text", text: "a".repeat(prefixLen) }]);
+			const steps: Array<() => AssistantMessageEvent> = [
+				() => ({ type: "start", partial: livePartial }),
+				() => {
+					const block = livePartial.content[0] as { type: "text"; text: string };
+					block.text = `${"\u0000".repeat(block.text.length)}z`;
+					return { type: "text_delta", contentIndex: 0, delta: "z", partial: livePartial };
+				},
+				() => ({ type: "done", reason: "stop", message: livePartial }),
+			];
+
+			let updateCount = 0;
+			let finalText = "";
+			for await (const event of agentLoop(
+				[createUserMessage("immediate-terminal-slack")],
+				{ systemPrompt: [], messages: [], tools: [] },
+				{
+					model,
+					fallbackManaged: true,
+					convertToLlm: messages => messages as Message[],
+				},
+				undefined,
+				() => createScriptedStream(steps, () => livePartial),
+			)) {
+				if (event.type === "message_update" && event.message.role === "assistant") updateCount += 1;
+				if (event.type === "message_end" && event.message.role === "assistant") {
+					const block = event.message.content[0];
+					if (block?.type === "text") finalText = block.text;
+				}
+			}
+
+			// Terminal admission must verify the unverified rewritten delta first; the
+			// corrected byte count triggers superseded-frame compaction instead of
+			// retaining the unverified delta alongside the terminal snapshot past the cap.
+			expect(updateCount).toBe(0);
+			expect(finalText).toBe(`${"\u0000".repeat(prefixLen)}z`);
+		} finally {
+			if (prevCap === undefined) delete process.env.GJC_FALLBACK_MAX_STAGED_BYTES;
+			else process.env.GJC_FALLBACK_MAX_STAGED_BYTES = prevCap;
+		}
+	});
+
 	it("re-verifies unverified slack without false overflow on honest ASCII streams", async () => {
 		const prevCap = process.env.GJC_FALLBACK_MAX_STAGED_BYTES;
 		// Worst-case 6x slack exceeds 24,000 B after just 2 deltas on a 400-char prefix,
@@ -997,5 +1048,57 @@ describe("G004 incremental streaming shell state machine & slack verification", 
 					: ["ignored-raw", "ignored-raw"];
 		expect(seenByCallback).toEqual(expected);
 		expect(seenByStream).toEqual(expected);
+	});
+
+	it("preserves an own __proto__ key in committed tool-call callback copies", async () => {
+		const model = createMockModel();
+		const args = JSON.parse('{"__proto__":"keep-me","path":"src/a.ts"}') as Record<string, unknown>;
+		const livePartial = createMutableStreamingAssistant(model, [
+			{ type: "toolCall", id: "call-1", name: "read", arguments: args },
+		]);
+		const steps: Array<() => AssistantMessageEvent> = [
+			() => ({ type: "start", partial: livePartial }),
+			() => ({ type: "toolcall_start", contentIndex: 0, partial: livePartial }),
+			() => ({ type: "done", reason: "stop", message: livePartial }),
+		];
+		const callbackArguments: Array<Record<string, unknown>> = [];
+		let streamCalls = 0;
+		for await (const _event of agentLoop(
+			[createUserMessage("proto")],
+			{ systemPrompt: [], messages: [], tools: [makeTool("read")] },
+			{
+				model,
+				fallbackManaged: true,
+				convertToLlm: messages => messages as Message[],
+				onAssistantMessageEvent: message => {
+					for (const block of message.content) {
+						if (block.type === "toolCall") callbackArguments.push(block.arguments as Record<string, unknown>);
+					}
+				},
+			},
+			undefined,
+			() => {
+				streamCalls++;
+				if (streamCalls === 1) return createScriptedStream(steps, () => livePartial);
+				const followUp = createMutableStreamingAssistant(model, [{ type: "text", text: "finished" }]);
+				return createScriptedStream(
+					[
+						() => ({ type: "start", partial: followUp }),
+						() => ({ type: "text_start", contentIndex: 0, partial: followUp }),
+						() => ({ type: "text_delta", contentIndex: 0, delta: "finished", partial: followUp }),
+						() => ({ type: "done", reason: "stop", message: followUp }),
+					],
+					() => followUp,
+				);
+			},
+		)) {
+			// drain
+		}
+
+		expect(callbackArguments.length).toBeGreaterThan(0);
+		const protoDescriptor = Object.getOwnPropertyDescriptor(callbackArguments[0]!, "__proto__");
+		expect(Object.hasOwn(callbackArguments[0]!, "__proto__")).toBe(true);
+		expect(protoDescriptor).toEqual({ value: "keep-me", writable: true, enumerable: true, configurable: true });
+		expect(callbackArguments[0]!.path).toBe("src/a.ts");
 	});
 });

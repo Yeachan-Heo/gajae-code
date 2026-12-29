@@ -341,6 +341,75 @@ describe("TUI.#isFocusedInViewportAnchor nested Container invalidation", () => {
 			tui.stop();
 		}
 	});
+
+	it("invalidates cached anchor membership for direct Container.children mutations", async () => {
+		delete Bun.env.PI_TUI_VIRTUAL_VIEWPORT;
+		const term = new VirtualTerminal(80, 12);
+		const tui = new TUI(term, undefined, { widthSettleMs: 0 });
+		const anchor = new CountingTranscript();
+		const nested = new Container();
+		const outside = new Container();
+		const focused = new InteractiveProbe();
+		const pinned = new StaticLine("pin");
+
+		anchor.addChild(new StaticLine("anchor-header"));
+		anchor.addChild(nested);
+		outside.addChild(focused);
+
+		tui.addChild(anchor);
+		tui.addChild(outside);
+		tui.addChild(pinned);
+		tui.setViewportAnchorComponent(anchor);
+		tui.setBottomPinnedComponent(pinned);
+		tui.setViewportOutputSource({ identity: "session:direct-anchor-focus", revision: 0n });
+		tui.setFocus(focused);
+
+		try {
+			tui.start();
+			await settle(term, 20);
+			expect(anchor.renderCount).toBe(1);
+
+			term.sendInput("a");
+			await settle(term, 20);
+			expect(focused.value).toBe("a");
+			expect(anchor.renderCount).toBe(1);
+
+			// Direct nested-array reparenting into the anchor must invalidate the cached membership.
+			const outsideIndex = outside.children.indexOf(focused);
+			if (outsideIndex === -1) throw new Error("expected focused outside anchor");
+			outside.children.splice(outsideIndex, 1);
+			nested.children.push(focused);
+
+			term.sendInput("b");
+			await settle(term, 20);
+			expect(focused.value).toBe("ab");
+			expect(anchor.renderCount).toBe(2);
+			expect(term.getViewport().join("\n")).toContain("probe:ab");
+
+			// Direct splice/push reparenting back out must invalidate the cached membership again.
+			const nestedIndex = nested.children.indexOf(focused);
+			if (nestedIndex === -1) throw new Error("expected focused inside anchor");
+			nested.children.splice(nestedIndex, 1);
+			outside.children.push(focused);
+
+			term.sendInput("c");
+			await settle(term, 20);
+			expect(focused.value).toBe("abc");
+			expect(anchor.renderCount).toBe(2);
+			expect(term.getViewport().join("\n")).toContain("probe:abc");
+
+			// Replacing the child array directly is also a tracked structural mutation.
+			nested.children = [focused];
+			outside.children = [];
+			term.sendInput("d");
+			await settle(term, 20);
+			expect(focused.value).toBe("abcd");
+			expect(anchor.renderCount).toBe(3);
+			expect(term.getViewport().join("\n")).toContain("probe:abcd");
+		} finally {
+			tui.stop();
+		}
+	});
 });
 
 describe("Editor undo stack cap and printable-ASCII fast-path parity", () => {

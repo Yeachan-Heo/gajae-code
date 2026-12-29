@@ -17123,8 +17123,8 @@ export class SessionManager {
 	}
 
 	/** Serialize side-effect-free candidate bytes with trailing newline for one header/session entry. */
-	#serializeEntryLineWithNewline(entry: FileEntry, stores: ResidentBlobStores, cache: Map<string, string>): Buffer {
-		const materialized = materializeResidentEntryForPersistenceSync(entry, stores, cache);
+	#serializeEntryLineWithNewline(entry: FileEntry, stores: ResidentBlobStores): Buffer {
+		const materialized = materializeResidentEntryForPersistenceSync(entry, stores, new Map<string, string>());
 		return Buffer.from(`${JSON.stringify(materialized)}\n`, "utf8");
 	}
 
@@ -17318,11 +17318,8 @@ export class SessionManager {
 			return;
 		}
 		const residentStores = this.#residentBlobStores();
-		const residentCache = new Map<string, string>();
 		const header = entries.find((entry): entry is SessionHeader => entry.type === "session");
-		const headerBytes = header
-			? this.#serializeEntryLineWithNewline(header, residentStores, residentCache)
-			: Buffer.alloc(0);
+		const headerBytes = header ? this.#serializeEntryLineWithNewline(header, residentStores) : Buffer.alloc(0);
 		const fullHash = crypto.createHash("sha256");
 		fullHash.update(headerBytes);
 		let baseDigest = "";
@@ -17390,7 +17387,7 @@ export class SessionManager {
 					);
 				}
 				const entry = sessionEntries[ordinal];
-				const persistedLine = this.#serializeEntryLineWithNewline(entry, residentStores, residentCache);
+				const persistedLine = this.#serializeEntryLineWithNewline(entry, residentStores);
 				fullHash.update(persistedLine);
 				const recordDigest = computeLineDigest(persistedLine);
 				const indexLine = `${JSON.stringify({
