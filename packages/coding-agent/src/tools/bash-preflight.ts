@@ -1,4 +1,4 @@
-import { isEmbeddedCompiledModule } from "@gajae-code/utils/env";
+import { isEmbeddedCompiledModule } from "@gajae-code/utils/cli-metadata";
 import type { BrushWindowsSetup, RecursiveDeleteGuardOptions, RecursiveDeleteGuardResult } from "./bash-rm-guard";
 import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 
