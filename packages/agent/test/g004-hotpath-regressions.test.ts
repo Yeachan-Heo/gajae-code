@@ -648,6 +648,104 @@ describe("G004 incremental streaming shell state machine & slack verification", 
 		});
 	});
 
+	it("preserves an own __proto__ argument key through the flat incremental toolCall shell", async () => {
+		const model = createMockModel();
+		(model as { provider: string; id: string }).provider = "venice";
+		(model as { provider: string; id: string }).id = "deepseek-r1";
+
+		const protoArgs = JSON.parse('{"ordinary":"kept","__proto__":7}') as Record<string, unknown>;
+		expect(Object.hasOwn(protoArgs, "__proto__")).toBe(true);
+
+		const livePartial = createMutableStreamingAssistant(model, [
+			{ type: "toolCall", id: "call-proto", name: "read", arguments: {} },
+		]);
+		const steps: Array<() => AssistantMessageEvent> = [
+			() => ({ type: "start", partial: livePartial }),
+			() => {
+				(livePartial.content[0] as { type: "toolCall"; arguments: Record<string, unknown> }).arguments = protoArgs;
+				return { type: "toolcall_delta", contentIndex: 0, delta: "", partial: livePartial };
+			},
+			() => ({ type: "done", reason: "stop", message: livePartial }),
+		];
+
+		let streamCalls = 0;
+		let observedArgs: Record<string, unknown> | undefined;
+		for await (const event of agentLoop(
+			[createUserMessage("run")],
+			{ systemPrompt: [], messages: [], tools: [makeTool("read")] },
+			{
+				model,
+				fallbackManaged: true,
+				convertToLlm: messages => messages as Message[],
+			},
+			undefined,
+			() => {
+				streamCalls++;
+				if (streamCalls === 1) return createScriptedStream(steps, () => livePartial);
+				const followUp = createMutableStreamingAssistant(model, [{ type: "text", text: "finished" }]);
+				return createScriptedStream(
+					[
+						() => ({ type: "start", partial: followUp }),
+						() => ({ type: "done", reason: "stop", message: followUp }),
+					],
+					() => followUp,
+				);
+			},
+		)) {
+			if (event.type === "message_update" && event.message.role === "assistant") {
+				const block = event.message.content[0];
+				if (block?.type === "toolCall") {
+					observedArgs = block.arguments as Record<string, unknown>;
+				}
+			}
+		}
+
+		expect(observedArgs).toBeDefined();
+		expect(Object.hasOwn(observedArgs!, "__proto__")).toBe(true);
+		expect(Object.getOwnPropertyDescriptor(observedArgs!, "__proto__")?.value).toBe(7);
+		expect(observedArgs!.ordinary).toBe("kept");
+	});
+
+	it("preserves own __proto__ keys in nested tool-call arguments through the fast detached snapshot", async () => {
+		const model = createMockModel();
+		const nestedArgs = JSON.parse(
+			'{"ordinary":"kept","__proto__":7,"nested":{"__proto__":9,"inner":"ok"}}',
+		) as Record<string, unknown>;
+		const finalMessage = createMutableStreamingAssistant(model, [
+			{ type: "toolCall", id: "call-proto-nested", name: "read", arguments: nestedArgs },
+		]);
+		const steps: Array<() => AssistantMessageEvent> = [
+			() => ({ type: "start", partial: finalMessage }),
+			() => ({ type: "done", reason: "stop", message: finalMessage }),
+		];
+
+		let observedArgs: Record<string, unknown> | undefined;
+		for await (const event of agentLoop(
+			[createUserMessage("run")],
+			{ systemPrompt: [], messages: [], tools: [makeTool("read")] },
+			{
+				model,
+				convertToLlm: messages => messages as Message[],
+			},
+			undefined,
+			() => createScriptedStream(steps, () => finalMessage),
+		)) {
+			if (event.type === "message_end" && event.message.role === "assistant") {
+				const block = event.message.content[0];
+				if (block?.type === "toolCall") {
+					observedArgs = block.arguments as Record<string, unknown>;
+					break;
+				}
+			}
+		}
+
+		expect(observedArgs).toBeDefined();
+		expect(Object.hasOwn(observedArgs!, "__proto__")).toBe(true);
+		expect(Object.getOwnPropertyDescriptor(observedArgs!, "__proto__")?.value).toBe(7);
+		const nested = observedArgs!.nested as Record<string, unknown>;
+		expect(Object.hasOwn(nested, "__proto__")).toBe(true);
+		expect(Object.getOwnPropertyDescriptor(nested, "__proto__")?.value).toBe(9);
+	});
 	it("catches adversarial prefix rewrites via slack re-verification (#verifyUnverifiedEntries) and enforces staging byte cap", async () => {
 		const prevCap = process.env.GJC_FALLBACK_MAX_STAGED_BYTES;
 		// Cap fits the initial 2,200-byte ASCII frame comfortably (~10 KB staged),

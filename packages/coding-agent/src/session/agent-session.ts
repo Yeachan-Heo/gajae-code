@@ -3273,13 +3273,36 @@ export function getStreamingEditToolCallForEvent(
 	return parsed;
 }
 
+/**
+ * Race a promise against a cancellable timeout whose timer is unref'd and cleared
+ * as soon as the promise settles, so completed disposal/abort steps never keep a
+ * strong timer pinning the disposed AgentSession graph in memory.
+ */
+function raceWithCancellableTimeout<T, U = T>(
+	promise: Promise<T>,
+	timeoutMs: number,
+	onTimeout: () => U,
+): Promise<T | U> {
+	const delayMs = Math.max(0, timeoutMs);
+	const { promise: timeoutPromise, resolve } = Promise.withResolvers<U>();
+	const timer = setTimeout(() => {
+		resolve(onTimeout());
+	}, delayMs);
+	timer.unref?.();
+	return Promise.race([promise, timeoutPromise]).finally(() => {
+		clearTimeout(timer);
+	});
+}
+
 /** Test-only counters for AgentSession event fan-out hot-path assertions. */
 export const __agentSessionPerfCounters = {
 	listenerSnapshotRebuilds: 0,
 	messageUpdateExtensionQueues: 0,
+	messageUpdateSyncFastPaths: 0,
 	reset(): void {
 		this.listenerSnapshotRebuilds = 0;
 		this.messageUpdateExtensionQueues = 0;
+		this.messageUpdateSyncFastPaths = 0;
 	},
 };
 
@@ -10652,8 +10675,18 @@ export class AgentSession {
 	 * compaction is refused as same-session reentrancy and stranded.
 	 */
 	#emit(event: AgentSessionEvent): void {
+		const listeners = this.#eventListenerSnapshot;
+		if (listeners.length === 0) return;
+		if (this.#sessionAdmissionContext.getStore() === undefined) {
+			for (const listener of listeners) {
+				deliverSessionEvent(listener, event, error => {
+					logger.warn("Agent session event subscriber failed", { event: event.type, error: String(error) });
+				});
+			}
+			return;
+		}
 		this.#sessionAdmissionContext.exit(() => {
-			for (const listener of this.#eventListenerSnapshot) {
+			for (const listener of listeners) {
 				deliverSessionEvent(listener, event, error => {
 					logger.warn("Agent session event subscriber failed", { event: event.type, error: String(error) });
 				});
@@ -10966,7 +10999,67 @@ export class AgentSession {
 		return admission;
 	}
 
+	#handleMessageUpdateSync(event: Extract<AgentEvent, { type: "message_update" }>): void {
+		__agentSessionPerfCounters.messageUpdateSyncFastPaths += 1;
+		if (this.#ttsrManager) this.#assistantStreamByUpdate.set(event, this.#assistantStreamSequence);
+		const update = event.assistantMessageEvent;
+		if (
+			update.type === "toolcall_start" ||
+			update.type === "toolcall_delta" ||
+			update.type === "toolcall_end" ||
+			((update.type === "text_delta" ||
+				update.type === "thinking_delta" ||
+				update.type === "reasoning_summary_delta") &&
+				update.delta.length > 0) ||
+			((update.type === "text_end" || update.type === "thinking_end" || update.type === "reasoning_summary_end") &&
+				update.content.length > 0)
+		) {
+			this.#markRetryReplayUnsafe();
+		}
+		this.#agentEventHandlersInFlight++;
+		try {
+			this.#emit(event);
+			if (this.#hasStreamingExtensionHandlers()) {
+				__agentSessionPerfCounters.messageUpdateExtensionQueues += 1;
+				const attemptScope = (event as AgentSessionEvent & { scope?: AttemptScope }).scope;
+				void this.#queueExtensionEvent(event, this.#extensionTurnGeneration, false, attemptScope);
+			}
+			if (
+				(update.type === "toolcall_start" || update.type === "toolcall_delta" || update.type === "toolcall_end") &&
+				!this.#isProvisionalStreamingToolEvent(event)
+			) {
+				void this.#preCacheStreamingEditFile(event);
+				if (update.type === "toolcall_end" || update.type === "toolcall_delta") {
+					this.#maybeAbortStreamingEdit(event, this.#promptGeneration);
+				}
+			}
+		} catch (error) {
+			logger.warn("Agent event handler failed", { event: event.type, error: String(error) });
+		} finally {
+			this.#agentEventHandlersInFlight = Math.max(0, this.#agentEventHandlersInFlight - 1);
+			if (this.#pendingAgentEndEmit !== undefined || this.#pendingSdkAgentEnds.size > 0) {
+				this.#flushPendingAgentEnd();
+			}
+			if (this.#sessionSettlementResolve || this.#scopedSettlementWaiters.size > 0) {
+				this.#resolveSessionSettlement();
+			}
+		}
+	}
+
 	#trackAgentEvent = (event: AgentEvent): Promise<void> | undefined => {
+		// Synchronous fast path for streaming message_update deltas when no async
+		// extension handlers, TTSR rules, or pending background exchanges require
+		// per-event producer leases or async scheduling.
+		if (
+			event.type === "message_update" &&
+			!this.#hasStreamingExtensionHandlers() &&
+			!this.#ttsrManager?.hasRules() &&
+			this.#pendingBackgroundExchanges.length === 0 &&
+			this.#admittedBackgroundExchanges.length === 0
+		) {
+			this.#handleMessageUpdateSync(event);
+			return undefined;
+		}
 		const eventScope = (event as AgentEvent & { scope?: AttemptScope }).scope;
 		const lateToolUpdate = event.type === "tool_execution_update" && isLateToolUpdateEvent(event);
 		if ((event.type === "agent_start" || event.type === "turn_start") && eventScope !== undefined) {
@@ -16264,13 +16357,14 @@ export class AgentSession {
 		// invalidate its run id so an abort-ignoring provider/tool cannot emit a late
 		// message_end after teardown. Mirrors AgentSession.abort({ timeoutMs }).
 		const idleBudgetMs = Math.max(0, Math.min(2_000, this.#disposeDeadline - Date.now()));
-		const disposeIdleSettled = await Promise.race([
+		const disposeIdleSettled = await raceWithCancellableTimeout(
 			this.agent.waitForIdle().then(
 				() => true,
 				() => true,
 			),
-			Bun.sleep(idleBudgetMs).then(() => false),
-		]);
+			idleBudgetMs,
+			() => false,
+		);
 		if (!disposeIdleSettled) {
 			this.#forceSessionRecovery();
 		}
@@ -16586,7 +16680,11 @@ export class AgentSession {
 				}
 			}),
 		]);
-		const completed = await Promise.race([work.then(() => true), Bun.sleep(timeoutMs).then(() => false)]);
+		const completed = await raceWithCancellableTimeout(
+			work.then(() => true),
+			timeoutMs,
+			() => false,
+		);
 		if (!completed) logger.warn("signal teardown: cleanup exceeded its bounded caller deadline");
 	}
 
@@ -16841,13 +16939,14 @@ export class AgentSession {
 		// the aborted run settles. Join that continuation before observing the
 		// sidecar queue; otherwise teardown can race a rearmed run and wait on its
 		// persistence while the test's manager is already being disposed.
-		const idleStatus = await Promise.race([
+		const idleStatus = await raceWithCancellableTimeout(
 			this.waitForIdle().then(
 				() => ({ status: "settled" as const }),
 				error => ({ status: "error" as const, error }),
 			),
-			Bun.sleep(COORDINATOR_PERSISTENCE_TEST_IDLE_TIMEOUT_MS).then(() => ({ status: "timed_out" as const })),
-		]);
+			COORDINATOR_PERSISTENCE_TEST_IDLE_TIMEOUT_MS,
+			() => ({ status: "timed_out" as const }),
+		);
 		if (idleStatus.status === "error") throw idleStatus.error;
 		if (idleStatus.status === "timed_out") {
 			logger.warn("Coordinator persistence test seam timed out waiting for session idle", {
@@ -26612,18 +26711,20 @@ export class AgentSession {
 				// or a bounded user abort queued behind a wedged unbounded abort blocks
 				// forever — and with it every future prompt admission, which waits on
 				// the same unwind.
-				const shared = await Promise.race([
+				const shared = await raceWithCancellableTimeout(
 					sharedUnwind.then(() => "settled" as const),
-					Bun.sleep(timeoutMs).then(() => "timeout" as const),
-				]);
+					timeoutMs,
+					() => "timeout" as const,
+				);
 				if (shared === "settled") return { kind: "settled" };
 				this.#forceSessionRecovery();
 				const remainingMs = Math.max(0, deadline - Date.now());
 				if (remainingMs === 0) return { kind: "timeout" };
-				const forced = await Promise.race([
+				const forced = await raceWithCancellableTimeout(
 					sharedUnwind.then(() => "settled" as const),
-					Bun.sleep(remainingMs).then(() => "timeout" as const),
-				]);
+					remainingMs,
+					() => "timeout" as const,
+				);
 				return { kind: forced === "settled" ? "settled" : "timeout" };
 			}
 			await sharedUnwind;
@@ -26656,10 +26757,9 @@ export class AgentSession {
 			cleanup.catch(() => {});
 			let outcome: AbortOutcome;
 			if (options?.timeoutMs !== undefined) {
-				outcome = await Promise.race([
-					cleanup,
-					Bun.sleep(Math.max(0, options.timeoutMs)).then(() => ({ kind: "timeout" as const })),
-				]);
+				outcome = await raceWithCancellableTimeout(cleanup, options.timeoutMs, () => ({
+					kind: "timeout" as const,
+				}));
 				if (outcome.kind === "timeout") {
 					this.#forceSessionRecovery();
 				}

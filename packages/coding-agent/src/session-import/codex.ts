@@ -3,12 +3,8 @@ import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import {
-	openRecoveryFsRoot,
-	type RecoveryFsFile,
-	type RecoveryFsIdentity,
-	type RecoveryFsRoot,
-} from "@gajae-code/natives";
+import type { RecoveryFsFile, RecoveryFsIdentity, RecoveryFsRoot } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 
 export const CODEX_PROVIDER_ID = "openai-codex";
 export const CODEX_CONVERTER_VERSION = 1;
@@ -396,7 +392,7 @@ function readCodexSessionTitles(codexHome: string): Map<string, string> {
 	let root: RecoveryFsRoot | undefined;
 	let file: RecoveryFsFile | undefined;
 	try {
-		root = openRecoveryFsRoot(codexHome);
+		root = piNatives.openRecoveryFsRoot(codexHome);
 		file = root.openFile("session_index.jsonl");
 		const initial = file.identity();
 		if (!initial.ok || !initial.identity) return new Map();
@@ -594,7 +590,7 @@ export async function discoverCodexSessions(
 				"Descriptor-relative Codex source authority is unavailable on this platform.",
 			);
 		try {
-			rootAuthority = openRecoveryFsRoot(sessionsRoot);
+			rootAuthority = piNatives.openRecoveryFsRoot(sessionsRoot);
 		} catch {
 			throw new CodexImportError("source_not_found", "discovery", "Codex sessions directory was not found.");
 		}

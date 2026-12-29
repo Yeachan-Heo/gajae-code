@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isEmbeddedCompiledModule } from "./cli-metadata";
 import {
 	canonicalEnvKey,
 	getAgentDir,
@@ -845,16 +846,7 @@ export function isBunTestRuntime(): boolean {
 	return Bun.env.BUN_ENV === "test" || Bun.env.NODE_ENV === "test";
 }
 
-/**
- * True when `moduleUrl` is a Bun standalone-binary module.
- * Bun rewrites `import.meta.url` for every module bundled into the executable
- * to an embedded virtual-filesystem path (`$bunfs`, `~BUN`, or `%7EBUN`).
- * This does not read the environment. `PI_COMPILED` is not evidence: a project
- * `.env` can declare it, and the launching shell can export it.
- */
-export function isEmbeddedCompiledModule(moduleUrl: string = import.meta.url): boolean {
-	return moduleUrl.includes("$bunfs") || moduleUrl.includes("~BUN") || moduleUrl.includes("%7EBUN");
-}
+export { isEmbeddedCompiledModule } from "./cli-metadata";
 
 /**
  * True when Bun's own dotenv autoload ran in this process: a source-run Bun program

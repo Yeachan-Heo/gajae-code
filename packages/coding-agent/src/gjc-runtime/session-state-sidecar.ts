@@ -3,12 +3,8 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AssistantMessage } from "@gajae-code/ai/core";
-import {
-	exactReplacePath,
-	exactUnlinkDirect,
-	type NativeExactFileIdentity,
-	renameNoReplacePath,
-} from "@gajae-code/natives";
+import type { NativeExactFileIdentity } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { normalizePathForComparison, postmortem } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { withFileLock } from "../config/file-lock";
@@ -1891,7 +1887,7 @@ async function writeStateFileSyncConditional(
 		coordinatorAtomicWriteOptionsForTests({
 			rename: async (source: string, destination: string) => {
 				if (!expectedDestination) {
-					const published = renameNoReplacePath(source, destination);
+					const published = piNatives.renameNoReplacePath(source, destination);
 					if (!published.ok) throw new PreviousRuntimeStateReadError();
 					return;
 				}
@@ -1899,7 +1895,7 @@ async function writeStateFileSyncConditional(
 				const parent = fsSync.lstatSync(path.dirname(source), { bigint: true });
 				if (!stat.isFile() || stat.isSymbolicLink() || !parent.isDirectory() || parent.isSymbolicLink())
 					throw new PreviousRuntimeStateReadError();
-				const replaced = exactReplacePath(
+				const replaced = piNatives.exactReplacePath(
 					source,
 					destination,
 					{
@@ -2559,7 +2555,7 @@ export async function prepareCoordinatorRuntimeStateRescope(input: {
 						`${JSON.stringify(journal)}\n`,
 						coordinatorAtomicWriteOptionsForTests({
 							rename: async (source: string, destination: string) => {
-								const published = renameNoReplacePath(source, destination);
+								const published = piNatives.renameNoReplacePath(source, destination);
 								if (!published.ok) throw new PreviousRuntimeStateReadError();
 							},
 						}),
@@ -2626,7 +2622,7 @@ export async function markCoordinatorRuntimeStateRescopePublishing(
 				rename: async (source: string, destination: string) => {
 					const sourceStat = fsSync.lstatSync(source, { bigint: true });
 					const sourceParent = fsSync.lstatSync(path.dirname(source), { bigint: true });
-					const replaced = exactReplacePath(
+					const replaced = piNatives.exactReplacePath(
 						source,
 						destination,
 						{
@@ -2667,7 +2663,7 @@ export async function clearCoordinatorRuntimeStateRescope(
 		if (expectedMoveId !== undefined && journal.move_id !== expectedMoveId) throw new PreviousRuntimeStateReadError();
 		if (journal.session_id !== context.sessionId || journal.key_id !== identity.sidecarKeyId)
 			throw new PreviousRuntimeStateReadError();
-		const removed = exactUnlinkDirect(journalFile, observed.identity);
+		const removed = piNatives.exactUnlinkDirect(journalFile, observed.identity);
 		if (!removed.ok && removed.code !== "not_found") throw new PreviousRuntimeStateReadError();
 		await syncCoordinatorDirectory(path.dirname(journalFile));
 	}
@@ -2922,7 +2918,7 @@ export async function relocateCoordinatorRuntimeStateForRescope(
 						}
 						if (!sameExactFileIdentity(sourceObservation.identity, orphanObservation.identity)) return false;
 						if (!orphanObservation.identity) throw new PreviousRuntimeStateReadError();
-						const removed = exactUnlinkDirect(oldStateFile, orphanObservation.identity);
+						const removed = piNatives.exactUnlinkDirect(oldStateFile, orphanObservation.identity);
 						if (!removed.ok && removed.code !== "not_found") throw new PreviousRuntimeStateReadError();
 						return true;
 					}),

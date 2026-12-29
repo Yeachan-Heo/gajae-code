@@ -6,7 +6,7 @@
  */
 import "@gajae-code/utils/postmortem";
 import { Args, type CliConfig, CliParseError, Command, type CommandEntry, run } from "@gajae-code/utils/cli";
-import { APP_NAME, formatBunRuntimeError, MIN_BUN_VERSION, VERSION } from "@gajae-code/utils/dirs";
+import { APP_NAME, formatBunRuntimeError, MIN_BUN_VERSION, VERSION } from "@gajae-code/utils/cli-metadata";
 import { time } from "@gajae-code/utils/logger";
 import { ROOT_LAUNCH_FLAGS } from "./cli/root-flags";
 import {

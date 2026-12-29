@@ -3,15 +3,7 @@ import * as fs from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import {
-	exactUnlink,
-	Process,
-	putResidentCacheBlob,
-	removeTreeNoFollow,
-	renameNoReplacePath,
-	renameNoReplacePathAsync,
-	sweepResidentCacheRoot as sweepResidentCacheRootNative,
-} from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { isEnoent, logger, postmortem } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { readLinuxProcStartTimeSync } from "../gjc-runtime/linux-proc";
@@ -330,7 +322,7 @@ function residentCacheUtcProcessStart(pid: number): ResidentCacheProcessStart {
 	if (process.platform === "darwin") {
 		let startTimeMs: number | null = null;
 		try {
-			startTimeMs = Process.startTimeUtcMs(pid);
+			startTimeMs = piNatives.Process.startTimeUtcMs(pid);
 		} catch {
 			// An unavailable process-start source cannot prove PID reuse.
 		}
@@ -546,7 +538,7 @@ function removeResidentCacheTreeNoFollow(pathname: string): void {
 		fs.unlinkSync === unmockedUnlinkSync &&
 		fs.rmdirSync === unmockedRmdirSync
 	) {
-		const removed = removeTreeNoFollow(pathname);
+		const removed = piNatives.removeTreeNoFollow(pathname);
 		if (removed.ok) return;
 		if (removed.code !== "unsupported_platform") {
 			throw new Error(removed.message ?? removed.code ?? "remove_tree_no_follow failed");
@@ -807,7 +799,7 @@ export async function sweepResidentCacheRoot(root: string, options: ResidentCach
 					if (rel.length > 0 && !rel.includes(path.sep)) ownedNames.push(rel);
 				}
 			}
-			const swept = sweepResidentCacheRootNative(root, uid, ownedNames, maxDirectories, maxDurationMs);
+			const swept = piNatives.sweepResidentCacheRoot(root, uid, ownedNames, maxDirectories, maxDurationMs);
 			if (swept.ok) return;
 			if (swept.code !== "unsupported_platform") {
 				logger.debug("Resident cache GC sweep skipped", { root, code: swept.code, error: swept.message });
@@ -1191,7 +1183,7 @@ function removeNewResidentCacheBlob(blobPath: string, expected: fs.Stats): void 
 function putResidentCacheBlobSync(dir: string, data: Buffer): BlobPutResult {
 	if (process.platform !== "win32" && fs.openSync === unmockedOpenSync) {
 		const uid = residentCacheOwnerUid(dir);
-		const result = putResidentCacheBlob(dir, data, uid);
+		const result = piNatives.putResidentCacheBlob(dir, data, uid);
 		if (result.ok && result.hash) {
 			return makeBlobPutResult(result.hash, path.join(dir, result.hash));
 		}
@@ -1299,7 +1291,7 @@ function installImmutableBlobSync(dir: string, data: Buffer): CheckedBlobPutResu
 			// The native rename opens every ancestor with O_NOFOLLOW, so resolve the
 			// store directory first to allow a symlinked ancestor (e.g. /tmp links).
 			const resolvedDir = fs.realpathSync(dir);
-			const published = renameNoReplacePath(
+			const published = piNatives.renameNoReplacePath(
 				path.join(resolvedDir, path.basename(tempPath)),
 				path.join(resolvedDir, hash),
 			);
@@ -1375,7 +1367,7 @@ async function installImmutableBlob(dir: string, data: Buffer): Promise<CheckedB
 			// The native rename opens every ancestor with O_NOFOLLOW, so resolve the
 			// store directory first to allow a symlinked ancestor (e.g. /tmp links).
 			const resolvedDir = await fsp.realpath(dir);
-			const published = await renameNoReplacePathAsync(
+			const published = await piNatives.renameNoReplacePathAsync(
 				path.join(resolvedDir, path.basename(tempPath)),
 				path.join(resolvedDir, hash),
 			);
@@ -1723,6 +1715,21 @@ export class EphemeralBlobStore extends BlobStore {
 			this.#cachePut(hash, data);
 		}
 		return data;
+	}
+
+	/** Current byte size of cached in-memory blob buffers. */
+	get bufferCacheBytes(): number {
+		return this.#bufferCacheBytes;
+	}
+
+	/**
+	 * Release in-memory cached blob buffers while keeping on-disk blobs intact.
+	 * Subsequent reads reopen and verify blobs from disk through the normal
+	 * fail-closed path.
+	 */
+	evictBufferCache(): void {
+		this.#bufferCache.clear();
+		this.#bufferCacheBytes = 0;
 	}
 
 	clear(): void {
@@ -2178,7 +2185,7 @@ async function pruneExpiredOrphanBlobReuseLeases(
 		} catch {
 			continue;
 		}
-		const removed = exactUnlink(leasePath, {
+		const removed = piNatives.exactUnlink(leasePath, {
 			dev: stat.dev,
 			ino: stat.ino,
 			nlink: stat.nlink,
@@ -2266,7 +2273,7 @@ async function restoreClaimedCanonicalBlob(
 	entry: CanonicalBlobEntry,
 	claimPath: string,
 ): Promise<{ outcome: "restored" } | { outcome: "canonical_published" } | { outcome: "failed"; reason: string }> {
-	const restored = await renameNoReplacePathAsync(claimPath, entry.path);
+	const restored = await piNatives.renameNoReplacePathAsync(claimPath, entry.path);
 	if (restored.ok) return { outcome: "restored" };
 	if (restored.reason === "destination_exists") {
 		// A concurrent put published a fresh blob at the canonical name. Verify it
@@ -2311,13 +2318,12 @@ export async function removeCanonicalBlob(
 	if (options.beforeUnlink && !(await options.beforeUnlink())) {
 		return { removed: false, reason: "blob_reference_evidence_changed" };
 	}
-
 	// Atomically claim the canonical name before deleting anything. A concurrent
 	// put that verified the blob wrote its reuse lease before verifying, so a
 	// lease observed after the claim belongs to a live writer whose reference is
 	// still pending; restore the claim instead of destroying the payload.
 	const claimPath = path.join(dir, `${blobClaimNamePrefix(entry.hash)}${crypto.randomUUID()}`);
-	const claimed = await renameNoReplacePathAsync(entry.path, claimPath);
+	const claimed = await piNatives.renameNoReplacePathAsync(entry.path, claimPath);
 	if (!claimed.ok) {
 		try {
 			await fsp.lstat(entry.path);

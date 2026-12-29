@@ -853,6 +853,8 @@ export interface ModelPresetRegistryDependencies {
 	refreshIntervalMs?: number;
 	knownManifestSha256?: string;
 	initialAcceptedRegistry?: AcceptedModelPresetRegistry;
+	/** Optional owner object whose GC automatically cancels background refresh timers and listeners. */
+	owner?: object;
 }
 
 export interface AcceptedModelPresetRegistry {
@@ -2084,7 +2086,8 @@ type RegistryStateRecovery = {
 type RegistryFileSnapshot =
 	| { status: "present"; bytes: Buffer; sha256: string }
 	| { status: "absent" }
-	| { status: "rejected" };
+	| { status: "rejected" }
+	| { status: "deferred" };
 
 function parseStateFromBytes(bytes: Buffer, contentSha256 = sha256(bytes)): RegistryState {
 	const cached = lruGet(parsedStateCache, contentSha256);
@@ -2098,7 +2101,7 @@ function parseStateFromBytes(bytes: Buffer, contentSha256 = sha256(bytes)): Regi
 }
 
 function readParsedStateFromSnapshot(snapshot: RegistryFileSnapshot): ParsedRegistryState {
-	if (snapshot.status === "absent") return { present: false };
+	if (snapshot.status === "absent" || snapshot.status === "deferred") return { present: false };
 	if (snapshot.status === "rejected") {
 		return { present: true, error: new Error("Registry cache state is unreadable.") };
 	}
@@ -2241,6 +2244,9 @@ function recoverStateCopiesSync(
 		allowUnreadablePrimaryFallback?: boolean;
 		/** Read-only loads may serve a fully verified backup (and its floor) when the primary cannot be read. */
 		allowVerifiedBackupForUnreadablePrimary?: boolean;
+		/** Read-only loads may skip reading state.backup.json when primary is present, non-reset-shaped, and verified. */
+		deferBackupIfPrimaryVerified?: boolean;
+		pinnedRevision?: number;
 		preReadCopies?: { state: RegistryFileSnapshot; backup: RegistryFileSnapshot };
 	} = {},
 ): RegistryStateRecovery {
@@ -2248,10 +2254,24 @@ function recoverStateCopiesSync(
 	const primary = options.preReadCopies
 		? readParsedStateFromSnapshot(options.preReadCopies.state)
 		: readParsedStateSync(paths.state);
-	const backup = options.preReadCopies
-		? readParsedStateFromSnapshot(options.preReadCopies.backup)
-		: readParsedStateSync(paths.backup);
 	const primaryUnreadable = primary.error !== undefined;
+	const primaryEvidence = inspectStateEvidence(primary, trustedKeys);
+	const skipBackupRead =
+		options.deferBackupIfPrimaryVerified === true &&
+		primary.present &&
+		primary.error === undefined &&
+		primary.state !== undefined &&
+		primaryEvidence?.fullyVerified === true &&
+		!primaryEvidence.resetShaped &&
+		(options.pinnedRevision === undefined ||
+			primary.state.history.some(item => item.manifest.signed.registryRevision === options.pinnedRevision));
+	const backup = options.preReadCopies
+		? options.preReadCopies.backup.status === "deferred"
+			? { present: false }
+			: readParsedStateFromSnapshot(options.preReadCopies.backup)
+		: skipBackupRead
+			? { present: false }
+			: readParsedStateSync(paths.backup);
 	if (!primary.present && !backup.present)
 		return {
 			state: { version: 1, history: [] },
@@ -2260,7 +2280,6 @@ function recoverStateCopiesSync(
 			firstRun: true,
 			primaryUnreadable: false,
 		};
-	const primaryEvidence = inspectStateEvidence(primary, trustedKeys);
 	const backupEvidence =
 		backup.state !== undefined && backup.state === primary.state
 			? primaryEvidence
@@ -2396,7 +2415,7 @@ function parseControlValue(value: unknown): RegistryControl {
 }
 
 function loadControlFromSnapshot(snapshot: RegistryFileSnapshot): RegistryControl {
-	if (snapshot.status === "absent") return { version: 1, disabled: false };
+	if (snapshot.status === "absent" || snapshot.status === "deferred") return { version: 1, disabled: false };
 	if (snapshot.status === "rejected") throw new Error("Registry control state is unreadable.");
 	return parseControlValue(JSON.parse(snapshot.bytes.toString("utf8")));
 }
@@ -2735,17 +2754,65 @@ function buildAcceptedRegistrySnapshots(
 	};
 }
 
+async function listRegistryDirEntriesAsync(dir: string): Promise<Set<string> | "absent" | undefined> {
+	try {
+		return new Set(await fs.readdir(dir));
+	} catch (error) {
+		return isEnoent(error) ? "absent" : undefined;
+	}
+}
+
+function canDeferBackupForPrimary(
+	stateSnapshot: RegistryFileSnapshot,
+	control: RegistryControl,
+	trustedKeys: ReadonlyMap<string, ModelPresetRegistryTrustedKey>,
+): boolean {
+	if (stateSnapshot.status !== "present") return false;
+	const parsed = readParsedStateFromSnapshot(stateSnapshot);
+	if (!parsed.present || parsed.error !== undefined || !parsed.state) return false;
+	if (isResetShapedState(parsed.state)) return false;
+	const evidence = inspectStateEvidence(parsed, trustedKeys);
+	if (!evidence?.fullyVerified) return false;
+	if (
+		control.pinnedRevision !== undefined &&
+		!parsed.state.history.some(item => item.manifest.signed.registryRevision === control.pinnedRevision)
+	) {
+		return false;
+	}
+	return true;
+}
 function readAcceptedRegistrySnapshotsSync(
 	agentDir: string,
 	dependencies: Omit<ModelPresetRegistryDependencies, "agentDir">,
 ): AcceptedRegistrySnapshots {
 	const paths = registryPaths(agentDir);
-	return buildAcceptedRegistrySnapshots(
-		effectiveTrustedKeys(dependencies, agentDir),
-		readRegistryFileSnapshotSync(paths.state),
-		readRegistryFileSnapshotSync(paths.backup),
-		readRegistryFileSnapshotSync(paths.control),
-	);
+	const trustedKeys = effectiveTrustedKeys(dependencies, agentDir);
+	const control = readRegistryFileSnapshotSync(paths.control);
+	if (control.status === "rejected") {
+		return buildAcceptedRegistrySnapshots(trustedKeys, { status: "deferred" }, { status: "deferred" }, control);
+	}
+	let parsedControl: RegistryControl;
+	try {
+		parsedControl = loadControlFromSnapshot(control);
+	} catch {
+		return buildAcceptedRegistrySnapshots(trustedKeys, { status: "deferred" }, { status: "deferred" }, control);
+	}
+	if (parsedControl.disabled) {
+		return buildAcceptedRegistrySnapshots(trustedKeys, { status: "deferred" }, { status: "deferred" }, control);
+	}
+	const state = readRegistryFileSnapshotSync(paths.state);
+	if (state.status === "present") {
+		const deferredSnapshots = buildAcceptedRegistrySnapshots(trustedKeys, state, { status: "deferred" }, control);
+		const cached = acceptedRegistryReadCache.get(agentDir);
+		if (cached && cached.fingerprint === deferredSnapshots.fingerprint) {
+			return deferredSnapshots;
+		}
+		if (canDeferBackupForPrimary(state, parsedControl, trustedKeys)) {
+			return deferredSnapshots;
+		}
+	}
+	const backup = readRegistryFileSnapshotSync(paths.backup);
+	return buildAcceptedRegistrySnapshots(trustedKeys, state, backup, control);
 }
 
 async function readAcceptedRegistrySnapshotsAsync(
@@ -2753,12 +2820,51 @@ async function readAcceptedRegistrySnapshotsAsync(
 	dependencies: Omit<ModelPresetRegistryDependencies, "agentDir">,
 ): Promise<AcceptedRegistrySnapshots> {
 	const paths = registryPaths(agentDir);
-	const [state, backup, control] = await Promise.all([
-		readRegistryFileSnapshotAsync(paths.state),
-		readRegistryFileSnapshotAsync(paths.backup),
-		readRegistryFileSnapshotAsync(paths.control),
-	]);
-	return buildAcceptedRegistrySnapshots(effectiveTrustedKeys(dependencies, agentDir), state, backup, control);
+	const trustedKeys = effectiveTrustedKeys(dependencies, agentDir);
+	const entries = await listRegistryDirEntriesAsync(paths.root);
+	if (entries === "absent") {
+		return buildAcceptedRegistrySnapshots(
+			trustedKeys,
+			{ status: "absent" },
+			{ status: "absent" },
+			{ status: "absent" },
+		);
+	}
+	const control: RegistryFileSnapshot =
+		entries !== undefined && !entries.has("control.json")
+			? { status: "absent" }
+			: await readRegistryFileSnapshotAsync(paths.control);
+	if (control.status === "rejected") {
+		return buildAcceptedRegistrySnapshots(trustedKeys, { status: "deferred" }, { status: "deferred" }, control);
+	}
+	let parsedControl: RegistryControl;
+	try {
+		parsedControl = loadControlFromSnapshot(control);
+	} catch {
+		return buildAcceptedRegistrySnapshots(trustedKeys, { status: "deferred" }, { status: "deferred" }, control);
+	}
+	if (parsedControl.disabled) {
+		return buildAcceptedRegistrySnapshots(trustedKeys, { status: "deferred" }, { status: "deferred" }, control);
+	}
+	const state: RegistryFileSnapshot =
+		entries !== undefined && !entries.has("state.json")
+			? { status: "absent" }
+			: await readRegistryFileSnapshotAsync(paths.state);
+	if (state.status === "present") {
+		const deferredSnapshots = buildAcceptedRegistrySnapshots(trustedKeys, state, { status: "deferred" }, control);
+		const cached = acceptedRegistryReadCache.get(agentDir);
+		if (cached && cached.fingerprint === deferredSnapshots.fingerprint) {
+			return deferredSnapshots;
+		}
+		if (canDeferBackupForPrimary(state, parsedControl, trustedKeys)) {
+			return deferredSnapshots;
+		}
+	}
+	const backup: RegistryFileSnapshot =
+		entries !== undefined && !entries.has("state.backup.json")
+			? { status: "absent" }
+			: await readRegistryFileSnapshotAsync(paths.backup);
+	return buildAcceptedRegistrySnapshots(trustedKeys, state, backup, control);
 }
 
 /** Only the dependency-free startup read is memoized; injected dependencies always recompute. */
@@ -2816,8 +2922,8 @@ function loadAcceptedModelPresetRegistryUncached(
 		};
 	}
 	const disabled = control.disabled || environmentDisabled();
-	if (disabled)
-		return {
+	if (disabled) {
+		const result: AcceptedModelPresetRegistry = {
 			profiles: new Map(),
 			presets: [],
 			dynamicProviders: [],
@@ -2826,10 +2932,19 @@ function loadAcceptedModelPresetRegistryUncached(
 			disabled: true,
 			pinnedRevision: control.pinnedRevision,
 		};
+		acceptedRegistryStatusSnapshot.set(result, {
+			disabled: true,
+			pinnedRevision: control.pinnedRevision,
+			cacheHealth: "empty",
+		});
+		return result;
+	}
 	try {
 		const trustedKeys = preReadSnapshots?.trustedKeys ?? effectiveTrustedKeys(dependencies, agentDir);
 		const recovery = recoverStateCopiesSync(agentDir, trustedKeys, {
 			allowVerifiedBackupForUnreadablePrimary: true,
+			deferBackupIfPrimaryVerified: true,
+			pinnedRevision: control.pinnedRevision,
 			...(preReadSnapshots
 				? { preReadCopies: { state: preReadSnapshots.state, backup: preReadSnapshots.backup } }
 				: {}),
@@ -2910,8 +3025,8 @@ async function loadAcceptedModelPresetRegistryAsyncUncached(
 		};
 	}
 	const disabled = control.disabled || environmentDisabled();
-	if (disabled)
-		return {
+	if (disabled) {
+		const result: AcceptedModelPresetRegistry = {
 			profiles: new Map(),
 			presets: [],
 			dynamicProviders: [],
@@ -2920,9 +3035,18 @@ async function loadAcceptedModelPresetRegistryAsyncUncached(
 			disabled: true,
 			pinnedRevision: control.pinnedRevision,
 		};
+		acceptedRegistryStatusSnapshot.set(result, {
+			disabled: true,
+			pinnedRevision: control.pinnedRevision,
+			cacheHealth: "empty",
+		});
+		return result;
+	}
 	try {
 		const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(dependencies, agentDir), {
 			allowVerifiedBackupForUnreadablePrimary: true,
+			deferBackupIfPrimaryVerified: true,
+			pinnedRevision: control.pinnedRevision,
 		});
 		return acceptedRegistryFromState(agentDir, dependencies, control, recovery.state, recovery.primaryUnreadable);
 	} catch (error) {
@@ -4045,12 +4169,18 @@ export function getModelPresetRegistryStatus(
 	};
 }
 
+const backgroundRefreshFinalizer = new FinalizationRegistry<() => void>(cancel => {
+	cancel();
+});
+
 export function refreshModelPresetRegistryInBackground(
 	dependencies: ModelPresetRegistryDependencies = {},
 	onAccepted?: () => void,
 ): () => Promise<void> {
 	if (dependencies.automaticRefresh === false) return async () => {};
-	const { initialAcceptedRegistry, ...refreshDependencies } = dependencies;
+	const { initialAcceptedRegistry, owner, ...refreshDependencies } = dependencies;
+	const ownerRef = owner !== undefined ? new WeakRef(owner) : undefined;
+	const unregisterToken = owner !== undefined ? {} : undefined;
 	const agentDir = effectiveAgentDir(refreshDependencies);
 	const initialStatus = initialAcceptedRegistry
 		? acceptedRegistryStatusSnapshot.get(initialAcceptedRegistry)
@@ -4082,6 +4212,26 @@ export function refreshModelPresetRegistryInBackground(
 	const consumer: RefreshFlightConsumer = { cancelled: false };
 	const pendingFlights = new Set<Promise<ModelPresetRegistryRefreshResult>>();
 	let knownManifestSha256 = refreshDependencies.knownManifestSha256 ?? status.manifestSha256;
+	let timer: Timer | undefined;
+	let unsubscribe: (() => void) | undefined;
+	const cancelResources = (): void => {
+		if (cancelled) return;
+		cancelled = true;
+		consumer.cancelled = true;
+		unsubscribe?.();
+		unsubscribe = undefined;
+		if (timer) {
+			clearTimeout(timer);
+			timer = undefined;
+		}
+	};
+	const isOwnerGone = (): boolean => {
+		if (ownerRef !== undefined && ownerRef.deref() === undefined) {
+			cancelResources();
+			return true;
+		}
+		return false;
+	};
 	const publicationFingerprint = (current: BackgroundRefreshStatusSnapshot): string =>
 		JSON.stringify({
 			disabled: current.disabled,
@@ -4092,7 +4242,7 @@ export function refreshModelPresetRegistryInBackground(
 		});
 	let publishedFingerprint = publicationFingerprint(status);
 	const publishCurrentStatus = (): void => {
-		if (cancelled) return;
+		if (cancelled || isOwnerGone()) return;
 		try {
 			const currentStatus = getModelPresetRegistryStatus({ ...refreshDependencies, agentDir });
 			const currentFingerprint = publicationFingerprint(currentStatus);
@@ -4108,12 +4258,12 @@ export function refreshModelPresetRegistryInBackground(
 			// The origin refresh below records bounded diagnostics; local publication remains best-effort.
 		}
 	};
-	const unsubscribe = subscribeRegistryChanges(agentDir, () => queueMicrotask(publishCurrentStatus));
-	let timer: Timer | undefined;
+	unsubscribe = subscribeRegistryChanges(agentDir, () => queueMicrotask(publishCurrentStatus));
 	const schedule = (delayMs: number): void => {
-		if (cancelled) return;
+		if (cancelled || isOwnerGone()) return;
 		timer = setTimeout(() => {
-			if (cancelled) return;
+			timer = undefined;
+			if (cancelled || isOwnerGone()) return;
 			const releaseParsedStates = holdParsedStates();
 			publishCurrentStatus();
 			const flight = getRefreshFlight({ ...refreshDependencies, agentDir, knownManifestSha256 }, consumer);
@@ -4121,7 +4271,7 @@ export function refreshModelPresetRegistryInBackground(
 			void flight.promise
 				.then(result => {
 					if (result.status === "updated") knownManifestSha256 = result.manifestSha256;
-					if (!cancelled) {
+					if (!cancelled && !isOwnerGone()) {
 						let shouldPublish = false;
 						try {
 							const nextFingerprint = publicationFingerprint(
@@ -4144,13 +4294,16 @@ export function refreshModelPresetRegistryInBackground(
 		}, delayMs);
 		timer.unref?.();
 	};
+	if (owner !== undefined && unregisterToken !== undefined) {
+		backgroundRefreshFinalizer.register(owner, cancelResources, unregisterToken);
+	}
 	schedule(initialDelay);
 	return () => {
 		if (disposal) return disposal;
-		cancelled = true;
-		consumer.cancelled = true;
-		unsubscribe();
-		if (timer) clearTimeout(timer);
+		if (unregisterToken !== undefined) {
+			backgroundRefreshFinalizer.unregister(unregisterToken);
+		}
+		cancelResources();
 		disposal = Promise.allSettled([...pendingFlights]).then(() => undefined);
 		return disposal;
 	};

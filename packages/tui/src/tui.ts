@@ -331,6 +331,9 @@ export interface Component {
 	/** Optional handler for terminal mouse events when component has focus. */
 	handleMouse?(event: MouseEvent): void;
 
+	/** Optional handler for mouse-wheel events when this focused overlay owns the cell. */
+	handleWheel?(event: MouseEvent): void;
+
 	/**
 	 * If true, component receives key release events (Kitty protocol).
 	 * Default is false - release events are filtered out.
@@ -1324,6 +1327,7 @@ type LineNormalizationCacheEntry = {
 	normalized: string;
 	terminated: string;
 	width: number | undefined;
+	ascii?: boolean;
 };
 
 type ViewportAnchorFrame = {
@@ -1813,7 +1817,60 @@ export class TUI extends Container {
 	#reconcileMissingViewportAnchor = false;
 	#manualViewportLeaseSuspendPending = false;
 	#lastCursorPosition: { row: number; col: number } | null = null;
-	#latestViewportObservation: TuiViewportObservation | null = null;
+	#hasPaintedObservation = false;
+	#paintedObservation: {
+		viewportTop: number;
+		height: number;
+		paintManual: boolean;
+		transcriptCapacity: number;
+		transcriptLineCount: number;
+		suffixStart: number;
+		noticeRows: number;
+		pinned: boolean;
+		newOutputNoticeVisible: boolean;
+		outputRevision: bigint | null;
+		focused: boolean;
+		hasCursor: boolean;
+		cursorRowRaw: number;
+		cursorCol: number;
+		hasSelection: boolean;
+		selStartLine: number;
+		selStartCol: number;
+		selEndLine: number;
+		selEndCol: number;
+		anchorFrame: ViewportAnchorFrame | null;
+		committedRows: ReadonlyArray<number | null> | null;
+		liveSelectableStart: number;
+	} = {
+		viewportTop: 0,
+		height: 0,
+		paintManual: false,
+		transcriptCapacity: 0,
+		transcriptLineCount: 0,
+		suffixStart: 0,
+		noticeRows: 0,
+		pinned: false,
+		newOutputNoticeVisible: false,
+		outputRevision: null,
+		focused: false,
+		hasCursor: false,
+		cursorRowRaw: 0,
+		cursorCol: 0,
+		hasSelection: false,
+		selStartLine: 0,
+		selStartCol: 0,
+		selEndLine: 0,
+		selEndCol: 0,
+		anchorFrame: null,
+		committedRows: null,
+		liveSelectableStart: 0,
+	};
+	#liveCommittedRowsMeta: {
+		viewportTop: number;
+		height: number;
+		selectableStart: number;
+		transcriptLineCount: number;
+	} | null = null;
 	#sixelProbePendingDa = false;
 	#sixelProbePendingGraphics = false;
 	#sixelProbeBuffer = "";
@@ -2073,15 +2130,28 @@ export class TUI extends Container {
 			this.#multiClickIntervalMs = options.multiClickIntervalMs;
 		}
 		this.#imeCursorActive = !this.#showHardwareCursor && this.#useImeBlockCursor;
-		this.#unsubscribeTabWidthChange = onDefaultTabWidthChange(() => {
-			// Components may already have expanded tabs into their cached rows.
-			this.invalidate();
-			this.#lineTruncationCache.clear();
-			this.#lineNormalizationCache.clear();
-			this.#lineEmitWidthCache.clear();
-			this.#tabWidthRepairPending = true;
-			this.requestRender(true, "tab-width-change");
+		const weakSelf = new WeakRef(this);
+		let unsubscribeTabWidth: (() => void) | undefined;
+		unsubscribeTabWidth = onDefaultTabWidthChange(() => {
+			const self = weakSelf.deref();
+			if (!self) {
+				unsubscribeTabWidth?.();
+				unsubscribeTabWidth = undefined;
+				return;
+			}
+			self.#onTabWidthChange();
 		});
+		this.#unsubscribeTabWidthChange = unsubscribeTabWidth;
+	}
+
+	#onTabWidthChange(): void {
+		// Components may already have expanded tabs into their cached rows.
+		this.invalidate();
+		this.#lineTruncationCache.clear();
+		this.#lineNormalizationCache.clear();
+		this.#lineEmitWidthCache.clear();
+		this.#tabWidthRepairPending = true;
+		this.requestRender(true, "tab-width-change");
 	}
 
 	override dispose(): void {
@@ -2213,18 +2283,69 @@ export class TUI extends Container {
 
 	/** Returns a defensive snapshot of renderer-owned viewport geometry. */
 	getViewportObservation(): TuiViewportObservation | null {
-		const observation = this.#latestViewportObservation;
-		return observation
+		if (!this.#hasPaintedObservation) return null;
+		const snap = this.#paintedObservation;
+		const anchorFrame = snap.anchorFrame;
+		let semanticAnchor: TuiViewportObservation["semanticAnchor"] = null;
+		if (anchorFrame !== null) {
+			if (snap.committedRows !== null) {
+				for (let screenRow = 0; screenRow < snap.committedRows.length; screenRow++) {
+					const transcriptRow = snap.committedRows[screenRow];
+					if (transcriptRow === null || transcriptRow === undefined) continue;
+					const anchor = anchorFrame.anchors[transcriptRow - anchorFrame.startRow];
+					if (anchor) {
+						semanticAnchor = { ...anchor, frameRow: screenRow };
+						break;
+					}
+				}
+			} else {
+				for (let screenRow = 0; screenRow < snap.height; screenRow++) {
+					const transcriptRow = snap.viewportTop + screenRow;
+					if (transcriptRow < snap.liveSelectableStart || transcriptRow >= snap.transcriptLineCount) continue;
+					const anchor = anchorFrame.anchors[transcriptRow - anchorFrame.startRow];
+					if (anchor) {
+						semanticAnchor = { ...anchor, frameRow: screenRow };
+						break;
+					}
+				}
+			}
+		}
+		let cursor: TuiViewportObservation["cursor"] = null;
+		if (snap.hasCursor) {
+			let cursorRow: number | null;
+			if (snap.paintManual && snap.cursorRowRaw >= snap.suffixStart) {
+				cursorRow = snap.transcriptCapacity + snap.noticeRows + (snap.cursorRowRaw - snap.suffixStart);
+			} else if (snap.paintManual && snap.cursorRowRaw >= snap.transcriptLineCount) {
+				cursorRow = null;
+			} else if (snap.paintManual) {
+				cursorRow = snap.committedRows ? snap.committedRows.indexOf(snap.cursorRowRaw) : -1;
+			} else {
+				cursorRow = snap.cursorRowRaw - snap.viewportTop;
+			}
+			const cursorVisible = cursorRow !== null && cursorRow >= 0 && cursorRow < snap.height;
+			cursor = {
+				row: cursorVisible ? cursorRow! : snap.cursorRowRaw,
+				col: snap.cursorCol,
+				visible: cursorVisible,
+			};
+		}
+		const selection = snap.hasSelection
 			? {
-					...observation,
-					pinBoundary: { ...observation.pinBoundary },
-					cursor: observation.cursor ? { ...observation.cursor } : null,
-					selection: observation.selection
-						? { start: { ...observation.selection.start }, end: { ...observation.selection.end } }
-						: null,
-					semanticAnchor: observation.semanticAnchor ? { ...observation.semanticAnchor } : null,
+					start: { line: snap.selStartLine - snap.viewportTop, column: snap.selStartCol },
+					end: { line: snap.selEndLine - snap.viewportTop, column: snap.selEndCol },
 				}
 			: null;
+		return {
+			transcriptCapacity: snap.transcriptCapacity,
+			pinBoundary: { row: snap.transcriptCapacity, pinned: snap.pinned },
+			manualHistory: snap.paintManual,
+			newOutputNoticeVisible: snap.newOutputNoticeVisible,
+			outputRevision: snap.outputRevision === null ? null : snap.outputRevision.toString(),
+			focused: snap.focused,
+			cursor,
+			selection,
+			semanticAnchor,
+		};
 	}
 
 	/** Selects a zero-based painted viewport cell range using the same renderer path as mouse dragging. */
@@ -2404,6 +2525,7 @@ export class TUI extends Container {
 		this.#manualOutputNotice = false;
 		this.#paintedManualOutputNotice = false;
 		this.#committedTranscriptRows = [];
+		this.#liveCommittedRowsMeta = null;
 		// The old transcript identity is being replaced wholesale, which supersedes
 		// any stale old-width artifact a deferred settle repair would have fixed.
 		// Cancel both the armed timer and a pending deferred repair so an unrelated
@@ -2924,6 +3046,7 @@ export class TUI extends Container {
 				this.#reconcileMissingViewportAnchor = false;
 				this.#manualOutputNotice = false;
 				this.#committedTranscriptRows = [];
+				this.#liveCommittedRowsMeta = null;
 				this.#paintedManualOutputNotice = false;
 				this.#manualResumeViewportTop = undefined;
 				this.#lastCursorPosition = liveCursorPosition;
@@ -4696,7 +4819,30 @@ export class TUI extends Container {
 				} else if (mouse.kind === "wheel") {
 					this.#clearMouseSelection();
 					this.#resetClickCount();
-					this.scrollViewportBy(mouse.direction! * DEFAULT_WHEEL_LINES, { pin: "stable" });
+					const focusedOverlay = this.overlayStack.find(o => o.component === this.#focusedComponent);
+					let wheelHandled = false;
+					if (focusedOverlay && this.#isOverlayVisible(focusedOverlay) && this.#focusedComponent?.handleWheel) {
+						const bounds = focusedOverlay.mouseBounds;
+						if (
+							bounds &&
+							bounds.termWidth === this.terminal.columns &&
+							bounds.termHeight === this.terminal.rows &&
+							mouse.x >= bounds.col + 1 &&
+							mouse.x <= bounds.col + bounds.width &&
+							mouse.y >= bounds.row + 1 &&
+							mouse.y <= bounds.row + bounds.height
+						) {
+							this.#focusedComponent.handleWheel({
+								...mouse,
+								localX: mouse.x - bounds.col,
+								localY: mouse.y - bounds.row,
+							});
+							wheelHandled = true;
+						}
+					}
+					if (!wheelHandled) {
+						this.scrollViewportBy(mouse.direction! * DEFAULT_WHEEL_LINES, { pin: "stable" });
+					}
 				} else if (mouse.kind === "click") {
 					if (hostPaging) return; // A listener may have translated a key into a click.
 					const focusedOverlay = this.overlayStack.find(o => o.component === this.#focusedComponent);
@@ -4810,6 +4956,7 @@ export class TUI extends Container {
 	}
 
 	#mouseSelectionPoint(mouse: MouseEvent): MouseSelectionPoint | null {
+		this.#ensureLiveSelectionRows();
 		const line = this.#committedTranscriptRows[mouse.y - 1];
 		return line === null || line === undefined || line < 0 || line >= this.#manualTranscriptLineCount
 			? null
@@ -4847,7 +4994,19 @@ export class TUI extends Container {
 	/** Following live clears the screen-row map until the next paint; rebuild it from the live viewport. */
 	#ensureLiveSelectionRows(): void {
 		if (this.#manualViewportTop !== undefined || this.#committedTranscriptRows.length > 0) return;
+		const meta = this.#liveCommittedRowsMeta;
+		if (meta !== null) {
+			const rows = new Array<number | null>(meta.height);
+			for (let screenRow = 0; screenRow < meta.height; screenRow++) {
+				const transcriptRow = meta.viewportTop + screenRow;
+				rows[screenRow] =
+					transcriptRow >= meta.selectableStart && transcriptRow < meta.transcriptLineCount ? transcriptRow : null;
+			}
+			this.#committedTranscriptRows = rows;
+			return;
+		}
 		this.#refreshPaintedLiveViewportObservation(this.terminal.rows);
+		this.#ensureLiveSelectionRows();
 	}
 
 	#extendMouseSelectionAt(pointer: { x: number; y: number }): void {
@@ -5704,12 +5863,26 @@ export class TUI extends Container {
 	 * written to the terminal — without this, the diff cache disagrees with
 	 * emitted output and OSC 8 hyperlink state can leak across lines.
 	 */
-	#normalizeLineForRender(line: string): LineNormalizationCacheEntry {
-		const cached = this.#lineNormalizationCache.get(line);
-		if (cached !== undefined) return cached;
+	#normalizeLineForRender(line: string, hasEsc: boolean): LineNormalizationCacheEntry {
+		if (!hasEsc && isPrintableAscii(line)) {
+			const entry: LineNormalizationCacheEntry = {
+				normalized: line,
+				terminated: line + SEGMENT_RESET,
+				width: line.length,
+				ascii: true,
+			};
+			this.#lineNormalizationCache.set(line, entry);
+			return entry;
+		}
 		const normalized = normalizeTerminalOutput(line);
-		const terminated = normalized + (normalized.includes("\x1b]8;") ? LINE_TERMINATOR : SEGMENT_RESET);
-		const entry = { normalized, terminated, width: isPrintableAscii(normalized) ? normalized.length : undefined };
+		const terminated = normalized + (hasEsc && normalized.includes("\x1b]8;") ? LINE_TERMINATOR : SEGMENT_RESET);
+		const ascii = !hasEsc && isPrintableAscii(normalized);
+		const entry: LineNormalizationCacheEntry = {
+			normalized,
+			terminated,
+			width: ascii ? normalized.length : undefined,
+			...(ascii ? { ascii: true } : {}),
+		};
 		this.#lineNormalizationCache.set(line, entry);
 		return entry;
 	}
@@ -5755,11 +5928,38 @@ export class TUI extends Container {
 		const pendingEntries: LineNormalizationCacheEntry[] = [];
 		for (let i = start; i < lines.length; i++) {
 			const line = lines[i];
-			if (TERMINAL.isImageLine(line)) continue;
-			const entry = this.#normalizeLineForRender(line);
+			if (line.length === 0) {
+				lines[i] = SEGMENT_RESET;
+				this.#lineEmitWidthCache.ensure(SEGMENT_RESET, 0);
+				continue;
+			}
+			let entry = this.#lineNormalizationCache.get(line);
+			if (entry === undefined) {
+				const hasEsc = line.indexOf("\x1b") !== -1;
+				if (hasEsc && TERMINAL.isImageLine(line)) continue;
+				entry = this.#normalizeLineForRender(line, hasEsc);
+			}
 			if (entry.width !== undefined && entry.width <= width) {
 				this.#lineEmitWidthCache.ensure(entry.terminated, entry.width);
 				lines[i] = entry.terminated;
+				continue;
+			}
+			if (entry.ascii) {
+				const key = `${width}\0${entry.normalized}`;
+				const cached = this.#lineTruncationCache.get(key);
+				if (cached !== undefined) {
+					const clampedWidth = Math.max(0, width);
+					if (this.#lineEmitWidthCache.get(cached) === undefined) {
+						this.#lineEmitWidthCache.set(cached, clampedWidth);
+					}
+					lines[i] = cached;
+					continue;
+				}
+				const clampedWidth = Math.max(0, width);
+				const terminated = entry.normalized.slice(0, clampedWidth) + SEGMENT_RESET;
+				this.#lineTruncationCache.set(key, terminated);
+				this.#lineEmitWidthCache.set(terminated, clampedWidth);
+				lines[i] = terminated;
 				continue;
 			}
 			widthCheckIndexes.push(i);
@@ -7069,6 +7269,7 @@ export class TUI extends Container {
 				this.#ownedTerminalRows = Math.max(this.#ownedTerminalRows, height);
 				this.#hardwareCursorRow = cursorToRow;
 				this.#committedTranscriptRows = committedTranscriptRows;
+				this.#liveCommittedRowsMeta = null;
 				this.#manualPageCells = pageCells;
 				this.#cursorRow = Math.max(0, lines.length - 1);
 				this.#maxLinesRendered = lines.length;
@@ -7095,67 +7296,65 @@ export class TUI extends Container {
 		return writeSucceeded;
 	}
 	#recordPaintedViewportObservation(viewportTop: number, height: number, paintManual: boolean): void {
+		const snap = this.#paintedObservation;
 		const transcriptCapacity = this.#manualTranscriptCapacity(height);
 		const transcriptLineCount = this.#manualTranscriptLineCount;
-		const suffixStart = transcriptLineCount + this.#manualFrontierSpacerLineCount;
-		const noticeRows = this.#manualOutputNotice && height > this.#manualSuffixLineCount ? 1 : 0;
-		const anchorFrame = this.#viewportAnchorFrame;
-		const semanticAnchor =
-			anchorFrame === null
-				? null
-				: (this.#committedTranscriptRows
-						.map((transcriptRow, screenRow) => {
-							if (transcriptRow === null) return null;
-							const anchor = anchorFrame.anchors[transcriptRow - anchorFrame.startRow];
-							return anchor ? { ...anchor, frameRow: screenRow } : null;
-						})
-						.find(anchor => anchor !== null) ?? null);
 		const cursor = this.#lastCursorPosition;
-		let cursorRow: number | null = null;
+		snap.viewportTop = viewportTop;
+		snap.height = height;
+		snap.paintManual = paintManual;
+		snap.transcriptCapacity = transcriptCapacity;
+		snap.transcriptLineCount = transcriptLineCount;
+		snap.suffixStart = transcriptLineCount + this.#manualFrontierSpacerLineCount;
+		snap.noticeRows = this.#manualOutputNotice && height > this.#manualSuffixLineCount ? 1 : 0;
+		snap.pinned = this.#bottomPinnedComponent !== null;
+		snap.newOutputNoticeVisible = paintManual && this.#paintedManualOutputNotice;
+		snap.outputRevision = this.#viewportOutputSource?.revision ?? null;
+		snap.focused = this.#focusedComponent !== null;
 		if (cursor !== null) {
-			if (paintManual && cursor.row >= suffixStart) {
-				cursorRow = transcriptCapacity + noticeRows + (cursor.row - suffixStart);
-			} else if (paintManual && cursor.row >= transcriptLineCount) {
-				cursorRow = null;
-			} else if (paintManual) {
-				cursorRow = this.#committedTranscriptRows.indexOf(cursor.row);
-			} else {
-				cursorRow = cursor.row - viewportTop;
-			}
+			snap.hasCursor = true;
+			snap.cursorRowRaw = cursor.row;
+			snap.cursorCol = cursor.col;
+		} else {
+			snap.hasCursor = false;
+			snap.cursorRowRaw = 0;
+			snap.cursorCol = 0;
 		}
-		const cursorVisible = cursorRow !== null && cursorRow >= 0 && cursorRow < height;
-		const selectedRange = this.#mouseSelectionActive ? this.#orderedMouseSelection() : null;
-		const paintedSelection =
-			selectedRange === null
-				? null
-				: {
-						start: { line: selectedRange.start.line - viewportTop, column: selectedRange.start.column },
-						end: { line: selectedRange.end.line - viewportTop, column: selectedRange.end.column },
-					};
-		this.#latestViewportObservation = {
-			transcriptCapacity,
-			pinBoundary: { row: transcriptCapacity, pinned: this.#bottomPinnedComponent !== null },
-			manualHistory: paintManual,
-			newOutputNoticeVisible: paintManual && this.#paintedManualOutputNotice,
-			outputRevision: this.#viewportOutputSource?.revision.toString() ?? null,
-			focused: this.#focusedComponent !== null,
-			cursor: cursor
-				? { row: cursorVisible ? cursorRow! : cursor.row, col: cursor.col, visible: cursorVisible }
-				: null,
-			selection: paintedSelection,
-			semanticAnchor,
-		};
+		if (this.#mouseSelectionActive) {
+			const selectedRange = this.#orderedMouseSelection();
+			if (selectedRange !== null) {
+				snap.hasSelection = true;
+				snap.selStartLine = selectedRange.start.line;
+				snap.selStartCol = selectedRange.start.column;
+				snap.selEndLine = selectedRange.end.line;
+				snap.selEndCol = selectedRange.end.column;
+			} else {
+				snap.hasSelection = false;
+			}
+		} else {
+			snap.hasSelection = false;
+		}
+		snap.anchorFrame = this.#viewportAnchorFrame;
+		if (paintManual) {
+			snap.committedRows = this.#committedTranscriptRows;
+			snap.liveSelectableStart = 0;
+		} else {
+			snap.committedRows = null;
+			snap.liveSelectableStart = Math.max(this.#leadingToolRows, this.#liveOverlapEnd);
+		}
+		this.#hasPaintedObservation = true;
 	}
 
 	#refreshPaintedLiveViewportObservation(height: number): void {
 		this.#paintedOutputSource = this.#viewportOutputSource;
 		const selectableStart = Math.max(this.#leadingToolRows, this.#liveOverlapEnd);
-		this.#committedTranscriptRows = Array.from({ length: height }, (_, screenRow) => {
-			const transcriptRow = this.#viewportTopRow + screenRow;
-			return transcriptRow >= selectableStart && transcriptRow < this.#manualTranscriptLineCount
-				? transcriptRow
-				: null;
-		});
+		this.#liveCommittedRowsMeta = {
+			viewportTop: this.#viewportTopRow,
+			height,
+			selectableStart,
+			transcriptLineCount: this.#manualTranscriptLineCount,
+		};
+		if (this.#committedTranscriptRows.length > 0) this.#committedTranscriptRows = [];
 		this.#paintedManualOutputNotice = false;
 		this.#recordPaintedViewportObservation(this.#viewportTopRow, height, false);
 	}
@@ -7311,21 +7510,24 @@ export class TUI extends Container {
 					safe[i] = prevSafe[i]!;
 				} else {
 					TUI.#renderCounters.eraseControlScanRows += 1;
-					safe[i] = stripTerminalEraseControls(line);
+					safe[i] =
+						line.indexOf("\x1b") === -1 && line.indexOf("\x9b") === -1 ? line : stripTerminalEraseControls(line);
 				}
 			}
 			for (let i = shared; i < count; i += 1) {
 				const line = lines[i]!;
 				rawSnapshot[i] = line;
 				TUI.#renderCounters.eraseControlScanRows += 1;
-				safe[i] = stripTerminalEraseControls(line);
+				safe[i] =
+					line.indexOf("\x1b") === -1 && line.indexOf("\x9b") === -1 ? line : stripTerminalEraseControls(line);
 			}
 		} else {
 			for (let i = 0; i < count; i += 1) {
 				const line = lines[i]!;
 				rawSnapshot[i] = line;
 				TUI.#renderCounters.eraseControlScanRows += 1;
-				safe[i] = stripTerminalEraseControls(line);
+				safe[i] =
+					line.indexOf("\x1b") === -1 && line.indexOf("\x9b") === -1 ? line : stripTerminalEraseControls(line);
 			}
 		}
 		this.#childSafeLinesCache.set(child, { raw: rawSnapshot, safe });
