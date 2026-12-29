@@ -1,6 +1,7 @@
 import * as crypto from "node:crypto";
 import { MANAGED_SESSION_READ_RANGE_MAX_BYTES, type ManagedFileIdentity } from "../../sdk/session-readonly/inspection";
 import type { SessionStorageStat } from "../../sdk/session-readonly/storage";
+import { SAFE_SESSION_ID } from "../session-owner-holder";
 import {
 	type ArtifactGroupIdentity,
 	type ArtifactGroupIntentSlot,
@@ -14,6 +15,7 @@ import {
 	validateArtifactGroupIdentity,
 	verifyArtifactMembership,
 } from "./artifact-group-record";
+import { readArtifactSessionReceipt, resumeArtifactSession } from "./artifact-issuance-receipt";
 import {
 	type ArtifactNamespaceBinding,
 	openArtifactNamespace,
@@ -365,9 +367,11 @@ export function createArtifactAttemptTicket(
 	binding: ArtifactNamespaceBinding,
 	slots: readonly (ArtifactGroupBody | null)[],
 ): ArtifactAttemptTicket {
-	const { generation } = binding;
+	return issueTicket(binding.generation, prepareGroup(slots).manifest);
+}
+
+function issueTicket(generation: string, manifest: PreparedGroup["manifest"]): ArtifactAttemptTicket {
 	const group = crypto.randomUUID();
-	const { manifest } = prepareGroup(slots);
 	const journalKey = crypto.randomBytes(32).toString("hex");
 	return Object.freeze({
 		generation,
@@ -377,12 +381,19 @@ export function createArtifactAttemptTicket(
 	});
 }
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+function intentAddress(hex: string) {
+	const key = `+0.shards/${hex.slice(0, 12).match(/../g)!.join("/")}`;
+	return { key, name: `${BigInt(`0x${hex}`)}.intent` };
+}
+
 function attemptLocation(binding: ArtifactNamespaceBinding, input: ArtifactAttemptTicket) {
 	const { generation, group, manifestSha256, journalKey } = input;
 	if (
 		generation !== binding.generation ||
 		typeof group !== "string" ||
-		!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(group) ||
+		!UUID.test(group) ||
 		typeof journalKey !== "string" ||
 		!/^[0-9a-f]{64}$/.test(journalKey) ||
 		typeof manifestSha256 !== "string" ||
@@ -391,9 +402,7 @@ function attemptLocation(binding: ArtifactNamespaceBinding, input: ArtifactAttem
 		throw new Error("artifact_attempt_ticket_invalid");
 	// The isolated owner, not its payload, holds a separate immutable keyspace.
 	// Use every UUID bit in the leaf name, not just the bucket prefix.
-	const hex = group.replaceAll("-", "");
-	const key = `+0.shards/${hex.slice(0, 12).match(/../g)!.join("/")}`;
-	return { generation, group, manifestSha256, journalKey, key, name: `${BigInt(`0x${hex}`)}.intent` };
+	return { generation, group, manifestSha256, journalKey, ...intentAddress(group.replaceAll("-", "")) };
 }
 
 function encodeAttempt({ transaction, slots }: ArtifactGroupExpectation, journalKey: string): Buffer {
@@ -415,8 +424,17 @@ export function publishJournaledArtifactGroup(
 	ticket: ArtifactAttemptTicket,
 	slots: readonly (ArtifactGroupBody | null)[],
 ): ArtifactGroupIdentity {
-	const { generation, group, manifestSha256, journalKey, key, name } = attemptLocation(binding, ticket);
-	const prepared = prepareGroup(slots);
+	const location = attemptLocation(binding, ticket);
+	return publishPreparedAttempt(parent, binding, location, prepareGroup(slots));
+}
+
+function publishPreparedAttempt(
+	parent: ManagedSessionDescendantStore,
+	binding: ArtifactNamespaceBinding,
+	{ generation, group, manifestSha256, journalKey, key, name }: ArtifactAttemptTicket & { key: string; name: string },
+	prepared: PreparedGroup,
+	verifyTicket?: () => void,
+): ArtifactGroupIdentity {
 	if (
 		manifestDigest(generation, group, prepared.manifest, journalKey) !== manifestSha256 ||
 		binding.generation !== generation
@@ -428,6 +446,7 @@ export function publishJournaledArtifactGroup(
 		if (!journal || !proof || !readLeaf(journal, name, MAX_ATTEMPT_BYTES, proof.fingerprint)?.equals(proof.bytes))
 			throw new Error("artifact_attempt_journal_changed");
 		checkBucket(parent, key, journal);
+		verifyTicket?.();
 	}
 	try {
 		return publishPreparedGroup(
@@ -508,6 +527,133 @@ function inspectJournaledArtifactGroupCore(
 			return result;
 		} finally {
 			journal.close();
+		}
+	} catch {
+		return { status: "unknown" };
+	}
+}
+
+// APT1 is private witness data, never a transcript field. The lookup address
+// depends on the logical attempt, not the random group or the manifest. A
+// changed input on a second invocation must still collide before reservation.
+const TICKET_MAGIC = "APT1";
+const GROUP_END = TICKET_MAGIC.length + 36;
+const MANIFEST_END = GROUP_END + 32;
+const KEY_END = MANIFEST_END + 32;
+const TICKET_BYTES = KEY_END + 32;
+
+function privateAttemptScope(sessionId: string, generation: string, attemptId: string) {
+	if (
+		typeof sessionId !== "string" ||
+		!SAFE_SESSION_ID.test(sessionId) ||
+		typeof generation !== "string" ||
+		!UUID.test(generation) ||
+		typeof attemptId !== "string" ||
+		!UUID.test(attemptId)
+	)
+		throw new Error("invalid_private_artifact_attempt");
+	return hash(JSON.stringify(["artifact-private-attempt:v1", sessionId, generation, attemptId]));
+}
+
+function encodePrivateTicket(scope: string, issuance: string, ticket: ArtifactAttemptTicket): Buffer {
+	const body = Buffer.concat([
+		Buffer.from(TICKET_MAGIC + ticket.group),
+		Buffer.from(ticket.manifestSha256, "hex"),
+		Buffer.from(ticket.journalKey, "hex"),
+	]);
+	// Detect damaged or misplaced evidence. Authenticity and non-rollback are
+	// properties of the independently trusted witness, not this checksum.
+	const checksum = crypto.createHash("sha256").update(scope).update(issuance).update(body).digest();
+	return Buffer.concat([body, checksum]);
+}
+
+function issuanceIdentity(witness: ManagedSessionDescendantStore): string {
+	const descriptor = witness.captureArtifactDescriptor("artifact-issuance");
+	if (!descriptor) throw new Error("artifact_issuance_missing");
+	return fingerprint(descriptor);
+}
+
+function verifyPrivateTicket(
+	witness: ManagedSessionDescendantStore,
+	bucket: ManagedSessionDescendantStore,
+	scope: string,
+	issuance: string,
+	proof: ArtifactGroupLeafRead,
+): void {
+	const { key, name } = intentAddress(scope);
+	const bytes = readLeaf(bucket, name, TICKET_BYTES, proof.fingerprint);
+	if (!bytes?.equals(proof.bytes)) throw new Error("artifact_private_ticket_changed");
+	checkBucket(witness, key, bucket);
+	if (issuanceIdentity(witness) !== issuance) throw new Error("artifact_issuance_changed");
+}
+
+/** Offline, once per externally retained logical attempt. The ticket link is
+ * exclusive. After any error inspect only: never feed a prior ticket to a writer. */
+export function publishPrivateArtifactAttempt(
+	parent: ManagedSessionDescendantStore,
+	witness: ManagedSessionDescendantStore,
+	sessionId: string,
+	generation: string,
+	attemptId: string,
+	slots: readonly (ArtifactGroupBody | null)[],
+): ArtifactGroupIdentity {
+	const scope = privateAttemptScope(sessionId, generation, attemptId);
+	const prepared = prepareGroup(slots);
+	const issuance = issuanceIdentity(witness);
+	const binding = resumeArtifactSession(parent, witness, sessionId);
+	if (binding.generation !== generation || issuanceIdentity(witness) !== issuance)
+		throw new Error("artifact_issuance_changed");
+	parent.assertImmutableArtifactPublicationSupported();
+	witness.assertImmutableArtifactPublicationSupported();
+	const ticket = issueTicket(generation, prepared.manifest);
+	const bytes = encodePrivateTicket(scope, issuance, ticket);
+	const { key, name } = intentAddress(scope);
+	const bucket = witness.openArtifactBucketForPublication(key);
+	try {
+		const proof = { bytes, fingerprint: fingerprint(bucket.publishImmutableArtifact(name, bytes)) };
+		const check = () => verifyPrivateTicket(witness, bucket, scope, issuance, proof);
+		check();
+		return publishPreparedAttempt(parent, binding, attemptLocation(binding, ticket), prepared, check);
+	} finally {
+		bucket.close();
+	}
+}
+
+/** Read-only offline observation. Missing ticket or journal is ambiguous, even
+ * when no IDs appear to have been consumed. Never return the private ticket. */
+export function inspectPrivateArtifactAttempt(
+	parent: ManagedSessionDescendantStore,
+	witness: ManagedSessionDescendantStore,
+	sessionId: string,
+	generation: string,
+	attemptId: string,
+): ArtifactGroupInspection | { readonly status: "unknown" } {
+	try {
+		const scope = privateAttemptScope(sessionId, generation, attemptId);
+		const issuance = issuanceIdentity(witness);
+		const binding = readArtifactSessionReceipt(parent, witness, sessionId);
+		if (binding.generation !== generation || issuanceIdentity(witness) !== issuance) return { status: "unknown" };
+		const { key, name } = intentAddress(scope);
+		const root = witness.inspectArtifactBucket(key);
+		if (!root) return { status: "unknown" };
+		const bucket = readOnlyChild(witness, root);
+		try {
+			const proof = readLeafState(bucket, name, TICKET_BYTES);
+			if (!proof || proof.bytes.length !== TICKET_BYTES) return { status: "unknown" };
+			const { bytes } = proof;
+			const ticket = {
+				generation,
+				group: bytes.toString("latin1", TICKET_MAGIC.length, GROUP_END),
+				manifestSha256: bytes.toString("hex", GROUP_END, MANIFEST_END),
+				journalKey: bytes.toString("hex", MANIFEST_END, KEY_END),
+			};
+			if (!crypto.timingSafeEqual(encodePrivateTicket(scope, issuance, ticket), bytes)) return { status: "unknown" };
+			const result = inspectJournaledArtifactGroupReadOnly(parent, binding, ticket);
+			verifyPrivateTicket(witness, bucket, scope, issuance, proof);
+			verifyReadOnlyArtifactNamespace(parent, binding);
+			return result;
+		} finally {
+			bucket.close();
 		}
 	} catch {
 		return { status: "unknown" };
