@@ -755,7 +755,12 @@ function discoveredLegacyDirectoryNames(scope: ManagedScope, requireComplete = f
 		.map(entry => entry.name)
 		.sort()
 		.filter(name => !known.has(name));
-	if (requireComplete && discovered.length > MAX_DISCOVERED_LEGACY_DIRECTORIES) throw new Error("incomplete_listing");
+	if (
+		requireComplete &&
+		(discovered.length > MAX_DISCOVERED_LEGACY_DIRECTORIES ||
+			discovered.some(name => !name.isWellFormed() || name.includes("�")))
+	)
+		throw new Error("incomplete_listing");
 	return [...known, ...discovered.slice(0, MAX_DISCOVERED_LEGACY_DIRECTORIES)];
 }
 
@@ -765,6 +770,7 @@ function listDirectoryCandidates(
 	directory: string,
 	provenance: "v2" | "legacy",
 	scope: ManagedScope,
+	requireComplete = false,
 ): readonly CandidateInspection[] {
 	let directoryStat: fs.Stats;
 	try {
@@ -779,6 +785,8 @@ function listDirectoryCandidates(
 		.readdirSync(directory, { withFileTypes: true })
 		.filter(entry => isSessionTranscriptFileName(entry.name))
 		.map(entry => {
+			if (requireComplete && (!entry.name.isWellFormed() || entry.name.includes("�")))
+				throw new Error("incomplete_listing");
 			const filePath = path.join(directory, entry.name);
 			const preflight = preflightCandidate(filePath, scope);
 			if (preflight.kind === "invalid")
@@ -817,7 +825,7 @@ export function bindArtifactInventoryCandidate(scope: ManagedScope, sessionId: s
 	let match: ListedManagedCandidate | undefined;
 	for (const name of [scope.directoryName, ...legacy]) {
 		const provenance = name === scope.directoryName ? "v2" : "legacy";
-		for (const candidate of listDirectoryCandidates(path.join(scope.sessionsRoot, name), provenance, scope)) {
+		for (const candidate of listDirectoryCandidates(path.join(scope.sessionsRoot, name), provenance, scope, true)) {
 			if ("code" in candidate) throw new Error("incomplete_listing");
 			if ("foreign" in candidate || candidate.sessionId !== sessionId) continue;
 			if (match || provenance !== "v2") throw new Error("ambiguous_or_legacy_session");

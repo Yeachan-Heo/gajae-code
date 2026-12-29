@@ -65,6 +65,21 @@ it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 			expect(ambiguous.stderr.toString()).not.toContain(cwd);
 			await fs.unlink(path.join(scope.directoryPath, "other.jsonl"));
 
+			if (process.platform === "linux") {
+				const raw = Buffer.concat([Buffer.from(`${sessionsRoot}/-legacy-`), Buffer.from([0xff])]);
+				const file = Buffer.concat([raw, Buffer.from("/copy.jsonl")]);
+				await fs.mkdir(raw, { mode: 0o700 });
+				try {
+					await fs.writeFile(file, `${header}\n`, { mode: 0o600 });
+					const refused = await inspect();
+					expect(refused.exitCode).toBe(1);
+					expect(refused.text()).toBe("");
+				} finally {
+					await fs.unlink(file);
+					await fs.rmdir(raw);
+				}
+			}
+
 			// The ordinary picker may truncate legacy discovery. A diagnostic cannot
 			// claim uniqueness when the matching legacy copy sorts past its cap.
 			for (let index = 0; index < 256; index++) {
