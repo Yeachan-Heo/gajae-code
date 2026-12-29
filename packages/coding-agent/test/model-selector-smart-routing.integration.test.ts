@@ -21,6 +21,7 @@ import {
 	RoutingSettingsConfirmationRequiredError,
 	type RoutingSettingsPreview,
 } from "../src/sdk/routing-settings";
+import { createMainRootStub } from "./helpers/main-root-stub";
 import { drainMicrotasks } from "./helpers/microtasks";
 import { loadTestTheme } from "./helpers/test-theme";
 
@@ -148,6 +149,12 @@ function createContext(
 		notifyConfigChanged: vi.fn(async () => {}),
 		restoreComposer: vi.fn(),
 	};
+	(ctx as unknown as { mainRoot: unknown }).mainRoot = createMainRootStub({
+		editor: ctx.editor,
+		editorContainer: ctx.editorContainer,
+		ui: ctx.ui,
+		getRestoreComposer: () => ctx.restoreComposer,
+	});
 	return { ctx, settings, session, editorContainer, notifyCatalogChanged: () => notifyCatalogChanged() };
 }
 
