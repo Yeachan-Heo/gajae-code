@@ -1610,6 +1610,110 @@ describe("deleteSessionTranscript managed contract", () => {
 		},
 	);
 
+	it.each([
+		"same ID",
+		"case variant",
+	])("keeps overlapping legacy cleanup failures visible to ordinary deletion (%s)", async overlap => {
+		const original = await createManagedSession();
+		const successor = await createManagedSession();
+		const directory = path.dirname(original.file);
+		const file = path.join(directory, "Retired.jsonl");
+		await fs.rename(original.file, file);
+		const scope = managedScopeFor(file, original.cwd);
+		const fixture = await writeLegacyVerifiedPendingCleanup(
+			scope,
+			file,
+			original.id,
+			original.cwd,
+			captureTranscriptDeleteIdentity(file),
+		);
+		const replacement = path.join(directory, overlap === "same ID" ? "other.jsonl" : "retired.jsonl");
+		const bytes = await Bun.file(overlap === "same ID" ? file : successor.file).text();
+		await fs.unlink(file);
+		await fs.unlink(successor.file);
+		await Bun.write(replacement, bytes);
+		const listing = listManagedCandidates(scope);
+		if (listing.kind !== "complete") throw new Error(listing.message);
+		const candidate = listing.owned.find(item => item.path === replacement);
+		if (!candidate) throw new Error("Missing replacement candidate");
+		const overlaps = overlap === "same ID" || (await fs.exists(file));
+		const result = await managedSessionScope.deleteManagedSessionCandidate(scope, candidate);
+		if (overlaps) {
+			// A replacement can be refused at the owner boundary before replay.
+			expect(result.kind).toBe("error");
+			if (overlap === "same ID") expect(result).toMatchObject({ code: "durability_failed" });
+			else expect(result).toMatchObject({ code: expect.stringMatching(/^(binding_invalid|durability_failed)$/) });
+			expect(await Bun.file(replacement).text()).toBe(bytes);
+		} else {
+			expect(result.kind).toBe("deleted");
+			expect(await fs.exists(replacement)).toBe(false);
+		}
+		expect(await fs.exists(fixture.completedPath)).toBe(false);
+	});
+
+	it("deletes an unrelated ordinary managed candidate without completing a legacy verified pending cleanup", async () => {
+		const original = await createManagedSession();
+		const unrelated = await createManagedSession();
+		expect(original.id).not.toBe(unrelated.id);
+		const scope = managedScopeFor(original.file, original.cwd);
+		const listing = listManagedCandidates(scope);
+		if (listing.kind !== "complete") throw new Error(listing.message);
+		const unrelatedCandidate = listing.owned.find(
+			candidate => path.resolve(candidate.path) === path.resolve(unrelated.file),
+		);
+		if (!unrelatedCandidate) throw new Error("Missing unrelated managed candidate");
+		const originalCandidate = listing.owned.find(
+			candidate => path.resolve(candidate.path) === path.resolve(original.file),
+		);
+		if (!originalCandidate) throw new Error("Missing original managed candidate");
+		const originalBound = bindManagedCandidateDigest(originalCandidate);
+		if (!originalBound) throw new Error("Could not bind original managed candidate digest");
+		const unrelatedBound = bindManagedCandidateDigest(unrelatedCandidate);
+		if (!unrelatedBound) throw new Error("Could not bind unrelated managed candidate digest");
+		const identity = captureTranscriptDeleteIdentity(original.file);
+		const fixture = await writeLegacyVerifiedPendingCleanup(
+			scope,
+			original.file,
+			original.id,
+			original.cwd,
+			identity,
+		);
+		const operation = path.basename(fixture.tombstonePath, ".json");
+		const pendingPath = path.join(fixture.tombstones, `${operation}.${operation}.cleanup-pending-1.json`);
+		const artifactsRemovedPath = path.join(
+			fixture.tombstones,
+			`${operation}.${operation}.cleanup-artifacts_removed-1.json`,
+		);
+		const tombstoneBefore = await fs.readFile(fixture.tombstonePath, "utf8");
+		const pendingBefore = await fs.readFile(pendingPath, "utf8");
+		const artifactsRemovedBefore = await fs.readFile(artifactsRemovedPath, "utf8");
+		// Base Windows schema-2 verified deletion unlinked directly, then crashed before
+		// completion: it leaves pending and artifacts_removed without transcript or quarantine.
+		await fs.unlink(original.file);
+		await expect(managedSessionScope.reconcileManagedTombstones(scope)).rejects.toThrow("durability_failed");
+		await expect(managedSessionScope.reconcileManagedTombstones(scope, originalBound)).rejects.toThrow(
+			"durability_failed",
+		);
+		await expect(
+			managedSessionScope.reconcileManagedTombstones(scope, { ...unrelatedBound, path: original.file }),
+		).rejects.toThrow("durability_failed");
+
+		const result = await managedSessionScope.deleteManagedSessionCandidate(scope, unrelatedBound);
+
+		expect(result.kind).toBe("deleted");
+		expect(await fs.exists(unrelated.file)).toBe(false);
+		expect(await fs.exists(original.file)).toBe(false);
+		expect(await fs.readFile(fixture.tombstonePath, "utf8")).toBe(tombstoneBefore);
+		expect(await fs.readFile(pendingPath, "utf8")).toBe(pendingBefore);
+		expect(await fs.readFile(artifactsRemovedPath, "utf8")).toBe(artifactsRemovedBefore);
+		expect(await fs.exists(fixture.completedPath)).toBe(false);
+
+		const recovered = await managedSessionScope.prepareManagedSessionScopeForWrite(scope);
+		expect(recovered).toMatchObject({ kind: "error", code: "durability_failed" });
+		expect(await fs.readFile(pendingPath, "utf8")).toBe(pendingBefore);
+		expect(await fs.exists(fixture.completedPath)).toBe(false);
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"refuses a different zero-length inode at the planned transcript quarantine",
 		async () => {

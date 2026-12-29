@@ -7709,7 +7709,20 @@ async function reconcileTombstones(
 					if (!completion.completed) throw new Error("durability_failed");
 				} catch (error) {
 					if (isManagedGcJournalCapacityError(error)) throw error;
-					if (!expectedCandidate || target.sessionId === expectedCandidate.sessionId) throw error;
+					if (
+						!expectedCandidate ||
+						target.sessionId === expectedCandidate.sessionId ||
+						managedSessionDeleteBarrierKey(target.path) === managedSessionDeleteBarrierKey(expectedCandidate.path)
+					)
+						throw error;
+					// Distinct barrier keys can still resolve to one file on a case-insensitive volume.
+					const current = fs.lstatSync(target.path, { bigint: true, throwIfNoEntry: false });
+					if (
+						current &&
+						current.dev === expectedCandidate.identity.dev &&
+						current.ino === expectedCandidate.identity.ino
+					)
+						throw error;
 					logger.warn("Tombstone reconciliation failed for one target; will retry on a future scope open", {
 						tombstone,
 						sessionId: target.sessionId,
@@ -8189,7 +8202,7 @@ async function deleteManagedSessionCandidateInternal(
 		scope,
 		"default",
 		undefined,
-		undefined,
+		expected ? undefined : candidate,
 		undefined,
 		expected ? { skipScopeRecovery: true } : undefined,
 	);
