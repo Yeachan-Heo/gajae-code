@@ -43,12 +43,12 @@ describe("Claude usage access denial", () => {
 	let root: string;
 	let store: SqliteAuthCredentialStore;
 	let storage: AuthStorage;
-	let respond: Record<string, () => Response>;
+	let respond: Record<string, () => Response | Promise<Response>>;
 	let requests: string[];
 	let profile: () => Promise<Response>;
 	let now: number;
 
-	const open = (backing: SqliteAuthCredentialStore) =>
+	const open = (backing: AuthCredentialStore) =>
 		new AuthStorage(backing, {
 			usageFetch: Object.assign(
 				async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -223,6 +223,60 @@ describe("Claude usage access denial", () => {
 		expect(await storage.getApiKey("anthropic", "after", { baseUrl: BASE_URL })).toBe("access-healthy");
 	});
 
+	it.each([
+		["poll", "this process"],
+		["check", "this process"],
+		["check", "another process"],
+	] as const)("ignores a %s refused after a login in %s replaced its token", async (pending, where) => {
+		const requested = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<Response>();
+		respond.lapsed = () => {
+			requested.resolve();
+			return answer.promise;
+		};
+		const early =
+			pending === "poll"
+				? poll()
+				: storage.checkCredentials({ provider: "anthropic", baseUrlResolver: () => BASE_URL });
+		await requested.promise;
+
+		const other = where === "this process" ? storage : open(store);
+		await other.reload();
+		vi.spyOn(anthropicOAuth, "loginAnthropic").mockResolvedValue({
+			...credential("lapsed"),
+			access: "access-renewed",
+			refresh: "refresh-renewed",
+		});
+		await other.login("anthropic", { onAuth: () => {}, onPrompt: async () => "" }, { baseUrl: BASE_URL });
+		answer.resolve(status(403));
+		const outcome = await early;
+		expect(denial("lapsed", other)).toBeUndefined();
+		expect(denial("lapsed")).toBeUndefined();
+		if (pending === "check") {
+			expect(outcome?.find(result => "id" in result && result.id === rowId("lapsed"))).toMatchObject({ ok: null });
+		}
+
+		// The new token's own refusal still counts.
+		now += 10 * 60_000;
+		respond.renewed = () => status(403);
+		await other.checkCredentials({ provider: "anthropic", baseUrlResolver: () => BASE_URL });
+		expect(denial("lapsed", other)).toEqual({ deniedAt: now });
+	});
+
+	it.each(["poll", "check"] as const)("records a refusal of a token the %s itself refreshed", async via => {
+		await storage.set("anthropic", [{ ...credential("lapsed"), expires: now - 1 }, credential("healthy")]);
+		vi.spyOn(anthropicOAuth, "refreshAnthropicToken").mockResolvedValue({
+			access: "access-renewed",
+			refresh: "refresh-renewed",
+			expires: now + 48 * HOUR_MS,
+		});
+		respond.renewed = () => status(403);
+		if (via === "poll") await poll();
+		else await storage.checkCredentials({ provider: "anthropic", baseUrlResolver: () => BASE_URL });
+		expect(requests).toEqual(expect.arrayContaining(["renewed"]));
+		expect(denial("lapsed")).toEqual({ deniedAt: now });
+	});
+
 	it("passes a refusal and its end on to broker clients", async () => {
 		const token = "usage-denied-bearer";
 		const broker = startAuthBroker({ storage, bind: "127.0.0.1:0", bearerTokens: [token], disableRefresher: true });
@@ -236,7 +290,7 @@ describe("Claude usage access denial", () => {
 			});
 			await remote.refreshSnapshot();
 			await remote.waitForReady();
-			const local = new AuthStorage(remote);
+			const local = open(remote);
 			await local.reload();
 			opened.push(local);
 			return { client, remote, local };
@@ -255,11 +309,17 @@ describe("Claude usage access denial", () => {
 			expect(quota(local, "lapsed")).toBeDefined();
 			expect(denial("lapsed", local)).toBeUndefined();
 
+			// An explicit check on the client also keeps a report in the client's own cache.
+			await local.checkCredentials({ provider: "anthropic", baseUrlResolver: () => BASE_URL });
+			const pinned = () => local.getCachedUsageReport("anthropic", rowId("lapsed"), PINNED_URL);
+			expect(pinned()).toBeDefined();
+
 			now += 10 * 60_000;
 			const deniedAt = now;
 			respond.lapsed = () => status(403);
 			await local.fetchUsageReports({ provider: "anthropic" });
 			expect(quota(local, "lapsed")).toBeUndefined();
+			expect(pinned()).toBeUndefined();
 			expect(denial("lapsed", local)).toEqual({ deniedAt });
 			expect(quota(local, "healthy")).toBeDefined();
 			expect(denial("healthy", local)).toBeUndefined();

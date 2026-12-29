@@ -6517,8 +6517,20 @@ export class AuthStorage {
 		ctx: UsageFetchContext,
 		credentialId?: number,
 	): Promise<{ report: UsageReport | null; credential: UsageCredential }> {
+		const fetchUsage = async (credential: UsageCredential) => {
+			const request = { ...params, credential };
+			try {
+				return { report: await provider.fetchUsage(request, ctx), credential };
+			} catch (error) {
+				if (!(error instanceof UsageAccessDeniedError)) throw error;
+				// A refusal of a token that a login or a peer has since replaced says nothing about the current one.
+				if (!this.#isStoredUsageCredential(params.provider, credential)) return { report: null, credential };
+				this.#recordUsageAccessDenial(request);
+				throw error;
+			}
+		};
 		try {
-			return { report: await provider.fetchUsage(params, ctx), credential: params.credential };
+			return await fetchUsage(params.credential);
 		} catch (error) {
 			if (!(error instanceof UsageAuthenticationError) || params.credential.type !== "oauth") throw error;
 			params.signal?.throwIfAborted();
@@ -6554,7 +6566,7 @@ export class AuthStorage {
 			params.signal?.throwIfAborted();
 			// One retry only. A second rejection is an authentication failure,
 			// not "no usage data", and must not rotate the token again.
-			return { report: await provider.fetchUsage({ ...params, credential }, ctx), credential };
+			return await fetchUsage(credential);
 		}
 	}
 
@@ -6562,7 +6574,7 @@ export class AuthStorage {
 		request: UsageRequestDescriptor,
 		timeoutMs?: number,
 		logDetails: boolean = true,
-	): Promise<UsageReport | "denied" | null> {
+	): Promise<UsageReport | null> {
 		const resolver = this.#usageProviderResolver;
 		if (!resolver) return null;
 
@@ -6642,7 +6654,7 @@ export class AuthStorage {
 					error: String(error),
 				});
 			}
-			return error instanceof UsageAccessDeniedError ? "denied" : null;
+			return null;
 		}
 	}
 
@@ -6740,8 +6752,7 @@ export class AuthStorage {
 	): Promise<UsageReport | null> {
 		const report = await this.#fetchUsageUncached(request, timeoutMs, logDetails);
 		if (this.#getProviderGeneration(provider) !== credentialGeneration) return null;
-		if (report === "denied") this.#recordUsageAccessDenial(request);
-		else if (report !== null && this.#acceptUsageReport(request, report)) {
+		if (report !== null && this.#acceptUsageReport(request, report)) {
 			// Success: stagger per-credential cache expiry so all accounts don't
 			// refresh in the same window — Anthropic / OpenAI rate-limit `/usage`
 			// per source IP regardless of account, and synchronized 5-credential
@@ -6786,12 +6797,20 @@ export class AuthStorage {
 		});
 	}
 
+	/** Reads the store, not memory, so a login in another process counts too. */
+	#isStoredUsageCredential(provider: Provider, credential: UsageCredential): boolean {
+		if (credential.type !== "oauth") return true;
+		return this.#store
+			.listAuthCredentials(resolveOAuthStorageProvider(provider))
+			.some(row => row.credential.type === "oauth" && row.credential.access === credential.accessToken);
+	}
+
 	/**
 	 * A successful report ends a refusal only when the provider answered it later.
 	 * Concurrent requests can finish out of order, so an older success is discarded.
 	 */
-	#acceptUsageReport(request: UsageRequestDescriptor, report: UsageReport): boolean {
-		if (!this.#withoutRefusedReport(request, report)) return false;
+	#acceptUsageReport(request: UsageRequestDescriptor, report: UsageReport, credentialId?: number): boolean {
+		if (!this.#withoutRefusedReport(request, report, credentialId)) return false;
 		if (this.#readUsageAccessDenial(request))
 			this.#usageCache.set(this.#buildUsageDenialCacheKey(request), { value: null, expiresAt: Date.now() });
 		return true;
@@ -6802,10 +6821,19 @@ export class AuthStorage {
 		return denial?.value && denial.expiresAt > Date.now() ? denial.value : undefined;
 	}
 
-	/** Drop a cached report the provider has since refused to renew; its quota no longer describes the account. */
-	#withoutRefusedReport(request: UsageRequestDescriptor, report: UsageReport | null): UsageReport | null {
+	/**
+	 * Drop a cached report the provider has since refused to renew; its quota no longer describes the account.
+	 * Pass the row id where a broker store may know of a refusal this process did not see.
+	 */
+	#withoutRefusedReport(
+		request: UsageRequestDescriptor,
+		report: UsageReport | null,
+		credentialId?: number,
+	): UsageReport | null {
 		if (!report) return null;
-		const denial = this.#readUsageAccessDenial(request);
+		const denial =
+			(credentialId === undefined ? undefined : this.getUsageAccessDenial(request.provider, credentialId)) ??
+			this.#readUsageAccessDenial(request);
 		return denial && !(report.fetchedAt > denial.deniedAt) ? null : report;
 	}
 
@@ -7248,7 +7276,7 @@ export class AuthStorage {
 				return presentation.usage;
 		}
 		const cached = this.#usageCache.get<UsageReport | null>(this.#buildUsageReportCacheKey(request));
-		return cached && cached.expiresAt > now ? this.#withoutRefusedReport(request, cached.value) : null;
+		return cached && cached.expiresAt > now ? this.#withoutRefusedReport(request, cached.value, credentialId) : null;
 	}
 
 	async fetchUsageReports(options?: {
@@ -7448,7 +7476,7 @@ export class AuthStorage {
 		const cached = this.#usageCache.getStale<UsageReport | null>(this.#buildUsageReportCacheKey(request));
 		if (!cached || cached.value === null || cached.expiresAt + PRESENTATION_RETENTION_MS < Date.now())
 			return undefined;
-		if (!this.#withoutRefusedReport(request, cached.value)) return undefined;
+		if (!this.#withoutRefusedReport(request, cached.value, credentialId)) return undefined;
 		return {
 			report: safeUsageReport(cached.value),
 			fetchedAt: cached.value.fetchedAt,
@@ -7778,7 +7806,7 @@ export class AuthStorage {
 				params = { ...params, credential };
 				if (report === null) {
 					base.reason = "usage probe returned no data for this credential";
-				} else if (!this.#acceptUsageReport(params, report)) {
+				} else if (!this.#acceptUsageReport(params, report, row.id)) {
 					base.ok = false;
 					base.reason = new UsageAccessDeniedError(row.provider).message;
 				} else {
@@ -7798,9 +7826,6 @@ export class AuthStorage {
 				}
 			} catch (error) {
 				if (options?.signal?.aborted) options.signal.throwIfAborted();
-				if (error instanceof UsageAccessDeniedError) {
-					this.#recordUsageAccessDenial(params);
-				}
 				base.ok = false;
 				base.reason = scrubHealthReason(
 					error,
