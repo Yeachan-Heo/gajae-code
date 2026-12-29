@@ -3614,11 +3614,15 @@ async function createRegisteredSession(
 								if (job) asyncJobManager?.retainParkedDelivery(job, result);
 								return;
 							}
-							const formattedResult = await formatAsyncResultForFollowUp(
-								getToolSessionManager(),
-								result,
-								!deniedOwnedDelivery,
-							);
+							// An unowned job may survive a fork. Keep its ordinary preview, but
+							// never write it into the successor or attach a predecessor reference.
+							const owner = getToolSessionManager();
+							const canPublish = () => job !== undefined && asyncJobManager!.isCurrentEndpointJob(job);
+							const allowArtifact = !deniedOwnedDelivery && canPublish();
+							let formattedResult = await formatAsyncResultForFollowUp(owner, result, allowArtifact);
+							if (allowArtifact && (!canPublish() || owner !== getToolSessionManager())) {
+								formattedResult = await formatAsyncResultForFollowUp(owner, result, false);
+							}
 							if (
 								foldDisposition.kind === "receipt" &&
 								job &&
@@ -6518,7 +6522,7 @@ async function createRegisteredSession(
 				extensionsResult.extensions,
 				extensionsResult.runtime,
 				cwd,
-				sessionManager,
+				getToolSessionManager,
 				modelRegistry,
 				{
 					kind: isCanonicalSubSession ? "sub" : "main",

@@ -29158,15 +29158,14 @@ export class AgentSession {
 						throw new Error("Exact MCP control retirement changed before session adoption");
 					forkedManager.bindAgentSession();
 					this.sessionManager = forkedManager;
-					this.#installPersistErrorObserver();
 					adopted = true;
+					this.#installPersistErrorObserver();
 					if (!exactRetirement) revokeExactMcpControls(this);
 					await exactRetirement?.commit();
 					revokeExactMcpControls(this);
-					this.retireSessionAgentModelOverrides();
-					this.#commitSessionTransition();
-					this.#dropCopiedRestartSeedMessages();
-					this.#toolSessionManager = forkedManager;
+					// Admission is not a reservation. Another job manager can claim the
+					// endpoint during MCP retirement; a refusal must still roll back.
+					this.#rekeyJobManagerForSessionIdentity(previousSessionIdentity, previousSessionFile);
 				} catch (error) {
 					try {
 						await exactRetirement?.abort();
@@ -29212,7 +29211,10 @@ export class AgentSession {
 					}
 					throw error;
 				}
-				this.#rekeyJobManagerForSessionIdentity(previousSessionIdentity, previousSessionFile);
+				this.#toolSessionManager = forkedManager;
+				this.retireSessionAgentModelOverrides();
+				this.#commitSessionTransition();
+				this.#dropCopiedRestartSeedMessages();
 				settleForkPredecessorWork();
 				try {
 					await previousManager.close();

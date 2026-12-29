@@ -297,6 +297,7 @@ export interface SubagentRecord {
 /** Retains one exact job object until its runner and deferred eviction cleanup settle. */
 interface AsyncJobExecution {
 	readonly job: AsyncJob;
+	readonly endpointScope: string;
 	readonly physicalCompletion: Promise<void>;
 	physicallySettled: boolean;
 	/** An evicted row's lifecycle cleanup must not race its still-running runner. */
@@ -1256,6 +1257,7 @@ export class AsyncJobManager {
 		if (options?.lifecycle) this.#lifecycles.set(job, options.lifecycle);
 		const execution: AsyncJobExecution = {
 			job,
+			endpointScope: this.#subagentControlScope,
 			physicalCompletion: completion.promise,
 			physicallySettled: false,
 			pendingEvictionCleanup: false,
@@ -1540,6 +1542,11 @@ export class AsyncJobManager {
 	/** Captured once by a host facade; endpoint rebinds permanently invalidate it. */
 	getSubagentControlScope(): string {
 		return this.#subagentControlScope;
+	}
+
+	/** A pending delivery can outlive the endpoint that registered its job. */
+	isCurrentEndpointJob(job: AsyncJob): boolean {
+		return this.#executionsByJob.get(job)?.endpointScope === this.#subagentControlScope;
 	}
 
 	#subagentControlFailure(

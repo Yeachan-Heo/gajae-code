@@ -3,18 +3,20 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getBundledModel } from "@gajae-code/ai";
+import { AsyncJobManager } from "@gajae-code/coding-agent/async";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
-import { createAgentSession } from "@gajae-code/coding-agent/sdk";
+import { type CreateAgentSessionOptions, createAgentSession } from "@gajae-code/coding-agent/sdk";
 import type { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
-import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import { Snowflake } from "@gajae-code/utils";
+import { type ReadonlySessionManager, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { Snowflake, withTimeout } from "@gajae-code/utils";
+import { z } from "zod/v4";
 
 type ArtifactAllocation = { id?: string; path?: string };
 const tempDirs: string[] = [];
 
 async function createFixture(
 	destinationKind: "managed" | "explicit" = "managed",
-	toolNames: readonly string[] = ["eval"],
+	options: Pick<CreateAgentSessionOptions, "extensions" | "toolNames"> & { asyncJobs?: boolean } = {},
 ) {
 	const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-artifact-allocation-${Snowflake.next()}-`));
 	tempDirs.push(tempDir);
@@ -28,7 +30,7 @@ async function createFixture(
 		cwd,
 		agentDir: tempDir,
 		sessionManager,
-		settings: Settings.isolated({ "async.enabled": false, "eval.py": false, "eval.js": true }),
+		settings: Settings.isolated({ "async.enabled": options.asyncJobs ?? false, "eval.py": false, "eval.js": true }),
 		model: getBundledModel("openai", "gpt-4o-mini"),
 		disableExtensionDiscovery: true,
 		skills: [],
@@ -37,7 +39,8 @@ async function createFixture(
 		slashCommands: [],
 		enableMCP: false,
 		enableLsp: false,
-		toolNames: [...toolNames],
+		toolNames: options.toolNames ?? ["eval"],
+		extensions: options.extensions,
 		workspaceTree: {
 			rootPath: cwd,
 			rendered: ".",
@@ -215,31 +218,80 @@ describe("SDK output artifact allocation", () => {
 	});
 
 	it("keeps the previous tool owner through a failed cold fork and retries the switch", async () => {
-		const { session, sessionManager: original } = await createFixture("explicit");
+		const { session, sessionManager: original } = await createFixture("explicit", { asyncJobs: true });
+		const foreign = new AsyncJobManager({ onJobComplete: async () => {} });
 		try {
 			await enableColdRetirement(session);
-			let pendingOwner: SessionManager | undefined;
-			const failure = new Error("forced pre-commit failure");
-			vi.spyOn(session, "retireSessionAgentModelOverrides").mockImplementationOnce(() => {
-				expect(session.sessionManager).not.toBe(original);
-				pendingOwner = session.toolSessionManager;
-				throw failure;
+			const generation = session.sessionLifecycle.generation;
+			let pendingOwner: string | undefined;
+			let candidate: SessionManager | undefined;
+			const rekey = AsyncJobManager.rekeyForEndpoint;
+			// Claim the successor after admission but before the actual registration.
+			vi.spyOn(AsyncJobManager, "rekeyForEndpoint").mockImplementationOnce((from, to, manager) => {
+				candidate = session.sessionManager;
+				pendingOwner = session.toolSessionManager.getSessionId();
+				expect(AsyncJobManager.registerForEndpoint(to, foreign)).toBe(true);
+				return rekey(from, to, manager);
 			});
-			await expect(session.fork()).rejects.toBe(failure);
-			expect(pendingOwner?.getSessionId()).toBe(original.getSessionId());
+			await expect(session.fork()).rejects.toThrow("owned by another live session");
+			expect(pendingOwner).toBe(original.getSessionId());
 			expect(session.sessionManager).toBe(original);
+			expect(session.sessionLifecycle.generation).toBe(generation);
+			if (!candidate || candidate === original) throw new Error("Expected a provisional fork");
+			expect(candidate.getArtifactManager()).toBeNull();
+			expect(AsyncJobManager.forEndpoint(candidate.getSessionId())).toBe(foreign);
+			expect(AsyncJobManager.forEndpoint(original.getSessionId())).toBe(session.getAsyncJobManager());
 			const publish = session.toolSessionManager.captureArtifactPublication();
 			expect(await publish("still authorized", "note")).toBeDefined();
 			expect(await session.fork()).toBe(true);
 			expect(session.toolSessionManager).not.toBe(original);
 			await expect(publish("stale", "note")).rejects.toThrow("Session manager is closing");
 		} finally {
+			AsyncJobManager.unregisterManager(foreign);
+			await foreign.dispose();
+			await session.dispose();
+		}
+	});
+
+	it("only stores unowned async completions registered on the current side of a cold fork", async () => {
+		const { session } = await createFixture("explicit", { asyncJobs: true });
+		const release = Promise.withResolvers<string>();
+		try {
+			const jobs = session.getAsyncJobManager();
+			if (!jobs) throw new Error("Expected an SDK job manager");
+			const results = new Map<string, string>();
+			const delivered = Promise.withResolvers<void>();
+			vi.spyOn(session.yieldQueue, "enqueue").mockImplementation((kind, entry) => {
+				if (kind !== "async-result") return;
+				const { jobId, generation, result } = entry as { jobId: string; generation: string; result: string };
+				// This test consumes the receipt instead of waking a model turn.
+				queueMicrotask(() => jobs.releaseDeliveryClaim(generation));
+				results.set(jobId, result);
+				if (results.size === 2) delivered.resolve();
+			});
+			await enableColdRetirement(session);
+			const prior = jobs.register("bash", "predecessor", () => release.promise);
+			expect(await session.fork()).toBe(true);
+			const save = vi.spyOn(session.sessionManager, "saveArtifact");
+			const output = "fresh output\n".repeat(1_200);
+			const fresh = jobs.register("bash", "successor", async () => output);
+			release.resolve("earlier output\n".repeat(1_200));
+			await withTimeout(delivered.promise, 3_000, "Missing async completion");
+			expect(results.get(prior)).toContain("earlier output");
+			expect(results.get(prior)).not.toContain("artifact://");
+			expect(save).toHaveBeenCalledTimes(1);
+			expect(save).toHaveBeenCalledWith(output, "async");
+			const id = results.get(fresh)?.match(/artifact:\/\/(\d+)/)?.[1];
+			if (!id) throw new Error("Expected async artifact");
+			expect(await session.sessionManager.getArtifactManager()?.readRange(id)).toBe(output);
+		} finally {
+			release.resolve("closing");
 			await session.dispose();
 		}
 	});
 
 	it.skipIf(process.platform !== "linux")("publishes bash output to a managed cold fork", async () => {
-		const { session, sessionManager: original } = await createFixture("managed", ["bash"]);
+		const { session, sessionManager: original } = await createFixture("managed", { toolNames: ["bash"] });
 		try {
 			const bash = session.getToolByName("bash");
 			if (!bash) throw new Error("Expected bash tool");
@@ -255,8 +307,45 @@ describe("SDK output artifact allocation", () => {
 		}
 	});
 
+	it("binds each extension invocation to its own committed artifact owner", async () => {
+		const owners: ReadonlySessionManager[] = [];
+		const { session, sessionManager: original } = await createFixture("explicit", {
+			toolNames: ["inspect_owner"],
+			extensions: [
+				api => {
+					api.registerTool({
+						name: "inspect_owner",
+						label: "Inspect owner",
+						description: "Capture the invoking session's artifact owner.",
+						parameters: z.object({}),
+						execute: async (_id, _args, _signal, _update, ctx) => {
+							owners.push(ctx.sessionManager);
+							return { content: [{ type: "text", text: ctx.sessionManager.getSessionId() }] };
+						},
+					});
+				},
+			],
+		});
+		try {
+			const tool = session.getToolByName("inspect_owner");
+			if (!tool) throw new Error("Expected registered extension tool");
+			await tool.execute("original", {});
+			await enableColdRetirement(session);
+			expect(await session.fork()).toBe(true);
+			const successor = session.sessionManager;
+			const id = await successor.saveArtifact("extension output", "note");
+			if (!id) throw new Error("Expected successor artifact");
+			await tool.execute("successor", {});
+			expect(owners.map(owner => owner.getSessionId())).toEqual([original.getSessionId(), successor.getSessionId()]);
+			await expect(owners[0].getArtifactPath(id)).rejects.toThrow("Session manager is closing");
+			expect(await owners[1].getArtifactPath(id)).toBe(await successor.getArtifactPath(id));
+		} finally {
+			await session.dispose();
+		}
+	});
+
 	it("reads a new artifact through a retained read tool after cold fork", async () => {
-		const { session, sessionManager: original } = await createFixture("explicit", ["read"]);
+		const { session, sessionManager: original } = await createFixture("explicit", { toolNames: ["read"] });
 		try {
 			const tool = session.getToolByName("read");
 			if (!tool) throw new Error("Expected read tool");

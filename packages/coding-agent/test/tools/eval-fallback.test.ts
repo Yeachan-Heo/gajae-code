@@ -158,4 +158,33 @@ describe("EvalTool language dispatch", () => {
 			}),
 		).rejects.toThrow(/eval\.js = false/);
 	});
+
+	it.each(["availability", "allocation", "execution"] as const)("rejects an owner change during %s", async phase => {
+		const session = makeSession(Settings.isolated({ "eval.py": true }));
+		let generation = 0;
+		let file = "original.jsonl";
+		session.getSessionFile = () => file;
+		session.getSessionIdentityGeneration = () => generation;
+		vi.spyOn(evalIndex.pythonBackend, "isAvailable").mockImplementation(async () => {
+			if (phase === "availability") file = "fork.jsonl";
+			return true;
+		});
+		const execute = vi.spyOn(evalIndex.pythonBackend, "execute").mockImplementation(async () => {
+			if (phase === "execution") generation++;
+			return mockResult;
+		});
+		const allocations: string[] = [];
+		session.allocateOutputArtifact = async () => {
+			allocations.push(file);
+			if (phase === "allocation") generation++;
+			return {};
+		};
+		await expect(
+			new EvalTool(session).execute("owner-change", {
+				cells: [{ language: "py", code: "print('test')" }],
+			}),
+		).rejects.toThrow(/session owner changed/i);
+		expect(allocations).toEqual(phase === "availability" ? [] : ["original.jsonl"]);
+		expect(execute).toHaveBeenCalledTimes(phase === "execution" ? 1 : 0);
+	});
 });

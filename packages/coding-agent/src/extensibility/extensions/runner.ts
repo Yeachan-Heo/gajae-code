@@ -282,6 +282,7 @@ export class ExtensionRunner {
 	#functionHookAudit: FunctionHookAuditRecord[] = [];
 	#functionHookAuditSink: FunctionHookAuditSink | undefined;
 	#functionHookDepth = new AsyncLocalStorage<number>();
+	readonly #getSessionManager: () => SessionManager;
 
 	#getModel: () => Model | undefined = () => undefined;
 	#getCredentialSessionId: () => string = () => "";
@@ -364,13 +365,14 @@ export class ExtensionRunner {
 		private readonly extensions: Extension[],
 		private readonly runtime: ExtensionRuntime,
 		private readonly cwd: string,
-		private readonly sessionManager: SessionManager,
+		sessionManager: SessionManager | (() => SessionManager),
 		private readonly modelRegistry: ModelRegistry,
 		private readonly sessionMetadata?: ExtensionContext["sessionMetadata"],
 		private readonly settings?: Settings,
 		credentialSessionIdGetter?: () => string,
 	) {
 		this.#uiContext = noOpUIContext;
+		this.#getSessionManager = typeof sessionManager === "function" ? sessionManager : () => sessionManager;
 		this.#getCredentialSessionId = credentialSessionIdGetter ?? (() => "");
 		this.#handlersByEvent = ExtensionRunner.#indexHandlers(extensions);
 	}
@@ -810,13 +812,14 @@ export class ExtensionRunner {
 	createContext(): ExtensionContext {
 		const getModel = this.#getModel;
 		const getCredentialSessionId = this.#getCredentialSessionId;
+		const sessionManager = this.#getSessionManager();
 		return {
 			ui: this.#uiContext,
 			getContextUsage: () => this.#getContextUsageFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			hasUI: this.hasUI(),
 			cwd: this.cwd,
-			sessionManager: createReadonlySessionManager(this.sessionManager),
+			sessionManager: createReadonlySessionManager(sessionManager),
 			sessionMetadata: this.sessionMetadata,
 			modelRegistry: this.modelRegistry,
 			settings: this.settings ? createExtensionSettings(this.settings) : undefined,

@@ -255,8 +255,20 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const cwd = session.cwd;
 		const settings = session.settings;
 		const sessionFile = session.getSessionFile?.() ?? null;
+		const ownerSessionId = session.getSessionId?.();
+		const ownerIdentityGeneration = session.getSessionIdentityGeneration?.();
 		const kernelOwnerId = session.getEvalKernelOwnerId?.() ?? null;
 		const sessionId = sessionFile ? `session:${sessionFile}:cwd:${cwd}` : `cwd:${cwd}`;
+		const assertSessionOwnerUnchanged = (): void => {
+			if (
+				(session.getSessionFile?.() ?? null) !== sessionFile ||
+				session.getSessionId?.() !== ownerSessionId ||
+				session.getSessionIdentityGeneration?.() !== ownerIdentityGeneration ||
+				(session.getEvalKernelOwnerId?.() ?? null) !== kernelOwnerId
+			) {
+				throw new ToolError("Eval session owner changed. Cells already started may have run.");
+			}
+		};
 		// Reuse the model-facing eval call's scope, so nested tool reminders fold into
 		// that call's result and a late nested call cannot claim or invalidate a
 		// finished eval. Nested eval is refused: it would otherwise rebind the
@@ -264,6 +276,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		// its own kernel session.
 		const nestedToolScope: NestedToolScope = { parentToolCallId: toolCallId, abortController: new AbortController() };
 		const rejectNestedEval = (name: string): void => {
+			assertSessionOwnerUnchanged();
 			if (name === "eval") {
 				throw new ToolError("eval cannot be called from inside eval; add another cell to this eval call instead.");
 			}
@@ -306,19 +319,20 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			return outputSummary;
 		};
 
+		const assertActive = (): void => {
+			throwIfAborted(sessionAbortController.signal);
+			session.assertEvalExecutionAllowed?.();
+			assertSessionOwnerUnchanged();
+		};
 		const execution = Promise.resolve().then(async (): Promise<AgentToolResult<EvalToolDetails | undefined>> => {
 			try {
-				throwIfAborted(sessionAbortController.signal);
-				session.assertEvalExecutionAllowed?.();
 				const cells: ResolvedEvalCell[] = [];
 				for (let i = 0; i < params.cells.length; i++) {
-					throwIfAborted(sessionAbortController.signal);
-					session.assertEvalExecutionAllowed?.();
+					assertActive();
 					const cell = params.cells[i];
 					const language: EvalLanguage = cell.language === "py" ? "python" : "js";
 					const resolved = await resolveBackend(evalSession, language);
-					throwIfAborted(sessionAbortController.signal);
-					session.assertEvalExecutionAllowed?.();
+					assertActive();
 					cells.push({
 						index: i,
 						title: cell.title,
@@ -383,11 +397,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					});
 				};
 
-				throwIfAborted(sessionAbortController.signal);
-				session.assertEvalExecutionAllowed?.();
+				assertActive();
 				const { path: artifactPath, id: artifactId } = (await session.allocateOutputArtifact?.("eval")) ?? {};
-				throwIfAborted(sessionAbortController.signal);
-				session.assertEvalExecutionAllowed?.();
+				assertActive();
 				outputSink = new OutputSink({
 					artifactPath,
 					artifactId,
@@ -411,8 +423,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					cellResult.exitCode = undefined;
 					cellResult.durationMs = undefined;
 					pushUpdate();
-					throwIfAborted(sessionAbortController.signal);
-					session.assertEvalExecutionAllowed?.();
+					assertActive();
 
 					const startTime = Date.now();
 					const result = await backend.execute(cell.code, {
@@ -430,6 +441,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 							outputSink!.push(chunk);
 						},
 					});
+					assertSessionOwnerUnchanged();
 					const durationMs = Date.now() - startTime;
 
 					const cellStatusEvents: EvalStatusEvent[] = [];
@@ -574,7 +586,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		});
 
 		try {
-			return await (session.trackEvalExecution?.(execution, sessionAbortController) ?? execution);
+			const result = await (session.trackEvalExecution?.(execution, sessionAbortController) ?? execution);
+			assertSessionOwnerUnchanged();
+			return result;
 		} finally {
 			signal?.removeEventListener("abort", abortFromCaller);
 		}
