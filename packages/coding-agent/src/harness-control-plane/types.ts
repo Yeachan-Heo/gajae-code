@@ -164,12 +164,33 @@ export interface SessionHandle {
 }
 
 /** Persisted per-session record (state.json). */
+/**
+ * Durable pre-send dispatch record. The prompt body is never stored here; `clientRef` is
+ * the caller-chosen correlation identity and `commandId` is the host-assigned identity,
+ * which is never inferred from `clientRef`.
+ */
+export interface DispatchIntent {
+	clientRef: string;
+	targetSessionId: string;
+	promptDigest: string;
+	/** `admitted` records a host-generated preflight correlation that is neither accepted nor rejected yet. */
+	phase: "intent" | "admitted" | "acknowledged";
+	commandId?: string;
+	turnId?: string;
+	createdAt: string;
+	updatedAt: string;
+}
+
 export interface SessionState {
 	schemaVersion: number;
 	sessionId: string;
 	lifecycle: HarnessLifecycle;
 	harness: Harness;
 	handle: SessionHandle;
+	/** Durable dispatch awaiting acknowledgement or terminal evidence; blocks duplicate sends. */
+	pendingDispatch?: DispatchIntent;
+	/** One-shot proof from recover that no owner ever ran; consumed at replacement startup. */
+	ownerNeverStarted?: true;
 	/** Persisted before dispatch; until a definite response arrives the effect is unknown. */
 	promptDispatchPending?: true;
 	/** Only this acknowledged command may conclude the submitted turn. Null denotes known idle. */
@@ -267,7 +288,14 @@ export interface EventEnvelope<E = Record<string, unknown>> {
 	writer: { ownerId: string; leaseEpoch: number };
 }
 
-export const SESSION_SCHEMA_VERSION = 1 as const;
+/**
+ * v3 marks session state written by an owner that publishes crash-durable dispatch intent
+ * (staged file and containing directory synced) before sending. v2 only renamed an unsynced
+ * intent file and v1 had no dispatch identity, so neither can distinguish a crashed pre-send
+ * from an in-flight legacy prompt; startup fences submit-ready legacy states rather than
+ * risking duplicate work.
+ */
+export const SESSION_SCHEMA_VERSION = 3 as const;
 
 export const DEFAULT_RETRY_BUDGET: RetryBudget = {
 	reinjectPrompt: 2,

@@ -21,6 +21,7 @@ import {
 	rephaseFailedOutcome,
 	sanitizeDurablePromptFailure,
 	sanitizePromptFailure,
+	sanitizePromptFailureRecord,
 } from "../prompt-failure";
 import type {
 	PromptReconciliationStatus,
@@ -659,7 +660,7 @@ export function createKindAwareReconciliation(
 				// late generic frame never overwrites a specific one. Persisted so the reason
 				// survives reconnect/restart reconciliation.
 				if (frame.type === "agent_failed") {
-					const failure = sanitizePromptFailure(frame.error);
+					const failure = sanitizePromptFailureRecord(frame.error);
 					// Attribution: a diagnostic describes ONE failure. A late frame whose
 					// primary classifier differs from the settled one belongs to a
 					// different failure and must not be credited to this terminal, even
@@ -691,7 +692,7 @@ export function createKindAwareReconciliation(
 						!(record.error.code === "agent_failed" && failure.code !== "agent_failed")
 					)
 						return { value: undefined, changed: outcomeEnriched };
-					record.error = sanitizePromptFailure(frame.error);
+					record.error = sanitizePromptFailureRecord(frame.error);
 					return { value: undefined, changed: true };
 				}
 				return { value: undefined, changed: false };
@@ -708,7 +709,7 @@ export function createKindAwareReconciliation(
 			if (frame.type === "agent_failed") {
 				// agent_failed is additive diagnostics; agent_end remains the sole
 				// terminal lifecycle boundary for the correlated invocation.
-				const failure = sanitizePromptFailure(frame.error);
+				const failure = sanitizePromptFailureRecord(frame.error);
 				const diagnostic = diagnosticForSamePrimaryCode(record, failure)
 					? failureProviderDiagnostic(frame.error)
 					: undefined;
@@ -891,7 +892,7 @@ export function createKindAwareReconciliation(
 				if (recordError !== undefined && !(providerError && recordError.code === "prompt_deadline_exceeded"))
 					record.error = { code: recordError.code, message: finalOutcome.message };
 				else if (providerError && providerErrorRecord !== undefined)
-					record.error = { code: providerErrorRecord.code, message: finalOutcome.message };
+					record.error = { ...providerErrorRecord, message: finalOutcome.message };
 				else record.error = { code: finalOutcome.code, message: finalOutcome.message };
 			} else if (
 				kind === "prompt" &&
@@ -1100,7 +1101,7 @@ export function createKindAwareReconciliation(
 						hydrated = {
 							...rest,
 							...diagnosticField,
-							...(record.error === undefined ? {} : { error: sanitizeDurablePromptFailure(record.error) }),
+							...(record.error === undefined ? {} : { error: sanitizePromptFailureRecord(record.error) }),
 							outcome: safeOutcome(record.outcome),
 							pendingOutcome: safeOutcome(record.pendingOutcome),
 						};

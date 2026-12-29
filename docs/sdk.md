@@ -628,9 +628,14 @@ execution may retain a partial `present` receipt. Legacy version-1 reconciliatio
 records lack this additive field and project `unknown`.
 
 A submission whose preflight is rejected or cancelled, including by the requester
-connection closing, reports `failed` with `receiptState: "missing"`: it never ran and was
-not recorded. A `model_not_selected` refusal is the exception: it leaves no record, and
-the same `clientRef` can be submitted again. When another process holds the session under
+connection closing, reports `failed` with `receiptState: "missing"`: it never ran and leaves
+no durable prompt execution record. The host's transient preflight admission ledger may
+still retain a query-visible non-admission for that `clientRef` (`status: "failed"`,
+`error.admitted: false`) until the same `clientRef` is admitted again or the host restarts;
+that transient failure is not a durable prompt record. A `model_not_selected` refusal follows
+the same contract: `turn.result` can report the failed preflight result with
+`error.admitted: false`, while the reservation is released so the same `clientRef` can be
+submitted again on retry. When another process holds the session under
 enforced [session ownership](./session-ownership.md), a turn is refused with
 `live_session` and the holder's details. An accepted prompt whose continuation is refused
 because its model is no longer available with the provider's current configuration fails
@@ -714,6 +719,50 @@ with `turn.result` and `kind: "skill"`; `skill.invoke_status` remains a legacy s
 alias that injects the same `kind`. Kind-scoped indexes mean prompt and skill `clientRef`
 values never collide. Skill records use the same capacity and retention limits, but an
 active skill record at restart settles with `error.code = process_restart`.
+
+### Harness prompt correlation contract
+
+The harness control plane requires the host capability `turn_prompt_correlation_v1` in the SDK hello
+`capabilities` list before dispatching a prompt. A compatible host must provide the minimum contract:
+
+- `turn.prompt` accepts `clientRef` and returns `{ accepted: true, commandId, turnId?, clientRef }`.
+  `clientRef` is the correlation identity for one logical prompt (`turn.result`); `turn.prompt` is
+  ordered and non-idempotent, so it is not an idempotency key. The host rejects a repeated `clientRef`
+  while the retained record still exists, and reusing the value after terminal-record eviction may
+  admit another prompt. `commandId` is host-assigned and is never assumed equal to `clientRef`.
+- Live `agent_start` (and terminal) lifecycle frames for that invocation carry the accepted
+  `commandId`. An uncorrelated host-originated turn or a start frame without that exact `commandId`
+  never counts as platform acceptance, including when the prompt ACK succeeded.
+- `turn.result` with `{ kind: "prompt", clientRef }` returns the durable host prompt record
+  (`admitted`, `accepted`, `in_flight`, `terminal_ok`, `failed`, or `unknown`) so a replacement harness
+  owner can reconcile after owner loss or SDK reconnection. `admitted` carries the host-generated
+  command identity for preflight-in-progress submissions.
+
+Before sending, the owner publishes a crash-durable dispatch intent containing only the target session,
+`clientRef`, and prompt digest (never prompt text): the staged file is synced before its atomic rename, and on
+platforms with directory fsync the containing directory is synced before the prompt is sent; if that
+directory-entry barrier cannot be completed (for example, a mode 0300 directory that cannot be opened
+for fsync), dispatch fails closed before the host receives the prompt. A pending dispatch record observed
+as `admitted` while preflight is still running may persist the host correlation
+(`commandId`/`turnId`) before the ACK; it remains fenced as pending, not accepted. Acknowledged state
+(the `acknowledged` phase and `promptCommandId`) is written only after the ACK. Session state written
+before the durable-intent schema
+version (v1 and v2) without an intent is treated as ambiguous and fenced at startup rather than allowing a
+duplicate dispatch. If the owner terminates after host execution but before that write, or the host returns an
+`unknown` result, the replacement owner refuses a second dispatch and records an unresolved
+`dispatch-outcome-unknown` blocker instead of retrying work whose first execution cannot be proven or
+fabricating completion. Explicit pre-admission refusals clear the invocation's own intent so the request
+remains retryable. Known pre-acceptance host rejections (including `busy`) are published with
+`admitted: false` on both the control response and `turn.result`; a synchronous SDK send failure
+before frame handoff is also marked `admitted: false`. Only proven non-admission clears the matching
+intent; failures after frame handoff and ambiguous outcomes remain fenced as uncertain. A legacy
+schema-v1 `started` session is exempted from the ambiguous-dispatch fence only when recovery persisted
+a durable `ownerNeverStarted` proof (no lease, endpoint, owner-run evidence, dispatch intent, or prompt
+identity); other ambiguous v1 states remain fenced. Both the SDK-only Bun host and the native
+notifications host advertise `turn_prompt_correlation_v1` (the native host advertises it only while a
+live raw-frame consumer is attached). Hosts without the capability are rejected
+before dispatch when capability evidence is available. Acknowledged dispatches are reconciled again after transport reconnect, while correlated
+`agent_failed` diagnostics retain the fence until the actual `agent_end` terminal boundary.
 
 ### Correlated steer acknowledgement (Q31)
 

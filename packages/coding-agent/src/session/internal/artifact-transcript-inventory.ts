@@ -61,6 +61,22 @@ function validRecord(record: Record<string, unknown>, first: boolean, sessionId:
 	return hasStrictSessionSchema([record as unknown as FileEntry]);
 }
 
+export function captureInventoryTranscript(store: ManagedSessionDescendantStore, name: string, sessionId: string) {
+	if (
+		typeof sessionId !== "string" ||
+		!sessionId ||
+		typeof name !== "string" ||
+		!name.isWellFormed() ||
+		!isSessionTranscriptFileName(name) ||
+		/[\\/:\0]/.test(name)
+	)
+		throw new Error("invalid_artifact_transcript");
+	const descriptor = store.captureArtifactDescriptor(name);
+	if (descriptor?.nlink !== 1n || !Number.isSafeInteger(descriptor.size) || descriptor.size <= 0)
+		throw new Error("invalid_artifact_transcript");
+	return descriptor;
+}
+
 /**
  * Offline, with writers and GC stopped. Inspect raw records (including inactive branches
  * and superseded patches) in one authorized current-format managed transcript. Mentions
@@ -74,17 +90,7 @@ export async function inventoryArtifactTranscript(
 	signal?: AbortSignal,
 ): Promise<ArtifactTranscriptInventory> {
 	signal?.throwIfAborted();
-	if (
-		typeof sessionId !== "string" ||
-		!sessionId ||
-		!name.isWellFormed() ||
-		!isSessionTranscriptFileName(name) ||
-		/[\\/:\0]/.test(name)
-	)
-		throw new Error("invalid_artifact_transcript");
-	const descriptor = store.captureArtifactDescriptor(name);
-	if (descriptor?.nlink !== 1n || !Number.isSafeInteger(descriptor.size) || descriptor.size <= 0)
-		throw new Error("invalid_artifact_transcript");
+	const descriptor = captureInventoryTranscript(store, name, sessionId);
 	const inventory: ArtifactTranscriptInventory = { recordCount: 0, mentionCount: 0, highestMentionedId: null };
 	const consumer = createBoundedLineChunkConsumer((start, line) => {
 		let record: unknown;
