@@ -102,6 +102,13 @@ describe("contribution prep", () => {
 		expect(JSON.parse(outer.payload)).toEqual({ SEARCHAPI_API_KEY: "[REDACTED_SECRET]" });
 	});
 
+	it("redacts SerpApi credentials in quoted and unquoted assignments", () => {
+		const input = 'SERPAPI_API_KEY=example-value\n{"SERPAPI_API_KEY":"example-value"}';
+		expect(redactContributionPrepText(input, process.cwd())).toBe(
+			'SERPAPI_API_KEY=[REDACTED_SECRET]\n{"SERPAPI_API_KEY":"[REDACTED_SECRET]"}',
+		);
+	});
+
 	it("redacts every supported GitHub token prefix without changing near-misses", () => {
 		const tokens = [
 			"ghp_abcdefghijklmnopqrstuvwxyz123456",

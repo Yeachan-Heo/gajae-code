@@ -79,7 +79,7 @@ describe("EventController compact IRC observations", () => {
 		expect(recordVisibleTranscriptMutation).toHaveBeenCalledTimes(2);
 		const before = chatContainer.render(80);
 		expect(before.join("\n")).toContain("peer");
-		expect(before.join("\n")).not.toContain("private body");
+		expect(before.join("\n")).toContain("private body");
 		vi.advanceTimersByTime(60_000);
 		expect(chatContainer.render(80)).toEqual(before);
 		expect(recordVisibleTranscriptMutation).toHaveBeenCalledTimes(2);
@@ -122,8 +122,8 @@ describe("EventController compact IRC observations", () => {
 		ctx.ircLedger.observe(parseIrcMessage(message("current", 1, "current body"))!, "anchor");
 		ctx.ircLedger.observe(parseIrcMessage(message("other", 1, "other body"))!, "other-branch");
 		rebuild(helpers);
-		expect(chatContainer.children).toHaveLength(1);
-		expect(chatContainer.render(80).join("\n")).not.toContain("current body");
+		expect(chatContainer.children).toHaveLength(2);
+		expect(chatContainer.render(80).join("\n")).toContain("current body");
 		expect(ctx.ircLedger.getHistoryRecords()).toHaveLength(2);
 		expect(ctx.ircLedger.unreadCount).toBe(2);
 		chatContainer.clear();

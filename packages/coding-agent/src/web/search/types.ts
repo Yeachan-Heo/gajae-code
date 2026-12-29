@@ -29,6 +29,7 @@ export type SearchProviderId =
 	| "contextdev"
 	| "tinyfish"
 	| "searchapi"
+	| "serpapi"
 	| "webrouter"
 	| "openai-compatible";
 
@@ -84,6 +85,7 @@ export const CONFIGURABLE_SEARCH_PROVIDER_IDS = [
 	"contextdev",
 	"tinyfish",
 	"searchapi",
+	"serpapi",
 	"webrouter",
 ] as const satisfies readonly SearchProviderId[];
 

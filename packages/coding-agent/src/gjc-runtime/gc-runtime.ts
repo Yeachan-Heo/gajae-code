@@ -33,6 +33,7 @@ import { SessionIndex } from "../sdk/broker/session-index";
 import { UnsupportedStateVersionError } from "../sdk/broker/state-version";
 import { type ManagedScope, resolveManagedScope } from "../sdk/session-readonly/scope";
 import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
+import { artifactFileId } from "../session/artifact-filename";
 import {
 	BLOB_REFERENCE_MAX_LENGTH,
 	type CanonicalBlobEntry,
@@ -749,7 +750,9 @@ export function gcHelpText(): string {
 		"reports reclaimable bytes per surface. Live, referenced, permission-denied or",
 		"otherwise ambiguous state is always KEPT and the report says why. Session tool",
 		"artifacts (`*.<tool>.log`, `.artifact-id-*`, evicted output) are reported per",
-		"family. Managed worktrees under ~/.gjc/wt are never touched.",
+		"family. A surviving session keeps its highest ID claim, any higher legacy",
+		"payload at the allocation ceiling, and ambiguous or out-of-range IDs.",
+		"Managed worktrees under ~/.gjc/wt are never touched.",
 		"",
 	].join("\n");
 }
@@ -1938,22 +1941,49 @@ function countGcDiskArtifactFamily(families: Map<string, GcDiskFamilyUsage>, nam
 	usage.bytes += bytes;
 }
 
-/** A reopened ArtifactManager derives its next ID from claims and logs. Keep one
- * claim as a floor without pinning any payload (including older claimless logs). */
-function highestArtifactClaim(entries: Dirent[]): Dirent | undefined {
-	let highest: Dirent | undefined;
-	let maxId = -1;
+/** Preserve the observed allocation floor, not a proof of historical issuance.
+ * Older publishers could leave payloads above every claim. Until a claim covers
+ * the highest visible ID, deleting its last name would let a reopen reuse it.
+ * Lookup compares spellings, so never resolve ambiguity by pruning one peer. */
+function artifactRetentionReasons(entries: Dirent[]): Map<Dirent, string> {
+	const keep = new Map<Dirent, string>();
+	const firstPayload = new Map<string, Dirent>();
+	let highestClaim: Dirent | undefined;
+	let claimId = -1;
+	let payloadId = -1;
 	for (const entry of entries) {
+		const spelling = artifactFileId(entry.name);
+		const digits = spelling ?? /^\.artifact-id-(\d+)$/.exec(entry.name)?.[1];
+		if (digits === undefined) continue;
+		const id = Number(digits);
+		if (!Number.isSafeInteger(id)) {
+			keep.set(entry, "artifact_id_out_of_range");
+			continue;
+		}
+		if (spelling !== undefined) {
+			// Even a non-regular peer affects lookup, but cannot stand in for
+			// a regular file when determining the allocation floor.
+			const peer = firstPayload.get(spelling);
+			if (peer) {
+				keep.set(peer, "artifact_id_ambiguous");
+				keep.set(entry, "artifact_id_ambiguous");
+			} else firstPayload.set(spelling, entry);
+		}
 		if (!entry.isFile() || entry.isSymbolicLink()) continue;
-		const match = /^\.artifact-id-(\d+)$/.exec(entry.name);
-		if (!match) continue;
-		const id = Number(match[1]);
-		if (Number.isSafeInteger(id) && id > maxId) {
-			highest = entry;
-			maxId = id;
+		if (spelling !== undefined) {
+			payloadId = Math.max(payloadId, id);
+		} else if (id > claimId) {
+			claimId = id;
+			highestClaim = entry;
 		}
 	}
-	return highest;
+	if (highestClaim) keep.set(highestClaim, "artifact_id_high_water_mark");
+	if (payloadId > claimId) {
+		for (const [spelling, entry] of firstPayload) {
+			if (Number(spelling) === payloadId && !keep.has(entry)) keep.set(entry, "artifact_id_high_water_mark");
+		}
+	}
+	return keep;
 }
 
 /**
@@ -2050,12 +2080,13 @@ async function runGcDiskArtifacts(input: {
 							? "most_recent_resumable_session"
 							: undefined;
 
-				const claimFloor = retained === undefined ? highestArtifactClaim(entries) : undefined;
+				// Do not select a winner from a partial view or build an unbounded ID map.
+				if (entries.length > GC_DISK_MAX_WALK_ENTRIES - surface.records.length) {
+					errors.push({ surface: "artifacts", scope: directory, message: "artifact_walk_capped" });
+					continue;
+				}
+				const keep = retained === undefined ? artifactRetentionReasons(entries) : undefined;
 				for (const entry of entries) {
-					if (surface.records.length >= GC_DISK_MAX_WALK_ENTRIES) {
-						errors.push({ surface: "artifacts", scope: directory, message: "artifact_walk_capped" });
-						break;
-					}
 					const target = path.join(directory, entry.name);
 					const record: GcDiskRecord = {
 						surface: "artifacts",
@@ -2110,12 +2141,17 @@ async function runGcDiskArtifacts(input: {
 						}
 						continue;
 					}
-					if (entry === claimFloor) {
-						record.reason = "artifact_id_high_water_mark";
+					const reason = keep?.get(entry);
+					if (reason && entry.name.startsWith(".artifact-id-")) {
+						record.reason = reason;
 						continue;
 					}
 					if (now - stat.mtimeMs < GC_DISK_BLOB_GRACE_MS) {
 						record.reason = "within_write_grace_window";
+						continue;
+					}
+					if (reason) {
+						record.reason = reason;
 						continue;
 					}
 					record.action = "would_reclaim";
