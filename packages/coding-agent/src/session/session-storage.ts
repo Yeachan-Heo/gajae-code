@@ -4680,11 +4680,8 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				const directory = path.dirname(sessionPath);
 				for (const name of fs.readdirSync(directory)) {
 					const candidate = path.join(directory, name);
-					if (
-						!candidate.startsWith(`${sessionPath}.spill.`) ||
-						!isDerivedSessionMemoryFile(candidate, sessionPath)
-					)
-						continue;
+					// This matcher folds case on Windows, where the caller may spell the path differently.
+					if (!isDerivedSessionMemoryFile(candidate, sessionPath)) continue;
 					const identity = captureRegularFileIdentity(candidate);
 					if (identity)
 						spills.push({
