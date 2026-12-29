@@ -337,6 +337,8 @@ a cancellation request is not proof that extension work was cleaned up.
 
 For a successful captured fork, `manager.getForkPublication()` returns the staged writer's original `ForkPublication` (final file, session ID, managed flag and file identity), or `undefined` without file-backed writer evidence. The result is a copy, not a fresh stat. Appends and replacements do not update it. Switching to another session discards it; reopening a transcript does not recreate it. It is not authorization to delete a transcript or its artifacts.
 
+When branching from a captured fork, a committed file-backed successor gets its own writer receipt. A branch before the first turn may instead reserve a path without creating a transcript. `hasUnpublishedForkReservation()` distinguishes that state from a failed write. After releasing the manager, `discardReservedForkArtifacts()` removes only the original empty local artifact tree of a never-attempted reservation. It never removes a transcript that appeared at that path.
+
 ## Session manager behavior (persistent vs in-memory)
 
 `AgentSession` always uses a `SessionManager`; behavior depends on which factory you use.
