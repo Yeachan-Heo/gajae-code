@@ -938,6 +938,12 @@ function verifyBlobFileSync(hash: string, blobPath: string): Buffer {
 	return data;
 }
 
+async function verifyBlobFile(hash: string, blobPath: string): Promise<Buffer> {
+	const data = await fsp.readFile(blobPath);
+	verifyBlobBytesSync(hash, blobPath, data);
+	return data;
+}
+
 function isTrustedResidentCacheBlobDescriptor(stat: fs.Stats, uid: number): boolean {
 	return stat.isFile() && stat.uid === uid && hasOwnerOnlyMode(stat.mode);
 }
@@ -1089,6 +1095,135 @@ function putResidentCacheBlobSync(dir: string, data: Buffer): BlobPutResult {
 	return makeBlobPutResult(hash, blobPath);
 }
 
+function installImmutableBlobSync(dir: string, data: Buffer): CheckedBlobPutResult {
+	const hash = sha256Hex(data);
+	const blobPath = path.join(dir, hash);
+	const result = makeBlobPutResult(hash, blobPath, data.byteLength);
+	fs.mkdirSync(dir, { recursive: true, mode: BLOB_DIR_MODE });
+
+	if (fs.existsSync(blobPath)) {
+		verifyBlobFileSync(hash, blobPath);
+		return result;
+	}
+
+	const tempPath = uniqueTempBlobPath(dir, hash);
+	try {
+		const fd = fs.openSync(tempPath, "wx", BLOB_FILE_MODE);
+		try {
+			fs.writeFileSync(fd, data);
+			fs.fsyncSync(fd);
+		} finally {
+			fs.closeSync(fd);
+		}
+
+		try {
+			fs.linkSync(tempPath, blobPath);
+		} catch (err) {
+			if (isEnoent(err)) throw err;
+			const code = typeof err === "object" && err !== null && "code" in err ? err.code : undefined;
+			if (code === "EEXIST") {
+				verifyBlobFileSync(hash, blobPath);
+				return result;
+			}
+			if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP") {
+				// Hard links unsupported (e.g. cross-device / some network FS). Use an
+				// EXCLUSIVE copy so a concurrently installed winner is never overwritten;
+				// verify it by hash on EEXIST instead of clobbering it.
+				try {
+					fs.copyFileSync(tempPath, blobPath, fs.constants.COPYFILE_EXCL);
+					// The temp was fsync'd before install, but copyFileSync creates a
+					// fresh destination whose bytes are not yet durable — fsync it so the
+					// durable-install contract holds on hard-link-unsupported paths too.
+					fsyncFileBestEffortSync(blobPath);
+				} catch (copyErr) {
+					const copyCode =
+						typeof copyErr === "object" && copyErr !== null && "code" in copyErr ? copyErr.code : undefined;
+					if (copyCode === "EEXIST") {
+						verifyBlobFileSync(hash, blobPath);
+						return result;
+					}
+					throw copyErr;
+				}
+			} else {
+				throw err;
+			}
+		}
+
+		verifyBlobFileSync(hash, blobPath);
+		fsyncDirBestEffortSync(dir);
+		return result;
+	} finally {
+		try {
+			fs.unlinkSync(tempPath);
+		} catch {
+			// Best-effort temp cleanup: never mask the primary result or throw.
+		}
+	}
+}
+
+async function installImmutableBlob(dir: string, data: Buffer): Promise<CheckedBlobPutResult> {
+	const hash = sha256Hex(data);
+	const blobPath = path.join(dir, hash);
+	const result = makeBlobPutResult(hash, blobPath, data.byteLength);
+	await fsp.mkdir(dir, { recursive: true, mode: BLOB_DIR_MODE });
+
+	try {
+		await verifyBlobFile(hash, blobPath);
+		return result;
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+
+	const tempPath = uniqueTempBlobPath(dir, hash);
+	try {
+		const handle = await fsp.open(tempPath, "wx", BLOB_FILE_MODE);
+		try {
+			await handle.writeFile(data);
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+
+		try {
+			await fsp.link(tempPath, blobPath);
+		} catch (err) {
+			if (isEnoent(err)) throw err;
+			const code = errorCode(err);
+			if (code === "EEXIST") {
+				await verifyBlobFile(hash, blobPath);
+				return result;
+			}
+			if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP") {
+				// Hard links unsupported (e.g. cross-device / some network FS). Use an
+				// EXCLUSIVE copy so a concurrently installed winner is never overwritten;
+				// verify it by hash on EEXIST instead of clobbering it.
+				try {
+					await fsp.copyFile(tempPath, blobPath, fs.constants.COPYFILE_EXCL);
+					fsyncFileBestEffortSync(blobPath);
+				} catch (copyErr) {
+					if (errorCode(copyErr) === "EEXIST") {
+						await verifyBlobFile(hash, blobPath);
+						return result;
+					}
+					throw copyErr;
+				}
+			} else {
+				throw err;
+			}
+		}
+
+		await verifyBlobFile(hash, blobPath);
+		fsyncDirBestEffortSync(dir);
+		return result;
+	} finally {
+		try {
+			await fsp.unlink(tempPath);
+		} catch {
+			// Best-effort temp cleanup: never mask the primary result or throw.
+		}
+	}
+}
+
 /**
  * Content-addressed blob store for externalizing large binary data (images) from session JSONL files.
  *
@@ -1100,48 +1235,24 @@ export class BlobStore {
 	constructor(readonly dir: string) {}
 
 	/**
-	 * Write binary data to the blob store.
+	 * Write binary data to the blob store, reusing an already-verified existing blob
+	 * without opening it for writing.
 	 * @returns SHA-256 hex hash of the data
 	 */
 	async put(data: Buffer): Promise<BlobPutResult> {
-		const hash = new Bun.SHA256().update(data).digest("hex");
-		const blobPath = path.join(this.dir, hash);
-		const result = {
-			hash,
-			path: blobPath,
-			get ref() {
-				return `${BLOB_PREFIX}${hash}`;
-			},
-		};
-
-		// Create the blob directory 0700 and the file 0600 at creation, mirroring
-		// putSync/putImmutableSync. The previous Bun.write let the parent dir be
-		// created with the process umask (e.g. 0755) and the file at 0644 before a
-		// follow-up chmod, violating the owner-only contract above and leaving a
-		// group/other-readable window a managed-tree snapshot fails closed on.
-		await fsp.mkdir(this.dir, { recursive: true, mode: BLOB_DIR_MODE });
-		await fsp.writeFile(blobPath, data, { mode: BLOB_FILE_MODE });
-		return result;
+		const result = await installImmutableBlob(this.dir, data);
+		return makeBlobPutResult(result.hash, result.path);
 	}
 
 	/**
 	 * Synchronous variant of {@link put}. Use on persistence hot paths where the caller
 	 * cannot afford the microtask hops of the async version (e.g. OOM-safe session writes).
+	 * Reuses an already-verified existing blob without opening it for writing.
 	 * Returns once the bytes are in the kernel page cache.
 	 */
 	putSync(data: Buffer, _ownership?: typeof TAKE_BLOB_BUFFER_OWNERSHIP): BlobPutResult {
-		const hash = new Bun.SHA256().update(data).digest("hex");
-		const blobPath = path.join(this.dir, hash);
-		const result = {
-			hash,
-			path: blobPath,
-			get ref() {
-				return `${BLOB_PREFIX}${hash}`;
-			},
-		};
-		fs.mkdirSync(this.dir, { recursive: true, mode: BLOB_DIR_MODE });
-		fs.writeFileSync(blobPath, data, { mode: BLOB_FILE_MODE });
-		return result;
+		const result = installImmutableBlobSync(this.dir, data);
+		return makeBlobPutResult(result.hash, result.path);
 	}
 
 	/**
@@ -1161,69 +1272,7 @@ export class BlobStore {
 	 * {@link BlobCorruptError}; it is never silently overwritten or trusted.
 	 */
 	putImmutableSync(data: Buffer): CheckedBlobPutResult {
-		const hash = sha256Hex(data);
-		const blobPath = path.join(this.dir, hash);
-		const result = makeBlobPutResult(hash, blobPath, data.byteLength);
-		fs.mkdirSync(this.dir, { recursive: true, mode: BLOB_DIR_MODE });
-
-		if (fs.existsSync(blobPath)) {
-			verifyBlobFileSync(hash, blobPath);
-			return result;
-		}
-
-		const tempPath = uniqueTempBlobPath(this.dir, hash);
-		try {
-			const fd = fs.openSync(tempPath, "wx", BLOB_FILE_MODE);
-			try {
-				fs.writeFileSync(fd, data);
-				fs.fsyncSync(fd);
-			} finally {
-				fs.closeSync(fd);
-			}
-
-			try {
-				fs.linkSync(tempPath, blobPath);
-			} catch (err) {
-				if (isEnoent(err)) throw err;
-				const code = typeof err === "object" && err !== null && "code" in err ? err.code : undefined;
-				if (code === "EEXIST") {
-					verifyBlobFileSync(hash, blobPath);
-					return result;
-				}
-				if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP") {
-					// Hard links unsupported (e.g. cross-device / some network FS). Use an
-					// EXCLUSIVE copy so a concurrently installed winner is never overwritten;
-					// verify it by hash on EEXIST instead of clobbering it.
-					try {
-						fs.copyFileSync(tempPath, blobPath, fs.constants.COPYFILE_EXCL);
-						// The temp was fsync'd before install, but copyFileSync creates a
-						// fresh destination whose bytes are not yet durable — fsync it so the
-						// durable-install contract holds on hard-link-unsupported paths too.
-						fsyncFileBestEffortSync(blobPath);
-					} catch (copyErr) {
-						const copyCode =
-							typeof copyErr === "object" && copyErr !== null && "code" in copyErr ? copyErr.code : undefined;
-						if (copyCode === "EEXIST") {
-							verifyBlobFileSync(hash, blobPath);
-							return result;
-						}
-						throw copyErr;
-					}
-				} else {
-					throw err;
-				}
-			}
-
-			verifyBlobFileSync(hash, blobPath);
-			fsyncDirBestEffortSync(this.dir);
-			return result;
-		} finally {
-			try {
-				fs.unlinkSync(tempPath);
-			} catch {
-				// Best-effort temp cleanup: never mask the primary result or throw.
-			}
-		}
+		return installImmutableBlobSync(this.dir, data);
 	}
 
 	/** Read blob by hash, returns Buffer or null if not found. */

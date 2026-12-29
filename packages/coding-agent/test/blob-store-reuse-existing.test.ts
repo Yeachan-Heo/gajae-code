@@ -1,0 +1,230 @@
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { BlobCorruptError, BlobStore } from "@gajae-code/coding-agent/session/blob-store";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-blob-reuse-"));
+	tempDirs.push(dir);
+	return dir;
+}
+
+function sha256Hex(data: Buffer): string {
+	return new Bun.SHA256().update(data).digest("hex");
+}
+
+function ebusyError(): NodeJS.ErrnoException {
+	const error = new Error("EBUSY: resource busy or locked") as NodeJS.ErrnoException;
+	error.code = "EBUSY";
+	error.syscall = "open";
+	return error;
+}
+
+function precreateBlob(dir: string, data: Buffer): string {
+	const hash = sha256Hex(data);
+	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+	const blobPath = path.join(dir, hash);
+	fs.writeFileSync(blobPath, data, { mode: 0o600 });
+	// Pin an old mtime so any rewrite is observable even within the same millisecond.
+	const oldTime = new Date(1_000_000);
+	fs.utimesSync(blobPath, oldTime, oldTime);
+	return blobPath;
+}
+
+afterEach(() => {
+	for (const dir of tempDirs.splice(0)) {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+describe("BlobStore reuses an existing valid blob without writing", () => {
+	it("putSync skips the write (EBUSY-like failure never occurs) and preserves the existing file", () => {
+		const dir = makeTempDir();
+		const store = new BlobStore(dir);
+		const data = Buffer.from("existing image bytes", "utf8");
+		const hash = sha256Hex(data);
+		const blobPath = precreateBlob(dir, data);
+		const beforeStat = fs.statSync(blobPath);
+
+		const writeSyncSpy = spyOn(fs, "writeFileSync").mockImplementation(() => {
+			throw ebusyError();
+		});
+		try {
+			const result = store.putSync(Buffer.from(data));
+
+			expect(result.hash).toBe(hash);
+			expect(result.path).toBe(blobPath);
+			expect(result.ref).toBe(`blob:sha256:${hash}`);
+			expect(writeSyncSpy).not.toHaveBeenCalled();
+			expect(fs.statSync(blobPath).mtimeMs).toBe(beforeStat.mtimeMs);
+			expect(fs.readFileSync(blobPath).equals(data)).toBe(true);
+		} finally {
+			writeSyncSpy.mockRestore();
+		}
+	});
+
+	it("async put skips the write (EBUSY-like failure never occurs) and preserves the existing file", async () => {
+		const dir = makeTempDir();
+		const store = new BlobStore(dir);
+		const data = Buffer.from("existing async image bytes", "utf8");
+		const hash = sha256Hex(data);
+		const blobPath = precreateBlob(dir, data);
+		const beforeStat = fs.statSync(blobPath);
+
+		const writeAsyncSpy = spyOn(fsp, "writeFile").mockImplementation(async () => {
+			throw ebusyError();
+		});
+		const writeSyncSpy = spyOn(fs, "writeFileSync").mockImplementation(() => {
+			throw ebusyError();
+		});
+		try {
+			const result = await store.put(Buffer.from(data));
+
+			expect(result.hash).toBe(hash);
+			expect(result.path).toBe(blobPath);
+			expect(result.ref).toBe(`blob:sha256:${hash}`);
+			expect(writeAsyncSpy).not.toHaveBeenCalled();
+			expect(writeSyncSpy).not.toHaveBeenCalled();
+			expect(fs.statSync(blobPath).mtimeMs).toBe(beforeStat.mtimeMs);
+			expect(fs.readFileSync(blobPath).equals(data)).toBe(true);
+		} finally {
+			writeSyncSpy.mockRestore();
+			writeAsyncSpy.mockRestore();
+		}
+	});
+
+	it("putOwnedSync reuses the existing valid blob too", () => {
+		const dir = makeTempDir();
+		const store = new BlobStore(dir);
+		const data = Buffer.from("owned existing bytes", "utf8");
+		const hash = sha256Hex(data);
+		const blobPath = precreateBlob(dir, data);
+		const beforeStat = fs.statSync(blobPath);
+
+		const writeSyncSpy = spyOn(fs, "writeFileSync").mockImplementation(() => {
+			throw ebusyError();
+		});
+		try {
+			const result = store.putOwnedSync(Buffer.from(data));
+			expect(result.hash).toBe(hash);
+			expect(writeSyncSpy).not.toHaveBeenCalled();
+			expect(fs.statSync(blobPath).mtimeMs).toBe(beforeStat.mtimeMs);
+		} finally {
+			writeSyncSpy.mockRestore();
+		}
+	});
+});
+
+describe("BlobStore reports a corrupt existing blob without overwriting it", () => {
+	it("putSync throws BlobCorruptError and leaves the corrupt file untouched", () => {
+		const dir = makeTempDir();
+		const store = new BlobStore(dir);
+		const data = Buffer.from("abc", "utf8");
+		const hash = sha256Hex(data);
+		const blobPath = path.join(dir, hash);
+		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		fs.writeFileSync(blobPath, Buffer.from("xyz", "utf8"), { mode: 0o600 });
+		const corruptBytes = fs.readFileSync(blobPath);
+		const beforeStat = fs.statSync(blobPath);
+
+		expect(() => store.putSync(data)).toThrow(BlobCorruptError);
+		expect(fs.readFileSync(blobPath).equals(corruptBytes)).toBe(true);
+		expect(fs.statSync(blobPath).mtimeMs).toBe(beforeStat.mtimeMs);
+	});
+
+	it("async put rejects with BlobCorruptError and leaves the corrupt file untouched", async () => {
+		const dir = makeTempDir();
+		const store = new BlobStore(dir);
+		const data = Buffer.from("abc", "utf8");
+		const hash = sha256Hex(data);
+		const blobPath = path.join(dir, hash);
+		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		fs.writeFileSync(blobPath, Buffer.from("xyz", "utf8"), { mode: 0o600 });
+		const corruptBytes = fs.readFileSync(blobPath);
+		const beforeStat = fs.statSync(blobPath);
+
+		await expect(store.put(data)).rejects.toThrow(BlobCorruptError);
+		expect(fs.readFileSync(blobPath).equals(corruptBytes)).toBe(true);
+		expect(fs.statSync(blobPath).mtimeMs).toBe(beforeStat.mtimeMs);
+	});
+});
+
+describe("BlobStore still creates new blobs", () => {
+	it("putSync creates the directory, blob, and put result for new data", () => {
+		const dir = path.join(makeTempDir(), "blobs");
+		const store = new BlobStore(dir);
+		const data = Buffer.from("brand new sync bytes", "utf8");
+		const hash = sha256Hex(data);
+
+		const result = store.putSync(data);
+		const blobPath = path.join(dir, hash);
+
+		expect(result.hash).toBe(hash);
+		expect(result.path).toBe(blobPath);
+		expect(result.ref).toBe(`blob:sha256:${hash}`);
+		expect(fs.readFileSync(blobPath).equals(data)).toBe(true);
+		expect(fs.readdirSync(dir)).toEqual([hash]);
+		expect(store.getCheckedSync(hash)?.equals(data)).toBe(true);
+	});
+
+	it("async put creates the directory, blob, and put result for new data", async () => {
+		const dir = path.join(makeTempDir(), "blobs");
+		const store = new BlobStore(dir);
+		const data = Buffer.from("brand new async bytes", "utf8");
+		const hash = sha256Hex(data);
+
+		const result = await store.put(data);
+		const blobPath = path.join(dir, hash);
+
+		expect(result.hash).toBe(hash);
+		expect(result.path).toBe(blobPath);
+		expect(result.ref).toBe(`blob:sha256:${hash}`);
+		expect(fs.readFileSync(blobPath).equals(data)).toBe(true);
+		expect(fs.readdirSync(dir)).toEqual([hash]);
+		expect((await store.getChecked(hash))?.equals(data)).toBe(true);
+	});
+
+	it("async put falls back to an exclusive copy when hard links are unsupported", async () => {
+		const dir = makeTempDir();
+		const store = new BlobStore(dir);
+		const data = Buffer.from("fallback async bytes", "utf8");
+		const hash = sha256Hex(data);
+
+		const linkSpy = spyOn(fsp, "link").mockImplementation(async () => {
+			const error = new Error("operation not supported") as NodeJS.ErrnoException;
+			error.code = "ENOTSUP";
+			throw error;
+		});
+		const copySpy = spyOn(fsp, "copyFile");
+		try {
+			const result = await store.put(data);
+			expect(result.hash).toBe(hash);
+			expect(fs.readFileSync(path.join(dir, hash)).equals(data)).toBe(true);
+			expect(copySpy.mock.calls.length).toBeGreaterThan(0);
+			for (const call of copySpy.mock.calls) {
+				expect(call[2]).toBe(fs.constants.COPYFILE_EXCL);
+			}
+			expect(fs.readdirSync(dir)).toEqual([hash]);
+		} finally {
+			copySpy.mockRestore();
+			linkSpy.mockRestore();
+		}
+	});
+
+	it("putSync and put reuse the same existing blob on repeated calls", async () => {
+		const dir = makeTempDir();
+		const store = new BlobStore(dir);
+		const data = Buffer.from("repeat bytes", "utf8");
+		const blobPath = precreateBlob(dir, data);
+		const beforeStat = fs.statSync(blobPath);
+
+		expect(store.putSync(data).hash).toBe(sha256Hex(data));
+		expect(store.putOwnedSync(data).hash).toBe(sha256Hex(data));
+		expect((await store.put(data)).hash).toBe(sha256Hex(data));
+		expect(fs.statSync(blobPath).mtimeMs).toBe(beforeStat.mtimeMs);
+	});
+});
