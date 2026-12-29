@@ -729,6 +729,169 @@ describe("notification opt-out suppression (#8383)", () => {
 		);
 	}, 30_000);
 
+	test("in-flight transcript query resolving after live opt-out does not leak to a notification router", async () => {
+		await withNotificationEnv(
+			{ GJC_NOTIFICATIONS: "0", GJC_NOTIFY: undefined, GJC_NOTIFICATIONS_TOKEN: undefined },
+			async () => {
+				const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-optout-inflight-q02-"));
+				tempDirs.push(cwd);
+				const agentDir = path.join(cwd, ".gjc", "agent");
+				const cleanup = await createNotificationFixtureRoot(cwd, agentDir);
+				const settings = isolatedNotificationSettings(agentDir, {
+					"notifications.enabled": true,
+					"notifications.telegram.enabled": true,
+					"notifications.telegram.botToken": BOT_TOKEN,
+					"notifications.telegram.chatId": "42",
+				});
+				const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void> | void>();
+				const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
+				const api = {
+					on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) => {
+						handlers.set(event, handler);
+					},
+					registerCommand: (name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) => {
+						commands.set(name, command);
+					},
+					sendUserMessage: () => {},
+				} as unknown as ExtensionAPI;
+				const controller = new NotificationSessionController({
+					eligible: true,
+					getConfig: () => getNotificationConfig(settings),
+				});
+				createNotificationsExtension(api, {
+					settings,
+					notificationsOptOut: false,
+					controller,
+					ensureTelegramDaemon: async () => "attached",
+				});
+
+				const transcriptRead = Promise.withResolvers<unknown[]>();
+				let transcriptReadStarted = false;
+				const sessionId = `optout-inflight-q02-${Date.now()}`;
+				const ctx = {
+					cwd,
+					getTranscript: () => {
+						transcriptReadStarted = true;
+						return transcriptRead.promise;
+					},
+					sessionManager: {
+						getSessionId: () => sessionId,
+						getSessionName: () => "In-flight transcript query",
+						getArtifactsDir: () => cwd,
+						getCwd: () => cwd,
+					},
+					ui: { notify: () => {} },
+				} as unknown as ExtensionContext;
+				const endpointPath = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+
+				const originalAppend = SessionIndex.prototype.append;
+				const appendBlocked = Promise.withResolvers<void>();
+				const releaseAppend = Promise.withResolvers<void>();
+				let blockOptOutAppend = false;
+				const appendSpy = spyOn(SessionIndex.prototype, "append").mockImplementation(async function (
+					this: SessionIndex,
+					event,
+					expected,
+				) {
+					if (
+						blockOptOutAppend &&
+						event.type === "host_registered" &&
+						event.sessionId === sessionId &&
+						event.notificationsOptOut === true
+					) {
+						appendBlocked.resolve();
+						await releaseAppend.promise;
+					}
+					return await originalAppend.call(this, event, expected);
+				});
+
+				let optOut: Promise<void> | undefined;
+				try {
+					await handlers.get("session_start")!({ type: "session_start" }, ctx);
+					await waitFor(() => fs.existsSync(endpointPath), 8_000, "lifecycle endpoint file");
+					await commands.get("notify")!.handler("on", ctx);
+					await waitFor(() => controller.query(ctx).running, 4_000, "notifications runtime after opt-in");
+
+					const { url, token } = readTestSdkEndpoint(endpointPath);
+					const frames: Array<Record<string, unknown>> = [];
+					const ws = new WebSocket(`${url}/?token=${encodeURIComponent(token)}`);
+					openSockets.push(ws);
+					ws.addEventListener("message", event => frames.push(JSON.parse(String((event as MessageEvent).data))));
+					await new Promise<void>((resolve, reject) => {
+						ws.addEventListener("open", () => resolve());
+						ws.addEventListener("error", () => reject(new Error("ws error")));
+					});
+					ws.send(
+						JSON.stringify({
+							type: "hello",
+							protocolVersion: 3,
+							capabilities: [NOTIFICATION_ROUTER_CAPABILITY],
+						}),
+					);
+					ws.send(
+						JSON.stringify({
+							type: "event_replay",
+							id: "router-inflight-replay",
+							sinceSeq: 0,
+							capabilities: [NOTIFICATION_ROUTER_CAPABILITY],
+						}),
+					);
+					await waitFor(
+						() =>
+							frames.some(
+								frame => frame.type === "event_replay_result" && frame.id === "router-inflight-replay",
+							),
+						4_000,
+						"notification router replay before query",
+					);
+
+					ws.send(
+						JSON.stringify({
+							type: "query_request",
+							id: "router-inflight-q02",
+							query: "Q02",
+							input: { entryId: "target" },
+						}),
+					);
+					await waitFor(() => transcriptReadStarted, 4_000, "in-flight transcript body read");
+
+					blockOptOutAppend = true;
+					optOut = commands.get("notify")!.handler("off", ctx);
+					await appendBlocked.promise;
+					await waitFor(
+						() => frames.some(frame => frame.type === "notifications_revoked"),
+						4_000,
+						"router revocation notice before persistence completes",
+					);
+
+					transcriptRead.resolve([{ id: "target", body: "secret transcript body" }]);
+					await waitFor(
+						() => frames.some(frame => frame.type === "query_response" && frame.id === "router-inflight-q02"),
+						4_000,
+						"post-revocation query response",
+					);
+					const response = frames.find(
+						frame => frame.type === "query_response" && frame.id === "router-inflight-q02",
+					) as { ok?: boolean; error?: { code?: string } } | undefined;
+					expect(response?.ok).toBe(false);
+					expect(response?.error?.code).toBe("operation_prohibited");
+					expect(JSON.stringify(frames)).not.toContain("secret transcript body");
+
+					releaseAppend.resolve();
+					await optOut;
+				} finally {
+					transcriptRead.resolve([]);
+					releaseAppend.resolve();
+					await optOut?.catch(() => undefined);
+					appendSpy.mockRestore();
+					for (const ws of openSockets.splice(0)) ws.close();
+					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
+					await cleanupFixtureRoot(cleanup).catch(() => undefined);
+				}
+			},
+		);
+	}, 30_000);
+
 	test("consent revocation fences correlated prompt frames to a legacy notification adapter", async () => {
 		await withNotificationEnv(
 			{ GJC_NOTIFICATIONS: "0", GJC_NOTIFY: undefined, GJC_NOTIFICATIONS_TOKEN: undefined },

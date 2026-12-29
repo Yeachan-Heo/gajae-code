@@ -114,6 +114,12 @@ export interface SessionSdkHostOptions extends HostEndpointAdapters {
 	connectionCapabilities?: (connectionId: string) => ReadonlySet<string> | undefined;
 	/** Replay-delivery gate for connections whose host-local notification consent is revoked. */
 	connectionEventBlocked?: (connectionId: string, kind: string) => boolean;
+	/**
+	 * Post-handler directed query-response gate. Re-checked after an admitted
+	 * query resolves so a notification adapter whose consent is revoked in flight
+	 * receives a rejection instead of the stale result.
+	 */
+	connectionQueryResponseBlocked?: (connectionId: string) => boolean;
 	/** Readiness publication mode; defaults to the stock immediate contract. */
 	readiness?: SessionReadinessMode;
 	/**
@@ -1144,8 +1150,21 @@ export class SessionSdkHost {
 				case "query_request": {
 					if (!sensitive) this.#observeRequest("query", connectionId, frame);
 					const result = await this.#options.query?.(connectionId, frame);
-					if (result !== undefined)
-						await this.#send(connectionId, { type: "query_response", ...(result as SdkFrame) });
+					if (result !== undefined) {
+						if (this.#options.connectionQueryResponseBlocked?.(connectionId) === true) {
+							await this.#send(connectionId, {
+								type: "query_response",
+								id: typeof frame.id === "string" ? frame.id : "",
+								ok: false,
+								error: {
+									code: "operation_prohibited",
+									message: "Notification adapters cannot receive query results after consent revocation.",
+								},
+							});
+						} else {
+							await this.#send(connectionId, { type: "query_response", ...(result as SdkFrame) });
+						}
+					}
 					break;
 				}
 				case "register_provider": {

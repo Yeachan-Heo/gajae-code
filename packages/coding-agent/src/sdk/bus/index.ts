@@ -9278,6 +9278,7 @@ export function createNotificationsExtension(
 			abortInheritedSeed: options.abortInheritedSeed,
 			connectionCapabilities: liveHostCapabilities,
 			connectionEventBlocked: connectionId => notificationRouterDeliveryBlocked(connectionId),
+			connectionQueryResponseBlocked: connectionId => notificationRouterDeliveryBlocked(connectionId),
 			onFrameAdmission: (connectionId, frame) => {
 				if (!notificationRouterDeliveryBlocked(connectionId)) return undefined;
 				return notificationOptOutFrame(frame as Record<string, unknown>);

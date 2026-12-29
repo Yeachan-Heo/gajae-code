@@ -8877,6 +8877,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			transport,
 			connectionEventBlocked: connectionId =>
 				notificationsOptedOut() && isNotificationAdapterConnection(runtime, connectionId),
+			connectionQueryResponseBlocked: connectionId =>
+				notificationsOptedOut() && isNotificationAdapterConnection(runtime, connectionId),
 			connectionEventFenceActive: notificationsOptedOut,
 			onBrokerRegistered: options.onBrokerRegistered,
 			allocateEventGeneration: (sessionId, floor) =>
