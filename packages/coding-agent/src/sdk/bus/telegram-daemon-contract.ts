@@ -342,7 +342,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 255 verifies the staged transcript generation before native moves.
  * Generation 256 reports model admission refusals separately from provider failures.
  */
-export const DAEMON_GENERATION = 257;
+export const DAEMON_GENERATION = 258;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
