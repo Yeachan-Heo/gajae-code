@@ -110,12 +110,14 @@ async function verifyModelSelector(options: HostOptions) {
 		selector = makeSelector(tui, model);
 		composer.detachChild(editor);
 		composer.addChild(selector);
+		tui.setTemporaryBottomChrome(true);
 		tui.setFocus(selector);
 		tui.requestRender();
 		await term.waitForRender();
 		const opened = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
 		expect(opened.length).toBe(before.length);
 
+		tui.setTemporaryBottomChrome(false);
 		selector.dispose();
 		composer.detachChild(selector);
 		selector = undefined;
@@ -128,6 +130,7 @@ async function verifyModelSelector(options: HostOptions) {
 		selector = makeSelector(tui, model);
 		composer.detachChild(editor);
 		composer.addChild(selector);
+		tui.setTemporaryBottomChrome(true);
 		tui.setFocus(selector);
 		tui.requestRender();
 		await term.waitForRender();
@@ -137,8 +140,9 @@ async function verifyModelSelector(options: HostOptions) {
 			tui.requestRender();
 			await term.waitForRender();
 		}
-		expect(term.getScrollBuffer().length).toBe(before.length);
+		expect(term.getScrollBuffer().length).toBe(10 * 6 + 3);
 
+		tui.setTemporaryBottomChrome(false);
 		selector.dispose();
 		composer.detachChild(selector);
 		selector = undefined;

@@ -515,6 +515,7 @@ export class SelectorController {
 			this.#statusLinePreview = undefined;
 			this.#statusLinePreviewActive = false;
 			if (this.ctx.isStopped?.()) return;
+			this.ctx.ui.setTemporaryBottomChrome?.(false);
 			// Prefer the pet-aware composer restore (InteractiveMode.restoreComposer); fall back
 			// to a plain editor swap for contexts that predate it (e.g. lightweight test doubles).
 			if (typeof this.ctx.restoreComposer === "function") {
@@ -532,6 +533,7 @@ export class SelectorController {
 		this.ctx.editorContainer.detachChild(this.ctx.editor);
 		this.ctx.editorContainer.clear();
 		this.ctx.editorContainer.addChild(component);
+		this.ctx.ui.setTemporaryBottomChrome?.(true);
 		this.ctx.ui.setFocus(focus);
 		this.ctx.ui.requestRender();
 	}

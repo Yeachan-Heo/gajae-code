@@ -73,12 +73,14 @@ async function openCloseSelector(options: HostOptions, initialCards = 7) {
 		await term.waitForRender();
 		const before = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
 		editor.height = 19;
+		tui.setTemporaryBottomChrome(true);
 		tui.requestRender();
 		await term.waitForRender();
 		const opened = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
 		expect(opened.length).toBe(before.length);
 		if (initialCards > 2) expect(opened.filter(line => line.length === 0)).toEqual([]);
 
+		tui.setTemporaryBottomChrome(false);
 		editor.height = 2;
 		tui.requestRender();
 		await term.waitForRender();
@@ -86,6 +88,7 @@ async function openCloseSelector(options: HostOptions, initialCards = 7) {
 		expect(closed).toEqual(before);
 
 		editor.height = 19;
+		tui.setTemporaryBottomChrome(true);
 		tui.requestRender();
 		await term.waitForRender();
 		for (let index = initialCards; index < initialCards + 3; index++) {
@@ -96,8 +99,9 @@ async function openCloseSelector(options: HostOptions, initialCards = 7) {
 			await term.waitForRender();
 		}
 		const streamedOpen = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
-		expect(streamedOpen.length).toBe(before.length);
+		expect(streamedOpen.length).toBe((initialCards + 3) * 6 + 3);
 
+		tui.setTemporaryBottomChrome(false);
 		editor.height = 2;
 		tui.requestRender();
 		await term.waitForRender();
@@ -129,23 +133,24 @@ async function openCloseSelector(options: HostOptions, initialCards = 7) {
 	}
 }
 
-async function verifyIdleChromeGrowth(
+async function verifyLastingGrowth(
 	options: HostOptions,
-	cardCount: number,
 	grow: (context: { todo: { height: number }; editor: { height: number } }) => void,
 	shrink: (context: { todo: { height: number }; editor: { height: number } }) => void,
-	streamWhileOpen = false,
 ) {
 	const term = new Host(120, 24, options);
 	const tui = new TUI(term, undefined, { widthSettleMs: 0 });
 	const chat = new Container();
 	const expected: string[] = [];
+	let revision = 0n;
 	const appendCard = (index: number) => {
 		const body = [`[c${index}-a]`, `[c${index}-b]`, `[c${index}-c]`, `[c${index}-d]`];
 		expected.push(...body);
 		chat.addChild(makeCard(`card-${index}`, body));
+		revision += 1n;
+		tui.setViewportOutputSource({ identity: "chat", revision });
 	};
-	for (let index = 0; index < cardCount; index++) appendCard(index);
+	for (let index = 0; index < 7; index++) appendCard(index);
 	const todo = {
 		height: 0,
 		render: () => Array.from({ length: todo.height }, (_, i) => `[todo-${i}]`),
@@ -163,39 +168,68 @@ async function verifyIdleChromeGrowth(
 	tui.addChild(editor);
 	tui.setViewportAnchorComponent(chat);
 	tui.setBottomPinnedComponent(status);
-	tui.setViewportOutputSource({ identity: "chat", revision: 0n });
+	tui.setViewportOutputSource({ identity: "chat", revision });
+	const snapshot = () => {
+		const lines = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
+		const markers = lines
+			.map(line => /\[c\d+-[a-d]\]/.exec(line)?.[0])
+			.filter((value): value is string => value !== undefined);
+		return { lines, markers };
+	};
+	const expectRows = (context: string, expectedLength?: number, checkNoBlanks = true) => {
+		const { lines, markers } = snapshot();
+		expect(`${context}:${markers.join(",")}`).toBe(`${context}:${expected.join(",")}`);
+		if (checkNoBlanks) {
+			const first = lines.findIndex(line => line.length > 0);
+			const last = lines.findLastIndex(line => line.length > 0);
+			expect(lines.slice(first, last + 1).filter(line => line.length === 0)).toEqual([]);
+		}
+		if (expectedLength !== undefined) expect(lines.length).toBe(expectedLength);
+	};
 	try {
 		tui.start();
 		await term.waitForRender();
-		const before = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
+		expectRows("initial", 45);
+
 		grow({ todo, editor });
 		tui.requestRender();
 		await term.waitForRender();
-		const opened = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
-		expect(opened.length).toBe(before.length);
-		if (streamWhileOpen) {
-			for (let index = cardCount; index < cardCount + 2; index++) {
-				appendCard(index);
-				tui.setViewportOutputSource({ identity: "chat", revision: BigInt(index - cardCount + 1) });
-				tui.requestRender();
-				await term.waitForRender();
-			}
-			expect(term.getScrollBuffer().length).toBe(before.length);
-		}
+		expectRows("grown", 51);
+
+		appendCard(7);
+		appendCard(8);
+		await term.waitForRender();
+		expectRows("streamed while grown", 63);
+
 		shrink({ todo, editor });
 		tui.requestRender();
 		await term.waitForRender();
-		const restored = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
-		if (streamWhileOpen) {
-			expect(restored.length).toBe((cardCount + 2) * 6 + 3);
-			expect(restored.filter(line => line.length === 0)).toEqual([]);
-			const markers = restored
-				.map(line => /\[c\d+-[a-z]\]/.exec(line)?.[0])
-				.filter((value): value is string => value !== undefined);
-			expect(markers).toEqual(expected);
-		} else {
-			expect(restored).toEqual(before);
-		}
+		expectRows("shrunk", 63, false);
+
+		appendCard(9);
+		appendCard(10);
+		await term.waitForRender();
+		expectRows("streamed after shrink", 69);
+
+		editor.height = 12;
+		tui.setTemporaryBottomChrome(true);
+		tui.requestRender();
+		await term.waitForRender();
+		editor.height = 2;
+		tui.setTemporaryBottomChrome(false);
+		tui.requestRender();
+		await term.waitForRender();
+		expectRows("selector restored", 69);
+
+		grow({ todo, editor });
+		tui.requestRender();
+		await term.waitForRender();
+		expectRows("grown after selector", 75);
+
+		appendCard(11);
+		appendCard(12);
+		await term.waitForRender();
+		expectRows("streamed after selector", 87);
 	} finally {
 		tui.stop();
 	}
@@ -213,32 +247,25 @@ describe("transient bottom chrome", () => {
 		await openCloseSelector({ reflow: "all", anchor: "bottom" }, 2);
 		await openCloseSelector({ reflow: undefined, reflowCursorLine: false }, 2);
 	});
-	it("restores after todo rows grow behind the chat before the pinned suffix", async () => {
-		await verifyIdleChromeGrowth(
-			{ reflow: "all", anchor: "bottom" },
-			7,
-			context => {
-				context.todo.height = 6;
-			},
-			context => {
-				context.todo.height = 0;
-			},
-		);
-		await verifyIdleChromeGrowth(
+	it("commits lasting todo growth normally before and after a temporary selector", async () => {
+		for (const options of [
+			{ reflow: "all" as const, anchor: "bottom" as const },
 			{ reflow: undefined, reflowCursorLine: false },
-			7,
-			context => {
-				context.todo.height = 6;
-			},
-			context => {
-				context.todo.height = 0;
-			},
-		);
+		]) {
+			await verifyLastingGrowth(
+				options,
+				context => {
+					context.todo.height = 6;
+				},
+				context => {
+					context.todo.height = 0;
+				},
+			);
+		}
 	});
-	it("restores after a multi-line composer grows", async () => {
-		await verifyIdleChromeGrowth(
+	it("commits lasting composer growth normally before and after a temporary selector", async () => {
+		await verifyLastingGrowth(
 			{ reflow: "all" },
-			7,
 			context => {
 				context.editor.height = 8;
 			},
@@ -247,18 +274,73 @@ describe("transient bottom chrome", () => {
 			},
 		);
 	});
-	it("defers streaming rows while todo rows grow and commits them once on close", async () => {
-		await verifyIdleChromeGrowth(
-			{ reflow: "all", anchor: "bottom" },
-			7,
-			context => {
-				context.todo.height = 6;
-			},
-			context => {
-				context.todo.height = 0;
-			},
-			true,
-		);
+	it("keeps lasting todo growth while the selector is open from blocking later output", async () => {
+		const term = new Host(120, 24, { reflow: "all", anchor: "bottom" });
+		const tui = new TUI(term, undefined, { widthSettleMs: 0 });
+		const chat = new Container();
+		const expected: string[] = [];
+		let revision = 0n;
+		const appendCard = (index: number) => {
+			const body = [`[c${index}-a]`, `[c${index}-b]`, `[c${index}-c]`, `[c${index}-d]`];
+			expected.push(...body);
+			chat.addChild(makeCard(`card-${index}`, body));
+			revision += 1n;
+			tui.setViewportOutputSource({ identity: "chat", revision });
+		};
+		for (let index = 0; index < 7; index++) appendCard(index);
+		const todo = {
+			height: 0,
+			render: () => Array.from({ length: todo.height }, (_, i) => `[todo-${i}]`),
+			invalidate() {},
+		};
+		const status = { render: () => ["[status]"], invalidate() {} };
+		const editor = {
+			height: 2,
+			render: () => Array.from({ length: editor.height }, (_, i) => `[editor-${i}]`),
+			invalidate() {},
+		};
+		tui.addChild(chat);
+		tui.addChild(todo);
+		tui.addChild(status);
+		tui.addChild(editor);
+		tui.setViewportAnchorComponent(chat);
+		tui.setBottomPinnedComponent(status);
+		tui.setViewportOutputSource({ identity: "chat", revision });
+		try {
+			tui.start();
+			await term.waitForRender();
+			editor.height = 12;
+			tui.setTemporaryBottomChrome(true);
+			tui.requestRender();
+			await term.waitForRender();
+			todo.height = 4;
+			tui.requestRender();
+			await term.waitForRender();
+			appendCard(7);
+			await term.waitForRender();
+			editor.height = 2;
+			tui.setTemporaryBottomChrome(false);
+			tui.requestRender();
+			await term.waitForRender();
+			appendCard(8);
+			await term.waitForRender();
+			const lines = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
+			const markers = lines
+				.map(line => /\[c\d+-[a-d]\]/.exec(line)?.[0])
+				.filter((value): value is string => value !== undefined);
+			expect(markers).toEqual(expected);
+			const first = lines.findIndex(line => line.length > 0);
+			const last = lines.findLastIndex(line => line.length > 0);
+			expect(lines.slice(first, last + 1).filter(line => line.length === 0)).toEqual([]);
+			expect(lines.filter(line => line.startsWith("[todo-"))).toEqual([
+				"[todo-0]",
+				"[todo-1]",
+				"[todo-2]",
+				"[todo-3]",
+			]);
+		} finally {
+			tui.stop();
+		}
 	});
 	it("keeps transcript rows deferred across an overlay component", async () => {
 		const term = new Host(120, 24, { reflow: "all", anchor: "bottom" });
