@@ -1136,6 +1136,24 @@ test("absent-path artifact cleanup removes a permanent empty artifact staging di
 	expect(await exists(artifactsDir)).toBe(false);
 });
 
+test("absent-path artifact cleanup refuses a caller-chosen attempt id that another artifact root also holds", async () => {
+	const { cwd, sessionId } = await transcript();
+	const file = path.join(cwd, "new.jsonl");
+	const artifactsDir = file.slice(0, -6);
+	// The successor retired its own attempt directory but has not moved its transcript yet.
+	await fs.mkdir(path.join(artifactsDir, ".staging"), { recursive: true });
+	await fs.writeFile(path.join(artifactsDir, "original.txt"), "successor");
+	await fs.mkdir(path.join(cwd, ".staging"), { recursive: true });
+	const staged = path.join(cwd, ".staging", "a1.jsonl");
+	await fs.writeFile(staged, "staged");
+	await fs.mkdir(path.join(cwd, "other", ".staging", "a1"), { recursive: true });
+	await expect(deleteEmbeddedSession(file, { expectedSessionId: sessionId })).rejects.toThrow(
+		"Staged artifact ownership requires explicit cleanup",
+	);
+	expect(await fs.readFile(path.join(artifactsDir, "original.txt"), "utf8")).toBe("successor");
+	expect(await fs.readFile(staged, "utf8")).toBe("staged");
+});
+
 test("published artifact cleanup ignores another staged session in the same parent", async () => {
 	const { cwd, file: original, sessionId } = await transcript();
 	const file = path.join(cwd, "new.jsonl");

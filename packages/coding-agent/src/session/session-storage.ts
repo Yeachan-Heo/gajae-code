@@ -4600,7 +4600,9 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 	}
 	/** True only when a staged transcript attempt is bound to a sibling artifact root. */
 	#stagedAttemptBelongsToOtherRoot(name: string, sessionPath: string): boolean {
-		const match = /^([A-Za-z0-9_-]{1,128})\.jsonl$/.exec(name);
+		// Callers may choose attempt IDs, so two roots can hold the same name. Only a
+		// generated UUID identifies one attempt.
+		const match = /^([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.jsonl$/.exec(name);
 		if (!match) return false;
 		const attemptId = match[1]!;
 		const parent = path.dirname(sessionPath);
