@@ -851,6 +851,8 @@ type RegistryState = {
 	activeRevision?: number;
 	highestSeenRevision?: number;
 	highestSeenManifestSha256?: string;
+	/** Signed proof only, never a selectable generation. Used after an offline legacy migration. */
+	legacyCheckpointManifest?: ModelPresetRegistryManifest;
 	history: AcceptedGeneration[];
 	lastCheckedAt?: string;
 	lastError?: string;
@@ -2111,7 +2113,7 @@ type RegistryStateEvidence = {
 	duplicateRevision: boolean;
 	maxUnverifiedRevision?: number;
 	activeRevision?: number;
-	floor?: { revision: number; manifestSha256: string };
+	floor?: { revision: number; manifestSha256: string; legacyManifest?: ModelPresetRegistryManifest };
 	unverifiedCheckpointRevision?: number;
 	resetShaped: boolean;
 };
@@ -2121,6 +2123,7 @@ type RegistryStateRecovery = {
 	stateIsVerified: boolean;
 	highestSeenRevision?: number;
 	highestSeenManifestSha256?: string;
+	legacyCheckpointManifest?: ModelPresetRegistryManifest;
 	hadInvalidCopy: boolean;
 	firstRun: boolean;
 	primaryUnreadable: boolean;
@@ -2228,7 +2231,7 @@ function verifyGenerationForRecovery(
 }
 
 function verifyManifestCheckpointForRecovery(
-	generation: AcceptedGeneration,
+	generation: Pick<AcceptedGeneration, "manifest" | "manifestSha256">,
 	trustedKeys: ReadonlyMap<string, ModelPresetRegistryTrustedKey>,
 ): boolean {
 	try {
@@ -2319,7 +2322,20 @@ function inspectStateEvidence(
 	}
 	for (const generation of legacyCheckpointGenerations) {
 		const revision = generation.manifest.signed.registryRevision;
-		if (!floor || revision > floor.revision) floor = { revision, manifestSha256: generation.manifestSha256 };
+		if (!floor || revision >= floor.revision)
+			floor = { revision, manifestSha256: generation.manifestSha256, legacyManifest: generation.manifest };
+	}
+	if (state.legacyCheckpointManifest !== undefined) {
+		const manifest = ModelPresetRegistryManifestSchema.parse(state.legacyCheckpointManifest);
+		const revision = manifest.signed.registryRevision;
+		const manifestSha256 = state.highestSeenManifestSha256;
+		if (
+			revision !== state.highestSeenRevision ||
+			!manifestSha256 ||
+			!verifyManifestCheckpointForRecovery({ manifest, manifestSha256 }, trustedKeys)
+		)
+			throw new Error("Registry legacy checkpoint is unverifiable.");
+		if (!floor || revision > floor.revision) floor = { revision, manifestSha256, legacyManifest: manifest };
 	}
 	return {
 		state,
@@ -2345,7 +2361,7 @@ function recoverStateCopiesSync(
 		allowUnreadablePrimaryFallback?: boolean;
 		/** Read-only loads may serve a fully verified backup (and its floor) when the primary cannot be read. */
 		allowVerifiedBackupForUnreadablePrimary?: boolean;
-		/** Refresh recovery may read a pre-release state whose presets newly fail strict validation. */
+		/** Recover signed checkpoints without admitting incompatible legacy presets. */
 		allowLegacyCheckpointRecovery?: boolean;
 		/** Read-only loads may skip reading state.backup.json when primary is present, non-reset-shaped, and verified. */
 		deferBackupIfPrimaryVerified?: boolean;
@@ -2400,13 +2416,24 @@ function recoverStateCopiesSync(
 		throw new Error("Registry primary cache state is unreadable.");
 	if (allowLegacyPresetContent) {
 		const evidenceCopies = [primaryEvidence, backupEvidence];
-		if (evidenceCopies.some(evidence => (evidence?.legacyCheckpointGenerations.length ?? 0) > 0)) {
+		if (
+			evidenceCopies.some(
+				evidence => evidence?.floor?.legacyManifest || (evidence?.legacyCheckpointGenerations.length ?? 0) > 0,
+			)
+		) {
 			const hasUnverified = evidenceCopies.some(evidence => (evidence?.unverifiedGenerations.length ?? 0) > 0);
 			const hasDuplicate = evidenceCopies.some(evidence => evidence?.duplicateRevision === true);
 			const legacyFloors = evidenceCopies
 				.flatMap(evidence => (evidence?.floor ? [evidence.floor] : []))
 				.sort((left, right) => right.revision - left.revision);
 			const legacyFloor = legacyFloors[0];
+			if (
+				legacyFloor &&
+				legacyFloors.some(
+					item => item.revision === legacyFloor.revision && item.manifestSha256 !== legacyFloor.manifestSha256,
+				)
+			)
+				throw new Error(`Registry cache contains conflicting verified revision ${legacyFloor.revision}.`);
 			if (!hasUnverified && !hasDuplicate && legacyFloor) {
 				const byRevision = new Map<number, AcceptedGeneration>();
 				for (const evidence of evidenceCopies) {
@@ -2438,9 +2465,12 @@ function recoverStateCopiesSync(
 						? preferredEvidence.activeRevision
 						: undefined;
 				const boundGeneration = byRevision.get(legacyFloor.revision);
+				if (boundGeneration && boundGeneration.manifestSha256 !== legacyFloor.manifestSha256)
+					throw new Error(`Registry cache contains conflicting verified revision ${legacyFloor.revision}.`);
 				if (boundGeneration?.manifestSha256 === legacyFloor.manifestSha256) {
 					const recovered: RegistryState = {
 						...(preferredEvidence?.state ?? {}),
+						legacyCheckpointManifest: undefined,
 						version: 1,
 						activeRevision,
 						highestSeenRevision: legacyFloor.revision,
@@ -2466,6 +2496,7 @@ function recoverStateCopiesSync(
 					const highestVerified = history[0]!;
 					const recovered: RegistryState = {
 						...(preferredEvidence?.state ?? {}),
+						legacyCheckpointManifest: undefined,
 						version: 1,
 						activeRevision,
 						highestSeenRevision: highestVerified.manifest.signed.registryRevision,
@@ -2481,6 +2512,7 @@ function recoverStateCopiesSync(
 							stateIsVerified: true,
 							highestSeenRevision: legacyFloor.revision,
 							highestSeenManifestSha256: legacyFloor.manifestSha256,
+							legacyCheckpointManifest: legacyFloor.legacyManifest,
 							hadInvalidCopy,
 							firstRun: false,
 							primaryUnreadable,
@@ -3709,7 +3741,11 @@ async function recordFailure(
 				controlIsValid = false;
 			}
 			const copies = [readParsedStateSync(paths.state), readParsedStateSync(paths.backup)];
-			if (!copies.some(copy => copy.present)) {
+			// Do not rewrite a detached signed checkpoint from a diagnostics-only recovery.
+			if (
+				copies.some(copy => copy.state?.legacyCheckpointManifest !== undefined) ||
+				!copies.some(copy => copy.present)
+			) {
 				await writeFailure();
 				return;
 			}
@@ -4252,6 +4288,20 @@ export async function setModelPresetRegistryDisabled(
 	notifyRegistryChanges(agentDir);
 }
 
+function recoverRegistrySelectionState(agentDir: string, options: ModelPresetRegistryDependencies): RegistryState {
+	const recovery = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(options), {
+		allowLegacyCheckpointRecovery: true,
+	});
+	const { state, highestSeenRevision, highestSeenManifestSha256, legacyCheckpointManifest } = recovery;
+	if (!recovery.stateIsVerified) throw new Error("Registry cache has no verified history for selection.");
+	if (highestSeenRevision === state.highestSeenRevision) return state;
+	// The read view is bound to usable history. A write must also carry the signed
+	// manifest proving the higher floor, without re-admitting its rejected presets.
+	if (!legacyCheckpointManifest || !highestSeenManifestSha256 || highestSeenRevision === undefined)
+		throw new Error("Registry legacy checkpoint is missing.");
+	return { ...state, highestSeenRevision, highestSeenManifestSha256, legacyCheckpointManifest };
+}
+
 export async function setModelPresetRegistryPin(
 	options: ModelPresetRegistryDependencies & { revision?: number },
 ): Promise<void> {
@@ -4259,7 +4309,7 @@ export async function setModelPresetRegistryPin(
 	const agentDir = effectiveAgentDir(options);
 	const paths = registryPaths(agentDir);
 	await withFileLock(paths.transaction, async () => {
-		let state = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(options)).state;
+		let state = recoverRegistrySelectionState(agentDir, options);
 		if (revision === undefined) {
 			const highest = state.history.reduce(
 				(value, item) => (item.revoked ? value : Math.max(value, item.manifest.signed.registryRevision)),
@@ -4285,7 +4335,7 @@ export async function rollbackModelPresetRegistry(
 	const agentDir = effectiveAgentDir(options);
 	const paths = registryPaths(agentDir);
 	await withFileLock(paths.transaction, async () => {
-		const state = recoverStateCopiesSync(agentDir, effectiveTrustedKeys(options)).state;
+		const state = recoverRegistrySelectionState(agentDir, options);
 		const control = loadControlSync(agentDir);
 		const pinnedGeneration =
 			control.pinnedRevision === undefined

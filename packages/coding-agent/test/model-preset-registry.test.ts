@@ -237,6 +237,21 @@ async function accept(
 	);
 }
 
+function legacyOffRegistry(data: RegistryFixture) {
+	return signedRegistry(
+		data.privateKey,
+		3,
+		[registryProfile("remote")],
+		[
+			{
+				...registryPreset("remote-model"),
+				reasoning: true,
+				thinking: { mode: "effort", minLevel: "low", maxLevel: "high", defaultOff: true, supportsOff: false },
+			},
+		],
+	);
+}
+
 async function writeBaseVersionRegistryState(
 	data: RegistryFixture,
 	registry: SignedRegistryFixture | SignedRegistryFixture[],
@@ -1815,6 +1830,65 @@ describe("signed model preset registry", () => {
 			highestSeenRevision: 4,
 		});
 		expect(loadAcceptedModelPresetRegistry(data.agentDir, {}).revision).toBe(2);
+	});
+
+	test.each([
+		"pin",
+		"unpin",
+		"rollback",
+	] as const)("offline %s keeps the signed legacy floor outside accepted history", async operation => {
+		const data = await fixture();
+		const legacy = legacyOffRegistry(data);
+		const verified = signedRegistry(data.privateKey, 2);
+		await writeBaseVersionRegistryState(data, [legacy, verified], {
+			pinnedRevision: operation === "unpin" ? 2 : undefined,
+		});
+		const options = { agentDir: data.agentDir };
+		if (operation === "rollback") await rollbackModelPresetRegistry(options);
+		else await setModelPresetRegistryPin({ ...options, revision: operation === "pin" ? 2 : undefined });
+		expect(loadAcceptedModelPresetRegistry(data.agentDir, {}).revision).toBe(2);
+		expect(getModelPresetRegistryStatus(options).pinnedRevision).toBe(operation === "pin" ? 2 : undefined);
+		await expect(setModelPresetRegistryPin({ ...options, revision: 3 })).rejects.toThrow(/unaccepted/i);
+		await expect(rollbackModelPresetRegistry({ ...options, revision: 3 })).rejects.toThrow(
+			/not in accepted history/i,
+		);
+		await rollbackModelPresetRegistry({ ...options, revision: 2 });
+		for (const file of ["state.json", "state.backup.json"]) {
+			const filePath = path.join(data.agentDir, "model-presets", file);
+			const state = await Bun.file(filePath).json();
+			expect(state.legacyCheckpointManifest).toEqual(legacy.manifest);
+			// Change the byte cache key so the next read must parse the persisted state.
+			await Bun.write(filePath, JSON.stringify(state, null, 2));
+			expect(state.highestSeenRevision).toBe(3);
+			expect(state.highestSeenManifestSha256).toBe(sha256(legacy.manifestBody));
+			expect(state.history).toHaveLength(1);
+			expect(state.history[0].manifest.signed.registryRevision).toBe(2);
+		}
+		const notModified = (async () => new Response(null, { status: 304 })) as unknown as typeof fetch;
+		await expect(accept(data, verified, notModified)).rejects.toThrow(/anti-rollback floor/i);
+		await expect(accept(data, verified)).rejects.toThrow(/downgrade/i);
+		await expect(accept(data, signedRegistry(data.privateKey, 3))).rejects.toThrow(/equivocation/i);
+		expect(getModelPresetRegistryStatus(options)).toMatchObject({ activeRevision: 2, highestSeenRevision: 3 });
+		await expect(accept(data, signedRegistry(data.privateKey, 4))).resolves.toMatchObject({
+			status: "updated",
+			revision: 4,
+		});
+		expect(getModelPresetRegistryStatus(options).highestSeenRevision).toBe(4);
+	});
+
+	test("does not trust a detached checkpoint with a mismatched digest on offline selection", async () => {
+		const data = await fixture();
+		await writeBaseVersionRegistryState(data, [legacyOffRegistry(data), signedRegistry(data.privateKey, 2)]);
+		const options = { agentDir: data.agentDir, revision: 2 };
+		await setModelPresetRegistryPin(options);
+		for (const file of ["state.json", "state.backup.json"]) {
+			const filePath = path.join(data.agentDir, "model-presets", file);
+			const state = await Bun.file(filePath).json();
+			state.highestSeenManifestSha256 = "f".repeat(64);
+			await Bun.write(filePath, JSON.stringify(state));
+		}
+		await expect(rollbackModelPresetRegistry(options)).rejects.toThrow(/checkpoint is unverifiable/i);
+		await expect(accept(data, signedRegistry(data.privateKey, 2))).rejects.toThrow(/checkpoint is unverifiable/i);
 	});
 
 	test("keeps a rollback active intent while taking the maximum floor from a stale backup", async () => {
