@@ -1241,7 +1241,13 @@ function installImmutableBlobSync(dir: string, data: Buffer): CheckedBlobPutResu
 			// Hard links unsupported (e.g. FAT/Windows or some network FS). Publish
 			// the complete temporary file with an atomic no-replace rename so a
 			// competing writer can only observe complete bytes or a destination hit.
-			const published = renameNoReplacePath(tempPath, blobPath);
+			// The native rename opens every ancestor with O_NOFOLLOW, so resolve the
+			// store directory first to allow a symlinked ancestor (e.g. /tmp links).
+			const resolvedDir = fs.realpathSync(dir);
+			const published = renameNoReplacePath(
+				path.join(resolvedDir, path.basename(tempPath)),
+				path.join(resolvedDir, hash),
+			);
 			if (!published.ok) {
 				if (published.reason === "destination_exists") {
 					verifyBlobFileSync(hash, blobPath);
@@ -1311,7 +1317,13 @@ async function installImmutableBlob(dir: string, data: Buffer): Promise<CheckedB
 			// Hard links unsupported (e.g. FAT/Windows or some network FS). Publish
 			// the complete temporary file with an atomic no-replace rename so a
 			// competing writer can only observe complete bytes or a destination hit.
-			const published = await renameNoReplacePathAsync(tempPath, blobPath);
+			// The native rename opens every ancestor with O_NOFOLLOW, so resolve the
+			// store directory first to allow a symlinked ancestor (e.g. /tmp links).
+			const resolvedDir = await fsp.realpath(dir);
+			const published = await renameNoReplacePathAsync(
+				path.join(resolvedDir, path.basename(tempPath)),
+				path.join(resolvedDir, hash),
+			);
 			if (!published.ok) {
 				if (published.reason === "destination_exists") {
 					await verifyBlobFile(hash, blobPath);
