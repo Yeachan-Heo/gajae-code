@@ -3494,6 +3494,19 @@ function assistantUsageEqual(a: AssistantMessage["usage"], b: AssistantMessage["
 	);
 }
 
+function assignOwnDataProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+	if (key === "__proto__") {
+		Object.defineProperty(target, key, {
+			value,
+			enumerable: true,
+			writable: true,
+			configurable: true,
+		});
+		return;
+	}
+	target[key] = value;
+}
+
 interface FlatPrimitiveRecordSnapshot {
 	detached: Record<string, unknown>;
 	jsonBytes: number;
@@ -3520,7 +3533,7 @@ function cloneFlatPrimitiveRecord(
 		if (!desc || !("value" in desc)) return undefined;
 		const field: unknown = desc.value;
 		if (!isSafeJsonPrimitive(field)) return undefined;
-		detached[key] = field;
+		assignOwnDataProperty(detached, key, field);
 		values.set(key, field);
 		const kBytes = prev?.keyBytes.get(key) ?? managedStringSerializedBytes(key, stringByteCache);
 		let vBytes: number;
@@ -3579,7 +3592,7 @@ function clonePlainJsonValueFast(value: unknown, depth: number, budget: { remain
 		if (!desc || !("value" in desc)) return undefined;
 		const cloned = clonePlainJsonValueFast(desc.value, depth + 1, budget);
 		if (cloned === undefined) return undefined;
-		copy[key] = cloned;
+		assignOwnDataProperty(copy, key, cloned);
 	}
 	return copy;
 }
@@ -3691,7 +3704,7 @@ function cloneDetachedAssistantShell(message: AssistantMessage): AssistantMessag
 		} else if (key === "usage") {
 			rawUsage = val;
 		} else if (val === undefined || isSafeJsonPrimitive(val)) {
-			out[key] = val;
+			assignOwnDataProperty(out, key, val);
 		} else {
 			return undefined;
 		}
