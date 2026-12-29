@@ -19,7 +19,7 @@ import {
 	type VanishEvidence,
 	validateReceipt,
 } from "./receipts";
-import { type HarnessSessionTransport, singleFlightAccept } from "./session-transport";
+import { type AcceptanceResult, type HarnessSessionTransport, singleFlightAccept } from "./session-transport";
 import { writeReceiptImmutable } from "./storage";
 import {
 	DEFAULT_RETRY_BUDGET,
@@ -46,6 +46,8 @@ export interface OperateOptions {
 	transportFactory?: () => HarnessSessionTransport;
 	/** Bounded observation provider (scripted in tests; real = git + SDK session state). */
 	observe: () => Promise<Observation>;
+	/** Optional hard fence checked before autonomous finalization; non-null blocks with that reason. */
+	finalizeBlocker?: () => Promise<string | null> | string | null;
 	/** Real dirty-worktree preservation; injectable for tests. Defaults to git stash/diff capture. */
 	preserve?: (workspace: string) => PreserveResult;
 	finalizeChecks: FinalizeChecks;
@@ -123,25 +125,33 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 		return outcome.valid;
 	};
 
-	const submit = async (): Promise<boolean> => {
+	const submit = async (): Promise<AcceptanceResult> => {
 		const acc = await (opts.acceptPrompt ?? singleFlightAccept)(transport, goal, acceptanceTimeoutMs);
 		await emit(acc.accepted ? "info" : "warn", acc.accepted ? "prompt_accepted" : "prompt_not_accepted", {
 			reason: acc.reason,
 		});
-		// A missing start does not undo the SDK ACK. Yield to observation;
-		// the recovery loop must not re-inject an already owned command.
-		// Busy preflight and a negative ACK never transferred a command to the SDK.
-		// Persisting submitted for either would look like an unidentifiable legacy ACK.
-		lifecycle = acc.reason === "no-agent-start-within-timeout" ? "submitted" : "observing";
-		if (lifecycle === "submitted") maxIterations = 0;
-		return acc.accepted;
+		return acc;
 	};
 
 	await emit("info", "operate_started", { goal });
-	let accepted = opts.finalizing || (await submit());
-	// A turn can finish before the ACK. Classify it once even without a polling budget.
-	if (maxIterations <= 0 && accepted && (opts.finalizing || (await opts.isFinalizing?.()))) maxIterations = 1;
-	if (opts.finalizing) lifecycle = "observing";
+	const initial = opts.finalizing ? null : await submit();
+	let accepted = opts.finalizing || initial?.accepted === true;
+	lifecycle = opts.finalizing
+		? "observing"
+		: initial?.accepted
+			? "observing"
+			: initial?.reason === "no-agent-start-within-timeout"
+				? "submitted"
+				: "observing";
+	const refusedBeforeStart = initial?.reason === "no-agent-start-within-timeout";
+	// A turn can finish or refuse before the ACK. Classify it once even without a
+	// polling budget so a restored pre-start refusal is not persisted as submitted.
+	if (
+		maxIterations <= 0 &&
+		(accepted || refusedBeforeStart) &&
+		(opts.finalizing || refusedBeforeStart || (await opts.isFinalizing?.()))
+	)
+		maxIterations = 1;
 	let iterations = 0;
 
 	while (iterations < maxIterations) {
@@ -156,6 +166,9 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 				lifecycle = "finalizing";
 				break;
 			}
+			// A zero-send rejection (for example a busy host before preflight) must
+			// not turn a submit-ready observation into submitted.
+			lifecycle = accepted || obs.lifecycle !== "submitted" ? "observing" : "submitted";
 			continue;
 		}
 
@@ -171,15 +184,15 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 
 		if (decision.classification === "reinject-prompt") {
 			budget.reinjectPrompt = Math.max(0, budget.reinjectPrompt - 1);
-			accepted = await submit();
+			accepted = (await submit()).accepted;
 		} else if (decision.classification === "restart-clean") {
 			budget.zeroDeltaVanish = Math.max(0, budget.zeroDeltaVanish - 1);
 			transport = opts.transportFactory ? opts.transportFactory() : transport;
-			accepted = await submit();
+			accepted = (await submit()).accepted;
 		} else if (decision.classification === "restart-preserve-delta") {
 			budget.dirtyVanishPreserve = Math.max(0, budget.dirtyVanishPreserve - 1);
 			transport = opts.transportFactory ? opts.transportFactory() : transport;
-			accepted = await submit();
+			accepted = (await submit()).accepted;
 		} else if (decision.classification === "fallback-codex-exec") {
 			lifecycle = "blocked";
 			blockers.push("fallback-codex-exec-requested");
@@ -210,6 +223,15 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 		return { completed: false, lifecycle, iterations, classifications, vanishReceiptIds, blockers };
 	}
 
+	if (opts.finalizeBlocker) {
+		const finalizeBlocker = await opts.finalizeBlocker();
+		if (finalizeBlocker) {
+			lifecycle = "blocked";
+			if (!blockers.includes(finalizeBlocker)) blockers.push(finalizeBlocker);
+			await emit("critical", "operate_blocked", { blockers });
+			return { completed: false, lifecycle, iterations, classifications, vanishReceiptIds, blockers };
+		}
+	}
 	const finalize = await runFinalize({
 		root: opts.root,
 		sessionId: opts.sessionId,

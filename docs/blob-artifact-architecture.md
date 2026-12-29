@@ -74,6 +74,10 @@ The flat-file `ArtifactManager` scans names starting with a decimal ID and a dot
 
 For a surviving session, `gjc gc --disk --prune` retains the highest numeric claim. If the highest payload ID exceeds all claims, GC also keeps the payload at that ID until a claim covers it. This can retain legacy output bytes. GC does not pick a winner among duplicate payloads with the same ID spelling or remove out-of-range ID evidence. These rules preserve the observed floor only: they cannot reconstruct names lost to an earlier cleanup or establish a safe migration counter.
 
+**Offline reservation experiment (Linux only).** `initializeWitnessedArtifactIds` requires an independently issued, fresh pair of private control roots and a unique generation. The two `next-id` records bind the generation, both directory identities and distinct roles (`AID3` local, `AIW3` witness). Existing single-counter readers and writers cannot use either record. `reserveWitnessedArtifactIds` compares the counters, advances the witness first, then advances the local file against its original identity. It returns a range only after both exchanges succeed. A crash between them leaves a mismatch: stop and retain both records, never reseed from surviving payloads or retry an uncertain reservation.
+
+The issuer must keep the witness outside the local backup and restore domain. Restoring both records together can roll back both; checksums and separate path names cannot detect that. This primitive neither provisions an independent backup domain nor enables a session writer. Existing live allocation is unchanged.
+
 Allocation behavior:
 
 - file format: `{id}.{toolType}.log`
@@ -82,6 +86,16 @@ Allocation behavior:
 - resume and same-root multi-manager allocation do not overwrite or create duplicate numeric IDs because claims are scanned and atomically published.
 
 If the artifact directory is missing, scanning yields empty state and allocation first attempts `0`.
+
+### Offline artifact migration evidence
+
+Stop writers and GC first. From a source checkout with a matching native build, inspect one current-format transcript in an existing managed scope:
+
+```sh
+bun packages/coding-agent/scripts/inspect-artifact-migration.ts --offline <agent-dir> <workspace-cwd> <session-id>
+```
+
+The script does not acquire an exclusive lock. It resolves the owned session, checks its transcript and sibling directory, and reports counts without logging paths or bodies. `artifacts: null` means the directory is absent, not a new session. `observedNextIdLowerBound` is a decimal string derived from surviving filenames. Transcript mentions may be untrusted and are reported separately. Even a successful check returns `allocation: "historical_bound_unproven"`: it cannot restore lost history, initialize a counter, or authorize migration. Invalid or ambiguous evidence produces no report and a nonzero exit. The diagnostic also refuses a matching legacy copy (even after copy-retain), a scope with tombstones, or more than 256 additional discovered legacy directories. It does not open migration receipts to infer which copy to trust.
 
 ## Agent output IDs (`agent://`)
 

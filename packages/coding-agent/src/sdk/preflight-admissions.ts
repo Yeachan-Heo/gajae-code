@@ -23,8 +23,10 @@ const REJECTED_ADMISSION_MESSAGE =
  * `clientRef` to reconcile with. Without this ledger `turn.result` answered
  * `unknown` for the whole preflight, so a client could not tell an in-progress
  * submission from a lost one (#7867). The ledger reports `admitted` (with the
- * generated correlation) while preflight runs. Pre-acceptance rejections are not
- * recorded; the clientRef is released so the client can retry (#7872).
+ * generated correlation) while preflight runs. Pre-acceptance rejections are
+ * retained by clientRef with their non-admission marker so reconciliation can
+ * distinguish them from unknown outcomes, while the reservation is released so
+ * the client can retry (#7872).
  */
 export class PreflightAdmissionLedger {
 	readonly #pending = new Map<string, Admission>();
@@ -49,14 +51,10 @@ export class PreflightAdmissionLedger {
 	}
 
 	/**
-	 * Records or discards a pre-acceptance rejection based on error semantics.
-	 *
-	 * Pre-acceptance validation errors (like model_not_selected) are released from
-	 * pending without recording. These "refusals" never entered meaningful preflight
-	 * and should allow the same clientRef to be re-submitted immediately.
-	 *
-	 * Other preflight errors are recorded as definite rejections so clients can
-	 * learn that the submission never ran (even if acknowledgement was lost).
+	 * Records a pre-acceptance rejection so a client that lost its acknowledgement,
+	 * including a replacement harness owner, can reconcile the matching clientRef.
+	 * Recording a rejection does not reserve the clientRef: a fresh admission clears
+	 * the retained rejection, so the same clientRef can still be re-submitted.
 	 */
 	rejected(kind: AdmissionKind, clientRef: string | undefined, cause: unknown): void {
 		if (clientRef === undefined) return;
@@ -65,12 +63,7 @@ export class PreflightAdmissionLedger {
 		if (!admission) return;
 		this.#pending.delete(key);
 
-		// Pre-acceptance validation refusals (model_not_selected, etc.) are not
-		// recorded, allowing clientRef reuse. Other preflight failures are recorded
-		// to satisfy clients who lost their acknowledgement.
 		const sanitized = sanitizePromptFailure(cause);
-		if (sanitized.code === "model_not_selected") return;
-
 		this.#rejected.set(key, {
 			...admission,
 			rejectedAt: this.#now(),

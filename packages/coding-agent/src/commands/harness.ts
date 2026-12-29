@@ -1873,6 +1873,18 @@ export default class Harness extends Command {
 			beforeExit.leaseStatus === "missing" &&
 			beforeExit.lastEventKind === null &&
 			observation.risk !== "deleted-worktree";
+		const ownerNeverStartedProof =
+			ownerNeverStarted &&
+			state.pendingDispatch === undefined &&
+			state.promptCommandId == null &&
+			!state.promptDispatchPending &&
+			!state.promptStartPending &&
+			state.promptDigest === undefined &&
+			state.completionEventId === undefined;
+		if (ownerNeverStartedProof && state.ownerNeverStarted !== true) {
+			state = { ...state, ownerNeverStarted: true };
+			await writeSessionState(root, state);
+		}
 		// Bootstrapping a never-started owner is not a vanish, so it needs no vanish receipt.
 		const vanishReceiptId = ownerNeverStarted
 			? null
@@ -1881,8 +1893,12 @@ export default class Harness extends Command {
 		// depend on the vanish classifier's `ownerRequired` verdict — that gate exists to protect a
 		// vanished owner's worktree. Without this, a session started in a non-git workspace (git
 		// delta `unknown` → classifier `human-check` with `ownerRequired: false`) would stay stuck.
+		// A durable pending dispatch is a distinct current-schema state that must be
+		// reconciled by a replacement owner even when the vanished-lease proof is gone.
 		const restoredOwner =
-			ownerNeverStarted || (decision.ownerRequired && beforeExit.endpointPresent)
+			ownerNeverStarted ||
+			state.pendingDispatch !== undefined ||
+			(decision.ownerRequired && beforeExit.endpointPresent)
 				? await this.#spawnDetachedOwner(root, sessionId, state.handle.workspace, true)
 				: null;
 		if (restoredOwner?.live) {
