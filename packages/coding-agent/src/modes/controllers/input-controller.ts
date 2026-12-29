@@ -2,7 +2,14 @@ import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@gajae-code/agent-core";
 import type { ImageContent } from "@gajae-code/ai/core";
 import type { ClipboardImage } from "@gajae-code/natives";
-import { type AutocompleteProvider, getKeybindings, matchesKey, type SlashCommand } from "@gajae-code/tui";
+import {
+	type AutocompleteProvider,
+	getKeybindings,
+	isKeyRelease,
+	isKeyRepeat,
+	matchesKey,
+	type SlashCommand,
+} from "@gajae-code/tui";
 import { $pickenv, logger, sanitizeText } from "@gajae-code/utils";
 import { type AppKeybinding, KEYBINDINGS } from "../../config/keybindings";
 import { isSettingsInitialized, settings } from "../../config/settings";
@@ -526,6 +533,40 @@ export class InputController {
 		consume?.unsubscribe();
 	}
 
+	#hasActiveWorkForClear(): boolean {
+		if (this.ctx.hasPendingSubmission()) return true;
+		const session = this.ctx.session;
+		return (
+			session.isStreaming ||
+			session.isCompacting ||
+			session.isBashRunning ||
+			session.isEvalRunning ||
+			session.isGeneratingHandoff ||
+			session.drainableQueuedMessageCount > 0 ||
+			(this.ctx.compactionQueuedMessages?.length ?? 0) > 0 ||
+			this.ctx.autoCompactionLoader !== undefined ||
+			this.ctx.autoCompactionEscapeHandler !== undefined ||
+			this.#isRetryBackoffActive()
+		);
+	}
+
+	#shouldClearComposerDraftInsteadOfWork(): boolean {
+		if (this.ctx.isBackgrounded) return false;
+		if (this.ctx.ui.getFocusedComponent?.() !== this.ctx.editor) return false;
+		if (this.ctx.editor.isShowingAutocomplete?.() === true) return false;
+		if (!this.#composerHasDraft() || !this.#hasActiveWorkForClear()) return false;
+		return true;
+	}
+
+	#composerHasDraft(): boolean {
+		return this.ctx.editor.getText().trim().length > 0 || (this.ctx.pendingImages?.length ?? 0) > 0;
+	}
+
+	#clearDraft(): void {
+		this.#revokeComposerClaims();
+		this.ctx.clearEditor();
+	}
+
 	#handlePendingSteerInterrupt(): boolean {
 		if (!this.#steerConsume) return false;
 		const pending = this.#isSteerConsumePending();
@@ -682,6 +723,11 @@ export class InputController {
 			if (!isInterruptKey && !isClearKey) {
 				return undefined;
 			}
+			// One physical clear press does one thing: swallow Kitty repeat/release events
+			// before they can clear again, abort running work, or arm double-press exit.
+			if (isClearKey && (isKeyRelease(data) || isKeyRepeat(data))) {
+				return { consume: true };
+			}
 			// Listeners run before focused handleInput. Yield interrupt/back to the
 			// focused UI before touching BTW, maintenance, retries or workflow state.
 			// Clear (Ctrl+C by default) remains a global abort, even if the same
@@ -699,6 +745,11 @@ export class InputController {
 				return undefined;
 			}
 			if (isClearKey) {
+				if (this.#shouldClearComposerDraftInsteadOfWork()) {
+					this.#clearDraft();
+					this.#resetEscapeGestures();
+					return { consume: true };
+				}
 				if (this.#handlePendingSteerInterrupt()) return { consume: true };
 				if (
 					this.#handleCancellableWorkEscape({
@@ -1538,8 +1589,7 @@ export class InputController {
 		if (now - this.ctx.lastSigintTime < 500) {
 			void this.ctx.shutdown();
 		} else {
-			this.#revokeComposerClaims();
-			this.ctx.clearEditor();
+			this.#clearDraft();
 			this.ctx.lastSigintTime = now;
 		}
 	}

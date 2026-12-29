@@ -146,7 +146,7 @@ Authoritative inventory of the keybinding registry, one row per action. Generate
 | Action ID | Default | Domains |
 | --- | --- | --- |
 | `app.interrupt` | escape | global |
-| `app.clear` | ctrl+c | global |
+| `app.clear` | ctrl+c | global (clears focused draft before aborting running work; see below) |
 | `app.exit` | ctrl+d | global |
 | `app.suspend` | ctrl+z | global |
 | `app.thinking.cycle` | shift+tab | composer |
@@ -202,7 +202,7 @@ Cross-context default reuse (`ctrl+s`, `ctrl+r`, `ctrl+d`, `ctrl+left`/`ctrl+rig
 
 A focused menu owns `app.interrupt` (Escape by default) before background work: Escape closes the menu or returns from its nested page without cancelling manual/automatic/overflow/idle compaction, handoff, retry backoff, or MCP/Smithery browser authorization. This includes composer-replacement selectors, their focused inner lists, and overlays. The focused component uses its own cancel binding; remapping `app.interrupt` does not remap every menu's `tui.select.cancel` binding. Once focus returns to the composer, interrupt resumes its normal work-cancellation behavior. A focused menu also takes precedence over an open `/btw` panel.
 
-`app.clear` (Ctrl+C by default) remains a global work-abort action while a menu is open, and wins when a key is configured for both clear and interrupt; it is not an alternative way to dismiss a menu safely during active work. Hook workflow prompts deliberately retain workflow-level interrupt behavior outside inline custom input. Inline hook input handles Escape locally to return to its option list.
+`app.clear` (Ctrl+C by default) clears a focused composer draft (text or pending images) without aborting running work, queued steers/follow-ups, or retry state; when the composer is empty during running work it aborts the work as before. Idle double-press exit is unchanged (first press clears, second press within 500 ms exits). A focused menu/overlay, hook dialog, inline hook input, BTW panel, or autocomplete popup keeps its current precedence: clearing never touches a hidden draft while another component has focus, and `app.clear` still does not dismiss a menu. It wins when a key is configured for both clear and interrupt. Hook workflow prompts deliberately retain workflow-level interrupt behavior outside inline custom input. Inline hook input handles Escape locally to return to its option list.
 
 ### Not yet registry-managed
 

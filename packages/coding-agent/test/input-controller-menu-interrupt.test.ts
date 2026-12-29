@@ -11,7 +11,15 @@ import { InputController } from "@gajae-code/coding-agent/modes/controllers/inpu
 import { SelectorController } from "@gajae-code/coding-agent/modes/controllers/selector-controller";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
-import { type Component, Container, type KeyId, matchesKey, setKeybindings, TUI } from "@gajae-code/tui";
+import {
+	type Component,
+	Container,
+	type KeyId,
+	matchesKey,
+	setKeybindings,
+	setKittyProtocolActive,
+	TUI,
+} from "@gajae-code/tui";
 import { defaultEditorTheme } from "../../tui/test/test-themes";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { ThemeSelectorComponent } from "../src/modes/components/theme-selector";
@@ -848,4 +856,66 @@ describe("focused menus own interrupt before background work", () => {
 			}
 		});
 	}
+});
+
+describe("Kitty Ctrl+C draft clearing through the TUI", () => {
+	test("clears a focused draft once and repeat/release never abort running work", () => {
+		setKittyProtocolActive(true);
+		const h = createHarness();
+		try {
+			h.ctx.clearEditor = () => {
+				h.editor.setText("");
+				h.ctx.pendingImages = [];
+			};
+			h.ctx.lastSigintTime = 0;
+			h.session.isStreaming = true;
+			h.editor.setText("draft message");
+
+			h.terminal.sendInput("\x1b[99;5u");
+			expect(h.editor.getText()).toBe("");
+			expect(h.spies.abort).not.toHaveBeenCalled();
+
+			h.terminal.sendInput("\x1b[99;5:2u");
+			h.terminal.sendInput("\x1b[99;5:3u");
+			expect(h.spies.abort).not.toHaveBeenCalled();
+
+			h.terminal.sendInput("\x1b[99;5u");
+			expect(h.spies.abort).toHaveBeenCalledTimes(1);
+			expect(h.spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
+		} finally {
+			setKittyProtocolActive(false);
+			h.close();
+		}
+	});
+
+	test("swallows idle Kitty repeat so a single press clear does not exit via double-press", async () => {
+		setKittyProtocolActive(true);
+		const h = createHarness();
+		try {
+			const clearEditor = vi.fn(() => {
+				h.editor.setText("");
+				h.ctx.pendingImages = [];
+			});
+			h.ctx.clearEditor = clearEditor;
+			h.ctx.shutdown = vi.fn(() => Promise.resolve());
+			h.ctx.lastSigintTime = 0;
+			h.editor.setText("draft message");
+
+			h.terminal.sendInput("\x1b[99;5u");
+			await Bun.sleep(0);
+			expect(h.editor.getText()).toBe("");
+			expect(clearEditor).toHaveBeenCalledTimes(1);
+			const shutdown = h.ctx.shutdown as ReturnType<typeof vi.fn>;
+			expect(shutdown).not.toHaveBeenCalled();
+
+			h.terminal.sendInput("\x1b[99;5:2u");
+			h.terminal.sendInput("\x1b[99;5:3u");
+			await Bun.sleep(0);
+			expect(clearEditor).toHaveBeenCalledTimes(1);
+			expect(shutdown).not.toHaveBeenCalled();
+		} finally {
+			setKittyProtocolActive(false);
+			h.close();
+		}
+	});
 });
