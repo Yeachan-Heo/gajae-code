@@ -196,9 +196,10 @@ export interface ProviderSetupInput {
  * The commit of a models.yml write, handed to the caller: it re-asserts its decision and calls
  * `rename` synchronously, inside its own fence (for example the credential store's write lock), so
  * nothing it checked can change before the new file is in place. Throwing instead of renaming leaves
- * models.yml unchanged. The rename must happen before this returns.
+ * models.yml unchanged. The rename must happen before this returns. The config writer supplies
+ * its staged path for generation tracking; a rename-only caller need not provide one.
  */
-export type ModelsConfigCommit = (rename: () => void, stagedFile: string) => void;
+export type ModelsConfigCommit = (rename: () => void, stagedFile?: string) => void;
 
 export interface ProviderSetupResult {
 	providerId: string;

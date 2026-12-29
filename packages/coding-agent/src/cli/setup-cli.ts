@@ -463,6 +463,7 @@ async function handleProviderSetup(flags: {
 					reloadMarker?.rollback();
 				},
 				commit: (rename, stagedFile) => {
+					if (!stagedFile) throw new Error("Provider setup requires a staged config before rename.");
 					reloadMarker = commitProviderSetupRename(rename, stagedFile);
 				},
 			});
