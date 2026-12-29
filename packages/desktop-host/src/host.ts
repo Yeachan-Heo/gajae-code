@@ -629,6 +629,9 @@ const HELD_PROBE_MS = 3_000;
 /** A conversation whose deletion failed or was interrupted cannot be reopened for writing until it settles. */
 const PENDING_DELETE_TEXT =
 	"This conversation has a pending deletion. Retry deleting it before opening it for writing.";
+/** A row an earlier build saved without its trusted SDK transcript identity cannot be deleted safely. */
+const MISSING_TRANSCRIPT_IDENTITY =
+	"Cannot verify this conversation's transcript identity, so it cannot be deleted. Its catalog entry and transcript were retained.";
 /** A request on a conversation nobody holds that the app has not taken back yet. */
 const RELEASED =
 	"The app is not writing this conversation now. Choose Continue here (or select it again) to continue it in the app.";
@@ -2278,12 +2281,14 @@ export class DesktopHost {
 	/**
 	 * Remove one transcript plus its artifacts. A managed transcript is deleted through
 	 * the SDK's own contract, which verifies identity and refuses a stale path instead of
-	 * unlinking whatever now sits at that name.
+	 * unlinking whatever now sits at that name. The trusted expected session id is required;
+	 * callers that lack it must preserve the transcript instead of asking the SDK to unlink it.
 	 */
-	async #deleteTranscript(file: string, scope?: SessionScope, expectedSessionId?: string): Promise<void> {
+	async #deleteTranscript(file: string, scope: SessionScope | undefined, expectedSessionId: string): Promise<void> {
+		if (!expectedSessionId) throw new Error("Missing transcript identity for deletion");
 		await deleteEmbeddedSession(this.#sessionPath(file, scope), {
 			...deleteOptions(scope),
-			...(expectedSessionId === undefined ? {} : { expectedSessionId }),
+			expectedSessionId,
 		});
 	}
 	/** A catalog row whose transcript was removed by another surface. */
@@ -2375,9 +2380,8 @@ export class DesktopHost {
 	async #staleTranscriptProven(
 		file: string,
 		scope: SessionScope | undefined,
-		expectedSessionId: string | undefined,
+		expectedSessionId: string,
 	): Promise<boolean> {
-		if (expectedSessionId === undefined) return false;
 		let resolved: string;
 		try {
 			resolved = this.#sessionPath(file, scope);
@@ -2463,6 +2467,13 @@ export class DesktopHost {
 					continue;
 				}
 			}
+			const expectedSessionId = deletion.sessionId;
+			if (!expectedSessionId) {
+				console.error("Desktop refused to replay a pending deletion without a trusted session identity");
+				this.#removePendingDeletion(deletion);
+				changed = true;
+				continue;
+			}
 			if (deletion.transcriptFingerprint === undefined) {
 				console.error("Desktop refused to replay a pending deletion without transcript identity evidence");
 				this.#removePendingDeletion(deletion);
@@ -2478,7 +2489,7 @@ export class DesktopHost {
 			}
 			if (currentFingerprint !== undefined && currentFingerprint !== deletion.transcriptFingerprint) {
 				const currentId = await this.#transcriptSessionId(deletion.file, deletion.scope);
-				if (currentId !== undefined && deletion.sessionId !== undefined && currentId !== deletion.sessionId) {
+				if (currentId !== undefined && currentId !== expectedSessionId) {
 					console.error("Desktop refused to replay a pending deletion after the path was replaced");
 					this.#discardStaleDeletion(metadata, deletion);
 					if (metadata) await this.#forgetDeliveries(metadata);
@@ -2492,13 +2503,13 @@ export class DesktopHost {
 			let deletionError: unknown;
 			try {
 				if (currentFingerprint !== undefined)
-					await this.#deleteTranscript(deletion.file, deletion.scope, deletion.sessionId);
+					await this.#deleteTranscript(deletion.file, deletion.scope, expectedSessionId);
 			} catch (error) {
 				deletionError = error;
 			}
 			if (deletionError) {
 				const mismatch = identityRefusal(deletionError);
-				if (mismatch && (await this.#staleTranscriptProven(deletion.file, deletion.scope, deletion.sessionId))) {
+				if (mismatch && (await this.#staleTranscriptProven(deletion.file, deletion.scope, expectedSessionId))) {
 					this.#discardStaleDeletion(metadata, deletion);
 					if (metadata) await this.#forgetDeliveries(metadata);
 					changed = true;
@@ -2570,6 +2581,7 @@ export class DesktopHost {
 			(current !== undefined && current !== deletion.transcriptFingerprint)
 		)
 			throw new Error("Transcript changed since deletion was requested");
+		const needsDelete = current !== undefined || deletion.transcriptFingerprint === undefined;
 		let deletionError: unknown;
 		try {
 			// Losing an observed original during persistence or retry never grants new
@@ -2577,8 +2589,22 @@ export class DesktopHost {
 			// contract across retries, but only while the path remains absent.
 			if (current === undefined && deletion.transcriptFingerprint === undefined && deletion.scope !== "managed")
 				throw new Error("Cannot verify cleanup of a missing private transcript. Its catalog entry was retained.");
-			if (current !== undefined || deletion.transcriptFingerprint === undefined)
+			if (needsDelete) {
+				if (!expectedSessionId) {
+					// A legacy row saved before transcript identities were recorded cannot be
+					// verified against a replacement path. Keep the row and transcript, drop only intent.
+					this.#removePendingDeletion(deletion);
+					try {
+						await this.#save();
+					} catch (saveError) {
+						console.error(
+							`Desktop could not clear an unverifiable deletion intent: ${this.#diagnostic(saveError)}`,
+						);
+					}
+					throw new Error(MISSING_TRANSCRIPT_IDENTITY);
+				}
 				await this.#deleteTranscript(deletion.file, deletion.scope, expectedSessionId);
+			}
 		} catch (error) {
 			deletionError = error;
 		}
@@ -2598,6 +2624,7 @@ export class DesktopHost {
 			}
 			if (
 				identityRefusal(deletionError) &&
+				expectedSessionId !== undefined &&
 				(await this.#staleTranscriptProven(deletion.file, deletion.scope, expectedSessionId))
 			) {
 				// The path now holds another conversation or is gone: preserve it, drop only the stale row/intent.

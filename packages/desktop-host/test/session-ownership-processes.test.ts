@@ -860,7 +860,7 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		const sessionId = manager.getSessionId();
 		await manager.close();
 		await holdInTerminal(sessionId);
-		const refused = await sdk.deleteEmbeddedSession(file, { owner: { surface: "app" } }).then(
+		const refused = await sdk.deleteEmbeddedSession(file, { expectedSessionId: sessionId, owner: { surface: "app" } }).then(
 			() => undefined,
 			(error: unknown) => error,
 		);

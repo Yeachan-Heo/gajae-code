@@ -1604,6 +1604,77 @@ test("an existing private transcript keeps opening in place after the store chan
 	expect(await Bun.file(legacyFile).exists()).toBe(true);
 });
 
+test("a legacy private transcript without a trusted identity is preserved across replay and deletion", async () => {
+	const h = await fixture();
+	const privateDirectory = path.join(h.dataDir, "sessions");
+	const project = await h.call<DesktopProject>("project.open", { path: h.projectDir });
+	const legacy = SessionManager.create(
+		h.projectDir,
+		SessionManager.explicitDestination(path.join(privateDirectory, project.id)),
+	);
+	h.track(legacy);
+	legacy.appendMessage({
+		role: "user",
+		content: [{ type: "text", text: "written before trusted transcript identities" }],
+		timestamp: Date.now(),
+	});
+	await legacy.ensureOnDisk();
+	await legacy.flush();
+	const legacyFile = legacy.getSessionFile();
+	if (!legacyFile) throw new Error("Legacy transcript was not persisted");
+	await legacy.closeStrict();
+	const bytes = await Bun.file(legacyFile).text();
+	const legacyId = crypto.randomUUID();
+	const file = path.relative(privateDirectory, legacyFile);
+	const stat = await fs.stat(legacyFile);
+	const transcriptFingerprint = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+	const catalogPath = path.join(h.dataDir, "catalog.json");
+	await Bun.write(
+		catalogPath,
+		JSON.stringify({
+			version: 1,
+			projects: [{ id: project.id, name: "project", path: h.projectDir }],
+			sessions: [
+				{
+					id: legacyId,
+					projectId: project.id,
+					title: "Legacy conversation",
+					starred: false,
+					file,
+				},
+			],
+			pendingDeletes: [
+				{
+					id: legacyId,
+					file,
+					transcriptFingerprint,
+				},
+			],
+		}),
+	);
+	using deletion = vi.spyOn(sdk, "deleteEmbeddedSession");
+	await h.restart();
+	await h.call("project.open", { path: h.projectDir });
+	const replayed = (await Bun.file(catalogPath).json()) as {
+		sessions: Array<{ id: string }>;
+		pendingDeletes?: Array<{ id: string }>;
+	};
+	expect(replayed.sessions.some(row => row.id === legacyId)).toBe(true);
+	expect(replayed.pendingDeletes ?? []).toEqual([]);
+	expect(await Bun.file(legacyFile).text()).toBe(bytes);
+	await expect(h.call("session.delete", { sessionId: legacyId })).rejects.toThrow(
+		"Cannot verify this conversation's transcript identity",
+	);
+	const refused = (await Bun.file(catalogPath).json()) as {
+		sessions: Array<{ id: string }>;
+		pendingDeletes?: Array<{ id: string }>;
+	};
+	expect(refused.sessions.some(row => row.id === legacyId)).toBe(true);
+	expect(refused.pendingDeletes ?? []).toEqual([]);
+	expect(await Bun.file(legacyFile).text()).toBe(bytes);
+	expect(deletion).not.toHaveBeenCalled();
+});
+
 test("a missing private transcript cannot authorize cleanup or a replacement on retry", async () => {
 	const h = await fixture();
 	const project = await h.call<DesktopProject>("project.open", { path: h.projectDir });

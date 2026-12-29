@@ -1,5 +1,0 @@
-### Added
-- Add embedding helpers for applications that share transcripts with the terminal: `readEmbeddedTranscriptTail` reports a session's committed and held transcript tails (a repeat check on an unchanged file costs one `stat`), `isEmbeddedAppendRefused` reports the store's lasting refusal of a stale writer, `readEmbeddedTranscriptHistory` reads a transcript's conversation for display without opening a session or taking a writer, and `isEmbeddedAncestor` decides whether a saved position was the end of the transcript before something was appended.
-- `createEmbeddedAgentSession` now admits a transcript recorded under another spelling of the same project directory (macOS `/var` or `/tmp` for `/private/...`, a symlinked folder) instead of refusing it as a different project.
-- Add `isEmbeddedWriteUncertain` to distinguish a write that may already have committed from a refusal. Reopen the session before retrying.
-- Claim newly opened sessions, fork destinations and deletions under the embedding's `owner` surface. Reading the source of a fork does not claim it.

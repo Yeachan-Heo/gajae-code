@@ -6,23 +6,14 @@ import { inspectSessionSchema } from "../session/internal/bounded-transcript";
 import {
 	buildSessionContext,
 	type FileEntry,
-	type ForkPublication,
 	migrateSessionEntries,
 	RESUME_TRANSCRIPT_MAX_BYTES,
 	type RestartSeedProjectionPolicy,
 	type SessionEntry,
-	SessionManager,
+	type SessionManager,
 } from "../session/session-manager";
-import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
-import { FileSessionStorage } from "../session/session-storage";
 import type { CreateAgentSessionResult } from "./session";
 import { parseStoredSessionEntriesStrict } from "./session-readonly/format";
-
-function embeddedOwnership(owner: { readonly surface: SessionOwnerSurface } | undefined): {
-	surface: SessionOwnerSurface;
-} {
-	return { surface: owner?.surface ?? sessionOwnerSurface() };
-}
 
 /** Read-only previews may traverse unknown entry kinds without displaying their contents. */
 export interface EmbeddedTranscriptReadOptions {
@@ -468,41 +459,4 @@ export function isEmbeddedWriteUncertain(
 	session: Pick<CreateAgentSessionResult["session"], "sessionManager">,
 ): boolean {
 	return session.sessionManager.hasUncertainTranscriptWrite();
-}
-
-/** Roll back an unpublished fork only after release and durable catalog rollback. */
-export async function deleteEmbeddedFork(
-	publication: ForkPublication,
-	owner: { readonly surface: SessionOwnerSurface },
-): Promise<void> {
-	const { file, sessionId, identity } = publication;
-	if (!sessionId || !identity) throw new Error("Missing fork publication evidence");
-	const ownership = embeddedOwnership(owner);
-	if (publication.managed) return SessionManager.deleteManagedCandidate(file, ownership, sessionId, { ...identity });
-	return SessionManager.deleteExplicitCandidate(file, ownership, sessionId, { ...identity });
-}
-
-/**
- * The embedding must first release its writer and remove the durable catalog reference. The
- * transcript is claimed under `owner`'s surface for the delete, so one another process holds is
- * refused (an `Error` whose `cause` is the `SessionHeldError`) and left as it was.
- */
-export async function deleteEmbeddedSession(
-	file: string,
-	options?: {
-		managed?: true;
-		owner?: { readonly surface: SessionOwnerSurface };
-		/** Refuse to unlink unless the transcript header still names this SDK session id. */
-		expectedSessionId?: string;
-	},
-): Promise<void> {
-	const ownership = embeddedOwnership(options?.owner);
-	if (!options?.managed) return SessionManager.deleteExplicitCandidate(file, ownership, options?.expectedSessionId);
-	if (await Bun.file(file).exists()) {
-		// The managed delete removes transcript, artifacts, and sidecars inside its verified
-		// transaction; a post-delete pathname cleanup could unlink a newly reopened transcript.
-		await SessionManager.deleteManagedCandidate(file, ownership, options?.expectedSessionId);
-		return;
-	}
-	await new FileSessionStorage().deleteSessionArtifacts(file);
 }

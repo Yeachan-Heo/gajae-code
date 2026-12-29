@@ -823,7 +823,7 @@ test("a conversation whose transcript the terminal deleted can be removed", asyn
 	await h.call("project.open", { path: h.projectDir });
 	expect(h.snapshot().sessions.map(session => session.id)).toEqual([terminal.id]);
 	// The terminal removes its own transcript through the SDK.
-	await sdk.deleteEmbeddedSession(terminal.file, { managed: true });
+	await sdk.deleteEmbeddedSession(terminal.file, { managed: true, expectedSessionId: terminal.id });
 	await h.call("session.delete", { sessionId: terminal.id });
 	expect(h.snapshot().sessions).toEqual([]);
 	await h.call("bootstrap");
@@ -918,7 +918,7 @@ test("a catalog saved by an earlier build keeps loading, and its terminal refere
 	const listed = await h.persist("Still in the store");
 	const gone = await h.persist("Removed since");
 	await h.call("project.open", { path: h.projectDir });
-	await sdk.deleteEmbeddedSession(gone.file, { managed: true });
+	await sdk.deleteEmbeddedSession(gone.file, { managed: true, expectedSessionId: gone.id });
 	await h.restartOnEarlierCatalog([listed.id, gone.id]);
 	// Both rows load. Neither has a transcript path yet, so neither can open: no reason is known
 	// before a listing has run.
