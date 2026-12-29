@@ -608,13 +608,13 @@ export class ProviderSetupControls {
 		commit: CommitReload,
 		originPin?: () => { provider: string; baseUrl: string } | undefined,
 	): ModelsConfigCommit {
-		return rename => {
+		return (rename, stagedFile) => {
 			try {
 				const auth = this.#session.modelRegistry.authStorage;
 				const pin = originPin?.();
 				const run = (): void => {
 					validate();
-					commit.hold();
+					commit.hold(stagedFile);
 					rename();
 				};
 				if (pin) auth.underCredentialWriteLockWithOriginPin(pin.provider, pin.baseUrl, run);

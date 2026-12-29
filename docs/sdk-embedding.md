@@ -337,6 +337,8 @@ a cancellation request is not proof that extension work was cleaned up.
 
 For a successful captured fork, `manager.getForkPublication()` returns the staged writer's original `ForkPublication` (final file, session ID, managed flag and file identity), or `undefined` without file-backed writer evidence. The result is a copy, not a fresh stat. Appends and replacements do not update it. Switching to another session discards it; reopening a transcript does not recreate it. It is not authorization to delete a transcript or its artifacts.
 
+When branching from a captured fork, a committed file-backed successor gets its own writer receipt. A branch before the first turn may instead reserve a path without creating a transcript. `hasUnpublishedForkReservation()` distinguishes that state from a failed write. After releasing the manager, `discardReservedForkArtifacts()` removes only the original empty local artifact tree of a never-attempted reservation. It never removes a transcript that appeared at that path.
+
 ## Session manager behavior (persistent vs in-memory)
 
 `AgentSession` always uses a `SessionManager`; behavior depends on which factory you use.
@@ -431,6 +433,22 @@ For a failed transcript write, `isTranscriptBusy(error)` identifies contention b
 - A broker that predates this refuses every close of such a session. Publish endpoints only while `brokerSupportsOwnerSessionClose(agentDir)` is true (it starts the broker on demand, which can take seconds, so bound the wait and reuse the answer), so a remote close is answered by the owner; leave `sdkHostModeSupported` off otherwise.
 - `sdkEndpointAttachedClients(sessionId)` counts the clients attached to the session's endpoint, leaving out observer-only sockets (an idle chat daemon). Use it to keep a session open while a remote client is attached. `session.isSdkRunActive` tells whether the run in progress carries a remote client's message received through the endpoint, rather than only the process's own prompts, its queued messages or an extension's turns. It is true from `agent_start` for a run a remote prompt started, and from the moment a remote steer or follow-up is consumed into a running run; read it at `agent_start` and at `turn_start` to see both.
 - A process that sanitizes its own `process.env` can save a startup snapshot and pass it to `setBrokerLaunchEnvironment(env)` before changing directories. The SDK filters project `.env` values from the snapshot using the same rules as a terminal launch. The broker can outlive the process and launch hosts for sessions in other projects.
+
+## Embedded session deletion
+
+After releasing the writer and durably removing the catalog reference, a trusted host can call `deleteEmbeddedSession(file, { expectedSessionId, owner, managed: true })` for a managed transcript. Omit `managed` for an operator-selected explicit directory. Supply the absolute `.jsonl` path and the ID recorded before release, not an ID read back from the path at deletion time. The ID identifies a session, not a particular historical version of its bytes.
+
+For a fork that the host has not published to its catalog, retain the writer's `getForkPublication()` result. After releasing the writer and rolling back any catalog reference, `deleteEmbeddedFork(receipt, owner)` checks the exact file generation as well as its ID. Never reconstruct the receipt by reopening the file or fall back to ID-only deletion after a refusal. The SDK exports `SessionDeleteVerificationError` to identify a verification failure and `safeManagedCandidateSessionId` to validate catalog IDs before use.
+
+Use a fresh managed path for each new session, including when a lifecycle launcher reuses a preallocated ID. After a completed retirement, `deleteEmbeddedSession` treats the same path and ID as a retry. If that path is occupied again, it refuses deletion with an identity error and preserves the new transcript and siblings. An ID-only call cannot distinguish a delayed retry from a request to delete the successor.
+
+A missing managed transcript does not authorize sibling cleanup. Managed deletion records the identities of the spill files it inspected before retirement. After an interruption, managed scope recovery uses that record before marking cleanup complete. It does not rescan for new files or authorize replacements. An older deletion record without spill evidence cannot authorize this cleanup. Even if that record says cleanup completed, a retry reports pending cleanup when an untracked spill remains. A record for a different session ID cannot establish completion either: a missing path with residual payload stays pending, without deleting that payload.
+
+For an explicit transcript, the first call records its authorized generations before removal. If the transcript was already absent, only its reserved artifact directory and spill names are eligible for that first capture under the path lock. On Windows, a case variant of a spill must resolve to the same file through the requested spelling. Tree deletion refuses named streams on files or directories because they are not part of the authorized snapshot. On Windows, writers and repairs acquire the distinct legacy lowercase lock keys for all ordinal-equivalent spellings, in sorted order. If a name would require more than 64 keys, the operation fails before acquiring any of them rather than leaving an older writer unprotected. Do not reuse that namespace for unrelated data. A dangling link is not absence. Reserved staging paths and staged artifact trees are not eligible for absence-based cleanup.
+
+Retry with the same trusted home, absolute path, session ID and storage mode. The runtime keeps private plans and completion records under `.gjc/runtime/explicit-deletions` and managed retry references under `.gjc/runtime/managed-spill-retries`. Before publishing the private plan, the SDK durably creates a `.gjc-retired-*` marker beside the explicit transcript. If publication is interrupted or the plan is lost, the marker blocks another capture for the retired ID. A marker alone never permits removal; preserve the files for manual reconciliation in that case. With no transcript, any retirement at that path prevents recapture, even under a different ID. A new live session at the same path can be deleted only after its distinct ID and file identity are verified. A path-only marker without ID evidence still blocks recapture. Tree removal has a separate completion receipt, so spill recovery does not depend on a scrubbed directory remaining on disk. Empty quarantine files can remain as proof that the exact payload was scrubbed; do not remove them during recovery. Do not reconstruct a missing plan from empty files. For an older verified POSIX retirement with a recorded plan but no retry pointer, recovery can sync the original empty quarantine in place if its device and inode match and its creation time predates retirement. Missing or ambiguous generation evidence leaves cleanup pending. This never authorizes sibling cleanup.
+
+Ownership enforcement rejects competing holders; observe mode records contention without blocking, and off mode does not claim the session. A cleanup failure can follow transcript removal; inspect state before retrying. This helper does not replace managed verified deletion with independent identity evidence.
 
 ## Embedded session factory
 
@@ -619,14 +637,89 @@ keeps its queue slot during this window and runs once the restore releases. A re
 that sees such a commit releases, waits for the reload, and repeats cleanup and
 discovery against the committed config. If the latest commit's reload failed or left a
 models.yml config error, the restore fails startup instead of using the previous configuration,
-until a later commit or full reload succeeds without one. If any commit was pending when the
-restore started, was queued after the model was selected, or interrupted its
-selection (including a settings fallback or a late recovery after extensions load), the SDK rebinds the exact
-selected provider/model to the committed catalog before building the agent. It never
-reselects another model there. A discovered model must also be listed by the provider's
-current endpoint; if it was not, the SDK fetches that provider's catalog once. Startup
-fails if the model is missing, has no current-endpoint listing, is no longer
-authenticated, or changed API.
+until a later commit or full reload succeeds without one. A commit pending when the
+restore is acquired, or queued after its cleanup and discovery but before a model is
+selected, is treated as an interrupted saved-chain selection: only a model resolved from
+the saved chain may survive, and the SDK rebinds that exact provider/model to the
+committed catalog before building the agent. A fallback chosen outside the saved chain
+after such a commit (settings fallback, recovery, or first-available fallback) fails
+startup instead. If no model is selected at all, such as when an unavailable saved
+credential pin leaves the session model-less with its re-pin diagnostic, startup still
+returns that model-less session instead of failing. A commit queued after the model was
+already selected — for example during extension loading after a settings fallback —
+rebinds the exact selected provider/model to the committed catalog, and if that model
+came from the saved chain and the commit removed it, may use a still-valid persisted
+successor from that chain. A successor must match its saved selector, keep an available
+credential pin, authenticate, and keep the selected model's API. Static catalog entries
+need no endpoint listing. Discovered successors require a current listing for the
+session's credential. The SDK rebuilds model-dependent prompt guidance before the
+first turn when the model selector or intent-field support changes.
+
+Provider setup creates an empty private `.gjc-provider-reload-*` directory beside
+the staged configuration before rename. Its name identifies the file, not the
+credential. A new registry that sees that pending generation cannot silently
+substitute an unrelated default for a missing saved model. A completed reload
+removes its own marker. If the offline setup reload lacks only the configured listing
+for the provider being added, its successful online setup probe can finish publication
+for the same registry, credential scope and file generation. A targeted probe cannot
+clear another provider's incomplete listing. CLI resume without an explicit credential selector attempts one
+`online-if-uncached` reload before saved-model selection if setup was interrupted.
+Failed discovery for an enabled, configured provider keeps the marker in place.
+A credential-scoped publication (including a targeted setup probe) can establish
+its own listing, but cannot retire a file-wide marker for other readers. Incomplete
+recovery, including disabled configured providers, does not authorize fallback.
+An adopted, verified newer listing counts as publication, not as a second live fetch.
+The SDK's saved-chain discovery opt-in does not authorize this full reload. A caller managing its own registry
+can explicitly run `await registry.refresh("online")` or `online-if-uncached`.
+Once the setup lock is available, a complete unscoped reload of that same file generation
+can retire its marker. An offline refresh, a failed load or disposal alone cannot recover it.
+A new configuration file does not inherit the old marker. A writer predating this
+protocol left no durable publication evidence. After an interrupted upgrade, an
+unmarked file cannot distinguish a completed legacy setup from an interrupted one.
+Even without a marker, automatic recovery outside an exhausted saved chain must
+verify a current listing for every configured provider it skips and confirm the
+recovered model in the destination listing. Before accepting an automatic cross-provider
+fallback, startup checks `models.yml` under the setup lock and compares its generation
+again after releasing the lock and before publishing the session. A concurrent
+replacement can require retrying the restore, even if the writer already finished
+its own reload. An unavailable listing does not mean
+that a model was withdrawn. If the provider of a concrete saved model is no
+longer registered and the selector cannot identify a current provider, an ordinary
+resume opens the conversation without a model. `modelFallbackMessage` identifies
+the missing model. Select a replacement with `/model` or `session.setModel(...)`
+before sending a prompt. An available successor in the saved chain still takes priority. A chain of unresolved selectors without a concrete saved
+model can still use the configured default. This cross-provider check does not
+require a new listing for an ordinary fallback inside the same provider.
+An explicit credential preference is not an automatic provider switch. Standalone CLI setup,
+including `--force`, records the marker before replacing the file. For custom setup
+writers, import `reloadAtCommit` from `@gajae-code/coding-agent/setup/provider-onboarding`.
+`reloadAtCommit(...).hold(stagedFile)` records the generation; `hold()`
+alone orders the in-process reload but provides no restart marker. If a failed
+replacement rolls back to a configuration with a pending reload, setup marks
+the newly staged rollback file before making it visible.
+While a restart marker remains unresolved, a saved dynamic model also needs listing
+evidence for the resumed credential. A fresh authoritative cache with the same
+request shape, endpoint and account can supply that evidence offline. A row discovered under another credential
+cannot authorize it, even when the model ID matches and both keys are usable.
+Shared restores also detect offline and static catalog reloads. Checking a saved
+model's listing or credential does not attach that credential to shared catalog rows.
+
+A provider configuration change may evict cached models before discovery finishes.
+For a still-registered provider, even an absent row does not prove
+removal: a current listing must exclude the selected model. A failed or missing listing
+blocks startup instead of authorizing a successor. On a caller-owned registry
+without `refreshSavedModelProviders: true`, saved-model restore and its commit checks
+never trigger cleanup, discovery, provider refresh, or a restore reservation themselves;
+a provider-setup control sharing that registry may still perform its own post-commit
+refresh. The SDK still waits for the pending commit reload to
+finish and rejects a failed reload before considering the catalog; only a saved-chain
+model or a removed saved model's valid successor already listed there is kept. A
+discovered model must also be listed by the provider's current endpoint; if it was not,
+the SDK fetches that provider's catalog once only when mutation is allowed. Startup fails
+if no eligible candidate remains, including when a discovered model lacks a required
+listing, authentication is lost, or the selected model changes API. A late recovery
+that re-resolves the same provider/id with a different API also fails instead of
+masking the change.
 Extensions that hold a restore reservation (`reserveSavedModelRestore`) must not await a
 same-scope refresh queued after a commit while they hold it: the commit waits for the
 holder and the refresh waits for the commit.

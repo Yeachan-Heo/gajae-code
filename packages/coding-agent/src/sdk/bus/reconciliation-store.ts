@@ -61,7 +61,7 @@ export interface DurableExecutionReconciliationRecord extends PromptCorrelation 
 	kind: ReconciliationKind;
 	clientRef?: string;
 	status: PromptReconciliationStatus;
-	error?: { code: string; message: string };
+	error?: { code: string; message: string; admitted?: false };
 	acceptedAt: number;
 	startedAt?: number;
 	terminalAt?: number;

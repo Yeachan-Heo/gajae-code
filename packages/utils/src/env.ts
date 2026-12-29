@@ -1,7 +1,15 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { canonicalEnvKey, getAgentDir, getConfigRootDir, getTrustedHomeDir, pathIdentityKey } from "./dirs";
+import { isEmbeddedCompiledModule } from "./cli-metadata";
+import {
+	canonicalEnvKey,
+	getAgentDir,
+	getConfigRootDir,
+	getTrustedHomeDir,
+	initialProjectEnvSnapshotFor,
+	pathIdentityKey,
+} from "./dirs";
 import { exportedEnvValue } from "./exported-env";
 import { isSafeEnvName, isSafeEnvValue } from "./spawn-env";
 
@@ -93,6 +101,12 @@ function loadProjectEnv(): {
 	incomplete?: boolean;
 } {
 	const cwd = process.cwd();
+	// Provenance also covers what Bun's autoload read from these files, which can
+	// differ from the values this function installs, so it is kept separate.
+	const { values: declared, dynamic, incomplete } = initialProjectEnvSnapshotFor(cwd) ?? projectEnvSnapshot(cwd);
+	if (!incomplete && dynamic.size === 0 && Object.keys(declared).length === 0) {
+		return { values: declared, loadedValues: {}, dynamic };
+	}
 	const nodeEnv = process.env.NODE_ENV || Bun.env.NODE_ENV;
 	// projectEnvSnapshot covers this file list, so a loaded value stays project-controlled.
 	const files = projectEnvLayerFiles(nodeEnv);
@@ -107,9 +121,6 @@ function loadProjectEnv(): {
 			if (dir === launchProjectDir()) launched.add(key);
 		}
 	}
-	// Provenance also covers what Bun's autoload read from these files, which can
-	// differ from the values this function installs, so it is kept separate.
-	const { values: declared, dynamic, incomplete } = projectEnvSnapshot(cwd);
 
 	const resolved = new Map<string, string>();
 	const resolving = new Set<string>();
@@ -150,10 +161,10 @@ type TrustedAgentEnvRead =
 	| { status: "unavailable"; values: Record<string, string> }
 	| { status: "ok"; values: Record<string, string> };
 
-function readTrustedAgentEnv(): TrustedAgentEnvRead {
+function readTrustedAgentEnv(agentDir?: string): TrustedAgentEnvRead {
 	let filePath: string;
 	try {
-		filePath = path.join(getAgentDir(), ".env");
+		filePath = path.join(agentDir ?? getAgentDir(), ".env");
 	} catch {
 		return { status: "unavailable", values: {} };
 	}
@@ -270,14 +281,24 @@ const homeEnv = trustedEnvHome && !credentialHomeIsCwd ? parseEnvFile(path.join(
 let piEnv: Record<string, string> = {};
 let agentEnv: Record<string, string> = {};
 let agentEnvDir: string | undefined;
+let initialTrustedAgentEnv: TrustedAgentEnvRead = { status: "unavailable", values: {} };
 try {
-	piEnv = parseEnvFile(path.join(getConfigRootDir(), ".env"));
+	const configRootDir = getConfigRootDir();
 	agentEnvDir = getAgentDir();
-	agentEnv = parseEnvFile(path.join(agentEnvDir, ".env"));
+	initialTrustedAgentEnv = readTrustedAgentEnv(agentEnvDir);
+	agentEnv =
+		initialTrustedAgentEnv.status === "ok"
+			? initialTrustedAgentEnv.values
+			: initialTrustedAgentEnv.status === "missing"
+				? {}
+				: parseEnvFile(path.join(agentEnvDir, ".env"));
+	piEnv =
+		path.resolve(configRootDir) === path.resolve(agentEnvDir)
+			? agentEnv
+			: parseEnvFile(path.join(configRootDir, ".env"));
 } catch {
 	// Keep credential resolution fail-closed when trusted user state is unavailable.
 }
-const initialTrustedAgentEnv = readTrustedAgentEnv();
 const projectLoadedEnv: Record<string, string | undefined> = Object.fromEntries(
 	Object.keys(projectEnv).map(key => [key, Bun.env[key]]),
 );
@@ -825,16 +846,7 @@ export function isBunTestRuntime(): boolean {
 	return Bun.env.BUN_ENV === "test" || Bun.env.NODE_ENV === "test";
 }
 
-/**
- * True when `moduleUrl` is a Bun standalone-binary module.
- * Bun rewrites `import.meta.url` for every module bundled into the executable
- * to an embedded virtual-filesystem path (`$bunfs`, `~BUN`, or `%7EBUN`).
- * This does not read the environment. `PI_COMPILED` is not evidence: a project
- * `.env` can declare it, and the launching shell can export it.
- */
-export function isEmbeddedCompiledModule(moduleUrl: string = import.meta.url): boolean {
-	return moduleUrl.includes("$bunfs") || moduleUrl.includes("~BUN") || moduleUrl.includes("%7EBUN");
-}
+export { isEmbeddedCompiledModule } from "./cli-metadata";
 
 /**
  * True when Bun's own dotenv autoload ran in this process: a source-run Bun program

@@ -20,6 +20,7 @@ import * as titleGenerator from "@gajae-code/coding-agent/utils/title-generator"
 import { type Component, Container, TUI } from "@gajae-code/tui";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { attachExactMcpControls } from "../src/runtime-mcp/redaction";
+import { createMainRootStub } from "./helpers/main-root-stub";
 import { loadTestTheme } from "./helpers/test-theme";
 
 class TestEditor extends Container {
@@ -172,6 +173,19 @@ async function createHarness(
 		},
 		refreshSlashCommandState: vi.fn(async () => {}),
 	} as unknown as InteractiveModeContext;
+	const context = ctx as unknown as {
+		editor: unknown;
+		editorContainer: { clear(): void; addChild(child: unknown): void; detachChild?(child: unknown): void };
+		ui: { setFocus(component: unknown): void; requestRender(force?: boolean): void };
+		restoreComposer?: () => void;
+		mainRoot?: unknown;
+	};
+	context.mainRoot = createMainRootStub({
+		editor: context.editor,
+		editorContainer: context.editorContainer,
+		ui: context.ui,
+		getRestoreComposer: () => context.restoreComposer,
+	});
 	const selectorController = new SelectorController(ctx);
 	ctx.showUserMessageSelector = () => selectorController.showUserMessageSelector(committedUiCleanup);
 	ctx.handleForkCommand = () => new CommandController(ctx).handleForkCommand();
