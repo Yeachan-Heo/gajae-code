@@ -79,7 +79,7 @@ describe("probeWindowsJobMemory", () => {
 		).toThrow("currentExecutablePath");
 	});
 
-	it("rejects stale same-version bindings without the owner-only reader or two-pass pruning", () => {
+	it("rejects stale same-version bindings without required read, prune or publication capabilities", () => {
 		const bindings = {
 			__piNativesVCurrent: () => undefined,
 			__gjcInstallTokioRuntime: () => undefined,
@@ -106,10 +106,12 @@ describe("probeWindowsJobMemory", () => {
 		expect(() => validate({ ...twoPass, pruneFileLock: undefined })).toThrow("two-pass");
 		expect(() => validate(twoPass)).toThrow("confined filesystem");
 		const current = { ...twoPass, __piNativesConfinedFsV1: () => undefined };
-		expect(() => validate(current)).toThrow("publishLinkedFileNoReplace");
-		const sync = { ...current, publishLinkedFileNoReplace: () => undefined };
-		expect(() => validate(sync)).toThrow("publishLinkedFileNoReplaceAsync");
-		const linked = { ...sync, publishLinkedFileNoReplaceAsync: () => undefined };
+		expect(() => validate(current)).toThrow("`publishLinkedFileNoReplace`");
+		const linked = {
+			...current,
+			publishLinkedFileNoReplace: () => undefined,
+			publishLinkedFileNoReplaceAsync: () => Promise.resolve(),
+		};
 		expect(() => validate(linked)).toThrow("RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync");
 		const StaticOnly = Object.assign(class {}, { renameManagedFileNoReplaceAsync: () => Promise.resolve() });
 		expect(() => validate({ ...linked, RecoveryFsRoot: StaticOnly })).toThrow("renameManagedFileNoReplaceAsync");
@@ -118,6 +120,11 @@ describe("probeWindowsJobMemory", () => {
 				return Promise.resolve();
 			}
 		}
-		validate({ ...linked, RecoveryFsRoot });
+		const complete = { ...linked, RecoveryFsRoot };
+		validate(complete);
+		// The sync name is a prefix of the async name. Require the exact missing export.
+		for (const name of ["publishLinkedFileNoReplace", "publishLinkedFileNoReplaceAsync"]) {
+			expect(() => validate({ ...complete, [name]: undefined })).toThrow(`\`${name}\``);
+		}
 	});
 });
