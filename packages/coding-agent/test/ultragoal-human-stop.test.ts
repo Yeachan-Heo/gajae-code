@@ -3296,6 +3296,79 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
 	});
 
+	test("a force-drop confirmed during reopened retry hold read blocks stale retry admission", async () => {
+		const h = await harness("steer", true, true, { goal: "none" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		const fresh = h.session.prompt("Independent follow-up before the second stop");
+		await h.started.promise;
+		for (let attempt = 0; attempt < 200 && (await readStoppedHistoryState(cwd, sessionId)) !== "resumed"; attempt++) {
+			await Bun.sleep(5);
+		}
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("resumed");
+		await h.session.abort();
+		await fresh;
+
+		const user = {
+			role: "user",
+			content: "Independent follow-up before the second stop",
+			timestamp: Date.now(),
+		} as const;
+		const aborted = { ...createAssistantMessage("cancelled"), stopReason: "aborted" } as const;
+		const agent = new Agent({ initialState: { tools: [], messages: [user, aborted] } });
+		const reloaded = new AgentSession({
+			agent,
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const history = stoppedHistoryFencePath(cwd, sessionId);
+		const originalBunFile = Bun.file.bind(Bun);
+		let pauseReads = false;
+		const readSpy = vi.spyOn(Bun, "file").mockImplementation((arg, opts) => {
+			const bunFile = originalBunFile(arg as string, opts);
+			if (pauseReads && String(arg) === history) {
+				pauseReads = false;
+				return {
+					json: async () => {
+						const raw = await bunFile.json();
+						entered.resolve();
+						await release.promise;
+						return raw;
+					},
+				} as ReturnType<typeof Bun.file>;
+			}
+			return bunFile;
+		});
+		const continueSpy = vi.spyOn(agent, "continue").mockResolvedValue();
+		let retry: Promise<boolean> | undefined;
+		try {
+			pauseReads = true;
+			retry = reloaded.retry();
+			await entered.promise;
+			await confirmInteractiveGoalStop(
+				() => reloaded,
+				async () => true,
+			);
+			expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+			release.resolve();
+			expect(await retry).toBe(false);
+			expect(continueSpy).not.toHaveBeenCalled();
+			expect(agent.state.messages).toEqual([user, aborted]);
+		} finally {
+			release.resolve();
+			await retry?.catch(() => {});
+			readSpy.mockRestore();
+			continueSpy.mockRestore();
+			await reloaded.dispose();
+		}
+	}, 15000);
+
 	test("a failed follow-up turn cannot reuse an earlier force-drop as a cleanup retry", async () => {
 		const h = await harness("steer", true, true, { goal: "none" });
 		const cwd = h.root.path();

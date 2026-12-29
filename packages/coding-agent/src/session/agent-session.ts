@@ -42366,6 +42366,7 @@ export class AgentSession {
 		const cwd = sessionManager.getCwd();
 		const sessionIdentityGeneration = sessionManager.getSessionIdentityGeneration();
 		const generation = this.#promptGeneration;
+		const humanStopGeneration = this.#humanGoalStopGeneration;
 		const sessionTransitionGeneration = this.#sessionTransitionGeneration;
 		const retryOwnershipUnchanged = () =>
 			this.sessionManager === sessionManager &&
@@ -42373,6 +42374,7 @@ export class AgentSession {
 			sessionManager.getCwd() === cwd &&
 			sessionManager.getSessionIdentityGeneration() === sessionIdentityGeneration &&
 			this.#promptGeneration === generation &&
+			this.#humanGoalStopGeneration === humanStopGeneration &&
 			this.#sessionTransitionGeneration === sessionTransitionGeneration &&
 			this.#sessionTransitionKind === undefined &&
 			!this.isStreaming &&
@@ -42401,7 +42403,7 @@ export class AgentSession {
 			this.#retryAttempt = 0;
 			this.#providerRetryMaxAttempts = undefined;
 			this.#managedFallbackProviderAttemptCount = 0;
-			this.#scheduleAgentContinue({ delayMs: 1 });
+			this.#scheduleAgentContinue({ delayMs: 1, humanStopGeneration });
 			return true;
 		}
 
@@ -42423,7 +42425,7 @@ export class AgentSession {
 		this.#managedFallbackProviderAttemptCount = 0;
 
 		// Re-attempt the turn
-		this.#scheduleAgentContinue({ delayMs: 1 });
+		this.#scheduleAgentContinue({ delayMs: 1, humanStopGeneration });
 
 		return true;
 	}
