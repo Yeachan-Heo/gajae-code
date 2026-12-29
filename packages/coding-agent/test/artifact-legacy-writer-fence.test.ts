@@ -4,6 +4,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { ArtifactManager } from "../src/session/artifacts";
+import type { HostedArtifactTarget } from "../src/session/internal/artifact-host-checkpoint";
+import { prepareHostedArtifactWriter } from "../src/session/internal/artifact-hosted-writer";
 import { createArtifactNamespace, openArtifactNamespace } from "../src/session/internal/artifact-namespace";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
 
@@ -46,6 +48,24 @@ async function issue() {
 		namespace.close();
 	}
 	return { parent, binding };
+}
+
+const roles = ["host", "parent", "witness", "transcripts"] as const;
+type Role = (typeof roles)[number];
+
+function preparedWriter() {
+	const dirs = Object.fromEntries(roles.map(role => [role, tempRoot()])) as Record<Role, string>;
+	const target: HostedArtifactTarget = {
+		host: openStore(dirs.host),
+		parent: openStore(dirs.parent),
+		witness: openStore(dirs.witness),
+		transcripts: openStore(dirs.transcripts),
+		sessionId: "writer-host",
+		name: "time_writer-host.jsonl",
+	};
+	const prepared = prepareHostedArtifactWriter(target, tempRoot());
+	for (const role of roles) stores.push(prepared.target[role]);
+	return { dirs, prepared };
 }
 
 afterEach(() => {
@@ -113,6 +133,59 @@ describe.skipIf(process.platform !== "linux")("legacy artifact writer fence", ()
 		await expect(new ArtifactManager(missing).save("legacy", "read")).rejects.toThrow(refusal);
 		expect(fs.existsSync(path.join(alias, ".staging"))).toBe(false);
 		await expect(new ArtifactManager(openStore(alias)).save("legacy", "read")).rejects.toThrow(refusal);
+	});
+
+	it("refuses legacy writer issuance at every prepared container child by path and store", async () => {
+		const { dirs, prepared } = preparedWriter();
+		for (const role of roles) {
+			const child = prepared.target[role].dir;
+			expect(child).toBe(path.join(dirs[role], "writer"));
+			expect(fs.existsSync(path.join(child, "artifact-generation"))).toBe(false);
+			expect(fs.existsSync(path.join(dirs[role], "artifact-generation"))).toBe(true);
+			for (const mode of ["path", "store"] as const) {
+				const manager = new ArtifactManager(mode === "path" ? child : openStore(child));
+				const before = await snapshot(dirs[role]);
+				await expect(manager.save("legacy", "bash")).rejects.toThrow(refusal);
+				expect(() => manager.allocateId()).toThrow(refusal);
+				expect(() => manager.publishAllocatedSync("0", "read", Buffer.from("late"))).toThrow(refusal);
+				await expect(manager.allocatePath("bash")).rejects.toThrow(refusal);
+				await expect(manager.createAttemptStaging("attempt")).rejects.toThrow(refusal);
+				expect(await manager.publishExactText("legacy")).toMatchObject({ outcome: "failed", diagnostic: refusal });
+				await expect(manager.publishNamedNoReplace(".artifact-id-0", Buffer.from("named"))).rejects.toThrow(
+					refusal,
+				);
+				await expect(manager.replaceNamed("named.log", "named")).rejects.toThrow(refusal);
+				await expect(manager.replaceNamedBytes("named.log", Buffer.from("named"))).rejects.toThrow(refusal);
+				expect(await snapshot(dirs[role])).toBe(before);
+			}
+		}
+	});
+
+	it("checks the prepared container marker through opaque writer aliases and missing descendants", async () => {
+		const { dirs, prepared } = preparedWriter();
+		const alias = path.join(tempRoot(), "opaque");
+		fs.symlinkSync(prepared.target.host.dir, alias, "dir");
+		const missing = path.join(alias, ".staging", "child");
+		const before = await snapshot(dirs.host);
+		await expect(new ArtifactManager(missing).save("legacy", "read")).rejects.toThrow(refusal);
+		expect(() => new ArtifactManager(missing).allocateId()).toThrow(refusal);
+		expect(fs.existsSync(path.join(alias, ".staging"))).toBe(false);
+		expect(await snapshot(dirs.host)).toBe(before);
+		const managed = new ArtifactManager(openStore(alias));
+		const afterOpen = await snapshot(dirs.host);
+		await expect(managed.save("legacy", "read")).rejects.toThrow(refusal);
+		expect(() => managed.allocateId()).toThrow(refusal);
+		expect(await snapshot(dirs.host)).toBe(afterOpen);
+		const nested = path.join(prepared.target.witness.dir, "nested");
+		fs.mkdirSync(nested, { mode: 0o700 });
+		await Bun.write(path.join(nested, "named.log"), "keep", { mode: 0o600 });
+		for (const mode of ["path", "store"] as const) {
+			const manager = new ArtifactManager(mode === "path" ? nested : openStore(nested));
+			const beforeNested = await snapshot(dirs.witness);
+			await expect(manager.save("legacy", "read")).rejects.toThrow(refusal);
+			expect(await manager.removeNamedBestEffort("named.log")).toBe(false);
+			expect(await snapshot(dirs.witness)).toBe(beforeNested);
+		}
 	});
 
 	it("rechecks a warm path after its ancestor is redirected", async () => {
@@ -279,6 +352,16 @@ describe.skipIf(process.platform !== "linux")("legacy artifact writer fence", ()
 		);
 		expect(await snapshot(root)).toBe(before);
 		expect(await new ArtifactManager(directory).save("normal", "bash")).toBe("0");
+	});
+
+	it("keeps an ordinary same-named writer writable without a container marker", async () => {
+		for (const mode of ["path", "store"] as const) {
+			const root = tempRoot();
+			const directory = path.join(root, "writer");
+			fs.mkdirSync(directory, { mode: 0o700 });
+			const manager = new ArtifactManager(mode === "path" ? directory : openStore(directory));
+			expect(await manager.save("normal", "bash")).toBe("0");
+		}
 	});
 
 	it("keeps ordinary names and unissued lookalikes writable", async () => {
