@@ -1,8 +1,7 @@
 import * as threads from "node:worker_threads";
-import { publishHostedArtifactAttempt } from "./artifact-group-store";
+import { openHostedWorkerPublisher } from "./artifact-group-store";
 import {
 	captureHostedArtifactCreation,
-	captureHostedArtifactState,
 	createHostedArtifactSession,
 	type HostedArtifactTarget,
 } from "./artifact-host-checkpoint";
@@ -39,7 +38,10 @@ function openTarget(issue: WriterIssue, access: "read-only" | "read-write"): Hos
 		name: issue.name,
 	};
 }
+let closePublisher: (() => void) | undefined;
 function release() {
+	closePublisher?.();
+	closePublisher = undefined;
 	for (const store of stores.splice(0).reverse()) store.close();
 }
 
@@ -57,22 +59,9 @@ async function issueWriter(issue: WriterIssue) {
 	}
 	const target = openTarget(issue, "read-write");
 	await createHostedArtifactSession(target, issue.cwd, issue.filesystemScope);
-	let state = captureHostedArtifactState(target);
-	const generation = state.generation;
-	if (state.nextId !== 0n) throw new Error("artifact_writer_refused");
-	return {
-		generation,
-		publish({ attemptId, slots }: Extract<WriterRequest, { kind: "publish" }>) {
-			state.check();
-			const tx = publishHostedArtifactAttempt({ ...target, generation, attemptId }, slots);
-			if (tx.generation !== generation || BigInt(tx.start) !== state.nextId)
-				throw new Error("artifact_host_changed");
-			state = captureHostedArtifactState(target);
-			if (state.generation !== generation || state.nextId !== BigInt(tx.start) + BigInt(tx.count))
-				throw new Error("artifact_host_changed");
-			return tx;
-		},
-	};
+	const publisher = openHostedWorkerPublisher(target);
+	closePublisher = publisher.close;
+	return publisher;
 }
 
 port.once("close", release);
@@ -89,7 +78,7 @@ port.once("message", async (issue: WriterRequest) => {
 		const receive = (request: WriterRequest) => {
 			try {
 				if (request.kind !== "publish") return stop(request.kind === "close" ? { kind: "closed" } : null);
-				const transaction = writer.publish(request);
+				const transaction = writer.publish(request.attemptId, request.slots);
 				port.once("message", receive);
 				reply({ kind: "published", transaction });
 			} catch {

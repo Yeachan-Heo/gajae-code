@@ -1,12 +1,13 @@
 import * as crypto from "node:crypto";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { isSessionTranscriptFileName } from "../../sdk/session-readonly/format";
 import { type ManagedFileSnapshot, sameIdentity } from "../../sdk/session-readonly/inspection";
 import { SAFE_SESSION_ID } from "../session-owner-holder";
 import { assertDisjointArtifactRoots, assertEmptyControl, inspectWitnessedArtifactIds } from "./artifact-id-control";
 import { issueArtifactSession, readArtifactSessionReceipt, resumeArtifactSession } from "./artifact-issuance-receipt";
-import { openArtifactNamespace } from "./artifact-namespace";
-import { ManagedSessionDescendantStore } from "./managed-session-storage";
+import { type ArtifactNamespace, type ArtifactNamespaceBinding, openArtifactNamespace } from "./artifact-namespace";
+import { ManagedSessionDescendantStore, managedDirectoryRoot } from "./managed-session-storage";
 
 const CHECKPOINT = "artifact-checkpoint";
 const BINDING = "artifact-binding";
@@ -228,23 +229,81 @@ export async function reserveHostedArtifactIds(input: HostedArtifactTarget, coun
 
 /** Capture before ticket publication. Never follow a competing exchange to another range. */
 export function prepareHostedArtifactRange(input: HostedArtifactTarget, count: number) {
+	return prepareRange(input, count);
+}
+
+interface WorkerReservation {
+	readonly receipt: ArtifactNamespaceBinding;
+	readonly namespace: ArtifactNamespace;
+	closed: boolean;
+	recovery?: ManagedSessionDescendantStore;
+}
+
+/** For the dedicated writer only. Retain one direct counter owner, never a counter value. */
+export function openHostedWorkerReservations(input: HostedArtifactTarget) {
+	const target = captureTarget(input);
+	const receipt = resumeArtifactSession(target.parent, target.witness, target.sessionId);
+	const worker: WorkerReservation = {
+		receipt,
+		namespace: openArtifactNamespace(target.parent, receipt),
+		closed: false,
+	};
+	return {
+		prepare(count: number) {
+			return prepareRange(target, count, worker);
+		},
+		close() {
+			if (worker.closed) return;
+			worker.closed = true;
+			worker.namespace.close();
+			worker.recovery?.close();
+		},
+	};
+}
+
+// After the first exchange, pin the local sidecar's name and identity before
+// returning to the worker loop. No writable open, sweep or repair on this path.
+function pinRecovery({ control }: ArtifactNamespaceBinding): ManagedSessionDescendantStore {
+	const directory = path.join(control.canonicalPath, ".gjc-recovery");
+	const root = managedDirectoryRoot(directory);
+	return new ManagedSessionDescendantStore(control, directory, undefined, undefined, undefined, root, "read-only");
+}
+
+export interface PreparedHostedRange {
+	readonly generation: string;
+	reserve(): { start: number; check(): void };
+}
+
+function checkWorker(worker: WorkerReservation): void {
+	if (worker.closed) throw new Error("artifact_writer_closed");
+	worker.recovery?.verifyRootSecurity();
+}
+
+function prepareRange(input: HostedArtifactTarget, count: number, worker?: WorkerReservation): PreparedHostedRange {
 	if (!Number.isSafeInteger(count) || count <= 0) throw new RangeError("invalid_artifact_id_count");
 	const target = captureTarget(input);
 	const { host, parent, witness, sessionId } = target;
 	host.assertArtifactNamespaceOwner();
 	const { current, binding, nextId, generation } = verifyTarget(target, count);
+	if (worker) checkWorker(worker);
 	const check = pin(target, current, binding);
 	return {
 		generation,
 		reserve() {
 			const receipt = resumeArtifactSession(parent, witness, sessionId);
 			if (receipt.generation !== generation) throw new Error("artifact_host_changed");
-			const namespace = openArtifactNamespace(parent, receipt);
+			if (worker && !isDeepStrictEqual(worker.receipt, receipt)) throw new Error("artifact_host_changed");
+			const namespace = worker?.namespace ?? openArtifactNamespace(parent, receipt);
 			try {
 				const end = nextId + BigInt(count);
 				check();
+				if (worker) checkWorker(worker);
 				host.replaceExpected(CHECKPOINT, activeRecord(binding, end), current, "witnessed-reservation");
 				const start = namespace.reserve(count);
+				if (worker) {
+					worker.recovery ??= pinRecovery(receipt);
+					worker.recovery.verifyRootSecurity();
+				}
 				const after = verifyTarget(target);
 				if (
 					BigInt(start) !== nextId ||
@@ -254,7 +313,7 @@ export function prepareHostedArtifactRange(input: HostedArtifactTarget, count: n
 					throw new Error("artifact_host_changed");
 				return { start, check: pin(target, after.current, binding) };
 			} finally {
-				namespace.close();
+				if (!worker) namespace.close();
 			}
 		},
 	};

@@ -9,6 +9,7 @@ import {
 	createHostedArtifactSession,
 	type HostedArtifactTarget,
 	inspectHostedArtifactSession,
+	openHostedWorkerReservations,
 	reserveHostedArtifactIds,
 } from "../src/session/internal/artifact-host-checkpoint";
 import { readArtifactSessionReceipt } from "../src/session/internal/artifact-issuance-receipt";
@@ -160,6 +161,38 @@ afterEach(() => {
 });
 
 describe.skipIf(process.platform !== "linux")("hosted artifact checkpoint", () => {
+	it("keeps the counter warm until close, fences pending ranges and resumes cold recovery on reopen", async () => {
+		const fixture = await issuedFixture();
+		const { target } = fixture;
+		const control = path.dirname(counterPaths(fixture).local);
+		const expired = Math.floor(Date.now() / 1000) - 3 * 60 * 60;
+		const candidate = path.join(
+			control,
+			".gjc-recovery",
+			`.gjc-managed-replace-complete-${process.pid}-0-${expired}`,
+		);
+		const worker = openHostedWorkerReservations(target);
+		try {
+			expect(worker.prepare(1).reserve().start).toBe(0);
+			// A new writable recovery root would immediately sweep this predecessor.
+			await Bun.write(candidate, "expired", { createPath: false });
+			fs.chmodSync(candidate, 0o600);
+			expect(worker.prepare(2).reserve().start).toBe(1);
+			expect(await Bun.file(candidate).text()).toBe("expired");
+			const pending = worker.prepare(4);
+			worker.close();
+			const before = await fixtureDigest(fixture);
+			expect(() => pending.reserve()).toThrow("artifact_writer_closed");
+			expect(() => worker.prepare(4)).toThrow("artifact_writer_closed");
+			expect(await fixtureDigest(fixture)).toBe(before);
+		} finally {
+			worker.close();
+		}
+		expect(await reserveHostedArtifactIds(target, 1)).toBe(3);
+		expect(await Bun.file(candidate).exists()).toBe(false);
+		expect(await inspectHostedArtifactSession(target)).toBe("verified");
+	});
+
 	it("rejects reservation exchanges outside the active record, role and direct owner", async () => {
 		const fixture = await issuedFixture();
 		const { host, parent } = fixture.target;

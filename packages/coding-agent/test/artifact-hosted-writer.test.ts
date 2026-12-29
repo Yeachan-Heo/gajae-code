@@ -91,6 +91,28 @@ function hostNextId(prepared: PreparedHostedArtifactWriter): number {
 	return Number(bytes.readBigUInt64BE(4));
 }
 
+function counterNextId(file: string, magic: "AID3" | "AIW3"): number {
+	const bytes = fs.readFileSync(file);
+	expect(bytes.subarray(0, 4).toString()).toBe(magic);
+	return Number(bytes.readBigUInt64BE(4));
+}
+
+function treeSnapshot(directory: string): string[] {
+	return fs
+		.readdirSync(directory, { recursive: true, encoding: "utf8" })
+		.sort()
+		.map(relative => {
+			const file = path.join(directory, relative);
+			const stat = fs.lstatSync(file, { bigint: true });
+			const contents = stat.isSymbolicLink()
+				? `link:${fs.readlinkSync(file)}`
+				: stat.isFile()
+					? `file:${fs.readFileSync(file).toString("base64")}`
+					: "directory";
+			return `${relative}:${stat.ino}:${stat.mode}:${contents}`;
+		});
+}
+
 afterEach(() => {
 	for (const store of stores.splice(0).reverse()) store.close();
 	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
@@ -318,4 +340,58 @@ describe.skipIf(process.platform !== "linux")("hosted artifact writer", () => {
 			await active.close();
 		}
 	});
+
+	for (const change of ["replacement", "symlink", "chmod"]) {
+		it(`closes as unknown without advancing any counter after local recovery ${change}`, async () => {
+			const prepared = preparedFixture();
+			const active = await prepared.start(new AbortController().signal);
+			try {
+				const generation = active.generation;
+				const signal = new AbortController().signal;
+				const firstAttempt = attemptId(1);
+				const first = await active.publish(firstAttempt, [{ tool: "bash", bytes: Buffer.from("first") }], signal);
+				expect(first).toMatchObject({ generation, start: 0, count: 1 });
+				const firstResult = committed(inspectAttempt(prepared, generation, firstAttempt));
+				expect(firstResult.transaction).toEqual(first);
+
+				const control = path.join(prepared.target.parent.dir, "artifacts-v2", "control");
+				const recovery = path.join(control, ".gjc-recovery");
+				const witnessCounter = path.join(prepared.target.witness.dir, "next-id");
+				const localCounter = path.join(control, "next-id");
+				const counters = () => ({
+					host: hostNextId(prepared),
+					witness: counterNextId(witnessCounter, "AIW3"),
+					local: counterNextId(localCounter, "AID3"),
+				});
+				const countersBefore = counters();
+				expect(countersBefore).toEqual({ host: 1, witness: 1, local: 1 });
+				if (change === "chmod") fs.chmodSync(recovery, 0o755);
+				else {
+					const displaced = `${recovery}-displaced`;
+					fs.renameSync(recovery, displaced);
+					if (change === "symlink") fs.symlinkSync(displaced, recovery);
+					else fs.mkdirSync(recovery, { mode: 0o700 });
+				}
+				const snapshot = () =>
+					[prepared.target.host, prepared.target.witness, prepared.target.parent].map(store =>
+						treeSnapshot(store.dir),
+					);
+				const before = snapshot();
+				const secondAttempt = attemptId(2);
+				// Bun's synchronous rejection matcher can starve the worker reply and close events.
+				const failure = await active
+					.publish(secondAttempt, [{ tool: "ssh", bytes: Buffer.from("second") }], signal)
+					.catch((reason: unknown) => reason);
+				expect(failure).toEqual(new Error("artifact_writer_unknown"));
+				await active.close();
+
+				expect(counters()).toEqual(countersBefore);
+				expect(snapshot()).toEqual(before);
+				expect(committed(inspectAttempt(prepared, generation, firstAttempt))).toEqual(firstResult);
+				expect(inspectAttempt(prepared, generation, secondAttempt)).toEqual({ status: "unknown" });
+			} finally {
+				await active.close();
+			}
+		});
+	}
 });

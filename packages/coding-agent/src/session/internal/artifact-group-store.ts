@@ -18,6 +18,8 @@ import {
 import {
 	captureHostedArtifactState,
 	type HostedArtifactTarget,
+	openHostedWorkerReservations,
+	type PreparedHostedRange,
 	prepareHostedArtifactRange,
 } from "./artifact-host-checkpoint";
 import { readArtifactSessionReceipt, resumeArtifactSession } from "./artifact-issuance-receipt";
@@ -625,17 +627,49 @@ export function publishHostedArtifactAttempt(
 	slots: readonly (ArtifactGroupBody | null)[],
 ): ArtifactGroupIdentity {
 	const target = { ...input };
-	return publishPrivateAttempt(target, slots, target);
+	return publishPrivateAttempt(target, slots, {
+		host: target.host,
+		prepare: count => prepareHostedArtifactRange(target, count),
+	});
+}
+
+/** Single-owner worker channel; any failed publication terminates this lease. */
+export function openHostedWorkerPublisher(input: HostedArtifactTarget) {
+	const target = { ...input };
+	let state = captureHostedArtifactState(target);
+	const generation = state.generation;
+	if (state.nextId !== 0n) throw new Error("artifact_writer_refused");
+	const reservations = openHostedWorkerReservations(target);
+	const hosted = { host: target.host, prepare: reservations.prepare };
+	return {
+		generation,
+		publish(attemptId: string, slots: readonly (ArtifactGroupBody | null)[]) {
+			try {
+				state.check();
+				const tx = publishPrivateAttempt({ ...target, generation, attemptId }, slots, hosted);
+				if (tx.generation !== generation || BigInt(tx.start) !== state.nextId)
+					throw new Error("artifact_host_changed");
+				state = captureHostedArtifactState(target);
+				if (state.generation !== generation || state.nextId !== BigInt(tx.start) + BigInt(tx.count))
+					throw new Error("artifact_host_changed");
+				return tx;
+			} catch (error) {
+				reservations.close();
+				throw error;
+			}
+		},
+		close: reservations.close,
+	};
 }
 
 function publishPrivateAttempt(
 	{ parent, witness, sessionId, generation, attemptId }: PrivateAttempt,
 	slots: readonly (ArtifactGroupBody | null)[],
-	hosted?: HostedArtifactTarget,
+	hosted?: { host: ManagedSessionDescendantStore; prepare(count: number): PreparedHostedRange },
 ): ArtifactGroupIdentity {
 	const scope = privateAttemptScope(sessionId, generation, attemptId, !!hosted);
 	const prepared = prepareGroup(slots);
-	const range = hosted && prepareHostedArtifactRange(hosted, prepared.manifest.length);
+	const range = hosted?.prepare(prepared.manifest.length);
 	if (range && range.generation !== generation) throw new Error("artifact_issuance_changed");
 	const tickets = hosted ? hosted.host : witness;
 	const issuance = issuanceIdentity(witness);
