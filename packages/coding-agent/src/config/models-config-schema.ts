@@ -109,8 +109,12 @@ const ModelThinkingSchema = z
 	// JSON Schema generation cannot infer the cross-field checks in superRefine.
 	.meta({
 		anyOf: [
-			{ properties: { defaultOff: { const: false } } },
-			{ properties: { defaultLevel: false, supportsOff: { const: true } } },
+			{ not: { required: ["defaultOff"] } },
+			{ properties: { defaultOff: { const: false } }, required: ["defaultOff"] },
+			{
+				properties: { defaultLevel: false, supportsOff: { const: true } },
+				required: ["defaultOff"],
+			},
 		],
 	});
 

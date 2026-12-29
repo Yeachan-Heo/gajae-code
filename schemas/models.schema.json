@@ -503,11 +503,21 @@
 									"additionalProperties": false,
 									"anyOf": [
 										{
+											"not": {
+												"required": [
+													"defaultOff"
+												]
+											}
+										},
+										{
 											"properties": {
 												"defaultOff": {
 													"const": false
 												}
-											}
+											},
+											"required": [
+												"defaultOff"
+											]
 										},
 										{
 											"properties": {
@@ -515,7 +525,10 @@
 												"supportsOff": {
 													"const": true
 												}
-											}
+											},
+											"required": [
+												"defaultOff"
+											]
 										}
 									]
 								},
@@ -942,11 +955,21 @@
 									"additionalProperties": false,
 									"anyOf": [
 										{
+											"not": {
+												"required": [
+													"defaultOff"
+												]
+											}
+										},
+										{
 											"properties": {
 												"defaultOff": {
 													"const": false
 												}
-											}
+											},
+											"required": [
+												"defaultOff"
+											]
 										},
 										{
 											"properties": {
@@ -954,7 +977,10 @@
 												"supportsOff": {
 													"const": true
 												}
-											}
+											},
+											"required": [
+												"defaultOff"
+											]
 										}
 									]
 								},

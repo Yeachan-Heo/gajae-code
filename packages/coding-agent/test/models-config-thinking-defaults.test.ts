@@ -11,7 +11,8 @@ describe("models.yml thinking defaults", () => {
 		["conflicting defaults", { defaultOff: true, defaultLevel: "low" }, false],
 		["explicit Off support", { defaultOff: true, supportsOff: true }, true],
 		["unspecified Off support", { defaultOff: true }, true],
-		["effort default", { defaultLevel: "low", supportsOff: false }, true],
+		["omitted defaultOff with effort default", { defaultLevel: "low", supportsOff: false }, true],
+		["omitted defaultOff with no optional fields", {}, true],
 		["explicit false", { defaultOff: false, defaultLevel: "low", supportsOff: false }, true],
 	] as const) {
 		const thinking = { mode: "effort", minLevel: "low", maxLevel: "high", ...fields };
