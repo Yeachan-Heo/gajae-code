@@ -2770,6 +2770,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showModelSelector(options);
 	}
 
+	refreshModelSelectorConfiguration(): void {
+		this.#selectorController.refreshConfiguration();
+	}
+
 	setAutoroutingEnabled(enabled: boolean): Promise<void> {
 		return this.#selectorController.setAutoroutingEnabled(enabled);
 	}
