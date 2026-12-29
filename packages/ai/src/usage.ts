@@ -200,6 +200,8 @@ export interface UsageFetchParams {
 	credential: UsageCredential;
 	baseUrl?: string;
 	signal?: AbortSignal;
+	/** Epoch ms at which `signal` times the request out; a retry that cannot start before it is pointless. */
+	deadlineAt?: number;
 }
 
 /** Shared runtime utilities for fetchers. */
