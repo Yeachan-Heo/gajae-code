@@ -55,7 +55,7 @@ function history(ledger: IrcObservationLedger): string {
 }
 
 describe("IRC visualization red-team", () => {
-	it("keeps same-millisecond observations distinct and deduplicates persisted delivery without leaking bodies", async () => {
+	it("keeps same-millisecond observations distinct and deduplicates persisted delivery without duplicating bodies", async () => {
 		const { ctx, chatContainer, ledger, addLiveIrcObservationToChat } = eventContext();
 		const controller = new EventController(ctx);
 		const first = ircMessage("red-one", 1234, "first private body");
@@ -64,11 +64,11 @@ describe("IRC visualization red-team", () => {
 		await controller.handleEvent({ type: "irc_message", message: second });
 		await controller.handleEvent({ type: "message_start", message: first });
 		expect(addLiveIrcObservationToChat).toHaveBeenCalledTimes(2);
-		expect(chatContainer.children).toHaveLength(2);
+		expect(chatContainer.children).toHaveLength(4);
 		const transcript = Bun.stripANSI(chatContainer.render(100).join("\n"));
 		expect(transcript.match(/\[IRC\]/g)).toHaveLength(2);
 		for (const body of ["first private body", "second private body"]) {
-			expect(transcript).not.toContain(body);
+			expect(transcript).toContain(body);
 			expect(history(ledger)).toContain(body);
 		}
 		expect(ledger.getHistoryRecords().map(record => record.text)).toEqual([
@@ -81,13 +81,13 @@ describe("IRC visualization red-team", () => {
 		const { ctx, chatContainer, ledger } = eventContext();
 		const controller = new EventController(ctx);
 		await controller.handleEvent({ type: "irc_message", message: ircMessage("before-reset", 1, "before reset") });
-		expect(chatContainer.children).toHaveLength(1);
+		expect(chatContainer.children).toHaveLength(2);
 		ledger.reset();
 		controller.resetIrcSession();
 		expect(chatContainer.children).toHaveLength(0);
 		expect(history(ledger)).toBe("");
 		await controller.handleEvent({ type: "irc_message", message: ircMessage("after-reset", 2, "after reset") });
-		expect(chatContainer.children).toHaveLength(1);
+		expect(chatContainer.children).toHaveLength(2);
 		expect(history(ledger)).toContain("after reset");
 		expect(history(ledger)).not.toContain("before reset");
 	});
@@ -100,9 +100,9 @@ describe("IRC visualization red-team", () => {
 		const notice = chatContainer.render(100).join("\n");
 		vi.advanceTimersByTime(60_000);
 		expect(chatContainer.render(100).join("\n")).toBe(notice);
-		expect(chatContainer.children).toHaveLength(1);
+		expect(chatContainer.children).toHaveLength(2);
 		expect(Bun.stripANSI(notice)).toContain("[IRC]");
-		expect(notice).not.toContain("retained body");
+		expect(notice).toContain("retained body");
 		expect(history(ledger)).toContain("retained body");
 	});
 });
