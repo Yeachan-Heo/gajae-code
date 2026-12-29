@@ -4217,21 +4217,39 @@ export class DesktopHost {
 		// interrupts, so every input that arrived earlier sees it from here on. A Stop that only
 		// cancelled a shell command, or could not proceed, returned above without recording.
 		this.#recordRunStop(live.metadata.id, arrival);
-		this.#cancelQuestions(live);
+		// A failure publishing a cancellation must not leave the remaining queue or provider running.
+		const failures: unknown[] = [];
+		try {
+			this.#cancelQuestions(live);
+		} catch (error) {
+			failures.push(error);
+		}
 		// An input still queued never reached the conversation, so Stop hands it back: `removed`
 		// returns its text to the composer, where `cancelled` would drop it. This write lands
 		// before the SDK's own cancellation report, which the final receipt then ignores.
 		for (const tracked of live.queued.values()) {
-			this.#handedBack.add(tracked.deliveryId);
-			if (tracked.submission.cancel()) await this.#delivery(tracked.deliveryId, { disposition: "removed" });
-			else this.#handedBack.delete(tracked.deliveryId);
+			try {
+				if (!tracked.submission.cancel()) continue;
+				// Mark the handoff before yielding to either SDK observer, even if the write fails.
+				this.#handedBack.add(tracked.deliveryId);
+				await this.#delivery(tracked.deliveryId, { disposition: "removed" });
+			} catch (error) {
+				failures.push(error);
+			}
 		}
 		// Stop means stop: the default cause ends the run without starting another. A user steer it
 		// did not take is dropped and reported removed; an agent follow-up stays queued for the next
 		// turn. The TUI's `user_interrupt` would resume into both at once. Outcomes are classified
 		// from the recorded Stop, not from the cause.
-		await live.sdk.abort({ timeoutMs: CLOSE_ABORT_TIMEOUT_MS });
-		this.#publish(live);
+		try {
+			await live.sdk.abort({ timeoutMs: CLOSE_ABORT_TIMEOUT_MS });
+			this.#publish(live);
+		} catch (error) {
+			failures.push(error);
+		}
+		if (failures.length === 1) throw failures[0];
+		if (failures.length)
+			throw new AggregateError(failures, "Stop could not complete all cancellations and delivery updates");
 	}
 	#recordRunStop(sessionId: string, arrival: number): void {
 		this.#runStops.set(sessionId, Math.max(this.#runStops.get(sessionId) ?? 0, arrival));

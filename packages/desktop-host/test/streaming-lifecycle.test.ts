@@ -307,6 +307,7 @@ describe("desktop streaming lifecycle", () => {
 			call,
 			snapshot,
 			project,
+			dataDir,
 			session,
 			sdk: captures[0]!.session,
 			control: captures[0]!.control,
@@ -666,6 +667,40 @@ describe("desktop streaming lifecycle", () => {
 			expect(receiptTrail(frames, id)).not.toContain("cancelled");
 		}
 		expect(sdk.messages.filter(message => message.role === "user").map(copyText)).toEqual(["long task"]);
+	});
+
+	test("Stop aborts and sweeps the remaining queue even when a removal cannot be committed", async () => {
+		const { call, snapshot, session, sdk, control, frames, dataDir } = await launch();
+		const sessionId = session.id;
+		const running = call("prompt", { sessionId, text: "long task" }, "active-run");
+		await control.started;
+		await call("prompt", { sessionId, text: "first", deliverAs: "followUp" }, "lost-receipt");
+		await call("prompt", { sessionId, text: "second", deliverAs: "followUp" }, "next-receipt");
+		const rename = fs.rename;
+		const journal = path.join(dataDir, "deliveries.json");
+		const blocked = vi.spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+			if (destination === journal && typeof source === "string") {
+				const saved: { receipts: DesktopSnapshot["deliveries"] } = await Bun.file(source).json();
+				if (saved.receipts.some(item => item.id === "lost-receipt" && item.disposition === "removed"))
+					throw new Error("delivery journal disk is full");
+			}
+			await rename(source, destination);
+		});
+		try {
+			await expect(call("abort", { sessionId })).rejects.toThrow("delivery journal disk is full");
+			expect(control.aborts).toBe(1);
+			expect(await running).toBeNull();
+			expect(await settledReceipts(snapshot, ["active-run", "lost-receipt", "next-receipt"])).toEqual({
+				"active-run": "cancelled",
+				"lost-receipt": "unknown",
+				"next-receipt": "removed",
+			});
+			expect(receiptTrail(frames, "lost-receipt")).not.toContain("cancelled");
+			expect(sdk.agent.hasQueuedMessages()).toBe(false);
+			expect(control.prompts).toHaveLength(1);
+		} finally {
+			blocked.mockRestore();
+		}
 	});
 
 	test("a steer admitted while Stop is settling the queue is returned as well", async () => {
