@@ -625,9 +625,14 @@ execution may retain a partial `present` receipt. Legacy version-1 reconciliatio
 records lack this additive field and project `unknown`.
 
 A submission whose preflight is rejected or cancelled, including by the requester
-connection closing, reports `failed` with `receiptState: "missing"`: it never ran and was
-not recorded. A `model_not_selected` refusal is the exception: it leaves no record, and
-the same `clientRef` can be submitted again. When another process holds the session under
+connection closing, reports `failed` with `receiptState: "missing"`: it never ran and leaves
+no durable prompt execution record. The host's transient preflight admission ledger may
+still retain a query-visible non-admission for that `clientRef` (`status: "failed"`,
+`error.admitted: false`) until the same `clientRef` is admitted again or the host restarts;
+that transient failure is not a durable prompt record. A `model_not_selected` refusal follows
+the same contract: `turn.result` can report the failed preflight result with
+`error.admitted: false`, while the reservation is released so the same `clientRef` can be
+submitted again on retry. When another process holds the session under
 enforced [session ownership](./session-ownership.md), a turn is refused with
 `live_session` and the holder's details. An accepted prompt whose continuation is refused
 because its model is no longer available with the provider's current configuration fails
@@ -734,8 +739,11 @@ Before sending, the owner publishes a crash-durable dispatch intent containing o
 `clientRef`, and prompt digest (never prompt text): the staged file is synced before its atomic rename, and on
 platforms with directory fsync the containing directory is synced before the prompt is sent; if that
 directory-entry barrier cannot be completed (for example, a mode 0300 directory that cannot be opened
-for fsync), dispatch fails closed before the host receives the prompt. The host
-`commandId` is written durably only after the ACK. Session state written before the durable-intent schema
+for fsync), dispatch fails closed before the host receives the prompt. A pending dispatch record observed
+as `admitted` while preflight is still running may persist the host correlation
+(`commandId`/`turnId`) before the ACK; it remains fenced as pending, not accepted. Acknowledged state
+(the `acknowledged` phase and `promptCommandId`) is written only after the ACK. Session state written
+before the durable-intent schema
 version (v1 and v2) without an intent is treated as ambiguous and fenced at startup rather than allowing a
 duplicate dispatch. If the owner terminates after host execution but before that write, or the host returns an
 `unknown` result, the replacement owner refuses a second dispatch and records an unresolved
