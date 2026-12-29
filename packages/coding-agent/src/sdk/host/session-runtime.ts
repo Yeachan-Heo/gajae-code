@@ -98,6 +98,7 @@ import {
 	formatPromptFailureForLocalLog,
 	hasLocalRefusalEvidence,
 	isPreservedProviderFailure,
+	markRefusalNotAdmitted,
 	PROMPT_FAILURE_MESSAGE_SUBMISSION,
 	type PromptFailureEvidence,
 	providerDiagnosticField,
@@ -106,6 +107,7 @@ import {
 	rephaseFailedOutcome,
 	sanitizeDurablePromptFailure,
 	sanitizePromptFailure,
+	sanitizePromptFailureRecord,
 } from "../prompt-failure";
 import type { SdkPromptTerminalOutcome } from "../prompt-status";
 import { TOOL_CALL_BOUNDARY_GRACE_MS, waitForToolCallBoundary } from "../prompt-tool-boundary";
@@ -422,7 +424,7 @@ export interface SdkOnlyInvocationRecord extends InvocationCorrelation {
 	acceptedAt: number;
 	startedAt?: number;
 	terminalAt?: number;
-	error?: { code: string; message: string };
+	error?: { code: string; message: string; admitted?: false };
 	content?: TurnResultContent;
 	receiptState?: Exclude<ReceiptState, "absent">;
 	outcome?: unknown;
@@ -1143,6 +1145,7 @@ function canonicalFailedOutcome(
 		category?: unknown;
 		providerCode?: unknown;
 		providerDiagnostic?: unknown;
+		admitted?: unknown;
 		localRefusal?: unknown;
 	},
 	provenance: "agent_failed" | "deadline" = "agent_failed",
@@ -1153,7 +1156,7 @@ function canonicalFailedOutcome(
 	const deadline = provenance === "deadline" || failure?.code === "prompt_deadline_exceeded";
 	const known = typeof failure?.code === "string" ? failure.code : undefined;
 	const explicit = providerCode ?? (typeof failure?.providerCode === "string" ? failure.providerCode : undefined);
-	return failedPromptOutcome({
+	const outcome = failedPromptOutcome({
 		code: deadline ? "prompt_deadline_exceeded" : "prompt_failed",
 		provenance: deadline ? "deadline" : "agent_failed",
 		...(explicit !== undefined
@@ -1165,6 +1168,7 @@ function canonicalFailedOutcome(
 		evidence,
 		...providerDiagnosticField(providerDiagnostic ?? failure?.providerDiagnostic),
 	});
+	return failure?.admitted === false ? { ...outcome, admitted: false } : outcome;
 }
 
 function canonicalTerminalOutcome(
@@ -1213,7 +1217,7 @@ interface InvocationRecord extends InvocationCorrelation {
 	deadlineRecoveryPending?: boolean;
 	startedAt?: number;
 	terminalAt?: number;
-	error?: { code: string; message: string };
+	error?: { code: string; message: string; admitted?: false };
 	content?: TurnResultContent;
 	receiptState?: Exclude<ReceiptState, "absent">;
 	outcome?: unknown;
@@ -1603,7 +1607,7 @@ export function createInvocationReconciliation(
 				// into a fresh process (origin/dev sanitization preserved). Sanitize an
 				// in-flight diagnostic too so a legacy promoted `model_unavailable`
 				// primary never survives recovery as the reserved local token.
-				if (record.error !== undefined) record.error = sanitizeDurablePromptFailure(record.error);
+				if (record.error !== undefined) record.error = sanitizePromptFailureRecord(record.error);
 				records.set(key(kind, candidate), canonicalizeHydratedDiagnostics(record));
 			}
 			cleanup();
@@ -1642,7 +1646,7 @@ export function createInvocationReconciliation(
 					record.terminalAt = Date.now();
 					record.error = { code: "process_restart", message: "Reconciliation incomplete after process restart." };
 				}
-				if (record.error !== undefined) record.error = sanitizeDurablePromptFailure(record.error);
+				if (record.error !== undefined) record.error = sanitizePromptFailureRecord(record.error);
 				record.revision = typeof record.revision === "number" ? record.revision : ++mutationRevision;
 				mutationRevision = Math.max(mutationRevision, record.revision);
 				records.set(key(record.kind, record), canonicalizeHydratedDiagnostics({ ...record }));
@@ -1975,7 +1979,7 @@ export function createInvocationReconciliation(
 				// claimed the terminal. Enrich the settled record instead of dropping it;
 				// never resurrect (status/terminalAt untouched), and first reason wins.
 				if (frame.type === "agent_failed") {
-					const failure = sanitizePromptFailure(frame.error);
+					const failure = sanitizePromptFailureRecord(frame.error);
 					// Attribution first: a same-code late frame may fill a MISSING
 					// diagnostic on the settled terminal without touching status,
 					// terminalAt, receipt, owner or the primary classifier. A
@@ -2049,7 +2053,7 @@ export function createInvocationReconciliation(
 					turnId: correlation.turnId,
 					error: formatPromptFailureForLocalLog(frame.error),
 				});
-				const failure = sanitizePromptFailure(frame.error);
+				const failure = sanitizePromptFailureRecord(frame.error);
 				if (next.error === undefined || (next.error.code === "agent_failed" && failure.code !== "agent_failed"))
 					next.error = failure;
 			} else {
@@ -2104,7 +2108,12 @@ export function createInvocationReconciliation(
 					) as InvocationOutcome;
 					if (next.error === undefined)
 						next.error = { code: incomingOutcome.code, message: incomingOutcome.message };
-					else next.error = { code: next.error.code, message: incomingOutcome.message };
+					else
+						next.error = {
+							code: next.error.code,
+							message: incomingOutcome.message,
+							...(next.error.admitted === false ? { admitted: false as const } : {}),
+						};
 					next.status = "failed";
 				} else if (next.error !== undefined) {
 					next.outcome = canonicalFailedOutcome(
@@ -2132,7 +2141,11 @@ export function createInvocationReconciliation(
 					);
 				if ((next.outcome as SdkPromptTerminalOutcome | undefined)?.kind === "failed") {
 					const failed = next.outcome as Extract<SdkPromptTerminalOutcome, { kind: "failed" }>;
-					next.error = { code: next.error?.code ?? failed.code, message: failed.message };
+					next.error = {
+						code: next.error?.code ?? failed.code,
+						message: failed.message,
+						...(next.error?.admitted === false ? { admitted: false as const } : {}),
+					};
 				}
 				next.receiptState = reduceReceiptState(
 					next.receiptState,
@@ -2422,7 +2435,11 @@ export function createInvocationReconciliation(
 						: priorFailure !== undefined &&
 								(resolvedOutcome.code === "prompt_deadline_exceeded" ||
 									priorFailure.code !== "prompt_deadline_exceeded")
-							? { code: priorFailure.code, message: resolvedOutcome.message }
+							? {
+									code: priorFailure.code,
+									message: resolvedOutcome.message,
+									...(priorFailure.admitted === false ? { admitted: false as const } : {}),
+								}
 							: { code: resolvedOutcome.code, message: resolvedOutcome.message };
 			} else if (kind === "prompt") {
 				// Evidence-based empty predicate (exact-head review P1/P2): the same
@@ -3579,9 +3596,11 @@ function createControlSurface(
 		if (clientRef === undefined) return undefined;
 		const trimmed = clientRef.trim();
 		if (!trimmed || trimmed.length > 128)
-			throw Object.assign(new Error("clientRef must be a non-empty string of at most 128 characters."), {
-				code: "invalid_input",
-			});
+			throw markRefusalNotAdmitted(
+				Object.assign(new Error("clientRef must be a non-empty string of at most 128 characters."), {
+					code: "invalid_input",
+				}),
+			);
 		return trimmed;
 	};
 	const submit = async (
@@ -3612,7 +3631,11 @@ function createControlSurface(
 		const correlation = newCorrelation();
 		// Preflight (a pre-prompt compaction, for example) can outlast the client's
 		// acknowledgement budget; the admission stays observable until it settles.
-		reconciliation.admit(kind, retainedClientRef, correlation);
+		try {
+			reconciliation.admit(kind, retainedClientRef, correlation);
+		} catch (error) {
+			throw markRefusalNotAdmitted(error);
+		}
 		onCreated?.(correlation);
 		const sdkRunToken = `${correlation.commandId}:${correlation.turnId}`;
 		const sdkRunCapability = createSdkRunCapability(sdkRunToken);
@@ -3627,7 +3650,7 @@ function createControlSurface(
 			});
 		};
 		const publishFailure = (error: unknown): void => {
-			const failure = sanitizePromptFailure(error);
+			const failure = sanitizePromptFailureRecord(error);
 			publishLifecycleFrame?.({
 				type: "agent_failed",
 				sessionId: ctx.sessionManager.getSessionId(),
@@ -3678,7 +3701,10 @@ function createControlSurface(
 			if (settled) return false; // Already settled and not accepted, didn't cancel
 			settled = true;
 			preflight.reject(
-				Object.assign(new Error("Prompt preflight was cancelled before execution."), { code: "busy" }),
+				Object.assign(new Error("Prompt preflight was cancelled before execution."), {
+					code: "busy",
+					admitted: false as const,
+				}),
 			);
 			return true; // Successfully cancelled
 		};
@@ -4025,12 +4051,18 @@ function createControlSurface(
 				...(retainedClientRef === undefined ? {} : { clientRef: retainedClientRef }),
 				...(acceptedFields?.() ?? {}),
 			};
-		} catch (error) {
+		} catch (caught) {
+			const uncertainQueued = isQueuedSubmissionUncertainError(caught);
+			const error = accepted || uncertainQueued ? caught : markRefusalNotAdmitted(caught);
 			if (!accepted) preflightController.abort();
 			if (!submission) settleAcceptedImageSubmission?.(correlation);
 			releaseAcceptedImage?.(correlation);
 			retireAcceptedQueueCancellation(acceptedQueueCancellations, correlation);
-			if (!accepted) reconciliation.release(kind, retainedClientRef, { cause: error });
+			// An uncertain queued submission may still be delivered: keep its
+			// admission reserved so turn.result continues reporting the same clientRef
+			// until delivery or a terminal outcome resolves it, instead of recording
+			// a definite non-admission that would let the harness retry it.
+			if (!accepted && !uncertainQueued) reconciliation.release(kind, retainedClientRef, { cause: error });
 			throw error;
 		} finally {
 			// Issue #7853: Keep the preflight in the set until the submission completes
@@ -5203,14 +5235,6 @@ function createControlSurface(
 	};
 	return {
 		prompt: async (text, images, clientRef, stagedImages, holdAwaitedJobs, expectedSdkRunToken) => {
-			const invalid = validateRequiredPromptText("turn.prompt", { text, images, stagedImages });
-			if (invalid) throw Object.assign(new Error(invalid.message), { code: invalid.code });
-			if (expectedSdkRunToken === null && ctx.isIdle?.() === false)
-				throw Object.assign(new Error("Session is not idle."), { code: "busy" });
-			if (stagedImages !== undefined && images !== undefined)
-				throw Object.assign(new Error("Direct and staged images cannot be mixed."), { code: "invalid_input" });
-			if (stagedImages !== undefined && !imageUploads)
-				throw Object.assign(new Error("Image uploads are unavailable."), { code: "operation_prohibited" });
 			let reservation: { images: ImageContent[]; release: () => void } | undefined;
 			let imageCorrelation: InvocationCorrelation | undefined;
 			try {
@@ -5218,6 +5242,20 @@ function createControlSurface(
 					"prompt",
 					clientRef,
 					({ queuedAtDispatch, sdkRunCapability, ...options }) => {
+						// Pre-check rejections run inside the admitted submission boundary so
+						// they are recorded as turn.result failures with admitted:false.
+						const invalid = validateRequiredPromptText("turn.prompt", { text, images, stagedImages });
+						if (invalid) throw Object.assign(new Error(invalid.message), { code: invalid.code });
+						if (expectedSdkRunToken === null && ctx.isIdle?.() === false)
+							throw Object.assign(new Error("Session is not idle."), { code: "busy" });
+						if (stagedImages !== undefined && images !== undefined)
+							throw Object.assign(new Error("Direct and staged images cannot be mixed."), {
+								code: "invalid_input",
+							});
+						if (stagedImages !== undefined && !imageUploads)
+							throw Object.assign(new Error("Image uploads are unavailable."), {
+								code: "operation_prohibited",
+							});
 						// submit has reserved reconciliation/clientRef before consuming staged IDs.
 						if (stagedImages !== undefined) {
 							reservation = imageUploads!.redeem(sdkControlRequesterContext.getStore(), stagedImages);

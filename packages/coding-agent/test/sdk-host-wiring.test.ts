@@ -125,6 +125,7 @@ import type {
 	ClientBridgePermissionOutcome,
 	ClientBridgePermissionToolCall,
 } from "../src/session/client-bridge";
+import { QueuedSubmissionUncertainError } from "../src/session/internal/prompt-ingress-refusal";
 import * as sessionSdkRunCapability from "../src/session/sdk-run-capability";
 import { readSdkRunCapability } from "../src/session/sdk-run-capability";
 import { SessionManager } from "../src/session/session-manager";
@@ -13863,6 +13864,68 @@ test("clientRef admission reservation is released when a submission is rejected 
 	await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, sessionContext);
 });
 
+test("native notifications host preserves an uncertain queued prompt admission for reconciliation", async () => {
+	const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-prompt-queued-uncertain-"));
+	dirs.push(cwd);
+	const sessionId = `sdk-prompt-queued-uncertain-${Date.now()}`;
+	const sessionContext = context(cwd, sessionId);
+	const handlers = start(
+		sessionContext,
+		undefined,
+		async () => {
+			throw new QueuedSubmissionUncertainError(new Error("post-enqueue refusal"));
+		},
+		true,
+	);
+	const endpointFile = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
+	await waitFor(() => fs.existsSync(endpointFile), "SDK endpoint");
+	const endpoint = (await Bun.file(endpointFile).json()) as { url: string; token: string };
+	const frames: Record<string, unknown>[] = [];
+	const socket = new WebSocket(`${endpoint.url}/?token=${encodeURIComponent(endpoint.token)}`);
+	sockets.push(socket);
+	socket.addEventListener("message", event => frames.push(JSON.parse(String(event.data))));
+	const opened = Promise.withResolvers<void>();
+	socket.addEventListener("open", () => opened.resolve(), { once: true });
+	socket.addEventListener("error", () => opened.reject(new Error("WS error")), { once: true });
+	await opened.promise;
+
+	socket.send(
+		JSON.stringify({
+			type: "control_request",
+			id: "queued-uncertain",
+			operation: "turn.prompt",
+			input: { text: "queued uncertain prompt", clientRef: "queued-uncertain-ref" },
+		}),
+	);
+	await waitFor(
+		() => frames.some(frame => frame.type === "control_response" && frame.id === "queued-uncertain"),
+		"queued uncertain control response",
+	);
+	const refused = frames.find(frame => frame.type === "control_response" && frame.id === "queued-uncertain")!;
+	expect(refused).toMatchObject({ ok: false, error: { code: "delivery_uncertain" } });
+	expect(refused.error).not.toHaveProperty("admitted");
+
+	socket.send(
+		JSON.stringify({
+			type: "query_request",
+			id: "queued-uncertain-result",
+			query: "turn.result",
+			input: { kind: "prompt", clientRef: "queued-uncertain-ref" },
+		}),
+	);
+	await waitFor(
+		() => frames.some(frame => frame.type === "query_response" && frame.id === "queued-uncertain-result"),
+		"queued uncertain result response",
+	);
+	const result = frames.find(frame => frame.type === "query_response" && frame.id === "queued-uncertain-result")!;
+	expect(result).toMatchObject({
+		ok: true,
+		result: { status: "admitted", kind: "prompt", clientRef: "queued-uncertain-ref", receiptState: "absent" },
+	});
+	expect(result).not.toMatchObject({ result: { status: "failed" } });
+	await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, sessionContext);
+});
+
 test("busy rejection releases the clientRef admission so a same-ref retry succeeds after the turn", async () => {
 	const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-prompt-busy-release-"));
 	dirs.push(cwd);
@@ -13895,7 +13958,23 @@ test("busy rejection releases the clientRef admission so a same-ref retry succee
 
 	// While busy, the same clientRef admission is rejected but must not linger.
 	const rejected = await prompt("busy-rejected", "rejected while busy", "busy-ref-retry");
-	expect(rejected).toMatchObject({ ok: false, error: { code: "busy" } });
+	expect(rejected).toMatchObject({ ok: false, error: { code: "busy", admitted: false } });
+	socket.send(
+		JSON.stringify({
+			type: "query_request",
+			id: "busy-result",
+			query: "turn.result",
+			input: { kind: "prompt", clientRef: "busy-ref-retry" },
+		}),
+	);
+	await waitFor(
+		() => frames.some(frame => frame.type === "query_response" && frame.id === "busy-result"),
+		"busy turn.result response",
+	);
+	expect(frames.find(frame => frame.type === "query_response" && frame.id === "busy-result")).toMatchObject({
+		ok: true,
+		result: { status: "failed", error: { code: "busy", admitted: false } },
+	});
 
 	await handlers.get("agent_end")?.({ type: "agent_end" }, sessionContext);
 

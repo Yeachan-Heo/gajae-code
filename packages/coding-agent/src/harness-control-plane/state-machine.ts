@@ -32,8 +32,8 @@ export function canTransition(from: HarnessLifecycle, to: HarnessLifecycle): boo
 }
 
 export interface NextAllowedActionsOptions {
-	/** Restored commands awaiting terminal evidence allow observation and retirement only. */
-	recoveryFence?: string;
+	/** Restored commands awaiting terminal evidence or an unresolved dispatch fence. */
+	recoveryFence?: string | null;
 	/** Additional live-owner/RPC readiness gate for submit, e.g. rpc-not-idle. */
 	submitUnavailableReason?: string | null;
 }
@@ -75,16 +75,17 @@ export function nextAllowedActions(
 	add("start", false, "session-already-exists");
 
 	// `submit` is owner-routed: it requires a live owner, a submit-ready lifecycle,
-	// and (for owner-observed responses) an idle/routable RPC backend.
+	// and (for owner-observed responses) an idle/routable RPC backend. An unresolved
+	// dispatch fence overrides every submit-readiness signal.
 	const submitReason =
 		options.recoveryFence ?? submitUnavailableReason(lifecycle, ownerLive, options.submitUnavailableReason ?? null);
 	add("submit", submitReason === null, submitReason ?? undefined);
 
 	// `recover` handles a dead/failed owner, so it is available without a live owner.
-	const reason = terminal ? `lifecycle-terminal:${lifecycle}` : options.recoveryFence;
-	add("recover", !reason, reason);
-	add("validate", !reason, reason);
-	add("finalize", !reason, reason);
+	const actionReason = terminal ? `lifecycle-terminal:${lifecycle}` : (options.recoveryFence ?? null);
+	add("recover", !actionReason, actionReason ?? undefined);
+	add("validate", !actionReason, actionReason ?? undefined);
+	add("finalize", !actionReason, actionReason ?? undefined);
 	add("retire", lifecycle !== "retired", lifecycle === "retired" ? "already-retired" : undefined);
 
 	return actions;
