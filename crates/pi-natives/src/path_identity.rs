@@ -6847,7 +6847,6 @@ pub(crate) mod platform {
 		digest_exact_file(&file, size)
 	}
 
-	#[derive(Clone, Copy)]
 	enum ScrubDisposition {
 		Retain,
 		RemovePredecessor,
