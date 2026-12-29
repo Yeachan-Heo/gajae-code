@@ -2781,7 +2781,6 @@ function canDeferBackupForPrimary(
 	}
 	return true;
 }
-
 function readAcceptedRegistrySnapshotsSync(
 	agentDir: string,
 	dependencies: Omit<ModelPresetRegistryDependencies, "agentDir">,
