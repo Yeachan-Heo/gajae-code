@@ -29,6 +29,7 @@ import {
 	acquireChatDaemonOwnership,
 	buildChatDaemonSpawnArgs,
 	ChatDaemonController,
+	chatDaemonGeneration,
 	chatDaemonPaths,
 } from "../src/sdk/bus/chat-daemon-control";
 import { tokenFingerprint } from "../src/sdk/bus/config";
@@ -1471,6 +1472,29 @@ describe("TelegramDaemonController provisional launcher signal fencing", () => {
 });
 
 describe("TelegramDaemonController.stop", () => {
+	test("retires a live persisted owner after provider configuration is removed", async () => {
+		const agentDir = tempAgentDir(trackedTemp);
+		const s = setPrivateAgentDir(Settings.isolated() as Settings, agentDir);
+		writeState(agentDir, freshState());
+		const alive = new Set<number>([999]);
+		const signals: NodeJS.Signals[] = [];
+		const result = await new TelegramDaemonController(s, {
+			pidAlive: pid => alive.has(pid),
+			pidIncarnation: () => "linux:100",
+			processReference: testProcessReference((pid, signal) => {
+				signals.push(signal);
+				if (signal === "SIGTERM") alive.delete(pid);
+			}),
+			sleep: async () => undefined,
+			spawn: () => {
+				throw new Error("stop must not spawn a replacement");
+			},
+		}).stop();
+		expect(result.ok).toBe(true);
+		expect(signals).toEqual(["SIGTERM"]);
+		expect((await new TelegramDaemonController(s).status()).configured).toBe(false);
+	});
+
 	test("stops a running owner without spawning a replacement", async () => {
 		const agentDir = tempAgentDir(trackedTemp);
 		const s = settings(agentDir);
@@ -1530,6 +1554,82 @@ describe("TelegramDaemonController.stop", () => {
 	});
 });
 describe("runDaemonCommand", () => {
+	test("daemon stop --all succeeds when providers are unconfigured and no owner is live", async () => {
+		const agentDir = tempAgentDir(trackedTemp);
+		const s = setPrivateAgentDir(Settings.isolated() as Settings, agentDir);
+		const controllers = Object.values(
+			createBuiltInDaemonControllers(s, {
+				telegram: { pidAlive: () => false, pidIncarnation: () => undefined },
+				discord: { pidAlive: () => false, pidIncarnation: () => undefined },
+				slack: { pidAlive: () => false, pidIncarnation: () => undefined },
+			}),
+		);
+		let exitCode = 0;
+		await runDaemonCommand(
+			{ action: "stop", kinds: [], all: true, json: false, force: true },
+			{ settings: s, controllers, setExitCode: code => (exitCode = code) },
+		);
+		expect(exitCode).toBe(0);
+	});
+
+	test("daemon stop --all retires live owners after provider configuration is removed", async () => {
+		const agentDir = tempAgentDir(trackedTemp);
+		const s = setPrivateAgentDir(Settings.isolated() as Settings, agentDir);
+		writeState(agentDir, freshState({ pid: 901 }));
+		for (const [kind, pid] of [
+			["discord", 902],
+			["slack", 903],
+		] as const) {
+			const paths = chatDaemonPaths(agentDir, kind);
+			fs.mkdirSync(paths.dir, { recursive: true });
+			fs.writeFileSync(
+				paths.state,
+				JSON.stringify({
+					version: 1,
+					kind,
+					pid,
+					ownerId: `owner-${kind}`,
+					identity: "persisted-identity",
+					incarnation: "linux:100",
+					startedAt: Date.now(),
+					heartbeatAt: Date.now(),
+					transportHealthy: true,
+					generation: chatDaemonGeneration(kind) - 1,
+				}),
+			);
+		}
+		const alive = new Set<number>([901, 902, 903]);
+		const signals: number[] = [];
+		const deps = {
+			pidAlive: (pid: number) => alive.has(pid),
+			pidIncarnation: (pid: number) => (alive.has(pid) ? "linux:100" : undefined),
+			processReference: (pid: number) =>
+				alive.has(pid)
+					? {
+							incarnation: "linux:100",
+							termination: "cooperative" as const,
+							signalRoot: (signal: NodeJS.Signals) => {
+								if (signal === "SIGTERM") {
+									signals.push(pid);
+									alive.delete(pid);
+								}
+							},
+						}
+					: undefined,
+			sleep: async () => undefined,
+		};
+		const controllers = Object.values(
+			createBuiltInDaemonControllers(s, { telegram: deps, discord: deps, slack: deps }),
+		);
+		let exitCode = 0;
+		await runDaemonCommand(
+			{ action: "stop", kinds: [], all: true, json: false, force: true },
+			{ settings: s, controllers, setExitCode: code => (exitCode = code) },
+		);
+		expect(exitCode).toBe(0);
+		expect(signals.sort()).toEqual([901, 902, 903]);
+	});
+
 	function fakeController(status: DaemonStatus, result: DaemonOperationResult): BuiltInDaemonController {
 		return {
 			kind: "telegram",
