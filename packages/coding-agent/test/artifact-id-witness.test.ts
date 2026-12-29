@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -112,6 +112,37 @@ describe.skipIf(process.platform !== "linux")("witnessed artifact ID control", (
 		);
 		expect(nextIdOf(localFile)).toBe(9n);
 		expect(nextIdOf(witnessFile)).toBe(9n);
+	});
+
+	it("does not retry the local CAS against a byte-identical successor after witness advancement", () => {
+		const generation = crypto.randomUUID();
+		const { local, witness, localRoot, witnessRoot } = openPair();
+		initializeWitnessedArtifactIds(local, witness, generation);
+		const file = path.join(localRoot, "next-id");
+		const original = fileState(file);
+		const publish = witness.replaceExpected.bind(witness);
+		const exchange = vi.spyOn(witness, "replaceExpected").mockImplementationOnce((...args) => {
+			publish(...args);
+			fs.writeFileSync(`${file}.other`, original.bytes, { mode: 0o600, flag: "wx" });
+			fs.renameSync(`${file}.other`, file);
+		});
+		try {
+			expect(() => reserveWitnessedArtifactIds(local, witness, generation, 4)).toThrow(
+				"managed_replace_identity_mismatch",
+			);
+			expect(exchange).toHaveBeenCalledTimes(1);
+		} finally {
+			exchange.mockRestore();
+		}
+		const successor = fileState(file);
+		expect(successor.ino).not.toBe(original.ino);
+		expect(successor.bytes).toEqual(original.bytes);
+		expect(nextIdOf(path.join(witnessRoot, "next-id"))).toBe(4n);
+		const reopened = openPair(localRoot, witnessRoot);
+		expect(() => reserveWitnessedArtifactIds(reopened.local, reopened.witness, generation, 1)).toThrow(
+			"artifact_id_witness_mismatch",
+		);
+		expectUnchanged(file, successor);
 	});
 
 	for (const restored of ["local", "witness"] as const) {

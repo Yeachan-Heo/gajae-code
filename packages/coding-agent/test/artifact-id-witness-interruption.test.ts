@@ -216,10 +216,10 @@ describe.skipIf(process.platform !== "linux")("witnessed artifact ID interruptio
 					return out;
 				}),
 			);
-			expect(results.sort()).toEqual([
-				"conflict:managed_replace_identity_mismatch:witness:1:local:0",
-				"issued:0:witness:1:local:1",
-			]);
+			const [loser, winner] = results.sort();
+			expect(winner).toBe("issued:0:witness:1:local:1");
+			// The predecessor lock can time out before identity verification.
+			expect(loser).toMatch(/^conflict:(managed_replace_identity_mismatch|transcript_busy):witness:1:local:0$/);
 			const resumed = openPair(localRoot, witnessRoot);
 			expect(reserveWitnessedArtifactIds(resumed.local, resumed.witness, generation, 1)).toBe(3);
 			expect(reserveWitnessedArtifactIds(resumed.local, resumed.witness, generation, 1)).toBe(4);
