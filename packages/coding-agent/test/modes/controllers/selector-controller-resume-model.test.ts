@@ -7,6 +7,7 @@ import { SelectorController } from "@gajae-code/coding-agent/modes/controllers/s
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { createMainRootStub } from "../../helpers/main-root-stub";
 
 type TestContext = InteractiveModeContext & {
 	editorContainer: {
@@ -81,6 +82,19 @@ function createContext(options: {
 		showError: vi.fn(),
 		shutdown: vi.fn(async () => undefined),
 	} as unknown as TestContext;
+	const context = ctx as unknown as {
+		editor: unknown;
+		editorContainer: typeof editorContainer;
+		ui: { setFocus(component: unknown): void; requestRender(): void };
+		restoreComposer?: () => void;
+		mainRoot?: unknown;
+	};
+	context.mainRoot = createMainRootStub({
+		editor: context.editor,
+		editorContainer,
+		ui: context.ui,
+		getRestoreComposer: () => context.restoreComposer,
+	});
 
 	return { ctx, setModel: options.setModel };
 }

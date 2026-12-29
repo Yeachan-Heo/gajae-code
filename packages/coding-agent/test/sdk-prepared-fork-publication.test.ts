@@ -382,10 +382,52 @@ test.skipIf(process.platform !== "linux").each([false, true])(
 				await fork.discardPreparedNewSession(stage);
 				expect(nodeFs.existsSync(reservedRoot!)).toBe(false);
 			}
-			expect(nodeFs.readdirSync(cwd).filter(name => /\.local-[^.]+$/.test(name))).toEqual([]);
+			expect(nodeFs.readdirSync(cwd).filter(name => name.includes(".local-"))).toEqual([]);
 		} finally {
 			renameSpy.mockRestore();
 		}
+	},
+);
+
+// POSIX exact removal retains a quarantined namespace; Windows deletes it and returns success.
+test.skipIf(process.platform === "win32")(
+	"failed explicit new-session reservation preserves a replacement at its retained staging path",
+	async () => {
+		const { cwd, file } = await transcript();
+		const fork = await forkEmbeddedSession({ file, cwd, directory: cwd });
+		cleanups.push(() => fork.close().catch(() => {}));
+		const realRename = natives.renameNoReplacePath;
+		const realExactRemove = natives.exactRemoveDirectoryTree;
+		let retained: string | undefined;
+		const renameSpy = vi.spyOn(natives, "renameNoReplacePath").mockImplementation((source, destination) => {
+			if (typeof source === "string" && source.includes(".local-")) throw new Error("simulated_local_root_conflict");
+			return realRename(source, destination);
+		});
+		const removeSpy = vi.spyOn(natives, "exactRemoveDirectoryTree").mockImplementation((...args) => {
+			const result = realExactRemove(...args);
+			if (
+				result.code === "cleanup_pending" &&
+				typeof result.detachedPath === "string" &&
+				result.detachedPath.includes(".local-")
+			) {
+				retained = result.detachedPath;
+				nodeFs.renameSync(retained, `${retained}.original`);
+				nodeFs.mkdirSync(retained);
+				nodeFs.mkdirSync(path.join(retained, "local"));
+			}
+			return result;
+		});
+		try {
+			await expect(fork.prepareNewSession({ parentSession: fork.getSessionFile() })).rejects.toThrow(
+				"simulated_local_root_conflict",
+			);
+		} finally {
+			renameSpy.mockRestore();
+			removeSpy.mockRestore();
+		}
+		if (!retained) throw new Error("Missing retained staging path");
+		expect(nodeFs.lstatSync(retained).isDirectory()).toBe(true);
+		expect(nodeFs.readdirSync(retained)).toEqual(["local"]);
 	},
 );
 

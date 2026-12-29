@@ -26,6 +26,8 @@ export interface Q10ThinkingCapabilities {
 	maxLevel?: Q10ThinkingEffort;
 	mode?: Q10ThinkingMode;
 	defaultLevel?: Q10ThinkingEffort;
+	/** True only when the model advertises Off as its default choice; `defaultLevel` is then omitted. */
+	defaultOff?: boolean;
 	/** Fresh raw explicit descriptor copy; source order retained. */
 	levels?: readonly Q10ThinkingEffort[];
 }
@@ -56,7 +58,9 @@ export type Q10ThinkingMetadataReason =
 	| "supported_membership_mismatch"
 	| "empty_supported_levels"
 	| "unknown_default_level"
-	| "default_not_supported";
+	| "default_not_supported"
+	| "unknown_default_off"
+	| "default_off_not_supported";
 
 /** An intentionally safe error for malformed model thinking metadata. */
 export class Q10ThinkingMetadataError extends Error {
@@ -213,6 +217,10 @@ function projectThinking(
 	}
 	if (descriptor.defaultLevel !== undefined && !isEffort(descriptor.defaultLevel))
 		throw invalid(model, "unknown_default_level");
+	if (descriptor.defaultOff !== undefined && typeof descriptor.defaultOff !== "boolean")
+		throw invalid(model, "unknown_default_off");
+	if (descriptor.defaultOff === true && !modelSupportsThinkingOff(model))
+		throw invalid(model, "default_off_not_supported");
 
 	const supported = new Set<Effort>();
 	for (const level of resolveSupportedEfforts(model)) {
@@ -246,7 +254,10 @@ function projectThinking(
 		minLevel: descriptor.minLevel,
 		maxLevel: descriptor.maxLevel,
 		mode: descriptor.mode,
-		...(descriptor.defaultLevel !== undefined ? { defaultLevel: descriptor.defaultLevel } : {}),
+		...(descriptor.defaultLevel !== undefined && descriptor.defaultOff !== true
+			? { defaultLevel: descriptor.defaultLevel }
+			: {}),
+		...(descriptor.defaultOff === true ? { defaultOff: true } : {}),
 		...(levels !== undefined ? { levels: [...levels] } : {}),
 	};
 }

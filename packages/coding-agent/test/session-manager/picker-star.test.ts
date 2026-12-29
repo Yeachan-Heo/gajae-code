@@ -24,6 +24,7 @@ beforeEach(async () => {
 	directory = path.join(root, "explicit");
 	await fs.mkdir(cwd);
 	await fs.mkdir(directory);
+	await fs.chmod(directory, 0o700);
 	setAgentDir(root);
 });
 
@@ -417,7 +418,7 @@ describe("picker star persistence", () => {
 
 	it("supports project-local candidates without managed-directory migration", async () => {
 		const projectDir = path.join(cwd, ".gjc", "sessions");
-		await fs.mkdir(projectDir, { recursive: true });
+		await fs.mkdir(projectDir, { recursive: true, mode: 0o700 });
 		const { candidate, file } = await fixture({ dir: projectDir, capable: false });
 		await SessionManager.setSessionStarredForPicker(candidate, true);
 		expect(await starred(file)).toBe(true);
@@ -457,7 +458,7 @@ describe("picker star persistence", () => {
 			.replace(/[/\\:]/g, "-")}--`;
 		const sessionsRoot = path.join(root, "sessions");
 		const legacyDir = path.join(sessionsRoot, legacyName);
-		await fs.mkdir(legacyDir, { recursive: true });
+		await fs.mkdir(legacyDir, { recursive: true, mode: 0o700 });
 		const { candidate, file } = await fixture({ dir: legacyDir, capable: false });
 		const listed = await SessionManager.listManagedForResumePickerReadOnly(cwd);
 		expect(listed.some(row => row.id === candidate.id)).toBe(true);

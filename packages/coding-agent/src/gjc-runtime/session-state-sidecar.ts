@@ -3,12 +3,8 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AssistantMessage } from "@gajae-code/ai/core";
-import {
-	exactReplacePath,
-	exactUnlinkDirect,
-	type NativeExactFileIdentity,
-	renameNoReplacePath,
-} from "@gajae-code/natives";
+import type { NativeExactFileIdentity } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { normalizePathForComparison, postmortem } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { withFileLock } from "../config/file-lock";
@@ -1471,9 +1467,57 @@ async function readPreviousPayloadForEvent(stateFile: string): Promise<Record<st
 	}
 }
 
-function withoutUpdatedAt(payload: Record<string, unknown>): Record<string, unknown> {
-	const { updated_at: _updatedAt, ...rest } = payload;
-	return rest;
+function jsonValuesEqual(left: unknown, right: unknown): boolean {
+	if (left === right) return true;
+	if (left === null || right === null || typeof left !== "object" || typeof right !== "object") {
+		return false;
+	}
+	if (Array.isArray(left)) {
+		if (!Array.isArray(right) || left.length !== right.length) return false;
+		for (let index = 0; index < left.length; index += 1) {
+			if (!jsonValuesEqual(left[index], right[index])) return false;
+		}
+		return true;
+	}
+	if (Array.isArray(right)) return false;
+	const leftRecord = left as Record<string, unknown>;
+	const rightRecord = right as Record<string, unknown>;
+	let leftCount = 0;
+	for (const key in leftRecord) {
+		if (!Object.hasOwn(leftRecord, key)) continue;
+		const leftValue = leftRecord[key];
+		if (leftValue === undefined) continue;
+		leftCount += 1;
+		if (!Object.hasOwn(rightRecord, key) || !jsonValuesEqual(leftValue, rightRecord[key])) return false;
+	}
+	let rightCount = 0;
+	for (const key in rightRecord) {
+		if (!Object.hasOwn(rightRecord, key)) continue;
+		if (rightRecord[key] === undefined) continue;
+		rightCount += 1;
+	}
+	return leftCount === rightCount;
+}
+
+function runtimeStatePayloadsEqualIgnoringUpdatedAt(
+	previous: Record<string, unknown>,
+	payload: Record<string, unknown>,
+): boolean {
+	let prevCount = 0;
+	for (const key in previous) {
+		if (key === "updated_at" || !Object.hasOwn(previous, key)) continue;
+		const prevValue = previous[key];
+		if (prevValue === undefined) continue;
+		prevCount += 1;
+		if (!Object.hasOwn(payload, key) || !jsonValuesEqual(prevValue, payload[key])) return false;
+	}
+	let payloadCount = 0;
+	for (const key in payload) {
+		if (key === "updated_at" || !Object.hasOwn(payload, key)) continue;
+		if (payload[key] === undefined) continue;
+		payloadCount += 1;
+	}
+	return prevCount === payloadCount;
 }
 
 function shouldSkipRuntimeStateWrite(
@@ -1481,13 +1525,11 @@ function shouldSkipRuntimeStateWrite(
 	payload: Record<string, unknown>,
 	nowMs: number,
 ): boolean {
-	if (payload.state === "completed" || payload.state === "errored") return false;
-	if (previous.state !== payload.state) return false;
-	if (previous.state !== "running" || payload.state !== "running") return false;
-	if (JSON.stringify(withoutUpdatedAt(previous)) !== JSON.stringify(withoutUpdatedAt(payload))) return false;
+	if (payload.state !== "running" || previous.state !== "running") return false;
+	if (previous.event !== payload.event || previous.session_id !== payload.session_id) return false;
 	const previousUpdatedAt = typeof previous.updated_at === "string" ? Date.parse(previous.updated_at) : NaN;
-	if (!Number.isFinite(previousUpdatedAt)) return false;
-	return nowMs - previousUpdatedAt < HEARTBEAT_MS;
+	if (!Number.isFinite(previousUpdatedAt) || nowMs - previousUpdatedAt >= HEARTBEAT_MS) return false;
+	return runtimeStatePayloadsEqualIgnoringUpdatedAt(previous, payload);
 }
 
 function shouldPreserveTerminalPayload(previous: RuntimeStateSidecarPayload, input: RuntimeStateIdentity): boolean {
@@ -1845,7 +1887,7 @@ async function writeStateFileSyncConditional(
 		coordinatorAtomicWriteOptionsForTests({
 			rename: async (source: string, destination: string) => {
 				if (!expectedDestination) {
-					const published = renameNoReplacePath(source, destination);
+					const published = piNatives.renameNoReplacePath(source, destination);
 					if (!published.ok) throw new PreviousRuntimeStateReadError();
 					return;
 				}
@@ -1853,7 +1895,7 @@ async function writeStateFileSyncConditional(
 				const parent = fsSync.lstatSync(path.dirname(source), { bigint: true });
 				if (!stat.isFile() || stat.isSymbolicLink() || !parent.isDirectory() || parent.isSymbolicLink())
 					throw new PreviousRuntimeStateReadError();
-				const replaced = exactReplacePath(
+				const replaced = piNatives.exactReplacePath(
 					source,
 					destination,
 					{
@@ -2091,8 +2133,8 @@ export async function persistCoordinatorRuntimeStateFromEvent(
 			: new Date().toISOString();
 	__sessionStateSidecarPerfCounters.persistFromEventCalls += 1;
 	const stateFile = runtimeStateFileForContext(context);
-	const state = stateForEvent(event);
 	if (!stateFile) return;
+	const state = stateForEvent(event);
 	const beforePersistFromEvent = __sessionStateSidecarTestHooks.beforePersistFromEvent;
 	if (beforePersistFromEvent) await beforePersistFromEvent(event.type, context.cwd);
 	if (!state) {
@@ -2513,7 +2555,7 @@ export async function prepareCoordinatorRuntimeStateRescope(input: {
 						`${JSON.stringify(journal)}\n`,
 						coordinatorAtomicWriteOptionsForTests({
 							rename: async (source: string, destination: string) => {
-								const published = renameNoReplacePath(source, destination);
+								const published = piNatives.renameNoReplacePath(source, destination);
 								if (!published.ok) throw new PreviousRuntimeStateReadError();
 							},
 						}),
@@ -2580,7 +2622,7 @@ export async function markCoordinatorRuntimeStateRescopePublishing(
 				rename: async (source: string, destination: string) => {
 					const sourceStat = fsSync.lstatSync(source, { bigint: true });
 					const sourceParent = fsSync.lstatSync(path.dirname(source), { bigint: true });
-					const replaced = exactReplacePath(
+					const replaced = piNatives.exactReplacePath(
 						source,
 						destination,
 						{
@@ -2621,7 +2663,7 @@ export async function clearCoordinatorRuntimeStateRescope(
 		if (expectedMoveId !== undefined && journal.move_id !== expectedMoveId) throw new PreviousRuntimeStateReadError();
 		if (journal.session_id !== context.sessionId || journal.key_id !== identity.sidecarKeyId)
 			throw new PreviousRuntimeStateReadError();
-		const removed = exactUnlinkDirect(journalFile, observed.identity);
+		const removed = piNatives.exactUnlinkDirect(journalFile, observed.identity);
 		if (!removed.ok && removed.code !== "not_found") throw new PreviousRuntimeStateReadError();
 		await syncCoordinatorDirectory(path.dirname(journalFile));
 	}
@@ -2635,6 +2677,7 @@ export async function clearCoordinatorRuntimeStateRescope(
  * and reorders barrier-gated post-turn work.
  */
 export function hasCoordinatorRuntimeStateRescopeJournal(context: RuntimeStateContext): boolean {
+	if (context.stateFile === null) return false;
 	try {
 		return readRegularFileForRelocation(runtimeStateRescopeJournalPath(context.cwd, context.sessionId)) !== null;
 	} catch {
@@ -2875,7 +2918,7 @@ export async function relocateCoordinatorRuntimeStateForRescope(
 						}
 						if (!sameExactFileIdentity(sourceObservation.identity, orphanObservation.identity)) return false;
 						if (!orphanObservation.identity) throw new PreviousRuntimeStateReadError();
-						const removed = exactUnlinkDirect(oldStateFile, orphanObservation.identity);
+						const removed = piNatives.exactUnlinkDirect(oldStateFile, orphanObservation.identity);
 						if (!removed.ok && removed.code !== "not_found") throw new PreviousRuntimeStateReadError();
 						return true;
 					}),

@@ -69,26 +69,6 @@ type NativeManagedSessionStorage = Pick<
 	| "verifyOwnerOnlyPathSecurityExpected"
 >;
 
-let realApplyOwnerOnlyPathSecurity: unknown;
-let realVerifyOwnerOnlyPathSecurity: unknown;
-
-function isUnmockedNativeFn(fn: unknown): boolean {
-	return typeof fn === "function" && !("mock" in fn) && Function.prototype.toString.call(fn).includes("[native code]");
-}
-
-function applyIncludesVerifyOnPosix(native: NativeManagedSessionStorage): boolean {
-	if (process.platform !== "darwin" && process.platform !== "linux") return false;
-	const applyFn = native.applyOwnerOnlyPathSecurity;
-	const verifyFn = native.verifyOwnerOnlyPathSecurity;
-	if (applyFn === realApplyOwnerOnlyPathSecurity && verifyFn === realVerifyOwnerOnlyPathSecurity) return true;
-	if (isUnmockedNativeFn(applyFn) && isUnmockedNativeFn(verifyFn)) {
-		realApplyOwnerOnlyPathSecurity = applyFn;
-		realVerifyOwnerOnlyPathSecurity = verifyFn;
-		return true;
-	}
-	return false;
-}
-
 function nativeSessionStorage(): NativeManagedSessionStorage {
 	return require("@gajae-code/natives") as NativeManagedSessionStorage;
 }
@@ -1523,6 +1503,7 @@ export function retainManagedDirectoryAuthority(
 		root.canonicalPath,
 		root.dev.toString(),
 		root.ino.toString(),
+		true,
 	);
 	try {
 		const retainedRoot = rootAuthority.identity();
@@ -1720,9 +1701,6 @@ function secure(pathname: string, kind: "directory" | "file"): void {
 	const native = nativeSessionStorage();
 	const applied = validateNativeSecurityResult(native.applyOwnerOnlyPathSecurity(pathname, kind), "apply", kind);
 	if (!applied.ok) throw securityError(pathname, applied);
-	// On Darwin/Linux, native apply_authority already proves the exact
-	// verify_authority postcondition before returning ok.
-	if (applyIncludesVerifyOnPosix(native)) return;
 	const verified = validateNativeSecurityResult(native.verifyOwnerOnlyPathSecurity(pathname, kind), "verify", kind);
 	if (!verified.ok) throw securityError(pathname, verified);
 }
@@ -1994,10 +1972,16 @@ export class ManagedSessionDescendantStore {
 		if (process.platform === "linux" && access === "read-write" && !ManagedSessionStorageTestHooks.forcePathBacked) {
 			// Opening a writable root can reap recovery files. Do not adopt a
 			// fresh lstat after validating the caller's subtree identity.
+			// ensureManagedDirectory secures descendants and expectedSubtreeRoot was
+			// verified owner-only above, but a configured root itself (an explicit
+			// --session-dir, which gjc creates 0755) keeps its own mode, so only its
+			// identity is checked there.
+			const configuredRootOnly = this.#baseDir === root.canonicalPath && !expectedSubtreeRoot;
 			this.#authority = nativeSessionStorage().openRecoveryFsRootExpected(
 				this.#baseDir,
 				this.#subtreeRoot.dev.toString(),
 				this.#subtreeRoot.ino.toString(),
+				!configuredRootOnly,
 			);
 			this.#ownsAuthority = true;
 		}
@@ -4693,7 +4677,7 @@ function secureFileDescriptor(
 	operation: "apply" | "verify",
 	allowLinuxIdentityFallback = false,
 ): void {
-	if (process.platform !== "linux") {
+	if (process.platform !== "linux" && process.platform !== "darwin") {
 		if (operation === "apply") secure(pathname, "file");
 		else {
 			const verified = validateNativeSecurityResult(
@@ -4712,7 +4696,13 @@ function secureFileDescriptor(
 		operation,
 		"file",
 	);
-	if (result.ok || operation !== "verify" || !allowLinuxIdentityFallback || result.code !== "identity_mismatch") {
+	if (
+		result.ok ||
+		operation !== "verify" ||
+		!allowLinuxIdentityFallback ||
+		process.platform !== "linux" ||
+		result.code !== "identity_mismatch"
+	) {
 		if (!result.ok) throw securityError(pathname, result);
 		return;
 	}

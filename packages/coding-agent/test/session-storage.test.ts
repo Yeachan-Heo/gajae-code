@@ -4423,7 +4423,7 @@ describe.skipIf(process.platform !== "linux")("managed descendant retained bindi
 		let store: ManagedSessionDescendantStore | undefined;
 		const openSpy = vi
 			.spyOn(native, "openRecoveryFsRootExpected")
-			.mockImplementation((rootPath, expectedDev, expectedIno) => {
+			.mockImplementation((rootPath, expectedDev, expectedIno, requireOwnerOnly) => {
 				if (!replaced && rootPath === baseDir) {
 					replaced = true;
 					fs.renameSync(baseDir, displacedDir);
@@ -4431,7 +4431,7 @@ describe.skipIf(process.platform !== "linux")("managed descendant retained bindi
 					fs.mkdirSync(recoveryDir, { mode: 0o700 });
 					expect(fs.readdirSync(recoveryDir)).toEqual([]);
 				}
-				return realOpenExpected(rootPath, expectedDev, expectedIno);
+				return realOpenExpected(rootPath, expectedDev, expectedIno, requireOwnerOnly);
 			});
 		try {
 			fs.mkdirSync(baseDir, { mode: 0o700 });
