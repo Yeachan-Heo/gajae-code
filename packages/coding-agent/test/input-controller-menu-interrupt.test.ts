@@ -347,8 +347,7 @@ describe("focused menus own interrupt before background work", () => {
 					h.terminal.sendInput("\x1b");
 					if (state === "manual handoff") expect(h.spies.abortHandoff).toHaveBeenCalledTimes(1);
 					else if (state === "retry") {
-						expect(h.spies.retryNow).toHaveBeenCalledTimes(1);
-						h.terminal.sendInput("\x1b");
+						expect(h.spies.retryNow).not.toHaveBeenCalled();
 						expect(h.spies.abortRetry).toHaveBeenCalledTimes(1);
 					} else expectCompactionInterrupt(h);
 				} finally {
@@ -396,7 +395,7 @@ describe("focused menus own interrupt before background work", () => {
 		}
 	});
 
-	test("retry event does not skip backoff or prime cancellation behind a menu", async () => {
+	test("a menu consumes Esc before the next Esc cancels retry backoff", async () => {
 		const h = createHarness();
 		try {
 			await h.events.handleEvent({
@@ -410,9 +409,7 @@ describe("focused menus own interrupt before background work", () => {
 			h.terminal.sendInput("\x1b");
 			expect(m.cancel).toHaveBeenCalledTimes(1);
 			expect(h.spies.retryNow).not.toHaveBeenCalled();
-			expect(h.ctx.retryEscapePrimed).toBe(false);
-			h.terminal.sendInput("\x1b");
-			expect(h.spies.retryNow).toHaveBeenCalledTimes(1);
+			expect(h.spies.abortRetry).not.toHaveBeenCalled();
 			h.terminal.sendInput("\x1b");
 			expect(h.spies.abortRetry).toHaveBeenCalledTimes(1);
 		} finally {
@@ -528,19 +525,27 @@ describe("focused menus own interrupt before background work", () => {
 		}
 	});
 
-	test("a menu does not clear or consume an already-primed retry gesture", () => {
-		const h = createHarness();
+	test("a remapped interrupt cancels a repeated retry without starting another attempt", async () => {
+		const h = createHarness("ctrl+x");
 		try {
-			h.session.isRetrying = true;
-			h.terminal.sendInput("\x1b");
-			expect(h.spies.retryNow).toHaveBeenCalledTimes(1);
-			const m = mountMenu(h, true);
-			h.terminal.sendInput("\x1b");
-			expect(m.cancel).toHaveBeenCalledTimes(1);
-			expect(h.ctx.retryEscapePrimed).toBe(true);
-			expect(h.spies.abortRetry).not.toHaveBeenCalled();
-			h.terminal.sendInput("\x1b");
+			const originalEscape = h.editor.onEscape;
+			for (const attempt of [2, 3]) {
+				await h.events.handleEvent({
+					type: "auto_retry_start",
+					attempt,
+					maxAttempts: 3,
+					delayMs: 0,
+					errorMessage: "transient error",
+				});
+			}
+			expect(h.editor.onEscape).toBe(originalEscape);
+			const status = h.ctx.statusContainer.render(120).join(" ");
+			expect(status).toContain("ctrl+x to cancel");
+			expect(status).not.toContain("next in 0s");
+			expect(h.ctx.retryCountdownTimer).toBeUndefined();
+			h.terminal.sendInput("\x18");
 			expect(h.spies.abortRetry).toHaveBeenCalledTimes(1);
+			expect(h.spies.retryNow).not.toHaveBeenCalled();
 		} finally {
 			h.close();
 		}

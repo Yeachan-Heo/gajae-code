@@ -510,14 +510,6 @@ export class InputController {
 		return Boolean(this.ctx.hookSelector || this.ctx.hookInput || this.ctx.hookEditor);
 	}
 
-	#isRetryBackoffActive(): boolean {
-		return Boolean(
-			this.ctx.retryLoader ||
-				this.ctx.retryEscapeHandler ||
-				(this.ctx.session.isRetrying && !this.ctx.session.isStreaming),
-		);
-	}
-
 	#isSteerConsumePending(): boolean {
 		return this.#steerConsume?.session === this.ctx.session;
 	}
@@ -556,7 +548,6 @@ export class InputController {
 		processes?: boolean;
 		modes?: boolean;
 		maintenance?: boolean;
-		retry?: "escape" | "clear";
 		streaming?: boolean;
 	}): boolean {
 		if (options.loading && this.ctx.loadingAnimation) {
@@ -654,17 +645,16 @@ export class InputController {
 			this.ctx.session.abortHandoff();
 			return true;
 		}
-		if (options.retry) {
-			if (this.#isRetryBackoffActive()) {
-				if (options.retry === "clear" || this.ctx.retryEscapePrimed) {
-					this.ctx.session.abortRetry();
-				} else {
-					this.ctx.retryEscapePrimed = true;
-					this.ctx.session.retryNow();
-				}
-				return true;
+		if (this.ctx.retryLoader || (this.ctx.session.isRetrying && !this.ctx.session.isStreaming)) {
+			// The retry loader can outlive the backoff: a managed continuation may
+			// already be waiting on the provider without emitting another agent_start.
+			// abortRetry alone cannot interrupt that request.
+			if (this.ctx.session.isStreaming && !this.ctx.session.isBashRunning && !this.ctx.session.isEvalRunning) {
+				this.restoreQueuedMessagesToEditor({ abort: true });
+			} else {
+				this.ctx.session.abortRetry();
 			}
-			this.ctx.retryEscapePrimed = false;
+			return true;
 		}
 		if (
 			options.streaming &&
@@ -724,7 +714,6 @@ export class InputController {
 						processes: true,
 						modes: true,
 						maintenance: true,
-						retry: "clear",
 						streaming: true,
 					})
 				) {
@@ -759,7 +748,6 @@ export class InputController {
 					processes: hookDialogActive,
 					modes: false,
 					maintenance: true,
-					retry: "escape",
 					streaming: hookDialogActive,
 				})
 			) {
@@ -818,7 +806,7 @@ export class InputController {
 		this.#installOAuthCopyListener();
 
 		// An open btw panel must stay dismissable with Esc even while another
-		// controller (auto-compaction, auto-retry, manual compaction, etc.) has
+		// controller (auto-compaction, manual compaction, etc.) has
 		// temporarily replaced editor.onEscape. This priority hook is never
 		// swapped out, so it always wins for the interrupt key.
 		this.ctx.editor.onInterruptPriority = () => {
@@ -837,7 +825,7 @@ export class InputController {
 				return;
 			}
 			if (this.#handlePendingSteerInterrupt()) return;
-			if (this.#handleCancellableWorkEscape({ maintenance: true, retry: "escape" })) {
+			if (this.#handleCancellableWorkEscape({ maintenance: true })) {
 				this.#resetEscapeGestures();
 				return;
 			}
@@ -847,7 +835,6 @@ export class InputController {
 					processes: true,
 					modes: true,
 					maintenance: true,
-					retry: "escape",
 					streaming: true,
 				})
 			) {
@@ -2570,11 +2557,6 @@ export class InputController {
 			clearInterval(this.ctx.retryCountdownTimer);
 			this.ctx.retryCountdownTimer = undefined;
 		}
-		if (this.ctx.retryEscapeHandler) {
-			this.ctx.editor.onEscape = this.ctx.retryEscapeHandler;
-			this.ctx.retryEscapeHandler = undefined;
-		}
-		this.ctx.retryEscapePrimed = false;
 		this.ctx.statusContainer.clear();
 		this.ctx.statusLine.dispose();
 

@@ -227,7 +227,6 @@ async function createContext(options?: {
 		autoCompactionLoader: undefined,
 		retryLoader: undefined,
 		autoCompactionEscapeHandler: undefined,
-		retryEscapeHandler: undefined,
 		session: {
 			isStreaming: false,
 			isCompacting: false,

@@ -201,7 +201,8 @@ describe("interactive background activity indicator", () => {
 					stream.push({ type: "start", partial: message });
 					stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
 				};
-				if (recovery === "model-wait" && call === 2 && resume) void resume.then(publish);
+				if (resume && ((recovery === "model-wait" && call === 2) || (recovery === "retry" && call === 3)))
+					void resume.then(publish);
 				else queueMicrotask(publish);
 				return stream;
 			},
@@ -249,6 +250,46 @@ describe("interactive background activity indicator", () => {
 		await waitFor(() => renderStatus(mode).includes("Preparing continuation"));
 		return { events, requests, run, firstTool, continuedTool, terminal };
 	}
+
+	it("one Esc during retry backoff returns to idle without sending the next request", async () => {
+		const { requests, run, firstTool, continuedTool, terminal } = await startContinuingRun("retry");
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "auto_retry_start") terminal.sendInput("\x1b");
+		});
+		try {
+			firstTool.resolve("first tool complete");
+			await waitFor(() => !session.isAwaitingIdle);
+			expect(requests).toHaveLength(2);
+			expect(mode.retryLoader).toBeUndefined();
+			expect(mode.retryCountdownTimer).toBeUndefined();
+		} finally {
+			unsubscribe();
+			continuedTool.resolve("cleanup");
+			await run;
+		}
+	});
+
+	it("one Esc stops a retry already waiting for its first response after backoff", async () => {
+		const response = Promise.withResolvers<void>();
+		const { requests, run, firstTool, continuedTool, terminal } = await startContinuingRun("retry", response.promise);
+		try {
+			firstTool.resolve("first tool complete");
+			await waitFor(() => requests.length === 3);
+			expect(renderStatus(mode)).toContain("esc to cancel");
+			expect(session.isAwaitingIdle).toBe(true);
+			mode.editor.setText("unsent draft");
+			terminal.sendInput("\x1b");
+			await waitFor(() => !session.isAwaitingIdle);
+			expect(mode.retryLoader).toBeUndefined();
+			expect(mode.retryCountdownTimer).toBeUndefined();
+			expect(mode.editor.getText()).toBe("unsent draft");
+			expect(requests).toHaveLength(3);
+		} finally {
+			response.resolve();
+			continuedTool.resolve("cleanup");
+			await run;
+		}
+	});
 
 	it.each([
 		"compaction",

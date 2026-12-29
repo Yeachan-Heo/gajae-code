@@ -127,13 +127,7 @@ export function stopInteractiveActivityIndicator(
 export function clearInteractiveActivityLoaders(
 	ctx: Pick<
 		InteractiveModeContext,
-		| "autoCompactionLoader"
-		| "autoCompactionEscapeHandler"
-		| "retryLoader"
-		| "retryCountdownTimer"
-		| "retryEscapeHandler"
-		| "retryEscapePrimed"
-		| "editor"
+		"autoCompactionLoader" | "autoCompactionEscapeHandler" | "retryLoader" | "retryCountdownTimer" | "editor"
 	>,
 ): void {
 	ctx.autoCompactionLoader?.stop();
@@ -144,9 +138,6 @@ export function clearInteractiveActivityLoaders(
 	ctx.retryLoader = undefined;
 	if (ctx.retryCountdownTimer) clearInterval(ctx.retryCountdownTimer);
 	ctx.retryCountdownTimer = undefined;
-	if (ctx.retryEscapeHandler) ctx.editor.onEscape = ctx.retryEscapeHandler;
-	ctx.retryEscapeHandler = undefined;
-	ctx.retryEscapePrimed = false;
 }
 
 // The global interrupt listener runs before editor dispatch. Only the installed
@@ -261,8 +252,6 @@ export interface InteractiveModeContext {
 	autoCompactionLoader: Loader | undefined;
 	retryLoader: Loader | undefined;
 	autoCompactionEscapeHandler?: () => void;
-	retryEscapeHandler?: () => void;
-	retryEscapePrimed: boolean;
 	retryCountdownTimer?: NodeJS.Timeout;
 	unsubscribe?: () => void;
 	onInputCallback?: (input: SubmittedUserInput) => void;

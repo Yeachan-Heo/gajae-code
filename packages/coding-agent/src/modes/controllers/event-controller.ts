@@ -220,11 +220,6 @@ export class EventController {
 		this.resetAssistantTextPresentation();
 		this.#cancelIdleCompaction();
 		this.#clearRetryCountdown();
-		if (this.ctx.retryEscapeHandler) {
-			this.ctx.editor.onEscape = this.ctx.retryEscapeHandler;
-			this.ctx.retryEscapeHandler = undefined;
-		}
-		this.ctx.retryEscapePrimed = false;
 		if (this.ctx.autoCompactionEscapeHandler) {
 			this.ctx.editor.onEscape = this.ctx.autoCompactionEscapeHandler;
 			this.ctx.autoCompactionEscapeHandler = undefined;
@@ -496,17 +491,12 @@ export class EventController {
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
-		if (this.ctx.retryEscapeHandler) {
-			this.ctx.editor.onEscape = this.ctx.retryEscapeHandler;
-			this.ctx.retryEscapeHandler = undefined;
-		}
 		if (this.ctx.retryLoader) {
 			this.ctx.retryLoader.stop();
 			this.#clearRetryCountdown();
 			this.ctx.retryLoader = undefined;
 			this.ctx.statusContainer.clear();
 		}
-		this.ctx.retryEscapePrimed = false;
 		this.#cancelIdleCompaction();
 		this.ctx.updateEditorBorderColor();
 		this.ctx.ensureLoadingAnimation();
@@ -1176,24 +1166,7 @@ export class EventController {
 	}
 
 	async #handleAutoRetryStart(event: Extract<AgentSessionEvent, { type: "auto_retry_start" }>): Promise<void> {
-		// Preserve the ORIGINAL editor Escape handler across repeated retry
-		// starts: auto_retry_end only fires at final success/failure, so a
-		// second auto_retry_start must not snapshot the prior retry handler.
-		if (!this.ctx.retryEscapeHandler) {
-			this.ctx.retryEscapeHandler = this.ctx.editor.onEscape;
-		}
-		this.ctx.retryEscapePrimed = false;
-		let escPressed = false;
-		this.ctx.editor.onEscape = () => {
-			if (!escPressed) {
-				// First Esc: skip the backoff and retry immediately.
-				escPressed = true;
-				this.ctx.session.retryNow();
-			} else {
-				// Second Esc: cancel the retry entirely.
-				this.ctx.session.abortRetry();
-			}
-		};
+		// Keep the central interrupt handler active through backoff and the next request.
 		clearInteractiveActivityIndicator(this.ctx);
 		// Stop any prior retry loader/timer before installing a new one.
 		this.ctx.retryLoader?.stop();
@@ -1202,10 +1175,13 @@ export class EventController {
 		const attemptLabel = event.unbounded ? `attempt ${event.attempt}` : `${event.attempt}/${event.maxAttempts}`;
 		const reasonSuffix = reason ? ` — ${reason}` : "";
 		const deadline = Date.now() + event.delayMs;
+		const interrupt = this.ctx.keybindings?.getKeys("app.interrupt") ?? ["escape"];
+		const keys = interrupt.map(key => (key === "escape" ? "esc" : key)).join("/");
+		const hint = keys ? ` (${keys} to cancel)` : "";
 		const buildMessage = () => {
-			const remainingSeconds = Math.max(0, Math.round((deadline - Date.now()) / 1000));
-			// First Esc retries immediately; a second Esc cancels.
-			return `Retrying (${attemptLabel})${reasonSuffix}, next in ${remainingSeconds}s… (esc to retry now)`;
+			const remainingSeconds = Math.ceil((deadline - Date.now()) / 1000);
+			const countdown = remainingSeconds > 0 ? `, next in ${remainingSeconds}s` : "";
+			return `Retrying (${attemptLabel})${reasonSuffix}${countdown}…${hint}`;
 		};
 		const retryLoader = new Loader(
 			this.ctx.ui,
@@ -1215,25 +1191,23 @@ export class EventController {
 			getSymbolTheme().spinnerFrames,
 		);
 		this.ctx.retryLoader = retryLoader;
-		this.ctx.retryCountdownTimer = setInterval(() => {
-			retryLoader.setMessage(buildMessage());
-		}, 1000);
+		if (deadline > Date.now()) {
+			this.ctx.retryCountdownTimer = setInterval(() => {
+				retryLoader.setMessage(buildMessage());
+				if (Date.now() >= deadline) this.#clearRetryCountdown();
+			}, 1000);
+		}
 		this.ctx.statusContainer.addChild(retryLoader);
 		this.ctx.ui.requestRender();
 	}
 
 	async #handleAutoRetryEnd(event: Extract<AgentSessionEvent, { type: "auto_retry_end" }>): Promise<void> {
-		if (this.ctx.retryEscapeHandler) {
-			this.ctx.editor.onEscape = this.ctx.retryEscapeHandler;
-			this.ctx.retryEscapeHandler = undefined;
-		}
 		if (this.ctx.retryLoader) {
 			this.ctx.retryLoader.stop();
 			this.#clearRetryCountdown();
 			this.ctx.retryLoader = undefined;
 			this.ctx.statusContainer.clear();
 		}
-		this.ctx.retryEscapePrimed = false;
 		if (!event.success) {
 			this.ctx.showError(`Retry failed after ${event.attempt} attempts: ${event.finalError || "Unknown error"}`);
 		}

@@ -239,8 +239,6 @@ function createContext(options: { interruptKeys?: string[]; clearKeys?: string[]
 		autoCompactionLoader: undefined,
 		retryLoader: undefined,
 		autoCompactionEscapeHandler: undefined,
-		retryEscapeHandler: undefined,
-		retryEscapePrimed: false,
 		session: {
 			isStreaming: false,
 			isCompacting: false,
@@ -1761,7 +1759,7 @@ describe("InputController escape behavior", () => {
 		expect(spies.abortHandoff).not.toHaveBeenCalled();
 	});
 
-	it("keeps retry backoff escape handling wired from the central handler", () => {
+	it("cancels retry backoff with one Esc without clearing the draft", () => {
 		const { ctx, editor, spies } = createContext();
 		ctx.retryLoader = {} as InteractiveModeContext["retryLoader"];
 		const controller = new InputController(ctx);
@@ -1769,9 +1767,8 @@ describe("InputController escape behavior", () => {
 		controller.setupKeyHandlers();
 		editor.setText("draft during retry");
 		editor.onEscape?.();
-		editor.onEscape?.();
 
-		expect(spies.retryNow).toHaveBeenCalledTimes(1);
+		expect(spies.retryNow).not.toHaveBeenCalled();
 		expect(spies.abortRetry).toHaveBeenCalledTimes(1);
 		expect(spies.clearEditor).not.toHaveBeenCalled();
 		expect(editor.getText()).toBe("draft during retry");
