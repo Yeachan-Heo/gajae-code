@@ -647,21 +647,24 @@ for the same registry, credential scope and file generation. A targeted probe ca
 clear another provider's incomplete listing. CLI resume without an explicit credential selector attempts one
 `online-if-uncached` reload before saved-model selection if setup was interrupted.
 Failed discovery for an enabled, configured provider keeps the marker in place.
-A registry that disables a configured provider can recover its own session but
-cannot retire the file-wide marker on behalf of readers that enable that provider.
-If an unrelated static gateway does not implement the optional models endpoint,
-the CLI can still resume this session. That exception never clears the shared marker
-or applies to a saved selector that could match the gateway.
+A credential-scoped publication (including a targeted setup probe) can establish
+its own listing, but cannot retire a file-wide marker for other readers. Incomplete
+recovery, including disabled configured providers, does not authorize fallback.
+An adopted, verified newer listing counts as publication, not as a second live fetch.
 The SDK's saved-chain discovery opt-in does not authorize this full reload. A caller managing its own registry
 can explicitly run `await registry.refresh("online")` or `online-if-uncached`.
-Once the setup lock is available, a complete reload of that same file generation
+Once the setup lock is available, a complete unscoped reload of that same file generation
 can retire its marker. An offline refresh, a failed load or disposal alone cannot recover it.
 A new configuration file does not inherit the old marker. A writer predating this
 protocol left no durable publication evidence. After an interrupted upgrade, an
 unmarked file cannot distinguish a completed legacy setup from an interrupted one.
-Re-run provider setup or select the intended model explicitly before relying on fallback.
+For a missing saved selector on a configured provider, automatic fallback to a
+different provider requires current listings even without a marker. An explicit
+credential preference is not an automatic provider switch. Standalone CLI setup,
+including `--force`, records the marker before replacing the file.
 While a restart marker remains unresolved, a saved dynamic model also needs listing
-evidence for the resumed credential. A row discovered under another credential
+evidence for the resumed credential. A fresh authoritative cache with the same
+request shape, endpoint and account can supply that evidence offline. A row discovered under another credential
 cannot authorize it, even when the model ID matches and both keys are usable.
 Shared restores also detect offline and static catalog reloads. Checking a saved
 model's listing or credential does not attach that credential to shared catalog rows.

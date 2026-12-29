@@ -2874,12 +2874,12 @@ async function createRegisteredSession(
 		// A process can die after the atomic rename but before the registry publishes the reload.
 		// Only the exact on-disk generation carries that interruption into a fresh registry.
 		const restoreConfig = restoresSavedChain && !pendingAtBaseline ? modelRegistry.getModelsConfigPath() : undefined;
-		let interruptedOnDisk = providerReloadPending(restoreConfig);
+		const markerWasPending = providerReloadPending(restoreConfig);
 		let recoveryCurrent: (() => boolean) | undefined;
 		// CLI background discovery starts only after creation succeeds. Recover before taking
 		// a restore reservation; a live writer or a replacement marker still blocks fallback.
 		if (
-			interruptedOnDisk &&
+			markerWasPending &&
 			restoreConfig &&
 			!options.preferredCredentialSelector &&
 			options.modelRegistryStartupMutation?.owner === "cli-root" &&
@@ -2901,8 +2901,8 @@ async function createRegisteredSession(
 					recoveryCurrent = current;
 				},
 			});
-			interruptedOnDisk = !recoveryCurrent;
 		}
+		const markerUnresolved = (): boolean => markerWasPending && recoveryCurrent?.() !== true;
 		let selectionInterrupted = sharedRestore && pendingAtBaseline;
 		// Selector that produced the restored saved-chain model, so a commit-interrupted restore can
 		// validate the model under that entry's semantics (concrete id, fallback entry, or glob).
@@ -7288,7 +7288,7 @@ async function createRegisteredSession(
 			(modelSelectedCommitGeneration ?? modelRegistry.savedModelCommitGeneration) !== selectionCommitBaseline;
 		let savedChainEvidenceMissing = false;
 		if (
-			(interruptedOnDisk || recoveryCurrent?.() === false) &&
+			markerUnresolved() &&
 			model &&
 			modelFromSavedChain &&
 			!savedModelCommitChanged() &&
@@ -7296,12 +7296,40 @@ async function createRegisteredSession(
 		) {
 			savedChainEvidenceMissing = !(await modelRegistry.hasCurrentModelEvidence(model, credentialSessionId));
 		}
+		// Older writers could replace models.yml without leaving a marker. An explicit
+		// credential preference is a user-directed switch, not an automatic fallback.
+		let unrelatedFallbackEvidenceMissing = false;
 		if (
-			(interruptedOnDisk ||
-				recoveryCurrent?.() === false ||
+			restoresSavedChain &&
+			savedDefaultWasUnresolved &&
+			model &&
+			!modelFromSavedChain &&
+			!preferredCredentialProvider
+		) {
+			const head = parseModelString(defaultModelEntries[0]);
+			const concrete = existingSession.models.default ? parseModelString(existingSession.models.default) : undefined;
+			const savedProvider = !head || head.provider === "pi" ? concrete?.provider : head.provider;
+			if (!savedProvider || savedProvider === "pi") {
+				unrelatedFallbackEvidenceMissing = true;
+			} else if (model.provider.toLowerCase() !== savedProvider.toLowerCase()) {
+				const known =
+					modelRegistry.getConfiguredProviderIds().some(id => id.toLowerCase() === savedProvider.toLowerCase()) ||
+					modelRegistry.getRefreshableProviders().some(id => id.toLowerCase() === savedProvider.toLowerCase()) ||
+					modelRegistry.isRuntimeRegisteredProvider(savedProvider);
+				unrelatedFallbackEvidenceMissing =
+					known &&
+					(!(await modelRegistry.hasCurrentProviderListingEvidence(savedProvider, credentialSessionId)) ||
+						!(await modelRegistry.hasCurrentModelListingEvidence(model, credentialSessionId)));
+			}
+		}
+		const deferredUnrelatedFallback =
+			unrelatedFallbackEvidenceMissing && sharedRestore && model !== undefined && !modelFromSavedChain;
+		if (
+			(markerUnresolved() ||
 				selectionInterrupted ||
 				commitBeforeModelSelection ||
-				postCommitFallbackSelected) &&
+				postCommitFallbackSelected ||
+				(unrelatedFallbackEvidenceMissing && !deferredUnrelatedFallback)) &&
 			model &&
 			(!modelFromSavedChain || savedChainEvidenceMissing)
 		) {
@@ -7615,6 +7643,11 @@ async function createRegisteredSession(
 				throw new Error("Model listings changed during saved model startup. Retry the session restore.");
 			}
 			break;
+		}
+		if (deferredUnrelatedFallback && model && !modelFromSavedChain) {
+			const rejectedSelector = defaultModelEntries[0];
+			const headLabel = rejectedSelector ? sanitizeSavedSelectorLabel(rejectedSelector) : "saved model";
+			throw new Error(`Model ${headLabel} is no longer available after its provider configuration changed.`);
 		}
 		if (model && modelSelectedApi !== undefined && model.api !== modelSelectedApi) {
 			const failedModelLabel = sanitizeDisplayLine(`${model.provider}/${model.id}`);

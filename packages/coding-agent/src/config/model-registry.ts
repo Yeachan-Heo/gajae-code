@@ -11,6 +11,7 @@ import {
 	type AuthCredentialSnapshotEntry,
 	applyFinalCodexGpt56ContextCap,
 	applyGeneratedModelPolicies,
+	type CacheEntry,
 	type CacheRetention,
 	CODEX_GPT_5_6_CONTEXT_CAP,
 	type Context,
@@ -27,6 +28,7 @@ import {
 	isKnownProvider,
 	isStoredApiKeyCredentialForProvider,
 	localInferenceDefaultBaseUrl,
+	MODEL_CACHE_WITHDRAWAL_EVIDENCE_VERSION,
 	type Model,
 	type ModelManagerOptions,
 	type ModelMaxTokensSource,
@@ -2631,6 +2633,7 @@ interface ConfiguredDiscoveryResult {
 	configurationGeneration: number;
 	endpoint: string;
 	fetched: boolean;
+	adoptedVerifiedCatalog?: boolean;
 	clearPublishedModelIds?: readonly string[];
 	withheldDiscoveredModelIds?: readonly string[];
 }
@@ -4291,8 +4294,9 @@ export class ModelRegistry {
 				!configFailed &&
 				refreshGeneration === this.#catalogRefreshGeneration
 			) {
-				if (discoveryComplete) onCommitPublished?.();
-				else if (setupGeneration && providerRefreshFence.incompleteListings?.size === 1) {
+				if (discoveryComplete) {
+					if (credentialSessionId === undefined) onCommitPublished?.();
+				} else if (setupGeneration && providerRefreshFence.incompleteListings?.size === 1) {
 					const [provider] = providerRefreshFence.incompleteListings;
 					this.#pendingSetupListing = {
 						provider,
@@ -4311,7 +4315,9 @@ export class ModelRegistry {
 				refreshGeneration === this.#catalogRefreshGeneration &&
 				recover
 			) {
-				const current = recover(!providerRefreshFence.sessionOnlyRecovery);
+				// One credential scope cannot certify the file-wide marker for other scopes.
+				// It may complete its own recovery, while only an unscoped sweep retires it.
+				const current = recover(!providerRefreshFence.sessionOnlyRecovery, credentialSessionId === undefined);
 				if (current) onRecovered?.(current);
 			}
 			// A later complete reload republished the config a failed commit reload left unapplied.
@@ -4664,7 +4670,7 @@ export class ModelRegistry {
 						pending &&
 						isDeepStrictEqual(pending.disabled, getDisabledProviderIdsFromSettings(this.#settings)) &&
 						pending.generation === pendingProviderGeneration(file) &&
-						finishSetup(true)
+						finishSetup(true, credentialSessionId === undefined)
 					)
 						this.#pendingSetupListing = undefined;
 				}
@@ -4837,9 +4843,191 @@ export class ModelRegistry {
 
 	// Resolve the same scoped credential as a normal lookup without rendering it onto shared rows.
 	#savedModelEvidenceKey(provider: string, sessionId: string | undefined, baseUrl: string | undefined) {
+		// Copilot discovery is bound to the selected account and its enterprise host,
+		// not the short-lived inference credential returned by a normal lookup.
+		if (
+			provider === "github-copilot" &&
+			this.authStorage.getEffectiveCredentialType(provider, sessionId, { owner: this.#authStorageConfigOwner }) ===
+				"oauth"
+		) {
+			const account = this.authStorage.getCopilotDiscoveryAccount(sessionId, {
+				owner: this.#authStorageConfigOwner,
+				baseUrl,
+			});
+			if (!account) return undefined;
+			return this.#peekApiKeyForProvider(provider, {
+				baseUrl,
+				credentialSessionId: sessionId,
+				credentialRowId: account.rowId,
+				refreshOAuth: false,
+			}).catch(() => undefined);
+		}
 		return this.getApiKeyForProvider(provider, sessionId, baseUrl, { applyAuthHeaders: false }).catch(
 			() => undefined,
 		);
+	}
+
+	#verifiedCachedEndpointListing(
+		cache: CacheEntry<Api> | null,
+	): { modelIds: readonly string[]; withheldModelIds: readonly string[] } | undefined {
+		if (
+			cache === null ||
+			!cache.fresh ||
+			!cache.authoritative ||
+			cache.dynamicModelIds === undefined ||
+			cache.dynamicModelProvenance === undefined ||
+			cache.withdrawalEvidenceVersion !== MODEL_CACHE_WITHDRAWAL_EVIDENCE_VERSION
+		)
+			return undefined;
+		return { modelIds: cache.dynamicModelIds, withheldModelIds: cache.withheldModelIds ?? [] };
+	}
+
+	#configuredCachedListing(
+		configured: DiscoveryProviderConfig,
+		key: string | undefined,
+	): { modelIds: readonly string[]; withheldModelIds: readonly string[] } | undefined {
+		try {
+			const effective = this.#effectiveDiscoveryProviderConfig(configured);
+			const expectedAuthGeneration = this.#getProviderEvidenceGeneration(effective.provider, key);
+			const expectedEndpoint = this.#normalizeDiscoveryEvidenceEndpoint(effective.baseUrl ?? "");
+			const expectedProvenance = fingerprintConfiguredDiscoveryRequestShape(
+				effective,
+				expectedAuthGeneration,
+				expectedEndpoint,
+			);
+			if (expectedProvenance === undefined) return undefined;
+			const cache = this.#readModelCache<Api>(effective.provider, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath);
+			if (cache === null || cache.dynamicModelProvenance !== expectedProvenance) return undefined;
+			return this.#verifiedCachedEndpointListing(cache);
+		} catch {
+			return undefined;
+		}
+	}
+
+	#descriptorCachedListing(
+		provider: string,
+		key: string | undefined,
+		baseUrl: string | undefined,
+		credentialSessionId?: string,
+	): { modelIds: readonly string[]; withheldModelIds: readonly string[] } | undefined {
+		const expectedAuthGeneration = this.#getProviderEvidenceGeneration(provider, key);
+		const expectedEndpoint = this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "");
+		let copilotAccount: { rowId: number; host: string } | undefined;
+		if (provider === "github-copilot" && key !== undefined) {
+			try {
+				const copilotOAuth =
+					this.authStorage.getEffectiveCredentialType(provider, credentialSessionId, {
+						owner: this.#authStorageConfigOwner,
+					}) === "oauth";
+				const hasSessionRow =
+					this.authStorage.getSessionCredentialRowId(provider, credentialSessionId) !== undefined;
+				const rowId = copilotOAuth
+					? this.authStorage.getCopilotDiscoveryAccount(credentialSessionId, {
+							owner: this.#authStorageConfigOwner,
+							baseUrl,
+						})?.rowId
+					: (this.authStorage.getSelectedOAuthCredentialRowId(provider, credentialSessionId, {
+							owner: this.#authStorageConfigOwner,
+						}) ??
+						(hasSessionRow
+							? this.authStorage.getSessionCredentialRowId(provider, credentialSessionId)
+							: undefined));
+				if (rowId !== undefined)
+					copilotAccount = {
+						rowId,
+						host: getGitHubCopilotBaseUrl(parseGitHubCopilotApiKey(key).enterpriseUrl),
+					};
+			} catch {
+				return undefined;
+			}
+		}
+		const expectedProvenance = fingerprintDescriptorDiscoveryProvenance(
+			provider,
+			expectedAuthGeneration,
+			expectedEndpoint,
+			undefined,
+			copilotAccount,
+		);
+		if (expectedProvenance === undefined) return undefined;
+		const cache = this.#readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath);
+		if (cache === null || cache.dynamicModelProvenance !== expectedProvenance) return undefined;
+		return this.#verifiedCachedEndpointListing(cache);
+	}
+
+	#currentEndpointListingIncludes(
+		evidenceModelId: string,
+		provider: string,
+		configured: DiscoveryProviderConfig | undefined,
+		key: string | undefined,
+		baseUrl: string | undefined,
+		credentialSessionId?: string,
+	): boolean {
+		const expectedAuthGeneration = this.#getProviderEvidenceGeneration(provider, key);
+		const expectedEndpoint = this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "");
+		if (configured) {
+			const state = this.#discoveryManager.getState(provider);
+			const evidence = this.#currentConfiguredEvidence(provider);
+			if (evidence && evidence.authGeneration === expectedAuthGeneration && evidence.endpoint === expectedEndpoint) {
+				if (evidence.modelIds.has(evidenceModelId)) return true;
+				// A successful current listing is authoritative about absence. A failed,
+				// cached, or demoted result can still be superseded by a newer cached row.
+				if (
+					state !== undefined &&
+					state.error === undefined &&
+					!state.stale &&
+					(state.status === "ok" || state.status === "empty")
+				)
+					return false;
+			}
+			const cached = this.#configuredCachedListing(configured, key);
+			return (
+				!!cached && cached.modelIds.includes(evidenceModelId) && !cached.withheldModelIds.includes(evidenceModelId)
+			);
+		}
+		const descriptor = this.#descriptorDiscoveryEvidence.get(provider);
+		if (
+			descriptor?.fresh === true &&
+			descriptor.authGeneration === expectedAuthGeneration &&
+			descriptor.endpoint === expectedEndpoint
+		)
+			return descriptor.modelIds.has(evidenceModelId);
+		const cached = this.#descriptorCachedListing(provider, key, baseUrl, credentialSessionId);
+		return (
+			!!cached && cached.modelIds.includes(evidenceModelId) && !cached.withheldModelIds.includes(evidenceModelId)
+		);
+	}
+
+	#currentProviderListingAvailable(
+		provider: string,
+		configured: DiscoveryProviderConfig | undefined,
+		key: string | undefined,
+		baseUrl: string | undefined,
+		credentialSessionId?: string,
+	): boolean {
+		const expectedAuthGeneration = this.#getProviderEvidenceGeneration(provider, key);
+		const expectedEndpoint = this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "");
+		if (configured) {
+			const state = this.#discoveryManager.getState(provider);
+			if (state?.error !== undefined) return false;
+			const evidence = this.#currentConfiguredEvidence(provider);
+			if (evidence && evidence.authGeneration === expectedAuthGeneration && evidence.endpoint === expectedEndpoint) {
+				if (state?.status === "ok" || state?.status === "empty") return true;
+				if (state?.status === "cached") return this.#configuredCachedListing(configured, key) !== undefined;
+				return false;
+			}
+			return (
+				(state === undefined || state.status === "cached") &&
+				this.#configuredCachedListing(configured, key) !== undefined
+			);
+		}
+		const descriptor = this.#descriptorDiscoveryEvidence.get(provider);
+		if (
+			descriptor?.fresh === true &&
+			descriptor.authGeneration === expectedAuthGeneration &&
+			descriptor.endpoint === expectedEndpoint
+		)
+			return true;
+		return this.#descriptorCachedListing(provider, key, baseUrl, credentialSessionId) !== undefined;
 	}
 
 	/**
@@ -4856,19 +5044,59 @@ export class ModelRegistry {
 		const configured = this.#discoveryManager.providers.find(entry => entry.provider === provider);
 		const baseUrl = configured
 			? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
-			: this.#getProviderBaseUrlForDiscovery(provider);
+			: this.#getProviderBaseUrlForDiscovery(provider, credentialSessionId);
 		const key = await this.#savedModelEvidenceKey(provider, credentialSessionId, baseUrl);
 		// An unresolved scope must not fall back to the last discovery key for this provider.
 		if (!isAuthenticatedOrKeyless(key)) return false;
-		const configuredEvidence = configured ? this.#currentConfiguredEvidence(provider) : undefined;
-		const descriptor = configured ? undefined : this.#descriptorDiscoveryEvidence.get(provider);
-		const evidence = configuredEvidence ?? (descriptor?.fresh && descriptor);
-		return (
-			!!evidence &&
-			evidence.authGeneration === this.#getProviderEvidenceGeneration(provider, key) &&
-			evidence.endpoint === this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "") &&
-			evidence.modelIds.has(evidenceModel.id)
+		return this.#currentEndpointListingIncludes(
+			evidenceModel.id,
+			provider,
+			configured,
+			key,
+			baseUrl,
+			credentialSessionId,
 		);
+	}
+
+	/**
+	 * @internal Whether a live or cached discovery listing for this scope's credential and
+	 * current endpoint actually included `model`. Static config rows do not count as listing evidence.
+	 */
+	async hasCurrentModelListingEvidence(model: Model<Api>, credentialSessionId: string | undefined): Promise<boolean> {
+		const provider = model.provider;
+		const evidenceModel = getResolverAliasSource(model) ?? model;
+		const configured = this.#discoveryManager.providers.find(entry => entry.provider === provider);
+		const baseUrl = configured
+			? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
+			: this.#getProviderBaseUrlForDiscovery(provider, credentialSessionId);
+		const key = await this.#savedModelEvidenceKey(provider, credentialSessionId, baseUrl);
+		if (!isAuthenticatedOrKeyless(key)) return false;
+		return this.#currentEndpointListingIncludes(
+			evidenceModel.id,
+			provider,
+			configured,
+			key,
+			baseUrl,
+			credentialSessionId,
+		);
+	}
+
+	/**
+	 * @internal Whether this provider has a conclusive current-endpoint listing for the scope's
+	 * credential, live or cached with matching provenance. Failed or incomplete listings do not count.
+	 */
+	async hasCurrentProviderListingEvidence(
+		providerId: string,
+		credentialSessionId: string | undefined,
+	): Promise<boolean> {
+		const provider = providerId;
+		const configured = this.#discoveryManager.providers.find(entry => entry.provider === provider);
+		const baseUrl = configured
+			? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
+			: this.#getProviderBaseUrlForDiscovery(provider, credentialSessionId);
+		const key = await this.#savedModelEvidenceKey(provider, credentialSessionId, baseUrl);
+		if (!isAuthenticatedOrKeyless(key)) return false;
+		return this.#currentProviderListingAvailable(provider, configured, key, baseUrl, credentialSessionId);
 	}
 
 	/**
@@ -4885,7 +5113,7 @@ export class ModelRegistry {
 		const configured = this.#discoveryManager.providers.find(entry => entry.provider === provider);
 		const baseUrl = configured
 			? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
-			: this.#getProviderBaseUrlForDiscovery(provider);
+			: this.#getProviderBaseUrlForDiscovery(provider, credentialSessionId);
 		const key = await this.#savedModelEvidenceKey(provider, credentialSessionId, baseUrl);
 		if (!isAuthenticatedOrKeyless(key)) return false;
 		const expectedAuthGeneration = this.#getProviderEvidenceGeneration(provider, key);
@@ -6646,7 +6874,7 @@ export class ModelRegistry {
 			const state = this.#discoveryManager.getState(required);
 			if (
 				!result?.current ||
-				!result.fetched ||
+				(!result.fetched && !result.adoptedVerifiedCatalog) ||
 				!state ||
 				state.stale ||
 				state.error !== undefined ||
@@ -7362,6 +7590,7 @@ export class ModelRegistry {
 			configurationGeneration: preflightAuthConfigurationGeneration,
 			endpoint,
 			fetched: mergeInput.fetched ?? false,
+			...(mergeInput.adoptedVerifiedCatalog ? { adoptedVerifiedCatalog: true } : {}),
 			withheldDiscoveredModelIds: mergeInput.withheldModelIds?.filter(id => !admittedIds.has(id)),
 			...(clearPublishedModelIds !== undefined ? { clearPublishedModelIds } : {}),
 			models: discoveredModels,
@@ -7843,7 +8072,7 @@ export class ModelRegistry {
 			if (discoveryContextChanged && previousEvidence) {
 				const removedPreviousModels = this.#removeDescriptorDiscoveredModels(
 					options.providerId,
-					previousEvidence.modelIds,
+					previousEvidence.catalogIds ?? previousEvidence.modelIds,
 				);
 				if (removedPreviousModels) {
 					this.#rebuildProviderActivity();
@@ -8014,8 +8243,8 @@ export class ModelRegistry {
 				}
 				this.#descriptorDiscoveryEvidence.set(options.providerId, {
 					fresh: result.fetched || winnerIds !== undefined,
-					modelIds: winnerIds ? new Set(winnerIds) : catalogIds,
-					...(winnerIds ? { catalogIds } : {}),
+					modelIds: new Set(result.dynamicModelIds ?? []),
+					catalogIds,
 					subscriptionIds,
 					credentialRowId,
 					authGeneration,

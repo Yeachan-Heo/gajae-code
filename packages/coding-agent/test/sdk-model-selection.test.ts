@@ -3,7 +3,15 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, INTENT_FIELD } from "@gajae-code/agent-core";
-import { closeModelCache, DEFAULT_MODEL_PER_PROVIDER, Effort, getBundledModel, type Model } from "@gajae-code/ai";
+import {
+	closeModelCache,
+	DEFAULT_MODEL_PER_PROVIDER,
+	Effort,
+	getBundledModel,
+	type Model,
+	readModelCache,
+	writeModelCache,
+} from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
 import { withFileLock } from "@gajae-code/coding-agent/config/file-lock";
@@ -824,6 +832,32 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				await fixture.cleanup();
 			}
 		});
+
+	test("an interrupted marker accepts a scope-proven cached listing when offline", async () => {
+		const fixture = await seedOwnedDiscoveryFixture();
+		let session: AgentSession | undefined;
+		try {
+			const modelsPath = path.join(fixture.agentDir, "models.yml");
+			const staged = path.join(fixture.agentDir, "staged.yml");
+			fs.copyFileSync(modelsPath, staged);
+			markProviderReloadPending(staged).settled();
+			fs.renameSync(staged, modelsPath);
+			using _offline = hookFetch(() => Promise.reject(new Error("offline")));
+			const result = await createAgentSession({
+				...buildSessionOptions(undefined, savedModelSession(`${fixture.provider}/${fixture.modelId}`)),
+				...ownedDiscoverySessionOptions(fixture, fixture.selectedRowId),
+				modelPattern: undefined,
+				modelRegistry: undefined,
+				settings: Settings.isolated(),
+				refreshSavedModelProviders: true,
+			});
+			session = result.session;
+			expect(session.model?.id).toBe(fixture.modelId);
+		} finally {
+			await session?.dispose();
+			await fixture.cleanup();
+		}
+	});
 
 	test("a matching pin retains verified live rows even if the disk cache disappears", async () => {
 		const fixture = await seedOwnedDiscoveryFixture("wrong");
@@ -2456,7 +2490,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
-	test("[P2] honors explicit preferred provider during resume fallback when saved model is rejected by preference", async () => {
+	test.each([
+		"",
+		undefined,
+	])("honors explicit preferred provider during resume fallback (modelPattern=%s)", async modelPattern => {
 		// Setup: save payg-provider model, but set preference to anthropic (a bundled provider with OAuth support).
 		// This tests that fallback respects the credential preference and selects from the preferred provider.
 		registerPaygProvider();
@@ -2486,7 +2523,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		// Regression test: ensures preferredCredentialSelector is honored during fallback.
 		const resumedManager = await resumeWithSavedChain(["payg-provider/payg-model"]);
 		const { session } = await createAgentSession({
-			...buildSessionOptions("", resumedManager),
+			...buildSessionOptions(modelPattern, resumedManager),
 			preferredCredentialSelector: {
 				selector: { kind: "id", value: String(anthropicCredential.id) },
 				raw: `id:${anthropicCredential.id}`,
@@ -4675,7 +4712,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			await Bun.write(staged, old.replace(OLD, NEW));
 			const previous = modelRegistry;
 			if (outcome === "already disposed") await previous.dispose();
-			const commit = reloadAtCommit(previous, commitScope);
+			const commit = reloadAtCommit(previous, outcome === "published" ? undefined : commitScope);
 			commit.hold(staged);
 			const options = () =>
 				commitSessionOptions(
@@ -4706,7 +4743,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				await modelRegistry.dispose();
 				modelRegistry = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
 				if (outcome === "disposed") {
-					await modelRegistry.refresh("online-if-uncached", commitScope);
+					await modelRegistry.refresh("online-if-uncached");
 					expect(providerReloadPending(modelsPath)).toBe(false);
 				}
 			}
@@ -4718,7 +4755,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					modelRegistryStartupMutation: { owner: "cli-root", onAttempt: vi.fn() },
 					extensions: [
 						() => {
-							if (providerReloadPending(modelsPath)) throw new Error("expected completed recovery");
+							// Scoped recovery keeps the file-wide marker; replacing the file must still invalidate it.
+							if (!providerReloadPending(modelsPath)) throw new Error("Scoped reader retired the shared marker");
 							fs.copyFileSync(modelsPath, staged);
 							fs.renameSync(staged, modelsPath);
 							replaced = true;
@@ -4736,7 +4774,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			});
 			try {
 				expect(session.model?.id).toBe("fallback-model");
-				expect(fs.readdirSync(tempDir).filter(name => name.startsWith(".gjc-provider-reload-"))).toEqual([]);
+				expect(providerReloadPending(modelsPath)).toBe(outcome === "already disposed");
 			} finally {
 				await session.dispose();
 			}
@@ -4787,6 +4825,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 		test.each([
 			"complete",
+			"scoped completion",
 			"foreign scope",
 			"replaced",
 			"other incomplete",
@@ -4808,7 +4847,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			const modelsPath = path.join(tempDir, "models.yml");
 			const staged = path.join(tempDir, "staged.yml");
 			await Bun.write(staged, (await Bun.file(modelsPath).text()).replace(OLD, NEW));
-			const commit = reloadAtCommit(modelRegistry, commitScope);
+			const setupScope = mode === "complete" ? undefined : commitScope;
+			const commit = reloadAtCommit(modelRegistry, setupScope);
 			commit.hold(staged);
 			fs.renameSync(staged, modelsPath);
 			commit.release();
@@ -4822,7 +4862,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				replacement.settled();
 			}
 			if (mode === "disabled") scoped.override("disabledProviders", [provider]);
-			await modelRegistry.refreshProvider(provider, "online", mode === "foreign scope" ? "foreign" : commitScope);
+			await modelRegistry.refreshProvider(provider, "online", mode === "foreign scope" ? "foreign" : setupScope);
 			if (mode === "disabled") expect(_hosts.seen).toEqual([]);
 			else expect(modelRegistry.find(provider, "fallback-model")).toBeDefined();
 			expect(providerReloadPending(modelsPath)).toBe(mode !== "complete");
@@ -4832,7 +4872,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				expect(providerReloadPending(modelsPath)).toBe(true);
 				await modelRegistry.dispose();
 				modelRegistry = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
-				await modelRegistry.refresh("online", commitScope);
+				await modelRegistry.refresh("online");
 				expect(_hosts.seen).toContain("another.example.test");
 				expect(providerReloadPending(modelsPath)).toBe(false);
 				return;
@@ -4853,7 +4893,47 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
-		test("CLI recovery retires the offline commit marker once configured discovery completes", async () => {
+		test("a verified winner retires the setup marker and reports a complete listing", async () => {
+			const provider = "fixture-commit";
+			await seedProviders({ [provider]: OLD });
+			const modelsPath = path.join(tempDir, "models.yml");
+			const staged = path.join(tempDir, "staged.yml");
+			await Bun.write(staged, (await Bun.file(modelsPath).text()).replace(OLD, NEW));
+			const commit = reloadAtCommit(modelRegistry);
+			commit.hold(staged);
+			fs.renameSync(staged, modelsPath);
+			commit.release();
+			await commit.reload();
+			expect(providerReloadPending(modelsPath)).toBe(true);
+
+			const started = Promise.withResolvers<void>();
+			const releaseLate = Promise.withResolvers<Response>();
+			let requests = 0;
+			using _fetch = hookFetch(() => {
+				requests += 1;
+				if (requests === 1) {
+					started.resolve();
+					return releaseLate.promise;
+				}
+				return Response.json({ data: [{ id: "winner-model" }] });
+			});
+			const winnerRegistry = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
+			try {
+				const lateRefresh = modelRegistry.refreshProvider(provider, "online");
+				await started.promise;
+				await winnerRegistry.refreshProvider(provider, "online");
+				releaseLate.resolve(Response.json({ data: [{ id: "late-model" }] }));
+				await lateRefresh;
+			} finally {
+				releaseLate.resolve(Response.json({ data: [] }));
+				await winnerRegistry.dispose();
+			}
+			expect(providerReloadPending(modelsPath)).toBe(false);
+			expect(modelRegistry.getProviderDiscoveryState(provider)).toMatchObject({ status: "ok", stale: false });
+			expect(modelRegistry.find(provider, "winner-model", commitScope)?.id).toBe("winner-model");
+		});
+
+		test("CLI recovery resolves its scope while retaining the file-wide commit marker", async () => {
 			const provider = "fixture-commit";
 			await seedProviders({ [provider]: OLD });
 			using _hosts = recordHosts(() => ["fallback-model"]);
@@ -4879,7 +4959,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			try {
 				expect(session.model?.id).toBe("fallback-model");
 				expect(session.model?.baseUrl).toContain(NEW);
-				expect(providerReloadPending(modelsPath)).toBe(false);
+				expect(providerReloadPending(modelsPath)).toBe(true);
 			} finally {
 				await session.dispose();
 			}
@@ -4999,18 +5079,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				return new Response(null, { status: mode === "unauthorized" ? 401 : 404 });
 			});
 			if (mode === "unrelated") {
-				const { session } = await createAgentSession({
+				const error = await startupError({
 					...commitSessionOptions(
 						commitSession("other/removed"),
 						Settings.isolated({ modelRoles: { default: "gateway/static" } }),
 					),
 					modelRegistryStartupMutation: { owner: "cli-root", onAttempt: vi.fn() },
 				});
-				try {
-					expect(session.model?.id).toBe("static");
-				} finally {
-					await session.dispose();
-				}
+				expect(error.message).toContain("is no longer available after its provider configuration changed");
 			} else if (mode === "pi/default") {
 				const settings = Settings.isolated({ modelRoles: { default: "other/removed" } });
 				const refresh = modelRegistry.refresh.bind(modelRegistry);
@@ -5126,7 +5202,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				candidate.rollback();
 			}
 			expect(providerReloadPending(file)).toBe(true);
-			await modelRegistry.refresh("online", commitScope);
+			await modelRegistry.refresh("online");
 			expect(providerReloadPending(file)).toBe(false);
 		});
 
@@ -5171,8 +5247,41 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(onRecovered).not.toHaveBeenCalled();
 			expect(replace).toBe(false);
 			expect(providerReloadPending(file)).toBe(true);
-			await modelRegistry.refresh("online", commitScope);
+			await modelRegistry.refresh("online");
 			expect(providerReloadPending(file)).toBe(false);
+		});
+
+		test("a markerless unrelated fallback requires a current listing from the changed endpoint", async () => {
+			const savedProvider = "fixture-review";
+			const fallbackProvider = "fixture-fallback-review";
+			await seedProviders({ [savedProvider]: OLD, [fallbackProvider]: OLD });
+			using _fallbackListing = hookFetch(() => Response.json({ data: [{ id: "fallback-model" }] }));
+			await modelRegistry.refreshProvider(fallbackProvider, "online", commitScope);
+			expect(modelRegistry.find(fallbackProvider, "fallback-model", commitScope)?.id).toBe("fallback-model");
+
+			// A base-version writer replaced the endpoint without a restart marker.
+			writeProviders({ [savedProvider]: NEW, [fallbackProvider]: OLD });
+			await modelRegistry.refresh("offline", commitScope);
+			using _failed = hookFetch(() => new Response(null, { status: 404 }));
+			const profileName = "fixture-unrelated-profile";
+			const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
+			using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
+				const next = new Map(profiles());
+				next.set(profileName, {
+					name: profileName,
+					source: "user",
+					requiredProviders: [],
+					modelMapping: { default: `${fallbackProvider}/fallback-model` },
+				});
+				return next;
+			});
+			const error = await startupError({
+				...commitSessionOptions(
+					commitSession(`${savedProvider}/missing-model`),
+					Settings.isolated({ "modelProfile.default": profileName }),
+				),
+			});
+			expect(error.message).toContain("is no longer available after its provider configuration changed");
 		});
 
 		test("a settings fallback taken while the saved id is missing is rebound after a commit", async () => {
@@ -6131,6 +6240,178 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(hosts.seen).not.toContain(OLD);
 			expect(hosts.seen).toContain(NEW);
 			expect(modelRegistry.find("fixture-commit-b", commitModel)).toBeDefined();
+		});
+	});
+
+	describe("cached listing evidence", () => {
+		test("rejects an expired configured discovery cache row as current listing evidence", async () => {
+			const provider = "fixture-expired-cache";
+			const host = "cache-expired.example.test";
+			const modelsPath = path.join(tempDir, "expired-cache-models.yml");
+			fs.writeFileSync(
+				modelsPath,
+				JSON.stringify({
+					providers: {
+						[provider]: {
+							baseUrl: `https://${host}`,
+							api: "openai-responses",
+							discovery: { type: "openai-models-list" },
+						},
+					},
+				}),
+			);
+			await authStorage.set(provider, [{ type: "api_key", key: "fixture-key", origin: `https://${host}` }]);
+			using _hook = hookFetch(() => Response.json({ data: [{ id: "listed-model" }] }));
+			const writer = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
+			try {
+				await writer.refreshProvider(provider, "online");
+				const listed = writer.find(provider, "listed-model");
+				expect(listed).toBeDefined();
+				expect(await writer.hasCurrentModelEvidence(listed!, undefined)).toBe(true);
+				const cacheDbPath = path.join(path.dirname(modelsPath), "models.db");
+				const cached = readModelCache(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(cached?.dynamicModelIds).toEqual(["listed-model"]);
+				expect(cached?.dynamicModelProvenance).toBeDefined();
+				writeModelCache(
+					provider,
+					Date.now() - 25 * 60 * 60 * 1000,
+					cached!.models,
+					true,
+					cached!.staticFingerprint,
+					cacheDbPath,
+					cached!.dynamicModelIds,
+					cached!.dynamicModelProvenance,
+					cached!.discoveryUserAgent,
+					cached!.withheldModelIds,
+				);
+				const observer = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
+				try {
+					expect(await observer.hasCurrentModelEvidence(listed!, undefined)).toBe(false);
+				} finally {
+					await observer.dispose();
+				}
+			} finally {
+				await writer.dispose();
+			}
+		});
+
+		test("distinguishes an authoritative empty descriptor listing from a failed empty cache write", async () => {
+			authStorage.setRuntimeApiKey("anthropic", "same-account");
+			const modelsPath = path.join(tempDir, "descriptor-empty-models.yml");
+			using _hook = hookFetch(input => {
+				if (String(input) === "https://models.dev/api.json") return Response.json({});
+				return Response.json({ data: [] });
+			});
+			const writer = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
+			try {
+				await writer.refreshProvider("anthropic", "online");
+				const cacheDbPath = path.join(path.dirname(modelsPath), "models.db");
+				const cached = readModelCache("anthropic", 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(cached?.dynamicModelIds).toEqual([]);
+				expect(cached?.authoritative).toBe(true);
+				const conclusive = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
+				try {
+					expect(await conclusive.hasCurrentProviderListingEvidence("anthropic", undefined)).toBe(true);
+				} finally {
+					await conclusive.dispose();
+				}
+				writeModelCache(
+					"anthropic",
+					Date.now(),
+					[],
+					false,
+					cached!.staticFingerprint,
+					cacheDbPath,
+					[],
+					cached!.dynamicModelProvenance,
+					cached!.discoveryUserAgent,
+					[],
+				);
+				const failed = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
+				try {
+					expect(await failed.hasCurrentProviderListingEvidence("anthropic", undefined)).toBe(false);
+				} finally {
+					await failed.dispose();
+				}
+			} finally {
+				await writer.dispose();
+			}
+		});
+
+		test("keeps public metadata rows out of endpoint-returned descriptor evidence for direct and adopted catalogs", async () => {
+			authStorage.setRuntimeApiKey("anthropic", "same-account");
+			const modelsPath = path.join(tempDir, "descriptor-public-models.yml");
+			const first = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
+			const second = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
+			try {
+				let requests = 0;
+				using _hook = hookFetch(async input => {
+					if (String(input) === "https://models.dev/api.json")
+						return Response.json({
+							anthropic: {
+								models: {
+									"fixture-public": {
+										name: "Public",
+										tool_call: true,
+										modalities: { input: ["text"] },
+										cost: { input: 1, output: 1 },
+										limit: { context: 128000, output: 8192 },
+									},
+								},
+							},
+						});
+					const request = ++requests;
+					if (request === 2) await second.refreshProvider("anthropic", "online");
+					return Response.json({ data: [{ id: `catalog-${request}` }] });
+				});
+				await first.refreshProvider("anthropic", "online");
+				const directPublic = first.find("anthropic", "fixture-public");
+				expect(directPublic).toBeDefined();
+				expect(await first.hasCurrentModelEvidence(directPublic!, undefined)).toBe(false);
+				expect(await first.hasCurrentModelEvidence(first.find("anthropic", "catalog-1")!, undefined)).toBe(true);
+				await first.refreshProvider("anthropic", "online");
+				expect(requests).toBe(3);
+				const adoptedPublic = first.find("anthropic", "fixture-public");
+				expect(adoptedPublic).toBeDefined();
+				expect(await first.hasCurrentModelEvidence(adoptedPublic!, undefined)).toBe(false);
+			} finally {
+				await first.dispose();
+				await second.dispose();
+			}
+		});
+
+		test("recognizes a fresh same-scope Copilot OAuth cache without live evidence", async () => {
+			await authStorage.set("github-copilot", [
+				{
+					type: "oauth",
+					access: "ghu_enterprise_token_456",
+					refresh: "ghu_enterprise_token_456",
+					expires: Date.now() + 60 * 60 * 1000,
+					enterpriseUrl: "ghe.example.com",
+				},
+			]);
+			const modelsPath = path.join(tempDir, "copilot-cache-models.yml");
+			using _hook = hookFetch(input => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (url !== "https://copilot-api.ghe.example.com/models") throw new Error(`Unexpected URL: ${url}`);
+				return Response.json({ data: [{ id: "fixture-copilot-list", name: "Fixture Copilot" }] });
+			});
+			const writer = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
+			try {
+				await writer.refreshProvider("github-copilot", "online");
+				const model = writer.find("github-copilot", "fixture-copilot-list");
+				expect(model).toBeDefined();
+				expect(await writer.hasCurrentModelEvidence(model!, undefined)).toBe(true);
+				const observer = new ModelRegistry(authStorage, modelsPath, undefined, { automaticRefresh: false });
+				try {
+					expect(await observer.hasCurrentProviderListingEvidence("github-copilot", undefined)).toBe(true);
+					expect(await observer.hasCurrentModelEvidence(model!, undefined)).toBe(true);
+				} finally {
+					await observer.dispose();
+				}
+			} finally {
+				await writer.dispose();
+			}
 		});
 	});
 });

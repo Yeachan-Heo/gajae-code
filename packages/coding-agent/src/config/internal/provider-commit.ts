@@ -62,7 +62,7 @@ export function pendingProviderGeneration(file: string): string | undefined {
  * Never hold the config lock across catalog discovery. Recheck both objects at publication. */
 export async function prepareProviderReloadRecovery(
 	file: string,
-): Promise<((complete: boolean) => (() => boolean) | undefined) | undefined> {
+): Promise<((complete: boolean, retire?: boolean) => (() => boolean) | undefined) | undefined> {
 	const before = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
 	if (!before?.isFile()) return undefined;
 	const marker = pendingPath(file, before);
@@ -85,11 +85,13 @@ export async function prepareProviderReloadRecovery(
 			path.resolve(file),
 			async () => {
 				if (!unchanged()) return undefined;
-				return (complete: boolean) => {
-					if (!unchanged()) return undefined;
-					// Only a complete catalog can retire a process-shared marker.
-					if (complete) removeMarker(marker);
-					return () => unchanged(complete);
+				return (complete: boolean, retire = true) => {
+					// Incomplete discovery cannot vouch for this scope or retire the file-wide marker.
+					if (!complete || !unchanged()) return undefined;
+					// A complete scope can report recovery for itself, but only an
+					// authorized cross-scope publication may remove the file-wide marker.
+					if (retire) removeMarker(marker);
+					return () => unchanged(retire);
 				};
 			},
 			{ retries: 1 },
