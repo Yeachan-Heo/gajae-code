@@ -3520,7 +3520,16 @@ function cloneFlatPrimitiveRecord(
 		if (!desc || !("value" in desc)) return undefined;
 		const field: unknown = desc.value;
 		if (!isSafeJsonPrimitive(field)) return undefined;
-		detached[key] = field;
+		if (key === "__proto__") {
+			Object.defineProperty(detached, key, {
+				value: field,
+				enumerable: true,
+				writable: true,
+				configurable: true,
+			});
+		} else {
+			detached[key] = field;
+		}
 		values.set(key, field);
 		const kBytes = prev?.keyBytes.get(key) ?? managedStringSerializedBytes(key, stringByteCache);
 		let vBytes: number;
@@ -4538,6 +4547,12 @@ class ManagedAttemptTransaction {
 		//      `structuredClone` drops, so the live measurement may undercount
 		//      what the retained snapshot actually holds (same convention as
 		//      `#stage`).
+		if (
+			(event.type === "done" || event.type === "error") &&
+			(this.#unverifiedSlackBytes > 0 || this.#unverifiedEntries.length > 0)
+		) {
+			this.#verifyUnverifiedEntries();
+		}
 		const liveBudget = this.#maxStagedBytes - this.#stagedBytes;
 		const liveExcess = managedSnapshotExceedsBytes([message, event], liveBudget, this.stringByteCache);
 		if (liveExcess === "over") {
@@ -4969,6 +4984,12 @@ class ManagedAttemptTransaction {
 	}
 
 	#stage(event: AgentEvent): void {
+		if (
+			(event.type === "message_end" || event.type === "turn_end") &&
+			(this.#unverifiedSlackBytes > 0 || this.#unverifiedEntries.length > 0)
+		) {
+			this.#verifyUnverifiedEntries();
+		}
 		if (this.snapshotMode === "lossless") {
 			const snapshot = this.#repairAssistantEvent(event);
 			const remaining = this.#maxStagedBytes - this.#stagedBytes;

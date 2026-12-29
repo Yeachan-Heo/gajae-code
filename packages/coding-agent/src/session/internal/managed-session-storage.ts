@@ -64,28 +64,6 @@ type NativeManagedSessionStorage = Pick<
 	| "verifyOwnerOnlyPathSecurityExpected"
 >;
 
-let realApplyOwnerOnlyPathSecurity: unknown;
-let realVerifyOwnerOnlyPathSecurity: unknown;
-
-function isUnmockedNativeFn(fn: unknown): boolean {
-	return typeof fn === "function" && !("mock" in fn) && Function.prototype.toString.call(fn).includes("[native code]");
-}
-
-export function applyIncludesVerifyOnPosix(
-	native: Pick<NativeManagedSessionStorage, "applyOwnerOnlyPathSecurity" | "verifyOwnerOnlyPathSecurity">,
-): boolean {
-	if (process.platform !== "darwin" && process.platform !== "linux") return false;
-	const applyFn = native.applyOwnerOnlyPathSecurity;
-	const verifyFn = native.verifyOwnerOnlyPathSecurity;
-	if (applyFn === realApplyOwnerOnlyPathSecurity && verifyFn === realVerifyOwnerOnlyPathSecurity) return true;
-	if (isUnmockedNativeFn(applyFn) && isUnmockedNativeFn(verifyFn)) {
-		realApplyOwnerOnlyPathSecurity = applyFn;
-		realVerifyOwnerOnlyPathSecurity = verifyFn;
-		return true;
-	}
-	return false;
-}
-
 function nativeSessionStorage(): NativeManagedSessionStorage {
 	return require("@gajae-code/natives") as NativeManagedSessionStorage;
 }
@@ -1684,9 +1662,6 @@ function secure(pathname: string, kind: "directory" | "file"): void {
 	const native = nativeSessionStorage();
 	const applied = validateNativeSecurityResult(native.applyOwnerOnlyPathSecurity(pathname, kind), "apply", kind);
 	if (!applied.ok) throw securityError(pathname, applied);
-	// On Darwin/Linux, native apply_authority already proves the exact
-	// verify_authority postcondition before returning ok.
-	if (applyIncludesVerifyOnPosix(native)) return;
 	const verified = validateNativeSecurityResult(native.verifyOwnerOnlyPathSecurity(pathname, kind), "verify", kind);
 	if (!verified.ok) throw securityError(pathname, verified);
 }
