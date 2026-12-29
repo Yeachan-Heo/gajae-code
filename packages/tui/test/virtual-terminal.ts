@@ -72,10 +72,10 @@ export class VirtualTerminal implements Terminal {
 		return this.#alternateScreenActive;
 	}
 
-	setAlternateScreen(enabled: boolean): void {
+	setAlternateScreen(enabled: boolean, options?: { emit?: boolean }): void {
 		if (this.#alternateScreenActive === enabled) return;
 		this.#alternateScreenActive = enabled;
-		this.#write(enabled ? "\x1b[?1049h" : "\x1b[?1049l");
+		if (options?.emit !== false) this.#write(enabled ? "\x1b[?1049h" : "\x1b[?1049l");
 	}
 
 	/** Cursor position in the active buffer (0-based), for pane offset assertions. */

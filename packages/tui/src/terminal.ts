@@ -149,7 +149,7 @@ export interface Terminal {
 	setMouseEnabled?(enabled: boolean): void;
 
 	/** Enter or leave the terminal's alternate screen buffer. */
-	setAlternateScreen?(enabled: boolean): void;
+	setAlternateScreen?(enabled: boolean, options?: { emit?: boolean }): void;
 	/** True while the alternate screen buffer owns the display. */
 	readonly alternateScreenActive?: boolean;
 
@@ -429,10 +429,10 @@ export class ProcessTerminal implements Terminal {
 		return this.#alternateScreenActive;
 	}
 
-	setAlternateScreen(enabled: boolean): void {
+	setAlternateScreen(enabled: boolean, options?: { emit?: boolean }): void {
 		if (this.#alternateScreenActive === enabled) return;
 		this.#alternateScreenActive = enabled;
-		if (this.#started) this.#safeWrite(enabled ? "\x1b[?1049h" : "\x1b[?1049l");
+		if (this.#started && options?.emit !== false) this.#safeWrite(enabled ? "\x1b[?1049h" : "\x1b[?1049l");
 	}
 
 	start(onInput: (data: string) => void, onResize: () => void): void {
