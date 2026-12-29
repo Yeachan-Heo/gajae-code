@@ -173,6 +173,7 @@ const serviceProviderMap: Record<string, KeyResolver> = {
 	contextdev: "CONTEXT_DEV_API_KEY",
 	tinyfish: "TINYFISH_API_KEY",
 	searchapi: "SEARCHAPI_API_KEY",
+	serpapi: "SERPAPI_API_KEY",
 	// Kiro API keys use the ksk_ prefix; preserve the AWS bearer fallback for OAuth.
 	kiro: () => {
 		const apiKey = $credentialEnv("KIRO_API_KEY");
