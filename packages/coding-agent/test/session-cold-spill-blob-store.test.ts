@@ -149,13 +149,13 @@ describe("BlobStore immutable checked blobs", () => {
 		fs.writeFileSync(path.join(dir, hash), Buffer.from("wrong bytes", "utf8"));
 		expect(() => expectRehydrationAvailable(store, hash)).toThrow(BlobCorruptError);
 	});
-	it("falls back to an exclusive copy when hard links are unsupported and fsyncs the destination", () => {
+	it("falls back to an atomic no-replace rename when hard links are unsupported", () => {
 		const dir = makeTempDir();
 		const store = new BlobStore(dir);
 		const data = Buffer.from("fallback durable bytes", "utf8");
 		const hash = sha256Hex(data);
 
-		// Force the hard-link install to fail so the exclusive-copy fallback runs.
+		// Force the hard-link install to fail so the atomic rename fallback runs.
 		const linkSpy = spyOn(fs, "linkSync").mockImplementation(() => {
 			const err = new Error("operation not supported") as NodeJS.ErrnoException;
 			err.code = "ENOTSUP";
@@ -166,14 +166,12 @@ describe("BlobStore immutable checked blobs", () => {
 		try {
 			const result = store.putImmutableSync(data);
 			expect(result.hash).toBe(hash);
-			// Destination installed by exclusive copy, content correct, rehydrate works.
+			// Destination installed atomically, content correct, rehydrate works.
 			expect(fs.readFileSync(path.join(dir, hash))).toEqual(data);
 			expect(expectRehydrationAvailable(store, hash)).toEqual(data);
-			// The fallback copy MUST use COPYFILE_EXCL (no-clobber), never a bare copy.
-			expect(copySpy.mock.calls.length).toBeGreaterThan(0);
-			for (const call of copySpy.mock.calls) {
-				expect(call[2]).toBe(fs.constants.COPYFILE_EXCL);
-			}
+			expect(fs.readdirSync(dir)).toEqual([hash]);
+			// Publication is never an in-place partial copy.
+			expect(copySpy).not.toHaveBeenCalled();
 		} finally {
 			copySpy.mockRestore();
 			linkSpy.mockRestore();
