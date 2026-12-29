@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { CustomEditor } from "@gajae-code/coding-agent/modes/components/custom-editor";
 import { Container, TUI } from "@gajae-code/tui";
-import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { defaultEditorTheme } from "../../tui/test/test-themes";
+import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 
 interface HostOptions {
 	reflow?: "all" | "except-cursor" | "clip";
