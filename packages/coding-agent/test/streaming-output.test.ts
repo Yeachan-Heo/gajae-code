@@ -737,7 +737,7 @@ describe("OutputSink", () => {
 		}
 	});
 
-	test("slow terminal publisher rejection is bounded and repeated dump publishes nothing", async () => {
+	test("only a capacity refusal before dispatch permits a later terminal publication", async () => {
 		const deferred = Promise.withResolvers<{ status: "published"; artifactId: string }>();
 		let publishes = 0;
 		let settled = false;
@@ -776,24 +776,29 @@ describe("OutputSink", () => {
 			expect(second.artifactId).toBeUndefined();
 			expect(second.artifactFailureDiagnostic).toBe(first.artifactFailureDiagnostic);
 
-			let accepted = 0;
-			const attempt = () => {
-				const next = new OutputSink({
-					spillThreshold: 4,
-					artifactPublisher: async () => {
-						accepted++;
-						return { status: "published", artifactId: "42" };
-					},
-				});
-				next.push("HEAD-TAIL");
-				return next.dump();
-			};
-			expect((await attempt()).artifactFailureDiagnostic).toContain("pending artifact operation limit");
-			expect(accepted).toBe(0);
+			const accepted: { content: string; totalBytes: number; omittedBytes: number }[] = [];
+			const next = new OutputSink({
+				spillThreshold: 4,
+				artifactPublisher: async (content, info) => {
+					accepted.push({ content, ...info });
+					return { status: "published", artifactId: "42" };
+				},
+			});
+			next.push("HEAD-원문-TAIL");
+			const busy = await next.dump();
+			expect(busy.artifactFailureDiagnostic).toContain("pending artifact operation limit");
+			expect(busy.artifactId).toBeUndefined();
+			expect(busy.output).toBe("TAIL");
+			next.push("-MORE");
+			expect((await next.dump()).artifactFailureDiagnostic).toBe(busy.artifactFailureDiagnostic);
+			expect(accepted).toHaveLength(0);
 			settleWithRejection(new Error("late publication rejected"));
 			await Bun.sleep(0);
-			expect((await attempt()).artifactId).toBe("42");
-			expect(accepted).toBe(1);
+			const retried = await next.dump();
+			expect(retried.artifactId).toBe("42");
+			expect(retried.artifactFailureDiagnostic).toBeUndefined();
+			expect((await next.dump()).artifactId).toBe("42");
+			expect(accepted).toEqual([{ content: "HEAD-원문-TAIL-MORE", totalBytes: 21, omittedBytes: 0 }]);
 
 			const third = await sink.dump();
 			expect(publishes).toBe(1);

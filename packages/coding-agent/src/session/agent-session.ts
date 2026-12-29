@@ -11455,7 +11455,7 @@ export class AgentSession {
 			const saved = await awaitBoundedArtifactOperation(() => {
 				this.#assertRecoveryPublicationSafe();
 				return publish(fullText, "tool-result");
-			});
+			}, "pre-admission");
 			if (saved.status === "failed") throw saved.error;
 			if (saved.status !== "settled" || !saved.value) return;
 			this.#assertRecoveryPublicationSafe();

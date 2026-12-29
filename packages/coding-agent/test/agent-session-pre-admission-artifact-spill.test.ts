@@ -13,6 +13,7 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir, withTimeout } from "@gajae-code/utils";
+import { OutputSink } from "../src/session/streaming-output";
 
 const SPILL_URI = /artifact:\/\/(\d+)/;
 
@@ -435,31 +436,36 @@ describe("AgentSession pre-admission artifact spill", () => {
 		expect(rolesAfter).toEqual(["toolResult", "assistant"]);
 	});
 
+	function gatedSpill() {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic model");
+		const agent = new Agent({
+			initialState: {
+				model: { ...model, contextWindow: 200_000, maxTokens: 128_000 },
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+		});
+		const sessionManager = SessionManager.inMemory();
+		const pendingSave = Promise.withResolvers<string | undefined>();
+		const saveArtifact = vi.spyOn(sessionManager, "saveArtifact").mockImplementation(() => pendingSave.promise);
+		const peer = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated({ "tools.preAdmissionArtifactSpill": true }),
+			modelRegistry: {
+				withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
+			} as never,
+		});
+		return { agent, sessionManager, pendingSave, saveArtifact, peer };
+	}
+
 	for (const lateOutcome of ["resolve", "reject"] as const) {
 		it(`admits queued results before a stalled spill settles (late ${lateOutcome})`, async () => {
-			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-			if (!model) throw new Error("Expected bundled Anthropic model");
-			const agent = new Agent({
-				initialState: {
-					model: { ...model, contextWindow: 200_000, maxTokens: 128_000 },
-					systemPrompt: ["Test"],
-					tools: [],
-					messages: [],
-				},
-			});
-			const sessionManager = SessionManager.inMemory();
-			const pendingSave = Promise.withResolvers<string | undefined>();
-			const saveArtifact = vi.spyOn(sessionManager, "saveArtifact").mockImplementation(() => pendingSave.promise);
+			const { agent, sessionManager, pendingSave, saveArtifact, peer } = gatedSpill();
+			session = peer;
 			try {
-				session = new AgentSession({
-					agent,
-					sessionManager,
-					settings: Settings.isolated({ "tools.preAdmissionArtifactSpill": true }),
-					modelRegistry: {
-						withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
-					} as never,
-				});
-
 				const toolResult: ToolResultMessage = {
 					role: "toolResult",
 					toolCallId: "bounded-spill-pending",
@@ -512,4 +518,85 @@ describe("AgentSession pre-admission artifact spill", () => {
 			}
 		});
 	}
+
+	it.serial(
+		"keeps terminal capacity available until timed-out optional spills settle",
+		async () => {
+			const peers = Array.from({ length: 8 }, gatedSpill);
+			const emit = (agent: Agent, id: string): ToolResultMessage => {
+				const message: ToolResultMessage = {
+					role: "toolResult",
+					toolCallId: id,
+					toolName: "read",
+					content: [{ type: "text", text: `${id}-${"원문".repeat(20_000)}` }],
+					isError: false,
+					timestamp: Date.now(),
+				};
+				agent.emitExternalEvent({ type: "message_end", message });
+				return message;
+			};
+			const settled = () =>
+				withTimeout(
+					Promise.all(peers.map(({ peer }) => peer.awaitSessionSettlement())),
+					3_000,
+					"Gated admission stalled",
+				);
+			const transcripts = () =>
+				peers.map(({ sessionManager }) =>
+					sessionManager.getBranch().flatMap(entry => (entry.type === "message" ? [entry.message] : [])),
+				);
+			const calls = () => peers.reduce((sum, { saveArtifact }) => sum + saveArtifact.mock.calls.length, 0);
+			try {
+				const expected = peers.map(({ agent }, i) => [structuredClone(emit(agent, `spill-${i}`))]);
+				await settled();
+				expect(transcripts()).toEqual(expected);
+				const published: string[] = [];
+				// Admit all seven synchronously, before the first publisher can settle.
+				const outputs = Array.from({ length: 7 }, (_, i) => `HEAD-${i}-원문-TAIL`);
+				const dumps = outputs.map((text, i) => {
+					const sink = new OutputSink({
+						spillThreshold: 4,
+						artifactPublisher: async content => {
+							published.push(content);
+							return { status: "published", artifactId: String(i) };
+						},
+					});
+					sink.push(text);
+					return sink.dump();
+				});
+				const summaries = await Promise.all(dumps);
+				expect(summaries.map(result => result.artifactId)).toEqual(["0", "1", "2", "3", "4", "5", undefined]);
+				expect(summaries[6]?.artifactFailureDiagnostic).toContain("pending artifact operation limit");
+				expect(published).toEqual(outputs.slice(0, 6));
+				expect(calls()).toBe(2);
+				const first = peers[0]!;
+				expected[0]!.push(structuredClone(emit(first.agent, "still-busy")));
+				await settled();
+				expect(calls()).toBe(2);
+				expect(transcripts()).toEqual(expected);
+
+				const active = peers.filter(({ saveArtifact }) => saveArtifact.mock.calls.length > 0);
+				active[0]!.pendingSave.reject(new Error("late rejection"));
+				active[1]!.pendingSave.resolve("100");
+				await Bun.sleep(0);
+				expect(transcripts()).toEqual(expected);
+				first.saveArtifact.mockRestore();
+				const recovered = emit(first.agent, "recovered");
+				const text = recovered.content[0];
+				await settled();
+				const id = recovered.details?.meta?.truncation?.artifactId;
+				if (!id || text?.type !== "text") throw new Error("Missing recovered artifact");
+				const file = await first.sessionManager.getArtifactPath(id);
+				if (!file) throw new Error("Missing recovered path");
+				expect(await Bun.file(file).text()).toBe(text.text);
+			} finally {
+				for (const { pendingSave, saveArtifact, peer } of peers) {
+					pendingSave.resolve(undefined);
+					saveArtifact.mockRestore();
+					await peer.dispose();
+				}
+			}
+		},
+		10_000,
+	);
 });
