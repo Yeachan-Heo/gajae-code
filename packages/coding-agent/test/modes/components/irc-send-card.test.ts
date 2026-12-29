@@ -229,7 +229,10 @@ describe("irc send card presentation", () => {
 
 		const errored = makeTool(presence, "call-error", { op: "send", to: "peer", message: "hi" });
 		errored.updateResult(successResult({ isError: true }), false, "call-error");
-		expect(plain(errored.render(80)).join("\n")).not.toEqual([]);
+		const erroredCard = plain(errored.render(80));
+		expect(erroredCard.length).toBeGreaterThan(0);
+		expect(erroredCard.join("\n")).toContain("IRC");
+		expect(erroredCard.join("\n")).toContain("Delivered to 1 peer(s): peer");
 
 		const list = makeTool(presence, "call-list", { op: "list" });
 		list.updateResult(
@@ -706,8 +709,8 @@ describe("irc send card TUI lifecycle", () => {
 
 			const observationLines = plain(observation.flatMap(component => component.render(80)));
 			const expected = [...history, ...observationLines, "editor", "footer"];
-			if (process.env.DEBUG_IRC_TEST)
-				require("node:fs").writeFileSync(
+			if (process.env.DEBUG_IRC_TEST) {
+				await Bun.write(
 					"/tmp/irc-debug-view.json",
 					JSON.stringify(
 						{
@@ -721,6 +724,7 @@ describe("irc send card TUI lifecycle", () => {
 						2,
 					),
 				);
+			}
 
 			expect(plain(terminal.getViewport())).toEqual(expected.slice(-24));
 			const full = plain(terminal.getScrollBuffer());
@@ -802,8 +806,8 @@ describe("irc send card TUI lifecycle", () => {
 
 			const observationLines = plain(observation.flatMap(component => component.render(80)));
 			const expected = [...before, ...after, ...observationLines, "editor", "footer"];
-			if (process.env.DEBUG_IRC_TEST)
-				require("node:fs").writeFileSync(
+			if (process.env.DEBUG_IRC_TEST) {
+				await Bun.write(
 					"/tmp/irc-debug2.json",
 					JSON.stringify(
 						{
@@ -817,6 +821,7 @@ describe("irc send card TUI lifecycle", () => {
 						2,
 					),
 				);
+			}
 			expect(plain(terminal.getViewport())).toEqual(expected.slice(-24));
 			const full = plain(terminal.getScrollBuffer());
 			expect(full.slice(0, -24)).toEqual(expected.slice(0, -24));
