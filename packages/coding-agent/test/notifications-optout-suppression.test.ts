@@ -1596,6 +1596,7 @@ describe("notification opt-out suppression (#8383)", () => {
 				sendUserMessage: () => {},
 			} as unknown as ExtensionAPI;
 
+			// broker-seam-opt-out: uses the fixture broker started above and stopped in finally.
 			createSdkSessionRuntimeExtension(api, {
 				agentDir,
 				notificationsOptOut: true,
@@ -1652,6 +1653,7 @@ describe("notification opt-out suppression (#8383)", () => {
 					sendUserMessage: () => {},
 				} as unknown as ExtensionAPI;
 
+				// broker-seam-opt-out: uses the fixture broker started above and stopped in finally.
 				createSdkSessionRuntimeExtension(api, {
 					agentDir,
 					createTransport: input => createSdkWebSocketTransport(input),
@@ -1790,6 +1792,7 @@ describe("notification opt-out suppression (#8383)", () => {
 					sendUserMessage: () => {},
 				} as unknown as ExtensionAPI;
 
+				// broker-seam-opt-out: uses the fixture broker started above and stopped in finally.
 				createSdkSessionRuntimeExtension(api, {
 					agentDir,
 					notificationsOptOut: true,
@@ -1898,6 +1901,7 @@ describe("notification opt-out suppression (#8383)", () => {
 					sendUserMessage: () => {},
 				} as unknown as ExtensionAPI;
 
+				// broker-seam-opt-out: uses the fixture broker started above and stopped in finally.
 				createSdkSessionRuntimeExtension(api, {
 					agentDir,
 					notificationsOptOut: true,
