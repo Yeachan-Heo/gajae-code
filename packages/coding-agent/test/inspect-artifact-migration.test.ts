@@ -16,7 +16,7 @@ import {
 it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 	"reports only the unique owned session and never starts recovery or prints source content",
 	async () => {
-		const cwd = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "preflight-private-"));
+		const cwd = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "preflight-private-�-"));
 		const agentDir = path.join(cwd, "agent");
 		const sessionsRoot = path.join(agentDir, "sessions");
 		const id = "inspect-me";
@@ -66,7 +66,15 @@ it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 			await fs.unlink(path.join(scope.directoryPath, "other.jsonl"));
 
 			if (process.platform === "linux") {
-				const raw = Buffer.concat([Buffer.from(`${sessionsRoot}/-legacy-`), Buffer.from([0xff])]);
+				// Invalid bytes must not disappear when their decoded spelling is
+				// deduplicated against the known path for this workspace.
+				const encoded = `--${cwd.slice(1).replaceAll("/", "-")}--`;
+				const split = encoded.indexOf("�");
+				const raw = Buffer.concat([
+					Buffer.from(`${sessionsRoot}/${encoded.slice(0, split)}`),
+					Buffer.from([0xff]),
+					Buffer.from(encoded.slice(split + 1)),
+				]);
 				const file = Buffer.concat([raw, Buffer.from("/copy.jsonl")]);
 				await fs.mkdir(raw, { mode: 0o700 });
 				try {

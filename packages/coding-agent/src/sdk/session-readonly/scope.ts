@@ -752,15 +752,15 @@ function discoveredLegacyDirectoryNames(scope: ManagedScope, requireComplete = f
 				!entry.name.startsWith("v2-") &&
 				entry.name !== MANAGED_INTERNAL_DIRECTORY,
 		)
-		.map(entry => entry.name)
+		.map(entry => {
+			// A lossy decode could alias even a known, well-formed legacy path.
+			if (requireComplete && (!entry.name.isWellFormed() || entry.name.includes("�")))
+				throw new Error("incomplete_listing");
+			return entry.name;
+		})
 		.sort()
 		.filter(name => !known.has(name));
-	if (
-		requireComplete &&
-		(discovered.length > MAX_DISCOVERED_LEGACY_DIRECTORIES ||
-			discovered.some(name => !name.isWellFormed() || name.includes("�")))
-	)
-		throw new Error("incomplete_listing");
+	if (requireComplete && discovered.length > MAX_DISCOVERED_LEGACY_DIRECTORIES) throw new Error("incomplete_listing");
 	return [...known, ...discovered.slice(0, MAX_DISCOVERED_LEGACY_DIRECTORIES)];
 }
 
