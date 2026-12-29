@@ -541,7 +541,26 @@ test("a missing managed session cannot authorize cleanup or hide unproven payloa
 		expect(await Bun.file(payload).text()).toBe("keep");
 		await fs.unlink(payload);
 	}
+	const proof = path.join(path.dirname(file), ".gjc-delete-spill-other");
+	await fs.writeFile(proof, "");
 	await deletion();
+	expect(await exists(proof)).toBe(true);
+	if (process.platform === "win32") {
+		for (const entry of [file.slice(0, -6), proof]) {
+			const stream = `${entry}:retained`;
+			await fs.writeFile(stream, "keep");
+			await expect(deletion()).rejects.toThrow("Managed session cleanup is pending");
+			expect(await fs.readFile(stream, "utf8")).toBe("keep");
+			await fs.unlink(stream);
+		}
+	}
+	const directory = path.dirname(file);
+	await fs.rename(directory, `${directory}.gone`);
+	try {
+		await deletion();
+	} finally {
+		await fs.rename(`${directory}.gone`, directory);
+	}
 });
 
 test("SDK resumes managed spill cleanup from the tombstone when HOME changes", async () => {

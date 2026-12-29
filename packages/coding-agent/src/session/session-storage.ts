@@ -4612,13 +4612,27 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				if (!name.startsWith(".gjc-delete-")) continue;
 				const entry = fs.lstatSync(path.join(directory, name));
 				// A zero-length default stream alone says nothing about NTFS named streams.
-				if (process.platform === "win32" || !entry.isFile() || entry.size !== 0) throw pending;
+				if (
+					!entry.isFile() ||
+					entry.size !== 0 ||
+					(process.platform === "win32" &&
+						!nativeSessionStorage().windowsPayloadAbsent(path.join(directory, name), false))
+				)
+					throw pending;
 			}
 			for (const candidate of [root, `${root}.removing`]) {
 				if (!derivedPathPresent(candidate)) continue;
 				if (!fs.lstatSync(candidate).isDirectory()) throw pending;
 				const tree = snapshotDirectoryTree(candidate);
-				if (tree.entries.some(entry => entry.kind !== "directory")) throw pending;
+				if (
+					tree.entries.some(
+						entry =>
+							entry.kind !== "directory" ||
+							(process.platform === "win32" &&
+								!nativeSessionStorage().windowsPayloadAbsent(path.join(candidate, entry.relativePath), true)),
+					)
+				)
+					throw pending;
 			}
 		} finally {
 			lock.releaseSync();

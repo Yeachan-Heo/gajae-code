@@ -2364,6 +2364,21 @@ pub fn exact_unlink_direct(
 	platform::exact_unlink_direct(Path::new(&path), &identity)
 }
 
+/// Read-only proof for a retained Windows file or directory. A zero-length
+/// default stream alone cannot establish that there is no remaining payload.
+#[napi]
+pub fn windows_payload_absent(path: String, directory: bool) -> bool {
+	#[cfg(windows)]
+	{
+		!path.contains('\0') && platform::windows_payload_absent(Path::new(&path), directory)
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = (path, directory);
+		false
+	}
+}
+
 /// Quarantine and scrub one regular, single-link payload in its original
 /// parent, preserving the original inode as durable zero-byte proof.
 ///
@@ -16373,6 +16388,36 @@ mod platform {
 			Component::Normal(name) => name.to_string_lossy().contains(':'),
 			_ => false,
 		})
+	}
+
+	pub(super) fn windows_payload_absent(path: &Path, directory: bool) -> bool {
+		if windows_path_names_named_stream(path) {
+			return false;
+		}
+		let kind = if directory { "directory" } else { "file" };
+		let Ok(handle) = open_exact(path, kind, FILE_READ_ATTRIBUTES | FILE_READ_DATA) else {
+			return false;
+		};
+		let Ok(info) = retained_windows_info(handle.target) else {
+			return false;
+		};
+		if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+			|| (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
+			|| (!directory && retained_windows_size(&info) != 0)
+		{
+			return false;
+		}
+		match list_handle_streams(handle.target) {
+			Ok(streams) => streams
+				.iter()
+				.all(|(name, size)| is_default_stream_name(name) && *size == 0),
+			// A directory with no data streams can report EOF rather than a list.
+			Err(error) => {
+				directory
+					&& error.raw_os_error()
+						== Some(windows_sys::Win32::Foundation::ERROR_HANDLE_EOF as i32)
+			},
+		}
 	}
 
 	fn windows_reject_handle_named_streams(handle: HANDLE) -> Result<(), &'static str> {
