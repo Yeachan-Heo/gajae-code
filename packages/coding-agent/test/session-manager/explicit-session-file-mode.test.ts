@@ -1,9 +1,10 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import { verifyOwnerOnlyPathSecurity } from "@gajae-code/natives";
+import { writeExplicitOwnerOnlyTextSync } from "@gajae-code/coding-agent/session/session-storage";
+import * as native from "@gajae-code/natives";
 import { getAgentDir, setAgentDir, TempDir } from "@gajae-code/utils";
 
 const posix = process.platform !== "win32";
@@ -67,7 +68,7 @@ function installFileSharedRead(filePath: string): void {
 }
 
 function expectNativeOwnerOnly(filePath: string): void {
-	const verified = verifyOwnerOnlyPathSecurity(filePath, "file");
+	const verified = native.verifyOwnerOnlyPathSecurity(filePath, "file");
 	expect(verified.ok, verified.ok ? "" : verified.code).toBe(true);
 	if (process.platform !== "win32") expect(permissionBits(filePath)).toBe(0o600);
 }
@@ -81,6 +82,25 @@ async function flushedExplicitSession(root: string, content: string): Promise<Se
 }
 
 describe("explicit session file mode", () => {
+	it("refuses to write explicit content when apply succeeds but exact-mode verification fails", async () => {
+		using tempDir = TempDir.createSync("@pi-session-apply-verify-");
+		const filePath = path.join(tempDir.path(), "session.jsonl");
+		await Bun.write(filePath, "protected-original");
+		const verify = spyOn(native, "verifyOwnerOnlyPathSecurity").mockReturnValue({
+			ok: false,
+			code: "acl_verify_failed",
+		});
+		try {
+			expect(() => writeExplicitOwnerOnlyTextSync(filePath, "replacement-canary")).toThrow(
+				/Owner-only security rejected/,
+			);
+			expect(verify).toHaveBeenCalledWith(filePath, "file");
+			expect(await Bun.file(filePath).text()).toBe("protected-original");
+		} finally {
+			verify.mockRestore();
+		}
+	});
+
 	it("keeps an explicit fork transcript readable by its owner", async () => {
 		await withPermissiveUmask(async () => {
 			using tempDir = TempDir.createSync("@pi-session-fork-read-");

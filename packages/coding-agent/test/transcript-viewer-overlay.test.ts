@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import type { AssistantMessage } from "@gajae-code/ai";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
+import { DEFAULT_WHEEL_LINES } from "@gajae-code/tui";
 import { TempDir } from "@gajae-code/utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { createToolTranscriptRenderDescriptor } from "../src/modes/components/tool-transcript-format";
@@ -665,6 +666,30 @@ describe("PR2a: render/refresh separation and layout cache", () => {
 		expect(__transcriptViewerPerfCounters.snapshot().rebuildRuns).toBe(2);
 		const normal = viewer.render(80).join("\n");
 		expect(normal).not.toStrictEqual(fullscreen);
+	});
+
+	test("scrollByLines moves the embedded viewport without changing selection and suspends follow", () => {
+		const entries = Array.from({ length: 20 }, (_, index) =>
+			entryForOverlay(`e${index}`, `payload-${index}`, { defaultExpanded: true }),
+		);
+		const viewer = buildViewer(entries, { followTail: true, initialSelection: "latest" });
+		viewer.renderEmbedded(60, 6);
+		const before = viewer.captureView();
+		expect(viewer.followingTail).toBe(true);
+		expect(before.scrollOffset).toBeGreaterThan(DEFAULT_WHEEL_LINES);
+		const selected = viewer.selectedEntryId;
+
+		viewer.scrollByLines(-DEFAULT_WHEEL_LINES);
+		expect(viewer.captureView().scrollOffset).toBe(before.scrollOffset - DEFAULT_WHEEL_LINES);
+		expect(viewer.followingTail).toBe(false);
+		expect(viewer.selectedEntryId).toBe(selected);
+
+		viewer.scrollByLines(-1_000_000);
+		expect(viewer.captureView().scrollOffset).toBe(0);
+		expect(viewer.selectedEntryId).toBe(selected);
+		viewer.scrollByLines(1_000_000);
+		expect(viewer.captureView().scrollOffset).toBe(before.scrollOffset);
+		expect(viewer.followingTail).toBe(false);
 	});
 
 	test("fullscreen scrolling does not rebuild or refresh (viewport slice only)", () => {

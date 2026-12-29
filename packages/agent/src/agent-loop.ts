@@ -2201,11 +2201,11 @@ function managedTypedArrayJsonDigits(view: unknown): number {
  * `"degrade"` when the surface cannot be bounded by walking it, and
  * `"under"` when the clone allocation is bounded.
  */
-function managedCloneSurfaceExceedsBudget(
+function managedCloneSurfaceByteLengthWithin(
 	value: unknown,
 	limit: number,
 	stringByteCache?: ManagedStringByteCache,
-): "over" | "under" | "degrade" {
+): number | "over" | "degrade" {
 	let seen = 0;
 	const add = (bytes: number): void => {
 		seen += bytes;
@@ -2350,11 +2350,20 @@ function managedCloneSurfaceExceedsBudget(
 	};
 	try {
 		walk(value);
-		return "under";
+		return seen;
 	} catch (error) {
 		if (error === MANAGED_SIZE_SENTINEL) return "over";
 		return "degrade";
 	}
+}
+
+function managedCloneSurfaceExceedsBudget(
+	value: unknown,
+	limit: number,
+	stringByteCache?: ManagedStringByteCache,
+): "over" | "under" | "degrade" {
+	const result = managedCloneSurfaceByteLengthWithin(value, limit, stringByteCache);
+	return typeof result === "number" ? "under" : result;
 }
 
 /**
@@ -3334,6 +3343,1077 @@ function assistantMessageEventConsumerActive(consumer: AssistantMessageEventCons
 	return consumer.isAssistantMessageEventConsumerActive?.() ?? true;
 }
 
+function isPlainDataRecord(value: unknown): value is Record<string, unknown> {
+	return (
+		value !== null &&
+		typeof value === "object" &&
+		!Array.isArray(value) &&
+		!nodeUtilTypes.isProxy(value) &&
+		Object.getPrototypeOf(value) === Object.prototype &&
+		!("toJSON" in value)
+	);
+}
+
+function isSafeJsonPrimitive(value: unknown): boolean {
+	return (
+		value === null ||
+		typeof value === "string" ||
+		typeof value === "boolean" ||
+		(typeof value === "number" && Number.isFinite(value))
+	);
+}
+
+function readPlainAssistantUsage(value: unknown): AssistantMessage["usage"] | undefined {
+	if (!isPlainDataRecord(value)) return undefined;
+	if (Object.keys(value).length !== 6) return undefined;
+	const inputDesc = Object.getOwnPropertyDescriptor(value, "input");
+	const outputDesc = Object.getOwnPropertyDescriptor(value, "output");
+	const cacheReadDesc = Object.getOwnPropertyDescriptor(value, "cacheRead");
+	const cacheWriteDesc = Object.getOwnPropertyDescriptor(value, "cacheWrite");
+	const totalTokensDesc = Object.getOwnPropertyDescriptor(value, "totalTokens");
+	const costDesc = Object.getOwnPropertyDescriptor(value, "cost");
+	if (
+		!inputDesc ||
+		!("value" in inputDesc) ||
+		!outputDesc ||
+		!("value" in outputDesc) ||
+		!cacheReadDesc ||
+		!("value" in cacheReadDesc) ||
+		!cacheWriteDesc ||
+		!("value" in cacheWriteDesc) ||
+		!totalTokensDesc ||
+		!("value" in totalTokensDesc) ||
+		!costDesc ||
+		!("value" in costDesc)
+	) {
+		return undefined;
+	}
+	const input: unknown = inputDesc.value;
+	const output: unknown = outputDesc.value;
+	const cacheRead: unknown = cacheReadDesc.value;
+	const cacheWrite: unknown = cacheWriteDesc.value;
+	const totalTokens: unknown = totalTokensDesc.value;
+	const rawCost: unknown = costDesc.value;
+	if (
+		typeof input !== "number" ||
+		!Number.isFinite(input) ||
+		typeof output !== "number" ||
+		!Number.isFinite(output) ||
+		typeof cacheRead !== "number" ||
+		!Number.isFinite(cacheRead) ||
+		typeof cacheWrite !== "number" ||
+		!Number.isFinite(cacheWrite) ||
+		typeof totalTokens !== "number" ||
+		!Number.isFinite(totalTokens) ||
+		!isPlainDataRecord(rawCost) ||
+		Object.keys(rawCost).length !== 5
+	) {
+		return undefined;
+	}
+	const costInputDesc = Object.getOwnPropertyDescriptor(rawCost, "input");
+	const costOutputDesc = Object.getOwnPropertyDescriptor(rawCost, "output");
+	const costCacheReadDesc = Object.getOwnPropertyDescriptor(rawCost, "cacheRead");
+	const costCacheWriteDesc = Object.getOwnPropertyDescriptor(rawCost, "cacheWrite");
+	const costTotalDesc = Object.getOwnPropertyDescriptor(rawCost, "total");
+	if (
+		!costInputDesc ||
+		!("value" in costInputDesc) ||
+		!costOutputDesc ||
+		!("value" in costOutputDesc) ||
+		!costCacheReadDesc ||
+		!("value" in costCacheReadDesc) ||
+		!costCacheWriteDesc ||
+		!("value" in costCacheWriteDesc) ||
+		!costTotalDesc ||
+		!("value" in costTotalDesc)
+	) {
+		return undefined;
+	}
+	const costInput: unknown = costInputDesc.value;
+	const costOutput: unknown = costOutputDesc.value;
+	const costCacheRead: unknown = costCacheReadDesc.value;
+	const costCacheWrite: unknown = costCacheWriteDesc.value;
+	const costTotal: unknown = costTotalDesc.value;
+	if (
+		typeof costInput !== "number" ||
+		!Number.isFinite(costInput) ||
+		typeof costOutput !== "number" ||
+		!Number.isFinite(costOutput) ||
+		typeof costCacheRead !== "number" ||
+		!Number.isFinite(costCacheRead) ||
+		typeof costCacheWrite !== "number" ||
+		!Number.isFinite(costCacheWrite) ||
+		typeof costTotal !== "number" ||
+		!Number.isFinite(costTotal)
+	) {
+		return undefined;
+	}
+	return {
+		input,
+		output,
+		cacheRead,
+		cacheWrite,
+		totalTokens,
+		cost: {
+			input: costInput,
+			output: costOutput,
+			cacheRead: costCacheRead,
+			cacheWrite: costCacheWrite,
+			total: costTotal,
+		},
+	};
+}
+
+function assistantUsageDigitsLength(usage: AssistantMessage["usage"]): number {
+	return (
+		String(usage.input).length +
+		String(usage.output).length +
+		String(usage.cacheRead).length +
+		String(usage.cacheWrite).length +
+		String(usage.totalTokens).length +
+		String(usage.cost.input).length +
+		String(usage.cost.output).length +
+		String(usage.cost.cacheRead).length +
+		String(usage.cost.cacheWrite).length +
+		String(usage.cost.total).length
+	);
+}
+
+function assistantUsageEqual(a: AssistantMessage["usage"], b: AssistantMessage["usage"]): boolean {
+	return (
+		a.input === b.input &&
+		a.output === b.output &&
+		a.cacheRead === b.cacheRead &&
+		a.cacheWrite === b.cacheWrite &&
+		a.totalTokens === b.totalTokens &&
+		a.cost.input === b.cost.input &&
+		a.cost.output === b.cost.output &&
+		a.cost.cacheRead === b.cost.cacheRead &&
+		a.cost.cacheWrite === b.cost.cacheWrite &&
+		a.cost.total === b.cost.total
+	);
+}
+
+function assignOwnDataProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+	if (key === "__proto__") {
+		Object.defineProperty(target, key, {
+			value,
+			enumerable: true,
+			writable: true,
+			configurable: true,
+		});
+		return;
+	}
+	target[key] = value;
+}
+interface FlatPrimitiveRecordSnapshot {
+	detached: Record<string, unknown>;
+	jsonBytes: number;
+	values: Map<string, unknown>;
+	keyBytes: Map<string, number>;
+	valBytes: Map<string, number>;
+}
+
+function cloneFlatPrimitiveRecord(
+	value: unknown,
+	prev?: FlatPrimitiveRecordSnapshot,
+	stringByteCache?: ManagedStringByteCache,
+): FlatPrimitiveRecordSnapshot | undefined {
+	if (!isPlainDataRecord(value)) return undefined;
+	const keys = Object.keys(value);
+	const detached: Record<string, unknown> = {};
+	const values = new Map<string, unknown>();
+	const keyBytes = new Map<string, number>();
+	const valBytes = new Map<string, number>();
+	let jsonBytes = 2; // `{}`
+	for (let index = 0; index < keys.length; index++) {
+		const key = keys[index]!;
+		const desc = Object.getOwnPropertyDescriptor(value, key);
+		if (!desc || !("value" in desc)) return undefined;
+		const field: unknown = desc.value;
+		if (!isSafeJsonPrimitive(field)) return undefined;
+		assignOwnDataProperty(detached, key, field);
+		values.set(key, field);
+		const kBytes = prev?.keyBytes.get(key) ?? managedStringSerializedBytes(key, stringByteCache);
+		let vBytes: number;
+		if (prev?.values.has(key) && Object.is(prev.values.get(key), field)) {
+			vBytes = prev.valBytes.get(key)!;
+		} else if (typeof field === "string") {
+			vBytes = managedStringSerializedBytes(field, stringByteCache);
+		} else if (field === null) {
+			vBytes = 4;
+		} else if (typeof field === "boolean") {
+			vBytes = field ? 4 : 5;
+		} else {
+			vBytes = String(field as number).length;
+		}
+		keyBytes.set(key, kBytes);
+		valBytes.set(key, vBytes);
+		if (index > 0) jsonBytes += 1;
+		jsonBytes += kBytes + 1 + vBytes;
+	}
+	return { detached, jsonBytes, values, keyBytes, valBytes };
+}
+
+const FAST_JSON_CLONE_MAX_DEPTH = 8;
+const FAST_JSON_CLONE_MAX_NODES = 256;
+
+function clonePlainJsonValueFast(value: unknown, depth: number, budget: { remaining: number }): unknown {
+	if (isSafeJsonPrimitive(value)) return value;
+	if (depth >= FAST_JSON_CLONE_MAX_DEPTH || budget.remaining <= 0) return undefined;
+	if (Array.isArray(value)) {
+		if (
+			nodeUtilTypes.isProxy(value) ||
+			Object.getPrototypeOf(value) !== Array.prototype ||
+			"toJSON" in value ||
+			Object.keys(value).length !== value.length
+		) {
+			return undefined;
+		}
+		budget.remaining -= 1;
+		const copy = new Array<unknown>(value.length);
+		for (let i = 0; i < value.length; i++) {
+			const desc = Object.getOwnPropertyDescriptor(value, i);
+			if (!desc || !("value" in desc)) return undefined;
+			const cloned = clonePlainJsonValueFast(desc.value, depth + 1, budget);
+			if (cloned === undefined) return undefined;
+			copy[i] = cloned;
+		}
+		return copy;
+	}
+	if (!isPlainDataRecord(value)) return undefined;
+	budget.remaining -= 1;
+	const keys = Object.keys(value);
+	const copy: Record<string, unknown> = {};
+	for (let i = 0; i < keys.length; i++) {
+		const key = keys[i]!;
+		const desc = Object.getOwnPropertyDescriptor(value, key);
+		if (!desc || !("value" in desc)) return undefined;
+		const cloned = clonePlainJsonValueFast(desc.value, depth + 1, budget);
+		if (cloned === undefined) return undefined;
+		assignOwnDataProperty(copy, key, cloned);
+	}
+	return copy;
+}
+
+function clonePlainJsonRecordFast(value: unknown): Record<string, unknown> | undefined {
+	if (!isPlainDataRecord(value)) return undefined;
+	const budget = { remaining: FAST_JSON_CLONE_MAX_NODES };
+	const cloned = clonePlainJsonValueFast(value, 0, budget);
+	return cloned !== undefined && typeof cloned === "object" && cloned !== null && !Array.isArray(cloned)
+		? (cloned as Record<string, unknown>)
+		: undefined;
+}
+
+function shallowEqualOwnDataProps(left: Record<string, unknown>, right: Record<string, unknown>): boolean {
+	const leftKeys = Object.keys(left);
+	const rightKeys = Object.keys(right);
+	if (leftKeys.length !== rightKeys.length) return false;
+	for (let i = 0; i < leftKeys.length; i++) {
+		const key = leftKeys[i]!;
+		const leftDesc = Object.getOwnPropertyDescriptor(left, key);
+		const rightDesc = Object.getOwnPropertyDescriptor(right, key);
+		if (!leftDesc || !("value" in leftDesc) || !rightDesc || !("value" in rightDesc)) return false;
+		if (!Object.is(leftDesc.value, rightDesc.value)) return false;
+	}
+	return true;
+}
+function clonePlainToolCallBlockFast(block: Record<string, unknown>): AssistantMessage["content"][number] | undefined {
+	if (isProviderResolvedToolCall(block)) return undefined;
+	if (
+		Object.hasOwn(block, "escapedUnicodeArgumentEvidence") ||
+		Object.hasOwn(block, "escapedNonAsciiArguments") ||
+		Object.hasOwn(block, "incompleteArguments") ||
+		Object.hasOwn(block, "incompleteArgumentsReason") ||
+		managedInheritedProperty(block, "escapedUnicodeArgumentEvidence") ||
+		managedInheritedProperty(block, "escapedNonAsciiArguments") ||
+		managedInheritedProperty(block, "incompleteArguments") ||
+		managedInheritedProperty(block, "incompleteArgumentsReason")
+	) {
+		return undefined;
+	}
+	const keys = Object.keys(block);
+	let id: string | undefined;
+	let name: string | undefined;
+	let rawArgs: unknown;
+	let thoughtSignature: string | undefined;
+	let intent: string | undefined;
+	let customWireName: string | undefined;
+	for (const key of keys) {
+		const desc = Object.getOwnPropertyDescriptor(block, key);
+		if (!desc || !("value" in desc)) return undefined;
+		const val: unknown = desc.value;
+		if (key === "type") {
+			if (val !== "toolCall") return undefined;
+		} else if (key === "id") {
+			if (typeof val !== "string") return undefined;
+			id = val;
+		} else if (key === "name") {
+			if (typeof val !== "string") return undefined;
+			name = val;
+		} else if (key === "arguments") {
+			rawArgs = val;
+		} else if (key === "thoughtSignature") {
+			if (typeof val !== "string") return undefined;
+			thoughtSignature = val;
+		} else if (key === "intent") {
+			if (typeof val !== "string") return undefined;
+			intent = val;
+		} else if (key === "customWireName") {
+			if (typeof val !== "string") return undefined;
+			customWireName = val;
+		} else {
+			return undefined;
+		}
+	}
+	if (id === undefined || name === undefined) return undefined;
+	const clonedArgs = clonePlainJsonRecordFast(rawArgs);
+	if (!clonedArgs) return undefined;
+	return {
+		type: "toolCall",
+		id,
+		name,
+		arguments: clonedArgs,
+		...(thoughtSignature !== undefined ? { thoughtSignature } : {}),
+		...(intent !== undefined ? { intent } : {}),
+		...(customWireName !== undefined ? { customWireName } : {}),
+	};
+}
+
+/**
+ * O(numBlocks) detached copy for plain `AssistantMessage` shells without
+ * `structuredClone` or full-string scanning. Returns `undefined` for any
+ * non-plain, Proxy, accessor, provider-resolved, or nested-object payload so
+ * callers fall back to the full snapshot path.
+ */
+function cloneDetachedAssistantShell(message: AssistantMessage): AssistantMessage | undefined {
+	if (!isPlainDataRecord(message)) return undefined;
+	if (isLocalDispatchRefusalMessage(message) || managedLocalEmptyResponses.has(message)) return undefined;
+	const keys = Object.keys(message);
+	let rawContent: unknown;
+	let rawUsage: unknown;
+	const out: Record<string, unknown> = {};
+	for (const key of keys) {
+		const desc = Object.getOwnPropertyDescriptor(message, key);
+		if (!desc || !("value" in desc)) return undefined;
+		const val: unknown = desc.value;
+		if (key === "content") {
+			rawContent = val;
+		} else if (key === "usage") {
+			rawUsage = val;
+		} else if (val === undefined || isSafeJsonPrimitive(val)) {
+			assignOwnDataProperty(out, key, val);
+		} else {
+			return undefined;
+		}
+	}
+	if (
+		out.role !== "assistant" ||
+		!Array.isArray(rawContent) ||
+		nodeUtilTypes.isProxy(rawContent) ||
+		"toJSON" in rawContent ||
+		Object.keys(rawContent).length !== rawContent.length
+	) {
+		return undefined;
+	}
+	const usage = readPlainAssistantUsage(rawUsage);
+	if (!usage) return undefined;
+	const content: AssistantMessage["content"] = new Array(rawContent.length);
+	for (let index = 0; index < rawContent.length; index++) {
+		const blockDesc = Object.getOwnPropertyDescriptor(rawContent, index);
+		if (!blockDesc || !("value" in blockDesc)) return undefined;
+		const block: unknown = blockDesc.value;
+		if (!isPlainDataRecord(block)) return undefined;
+		const typeDesc = Object.getOwnPropertyDescriptor(block, "type");
+		if (!typeDesc || !("value" in typeDesc)) return undefined;
+		const type: unknown = typeDesc.value;
+		if (type === "text") {
+			const bKeys = Object.keys(block);
+			if (bKeys.length !== 2 || bKeys[0] !== "type" || bKeys[1] !== "text") return undefined;
+			const textDesc = Object.getOwnPropertyDescriptor(block, "text");
+			if (!textDesc || !("value" in textDesc) || typeof textDesc.value !== "string") return undefined;
+			content[index] = { type: "text", text: textDesc.value };
+		} else if (type === "thinking") {
+			const bKeys = Object.keys(block);
+			const thinkingDesc = Object.getOwnPropertyDescriptor(block, "thinking");
+			if (!thinkingDesc || !("value" in thinkingDesc) || typeof thinkingDesc.value !== "string") return undefined;
+			if (bKeys.length === 2 && bKeys[0] === "type" && bKeys[1] === "thinking") {
+				content[index] = { type: "thinking", thinking: thinkingDesc.value };
+			} else if (
+				bKeys.length === 3 &&
+				bKeys[0] === "type" &&
+				bKeys[1] === "thinking" &&
+				bKeys[2] === "thinkingSignature"
+			) {
+				const sigDesc = Object.getOwnPropertyDescriptor(block, "thinkingSignature");
+				if (!sigDesc || !("value" in sigDesc) || typeof sigDesc.value !== "string") return undefined;
+				content[index] = { type: "thinking", thinking: thinkingDesc.value, thinkingSignature: sigDesc.value };
+			} else {
+				return undefined;
+			}
+		} else if (type === "redactedThinking") {
+			const bKeys = Object.keys(block);
+			if (bKeys.length !== 2 || bKeys[0] !== "type" || bKeys[1] !== "data") return undefined;
+			const dataDesc = Object.getOwnPropertyDescriptor(block, "data");
+			if (!dataDesc || !("value" in dataDesc) || typeof dataDesc.value !== "string") return undefined;
+			content[index] = { type: "redactedThinking", data: dataDesc.value };
+		} else if (type === "toolCall") {
+			const copied = clonePlainToolCallBlockFast(block);
+			if (!copied) return undefined;
+			content[index] = copied;
+		} else {
+			return undefined;
+		}
+	}
+	out.content = content;
+	out.usage = usage;
+	return out as unknown as AssistantMessage;
+}
+
+function cloneDetachedAssistantEventFast(
+	event: AssistantMessageEvent,
+	message: AssistantMessage,
+): AssistantMessageEvent | undefined {
+	if (!isPlainDataRecord(event)) return undefined;
+	const typeDesc = Object.getOwnPropertyDescriptor(event, "type");
+	if (!typeDesc || !("value" in typeDesc) || typeof typeDesc.value !== "string") return undefined;
+	const type = typeDesc.value;
+	const keys = Object.keys(event);
+	if (type === "start") {
+		if (keys.length !== 2 || !Object.hasOwn(event, "partial")) return undefined;
+		return { type: "start", partial: message };
+	}
+	if (
+		type === "text_start" ||
+		type === "thinking_start" ||
+		type === "reasoning_summary_start" ||
+		type === "toolcall_start"
+	) {
+		if (keys.length !== 3 || !Object.hasOwn(event, "partial")) return undefined;
+		const idxDesc = Object.getOwnPropertyDescriptor(event, "contentIndex");
+		if (
+			!idxDesc ||
+			!("value" in idxDesc) ||
+			typeof idxDesc.value !== "number" ||
+			!Number.isInteger(idxDesc.value) ||
+			idxDesc.value < 0
+		) {
+			return undefined;
+		}
+		return { type, contentIndex: idxDesc.value, partial: message };
+	}
+	if (
+		type === "text_delta" ||
+		type === "thinking_delta" ||
+		type === "reasoning_summary_delta" ||
+		type === "toolcall_delta"
+	) {
+		if (keys.length !== 4 || !Object.hasOwn(event, "partial")) return undefined;
+		const idxDesc = Object.getOwnPropertyDescriptor(event, "contentIndex");
+		const deltaDesc = Object.getOwnPropertyDescriptor(event, "delta");
+		if (
+			!idxDesc ||
+			!("value" in idxDesc) ||
+			typeof idxDesc.value !== "number" ||
+			!Number.isInteger(idxDesc.value) ||
+			idxDesc.value < 0 ||
+			!deltaDesc ||
+			!("value" in deltaDesc) ||
+			typeof deltaDesc.value !== "string"
+		) {
+			return undefined;
+		}
+		return { type, contentIndex: idxDesc.value, delta: deltaDesc.value, partial: message };
+	}
+	if (type === "text_end" || type === "thinking_end" || type === "reasoning_summary_end") {
+		if (keys.length !== 4 || !Object.hasOwn(event, "partial")) return undefined;
+		const idxDesc = Object.getOwnPropertyDescriptor(event, "contentIndex");
+		const contentDesc = Object.getOwnPropertyDescriptor(event, "content");
+		if (
+			!idxDesc ||
+			!("value" in idxDesc) ||
+			typeof idxDesc.value !== "number" ||
+			!Number.isInteger(idxDesc.value) ||
+			idxDesc.value < 0 ||
+			!contentDesc ||
+			!("value" in contentDesc) ||
+			typeof contentDesc.value !== "string"
+		) {
+			return undefined;
+		}
+		return { type, contentIndex: idxDesc.value, content: contentDesc.value, partial: message };
+	}
+	return undefined;
+}
+
+function exactDeltaEventJsonBytes(
+	type: "text_delta" | "thinking_delta" | "reasoning_summary_delta" | "toolcall_delta",
+	contentIndex: number,
+	deltaJsonBytes: number,
+	partialJsonBytes: number,
+): number {
+	// `{"type":"` (9) + type + `","contentIndex":` (17) + idx + `,"delta":` (9) + delta + `,"partial":` (11) + partial + `}` (1)
+	return 47 + type.length + String(contentIndex).length + deltaJsonBytes + partialJsonBytes;
+}
+
+interface IncrementalToolCallBlockState {
+	keys: string[];
+	headerValues: Map<string, unknown>;
+	args: FlatPrimitiveRecordSnapshot;
+}
+
+interface IncrementalStreamingShellState {
+	blocks: AssistantMessage["content"];
+	blockTypes: Array<"text" | "thinking" | "redactedThinking" | "toolCall">;
+	blockTexts: Array<string | undefined>;
+	blockSignatures: Array<string | undefined>;
+	blockTextJsonBytes: number[];
+	toolCallBlocks: Array<IncrementalToolCallBlockState | undefined>;
+	totalJsonBytes: number;
+	totalCloneBytes: number;
+	baseMessage: AssistantMessage;
+	topLevelKeys: string[];
+	topLevelValues: unknown[];
+	timestampIndex: number;
+	prevUsageSnapshot: AssistantMessage["usage"];
+}
+
+function captureIncrementalShellState(
+	rawPartial: unknown,
+	rebuiltShell: AssistantMessage,
+	byteLimit?: number,
+	stringByteCache?: ManagedStringByteCache,
+): IncrementalStreamingShellState | undefined {
+	if (!isPlainDataRecord(rawPartial) || !isPlainDataRecord(rebuiltShell)) return undefined;
+	if (
+		isLocalDispatchRefusalMessage(rawPartial) ||
+		managedLocalEmptyResponses.has(rawPartial) ||
+		isLocalDispatchRefusalMessage(rebuiltShell) ||
+		managedLocalEmptyResponses.has(rebuiltShell)
+	) {
+		return undefined;
+	}
+	if (
+		rebuiltShell.errorKind !== undefined ||
+		rebuiltShell.transportFailure !== undefined ||
+		rebuiltShell.providerDiagnostic !== undefined ||
+		Object.hasOwn(rebuiltShell, "bufferOverflow")
+	) {
+		return undefined;
+	}
+	const topLevelKeys = Object.keys(rawPartial);
+	const topLevelValues: unknown[] = new Array(topLevelKeys.length);
+	let rawContent: unknown;
+	let rawUsage: unknown;
+	let timestampIndex = -1;
+	for (let index = 0; index < topLevelKeys.length; index++) {
+		const key = topLevelKeys[index]!;
+		const desc = Object.getOwnPropertyDescriptor(rawPartial, key);
+		if (!desc || !("value" in desc)) return undefined;
+		const val: unknown = desc.value;
+		if (key === "content") {
+			rawContent = val;
+			topLevelValues[index] = undefined;
+		} else if (key === "usage") {
+			rawUsage = val;
+			topLevelValues[index] = undefined;
+		} else if (isSafeJsonPrimitive(val)) {
+			topLevelValues[index] = val;
+			if (key === "timestamp") {
+				if (val !== rebuiltShell.timestamp) return undefined;
+				timestampIndex = index;
+			}
+		} else {
+			return undefined;
+		}
+	}
+	for (const key of Object.keys(rebuiltShell)) {
+		if (key === "content" || key === "usage") continue;
+		const desc = Object.getOwnPropertyDescriptor(rebuiltShell, key);
+		if (!desc || !("value" in desc) || !isSafeJsonPrimitive(desc.value)) return undefined;
+	}
+	const prevUsageSnapshot = readPlainAssistantUsage(rawUsage);
+	if (!prevUsageSnapshot || !assistantUsageEqual(prevUsageSnapshot, rebuiltShell.usage)) return undefined;
+	if (
+		!Array.isArray(rawContent) ||
+		nodeUtilTypes.isProxy(rawContent) ||
+		"toJSON" in rawContent ||
+		Object.keys(rawContent).length !== rawContent.length ||
+		rawContent.length !== rebuiltShell.content.length
+	) {
+		return undefined;
+	}
+	const blockTypes: IncrementalStreamingShellState["blockTypes"] = new Array(rawContent.length);
+	const blockTexts: Array<string | undefined> = new Array(rawContent.length);
+	const blockSignatures: Array<string | undefined> = new Array(rawContent.length);
+	const blockTextJsonBytes: number[] = new Array(rawContent.length).fill(0);
+	const toolCallBlocks: Array<IncrementalToolCallBlockState | undefined> = new Array(rawContent.length);
+
+	for (let index = 0; index < rawContent.length; index++) {
+		const rawBlockDesc = Object.getOwnPropertyDescriptor(rawContent, index);
+		if (!rawBlockDesc || !("value" in rawBlockDesc) || !isPlainDataRecord(rawBlockDesc.value)) return undefined;
+		const rawBlock = rawBlockDesc.value;
+		const rebuiltBlock = rebuiltShell.content[index];
+		if (!rebuiltBlock) return undefined;
+		if (rebuiltBlock.type === "text") {
+			const bKeys = Object.keys(rawBlock);
+			if (bKeys.length !== 2 || bKeys[0] !== "type" || bKeys[1] !== "text") return undefined;
+			const tDesc = Object.getOwnPropertyDescriptor(rawBlock, "type");
+			const textDesc = Object.getOwnPropertyDescriptor(rawBlock, "text");
+			if (!tDesc || !("value" in tDesc) || tDesc.value !== "text") return undefined;
+			if (!textDesc || !("value" in textDesc) || textDesc.value !== rebuiltBlock.text) return undefined;
+			blockTypes[index] = "text";
+			blockTexts[index] = rebuiltBlock.text;
+			blockTextJsonBytes[index] = managedStringSerializedBytes(rebuiltBlock.text, stringByteCache);
+		} else if (rebuiltBlock.type === "thinking") {
+			const bKeys = Object.keys(rawBlock);
+			const tDesc = Object.getOwnPropertyDescriptor(rawBlock, "type");
+			const thinkDesc = Object.getOwnPropertyDescriptor(rawBlock, "thinking");
+			if (!tDesc || !("value" in tDesc) || tDesc.value !== "thinking") return undefined;
+			if (!thinkDesc || !("value" in thinkDesc) || thinkDesc.value !== rebuiltBlock.thinking) return undefined;
+			if (rebuiltBlock.thinkingSignature !== undefined) {
+				if (
+					bKeys.length !== 3 ||
+					bKeys[0] !== "type" ||
+					bKeys[1] !== "thinking" ||
+					bKeys[2] !== "thinkingSignature"
+				)
+					return undefined;
+				const sigDesc = Object.getOwnPropertyDescriptor(rawBlock, "thinkingSignature");
+				if (!sigDesc || !("value" in sigDesc) || sigDesc.value !== rebuiltBlock.thinkingSignature) return undefined;
+				blockSignatures[index] = rebuiltBlock.thinkingSignature;
+			} else if (bKeys.length !== 2 || bKeys[0] !== "type" || bKeys[1] !== "thinking") {
+				return undefined;
+			}
+			blockTypes[index] = "thinking";
+			blockTexts[index] = rebuiltBlock.thinking;
+			blockTextJsonBytes[index] = managedStringSerializedBytes(rebuiltBlock.thinking, stringByteCache);
+		} else if (rebuiltBlock.type === "redactedThinking") {
+			const bKeys = Object.keys(rawBlock);
+			if (bKeys.length !== 2 || bKeys[0] !== "type" || bKeys[1] !== "data") return undefined;
+			const tDesc = Object.getOwnPropertyDescriptor(rawBlock, "type");
+			const dataDesc = Object.getOwnPropertyDescriptor(rawBlock, "data");
+			if (!tDesc || !("value" in tDesc) || tDesc.value !== "redactedThinking") return undefined;
+			if (!dataDesc || !("value" in dataDesc) || dataDesc.value !== rebuiltBlock.data) return undefined;
+			blockTypes[index] = "redactedThinking";
+			blockTexts[index] = rebuiltBlock.data;
+		} else if (rebuiltBlock.type === "toolCall") {
+			if (
+				isProviderResolvedToolCall(rawBlock) ||
+				isProviderResolvedToolCall(rebuiltBlock) ||
+				Object.hasOwn(rawBlock, "escapedUnicodeArgumentEvidence") ||
+				Object.hasOwn(rawBlock, "escapedNonAsciiArguments") ||
+				Object.hasOwn(rawBlock, "incompleteArguments") ||
+				Object.hasOwn(rawBlock, "incompleteArgumentsReason") ||
+				managedInheritedProperty(rawBlock, "escapedUnicodeArgumentEvidence") ||
+				managedInheritedProperty(rawBlock, "escapedNonAsciiArguments") ||
+				managedInheritedProperty(rawBlock, "incompleteArguments") ||
+				managedInheritedProperty(rawBlock, "incompleteArgumentsReason")
+			) {
+				return undefined;
+			}
+			const bKeys = Object.keys(rawBlock);
+			const headerValues = new Map<string, unknown>();
+			let rawArgs: unknown;
+			for (const key of bKeys) {
+				const desc = Object.getOwnPropertyDescriptor(rawBlock, key);
+				if (!desc || !("value" in desc)) return undefined;
+				if (key === "arguments") {
+					rawArgs = desc.value;
+				} else if (
+					(key === "type" ||
+						key === "id" ||
+						key === "name" ||
+						key === "thoughtSignature" ||
+						key === "intent" ||
+						key === "customWireName") &&
+					typeof desc.value === "string"
+				) {
+					headerValues.set(key, desc.value);
+				} else {
+					return undefined;
+				}
+			}
+			const flatArgs = cloneFlatPrimitiveRecord(rawArgs, undefined, stringByteCache);
+			if (!flatArgs) return undefined;
+			blockTypes[index] = "toolCall";
+			toolCallBlocks[index] = { keys: bKeys, headerValues, args: flatArgs };
+		} else {
+			return undefined;
+		}
+	}
+
+	const totalJsonBytes = managedJsonByteLengthWithin(rebuiltShell, Number.POSITIVE_INFINITY, stringByteCache, true);
+	if (totalJsonBytes === undefined) return undefined;
+	const totalCloneBytes = managedCloneSurfaceByteLengthWithin(
+		rebuiltShell,
+		byteLimit ?? Number.POSITIVE_INFINITY,
+		stringByteCache,
+	);
+	if (typeof totalCloneBytes !== "number") return undefined;
+
+	managedDetachedShellJsonBytes.set(rebuiltShell, totalJsonBytes);
+	managedDetachedShellCloneBytes.set(rebuiltShell, totalCloneBytes);
+
+	return {
+		blocks: rebuiltShell.content,
+		blockTypes,
+		blockTexts,
+		blockSignatures,
+		blockTextJsonBytes,
+		toolCallBlocks,
+		totalJsonBytes,
+		totalCloneBytes,
+		baseMessage: rebuiltShell,
+		topLevelKeys,
+		topLevelValues,
+		timestampIndex,
+		prevUsageSnapshot,
+	};
+}
+
+function tryIncrementalDeltaShell(
+	state: IncrementalStreamingShellState,
+	event: AssistantMessageEvent,
+	transaction: ManagedAttemptTransaction | undefined,
+	byteLimit: number | undefined,
+	stringByteCache: ManagedStringByteCache | undefined,
+): { partialMessage: AssistantMessage; partialEvent: AssistantMessageEvent } | undefined {
+	if (!isPlainDataRecord(event)) return undefined;
+	const typeDesc = Object.getOwnPropertyDescriptor(event, "type");
+	if (!typeDesc || !("value" in typeDesc)) return undefined;
+	const eventType: unknown = typeDesc.value;
+	if (
+		eventType !== "text_delta" &&
+		eventType !== "thinking_delta" &&
+		eventType !== "reasoning_summary_delta" &&
+		eventType !== "toolcall_delta"
+	) {
+		return undefined;
+	}
+	if (Object.keys(event).length !== 4) return undefined;
+	const idxDesc = Object.getOwnPropertyDescriptor(event, "contentIndex");
+	const deltaDesc = Object.getOwnPropertyDescriptor(event, "delta");
+	const partialDesc = Object.getOwnPropertyDescriptor(event, "partial");
+	if (
+		!idxDesc ||
+		!("value" in idxDesc) ||
+		typeof idxDesc.value !== "number" ||
+		!Number.isInteger(idxDesc.value) ||
+		idxDesc.value < 0 ||
+		idxDesc.value >= state.blocks.length ||
+		!deltaDesc ||
+		!("value" in deltaDesc) ||
+		typeof deltaDesc.value !== "string" ||
+		!partialDesc ||
+		!("value" in partialDesc)
+	) {
+		return undefined;
+	}
+	const contentIndex = idxDesc.value;
+	const delta = deltaDesc.value;
+	const rawPartial: unknown = partialDesc.value;
+	if (
+		!isPlainDataRecord(rawPartial) ||
+		isLocalDispatchRefusalMessage(rawPartial) ||
+		managedLocalEmptyResponses.has(rawPartial)
+	) {
+		return undefined;
+	}
+	const keys = Object.keys(rawPartial);
+	if (keys.length !== state.topLevelKeys.length) return undefined;
+	let rawContent: unknown;
+	let rawUsage: unknown;
+	let nextTimestamp = state.baseMessage.timestamp;
+	let timestampDeltaBytes = 0;
+	for (let index = 0; index < keys.length; index++) {
+		const key = keys[index]!;
+		if (key !== state.topLevelKeys[index]) return undefined;
+		const desc = Object.getOwnPropertyDescriptor(rawPartial, key);
+		if (!desc || !("value" in desc)) return undefined;
+		const val: unknown = desc.value;
+		if (key === "content") {
+			rawContent = val;
+		} else if (key === "usage") {
+			rawUsage = val;
+		} else if (index === state.timestampIndex) {
+			if (typeof val !== "number" || !Number.isFinite(val)) return undefined;
+			if (!Object.is(val, state.topLevelValues[index])) {
+				timestampDeltaBytes = String(val).length - String(state.baseMessage.timestamp).length;
+				nextTimestamp = val;
+			}
+		} else if (!Object.is(val, state.topLevelValues[index])) {
+			return undefined;
+		}
+	}
+	const detachedUsage = readPlainAssistantUsage(rawUsage);
+	if (!detachedUsage) return undefined;
+	const usageDeltaBytes = assistantUsageEqual(detachedUsage, state.prevUsageSnapshot)
+		? 0
+		: assistantUsageDigitsLength(detachedUsage) - assistantUsageDigitsLength(state.prevUsageSnapshot);
+	if (
+		!Array.isArray(rawContent) ||
+		nodeUtilTypes.isProxy(rawContent) ||
+		"toJSON" in rawContent ||
+		rawContent.length !== state.blocks.length ||
+		Object.keys(rawContent).length !== rawContent.length
+	) {
+		return undefined;
+	}
+
+	const nextBlocks: AssistantMessage["content"] = new Array(state.blocks.length);
+	for (let index = 0; index < state.blocks.length; index++) {
+		if (index === contentIndex) continue;
+		const rawBlockDesc = Object.getOwnPropertyDescriptor(rawContent, index);
+		if (!rawBlockDesc || !("value" in rawBlockDesc) || !isPlainDataRecord(rawBlockDesc.value)) return undefined;
+		const rawBlock = rawBlockDesc.value;
+		const blockType = state.blockTypes[index];
+		if (blockType === "text") {
+			const bKeys = Object.keys(rawBlock);
+			if (bKeys.length !== 2 || bKeys[0] !== "type" || bKeys[1] !== "text") return undefined;
+			const tDesc = Object.getOwnPropertyDescriptor(rawBlock, "type");
+			const textDesc = Object.getOwnPropertyDescriptor(rawBlock, "text");
+			if (
+				!tDesc ||
+				!("value" in tDesc) ||
+				tDesc.value !== "text" ||
+				!textDesc ||
+				!("value" in textDesc) ||
+				textDesc.value !== state.blockTexts[index]
+			) {
+				return undefined;
+			}
+			nextBlocks[index] = { type: "text", text: state.blockTexts[index]! };
+		} else if (blockType === "thinking") {
+			const bKeys = Object.keys(rawBlock);
+			const tDesc = Object.getOwnPropertyDescriptor(rawBlock, "type");
+			const thinkDesc = Object.getOwnPropertyDescriptor(rawBlock, "thinking");
+			if (
+				!tDesc ||
+				!("value" in tDesc) ||
+				tDesc.value !== "thinking" ||
+				!thinkDesc ||
+				!("value" in thinkDesc) ||
+				thinkDesc.value !== state.blockTexts[index]
+			) {
+				return undefined;
+			}
+			const sig = state.blockSignatures[index];
+			if (sig !== undefined) {
+				if (
+					bKeys.length !== 3 ||
+					bKeys[0] !== "type" ||
+					bKeys[1] !== "thinking" ||
+					bKeys[2] !== "thinkingSignature"
+				)
+					return undefined;
+				const sigDesc = Object.getOwnPropertyDescriptor(rawBlock, "thinkingSignature");
+				if (!sigDesc || !("value" in sigDesc) || sigDesc.value !== sig) return undefined;
+				nextBlocks[index] = { type: "thinking", thinking: state.blockTexts[index]!, thinkingSignature: sig };
+			} else {
+				if (bKeys.length !== 2 || bKeys[0] !== "type" || bKeys[1] !== "thinking") return undefined;
+				nextBlocks[index] = { type: "thinking", thinking: state.blockTexts[index]! };
+			}
+		} else if (blockType === "redactedThinking") {
+			const bKeys = Object.keys(rawBlock);
+			if (bKeys.length !== 2 || bKeys[0] !== "type" || bKeys[1] !== "data") return undefined;
+			const tDesc = Object.getOwnPropertyDescriptor(rawBlock, "type");
+			const dataDesc = Object.getOwnPropertyDescriptor(rawBlock, "data");
+			if (
+				!tDesc ||
+				!("value" in tDesc) ||
+				tDesc.value !== "redactedThinking" ||
+				!dataDesc ||
+				!("value" in dataDesc) ||
+				dataDesc.value !== state.blockTexts[index]
+			) {
+				return undefined;
+			}
+			nextBlocks[index] = { type: "redactedThinking", data: state.blockTexts[index]! };
+		} else {
+			// Prior toolCall block: fall back to full validation so nested in-place
+			// edits to earlier tool arguments cannot go undetected.
+			return undefined;
+		}
+	}
+
+	const activeBlockDesc = Object.getOwnPropertyDescriptor(rawContent, contentIndex);
+	if (!activeBlockDesc || !("value" in activeBlockDesc) || !isPlainDataRecord(activeBlockDesc.value)) {
+		return undefined;
+	}
+	const activeRawBlock = activeBlockDesc.value;
+	const activeType = state.blockTypes[contentIndex];
+	const deltaJsonBytes = managedStringSerializedBytes(delta);
+	let nextJsonBytes: number;
+	let nextCloneBytes: number;
+	let worstCaseTextSlack = 0;
+	let nextActiveText: string | undefined;
+	let nextActiveTextJsonBytes = 0;
+	let nextActiveToolCallState: IncrementalToolCallBlockState | undefined;
+
+	if (eventType === "toolcall_delta") {
+		if (activeType !== "toolCall") return undefined;
+		const prevTool = state.toolCallBlocks[contentIndex];
+		if (!prevTool) return undefined;
+		if (
+			isProviderResolvedToolCall(activeRawBlock) ||
+			Object.hasOwn(activeRawBlock, "escapedUnicodeArgumentEvidence") ||
+			Object.hasOwn(activeRawBlock, "escapedNonAsciiArguments") ||
+			Object.hasOwn(activeRawBlock, "incompleteArguments") ||
+			Object.hasOwn(activeRawBlock, "incompleteArgumentsReason") ||
+			managedInheritedProperty(activeRawBlock, "escapedUnicodeArgumentEvidence") ||
+			managedInheritedProperty(activeRawBlock, "escapedNonAsciiArguments") ||
+			managedInheritedProperty(activeRawBlock, "incompleteArguments") ||
+			managedInheritedProperty(activeRawBlock, "incompleteArgumentsReason")
+		) {
+			return undefined;
+		}
+		const bKeys = Object.keys(activeRawBlock);
+		if (bKeys.length !== prevTool.keys.length) return undefined;
+		let rawArgs: unknown;
+		for (let index = 0; index < bKeys.length; index++) {
+			const key = bKeys[index]!;
+			if (key !== prevTool.keys[index]) return undefined;
+			const desc = Object.getOwnPropertyDescriptor(activeRawBlock, key);
+			if (!desc || !("value" in desc)) return undefined;
+			if (key === "arguments") {
+				rawArgs = desc.value;
+			} else if (!Object.is(desc.value, prevTool.headerValues.get(key))) {
+				return undefined;
+			}
+		}
+		const flatArgs = cloneFlatPrimitiveRecord(rawArgs, prevTool.args, stringByteCache);
+		if (!flatArgs) return undefined;
+		const argsDeltaBytes = flatArgs.jsonBytes - prevTool.args.jsonBytes;
+		nextJsonBytes = state.totalJsonBytes + argsDeltaBytes + usageDeltaBytes + timestampDeltaBytes;
+		nextCloneBytes = state.totalCloneBytes + argsDeltaBytes + usageDeltaBytes + timestampDeltaBytes;
+		const prevBlock = state.blocks[contentIndex] as Extract<
+			AssistantMessage["content"][number],
+			{ type: "toolCall" }
+		>;
+		nextBlocks[contentIndex] = { ...prevBlock, arguments: flatArgs.detached };
+		nextActiveToolCallState = { keys: prevTool.keys, headerValues: prevTool.headerValues, args: flatArgs };
+	} else {
+		const expectedBlockType = eventType === "text_delta" ? "text" : "thinking";
+		if (activeType !== expectedBlockType) return undefined;
+		const prevText = state.blockTexts[contentIndex];
+		if (prevText === undefined) return undefined;
+		let newText: string;
+		if (expectedBlockType === "text") {
+			const bKeys = Object.keys(activeRawBlock);
+			if (bKeys.length !== 2 || bKeys[0] !== "type" || bKeys[1] !== "text") return undefined;
+			const tDesc = Object.getOwnPropertyDescriptor(activeRawBlock, "type");
+			const textDesc = Object.getOwnPropertyDescriptor(activeRawBlock, "text");
+			if (!tDesc || !("value" in tDesc) || tDesc.value !== "text") return undefined;
+			if (!textDesc || !("value" in textDesc) || typeof textDesc.value !== "string") return undefined;
+			newText = textDesc.value;
+		} else {
+			const bKeys = Object.keys(activeRawBlock);
+			const tDesc = Object.getOwnPropertyDescriptor(activeRawBlock, "type");
+			const thinkDesc = Object.getOwnPropertyDescriptor(activeRawBlock, "thinking");
+			if (!tDesc || !("value" in tDesc) || tDesc.value !== "thinking") return undefined;
+			if (!thinkDesc || !("value" in thinkDesc) || typeof thinkDesc.value !== "string") return undefined;
+			const sig = state.blockSignatures[contentIndex];
+			if (sig !== undefined) {
+				if (
+					bKeys.length !== 3 ||
+					bKeys[0] !== "type" ||
+					bKeys[1] !== "thinking" ||
+					bKeys[2] !== "thinkingSignature"
+				)
+					return undefined;
+				const sigDesc = Object.getOwnPropertyDescriptor(activeRawBlock, "thinkingSignature");
+				if (!sigDesc || !("value" in sigDesc) || sigDesc.value !== sig) return undefined;
+			} else if (bKeys.length !== 2 || bKeys[0] !== "type" || bKeys[1] !== "thinking") {
+				return undefined;
+			}
+			newText = thinkDesc.value;
+		}
+		let deltaExtraBytes: number;
+		if (newText === prevText) {
+			// Unchanged text reference (e.g. empty delta or reasoning summary without block growth).
+			deltaExtraBytes = 0;
+			nextActiveTextJsonBytes = state.blockTextJsonBytes[contentIndex]!;
+		} else {
+			if (delta.length === 0 || newText.length !== prevText.length + delta.length || !newText.endsWith(delta)) {
+				return undefined;
+			}
+			// Guard against a surrogate pair forming across the seam between prevText and delta.
+			if (prevText.length > 0) {
+				const prevLast = prevText.charCodeAt(prevText.length - 1);
+				const deltaFirst = delta.charCodeAt(0);
+				if (prevLast >= 0xd800 && prevLast <= 0xdbff && deltaFirst >= 0xdc00 && deltaFirst <= 0xdfff) {
+					return undefined;
+				}
+			}
+			deltaExtraBytes = deltaJsonBytes - 2;
+			nextActiveTextJsonBytes = state.blockTextJsonBytes[contentIndex]! + deltaExtraBytes;
+			// Upper bound on byte drift if an adversarial provider rewrote prefix
+			// characters to 6-byte escaped forms while keeping length & suffix.
+			worstCaseTextSlack = Math.max(0, newText.length * 6 + 2 - nextActiveTextJsonBytes);
+		}
+		nextJsonBytes = state.totalJsonBytes + deltaExtraBytes + usageDeltaBytes + timestampDeltaBytes;
+		nextCloneBytes = state.totalCloneBytes + deltaExtraBytes + usageDeltaBytes + timestampDeltaBytes;
+		nextActiveText = newText;
+		if (expectedBlockType === "text") {
+			nextBlocks[contentIndex] = { type: "text", text: newText };
+		} else {
+			const sig = state.blockSignatures[contentIndex];
+			nextBlocks[contentIndex] =
+				sig !== undefined
+					? { type: "thinking", thinking: newText, thinkingSignature: sig }
+					: { type: "thinking", thinking: newText };
+		}
+	}
+
+	if (byteLimit !== undefined && nextCloneBytes + worstCaseTextSlack > byteLimit) {
+		return undefined;
+	}
+	const eventJsonBytes = exactDeltaEventJsonBytes(eventType, contentIndex, deltaJsonBytes, nextJsonBytes);
+	const worstCaseFrameBytes = 2 * (nextJsonBytes + eventJsonBytes + 2 * worstCaseTextSlack) + 512;
+	if (transaction && !transaction.canStageWithinSlack(worstCaseFrameBytes)) {
+		return undefined;
+	}
+
+	const partialMessage: AssistantMessage = {
+		...state.baseMessage,
+		content: nextBlocks,
+		usage: detachedUsage,
+		timestamp: nextTimestamp,
+	};
+	managedDetachedShellJsonBytes.set(partialMessage, nextJsonBytes);
+	managedDetachedShellCloneBytes.set(partialMessage, nextCloneBytes);
+
+	const partialEvent: AssistantMessageEvent = {
+		type: eventType,
+		contentIndex,
+		delta,
+		partial: partialMessage,
+	};
+	managedDetachedPartialEvents.add(partialEvent);
+	managedDetachedPartialEventBytes.set(partialEvent, eventJsonBytes);
+
+	state.blocks = nextBlocks;
+	state.totalJsonBytes = nextJsonBytes;
+	state.totalCloneBytes = nextCloneBytes;
+	state.baseMessage = partialMessage;
+	state.prevUsageSnapshot = detachedUsage;
+	if (state.timestampIndex >= 0) {
+		state.topLevelValues[state.timestampIndex] = nextTimestamp;
+	}
+	if (nextActiveText !== undefined) {
+		state.blockTexts[contentIndex] = nextActiveText;
+		state.blockTextJsonBytes[contentIndex] = nextActiveTextJsonBytes;
+	}
+	if (nextActiveToolCallState !== undefined) {
+		state.toolCallBlocks[contentIndex] = nextActiveToolCallState;
+	}
+	if (transaction && worstCaseTextSlack > 0) {
+		transaction.recordIncrementalUnverified(partialMessage, partialEvent, 4 * worstCaseTextSlack);
+	}
+	return { partialMessage, partialEvent };
+}
+
 class ManagedAttemptTransaction {
 	#batch: ManagedAttemptBatchItem[] = [];
 	#hasObservableAssistantOutput = false;
@@ -3346,6 +4426,17 @@ class ManagedAttemptTransaction {
 	#providerExecuted = false;
 	#stagedEventCount = 0;
 	#stagedBytes = 0;
+	/**
+	 * Worst-case byte slack accumulated by incremental delta estimates so an
+	 * adversarial prefix rewrite can never push retained bytes past `#maxStagedBytes`.
+	 */
+	#unverifiedSlackBytes = 0;
+	#unverifiedEntries: Array<{
+		item: ManagedAttemptBatchItem;
+		message: AssistantMessage;
+		partialEvent: AssistantMessageEvent;
+	}> = [];
+	#pendingUnverified: { message: AssistantMessage; partialEvent: AssistantMessageEvent } | undefined;
 	/** Caps for this transaction, read once from the operator env knobs. */
 	readonly #maxStagedEvents = managedAttemptMaxStagedEvents();
 	readonly #maxStagedBytes = managedAttemptMaxStagedBytes();
@@ -3355,6 +4446,17 @@ class ManagedAttemptTransaction {
 	#committed = false;
 	#rejected = false;
 	#degradedFieldDiagnostics = new Set<string>();
+	/** Last lossless assistant callback snapshot, reusable by the immediately paired message_update push. */
+	#lastLosslessStage:
+		| {
+				sourceMessage: AssistantMessage;
+				sourceEvent: AssistantMessageEvent;
+				detachedMessage: AssistantMessage;
+				detachedEvent: AssistantMessageEvent;
+		  }
+		| undefined;
+	/** Detached lossless snapshots shared between callback and stream; copied before external callback delivery. */
+	#sharedLosslessMessages = new WeakSet<AssistantMessage>();
 	readonly stringByteCache = new ManagedStringByteCache(this.#maxStagedBytes);
 
 	constructor(
@@ -3365,6 +4467,67 @@ class ManagedAttemptTransaction {
 		readonly snapshotMode: "managed" | "lossless" = "managed",
 	) {}
 
+	canStageWithinSlack(worstCaseFrameBytes: number): boolean {
+		if (this.#committed) return true;
+		if (this.#stagedEventCount + 2 > this.#maxStagedEvents) return false;
+		if (this.#stagedBytes + this.#unverifiedSlackBytes + worstCaseFrameBytes <= this.#maxStagedBytes) {
+			return true;
+		}
+		if (this.#unverifiedEntries.length > 0) {
+			const hadMismatch = this.#verifyUnverifiedEntries();
+			if (!hadMismatch && this.#stagedBytes + worstCaseFrameBytes <= this.#maxStagedBytes) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	recordIncrementalUnverified(
+		message: AssistantMessage,
+		partialEvent: AssistantMessageEvent,
+		slackBytes: number,
+	): void {
+		if (this.#committed || slackBytes <= 0) return;
+		this.#pendingUnverified = { message, partialEvent };
+		this.#unverifiedSlackBytes += slackBytes;
+	}
+
+	#verifyUnverifiedEntries(): boolean {
+		const entries = this.#unverifiedEntries;
+		this.#unverifiedEntries = [];
+		this.#pendingUnverified = undefined;
+		this.#unverifiedSlackBytes = 0;
+		let hadMismatch = false;
+		for (const entry of entries) {
+			managedDetachedShellJsonBytes.set(entry.message, -1);
+			managedDetachedShellCloneBytes.set(entry.message, -1);
+			managedDetachedPartialEventBytes.set(entry.partialEvent, -1);
+		}
+		for (const entry of entries) {
+			const exactBytes =
+				entry.item.type === "assistant_event"
+					? managedJsonByteLengthWithin(
+							[entry.item.message, entry.item.event],
+							Number.POSITIVE_INFINITY,
+							this.stringByteCache,
+							true,
+						)
+					: managedJsonByteLengthWithin(entry.item.event, Number.POSITIVE_INFINITY, this.stringByteCache, true);
+			if (exactBytes === undefined) {
+				hadMismatch = true;
+				continue;
+			}
+			const previousBytes = entry.item.bytes ?? 0;
+			if (exactBytes !== previousBytes) {
+				hadMismatch = true;
+				this.#stagedBytes += exactBytes - previousBytes;
+				entry.item.bytes = exactBytes;
+			}
+		}
+		this.#syncStringByteCacheBudget();
+		return hadMismatch;
+	}
+
 	/**
 	 * Deliver one assistant message/event pair to the external consumer, reading
 	 * the consumer at delivery time so one installed mid-run still sees later
@@ -3374,18 +4537,25 @@ class ManagedAttemptTransaction {
 	 */
 	#emitAssistantMessageEvent(message: AssistantMessage, event: AssistantMessageEvent): void {
 		if (!assistantMessageEventConsumerActive(this.consumer)) return;
-		if (managedDetachedShellJsonBytes.has(message)) {
-			const copy = managedAssistantShell(
-				message,
-				this.model,
-				this.#degradedFieldDiagnostics,
-				false,
-				this.#maxStagedBytes,
-			);
-			this.consumer.onAssistantMessageEvent?.(
-				copy,
-				managedAssistantEventSnapshot(event, copy, this.#degradedFieldDiagnostics),
-			);
+		if (managedDetachedShellJsonBytes.has(message) || this.#sharedLosslessMessages.has(message)) {
+			const copy =
+				cloneDetachedAssistantShell(message) ??
+				(this.snapshotMode === "lossless"
+					? this.#losslessSnapshot(message)
+					: managedAssistantShell(
+							message,
+							this.model,
+							this.#degradedFieldDiagnostics,
+							false,
+							this.#maxStagedBytes,
+							this.stringByteCache,
+						));
+			const eventCopy =
+				cloneDetachedAssistantEventFast(event, copy) ??
+				(this.snapshotMode === "lossless"
+					? this.#assistantEventSnapshot(event, copy)
+					: managedAssistantEventSnapshot(event, copy, this.#degradedFieldDiagnostics));
+			this.consumer.onAssistantMessageEvent?.(copy, eventCopy);
 			return;
 		}
 		this.consumer.onAssistantMessageEvent?.(message, event);
@@ -3421,6 +4591,7 @@ class ManagedAttemptTransaction {
 	}
 
 	stageAssistantMessageEvent(message: AssistantMessage, event: AssistantMessageEvent): void {
+		this.#lastLosslessStage = undefined;
 		if (!this.#committed && !this.#discarded && managedMessageHasProviderResolvedToolCall(message)) {
 			this.#providerExecuted = true;
 			this.flush();
@@ -3428,11 +4599,16 @@ class ManagedAttemptTransaction {
 		if (this.#committed) {
 			if (!assistantMessageEventConsumerActive(this.consumer)) return;
 			// Already published: nothing is retained, so the live pair can go
-			// straight to the consumer without a staging measurement. One
-			// snapshot serves as BOTH the callback message and the event's
-			// `partial`, preserving the paired-snapshot identity the direct
-			// callbacks were built on and avoiding a second full clone of the
-			// growing message.
+			// straight to the consumer without a staging measurement. Fast-copy
+			// plain shells/events in O(numBlocks) without structuredClone or
+			// full-string walks; fall back to full snapshots for complex shapes.
+			const fastCopy = cloneDetachedAssistantShell(message);
+			if (fastCopy !== undefined) {
+				const fastEvent =
+					cloneDetachedAssistantEventFast(event, fastCopy) ?? this.#assistantEventSnapshot(event, fastCopy);
+				this.consumer.onAssistantMessageEvent?.(fastCopy, fastEvent);
+				return;
+			}
 			const committedPartial = this.#assistantSnapshot(message);
 			this.#emitAssistantMessageEvent(committedPartial, this.#assistantEventSnapshot(event, committedPartial));
 			return;
@@ -3453,6 +4629,12 @@ class ManagedAttemptTransaction {
 		//      `structuredClone` drops, so the live measurement may undercount
 		//      what the retained snapshot actually holds (same convention as
 		//      `#stage`).
+		if (
+			(event.type === "done" || event.type === "error") &&
+			(this.#unverifiedSlackBytes > 0 || this.#unverifiedEntries.length > 0)
+		) {
+			this.#verifyUnverifiedEntries();
+		}
 		const liveBudget = this.#maxStagedBytes - this.#stagedBytes;
 		const liveExcess = managedSnapshotExceedsBytes([message, event], liveBudget, this.stringByteCache);
 		if (liveExcess === "over") {
@@ -3537,6 +4719,14 @@ class ManagedAttemptTransaction {
 			event: snapshotEvent,
 			bytes: retainedBytes,
 		});
+		if (this.snapshotMode === "lossless" && isPlainDataRecord(message) && isPlainDataRecord(event)) {
+			this.#lastLosslessStage = {
+				sourceMessage: message,
+				sourceEvent: event,
+				detachedMessage: partial,
+				detachedEvent: snapshotEvent,
+			};
+		}
 		this.#stagedEventCount += 1;
 		this.#stagedBytes += retainedBytes;
 		this.#syncStringByteCacheBudget();
@@ -3554,6 +4744,14 @@ class ManagedAttemptTransaction {
 	#retain(item: ManagedAttemptBatchItem): void {
 		this.#hasObservableAssistantOutput ||= this.#itemHasObservableAssistantOutput(item);
 		this.#batch.push(item);
+		const pending = this.#pendingUnverified;
+		if (
+			pending !== undefined &&
+			((item.type === "assistant_event" && item.message === pending.message) ||
+				(item.type === "event" && item.event.type === "message_update" && item.event.message === pending.message))
+		) {
+			this.#unverifiedEntries.push({ item, message: pending.message, partialEvent: pending.partialEvent });
+		}
 	}
 
 	#itemHasObservableAssistantOutput(item: ManagedAttemptBatchItem): boolean {
@@ -3607,6 +4805,10 @@ class ManagedAttemptTransaction {
 		this.#batch = [];
 		this.#stagedBytes = 0;
 		this.#stagedEventCount = 0;
+		this.#unverifiedSlackBytes = 0;
+		this.#unverifiedEntries = [];
+		this.#pendingUnverified = undefined;
+		this.#lastLosslessStage = undefined;
 		this.stringByteCache.clear();
 		this.#syncStringByteCacheBudget();
 		this.#committed = true;
@@ -3625,6 +4827,10 @@ class ManagedAttemptTransaction {
 			}
 		}
 		this.#batch = retained;
+		this.#unverifiedSlackBytes = 0;
+		this.#unverifiedEntries = [];
+		this.#pendingUnverified = undefined;
+		this.#lastLosslessStage = undefined;
 		this.stringByteCache.clear();
 	}
 
@@ -3640,11 +4846,16 @@ class ManagedAttemptTransaction {
 		this.#batch = this.#batch.filter(
 			item => item.type === "event" && (item.event.type === "message_end" || item.event.type === "turn_end"),
 		);
+		this.#unverifiedSlackBytes = 0;
+		this.#unverifiedEntries = [];
+		this.#pendingUnverified = undefined;
+		this.#lastLosslessStage = undefined;
 		this.stringByteCache.clear();
 		this.#committed = true;
 	}
 
 	replacePendingAssistantMessage(message: AssistantMessage): void {
+		this.#lastLosslessStage = undefined;
 		this.#batch = this.#batch.map(item => {
 			if (item.type === "assistant_event") {
 				return { ...item, message, event: this.#assistantEventSnapshot(item.event, message) };
@@ -3746,6 +4957,10 @@ class ManagedAttemptTransaction {
 		this.#batch = [];
 		this.#stagedBytes = 0;
 		this.#stagedEventCount = 0;
+		this.#unverifiedSlackBytes = 0;
+		this.#unverifiedEntries = [];
+		this.#pendingUnverified = undefined;
+		this.#lastLosslessStage = undefined;
 		this.stringByteCache.clear();
 		this.#syncStringByteCacheBudget();
 		this.#discarded = true;
@@ -3856,23 +5071,39 @@ class ManagedAttemptTransaction {
 		this.#batch = retained;
 		this.#stagedBytes -= reclaimedBytes;
 		this.#stagedEventCount -= reclaimedEvents;
+		this.#unverifiedSlackBytes = 0;
+		this.#unverifiedEntries = [];
+		this.#pendingUnverified = undefined;
+		this.#lastLosslessStage = undefined;
 		this.#syncStringByteCacheBudget();
 		return true;
 	}
 
 	#stage(event: AgentEvent): void {
+		const reusableLosslessStage = this.#lastLosslessStage;
+		this.#lastLosslessStage = undefined;
+		if (
+			(event.type === "message_end" || event.type === "turn_end") &&
+			(this.#unverifiedSlackBytes > 0 || this.#unverifiedEntries.length > 0)
+		) {
+			this.#verifyUnverifiedEntries();
+		}
 		if (this.snapshotMode === "lossless") {
 			const snapshot = this.#repairAssistantEvent(event);
-			const rawExcess = managedSnapshotExceedsBytes(snapshot, this.#maxStagedBytes - this.#stagedBytes);
-			if (rawExcess === "over") {
-				this.flush();
-				this.push(event);
-				return;
+			const remaining = this.#maxStagedBytes - this.#stagedBytes;
+			// Single bounded JSON walk: stops early at `remaining` on overflow and
+			// returns exact bytes otherwise, avoiding a redundant second full walk.
+			let rawBytes: number | undefined;
+			try {
+				rawBytes = managedJsonByteLengthWithin(snapshot, remaining, this.stringByteCache);
+			} catch (error) {
+				if (error === MANAGED_SIZE_SENTINEL) {
+					this.flush();
+					this.push(event);
+					return;
+				}
+				rawBytes = undefined;
 			}
-			// Walk-based exact measure: no full JSON string or UTF-8 encoding is
-			// materialized just to size the candidate (exact-head 078e22c0
-			// finding 1 applies to the lossless exact measure too).
-			const rawBytes = managedSnapshotJsonByteLength(snapshot);
 			if (rawBytes !== undefined && this.#wouldOverflow(rawBytes)) {
 				this.flush();
 				this.push(event);
@@ -3883,20 +5114,25 @@ class ManagedAttemptTransaction {
 			// an over-budget clone-visible payload. Ordinary sessions flush and
 			// stream the LIVE event through rather than degrading it — the
 			// documented lossless contract — instead of staging a sanitized copy.
-			if (managedCloneSurfaceExceedsBudget(event, this.#maxStagedBytes - this.#stagedBytes) === "over") {
+			if (managedCloneSurfaceExceedsBudget(event, remaining, this.stringByteCache) === "over") {
 				this.flush();
 				this.push(event);
 				return;
 			}
 			let detached: AgentEvent;
 			try {
-				detached = this.#losslessAgentEventSnapshot(snapshot);
+				detached = this.#losslessAgentEventSnapshot(snapshot, reusableLosslessStage);
 			} catch {
 				this.discard();
 				throw new ManagedAttemptSnapshotError("staging.losslessSnapshot");
 			}
 			transferAssistantEventRefusalAuthority(snapshot, detached);
-			const detachedBytes = managedSnapshotJsonByteLength(detached);
+			const detachedBytes = managedJsonByteLengthWithin(
+				detached,
+				Number.POSITIVE_INFINITY,
+				this.stringByteCache,
+				true,
+			);
 			if (detachedBytes === undefined) {
 				this.discard();
 				throw new ManagedAttemptSnapshotError("staging.measure");
@@ -3923,8 +5159,8 @@ class ManagedAttemptTransaction {
 		const preflightOver = (): boolean => {
 			const remaining = this.#maxStagedBytes - this.#stagedBytes;
 			return (
-				managedSnapshotExceedsBytes(event, remaining) === "over" ||
-				managedCloneSurfaceExceedsBudget(event, remaining) === "over"
+				managedSnapshotExceedsBytes(event, remaining, this.stringByteCache) === "over" ||
+				managedCloneSurfaceExceedsBudget(event, remaining, this.stringByteCache) === "over"
 			);
 		};
 		if (preflightOver()) {
@@ -4034,6 +5270,7 @@ class ManagedAttemptTransaction {
 							this.#degradedFieldDiagnostics,
 							false,
 							this.#maxStagedBytes,
+							this.stringByteCache,
 						),
 					}
 				: event;
@@ -4048,6 +5285,7 @@ class ManagedAttemptTransaction {
 							this.#degradedFieldDiagnostics,
 							false,
 							this.#maxStagedBytes,
+							this.stringByteCache,
 						);
 			const assistantMessageEvent =
 				managedDetachedPartialEvents.has(event.assistantMessageEvent) &&
@@ -4069,6 +5307,7 @@ class ManagedAttemptTransaction {
 								this.#degradedFieldDiagnostics,
 								false,
 								this.#maxStagedBytes,
+								this.stringByteCache,
 							)
 						: message,
 				),
@@ -4078,7 +5317,14 @@ class ManagedAttemptTransaction {
 	}
 
 	#losslessSnapshot<T>(value: T): T {
-		const snapshot = losslessDetachedClone(value, this.#maxStagedBytes);
+		if (isPlainDataRecord(value) && value.role === "assistant") {
+			const fast = cloneDetachedAssistantShell(value as unknown as AssistantMessage);
+			if (fast !== undefined) {
+				restoreTransientUnicodeEscapeEvidence(fast.content, value);
+				return fast as unknown as T;
+			}
+		}
+		const snapshot = losslessDetachedClone(value, this.#maxStagedBytes, this.stringByteCache);
 		if (
 			isManagedPlainRecord(snapshot) &&
 			managedProperty(snapshot, "role") === "assistant" &&
@@ -4094,12 +5340,38 @@ class ManagedAttemptTransaction {
 		return snapshot;
 	}
 
-	#losslessAgentEventSnapshot(event: AgentEvent): AgentEvent {
+	#losslessAgentEventSnapshot(
+		event: AgentEvent,
+		reusableStage?: {
+			sourceMessage: AssistantMessage;
+			sourceEvent: AssistantMessageEvent;
+			detachedMessage: AssistantMessage;
+			detachedEvent: AssistantMessageEvent;
+		},
+	): AgentEvent {
 		switch (event.type) {
 			case "message_start":
 			case "message_end":
 				return { ...event, message: this.#losslessSnapshot(event.message) };
 			case "message_update": {
+				if (
+					reusableStage !== undefined &&
+					event.assistantMessageEvent === reusableStage.sourceEvent &&
+					event.message.role === "assistant" &&
+					(event.message === reusableStage.sourceMessage ||
+						(isPlainDataRecord(event.message) &&
+							shallowEqualOwnDataProps(
+								event.message as unknown as Record<string, unknown>,
+								reusableStage.sourceMessage as unknown as Record<string, unknown>,
+							)))
+				) {
+					this.#sharedLosslessMessages.add(reusableStage.detachedMessage);
+					return {
+						...event,
+						message: reusableStage.detachedMessage,
+						assistantMessageEvent: reusableStage.detachedEvent,
+					};
+				}
 				const message = this.#losslessSnapshot(event.message);
 				if (message.role !== "assistant") return { ...event, message };
 				const assistantMessageEvent = this.#assistantEventSnapshot(event.assistantMessageEvent, message);
@@ -4119,7 +5391,14 @@ class ManagedAttemptTransaction {
 	#assistantSnapshot(message: AssistantMessage): AssistantMessage {
 		if (this.snapshotMode === "lossless") return this.#losslessSnapshot(message);
 		if (managedDetachedShellJsonBytes.has(message)) return message;
-		return managedAssistantShell(message, this.model, this.#degradedFieldDiagnostics, false, this.#maxStagedBytes);
+		return managedAssistantShell(
+			message,
+			this.model,
+			this.#degradedFieldDiagnostics,
+			false,
+			this.#maxStagedBytes,
+			this.stringByteCache,
+		);
 	}
 
 	#assistantEventSnapshot(event: AssistantMessageEvent, message: AssistantMessage): AssistantMessageEvent {
@@ -4129,6 +5408,8 @@ class ManagedAttemptTransaction {
 			}
 			return managedAssistantEventSnapshot(event, message, this.#degradedFieldDiagnostics);
 		}
+		const fastEvent = cloneDetachedAssistantEventFast(event, message);
+		if (fastEvent !== undefined) return fastEvent;
 		const stripped = stripEventMessageRefsForSnapshot(event, "lossless");
 		const snapshot = this.#losslessSnapshot(stripped);
 		if (snapshot.type === "done") return { ...snapshot, message };
@@ -4310,28 +5591,19 @@ export function normalizeMessagesForProvider(
 	return normalized ?? messages;
 }
 
-interface TextMessageKey {
-	content: string;
-	timestamp: number;
-	block?: boolean;
-	toolCallId?: string;
-	toolName?: string;
-	isError?: boolean;
-}
-type ConversionKey = string | TextMessageKey;
-
 interface ConvertedContextCacheEntry {
-	messageHashes: ConversionKey[];
+	messageHashes: string[];
 	modelKey: string;
 	toolKey: string;
 	intentTracing: boolean;
+	appendOnlyContext: AgentLoopConfig["appendOnlyContext"];
 	convertToLlm: AgentLoopConfig["convertToLlm"];
 	transformContext: AgentLoopConfig["transformContext"];
 	llmMessages: Context["messages"];
 	normalizedMessages: Context["messages"];
 }
 
-const convertedContextCache = new WeakMap<AgentLoopConfig, ConvertedContextCacheEntry>();
+const convertedContextCache = new WeakMap<object, ConvertedContextCacheEntry>();
 
 function stableCacheString(value: unknown): string | undefined {
 	try {
@@ -4343,13 +5615,29 @@ function stableCacheString(value: unknown): string | undefined {
 	}
 }
 
+function compactHashDigest(text: string): string {
+	if (text.isWellFormed()) {
+		return `${text.length}:${Bun.hash.xxHash64(text).toString(16)}`;
+	}
+	// UTF-8 hashing collapses lone surrogates to U+FFFD, so hash UTF-16 code units instead.
+	const utf16le = Buffer.from(text, "utf16le");
+	return `${text.length}:u:${Bun.hash.xxHash64(utf16le).toString(16)}`;
+}
+
+function compactStableCacheHash(value: unknown): string | undefined {
+	const serialized = stableCacheString(value);
+	return serialized === undefined ? undefined : compactHashDigest(serialized);
+}
+
 /**
- * Snapshot plain text fields directly; serialize arbitrary metadata in full.
+ * Hash plain text fields directly into compact digests; hash arbitrary metadata
+ * via compact xxHash64 digests so `messageHashes` never pins full JSON or
+ * message strings in memory.
  *
  * Deliberately NOT memoized by object identity: callers mutate messages in
  * place (compaction rewrites, obfuscation, abort markers) and the cache's
  * correctness contract requires detecting those mutations. The per-turn
- * serialization cost is the price of that contract; the win is skipping
+ * fingerprinting cost is the price of that contract; the win is skipping
  * convertToLlm + normalize on stable contexts, which dominates for
  * image-heavy histories.
  */
@@ -4377,7 +5665,24 @@ function singleText(value: unknown): string | undefined {
 	return typeof text === "string" ? text : undefined;
 }
 
-function hashMessageContent(message: AgentMessage): ConversionKey | undefined {
+function hashToolResultDetails(details: unknown): string | undefined {
+	if (details === undefined) return "u";
+	if (
+		details !== null &&
+		typeof details === "object" &&
+		!Array.isArray(details) &&
+		!nodeUtilTypes.isProxy(details) &&
+		Object.getPrototypeOf(details) === Object.prototype &&
+		!("toJSON" in details) &&
+		Object.keys(details).length === 0
+	) {
+		return "e";
+	}
+	const digest = compactStableCacheHash(details);
+	return digest === undefined ? undefined : `j${digest}`;
+}
+
+function hashMessageContent(message: AgentMessage): string | undefined {
 	if (
 		!nodeUtilTypes.isProxy(message) &&
 		Object.getPrototypeOf(message) === Object.prototype &&
@@ -4394,10 +5699,10 @@ function hashMessageContent(message: AgentMessage): ConversionKey | undefined {
 			const content: unknown = Object.getOwnPropertyDescriptor(message, "content")?.value;
 			const timestamp: unknown = Object.getOwnPropertyDescriptor(message, "timestamp")?.value;
 			if (typeof content === "string" && typeof timestamp === "number" && Number.isFinite(timestamp))
-				return { content, timestamp };
+				return `u0:${compactHashDigest(content)}:${timestamp}`;
 			const text = singleText(content);
 			if (text !== undefined && typeof timestamp === "number" && Number.isFinite(timestamp))
-				return { content: text, timestamp, block: true };
+				return `u1:${compactHashDigest(text)}:${timestamp}`;
 		} else if (
 			keys.length === 6 &&
 			keys[0] === "role" &&
@@ -4420,11 +5725,45 @@ function hashMessageContent(message: AgentMessage): ConversionKey | undefined {
 				typeof isError === "boolean" &&
 				typeof timestamp === "number" &&
 				Number.isFinite(timestamp)
-			)
-				return { content, timestamp, toolCallId, toolName, isError };
+			) {
+				return `t6:${compactHashDigest(content)}:${compactHashDigest(toolCallId)}:${compactHashDigest(toolName)}:${isError ? 1 : 0}:${timestamp}`;
+			}
+		} else if (
+			keys.length === 7 &&
+			keys[0] === "role" &&
+			keys[1] === "toolCallId" &&
+			keys[2] === "toolName" &&
+			keys[3] === "content" &&
+			((keys[4] === "details" && keys[5] === "isError" && keys[6] === "timestamp") ||
+				(keys[4] === "isError" && keys[5] === "timestamp" && keys[6] === "details")) &&
+			Object.getOwnPropertyDescriptor(message, "role")?.value === "toolResult"
+		) {
+			const detailsDesc = Object.getOwnPropertyDescriptor(message, "details");
+			const content = singleText(Object.getOwnPropertyDescriptor(message, "content")?.value);
+			const toolCallId: unknown = Object.getOwnPropertyDescriptor(message, "toolCallId")?.value;
+			const toolName: unknown = Object.getOwnPropertyDescriptor(message, "toolName")?.value;
+			const isError: unknown = Object.getOwnPropertyDescriptor(message, "isError")?.value;
+			const timestamp: unknown = Object.getOwnPropertyDescriptor(message, "timestamp")?.value;
+			if (
+				detailsDesc !== undefined &&
+				"value" in detailsDesc &&
+				content !== undefined &&
+				typeof toolCallId === "string" &&
+				typeof toolName === "string" &&
+				typeof isError === "boolean" &&
+				typeof timestamp === "number" &&
+				Number.isFinite(timestamp)
+			) {
+				const detailsTag = hashToolResultDetails(detailsDesc.value);
+				if (detailsTag !== undefined) {
+					const detailsPos = keys[4] === "details" ? 4 : 6;
+					return `t7${detailsPos}:${compactHashDigest(content)}:${compactHashDigest(toolCallId)}:${compactHashDigest(toolName)}:${isError ? 1 : 0}:${timestamp}:${detailsTag}`;
+				}
+			}
 		}
 	}
-	return stableCacheString(message);
+	const digest = compactStableCacheHash(message);
+	return digest === undefined ? undefined : `j:${digest}`;
 }
 
 function buildConvertedContextCacheKeys(
@@ -4434,37 +5773,23 @@ function buildConvertedContextCacheKeys(
 ): Pick<ConvertedContextCacheEntry, "messageHashes" | "modelKey" | "toolKey" | "intentTracing"> | undefined {
 	const intentTracing = resolveIntentInjection(config);
 	const messageHashes = messages.map(hashMessageContent);
-	const modelKey = stableCacheString(config.model);
-	const toolKey = stableCacheString(normalizeTools(context.tools, intentTracing) ?? []);
+	const modelKey = compactStableCacheHash(config.model);
+	const toolKey = compactStableCacheHash(normalizeTools(context.tools, intentTracing) ?? []);
 	if (messageHashes.some(hash => hash === undefined) || modelKey === undefined || toolKey === undefined) {
 		return undefined;
 	}
 	return {
-		messageHashes: messageHashes as ConversionKey[],
+		messageHashes: messageHashes as string[],
 		modelKey,
 		toolKey,
 		intentTracing,
 	};
 }
 
-function findStablePrefixLength(previous: ConversionKey[], next: ConversionKey[]): number {
+function findStablePrefixLength(previous: string[], next: string[]): number {
 	const max = Math.min(previous.length, next.length);
 	let index = 0;
-	while (index < max) {
-		const a = previous[index];
-		const b = next[index];
-		if (
-			a !== b &&
-			(typeof a === "string" ||
-				typeof b === "string" ||
-				a.timestamp !== b.timestamp ||
-				a.content !== b.content ||
-				a.block !== b.block ||
-				a.toolCallId !== b.toolCallId ||
-				a.toolName !== b.toolName ||
-				a.isError !== b.isError)
-		)
-			break;
+	while (index < max && previous[index] === next[index]) {
 		index++;
 	}
 	return index;
@@ -4474,6 +5799,7 @@ async function convertAndNormalizeMessages(
 	messages: AgentMessage[],
 	context: AgentContext,
 	config: AgentLoopConfig,
+	cacheConfig: AgentLoopConfig = config,
 ): Promise<Context["messages"]> {
 	// Filtering roles costs less than fingerprinting the entire transcript. Only
 	// custom converters can benefit from reusing a prior conversion here.
@@ -4484,9 +5810,13 @@ async function convertAndNormalizeMessages(
 	if (!keys) {
 		return normalizeMessagesForProvider(await config.convertToLlm(messages), config.model);
 	}
-	const previous = convertedContextCache.get(config);
+	// Key by the stable appendOnlyContext (when present across turns/prompts) or
+	// the original loop config — never a per-step cloned `attemptConfig`.
+	const cacheKey: object = config.appendOnlyContext ?? cacheConfig;
+	const previous = convertedContextCache.get(cacheKey);
 	const canReuse =
 		previous &&
+		previous.appendOnlyContext === config.appendOnlyContext &&
 		previous.convertToLlm === config.convertToLlm &&
 		previous.transformContext === config.transformContext &&
 		previous.modelKey === keys.modelKey &&
@@ -4515,8 +5845,9 @@ async function convertAndNormalizeMessages(
 			const convertedSuffix = await config.convertToLlm(suffix);
 			const llmMessages = [...previous.llmMessages, ...convertedSuffix];
 			const normalizedMessages = normalizeMessagesForProvider(llmMessages, config.model);
-			convertedContextCache.set(config, {
+			convertedContextCache.set(cacheKey, {
 				...keys,
+				appendOnlyContext: config.appendOnlyContext,
 				convertToLlm: config.convertToLlm,
 				transformContext: config.transformContext,
 				llmMessages,
@@ -4528,8 +5859,9 @@ async function convertAndNormalizeMessages(
 
 	const llmMessages = await config.convertToLlm(messages);
 	const normalizedMessages = normalizeMessagesForProvider(llmMessages, config.model);
-	convertedContextCache.set(config, {
+	convertedContextCache.set(cacheKey, {
 		...keys,
+		appendOnlyContext: config.appendOnlyContext,
 		convertToLlm: config.convertToLlm,
 		transformContext: config.transformContext,
 		llmMessages,
@@ -4889,6 +6221,7 @@ async function runLoopBody(
 					currentContext.messages.length = 0;
 					newMessages.length = 0;
 					convertedContextCache.delete(config);
+					if (config.appendOnlyContext) convertedContextCache.delete(config.appendOnlyContext);
 				}
 
 				if (outcome !== "not-needed") {
@@ -5067,6 +6400,7 @@ async function runLoopBody(
 					attemptTransaction,
 					resolveIntentRepairAdmission,
 					captureSubmittedPayload,
+					config,
 				);
 				attemptLogicalToolChoice = resolveAttemptLogicalToolChoice();
 				const admission = resolveAttemptToolAdmission({
@@ -6231,6 +7565,7 @@ async function streamAssistantResponse(
 	managedAttemptTransaction?: ManagedAttemptTransaction,
 	resolveIntentRepairAdmission?: () => AttemptToolAdmission,
 	observeSubmittedPayload?: AgentLoopConfig["onPayloadObserved"],
+	cacheConfig: AgentLoopConfig = config,
 ): Promise<AssistantMessage> {
 	const managedDegradedFieldDiagnostics = new Set<string>();
 	const managedStagedBytesCap = config.fallbackManaged ? currentStagedBytesCap() : undefined;
@@ -6273,7 +7608,7 @@ async function streamAssistantResponse(
 
 	// Convert to LLM-compatible messages (AgentMessage[] → Message[]) and normalize at the LLM boundary.
 	// Cache hits are keyed by provider-visible content hashes, never message object identity.
-	const normalizedMessages = await convertAndNormalizeMessages(messages, context, config);
+	const normalizedMessages = await convertAndNormalizeMessages(messages, context, config, cacheConfig);
 
 	// Build LLM context — append-only mode caches system prompt + tools
 	// AND keeps an append-only message log so prior-turn bytes are stable.
@@ -6628,40 +7963,63 @@ async function streamAssistantResponse(
 				const stripped = stripToolNamespace(trimmed);
 				return stripped !== trimmed && stripped.length > 0;
 			};
+			let incrementalShellState: IncrementalStreamingShellState | undefined;
 			const publishAssistantContentUpdate = (event: ContentUpdateEvent): void => {
 				if (!partialMessage) return;
 				let updateShellReusable = false;
+				let partialEvent: AssistantMessageEvent;
 				if (config.fallbackManaged) {
-					partialMessage = managedAssistantShell(
-						event.partial,
-						config.model,
-						managedDegradedFieldDiagnostics,
-						false,
-						managedStagedBytesCap,
-					);
-					updateShellReusable = canReuseProvisionalShells && !hasTransientUnicodeEscapeEvidence(partialMessage);
-					if (updateShellReusable) {
-						managedDetachedShellJsonBytes.set(partialMessage, -1);
-						managedDetachedShellCloneBytes.set(partialMessage, -1);
+					const incremental =
+						canReuseProvisionalShells && incrementalShellState !== undefined
+							? tryIncrementalDeltaShell(
+									incrementalShellState,
+									event,
+									managedAttemptTransaction,
+									managedStagedBytesCap,
+									managedAttemptTransaction?.stringByteCache,
+								)
+							: undefined;
+					if (incremental !== undefined) {
+						partialMessage = incremental.partialMessage;
+						partialEvent = incremental.partialEvent;
+						updateShellReusable = true;
+					} else {
+						partialMessage = managedAssistantShell(
+							event.partial,
+							config.model,
+							managedDegradedFieldDiagnostics,
+							false,
+							managedStagedBytesCap,
+							managedAttemptTransaction?.stringByteCache,
+						);
+						updateShellReusable = canReuseProvisionalShells && !hasTransientUnicodeEscapeEvidence(partialMessage);
+						if (updateShellReusable) {
+							managedDetachedShellJsonBytes.set(partialMessage, -1);
+							managedDetachedShellCloneBytes.set(partialMessage, -1);
+							incrementalShellState = captureIncrementalShellState(
+								event.partial,
+								partialMessage,
+								managedStagedBytesCap,
+								managedAttemptTransaction?.stringByteCache,
+							);
+						} else {
+							incrementalShellState = undefined;
+						}
+						// Normalize through the managed event snapshot instead of a
+						// naive `{ ...event }` spread: spreading copies only own
+						// enumerable properties, so a payload-class event carrying its
+						// fields on prototype getters would lose `type`/`delta` here and
+						// deterministically fail the whole run as `event.unknownType`
+						// downstream. The snapshot repairs benign class/prototype shapes
+						// and keeps the named fail-fast diagnostics for hostile ones.
+						partialEvent = managedAssistantEventSnapshot(event, partialMessage, managedDegradedFieldDiagnostics);
+						if (updateShellReusable) {
+							managedDetachedPartialEvents.add(partialEvent);
+							managedDetachedPartialEventBytes.set(partialEvent, -1);
+						}
 					}
 				} else {
 					partialMessage = event.partial;
-				}
-				// Normalize through the managed event snapshot instead of a
-				// naive `{ ...event }` spread: spreading copies only own
-				// enumerable properties, so a payload-class event carrying its
-				// fields on prototype getters would lose `type`/`delta` here and
-				// deterministically fail the whole run as `event.unknownType`
-				// downstream. The snapshot repairs benign class/prototype shapes
-				// and keeps the named fail-fast diagnostics for hostile ones.
-				let partialEvent: AssistantMessageEvent;
-				if (config.fallbackManaged) {
-					partialEvent = managedAssistantEventSnapshot(event, partialMessage, managedDegradedFieldDiagnostics);
-					if (updateShellReusable) {
-						managedDetachedPartialEvents.add(partialEvent);
-						managedDetachedPartialEventBytes.set(partialEvent, -1);
-					}
-				} else {
 					partialEvent = event;
 				}
 				context.messages[context.messages.length - 1] = config.fallbackManaged
@@ -6863,12 +8221,21 @@ async function streamAssistantResponse(
 									managedDegradedFieldDiagnostics,
 									false,
 									managedStagedBytesCap,
+									managedAttemptTransaction?.stringByteCache,
 								);
 								startShellReusable =
 									canReuseProvisionalShells && !hasTransientUnicodeEscapeEvidence(partialMessage);
 								if (startShellReusable) {
 									managedDetachedShellJsonBytes.set(partialMessage, -1);
 									managedDetachedShellCloneBytes.set(partialMessage, -1);
+									incrementalShellState = captureIncrementalShellState(
+										event.partial,
+										partialMessage,
+										managedStagedBytesCap,
+										managedAttemptTransaction?.stringByteCache,
+									);
+								} else {
+									incrementalShellState = undefined;
 								}
 							} else {
 								partialMessage = event.partial;
@@ -6926,6 +8293,7 @@ async function streamAssistantResponse(
 
 						case "done":
 						case "error": {
+							incrementalShellState = undefined;
 							const finished = sanitizeProviderSafetyStopProvenance(await finishResponse(), config.model);
 							const finalMessage = config.fallbackManaged
 								? managedAssistantShell(
@@ -6934,6 +8302,7 @@ async function streamAssistantResponse(
 										managedDegradedFieldDiagnostics,
 										true,
 										managedStagedBytesCap,
+										managedAttemptTransaction?.stringByteCache,
 									)
 								: finished;
 							promoteEmptyResponseStop(finalMessage, finished, managedAttemptTransaction);
@@ -6966,9 +8335,17 @@ async function streamAssistantResponse(
 				closeIterator();
 			}
 
+			incrementalShellState = undefined;
 			const finished = sanitizeProviderSafetyStopProvenance(await finishResponse(), config.model);
 			const trailing = config.fallbackManaged
-				? managedAssistantShell(finished, config.model, managedDegradedFieldDiagnostics, true)
+				? managedAssistantShell(
+						finished,
+						config.model,
+						managedDegradedFieldDiagnostics,
+						true,
+						managedStagedBytesCap,
+						managedAttemptTransaction?.stringByteCache,
+					)
 				: finished;
 			promoteEmptyResponseStop(trailing, finished, managedAttemptTransaction);
 			const repairMapping = repairFinishedIntentPseudoCalls(trailing);

@@ -66,6 +66,10 @@
 			"types": "./src/core.ts",
 			"import": "./src/core.ts"
 		},
+		"./thinking-efforts": {
+			"types": "./src/thinking-efforts.ts",
+			"import": "./src/thinking-efforts.ts"
+		},
 		".": {
 			"types": "./src/index.ts",
 			"import": "./src/index.ts"

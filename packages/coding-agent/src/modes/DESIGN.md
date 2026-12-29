@@ -110,8 +110,12 @@ Wide and narrow layouts both preserve per-target drafts, fold state, and
 manual/follow position across tab switches and resizes. Following shows
 `FOLLOW`; manual scrolling suspends follow, keeps the anchor when events or the
 composer arrive, and bounds new-output guidance to `New output — G to follow`
-until `G` resumes follow or `g` selects the beginning. The shared transcript
-viewer remains the single scroll owner, and Jobs session-backed Task or hosted
+until `G` resumes follow or `g` selects the beginning. The mouse wheel scrolls
+the content under the pointer by three rows: the wide Sessions preview or
+focused transcript, the visible transcript in narrow layout, the Jobs list, and
+IRC history. Wheel over the Sessions roster never scrolls its preview, and
+previewing does not change focus or selection. The shared transcript viewer
+remains the single scroll owner, and Jobs session-backed Task or hosted
 observation jobs are deduplicated into Sessions instead of appearing as Jobs
 rows. Jobs confirmation stays local and non-destructive; failure evidence
 remains visible while acknowledgement happens only on entering Jobs. IRC marks

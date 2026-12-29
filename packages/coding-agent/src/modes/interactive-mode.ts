@@ -66,6 +66,7 @@ import type { SessionContext, SessionManager } from "../session/session-manager"
 import { getRecentSessions, getSessionMessageEntryId } from "../session/session-manager";
 import { SessionHeldError } from "../session/session-ownership";
 import { createDefaultPaseoAnnounceDependencies, startPaseoAnnouncement } from "../setup/paseo/announce";
+import type { UsageDeniedAccount } from "../slash-commands/helpers/usage-report";
 import type { LspStartupServerInfo } from "../tools";
 import { registerMemoryPressureCacheClearer } from "../tools/resource-gc";
 import { formatPhaseDisplayName } from "../tools/todo-write";
@@ -1972,6 +1973,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#subprocessTeardownUnsubscribe();
 		}
 		if (wasInitialized) this.ui.stop();
+		this.ui.dispose();
 		this.isInitialized = false;
 	}
 
@@ -2465,8 +2467,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#commandController.handleSessionCommand();
 	}
 
-	handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
-		return this.#commandController.handleUsageCommand(reports);
+	handleUsageCommand(reports?: UsageReport[] | null, denied?: UsageDeniedAccount[]): Promise<void> {
+		return this.#commandController.handleUsageCommand(reports, denied);
 	}
 
 	async handleChangelogCommand(showFull = false): Promise<void> {
@@ -2766,6 +2768,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	showModelSelector(options?: { temporaryOnly?: boolean; smartRoutingOnly?: boolean }): void {
 		this.#selectorController.showModelSelector(options);
+	}
+
+	refreshModelSelectorConfiguration(): void {
+		this.#selectorController.refreshConfiguration();
 	}
 
 	setAutoroutingEnabled(enabled: boolean): Promise<void> {

@@ -33,6 +33,118 @@ afterEach(() => {
 });
 
 describe("model discovery credential scopes", () => {
+	for (const mode of ["offline", "static", "profile", "staged"] as const) {
+		test(`a non-commit ${mode} reload fences saved selections from queue admission through publication`, async () => {
+			using tempDir = TempDir.createSync("@gjc-saved-listing-reload-");
+			const modelsPath = path.join(tempDir.path(), "models.yml");
+			const provider = "saved-reload";
+			const writeCatalog = async (host: string, timestamp: number) => {
+				await Bun.write(
+					modelsPath,
+					JSON.stringify({
+						providers: {
+							[provider]: {
+								baseUrl: `https://${host}.example.test/v1`,
+								api: "openai-responses",
+								auth: "none",
+								models: [{ id: "saved-model", name: "Saved model" }],
+							},
+						},
+					}),
+				);
+				await fs.utimes(modelsPath, timestamp, timestamp);
+			};
+			await writeCatalog("before", 1_700_000_000);
+			const registry = new ModelRegistry(await createStorage([]), modelsPath);
+			try {
+				const generation = registry.savedModelCommitGeneration;
+				const before = await registry.waitForSavedModelListings(provider);
+				expect(registry.find(provider, "saved-model")?.baseUrl).toContain("before.example.test");
+				await writeCatalog("after", 1_700_000_010);
+				if (mode === "staged") {
+					const stage = await registry.stageModelsConfigReload({
+						path: modelsPath,
+						text: await Bun.file(modelsPath).text(),
+						identity: "new-host",
+					});
+					try {
+						stage.commit();
+						expect(before()).toBe(false);
+						expect(registry.find(provider, "saved-model")?.baseUrl).toContain("after.example.test");
+						const during = registry.captureSavedModelListings(provider);
+						stage.rollback();
+						expect(during()).toBe(false);
+						expect(registry.find(provider, "saved-model")?.baseUrl).toContain("before.example.test");
+					} finally {
+						stage.rollback();
+					}
+					return;
+				}
+				if (mode === "profile") {
+					await registry.saveCustomModelProfile("selection", {
+						display_name: "Selection",
+						required_providers: [provider],
+						model_mapping: { default: `${provider}/saved-model` },
+					});
+					expect(before()).toBe(false);
+					expect(registry.find(provider, "saved-model")?.baseUrl).toContain("after.example.test");
+					return;
+				}
+				const reload = mode === "offline" ? registry.refresh("offline") : registry.refreshStatic();
+				const during = registry.captureSavedModelListings(provider);
+				expect(before()).toBe(false);
+				expect(during()).toBe(false);
+				const settled = await registry.waitForSavedModelListings(provider);
+				expect(registry.find(provider, "saved-model")?.baseUrl).toContain("after.example.test");
+				await reload;
+				expect(registry.savedModelCommitGeneration).toBe(generation);
+				expect(before()).toBe(false);
+				expect(during()).toBe(false);
+				expect(settled()).toBe(true);
+			} finally {
+				await registry.dispose();
+			}
+		});
+	}
+
+	test("saved listing fences match provider casing before, during and after a scoped refresh", async () => {
+		using tempDir = TempDir.createSync("@gjc-saved-listing-case-");
+		const modelsPath = path.join(tempDir.path(), "models.yml");
+		await Bun.write(
+			modelsPath,
+			[
+				"providers:",
+				"  MixedCase:",
+				"    baseUrl: https://catalog.example.test/v1",
+				"    api: openai-responses",
+				"    auth: none",
+				"    discovery:",
+				"      type: openai-models-list",
+			].join("\n"),
+		);
+		const registry = new ModelRegistry(await createStorage([]), modelsPath);
+		using _fetch = hookFetch(() => Response.json({ data: [{ id: "listed-model" }] }));
+		try {
+			const before = registry.captureSavedModelListings("mixedcase");
+			const unrelated = registry.captureSavedModelListings("other");
+			const refresh = registry.refreshProvider("MixedCase", "online", "scope");
+			const during = registry.captureSavedModelListings("MIXEDCASE");
+			const pendingFallback = registry.captureSavedModelListings();
+			const settled = await registry.waitForSavedModelListings("mixedCASE");
+			expect(registry.find("MixedCase", "listed-model", "scope")).toBeDefined();
+			await refresh;
+			expect(before()).toBe(false);
+			expect(during()).toBe(false);
+			expect(settled()).toBe(true);
+			expect(unrelated()).toBe(true);
+			expect(unrelated("mixedCase")).toBe(false);
+			expect(pendingFallback("MIXEDCASE")).toBe(false);
+			expect(pendingFallback("other")).toBe(true);
+		} finally {
+			await registry.dispose();
+		}
+	});
+
 	test("a scoped pin supplies the catalog credential regardless of account order", async () => {
 		for (const order of [
 			["limited", "entitled"],
@@ -155,6 +267,77 @@ describe("model discovery credential scopes", () => {
 		} finally {
 			await registry.dispose();
 			storage.close();
+		}
+	});
+
+	test("a failed scoped key lookup cannot reuse another scope's listing evidence", async () => {
+		using tempDir = TempDir.createSync("@gjc-scoped-exclusion-evidence-");
+		const modelsPath = path.join(tempDir.path(), "models.yml");
+		const provider = "scoped-exclusion";
+		const origin = "https://exclusion.example.test";
+		await fs.writeFile(
+			modelsPath,
+			[
+				"providers:",
+				`  ${provider}:`,
+				`    baseUrl: ${origin}/v1`,
+				"    api: openai-responses",
+				"    authHeader: true",
+				"    discovery:",
+				"      type: openai-models-list",
+				"    models: []",
+			].join("\n"),
+		);
+		const store = await SqliteAuthCredentialStore.open(":memory:");
+		const storage = new AuthStorage(store);
+		openStorages.push(storage);
+		await storage.reload();
+		await storage.set(provider, [
+			{ type: "api_key", key: "scope-a-key", origin },
+			{ type: "api_key", key: "scope-b-key", origin: "https://other.example.test" },
+		]);
+		const rows = storage.listCredentialInventory(provider);
+		const rowA = rows[0];
+		const rowB = rows[1];
+		if (!rowA || !rowB) throw new Error("Expected two stored credential rows");
+		storage.acquireCredentialScope("scope-a");
+		storage.acquireCredentialScope("scope-b");
+		storage.setSessionCredentialSelector("scope-a", provider, { kind: "id", value: String(rowA.id) });
+		// Scope B's selected row is bound to another origin, so its key lookup fails here.
+		storage.setSessionCredentialSelector("scope-b", provider, { kind: "id", value: String(rowB.id) });
+		let ids = ["listed-model", "saved-model"];
+		using _fetch = hookFetch((input, init) => {
+			expect(String(input)).toBe(`${origin}/v1/models`);
+			expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer scope-a-key");
+			return Response.json({ data: ids.map(id => ({ id })) });
+		});
+		const registry = new ModelRegistry(storage, modelsPath);
+		try {
+			await registry.refreshProvider(provider, "online", "scope-a");
+			const saved = registry.find(provider, "saved-model", "scope-a");
+			expect(saved).toBeDefined();
+			ids = ["listed-model"];
+			await registry.refreshProvider(provider, "online", "scope-a");
+			const listed = registry.find(provider, "listed-model", "scope-a");
+			expect(listed).toBeDefined();
+			const shared = registry.find(provider, "listed-model", "scope-b");
+			expect(shared).toBeDefined();
+			expect(shared?.headers?.Authorization).toBeUndefined();
+			expect(await registry.isModelExcludedByCurrentEndpoint(saved!, "scope-a")).toBe(true);
+			expect(shared?.headers?.Authorization).toBeUndefined();
+			expect(await registry.hasCurrentModelEvidence(listed!, "scope-a")).toBe(true);
+			expect(await registry.getApiKey(listed!, "scope-a", { applyAuthHeaders: false })).toBe("scope-a-key");
+			expect(shared?.headers?.Authorization).toBeUndefined();
+			expect(registry.find(provider, "listed-model", "scope-b")?.headers?.Authorization).toBeUndefined();
+			// Scope B cannot resolve its own key, so scope A's listing cannot answer for it.
+			expect(await registry.getApiKey(listed!, "scope-b")).toBeUndefined();
+			expect(await registry.isModelExcludedByCurrentEndpoint(saved!, "scope-b")).toBe(false);
+			expect(await registry.hasCurrentModelEvidence(listed!, "scope-b")).toBe(false);
+			// Ordinary provider lookups still render headers for existing callers.
+			expect(await registry.getApiKeyForProvider(provider, "scope-a", `${origin}/v1`)).toBe("scope-a-key");
+			expect(listed?.headers?.Authorization).toBe("Bearer scope-a-key");
+		} finally {
+			await registry.dispose();
 		}
 	});
 });

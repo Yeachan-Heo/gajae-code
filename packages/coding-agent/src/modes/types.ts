@@ -24,6 +24,7 @@ import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext, SessionManager } from "../session/session-manager";
 import type { CredentialAutoImportOptions } from "../setup/credential-auto-import";
+import type { UsageDeniedAccount } from "../slash-commands/helpers/usage-report";
 import type { LspStartupServerInfo } from "../tools";
 import type { AssistantMessageComponent } from "./components/assistant-message";
 import type { BashExecutionComponent } from "./components/bash-execution";
@@ -411,7 +412,7 @@ export interface InteractiveModeContext {
 	handleTodoCommand(args: string): Promise<void>;
 	handleSessionCommand(): Promise<void>;
 
-	handleUsageCommand(reports?: UsageReport[] | null): Promise<void>;
+	handleUsageCommand(reports?: UsageReport[] | null, denied?: UsageDeniedAccount[]): Promise<void>;
 	handleChangelogCommand(showFull?: boolean): Promise<void>;
 	handleHotkeysCommand(): void;
 	handleHelpCommand(): void;
@@ -460,6 +461,8 @@ export interface InteractiveModeContext {
 	showCustomizationDashboard(): void;
 	showAgentsDashboard(): void;
 	showModelSelector(options?: { temporaryOnly?: boolean; smartRoutingOnly?: boolean }): void;
+	/** Refresh an open model selector after live session state changes. */
+	refreshModelSelectorConfiguration?(): void;
 	setAutoroutingEnabled(enabled: boolean): Promise<void>;
 	showEffortSelector(): void;
 	showProviderOnboarding(): void;

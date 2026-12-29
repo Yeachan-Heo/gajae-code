@@ -416,8 +416,19 @@ running tool produced no output.
 other connection that negotiates `turn_stream` receives an uncorrelated copy, including
 turns typed in the host's terminal; an owner that also negotiated it receives no
 duplicate. `session_host_observer_v1` marks the connection as a non-demanding observer,
-so it does not keep a detached host alive; it does not gate delivery. ACP attaches with
-`turn_stream` alone and stays demanding; notification daemons send both. On the internal
+so it does not keep a detached host alive; it does not gate delivery. An opted-out host
+withholds replay and live frames from notification-adapter connections: current adapters
+negotiate the explicit `notification_router_v1` role (chat adapters also negotiate
+`positioned_notification_effects_v1`), while legacy pre-router notification adapters
+are recognized by their `provider_human_reply_attestation` role marker before any v3
+request. The shared `session_host_observer_v1` plus `turn_stream` pair is not
+notification-only: hosted-subsession routers negotiate it too (current ones also set
+`subsession_router_v1`), so a legacy subsession router remains admitted, and an
+unmarked pair is held conservatively only until its first non-hello frame resolves the
+role. An observer-only SDK
+client negotiating `session_host_observer_v1` alone remains an ordinary client and keeps
+ordinary replay and live delivery. ACP attaches with `turn_stream` alone and stays
+demanding; notification daemons send both. On the internal
 wire, `hello` or `event_replay.capabilities` declares these opt-ins on the authenticated
 connection, and replay negotiation merges with existing caps. Capabilities confer no
 lifecycle or session identity authority.
@@ -2344,7 +2355,7 @@ Configuration completeness, provider-local quarantine, durable desired intent, e
 - `/settings` edits secrets through explicit `keep`, `replace`, or `remove` actions and commits only the selected provider in one CAS batch. An observer or activation failure after the commit is reported as such; the durable save stands.
 - Malformed provider-local values are quarantined for explicit repair while safe sibling providers remain usable; malformed global notification structure remains fail-closed.
 - `GJC_NOTIFICATIONS=0` suppresses automatic managed delivery at startup. Asks, turn content, and idle markers stay out of managed delivery unless you explicitly opt in with [`/notify on`](#local-notify) in that session. `GJC_NOTIFY=off` (`0` or `false`) disables the process's notification controls entirely.
-- A session created or resumed through the SDK lifecycle inherits either setting from the broker and still publishes its identity header (session title, repository, branch, machine name, and session id). A running Telegram daemon sends that header and, where topics are available, opens a topic for the session. Running Slack and Discord daemons open a conversation for opted-out sessions too. Durable provider state stays as it is, and direct provider APIs remain governed by provider effectiveness and their own runtime readiness.
+- A session created or resumed through the SDK lifecycle inherits either setting from the broker. Authenticated SDK clients still receive the identity header live and in replay. Telegram, Slack and Discord daemons skip opted-out sessions, so they do not open topics or conversations for them. Explicit consent applies only to the current transcript, not a copy with the same session ID.
 
 ### Local `/notify`
 
