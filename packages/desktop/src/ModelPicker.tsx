@@ -548,30 +548,41 @@ export function ModelPicker({
 										// A family with nothing selectable inside is marked like its members, so the
 										// dimming starts at the header instead of appearing after a click.
 										const selectable = members.some(profile => profile.available);
+										const label = (
+											<>
+												<strong>{group}</strong>
+												<small>
+													{members.length === 1
+														? t("models.presetGroupCountOne")
+														: t("models.presetGroupCount", { count: members.length })}
+												</small>
+											</>
+										);
 										return (
 											<li
 												className={`preset-group${selectable ? "" : " preset-unavailable"}`}
 												key={group}
 												data-active={holdsActive || undefined}
 											>
-												<Button
-													className="preset-group-head"
-													aria-expanded={expanded}
-													onClick={() => toggleGroup(group)}
-												>
-													<ChevronRight
-														className="disclosure-chevron"
-														size={14}
-														aria-hidden="true"
-														data-open={expanded || undefined}
-													/>
-													<strong>{group}</strong>
-													<small>
-														{members.length === 1
-															? t("models.presetGroupCountOne")
-															: t("models.presetGroupCount", { count: members.length })}
-													</small>
-												</Button>
+												{searchingPresets ? (
+													<div className="preset-group-head" role="heading" aria-level={3}>
+														{label}
+													</div>
+												) : (
+													<Button
+														className="preset-group-head"
+														aria-expanded={expanded}
+														onClick={() => toggleGroup(group)}
+													>
+														<ChevronRight
+															className="disclosure-chevron"
+															size={14}
+															aria-hidden="true"
+															data-open={expanded || undefined}
+														/>
+														{label}
+													</Button>
+												)}
 												{expanded && (
 													<ul
 														className="model-result-list"

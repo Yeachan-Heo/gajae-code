@@ -148,6 +148,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		let unsubscribe: (() => void) | undefined;
 		let failed = false;
 		setReady(false);
+		setLoadError("");
 		setBusy(false);
 		setOpening(false);
 		setError("");
@@ -188,7 +189,6 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 					if (revision.current === version) apply(state);
 					if (read === providerReads.current) setProviders(list);
 					setLoaded(true);
-					setLoadError("");
 					const flow = current.current;
 					if (!resumed.current) {
 						resumed.current = true;
@@ -217,7 +217,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		.join(",")}|${providersRevision}`;
 	readKey.current = key;
 	useEffect(() => {
-		if (!connected || !loaded || readFor.current === key) return;
+		if (!connected || !ready || readFor.current === key) return;
 		readFor.current = key;
 		const scope = generation.current;
 		const read = ++providerReads.current;
@@ -229,7 +229,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 				/* The last list stays; the next settled flow or model change reads again. */
 			},
 		);
-	}, [connected, loaded, key]);
+	}, [connected, ready, key]);
 
 	const named = nameProviders(providers, typedNames);
 	const selectedProvider = selected ? named.find(provider => provider.id === selected) : undefined;
@@ -675,7 +675,7 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 		groups: projectProviders(named, models, auth, owned),
 		flow: visibleFlow(auth, owned),
 		loaded,
-		loadError: loaded ? undefined : loadError || undefined,
+		loadError: loadError || undefined,
 		busy: busy || (loaded && !ready && connected),
 		opening,
 		error,

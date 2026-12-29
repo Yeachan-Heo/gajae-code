@@ -240,6 +240,36 @@ suite("mounted model picker tabs", () => {
 		} finally { await closeComponentFixture(context, page); }
 	});
 
+	test("preset search shows static group counts and restores disclosures across tab switches", async () => {
+		const { context, page } = await fixture();
+		try {
+			await setProfiles(page, [
+				profile("one", "Match one", [], { group: "LIVE" }),
+				profile("two", "Match two", [], { group: "LIVE" }),
+				profile("other", "Other", [], { group: "LIVE" }),
+				profile("local", "Match local", [], { group: "LOCAL", available: false }),
+			]);
+			await open(page);
+			await page.click('.model-tab[id$="-presets-tab"]');
+			await page.click("button.preset-group-head");
+			await page.type(".model-search input", "Match");
+			await page.click('.model-tab[id$="-models-tab"]');
+			await page.click('.model-tab[id$="-presets-tab"]');
+			expect(await page.$$eval('.preset-group-head[role="heading"]', heads =>
+				heads.map(head => [head.querySelector("strong")?.textContent, head.querySelector("small")?.textContent]),
+			)).toEqual([["LIVE", "2 presets"], ["LOCAL", "1 preset"]]);
+			expect(await page.$("button.preset-group-head, .preset-group-head[aria-expanded], .preset-group-head .disclosure-chevron")).toBeNull();
+			expect(await page.$('.preset-group.preset-unavailable [data-profile-id="local"]:disabled')).not.toBeNull();
+			await page.click(".preset-group-head");
+			await page.click(".model-search input", { clickCount: 3 });
+			await page.keyboard.press("Backspace");
+			await page.waitForSelector("button.preset-group-head");
+			expect(await page.$$eval("button.preset-group-head", heads => heads.map(head => head.getAttribute("aria-expanded")))).toEqual(["true", "false"]);
+			expect(await page.$('[data-profile-id="other"]')).not.toBeNull();
+			expect(await page.$('[data-profile-id="local"]')).toBeNull();
+		} finally { await closeComponentFixture(context, page); }
+	}, 30000);
+
 	test("orders preset providers by the terminal's group order and dims the unusable ones", async () => {
 		const { context, page } = await fixture();
 		try {

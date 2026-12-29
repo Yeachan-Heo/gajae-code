@@ -42,7 +42,8 @@ import { ShowcaseSession, ShowcaseSessionNav } from "./ShowcaseSession";
 import { ShowcaseTodo, ShowcaseTodoNav } from "./ShowcaseTodo";
 import { ShowcaseToolCalls, ShowcaseToolCallsNav } from "./ShowcaseToolCalls";
 import { ShowcaseToolCatalog, ShowcaseToolCatalogNav } from "./ShowcaseToolCatalog";
-import { DESKTOP_THEMES } from "./themes";
+import { ThemeOptions } from "./ThemeOptions";
+import { applyTheme, type DesktopThemeId, readThemePreference } from "./themes";
 import { UpdatesPanel } from "./UpdatesPanel";
 import "./styles.css";
 import "./showcase.css";
@@ -1026,14 +1027,6 @@ function FixtureForkPanel() {
 	);
 }
 
-// The settings section renders the shipped tab bar with local fixture state, so the design
-// harness reviews the real contract (ids, aria-controls, keyboard) instead of a mirror.
-const fixtureSettingsThemes = [
-	{ id: "red-claw", label: () => t("showcase.settingsThemeRedClaw") },
-	{ id: "blue-crab", label: () => t("showcase.settingsThemeBlueCrab") },
-	{ id: "codex", label: () => t("showcase.settingsThemeCodex") },
-] as const;
-
 const fixtureUpdateStates = ["available", "unconfigured", "checking", "error", "installed"] as const;
 type UpdateFixture = (typeof fixtureUpdateStates)[number];
 
@@ -1091,13 +1084,17 @@ function FixtureUpdatesPanel() {
 function FixtureSettingsPanels({
 	active,
 	onSaved,
+	onThemeChange,
 	prefix,
 	saved,
+	theme,
 }: {
 	active: SettingsTab;
 	onSaved: () => void;
+	onThemeChange: (id: DesktopThemeId) => void;
 	prefix: string;
 	saved: boolean;
+	theme: DesktopThemeId;
 }) {
 	return (
 		<div className="settings-panels">
@@ -1113,26 +1110,7 @@ function FixtureSettingsPanels({
 					title={t("showcase.settingsThemeTitle")}
 					hint={t("showcase.settingsThemeHint")}
 				>
-					<div className="theme-options" role="radiogroup" aria-label={t("showcase.settingsThemeGroupLabel")}>
-						{fixtureSettingsThemes.map(theme => (
-							<Button
-								key={theme.id}
-								className="theme-option"
-								role="radio"
-								aria-checked={theme.id === "red-claw"}
-								tabIndex={theme.id === "red-claw" ? 0 : -1}
-							>
-								<span
-									className="theme-swatch"
-									aria-hidden="true"
-									style={{
-										background: `linear-gradient(135deg, ${DESKTOP_THEMES[theme.id].accent} 0 55%, ${DESKTOP_THEMES[theme.id].surface} 55% 100%)`,
-									}}
-								/>
-								{theme.label()}
-							</Button>
-						))}
-					</div>
+					<ThemeOptions label={t("showcase.settingsThemeGroupLabel")} theme={theme} onChange={onThemeChange} />
 				</SettingsSection>
 			</div>
 			<div
@@ -1364,6 +1342,11 @@ export default function Showcase() {
 	const [selected, setSelected] = useState("running");
 	const [fixtureTab, setFixtureTab] = useState<SettingsTab>("general");
 	const [fixtureKeySaved, setFixtureKeySaved] = useState(false);
+	const [fixtureTheme, setFixtureTheme] = useState<DesktopThemeId>(readThemePreference);
+	function previewTheme(id: DesktopThemeId) {
+		setFixtureTheme(id);
+		applyTheme(id);
+	}
 	const session: DesktopSession = {
 		id: "showcase",
 		projectId: "fixture",
@@ -1473,6 +1456,17 @@ export default function Showcase() {
 						toolName: "bash",
 						isError: true,
 						text: t("showcase.toolErrorOutput"),
+					}}
+				/>
+				<Message
+					message={{
+						id: "wide-table",
+						role: "assistant",
+						text: [
+							"| 작업 | 상태 | 담당자 | 변경 사항 | 배포 대상 | 다음 단계 |",
+							"| --- | --- | --- | --- | --- | --- |",
+							"| 세션 복원 | 대기 중 | Desktop | 마지막 대화 불러오기 | macOS | 모델 선택 후 다시 시도 |",
+						].join("\n"),
 					}}
 				/>
 				<div id="showcase-message-empty-assistant">
@@ -1816,6 +1810,8 @@ export default function Showcase() {
 					<FixtureSettingsPanels
 						prefix="showcase-settings"
 						active={fixtureTab}
+						theme={fixtureTheme}
+						onThemeChange={previewTheme}
 						saved={fixtureKeySaved}
 						onSaved={() => setFixtureKeySaved(true)}
 					/>
@@ -1823,10 +1819,11 @@ export default function Showcase() {
 				<h3>{t("showcase.settingsTabsNarrowHeading")}</h3>
 				<div className="settings-dialog" style={{ maxWidth: 320 }}>
 					<SettingsTabs prefix="showcase-narrow" active={fixtureTab} onSelect={setFixtureTab} />
-					{/* Both previews share the demo tab and saved flag, so they behave the same. */}
 					<FixtureSettingsPanels
 						prefix="showcase-narrow"
 						active={fixtureTab}
+						theme={fixtureTheme}
+						onThemeChange={previewTheme}
 						saved={fixtureKeySaved}
 						onSaved={() => setFixtureKeySaved(true)}
 					/>

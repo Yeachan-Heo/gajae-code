@@ -265,14 +265,6 @@ function ProviderList(
 			<p className="provider-summary" role="status">
 				{summary}
 			</p>
-			{props.loadError && !props.loaded && (
-				<div className="provider-load-error">
-					<ErrorBanner>{props.loadError}</ErrorBanner>
-					<Button disabled={props.disconnected} onClick={props.onRetryLoad}>
-						{t("providers.retry")}
-					</Button>
-				</div>
-			)}
 			{props.loaded && (
 				<div
 					ref={props.listRef}
@@ -912,6 +904,12 @@ export function ProvidersPanel(props: ProvidersPanelProps) {
 			: null;
 	return (
 		<div className="providers-panel" data-step={tool ? "setup" : selectedRow ? "detail" : "list"}>
+			{props.loadError && !props.disconnected && (
+				<div className="provider-load-error">
+					<ErrorBanner>{props.loadError}</ErrorBanner>
+					<Button onClick={props.onRetryLoad}>{t("providers.retry")}</Button>
+				</div>
+			)}
 			{tool ? (
 				<ToolStep {...props} tool={tool} heading={heading} />
 			) : selectedRow ? (

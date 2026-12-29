@@ -159,15 +159,16 @@ export function Select({
 		setOpen(false);
 	}
 	function handleMenuKeyDown(event: KeyboardEvent<HTMLUListElement>) {
-		const buttons = [...(menu.current?.querySelectorAll<HTMLButtonElement>('[role="option"]:not(:disabled)') ?? [])];
-		const active = document.activeElement;
-		const index = active instanceof HTMLButtonElement ? buttons.indexOf(active) : -1;
-		if (event.key === "Escape") {
-			event.preventDefault();
+		if (event.key === "Escape" || event.key === "Tab") {
+			// Let Tab bubble to the modal trap and traverse natively from the trigger.
+			if (event.key === "Escape") event.preventDefault();
 			setOpen(false);
 			focusTrigger();
 			return;
 		}
+		const buttons = [...(menu.current?.querySelectorAll<HTMLButtonElement>('[role="option"]:not(:disabled)') ?? [])];
+		const active = document.activeElement;
+		const index = active instanceof HTMLButtonElement ? buttons.indexOf(active) : -1;
 		if (event.key === "Enter" || event.key === " ") {
 			if (index < 0) return;
 			event.preventDefault();
@@ -236,6 +237,7 @@ export function Select({
 								type="button"
 								className="button select-option"
 								role="option"
+								tabIndex={-1}
 								aria-selected={option.value === value}
 								title={option.description}
 								onClick={() => {

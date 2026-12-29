@@ -47,11 +47,11 @@ export function SessionWorkPanel({ session, activity, goalPending, goalError, on
 		!activity.error &&
 		!goalError;
 	return (
-		<section className="session-work-panel" aria-labelledby={titleId}>
+		<div className="session-work-panel">
 			<header className="session-work-header">
 				<h2 id={titleId}>{t("panels.sessionWorkTitle")}</h2>
 			</header>
-			<div className="session-work-body">
+			<section className="session-work-body" aria-labelledby={titleId} tabIndex={0}>
 				{empty && <p className="activity-empty">{t("panels.sessionWorkEmpty")}</p>}
 				{hasTasks && <SessionWorkTodos session={session} />}
 				{session.goal && (
@@ -75,7 +75,7 @@ export function SessionWorkPanel({ session, activity, goalPending, goalError, on
 				)}
 				{goalError && <ErrorBanner>{goalError}</ErrorBanner>}
 				{!empty && <ActivityPanel {...activity} embedded hideGoal={Boolean(session.goal)} />}
-			</div>
-		</section>
+			</section>
+		</div>
 	);
 }

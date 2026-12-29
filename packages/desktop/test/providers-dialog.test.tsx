@@ -238,6 +238,58 @@ suite("Providers dialog in the mounted app", () => {
 		}
 	}, 30000);
 
+	test("a rejected reconnect keeps the detail and query, fencing writes until Retry succeeds", async () => {
+		const { context, page } = await fixture();
+		try {
+			// A fatal frame stops the app permanently. Drive the dialog's connection prop instead.
+			await page.addScriptTag({
+				type: "module",
+				content: `
+					import React from '/node_modules/.vite/deps/react.js';
+					import ReactDOM from '/node_modules/.vite/deps/react-dom_client.js';
+					import { ProvidersDialog } from '/src/ProvidersDialog.tsx';
+					const root = ReactDOM.createRoot(document.body.appendChild(document.createElement('div')));
+					const render = connected => root.render(React.createElement(ProvidersDialog, {
+						connected, models: [], onClose: () => root.unmount(),
+					}));
+					window.addEventListener('fixture-connection', event => render(event.detail));
+					render(true);
+				`,
+			});
+			await page.waitForSelector('.provider-row[data-provider-id="openai"]');
+			const search = ".providers-panel .model-search input";
+			await page.type(search, "openai");
+			await page.click('.provider-row[data-provider-id="openai"]');
+			await page.waitForSelector(".provider-key input:enabled");
+			// A nonempty draft makes the save button reflect the write fence, not input validation.
+			const save = '.provider-key button[type="submit"]';
+			await page.type(".provider-key input", "fixture-draft");
+			await page.waitForSelector(`${save}:enabled`);
+			await page.evaluate(() => {
+				window.navigationFixture.holdProviderRequests();
+				window.dispatchEvent(new CustomEvent("fixture-connection", { detail: false }));
+			});
+			await page.waitForSelector(".provider-key input:disabled");
+			await page.evaluate(() => window.dispatchEvent(new CustomEvent("fixture-connection", { detail: true })));
+			await answer(page, "auth.providers", null, { error: "fixture refusal" });
+			await waitDialogText(page, "Could not load the provider list.");
+			expect(await page.$$(".provider-load-error")).toHaveLength(1);
+			expect(await page.$(`${save}:disabled`)).not.toBeNull();
+			await page.click(".provider-load-error button");
+			await page.waitForSelector(".provider-load-error", { hidden: true });
+			expect(await page.$(`${save}:disabled`)).not.toBeNull();
+			await answer(page, "auth.providers", null, { result: fixtureProviders });
+			await page.waitForSelector(`${save}:enabled`);
+			await page.click(".provider-back");
+			await page.waitForSelector(search);
+			expect(await page.$eval(search, node => (node as HTMLInputElement).value)).toBe("openai");
+			expect(await page.$(".provider-load-error")).toBeNull();
+			expect(await sent(page, "auth.providers")).toHaveLength(3);
+		} finally {
+			await context.close();
+		}
+	}, 30000);
+
 	test("resumes a waiting provider warning; Continue answers with the literal confirm and Cancel goes through auth.cancel", async () => {
 		const { context, page } = await fixture();
 		try {

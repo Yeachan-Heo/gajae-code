@@ -36,6 +36,7 @@ interface FixtureData {
 	busy: boolean;
 	keyState: ProviderKeyState | null;
 	loadError?: string;
+	tool?: "import" | "custom";
 }
 type Call = [string, ...(string | null)[]];
 interface Control {
@@ -173,6 +174,7 @@ async function fixture(width = 1000, options: FixtureOptions = {}): Promise<{ co
 							totalModels: data.models.length,
 							loaded: data.loaded,
 							loadError: data.loadError,
+							tool: data.tool,
 							disconnected: data.disconnected,
 							busy: data.busy,
 							query,
@@ -472,6 +474,31 @@ suite("Providers panel interactions", () => {
 			expect(await page.$eval(".provider-blocked", node => node.firstChild?.textContent)).toBe(
 				"A sign-in to Design example browser sign-in is still in progress. Finish or cancel it first.",
 			);
+		} finally {
+			await closeComponentFixture(context, page);
+		}
+	}, 30000);
+
+	test("a retained list and setup steps share one reachable reconnect retry", async () => {
+		const { context, page } = await fixture();
+		try {
+			await set(page, { busy: true, loadError: "Could not load the provider list." });
+			await page.waitForSelector(".provider-load-error");
+			expect(await page.$(".provider-row")).not.toBeNull();
+			await page.click(".provider-load-error button");
+			for (const tool of ["import", "custom"] as const) {
+				await set(page, { tool });
+				await page.waitForFunction(
+					text => document.querySelector(".provider-step h3")?.textContent === text,
+					{},
+					tool === "import" ? "Import existing sign-ins" : "Add a custom provider",
+				);
+				expect(await page.$$(".provider-load-error")).toHaveLength(1);
+				await page.click(".provider-load-error button");
+			}
+			expect(await calls(page)).toEqual([["retry"], ["retry"], ["retry"]]);
+			await set(page, { disconnected: true });
+			await page.waitForSelector(".provider-load-error", { hidden: true });
 		} finally {
 			await closeComponentFixture(context, page);
 		}

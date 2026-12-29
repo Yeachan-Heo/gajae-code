@@ -149,19 +149,17 @@ import { SessionHudPanel } from "./SessionHudPanel";
 import { hasSessionWorkContent, SessionWorkPanel } from "./SessionWorkPanel";
 import { SessionWorkProgress, sessionWorkLabel } from "./SessionWorkProgress";
 import { SettingsSection, type SettingsTab, SettingsTabs, settingsPanelId, settingsTabId } from "./SettingsTabs";
+import { ThemeOptions } from "./ThemeOptions";
 import { ToolCatalogDialog } from "./ToolCatalogDialog";
 import {
 	applyFontSize,
 	applyTheme,
 	clampFontSize,
-	DESKTOP_THEMES,
 	type DesktopThemeId,
 	MAX_FONT_SIZE,
 	MIN_FONT_SIZE,
 	readFontSizePreference,
 	readThemePreference,
-	THEME_IDS,
-	themeLabel,
 	writeFontSizePreference,
 	writeThemePreference,
 } from "./themes";
@@ -3129,7 +3127,10 @@ export default function App() {
 										data-open={collapsed ? undefined : true}
 									/>
 								</Button>
-								<h2 id={`${projectHeadingPrefix}-${encodeURIComponent(item.id)}`} title={item.path}>
+								<h2
+									id={`${projectHeadingPrefix}-${encodeURIComponent(item.id)}`}
+									title={`${item.name} — ${item.path}`}
+								>
 									{item.name}
 								</h2>
 								<Button
@@ -3659,7 +3660,22 @@ export default function App() {
 							>
 								<FileDiff size={15} aria-hidden="true" />
 							</Button>
-
+							<Button
+								disabled={!connected || !writable}
+								aria-label={t("shell.sessionStatus")}
+								title={t("shell.sessionStatus")}
+								onClick={openSessionInfo}
+							>
+								<Gauge size={16} aria-hidden="true" />
+							</Button>
+							<Button
+								disabled={!connected}
+								aria-label={t("shell.conversationActionsMenu")}
+								title={t("shell.conversationActionsMenu")}
+								onClick={() => setDialog("session-actions")}
+							>
+								<MoreHorizontal size={16} aria-hidden="true" />
+							</Button>
 							<Button
 								id={workToggleId}
 								aria-label={sessionWorkLabel(session)}
@@ -3692,22 +3708,6 @@ export default function App() {
 											{activity.activity.sessionState.gates.pending.length}
 										</span>
 									)}
-							</Button>
-							<Button
-								disabled={!connected || !writable}
-								aria-label={t("shell.sessionStatus")}
-								title={t("shell.sessionStatus")}
-								onClick={openSessionInfo}
-							>
-								<Gauge size={16} aria-hidden="true" />
-							</Button>
-							<Button
-								disabled={!connected}
-								aria-label={t("shell.conversationActionsMenu")}
-								title={t("shell.conversationActionsMenu")}
-								onClick={() => setDialog("session-actions")}
-							>
-								<MoreHorizontal size={16} aria-hidden="true" />
 							</Button>
 						</>
 					)}
@@ -4417,55 +4417,14 @@ export default function App() {
 										title={t("shell.theme")}
 										hint={t("shell.themeHint")}
 									>
-										<div
-											className="theme-options"
-											role="radiogroup"
-											aria-label={t("shell.theme")}
-											onKeyDown={event => {
-												const radios = [
-													...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]'),
-												];
-												const index = THEME_IDS.indexOf(theme);
-												const next =
-													event.key === "Home"
-														? 0
-														: event.key === "End"
-															? radios.length - 1
-															: event.key === "ArrowRight" || event.key === "ArrowDown"
-																? (index + 1) % radios.length
-																: event.key === "ArrowLeft" || event.key === "ArrowUp"
-																	? (index - 1 + radios.length) % radios.length
-																	: -1;
-												const target = radios[next];
-												if (!target) return;
-												event.preventDefault();
-												target.focus();
-												target.click();
+										<ThemeOptions
+											label={t("shell.theme")}
+											theme={theme}
+											onChange={id => {
+												setTheme(id);
+												if (!writeThemePreference(id)) setNotice(t("shell.themeSaveFailed"));
 											}}
-										>
-											{THEME_IDS.map(id => (
-												<Button
-													key={id}
-													className="theme-option"
-													role="radio"
-													aria-checked={theme === id}
-													tabIndex={theme === id ? 0 : -1}
-													onClick={() => {
-														setTheme(id);
-														if (!writeThemePreference(id)) setNotice(t("shell.themeSaveFailed"));
-													}}
-												>
-													<span
-														className="theme-swatch"
-														aria-hidden="true"
-														style={{
-															background: `linear-gradient(135deg, ${DESKTOP_THEMES[id].accent} 0 55%, ${DESKTOP_THEMES[id].surface} 55% 100%)`,
-														}}
-													/>
-													{themeLabel(id)}
-												</Button>
-											))}
-										</div>
+										/>
 									</SettingsSection>
 									<SettingsSection id={`${settingsPanelPrefix}-font-size`} title={t("shell.fontSize")}>
 										<div className="font-size-control" role="group" aria-label={t("shell.fontSize")}>

@@ -67,6 +67,39 @@ suite("Session work visuals", () => {
 		}
 	}, 60000);
 
+	test("showcase palette previews stay local and keyboard presses keep legible foregrounds", async () => {
+		const context = await browser.createBrowserContext();
+		try {
+			const page = await context.newPage();
+			await page.goto(`${origin}/?showcase`);
+			const group = "#showcase-settings-tabs .theme-options";
+			const selected = `${group} [aria-checked=true]`;
+			const primary = "#showcase-toolbar .button.primary";
+			await page.waitForSelector(selected);
+			await page.addStyleTag({ content: "* { transition: none !important; }" });
+			await page.mouse.move(1, 1);
+			for (const theme of THEME_IDS) {
+				await page.focus(selected);
+				await page.keyboard.press(theme === THEME_IDS[0] ? "Home" : "ArrowRight");
+				await page.waitForFunction(id => document.documentElement.dataset.theme === id, {}, theme);
+				expect(await page.$eval(selected, node => document.activeElement === node)).toBe(true);
+				await page.focus(primary);
+				await page.keyboard.down("Space");
+				try {
+					expect(await page.$eval(primary, node => node.matches(":active:not(:hover)"))).toBe(true);
+					for (const sample of await page.evaluate(measureContrast, [selected, primary, ".activity-badge"])) {
+						expect(sample.ratio, `${theme} ${sample.selector}`).toBeGreaterThanOrEqual(4.5);
+					}
+				} finally {
+					await page.keyboard.up("Space");
+				}
+			}
+			expect(await page.evaluate(key => localStorage.getItem(key), THEME_STORAGE_KEY)).toBeNull();
+		} finally {
+			await context.close();
+		}
+	}, 30000);
+
 	test("the Session work showcase has a heading, an index link and a visibly selected state", async () => {
 		const context = await browser.createBrowserContext();
 		try {
