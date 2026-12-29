@@ -174,6 +174,32 @@ describe.skipIf(process.platform !== "linux")("hosted artifact attempts", () => 
 		});
 	});
 
+	it("does not attach an earlier commit to a work slot even when all counters reach its end", async () => {
+		const fixture = await issuedFixture();
+		const target = attemptTarget(fixture);
+		const writer = openHostedWorkerPublisher(target);
+		try {
+			const first = writer.publish(target.attemptId, slots);
+			expect(first).toMatchObject({ start: 0, count: 2 });
+			expect(() => writer.publish(target.attemptId, slots)).toThrow("already_exists");
+		} finally {
+			writer.close();
+		}
+		// Deliberately violate exclusive custody: an unrelated reservation lands
+		// exactly at the recorded end, but the ticket still describes [0, 2).
+		expect(await reserveHostedArtifactIds(fixture.target, 2)).toBe(2);
+		expect(hostCount(fixture)).toBe(4);
+		expect(counters(fixture)).toEqual([4, 4]);
+		expect(inspectHostedArtifactAttempt(target)).toMatchObject({ status: "committed", transaction: { start: 0 } });
+		expect(inspectHostedWriterWork({ ...fixture.target, generation: target.generation })).toEqual({
+			status: "located",
+			attemptId: target.attemptId,
+			start: 2,
+			count: 2,
+			inspection: { status: "unknown" },
+		});
+	});
+
 	it("reports unknown and refuses writes for a wrong generation or rolled-back counters", async () => {
 		const fixture = await issuedFixture();
 		const wrong = { ...attemptTarget(fixture), generation: crypto.randomUUID() };
