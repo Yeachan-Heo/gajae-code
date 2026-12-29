@@ -23,8 +23,11 @@ import {
 import { type LaunchWorktreeReservation, reserveLaunchWorktree } from "../../gjc-runtime/launch-worktree-reservation";
 import { readExistingStateForMutation, withWorkflowStateLock } from "../../gjc-runtime/state-writer";
 import {
-	hostSessionStorageProviderBindingMatches,
+	ensureHostSessionStorageIdentity,
+	hostSessionStorageBindingsMatch,
+	loadHostSessionStorage,
 	resolveConfiguredHostSessionStorageModule,
+	resolveCurrentHostSessionStorageIdentity,
 } from "../../session/host-session-storage";
 import { SessionManager } from "../../session/session-manager";
 import type { SessionOwnerHolderSummary } from "../../session/session-ownership";
@@ -6354,6 +6357,16 @@ export class Broker {
 			const port = await this.#transport.start();
 			this.#throwIfStartupAborted();
 			const hostSessionStorage = resolveConfiguredHostSessionStorageModule();
+			if (hostSessionStorage.kind === "trusted") {
+				const loading = loadHostSessionStorage(undefined, { failOnRejected: true });
+				if (loading) {
+					try {
+						ensureHostSessionStorageIdentity(await loading, this.settings.agentDir);
+					} catch {
+						// The store may be unavailable at startup; launches fail closed when it is required.
+					}
+				}
+			}
 			this.discovery = {
 				version: 1,
 				protocolVersion: 3,
@@ -7040,6 +7053,7 @@ export class Broker {
 	async #readLifecycleReplayEndpoint(
 		sessionId: string,
 		configuredHostStorageModule: string | undefined,
+		configuredHostStorageIdentity: string | undefined,
 	): Promise<LifecycleReplayEndpoint | BrokerResponse> {
 		await this.index.refresh();
 		const record = this.index.listSessions().sessions.find(session => session.sessionId === sessionId);
@@ -7048,7 +7062,12 @@ export class Broker {
 			return error("terminal_uncertain", "Session ownership is uncertain and cannot be replayed safely");
 		if (!isSessionAuthorityEligible(record) || !record.live)
 			return error("resource_gone", "session endpoint record is gone");
-		if (!hostSessionStorageProviderBindingMatches(record.hostStorageModule, configuredHostStorageModule))
+		if (
+			!hostSessionStorageBindingsMatch(
+				{ module: record.hostStorageModule, identity: record.hostStorageIdentity },
+				{ module: configuredHostStorageModule, identity: configuredHostStorageIdentity },
+			)
+		)
 			return error(
 				"live_session",
 				"Live session host is bound to a different host session storage provider; close or relaunch it before resuming.",
@@ -7357,6 +7376,7 @@ export class Broker {
 				abortCapability: _abortCapability,
 				closeCapability: _closeCapability,
 				hostStorageModule: _hostStorageModule,
+				hostStorageIdentity: _hostStorageIdentity,
 				...publicSession
 			} = session;
 			const incarnation = endpointIncarnation(session, session.sessionId);
@@ -7971,9 +7991,14 @@ export class Broker {
 								"invalid_input",
 								"A host-supplied session store supports create and resume, not fork.",
 							);
+						const configuredHostStorageIdentity =
+							configuredHostStorageModule === undefined
+								? undefined
+								: await resolveCurrentHostSessionStorageIdentity(this.settings.agentDir);
 						const refreshed = await this.#readLifecycleReplayEndpoint(
 							replaySessionId,
 							configuredHostStorageModule,
+							configuredHostStorageIdentity,
 						);
 						if (isBrokerResponse(refreshed)) return refreshed;
 						if (refreshed.endpointIncarnation !== replayIncarnation)

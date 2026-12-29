@@ -44,7 +44,10 @@ import { clearContextForCommand } from "../../session/context-clear";
 import { isQueuedSubmissionUncertainError } from "../../session/internal/prompt-ingress-refusal";
 import { RESPONSE_LANGUAGE_REMINDER_TYPE } from "../../session/response-language";
 import type { SdkRunCapability } from "../../session/sdk-run-capability";
-import { hostStorageModuleForSessionManager } from "../../session/session-manager";
+import {
+	hostStorageIdentityForSessionManager,
+	hostStorageModuleForSessionManager,
+} from "../../session/session-manager";
 import {
 	boundTerminalRetentionState,
 	findOwnedRegistrationsForTurn,
@@ -5625,6 +5628,7 @@ export async function reattestMasterSessionIdentity(input: {
 	pid: number;
 	processIncarnation: string | undefined;
 	hostStorageModule?: string;
+	hostStorageIdentity?: string;
 }): Promise<MasterRoleAttestationV2 | undefined> {
 	const masterRole = masterDirectAttestation(input);
 	if (!masterRole) return undefined;
@@ -5649,6 +5653,7 @@ export async function reattestMasterSessionIdentity(input: {
 			pid: input.pid,
 			processIncarnation: input.processIncarnation,
 			...(input.hostStorageModule === undefined ? {} : { hostStorageModule: input.hostStorageModule }),
+			...(input.hostStorageIdentity === undefined ? {} : { hostStorageIdentity: input.hostStorageIdentity }),
 			...(input.ephemeral ? { ephemeral: true } : {}),
 			masterRole,
 		});
@@ -9068,6 +9073,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 						pid: process.pid,
 						processIncarnation: effectiveIncarnation,
 						hostStorageModule: hostStorageModuleForSessionManager(ctx.sessionManager),
+						hostStorageIdentity: hostStorageIdentityForSessionManager(ctx.sessionManager),
 					});
 					if (brokerRecoveryStopped) return;
 					let brokerRegistrationEvent: SessionIndexEvent | undefined;
@@ -9108,6 +9114,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								...(hostStorageModuleForSessionManager(ctx.sessionManager) === undefined
 									? {}
 									: { hostStorageModule: hostStorageModuleForSessionManager(ctx.sessionManager) }),
+								...(hostStorageIdentityForSessionManager(ctx.sessionManager) === undefined
+									? {}
+									: { hostStorageIdentity: hostStorageIdentityForSessionManager(ctx.sessionManager) }),
 								...(ctx.sessionManager.isFilesystemConfined?.() === true
 									? { filesystemScope: "cwd" as const }
 									: {}),
@@ -9150,6 +9159,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								...(expected.hostStorageModule === undefined
 									? {}
 									: { hostStorageModule: expected.hostStorageModule }),
+								...(expected.hostStorageIdentity === undefined
+									? {}
+									: { hostStorageIdentity: expected.hostStorageIdentity }),
 								...(expected.filesystemScope === undefined
 									? {}
 									: { filesystemScope: expected.filesystemScope }),

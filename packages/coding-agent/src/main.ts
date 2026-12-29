@@ -137,6 +137,7 @@ import {
 } from "./session/session-confinement";
 import { checkSessionHandover, handOverSession, type SessionHandoverWaitOptions } from "./session/session-handover";
 import {
+	hostStorageIdentityForSessionManager,
 	hostStorageModuleForSessionManager,
 	resolveResumableSession,
 	SESSION_OVERSIZED_RECOVERY_MESSAGE,
@@ -2450,6 +2451,9 @@ export async function registerDirectSession(
 				...(hostStorageModuleForSessionManager(activeManager) === undefined
 					? {}
 					: { hostStorageModule: hostStorageModuleForSessionManager(activeManager) }),
+				...(hostStorageIdentityForSessionManager(activeManager) === undefined
+					? {}
+					: { hostStorageIdentity: hostStorageIdentityForSessionManager(activeManager) }),
 				...(directSessionIncarnation ? { processIncarnation: directSessionIncarnation } : {}),
 				...(dependencies.masterRole && directSessionIncarnation
 					? {

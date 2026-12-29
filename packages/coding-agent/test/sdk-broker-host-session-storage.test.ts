@@ -25,10 +25,12 @@ import { runTail } from "../src/sdk/cli/session-cli";
 import { SdkClient } from "../src/sdk/client";
 import { lifecycleFingerprint, lifecycleRequestIdentity } from "../src/sdk/client/lifecycle-fingerprint";
 import {
+	ensureHostSessionStorageIdentity,
 	HOST_SESSION_STORAGE_MODULE_ENV,
 	hostStorageProbePath,
 	loadHostSessionStorage,
 	resetHostSessionStorageForTests,
+	resolveCurrentHostSessionStorageIdentity,
 } from "../src/session/host-session-storage";
 import { CONFINE_LIFECYCLE_HOST_ERROR, SessionManager } from "../src/session/session-manager";
 import { FileSessionStorage, type SessionStorage } from "../src/session/session-storage";
@@ -153,9 +155,15 @@ async function registerLiveHostRow(
 		root: string;
 		sessionId: string;
 		hostStorageModule?: string;
+		hostStorageIdentity?: string;
 		heartbeatTs?: number;
 	},
 ): Promise<void> {
+	const hostStorageIdentity =
+		input.hostStorageIdentity ??
+		(input.hostStorageModule === undefined
+			? undefined
+			: await resolveCurrentHostSessionStorageIdentity(path.join(input.root, "agent")));
 	const stateRoot = path.join(input.root, ".gjc", "state");
 	const endpointPath = path.join(stateRoot, "sdk", `${input.sessionId}.json`);
 	await fs.mkdir(path.dirname(endpointPath), { recursive: true });
@@ -177,6 +185,7 @@ async function registerLiveHostRow(
 		pid: process.pid,
 		endpointMtimeMs: (await fs.stat(endpointPath)).mtimeMs,
 		...(input.hostStorageModule === undefined ? {} : { hostStorageModule: input.hostStorageModule }),
+		...(hostStorageIdentity === undefined ? {} : { hostStorageIdentity }),
 	});
 	await broker.index.append({
 		type: "host_heartbeat",
@@ -185,6 +194,7 @@ async function registerLiveHostRow(
 		endpointGeneration: 1,
 		pid: process.pid,
 		...(input.hostStorageModule === undefined ? {} : { hostStorageModule: input.hostStorageModule }),
+		...(hostStorageIdentity === undefined ? {} : { hostStorageIdentity }),
 		...(input.heartbeatTs === undefined ? {} : { ts: input.heartbeatTs }),
 	});
 }
@@ -924,6 +934,59 @@ describe("broker session.resume with a host-supplied session store", () => {
 		expect(launch).not.toHaveBeenCalled();
 	}, 60_000);
 
+	it("refuses to reuse a live host whose effective store identity differs behind the same module path", async () => {
+		const { root, agentDir, vault, broker } = await fixture(vaultModule);
+		const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, "backend A live host");
+		const identityA = await resolveCurrentHostSessionStorageIdentity(agentDir);
+		if (!identityA) throw new Error("Expected the configured store identity marker");
+		await registerLiveHostRow(broker, {
+			root,
+			sessionId,
+			hostStorageModule: vaultModule,
+			hostStorageIdentity: identityA,
+		});
+		// A restarted broker resolves the unchanged module path to backend B. B carries a
+		// matching transcript copy that would pass broker-side validation, but a distinct
+		// effective-store identity.
+		const backendBVault = path.join(root, "vault-b");
+		const sessionsRoot = path.join(agentDir, "sessions");
+		const relativeTranscript = path.relative(sessionsRoot, sessionPath);
+		await fs.mkdir(path.dirname(path.join(backendBVault, relativeTranscript)), { recursive: true });
+		await fs.copyFile(path.join(vault, relativeTranscript), path.join(backendBVault, relativeTranscript));
+		const previousVault = process.env.GJC_TEST_VAULT_DIR;
+		const launch = vi.fn(() => {
+			throw new Error("identity-mismatched live host must not be reused or relaunched");
+		});
+		await broker.stop();
+		const fresh = new Broker({ agentDir });
+		cleanups.push(async () => {
+			await fresh.stop();
+		});
+		try {
+			process.env.GJC_TEST_VAULT_DIR = backendBVault;
+			resetHostSessionStorageForTests();
+			await fresh.start();
+			setLifecycleCommandResolverForTest(fresh, launch);
+			const backendBStorage = await loadHostSessionStorage(undefined, { failOnRejected: true });
+			if (!backendBStorage) throw new Error("Expected the configured host store to load");
+			const identityB = ensureHostSessionStorageIdentity(backendBStorage, agentDir);
+			expect(identityB).toBeDefined();
+			expect(identityB).not.toBe(identityA);
+			const response = await fresh.handleRequest(
+				"session.resume",
+				{ cwd: root, sessionId, sessionPath, readinessTimeoutMs: 60_000 },
+				"live-provider-backend-identity",
+			);
+			expect(response).toMatchObject({ ok: false, error: { code: "live_session" } });
+			expect(JSON.stringify(response)).not.toContain("legacy-host-token");
+			expect(launch).not.toHaveBeenCalled();
+		} finally {
+			if (previousVault === undefined) delete process.env.GJC_TEST_VAULT_DIR;
+			else process.env.GJC_TEST_VAULT_DIR = previousVault;
+			resetHostSessionStorageForTests();
+		}
+	}, 60_000);
+
 	it("persists a broker-created host session through the store and resumes it by id", async () => {
 		const { root, agentDir, vault, broker } = await fixture(vaultModule);
 		const answer = "vault provider answer";
@@ -966,6 +1029,7 @@ describe("broker session.resume with a host-supplied session store", () => {
 		expect(broker.index.listSessions().sessions.find(row => row.sessionId === sessionId)).toMatchObject({
 			live: true,
 			hostStorageModule: vaultModule,
+			hostStorageIdentity: expect.any(String),
 		});
 		const first = await SdkClient.connect(endpoint.url, endpoint.token, { timeoutMs: 30_000, reconnectAttempts: 0 });
 		try {

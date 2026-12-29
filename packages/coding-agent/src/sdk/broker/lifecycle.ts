@@ -50,12 +50,15 @@ import {
 	GJC_COORDINATOR_SIDECAR_SIGNING_KEY_ENV,
 } from "../../gjc-runtime/session-state-sidecar";
 import {
+	ensureHostSessionStorageIdentity,
+	hostSessionStorageBindingsMatch,
 	hostSessionStorageProviderBindingMatches,
 	hostStorageProbePath,
 	isValidHostSessionStorageModuleSpecifier,
 	isValidHostStorageProbeToken,
 	loadHostSessionStorage,
 	resolveConfiguredHostSessionStorageModule,
+	resolveCurrentHostSessionStorageIdentity,
 } from "../../session/host-session-storage";
 import {
 	artifactTreePayloadAbsent,
@@ -1458,6 +1461,7 @@ type LiveResumeRecord = {
 	processIncarnation?: string;
 	hostIncarnation?: string;
 	hostStorageModule?: string;
+	hostStorageIdentity?: string;
 	live: boolean;
 	ambiguous: boolean;
 };
@@ -1515,6 +1519,7 @@ function sameLiveResumeRecord(expected: LiveResumeRecord, current: LiveResumeRec
 		(current.hostIncarnation ?? current.processIncarnation) ===
 			(expected.hostIncarnation ?? expected.processIncarnation) &&
 		current.hostStorageModule === expected.hostStorageModule &&
+		current.hostStorageIdentity === expected.hostStorageIdentity &&
 		sameResumeLocator(current, expected.locator.cwd, expected.locator.stateRoot)
 	);
 }
@@ -2321,6 +2326,7 @@ export async function prepareSpawnChildHostLaunchWithHostStorageProbe(
 		if (loading) {
 			try {
 				const storage = await loading;
+				ensureHostSessionStorageIdentity(storage, broker.settings.agentDir);
 				const probePath = hostStorageProbePath(broker.settings.agentDir, childId, token);
 				storage.writeTextSync(probePath, token);
 				hostStorageProbeCleanup = () => {
@@ -8563,7 +8569,16 @@ async function executeLifecycleResponse(
 				} catch (error) {
 					return fail("invalid_input", error instanceof Error ? error.message : String(error));
 				}
-				if (!hostSessionStorageProviderBindingMatches(existing.hostStorageModule, configuredHostStorageModule))
+				const configuredHostStorageIdentity =
+					configuredHostStorageModule === undefined
+						? undefined
+						: await resolveCurrentHostSessionStorageIdentity(broker.settings.agentDir);
+				if (
+					!hostSessionStorageBindingsMatch(
+						{ module: existing.hostStorageModule, identity: existing.hostStorageIdentity },
+						{ module: configuredHostStorageModule, identity: configuredHostStorageIdentity },
+					)
+				)
 					return fail(
 						"live_session",
 						"Live session host is bound to a different host session storage provider; close or relaunch it before resuming.",
@@ -8932,6 +8947,7 @@ async function executeLifecycleResponse(
 				if (loading) {
 					try {
 						const storage = await loading;
+						ensureHostSessionStorageIdentity(storage, broker.settings.agentDir);
 						const probePath = hostStorageProbePath(broker.settings.agentDir, launch.id, token);
 						storage.writeTextSync(probePath, token);
 						hostStorageProbeCleanup = () => {

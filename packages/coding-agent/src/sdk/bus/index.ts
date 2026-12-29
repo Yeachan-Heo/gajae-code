@@ -77,7 +77,10 @@ import type { BtwTextExchange } from "../../session/btw-contract";
 import type { ClientBridge } from "../../session/client-bridge";
 import { attestHostAskAnswerSource } from "../../session/internal/ask-source-attestation";
 import { isQueuedSubmissionUncertainError } from "../../session/internal/prompt-ingress-refusal";
-import { hostStorageModuleForSessionManager } from "../../session/session-manager";
+import {
+	hostStorageIdentityForSessionManager,
+	hostStorageModuleForSessionManager,
+} from "../../session/session-manager";
 import {
 	createSessionWorkLease,
 	type SessionWorkLease,
@@ -10406,6 +10409,7 @@ export function createNotificationsExtension(
 						pid: process.pid,
 						processIncarnation: hostProcessIncarnation,
 						hostStorageModule: hostStorageModuleForSessionManager(ctx.sessionManager),
+						hostStorageIdentity: hostStorageIdentityForSessionManager(ctx.sessionManager),
 					});
 					throwIfLifecycleStopped();
 					await host.registerWithBroker({
@@ -10436,6 +10440,9 @@ export function createNotificationsExtension(
 								...(hostStorageModuleForSessionManager(ctx.sessionManager) === undefined
 									? {}
 									: { hostStorageModule: hostStorageModuleForSessionManager(ctx.sessionManager) }),
+								...(hostStorageIdentityForSessionManager(ctx.sessionManager) === undefined
+									? {}
+									: { hostStorageIdentity: hostStorageIdentityForSessionManager(ctx.sessionManager) }),
 								...(masterRole ? { masterRole } : {}),
 								...(options.ephemeral ? { ephemeral: true } : {}),
 								...(lifecycleRequestId ? { lifecycleRequestId } : {}),
@@ -10466,6 +10473,9 @@ export function createNotificationsExtension(
 								...(expected.hostStorageModule === undefined
 									? {}
 									: { hostStorageModule: expected.hostStorageModule }),
+								...(expected.hostStorageIdentity === undefined
+									? {}
+									: { hostStorageIdentity: expected.hostStorageIdentity }),
 								activity: input.activity,
 								ts: input.activity.at,
 							});

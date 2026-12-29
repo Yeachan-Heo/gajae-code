@@ -187,7 +187,10 @@ import {
 	resolveTextBlobSync,
 	sweepResidentCacheRoot,
 } from "./blob-store";
-import { hostSessionStorageModuleIdentityFor } from "./host-session-storage";
+import {
+	ensureHostSessionStorageIdentityForSessionsDir,
+	hostSessionStorageModuleIdentityFor,
+} from "./host-session-storage";
 import { openVerifiedArtifactById } from "./internal/artifact-reader";
 import {
 	BOUNDED_FIRST_OPEN_MAX_LINE_BYTES,
@@ -3521,6 +3524,7 @@ function cloneAndFreezeSnapshot<T>(value: T): T {
 }
 
 const sessionHostStorageModules = new WeakMap<object, string>();
+const sessionHostStorageIdentities = new WeakMap<object, string>();
 
 /**
  * Module identity of the host-supplied store owning a manager's transcripts, if any.
@@ -3528,6 +3532,14 @@ const sessionHostStorageModules = new WeakMap<object, string>();
  */
 export function hostStorageModuleForSessionManager(value: unknown): string | undefined {
 	return value !== null && typeof value === "object" ? sessionHostStorageModules.get(value) : undefined;
+}
+
+/**
+ * Stable effective-store identity of the host-supplied store backing a manager's transcripts.
+ * Works for both the concrete manager and its immutable read-only facade.
+ */
+export function hostStorageIdentityForSessionManager(value: unknown): string | undefined {
+	return value !== null && typeof value === "object" ? sessionHostStorageIdentities.get(value) : undefined;
 }
 
 /** Creates an immutable facade that never exposes SessionManager mutation authority. */
@@ -3563,6 +3575,8 @@ export function createReadonlySessionManager(manager: SessionManager): ReadonlyS
 	readonlySessionArtifactCapabilities.set(facade, sessionArtifactCapability(manager)!);
 	const hostStorageModule = sessionHostStorageModules.get(manager);
 	if (hostStorageModule !== undefined) sessionHostStorageModules.set(facade, hostStorageModule);
+	const hostStorageIdentity = sessionHostStorageIdentities.get(manager);
+	if (hostStorageIdentity !== undefined) sessionHostStorageIdentities.set(facade, hostStorageIdentity);
 	return facade;
 }
 
@@ -10094,7 +10108,11 @@ export class SessionManager {
 		if (filesystemScope) assertConfinementSupported();
 		this.#expectedConfinedRoot = expectedConfinedRoot;
 		const hostStorageModule = hostSessionStorageModuleIdentityFor(storage);
-		if (hostStorageModule !== undefined) sessionHostStorageModules.set(this, hostStorageModule);
+		if (hostStorageModule !== undefined) {
+			sessionHostStorageModules.set(this, hostStorageModule);
+			const hostStorageIdentity = ensureHostSessionStorageIdentityForSessionsDir(storage, sessionDir);
+			if (hostStorageIdentity !== undefined) sessionHostStorageIdentities.set(this, hostStorageIdentity);
+		}
 		this.#ownershipClaims = new SessionClaimSet(persist ? ownership : "exempt", sessionId =>
 			sessionId === this.#sessionId ? this.#sessionFile : undefined,
 		);

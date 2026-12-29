@@ -189,6 +189,11 @@ export interface SessionIndexEvent {
 	 * Absent means the default file store or a registration predating provider binding.
 	 */
 	hostStorageModule?: string;
+	/**
+	 * Effective-store identity marker read from the host's configured store at registration.
+	 * Broker-private: never returned by session list or any SDK response.
+	 */
+	hostStorageIdentity?: string;
 	/** Present on host_heartbeat checkpoints (C2). */
 	activity?: SessionActivity;
 	masterRole?: MasterRoleAttestationV2;
@@ -223,6 +228,8 @@ export interface IndexedSession {
 	hostIncarnation?: string;
 	/** Normalized host session-storage module bound to this host; absent for the default file store. */
 	hostStorageModule?: string;
+	/** Broker-private effective-store identity bound to this live host's transcripts. */
+	hostStorageIdentity?: string;
 	identityProvenance: SessionIdentityProvenance;
 	activity?: SessionActivity;
 	/** Wall-clock timestamp of the latest admitted heartbeat, when one exists. */
@@ -711,6 +718,9 @@ function projectIdentity(
 	const registrationHostStorageModule = state.registration
 		? state.registration.hostStorageModule
 		: latest.hostStorageModule;
+	const registrationHostStorageIdentity = state.registration
+		? state.registration.hostStorageIdentity
+		: latest.hostStorageIdentity;
 	// OS incarnation probes are never taken while the machine-global index lock is
 	// held (#4544): callers that already probed pass the observation in, and
 	// unlocked callers probe directly. On Windows a probe can spawn powershell.exe
@@ -744,6 +754,9 @@ function projectIdentity(
 		hostIncarnation: latest.hostIncarnation,
 		masterRole: latest.masterRole,
 		...(registrationHostStorageModule === undefined ? {} : { hostStorageModule: registrationHostStorageModule }),
+		...(registrationHostStorageIdentity === undefined
+			? {}
+			: { hostStorageIdentity: registrationHostStorageIdentity }),
 		identityProvenance: recordedIncarnation === undefined ? "legacy" : "composite",
 		...(latest.filesystemScope === "cwd" || state.registration?.filesystemScope === "cwd"
 			? { filesystemScope: "cwd" as const }
@@ -3608,6 +3621,7 @@ export class SessionIndex {
 							...(row.masterRole === undefined ? {} : { masterRole: row.masterRole }),
 							...(row.filesystemScope === undefined ? {} : { filesystemScope: row.filesystemScope }),
 							...(row.hostStorageModule === undefined ? {} : { hostStorageModule: row.hostStorageModule }),
+							...(row.hostStorageIdentity === undefined ? {} : { hostStorageIdentity: row.hostStorageIdentity }),
 							// Preserve the host's last observed activity state while this
 							// broker-owned heartbeat only renews liveness. A live idle host
 							// must not be rewritten as active merely because its pid is alive.
@@ -3701,6 +3715,7 @@ export class SessionIndex {
 					hostIncarnation: event.hostIncarnation,
 					masterRole: event.masterRole,
 					...(event.hostStorageModule === undefined ? {} : { hostStorageModule: event.hostStorageModule }),
+					...(event.hostStorageIdentity === undefined ? {} : { hostStorageIdentity: event.hostStorageIdentity }),
 					...(event.ephemeral ? { ephemeral: true } : {}),
 					...(event.filesystemScope === undefined ? {} : { filesystemScope: event.filesystemScope }),
 					identityProvenance: event.hostIncarnation === undefined ? "legacy" : "composite",

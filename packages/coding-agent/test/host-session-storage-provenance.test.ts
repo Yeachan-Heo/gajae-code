@@ -10,6 +10,7 @@ import { pathToFileURL } from "node:url";
 import { directoryCaseSensitive } from "@gajae-code/natives";
 import { brokerSpawnEnvironmentForTest } from "../src/sdk/broker/ensure";
 import {
+	hostSessionStorageBindingsMatch,
 	hostSessionStorageModuleSpecifiersMatch,
 	hostSessionStorageProviderBindingMatches,
 	isValidHostSessionStorageModuleSpecifier,
@@ -299,6 +300,31 @@ describe("host session storage module specifier matching", () => {
 		expect(withPlatform("win32", () => hostSessionStorageProviderBindingMatches(other, file))).toBe(false);
 		expect(withPlatform("darwin", () => hostSessionStorageProviderBindingMatches(alias, file))).toBe(false);
 		expect(withPlatform("darwin", () => hostSessionStorageProviderBindingMatches(other, file))).toBe(false);
+		// A live host must match the configured effective store, not only the module path.
+		expect(
+			hostSessionStorageBindingsMatch(
+				{ module: undefined, identity: undefined },
+				{ module: undefined, identity: undefined },
+			),
+		).toBe(true);
+		expect(
+			hostSessionStorageBindingsMatch({ module: file, identity: "store-a" }, { module: file, identity: "store-a" }),
+		).toBe(true);
+		expect(
+			hostSessionStorageBindingsMatch({ module: file, identity: "store-a" }, { module: file, identity: "store-b" }),
+		).toBe(false);
+		expect(
+			hostSessionStorageBindingsMatch({ module: file, identity: undefined }, { module: file, identity: "store-a" }),
+		).toBe(false);
+		expect(
+			hostSessionStorageBindingsMatch({ module: file, identity: "store-a" }, { module: file, identity: undefined }),
+		).toBe(false);
+		expect(
+			hostSessionStorageBindingsMatch(
+				{ module: file, identity: "store-a" },
+				{ module: undefined, identity: undefined },
+			),
+		).toBe(false);
 	});
 
 	it.skipIf(process.platform !== "win32")(

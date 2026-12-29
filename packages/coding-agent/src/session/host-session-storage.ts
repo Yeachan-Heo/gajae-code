@@ -13,6 +13,7 @@
  * loaded, or that returns something that is not a `HostSessionStorage`, is an error: the host never
  * falls back to plaintext file storage when a store was asked for.
  */
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -43,6 +44,79 @@ export function isValidHostStorageProbeToken(value: unknown): value is string {
  */
 export function hostStorageProbePath(agentDir: string, sessionId: string, token: string): string {
 	return path.join(path.resolve(agentDir, "sessions"), `.gjc-host-store-probe-${sessionId}-${token}`);
+}
+
+const HOST_STORAGE_IDENTITY_FILE = ".gjc-host-store-identity";
+
+/**
+ * Stable effective-store identity marker written through the configured host store. Two
+ * processes bound to the same backend read the same marker; a restarted broker whose module
+ * path now resolves to another backend reads a different marker (or none).
+ */
+export function hostStorageIdentityPath(agentDir: string): string {
+	return hostStorageIdentityPathForSessionsDir(path.join(path.resolve(agentDir), "sessions"));
+}
+
+export function hostStorageIdentityPathForSessionsDir(sessionsDir: string): string {
+	return path.join(path.resolve(sessionsDir), HOST_STORAGE_IDENTITY_FILE);
+}
+
+function normalizeHostStorageIdentity(value: string | undefined): string | undefined {
+	const trimmed = value?.trim();
+	return trimmed !== undefined && isValidHostStorageProbeToken(trimmed) ? trimmed : undefined;
+}
+
+export function readHostSessionStorageIdentity(
+	storage: Pick<SessionStorage, "readTextSync">,
+	agentDir: string,
+): string | undefined {
+	return readHostSessionStorageIdentityForPath(storage, hostStorageIdentityPath(agentDir));
+}
+
+export function readHostSessionStorageIdentityForSessionsDir(
+	storage: Pick<SessionStorage, "readTextSync">,
+	sessionsDir: string,
+): string | undefined {
+	return readHostSessionStorageIdentityForPath(storage, hostStorageIdentityPathForSessionsDir(sessionsDir));
+}
+
+function readHostSessionStorageIdentityForPath(
+	storage: Pick<SessionStorage, "readTextSync">,
+	identityPath: string,
+): string | undefined {
+	try {
+		return normalizeHostStorageIdentity(storage.readTextSync(identityPath));
+	} catch {
+		return undefined;
+	}
+}
+
+export function ensureHostSessionStorageIdentity(
+	storage: Pick<SessionStorage, "readTextSync" | "writeTextSync">,
+	agentDir: string,
+): string | undefined {
+	return ensureHostSessionStorageIdentityForPath(storage, hostStorageIdentityPath(agentDir));
+}
+
+export function ensureHostSessionStorageIdentityForSessionsDir(
+	storage: Pick<SessionStorage, "readTextSync" | "writeTextSync">,
+	sessionsDir: string,
+): string | undefined {
+	return ensureHostSessionStorageIdentityForPath(storage, hostStorageIdentityPathForSessionsDir(sessionsDir));
+}
+
+function ensureHostSessionStorageIdentityForPath(
+	storage: Pick<SessionStorage, "readTextSync" | "writeTextSync">,
+	identityPath: string,
+): string | undefined {
+	const existing = readHostSessionStorageIdentityForPath(storage, identityPath);
+	if (existing !== undefined) return existing;
+	try {
+		storage.writeTextSync(identityPath, randomUUID());
+	} catch {
+		return undefined;
+	}
+	return readHostSessionStorageIdentityForPath(storage, identityPath);
 }
 
 /**
@@ -305,6 +379,27 @@ export function hostSessionStorageProviderBindingMatches(
 	return hostSessionStorageModuleSpecifiersMatch(bound, configured);
 }
 
+export interface HostSessionStorageBinding {
+	module: string | undefined;
+	identity: string | undefined;
+}
+
+/**
+ * Whether a persisted host binding names the configured provider AND the same effective store.
+ * Module equality alone cannot attest that a surviving host writes to the backend this broker
+ * currently reads, so both sides must carry the store-embedded identity marker.
+ */
+export function hostSessionStorageBindingsMatch(
+	bound: HostSessionStorageBinding,
+	configured: HostSessionStorageBinding,
+): boolean {
+	if (configured.module === undefined)
+		return bound.module === undefined && bound.identity === undefined && configured.identity === undefined;
+	if (bound.module === undefined || bound.identity === undefined || configured.identity === undefined) return false;
+	if (bound.identity !== configured.identity) return false;
+	return hostSessionStorageModuleSpecifiersMatch(bound.module, configured.module);
+}
+
 export function isValidHostSessionStorageModuleSpecifier(specifier: unknown): specifier is string {
 	if (typeof specifier !== "string" || specifier.length === 0) return false;
 	try {
@@ -428,4 +523,18 @@ export function loadHostSessionStorage(
 		return undefined;
 	}
 	return loadHostSessionStorageSpecifier(resolution.specifier);
+}
+
+/**
+ * Effective-store identity of the currently configured host store in the broker process, or
+ * undefined when no host store is configured or its backend cannot be read.
+ */
+export async function resolveCurrentHostSessionStorageIdentity(agentDir: string): Promise<string | undefined> {
+	const loading = loadHostSessionStorage(undefined, { failOnRejected: true });
+	if (!loading) return undefined;
+	try {
+		return readHostSessionStorageIdentity(await loading, agentDir);
+	} catch {
+		return undefined;
+	}
 }
