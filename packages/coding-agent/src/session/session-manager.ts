@@ -417,6 +417,7 @@ import {
 } from "./session-storage";
 import { parseFirstJsonlLine } from "./session-transcript-header";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
+import { retryTranscriptAppendAfterSharingViolation } from "./transcript-append-lock-retry";
 
 function isUnderProjectGjc(cwd: string, targetPath: string): boolean {
 	const relative = path.relative(path.join(path.resolve(cwd), ".gjc"), path.resolve(targetPath));
@@ -24332,6 +24333,28 @@ export class SessionManager {
 		return this.#appendMessageWithId(message, this.#generateEntryId(), options);
 	}
 
+	/**
+	 * Retry a canonical append refused by a path-free Windows sharing violation, once per
+	 * scheduled delay, while the transcript still matches the identity expected before the
+	 * refused attempt. Every retry forwards the same options; another writer's change or any
+	 * other refusal propagates unchanged.
+	 */
+	async retryAppendMessageAfterTranscriptLock(
+		message: Parameters<SessionManager["appendMessage"]>[0],
+		options: Pick<SessionMessageEntry, "thinkingPrefixProvenance"> | undefined,
+		refusal: unknown,
+	): Promise<string> {
+		const expectedIdentity =
+			this.destination.kind === "managed" && this.#managedPersistExpectedIdentity
+				? { ...this.#managedPersistExpectedIdentity }
+				: undefined;
+		return retryTranscriptAppendAfterSharingViolation(
+			refusal,
+			() => this.appendMessage(message, options),
+			() => this.#managedTranscriptMatchesExpectedIdentity(expectedIdentity),
+		);
+	}
+
 	#appendMessageWithId(
 		message: Parameters<SessionManager["appendMessage"]>[0],
 		id: string,
@@ -24387,6 +24410,24 @@ export class SessionManager {
 			}
 		}
 		return entry.id;
+	}
+
+	#managedTranscriptMatchesExpectedIdentity(expected: ManagedFileIdentity | undefined): boolean {
+		if (this.destination.kind !== "managed" || !this.#sessionFile || !expected?.sha256) return false;
+		try {
+			const store = this.#managedTranscriptStore(this.#sessionFile);
+			const bounded = store.captureBoundedAppendExpectation(path.basename(this.#sessionFile));
+			return (
+				bounded !== undefined &&
+				bounded.dev === expected.dev.toString() &&
+				bounded.ino === expected.ino.toString() &&
+				bounded.nlink === expected.nlink.toString() &&
+				bounded.size === String(expected.size) &&
+				bounded.sha256 === expected.sha256
+			);
+		} catch {
+			return false;
+		}
 	}
 
 	/**

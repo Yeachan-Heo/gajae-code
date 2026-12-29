@@ -767,6 +767,7 @@ import {
 	wrapUntrustedContent,
 } from "./messages";
 import { operatorErrorMessage } from "./operator-error-message";
+import { isPathFreeSharingViolationRefusal } from "./passing-refusal";
 import { isLegacyProviderSafetyStopMessage } from "./provider-safety-stop";
 import { isHiddenUserCompanion, isUserAuthoredQueuedMessage } from "./queued-messages";
 import type { SessionRecapAppendResult, SessionRecapInput } from "./recap";
@@ -11795,10 +11796,18 @@ export class AgentSession {
 							? ("durable-v1" as const)
 							: undefined;
 					this.#requestThinkingPrefixDurable = false;
-					const appendedEntryId = this.sessionManager.appendMessage(
-						event.message,
-						thinkingPrefixProvenance ? { thinkingPrefixProvenance } : undefined,
-					);
+					const appendOptions = thinkingPrefixProvenance ? { thinkingPrefixProvenance } : undefined;
+					let appendedEntryId: string;
+					try {
+						appendedEntryId = this.sessionManager.appendMessage(event.message, appendOptions);
+					} catch (error) {
+						if (!isPathFreeSharingViolationRefusal(error)) throw error;
+						appendedEntryId = await this.sessionManager.retryAppendMessageAfterTranscriptLock(
+							event.message,
+							appendOptions,
+							error,
+						);
+					}
 					if (event.message.role === "user") this.#noteSessionRecapUserMessage(event.message, appendedEntryId);
 				} catch (error) {
 					canonicalAdmission?.fail(error);
