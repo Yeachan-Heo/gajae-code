@@ -319,6 +319,13 @@ export interface Component {
 	 */
 	isTranscriptSettled?(): boolean;
 
+	/**
+	 * Whether this component is showing temporary bottom chrome that must stay
+	 * viewport-only and restore cleanly when it closes (for example an autocomplete
+	 * popup or a multi-line composer draft).
+	 */
+	isTemporaryBottomChromeActive?(): boolean;
+
 	/** Opt into moving the original preview after intervening settled output. */
 	moveToTranscriptTail?(): void;
 	/** Component-owned substitute rows when a live preview would obscure durable history. */
@@ -1475,6 +1482,7 @@ export class TUI extends Container {
 	// instead of native history until the chrome closes.
 	#temporaryBottomChromeRequested = false;
 	#temporaryBottomChromeBaseLineCount: number | undefined;
+	#temporaryBottomChromeReset = false;
 	#temporaryBottomChromeExtraLines = 0;
 	#compactReplayFrontier = false;
 	#nativeScrollbackAdmissionPending = false;
@@ -1987,6 +1995,23 @@ export class TUI extends Container {
 		this.requestRender();
 	}
 
+	#childTemporaryBottomChromeActive(component: Component): boolean {
+		if (component.isTemporaryBottomChromeActive?.() === true) return true;
+		if (!(component instanceof Container)) return false;
+		for (const child of component.children) {
+			if (this.#childTemporaryBottomChromeActive(child)) return true;
+		}
+		return false;
+	}
+
+	#temporaryBottomChromeIsRequested(): boolean {
+		if (this.#temporaryBottomChromeRequested) return true;
+		for (const child of this.children) {
+			if (this.#childTemporaryBottomChromeActive(child)) return true;
+		}
+		return false;
+	}
+
 	/** Report the logical output producer revision without coupling TUI to message types. */
 	setViewportOutputSource(source: ViewportOutputSource | null): void {
 		const previous = this.#viewportOutputSource;
@@ -2041,6 +2066,7 @@ export class TUI extends Container {
 
 	/** Clear manual viewport ownership and durable history before replacing the transcript identity. */
 	resetViewportAnchorIntent(): void {
+		if (this.#temporaryBottomChromeBaseLineCount !== undefined) this.#temporaryBottomChromeReset = true;
 		this.#hostInput = [];
 		this.#followHostHistory();
 		this.#manualPageCells = undefined;
@@ -3608,7 +3634,7 @@ export class TUI extends Container {
 	#stop(temporary: boolean): void {
 		if (
 			!temporary &&
-			this.#temporaryBottomChromeRequested &&
+			this.#temporaryBottomChromeIsRequested() &&
 			this.#temporaryBottomChromeBaseLineCount !== undefined &&
 			this.#temporaryBottomChromeExtraLines > 0 &&
 			this.#latestRenderedLines.length > 0
@@ -3873,6 +3899,7 @@ export class TUI extends Container {
 		this.#temporaryBottomChromeBaseLineCount = undefined;
 		this.#temporaryBottomChromeRequested = false;
 		this.#temporaryBottomChromeExtraLines = 0;
+		this.#temporaryBottomChromeReset = false;
 		this.#archivedMasks = [];
 		this.#layoutSpareRaw = null;
 		this.#layoutSpareRendered = null;
@@ -6911,7 +6938,7 @@ export class TUI extends Container {
 			this.#previousHeight > 0 &&
 			height > this.#previousHeight &&
 			height > this.#ownedTerminalRows &&
-			!(this.#temporaryBottomChromeRequested && this.#temporaryBottomChromeBaseLineCount !== undefined)
+			!(this.#temporaryBottomChromeIsRequested() && this.#temporaryBottomChromeBaseLineCount !== undefined)
 		) {
 			const cursorScreenRow = this.#hardwareCursorRow - this.#viewportTopRow;
 			const down = Math.min(this.#previousHeight, this.#ownedTerminalRows) - 1 - cursorScreenRow;
@@ -7009,7 +7036,7 @@ export class TUI extends Container {
 			this.#bottomPinnedComponent &&
 			height > 1 &&
 			this.terminal.resizeReflow !== "all" &&
-			!(this.#temporaryBottomChromeRequested && this.#temporaryBottomChromeBaseLineCount !== undefined)
+			!(this.#temporaryBottomChromeIsRequested() && this.#temporaryBottomChromeBaseLineCount !== undefined)
 		) {
 			cursorSeq = "\x1b[?25l\x1b[A";
 			cursorToRow = finalPhysicalRow - 1;
@@ -7608,7 +7635,7 @@ export class TUI extends Container {
 			// history. Count those in the old coordinates before mapping a fold
 			// or rebuild; never count leading padding or a transient preview.
 			const temporaryBottomChromeOpen =
-				this.#temporaryBottomChromeRequested && this.#temporaryBottomChromeBaseLineCount !== undefined;
+				this.#temporaryBottomChromeIsRequested() && this.#temporaryBottomChromeBaseLineCount !== undefined;
 			const reviewingHistory =
 				this.#manualViewportTop !== undefined || this.overlayStack.length > 0 || temporaryBottomChromeOpen;
 			if (transcriptRebuildPending || transcriptIdentityReplaced) this.#archivedMasks = [];
@@ -8183,7 +8210,8 @@ export class TUI extends Container {
 			this.#manualViewportTop === undefined;
 		let chromeOverlayActive = false;
 		let chromeOverlayExited = false;
-		if (this.#temporaryBottomChromeRequested) {
+		const temporaryChromeRequested = this.#temporaryBottomChromeIsRequested();
+		if (temporaryChromeRequested) {
 			if (this.#temporaryBottomChromeBaseLineCount === undefined) {
 				if (
 					chromeGeometryStable &&
@@ -8774,15 +8802,18 @@ export class TUI extends Container {
 		}
 		if (
 			chromeOverlayExited &&
+			this.#temporaryBottomChromeReset &&
 			anchoredBody &&
 			!liveTailPresent &&
 			!wasLiveTailActive &&
 			!this.overlayStack.length &&
 			this.#nativeScrollbackViewportTop > Math.max(0, newLines.length - height)
 		) {
+			this.#temporaryBottomChromeReset = false;
 			fullRender(true, "temporary bottom chrome closed with retained history", true);
 			return;
 		}
+		if (chromeOverlayExited) this.#temporaryBottomChromeReset = false;
 		// A width change may only use the durable append path when the current raw
 		// frame proves that the previous raw frame is an unchanged prefix. Otherwise
 		// component reflow (including row-count growth) is indistinguishable from an

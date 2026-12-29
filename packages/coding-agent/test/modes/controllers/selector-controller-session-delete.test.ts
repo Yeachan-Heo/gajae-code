@@ -87,6 +87,7 @@ function createContext(currentSessionFile: string): {
 		editor: {},
 		ui: {
 			setFocus: vi.fn(),
+			setTemporaryBottomChrome: vi.fn(),
 			requestRender: vi.fn(() => {
 				calls.push("ui.requestRender");
 			}),
@@ -414,6 +415,10 @@ describe("SelectorController session deletion", () => {
 		await controller.showSessionSelector();
 
 		expect(listForResumePickerReadOnly).toHaveBeenCalledWith();
+		expect(
+			(ctx.ui as unknown as { setTemporaryBottomChrome: ReturnType<typeof vi.fn> }).setTemporaryBottomChrome.mock
+				.calls,
+		).toEqual([[true]]);
 	});
 
 	it("leaves startup-only sessions out of the /resume selector (#8028)", async () => {

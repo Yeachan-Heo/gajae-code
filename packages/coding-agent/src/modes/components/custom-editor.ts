@@ -84,6 +84,10 @@ interface PendingPasteDecision {
  * Custom editor that handles configurable app-level shortcuts for coding-agent.
  */
 export class CustomEditor extends Editor {
+	override isTemporaryBottomChromeActive(): boolean {
+		return this.isShowingAutocomplete() || this.getText().includes("\n");
+	}
+
 	rememberImageDraft(
 		text: string,
 		owner: InteractiveModeContext["pendingImages"],

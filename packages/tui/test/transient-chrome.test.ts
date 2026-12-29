@@ -342,6 +342,63 @@ describe("transient bottom chrome", () => {
 			tui.stop();
 		}
 	});
+	it("restores rows when an editor-declared temporary suffix closes", async () => {
+		const term = new Host(120, 24, { reflow: "all", anchor: "bottom" });
+		const tui = new TUI(term, undefined, { widthSettleMs: 0 });
+		const chat = new Container();
+		const expected: string[] = [];
+		let revision = 0n;
+		const appendCard = (index: number) => {
+			const body = [`[c${index}-a]`, `[c${index}-b]`, `[c${index}-c]`, `[c${index}-d]`];
+			expected.push(...body);
+			chat.addChild(makeCard(`card-${index}`, body));
+			revision += 1n;
+			tui.setViewportOutputSource({ identity: "chat", revision });
+		};
+		for (let index = 0; index < 7; index++) appendCard(index);
+		const editor = {
+			height: 2,
+			expanded: false,
+			render: () => Array.from({ length: editor.height }, (_, i) => `[editor-${i}]`),
+			invalidate() {},
+			isTemporaryBottomChromeActive: () => editor.expanded,
+		};
+		const status = { render: () => ["[status]"], invalidate() {} };
+		tui.addChild(chat);
+		tui.addChild(status);
+		tui.addChild(editor);
+		tui.setViewportAnchorComponent(chat);
+		tui.setBottomPinnedComponent(status);
+		tui.setViewportOutputSource({ identity: "chat", revision });
+		try {
+			tui.start();
+			await term.waitForRender();
+			editor.expanded = true;
+			editor.height = 8;
+			tui.requestRender();
+			await term.waitForRender();
+			appendCard(7);
+			tui.requestRender();
+			await term.waitForRender();
+			editor.expanded = false;
+			editor.height = 2;
+			tui.requestRender();
+			await term.waitForRender();
+			appendCard(8);
+			tui.requestRender();
+			await term.waitForRender();
+			const lines = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
+			const markers = lines
+				.map(line => /\[c\d+-[a-d]\]/.exec(line)?.[0])
+				.filter((value): value is string => value !== undefined);
+			expect(markers).toEqual(expected);
+			const first = lines.findIndex(line => line.length > 0);
+			const last = lines.findLastIndex(line => line.length > 0);
+			expect(lines.slice(first, last + 1).filter(line => line.length === 0)).toEqual([]);
+		} finally {
+			tui.stop();
+		}
+	});
 	it("keeps transcript rows deferred across an overlay component", async () => {
 		const term = new Host(120, 24, { reflow: "all", anchor: "bottom" });
 		const tui = new TUI(term, undefined, { widthSettleMs: 0 });
