@@ -397,6 +397,10 @@ export class AssistantMessageComponent extends Container {
 		this.#notifyVisibleMutation();
 	}
 
+	get imageRevision(): string {
+		return `${this.#toolImagesRevision}:${this.#convertedToolImagesRevision}`;
+	}
+
 	setToolResultImages(toolCallId: string, images: ImageContent[]): void {
 		if (this.#disposed || !toolCallId) return;
 		const validImages = images.filter(img => img.type === "image" && img.data && img.mimeType);

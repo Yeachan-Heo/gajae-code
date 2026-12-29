@@ -1,5 +1,6 @@
 import { beforeAll, expect, spyOn, test } from "bun:test";
 import type { AgentEvent } from "@gajae-code/agent-core";
+import { Settings } from "../src/config/settings";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
 import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
 import { initTheme } from "../src/modes/theme/theme";
@@ -14,7 +15,10 @@ import {
 	type SubsessionTurn,
 } from "../src/sdk/subsession-service";
 
-beforeAll(() => initTheme());
+beforeAll(async () => {
+	initTheme();
+	await Settings.init({ inMemory: true });
+});
 const flush = () => Bun.sleep(0);
 async function fixture() {
 	const listeners = new Map<string, (event?: AgentEvent) => void>();
@@ -409,7 +413,14 @@ test("live tool is scoped to the attached child and retired on close", async () 
 		toolName: "read",
 		args: { path: "test.ts" },
 	});
-	expect(f.view()).toContain("read");
+	f.listeners.get("alpha")?.({
+		type: "tool_execution_update",
+		toolCallId: "x",
+		toolName: "read",
+		args: { path: "test.ts" },
+		partialResult: { content: [{ type: "text", text: "partial tool output" }] },
+	});
+	expect(f.view()).toContain("test.ts");
 	f.keys("G");
 	const range = f.view().match(/\[(\d+)-(\d+)\/(\d+)\]/);
 	expect(Number(range?.[1])).toBeLessThan(Number(range?.[2]));

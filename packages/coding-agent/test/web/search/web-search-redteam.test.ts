@@ -251,6 +251,19 @@ describe("red-team provider chain resolution", () => {
 		await expect(chainIds(undefined, { auth: ["searchapi"] })).resolves.toEqual(["duckduckgo"]);
 	});
 
+	it("only uses SerpApi when explicitly selected with its own credentials", async () => {
+		await expect(chainIds(undefined, { preferred: "serpapi", auth: ["serpapi"] })).resolves.toEqual([
+			"serpapi",
+			"duckduckgo",
+		]);
+		await expect(chainIds(undefined, { fallback: ["serpapi"], auth: ["serpapi"] })).resolves.toEqual([
+			"serpapi",
+			"duckduckgo",
+		]);
+		await expect(chainIds(undefined, { preferred: "serpapi", auth: ["searchapi"] })).resolves.toEqual(["duckduckgo"]);
+		await expect(chainIds(undefined, { auth: ["serpapi"] })).resolves.toEqual(["duckduckgo"]);
+	});
+
 	it("does not inject openai-compatible in a generic no-credential context", async () => {
 		await expect(
 			chainIds({ ...hostedOpenAI, provider: "no-key" }, { auth: ["openai-codex"] }),

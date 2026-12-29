@@ -265,6 +265,31 @@ test("reconciles missing IDs by position and keeps followed tail content visible
 	expect(positioned.selectedEntryId).toBe("replacement");
 });
 
+test("refresh keeps the reconciled selection visible when earlier history shortens", () => {
+	const longEntry = (id: string, marker: string, lineCount: number) =>
+		entryForOverlay(id, Array.from({ length: lineCount }, (_, index) => `${marker} line ${index}`).join("\n"), {
+			defaultExpanded: true,
+		});
+	let entries = [
+		longEntry("old-a", "old-a", 20),
+		longEntry("old-b", "old-b", 20),
+		longEntry("kept", "KEPT_MARKER", 10),
+		longEntry("after-a", "after-a", 20),
+		longEntry("after-b", "after-b", 40),
+	];
+	const viewer = new TranscriptViewerOverlay({ getEntries: () => entries, onClose: () => {} });
+	viewer.render(100);
+	viewer.handleInput("j");
+	viewer.handleInput("j");
+	expect(viewer.selectedEntryId).toBe("kept");
+	expect(viewer.render(100).join("\n")).toContain("KEPT_MARKER");
+
+	entries = [longEntry("summary", "summary", 2), entries[2]!, entries[3]!, entries[4]!];
+	viewer.refresh();
+	expect(viewer.selectedEntryId).toBe("kept");
+	expect(viewer.render(100).join("\n")).toContain("KEPT_MARKER");
+});
+
 test("renders tool names, state-aware folded display, and preserves neighboring tool folds", () => {
 	const registry = new TranscriptItemRegistry();
 	const toolPayload = (id: string, resultText: string, isError: boolean, hasResult: boolean) => ({
@@ -529,6 +554,47 @@ describe("PR2a: render/refresh separation and layout cache", () => {
 		expect(__transcriptViewerPerfCounters.snapshot().rebuildRuns).toBe(2);
 		// The tail entry's body is still on screen after the G rebuild + scroll clamp.
 		expect(viewer.render(80).join("\n")).toContain("entry-5");
+	});
+
+	test("refresh preserves a manually paged viewport", () => {
+		const entries = Array.from({ length: 15 }, (_, index) =>
+			entryForOverlay(`e${index}`, Array.from({ length: 12 }, (_, line) => `payload-${index}-${line}`).join("\n"), {
+				defaultExpanded: true,
+			}),
+		);
+		const viewer = new TranscriptViewerOverlay({
+			getEntries: () => entries,
+			onClose: () => {},
+			initialSelection: "first",
+		});
+		viewer.renderEmbedded(60, 6);
+		viewer.handleInput("\x1b[6~"); // pageDown
+		expect(viewer.selectedEntryId).toBe("e5");
+		const paged = Bun.stripANSI(viewer.renderEmbedded(60, 6).lines.join("\n"));
+		expect(paged).not.toContain("payload-5-0");
+
+		viewer.refresh();
+		expect(viewer.selectedEntryId).toBe("e5");
+		expect(Bun.stripANSI(viewer.renderEmbedded(60, 6).lines.join("\n"))).toBe(paged);
+	});
+
+	test("refresh keeps the selected entry visible when compaction shortens the transcript", () => {
+		let entries = Array.from({ length: 20 }, (_, index) => entryForOverlay(`e${index}`, `payload-${index}`));
+		const viewer = new TranscriptViewerOverlay({
+			getEntries: () => entries,
+			onClose: () => {},
+			initialSelection: "first",
+		});
+		viewer.renderEmbedded(60, 6);
+		for (let index = 0; index < 15; index++) viewer.handleInput("j");
+		expect(viewer.selectedEntryId).toBe("e15");
+
+		entries = entries.slice(11);
+		viewer.refresh();
+		expect(viewer.selectedEntryId).toBe("e15");
+		const view = Bun.stripANSI(viewer.renderEmbedded(60, 6).lines.join("\n"));
+		expect(view).toContain("▶");
+		expect(view).toContain("payload-15");
 	});
 
 	test("page up/down moves selection and keeps repeated paints stable", () => {

@@ -5741,12 +5741,13 @@ export class TUI extends Container {
 				: top;
 		// The whole old viewport can wrap, including the border below an IME cursor.
 		const end = Math.min(lines.length, top + oldHeight);
+		let lowerRowsWrapped = false;
 		for (let row = start; row < end; row++) {
+			const rowStart = physical.length;
 			physical.push({ row, column: 0 });
 			// The pinned bottom row was cleared for the foreground command.
 			if (this.#handoffHeight && row === top + this.#handoffHeight - 1) continue;
 			if (row < this.#liveOverlapEnd || TERMINAL.isImageLine(lines[row])) continue;
-			if (this.terminal.resizeReflow !== "all" && row === oldCursor) continue;
 			// A previous split may have already admitted the start of this row.
 			// Only the suffix actually painted can wrap on the next split.
 			const line = lines[row];
@@ -5760,6 +5761,17 @@ export class TUI extends Container {
 				column += part.width;
 				physical.push({ row, column });
 			}
+			if (row > oldCursor && physical.length > rowStart + 1) lowerRowsWrapped = true;
+		}
+		// A host that preserves the cursor line only keeps that exception while
+		// no row below the cursor wraps. Once a lower row inserts a physical
+		// line, the cursor row wraps too. Match that reflow before choosing the
+		// displaced frontier from the bottom or cursor anchor.
+		if (this.terminal.resizeReflow !== "all" && !lowerRowsWrapped) {
+			for (let index = physical.length - 1; index >= 0; index--) {
+				const entry = physical[index]!;
+				if (entry.row === oldCursor && entry.column > 0) physical.splice(index, 1);
+			}
 		}
 		// On resume the repaint scrolls any added screen rows back into
 		// history. Don't count that extra capacity a second time here.
@@ -5770,7 +5782,23 @@ export class TUI extends Container {
 		}
 		const pulledRows = Math.min(capacity, this.#ownedTerminalRows) - Math.max(oldHeight, physical.length);
 		if (start === top && pulledRows > 0) return { row: top, pulledRows };
-		const first = Math.max(0, physical.length - capacity);
+		// A shorter page keeps the cursor visible at the new bottom and clips rows
+		// that were below it instead of moving them into history. Anchor the
+		// displaced frontier to the cursor's physical row so rows still on screen
+		// above it are not mistaken for already archived rows.
+		let cursorIndex = -1;
+		if (!bottom && height < oldHeight) {
+			const cursorPos = this.#lastCursorPosition;
+			const cursorColumn = cursorPos && cursorPos.row === oldCursor ? cursorPos.col : 0;
+			for (let index = 0; index < physical.length; index++) {
+				const entry = physical[index]!;
+				if (entry.row !== oldCursor) continue;
+				if (entry.column <= cursorColumn || cursorIndex < 0) cursorIndex = index;
+				if (entry.column > cursorColumn) break;
+			}
+		}
+		const first =
+			cursorIndex >= 0 ? Math.max(0, cursorIndex - (height - 1)) : Math.max(0, physical.length - capacity);
 		const { row, column } = physical[first] ?? { row: top, column: 0 };
 		const prefix = column ? laneText(lines[row], column) : undefined;
 		// A background can wrap after the last glyph of a user message. The
