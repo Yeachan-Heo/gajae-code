@@ -1405,7 +1405,8 @@ export declare function exactReplaceOwnerOnlyPath(sourcePath: string, destinatio
  * directories or detach-only requests. Publication uses an atomic namespace
  * exchange so a substituted source or destination is never overwritten.
  * `transientRetryLimit` bounds retries of the pre-mutation Windows destination
- * open (default 29 retries). Passing `0` performs one open attempt without waiting.
+ * open (default 29 retries). Passing `0` performs one open attempt without
+ * waiting.
  */
 export declare function exactReplacePath(sourcePath: string, destinationPath: string, expectedSource: NativeExactFileIdentity, expectedDestination: NativeExactFileIdentity, transientRetryLimit?: number | undefined | null): NativeExactUnlinkResult
 

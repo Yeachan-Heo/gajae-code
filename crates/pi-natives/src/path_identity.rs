@@ -1301,9 +1301,10 @@ fn open_with_transient_retry<T>(open: impl FnMut() -> Result<T, i32>) -> Result<
 }
 
 #[cfg(any(windows, test))]
-/// Open a Windows handle with a caller-bounded number of retries after the first attempt.
-/// `0` performs only the single pre-mutation open. Retries are capped at the default bound
-/// so a caller can shorten, but never extend, the synchronous wait.
+/// Open a Windows handle with a caller-bounded number of retries after the
+/// first attempt. `0` performs only the single pre-mutation open. Retries are
+/// capped at the default bound so a caller can shorten, but never extend, the
+/// synchronous wait.
 fn open_with_transient_retry_limit<T>(
 	mut open: impl FnMut() -> Result<T, i32>,
 	transient_retry_limit: u32,
@@ -1312,9 +1313,7 @@ fn open_with_transient_retry_limit<T>(
 	for attempt in 0..attempts {
 		match open() {
 			Ok(handle) => return Ok(handle),
-			Err(status)
-				if is_retryable_exact_replace_status(status) && attempt + 1 < attempts =>
-			{
+			Err(status) if is_retryable_exact_replace_status(status) && attempt + 1 < attempts => {
 				std::thread::sleep(std::time::Duration::from_millis(EXACT_REPLACE_RETRY_DELAY_MS));
 			},
 			Err(status) => return Err(status),
@@ -1363,8 +1362,7 @@ mod exact_replace_windows_retry_policy_tests {
 		is_retryable_exact_replace_rename_status, is_retryable_exact_replace_status,
 		native_windows_error_code, ntstatus_code, open_with_transient_retry,
 		open_with_transient_retry_limit, owner_only_open_status_code, rename_with_transient_retry,
-		snapshot_child_open_failure,
-		windows_error_code,
+		snapshot_child_open_failure, windows_error_code,
 	};
 
 	#[test]
@@ -2329,7 +2327,8 @@ pub fn exact_unlink_direct(
 /// directories or detach-only requests. Publication uses an atomic namespace
 /// exchange so a substituted source or destination is never overwritten.
 /// `transientRetryLimit` bounds retries of the pre-mutation Windows destination
-/// open (default 29 retries). Passing `0` performs one open attempt without waiting.
+/// open (default 29 retries). Passing `0` performs one open attempt without
+/// waiting.
 #[napi]
 pub fn exact_replace_path(
 	source_path: String,
@@ -13424,13 +13423,13 @@ mod platform {
 	};
 
 	use super::{
-		ExactFileIdentity, NativeCanonicalDirectoryIdentity, NativeDirectoryTreeEntry,
-		NativeDirectoryTreeResult, NativeDirectoryTreeSnapshot, NativeExactUnlinkResult,
-		NativeOwnerOnlySecurityResult, NativePermissionRepairResult, STATUS_INVALID_PARAMETER,
-		STATUS_SHARING_VIOLATION, directory_tree_transition_name, native_windows_error_code,
-		ntstatus_code, open_with_transient_retry, owner_only_open_status_code,
-		rename_with_transient_retry, sha256, snapshot_child_open_failure,
-		volume_case_sensitivity_from_flags,
+		EXACT_REPLACE_RETRY_LIMIT, ExactFileIdentity, NativeCanonicalDirectoryIdentity,
+		NativeDirectoryTreeEntry, NativeDirectoryTreeResult, NativeDirectoryTreeSnapshot,
+		NativeExactUnlinkResult, NativeOwnerOnlySecurityResult, NativePermissionRepairResult,
+		STATUS_INVALID_PARAMETER, STATUS_SHARING_VIOLATION, directory_tree_transition_name,
+		native_windows_error_code, ntstatus_code, open_with_transient_retry,
+		open_with_transient_retry_limit, owner_only_open_status_code, rename_with_transient_retry,
+		sha256, snapshot_child_open_failure, volume_case_sensitivity_from_flags,
 	};
 
 	type UvGetOsfhandle = unsafe extern "C" fn(fd: i32) -> isize;
