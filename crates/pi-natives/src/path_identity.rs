@@ -3550,6 +3550,16 @@ pub(crate) mod platform {
 	> = OnceLock::new();
 
 	#[cfg(test)]
+	static BEFORE_SCRUB_ROLLBACK_EXCHANGE_HOOK: OnceLock<
+		Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+	> = OnceLock::new();
+
+	#[cfg(test)]
+	static AFTER_SCRUB_ROLLBACK_EXCHANGE_HOOK: OnceLock<
+		Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+	> = OnceLock::new();
+
+	#[cfg(test)]
 	pub(super) fn set_exact_replace_after_exchange_hook(
 		hook: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 	) {
@@ -3656,6 +3666,26 @@ pub(crate) mod platform {
 		hook: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 	) {
 		*BEFORE_SCRUB_ROLLBACK_HOOK
+			.get_or_init(|| Mutex::new(None))
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+	}
+
+	#[cfg(all(test, target_os = "linux"))]
+	pub(super) fn set_before_scrub_rollback_exchange_hook(
+		hook: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+	) {
+		*BEFORE_SCRUB_ROLLBACK_EXCHANGE_HOOK
+			.get_or_init(|| Mutex::new(None))
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+	}
+
+	#[cfg(all(test, target_os = "linux"))]
+	pub(super) fn set_after_scrub_rollback_exchange_hook(
+		hook: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+	) {
+		*AFTER_SCRUB_ROLLBACK_EXCHANGE_HOOK
 			.get_or_init(|| Mutex::new(None))
 			.lock()
 			.unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
@@ -3819,6 +3849,34 @@ pub(crate) mod platform {
 		{
 			entered.send(()).expect("scrub rollback hook receiver");
 			resume.recv().expect("scrub rollback hook resume");
+		}
+	}
+
+	#[cfg(test)]
+	fn pause_before_scrub_rollback_exchange_for_test() {
+		if let Some((entered, resume)) = BEFORE_SCRUB_ROLLBACK_EXCHANGE_HOOK
+			.get_or_init(|| Mutex::new(None))
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.take()
+		{
+			entered.send(()).expect("scrub rollback exchange receiver");
+			resume.recv().expect("scrub rollback exchange resume");
+		}
+	}
+
+	#[cfg(test)]
+	fn pause_after_scrub_rollback_exchange_for_test() {
+		if let Some((entered, resume)) = AFTER_SCRUB_ROLLBACK_EXCHANGE_HOOK
+			.get_or_init(|| Mutex::new(None))
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.take()
+		{
+			entered
+				.send(())
+				.expect("scrub rollback post-exchange receiver");
+			resume.recv().expect("scrub rollback post-exchange resume");
 		}
 	}
 	pub(super) fn canonical_existing_directory_identity(
@@ -6486,33 +6544,13 @@ pub(crate) mod platform {
 		}
 	}
 
-	fn remove_verified_placeholder_at(
-		parent_fd: libc::c_int,
-		name: &CString,
-		placeholder: ExchangePlaceholderIdentity,
-	) -> bool {
-		// SAFETY: zero is a valid initialized representation for this output struct.
-		let mut current: libc::stat = unsafe { std::mem::zeroed() };
-		// SAFETY: parent_fd and name are live; current is writable.
-		let matches = unsafe {
-			libc::fstatat(parent_fd, name.as_ptr(), &mut current, libc::AT_SYMLINK_NOFOLLOW)
-		} == 0 && current.st_mode & libc::S_IFMT == libc::S_IFREG
-			&& current.st_dev as u64 == placeholder.dev
-			&& current.st_ino as u64 == placeholder.ino
-			&& current.st_size == 0;
-		matches
-			&& unsafe {
-				// SAFETY: parent_fd and the verified private name are live.
-				libc::unlinkat(parent_fd, name.as_ptr(), 0) == 0
-			}
-	}
-
 	/// Restore an exchanged regular file to its original name after a scrub
-	/// refusal. The current canonical entry is moved aside with no-replace
-	/// semantics and then classified: a proven placeholder is discarded, while
-	/// a concurrently published successor is restored to the canonical name
-	/// rather than displaced. The original inode (including any external hard
-	/// link that caused the refusal) is never truncated or overwritten.
+	/// refusal. The canonical occupant is classified before any namespace
+	/// change: a concurrent successor is left at the canonical name, while a
+	/// proven placeholder is exchanged back with the verified original so no
+	/// live successor is ever moved into an untracked rollback name. The
+	/// original inode (including any external hard link that caused the refusal)
+	/// is never truncated or overwritten.
 	#[allow(
 		clippy::too_many_arguments,
 		reason = "rollback needs the resolved names, identity, error code, and path strings"
@@ -6525,7 +6563,6 @@ pub(crate) mod platform {
 		identity: &ExactFileIdentity,
 		code: &str,
 		detached_path: &str,
-		parent_path: &Path,
 	) -> Option<NativeExactUnlinkResult> {
 		if placeholder.directory {
 			return None;
@@ -6549,70 +6586,79 @@ pub(crate) mod platform {
 		}
 		#[cfg(test)]
 		pause_before_scrub_rollback_for_test();
-		static SCRUB_ROLLBACK_SEQUENCE: std::sync::atomic::AtomicU64 =
-			std::sync::atomic::AtomicU64::new(0);
-		let sequence = SCRUB_ROLLBACK_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-		let rollback_name = CString::new(format!(
-			".gjc-exact-unlink-rollback-{:x}-{:x}-{}-{:x}",
-			placeholder.dev,
-			placeholder.ino,
-			std::process::id(),
-			sequence
-		))
-		.ok()?;
-		// Move whatever currently occupies the canonical name aside first. No-replace
-		// keeps this from touching an entry a concurrent publisher placed there.
-		if rename_no_replace(parent_fd, parent_fd, canonical_name, &rollback_name).is_err() {
-			return None;
-		}
-		let rollback_path = parent_path
-			.join(rollback_name.to_string_lossy().as_ref())
-			.to_string_lossy()
-			.into_owned();
 		// SAFETY: zero is a valid initialized representation for this output struct.
-		let mut moved: libc::stat = unsafe { std::mem::zeroed() };
-		// SAFETY: parent_fd and rollback_name are live; moved is writable.
-		let moved_is_placeholder = unsafe {
-			libc::fstatat(parent_fd, rollback_name.as_ptr(), &mut moved, libc::AT_SYMLINK_NOFOLLOW)
-		} == 0 && moved.st_mode & libc::S_IFMT == libc::S_IFREG
-			&& moved.st_dev as u64 == placeholder.dev
-			&& moved.st_ino as u64 == placeholder.ino
-			&& moved.st_size == 0;
-		if !moved_is_placeholder {
-			// The canonical name held a concurrent successor, not our placeholder. Put it
-			// back exactly where it was; a later occupant still wins the canonical name.
-			if rename_no_replace(parent_fd, parent_fd, &rollback_name, canonical_name).is_ok() {
+		let mut canonical: libc::stat = unsafe { std::mem::zeroed() };
+		// SAFETY: parent_fd and canonical_name are live; canonical is writable.
+		let canonical_stat = unsafe {
+			libc::fstatat(
+				parent_fd,
+				canonical_name.as_ptr(),
+				&mut canonical,
+				libc::AT_SYMLINK_NOFOLLOW,
+			)
+		};
+		if canonical_stat != 0 {
+			if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+				// The canonical name is vacant: restore the original with no-replace so a
+				// successor published during this call still wins the canonical name.
+				if rename_no_replace(parent_fd, parent_fd, detached_name, canonical_name).is_ok() {
+					return Some(NativeExactUnlinkResult::failure(code));
+				}
 				return Some(NativeExactUnlinkResult::detached_failure(code, detached_path.to_owned()));
 			}
-			return Some(
-				NativeExactUnlinkResult::detached_failure(code, detached_path.to_owned())
-					.with_retained_successor_and_expected_detached(
-						rollback_path,
-						detached_path.to_owned(),
-					),
-			);
+			return None;
 		}
-		// The canonical name was still our empty placeholder. Restore the original only
-		// while the canonical name is still vacant; a successor that publishes during
-		// this window keeps its name.
-		let restored_original =
-			rename_no_replace(parent_fd, parent_fd, detached_name, canonical_name).is_ok();
-		let cleaned_placeholder =
-			remove_verified_placeholder_at(parent_fd, &rollback_name, placeholder);
-		if restored_original {
-			if cleaned_placeholder {
-				Some(NativeExactUnlinkResult::failure(code))
-			} else {
-				Some(NativeExactUnlinkResult::retained_placeholder_failure(code, rollback_path))
+		let canonical_is_placeholder = canonical.st_mode & libc::S_IFMT == libc::S_IFREG
+			&& canonical.st_dev as u64 == placeholder.dev
+			&& canonical.st_ino as u64 == placeholder.ino
+			&& canonical.st_size == 0;
+		if !canonical_is_placeholder {
+			// A concurrent successor already occupies the canonical name. Leave it exactly
+			// where discovery expects it and keep the original at its detached path.
+			return Some(NativeExactUnlinkResult::detached_failure(code, detached_path.to_owned()));
+		}
+		#[cfg(test)]
+		pause_before_scrub_rollback_exchange_for_test();
+		// The canonical occupant was proven to be our empty placeholder. Exchange it
+		// atomically with the verified original so no generated rollback name exists to
+		// strand a successor under an unscanned prefix.
+		if rename_exchange(parent_fd, parent_fd, canonical_name, detached_name).is_err() {
+			// Canonical may have vanished before the exchange. Restore with no-replace only
+			// while it is vacant; any later occupant keeps the canonical name.
+			if rename_no_replace(parent_fd, parent_fd, detached_name, canonical_name).is_ok() {
+				return Some(NativeExactUnlinkResult::failure(code));
 			}
-		} else if cleaned_placeholder {
-			Some(NativeExactUnlinkResult::detached_failure(code, detached_path.to_owned()))
-		} else {
-			Some(NativeExactUnlinkResult::detached_failure_with_placeholder(
+			return Some(NativeExactUnlinkResult::detached_failure(code, detached_path.to_owned()));
+		}
+		#[cfg(test)]
+		pause_after_scrub_rollback_exchange_for_test();
+		// SAFETY: zero is a valid initialized representation for this output struct.
+		let mut exchanged: libc::stat = unsafe { std::mem::zeroed() };
+		// SAFETY: parent_fd and detached_name are live; exchanged is writable.
+		let exchanged_is_placeholder = unsafe {
+			libc::fstatat(parent_fd, detached_name.as_ptr(), &mut exchanged, libc::AT_SYMLINK_NOFOLLOW)
+		} == 0 && exchanged.st_mode & libc::S_IFMT == libc::S_IFREG
+			&& exchanged.st_dev as u64 == placeholder.dev
+			&& exchanged.st_ino as u64 == placeholder.ino
+			&& exchanged.st_size == 0;
+		if !exchanged_is_placeholder {
+			// A successor slipped in between the classification and exchange it is now at
+			// the detached name; restore it to the canonical name before doing anything
+			// else.
+			if rename_exchange(parent_fd, parent_fd, canonical_name, detached_name).is_ok() {
+				return Some(NativeExactUnlinkResult::detached_failure(code, detached_path.to_owned()));
+			}
+			return Some(NativeExactUnlinkResult::retained_successor_failure(
 				code,
 				detached_path.to_owned(),
-				rollback_path,
-			))
+			));
+		}
+		// SAFETY: parent_fd and detached_name are live; the entry was just verified as
+		// this call's empty placeholder.
+		if unsafe { libc::unlinkat(parent_fd, detached_name.as_ptr(), 0) } == 0 {
+			Some(NativeExactUnlinkResult::failure(code))
+		} else {
+			Some(NativeExactUnlinkResult::retained_placeholder_failure(code, detached_path.to_owned()))
 		}
 	}
 
@@ -7351,7 +7397,7 @@ pub(crate) mod platform {
 		// detached regular file. Durable zero-length retained entries are then
 		// reconciled as internal placeholders without preserving transcript bytes.
 		if let Err(code) = scrub_regular_file_openat(parent_fd, &quarantine, identity, disposition) {
-			if matches!(disposition, ScrubDisposition::Retain)
+			if matches!(disposition, ScrubDisposition::Retain | ScrubDisposition::ReclaimLock)
 				&& let Some(result) = restore_detached_regular_after_scrub_refusal(
 					parent_fd,
 					&name,
@@ -7360,7 +7406,6 @@ pub(crate) mod platform {
 					identity,
 					code,
 					&detached_path,
-					path.parent().unwrap_or_else(|| Path::new(".")),
 				) {
 				return result;
 			}
@@ -19516,6 +19561,8 @@ mod exact_unlink_placeholder_tests {
 			platform::set_after_tree_file_link_check_hook(None);
 			platform::set_after_file_hash_hook(None);
 			platform::set_before_scrub_rollback_hook(None);
+			platform::set_before_scrub_rollback_exchange_hook(None);
+			platform::set_after_scrub_rollback_exchange_hook(None);
 		}
 	}
 
@@ -20706,6 +20753,379 @@ mod exact_unlink_placeholder_tests {
 		assert_eq!(fs::read(&target).expect("read preserved successor"), b"concurrent successor");
 		assert_eq!(fs::read(&alias).expect("read external alias"), payload);
 		assert_eq!(fs::read(&detached).expect("read retained original"), payload);
+		let rollback_debris: Vec<_> = fs::read_dir(&root)
+			.expect("list root")
+			.map(|entry| entry.expect("read entry").file_name())
+			.filter(|name| name.to_string_lossy().starts_with(".gjc-exact-unlink-"))
+			.collect();
+		assert!(rollback_debris.is_empty(), "{rollback_debris:?}");
+		fs::remove_dir_all(root).expect("remove temporary directory");
+	}
+
+	#[test]
+	fn single_file_scrub_rollback_race_preserves_concurrent_canonical_successor() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-single-rollback-race-successor-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.expect("system time")
+				.as_nanos(),
+		));
+		fs::create_dir(&root).expect("create temporary directory");
+		let target = root.join("target");
+		let payload = b"late shared payload";
+		fs::write(&target, payload).expect("write target payload");
+		let metadata = fs::metadata(&target).expect("stat target");
+		let identity = ExactFileIdentity {
+			dev:               metadata.dev(),
+			ino:               metadata.ino(),
+			nlink:             Some(metadata.nlink()),
+			parent_dev:        None,
+			parent_ino:        None,
+			size:              metadata.size(),
+			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
+			directory:         false,
+			detach_only:       false,
+			quarantine_name:   Some(".quarantine".to_owned()),
+			sha256:            Some(sha256(payload)),
+			allow_hard_link:   false,
+			require_hard_link: false,
+		};
+		let (hash_entered_tx, hash_entered_rx) = mpsc::channel();
+		let (hash_resume_tx, hash_resume_rx) = mpsc::channel();
+		platform::set_after_file_hash_hook(Some((hash_entered_tx, hash_resume_rx)));
+		let (exchange_entered_tx, exchange_entered_rx) = mpsc::channel();
+		let (exchange_resume_tx, exchange_resume_rx) = mpsc::channel();
+		platform::set_before_scrub_rollback_exchange_hook(Some((
+			exchange_entered_tx,
+			exchange_resume_rx,
+		)));
+		let target_for_unlink = target.clone();
+		let identity_for_unlink = identity.clone();
+		let unlink =
+			thread::spawn(move || platform::exact_unlink(&target_for_unlink, &identity_for_unlink));
+		hash_entered_rx.recv().expect("wait for post-hash boundary");
+		let detached = root.join(".quarantine");
+		let alias = root.join("late-alias.bin");
+		fs::hard_link(&detached, &alias).expect("link late alias");
+		hash_resume_tx.send(()).expect("resume post-hash check");
+		exchange_entered_rx
+			.recv()
+			.expect("wait for rollback exchange boundary");
+		fs::remove_file(&target).expect("remove exchange placeholder");
+		fs::write(&target, b"concurrent successor").expect("publish canonical successor");
+		let successor = fs::metadata(&target).expect("stat successor");
+		exchange_resume_tx
+			.send(())
+			.expect("resume rollback exchange");
+		let result = unlink.join().expect("single-file scrub thread");
+		platform::set_after_file_hash_hook(None);
+		platform::set_before_scrub_rollback_exchange_hook(None);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("hard_link_unsupported"));
+		assert_eq!(result.retained_successor_path, None);
+		assert_eq!(result.retained_placeholder_path, None);
+		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
+		let preserved = fs::metadata(&target).expect("stat preserved successor");
+		assert_eq!((preserved.dev(), preserved.ino()), (successor.dev(), successor.ino()));
+		assert_eq!(fs::read(&target).expect("read preserved successor"), b"concurrent successor");
+		assert_eq!(fs::read(&alias).expect("read external alias"), payload);
+		assert_eq!(fs::read(&detached).expect("read retained original"), payload);
+		let rollback_debris: Vec<_> = fs::read_dir(&root)
+			.expect("list root")
+			.map(|entry| entry.expect("read entry").file_name())
+			.filter(|name| name.to_string_lossy().starts_with(".gjc-exact-unlink-"))
+			.collect();
+		assert!(rollback_debris.is_empty(), "{rollback_debris:?}");
+		fs::remove_dir_all(root).expect("remove temporary directory");
+	}
+
+	#[test]
+	fn append_lock_reclaim_scrub_refusal_restores_original() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-append-lock-reclaim-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.expect("system time")
+				.as_nanos(),
+		));
+		fs::create_dir(&root).expect("create temporary directory");
+		let target = root.join("gjc-append-lock.append-lock");
+		let payload = b"{\"pid\":2147483647,\"token\":\"stale\"}\n";
+		fs::write(&target, payload).expect("write target payload");
+		let metadata = fs::metadata(&target).expect("stat target");
+		let identity = ExactFileIdentity {
+			dev:               metadata.dev(),
+			ino:               metadata.ino(),
+			nlink:             Some(metadata.nlink()),
+			parent_dev:        None,
+			parent_ino:        None,
+			size:              metadata.size(),
+			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
+			directory:         false,
+			detach_only:       false,
+			quarantine_name:   Some(".quarantine".to_owned()),
+			sha256:            Some(sha256(payload)),
+			allow_hard_link:   false,
+			require_hard_link: false,
+		};
+		let (entered_tx, entered_rx) = mpsc::channel();
+		let (resume_tx, resume_rx) = mpsc::channel();
+		platform::set_after_file_hash_hook(Some((entered_tx, resume_rx)));
+		let target_for_unlink = target.clone();
+		let identity_for_unlink = identity.clone();
+		let unlink = thread::spawn(move || {
+			platform::unlink_append_lock(&target_for_unlink, &identity_for_unlink)
+		});
+		entered_rx.recv().expect("wait for post-hash boundary");
+		let detached = root.join(".quarantine");
+		let alias = root.join("late-alias.append-lock");
+		fs::hard_link(&detached, &alias).expect("link late alias");
+		resume_tx.send(()).expect("resume post-hash check");
+		let result = unlink.join().expect("append-lock scrub thread");
+		platform::set_after_file_hash_hook(None);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("hard_link_unsupported"));
+		assert_eq!(result.detached_path, None);
+		assert_eq!(result.retained_placeholder_path, None);
+		assert_eq!(fs::read(&target).expect("read restored lock"), payload);
+		assert_eq!(fs::metadata(&target).expect("stat restored lock").nlink(), 2);
+		assert_eq!(fs::read(&alias).expect("read external alias"), payload);
+		assert!(!detached.exists());
+		fs::remove_file(&alias).expect("remove external alias");
+		let retry = platform::unlink_append_lock(&target, &identity);
+		assert!(retry.ok, "{:?}", retry.code);
+		assert!(!target.exists());
+		fs::remove_dir_all(root).expect("remove temporary directory");
+	}
+
+	#[test]
+	fn append_lock_reclaim_scrub_rollback_preserves_concurrent_canonical_successor() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-append-lock-reclaim-successor-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.expect("system time")
+				.as_nanos(),
+		));
+		fs::create_dir(&root).expect("create temporary directory");
+		let target = root.join("gjc-append-lock.append-lock");
+		let payload = b"{\"pid\":2147483647,\"token\":\"stale\"}\n";
+		fs::write(&target, payload).expect("write target payload");
+		let metadata = fs::metadata(&target).expect("stat target");
+		let identity = ExactFileIdentity {
+			dev:               metadata.dev(),
+			ino:               metadata.ino(),
+			nlink:             Some(metadata.nlink()),
+			parent_dev:        None,
+			parent_ino:        None,
+			size:              metadata.size(),
+			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
+			directory:         false,
+			detach_only:       false,
+			quarantine_name:   Some(".quarantine".to_owned()),
+			sha256:            Some(sha256(payload)),
+			allow_hard_link:   false,
+			require_hard_link: false,
+		};
+		let (hash_entered_tx, hash_entered_rx) = mpsc::channel();
+		let (hash_resume_tx, hash_resume_rx) = mpsc::channel();
+		platform::set_after_file_hash_hook(Some((hash_entered_tx, hash_resume_rx)));
+		let (rollback_entered_tx, rollback_entered_rx) = mpsc::channel();
+		let (rollback_resume_tx, rollback_resume_rx) = mpsc::channel();
+		platform::set_before_scrub_rollback_hook(Some((rollback_entered_tx, rollback_resume_rx)));
+		let target_for_unlink = target.clone();
+		let identity_for_unlink = identity.clone();
+		let unlink = thread::spawn(move || {
+			platform::unlink_append_lock(&target_for_unlink, &identity_for_unlink)
+		});
+		hash_entered_rx.recv().expect("wait for post-hash boundary");
+		let detached = root.join(".quarantine");
+		let alias = root.join("late-alias.append-lock");
+		fs::hard_link(&detached, &alias).expect("link late alias");
+		hash_resume_tx.send(()).expect("resume post-hash check");
+		rollback_entered_rx
+			.recv()
+			.expect("wait for rollback boundary");
+		fs::remove_file(&target).expect("remove exchange placeholder");
+		fs::write(&target, b"concurrent lock successor").expect("publish canonical successor");
+		let successor = fs::metadata(&target).expect("stat successor");
+		rollback_resume_tx.send(()).expect("resume scrub rollback");
+		let result = unlink.join().expect("append-lock scrub thread");
+		platform::set_after_file_hash_hook(None);
+		platform::set_before_scrub_rollback_hook(None);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("hard_link_unsupported"));
+		assert_eq!(result.retained_successor_path, None);
+		assert_eq!(result.retained_placeholder_path, None);
+		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
+		let preserved = fs::metadata(&target).expect("stat preserved successor");
+		assert_eq!((preserved.dev(), preserved.ino()), (successor.dev(), successor.ino()));
+		assert_eq!(
+			fs::read(&target).expect("read preserved successor"),
+			b"concurrent lock successor"
+		);
+		assert_eq!(fs::read(&alias).expect("read external alias"), payload);
+		assert_eq!(fs::read(&detached).expect("read retained original"), payload);
+		let rollback_debris: Vec<_> = fs::read_dir(&root)
+			.expect("list root")
+			.map(|entry| entry.expect("read entry").file_name())
+			.filter(|name| name.to_string_lossy().starts_with(".gjc-exact-unlink-"))
+			.collect();
+		assert!(rollback_debris.is_empty(), "{rollback_debris:?}");
+		fs::remove_dir_all(root).expect("remove temporary directory");
+	}
+
+	#[test]
+	fn single_file_scrub_rollback_interruption_preserves_concurrent_canonical_successor() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-single-rollback-interrupt-successor-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.expect("system time")
+				.as_nanos(),
+		));
+		fs::create_dir(&root).expect("create temporary directory");
+		let target = root.join("target");
+		let payload = b"late shared payload";
+		fs::write(&target, payload).expect("write target payload");
+		let metadata = fs::metadata(&target).expect("stat target");
+		let identity = ExactFileIdentity {
+			dev:               metadata.dev(),
+			ino:               metadata.ino(),
+			nlink:             Some(metadata.nlink()),
+			parent_dev:        None,
+			parent_ino:        None,
+			size:              metadata.size(),
+			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
+			directory:         false,
+			detach_only:       false,
+			quarantine_name:   Some(".quarantine".to_owned()),
+			sha256:            Some(sha256(payload)),
+			allow_hard_link:   false,
+			require_hard_link: false,
+		};
+		let (hash_entered_tx, hash_entered_rx) = mpsc::channel();
+		let (hash_resume_tx, hash_resume_rx) = mpsc::channel();
+		platform::set_after_file_hash_hook(Some((hash_entered_tx, hash_resume_rx)));
+		let (exchange_entered_tx, exchange_entered_rx) = mpsc::channel();
+		let (exchange_resume_tx, exchange_resume_rx) = mpsc::channel();
+		platform::set_before_scrub_rollback_exchange_hook(Some((
+			exchange_entered_tx,
+			exchange_resume_rx,
+		)));
+		let target_for_unlink = target.clone();
+		let identity_for_unlink = identity.clone();
+		let unlink =
+			thread::spawn(move || platform::exact_unlink(&target_for_unlink, &identity_for_unlink));
+		hash_entered_rx.recv().expect("wait for post-hash boundary");
+		let detached = root.join(".quarantine");
+		let alias = root.join("late-alias.bin");
+		fs::hard_link(&detached, &alias).expect("link late alias");
+		hash_resume_tx.send(()).expect("resume post-hash check");
+		exchange_entered_rx
+			.recv()
+			.expect("wait for rollback exchange boundary");
+		fs::remove_file(&target).expect("remove exchange placeholder");
+		fs::write(&target, b"concurrent successor").expect("publish canonical successor");
+		let successor = fs::metadata(&target).expect("stat successor");
+		drop(exchange_resume_tx);
+		assert!(unlink.join().is_err(), "rollback hook interruption did not abort");
+		platform::set_after_file_hash_hook(None);
+		platform::set_before_scrub_rollback_exchange_hook(None);
+		let preserved = fs::metadata(&target).expect("stat preserved successor");
+		assert_eq!((preserved.dev(), preserved.ino()), (successor.dev(), successor.ino()));
+		assert_eq!(fs::read(&target).expect("read preserved successor"), b"concurrent successor");
+		assert_eq!(fs::read(&alias).expect("read external alias"), payload);
+		assert_eq!(fs::read(&detached).expect("read retained original"), payload);
+		let rollback_debris: Vec<_> = fs::read_dir(&root)
+			.expect("list root")
+			.map(|entry| entry.expect("read entry").file_name())
+			.filter(|name| name.to_string_lossy().starts_with(".gjc-exact-unlink-"))
+			.collect();
+		assert!(rollback_debris.is_empty(), "{rollback_debris:?}");
+		fs::remove_dir_all(root).expect("remove temporary directory");
+	}
+
+	#[test]
+	fn single_file_scrub_rollback_interruption_after_exchange_keeps_original_canonical() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-single-rollback-interrupt-original-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.expect("system time")
+				.as_nanos(),
+		));
+		fs::create_dir(&root).expect("create temporary directory");
+		let target = root.join("target");
+		let payload = b"late shared payload";
+		fs::write(&target, payload).expect("write target payload");
+		let metadata = fs::metadata(&target).expect("stat target");
+		let identity = ExactFileIdentity {
+			dev:               metadata.dev(),
+			ino:               metadata.ino(),
+			nlink:             Some(metadata.nlink()),
+			parent_dev:        None,
+			parent_ino:        None,
+			size:              metadata.size(),
+			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
+			directory:         false,
+			detach_only:       false,
+			quarantine_name:   Some(".quarantine".to_owned()),
+			sha256:            Some(sha256(payload)),
+			allow_hard_link:   false,
+			require_hard_link: false,
+		};
+		let (hash_entered_tx, hash_entered_rx) = mpsc::channel();
+		let (hash_resume_tx, hash_resume_rx) = mpsc::channel();
+		platform::set_after_file_hash_hook(Some((hash_entered_tx, hash_resume_rx)));
+		let (exchange_entered_tx, exchange_entered_rx) = mpsc::channel();
+		let (exchange_resume_tx, exchange_resume_rx) = mpsc::channel();
+		platform::set_after_scrub_rollback_exchange_hook(Some((
+			exchange_entered_tx,
+			exchange_resume_rx,
+		)));
+		let target_for_unlink = target.clone();
+		let identity_for_unlink = identity.clone();
+		let unlink =
+			thread::spawn(move || platform::exact_unlink(&target_for_unlink, &identity_for_unlink));
+		hash_entered_rx.recv().expect("wait for post-hash boundary");
+		let detached = root.join(".quarantine");
+		let alias = root.join("late-alias.bin");
+		fs::hard_link(&detached, &alias).expect("link late alias");
+		hash_resume_tx.send(()).expect("resume post-hash check");
+		exchange_entered_rx
+			.recv()
+			.expect("wait for rollback post-exchange boundary");
+		drop(exchange_resume_tx);
+		assert!(unlink.join().is_err(), "rollback post-exchange interruption did not abort");
+		platform::set_after_file_hash_hook(None);
+		platform::set_after_scrub_rollback_exchange_hook(None);
+		assert_eq!(fs::read(&target).expect("read restored original"), payload);
+		assert_eq!(
+			fs::metadata(&target)
+				.expect("stat restored original")
+				.nlink(),
+			2
+		);
+		assert_eq!(fs::read(&alias).expect("read external alias"), payload);
+		let retained_placeholder = fs::metadata(&detached).expect("stat quarantined placeholder");
+		assert_eq!(retained_placeholder.len(), 0);
 		let rollback_debris: Vec<_> = fs::read_dir(&root)
 			.expect("list root")
 			.map(|entry| entry.expect("read entry").file_name())

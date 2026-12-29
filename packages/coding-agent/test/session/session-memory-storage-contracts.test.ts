@@ -374,6 +374,50 @@ describe("exclusive disposable build locks", () => {
 		expect(storage.existsSync(lockPath)).toBe(false);
 	});
 
+	it("recovers a canonical append lock after a reclaim-lock hard-link refusal", async () => {
+		if (process.platform === "win32") return;
+		const home = fs.realpathSync(await makeTempDir("gjc-append-lock-reclaim-home-"));
+		const appendLocksDir = path.join(home, ".gjc", "runtime", "append-locks");
+		fs.mkdirSync(appendLocksDir, { recursive: true, mode: 0o700 });
+		const lockPath = path.join(appendLocksDir, `gjc-${"a".repeat(64)}.append-lock`);
+		const aliasPath = `${lockPath}.alias`;
+		const record = `${JSON.stringify({ pid: 2_147_483_647, incarnation: "absent:1", token: "stale" })}\n`;
+		fs.writeFileSync(lockPath, record, { mode: 0o600 });
+		vi.spyOn(os, "homedir").mockReturnValue(home);
+
+		let refused = false;
+		const reclaimFlags: Array<boolean | undefined> = [];
+		const realExactUnlink = native.exactUnlink;
+		const exactUnlink = vi.spyOn(native, "exactUnlink").mockImplementation((target, identity) => {
+			if (target === lockPath && identity.reclaimLock === true) {
+				reclaimFlags.push(identity.reclaimLock);
+				if (!refused) {
+					refused = true;
+					// Native restores the verified detached original over the exchange
+					// placeholder before refusing, preserving the external alias.
+					fs.linkSync(lockPath, aliasPath);
+					return { ok: false, code: "hard_link_unsupported" };
+				}
+			}
+			return realExactUnlink(target, identity);
+		});
+		try {
+			const storage = new FileSessionStorage();
+			expect(storage.acquireExclusiveLockSync!(lockPath)).toBeUndefined();
+			expect(reclaimFlags).toEqual([true]);
+			expect(fs.readFileSync(lockPath, "utf8")).toBe(record);
+			expect(fs.readFileSync(aliasPath, "utf8")).toBe(record);
+			fs.rmSync(aliasPath);
+			const lock = storage.acquireExclusiveLockSync!(lockPath);
+			expect(lock).toBeDefined();
+			lock!.releaseSync();
+			expect(fs.existsSync(lockPath)).toBe(false);
+		} finally {
+			exactUnlink.mockRestore();
+			vi.restoreAllMocks();
+		}
+	});
+
 	it("does not publish a lock before owner metadata is durable", async () => {
 		const dir = await makeTempDir("gjc-exclusive-lock-owner-write-");
 		const storage = new FileSessionStorage();
