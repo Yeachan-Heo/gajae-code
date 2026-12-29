@@ -13581,15 +13581,15 @@ test("native notifications host preserves an uncertain queued prompt admission f
 	);
 	const endpointFile = path.join(cwd, ".gjc", "state", "sdk", `${sessionId}.json`);
 	await waitFor(() => fs.existsSync(endpointFile), "SDK endpoint");
-	const endpoint = JSON.parse(fs.readFileSync(endpointFile, "utf8")) as { url: string; token: string };
+	const endpoint = (await Bun.file(endpointFile).json()) as { url: string; token: string };
 	const frames: Record<string, unknown>[] = [];
 	const socket = new WebSocket(`${endpoint.url}/?token=${encodeURIComponent(endpoint.token)}`);
 	sockets.push(socket);
 	socket.addEventListener("message", event => frames.push(JSON.parse(String(event.data))));
-	await new Promise<void>((resolve, reject) => {
-		socket.addEventListener("open", () => resolve(), { once: true });
-		socket.addEventListener("error", () => reject(new Error("WS error")), { once: true });
-	});
+	const opened = Promise.withResolvers<void>();
+	socket.addEventListener("open", () => opened.resolve(), { once: true });
+	socket.addEventListener("error", () => opened.reject(new Error("WS error")), { once: true });
+	await opened.promise;
 
 	socket.send(
 		JSON.stringify({
