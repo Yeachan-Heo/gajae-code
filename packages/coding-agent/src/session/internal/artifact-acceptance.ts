@@ -1,6 +1,10 @@
 import * as crypto from "node:crypto";
 import { type ManagedFileSnapshot, sameIdentity } from "../../sdk/session-readonly/inspection";
-import { type ArtifactGroupIdentity, validateArtifactGroupIdentity } from "./artifact-group-record";
+import {
+	type ArtifactGroupIdentity,
+	type ArtifactGroupItem,
+	validateArtifactGroupIdentity,
+} from "./artifact-group-record";
 import { inspectPrivateArtifactEvidence } from "./artifact-group-store";
 import { assertDisjointArtifactRoots } from "./artifact-id-control";
 import { captureInventoryTranscript, fingerprintArtifactTranscript } from "./artifact-transcript-inventory";
@@ -63,7 +67,7 @@ function decision(target: ArtifactAcceptanceTarget, identity: Identity) {
 		if (observed?.dev !== root.dev || observed.ino !== root.ino) throw new Error("artifact_bucket_changed");
 	};
 	check();
-	return { key, root, decisionName, bytes, transaction, check };
+	return { key, root, decisionName, bytes, transaction, items: evidence.result.items, check };
 }
 
 /**
@@ -113,6 +117,15 @@ export async function recordPrivateArtifactAcceptance(
 export async function inspectPrivateArtifactAcceptance(
 	input: ArtifactAcceptanceTarget,
 ): Promise<{ status: "accepted"; transaction: ArtifactGroupIdentity } | { status: "unknown" }> {
+	const group = await inspectAcceptedArtifactGroup(input);
+	return group ? { status: "accepted", transaction: group.transaction } : { status: "unknown" };
+}
+
+/** Verified members for a separately approved offline reader. Not permission to search. */
+export async function inspectAcceptedArtifactGroup(input: ArtifactAcceptanceTarget): Promise<{
+	readonly transaction: ArtifactGroupIdentity;
+	readonly items: readonly ArtifactGroupItem[];
+} | null> {
 	try {
 		const target = { ...input };
 		const { witness, transcripts, name, transcriptId } = target;
@@ -129,18 +142,18 @@ export async function inspectPrivateArtifactAcceptance(
 		);
 		try {
 			const file = bucket.captureArtifactDescriptor(proof.decisionName);
-			if (file?.nlink !== 1n || file.size !== proof.bytes.length) return { status: "unknown" };
+			if (file?.nlink !== 1n || file.size !== proof.bytes.length) return null;
 			const { bytes } = bucket.readRangeExpectedSync(proof.decisionName, 0, file.size, file);
-			if (!proof.bytes.equals(bytes)) return { status: "unknown" };
+			if (!proof.bytes.equals(bytes)) return null;
 			const after = decision(target, identity);
-			if (!after.bytes.equals(proof.bytes)) return { status: "unknown" };
+			if (!after.bytes.equals(proof.bytes)) return null;
 			bucket.readRangeExpectedSync(proof.decisionName, 0, 0, file);
 			proof.check();
-			return { status: "accepted", transaction: proof.transaction };
+			return { transaction: proof.transaction, items: after.items };
 		} finally {
 			bucket.close();
 		}
 	} catch {
-		return { status: "unknown" };
+		return null;
 	}
 }

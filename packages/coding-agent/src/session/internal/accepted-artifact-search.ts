@@ -1,0 +1,140 @@
+import { isEmbeddedCompiledModule } from "@gajae-code/utils/env";
+import type { ArtifactAcceptanceTarget } from "./artifact-acceptance";
+import { type ArtifactGroupIdentity, validateArtifactGroupIdentity } from "./artifact-group-record";
+import type { ManagedDirectoryRoot } from "./managed-session-storage";
+
+/** Trusted, separately granted search permission for one final offline transaction.
+ * Revoke when the session, final mapping, approval set or masking policy changes. */
+export interface AcceptedArtifactSearchScope {
+	readonly target: ArtifactAcceptanceTarget;
+	readonly transaction: ArtifactGroupIdentity;
+	readonly approvedIds: readonly number[];
+	readonly plainSecrets: readonly string[];
+	readonly isCurrent: () => boolean;
+}
+
+export interface AcceptedSearchRequest {
+	readonly parent: ManagedDirectoryRoot;
+	readonly witness: ManagedDirectoryRoot;
+	readonly transcripts: ManagedDirectoryRoot;
+	readonly sessionId: string;
+	readonly generation: string;
+	readonly attemptId: string;
+	readonly name: string;
+	readonly transcriptId: string;
+	readonly transaction: ArtifactGroupIdentity;
+	readonly approvedIds: readonly number[];
+	readonly plainSecrets: readonly string[];
+	readonly query: string;
+}
+
+export interface AcceptedSearchResult {
+	readonly kind: "exact" | "fulltext";
+	readonly hits: readonly { readonly id: string; readonly snippet: string }[];
+}
+
+// One extra worker, independent of the exact reader's slots. Do not queue
+// bodies or return the slot on cancellation until the thread actually exits.
+let active = false;
+
+function snapshot<T>(input: readonly T[], limit: number): T[] {
+	if (!Array.isArray(input)) throw new Error("artifact_search_refused");
+	const length = input.length;
+	if (!Number.isSafeInteger(length) || length < 0 || length > limit) throw new Error("artifact_search_refused");
+	const result: T[] = [];
+	for (let i = 0; i < length; i++) result.push(input[i]);
+	return result;
+}
+
+/** One disposable index per query. The owner excludes writers and GC for the
+ * whole operation and rechecks its lease again at any later delivery boundary. */
+export async function searchAcceptedArtifacts(
+	scope: AcceptedArtifactSearchScope,
+	query: string,
+	signal: AbortSignal,
+): Promise<AcceptedSearchResult> {
+	signal.throwIfAborted();
+	if (active) throw new Error("artifact_search_busy");
+	const { target, isCurrent } = scope;
+	const { parent, witness, transcripts, sessionId, generation, attemptId, name, transcriptId } = target;
+	const check = () => {
+		signal.throwIfAborted();
+		try {
+			if (isCurrent() !== true) throw new Error("artifact_search_scope_revoked");
+			parent.verifyRootSecurity();
+			witness.verifyRootSecurity();
+			transcripts.verifyRootSecurity();
+		} catch {
+			throw new Error("artifact_search_scope_revoked");
+		}
+		signal.throwIfAborted();
+	};
+	const approvedIds = snapshot(scope.approvedIds, 64);
+	const plainSecrets = snapshot(scope.plainSecrets, 256);
+	if (
+		process.platform !== "linux" ||
+		typeof query !== "string" ||
+		query.length > 512 ||
+		approvedIds.some(id => !Number.isSafeInteger(id) || id < 0 || Object.is(id, -0)) ||
+		plainSecrets.some(secret => typeof secret !== "string" || secret.length > 16384 || !secret.isWellFormed()) ||
+		plainSecrets.reduce((total, secret) => total + secret.length, 0) > 16384
+	)
+		throw new Error("artifact_search_refused");
+	if (
+		[sessionId, generation, attemptId, name, transcriptId].some(
+			value => typeof value !== "string" || value.length > 1024,
+		)
+	)
+		throw new Error("artifact_search_refused");
+	const request: AcceptedSearchRequest = {
+		parent: parent.subtreeRootAuthority,
+		witness: witness.subtreeRootAuthority,
+		transcripts: transcripts.subtreeRootAuthority,
+		sessionId,
+		generation,
+		attemptId,
+		name,
+		transcriptId,
+		transaction: validateArtifactGroupIdentity(scope.transaction),
+		approvedIds,
+		plainSecrets,
+		query,
+	};
+	check();
+	if (active) throw new Error("artifact_search_busy");
+	const worker = isEmbeddedCompiledModule()
+		? new Worker("./packages/coding-agent/src/session/internal/accepted-artifact-search-worker.ts", {
+				type: "module",
+			})
+		: new Worker(new URL("./accepted-artifact-search-worker.ts", import.meta.url).href, { type: "module" });
+	active = true;
+	const { promise, resolve, reject } = Promise.withResolvers<AcceptedSearchResult>();
+	let response: AcceptedSearchResult | null = null;
+	const fail = () => reject(new Error("artifact_search_refused"));
+	const abort = () => reject(signal.reason);
+	worker.addEventListener(
+		"close",
+		() => {
+			active = false;
+			if (response) resolve(response);
+			else fail();
+		},
+		{ once: true },
+	);
+	try {
+		worker.onerror = fail;
+		worker.onmessageerror = fail;
+		worker.onmessage = event => {
+			response = event.data;
+			worker.terminate();
+		};
+		signal.addEventListener("abort", abort, { once: true });
+		worker.postMessage(request);
+		const result = await promise;
+		check();
+		return result;
+	} finally {
+		signal.removeEventListener("abort", abort);
+		if (!response) worker.terminate();
+	}
+}
