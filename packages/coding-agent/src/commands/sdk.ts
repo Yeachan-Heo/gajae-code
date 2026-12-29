@@ -541,7 +541,15 @@ export async function openLifecycleSessionManager(
 				// Ephemeral sessions keep transcripts in memory only
 				sessionManager = SessionManager.inMemory(cwd);
 			} else {
-				sessionManager = await createSessionManager(parsed, cwd, lifecycleSettings, ownership.surface);
+				sessionManager = await createSessionManager(
+					parsed,
+					cwd,
+					lifecycleSettings,
+					ownership.surface,
+					undefined,
+					undefined,
+					request.spawnProvenance === undefined ? undefined : { spawnProvenance: request.spawnProvenance },
+				);
 			}
 		} else {
 			const snapshot = await captureLifecycleTranscript(request, cwd, agentDir, migrationPolicy);
@@ -1319,6 +1327,7 @@ export async function runSessionHost(
 					agentDir,
 					ephemeral: request.ephemeral,
 					sessionManager: opened?.sessionManager,
+					...(request.spawnProvenance === undefined ? {} : { spawnProvenance: request.spawnProvenance }),
 					// Either the parent or Desktop can require opt-in; neither can relax the other.
 					...(inheritedContext?.requireProjectMcpOptIn ||
 					process.env.GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN === "1"
