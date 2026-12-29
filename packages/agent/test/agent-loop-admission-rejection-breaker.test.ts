@@ -8,7 +8,7 @@ import type {
 	AgentTool,
 	StreamFn,
 } from "@gajae-code/agent-core/types";
-import type { AssistantMessage } from "@gajae-code/ai";
+import type { AssistantMessage, ToolChoice } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import * as z from "zod/v4";
@@ -84,7 +84,14 @@ function assertToolPairing(messages: readonly AgentMessage[]): void {
 	for (const id of calledIds) expect(resultIds.has(id)).toBe(true);
 }
 
-async function run(steps: ScriptStep[], options?: { fallbackManaged?: boolean }) {
+async function run(
+	steps: ScriptStep[],
+	options?: {
+		fallbackManaged?: boolean;
+		toolChoice?: ToolChoice;
+		onManagedAttemptAccepted?: () => void;
+	},
+) {
 	const executions: string[] = [];
 	const context: AgentContext = {
 		systemPrompt: [""],
@@ -97,6 +104,8 @@ async function run(steps: ScriptStep[], options?: { fallbackManaged?: boolean })
 		model: mock,
 		convertToLlm: identityConverter,
 		...(options?.fallbackManaged ? { fallbackManaged: true } : {}),
+		...(options?.toolChoice ? { getToolChoice: () => options.toolChoice } : {}),
+		...(options?.onManagedAttemptAccepted ? { onManagedAttemptAccepted: options.onManagedAttemptAccepted } : {}),
 	};
 	const stream = agentLoop(
 		[createUserMessage("inspect the repository")],
@@ -154,6 +163,38 @@ describe("tool admission rejection loop guard", () => {
 		expect(terminal.message.errorMessage).toContain("admission");
 		expect(terminal.message.errorMessage).toContain('Tool call "read" was not admitted by the submitted tool list.');
 		assertToolPairing(messages);
+	}, 30_000);
+
+	it("keeps managed acceptance for the upstream response that trips the breaker", async () => {
+		const batch = toolCalls(["tool-1", "tool-2"]);
+		const step: ScriptStep = { submittedTools: ["proxy_read", "proxy_bash"], content: batch };
+		const repeated = Array.from({ length: 30 }, () => step);
+		let accepted = 0;
+		const { requests } = await run(repeated, {
+			fallbackManaged: true,
+			onManagedAttemptAccepted: () => {
+				accepted += 1;
+			},
+		});
+
+		expect(requests).toBe(2);
+		expect(accepted).toBe(2);
+	}, 30_000);
+
+	it("uses a cause-neutral breaker diagnostic for tool-choice rejections", async () => {
+		const batch = toolCalls(["tool-1", "tool-2"]);
+		const step: ScriptStep = { submittedTools: ["read", "bash"], content: batch };
+		const repeated = Array.from({ length: 30 }, () => step);
+		const { executions, requests, messages } = await run(repeated, { toolChoice: "none" });
+
+		expect(requests).toBe(2);
+		expect(executions).toEqual([]);
+		const last = messages.findLast(message => message.role === "assistant");
+		if (last?.role !== "assistant") throw new Error("expected assistant message");
+		expect(last.stopReason).toBe("error");
+		expect(last.errorMessage).toContain("rejected by tool admission");
+		expect(last.errorMessage).toContain('toolChoice is "none"');
+		expect(last.errorMessage).not.toContain("requested tools did not match");
 	}, 30_000);
 
 	it("allows a retry after the submitted tool list updates and admits the same calls", async () => {

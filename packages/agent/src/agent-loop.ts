@@ -65,6 +65,7 @@ import {
 import {
 	isLocalDispatchRefusalError,
 	isLocalDispatchRefusalMessage,
+	localDispatchRefusalErrorFromMessage,
 	markLocalDispatchRefusal,
 	safeLocalErrorCode,
 	transferLocalDispatchRefusal,
@@ -5445,6 +5446,11 @@ async function runLoopBody(
 				return;
 			}
 
+			// One provider invocation is committed before any tool can run. The upstream
+			// outcome decides managed acceptance; a later local terminal conversion or
+			// consumer abort does not.
+			const providerAccepted = message.stopReason !== "error" && message.stopReason !== "aborted";
+
 			// Detect an all-rejected admission batch before the assistant terminal is
 			// published, so the terminal error reaches canonical message_end consumers
 			// instead of relying on a late loop-local mutation after flush.
@@ -5486,13 +5492,14 @@ async function runLoopBody(
 				allToolCallsRejectedByAdmission &&
 				consecutiveAdmissionRejectedTurns >= MAX_CONSECUTIVE_ADMISSION_REJECTED_TURNS;
 			if (admissionBreakerTriggered) {
-				// A provider/tool-list mismatch that rejects every call in each batch
-				// would otherwise feed the same rejection back to the model forever.
+				// Every call in each batch was rejected by local admission; retry or
+				// fallback would resend the same configuration and re-bill the model.
 				message.stopReason = "error";
-				const breakerMessage = `Stopping after ${consecutiveAdmissionRejectedTurns} consecutive turns where every tool call was rejected by tool admission${lastAdmissionRejection ? ` (${lastAdmissionRejection})` : ""}; the model's requested tools did not match the submitted tool list.`;
+				const breakerMessage = `Stopping after ${consecutiveAdmissionRejectedTurns} consecutive turns where every tool call was rejected by tool admission${lastAdmissionRejection ? ` (${lastAdmissionRejection})` : ""}.`;
 				message.errorMessage = message.errorMessage
 					? `${message.errorMessage} | ${breakerMessage}`
 					: breakerMessage;
+				markLocalDispatchRefusal(message, localDispatchRefusalErrorFromMessage({ errorMessage: breakerMessage }));
 			}
 			if (attemptTransaction) {
 				message = managedAssistantShell(message, config.model, new Set<string>(), true);
@@ -5503,9 +5510,6 @@ async function runLoopBody(
 				newMessages[newMessages.length - 1] = message;
 			}
 
-			// One provider invocation is committed before any tool can run.
-			// The provider outcome decides fallback acceptance; a later consumer abort does not.
-			const providerAccepted = message.stopReason !== "error" && message.stopReason !== "aborted";
 			if (escapedToolTransaction) {
 				const acceptedMessage = escapedToolTransaction.acceptedAssistantSnapshot(message);
 				const contextIndex = currentContext.messages.lastIndexOf(message);
