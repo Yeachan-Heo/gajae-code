@@ -311,6 +311,40 @@ test("failed explicit reservation cleanup preserves a file added after its empty
 	}
 });
 
+test("failed explicit new-session root reservation releases only the new claim and keeps the original writer", async () => {
+	const { cwd, file } = await transcript();
+	const fork = await forkEmbeddedSession({ file, cwd, directory: cwd });
+	cleanups.push(() => fork.close().catch(() => {}));
+	const writer = fork.getSessionId();
+	const predecessor = fork.getSessionFile()!;
+	const before = await Bun.file(predecessor).text();
+	const realRename = natives.renameNoReplacePath;
+	let reservedRoot: string | undefined;
+	const renameSpy = vi.spyOn(natives, "renameNoReplacePath").mockImplementation((source, destination) => {
+		if (typeof source === "string" && source.includes(".local-")) {
+			reservedRoot = destination;
+			throw new Error("simulated_local_root_conflict");
+		}
+		return realRename(source, destination);
+	});
+	try {
+		await expect(fork.prepareNewSession({ parentSession: fork.getSessionFile() })).rejects.toThrow(
+			"simulated_local_root_conflict",
+		);
+	} finally {
+		renameSpy.mockRestore();
+	}
+	if (!reservedRoot) throw new Error("Missing reserved root");
+	const name = path.basename(reservedRoot);
+	const separator = name.lastIndexOf("_");
+	if (separator < 0) throw new Error("Missing session id in reserved root");
+	const newSessionId = name.slice(separator + 1);
+	// The claim must be gone before any close or retry can settle it.
+	expect((await probe(newSessionId))?.state).toBe("free");
+	expect((await probe(writer))?.state).toBe("held");
+	expect(await Bun.file(predecessor).text()).toBe(before);
+});
+
 test("managed reserved first write treats a pre-install store failure as not published", async () => {
 	const { agentDir, cwd, file } = await transcript();
 	const fork = await forkEmbeddedSession({ file, cwd, agentDir, managed: true as const });

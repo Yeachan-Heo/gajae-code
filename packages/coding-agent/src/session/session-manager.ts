@@ -13281,7 +13281,13 @@ export class SessionManager {
 		if (sessionFile && this.#forkPublication && header.parentSession === this.#sessionFile)
 			this.#preparedForks.set(stage, this.#forkRecorder(sessionFile));
 		if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(sessionId);
-		if (this.#preparedForks.has(stage)) this.#reserveForkLocalRoot(stage);
+		if (this.#preparedForks.has(stage)) {
+			try {
+				this.#reserveForkLocalRoot(stage);
+			} catch (error) {
+				return this.#discardFailedBranch(stage, error);
+			}
+		}
 		return stage;
 	}
 
@@ -13692,16 +13698,18 @@ export class SessionManager {
 			}
 			return stage;
 		} catch (error) {
-			try {
-				await this.discardPreparedNewSession(stage);
-			} catch (cleanupError) {
-				throw new AggregateError(
-					[error, cleanupError],
-					"Branch preparation and staged session cleanup both failed.",
-				);
-			}
-			throw error;
+			return this.#discardFailedBranch(stage, error);
 		}
+	}
+
+	// Preparation failed before the caller received a handle it could discard.
+	async #discardFailedBranch(stage: PreparedNewSessionState, error: unknown): Promise<never> {
+		try {
+			await this.discardPreparedNewSession(stage);
+		} catch (cleanupError) {
+			throw new AggregateError([error, cleanupError], "Branch preparation and staged session cleanup both failed.");
+		}
+		throw error;
 	}
 
 	/** Publish a prepared successor synchronously after all readiness awaits succeed. @internal */
