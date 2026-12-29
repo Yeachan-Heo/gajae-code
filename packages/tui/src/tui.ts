@@ -5457,21 +5457,95 @@ export class TUI extends Container {
 	}
 
 	// Only strip unstyled spaces. EL does not preserve attributes such as
-	// reverse video on selected text, or the background of a tool card.
+	// reverse video on selected text, or the background of a tool card. A
+	// trailing reset is common: a card paints its fill and resets the
+	// background before the outer box pads its last cell with a plain space.
+	// Track the active space-visible attributes instead of rejecting any
+	// styled row, or that plain pad survives and wraps into a blank row when
+	// the pane narrows by one column.
 	#unpaddedRow(line: string): string {
-		const end = line.endsWith(SEGMENT_RESET) ? line.length - SEGMENT_RESET.length : line.length;
-		if (line[end - 1] !== " ") return line;
-		let last = end;
-		while (last > 0 && line[last - 1] === " ") last--;
-		// A title may reset its foreground and weight before the plain fill.
-		// Keep inverse, background, link and underline fills intact.
-		const esc = line.indexOf("\x1b");
-		if (esc >= 0 && esc < last) {
-			// Match exactly one foreground color, never a combined SGR such as 38;5;1;7 (inverse).
-			const plainFill = /^(?:[^\x1b]|\x1b\[(?:0|1|2|22|39|38;5;\d+|38;2;\d+;\d+;\d+)m)*$/;
-			if (!plainFill.test(line.slice(0, last))) return line;
+		const trailingSpaces: Array<{ index: number; styled: boolean }> = [];
+		let background = false;
+		let inverse = false;
+		let underline = false;
+		let overline = false;
+		let strike = false;
+		let blink = false;
+		let link = false;
+		let unknown = false;
+		const spaceStyled = () => background || inverse || underline || overline || strike || blink || link || unknown;
+		for (const match of line.matchAll(TERMINAL_TOKEN)) {
+			const token = match[0]!;
+			const start = match.index ?? 0;
+			if (token.startsWith("\x1b")) {
+				if (token.startsWith("\x1b[") && token.endsWith("m")) {
+					const body = token.slice(2, -1);
+					const params = body.length === 0 ? [0] : body.split(";").map(value => Number(value));
+					for (let index = 0; index < params.length; index++) {
+						const code = params[index]!;
+						if (!Number.isFinite(code)) {
+							unknown = true;
+							continue;
+						}
+						if (code === 0) {
+							background = false;
+							inverse = false;
+							underline = false;
+							overline = false;
+							strike = false;
+							blink = false;
+							unknown = false;
+						} else if (code === 4 || code === 21) underline = true;
+						else if (code === 24) underline = false;
+						else if (code === 5 || code === 6) blink = true;
+						else if (code === 25) blink = false;
+						else if (code === 7) inverse = true;
+						else if (code === 27) inverse = false;
+						else if (code === 9) strike = true;
+						else if (code === 29) strike = false;
+						else if (code === 49) background = false;
+						else if (code === 53) overline = true;
+						else if (code === 55) overline = false;
+						else if (code === 48) {
+							background = true;
+							if (params[index + 1] === 5) index += 2;
+							else if (params[index + 1] === 2) index += 4;
+						} else if (code === 38 || code === 58) {
+							if (params[index + 1] === 5) index += 2;
+							else if (params[index + 1] === 2) index += 4;
+						} else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
+							// Foreground color does not make a space cell visually distinct.
+						} else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) background = true;
+						else if (code === 1 || code === 2 || code === 3 || code === 22 || code === 23 || code === 39 || code === 59) {
+							// Weight, italic, foreground, and underline-color transitions do
+							// not make a space cell visually distinct.
+						} else unknown = true;
+					}
+				} else if (token.startsWith("\x1b]8;")) {
+					const rest = token.slice(4).replace(/(?:\x07|\x1b\\)$/, "");
+					const separator = rest.indexOf(";");
+					link = separator >= 0 && rest.slice(separator + 1).length > 0;
+				}
+				continue;
+			}
+			for (let offset = 0; offset < token.length; offset++) {
+				const character = token[offset]!;
+				if (character === " ") trailingSpaces.push({ index: start + offset, styled: spaceStyled() });
+				else trailingSpaces.length = 0;
+			}
 		}
-		return line.slice(0, last) + line.slice(end);
+		if (trailingSpaces.length === 0) return line;
+		let removable = trailingSpaces.length;
+		while (removable > 0 && !trailingSpaces[removable - 1]!.styled) removable--;
+		if (removable === trailingSpaces.length) return line;
+		const remove = trailingSpaces.slice(removable).map(cell => cell.index);
+		let result = "";
+		let last = 0;
+		for (const index of remove) {
+			result += line.slice(last, index);
+			last = index + 1;
+		}
+		return result + line.slice(last);
 	}
 
 	#padLineToWidth(line: string, width: number): string {
@@ -8233,7 +8307,10 @@ export class TUI extends Container {
 			const historyEnd = newLines.length - (page?.length ?? 0);
 			for (let i = 0; i < historyEnd; i++) {
 				if (i > 0) buffer += "\r\n";
-				buffer += newLines[i];
+				const line = newLines[i]!;
+				// Match the repaint path: literal right padding on an otherwise
+				// styled row wraps into a blank continuation when the pane narrows.
+				buffer += TERMINAL.isImageLine(line) ? line : this.#unpaddedRow(line);
 			}
 			if (page) {
 				if (historyEnd) buffer += "\r\n";
