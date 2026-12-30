@@ -9955,6 +9955,7 @@ interface AdoptedArtifactManagerMoveRelocation {
 
 interface ManagedMoveSourceRestore {
 	readonly restoredTranscript: ManagedFileSnapshot | null;
+	readonly transcriptRekeyed: boolean;
 	readonly artifactsRekeyed: boolean;
 }
 
@@ -10125,6 +10126,12 @@ export class SessionManager {
 	#cwdMoveWork = new Map<symbol, Set<Promise<void>>>();
 	#cwdReadLeaseOwner = Symbol("cwd-read-lease-owner");
 	#cwdGeneration = 0;
+	#moveRecoveryRequired = false;
+
+	/** @internal Neither side of a failed rollback is safe for further dispatch. */
+	requiresMoveRecovery(): boolean {
+		return this.#moveRecoveryRequired;
+	}
 	/**
 	 * Listeners invoked after every committed `moveTo`, for every move surface
 	 * (`move_session`, TUI `/move`, SDK/ACP `session.cwd.move`). They receive the previous
@@ -15082,6 +15089,11 @@ export class SessionManager {
 	}): Promise<void> {
 		// A retired writer cannot publish an abort against its successor.
 		if (!this.#ownsCwdTransition()) return;
+		if (move.preserveRecoveryJournal) {
+			this.#moveRecoveryRequired = true;
+			this.#artifactOwnerToken = Symbol("move-recovery-required");
+			this.#artifactLifecycle = Symbol("move-recovery-required");
+		}
 		// Native rollback outcome is established before recovery listeners run.
 		this.#uncommittedCwdMoveOwner = undefined;
 		for (const listener of [...this.#moveAbortListeners]) {
@@ -15209,6 +15221,7 @@ export class SessionManager {
 		const owner = this.#cwdTransitionOwner;
 		if (this.#cwdMoveAdmissionClosed && (owner === undefined || !this.#cwdMoveAdmittedOwners.has(owner)))
 			throw new Error("Session cwd move admission is closed.");
+		if (this.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
 		const previousCwd = this.cwd;
 		const previousSessionDir = this.sessionDir;
 		const previousSessionFile = this.#sessionFile;
@@ -15442,6 +15455,16 @@ export class SessionManager {
 				const sourceStore = managedSourceStore;
 				const destinationStore = managedDestinationStore;
 				if (!sourceStore || !destinationStore) throw new Error("managed_move_authority_unavailable");
+				// A refusal that happened before any publication must not adopt the foreign
+				// snapshot as this manager's next expected identity. Treat it as an untouched
+				// source: preserve the caller's original error and leave the fence unchanged.
+				if (
+					managedTranscript &&
+					previousPersistIdentity &&
+					!sameManagedTranscript(managedTranscript.identity, previousPersistIdentity)
+				) {
+					return { restoredTranscript: managedTranscript, transcriptRekeyed: false, artifactsRekeyed: false };
+				}
 				if (managedArtifacts && !managedPublishedArtifacts) {
 					try {
 						managedPublishedArtifacts = destinationStore.captureTree(path.basename(newArtifactDir));
@@ -15449,42 +15472,85 @@ export class SessionManager {
 						if (!(captureError instanceof Error) || captureError.message !== "not_found") throw captureError;
 					}
 				}
-				let artifactsRekeyed = false;
 				const sourceArtifactsSnapshot = managedArtifacts;
 				const publishedArtifactsSnapshot = managedPublishedArtifacts;
-				if (sourceArtifactsSnapshot && publishedArtifactsSnapshot) {
+				let restoreArtifacts = false;
+				if (sourceArtifactsSnapshot) {
 					let sourceArtifacts: native.NativeDirectoryTreeSnapshot | undefined;
 					try {
 						sourceArtifacts = sourceStore.captureTree(path.basename(oldArtifactDir));
 					} catch (captureError) {
 						if (!(captureError instanceof Error) || captureError.message !== "not_found") throw captureError;
 					}
-					if (!sourceArtifacts || !retainedTreeSnapshotEquals(sourceArtifacts, sourceArtifactsSnapshot)) {
-						if (sourceArtifacts) sourceStore.removeTreeExpected(path.basename(oldArtifactDir), sourceArtifacts);
-						await copyManagedTree(
-							destinationStore,
-							path.basename(newArtifactDir),
-							sourceStore,
-							path.basename(oldArtifactDir),
-							publishedArtifactsSnapshot,
-						);
-						// The restored namespace has a new directory identity, even at the same path.
-						this.#artifactManager = null;
-						this.#artifactManagerSessionFile = null;
-						artifactsRekeyed = true;
-						const restored = sourceStore.captureTree(path.basename(oldArtifactDir));
-						if (!retainedTreeSnapshotContentEquals(restored, sourceArtifactsSnapshot))
-							throw new Error("managed_move_source_restore_mismatch");
+					if (sourceArtifacts) {
+						// Another writer may have recreated the source tree. Only the exact
+						// move-owned tree is safe to reuse; anything else is preserved as-is.
+						if (!retainedTreeSnapshotEquals(sourceArtifacts, sourceArtifactsSnapshot))
+							throw new Error("managed_move_source_artifacts_changed");
+					} else {
+						if (!publishedArtifactsSnapshot) throw new Error("managed_move_source_artifacts_unavailable");
+						restoreArtifacts = true;
 					}
+				} else {
+					let unexpectedSourceArtifacts = false;
+					try {
+						sourceStore.captureTree(path.basename(oldArtifactDir));
+						unexpectedSourceArtifacts = true;
+					} catch (captureError) {
+						if (!(captureError instanceof Error) || captureError.message !== "not_found") throw captureError;
+					}
+					if (unexpectedSourceArtifacts) throw new Error("managed_move_source_artifacts_changed");
 				}
-				if (managedTranscript && !sourceStore.readExpected(path.basename(oldSessionFile)))
-					await sourceStore.publishNoReplace(path.basename(oldSessionFile), managedTranscript.bytes);
-				const restoredTranscript = sourceStore.readExpected(path.basename(oldSessionFile));
+				const sourceTranscript = sourceStore.readExpected(path.basename(oldSessionFile));
+				if (managedTranscript) {
+					if (
+						sourceTranscript &&
+						(!sameManagedTranscript(sourceTranscript.identity, managedTranscript.identity) ||
+							!sourceTranscript.bytes.equals(managedTranscript.bytes))
+					)
+						throw new ManagedAppendIdentityMismatchError(path.basename(oldSessionFile));
+				} else if (sourceTranscript !== null) {
+					throw new ManagedAppendIdentityMismatchError(path.basename(oldSessionFile));
+				}
+				let artifactsRekeyed = false;
+				if (restoreArtifacts && sourceArtifactsSnapshot && publishedArtifactsSnapshot) {
+					await copyManagedTree(
+						destinationStore,
+						path.basename(newArtifactDir),
+						sourceStore,
+						path.basename(oldArtifactDir),
+						publishedArtifactsSnapshot,
+					);
+					// The restored namespace has a new directory identity, even at the same path.
+					this.#artifactManager = null;
+					this.#artifactManagerSessionFile = null;
+					artifactsRekeyed = true;
+					const restored = sourceStore.captureTree(path.basename(oldArtifactDir));
+					if (!retainedTreeSnapshotContentEquals(restored, sourceArtifactsSnapshot))
+						throw new Error("managed_move_source_restore_mismatch");
+				}
+				let restoredTranscript = sourceTranscript;
+				let transcriptRekeyed = false;
+				if (managedTranscript && sourceTranscript === null) {
+					let publishedIdentity: ManagedFileSnapshot["identity"] | undefined;
+					await sourceStore.publishNoReplace(path.basename(oldSessionFile), managedTranscript.bytes, identity => {
+						publishedIdentity = identity;
+					});
+					const restored = sourceStore.readExpected(path.basename(oldSessionFile));
+					if (
+						!restored?.bytes.equals(managedTranscript.bytes) ||
+						!publishedIdentity ||
+						!sameManagedTranscript(restored.identity, publishedIdentity)
+					)
+						throw new ManagedAppendIdentityMismatchError(path.basename(oldSessionFile));
+					restoredTranscript = restored;
+					transcriptRekeyed = true;
+				}
 				let transcriptMatches = restoredTranscript === null;
 				if (managedTranscript)
 					transcriptMatches = restoredTranscript?.bytes.equals(managedTranscript.bytes) === true;
 				if (!transcriptMatches) throw new ManagedAppendIdentityMismatchError(path.basename(oldSessionFile));
-				return { restoredTranscript, artifactsRekeyed };
+				return { restoredTranscript, transcriptRekeyed, artifactsRekeyed };
 			};
 			try {
 				// The move republishes this session's transcript at its new path, if it has one on disk.
@@ -15598,17 +15664,50 @@ export class SessionManager {
 				}
 			} catch (err) {
 				let artifactsRekeyed = false;
+				let transcriptRekeyed = false;
 				let managedRollbackCompleted = false;
 				let restoredTranscript: ManagedFileSnapshot | null = null;
 				if (managedMove && managedDestinationStore) {
+					const destinationStore = managedDestinationStore;
 					try {
 						const rollback = rollbackManagedMove;
 						if (!rollback) throw new Error("managed_move_authority_unavailable");
 						const restored = await rollback();
 						artifactsRekeyed = restored.artifactsRekeyed;
+						transcriptRekeyed = restored.transcriptRekeyed;
 						restoredTranscript = restored.restoredTranscript;
 						managedRollbackCompleted = true;
 					} catch (rollbackErr) {
+						// A failed restore cannot prove the predecessor is ours again. Retain any
+						// published destination as the active transcript/store authority (never
+						// reactivate the predecessor), while keeping the predecessor cwd visible so
+						// SDK rescopes fail closed instead of reporting a committed move.
+						this.cwd = previousCwd;
+						this.sessionDir = newSessionDir;
+						this.destination = nextDestination;
+						this.#titleHistoryPolicyTrusted = false;
+						this.#relocateSessionFile(newSessionFile);
+						this.#managedTranscriptStoreCache = {
+							directory: path.resolve(newSessionDir),
+							store: destinationStore,
+						};
+						this.#managedPersistExpectedIdentity = managedPublishedTranscript?.identity;
+						this.#artifactManager = null;
+						this.#artifactManagerSessionFile = null;
+						if (adoptedArtifactRelocation && adoptedArtifactRelocation.nextManager === undefined) {
+							try {
+								this.#installAdoptedArtifactManagerRelocation(
+									adoptedArtifactRelocation,
+									nextDestination,
+									newSessionDir,
+									newArtifactDir,
+								);
+							} catch {
+								this.#restoreAdoptedArtifactManager(null, this.#adoptedArtifactManagerOrigin);
+							}
+						}
+						this.#headerExportRevision += 1;
+						this.#noteUncertainTranscriptWrite();
 						await this.#runMoveAbortListeners({ ...moveDetails, preserveRecoveryJournal: true });
 						discardResidentTransitionAndThrow(
 							new Error(`Failed to rollback managed move: ${toError(rollbackErr).message}`, {
@@ -15628,8 +15727,10 @@ export class SessionManager {
 					}
 				}
 				if (managedRollbackCompleted) {
-					this.#managedPersistExpectedIdentity = restoredTranscript?.identity;
-					if (previousPersistIdentity && this.#managedPersistExpectedIdentity) {
+					this.#managedPersistExpectedIdentity = transcriptRekeyed
+						? restoredTranscript?.identity
+						: previousPersistIdentity;
+					if (transcriptRekeyed && previousPersistIdentity && this.#managedPersistExpectedIdentity) {
 						this.#managedRollbackIdentity = Object.freeze({
 							sessionId: this.#sessionId,
 							sessionFile: oldSessionFile,
@@ -15741,6 +15842,7 @@ export class SessionManager {
 			if (rollbackManagedMove) {
 				let restored: ManagedFileSnapshot | null;
 				let artifactsRekeyed = false;
+				let transcriptRekeyed = false;
 				try {
 					if (!managedSourceStore || !previousSessionFile) throw new Error("managed_move_authority_unavailable");
 					const outcome = await rollbackManagedMove().catch(rollbackError => {
@@ -15749,13 +15851,29 @@ export class SessionManager {
 					});
 					if (outcome) {
 						restored = outcome.restoredTranscript;
+						transcriptRekeyed = outcome.transcriptRekeyed;
 						artifactsRekeyed = outcome.artifactsRekeyed;
 					} else {
 						restored = managedSourceStore.readExpected(path.basename(previousSessionFile));
+						if (
+							managedTranscript &&
+							previousPersistIdentity &&
+							restored &&
+							!sameManagedTranscript(restored.identity, previousPersistIdentity)
+						)
+							throw new ManagedAppendIdentityMismatchError(path.basename(previousSessionFile));
 					}
 					if (managedTranscript ? !restored?.bytes.equals(managedTranscript.bytes) : restored !== null)
 						throw new ManagedAppendIdentityMismatchError(path.basename(previousSessionFile));
 				} catch (rollbackError) {
+					// Restore is unproven. Keep the destination transcript/store authority
+					// active and never re-authorize the predecessor store; report the move
+					// from the predecessor cwd so SDK rescopes cannot mistake it for success.
+					this.cwd = previousCwd;
+					const header = this.#fileEntries.find(entry => entry.type === "session") as SessionHeader | undefined;
+					if (header) applyHeaderPatch(header, { cwd: previousCwd });
+					this.#headerExportRevision++;
+					this.#noteUncertainTranscriptWrite();
 					await this.#runMoveAbortListeners({ ...moveDetails, preserveRecoveryJournal: true });
 					throw new Error(`Failed to rollback managed move: ${toError(rollbackError).message}`, {
 						cause: toError(error),
@@ -15782,8 +15900,13 @@ export class SessionManager {
 					managedMove && managedSourceStore
 						? { directory: path.resolve(previousSessionDir), store: managedSourceStore }
 						: null;
-				this.#managedPersistExpectedIdentity = restored?.identity;
-				if (previousSessionFile && previousPersistIdentity && this.#managedPersistExpectedIdentity) {
+				this.#managedPersistExpectedIdentity = transcriptRekeyed ? restored?.identity : previousPersistIdentity;
+				if (
+					transcriptRekeyed &&
+					previousSessionFile &&
+					previousPersistIdentity &&
+					this.#managedPersistExpectedIdentity
+				) {
 					this.#managedRollbackIdentity = Object.freeze({
 						sessionId: this.#sessionId,
 						sessionFile: previousSessionFile,
@@ -16251,6 +16374,7 @@ export class SessionManager {
 	}
 
 	#assertTranscriptPublicationWritable(): void {
+		if (this.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
 		if (this.#stagedTranscriptAdoption)
 			throw new Error("Session transcript publication is unavailable during staged transcript adoption.");
 	}
@@ -29435,6 +29559,7 @@ export class SessionManager {
 	}
 
 	#assertStagedWritable(): void {
+		if (this.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
 		if (this.#stagedAuthorityRevoked()) throw new Error("staged_session_write_refused");
 	}
 

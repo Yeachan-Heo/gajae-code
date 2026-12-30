@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,6 +10,7 @@ import { AsyncJobManager } from "../src/async";
 import { asyncJobEndpointId } from "../src/async/endpoint-id";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
+import { sessionRuntimeDir } from "../src/gjc-runtime/session-layout";
 import { createAgentSession } from "../src/sdk";
 import type { AgentSession } from "../src/session/agent-session";
 import { ArtifactManager } from "../src/session/artifacts";
@@ -1511,6 +1513,116 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			expect(parent.isArtifactManagerAuthorized(rebound)).toBe(false);
 			expect(parent.isArtifactManagerAuthorized(original)).toBe(false);
 		} finally {
+			if (original) parent.releaseArtifactManager(original);
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("refuses consecutive managed moves after a foreign append and preserves the source", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "managed");
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected a managed transcript file");
+		try {
+			await fs.appendFile(
+				file,
+				`${JSON.stringify({ type: "message", id: "foreign-append", message: { role: "user", content: "foreign append", timestamp: 1 } })}\n`,
+			);
+			const expected = await fs.readFile(file, "utf8");
+			for (let attempt = 0; attempt < 2; attempt++) {
+				await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("managed_append_identity_mismatch");
+				expect(parent.getCwd()).toBe(harness.cwdA);
+				expect(parent.getSessionFile()).toBe(file);
+				expect(await fs.readFile(file, "utf8")).toBe(expected);
+			}
+		} finally {
+			await harness.dispose();
+		}
+	}, 30_000);
+
+	it("keeps a foreign title patch intact across managed move and title retries", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "managed");
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected a managed transcript file");
+		const previousName = parent.getSessionName();
+		try {
+			await fs.appendFile(
+				file,
+				`${JSON.stringify({ type: "header_patch", patch: { title: "Foreign title", titleSource: "user" } })}\n`,
+			);
+			const expected = await fs.readFile(file, "utf8");
+			for (let attempt = 0; attempt < 2; attempt++) {
+				await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("managed_append_identity_mismatch");
+				await expect(parent.setSessionName("Local title", "user")).rejects.toThrow(
+					"managed_append_identity_mismatch",
+				);
+				expect(parent.getCwd()).toBe(harness.cwdA);
+				expect(parent.getSessionFile()).toBe(file);
+				expect(parent.getSessionName()).toBe(previousName);
+				expect(await fs.readFile(file, "utf8")).toBe(expected);
+			}
+		} finally {
+			await harness.dispose();
+		}
+	}, 30_000);
+
+	it("preserves a recreated source tree and rejects move_session when restore cannot be proven", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "managed");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected a managed transcript file");
+		const sourceArtifactsDir = file.slice(0, -6);
+		const foreignText = "foreign recreated source artifact\n";
+		let original: ArtifactManager | undefined;
+		try {
+			setAgentDir(harness.root);
+			original = parent.getArtifactManager() ?? undefined;
+			if (!original) throw new Error("Expected a managed artifact manager");
+			if (!original.getManagedStore()) throw new Error("Expected managed adopted artifact authority");
+			parent.adoptArtifactManager(original);
+			const existingId = await parent.saveArtifact("retained before failed restore", "sdk");
+			if (!existingId) throw new Error("Expected a retained artifact before the failed restore");
+			let patchReached = false;
+			SessionManagerTestHooks.beforeHeaderPatch = patch => {
+				if (patch.cwd === undefined) return;
+				patchReached = true;
+				fsSync.mkdirSync(sourceArtifactsDir, { recursive: true, mode: 0o700 });
+				fsSync.writeFileSync(path.join(sourceArtifactsDir, "foreign.txt"), foreignText, { mode: 0o600 });
+				throw new Error("move header rejected after source recreation");
+			};
+			const move = harness.session.getToolForExecution("move_session");
+			if (!move) throw new Error("Expected public move_session");
+			try {
+				await expect(move.execute("move-header-reject", { path: "workspace-b" })).rejects.toThrow(
+					"Failed to rollback managed move: managed_move_source_artifacts_changed",
+				);
+			} finally {
+				SessionManagerTestHooks.beforeHeaderPatch = undefined;
+			}
+			expect(patchReached).toBe(true);
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			const retainedFile = parent.getSessionFile();
+			if (!retainedFile) throw new Error("Expected a retained destination transcript file");
+			expect(retainedFile).not.toBe(file);
+			expect(await fs.readFile(path.join(sourceArtifactsDir, "foreign.txt"), "utf8")).toBe(foreignText);
+			expect(await fs.readFile(retainedFile, "utf8")).toContain("session move execution fixture");
+			expect(parent.requiresMoveRecovery()).toBe(true);
+			await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("session_move_recovery_required");
+			await expect(parent.saveArtifact("unexpected write", "sdk")).rejects.toThrow("session_move_recovery_required");
+			const destinationArtifacts = retainedFile.slice(0, -".jsonl".length);
+			const payload = (await fs.readdir(destinationArtifacts)).find(name => name.startsWith(`${existingId}.`));
+			if (!payload) throw new Error("Expected retained destination payload");
+			expect(await Bun.file(path.join(destinationArtifacts, payload)).text()).toBe("retained before failed restore");
+			const journal = path.join(
+				sessionRuntimeDir(harness.cwdB, parent.getSessionId()),
+				"runtime-state-rescope.json",
+			);
+			expect(fsSync.existsSync(journal)).toBe(true);
+		} finally {
+			SessionManagerTestHooks.beforeHeaderPatch = undefined;
 			if (original) parent.releaseArtifactManager(original);
 			setAgentDir(previousDir);
 			await harness.dispose();

@@ -3595,7 +3595,7 @@ async function createRegisteredSession(
 		const captureArtifactOwner = () => {
 			// In-place adoption can precede MCP retirement and endpoint rotation.
 			const manager = getToolSessionManager();
-			if (manager.hasStagedTranscriptAdoption()) return () => false;
+			if (manager.requiresMoveRecovery() || manager.hasStagedTranscriptAdoption()) return () => false;
 			const token = manager.getArtifactOwnerToken();
 			const id = manager.getSessionId();
 			const generation = manager.getSessionIdentityGeneration();
@@ -4410,6 +4410,11 @@ async function createRegisteredSession(
 											} catch (error) {
 												const committedCwd = moveManager.getCwd();
 												const stayedAtLaunchRoot = path.resolve(committedCwd) === path.resolve(from);
+												if (moveManager.requiresMoveRecovery()) {
+													moveConsumed = true;
+													await restoreLaunchRoot(error);
+													throw error;
+												}
 												if (stayedAtLaunchRoot) await restoreLaunchRoot(error);
 												// SessionManager can publish the durable move before a later metadata
 												// write fails. Treat that state as committed rather than reporting a
