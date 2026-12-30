@@ -15,6 +15,8 @@ import { USAGE_REFUSAL_RETENTION_MS, type UsageRefusal } from "../auth-storage";
 export type StoredUsageRefusal = UsageRefusal & { direct?: boolean };
 
 interface RefusalRow {
+	authority: string;
+	key: string;
 	denied_at: number;
 	token: string;
 	direct: number;
@@ -37,51 +39,32 @@ export class UsageRefusalStore {
 	/** The last refusal for `key`, including one that has ended. */
 	get(key: string): StoredUsageRefusal | undefined {
 		if (this.#closed) return undefined;
-		const read = (db: Database) =>
-			db
+		const read = (db: Database) => ({
+			row: db
 				.query<RefusalRow, [string, string, number]>(
 					"SELECT denied_at, token, direct, ended FROM usage_refusals WHERE authority = ? AND key = ? AND denied_at > ?",
 				)
-				.get(this.#authority, key, Date.now() - USAGE_REFUSAL_RETENTION_MS);
-		const saved = this.#db || fs.existsSync(this.#file) ? this.#onDisk(read) : undefined;
-		const unsaved = this.#unsaved && read(this.#unsaved);
-		const row = saved && unsaved ? (unsaved.denied_at > saved.denied_at ? unsaved : saved) : (saved ?? unsaved);
-		if (!row) return undefined;
-		// The same refusal can be in both when the file failed in between; it has ended if either says so.
-		const ended = [saved, unsaved].some(copy => copy?.denied_at === row.denied_at && copy.ended === 1);
-		return { deniedAt: row.denied_at, token: row.token, direct: row.direct === 1, ended };
+				.get(this.#authority, key, Date.now() - USAGE_REFUSAL_RETENTION_MS),
+		});
+		const saved = this.#db || this.#unsaved || fs.existsSync(this.#file) ? this.#onDisk(read) : undefined;
+		const row = (saved ?? (this.#unsaved && read(this.#unsaved)))?.row;
+		return row
+			? { deniedAt: row.denied_at, token: row.token, direct: row.direct === 1, ended: row.ended === 1 }
+			: undefined;
 	}
 
 	/** Save a refusal unless a later one is known. Committed to disk on return when the file is usable. */
 	record(key: string, refusal: StoredUsageRefusal): void {
-		if (this.#closed) return;
-		this.#write(db => {
-			db.run("DELETE FROM usage_refusals WHERE denied_at <= ?", [Date.now() - USAGE_REFUSAL_RETENTION_MS]);
-			db.run(
-				`INSERT INTO usage_refusals (authority, key, denied_at, token, direct, ended) VALUES (?, ?, ?, ?, ?, 0)
-				 ON CONFLICT (authority, key) DO UPDATE
-				 SET denied_at = excluded.denied_at, token = excluded.token, direct = excluded.direct, ended = 0
-				 WHERE excluded.denied_at > usage_refusals.denied_at`,
-				[this.#authority, key, refusal.deniedAt, refusal.token, refusal.direct ? 1 : 0],
-			);
-		});
+		this.#save(key, { ...refusal, ended: false });
 	}
 
-	/** Mark the refusal from `deniedAt` as ended; a later one stays active. */
-	end(key: string, deniedAt: number): void {
-		if (this.#closed) return;
-		const mark = (db: Database) => {
-			db.run("UPDATE usage_refusals SET ended = 1 WHERE authority = ? AND key = ? AND denied_at = ?", [
-				this.#authority,
-				key,
-				deniedAt,
-			]);
-		};
-		this.#write(mark);
-		if (this.#unsaved) mark(this.#unsaved);
+	/** Mark this refusal as ended; a later one stays active. */
+	end(key: string, refusal: StoredUsageRefusal): void {
+		this.#save(key, { ...refusal, ended: true });
 	}
 
 	close(): void {
+		if (this.#unsaved) this.#onDisk(() => undefined);
 		this.#closed = true;
 		this.#db?.close();
 		this.#db = undefined;
@@ -93,15 +76,34 @@ export class UsageRefusalStore {
 	 * Write to the file, or to memory when the file is busy or cannot be written. Each call tries the file
 	 * again, so a passing failure neither hides saved refusals nor keeps later ones off the disk.
 	 */
-	#write(operation: (db: Database) => void): void {
-		if (this.#onDisk(db => (operation(db), true))) return;
+	#save(key: string, refusal: StoredUsageRefusal): void {
+		if (this.#closed) return;
+		const row: RefusalRow = {
+			authority: this.#authority,
+			key,
+			denied_at: refusal.deniedAt,
+			token: refusal.token,
+			direct: refusal.direct ? 1 : 0,
+			ended: refusal.ended ? 1 : 0,
+		};
+		const saved = this.#onDisk(db => {
+			upsert(db, [row]);
+			return true;
+		});
+		if (saved) return;
 		this.#unsaved ??= initialize(new Database(":memory:"));
-		operation(this.#unsaved);
+		upsert(this.#unsaved, [row]);
 	}
 
 	#onDisk<T>(operation: (db: Database) => T): T | undefined {
 		try {
 			this.#db ??= this.#open();
+			if (this.#unsaved) {
+				// Dropped from memory only once the file has all of it.
+				upsert(this.#db, this.#unsaved.query<RefusalRow, []>("SELECT * FROM usage_refusals").all());
+				this.#unsaved.close();
+				this.#unsaved = undefined;
+			}
 			return operation(this.#db);
 		} catch (error) {
 			if (!this.#failed) logger.warn("auth-broker usage refusal file unavailable", { error: String(error) });
@@ -139,4 +141,20 @@ function initialize(db: Database): Database {
 		PRIMARY KEY (authority, key)
 	)`);
 	return db;
+}
+
+/** Keep the later refusal of each account in one transaction; the same refusal stays ended once either copy says so. */
+function upsert(db: Database, rows: RefusalRow[]): void {
+	db.transaction(() => {
+		db.run("DELETE FROM usage_refusals WHERE denied_at <= ?", [Date.now() - USAGE_REFUSAL_RETENTION_MS]);
+		for (const row of rows)
+			db.run(
+				`INSERT INTO usage_refusals (authority, key, denied_at, token, direct, ended) VALUES (?, ?, ?, ?, ?, ?)
+				 ON CONFLICT (authority, key) DO UPDATE
+				 SET denied_at = excluded.denied_at, token = excluded.token, direct = excluded.direct, ended = excluded.ended
+				 WHERE excluded.denied_at > usage_refusals.denied_at
+				 OR (excluded.denied_at = usage_refusals.denied_at AND excluded.ended > usage_refusals.ended)`,
+				[row.authority, row.key, row.denied_at, row.token, row.direct, row.ended],
+			);
+	}).immediate();
 }

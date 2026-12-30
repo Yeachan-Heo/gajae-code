@@ -471,24 +471,113 @@ describe("Claude usage access denial", () => {
 		expect(requests.filter(name => name === "healthy")).toHaveLength(2);
 	});
 
-	it("keeps refusals in memory while the file is unusable and returns to it afterwards", async () => {
+	it("moves refusals kept in memory to the file once it is usable again", async () => {
 		const file = path.join(root, "refusals.db");
+		const first = { deniedAt: now, token: "a", direct: true };
+		const reopened = <T>(read: (refusals: UsageRefusalStore) => T): T => {
+			const refusals = new UsageRefusalStore(file, "broker");
+			try {
+				return read(refusals);
+			} finally {
+				refusals.close();
+			}
+		};
+		// Ended and replaced while the file is away, so the file must not win with its older copy.
+		reopened(refusals => {
+			refusals.record("ended", first);
+			refusals.record("replaced", first);
+		});
+		await fs.rename(file, `${file}.away`);
 		await fs.mkdir(file);
 		const refusals = new UsageRefusalStore(file, "broker");
 		try {
-			refusals.record("first", { deniedAt: now, token: "a" });
-			expect(refusals.get("first")).toMatchObject({ deniedAt: now, ended: false });
+			refusals.record("first", first);
+			refusals.record("closing", first);
+			refusals.end("ended", first);
+			refusals.record("replaced", { deniedAt: now + 1, token: "b" });
+			expect(refusals.get("first")).toMatchObject({ ...first, ended: false });
+
 			await fs.rmdir(file);
-			refusals.record("second", { deniedAt: now, token: "b" });
-			refusals.end("first", now);
-			refusals.record("first", { deniedAt: now, token: "a" });
-			expect(refusals.get("first")).toMatchObject({ ended: true });
-			const other = new UsageRefusalStore(file, "broker");
-			expect(other.get("second")).toMatchObject({ deniedAt: now, token: "b" });
-			other.close();
+			await fs.rename(`${file}.away`, file);
+			// A sibling learned of a later refusal meanwhile; the copy in memory must not replace it.
+			reopened(sibling => sibling.record("first", { deniedAt: now + 5, token: "c" }));
+			refusals.record("unrelated", first);
+			expect(refusals.get("closing")).toMatchObject(first);
+			reopened(other => {
+				expect(other.get("closing")).toMatchObject({ ...first, ended: false });
+				expect(other.get("ended")).toMatchObject({ ...first, ended: true });
+				expect(other.get("replaced")).toMatchObject({ deniedAt: now + 1, token: "b", ended: false });
+				expect(other.get("first")).toMatchObject({ deniedAt: now + 5, token: "c" });
+			});
 		} finally {
 			refusals.close();
 		}
+	});
+
+	it("saves refusals kept in memory when it closes after the file came back", async () => {
+		const file = path.join(root, "refusals.db");
+		await fs.mkdir(file);
+		const refusals = new UsageRefusalStore(file, "broker");
+		refusals.record("only", { deniedAt: now, token: "a" });
+		await fs.rmdir(file);
+		refusals.close();
+		const saved = new UsageRefusalStore(file, "broker");
+		expect(saved.get("only")).toMatchObject({ deniedAt: now, token: "a" });
+		saved.close();
+	});
+
+	it.each([
+		"scoped",
+		"aggregate",
+	] as const)("keeps a refusal when a broker without refusals sends a later %s report", async kind => {
+		await withBroker(async connect => {
+			const { client, local } = await connect();
+			await checkAll(local);
+			const deniedAt = now;
+			expect(denial("lapsed", local)).toEqual({ deniedAt });
+
+			// Answered before the refusal, but dated by a profile lookup that finished after it.
+			const fetchedAt = now + 1_000;
+			now += 20_000;
+			const report = (name: string) => ({
+				provider: "anthropic" as const,
+				fetchedAt,
+				limits: [
+					{
+						id: "anthropic:5h",
+						label: "Claude 5 Hour",
+						scope: { provider: "anthropic" as const, windowId: "5h" },
+						amount: { usedFraction: 0.07, unit: "percent" as const },
+					},
+				],
+				metadata: { email: credential(name).email, orgId: `org-${name}` },
+			});
+			const reports = [report("lapsed"), report("healthy")];
+			const answer = vi.spyOn(client, "fetchUsage").mockResolvedValue({ generatedAt: now, reports });
+			const read = () => local.fetchUsageReports(kind === "scoped" ? { provider: "anthropic" } : undefined);
+			expect((await read())?.map(entry => entry.metadata?.orgId)).toEqual(["org-healthy"]);
+			expect(denial("lapsed", local)).toEqual({ deniedAt });
+			expect(local.getCachedUsageReport("anthropic", rowId("lapsed"))).toBeUndefined();
+			expect(local.getCachedUsageReport("anthropic", rowId("healthy"))).toBeDefined();
+
+			// The same report from a broker that sends refusals does prove the recovery.
+			now += 20_000;
+			answer.mockResolvedValue({ generatedAt: now, reports, denied: [] });
+			expect(await read()).toHaveLength(2);
+			expect(denial("lapsed", local)).toBeUndefined();
+		});
+	});
+
+	it("ends a refusal by a successful check while the broker sends no refusals", async () => {
+		await withBroker(async connect => {
+			const { local } = await connect();
+			await checkAll(local);
+			expect(denial("lapsed", local)).toBeDefined();
+			now += 1_000;
+			respond.lapsed = () => usage(7);
+			await checkAll(local);
+			expect(denial("lapsed", local)).toBeUndefined();
+		});
 	});
 
 	it("remembers a broker's refusal for as long as an older local report can be shown", async () => {

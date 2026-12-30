@@ -36,6 +36,7 @@ import {
 	type SnapshotCredential,
 	type StoredAuthCredential,
 	type UsageRefusal,
+	usageRefusalToken,
 } from "../auth-storage";
 import type { Provider } from "../types";
 import type { UsageReport } from "../usage";
@@ -1744,7 +1745,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		};
 		persisted.usage = stored;
 		this.#persistedPresentations.set(key, persisted);
-		if (refusal && !refusal.ended) this.#usageRefusals.end(key, refusal.deniedAt);
+		if (refusal && !refusal.ended) this.#usageRefusals.end(key, refusal);
 		this.#queuePresentationWrite();
 	}
 
@@ -1887,14 +1888,49 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			const key = presentationRecordKey(entry.provider, this.#identityDigestForEntry(entry));
 			const known = this.#usageRefusals.get(key);
 			if (known && !known.ended && !known.direct && generatedAt > known.deniedAt)
-				this.#usageRefusals.end(key, known.deniedAt);
+				this.#usageRefusals.end(key, known);
 		}
 	}
 
-	#recordUsageReports(reports: UsageReport[], epoch: number): void {
+	/**
+	 * A broker that sends no `denied` list may also date a report by when a later profile lookup finished, so
+	 * its reports cannot show that a refused account recovered. Leave those out until this client gets an
+	 * answer itself, the account signs in again, or the broker is updated.
+	 */
+	#withoutUnprovenRecoveries({ reports, denied }: UsageResponse): UsageReport[] {
+		if (denied) return reports;
+		const credentials = this.#snapshot.credentials.flatMap(entry =>
+			entry.credential.type === "oauth" ? [{ entry, credential: entry.credential }] : [],
+		);
+		const refused = new Set(
+			credentials.filter(({ entry }) => this.#isUsageRefused(entry)).map(({ entry }) => entry.id),
+		);
+		if (refused.size === 0) return reports;
+		return reports.filter(report => {
+			const matches = credentials.filter(({ entry, credential }) =>
+				matchUsageReport([report], entry.provider, credential, this.#usageMatchContext(entry.provider)),
+			);
+			// Members of one organization can match by its id; the email tells them apart.
+			const email = readMetadataString(report.metadata ?? {}, "email")?.toLowerCase();
+			const sameEmail = matches.filter(
+				({ credential }) => email && credential.email?.trim().toLowerCase() === email,
+			);
+			const owners = sameEmail.length > 0 ? sameEmail : matches;
+			return owners.length === 0 || owners.some(({ entry }) => !refused.has(entry.id));
+		});
+	}
+
+	#isUsageRefused(entry: SnapshotEntry): boolean {
+		if (entry.credential.type !== "oauth") return false;
+		const refusal = this.peekCachedUsageRefusal(entry.provider, entry.id);
+		return refusal !== undefined && !refusal.ended && refusal.token === usageRefusalToken(entry.credential.access);
+	}
+
+	#recordUsageReports(reports: UsageReport[], epoch: number, provesRecovery: boolean): void {
 		if (this.#usageCacheEpoch !== epoch) return;
 		for (const entry of this.#snapshot.credentials) {
 			if (entry.credential.type !== "oauth") continue;
+			if (!provesRecovery && this.#isUsageRefused(entry)) continue;
 			const report = matchUsageReport(
 				reports,
 				entry.provider,
@@ -1928,13 +1964,14 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			const inflight = this.#client
 				.fetchUsage(undefined, provider)
 				.then(body => {
+					const reports = this.#withoutUnprovenRecoveries(body);
 					if (this.#usageCacheEpoch === epoch) {
-						this.#scopedUsageCache.set(provider, { reports: body.reports, fetchedAt: Date.now() });
+						this.#scopedUsageCache.set(provider, { reports, fetchedAt: Date.now() });
 						this.#scopedUsageFailures.delete(provider);
 						this.#recordUsageDenials(body, provider);
-						this.#recordUsageReports(body.reports, epoch);
+						this.#recordUsageReports(reports, epoch, body.denied !== undefined);
 					}
-					return body.reports;
+					return reports;
 				})
 				.catch(error => {
 					logger.warn("auth-broker scoped usage fetch failed", {
@@ -1961,12 +1998,13 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		const inflight = this.#client
 			.fetchUsage()
 			.then(body => {
+				const reports = this.#withoutUnprovenRecoveries(body);
 				if (this.#usageCacheEpoch === epoch) {
-					this.#usageCache = { reports: body.reports, fetchedAt: Date.now() };
+					this.#usageCache = { reports, fetchedAt: Date.now() };
 					this.#recordUsageDenials(body, undefined);
-					this.#recordUsageReports(body.reports, epoch);
+					this.#recordUsageReports(reports, epoch, body.denied !== undefined);
 				}
-				return body.reports;
+				return reports;
 			})
 			.catch(error => {
 				logger.warn("auth-broker usage fetch failed", { error: String(error) });
