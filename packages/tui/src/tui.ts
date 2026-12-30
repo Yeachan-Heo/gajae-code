@@ -1792,6 +1792,9 @@ export class TUI extends Container {
 	#latestRenderedLines: string[] = [];
 	#latestRenderedTranscriptLineCount = 0;
 	#latestRenderedSuffixLineCount = 0;
+	#latestPreviewAdmissionStart: number | undefined;
+	#latestPreviewAdmissionSafe = false;
+	#latestPreviewSettlementLineCount: number | null = null;
 	// Transient live rows between transcript content and the pinned suffix.
 	#latestRenderedFrontierSpacerLineCount = 0;
 	// Physical offset only. Blank rows above a short tool never enter native history.
@@ -2725,6 +2728,9 @@ export class TUI extends Container {
 		this.#archivedViewportFill = false;
 		this.#archivedMasks = [];
 		this.#livePreviewStart = undefined;
+		this.#latestPreviewAdmissionStart = undefined;
+		this.#latestPreviewAdmissionSafe = false;
+		this.#latestPreviewSettlementLineCount = null;
 		this.#liveAdmissionRows = [];
 		this.#partialLaneRow = undefined;
 		this.#foldedHistory = undefined;
@@ -4447,7 +4453,25 @@ export class TUI extends Container {
 			if (frame.length > height) {
 				const openTop = Math.max(0, frame.length - height);
 				const transcriptEnd = Math.min(this.#latestRenderedTranscriptLineCount, frame.length);
-				const target = Math.min(openTop, transcriptEnd);
+				let target = Math.min(openTop, transcriptEnd);
+				if (this.#latestHasLiveTail) {
+					const livePreviewStart = this.#latestPreviewAdmissionStart;
+					if (
+						!this.#latestPreviewAdmissionSafe ||
+						livePreviewStart === undefined ||
+						this.overlayStack.length > 0 ||
+						this.#manualViewportTop !== undefined
+					) {
+						target = this.#nativeScrollbackViewportTop;
+					} else {
+						const closedTop = Math.max(0, frame.length - this.#temporaryBottomChromeExtraLines - height);
+						const settlementSafeTop =
+							this.#latestPreviewSettlementLineCount === null
+								? closedTop
+								: Math.max(0, this.#latestPreviewSettlementLineCount - height);
+						target = Math.min(target, livePreviewStart, settlementSafeTop);
+					}
+				}
 				if (
 					target > this.#nativeScrollbackViewportTop &&
 					this.#commitSettledRowsToScrollback(frame, width, height, this.#nativeScrollbackViewportTop, target)
@@ -4694,6 +4718,9 @@ export class TUI extends Container {
 			this.#restartDurableWidth = 0;
 		}
 		this.#latestRenderedLines = [];
+		this.#latestPreviewAdmissionStart = undefined;
+		this.#latestPreviewAdmissionSafe = false;
+		this.#latestPreviewSettlementLineCount = null;
 		this.#kittyPlacementSpans = [];
 		this.#latestRaw = [];
 		this.#latestRawAnchorProvenance = undefined;
@@ -9308,6 +9335,18 @@ export class TUI extends Container {
 		this.#latestRenderedLines = newLines;
 		this.#latestRenderedTranscriptLineCount = nextTranscriptLineCount;
 		this.#latestRenderedSuffixLineCount = nextSuffixLineCount;
+		const latestPreviewStart = preview?.start ?? transcriptPreviewStart;
+		const latestPreviewBacked = preview ? preview.backed !== false : transcriptPreviewBacked;
+		this.#latestPreviewAdmissionStart = latestPreviewStart;
+		this.#latestPreviewAdmissionSafe =
+			liveTailPresent &&
+			latestPreviewStart !== undefined &&
+			(latestPreviewBacked || Math.max(0, newLines.length - height) < latestPreviewStart) &&
+			!widthChanged &&
+			!heightChanged &&
+			!this.overlayStack.length &&
+			this.#manualViewportTop === undefined;
+		this.#latestPreviewSettlementLineCount = previewSettlementLineCount;
 		this.#latestRenderedFrontierSpacerLineCount = frontierSpacerLineCount;
 		this.#latestRenderedPlacementOwners = placementOwners;
 		if (initialRender && this.#anchoredHandoff) {
@@ -10156,8 +10195,13 @@ export class TUI extends Container {
 			(settlingLiveTail || rebuiltViewport) &&
 			!(this.#clearOnShrinkReplays() && newLines.length < this.#previousLines.length)
 		) {
-			const baselineTop = rebuiltViewport ? this.#nativeScrollbackViewportTop : this.#liveTailBaselineViewportTop;
+			let baselineTop = rebuiltViewport ? this.#nativeScrollbackViewportTop : this.#liveTailBaselineViewportTop;
 			const finalTop = naturalViewportTop;
+			if (rebuiltViewport && chromeOverlayExited && sameWidth && bodyStart !== oldBodyStart) {
+				// A header changing height while the temporary chrome closes moves the
+				// committed frontier without adding or removing transcript rows.
+				baselineTop = Math.max(0, Math.min(finalTop, baselineTop + bodyStart - oldBodyStart));
+			}
 			if (anchoredBody && !chromeOverlayExited) {
 				const mayFillArchived =
 					!hostPullsHistory &&
