@@ -236,6 +236,8 @@ function stripTerminalEraseControls(bytes: string): string {
 export const __stripTerminalEraseControlsForTest = stripTerminalEraseControls;
 type InputListenerResult = { consume?: boolean; data?: string } | undefined;
 type InputListener = (data: string) => InputListenerResult;
+/** Observes non-clear input held by host-history paging before it is replayed. */
+type QueuedInputListener = (data: string) => void;
 type PostRenderEmission = {
 	payload: string;
 	onWritten?: () => void;
@@ -1712,6 +1714,7 @@ export class TUI extends Container {
 	#focusedComponent: Component | null = null;
 	#focusedInAnchorCache: { anchor: Component; focused: Component; treeVersion: number; inside: boolean } | undefined;
 	#inputListeners = new Set<InputListener>();
+	#queuedInputListeners = new Set<QueuedInputListener>();
 	#viewportAnchorRenderCache:
 		| {
 				component: Component;
@@ -3907,6 +3910,13 @@ export class TUI extends Container {
 			this.#inputListeners.delete(listener);
 		};
 	}
+	/** Notified when input is queued behind host-history paging instead of dispatched. */
+	addQueuedInputListener(listener: QueuedInputListener): () => void {
+		this.#queuedInputListeners.add(listener);
+		return () => {
+			this.#queuedInputListeners.delete(listener);
+		};
+	}
 	drainInput(maxMs: number, quiescenceMs: number): Promise<void> {
 		return this.terminal.drainInput(maxMs, quiescenceMs);
 	}
@@ -4783,6 +4793,7 @@ export class TUI extends Container {
 				!matchesKey(data, "pageDown"))
 		) {
 			this.#hostInput.push(data);
+			for (const listener of this.#queuedInputListeners) listener(data);
 			if (
 				this.#hostInput.length === 1 ||
 				(this.#hostScrollNeedsReset &&
