@@ -440,45 +440,6 @@ describe("ssh remote output trust boundary", () => {
 		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
 	});
 
-	it("ssh execute publishes raw output for pathless session artifacts before the generic backstop", async () => {
-		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
-		const published: Array<{ content: string; toolType: string }> = [];
-		const publishArtifact = vi.fn(async (content: string, toolType: string) => {
-			published.push({ content, toolType });
-			return "ssh-raw";
-		});
-		const settings = Settings.isolated({ "tools.artifactHeadBytes": 0 });
-		const session = {
-			settings,
-			allocateOutputArtifact: vi.fn(async () => ({ id: "ssh-pathless" })),
-			captureArtifactPublication: () => publishArtifact,
-		} as unknown as ToolSession;
-		ensureHostInfoImpl = async () => linuxHostInfo();
-		executeSSHImpl = async (_host, _command, options) => {
-			expect(options?.artifactPublisher).toBeDefined();
-			return sshResult(remote, 0);
-		};
-
-		const manager = SessionManager.inMemory();
-		const saveArtifact = vi.spyOn(manager, "saveArtifact");
-		const wrapped = wrapToolWithMetaNotice(tool(session));
-		try {
-			const result = await settle(
-				wrapped.execute("ssh-managed-raw", { host: "box", command: "cat", timeout: 1 }, undefined, undefined, {
-					settings,
-					sessionManager: createReadonlySessionManager(manager),
-				} as AgentToolContext),
-			);
-			expect(published).toEqual([{ content: remote, toolType: "ssh" }]);
-			expect(result.details?.meta?.truncation?.artifactId).toBe("ssh-raw");
-			expect(saveArtifact).not.toHaveBeenCalled();
-			expect(textOf(result)).toContain("TAILMARKER");
-			expect(textOf(result)).not.toContain("HEADMARKER");
-		} finally {
-			saveArtifact.mockRestore();
-		}
-	});
-
 	function ownerBoundSession(
 		publishArtifact: (content: string, toolType: string) => Promise<string | undefined>,
 		options: {
@@ -675,6 +636,45 @@ describe("ssh remote output trust boundary", () => {
 			if (outcome.exitCode !== undefined) expect(message).toContain("Command exited with code 7");
 		});
 	}
+
+	it("ssh execute publishes raw output for pathless session artifacts before the generic backstop", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		const published: Array<{ content: string; toolType: string }> = [];
+		const publishArtifact = vi.fn(async (content: string, toolType: string) => {
+			published.push({ content, toolType });
+			return "ssh-raw";
+		});
+		const settings = Settings.isolated({ "tools.artifactHeadBytes": 0 });
+		const session = {
+			settings,
+			allocateOutputArtifact: vi.fn(async () => ({ id: "ssh-pathless" })),
+			captureArtifactPublication: () => publishArtifact,
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async (_host, _command, options) => {
+			expect(options?.artifactPublisher).toBeDefined();
+			return sshResult(remote, 0);
+		};
+
+		const manager = SessionManager.inMemory();
+		const saveArtifact = vi.spyOn(manager, "saveArtifact");
+		const wrapped = wrapToolWithMetaNotice(tool(session));
+		try {
+			const result = await settle(
+				wrapped.execute("ssh-managed-raw", { host: "box", command: "cat", timeout: 1 }, undefined, undefined, {
+					settings,
+					sessionManager: createReadonlySessionManager(manager),
+				} as AgentToolContext),
+			);
+			expect(published).toEqual([{ content: remote, toolType: "ssh" }]);
+			expect(result.details?.meta?.truncation?.artifactId).toBe("ssh-raw");
+			expect(saveArtifact).not.toHaveBeenCalled();
+			expect(textOf(result)).toContain("TAILMARKER");
+			expect(textOf(result)).not.toContain("HEADMARKER");
+		} finally {
+			saveArtifact.mockRestore();
+		}
+	});
 
 	const remote = overlongRemote("HEADMARKER", "TAILMARKER");
 	for (const outcome of [
