@@ -129,7 +129,7 @@ import { isUnsentTurnRefusal } from "./session/internal/prompt-ingress-refusal";
 import { probeHeldSessions, resolveSessionOwnership } from "./session/internal/session-claim-set";
 import { SessionMigrationBusyError } from "./session/internal/session-open-errors";
 import { composeOperatorMessage, operatorErrorMessage } from "./session/operator-error-message";
-import { markInteractiveParent, setPrimaryControlSurface } from "./session/primary-control-surface";
+import { markInteractiveParent, markPrintParent, setPrimaryControlSurface } from "./session/primary-control-surface";
 import { excludeMetadataOnlySessions } from "./session/resume-picker-filter";
 import {
 	isConfinementSupported,
@@ -139,6 +139,8 @@ import {
 } from "./session/session-confinement";
 import { checkSessionHandover, handOverSession, type SessionHandoverWaitOptions } from "./session/session-handover";
 import {
+	establishHostStorageIdentityForSessionManager,
+	hostStorageModuleForSessionManager,
 	resolveResumableSession,
 	SESSION_OVERSIZED_RECOVERY_MESSAGE,
 	SessionArtifactCapacityError,
@@ -2453,6 +2455,8 @@ export async function registerDirectSession(
 
 	const register = async (sessionId: string): Promise<void> => {
 		const locator = await resolveSessionLocator(activeManager.getCwd(), agentDir);
+		const hostStorageModule = hostStorageModuleForSessionManager(activeManager);
+		const hostStorageIdentity = establishHostStorageIdentityForSessionManager(activeManager);
 		try {
 			await sessionIndex.append({
 				type: "host_registered",
@@ -2461,6 +2465,8 @@ export async function registerDirectSession(
 				endpointGeneration: 0,
 				pid: process.pid,
 				...(activeManager.isFilesystemConfined?.() === true ? { filesystemScope: "cwd" as const } : {}),
+				...(hostStorageModule === undefined ? {} : { hostStorageModule }),
+				...(hostStorageIdentity === undefined ? {} : { hostStorageIdentity }),
 				...(directSessionIncarnation ? { processIncarnation: directSessionIncarnation } : {}),
 				...(dependencies.masterRole && directSessionIncarnation
 					? {
@@ -3481,7 +3487,9 @@ export async function runRootCommand(
 	};
 	sessionOptions.hasUI = isInteractive;
 	sessionOptions.notificationHostModeSupported = isInteractive;
-	sessionOptions.sdkHostModeSupported = isInteractive;
+	// Print parents also need a private SDK host endpoint for authenticated
+	// parent-owner enrollment; ACP itself is broker-backed and builds no local session.
+	sessionOptions.sdkHostModeSupported = isInteractive || mode !== "acp";
 	setPrimaryControlSurface(sessionOptions, "cli");
 	sessionOptions.settings = settingsInstance;
 	sessionOptions.masterModeContext = masterModeContext;
@@ -3609,8 +3617,12 @@ export async function runRootCommand(
 			pi.on("agent_end", sync);
 		},
 	];
-	if (isInteractive && !parsedArgs.apiKey && !parsedArgs.noTools && sessionOptions.extensions.length === 1) {
-		markInteractiveParent(sessionOptions, authStorage, modelRegistry, sessionOptions.extensions[0]);
+	if (!parsedArgs.noTools && sessionOptions.extensions.length === 1) {
+		if (isInteractive) {
+			markInteractiveParent(sessionOptions, authStorage, modelRegistry, sessionOptions.extensions[0]);
+		} else if (mode !== "acp") {
+			markPrintParent(sessionOptions, authStorage, modelRegistry, sessionOptions.extensions[0]);
+		}
 	}
 	const createAgentSessionImpl = deps.createAgentSession ?? createAgentSession;
 	const createSession: CreateSessionForMain = async (options, context): Promise<CreateAgentSessionResult> => {

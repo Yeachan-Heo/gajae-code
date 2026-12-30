@@ -861,8 +861,9 @@ test("publishes exact durable authority generation 261 at serving epoch 88", () 
 	// Generation 258 was assigned independently on dev.
 	// Generation 259 re-fences the notification opt-out lifecycle over the merged dev generation 258.
 	// Generation 260 carries the attach operator-abort expectedSdkRunToken binding and attached notification-extension fencing over the merged dev generation 259.
-	// Generation 261 re-fences Telegram daemon startup publication under the transition lock and retired-owner proofs over the merged dev generation 260.
-	expect(DAEMON_GENERATION).toBe(261);
+	// Generation 261 carries the host-session-storage binding and notification-extension host-storage fencing over the merged dev generation 260.
+	// Generation 262 re-fences Telegram daemon startup publication under the transition lock and retired-owner proofs over the merged dev generation 261.
+	expect(DAEMON_GENERATION).toBe(262);
 	expect(SERVING_EPOCH).toBe(88);
 });
 test("archives pending topics into retained inactive records", async () => {

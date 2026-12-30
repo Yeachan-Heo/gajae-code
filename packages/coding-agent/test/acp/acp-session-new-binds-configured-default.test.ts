@@ -192,6 +192,7 @@ async function createBindingFixture(options: BindingFixtureOptions = {}) {
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		exitReceipts: 1,
+		acpParentEnrollment: 1,
 		subsessions: 1,
 		ownerId: "bind-default-owner",
 		pid: process.pid,

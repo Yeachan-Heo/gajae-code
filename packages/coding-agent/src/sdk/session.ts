@@ -243,7 +243,11 @@ import {
 } from "../session/discover-auth-storage";
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { type CustomMessage, convertToLlm, wrapUntrustedContent } from "../session/messages";
-import { isInteractiveParent, primaryControlSurfaceFor } from "../session/primary-control-surface";
+import {
+	isInteractiveParent,
+	primaryControlSurfaceFor,
+	trustedParentSurfaceFor,
+} from "../session/primary-control-surface";
 import {
 	captureProviderSendCredentialSnapshot,
 	composeProviderDispatchCallbacks,
@@ -322,12 +326,16 @@ import { createParentCapabilityGrant, type ParentCapabilityGrant } from "./broke
 import { spawnSubstrateAvailability } from "./broker/spawn-substrate";
 import {
 	credentialStoreFingerprint,
-	filterInheritedContextTools,
+	hostedChildToolAllowlist,
+	INHERITED_CONTEXT_DENIED_TOOLS,
 	type InheritedContextGate,
+	type InheritedRuntimeAuth,
 	inheritedContextProcessExecution,
+	sealRuntimeAuth,
 } from "./inherited-context";
 import { JobObservation, JobObservationError } from "./job-observation";
 import { createSessionLifecycleService } from "./lifecycle/client";
+import { getSecureLocalAuthority } from "./secure-local-authority";
 import {
 	isStableSessionApiKeyCredentialType,
 	lookupSessionApiKey,
@@ -2011,7 +2019,9 @@ async function createRegisteredSession(
 						discoverAuthStorage(
 							agentDir,
 							startupAuthConfig,
-							options.inheritedContext && inheritedModel
+							options.inheritedContext &&
+								inheritedModel &&
+								options.inheritedContext.credentialRowId !== undefined
 								? {
 										provider: inheritedModel.provider,
 										credentialRowId: options.inheritedContext.credentialRowId,
@@ -4424,6 +4434,7 @@ async function createRegisteredSession(
 					}
 				: {}),
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
+			getHostSessionStorage: () => sessionManager.getHostSessionStorage(),
 			getSessionAgentDir: () => session?.getSessionAgentDir() ?? options.agentDir ?? settings.getAgentDir(),
 			getEvalKernelOwnerId: () => evalKernelOwnerId,
 			assertEvalExecutionAllowed: () => {
@@ -5559,6 +5570,40 @@ async function createRegisteredSession(
 				throw new Error("Inherited persisted credential authority is unavailable.");
 			options.inheritedContext.bindCredentialStore(activeCredentialStoreIdentity);
 		}
+		const parentSurface = trustedParentSurfaceFor(options);
+		// A resumed hosted child is a lifecycle ACP host without its inherited
+		// context. Its durable spawn provenance proves it is not a fresh root;
+		// never enroll it at depth 0 without re-established lineage.
+		const resumedHostedChild = parentSurface === "acp" && sessionManager.getHeader()?.spawnProvenance !== undefined;
+		const runtimeAuthForParent = (): InheritedRuntimeAuth | undefined => {
+			const currentModel = session?.model ?? model;
+			if (!currentModel) return undefined;
+			const handoff = authStorage.exportRuntimeCredentialHandoff(currentModel.provider, credentialSessionId);
+			if (handoff) return handoff as InheritedRuntimeAuth;
+			if (options.credentialSelector) {
+				return {
+					kind: "credential_selector",
+					provider: options.credentialSelector.provider ?? currentModel.provider,
+					selector: options.credentialSelector.selector,
+				};
+			}
+			if (options.preferredCredentialSelector) {
+				return {
+					kind: "preferred_credential_selector",
+					provider: options.preferredCredentialSelector.provider ?? currentModel.provider,
+					selector: options.preferredCredentialSelector.selector,
+				};
+			}
+			return undefined;
+		};
+		const assertTransferableRuntimeAuth = (runtimeAuth: InheritedRuntimeAuth): void => {
+			if (runtimeAuth.kind === "api_key") return;
+			authStorage.assertTransferableRuntimeCredentialSelector(
+				runtimeAuth.provider,
+				runtimeAuth.selector as AuthCredentialSelector,
+				modelRegistry.getAuthStorageOwner(),
+			);
+		};
 		const createParentGrant = async (cwdRoot: string): Promise<ParentCapabilityGrant> => {
 			const expectedSessionFile = sessionManager.getSessionFile();
 			return await createParentCapabilityGrant(
@@ -5570,34 +5615,55 @@ async function createRegisteredSession(
 					!session.isDisposed &&
 					sessionManager.getSessionId() === parentSessionId &&
 					sessionManager.getSessionFile() === expectedSessionFile,
-				() => {
+				async () => {
+					const currentModel = session?.model;
 					if (
 						// Root CLI discovers persisted auth before calling the SDK. Other
 						// injected registries do not establish credential-store provenance.
 						(hasInjectedAuth && options.modelRegistryStartupMutation?.owner !== "cli-root") ||
-						session.clientBridge ||
-						session.getSdkPermissionProvider() ||
-						options.credentialSelector ||
-						options.preferredCredentialSelector ||
 						options.customTools?.length ||
 						options.hookPaths?.length ||
-						!isInteractiveParent(options) ||
-						!session.model ||
+						!parentSurface ||
+						!currentModel ||
 						!session.credentialStoreIdentity
 					)
-						throw new Error("Hosted children require persisted authentication and transferable tools.");
-					const credentialRowId = modelRegistry.getTransferableCredentialRowId(
-						session.model,
-						session.credentialSessionId,
-					);
-					if (credentialRowId === undefined)
+						throw new Error("Hosted children require trusted parent enrollment and transferable tools.");
+					const runtimeAuth = runtimeAuthForParent();
+					if (runtimeAuth) {
+						assertTransferableRuntimeAuth(runtimeAuth);
+					}
+					const credentialRowId = runtimeAuth
+						? undefined
+						: modelRegistry.getTransferableCredentialRowId(currentModel, session.credentialSessionId);
+					if (!runtimeAuth && credentialRowId === undefined)
 						throw new Error("Hosted children require a bound persisted credential row.");
 					const parentToolNames = session.getActiveToolNames();
-					const activeToolNames = filterInheritedContextTools(
-						parentToolNames.filter(
-							name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps),
-						),
-					);
+					const inheritedLineage = options.inheritedContext?.context;
+					const clientOnlyCapabilities = [
+						...new Set([
+							...(inheritedLineage?.clientOnlyCapabilities ?? []),
+							...(session.clientBridge?.capabilities.readTextFile ? ["fs.readTextFile"] : []),
+							...(session.clientBridge?.capabilities.writeTextFile ? ["fs.writeTextFile"] : []),
+							...(session.clientBridge?.capabilities.terminal ? ["terminal"] : []),
+							...(session.getSdkPermissionProvider() || session.clientBridge?.capabilities.requestPermission
+								? ["permission"]
+								: []),
+						]),
+					];
+					const sealedRuntimeAuth = runtimeAuth
+						? sealRuntimeAuth(await getSecureLocalAuthority(agentDir), runtimeAuth)
+						: undefined;
+					if (parentSurface === "hosted" && (!inheritedLineage || !options.inheritedContext?.installed))
+						throw new Error("Hosted child lineage is unavailable before parent enrollment.");
+					const inheritedToolNames = new Set(inheritedLineage?.tools ?? []);
+					const rootSessionId = inheritedLineage?.rootSessionId ?? parentSessionId;
+					const depth = inheritedLineage?.depth ?? 0;
+					const activeToolNames = hostedChildToolAllowlist(
+						parentToolNames.filter(name => name === "subsession" || !INHERITED_CONTEXT_DENIED_TOOLS.has(name)),
+						depth + 1,
+						Boolean(options.goalToolAllowedOps),
+						clientOnlyCapabilities,
+					).filter(name => parentSurface !== "hosted" || inheritedToolNames.has(name));
 					const mcpToolEntries: Array<[string, string]> = [];
 					for (const name of activeToolNames) {
 						const tool = session.getToolByName(name);
@@ -5612,13 +5678,15 @@ async function createRegisteredSession(
 					}
 					return {
 						version: 2,
+						rootSessionId,
+						depth,
 						agentDir,
-						auth: "persisted",
+						auth: runtimeAuth ? "runtime" : "persisted",
 						authStore: credentialStoreFingerprint(session.credentialStoreIdentity),
-						credentialRowId,
+						...(credentialRowId === undefined ? {} : { credentialRowId }),
 						enableMcpAutoload,
 						...(requireProjectMcpOptIn ? { requireProjectMcpOptIn: true as const } : {}),
-						modelId: `${session.model.provider}/${session.model.id}`,
+						modelId: `${currentModel.provider}/${currentModel.id}`,
 						tools: activeToolNames,
 						mcpTools: Object.fromEntries(mcpToolEntries),
 						readOnly: Boolean(
@@ -5627,6 +5695,8 @@ async function createRegisteredSession(
 								session.sdkPermissionMode !== "allow",
 						),
 						plan: session.getPlanModeState()?.enabled === true,
+						...(sealedRuntimeAuth ? { runtimeAuth: sealedRuntimeAuth } : {}),
+						...(clientOnlyCapabilities.length > 0 ? { clientOnlyCapabilities } : {}),
 						processExecution: inheritedContextProcessExecution(parentToolNames),
 					};
 				},
@@ -5635,15 +5705,12 @@ async function createRegisteredSession(
 		if (
 			isTopLevelSdkSession &&
 			sdkHostEligible &&
-			isInteractiveParent(options) &&
-			options.hasUI &&
-			!notificationsExtensionEligible &&
+			parentSurface !== undefined &&
+			(parentSurface !== "cli" || (isInteractiveParent(options) && options.hasUI)) &&
 			(parentSessionFile || allowPersistedChildren) &&
 			(!options.toolNames || options.toolNames.some(name => name.toLowerCase() === "subsession")) &&
 			startupAuthConfig?.credentialStoreIdentity &&
 			model &&
-			!options.credentialSelector &&
-			!options.preferredCredentialSelector &&
 			!options.customTools?.length &&
 			!options.hookPaths?.length &&
 			!options.additionalExtensionPaths?.length &&
@@ -5651,17 +5718,25 @@ async function createRegisteredSession(
 			asyncJobManagerOwned &&
 			asyncJobManager &&
 			!masterModeContext &&
-			!lifecycleStartupCapability &&
+			(parentSurface === "acp" || parentSurface === "hosted" || !lifecycleStartupCapability) &&
 			!options.ephemeral &&
-			!options.inheritedContext &&
+			(parentSurface === "hosted" || !options.inheritedContext) &&
+			!resumedHostedChild &&
 			spawnSubstrateAvailability().ok
 		) {
 			parentCapabilityGrant = await createParentGrant(cwd);
 			// Only the SDK WebSocket host currently supports the private handshake.
 			// Check credentials before advertising, then again at Broker challenge.
 			try {
-				if (modelRegistry.getTransferableCredentialRowId(model, credentialSessionId) === undefined)
-					throw new Error("Hosted children require a bound persisted credential row.");
+				// A hosted child receives sealed runtime credentials only when its
+				// authenticated inherited context is installed after construction. The
+				// Broker challenge re-runs this credential check once that install exists.
+				if (parentSurface !== "hosted") {
+					const runtimeAuth = runtimeAuthForParent();
+					if (runtimeAuth) assertTransferableRuntimeAuth(runtimeAuth);
+					else if (modelRegistry.getTransferableCredentialRowId(model, credentialSessionId) === undefined)
+						throw new Error("Hosted children require a bound persisted credential row.");
+				}
 			} catch {
 				parentCapabilityGrant.revoke();
 				parentCapabilityGrant = undefined;
@@ -8574,6 +8649,33 @@ async function createRegisteredSession(
 		// durable warning for interactive and print consumers; ACP delivery is
 		// carried by the host replay ring through the internal runtime seam above.
 		if (autoroutingInactive) session.configWarnings.push(AUTOROUTING_INACTIVE_WARNING);
+		if (options.inheritedContext) {
+			const inheritedGate = options.inheritedContext;
+			inheritedGate.onInstall((context, runtimeAuth) => {
+				if (runtimeAuth) {
+					authStorage.allowInheritedRuntimeAuth(runtimeAuth.provider, runtimeAuth.kind);
+					if (runtimeAuth.kind === "api_key") {
+						authStorage.setRuntimeApiKey(runtimeAuth.provider, runtimeAuth.apiKey);
+					} else if (runtimeAuth.kind === "credential_selector") {
+						authStorage.setSessionCredentialSelector(
+							session.credentialSessionId,
+							runtimeAuth.provider,
+							runtimeAuth.selector as AuthCredentialSelector,
+						);
+					} else {
+						authStorage.setRuntimePreferredCredentialSelector(
+							runtimeAuth.provider,
+							runtimeAuth.selector as AuthCredentialSelector,
+						);
+					}
+				}
+				if (context.clientOnlyCapabilities?.length) {
+					session.configWarnings.push(
+						`Parent client-only capabilities are not delegated to hosted children: ${context.clientOnlyCapabilities.join(", ")}.`,
+					);
+				}
+			});
+		}
 		if (parentCapabilityGrant && asyncJobManager && !parentHostStopped) {
 			const jobs = { manager: asyncJobManager, ownerId: resolvedAgentId };
 			const bindSubsessions = (grant: ParentCapabilityGrant, sessionCwd: string): (() => Promise<void>) =>
