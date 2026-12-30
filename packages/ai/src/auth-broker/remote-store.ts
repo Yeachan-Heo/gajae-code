@@ -419,9 +419,11 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				if (record.usage && (!Number.isFinite(record.usage.retainUntil) || record.usage.retainUntil <= now)) {
 					delete record.usage;
 				}
-				// A process that did not see the refusal may have written older usage back.
+				// A process that did not see the refusal may have written older usage back, and an older release
+				// may have saved a report that only looked newer. A verified end is saved before its report.
 				const refusal = this.#usageRefusals.get(key);
-				if (record.usage && refusal && !(record.usage.fetchedAt > refusal.deniedAt)) delete record.usage;
+				if (record.usage && refusal && !(refusal.ended && record.usage.fetchedAt > refusal.deniedAt))
+					delete record.usage;
 				if (!record.health && !record.usage) continue;
 				this.#persistedPresentations.set(key, record);
 			}

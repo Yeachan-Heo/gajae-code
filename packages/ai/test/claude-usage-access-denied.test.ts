@@ -597,6 +597,54 @@ describe("Claude usage access denial", () => {
 		});
 	});
 
+	it("does not trust an earlier release that ended a refusal by a later-dated report", async () => {
+		await withBroker(async connect => {
+			const { client, remote, local } = await connect();
+			await checkAll(local);
+			const deniedAt = now;
+			now += 1_000;
+			respond.lapsed = () => usage(7);
+			await checkAll(local);
+			await remote.flushPresentationPersistence();
+			// What that release leaves behind: the later-dated report, and an ended row in a table without `proven_at`.
+			const file = path.join(root, "presentations-usage-refusals.db");
+			const earlier = new Database(file);
+			earlier.run("ALTER TABLE usage_refusals DROP COLUMN proven_at");
+			expect(earlier.query("SELECT denied_at, ended FROM usage_refusals").all()).toEqual([
+				{ denied_at: deniedAt, ended: 1 },
+			]);
+			expect(await fs.readFile(sidecar(), "utf8")).toContain(`"fetchedAt":${now}`);
+
+			const legacy = await client.fetchUsage(undefined, "anthropic");
+			const { denied: _denied, ...withoutDenied } = legacy;
+			const second = await connect();
+			const answer = vi.spyOn(second.client, "fetchUsage").mockResolvedValue(withoutDenied);
+			expect(denial("lapsed", second.local)).toEqual({ deniedAt });
+			expect(second.local.getCachedUsageReport("anthropic", rowId("lapsed"))).toBeUndefined();
+			const seen = await second.local.fetchUsageReports({ provider: "anthropic" });
+			expect(seen?.map(report => report.metadata?.orgId)).toEqual(["org-healthy"]);
+			expect(denial("lapsed", second.local)).toEqual({ deniedAt });
+
+			// A broker that sends refusals verifies the recovery, and that survives a restart.
+			now += 20_000;
+			answer.mockResolvedValue({ ...legacy, denied: [] });
+			expect(await second.local.fetchUsageReports({ provider: "anthropic" })).toHaveLength(2);
+			await second.remote.flushPresentationPersistence();
+			const third = await connect();
+			expect(denial("lapsed", third.local)).toBeUndefined();
+			expect(third.local.getCachedUsageReport("anthropic", rowId("lapsed"))).toBeDefined();
+
+			// The earlier release writes a new refusal to the same row and ends it: the old proof does not carry over.
+			const store = new UsageRefusalStore(file, "probe");
+			store.end("row", { deniedAt, token: "a" });
+			expect(store.get("row")).toMatchObject({ ended: true });
+			earlier.run("UPDATE usage_refusals SET denied_at = ?, ended = 1 WHERE key = 'row'", [deniedAt + 1]);
+			expect(store.get("row")).toMatchObject({ deniedAt: deniedAt + 1, ended: false });
+			store.close();
+			earlier.close();
+		});
+	});
+
 	it("ends a refusal by a successful check while the broker sends no refusals", async () => {
 		await withBroker(async connect => {
 			const { local } = await connect();

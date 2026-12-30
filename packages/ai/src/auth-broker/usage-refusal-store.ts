@@ -23,6 +23,12 @@ interface RefusalRow {
 	token: string;
 	direct: number;
 	ended: number;
+	/**
+	 * `denied_at` of the refusal whose end this client could verify. Clients without this column also set
+	 * `ended` for a report that only looked newer, so `ended` alone proves nothing. Holding the time rather
+	 * than a flag keeps it from applying to a later refusal such a client writes to the same row.
+	 */
+	proven_at?: number;
 }
 
 export class UsageRefusalStore {
@@ -38,7 +44,7 @@ export class UsageRefusalStore {
 		this.#authority = authority;
 	}
 
-	/** The last refusal for `key`, including one that has ended. */
+	/** The last refusal for `key`, including one that has verifiably ended. */
 	get(key: string): StoredUsageRefusal | undefined {
 		if (this.#closed) return undefined;
 		// A lock held elsewhere must not delay a read, nor may a failed merge hide what the file has.
@@ -54,7 +60,7 @@ export class UsageRefusalStore {
 		const row = saved && unsaved ? (unsaved.denied_at > saved.denied_at ? unsaved : saved) : (saved ?? unsaved);
 		if (!row) return undefined;
 		// The same refusal can be in both when the file failed in between; it has ended if either says so.
-		const ended = [saved, unsaved].some(copy => copy?.denied_at === row.denied_at && copy.ended === 1);
+		const ended = [saved, unsaved].some(copy => copy?.proven_at === row.denied_at);
 		return { deniedAt: row.denied_at, token: row.token, direct: row.direct === 1, ended };
 	}
 
@@ -90,6 +96,7 @@ export class UsageRefusalStore {
 			token: refusal.token,
 			direct: refusal.direct ? 1 : 0,
 			ended: refusal.ended ? 1 : 0,
+			proven_at: refusal.ended ? refusal.deniedAt : 0,
 		};
 		if (this.#onDisk(db => (upsert(db, [row]), true))) {
 			this.#mergeUnsaved(BUSY_TIMEOUT_MS);
@@ -151,6 +158,7 @@ function initialize(db: Database): Database {
 		token TEXT NOT NULL,
 		direct INTEGER NOT NULL,
 		ended INTEGER NOT NULL,
+		proven_at INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (authority, key)
 	)`);
 	return db;
@@ -159,15 +167,19 @@ function initialize(db: Database): Database {
 /** Keep the later refusal of each account in one transaction; the same refusal stays ended once either copy says so. */
 function upsert(db: Database, rows: RefusalRow[]): void {
 	db.transaction(() => {
+		// Added here, under the write lock, so a file that is only readable for now can still be read.
+		if (!db.query("SELECT 1 FROM pragma_table_info('usage_refusals') WHERE name = 'proven_at'").get())
+			db.run("ALTER TABLE usage_refusals ADD COLUMN proven_at INTEGER NOT NULL DEFAULT 0");
 		db.run("DELETE FROM usage_refusals WHERE denied_at <= ?", [Date.now() - USAGE_REFUSAL_RETENTION_MS]);
 		for (const row of rows)
 			db.run(
-				`INSERT INTO usage_refusals (authority, key, denied_at, token, direct, ended) VALUES (?, ?, ?, ?, ?, ?)
+				`INSERT INTO usage_refusals (authority, key, denied_at, token, direct, ended, proven_at) VALUES (?, ?, ?, ?, ?, ?, ?)
 				 ON CONFLICT (authority, key) DO UPDATE
-				 SET denied_at = excluded.denied_at, token = excluded.token, direct = excluded.direct, ended = excluded.ended
+				 SET denied_at = excluded.denied_at, token = excluded.token, direct = excluded.direct,
+				 ended = excluded.ended, proven_at = excluded.proven_at
 				 WHERE excluded.denied_at > usage_refusals.denied_at
-				 OR (excluded.denied_at = usage_refusals.denied_at AND excluded.ended > usage_refusals.ended)`,
-				[row.authority, row.key, row.denied_at, row.token, row.direct, row.ended],
+				 OR (excluded.denied_at = usage_refusals.denied_at AND excluded.proven_at > usage_refusals.proven_at)`,
+				[row.authority, row.key, row.denied_at, row.token, row.direct, row.ended, row.proven_at ?? 0],
 			);
 	}).immediate();
 }
