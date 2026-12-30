@@ -459,16 +459,19 @@ describe("SDK secure-local provider setup controls", () => {
 			expect(auth.get(provider)).toBeUndefined();
 		});
 
-		it.each(["llama.cpp", "vllm", "sglang", "omlx", "rapid-mlx"])(
-			"binds to the advertised %s default",
-			async provider => {
-				const state = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
-				expect(state.source.baseUrl).toBe("default");
-				await authorization.execute("auth.apiKey.store", { provider, key: "test-key" });
-				expect(auth.get(provider)).toMatchObject({ origin: new URL(state.values.baseUrl!).origin });
-				expect(await registry.getApiKeyForProvider(provider)).toBe("test-key");
-			},
-		);
+		it.each([
+			"llama.cpp",
+			"vllm",
+			"sglang",
+			"omlx",
+			"rapid-mlx",
+		])("binds to the advertised %s default", async provider => {
+			const state = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
+			expect(state.source.baseUrl).toBe("default");
+			await authorization.execute("auth.apiKey.store", { provider, key: "test-key" });
+			expect(auth.get(provider)).toMatchObject({ origin: new URL(state.values.baseUrl!).origin });
+			expect(await registry.getApiKeyForProvider(provider)).toBe("test-key");
+		});
 	});
 
 	it("lists presets with endpoint, key and configuration state", async () => {
@@ -937,20 +940,23 @@ describe("SDK secure-local provider setup controls", () => {
 		});
 	}
 
-	it.each(["?", "#", "?#", "?tenant=value", "#section"])(
-		"refuses endpoint delimiters in setter input: %s",
-		async suffix => {
-			const provider = "ollama";
-			const initial = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
-			await expect(
-				controls.execute("provider.endpoint.set", {
-					provider,
-					values: { baseUrl: initial.values.baseUrl + suffix },
-				}),
-			).rejects.toMatchObject({ code: "invalid_input" });
-			expect(await Bun.file(modelsPath).exists()).toBe(false);
-		},
-	);
+	it.each([
+		"?",
+		"#",
+		"?#",
+		"?tenant=value",
+		"#section",
+	])("refuses endpoint delimiters in setter input: %s", async suffix => {
+		const provider = "ollama";
+		const initial = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
+		await expect(
+			controls.execute("provider.endpoint.set", {
+				provider,
+				values: { baseUrl: initial.values.baseUrl + suffix },
+			}),
+		).rejects.toMatchObject({ code: "invalid_input" });
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+	});
 
 	it("decomposes a Cloudflare gateway base URL with a mixed-case hostname", async () => {
 		await Bun.write(
@@ -1936,32 +1942,29 @@ describe("SDK secure-local provider setup controls", () => {
 	it.each([
 		["omlx", "OMLX_BASE_URL", "http://127.0.0.1:8080/v1"],
 		["rapid-mlx", "RAPID_MLX_BASE_URL", "http://localhost:8000/v1"],
-	] as const)(
-		"ignores non-loopback %s env endpoints and falls back to the default while keeping loopback env values",
-		async (provider, envVar, defaultBaseUrl) => {
-			process.env[envVar] = "http://127.0.0.1:9000/v1";
-			expect(await controls.execute("provider.endpoint.get", { provider })).toMatchObject({
-				values: { baseUrl: "http://127.0.0.1:9000/v1" },
-				source: { baseUrl: "env" },
-			});
+	] as const)("ignores non-loopback %s env endpoints and falls back to the default while keeping loopback env values", async (provider, envVar, defaultBaseUrl) => {
+		process.env[envVar] = "http://127.0.0.1:9000/v1";
+		expect(await controls.execute("provider.endpoint.get", { provider })).toMatchObject({
+			values: { baseUrl: "http://127.0.0.1:9000/v1" },
+			source: { baseUrl: "env" },
+		});
 
-			for (const ignored of ["http://app.localhost:9000/v1", "https://remote.example.com/v1"]) {
-				process.env[envVar] = ignored;
-				const fallback = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
-				expect(fallback).toMatchObject({
-					values: { baseUrl: defaultBaseUrl },
-					source: { baseUrl: "default" },
-				});
-			}
-
-			// Writing the reported default back succeeds even while the ignored non-loopback env var stays set.
-			const reported = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
-			expect(await controls.execute("provider.endpoint.set", { provider, values: reported.values })).toMatchObject({
-				saved: true,
+		for (const ignored of ["http://app.localhost:9000/v1", "https://remote.example.com/v1"]) {
+			process.env[envVar] = ignored;
+			const fallback = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
+			expect(fallback).toMatchObject({
+				values: { baseUrl: defaultBaseUrl },
+				source: { baseUrl: "default" },
 			});
-			expect((await models())[provider]).toEqual({ baseUrl: defaultBaseUrl });
-		},
-	);
+		}
+
+		// Writing the reported default back succeeds even while the ignored non-loopback env var stays set.
+		const reported = (await controls.execute("provider.endpoint.get", { provider })) as ProviderEndpointState;
+		expect(await controls.execute("provider.endpoint.set", { provider, values: reported.values })).toMatchObject({
+			saved: true,
+		});
+		expect((await models())[provider]).toEqual({ baseUrl: defaultBaseUrl });
+	});
 
 	it("saves a remote vLLM or SGLang endpoint without a key as needing one, and never writes auth: none there", async () => {
 		for (const provider of ["vllm", "sglang"]) {
@@ -3041,29 +3044,29 @@ describe("SDK secure-local provider setup controls", () => {
 			expect(await Bun.file(modelsPath).text()).toBe(before);
 		});
 
-		it.each(["stored", "runtime"] as const)(
-			"refuses stale auth: none when a %s key arrives before a same-origin commit",
-			async source => {
-				const original = "# Local inference\nproviders:\n  vllm:\n    baseUrl: http://127.0.0.1:8000/v1\n";
-				await Bun.write(modelsPath, original);
-				const key = "test-vllm-key";
-				if (source === "stored") {
-					const peer = await AuthStorage.create(path.join(dir, "auth.db"));
-					restore.push(() => peer.close());
-					changeCredentialsBeforeRename(() => peer.set("vllm", { type: "api_key", key }));
-				} else {
-					changeCredentialsBeforeRename(() => auth.setRuntimeApiKey("vllm", key));
-				}
-				const baseUrl = "http://127.0.0.1:8000/other/v1";
-				const input = { provider: "vllm", values: { baseUrl } };
-				await expect(controls.execute("provider.endpoint.set", input)).rejects.toMatchObject({ code: "busy" });
-				expect(await Bun.file(modelsPath).text()).toBe(original);
-				await expect(controls.execute("provider.endpoint.set", input)).resolves.toMatchObject({ saved: true });
-				const { vllm } = await models();
-				expect(vllm?.baseUrl).toBe(baseUrl);
-				expect(vllm?.auth).toBeUndefined();
-			},
-		);
+		it.each([
+			"stored",
+			"runtime",
+		] as const)("refuses stale auth: none when a %s key arrives before a same-origin commit", async source => {
+			const original = "# Local inference\nproviders:\n  vllm:\n    baseUrl: http://127.0.0.1:8000/v1\n";
+			await Bun.write(modelsPath, original);
+			const key = "test-vllm-key";
+			if (source === "stored") {
+				const peer = await AuthStorage.create(path.join(dir, "auth.db"));
+				restore.push(() => peer.close());
+				changeCredentialsBeforeRename(() => peer.set("vllm", { type: "api_key", key }));
+			} else {
+				changeCredentialsBeforeRename(() => auth.setRuntimeApiKey("vllm", key));
+			}
+			const baseUrl = "http://127.0.0.1:8000/other/v1";
+			const input = { provider: "vllm", values: { baseUrl } };
+			await expect(controls.execute("provider.endpoint.set", input)).rejects.toMatchObject({ code: "busy" });
+			expect(await Bun.file(modelsPath).text()).toBe(original);
+			await expect(controls.execute("provider.endpoint.set", input)).resolves.toMatchObject({ saved: true });
+			const { vllm } = await models();
+			expect(vllm?.baseUrl).toBe(baseUrl);
+			expect(vllm?.auth).toBeUndefined();
+		});
 
 		it("preserves explicit auth: none on a LiteLLM endpoint edit", async () => {
 			await Bun.write(
