@@ -11,6 +11,7 @@ import type { TaskArtifactOwnerDeletionEvidence, TaskArtifactOwnerStorageContext
 import {
 	parseTaskArtifactOwnerDeletionEvidence,
 	parseTaskArtifactOwnerRetirementOutcome,
+	sameTaskArtifactOwnerDeletionEvidence,
 } from "../task-artifact-owner-codec";
 import { retireTaskArtifactOwner, verifyTaskArtifactOwnerPhysicalRetirement } from "../task-artifact-owner-retirement";
 import type {
@@ -133,7 +134,10 @@ export async function prepareManagedGcOwnerTarget<T extends ManagedGcOwnerCleanu
 		if (
 			!managedGcTargetMatchesCandidate(receipt, target) ||
 			(target.taskArtifactOwnerDeletionEvidence &&
-				!deepSame(target.taskArtifactOwnerDeletionEvidence, receipt.taskArtifactOwnerDeletionEvidence))
+				!sameTaskArtifactOwnerDeletionEvidence(
+					target.taskArtifactOwnerDeletionEvidence,
+					receipt.taskArtifactOwnerDeletionEvidence,
+				))
 		)
 			throw new Error("task_artifact_owner_continuation_evidence_mismatch");
 		return { ...target, taskArtifactOwnerDeletionEvidence: receipt.taskArtifactOwnerDeletionEvidence };
@@ -176,11 +180,12 @@ export async function prepareManagedGcOwnerTarget<T extends ManagedGcOwnerCleanu
 	if (!evidence) throw new Error("task_artifact_owner_deletion_evidence_missing");
 	const prepared = await authority.publishReceipt({
 		...bound,
+		taskArtifactOwnerLocator: evidence.locator,
 		state: "prepared",
 		taskArtifactOwnerDeletionEvidence: evidence,
 	});
 	if (
-		!deepSame(prepared.taskArtifactOwnerDeletionEvidence, evidence) ||
+		!sameTaskArtifactOwnerDeletionEvidence(prepared.taskArtifactOwnerDeletionEvidence, evidence) ||
 		!managedGcTargetMatchesCandidate(prepared, target)
 	)
 		throw new Error("task_artifact_owner_continuation_evidence_mismatch");
@@ -213,7 +218,11 @@ export async function managedGcOwnerDeleteFields(
 	}
 	if (
 		!managedGcTargetMatchesCandidate(receipt, target) ||
-		!deepSame(receipt.taskArtifactOwnerDeletionEvidence, target.taskArtifactOwnerDeletionEvidence)
+		target.taskArtifactOwnerDeletionEvidence === undefined ||
+		!sameTaskArtifactOwnerDeletionEvidence(
+			receipt.taskArtifactOwnerDeletionEvidence,
+			target.taskArtifactOwnerDeletionEvidence,
+		)
 	)
 		throw new Error("task_artifact_owner_continuation_evidence_mismatch");
 	const outcome = receipt.taskArtifactOwnerRetirementOutcome;
@@ -239,7 +248,12 @@ export async function publishManagedGcArtifactsRemoved(
 	if (!target.taskArtifactOwnerDeletionEvidence) return undefined;
 	const receipt = await authority.readReceipt(target.path);
 	if (!receipt) throw new Error("task_artifact_owner_continuation_state_missing");
-	if (!deepSame(receipt.taskArtifactOwnerDeletionEvidence, target.taskArtifactOwnerDeletionEvidence))
+	if (
+		!sameTaskArtifactOwnerDeletionEvidence(
+			receipt.taskArtifactOwnerDeletionEvidence,
+			target.taskArtifactOwnerDeletionEvidence,
+		)
+	)
 		throw new Error("task_artifact_owner_continuation_evidence_mismatch");
 	if (receipt.state !== "prepared") return receipt;
 	return authority.publishReceipt({
@@ -275,7 +289,7 @@ export async function retireManagedGcOwnerAfterArtifacts(
 		if (
 			sibling.path === target.path ||
 			!sibling.taskArtifactOwnerDeletionEvidence ||
-			!deepSame(sibling.taskArtifactOwnerDeletionEvidence, evidence)
+			!sameTaskArtifactOwnerDeletionEvidence(sibling.taskArtifactOwnerDeletionEvidence, evidence)
 		)
 			continue;
 		const siblingReceipt = await authority.readReceipt(sibling.path);
@@ -283,7 +297,7 @@ export async function retireManagedGcOwnerAfterArtifacts(
 		if (
 			siblingReceipt?.state !== "owner_retired" ||
 			siblingOutcome?.kind !== "completed" ||
-			!deepSame(siblingReceipt.taskArtifactOwnerDeletionEvidence, evidence)
+			!sameTaskArtifactOwnerDeletionEvidence(siblingReceipt.taskArtifactOwnerDeletionEvidence, evidence)
 		)
 			continue;
 		const inherited = await authority.publishReceipt({
@@ -311,7 +325,8 @@ export async function retireManagedGcOwnerAfterArtifacts(
 		const inheritedEvidence = parseTaskArtifactOwnerDeletionEvidence(
 			inherited.receipt.taskArtifactOwnerDeletionEvidence,
 		);
-		if (!deepSame(inheritedEvidence, evidence)) throw new Error("task_artifact_owner_continuation_evidence_mismatch");
+		if (!sameTaskArtifactOwnerDeletionEvidence(inheritedEvidence, evidence))
+			throw new Error("task_artifact_owner_continuation_evidence_mismatch");
 		const inheritedOutcome = parseTaskArtifactOwnerRetirementOutcome(
 			authority.storageContext,
 			evidence,
@@ -382,7 +397,10 @@ export async function persistManagedGcStorageOwnerDisposition(
 	deletion: Extract<VerifiedSessionDeleteResult, { kind: "cleanup_pending"; phase: "task_artifact_owner" }>,
 ): Promise<ManagedGcOwnerProgress> {
 	const evidence = parseTaskArtifactOwnerDeletionEvidence(deletion.taskArtifactOwnerDeletionEvidence);
-	if (!target.taskArtifactOwnerDeletionEvidence || !deepSame(evidence, target.taskArtifactOwnerDeletionEvidence))
+	if (
+		!target.taskArtifactOwnerDeletionEvidence ||
+		!sameTaskArtifactOwnerDeletionEvidence(evidence, target.taskArtifactOwnerDeletionEvidence)
+	)
 		throw new Error("task_artifact_owner_continuation_evidence_mismatch");
 	if (!deletion.artifactsRemoved) return { state: "pending", message: deletion.error.message };
 	const receipt = await publishManagedGcArtifactsRemoved(authority, target);
@@ -437,7 +455,7 @@ export async function managedGcOwnerProgressBeforeDelete(
 	const evidence = target.taskArtifactOwnerDeletionEvidence;
 	if (!evidence) return { state: "none" };
 	const receipt = await authority.readReceipt(target.path);
-	if (!receipt || !deepSame(receipt.taskArtifactOwnerDeletionEvidence, evidence))
+	if (!receipt || !sameTaskArtifactOwnerDeletionEvidence(receipt.taskArtifactOwnerDeletionEvidence, evidence))
 		throw new Error("task_artifact_owner_continuation_state_missing");
 	if (receipt.state === "prepared" && !artifactsRemoved) {
 		authority.assertOwned();
@@ -470,7 +488,13 @@ export async function taskArtifactOwnerTranscriptResult(
 		if (target.taskArtifactOwnerDeletionEvidence) throw new Error("task_artifact_owner_continuation_state_missing");
 		return "none";
 	}
-	if (!deepSame(receipt.taskArtifactOwnerDeletionEvidence, target.taskArtifactOwnerDeletionEvidence))
+	if (
+		target.taskArtifactOwnerDeletionEvidence === undefined ||
+		!sameTaskArtifactOwnerDeletionEvidence(
+			receipt.taskArtifactOwnerDeletionEvidence,
+			target.taskArtifactOwnerDeletionEvidence,
+		)
+	)
 		throw new Error("task_artifact_owner_continuation_evidence_mismatch");
 	if (receipt.state === "owner_retired") return "retired";
 	return receipt.taskArtifactOwnerRetirementOutcome?.kind === "payload_retired" ? "payload_retired" : "none";

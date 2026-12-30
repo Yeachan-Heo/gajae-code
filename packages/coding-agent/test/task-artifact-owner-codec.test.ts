@@ -14,7 +14,10 @@ import {
 	parseTaskArtifactOwnerLocator,
 	parseTaskArtifactOwnerRetirementContinuation,
 	parseTaskArtifactOwnerRetirementOutcome,
+	rebindTaskArtifactOwnerDeletionEvidence,
 	retainedTreeDoesNotExpandAuthority,
+	sameOwnerParentIdentity,
+	sameTaskArtifactOwnerDeletionEvidence,
 	sameTreeContents,
 	type TaskArtifactOwnerStorageContext,
 } from "../src/session/task-artifact-owner-codec";
@@ -115,6 +118,33 @@ describe("task artifact owner codec", () => {
 		expect(() => parseTaskArtifactOwnerLocator({ ...locator, directoryIno: "01" })).toThrow();
 		expect(() => parseTaskArtifactOwnerLocator({ ...locator, extra: true })).toThrow();
 		expect(parseTaskArtifactOwnerLocator(undefined)).toBeUndefined();
+	});
+
+	it("reconciles legacy absent volume GUIDs and refuses mismatched volume GUID provenance", () => {
+		const parsed = parseTaskArtifactOwnerDeletionEvidence(evidence);
+		const withGuid = parseTaskArtifactOwnerDeletionEvidence({
+			...evidence,
+			volumeGuid: "\\\\?\\volume{11111111-2222-3333-4444-555555555555}",
+		});
+		const otherGuid = parseTaskArtifactOwnerDeletionEvidence({
+			...evidence,
+			volumeGuid: "\\\\?\\volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}",
+		});
+		expect(withGuid.volumeGuid).toBeDefined();
+		expect(sameTaskArtifactOwnerDeletionEvidence(parsed, parsed)).toBe(true);
+		expect(sameTaskArtifactOwnerDeletionEvidence(withGuid, withGuid)).toBe(true);
+		// Base-format evidence carries no volume GUID; accept it only when every other field matches.
+		expect(sameTaskArtifactOwnerDeletionEvidence(parsed, withGuid)).toBe(true);
+		expect(sameTaskArtifactOwnerDeletionEvidence(withGuid, parsed)).toBe(true);
+		expect(sameTaskArtifactOwnerDeletionEvidence(withGuid, otherGuid)).toBe(false);
+		const changedParent = parseTaskArtifactOwnerDeletionEvidence({
+			...evidence,
+			parentIdentity: { ...parentIdentity, ino: "22" },
+		});
+		expect(sameTaskArtifactOwnerDeletionEvidence(parsed, changedParent)).toBe(false);
+		expect(sameTaskArtifactOwnerDeletionEvidence(parsed, { ...changedParent, volumeGuid: withGuid.volumeGuid })).toBe(
+			false,
+		);
 	});
 
 	it("binds immutable evidence to the owner session, root identity, and unique safe tree entries", () => {
@@ -306,6 +336,58 @@ describe("task artifact owner codec", () => {
 		}
 	});
 
+	it("preserves quarantine naming provenance across a Windows serial rebind", () => {
+		const guid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		const serialTree = {
+			rootDev: "11",
+			rootIno: "12",
+			entries: [
+				{ ...treeSnapshot.entries[0], dev: "11" },
+				directoryEntry("outer", "11", "31"),
+				directoryEntry("outer/inner", "11", "33"),
+				{ ...treeSnapshot.entries[1], dev: "11", relativePath: "outer/inner/payload.bin" },
+			],
+		};
+		const serialEvidence = parseTaskArtifactOwnerDeletionEvidence({
+			schemaVersion: OWNER_DELETION_SCHEMA_VERSION,
+			sessionId,
+			locator,
+			parentIdentity: { dev: "11", ino: "21" },
+			treeSnapshot: serialTree,
+			volumeGuid: guid,
+		});
+		const retainedTree = {
+			...serialTree,
+			entries: [
+				serialTree.entries[0],
+				{ ...serialTree.entries[1], relativePath: quarantineName("outer", "11", "31") },
+				{
+					...serialTree.entries[2],
+					relativePath: `${quarantineName("outer", "11", "31")}/${quarantineName("outer/inner", "11", "33")}`,
+				},
+				{
+					...serialTree.entries[3],
+					relativePath: `${quarantineName("outer", "11", "31")}/${quarantineName("outer/inner", "11", "33")}/${quarantineName("outer/inner/payload.bin", "11", "14")}`,
+				},
+			],
+		};
+		expect(retainedTreeDoesNotExpandAuthority(serialEvidence.treeSnapshot, retainedTree)).toBe(true);
+		const reboundEvidence = rebindTaskArtifactOwnerDeletionEvidence(serialEvidence, 11n, 22n, "win32", guid);
+		expect(reboundEvidence.treeSnapshot.entries.every(entry => entry.quarantineDev === "11")).toBe(true);
+		const reboundRetained = {
+			...retainedTree,
+			rootDev: "22",
+			entries: retainedTree.entries.map(entry => ({ ...entry, dev: "22" })),
+		};
+		expect(retainedTreeDoesNotExpandAuthority(reboundEvidence.treeSnapshot, reboundRetained)).toBe(true);
+		expect(
+			parseTaskArtifactOwnerRetirementContinuation(context, reboundEvidence, {
+				...continuation(reboundRetained, { retainedRootPath: `${ownerPath}.removing` }),
+				parentIdentity: reboundEvidence.parentIdentity,
+			}).retainedTreeSnapshot.entries,
+		).toHaveLength(4);
+	});
+
 	it("rejects continuation parent changes, owner-path escape, and changed payload hashes", () => {
 		const originalEvidence = parseTaskArtifactOwnerDeletionEvidence(evidence);
 		expect(() =>
@@ -480,5 +562,23 @@ describe("task artifact owner codec", () => {
 				extra: true,
 			}),
 		).toThrow();
+	});
+
+	it("decodes a base-format Windows owner parent device without weakening identity checks", () => {
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		try {
+			const legacy = parseTaskArtifactOwnerDeletionEvidence({
+				...evidence,
+				parentIdentity: { dev: "18446744073709551615", ino: "21" },
+			});
+			expect(legacy.parentIdentity).toEqual({ dev: "4294967295", ino: "21" });
+			expect(sameOwnerParentIdentity(legacy.parentIdentity, { dev: "4294967295", ino: "21" })).toBe(true);
+			expect(sameOwnerParentIdentity(legacy.parentIdentity, { dev: "4294967294", ino: "21" })).toBe(false);
+			expect(sameOwnerParentIdentity(legacy.parentIdentity, { dev: "4294967295", ino: "22" })).toBe(false);
+			expect(sameOwnerParentIdentity({ dev: "0", ino: "0" }, { dev: "0", ino: "0" })).toBe(true);
+		} finally {
+			if (platform) Object.defineProperty(process, "platform", platform);
+		}
 	});
 });

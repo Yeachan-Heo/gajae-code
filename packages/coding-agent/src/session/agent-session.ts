@@ -220,7 +220,12 @@ import {
 	sameModelDispatchConfiguration,
 } from "./provider-send-freshness";
 import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHandle } from "./session-work-lease";
-import { boundArtifactSaveDiagnostic, DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
+import {
+	boundArtifactSaveDiagnostic,
+	DEFAULT_ARTIFACT_MAX_BYTES,
+	type TerminalArtifactPublisher,
+	truncateHeadBytes,
+} from "./streaming-output";
 import {
 	fenceClippedCompactionText,
 	RECOVERY_GOAL_ID_MAX,
@@ -631,6 +636,14 @@ import {
 	isWorkflowMutationTool,
 	resolveCurrentWorkflowEntry,
 } from "../skill-state/workflow-mutation-guard";
+import {
+	createOutboundRedactorFromSnapshot,
+	loadOutboundSecretSnapshot,
+	type OutboundSecretSnapshot,
+	resolveSpotlightConfig,
+} from "../spotlight/config";
+import { buildSpotlightCallContext } from "../spotlight/context";
+import type { SpotlightCallContext } from "../spotlight/types";
 import { invalidateHostMetadata } from "../ssh/connection-manager";
 import { buildVolatileProjectContext } from "../system-prompt";
 import { DelegationHintController } from "../task/delegation-hint";
@@ -668,7 +681,7 @@ import type { CheckpointState } from "../tools/checkpoint";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { type CredentialBoundary, createHostedChildCredentialBoundary } from "../tools/credential-boundary";
 import { githubPermissionIntent } from "../tools/github-side-effect";
-import { outputMeta, wrapToolWithMetaNotice } from "../tools/output-meta";
+import { outputMeta, spotlightShapedTruncationMeta, wrapToolWithMetaNotice } from "../tools/output-meta";
 import {
 	normalizeLocalScheme,
 	resolveReadPath,
@@ -25568,8 +25581,14 @@ export class AgentSession {
 		}
 		const hasUsableImage =
 			images?.some(image => typeof image?.data === "string" && image.data.trim().length > 0) === true;
-		if (text.trim().length === 0 && !hasUsableImage)
+		const hasVideo = (options?.videoReferences?.length ?? 0) > 0;
+		const hasAudio = (options?.audioAttachments?.length ?? 0) > 0;
+		if (text.trim().length === 0 && !hasUsableImage && !hasVideo && !hasAudio)
 			throw Object.assign(new Error("Prompt must not be empty."), { code: "invalid_input" });
+		if (text.trim().length === 0) {
+			if (hasVideo) text = "[Video]";
+			else if (hasAudio) text = "[Audio]";
+		}
 		if (options?.trackSubmission === true && options.deliverAs === undefined)
 			throw Object.assign(new Error("trackSubmission requires deliverAs: steer or followUp."), {
 				code: "invalid_input",
@@ -42019,26 +42038,66 @@ export class AgentSession {
 				};
 			}
 
-			result ??= await executeBashCommand(command, {
-				onChunk,
-				settings: this.settings,
-				signal,
-				sessionKey: sessionId,
-				cwd,
-				sandboxRoot,
-				confineNetworkMode,
-				timeout: clampTimeout("bash") * 1000,
-				env: {
-					...buildGjcRuntimeSessionEnv({
-						sessionFile: null,
-						sessionId,
-						cwd,
-						skipProjectSettings: this.#skipWorkflowProjectSettings(),
-					}),
-					GJC_CODING_AGENT_DIR: this.getSessionAgentDir(),
-				},
-				onMinimizedSave: originalText => saveAgentBashOriginalArtifact(publishArtifact, originalText),
-			});
+			if (result === undefined) {
+				const spotlightConfig = resolveSpotlightConfig(this.settings);
+				let spotlightContext: SpotlightCallContext | undefined;
+				let spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
+				if (spotlightConfig) {
+					try {
+						if (this.settings.get("secrets.enabled") === true) {
+							spotlightSecretSnapshot = await loadOutboundSecretSnapshot(this.settings);
+						}
+						const redactor = createOutboundRedactorFromSnapshot(spotlightSecretSnapshot);
+						spotlightContext = buildSpotlightCallContext({
+							branch: [...manager.getBranch()],
+							toolName: "bash",
+							params: { command },
+							source: command,
+							redact: redactor?.redact,
+						});
+					} catch {
+						spotlightContext = undefined;
+					}
+				}
+				const artifactPublisher: TerminalArtifactPublisher | undefined = spotlightContext
+					? async content => {
+							try {
+								const artifactId = await publishArtifact(content, "bash");
+								return artifactId ? { status: "published", artifactId } : { status: "unavailable" };
+							} catch (error) {
+								return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(error) };
+							}
+						}
+					: undefined;
+				result = await executeBashCommand(command, {
+					onChunk,
+					settings: this.settings,
+					signal,
+					sessionKey: sessionId,
+					cwd,
+					sandboxRoot,
+					confineNetworkMode,
+					timeout: clampTimeout("bash") * 1000,
+					env: {
+						...buildGjcRuntimeSessionEnv({
+							sessionFile: null,
+							sessionId,
+							cwd,
+							skipProjectSettings: this.#skipWorkflowProjectSettings(),
+						}),
+						GJC_CODING_AGENT_DIR: this.getSessionAgentDir(),
+					},
+					onMinimizedSave: originalText => saveAgentBashOriginalArtifact(publishArtifact, originalText),
+					...(artifactPublisher ? { artifactPublisher } : {}),
+					...(spotlightContext
+						? {
+								spotlightContext,
+								baselineIncludesTruncationNotice: true,
+								spotlightSecretSnapshot,
+							}
+						: {}),
+				});
+			}
 
 			if (ownsSession()) {
 				this.recordBashResult(command, result, options);
@@ -42063,7 +42122,19 @@ export class AgentSession {
 		options?: { excludeFromContext?: boolean; onPersisted?: () => void },
 	): void {
 		this.#assertRestartAllowsPublication();
-		const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
+		const meta = result.shaping
+			? outputMeta()
+					.shaping(result.shaping)
+					.truncationMeta(
+						spotlightShapedTruncationMeta({
+							artifactId: result.artifactId ?? result.shaping.artifactId,
+							shape: result.shaping,
+							totalBytes: result.totalBytes,
+							outputBytes: result.outputBytes,
+						}),
+					)
+					.get()
+			: outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
 		const bashMessage: BashExecutionMessage = {
 			role: "bashExecution",
 			command,

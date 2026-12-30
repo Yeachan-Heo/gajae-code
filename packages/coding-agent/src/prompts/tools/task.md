@@ -1,4 +1,4 @@
-Launches subagents to parallelize workflows.
+Launches lightweight in-process subagents to parallelize workflows. For persistent, independently attachable delegated work (own hosted session/process, `gjc attach <sessionId>`, multi-turn control), use the `subsession` tool when available instead of Task or a shell-launched `gjc` process.
 
 - Results are delivered automatically when complete.
 - When your next step depends on child results, mark each dependency with `tasks[].await:true` and end the turn instead of polling. One owner-scoped barrier waits for all opted-in jobs; omitted/false items remain independent. Completion, failure and cancellation all count as outcomes; paused children remain pending until resumed or cancelled.

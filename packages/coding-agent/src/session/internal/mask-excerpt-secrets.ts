@@ -10,8 +10,13 @@ class ExcerptSecretNode {
 	}
 }
 
-/** Aho-Corasick: shorter matches ending at the same position are wholly covered by the longest. */
-export function maskExcerptSecrets(text: string, secrets: readonly string[]): string {
+export interface ExcerptSecretRange {
+	start: number;
+	end: number;
+}
+
+/** Find every literal secret occurrence as merged UTF-16 ranges. */
+export function findExcerptSecretRanges(text: string, secrets: readonly string[]): ExcerptSecretRange[] {
 	const root = new ExcerptSecretNode();
 	for (const secret of secrets) {
 		if (secret.length > text.length) continue;
@@ -27,7 +32,7 @@ export function maskExcerptSecrets(text: string, secrets: readonly string[]): st
 		}
 		node.longest = secret.length;
 	}
-	if (!root.next.size) return text;
+	if (!root.next.size) return [];
 	const queue = [...root.next.values()];
 	for (const child of queue) child.failure = root;
 	for (let i = 0; i < queue.length; i++) {
@@ -39,7 +44,7 @@ export function maskExcerptSecrets(text: string, secrets: readonly string[]): st
 		}
 	}
 
-	const ranges: { start: number; end: number }[] = [];
+	const ranges: ExcerptSecretRange[] = [];
 	let state = root;
 	for (let i = 0; i < text.length; i++) {
 		state = state.advance(text[i]);
@@ -56,11 +61,18 @@ export function maskExcerptSecrets(text: string, secrets: readonly string[]): st
 		merged.start = Math.min(merged.start, start);
 		merged.end = i + 1;
 	}
+	return ranges;
+}
+
+/** Aho-Corasick: shorter matches ending at the same position are wholly covered by the longest. */
+export function maskExcerptSecrets(text: string, secrets: readonly string[]): string {
+	const ranges = findExcerptSecretRanges(text, secrets);
+	if (ranges.length === 0) return text;
 	let masked = "";
 	let end = 0;
 	for (const range of ranges) {
 		masked += `${text.slice(end, range.start)}[REDACTED]`;
 		end = range.end;
 	}
-	return end === 0 ? text : masked + text.slice(end);
+	return masked + text.slice(end);
 }

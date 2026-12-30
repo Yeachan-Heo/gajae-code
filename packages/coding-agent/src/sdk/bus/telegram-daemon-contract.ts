@@ -362,7 +362,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 261 carries the host-session-storage binding and notification-extension
  * host-storage fencing over the merged dev generation 260.
  */
-export const DAEMON_GENERATION = 261;
+export const DAEMON_GENERATION = 262;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

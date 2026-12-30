@@ -25,6 +25,8 @@ function windowsOrdinalCaseFold(value: string): string {
 
 import { getTrustedHomeDir, isEnoent, pathIsWithin, toError } from "@gajae-code/utils";
 import {
+	canonicalDeviceId,
+	canonicalFileId,
 	identity,
 	type ManagedFileSnapshot,
 	sameIdentity,
@@ -43,11 +45,11 @@ import { artifactTreeReplayCompatible } from "./internal/artifact-tree-replay";
 import { type ExplicitDeletePlan, runExplicitDelete } from "./internal/explicit-delete-journal";
 import type { ManagedGcProtocolScopeInspector } from "./internal/managed-session-scope";
 import {
-	assertManagedDirectoryRoot,
 	ensureManagedDirectory,
 	type ManagedDirectoryRoot,
 	type ManagedSessionSecurityPolicy,
 	renameFlagsUnsupported,
+	revalidateManagedDirectoryRoot,
 	shouldFsyncManagedDirectory,
 } from "./internal/managed-session-storage";
 import {
@@ -60,7 +62,10 @@ import {
 	type NativePublishOutcome,
 } from "./internal/native-publish-outcome";
 import { isDerivedSessionMemoryFile } from "./internal/session-memory-sidecar";
-import { captureTaskArtifactOwnerDeletionEvidence } from "./internal/task-artifact-owner-access";
+import {
+	captureTaskArtifactOwnerDeletionEvidence,
+	verifiedWindowsOwnerLocatorRebind,
+} from "./internal/task-artifact-owner-access";
 import {
 	hasSiblingTaskArtifactOwnerTranscript,
 	taskArtifactOwnerLocatorFromTranscriptBytes,
@@ -73,6 +78,8 @@ import {
 	normalizeRetainedTreeSnapshot,
 	parseTaskArtifactOwnerDeletionEvidence,
 	parseTaskArtifactOwnerRetirementOutcome,
+	sameArtifactTreeSnapshot,
+	sameTaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerLocator,
 	type TaskArtifactOwnerRetirementContinuation,
@@ -1066,6 +1073,7 @@ type NativeDirectoryTreeEntry = {
 	relativePath: string;
 	kind: string;
 	dev: string;
+	quarantineDev?: string;
 	ino: string;
 	nlink: string;
 	size: string;
@@ -1235,7 +1243,7 @@ function captureSpillAlias(candidate: string, requested: string): SessionDerived
 	const identity = captureRegularFileIdentity(requested);
 	if (identity && requested !== candidate) {
 		const listed = fs.lstatSync(candidate, { bigint: true });
-		if (listed.dev !== identity.dev || listed.ino !== identity.ino) return undefined;
+		if (canonicalDeviceId(listed.dev) !== identity.dev || listed.ino !== identity.ino) return undefined;
 	}
 	return identity;
 }
@@ -1272,7 +1280,7 @@ function captureRegularFileIdentity(pathname: string): SessionDerivedFileIdentit
 		if (
 			!before.isFile() ||
 			before.nlink !== 1n ||
-			before.dev !== pre.dev ||
+			canonicalDeviceId(before.dev) !== canonicalDeviceId(pre.dev) ||
 			before.ino !== pre.ino ||
 			before.size !== pre.size ||
 			before.mtimeNs !== pre.mtimeNs ||
@@ -1292,7 +1300,7 @@ function captureRegularFileIdentity(pathname: string): SessionDerivedFileIdentit
 		const after = fs.fstatSync(fd, { bigint: true });
 		if (
 			total !== Number(before.size) ||
-			after.dev !== before.dev ||
+			canonicalDeviceId(after.dev) !== canonicalDeviceId(before.dev) ||
 			after.ino !== before.ino ||
 			after.size !== before.size ||
 			after.mtimeNs !== before.mtimeNs ||
@@ -1302,7 +1310,7 @@ function captureRegularFileIdentity(pathname: string): SessionDerivedFileIdentit
 			throw new SessionDeleteVerificationError("identity", "Derived artifact changed while hashing");
 		const birthtimeNs = spillBirthtime(before);
 		return {
-			dev: before.dev,
+			dev: canonicalDeviceId(before.dev),
 			ino: before.ino,
 			nlink: before.nlink,
 			size: Number(before.size),
@@ -1406,7 +1414,7 @@ function captureLiveTranscriptIdentity(
 		}
 		if (expected) {
 			if (
-				expected.dev !== before.dev ||
+				canonicalDeviceId(expected.dev) !== canonicalDeviceId(before.dev) ||
 				expected.ino !== before.ino ||
 				expected.size !== Number(before.size) ||
 				(expected.nlink !== undefined && expected.nlink !== before.nlink) ||
@@ -1441,7 +1449,7 @@ function assertLiveTranscriptUnchanged(pathname: string, expected: SessionStorag
 		stat.isSymbolicLink() ||
 		!stat.isFile() ||
 		stat.nlink !== expected.nlink ||
-		stat.dev !== expected.dev ||
+		canonicalDeviceId(stat.dev) !== canonicalDeviceId(expected.dev) ||
 		stat.ino !== expected.ino ||
 		Number(stat.size) !== expected.size ||
 		stat.mtimeNs !== expected.mtimeNs
@@ -1745,7 +1753,7 @@ function reproveDerivedScrubbedDurability(
 		if (
 			!before.isFile() ||
 			before.nlink !== 1n ||
-			before.dev !== expected.dev ||
+			canonicalDeviceId(before.dev) !== expected.dev ||
 			before.ino !== expected.ino ||
 			before.size !== 0n
 		)
@@ -1771,7 +1779,7 @@ function reproveDerivedScrubbedDurability(
 		!after.isFile() ||
 		after.isSymbolicLink() ||
 		after.nlink !== 1n ||
-		after.dev !== expected.dev ||
+		canonicalDeviceId(after.dev) !== expected.dev ||
 		after.ino !== expected.ino ||
 		after.size !== 0n
 	)
@@ -2158,18 +2166,14 @@ function transcriptDeletionTerminal(result: NativeExactUnlinkResult): boolean {
 }
 
 function isValidManagedSecurityContext(value: SessionStorageSecurityContext): value is ManagedSessionSecurityContext {
-	if (
-		value?.kind !== "managed" ||
-		!Object.isFrozen(value) ||
-		!managedSecurityContexts.has(value) ||
-		!pathIsWithin(value.agentDir, value.sessionsRoot) ||
-		!pathIsWithin(value.sessionsRoot, value.sessionDir)
-	) {
-		return false;
-	}
-	assertManagedDirectoryRoot(value.rootAuthority);
-	if (!pathIsWithin(value.rootAuthority.canonicalPath, value.agentDir)) return false;
-	return true;
+	return (
+		value?.kind === "managed" &&
+		Object.isFrozen(value) &&
+		managedSecurityContexts.has(value) &&
+		pathIsWithin(value.agentDir, value.sessionsRoot) &&
+		pathIsWithin(value.sessionsRoot, value.sessionDir) &&
+		pathIsWithin(value.rootAuthority.canonicalPath, value.agentDir)
+	);
 }
 
 function secureOwnerOnlyFileDescriptor(
@@ -2181,12 +2185,15 @@ function secureOwnerOnlyFileDescriptor(
 	if (securityContext && !isValidManagedSecurityContext(securityContext))
 		throw new Error("Invalid managed session security context");
 	if (securityContext) {
-		const root = fs.lstatSync(securityContext.rootAuthority.canonicalPath, { bigint: true });
+		const rootAuthority = revalidateManagedDirectoryRoot(securityContext.rootAuthority);
+		if (!pathIsWithin(rootAuthority.canonicalPath, securityContext.agentDir))
+			throw new Error("Invalid managed session security context");
+		const root = fs.lstatSync(rootAuthority.canonicalPath, { bigint: true });
 		if (
 			!root.isDirectory() ||
 			root.isSymbolicLink() ||
-			root.dev !== securityContext.rootAuthority.dev ||
-			root.ino !== securityContext.rootAuthority.ino
+			canonicalDeviceId(root.dev) !== rootAuthority.dev ||
+			canonicalFileId(root.ino) !== rootAuthority.ino
 		)
 			throw new Error("Managed writer root authority changed");
 		if (securityContext.retainedAuthority) {
@@ -2299,7 +2306,7 @@ function fsyncVerifiedParentDirectorySync(
 	const fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | (fs.constants.O_NOFOLLOW ?? 0));
 	try {
 		const opened = fs.fstatSync(fd, { bigint: true });
-		if (!opened.isDirectory() || opened.dev !== expected.dev || opened.ino !== expected.ino)
+		if (!opened.isDirectory() || canonicalDeviceId(opened.dev) !== expected.dev || opened.ino !== expected.ino)
 			throw new SessionDeleteVerificationError("stat", "Exact transcript deletion rejected: parent_mismatch");
 		fs.fsyncSync(fd);
 	} finally {
@@ -4390,15 +4397,16 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		if (stat) {
 			if (stat.isSymbolicLink() || !stat.isDirectory())
 				throw new SessionDeleteVerificationError("artifacts", "Artifact path exists but is not a directory");
+			const artifactDev = canonicalDeviceId(stat.dev);
 			const tree = snapshotDirectoryTree(artifactsDir);
-			if (tree.rootDev !== String(stat.dev) || tree.rootIno !== String(stat.ino))
+			if (tree.rootDev !== artifactDev.toString() || tree.rootIno !== String(stat.ino))
 				throw new SessionDeleteVerificationError(
 					"artifacts",
 					"Artifact directory identity changed while snapshotting",
 				);
 			artifacts = {
 				identity: {
-					dev: stat.dev,
+					dev: artifactDev,
 					ino: stat.ino,
 					nlink: stat.nlink,
 					size: Number(stat.size),
@@ -4461,7 +4469,11 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 						cause: toError(error),
 					});
 				}
-				if (!owner.isFile() || owner.dev !== transcriptIdentity.dev || owner.ino !== transcriptIdentity.ino)
+				if (
+					!owner.isFile() ||
+					canonicalDeviceId(owner.dev) !== canonicalDeviceId(transcriptIdentity.dev) ||
+					owner.ino !== transcriptIdentity.ino
+				)
 					continue;
 			}
 			const identity = captureSpillAlias(resolvedCandidate, requested);
@@ -4478,12 +4490,15 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				cause: toError(error),
 			});
 		}
-		if (parentAfter.dev !== parentStat.dev || parentAfter.ino !== parentStat.ino)
+		if (
+			canonicalDeviceId(parentAfter.dev) !== canonicalDeviceId(parentStat.dev) ||
+			parentAfter.ino !== parentStat.ino
+		)
 			throw new SessionDeleteVerificationError("stat", "Transcript parent changed during authorization");
 		assertLiveTranscriptUnchanged(resolved, transcriptIdentity);
 		return issueDerivedArtifactsAuthorization({
 			transcriptPath: resolved,
-			parentIdentity: { dev: parentStat.dev, ino: parentStat.ino },
+			parentIdentity: { dev: canonicalDeviceId(parentStat.dev), ino: parentStat.ino },
 			...(artifacts ? { artifacts } : {}),
 			spillFiles,
 		});
@@ -4603,7 +4618,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			if (
 				parentStat.isSymbolicLink() ||
 				!parentStat.isDirectory() ||
-				parentStat.dev !== authorization.parentIdentity.dev ||
+				canonicalDeviceId(parentStat.dev) !== authorization.parentIdentity.dev ||
 				parentStat.ino !== authorization.parentIdentity.ino
 			)
 				throw new SessionDeleteVerificationError("stat", "Exact transcript deletion rejected: parent_mismatch");
@@ -5260,7 +5275,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		const digest = createHash("sha256").update(snapshot.bytes).digest("hex");
 		if (
 			expectedIdentity &&
-			(snapshot.stat.dev !== expectedIdentity.dev ||
+			(canonicalDeviceId(snapshot.stat.dev) !== canonicalDeviceId(expectedIdentity.dev) ||
 				snapshot.stat.ino !== expectedIdentity.ino ||
 				snapshot.stat.size !== expectedIdentity.size ||
 				snapshot.stat.mtimeNs !== expectedIdentity.mtimeNs ||
@@ -5290,7 +5305,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			const identity = captureRegularFileIdentity(sessionPath);
 			if (
 				!identity ||
-				identity.dev !== snapshot.stat.dev ||
+				identity.dev !== canonicalDeviceId(snapshot.stat.dev) ||
 				identity.ino !== snapshot.stat.ino ||
 				identity.size !== snapshot.stat.size ||
 				identity.mtimeNs !== snapshot.stat.mtimeNs ||
@@ -5485,15 +5500,22 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		};
 
 		const parentIdentity = this.#directoryIdentity(path.dirname(transcriptPath));
+		const suppliedTranscriptParentIdentity = transcriptParentIdentity
+			? {
+					dev: canonicalDeviceId(transcriptParentIdentity.dev),
+					ino: transcriptParentIdentity.ino,
+				}
+			: undefined;
 		if (
-			transcriptParentIdentity &&
-			(parentIdentity.dev !== transcriptParentIdentity.dev || parentIdentity.ino !== transcriptParentIdentity.ino)
+			suppliedTranscriptParentIdentity &&
+			(parentIdentity.dev !== suppliedTranscriptParentIdentity.dev ||
+				parentIdentity.ino !== suppliedTranscriptParentIdentity.ino)
 		)
 			throw new SessionDeleteVerificationError(
 				"identity",
 				"Transcript parent identity does not match authorization",
 			);
-		const authorizedTranscriptParentIdentity = transcriptParentIdentity ?? parentIdentity;
+		const authorizedTranscriptParentIdentity = suppliedTranscriptParentIdentity ?? parentIdentity;
 		const hasTaskArtifactOwnerAuthority = [
 			ownerEvidenceValue,
 			taskArtifactOwnerStorageContext,
@@ -5597,8 +5619,19 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			: undefined;
 		if (ownerEvidence && ownerEvidence.sessionId !== sessionId)
 			throw new SessionDeleteVerificationError("artifacts", "task_artifact_owner_session_mismatch");
-		if (ownerLocator && ownerEvidence && !util.isDeepStrictEqual(ownerLocator, ownerEvidence.locator))
-			throw new SessionDeleteVerificationError("artifacts", "task_artifact_owner_locator_mismatch");
+		if (ownerLocator && ownerEvidence && !util.isDeepStrictEqual(ownerLocator, ownerEvidence.locator)) {
+			const verifiedTransition =
+				taskArtifactOwnerStorageContext !== undefined &&
+				verifiedWindowsOwnerLocatorRebind(
+					taskArtifactOwnerStorageContext,
+					sessionId,
+					transcriptPath,
+					ownerLocator,
+					ownerEvidence,
+				);
+			if (!verifiedTransition)
+				throw new SessionDeleteVerificationError("artifacts", "task_artifact_owner_locator_mismatch");
+		}
 		if (ownerLocator && !ownerEvidence && taskArtifactOwnerStorageContext)
 			ownerEvidence = withTaskArtifactOwnerFailure(() =>
 				captureTaskArtifactOwnerDeletionEvidence(taskArtifactOwnerStorageContext, sessionId, ownerLocator),
@@ -5683,7 +5716,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			const current = withTaskArtifactOwnerFailure(() =>
 				captureTaskArtifactOwnerDeletionEvidence(taskArtifactOwnerStorageContext, sessionId, ownerLocator),
 			);
-			if (!current || !util.isDeepStrictEqual(current, ownerEvidence))
+			if (!current || !sameTaskArtifactOwnerDeletionEvidence(current, ownerEvidence))
 				throw new SessionDeleteVerificationError("artifacts", "task_artifact_owner_changed_since_capture");
 		}
 		let ownerRetired = ownerRetiredValue === true;
@@ -5870,7 +5903,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		if (
 			initialStat &&
 			(initialStat.nlink === undefined ||
-				initialStat.dev !== transcriptIdentity.dev ||
+				canonicalDeviceId(initialStat.dev) !== canonicalDeviceId(transcriptIdentity.dev) ||
 				initialStat.ino !== transcriptIdentity.ino ||
 				initialStat.nlink !== transcriptIdentity.nlink ||
 				initialStat.size !== transcriptIdentity.size ||
@@ -5991,13 +6024,13 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			if (
 				artifactStat.isSymbolicLink() ||
 				!artifactStat.isDirectory() ||
-				artifactStat.dev !== artifactsIdentity.dev ||
+				canonicalDeviceId(artifactStat.dev) !== artifactsIdentity.dev ||
 				artifactStat.ino !== artifactsIdentity.ino
 			) {
 				throw new SessionDeleteVerificationError("artifacts", "Artifact directory changed before deletion");
 			}
 			const observedArtifactsTree = snapshotDirectoryTree(artifactsDir);
-			if (expectedArtifactsTree && JSON.stringify(observedArtifactsTree) !== JSON.stringify(expectedArtifactsTree))
+			if (expectedArtifactsTree && !sameArtifactTreeSnapshot(observedArtifactsTree, expectedArtifactsTree))
 				throw new SessionDeleteVerificationError("artifacts", "Artifact tree changed before root detach");
 			const artifactsTree = expectedArtifactsTree ?? observedArtifactsTree;
 			const detach = nativeExactUnlink(artifactsDir, {
@@ -6259,7 +6292,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		};
 		if (hasDetachedTranscript) {
 			const deletion = unlinkTranscript(cleanupTranscriptPath, {
-				dev: transcriptIdentity.dev,
+				dev: canonicalDeviceId(transcriptIdentity.dev),
 				ino: transcriptIdentity.ino,
 				nlink: transcriptIdentity.nlink,
 				size: BigInt(transcriptIdentity.size),
@@ -6311,7 +6344,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		const revalidateStat = revalidate.snapshot.stat;
 		const revalidateDigest = createHash("sha256").update(revalidate.snapshot.bytes).digest("hex");
 		if (
-			revalidateStat.dev !== initialStat.dev ||
+			canonicalDeviceId(revalidateStat.dev) !== canonicalDeviceId(initialStat.dev) ||
 			revalidateStat.ino !== initialStat.ino ||
 			revalidateStat.size !== initialStat.size ||
 			revalidateStat.mtimeNs !== initialStat.mtimeNs ||
@@ -6333,7 +6366,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			throw new SessionDeleteVerificationError("identity", "Transcript size cannot be bound exactly for deletion");
 		}
 		const deletion = unlinkTranscript(transcriptPath, {
-			dev: initialStat.dev,
+			dev: canonicalDeviceId(initialStat.dev),
 			ino: initialStat.ino,
 			nlink: initialStat.nlink,
 			size: BigInt(initialStat.size),
@@ -6431,7 +6464,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		if (
 			named.isSymbolicLink() ||
 			!named.isFile() ||
-			named.dev !== snapshot.stat.dev ||
+			canonicalDeviceId(named.dev) !== canonicalDeviceId(snapshot.stat.dev) ||
 			named.ino !== snapshot.stat.ino ||
 			Number(named.size) !== snapshot.stat.size ||
 			named.mtimeNs !== snapshot.stat.mtimeNs
@@ -6451,7 +6484,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			throw new SessionDeleteVerificationError("symlink", "Directory is a symlink or not a directory");
 		}
 		return {
-			dev: stat.dev,
+			dev: canonicalDeviceId(stat.dev),
 			ino: stat.ino,
 			nlink: stat.nlink,
 			size: Number(stat.size),
@@ -6481,7 +6514,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			throw new SessionDeleteVerificationError("artifacts", "Artifact path exists but is not a directory");
 		}
 		return {
-			dev: stat.dev,
+			dev: canonicalDeviceId(stat.dev),
 			ino: stat.ino,
 			nlink: stat.nlink,
 			size: Number(stat.size),

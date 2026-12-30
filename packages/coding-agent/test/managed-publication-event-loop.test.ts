@@ -6,6 +6,7 @@ import * as path from "node:path";
 import type { NativeNoReplaceResult } from "@gajae-code/natives";
 import * as native from "@gajae-code/natives";
 import { canonicalFileId, MANAGED_ARTIFACT_MAX_FILES } from "../src/sdk/session-readonly/inspection";
+import { ManagedSessionScopeTestHooks } from "../src/sdk/session-readonly/scope";
 import { ArtifactManager } from "../src/session/artifacts";
 import {
 	ManagedSessionDescendantStore,
@@ -544,6 +545,53 @@ describe("scrubbed protocol remnant reaping (issue #4394)", () => {
 			expect(await pass).toEqual({ reaped: 0, failures: 0 });
 			expect(fs.existsSync(path.join(sessionDir, name))).toBe(true);
 			expect(fs.existsSync(path.join(`${sessionDir}.old`, name))).toBe(true);
+		});
+	});
+
+	it("normalizes a signed Windows device in the scheduled reaper's parent fence", async () => {
+		await withTempDir("gjc-remnant-signed-parent-", async dir => {
+			const sessionDir = path.join(dir, "session");
+			await fsp.mkdir(sessionDir, { mode: 0o700 });
+			const aged = await seedRemnant(sessionDir, `${REMNANT_PREFIX}aged`, 60 * 60 * 1000);
+			const rawParent = fs.lstatSync(sessionDir, { bigint: true });
+			const canonicalDev = 0xf1234567n;
+			const signedDev = BigInt.asIntN(32, canonicalDev);
+			const expectedParent = {
+				canonicalPath: sessionDir,
+				dev: canonicalDev,
+				ino: canonicalFileId(rawParent.ino),
+			};
+			const rawLstat = fsp.lstat.bind(fsp);
+			const lstat = vi.spyOn(fsp, "lstat").mockImplementation((async (
+				pathname: Parameters<typeof fsp.lstat>[0],
+				options?: Parameters<typeof fsp.lstat>[1],
+			) => {
+				const stat = (await rawLstat(pathname, options)) as fs.BigIntStats;
+				const resolved = path.resolve(String(pathname));
+				const parent = path.resolve(sessionDir);
+				if (typeof stat.dev !== "bigint" || !(resolved === parent || resolved.startsWith(`${parent}${path.sep}`)))
+					return stat;
+				return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
+					dev: signedDev,
+				}) as fs.BigIntStats;
+			}) as typeof fsp.lstat);
+			const realExactUnlinkDirect = native.exactUnlinkDirect;
+			const normalized: Array<{ dev: bigint; parentDev: bigint | undefined }> = [];
+			const exactUnlinkDirect = vi.spyOn(native, "exactUnlinkDirect").mockImplementation((pathname, identity) => {
+				normalized.push({ dev: identity.dev, parentDev: identity.parentDev });
+				return realExactUnlinkDirect(pathname, { ...identity, dev: rawParent.dev, parentDev: rawParent.dev });
+			});
+			ManagedSessionScopeTestHooks.platform = "win32";
+			try {
+				const result = await reapScrubbedProtocolRemnants(sessionDir, 0, expectedParent);
+				expect(result).toEqual({ reaped: 1, failures: 0 });
+				expect(normalized).toEqual([{ dev: canonicalDev, parentDev: canonicalDev }]);
+				expect(fs.existsSync(aged)).toBe(false);
+			} finally {
+				ManagedSessionScopeTestHooks.platform = undefined;
+				exactUnlinkDirect.mockRestore();
+				lstat.mockRestore();
+			}
 		});
 	});
 

@@ -1,7 +1,13 @@
 import * as crypto from "node:crypto";
 import * as path from "node:path";
+import * as util from "node:util";
 import type { NativeExactUnlinkResult } from "@gajae-code/natives";
 import { isRecord } from "@gajae-code/utils";
+import {
+	canonicalPersistedDeviceId,
+	normalizeWindowsFileId,
+	windowsVolumeGuidFromCanonicalPath,
+} from "../sdk/session-readonly/inspection";
 import type { ManagedDirectoryRoot, ManagedSessionSecurityPolicy } from "./internal/managed-session-storage";
 import type { NativeDirectoryTreeSnapshot } from "./session-storage";
 
@@ -17,6 +23,7 @@ const TREE_ENTRY_KEYS = new Set([
 	"relativePath",
 	"kind",
 	"dev",
+	"quarantineDev",
 	"ino",
 	"nlink",
 	"size",
@@ -63,6 +70,8 @@ export interface TaskArtifactOwnerStorageContext {
 export interface TaskArtifactOwnerParentIdentity {
 	readonly dev: string;
 	readonly ino: string;
+	/** Full Windows file identifier (`FILE_ID_INFO.FileId`) as lowercase hex, when available. */
+	readonly fileId?: string;
 }
 
 /** Immutable exact deletion input retained by managed lifecycle tombstones and retries. */
@@ -72,6 +81,10 @@ export interface TaskArtifactOwnerDeletionEvidence {
 	readonly locator: TaskArtifactOwnerLocator;
 	readonly parentIdentity: TaskArtifactOwnerParentIdentity;
 	readonly treeSnapshot: NativeDirectoryTreeSnapshot;
+	/** Stable Windows volume provenance captured with the evidence, when available. */
+	readonly volumeGuid?: string;
+	/** Full Windows file identifier of the owner directory captured with the evidence. */
+	readonly fileId?: string;
 }
 
 /** Native retained-root and side-path state safe to persist for a later retirement attempt. */
@@ -177,10 +190,11 @@ function parseTreeSnapshot(value: unknown): NativeDirectoryTreeSnapshot {
 		if (
 			!isRecord(rawEntry) ||
 			Object.keys(rawEntry).length < 8 ||
-			Object.keys(rawEntry).length > 9 ||
+			Object.keys(rawEntry).length > 10 ||
 			typeof rawEntry.relativePath !== "string" ||
 			(rawEntry.kind !== "directory" && rawEntry.kind !== "file") ||
 			!isCanonicalNativeId(rawEntry.dev) ||
+			(rawEntry.quarantineDev !== undefined && !isCanonicalNativeId(rawEntry.quarantineDev)) ||
 			!isCanonicalNativeId(rawEntry.ino) ||
 			!isCanonicalNativeId(rawEntry.nlink) ||
 			!isCanonicalNativeId(rawEntry.size) ||
@@ -204,6 +218,7 @@ function parseTreeSnapshot(value: unknown): NativeDirectoryTreeSnapshot {
 			relativePath: rawEntry.relativePath,
 			kind: rawEntry.kind,
 			dev: rawEntry.dev,
+			...(typeof rawEntry.quarantineDev === "string" ? { quarantineDev: rawEntry.quarantineDev } : {}),
 			ino: rawEntry.ino,
 			nlink: rawEntry.nlink,
 			size: rawEntry.size,
@@ -234,7 +249,7 @@ export function freezeTreeSnapshot(snapshot: NativeDirectoryTreeSnapshot): Nativ
 
 /** Windows native tree removal hashes original path and inode identity for child quarantine names. */
 function treeQuarantineName(entry: NativeDirectoryTreeEntry): string {
-	const material = `${entry.relativePath}\0${entry.dev}\0${entry.ino}`;
+	const material = `${entry.relativePath}\0${entry.quarantineDev ?? entry.dev}\0${entry.ino}`;
 	return `.pi-tree-detached-${crypto.createHash("sha256").update(material, "utf8").digest("hex")}`;
 }
 
@@ -289,11 +304,19 @@ export function normalizeRetainedTreeSnapshot(
 		const originalPath = originalPathFor(entry.relativePath);
 		if (originalPath === undefined || seenOriginalPaths.has(originalPath)) return false;
 		seenOriginalPaths.add(originalPath);
-		entries.push({ ...entry, relativePath: originalPath });
-		if (originalPath === "") return entry.kind === "directory";
 		const authorized = expectedEntries.get(originalPath);
 		if (
 			authorized === undefined ||
+			(entry.quarantineDev !== undefined && entry.quarantineDev !== authorized.quarantineDev)
+		)
+			return false;
+		entries.push({
+			...entry,
+			relativePath: originalPath,
+			...(authorized.quarantineDev === undefined ? {} : { quarantineDev: authorized.quarantineDev }),
+		});
+		if (originalPath === "") return entry.kind === "directory";
+		if (
 			authorized.kind !== entry.kind ||
 			authorized.dev !== entry.dev ||
 			authorized.ino !== entry.ino ||
@@ -318,6 +341,32 @@ export function retainedTreeDoesNotExpandAuthority(
 	return normalizeRetainedTreeSnapshot(expected, retained) !== undefined;
 }
 
+export function sameArtifactTreeSnapshot(
+	left: NativeDirectoryTreeSnapshot,
+	right: NativeDirectoryTreeSnapshot,
+): boolean {
+	if (left.rootDev !== right.rootDev || left.rootIno !== right.rootIno) return false;
+	if (left.entries.length !== right.entries.length) return false;
+	for (let index = 0; index < left.entries.length; index++) {
+		const leftEntry = left.entries[index]!;
+		const rightEntry = right.entries[index]!;
+		if (
+			leftEntry.quarantineDev !== undefined &&
+			rightEntry.quarantineDev !== undefined &&
+			leftEntry.quarantineDev !== rightEntry.quarantineDev
+		)
+			return false;
+		if (!util.isDeepStrictEqual(stripQuarantineDev(leftEntry), stripQuarantineDev(rightEntry))) return false;
+	}
+	return true;
+}
+
+function stripQuarantineDev(entry: NativeDirectoryTreeEntry): NativeDirectoryTreeEntry {
+	if (entry.quarantineDev === undefined) return entry;
+	const { quarantineDev: _quarantineDev, ...rest } = entry;
+	return rest;
+}
+
 export function sameTreeContents(left: NativeDirectoryTreeSnapshot, right: NativeDirectoryTreeSnapshot): boolean {
 	const project = (snapshot: NativeDirectoryTreeSnapshot) =>
 		snapshot.entries.map(entry =>
@@ -329,21 +378,38 @@ export function sameTreeContents(left: NativeDirectoryTreeSnapshot, right: Nativ
 }
 
 function parseParentIdentity(value: unknown): TaskArtifactOwnerParentIdentity {
+	if (!isRecord(value)) throw new Error("task_artifact_owner_evidence_invalid");
+	const hasFileId = Object.hasOwn(value, "fileId");
 	if (
-		!isRecord(value) ||
-		Object.keys(value).length !== 2 ||
+		Object.keys(value).length !== (hasFileId ? 3 : 2) ||
 		!isCanonicalNativeId(value.dev) ||
 		!isCanonicalNativeId(value.ino)
 	)
 		throw new Error("task_artifact_owner_evidence_invalid");
-	return Object.freeze({ dev: value.dev, ino: value.ino });
+	let fileId: string | undefined;
+	if (hasFileId) {
+		if (typeof value.fileId !== "string") throw new Error("task_artifact_owner_evidence_invalid");
+		fileId = normalizeWindowsFileId(value.fileId);
+		if (fileId === undefined || fileId.length !== value.fileId.length)
+			throw new Error("task_artifact_owner_evidence_invalid");
+	}
+	// Base-version owner evidence stored a sign-extended Windows serial as a canonical u64.
+	return Object.freeze({
+		dev: canonicalPersistedDeviceId(BigInt(value.dev)).toString(),
+		ino: value.ino,
+		...(fileId === undefined ? {} : { fileId }),
+	});
 }
 
 export function sameOwnerParentIdentity(
 	left: TaskArtifactOwnerParentIdentity,
 	right: TaskArtifactOwnerParentIdentity,
 ): boolean {
-	return left.dev === right.dev && left.ino === right.ino;
+	return (
+		canonicalPersistedDeviceId(BigInt(left.dev)) === canonicalPersistedDeviceId(BigInt(right.dev)) &&
+		left.ino === right.ino &&
+		(left.fileId === undefined || right.fileId === undefined || left.fileId === right.fileId)
+	);
 }
 
 export function immutableDeletionEvidence(
@@ -351,6 +417,8 @@ export function immutableDeletionEvidence(
 	locatorValue: TaskArtifactOwnerLocator,
 	parentIdentityValue: TaskArtifactOwnerParentIdentity,
 	treeSnapshotValue: NativeDirectoryTreeSnapshot,
+	volumeGuidValue?: string,
+	fileIdValue?: string,
 ): TaskArtifactOwnerDeletionEvidence {
 	if (sessionId.length === 0) throw new Error("task_artifact_owner_evidence_invalid");
 	const locator = parseTaskArtifactOwnerLocator(locatorValue);
@@ -360,13 +428,156 @@ export function immutableDeletionEvidence(
 	const treeSnapshot = freezeTreeSnapshot(treeSnapshotValue);
 	if (treeSnapshot.rootDev !== locator.directoryDev || treeSnapshot.rootIno !== locator.directoryIno)
 		throw new Error("task_artifact_owner_evidence_invalid");
+	const volumeGuid = volumeGuidValue === undefined ? undefined : windowsVolumeGuidFromCanonicalPath(volumeGuidValue);
+	if (volumeGuidValue !== undefined && (volumeGuid === undefined || volumeGuid.length !== volumeGuidValue.length))
+		throw new Error("task_artifact_owner_evidence_invalid");
+	const fileId = fileIdValue === undefined ? undefined : normalizeWindowsFileId(fileIdValue);
+	if (fileIdValue !== undefined && (fileId === undefined || fileId.length !== fileIdValue.length))
+		throw new Error("task_artifact_owner_evidence_invalid");
+	if (fileId !== undefined && volumeGuid === undefined) throw new Error("task_artifact_owner_evidence_invalid");
 	return Object.freeze({
 		schemaVersion: OWNER_DELETION_SCHEMA_VERSION,
 		sessionId,
 		locator,
 		parentIdentity,
 		treeSnapshot,
+		...(volumeGuid === undefined ? {} : { volumeGuid }),
+		...(fileId === undefined ? {} : { fileId }),
 	});
+}
+
+function rebindOwnerEvidenceDevices(
+	evidence: TaskArtifactOwnerDeletionEvidence,
+	oldDevice: bigint,
+	newDevice: bigint,
+	platform: NodeJS.Platform,
+): Pick<TaskArtifactOwnerDeletionEvidence, "locator" | "parentIdentity" | "treeSnapshot"> {
+	const oldCanonical = canonicalPersistedDeviceId(oldDevice, platform);
+	const newValue = canonicalPersistedDeviceId(newDevice, platform).toString();
+	const rebind = (value: string): string => {
+		try {
+			return canonicalPersistedDeviceId(BigInt(value), platform) === oldCanonical ? newValue : value;
+		} catch {
+			return value;
+		}
+	};
+	for (const value of [
+		evidence.locator.directoryDev,
+		evidence.parentIdentity.dev,
+		evidence.treeSnapshot.rootDev,
+		...evidence.treeSnapshot.entries.map(entry => entry.dev),
+	]) {
+		if (rebind(value) === value && canonicalPersistedDeviceId(BigInt(value), platform) !== oldCanonical)
+			throw new Error("task_artifact_owner_evidence_volume_mismatch");
+	}
+	const locator = Object.freeze({ ...evidence.locator, directoryDev: rebind(evidence.locator.directoryDev) });
+	const parentIdentity = Object.freeze({
+		...evidence.parentIdentity,
+		dev: rebind(evidence.parentIdentity.dev),
+	});
+	const treeSnapshot = Object.freeze({
+		...evidence.treeSnapshot,
+		rootDev: rebind(evidence.treeSnapshot.rootDev),
+		entries: Object.freeze(
+			evidence.treeSnapshot.entries.map(entry =>
+				Object.freeze({
+					...entry,
+					dev: rebind(entry.dev),
+					quarantineDev: entry.quarantineDev ?? entry.dev,
+				}),
+			),
+		) as unknown as NativeDirectoryTreeSnapshot["entries"],
+	});
+	return {
+		locator,
+		parentIdentity,
+		treeSnapshot: treeSnapshot as NativeDirectoryTreeSnapshot,
+	};
+}
+
+/** Rebind persisted owner-directory device IDs after a verified same-volume Windows serial renumber. */
+export function rebindTaskArtifactOwnerDeletionEvidence(
+	evidence: TaskArtifactOwnerDeletionEvidence,
+	oldDevice: bigint,
+	newDevice: bigint,
+	platform: NodeJS.Platform,
+	verifiedVolumeGuid: string,
+): TaskArtifactOwnerDeletionEvidence {
+	const volumeGuid =
+		evidence.volumeGuid === undefined ? undefined : windowsVolumeGuidFromCanonicalPath(evidence.volumeGuid);
+	if (volumeGuid === undefined || volumeGuid !== verifiedVolumeGuid)
+		throw new Error("task_artifact_owner_evidence_volume_mismatch");
+	return Object.freeze({
+		...evidence,
+		...rebindOwnerEvidenceDevices(evidence, oldDevice, newDevice, platform),
+	});
+}
+
+/**
+ * Rebind a legacy owner deletion evidence record that predates persisted volume
+ * GUIDs. The caller must have verified same-volume continuity and current owner
+ * tree lineage before this writes GUID-bearing evidence.
+ */
+export function rebindLegacyTaskArtifactOwnerDeletionEvidence(
+	evidence: TaskArtifactOwnerDeletionEvidence,
+	oldDevice: bigint,
+	newDevice: bigint,
+	platform: NodeJS.Platform,
+	verifiedVolumeGuid: string,
+): TaskArtifactOwnerDeletionEvidence {
+	if (evidence.volumeGuid !== undefined) throw new Error("task_artifact_owner_evidence_volume_mismatch");
+	const normalizedGuid = windowsVolumeGuidFromCanonicalPath(verifiedVolumeGuid);
+	if (normalizedGuid === undefined || normalizedGuid.length !== verifiedVolumeGuid.length)
+		throw new Error("task_artifact_owner_evidence_volume_mismatch");
+	return Object.freeze({
+		...evidence,
+		...rebindOwnerEvidenceDevices(evidence, oldDevice, newDevice, platform),
+		volumeGuid: normalizedGuid,
+	});
+}
+
+/** Compare deletion evidence while accepting additive Windows provenance fields. */
+export function sameTaskArtifactOwnerDeletionEvidence(
+	left: TaskArtifactOwnerDeletionEvidence,
+	right: TaskArtifactOwnerDeletionEvidence,
+): boolean {
+	if (util.isDeepStrictEqual(left, right)) return true;
+	if (left.volumeGuid !== undefined && right.volumeGuid !== undefined && left.volumeGuid !== right.volumeGuid)
+		return false;
+	if (left.fileId !== undefined && right.fileId !== undefined && left.fileId !== right.fileId) return false;
+	if (
+		left.parentIdentity.fileId !== undefined &&
+		right.parentIdentity.fileId !== undefined &&
+		left.parentIdentity.fileId !== right.parentIdentity.fileId
+	)
+		return false;
+	if (left.treeSnapshot.entries.length === right.treeSnapshot.entries.length) {
+		for (let index = 0; index < left.treeSnapshot.entries.length; index++) {
+			const leftEntry = left.treeSnapshot.entries[index]!;
+			const rightEntry = right.treeSnapshot.entries[index]!;
+			if (
+				leftEntry.quarantineDev !== undefined &&
+				rightEntry.quarantineDev !== undefined &&
+				leftEntry.quarantineDev !== rightEntry.quarantineDev
+			)
+				return false;
+		}
+	}
+	const comparable = (value: TaskArtifactOwnerDeletionEvidence): Record<string, unknown> => {
+		const { volumeGuid: _volumeGuid, fileId: _fileId, parentIdentity, ...withoutVolumeFields } = value;
+		return {
+			...withoutVolumeFields,
+			parentIdentity: { dev: parentIdentity.dev, ino: parentIdentity.ino },
+			treeSnapshot: {
+				...value.treeSnapshot,
+				entries: value.treeSnapshot.entries.map(entry => {
+					const { quarantineDev: _quarantineDev, ...rest } = entry;
+					return rest;
+				}),
+			},
+		};
+	};
+	return util.isDeepStrictEqual(comparable(left), comparable(right));
 }
 
 /** Parse a persisted locator. Missing metadata returns undefined; malformed metadata fails closed. */
@@ -392,20 +603,28 @@ export function parseTaskArtifactOwnerLocator(value: unknown): TaskArtifactOwner
 
 /** Validate JSON-restored tombstone evidence before it is used for exact retirement. */
 export function parseTaskArtifactOwnerDeletionEvidence(value: unknown): TaskArtifactOwnerDeletionEvidence {
+	const hasVolumeGuid = isRecord(value) && Object.hasOwn(value, "volumeGuid");
+	const hasFileId = isRecord(value) && Object.hasOwn(value, "fileId");
 	if (
 		!isRecord(value) ||
-		Object.keys(value).length !== 5 ||
+		Object.keys(value).length !== 5 + (hasVolumeGuid ? 1 : 0) + (hasFileId ? 1 : 0) ||
 		value.schemaVersion !== OWNER_DELETION_SCHEMA_VERSION ||
 		typeof value.sessionId !== "string"
 	)
 		throw new Error("task_artifact_owner_evidence_invalid");
 	const locator = parseTaskArtifactOwnerLocator(value.locator);
 	if (!locator) throw new Error("task_artifact_owner_evidence_invalid");
+	const volumeGuid = hasVolumeGuid ? value.volumeGuid : undefined;
+	if (hasVolumeGuid && typeof volumeGuid !== "string") throw new Error("task_artifact_owner_evidence_invalid");
+	const fileId = hasFileId ? value.fileId : undefined;
+	if (hasFileId && typeof fileId !== "string") throw new Error("task_artifact_owner_evidence_invalid");
 	return immutableDeletionEvidence(
 		value.sessionId,
 		locator,
 		parseParentIdentity(value.parentIdentity),
 		parseTreeSnapshot(value.treeSnapshot),
+		volumeGuid as string | undefined,
+		fileId as string | undefined,
 	);
 }
 
