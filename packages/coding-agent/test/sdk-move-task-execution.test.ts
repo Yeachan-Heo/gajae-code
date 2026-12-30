@@ -189,7 +189,7 @@ async function createHarness(
 			enableLsp: false,
 			skipPythonPreflight: true,
 			deferOptionalModelRefresh: true,
-			toolNames: ["task", "move_session", "read"],
+			toolNames: ["task", "move_session", "read", "write"],
 		}));
 		if (
 			!modelRegistry.getAvailable().some(candidate => candidate.provider === provider && candidate.id === MODEL_ID)
@@ -1568,6 +1568,108 @@ describe("public SDK Task execution retains its admitted workspace across move",
 		}
 	}, 30_000);
 
+	it("preserves the source and keeps writing after a destination transcript collision", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "managed");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected a managed transcript file");
+		let original: ArtifactManager | undefined;
+		try {
+			setAgentDir(harness.root);
+			original = parent.getArtifactManager() ?? undefined;
+			if (!original) throw new Error("Expected a managed artifact manager");
+			if (!original.getManagedStore()) throw new Error("Expected managed adopted artifact authority");
+			parent.adoptArtifactManager(original);
+			const existingId = await parent.saveArtifact("retained before destination collision", "sdk");
+			if (!existingId) throw new Error("Expected a retained artifact before destination collision");
+			const destination = SessionManager.managedDestination(await fs.realpath(harness.cwdB), harness.root);
+			await fs.mkdir(destination.directory, { recursive: true, mode: 0o700 });
+			const destinationFile = path.join(destination.directory, path.basename(file));
+			const foreignDestination = "foreign destination transcript\n";
+			await fs.writeFile(destinationFile, foreignDestination, { mode: 0o600 });
+			const originalTranscript = await fs.readFile(file, "utf8");
+			await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("destination_conflict");
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			expect(parent.getSessionFile()).toBe(file);
+			expect(parent.requiresMoveRecovery()).toBe(false);
+			expect(await fs.readFile(file, "utf8")).toBe(originalTranscript);
+			expect(await fs.readFile(destinationFile, "utf8")).toBe(foreignDestination);
+			expect(await parent.readArtifactText(existingId)).toBe("retained before destination collision");
+			const writtenId = await parent.saveArtifact("written after destination collision", "sdk");
+			if (!writtenId) throw new Error("Expected a new artifact after destination collision");
+			expect(await parent.readArtifactText(writtenId)).toBe("written after destination collision");
+			const write = harness.session.getToolForExecution("write");
+			if (!write) throw new Error("Expected public write tool");
+			await write.execute("collision-write", {
+				path: "post-collision.txt",
+				content: "post collision\n",
+			});
+			expect(await fs.readFile(path.join(harness.cwdA, "post-collision.txt"), "utf8")).toBe("post collision\n");
+			parent.appendMessage({
+				role: "user",
+				content: "transcript after destination collision",
+				timestamp: Date.now(),
+			});
+			await parent.flush();
+			expect(await fs.readFile(file, "utf8")).toContain("transcript after destination collision");
+		} finally {
+			if (original) parent.releaseArtifactManager(original);
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("keeps the source writable when source artifact capture fails before publication", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "managed");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected a managed transcript file");
+		let original: ArtifactManager | undefined;
+		try {
+			setAgentDir(harness.root);
+			original = parent.getArtifactManager() ?? undefined;
+			if (!original) throw new Error("Expected a managed artifact manager");
+			const originalManagedStore = original.getManagedStore();
+			if (!originalManagedStore) throw new Error("Expected managed adopted artifact authority");
+			parent.adoptArtifactManager(original);
+			const existingId = await parent.saveArtifact("retained before capture failure", "sdk");
+			if (!existingId) throw new Error("Expected a retained artifact before capture failure");
+			const originalTranscript = await fs.readFile(file, "utf8");
+			const sourceSessionDir = path.dirname(originalManagedStore.dir);
+			const originalCapture = ManagedSessionDescendantStore.prototype.captureTree;
+			let failed = false;
+			const captureSpy = vi
+				.spyOn(ManagedSessionDescendantStore.prototype, "captureTree")
+				.mockImplementation(function (this: ManagedSessionDescendantStore, relativePath: string) {
+					if (!failed && this.dir === sourceSessionDir) {
+						failed = true;
+						throw new Error("source artifact capture failed");
+					}
+					return originalCapture.call(this, relativePath);
+				});
+			try {
+				await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("source artifact capture failed");
+			} finally {
+				captureSpy.mockRestore();
+			}
+			expect(failed).toBe(true);
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			expect(parent.getSessionFile()).toBe(file);
+			expect(parent.requiresMoveRecovery()).toBe(false);
+			expect(await fs.readFile(file, "utf8")).toBe(originalTranscript);
+			expect(await parent.readArtifactText(existingId)).toBe("retained before capture failure");
+			const writtenId = await parent.saveArtifact("written after capture failure", "sdk");
+			if (!writtenId) throw new Error("Expected a new artifact after capture failure");
+			expect(await parent.readArtifactText(writtenId)).toBe("written after capture failure");
+		} finally {
+			if (original) parent.releaseArtifactManager(original);
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
 	it("preserves a recreated source tree and rejects move_session when restore cannot be proven", async () => {
 		const harness = await createHarness(async () => stopReply("unused"), "managed");
 		const previousDir = getAgentDir();
@@ -1625,6 +1727,62 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			SessionManagerTestHooks.beforeHeaderPatch = undefined;
 			if (original) parent.releaseArtifactManager(original);
 			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("blocks new write tools and waiting read leases under recovery admission", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "managed");
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected a managed transcript file");
+		const sourceArtifactsDir = file.slice(0, -6);
+		let patchReached = false;
+		try {
+			SessionManagerTestHooks.beforeHeaderPatch = patch => {
+				if (patch.cwd === undefined) return;
+				patchReached = true;
+				fsSync.mkdirSync(sourceArtifactsDir, { recursive: true, mode: 0o700 });
+				fsSync.writeFileSync(path.join(sourceArtifactsDir, "foreign.txt"), "foreign recreated source artifact\n", {
+					mode: 0o600,
+				});
+				throw new Error("move header rejected under recovery admission");
+			};
+			const movingOutcome = parent.moveTo(harness.cwdB).then(
+				() => ({ status: "fulfilled" as const, message: "" }),
+				error => ({ status: "rejected" as const, message: String(error) }),
+			);
+			let waitingReadRan = false;
+			const waitingReadOutcome = parent
+				.runWithCwdReadLease(async () => {
+					waitingReadRan = true;
+				})
+				.then(
+					() => ({ status: "fulfilled" as const, message: "" }),
+					error => ({ status: "rejected" as const, message: String(error) }),
+				);
+			const [moveOutcome, readOutcome] = await Promise.all([movingOutcome, waitingReadOutcome]);
+			expect(moveOutcome.status).toBe("rejected");
+			expect(moveOutcome.message).toContain(
+				"Failed to rollback managed move: managed_move_source_artifacts_changed",
+			);
+			expect(readOutcome.status).toBe("rejected");
+			expect(readOutcome.message).toContain("session_move_recovery_required");
+			expect(patchReached).toBe(true);
+			expect(parent.requiresMoveRecovery()).toBe(true);
+			expect(waitingReadRan).toBe(false);
+			await expect(parent.runWithCwdReadLease(async () => {})).rejects.toThrow("session_move_recovery_required");
+			const write = harness.session.getToolForExecution("write");
+			if (!write) throw new Error("Expected public write tool");
+			await expect(
+				write.execute("recovery-admission-write", {
+					path: "recovery-admission-write.txt",
+					content: "must not be written\n",
+				}),
+			).rejects.toThrow();
+			expect(fsSync.existsSync(path.join(harness.cwdA, "recovery-admission-write.txt"))).toBe(false);
+		} finally {
+			SessionManagerTestHooks.beforeHeaderPatch = undefined;
 			await harness.dispose();
 		}
 	}, 60_000);

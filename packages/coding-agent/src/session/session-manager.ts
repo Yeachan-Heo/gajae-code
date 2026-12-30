@@ -14862,6 +14862,7 @@ export class SessionManager {
 	 * acquisition stays authoritative until the lease is released.
 	 */
 	async runWithCwdReadLease<T>(fn: () => Promise<T>): Promise<T> {
+		if (this.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
 		const activeReadLease = cwdReadLeaseAls.getStore();
 		// Nested tool dispatch (for example eval -> tool bridge) inherits the
 		// outer lease's cwd authority, but receives an execution-local context so
@@ -14898,6 +14899,9 @@ export class SessionManager {
 		if (owner !== undefined && cwdTransitionAls.getStore() === owner) return fn();
 		if (this.#strictClosePending || this.#cwdMoveAdmissionClosed) throw new Error("Session manager is closing.");
 		while (this.#cwdWriterPending > 0) await this.#cwdTransitionTail.catch(() => {});
+		// A writer we waited on may have failed into move recovery; fence after
+		// the wait as well as at lease entry before exposing the cwd to the tool.
+		if (this.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
 		if (this.#cwdReaderCount === 0) {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			this.#cwdReadersIdle = promise;
@@ -15321,6 +15325,8 @@ export class SessionManager {
 			this.destination !== previousDestination
 		)
 			throw new Error("Session cwd move admission changed during validation; retry after it settles.");
+		// The same event object identifies this attempt in every listener, including
+		// aborts triggered by a nested move rejected before admission.
 		const moveDetails = {
 			previousCwd,
 			newCwd: resolvedCwd,
@@ -15381,6 +15387,8 @@ export class SessionManager {
 			const oldArtifactDir = oldSessionFile.slice(0, -6); // strip .jsonl
 			const newArtifactDir = newSessionFile.slice(0, -6);
 			let managedArtifacts: native.NativeDirectoryTreeSnapshot | undefined;
+			let managedArtifactsInspected = false;
+			let managedArtifactPublicationStarted = false;
 			let managedPublishedArtifacts: native.NativeDirectoryTreeSnapshot | undefined;
 			hadSessionFile = managedMove ? false : this.#storage.existsSync(oldSessionFile);
 			let movedSessionFile = false;
@@ -15465,7 +15473,7 @@ export class SessionManager {
 				) {
 					return { restoredTranscript: managedTranscript, transcriptRekeyed: false, artifactsRekeyed: false };
 				}
-				if (managedArtifacts && !managedPublishedArtifacts) {
+				if (managedArtifacts && !managedPublishedArtifacts && managedArtifactPublicationStarted) {
 					try {
 						managedPublishedArtifacts = destinationStore.captureTree(path.basename(newArtifactDir));
 					} catch (captureError) {
@@ -15475,31 +15483,35 @@ export class SessionManager {
 				const sourceArtifactsSnapshot = managedArtifacts;
 				const publishedArtifactsSnapshot = managedPublishedArtifacts;
 				let restoreArtifacts = false;
-				if (sourceArtifactsSnapshot) {
-					let sourceArtifacts: native.NativeDirectoryTreeSnapshot | undefined;
-					try {
-						sourceArtifacts = sourceStore.captureTree(path.basename(oldArtifactDir));
-					} catch (captureError) {
-						if (!(captureError instanceof Error) || captureError.message !== "not_found") throw captureError;
-					}
-					if (sourceArtifacts) {
-						// Another writer may have recreated the source tree. Only the exact
-						// move-owned tree is safe to reuse; anything else is preserved as-is.
-						if (!retainedTreeSnapshotEquals(sourceArtifacts, sourceArtifactsSnapshot))
-							throw new Error("managed_move_source_artifacts_changed");
+				// A capture error before the first publication leaves the source tree
+				// uninspected; it is not evidence of an external source change.
+				if (managedArtifactsInspected) {
+					if (sourceArtifactsSnapshot) {
+						let sourceArtifacts: native.NativeDirectoryTreeSnapshot | undefined;
+						try {
+							sourceArtifacts = sourceStore.captureTree(path.basename(oldArtifactDir));
+						} catch (captureError) {
+							if (!(captureError instanceof Error) || captureError.message !== "not_found") throw captureError;
+						}
+						if (sourceArtifacts) {
+							// Another writer may have recreated the source tree. Only the exact
+							// move-owned tree is safe to reuse; anything else is preserved as-is.
+							if (!retainedTreeSnapshotEquals(sourceArtifacts, sourceArtifactsSnapshot))
+								throw new Error("managed_move_source_artifacts_changed");
+						} else {
+							if (!publishedArtifactsSnapshot) throw new Error("managed_move_source_artifacts_unavailable");
+							restoreArtifacts = true;
+						}
 					} else {
-						if (!publishedArtifactsSnapshot) throw new Error("managed_move_source_artifacts_unavailable");
-						restoreArtifacts = true;
+						let unexpectedSourceArtifacts = false;
+						try {
+							sourceStore.captureTree(path.basename(oldArtifactDir));
+							unexpectedSourceArtifacts = true;
+						} catch (captureError) {
+							if (!(captureError instanceof Error) || captureError.message !== "not_found") throw captureError;
+						}
+						if (unexpectedSourceArtifacts) throw new Error("managed_move_source_artifacts_changed");
 					}
-				} else {
-					let unexpectedSourceArtifacts = false;
-					try {
-						sourceStore.captureTree(path.basename(oldArtifactDir));
-						unexpectedSourceArtifacts = true;
-					} catch (captureError) {
-						if (!(captureError instanceof Error) || captureError.message !== "not_found") throw captureError;
-					}
-					if (unexpectedSourceArtifacts) throw new Error("managed_move_source_artifacts_changed");
 				}
 				const sourceTranscript = sourceStore.readExpected(path.basename(oldSessionFile));
 				if (managedTranscript) {
@@ -15579,6 +15591,14 @@ export class SessionManager {
 					const persisted = this.#managedPersistExpectedIdentity;
 					if (managedTranscript && persisted && !sameManagedTranscript(managedTranscript.identity, persisted))
 						throw new ManagedAppendIdentityMismatchError(path.basename(oldSessionFile));
+					// Capture the source tree before the first publication so a destination
+					// refusal rolls back against a known source snapshot.
+					try {
+						managedArtifacts = managedSourceStore.captureTree(path.basename(oldArtifactDir));
+					} catch (error) {
+						if (!(error instanceof Error) || error.message !== "not_found") throw error;
+					}
+					managedArtifactsInspected = true;
 					if (managedTranscript) {
 						await managedDestinationStore.publishNoReplace(
 							path.basename(newSessionFile),
@@ -15590,8 +15610,8 @@ export class SessionManager {
 							throw new ManagedAppendIdentityMismatchError(path.basename(newSessionFile));
 						movedSessionFile = true;
 					}
-					try {
-						managedArtifacts = managedSourceStore.captureTree(path.basename(oldArtifactDir));
+					if (managedArtifacts) {
+						managedArtifactPublicationStarted = true;
 						await copyManagedTree(
 							managedSourceStore,
 							path.basename(oldArtifactDir),
@@ -15601,8 +15621,6 @@ export class SessionManager {
 						);
 						managedPublishedArtifacts = managedDestinationStore.captureTree(path.basename(newArtifactDir));
 						movedArtifactDir = true;
-					} catch (error) {
-						if (!(error instanceof Error) || error.message !== "not_found") throw error;
 					}
 					if (managedPublishedTranscript) {
 						const terminalTranscript = managedDestinationStore.readExpected(path.basename(newSessionFile));
@@ -15708,7 +15726,7 @@ export class SessionManager {
 						}
 						this.#headerExportRevision += 1;
 						this.#noteUncertainTranscriptWrite();
-						await this.#runMoveAbortListeners({ ...moveDetails, preserveRecoveryJournal: true });
+						await this.#runMoveAbortListeners(Object.assign(moveDetails, { preserveRecoveryJournal: true }));
 						discardResidentTransitionAndThrow(
 							new Error(`Failed to rollback managed move: ${toError(rollbackErr).message}`, {
 								cause: toError(err),
@@ -15720,7 +15738,7 @@ export class SessionManager {
 						if (movedArtifactDir) await movePathAcrossDevicesSafe(newArtifactDir, oldArtifactDir);
 						if (movedSessionFile) await movePathAcrossDevicesSafe(newSessionFile, oldSessionFile);
 					} catch (rollbackError) {
-						await this.#runMoveAbortListeners({ ...moveDetails, preserveRecoveryJournal: true });
+						await this.#runMoveAbortListeners(Object.assign(moveDetails, { preserveRecoveryJournal: true }));
 						discardResidentTransitionAndThrow(
 							new Error(`Failed to rollback move: ${toError(rollbackError).message}`, { cause: toError(err) }),
 						);
@@ -15874,7 +15892,7 @@ export class SessionManager {
 					if (header) applyHeaderPatch(header, { cwd: previousCwd });
 					this.#headerExportRevision++;
 					this.#noteUncertainTranscriptWrite();
-					await this.#runMoveAbortListeners({ ...moveDetails, preserveRecoveryJournal: true });
+					await this.#runMoveAbortListeners(Object.assign(moveDetails, { preserveRecoveryJournal: true }));
 					throw new Error(`Failed to rollback managed move: ${toError(rollbackError).message}`, {
 						cause: toError(error),
 					});

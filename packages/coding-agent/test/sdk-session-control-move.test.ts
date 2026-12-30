@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getBundledModel } from "@gajae-code/ai";
 import { getAgentDir, setAgentDir, TempDir } from "@gajae-code/utils";
+import { AsyncJobManager } from "../src/async";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import type { BashResult } from "../src/exec/bash-executor";
@@ -1493,6 +1494,98 @@ test("explicit transcript roundtrip rescans Task output allocation", async () =>
 		expect(await fs.readFile(path.join(sourceDir, "1-Review.md"), "utf8")).toBe("existing review result");
 	} finally {
 		await target?.close();
+		await env.dispose();
+	}
+});
+
+test("nested admission refusal cannot release the outer move's job endpoint and Task reservations", async () => {
+	using destination = TempDir.createSync("@sdk-nested-admission-destination-");
+	using nestedDestination = TempDir.createSync("@sdk-nested-admission-nested-");
+	let nestedError: unknown;
+	let nestedAttempted = false;
+	const env = await fixture(
+		"explicit",
+		manager => {
+			manager.registerAfterMoveListener(async move => {
+				if (move.newCwd !== path.resolve(destination.path())) return;
+				nestedAttempted = true;
+				try {
+					await manager.moveTo(nestedDestination.path());
+				} catch (error) {
+					nestedError = error;
+				}
+			});
+		},
+		"sdk-control-move-nested-admission",
+	);
+	const previousDir = getAgentDir();
+	try {
+		setAgentDir(env.cwd);
+		const { session } = env;
+		const manager = session.sessionManager;
+		manager.appendMessage({ role: "user", content: "nested admission fixture", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const previousFile = manager.getSessionFile();
+		if (!previousFile) throw new Error("Expected persisted explicit session fixture");
+		const oldTaskPathStore = path.resolve(previousFile.slice(0, -6));
+		const jobs = session.getAsyncJobManager();
+		if (!jobs) throw new Error("Expected owned async job manager");
+		const endpointBefore = AsyncJobManager.endpointIdOf(jobs);
+		expect(endpointBefore).toBeDefined();
+
+		await manager.moveTo(destination.path());
+
+		expect(nestedAttempted).toBe(true);
+		expect(String(nestedError)).toContain("Coordinator rescope barrier is already active");
+		expect(manager.getCwd()).toBe(path.resolve(destination.path()));
+		const endpointAfter = AsyncJobManager.endpointIdOf(jobs);
+		expect(endpointAfter).toBeDefined();
+		expect(endpointAfter).not.toBe(endpointBefore);
+		expect(AsyncJobManager.forEndpoint(endpointBefore!)).toBeUndefined();
+		expect(AsyncJobManager.forEndpoint(endpointAfter!)).toBe(jobs);
+
+		let probeError: unknown;
+		try {
+			const probeId = jobs.register("task", "nested-admission-probe", async () => "unexpected", {
+				taskPathStore: oldTaskPathStore,
+			});
+			jobs.cancel(probeId);
+		} catch (error) {
+			probeError = error;
+		}
+		expect(probeError).toBeInstanceOf(Error);
+		expect(String(probeError)).toContain("Session Task output path has moved.");
+	} finally {
+		setAgentDir(previousDir);
+		await env.dispose();
+	}
+});
+
+test("move recovery blocks common dispatch admission and rechecks after the cwd lease", async () => {
+	const env = await fixture(false, undefined, undefined, { toolNames: ["read"] });
+	try {
+		const manager = env.session.sessionManager;
+		const tool = env.session.getToolForExecution("read");
+		if (!tool) throw new Error("Expected guarded read tool");
+		const recovery = spyOn(manager, "requiresMoveRecovery");
+		try {
+			recovery.mockReturnValue(true);
+			await expect(
+				tool.execute("sdk-move-recovery-entry", { path: path.join(env.cwd, "missing.txt") }),
+			).rejects.toThrow("session_move_recovery_required");
+			let calls = 0;
+			recovery.mockImplementation(() => {
+				calls += 1;
+				return calls >= 2;
+			});
+			await expect(
+				tool.execute("sdk-move-recovery-recheck", { path: path.join(env.cwd, "missing.txt") }),
+			).rejects.toThrow("session_move_recovery_required");
+			expect(calls).toBe(2);
+		} finally {
+			recovery.mockRestore();
+		}
+	} finally {
 		await env.dispose();
 	}
 });
