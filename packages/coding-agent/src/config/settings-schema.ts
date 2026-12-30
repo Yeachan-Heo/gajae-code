@@ -3005,6 +3005,63 @@ export const SETTINGS_SCHEMA = {
 		default: 4 * 1024 * 1024,
 	},
 
+	// Spotlight tool-output shaping (opt-in; no default remote endpoint)
+	"spotlight.enabled": {
+		type: "boolean",
+		default: false,
+		ui: {
+			tab: "tools",
+			label: "Spotlight Output Shaping",
+			description:
+				"Rank lines of large Bash and search results against the current task and keep only relevant lines, with gap markers and the full original saved as an artifact. Off by default; requires an explicit scorer URL.",
+		},
+	},
+	"spotlight.url": {
+		type: "string",
+		default: undefined,
+		ui: {
+			tab: "tools",
+			label: "Spotlight scorer URL",
+			description:
+				"HTTP endpoint that receives tool output lines for relevance ranking. Empty disables shaping. Prefer a loopback server such as http://127.0.0.1:PORT; a non-loopback URL sends tool output off this machine, so only set one you trust.",
+		},
+	},
+	"spotlight.timeoutMs": {
+		type: "number",
+		default: 2_000,
+		ui: {
+			tab: "tools",
+			label: "Spotlight timeout (ms)",
+			description:
+				"Time budget for one scorer request; on timeout the result falls back to normal output unchanged.",
+			options: [
+				{ value: "500", label: "500 ms" },
+				{ value: "1000", label: "1 s" },
+				{ value: "2000", label: "2 s" },
+				{ value: "5000", label: "5 s" },
+				{ value: "10000", label: "10 s" },
+			],
+		},
+	},
+	"spotlight.minBytes": {
+		type: "number",
+		default: 4_096,
+		ui: {
+			tab: "tools",
+			label: "Spotlight minimum size (bytes)",
+			description:
+				"Results smaller than this are left untouched. Applies to the full captured result before shaping.",
+			options: [
+				{ value: "1024", label: "1 KB" },
+				{ value: "2048", label: "2 KB" },
+				{ value: "4096", label: "4 KB" },
+				{ value: "8192", label: "8 KB" },
+				{ value: "16384", label: "16 KB" },
+				{ value: "65536", label: "64 KB" },
+			],
+		},
+	},
+
 	// Eval (per-backend toggles; add more as new backends ship, e.g. eval.ts)
 	"eval.py": {
 		type: "boolean",

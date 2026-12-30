@@ -140,3 +140,4 @@ The tool returns a single text block in `content[0].text` plus structured `detai
 - `gitignore:false` only affects native directory traversal. It does not disable the tool's own path normalization or explicit-file handling.
 - When `paths` resolves to multiple exact files, `search.ts` does not apply the native `500` match cap and reports `totalMatches` internally as the post-skip length for that branch.
 - Output is formatted with optional line numbers based on session settings.
+- When opt-in Spotlight shaping is enabled, large search-type results may be replaced once by ranked lines plus headings/head/tail/error lines and `artifact://` gap markers; the full original is saved as an artifact and any scorer, timeout, artifact, or savings failure leaves normal spill/truncation behavior unchanged. See `docs/spotlight.md`.

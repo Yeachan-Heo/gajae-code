@@ -66,6 +66,8 @@ import {
 	registerOwnedIfLineaged,
 	unregisterOwnedRegistration,
 } from "../session/terminal-abort";
+import { buildSpotlightCallContext } from "../spotlight/context";
+import type { SpotlightCallContext } from "../spotlight/types";
 import { renderStatusLine } from "../tui";
 import { CachedOutputBlock, getOutputBlockContentWidth } from "../tui/output-block";
 import { truncateToWidth } from "../tui/utils";
@@ -1101,14 +1103,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (options.activity !== undefined) {
 			details.activity = options.activity;
 		}
-		const resultBuilder = toolResult(details)
-			.text(outputText)
-			.retention("bash")
-			.truncationFromSummary(result, {
+		const resultBuilder = toolResult(details).text(outputText).retention("bash");
+		const shapingMeta = "shaping" in result ? (result as BashResult).shaping : undefined;
+		if (shapingMeta) {
+			resultBuilder.shaping(shapingMeta);
+		} else {
+			resultBuilder.truncationFromSummary(result, {
 				direction: "tail",
 				...(shortArtifactInBody ? { noticeOwner: "body" } : {}),
 				...(artifactFailureOwnedByBody ? { artifactFailureNoticeOwner: "body" } : {}),
 			});
+		}
 		this.#buildResultText(result, timeoutSec, outputText);
 		return resultBuilder.done();
 	}
@@ -1163,6 +1168,23 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return result.content.find(block => block.type === "text")?.text ?? "";
 	}
 
+	#spotlightContextFor(
+		command: string,
+		toolCallId: string | undefined,
+		ctx: AgentToolContext | undefined,
+	): (() => SpotlightCallContext | undefined) | undefined {
+		if (!this.session.settings.get("spotlight.enabled") || !ctx?.sessionManager) return undefined;
+		const sessionManager = ctx.sessionManager;
+		return () =>
+			buildSpotlightCallContext({
+				branch: sessionManager.getBranch(),
+				toolName: "bash",
+				toolCallId,
+				params: { command },
+				source: command,
+			});
+	}
+
 	#startManagedBashJob(options: {
 		await?: boolean;
 		command: string;
@@ -1183,6 +1205,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		artifactPublication: SessionArtifactPublication | undefined;
 		/** Accepted activity declaration, mirrored into job progress and result details. */
 		activity?: BashActivityDeclaration;
+		/** Lazy Spotlight call context for shaping large Bash output when enabled. */
+		spotlightContext?: () => SpotlightCallContext | undefined;
 	}): ManagedBashJobHandle {
 		const manager = this.#resolveOwnedJobManager();
 		if (!manager) {
@@ -1264,6 +1288,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								},
 								onMinimizedSave: async originalText =>
 									publishBashOriginalArtifact(options.artifactPublication, originalText),
+								spotlightContext: options.spotlightContext,
 							});
 					executionResult = result;
 					awaitingInput.dispose();
@@ -2115,6 +2140,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				toolCallId,
 				artifactPublication,
 				activity,
+				spotlightContext: this.#spotlightContextFor(command, toolCallId, ctx),
 			});
 			const jobGeneration = asyncManager.getJob(job.jobId)?.generation ?? job.jobId;
 			job.setBackgrounded(true);
@@ -2174,6 +2200,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				toolCallId,
 				artifactPublication,
 				activity,
+				spotlightContext: this.#spotlightContextFor(command, toolCallId, ctx),
 			});
 			const jobGeneration = ownedManager.getJob(job.jobId)?.generation ?? job.jobId;
 			if (startBackgrounded) {
@@ -3119,6 +3146,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					// onChunk is throttled and drops chunks; the detector needs all of them.
 					onRawChunk: chunk => awaitingInput.push(chunk),
 					onMinimizedSave: originalText => publishBashOriginalArtifact(artifactPublication, originalText),
+					spotlightContext: this.#spotlightContextFor(command, toolCallId, ctx),
 					ignoreShellPrefix: this.#isolateRestrictedShell() || directMasterSpawn,
 					// Even an ordinary command name could be a destructive snapshot alias.
 					disableShellSnapshot: true,

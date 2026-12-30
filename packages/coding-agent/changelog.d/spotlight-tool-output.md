@@ -1,0 +1,3 @@
+### Added
+
+- Add opt-in Spotlight tool-output shaping for large Bash and search-type results. When `spotlight.enabled` is on and a user-configured HTTP scorer returns line scores, relevant lines plus head/tail/error/status lines are kept, omitted ranges point to the full original `artifact://` output, and per-result `tokensBefore`/`tokensAfter` are recorded in `details.meta.shaping`. Spotlight is off by default, has no default endpoint, reuses existing outbound secret redaction, and falls back to the unchanged baseline output on any scorer, timeout, cancellation, artifact, or savings failure. Settings are exposed in `/settings` under Tools.

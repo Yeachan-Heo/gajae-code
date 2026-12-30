@@ -2458,6 +2458,31 @@
 			},
 			"additionalProperties": false
 		},
+		"spotlight": {
+			"type": "object",
+			"properties": {
+				"enabled": {
+					"type": "boolean",
+					"description": "Rank lines of large Bash and search results against the current task and keep only relevant lines, with gap markers and the full original saved as an artifact. Off by default; requires an explicit scorer URL.",
+					"default": false
+				},
+				"url": {
+					"type": "string",
+					"description": "HTTP endpoint that receives tool output lines for relevance ranking. Empty disables shaping. Prefer a loopback server such as http://127.0.0.1:PORT; a non-loopback URL sends tool output off this machine, so only set one you trust."
+				},
+				"timeoutMs": {
+					"type": "number",
+					"description": "Time budget for one scorer request; on timeout the result falls back to normal output unchanged.",
+					"default": 2000
+				},
+				"minBytes": {
+					"type": "number",
+					"description": "Results smaller than this are left untouched. Applies to the full captured result before shaping.",
+					"default": 4096
+				}
+			},
+			"additionalProperties": false
+		},
 		"eval": {
 			"type": "object",
 			"properties": {

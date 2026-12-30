@@ -16,8 +16,9 @@ import { getDefault, type Settings } from "../config/settings";
 import { formatGroupedDiagnosticMessages } from "../lsp/utils";
 import type { Theme } from "../modes/theme/theme";
 import { maskExcerptSecrets } from "../session/internal/mask-excerpt-secrets";
-import { sessionArtifactCapability } from "../session/session-manager";
+import { type SessionEntry, sessionArtifactCapability } from "../session/session-manager";
 import {
+	DEFAULT_ARTIFACT_MAX_BYTES,
 	formatMiddleElisionMarker,
 	type OutputSummary,
 	type ReadWindow,
@@ -26,6 +27,15 @@ import {
 	truncateMiddle,
 	truncateTail,
 } from "../session/streaming-output";
+import {
+	createSpotlightScorer,
+	isJsonProtocolText,
+	resolveSpotlightConfig,
+	SPOTLIGHT_SEARCH_TOOLS,
+} from "../spotlight/config";
+import { buildSpotlightCallContext } from "../spotlight/context";
+import { shapeSpotlightResult } from "../spotlight/shape";
+import type { SpotlightShapingMeta } from "../spotlight/types";
 
 import { formatBytes, wrapBrackets } from "./render-utils";
 import { renderError, ToolError, throwIfAborted } from "./tool-errors";
@@ -115,6 +125,8 @@ export interface EvictedToolOutputHandle {
 
 export interface OutputMeta {
 	truncation?: TruncationMeta;
+	/** Present when Spotlight rank-based shaping produced this result. */
+	shaping?: SpotlightShapingMeta;
 	source?: SourceMeta;
 	diagnostics?: DiagnosticMeta;
 	limits?: LimitsMeta;
@@ -172,6 +184,12 @@ export interface TruncationTextOptions {
  */
 export class OutputMetaBuilder {
 	#meta: OutputMeta = {};
+
+	/** Record Spotlight shaping metadata and per-result token savings. */
+	shaping(meta: SpotlightShapingMeta): this {
+		this.#meta.shaping = meta;
+		return this;
+	}
 
 	/** Add truncation info from TruncationResult. No-op if not truncated. */
 	truncation(result: TruncationResult, options: TruncationOptions): this {
@@ -1057,6 +1075,7 @@ async function spillLargeResultToArtifact(
 	if (toolName === "read" && (result.details as { spillEligible?: boolean } | undefined)?.spillEligible !== true) {
 		return result;
 	}
+	if ((result.details as { meta?: OutputMeta } | undefined)?.meta?.shaping) return result;
 
 	const artifactCapability = artifactCapabilityForContext(context);
 	if (!artifactCapability) return result;
@@ -1211,6 +1230,7 @@ async function enforceInlineResultBackstop(
 ): Promise<AgentToolResult> {
 	const { maxInlineBytes } = getSpillConfig(context?.settings);
 	if (maxInlineBytes <= 0) return result;
+	if ((result.details as { meta?: OutputMeta } | undefined)?.meta?.shaping) return result;
 
 	const textParts: string[] = [];
 	for (const block of result.content) {
@@ -1453,6 +1473,86 @@ async function outputRedactionFor(settings: Settings): Promise<readonly string[]
 	return plain.length > 0 ? plain : undefined;
 }
 
+function singleShapeableText(content: readonly (TextContent | ImageContent)[]): string | undefined {
+	let text: string | undefined;
+	for (const block of content) {
+		if (block.type !== "text") return undefined;
+		if (text !== undefined) return undefined;
+		text = block.text;
+	}
+	return text && text.length > 0 ? text : undefined;
+}
+
+async function shapeSearchResultWithSpotlight(args: {
+	result: AgentToolResult;
+	sourceText: string;
+	toolName: string;
+	toolCallId: string;
+	params: unknown;
+	signal: AbortSignal | undefined;
+	context: AgentToolContext | undefined;
+	settings: Settings;
+}): Promise<AgentToolResult> {
+	const { result, sourceText, toolName, context, settings } = args;
+	if (Buffer.byteLength(sourceText, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES) return result;
+	const existingMeta: OutputMeta | undefined = result.details?.meta;
+	if (existingMeta?.shaping) return result;
+	const baselineText = singleShapeableText(result.content);
+	if (!baselineText) return result;
+	if (existingMeta?.truncation?.artifactFailureDiagnostic && !existingMeta.truncation.artifactId) return result;
+
+	const config = resolveSpotlightConfig(settings);
+	if (!config) return result;
+	const scorer = await createSpotlightScorer(settings, config);
+	if (!scorer) return result;
+
+	let branch: SessionEntry[] = [];
+	try {
+		branch = context?.sessionManager?.getBranch() ?? [];
+	} catch {
+		branch = [];
+	}
+	const callContext = buildSpotlightCallContext({
+		branch,
+		toolName,
+		toolCallId: args.toolCallId,
+		params: args.params,
+	});
+
+	const capability = sessionArtifactCapability(context?.sessionManager);
+	const existingArtifactId = existingMeta?.truncation?.artifactId;
+	const shaped = await shapeSpotlightResult({
+		text: sourceText,
+		baselineText,
+		toolKind: "search",
+		context: callContext,
+		scorer,
+		signal: args.signal,
+		artifact: {
+			existingId: existingArtifactId,
+			save: capability
+				? async (original): Promise<string | undefined> => {
+						try {
+							return await capability.saveArtifact(original, toolName);
+						} catch {
+							return undefined;
+						}
+					}
+				: undefined,
+		},
+	});
+	if (!shaped) return result;
+
+	const { truncation: _baselineTruncation, ...restMeta } = existingMeta ?? {};
+	const newMeta: OutputMeta = { ...restMeta, shaping: shaped.meta };
+	const newContent = result.content.map(block => (block.type === "text" ? { ...block, text: shaped.text } : block));
+	return {
+		...result,
+		content: newContent,
+		details: { ...(result.details ?? {}), meta: newMeta },
+	};
+}
+
 async function wrappedExecute(
 	this: AgentTool & { [kUnwrappedExecute]: AgentToolExecFn },
 	toolCallId: string,
@@ -1473,12 +1573,34 @@ async function wrappedExecute(
 		const run = () => originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
 		let result = plainSecrets ? await runWithOutputRedaction(plainSecrets, run) : await run();
 
+		const spotlightConfig = settings ? resolveSpotlightConfig(settings) : undefined;
+		let spotlightSource: string | undefined;
+		if (settings && spotlightConfig && SPOTLIGHT_SEARCH_TOOLS.has(this.name)) {
+			const single = singleShapeableText(result.content);
+			if (single && Buffer.byteLength(single, "utf-8") >= spotlightConfig.minBytes && !isJsonProtocolText(single)) {
+				spotlightSource = single;
+			}
+		}
+
 		// Spill large results to artifact, truncate to tail
 		result = await spillLargeResultToArtifact(result, this.name, context, plainSecrets);
 
 		// Absolute inline-size backstop: catches oversized text the threshold spill
 		// skipped (read exemption, tools with pre-existing partial artifact meta).
 		result = await enforceInlineResultBackstop(result, this.name, context, plainSecrets);
+
+		if (spotlightConfig && spotlightSource && settings) {
+			result = await shapeSearchResultWithSpotlight({
+				result,
+				sourceText: spotlightSource,
+				toolName: this.name,
+				toolCallId,
+				params,
+				signal,
+				context,
+				settings,
+			});
+		}
 
 		// Append notices from meta
 		const meta: OutputMeta | undefined = result.details?.meta;

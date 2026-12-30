@@ -26,6 +26,14 @@ import {
 	type TerminalArtifactPublisher,
 	truncateHeadBytes,
 } from "../session/streaming-output";
+import {
+	createSpotlightScorer,
+	isJsonProtocolText,
+	resolveSpotlightConfig,
+	type SpotlightConfig,
+} from "../spotlight/config";
+import { shapeSpotlightResult } from "../spotlight/shape";
+import type { SpotlightCallContext, SpotlightShapingMeta } from "../spotlight/types";
 import { type ConfineNetworkMode, sandboxedShellCommand } from "../tools/confine-sandbox";
 import { confineSourceWorkerRefusal } from "../tools/confine-source-worker";
 import {
@@ -408,6 +416,8 @@ export interface BashExecutorOptions {
 	 * Ignored without `sandboxRoot`.
 	 */
 	confineNetworkMode?: ConfineNetworkMode;
+	/** Builds the per-call context for optional Spotlight shaping when the feature is enabled. */
+	spotlightContext?: SpotlightCallContext | (() => SpotlightCallContext | undefined);
 }
 
 export interface BashResult {
@@ -424,6 +434,8 @@ export interface BashResult {
 	artifactId?: string;
 	artifactTruncatedBytes?: number;
 	artifactFailureDiagnostic?: string;
+	/** Present when Spotlight rank-based shaping produced this output. */
+	shaping?: SpotlightShapingMeta;
 }
 
 const shellSessions = new Map<string, Shell>();
@@ -553,6 +565,81 @@ export function buildMinimizerOptions(group: ShellMinimizerSettings): MinimizerO
 	};
 }
 
+function outputLineCount(text: string): number {
+	if (text.length === 0) return 0;
+	let newlines = 0;
+	for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) newlines++;
+	return newlines + (text.endsWith("\n") ? 0 : 1);
+}
+
+interface BashSpotlightShapeResult {
+	text: string;
+	meta: SpotlightShapingMeta;
+	artifactId: string;
+	outputLines: number;
+	outputBytes: number;
+}
+
+async function shapeBashWithSpotlight(input: {
+	settings: Settings;
+	config: SpotlightConfig;
+	context: SpotlightCallContext;
+	sourceText: string;
+	baseline: Pick<BashResult, "output" | "artifactId" | "artifactTruncatedBytes" | "artifactFailureDiagnostic">;
+	artifactPublisher: TerminalArtifactPublisher | undefined;
+	signal: AbortSignal | undefined;
+}): Promise<BashSpotlightShapeResult | undefined> {
+	try {
+		if (input.signal?.aborted) return undefined;
+		const sourceBytes = Buffer.byteLength(input.sourceText, "utf-8");
+		if (sourceBytes === 0 || sourceBytes > DEFAULT_ARTIFACT_MAX_BYTES) return undefined;
+		if (Buffer.byteLength(input.baseline.output, "utf-8") <= 0) return undefined;
+		if (isJsonProtocolText(input.sourceText)) return undefined;
+
+		let artifactId = input.baseline.artifactId;
+		const baselineArtifactComplete =
+			artifactId !== undefined &&
+			(input.baseline.artifactTruncatedBytes ?? 0) <= 0 &&
+			input.baseline.artifactFailureDiagnostic === undefined;
+		if (artifactId && !baselineArtifactComplete) return undefined;
+		if (!artifactId) {
+			if (input.baseline.artifactFailureDiagnostic || !input.artifactPublisher) return undefined;
+			const outcome = await awaitBoundedArtifactOperation(() =>
+				input.artifactPublisher!(input.sourceText, { totalBytes: sourceBytes, omittedBytes: 0 }),
+			);
+			if (outcome.status !== "settled") return undefined;
+			const published = outcome.value;
+			if (published.status !== "published") return undefined;
+			if (published.artifactId.length === 0 || (published.omittedBytes ?? 0) > 0) return undefined;
+			artifactId = published.artifactId;
+		}
+		if (!artifactId) return undefined;
+
+		const scorer = await createSpotlightScorer(input.settings, input.config);
+		if (!scorer) return undefined;
+		const shaped = await shapeSpotlightResult({
+			text: input.sourceText,
+			baselineText: input.baseline.output,
+			toolKind: "bash",
+			context: input.context,
+			scorer,
+			signal: input.signal,
+			artifact: { existingId: artifactId },
+		});
+		if (!shaped) return undefined;
+		const outputBytes = Buffer.byteLength(shaped.text, "utf-8");
+		return {
+			text: shaped.text,
+			meta: shaped.meta,
+			artifactId,
+			outputLines: outputLineCount(shaped.text),
+			outputBytes,
+		};
+	} catch {
+		return undefined;
+	}
+}
+
 export async function executeBash(command: string, options?: BashExecutorOptions): Promise<BashResult> {
 	if (options?.sandboxRoot) {
 		const refusal = confineSourceWorkerRefusal(options.sandboxRoot);
@@ -585,6 +672,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			: null;
 
 	const minimizer = buildMinimizerOptions(resolveTrustedShellMinimizer(settings));
+	const spotlightConfig = resolveSpotlightConfig(settings);
+	const spotlightContextOption = options?.spotlightContext;
+	const spotlightRequested = spotlightConfig !== undefined && spotlightContextOption !== undefined;
 
 	const commandCwd = await resolveShellCwd(options?.cwd);
 
@@ -601,6 +691,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		// Throttle the streaming preview callback to avoid saturating the
 		// event loop when commands produce massive output (e.g. seq 1 50M).
 		chunkThrottleMs: options?.onChunk ? 50 : 0,
+		captureProcessedOutput: spotlightRequested,
 	});
 
 	// sink.push() is synchronous — buffer management, counters, and onChunk
@@ -952,7 +1043,29 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		}
 
 		// Normal completion
+		const spotlightSource = spotlightRequested && !minimized ? sink.peekProcessedOutput() : undefined;
 		const summary = await sink.dump();
+		let spotlightShape: BashSpotlightShapeResult | undefined;
+		if (
+			spotlightConfig &&
+			spotlightSource?.complete &&
+			spotlightSource.text.length > 0 &&
+			Buffer.byteLength(spotlightSource.text, "utf-8") >= spotlightConfig.minBytes
+		) {
+			const context =
+				typeof spotlightContextOption === "function" ? spotlightContextOption() : spotlightContextOption;
+			if (context) {
+				spotlightShape = await shapeBashWithSpotlight({
+					settings,
+					config: spotlightConfig,
+					context,
+					sourceText: spotlightSource.text,
+					baseline: summary,
+					artifactPublisher: options?.artifactPublisher,
+					signal: options?.signal,
+				});
+			}
+		}
 		const saveNotice = minimizedSaveResult ? minimizedSaveNotice(minimizedSaveResult, summary) : undefined;
 		const artifactFailureDiagnostic =
 			minimizedSaveResult?.status === "failed"
@@ -963,6 +1076,16 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			...(winner.result.signal ? { signal: winner.result.signal } : {}),
 			cancelled: false,
 			...summary,
+			...(spotlightShape
+				? {
+						output: spotlightShape.text,
+						outputLines: spotlightShape.outputLines,
+						outputBytes: spotlightShape.outputBytes,
+						artifactId: spotlightShape.artifactId,
+						truncated: true,
+						shaping: spotlightShape.meta,
+					}
+				: {}),
 			...(artifactFailureDiagnostic !== undefined ? { artifactFailureDiagnostic } : {}),
 			...(saveNotice ? { output: appendModelNotice(summary.output, saveNotice) } : {}),
 		};

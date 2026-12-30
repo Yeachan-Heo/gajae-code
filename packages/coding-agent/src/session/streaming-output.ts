@@ -273,6 +273,8 @@ export interface OutputSinkOptions {
 	 * (default OFF — the per-chunk path is byte-identical to historical behavior).
 	 */
 	coalesceSanitize?: boolean;
+	/** Retain the processed (sanitized, column-capped) stream for Spotlight shaping. Off by default. */
+	captureProcessedOutput?: boolean;
 }
 
 export interface TruncationResult {
@@ -1585,6 +1587,18 @@ export class BoundedChunkAccumulator {
 		return blocks + this.#batch.length;
 	}
 
+	peek(): string {
+		const parts: string[] = [];
+		for (let i = this.#blocks.length - 1; i >= 0; i--) {
+			const block = this.#blocks[i];
+			if (block !== undefined) parts.push(block);
+		}
+		if (this.#batch.length > 0) {
+			parts.push(this.#batch.length === 1 ? this.#batch[0]! : this.#batch.join(""));
+		}
+		return parts.length === 0 ? "" : parts.length === 1 ? parts[0]! : parts.join("");
+	}
+
 	consume(): string {
 		const parts: string[] = [];
 		for (let i = this.#blocks.length - 1; i >= 0; i--) {
@@ -1665,6 +1679,10 @@ export class OutputSink {
 	readonly #artifactMaxBytes: number;
 	readonly #artifactPublisher?: TerminalArtifactPublisher;
 	readonly #coalesceSanitize: boolean;
+	readonly #captureProcessedOutput: boolean;
+	#processedCapture?: BoundedChunkAccumulator;
+	#processedCaptureBytes = 0;
+	#processedCaptureOverflow = false;
 	#coalesceBuf = "";
 
 	constructor(options?: OutputSinkOptions) {
@@ -1680,6 +1698,7 @@ export class OutputSink {
 			artifactMaxBytes = DEFAULT_ARTIFACT_MAX_BYTES,
 			artifactPublisher,
 			coalesceSanitize = process.env.PI_OUTPUT_SANITIZE_COALESCE === "1",
+			captureProcessedOutput = false,
 		} = options ?? {};
 		// Managed callers omit artifactPath at the allocation boundary; explicit callers
 		// retain the existing pathname-backed streaming contract.
@@ -1694,6 +1713,7 @@ export class OutputSink {
 		this.#artifactMaxBytes = Math.max(0, artifactMaxBytes);
 		this.#artifactPublisher = artifactPublisher;
 		this.#coalesceSanitize = coalesceSanitize;
+		this.#captureProcessedOutput = captureProcessedOutput;
 		this.#plainSecrets = activePlainSecrets();
 		this.#plainSecretContextChars = this.#plainSecrets?.reduce((max, secret) => Math.max(max, secret.length), 0) ?? 0;
 	}
@@ -1873,6 +1893,15 @@ export class OutputSink {
 		visibleBytes = visibleChunk.length > 0 ? Buffer.byteLength(visibleChunk, "utf-8") : 0,
 		visibleNewlines = visibleChunk.length > 0 ? countNewlines(visibleChunk) : 0,
 	): void {
+		if (this.#captureProcessedOutput && visibleChunk.length > 0) {
+			this.#processedCapture ??= new BoundedChunkAccumulator();
+			if (this.#processedCaptureBytes + visibleBytes <= this.#artifactMaxBytes) {
+				this.#processedCapture.push(visibleChunk);
+				this.#processedCaptureBytes += visibleBytes;
+			} else {
+				this.#processedCaptureOverflow = true;
+			}
+		}
 		if (visibleChunk.length > 0) {
 			this.#processedBytes += visibleBytes;
 			this.#processedLines += visibleNewlines;
@@ -2333,6 +2362,12 @@ export class OutputSink {
 		this.#columnEllipsisAdded = false;
 		this.#columnDroppedBytes = 0;
 		this.#columnTruncatedLines = 0;
+	}
+
+	/** Processed stream retained only when `captureProcessedOutput` is enabled. */
+	peekProcessedOutput(): { text: string; complete: boolean } | undefined {
+		if (!this.#captureProcessedOutput) return undefined;
+		return { text: this.#processedCapture?.peek() ?? "", complete: !this.#processedCaptureOverflow };
 	}
 
 	/** A separate original-output save owns the raw stream, including any omission accounting. */
