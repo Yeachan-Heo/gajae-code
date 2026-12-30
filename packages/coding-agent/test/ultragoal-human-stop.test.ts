@@ -34,6 +34,7 @@ import {
 	inlineGoalCancellationPath,
 	isUltragoalRunHeld,
 	readPublicationGeneration,
+	readStoppedHistoryMarker,
 	readStoppedHistoryState,
 	stoppedHistoryFenceExists,
 	stoppedHistoryFencePath,
@@ -3895,6 +3896,123 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
 		expect(await h.session.retry()).toBe(false);
 	}, 15000);
+
+	test("a cleanup retry records a stop generation when stopped-history is already stopped", async () => {
+		const h = await harness("steer", true, true, { goal: "none" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		await h.drop();
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+		const firstStopMarker = await readStoppedHistoryMarker(cwd, sessionId);
+		const firstStopGenerations = firstStopMarker?.stopGenerations ?? [];
+		expect(firstStopGenerations.length).toBeGreaterThan(0);
+
+		// Create an ordinary goal without starting a turn so the old stopped-history
+		// marker is still stopped when the second stop cleans up.
+		await h.session.goalRuntime.createGoal({ objective: "Second ordinary goal" });
+		expect(h.requests()).toBe(0);
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+
+		const historyFence = stoppedHistoryFencePath(cwd, sessionId);
+		const write = stateWriter.writeJsonAtomic;
+		let failedSecondHistoryWrite = true;
+		const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (args[0] === historyFence && failedSecondHistoryWrite) {
+				failedSecondHistoryWrite = false;
+				throw new Error("simulated second stopped-history write failure");
+			}
+			return write(...args);
+		});
+		try {
+			await expect(h.stop()).rejects.toMatchObject({ cancelled: true });
+		} finally {
+			spy.mockRestore();
+		}
+		expect(failedSecondHistoryWrite).toBe(false);
+		const secondStopGeneration = ((await Bun.file(humanCancellationPath(cwd, sessionId)).json()) as {
+			stopGeneration?: string;
+		}).stopGeneration;
+		expect(secondStopGeneration).toBeDefined();
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+		expect((await readStoppedHistoryMarker(cwd, sessionId))?.stopGenerations ?? []).toEqual(firstStopGenerations);
+
+		await h.stop();
+		expect(h.errors).toEqual([]);
+		const retriedMarker = await readStoppedHistoryMarker(cwd, sessionId);
+		expect(retriedMarker?.state).toBe("stopped");
+		expect(retriedMarker?.stopGenerations).toContain(secondStopGeneration!);
+
+		const fresh = h.session.prompt("Fresh follow-up after the retried stop");
+		try {
+			await h.started.promise;
+			for (let attempt = 0; attempt < 200 && (await readStoppedHistoryState(cwd, sessionId)) !== "resumed"; attempt++) {
+				await Bun.sleep(5);
+			}
+			expect(await readStoppedHistoryState(cwd, sessionId)).toBe("resumed");
+		} finally {
+			await h.session.abort();
+			await fresh.catch(() => {});
+		}
+
+		const user = { role: "user", content: "Recover new work after restart", timestamp: Date.now() } as const;
+		const agent = new Agent({ initialState: { tools: [], messages: [user] } });
+		const continueSpy = vi.spyOn(agent, "continue").mockResolvedValue();
+		const reloaded = new AgentSession({
+			agent,
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			await expect(reloaded.continuePersistedHistory()).resolves.toBeUndefined();
+			expect(continueSpy).toHaveBeenCalled();
+		} finally {
+			await reloaded.dispose();
+		}
+	}, 120000);
+
+	test("an inline cleanup retry records a stop generation when stopped-history is already stopped", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		await h.stop();
+		expect(h.errors).toEqual([]);
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+		const firstStopGenerations = (await readStoppedHistoryMarker(cwd, sessionId))?.stopGenerations ?? [];
+		expect(firstStopGenerations.length).toBeGreaterThan(0);
+
+		const secondGoal = (await h.session.goalRuntime.createGoal({ objective: "Second ordinary goal" })).goal;
+		expect(h.requests()).toBe(0);
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+
+		const historyFence = stoppedHistoryFencePath(cwd, sessionId);
+		const write = stateWriter.writeJsonAtomic;
+		let failedSecondHistoryWrite = true;
+		const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (args[0] === historyFence && failedSecondHistoryWrite) {
+				failedSecondHistoryWrite = false;
+				throw new Error("simulated second stopped-history write failure");
+			}
+			return write(...args);
+		});
+		try {
+			await expect(h.stop()).rejects.toMatchObject({ cancelled: true });
+		} finally {
+			spy.mockRestore();
+		}
+		expect(failedSecondHistoryWrite).toBe(false);
+		const inlineMarker = inlineGoalCancellationPath(cwd, sessionId, secondGoal.id);
+		const secondStopGeneration = ((await Bun.file(inlineMarker).json()) as { eventId?: string }).eventId;
+		expect(secondStopGeneration).toBeDefined();
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+		expect((await readStoppedHistoryMarker(cwd, sessionId))?.stopGenerations ?? []).toEqual(firstStopGenerations);
+
+		await h.stop();
+		expect(h.errors).toEqual([]);
+		const retriedMarker = await readStoppedHistoryMarker(cwd, sessionId);
+		expect(retriedMarker?.state).toBe("stopped");
+		expect(retriedMarker?.stopGenerations).toContain(secondStopGeneration!);
+	}, 120000);
 
 	test("human stop publishes recovery markers durably", async () => {
 		const h = await harness("steer", true, true, { goal: "user" });

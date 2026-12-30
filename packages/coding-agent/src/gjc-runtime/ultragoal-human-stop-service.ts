@@ -16,7 +16,6 @@ import {
 	readAuthenticatedStopGenerations,
 	readHumanCancellationGoalId,
 	readStoppedHistoryMarker,
-	readStoppedHistoryState,
 	stoppedHistoryFencePath,
 	ultragoalStopFenceLockPath,
 } from "./ultragoal-cancellation";
@@ -65,6 +64,15 @@ export function humanGoalStopAbortHost(session: AgentSession): HumanGoalStopAbor
 function stoppedHistoryFenceIdentity(path: string): string | undefined {
 	const stat = fsSync.lstatSync(path, { bigint: true, throwIfNoEntry: false });
 	return stat ? `${path}:${stat.ino}:${stat.ctimeNs}` : undefined;
+}
+
+async function stoppedHistoryFenceCoversStop(
+	cwd: string,
+	sessionId: string,
+	stopGeneration: string,
+): Promise<boolean> {
+	const marker = await readStoppedHistoryMarker(cwd, sessionId);
+	return marker?.state === "stopped" && (marker.stopGenerations?.includes(stopGeneration) ?? false);
 }
 
 async function writeStoppedHistoryFence(cwd: string, sessionId: string, stopGeneration: string): Promise<void> {
@@ -181,7 +189,7 @@ export async function cancelUltragoalRun(
 					// A previous durable stop may have left a `resumed` marker after an
 					// ordinary follow-up; this committed inline stop still needs its own
 					// stopped-history fence on cleanup retry.
-					if ((await readStoppedHistoryState(cwd, sessionId)) !== "stopped") {
+					if (!(await stoppedHistoryFenceCoversStop(cwd, sessionId, confirmation.eventId))) {
 						await writeStoppedHistoryFence(cwd, sessionId, confirmation.eventId);
 					}
 				} catch (error) {
@@ -323,7 +331,7 @@ export async function cancelUltragoalRun(
 			// The fence may already be durable from an earlier stop whose history was
 			// resumed by an ordinary follow-up. A cleanup retry for this committed
 			// stop must reassert `stopped`, not skip because the old marker remains.
-			if (onCommit || (await readStoppedHistoryState(cwd, sessionId)) !== "stopped") {
+			if (onCommit || !(await stoppedHistoryFenceCoversStop(cwd, sessionId, confirmation.eventId))) {
 				await writeStoppedHistoryFence(cwd, sessionId, confirmation.eventId);
 			}
 		} catch (error) {
