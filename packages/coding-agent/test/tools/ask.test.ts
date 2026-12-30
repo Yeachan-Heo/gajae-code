@@ -26,7 +26,6 @@ import type {
 	ToolSession,
 } from "@gajae-code/coding-agent/tools";
 import {
-	ASK_ANSWER_CHANNEL_RECONNECT_GRACE_MS,
 	AskTool,
 	askSchema,
 	askToolRenderer,
@@ -733,7 +732,7 @@ describe("AskTool execution integrity", () => {
 		expect(emitGate).not.toHaveBeenCalled();
 	});
 
-	it("revokes a pending workflow gate only when the answer channel stays lost past the grace period", async () => {
+	it("revokes a pending workflow gate when the last remote answer channel is lost", async () => {
 		const store = new MemoryGateStore();
 		const gateEmitter = new BrokerWorkflowGateEmitter("ask-gate-channel-lost", store);
 		const tool = new AskTool(
@@ -759,21 +758,11 @@ describe("AskTool execution integrity", () => {
 			firstDisposed = true;
 			disposeFirst();
 			expect(store.get(gate.gate_id)?.status).toBe("pending");
-			vi.useFakeTimers();
 			secondDisposed = true;
 			disposeSecond();
-			vi.advanceTimersByTime(ASK_ANSWER_CHANNEL_RECONNECT_GRACE_MS - 1);
-			expect(store.get(gate.gate_id)?.status).toBe("pending");
-			const disposeReconnected = gateEmitter.registerRemoteGateAnswerChannel();
-			vi.advanceTimersByTime(ASK_ANSWER_CHANNEL_RECONNECT_GRACE_MS * 2);
-			expect(store.get(gate.gate_id)?.status).toBe("pending");
-			disposeReconnected();
-			vi.advanceTimersByTime(ASK_ANSWER_CHANNEL_RECONNECT_GRACE_MS);
-			vi.useRealTimers();
 			await expect(pending).rejects.toThrow("no active workflow-gate answer channel");
 			expect(store.get(gate.gate_id)?.status).toBe("quarantined");
 		} finally {
-			vi.useRealTimers();
 			if (!firstDisposed) disposeFirst();
 			if (!secondDisposed) disposeSecond();
 			gateEmitter.fence();
