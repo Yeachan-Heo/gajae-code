@@ -436,7 +436,9 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .session-work-body .activity-entry-main { gap: 4px 8px; }
 .session-work-body .activity-actions { margin-top: 8px; }
 .session-work-body .activity-toolbar { margin-bottom: 8px; }
-.session-work-body .todo-panel, .session-work-body .goal-strip { margin: 0; max-width: none; }
+.session-work-body .todo-panel, .session-work-body .goal-strip { margin: 0; max-width: none; border: 0; border-radius: 0; background: transparent; padding-inline: 0; }
+.session-work-body .activity-entry { margin: 0; padding: 12px 0; background: transparent; border: 0; border-radius: 0; }
+.session-work-body .activity-entry + .activity-entry { border-top: 1px solid var(--border-soft); }
 .session-work-toggle { position: relative; margin-left: auto; }
 /* The conversation toolbar's icons grow with the text together (16px at the default size). */
 .toolbar .button > svg { width: 1rem; height: 1rem; }
@@ -666,7 +668,8 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .mcp-panel p, .session-info-panel p { margin: 0; line-height: 1.6; }
 .mcp-help, .mcp-meta, .session-info-note { color: var(--muted); font-size: 0.75rem; }
 .mcp-server-list, .session-info-usage-groups { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
-.mcp-server, .session-info-panel section { min-width: 0; border: 1px solid var(--border-soft); border-radius: var(--radius-md); padding: 16px; background: var(--card); }
+.mcp-server, .session-info-panel section { min-width: 0; padding: 8px 0; }
+.mcp-server + .mcp-server, .session-info-panel section + section { padding-top: 16px; border-top: 1px solid var(--border-soft); }
 .mcp-server dl, .session-info-grid { display: grid; grid-template-columns: minmax(104px, 0.7fr) minmax(0, 1fr); gap: 6px 16px; margin: 12px 0; font-size: 0.75rem; }
 .mcp-server dt, .session-info-grid dt { color: var(--muted); }
 .mcp-server dd, .session-info-grid dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
@@ -676,7 +679,7 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 /* Session status: one icon-led tile per TUI status-line field, the full report folded beneath. */
 .session-hud-panel { display: grid; gap: 12px; min-width: 0; }
 .session-hud { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 8px; margin: 0; }
-.session-hud-tile { display: grid; align-content: start; gap: 4px; min-width: 0; padding: 10px 12px; border: 1px solid var(--border-soft); border-radius: var(--radius-sm); background: var(--card); }
+.session-hud-tile { display: grid; align-content: start; gap: 4px; min-width: 0; padding: 8px 4px; }
 .session-hud-tile[data-wide] { grid-column: span 2; }
 .session-hud-tile dt { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 0.75rem; }
 .session-hud-tile dt svg { flex: none; stroke-width: 1.75; }
@@ -757,16 +760,20 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
    touch the same lines. They follow the shared @media blocks above, so a section carries its own
    responsive rules. */
 
-/* Section A: tool call cards (ToolCallCard.tsx, transcript-groups.tsx). */
-/* Text on cards and tinted lines is mixed toward the foreground, so it keeps 4.5:1 in every theme
+/* Section A: tool call rows (ToolCallCard.tsx, transcript-groups.tsx). */
+/* Text on rows and tinted lines is mixed toward the foreground, so it keeps 4.5:1 in every theme
    by construction: error text keeps the --status-error hue, quiet text keeps the muted tone. */
 .tool-call, .tool-run, .tool-call-details {
 	--tool-error-text: color-mix(in srgb, var(--status-error) 72%, var(--text));
 	--tool-quiet-text: color-mix(in srgb, var(--muted) 55%, var(--text));
 }
-/* The summary is one call line plus an optional muted intent line. The subject keeps one line and
-   ellipsizes (the full text is its hover title); facts and status wrap below it when narrow. */
-.tool-call .tool-disclosure > summary { flex-wrap: nowrap; align-items: flex-start; }
+/* A call row is a quiet disclosure on the transcript surface, not a filled card. The summary is
+   one call line plus an optional muted intent line. The subject keeps one line and ellipsizes
+   (the full text is its hover title); facts and status wrap below it when narrow. */
+.message.tool-call { padding: 6px 0; }
+.tool-call > .tool-disclosure { border: 0; border-radius: 0; background: transparent; }
+.tool-call .tool-disclosure > summary { flex-wrap: nowrap; align-items: flex-start; min-height: 34px; padding: 6px 8px; }
+.tool-call > .tool-disclosure[open] > summary { border-bottom: 0; border-radius: var(--radius-xs); }
 /* Icons are sized in rem so they grow with the text size (16 px and 14 px at the default size). A
    chevron centers on its summary's first text line, which is one line-height (1lh) tall. */
 .tool-call .tool-disclosure > summary svg, .tool-group-summary svg { width: 1rem; height: 1rem; }
@@ -776,7 +783,7 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .tool-call-icon { color: var(--muted); }
 .tool-call-verb { max-width: 100%; font-weight: 600; }
 .tool-call-verb.tool-name { font-weight: 500; }
-.tool-call-subject { flex: 1 1 8rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 0.8125rem; color: var(--text); }
+.tool-call-subject { flex: 1 1 8rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 0.8125rem; color: var(--muted); }
 .tool-call-meta { display: inline-flex; min-width: 0; max-width: 100%; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-left: auto; color: var(--muted); font-size: 0.75rem; }
 .tool-call-facts { min-width: 0; font-variant-numeric: tabular-nums; }
 .tool-call-facts > span { display: inline-block; max-width: 100%; }
@@ -791,16 +798,29 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .tool-call-status.tool-call-cancelled { color: var(--muted); }
 .tool-call-status.tool-failure { color: var(--tool-error-text); }
 .tool-call-intent { color: var(--muted); font-size: 0.75rem; word-break: keep-all; overflow-wrap: anywhere; }
-/* A failed card keeps its error border and status; its summary text stays readable. */
+/* A failed row keeps its error status; its summary text stays readable without a filled card. */
 .tool-call.message-error { color: var(--text); }
-/* The expanded body: what tool.detail adds (or why it cannot), then the bounded output. */
-.tool-call-details { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px 0; min-width: 0; }
+/* Expanded results are the only boxed surfaces: details, family bodies and output sit in a local
+   panel below the flat header, never around every row. */
+.tool-call > .tool-disclosure > .tool-call-details,
+.tool-call > .tool-disclosure > .tool-output,
+.tool-call > .tool-disclosure > .todo-tool-body,
+.tool-call > .tool-disclosure > .tool-search-body {
+	margin-top: 6px;
+	border: 1px solid var(--border-soft);
+	border-radius: var(--radius-sm);
+	background: var(--surface);
+}
+.tool-call .tool-disclosure > .tool-output > pre.bounded-output { background: transparent; border-radius: 0; }
+.tool-call-details { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; min-width: 0; }
 .tool-call-details > .truncation-notice { margin: 0; }
 .tool-detail-note { margin: 0; color: var(--muted); font-size: 0.8125rem; }
 .tool-detail-error { margin: 0; color: var(--tool-error-text); }
 .tool-call > .truncation-notice, .tool-call-details > .truncation-notice { color: var(--tool-quiet-text); }
 .tool-detail-section, .tool-diff-file { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .tool-detail-heading { color: var(--muted); font-size: 0.75rem; font-weight: 600; }
+.tool-call > .tool-disclosure > .tool-output-heading { padding: 8px 8px 4px; }
+.tool-call > .tool-disclosure > .tool-output-heading + .tool-output { margin-top: 0; }
 .tool-output-heading { display: block; padding: 10px 12px 4px; }
 .tool-call-details .bounded-output { margin: 0; border: 1px solid var(--border-soft); border-radius: var(--radius-xs); }
 .tool-detail-code { white-space: pre-wrap; word-break: normal; overflow-wrap: anywhere; font-family: var(--mono); font-size: 0.8125rem; }
@@ -816,25 +836,26 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .tool-diff-hunk { color: var(--muted); }
 .tool-diff-number { display: inline-block; min-width: 4ch; margin-right: 8px; color: var(--tool-quiet-text); text-align: right; user-select: none; }
 .tool-diff-sign { margin-right: 6px; }
-/* A run of calls is a wrapper; a single card keeps its own message rhythm. A group of two or more
-   is one collapsed summary card whose members, when opened, hang below it on a quiet rule. */
+/* A run of calls is a wrapper; a single call keeps its own message rhythm. A group of two or more
+   is one quiet disclosure header over a compact flat timeline on a single hairline rule. */
 .message.tool-run { padding: 0; }
-.message.tool-group { padding: 12px 0; }
+.message.tool-group { padding: 10px 0; }
 .tool-group .role-label { margin-bottom: 4px; }
-.tool-group-summary { display: flex; align-items: flex-start; gap: 8px; width: 100%; min-width: 0; padding: 10px 12px; border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: var(--card); color: var(--text); text-align: left; font-size: 0.8125rem; }
+.tool-group-summary { display: flex; align-items: flex-start; gap: 8px; width: 100%; min-width: 0; min-height: 34px; padding: 6px 8px; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--text); text-align: left; font-size: 0.8125rem; }
 .tool-group-summary:hover { background: var(--surface-2); }
 .tool-group-summary svg { flex-shrink: 0; stroke-width: 1.75; }
 .tool-group-summary .disclosure-chevron[data-open] { transform: rotate(90deg); }
-.tool-group-head { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0; }
-.tool-group-title { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; word-break: keep-all; overflow-wrap: anywhere; }
+.tool-group-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; flex: 1; min-width: 0; }
+.tool-group-title { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; min-width: 0; word-break: keep-all; overflow-wrap: anywhere; }
 .tool-group-count { font-weight: 600; }
 .tool-group-kinds { color: var(--muted); }
 .tool-group-failed { display: inline-flex; align-items: center; gap: 4px; color: var(--tool-error-text); }
 .tool-group-summary .tool-group-failed svg { width: 0.875rem; height: 0.875rem; }
-.tool-group-latest { min-width: 0; color: var(--muted); }
+.tool-group-latest { flex: 1 1 12rem; min-width: 0; color: var(--muted); }
 .tool-group-latest .tool-call-verb { font-weight: 500; }
-.tool-group .tool-run-items { margin: 4px 0 0 12px; padding-left: 12px; border-left: 1px solid var(--border-soft); }
-.tool-group .tool-run-items > .message { padding: 6px 0; }
+.tool-group .tool-run-items { margin: 2px 0 0 12px; padding-left: 12px; border-left: 1px solid var(--border-soft); }
+.tool-group .tool-run-items > .message { padding: 4px 0; }
+.tool-group .tool-run-items > .message + .message { border-top: 1px solid var(--border-soft); }
 .tool-group .tool-call > .role-label { display: none; }
 
 /* Section B: task list (TodoPanel.tsx, TodoToolBody.tsx, SessionWorkProgress.tsx). */
@@ -974,11 +995,11 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .provider-group-heading { padding: 0 0.25rem; color: var(--muted); font-size: 0.75rem; font-weight: 600; }
 .provider-rows { display: grid; gap: 0.375rem; margin: 0; padding: 0; list-style: none; }
 .provider-rows > li { min-width: 0; }
-/* One bordered row per provider, in the model picker's option language. */
+/* A single list surface; the current pointer or keyboard target gets the emphasis. */
 /* The status and tags keep their own width, so a long name wraps beside them instead of running
    under them; once the name would get less than 12rem, they move to a line of their own. */
-.provider-row { width: 100%; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.75rem; padding: 0.5rem 0.625rem; border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: var(--card); text-align: left; }
-.provider-row:hover:not(:disabled) { border-color: color-mix(in srgb, var(--accent) 35%, var(--border-soft)); background: var(--surface); }
+.provider-row { width: 100%; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.75rem; padding: 0.5rem 0.625rem; border: 0; border-radius: var(--radius-sm); background: transparent; text-align: left; }
+.provider-row:hover:not(:disabled) { background: var(--surface-2); }
 .provider-row:focus-visible { outline-offset: -2px; }
 /* Headings take focus only so a step change is announced; they are not controls and show no ring. */
 .providers-panel :is(h3, h4, h5)[tabindex="-1"]:focus-visible { outline: none; }
@@ -1043,7 +1064,8 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .provider-confirm > h5 > svg { flex: none; width: 1rem; height: 1rem; }
 .provider-confirm > p:focus-visible { outline: none; }
 .provider-account-list { display: grid; gap: 0.375rem; margin: 0; padding: 0; list-style: none; min-width: 0; }
-.provider-account { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 0.75rem; min-width: 0; padding: 0.5rem 0.625rem; border: 1px solid var(--border-soft); border-radius: var(--radius-sm); background: var(--card); }
+.provider-account { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 0.75rem; min-width: 0; padding: 0.5rem 0; }
+.provider-account + .provider-account { border-top: 1px solid var(--border-soft); }
 .provider-account-main { flex: 1 1 12rem; display: grid; gap: 0.25rem; justify-items: start; min-width: 0; }
 .provider-account-main > strong { overflow-wrap: anywhere; }
 .provider-account:is([data-outcome="failed"], [data-outcome="invalid"]) .provider-hint { color: var(--provider-error-ink); }
