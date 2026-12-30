@@ -47,6 +47,7 @@ export class SessionHub extends Container {
 	#ircHeight = 1;
 	#help = false;
 	#missing = false;
+	#pendingTarget?: { tab: HubTab; id: string };
 	#unsubscribeJobs?: () => void;
 	#bodyTop = 0;
 	#renderWidth = 0;
@@ -83,12 +84,37 @@ export class SessionHub extends Container {
 			`Agent Hub · Main${this.#parentLabel && this.#parentLabel !== "Main" ? ` ${clean(this.#parentLabel)}` : ""}`;
 		this.#banner = options.banner;
 		this.#compactBanner = options.compactBanner;
-		this.#activate(this.#tabs.includes(initial) ? initial : this.#tabs[0]!);
-		if (id) this.#missing = !(initial === "Sessions" ? sessions.focusChild(id) : this.#jobs?.focusJob(id));
+		const initialTab = this.#tabs.includes(initial) ? initial : this.#tabs[0]!;
+		this.#activate(initialTab);
+		if (id) {
+			const focused = initialTab === "Sessions" ? sessions.focusChild(id) : (this.#jobs?.focusJob(id) ?? false);
+			if (focused) this.#missing = false;
+			else {
+				this.#pendingTarget = { tab: initialTab, id };
+				this.#missing = true;
+			}
+		}
 		this.#unsubscribeJobs = observer?.onChange?.(() => {
 			this.#jobs?.refresh();
+			this.retryInitialTarget();
 			this.callbacks.requestRender();
 		});
+	}
+	retryInitialTarget(): void {
+		const pending = this.#pendingTarget;
+		if (!pending || pending.tab === "IRC") return;
+		const focused =
+			pending.tab === "Sessions"
+				? this.sessions.focusChild(pending.id)
+				: (this.#jobs?.focusJob(pending.id) ?? false);
+		if (!focused) return;
+		this.#pendingTarget = undefined;
+		this.#missing = false;
+		this.callbacks.requestRender();
+	}
+	#clearPendingTarget(): void {
+		this.#pendingTarget = undefined;
+		this.#missing = false;
 	}
 	override dispose(): void {
 		this.#unsubscribeJobs?.();
@@ -113,6 +139,7 @@ export class SessionHub extends Container {
 		this.#jobs?.invalidate();
 	}
 	handleMouse(event: MouseEvent): void {
+		if (this.#pendingTarget) this.#clearPendingTarget();
 		if (event.kind === "wheel") {
 			this.#handleWheel(event);
 			return;
@@ -193,7 +220,7 @@ export class SessionHub extends Container {
 		return { count: items.length, attention, summary, running, failed };
 	}
 	handleInput(data: string) {
-		this.#missing = false;
+		this.#clearPendingTarget();
 		const key = this.observeKeys.some(binding => matchesKey(data, binding)) ? "\x1b" : data;
 		if (this.#tab === "Sessions" && this.sessions.composing) {
 			this.sessions.handleInput(key);

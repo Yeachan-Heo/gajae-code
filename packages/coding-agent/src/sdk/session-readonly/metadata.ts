@@ -1,3 +1,4 @@
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import type { Message, TextContent } from "@gajae-code/ai/core";
@@ -7,6 +8,7 @@ import {
 	CONFINED_SESSION_VERSION,
 	type HeaderPatchRecord,
 	isHeaderPatchRecord,
+	isSupportedSessionHeader,
 	parseStoredSessionEntries,
 	type StoredSessionPatchRecord,
 } from "./format";
@@ -60,6 +62,25 @@ const SESSION_LIST_TRAILING_PATCH_BYTES = 64 * 1024;
 const SESSION_LIST_PARALLEL_THRESHOLD = 64;
 const SESSION_LIST_MAX_WORKERS = 16;
 const sessionListPrefixDecoder = new TextDecoder("utf-8", { fatal: false });
+const regularFileReadFlags =
+	nodeFs.constants.O_RDONLY | (process.platform === "win32" ? 0 : nodeFs.constants.O_NONBLOCK);
+
+/**
+ * Open one read-only descriptor without blocking on a FIFO, then validate the opened object
+ * itself. Checking the descriptor instead of a separate path stat keeps a path swapped to a
+ * non-regular file from blocking before the check runs.
+ */
+async function openReadableRegularFile(file: string): Promise<{ handle: fs.FileHandle; size: number }> {
+	const handle = await fs.open(file, regularFileReadFlags);
+	try {
+		const stat = await handle.stat();
+		if (!stat.isFile()) throw new Error(`Not a regular file: ${file}`);
+		return { handle, size: stat.size };
+	} catch (error) {
+		await handle.close().catch(() => {});
+		throw error;
+	}
+}
 
 export async function readSessionListPrefix(
 	file: string,
@@ -70,13 +91,94 @@ export async function readSessionListPrefix(
 		return storage.readTextPrefix(file, buffer.byteLength);
 	}
 
-	const handle = await fs.open(file, "r");
+	const { handle } = await openReadableRegularFile(file);
 	try {
-		const { bytesRead } = await handle.read(buffer, 0, buffer.byteLength, 0);
-		return sessionListPrefixDecoder.decode(buffer.subarray(0, bytesRead));
+		let offset = 0;
+		while (offset < buffer.byteLength) {
+			const { bytesRead } = await handle.read(buffer, offset, buffer.byteLength - offset, offset);
+			if (bytesRead === 0) break;
+			offset += bytesRead;
+		}
+		return sessionListPrefixDecoder.decode(buffer.subarray(0, offset));
 	} finally {
 		await handle.close();
 	}
+}
+
+/**
+ * Read only the bounded header of a transcript for retained-child reconciliation.
+ * Roster resolution needs id, cwd, and spawn provenance; it does not need recaps,
+ * title/starred patches, or message summaries, so this never walks the transcript.
+ */
+async function readRetainedSessionMetadataFromFile(
+	file: string,
+	storage: SessionStorageReader,
+): Promise<SessionMetadata | undefined> {
+	try {
+		let text = await storage.readTextPrefix(file, SESSION_LIST_PREFIX_BYTES);
+		let newline = text.indexOf("\n");
+		if (newline === -1 && Buffer.byteLength(text, "utf8") >= SESSION_LIST_PREFIX_BYTES) {
+			text = await storage.readTextPrefix(file, SESSION_LIST_HEADER_MAX_BYTES);
+			newline = text.indexOf("\n");
+			if (newline === -1 && Buffer.byteLength(text, "utf8") >= SESSION_LIST_HEADER_MAX_BYTES) return undefined;
+		}
+		const line = newline === -1 ? text : text.slice(0, newline);
+		if (!line) return undefined;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(line);
+		} catch {
+			return undefined;
+		}
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+		const header = parsed as Record<string, unknown>;
+		if (header.type !== "session" || typeof header.id !== "string" || !isSupportedSessionHeader(header))
+			return undefined;
+		const stats = storage.statSync(file);
+		if (!stats.isFile) return undefined;
+		const timestamp = typeof header.timestamp === "string" ? new Date(header.timestamp) : undefined;
+		const created = timestamp && !Number.isNaN(timestamp.getTime()) ? timestamp : stats.mtime;
+		const spawnProvenance = isSpawnRelationV1(header.spawnProvenance) ? header.spawnProvenance : undefined;
+		return {
+			path: file,
+			id: header.id as string,
+			cwd: typeof header.cwd === "string" ? header.cwd : "",
+			title: typeof header.title === "string" ? header.title : undefined,
+			starred: header.starred === true,
+			...(spawnProvenance === undefined ? {} : { spawnProvenance }),
+			created,
+			modified: stats.mtime,
+			messageCount: 0,
+			messageCountIsEstimate: true,
+			size: stats.size,
+			firstMessage: "",
+			allMessagesText: "",
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+/** Inspect header-only retained transcript candidates without reading transcript bodies. */
+export async function readRetainedSessionMetadata(
+	files: readonly string[],
+	storage: SessionStorageReader = new FileSessionReader(),
+): Promise<SessionMetadata[]> {
+	const workerCount = getSessionListWorkerCount(files.length);
+	const worker = async (startIndex: number): Promise<SessionMetadata[]> => {
+		const sessions: SessionMetadata[] = [];
+		for (let i = startIndex; i < files.length; i += workerCount) {
+			const session = await readRetainedSessionMetadataFromFile(files[i]!, storage);
+			if (session) sessions.push(session);
+		}
+		return sessions;
+	};
+	const sessions =
+		workerCount === 1
+			? await worker(0)
+			: (await Promise.all(Array.from({ length: workerCount }, (_, index) => worker(index)))).flat();
+	sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
+	return sessions;
 }
 
 export async function readSessionListTrailingPatches(
@@ -93,26 +195,25 @@ export async function readSessionListTrailingPatches(
 			: [];
 	}
 
-	const size = storage.statSync(file).size;
-	if (size <= SESSION_LIST_PREFIX_BYTES) return [];
-	const latest: HeaderPatchRecord["patch"] = {};
-	let position = size;
-	// Reverse-scan from EOF in fixed chunks. Stop once every requested mutable list field
-	// resolves so recent patches stay cheap. Continue past the historical 16 KiB
-	// window when a field is still missing so a buried but canonically valid
-	// header_patch remains listable without a full sequential JSONL parse (#3633).
-	// Chunks that cannot contain a header_patch marker skip JSON parsing.
-	//
-	// The scan owns its buffer instead of borrowing the caller's 4 KiB prefix.
-	// A transcript with no header_patch at all — the common case — cannot be
-	// recognized as such without reaching BOF, so the chunk size sets how many
-	// read syscalls a resume costs per transcript byte.
-	let trailingFragment = Buffer.alloc(0);
-	const chunkSize = Math.min(size, SESSION_LIST_TRAILING_PATCH_BYTES);
-	const buffer = Buffer.allocUnsafe(chunkSize);
-	const headerPatchMarker = Buffer.from("header_patch");
-	const handle = await fs.open(file, "r");
+	const { handle, size } = await openReadableRegularFile(file);
 	try {
+		if (size <= SESSION_LIST_PREFIX_BYTES) return [];
+		const latest: HeaderPatchRecord["patch"] = {};
+		let position = size;
+		// Reverse-scan from EOF in fixed chunks. Stop once every requested mutable list field
+		// resolves so recent patches stay cheap. Continue past the historical 16 KiB
+		// window when a field is still missing so a buried but canonically valid
+		// header_patch remains listable without a full sequential JSONL parse (#3633).
+		// Chunks that cannot contain a header_patch marker skip JSON parsing.
+		//
+		// The scan owns its buffer instead of borrowing the caller's 4 KiB prefix.
+		// A transcript with no header_patch at all — the common case — cannot be
+		// recognized as such without reaching BOF, so the chunk size sets how many
+		// read syscalls a resume costs per transcript byte.
+		let trailingFragment = Buffer.alloc(0);
+		const chunkSize = Math.min(size, SESSION_LIST_TRAILING_PATCH_BYTES);
+		const buffer = Buffer.allocUnsafe(chunkSize);
+		const headerPatchMarker = Buffer.from("header_patch");
 		while (
 			position > 0 &&
 			(latest.cwd === undefined || latest.title === undefined || (includeStarred && latest.starred === undefined))
@@ -237,7 +338,7 @@ async function readCompleteHeaderLine(
 	file: string,
 	storage: SessionStorageReader,
 ): Promise<{ readonly line: string; readonly header: Record<string, unknown> } | undefined> {
-	const text = await storage.readTextPrefix(file, SESSION_LIST_HEADER_MAX_BYTES);
+	const text = await readSessionListPrefix(file, storage, Buffer.alloc(SESSION_LIST_HEADER_MAX_BYTES));
 	const end = text.indexOf("\n");
 	if (end === -1) return undefined;
 	const line = text.slice(0, end);

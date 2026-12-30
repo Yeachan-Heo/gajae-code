@@ -71,7 +71,12 @@ import {
 import { invalidateSessionTitleGeneration } from "../../utils/session-title-generation";
 import { generateSessionTitle, setSessionTerminalTitle } from "../../utils/title-generator";
 import { ActionRegistry, APP_ACTION_METADATA } from "../action-registry";
-import { CommandPalette, type CommandPaletteAction, type CommandPaletteEntry } from "../components/command-palette";
+import {
+	CommandPalette,
+	type CommandPaletteAction,
+	CommandPaletteComponent,
+	type CommandPaletteEntry,
+} from "../components/command-palette";
 import type { PasteTextContext } from "../components/custom-editor";
 import { QueuePaneComponent } from "../components/queue-pane";
 import { type QueuedMessageMoveDirection, QueuedMessageSelectorComponent } from "../components/queued-message-selector";
@@ -534,14 +539,6 @@ export class InputController {
 		return Boolean(this.ctx.hookSelector || this.ctx.hookInput || this.ctx.hookEditor);
 	}
 
-	#isRetryBackoffActive(): boolean {
-		return Boolean(
-			this.ctx.retryLoader ||
-				this.ctx.retryEscapeHandler ||
-				(this.ctx.session.isRetrying && !this.ctx.session.isStreaming),
-		);
-	}
-
 	#isSteerConsumePending(): boolean {
 		return this.#steerConsume?.session === this.ctx.session;
 	}
@@ -562,6 +559,10 @@ export class InputController {
 		const consume = this.#steerConsume;
 		this.#steerConsume = undefined;
 		consume?.unsubscribe();
+	}
+
+	#isRetryBackoffActive(): boolean {
+		return Boolean(this.ctx.retryLoader || (this.ctx.session.isRetrying && !this.ctx.session.isStreaming));
 	}
 
 	#hasActiveWorkForClear(): boolean {
@@ -642,14 +643,63 @@ export class InputController {
 		return true;
 	}
 
+	#focusedCommandPalette(): boolean {
+		return this.ctx.ui.getFocusedComponent?.() instanceof CommandPaletteComponent;
+	}
+
+	#handleRetryInterrupt(options?: { abortProcesses?: boolean }): boolean {
+		const session = this.ctx.session;
+		const wasRetrying = session.isRetrying;
+		const abortProcesses = options?.abortProcesses === true;
+		if (!this.ctx.retryLoader && !wasRetrying) return false;
+		const abortProcessesForClear = (): void => {
+			if (!abortProcesses) return;
+			// app.clear is a global work abort, so independent Bash/Eval executions
+			// are cancelled alongside the retry instead of being preserved.
+			if (session.isBashRunning) session.abortBash();
+			if (session.isEvalRunning) session.abortEval();
+		};
+		if (session.isStreaming) {
+			// A live retry request (even after agent_start cleared the loader) needs a
+			// session interrupt. Independent Bash/Eval executions keep their own
+			// interrupt path unless the caller asked to abort them.
+			abortProcessesForClear();
+			this.restoreQueuedMessagesToEditor({ abort: true, preserveProcesses: !abortProcesses });
+			return true;
+		}
+		// Read isRetrying before abortRetry(): a cancelled backoff resolves the
+		// retry promise and clears that flag.
+		if (session.abortRetry()) {
+			abortProcessesForClear();
+			return true;
+		}
+		if (wasRetrying) {
+			// The backoff controller cleared before the continuation was accepted;
+			// abort the session so later requests are refused by the advanced
+			// generation; the interrupt path still preserves Bash/Eval while clear
+			// aborts them.
+			abortProcessesForClear();
+			this.restoreQueuedMessagesToEditor({ abort: true, preserveProcesses: !abortProcesses });
+			return true;
+		}
+		// A stale retry loader with no retry lifecycle left cannot cancel
+		// anything; let the remaining interrupt paths handle the key.
+		return false;
+	}
+
 	#handleCancellableWorkEscape(options: {
 		loading?: boolean;
 		processes?: boolean;
 		modes?: boolean;
 		maintenance?: boolean;
-		retry?: "escape" | "clear";
 		streaming?: boolean;
+		retryAbortsProcesses?: boolean;
 	}): boolean {
+		// Retry interruption owns the key ahead of independent Bash/Eval processes,
+		// preserving them for the interrupt path; clear opts into aborting them.
+		// After agent_start clears the loader, isRetrying still identifies the live
+		// request until its terminal agent_end resolves the retry lifecycle.
+		if (this.#handleRetryInterrupt({ abortProcesses: options.retryAbortsProcesses === true })) return true;
 		if (options.loading && this.ctx.loadingAnimation) {
 			if (this.ctx.cancelPendingSubmission()) {
 				return true;
@@ -745,18 +795,6 @@ export class InputController {
 			this.ctx.session.abortHandoff();
 			return true;
 		}
-		if (options.retry) {
-			if (this.#isRetryBackoffActive()) {
-				if (options.retry === "clear" || this.ctx.retryEscapePrimed) {
-					this.ctx.session.abortRetry();
-				} else {
-					this.ctx.retryEscapePrimed = true;
-					this.ctx.session.retryNow();
-				}
-				return true;
-			}
-			this.ctx.retryEscapePrimed = false;
-		}
 		if (
 			options.streaming &&
 			(this.ctx.session.isStreaming ||
@@ -823,6 +861,13 @@ export class InputController {
 			// Clear (Ctrl+C by default) remains a global abort, even if the same
 			// key is also configured as interrupt.
 			if (isInterruptKey && !isClearKey && focusedUiOwnsInterrupt(this.ctx, data)) {
+				// The command palette handles Escape itself but sends any other key
+				// to its search field. A remapped app.interrupt advertised as the
+				// retry-cancel key must still cancel an active retry from there.
+				if (!matchesKey(data, "escape") && this.#focusedCommandPalette() && this.#handleRetryInterrupt()) {
+					this.#resetEscapeGestures();
+					return { consume: true };
+				}
 				this.#resetEscapeGestures();
 				return undefined;
 			}
@@ -848,8 +893,8 @@ export class InputController {
 						processes: true,
 						modes: true,
 						maintenance: true,
-						retry: "clear",
 						streaming: true,
+						retryAbortsProcesses: true,
 					})
 				) {
 					this.#resetEscapeGestures();
@@ -883,7 +928,6 @@ export class InputController {
 					processes: hookDialogActive,
 					modes: false,
 					maintenance: true,
-					retry: "escape",
 					streaming: hookDialogActive,
 				})
 			) {
@@ -905,7 +949,7 @@ export class InputController {
 		return this.#interruptCounts.get(sessionId) ?? 0;
 	}
 
-	#abortInteractive(options?: { silent?: boolean }): Promise<void> {
+	#abortInteractive(options?: { silent?: boolean; preserveProcesses?: boolean }): Promise<void> {
 		this.ctx.goalModeController?.onUserInterrupt();
 		const sessionId = this.ctx.sessionManager.getSessionId();
 		this.#interruptCounts.set(sessionId, this.#interruptCountFor(sessionId) + 1);
@@ -914,6 +958,7 @@ export class InputController {
 			timeoutMs: INTERACTIVE_ABORT_CLEANUP_TIMEOUT_MS,
 			cause: "user_interrupt",
 			silent: options?.silent,
+			...(options?.preserveProcesses ? { preserveProcesses: true } : {}),
 		});
 	}
 	/** An explicit composer clear discards a follow-up still waiting on input extensions. */
@@ -942,7 +987,7 @@ export class InputController {
 		this.#installOAuthCopyListener();
 
 		// An open btw panel must stay dismissable with Esc even while another
-		// controller (auto-compaction, auto-retry, manual compaction, etc.) has
+		// controller (auto-compaction, manual compaction, etc.) has
 		// temporarily replaced editor.onEscape. This priority hook is never
 		// swapped out, so it always wins for the interrupt key.
 		this.ctx.editor.onInterruptPriority = () => {
@@ -961,7 +1006,7 @@ export class InputController {
 				return;
 			}
 			if (this.#handlePendingSteerInterrupt()) return;
-			if (this.#handleCancellableWorkEscape({ maintenance: true, retry: "escape" })) {
+			if (this.#handleCancellableWorkEscape({ maintenance: true })) {
 				this.#resetEscapeGestures();
 				return;
 			}
@@ -971,7 +1016,6 @@ export class InputController {
 					processes: true,
 					modes: true,
 					maintenance: true,
-					retry: "escape",
 					streaming: true,
 				})
 			) {
@@ -2609,7 +2653,11 @@ export class InputController {
 		return 1;
 	}
 
-	restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
+	restoreQueuedMessagesToEditor(options?: {
+		abort?: boolean;
+		preserveProcesses?: boolean;
+		currentText?: string;
+	}): number {
 		this.ctx.locallySubmittedUserSignatures.clear();
 		// Keep attachments keyed by queue position: two rows can have identical text.
 		const attachments: Record<"steer" | "followUp", (readonly ImageContent[])[]> = { steer: [], followUp: [] };
@@ -2622,7 +2670,7 @@ export class InputController {
 		if (allQueued.length === 0) {
 			this.ctx.updatePendingMessagesDisplay();
 			if (options?.abort) {
-				void this.#abortInteractive();
+				void this.#abortInteractive({ preserveProcesses: options.preserveProcesses });
 			}
 			return 0;
 		}
@@ -2652,7 +2700,7 @@ export class InputController {
 		this.ctx.updatePendingMessagesDisplay();
 		if (options?.abort) {
 			this.ctx.showStatus("Restored unsent queued messages to the editor");
-			void this.#abortInteractive();
+			void this.#abortInteractive({ preserveProcesses: options.preserveProcesses });
 		}
 		return allQueued.length;
 	}
@@ -2693,11 +2741,6 @@ export class InputController {
 			clearInterval(this.ctx.retryCountdownTimer);
 			this.ctx.retryCountdownTimer = undefined;
 		}
-		if (this.ctx.retryEscapeHandler) {
-			this.ctx.editor.onEscape = this.ctx.retryEscapeHandler;
-			this.ctx.retryEscapeHandler = undefined;
-		}
-		this.ctx.retryEscapePrimed = false;
 		this.ctx.statusContainer.clear();
 		this.ctx.statusLine.dispose();
 
