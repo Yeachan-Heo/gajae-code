@@ -62,7 +62,7 @@ for (const [enableVideo, queued] of [
 					requests.push({ active, context });
 					return mock.stream(active, context, options);
 				};
-				expect(session.getActiveToolNames().includes("video_read")).toBe(!enableVideo);
+				expect(session.getActiveToolNames().includes("video_read")).toBe(true);
 				const videoId = `${delivery}-astra-video`;
 				const clip = {
 					type: "video" as const,
@@ -90,7 +90,10 @@ for (const [enableVideo, queued] of [
 						const batch = session.agent.snapshotFollowUp();
 						expect(batch).toHaveLength(1);
 						const [message] = batch;
-						expect(message.role === "user" && message.videoReferences).toEqual(enableVideo ? undefined : [clip]);
+						expect(message.role).toBe("user");
+						if (message.role === "user") {
+							expect(message.videoReferences?.map(reference => reference.videoId)).toEqual([videoId]);
+						}
 						modelRegistry.registerProvider("openai", { baseUrl: target });
 					} finally {
 						releaseAdmission.resolve();
@@ -105,8 +108,8 @@ for (const [enableVideo, queued] of [
 				expect(requests).toHaveLength(1);
 				const { active, context } = requests[0];
 				expect(active).toMatchObject({ baseUrl: target, api: "openai-responses", id: model.id });
-				expect(session.getActiveToolNames().includes("video_read")).toBe(enableVideo);
-				expect(context.tools?.some(tool => tool.name === "video_read")).toBe(enableVideo);
+				expect(session.getActiveToolNames().includes("video_read")).toBe(true);
+				expect(context.tools?.some(tool => tool.name === "video_read")).toBe(true);
 				const { params } = buildParams(
 					active as Model<"openai-responses">,
 					context,
@@ -117,7 +120,9 @@ for (const [enableVideo, queued] of [
 				);
 				const last = context.messages.at(-1);
 				expect(last?.role).toBe("user");
-				expect(last?.role === "user" && last.videoReferences).toEqual(enableVideo ? [clip] : undefined);
+				expect(last?.role === "user" && last.videoReferences?.map(reference => reference.videoId)).toEqual([
+					videoId,
+				]);
 				const wire = JSON.stringify(params);
 				expect(wire).not.toContain("clip.mp4");
 				if (enableVideo) {
@@ -130,11 +135,15 @@ for (const [enableVideo, queued] of [
 					});
 					expect(body.tools).toContainEqual({ type: "video_read", execution: "client" });
 				} else {
-					expect(wire).not.toMatch(/astra-video|input_video_reference|"type":"video_read"/);
+					expect(wire).not.toMatch(/input_video_reference|video_read_call|base64/);
+					expect(wire).toContain(videoId);
+					const body = JSON.parse(wire);
+					const tools = body.tools as Array<{ type?: string; name?: string }>;
+					expect(tools.some(tool => tool.type === "function" && tool.name === "video_read")).toBe(true);
 				}
 				const inventory = /<inventory>([\s\S]*?)<\/inventory>/.exec(context.systemPrompt?.join("\n") ?? "")?.[1];
 				expect(inventory).toMatch(/\bread\b/);
-				expect(inventory?.includes("video_read")).toBe(enableVideo);
+				expect(inventory?.includes("video_read")).toBe(true);
 			} finally {
 				await session.dispose();
 			}
