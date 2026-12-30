@@ -382,3 +382,117 @@ describe("temporary bottom chrome activation on unstable frames", () => {
 		}
 	});
 });
+
+describe("temporary bottom chrome exit with a compensating header height change", () => {
+	it("preserves transcript rows when the header grows as the chrome tail shrinks", async () => {
+		const term = new Host(120, 24, HERDR);
+		const tui = new TUI(term, undefined, { widthSettleMs: 0 });
+		let headerHeight = 14;
+		const header = {
+			invalidate() {},
+			render: () => Array.from({ length: headerHeight }, (_, index) => `[header-${index}]`),
+		};
+		const chat = new Container();
+		const expected: string[] = [];
+		const addRow = (index: number) => {
+			const marker = `[b-${index}]`;
+			expected.push(marker);
+			chat.addChild({
+				moveToTranscriptTail() {},
+				isTranscriptSettled: () => true,
+				invalidate() {},
+				render: () => [`b-top-${index}`, marker, `b-bot-${index}`],
+			});
+		};
+		const status = { render: () => ["[status]"], invalidate() {} };
+		const editor = {
+			height: 2,
+			render: () => Array.from({ length: editor.height }, (_, index) => `[editor-${index}]`),
+			invalidate() {},
+		};
+		tui.addChild(header);
+		tui.addChild(chat);
+		tui.addChild(status);
+		tui.addChild(editor);
+		tui.setViewportAnchorComponent(chat);
+		tui.setBottomPinnedComponent(status);
+		tui.setViewportOutputSource({ identity: "chat", revision: 0n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			// Opening the selector reserves bottom rows and shrinks the header,
+			// while the transcript fills in behind it.
+			headerHeight = 4;
+			editor.height = 14;
+			tui.setTemporaryBottomChrome(true);
+			tui.requestRender();
+			await term.waitForRender();
+			for (let index = 0; index < 12; index++) addRow(index);
+			tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+			tui.requestRender();
+			await term.waitForRender();
+			await term.waitForRender();
+			// Closing the selector grows the header back by the same amount the
+			// chrome tail shrinks, leaving the frame length unchanged.
+			headerHeight = 14;
+			editor.height = 4;
+			tui.setTemporaryBottomChrome(false);
+			tui.requestRender();
+			await term.waitForRender();
+			await term.waitForRender();
+			const lines = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
+			expectMarkersOnceInOrder(lines, expected);
+		} finally {
+			tui.stop();
+		}
+	});
+});
+describe("temporary bottom chrome stop with an unsettled child preview", () => {
+	it("does not commit live preview rows when stop flushes a tall pinned suffix", async () => {
+		const term = new Host(120, 24, HERDR);
+		const tui = new TUI(term, undefined, { widthSettleMs: 0 });
+		const chat = new Container();
+		for (let index = 0; index < 10; index++) {
+			chat.addChild({
+				moveToTranscriptTail() {},
+				isTranscriptSettled: () => true,
+				invalidate() {},
+				render: () => [`b-top-${index}`, `[b-${index}]`, `b-bot-${index}`],
+			});
+		}
+		const live = {
+			moveToTranscriptTail() {},
+			isTranscriptSettled: () => false,
+			invalidate() {},
+			render: () => Array.from({ length: 6 }, (_, index) => `preview-${index}`),
+		};
+		const status = { render: () => ["[status]"], invalidate() {} };
+		const editor = {
+			height: 2,
+			render: () => Array.from({ length: editor.height }, (_, index) => `[editor-${index}]`),
+			invalidate() {},
+		};
+		tui.addChild(chat);
+		tui.addChild(live);
+		tui.addChild(status);
+		tui.addChild(editor);
+		tui.setViewportAnchorComponent(chat);
+		tui.setBottomPinnedComponent(status);
+		tui.setViewportOutputSource({ identity: "chat", revision: 0n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			editor.height = 24;
+			tui.setTemporaryBottomChrome(true);
+			tui.requestRender();
+			await term.waitForRender();
+			await term.waitForRender();
+			tui.stop();
+			await term.flush();
+			const lines = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
+			expect(lines.filter(line => line.startsWith("preview-"))).toEqual([]);
+		} finally {
+			if (tui.isRunning) tui.stop();
+		}
+	});
+});
