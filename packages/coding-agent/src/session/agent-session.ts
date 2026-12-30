@@ -1242,6 +1242,7 @@ export type AgentSessionEvent =
 	| { type: "subagent_steer_message"; message: CustomMessage }
 	| { type: "notice"; level: "info" | "warning" | "error"; message: string; source?: string }
 	| { type: "thinking_level_changed"; thinkingLevel: ThinkingLevel | undefined }
+	| { type: "model_changed"; model: string | null }
 	| { type: "goal_updated"; goal: Goal | null; state?: GoalModeState };
 
 export type QueuedInputDelivery = "steer" | "followUp";
@@ -36344,6 +36345,7 @@ export class AgentSession {
 	#setAgentModelWithReasoningContext(model: Model | undefined): void {
 		this.#cancelPendingSessionRecap();
 		this.#reasoningControlContextGeneration++;
+		const previousModel = this.model;
 		this.agent.setModel(model);
 		// Publish the model-scoped tool synchronously, including temporary overrides and rollbacks.
 		if (this.#videoToolChangesFor(model)) {
@@ -36352,6 +36354,13 @@ export class AgentSession {
 				.filter((tool): tool is AgentTool => !!tool);
 			this.#setGuardedAgentTools(tools);
 			this.#invalidateDiscoveryCaches();
+		}
+		const identityChanged =
+			previousModel === undefined
+				? model !== undefined
+				: model === undefined || !modelsAreEqual(previousModel, model);
+		if (identityChanged) {
+			this.#emit({ type: "model_changed", model: model ? `${model.provider}/${model.id}` : null });
 		}
 	}
 
@@ -42162,17 +42171,19 @@ export class AgentSession {
 		message: string;
 		awaitReply?: boolean;
 		signal?: AbortSignal;
-	}): Promise<{ replyText: string | null }> {
+		toolCallId?: string;
+	}): Promise<{ replyText: string | null; incomingObservationId: string; replyObservationId?: string }> {
 		this.#assertExternalSessionIngress();
 		const awaitReply = args.awaitReply !== false;
 		const incomingTimestamp = Date.now();
 		const incomingObservationId = crypto.randomUUID();
+		const toolCallDetails = args.toolCallId === undefined ? {} : { toolCallId: args.toolCallId };
 		const incomingRecord = {
 			role: "custom",
 			customType: "irc:incoming",
 			content: frameUntrustedIrcInbound(args.from, args.message),
 			display: true,
-			details: { observationId: incomingObservationId, from: args.from, message: args.message },
+			details: { observationId: incomingObservationId, from: args.from, message: args.message, ...toolCallDetails },
 			attribution: "agent",
 			timestamp: incomingTimestamp,
 		} satisfies CustomMessage;
@@ -42185,6 +42196,7 @@ export class AgentSession {
 				body: args.message,
 				kind: "message",
 				timestamp: incomingTimestamp,
+				...(args.toolCallId !== undefined ? { toolCallId: args.toolCallId } : {}),
 			});
 		};
 
@@ -42197,7 +42209,7 @@ export class AgentSession {
 				snapshotClearRootId: this.sessionManager.getContextClearRootId(),
 			});
 			announceIncoming();
-			return { replyText: null };
+			return { replyText: null, incomingObservationId };
 		}
 
 		const incomingPrompt = prompt.render(ircIncomingTemplate, {
@@ -42230,7 +42242,7 @@ export class AgentSession {
 				customType: "irc:autoreply",
 				content: `[IRC you → \`${args.from}\` (auto)]\n\n${replyText}`,
 				display: true,
-				details: { observationId: replyObservationId, to: args.from, reply: replyText },
+				details: { observationId: replyObservationId, to: args.from, reply: replyText, ...toolCallDetails },
 				attribution: "agent",
 				timestamp: Date.now(),
 			} satisfies CustomMessage;
@@ -42252,9 +42264,10 @@ export class AgentSession {
 				body: replyText,
 				kind: "reply",
 				timestamp: replyRecord.timestamp,
+				...(args.toolCallId !== undefined ? { toolCallId: args.toolCallId } : {}),
 			});
 
-			return { replyText };
+			return { replyText, incomingObservationId, replyObservationId };
 		} finally {
 			if (rosterClaim) this.#releaseIrcRosterClaim(rosterClaim.token, rosterClaim.epoch);
 		}
@@ -42273,6 +42286,7 @@ export class AgentSession {
 		body: string;
 		kind: "message" | "reply";
 		timestamp: number;
+		toolCallId?: string;
 	}): void {
 		const registry = this.#agentRegistry;
 		if (!registry) return;
@@ -42293,6 +42307,7 @@ export class AgentSession {
 				to: args.to,
 				body: args.body,
 				kind: args.kind,
+				...(args.toolCallId !== undefined ? { toolCallId: args.toolCallId } : {}),
 			},
 			attribution: "agent",
 			timestamp: args.timestamp,

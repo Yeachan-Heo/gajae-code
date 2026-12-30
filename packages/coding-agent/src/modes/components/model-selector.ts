@@ -23,7 +23,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@gajae-code/tui";
-import { sanitizeDisplayLine, sanitizeText } from "@gajae-code/utils";
+import { sanitizeDisplayLine } from "@gajae-code/utils";
 import {
 	type AutoroutingProviderOrderHint,
 	type AutoroutingSetup,
@@ -390,11 +390,11 @@ const STATIC_PROVIDER_TABS: ProviderTabState[] = [
 ];
 
 function formatProviderTabLabel(providerId: string): string {
-	return providerId.replace(/[-_]+/g, " ").toUpperCase();
+	return sanitizeDisplayLine(providerId.replace(/[-_]+/g, " ").toUpperCase());
 }
 
 function createProviderTab(providerId: string, label = formatProviderTabLabel(providerId)): ProviderTabState {
-	return { id: providerId, label, providerId };
+	return { id: providerId, label: sanitizeDisplayLine(label), providerId };
 }
 
 type ModelSelectorViewMode = "presets" | "models" | "smart-routing";
@@ -1450,11 +1450,13 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#providerTabLabel(providerId: string): string {
-		return this.#modelRegistry.getProviderDisplayName?.(providerId) ?? formatProviderTabLabel(providerId);
+		const displayName = this.#modelRegistry.getProviderDisplayName?.(providerId);
+		return sanitizeDisplayLine(displayName ?? formatProviderTabLabel(providerId));
 	}
 
 	#providerRowPrefix(providerId: string): string {
-		return this.#modelRegistry.getProviderDisplayName?.(providerId) ?? providerId;
+		const displayName = this.#modelRegistry.getProviderDisplayName?.(providerId);
+		return sanitizeDisplayLine(displayName ?? providerId);
 	}
 
 	#buildProviderTabs(models: readonly ModelItem[] = this.#allModels): void {
@@ -1769,7 +1771,7 @@ export class ModelSelectorComponent extends Container {
 
 	#renderSearchLine(width: number, active: boolean): string[] {
 		if (active) return this.#searchInput.render(width).map(line => truncateToWidth(line, width));
-		const value = sanitizeText(this.#searchInput.getValue()).replace(/\s+/g, " ");
+		const value = sanitizeDisplayLine(this.#searchInput.getValue()).replace(/\s+/g, " ");
 		return [truncateToWidth(`${theme.fg("dim", "> ")}${value}`, width)];
 	}
 
@@ -1885,7 +1887,10 @@ export class ModelSelectorComponent extends Container {
 					`${model.contextWindow} ctx · ${model.maxTokens} out · $/1M ${model.cost?.input ?? "?"} in / ${model.cost?.output ?? "?"} out`;
 				if (height < 4) {
 					const compact = (model: Model, title: string) => {
-						const name = truncateToWidth(sanitizeText(modelIdentity(model)), Math.max(8, Math.floor(width / 3)));
+						const name = truncateToWidth(
+							sanitizeDisplayLine(modelIdentity(model)),
+							Math.max(8, Math.floor(width / 3)),
+						);
 						return `${title}: ${name} · ${summary(model)}`;
 					};
 					const cursor = height === 2 && !this.#browseFocused ? theme.fg("accent", `${modelCursor()} `) : "";
@@ -1897,7 +1902,7 @@ export class ModelSelectorComponent extends Container {
 				}
 				return [
 					lines[0],
-					theme.fg("muted", `Pinned comparison: ${sanitizeText(modelIdentity(this.#pinnedCompare))}`),
+					theme.fg("muted", `Pinned comparison: ${sanitizeDisplayLine(modelIdentity(this.#pinnedCompare))}`),
 					`Pinned: ${summary(this.#pinnedCompare)}`,
 					`Current: ${summary(selected)}`,
 				];
@@ -3461,8 +3466,8 @@ export class ModelSelectorComponent extends Container {
 		maxWidth = ROLE_BINDING_MAX_WIDTH,
 		color?: ThemeColor,
 	): string {
-		const provider = sanitizeText(model.provider).replace(/\s+/g, " ").trim();
-		const id = sanitizeText(model.id).replace(/\s+/g, " ").trim();
+		const provider = sanitizeDisplayLine(model.provider).replace(/\s+/g, " ").trim();
+		const id = sanitizeDisplayLine(model.id).replace(/\s+/g, " ").trim();
 		let label = color ? theme.fg("dim", `${provider}/`) + theme.fg(color, id) : `${provider}/${id}`;
 		if (thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit) {
 			const effort = `(${getThinkingLevelMetadata(thinkingLevel, model).label})`;
@@ -3480,7 +3485,7 @@ export class ModelSelectorComponent extends Container {
 				const savedLevel = view.savedThinkingLevel ?? ThinkingLevel.Inherit;
 				return `${prefix}: ${getThinkingLevelMetadata(savedLevel, view.savedModel).label}`;
 			}
-			const savedSelector = `${sanitizeText(view.savedModel.provider)}/${sanitizeText(view.savedModel.id)}`;
+			const savedSelector = `${sanitizeDisplayLine(view.savedModel.provider)}/${sanitizeDisplayLine(view.savedModel.id)}`;
 			if (view.savedThinkingLevel !== undefined) {
 				return `${prefix}: ${savedSelector} (${getThinkingLevelMetadata(view.savedThinkingLevel, view.savedModel).label})`;
 			}
@@ -3494,8 +3499,8 @@ export class ModelSelectorComponent extends Container {
 	#formatDefaultRoleLabel(view: DefaultModelRoleView, maxWidth: number, color?: ThemeColor): string | undefined {
 		const model = view.displayModel;
 		if (!model) return undefined;
-		const provider = sanitizeText(model.provider).replace(/\s+/g, " ").trim();
-		const id = sanitizeText(model.id).replace(/\s+/g, " ").trim();
+		const provider = sanitizeDisplayLine(model.provider).replace(/\s+/g, " ").trim();
+		const id = sanitizeDisplayLine(model.id).replace(/\s+/g, " ").trim();
 		let label = color ? theme.fg("dim", `${provider}/`) + theme.fg(color, id) : `${provider}/${id}`;
 		const details: string[] = [];
 		const thinkingLevel = view.displayThinkingLevel;
@@ -4175,15 +4180,20 @@ export class ModelSelectorComponent extends Container {
 			const billingLabel = this.#billingPathForModel(item.model)?.label;
 			if (billingLabel) roleBadgeTokens.push(theme.fg("warning", `[${billingLabel}]`));
 			const badgeText = roleBadgeTokens.length > 0 ? ` ${roleBadgeTokens.join(" ")}` : "";
+			const displayId = sanitizeDisplayLine(item.id);
+			const displayProvider = sanitizeDisplayLine(item.model.provider);
+			const displayModelId = sanitizeDisplayLine(item.model.id);
+			const displayProviderPrefix = sanitizeDisplayLine(this.#providerRowPrefix(providerItem?.provider ?? ""));
+			const displayProviderItemId = sanitizeDisplayLine(providerItem?.id ?? item.id);
 
 			let line = "";
 			if (providerDim.dimmed) {
 				const prefix = isSelected ? theme.fg("accent", `${modelCursor()} `) : "  ";
 				let content = isCanonicalTab
-					? `${item.id} [${canonicalItem?.variantCount ?? 0}] -> ${item.model.provider}/${item.model.id}${badgeText}`
+					? `${displayId} [${canonicalItem?.variantCount ?? 0}] -> ${displayProvider}/${displayModelId}${badgeText}`
 					: showProvider
-						? `${this.#providerRowPrefix(providerItem?.provider ?? "")}/${providerItem?.id ?? item.id}${badgeText}`
-						: `${item.id}${badgeText}`;
+						? `${displayProviderPrefix}/${displayProviderItemId}${badgeText}`
+						: `${displayId}${badgeText}`;
 				if (this.#currentModel && modelsAreEqual(this.#currentModel, item.model)) content += " · current";
 				if (this.#pinnedCompare && modelsAreEqual(this.#pinnedCompare, item.model)) content += " · pinned";
 				if (providerDim.checking) content += " …";
@@ -4192,25 +4202,25 @@ export class ModelSelectorComponent extends Container {
 				const prefix = theme.fg("accent", `${modelCursor()} `);
 				if (isCanonicalTab) {
 					const variants = theme.fg("dim", ` [${canonicalItem?.variantCount ?? 0}]`);
-					const backing = theme.fg("dim", ` -> ${item.model.provider}/${item.model.id}`);
-					line = `${prefix}${theme.fg("accent", item.id)}${variants}${backing}${badgeText}`;
+					const backing = theme.fg("dim", ` -> ${displayProvider}/${displayModelId}`);
+					line = `${prefix}${theme.fg("accent", displayId)}${variants}${backing}${badgeText}`;
 				} else if (showProvider) {
-					const providerPrefix = theme.fg("dim", `${this.#providerRowPrefix(providerItem?.provider ?? "")}/`);
-					line = `${prefix}${providerPrefix}${theme.fg("accent", providerItem?.id ?? item.id)}${badgeText}`;
+					const providerPrefix = theme.fg("dim", `${displayProviderPrefix}/`);
+					line = `${prefix}${providerPrefix}${theme.fg("accent", displayProviderItemId)}${badgeText}`;
 				} else {
-					line = `${prefix}${theme.fg("accent", item.id)}${badgeText}`;
+					line = `${prefix}${theme.fg("accent", displayId)}${badgeText}`;
 				}
 			} else {
 				const prefix = "  ";
 				if (isCanonicalTab) {
 					const variants = theme.fg("dim", ` [${canonicalItem?.variantCount ?? 0}]`);
-					const backing = theme.fg("dim", ` -> ${item.model.provider}/${item.model.id}`);
-					line = `${prefix}${item.id}${variants}${backing}${badgeText}`;
+					const backing = theme.fg("dim", ` -> ${displayProvider}/${displayModelId}`);
+					line = `${prefix}${displayId}${variants}${backing}${badgeText}`;
 				} else if (showProvider) {
-					const providerPrefix = theme.fg("dim", `${this.#providerRowPrefix(providerItem?.provider ?? "")}/`);
-					line = `${prefix}${providerPrefix}${providerItem?.id ?? item.id}${badgeText}`;
+					const providerPrefix = theme.fg("dim", `${displayProviderPrefix}/`);
+					line = `${prefix}${providerPrefix}${displayProviderItemId}${badgeText}`;
 				} else {
-					line = `${prefix}${item.id}${badgeText}`;
+					line = `${prefix}${displayId}${badgeText}`;
 				}
 			}
 
@@ -4283,9 +4293,9 @@ export class ModelSelectorComponent extends Container {
 	#appendModelDetailLines(selected: ModelItem | CanonicalModelItem, isCanonicalTab: boolean): void {
 		this.#listContainer.addChild(new Spacer(1));
 		const suffix = isCanonicalTab
-			? ` (${selected.model.provider}/${selected.model.id}, ${(selected as CanonicalModelItem).variantCount} variants)`
+			? ` (${sanitizeDisplayLine(selected.model.provider)}/${sanitizeDisplayLine(selected.model.id)}, ${(selected as CanonicalModelItem).variantCount} variants)`
 			: "";
-		const detail = `  Model Name: ${sanitizeText(selected.model.name)}${suffix}`;
+		const detail = `  Model Name: ${sanitizeDisplayLine(selected.model.name)}${suffix}`;
 		this.#listContainer.addChild({
 			invalidate() {},
 			render: width => [theme.fg("muted", truncateToWidth(detail, width))],
@@ -4328,7 +4338,9 @@ export class ModelSelectorComponent extends Container {
 		}
 		if (this.#pinnedCompare) {
 			const pinned = this.#pinnedCompare;
-			addDetailLine(`  Pinned comparison: ${sanitizeText(modelIdentity(pinned)).replace(/\s+/g, " ").trim()}`);
+			addDetailLine(
+				`  Pinned comparison: ${sanitizeDisplayLine(modelIdentity(pinned)).replace(/\s+/g, " ").trim()}`,
+			);
 			addDetailLine(`  Pinned ${costSummary(pinned)}`);
 			addDetailLine(
 				`  Pinned context ${detailNumber(pinned.contextWindow)} · max output ${detailNumber(pinned.maxTokens)} · Session ${formatRate(pinned)}`,
@@ -4338,7 +4350,9 @@ export class ModelSelectorComponent extends Container {
 
 	#renderActionMenu(item: ModelItem | CanonicalModelItem): void {
 		this.#listContainer.addChild(new Spacer(1));
-		this.#listContainer.addChild(new Text(theme.fg("muted", `  Action for: ${item.model.id}`), 0, 0));
+		this.#listContainer.addChild(
+			new Text(theme.fg("muted", `  Action for: ${sanitizeDisplayLine(item.model.id)}`), 0, 0),
+		);
 		if (getMiniMaxThinkingMode(item.model) === "always-on") {
 			this.#listContainer.addChild(
 				new Text(theme.fg("muted", "  Reasoning: always on; effort control is unsupported"), 0, 0),
@@ -4418,7 +4432,7 @@ export class ModelSelectorComponent extends Container {
 		if (assigned) return this.#formatAssignedModelLabel(assigned.model, assigned.thinkingLevel, maxWidth, color);
 		// Configured selectors are permissively validated, so bound and sanitize the raw
 		// value before it reaches the terminal.
-		const displayed = truncateToWidth(sanitizeText(head).replace(/\s+/g, " ").trim(), maxWidth);
+		const displayed = truncateToWidth(sanitizeDisplayLine(head).replace(/\s+/g, " ").trim(), maxWidth);
 		return `${displayed} (unavailable)`;
 	}
 
