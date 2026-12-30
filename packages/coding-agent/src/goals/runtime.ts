@@ -13,6 +13,12 @@ export interface GoalRuntimeHost {
 	assertCanActivate?(operation: "create" | "replace" | "resume", provenance?: Goal["provenance"]): Promise<void>;
 	/** Owning session identity used to reject async mutations after a session switch. */
 	getOwnership?(): string | undefined;
+	/**
+	 * Monotonic human-stop generation, advanced synchronously when a human stop is admitted.
+	 * Goal activations recheck it immediately before publishing state so a stop admitted while
+	 * admission was awaiting cannot leave a newer goal active outside its cancellation fence.
+	 */
+	getStopGeneration?(): number;
 	canContinue?(): boolean | Promise<boolean>;
 	getState(): GoalModeState | undefined;
 	setState(state: GoalModeState | undefined): void;
@@ -321,6 +327,13 @@ export class GoalRuntime {
 		await this.#withAccounting(() => this.#flushUsageLocked(currentUsage));
 	}
 
+	#activationChanged(ownership: string | undefined, stopGeneration: number | undefined): boolean {
+		return (
+			(ownership !== undefined && this.#host.getOwnership?.() !== ownership) ||
+			(stopGeneration !== undefined && this.#host.getStopGeneration?.() !== stopGeneration)
+		);
+	}
+
 	#createGoalState(input: { objective: string; provenance?: Goal["provenance"] }): GoalModeState {
 		const now = this.#now();
 		const goal: Goal = {
@@ -340,8 +353,9 @@ export class GoalRuntime {
 		const objective = validateGoalObjective(input.objective, "create");
 		return await this.#withAccounting(async () => {
 			const ownership = this.#host.getOwnership?.();
+			const stopGeneration = this.#host.getStopGeneration?.();
 			await this.#host.assertCanActivate?.("create", input.provenance ?? { source: "user" });
-			if (ownership !== undefined && this.#host.getOwnership?.() !== ownership) {
+			if (this.#activationChanged(ownership, stopGeneration)) {
 				throw new Error("Goal creation ownership changed before activation could be committed.");
 			}
 			const existing = this.#getStateClone();
@@ -360,26 +374,38 @@ export class GoalRuntime {
 		const objective = validateGoalObjective(input.objective, "replace");
 		return await this.#withAccounting(async () => {
 			const ownership = this.#host.getOwnership?.();
+			const stopGeneration = this.#host.getStopGeneration?.();
 			const state = this.#getStateClone();
 			await this.#host.assertCanActivate?.("replace", { source: "user" });
-			if (ownership !== undefined && this.#host.getOwnership?.() !== ownership) {
+			if (this.#activationChanged(ownership, stopGeneration)) {
 				throw new Error("Goal replacement ownership changed before activation could be committed.");
 			}
 			if (!state?.enabled || !isAccountingStatus(state.goal)) {
 				throw new Error("cannot replace goal because no goal is active");
 			}
-			const current = this.#getStateClone();
-			if (
-				!current?.goal ||
-				current.goal.id !== state.goal.id ||
-				current.goal.status !== state.goal.status ||
-				current.enabled !== state.enabled ||
-				current.mode !== state.mode ||
-				current.reason !== state.reason
-			) {
+			const assertStateUnchanged = () => {
+				const current = this.#getStateClone();
+				if (
+					!current?.goal ||
+					current.goal.id !== state.goal.id ||
+					current.goal.status !== state.goal.status ||
+					current.enabled !== state.enabled ||
+					current.mode !== state.mode ||
+					current.reason !== state.reason
+				) {
+					throw new Error("Goal replacement ownership changed before activation could be committed.");
+				}
+			};
+			assertStateUnchanged();
+			await this.#flushUsageLocked();
+			// Human-stop admission and accounting flushes both yield. Recheck the sync
+			// stop generation and captured goal identity immediately before the
+			// synchronous state publication so a stop that admitted while replacement
+			// waited cannot be followed by a newer active goal outside its fence.
+			if (this.#activationChanged(ownership, stopGeneration)) {
 				throw new Error("Goal replacement ownership changed before activation could be committed.");
 			}
-			await this.#flushUsageLocked();
+			assertStateUnchanged();
 			const next = this.#createGoalState({ objective, provenance: { source: "user" } });
 			this.#markActiveAccounting(next.goal);
 			await this.#commitState(next, { persist: "goal" });
@@ -390,13 +416,14 @@ export class GoalRuntime {
 	async resumeGoal(): Promise<GoalModeState> {
 		return await this.#withAccounting(async () => {
 			const ownership = this.#host.getOwnership?.();
+			const stopGeneration = this.#host.getStopGeneration?.();
 			const state = this.#getStateClone();
 			await this.#host.assertCanActivate?.("resume", state?.goal?.provenance);
 			if (!state?.goal) throw new Error("No paused goal.");
 			if (state.goal.status === "complete") throw new Error("Goal is already complete.");
 			const current = this.#getStateClone();
 			if (
-				(ownership !== undefined && this.#host.getOwnership?.() !== ownership) ||
+				this.#activationChanged(ownership, stopGeneration) ||
 				!current?.goal ||
 				current.goal.id !== state.goal.id ||
 				current.goal.status !== state.goal.status ||

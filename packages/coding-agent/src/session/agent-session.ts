@@ -9138,6 +9138,7 @@ export class AgentSession {
 				if (held) throw new Error("This run is held. Confirm /goal drop --force interactively to abandon it.");
 			},
 			getOwnership: () => `${this.sessionManager.getCwd()}\0${this.sessionManager.getSessionId()}`,
+			getStopGeneration: () => this.#humanGoalStopGeneration,
 
 			canContinue: async () => !(await this.#goalContinuationHeld()),
 			getState: () => this.#goalModeState,

@@ -86,6 +86,50 @@ function getCompactionGate(): CompactionGate {
 	return gate;
 }
 
+const goalUpdateGateStoreKey = "__gjcHumanStopGoalUpdateGate";
+type GoalUpdateGate = {
+	armed: boolean;
+	entered?: PromiseWithResolvers<void>;
+	release?: PromiseWithResolvers<void>;
+};
+function getGoalUpdateGate(): GoalUpdateGate {
+	const globalWithGate = globalThis as typeof globalThis & { [goalUpdateGateStoreKey]?: GoalUpdateGate };
+	let gate = globalWithGate[goalUpdateGateStoreKey];
+	if (!gate) {
+		gate = { armed: false };
+		globalWithGate[goalUpdateGateStoreKey] = gate;
+	}
+	return gate;
+}
+
+async function loadGoalUpdateGateExtension(
+	cwd: string,
+	sessionManager: SessionManager,
+	modelRegistry: ModelRegistry,
+): Promise<ExtensionRunner> {
+	const gate = getGoalUpdateGate();
+	gate.armed = false;
+	gate.entered = undefined;
+	gate.release = undefined;
+	const extensionPath = path.join(cwd, "goal-update-gate-extension.ts");
+	await Bun.write(
+		extensionPath,
+		[
+			"export default function(pi) {",
+			'\tpi.on("goal_updated", async () => {',
+			`\t\tconst gate = globalThis.${goalUpdateGateStoreKey};`,
+			"\t\tif (!gate?.armed) return;",
+			"\t\tgate.armed = false;",
+			"\t\tgate.entered?.resolve();",
+			"\t\tif (gate.release) await gate.release.promise;",
+			"\t});",
+			"}",
+		].join("\n"),
+	);
+	const loaded = await loadExtensions([extensionPath], cwd);
+	return new ExtensionRunner(loaded.extensions, loaded.runtime, cwd, sessionManager, modelRegistry);
+}
+
 async function loadCompactionGateExtension(
 	cwd: string,
 	sessionManager: SessionManager,
@@ -165,6 +209,7 @@ async function harness(
 		goal?: "user" | "none";
 		preAdmissionArtifactSpill?: boolean;
 		compactionGate?: boolean;
+		goalUpdateGate?: boolean;
 	},
 ): Promise<UltragoalHumanStopHarness> {
 	const root = TempDir.createSync("@gjc-human-stop-");
@@ -220,7 +265,9 @@ async function harness(
 	const registry = new ModelRegistry(auth);
 	const extensionRunner = options?.compactionGate
 		? await loadCompactionGateExtension(root.path(), manager, registry)
-		: undefined;
+		: options?.goalUpdateGate
+			? await loadGoalUpdateGateExtension(root.path(), manager, registry)
+			: undefined;
 	const session = new AgentSession({
 		agent,
 		sessionManager: manager,
@@ -617,6 +664,53 @@ describe("human-authoritative Ultragoal stop", () => {
 		} finally {
 			await restarted.dispose();
 		}
+	});
+
+	test("human stop rejects a goal replacement admitted before the stop instead of leaving the newer goal active", async () => {
+		const h = await harness("steer", false, true, { goal: "user", goalUpdateGate: true });
+		const originalStats = h.session.getSessionStats();
+		vi.spyOn(h.session, "getSessionStats").mockReturnValue({
+			...originalStats,
+			tokens: { ...originalStats.tokens, input: originalStats.tokens.input + 50 },
+		});
+		// Seed a turn baseline so the replacement's usage flush yields a goal_updated
+		// emission after activation admission has already passed.
+		h.session.goalRuntime.onTurnStart("replacement-turn", {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+		});
+		const goalUpdateGate = getGoalUpdateGate();
+		goalUpdateGate.entered = Promise.withResolvers<void>();
+		goalUpdateGate.release = Promise.withResolvers<void>();
+		goalUpdateGate.armed = true;
+
+		const stopWriteEntered = Promise.withResolvers<void>();
+		const stopWriteRelease = Promise.withResolvers<void>();
+		let stopWriteGated = false;
+		const write = stateWriter.writeJsonAtomic;
+		vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (!stopWriteGated && path.basename(String(args[0])) === "stopped-history.json") {
+				stopWriteGated = true;
+				stopWriteEntered.resolve();
+				await stopWriteRelease.promise;
+			}
+			return write(...args);
+		});
+
+		const replacing = h.session.goalRuntime.replaceGoal({ objective: "Replacement goal" });
+		await goalUpdateGate.entered.promise;
+		const stopping = h.stop();
+		await stopWriteEntered.promise;
+		goalUpdateGate.release.resolve();
+
+		await expect(replacing).rejects.toThrow("Goal replacement ownership changed");
+		stopWriteRelease.resolve();
+		await stopping;
+		expect(stopWriteGated).toBe(true);
+		expect(h.session.getGoalModeState()).toBeUndefined();
+		expect(await h.session.goalRuntime.buildContinuationPromptIfAllowed()).toBeUndefined();
 	});
 
 	for (const unfinished of ["plan", "request"] as const) {
