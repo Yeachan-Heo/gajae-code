@@ -1960,6 +1960,19 @@ test("a same-ID hard-link refusal preserves the catalog row and delivery receipt
 	};
 	expect(saved.sessions.some(session => session.id === sessionId)).toBe(true);
 	expect(saved.pendingDeletes?.map(deletion => deletion.id)).toEqual([sessionId]);
+
+	// Losing the private path after refusal is not proof that cleanup succeeded.
+	await fs.unlink(file);
+	const spill = `${file}.spill.capture-unapproved`;
+	await Bun.write(spill, "preserve");
+	await expect(h.call("session.delete", { sessionId })).rejects.toThrow("cleanup is pending");
+	await h.close();
+	await h.restart();
+	const replayed = (await Bun.file(catalogPath).json()) as typeof saved;
+	expect(replayed.pendingDeletes?.map(deletion => deletion.id)).toEqual([sessionId]);
+	expect(replayed.sessions.some(session => session.id === sessionId)).toBe(true);
+	expect(await Bun.file(spill).text()).toBe("preserve");
+	expect(await Bun.file(extraLink).text()).toBe(transcript);
 });
 
 test("an explicit desktop deletion refuses a same-ID append made after the host freshness check", async () => {

@@ -2562,6 +2562,14 @@ export class DesktopHost {
 		if (deletion.sessionId) identities.add(deletion.sessionId);
 		this.#deletedTranscripts.set(resolved, identities);
 	}
+	#resumePendingCleanup(deletion: PendingSessionDeletion, sessionId: string): Promise<void> {
+		// An explicit delete can remove the transcript before it finishes the artifact tree.
+		// A fresh absent-path delete could capture unrelated files, so keep the intent instead.
+		if (deletion.scope !== "managed")
+			throw new Error("Private session cleanup is pending. Its catalog entry was retained.");
+		return resumeMissingManagedSessionDeletion(this.#sessionPath(deletion.file, deletion.scope), sessionId);
+	}
+
 	/** Replays interrupted deletions before any listing can hide a surviving transcript. */
 	async #replayPendingDeletions(): Promise<void> {
 		const pending = [...(this.#catalog.pendingDeletes ?? [])];
@@ -2623,9 +2631,7 @@ export class DesktopHost {
 			}
 			let deletionError: unknown;
 			try {
-				// An absent private transcript retains its former no-authority behavior. An absent
-				// managed transcript still asks the SDK to confirm cleanup, including resuming an
-				// approved deletion recorded before an interruption.
+				// Absence only authorizes recovery of a recorded plan, never a fresh deletion.
 				if (currentFingerprint !== undefined) {
 					await this.#deleteTranscript(
 						deletion.file,
@@ -2633,11 +2639,8 @@ export class DesktopHost {
 						expectedSessionId,
 						deletion.transcriptFingerprint,
 					);
-				} else if (deletion.scope === "managed") {
-					await resumeMissingManagedSessionDeletion(
-						this.#sessionPath(deletion.file, deletion.scope),
-						expectedSessionId,
-					);
+				} else {
+					await this.#resumePendingCleanup(deletion, expectedSessionId);
 				}
 			} catch (error) {
 				deletionError = error;
@@ -2720,13 +2723,12 @@ export class DesktopHost {
 			(current !== undefined && current !== deletion.transcriptFingerprint)
 		)
 			throw new Error("Transcript changed since deletion was requested");
-		// Losing an observed original during the initial request never grants new deletion
-		// authority. A retried managed deletion still asks the SDK to confirm cleanup when
-		// the transcript is absent; the SDK decides whether approved evidence allows it.
+		// A missing private transcript still needs confirmation that recorded cleanup finished.
 		const needsDelete =
 			current !== undefined ||
 			deletion.transcriptFingerprint === undefined ||
-			(!added && deletion.scope === "managed");
+			!added ||
+			deletion.scope !== "managed";
 		let deletionError: unknown;
 		try {
 			// A request that began absent keeps its managed cleanup contract across retries,
@@ -2747,11 +2749,8 @@ export class DesktopHost {
 					}
 					throw new Error(MISSING_TRANSCRIPT_IDENTITY);
 				}
-				if (current === undefined && deletion.scope === "managed") {
-					await resumeMissingManagedSessionDeletion(
-						this.#sessionPath(deletion.file, deletion.scope),
-						expectedSessionId,
-					);
+				if (current === undefined) {
+					await this.#resumePendingCleanup(deletion, expectedSessionId);
 				} else {
 					await this.#deleteTranscript(
 						deletion.file,
