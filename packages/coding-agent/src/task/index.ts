@@ -3112,22 +3112,30 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							this.#assertOwner();
 							throwIfAborted(signal);
 							const mergeResult = await mergeTaskBranches(repoRoot, branchEntries, this.#assertOwner, signal);
+							const restoreConflict = mergeResult.restoreConflict;
+							const preservedPart =
+								mergeResult.stashPreserved && !restoreConflict
+									? `\n\nStash entry preserved: ${mergeResult.stashPreserved.oid} (${mergeResult.stashPreserved.message}). Another stash entry owns the shared stack top; remove this entry manually only after verifying the restored changes.`
+									: "";
 							mergedBranchesForNestedPatches = new Set(
-								mergeResult.merged.filter(branchName => !mergeResult.failed.includes(branchName)),
+								restoreConflict
+									? []
+									: mergeResult.merged.filter(branchName => !mergeResult.failed.includes(branchName)),
 							);
-							changesApplied = mergeResult.failed.length === 0;
+							changesApplied = mergeResult.failed.length === 0 && !restoreConflict;
 							hadAnyChanges = changesApplied && mergeResult.merged.length > 0;
 
 							if (changesApplied) {
-								mergeSummary = hadAnyChanges
-									? `\n\nMerged ${mergeResult.merged.length} branch${mergeResult.merged.length === 1 ? "" : "es"}: ${mergeResult.merged.join(", ")}`
-									: "\n\nNo changes to apply.";
+								mergeSummary =
+									(hadAnyChanges
+										? `\n\nMerged ${mergeResult.merged.length} branch${mergeResult.merged.length === 1 ? "" : "es"}: ${mergeResult.merged.join(", ")}`
+										: "\n\nNo changes to apply.") + preservedPart;
 							} else {
 								const mergedPart =
 									mergeResult.merged.length > 0 ? `Merged: ${mergeResult.merged.join(", ")}.\n` : "";
 								const failedPart = `Failed: ${mergeResult.failed.join(", ")}.`;
 								const conflictPart = mergeResult.conflict ? `\nConflict: ${mergeResult.conflict}` : "";
-								mergeSummary = `\n\n<system-notification>Branch merge failed. ${mergedPart}${failedPart}${conflictPart}\nUnmerged branches remain for manual resolution.</system-notification>`;
+								mergeSummary = `\n\n<system-notification>Branch merge failed. ${mergedPart}${failedPart}${conflictPart}${preservedPart}\nUnmerged branches remain for manual resolution.</system-notification>`;
 							}
 						}
 

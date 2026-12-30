@@ -592,6 +592,10 @@ export interface MergeBranchResult {
 	merged: string[];
 	failed: string[];
 	conflict?: string;
+	/** Stash entry left on the shared stack for manual recovery. */
+	stashPreserved?: { oid: string; message: string };
+	/** Failure restoring this call's stashed changes; reported even beside another conflict. */
+	restoreConflict?: string;
 }
 
 /**
@@ -612,12 +616,15 @@ export async function mergeTaskBranches(
 	// Without this, cherry-pick refuses to run when uncommitted changes exist.
 	assertOwner?.();
 	throwIfAborted(signal);
-	const didStash =
+	const pushedStash =
 		assertOwner || signal
 			? await git.stash.push(repoRoot, "gjc-task-merge", { assertOwner, signal })
 			: await git.stash.push(repoRoot, "gjc-task-merge");
+	const stashEntry = pushedStash || undefined;
 
 	let conflictResult: MergeBranchResult | undefined;
+	let stashPreserved: { oid: string; message: string } | undefined;
+	let restoreConflict: string | undefined;
 
 	try {
 		for (const { branchName, commitSha } of branches) {
@@ -657,27 +664,51 @@ export async function mergeTaskBranches(
 			merged.push(branchName);
 		}
 	} finally {
-		if (didStash) {
+		if (stashEntry) {
 			try {
-				await git.stash.pop(repoRoot, { index: true });
-			} catch {
-				// Stash-pop conflicts mean the replayed changes clash with the user's
-				// uncommitted edits. Treat this as a merge failure so the caller preserves
-				// recovery branches instead of reporting success and deleting them.
-				logger.warn("Failed to restore stashed changes after task merge; stash entry preserved");
+				const restored = await git.stash.restoreOwned(repoRoot, stashEntry, { index: true });
+				if (restored.preserved) {
+					stashPreserved = restored.preserved;
+					logger.warn("Preserved task stash after merge; exclusive stack ownership not proven", {
+						stashOid: restored.preserved.oid,
+						message: restored.preserved.message,
+					});
+				}
+			} catch (err) {
+				// Restore conflicts mean the replayed changes clash with the user's
+				// uncommitted edits. Treat this as a merge failure, but never replace an
+				// existing partial-merge cancellation/conflict with only the restore error.
+				const detail =
+					err instanceof git.GitCommandError
+						? err.result.stderr.trim() || err.message
+						: err instanceof Error
+							? err.message
+							: String(err);
+				restoreConflict = `stash restore: cherry-picked changes conflict with uncommitted edits (${detail}). Run \`git stash apply --index ${stashEntry.oid}\` and resolve manually.`;
+				stashPreserved = { oid: stashEntry.oid, message: stashEntry.message };
+				logger.warn("Failed to restore stashed changes after task merge; stash entry preserved", {
+					error: detail,
+					stashOid: stashEntry?.oid,
+				});
 				if (!conflictResult) {
 					conflictResult = {
 						merged,
 						failed: merged,
-						conflict:
-							"stash pop: cherry-picked changes conflict with uncommitted edits. Run `git stash pop` and resolve manually.",
+						conflict: restoreConflict,
 					};
+				} else {
+					conflictResult.conflict = conflictResult.conflict
+						? `${conflictResult.conflict}\n${restoreConflict}`
+						: restoreConflict;
 				}
 			}
 		}
 	}
 
-	return conflictResult ?? { merged, failed };
+	const result: MergeBranchResult = conflictResult ?? { merged, failed };
+	if (restoreConflict) result.restoreConflict = restoreConflict;
+	if (stashPreserved) result.stashPreserved = stashPreserved;
+	return result;
 }
 
 /**

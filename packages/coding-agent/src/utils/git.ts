@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -102,6 +103,31 @@ export interface PatchOptions {
 export interface StashPushOptions {
 	readonly signal?: AbortSignal;
 	readonly assertOwner?: () => void;
+}
+
+/** Exact stash entry created by one call, proven by its unique message marker. */
+export interface StashEntry {
+	readonly oid: string;
+	readonly marker: string;
+	readonly message: string;
+}
+
+/** Recovery coordinates for a stash entry intentionally left on the shared stack. */
+export interface StashRecovery {
+	readonly oid: string;
+	readonly message: string;
+}
+
+export interface StashRestoreOptions {
+	readonly index?: boolean;
+	readonly signal?: AbortSignal;
+	readonly assertOwner?: () => void;
+}
+
+export interface StashRestoreResult {
+	readonly applied: boolean;
+	readonly dropped: boolean;
+	readonly preserved?: StashRecovery;
 }
 
 export interface RestoreOptions {
@@ -1677,24 +1703,82 @@ export const cherryPick = Object.assign(
 // API: stash
 // ════════════════════════════════════════════════════════════════════════════
 
+interface StashListEntry {
+	readonly oid: string;
+	readonly subject: string;
+}
+
+async function listStashEntries(cwd: string, signal?: AbortSignal): Promise<StashListEntry[]> {
+	const output = await tryText(cwd, ["stash", "list", "--format=%H%x00%s"], { readOnly: true, signal });
+	if (!output) return [];
+	return output.split("\n").flatMap(line => {
+		const separator = line.indexOf("\0");
+		if (separator <= 0) return [];
+		const oid = line.slice(0, separator).trim();
+		if (!oid) return [];
+		return [{ oid, subject: line.slice(separator + 1).trim() }];
+	});
+}
+
+async function stashSubject(cwd: string, oid: string, signal?: AbortSignal): Promise<string | undefined> {
+	const output = await tryText(cwd, ["show", "-s", "--format=%s", oid], { readOnly: true, signal });
+	return output?.trim() || undefined;
+}
+
 export const stash = {
-	/** Stash working tree + index changes. Returns true when git created a new stash entry. */
-	async push(cwd: string, message?: string, options: StashPushOptions = {}): Promise<boolean> {
+	/**
+	 * Stash working tree + index changes. Returns the created entry with its exact
+	 * oid and unique marker, or false when git created no new stash entry.
+	 */
+	async push(cwd: string, message?: string, options: StashPushOptions = {}): Promise<StashEntry | false> {
 		ensureAvailable();
 		const previousStash = await ref.resolve(cwd, "refs/stash");
 		options.assertOwner?.();
 		throwIfAborted(options.signal);
-		const args = ["stash", "push", "--include-untracked"];
-		if (message) args.push("-m", message);
+		const marker = `gjc-stash-owner:${randomUUID()}`;
+		const stashMessage = message ? `${message} ${marker}` : marker;
+		const args = ["stash", "push", "--include-untracked", "-m", stashMessage];
 		await runEffect(cwd, args);
-		const nextStash = await ref.resolve(cwd, "refs/stash");
-		return nextStash !== null && nextStash !== previousStash;
+		const entries = await listStashEntries(cwd);
+		const owned = entries.find(entry => entry.subject.includes(marker));
+		if (!owned || previousStash === owned.oid) return false;
+		return { oid: owned.oid, marker, message: stashMessage };
 	},
 	/** Pop the most recent stash entry, optionally restoring its staged state. */
 	async pop(cwd: string, options?: { index?: boolean }): Promise<void> {
 		const args = ["stash", "pop"];
 		if (options?.index) args.push("--index");
 		await runEffect(cwd, args);
+	},
+	/**
+	 * Restore one exact stash entry and delete it only if it is the
+	 * sole entry in the shared stack. A concurrent linked-worktree stash always stays untouched;
+	 * any remaining entry is reported for manual recovery instead of being dropped.
+	 */
+	async restoreOwned(cwd: string, entry: StashEntry, options: StashRestoreOptions = {}): Promise<StashRestoreResult> {
+		ensureAvailable();
+		options.assertOwner?.();
+		throwIfAborted(options.signal);
+		const subject = await stashSubject(cwd, entry.oid, options.signal);
+		if (!subject?.includes(entry.marker)) {
+			throw new Error(`Refusing to restore stash ${entry.oid}: ownership marker is missing.`);
+		}
+		const applyArgs = ["stash", "apply"];
+		if (options.index) applyArgs.push("--index");
+		applyArgs.push(entry.oid);
+		await runEffect(cwd, applyArgs, { signal: options.signal });
+		// Git stash drop only accepts a mutable reflog position. Never drop by
+		// position: retire a singleton with an OID CAS, otherwise keep history.
+		const listed = await runCommand(cwd, ["stash", "list", "-2", "--format=%H"], { readOnly: true });
+		const singleton = listed.exitCode === 0 && listed.stdout.trim() === entry.oid;
+		if (!singleton || !(await ref.tryDelete(cwd, "refs/stash", entry.oid))) {
+			return {
+				applied: true,
+				dropped: false,
+				preserved: { oid: entry.oid, message: entry.message },
+			};
+		}
+		return { applied: true, dropped: true };
 	},
 };
 

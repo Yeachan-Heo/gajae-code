@@ -260,6 +260,97 @@ describe("worktree isolation helpers", () => {
 		},
 	);
 
+	it.skipIf(process.platform === "win32")(
+		"effect capture: restores only the exact task stash and preserves a foreign linked-worktree stash that owns the stack top",
+		async () => {
+			const { baseBranch, repo } = await createGitRepo();
+			const taskBranch = "task/linked-stash-race";
+			await runGit(repo, ["checkout", "-b", taskBranch]);
+			await fs.writeFile(path.join(repo, "merged.txt"), "task change\n");
+			await runGit(repo, ["add", "merged.txt"]);
+			await runGit(repo, ["commit", "-m", "task change"]);
+			await runGit(repo, ["checkout", baseBranch]);
+			await fs.writeFile(path.join(repo, "staged.txt"), "user dirty change\n");
+
+			const linked = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-linked-stash-"));
+			tempDirs.push(linked);
+			await runGit(repo, ["worktree", "add", "--detach", linked, "HEAD"]);
+
+			const slow = await slowMatchingGit((command, cwd) => cwd === repo && command.includes("cherry-pick"));
+			try {
+				const merging = mergeTaskBranches(repo, [{ branchName: taskBranch, taskId: "linked-race" }]);
+				await slow.started;
+				await fs.writeFile(path.join(linked, "foreign.txt"), "foreign stash\n");
+				await runGit(linked, ["stash", "push", "--include-untracked", "-m", "foreign-linked-worktree"]);
+				const foreignStashOid = await runGit(linked, ["rev-parse", "refs/stash"]);
+				await slow.release();
+				const result = await merging;
+
+				expect(result.merged).toEqual([taskBranch]);
+				expect(result.failed).toEqual([]);
+				expect(result.restoreConflict).toBeUndefined();
+				const stashEntries = (await runGit(repo, ["stash", "list", "--format=%H %s"])).split("\n");
+				const ourEntries = stashEntries.filter(line => line.includes("gjc-task-merge"));
+				expect(ourEntries).toHaveLength(1);
+				const ourOid = ourEntries[0]!.split(" ")[0]!;
+				expect(stashEntries.some(line => line.startsWith(`${foreignStashOid} `))).toBe(true);
+				expect(result.stashPreserved?.oid).toBe(ourOid);
+				expect(result.stashPreserved?.message).toContain("gjc-task-merge");
+				expect(result.stashPreserved?.message).toContain("gjc-stash-owner:");
+
+				expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("task change\n");
+				expect(await fs.readFile(path.join(repo, "staged.txt"), "utf8")).toBe("user dirty change\n");
+				expect(await fs.readdir(repo)).not.toContain("foreign.txt");
+				expect(await runGit(linked, ["status", "--porcelain=v1"])).toBe("");
+			} finally {
+				await slow.release();
+			}
+		},
+	);
+
+	it("effect capture: reports a stash restore conflict beside a cancelled second cherry-pick and preserves the exact stash entry", async () => {
+		const { baseBranch, repo } = await createGitRepo();
+		await runGit(repo, ["checkout", "-b", "task/first"]);
+		await fs.writeFile(path.join(repo, "merged.txt"), "task branch change\n");
+		await fs.writeFile(path.join(repo, "first.txt"), "applied\n");
+		await runGit(repo, ["add", "merged.txt", "first.txt"]);
+		await runGit(repo, ["commit", "-m", "first task"]);
+		await runGit(repo, ["checkout", baseBranch]);
+		await runGit(repo, ["checkout", "-b", "task/second"]);
+		await fs.writeFile(path.join(repo, "second.txt"), "not applied\n");
+		await runGit(repo, ["add", "second.txt"]);
+		await runGit(repo, ["commit", "-m", "second task"]);
+		await runGit(repo, ["checkout", baseBranch]);
+		await fs.writeFile(path.join(repo, "merged.txt"), "local uncommitted\n");
+
+		const stop = new AbortController();
+		const result = await mergeTaskBranches(
+			repo,
+			[
+				{ branchName: "task/first", taskId: "first" },
+				{ branchName: "task/second", taskId: "second" },
+			],
+			() => {
+				if (fsSync.existsSync(path.join(repo, "first.txt"))) stop.abort();
+			},
+			stop.signal,
+		);
+
+		expect(result.merged).toEqual(["task/first"]);
+		expect(result.failed).toEqual(["task/second"]);
+		expect(result.conflict).toContain("Operation aborted after partial merge");
+		expect(result.conflict).toContain("stash restore");
+		expect(result.restoreConflict).toContain("stash restore");
+		const stashEntries = (await runGit(repo, ["stash", "list", "--format=%H %s"])).split("\n");
+		const ourEntries = stashEntries.filter(line => line.includes("gjc-task-merge"));
+		expect(ourEntries).toHaveLength(1);
+		const ourOid = ourEntries[0]!.split(" ")[0]!;
+		expect(result.stashPreserved?.oid).toBe(ourOid);
+		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toContain("<<<<<<<");
+		expect(await fs.readFile(path.join(repo, "first.txt"), "utf8")).toBe("applied\n");
+		expect(await fs.readdir(repo)).not.toContain("second.txt");
+	});
+
 	it("does not pop an unrelated pre-existing stash when the working tree is clean", async () => {
 		const { repo } = await createGitRepo();
 		await fs.writeFile(path.join(repo, "preexisting.txt"), "user stash\n");

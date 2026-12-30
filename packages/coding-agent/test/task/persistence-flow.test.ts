@@ -802,8 +802,9 @@ describe("isolated task persistence recovery", () => {
 		}));
 		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "", nestedPatches: [] });
 		vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue();
-		const stashPush = vi.spyOn(git.stash, "push").mockResolvedValue(true);
-		const stashPop = vi.spyOn(git.stash, "pop").mockResolvedValue();
+		const owned = { oid: "a".repeat(40), marker: "owner", message: "gjc-task-merge owner" };
+		const stashPush = vi.spyOn(git.stash, "push").mockResolvedValue(owned);
+		const restore = vi.spyOn(git.stash, "restoreOwned").mockResolvedValue({ applied: true, dropped: true });
 		let cherryPickCalls = 0;
 		const abort = git.cherryPick.abort;
 		const cherryPick = vi.spyOn(git, "cherryPick").mockImplementation(
@@ -822,7 +823,7 @@ describe("isolated task persistence recovery", () => {
 			stashPush.mockImplementation(async () => {
 				entered.resolve();
 				await release.promise;
-				return true;
+				return owned;
 			});
 		}
 		try {
@@ -836,8 +837,8 @@ describe("isolated task persistence recovery", () => {
 			expect(resultText).toContain("Tool session owner changed");
 			expect(stashPush).toHaveBeenCalledTimes(1);
 			expect(stashPush).toHaveBeenCalledWith("/repo", "gjc-task-merge", expect.any(Object));
-			expect(stashPop).toHaveBeenCalledTimes(1);
-			expect(stashPop).toHaveBeenCalledWith("/repo", { index: true });
+			expect(restore).toHaveBeenCalledTimes(1);
+			expect(restore).toHaveBeenCalledWith("/repo", owned, { index: true });
 			expect(cherryPick).toHaveBeenCalledTimes(barrier === "stash" ? 0 : 1);
 		} finally {
 			release.resolve();
