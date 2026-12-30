@@ -1098,6 +1098,29 @@ canonical user-selected image bytes. Its `prompt(text, images, options)` and
 budget; creating another controller does not reset that budget. The queued
 method returns the same tracked submission receipt described above.
 
+Both methods accept optional `videoReferences` and `audioAttachments` alongside
+`images`. Build them with the SDK-exported `createVideoReference(filePath)` and
+`createAudioReference(filePath, { mimeType? })` helpers: they resolve an existing
+regular file to a local `VideoReferenceContent` or `AudioFileReference` with a
+canonical path and file identity, returning `undefined` for missing or
+unsupported paths. `AudioFileReference` is exported from the SDK entry point.
+The controller forwards these arrays explicitly with its own image payload and
+caller options; it does not pass arbitrary option keys through, load paths or
+URLs, or abort media preparation separately from `preflightSignal`. A
+non-array media option is rejected with `invalid_input` before image staging.
+
+Media references are bounded by the existing image admission guard and quota:
+the current model must still accept images and `images.blockImages` still
+applies to every mixed-media call. Preparing or attaching video and audio stays
+owned by `AgentSession` under the same invocation preflight signal and admission
+fence, including for queued submissions. Whether video is attached, omitted, or
+previewed and whether unsupported audio produces an in-band diagnostic follows
+the active model, session settings, and media limits; the SDK controller neither
+decodes nor bypasses those rules. Keep each canonical source file unchanged and
+available until the prompt is admitted or its queued submission is removed or
+executed. This is a trusted local-SDK surface, not a remote RPC or extension
+input contract, and reference paths/identities are never sent to providers.
+
 `dispose()` is permanent: the factory keeps returning that same revoked
 controller, and every later `prompt`/`submitUserMessage` on it rejects with
 `resource_gone`. Call it only when the session goes away — a newer committed
