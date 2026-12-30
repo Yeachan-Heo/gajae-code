@@ -220,7 +220,8 @@ async function fetchUsagePayload(
 
 			if (!response.ok) {
 				const retryable = isRetryableStatus(response.status);
-				const delayMs = nextRetryDelayMs(attempt, response.headers.get("retry-after"), deadlineAt);
+				const retryAfter = response.headers.get("retry-after");
+				const delayMs = nextRetryDelayMs(attempt, retryAfter, deadlineAt);
 				ctx.logger?.warn("Claude usage fetch failed", {
 					status: response.status,
 					statusText: response.statusText,
@@ -229,6 +230,8 @@ async function fetchUsagePayload(
 				});
 				if (response.status === 403) throw new UsageAccessDeniedError("anthropic");
 				if (!retryable) return null;
+				if (delayMs === undefined && retryAfter?.trim())
+					ctx.onRetryAfter?.(fetchedAt + retryDelayMs(attempt, retryAfter));
 				if (!(await waitBeforeRetry(delayMs, signal, ctx.retryWait))) break;
 				continue;
 			}
