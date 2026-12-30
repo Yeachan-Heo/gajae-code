@@ -27,6 +27,7 @@ import {
 	type SessionStorageSecurityContext,
 } from "../src/session/session-storage";
 
+const MKFIFO = process.platform === "win32" ? null : Bun.which("mkfifo");
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
 	while (cleanups.length) await cleanups.pop()?.();
@@ -1557,3 +1558,35 @@ test("embedded metadata omits unreadable and headerless transcripts without crea
 	);
 	expect(await readEmbeddedSessionMetadata(headerless)).toBeUndefined();
 });
+
+test.skipIf(MKFIFO === null)(
+	"embedded metadata rejects a POSIX FIFO without blocking",
+	async () => {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-embedding-metadata-")));
+		cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
+		const fifo = path.join(root, "metadata.jsonl");
+		const made = Bun.spawnSync([MKFIFO as string, fifo]);
+		expect(made.exitCode).toBe(0);
+		const sdkUrl = new URL("../src/sdk/index.ts", import.meta.url).href;
+		const script = `
+import { readEmbeddedSessionMetadata } from ${JSON.stringify(sdkUrl)};
+const metadata = await readEmbeddedSessionMetadata(process.env.FIFO_PATH);
+if (metadata !== undefined) process.exit(3);
+process.exit(0);
+`;
+		const child = Bun.spawn([process.execPath, "-e", script], {
+			cwd: path.join(import.meta.dir, ".."),
+			env: { ...process.env, FIFO_PATH: fifo },
+			stdout: "ignore",
+			stderr: "pipe",
+		});
+		const timer = setTimeout(() => child.kill(9), 15_000);
+		try {
+			const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+			expect(code, stderr).toBe(0);
+		} finally {
+			clearTimeout(timer);
+		}
+	},
+	20_000,
+);
