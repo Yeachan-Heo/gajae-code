@@ -2646,7 +2646,14 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 			slot: receiptQuarantine(receiptIdentity, predecessor),
 		};
 	};
-	const installHighBitWindowsDeviceMocks = () => {
+	interface HighBitWindowsDeviceMocks {
+		serial: bigint;
+		signedSerial: bigint;
+		legacySerial: bigint;
+		legacyHex: string;
+		restorePlatform: () => void;
+	}
+	const installHighBitWindowsDeviceMocks = (): HighBitWindowsDeviceMocks => {
 		const serial = 0x80000001n;
 		const signedSerial = BigInt.asIntN(32, serial);
 		const legacySerial = BigInt.asUintN(64, signedSerial);
@@ -2706,7 +2713,7 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 		};
 	};
 	const publishBaseHighBitCleanupReceipt = async (
-		mocks: ReturnType<typeof installHighBitWindowsDeviceMocks>,
+		mocks: HighBitWindowsDeviceMocks,
 		publisher: (attemptId: string) => unknown,
 	) => {
 		const destination = path.join(root, "session.jsonl");

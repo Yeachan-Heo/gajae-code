@@ -1402,7 +1402,7 @@ describe("session derived artifact cleanup", () => {
 		} else {
 			// Case sensitivity belongs to the directory, including on Windows. Model the alias
 			// transcript lookup on case-sensitive hosts while keeping the listed spill path real.
-			fs.writeFileSync(listedSpill, "index\n");
+			await Bun.write(listedSpill, "index\n");
 			const mapAlias = (value: fs.PathLike): fs.PathLike =>
 				value === aliasTranscript ? fixture.transcriptPath : value;
 			const lstatSync = fs.lstatSync.bind(fs);
