@@ -12,6 +12,7 @@ import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { sessionRuntimeDir } from "../src/gjc-runtime/session-layout";
 import { createAgentSession } from "../src/sdk";
+import { getSessionClientControls } from "../src/sdk/session-client-controls";
 import type { AgentSession } from "../src/session/agent-session";
 import { ArtifactManager } from "../src/session/artifacts";
 import { AuthStorage } from "../src/session/auth-storage";
@@ -1939,6 +1940,99 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			removeAbort?.();
 			removeAfter?.();
 			if (original) parent.releaseArtifactManager(original);
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("explicit move fsync failure after rename restores the source before owner renewal", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "explicit");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected an explicit transcript file");
+		const original = await fs.readFile(file, "utf8");
+		const renamed: string[] = [];
+		let syncCalls = 0;
+		try {
+			setAgentDir(harness.root);
+			const oldControls = getSessionClientControls(harness.session);
+			SessionManagerTestHooks.afterSessionMoveRename = (_source, destination) => {
+				renamed.push(destination);
+			};
+			SessionManagerTestHooks.beforeSessionMoveDirectorySync = () => {
+				syncCalls += 1;
+				if (syncCalls === 1) throw new Error("injected post-rename fsync failure");
+			};
+			await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("injected post-rename fsync failure");
+			SessionManagerTestHooks.afterSessionMoveRename = undefined;
+			SessionManagerTestHooks.beforeSessionMoveDirectorySync = undefined;
+			expect(renamed).toHaveLength(2);
+			expect(fsSync.existsSync(renamed[0]!)).toBe(false);
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			expect(parent.getSessionFile()).toBe(file);
+			expect(parent.requiresMoveRecovery()).toBe(false);
+			expect(await fs.readFile(file, "utf8")).toBe(original);
+			expect(oldControls.retired).toBe(true);
+			expect(getSessionClientControls(harness.session).retired).toBe(false);
+			await parent.moveTo(harness.cwdB);
+			expect(parent.getCwd()).toBe(harness.cwdB);
+		} finally {
+			SessionManagerTestHooks.afterSessionMoveRename = undefined;
+			SessionManagerTestHooks.beforeSessionMoveDirectorySync = undefined;
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("explicit move identity mismatch after rename preserves the recovery journal and rejects owner renewal", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "explicit");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected an explicit transcript file");
+		const aborts: unknown[] = [];
+		const afterMoves: unknown[] = [];
+		const removeAbort = parent.registerMoveAbortListener(move => {
+			aborts.push(move);
+		});
+		const removeAfter = parent.registerAfterMoveListener(move => {
+			afterMoves.push(move);
+		});
+		let renamedDestination: string | undefined;
+		try {
+			setAgentDir(harness.root);
+			const oldControls = getSessionClientControls(harness.session);
+			SessionManagerTestHooks.afterSessionMoveRename = async (_source, destination) => {
+				if (renamedDestination) return;
+				renamedDestination = destination;
+				await fs.writeFile(destination, "foreign replacement after rename\n", { mode: 0o600 });
+			};
+			await expect(parent.moveTo(harness.cwdB)).rejects.toThrow(
+				"Atomic session rename did not preserve the captured source identity",
+			);
+			if (!renamedDestination) throw new Error("Expected the post-rename destination");
+			expect(fsSync.existsSync(file)).toBe(false);
+			expect(await fs.readFile(renamedDestination, "utf8")).toBe("foreign replacement after rename\n");
+			expect(aborts).toHaveLength(1);
+			expect(afterMoves).toHaveLength(0);
+			expect(parent.requiresMoveRecovery()).toBe(true);
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			expect(parent.getSessionFile()).toBe(file);
+			expect(oldControls.retired).toBe(true);
+			expect(() => getSessionClientControls(harness.session)).toThrow(
+				expect.objectContaining({ code: "resource_gone" }),
+			);
+			await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("session_move_recovery_required");
+			const journal = path.join(
+				sessionRuntimeDir(harness.cwdB, parent.getSessionId()),
+				"runtime-state-rescope.json",
+			);
+			expect(fsSync.existsSync(journal)).toBe(true);
+		} finally {
+			SessionManagerTestHooks.afterSessionMoveRename = undefined;
+			removeAbort();
+			removeAfter();
 			setAgentDir(previousDir);
 			await harness.dispose();
 		}

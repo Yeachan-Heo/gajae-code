@@ -6658,6 +6658,7 @@ export async function syncSessionMoveDirectory(
 	openDirectory: (directory: string) => Promise<SessionMoveDirectoryHandle> = value => fs.promises.open(value, "r"),
 ): Promise<void> {
 	if (platform === "win32") return;
+	SessionManagerTestHooks.beforeSessionMoveDirectorySync?.(directory);
 	const handle = await openDirectory(directory);
 	try {
 		await handle.sync();
@@ -6728,12 +6729,32 @@ class CrossDeviceMoveUnsupportedError extends Error {
 	}
 }
 
-async function movePathAcrossDevicesSafe(source: string, destination: string): Promise<void> {
+class SessionMoveIdentityUnconfirmedError extends Error {
+	constructor(
+		message = "Atomic session rename did not preserve the captured source identity",
+		options?: ErrorOptions,
+	) {
+		super(message, options);
+		this.name = "SessionMoveIdentityUnconfirmedError";
+	}
+}
+
+async function movePathAcrossDevicesSafe(source: string, destination: string, onRenamed?: () => void): Promise<void> {
 	const sourceIdentity = await captureCrossDeviceTreeIdentity(source);
 	const outcome = classifyNativePublishOutcome(nativeSessionManager().renameNoReplacePath(source, destination));
 	if (outcome.ok) {
-		if ((await captureCrossDeviceTreeIdentity(destination)) !== sourceIdentity)
-			throw new Error("Atomic session rename did not preserve the captured source identity");
+		onRenamed?.();
+		await SessionManagerTestHooks.afterSessionMoveRename?.(source, destination);
+		let destinationIdentity: CrossDeviceTreeIdentity;
+		try {
+			destinationIdentity = await captureCrossDeviceTreeIdentity(destination);
+		} catch (error) {
+			throw new SessionMoveIdentityUnconfirmedError(
+				"Atomic session rename could not confirm the captured source identity",
+				{ cause: error },
+			);
+		}
+		if (destinationIdentity !== sourceIdentity) throw new SessionMoveIdentityUnconfirmedError();
 		await syncSessionMoveDirectory(path.dirname(destination));
 		if (path.dirname(source) !== path.dirname(destination)) await syncSessionMoveDirectory(path.dirname(source));
 		return;
@@ -9627,6 +9648,10 @@ export const SessionManagerTestHooks: {
 	beforeEphemeralArtifactManagerInstall?: (dir: string) => void | Promise<void>;
 	/** Runs before a header patch touches the header, so a throw leaves it unapplied. */
 	beforeHeaderPatch?: (patch: HeaderPatchRecord["patch"]) => void;
+	/** Runs after an explicit native rename, before its post-rename identity confirmation. */
+	afterSessionMoveRename?: (source: string, destination: string) => void | Promise<void>;
+	/** Runs before a post-rename directory fsync. */
+	beforeSessionMoveDirectorySync?: (directory: string) => void;
 	beforePersistPatchFence?: (attempt: number) => void;
 	beforeTitlePatchPersistence?: () => Promise<void>;
 	beforeTitleRewriteFence?: () => Promise<void>;
@@ -15664,17 +15689,19 @@ export class SessionManager {
 					}
 				} else {
 					if (hadSessionFile && oldSessionFile !== newSessionFile) {
-						await movePathAcrossDevicesSafe(oldSessionFile, newSessionFile);
-						movedSessionFile = true;
+						await movePathAcrossDevicesSafe(oldSessionFile, newSessionFile, () => {
+							movedSessionFile = true;
+						});
 					}
 					try {
 						const stat = await fs.promises.stat(oldArtifactDir);
 						if (stat.isDirectory() && oldArtifactDir !== newArtifactDir) {
-							await movePathAcrossDevicesSafe(oldArtifactDir, newArtifactDir);
-							movedArtifactDir = true;
+							await movePathAcrossDevicesSafe(oldArtifactDir, newArtifactDir, () => {
+								movedArtifactDir = true;
+							});
 						}
 					} catch (err) {
-						if (!isEnoent(err)) throw err;
+						if (movedArtifactDir || !isEnoent(err)) throw err;
 					}
 				}
 				if (options?.expectedIdentity || options?.targetHandle) {
@@ -15749,6 +15776,11 @@ export class SessionManager {
 							}),
 						);
 					}
+				} else if (err instanceof SessionMoveIdentityUnconfirmedError) {
+					// The destination no longer matches the captured source; moving it back
+					// could overwrite the predecessor with a replacement. Preserve the journal.
+					await this.#runMoveAbortListeners(Object.assign(moveDetails, { preserveRecoveryJournal: true }));
+					discardResidentTransitionAndThrow(err);
 				} else {
 					try {
 						if (movedArtifactDir) await movePathAcrossDevicesSafe(newArtifactDir, oldArtifactDir);

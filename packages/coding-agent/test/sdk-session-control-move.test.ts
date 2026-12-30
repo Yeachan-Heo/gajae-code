@@ -1589,3 +1589,46 @@ test("move recovery blocks common dispatch admission and rechecks after the cwd 
 		await env.dispose();
 	}
 });
+
+test("existing SDK control owner renewal rejects move recovery state", async () => {
+	const env = await fixture();
+	const { session } = env;
+	const manager = session.sessionManager;
+	try {
+		const old = getSessionClientControls(session);
+		expect(old.retired).toBe(false);
+		const recovery = spyOn(manager, "requiresMoveRecovery").mockReturnValue(true);
+		try {
+			unavailable(session);
+			unavailable(session);
+			expect(old.retired).toBe(true);
+		} finally {
+			recovery.mockRestore();
+		}
+		// The rejected binding stays retired even after the predicate clears.
+		unavailable(session);
+	} finally {
+		await env.dispose();
+	}
+});
+
+test("first SDK owner renewal lookup rejects move recovery without caching a binding", async () => {
+	const env = await fixture();
+	const { session } = env;
+	try {
+		expect(await session.newSession()).toBe(true);
+		for (let i = 0; i < 4; i++) await Promise.resolve();
+		const manager = session.sessionManager;
+		const recovery = spyOn(manager, "requiresMoveRecovery").mockReturnValue(true);
+		try {
+			unavailable(session);
+			unavailable(session);
+		} finally {
+			recovery.mockRestore();
+		}
+		const fresh = getSessionClientControls(session);
+		expect(fresh.retired).toBe(false);
+	} finally {
+		await env.dispose();
+	}
+});
