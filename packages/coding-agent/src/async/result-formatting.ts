@@ -11,18 +11,30 @@ type DeliveryText = { result: string; preview?: string };
 
 // The producer can embed its own storage notice before the follow-up formatter
 // ever sees the text. Keep only that notice, not another copy of the output.
-const outputNotices = new WeakMap<AsyncJob, string>();
+const outputNotices = new WeakMap<AsyncJob, Map<string, string>>();
 
-export function rememberAsyncOutputNotice(job: AsyncJob, notice: string): void {
-	outputNotices.set(job, notice);
+export function rememberAsyncOutputNotice(
+	job: AsyncJob,
+	notice: string,
+	portable = "[Output saved in the previous session.]",
+): void {
+	if (!notice || notice === portable) return;
+	let replacements = outputNotices.get(job);
+	if (!replacements) {
+		replacements = new Map();
+		outputNotices.set(job, replacements);
+	}
+	replacements.set(notice, portable);
 }
 
 function withoutOutputNotice(job: AsyncJob | undefined, text: string): string {
-	const notice = job && outputNotices.get(job);
-	if (!notice) return text;
-	const start = text.lastIndexOf(notice);
-	if (start < 0) return text;
-	return `${text.slice(0, start)}[Output saved in the previous session.]${text.slice(start + notice.length)}`;
+	const replacements = job && outputNotices.get(job);
+	if (!replacements) return text;
+	for (const [notice, replacement] of replacements) {
+		const start = text.lastIndexOf(notice);
+		if (start >= 0) text = `${text.slice(0, start)}${replacement}${text.slice(start + notice.length)}`;
+	}
+	return text;
 }
 
 /** Save only for the registering transcript. Recheck at enqueue (which can

@@ -4,8 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { getBundledModel, type Message } from "@gajae-code/ai";
-import { getAgentDir, Snowflake, setAgentDir } from "@gajae-code/utils";
+import { getAgentDir, Snowflake, setAgentDir, withTimeout } from "@gajae-code/utils";
 import { AsyncJobManager } from "../../src/async";
+import { prepareAsyncDeliveryText } from "../../src/async/result-formatting";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { ExtensionRunner } from "../../src/extensibility/extensions/runner";
@@ -1217,5 +1218,110 @@ describe("task no-session output refs", () => {
 		await manager.dispose({ timeoutMs: 100 });
 		await session.disposeSession();
 		expect(await pathExists(artifactsDir!)).toBe(false);
+	});
+
+	it.each([
+		"commit",
+		"rollback",
+	] as const)("keeps Task output refs portable for queued %s deliveries across fresh and resumed runs", async mode => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [TEST_AGENT], projectAgentsDir: null });
+		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(
+			createSessionResult(createYieldingSession("resumed task output")),
+		);
+		const owner = SessionManager.inMemory("/tmp");
+		const session = createSession(null, `portable-ref-${mode}-${Snowflake.next()}`);
+		let current = true;
+		let activeGate: { prepared: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
+		const deliveries: Array<{ result: string; preview?: string; original: string }> = [];
+		let manager: AsyncJobManager | undefined;
+		manager = new AsyncJobManager({
+			captureArtifactOwner: () => () => current,
+			onJobComplete: async (_jobId, text, job) => {
+				if (!job) throw new Error("Expected a completed Task job");
+				const jobManager = manager;
+				if (!jobManager) throw new Error("Expected the Task job manager");
+				const gate = activeGate;
+				if (!gate) throw new Error("Expected a queued delivery gate");
+				const delivery = await prepareAsyncDeliveryText(owner, jobManager, job, text, true);
+				gate.prepared.resolve();
+				await gate.release.promise;
+				deliveries.push({ ...delivery(), original: text });
+			},
+		});
+		const activeManager = manager;
+		AsyncJobManager.setInstance(activeManager);
+		try {
+			const tool = await TaskTool.create(session);
+			const runDelivery = async (start: () => Promise<string>): Promise<string> => {
+				const gate = { prepared: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+				activeGate = gate;
+				const jobId = await start();
+				await withTimeout(gate.prepared.promise, 5_000, "Task delivery was not prepared");
+				current = mode === "rollback";
+				gate.release.resolve();
+				await withTimeout(activeManager.waitForAll(), 5_000, "Task delivery did not drain");
+				return jobId;
+			};
+
+			const freshJobId = await runDelivery(async () => {
+				const started = await tool.execute("tool-call", {
+					agent: "executor",
+					tasks: [{ id: "NoSession", description: "produce output", assignment: "Return a result." }],
+				} as TaskParams);
+				const jobId = started.details?.async?.jobId;
+				if (!jobId) throw new Error("Expected detached task job id");
+				return jobId;
+			});
+			const record = activeManager.getSubagentRecords()[0];
+			if (!record) throw new Error("Expected a resumable Task record");
+			expect(record.resumable).toBe(true);
+			current = true;
+			const resumedJobId = await runDelivery(async () => {
+				const resumed = activeManager.resumeSubagent(record.subagentId, undefined, "continue");
+				if (!resumed.ok || !resumed.jobId) throw new Error("Expected resumed Task job");
+				return resumed.jobId;
+			});
+
+			const freshResult = activeManager.getJob(freshJobId)?.resultText ?? "";
+			const resumedResult = activeManager.getJob(resumedJobId)?.resultText ?? "";
+			const generatedUri = matchAgentOutputId(freshResult, "NoSession")?.[0];
+			if (!generatedUri) throw new Error("Expected generated agent:// output ref");
+			expect(resumedResult).toContain('<synopsis ref="agent://');
+			expect(deliveries).toHaveLength(2);
+			for (const delivery of deliveries) {
+				const deliveryUri = delivery.original.match(/<synopsis ref="(agent:\/\/[^"]+)">/)?.[1];
+				if (!deliveryUri) throw new Error("Expected generated Task output URI");
+				expect(delivery.original).toContain("Task completed; output stored in agent://");
+				if (mode === "commit") {
+					expect(delivery.result).not.toContain("agent://");
+					expect(delivery.result).not.toContain("<synopsis ref=");
+					expect(delivery.result).toContain("<synopsis>");
+					expect(delivery.result).toContain("<meta lines=");
+					expect(delivery.result).toContain("Task completed; output stored in the previous session");
+				} else {
+					expect(delivery.result).toContain(`<synopsis ref="${deliveryUri}">`);
+					expect(delivery.result).toContain(`Task completed; output stored in ${deliveryUri}`);
+				}
+				expect(delivery.preview ?? "").not.toContain("agent://");
+				expect(delivery.preview ?? "").toContain("Task completed; output stored in the previous session");
+			}
+
+			const printed = `${generatedUri} printed by model\nhttps://example.com/${generatedUri}`;
+			const denied = await prepareAsyncDeliveryText(
+				owner,
+				activeManager,
+				activeManager.getJob(freshJobId),
+				`${freshResult}\n${printed}`,
+				false,
+			);
+			const deniedResult = denied().result;
+			expect(deniedResult).not.toContain("<synopsis ref=");
+			expect(deniedResult).not.toContain(`output stored in ${generatedUri}`);
+			expect(deniedResult).toContain(printed);
+		} finally {
+			await activeManager.dispose({ timeoutMs: 100 });
+			await session.disposeSession();
+			await owner.close();
+		}
 	});
 });

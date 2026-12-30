@@ -19,6 +19,7 @@ import path from "node:path";
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import type { Model, Usage } from "@gajae-code/ai/core";
 import {
+	type AsyncJob,
 	AsyncJobManager,
 	OwnerSubagentShutdownError,
 	type ResumeRunner,
@@ -26,6 +27,7 @@ import {
 } from "@gajae-code/coding-agent/async";
 import { $pickenv, prompt, Snowflake } from "@gajae-code/utils";
 import type { ToolSession } from "..";
+import { rememberAsyncOutputNotice } from "../async/result-formatting";
 import { normalizeTierSelector, type RoutingOutcome, resolveTaskRouting } from "../config/autorouting";
 import { AUTOROUTING_SELECTOR_MAX_LENGTH, type AutoroutingReasonCode } from "../config/autorouting-contract";
 import { type ResolvedProfileBinding, resolveProfileBindings } from "../config/model-profiles";
@@ -88,7 +90,13 @@ import { FORK_CONTEXT_TOKEN_BUDGET_BY_MODE } from "./fork-context-budget";
 import { getTaskIdValidationError, validateAllocatedTaskId } from "./id";
 import { AgentOutputManager } from "./output-manager";
 import { mapWithConcurrencyLimit } from "./parallel";
-import { assertNoRawTaskFields, buildTaskReceipt, buildTaskRoiSummary, type TaskResultReceipt } from "./receipt";
+import {
+	assertNoRawTaskFields,
+	buildPortableTaskPreview,
+	buildTaskReceipt,
+	buildTaskRoiSummary,
+	type TaskResultReceipt,
+} from "./receipt";
 import { renderResult, renderCall as renderTaskCall } from "./render";
 import { reconcileSpawnRoi } from "./roi-reconciliation";
 import { getTaskSimpleModeCapabilities, type TaskSimpleMode } from "./simple-mode";
@@ -190,7 +198,6 @@ function captureTaskExecutionScope(session: ToolSession): {
 		"getSessionFile",
 		"getSessionSpawns",
 		"getSessionId",
-		"getAsyncEndpointId",
 		"getAsyncJobManager",
 		"getCredentialSessionId",
 		"getAgentId",
@@ -326,6 +333,18 @@ export function subagentRunOutcomeFromSingleResult(
 	}
 	return finalText;
 }
+function rememberPortableTaskOutput(
+	job: AsyncJob | undefined,
+	receipts: readonly TaskResultReceipt[] | undefined,
+): void {
+	if (!job) return;
+	for (const receipt of receipts ?? []) {
+		if (!receipt.outputRef) continue;
+		rememberAsyncOutputNotice(job, receipt.preview, buildPortableTaskPreview(receipt));
+		rememberAsyncOutputNotice(job, `<synopsis ref="${receipt.outputRef.uri}">`, "<synopsis>");
+	}
+}
+
 function createUsageTotals(): Usage {
 	return {
 		input: 0,
@@ -1420,7 +1439,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				const resumeJobId = manager.register(
 					"task",
 					descriptor.task.id,
-					async ({ signal: runSignal }) => {
+					async ({ signal: runSignal, jobId }) => {
 						const slot = await taskPool.acquire(descriptor.taskDepth, runSignal);
 						if (runSignal.aborted) {
 							taskPool.release(slot);
@@ -1469,6 +1488,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 										})(),
 									}
 								: rawSingleResult;
+							rememberPortableTaskOutput(manager.getJob(jobId), result.details?.results);
 							return subagentRunOutcomeFromSingleResult(finalText, singleResult);
 						} finally {
 							taskPool.release(slot);
@@ -1602,7 +1622,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				const jobId = manager.register(
 					"task",
 					label,
-					async ({ signal: runSignal, reportProgress }) => {
+					async ({ signal: runSignal, jobId, reportProgress }) => {
 						const startedAt = Date.now();
 						const progress = progressByTaskId.get(taskItem.id);
 						let slot: TaskPoolSlot | undefined;
@@ -1696,6 +1716,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 									`Background task batch complete: ${completedJobs}/${taskItems.length} finished.`,
 								);
 							}
+							rememberPortableTaskOutput(manager.getJob(jobId), result.details?.results);
 							return subagentRunOutcomeFromSingleResult(finalText, singleResult);
 						} catch (error) {
 							if (progress) {

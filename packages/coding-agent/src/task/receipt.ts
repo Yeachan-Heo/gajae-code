@@ -186,6 +186,14 @@ function buildSafeSynopsis(
 	return `Task ${status}; output artifact unavailable.`;
 }
 
+export function buildPortableTaskPreview(receipt: TaskResultReceipt): string {
+	const outputRef = receipt.outputRef;
+	if (!outputRef) return receipt.preview;
+	const generated = `Task ${receipt.status}; output stored in ${outputRef.uri} (${outputRef.lineCount} lines, ${outputRef.sizeBytes} bytes).`;
+	if (receipt.preview !== generated) return receipt.preview;
+	return `Task ${receipt.status}; output stored in the previous session (${outputRef.lineCount} lines, ${outputRef.sizeBytes} bytes).`;
+}
+
 function getStatus(raw: SingleResult): TaskResultReceipt["status"] {
 	if (raw.paused) return "paused";
 	if (raw.aborted) return "aborted";
