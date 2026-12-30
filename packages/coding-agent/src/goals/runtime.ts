@@ -463,9 +463,11 @@ export class GoalRuntime {
 		});
 	}
 
-	async dropGoal(): Promise<Goal | undefined> {
+	async dropGoal(guard?: { expectedOwnership: string; expectedGoalId?: string }): Promise<Goal | undefined> {
 		return await this.#withAccounting(async () => {
+			if (guard) this.#assertDropGuard(guard);
 			await this.#flushUsageLocked();
+			if (guard) this.#assertDropGuard(guard);
 			const state = this.#getStateClone();
 			if (!state?.goal) return undefined;
 			const dropped = { ...state.goal, status: "dropped" as const, updatedAt: this.#now() };
@@ -478,6 +480,16 @@ export class GoalRuntime {
 			await this.#commitState(undefined, { persist: "none", emit: false });
 			return dropped;
 		});
+	}
+
+	#assertDropGuard(guard: { expectedOwnership: string; expectedGoalId?: string }): void {
+		const state = this.#getStateClone();
+		if (
+			this.#host.getOwnership?.() !== guard.expectedOwnership ||
+			(state?.goal !== undefined && state.goal.id !== guard.expectedGoalId)
+		) {
+			throw new Error("Goal drop ownership changed before removal could be committed.");
+		}
 	}
 
 	async completeGoalFromTool(): Promise<Goal> {

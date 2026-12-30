@@ -21538,7 +21538,14 @@ export class AgentSession {
 			failures.push(error);
 		}
 		try {
-			if (current()) await this.#goalRuntime.dropGoal();
+			if (current()) {
+				// The drop can queue behind an accounting operation while another session
+				// takes over this runtime; bind cleanup to the confirmed session and goal.
+				await this.#goalRuntime.dropGoal({
+					expectedOwnership: `${cwd}\0${sessionId}`,
+					expectedGoalId: identity.goalId,
+				});
+			}
 		} catch (error) {
 			failures.push(error);
 		}

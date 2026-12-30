@@ -4041,6 +4041,15 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("confirmed force-drop binds goal cleanup to the captured session and goal", async () => {
+		const h = await harness("steer", true, true, { goal: "user" });
+		const goalId = h.session.getGoalModeState()!.goal.id;
+		const dropSpy = vi.spyOn(h.session.goalRuntime, "dropGoal");
+		await h.stop();
+		const expectedOwnership = `${h.manager.getCwd()}\0${h.manager.getSessionId()}`;
+		expect(dropSpy).toHaveBeenCalledWith({ expectedOwnership, expectedGoalId: goalId });
+	});
+
 	test("a stop fence still holds when all matching installation key material is lost before goal drop", async () => {
 		await withTempHome(async () => {
 			const h = await harness("steer", true, true, { goal: "user" });
