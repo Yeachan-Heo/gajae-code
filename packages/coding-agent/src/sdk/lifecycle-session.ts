@@ -65,6 +65,8 @@ export type CreateLifecycleAgentSessionOptions = Omit<CreateAgentSessionOptions,
 	readiness?: "immediate" | "deferred";
 	/** Broker-issued lifecycle request identity published with host registration. */
 	lifecycleRequestId?: string;
+	/** Broker-verified host session store specifier carried by the launch request. */
+	hostSessionStorageModule?: string;
 	/** Broker-issued trusted ACP parent-enrollment provenance. */
 	parentSurface?: "acp";
 };
@@ -100,7 +102,12 @@ export async function createLifecycleAgentSession(
 	const rollback = owner?.rollback ?? new SdkStartupRollbackTracker();
 	const capability =
 		owner?.capability ??
-		new SdkStartupCapability(rollback, options.readiness ?? "immediate", options.lifecycleRequestId);
+		new SdkStartupCapability(
+			rollback,
+			options.readiness ?? "immediate",
+			options.lifecycleRequestId,
+			options.hostSessionStorageModule,
+		);
 	let cleanupComplete = true;
 	try {
 		if (capability.cancelled) {
@@ -115,6 +122,7 @@ export async function createLifecycleAgentSession(
 			mcpStartupTimeoutMs,
 			readiness: _readiness,
 			lifecycleRequestId: _lifecycleRequestId,
+			hostSessionStorageModule: _hostSessionStorageModule,
 			parentSurface,
 			...sessionOptions
 		} = options;

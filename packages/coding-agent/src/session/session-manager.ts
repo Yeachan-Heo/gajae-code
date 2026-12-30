@@ -137,6 +137,7 @@ import {
 	SESSION_LIST_PREFIX_BYTES,
 	type SessionListHeader,
 	type SessionMetadata,
+	sessionListPrefixCoversFile,
 } from "../sdk/session-readonly/metadata";
 import {
 	bindManagedCandidateDigest,
@@ -146,9 +147,11 @@ import {
 	resolveManagedScope,
 } from "../sdk/session-readonly/scope";
 import {
+	FileSessionReader,
 	type ResumeSessionIdentity,
 	SESSION_RANGE_READ_MAX_BYTES,
 	type SessionStorageRangeSnapshot,
+	type SessionStorageReader,
 	type SessionStorageSnapshot,
 	type SessionStorageStat,
 } from "../sdk/session-readonly/storage";
@@ -185,6 +188,11 @@ import {
 	resolveTextBlobSync,
 	sweepResidentCacheRoot,
 } from "./blob-store";
+import {
+	ensureHostSessionStorageIdentityForSessionsDir,
+	type HostSessionStorage,
+	hostSessionStorageModuleIdentityFor,
+} from "./host-session-storage";
 import { openVerifiedArtifactById } from "./internal/artifact-reader";
 import {
 	BOUNDED_FIRST_OPEN_MAX_LINE_BYTES,
@@ -3535,6 +3543,48 @@ function cloneAndFreezeSnapshot<T>(value: T): T {
 	return cloned;
 }
 
+type HostStorageBindingState = {
+	module: string;
+	identity: string | undefined;
+	establish: () => string | undefined;
+};
+
+const sessionHostStorageBindings = new WeakMap<object, HostStorageBindingState>();
+
+/**
+ * Module identity of the host-supplied store owning a manager's transcripts, if any.
+ * Works for both the concrete manager and its immutable read-only facade.
+ */
+export function hostStorageModuleForSessionManager(value: unknown): string | undefined {
+	return value !== null && typeof value === "object" ? sessionHostStorageBindings.get(value)?.module : undefined;
+}
+
+/**
+ * Stable effective-store identity of the host-supplied store backing a manager's transcripts.
+ * Works for both the concrete manager and its immutable read-only facade.
+ */
+export function hostStorageIdentityForSessionManager(value: unknown): string | undefined {
+	return value !== null && typeof value === "object" ? sessionHostStorageBindings.get(value)?.identity : undefined;
+}
+
+/**
+ * Re-prove the manager's effective host-store identity through its configured store before
+ * registration publishes a binding. Returns undefined for the ordinary file store; throws when
+ * a configured host store cannot prove its identity instead of appending an incomplete row.
+ */
+export function establishHostStorageIdentityForSessionManager(value: unknown): string | undefined {
+	if (value === null || typeof value !== "object") return undefined;
+	const binding = sessionHostStorageBindings.get(value);
+	if (binding === undefined) return undefined;
+	const identity = binding.establish();
+	if (identity === undefined)
+		throw new Error(
+			"Host session storage identity could not be proven before registration; refusing to publish an incomplete store binding.",
+		);
+	binding.identity = identity;
+	return identity;
+}
+
 /** Creates an immutable facade that never exposes SessionManager mutation authority. */
 export function createReadonlySessionManager(manager: SessionManager): ReadonlySessionManager {
 	const facade = Object.freeze({
@@ -3566,6 +3616,8 @@ export function createReadonlySessionManager(manager: SessionManager): ReadonlyS
 		isFilesystemConfined: () => manager.isFilesystemConfined(),
 	});
 	readonlySessionArtifactCapabilities.set(facade, sessionArtifactCapability(manager)!);
+	const hostStorageBinding = sessionHostStorageBindings.get(manager);
+	if (hostStorageBinding !== undefined) sessionHostStorageBindings.set(facade, hostStorageBinding);
 	return facade;
 }
 
@@ -6522,7 +6574,7 @@ async function getSortedSessions(
 ): Promise<RecentSessionInfo[]> {
 	await recoverOrphanedBackups(sessionDir, storage);
 	try {
-		let candidates: Array<{ path: string; mtime: number }> | undefined;
+		let candidates: Array<{ path: string; mtime: number; size?: number }> | undefined;
 		if (storage.listFilesByMtime) {
 			try {
 				candidates = (await storage.listFilesByMtime(sessionDir, "*.jsonl")).map(candidate => ({
@@ -6540,7 +6592,8 @@ async function getSortedSessions(
 		}
 		candidates ??= storage.listFilesSync(sessionDir, "*.jsonl").flatMap(path => {
 			try {
-				return [{ path, mtime: storage.statSync(path).mtimeMs }];
+				const stat = storage.statSync(path);
+				return [{ path, mtime: stat.mtimeMs, size: stat.size }];
 			} catch {
 				return [];
 			}
@@ -6563,7 +6616,8 @@ async function getSortedSessions(
 				batch.map(async candidate => {
 					try {
 						const buffer = Buffer.allocUnsafe(SESSION_LIST_PREFIX_BYTES);
-						const content = await readSessionListPrefix(candidate.path, storage, buffer);
+						const prefix = await readSessionListPrefix(candidate.path, storage, buffer);
+						const content = prefix.content;
 						const entries = parseJsonlLenient<Record<string, unknown>>(content);
 						let header = entries[0];
 						if (!header && !content.includes("\n")) {
@@ -6579,7 +6633,15 @@ async function getSortedSessions(
 						if (!header) return undefined;
 						if (header.type !== "session" || typeof header.id !== "string" || !isSupportedSessionHeader(header))
 							return undefined;
-						if (typeof header.version === "number" && header.version >= 4) {
+						const fileSize =
+							prefix.bytesRead === undefined && candidate.size === undefined
+								? storage.statSync(candidate.path).size
+								: candidate.size;
+						if (
+							!sessionListPrefixCoversFile(prefix, fileSize) &&
+							typeof header.version === "number" &&
+							header.version >= 4
+						) {
 							for (const patch of await readSessionListTrailingPatches(candidate.path, storage, false)) {
 								applySessionListHeaderPatch(header as unknown as SessionListHeader, patch);
 							}
@@ -10279,6 +10341,7 @@ export class SessionManager {
 	};
 
 	readonly #storage: SessionStorage;
+	readonly #hostSessionStorage: HostSessionStorage | undefined;
 	readonly #managedSidecarFileStorage = new FileSessionStorage();
 	private constructor(
 		private cwd: string,
@@ -10293,6 +10356,19 @@ export class SessionManager {
 	) {
 		if (filesystemScope) assertConfinementSupported();
 		this.#expectedConfinedRoot = expectedConfinedRoot;
+		const hostStorageModule = hostSessionStorageModuleIdentityFor(storage);
+		this.#hostSessionStorage =
+			hostStorageModule !== undefined || (persist && !(storage instanceof FileSessionStorage))
+				? (storage as HostSessionStorage)
+				: undefined;
+		if (hostStorageModule !== undefined) {
+			const establish = () => ensureHostSessionStorageIdentityForSessionsDir(storage, sessionDir);
+			sessionHostStorageBindings.set(this, {
+				module: hostStorageModule,
+				identity: establish(),
+				establish,
+			});
+		}
 		this.#ownershipClaims = new SessionClaimSet(persist ? ownership : "exempt", sessionId =>
 			sessionId === this.#sessionId ? this.#sessionFile : undefined,
 		);
@@ -22765,6 +22841,11 @@ export class SessionManager {
 	getSessionFile(): string | undefined {
 		return this.#sessionFile;
 	}
+
+	/** Host-supplied transcript storage owning this manager's transcripts, if any. */
+	getHostSessionStorage(): HostSessionStorage | undefined {
+		return this.#hostSessionStorage;
+	}
 	/**
 	 * On-disk transcript file size in bytes. Returns 0 when the file is
 	 * unavailable, unreadable, or no session file is set. The managed-storage
@@ -30654,9 +30735,14 @@ export class SessionManager {
 	 * Whether the transcript at `filePath` is confined, judged from the bounded header prefix
 	 * the session listing reads: no capture, claim, or full read. A fast refusal ahead of work
 	 * a confined target must not reach; the manager opened afterwards stays authoritative.
+	 * Read errors reject instead of reporting unconfined so callers can refuse before loading
+	 * project settings from a possibly confined root.
 	 */
-	static async isConfinedTranscriptHeader(filePath: string): Promise<boolean> {
-		const [listed] = await readSessionMetadata([filePath]).catch(() => []);
+	static async isConfinedTranscriptHeader(
+		filePath: string,
+		storage: SessionStorageReader = new FileSessionReader(),
+	): Promise<boolean> {
+		const [listed] = await readSessionMetadata([filePath], storage, undefined, { throwOnReadError: true });
 		return listed !== undefined && sessionMatchesConfinement(listed, true);
 	}
 
