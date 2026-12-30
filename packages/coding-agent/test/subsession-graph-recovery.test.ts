@@ -123,6 +123,11 @@ function treeNode(id: string): SessionTreeNode {
 	};
 }
 
+async function waitFor(predicate: () => boolean): Promise<void> {
+	for (let attempt = 0; attempt < 1_000 && !predicate(); attempt += 1) await Promise.resolve();
+	if (!predicate()) throw new Error("Condition was not reached.");
+}
+
 describe("durable subsession graph and recovery", () => {
 	test("reads valid deduplicated parent links in creation order", () => {
 		const older = relation({ childSessionId: "older", createdAt: 10, relationId: "same" });
@@ -552,6 +557,174 @@ describe("durable subsession graph and recovery", () => {
 			expect(service.retainedRoster()).toHaveLength(3);
 		} finally {
 			list.mockRestore();
+			await service.dispose();
+		}
+	});
+
+	test("overlapping retained loads ending in reverse order keep the newer result without a stale roster change", async () => {
+		using temp = TempDir.createSync("@gjc-subsession-retained-overlap-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const overlapRelation = relation({ childSessionId: "overlap-child", createdAt: 10 });
+		const olderFile = path.join(temp.path(), "older.jsonl");
+		const newerFile = path.join(temp.path(), "newer.jsonl");
+		await Bun.write(olderFile, sessionFile("overlap-child", [messageRecord("older", "older history")]));
+		await Bun.write(newerFile, sessionFile("overlap-child", [messageRecord("newer", "newer history")]));
+		const service = new SubsessionService(
+			{ spawn: async () => childFor("unused") },
+			{
+				connect: async () => {},
+				assertCurrent: () => {},
+				close: async () => {},
+				relations: async () => ({
+					ok: true,
+					result: { relations: [{ relation: overlapRelation, closeState: "active" }] },
+				}),
+			},
+			{ sessionManager: parent, agentDir: temp.path() },
+		);
+		const inventories: PromiseWithResolvers<readonly unknown[]>[] = [];
+		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockImplementation(async () => {
+			const deferred = Promise.withResolvers<readonly unknown[]>();
+			inventories.push(deferred);
+			return (await deferred.promise) as never;
+		});
+		const rosterChanges: Array<string | undefined> = [];
+		const unsubscribe = service.onRosterChange(() => {
+			rosterChanges.push(service.retainedRoster()[0]?.sessionFile);
+		});
+		try {
+			const olderLoad = service.loadRetainedChildren();
+			await waitFor(() => inventories.length === 1);
+			const newerLoad = service.loadRetainedChildren();
+			await waitFor(() => inventories.length === 2);
+			inventories[1]!.resolve([
+				{ id: "overlap-child", path: newerFile, cwd: "/workspace/overlap-child", spawnProvenance: overlapRelation },
+			]);
+			expect(await newerLoad).toMatchObject([{ sessionId: "overlap-child", sessionFile: newerFile }]);
+			expect(rosterChanges).toEqual([newerFile]);
+			inventories[0]!.resolve([
+				{ id: "overlap-child", path: olderFile, cwd: "/workspace/overlap-child", spawnProvenance: overlapRelation },
+			]);
+			expect(await olderLoad).toMatchObject([{ sessionId: "overlap-child", sessionFile: newerFile }]);
+			expect(service.retainedRoster()).toMatchObject([{ sessionId: "overlap-child", sessionFile: newerFile }]);
+			expect(rosterChanges).toEqual([newerFile]);
+		} finally {
+			unsubscribe();
+			scoped.mockRestore();
+			await service.dispose();
+		}
+	});
+
+	test("overlapping retained loads ending in start order both publish", async () => {
+		using temp = TempDir.createSync("@gjc-subsession-retained-order-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const orderRelation = relation({ childSessionId: "order-child", createdAt: 10 });
+		const firstFile = path.join(temp.path(), "first.jsonl");
+		const secondFile = path.join(temp.path(), "second.jsonl");
+		await Bun.write(firstFile, sessionFile("order-child", [messageRecord("first", "first history")]));
+		await Bun.write(secondFile, sessionFile("order-child", [messageRecord("second", "second history")]));
+		const service = new SubsessionService(
+			{ spawn: async () => childFor("unused") },
+			{
+				connect: async () => {},
+				assertCurrent: () => {},
+				close: async () => {},
+				relations: async () => ({
+					ok: true,
+					result: { relations: [{ relation: orderRelation, closeState: "active" }] },
+				}),
+			},
+			{ sessionManager: parent, agentDir: temp.path() },
+		);
+		const inventories: PromiseWithResolvers<readonly unknown[]>[] = [];
+		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockImplementation(async () => {
+			const deferred = Promise.withResolvers<readonly unknown[]>();
+			inventories.push(deferred);
+			return (await deferred.promise) as never;
+		});
+		const rosterChanges: Array<string | undefined> = [];
+		const unsubscribe = service.onRosterChange(() => {
+			rosterChanges.push(service.retainedRoster()[0]?.sessionFile);
+		});
+		try {
+			const firstLoad = service.loadRetainedChildren();
+			await waitFor(() => inventories.length === 1);
+			const secondLoad = service.loadRetainedChildren();
+			await waitFor(() => inventories.length === 2);
+			inventories[0]!.resolve([
+				{ id: "order-child", path: firstFile, cwd: "/workspace/order-child", spawnProvenance: orderRelation },
+			]);
+			expect(await firstLoad).toMatchObject([{ sessionId: "order-child", sessionFile: firstFile }]);
+			expect(rosterChanges).toEqual([firstFile]);
+			inventories[1]!.resolve([
+				{ id: "order-child", path: secondFile, cwd: "/workspace/order-child", spawnProvenance: orderRelation },
+			]);
+			expect(await secondLoad).toMatchObject([{ sessionId: "order-child", sessionFile: secondFile }]);
+			expect(service.retainedRoster()).toMatchObject([{ sessionId: "order-child", sessionFile: secondFile }]);
+			expect(rosterChanges).toEqual([firstFile, secondFile]);
+		} finally {
+			unsubscribe();
+			scoped.mockRestore();
+			await service.dispose();
+		}
+	});
+
+	test("a retained load that ends after dispose publishes nothing", async () => {
+		using temp = TempDir.createSync("@gjc-subsession-retained-disposed-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const disposedRelation = relation({ childSessionId: "disposed-child", createdAt: 10 });
+		const disposedFile = path.join(temp.path(), "disposed.jsonl");
+		await Bun.write(disposedFile, sessionFile("disposed-child", [messageRecord("disposed", "disposed history")]));
+		const service = new SubsessionService(
+			{ spawn: async () => childFor("unused") },
+			{
+				connect: async () => {},
+				assertCurrent: () => {},
+				close: async () => {},
+				relations: async () => ({
+					ok: true,
+					result: { relations: [{ relation: disposedRelation, closeState: "active" }] },
+				}),
+			},
+			{ sessionManager: parent, agentDir: temp.path() },
+		);
+		const inventories: PromiseWithResolvers<readonly unknown[]>[] = [];
+		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockImplementation(async () => {
+			const deferred = Promise.withResolvers<readonly unknown[]>();
+			inventories.push(deferred);
+			return (await deferred.promise) as never;
+		});
+		let rosterChanges = 0;
+		const unsubscribe = service.onRosterChange(() => {
+			rosterChanges += 1;
+		});
+		try {
+			const load = service.loadRetainedChildren();
+			await waitFor(() => inventories.length === 1);
+			await service.dispose();
+			inventories[0]!.resolve([
+				{
+					id: "disposed-child",
+					path: disposedFile,
+					cwd: "/workspace/disposed-child",
+					spawnProvenance: disposedRelation,
+				},
+			]);
+			expect(await load).toEqual([]);
+			expect(service.retainedRoster()).toEqual([]);
+			expect(rosterChanges).toBe(0);
+		} finally {
+			unsubscribe();
+			scoped.mockRestore();
 			await service.dispose();
 		}
 	});

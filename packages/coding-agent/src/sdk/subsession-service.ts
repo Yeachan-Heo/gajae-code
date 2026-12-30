@@ -202,6 +202,8 @@ export class SubsessionService {
 	readonly #children = new Map<string, ChildRecord>();
 	readonly #retained = new Map<string, RetainedSubsessionSummary>();
 	readonly #linkIds = new Set<string>();
+	#retainedLoadStart = 0;
+	#publishedRetainedLoadStart = 0;
 	readonly #rosterListeners = new Set<() => void>();
 	readonly #spawns = new Map<
 		string,
@@ -641,6 +643,7 @@ export class SubsessionService {
 	 */
 	async loadRetainedChildren(): Promise<readonly RetainedSubsessionSummary[]> {
 		if (this.#disposed) return this.retainedRoster();
+		const start = ++this.#retainedLoadStart;
 		const brokerEntries = new Map<string, { relation: SpawnRelationV1; closeState?: unknown }>();
 		if (typeof this.#connection.relations === "function") {
 			try {
@@ -719,9 +722,13 @@ export class SubsessionService {
 				...(sessionFile === undefined ? {} : { sessionFile }),
 			});
 		}
-		this.#retained.clear();
-		for (const [sessionId, record] of next) this.#retained.set(sessionId, record);
-		this.#emitRosterChange();
+		if (this.#disposed) return this.retainedRoster();
+		if (start > this.#publishedRetainedLoadStart) {
+			this.#retained.clear();
+			for (const [sessionId, record] of next) this.#retained.set(sessionId, record);
+			this.#publishedRetainedLoadStart = start;
+			this.#emitRosterChange();
+		}
 		return this.retainedRoster();
 	}
 
