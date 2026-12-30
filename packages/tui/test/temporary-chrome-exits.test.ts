@@ -217,6 +217,15 @@ const exitCases: ExitCase[] = [
 		skipPostAppend: true,
 	},
 	{
+		name: "close-then-stop",
+		action: async ({ tui, editor }) => {
+			editor.height = 2;
+			tui.setTemporaryBottomChrome(false);
+			tui.stop();
+		},
+		skipPostAppend: true,
+	},
+	{
 		name: "ctrl-c",
 		action: async ({ tui, term }) => {
 			const input = {

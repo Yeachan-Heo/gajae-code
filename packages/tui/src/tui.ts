@@ -4119,7 +4119,6 @@ export class TUI extends Container {
 	#stop(temporary: boolean): void {
 		if (
 			!temporary &&
-			this.#temporaryBottomChromeIsRequested() &&
 			this.#temporaryBottomChromeBaseLineCount !== undefined &&
 			this.#temporaryBottomChromeExtraLines > 0 &&
 			this.#latestRenderedLines.length > 0
@@ -6636,8 +6635,7 @@ export class TUI extends Container {
 		const physical: { row: number; column: number }[] = [];
 		// Above the border the host grows below the cursor, so the added
 		// rows do not absorb reflow. Only a bottom cursor can pull history.
-		const bottom =
-			oldCursor === top + oldHeight - 1 || (this.terminal.resizePullsHistory === true && height > oldHeight);
+		const bottom = oldCursor === top + oldHeight - 1;
 		const capacity = this.#handoffHeight || !bottom ? Math.min(oldHeight, height) : height;
 		// When the old page was entirely pinned, the only visible body may
 		// be a fragment pulled from history. Include those candidate rows
@@ -8295,12 +8293,7 @@ export class TUI extends Container {
 				height > frontierPreviousHeight
 			) {
 				const growth = height - frontierPreviousHeight;
-				if (hostPullsHistory && width !== frontierPreviousWidth) {
-					// Width reflow maps the old frontier before the host pull applies.
-				} else if (
-					(hardwareCursorRow === oldBottom || hostPullsHistory) &&
-					(!narrowerReflow || this.terminal.reflowCursorLine === true || hostPullsHistory)
-				) {
+				if (hardwareCursorRow === oldBottom && (!narrowerReflow || this.terminal.reflowCursorLine === true)) {
 					// The host pulls recent body rows, then any archived blanks,
 					// then older text. Only text moves the admission boundary.
 					let remaining = growth;
@@ -8317,7 +8310,6 @@ export class TUI extends Container {
 					}
 					this.#nativeScrollbackViewportTop = Math.max(0, frontier - remaining);
 				} else if (
-					!hostPullsHistory &&
 					(width > frontierPreviousWidth || (narrowerReflow && hardwareCursorRow < oldBottom)) &&
 					frontierPreviousHeight < this.#ownedTerminalRows &&
 					this.#nativeScrollbackViewportTop > 0 &&
@@ -8376,7 +8368,8 @@ export class TUI extends Container {
 			if (narrowerReflow) {
 				const hostPulled =
 					height > frontierPreviousHeight &&
-					(hostPullsHistory || (hardwareCursorRow === oldBottom && this.terminal.reflowCursorLine === true));
+					hardwareCursorRow === oldBottom &&
+					this.terminal.reflowCursorLine === true;
 				const displaced = this.#displacedViewportRows(
 					frontierPreviousWidth,
 					width,
@@ -9094,15 +9087,6 @@ export class TUI extends Container {
 						count = moved;
 				}
 			}
-			if (hostPullsHistory && height > frontierPreviousHeight && width !== frontierPreviousWidth) {
-				const pullTarget = Math.max(0, naturalViewportTop - leading);
-				const mappedNow = count > 0 ? bodyStart + count : Math.min(frontier, bodyStart);
-				if (mappedNow > pullTarget) {
-					count = Math.max(0, pullTarget - bodyStart);
-					this.#partialLaneRow = undefined;
-					this.#archivedMasks = this.#archivedMasks.filter(mask => mask.row < pullTarget);
-				}
-			}
 			if ((inspecting || reflow || bodyStart !== oldBodyStart) && (frontier > 0 || count > 0)) {
 				let mapped = count > 0 ? bodyStart + count : Math.min(frontier, bodyStart);
 				if (
@@ -9690,12 +9674,12 @@ export class TUI extends Container {
 				baseline < nextTranscriptLineCount &&
 				(prevViewportTop >= baseline || this.#liveOverlapEnd > 0 || lanePadding > 0);
 			const mayFillArchived =
+				!hostPullsHistory &&
 				visibleHardwareCursor() &&
 				!initialRender &&
 				!restartViewportRepaintPending &&
 				this.#handoffHeight === 0 &&
 				((heightGrewWithoutHostPull && baseline - naturalViewportTop <= height - frontierPreviousHeight) ||
-					(hostPullsHistory && height > frontierPreviousHeight) ||
 					(this.#archivedViewportFill && !hostPulledOnHeightGrowth));
 			if (mayFillArchived) this.#archivedViewportFill = true;
 			this.#liveOverlapEnd = overlap && !mayFillArchived ? baseline : 0;
@@ -9756,12 +9740,12 @@ export class TUI extends Container {
 			const finalTop = naturalViewportTop;
 			if (anchoredBody && !chromeOverlayExited) {
 				const mayFillArchived =
+					!hostPullsHistory &&
 					visibleHardwareCursor() &&
 					!initialRender &&
 					!restartViewportRepaintPending &&
 					this.#handoffHeight === 0 &&
 					((heightGrewWithoutHostPull && baselineTop - finalTop <= height - frontierPreviousHeight) ||
-						(hostPullsHistory && height > frontierPreviousHeight) ||
 						(this.#archivedViewportFill && !hostPulledOnHeightGrowth));
 				if (mayFillArchived) this.#archivedViewportFill = true;
 				this.#liveOverlapEnd = mayFillArchived ? 0 : overlapEnd(baselineTop);
