@@ -40,7 +40,9 @@ import {
 	managedInternalDirectory,
 	managedScopeConfiguration,
 	receiptMatches,
+	receiptMatchStatus,
 	receiptPathFor,
+	recordVerifiedWindowsSerialRenumbering,
 	resolveManagedScope,
 	resolveManagedScopeInternal,
 	retiredTargetKeys,
@@ -50,6 +52,7 @@ import {
 	stableOperationName,
 	validateBindingRaw,
 	validateExistingBinding,
+	verifiedWindowsSerialRenumberingsForScope,
 	verifyExistingManagedScopeDirectory,
 	withContentDigest,
 } from "../../sdk/session-readonly/scope";
@@ -260,12 +263,6 @@ export interface ManagedCandidateWriteAuthority {
 const managedRoots = new WeakMap<ManagedScope, ReturnType<typeof prepareManagedDirectoryRoot>>();
 
 const managedDirectoryIdentities = new WeakMap<ManagedScope, ManagedDirectoryIdentity>();
-interface VerifiedWindowsSerialRenumbering {
-	readonly volumeGuid: string;
-	readonly previousDev: bigint;
-	readonly currentDev: bigint;
-}
-const verifiedWindowsSerialRenumberings = new WeakMap<ManagedScope, VerifiedWindowsSerialRenumbering[]>();
 const managedDirectoryAuthorities = new WeakMap<ManagedScope, RecoveryFsRoot | undefined>();
 const boundManagedWriteAuthorities = new WeakMap<ManagedScope, ManagedCandidateWriteAuthority>();
 const readManagedGcScopeIdentities = new WeakMap<
@@ -342,22 +339,11 @@ function revalidateManagedDirectoryIdentity(
 			validation.identity.volumeGuid !== undefined &&
 			path.resolve(pathname) === path.resolve(scope.directoryPath)
 		) {
-			const recorded = verifiedWindowsSerialRenumberings.get(scope) ?? [];
-			if (
-				!recorded.some(
-					item =>
-						item.volumeGuid === validation.identity.volumeGuid &&
-						item.previousDev === expected.dev &&
-						item.currentDev === validation.identity.dev,
-				)
-			) {
-				recorded.push({
-					volumeGuid: validation.identity.volumeGuid,
-					previousDev: expected.dev,
-					currentDev: validation.identity.dev,
-				});
-				verifiedWindowsSerialRenumberings.set(scope, recorded);
-			}
+			recordVerifiedWindowsSerialRenumbering(scope, {
+				volumeGuid: validation.identity.volumeGuid,
+				previousDev: expected.dev,
+				currentDev: validation.identity.dev,
+			});
 		}
 		return validation.identity;
 	}
@@ -7395,7 +7381,7 @@ function verifyWindowsSerialRebinding(
 	if (transcriptVolumeGuid !== scopeIdentity.volumeGuid) return "refused";
 	if (persistedVolumeGuid !== undefined)
 		return persistedVolumeGuid === scopeIdentity.volumeGuid ? "verified" : "refused";
-	const transitions = verifiedWindowsSerialRenumberings.get(scope) ?? [];
+	const transitions = verifiedWindowsSerialRenumberingsForScope(scope);
 	return transitions.some(
 		transition =>
 			transition.volumeGuid === scopeIdentity.volumeGuid &&
@@ -7497,7 +7483,7 @@ function candidateOperationHashes(
 	const legacy = legacyStableOperationName(source);
 	if (legacy !== undefined) hashes.add(legacy);
 	const liveDev = canonicalPersistedDeviceId(source.identity.dev, platform);
-	for (const transition of verifiedWindowsSerialRenumberings.get(scope) ?? []) {
+	for (const transition of verifiedWindowsSerialRenumberingsForScope(scope)) {
 		if (canonicalPersistedDeviceId(transition.currentDev, platform) !== liveDev) continue;
 		addForDev(canonicalPersistedDeviceId(transition.previousDev, platform));
 	}
@@ -8093,8 +8079,14 @@ function pendingMigrationForDelete(scope: ManagedScope, candidate: ManagedCandid
 	return false;
 }
 
-function receiptPair(scope: ManagedScope, candidate: ManagedCandidate): ManagedCandidate | undefined {
+interface ManagedReceiptPair {
+	readonly paired?: ManagedCandidate;
+	readonly unresolved: boolean;
+}
+
+function receiptPair(scope: ManagedScope, candidate: ManagedCandidate): ManagedReceiptPair {
 	const directory = path.join(managedInternalDirectory(scope), MANAGED_RECEIPTS_DIRECTORY);
+	let unresolved = false;
 	try {
 		for (const name of fs.readdirSync(directory)) {
 			try {
@@ -8110,17 +8102,15 @@ function receiptPair(scope: ManagedScope, candidate: ManagedCandidate): ManagedC
 							: undefined;
 				if (typeof otherPath !== "string") continue;
 				const other = inspectCandidate(otherPath, candidate.provenance === "v2" ? "legacy" : "v2");
-				if (
-					"code" in other ||
-					!receiptMatches(
-						pathname,
-						candidate.provenance === "legacy" ? candidate : other,
-						candidate.provenance === "v2" ? candidate : other,
-						scope,
-					)
-				)
-					continue;
-				return other;
+				if ("code" in other) continue;
+				const status = receiptMatchStatus(
+					pathname,
+					candidate.provenance === "legacy" ? candidate : other,
+					candidate.provenance === "v2" ? candidate : other,
+					scope,
+				);
+				if (status === "matched") return { paired: other, unresolved };
+				if (status === "unresolved_windows_serial_rebind") unresolved = true;
 			} catch {
 				// Native cleanup residues, symlinks, and malformed files grant no authority;
 				// continue to the deterministic committed receipt instead of aborting the scan.
@@ -8129,7 +8119,7 @@ function receiptPair(scope: ManagedScope, candidate: ManagedCandidate): ManagedC
 	} catch {
 		/* a missing receipts directory grants no shadow authority */
 	}
-	return undefined;
+	return { unresolved };
 }
 
 function validateCandidateForScope(scope: ManagedScope, candidate: ManagedCandidate): ManagedCandidate | undefined {
@@ -9487,7 +9477,15 @@ async function deleteManagedSessionCandidateInternal(
 			message: prepared.message,
 		};
 	let current = validateCandidateForScope(scope, candidate);
-	let paired = current ? receiptPair(scope, current) : undefined;
+	const pairing = current ? receiptPair(scope, current) : undefined;
+	if (pairing?.unresolved)
+		return {
+			kind: "error",
+			code: "durability_not_provable",
+			message:
+				"The legacy migration receipt could not be paired across a Windows volume-serial change; both transcript copies remain unresolved.",
+		};
+	let paired = pairing?.paired;
 	if (paired)
 		assertOwnerTranscriptLocator({
 			transcriptPath: paired.path,
@@ -9558,7 +9556,9 @@ async function deleteManagedSessionCandidateInternal(
 				throw new Error("source_changed");
 			current = lockedCurrent;
 			paired = undefined;
-			if (receiptPair(scope, current)) throw new Error("source_changed");
+			const lockedPairing = receiptPair(scope, current);
+			if (lockedPairing.paired !== undefined) throw new Error("source_changed");
+			if (lockedPairing.unresolved) throw new Error("durability_not_provable");
 			assertFreshVerifiedManagedDelete(scope, current, tombstone);
 		}
 		if (current && pendingMigrationForDelete(scope, current, expected !== undefined))
@@ -9666,7 +9666,9 @@ async function deleteManagedSessionCandidateInternal(
 					!matchesVerifiedManagedDeleteRecord(persistedTargets[0]!, publishedTargets[0]!)
 				)
 					throw new Error("source_changed");
-				if (receiptPair(scope, current)) throw new Error("source_changed");
+				const lockedPairing = receiptPair(scope, current);
+				if (lockedPairing.paired !== undefined) throw new Error("source_changed");
+				if (lockedPairing.unresolved) throw new Error("durability_not_provable");
 				const diskCurrent = validateCandidateForScope(scope, current);
 				if (!diskCurrent || !matchesVerifiedManagedDelete(diskCurrent, expected)) throw new Error("source_changed");
 				assertFreshVerifiedManagedDelete(scope, diskCurrent, tombstone, {});
@@ -9742,11 +9744,19 @@ async function deleteManagedSessionCandidateInternal(
 			deletedAny = true;
 			const verified = observedPending ? target : validateCandidateForScope(scope, target);
 			if (!verified || !sameCandidate(verified, target)) throw new Error("source_changed");
+			const verifiedPair = expected ? receiptPair(scope, verified) : undefined;
 			if (
 				expected &&
-				(observedPending || !matchesVerifiedManagedDelete(verified, expected) || receiptPair(scope, verified))
+				(observedPending ||
+					!matchesVerifiedManagedDelete(verified, expected) ||
+					verifiedPair?.paired !== undefined ||
+					verifiedPair?.unresolved)
 			)
-				throw new Error("source_changed");
+				throw new Error(
+					verifiedPair?.unresolved && verifiedPair.paired === undefined
+						? "durability_not_provable"
+						: "source_changed",
+				);
 			const discoveredDetach =
 				!!observedPending &&
 				(observedPending.detachedArtifactsPath !== pending?.detachedArtifactsPath ||
