@@ -24,6 +24,7 @@ import {
 	prepareRuntimeLockDirectory,
 	SessionDeleteVerificationError,
 	type SessionDerivedTranscriptIdentity,
+	type SessionStorageFileIdentity,
 	type SessionStorageSecurityContext,
 } from "../src/session/session-storage";
 
@@ -38,6 +39,18 @@ const exists = (target: string) =>
 		() => true,
 		() => false,
 	);
+
+async function transcriptIdentity(file: string): Promise<SessionStorageFileIdentity> {
+	const [stat, bytes] = await Promise.all([fs.stat(file, { bigint: true }), fs.readFile(file)]);
+	return {
+		dev: stat.dev,
+		ino: stat.ino,
+		mtimeNs: stat.mtimeNs,
+		size: Number(stat.size),
+		sha256: createHash("sha256").update(bytes).digest("hex"),
+	};
+}
+
 const republishedTranscript = `${JSON.stringify({ type: "session", id: "republished-session", cwd: "/republished" })}\n`;
 
 /** A persisted managed transcript that no process holds. */
@@ -227,6 +240,47 @@ test.each([
 	);
 	expect(await Bun.file(file).text()).toBe(bytes);
 	expect(await Bun.file(artifact).text()).toBe("keep");
+});
+
+test.each([
+	true,
+	undefined,
+] as const)("expected identity refuses a same-ID append and current evidence permits deletion (managed=%s)", async managed => {
+	const { file, sessionId } = await transcript();
+	const artifactsDir = file.slice(0, -6);
+	const artifact = path.join(artifactsDir, "keep.txt");
+	const sidecar = `${file}.spill.capture-stale`;
+	await fs.mkdir(artifactsDir, { recursive: true });
+	await Promise.all([fs.writeFile(artifact, "keep"), fs.writeFile(sidecar, "keep sidecar")]);
+	const originalIdentity = await transcriptIdentity(file);
+	const appended = `${JSON.stringify({
+		type: "message",
+		id: "appended-turn",
+		message: { role: "user", content: "later turn", timestamp: 2 },
+	})}\n`;
+	await fs.appendFile(file, appended);
+	const changedBytes = await fs.readFile(file);
+	expect(JSON.parse(changedBytes.toString("utf8").split("\n", 1)[0]!).id).toBe(sessionId);
+	await expect(
+		deleteEmbeddedSession(file, {
+			managed,
+			expectedSessionId: sessionId,
+			expectedIdentity: originalIdentity,
+		}),
+	).rejects.toMatchObject({ kind: "identity" });
+	expect((await fs.readFile(file)).equals(changedBytes)).toBe(true);
+	expect(await fs.readFile(artifact, "utf8")).toBe("keep");
+	expect(await fs.readFile(sidecar, "utf8")).toBe("keep sidecar");
+	const currentIdentity = await transcriptIdentity(file);
+	expect(currentIdentity.sha256).not.toBe(originalIdentity.sha256);
+	await deleteEmbeddedSession(file, {
+		managed,
+		expectedSessionId: sessionId,
+		expectedIdentity: currentIdentity,
+	});
+	expect(await exists(file)).toBe(false);
+	expect(await exists(artifactsDir)).toBe(false);
+	expect(await exists(sidecar)).toBe(false);
 });
 
 test.each([
@@ -461,6 +515,27 @@ test.each([
 	expect(await exists(file)).toBe(false);
 	expect(await exists(spill)).toBe(false);
 	expect(await fs.readFile(`${file}.spill.capture-new`, "utf8")).toBe("keep");
+}, 30000);
+
+test("an interrupted managed deletion refuses a different expected identity", async () => {
+	const { file, sessionId } = await transcript();
+	const child = crashManagedDeletionAfterTranscriptUnlink(file, sessionId, false, true);
+	expect(child.exitCode, child.stderr.toString()).toBe(86);
+	expect(await exists(file)).toBe(true);
+	const wrong = { ...(await transcriptIdentity(file)), sha256: "0".repeat(64) };
+	await expect(
+		deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId, expectedIdentity: wrong }),
+	).rejects.toThrow();
+	expect(await exists(file)).toBe(true);
+}, 30000);
+
+test("an interrupted managed deletion resumes with the matching expected identity", async () => {
+	const { file, sessionId } = await transcript();
+	const child = crashManagedDeletionAfterTranscriptUnlink(file, sessionId, false, true);
+	expect(child.exitCode, child.stderr.toString()).toBe(86);
+	const expectedIdentity = await transcriptIdentity(file);
+	await deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId, expectedIdentity });
+	expect(await exists(file)).toBe(false);
 }, 30000);
 
 test("a displaced managed transcript cannot be certified by absence", async () => {
