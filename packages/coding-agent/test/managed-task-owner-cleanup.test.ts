@@ -1,15 +1,22 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { NativeExactUnlinkResult, NativeOwnerOnlySecurityResult } from "@gajae-code/natives";
+import * as native from "@gajae-code/natives";
+import { captureManagedFileNoFollow } from "../src/sdk/session-readonly/inspection";
 import {
 	bindManagedCandidateDigest,
 	listManagedCandidates,
+	MANAGED_RECEIPTS_DIRECTORY,
+	MANAGED_SESSION_BINDING_FILE,
 	type ManagedCandidate,
 	type ManagedScope,
 	ManagedSessionScopeTestHooks,
+	managedInternalDirectory,
 	resolveManagedScope,
+	scopeDigest,
 } from "../src/sdk/session-readonly/scope";
 import type {
 	ManagedGcSessionRetirementReceipt,
@@ -20,6 +27,8 @@ import {
 	deleteManagedSessionCandidate,
 	type ManagedDeleteCandidateResult,
 	managedDirectoryIdentityForScope,
+	managedGcProtocolScopeInspectorForScope,
+	prepareManagedSessionScopeForWrite,
 	prepareManagedSessionScopeForWriteSync,
 	publishManagedGcSessionRetirementReceipt,
 	readManagedGcSessionRetirementReceipt,
@@ -27,18 +36,25 @@ import {
 	resolveManagedScopeForWrite,
 	taskArtifactOwnerStorageContextForScope,
 } from "../src/session/internal/managed-session-scope";
-import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
+import {
+	ManagedSessionDescendantStore,
+	ManagedSessionStorageTestHooks,
+} from "../src/session/internal/managed-session-storage";
 import {
 	captureTaskArtifactOwnerDeletionEvidence,
 	newSessionRootStore,
+	TaskArtifactOwnerAccessTestHooks,
 } from "../src/session/internal/task-artifact-owner-access";
+import { ensureManagedTaskArtifactOwner, restoreManagedTaskArtifactOwner } from "../src/session/task-artifact-owner";
 import {
 	OWNER_DIRECTORY,
 	OWNER_MANIFEST,
 	OWNER_SCHEMA_VERSION,
 	ownerIdForSession,
 	ownerRelativePath,
+	parseTaskArtifactOwnerDeletionEvidence,
 	parseTaskArtifactOwnerLocator,
+	rebindTaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerLocator,
 } from "../src/session/task-artifact-owner-codec";
@@ -62,6 +78,12 @@ const roots: string[] = [];
 
 afterEach(() => {
 	ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+	ManagedSessionScopeTestHooks.platform = undefined;
+	ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
+	TaskArtifactOwnerAccessTestHooks.platform = undefined;
+	TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = undefined;
+	ManagedSessionStorageTestHooks.forcePathBacked = undefined;
+	vi.restoreAllMocks();
 	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -227,7 +249,637 @@ async function addSiblingTranscript(
 	return { scope, path: transcriptPath, candidate: candidateFor(scope, transcriptPath) };
 }
 
+const WINDOWS_VOLUME_GUID = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+
+function windowsDirectoryIdentity(pathname: string) {
+	const stat = fs.lstatSync(pathname, { bigint: true });
+	return {
+		ok: true as const,
+		platform: "win32" as const,
+		canonicalPath: `${WINDOWS_VOLUME_GUID}\\${path.basename(pathname)}`,
+		dev: stat.dev.toString(),
+		ino: stat.ino.toString(),
+	};
+}
+
+function installWindowsOwnerHooks(): void {
+	ManagedSessionScopeTestHooks.platform = "win32";
+	ManagedSessionScopeTestHooks.resolveDirectoryIdentity = windowsDirectoryIdentity;
+	TaskArtifactOwnerAccessTestHooks.platform = "win32";
+	TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = windowsDirectoryIdentity;
+}
+
+async function serialRenumberedFixture(
+	mode: "missing" | "prepared" | "legacy" | "legacy-artifacts-removed",
+): Promise<Fixture & { readonly oldLocator: TaskArtifactOwnerLocator }> {
+	installWindowsOwnerHooks();
+	const fixture = makeFixture();
+	const liveDev = BigInt(fixture.locator.directoryDev);
+	let oldDev = (liveDev + 1n) & 0xffffffffn;
+	if (oldDev === liveDev) oldDev = (liveDev + 2n) & 0xffffffffn;
+	const oldLocator: TaskArtifactOwnerLocator = { ...fixture.locator, directoryDev: oldDev.toString() };
+	await Bun.write(
+		path.join(fixture.ownerPath, OWNER_MANIFEST),
+		`${JSON.stringify({ ...oldLocator, sessionId: fixture.sessionId, directoryVolumeGuid: WINDOWS_VOLUME_GUID })}\n`,
+	);
+	await Bun.write(
+		fixture.transcriptPath,
+		`${JSON.stringify({ type: "session", id: fixture.sessionId, cwd: fixture.cwd, version: 4, taskArtifactOwner: oldLocator })}\n`,
+	);
+	const liveEvidence = captureTaskArtifactOwnerDeletionEvidence(
+		taskArtifactOwnerStorageContextForScope(fixture.scope),
+		fixture.sessionId,
+		oldLocator,
+	);
+	if (!liveEvidence) throw new Error("serial_rebind_live_evidence_missing");
+	let oldEvidence = rebindTaskArtifactOwnerDeletionEvidence(
+		liveEvidence,
+		liveDev,
+		oldDev,
+		"win32",
+		WINDOWS_VOLUME_GUID,
+	);
+	oldEvidence = parseTaskArtifactOwnerDeletionEvidence({
+		...oldEvidence,
+		treeSnapshot: {
+			...oldEvidence.treeSnapshot,
+			entries: oldEvidence.treeSnapshot.entries.map(entry => {
+				const { quarantineDev: _quarantineDev, ...rest } = entry;
+				return rest;
+			}),
+		},
+	});
+	if (mode === "legacy" || mode === "legacy-artifacts-removed") {
+		const { volumeGuid: _volumeGuid, ...legacyFields } = oldEvidence;
+		oldEvidence = parseTaskArtifactOwnerDeletionEvidence(legacyFields);
+	}
+	if (mode !== "missing") {
+		const stat = fs.lstatSync(fixture.transcriptPath, { bigint: true });
+		const bytes = Buffer.from(await Bun.file(fixture.transcriptPath).arrayBuffer());
+		const common = {
+			schemaVersion: 1,
+			scope: scopeDigest(fixture.scope.platform, fixture.scope.canonicalCwd),
+			transcriptPath: fixture.transcriptPath,
+			sessionId: fixture.sessionId,
+			cwd: fixture.cwd,
+			transcriptIdentity: {
+				dev: oldDev.toString(),
+				ino: stat.ino.toString(),
+				nlink: stat.nlink.toString(),
+				size: Number(stat.size),
+				mtimeNs: stat.mtimeNs.toString(),
+				sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
+			},
+			taskArtifactOwnerDeletionEvidence: oldEvidence,
+		};
+		const transcriptKey = crypto
+			.createHash("sha256")
+			.update(path.resolve(fixture.transcriptPath), "utf8")
+			.digest("hex");
+		const receiptsDirectory = path.join(
+			managedInternalDirectory(fixture.scope),
+			MANAGED_RECEIPTS_DIRECTORY,
+			MANAGED_SESSION_BINDING_FILE,
+		);
+		const recordPath = path.join(receiptsDirectory, `gc-retirement-${transcriptKey}-prepared.json`);
+		await Bun.write(recordPath, `${JSON.stringify({ ...common, state: "prepared" })}\n`);
+		fs.chmodSync(recordPath, 0o600);
+		if (mode === "legacy-artifacts-removed") {
+			const artifactsRemovedPath = path.join(
+				receiptsDirectory,
+				`gc-retirement-${transcriptKey}-artifacts_removed.json`,
+			);
+			await Bun.write(
+				artifactsRemovedPath,
+				`${JSON.stringify({ ...common, state: "artifacts_removed", artifactsRemoved: true })}\n`,
+			);
+			fs.chmodSync(artifactsRemovedPath, 0o600);
+		}
+	}
+	return { ...fixture, oldLocator };
+}
+
 describe("managed task-artifact owner cleanup", () => {
+	it.each([
+		"missing",
+		"prepared",
+	] as const)("retires a Windows owner after verified serial renumbering (receipt=%s)", async mode => {
+		const fixture = await serialRenumberedFixture(mode);
+		const result = await deleteManagedSessionCandidate(
+			fixture.scope,
+			candidateFor(fixture.scope, fixture.transcriptPath),
+		);
+		if (result.kind === "error") throw new Error(JSON.stringify(result));
+		expect(result.kind).not.toBe("error");
+		expect(["deleted", "already_deleted", "cleanup_pending"]).toContain(result.kind);
+		const receipt = await ownerReceipt(fixture);
+		if (receipt) {
+			expect(receipt.taskArtifactOwnerLocator.directoryDev).toBe(fixture.locator.directoryDev);
+			expect(receipt.taskArtifactOwnerDeletionEvidence.locator.directoryDev).toBe(fixture.locator.directoryDev);
+		}
+	});
+
+	it("reconciles completed cleanup owner evidence after a verified Windows serial renumbering", async () => {
+		installWindowsOwnerHooks();
+		const fixture = makeFixture();
+		const originalRemove = native.exactRemoveDirectoryTree;
+		vi.spyOn(native, "exactRemoveDirectoryTree").mockImplementation((pathname, tree, options) => {
+			if (pathname === fixture.ownerPath || pathname === `${fixture.ownerPath}.removing`) {
+				fs.rmSync(String(pathname), { recursive: true, force: true });
+				return { ok: true } as NativeExactUnlinkResult;
+			}
+			return originalRemove(pathname, tree, options);
+		});
+		const result = await deleteManagedSessionCandidate(
+			fixture.scope,
+			candidateFor(fixture.scope, fixture.transcriptPath),
+		);
+		expect(result.kind).not.toBe("error");
+		const receipt = await ownerReceipt(fixture);
+		expect(receipt?.state).toBe("owner_retired");
+		ManagedSessionStorageTestHooks.forcePathBacked = true;
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		const verifyExpected = vi
+			.spyOn(native, "verifyOwnerOnlyPathSecurityExpected")
+			.mockReturnValue({ ok: true } as NativeOwnerOnlySecurityResult);
+		const verifyPath = vi
+			.spyOn(native, "verifyOwnerOnlyPathSecurity")
+			.mockReturnValue({ ok: true } as NativeOwnerOnlySecurityResult);
+		const rawLstat = fs.lstatSync.bind(fs);
+		const rawFstat = fs.fstatSync.bind(fs);
+		const rawOpen = fs.openSync.bind(fs);
+		const descriptors = new Map<number, string>();
+		const sessionsRoot = path.resolve(fixture.sessionsRoot);
+		const underShiftedPath = (target: unknown): boolean => {
+			const resolved = path.resolve(String(target));
+			return resolved === sessionsRoot || resolved.startsWith(`${sessionsRoot}${path.sep}`);
+		};
+		const shiftedStat = (stat: fs.BigIntStats): fs.BigIntStats =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: stat.dev + 1n });
+		const open = vi.spyOn(fs, "openSync").mockImplementation(((
+			target: fs.PathLike,
+			flags: fs.OpenMode,
+			mode?: fs.Mode,
+		) => {
+			const descriptor = rawOpen(target, flags, mode);
+			descriptors.set(descriptor, path.resolve(String(target)));
+			return descriptor;
+		}) as typeof fs.openSync);
+		const lstat = vi.spyOn(fs, "lstatSync").mockImplementation(((
+			target: fs.PathLike,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawLstat(target, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && underShiftedPath(target) ? shiftedStat(stat) : stat;
+		}) as typeof fs.lstatSync);
+		const fstat = vi.spyOn(fs, "fstatSync").mockImplementation(((
+			descriptor: number,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawFstat(descriptor, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && underShiftedPath(descriptors.get(descriptor) ?? "")
+				? shiftedStat(stat)
+				: stat;
+		}) as typeof fs.fstatSync);
+		try {
+			const bindingPath = path.join(fixture.scope.directoryPath, MANAGED_SESSION_BINDING_FILE);
+			const protocolPath = managedInternalDirectory(fixture.scope);
+			const binding = captureManagedFileNoFollow(bindingPath);
+			const bindingStat = fs.lstatSync(bindingPath, { bigint: true });
+			const scopeStat = fs.lstatSync(fixture.scope.directoryPath, { bigint: true });
+			const protocolStat = fs.lstatSync(protocolPath, { bigint: true });
+			await expect(
+				managedGcProtocolScopeInspectorForScope(fixture.scope)([
+					{
+						scopePath: fixture.scope.directoryPath,
+						scopeIdentity: {
+							path: fixture.scope.directoryPath,
+							dev: scopeStat.dev.toString(),
+							ino: scopeStat.ino.toString(),
+						},
+						bindingIdentity: {
+							name: MANAGED_SESSION_BINDING_FILE,
+							dev: binding.identity.dev.toString(),
+							ino: binding.identity.ino.toString(),
+							nlink: binding.identity.nlink.toString(),
+							size: binding.identity.size,
+							mtimeNs: binding.identity.mtimeNs.toString(),
+							ctimeNs: binding.identity.ctimeNs.toString(),
+							mode: Number(bindingStat.mode & 0o777n),
+							sha256: binding.identity.sha256,
+						},
+						protocolIdentity: {
+							path: protocolPath,
+							dev: protocolStat.dev.toString(),
+							ino: protocolStat.ino.toString(),
+							mtimeNs: protocolStat.mtimeNs.toString(),
+							ctimeNs: protocolStat.ctimeNs.toString(),
+							mode: Number(protocolStat.mode & 0o777n),
+						},
+					},
+				]),
+			).resolves.toHaveLength(1);
+		} finally {
+			fstat.mockRestore();
+			lstat.mockRestore();
+			open.mockRestore();
+			verifyPath.mockRestore();
+			verifyExpected.mockRestore();
+			if (platform) Object.defineProperty(process, "platform", platform);
+		}
+	});
+
+	it("accepts additive quarantine provenance after returning to the original Windows serial", async () => {
+		installWindowsOwnerHooks();
+		const fixture = makeFixture();
+		const originalRemove = native.exactRemoveDirectoryTree;
+		const removeTree = vi.spyOn(native, "exactRemoveDirectoryTree").mockImplementation((pathname, tree, options) => {
+			if (pathname === fixture.ownerPath || pathname === `${fixture.ownerPath}.removing`) {
+				fs.rmSync(String(pathname), { recursive: true, force: true });
+				return { ok: true } as NativeExactUnlinkResult;
+			}
+			return originalRemove(pathname, tree, options);
+		});
+		try {
+			const result = await deleteManagedSessionCandidate(
+				fixture.scope,
+				candidateFor(fixture.scope, fixture.transcriptPath),
+			);
+			if (result.kind === "error") throw new Error(JSON.stringify(result));
+			const tombstones = path.join(managedInternalDirectory(fixture.scope), "tombstones");
+			const completedName = fs.readdirSync(tombstones).find(name => name.includes(".cleanup-completed-"));
+			if (!completedName) throw new Error("Missing completed cleanup receipt");
+			const completedPath = path.join(tombstones, completedName);
+			const completedRecord = JSON.parse(await Bun.file(completedPath).text()) as {
+				taskArtifactOwnerDeletionEvidence: TaskArtifactOwnerDeletionEvidence;
+				taskArtifactOwnerRetirementOutcome: { evidence: TaskArtifactOwnerDeletionEvidence };
+			};
+			// Simulate the anchored completion record retaining naming provenance from an
+			// intermediate serial while the unchanged owner journal remains minimal.
+			for (const evidence of [
+				completedRecord.taskArtifactOwnerDeletionEvidence,
+				completedRecord.taskArtifactOwnerRetirementOutcome.evidence,
+			]) {
+				for (const entry of evidence.treeSnapshot.entries as unknown as Array<{
+					dev: string;
+					quarantineDev?: string;
+				}>) {
+					entry.quarantineDev = entry.dev;
+				}
+			}
+			await Bun.write(completedPath, `${JSON.stringify(completedRecord)}\n`);
+			const ownerAfterDelete = await ownerReceipt(fixture);
+			expect(ownerAfterDelete?.state).toBe("owner_retired");
+			expect(
+				ownerAfterDelete?.taskArtifactOwnerDeletionEvidence.treeSnapshot.entries.some(
+					entry => entry.quarantineDev !== undefined,
+				),
+			).toBe(false);
+
+			ManagedSessionStorageTestHooks.forcePathBacked = true;
+			const platform = Object.getOwnPropertyDescriptor(process, "platform");
+			Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+			const verifyExpected = vi
+				.spyOn(native, "verifyOwnerOnlyPathSecurityExpected")
+				.mockReturnValue({ ok: true } as NativeOwnerOnlySecurityResult);
+			const verifyPath = vi
+				.spyOn(native, "verifyOwnerOnlyPathSecurity")
+				.mockReturnValue({ ok: true } as NativeOwnerOnlySecurityResult);
+			try {
+				const bindingPath = path.join(fixture.scope.directoryPath, MANAGED_SESSION_BINDING_FILE);
+				const protocolPath = managedInternalDirectory(fixture.scope);
+				const binding = captureManagedFileNoFollow(bindingPath);
+				const bindingStat = fs.lstatSync(bindingPath, { bigint: true });
+				const scopeStat = fs.lstatSync(fixture.scope.directoryPath, { bigint: true });
+				const protocolStat = fs.lstatSync(protocolPath, { bigint: true });
+				await expect(
+					managedGcProtocolScopeInspectorForScope(fixture.scope)([
+						{
+							scopePath: fixture.scope.directoryPath,
+							scopeIdentity: {
+								path: fixture.scope.directoryPath,
+								dev: scopeStat.dev.toString(),
+								ino: scopeStat.ino.toString(),
+							},
+							bindingIdentity: {
+								name: MANAGED_SESSION_BINDING_FILE,
+								dev: binding.identity.dev.toString(),
+								ino: binding.identity.ino.toString(),
+								nlink: binding.identity.nlink.toString(),
+								size: binding.identity.size,
+								mtimeNs: binding.identity.mtimeNs.toString(),
+								ctimeNs: binding.identity.ctimeNs.toString(),
+								mode: Number(bindingStat.mode & 0o777n),
+								sha256: binding.identity.sha256,
+							},
+							protocolIdentity: {
+								path: protocolPath,
+								dev: protocolStat.dev.toString(),
+								ino: protocolStat.ino.toString(),
+								mtimeNs: protocolStat.mtimeNs.toString(),
+								ctimeNs: protocolStat.ctimeNs.toString(),
+								mode: Number(protocolStat.mode & 0o777n),
+							},
+						},
+					]),
+				).resolves.toHaveLength(1);
+			} finally {
+				verifyPath.mockRestore();
+				verifyExpected.mockRestore();
+				if (platform) Object.defineProperty(process, "platform", platform);
+			}
+		} finally {
+			removeTree.mockRestore();
+		}
+	});
+
+	it("anchors completed cleanup owner evidence across successive verified Windows serial renumbers", async () => {
+		const fixture = await serialRenumberedFixture("prepared");
+		const receiptsDirectory = path.join(
+			managedInternalDirectory(fixture.scope),
+			MANAGED_RECEIPTS_DIRECTORY,
+			MANAGED_SESSION_BINDING_FILE,
+		);
+		const preparedName = fs
+			.readdirSync(receiptsDirectory)
+			.find(name => name.startsWith("gc-retirement-") && name.endsWith("-prepared.json"));
+		if (!preparedName) throw new Error("Missing prepared owner receipt");
+		const preparedRecord = JSON.parse(await Bun.file(path.join(receiptsDirectory, preparedName)).text()) as {
+			taskArtifactOwnerDeletionEvidence: { volumeGuid?: string; locator: { directoryDev: string } };
+		};
+		const evidence = preparedRecord.taskArtifactOwnerDeletionEvidence;
+		const preparedPath = path.join(managedInternalDirectory(fixture.scope), MANAGED_RECEIPTS_DIRECTORY, preparedName);
+		await Bun.write(preparedPath, `${JSON.stringify(preparedRecord)}\n`);
+		fs.chmodSync(preparedPath, 0o600);
+		fs.rmSync(receiptsDirectory, { recursive: true, force: true });
+		const originalRemove = native.exactRemoveDirectoryTree;
+		const removeTree = vi.spyOn(native, "exactRemoveDirectoryTree").mockImplementation((pathname, tree, options) => {
+			if (pathname === fixture.ownerPath || pathname === `${fixture.ownerPath}.removing`) {
+				fs.rmSync(String(pathname), { recursive: true, force: true });
+				return { ok: true } as NativeExactUnlinkResult;
+			}
+			return originalRemove(pathname, tree, options);
+		});
+		const candidate = candidateFor(fixture.scope, fixture.transcriptPath);
+		const oldDev = BigInt(fixture.oldLocator.directoryDev);
+		const liveDev = BigInt(fixture.locator.directoryDev);
+		const transcriptStat = fs.lstatSync(fixture.transcriptPath, { bigint: true });
+		expect(liveDev).not.toBe(oldDev);
+		const tombstoneName = `${crypto.createHash("sha256").update("windows-old-authorization").digest("hex")}.json`;
+		const tombstonePath = path.join(managedInternalDirectory(fixture.scope), "tombstones", tombstoneName);
+		await Bun.write(
+			tombstonePath,
+			`${JSON.stringify({
+				schemaVersion: 2,
+				state: "retired",
+				scope: scopeDigest(fixture.scope.platform, fixture.scope.canonicalCwd),
+				targets: [
+					{
+						path: fixture.transcriptPath,
+						sessionId: fixture.sessionId,
+						cwd: fixture.cwd,
+						provenance: "v2",
+						...(evidence.volumeGuid === undefined ? {} : { volumeGuid: evidence.volumeGuid }),
+						identity: {
+							canonicalPath: candidate.identity.canonicalPath,
+							sessionId: candidate.identity.sessionId,
+							dev: oldDev.toString(),
+							ino: candidate.identity.ino.toString(),
+							nlink: transcriptStat.nlink.toString(),
+							size: candidate.identity.size,
+							mtimeMs: candidate.identity.mtimeMs,
+							mtimeNs: candidate.identity.mtimeNs.toString(),
+							sha256: candidate.identity.sha256,
+						},
+						taskArtifactOwnerDeletionEvidence: evidence,
+					},
+				],
+			})}\n`,
+		);
+		fs.chmodSync(tombstonePath, 0o600);
+		await expect(prepareManagedSessionScopeForWrite(fixture.scope)).resolves.toMatchObject({ kind: "resolved" });
+		const tombstones = path.join(managedInternalDirectory(fixture.scope), "tombstones");
+		const completedName = fs.readdirSync(tombstones).find(name => name.includes(".cleanup-completed-"));
+		if (!completedName) throw new Error("Missing completed cleanup receipt");
+		const completed = JSON.parse(await Bun.file(path.join(tombstones, completedName)).text()) as {
+			target: { identity: { dev: string } };
+			taskArtifactOwnerDeletionEvidence: { locator: { directoryDev: string } };
+			taskArtifactOwnerRetirementOutcome: { evidence: { locator: { directoryDev: string } } };
+		};
+		expect(completed.target.identity.dev).toBe(oldDev.toString());
+		expect(completed.taskArtifactOwnerDeletionEvidence.locator.directoryDev).toBe(oldDev.toString());
+		expect(completed.taskArtifactOwnerRetirementOutcome.evidence.locator.directoryDev).toBe(oldDev.toString());
+		const receipt = await ownerReceipt(fixture);
+		expect(receipt?.state).toBe("owner_retired");
+		expect(receipt?.taskArtifactOwnerDeletionEvidence.locator.directoryDev).toBe(liveDev.toString());
+
+		// A second serial renumber after completion must still validate the anchored receipt.
+		ManagedSessionStorageTestHooks.forcePathBacked = true;
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		const verifyExpected = vi
+			.spyOn(native, "verifyOwnerOnlyPathSecurityExpected")
+			.mockReturnValue({ ok: true } as NativeOwnerOnlySecurityResult);
+		const verifyPath = vi
+			.spyOn(native, "verifyOwnerOnlyPathSecurity")
+			.mockReturnValue({ ok: true } as NativeOwnerOnlySecurityResult);
+		const rawLstat = fs.lstatSync.bind(fs);
+		const rawFstat = fs.fstatSync.bind(fs);
+		const rawOpen = fs.openSync.bind(fs);
+		const descriptors = new Map<number, string>();
+		const sessionsRoot = path.resolve(fixture.sessionsRoot);
+		const underShiftedPath = (target: unknown): boolean => {
+			const resolved = path.resolve(String(target));
+			return resolved === sessionsRoot || resolved.startsWith(`${sessionsRoot}${path.sep}`);
+		};
+		const shiftedStat = (stat: fs.BigIntStats): fs.BigIntStats =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: liveDev + 2n });
+		const open = vi.spyOn(fs, "openSync").mockImplementation(((
+			target: fs.PathLike,
+			flags: fs.OpenMode,
+			mode?: fs.Mode,
+		) => {
+			const descriptor = rawOpen(target, flags, mode);
+			descriptors.set(descriptor, path.resolve(String(target)));
+			return descriptor;
+		}) as typeof fs.openSync);
+		const lstat = vi.spyOn(fs, "lstatSync").mockImplementation(((
+			target: fs.PathLike,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawLstat(target, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && underShiftedPath(target) ? shiftedStat(stat) : stat;
+		}) as typeof fs.lstatSync);
+		const fstat = vi.spyOn(fs, "fstatSync").mockImplementation(((
+			descriptor: number,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawFstat(descriptor, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && underShiftedPath(descriptors.get(descriptor) ?? "")
+				? shiftedStat(stat)
+				: stat;
+		}) as typeof fs.fstatSync);
+		try {
+			const bindingPath = path.join(fixture.scope.directoryPath, MANAGED_SESSION_BINDING_FILE);
+			const protocolPath = managedInternalDirectory(fixture.scope);
+			const binding = captureManagedFileNoFollow(bindingPath);
+			const bindingStat = fs.lstatSync(bindingPath, { bigint: true });
+			const scopeStat = fs.lstatSync(fixture.scope.directoryPath, { bigint: true });
+			const protocolStat = fs.lstatSync(protocolPath, { bigint: true });
+			await expect(
+				managedGcProtocolScopeInspectorForScope(fixture.scope)([
+					{
+						scopePath: fixture.scope.directoryPath,
+						scopeIdentity: {
+							path: fixture.scope.directoryPath,
+							dev: scopeStat.dev.toString(),
+							ino: scopeStat.ino.toString(),
+						},
+						bindingIdentity: {
+							name: MANAGED_SESSION_BINDING_FILE,
+							dev: binding.identity.dev.toString(),
+							ino: binding.identity.ino.toString(),
+							nlink: binding.identity.nlink.toString(),
+							size: binding.identity.size,
+							mtimeNs: binding.identity.mtimeNs.toString(),
+							ctimeNs: binding.identity.ctimeNs.toString(),
+							mode: Number(bindingStat.mode & 0o777n),
+							sha256: binding.identity.sha256,
+						},
+						protocolIdentity: {
+							path: protocolPath,
+							dev: protocolStat.dev.toString(),
+							ino: protocolStat.ino.toString(),
+							mtimeNs: protocolStat.mtimeNs.toString(),
+							ctimeNs: protocolStat.ctimeNs.toString(),
+							mode: Number(protocolStat.mode & 0o777n),
+						},
+					},
+				]),
+			).resolves.toHaveLength(1);
+		} finally {
+			fstat.mockRestore();
+			lstat.mockRestore();
+			open.mockRestore();
+			verifyPath.mockRestore();
+			verifyExpected.mockRestore();
+			removeTree.mockRestore();
+			if (platform) Object.defineProperty(process, "platform", platform);
+		}
+	});
+
+	it("keeps an evidence-covered owner manifest intact when restoring before retirement resumes", async () => {
+		const fixture = await serialRenumberedFixture("prepared");
+		const manifestPath = path.join(fixture.ownerPath, OWNER_MANIFEST);
+		const manifestBefore = await Bun.file(manifestPath).bytes();
+		const manifestStatBefore = fs.lstatSync(manifestPath, { bigint: true });
+		const owner = restoreManagedTaskArtifactOwner(
+			taskArtifactOwnerStorageContextForScope(fixture.scope),
+			fixture.sessionId,
+			fixture.oldLocator,
+		);
+		try {
+			expect(owner.locator.directoryDev).toBe(fixture.locator.directoryDev);
+			const manifestStatAfter = fs.lstatSync(manifestPath, { bigint: true });
+			expect(await Bun.file(manifestPath).bytes()).toEqual(manifestBefore);
+			expect(manifestStatAfter.ino).toBe(manifestStatBefore.ino);
+			expect(manifestStatAfter.mtimeNs).toBe(manifestStatBefore.mtimeNs);
+		} finally {
+			owner.manager.getManagedStore()?.close();
+		}
+		const result = await deleteManagedSessionCandidate(
+			fixture.scope,
+			candidateFor(fixture.scope, fixture.transcriptPath),
+		);
+		if (result.kind === "error") throw new Error(JSON.stringify(result));
+		expect(result.kind).not.toBe("error");
+	});
+
+	it.each([
+		["recorded locator", true],
+		["existing owner directory", false],
+	] as const)("does not enroll a legacy owner manifest while retirement evidence is pending during %s ensure", async (_label, withLocator) => {
+		installWindowsOwnerHooks();
+		const fixture = makeFixture();
+		const manifestPath = path.join(fixture.ownerPath, OWNER_MANIFEST);
+		const manifestBefore = await Bun.file(manifestPath).bytes();
+		const manifestStatBefore = fs.lstatSync(manifestPath, { bigint: true });
+		const evidence = captureTaskArtifactOwnerDeletionEvidence(
+			taskArtifactOwnerStorageContextForScope(fixture.scope),
+			fixture.sessionId,
+			fixture.locator,
+		);
+		if (!evidence) throw new Error("pending_retirement_evidence_missing");
+		const prepared = await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...fixture.target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: evidence,
+		});
+		expect(prepared.state).toBe("prepared");
+
+		const owner = await ensureManagedTaskArtifactOwner(
+			taskArtifactOwnerStorageContextForScope(fixture.scope),
+			fixture.sessionId,
+			withLocator ? fixture.locator : undefined,
+		);
+		try {
+			expect(owner.locator).toEqual(fixture.locator);
+			expect(await Bun.file(manifestPath).bytes()).toEqual(manifestBefore);
+			const manifestStatAfter = fs.lstatSync(manifestPath, { bigint: true });
+			expect(manifestStatAfter.ino).toBe(manifestStatBefore.ino);
+			expect(manifestStatAfter.mtimeNs).toBe(manifestStatBefore.mtimeNs);
+		} finally {
+			owner.manager.getManagedStore()?.close();
+		}
+
+		const result = await deleteManagedSessionCandidate(
+			fixture.scope,
+			candidateFor(fixture.scope, fixture.transcriptPath),
+		);
+		if (result.kind === "error") throw new Error(JSON.stringify(result));
+		expect(result.kind).not.toBe("error");
+	});
+
+	it.each([
+		"legacy",
+		"legacy-artifacts-removed",
+	] as const)("reauthorizes a legacy Windows receipt with live volume provenance across a serial renumber (receipt=%s)", async mode => {
+		const fixture = await serialRenumberedFixture(mode);
+		const result = await deleteManagedSessionCandidate(
+			fixture.scope,
+			candidateFor(fixture.scope, fixture.transcriptPath),
+		);
+		expect(result.kind).not.toBe("error");
+		const receipt = await ownerReceipt(fixture);
+		if (!receipt) throw new Error("legacy_receipt_missing");
+		expect(receipt.taskArtifactOwnerLocator.directoryDev).toBe(fixture.locator.directoryDev);
+		expect(receipt.taskArtifactOwnerDeletionEvidence.locator.directoryDev).toBe(fixture.locator.directoryDev);
+		expect(receipt.taskArtifactOwnerDeletionEvidence.volumeGuid).toBe(WINDOWS_VOLUME_GUID.toLowerCase());
+	});
+
+	it("reconciles a legacy Windows receipt with the live capture volume GUID on the same volume", async () => {
+		const fixture = makeFixture();
+		const prepared = await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...fixture.target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		expect(prepared.state).toBe("prepared");
+		expect(prepared.taskArtifactOwnerDeletionEvidence.volumeGuid).toBeUndefined();
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = windowsDirectoryIdentity;
+		const result = await deleteManagedSessionCandidate(
+			fixture.scope,
+			candidateFor(fixture.scope, fixture.transcriptPath),
+		);
+		expect(result.kind).not.toBe("error");
+		expect(fs.existsSync(fixture.transcriptPath)).toBe(false);
+		const receipt = await ownerReceipt(fixture);
+		if (!receipt) throw new Error("legacy_windows_receipt_missing");
+		expect(["owner_pending", "owner_retired"]).toContain(receipt.state);
+	});
+
 	it("establishes async writer authority for an owner-bearing cold scope", async () => {
 		const fixture = makeFixture();
 		const cold = resolveManagedScope({

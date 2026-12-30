@@ -4,8 +4,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	type ConfiguredModelChain,
+	type DefaultModelSelectionStage,
 	type SessionContext,
 	SessionManager,
+	SessionManagerTestHooks,
 } from "@gajae-code/coding-agent/session/session-manager";
 import { FileSessionStorage } from "@gajae-code/coding-agent/session/session-storage";
 import {
@@ -38,6 +40,97 @@ function chain(entries: string[], origin = "model_selection"): ConfiguredModelCh
 }
 
 describe("SessionManager configured model chain persistence", () => {
+	it("normalizes signed Windows devices when promoting an explicit preserved selection", async () => {
+		const root = makeTempDir();
+		const sessionFile = path.join(root, "explicit-signed-device.jsonl");
+		const initial = await SessionManager.open(sessionFile);
+		try {
+			initial.appendMessage({ role: "user", content: "before selection", timestamp: Date.now() });
+			await initial.flush();
+		} finally {
+			await initial.close();
+		}
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		const rawLstat = fs.lstatSync.bind(fs);
+		const rawStat = fs.statSync.bind(fs);
+		const rawFstat = fs.fstatSync.bind(fs);
+		const rawOpen = fs.openSync.bind(fs);
+		const descriptors = new Map<number, string>();
+		const target = path.resolve(sessionFile);
+		const signed = (stat: fs.BigIntStats): fs.BigIntStats =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: -1n }) as fs.BigIntStats;
+		const open = spyOn(fs, "openSync").mockImplementation(((
+			targetPath: fs.PathLike,
+			flags: fs.OpenMode,
+			mode?: fs.Mode,
+		) => {
+			const descriptor = rawOpen(targetPath, flags, mode);
+			descriptors.set(descriptor, path.resolve(String(targetPath)));
+			return descriptor;
+		}) as typeof fs.openSync);
+		const lstat = spyOn(fs, "lstatSync").mockImplementation(((
+			targetPath: fs.PathLike,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawLstat(targetPath, options) as fs.BigIntStats;
+			if (typeof stat.dev !== "bigint" || !stat.isFile() || path.resolve(String(targetPath)) !== target) return stat;
+			return signed(stat);
+		}) as typeof fs.lstatSync);
+		const statSync = spyOn(fs, "statSync").mockImplementation(((
+			targetPath: fs.PathLike,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawStat(targetPath, options) as fs.BigIntStats;
+			if (typeof stat.dev !== "bigint" || !stat.isFile() || path.resolve(String(targetPath)) !== target) return stat;
+			return signed(stat);
+		}) as typeof fs.statSync);
+		const fstat = spyOn(fs, "fstatSync").mockImplementation(((descriptor: number, options?: fs.StatSyncOptions) => {
+			const stat = rawFstat(descriptor, options) as fs.BigIntStats;
+			if (typeof stat.dev !== "bigint" || !stat.isFile() || descriptors.get(descriptor) !== target) return stat;
+			return signed(stat);
+		}) as typeof fs.fstatSync);
+		try {
+			const session = await SessionManager.open(sessionFile);
+			try {
+				const rawReadRangeSync = FileSessionStorage.prototype.readRangeSync;
+				const readRange = spyOn(FileSessionStorage.prototype, "readRangeSync").mockImplementation(function (
+					this: FileSessionStorage,
+					pathname: string,
+					start: number,
+					length: number,
+				) {
+					if (pathname.includes(".default-selection.tmp"))
+						Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+					return rawReadRangeSync.call(this, pathname, start, length);
+				});
+				let stage: DefaultModelSelectionStage;
+				SessionManagerTestHooks.forceColdSelectionAppend = true;
+				try {
+					stage = await session.stageDefaultModelSelection("openai/gpt", "high", {
+						appendThinkingLevel: true,
+						appendTemporaryModelChange: false,
+						configuredDefaultChain: ["openai/gpt:high"],
+						configuredDefaultChainIdentity: "session-local-preserved-global-profile",
+						preserveGlobalProfile: true,
+					});
+				} finally {
+					SessionManagerTestHooks.forceColdSelectionAppend = undefined;
+					readRange.mockRestore();
+					if (platform) Object.defineProperty(process, "platform", platform);
+				}
+				expect(stage.explicitAppendExpectation?.dev).toBe(0xffffffffn);
+			} finally {
+				await session.close();
+			}
+		} finally {
+			fstat.mockRestore();
+			statSync.mockRestore();
+			lstat.mockRestore();
+			open.mockRestore();
+			if (platform) Object.defineProperty(process, "platform", platform);
+		}
+	});
+
 	it("appends and reloads configured chains without sticky controller fields", async () => {
 		const root = makeTempDir();
 		const session = SessionManager.create(root, path.join(root, "sessions"));

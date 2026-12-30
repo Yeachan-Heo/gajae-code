@@ -14,6 +14,7 @@ import type { NativeDirectoryTreeEntry, NativeDirectoryTreeSnapshot } from "@gaj
 import * as piNatives from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
 import {
+	canonicalDeviceId,
 	canonicalFileId,
 	MANAGED_ARTIFACT_MAX_FILE_BYTES,
 	type ManagedFileSnapshot,
@@ -33,6 +34,7 @@ import {
 	ManagedSessionDescendantStore,
 	ManagedTreeMoveOutcomeError,
 	managedDirectoryRoot,
+	managedDirectoryRootFromStat,
 	publishManagedFileNoReplace,
 	publishManagedFileNoReplaceSync,
 	removePublishedFileExpected,
@@ -305,7 +307,7 @@ export class ArtifactManager {
 		const current = fsSync.lstatSync(directory, { bigint: true });
 		if (
 			!current.isDirectory() ||
-			canonicalFileId(current.dev) !== this.#issuedPathRoot.dev ||
+			canonicalDeviceId(current.dev) !== this.#issuedPathRoot.dev ||
 			canonicalFileId(current.ino) !== this.#issuedPathRoot.ino
 		)
 			throw new Error("artifact_staging_root_changed");
@@ -976,10 +978,11 @@ export class ArtifactManager {
 			const temporary = fsSync.mkdtempSync(path.join(parentRoot.canonicalPath, ".issuing-"));
 			const initial = fsSync.lstatSync(temporary, { bigint: true });
 			if (!initial.isDirectory()) throw new Error("unsafe_staged_artifact");
+			// Capture the full native identity while the private directory is still
+			// at its issuing path, then bind that identity to the published name.
 			pathRoot = {
+				...managedDirectoryRootFromStat(temporary, initial),
 				canonicalPath: path.join(parentRoot.canonicalPath, attemptId),
-				dev: canonicalFileId(initial.dev),
-				ino: canonicalFileId(initial.ino),
 			};
 			const outcome = classifyNativePublishOutcome(
 				await piNatives.renameNoReplacePathAsync(temporary, pathRoot.canonicalPath),
@@ -1515,7 +1518,7 @@ export class ArtifactManager {
 			if (!root?.isDirectory()) throw new Error("unsafe_staged_artifact");
 			this.#assertPathRoot();
 			const bound = this.#issuedPathRoot ?? managedDirectoryRoot(this.#dir);
-			if (bound.dev !== canonicalFileId(root.dev) || bound.ino !== canonicalFileId(root.ino))
+			if (bound.dev !== canonicalDeviceId(root.dev) || bound.ino !== canonicalFileId(root.ino))
 				throw new Error("unsafe_staged_artifact");
 			store = new ManagedSessionDescendantStore(
 				bound,

@@ -23,6 +23,12 @@ Gajae-Code builds on lessons from a small family of agent harnesses and keeps at
 - Pi-shell's `shell.rs` is selectively reconciled with the pinned source; GJC's process, cancellation, HMAC, minimizer, output-budget, and hidden-console changes remain local. The shell uses upstream `output_decode.rs` for incremental UTF-8 and Windows ANSI-code-page decoding.
 - `crates/pi-edit` is the MIT-licensed crate vendored at `a85bd5228d9f0f619deade1db78fa49420a721e1`; see `crates/pi-edit/LICENSE`. Local matcher bindings do not expose upstream descriptions, grammars, or sloppy mode; GJC prompts and grammars remain authoritative.
 
+## Adapted from oh-my-pi @ 0e29f2ba75
+
+`packages/coding-agent/src/spotlight/{types,client}.ts`, `shape.ts`, `context.ts`, `config.ts`, and the probe prompt are adapted from the Spotlight experiment in `can1357/oh-my-pi` at commit `0e29f2ba75` (MIT), limited to the omp client wire format, `Scorer` interface, gap-marker attribution, and line-selection shape hook. GJC adds its own settings, artifact integration, session context builder, output budget comparison, and token-savings fallback rather than porting omp's full shaping/session journal pipeline.
+
+Copyright (c) 2025 Mario Zechner, 2025–2026 Can Bölük, and 2026 Stencil Labs, Inc. Per-file headers record the upstream path and local modifications.
+
 ## Vendored Rust from oh-my-pi @ a85bd522
 
 `crates/pi-natives/src/{js.rs,task.rs,testing.rs,utils.rs}` include MIT-licensed material from `can1357/oh-my-pi` at commit `a85bd5228d9f0f619deade1db78fa49420a721e1`. Per-file attribution and local modifications are recorded in each source file.
