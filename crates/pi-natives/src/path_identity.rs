@@ -14145,6 +14145,9 @@ mod platform {
 		DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
 
 	const FILE_RENAME_INFORMATION_CLASS: i32 = 10;
+	const FILE_RENAME_INFORMATION_EX_CLASS: i32 = 65;
+	const FILE_RENAME_REPLACE_IF_EXISTS: u32 = 0x1;
+	const FILE_RENAME_POSIX_SEMANTICS: u32 = 0x2;
 	const FILE_CASE_SENSITIVE_INFO_CLASS: i32 = 23;
 	const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x1;
 
@@ -14155,10 +14158,12 @@ mod platform {
 
 	#[repr(C)]
 	struct HandleRenameInformation {
-		replace_if_exists: u8,
-		root_directory:    HANDLE,
-		file_name_length:  u32,
-		file_name:         [u16; 1],
+		// `ReplaceIfExists` (BOOLEAN) for the basic class and `Flags` (ULONG) for
+		// the extended class share this offset, and both encode replacement as 1.
+		flags:            u32,
+		root_directory:   HANDLE,
+		file_name_length: u32,
+		file_name:        [u16; 1],
 	}
 
 	fn wide(path: &Path) -> Vec<u16> {
@@ -14942,17 +14947,20 @@ mod platform {
 			let target_wide: Vec<u16> = self.name.encode_wide().collect();
 			// Publish in one replace-if-exists rename so the target pathname always
 			// names either the old or the new file, even if the process terminates
-			// during publication. The retained target handle keeps the displaced
-			// object alive until it can be marked for deletion.
-			rename_handle(staged.as_raw_handle(), parent, &target_wide, true)
-				.map_err(std::io::Error::other)?;
+			// during publication. The retained target handle is still open, and NTFS
+			// refuses a basic replace over an open file with STATUS_ACCESS_DENIED.
+			// POSIX semantics unlink the displaced name at once and free the object
+			// when its last handle closes, so it needs no separate delete.
+			rename_handle_with_class(
+				staged.as_raw_handle(),
+				parent,
+				&target_wide,
+				FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
+				FILE_RENAME_INFORMATION_EX_CLASS,
+			)
+			.map_err(|status| io_error_from_code(ntstatus_code(status)))?;
 			#[cfg(test)]
 			after_windows_replace_rename();
-			if let Err(code) = delete_handle(self.held.target) {
-				return Err(std::io::Error::other(format!(
-					"replacement published but displaced original could not be removed: {code}"
-				)));
-			}
 			Ok(())
 		}
 	}
@@ -15343,6 +15351,22 @@ mod platform {
 		name: &[u16],
 		replace_if_exists: bool,
 	) -> Result<(), i32> {
+		rename_handle_with_class(
+			handle,
+			parent_handle,
+			name,
+			u32::from(replace_if_exists),
+			FILE_RENAME_INFORMATION_CLASS,
+		)
+	}
+
+	fn rename_handle_with_class(
+		handle: HANDLE,
+		parent_handle: HANDLE,
+		name: &[u16],
+		flags: u32,
+		information_class: i32,
+	) -> Result<(), i32> {
 		let name_bytes = name
 			.len()
 			.checked_mul(size_of::<u16>())
@@ -15368,7 +15392,7 @@ mod platform {
 		// computed from the field offset rather than from the one-element flexible
 		// array member, so the copy never creates an out-of-bounds array reference.
 		unsafe {
-			(*rename).replace_if_exists = u8::from(replace_if_exists);
+			(*rename).flags = flags;
 			(*rename).root_directory = parent_handle;
 			(*rename).file_name_length =
 				u32::try_from(name_bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
@@ -15391,7 +15415,7 @@ mod platform {
 				&raw mut status,
 				storage.as_mut_ptr().cast(),
 				allocation_size_u32,
-				FILE_RENAME_INFORMATION_CLASS,
+				information_class,
 			)
 		};
 		if rename_status >= 0 {
@@ -18113,20 +18137,21 @@ mod platform {
 		}
 	}
 
-	fn copy_non_audit_sacl_policy(source: HANDLE, dest: HANDLE) -> Result<(), &'static str> {
-		for (index, info) in
+	fn copy_non_audit_sacl_policy(
+		source: HANDLE,
+		dest: HANDLE,
+		can_copy_scope: bool,
+	) -> Result<(), &'static str> {
+		for info in
 			[LABEL_SECURITY_INFORMATION, ATTRIBUTE_SECURITY_INFORMATION, SCOPE_SECURITY_INFORMATION]
-				.into_iter()
-				.enumerate()
 		{
 			let source_value = read_handle_security_snapshot(source, info, true)?;
-			if index == 2 {
-				if source_value.bytes.is_some() {
+			if source_value.bytes.is_some() {
+				if info == SCOPE_SECURITY_INFORMATION && !can_copy_scope {
 					// Preserving a central access policy scope requires
 					// ACCESS_SYSTEM_SECURITY; fail closed when it cannot be copied.
 					return Err("sacl_scope_unavailable");
 				}
-			} else if source_value.bytes.is_some() {
 				apply_security_sacl(dest, info, &source_value, false)?;
 			}
 			let dest_value = read_handle_security_snapshot(dest, info, true)?;
@@ -18293,6 +18318,9 @@ mod platform {
 				&source_sacl,
 				true,
 			)?;
+			// SACL_SECURITY_INFORMATION covers only audit ACEs; the integrity label,
+			// resource attributes, and policy scope each need their own request.
+			copy_non_audit_sacl_policy(source, dest, true)?;
 			let dest_sacl = read_handle_security_snapshot(dest, SACL_SECURITY_INFORMATION, true)?;
 			if dest_sacl != source_sacl {
 				return Err("sacl_verify_failed");
@@ -18304,7 +18332,7 @@ mod platform {
 			}
 			Ok(())
 		} else {
-			copy_non_audit_sacl_policy(source, dest)
+			copy_non_audit_sacl_policy(source, dest, false)
 		}
 	}
 	pub(super) fn apply_owner_only_path_security(

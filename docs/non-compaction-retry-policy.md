@@ -169,7 +169,9 @@ If abort hits while sleeping, catch path emits:
 
 The configured interrupt (default `Esc`) cancels automatic retry on the first press. It does not request an immediate retry. The countdown disappears when the wait expires; the cancel hint stays visible while a retry is waiting for the provider. For a live prompt, the normal user interrupt also stops the in-flight request and restores queued input to the editor. Explicit `retryNow()` remains available to programmatic callers.
 
-A focused ordinary menu receives interrupt/back first. Dismissing the menu does not interrupt the retry. Ctrl+C remains a global cancellation action. Hook workflow dialogs retain their separate workflow-interrupt policy; inline hook input handles Escape locally.
+A focused ordinary menu receives interrupt/back first. Dismissing the menu does not interrupt the retry. Ctrl+C follows the composer clear rules: a focused nonblank draft is cleared first without aborting retry backoff, a following press with an empty composer aborts active work (including retry backoff), and idle double-press still exits. Hook workflow dialogs retain their separate workflow-interrupt policy; inline hook input handles Escape locally.
+
+On `auto_retry_end`, it clears the retry loader and countdown state; the central interrupt handler stays installed.
 
 ## Streaming and prompt completion behavior
 
