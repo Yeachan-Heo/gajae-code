@@ -1453,6 +1453,24 @@ export const ref = {
 		await runEffect(cwd, args, { signal: options.signal });
 	},
 
+	/**
+	 * Delete a ref only while it still holds `expectedOldValue`. Git checks the
+	 * current value under its own ref lock, so a ref moved by a concurrent writer
+	 * first makes this return false and leaves their commit untouched.
+	 */
+	async tryDelete(
+		cwd: string,
+		refName: string,
+		expectedOldValue: string,
+		options: { reason?: string; signal?: AbortSignal } = {},
+	): Promise<boolean> {
+		const args = ["update-ref"];
+		if (options.reason) args.push("-m", options.reason);
+		args.push("-d", refName, expectedOldValue);
+		const result = await runCommand(cwd, args, { signal: options.signal });
+		return result.exitCode === 0;
+	},
+
 	/** Tags pointing at a ref. */
 	async tags(cwd: string, refName = "HEAD", signal?: AbortSignal): Promise<string[]> {
 		return splitLines(

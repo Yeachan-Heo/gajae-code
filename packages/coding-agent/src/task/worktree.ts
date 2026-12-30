@@ -475,22 +475,21 @@ export async function cleanupIsolation(handle: IsolationHandle): Promise<void> {
 
 export interface CommitToBranchResult {
 	branchName?: string;
+	commitSha?: string;
 	nestedPatches: NestedRepoPatch[];
 }
 
 /**
  * Remove only the exact branch ref this call created. A failed `branch.create`
- * never reaches this cleanup, and a ref moved by another writer no longer
- * matches `createdRef`, so neither pre-existing nor repurposed refs are deleted.
+ * never reaches this cleanup, and Git checks `createdRef` under its ref lock, so
+ * a ref moved by another writer preserves both the ref and its commit.
  */
 async function cleanupCreatedBranch(
 	repoRoot: string,
-	branchName: string,
 	branchRef: string,
-	createdRef: string | null,
+	createdRef: string,
 	assertOwner?: () => void,
 ): Promise<void> {
-	if (!createdRef) return;
 	// Ref deletion is a repository mutation: preserve the branch as recovery
 	// once authority is gone.
 	try {
@@ -499,8 +498,7 @@ async function cleanupCreatedBranch(
 		return;
 	}
 	try {
-		const currentRef = await git.ref.resolve(repoRoot, branchRef);
-		if (currentRef === createdRef) await git.branch.tryDelete(repoRoot, branchName);
+		await git.ref.tryDelete(repoRoot, branchRef, createdRef);
 	} catch {
 		// If ref identity cannot be proven, leave the branch for manual recovery.
 	}
@@ -529,19 +527,24 @@ export async function commitToBranch(
 	const branchName = `gjc/task/${taskId}`;
 	const fallbackMessage = description || taskId;
 
+	let commitSha: string | undefined;
 	// Only create a branch if the root repo has changes
 	if (rootPatch.trim()) {
 		const branchRef = `refs/heads/${branchName}`;
-		// The branch starts at the captured baseline HEAD. Recording that expected
-		// SHA before creation detects a concurrent writer that repurposes the ref.
-		const createdRef = baseline.root.headCommit.trim() || null;
-		await git.branch.create(repoRoot, branchName);
+		// Pin branch creation to the captured baseline HEAD, not the live
+		// repository HEAD, so the delta patch applies to the tree it was
+		// captured against. The same SHA bounds failure cleanup to this ref.
+		const createdRef = baseline.root.headCommit.trim();
+		if (!createdRef) {
+			throw new Error(`Cannot create task branch ${branchName}: baseline HEAD commit is unavailable.`);
+		}
+		await git.branch.create(repoRoot, branchName, createdRef);
 		const tmpDir = path.join(os.tmpdir(), `gjc-branch-${Snowflake.next()}`);
 		try {
 			try {
 				assertOwner?.();
 				throwIfAborted(signal);
-				await git.worktree.add(repoRoot, tmpDir, branchName);
+				await git.worktree.add(repoRoot, tmpDir, createdRef, { detach: true, signal });
 				assertOwner?.();
 				throwIfAborted(signal);
 				try {
@@ -567,17 +570,23 @@ export async function commitToBranch(
 				assertOwner?.();
 				throwIfAborted(signal);
 				await git.commit(tmpDir, msg);
+				const sha = await git.ref.resolve(tmpDir, "HEAD");
+				if (!sha) throw new Error("Task commit unavailable");
+				assertOwner?.();
+				throwIfAborted(signal);
+				await git.ref.update(repoRoot, branchRef, sha, createdRef, { signal });
+				commitSha = sha;
 			} finally {
 				await git.worktree.tryRemove(repoRoot, tmpDir);
 				await fs.rm(tmpDir, { recursive: true, force: true });
 			}
 		} catch (error) {
-			await cleanupCreatedBranch(repoRoot, branchName, branchRef, createdRef, assertOwner);
+			await cleanupCreatedBranch(repoRoot, branchRef, createdRef, assertOwner);
 			throw error;
 		}
 	}
 
-	return { branchName: rootPatch.trim() ? branchName : undefined, nestedPatches };
+	return { branchName: rootPatch.trim() ? branchName : undefined, commitSha, nestedPatches };
 }
 
 export interface MergeBranchResult {
@@ -593,7 +602,7 @@ export interface MergeBranchResult {
  */
 export async function mergeTaskBranches(
 	repoRoot: string,
-	branches: Array<{ branchName: string; taskId: string; description?: string }>,
+	branches: Array<{ branchName: string; taskId: string; description?: string; commitSha?: string }>,
 	assertOwner?: () => void,
 	signal?: AbortSignal,
 ): Promise<MergeBranchResult> {
@@ -612,11 +621,11 @@ export async function mergeTaskBranches(
 	let conflictResult: MergeBranchResult | undefined;
 
 	try {
-		for (const { branchName } of branches) {
+		for (const { branchName, commitSha } of branches) {
 			assertOwner?.();
 			throwIfAborted(signal);
 			try {
-				await git.cherryPick(repoRoot, branchName);
+				await git.cherryPick(repoRoot, commitSha ?? branchName);
 			} catch (err) {
 				try {
 					await git.cherryPick.abort(repoRoot);
@@ -664,9 +673,41 @@ export async function mergeTaskBranches(
 	return conflictResult ?? { merged, failed };
 }
 
-/** Clean up temporary task branches. */
-export async function cleanupTaskBranches(repoRoot: string, branches: string[]): Promise<void> {
-	for (const branch of branches) {
-		await git.branch.tryDelete(repoRoot, branch);
+/**
+ * Clean up temporary task branches. A branch is deleted only while its ref
+ * still points at the commit this process produced; refs for branches created
+ * elsewhere or moved by another writer are preserved for manual recovery.
+ */
+export async function cleanupTaskBranches(
+	repoRoot: string,
+	branches: readonly { branchName: string; commitSha?: string }[],
+	assertOwner?: () => void,
+	signal?: AbortSignal,
+): Promise<void> {
+	for (const { branchName: branch, commitSha: expectedRef } of branches) {
+		const branchRef = `refs/heads/${branch}`;
+		if (!expectedRef) {
+			logger.warn("cleanupTaskBranches: preserving branch without recorded ownership", {
+				branch,
+				repoRoot,
+			});
+			continue;
+		}
+		assertOwner?.();
+		throwIfAborted(signal);
+		try {
+			const deleted = await git.ref.tryDelete(repoRoot, branchRef, expectedRef);
+			if (!deleted) {
+				logger.warn("cleanupTaskBranches: branch ref moved; preserving for manual recovery", {
+					branch,
+					expectedRef,
+				});
+			}
+		} catch {
+			logger.warn("cleanupTaskBranches: failed to conditionally delete branch ref; preserving", {
+				branch,
+				expectedRef,
+			});
+		}
 	}
 }

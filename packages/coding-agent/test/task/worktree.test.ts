@@ -10,6 +10,7 @@ import {
 	captureBaseline,
 	captureDeltaPatch,
 	cleanupIsolation,
+	cleanupTaskBranches,
 	commitToBranch,
 	ensureIsolation,
 	getGitNoIndexNullPath,
@@ -543,6 +544,120 @@ describe("worktree isolation helpers", () => {
 		expect(await runGit(repo, ["rev-parse", "HEAD"])).toBe(baseSha);
 		await expect(runGit(repo, ["rev-parse", "--verify", `refs/heads/${branchName}`])).rejects.toThrow();
 		expect(await runGit(repo, ["worktree", "list", "--porcelain"])).not.toContain(branchName);
+	});
+
+	it("pins the task branch to the captured baseline commit when HEAD has advanced", async () => {
+		const { repo } = await createGitRepo();
+		const baseSha = await runGit(repo, ["rev-parse", "HEAD"]);
+		const baseline = await captureBaseline(repo);
+		await runGit(repo, ["commit", "--allow-empty", "-m", "owner advance"]);
+		const movedHead = await runGit(repo, ["rev-parse", "HEAD"]);
+		expect(movedHead).not.toBe(baseSha);
+		await fs.writeFile(path.join(repo, "merged.txt"), "task change\n");
+
+		const result = await commitToBranch(repo, baseline, "PinnedStart", "description");
+
+		expect(result?.branchName).toBe("gjc/task/PinnedStart");
+		expect(await runGit(repo, ["rev-parse", "refs/heads/gjc/task/PinnedStart^"])).toBe(baseSha);
+		expect(await runGit(repo, ["show", "refs/heads/gjc/task/PinnedStart:merged.txt"])).toBe("task change");
+		expect(await runGit(repo, ["rev-parse", "HEAD"])).toBe(movedHead);
+	});
+
+	it("preserves a branch moved by another task during cancellation cleanup", async () => {
+		const { repo } = await createGitRepo();
+		const baseSha = await runGit(repo, ["rev-parse", "HEAD"]);
+		const baseline = await captureBaseline(repo);
+		await fs.writeFile(path.join(repo, "merged.txt"), "task change\n");
+		const branchName = "gjc/task/CancelRace";
+		const branchRef = `refs/heads/${branchName}`;
+		const tree = await runGit(repo, ["rev-parse", "HEAD^{tree}"]);
+		const otherCommit = await runGit(repo, ["commit-tree", tree, "-p", baseSha, "-m", "other task update"]);
+		const controller = new AbortController();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+
+		const committing = commitToBranch(
+			repo,
+			baseline,
+			"CancelRace",
+			"description",
+			async () => {
+				await runGit(repo, ["update-ref", branchRef, otherCommit, baseSha]);
+				entered.resolve();
+				await release.promise;
+				return "AI commit";
+			},
+			undefined,
+			controller.signal,
+		);
+		await entered.promise;
+		controller.abort();
+		release.resolve();
+
+		await expect(committing).rejects.toThrow("Operation aborted");
+		expect(await runGit(repo, ["rev-parse", branchRef])).toBe(otherCommit);
+		expect(await runGit(repo, ["cat-file", "-t", otherCommit])).toBe("commit");
+		expect(await runGit(repo, ["worktree", "list", "--porcelain"])).not.toContain(branchName);
+	});
+
+	it("branch rollback preserves a concurrent publisher during commit message generation", async () => {
+		const { repo } = await createGitRepo();
+		const baseline = await captureBaseline(repo);
+		await Bun.write(path.join(repo, "merged.txt"), "task change\n");
+		const ref = "refs/heads/gjc/task/PublishRace";
+		const tree = await runGit(repo, ["rev-parse", "HEAD^{tree}"]);
+		const other = await runGit(repo, ["commit-tree", tree, "-p", baseline.root.headCommit, "-m", "other publisher"]);
+		await expect(
+			commitToBranch(repo, baseline, "PublishRace", "description", async () => {
+				await runGit(repo, ["update-ref", ref, other, baseline.root.headCommit]);
+				return "task commit";
+			}),
+		).rejects.toThrow();
+		expect(await runGit(repo, ["rev-parse", ref])).toBe(other);
+	});
+
+	it("conditionally deletes an unchanged task branch after commitToBranch", async () => {
+		const { repo } = await createGitRepo();
+		const baseline = await captureBaseline(repo);
+		await fs.writeFile(path.join(repo, "merged.txt"), "task change\n");
+		const branchName = "gjc/task/CleanupOwned";
+		const result = await commitToBranch(repo, baseline, "CleanupOwned", "description");
+		expect(result?.branchName).toBe(branchName);
+
+		await cleanupTaskBranches(repo, [{ branchName, commitSha: result?.commitSha }]);
+
+		await expect(runGit(repo, ["rev-parse", "--verify", `refs/heads/${branchName}`])).rejects.toThrow();
+	});
+
+	it("preserves a task branch ref moved by another task during cleanupTaskBranches", async () => {
+		const { repo } = await createGitRepo();
+		const baseSha = await runGit(repo, ["rev-parse", "HEAD"]);
+		const baseline = await captureBaseline(repo);
+		await fs.writeFile(path.join(repo, "merged.txt"), "task change\n");
+		const branchName = "gjc/task/CleanupRace";
+		const result = await commitToBranch(repo, baseline, "CleanupRace", "description");
+		expect(result?.branchName).toBe(branchName);
+		const branchRef = `refs/heads/${branchName}`;
+		const committedSha = await runGit(repo, ["rev-parse", branchRef]);
+		const tree = await runGit(repo, ["rev-parse", "HEAD^{tree}"]);
+		const otherCommit = await runGit(repo, ["commit-tree", tree, "-p", baseSha, "-m", "other task update"]);
+		await runGit(repo, ["update-ref", branchRef, otherCommit, committedSha]);
+
+		expect(result?.commitSha).toBe(committedSha);
+		await cleanupTaskBranches(repo, [{ branchName, commitSha: result?.commitSha }]);
+
+		expect(await runGit(repo, ["rev-parse", branchRef])).toBe(otherCommit);
+	});
+
+	it("preserves a task branch that was not created by this process", async () => {
+		const { repo } = await createGitRepo();
+		const branchName = "gjc/task/Unowned";
+		await runGit(repo, ["branch", branchName]);
+		const before = await runGit(repo, ["rev-parse", branchName]);
+
+		await cleanupTaskBranches(repo, [{ branchName }]);
+
+		expect(await runGit(repo, ["rev-parse", branchName])).toBe(before);
 	});
 
 	it("revalidates commit authority inside real git.patch.applyText after staging before Git executes", async () => {

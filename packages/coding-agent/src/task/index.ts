@@ -2282,6 +2282,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// Initialize progress tracking
 		const progressMap = new Map<number, AgentProgress>();
 		const isolatedPatchBytes = new Map<string, Buffer>();
+		const branchCommits = new Map<string, string>();
 
 		// Update callback
 		const emitProgress = () => {
@@ -2897,6 +2898,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								this.#assertOwner,
 								signal,
 							);
+							if (commitResult?.branchName && commitResult.commitSha)
+								branchCommits.set(commitResult.branchName, commitResult.commitSha);
 							const producedChanges = Boolean(commitResult?.branchName || commitResult?.nestedPatches.length);
 							capturedResult = {
 								...capturedResult,
@@ -3080,7 +3083,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						// Branch mode: merge task branches sequentially
 						const branchEntries = results
 							.filter(r => r.branchName && r.exitCode === 0 && !r.error && !r.aborted && !r.paused)
-							.map(r => ({ branchName: r.branchName!, taskId: r.id, description: r.description }));
+							.map(r => ({
+								branchName: r.branchName!,
+								commitSha: branchCommits.get(r.branchName!),
+								taskId: r.id,
+								description: r.description,
+							}));
 
 						if (branchEntries.length === 0) {
 							changesApplied = true;
@@ -3144,11 +3152,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						}
 
 						// Clean up merged branches (keep failed ones for manual resolution)
-						const allBranches = branchEntries.map(b => b.branchName);
 						if (changesApplied) {
 							this.#assertOwner();
 							throwIfAborted(signal);
-							await cleanupTaskBranches(repoRoot, allBranches);
+							await cleanupTaskBranches(repoRoot, branchEntries, this.#assertOwner, signal);
 						}
 					} else {
 						// Patch mode: combine and apply only successful task patches. Failed/interrupted patches remain recovery-only.
