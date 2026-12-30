@@ -2835,6 +2835,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			}
 			const rawEntries = [...parsed.sessionEntries, ...current.rawEntries];
 			const entries = contextMessageEntries(rawEntries, current.leafId);
+			if (previewHasUnresolvedToolResults(entries) && boundary > 0) {
+				chunk = Math.max(chunk * 2, chunk + 1);
+				continue;
+			}
 			const view = this.captureView();
 			if (this.#olderRetryTimer !== undefined) {
 				clearTimeout(this.#olderRetryTimer);

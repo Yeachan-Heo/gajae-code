@@ -2230,6 +2230,45 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 		}
 	});
 
+	test("older-history paging expands until retained tool results include their call", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "older-orphan-tool-result.jsonl");
+		const records = [
+			messageLine("head", "HEAD-MARKER"),
+			assistantToolCallLine("call-entry", "call-1", "head"),
+			customPadLine("c1", "call-entry", "P".repeat(300 * 1024)),
+			toolResultLine("result-entry", "call-1", "OLDER-TOOL-RESULT", "c1"),
+			customPadLine("c2", "result-entry", "Q".repeat(300 * 1024)),
+		];
+		let parentId = "c2";
+		for (let index = 0; index < 40; index++) {
+			const id = `t${index}`;
+			records.push(messageLine(id, `TAIL-ROW-${String(index).padStart(3, "0")}`, parentId));
+			parentId = id;
+		}
+		await Bun.write(file, transcript(records));
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		try {
+			const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "GJC:child" }).join("\n");
+			await waitFor(() => preview().includes("TAIL-ROW-039"), 1000);
+			overlay.scrollByLines(-1_000_000);
+			await waitFor(() => overlay.captureView().scrollOffset > 0, 1500);
+			overlay.restoreView({
+				...overlay.captureView(),
+				scrollOffset: 0,
+				scrollAnchorId: undefined,
+				scrollAnchorOffset: 0,
+				followingTail: false,
+			});
+			await waitFor(() => preview().includes("OLDER-TOOL-RESULT"), 1000);
+			expect(preview()).toContain("OLDER-TOOL-RESULT");
+		} finally {
+			overlay.dispose();
+		}
+	});
+
 	test("deferred preview rejects an in-place rewrite plus append instead of reusing cached entries", async () => {
 		const directory = await tempDir();
 		const file = path.join(directory, "rewrite-append.jsonl");
