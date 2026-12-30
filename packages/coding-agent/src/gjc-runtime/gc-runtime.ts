@@ -13,6 +13,7 @@
  * - Dry-run by default: nothing is deleted unless `--prune`/`--force`.
  */
 
+import * as crypto from "node:crypto";
 import type { BigIntStats, Dirent, Stats } from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
@@ -1288,7 +1289,7 @@ async function discoverGcDiskTranscripts(sessionsRoot: string, errors: GcDiskErr
 			const artifacts = await measureGcDiskTree(transcriptPath.slice(0, -".jsonl".length), fence);
 			transcripts.push({
 				fence,
-				fileKey: `${stat.dev}:${stat.ino}`,
+				fileKey: `${stat.dev}:${stat.ino}:${stat.size}`,
 				sessionId: path.basename(transcriptPath, ".jsonl"),
 				path: transcriptPath,
 				directory,
@@ -1391,10 +1392,26 @@ async function runGcDiskSessions(input: {
 				// The age policy may change between a failed detach and replay. Even
 				// a non-candidate's directory can be bound by a durable receipt.
 				if (live) live.fence.protectRetirementFiles();
-				const { dev, ino } = receipt.transcriptIdentity;
-				const aliases = byIdentity.get(`${Number(dev)}:${Number(ino)}`);
-				for (const alias of aliases ?? []) alias.fence.protectRetirementFiles();
-				return !live && !aliases && !storage.existsSync(receipt.transcriptPath);
+				if (live) return false;
+				// An unlinked transcript's inode can already belong to a different
+				// file. Only suppress orphan replay for a verified surviving alias.
+				const { dev, ino, size, mtimeNs, sha256 } = receipt.transcriptIdentity;
+				const aliases = byIdentity.get(`${Number(dev)}:${Number(ino)}:${size}`);
+				let matched = false;
+				for (const alias of aliases ?? []) {
+					const { stat, bytes } = storage.readSnapshotSync(alias.path);
+					if (
+						stat.dev === dev &&
+						stat.ino === ino &&
+						stat.size === size &&
+						stat.mtimeNs === mtimeNs &&
+						crypto.createHash("sha256").update(bytes).digest("hex") === sha256
+					) {
+						alias.fence.protectRetirementFiles();
+						matched = true;
+					}
+				}
+				return !matched && !storage.existsSync(receipt.transcriptPath);
 			});
 		}
 	} catch (error) {

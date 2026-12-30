@@ -221,7 +221,7 @@ function journalRecords(scopeDirectory: string): Array<{ path: string; record: R
 	return records;
 }
 
-async function publishPrepared(fixture: Fixture) {
+async function publishPrepared(fixture: Fixture, version: 1 | 2 = 1) {
 	const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
 	const context = taskArtifactOwnerStorageContextForScope(fixture.scope);
 	const evidence = captureTaskArtifactOwnerDeletionEvidence(
@@ -233,6 +233,14 @@ async function publishPrepared(fixture: Fixture) {
 	const receipt = await publishManagedGcSessionRetirementReceipt(fixture.scope, {
 		...target,
 		state: "prepared",
+		...(version === 2
+			? {
+					artifactPlan: captureGcArtifactPlan(
+						fixture.transcriptPath,
+						`.gjc-delete-gc-${crypto.randomUUID()}-artifacts`,
+					),
+				}
+			: {}),
 		taskArtifactOwnerDeletionEvidence: evidence,
 	});
 	return { target, context, evidence, receipt };
@@ -1609,7 +1617,9 @@ describe("owner-aware disk session retirement", () => {
 		}
 	});
 
-	it("journal boundary: withholds a v1 prepared retirement after an ordinary managed delete leaves its quarantine", async () => {
+	it.each([
+		1, 2,
+	] as const)("journal boundary: withholds a v%i prepared retirement after an ordinary managed delete leaves its quarantine", async version => {
 		for (const removing of [false, true]) {
 			const fixture = makeFixture();
 			await backdate(fixture.transcriptPath, 90);
@@ -1617,7 +1627,7 @@ describe("owner-aware disk session retirement", () => {
 			const sibling = fixture.transcriptPath.slice(0, -6);
 			fs.mkdirSync(sibling, { mode: 0o700 });
 			await Bun.write(path.join(sibling, "3.bash.log"), "managed delete payload", { mode: 0o600 });
-			const prepared = await publishPrepared(fixture);
+			const prepared = await publishPrepared(fixture, version);
 			const listed = listManagedCandidates(fixture.scope);
 			if (listed.kind !== "complete") throw new Error(`fixture_candidate_list_failed:${listed.code}`);
 			const candidate = listed.owned.find(entry => entry.path === fixture.transcriptPath);
@@ -1656,6 +1666,7 @@ describe("owner-aware disk session retirement", () => {
 			expect(fs.existsSync(fixture.transcriptPath)).toBe(true);
 			expect(fs.existsSync(sibling)).toBe(false);
 			expect(await Bun.file(path.join(quarantinePath, "3.bash.log")).text()).toBe("managed delete payload");
+			await Bun.write(path.join(quarantinePath, "next-id"), "counter", { mode: 0o600 });
 			const journal = journalRecords(fixture.scope.directoryPath);
 			expect(journal.find(entry => entry.record.transcriptPath === fixture.transcriptPath)?.record.state).toBe(
 				"prepared",
@@ -1687,7 +1698,35 @@ describe("owner-aware disk session retirement", () => {
 		}
 	});
 
-	it("journal boundary: refuses artifacts_removed publication while next-id remains in the designated v2 .removing quarantine", async () => {
+	it("journal boundary: protects a replacement when a later state has lost its prepared record", async () => {
+		const fixture = makeFixture(5);
+		await publishArtifactsRemoved(fixture);
+		const prepared = journalRecords(fixture.scope.directoryPath).find(entry => entry.record.state === "prepared");
+		if (!prepared) throw new Error("Missing prepared fixture");
+		fs.unlinkSync(prepared.path);
+		writeSession(fixture.scope, fixture.sessionId, fixture.cwd, undefined, 5);
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const sibling = fixture.transcriptPath.slice(0, -6);
+		fs.mkdirSync(sibling, { mode: 0o700 });
+		const log = path.join(sibling, "3.bash.log");
+		await Bun.write(log, "keep");
+		await Bun.write(path.join(sibling, ".artifact-id-9"), "");
+		await backdate(log, 90);
+		const before = snapshotTree(fixture.root);
+		for (const prune of [false, true]) {
+			const report = await runGc(fixture, prune);
+			expect(report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath)?.action).toBe(
+				"keep",
+			);
+			expect(report.surfaces.artifacts.records.find(item => item.path === log)?.action).toBe("keep");
+			expect(snapshotTree(fixture.root)).toEqual(before);
+		}
+	});
+
+	it.each([
+		1, 2,
+	] as const)("journal boundary: refuses artifacts_removed publication while next-id remains in a v%i .removing quarantine", async version => {
 		const fixture = makeFixture(5);
 		const sibling = fixture.transcriptPath.slice(0, -6);
 		fs.mkdirSync(sibling, { mode: 0o700 });
@@ -1704,7 +1743,7 @@ describe("owner-aware disk session retirement", () => {
 		const prepared = await publishManagedGcSessionRetirementReceipt(fixture.scope, {
 			...target,
 			state: "prepared",
-			artifactPlan,
+			...(version === 2 ? { artifactPlan } : {}),
 			taskArtifactOwnerDeletionEvidence: evidence,
 		});
 		const designatedRemoving = path.join(path.dirname(fixture.transcriptPath), `${quarantineName}.removing`);
@@ -1721,7 +1760,7 @@ describe("owner-aware disk session retirement", () => {
 				taskArtifactOwnerDeletionEvidence: evidence,
 				artifactsRemoved: true,
 			}),
-		).rejects.toThrow("artifact_quarantine_retained");
+		).rejects.toThrow(version === 2 ? "artifact_quarantine_retained" : "artifact_quarantine_unattributed");
 		expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
 			prepared,
 		);

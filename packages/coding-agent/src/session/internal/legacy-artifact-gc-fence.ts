@@ -32,7 +32,7 @@ export function captureGcArtifactPlan(transcriptPath: string, quarantineName: st
  * listing, retirement check or detach snapshot. Never cache permission to delete. */
 export class LegacyArtifactGcFence {
 	#reason?: Refusal;
-	#legacyReplay = false;
+	#replaying = false;
 	#retirementPending = false;
 	#plan?: ManagedGcArtifactPlan;
 
@@ -47,7 +47,7 @@ export class LegacyArtifactGcFence {
 
 	beginPreparedReplay(plan: ManagedGcArtifactPlan | undefined): void {
 		this.protectRetirementFiles();
-		this.#legacyReplay = !plan;
+		this.#replaying = true;
 		this.#plan = plan;
 	}
 
@@ -57,17 +57,18 @@ export class LegacyArtifactGcFence {
 		return this.#reason;
 	}
 
-	/** Old prepared receipts did not persist the random detach name or payload
-	 * identity. No surviving quarantine in this scope can be attributed safely.
-	 * Observe names only, never follow, reopen or clean these paths. */
+	/** v1 omitted the random GC detach name. Managed deletion can take over
+	 * either version and uses its own attempt names. Observe, never follow. */
 	observeScope(names: readonly string[]): void {
 		if (
-			this.#legacyReplay &&
+			this.#replaying &&
 			!this.#reason &&
 			names.some(name => {
-				// Managed delete and disk GC both wrote v1 prepared receipts.
 				const base = name.toLowerCase().replace(/\.removing$/u, "");
-				return GC_ARTIFACT_QUARANTINE_NAME.test(base) || /^\.gjc-delete-[0-9a-f]{64}-artifacts-\d+$/u.test(base);
+				return (
+					(!this.#plan && GC_ARTIFACT_QUARANTINE_NAME.test(base)) ||
+					/^\.gjc-delete-[0-9a-f]{64}-artifacts-\d+$/u.test(base)
+				);
 			})
 		) {
 			this.#reason = "artifact_quarantine_unattributed";
