@@ -236,7 +236,13 @@ async function findFiles(root: string, name: string): Promise<string[]> {
 	return listed.filter(entry => path.basename(entry) === name).map(entry => path.join(root, entry));
 }
 
-type BrokerRow = { sessionId?: unknown; pid?: unknown; live?: unknown; endpointGeneration?: unknown };
+type BrokerRow = {
+	sessionId?: unknown;
+	pid?: unknown;
+	live?: unknown;
+	terminal?: unknown;
+	endpointGeneration?: unknown;
+};
 
 /** One broker request over a fresh SDK client; returns the `result` payload, or the frame without one. */
 async function brokerGlobal(
@@ -776,7 +782,9 @@ describe.skipIf(process.platform === "win32")("remote clients attach to the TUI 
 			"the TUI's claim on S",
 		);
 		const rowsForS = async () => (await brokerRows(started.discovery)).filter(row => row.sessionId === sessionId);
-		const endpointPublished = async () => (await rowsForS()).some(row => Number(row.endpointGeneration ?? 0) > 0);
+		const activeRowsForS = async () => (await rowsForS()).filter(row => row.terminal !== true);
+		const endpointPublished = async () =>
+			(await activeRowsForS()).some(row => Number(row.endpointGeneration ?? 0) > 0);
 		expect(await endpointPublished()).toBe(false);
 
 		const acp = startAcp(fixture);
@@ -804,7 +812,7 @@ describe.skipIf(process.platform === "win32")("remote clients attach to the TUI 
 			await Bun.sleep(3_000);
 			// Both are waiting: the endpoint is still held back, and no host was launched for S.
 			expect(await endpointPublished()).toBe(false);
-			expect((await rowsForS()).every(row => row.pid === tuiPid)).toBe(true);
+			expect((await activeRowsForS()).every(row => row.pid === tuiPid)).toBe(true);
 
 			await fs.rm(hold);
 			const resume = await withTimeout(resumed, 30_000, "broker session.resume");
@@ -1120,7 +1128,9 @@ describe.skipIf(process.platform === "win32")("remote clients attach to the TUI 
 			shutdown: () => closeLaunchedHosts(started.discovery, sessionId, tuiPid ?? -1, launchedHosts),
 		});
 		const rowsForS = async () => (await brokerRows(started.discovery)).filter(row => row.sessionId === sessionId);
-		const endpointPublished = async () => (await rowsForS()).some(row => Number(row.endpointGeneration ?? 0) > 0);
+		const activeRowsForS = async () => (await rowsForS()).filter(row => row.terminal !== true);
+		const endpointPublished = async () =>
+			(await activeRowsForS()).some(row => Number(row.endpointGeneration ?? 0) > 0);
 		const holderOfS = async () =>
 			(await sessionOwners(env, workspace)).find(owner => owner.sessionId === sessionId)?.holder;
 		const acp = startAcp(fixture);
