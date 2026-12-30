@@ -66,11 +66,7 @@ function stoppedHistoryFenceIdentity(path: string): string | undefined {
 	return stat ? `${path}:${stat.ino}:${stat.ctimeNs}` : undefined;
 }
 
-async function stoppedHistoryFenceCoversStop(
-	cwd: string,
-	sessionId: string,
-	stopGeneration: string,
-): Promise<boolean> {
+async function stoppedHistoryFenceCoversStop(cwd: string, sessionId: string, stopGeneration: string): Promise<boolean> {
 	const marker = await readStoppedHistoryMarker(cwd, sessionId);
 	return marker?.state === "stopped" && (marker.stopGenerations?.includes(stopGeneration) ?? false);
 }

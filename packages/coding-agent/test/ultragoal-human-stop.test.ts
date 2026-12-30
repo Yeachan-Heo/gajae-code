@@ -3929,9 +3929,11 @@ describe("human-authoritative Ultragoal stop", () => {
 			spy.mockRestore();
 		}
 		expect(failedSecondHistoryWrite).toBe(false);
-		const secondStopGeneration = ((await Bun.file(humanCancellationPath(cwd, sessionId)).json()) as {
-			stopGeneration?: string;
-		}).stopGeneration;
+		const secondStopGeneration = (
+			(await Bun.file(humanCancellationPath(cwd, sessionId)).json()) as {
+				stopGeneration?: string;
+			}
+		).stopGeneration;
 		expect(secondStopGeneration).toBeDefined();
 		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
 		expect((await readStoppedHistoryMarker(cwd, sessionId))?.stopGenerations ?? []).toEqual(firstStopGenerations);
@@ -3945,7 +3947,11 @@ describe("human-authoritative Ultragoal stop", () => {
 		const fresh = h.session.prompt("Fresh follow-up after the retried stop");
 		try {
 			await h.started.promise;
-			for (let attempt = 0; attempt < 200 && (await readStoppedHistoryState(cwd, sessionId)) !== "resumed"; attempt++) {
+			for (
+				let attempt = 0;
+				attempt < 200 && (await readStoppedHistoryState(cwd, sessionId)) !== "resumed";
+				attempt++
+			) {
 				await Bun.sleep(5);
 			}
 			expect(await readStoppedHistoryState(cwd, sessionId)).toBe("resumed");
