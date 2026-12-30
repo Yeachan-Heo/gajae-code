@@ -26,8 +26,21 @@ describe("notification inbound acceptance and reaction correction", () => {
 				policySuspended: true,
 				notificationOrigin: true,
 				controlCommand: false,
+				consentRevoked: true,
 			}),
-		).toEqual({ outcome: "drop", reason: "policy_suspended" });
+		).toEqual({ outcome: "drop", reason: "consent_revoked" });
+	});
+
+	test("revoked notification consent drops inbound even for legacy non-ASK connections", () => {
+		expect(
+			notificationInboundAdmission({
+				inboundFenced: false,
+				policySuspended: false,
+				notificationOrigin: false,
+				controlCommand: true,
+				consentRevoked: true,
+			}),
+		).toEqual({ outcome: "drop", reason: "consent_revoked" });
 	});
 
 	test("non-notification clients are not swallowed by provisional notification policy", () => {

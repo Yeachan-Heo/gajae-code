@@ -35,7 +35,14 @@ export type IrcObservationRecord = Readonly<
 
 function measureRetainedUtf8Bytes(message: ParsedIrcMessage): number {
 	let bytes = 4;
-	for (const value of [message.observationId, message.from, message.to, message.text, message.kind]) {
+	for (const value of [
+		message.observationId,
+		message.from,
+		message.to,
+		message.text,
+		message.kind,
+		message.toolCallId ?? "",
+	]) {
 		bytes += Buffer.byteLength(value, "utf8");
 		if (bytes > IRC_OBSERVATION_LEDGER_MAX_RETAINED_UTF8_BYTES) return bytes;
 	}
