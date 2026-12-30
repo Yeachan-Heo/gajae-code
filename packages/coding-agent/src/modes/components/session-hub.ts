@@ -537,9 +537,7 @@ export class SessionHub extends Container {
 				: this.#tab === "Jobs"
 					? jobs.summary
 					: `${this.ledger.unreadCount} unread · ${this.ledger.getHistoryRecords().length} retained`;
-		const banner = (this.#banner?.() ?? []).map(
-			line => ` ${truncateToWidth(clean(line), Math.max(1, width - 1))}`,
-		);
+		const banner = (this.#banner?.() ?? []).map(line => ` ${truncateToWidth(clean(line), Math.max(1, width - 1))}`);
 		return [
 			fitLeftRight(` ${theme.bold(clean(title))}${attention}`, rightHint ? `${rightHint} ` : "", width),
 			` ${truncateToWidth(tabsLine, Math.max(1, width - 1))}`,
@@ -656,8 +654,7 @@ export class SessionHub extends Container {
 			if (headerCount > 0) {
 				if (hintVisible) header = [this.#headerLines(width)[0] ?? ""];
 				else {
-					const compactBanner =
-						height >= 4 ? this.#compactBanner?.(Math.max(1, width - 1)) : undefined;
+					const compactBanner = height >= 4 ? this.#compactBanner?.(Math.max(1, width - 1)) : undefined;
 					if (compactBanner) {
 						header = [truncateToWidth(` ${clean(compactBanner)}`, width)];
 					} else {
