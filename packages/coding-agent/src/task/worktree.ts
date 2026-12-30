@@ -484,6 +484,28 @@ export interface CommitToBranchResult {
  * never reaches this cleanup, and Git checks `createdRef` under its ref lock, so
  * a ref moved by another writer preserves both the ref and its commit.
  */
+async function retireTaskBranch(
+	repoRoot: string,
+	branchRef: string,
+	expected: string,
+	assertOwner?: () => void,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	if ((await git.worktree.list(repoRoot, signal)).some(entry => entry.branch === branchRef)) return false;
+	assertOwner?.();
+	throwIfAborted(signal);
+	if (!(await git.ref.tryDelete(repoRoot, branchRef, expected))) return false;
+	// update-ref checks the OID but not linked HEADs. Compensate a checkout
+	// that completed during deletion, never overwrite a concurrent publisher.
+	try {
+		if (!(await git.worktree.list(repoRoot)).some(entry => entry.branch === branchRef)) return true;
+	} catch {
+		/* Preserve the branch whenever checkout status is uncertain. */
+	}
+	await git.ref.update(repoRoot, branchRef, expected, "");
+	return false;
+}
+
 async function cleanupCreatedBranch(
 	repoRoot: string,
 	branchRef: string,
@@ -493,13 +515,7 @@ async function cleanupCreatedBranch(
 	// Ref deletion is a repository mutation: preserve the branch as recovery
 	// once authority is gone.
 	try {
-		if ((await git.worktree.list(repoRoot)).some(entry => entry.branch === branchRef)) return;
-		assertOwner?.();
-	} catch {
-		return;
-	}
-	try {
-		await git.ref.tryDelete(repoRoot, branchRef, createdRef);
+		await retireTaskBranch(repoRoot, branchRef, createdRef, assertOwner);
 	} catch {
 		// If ref identity cannot be proven, leave the branch for manual recovery.
 	}
@@ -705,10 +721,7 @@ export async function cleanupTaskBranches(
 		assertOwner?.();
 		throwIfAborted(signal);
 		try {
-			if ((await git.worktree.list(repoRoot, signal)).some(entry => entry.branch === branchRef)) continue;
-			assertOwner?.();
-			throwIfAborted(signal);
-			const deleted = await git.ref.tryDelete(repoRoot, branchRef, expectedRef);
+			const deleted = await retireTaskBranch(repoRoot, branchRef, expectedRef, assertOwner, signal);
 			if (!deleted) {
 				logger.warn("cleanupTaskBranches: branch ref moved; preserving for manual recovery", {
 					branch,

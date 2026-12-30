@@ -230,6 +230,23 @@ describe("worktree isolation helpers", () => {
 		expect(await runGit(repo, ["status", "--porcelain=v1"])).toBe("");
 	});
 
+	it("nested admission preserves a linked checkout racing the conditional delete", async () => {
+		const { repo } = await createGitRepo();
+		const branchName = "gjc/task/CheckoutDuringDelete";
+		await runGit(repo, ["branch", branchName]);
+		const commitSha = await runGit(repo, ["rev-parse", "HEAD"]);
+		const linked = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-checkout-race-"));
+		tempDirs.push(linked);
+		const remove = gitUtils.ref.tryDelete;
+		vi.spyOn(gitUtils.ref, "tryDelete").mockImplementationOnce(async (...args) => {
+			await runGit(repo, ["worktree", "add", linked, branchName]);
+			return remove(...args);
+		});
+		await cleanupTaskBranches(repo, [{ branchName, commitSha }]);
+		expect(await runGit(linked, ["symbolic-ref", "HEAD"])).toBe(`refs/heads/${branchName}`);
+		expect(await runGit(linked, ["rev-parse", "--verify", "HEAD"])).toBe(commitSha);
+	});
+
 	it("foreign writer checkout protects even the unchanged recovery commit", async () => {
 		const { repo } = await createGitRepo();
 		const branchName = "gjc/task/CheckedOut";
