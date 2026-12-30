@@ -36,6 +36,7 @@ import {
 	type SnapshotCredential,
 	type StoredAuthCredential,
 	type UsageRefusal,
+	usageRefusalToken,
 } from "../auth-storage";
 import type { Provider } from "../types";
 import type { UsageReport } from "../usage";
@@ -227,8 +228,7 @@ interface CacheEntry {
 	expiresAtSec: number;
 }
 
-interface UsageCacheEntry {
-	reports: UsageReport[];
+interface UsageCacheEntry extends Pick<UsageResponse, "reports" | "denied"> {
 	fetchedAt: number;
 }
 
@@ -243,7 +243,8 @@ interface PersistedPresentation {
 		checkedAt?: number;
 		retainUntil: number;
 	};
-	usage?: CachedUsagePresentation;
+	/** `acceptedAfterRefusal`: `deniedAt` of the refusal known when this client accepted this report. */
+	usage?: CachedUsagePresentation & { acceptedAfterRefusal?: number };
 }
 
 interface PresentationSidecarFile {
@@ -418,9 +419,20 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				if (record.usage && (!Number.isFinite(record.usage.retainUntil) || record.usage.retainUntil <= now)) {
 					delete record.usage;
 				}
-				// A process that did not see the refusal may have written older usage back.
+				// A process that did not see the refusal may have written older usage back, and an older release may
+				// have saved a report that only looked newer. The end of the refusal says nothing about which report
+				// is on disk, so the report itself must show that it was accepted after this refusal.
 				const refusal = this.#usageRefusals.get(key);
-				if (record.usage && refusal && !(record.usage.fetchedAt > refusal.deniedAt)) delete record.usage;
+				if (
+					record.usage &&
+					refusal &&
+					!(
+						refusal.ended &&
+						record.usage.acceptedAfterRefusal === refusal.deniedAt &&
+						record.usage.fetchedAt > refusal.deniedAt
+					)
+				)
+					delete record.usage;
 				if (!record.health && !record.usage) continue;
 				this.#persistedPresentations.set(key, record);
 			}
@@ -1742,9 +1754,9 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			provider: observation.provider,
 			identityDigest: observation.identityDigest,
 		};
-		persisted.usage = stored;
+		persisted.usage = refusal ? { ...stored, acceptedAfterRefusal: refusal.deniedAt } : stored;
 		this.#persistedPresentations.set(key, persisted);
-		if (refusal && !refusal.ended) this.#usageRefusals.end(key, refusal.deniedAt);
+		if (refusal && !refusal.ended) this.#usageRefusals.end(key, refusal);
 		this.#queuePresentationWrite();
 	}
 
@@ -1790,6 +1802,14 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			return null;
 		}
 		if (!reports) return null;
+		// A report that proves a recovery has ended the refusal by now, so any match left is not this account's.
+		const entry = this.#snapshot.credentials.find(
+			candidate =>
+				candidate.provider === provider &&
+				candidate.credential.type === "oauth" &&
+				candidate.credential.access === credential.access,
+		);
+		if (entry && this.#isUsageRefused(entry)) return null;
 		return matchUsageReport(reports, provider, credential, this.#usageMatchContext(provider));
 	}
 
@@ -1887,14 +1907,60 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			const key = presentationRecordKey(entry.provider, this.#identityDigestForEntry(entry));
 			const known = this.#usageRefusals.get(key);
 			if (known && !known.ended && !known.direct && generatedAt > known.deniedAt)
-				this.#usageRefusals.end(key, known.deniedAt);
+				this.#usageRefusals.end(key, known);
 		}
 	}
 
-	#recordUsageReports(reports: UsageReport[], epoch: number): void {
+	/**
+	 * A broker that sends no `denied` list may also date a report by when a later profile lookup finished, so
+	 * its reports cannot show that a refused account recovered. Leave those out until this client gets an
+	 * answer itself, the account signs in again, or the broker is updated. Cached responses are filtered again
+	 * when read, because the refusal can be newer than the response.
+	 */
+	#withoutUnprovenRecoveries({ reports, denied }: Pick<UsageResponse, "reports" | "denied">): UsageReport[] {
+		if (denied) return reports;
+		const credentials = this.#snapshot.credentials.flatMap(entry =>
+			entry.credential.type === "oauth" ? [{ entry, credential: entry.credential }] : [],
+		);
+		const refused = new Set(
+			credentials.filter(({ entry }) => this.#isUsageRefused(entry)).map(({ entry }) => entry.id),
+		);
+		if (refused.size === 0) return reports;
+		const refusedProviders = new Set(
+			credentials.flatMap(({ entry }) => (refused.has(entry.id) ? [entry.provider] : [])),
+		);
+		return reports.filter(report => {
+			if (!refusedProviders.has(report.provider)) return true;
+			const matches = credentials.filter(({ entry, credential }) =>
+				matchUsageReport([report], entry.provider, credential, this.#usageMatchContext(entry.provider)),
+			);
+			// Members of one organization can match by its id; the email tells them apart.
+			const email = readMetadataString(report.metadata ?? {}, "email")?.toLowerCase();
+			const sameEmail = matches.filter(
+				({ credential }) => email && credential.email?.trim().toLowerCase() === email,
+			);
+			const owners = sameEmail.length > 0 ? sameEmail : matches;
+			// A report without a known owner may be the refused account's, so it is left out too.
+			return owners.some(({ entry }) => !refused.has(entry.id));
+		});
+	}
+
+	#isUsageRefused(entry: SnapshotEntry): boolean {
+		if (entry.credential.type !== "oauth") return false;
+		const refusal = this.peekCachedUsageRefusal(entry.provider, entry.id);
+		return (
+			refusal !== undefined &&
+			!refusal.ended &&
+			refusal.token === usageRefusalToken(entry.credential.access) &&
+			refusal.deniedAt > Date.now() - PRESENTATION_RETENTION_MS
+		);
+	}
+
+	#recordUsageReports(reports: UsageReport[], epoch: number, provesRecovery: boolean): void {
 		if (this.#usageCacheEpoch !== epoch) return;
 		for (const entry of this.#snapshot.credentials) {
 			if (entry.credential.type !== "oauth") continue;
+			if (!provesRecovery && this.#isUsageRefused(entry)) continue;
 			const report = matchUsageReport(
 				reports,
 				entry.provider,
@@ -1919,7 +1985,8 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	#loadUsageReports(provider?: Provider): Promise<UsageReport[] | null> {
 		if (provider) {
 			const cached = this.#scopedUsageCache.get(provider);
-			if (cached && Date.now() - cached.fetchedAt < USAGE_CACHE_TTL_MS) return Promise.resolve(cached.reports);
+			if (cached && Date.now() - cached.fetchedAt < USAGE_CACHE_TTL_MS)
+				return Promise.resolve(this.#withoutUnprovenRecoveries(cached));
 			const failedAt = this.#scopedUsageFailures.get(provider);
 			if (failedAt !== undefined && Date.now() - failedAt < USAGE_CACHE_TTL_MS) return Promise.resolve(null);
 			const existing = this.#scopedUsageInflight.get(provider);
@@ -1928,13 +1995,14 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			const inflight = this.#client
 				.fetchUsage(undefined, provider)
 				.then(body => {
+					const reports = this.#withoutUnprovenRecoveries(body);
 					if (this.#usageCacheEpoch === epoch) {
-						this.#scopedUsageCache.set(provider, { reports: body.reports, fetchedAt: Date.now() });
+						this.#scopedUsageCache.set(provider, { reports, denied: body.denied, fetchedAt: Date.now() });
 						this.#scopedUsageFailures.delete(provider);
 						this.#recordUsageDenials(body, provider);
-						this.#recordUsageReports(body.reports, epoch);
+						this.#recordUsageReports(reports, epoch, body.denied !== undefined);
 					}
-					return body.reports;
+					return reports;
 				})
 				.catch(error => {
 					logger.warn("auth-broker scoped usage fetch failed", {
@@ -1954,19 +2022,20 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		}
 		const cached = this.#usageCache;
 		if (cached && Date.now() - cached.fetchedAt < USAGE_CACHE_TTL_MS) {
-			return Promise.resolve(cached.reports);
+			return Promise.resolve(this.#withoutUnprovenRecoveries(cached));
 		}
 		if (this.#usageInflight) return this.#usageInflight;
 		const epoch = this.#usageCacheEpoch;
 		const inflight = this.#client
 			.fetchUsage()
 			.then(body => {
+				const reports = this.#withoutUnprovenRecoveries(body);
 				if (this.#usageCacheEpoch === epoch) {
-					this.#usageCache = { reports: body.reports, fetchedAt: Date.now() };
+					this.#usageCache = { reports, denied: body.denied, fetchedAt: Date.now() };
 					this.#recordUsageDenials(body, undefined);
-					this.#recordUsageReports(body.reports, epoch);
+					this.#recordUsageReports(reports, epoch, body.denied !== undefined);
 				}
-				return body.reports;
+				return reports;
 			})
 			.catch(error => {
 				logger.warn("auth-broker usage fetch failed", { error: String(error) });
