@@ -84,6 +84,12 @@ export const SESSION_LIST_HEADER_MAX_BYTES = 64 * 1024;
 // per 4 KiB of transcript and defeated OS readahead, so listing cost scaled
 // with total transcript bytes on every resume.
 const SESSION_LIST_TRAILING_PATCH_BYTES = 64 * 1024;
+/**
+ * Largest transcript a custom store without optional range reads may fully read to recover
+ * trailing header metadata. Larger transcripts keep only the bounded list prefix so ACP
+ * enumeration never triggers an unbounded full-transcript read or JSONL parse.
+ */
+export const SESSION_LIST_TRAILING_FALLBACK_MAX_BYTES = 1024 * 1024;
 const SESSION_LIST_PARALLEL_THRESHOLD = 64;
 const SESSION_LIST_MAX_WORKERS = 16;
 /**
@@ -200,8 +206,9 @@ export async function readSessionListTrailingPatches(
 		const readRange = storage.readRange?.bind(storage);
 		if (!readRangeSync && !readRange) {
 			// Preserve header_patch parsing for valid stores that expose no optional
-			// bounded range reads. The prefix reader only sees the first 4 KiB, so
-			// fall back to the canonical full-text parser for tail metadata.
+			// bounded range reads, but never read a large transcript in full during
+			// enumeration: oversized transcripts omit tail-derived metadata.
+			if (size > SESSION_LIST_TRAILING_FALLBACK_MAX_BYTES) return [];
 			const content = await storage.readText(file);
 			const entries = parseStoredSessionEntries(content);
 			const header = entries[0] as SessionListHeader | undefined;

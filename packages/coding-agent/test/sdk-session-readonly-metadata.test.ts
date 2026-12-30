@@ -6,6 +6,7 @@ import { CURRENT_SESSION_VERSION } from "../src/sdk/session-readonly/format";
 import {
 	readSessionMetadata,
 	SESSION_LIST_PREFIX_BYTES,
+	SESSION_LIST_TRAILING_FALLBACK_MAX_BYTES,
 	sessionListPrefixCoversFile,
 } from "../src/sdk/session-readonly/metadata";
 import { FileSessionReader, type SessionStorageReader } from "../src/sdk/session-readonly/storage";
@@ -102,6 +103,52 @@ describe("readonly session metadata", () => {
 		const rows = await readSessionMetadata([file], store);
 		expect(rows).toHaveLength(1);
 		expect(rows[0]).toMatchObject({ cwd: "/moved", title: "Later title", starred: true });
+	});
+
+	it("omits tail metadata without reading an oversized transcript in full when the store has no range reads", async () => {
+		const file = path.join(await directory(), "oversized-no-range.jsonl");
+		const records = [
+			{
+				type: "session",
+				version: CURRENT_SESSION_VERSION,
+				id: "oversized-no-range-history",
+				cwd: "/original",
+				timestamp: "2026-01-02T03:04:05.000Z",
+				starredPatchVersion: 1,
+			},
+			{
+				type: "message",
+				id: "large",
+				message: {
+					role: "assistant",
+					content: "x".repeat(SESSION_LIST_TRAILING_FALLBACK_MAX_BYTES + 1024),
+				},
+			},
+			{ type: "header_patch", patch: { cwd: "/moved", title: "Tail title", starred: true } },
+		];
+		await Bun.write(file, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+		const base = new FileSessionReader();
+		let fullRead = false;
+		const store: SessionStorageReader = {
+			existsSync: value => base.existsSync(value),
+			readTextSync: value => base.readTextSync(value),
+			statSync: value => base.statSync(value),
+			exists: value => base.exists(value),
+			readText: value => {
+				fullRead = true;
+				return base.readText(value);
+			},
+			readTextPrefix: (value, maxBytes) => base.readTextPrefix(value, maxBytes),
+		};
+		const rows = await readSessionMetadata([file], store);
+		expect(fullRead).toBe(false);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({
+			id: "oversized-no-range-history",
+			cwd: "/original",
+			starred: false,
+		});
+		expect(rows[0]!.title).toBeUndefined();
 	});
 
 	it("applies trailing patches when a leading UTF-8 BOM shortens the decoded prefix", async () => {
