@@ -19026,7 +19026,6 @@ export class AgentSession {
 		}) as T;
 	}
 	#wrapToolForCwdTransitionFence<T extends AgentTool>(tool: T): T {
-		if (tool.name === "move_session") return tool;
 		return new Proxy(tool, {
 			get: (target, prop) => {
 				if (prop !== "execute") return Reflect.get(target, prop, target);
@@ -19038,6 +19037,10 @@ export class AgentSession {
 					ctx: never,
 				) => {
 					const assertOwner = this.#captureDispatchOwner();
+					// The move itself owns the write lease, but must pass the same
+					// recovery and session admission checks before rescoping anything.
+					if (target.name === "move_session")
+						return target.execute(toolCallId, args as never, signal, onUpdate, ctx);
 					return await this.#toolSessionManager.runWithCwdReadLease(async () => {
 						// Lease admission can wait for a writer; fence before the target starts.
 						if (signal?.aborted) throw new ToolAbortError();

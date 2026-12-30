@@ -1816,4 +1816,131 @@ describe("public SDK Task execution retains its admitted workspace across move",
 		},
 		60_000,
 	);
+
+	it("move settlement aborts once and fences an explicit-to-managed identity confirmation failure", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "explicit");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected an explicit transcript file");
+		const aborts: unknown[] = [];
+		const afterMoves: unknown[] = [];
+		const removeAbort = parent.registerMoveAbortListener(move => {
+			aborts.push(move);
+		});
+		const removeAfter = parent.registerAfterMoveListener(move => {
+			afterMoves.push(move);
+		});
+		const originalDescriptor = ManagedSessionDescendantStore.prototype.descriptorExpected;
+		let descriptorFailureReached = false;
+		try {
+			setAgentDir(harness.root);
+			const descriptorFailure = vi
+				.spyOn(ManagedSessionDescendantStore.prototype, "descriptorExpected")
+				.mockImplementation(function (this: ManagedSessionDescendantStore, relativePath: string) {
+					if (relativePath === path.basename(file)) {
+						descriptorFailureReached = true;
+						throw new Error("explicit destination identity descriptor rejected");
+					}
+					return originalDescriptor.call(this, relativePath);
+				});
+			try {
+				await expect(parent.moveTo(harness.cwdB)).rejects.toThrow(
+					"explicit destination identity descriptor rejected",
+				);
+			} finally {
+				descriptorFailure.mockRestore();
+			}
+			expect(descriptorFailureReached).toBe(true);
+			expect(aborts).toHaveLength(1);
+			expect(afterMoves).toHaveLength(0);
+			expect(parent.requiresMoveRecovery()).toBe(true);
+			await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("session_move_recovery_required");
+			const move = harness.session.getToolForExecution("move_session");
+			if (!move) throw new Error("Expected public move_session");
+			await expect(move.execute("reentry-after-identity-failure", { path: "workspace-b" })).rejects.toThrow(
+				"session_move_recovery_required",
+			);
+			expect(aborts).toHaveLength(1);
+			expect(afterMoves).toHaveLength(0);
+		} finally {
+			removeAbort();
+			removeAfter();
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("move settlement aborts once and fences a copied-back adopted store rebind failure after header rejection", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "managed");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected a managed transcript file");
+		let original: ArtifactManager | undefined;
+		const aborts: unknown[] = [];
+		const afterMoves: unknown[] = [];
+		let removeAbort: (() => void) | undefined;
+		let removeAfter: (() => void) | undefined;
+		try {
+			setAgentDir(harness.root);
+			original = parent.getArtifactManager() ?? undefined;
+			if (!original) throw new Error("Expected a managed artifact manager");
+			const originalManagedStore = original.getManagedStore();
+			if (!originalManagedStore) throw new Error("Expected managed adopted artifact authority");
+			parent.adoptArtifactManager(original);
+			const existingId = await parent.saveArtifact("retained before copied-back rebind failure", "sdk");
+			if (!existingId) throw new Error("Expected a retained artifact before the failed move");
+			const sourceSessionDir = path.dirname(originalManagedStore.dir);
+			let headerPatchReached = false;
+			let rebindFailureReached = false;
+			SessionManagerTestHooks.beforeHeaderPatch = patch => {
+				if (patch.cwd === undefined) return;
+				headerPatchReached = true;
+				throw new Error("managed header rejected before copied-back rebind");
+			};
+			const originalDerive = ManagedSessionDescendantStore.prototype.deriveSubtree;
+			const rebindFailure = vi
+				.spyOn(ManagedSessionDescendantStore.prototype, "deriveSubtree")
+				.mockImplementation(function (this: ManagedSessionDescendantStore, relativePath: string) {
+					if (headerPatchReached && this.dir === sourceSessionDir) {
+						rebindFailureReached = true;
+						throw new Error("adopted source rebind rejected");
+					}
+					return originalDerive.call(this, relativePath);
+				});
+			removeAbort = parent.registerMoveAbortListener(move => {
+				aborts.push(move);
+			});
+			removeAfter = parent.registerAfterMoveListener(move => {
+				afterMoves.push(move);
+			});
+			try {
+				await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("adopted source rebind rejected");
+			} finally {
+				rebindFailure.mockRestore();
+				SessionManagerTestHooks.beforeHeaderPatch = undefined;
+			}
+			expect(headerPatchReached).toBe(true);
+			expect(rebindFailureReached).toBe(true);
+			expect(aborts).toHaveLength(1);
+			expect(afterMoves).toHaveLength(0);
+			expect(parent.requiresMoveRecovery()).toBe(true);
+			await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("session_move_recovery_required");
+			const move = harness.session.getToolForExecution("move_session");
+			if (!move) throw new Error("Expected public move_session");
+			await expect(move.execute("reentry-after-rebind-failure", { path: "workspace-b" })).rejects.toThrow(
+				"session_move_recovery_required",
+			);
+			expect(aborts).toHaveLength(1);
+			expect(afterMoves).toHaveLength(0);
+		} finally {
+			SessionManagerTestHooks.beforeHeaderPatch = undefined;
+			removeAbort?.();
+			removeAfter?.();
+			if (original) parent.releaseArtifactManager(original);
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
 });

@@ -671,6 +671,7 @@ export class ExtensionRunner {
 	 */
 	captureSessionOwnerGuard(options: { allowRelocation?: boolean } = {}): () => void {
 		const manager = this.#getSessionManager();
+		if (manager.requiresMoveRecovery()) throw new ToolError("session_move_recovery_required");
 		if (manager.hasStagedTranscriptAdoption()) throw new ToolError("Tool session owner changed");
 		const generation = manager.getSessionIdentityGeneration();
 		const id = manager.getSessionId();
@@ -682,6 +683,7 @@ export class ExtensionRunner {
 			const current = this.#getSessionManager();
 			if (
 				current !== manager ||
+				current.requiresMoveRecovery() ||
 				current.hasStagedTranscriptAdoption() ||
 				current.getArtifactOwnerToken() !== artifactOwnerToken ||
 				current.getSessionIdentityGeneration() !== generation ||

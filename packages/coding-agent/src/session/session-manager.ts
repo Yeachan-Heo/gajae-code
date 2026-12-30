@@ -15082,6 +15082,7 @@ export class SessionManager {
 		};
 	}
 
+	readonly #settledMoves = new WeakSet<object>();
 	async #runMoveAbortListeners(move: {
 		previousCwd: string;
 		newCwd: string;
@@ -15098,6 +15099,7 @@ export class SessionManager {
 			this.#artifactOwnerToken = Symbol("move-recovery-required");
 			this.#artifactLifecycle = Symbol("move-recovery-required");
 		}
+		this.#settledMoves.add(move);
 		// Native rollback outcome is established before recovery listeners run.
 		this.#uncommittedCwdMoveOwner = undefined;
 		for (const listener of [...this.#moveAbortListeners]) {
@@ -15115,6 +15117,7 @@ export class SessionManager {
 		previousSessionFile: string | undefined;
 	}): Promise<void> {
 		if (!this.#ownsCwdTransition()) throw new Error("Session cwd move transition owner is unavailable.");
+		this.#settledMoves.add(move);
 		// Native commit outcome is established before committed-chain listeners run.
 		this.#uncommittedCwdMoveOwner = undefined;
 		for (const listener of [...this.#afterMoveListeners]) {
@@ -15366,6 +15369,19 @@ export class SessionManager {
 			throw error;
 		}
 
+		// Every admitted attempt must settle, including exceptions while adopting
+		// a destination identity or rebinding a copied-back artifact subtree.
+		// Detached child moves share the writer, not this event's settlement.
+		await using _settlement = {
+			[Symbol.asyncDispose]: async () => {
+				if (this.#settledMoves.has(moveDetails)) return;
+				try {
+					residentTransition?.dispose();
+				} finally {
+					await this.#runMoveAbortListeners(Object.assign(moveDetails, { preserveRecoveryJournal: true }));
+				}
+			},
+		};
 		let targetIdentityRevalidated = false;
 		let publicationStarted = false;
 		if (this.persist && this.#sessionFile) {
@@ -15847,6 +15863,7 @@ export class SessionManager {
 			}
 		} catch (error) {
 			residentTransition?.dispose();
+			residentTransition = undefined;
 			await this.#closePersistWriter().catch(() => {});
 			this.#persistChain = Promise.resolve();
 			// Until rollback is proven, the destination is still active. Keep both handoffs and
@@ -15945,7 +15962,10 @@ export class SessionManager {
 			await this.#runAfterMoveListeners(moveDetails);
 			throw error;
 		}
-		if (residentTransition) this.#commitResidentTextStoreTransition(residentTransition);
+		if (residentTransition) {
+			this.#commitResidentTextStoreTransition(residentTransition);
+			residentTransition = undefined;
+		}
 
 		// Update terminal breadcrumb only after the durable cwd transition succeeds.
 		if (this.#sessionFile) {
