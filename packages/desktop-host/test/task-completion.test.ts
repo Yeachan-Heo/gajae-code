@@ -121,7 +121,9 @@ async function launch(
 	await setModelPresetRegistryDisabled({ agentDir: path.join(dataDir, "agent"), disabled: true });
 	const extensionSource =
 		options.extensionSource ??
-		(options.handledInput ? 'export default api => { api.on("input", async () => ({ handled: true })); };\n' : undefined);
+		(options.handledInput
+			? 'export default api => { api.on("input", async () => ({ handled: true })); };\n'
+			: undefined);
 	const extensionPath = path.join(directory, "fixture-extension.ts");
 	if (extensionSource) await Bun.write(extensionPath, extensionSource);
 	const frames: DesktopFrame[] = [];
@@ -725,11 +727,7 @@ test("caught extension slash command error fails delivery without a regular turn
 		`,
 	});
 	const outcome = await observe(
-		h.call(
-			"prompt",
-			{ sessionId: h.session.id, text: "/release-fail --force" },
-			"extension-command-failure",
-		),
+		h.call("prompt", { sessionId: h.session.id, text: "/release-fail --force" }, "extension-command-failure"),
 	);
 	expect(outcome.ok).toBe(false);
 	if (!outcome.ok) expect((outcome.error as Error).message).toBe("Local command failed");

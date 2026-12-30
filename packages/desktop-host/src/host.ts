@@ -3239,8 +3239,12 @@ export class DesktopHost {
 		const { file, scope, projectId } = source;
 		const assertSource = () => {
 			assertOwner();
-			if (source.file !== file || source.scope !== scope || source.projectId !== projectId ||
-				this.#transcriptIdentity(source) !== expectedSourceSessionId)
+			if (
+				source.file !== file ||
+				source.scope !== scope ||
+				source.projectId !== projectId ||
+				this.#transcriptIdentity(source) !== expectedSourceSessionId
+			)
 				throw new Error("Source session changed while forking");
 		};
 		assertSource();
