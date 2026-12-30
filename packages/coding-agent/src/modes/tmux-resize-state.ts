@@ -1,7 +1,18 @@
+import * as path from "node:path";
 import type { HostResizeState, Terminal } from "@gajae-code/tui";
-import { resolveGjcTmuxCommand } from "../gjc-runtime/tmux-common";
+import { resolveGjcTmuxBinaryWithPath, tmuxTrustedPathEnvironment } from "../gjc-runtime/tmux-common";
 
 const HISTORY_TAIL_ROWS = 256;
+
+function resolveTmuxProbe(env: NodeJS.ProcessEnv): { executable: string; env: NodeJS.ProcessEnv } | undefined {
+	try {
+		const { executablePath } = resolveGjcTmuxBinaryWithPath({ env });
+		if (!executablePath || !path.isAbsolute(executablePath)) return undefined;
+		return { executable: executablePath, env: tmuxTrustedPathEnvironment(env) };
+	} catch {
+		return undefined;
+	}
+}
 
 function integerField(value: string | undefined): number | undefined {
 	if (value === undefined || value.length === 0) return undefined;
@@ -59,20 +70,19 @@ export function queryTmuxPaneGeometry(
 ): { columns: number; rows: number } | undefined {
 	const pane = env.TMUX_PANE?.trim();
 	if (!env.TMUX || !pane) return undefined;
-	let tmuxCommand: string;
+	const probe = resolveTmuxProbe(env);
+	if (!probe) return undefined;
 	try {
-		tmuxCommand = resolveGjcTmuxCommand(env);
-	} catch {
-		return undefined;
-	}
-	try {
-		const proc = Bun.spawnSync([tmuxCommand, "display-message", "-p", "-t", pane, "#{pane_width}\t#{pane_height}"], {
-			env,
-			stdin: "ignore",
-			stdout: "pipe",
-			stderr: "ignore",
-			timeout: 50,
-		});
+		const proc = Bun.spawnSync(
+			[probe.executable, "display-message", "-p", "-t", pane, "#{pane_width}\t#{pane_height}"],
+			{
+				env: probe.env,
+				stdin: "ignore",
+				stdout: "pipe",
+				stderr: "ignore",
+				timeout: 50,
+			},
+		);
 		if (proc.exitCode !== 0) return undefined;
 		const line = proc.stdout.toString().split("\n")[0]?.trim();
 		if (!line) return undefined;
@@ -89,8 +99,8 @@ export function queryTmuxPaneGeometry(
 /**
  * Build the authoritative tmux pane-state query used after a resize.
  *
- * A cursor-position round trip drains all earlier frame output into tmux before
- * the single chained display-message/capture-pane command reads the pane. The
+ * A terminal status-report round trip drains all earlier frame output into tmux
+ * before the single chained display-message/capture-pane command reads the pane. The
  * caller holds frame writes for the duration, so the history and geometry are
  * stable unless another resize arrives; the TUI re-asks when they disagree.
  */
@@ -103,12 +113,8 @@ export function createTmuxResizeStateQuery(
 		if (!env.TMUX || !pane || signal.aborted || !terminal.drainOutput) return undefined;
 		const drained = await terminal.drainOutput(signal);
 		if (!drained || signal.aborted) return undefined;
-		let tmuxCommand: string;
-		try {
-			tmuxCommand = resolveGjcTmuxCommand(env);
-		} catch {
-			return undefined;
-		}
+		const probe = resolveTmuxProbe(env);
+		if (!probe) return undefined;
 		const format = "#{pane_width}\t#{pane_height}\t#{history_size}\t#{cursor_x}\t#{cursor_y}";
 		const args = [
 			"display-message",
@@ -127,8 +133,8 @@ export function createTmuxResizeStateQuery(
 			"-1",
 		];
 		try {
-			const proc = Bun.spawn([tmuxCommand, ...args], {
-				env,
+			const proc = Bun.spawn([probe.executable, ...args], {
+				env: probe.env,
 				stdin: "ignore",
 				stdout: "pipe",
 				stderr: "ignore",
