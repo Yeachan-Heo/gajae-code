@@ -1400,21 +1400,11 @@ describe("session derived artifact cleanup", () => {
 		if (pathExists(aliasTranscript)) {
 			writeSpill(fixture, "idx", "index\n");
 		} else {
-			// Case sensitivity belongs to the directory, including on Windows. Model the listing
-			// and alias lookups only when needed; native unlink always uses a real requested path.
-			fs.writeFileSync(requestedSpill, "index\n");
-			const readdir = fs.readdirSync.bind(fs);
-			vi.spyOn(fs, "readdirSync").mockImplementation(((directory: fs.PathLike, options?: unknown) => {
-				if (directory !== fixture.sessionsDir || options !== undefined) return readdir(directory, options as never);
-				return readdir(directory).map(name =>
-					name === path.basename(requestedSpill) ? path.basename(listedSpill) : name,
-				);
-			}) as typeof fs.readdirSync);
-			const mapAlias = (value: fs.PathLike): fs.PathLike => {
-				if (value === aliasTranscript) return fixture.transcriptPath;
-				if (value === listedSpill) return requestedSpill;
-				return value;
-			};
+			// Case sensitivity belongs to the directory, including on Windows. Model the alias
+			// transcript lookup on case-sensitive hosts while keeping the listed spill path real.
+			fs.writeFileSync(listedSpill, "index\n");
+			const mapAlias = (value: fs.PathLike): fs.PathLike =>
+				value === aliasTranscript ? fixture.transcriptPath : value;
 			const lstatSync = fs.lstatSync.bind(fs);
 			vi.spyOn(fs, "lstatSync").mockImplementation(((pathname: fs.PathLike, options?: unknown) =>
 				lstatSync(mapAlias(pathname), options as never)) as typeof fs.lstatSync);
@@ -1427,7 +1417,7 @@ describe("session derived artifact cleanup", () => {
 		try {
 			const authorization = await fixture.storage.captureSessionDerivedArtifacts(aliasTranscript);
 			expect(authorization.transcriptPath).toBe(aliasTranscript);
-			expect(authorization.spillFiles.map(spill => spill.path)).toEqual([requestedSpill]);
+			expect(authorization.spillFiles.map(spill => spill.path)).toEqual([listedSpill]);
 			removeTranscript(fixture);
 
 			expect(await fixture.storage.deleteSessionDerivedArtifacts(aliasTranscript, authorization)).toEqual({
