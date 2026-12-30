@@ -2,7 +2,7 @@
  * Spotlight settings resolution and outbound scorer creation.
  */
 import type { Settings } from "../config/settings";
-import { collectEnvSecrets, createSecretObfuscator, loadSecrets } from "../secrets";
+import { collectEnvSecrets, createLinePreservingSecretRedactor, loadSecretsWithStatus } from "../secrets";
 import { HttpSpotlightScorer } from "./client";
 
 /** Built-in search-type tools whose large text results Spotlight may shape. */
@@ -46,13 +46,19 @@ export function resolveSpotlightConfig(settings: Settings | undefined): Spotligh
 	return { url, timeoutMs, minBytes };
 }
 
-/** Build the outgoing redactor from the repo's existing secrets machinery, or undefined when disabled. */
+/**
+ * Build the outgoing redactor from the repo's existing secrets machinery, or undefined when disabled.
+ * A secrets-file read/parse/validation failure throws so the caller refuses the scorer request
+ * instead of sending unredacted output. An absent file remains a valid empty configuration.
+ */
 async function createOutboundRedactor(settings: Settings): Promise<((text: string) => string) | undefined> {
 	if (settings.get("secrets.enabled") !== true) return undefined;
-	const entries = [...(await loadSecrets(settings.getCwd(), settings.getAgentDir())), ...collectEnvSecrets()];
+	const loaded = await loadSecretsWithStatus(settings.getCwd(), settings.getAgentDir());
+	if (loaded.failed) throw new Error("secrets load failed");
+	const entries = [...loaded.entries, ...collectEnvSecrets()];
 	if (entries.length === 0) return undefined;
-	const obfuscator = createSecretObfuscator(entries);
-	return obfuscator.hasSecrets() ? (text: string) => obfuscator.obfuscate(text) : undefined;
+	const redactor = createLinePreservingSecretRedactor(entries);
+	return redactor.hasSecrets() ? (text: string) => redactor.redact(text) : undefined;
 }
 
 /**

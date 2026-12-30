@@ -17,23 +17,29 @@ default and has no default remote endpoint.
 | `spotlight.timeoutMs` | `2000` | Time budget for one scoring request. |
 | `spotlight.minBytes` | `2600` | Minimum trigger floor (bytes). |
 
-`spotlight.url` accepts `http://` and `https://`. A loopback endpoint such as
-`http://127.0.0.1:PORT` is the normal local setup. Any non-loopback URL sends
-tool output off this machine, so use only an endpoint you trust; the setting
-description says this explicitly. No model, credential, or endpoint is bundled
-or downloaded.
+`spotlight.enabled` and `spotlight.url` are global/operator-only. Project
+settings and runtime overrides cannot enable Spotlight or redirect scorer
+egress; `spotlight.url` accepts `http://` and `https://`. A loopback endpoint
+such as `http://127.0.0.1:PORT` is the normal local setup. Any non-loopback URL
+sends tool output off this machine, so use only an endpoint you trust; the
+setting description says this explicitly. No model, credential, or endpoint is
+bundled or downloaded.
 
 The effective trigger is `max(spotlight.minBytes, 2600)` bytes for
 search-type results and `max(spotlight.minBytes, 3900)` bytes for Bash output.
 The default `2600` therefore means search starts at 2,600 bytes and Bash at
 3,900 bytes. Results below the trigger are left untouched.
 
-When `secrets.enabled` is on, outbound strings (context, source, and line items)
-are passed through the repository's existing secret obfuscator before the POST,
-and a search artifact saved by Spotlight masks those secrets before storing it.
-If redaction cannot be prepared, no request is sent. **Outbound masking applies
-only when `secrets.enabled` is on**; with it off, tool output is sent and saved
-as-is.
+When `secrets.enabled` is on, the complete source is redacted before it is split
+into scoring items so multiline secrets that span line items are masked, and
+context strings are redacted too. Plain and regex-configured secrets are both
+covered. A search artifact saved by Spotlight uses the same line-preserving
+masker before storing it; a masked copy that cannot preserve line mapping or
+exceeds the artifact byte cap is rejected rather than saved as an incomplete
+“full output”. A missing secrets file is a valid empty configuration, while any
+read, parse, or validation failure refuses the scorer request and masked
+artifact save. **Outbound masking applies only when `secrets.enabled` is on**;
+with it off, tool output is sent and saved as-is.
 
 ## Scorer wire format
 
@@ -78,7 +84,9 @@ results (and in Bash runs configured with a larger tail).
   raw stream and shaping uses the processed stream, Spotlight checks that their
   line structure matches before claiming artifact line numbers. If the native
   shell minimizer already rewrote output, its one pass stands and Spotlight does
-  not run again.
+  not run again. Completed non-PTY ACP client-terminal Bash output goes through
+  the same eligibility, shaping, artifact, and fallback handling (skipping
+  output that the client already reports as truncated).
 - **Search-type results**: the `output-meta` wrapper runs after the existing
   spill and inline backstop, then scores the original text against
   `min(2,000 bytes, today's visible bytes)`, retaining any non-truncation notice
@@ -129,8 +137,10 @@ artifact, for example:
 
 The full original is always readable through the existing `artifact://<id>`
 mechanism. If the artifact cannot be saved completely (storage unavailable,
-write failure, or an incomplete capped artifact), the result is not cut. A shaped result records `details.meta.shaping` with the artifact ID, total/kept
-line counts, omitted line ranges, and `tokensBefore` / `tokensAfter` measured
+write failure, incomplete capped artifact, or an oversized/line-mapping-breaking
+masked copy), the result is not cut. A shaped result records
+`details.meta.shaping` with the artifact ID, total/kept line counts, omitted
+line ranges, and `tokensBefore` / `tokensAfter` measured
 with the repository's existing token-estimation heuristic. `tokensBefore` is
 today's model-visible text (including its truncation notice when applicable)
 and `tokensAfter` is the final shaped model-visible text (including any retained

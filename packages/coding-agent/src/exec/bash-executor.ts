@@ -581,7 +581,7 @@ function outputLineCount(text: string): number {
 	return newlines + (text.endsWith("\n") ? 0 : 1);
 }
 
-interface BashSpotlightShapeResult {
+export interface BashSpotlightShapeResult {
 	text: string;
 	meta: SpotlightShapingMeta;
 	artifactId: string;
@@ -589,7 +589,7 @@ interface BashSpotlightShapeResult {
 	outputBytes: number;
 }
 
-async function shapeBashWithSpotlight(input: {
+export async function shapeBashWithSpotlight(input: {
 	settings: Settings;
 	config: SpotlightConfig;
 	context: SpotlightCallContext;

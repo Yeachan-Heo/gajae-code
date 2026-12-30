@@ -116,6 +116,11 @@ export class HttpSpotlightScorer implements SpotlightScorer {
 		this.#redact = options.redact ?? (text => text);
 	}
 
+	/** Redact the complete result source before shape splits it into per-line items. */
+	redactSource(text: string): string {
+		return this.#redact(text);
+	}
+
 	async score(
 		items: readonly string[],
 		context: SpotlightCallContext,

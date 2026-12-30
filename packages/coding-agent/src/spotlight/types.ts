@@ -34,6 +34,8 @@ export interface SpotlightScorer {
 		context: SpotlightCallContext,
 		signal?: AbortSignal,
 	): Promise<readonly number[] | null>;
+	/** Redact the complete result source before it is split into scoring items. */
+	redactSource?(text: string): string;
 }
 
 /** Per-result shaping statistics persisted with the tool result metadata. */

@@ -597,6 +597,10 @@ const GLOBAL_ONLY_SETTINGS = new Set<SettingPath>([
 	"plan.enabled",
 	// Operator consent for copying parent conversation into an explicitly requested subagent fork.
 	"task.forkContext.enabled",
+	// Operator consent and destination for outbound Spotlight tool-output scoring. A project file
+	// must not enable or redirect scorer egress.
+	"spotlight.enabled",
+	"spotlight.url",
 ]);
 
 /**

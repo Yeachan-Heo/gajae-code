@@ -368,6 +368,22 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 		const { lines, trailingNewline } = splitLines(body);
 		if (lines.length <= FORCED_HEAD_LINES + FORCED_TAIL_LINES) return null;
 
+		// Multiline secrets cannot match per-line items, so redact the complete source
+		// before selecting items and keep a verified line-index mapping.
+		let scoringLines = lines;
+		const redactSource = input.scorer.redactSource?.bind(input.scorer);
+		if (redactSource) {
+			const redactedText = redactSource(input.text);
+			if (input.signal?.aborted) return null;
+			if (redactedText !== input.text) {
+				const redactedBody = unwrapUntrustedFence(redactedText);
+				if (redactedBody.fenced !== fenced) return null;
+				const redactedLines = splitLines(redactedBody.body).lines;
+				if (redactedLines.length !== lines.length) return null;
+				scoringLines = redactedLines;
+			}
+		}
+
 		const alwaysKept = new Set<number>();
 		for (let i = 0; i < FORCED_HEAD_LINES; i++) alwaysKept.add(i);
 		for (let i = lines.length - FORCED_TAIL_LINES; i < lines.length; i++) alwaysKept.add(i);
@@ -386,7 +402,7 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 		if (itemIndexes.length === 0) return null;
 
 		const scores = await input.scorer.score(
-			itemIndexes.map(index => lines[index]!),
+			itemIndexes.map(index => scoringLines[index]!),
 			input.context,
 			input.signal,
 		);

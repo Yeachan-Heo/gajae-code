@@ -16,7 +16,11 @@ import { getDefault, type Settings } from "../config/settings";
 import { formatGroupedDiagnosticMessages } from "../lsp/utils";
 import type { Theme } from "../modes/theme/theme";
 import { maskExcerptSecrets } from "../session/internal/mask-excerpt-secrets";
-import { type SessionEntry, sessionArtifactCapability } from "../session/session-manager";
+import {
+	type SessionArtifactCapability,
+	type SessionEntry,
+	sessionArtifactCapability,
+} from "../session/session-manager";
 import {
 	DEFAULT_ARTIFACT_MAX_BYTES,
 	formatMiddleElisionMarker,
@@ -1461,9 +1465,16 @@ function inlineExcerpt(
 // Tool wrapper
 // =============================================================================
 
-async function outputRedactionFor(settings: Settings): Promise<readonly string[] | undefined> {
-	const { collectEnvSecrets, loadSecrets } = await import("../secrets");
-	const entries = [...(await loadSecrets(settings.getCwd(), settings.getAgentDir())), ...collectEnvSecrets()];
+interface OutputRedaction {
+	plainSecrets: readonly string[] | undefined;
+	/** Masks every configured secret type (plain and regex) while preserving line mapping. */
+	artifactMasker: ((text: string) => string) | undefined;
+}
+
+async function outputRedactionFor(settings: Settings): Promise<OutputRedaction> {
+	const { collectEnvSecrets, createLinePreservingSecretRedactor, loadSecretsWithStatus } = await import("../secrets");
+	const loaded = await loadSecretsWithStatus(settings.getCwd(), settings.getAgentDir());
+	const entries = [...loaded.entries, ...collectEnvSecrets()];
 	const plain: string[] = [];
 	const seen = new Set<string>();
 	for (const entry of entries) {
@@ -1471,7 +1482,19 @@ async function outputRedactionFor(settings: Settings): Promise<readonly string[]
 		seen.add(entry.content);
 		plain.push(entry.content);
 	}
-	return plain.length > 0 ? plain : undefined;
+	let artifactMasker: ((text: string) => string) | undefined;
+	if (!loaded.failed && entries.length > 0) {
+		try {
+			const redactor = createLinePreservingSecretRedactor(entries);
+			if (redactor.hasSecrets()) artifactMasker = (text: string) => redactor.redact(text);
+		} catch {
+			artifactMasker = undefined;
+		}
+	}
+	return {
+		plainSecrets: plain.length > 0 ? plain : undefined,
+		artifactMasker,
+	};
 }
 
 function countNewlineCharacters(text: string): number {
@@ -1490,6 +1513,26 @@ function singleShapeableText(content: readonly (TextContent | ImageContent)[]): 
 	return text && text.length > 0 ? text : undefined;
 }
 
+export async function saveMaskedSpotlightArtifact(
+	capability: Pick<SessionArtifactCapability, "saveArtifact">,
+	original: string,
+	artifactMasker: ((text: string) => string) | undefined,
+	toolName: string,
+	maxBytes = DEFAULT_ARTIFACT_MAX_BYTES,
+): Promise<string | undefined> {
+	try {
+		const savedText = artifactMasker ? artifactMasker(original) : original;
+		if (artifactMasker && countNewlineCharacters(savedText) !== countNewlineCharacters(original)) {
+			return undefined;
+		}
+		// Never let saveArtifact truncate a masked copy while markers claim it is complete.
+		if (Buffer.byteLength(savedText, "utf-8") > maxBytes) return undefined;
+		return await capability.saveArtifact(savedText, toolName);
+	} catch {
+		return undefined;
+	}
+}
+
 async function shapeSearchResultWithSpotlight(args: {
 	result: AgentToolResult;
 	sourceText: string;
@@ -1499,9 +1542,9 @@ async function shapeSearchResultWithSpotlight(args: {
 	signal: AbortSignal | undefined;
 	context: AgentToolContext | undefined;
 	settings: Settings;
-	plainSecrets?: readonly string[];
+	artifactMasker?: (text: string) => string;
 }): Promise<AgentToolResult> {
-	const { result, sourceText, toolName, context, settings, plainSecrets } = args;
+	const { result, sourceText, toolName, context, settings, artifactMasker } = args;
 	if (Buffer.byteLength(sourceText, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES) return result;
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	if (existingMeta?.shaping) return result;
@@ -1546,19 +1589,9 @@ async function shapeSearchResultWithSpotlight(args: {
 		artifact: {
 			// A baseline artifact may hold unmasked output; when secret masking is active,
 			// publish a fresh masked copy and name that artifact in the markers.
-			existingId: plainSecrets ? undefined : existingArtifactId,
+			existingId: artifactMasker ? undefined : existingArtifactId,
 			save: capability
-				? async (original): Promise<string | undefined> => {
-						try {
-							const savedText = plainSecrets ? maskExcerptSecrets(original, plainSecrets) : original;
-							if (plainSecrets && countNewlineCharacters(savedText) !== countNewlineCharacters(original)) {
-								return undefined;
-							}
-							return await capability.saveArtifact(savedText, toolName);
-						} catch {
-							return undefined;
-						}
-					}
+				? original => saveMaskedSpotlightArtifact(capability, original, artifactMasker, toolName)
 				: undefined,
 		},
 	});
@@ -1586,8 +1619,11 @@ async function wrappedExecute(
 	try {
 		const settings = context?.settings;
 		let plainSecrets: readonly string[] | undefined;
+		let artifactMasker: ((text: string) => string) | undefined;
 		if (settings?.get("secrets.enabled") === true) {
-			plainSecrets = await outputRedactionFor(settings);
+			const outputRedaction = await outputRedactionFor(settings);
+			plainSecrets = outputRedaction.plainSecrets;
+			artifactMasker = outputRedaction.artifactMasker;
 			throwIfAborted(signal);
 		}
 		const run = () => originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
@@ -1623,7 +1659,7 @@ async function wrappedExecute(
 				signal,
 				context,
 				settings,
-				plainSecrets,
+				artifactMasker,
 			});
 		}
 

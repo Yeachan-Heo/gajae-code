@@ -1,0 +1,93 @@
+import { type ExcerptSecretRange, findExcerptSecretRanges } from "../session/internal/mask-excerpt-secrets";
+import type { SecretEntry } from "./obfuscator";
+import { compileSecretRegex } from "./regex";
+
+const REDACTED = "[REDACTED]";
+
+export interface LinePreservingSecretRedactor {
+	hasSecrets(): boolean;
+	redact(text: string): string;
+}
+
+function mergeOverlappingRanges(ranges: ExcerptSecretRange[]): ExcerptSecretRange[] {
+	if (ranges.length <= 1) return ranges;
+	ranges.sort((a, b) => a.start - b.start || a.end - b.end);
+	const merged: ExcerptSecretRange[] = [];
+	for (const range of ranges) {
+		const last = merged[merged.length - 1];
+		if (last && range.start < last.end) {
+			last.end = Math.max(last.end, range.end);
+			continue;
+		}
+		merged.push({ start: range.start, end: range.end });
+	}
+	return merged;
+}
+
+/** Keep every newline sequence in a match so line-indexed items stay aligned. */
+function redactMatchPreservingLines(match: string): string {
+	if (!match.includes("\n") && !match.includes("\r")) return REDACTED;
+	let output = "";
+	let hasSegmentText = false;
+	for (let i = 0; i < match.length; i++) {
+		const char = match[i]!;
+		if (char === "\n" || char === "\r") {
+			if (hasSegmentText) {
+				output += REDACTED;
+				hasSegmentText = false;
+			}
+			output += char;
+		} else {
+			hasSegmentText = true;
+		}
+	}
+	if (hasSegmentText) output += REDACTED;
+	return output;
+}
+
+/**
+ * Build a non-reversible redactor covering every configured secret type. Unlike
+ * the session obfuscator it keeps newline characters inside multiline matches,
+ * so a redacted copy keeps the original line numbering for scorer items and
+ * saved artifacts.
+ */
+export function createLinePreservingSecretRedactor(entries: readonly SecretEntry[]): LinePreservingSecretRedactor {
+	const plain = entries
+		.filter(entry => entry.type === "plain" && entry.content.length > 0)
+		.map(entry => entry.content);
+	const regexes = entries
+		.filter(entry => entry.type === "regex")
+		.map(entry => compileSecretRegex(entry.content, entry.flags));
+	const hasSecrets = plain.length > 0 || regexes.length > 0;
+
+	return {
+		hasSecrets: () => hasSecrets,
+		redact(text: string): string {
+			if (!hasSecrets || text.length === 0) return text;
+			const ranges: ExcerptSecretRange[] = findExcerptSecretRanges(text, plain);
+			for (const regex of regexes) {
+				regex.lastIndex = 0;
+				for (;;) {
+					const match = regex.exec(text);
+					if (match === null) break;
+					if (match[0].length === 0) {
+						if (regex.lastIndex >= text.length) break;
+						regex.lastIndex++;
+						continue;
+					}
+					ranges.push({ start: match.index, end: match.index + match[0].length });
+				}
+			}
+			if (ranges.length === 0) return text;
+			const merged = mergeOverlappingRanges(ranges);
+			let output = "";
+			let end = 0;
+			for (const range of merged) {
+				output += text.slice(end, range.start);
+				output += redactMatchPreservingLines(text.slice(range.start, range.end));
+				end = range.end;
+			}
+			return output + text.slice(end);
+		},
+	};
+}

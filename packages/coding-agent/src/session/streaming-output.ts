@@ -2367,6 +2367,8 @@ export class OutputSink {
 	/** Processed stream retained only when `captureProcessedOutput` is enabled. */
 	peekProcessedOutput(): { text: string; complete: boolean } | undefined {
 		if (!this.#captureProcessedOutput) return undefined;
+		// Coalesced mode buffers small outputs until dump(); flush first so a snapshot sees the complete stream.
+		this.#flushCoalesced();
 		return { text: this.#processedCapture?.peek() ?? "", complete: !this.#processedCaptureOverflow };
 	}
 

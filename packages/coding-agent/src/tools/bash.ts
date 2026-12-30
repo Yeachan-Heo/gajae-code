@@ -7,7 +7,12 @@ import { getProjectDir, getTrustedHomeDir, isEnoent, logger, prompt } from "@gaj
 import { projectSafeSpawnEnv, stripProjectSpawnHooks } from "@gajae-code/utils/shell-config";
 import * as z from "zod/v4";
 import { AsyncJobManager, type FoldReason } from "../async";
-import { type BashArtifactSaveResult, type BashResult, executeBash } from "../exec/bash-executor";
+import {
+	type BashArtifactSaveResult,
+	type BashResult,
+	executeBash,
+	shapeBashWithSpotlight,
+} from "../exec/bash-executor";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { buildGjcRuntimeSessionEnv, GJC_SKIP_PROJECT_SETTINGS_ENV } from "../gjc-runtime/goal-mode-request";
@@ -66,6 +71,7 @@ import {
 	registerOwnedIfLineaged,
 	unregisterOwnedRegistration,
 } from "../session/terminal-abort";
+import { resolveSpotlightConfig } from "../spotlight/config";
 import { buildSpotlightCallContext } from "../spotlight/context";
 import type { SpotlightCallContext } from "../spotlight/types";
 import { renderStatusLine } from "../tui";
@@ -90,9 +96,11 @@ import { checkComposerBashPolicy } from "./composer-bash-policy";
 import {
 	bashArtifactSaveFailureNotice,
 	formatArtifactReference,
+	formatOutputNotice,
 	formatStyledTruncationWarning,
 	hasBashArtifactFailureNotice,
 	type OutputMeta,
+	OutputMetaBuilder,
 	resolveBashOutputSinkHeadBytes,
 	resolveBashOutputSinkTailBytes,
 	stripOutputNotice,
@@ -374,10 +382,15 @@ async function boundClientTerminalOutput(
 	output: string,
 	alreadyTruncated: boolean,
 	settings: ToolSession["settings"],
-): Promise<{ summary: OutputSummary; locallyTruncated: boolean }> {
+	captureProcessedOutput = false,
+): Promise<{
+	summary: OutputSummary;
+	locallyTruncated: boolean;
+	processedOutput?: { text: string; complete: boolean };
+}> {
 	const tailBytes = resolveBashOutputSinkTailBytes(settings);
 	const headBytes = resolveBashOutputSinkHeadBytes(settings);
-	const sink = new OutputSink({ spillThreshold: tailBytes, headBytes });
+	const sink = new OutputSink({ spillThreshold: tailBytes, headBytes, captureProcessedOutput });
 	sink.push(output);
 	const bounded = await sink.dump();
 	return {
@@ -386,6 +399,7 @@ async function boundClientTerminalOutput(
 			truncated: alreadyTruncated || bounded.truncated,
 		},
 		locallyTruncated: bounded.truncated,
+		processedOutput: captureProcessedOutput ? sink.peekProcessedOutput() : undefined,
 	};
 }
 
@@ -395,17 +409,20 @@ interface PreparedClientTerminalOutput {
 	locallyTruncated: boolean;
 	artifactSaveResult?: BashOriginalArtifactSaveResult;
 	artifactSaveNotice?: string;
+	processedOutput?: { text: string; complete: boolean };
 }
 
 async function prepareClientTerminalOutput(
 	session: ToolSession,
 	current: ClientBridgeTerminalOutput,
 	artifactPublication: SessionArtifactPublication | undefined,
+	options?: { captureProcessedOutput?: boolean },
 ): Promise<PreparedClientTerminalOutput> {
-	const { summary, locallyTruncated } = await boundClientTerminalOutput(
+	const { summary, locallyTruncated, processedOutput } = await boundClientTerminalOutput(
 		current.output,
 		current.truncated,
 		session.settings,
+		options?.captureProcessedOutput,
 	);
 	let artifactSaveResult: BashOriginalArtifactSaveResult | undefined;
 	if (locallyTruncated && !current.truncated) {
@@ -420,7 +437,7 @@ async function prepareClientTerminalOutput(
 	const artifactSaveNotice = artifactSaveResult
 		? artifactSaveResultNotice(artifactSaveResult, completeOutputArtifactAvailable(summary))
 		: undefined;
-	return { current, summary, locallyTruncated, artifactSaveResult, artifactSaveNotice };
+	return { current, summary, locallyTruncated, artifactSaveResult, artifactSaveNotice, processedOutput };
 }
 
 function formatClientTerminalAbortFailure(
@@ -2718,16 +2735,58 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					rawExitCode != null ? rawExitCode : exitStatus.signal ? 137 : undefined;
 
 				appendAcpSnapshot(finalOutput.output, finalOutput.truncated);
-				const prepared = await prepareClientTerminalOutput(this.session, finalOutput, artifactPublication);
+				const prepared = await prepareClientTerminalOutput(this.session, finalOutput, artifactPublication, {
+					captureProcessedOutput: true,
+				});
 
-				const bridgeResult: BashResult = {
+				let bridgeResult: BashResult = {
 					...prepared.summary,
 					exitCode,
 					cancelled: false,
 				};
 
+				const spotlightContextOption = this.#spotlightContextFor(command, toolCallId, ctx);
+				const spotlightConfig = spotlightContextOption ? resolveSpotlightConfig(this.session.settings) : undefined;
+				if (
+					!finalOutput.truncated &&
+					spotlightConfig &&
+					prepared.processedOutput?.complete &&
+					prepared.processedOutput.text.length > 0
+				) {
+					const context = spotlightContextOption?.();
+					if (context) {
+						const baselineMeta = new OutputMetaBuilder();
+						baselineMeta.truncationFromSummary(prepared.summary, { direction: "tail" });
+						const baselineText = `${prepared.summary.output}${formatOutputNotice(baselineMeta.get())}`;
+						const spotlightShape = await shapeBashWithSpotlight({
+							settings: this.session.settings,
+							config: spotlightConfig,
+							context,
+							sourceText: prepared.processedOutput.text,
+							baselineText,
+							baselineTruncated: prepared.summary.truncated,
+							baseline: prepared.summary,
+							artifactPublisher: createBashArtifactPublisher(artifactPublication),
+							signal: runSignal ?? signal,
+						});
+						if (spotlightShape) {
+							bridgeResult = {
+								...bridgeResult,
+								output: spotlightShape.text,
+								outputLines: spotlightShape.outputLines,
+								outputBytes: spotlightShape.outputBytes,
+								artifactId: spotlightShape.artifactId,
+								truncated: true,
+								shaping: spotlightShape.meta,
+							};
+						}
+					}
+				}
+
 				const bridgeNotices: string[] = [];
-				if (finalOutput.truncated || prepared.locallyTruncated) bridgeNotices.push("(output truncated)");
+				if ((finalOutput.truncated || prepared.locallyTruncated) && !bridgeResult.shaping) {
+					bridgeNotices.push("(output truncated)");
+				}
 				for (const notice of pendingNotices) bridgeNotices.push(notice);
 				if (prepared.artifactSaveNotice) bridgeNotices.push(prepared.artifactSaveNotice);
 				if (finalReadDiagnostic) bridgeNotices.push(`Terminal output recovery failed: ${finalReadDiagnostic}`);
