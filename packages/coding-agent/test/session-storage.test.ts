@@ -2705,19 +2705,19 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 			host: os.hostname(),
 		};
 	};
-	const publishBaseHighBitCleanupReceipt = (
+	const publishBaseHighBitCleanupReceipt = async (
 		mocks: ReturnType<typeof installHighBitWindowsDeviceMocks>,
 		publisher: (attemptId: string) => unknown,
 	) => {
 		const destination = path.join(root, "session.jsonl");
 		const predecessorPath = path.join(root, "predecessor");
-		fs.writeFileSync(destination, "successor\n");
-		fs.writeFileSync(predecessorPath, "predecessor\n");
+		await Bun.write(destination, "successor\n");
+		await Bun.write(predecessorPath, "predecessor\n");
 		const predecessor = { ...snapshot(predecessorPath), dev: mocks.legacySerial.toString() };
 		const successor = { ...snapshot(destination), dev: mocks.legacySerial.toString() };
 		const attemptId = randomUUID();
 		const pending = path.join(root, `.gjc-replace-receipt-pending-${randomUUID()}.json`);
-		fs.writeFileSync(
+		await Bun.write(
 			pending,
 			JSON.stringify({
 				version: 3,
@@ -2741,7 +2741,7 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 			receiptIno,
 			receiptInoHex,
 			predecessorInoHex,
-			bytes: fs.readFileSync(receipt),
+			bytes: Buffer.from(await Bun.file(receipt).arrayBuffer()),
 		};
 	};
 	const invalidRequest = () =>
@@ -3248,29 +3248,27 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 		});
 	}
 
-	it("defers a live publisher's base-format high-bit Windows receipt without rejecting it", () => {
+	it("defers a live publisher's base-format high-bit Windows receipt without rejecting it", async () => {
 		const mocks = installHighBitWindowsDeviceMocks();
 		try {
-			const { receipt, bytes } = publishBaseHighBitCleanupReceipt(mocks, currentProcessPublisher);
+			const { receipt, bytes } = await publishBaseHighBitCleanupReceipt(mocks, currentProcessPublisher);
 			const ino = fs.lstatSync(receipt, { bigint: true }).ino;
 
 			replay("base-highbit-live");
 
 			expect(fs.existsSync(path.join(root, "base-highbit-live"))).toBe(true);
 			expect(fs.lstatSync(receipt, { bigint: true }).ino).toBe(ino);
-			expect(fs.readFileSync(receipt).equals(bytes)).toBe(true);
+			expect(Buffer.from(await Bun.file(receipt).arrayBuffer()).equals(bytes)).toBe(true);
 		} finally {
 			mocks.restorePlatform();
 		}
 	});
 
-	it("quarantines a dead publisher's base-format high-bit Windows receipt", () => {
+	it("quarantines a dead publisher's base-format high-bit Windows receipt", async () => {
 		const mocks = installHighBitWindowsDeviceMocks();
 		try {
-			const { receipt, receiptIno, receiptInoHex, predecessorInoHex, bytes } = publishBaseHighBitCleanupReceipt(
-				mocks,
-				deadProcessPublisher,
-			);
+			const { receipt, receiptIno, receiptInoHex, predecessorInoHex, bytes } =
+				await publishBaseHighBitCleanupReceipt(mocks, deadProcessPublisher);
 			const realExactUnlink = native.exactUnlink;
 			let expectedIdentity: Parameters<typeof native.exactUnlink>[1] | undefined;
 			vi.spyOn(native, "exactUnlink").mockImplementation((pathname, expected) => {
@@ -3292,23 +3290,23 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 				detachOnly: true,
 				quarantineName: slotName,
 			});
-			expect(fs.readFileSync(path.join(root, slotName)).equals(bytes)).toBe(true);
+			expect(Buffer.from(await Bun.file(path.join(root, slotName)).arrayBuffer()).equals(bytes)).toBe(true);
 		} finally {
 			mocks.restorePlatform();
 		}
 	});
 
-	it("reconciles a base-format high-bit Windows pending receipt through filename and JSON identity binding", () => {
+	it("reconciles a base-format high-bit Windows pending receipt through filename and JSON identity binding", async () => {
 		const mocks = installHighBitWindowsDeviceMocks();
 		try {
 			const destination = path.join(root, "session.jsonl");
 			const predecessorPath = path.join(root, "predecessor");
-			fs.writeFileSync(destination, "successor\n");
-			fs.writeFileSync(predecessorPath, "predecessor\n");
+			await Bun.write(destination, "successor\n");
+			await Bun.write(predecessorPath, "predecessor\n");
 			const predecessor = { ...snapshot(predecessorPath), dev: mocks.legacySerial.toString() };
 			const successor = { ...snapshot(destination), dev: mocks.legacySerial.toString() };
 			const temp = path.join(root, `.gjc-replace-receipt-pending-${randomUUID()}.json`);
-			fs.writeFileSync(
+			await Bun.write(
 				temp,
 				JSON.stringify({
 					version: 3,
@@ -3347,11 +3345,11 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 		}
 	});
 
-	it("preserves an aged legacy-spelled retirement slot bound to a base-format high-bit receipt", () => {
+	it("preserves an aged legacy-spelled retirement slot bound to a base-format high-bit receipt", async () => {
 		const mocks = installHighBitWindowsDeviceMocks();
 		try {
 			const pending = path.join(root, `.gjc-replace-receipt-pending-${randomUUID()}.json`);
-			fs.writeFileSync(pending, "receipt\n");
+			await Bun.write(pending, "receipt\n");
 			const receiptIno = fs.lstatSync(pending, { bigint: true }).ino;
 			const predecessorIno = 0x2222n;
 			const receiptInoHex = receiptIno.toString(16);
@@ -3361,7 +3359,7 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 			fs.renameSync(pending, slot);
 			fs.truncateSync(slot, 0);
 			fs.utimesSync(slot, 1, 2);
-			fs.writeFileSync(
+			await Bun.write(
 				path.join(
 					root,
 					`.gjc-replace-cleanup-${mocks.legacyHex}-${predecessorInoHex}-receipt-${mocks.legacyHex}-${receiptInoHex}.json`,
@@ -6526,6 +6524,58 @@ describe("FileSessionStorage.deleteSessionVerified artifact-first", () => {
 		);
 		expect(accepted).toEqual({ kind: "deleted" });
 		expect(fs.existsSync(transcriptPath)).toBe(false);
+	});
+
+	it("normalizes a signed Windows high-bit transcript device during exact deletion", async () => {
+		const transcriptPath = await createTranscript("signed-exact-deletion");
+		const bytes = await Bun.file(transcriptPath).bytes();
+		const rawStat = fs.lstatSync(transcriptPath, { bigint: true });
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		const rawLstat = fs.lstatSync.bind(fs);
+		const rawFstat = fs.fstatSync.bind(fs);
+		const rawOpen = fs.openSync.bind(fs);
+		const descriptors = new Map<number, string>();
+		const signedPath = (target: unknown): boolean => path.resolve(String(target)) === path.resolve(transcriptPath);
+		const signed = (stat: fs.BigIntStats): fs.BigIntStats =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: -1n }) as fs.BigIntStats;
+		vi.spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+			const descriptor = rawOpen(target, flags, mode);
+			descriptors.set(descriptor, path.resolve(String(target)));
+			return descriptor;
+		}) as typeof fs.openSync);
+		vi.spyOn(fs, "lstatSync").mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+			const stat = rawLstat(target, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && signedPath(target) ? signed(stat) : stat;
+		}) as typeof fs.lstatSync);
+		vi.spyOn(fs, "fstatSync").mockImplementation(((descriptor: number, options?: fs.StatSyncOptions) => {
+			const stat = rawFstat(descriptor, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && signedPath(descriptors.get(descriptor) ?? "") ? signed(stat) : stat;
+		}) as typeof fs.fstatSync);
+		const realDetach = native.exactUnlinkRetained;
+		vi.spyOn(native, "exactUnlinkRetained").mockImplementation((pathname, identity) => {
+			if (pathname !== transcriptPath) return realDetach(pathname, identity);
+			const detachedPath = path.join(path.dirname(transcriptPath), identity.quarantineName!);
+			fs.renameSync(pathname, detachedPath);
+			return { ok: true, detachedPath };
+		});
+		vi.spyOn(native, "verifyOwnerOnlyPathSecurityExpected").mockReturnValue({ ok: true });
+		vi.spyOn(native, "verifyOwnerOnlyPathSecurity").mockReturnValue({ ok: true });
+		vi.spyOn(native, "applyOwnerOnlyPathSecurity").mockReturnValue({ ok: true });
+		vi.spyOn(native, "windowsOrdinalCaseFold").mockImplementation(value => value);
+		vi.spyOn(os, "platform").mockReturnValue("win32");
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		try {
+			await storage.deleteSessionWithArtifactsExact(transcriptPath, "session-id", {
+				dev: canonicalDeviceId(-1n, "win32"),
+				ino: rawStat.ino,
+				size: Number(rawStat.size),
+				mtimeNs: rawStat.mtimeNs,
+				sha256: createHash("sha256").update(bytes).digest("hex"),
+			});
+			expect(fs.existsSync(transcriptPath)).toBe(false);
+		} finally {
+			if (platform) Object.defineProperty(process, "platform", platform);
+		}
 	});
 });
 

@@ -1387,7 +1387,7 @@ function captureLiveTranscriptIdentity(
 		}
 		if (expected) {
 			if (
-				expected.dev !== before.dev ||
+				canonicalDeviceId(expected.dev) !== canonicalDeviceId(before.dev) ||
 				expected.ino !== before.ino ||
 				expected.size !== Number(before.size) ||
 				(expected.nlink !== undefined && expected.nlink !== before.nlink) ||
@@ -1422,7 +1422,7 @@ function assertLiveTranscriptUnchanged(pathname: string, expected: SessionStorag
 		stat.isSymbolicLink() ||
 		!stat.isFile() ||
 		stat.nlink !== expected.nlink ||
-		stat.dev !== expected.dev ||
+		canonicalDeviceId(stat.dev) !== canonicalDeviceId(expected.dev) ||
 		stat.ino !== expected.ino ||
 		Number(stat.size) !== expected.size ||
 		stat.mtimeNs !== expected.mtimeNs
@@ -4212,15 +4212,16 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		if (stat) {
 			if (stat.isSymbolicLink() || !stat.isDirectory())
 				throw new SessionDeleteVerificationError("artifacts", "Artifact path exists but is not a directory");
+			const artifactDev = canonicalDeviceId(stat.dev);
 			const tree = snapshotDirectoryTree(artifactsDir);
-			if (tree.rootDev !== String(stat.dev) || tree.rootIno !== String(stat.ino))
+			if (tree.rootDev !== artifactDev.toString() || tree.rootIno !== String(stat.ino))
 				throw new SessionDeleteVerificationError(
 					"artifacts",
 					"Artifact directory identity changed while snapshotting",
 				);
 			artifacts = {
 				identity: {
-					dev: stat.dev,
+					dev: artifactDev,
 					ino: stat.ino,
 					nlink: stat.nlink,
 					size: Number(stat.size),
@@ -4277,7 +4278,11 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 						cause: toError(error),
 					});
 				}
-				if (!owner.isFile() || owner.dev !== transcriptIdentity.dev || owner.ino !== transcriptIdentity.ino)
+				if (
+					!owner.isFile() ||
+					canonicalDeviceId(owner.dev) !== canonicalDeviceId(transcriptIdentity.dev) ||
+					owner.ino !== transcriptIdentity.ino
+				)
 					continue;
 			}
 			const identity = captureSpillAlias(resolvedCandidate, requested);
@@ -5079,7 +5084,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		const digest = createHash("sha256").update(snapshot.bytes).digest("hex");
 		if (
 			expectedIdentity &&
-			(snapshot.stat.dev !== expectedIdentity.dev ||
+			(canonicalDeviceId(snapshot.stat.dev) !== canonicalDeviceId(expectedIdentity.dev) ||
 				snapshot.stat.ino !== expectedIdentity.ino ||
 				snapshot.stat.size !== expectedIdentity.size ||
 				snapshot.stat.mtimeNs !== expectedIdentity.mtimeNs ||
@@ -5109,7 +5114,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			const identity = captureRegularFileIdentity(sessionPath);
 			if (
 				!identity ||
-				identity.dev !== snapshot.stat.dev ||
+				identity.dev !== canonicalDeviceId(snapshot.stat.dev) ||
 				identity.ino !== snapshot.stat.ino ||
 				identity.size !== snapshot.stat.size ||
 				identity.mtimeNs !== snapshot.stat.mtimeNs ||
@@ -5624,7 +5629,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		if (
 			initialStat &&
 			(initialStat.nlink === undefined ||
-				initialStat.dev !== transcriptIdentity.dev ||
+				canonicalDeviceId(initialStat.dev) !== canonicalDeviceId(transcriptIdentity.dev) ||
 				initialStat.ino !== transcriptIdentity.ino ||
 				initialStat.nlink !== transcriptIdentity.nlink ||
 				initialStat.size !== transcriptIdentity.size ||
@@ -5873,7 +5878,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		};
 		if (hasDetachedTranscript) {
 			const deletion = unlinkTranscript(cleanupTranscriptPath, {
-				dev: transcriptIdentity.dev,
+				dev: canonicalDeviceId(transcriptIdentity.dev),
 				ino: transcriptIdentity.ino,
 				nlink: transcriptIdentity.nlink,
 				size: BigInt(transcriptIdentity.size),
@@ -5925,7 +5930,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		const revalidateStat = revalidate.snapshot.stat;
 		const revalidateDigest = createHash("sha256").update(revalidate.snapshot.bytes).digest("hex");
 		if (
-			revalidateStat.dev !== initialStat.dev ||
+			canonicalDeviceId(revalidateStat.dev) !== canonicalDeviceId(initialStat.dev) ||
 			revalidateStat.ino !== initialStat.ino ||
 			revalidateStat.size !== initialStat.size ||
 			revalidateStat.mtimeNs !== initialStat.mtimeNs ||
@@ -5947,7 +5952,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			throw new SessionDeleteVerificationError("identity", "Transcript size cannot be bound exactly for deletion");
 		}
 		const deletion = unlinkTranscript(transcriptPath, {
-			dev: initialStat.dev,
+			dev: canonicalDeviceId(initialStat.dev),
 			ino: initialStat.ino,
 			nlink: initialStat.nlink,
 			size: BigInt(initialStat.size),
@@ -6045,7 +6050,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		if (
 			named.isSymbolicLink() ||
 			!named.isFile() ||
-			named.dev !== snapshot.stat.dev ||
+			canonicalDeviceId(named.dev) !== canonicalDeviceId(snapshot.stat.dev) ||
 			named.ino !== snapshot.stat.ino ||
 			Number(named.size) !== snapshot.stat.size ||
 			named.mtimeNs !== snapshot.stat.mtimeNs
