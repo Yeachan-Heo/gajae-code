@@ -25559,8 +25559,14 @@ export class AgentSession {
 		}
 		const hasUsableImage =
 			images?.some(image => typeof image?.data === "string" && image.data.trim().length > 0) === true;
-		if (text.trim().length === 0 && !hasUsableImage)
+		const hasVideo = (options?.videoReferences?.length ?? 0) > 0;
+		const hasAudio = (options?.audioAttachments?.length ?? 0) > 0;
+		if (text.trim().length === 0 && !hasUsableImage && !hasVideo && !hasAudio)
 			throw Object.assign(new Error("Prompt must not be empty."), { code: "invalid_input" });
+		if (text.trim().length === 0) {
+			if (hasVideo) text = "[Video]";
+			else if (hasAudio) text = "[Audio]";
+		}
 		if (options?.trackSubmission === true && options.deliverAs === undefined)
 			throw Object.assign(new Error("trackSubmission requires deliverAs: steer or followUp."), {
 				code: "invalid_input",
