@@ -2,6 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { TempDir } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async/job-manager";
 import { parseArgs } from "../src/cli/args";
+import * as attachCommandModule from "../src/modes/attach-command";
 import { SdkClientError, SdkPreparedDispatchError } from "../src/sdk/client/client";
 import { SessionRouter } from "../src/sdk/router/session-router";
 import { RouterSubsessionParentAuthority } from "../src/sdk/router/subsession-child";
@@ -1036,6 +1037,120 @@ describe("hosted tool registration and control", () => {
 		const unscopedResult = await unscopedTool.execute("seed", { action: "spawn", prompt: "start" });
 		expect(unscopedResult.details?.attachCommand).toBe("gjc attach unscoped");
 		await unscoped.dispose();
+	});
+
+	test.each([
+		["/tmp/gjc%USERNAME% agent dir", "percent-child"],
+		["/tmp/gjc!USERNAME! agent dir", "exclamation-child"],
+	])("windows spawn receipt preserves child identity for special-character agent dirs", async (agentDir, sessionId) => {
+		const nativePlatform = process.platform;
+		const fixture = childFixture(sessionId);
+		const service = new SubsessionService(
+			{ spawn: async () => fixture.child },
+			{ allowPersistedChildren: true, agentDir },
+		);
+		const tool = new SubsessionTool(() => service);
+		try {
+			Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+			const result = await tool.execute("seed", { action: "spawn", prompt: "start" });
+			expect(result.isError).toBeUndefined();
+			expect(result.details?.sessionId).toBe(sessionId);
+			const command = String(result.details?.attachCommand ?? "");
+			const prefix = "powershell -NoLogo -NoProfile -EncodedCommand ";
+			expect(command.startsWith(prefix)).toBe(true);
+			expect(command).not.toContain("%");
+			expect(command).not.toContain("!");
+			expect(Buffer.from(command.slice(prefix.length), "base64").toString("utf16le")).toBe(
+				`gjc attach '${sessionId}' --agent-dir '${agentDir}'`,
+			);
+		} finally {
+			Object.defineProperty(process, "platform", { configurable: true, value: nativePlatform });
+			await service.dispose();
+		}
+	});
+
+	test("source-run spawn receipt uses the active Bun launcher", async () => {
+		const nativePlatform = process.platform;
+		const previousEntry = process.argv[1];
+		const previousExecPath = process.execPath;
+		const fixture = childFixture("source-child");
+		const service = new SubsessionService(
+			{ spawn: async () => fixture.child },
+			{ allowPersistedChildren: true, agentDir: "/tmp/custom agent dir" },
+		);
+		const tool = new SubsessionTool(() => service);
+		try {
+			Object.defineProperty(process, "platform", { configurable: true, value: "linux" });
+			process.argv[1] = "/repo/with space/packages/coding-agent/src/cli.ts";
+			Object.defineProperty(process, "execPath", {
+				configurable: true,
+				writable: true,
+				value: "/opt/my bun/bin/bun",
+			});
+			const result = await tool.execute("seed", { action: "spawn", prompt: "start" });
+			expect(result.details?.attachCommand).toBe(
+				"'/opt/my bun/bin/bun' '/repo/with space/packages/coding-agent/src/cli.ts' attach source-child --agent-dir '/tmp/custom agent dir'",
+			);
+		} finally {
+			process.argv[1] = previousEntry;
+			Object.defineProperty(process, "execPath", {
+				configurable: true,
+				writable: true,
+				value: previousExecPath,
+			});
+			Object.defineProperty(process, "platform", { configurable: true, value: nativePlatform });
+			await service.dispose();
+		}
+	});
+
+	test("attach-command formatting failure still returns admitted spawn and reconcile identity", async () => {
+		const options = { allowPersistedChildren: true, agentDir: "/tmp/custom agent dir" } as const;
+		const fixture = childFixture("admitted");
+		const spawnService = new SubsessionService({ spawn: async () => fixture.child }, options);
+		let attempts = 0;
+		const reconcileService = new SubsessionService(
+			{
+				spawn: async () => {
+					attempts++;
+					if (attempts === 1) throw new SubsessionError("uncertain", "lost acknowledgement");
+					return fixture.child;
+				},
+			},
+			options,
+		);
+		const formatFailure = spyOn(attachCommandModule, "formatAttachCommand").mockImplementation(() => {
+			throw new Error("formatting failed");
+		});
+		try {
+			const spawned = await new SubsessionTool(() => spawnService).execute("spawn-call", {
+				action: "spawn",
+				prompt: "start",
+			});
+			expect(spawned.isError).toBeUndefined();
+			expect(spawned.details).toMatchObject({
+				action: "spawn",
+				sessionId: "admitted",
+				handle: expect.any(String),
+			});
+			expect(spawned.details).not.toHaveProperty("attachCommand");
+
+			const tool = new SubsessionTool(() => reconcileService);
+			const failed = await tool.execute("reconcile-call-1", { action: "spawn", prompt: "start" });
+			const reference = (failed.details?.error as { reference?: unknown } | undefined)?.reference;
+			if (typeof reference !== "string") throw new Error("uncertain spawn did not return a reference");
+			const reconciled = await tool.execute("reconcile-call-2", { action: "reconcile", reference });
+			expect(reconciled.isError).toBeUndefined();
+			expect(reconciled.details).toMatchObject({
+				action: "reconcile",
+				sessionId: "admitted",
+				handle: expect.any(String),
+			});
+			expect(reconciled.details).not.toHaveProperty("attachCommand");
+		} finally {
+			formatFailure.mockRestore();
+			await reconcileService.dispose();
+			await spawnService.dispose();
+		}
 	});
 });
 
