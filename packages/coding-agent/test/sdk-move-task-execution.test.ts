@@ -13,7 +13,7 @@ import { createAgentSession } from "../src/sdk";
 import type { AgentSession } from "../src/session/agent-session";
 import { ArtifactManager } from "../src/session/artifacts";
 import { AuthStorage } from "../src/session/auth-storage";
-import { SessionManager } from "../src/session/session-manager";
+import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 import type { TaskParams } from "../src/task/types";
 
 const PROVIDER = "sdk-task-move-fixture";
@@ -1305,6 +1305,138 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			expect(parent.isArtifactManagerAuthorized(movedManager)).toBe(false);
 		} finally {
 			parent.releaseArtifactManager(store);
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("relocates an adopted aliased store across a move physical publication", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "managed");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected a managed transcript file");
+		const artifactsDir = file.slice(0, -6);
+		const aliasRoot = path.join(harness.root, "adopted-alias-root");
+		const storeDir = path.join(aliasRoot, path.basename(artifactsDir), "nested");
+		await fs.symlink(path.dirname(file), aliasRoot, "dir");
+		await fs.mkdir(storeDir, { recursive: true, mode: 0o700 });
+		const store = new ArtifactManager(storeDir);
+		try {
+			setAgentDir(harness.root);
+			const source = new ArtifactManager(await fs.realpath(storeDir));
+			parent.adoptArtifactManager(source);
+			const existingId = await parent.saveArtifact("aliased before move", "sdk");
+			if (!existingId) throw new Error("Expected an aliased artifact before the move");
+			expect(await parent.readArtifactText(existingId)).toBe("aliased before move");
+			parent.adoptArtifactManager(store);
+			expect(parent.getArtifactManager()).toBe(store);
+
+			await parent.moveTo(harness.cwdB);
+			expect(parent.getCwd()).toBe(harness.cwdB);
+			const movedFile = parent.getSessionFile();
+			if (!movedFile) throw new Error("Expected a moved managed transcript file");
+			const expectedDir = path.resolve(path.join(movedFile.slice(0, -6), "nested"));
+			const movedManager = parent.getArtifactManager();
+			if (!movedManager) throw new Error("Expected a relocated adopted manager");
+			expect(movedManager.dir).toBe(expectedDir);
+			await expect(fs.stat(storeDir)).rejects.toThrow();
+			expect(await parent.readArtifactText(existingId)).toBe("aliased before move");
+			const writtenId = await parent.saveArtifact("aliased after move", "sdk");
+			if (!writtenId) throw new Error("Expected a new aliased artifact after the move");
+			expect(await parent.readArtifactText(writtenId)).toBe("aliased after move");
+		} finally {
+			parent.releaseArtifactManager(store);
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("rolls back a managed move physical publication when header patching fails", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "managed");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected a managed transcript file");
+		let original: ArtifactManager | undefined;
+		try {
+			setAgentDir(harness.root);
+			original = parent.getArtifactManager() ?? undefined;
+			if (!original) throw new Error("Expected a managed artifact manager");
+			if (!original.getManagedStore()) throw new Error("Expected managed adopted artifact authority");
+			parent.adoptArtifactManager(original);
+			const existingId = await parent.saveArtifact("retained before failed move", "sdk");
+			if (!existingId) throw new Error("Expected a retained artifact before the failed move");
+			let patchReached = false;
+			SessionManagerTestHooks.beforeHeaderPatch = patch => {
+				if (patch.cwd !== undefined) {
+					patchReached = true;
+					throw new Error("move physical header rejected");
+				}
+			};
+			try {
+				await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("move physical header rejected");
+			} finally {
+				SessionManagerTestHooks.beforeHeaderPatch = undefined;
+			}
+			expect(patchReached).toBe(true);
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			expect(parent.getSessionFile()).toBe(file);
+			const rebound = parent.getArtifactManager();
+			if (!rebound) throw new Error("Expected a rebound adopted manager");
+			expect(rebound).not.toBe(original);
+			expect(rebound.getManagedStore()).toBeDefined();
+			expect(parent.isArtifactManagerAuthorized(rebound)).toBe(true);
+			parent.releaseArtifactManager(original);
+			expect(parent.isArtifactManagerAuthorized(rebound)).toBe(false);
+		} finally {
+			if (original) parent.releaseArtifactManager(original);
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("rebinds an adopted managed store for read and write after a failed move physical rollback", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "managed");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected a managed transcript file");
+		let original: ArtifactManager | undefined;
+		try {
+			setAgentDir(harness.root);
+			original = parent.getArtifactManager() ?? undefined;
+			if (!original) throw new Error("Expected a managed artifact manager");
+			if (!original.getManagedStore()) throw new Error("Expected managed adopted artifact authority");
+			parent.adoptArtifactManager(original);
+			const existingId = await parent.saveArtifact("retained read content", "sdk");
+			if (!existingId) throw new Error("Expected a retained artifact before the failed move");
+			SessionManagerTestHooks.beforeHeaderPatch = patch => {
+				if (patch.cwd !== undefined) throw new Error("move physical metadata rejected");
+			};
+			try {
+				await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("move physical metadata rejected");
+			} finally {
+				SessionManagerTestHooks.beforeHeaderPatch = undefined;
+			}
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			expect(parent.getSessionFile()).toBe(file);
+			const rebound = parent.getArtifactManager();
+			if (!rebound) throw new Error("Expected a rebound adopted manager");
+			expect(rebound).not.toBe(original);
+			expect(rebound.getManagedStore()).toBeDefined();
+			expect(parent.isArtifactManagerAuthorized(rebound)).toBe(true);
+			expect(parent.isArtifactManagerAuthorized(original)).toBe(false);
+			expect(await parent.readArtifactText(existingId)).toBe("retained read content");
+			const writtenId = await parent.saveArtifact("written after failed move physical", "sdk");
+			if (!writtenId) throw new Error("Expected a new artifact after rollback");
+			expect(await parent.readArtifactText(writtenId)).toBe("written after failed move physical");
+			expect(await rebound.readRange(writtenId)).toBe("written after failed move physical");
+			parent.releaseArtifactManager(original);
+			expect(parent.isArtifactManagerAuthorized(rebound)).toBe(false);
+			expect(parent.isArtifactManagerAuthorized(original)).toBe(false);
+		} finally {
+			if (original) parent.releaseArtifactManager(original);
 			setAgentDir(previousDir);
 			await harness.dispose();
 		}

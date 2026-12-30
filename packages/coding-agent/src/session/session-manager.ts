@@ -9928,6 +9928,7 @@ export type ResolveContinueRecentScopePolicy = (
 interface AdoptedArtifactManagerMoveRelocation {
 	readonly previousManager: ArtifactManager;
 	readonly relativePath: string;
+	readonly sourceArtifactDir: string;
 	nextManager?: ArtifactManager;
 }
 
@@ -15600,7 +15601,7 @@ export class SessionManager {
 					}
 				}
 				if (adoptedArtifactRelocation) {
-					this.#restoreAdoptedArtifactManagerForMove(adoptedArtifactRelocation);
+					this.#restoreAdoptedArtifactManagerForMove(adoptedArtifactRelocation, managedSourceStore);
 				}
 				await this.#runMoveAbortListeners(moveDetails);
 				discardResidentTransitionAndThrow(err);
@@ -15718,7 +15719,7 @@ export class SessionManager {
 				this.#needsFullRewriteOnNextPersist = sourceRewriteDebt;
 				this.#relocateSessionFile(previousSessionFile);
 				if (adoptedArtifactRelocation) {
-					this.#restoreAdoptedArtifactManagerForMove(adoptedArtifactRelocation);
+					this.#restoreAdoptedArtifactManagerForMove(adoptedArtifactRelocation, managedSourceStore);
 				}
 				this.cwd = previousCwd;
 				this.sessionDir = previousSessionDir;
@@ -23443,6 +23444,23 @@ export class SessionManager {
 		);
 	}
 
+	#adoptedArtifactMovePathEntersRoot(target: string, canonicalRoot: string): boolean {
+		const { root } = path.parse(target);
+		let current = root;
+		for (const part of target.slice(root.length).split(path.sep).filter(Boolean)) {
+			current = path.join(current, part);
+			let canonical: string;
+			try {
+				canonical = fs.realpathSync(current);
+			} catch (error) {
+				if (isEnoent(error)) break;
+				throw error;
+			}
+			if (this.#adoptedArtifactMovePathContains(canonicalRoot, canonical)) return true;
+		}
+		return false;
+	}
+
 	/**
 	 * Prove before publication that an adopted store can follow this move. A
 	 * lexically nested path is not authority: the moved root, physical directory
@@ -23462,8 +23480,24 @@ export class SessionManager {
 		const newArtifactDir = path.resolve(nextSessionFile.slice(0, -6));
 		if (oldArtifactDir === newArtifactDir) return undefined;
 		const adoptedDir = path.resolve(adopted.dir);
-		if (!this.#adoptedArtifactMovePathContains(oldArtifactDir, adoptedDir)) {
-			if (this.#adoptedArtifactMovePathContains(adoptedDir, oldArtifactDir)) this.#adoptedArtifactMoveProofError();
+		// Containment is a physical path property: an adopted store reached through an
+		// ancestor alias is inside the moved tree even when its lexical path is not.
+		const lexicalRelative = path.relative(oldArtifactDir, adoptedDir);
+		const lexicalContains = this.#adoptedArtifactMovePathContains(oldArtifactDir, adoptedDir);
+		const lexicalContainedBy = this.#adoptedArtifactMovePathContains(adoptedDir, oldArtifactDir);
+		const canonicalRoot = canonicalizeThroughExistingAncestor(oldArtifactDir);
+		const canonicalAdopted = canonicalizeThroughExistingAncestor(adoptedDir);
+		const physicalContains = this.#adoptedArtifactMovePathContains(canonicalRoot, canonicalAdopted);
+		const physicalContainedBy = this.#adoptedArtifactMovePathContains(canonicalAdopted, canonicalRoot);
+		if (physicalContainedBy && !physicalContains) this.#adoptedArtifactMoveProofError();
+		if (!physicalContains) {
+			if (
+				lexicalContains ||
+				lexicalContainedBy ||
+				this.#adoptedArtifactMovePathEntersRoot(adoptedDir, canonicalRoot)
+			) {
+				this.#adoptedArtifactMoveProofError();
+			}
 			if (this.#adoptedArtifactManager !== adopted) {
 				throw new Error("Adopted artifact authority changed during move validation.");
 			}
@@ -23507,39 +23541,42 @@ export class SessionManager {
 		} catch (error) {
 			if (!isMissing(error)) throw error;
 		}
-		const relativePath = path.relative(oldArtifactDir, adoptedDir);
-		if (rootStat) {
-			if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) this.#adoptedArtifactMoveProofError();
-			const canonicalRoot = await fs.promises.realpath(oldArtifactDir);
-			if (adoptedStat) {
-				if (adoptedStat.isSymbolicLink() || !adoptedStat.isDirectory()) this.#adoptedArtifactMoveProofError();
-				const canonicalAdopted = await fs.promises.realpath(adoptedDir);
-				if (path.resolve(canonicalAdopted) !== path.resolve(canonicalRoot, relativePath)) {
+		if (rootStat && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) this.#adoptedArtifactMoveProofError();
+		if (adoptedStat && (adoptedStat.isSymbolicLink() || !adoptedStat.isDirectory()))
+			this.#adoptedArtifactMoveProofError();
+		if (!rootStat && adoptedStat) this.#adoptedArtifactMoveProofError();
+		let relativePath: string;
+		if (lexicalContains) {
+			if (path.resolve(canonicalAdopted) !== path.resolve(canonicalRoot, lexicalRelative)) {
+				this.#adoptedArtifactMoveProofError();
+			}
+			relativePath = lexicalRelative;
+		} else {
+			relativePath = path.relative(canonicalRoot, canonicalAdopted);
+		}
+		if (relativePath === ".." || relativePath.startsWith(`..${path.sep}`) || path.isAbsolute(relativePath)) {
+			this.#adoptedArtifactMoveProofError();
+		}
+		if (!adoptedStat && relativePath) {
+			let cursor = lexicalContains ? oldArtifactDir : canonicalRoot;
+			for (const part of relativePath.split(path.sep)) {
+				cursor = path.join(cursor, part);
+				let componentStat: fs.Stats;
+				try {
+					componentStat = await fs.promises.lstat(cursor);
+				} catch (error) {
+					if (isMissing(error)) break;
+					throw error;
+				}
+				if (componentStat.isSymbolicLink() || !componentStat.isDirectory()) {
 					this.#adoptedArtifactMoveProofError();
 				}
-			} else if (relativePath) {
-				let cursor = oldArtifactDir;
-				for (const part of relativePath.split(path.sep)) {
-					cursor = path.join(cursor, part);
-					let componentStat: fs.Stats;
-					try {
-						componentStat = await fs.promises.lstat(cursor);
-					} catch (error) {
-						if (isMissing(error)) break;
-						throw error;
-					}
-					if (componentStat.isSymbolicLink() || !componentStat.isDirectory()) {
-						this.#adoptedArtifactMoveProofError();
-					}
-				}
 			}
-		} else if (adoptedStat) {
-			this.#adoptedArtifactMoveProofError();
 		}
 		if (this.#adoptedArtifactManager !== adopted) {
 			throw new Error("Adopted artifact authority changed during move validation.");
 		}
-		return { previousManager: adopted, relativePath };
+		return { previousManager: adopted, relativePath, sourceArtifactDir: canonicalRoot };
 	}
 
 	#installAdoptedArtifactManagerRelocation(
@@ -23569,9 +23606,28 @@ export class SessionManager {
 		relocation.nextManager = nextManager;
 	}
 
-	#restoreAdoptedArtifactManagerForMove(relocation: AdoptedArtifactManagerMoveRelocation): void {
+	#restoreAdoptedArtifactManagerForMove(
+		relocation: AdoptedArtifactManagerMoveRelocation,
+		sourceManagedStore?: ManagedSessionDescendantStore,
+	): void {
 		if (relocation.nextManager && this.#adoptedArtifactManager === relocation.nextManager) {
-			this.#adoptedArtifactManager = relocation.previousManager;
+			let restored = relocation.previousManager;
+			if (relocation.previousManager.getManagedStore() && sourceManagedStore) {
+				// A managed rollback copies the tree back into a recreated directory, so the
+				// previous manager's retained inode is stale. Rebind the active authority to
+				// the restored source while preserving the original host release handle.
+				const restoredArtifactDir = relocation.relativePath
+					? path.join(relocation.sourceArtifactDir, relocation.relativePath)
+					: relocation.sourceArtifactDir;
+				const relative = path.relative(sourceManagedStore.dir, restoredArtifactDir);
+				if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+					throw new Error("Restored adopted artifact store escaped the source session.");
+				}
+				restored = new ArtifactManager(sourceManagedStore.deriveSubtree(relative.split(path.sep).join("/")));
+				this.#artifactManager = null;
+				this.#artifactManagerSessionFile = null;
+			}
+			this.#adoptedArtifactManager = restored;
 			relocation.nextManager.getManagedStore()?.close();
 		}
 	}
