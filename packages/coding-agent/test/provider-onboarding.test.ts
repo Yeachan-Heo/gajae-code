@@ -20,7 +20,12 @@ import { streamOpenAIResponses } from "@gajae-code/ai/providers/openai-responses
 import { getAgentDbPath, getAgentDir, hookFetch, logger, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { parseSetupArgs } from "../src/cli/setup-cli";
-import { providerReloadPending } from "../src/config/internal/provider-commit";
+import {
+	markProviderReloadPending,
+	providerReloadMarker,
+	providerReloadPending,
+	retireProviderReloadMarker,
+} from "../src/config/internal/provider-commit";
 import { ModelDiscoveryManager, type ProviderDiscoveryCallbacks } from "../src/config/model-discovery-manager";
 import { prepareModelProfileActivation } from "../src/config/model-profile-activation";
 import { ModelRegistry } from "../src/config/model-registry";
@@ -170,6 +175,28 @@ describe("provider onboarding commit reload barrier", () => {
 		expect(completed).toBe(true);
 		expect(reloadCompleted).toBe(true);
 		expect(calls).toHaveLength(1);
+	});
+
+	it("never retires the current generation or another models config path marker", async () => {
+		const modelsPath = await tempModelsPath();
+		const root = path.dirname(modelsPath);
+		const otherModelsPath = path.join(root, "other-models.yml");
+		const otherStaged = path.join(root, "other-staged.yml");
+		await Bun.write(otherStaged, "providers: {}\n");
+		markProviderReloadPending(otherStaged).settled();
+		const otherMarker = providerReloadMarker(otherStaged)!;
+		fsSync.renameSync(otherStaged, otherModelsPath);
+
+		const staged = path.join(root, "current-staged.yml");
+		await Bun.write(staged, "providers: {}\n");
+		markProviderReloadPending(staged).settled();
+		const currentMarker = providerReloadMarker(staged)!;
+		fsSync.renameSync(staged, modelsPath);
+
+		expect(await retireProviderReloadMarker(modelsPath, currentMarker)).toBe(false);
+		expect(await retireProviderReloadMarker(modelsPath, otherMarker)).toBe(false);
+		expect(providerReloadPending(modelsPath)).toBe(true);
+		expect(providerReloadPending(otherModelsPath)).toBe(true);
 	});
 
 	it("rejects an explicit invalid staged file instead of falling back to the barrier-only hold", async () => {
