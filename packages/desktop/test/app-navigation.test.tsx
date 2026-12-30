@@ -246,7 +246,9 @@ const SIDEBAR_WIDTH = 264;
 async function waitForAnimations(page: Page): Promise<void> {
 	await page.waitForFunction(() => {
 		const isLoaderTurn = (animation: Animation) => {
-			if (!(animation instanceof CSSAnimation) || animation.animationName !== "desktop-loader-turn") return false;
+			if (!(animation instanceof CSSAnimation)) return false;
+			if (animation.animationName === "session-progress") return animation.effect instanceof KeyframeEffect && animation.effect.target?.matches(".session-state.running svg circle") === true;
+			if (animation.animationName !== "desktop-loader-turn") return false;
 			const effect = animation.effect;
 			return effect instanceof KeyframeEffect && effect.target?.matches("svg.lucide-loader-circle") === true;
 		};
@@ -269,7 +271,9 @@ async function waitForSidebarSlide(page: Page, hidden: boolean): Promise<void> {
 		const expectedX = hidden ? -width : 0;
 		if (Math.abs(rect.left - expectedX) > 0.01 || Math.abs(rect.width - width) > 0.01) return false;
 		const isLoaderTurn = (animation: Animation) => {
-			if (!(animation instanceof CSSAnimation) || animation.animationName !== "desktop-loader-turn") return false;
+			if (!(animation instanceof CSSAnimation)) return false;
+			if (animation.animationName === "session-progress") return animation.effect instanceof KeyframeEffect && animation.effect.target?.matches(".session-state.running svg circle") === true;
+			if (animation.animationName !== "desktop-loader-turn") return false;
 			const effect = animation.effect;
 			return effect instanceof KeyframeEffect && effect.target?.matches("svg.lucide-loader-circle") === true;
 		};
@@ -1489,18 +1493,18 @@ suite("mounted desktop navigation", () => {
 
 	test("running loader turns unless reduced motion is requested", async () => {
 		const { context, page } = await fixture();
-		const loader = '.session-select[title="Middle conversation · Working"] .session-state.running svg.lucide-loader-circle';
+		const loader = '.session-select[title="Middle conversation · Working"] .session-state.running svg circle';
 		try {
 			await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "no-preference" }]);
 			await page.waitForSelector(loader);
 			await page.waitForFunction(selector => {
 				const node = document.querySelector(selector);
-				return node !== null && getComputedStyle(node).transform !== "none";
+				return node !== null && getComputedStyle(node).animationName === "session-progress";
 			}, { polling: "raf", timeout: 2000 }, loader);
 			const running = await page.$eval(loader, node => {
 				const style = getComputedStyle(node);
 				const animation = node.getAnimations().find(animation =>
-					(animation as CSSAnimation).animationName === "desktop-loader-turn",
+					(animation as CSSAnimation).animationName === "session-progress",
 				) as CSSAnimation | undefined;
 				const duration = style.animationDuration;
 				return {
@@ -1510,22 +1514,23 @@ suite("mounted desktop navigation", () => {
 					iterations: style.animationIterationCount,
 					playState: animation?.playState ?? null,
 					transform: style.transform,
+					offset: style.strokeDashoffset,
 				};
 			});
 			expect(running).toMatchObject({
-				animationName: "desktop-loader-turn",
+				animationName: "session-progress",
 				durationMs: 900,
 				timing: "linear",
 				iterations: "infinite",
 				playState: "running",
 			});
-			expect(running.transform).not.toBe("none");
+			expect(running.transform).toBe("none");
 			// The running loader is the only endless animation, so layout settling must ignore just it.
 			await waitForAnimations(page);
-			await page.waitForFunction(({ loader, transform }) => {
+			await page.waitForFunction(({ loader, offset }) => {
 				const node = document.querySelector(loader);
-				return node !== null && getComputedStyle(node).transform !== transform;
-			}, { polling: "raf", timeout: 2000 }, { loader, transform: running.transform });
+				return node !== null && getComputedStyle(node).strokeDashoffset !== offset;
+			}, { polling: "raf", timeout: 2000 }, { loader, offset: running.offset });
 
 			await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
 			await page.waitForFunction(selector => {
@@ -1537,11 +1542,11 @@ suite("mounted desktop navigation", () => {
 			const reduced = await page.$eval(loader, node => ({
 				animationName: getComputedStyle(node).animationName,
 				animations: node.getAnimations().length,
-				transform: getComputedStyle(node).transform,
+				offset: getComputedStyle(node).strokeDashoffset,
 			}));
 			expect(reduced).toMatchObject({ animationName: "none", animations: 0 });
 			await Bun.sleep(120);
-			expect(await page.$eval(loader, node => getComputedStyle(node).transform)).toBe(reduced.transform);
+			expect(await page.$eval(loader, node => getComputedStyle(node).strokeDashoffset)).toBe(reduced.offset);
 			expect(await page.$(".session-state.running")).not.toBeNull();
 		} finally { await context.close(); }
 	}, 30000);

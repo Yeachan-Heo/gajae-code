@@ -110,7 +110,9 @@ async function waitForUiSettled(page: Page, timeout = DIAGNOSTIC_TIMEOUT_MS - 50
 		const started = performance.now();
 		let previous = "";
 		const isLoaderTurn = (animation: Animation) => {
-			if (!(animation instanceof CSSAnimation) || animation.animationName !== "desktop-loader-turn") return false;
+			if (!(animation instanceof CSSAnimation)) return false;
+			if (animation.animationName === "session-progress") return animation.effect instanceof KeyframeEffect && animation.effect.target?.matches(".session-state.running svg circle") === true;
+			if (animation.animationName !== "desktop-loader-turn") return false;
 			const effect = animation.effect;
 			return effect instanceof KeyframeEffect && effect.target?.matches("svg.lucide-loader-circle") === true;
 		};
@@ -5240,6 +5242,91 @@ suite("mounted composer delivery recovery", () => {
 			await page.waitForSelector(".queued-input button"); await page.click(".queued-input button");
 			await page.waitForFunction(() => window.fixture.requests().some(r => r.method === "queue.cancel"));
 			await page.waitForFunction(() => (document.querySelector(".composer textarea") as HTMLTextAreaElement).value === "");
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+
+	test("applied queued inputs leave the list and count before the run ends while pending input stays cancelable without a stale queue notice", async () => {
+		const { context, page } = await fixture();
+		const sessionWithQueue = (queued: NonNullable<DesktopSession["queued"]>) =>
+			page.evaluate(
+				queued =>
+					window.fixture.emit({
+						type: "session",
+						session: {
+							id: "a", title: "Session A", projectId: "p", status: "running", starred: false,
+							imageInput: { supported: true, blocked: false }, operatorRunning: false, controlGeneration: 1,
+							messages: [],
+							queued,
+						},
+					}) as unknown as Promise<void>,
+				queued,
+			);
+		const queuedRows = () => page.$$eval(".queued-input", nodes => nodes.map(node => node.textContent ?? ""));
+		const staleQueueNotice = () =>
+			page.evaluate(() => [...document.querySelectorAll('[role="status"]')].some(el => el.textContent?.includes("Added to the running task's queue.")));
+		const joined = { id: "q-joined", text: "joined input", deliverAs: "steer" as const, cancelable: true };
+		const promoted = { id: "q-promoted", text: "promoted input", deliverAs: "followUp" as const, cancelable: true };
+		const pending = { id: "q-pending", text: "still waiting input", deliverAs: "followUp" as const, cancelable: true };
+		try {
+			await select(page);
+			await sessionWithQueue([]);
+			await page.waitForFunction(() => document.body.textContent?.includes("Working"));
+			await page.type(".composer textarea", "queued while running");
+			await page.click('.composer button[type="submit"]');
+			await page.waitForFunction(() => window.fixture.requests().some(request => request.method === "prompt"));
+			const request = await page.evaluate(() => window.fixture.lastPrompt());
+			if (!request) throw new Error("Queued prompt was not recorded");
+			await page.evaluate((id: string) => window.fixture.emit({ type: "response", id, ok: true, result: { queued: true } }), request.id);
+			await page.waitForFunction(() => (document.querySelector(".composer textarea") as HTMLTextAreaElement).value === "");
+			await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+			expect(await staleQueueNotice()).toBe(false);
+
+			await sessionWithQueue([joined, promoted, pending]);
+			await page.waitForFunction(() => document.querySelectorAll(".queued-input").length === 3);
+			expect(await page.$eval(".queued-inputs strong", el => el.textContent)).toBe("3 queued");
+			expect(await page.$eval(".queued-inputs", queue => {
+				const composer = document.querySelector(".composer")!.getBoundingClientRect();
+				const box = queue.getBoundingClientRect();
+				return [box.left - composer.left, box.width - composer.width, queue.scrollWidth - queue.clientWidth];
+			})).toEqual([0, 0, 0]);
+			expect(await page.$$(".queued-input button")).toHaveLength(3);
+			expect(await staleQueueNotice()).toBe(false);
+
+			await sessionWithQueue([{ ...joined, execution: "joined-current-run", cancelable: false }, promoted, pending]);
+			await page.waitForFunction(() => document.querySelectorAll(".queued-input").length === 2);
+			expect(await page.$eval(".queued-inputs strong", el => el.textContent)).toBe("2 queued");
+			const afterJoined = await queuedRows();
+			expect(afterJoined.some(row => row.includes("joined input"))).toBe(false);
+			expect(afterJoined.some(row => row.includes("promoted input"))).toBe(true);
+			expect(afterJoined.some(row => row.includes("still waiting input"))).toBe(true);
+			expect(afterJoined.join(" ")).not.toContain("Applied to the run");
+			expect(await page.evaluate(() => document.body.textContent?.includes("Working"))).toBe(true);
+			expect(await staleQueueNotice()).toBe(false);
+
+			await sessionWithQueue([{ ...promoted, execution: "promoted-to-run", cancelable: false }, pending]);
+			await page.waitForFunction(() => document.querySelectorAll(".queued-input").length === 1);
+			expect(await page.$eval(".queued-inputs strong", el => el.textContent)).toBe("1 queued");
+			const afterPromoted = await queuedRows();
+			expect(afterPromoted).toHaveLength(1);
+			expect(afterPromoted[0]).toContain("still waiting input");
+			expect(afterPromoted[0]).toContain("Cancel");
+			expect(afterPromoted.join(" ")).not.toContain("Applied to the run");
+			expect(await page.$$(".queued-input button")).toHaveLength(1);
+			expect(await page.evaluate(() => document.body.textContent?.includes("Working"))).toBe(true);
+			expect(await staleQueueNotice()).toBe(false);
+
+			await page.evaluate(() => {
+				const row = [...document.querySelectorAll(".queued-input")].find(node => node.textContent?.includes("still waiting input"));
+				row?.querySelector("button")?.click();
+			});
+			await page.waitForFunction(() => window.fixture.requests().some(request => request.method === "queue.cancel"));
+			const cancel = await page.evaluate(() => window.fixture.requests().find(request => request.method === "queue.cancel"));
+			expect(cancel?.params).toEqual({ sessionId: "a", queueId: "q-pending" });
+
+			await sessionWithQueue([]);
+			await page.waitForFunction(() => document.querySelector(".queued-inputs") === null);
+			expect(await page.$(".queued-input")).toBeNull();
+			expect(await staleQueueNotice()).toBe(false);
 		} finally { await closeFixture(context, page); }
 	}, 30000);
 });

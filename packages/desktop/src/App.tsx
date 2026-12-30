@@ -936,6 +936,8 @@ export default function App() {
 	} | null>(null);
 	const conversation = useRef<HTMLDivElement>(null);
 	const session = snapshot?.sessions.find(item => item.id === selected);
+	// The host tracks applied inputs through run completion for delivery recovery.
+	const pendingInputs = session?.queued?.filter(item => item.execution === undefined) ?? [];
 	/** The app writes the selected conversation itself; otherwise it is shown read-only. */
 	const writable = connectionState(session) === "connected";
 	/** The app cannot open this row at all: Delete only forgets it, and leaves its transcript alone. */
@@ -2089,10 +2091,7 @@ export default function App() {
 					params,
 					id,
 				);
-				if (selectedRef.current === sessionId) {
-					if (result?.queued) setNotice(t("shell.addedToQueue"));
-					else if (result?.output) setNotice({ sessionId, output: result.output });
-				}
+				if (selectedRef.current === sessionId && result?.output) setNotice({ sessionId, output: result.output });
 			} catch (error) {
 				enqueueRecovery(async () => {
 					const current = recoveriesRef.current.find(item => item.id === id);
@@ -3851,45 +3850,42 @@ export default function App() {
 										</p>
 									)}
 								</div>
-								{session.queued && session.queued.length > 0 && (
-									<div className="queued-inputs">
-										<strong>{t("shell.queuedCount", { count: session.queued.length })}</strong>
-										{session.queued.map(item => (
-											<div className="queued-input" key={item.id}>
-												<span>
-													{item.deliverAs === "steer" ? t("shell.queueSteer") : t("shell.queueFollowUp")} ·{" "}
-													{item.text.slice(0, 120)}
-												</span>
-												<small>
-													{item.execution === "joined-current-run" || item.execution === "promoted-to-run"
-														? t("shell.queueApplied")
-														: item.cancelable
-															? t("shell.queueWaiting")
-															: t("shell.queueProcessing")}
-												</small>
-												{item.cancelable && (
-													<Button
-														disabled={!connected}
-														onClick={() =>
-															void run(`queue:${selected}`, async () => {
-																const outcome = await request<{ removed: boolean }>("queue.cancel", {
-																	sessionId: selected,
-																	queueId: item.id,
-																});
-																if (!outcome.removed) setNotice(t("shell.queueCancelTooLate"));
-															})
-														}
-													>
-														{t("support.cancel")}
-													</Button>
-												)}
-											</div>
-										))}
-									</div>
-								)}
 								{recoveries.filter(item => item.sessionId === session.id).map(recoveryPanel)}
-
 								<div className="composer-area">
+									{pendingInputs.length > 0 && (
+										<div className="queued-inputs">
+											<strong role="status">
+												{t("shell.queuedCount", { count: pendingInputs.length })}
+											</strong>
+											{pendingInputs.map(item => (
+												<div className="queued-input" key={item.id}>
+													<span title={item.text}>
+														{item.deliverAs === "steer"
+															? t("shell.queueSteer")
+															: t("shell.queueFollowUp")}{" "}
+														· {item.text}
+													</span>
+													{!item.cancelable && <small>{t("shell.queueProcessing")}</small>}
+													{item.cancelable && (
+														<Button
+															disabled={!connected}
+															onClick={() =>
+																void run(`queue:${selected}`, async () => {
+																	const outcome = await request<{ removed: boolean }>("queue.cancel", {
+																		sessionId: selected,
+																		queueId: item.id,
+																	});
+																	if (!outcome.removed) setNotice(t("shell.queueCancelTooLate"));
+																})
+															}
+														>
+															{t("support.cancel")}
+														</Button>
+													)}
+												</div>
+											))}
+										</div>
+									)}
 									{session.connection &&
 									(session.connection.state === "held" || session.connection.state === "released") ? (
 										<HeldConversationNotice

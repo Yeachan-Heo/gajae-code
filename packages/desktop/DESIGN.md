@@ -149,6 +149,12 @@ The app uses public SDK authorization controls with a single app-owned authoriza
 
 Before the SDK captures environment state, the sidecar strips inherited provider keys/tokens, routing/proxy overrides and CLI broker state. Shared mode restores the installation's HOME and resolved agent directory (including explicit agent-directory overrides); credentials remain in the SDK's shared storage, not a new Keychain implementation. `GJC_DESKTOP_ISOLATED=1` instead places HOME, agent, configuration and XDG roots under the app data directory for tests/QA. Neither mode is an execution sandbox for SDK tools.
 
+## Tool details and pending input
+
+Command, Arguments and Output use equal-width code surfaces with labels above them, without an outer details card. Family-specific results such as tool search do not reserve space for empty shared details.
+
+The pending input list aligns with the composer. Keep Cancel visible beside each two-line preview. Count only pending inputs, not delivery records already applied to a run. The sidebar progress ring moves the stroke along a fixed circle; reduced motion leaves a static arc.
+
 ## Media attachments
 
 Show selected media in a single horizontally scrolling strip. Images and the first locally decodable video frame fill a small square; audio and unsupported preview codecs use a type glyph. Each tile has a remove control plus an icon and filename footer. Never autoplay. A preview is not proof of provider support.

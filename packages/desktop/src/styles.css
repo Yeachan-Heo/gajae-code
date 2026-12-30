@@ -455,10 +455,12 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .review-card-body > :first-child { margin-top: 0; }
 .review-card-body > :last-child { margin-bottom: 0; }
 .diff-output { overflow: auto; padding: 12px 0; max-width: 100%; }
-.queued-inputs { display: flex; flex-direction: column; flex-shrink: 0; max-height: 20dvh; overflow: auto; overscroll-behavior: contain; gap: 6px; padding: 8px 12px; border-top: 1px solid var(--border-soft); background: var(--surface-2); border-radius: var(--radius-md) var(--radius-md) 0 0; }
-.queued-input { display: flex; gap: 8px; align-items: center; justify-content: space-between; font-size: 0.75rem; min-width: 0; }
-.queued-input span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.queued-input .button { flex-shrink: 0; }
+.queued-inputs { max-width: 800px; margin: 0 auto 8px; max-height: 20dvh; overflow: auto; overscroll-behavior: contain; padding: 8px 12px; border: 1px solid var(--border-soft); background: var(--surface); border-radius: var(--radius-md); font-size: 0.8125rem; }
+.queued-inputs > strong { display: block; color: var(--muted); font-size: 0.75rem; }
+.queued-input { display: flex; gap: 10px; align-items: center; padding-top: 4px; min-width: 0; }
+.queued-input + .queued-input { margin-top: 4px; border-top: 1px solid var(--border-soft); }
+.queued-input > span { flex: 1; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; min-width: 0; overflow-wrap: anywhere; word-break: keep-all; }
+.queued-input .button { flex-shrink: 0; min-height: 28px; padding: 4px 8px; font-size: 0.75rem; }
 .notice { color: var(--muted); margin: 8px 0; font-size: 0.8125rem; }
 .notice > svg { vertical-align: -3px; margin-right: 6px; }
 .activity-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: var(--radius-pill); background: var(--accent-soft); color: var(--accent-text); font-size: 0.6875rem; }
@@ -748,10 +750,14 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 	.toolbar-title { min-width: 6em; }
 	.model-controls > .model-trigger { width: 100%; }
 }
+@keyframes session-progress {
+	to { stroke-dashoffset: -100; }
+}
 @keyframes desktop-loader-turn {
 	to { transform: rotate(1turn); }
 }
 @media (prefers-reduced-motion: no-preference) {
+	.session-state.running svg circle { animation: session-progress 900ms linear infinite; }
 	svg.lucide-loader-circle { animation: desktop-loader-turn 900ms linear infinite; transform-origin: center; }
 }
 @media (prefers-reduced-motion: reduce) {

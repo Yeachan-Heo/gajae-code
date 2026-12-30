@@ -59,10 +59,18 @@ export const sessionStatusLabels = {
 	waiting: () => t("support.statusWaiting"),
 	error: () => t("support.statusError"),
 };
+function SessionSpinner() {
+	return (
+		<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+			<circle cx="12" cy="12" r="9" pathLength="100" strokeDasharray="74 26" strokeLinecap="round" />
+		</svg>
+	);
+}
+
 const statusIcons = {
 	idle: Circle,
 	done: CircleCheck,
-	running: LoaderCircle,
+	running: SessionSpinner,
 	waiting: CircleHelp,
 	error: CircleAlert,
 };
