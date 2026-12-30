@@ -5,6 +5,9 @@ import type { ClipboardImage } from "@gajae-code/natives";
 import {
 	type AutocompleteProvider,
 	getKeybindings,
+	isKeyRelease,
+	isKeyRepeat,
+	isKittyProtocolActive,
 	type Keybinding,
 	matchesKey,
 	type SlashCommand,
@@ -116,6 +119,22 @@ export const BACKGROUND_FOLD_DOUBLE_PRESS_MS = 750;
 
 const DRAFT_CLEAR_DOUBLE_ESCAPE_WINDOW_MS = 800;
 const EMPTY_EDITOR_DOUBLE_ESCAPE_WINDOW_MS = 500;
+/**
+ * Legacy terminals (Windows Terminal and other non-Kitty input paths) have no
+ * key repeat/release metadata: holding a clear key delivers ordinary repeated
+ * key bytes. After a draft-clearing press the first follow-up is a repeat when
+ * it arrives before the OS initial key-repeat delay. 700 ms covers common
+ * default initial delays (macOS ~225 ms, Windows ~250-500 ms, GNOME ~500 ms)
+ * with jitter margin while still expiring before a deliberate second press.
+ */
+const LEGACY_CLEAR_REPEAT_ONSET_WINDOW_MS = 700;
+/**
+ * Once repeats have started, a held key continues at the OS repeat rate
+ * (commonly 30-100 ms). 150 ms covers slow configured rates without turning
+ * a long rolling window into an unbounded hold that could swallow deliberate
+ * presses forever.
+ */
+const LEGACY_CLEAR_REPEAT_CONTINUATION_WINDOW_MS = 150;
 const ITERM_PET_DRAG_PATH_PATTERN = /^\/var\/folders\/[^/]+\/[^/]+\/T\/iTerm2\.[A-Za-z0-9]+\.gajae-pet\.(?:png|gif)$/;
 
 function isItermPetDragPaste(text: string): boolean {
@@ -131,6 +150,7 @@ interface ClipboardReaders {
 interface InputControllerDependencies {
 	loadPastedImageBatch?: typeof loadPastedImageBatch;
 	clipboard?: Partial<ClipboardReaders>;
+	now?: () => number;
 }
 
 function isExpandable(obj: unknown): obj is Expandable {
@@ -167,6 +187,8 @@ export class InputController {
 	readonly actionRegistry: ActionRegistry<void>;
 	readonly #loadPastedImageBatch: typeof loadPastedImageBatch;
 	readonly #clipboard: ClipboardReaders;
+	readonly #now: () => number;
+	#legacyClearRepeat: { key: string; lastTime: number; repeatsStarted: boolean } | undefined;
 	/** Session id with an automatic-title request pending, if any. */
 	#autoTitleInFlightSessionId: string | undefined;
 	#deferredSubmission?: {
@@ -193,6 +215,7 @@ export class InputController {
 			readMacFileUrls: readMacFileUrlsFromClipboard,
 			...dependencies.clipboard,
 		};
+		this.#now = dependencies.now ?? (() => Date.now());
 		this.actionRegistry = new ActionRegistry({
 			context: undefined,
 			showError: actionId => this.ctx.showError(actionId),
@@ -421,6 +444,7 @@ export class InputController {
 	}
 
 	#globalInterruptUnsubscribe: (() => void) | undefined;
+	#queuedInputUnsubscribe: (() => void) | undefined;
 	#oauthCopyUnsubscribe: (() => void) | undefined;
 	#draftClearEscapeText: string | undefined;
 	// A second Enter empties the editor again. Keep its claim even after its hook finishes.
@@ -538,6 +562,73 @@ export class InputController {
 		const consume = this.#steerConsume;
 		this.#steerConsume = undefined;
 		consume?.unsubscribe();
+	}
+
+	#hasActiveWorkForClear(): boolean {
+		if (this.ctx.hasPendingSubmission()) return true;
+		const session = this.ctx.session;
+		return (
+			session.isStreaming ||
+			session.isCompacting ||
+			session.isBashRunning ||
+			session.isEvalRunning ||
+			session.isGeneratingHandoff ||
+			session.drainableQueuedMessageCount > 0 ||
+			(this.ctx.compactionQueuedMessages?.length ?? 0) > 0 ||
+			this.ctx.autoCompactionLoader !== undefined ||
+			this.ctx.autoCompactionEscapeHandler !== undefined ||
+			this.#isRetryBackoffActive()
+		);
+	}
+
+	#shouldClearComposerDraftInsteadOfWork(): boolean {
+		if (this.ctx.isBackgrounded) return false;
+		if (this.ctx.ui.getFocusedComponent?.() !== this.ctx.editor) return false;
+		if (!this.#composerHasDraft() || !this.#hasActiveWorkForClear()) return false;
+		return true;
+	}
+
+	#composerHasDraft(): boolean {
+		return this.ctx.editor.getText().trim().length > 0 || (this.ctx.pendingImages?.length ?? 0) > 0;
+	}
+
+	#clearDraft(): void {
+		this.#revokeComposerClaims();
+		this.ctx.clearEditor();
+	}
+
+	#armLegacyClearRepeat(data: string): void {
+		this.#legacyClearRepeat = undefined;
+		// Kitty input carries press/repeat/release metadata, so a fresh press is
+		// always distinguishable there and keeps immediate second-press abort.
+		if (isKittyProtocolActive()) return;
+		this.#legacyClearRepeat = { key: data, lastTime: this.#now(), repeatsStarted: false };
+	}
+
+	#consumeLegacyClearRepeat(data: string): boolean {
+		const hold = this.#legacyClearRepeat;
+		if (!hold) return false;
+		if (hold.key !== data) {
+			this.#legacyClearRepeat = undefined;
+			return false;
+		}
+		const now = this.#now();
+		const elapsed = now - hold.lastTime;
+		if (!hold.repeatsStarted) {
+			if (elapsed >= LEGACY_CLEAR_REPEAT_ONSET_WINDOW_MS) {
+				this.#legacyClearRepeat = undefined;
+				return false;
+			}
+			hold.repeatsStarted = true;
+			hold.lastTime = now;
+			return true;
+		}
+		if (elapsed >= LEGACY_CLEAR_REPEAT_CONTINUATION_WINDOW_MS) {
+			this.#legacyClearRepeat = undefined;
+			return false;
+		}
+		hold.lastTime = now;
+		return true;
 	}
 
 	#handlePendingSteerInterrupt(): boolean {
@@ -690,15 +781,42 @@ export class InputController {
 			return;
 		}
 		this.#globalInterruptUnsubscribe?.();
+		this.#queuedInputUnsubscribe?.();
+		this.#queuedInputUnsubscribe = undefined;
+		if (typeof this.ctx.ui.addQueuedInputListener === "function") {
+			// Host-history paging can hold typing before input listeners see it. A
+			// non-clear key still ends a legacy clear hold so the next fresh press
+			// aborts work instead of being swallowed as a repeat.
+			this.#queuedInputUnsubscribe = this.ctx.ui.addQueuedInputListener(data => {
+				if (!this.#matchesClearKey(data)) {
+					this.#legacyClearRepeat = undefined;
+				}
+			});
+		}
 		this.#globalInterruptUnsubscribe = this.ctx.ui.addInputListener(data => {
 			const kb = this.ctx.keybindings;
+			const isClearKey = this.#matchesClearKey(data);
+			// Typing or any other key ends a legacy clear hold, even when it is not
+			// a registered keybinding and the fast path below skips it.
+			if (!isClearKey) {
+				this.#legacyClearRepeat = undefined;
+			}
 			if (typeof kb.hasAnyMatch === "function" && !kb.hasAnyMatch(data)) {
 				return undefined;
 			}
 			const isInterruptKey = this.#matchesInterruptKey(data);
-			const isClearKey = this.#matchesClearKey(data);
 			if (!isInterruptKey && !isClearKey) {
 				return undefined;
+			}
+			// One physical clear press does one thing: swallow Kitty repeat/release events
+			// before they can clear again, abort running work, or arm double-press exit.
+			if (isClearKey && (isKeyRelease(data) || isKeyRepeat(data))) {
+				return { consume: true };
+			}
+			// Legacy events have no repeat metadata; swallow only the bounded hold
+			// sequence started by a draft-clearing press, never a fresh press.
+			if (isClearKey && this.#consumeLegacyClearRepeat(data)) {
+				return { consume: true };
 			}
 			// Listeners run before focused handleInput. Yield interrupt/back to the
 			// focused UI before touching BTW, maintenance, retries or workflow state.
@@ -717,6 +835,12 @@ export class InputController {
 				return undefined;
 			}
 			if (isClearKey) {
+				if (this.#shouldClearComposerDraftInsteadOfWork()) {
+					this.#clearDraft();
+					this.#resetEscapeGestures();
+					this.#armLegacyClearRepeat(data);
+					return { consume: true };
+				}
 				if (this.#handlePendingSteerInterrupt()) return { consume: true };
 				if (
 					this.#handleCancellableWorkEscape({
@@ -1552,12 +1676,11 @@ export class InputController {
 	}
 
 	handleCtrlC(): void {
-		const now = Date.now();
+		const now = this.#now();
 		if (now - this.ctx.lastSigintTime < 500) {
 			void this.ctx.shutdown();
 		} else {
-			this.#revokeComposerClaims();
-			this.ctx.clearEditor();
+			this.#clearDraft();
 			this.ctx.lastSigintTime = now;
 		}
 	}
