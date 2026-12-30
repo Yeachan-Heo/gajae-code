@@ -159,6 +159,28 @@ describe("EvalTool language dispatch", () => {
 		).rejects.toThrow(/eval\.js = false/);
 	});
 
+	it("does not reacquire revoked output authority for an unchanged transcript", async () => {
+		const session = makeSession();
+		const writes: string[] = [];
+		let generation = 0;
+		session.captureArtifactPublication = () => {
+			const captured = generation;
+			return async content => {
+				if (captured !== generation) throw new Error("publication revoked");
+				writes.push(content);
+				return "42";
+			};
+		};
+		vi.spyOn(evalIndex.jsBackend, "execute").mockImplementation(async (_, options) => {
+			options.onChunk("z".repeat(100_000));
+			generation++;
+			return mockResult;
+		});
+		const result = await new EvalTool(session).execute("revoked", { cells: [{ language: "js", code: "run()" }] });
+		expect(writes).toEqual([]);
+		expect(result.details).toMatchObject({ meta: { truncation: { artifactFailureDiagnostic: expect.any(String) } } });
+	});
+
 	it.each(["availability", "allocation", "execution"] as const)("rejects an owner change during %s", async phase => {
 		const session = makeSession(Settings.isolated({ "eval.py": true }));
 		let generation = 0;

@@ -9,7 +9,13 @@ import type { EvalCellResult, EvalDisplayOutput, EvalLanguage, EvalStatusEvent, 
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { truncateToVisualLines } from "../modes/components/visual-truncate";
 import { getMarkdownTheme, type Theme } from "../modes/theme/theme";
-import { DEFAULT_MAX_BYTES, OutputSink, type OutputSummary, TailBuffer } from "../session/streaming-output";
+import {
+	DEFAULT_MAX_BYTES,
+	OutputSink,
+	type OutputSummary,
+	TailBuffer,
+	type TerminalArtifactPublisher,
+} from "../session/streaming-output";
 import { getTreeBranch, getTreeContinuePrefix, renderCodeCell } from "../tui";
 import { type NestedToolScope, resolveEvalBackends, type ToolSession } from ".";
 import { captureToolArtifactOwner } from "./artifact-owner";
@@ -399,9 +405,28 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				assertActive();
 				const { path: artifactPath, id: artifactId } = (await session.allocateOutputArtifact?.("eval")) ?? {};
 				assertActive();
+				// Only the aggregate sink owns publication. A cell can move the session
+				// after its first chunk, so never open a staging file across SDK calls.
+				const reservedBy = artifactId ? session.getArtifactManager?.() : undefined;
+				const initialPublication = session.captureArtifactPublication?.();
+				const publish: TerminalArtifactPublisher | undefined = initialPublication
+					? async content => {
+							assertSessionOwnerUnchanged(assertResultOwner);
+							const moved = (session.getSessionFile?.() ?? null) !== sessionFile;
+							if (!moved && artifactId && artifactPath) {
+								if (!reservedBy || !session.isArtifactManagerAuthorized?.(reservedBy))
+									return { status: "unavailable" };
+								reservedBy.publishAllocatedSync(artifactId, "eval", Buffer.from(content));
+								return { status: "published", artifactId };
+							}
+							// A verified relocation retires the old reservation, not the transcript.
+							const publication = moved ? session.captureArtifactPublication?.() : initialPublication;
+							const id = await publication?.(content, "eval");
+							return id ? { status: "published", artifactId: id } : { status: "unavailable" };
+						}
+					: undefined;
 				outputSink = new OutputSink({
-					artifactPath,
-					artifactId,
+					...(publish ? { artifactPublisher: publish } : { artifactPath, artifactId }),
 					headBytes: resolveOutputSinkHeadBytes(settings),
 					maxColumns: resolveOutputMaxColumns(settings),
 					onChunk: chunk => {
@@ -434,8 +459,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						session: evalSession,
 						deadlineMs,
 						reset: cell.reset,
-						artifactPath,
-						artifactId,
+						artifactPath: undefined,
+						artifactId: undefined,
 						onChunk: chunk => {
 							outputSink!.push(chunk);
 						},
@@ -618,6 +643,8 @@ async function summarizeFinal(
 		outputLines,
 		outputBytes,
 		artifactId: rawSummary.artifactId,
+		artifactTruncatedBytes: rawSummary.artifactTruncatedBytes,
+		artifactFailureDiagnostic: rawSummary.artifactFailureDiagnostic,
 	};
 }
 
