@@ -153,8 +153,8 @@ Managed fallback uses capped exponential full jitter and `fallback.maxAttempts` 
 
 `abortRetry()`:
 
-- aborts `#retryAbortController` (if present)
-- resolves retry promise (`#resolveRetry()`) so awaiters are unblocked
+- aborts `#retryAbortController` when backoff is active and reports whether it did
+- resolves the retry promise only when it cancelled that active backoff; a retry whose controller already cleared (live request or pending continuation) keeps `isRetrying` set so callers abort it through `abort()`
 
 If abort hits while sleeping, catch path emits:
 

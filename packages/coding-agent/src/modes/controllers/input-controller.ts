@@ -543,6 +543,32 @@ export class InputController {
 		return true;
 	}
 
+	#handleRetryInterrupt(): boolean {
+		const session = this.ctx.session;
+		const wasRetrying = session.isRetrying;
+		if (!this.ctx.retryLoader && !wasRetrying) return false;
+		if (session.isStreaming) {
+			// A live retry request (even after agent_start cleared the loader) needs a
+			// session interrupt. Independent Bash/Eval executions keep their own
+			// interrupt path.
+			this.restoreQueuedMessagesToEditor({ abort: true, preserveProcesses: true });
+			return true;
+		}
+		// Read isRetrying before abortRetry(): a cancelled backoff resolves the
+		// retry promise and clears that flag.
+		if (session.abortRetry()) return true;
+		if (wasRetrying) {
+			// The backoff controller cleared before the continuation was accepted;
+			// abort the session without taking over Bash/Eval so later requests are
+			// refused by the advanced generation.
+			this.restoreQueuedMessagesToEditor({ abort: true, preserveProcesses: true });
+			return true;
+		}
+		// A stale retry loader with no retry lifecycle left cannot cancel
+		// anything; let the remaining interrupt paths handle the key.
+		return false;
+	}
+
 	#handleCancellableWorkEscape(options: {
 		loading?: boolean;
 		processes?: boolean;
@@ -550,6 +576,10 @@ export class InputController {
 		maintenance?: boolean;
 		streaming?: boolean;
 	}): boolean {
+		// Retry interruption owns the key ahead of independent Bash/Eval processes.
+		// After agent_start clears the loader, isRetrying still identifies the live
+		// request until its terminal agent_end resolves the retry lifecycle.
+		if (this.#handleRetryInterrupt()) return true;
 		if (options.loading && this.ctx.loadingAnimation) {
 			if (this.ctx.cancelPendingSubmission()) {
 				return true;
@@ -644,26 +674,6 @@ export class InputController {
 		if (options.maintenance && this.ctx.session.isGeneratingHandoff) {
 			this.ctx.session.abortHandoff();
 			return true;
-		}
-		if (this.ctx.retryLoader || (this.ctx.session.isRetrying && !this.ctx.session.isStreaming)) {
-			// The retry loader can outlive the backoff: a managed continuation may
-			// already be waiting on the provider without emitting another agent_start.
-			// A live request needs a session interrupt; abortRetry only cancels the
-			// backoff timer and cannot stop the provider stream.
-			if (this.ctx.session.isStreaming) {
-				this.restoreQueuedMessagesToEditor({ abort: true, preserveProcesses: true });
-				return true;
-			}
-			if (this.ctx.session.abortRetry()) return true;
-			if (this.ctx.session.isRetrying) {
-				// The backoff controller was cleared before a retry continuation
-				// started; cancel that continuation without taking over Bash/Eval.
-				this.restoreQueuedMessagesToEditor({ abort: true, preserveProcesses: true });
-				return true;
-			}
-			// A stale retry loader with no retry controller left cannot cancel
-			// anything; let the remaining interrupt paths handle the key.
-			return false;
 		}
 		if (
 			options.streaming &&

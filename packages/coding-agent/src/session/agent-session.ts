@@ -41334,18 +41334,19 @@ export class AgentSession {
 	}
 
 	/**
-	 * Cancel in-progress retry. Returns whether a backoff controller was still
-	 * active; a managed continuation has already cleared it before the provider
-	 * request starts, so callers that must cancel that live request need a
-	 * session abort instead.
+	 * Cancel an in-progress retry backoff. Returns whether a backoff controller was
+	 * still active. A managed continuation clears the controller before its
+	 * provider request starts; without a controller this leaves the retry gate
+	 * pending so callers can abort the live request or pending continuation.
 	 */
 	abortRetry(): boolean {
 		this.#retryNowRequested = false;
 		const controller = this.#retryAbortController;
-		controller?.abort();
+		if (!controller) return false;
+		controller.abort();
 		// Note: #retryAttempt is reset in the catch block of #handleRetryableError
 		this.#resolveRetry();
-		return controller !== undefined;
+		return true;
 	}
 
 	/**

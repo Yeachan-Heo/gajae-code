@@ -540,7 +540,7 @@ describe("focused menus own interrupt before background work", () => {
 			}
 			expect(h.editor.onEscape).toBe(originalEscape);
 			const status = h.ctx.statusContainer.render(120).join(" ");
-			expect(status).toContain("ctrl+x to cancel");
+			expect(status).toContain(` (${h.ctx.keybindings.getDisplayString("app.interrupt")} to cancel)`);
 			expect(status).not.toContain("next in 0s");
 			expect(h.ctx.retryCountdownTimer).toBeUndefined();
 			h.terminal.sendInput("\x18");

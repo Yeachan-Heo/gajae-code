@@ -1181,9 +1181,8 @@ export class EventController {
 		const attemptLabel = event.unbounded ? `attempt ${event.attempt}` : `${event.attempt}/${event.maxAttempts}`;
 		const reasonSuffix = reason ? ` — ${reason}` : "";
 		const deadline = Date.now() + event.delayMs;
-		const interrupt = this.ctx.keybindings?.getKeys("app.interrupt") ?? ["escape"];
-		const keys = interrupt.map(key => (key === "escape" ? "esc" : key)).join("/");
-		const hint = keys ? ` (${keys} to cancel)` : "";
+		const keyHint = this.ctx.keybindings?.getDisplayString("app.interrupt") ?? "esc";
+		const hint = keyHint ? ` (${keyHint} to cancel)` : "";
 		const buildMessage = () => {
 			const remainingSeconds = Math.ceil((deadline - Date.now()) / 1000);
 			const countdown = remainingSeconds > 0 ? `, next in ${remainingSeconds}s` : "";
