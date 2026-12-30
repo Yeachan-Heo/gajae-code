@@ -1032,6 +1032,35 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 		}
 	});
 
+	test("same-size rewrite reloads instead of merging older history with the stale suffix", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "rewrite-older.jsonl");
+		const { records } = longPreviewRecords(40);
+		await Bun.write(file, transcript(records));
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		const preview = () => overlay.renderHubDetail(120, 40, { previewKey: "GJC:child" }).join("\n");
+		try {
+			await waitFor(() => preview().includes("TAIL-ROW-039"));
+			const before = await fsAsync.stat(file, { bigint: true });
+			await Bun.sleep(5);
+			const rewritten = transcript(records.map(line => line.replace("TAIL-ROW-039", "TAIL-ROW-999")));
+			await fsAsync.writeFile(file, rewritten);
+			const after = await fsAsync.stat(file, { bigint: true });
+			expect(after.ino).toBe(before.ino);
+			expect(after.size).toBe(before.size);
+			overlay.scrollByLines(-1_000_000);
+			await waitFor(() => {
+				overlay.handleInput("G");
+				return preview().includes("TAIL-ROW-999");
+			}, 1000);
+			expect(preview()).not.toContain("TAIL-ROW-039");
+		} finally {
+			overlay.dispose();
+		}
+	});
+
 	test("append during an in-flight older-history load keeps both histories", async () => {
 		const directory = await tempDir();
 		const file = path.join(directory, "append-race.jsonl");

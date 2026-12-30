@@ -2524,8 +2524,26 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				this.#scheduleOlderRetry();
 				return;
 			}
-			if (!sameIdentity(current.identity, slice.identity) || current.fileSize !== slice.size) {
-				this.#scheduleOlderRetry();
+			if (
+				!sameIdentity(current.identity, slice.identity) ||
+				current.fileSize !== slice.size ||
+				current.mtimeNs !== slice.mtimeNs ||
+				current.ctimeNs !== slice.ctimeNs
+			) {
+				const currentStat = await statTranscriptFile(filePath);
+				if (
+					currentStat !== "unavailable" &&
+					sameIdentity(current.identity, { dev: currentStat.dev, ino: currentStat.ino }) &&
+					current.fileSize === currentStat.size &&
+					current.mtimeNs === currentStat.mtimeNs &&
+					current.ctimeNs === currentStat.ctimeNs
+				) {
+					this.#scheduleOlderRetry();
+				} else if (sourceKey) {
+					this.#requestDeferredLoad(filePath, current.leafId, sourceKey);
+				} else {
+					this.#scheduleOlderRetry();
+				}
 				return;
 			}
 			let bytes = slice.bytes;
