@@ -4472,6 +4472,7 @@ async function createRegisteredSession(
 					}
 				: {}),
 			getSessionFile: () => getToolSessionManager().getSessionFile() ?? null,
+			getHostSessionStorage: () => getToolSessionManager().getHostSessionStorage(),
 			getSessionAgentDir: () => session?.getSessionAgentDir() ?? options.agentDir ?? settings.getAgentDir(),
 			getEvalKernelOwnerId: () => evalKernelOwnerId,
 			assertEvalExecutionAllowed: () => {

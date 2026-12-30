@@ -25,6 +25,7 @@ import type {
 import type { ArtifactManager } from "../session/artifacts";
 import type { ClientBridge } from "../session/client-bridge";
 import type { FoldAdapter } from "../session/fold-coordinator";
+import type { HostSessionStorage } from "../session/host-session-storage";
 import type { CustomMessage } from "../session/messages";
 import type { SessionArtifactPublication, SessionManager } from "../session/session-manager";
 import type { ToolChoiceQueue } from "../session/tool-choice-queue";
@@ -300,6 +301,8 @@ export interface ToolSession {
 	currentAgentType?: string;
 	/** Get session file */
 	getSessionFile: () => string | null;
+	/** Host-supplied transcript storage owning this session's durable transcripts, if configured. */
+	getHostSessionStorage?: () => HostSessionStorage | undefined;
 	/** Get eval kernel owner ID for session-scoped retained-kernel cleanup. */
 	getEvalKernelOwnerId?: () => string | null;
 	/** Reject new eval (python or js) work once session disposal has started. */

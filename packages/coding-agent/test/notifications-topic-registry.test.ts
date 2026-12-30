@@ -781,7 +781,7 @@ test("preserves a no-provenance endpoint claim before a held create can stage it
 	await creating;
 	expect(reg.endpointAuthority(binding)).toEqual({ state: "unique", sessionId: "B" });
 });
-test("publishes exact durable authority generation 260 at serving epoch 88", () => {
+test("publishes exact durable authority generation 261 at serving epoch 88", () => {
 	// Generation 58: parser-valid durable-fence promotion and rollback.
 	// Generation 152: a thrown steady heartbeat renewal in the run loop is
 	// contained instead of terminating the daemon (#4200).
@@ -861,7 +861,8 @@ test("publishes exact durable authority generation 260 at serving epoch 88", () 
 	// Generation 258 was assigned independently on dev.
 	// Generation 259 re-fences the notification opt-out lifecycle over the merged dev generation 258.
 	// Generation 260 carries the attach operator-abort expectedSdkRunToken binding and attached notification-extension fencing over the merged dev generation 259.
-	expect(DAEMON_GENERATION).toBe(260);
+	// Generation 261 carries the host-session-storage binding and notification-extension host-storage fencing over the merged dev generation 260.
+	expect(DAEMON_GENERATION).toBe(261);
 	expect(SERVING_EPOCH).toBe(88);
 });
 test("archives pending topics into retained inactive records", async () => {

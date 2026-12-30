@@ -45,6 +45,10 @@ import { isQueuedSubmissionUncertainError } from "../../session/internal/prompt-
 import { RESPONSE_LANGUAGE_REMINDER_TYPE } from "../../session/response-language";
 import type { SdkRunCapability } from "../../session/sdk-run-capability";
 import {
+	establishHostStorageIdentityForSessionManager,
+	hostStorageModuleForSessionManager,
+} from "../../session/session-manager";
+import {
 	boundTerminalRetentionState,
 	findOwnedRegistrationsForTurn,
 	isOwnedAttemptRegistrationIncomplete,
@@ -5743,6 +5747,8 @@ export async function reattestMasterSessionIdentity(input: {
 	sessionId: string;
 	pid: number;
 	processIncarnation: string | undefined;
+	hostStorageModule?: string;
+	hostStorageIdentity?: string;
 }): Promise<MasterRoleAttestationV2 | undefined> {
 	const masterRole = masterDirectAttestation(input);
 	if (!masterRole) return undefined;
@@ -5759,6 +5765,8 @@ export async function reattestMasterSessionIdentity(input: {
 		);
 	});
 	if (!directExists) {
+		if (input.hostStorageModule !== undefined && input.hostStorageIdentity === undefined)
+			throw new Error("Host session storage identity is required to publish a host-store registration.");
 		await input.index.append({
 			type: "host_registered",
 			sessionId: input.sessionId,
@@ -5766,6 +5774,8 @@ export async function reattestMasterSessionIdentity(input: {
 			endpointGeneration: 0,
 			pid: input.pid,
 			processIncarnation: input.processIncarnation,
+			...(input.hostStorageModule === undefined ? {} : { hostStorageModule: input.hostStorageModule }),
+			...(input.hostStorageIdentity === undefined ? {} : { hostStorageIdentity: input.hostStorageIdentity }),
 			...(input.ephemeral ? { ephemeral: true } : {}),
 			masterRole,
 		});
@@ -9209,6 +9219,13 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			}
 		};
 		const startupImageCapture = captureStartupRuntimeImage();
+		const ensureCurrentBroker = () => {
+			const verifiedHostSessionStorageModule = hostStorageModuleForSessionManager(ctx.sessionManager);
+			return (options.ensureBrokerImpl ?? ensureBroker)({
+				agentDir: options.agentDir,
+				...(verifiedHostSessionStorageModule === undefined ? {} : { verifiedHostSessionStorageModule }),
+			});
+		};
 		const registerBroker = async (): Promise<void> => {
 			if (brokerRecoveryStopped || brokerRegistered) return;
 			if (brokerRegistrationInFlight !== undefined) {
@@ -9219,12 +9236,14 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 				try {
 					if (options.brokerRegistrationRequired && !options.lifecycleRequestId)
 						throw new Error("Lifecycle broker registration requires a request identity.");
-					await (options.ensureBrokerImpl ?? ensureBroker)({ agentDir: options.agentDir });
+					await ensureCurrentBroker();
 					if (brokerRecoveryStopped) return;
 					const index = await new SessionIndex(options.agentDir).open();
 					if (brokerRecoveryStopped) return;
 					const locator = await resolveSessionLocator(ctx.cwd, stateRoot);
 					const effectiveIncarnation = processIncarnation(process.pid);
+					const hostStorageModule = hostStorageModuleForSessionManager(ctx.sessionManager);
+					const hostStorageIdentity = establishHostStorageIdentityForSessionManager(ctx.sessionManager);
 					const direct = await reattestMasterSessionIdentity({
 						index,
 						locator,
@@ -9235,6 +9254,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 						sessionId,
 						pid: process.pid,
 						processIncarnation: effectiveIncarnation,
+						hostStorageModule,
+						hostStorageIdentity,
 					});
 					if (brokerRecoveryStopped) return;
 					let brokerRegistrationEvent: SessionIndexEvent | undefined;
@@ -9273,6 +9294,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								pid: process.pid,
 								endpointMtimeMs,
 								endpointFileId,
+								...(hostStorageModule === undefined ? {} : { hostStorageModule }),
+								...(hostStorageIdentity === undefined ? {} : { hostStorageIdentity }),
 								...(ctx.sessionManager.isFilesystemConfined?.() === true
 									? { filesystemScope: "cwd" as const }
 									: {}),
@@ -9313,6 +9336,12 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 									? {}
 									: { hostIncarnation: expected.hostIncarnation }),
 								...(expected.masterRole === undefined ? {} : { masterRole: expected.masterRole }),
+								...(expected.hostStorageModule === undefined
+									? {}
+									: { hostStorageModule: expected.hostStorageModule }),
+								...(expected.hostStorageIdentity === undefined
+									? {}
+									: { hostStorageIdentity: expected.hostStorageIdentity }),
 								...(expected.filesystemScope === undefined
 									? {}
 									: { filesystemScope: expected.filesystemScope }),
@@ -9375,7 +9404,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					return;
 				}
 				if (brokerRecoveryStopped) return;
-				if (brokerRegistered) await (options.ensureBrokerImpl ?? ensureBroker)({ agentDir: options.agentDir });
+				if (brokerRegistered) await ensureCurrentBroker();
 				else {
 					// Optional registration logs and resolves on failure; recovery must still count it
 					// as a failed attempt so the backoff holds instead of resetting every tick.
