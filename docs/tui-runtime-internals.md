@@ -193,7 +193,7 @@ Status lane ownership:
 Loader behavior:
 
 - `Loader` updates every 80ms via interval and requests render each frame.
-- Escape handlers are temporarily overridden during auto-compaction and auto-retry to cancel those operations.
+- Auto-compaction temporarily overrides the editor Escape handler. Automatic retry leaves it in place and uses the central interrupt handler.
 - On end/cancel paths, controllers restore prior escape handlers and stop/clear loader components.
 
 ## Mode transitions and backgrounding
@@ -239,7 +239,7 @@ Primary cancellation inputs:
 
 - `Escape` during active stream loader: restores queued messages to editor and aborts agent.
 - `Escape` during bash/python execution: aborts running command.
-- `Escape` during auto-compaction/retry: invokes dedicated abort methods through temporary escape handlers.
+- `Escape` cancels auto-compaction or automatic retry on the first press, including a retry already waiting for a response.
 - `Ctrl+C` with a focused composer draft while work runs: clear the draft (closing autocomplete and discarding pending completion results) only; empty composer while work runs: abort work; idle single press: clear editor; double press within 500ms: shutdown. Legacy input without Kitty repeat metadata (including Windows Terminal) treats follow-up events within 700ms of a draft-clearing press, then 150ms continuation gaps, as the same hold; a longer gap is a new press and aborts. Typing or another key ends the hold.
 
 Cancellation is state-conditional; same key can mean abort, mode-exit, selector trigger, or no-op depending on runtime state.

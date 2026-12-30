@@ -307,6 +307,10 @@ export class SelectorController {
 	#statusLinePreviewActive = false;
 	#transcriptViewerOpen = false;
 	#transcriptViewer?: TranscriptViewerOverlay;
+	#sessionObserverActive = false;
+	#sessionObserverParent?: InteractiveModeContext["session"];
+	#sessionObserverCleanup?: () => void;
+	#sessionObserverGeneration = 0;
 
 	#credentialAutoImportStateStore?: CredentialAutoImportStateStore;
 
@@ -3710,17 +3714,18 @@ export class SelectorController {
 		id?: string,
 	): Promise<void> {
 		const parent = this.ctx.session;
+		if (this.#sessionObserverActive) {
+			if (this.#sessionObserverParent === parent) return;
+			const previousCleanup = this.#sessionObserverCleanup;
+			this.#sessionObserverCleanup = undefined;
+			previousCleanup?.();
+		}
+		const runGeneration = ++this.#sessionObserverGeneration;
+		this.#sessionObserverActive = true;
+		this.#sessionObserverParent = parent;
 		const service = sessionSubsessions(parent);
-		if (service) await service.loadRetainedChildren().catch(() => undefined);
-		if (this.ctx.isStopped?.() || this.ctx.session !== parent || parent.isDisposed) return;
-		const offlineLinks: readonly RetainedSubsessionSummary[] = service
-			? []
-			: await resolveRetainedTranscriptLinks(this.ctx.sessionManager.getEntries(), this.ctx.settings.getAgentDir());
-		if (this.ctx.isStopped?.() || this.ctx.session !== parent || parent.isDisposed) return;
-		const hosted = () => {
-			if (this.ctx.session !== parent || parent.isDisposed || service !== sessionSubsessions(parent)) return [];
-			return [...(service?.focusRoster() ?? []), ...(service?.retainedRoster() ?? []), ...offlineLinks];
-		};
+		const parentEntries = service ? [] : this.ctx.sessionManager.getEntries();
+		const agentDir = this.ctx.settings.getAgentDir();
 		const observeKeys = this.ctx.keybindings.getKeys("app.session.observe");
 		const readSetting = <T>(read: () => T, fallback: T): T => {
 			try {
@@ -3729,19 +3734,69 @@ export class SelectorController {
 				return fallback;
 			}
 		};
-		let cleanup: (() => void) | undefined;
+		let offlineLinks: readonly RetainedSubsessionSummary[] = [];
+		let hostedLoading = true;
+		let hostedError: string | undefined;
+		let cleaned = false;
+		let loadTimer: NodeJS.Timeout | undefined;
+		let offSession: (() => void) | undefined;
+		let selector: SessionObserverOverlayComponent | undefined;
+		let hub: SessionHub | undefined;
 		let overlayHandle: OverlayHandle | undefined;
+		let offTask: (() => void) | undefined;
+		let offHosted: (() => void) | undefined;
+		let cleanup = (): void => {};
+
+		const stillCurrent = (): boolean =>
+			!cleaned &&
+			runGeneration === this.#sessionObserverGeneration &&
+			!this.ctx.isStopped?.() &&
+			this.ctx.session === parent &&
+			!parent.isDisposed &&
+			service === sessionSubsessions(parent);
+
+		const hosted = () => {
+			if (this.ctx.session !== parent || parent.isDisposed || service !== sessionSubsessions(parent)) return [];
+			return [...(service?.focusRoster() ?? []), ...(service?.retainedRoster() ?? []), ...offlineLinks];
+		};
+
+		cleanup = () => {
+			if (cleaned) return;
+			cleaned = true;
+			if (loadTimer !== undefined) {
+				clearTimeout(loadTimer);
+				loadTimer = undefined;
+			}
+			offSession?.();
+			offSession = undefined;
+			offTask?.();
+			offTask = undefined;
+			offHosted?.();
+			offHosted = undefined;
+			hub?.dispose();
+			overlayHandle?.hide();
+			if (runGeneration === this.#sessionObserverGeneration) {
+				this.#sessionObserverGeneration++;
+				if (this.#sessionObserverParent === parent) {
+					this.#sessionObserverActive = false;
+					this.#sessionObserverParent = undefined;
+					this.#sessionObserverCleanup = undefined;
+				}
+			}
+		};
 
 		const done = () => {
-			cleanup?.();
-			overlayHandle?.hide();
+			if (cleaned || runGeneration !== this.#sessionObserverGeneration) return;
+			cleanup();
 			this.ctx.mainRoot.focusComposer();
 			this.ctx.ui.requestRender();
 		};
 
-		const selector = new SessionObserverOverlayComponent(registry, done, [], {
+		selector = new SessionObserverOverlayComponent(registry, done, [], {
 			startOnRoster: true,
 			hosted,
+			hostedStatus: () => ({ loading: hostedLoading, error: hostedError }),
+			deferTranscriptLoad: true,
 			service,
 			requestRender: () => this.ctx.ui.requestRender(),
 			attachAgentDir: this.ctx.session.getSessionAgentDir(),
@@ -3770,18 +3825,20 @@ export class SelectorController {
 		});
 
 		const refresh = () => {
-			selector.refreshFromRegistry();
+			if (cleaned || runGeneration !== this.#sessionObserverGeneration) return;
+			selector?.refreshFromRegistry();
+			hub?.retryInitialTarget();
 			this.ctx.ui.requestRender();
 		};
-		const offTask = registry.onChange(refresh);
-		const offHosted = service?.onRosterChange(refresh);
-		cleanup = () => {
-			hub.dispose();
-			offTask();
-			offHosted?.();
-		};
+		if (typeof parent.subscribe === "function") {
+			offSession = parent.subscribe(event => {
+				if (event.type === "message_end") refresh();
+			});
+		}
+		offTask = registry.onChange(refresh);
+		offHosted = service?.onRosterChange(refresh);
 
-		const hub = new SessionHub(
+		hub = new SessionHub(
 			selector,
 			this.ctx.ircLedger,
 			jobs,
@@ -3797,6 +3854,7 @@ export class SelectorController {
 				formatKey: key => this.ctx.keybindings.formatKeyHint(key),
 			},
 		);
+		this.#sessionObserverCleanup = cleanup;
 		overlayHandle = this.ctx.ui.showOverlay(hub, {
 			anchor: "bottom-center",
 			width: "100%",
@@ -3805,6 +3863,33 @@ export class SelectorController {
 		});
 		this.ctx.mainRoot.focus(hub);
 		this.ctx.ui.requestRender();
+
+		const runLoad = async (): Promise<void> => {
+			loadTimer = undefined;
+			if (!stillCurrent()) return;
+			try {
+				if (service) {
+					await service.loadRetainedChildren();
+				} else {
+					const links = await resolveRetainedTranscriptLinks(parentEntries, agentDir);
+					if (!stillCurrent()) return;
+					offlineLinks = links;
+				}
+			} catch (error) {
+				if (stillCurrent()) {
+					hostedError =
+						error instanceof Error && error.message ? error.message : "Could not load retained sessions.";
+				}
+			}
+			if (!stillCurrent()) return;
+			hostedLoading = false;
+			selector?.refreshFromRegistry();
+			hub?.retryInitialTarget();
+			this.ctx.ui.requestRender();
+		};
+		loadTimer = setTimeout(() => {
+			void runLoad();
+		}, 0);
 	}
 
 	showTranscriptViewer(registry: TranscriptItemRegistry): void {
