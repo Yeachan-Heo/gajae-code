@@ -45,6 +45,9 @@
   <a href="#documentation">Docs</a>
 </p>
 
+> **Use Gajae-Code together with [gajae-way](https://github.com/Yeachan-Heo/gajae-way).**
+> gajae-way puts a coding agent in your team's Slack, Discord, or Telegram, and it can run on `gjc`. Use `gjc` in your terminal and gajae-way where your team talks.
+
 **Connect a supported subscription or API key, choose a planning workflow when needed, execute with evidence — and answer the agent's questions from your terminal, your phone, or your own bot.**
 
 Gajae-Code (`gjc`) is an external coding-agent harness: drop it into any repository or worktree. Supported subscription routes use your provider's plan; API-key routes follow that provider's billing and usage limits.
