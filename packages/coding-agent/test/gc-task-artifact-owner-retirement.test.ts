@@ -13,11 +13,12 @@ import {
 	MANAGED_SESSION_BINDING_FILE,
 	type ManagedScope,
 } from "../src/sdk/session-readonly/scope";
-import { captureGcArtifactPlan } from "../src/session/internal/legacy-artifact-gc-fence";
+import { captureGcArtifactPlan, LegacyArtifactGcFence } from "../src/session/internal/legacy-artifact-gc-fence";
 import {
 	bindManagedGcSessionRetirementTarget,
 	deleteManagedSessionCandidate,
 	discoverManagedGcSessionRetirementReceipts,
+	ManagedGcArtifactJournal,
 	managedGcProtocolScopeInspectorForScope,
 	prepareManagedSessionScopeForWriteSync,
 	publishManagedGcSessionRetirementReceipt,
@@ -1941,6 +1942,154 @@ describe("owner-aware disk session retirement", () => {
 			expect(fs.readFileSync(renamedTranscript)).toEqual(transcript);
 			expect(await Bun.file(renamedLog).text()).toBe("prepared output");
 			expect(fs.existsSync(renamedMarker)).toBe(true);
+			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+			expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
+			expect(journal.map(entry => entry.record.state)).toEqual(["prepared"]);
+		}
+	});
+
+	it("journal final: preserves an owner_retired transcript and journal when a quarantine appears before the sibling recheck", async () => {
+		const fixture = makeFixture();
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		await publishArtifactsRemoved(fixture);
+
+		// Model the completed native outcome even on hosts that retain the
+		// scrubbed namespace. Physical absence is verified by the real journal.
+		const remove = native.exactRemoveDirectoryTree;
+		const complete = vi.spyOn(native, "exactRemoveDirectoryTree").mockImplementation((pathname, tree, options) => {
+			if (pathname !== fixture.ownerPath) return remove(pathname, tree, options);
+			fs.rmSync(fixture.ownerPath, { recursive: true });
+			return { ok: true };
+		});
+		const canonicalTranscript = fs.realpathSync(fixture.transcriptPath);
+		const originalUnlink = native.exactUnlink;
+		const unlink = vi.spyOn(native, "exactUnlink").mockImplementation((pathname, identity) => {
+			if (pathname === fixture.transcriptPath || pathname === canonicalTranscript)
+				return { ok: false, code: "io_error" };
+			return originalUnlink(pathname, identity);
+		});
+		const firstReport = await runGc(fixture, true);
+		complete.mockRestore();
+		unlink.mockRestore();
+		expect(firstReport.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath)).toMatchObject({
+			action: "reclaim_failed",
+			phase: "transcript",
+			task_artifact_owner_retired: true,
+		});
+		const retired = await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath);
+		if (retired?.state !== "owner_retired") throw new Error(`fixture_owner_retired_missing:${retired?.state}`);
+		expect(retired.taskArtifactOwnerRetirementOutcome?.kind).toBe("completed");
+		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const journal = journalRecords(fixture.scope.directoryPath);
+		expect(journal.map(entry => entry.record.state).sort()).toEqual([
+			"artifacts_removed",
+			"owner_retired",
+			"prepared",
+		]);
+
+		const quarantine = path.join(
+			fixture.scope.directoryPath,
+			`.gjc-delete-${crypto.randomBytes(32).toString("hex")}-artifacts-1.removing`,
+		);
+		let insideDelete = false;
+		let injected = false;
+		let quarantineSnapshot: string[] | undefined;
+		const originalDelete = FileSessionStorage.prototype.deleteSessionVerified;
+		vi.spyOn(FileSessionStorage.prototype, "deleteSessionVerified").mockImplementation(async function (
+			this: FileSessionStorage,
+			...args: Parameters<typeof originalDelete>
+		) {
+			insideDelete = true;
+			try {
+				return await originalDelete.apply(this, args);
+			} finally {
+				insideDelete = false;
+			}
+		});
+		const originalRecheck = LegacyArtifactGcFence.prototype.recheck;
+		vi.spyOn(LegacyArtifactGcFence.prototype, "recheck").mockImplementation(function (
+			this: LegacyArtifactGcFence,
+			transcriptPath: string,
+		) {
+			const refusal = originalRecheck.call(this, transcriptPath);
+			if (insideDelete && refusal === undefined && !injected) {
+				injected = true;
+				fs.mkdirSync(quarantine, { mode: 0o700 });
+				fs.writeFileSync(path.join(quarantine, "next-id"), "1", { mode: 0o600 });
+				quarantineSnapshot = snapshotTree(quarantine);
+			}
+			return refusal;
+		});
+
+		const report = await runGc(fixture, true);
+
+		expect(injected).toBe(true);
+		expect(report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath)).toMatchObject({
+			action: "reclaim_failed",
+			phase: "artifacts",
+			reason: "retention_incomplete: cleanup_pending_task_artifact_owner: artifact_quarantine_unattributed",
+			error: "cleanup_pending_task_artifact_owner: artifact_quarantine_unattributed",
+			task_artifact_owner_retired: true,
+		});
+		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(await Bun.file(path.join(quarantine, "next-id")).text()).toBe("1");
+		if (!quarantineSnapshot) throw new Error("Missing injected quarantine snapshot");
+		expect(snapshotTree(quarantine)).toEqual(quarantineSnapshot);
+		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
+		expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
+			retired,
+		);
+	});
+
+	it("journal final: preserves a prepared-v2 renamed transcript's expired log and highest claim across dry-run and prune", async () => {
+		const fixture = makeFixture();
+		await backdate(fixture.transcriptPath, 90);
+		const originalArtifacts = fixture.transcriptPath.slice(0, -6);
+		fs.mkdirSync(originalArtifacts, { mode: 0o700 });
+		const originalLog = path.join(originalArtifacts, "3.bash.log");
+		const originalHighestClaim = path.join(originalArtifacts, ".artifact-id-9");
+		await Bun.write(originalLog, "prepared output", { mode: 0o600 });
+		await Bun.write(originalHighestClaim, "", { mode: 0o600 });
+		await backdate(originalLog, 90);
+		await backdate(originalHighestClaim, 90);
+		await publishPrepared(fixture, 2);
+		const transcriptStat = fs.lstatSync(fixture.transcriptPath, { bigint: true });
+		const artifactsStat = fs.lstatSync(originalArtifacts, { bigint: true });
+		const stem = path.basename(fixture.transcriptPath, ".jsonl");
+		const directory = path.dirname(fixture.transcriptPath);
+		const renamedTranscript = path.join(directory, `${stem}.journal-final-renamed.jsonl`);
+		const renamedArtifacts = renamedTranscript.slice(0, -6);
+		fs.renameSync(fixture.transcriptPath, renamedTranscript);
+		fs.renameSync(originalArtifacts, renamedArtifacts);
+		expect(fs.lstatSync(renamedTranscript, { bigint: true }).ino).toBe(transcriptStat.ino);
+		expect(fs.lstatSync(renamedTranscript, { bigint: true }).dev).toBe(transcriptStat.dev);
+		expect(fs.lstatSync(renamedArtifacts, { bigint: true }).ino).toBe(artifactsStat.ino);
+		expect(fs.lstatSync(renamedArtifacts, { bigint: true }).dev).toBe(artifactsStat.dev);
+		await backdate(renamedTranscript, 5);
+		await backdate(renamedArtifacts, 5);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const renamedLog = path.join(renamedArtifacts, "3.bash.log");
+		const renamedHighestClaim = path.join(renamedArtifacts, ".artifact-id-9");
+		expect(new ManagedGcArtifactJournal().isProtected(fixture.scope, renamedTranscript)).toBe(true);
+		const transcript = fs.readFileSync(renamedTranscript);
+		const owner = snapshotTree(fixture.ownerPath);
+		const journal = journalRecords(fixture.scope.directoryPath);
+		const before = snapshotTree(fixture.root);
+		for (const prune of [false, true]) {
+			const report = await runGc(fixture, prune);
+			expect(report.totals.failed).toBe(0);
+			expect(report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath)).toBeUndefined();
+			expect(report.surfaces.sessions.records.find(item => item.path === renamedTranscript)?.action).toBe("keep");
+			for (const pathname of [renamedLog, renamedHighestClaim]) {
+				const record = report.surfaces.artifacts.records.find(item => item.path === pathname);
+				expect(record?.action).toBe("keep");
+				expect(record?.reason).toBe("retirement_journal_protected");
+			}
+			expect(snapshotTree(fixture.root)).toEqual(before);
+			expect(fs.readFileSync(renamedTranscript)).toEqual(transcript);
+			expect(await Bun.file(renamedLog).text()).toBe("prepared output");
+			expect(fs.existsSync(renamedHighestClaim)).toBe(true);
 			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 			expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
 			expect(journal.map(entry => entry.record.state)).toEqual(["prepared"]);

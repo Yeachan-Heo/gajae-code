@@ -5431,6 +5431,10 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 						"artifacts",
 						"task_artifact_owner_shared_with_sibling_transcript",
 					);
+				// The sibling scan can discover a detached artifact tree even if it
+				// finds no other transcript. Honor that evidence on every pass.
+				const reason = target.legacyArtifactGcFence?.reason;
+				if (reason) return new SessionDeleteVerificationError("artifacts", reason);
 				return undefined;
 			} catch (error) {
 				return new SessionDeleteVerificationError(

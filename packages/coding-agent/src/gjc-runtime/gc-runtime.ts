@@ -1395,7 +1395,7 @@ async function runGcDiskSessions(input: {
 				if (live) return false;
 				// An unlinked transcript's inode can already belong to a different
 				// file. Only suppress orphan replay for a verified surviving alias.
-				const { dev, ino, size, mtimeNs, sha256 } = receipt.transcriptIdentity;
+				const { dev, ino, size, sha256 } = receipt.transcriptIdentity;
 				const aliases = byIdentity.get(`${Number(dev)}:${Number(ino)}:${size}`);
 				let matched = false;
 				for (const alias of aliases ?? []) {
@@ -1404,7 +1404,7 @@ async function runGcDiskSessions(input: {
 						stat.dev === dev &&
 						stat.ino === ino &&
 						stat.size === size &&
-						stat.mtimeNs === mtimeNs &&
+						// A metadata-only touch must not release a renamed transcript.
 						crypto.createHash("sha256").update(bytes).digest("hex") === sha256
 					) {
 						alias.fence.protectRetirementFiles();
