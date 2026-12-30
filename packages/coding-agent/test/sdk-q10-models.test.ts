@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { ThinkingLevel } from "@gajae-code/agent-core";
 import { type Api, Effort, type Model } from "@gajae-code/ai";
+import { modelSupportsThinkingOff } from "../src/sdk";
 import { projectQ10Models } from "../src/sdk/models.js";
 
 const thinking = {
@@ -61,6 +62,8 @@ describe("Q10 model projection", () => {
 		const rows = projectQ10Models({ models: [noOff, withOff] });
 		expect(rows[0]?.thinking.validLevels).toEqual([Effort.Low, Effort.Medium, Effort.High]);
 		expect(rows[1]?.thinking.validLevels).toEqual([ThinkingLevel.Off, Effort.Low, Effort.Medium, Effort.High]);
+		expect(modelSupportsThinkingOff(noOff)).toBe(false);
+		expect(modelSupportsThinkingOff(withOff)).toBe(true);
 	});
 
 	it("projects an advertised default-Off state without inventing an effort defaultLevel", () => {

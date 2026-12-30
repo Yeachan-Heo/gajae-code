@@ -5,7 +5,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getTrustedHomeDir } from "@gajae-code/utils";
-import { deleteEmbeddedSession, resumeMissingManagedSessionDeletion } from "../src/sdk";
+import { deleteEmbeddedSession, readEmbeddedSessionMetadata, resumeMissingManagedSessionDeletion } from "../src/sdk";
+import { CURRENT_SESSION_VERSION } from "../src/sdk/session-readonly/format";
 import {
 	bindManagedCandidateDigest,
 	listManagedCandidates,
@@ -1511,4 +1512,48 @@ test("explicit absent-path deletion rejects a non-.jsonl path and preserves the 
 	expect((await fs.stat(folderTrimmed)).isDirectory()).toBe(true);
 	expect(await fs.readFile(keptFile, "utf8")).toBe("keep");
 	expect(await fs.readFile(fileTrimmed, "utf8")).toBe("keep");
+});
+
+test("embedded metadata returns only the patched header identity without writing the transcript", async () => {
+	const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-embedding-metadata-")));
+	cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
+	const file = path.join(root, "metadata.jsonl");
+	const records = [
+		{
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id: "metadata-session",
+			cwd: "/original/project",
+			title: "Original title",
+			timestamp: "2026-01-02T03:04:05.000Z",
+			starredPatchVersion: 1,
+		},
+		{ type: "message", id: "first", message: { role: "user", content: "private conversation text" } },
+		{ type: "header_patch", patch: { cwd: "/patched/project", title: "Patched title", starred: true } },
+	];
+	await Bun.write(file, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+	const before = await fs.stat(file, { bigint: true });
+	const metadata = await readEmbeddedSessionMetadata(file);
+	expect(metadata).toEqual({ id: "metadata-session", cwd: "/patched/project", title: "Patched title" });
+	const after = await fs.stat(file, { bigint: true });
+	expect([after.ino, after.size, after.mtimeNs, after.ctimeNs]).toEqual([
+		before.ino,
+		before.size,
+		before.mtimeNs,
+		before.ctimeNs,
+	]);
+});
+
+test("embedded metadata omits unreadable and headerless transcripts without creating directories", async () => {
+	const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-embedding-metadata-")));
+	cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
+	const missing = path.join(root, "missing", "metadata.jsonl");
+	expect(await readEmbeddedSessionMetadata(missing)).toBeUndefined();
+	await expect(fs.lstat(path.dirname(missing))).rejects.toMatchObject({ code: "ENOENT" });
+	const headerless = path.join(root, "headerless.jsonl");
+	await Bun.write(
+		headerless,
+		`${JSON.stringify({ type: "message", id: "first", message: { role: "user", content: "text" } })}\n`,
+	);
+	expect(await readEmbeddedSessionMetadata(headerless)).toBeUndefined();
 });
