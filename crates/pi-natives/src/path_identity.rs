@@ -6730,11 +6730,15 @@ pub(crate) mod platform {
 		RetainedUnknown(CString),
 	}
 
-	/// Reconcile only this call's verified empty exchange placeholder after a
-	/// post-exchange scrub refusal. A concurrent successor at the canonical name
-	/// is left exactly where it is; the placeholder is claimed atomically so a
-	/// later publisher can never be unlinked by name. The detached original
-	/// record stays at its quarantine path for the caller's receipt.
+	/// Observe this call's exchange placeholder after a post-exchange scrub
+	/// refusal without mutating any pathname. POSIX cannot bind an unlink to a
+	/// verified descriptor, so claiming or unlinking either the mutable
+	/// canonical name or a private cleanup name after a prior `fstatat` can move
+	/// or delete a concurrent same-parent replacement published in the
+	/// check-to-mutation window. The placeholder is therefore left at the
+	/// canonical name and reported as retained; a concurrent successor at that
+	/// name is left exactly where it is. The detached original record stays at
+	/// its quarantine path for the caller's receipt.
 	fn reconcile_scrub_refusal_placeholder(
 		parent_fd: libc::c_int,
 		name: &CString,
@@ -6752,67 +6756,11 @@ pub(crate) mod platform {
 				ScrubPlaceholderReconciliation::RetainedUnknown(name.clone())
 			};
 		}
-		if !exchange_placeholder_stat_matches(&current, placeholder) {
-			// A successor owns the canonical name; never move or remove it.
-			return ScrubPlaceholderReconciliation::Cleared;
-		}
-		let detached_name = exchange_placeholder_quarantine_name(placeholder);
-		if rename_no_replace(parent_fd, parent_fd, name, &detached_name).is_err() {
-			// The canonical leaf changed between classification and claim, or the
-			// private cleanup name already exists. Re-inspect without mutating.
-			// SAFETY: zero is a valid initialized representation for this output struct.
-			let mut retried: libc::stat = unsafe { std::mem::zeroed() };
-			// SAFETY: the descriptor and CString are live; the output struct is writable.
-			if unsafe {
-				libc::fstatat(parent_fd, name.as_ptr(), &mut retried, libc::AT_SYMLINK_NOFOLLOW)
-			} != 0
-			{
-				return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-					ScrubPlaceholderReconciliation::Cleared
-				} else {
-					ScrubPlaceholderReconciliation::RetainedUnknown(name.clone())
-				};
-			}
-			return if exchange_placeholder_stat_matches(&retried, placeholder) {
-				ScrubPlaceholderReconciliation::RetainedPlaceholder(name.clone())
-			} else {
-				ScrubPlaceholderReconciliation::Cleared
-			};
-		}
-		// SAFETY: zero is a valid initialized representation for this output struct.
-		let mut claimed: libc::stat = unsafe { std::mem::zeroed() };
-		// SAFETY: the descriptor and CString are live; the output struct is writable.
-		if unsafe {
-			libc::fstatat(parent_fd, detached_name.as_ptr(), &mut claimed, libc::AT_SYMLINK_NOFOLLOW)
-		} != 0
-		{
-			return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-				ScrubPlaceholderReconciliation::Cleared
-			} else {
-				ScrubPlaceholderReconciliation::RetainedUnknown(detached_name)
-			};
-		}
-		if !exchange_placeholder_stat_matches(&claimed, placeholder) {
-			// The claim raced a concurrent successor into the canonical name. Restore
-			// it with no-replace; if another object now owns the canonical name, keep
-			// this one under the reported private name.
-			return if rename_no_replace(parent_fd, parent_fd, &detached_name, name).is_ok() {
-				ScrubPlaceholderReconciliation::Cleared
-			} else {
-				ScrubPlaceholderReconciliation::RetainedUnknown(detached_name)
-			};
-		}
-		let removed = if placeholder.directory {
-			// SAFETY: descriptor and name are live for the duration of the call.
-			unsafe { libc::unlinkat(parent_fd, detached_name.as_ptr(), libc::AT_REMOVEDIR) == 0 }
+		if exchange_placeholder_stat_matches(&current, placeholder) {
+			ScrubPlaceholderReconciliation::RetainedPlaceholder(name.clone())
 		} else {
-			// SAFETY: descriptor and name are live; the empty placeholder was verified.
-			unsafe { libc::unlinkat(parent_fd, detached_name.as_ptr(), 0) == 0 }
-		};
-		if removed {
+			// A successor owns the canonical name; the placeholder is gone.
 			ScrubPlaceholderReconciliation::Cleared
-		} else {
-			ScrubPlaceholderReconciliation::RetainedPlaceholder(detached_name)
 		}
 	}
 
@@ -6867,7 +6815,21 @@ pub(crate) mod platform {
 		Ok(info.f_type as libc::c_long == NFS_SUPER_MAGIC)
 	}
 
-	/// On Linux NFS, a post-digest `fstat` can still report an unexpired cached
+	#[cfg(target_os = "macos")]
+	fn file_is_on_nfs(fd: libc::c_int) -> Result<bool, &'static str> {
+		// SAFETY: libc::statfs is a plain C structure fstatfs fully initializes.
+		let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+		// SAFETY: `fd` is a live descriptor owned by the caller and `info` is writable.
+		if unsafe { libc::fstatfs(fd, &mut info) } != 0 {
+			return Err("io_error");
+		}
+		// SAFETY: fstatfs writes a NUL-terminated filesystem type name into
+		// `f_fstypename`.
+		let name = unsafe { std::ffi::CStr::from_ptr(info.f_fstypename.as_ptr()) }.to_bytes();
+		Ok(name.starts_with(b"nfs"))
+	}
+
+	/// On NFS, a post-digest `fstat` can still report an unexpired cached
 	/// `st_nlink == 1` after another client created a hard link to the inode.
 	/// Force a server-coherent attribute fetch for the link count before
 	/// in-place truncation, and refuse when that proof is unavailable.
@@ -6922,9 +6884,24 @@ pub(crate) mod platform {
 		Ok(())
 	}
 
-	#[cfg(not(target_os = "linux"))]
-	fn verify_post_hash_link_count_fresh(_fd: libc::c_int) -> Result<(), &'static str> {
+	/// Darwin has no forced server-attribute refresh equivalent to Linux
+	/// `STATX_FORCE_SYNC`, so any NFS descriptor fails closed rather than risk a
+	/// cached `st_nlink == 1` during truncation.
+	#[cfg(target_os = "macos")]
+	fn verify_post_hash_link_count_fresh(fd: libc::c_int) -> Result<(), &'static str> {
+		#[cfg(test)]
+		let is_nfs = EMULATE_NFS_ATTRIBUTE_CACHE.get() || file_is_on_nfs(fd)?;
+		#[cfg(not(test))]
+		let is_nfs = file_is_on_nfs(fd)?;
+		if is_nfs {
+			return Err("identity_unavailable");
+		}
 		Ok(())
+	}
+
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	fn verify_post_hash_link_count_fresh(_fd: libc::c_int) -> Result<(), &'static str> {
+		Err("identity_unavailable")
 	}
 
 	fn scrub_regular_file_openat(
@@ -21733,12 +21710,19 @@ mod exact_unlink_placeholder_tests {
 		assert_eq!(result.code.as_deref(), Some("hard_link_unsupported"));
 		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
 		assert_eq!(result.retained_successor_path, None);
-		assert_eq!(result.retained_placeholder_path, None);
+		assert_eq!(
+			result.retained_placeholder_path.as_deref(),
+			Some(target.to_string_lossy().as_ref())
+		);
 		assert_eq!(fs::read(&alias).expect("read external alias"), payload);
 		assert_eq!(fs::read(&detached).expect("read retained original"), payload);
-		// The canonical name holds no placeholder after the refusal, so a later lock
-		// acquisition or retry is not stranded behind an unattributable empty file.
-		assert!(!target.exists(), "refusal must reclaim its verified placeholder");
+		// Name-based cleanup cannot bind an unlink to the verified placeholder inode,
+		// so the refusal leaves the empty placeholder at the canonical name and
+		// reports it as retained instead of risking a concurrent successor's
+		// replacement.
+		let placeholder = fs::metadata(&target).expect("stat retained placeholder");
+		assert!(placeholder.is_file());
+		assert_eq!(placeholder.len(), 0);
 		let placeholder_debris: Vec<_> = fs::read_dir(&root)
 			.expect("list root")
 			.map(|entry| entry.expect("read entry").file_name())
@@ -21882,8 +21866,13 @@ mod exact_unlink_placeholder_tests {
 		assert_eq!(result.code.as_deref(), Some("hard_link_unsupported"));
 		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
 		assert_eq!(result.retained_successor_path, None);
-		assert_eq!(result.retained_placeholder_path, None);
-		assert!(!target.exists(), "refusal must reclaim its verified placeholder");
+		assert_eq!(
+			result.retained_placeholder_path.as_deref(),
+			Some(target.to_string_lossy().as_ref())
+		);
+		let placeholder = fs::metadata(&target).expect("stat retained placeholder");
+		assert!(placeholder.is_file());
+		assert_eq!(placeholder.len(), 0);
 		let retained = fs::metadata(&detached).expect("stat substituted quarantine leaf");
 		assert_eq!((retained.dev(), retained.ino()), (replacement.dev(), replacement.ino()));
 		assert_eq!(fs::read(&detached).expect("read substituted quarantine leaf"), unrelated);
@@ -21943,10 +21932,15 @@ mod exact_unlink_placeholder_tests {
 		assert_eq!(result.code.as_deref(), Some("hard_link_unsupported"));
 		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
 		assert_eq!(result.retained_successor_path, None);
-		assert_eq!(result.retained_placeholder_path, None);
+		assert_eq!(
+			result.retained_placeholder_path.as_deref(),
+			Some(target.to_string_lossy().as_ref())
+		);
 		assert_eq!(fs::read(&alias).expect("read external alias"), payload);
 		assert_eq!(fs::read(&detached).expect("read retained lock"), payload);
-		assert!(!target.exists(), "refusal must reclaim its verified placeholder");
+		let placeholder = fs::metadata(&target).expect("stat retained placeholder");
+		assert!(placeholder.is_file());
+		assert_eq!(placeholder.len(), 0);
 		fs::remove_dir_all(root).expect("remove temporary directory");
 	}
 
@@ -22110,7 +22104,13 @@ mod exact_unlink_placeholder_tests {
 		let result = platform::exact_unlink(&target, &identity);
 		assert!(!result.ok);
 		assert_eq!(result.code.as_deref(), Some("hard_link_unsupported"));
-		assert!(!target.exists(), "refusal must reclaim its verified placeholder");
+		assert_eq!(
+			result.retained_placeholder_path.as_deref(),
+			Some(target.to_string_lossy().as_ref())
+		);
+		let placeholder = fs::metadata(&target).expect("stat retained placeholder");
+		assert!(placeholder.is_file());
+		assert_eq!(placeholder.len(), 0);
 		let detached = root.join(".quarantine");
 		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
 		assert_eq!(fs::read(&detached).expect("retained original"), payload);
@@ -22154,7 +22154,13 @@ mod exact_unlink_placeholder_tests {
 		let result = platform::exact_unlink(&target, &identity);
 		assert!(!result.ok);
 		assert_eq!(result.code.as_deref(), Some("identity_unavailable"));
-		assert!(!target.exists(), "refusal must reclaim its verified placeholder");
+		assert_eq!(
+			result.retained_placeholder_path.as_deref(),
+			Some(target.to_string_lossy().as_ref())
+		);
+		let placeholder = fs::metadata(&target).expect("stat retained placeholder");
+		assert!(placeholder.is_file());
+		assert_eq!(placeholder.len(), 0);
 		let detached = root.join(".quarantine");
 		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
 		assert_eq!(fs::read(&detached).expect("retained original"), payload);

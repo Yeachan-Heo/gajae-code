@@ -396,9 +396,10 @@ describe("exclusive disposable build locks", () => {
 					refused = true;
 					if (!identity.quarantineName) throw new Error("expected quarantine name");
 					quarantinePath = path.join(appendLocksDir, identity.quarantineName);
-					// A late hard link refuses the scrub after the placeholder exchange. The
-					// native reclaims its verified empty placeholder and reports the detached
-					// lock record instead of leaving the canonical path occupied.
+					// A late hard link refuses the scrub after the placeholder exchange, and
+					// the canonical placeholder is already absent when the refusal is
+					// reported (a concurrent same-parent writer removed or replaced it), so
+					// the native reports only the detached lock record.
 					fs.linkSync(lockPath, aliasPath);
 					fs.renameSync(lockPath, quarantinePath);
 					fs.writeFileSync(lockPath, "");

@@ -2069,9 +2069,10 @@ describe("coordinator session state lock", () => {
 					refused = true;
 					if (!identity.quarantineName) throw new Error("expected quarantine name");
 					quarantineFile = path.join(path.dirname(lockFile), identity.quarantineName);
-					// A late hard link refuses the scrub after the placeholder exchange. The
-					// native reclaims its verified empty placeholder and reports the detached
-					// record instead of leaving the canonical lock path occupied.
+					// A late hard link refuses the scrub after the placeholder exchange, and
+					// the canonical placeholder is already absent when the refusal is
+					// reported (a concurrent same-parent writer removed or replaced it), so
+					// the native reports only the detached record.
 					fsSync.linkSync(lockFile, aliasFile);
 					fsSync.renameSync(lockFile, quarantineFile);
 					fsSync.writeFileSync(lockFile, "");
