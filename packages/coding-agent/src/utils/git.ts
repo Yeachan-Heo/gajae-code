@@ -1336,7 +1336,10 @@ export const branch = {
 
 	/** Create a new branch at the given start point. */
 	async create(cwd: string, name: string, startPoint = "HEAD", signal?: AbortSignal): Promise<void> {
-		await runEffect(cwd, ["branch", name, startPoint], { signal });
+		throwIfAborted(signal);
+		// Git may have published the ref before the child exits; an abort after
+		// start must let the result settle so the caller can record the branch.
+		await runEffect(cwd, ["branch", name, startPoint]);
 	},
 
 	/** Force-move a branch to a new start point. */
@@ -1445,10 +1448,18 @@ export const ref = {
 		refName: string,
 		newValue: string,
 		expectedOldValue: string,
-		options: { reason?: string; signal?: AbortSignal } = {},
+		options: { reason?: string; signal?: AbortSignal; noDeref?: boolean } = {},
 	): Promise<void> {
 		const args = ["update-ref"];
 		if (options.reason) args.push("-m", options.reason);
+		if (options.noDeref) {
+			// An unborn symref resolves to zero and can satisfy an empty CAS.
+			const symbolic = await runCommand(cwd, ["symbolic-ref", "--quiet", "--no-recurse", refName], {
+				signal: options.signal,
+			});
+			if (symbolic.exitCode !== 1) throw new Error("Refusing to overwrite symbolic or unverifiable ref");
+			args.push("--no-deref");
+		}
 		args.push(refName, newValue, expectedOldValue);
 		await runEffect(cwd, args, { signal: options.signal });
 	},
@@ -1456,7 +1467,9 @@ export const ref = {
 	/**
 	 * Delete a ref only while it still holds `expectedOldValue`. Git checks the
 	 * current value under its own ref lock, so a ref moved by a concurrent writer
-	 * first makes this return false and leaves their commit untouched.
+	 * first makes this return false and leaves their commit untouched. Git may
+	 * not dereference a symbolic ref here: replacing this ref with a symref must
+	 * never delete the target branch even when both resolve to the same commit.
 	 */
 	async tryDelete(
 		cwd: string,
@@ -1466,7 +1479,7 @@ export const ref = {
 	): Promise<boolean> {
 		const args = ["update-ref"];
 		if (options.reason) args.push("-m", options.reason);
-		args.push("-d", refName, expectedOldValue);
+		args.push("--no-deref", "-d", refName, expectedOldValue);
 		const result = await runCommand(cwd, args, { signal: options.signal });
 		return result.exitCode === 0;
 	},
@@ -1597,7 +1610,9 @@ export const patch = {
 	async apply(cwd: string, patchPath: string, options: PatchOptions = {}): Promise<void> {
 		options.assertOwner?.();
 		throwIfAborted(options.signal);
-		await runEffect(cwd, buildApplyArgs(patchPath, options), { env: options.env, signal: options.signal });
+		// Admission ends before Git starts. Once accepted, the write runs to
+		// completion so cancellation cannot kill it with partial changes left.
+		await runEffect(cwd, buildApplyArgs(patchPath, options), { env: options.env });
 	},
 
 	/** Apply a patch from a string (writes to a temp file). */

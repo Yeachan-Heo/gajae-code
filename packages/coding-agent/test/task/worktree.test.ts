@@ -60,6 +60,49 @@ async function createGitRepo(): Promise<{ baseBranch: string; repo: string }> {
 	};
 }
 
+interface SlowGit {
+	release(): Promise<void>;
+	started: Promise<void>;
+}
+
+async function slowMatchingGit(
+	match: (command: readonly string[], cwd: string | undefined) => boolean,
+): Promise<SlowGit> {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-slow-git-"));
+	tempDirs.push(dir);
+	const releasePath = path.join(dir, "release");
+	const scriptPath = path.join(dir, "git");
+	const realGit = Bun.which("git") ?? "git";
+	await fs.writeFile(
+		scriptPath,
+		'#!/bin/sh\nwhile [ ! -f "$GJC_SLOW_GIT_RELEASE" ]; do sleep 0.01; done\nexec "$GJC_SLOW_GIT_REAL" "$@"\n',
+	);
+	await fs.chmod(scriptPath, 0o755);
+	const started = Promise.withResolvers<void>();
+	const originalSpawn = Bun.spawn.bind(Bun);
+	vi.spyOn(Bun, "spawn").mockImplementation(((command: string[], options?: Record<string, unknown>) => {
+		if (
+			Array.isArray(command) &&
+			command[0] === "git" &&
+			match(command, typeof options?.cwd === "string" ? options.cwd : undefined)
+		) {
+			started.resolve();
+			const env = (options?.env as Record<string, string | undefined> | undefined) ?? process.env;
+			return originalSpawn(["/bin/sh", scriptPath, ...command.slice(1)], {
+				...options,
+				env: { ...env, GJC_SLOW_GIT_RELEASE: releasePath, GJC_SLOW_GIT_REAL: realGit },
+			} as never);
+		}
+		return originalSpawn(command, options as never);
+	}) as unknown as typeof Bun.spawn);
+	return {
+		started: started.promise,
+		release: async () => {
+			await fs.writeFile(releasePath, "release\n");
+		},
+	};
+}
+
 afterEach(async () => {
 	vi.restoreAllMocks();
 	await Promise.all(tempDirs.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
@@ -729,6 +772,30 @@ describe("worktree isolation helpers", () => {
 		expect(await runGit(repo, ["rev-parse", branchName])).toBe(before);
 	});
 
+	it("preserves a same-OID target branch when cleanup encounters a symbolic task ref", async () => {
+		const { repo } = await createGitRepo();
+		const commitSha = await runGit(repo, ["rev-parse", "HEAD"]);
+		const branchName = "gjc/task/SymlinkTarget";
+		const targetName = "victim";
+		await runGit(repo, ["branch", targetName, commitSha]);
+		await runGit(repo, ["symbolic-ref", `refs/heads/${branchName}`, `refs/heads/${targetName}`]);
+
+		await cleanupTaskBranches(repo, [{ branchName, commitSha }]);
+
+		expect(await runGit(repo, ["rev-parse", `refs/heads/${targetName}`])).toBe(commitSha);
+	});
+
+	it("does not create a symbolic target when restoring a task ref", async () => {
+		const { repo } = await createGitRepo();
+		const expected = await runGit(repo, ["rev-parse", "HEAD"]);
+		const branchRef = "refs/heads/gjc/task/DanglingSymlink";
+		const targetRef = "refs/heads/restored-target";
+		await runGit(repo, ["symbolic-ref", branchRef, targetRef]);
+
+		await expect(gitUtils.ref.update(repo, branchRef, expected, "", { noDeref: true })).rejects.toThrow();
+		await expect(runGit(repo, ["rev-parse", "--verify", targetRef])).rejects.toThrow();
+	});
+
 	it("revalidates commit authority inside real git.patch.applyText after staging before Git executes", async () => {
 		const { repo } = await createGitRepo();
 		await fs.writeFile(path.join(repo, "merged.txt"), "changed version\n");
@@ -781,6 +848,92 @@ describe("worktree isolation helpers", () => {
 		expect(apply).toHaveBeenCalledTimes(1);
 		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("base version\n");
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"records a completed root patch after cancellation starts the running Git apply",
+		async () => {
+			const { repo } = await createGitRepo();
+			await fs.writeFile(path.join(repo, "merged.txt"), "changed version\n");
+			const patchText = `${await runGit(repo, ["diff", "--", "merged.txt"])}\n`;
+			await runGit(repo, ["checkout", "--", "merged.txt"]);
+			const controller = new AbortController();
+			const slow = await slowMatchingGit(
+				(command, cwd) => cwd === repo && command.includes("apply") && !command.includes("--check"),
+			);
+
+			const applying = gitUtils.patch.applyText(repo, patchText, { signal: controller.signal });
+			await slow.started;
+			controller.abort();
+			await slow.release();
+
+			await expect(applying).resolves.toBeUndefined();
+			expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("changed version\n");
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"records a completed nested patch before cancellation rolls it back",
+		async () => {
+			const { repo } = await createGitRepo();
+			const nested = path.join(repo, "nested");
+			await fs.mkdir(nested, { recursive: true });
+			await runGit(nested, ["init"]);
+			await runGit(nested, ["config", "user.email", "nested@example.com"]);
+			await runGit(nested, ["config", "user.name", "Nested"]);
+			await fs.writeFile(path.join(nested, "value.txt"), "base\n");
+			await runGit(nested, ["add", "value.txt"]);
+			await runGit(nested, ["commit", "-m", "base"]);
+			await fs.writeFile(path.join(nested, "value.txt"), "task\n");
+			const patch = `${await runGit(nested, ["diff", "--binary", "--", "value.txt"])}\n`;
+			await runGit(nested, ["checkout", "--", "value.txt"]);
+			const controller = new AbortController();
+			const slow = await slowMatchingGit(
+				(command, cwd) =>
+					cwd === nested &&
+					command.includes("apply") &&
+					!command.includes("--check") &&
+					!command.includes("--reverse"),
+			);
+
+			const applying = applyNestedPatches(repo, [{ relativePath: "nested", patch }], undefined, controller.signal);
+			await slow.started;
+			controller.abort();
+			await slow.release();
+
+			await expect(applying).rejects.toThrow(/Operation aborted.*earlier nested patches were rolled back/);
+			expect(await fs.readFile(path.join(nested, "value.txt"), "utf8")).toBe("base\n");
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"records the published branch when cancellation starts running branch creation",
+		async () => {
+			const { repo } = await createGitRepo();
+			const baseline = await captureBaseline(repo);
+			await fs.writeFile(path.join(repo, "merged.txt"), "task change\n");
+			const branchName = "gjc/task/PublishCancel";
+			const controller = new AbortController();
+			const slow = await slowMatchingGit(command => command.includes("branch") && command.includes(branchName));
+
+			const committing = commitToBranch(
+				repo,
+				baseline,
+				"PublishCancel",
+				"description",
+				undefined,
+				undefined,
+				controller.signal,
+			);
+			await slow.started;
+			controller.abort();
+			await slow.release();
+
+			const result = await committing;
+			expect(result?.branchName).toBe(branchName);
+			expect(result?.commitSha).toBe(await runGit(repo, ["rev-parse", `refs/heads/${branchName}`]));
+			expect(await runGit(repo, ["show", `refs/heads/${branchName}:merged.txt`])).toBe("task change");
+		},
+	);
 
 	it.each([
 		"cancelled",

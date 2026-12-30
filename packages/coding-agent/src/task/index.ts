@@ -835,8 +835,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * unrelated manager can choose a lexically nested root or session filename.
 	 */
 	#sharedArtifactStore(): { dir: string; manager: ArtifactManager } | null {
+		this.#assertOwner();
 		const manager = this.session.getArtifactManager?.() ?? null;
 		if (!manager || this.session.isArtifactManagerAuthorized?.(manager) !== true) return null;
+		this.#assertOwner();
 		return { dir: path.resolve(manager.dir), manager };
 	}
 
@@ -938,6 +940,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			let withdrawn = false;
 			const useFallback = () => {
 				if (withdrawn) return false;
+				try {
+					state.ownerAssert();
+				} catch {
+					withdrawn = true;
+					return false;
+				}
 				const current = state.originalGetArtifactManager?.call(this.#ownerSession);
 				if (
 					current &&

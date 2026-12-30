@@ -302,7 +302,11 @@ export async function applyNestedPatches(
 			assertOwner?.();
 			throwIfAborted(signal);
 			await git.patch.applyText(entry.nestedDir, entry.combinedPatch, { assertOwner, signal });
+			// Record the completed write before observing cancellation so rollback
+			// also reverses the repository whose apply just finished.
 			applied.push(entry);
+			assertOwner?.();
+			throwIfAborted(signal);
 		}
 	} catch (error) {
 		const rollbackFailures: string[] = [];
@@ -502,7 +506,7 @@ async function retireTaskBranch(
 	} catch {
 		/* Preserve the branch whenever checkout status is uncertain. */
 	}
-	await git.ref.update(repoRoot, branchRef, expected, "");
+	await git.ref.update(repoRoot, branchRef, expected, "", { noDeref: true });
 	return false;
 }
 

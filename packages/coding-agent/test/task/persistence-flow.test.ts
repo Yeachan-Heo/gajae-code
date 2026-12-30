@@ -846,6 +846,80 @@ describe("isolated task persistence recovery", () => {
 		}
 	});
 
+	it("isolates a renewed Task from the predecessor temporary artifact store (owner renewal)", async () => {
+		mockIsolation();
+		using rootA = TempDir.createSync("gjc-owner-renewal-a-");
+		using rootB = TempDir.createSync("gjc-owner-renewal-b-");
+		using agentRoot = TempDir.createSync("gjc-owner-renewal-agent-");
+		const owner = SessionManager.inMemory("/repo");
+		const boundaryStore = new ArtifactManager(rootB.path());
+		let artifactsDir: string | null = rootA.path();
+		const cleanups: Array<() => Promise<void> | void> = [];
+		const session = createSession();
+		session.getArtifactManager = () => owner.getArtifactManager();
+		session.isArtifactManagerAuthorized = manager => owner.isArtifactManagerAuthorized(manager);
+		session.getArtifactsDir = () => artifactsDir;
+		session.getAuthorizedArtifactsDirs = () => {
+			const manager = owner.getArtifactManager();
+			return manager ? [path.resolve(manager.dir)] : [];
+		};
+		session.getArtifactOwnerToken = () => owner.getArtifactOwnerToken();
+		session.getSessionIdentityGeneration = () => owner.getSessionIdentityGeneration();
+		session.getSessionId = () => owner.getSessionId();
+		session.getSessionAgentDir = () => agentRoot.path();
+		session.registerSessionCleanup = cleanup => {
+			cleanups.push(cleanup);
+			return () => {};
+		};
+		const runSubprocess = vi
+			.spyOn(executorModule, "runSubprocess")
+			.mockImplementation(async options => makeResult(options.id, 0));
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "", nestedPatches: [] });
+		const taskArtifactsDir = (callIndex: number): string | undefined => {
+			const granted = runSubprocess.mock.calls[callIndex]?.[0]?.artifactsDir;
+			return granted ? path.resolve(granted) : undefined;
+		};
+		try {
+			await runTask(await TaskTool.create(session), [task("OwnerRenewalFirst")]);
+			const first = session.getArtifactManager?.();
+			if (!first) throw new Error("Expected a Task-created temporary artifact manager");
+			const firstDir = path.resolve(first.dir);
+			expect(firstDir).toBe(path.resolve(rootA.path()));
+			expect(taskArtifactsDir(0)).toBe(firstDir);
+			expect(session.isArtifactManagerAuthorized?.(first)).toBe(true);
+
+			owner.adoptArtifactManager(boundaryStore);
+			owner.releaseArtifactManager(boundaryStore);
+			artifactsDir = null;
+
+			expect(session.getArtifactManager?.()).toBeNull();
+			expect(session.getArtifactsDir?.()).toBeNull();
+			expect(session.getAuthorizedArtifactsDirs?.()).toEqual([]);
+			expect(session.isArtifactManagerAuthorized?.(first)).toBe(false);
+
+			await runTask(await TaskTool.create(session), [task("OwnerRenewalNext")]);
+			const renewed = session.getArtifactManager?.();
+			if (!renewed) throw new Error("Expected a renewed temporary artifact manager");
+			const renewedDir = path.resolve(renewed.dir);
+			expect(renewed).not.toBe(first);
+			expect(renewedDir).not.toBe(firstDir);
+			expect(taskArtifactsDir(1)).toBe(renewedDir);
+			expect(session.isArtifactManagerAuthorized?.(first)).toBe(false);
+
+			owner.adoptArtifactManager(boundaryStore);
+			artifactsDir = rootB.path();
+			await runTask(await TaskTool.create(session), [task("OwnerRenewalShared")]);
+			expect(session.getArtifactManager?.()).toBe(boundaryStore);
+			expect(session.isArtifactManagerAuthorized?.(boundaryStore)).toBe(true);
+			expect(session.isArtifactManagerAuthorized?.(renewed)).toBe(false);
+			expect(taskArtifactsDir(2)).toBe(path.resolve(rootB.path()));
+		} finally {
+			for (const cleanup of cleanups.reverse()) await cleanup();
+			owner.releaseArtifactManager(boundaryStore);
+			await owner.close();
+		}
+	});
+
 	it("blocks the root patch effect when commit authority is cancelled during canApplyText preflight", async () => {
 		mockIsolation();
 		const entered = Promise.withResolvers<void>();
