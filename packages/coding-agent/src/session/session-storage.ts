@@ -4924,6 +4924,39 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			lock.releaseSync();
 		}
 	}
+	/**
+	 * Resume only an already recorded explicit deletion plan for an absent transcript.
+	 * A missing plan is accepted only when no residual derived payload remains; the
+	 * resume never captures, seals, or retires a new generation.
+	 */
+	async resumeMissingExplicitSessionDeletion(sessionPath: string, expectedSessionId: string): Promise<void> {
+		this.#artifactSibling(sessionPath);
+		if (!expectedSessionId) throw new SessionDeleteVerificationError("identity", "Missing session id");
+		const directory = path.dirname(sessionPath);
+		const directoryStat = fs.lstatSync(directory, { throwIfNoEntry: false });
+		if (!directoryStat) {
+			this.#assertMissingSessionEmpty(sessionPath, "Explicit session cleanup is pending");
+			return;
+		}
+		const pending = new SessionDeleteVerificationError("artifacts", "Explicit session cleanup is pending");
+		if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) throw pending;
+		const lock = acquireTranscriptAppendLockSync(this, sessionPath);
+		if (!lock) throw pending;
+		try {
+			if (fs.lstatSync(sessionPath, { throwIfNoEntry: false }))
+				throw new SessionDeleteVerificationError("identity", "Explicit transcript path is occupied");
+			const parent = this.#directoryIdentity(directory);
+			if (this.#runExplicitDeletion(sessionPath, expectedSessionId, parent, undefined, undefined, true)) return;
+			this.#assertMissingSessionPayloadsUnderLock(
+				sessionPath,
+				directory,
+				this.#artifactSibling(sessionPath),
+				pending,
+			);
+		} finally {
+			lock.releaseSync();
+		}
+	}
 	/** A staged successor can own artifacts before its final transcript becomes visible. */
 	assertUnstagedArtifacts(tree: NativeDirectoryTreeSnapshot | undefined, sessionPath?: string): void {
 		if (!tree) return;
@@ -4983,9 +5016,12 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 	/** Missing managed names confer no cleanup authority. A catalog-only removal
 	 * can finish without a journal only if no payload remains to be removed. */
 	assertMissingManagedSessionEmpty(sessionPath: string): void {
+		this.#assertMissingSessionEmpty(sessionPath, "Managed session cleanup is pending");
+	}
+	#assertMissingSessionEmpty(sessionPath: string, message: string): void {
 		const root = this.#artifactSibling(sessionPath);
 		const directory = path.dirname(sessionPath);
-		const pending = new SessionDeleteVerificationError("artifacts", "Managed session cleanup is pending");
+		const pending = new SessionDeleteVerificationError("artifacts", message);
 		// There is no append lock identity once the entire project directory has
 		// gone. Never interpret a dangling symlink or inaccessible path as absent.
 		let ancestor = directory;
@@ -5003,49 +5039,57 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		const lock = acquireTranscriptAppendLockSync(this, sessionPath);
 		if (!lock) throw pending;
 		try {
-			if (derivedPathPresent(sessionPath)) throw pending;
-			const isSpill = deletionPrefixMatcher(`${path.basename(sessionPath)}.spill.`);
-			const isQuarantine = deletionPrefixMatcher(".gjc-delete-");
-			for (const name of fs.readdirSync(directory)) {
-				if (isSpill(name)) throw pending;
-				if (!isQuarantine(name)) continue;
-				const entry = fs.lstatSync(path.join(directory, name), { bigint: true });
-				// A zero-length default stream alone says nothing about NTFS named streams.
-				if (
-					!entry.isFile() ||
-					entry.size !== 0n ||
-					(process.platform === "win32" &&
-						!nativeSessionStorage().windowsPayloadAbsentExpected(
-							path.join(directory, name),
-							entry.dev,
-							entry.ino,
-							false,
-						))
-				)
-					throw pending;
-			}
-			for (const candidate of [root, `${root}.removing`]) {
-				if (!derivedPathPresent(candidate)) continue;
-				if (!fs.lstatSync(candidate).isDirectory()) throw pending;
-				const result = nativeDirectoryTreeApi().snapshotDirectoryTree(candidate);
-				if (!result.ok || !result.snapshot) throw pending;
-				if (
-					result.snapshot.entries.some(
-						entry =>
-							entry.kind !== "directory" ||
-							(process.platform === "win32" &&
-								!nativeSessionStorage().windowsPayloadAbsentExpected(
-									path.join(candidate, entry.relativePath),
-									BigInt(entry.dev),
-									BigInt(entry.ino),
-									true,
-								)),
-					)
-				)
-					throw pending;
-			}
+			this.#assertMissingSessionPayloadsUnderLock(sessionPath, directory, root, pending);
 		} finally {
 			lock.releaseSync();
+		}
+	}
+	#assertMissingSessionPayloadsUnderLock(
+		sessionPath: string,
+		directory: string,
+		root: string,
+		pending: SessionDeleteVerificationError,
+	): void {
+		if (derivedPathPresent(sessionPath)) throw pending;
+		const isSpill = deletionPrefixMatcher(`${path.basename(sessionPath)}.spill.`);
+		const isQuarantine = deletionPrefixMatcher(".gjc-delete-");
+		for (const name of fs.readdirSync(directory)) {
+			if (isSpill(name)) throw pending;
+			if (!isQuarantine(name)) continue;
+			const entry = fs.lstatSync(path.join(directory, name), { bigint: true });
+			// A zero-length default stream alone says nothing about NTFS named streams.
+			if (
+				!entry.isFile() ||
+				entry.size !== 0n ||
+				(process.platform === "win32" &&
+					!nativeSessionStorage().windowsPayloadAbsentExpected(
+						path.join(directory, name),
+						entry.dev,
+						entry.ino,
+						false,
+					))
+			)
+				throw pending;
+		}
+		for (const candidate of [root, `${root}.removing`]) {
+			if (!derivedPathPresent(candidate)) continue;
+			if (!fs.lstatSync(candidate).isDirectory()) throw pending;
+			const result = nativeDirectoryTreeApi().snapshotDirectoryTree(candidate);
+			if (!result.ok || !result.snapshot) throw pending;
+			if (
+				result.snapshot.entries.some(
+					entry =>
+						entry.kind !== "directory" ||
+						(process.platform === "win32" &&
+							!nativeSessionStorage().windowsPayloadAbsentExpected(
+								path.join(candidate, entry.relativePath),
+								BigInt(entry.dev),
+								BigInt(entry.ino),
+								true,
+							)),
+				)
+			)
+				throw pending;
 		}
 	}
 	#artifactSibling(sessionPath: string): string {
@@ -5070,7 +5114,8 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		parent: { dev: bigint; ino: bigint },
 		live?: { identity: SessionDerivedFileIdentity; authorization: SessionDerivedArtifactsAuthorization },
 		forkIdentity?: SessionStorageFileIdentity,
-	): void {
+		requireExistingPlan = false,
+	): boolean {
 		const root = this.#artifactSibling(sessionPath);
 		const journal = prepareRuntimeLockDirectory("explicit-deletions");
 		// A different home (or a lost private journal) must never recapture
@@ -5134,7 +5179,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					: {}),
 			};
 		};
-		runExplicitDelete(
+		return runExplicitDelete(
 			journal.path,
 			sessionPath,
 			sessionId,
@@ -5142,8 +5187,11 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			capture,
 			(plan, replay, progress) => {
 				assertRuntimeLockDirectoryUnchanged(journal.directories);
-				if (!derivedPathPresent(marker)) sealRetirement();
-				else fsyncVerifiedParentDirectorySync(directory, parent);
+				if (!derivedPathPresent(marker)) {
+					if (requireExistingPlan)
+						throw new SessionDeleteVerificationError("identity", "Missing original deletion plan");
+					sealRetirement();
+				} else fsyncVerifiedParentDirectorySync(directory, parent);
 				const transcript = plan.transcript;
 				if (live && (!transcript || !sameDerivedFileIdentity(live.identity, transcript.identity)))
 					throw new SessionDeleteVerificationError(
@@ -5215,6 +5263,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			},
 			!!live,
 			forkIdentity,
+			requireExistingPlan,
 		);
 	}
 
