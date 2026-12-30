@@ -8,6 +8,7 @@ import {
 	newSessionRootReaderStore,
 	newSessionRootStore,
 	ownerTreeHasPendingManagedPublication,
+	validateWindowsOwnerDeletionEvidenceVolume,
 } from "./internal/task-artifact-owner-access";
 import {
 	EMPTY_PAYLOAD_SHA256,
@@ -285,6 +286,13 @@ export function retireTaskArtifactOwner(
 				reason: "task_artifact_owner_writer_not_quiescent",
 			};
 
+		if (!validateWindowsOwnerDeletionEvidenceVolume(context, evidence))
+			return {
+				kind: "uncertain",
+				evidence,
+				continuation: fallback,
+				reason: "task_artifact_owner_volume_identity_changed",
+			};
 		const ownerPath = ownerAbsolutePath(context, evidence.locator.ownerId);
 		const removingPath = `${ownerPath}.removing`;
 		const baseline = previous

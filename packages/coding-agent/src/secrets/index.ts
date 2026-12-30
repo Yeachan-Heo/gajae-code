@@ -13,23 +13,41 @@ export function createSecretObfuscator(entries: SecretEntry[]): SecretObfuscator
 	return new SecretObfuscator(entries, PROCESS_SECRET_OBFUSCATION_KEY);
 }
 export { deobfuscateSessionContext, obfuscateMessages, type SecretEntry, SecretObfuscator } from "./obfuscator";
+export {
+	createLinePreservingSecretRedactor,
+	type LinePreservingSecretRedactor,
+} from "./redact";
 
 type SecretsFileScope = "global" | "project";
+
+export interface LoadSecretsResult {
+	entries: SecretEntry[];
+	/** True when a secrets file existed but could not be read, parsed, or validated reliably. */
+	failed: boolean;
+}
 
 /**
  * Load secrets from project-local and global secrets.yml files.
  * Project-local plain entries override global entries with matching content.
  */
 export async function loadSecrets(cwd: string, agentDir: string): Promise<SecretEntry[]> {
+	return (await loadSecretsWithStatus(cwd, agentDir)).entries;
+}
+
+/** Load secrets while preserving whether an expected absence was distinguished from a load failure. */
+export async function loadSecretsWithStatus(cwd: string, agentDir: string): Promise<LoadSecretsResult> {
 	const projectPath = path.join(cwd, ".gjc", "secrets.yml");
 	const globalPath = path.join(agentDir, "secrets.yml");
 	const agentScope = await classifySecretsFileScope(cwd, agentDir);
 
-	const globalEntries = await loadSecretsFile(globalPath, agentScope);
-	const projectEntries = await loadSecretsFile(projectPath, "project");
+	const globalResult = await loadSecretsFile(globalPath, agentScope);
+	const projectResult = await loadSecretsFile(projectPath, "project");
+	const failed = globalResult.failed || projectResult.failed;
+	const globalEntries = globalResult.entries;
+	const projectEntries = projectResult.entries;
 
-	if (globalEntries.length === 0) return projectEntries;
-	if (projectEntries.length === 0) return globalEntries;
+	if (globalEntries.length === 0) return { entries: projectEntries, failed };
+	if (projectEntries.length === 0) return { entries: globalEntries, failed };
 
 	// Project plain entries override matching global plain entries, never global regex entries.
 	const projectPlainContents = new Set(projectEntries.filter(e => e.type === "plain").map(e => e.content));
@@ -37,7 +55,7 @@ export async function loadSecrets(cwd: string, agentDir: string): Promise<Secret
 		...globalEntries.filter(e => e.type === "regex" || !projectPlainContents.has(e.content)),
 		...projectEntries,
 	];
-	return merged;
+	return { entries: merged, failed };
 }
 
 function pathIsLexicallyWithin(root: string, candidate: string): boolean {
@@ -75,23 +93,32 @@ export function collectEnvSecrets(): SecretEntry[] {
 	return entries;
 }
 
-async function loadSecretsFile(filePath: string, scope: SecretsFileScope): Promise<SecretEntry[]> {
+interface LoadSecretsFileResult {
+	entries: SecretEntry[];
+	failed: boolean;
+}
+
+async function loadSecretsFile(filePath: string, scope: SecretsFileScope): Promise<LoadSecretsFileResult> {
 	try {
 		const text = await Bun.file(filePath).text();
 		const raw = YAML.parse(text);
 		if (!Array.isArray(raw)) {
 			logger.warn("secrets.yml must be a YAML array", { path: filePath });
-			return [];
+			return { entries: [], failed: true };
 		}
 		const entries: SecretEntry[] = [];
 		let skippedProjectRegexEntries = 0;
+		let failed = false;
 		for (let i = 0; i < raw.length; i++) {
 			const entry = raw[i];
 			if (scope === "project" && isRegexEntry(entry)) {
 				skippedProjectRegexEntries++;
 				continue;
 			}
-			if (!validateEntry(entry, filePath, i)) continue;
+			if (!validateEntry(entry, filePath, i)) {
+				failed = true;
+				continue;
+			}
 			entries.push({
 				type: entry.type,
 				content: entry.content,
@@ -106,11 +133,11 @@ async function loadSecretsFile(filePath: string, scope: SecretsFileScope): Promi
 				skippedEntries: skippedProjectRegexEntries,
 			});
 		}
-		return entries;
+		return { entries, failed };
 	} catch (err) {
-		if (isEnoent(err)) return [];
+		if (isEnoent(err)) return { entries: [], failed: false };
 		logger.warn("Failed to load secrets.yml", { path: filePath, error: String(err) });
-		return [];
+		return { entries: [], failed: true };
 	}
 }
 

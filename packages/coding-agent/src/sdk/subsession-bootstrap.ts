@@ -206,6 +206,7 @@ export function bindSessionSubsessions(session: AgentSession, options: Bootstrap
 	};
 
 	const bound: SessionSubsessions = Object.freeze({
+		agentDir: activeService.agentDir,
 		spawn: (input: SubsessionSpawnInput, signal?: AbortSignal): Promise<SubsessionReceipt> =>
 			activeService.spawn(input, signal),
 		reconcile: (reference: string, signal?: AbortSignal): Promise<SubsessionReceipt> =>
