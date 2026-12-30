@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as native from "@gajae-code/natives";
 import {
 	FileSessionStorage,
 	SessionDeleteVerificationError,
@@ -1437,5 +1438,89 @@ describe("session derived artifact cleanup", () => {
 		expect(expectPending(result).kind).toBe("containment");
 		expectPending(await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization));
 		expect(fs.readFileSync(spillPath, "utf8")).toBe("replacement-index\n");
+	});
+	it("normalizes signed Windows device observations against a rebound spill authorization", async () => {
+		const fixture = makeFixture();
+		const spillPath = writeSpill(fixture, "idx", "authorized-index\n");
+		// Prime the native loader while the host platform still matches the installed addon.
+		await fixture.storage.listFilesByMtime(fixture.sessionsDir, "*.jsonl");
+		const canonicalDev = 0xf1234567n;
+		const signedDev = BigInt.asIntN(32, canonicalDev);
+		const rawLstat = fs.lstatSync.bind(fs);
+		const rawFstat = fs.fstatSync.bind(fs);
+		const rawOpen = fs.openSync.bind(fs);
+		const rawClose = fs.closeSync.bind(fs);
+		const realParentDev = rawLstat(fixture.sessionsDir, { bigint: true }).dev;
+		const realSpillDev = rawLstat(spillPath, { bigint: true }).dev;
+		const parentRoot = path.resolve(fixture.sessionsDir);
+		const underSessions = (target: unknown): boolean => {
+			const resolved = path.resolve(String(target));
+			return resolved === parentRoot || resolved.startsWith(`${parentRoot}${path.sep}`);
+		};
+		const withSignedDev = (stat: fs.BigIntStats): fs.BigIntStats =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: signedDev }) as fs.BigIntStats;
+		const descriptors = new Map<number, string>();
+		const open = vi.spyOn(fs, "openSync").mockImplementation(((
+			target: fs.PathLike,
+			flags: fs.OpenMode,
+			mode?: fs.Mode,
+		) => {
+			const descriptor = rawOpen(target, flags, mode);
+			descriptors.set(descriptor, path.resolve(String(target)));
+			return descriptor;
+		}) as typeof fs.openSync);
+		const close = vi.spyOn(fs, "closeSync").mockImplementation(((descriptor: number) => {
+			try {
+				return rawClose(descriptor);
+			} finally {
+				descriptors.delete(descriptor);
+			}
+		}) as typeof fs.closeSync);
+		const lstat = vi.spyOn(fs, "lstatSync").mockImplementation(((
+			target: fs.PathLike,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawLstat(target, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && underSessions(target) ? withSignedDev(stat) : stat;
+		}) as typeof fs.lstatSync);
+		const fstat = vi.spyOn(fs, "fstatSync").mockImplementation(((
+			descriptor: number,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawFstat(descriptor, options) as fs.BigIntStats;
+			const mapped = descriptors.get(descriptor);
+			return typeof stat.dev === "bigint" && mapped !== undefined && underSessions(mapped)
+				? withSignedDev(stat)
+				: stat;
+		}) as typeof fs.fstatSync);
+		const exactUnlink = native.exactUnlink;
+		const unlink = vi.spyOn(native, "exactUnlink").mockImplementation((pathname, identity) => {
+			const dev = pathname === spillPath ? realSpillDev : realParentDev;
+			return exactUnlink(pathname, {
+				...identity,
+				dev,
+				parentDev: realParentDev,
+			});
+		});
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		try {
+			const authorization = await fixture.storage.captureSessionDerivedArtifacts(fixture.transcriptPath);
+			expect(authorization.parentIdentity.dev).toBe(canonicalDev);
+			expect(authorization.spillFiles).toHaveLength(1);
+			expect(authorization.spillFiles[0]?.identity.dev).toBe(canonicalDev);
+			removeTranscript(fixture);
+			expect(await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization)).toEqual({
+				kind: "cleaned",
+			});
+			expect(pathExists(spillPath)).toBe(false);
+		} finally {
+			if (platform) Object.defineProperty(process, "platform", platform);
+			unlink.mockRestore();
+			fstat.mockRestore();
+			lstat.mockRestore();
+			close.mockRestore();
+			open.mockRestore();
+		}
 	});
 });

@@ -1208,7 +1208,7 @@ function captureSpillAlias(candidate: string, requested: string): SessionDerived
 	const identity = captureRegularFileIdentity(requested);
 	if (identity && requested !== candidate) {
 		const listed = fs.lstatSync(candidate, { bigint: true });
-		if (listed.dev !== identity.dev || listed.ino !== identity.ino) return undefined;
+		if (canonicalDeviceId(listed.dev) !== identity.dev || listed.ino !== identity.ino) return undefined;
 	}
 	return identity;
 }
@@ -1245,7 +1245,7 @@ function captureRegularFileIdentity(pathname: string): SessionDerivedFileIdentit
 		if (
 			!before.isFile() ||
 			before.nlink !== 1n ||
-			before.dev !== pre.dev ||
+			canonicalDeviceId(before.dev) !== canonicalDeviceId(pre.dev) ||
 			before.ino !== pre.ino ||
 			before.size !== pre.size ||
 			before.mtimeNs !== pre.mtimeNs ||
@@ -1265,7 +1265,7 @@ function captureRegularFileIdentity(pathname: string): SessionDerivedFileIdentit
 		const after = fs.fstatSync(fd, { bigint: true });
 		if (
 			total !== Number(before.size) ||
-			after.dev !== before.dev ||
+			canonicalDeviceId(after.dev) !== canonicalDeviceId(before.dev) ||
 			after.ino !== before.ino ||
 			after.size !== before.size ||
 			after.mtimeNs !== before.mtimeNs ||
@@ -1275,7 +1275,7 @@ function captureRegularFileIdentity(pathname: string): SessionDerivedFileIdentit
 			throw new SessionDeleteVerificationError("identity", "Derived artifact changed while hashing");
 		const birthtimeNs = spillBirthtime(before);
 		return {
-			dev: before.dev,
+			dev: canonicalDeviceId(before.dev),
 			ino: before.ino,
 			nlink: before.nlink,
 			size: Number(before.size),
@@ -1718,7 +1718,7 @@ function reproveDerivedScrubbedDurability(
 		if (
 			!before.isFile() ||
 			before.nlink !== 1n ||
-			before.dev !== expected.dev ||
+			canonicalDeviceId(before.dev) !== expected.dev ||
 			before.ino !== expected.ino ||
 			before.size !== 0n
 		)
@@ -4286,12 +4286,15 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				cause: toError(error),
 			});
 		}
-		if (parentAfter.dev !== parentStat.dev || parentAfter.ino !== parentStat.ino)
+		if (
+			canonicalDeviceId(parentAfter.dev) !== canonicalDeviceId(parentStat.dev) ||
+			parentAfter.ino !== parentStat.ino
+		)
 			throw new SessionDeleteVerificationError("stat", "Transcript parent changed during authorization");
 		assertLiveTranscriptUnchanged(resolved, transcriptIdentity);
 		return issueDerivedArtifactsAuthorization({
 			transcriptPath: resolved,
-			parentIdentity: { dev: parentStat.dev, ino: parentStat.ino },
+			parentIdentity: { dev: canonicalDeviceId(parentStat.dev), ino: parentStat.ino },
 			...(artifacts ? { artifacts } : {}),
 			spillFiles,
 		});
@@ -4411,7 +4414,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			if (
 				parentStat.isSymbolicLink() ||
 				!parentStat.isDirectory() ||
-				parentStat.dev !== authorization.parentIdentity.dev ||
+				canonicalDeviceId(parentStat.dev) !== authorization.parentIdentity.dev ||
 				parentStat.ino !== authorization.parentIdentity.ino
 			)
 				throw new SessionDeleteVerificationError("stat", "Exact transcript deletion rejected: parent_mismatch");
@@ -6047,7 +6050,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			throw new SessionDeleteVerificationError("symlink", "Directory is a symlink or not a directory");
 		}
 		return {
-			dev: stat.dev,
+			dev: canonicalDeviceId(stat.dev),
 			ino: stat.ino,
 			nlink: stat.nlink,
 			size: Number(stat.size),
