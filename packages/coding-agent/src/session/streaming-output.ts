@@ -1612,6 +1612,18 @@ export class BoundedChunkAccumulator {
 		}
 		return parts.length === 0 ? "" : parts.length === 1 ? parts[0]! : parts.join("");
 	}
+
+	/** Remove a trailing suffix already pushed; returns false if it is not the current suffix. */
+	retractSuffix(suffix: string): boolean {
+		if (suffix.length === 0) return true;
+		const text = this.peek();
+		if (!text.endsWith(suffix)) return false;
+		const remaining = text.slice(0, -suffix.length);
+		this.#batch.length = 0;
+		this.#blocks.length = 0;
+		if (remaining.length > 0) this.push(remaining);
+		return true;
+	}
 }
 
 export class OutputSink {
@@ -2051,6 +2063,14 @@ export class OutputSink {
 			const nextHead = truncateHeadBytes(this.#head, startByte);
 			this.#head = nextHead.text;
 			this.#headBytes = nextHead.bytes;
+		}
+		const retractedBytes = Math.max(0, this.#processedBytes - startByte);
+		if (this.#captureProcessedOutput && !this.#processedCaptureOverflow) {
+			if (this.#processedCapture?.retractSuffix(suffix)) {
+				this.#processedCaptureBytes = Math.max(0, this.#processedCaptureBytes - retractedBytes);
+			} else {
+				this.#processedCaptureOverflow = true;
+			}
 		}
 		this.#processedBytes = Math.max(0, this.#processedBytes - bytes);
 		this.#processedLines = Math.max(0, this.#processedLines - countNewlines(suffix));

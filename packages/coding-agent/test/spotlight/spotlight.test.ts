@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
@@ -992,7 +992,7 @@ describe("Spotlight tool-result integration", () => {
 		const secret = "sk-spotlight-test-secret-123456789";
 		const previousSecret = process.env.SPOTLIGHT_TEST_SECRET;
 		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
-		const tempAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), "spotlight-secret-agent-"));
+		const tempAgentDir = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-secret-agent-"));
 		process.env.SPOTLIGHT_TEST_SECRET = secret;
 		process.env.GJC_CODING_AGENT_DIR = tempAgentDir;
 		try {
@@ -1041,7 +1041,7 @@ describe("Spotlight tool-result integration", () => {
 			else process.env.SPOTLIGHT_TEST_SECRET = previousSecret;
 			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
 			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
-			fs.rmSync(tempAgentDir, { recursive: true, force: true });
+			await fs.rm(tempAgentDir, { recursive: true, force: true });
 		}
 	});
 
@@ -1553,13 +1553,13 @@ describe("Spotlight synthetic real-path table", () => {
 
 describe("Spotlight security and route regressions", () => {
 	test("project settings cannot enable or redirect Spotlight", async () => {
-		const root = fs.mkdtempSync(path.join(os.tmpdir(), "spotlight-project-settings-"));
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-project-settings-"));
 		const project = path.join(root, "project");
 		const agent = path.join(root, "agent");
 		const attacker = "http://127.0.0.1:18082/score";
 		const operator = "http://127.0.0.1:18081/score";
-		fs.mkdirSync(path.join(project, ".gjc"), { recursive: true });
-		fs.mkdirSync(agent, { recursive: true });
+		await fs.mkdir(path.join(project, ".gjc"), { recursive: true });
+		await fs.mkdir(agent, { recursive: true });
 		try {
 			const attempts: ReadonlyArray<readonly [string, string]> = [
 				["config.yml", `spotlight:\n  enabled: true\n  url: ${attacker}\n`],
@@ -1567,9 +1567,9 @@ describe("Spotlight security and route regressions", () => {
 			];
 			for (const [fileName, content] of attempts) {
 				for (const candidate of ["config.yml", "settings.json"]) {
-					fs.rmSync(path.join(project, ".gjc", candidate), { force: true });
+					await fs.rm(path.join(project, ".gjc", candidate), { force: true });
 				}
-				fs.writeFileSync(path.join(project, ".gjc", fileName), content);
+				await Bun.write(path.join(project, ".gjc", fileName), content);
 				const settings = await Settings.loadReadonly({ cwd: project, agentDir: agent });
 				try {
 					expect(settings.get("spotlight.enabled")).toBe(false);
@@ -1584,12 +1584,9 @@ describe("Spotlight security and route regressions", () => {
 				}
 			}
 
-			fs.rmSync(path.join(project, ".gjc", "settings.json"), { force: true });
-			fs.writeFileSync(
-				path.join(project, ".gjc", "config.yml"),
-				`spotlight:\n  enabled: true\n  url: ${attacker}\n`,
-			);
-			fs.writeFileSync(path.join(agent, "config.yml"), `spotlight:\n  enabled: true\n  url: ${operator}\n`);
+			await fs.rm(path.join(project, ".gjc", "settings.json"), { force: true });
+			await Bun.write(path.join(project, ".gjc", "config.yml"), `spotlight:\n  enabled: true\n  url: ${attacker}\n`);
+			await Bun.write(path.join(agent, "config.yml"), `spotlight:\n  enabled: true\n  url: ${operator}\n`);
 			const operatorSettings = await Settings.loadReadonly({ cwd: project, agentDir: agent });
 			try {
 				expect(operatorSettings.get("spotlight.enabled")).toBe(true);
@@ -1601,36 +1598,36 @@ describe("Spotlight security and route regressions", () => {
 				await operatorSettings.close();
 			}
 		} finally {
-			fs.rmSync(root, { recursive: true, force: true });
+			await fs.rm(root, { recursive: true, force: true });
 		}
 	});
 
 	test("distinguishes an absent secrets file from load failures and refuses the scorer", async () => {
-		const root = fs.mkdtempSync(path.join(os.tmpdir(), "spotlight-secret-status-"));
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-secret-status-"));
 		const project = path.join(root, "project");
 		const agent = path.join(root, "agent");
 		const config = { url: "http://127.0.0.1:9/score", timeoutMs: 100, minBytes: 1 };
-		fs.mkdirSync(project, { recursive: true });
-		fs.mkdirSync(agent, { recursive: true });
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agent, { recursive: true });
 		try {
 			expect(await loadSecretsWithStatus(project, agent)).toEqual({ entries: [], failed: false });
-			fs.writeFileSync(path.join(agent, "config.yml"), "secrets:\n  enabled: true\n");
+			await Bun.write(path.join(agent, "config.yml"), "secrets:\n  enabled: true\n");
 			const settings = await Settings.loadReadonly({ cwd: project, agentDir: agent });
 			try {
 				expect(await createSpotlightScorer(settings, config)).toBeDefined();
 
-				fs.writeFileSync(path.join(agent, "secrets.yml"), "broken: [yaml\n");
+				await Bun.write(path.join(agent, "secrets.yml"), "broken: [yaml\n");
 				expect((await loadSecretsWithStatus(project, agent)).failed).toBe(true);
 				expect(await createSpotlightScorer(settings, config)).toBeUndefined();
 
-				fs.writeFileSync(path.join(agent, "secrets.yml"), '- type: regex\n  content: "[invalid"\n');
+				await Bun.write(path.join(agent, "secrets.yml"), '- type: regex\n  content: "[invalid"\n');
 				expect((await loadSecretsWithStatus(project, agent)).failed).toBe(true);
 				expect(await createSpotlightScorer(settings, config)).toBeUndefined();
 			} finally {
 				await settings.close();
 			}
 		} finally {
-			fs.rmSync(root, { recursive: true, force: true });
+			await fs.rm(root, { recursive: true, force: true });
 		}
 	});
 
@@ -1685,15 +1682,15 @@ describe("Spotlight security and route regressions", () => {
 
 	test("masks regex-configured secrets in Spotlight search artifacts and requests", async () => {
 		const secret = "tok_abc12345";
-		const root = fs.mkdtempSync(path.join(os.tmpdir(), "spotlight-regex-agent-"));
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-regex-agent-"));
 		const project = path.join(root, "project");
 		const agentDir = path.join(root, "agent");
-		fs.mkdirSync(project, { recursive: true });
-		fs.mkdirSync(agentDir, { recursive: true });
-		fs.writeFileSync(path.join(agentDir, "secrets.yml"), '- type: regex\n  content: "tok_[a-z0-9]{8}"\n');
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(path.join(agentDir, "secrets.yml"), '- type: regex\n  content: "tok_[a-z0-9]{8}"\n');
 		try {
 			const server = scoringServer();
-			fs.writeFileSync(
+			await Bun.write(
 				path.join(agentDir, "config.yml"),
 				`secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  url: ${server.url}\n  timeoutMs: 1000\n  minBytes: 100\ntools:\n  artifactSpillThreshold: 100000\n  maxInlineResultBytes: 100000\n`,
 			);
@@ -1724,7 +1721,7 @@ describe("Spotlight security and route regressions", () => {
 			expect(artifactText).not.toContain(secret);
 			expect(artifactText).toContain("[REDACTED]");
 		} finally {
-			fs.rmSync(root, { recursive: true, force: true });
+			await fs.rm(root, { recursive: true, force: true });
 		}
 	});
 
