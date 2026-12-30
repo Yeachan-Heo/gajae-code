@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as native from "@gajae-code/natives";
+import { canonicalDeviceId, canonicalFileId } from "../src/sdk/session-readonly/inspection";
 import { ArtifactManager } from "../src/session/artifacts";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
 
@@ -458,6 +459,40 @@ it("accepts signed Windows device ids for path-backed staged artifact writes", a
 		if (platform) Object.defineProperty(process, "platform", platform);
 		canonicalIdentity.mockRestore();
 		lstat.mockRestore();
+		applySecurity.mockRestore();
+		verifySecurity.mockRestore();
+	}
+});
+
+it("preserves captured ReFS identity for path-backed staging publication", async () => {
+	const { parent } = await fixture();
+	const platform = Object.getOwnPropertyDescriptor(process, "platform");
+	const explicitRoot = path.join(parent.dir, "refs-win");
+	const fileId = "0123456789abcdef0123456789abcdef";
+	const volumeGuid = "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}";
+	const applySecurity = vi.spyOn(native, "applyOwnerOnlyPathSecurity").mockReturnValue({ ok: true });
+	const verifySecurity = vi.spyOn(native, "verifyOwnerOnlyPathSecurity").mockReturnValue({ ok: true });
+	const canonicalIdentity = vi.spyOn(native, "canonicalExistingDirectoryIdentity").mockImplementation(pathname => {
+		const stat = fsSync.lstatSync(String(pathname), { bigint: true }) as fsSync.BigIntStats;
+		return {
+			ok: true,
+			platform: "win32",
+			canonicalPath: `${volumeGuid}\\refs-win`,
+			dev: canonicalDeviceId(stat.dev, "win32").toString(),
+			ino: canonicalFileId(stat.ino).toString(),
+			fileId,
+			fileSystem: "ReFS",
+		};
+	});
+	try {
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		const manager = new ArtifactManager(explicitRoot);
+		const staging = await manager.createAttemptStaging("candidate");
+		await staging.save("refs candidate", "bash");
+		expect(await Bun.file(path.join(staging.dir, "0.bash.log")).text()).toBe("refs candidate");
+	} finally {
+		if (platform) Object.defineProperty(process, "platform", platform);
+		canonicalIdentity.mockRestore();
 		applySecurity.mockRestore();
 		verifySecurity.mockRestore();
 	}

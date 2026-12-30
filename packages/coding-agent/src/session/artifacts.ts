@@ -34,6 +34,7 @@ import {
 	ManagedSessionDescendantStore,
 	ManagedTreeMoveOutcomeError,
 	managedDirectoryRoot,
+	managedDirectoryRootFromStat,
 	publishManagedFileNoReplace,
 	publishManagedFileNoReplaceSync,
 	removePublishedFileExpected,
@@ -958,10 +959,11 @@ export class ArtifactManager {
 			const temporary = fsSync.mkdtempSync(path.join(parentRoot.canonicalPath, ".issuing-"));
 			const initial = fsSync.lstatSync(temporary, { bigint: true });
 			if (!initial.isDirectory()) throw new Error("unsafe_staged_artifact");
+			// Capture the full native identity while the private directory is still
+			// at its issuing path, then bind that identity to the published name.
 			pathRoot = {
+				...managedDirectoryRootFromStat(temporary, initial),
 				canonicalPath: path.join(parentRoot.canonicalPath, attemptId),
-				dev: canonicalDeviceId(initial.dev),
-				ino: canonicalFileId(initial.ino),
 			};
 			const outcome = classifyNativePublishOutcome(
 				await piNatives.renameNoReplacePathAsync(temporary, pathRoot.canonicalPath),
