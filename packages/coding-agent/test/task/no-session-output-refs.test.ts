@@ -18,9 +18,9 @@ import { ArtifactManager } from "../../src/session/artifacts";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { SessionManager, SessionManagerTestHooks } from "../../src/session/session-manager";
 import { FileSessionStorage } from "../../src/session/session-storage";
-import { TaskTool } from "../../src/task";
+import { AgentOutputManager, TaskTool } from "../../src/task";
 import * as discoveryModule from "../../src/task/discovery";
-import type { AgentDefinition, TaskParams } from "../../src/task/types";
+import type { AgentDefinition, SingleResult, TaskParams } from "../../src/task/types";
 import type { ToolSession } from "../../src/tools";
 import { EventBus } from "../../src/utils/event-bus";
 
@@ -445,6 +445,121 @@ describe("task no-session output refs", () => {
 		await session.disposeSession();
 		await owner.close();
 		expect(await pathExists(root)).toBe(false);
+	});
+
+	it("rejects a delayed task before adopting a successor session's store", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [TEST_AGENT], projectAgentsDir: null });
+		const successorRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-task-owner-change-store-"));
+		const successorManager = new ArtifactManager(successorRoot);
+		let ownerToken = Symbol("predecessor-owner");
+		const session = createSession(null, `owner-change-store-${Snowflake.next()}`);
+		session.getArtifactOwnerToken = () => ownerToken;
+		session.getSessionIdentityGeneration = () => 1;
+		session.ensureArtifactManager = async () => {
+			await Promise.resolve();
+			ownerToken = Symbol("successor-owner");
+			return successorManager;
+		};
+		session.isArtifactManagerAuthorized = candidate => candidate === successorManager;
+
+		const asyncManager = new AsyncJobManager({ onJobComplete: async () => {} });
+		AsyncJobManager.setInstance(asyncManager);
+		const register = vi.spyOn(asyncManager, "register");
+		try {
+			const tool = await TaskTool.create(session);
+			const pending = tool.execute("tool-call", {
+				agent: "executor",
+				tasks: [{ id: "NoSession", description: "produce output", assignment: "Return a result." }],
+			} as TaskParams);
+
+			await expect(pending).rejects.toThrow("Tool session owner changed");
+			expect(register).not.toHaveBeenCalled();
+			expect(session.getArtifactsDir?.()).toBeNull();
+			expect(await fs.readdir(successorRoot)).toEqual([]);
+		} finally {
+			await asyncManager.dispose({ timeoutMs: 100 });
+			await session.disposeSession();
+			await fs.rm(successorRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("rejects a task after an owner change while output IDs are being allocated", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [TEST_AGENT], projectAgentsDir: null });
+		let ownerToken = Symbol("predecessor-owner");
+		const session = createSession(null, `owner-change-ids-${Snowflake.next()}`);
+		session.getArtifactOwnerToken = () => ownerToken;
+		session.getSessionIdentityGeneration = () => 1;
+		// Session-lifetime storage installs its own output manager during admission.
+		const allocateBatch = vi
+			.spyOn(AgentOutputManager.prototype, "allocateBatch")
+			.mockImplementationOnce(async ids => {
+				await Promise.resolve();
+				ownerToken = Symbol("successor-owner");
+				return ids.map(id => `0-${id}`);
+			});
+
+		const asyncManager = new AsyncJobManager({ onJobComplete: async () => {} });
+		AsyncJobManager.setInstance(asyncManager);
+		const register = vi.spyOn(asyncManager, "register");
+		try {
+			const tool = await TaskTool.create(session);
+			const pending = tool.execute("tool-call", {
+				agent: "executor",
+				tasks: [{ id: "NoSession", description: "produce output", assignment: "Return a result." }],
+			} as TaskParams);
+
+			await expect(pending).rejects.toThrow("Tool session owner changed");
+			expect(allocateBatch).toHaveBeenCalledTimes(1);
+			expect(register).not.toHaveBeenCalled();
+		} finally {
+			await asyncManager.dispose({ timeoutMs: 100 });
+			await session.disposeSession();
+		}
+	});
+
+	it("rejects result delivery when the task session owner changes during execution", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [TEST_AGENT], projectAgentsDir: null });
+		let ownerToken = Symbol("predecessor-owner");
+		const session = createSession(null, `owner-change-result-${Snowflake.next()}`);
+		session.getArtifactOwnerToken = () => ownerToken;
+		session.getSessionIdentityGeneration = () => 1;
+		const runSubprocess = async (): Promise<SingleResult> => {
+			await Promise.resolve();
+			ownerToken = Symbol("successor-owner");
+			return {
+				index: 0,
+				id: "0-NoSession",
+				agent: "executor",
+				agentSource: "bundled",
+				task: "Return a result.",
+				assignment: "Return a result.",
+				exitCode: 0,
+				output: "sensitive output that must not be delivered",
+				stderr: "",
+				truncated: false,
+				durationMs: 1,
+				tokens: 0,
+			};
+		};
+
+		const asyncManager = new AsyncJobManager({ onJobComplete: async () => {} });
+		AsyncJobManager.setInstance(asyncManager);
+		try {
+			const tool = await TaskTool.create(session, { runSubprocess });
+			const started = await tool.execute("tool-call", {
+				agent: "executor",
+				tasks: [{ id: "NoSession", description: "produce output", assignment: "Return a result." }],
+			} as TaskParams);
+			const jobId = started.details?.async?.jobId;
+			if (!jobId) throw new Error("Expected detached task job id");
+			await asyncManager.waitForAll();
+			const job = asyncManager.getJob(jobId);
+			expect(job?.status).toBe("failed");
+			expect(job?.resultText ?? "").not.toContain("sensitive output");
+		} finally {
+			await asyncManager.dispose({ timeoutMs: 100 });
+			await session.disposeSession();
+		}
 	});
 
 	it("linearizes parent first-save with first task artifact initialization", async () => {

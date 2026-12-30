@@ -37,6 +37,7 @@ import planModeSubagentPrompt from "../prompts/system/plan-mode-subagent.md" wit
 import taskSummaryTemplate from "../prompts/tools/task-summary.md" with { type: "text" };
 import type { ForkContextSeed } from "../session/agent-session";
 import { splitSelectorThinkingSuffix } from "../thinking";
+import { captureToolArtifactOwner } from "../tools/artifact-owner";
 import { formatBytes, formatDuration } from "../tools/render-utils";
 import { renderTaskDescription } from "../tools/session-descriptions";
 import { ToolError } from "../tools/tool-errors";
@@ -680,6 +681,7 @@ export function projectRoutingForSummary(
 // Tool Class
 // ═══════════════════════════════════════════════════════════════════════════
 interface SessionLifetimeArtifactsState {
+	readonly ownerAssert: () => void;
 	dir?: string;
 	manager?: ArtifactManager;
 	ensurePromise?: Promise<string | null>;
@@ -700,10 +702,20 @@ interface SessionLifetimeArtifactsState {
 
 const sessionLifetimeArtifacts = new WeakMap<ToolSession, SessionLifetimeArtifactsState>();
 
-function sessionLifetimeArtifactsState(session: ToolSession): SessionLifetimeArtifactsState {
+function sessionLifetimeArtifactsState(session: ToolSession, ownerAssert: () => void): SessionLifetimeArtifactsState {
 	let state = sessionLifetimeArtifacts.get(session);
+	// Do not join a predecessor's in-flight temporary directory allocation.
+	if (state) {
+		try {
+			state.ownerAssert();
+		} catch {
+			sessionLifetimeArtifacts.delete(session);
+			state = undefined;
+		}
+	}
 	if (!state) {
 		state = {
+			ownerAssert,
 			authorized: false,
 			cleanupRegistered: false,
 			outputPrefix: `0-Session${randomUUID().replaceAll("-", "")}`,
@@ -749,6 +761,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	}
 	readonly #sessionRepositoryBinding: RepositoryBinding;
 	readonly #ownerSession: ToolSession;
+	readonly #assertOwner: () => void;
 	readonly #parentModelProfileOwnershipMarker: unknown;
 	readonly #parentProfileBindings: ResolvedProfileBinding | undefined;
 	#testRunSubprocess: typeof runSubprocess | undefined;
@@ -760,11 +773,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		ownerSession?: ToolSession,
 		parentModelProfileOwnershipMarker?: unknown,
 		parentProfileBindings?: ResolvedProfileBinding,
+		assertOwner?: () => void,
 	) {
 		this.#blockedAgent = $pickenv("GJC_BLOCKED_AGENT", "PI_BLOCKED_AGENT");
 		this.#discoveredAgents = discoveredAgents;
 		this.#sessionRepositoryBinding = sessionRepositoryBinding;
 		this.#ownerSession = ownerSession ?? session;
+		this.#assertOwner = assertOwner ?? captureToolArtifactOwner(this.#ownerSession, { allowRelocation: true });
 		this.#parentModelProfileOwnershipMarker = parentModelProfileOwnershipMarker;
 		this.#parentProfileBindings = parentProfileBindings;
 	}
@@ -773,7 +788,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return (this.#testRunSubprocess ?? runSubprocess)(options);
 	}
 
-	#createExecutionFacade(): TaskTool {
+	#createExecutionFacade(assertOwner: () => void): TaskTool {
 		const parentModelProfileOwnershipMarker = (
 			this.#ownerSession as { sessionManager?: { getModelProfileOwnershipMarker?: () => unknown } }
 		).sessionManager?.getModelProfileOwnershipMarker?.();
@@ -785,6 +800,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			this.#ownerSession,
 			parentModelProfileOwnershipMarker,
 			captured.profileBindings,
+			assertOwner,
 		);
 		invocation.#testRunSubprocess = this.#testRunSubprocess;
 		return invocation;
@@ -811,10 +827,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * advertise agent:// URIs without a successful allocation.
 	 */
 	async #ensureSessionLifetimeArtifacts(): Promise<{ dir: string; manager: ArtifactManager } | null> {
-		const state = sessionLifetimeArtifactsState(this.#ownerSession);
-		if (state.authorized && state.dir && state.manager) return { dir: state.dir, manager: state.manager };
+		const state = sessionLifetimeArtifactsState(this.#ownerSession, this.#assertOwner);
+		if (state.authorized && state.dir && state.manager) {
+			return { dir: state.dir, manager: state.manager };
+		}
 		if (this.session.ensureArtifactManager) {
 			const manager = await this.session.ensureArtifactManager();
+			this.#assertOwner();
 			if (manager && this.session.isArtifactManagerAuthorized?.(manager) === true) {
 				const dir = path.resolve(manager.dir);
 				state.dir = dir;
@@ -836,7 +855,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (!this.session.registerSessionCleanup) return null;
 
 		state.ensurePromise ??= this.#allocateSessionLifetimeArtifacts(state);
-		const dir = await state.ensurePromise;
+		const pending = state.ensurePromise;
+		let dir: string | null;
+		try {
+			dir = await pending;
+		} catch (error) {
+			if (state.ensurePromise === pending) state.ensurePromise = undefined;
+			throw error;
+		}
 		if (!dir || !state.manager) {
 			state.ensurePromise = undefined;
 			return null;
@@ -852,6 +878,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			state.dir = undefined;
 			state.manager = undefined;
 			return null;
+		}
+		try {
+			this.#assertOwner();
+		} catch (error) {
+			await fs.rmdir(dir);
+			state.dir = undefined;
+			state.manager = undefined;
+			throw error;
 		}
 		state.dir = dir;
 		state.manager = new ArtifactManager(dir);
@@ -919,7 +953,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				this.#ownerSession.isArtifactManagerAuthorized = state.originalIsArtifactManagerAuthorized;
 			if (this.#ownerSession.agentOutputManager === state.installedAgentOutputManager)
 				this.#ownerSession.agentOutputManager = state.originalAgentOutputManager;
-			sessionLifetimeArtifacts.delete(this.#ownerSession);
+			if (sessionLifetimeArtifacts.get(this.#ownerSession) === state)
+				sessionLifetimeArtifacts.delete(this.#ownerSession);
 			if (owned) await fs.rm(dir, { recursive: true, force: true });
 		};
 		const registerCleanup = this.#ownerSession.registerSessionCleanup;
@@ -927,7 +962,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			state.dir = undefined;
 			state.manager = undefined;
 			state.ensurePromise = undefined;
-			sessionLifetimeArtifacts.delete(this.#ownerSession);
+			if (sessionLifetimeArtifacts.get(this.#ownerSession) === state)
+				sessionLifetimeArtifacts.delete(this.#ownerSession);
 			if (owned) await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
 			return false;
 		}
@@ -937,7 +973,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			state.dir = undefined;
 			state.manager = undefined;
 			state.ensurePromise = undefined;
-			sessionLifetimeArtifacts.delete(this.#ownerSession);
+			if (sessionLifetimeArtifacts.get(this.#ownerSession) === state)
+				sessionLifetimeArtifacts.delete(this.#ownerSession);
 			if (owned) await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
 			return false;
 		}
@@ -1075,7 +1112,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
 	): Promise<AgentToolResult<TaskToolDetails>> {
-		return this.#createExecutionFacade().#executeCaptured(_toolCallId, rawParams, signal, onUpdate);
+		const assertOwner = captureToolArtifactOwner(this.#ownerSession, { allowRelocation: true });
+		return this.#createExecutionFacade(assertOwner).#executeCaptured(_toolCallId, rawParams, signal, onUpdate);
 	}
 
 	async #executeCaptured(
@@ -1105,6 +1143,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						: String(error);
 			return createTaskModeError(`Session repository binding rejected before task discovery: ${message}`);
 		}
+		this.#assertOwner();
 
 		const rawTaskItems = params.tasks ?? [];
 		const taskIdValidationError = validateTaskIdsForScheduling(rawTaskItems);
@@ -1112,6 +1151,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			return createTaskModeError(taskIdValidationError);
 		}
 		const bindingResolution = await resolveTaskItemsWithRepositoryBindings(session.cwd, rawTaskItems);
+		this.#assertOwner();
 		if (bindingResolution.error) {
 			return createTaskModeError(bindingResolution.error);
 		}
@@ -1190,24 +1230,31 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// Resolve before ID allocation so agentOutputManager can scan the durable root.
 		const { effectiveArtifactsDir: batchArtifactsDir, parentArtifactManager: asyncParentArtifactManager } =
 			await this.#resolveEffectiveArtifactsDir();
+		this.#assertOwner();
 		let externalTaskSessionsDir: string | undefined;
 		if (!batchArtifactsDir) {
 			// Durable allocation failed: keep child session jsonl under local:// only.
 			// Do not advertise agent:// URIs without durable output backing.
 			const asyncLocalOptions: LocalProtocolOptions = {
 				getAgentDir: () => session.getSessionAgentDir?.() ?? session.settings.getAgentDir(),
-				getArtifactsDir: () => this.session.getArtifactsDir?.() ?? null,
+				getArtifactsDir: () => {
+					this.#assertOwner();
+					return this.session.getArtifactsDir?.() ?? null;
+				},
 				isManagedDestination: session.isManagedSessionDestination,
 				getSessionId: session.getSessionId ?? (() => null),
 			};
 			await initializeLocalRoot(asyncLocalOptions);
+			this.#assertOwner();
 			externalTaskSessionsDir = resolveLocalUrlToPath("local://subagents/sessions", asyncLocalOptions);
 			await fs.mkdir(externalTaskSessionsDir, { recursive: true, mode: 0o700 });
+			this.#assertOwner();
 		}
 
 		const outputManager =
 			this.session.agentOutputManager ?? new AgentOutputManager(() => this.session.getArtifactsDir?.() ?? null);
 		const uniqueIds = await outputManager.allocateBatch(taskItems.map(t => t.id));
+		this.#assertOwner();
 		const fallbackAgentSource =
 			this.#discoveredAgents.find(agent => agent.name === params.agent)?.source ?? "bundled";
 		const progressByTaskId = new Map<string, AgentProgress>();
@@ -1316,6 +1363,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			) => {
 				const descriptor = isTaskResumeDescriptor(resumeDescriptor?.data) ? resumeDescriptor.data : undefined;
 				if (!descriptor) return undefined;
+				this.#assertOwner();
 				const admission = (() => {
 					const identity = descriptor.duplicateIdentity;
 					const key = duplicateIdentityKey(identity);
@@ -1502,6 +1550,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 			const uniqueId = validateAllocatedTaskId(uniqueIds[i] ?? "");
 			const frozenForkSeed = await buildForkContextSeedForTask(taskItem);
+			this.#assertOwner();
 			if (signal?.aborted) {
 				for (let skippedIndex = i; skippedIndex < taskItems.length; skippedIndex++) {
 					const skippedTask = taskItems[skippedIndex]!;
@@ -1891,12 +1940,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			return createTaskModeError(`Session repository binding rejected before task discovery: ${message}`);
 		}
 		const bindingResolution = await resolveTaskItemsWithRepositoryBindings(session.cwd, params.tasks ?? []);
+		this.#assertOwner();
 		if (bindingResolution.error) {
 			return createTaskModeError(bindingResolution.error);
 		}
 		const boundParams: TaskParams = { ...params, tasks: bindingResolution.tasks };
 
 		const { agents, projectAgentsDir } = await discoverAgents(session.cwd);
+		this.#assertOwner();
 		const { agent: agentName, context, schema: outputSchema } = boundParams;
 		const simpleMode = session.settings.get("task.simple");
 		const { contextEnabled, customSchemaEnabled } = getTaskSimpleModeCapabilities(simpleMode);
@@ -2149,15 +2200,20 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// File-backed session artifacts, or a session-lifetime durable temp root for
 		// in-memory parents. Never use a per-task temp dir that is deleted on return —
 		// advertised agent:// URIs must remain readable for the parent session lifetime.
+		this.#assertOwner();
 		const { effectiveArtifactsDir, parentArtifactManager } = executionOverrides?.persistence
 			? this.#resolveAdmittedArtifactPersistence(executionOverrides.persistence)
 			: await this.#resolveEffectiveArtifactsDir();
+		this.#assertOwner();
 		const hasDurableOutputBacking = Boolean(effectiveArtifactsDir);
 
 		// Share the parent session's local:// root with subagents so they read/write the same scratch space
 		const localProtocolOptions: LocalProtocolOptions = {
 			getAgentDir: () => session.getSessionAgentDir?.() ?? session.settings.getAgentDir(),
-			getArtifactsDir: () => this.session.getArtifactsDir?.() ?? null,
+			getArtifactsDir: () => {
+				this.#assertOwner();
+				return this.session.getArtifactsDir?.() ?? null;
+			},
 			isManagedDestination: session.isManagedSessionDestination,
 			getSessionId: session.getSessionId ?? (() => null),
 		};
@@ -2184,6 +2240,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			});
 		};
 
+		let successResult: AgentToolResult<TaskToolDetails>;
 		try {
 			// Check self-recursion prevention
 			if (this.#blockedAgent && agentName === this.#blockedAgent) {
@@ -2237,9 +2294,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			let contextFilePath: string | undefined;
 			if (compactContext) {
 				await initializeLocalRoot(localProtocolOptions);
+				this.#assertOwner();
 				contextFilePath = resolveLocalUrlToPath("local://subagents/context.md", localProtocolOptions);
 				await fs.mkdir(path.dirname(contextFilePath), { recursive: true, mode: 0o700 });
+				this.#assertOwner();
 				await Bun.write(contextFilePath, compactContext);
+				this.#assertOwner();
 			}
 
 			// Build full prompts with context prepended
@@ -2252,6 +2312,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					this.session.agentOutputManager ??
 					new AgentOutputManager(() => this.session.getArtifactsDir?.() ?? null);
 				uniqueIds = await outputManager.allocateBatch(tasks.map(t => t.id));
+				this.#assertOwner();
 			}
 			const tasksWithUniqueIds = tasks.map((t, i) => ({ ...t, id: validateAllocatedTaskId(uniqueIds[i] ?? "") }));
 
@@ -2491,6 +2552,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				let retainedPersistence: TaskArtifactPersistence = { effectiveArtifactsDir, parentArtifactManager };
 				const managedPersistence = parentArtifactManager?.getManagedStore()
 					? createManagedTaskPersistence(parentArtifactManager, task.id, () => {
+							this.#assertOwner();
 							retainedPersistence = this.#resolveAdmittedArtifactPersistence(retainedPersistence);
 							if (!retainedPersistence.parentArtifactManager)
 								throw new Error("Managed Task storage authority is unavailable");
@@ -2564,6 +2626,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					if (session.filesystemRoot && (await directoryEscapesWorkspace(session.filesystemRoot, session.cwd))) {
 						throw new Error(`Task cwd escapes the confined session root (${session.filesystemRoot}).`);
 					}
+					this.#assertOwner();
 					const result = await this.#runSubprocess({
 						cwd: session.cwd,
 						parentFilesystemRoot: session.filesystemRoot,
@@ -2662,6 +2725,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					if (session.filesystemRoot && (await directoryEscapesWorkspace(session.filesystemRoot, isolationDir))) {
 						throw new Error(`Task worktree escapes the confined session root (${session.filesystemRoot}).`);
 					}
+					this.#assertOwner();
 
 					const result = await this.#runSubprocess({
 						cwd: session.cwd,
@@ -3238,7 +3302,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				roiReconciliation,
 			};
 			assertNoRawTaskFields(details, "task.return.details");
-			return {
+			successResult = {
 				content: [{ type: "text", text: summary }],
 				details,
 			};
@@ -3252,5 +3316,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				},
 			};
 		}
+		this.#assertOwner();
+		return successResult;
 	}
 }
