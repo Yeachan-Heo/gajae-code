@@ -23,6 +23,7 @@ export const SDK_COMPOSER_LIMITS = {
 } as const;
 
 import type { SdkComposerObservationOperation } from "./protocol/client-control-contracts";
+import { EXPECTED_SDK_RUN_TOKEN_PATTERN } from "./protocol/terminal-abort-contract";
 
 export {
 	isSdkComposerObservationOperation,
@@ -152,6 +153,8 @@ export interface SdkSessionInfo {
 		retrying: boolean;
 		postPromptWork: boolean;
 		queuedMessages: number | null;
+		/** Authoritative commandId:turnId identity of the active SDK run, when any. */
+		activeSdkRunToken?: string;
 	};
 	tools: { available: number | null; pending: number | null; calls: number | null; results: number | null };
 	/** Transcript aggregate includes inactive branches, not the streaming partial or proof of disk flush. */
@@ -653,6 +656,11 @@ export class SdkComposerObservation {
 		const name = this.#session.sessionName;
 		const thinkingLevel = this.#session.thinkingLevel;
 		const secrets = collectSdkStoredSecrets(this.#session.modelRegistry.authStorage);
+		const activeSdkRunToken = this.#session.activeSdkRunToken;
+		const activeRunToken =
+			typeof activeSdkRunToken === "string" && EXPECTED_SDK_RUN_TOKEN_PATTERN.test(activeSdkRunToken)
+				? activeSdkRunToken
+				: undefined;
 		const result: SdkSessionInfo = {
 			sessionId: this.#sessionId,
 			sessionGeneration: this.#generation,
@@ -700,6 +708,7 @@ export class SdkComposerObservation {
 				retrying,
 				postPromptWork,
 				queuedMessages: count(queuedMessages),
+				...(activeRunToken === undefined ? {} : { activeSdkRunToken: activeRunToken }),
 			},
 			tools: {
 				available: count(state.tools.length),

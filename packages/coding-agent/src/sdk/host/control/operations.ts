@@ -24,6 +24,8 @@ export interface TerminalAbortInput {
 	scope?: AbortScope;
 	/** Broker-authorized local override; public SDK callers cannot grant this authority. */
 	operator?: boolean;
+	/** Optional exact SDK commandId:turnId binding; mismatches leave a successor turn running. */
+	expectedSdkRunToken?: string;
 	/** Active SDK turn identity this abort is bound to at effect admission. */
 	expectedTurnId?: string;
 	/** Monotonic awaited-hold boundary generation this abort is bound to at effect admission. */
