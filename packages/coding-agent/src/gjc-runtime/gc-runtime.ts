@@ -1376,6 +1376,7 @@ function sessionRetirementContinuation(
 	sessionsRoot: string,
 	transcriptPath: string,
 	agentDir: string,
+	journal: ManagedGcArtifactJournal,
 	canonicalWorkspace?: string,
 ): SessionRetirementContinuation | undefined {
 	let snapshot: SessionStorageSnapshot;
@@ -1395,7 +1396,7 @@ function sessionRetirementContinuation(
 		path.resolve(resolved.scope.directoryPath) !== path.resolve(path.dirname(transcriptPath))
 	)
 		return undefined;
-	return { managedScope: resolved.scope };
+	return { managedScope: resolved.scope, journal };
 }
 
 function orphanRetirementRecord(
@@ -1616,6 +1617,7 @@ async function runGcDiskSessions(input: {
 		}
 	}
 
+	const journal = new ManagedGcArtifactJournal();
 	if (!prune) {
 		// Dry run must project the prune verdict, not just the policy verdict: the
 		// retention pass re-checks its own preconditions before it may call the
@@ -1628,6 +1630,7 @@ async function runGcDiskSessions(input: {
 					surface.root,
 					item.transcript.path,
 					agentDir,
+					journal,
 					item.transcript.canonicalWorkspace,
 				);
 				const probe = await probeSessionRetirement(
@@ -1696,6 +1699,7 @@ async function runGcDiskSessions(input: {
 				surface.root,
 				item.transcript.path,
 				agentDir,
+				journal,
 				item.transcript.canonicalWorkspace,
 			);
 			outcome = await retireSessionTranscript(
@@ -2410,8 +2414,10 @@ async function runGcDiskArtifacts(input: {
 							withheld++;
 							withheldBytes += record.bytes;
 						}
-						if (removal.removed) record.action = "reclaimed";
-						else if (removal.failed) {
+						if (removal.removed) {
+							record.action = "reclaimed";
+							transcript.fence.refreshAfterSweep(directory);
+						} else if (removal.failed) {
 							record.action = "reclaim_failed";
 							record.reason = removal.reason;
 							record.error = removal.reason;

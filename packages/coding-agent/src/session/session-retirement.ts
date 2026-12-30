@@ -58,6 +58,7 @@ import {
 
 export interface SessionRetirementContinuation {
 	readonly managedScope: ManagedScope;
+	readonly journal?: ManagedGcArtifactJournal;
 }
 
 /** Bounded header prefix for destructive-GC format checks; mirrors the read-only list cap. */
@@ -348,7 +349,11 @@ async function planSessionRetirement(
 		}
 		if (
 			guard.retirementPending ||
-			(continuation && new ManagedGcArtifactJournal().isProtected(continuation.managedScope, transcriptPath))
+			(continuation &&
+				(continuation.journal ?? new ManagedGcArtifactJournal()).isProtected(
+					continuation.managedScope,
+					transcriptPath,
+				))
 		) {
 			guard.protectRetirementFiles();
 			return { kind: "kept", reason: "retirement_journal_protected" };
@@ -414,7 +419,10 @@ async function planSessionRetirement(
 				// Discovery matched this file by identity, but not by the exact journal key.
 				if (
 					guard.retirementPending ||
-					new ManagedGcArtifactJournal().isProtected(continuation.managedScope, transcriptPath)
+					(continuation.journal ?? new ManagedGcArtifactJournal()).isProtected(
+						continuation.managedScope,
+						transcriptPath,
+					)
 				)
 					return { kind: "kept", reason: "retirement_journal_protected" };
 				ownerEvidence = captureTaskArtifactOwnerDeletionEvidence(ownerContext, header.id, ownerLocator);
@@ -889,7 +897,7 @@ export async function retireSessionTranscript(
 	// A concurrent preparation can supersede the read-only plan. Serialize
 	// both phases with publication, not just the per-file sweep.
 	let result: SessionRetirementOutcome | undefined;
-	const swept = await new ManagedGcArtifactJournal().sweepUnjournaledGcArtifacts(
+	const swept = await (continuation.journal ?? new ManagedGcArtifactJournal()).sweepUnjournaledGcArtifacts(
 		continuation.managedScope,
 		transcriptPath,
 		async assertOwned => {

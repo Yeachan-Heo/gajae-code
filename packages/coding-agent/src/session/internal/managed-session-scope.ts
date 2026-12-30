@@ -3538,7 +3538,14 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 				const receipt = read.receipt;
 				if (!receipt) throw new Error("task_artifact_owner_continuation_state_missing");
 				managedGcReserveInventoryWork(operation);
-				if (input.onReservations && read.prepared) rememberReservation(reservations, scope, read.prepared);
+				// Terminal journals remain for audit, but a retired, unlinked session
+				// no longer reserves an inode the filesystem is free to reuse.
+				if (
+					input.onReservations &&
+					read.prepared &&
+					(receipt.state !== "owner_retired" || fs.lstatSync(receipt.transcriptPath, { throwIfNoEntry: false }))
+				)
+					rememberReservation(reservations, scope, read.prepared);
 				result.push({ scope, receipt });
 			}
 			const latestInventory = managedGcReceiptDirectoryInventory(scope, store, operation);

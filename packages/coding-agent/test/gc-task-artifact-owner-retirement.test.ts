@@ -3845,3 +3845,213 @@ describe("owner-aware disk session retirement", () => {
 		expect(journalRecords(scopeB.directoryPath)).toEqual(journalB);
 	});
 });
+
+describe("journal closed", () => {
+	it.each([
+		false,
+		true,
+	])("journal closed: completed owner_retired receipt with an absent transcript allows ordinary collection without rescanning a large fake opendir inventory (prune: %s)", async prune => {
+		const fixture = makeFixture();
+		const artifactsA = fixture.transcriptPath.slice(0, -".jsonl".length);
+		fs.mkdirSync(artifactsA, { mode: 0o700 });
+		const sourceLog = path.join(artifactsA, "3.bash.log");
+		const sourceMarker = path.join(artifactsA, ".artifact-id-9");
+		await Bun.write(sourceLog, "completed owner output", { mode: 0o600 });
+		await Bun.write(sourceMarker, "", { mode: 0o600 });
+		await backdate(sourceLog, 90);
+		await backdate(sourceMarker, 90);
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+
+		// Create the ordinary session before completing A so its inodes cannot
+		// alias the retired owner's deleted transcript or artifact directory.
+		const ordinaryTranscript = writeSession(fixture.scope, `gc-ordinary-${crypto.randomUUID()}`, fixture.cwd);
+		const ordinaryArtifacts = ordinaryTranscript.slice(0, -".jsonl".length);
+		fs.mkdirSync(ordinaryArtifacts, { mode: 0o700 });
+		const ordinaryLog = path.join(ordinaryArtifacts, "3.bash.log");
+		await Bun.write(ordinaryLog, "ordinary expired output", { mode: 0o600 });
+
+		const prepared = await publishPrepared(fixture, 2);
+		expect(prepared.receipt.artifactPlan?.directory).not.toBeNull();
+
+		const remove = native.exactRemoveDirectoryTree;
+		const complete = vi.spyOn(native, "exactRemoveDirectoryTree").mockImplementation((pathname, tree, options) => {
+			if (
+				pathname !== fixture.ownerPath &&
+				path.basename(pathname) !== prepared.receipt.artifactPlan?.quarantineName
+			)
+				return remove(pathname, tree, options);
+			fs.rmSync(pathname, { recursive: true });
+			return { ok: true };
+		});
+		const canonicalTranscript = fs.realpathSync(fixture.transcriptPath);
+		const originalUnlink = native.exactUnlink;
+		const unlink = vi.spyOn(native, "exactUnlink").mockImplementation((pathname, identity) => {
+			if (pathname === fixture.transcriptPath || pathname === canonicalTranscript)
+				return { ok: false, code: "io_error" };
+			return originalUnlink(pathname, identity);
+		});
+		try {
+			const firstReport = await runGc(fixture, true);
+			expect(firstReport.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath)).toMatchObject(
+				{
+					action: "reclaim_failed",
+					phase: "transcript",
+					task_artifact_owner_retired: true,
+				},
+			);
+		} finally {
+			complete.mockRestore();
+			unlink.mockRestore();
+		}
+		const retired = await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath);
+		if (retired?.state !== "owner_retired") throw new Error(`fixture_owner_retired_missing:${retired?.state}`);
+		expect(retired.taskArtifactOwnerRetirementOutcome?.kind).toBe("completed");
+		expect(fs.existsSync(artifactsA)).toBe(false);
+		fs.unlinkSync(fixture.transcriptPath);
+		expect(fs.existsSync(fixture.transcriptPath)).toBe(false);
+
+		await backdate(ordinaryTranscript, 90);
+		await backdate(ordinaryLog, 90);
+
+		const largeInventory = path.join(fixture.sessionsRoot, "synthetic-large-opendir-inventory");
+		fs.mkdirSync(largeInventory, { mode: 0o700 });
+		const originalOpendir = fs.opendirSync.bind(fs);
+		let largeOpens = 0;
+		let largeEntriesRead = 0;
+		vi.spyOn(fs, "opendirSync").mockImplementation(pathname => {
+			if (path.resolve(String(pathname)) !== path.resolve(largeInventory)) return originalOpendir(pathname);
+			largeOpens++;
+			let index = 0;
+			return {
+				readSync: () => {
+					if (index >= MANAGED_ARTIFACT_MAX_FILES + 1) return null;
+					index++;
+					largeEntriesRead++;
+					return {
+						name: `entry-${index}`,
+						isDirectory: () => false,
+						isFile: () => true,
+						isSymbolicLink: () => false,
+					} as fs.Dirent;
+				},
+				closeSync: () => {},
+			} as fs.Dir;
+		});
+
+		const journalBefore = journalRecords(fixture.scope.directoryPath);
+		const ordinaryBytes = fs.readFileSync(ordinaryLog);
+		// Some hosts retain a scrubbed directory. Model successful removal only
+		// for the same ordinary tree, independently of its random detach name.
+		const ordinaryRoot = fs.lstatSync(ordinaryArtifacts, { bigint: true });
+		vi.spyOn(native, "exactRemoveDirectoryTree").mockImplementation((pathname, tree, options) => {
+			const stat = fs.lstatSync(pathname, { bigint: true });
+			if (stat.dev !== ordinaryRoot.dev || stat.ino !== ordinaryRoot.ino) return remove(pathname, tree, options);
+			fs.rmSync(pathname, { recursive: true });
+			return { ok: true };
+		});
+		const report = await runGc(fixture, prune);
+		expect(report.surfaces.sessions.records.find(item => item.path === ordinaryTranscript)).toMatchObject({
+			action: prune ? "reclaimed" : "would_reclaim",
+		});
+		expect(largeOpens).toBe(0);
+		expect(largeEntriesRead).toBe(0);
+		expect(fs.existsSync(ordinaryTranscript)).toBe(!prune);
+		expect(fs.existsSync(ordinaryLog)).toBe(!prune);
+		if (!prune) expect(fs.readFileSync(ordinaryLog)).toEqual(ordinaryBytes);
+		expect(fs.existsSync(fixture.ownerPath)).toBe(false);
+		expect(fs.existsSync(fixture.transcriptPath)).toBe(false);
+		expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
+			retired,
+		);
+		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journalBefore);
+		expect(fs.existsSync(largeInventory)).toBe(true);
+	});
+
+	it.each([
+		false,
+		true,
+	])("journal closed: preserves B's restored existing sibling from the per-file sweep after it moves to A, A's prepared publishes late, and it moves back to B (prune: %s)", async prune => {
+		const fixture = makeFixture();
+		const cwdB = path.join(fixture.root, "workspace-b");
+		fs.mkdirSync(cwdB, { mode: 0o700 });
+		const scopeB = managedScope(fixture.agentDir, fixture.sessionsRoot, cwdB);
+		const transcriptB = writeSession(scopeB, `gc-owner-free-${crypto.randomUUID()}`, cwdB);
+		await backdate(transcriptB, 5);
+		const artifactsB = transcriptB.slice(0, -".jsonl".length);
+		fs.mkdirSync(artifactsB, { mode: 0o700 });
+		const siblingLog = path.join(artifactsB, "3.bash.log");
+		const siblingMarker = path.join(artifactsB, ".artifact-id-9");
+		await Bun.write(siblingLog, "existing sibling output", { mode: 0o600 });
+		await Bun.write(siblingMarker, "", { mode: 0o600 });
+		await backdate(siblingLog, 90);
+		await backdate(siblingMarker, 90);
+		const newestB = writeSession(scopeB, "newest-b", cwdB);
+		const siblingStat = fs.lstatSync(artifactsB, { bigint: true });
+		const siblingBytes = fs.readFileSync(siblingLog);
+		const transcriptA = fs.readFileSync(fixture.transcriptPath);
+		const transcriptBytesB = fs.readFileSync(transcriptB);
+		const owner = snapshotTree(fixture.ownerPath);
+		expect(journalRecords(fixture.scope.directoryPath)).toEqual([]);
+		expect(journalRecords(scopeB.directoryPath)).toEqual([]);
+
+		const artifactsA = fixture.transcriptPath.slice(0, -".jsonl".length);
+		let injected = false;
+		let scopeABefore: string[] = [];
+		let scopeBBefore: string[] = [];
+		let siblingBefore: string[] = [];
+		let journalBefore: Array<{ path: string; record: Record<string, unknown> }> = [];
+		const originalWithLocked = SessionIndex.prototype.withLocked;
+		vi.spyOn(SessionIndex.prototype, "withLocked").mockImplementation(async function <T>(
+			this: SessionIndex,
+			callback: () => Promise<T>,
+		) {
+			if (!injected) {
+				injected = true;
+				fs.renameSync(artifactsB, artifactsA);
+				const prepared = await publishPrepared(fixture, 2);
+				expect(prepared.receipt.artifactPlan?.directory).toMatchObject({
+					dev: String(siblingStat.dev),
+					ino: String(siblingStat.ino),
+				});
+				fs.renameSync(artifactsA, artifactsB);
+				expect(fs.lstatSync(artifactsB, { bigint: true }).dev).toBe(siblingStat.dev);
+				expect(fs.lstatSync(artifactsB, { bigint: true }).ino).toBe(siblingStat.ino);
+				scopeABefore = snapshotTree(fixture.scope.directoryPath);
+				scopeBBefore = snapshotTree(scopeB.directoryPath);
+				siblingBefore = snapshotTree(artifactsB);
+				journalBefore = journalRecords(fixture.scope.directoryPath);
+			}
+			return originalWithLocked.call(this, callback) as Promise<T>;
+		});
+
+		const report = await runGc(fixture, prune);
+		expect(injected).toBe(true);
+		expect(report.surfaces.sessions.records.find(item => item.path === transcriptB)).toMatchObject({
+			action: "keep",
+			reason: "newer_than_max_age(30d)",
+		});
+		const logRecord = report.surfaces.artifacts.records.find(item => item.path === siblingLog);
+		expect(logRecord).toMatchObject({
+			action: "keep",
+			reason: "retirement_journal_protected",
+			withheld: true,
+		});
+		const markerRecord = report.surfaces.artifacts.records.find(item => item.path === siblingMarker);
+		expect(markerRecord?.action).toBe("keep");
+		expect(report.totals.failed).toBe(0);
+		expect(fs.existsSync(artifactsA)).toBe(false);
+		expect(fs.readFileSync(siblingLog)).toEqual(siblingBytes);
+		expect(fs.existsSync(siblingMarker)).toBe(true);
+		expect(snapshotTree(artifactsB)).toEqual(siblingBefore);
+		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcriptA);
+		expect(fs.readFileSync(transcriptB)).toEqual(transcriptBytesB);
+		expect(fs.existsSync(newestB)).toBe(true);
+		expect(snapshotTree(fixture.scope.directoryPath)).toEqual(scopeABefore);
+		expect(snapshotTree(scopeB.directoryPath)).toEqual(scopeBBefore);
+		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journalBefore);
+		expect(journalBefore.map(entry => entry.record.state)).toEqual(["prepared"]);
+		expect(journalRecords(scopeB.directoryPath)).toEqual([]);
+	});
+});

@@ -150,6 +150,17 @@ export class LegacyArtifactGcFence {
 	#reservations?: ReadonlyMap<string, string>;
 	#source?: string;
 	#initialRoot?: string | null;
+	#rootChange?: bigint;
+
+	refreshAfterSweep(directory: string): void {
+		try {
+			const current = fs.lstatSync(directory, { bigint: true });
+			if (this.#initialRoot === `${current.dev}:${current.ino}`) this.#rootChange = current.ctimeNs;
+			else this.reserveSibling();
+		} catch {
+			this.reserveSibling();
+		}
+	}
 	#children?: Map<string, { path: string; ctimeNs: bigint }>;
 
 	pinDescendant(child: string, stat: fs.BigIntStats): void {
@@ -177,6 +188,7 @@ export class LegacyArtifactGcFence {
 	bindInitialRoot(root: string): void {
 		const stat = fs.lstatSync(root, { bigint: true, throwIfNoEntry: false });
 		this.#initialRoot = stat ? `${stat.dev}:${stat.ino}` : null;
+		this.#rootChange = stat?.ctimeNs;
 	}
 
 	bindReservations(index: ReadonlyMap<string, string>, source: string): void {
@@ -223,7 +235,12 @@ export class LegacyArtifactGcFence {
 	}
 
 	checkDirectory(root: fs.BigIntStats): Refusal | undefined {
-		if (this.#initialRoot !== undefined && this.#initialRoot !== `${root.dev}:${root.ino}` && !this.#replaying) {
+		if (
+			this.#initialRoot !== undefined &&
+			(this.#initialRoot !== `${root.dev}:${root.ino}` ||
+				(this.#rootChange !== root.ctimeNs && this.#reason !== "artifact_namespace_present")) &&
+			!this.#replaying
+		) {
 			this.reserveSibling();
 			this.#reason ??= "artifact_directory_changed";
 		}
