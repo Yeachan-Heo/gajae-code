@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@gajae-code/utils";
 import { AsyncJobManager } from "../../src/async";
@@ -83,6 +84,27 @@ function createSession(merge: "patch" | "branch" = "patch"): ToolSession {
 			getApiKey: async () => null,
 		} as unknown as ModelRegistry,
 	} as unknown as ToolSession;
+}
+
+function createOwnedSession(
+	owner: SessionManager,
+	getArtifactsDir: () => string,
+	agentRoot: string,
+	merge: "patch" | "branch" = "patch",
+): ToolSession {
+	const session = createSession(merge);
+	session.getArtifactManager = () => owner.getArtifactManager();
+	session.isArtifactManagerAuthorized = manager => owner.isArtifactManagerAuthorized(manager);
+	session.getArtifactsDir = getArtifactsDir;
+	session.getAuthorizedArtifactsDirs = () => {
+		const manager = owner.getArtifactManager();
+		return manager ? [path.resolve(manager.dir)] : [];
+	};
+	session.getArtifactOwnerToken = () => owner.getArtifactOwnerToken();
+	session.getSessionIdentityGeneration = () => owner.getSessionIdentityGeneration();
+	session.getSessionId = () => owner.getSessionId();
+	session.getSessionAgentDir = () => agentRoot;
+	return session;
 }
 
 function mockIsolation(): void {
@@ -372,7 +394,7 @@ describe("isolated task persistence recovery", () => {
 
 		const resultText = await runTask(await TaskTool.create(createSession("branch")), [task("BranchNested")]);
 
-		expect(applyNested).toHaveBeenCalledWith("/repo", nestedPatches);
+		expect(applyNested).toHaveBeenCalledWith("/repo", nestedPatches, expect.any(Function));
 		expect(resultText).toContain("changes persisted to the owner worktree");
 		expect(resultText).not.toContain("merge failed");
 	});
@@ -699,6 +721,124 @@ describe("isolated task persistence recovery", () => {
 			if (barrier === "capture" || barrier === "local-root") {
 				expect(patchWrites.mock.calls.some(call => String(call[0]).endsWith(".patch"))).toBe(false);
 			}
+		} finally {
+			release.resolve();
+			owner.releaseArtifactManager(storeB);
+			await owner.close();
+		}
+	});
+
+	it("blocks the nested patch effect when the adopted store is replaced during real applyNestedPatches preflight", async () => {
+		mockIsolation();
+		using rootA = TempDir.createSync("gjc-nested-effect-a-");
+		using rootB = TempDir.createSync("gjc-nested-effect-b-");
+		using agentRoot = TempDir.createSync("gjc-nested-effect-agent-");
+		const owner = SessionManager.inMemory("/repo");
+		const storeA = new ArtifactManager(rootA.path());
+		const storeB = new ArtifactManager(rootB.path());
+		owner.adoptArtifactManager(storeA);
+		let artifactsDir = rootA.path();
+		const session = createOwnedSession(owner, () => artifactsDir, agentRoot.path());
+		const replaceStore = () => {
+			artifactsDir = rootB.path();
+			owner.adoptArtifactManager(storeB);
+		};
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const nestedPatches = [{ relativePath: "vendor/nested", patch: "nested patch" }];
+		vi.spyOn(fs, "access").mockResolvedValue(undefined);
+		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("NestedPatchEffect", 0));
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "", nestedPatches });
+		const canApply = vi.spyOn(git.patch, "canApplyText").mockImplementation(async () => {
+			entered.resolve();
+			await release.promise;
+			return true;
+		});
+		const applyText = vi.spyOn(git.patch, "applyText").mockResolvedValue();
+		const verifyNested = vi.spyOn(worktreeModule, "verifyNestedPatchesApplied").mockResolvedValue(true);
+		try {
+			const tool = await TaskTool.create(session);
+			const running = runTask(tool, [task("NestedPatchEffect")]);
+			await entered.promise;
+			replaceStore();
+			release.resolve();
+			const resultText = await running;
+
+			expect(resultText).toContain("Tool session owner changed");
+			expect(canApply).toHaveBeenCalledTimes(1);
+			expect(applyText).not.toHaveBeenCalled();
+			expect(verifyNested).not.toHaveBeenCalled();
+		} finally {
+			release.resolve();
+			owner.releaseArtifactManager(storeB);
+			await owner.close();
+		}
+	});
+
+	it.each([
+		"stash",
+		"cherry-pick",
+	] as const)("blocks the cherry-pick patch effect and restores stashed changes at the real merge helper %s barrier", async barrier => {
+		mockIsolation();
+		using rootA = TempDir.createSync("gjc-merge-effect-a-");
+		using rootB = TempDir.createSync("gjc-merge-effect-b-");
+		using agentRoot = TempDir.createSync("gjc-merge-effect-agent-");
+		const owner = SessionManager.inMemory("/repo");
+		const storeA = new ArtifactManager(rootA.path());
+		const storeB = new ArtifactManager(rootB.path());
+		owner.adoptArtifactManager(storeA);
+		let artifactsDir = rootA.path();
+		const session = createOwnedSession(owner, () => artifactsDir, agentRoot.path(), "branch");
+		const replaceStore = () => {
+			artifactsDir = rootB.path();
+			owner.adoptArtifactManager(storeB);
+		};
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => makeResult(options.id, 0));
+		vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async (_dir, _baseline, taskId) => ({
+			branchName: `gjc/task/${taskId}`,
+			nestedPatches: [],
+		}));
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "", nestedPatches: [] });
+		vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue();
+		const stashPush = vi.spyOn(git.stash, "push").mockResolvedValue(true);
+		const stashPop = vi.spyOn(git.stash, "pop").mockResolvedValue();
+		let cherryPickCalls = 0;
+		const abort = git.cherryPick.abort;
+		const cherryPick = vi.spyOn(git, "cherryPick").mockImplementation(
+			Object.assign(
+				async () => {
+					cherryPickCalls += 1;
+					if (barrier === "cherry-pick" && cherryPickCalls === 1) {
+						entered.resolve();
+						await release.promise;
+					}
+				},
+				{ abort },
+			),
+		);
+		if (barrier === "stash") {
+			stashPush.mockImplementation(async () => {
+				entered.resolve();
+				await release.promise;
+				return true;
+			});
+		}
+		try {
+			const tool = await TaskTool.create(session);
+			const running = runTask(tool, [task("EffectOne"), task("EffectTwo")]);
+			await entered.promise;
+			replaceStore();
+			release.resolve();
+			const resultText = await running;
+
+			expect(resultText).toContain("Tool session owner changed");
+			expect(stashPush).toHaveBeenCalledTimes(1);
+			expect(stashPush).toHaveBeenCalledWith("/repo", "gjc-task-merge");
+			expect(stashPop).toHaveBeenCalledTimes(1);
+			expect(stashPop).toHaveBeenCalledWith("/repo", { index: true });
+			expect(cherryPick).toHaveBeenCalledTimes(barrier === "stash" ? 0 : 1);
 		} finally {
 			release.resolve();
 			owner.releaseArtifactManager(storeB);

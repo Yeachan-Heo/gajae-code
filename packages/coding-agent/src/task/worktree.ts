@@ -264,7 +264,11 @@ export async function captureDeltaPatch(isolationDir: string, baseline: Worktree
 }
 
 /** Preflight every nested delta, then roll back earlier repositories if a later apply fails. */
-export async function applyNestedPatches(repoRoot: string, patches: NestedRepoPatch[]): Promise<void> {
+export async function applyNestedPatches(
+	repoRoot: string,
+	patches: NestedRepoPatch[],
+	assertOwner?: () => void,
+): Promise<void> {
 	const byRepo = new Map<string, NestedRepoPatch[]>();
 	for (const patch of patches) {
 		if (!patch.patch.trim()) continue;
@@ -293,6 +297,7 @@ export async function applyNestedPatches(repoRoot: string, patches: NestedRepoPa
 	const applied: typeof prepared = [];
 	try {
 		for (const entry of prepared) {
+			assertOwner?.();
 			await git.patch.applyText(entry.nestedDir, entry.combinedPatch);
 			applied.push(entry);
 		}
@@ -537,18 +542,21 @@ export interface MergeBranchResult {
 export async function mergeTaskBranches(
 	repoRoot: string,
 	branches: Array<{ branchName: string; taskId: string; description?: string }>,
+	assertOwner?: () => void,
 ): Promise<MergeBranchResult> {
 	const merged: string[] = [];
 	const failed: string[] = [];
 
 	// Stash dirty working tree so cherry-pick can operate on a clean HEAD.
 	// Without this, cherry-pick refuses to run when uncommitted changes exist.
+	assertOwner?.();
 	const didStash = await git.stash.push(repoRoot, "gjc-task-merge");
 
 	let conflictResult: MergeBranchResult | undefined;
 
 	try {
 		for (const { branchName } of branches) {
+			assertOwner?.();
 			try {
 				await git.cherryPick(repoRoot, branchName);
 			} catch (err) {

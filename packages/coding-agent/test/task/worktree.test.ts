@@ -392,4 +392,40 @@ describe("worktree isolation helpers", () => {
 		expect(await fs.readFile(path.join(nestedDirs[0]!, "value.txt"), "utf8")).toBe("base-0\n");
 		expect(await fs.readFile(path.join(nestedDirs[1]!, "value.txt"), "utf8")).toBe("base-1\n");
 	});
+
+	it("rolls back applied nested patches when ownership is lost before the next apply", async () => {
+		const { repo } = await createGitRepo();
+		const nestedDirs = [path.join(repo, "nested-a"), path.join(repo, "nested-b")];
+		const patches: Array<{ relativePath: string; patch: string }> = [];
+		for (const [index, nested] of nestedDirs.entries()) {
+			await fs.mkdir(nested, { recursive: true });
+			await runGit(nested, ["init"]);
+			await runGit(nested, ["config", "user.email", "nested@example.com"]);
+			await runGit(nested, ["config", "user.name", "Nested"]);
+			await fs.writeFile(path.join(nested, "value.txt"), `base-${index}\n`);
+			await runGit(nested, ["add", "value.txt"]);
+			await runGit(nested, ["commit", "-m", "base"]);
+			await fs.writeFile(path.join(nested, "value.txt"), `task-${index}\n`);
+			patches.push({
+				relativePath: path.basename(nested),
+				patch: `${await runGit(nested, ["diff", "--binary", "--", "value.txt"])}\n`,
+			});
+			await runGit(nested, ["checkout", "--", "value.txt"]);
+		}
+		const realApply = gitUtils.patch.applyText.bind(gitUtils.patch);
+		const forwardRepos: string[] = [];
+		vi.spyOn(gitUtils.patch, "applyText").mockImplementation(async (cwd, patch, options = {}) => {
+			if (!options.reverse) forwardRepos.push(cwd);
+			await realApply(cwd, patch, options);
+		});
+		const assertOwner = vi.fn(() => {
+			if (forwardRepos.length === 1) throw new Error("Tool session owner changed");
+		});
+
+		await expect(applyNestedPatches(repo, patches, assertOwner)).rejects.toThrow("Tool session owner changed");
+		expect(assertOwner).toHaveBeenCalledTimes(2);
+		expect(forwardRepos).toEqual([nestedDirs[0]!]);
+		expect(await fs.readFile(path.join(nestedDirs[0]!, "value.txt"), "utf8")).toBe("base-0\n");
+		expect(await fs.readFile(path.join(nestedDirs[1]!, "value.txt"), "utf8")).toBe("base-1\n");
+	});
 });

@@ -3084,7 +3084,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							mergeSummary = "\n\nNo changes to apply.";
 						} else {
 							this.#assertOwner();
-							const mergeResult = await mergeTaskBranches(repoRoot, branchEntries);
+							const mergeResult = await mergeTaskBranches(repoRoot, branchEntries, this.#assertOwner);
 							mergedBranchesForNestedPatches = new Set(
 								mergeResult.merged.filter(branchName => !mergeResult.failed.includes(branchName)),
 							);
@@ -3285,7 +3285,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				if (allNestedPatches.length > 0) {
 					try {
 						this.#assertOwner();
-						await applyNestedPatches(repoRoot, allNestedPatches);
+						await applyNestedPatches(repoRoot, allNestedPatches, this.#assertOwner);
 						if (!baseline || !(await verifyNestedPatchesApplied(repoRoot, baseline, allNestedPatches))) {
 							throw new Error("Nested repository persistence proof failed");
 						}
