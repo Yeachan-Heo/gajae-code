@@ -665,9 +665,11 @@ export class ExtensionRunner {
 	 * Capture the committed session owner for work that awaits around hooks.
 	 * Relocation preserves manager, id, and generation while changing the session file,
 	 * so result mediation may opt into allowing it; pre-dispatch checks keep the file identity.
+	 * A bounded staged adoption is provisional, so neither capture nor reuse is permitted.
 	 */
 	captureSessionOwnerGuard(options: { allowRelocation?: boolean } = {}): () => void {
 		const manager = this.#getSessionManager();
+		if (manager.hasStagedTranscriptAdoption()) throw new ToolError("Tool session owner changed");
 		const generation = manager.getSessionIdentityGeneration();
 		const id = manager.getSessionId();
 		const file = manager.getSessionFile();
@@ -675,6 +677,7 @@ export class ExtensionRunner {
 			const current = this.#getSessionManager();
 			if (
 				current !== manager ||
+				current.hasStagedTranscriptAdoption() ||
 				current.getSessionIdentityGeneration() !== generation ||
 				current.getSessionId() !== id ||
 				(!options.allowRelocation && current.getSessionFile() !== file)

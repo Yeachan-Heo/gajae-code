@@ -29,7 +29,7 @@ import { ExtensionToolWrapper } from "../src/extensibility/extensions/wrapper";
 import { discoverAndLoadHookExtensions } from "../src/extensibility/hooks/loader";
 import { Type } from "../src/extensibility/typebox";
 import { AttemptRecordStore } from "../src/session/attempt-record-store";
-import { SessionManager } from "../src/session/session-manager";
+import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 import { ToolAbortError, ToolError } from "../src/tools/tool-errors";
 import { EventBus } from "../src/utils/event-bus";
 
@@ -1755,5 +1755,113 @@ describe("capability-scoped function hooks", () => {
 		);
 		await expect(wrapped.execute("call-1", { path: "safe.txt" })).rejects.toThrow("Tool session owner changed");
 		expect(sendCalls).toBe(0);
+	});
+
+	test("fences owner guards and deferred capabilities during a staged transcript adoption", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-hook-staged-adoption-"));
+		const destination = SessionManager.explicitDestination(cwd);
+		const predecessor = SessionManager.create(cwd, destination);
+		const hookStarted = Promise.withResolvers<void>();
+		const hookGate = Promise.withResolvers<void>();
+		const staged = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let target: SessionManager | undefined;
+		let switching: Promise<void> | undefined;
+		let emitting: Promise<unknown> = Promise.resolve();
+		let sendCalls = 0;
+		try {
+			predecessor.setSessionMemoryMode("enabled");
+			predecessor.appendMessage({ role: "user", content: "predecessor transcript", timestamp: 1 });
+			await predecessor.ensureOnDisk();
+			const predecessorFile = predecessor.getSessionFile();
+			if (!predecessorFile) throw new Error("Expected predecessor transcript");
+			const predecessorId = predecessor.getSessionId();
+			const generation = predecessor.getSessionIdentityGeneration();
+
+			target = SessionManager.create(cwd, destination);
+			target.appendMessage({ role: "user", content: "prefix", timestamp: 1 });
+			const kept = target.appendMessage({ role: "user", content: "staged target", timestamp: 2 });
+			target.appendCompaction("summary", undefined, kept, 1);
+			await target.ensureOnDisk();
+			await target.flush();
+			const targetSessionId = target.getSessionId();
+			const targetFile = target.getSessionFile();
+			if (!targetFile) throw new Error("Missing staged transcript");
+			await target.close();
+			target = undefined;
+			expect(targetFile).not.toBe(predecessorFile);
+
+			const runtime = new ExtensionRuntime();
+			runtime.sendMessage = () => {
+				sendCalls += 1;
+			};
+			const extension = makeExtension([
+				registration(
+					"tool_result",
+					async (_invocation, capabilities) => {
+						hookStarted.resolve();
+						await hookGate.promise;
+						capabilities.session?.emitMessage({ customType: "late", content: "late" });
+					},
+					{ capabilities: ["session.message"] },
+					0,
+					"read",
+				),
+			]);
+			const runner = makeRunnerForManager(extension, () => predecessor, runtime);
+			const strictGuard = runner.captureSessionOwnerGuard();
+			const relocationGuard = runner.captureSessionOwnerGuard({ allowRelocation: true });
+			emitting = runner.emitToolResult(
+				{
+					type: "tool_result",
+					toolName: "read",
+					toolCallId: "call-1",
+					input: {},
+					content: [],
+					details: undefined,
+					isError: false,
+				},
+				undefined,
+				{ assertOwner: relocationGuard },
+			);
+			await hookStarted.promise;
+
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+			SessionManagerTestHooks.beforeStagedTranscriptAdoptionCommit = async filePath => {
+				if (filePath !== targetFile) return;
+				staged.resolve();
+				await release.promise;
+			};
+			switching = predecessor.setSessionFile(targetFile);
+			// Sidecar fallback can catch callback errors. Assert outside the loader.
+			await Promise.race([staged.promise, switching]);
+			expect(predecessor.hasStagedTranscriptAdoption()).toBe(true);
+			expect(predecessor.getSessionFile()).toBe(targetFile);
+			expect(predecessor.getSessionId()).toBe(predecessorId);
+			expect(predecessor.getSessionIdentityGeneration()).toBe(generation);
+			hookGate.resolve();
+			await expect(emitting).rejects.toThrow("Tool session owner changed");
+			expect(sendCalls).toBe(0);
+			expect(() => strictGuard()).toThrow("Tool session owner changed");
+			expect(() => relocationGuard()).toThrow("Tool session owner changed");
+			expect(() => runner.captureSessionOwnerGuard()).toThrow("Tool session owner changed");
+			expect(() => runner.captureSessionOwnerGuard({ allowRelocation: true })).toThrow("Tool session owner changed");
+			release.resolve();
+			await switching;
+
+			expect(predecessor.hasStagedTranscriptAdoption()).toBe(false);
+			expect(predecessor.getSessionId()).toBe(targetSessionId);
+			expect(predecessor.getSessionIdentityGeneration()).toBe(generation + 1);
+		} finally {
+			hookGate.resolve();
+			release.resolve();
+			await emitting.catch(() => {});
+			await switching?.catch(() => {});
+			SessionManagerTestHooks.beforeStagedTranscriptAdoptionCommit = undefined;
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = undefined;
+			await target?.close().catch(() => {});
+			await predecessor.close().catch(() => {});
+			await fs.rm(cwd, { recursive: true, force: true });
+		}
 	});
 });
