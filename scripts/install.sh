@@ -902,7 +902,7 @@ run_pre_publish_retirement() {
             fi
         fi
     fi
-	if [ -n "$optout_runtime" ]; then
+    if [ -n "$optout_runtime" ]; then
         if "$optout_runtime" update update-recovery --retire-only; then
             return 0
         fi

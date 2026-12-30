@@ -877,7 +877,7 @@ function Invoke-PrePublishRetirement {
         throw "Pre-publish daemon retirement failed for $ExePath (exit $LASTEXITCODE). Run '$optOutRuntime update update-recovery --retire-only' after resolving the reported problem."
     }
     if (-not (Test-LegacyRetirementHasNoOlderRuntime -InstalledPath $InstalledPath)) {
-        throw "Pre-publish daemon retirement failed for $ExePath: an older installed gjc runtime may be starting, and legacy retirement cannot serialize with it. Existing install was not changed. Install the latest gjc release, which supports --retire-only."
+        throw "Pre-publish daemon retirement failed for ${ExePath}: an older installed gjc runtime may be starting, and legacy retirement cannot serialize with it. Existing install was not changed. Install the latest gjc release, which supports --retire-only."
     }
     $recoveryPath = Resolve-PrePublishRecoveryRuntime -InstalledPath $InstalledPath
     if (-not $recoveryPath -and -not (Test-LegacyStopSafeWithoutRecovery -ExePath $ExePath)) {
@@ -1648,7 +1648,7 @@ function Install-Binary {
         # cannot strand them with stopped daemons and an unconsumable intent.
         $deferPrePublishRetirement = -not (Test-InstalledRuntimeConsumesRecoveryIntent -InstalledPath $OutPath)
         if ($deferPrePublishRetirement -and -not (Test-RetireOnlySupported -ExePath $DownloadTmp)) {
-            throw "Pre-update daemon retirement failed before publishing gjc $ExpectedVersion: an older installed gjc runtime may be starting, and this release does not support --retire-only. Existing install was not changed. Install the latest gjc release, which supports --retire-only."
+            throw "Pre-update daemon retirement failed before publishing gjc ${ExpectedVersion}: an older installed gjc runtime may be starting, and this release does not support --retire-only. Existing install was not changed. Install the latest gjc release, which supports --retire-only."
         }
         if (-not $deferPrePublishRetirement) {
             # Retirement only: the verified installed binary runs full recovery
