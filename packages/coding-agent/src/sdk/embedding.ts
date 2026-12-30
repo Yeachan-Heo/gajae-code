@@ -15,7 +15,11 @@ import {
 	SessionManager,
 } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
-import { FileSessionStorage, SessionDeleteVerificationError } from "../session/session-storage";
+import {
+	FileSessionStorage,
+	SessionDeleteVerificationError,
+	type SessionStorageFileIdentity,
+} from "../session/session-storage";
 import type { CreateAgentSessionResult } from "./session";
 import { parseStoredSessionEntriesStrict } from "./session-readonly/format";
 import { readSessionMetadata } from "./session-readonly/metadata";
@@ -541,14 +545,19 @@ export async function deleteEmbeddedSession(
 		owner?: { readonly surface: SessionOwnerSurface };
 		/** Refuse to unlink unless the transcript header still names this SDK session id. */
 		expectedSessionId: string;
+		/** Bind deletion to the exact transcript observed when the host authorized removal. */
+		expectedIdentity?: Readonly<SessionStorageFileIdentity>;
 	},
 ): Promise<void> {
 	const expectedSessionId = options?.expectedSessionId;
+	const expectedIdentity = options?.expectedIdentity === undefined ? undefined : { ...options.expectedIdentity };
 	const managed = options?.managed;
 	const ownership = embeddedOwnership(options?.owner);
 	const present = await embeddedTranscriptPresent(file, expectedSessionId);
-	if (!managed) return SessionManager.deleteExplicitCandidate(file, ownership, expectedSessionId);
+	if (expectedIdentity && !present)
+		throw new SessionDeleteVerificationError("identity", "Expected transcript is absent");
+	if (!managed) return SessionManager.deleteExplicitCandidate(file, ownership, expectedSessionId, expectedIdentity);
 	if (!present) return finishMissingManagedDeletion(file, expectedSessionId);
-	if (await resumeManagedSpillDeletion(file, expectedSessionId)) return;
-	await SessionManager.deleteManagedCandidate(file, ownership, expectedSessionId);
+	if (await resumeManagedSpillDeletion(file, expectedSessionId, expectedIdentity)) return;
+	await SessionManager.deleteManagedCandidate(file, ownership, expectedSessionId, expectedIdentity);
 }
