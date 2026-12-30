@@ -2144,7 +2144,13 @@ export class TUI extends Container {
 			this.#multiClickIntervalMs = options.multiClickIntervalMs;
 		}
 		this.#imeCursorActive = !this.#showHardwareCursor && this.#useImeBlockCursor;
-		const weakSelf = new WeakRef(this);
+		this.#unsubscribeTabWidthChange = TUI.#subscribeTabWidthChange(new WeakRef(this));
+	}
+
+	// Subscribe outside the constructor: a listener created there would share the
+	// constructor's lexical environment, which also holds `this`, so the module-level
+	// listener set would pin every TUI that was never disposed.
+	static #subscribeTabWidthChange(weakSelf: WeakRef<TUI>): () => void {
 		let unsubscribeTabWidth: (() => void) | undefined;
 		unsubscribeTabWidth = onDefaultTabWidthChange(() => {
 			const self = weakSelf.deref();
@@ -2155,7 +2161,7 @@ export class TUI extends Container {
 			}
 			self.#onTabWidthChange();
 		});
-		this.#unsubscribeTabWidthChange = unsubscribeTabWidth;
+		return unsubscribeTabWidth;
 	}
 
 	#onTabWidthChange(): void {
