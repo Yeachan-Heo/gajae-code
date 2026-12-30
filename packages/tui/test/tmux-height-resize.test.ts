@@ -1,0 +1,682 @@
+import { describe, expect, it } from "bun:test";
+import { Container, CURSOR_MARKER, TUI } from "@gajae-code/tui";
+import { TmuxTerminal } from "./tmux-terminal";
+
+function wrappedSourceLines(count: number, _width: number): string[] {
+	const lines: string[] = [];
+	for (let index = 0; index < count; index++) {
+		lines.push(` SRC-${String(index).padStart(3, "0")} 한국어스트림 ${"A".repeat(80)}`);
+	}
+	return lines;
+}
+
+interface MarkerRun {
+	marker: number;
+	payload: number;
+}
+
+function markerRuns(lines: string[]): MarkerRun[] {
+	const runs: MarkerRun[] = [];
+	let current: MarkerRun | undefined;
+	for (const raw of lines) {
+		const line = Bun.stripANSI(raw).trim();
+		const header = /^SRC-(\d{3}) 한국어스트림(?: (A+))?$/.exec(line);
+		if (header) {
+			current = { marker: Number(header[1]), payload: header[2]?.length ?? 0 };
+			runs.push(current);
+			continue;
+		}
+		if (current && /^A+$/.test(line)) {
+			current.payload += line.length;
+			continue;
+		}
+		current = undefined;
+	}
+	return runs;
+}
+
+function expectCompleteOnce(terminal: TmuxTerminal, count: number): void {
+	const all = terminal.getScrollBuffer();
+	const runs = markerRuns(all);
+	const complete = runs.filter(run => run.payload === 80);
+	const seen = new Map<number, number>();
+	for (const run of complete) seen.set(run.marker, (seen.get(run.marker) ?? 0) + 1);
+	const missing = Array.from({ length: count }, (_, index) => index).filter(index => !seen.has(index));
+	const repeated = [...seen].filter(([, occurrences]) => occurrences > 1);
+	const corrupted = runs.filter(run => run.payload !== 80).map(run => [run.marker, run.payload]);
+	const viewport = terminal.getViewport();
+	const blankViewportRows = viewport.filter(line => Bun.stripANSI(line).trim().length === 0).length;
+	expect({ missing, repeated, corrupted, blankViewportRows }).toEqual({
+		missing: [],
+		repeated: [],
+		corrupted: [],
+		blankViewportRows: 0,
+	});
+}
+
+function seedOpaqueShellHistory(terminal: TmuxTerminal): void {
+	terminal.write(
+		"bash-5.1$ cd /home/bellman/Data/gajaeway/lanes/7475692d68696464656e2d70616e652d7331343035 && HOME=/tmp/run/home GJC_CODING_AGENT_DIR=/tmp/run/agent GJC_UI_LANGUAGE=en bun packages/coding-agent/src/cli.ts --model local-fake/fake-model --no-title --no-mcp --no-lsp --no-rules --no-session --no-pty 'stream now'; echo GJC_EXITED\r\n" +
+			"GJC warming workspace\r\n\r\n\r\n Warning: Configuration watching could not start because directory ownership and privacy could not be verified.\r\n\r\n user\r\n\r\n stream now\r\n\r\n\r\n gajae\r\n",
+	);
+}
+
+async function createTui(
+	columns: number,
+	rows: number,
+	lineCount: () => number,
+	opaque = false,
+	onBodyRender?: (count: number) => void,
+) {
+	const terminal = new TmuxTerminal(columns, rows);
+	if (opaque) seedOpaqueShellHistory(terminal);
+	const tui = new TUI(terminal, true, {
+		widthSettleMs: 0,
+		queryHostResize: async ({ signal }) => {
+			if (!(await terminal.drainOutput(signal))) return undefined;
+			return terminal.hostResizeState();
+		},
+	});
+	const body = new Container();
+	body.addChild({
+		moveToTranscriptTail() {},
+		isTranscriptSettled: () => true,
+		invalidate() {},
+		render(width: number) {
+			const count = lineCount();
+			onBodyRender?.(count);
+			return [
+				" Warning: header",
+				" user",
+				"",
+				" stream now",
+				"",
+				" gajae",
+				...wrappedSourceLines(count, width),
+				...(count <= 3 ? ["", " ⠼ Working…"] : []),
+			];
+		},
+	});
+	const footer = {
+		invalidate() {},
+		render: () => ["[status]", "[top]", `${CURSOR_MARKER}[editor]`, "[border]"],
+	};
+	tui.addChild(body);
+	tui.addChild(footer);
+	tui.setViewportAnchorComponent(body);
+	tui.setBottomPinnedComponent(footer);
+	tui.setViewportOutputSource({ identity: "chat", revision: 0n });
+	return { terminal, tui };
+}
+
+describe("tmux resize history accounting", () => {
+	it("keeps every wrapped source row across a height-only shrink and grow", async () => {
+		let lines = 0;
+		const { terminal, tui } = await createTui(117, 41, () => lines, true);
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			lines = 3;
+			tui.requestRender();
+			await terminal.waitForRender();
+			terminal.resize(117, 26);
+			await terminal.waitForRender();
+			for (let line = 4; line <= 36; line++) {
+				lines = line;
+				tui.requestRender();
+				await terminal.waitForRender();
+			}
+			terminal.resize(117, 41);
+			await terminal.waitForRender();
+			lines = 140;
+			tui.requestRender();
+			await terminal.waitForRender();
+			expectCompleteOnce(terminal, 140);
+		} finally {
+			tui.stop();
+		}
+	});
+	it("keeps wrapped rows across the resize stream schedule", async () => {
+		const schedule: Array<[number, number, number]> = [
+			[3, 52, 20],
+			[6, 47, 13],
+			[9, 119, 42],
+			[12, 50, 19],
+			[13, 117, 41],
+			[15, 50, 19],
+			[16, 117, 41],
+			[18, 50, 19],
+			[19, 117, 41],
+		];
+		let lines = 0;
+		const { terminal, tui } = await createTui(117, 41, () => lines, true);
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			let rendered = 0;
+			const advanceTo = async (target: number) => {
+				while (rendered < target) {
+					rendered += 1;
+					lines = rendered;
+					tui.requestRender();
+					await terminal.waitForRender();
+				}
+			};
+			for (const [line, columns, rows] of schedule) {
+				await advanceTo(line);
+				terminal.resize(columns, rows);
+				await terminal.waitForRender();
+			}
+			await advanceTo(140);
+			expectCompleteOnce(terminal, 140);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("repairs an old-width frame written after the host resized but before SIGWINCH", async () => {
+		let lines = 0;
+		let terminal!: TmuxTerminal;
+		let resized = false;
+		const created = await createTui(
+			117,
+			41,
+			() => lines,
+			true,
+			count => {
+				if (!resized && count === 30) {
+					resized = true;
+					// The host resizes while the application is rendering at 117x41.
+					terminal.resizeGridOnly(117, 26);
+				}
+			},
+		);
+		terminal = created.terminal;
+		const { tui } = created;
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			lines = 3;
+			tui.requestRender();
+			await terminal.waitForRender();
+			lines = 30;
+			tui.requestRender();
+			await terminal.waitForRender();
+			terminal.notifyResize(117, 26);
+			tui.requestRender();
+			await terminal.waitForRender();
+			lines = 140;
+			tui.requestRender();
+			await terminal.waitForRender();
+			expectCompleteOnce(terminal, 140);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("fills pulled transcript rows in the viewport on height growth with composer cursor", async () => {
+		const terminal = new TmuxTerminal(80, 12);
+		terminal.write("\x1b[2J\x1b[H");
+		const tui = new TUI(terminal, true, {
+			widthSettleMs: 0,
+			queryHostResize: async ({ signal }) => {
+				if (!(await terminal.drainOutput(signal))) return undefined;
+				return terminal.hostResizeState();
+			},
+		});
+		const body = new Container();
+		body.addChild({
+			moveToTranscriptTail() {},
+			isTranscriptSettled: () => true,
+			invalidate() {},
+			render: () => Array.from({ length: 48 }, (_, index) => ` BODY-${String(index).padStart(3, "0")}`),
+		});
+		const footer = {
+			invalidate() {},
+			render: () => ["[status]", "[top]", `${CURSOR_MARKER}[editor]`, "[border]"],
+		};
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "review-fixture", revision: 0n });
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			tui.requestRender();
+			await terminal.waitForRender();
+			terminal.resize(80, 20);
+			await terminal.waitForRender();
+			tui.requestRender();
+			await terminal.waitForRender();
+			const viewport = terminal.getViewport().map(line => Bun.stripANSI(line).trim());
+			const all = terminal.getScrollBuffer().map(line => Bun.stripANSI(line).trim());
+			const bodyRows = all.filter(line => /^BODY-\d{3}$/.test(line));
+			expect(bodyRows).toHaveLength(48);
+			expect(new Set(bodyRows).size).toBe(48);
+			expect(viewport.slice(0, 16)).toEqual(
+				Array.from({ length: 16 }, (_, index) => `BODY-${String(32 + index).padStart(3, "0")}`),
+			);
+			expect(viewport.filter(line => line.length === 0)).toEqual([]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("puts spare rows above the pinned composer instead of between history and continuation", async () => {
+		let preview = true;
+		const terminal = new TmuxTerminal(80, 20);
+		const tui = new TUI(terminal, true, {
+			widthSettleMs: 0,
+			queryHostResize: async ({ signal }) => {
+				if (!(await terminal.drainOutput(signal))) return undefined;
+				return terminal.hostResizeState();
+			},
+		});
+		const body = new Container();
+		body.addChild({
+			moveToTranscriptTail() {},
+			isTranscriptSettled: () => true,
+			invalidate() {},
+			render: () => [
+				" header",
+				...Array.from({ length: 31 }, (_, index) => ` BODY-${String(index).padStart(3, "0")}`),
+				...(preview ? ["", " Working…"] : []),
+			],
+		});
+		const footerRows = ["[status]", "[top]", "[editor]", "[border]"];
+		const footer = { invalidate() {}, render: () => footerRows };
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "spare-rows", revision: 0n });
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			preview = false;
+			tui.requestRender();
+			await terminal.waitForRender();
+			const viewport = terminal.getViewport().map(line => Bun.stripANSI(line).trim());
+			const all = terminal.getScrollBuffer().map(line => Bun.stripANSI(line).trim());
+			const bodies = all.filter(line => /^BODY-\d{3}$/u.test(line));
+			expect(bodies).toHaveLength(31);
+			expect(new Set(bodies).size).toBe(31);
+			expect(viewport.slice(0, 14)).toEqual(
+				Array.from({ length: 14 }, (_, index) => `BODY-${String(17 + index).padStart(3, "0")}`),
+			);
+			expect(viewport.slice(14, 16)).toEqual(["", ""]);
+			expect(viewport.slice(16)).toEqual(footerRows);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("resynchronizes past a cut history row without repeating later rows", async () => {
+		let lines = 0;
+		let corruptHistory = false;
+		const terminal = new TmuxTerminal(80, 12);
+		const tui = new TUI(terminal, true, {
+			widthSettleMs: 0,
+			queryHostResize: async ({ signal }) => {
+				if (!(await terminal.drainOutput(signal))) return undefined;
+				const state = terminal.hostResizeState();
+				if (corruptHistory && state.historyLines.length >= 6) {
+					state.historyLines = state.historyLines.slice();
+					state.historyLines[state.historyLines.length - 3] = " CORRUPT-CUT";
+				}
+				return state;
+			},
+		});
+		const body = new Container();
+		body.addChild({
+			moveToTranscriptTail() {},
+			isTranscriptSettled: () => true,
+			invalidate() {},
+			render: () => Array.from({ length: lines }, (_, index) => ` BODY-${String(index).padStart(3, "0")}`),
+		});
+		const footer = { invalidate() {}, render: () => ["[status]", "[top]", "[editor]", "[border]"] };
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "cut-history", revision: 0n });
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			lines = 40;
+			tui.requestRender();
+			await terminal.waitForRender();
+			corruptHistory = true;
+			terminal.resize(80, 16);
+			await new Promise(resolve => setTimeout(resolve, 60));
+			await terminal.waitForRender();
+			const all = terminal.getScrollBuffer().map(line => Bun.stripANSI(line).trim());
+			const bodies = all.filter(line => /^BODY-\d{3}$/u.test(line));
+			expect(bodies).toHaveLength(40);
+			expect(new Set(bodies).size).toBe(40);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("falls back promptly when the host resize query times out", async () => {
+		let lines = 0;
+		let queries = 0;
+		const terminal = new TmuxTerminal(80, 12);
+		const tui = new TUI(terminal, true, {
+			widthSettleMs: 0,
+			queryHostResize: () => {
+				queries++;
+				return new Promise(() => {});
+			},
+		});
+		const body = new Container();
+		body.addChild({
+			moveToTranscriptTail() {},
+			isTranscriptSettled: () => true,
+			invalidate() {},
+			render: () => Array.from({ length: lines }, (_, index) => ` BODY-${String(index).padStart(3, "0")}`),
+		});
+		const footer = { invalidate() {}, render: () => ["[status]", "[top]", "[editor]", "[border]"] };
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "query-timeout", revision: 0n });
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			lines = 40;
+			tui.requestRender();
+			await terminal.waitForRender();
+			const started = performance.now();
+			terminal.resize(80, 20);
+			await new Promise(resolve => setTimeout(resolve, 240));
+			await terminal.waitForRender();
+			const elapsed = performance.now() - started;
+			expect(queries).toBe(1);
+			expect(elapsed).toBeLessThan(450);
+			const all = terminal.getScrollBuffer().map(line => Bun.stripANSI(line).trim());
+			expect(all.filter(line => /^BODY-\d{3}$/u.test(line)).length).toBe(40);
+			expect(
+				terminal
+					.getViewport()
+					.map(line => Bun.stripANSI(line).trim())
+					.slice(-4),
+			).toEqual(["[status]", "[top]", "[editor]", "[border]"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("re-queries after a resize burst and settles on the final geometry", async () => {
+		let lines = 0;
+		let queries = 0;
+		const terminal = new TmuxTerminal(80, 12);
+		const tui = new TUI(terminal, true, {
+			widthSettleMs: 0,
+			queryHostResize: async ({ signal }) => {
+				queries++;
+				const state = terminal.hostResizeState();
+				await new Promise<void>(resolve => setTimeout(resolve, 30));
+				if (signal.aborted) return undefined;
+				return state;
+			},
+		});
+		const body = new Container();
+		body.addChild({
+			moveToTranscriptTail() {},
+			isTranscriptSettled: () => true,
+			invalidate() {},
+			render: () => Array.from({ length: lines }, (_, index) => ` BODY-${String(index).padStart(3, "0")}`),
+		});
+		const footer = { invalidate() {}, render: () => ["[status]", "[top]", "[editor]", "[border]"] };
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "query-burst", revision: 0n });
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			lines = 40;
+			tui.requestRender();
+			await terminal.waitForRender();
+			terminal.resize(80, 20);
+			await new Promise(resolve => setTimeout(resolve, 10));
+			terminal.resize(80, 24);
+			await new Promise(resolve => setTimeout(resolve, 200));
+			await terminal.waitForRender();
+			expect(queries).toBeGreaterThanOrEqual(2);
+			const all = terminal.getScrollBuffer().map(line => Bun.stripANSI(line).trim());
+			const bodies = all.filter(line => /^BODY-\d{3}$/u.test(line));
+			expect(bodies).toHaveLength(40);
+			expect(new Set(bodies).size).toBe(40);
+			expect(terminal.getViewport()).toHaveLength(24);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("flushes held output and cancels the wait on stop", async () => {
+		let lines = 0;
+		let started!: () => void;
+		const queryStarted = new Promise<void>(resolve => {
+			started = resolve;
+		});
+		let signalSeen: AbortSignal | undefined;
+		const terminal = new TmuxTerminal(80, 12);
+		const written: string[] = [];
+		const originalWrite = terminal.write.bind(terminal);
+		terminal.write = data => {
+			written.push(data);
+			originalWrite(data);
+		};
+		const tui = new TUI(terminal, true, {
+			widthSettleMs: 0,
+			queryHostResize: ({ signal }) => {
+				signalSeen = signal;
+				started();
+				return new Promise(() => {});
+			},
+		});
+		const body = new Container();
+		body.addChild({
+			moveToTranscriptTail() {},
+			isTranscriptSettled: () => true,
+			invalidate() {},
+			render: () => Array.from({ length: lines }, (_, index) => ` BODY-${String(index).padStart(3, "0")}`),
+		});
+		const footer = { invalidate() {}, render: () => ["[status]", "[top]", "[editor]", "[border]"] };
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "query-stop", revision: 0n });
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			lines = 20;
+			tui.requestRender();
+			await terminal.waitForRender();
+			terminal.resize(80, 20);
+			await queryStarted;
+			const ack = await tui.submitTerminalOutput({
+				operation: { type: "queued-output", bytes: new TextEncoder().encode("HELD-STOP") },
+			});
+			expect(ack.status).toBe("written");
+			expect(written.some(data => data.includes("HELD-STOP"))).toBe(false);
+			tui.stop();
+			expect(signalSeen?.aborted).toBe(true);
+			expect(written.some(data => data.includes("HELD-STOP"))).toBe(true);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("flushes held output when the host resize query rejects", async () => {
+		let lines = 0;
+		let started!: () => void;
+		const queryStarted = new Promise<void>(resolve => {
+			started = resolve;
+		});
+		let rejectQuery!: (error: Error) => void;
+		const terminal = new TmuxTerminal(80, 12);
+		const written: string[] = [];
+		const originalWrite = terminal.write.bind(terminal);
+		terminal.write = data => {
+			written.push(data);
+			originalWrite(data);
+		};
+		const tui = new TUI(terminal, true, {
+			widthSettleMs: 0,
+			queryHostResize: () => {
+				started();
+				return new Promise((_resolve, reject) => {
+					rejectQuery = reject;
+				});
+			},
+		});
+		const body = new Container();
+		body.addChild({
+			moveToTranscriptTail() {},
+			isTranscriptSettled: () => true,
+			invalidate() {},
+			render: () => Array.from({ length: lines }, (_, index) => ` BODY-${String(index).padStart(3, "0")}`),
+		});
+		const footer = { invalidate() {}, render: () => ["[status]", "[top]", "[editor]", "[border]"] };
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "query-crash", revision: 0n });
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			lines = 20;
+			tui.requestRender();
+			await terminal.waitForRender();
+			terminal.resize(80, 20);
+			await queryStarted;
+			const ack = await tui.submitTerminalOutput({
+				operation: { type: "queued-output", bytes: new TextEncoder().encode("HELD-CRASH") },
+			});
+			expect(ack.status).toBe("written");
+			expect(written.some(data => data.includes("HELD-CRASH"))).toBe(false);
+			rejectQuery(new Error("query crash"));
+			await new Promise(resolve => setTimeout(resolve, 30));
+			expect(written.some(data => data.includes("HELD-CRASH"))).toBe(true);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("accepts typing during the resize wait and renders it after the query settles", async () => {
+		let lines = 0;
+		let typed = "";
+		let started!: () => void;
+		const queryStarted = new Promise<void>(resolve => {
+			started = resolve;
+		});
+		let releaseQuery!: () => void;
+		const terminal = new TmuxTerminal(80, 12);
+		const tui = new TUI(terminal, true, {
+			widthSettleMs: 0,
+			queryHostResize: ({ signal }) => {
+				started();
+				return new Promise(resolve => {
+					releaseQuery = () => {
+						if (signal.aborted) resolve(undefined);
+						else resolve(terminal.hostResizeState());
+					};
+				});
+			},
+		});
+		const focus = {
+			invalidate() {},
+			render: () => ["[focus]"],
+			handleInput: (data: string) => {
+				typed += data;
+				tui.requestRender();
+			},
+		};
+		const body = new Container();
+		body.addChild({
+			moveToTranscriptTail() {},
+			isTranscriptSettled: () => true,
+			invalidate() {},
+			render: () => [
+				...Array.from({ length: lines }, (_, index) => ` BODY-${String(index).padStart(3, "0")}`),
+				` TYPED-${typed}`,
+			],
+		});
+		const footer = { invalidate() {}, render: () => ["[status]", "[top]", "[editor]", "[border]"] };
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "query-typing", revision: 0n });
+		tui.setFocus(focus);
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			lines = 20;
+			tui.requestRender();
+			await terminal.waitForRender();
+			terminal.resize(80, 20);
+			await queryStarted;
+			terminal.emitInput("x");
+			expect(typed).toBe("x");
+			releaseQuery();
+			await new Promise(resolve => setTimeout(resolve, 50));
+			await terminal.waitForRender();
+			const all = terminal.getScrollBuffer().map(line => Bun.stripANSI(line).trim());
+			expect(all.some(line => line.includes("TYPED-x"))).toBe(true);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("does not query the host when the terminal size is unchanged", async () => {
+		let lines = 0;
+		let queries = 0;
+		const terminal = new TmuxTerminal(80, 12);
+		const tui = new TUI(terminal, true, {
+			widthSettleMs: 0,
+			queryHostResize: async ({ signal }) => {
+				queries++;
+				if (!(await terminal.drainOutput(signal))) return undefined;
+				return terminal.hostResizeState();
+			},
+		});
+		const body = new Container();
+		body.addChild({
+			moveToTranscriptTail() {},
+			isTranscriptSettled: () => true,
+			invalidate() {},
+			render: () => Array.from({ length: lines }, (_, index) => ` BODY-${String(index).padStart(3, "0")}`),
+		});
+		const footer = { invalidate() {}, render: () => ["[status]", "[top]", "[editor]", "[border]"] };
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "query-unchanged", revision: 0n });
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			lines = 20;
+			tui.requestRender();
+			await terminal.waitForRender();
+			terminal.notifyResize(80, 12);
+			await new Promise(resolve => setTimeout(resolve, 30));
+			expect(queries).toBe(0);
+			terminal.resize(80, 20);
+			await new Promise(resolve => setTimeout(resolve, 30));
+			expect(queries).toBe(1);
+		} finally {
+			tui.stop();
+		}
+	});
+});
