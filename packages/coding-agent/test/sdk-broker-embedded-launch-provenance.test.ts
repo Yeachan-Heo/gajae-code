@@ -94,14 +94,26 @@ async function startSourceBroker(input: {
 
 async function expectHostLaunchRefused(discovery: BrokerDiscovery, cwd: string): Promise<void> {
 	const client = await SdkClient.connect(discovery.url, discovery.token, { timeoutMs: 5_000 });
+	const createSession = async (): Promise<unknown> => {
+		// Discovery becomes readable before the broker finishes publishing, and every
+		// request is refused until then. Wait for that window to close.
+		const deadline = Date.now() + 10_000;
+		for (;;) {
+			try {
+				return await client.global(
+					"session.create",
+					{ cwd, stateRoot: path.join(cwd, ".gjc", "state"), readinessTimeoutMs: 10_000 },
+					{ idempotencyKey: "embedded-launch-provenance-refusal" },
+				);
+			} catch (error) {
+				const publishing = error instanceof Error && error.message === "broker publication is unavailable";
+				if (!publishing || Date.now() >= deadline) throw error;
+				await Bun.sleep(25);
+			}
+		}
+	};
 	try {
-		await expect(
-			client.global(
-				"session.create",
-				{ cwd, stateRoot: path.join(cwd, ".gjc", "state"), readinessTimeoutMs: 10_000 },
-				{ idempotencyKey: "embedded-launch-provenance-refusal" },
-			),
-		).rejects.toThrow(UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL);
+		await expect(createSession()).rejects.toThrow(UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL);
 	} finally {
 		await client.global("broker.shutdown", {}).catch(() => undefined);
 		await client.close().catch(() => undefined);
