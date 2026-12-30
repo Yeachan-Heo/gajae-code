@@ -15,7 +15,10 @@ import { benchNow, REQUIRED_WORKLOAD_EVENTS, type RunnerEvent, type WorkloadEven
 import { buildWorkloadScript, type WorkloadTurn, workloadDigest } from "./workload";
 
 const CHARACTERIZE_DIRECTORY_ENV = "GJC_BENCH_CHARACTERIZE_DIR";
-const SESSION_STREAM_CAPABILITIES = ["turn_stream", "session_host_observer_v1"] as const;
+// Ordinary SDK control client: negotiate turn streaming without the legacy
+// notification-adapter observer signature, so an opted-out host does not fence
+// its controls.
+const SESSION_STREAM_CAPABILITIES = ["turn_stream"] as const;
 const TASK_WAIT_MS = 30_000;
 const PROMPT_WAIT_MS = 90_000;
 
